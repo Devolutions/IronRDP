@@ -119,10 +119,100 @@ fn decode_block(buffer: &mut [i16], temp_buffer: &mut [i16], subband_width: usiz
     inverse_vertical(buffer, temp_buffer, subband_width);
 }
 
+// SIMD inverse horizontal pass. Vectorizes along `n` (8 coefficients per `v128`): even and odd
+// outputs are computed into scratch in i32 lanes (bit-exact with the scalar i32 intermediates,
+// wrap-narrowed to i16), then interleaved into the destination row. The `n == 0` even uses
+// `high[0]` for its left neighbour (lane shuffle); the `n == sw-1` odd has no right neighbour and is
+// fixed up scalar. `sw` is 8/16/32, all multiples of 8.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn inverse_horizontal(buffer: &[i16], temp_buffer: &mut [i16], subband_width: usize) {
+    let sw = subband_width;
+    let tw = sw * 2;
+    let ssw = sw * sw;
+    let hl = &buffer[0..ssw];
+    let lh = &buffer[ssw..2 * ssw];
+    let hh = &buffer[2 * ssw..3 * ssw];
+    let ll = &buffer[3 * ssw..4 * ssw];
+    let (l_dst, h_dst) = temp_buffer.split_at_mut(ssw * 2);
+
+    for r in 0..sw {
+        let row = r * sw;
+        horizontal_band(&ll[row..row + sw], &hl[row..row + sw], &mut l_dst[r * tw..r * tw + tw], sw);
+        horizontal_band(&lh[row..row + sw], &hh[row..row + sw], &mut h_dst[r * tw..r * tw + tw], sw);
+    }
+}
+
+// One band of the inverse horizontal pass: `low`/`high` are the two source subband rows (len `sw`),
+// `dst` is the reconstructed row (len `2*sw`, even/odd interleaved).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn horizontal_band(low: &[i16], high: &[i16], dst: &mut [i16], sw: usize) {
+    use core::arch::wasm32::*;
+
+    let one = i32x4_splat(1);
+    // `ev`/`od` padded so the odd pass can read `ev[n+1]` at n = sw-1 without going out of bounds.
+    let mut ev = [0i16; 33];
+    let mut od = [0i16; 33];
+
+    // SAFETY: every load/store is 8 lanes within `low`/`high` (len `sw`, a multiple of 8), the
+    // 33-element `ev`/`od` scratch, or `dst` (len `2*sw`); offsets stay in bounds as annotated.
+    unsafe {
+        let lp = low.as_ptr();
+        let hp = high.as_ptr();
+        let ld = |p: *const i16, off: usize| v128_load(p.add(off).cast());
+        let lo = i32x4_extend_low_i16x8;
+        let hi = i32x4_extend_high_i16x8;
+        let narrow =
+            |a: v128, b: v128| i8x16_shuffle::<0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29>(a, b);
+
+        // EVEN: ev[n] = low[n] - ((high[n-1] + high[n] + 1) >> 1), with high[-1] := high[0].
+        let mut n = 0;
+        while n < sw {
+            let l = ld(lp, n);
+            let h = ld(hp, n);
+            let h_left = if n == 0 {
+                i16x8_shuffle::<0, 0, 1, 2, 3, 4, 5, 6>(h, h)
+            } else {
+                ld(hp, n - 1)
+            };
+            let e_lo = i32x4_sub(lo(l), i32x4_shr(i32x4_add(i32x4_add(lo(h_left), lo(h)), one), 1));
+            let e_hi = i32x4_sub(hi(l), i32x4_shr(i32x4_add(i32x4_add(hi(h_left), hi(h)), one), 1));
+            v128_store(ev.as_mut_ptr().add(n).cast(), narrow(e_lo, e_hi));
+            n += 8;
+        }
+
+        // ODD: od[n] = (high[n] << 1) + ((ev[n] + ev[n+1]) >> 1).
+        let ep = ev.as_ptr();
+        let mut n = 0;
+        while n < sw {
+            let h = ld(hp, n);
+            let e = ld(ep, n);
+            let e1 = ld(ep, n + 1);
+            let o_lo = i32x4_add(i32x4_shl(lo(h), 1), i32x4_shr(i32x4_add(lo(e), lo(e1)), 1));
+            let o_hi = i32x4_add(i32x4_shl(hi(h), 1), i32x4_shr(i32x4_add(hi(e), hi(e1)), 1));
+            v128_store(od.as_mut_ptr().add(n).cast(), narrow(o_lo, o_hi));
+            n += 8;
+        }
+        // n = sw-1 has no right neighbour: od[sw-1] = (high[sw-1] << 1) + ev[sw-1].
+        od[sw - 1] = ((i32::from(high[sw - 1]) << 1) + i32::from(ev[sw - 1])) as i16;
+
+        // INTERLEAVE: dst[2n] = ev[n], dst[2n+1] = od[n].
+        let dp = dst.as_mut_ptr();
+        let mut n = 0;
+        while n < sw {
+            let e = ld(ep, n);
+            let o = ld(od.as_ptr(), n);
+            v128_store(dp.add(2 * n).cast(), i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(e, o));
+            v128_store(dp.add(2 * n + 8).cast(), i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(e, o));
+            n += 8;
+        }
+    }
+}
+
 // Inverse DWT in horizontal direction, results in 2 sub-bands in L, H order in output buffer
 // The 4 sub-bands are stored in HL(0), LH(1), HH(2), LL(3) order.
 // The lower part L uses LL(3) and HL(0).
 // The higher part H uses LH(1) and HH(2).
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 fn inverse_horizontal(mut buffer: &[i16], temp_buffer: &mut [i16], subband_width: usize) {
     let total_width = subband_width * 2;
     let squared_subband_width = subband_width.pow(2);
