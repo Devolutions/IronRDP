@@ -171,6 +171,77 @@ fn inverse_horizontal(mut buffer: &[i16], temp_buffer: &mut [i16], subband_width
     }
 }
 
+// SIMD inverse vertical pass: 8 contiguous columns per `v128`. Each output value is computed in
+// i32 lanes (matching the scalar i32 intermediates) then wrap-narrowed to i16 (matching `as i16`),
+// so it is bit-exact with the scalar fallback below.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn inverse_vertical(buffer: &mut [i16], temp_buffer: &[i16], subband_width: usize) {
+    use core::arch::wasm32::*;
+
+    let sw = subband_width;
+    let tw = sw * 2;
+    let one = i32x4_splat(1);
+    let tp = temp_buffer.as_ptr();
+    let bp = buffer.as_mut_ptr();
+
+    let mut cb = 0;
+    while cb < tw {
+        // SAFETY: every offset below equals `row * tw + cb` for a row in-bounds in the scalar
+        // version; `tw` is a multiple of 8 and we touch exactly 8 lanes, so each 16-byte access
+        // stays within `temp_buffer` / `buffer`.
+        unsafe {
+            let ldt = |off: usize| v128_load(tp.add(off).cast());
+            let ldb = |off: usize| v128_load(bp.add(off).cast());
+            let widen = |v: v128| (i32x4_extend_low_i16x8(v), i32x4_extend_high_i16x8(v));
+            let st = |off: usize, lo: v128, hi: v128| {
+                let packed = i8x16_shuffle::<0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29>(lo, hi);
+                v128_store(bp.add(off).cast(), packed);
+            };
+
+            // Row 0: L0 - ((H0 << 1) + 1 >> 1)
+            let (l0_lo, l0_hi) = widen(ldt(cb));
+            let (h0_lo, h0_hi) = widen(ldt(cb + sw * tw));
+            st(
+                cb,
+                i32x4_sub(l0_lo, i32x4_shr(i32x4_add(i32x4_shl(h0_lo, 1), one), 1)),
+                i32x4_sub(l0_hi, i32x4_shr(i32x4_add(i32x4_shl(h0_hi, 1), one), 1)),
+            );
+
+            for k in 1..sw {
+                let (l_lo, l_hi) = widen(ldt(cb + k * tw));
+                let (h_lo, h_hi) = widen(ldt(cb + (sw + k) * tw));
+                let (lh_lo, lh_hi) = widen(ldt(cb + (sw - 1 + k) * tw));
+                let even = cb + k * 2 * tw;
+                // even = l - ((lh + h + 1) >> 1)
+                st(
+                    even,
+                    i32x4_sub(l_lo, i32x4_shr(i32x4_add(i32x4_add(lh_lo, h_lo), one), 1)),
+                    i32x4_sub(l_hi, i32x4_shr(i32x4_add(i32x4_add(lh_hi, h_hi), one), 1)),
+                );
+                // odd = (lh << 1) + ((d0 + even) >> 1), reading the just-stored (wrapped) values
+                let (d0_lo, d0_hi) = widen(ldb(cb + (k - 1) * 2 * tw));
+                let (ev_lo, ev_hi) = widen(ldb(even));
+                st(
+                    cb + (2 * k - 1) * tw,
+                    i32x4_add(i32x4_shl(lh_lo, 1), i32x4_shr(i32x4_add(d0_lo, ev_lo), 1)),
+                    i32x4_add(i32x4_shl(lh_hi, 1), i32x4_shr(i32x4_add(d0_hi, ev_hi), 1)),
+                );
+            }
+
+            // Final odd row.
+            let (lhn_lo, lhn_hi) = widen(ldt(cb + (2 * sw - 1) * tw));
+            let (dl_lo, dl_hi) = widen(ldb(cb + (2 * sw - 2) * tw));
+            st(
+                cb + (2 * sw - 1) * tw,
+                i32x4_add(i32x4_shl(lhn_lo, 1), i32x4_shr(i32x4_add(dl_lo, dl_lo), 1)),
+                i32x4_add(i32x4_shl(lhn_hi, 1), i32x4_shr(i32x4_add(dl_hi, dl_hi), 1)),
+            );
+        }
+        cb += 8;
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 fn inverse_vertical(mut buffer: &mut [i16], mut temp_buffer: &[i16], subband_width: usize) {
     let total_width = subband_width * 2;
 
