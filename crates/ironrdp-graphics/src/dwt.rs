@@ -1,10 +1,14 @@
 use ironrdp_pdu::utils::SplitTo as _;
 use wide::i16x8;
 
-/// Loads 8 contiguous `i16` from `s[off..]` into a vector.
+/// Max RFX sub-band width. The 8-wide tiling and the `[_; MAX_SUBBAND_WIDTH + 1]` scratch in the
+/// inverse passes rely on `subband_width` being one of {8, 16, 32}.
+const MAX_SUBBAND_WIDTH: usize = 32;
+
+/// Loads 8 contiguous `i16` from `s[off..]` into a vector. The caller guarantees `off + 8 <= s.len()`.
 #[inline]
 fn vld(s: &[i16], off: usize) -> i16x8 {
-    i16x8::from(<[i16; 8]>::try_from(&s[off..off + 8]).expect("8 lanes"))
+    i16x8::from(<[i16; 8]>::try_from(&s[off..off + 8]).expect("off + 8 within bounds"))
 }
 
 /// Stores a vector into `s[off..]`.
@@ -179,15 +183,20 @@ fn inverse_horizontal(buffer: &[i16], temp_buffer: &mut [i16], subband_width: us
 // Bit-exact with the former scalar code (SWAR averages + wrapping `i16` arithmetic). `sw` is a
 // multiple of 8 and ≤ 32.
 fn horizontal_band(low: &[i16], high: &[i16], dst: &mut [i16], sw: usize) {
+    debug_assert!(
+        sw % 8 == 0 && sw <= MAX_SUBBAND_WIDTH,
+        "sw must be a multiple of 8 and <= MAX_SUBBAND_WIDTH"
+    );
+
     // Left-shifted copy so `high_pad[n] == high[n-1]` (and `high[0]` for n == 0): lets the even
     // pass load the left neighbour contiguously instead of shuffling.
-    let mut high_pad = [0i16; 33];
+    let mut high_pad = [0i16; MAX_SUBBAND_WIDTH + 1];
     high_pad[0] = high[0];
     high_pad[1..sw].copy_from_slice(&high[0..sw - 1]);
 
     // `ev`/`od` padded so the odd pass can read `ev[n+1]` at n = sw-1 in bounds.
-    let mut ev = [0i16; 33];
-    let mut od = [0i16; 33];
+    let mut ev = [0i16; MAX_SUBBAND_WIDTH + 1];
+    let mut od = [0i16; MAX_SUBBAND_WIDTH + 1];
 
     // EVEN: ev[n] = low[n] - ceil_avg(high[n-1], high[n]).
     let mut n = 0;
@@ -220,9 +229,14 @@ fn horizontal_band(low: &[i16], high: &[i16], dst: &mut [i16], sw: usize) {
 // Bit-exact with the former scalar code: `(2*x+1)>>1 == x` and `(x+x)>>1 == x` simplify the
 // first/last rows, the averages use the overflow-free SWAR `ceil_avg`/`floor_avg`, and every other
 // op is wrapping `i16` arithmetic (identical to i32-intermediate-then-truncate).
+// Precondition: `subband_width` is a multiple of 8 and <= MAX_SUBBAND_WIDTH (for the 8-wide tiling).
 fn inverse_vertical(buffer: &mut [i16], temp_buffer: &[i16], subband_width: usize) {
     let sw = subband_width;
     let tw = sw * 2;
+    debug_assert!(
+        sw % 8 == 0 && sw <= MAX_SUBBAND_WIDTH,
+        "sw must be a multiple of 8 and <= MAX_SUBBAND_WIDTH"
+    );
 
     let mut cb = 0;
     while cb < tw {
