@@ -137,14 +137,29 @@ fn inverse_horizontal(buffer: &[i16], temp_buffer: &mut [i16], subband_width: us
 
     for r in 0..sw {
         let row = r * sw;
-        horizontal_band(&ll[row..row + sw], &hl[row..row + sw], &mut l_dst[r * tw..r * tw + tw], sw);
-        horizontal_band(&lh[row..row + sw], &hh[row..row + sw], &mut h_dst[r * tw..r * tw + tw], sw);
+        horizontal_band(
+            &ll[row..row + sw],
+            &hl[row..row + sw],
+            &mut l_dst[r * tw..r * tw + tw],
+            sw,
+        );
+        horizontal_band(
+            &lh[row..row + sw],
+            &hh[row..row + sw],
+            &mut h_dst[r * tw..r * tw + tw],
+            sw,
+        );
     }
 }
 
 // One band of the inverse horizontal pass: `low`/`high` are the two source subband rows (len `sw`),
 // `dst` is the reconstructed row (len `2*sw`, even/odd interleaved).
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[expect(
+    clippy::wildcard_imports,
+    clippy::multiple_unsafe_ops_per_block,
+    reason = "SIMD kernel: wasm32 intrinsics glob, one unsafe region"
+)]
 fn horizontal_band(low: &[i16], high: &[i16], dst: &mut [i16], sw: usize) {
     use core::arch::wasm32::*;
 
@@ -161,8 +176,7 @@ fn horizontal_band(low: &[i16], high: &[i16], dst: &mut [i16], sw: usize) {
         let ld = |p: *const i16, off: usize| v128_load(p.add(off).cast());
         let lo = i32x4_extend_low_i16x8;
         let hi = i32x4_extend_high_i16x8;
-        let narrow =
-            |a: v128, b: v128| i8x16_shuffle::<0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29>(a, b);
+        let narrow = |a: v128, b: v128| i8x16_shuffle::<0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29>(a, b);
 
         // EVEN: ev[n] = low[n] - ((high[n-1] + high[n] + 1) >> 1), with high[-1] := high[0].
         let mut n = 0;
@@ -193,7 +207,7 @@ fn horizontal_band(low: &[i16], high: &[i16], dst: &mut [i16], sw: usize) {
             n += 8;
         }
         // n = sw-1 has no right neighbour: od[sw-1] = (high[sw-1] << 1) + ev[sw-1].
-        od[sw - 1] = ((i32::from(high[sw - 1]) << 1) + i32::from(ev[sw - 1])) as i16;
+        od[sw - 1] = i32_to_i16_possible_truncation((i32::from(high[sw - 1]) << 1) + i32::from(ev[sw - 1]));
 
         // INTERLEAVE: dst[2n] = ev[n], dst[2n+1] = od[n].
         let dp = dst.as_mut_ptr();
@@ -202,7 +216,10 @@ fn horizontal_band(low: &[i16], high: &[i16], dst: &mut [i16], sw: usize) {
             let e = ld(ep, n);
             let o = ld(od.as_ptr(), n);
             v128_store(dp.add(2 * n).cast(), i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(e, o));
-            v128_store(dp.add(2 * n + 8).cast(), i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(e, o));
+            v128_store(
+                dp.add(2 * n + 8).cast(),
+                i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(e, o),
+            );
             n += 8;
         }
     }
@@ -265,6 +282,12 @@ fn inverse_horizontal(mut buffer: &[i16], temp_buffer: &mut [i16], subband_width
 // i32 lanes (matching the scalar i32 intermediates) then wrap-narrowed to i16 (matching `as i16`),
 // so it is bit-exact with the scalar fallback below.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[expect(
+    clippy::wildcard_imports,
+    clippy::similar_names,
+    clippy::multiple_unsafe_ops_per_block,
+    reason = "SIMD kernel: wasm32 intrinsics glob, lane-local names, one unsafe region"
+)]
 fn inverse_vertical(buffer: &mut [i16], temp_buffer: &[i16], subband_width: usize) {
     use core::arch::wasm32::*;
 
