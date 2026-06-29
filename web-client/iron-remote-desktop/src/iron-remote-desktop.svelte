@@ -43,7 +43,9 @@
             capturingInputs: ${document.activeElement === canvas}
             current active element: ${document.activeElement}
         `);
-        return document.activeElement?.shadowRoot?.firstElementChild === inner;
+        // delegatesFocus:true makes document.activeElement the shadow host, not the canvas.
+        const root = inner.getRootNode();
+        return (root instanceof ShadowRoot && root.host === document.activeElement) || inner.contains(document.activeElement as Node);
     };
 
     let inner: HTMLDivElement;

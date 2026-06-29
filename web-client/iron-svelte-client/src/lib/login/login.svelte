@@ -8,10 +8,11 @@
     import { onMount } from 'svelte';
 
     // VNC demo defaults target the lab TigerVNC box (VeNCrypt needs a non-empty username).
-    let username = protocol === 'vnc' ? 'irving' : 'Administrator';
-    let password = protocol === 'vnc' ? 'vncpass1' : 'DevoLabs123!';
+    // Override with VITE_IRON_VNC_* env vars (set in .env.local) to retarget without code changes.
+    let username = protocol === 'vnc' ? ((import.meta.env.VITE_IRON_VNC_USERNAME as string) ?? 'irving') : 'Administrator';
+    let password = protocol === 'vnc' ? ((import.meta.env.VITE_IRON_VNC_PASSWORD as string) ?? 'vncpass1') : 'DevoLabs123!';
     let gatewayAddress = protocol === 'vnc' ? 'ws://localhost:7171' : 'ws://localhost:7171/jet/rdp';
-    let hostname = protocol === 'vnc' ? '192.168.100.50:5901' : '10.10.0.3:3389';
+    let hostname = protocol === 'vnc' ? ((import.meta.env.VITE_IRON_VNC_HOSTNAME as string) ?? '192.168.100.50:5901') : '10.10.0.3:3389';
     let domain = '';
     let authtoken = '';
     let kdc_proxy_url = '';
