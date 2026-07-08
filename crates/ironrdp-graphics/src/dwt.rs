@@ -14,7 +14,7 @@ fn vld(s: &[i16], off: usize) -> i16x8 {
 /// Stores a vector into `s[off..]`.
 #[inline]
 fn vst(s: &mut [i16], off: usize, v: i16x8) {
-    s[off..off + 8].copy_from_slice(&v.to_array());
+    s[off..off + 8].copy_from_slice(v.as_array_ref());
 }
 
 /// Ceil average `(a + b + 1) >> 1`, overflow-free (SWAR; arithmetic shift).
@@ -23,9 +23,19 @@ fn ceil_avg(a: i16x8, b: i16x8) -> i16x8 {
     (a | b) - ((a ^ b) >> 1)
 }
 
+#[inline]
+fn ceil_avg_scalar(a: i16, b: i16) -> i16 {
+    (a | b) - ((a ^ b) >> 1)
+}
+
 /// Floor average `(a + b) >> 1`, overflow-free (SWAR; arithmetic shift).
 #[inline]
 fn floor_avg(a: i16x8, b: i16x8) -> i16x8 {
+    (a & b) + ((a ^ b) >> 1)
+}
+
+#[inline]
+fn floor_avg_scalar(a: i16, b: i16) -> i16 {
     (a & b) + ((a ^ b) >> 1)
 }
 
@@ -66,6 +76,33 @@ fn dwt_vertical<const SUBBAND_WIDTH: usize>(buffer: &[i16], dwt: &mut [i16]) {
                         (i32::from(dwt[h_index - total_width]) + i32::from(dwt[h_index])) >> 1
                     },
             );
+        }
+    }
+}
+
+pub enum SubbandWidth {
+    Width8,
+    Width16,
+    Width32,
+}
+
+impl From<SubbandWidth> for usize {
+    fn from(value: SubbandWidth) -> Self {
+        match value {
+            SubbandWidth::Width8 => 8,
+            SubbandWidth::Width16 => 16,
+            SubbandWidth::Width32 => 32,
+        }
+    }
+}
+
+impl Into<SubbandWidth> for usize {
+    fn into(self) -> SubbandWidth {
+        match self {
+            8 => SubbandWidth::Width8,
+            16 => SubbandWidth::Width16,
+            32 => SubbandWidth::Width32,
+            _ => panic!("Invalid subband width: {}", self),
         }
     }
 }
@@ -148,119 +185,193 @@ fn decode_block(buffer: &mut [i16], temp_buffer: &mut [i16], subband_width: usiz
     inverse_vertical(buffer, temp_buffer, subband_width);
 }
 
-// Inverse DWT horizontal pass (portable `wide`). The 4 sub-bands are stored HL(0), LH(1), HH(2),
-// LL(3); the L band reconstructs from LL+HL, the H band from LH+HH. Each row is reconstructed by
-// `horizontal_band`.
-fn inverse_horizontal(buffer: &[i16], temp_buffer: &mut [i16], subband_width: usize) {
-    let sw = subband_width;
-    let tw = sw * 2;
-    let ssw = sw * sw;
-    let hl = &buffer[0..ssw];
-    let lh = &buffer[ssw..2 * ssw];
-    let hh = &buffer[2 * ssw..3 * ssw];
-    let ll = &buffer[3 * ssw..4 * ssw];
-    let (l_dst, h_dst) = temp_buffer.split_at_mut(ssw * 2);
+// Inverse DWT in horizontal direction, results in 2 sub-bands in L, H order in output buffer
+// The 4 sub-bands are stored in HL(0), LH(1), HH(2), LL(3) order.
+// The lower part L uses LL(3) and HL(0).
+// The higher part H uses LH(1) and HH(2).
+fn inverse_horizontal(mut buffer: &[i16], temp_buffer: &mut [i16], subband_width: usize) {
+    let total_width = subband_width * 2;
+    let squared_subband_width = subband_width.pow(2);
 
-    for r in 0..sw {
-        let row = r * sw;
-        horizontal_band(
-            &ll[row..row + sw],
-            &hl[row..row + sw],
-            &mut l_dst[r * tw..r * tw + tw],
-            sw,
-        );
-        horizontal_band(
-            &lh[row..row + sw],
-            &hh[row..row + sw],
-            &mut h_dst[r * tw..r * tw + tw],
-            sw,
-        );
-    }
-}
+    let mut hl = buffer.split_to(squared_subband_width);
+    let mut lh = buffer.split_to(squared_subband_width);
+    let mut hh = buffer.split_to(squared_subband_width);
+    let mut ll = buffer;
 
-// One band of the inverse horizontal pass, vectorized along `n` (`wide`): `low`/`high` are the two
-// source subband rows (len `sw`), `dst` the reconstructed row (len `2*sw`, even/odd interleaved).
-// Bit-exact with the former scalar code (SWAR averages + wrapping `i16` arithmetic). `sw` is a
-// multiple of 8 and ≤ 32.
-fn horizontal_band(low: &[i16], high: &[i16], dst: &mut [i16], sw: usize) {
-    debug_assert!(
-        sw % 8 == 0 && sw <= MAX_SUBBAND_WIDTH,
-        "sw must be a multiple of 8 and <= MAX_SUBBAND_WIDTH"
-    );
+    let (mut l_dst, mut h_dst) = temp_buffer.split_at_mut(squared_subband_width * 2);
 
-    // Left-shifted copy so `high_pad[n] == high[n-1]` (and `high[0]` for n == 0): lets the even
-    // pass load the left neighbour contiguously instead of shuffling.
-    let mut high_pad = [0i16; MAX_SUBBAND_WIDTH + 1];
-    high_pad[0] = high[0];
-    high_pad[1..sw].copy_from_slice(&high[0..sw - 1]);
+    for _ in 0..subband_width {
+        // Even coefficients
 
-    // `ev`/`od` padded so the odd pass can read `ev[n+1]` at n = sw-1 in bounds.
-    let mut ev = [0i16; MAX_SUBBAND_WIDTH + 1];
-    let mut od = [0i16; MAX_SUBBAND_WIDTH + 1];
+        let mut n = 0;
+        loop {
+            if n + 8 > subband_width {
+                assert_eq!(n, subband_width); // N must be a multiple of 8, hence we should assert that n == subband_width here, otherwise we have a bug in the code.
+                break;
+            }
 
-    // EVEN: ev[n] = low[n] - ceil_avg(high[n-1], high[n]).
-    let mut n = 0;
-    while n < sw {
-        vst(&mut ev, n, vld(low, n) - ceil_avg(vld(&high_pad, n), vld(high, n)));
-        n += 8;
-    }
+            let lowx8: i16x8 = i16x8::from_slice_unaligned(&ll[n..n + 8]);
+            let high_n1_x8: i16x8 = if n != 0 {
+                i16x8::from_slice_unaligned(&hl[n - 1..n + 7])
+            } else {
+                // high[-1] is clamped to high[0], so the first block's left-neighbour vector is
+                // [hl[0], hl[0], hl[1], hl[2], ..., hl[6]] (a right-shift-by-one with the hole filled).
+                let mut left = [0i16; 8];
+                left[0] = hl[0];
+                left[1..].copy_from_slice(&hl[0..7]);
+                i16x8::from_slice_unaligned(&left)
+            };
+            let high_n_x8: i16x8 = i16x8::from_slice_unaligned(&hl[n..n + 8]);
 
-    // ODD: od[n] = (high[n] << 1) + floor_avg(ev[n], ev[n+1]).
-    let mut n = 0;
-    while n < sw {
-        vst(
-            &mut od,
-            n,
-            (vld(high, n) << 1) + floor_avg(vld(&ev, n), vld(&ev, n + 1)),
-        );
-        n += 8;
-    }
-    // n = sw-1 has no right neighbour.
-    od[sw - 1] = i32_to_i16_possible_truncation((i32::from(high[sw - 1]) << 1) + i32::from(ev[sw - 1]));
+            let e_n = lowx8 - ceil_avg(high_n1_x8, high_n_x8);
+            let e_n_ref = e_n.as_array_ref();
 
-    // INTERLEAVE: dst[2n] = ev[n], dst[2n+1] = od[n].
-    for n in 0..sw {
-        dst[2 * n] = ev[n];
-        dst[2 * n + 1] = od[n];
-    }
-}
+            // this suppose to at the end to zigzag into even indices, but for the sake of SIMD
+            // we will write it as 8 contiguous values and then zigzag them later after
+            // odd coefficients are calculated.
+            let l_dst_slice = &mut l_dst[n..n + 8];
+            l_dst_slice.copy_from_slice(e_n_ref);
 
-// Inverse DWT vertical pass, vectorized over 8 contiguous columns per step (portable `wide`).
-// Bit-exact with the former scalar code: `(2*x+1)>>1 == x` and `(x+x)>>1 == x` simplify the
-// first/last rows, the averages use the overflow-free SWAR `ceil_avg`/`floor_avg`, and every other
-// op is wrapping `i16` arithmetic (identical to i32-intermediate-then-truncate).
-// Precondition: `subband_width` is a multiple of 8 and <= MAX_SUBBAND_WIDTH (for the 8-wide tiling).
-fn inverse_vertical(buffer: &mut [i16], temp_buffer: &[i16], subband_width: usize) {
-    let sw = subband_width;
-    let tw = sw * 2;
-    debug_assert!(
-        sw % 8 == 0 && sw <= MAX_SUBBAND_WIDTH,
-        "sw must be a multiple of 8 and <= MAX_SUBBAND_WIDTH"
-    );
+            let lowx8: i16x8 = i16x8::from_slice_unaligned(&lh[n..n + 8]);
+            let high_n1_x8: i16x8 = if n != 0 {
+                i16x8::from_slice_unaligned(&hh[n - 1..n + 7])
+            } else {
+                // high[-1] is clamped to high[0], so the first block's left-neighbour vector is
+                // [hh[0], hh[0], hh[1], hh[2], ..., hh[6]] (a right-shift-by-one with the hole filled).
+                let mut left = [0i16; 8];
+                left[0] = hh[0];
+                left[1..].copy_from_slice(&hh[0..7]);
+                i16x8::from_slice_unaligned(&left)
+            };
+            let high_n_x8: i16x8 = i16x8::from_slice_unaligned(&hh[n..n + 8]);
 
-    let mut cb = 0;
-    while cb < tw {
-        // Row 0: L0 - ((H0*2 + 1) >> 1) == L0 - H0.
-        vst(buffer, cb, vld(temp_buffer, cb) - vld(temp_buffer, cb + sw * tw));
+            let e_n = lowx8 - ceil_avg(high_n1_x8, high_n_x8);
+            let e_n_ref = e_n.as_array_ref();
 
-        for k in 1..sw {
-            let l = vld(temp_buffer, cb + k * tw);
-            let h = vld(temp_buffer, cb + (sw + k) * tw);
-            let lh = vld(temp_buffer, cb + (sw - 1 + k) * tw);
+            // Same as above, we will write it as 8 contiguous values and then zigzag them later after
+            let h_dst_slice = &mut h_dst[n..n + 8];
+            h_dst_slice.copy_from_slice(e_n_ref);
 
-            let even = l - ceil_avg(lh, h);
-            vst(buffer, cb + k * 2 * tw, even);
-
-            let d0 = vld(buffer, cb + (k - 1) * 2 * tw);
-            vst(buffer, cb + (2 * k - 1) * tw, (lh << 1) + floor_avg(d0, even));
+            n += 8;
         }
 
-        // Final odd row: (lhN << 1) + ((d0 + d0) >> 1) == (lhN << 1) + d0.
-        let lhn = vld(temp_buffer, cb + (2 * sw - 1) * tw);
-        let dl = vld(buffer, cb + (2 * sw - 2) * tw);
-        vst(buffer, cb + (2 * sw - 1) * tw, (lhn << 1) + dl);
+        // Evens live in the first half of the row ([0, subband_width)); we stage the odds in the
+        // second half ([subband_width, 2*subband_width)) and interleave both in the zigzag below.
+        let odd_base = subband_width;
 
-        cb += 8;
+        /*  now, the row's first half is full of even coefficients:
+           l_dst = [e0, e1, e2, ..., e_{n-1}, _, _, ...]
+           we compute the odd coefficients into the second half:
+           l_dst = [e0, e1, e2, ..., e_{n-1}, o0, o1, ..., o_{n-1}]
+           then zigzag into the final interleaved layout:
+           l_dst = [e0, o0, e1, o1, e2, o2, ...]
+        */
+
+        // Odd coefficients: o_n = 2*high[n] + floor_avg(e_n, e_{n+1}), with e_N clamped to e_{N-1}.
+        let mut n = 0;
+        loop {
+            if n + 8 > subband_width {
+                assert_eq!(n, subband_width); // N must be a multiple of 8, hence we should assert that n == subband_width here, otherwise we have a bug in the code.
+                break;
+            }
+
+            // The last block reaches e_N (one past the evens); the shifted load must clamp it to e_{N-1}.
+            let is_last_block = n + 8 == subband_width;
+
+            let highx8_double: i16x8 = i16x8::from_slice_unaligned(&hl[n..n + 8]) << 1;
+            let even_n_x8: i16x8 = i16x8::from_slice_unaligned(&l_dst[n..n + 8]);
+            let even_n_plus_1_x8: i16x8 = if is_last_block {
+                // [e_{n+1}, ..., e_{n+7}, e_{N-1}] — the last lane is the clamped e_N.
+                let mut shifted = [0i16; 8];
+                shifted[..7].copy_from_slice(&l_dst[n + 1..n + 8]);
+                shifted[7] = l_dst[n + 7];
+                i16x8::from_slice_unaligned(&shifted)
+            } else {
+                i16x8::from_slice_unaligned(&l_dst[n + 1..n + 9])
+            };
+            let oddx8: i16x8 = highx8_double + floor_avg(even_n_x8, even_n_plus_1_x8);
+            l_dst[odd_base + n..odd_base + n + 8].copy_from_slice(oddx8.as_array_ref());
+
+            let highx8_double: i16x8 = i16x8::from_slice_unaligned(&hh[n..n + 8]) << 1;
+            let even_n_x8: i16x8 = i16x8::from_slice_unaligned(&h_dst[n..n + 8]);
+            let even_n_plus_1_x8: i16x8 = if is_last_block {
+                let mut shifted = [0i16; 8];
+                shifted[..7].copy_from_slice(&h_dst[n + 1..n + 8]);
+                shifted[7] = h_dst[n + 7];
+                i16x8::from_slice_unaligned(&shifted)
+            } else {
+                i16x8::from_slice_unaligned(&h_dst[n + 1..n + 9])
+            };
+            let oddx8: i16x8 = highx8_double + floor_avg(even_n_x8, even_n_plus_1_x8);
+            h_dst[odd_base + n..odd_base + n + 8].copy_from_slice(oddx8.as_array_ref());
+
+            n += 8;
+        }
+
+        // Zigzag: interleave evens (first half) and odds (second half) into the final row layout
+        // [e0, o0, e1, o1, ...]. Done through a small stack scratch so the in-place halves don't clash.
+        let mut zz = [0i16; 2 * MAX_SUBBAND_WIDTH];
+        for i in 0..subband_width {
+            zz[2 * i] = l_dst[i];
+            zz[2 * i + 1] = l_dst[odd_base + i];
+        }
+        l_dst[..total_width].copy_from_slice(&zz[..total_width]);
+
+        let mut zz = [0i16; 2 * MAX_SUBBAND_WIDTH];
+        for i in 0..subband_width {
+            zz[2 * i] = h_dst[i];
+            zz[2 * i + 1] = h_dst[odd_base + i];
+        }
+        h_dst[..total_width].copy_from_slice(&zz[..total_width]);
+
+
+        hl = &hl[subband_width..];
+        lh = &lh[subband_width..];
+        hh = &hh[subband_width..];
+        ll = &ll[subband_width..];
+
+        l_dst = &mut l_dst[total_width..];
+        h_dst = &mut h_dst[total_width..];
+    }
+}
+
+// Inverse DWT vertical pass.
+fn inverse_vertical(mut buffer: &mut [i16], mut temp_buffer: &[i16], subband_width: usize) {
+    let total_width = subband_width * 2;
+
+    for _ in 0..total_width {
+        buffer[0] = i32_to_i16_possible_truncation(
+            i32::from(temp_buffer[0]) - ((i32::from(temp_buffer[subband_width * total_width]) * 2 + 1) >> 1),
+        );
+
+        let mut l = temp_buffer;
+        let mut lh = &temp_buffer[(subband_width - 1) * total_width..];
+        let mut h = &temp_buffer[subband_width * total_width..];
+        let mut dst = &mut *buffer;
+
+        for _ in 1..subband_width {
+            l = &l[total_width..];
+            lh = &lh[total_width..];
+            h = &h[total_width..];
+
+            // Even coefficients
+            dst[2 * total_width] =
+                i32_to_i16_possible_truncation(i32::from(l[0]) - ((i32::from(lh[0]) + i32::from(h[0]) + 1) >> 1));
+
+            // Odd coefficients
+            dst[total_width] = i32_to_i16_possible_truncation(
+                i32::from(lh[0] << 1) + ((i32::from(dst[0]) + i32::from(dst[2 * total_width])) >> 1),
+            );
+
+            dst = &mut dst[2 * total_width..];
+        }
+
+        dst[total_width] = i32_to_i16_possible_truncation(
+            i32::from(lh[total_width] << 1) + ((i32::from(dst[0]) + i32::from(dst[0])) >> 1),
+        );
+
+        temp_buffer = &temp_buffer[1..];
+        buffer = &mut buffer[1..];
     }
 }
 
