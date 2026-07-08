@@ -2871,6 +2871,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironrdp-replay-bench"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "ironrdp",
+ "ironrdp-replay-core",
+ "ironrdp-tokio",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "ironrdp-replay-core"
+version = "0.0.0"
+dependencies = [
+ "crc32fast",
+ "ironrdp",
+]
+
+[[package]]
 name = "ironrdp-server"
 version = "0.12.0"
 dependencies = [
