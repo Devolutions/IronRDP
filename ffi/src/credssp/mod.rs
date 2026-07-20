@@ -4,8 +4,6 @@ pub mod network;
 #[diplomat::bridge]
 pub mod ffi {
 
-    use ironrdp::connector::SecurityConnector as _;
-
     use super::network::ffi::{ClientState, CredsspProcessGenerator};
     use crate::connector::ffi::{ClientConnector, PduHint};
     use crate::connector::result::ffi::Written;

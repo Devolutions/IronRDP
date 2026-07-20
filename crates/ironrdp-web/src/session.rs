@@ -19,7 +19,7 @@ use ironrdp::cliprdr::backend::ClipboardMessage;
 use ironrdp::cliprdr::pdu::{FileContentsFlags, FileContentsRequest, FileContentsResponse, FileDescriptor};
 use ironrdp::connector::connection_activation::ConnectionActivationState;
 use ironrdp::connector::credssp::KerberosConfig;
-use ironrdp::connector::{self, ClientConnector, Credentials, PreconnectionBlobPayload, SecurityConnector};
+use ironrdp::connector::{self, ClientConnector, Credentials, PreconnectionBlobPayload, Sequence as _};
 use ironrdp::displaycontrol::client::DisplayControlClient;
 use ironrdp::dvc::DrdynvcClient;
 use ironrdp::graphics::image_processing::PixelFormat;
@@ -1659,7 +1659,7 @@ async fn connect(
 
 async fn connect_rdcleanpath<S>(
     framed: &mut ironrdp_futures::Framed<S>,
-    connector: &mut dyn SecurityConnector,
+    connector: &mut ClientConnector,
     destination: String,
     proxy_auth_token: String,
     pcb: &Option<PreconnectionBlobPayload>,

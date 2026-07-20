@@ -2,7 +2,7 @@ use ironrdp_connector::credssp::{CredsspProcessGenerator, CredsspSequence, Kerbe
 use ironrdp_connector::sspi::credssp::ClientState;
 use ironrdp_connector::sspi::generator::GeneratorState;
 use ironrdp_connector::{
-    ClientConnector, ConnectionResult, ConnectorError, ConnectorResult, SecurityConnector, ServerName, general_err,
+    ClientConnector, ConnectionResult, ConnectorError, ConnectorResult, Sequence as _, ServerName, general_err,
 };
 use ironrdp_core::WriteBuf;
 use tracing::{debug, info, instrument, trace};
@@ -14,10 +14,7 @@ use crate::{NetworkClient, single_sequence_step};
 pub struct ShouldUpgrade;
 
 #[instrument(skip_all)]
-pub async fn connect_begin<S>(
-    framed: &mut Framed<S>,
-    connector: &mut dyn SecurityConnector,
-) -> ConnectorResult<ShouldUpgrade>
+pub async fn connect_begin<S>(framed: &mut Framed<S>, connector: &mut ClientConnector) -> ConnectorResult<ShouldUpgrade>
 where
     S: Sync + FramedRead + FramedWrite,
 {
@@ -35,7 +32,7 @@ where
 /// # Panics
 ///
 /// Panics if the connector is not waiting for the enhanced security upgrade.
-pub fn skip_connect_begin(connector: &mut dyn SecurityConnector) -> ShouldUpgrade {
+pub fn skip_connect_begin(connector: &mut ClientConnector) -> ShouldUpgrade {
     assert!(connector.should_perform_security_upgrade());
     ShouldUpgrade
 }
@@ -44,7 +41,7 @@ pub fn skip_connect_begin(connector: &mut dyn SecurityConnector) -> ShouldUpgrad
 pub struct Upgraded;
 
 #[instrument(skip_all)]
-pub fn mark_as_upgraded(_: ShouldUpgrade, connector: &mut dyn SecurityConnector) -> Upgraded {
+pub fn mark_as_upgraded(_: ShouldUpgrade, connector: &mut ClientConnector) -> Upgraded {
     trace!("Marked as upgraded");
     connector.mark_security_upgrade_as_done();
     Upgraded
@@ -61,7 +58,7 @@ pub struct CredsspFinished {
 #[instrument(skip_all)]
 pub async fn perform_credssp<S, N>(
     _: Upgraded,
-    connector: &mut dyn SecurityConnector,
+    connector: &mut ClientConnector,
     framed: &mut Framed<S>,
     server_name: ServerName,
     server_public_key: Vec<u8>,
@@ -135,7 +132,7 @@ async fn resolve_generator<N: NetworkClient>(
 
 #[instrument(level = "trace", skip_all)]
 async fn perform_credssp_step<S, N>(
-    connector: &mut dyn SecurityConnector,
+    connector: &mut ClientConnector,
     framed: &mut Framed<S>,
     network_client: &mut N,
     buf: &mut WriteBuf,

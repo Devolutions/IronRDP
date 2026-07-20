@@ -16,7 +16,7 @@ use core::fmt;
 use std::sync::Arc;
 
 use ironrdp_core::{Encode, WriteBuf, encode_buf, encode_vec};
-use ironrdp_pdu::nego::{NegoRequestData, SecurityProtocol};
+use ironrdp_pdu::nego::NegoRequestData;
 use ironrdp_pdu::rdp::capability_sets::{self, BitmapCodecs};
 use ironrdp_pdu::rdp::client_info::{self, PerformanceFlags, TimezoneInfo};
 use ironrdp_pdu::x224::X224;
@@ -472,35 +472,6 @@ pub enum Effect {
     SecurityUpgrade,
     /// The driver should run the CredSSP exchange.
     Credssp,
-}
-
-/// A connection sequence whose security phases (TLS upgrade, CredSSP) are driven externally.
-///
-/// The async/blocking drivers use this to run the pre-connection phases the same way for the
-/// standard [`ClientConnector`] and alternate front-ends like the vmconnect connector, which
-/// performs these phases before X.224 negotiation instead of after.
-pub trait SecurityConnector: Sequence {
-    fn should_perform_security_upgrade(&self) -> bool;
-
-    /// # Panics
-    ///
-    /// Panics if the connector is not waiting for the enhanced security upgrade.
-    fn mark_security_upgrade_as_done(&mut self);
-
-    fn should_perform_credssp(&self) -> bool;
-
-    /// The security protocol whose CredSSP semantics apply, while CredSSP is pending.
-    ///
-    /// For the standard connector this is the negotiated protocol. For vmconnect, CredSSP runs
-    /// before negotiation, so this is the plain HYBRID semantics the host expects there.
-    fn credssp_protocol(&self) -> Option<SecurityProtocol>;
-
-    /// # Panics
-    ///
-    /// Panics if the connector is not waiting for CredSSP.
-    fn mark_credssp_as_done(&mut self);
-
-    fn config(&self) -> &Config;
 }
 
 /// How a preconnection blob payload should be interpreted.

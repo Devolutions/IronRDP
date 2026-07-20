@@ -325,16 +325,19 @@ fn connect(
     let mut upgraded_framed = ironrdp_blocking::Framed::new(upgraded_stream);
 
     let mut network_client = ReqwestNetworkClient;
-    let connection_result = ironrdp_blocking::connect_finalize(
+    let credssp_finished = ironrdp_blocking::perform_credssp(
         upgraded,
-        connector,
+        &mut connector,
         &mut upgraded_framed,
-        &mut network_client,
         server_name.into(),
         server_public_key,
+        &mut network_client,
         None,
     )
-    .context("finalize connection")?;
+    .context("perform CredSSP")?;
+
+    let connection_result = ironrdp_blocking::connect_finalize(credssp_finished, &mut upgraded_framed, connector)
+        .context("finalize connection")?;
 
     Ok((connection_result, upgraded_framed))
 }

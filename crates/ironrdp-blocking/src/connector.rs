@@ -5,8 +5,7 @@ use ironrdp_connector::sspi::credssp::ClientState;
 use ironrdp_connector::sspi::generator::GeneratorState;
 use ironrdp_connector::sspi::network_client::NetworkClient;
 use ironrdp_connector::{
-    ClientConnector, ConnectionResult, ConnectorError, ConnectorResult, SecurityConnector, Sequence, ServerName,
-    general_err,
+    ClientConnector, ConnectionResult, ConnectorError, ConnectorResult, Sequence, ServerName, general_err,
 };
 use ironrdp_core::WriteBuf;
 use tracing::{debug, info, instrument, trace};
@@ -17,7 +16,7 @@ use crate::framed::Framed;
 pub struct ShouldUpgrade;
 
 #[instrument(skip_all)]
-pub fn connect_begin<S>(framed: &mut Framed<S>, connector: &mut dyn SecurityConnector) -> ConnectorResult<ShouldUpgrade>
+pub fn connect_begin<S>(framed: &mut Framed<S>, connector: &mut ClientConnector) -> ConnectorResult<ShouldUpgrade>
 where
     S: Sync + Read + Write,
 {
@@ -35,7 +34,7 @@ where
 /// # Panics
 ///
 /// Panics if the connector is not waiting for the enhanced security upgrade.
-pub fn skip_connect_begin(connector: &mut dyn SecurityConnector) -> ShouldUpgrade {
+pub fn skip_connect_begin(connector: &mut ClientConnector) -> ShouldUpgrade {
     assert!(connector.should_perform_security_upgrade());
     ShouldUpgrade
 }
@@ -44,32 +43,39 @@ pub fn skip_connect_begin(connector: &mut dyn SecurityConnector) -> ShouldUpgrad
 pub struct Upgraded;
 
 #[instrument(skip_all)]
-pub fn mark_as_upgraded(_: ShouldUpgrade, connector: &mut dyn SecurityConnector) -> Upgraded {
+pub fn mark_as_upgraded(_: ShouldUpgrade, connector: &mut ClientConnector) -> Upgraded {
     trace!("Marked as upgraded");
     connector.mark_security_upgrade_as_done();
     Upgraded
 }
 
+/// Move-only token proving CredSSP finished, threaded into [`connect_finalize`].
+///
+/// The `write_buf` it carries is only kept so [`connect_finalize`] can reuse the allocation; its
+/// contents are not meaningful (the buffer is cleared on entry).
+pub struct CredsspFinished {
+    write_buf: WriteBuf,
+}
+
 #[instrument(skip_all)]
-pub fn connect_finalize<S>(
+pub fn perform_credssp<S, N>(
     _: Upgraded,
-    mut connector: ClientConnector,
+    connector: &mut ClientConnector,
     framed: &mut Framed<S>,
-    network_client: &mut impl NetworkClient,
     server_name: ServerName,
     server_public_key: Vec<u8>,
+    network_client: &mut N,
     kerberos_config: Option<KerberosConfig>,
-) -> ConnectorResult<ConnectionResult>
+) -> ConnectorResult<CredsspFinished>
 where
     S: Read + Write,
+    N: NetworkClient,
 {
     let mut buf = WriteBuf::new();
 
-    debug!("CredSSP procedure");
-
     if connector.should_perform_credssp() {
         perform_credssp_step(
-            &mut connector,
+            connector,
             framed,
             network_client,
             &mut buf,
@@ -79,8 +85,19 @@ where
         )?;
     }
 
-    debug!("Remaining of connection sequence");
+    Ok(CredsspFinished { write_buf: buf })
+}
 
+#[instrument(skip_all)]
+pub fn connect_finalize<S>(
+    CredsspFinished { write_buf: mut buf }: CredsspFinished,
+    framed: &mut Framed<S>,
+    mut connector: ClientConnector,
+) -> ConnectorResult<ConnectionResult>
+where
+    S: Read + Write,
+{
+    buf.clear();
     let result = loop {
         single_sequence_step(framed, &mut connector, &mut buf)?;
 

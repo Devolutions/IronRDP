@@ -4,7 +4,7 @@ use core::time::Duration;
 use std::sync::Arc;
 
 use ironrdp_connector::connection_activation::ConnectionActivationState;
-use ironrdp_connector::{ClientConnector, ConnectionResult, ConnectorResult, SecurityConnector};
+use ironrdp_connector::{ClientConnector, ConnectionResult, ConnectorResult, Sequence as _};
 use ironrdp_core::WriteBuf;
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_displaycontrol::pdu::MonitorLayoutEntry;
@@ -650,7 +650,7 @@ where
 /// Runs `connect_begin` and the TLS upgrade, shared by the standard and vmconnect paths.
 async fn security_upgrade<S>(
     mut framed: ironrdp_tokio::TokioFramed<S>,
-    connector: &mut dyn SecurityConnector,
+    connector: &mut ClientConnector,
     config: &Config,
 ) -> ConnectorResult<(ironrdp_tokio::Upgraded, UpgradedFramed, Vec<u8>)>
 where
@@ -692,7 +692,7 @@ where
 
 async fn rdcleanpath_handshake<S>(
     framed: &mut Framed<S>,
-    connector: &mut dyn SecurityConnector,
+    connector: &mut ClientConnector,
     destination: String,
     proxy_auth_token: String,
     pcb: Option<&PreconnectionBlobPayload>,

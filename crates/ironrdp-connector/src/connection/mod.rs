@@ -11,8 +11,8 @@ use ironrdp_svc::{StaticChannelSet, SvcClientProcessor};
 use self::phase::{ConnectionContext, Phase, PhaseKind, PhaseStep, ProfileKind, build_phase};
 use crate::connection_activation::ConnectionActivationFactory;
 use crate::{
-    Config, ConnectorError, ConnectorErrorExt as _, ConnectorResult, Credentials, DesktopSize, Effect,
-    SecurityConnector, Sequence, State, Written, general_err,
+    Config, ConnectorError, ConnectorErrorExt as _, ConnectorResult, Credentials, DesktopSize, Effect, Sequence, State,
+    Written, general_err,
 };
 
 #[derive(Debug)]
@@ -336,24 +336,32 @@ impl ClientConnector {
         self.current = build_phase(kind, &self.ctx);
         Ok(())
     }
-}
 
-impl SecurityConnector for ClientConnector {
-    fn should_perform_security_upgrade(&self) -> bool {
+    // The security phases (TLS upgrade, CredSSP) of the connection sequence are driven externally
+    // by the async/blocking drivers; these methods are how a driver inspects and advances them.
+
+    pub fn should_perform_security_upgrade(&self) -> bool {
         self.current.effect(&self.ctx) == Effect::SecurityUpgrade
     }
 
-    fn mark_security_upgrade_as_done(&mut self) {
+    /// # Panics
+    ///
+    /// Panics if the connector is not waiting for the enhanced security upgrade.
+    pub fn mark_security_upgrade_as_done(&mut self) {
         assert!(self.should_perform_security_upgrade());
         self.step(&[], &mut WriteBuf::new()).expect("transition to next state");
         debug_assert!(!self.should_perform_security_upgrade());
     }
 
-    fn should_perform_credssp(&self) -> bool {
+    pub fn should_perform_credssp(&self) -> bool {
         self.current.effect(&self.ctx) == Effect::Credssp
     }
 
-    fn credssp_protocol(&self) -> Option<nego::SecurityProtocol> {
+    /// The security protocol whose CredSSP semantics apply, while CredSSP is pending.
+    ///
+    /// For the standard connector this is the negotiated protocol. For vmconnect, CredSSP runs
+    /// before negotiation, so this is the plain HYBRID semantics the host expects there.
+    pub fn credssp_protocol(&self) -> Option<nego::SecurityProtocol> {
         if self.should_perform_credssp() {
             self.current.credssp_protocol(&self.ctx)
         } else {
@@ -361,14 +369,17 @@ impl SecurityConnector for ClientConnector {
         }
     }
 
-    fn mark_credssp_as_done(&mut self) {
+    /// # Panics
+    ///
+    /// Panics if the connector is not waiting for CredSSP.
+    pub fn mark_credssp_as_done(&mut self) {
         assert!(self.should_perform_credssp());
         let res = self.step(&[], &mut WriteBuf::new()).expect("transition to next state");
         debug_assert!(!self.should_perform_credssp());
         assert_eq!(res, Written::Nothing);
     }
 
-    fn config(&self) -> &Config {
+    pub fn config(&self) -> &Config {
         &self.ctx.config
     }
 }
