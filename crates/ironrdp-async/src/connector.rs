@@ -80,7 +80,7 @@ where
     let result = loop {
         single_sequence_step(framed, &mut connector, &mut buf).await?;
 
-        if let ClientConnectorState::Connected { result } = connector.state {
+        if let Some(result) = connector.take_result() {
             break result;
         }
     };

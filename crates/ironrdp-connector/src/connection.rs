@@ -185,6 +185,20 @@ impl ClientConnector {
             .and_then(|channel| channel.channel_processor_downcast_mut())
     }
 
+    /// Takes the [`ConnectionResult`] out once the sequence has reached its terminal state.
+    ///
+    /// Returns `None` while the connection is still in progress. This lets drivers detect
+    /// completion without reaching into the `state` field.
+    pub fn take_result(&mut self) -> Option<ConnectionResult> {
+        match mem::take(&mut self.state) {
+            ClientConnectorState::Connected { result } => Some(result),
+            other => {
+                self.state = other;
+                None
+            }
+        }
+    }
+
     pub fn should_perform_security_upgrade(&self) -> bool {
         matches!(self.state, ClientConnectorState::EnhancedSecurityUpgrade { .. })
     }
