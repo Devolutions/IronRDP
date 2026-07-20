@@ -58,6 +58,10 @@ pub struct Config {
     pub(crate) connector: ironrdp_connector::Config,
     pub(crate) destination: Destination,
     pub(crate) transport: Transport,
+
+    /// Hyper-V VM GUID for a vmconnect connection. When set (Direct transport only), the client
+    /// runs the reordered vmconnect handshake against the Hyper-V host instead of a plain RDP one.
+    pub(crate) vm_id: Option<String>,
     pub(crate) kerberos_config: Option<ironrdp_connector::credssp::KerberosConfig>,
     pub(crate) fake_events_interval: Option<Duration>,
     pub(crate) channels: ChannelConfig,
@@ -139,6 +143,7 @@ impl fmt::Debug for Config {
         s.field("connector", &self.connector);
         s.field("destination", &self.destination);
         s.field("transport", &self.transport);
+        s.field("vm_id", &self.vm_id);
         s.field("kerberos_config", &self.kerberos_config);
         s.field("fake_events_interval", &self.fake_events_interval);
         s.field("channels", &self.channels);
@@ -564,6 +569,7 @@ pub struct ConfigBuilder {
     work_dir: Option<String>,
 
     transport: TransportKind,
+    vm_id: Option<String>,
     rdcleanpath_token: Option<String>,
     kerberos_config: Option<ironrdp_connector::credssp::KerberosConfig>,
     fake_events_interval: Option<Duration>,
@@ -863,6 +869,16 @@ impl ConfigBuilder {
             }
         }
         self.transport = transport;
+        self
+    }
+
+    /// Enable Hyper-V vmconnect mode, targeting the VM identified by `vm_id` (its GUID).
+    ///
+    /// Only honored with the Direct transport. The client sends a Preconnection Blob with the VM
+    /// GUID, then runs the reordered vmconnect handshake (TLS → CredSSP → X.224) against the host.
+    #[must_use]
+    pub fn with_vmconnect(mut self, vm_id: impl Into<String>) -> Self {
+        self.vm_id = Some(vm_id.into());
         self
     }
 
@@ -1196,6 +1212,7 @@ impl ConfigBuilder {
             connector,
             destination: self.destination.context("server address is required")?,
             transport,
+            vm_id: self.vm_id,
             kerberos_config,
             fake_events_interval: self.fake_events_interval,
             channels: self.channels,

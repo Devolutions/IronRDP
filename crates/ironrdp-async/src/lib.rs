@@ -5,6 +5,7 @@ pub use bytes;
 
 mod connector;
 mod framed;
+mod pcb;
 mod session;
 
 use ironrdp_connector::ConnectorResult;
@@ -12,6 +13,7 @@ use ironrdp_connector::sspi::generator::NetworkRequest;
 
 pub use self::connector::*;
 pub use self::framed::*;
+pub use self::pcb::*;
 // pub use self::session::*;
 
 pub trait NetworkClient {

@@ -2,10 +2,11 @@ use ironrdp_connector::credssp::{CredsspProcessGenerator, CredsspSequence, Kerbe
 use ironrdp_connector::sspi::credssp::ClientState;
 use ironrdp_connector::sspi::generator::GeneratorState;
 use ironrdp_connector::{
-    ClientConnector, ClientConnectorState, ConnectionResult, ConnectorError, ConnectorResult, ServerName, State as _,
+    ClientConnector, ClientConnectorState, ConnectionResult, ConnectorError, ConnectorResult, Credentials, ServerName,
     general_err,
 };
 use ironrdp_core::WriteBuf;
+use ironrdp_pdu::nego::SecurityProtocol;
 use tracing::{debug, info, instrument, trace};
 
 use crate::framed::{Framed, FramedRead, FramedWrite};
@@ -69,7 +70,6 @@ where
             &mut connector,
             framed,
             network_client,
-            &mut buf,
             server_name,
             server_public_key,
             kerberos_config,
@@ -115,7 +115,6 @@ async fn perform_credssp_step<S, N>(
     connector: &mut ClientConnector,
     framed: &mut Framed<S>,
     network_client: &mut N,
-    buf: &mut WriteBuf,
     server_name: ServerName,
     server_public_key: Vec<u8>,
     kerberos_config: Option<KerberosConfig>,
@@ -131,10 +130,54 @@ where
         _ => return Err(general_err!("invalid connector state for CredSSP sequence")),
     };
 
-    let (mut sequence, mut ts_request) = CredsspSequence::init(
+    perform_credssp(
+        framed,
         connector.config.credentials.clone(),
         connector.config.domain.as_deref(),
         selected_protocol,
+        server_name,
+        server_public_key,
+        network_client,
+        kerberos_config,
+    )
+    .await?;
+
+    connector.mark_credssp_as_done();
+
+    Ok(())
+}
+
+/// Runs the CredSSP authentication sequence to completion over `framed`.
+///
+/// This is the connector-agnostic core of the CredSSP exchange: it takes the credentials and
+/// negotiated protocol explicitly rather than reading them off a `ClientConnector`, so callers
+/// that drive a non-standard sequence (e.g. Hyper-V vmconnect, which runs CredSSP before X.224
+/// negotiation) can reuse it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CredSSP needs all of the credentials, protocol, server identity, and network client up front"
+)]
+#[instrument(level = "trace", skip_all)]
+pub async fn perform_credssp<S, N>(
+    framed: &mut Framed<S>,
+    credentials: Credentials,
+    domain: Option<&str>,
+    protocol: SecurityProtocol,
+    server_name: ServerName,
+    server_public_key: Vec<u8>,
+    network_client: &mut N,
+    kerberos_config: Option<KerberosConfig>,
+) -> ConnectorResult<()>
+where
+    S: FramedRead + FramedWrite,
+    N: NetworkClient,
+{
+    let mut buf = WriteBuf::new();
+
+    let (mut sequence, mut ts_request) = CredsspSequence::init(
+        credentials,
+        domain,
+        protocol,
         server_name,
         server_public_key,
         kerberos_config,
@@ -148,7 +191,7 @@ where
         }; // drop generator
 
         buf.clear();
-        let written = sequence.handle_process_result(client_state, buf)?;
+        let written = sequence.handle_process_result(client_state, &mut buf)?;
 
         if let Some(response_len) = written.size() {
             let response = &buf[..response_len];
@@ -163,11 +206,7 @@ where
             break;
         };
 
-        debug!(
-            connector.state = connector.state.name(),
-            hint = ?next_pdu_hint,
-            "Wait for PDU"
-        );
+        debug!(hint = ?next_pdu_hint, "Wait for PDU");
 
         let pdu = framed
             .read_by_hint(next_pdu_hint)
@@ -182,8 +221,6 @@ where
             break;
         }
     }
-
-    connector.mark_credssp_as_done();
 
     Ok(())
 }

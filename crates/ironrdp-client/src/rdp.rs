@@ -22,7 +22,10 @@ use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStageBuilder, ActiveStageOutput, GracefulDisconnectReason, SessionResult, fast_path};
 use ironrdp_svc::SvcMessage;
 use ironrdp_tokio::reqwest::ReqwestNetworkClient;
-use ironrdp_tokio::{FramedWrite, single_sequence_step_read, split_tokio_framed};
+use ironrdp_tokio::{
+    Framed, FramedRead, FramedWrite, perform_credssp, send_pcb, single_sequence_step, single_sequence_step_read,
+    split_tokio_framed,
+};
 use smallvec::SmallVec;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -190,7 +193,12 @@ impl RdpClient {
         loop {
             let (connection_result, framed) = match &self.config.transport {
                 Transport::Direct => {
-                    match connect_direct(&self.config, &self.input_event_sender, cliprdr_factory).await {
+                    let attempt = if self.config.vm_id.is_some() {
+                        connect_vmconnect_direct(&self.config, &self.input_event_sender, cliprdr_factory).await
+                    } else {
+                        connect_direct(&self.config, &self.input_event_sender, cliprdr_factory).await
+                    };
+                    match attempt {
                         Ok(r) => r,
                         Err(e) => {
                             let _ = self
@@ -447,6 +455,139 @@ async fn connect_direct(
     tls_handshake_and_finalize(framed, connector, config).await
 }
 
+/// Security protocols advertised in the vmconnect X.224 negotiation.
+///
+/// MS-RDPBCGR 5.4.2.2 "Direct Approach" requires a Hyper-V host to select PROTOCOL_HYBRID, so we
+/// advertise the HYBRID family and reject any other selection below.
+const HYPERV_SECURITY_PROTOCOL: ironrdp_pdu::nego::SecurityProtocol = ironrdp_pdu::nego::SecurityProtocol::HYBRID_EX
+    .union(ironrdp_pdu::nego::SecurityProtocol::SSL)
+    .union(ironrdp_pdu::nego::SecurityProtocol::HYBRID);
+
+/// Performs the vmconnect X.224 negotiation over an already TLS-upgraded, CredSSP-authenticated
+/// stream: sends a Connection Request advertising the HYBRID family and requires the host to
+/// select exactly PROTOCOL_HYBRID.
+pub async fn vmconnect_negotiate<S>(
+    framed: &mut Framed<S>,
+    cookie_username: &str,
+) -> ConnectorResult<ironrdp_pdu::nego::SecurityProtocol>
+where
+    S: FramedRead + FramedWrite,
+{
+    use ironrdp_pdu::nego::{ConnectionConfirm, ConnectionRequest, NegoRequestData, RequestFlags, SecurityProtocol};
+    use ironrdp_pdu::x224::X224;
+
+    let request = X224(ConnectionRequest {
+        nego_data: Some(NegoRequestData::cookie(cookie_username.to_owned())),
+        flags: RequestFlags::empty(),
+        protocol: HYPERV_SECURITY_PROTOCOL,
+    });
+
+    let encoded =
+        ironrdp_core::encode_vec(&request).map_err(|e| ironrdp_connector::custom_err!("encode X.224 request", e))?;
+    framed
+        .write_all(&encoded)
+        .await
+        .map_err(|e| ironrdp_connector::custom_err!("write X.224 request", e))?;
+
+    let response = framed
+        .read_by_hint(&ironrdp_pdu::X224_HINT)
+        .await
+        .map_err(|e| ironrdp_connector::custom_err!("read X.224 confirm", e))?;
+
+    let confirm = ironrdp_core::decode::<X224<ConnectionConfirm>>(&response)
+        .map_err(|e| ironrdp_connector::custom_err!("decode X.224 confirm", e))?;
+
+    match confirm.0 {
+        ConnectionConfirm::Failure { code } => Err(ironrdp_connector::ConnectorError::new(
+            "vmconnect negotiation failed",
+            ironrdp_connector::ConnectorErrorKind::Negotiation(ironrdp_connector::NegotiationFailure::from(code)),
+        )),
+        ConnectionConfirm::Response { protocol, .. } => {
+            if protocol == SecurityProtocol::HYBRID {
+                Ok(protocol)
+            } else {
+                Err(ironrdp_connector::reason_err!(
+                    "vmconnect negotiation",
+                    "Hyper-V host selected {protocol} but PROTOCOL_HYBRID is required"
+                ))
+            }
+        }
+    }
+}
+
+/// Hyper-V vmconnect Direct connection: Preconnection Blob → TLS → CredSSP → X.224 → finalize.
+async fn connect_vmconnect_direct(
+    config: &Config,
+    input_sender: &mpsc::UnboundedSender<RdpInputEvent>,
+    cliprdr_factory: CliprdrFactoryRef<'_>,
+) -> ConnectorResult<(ConnectionResult, UpgradedFramed)> {
+    use ironrdp_connector::ClientConnectorState;
+
+    let vm_id = config
+        .vm_id
+        .clone()
+        .ok_or_else(|| ironrdp_connector::general_err!("vmconnect path entered without a VM id"))?;
+
+    let dest = config.destination.to_string();
+    let stream = TcpStream::connect(&dest)
+        .await
+        .map_err(|e| ironrdp_connector::custom_err!("TCP connect", e))?;
+    let client_addr = stream
+        .local_addr()
+        .map_err(|e| ironrdp_connector::custom_err!("get socket local address", e))?;
+    let mut framed = ironrdp_tokio::TokioFramed::new(stream);
+
+    // The VM GUID must reach the Hyper-V host before the handshake so it can route to the console.
+    send_pcb(&mut framed, vm_id).await?;
+
+    // TLS upgrade against the Hyper-V host.
+    let (initial_stream, leftover_bytes) = framed.into_inner();
+    let (tls_stream, tls_cert) = ironrdp_tls::upgrade(initial_stream, config.destination.name())
+        .await
+        .map_err(|e| ironrdp_connector::custom_err!("TLS upgrade", e))?;
+    let erased_stream: Box<dyn AsyncReadWrite + Unpin + Send + Sync> = Box::new(tls_stream);
+    let mut upgraded_framed = ironrdp_tokio::TokioFramed::new_with_leftover(erased_stream, leftover_bytes);
+    let server_public_key = ironrdp_tls::extract_tls_server_public_key(&tls_cert)
+        .ok_or_else(|| ironrdp_connector::general_err!("unable to extract tls server public key"))?
+        .to_owned();
+
+    // CredSSP (NTLM, forced HYBRID) against the host, before X.224 negotiation.
+    perform_credssp(
+        &mut upgraded_framed,
+        config.connector.credentials.clone(),
+        config.connector.domain.as_deref(),
+        ironrdp_pdu::nego::SecurityProtocol::HYBRID,
+        (&config.destination).into(),
+        server_public_key,
+        &mut ReqwestNetworkClient::new(),
+        None,
+    )
+    .await?;
+
+    let username = match &config.connector.credentials {
+        ironrdp_connector::Credentials::UsernamePassword { username, .. } => username.clone(),
+        _ => String::new(),
+    };
+    let selected = vmconnect_negotiate(&mut upgraded_framed, &username).await?;
+
+    // Build the standard connector and jump it straight past X.224 into the settings exchange,
+    // reusing the protocol the host just selected.
+    let mut connector = build_connector(config, client_addr, input_sender, cliprdr_factory);
+    connector.state = ClientConnectorState::BasicSettingsExchangeSendInitial {
+        selected_protocol: selected,
+    };
+
+    let mut buf = WriteBuf::new();
+    let connection_result = loop {
+        single_sequence_step(&mut upgraded_framed, &mut connector, &mut buf).await?;
+        if let ClientConnectorState::Connected { result } = connector.state {
+            break result;
+        }
+    };
+
+    Ok((connection_result, upgraded_framed))
+}
+
 /// RDS gateway TCP → gateway auth → TLS connection.
 #[cfg(feature = "gateway")]
 async fn connect_gateway(
@@ -576,14 +717,14 @@ where
 // ── RDCleanPath handshake ─────────────────────────────────────────────────────
 
 async fn rdcleanpath_handshake<S>(
-    framed: &mut ironrdp_tokio::Framed<S>,
+    framed: &mut Framed<S>,
     connector: &mut ironrdp_connector::ClientConnector,
     destination: String,
     proxy_auth_token: String,
     pcb: Option<String>,
 ) -> ConnectorResult<(ironrdp_tokio::Upgraded, Vec<u8>)>
 where
-    S: ironrdp_tokio::FramedRead + FramedWrite,
+    S: FramedRead + FramedWrite,
 {
     use ironrdp_connector::Sequence as _;
     use x509_cert::der::Decode as _;
