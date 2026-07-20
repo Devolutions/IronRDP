@@ -23,10 +23,8 @@ use ironrdp_session::{ActiveStageBuilder, ActiveStageOutput, GracefulDisconnectR
 use ironrdp_svc::SvcMessage;
 use ironrdp_tokio::reqwest::ReqwestNetworkClient;
 use ironrdp_tokio::{
-    Framed, FramedRead, FramedWrite, mark_pcb_sent_by_rdcleanpath, perform_credssp, send_pcb,
-    single_sequence_step_read, split_tokio_framed,
+    Framed, FramedRead, FramedWrite, perform_credssp, send_pcb, single_sequence_step_read, split_tokio_framed,
 };
-use ironrdp_vmconnect::{VmClientConnector, run_until_handover};
 use smallvec::SmallVec;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -285,7 +283,7 @@ fn build_connector(
     client_addr: SocketAddr,
     input_sender: &mpsc::UnboundedSender<RdpInputEvent>,
     cliprdr_factory: CliprdrFactoryRef<'_>,
-) -> ClientConnector {
+) -> ConnectorResult<ClientConnector> {
     // `input_sender` is only consumed by the optional DVC wirings below, and `cliprdr_factory`
     // only by the optional CLIPRDR attachment; discard them explicitly when those are compiled out.
     #[cfg(not(any(feature = "dvc-pipe-proxy", all(windows, feature = "dvc-com-plugin"))))]
@@ -380,7 +378,14 @@ fn build_connector(
         });
     }
 
-    let mut connector = ClientConnector::new(connector_config, client_addr).with_static_channel(drdynvc);
+    // vmconnect is a different phase ordering of the same connector; the transport layer still
+    // delivers the VM ID as a preconnection blob (direct: `send_pcb`; RDCleanPath: the request's
+    // pcb field), so the choice of profile is driven entirely by the configured pcb payload.
+    let base = match config.pcb() {
+        Some(PreconnectionBlobPayload::VmConnect(_)) => ClientConnector::new_vmconnect(connector_config, client_addr)?,
+        _ => ClientConnector::new(connector_config, client_addr),
+    };
+    let mut connector = base.with_static_channel(drdynvc);
 
     // Attach RDPSND (audio).
     #[cfg(feature = "sound")]
@@ -421,7 +426,7 @@ fn build_connector(
         attach_sc(&mut connector, &config.properties);
     }
 
-    connector
+    Ok(connector)
 }
 
 // ── Transport-specific connect helpers ────────────────────────────────────────
@@ -445,7 +450,7 @@ async fn connect_direct(
         .map_err(|e| ironrdp_connector::custom_err!("get socket local address", e))?;
     let framed = ironrdp_tokio::TokioFramed::new(stream);
 
-    let connector = build_connector(config, client_addr, input_sender, cliprdr_factory);
+    let connector = build_connector(config, client_addr, input_sender, cliprdr_factory)?;
 
     tls_handshake_and_finalize(framed, connector, config).await
 }
@@ -475,7 +480,7 @@ async fn connect_gateway(
 
     let framed = ironrdp_tokio::TokioFramed::new(gw_stream);
 
-    let connector = build_connector(config, client_addr, input_sender, cliprdr_factory);
+    let connector = build_connector(config, client_addr, input_sender, cliprdr_factory)?;
 
     tls_handshake_and_finalize(framed, connector, config).await
 }
@@ -509,24 +514,30 @@ async fn connect_rdcleanpath_transport(
     let ws = crate::ws::websocket_compat(ws);
     let mut framed = ironrdp_tokio::TokioFramed::new(ws);
 
-    let mut connector = build_connector(config, client_addr, input_sender, cliprdr_factory);
+    let mut connector = build_connector(config, client_addr, input_sender, cliprdr_factory)?;
 
     let destination = config.destination.to_string();
 
     match config.pcb() {
         Some(PreconnectionBlobPayload::VmConnect(_)) => {
             // The gateway forwards the VM ID as a preconnection blob, so the vmconnect
-            // pre-connection sequence (CredSSP first, then X.224) runs through the tunnel.
-            let mut vm = VmClientConnector::take_over(mark_pcb_sent_by_rdcleanpath(), connector)?;
-
-            let (upgraded, server_public_key) =
-                rdcleanpath_handshake(&mut framed, &mut vm, destination, rdcp.auth_token.clone(), config.pcb()).await?;
+            // pre-connection sequence (CredSSP first, then X.224) runs through the tunnel. The
+            // connector is already walking the vmconnect profile, so the RDCleanPath request
+            // carries no X.224 request and X.224 negotiation runs inline during finalize.
+            let (upgraded, server_public_key) = rdcleanpath_handshake(
+                &mut framed,
+                &mut connector,
+                destination,
+                rdcp.auth_token.clone(),
+                config.pcb(),
+            )
+            .await?;
 
             let mut upgraded_framed = erase_framed(framed);
 
             let credssp_finished = perform_credssp(
                 upgraded,
-                &mut vm,
+                &mut connector,
                 &mut upgraded_framed,
                 (&config.destination).into(),
                 server_public_key,
@@ -534,8 +545,6 @@ async fn connect_rdcleanpath_transport(
                 None, // vmconnect CredSSP is NTLM-only
             )
             .await?;
-
-            let connector = run_until_handover(&mut upgraded_framed, vm).await?;
 
             let connection_result =
                 ironrdp_tokio::connect_finalize(credssp_finished, &mut upgraded_framed, connector).await?;
@@ -586,15 +595,17 @@ where
     match config.pcb() {
         Some(PreconnectionBlobPayload::VmConnect(vm_id)) => {
             // A Hyper-V target expects the preconnection blob with the VM ID before anything
-            // else, then TLS + CredSSP against the host, and only then X.224 negotiation.
-            let pcb_sent = send_pcb(&mut framed, vm_id.to_owned()).await?;
-            let mut vm = VmClientConnector::take_over(pcb_sent, connector)?;
+            // else, then TLS + CredSSP against the host, and only then X.224 negotiation. The
+            // connector is already walking the vmconnect profile (parked at the security upgrade),
+            // so `connect_begin` performs no steps before the TLS boundary.
+            send_pcb(&mut framed, vm_id.to_owned()).await?;
 
-            let (upgraded, mut upgraded_framed, server_public_key) = security_upgrade(framed, &mut vm, config).await?;
+            let (upgraded, mut upgraded_framed, server_public_key) =
+                security_upgrade(framed, &mut connector, config).await?;
 
             let credssp_finished = perform_credssp(
                 upgraded,
-                &mut vm,
+                &mut connector,
                 &mut upgraded_framed,
                 (&config.destination).into(),
                 server_public_key,
@@ -602,8 +613,6 @@ where
                 None, // vmconnect CredSSP is NTLM-only
             )
             .await?;
-
-            let connector = run_until_handover(&mut upgraded_framed, vm).await?;
 
             let connection_result =
                 ironrdp_tokio::connect_finalize(credssp_finished, &mut upgraded_framed, connector).await?;

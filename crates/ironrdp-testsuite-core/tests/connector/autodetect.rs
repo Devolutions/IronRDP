@@ -9,7 +9,7 @@
 
 use std::borrow::Cow;
 
-use ironrdp_connector::{ClientConnector, ClientConnectorState, Credentials, DesktopSize, Sequence as _, Written};
+use ironrdp_connector::{ClientConnector, Credentials, DesktopSize, Sequence as _, Written};
 use ironrdp_core::{WriteBuf, encode_vec};
 use ironrdp_pdu::gcc;
 use ironrdp_pdu::mcs::{McsMessage, SendDataIndication};
@@ -70,13 +70,13 @@ fn test_config() -> ironrdp_connector::Config {
 /// A client connector parked in `ConnectTimeAutoDetection` with a negotiated
 /// message channel, ready to receive the first PDU of that phase.
 fn connect_time_autodetect_connector() -> ClientConnector {
-    let mut connector = ClientConnector::new(test_config(), "127.0.0.1:12345".parse().unwrap());
-    connector.state = ClientConnectorState::ConnectTimeAutoDetection {
-        io_channel_id: IO_CHANNEL_ID,
-        user_channel_id: USER_CHANNEL_ID,
-    };
-    connector.message_channel_id = Some(MESSAGE_CHANNEL_ID);
-    connector
+    ClientConnector::__seed_autodetect(
+        test_config(),
+        "127.0.0.1:12345".parse().unwrap(),
+        IO_CHANNEL_ID,
+        USER_CHANNEL_ID,
+        Some(MESSAGE_CHANNEL_ID),
+    )
 }
 
 /// Frame a server-to-client SendDataIndication on the given MCS channel.
@@ -101,8 +101,9 @@ fn connect_time_autodetect_request_is_answered_and_phase_continues() {
     let written = connector.step(&frame, &mut output).unwrap();
 
     assert!(written.size().is_some(), "an RTT request must produce a response frame");
-    assert!(
-        matches!(connector.state, ClientConnectorState::ConnectTimeAutoDetection { .. }),
+    assert_eq!(
+        connector.state().name(),
+        "ConnectTimeAutoDetection",
         "the connector keeps listening after answering an auto-detect request"
     );
 }
@@ -128,8 +129,9 @@ fn unrelated_message_channel_pdu_is_ignored_and_phase_continues() {
         Written::Nothing,
         "an unrelated message-channel PDU produces no response"
     );
-    assert!(
-        matches!(connector.state, ClientConnectorState::ConnectTimeAutoDetection { .. }),
+    assert_eq!(
+        connector.state().name(),
+        "ConnectTimeAutoDetection",
         "the connector keeps listening on the message channel"
     );
 }
@@ -141,7 +143,7 @@ fn first_licensing_pdu_leaves_autodetect_for_the_licensing_path() {
     // The first PDU that is not on the message channel is the licensing PDU on
     // the I/O channel. A STATUS_VALID_CLIENT license error completes licensing in
     // a single step ([MS-RDPELE] 3.1.5.3.1), so the connector advances out of
-    // auto-detection into multitransport bootstrapping.
+    // auto-detection straight into the activation (capabilities exchange) phase.
     let license = LicensePdu::LicensingErrorMessage(LicensingErrorMessage {
         license_header: LicenseHeader {
             security_header: BasicSecurityHeader {
@@ -162,11 +164,9 @@ fn first_licensing_pdu_leaves_autodetect_for_the_licensing_path() {
     let mut output = WriteBuf::new();
     connector.step(&frame, &mut output).unwrap();
 
-    assert!(
-        matches!(
-            connector.state,
-            ClientConnectorState::MultitransportBootstrapping { .. }
-        ),
+    assert_eq!(
+        connector.state().name(),
+        "CapabilitiesExchange",
         "a completed licensing exchange advances the connector out of auto-detection"
     );
 }

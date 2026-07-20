@@ -3,15 +3,11 @@ use ironrdp_pdu::pcb::PcbVersion;
 
 use crate::{Framed, FramedRead, FramedWrite};
 
-/// Proof that the preconnection blob reached the server, required to start a vmconnect sequence.
-///
-/// Obtained from [`send_pcb`] on a direct connection, or from [`mark_pcb_sent_by_rdcleanpath`]
-/// when a gateway forwards the blob on the client's behalf.
-#[non_exhaustive]
-pub struct PcbSent;
-
 /// Sends a v2 preconnection blob PDU carrying `payload` (e.g. a Hyper-V VM ID).
-pub async fn send_pcb<S>(framed: &mut Framed<S>, payload: String) -> ConnectorResult<PcbSent>
+///
+/// This must be written before the RDP handshake begins, so the server can route the connection
+/// (for vmconnect, to the target VM's console) before anything else is exchanged.
+pub async fn send_pcb<S>(framed: &mut Framed<S>, payload: String) -> ConnectorResult<()>
 where
     S: Sync + FramedRead + FramedWrite,
 {
@@ -29,10 +25,5 @@ where
         .await
         .map_err(|e| ironrdp_connector::custom_err!("write PCB PDU", e))?;
 
-    Ok(PcbSent)
-}
-
-/// Marks the preconnection blob as delivered out-of-band, by an RDCleanPath request's pcb field.
-pub fn mark_pcb_sent_by_rdcleanpath() -> PcbSent {
-    PcbSent
+    Ok(())
 }

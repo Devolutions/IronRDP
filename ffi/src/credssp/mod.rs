@@ -4,7 +4,7 @@ pub mod network;
 #[diplomat::bridge]
 pub mod ffi {
 
-    use ironrdp::connector::ClientConnectorState;
+    use ironrdp::connector::SecurityConnector as _;
 
     use super::network::ffi::{ClientState, CredsspProcessGenerator};
     use crate::connector::ffi::{ClientConnector, PduHint};
@@ -59,24 +59,23 @@ pub mod ffi {
                 return Err(ValueConsumedError::for_item("connector").into());
             };
 
-            match connector.state {
-                ClientConnectorState::Credssp { selected_protocol } => {
-                    let (credssp_sequence, ts_request) = ironrdp::connector::credssp::CredsspSequence::init(
-                        connector.config.credentials.clone(),
-                        connector.config.domain.as_deref(),
-                        selected_protocol,
-                        server_name.into(),
-                        server_public_key.to_owned(),
-                        kerbero_configs.map(|config| config.0.clone()),
-                    )?;
+            let Some(selected_protocol) = connector.credssp_protocol() else {
+                return Err(ironrdp::connector::general_err!("invalid connector state for CredSSP sequence").into());
+            };
 
-                    Ok(Box::new(CredsspSequenceInitResult {
-                        credssp_sequence: Some(Box::new(CredsspSequence(credssp_sequence))),
-                        ts_request: Some(Box::new(TsRequest(ts_request))),
-                    }))
-                }
-                _ => Err(ironrdp::connector::general_err!("invalid connector state for CredSSP sequence").into()),
-            }
+            let (credssp_sequence, ts_request) = ironrdp::connector::credssp::CredsspSequence::init(
+                connector.config().credentials.clone(),
+                connector.config().domain.as_deref(),
+                selected_protocol,
+                server_name.into(),
+                server_public_key.to_owned(),
+                kerbero_configs.map(|config| config.0.clone()),
+            )?;
+
+            Ok(Box::new(CredsspSequenceInitResult {
+                credssp_sequence: Some(Box::new(CredsspSequence(credssp_sequence))),
+                ts_request: Some(Box::new(TsRequest(ts_request))),
+            }))
         }
 
         pub fn decode_server_message(&mut self, pdu: &[u8]) -> Result<Option<Box<TsRequest>>, Box<IronRdpError>> {

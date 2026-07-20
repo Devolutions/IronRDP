@@ -33,7 +33,6 @@ use ironrdp::session::image::DecodedImage;
 use ironrdp::session::{ActiveStageBuilder, ActiveStageOutput, GracefulDisconnectReason, fast_path};
 use ironrdp_core::WriteBuf;
 use ironrdp_futures::{FramedRead, FramedWrite, single_sequence_step_read};
-use ironrdp_vmconnect::VmClientConnector;
 use rgb::AsPixels as _;
 use tap::prelude::*;
 use tracing::{debug, error, info, trace, warn};
@@ -1573,7 +1572,13 @@ async fn connect(
     // In web browser environments, we do not have an easy access to the local address of the socket.
     let dummy_client_addr = core::net::SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 33899));
 
-    let mut connector = ClientConnector::new(config, dummy_client_addr);
+    // vmconnect is a different phase ordering of the same connector; the gateway still forwards the
+    // VM ID as a preconnection blob in the RDCleanPath request, so the profile is chosen from the
+    // configured pcb payload.
+    let mut connector = match &pcb {
+        Some(PreconnectionBlobPayload::VmConnect(_)) => ClientConnector::new_vmconnect(config, dummy_client_addr)?,
+        _ => ClientConnector::new(config, dummy_client_addr),
+    };
 
     if let Some(clipboard_backend) = clipboard_backend {
         connector.attach_static_channel(CliprdrClient::new(Box::new(clipboard_backend)));
@@ -1602,15 +1607,15 @@ async fn connect(
     let connection_result = match &pcb {
         Some(PreconnectionBlobPayload::VmConnect(_)) => {
             // The gateway forwards the VM ID as a preconnection blob, so the vmconnect
-            // pre-connection sequence (CredSSP first, then X.224) runs through the tunnel.
-            let mut vm = VmClientConnector::take_over(ironrdp_futures::mark_pcb_sent_by_rdcleanpath(), connector)?;
-
+            // pre-connection sequence (CredSSP first, then X.224) runs through the tunnel. The
+            // connector is already walking the vmconnect profile, so the RDCleanPath request
+            // carries no X.224 request and X.224 negotiation runs inline during finalize.
             let (upgraded, server_public_key) =
-                connect_rdcleanpath(&mut framed, &mut vm, destination.clone(), proxy_auth_token, &pcb).await?;
+                connect_rdcleanpath(&mut framed, &mut connector, destination.clone(), proxy_auth_token, &pcb).await?;
 
             let credssp_finished = ironrdp_futures::perform_credssp(
                 upgraded,
-                &mut vm,
+                &mut connector,
                 &mut framed,
                 (&destination).into(),
                 server_public_key,
@@ -1618,8 +1623,6 @@ async fn connect(
                 None, // vmconnect CredSSP is NTLM-only
             )
             .await?;
-
-            let connector = ironrdp_vmconnect::run_until_handover(&mut framed, vm).await?;
 
             ironrdp_futures::connect_finalize(credssp_finished, &mut framed, connector).await?
         }

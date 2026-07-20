@@ -1,7 +1,6 @@
 pub mod activation;
 pub mod config;
 pub mod result;
-pub mod state;
 
 #[diplomat::bridge]
 pub mod ffi {
@@ -15,8 +14,7 @@ pub mod ffi {
     use tracing::info;
 
     use super::config::ffi::Config;
-    use super::result::ffi::Written;
-    use super::state::ffi::ClientConnectorState;
+    use super::result::ffi::{ConnectionResult, Written};
     use crate::clipboard::ffi::Cliprdr;
     use crate::dvc::dvc_pipe_proxy_message_queue::DvcPipeProxyMessageInner;
     use crate::dvc::ffi::DvcPipeProxyConfig;
@@ -196,14 +194,39 @@ pub mod ffi {
             Ok(Box::new(DynState(connector.state())))
         }
 
-        pub fn consume_and_cast_to_client_connector_state(
-            &mut self,
-        ) -> Result<Box<ClientConnectorState>, Box<IronRdpError>> {
-            let Some(connector) = self.0.take() else {
+        pub fn pending_effect(&self) -> Result<ConnectorEffect, Box<IronRdpError>> {
+            let Some(connector) = self.0.as_ref() else {
                 return Err(ValueConsumedError::for_item("connector").into());
             };
-            Ok(Box::new(ClientConnectorState(Some(connector.state))))
+            Ok(match connector.pending_effect() {
+                ironrdp::connector::Effect::None => ConnectorEffect::None,
+                ironrdp::connector::Effect::SecurityUpgrade => ConnectorEffect::SecurityUpgrade,
+                ironrdp::connector::Effect::Credssp => ConnectorEffect::Credssp,
+            })
         }
+
+        pub fn is_connected(&self) -> Result<bool, Box<IronRdpError>> {
+            let Some(connector) = self.0.as_ref() else {
+                return Err(ValueConsumedError::for_item("connector").into());
+            };
+            Ok(connector.is_connected())
+        }
+
+        pub fn take_result(&mut self) -> Result<Box<ConnectionResult>, Box<IronRdpError>> {
+            let Some(connector) = self.0.as_mut() else {
+                return Err(ValueConsumedError::for_item("connector").into());
+            };
+            let result = connector
+                .take_result()
+                .ok_or_else(|| ironrdp::connector::general_err!("connector is not connected yet"))?;
+            Ok(Box::new(ConnectionResult(Some(result))))
+        }
+    }
+
+    pub enum ConnectorEffect {
+        None,
+        SecurityUpgrade,
+        Credssp,
     }
 
     #[diplomat::opaque]

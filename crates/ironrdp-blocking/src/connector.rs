@@ -5,8 +5,8 @@ use ironrdp_connector::sspi::credssp::ClientState;
 use ironrdp_connector::sspi::generator::GeneratorState;
 use ironrdp_connector::sspi::network_client::NetworkClient;
 use ironrdp_connector::{
-    ClientConnector, ClientConnectorState, ConnectionResult, ConnectorError, ConnectorResult, SecurityConnector,
-    Sequence, ServerName, general_err,
+    ClientConnector, ConnectionResult, ConnectorError, ConnectorResult, SecurityConnector, Sequence, ServerName,
+    general_err,
 };
 use ironrdp_core::WriteBuf;
 use tracing::{debug, info, instrument, trace};
@@ -34,7 +34,7 @@ where
 
 /// # Panics
 ///
-/// Panics if connector state is not [ClientConnectorState::EnhancedSecurityUpgrade].
+/// Panics if the connector is not waiting for the enhanced security upgrade.
 pub fn skip_connect_begin(connector: &mut dyn SecurityConnector) -> ShouldUpgrade {
     assert!(connector.should_perform_security_upgrade());
     ShouldUpgrade
@@ -84,7 +84,7 @@ where
     let result = loop {
         single_sequence_step(framed, &mut connector, &mut buf)?;
 
-        if let ClientConnectorState::Connected { result } = connector.state {
+        if let Some(result) = connector.take_result() {
             break result;
         }
     };

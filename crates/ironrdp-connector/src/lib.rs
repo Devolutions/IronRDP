@@ -24,7 +24,7 @@ use ironrdp_pdu::{PduHint, gcc, x224};
 pub use sspi;
 
 pub use self::channel_connection::{ChannelConnectionSequence, ChannelConnectionState};
-pub use self::connection::{ClientConnector, ClientConnectorState, ConnectionResult, encode_send_data_request};
+pub use self::connection::{ClientConnector, ConnectionResult, encode_send_data_request};
 pub use self::connection_finalization::{ConnectionFinalizationSequence, ConnectionFinalizationState};
 pub use self::license_exchange::{LicenseExchangeSequence, LicenseExchangeState};
 pub use self::server_name::ServerName;
@@ -458,6 +458,20 @@ where
     let written = encode_buf(&X224(pdu), buf).map_err(ConnectorError::encode)?;
 
     Ok(written)
+}
+
+/// An out-of-band step the driver must perform before the connection sequence can proceed.
+///
+/// These are the phases that can't be expressed as plain PDU-over-the-wire steps: the TLS upgrade
+/// swaps the transport, and CredSSP needs a network client for KDC/proxy round-trips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    /// Nothing out-of-band pending; keep stepping the sequence.
+    None,
+    /// The driver should perform the enhanced-security (TLS) upgrade.
+    SecurityUpgrade,
+    /// The driver should run the CredSSP exchange.
+    Credssp,
 }
 
 /// A connection sequence whose security phases (TLS upgrade, CredSSP) are driven externally.
