@@ -14,7 +14,7 @@ use ironrdp_pdu::rdp::multitransport::MultitransportRequestPdu;
 use ironrdp_pdu::slow_path::{self, GraphicsUpdateType};
 use ironrdp_pdu::{Action, mcs};
 use ironrdp_svc::{StaticChannelSet, SvcMessage, SvcProcessor, SvcProcessorMessages};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, warn};
 
 use crate::fast_path::UpdateKind;
 use crate::image::DecodedImage;
@@ -45,11 +45,11 @@ fn make_bulk_decompressor(compression_type: Option<PduCompressionType>) -> Optio
         let bulk_ct = to_bulk_compression_type(ct);
         match BulkCompressor::new(bulk_ct) {
             Ok(compressor) => {
-                info!(compression_type = %bulk_ct, "Bulk decompressor initialized for FastPath");
+                debug!(compression_type = %bulk_ct, "Bulk decompressor initialized for FastPath");
                 Some(compressor)
             }
             Err(e) => {
-                tracing::error!(error = %e, "Failed to create bulk decompressor, compression disabled");
+                error!(error = %e, "Failed to create bulk decompressor, compression disabled");
                 None
             }
         }
