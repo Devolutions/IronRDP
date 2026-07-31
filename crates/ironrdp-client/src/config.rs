@@ -1149,12 +1149,6 @@ impl ConfigBuilder {
             }),
         };
 
-        // An RDCleanPath proxy negotiates X.224 for us before the Hyper-V ordering gets there. A
-        // gateway is only a tunnel, so the connector still drives the whole handshake itself.
-        if self.vm_id.is_some() && matches!(transport, Transport::RDCleanPath(_)) {
-            anyhow::bail!("vmconnect cannot be used over an RDCleanPath proxy");
-        }
-
         let client_name = self.client_name.unwrap_or_default();
         let kerberos_config = self
             .kerberos_config
