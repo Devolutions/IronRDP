@@ -117,6 +117,23 @@ fn vmconnect_basic_flag_selects_basic_mode() {
 }
 
 #[test]
+fn vmconnect_accepts_rdcleanpath() {
+    let config = parse_config_from_rdp(
+        "full address:s:hyperv.example.com:2179\nusername:s:test-user\nClearTextPassword:s:test-pass\n",
+        &[
+            "--vmconnect",
+            "efd1efab-c750-4262-b1bb-af0f7733bdd6",
+            "--rdcleanpath-url",
+            "wss://proxy.example.com/jet/rdp",
+            "--rdcleanpath-token",
+            "token",
+        ],
+    );
+
+    assert!(matches!(config.transport(), Transport::RDCleanPath(_)));
+}
+
+#[test]
 fn vmconnect_rejects_rds_gateway() {
     let err = parse_config_from_rdp_result(
         "full address:s:hyperv.example.com:2179\nusername:s:test-user\nClearTextPassword:s:test-pass\n",

@@ -224,8 +224,7 @@ mod tests {
     use ironrdp_pdu::x224::X224;
 
     use super::{
-        Mode, encode_preconnection_blob, encode_preconnection_blob_payload, ensure_selected_credssp,
-        prepare_connector,
+        Mode, encode_preconnection_blob, encode_preconnection_blob_payload, ensure_selected_credssp, prepare_connector,
     };
 
     #[test]
