@@ -74,10 +74,15 @@ pub fn encode_preconnection_blob(vm_id: &str, mode: Mode) -> ConnectorResult<Vec
         Mode::Enhanced => format!("{vm_id}{ENHANCED_MODE_SUFFIX}"),
         Mode::Basic => vm_id.to_owned(),
     };
+    encode_preconnection_blob_payload(&payload)
+}
+
+/// Encode a PCB V2 containing an opaque routing payload.
+pub fn encode_preconnection_blob_payload(payload: &str) -> ConnectorResult<Vec<u8>> {
     encode_vec(&PreconnectionBlob {
         id: 0,
         version: PcbVersion::V2,
-        v2_payload: Some(payload),
+        v2_payload: Some(payload.to_owned()),
     })
     .map_err(ConnectorError::encode)
 }
@@ -102,7 +107,6 @@ where
 }
 
 /// Receipt after an RDCleanPath v2 proxy has written the PCB and established TLS to the host.
-#[must_use]
 pub fn pcb_sent_via_proxy() -> PcbSent {
     PcbSent
 }
@@ -124,7 +128,7 @@ pub async fn connect_front<S, N>(
     kerberos_config: Option<KerberosConfig>,
 ) -> ConnectorResult<Upgraded>
 where
-    S: Sync + FramedRead + FramedWrite,
+    S: FramedRead + FramedWrite,
     N: NetworkClient,
 {
     prepare_connector(connector)?;
@@ -219,7 +223,10 @@ mod tests {
     use ironrdp_pdu::pcb::PreconnectionBlob;
     use ironrdp_pdu::x224::X224;
 
-    use super::{Mode, encode_preconnection_blob, ensure_selected_credssp, prepare_connector};
+    use super::{
+        Mode, encode_preconnection_blob, encode_preconnection_blob_payload, ensure_selected_credssp,
+        prepare_connector,
+    };
 
     #[test]
     fn pcb_payload_selects_console_mode() {
@@ -234,6 +241,16 @@ mod tests {
 
             assert_eq!(pcb.v2_payload.as_deref(), Some(expected.as_str()));
         }
+    }
+
+    #[test]
+    fn opaque_pcb_payload_is_preserved() {
+        const PAYLOAD: &str = "efd1efab-c750-4262-b1bb-af0f7733bdd6;EnhancedMode=1";
+
+        let bytes = encode_preconnection_blob_payload(PAYLOAD).expect("encode");
+        let pcb: PreconnectionBlob = decode(&bytes).expect("decode");
+
+        assert_eq!(pcb.v2_payload.as_deref(), Some(PAYLOAD));
     }
 
     #[test]
