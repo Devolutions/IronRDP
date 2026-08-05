@@ -1086,11 +1086,8 @@ where
         .into_enum()
         .map_err(|e| ironrdp_connector::custom_err!("invalid RDCleanPath PDU", e))?;
     let (x224_connection_response, server_cert_chain) = match (request_version, response) {
-        (ironrdp_rdcleanpath::VERSION_1, ironrdp_rdcleanpath::RDCleanPath::Request { .. })
-        | (
-            ironrdp_rdcleanpath::VERSION_2,
-            ironrdp_rdcleanpath::RDCleanPath::V2(ironrdp_rdcleanpath::RDCleanPathV2::Request { .. }),
-        ) => {
+        (_, ironrdp_rdcleanpath::RDCleanPath::Request { .. })
+        | (_, ironrdp_rdcleanpath::RDCleanPath::PcbFrontRequest { .. }) => {
             return Err(ironrdp_connector::general_err!(
                 "received unexpected RDCleanPath type (request)"
             ));
@@ -1105,16 +1102,14 @@ where
         ) => (Some(x224_connection_response), server_cert_chain),
         (
             ironrdp_rdcleanpath::VERSION_2,
-            ironrdp_rdcleanpath::RDCleanPath::V2(ironrdp_rdcleanpath::RDCleanPathV2::Response {
+            ironrdp_rdcleanpath::RDCleanPath::PcbFrontResponse {
                 server_cert_chain,
                 server_addr: _,
-            }),
+            },
         ) => (None, server_cert_chain),
-        (ironrdp_rdcleanpath::VERSION_1, ironrdp_rdcleanpath::RDCleanPath::GeneralErr(error))
-        | (
-            ironrdp_rdcleanpath::VERSION_2,
-            ironrdp_rdcleanpath::RDCleanPath::V2(ironrdp_rdcleanpath::RDCleanPathV2::GeneralErr(error)),
-        ) => {
+        (expected_version, ironrdp_rdcleanpath::RDCleanPath::GeneralErr { version, error })
+            if expected_version == version.as_u64() =>
+        {
             return Err(ironrdp_connector::custom_err!("received RDCleanPath error", error));
         }
         (

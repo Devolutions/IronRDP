@@ -147,8 +147,8 @@ impl From<der::Error> for Box<ffi::IronRdpError> {
     }
 }
 
-impl From<ironrdp_rdcleanpath::MissingRDCleanPathField> for Box<ffi::IronRdpError> {
-    fn from(value: ironrdp_rdcleanpath::MissingRDCleanPathField) -> Self {
+impl From<ironrdp_rdcleanpath::InvalidRDCleanPathPdu> for Box<ffi::IronRdpError> {
+    fn from(value: ironrdp_rdcleanpath::InvalidRDCleanPathPdu) -> Self {
         let repr = format!("{:#}", anyhow::Error::new(value));
         make_ffi_error(repr, IronRdpErrorKind::Generic)
     }

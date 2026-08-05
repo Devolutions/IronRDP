@@ -283,7 +283,7 @@ impl RDCleanPathPdu {
         }
     }
 
-    pub fn into_enum(self) -> Result<RDCleanPath, MissingRDCleanPathField> {
+    pub fn into_enum(self) -> Result<RDCleanPath, InvalidRDCleanPathPdu> {
         RDCleanPath::try_from(self)
     }
 
@@ -435,7 +435,7 @@ impl RDCleanPathPdu {
     }
 }
 
-/// Helper enum to leverage Rust pattern matching feature.
+/// Semantic RDCleanPath messages.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RDCleanPath {
     Request {
@@ -450,26 +450,23 @@ pub enum RDCleanPath {
         server_cert_chain: Vec<OctetString>,
         server_addr: String,
     },
-    GeneralErr(RDCleanPathErr),
-    NegotiationErr {
-        x224_connection_response: Vec<u8>,
-    },
-    V2(RDCleanPathV2),
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum RDCleanPathV2 {
-    Request {
+    PcbFrontRequest {
         destination: String,
         proxy_auth: String,
         server_auth: Option<String>,
         server_preconnection_pdu: OctetString,
     },
-    Response {
+    PcbFrontResponse {
         server_cert_chain: Vec<OctetString>,
         server_addr: String,
     },
-    GeneralErr(RDCleanPathErr),
+    GeneralErr {
+        version: RDCleanPathVersion,
+        error: RDCleanPathErr,
+    },
+    NegotiationErr {
+        x224_connection_response: Vec<u8>,
+    },
 }
 
 impl RDCleanPath {
@@ -479,75 +476,161 @@ impl RDCleanPath {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct MissingRDCleanPathField(&'static str);
+pub enum RDCleanPathVersion {
+    V1,
+    V2,
+}
 
-impl fmt::Display for MissingRDCleanPathField {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "RDCleanPath is missing {} field", self.0)
+impl RDCleanPathVersion {
+    pub const fn as_u64(self) -> u64 {
+        match self {
+            Self::V1 => VERSION_1,
+            Self::V2 => VERSION_2,
+        }
     }
 }
 
-impl core::error::Error for MissingRDCleanPathField {}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InvalidRDCleanPathPdu {
+    MissingField(&'static str),
+    InvalidShape(&'static str),
+    VersionMismatch { version: u64, shape: &'static str },
+    UnsupportedVersion(u64),
+}
+
+impl fmt::Display for InvalidRDCleanPathPdu {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingField(field) => write!(f, "rdcleanpath PDU is missing {field} field"),
+            Self::InvalidShape(shape) => write!(f, "rdcleanpath PDU has invalid {shape} shape"),
+            Self::VersionMismatch { version, shape } => {
+                write!(f, "rdcleanpath version {version} does not match {shape} shape")
+            }
+            Self::UnsupportedVersion(version) => write!(f, "unsupported rdcleanpath version {version}"),
+        }
+    }
+}
+
+impl core::error::Error for InvalidRDCleanPathPdu {}
 
 impl TryFrom<RDCleanPathPdu> for RDCleanPath {
-    type Error = MissingRDCleanPathField;
+    type Error = InvalidRDCleanPathPdu;
 
     fn try_from(pdu: RDCleanPathPdu) -> Result<Self, Self::Error> {
-        let rdcleanpath = match pdu.version {
-            VERSION_1 => {
-                if let Some(destination) = pdu.destination {
-                    Self::Request {
-                        destination,
-                        proxy_auth: pdu.proxy_auth.ok_or(MissingRDCleanPathField("proxy_auth"))?,
-                        server_auth: pdu.server_auth,
-                        preconnection_blob: pdu.preconnection_blob,
-                        x224_connection_request: pdu
-                            .x224_connection_pdu
-                            .ok_or(MissingRDCleanPathField("x224_connection_pdu"))?,
-                    }
-                } else if let Some(server_addr) = pdu.server_addr {
-                    Self::Response {
-                        x224_connection_response: pdu
-                            .x224_connection_pdu
-                            .ok_or(MissingRDCleanPathField("x224_connection_pdu"))?,
-                        server_cert_chain: pdu
-                            .server_cert_chain
-                            .ok_or(MissingRDCleanPathField("server_cert_chain"))?,
-                        server_addr,
-                    }
-                } else {
-                    let error = pdu.error.ok_or(MissingRDCleanPathField("error"))?;
-                    match (error.error_code, pdu.x224_connection_pdu) {
-                        (NEGOTIATION_ERROR_CODE, Some(x224_pdu)) => Self::NegotiationErr {
-                            x224_connection_response: x224_pdu.as_bytes().to_vec(),
-                        },
-                        _ => Self::GeneralErr(error),
-                    }
-                }
-            }
-            VERSION_2 => Self::V2(if let Some(destination) = pdu.destination {
-                RDCleanPathV2::Request {
-                    destination,
-                    proxy_auth: pdu.proxy_auth.ok_or(MissingRDCleanPathField("proxy_auth"))?,
-                    server_auth: pdu.server_auth,
-                    server_preconnection_pdu: pdu
-                        .server_preconnection_pdu
-                        .ok_or(MissingRDCleanPathField("server_preconnection_pdu"))?,
-                }
-            } else if let Some(server_addr) = pdu.server_addr {
-                RDCleanPathV2::Response {
-                    server_cert_chain: pdu
-                        .server_cert_chain
-                        .ok_or(MissingRDCleanPathField("server_cert_chain"))?,
-                    server_addr,
-                }
-            } else {
-                RDCleanPathV2::GeneralErr(pdu.error.ok_or(MissingRDCleanPathField("error"))?)
-            }),
-            _ => return Err(MissingRDCleanPathField("supported version")),
+        let version = match pdu.version {
+            VERSION_1 => RDCleanPathVersion::V1,
+            VERSION_2 => RDCleanPathVersion::V2,
+            other => return Err(InvalidRDCleanPathPdu::UnsupportedVersion(other)),
         };
 
-        Ok(rdcleanpath)
+        match (pdu.destination, pdu.server_addr, pdu.error) {
+            (Some(destination), None, None) => {
+                let proxy_auth = pdu
+                    .proxy_auth
+                    .ok_or(InvalidRDCleanPathPdu::MissingField("proxy_auth"))?;
+
+                match (pdu.x224_connection_pdu, pdu.server_preconnection_pdu) {
+                    (Some(x224_connection_request), None) => {
+                        if version != RDCleanPathVersion::V1 {
+                            return Err(InvalidRDCleanPathPdu::VersionMismatch {
+                                version: version.as_u64(),
+                                shape: "classic request",
+                            });
+                        }
+
+                        Ok(Self::Request {
+                            destination,
+                            proxy_auth,
+                            server_auth: pdu.server_auth,
+                            preconnection_blob: pdu.preconnection_blob,
+                            x224_connection_request,
+                        })
+                    }
+                    (None, Some(server_preconnection_pdu)) => {
+                        if version != RDCleanPathVersion::V2 {
+                            return Err(InvalidRDCleanPathPdu::VersionMismatch {
+                                version: version.as_u64(),
+                                shape: "PCB-front request",
+                            });
+                        }
+                        if pdu.preconnection_blob.is_some() {
+                            return Err(InvalidRDCleanPathPdu::InvalidShape("PCB-front request"));
+                        }
+
+                        Ok(Self::PcbFrontRequest {
+                            destination,
+                            proxy_auth,
+                            server_auth: pdu.server_auth,
+                            server_preconnection_pdu,
+                        })
+                    }
+                    _ => Err(InvalidRDCleanPathPdu::InvalidShape("request")),
+                }
+            }
+            (None, Some(server_addr), None) => {
+                let server_cert_chain = pdu
+                    .server_cert_chain
+                    .ok_or(InvalidRDCleanPathPdu::MissingField("server_cert_chain"))?;
+
+                match (pdu.x224_connection_pdu, pdu.server_preconnection_pdu) {
+                    (Some(x224_connection_response), None) => {
+                        if version != RDCleanPathVersion::V1 {
+                            return Err(InvalidRDCleanPathPdu::VersionMismatch {
+                                version: version.as_u64(),
+                                shape: "classic response",
+                            });
+                        }
+
+                        Ok(Self::Response {
+                            x224_connection_response,
+                            server_cert_chain,
+                            server_addr,
+                        })
+                    }
+                    (None, None) => {
+                        if version != RDCleanPathVersion::V2 {
+                            return Err(InvalidRDCleanPathPdu::VersionMismatch {
+                                version: version.as_u64(),
+                                shape: "PCB-front response",
+                            });
+                        }
+
+                        Ok(Self::PcbFrontResponse {
+                            server_cert_chain,
+                            server_addr,
+                        })
+                    }
+                    _ => Err(InvalidRDCleanPathPdu::InvalidShape("response")),
+                }
+            }
+            (None, None, Some(error)) => {
+                if error.error_code == NEGOTIATION_ERROR_CODE {
+                    if version != RDCleanPathVersion::V1 {
+                        return Err(InvalidRDCleanPathPdu::VersionMismatch {
+                            version: version.as_u64(),
+                            shape: "negotiation error",
+                        });
+                    }
+
+                    let x224_connection_response = pdu
+                        .x224_connection_pdu
+                        .ok_or(InvalidRDCleanPathPdu::MissingField("x224_connection_pdu"))?
+                        .as_bytes()
+                        .to_vec();
+
+                    Ok(Self::NegotiationErr {
+                        x224_connection_response,
+                    })
+                } else {
+                    if pdu.x224_connection_pdu.is_some() || pdu.server_preconnection_pdu.is_some() {
+                        return Err(InvalidRDCleanPathPdu::InvalidShape("general error"));
+                    }
+
+                    Ok(Self::GeneralErr { version, error })
+                }
+            }
+            _ => Err(InvalidRDCleanPathPdu::InvalidShape("message")),
+        }
     }
 }
 
@@ -580,8 +663,30 @@ impl From<RDCleanPath> for RDCleanPathPdu {
                 server_addr: Some(server_addr),
                 ..Default::default()
             },
-            RDCleanPath::GeneralErr(error) => Self {
-                version: VERSION_1,
+            RDCleanPath::PcbFrontRequest {
+                destination,
+                proxy_auth,
+                server_auth,
+                server_preconnection_pdu,
+            } => Self {
+                version: VERSION_2,
+                destination: Some(destination),
+                proxy_auth: Some(proxy_auth),
+                server_auth,
+                server_preconnection_pdu: Some(server_preconnection_pdu),
+                ..Default::default()
+            },
+            RDCleanPath::PcbFrontResponse {
+                server_cert_chain,
+                server_addr,
+            } => Self {
+                version: VERSION_2,
+                server_cert_chain: Some(server_cert_chain),
+                server_addr: Some(server_addr),
+                ..Default::default()
+            },
+            RDCleanPath::GeneralErr { version, error } => Self {
+                version: version.as_u64(),
                 error: Some(error),
                 ..Default::default()
             },
@@ -600,35 +705,6 @@ impl From<RDCleanPath> for RDCleanPathPdu {
                         .expect("x224_connection_response smaller than u32::MAX (256 MiB)"),
                 ),
                 ..Default::default()
-            },
-            RDCleanPath::V2(value) => match value {
-                RDCleanPathV2::Request {
-                    destination,
-                    proxy_auth,
-                    server_auth,
-                    server_preconnection_pdu,
-                } => Self {
-                    version: VERSION_2,
-                    destination: Some(destination),
-                    proxy_auth: Some(proxy_auth),
-                    server_auth,
-                    server_preconnection_pdu: Some(server_preconnection_pdu),
-                    ..Default::default()
-                },
-                RDCleanPathV2::Response {
-                    server_cert_chain,
-                    server_addr,
-                } => Self {
-                    version: VERSION_2,
-                    server_cert_chain: Some(server_cert_chain),
-                    server_addr: Some(server_addr),
-                    ..Default::default()
-                },
-                RDCleanPathV2::GeneralErr(error) => Self {
-                    version: VERSION_2,
-                    error: Some(error),
-                    ..Default::default()
-                },
             },
         }
     }

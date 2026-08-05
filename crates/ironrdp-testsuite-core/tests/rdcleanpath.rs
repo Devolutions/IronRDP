@@ -1,6 +1,7 @@
 use expect_test::{Expect, expect};
 use ironrdp_rdcleanpath::{
-    DetectionResult, GENERAL_ERROR_CODE, NEGOTIATION_ERROR_CODE, RDCleanPathErr, RDCleanPathPdu, VERSION_1, VERSION_2,
+    DetectionResult, GENERAL_ERROR_CODE, NEGOTIATION_ERROR_CODE, RDCleanPath, RDCleanPathErr, RDCleanPathPdu,
+    VERSION_1, VERSION_2,
 };
 use rstest::rstest;
 
@@ -128,6 +129,54 @@ macro_rules! assert_serialization {
 fn serialization(#[case] message: RDCleanPathPdu, #[case] expected_der: &[u8]) {
     let encoded = message.to_der().unwrap();
     assert_serialization!(encoded, expected_der);
+}
+
+#[test]
+fn v2_request_decodes_as_pcb_front_request() {
+    let request = request_v2().into_enum().expect("valid v2 request");
+
+    assert!(matches!(request, RDCleanPath::PcbFrontRequest { .. }));
+}
+
+#[test]
+fn v2_response_decodes_as_pcb_front_response() {
+    let response = response_success_v2().into_enum().expect("valid v2 response");
+
+    assert!(matches!(response, RDCleanPath::PcbFrontResponse { .. }));
+}
+
+#[test]
+fn v1_rejects_pcb_front_request_shape() {
+    let mut request = request_v2();
+    request.version = VERSION_1;
+
+    request
+        .into_enum()
+        .expect_err("v1 must not accept the PCB-front request shape");
+}
+
+#[test]
+fn v2_rejects_classic_response_shape() {
+    let mut response = response_success();
+    response.version = VERSION_2;
+
+    response
+        .into_enum()
+        .expect_err("v2 must not accept the classic response shape");
+}
+
+#[test]
+fn general_error_preserves_its_wire_version() {
+    let mut pdu = RDCleanPathPdu::new_general_error();
+    pdu.version = VERSION_2;
+
+    let message = pdu.into_enum().expect("valid v2 general error");
+    let RDCleanPath::GeneralErr { version, .. } = message.clone() else {
+        panic!("expected general error");
+    };
+
+    assert_eq!(version.as_u64(), VERSION_2);
+    assert_eq!(message.into_pdu().version, VERSION_2);
 }
 
 #[rstest]

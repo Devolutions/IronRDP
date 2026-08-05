@@ -111,41 +111,13 @@ pub mod ffi {
 
         /// Gets the type of this RDCleanPath PDU
         pub fn get_type(&self) -> Result<RDCleanPathResultType, Box<IronRdpError>> {
-            if self.0.destination.is_some() {
-                if self.0.proxy_auth.is_none() {
-                    return Err(Self::missing_field("proxy_auth"));
-                }
-
-                if self.0.version == ironrdp_rdcleanpath::VERSION_1 && self.0.x224_connection_pdu.is_none() {
-                    return Err(Self::missing_field("x224_connection_pdu"));
-                }
-                if self.0.version == ironrdp_rdcleanpath::VERSION_2 && self.0.server_preconnection_pdu.is_none() {
-                    return Err(Self::missing_field("server_preconnection_pdu"));
-                }
-
-                Ok(RDCleanPathResultType::Request)
-            } else if self.0.server_addr.is_some() {
-                if self.0.version == ironrdp_rdcleanpath::VERSION_1 && self.0.x224_connection_pdu.is_none() {
-                    return Err(Self::missing_field("x224_connection_pdu"));
-                }
-
-                if self.0.server_cert_chain.is_none() {
-                    return Err(Self::missing_field("server_cert_chain"));
-                }
-
-                Ok(RDCleanPathResultType::Response)
-            } else if let Some(error) = &self.0.error {
-                if error.error_code == ironrdp_rdcleanpath::NEGOTIATION_ERROR_CODE {
-                    if self.0.x224_connection_pdu.is_none() {
-                        return Err(Self::missing_field("x224_connection_pdu"));
-                    }
-
-                    Ok(RDCleanPathResultType::NegotiationError)
-                } else {
-                    Ok(RDCleanPathResultType::GeneralError)
-                }
-            } else {
-                Err(Self::missing_field("error"))
+            match self.0.clone().into_enum()? {
+                ironrdp_rdcleanpath::RDCleanPath::Request { .. }
+                | ironrdp_rdcleanpath::RDCleanPath::PcbFrontRequest { .. } => Ok(RDCleanPathResultType::Request),
+                ironrdp_rdcleanpath::RDCleanPath::Response { .. }
+                | ironrdp_rdcleanpath::RDCleanPath::PcbFrontResponse { .. } => Ok(RDCleanPathResultType::Response),
+                ironrdp_rdcleanpath::RDCleanPath::GeneralErr { .. } => Ok(RDCleanPathResultType::GeneralError),
+                ironrdp_rdcleanpath::RDCleanPath::NegotiationErr { .. } => Ok(RDCleanPathResultType::NegotiationError),
             }
         }
 
