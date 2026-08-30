@@ -219,8 +219,7 @@ pub mod ffi {
             }
         }
     }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, PartialEq, Eq)]
     pub enum RDCleanPathResultType {
         Request,
         Response,

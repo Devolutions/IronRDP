@@ -185,8 +185,7 @@ pub mod ffi {
     use core::fmt::Write as _;
 
     use diplomat_runtime::DiplomatWrite;
-
-    #[derive(Debug, Clone, Copy, thiserror::Error)]
+    #[derive(Debug, thiserror::Error)]
     pub enum IronRdpErrorKind {
         #[error("Generic error")]
         Generic,
