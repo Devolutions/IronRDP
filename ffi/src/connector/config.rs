@@ -41,6 +41,7 @@ pub mod ffi {
             Box::<ConfigBuilder>::default()
         }
 
+        #[diplomat::attr(auto, getter = "dvc_pipe_proxy")]
         pub fn get_dvc_pipe_proxy(&self) -> Option<Box<DvcPipeProxyConfig>> {
             self.dvc_pipe_proxy.as_ref().map(|dvc| Box::new(dvc.clone()))
         }
