@@ -36,7 +36,7 @@ pub mod ffi {
         )
     }
 
-    #[diplomat::opaque] // We must use Option here, as ClientConnector is not Clone and have functions that consume it
+    #[diplomat::opaque_mut] // We must use Option here, as ClientConnector is not Clone and have functions that consume it
     pub struct ClientConnector(pub Option<ironrdp::connector::ClientConnector>);
 
     // Basic Impl for ClientConnector
@@ -260,6 +260,7 @@ pub mod ffi {
         }
     }
 
+    #[diplomat::attr(dotnet, manually_disposable)]
     #[diplomat::opaque]
     pub struct PduHint<'a>(pub &'a dyn ironrdp::pdu::PduHint);
 
@@ -272,6 +273,7 @@ pub mod ffi {
         }
     }
 
+    #[diplomat::attr(dotnet, manually_disposable)]
     #[diplomat::opaque]
     pub struct DynState<'a>(pub &'a dyn ironrdp::connector::State);
 

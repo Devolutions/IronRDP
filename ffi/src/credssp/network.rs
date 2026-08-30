@@ -11,12 +11,14 @@ pub mod ffi {
     use crate::error::ffi::IronRdpError;
     use crate::utils::ffi::VecU8;
 
+    #[diplomat::attr(dotnet, manually_disposable)]
     #[diplomat::opaque_mut]
     pub struct CredsspProcessGenerator<'a>(pub ironrdp::connector::credssp::CredsspProcessGenerator<'a>);
 
     #[diplomat::opaque]
     pub struct GeneratorState(pub CredsspGeneratorState);
 
+    #[diplomat::attr(dotnet, manually_disposable)]
     #[diplomat::opaque]
     pub struct NetworkRequest<'a>(pub &'a sspi::generator::NetworkRequest);
 

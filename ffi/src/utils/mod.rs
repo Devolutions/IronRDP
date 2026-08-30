@@ -28,6 +28,7 @@ pub mod ffi {
         }
     }
 
+    #[diplomat::attr(dotnet, manually_disposable)]
     #[diplomat::opaque]
     pub struct BytesSlice<'a>(pub &'a [u8]);
 
