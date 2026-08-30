@@ -11,7 +11,7 @@ pub mod ffi {
     use crate::error::ffi::IronRdpError;
     use crate::utils::ffi::VecU8;
 
-    #[diplomat::opaque]
+    #[diplomat::opaque_mut]
     pub struct CredsspProcessGenerator<'a>(pub ironrdp::connector::credssp::CredsspProcessGenerator<'a>);
 
     #[diplomat::opaque]
@@ -94,7 +94,7 @@ pub mod ffi {
             self.0.protocol.into()
         }
 
-        pub fn get_url(&self, writeable: &mut diplomat_runtime::DiplomatWriteable) -> Result<(), Box<IronRdpError>> {
+        pub fn get_url(&self, writeable: &mut diplomat_runtime::DiplomatWrite) -> Result<(), Box<IronRdpError>> {
             use core::fmt::Write as _;
             let url: &str = self.0.url.as_ref();
             write!(writeable, "{url}")?;

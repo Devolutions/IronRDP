@@ -6,7 +6,7 @@ pub mod ffi {
     use crate::error::ffi::IronRdpError;
     use crate::utils::ffi::VecU8;
 
-    #[diplomat::opaque]
+    #[diplomat::opaque_mut]
     pub struct WriteBuf(pub ironrdp_core::WriteBuf);
 
     impl WriteBuf {

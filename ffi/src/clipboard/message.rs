@@ -100,7 +100,7 @@ pub mod ffi {
     #[diplomat::opaque]
     pub struct ClipboardFormatIterator(pub Vec<ironrdp::cliprdr::pdu::ClipboardFormat>);
 
-    #[diplomat::opaque]
+    #[diplomat::opaque_mut]
     pub struct FormatDataResponse(pub Option<ironrdp::cliprdr::pdu::OwnedFormatDataResponse>);
 
     #[diplomat::opaque]
