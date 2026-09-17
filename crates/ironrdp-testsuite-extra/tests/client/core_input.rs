@@ -133,7 +133,7 @@ fn fast_path_events(outputs: &[ActiveStageOutput]) -> Vec<FastPathInputEvent> {
             _ => None,
         })
         .flat_map(|frame| {
-            decode::<FastPathInput>(frame)
+            decode::<FastPathInput<'_>>(frame)
                 .expect("decode fast-path input")
                 .input_events()
                 .to_vec()

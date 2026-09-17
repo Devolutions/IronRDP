@@ -5,7 +5,7 @@ use ironrdp_server_session::{KeyboardEvent, MouseButton, MouseEvent};
 use rstest::rstest;
 
 fn fast_path_keys(pdu: &[u8]) -> Vec<KeyboardEvent> {
-    let input: FastPathInput = ironrdp_core::decode(pdu).expect("fast-path input PDU");
+    let input: FastPathInput<'_> = ironrdp_core::decode(pdu).expect("fast-path input PDU");
     input
         .input_events()
         .iter()
