@@ -834,6 +834,7 @@ async fn largest_fast_path_update(client_max_request_size: u32) -> usize {
                         compression_type: connection_result.compression_type,
                         enable_server_pointer: connection_result.enable_server_pointer,
                         pointer_software_rendering: connection_result.pointer_software_rendering,
+                        security: connection_result.security,
                     }
                     .build();
 
@@ -1355,6 +1356,7 @@ async fn a_refresh_rect_over_the_graphics_pipeline_goes_to_the_display() {
                 compression_type: connection_result.compression_type,
                 enable_server_pointer: connection_result.enable_server_pointer,
                 pointer_software_rendering: connection_result.pointer_software_rendering,
+                security: connection_result.security,
             }
             .build();
             let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
@@ -1778,6 +1780,7 @@ fn test_reactivation_preserves_bulk_decompression_history() {
         compression_type: Some(PduCompressionType::K64),
         enable_server_pointer: false,
         pointer_software_rendering: false,
+        security: None,
     }
     .build();
 
@@ -2906,6 +2909,7 @@ async fn a_client_still_sending_on_a_plain_connection_gets_the_reason_and_the_ul
             compression_type: connection_result.compression_type,
             enable_server_pointer: connection_result.enable_server_pointer,
             pointer_software_rendering: connection_result.pointer_software_rendering,
+            security: connection_result.security,
         }
         .build();
         let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
@@ -3110,6 +3114,7 @@ async fn run_disconnect_probe(
                 compression_type: connection_result.compression_type,
                 enable_server_pointer: connection_result.enable_server_pointer,
                 pointer_software_rendering: connection_result.pointer_software_rendering,
+                security: connection_result.security,
             }
             .build();
             let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
@@ -5190,6 +5195,7 @@ async fn client_server_with_display<D, DF, F, Fut, C>(
                     compression_type: connection_result.compression_type,
                     enable_server_pointer: connection_result.enable_server_pointer,
                     pointer_software_rendering: connection_result.pointer_software_rendering,
+                    security: connection_result.security,
                 }
                 .build();
                 let (active_stage, mut upgraded_framed) = clientfn(
@@ -5419,6 +5425,7 @@ async fn egfx_moves_onto_the_udp_tunnel_with_soft_sync() {
                     compression_type: connection_result.compression_type,
                     enable_server_pointer: connection_result.enable_server_pointer,
                     pointer_software_rendering: connection_result.pointer_software_rendering,
+                    security: connection_result.security,
                 }
                 .build();
                 stage.enable_reliable_udp_dvc_tunnel().expect("DRDYNVC is present");
@@ -5899,6 +5906,7 @@ async fn a_reactivation_during_the_udp_handshake_keeps_the_udp_accept() {
                 compression_type: connection_result.compression_type,
                 enable_server_pointer: connection_result.enable_server_pointer,
                 pointer_software_rendering: connection_result.pointer_software_rendering,
+                security: connection_result.security,
             }
             .build();
             let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
@@ -6073,6 +6081,7 @@ async fn a_failure_after_a_reactivation_stops_the_udp_accept() {
                 compression_type: connection_result.compression_type,
                 enable_server_pointer: connection_result.enable_server_pointer,
                 pointer_software_rendering: connection_result.pointer_software_rendering,
+                security: connection_result.security,
             }
             .build();
             let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
@@ -6235,6 +6244,7 @@ async fn egfx_windows(core_frame_ack_limit: Option<bool>) -> (u32, u32) {
                 compression_type: connection_result.compression_type,
                 enable_server_pointer: connection_result.enable_server_pointer,
                 pointer_software_rendering: connection_result.pointer_software_rendering,
+                security: connection_result.security,
             }
             .build();
             let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
@@ -7201,6 +7211,7 @@ async fn logon_session(rewrite: Option<FrameRewrite>, user: &str, domain: &str) 
                 compression_type: connection_result.compression_type,
                 enable_server_pointer: connection_result.enable_server_pointer,
                 pointer_software_rendering: connection_result.pointer_software_rendering,
+                security: connection_result.security,
             }
             .build();
             let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
@@ -7521,6 +7532,7 @@ async fn connect_active_client(
         compression_type: connection_result.compression_type,
         enable_server_pointer: connection_result.enable_server_pointer,
         pointer_software_rendering: connection_result.pointer_software_rendering,
+        security: connection_result.security,
     }
     .build();
 

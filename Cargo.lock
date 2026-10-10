@@ -3194,6 +3194,7 @@ dependencies = [
  "ironrdp-error 0.2.1",
  "ironrdp-pdu",
  "ironrdp-rdpear",
+ "ironrdp-rdpsec",
  "ironrdp-svc",
  "picky",
  "picky-asn1-der",
@@ -3971,6 +3972,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironrdp-rdpsec"
+version = "0.1.0"
+dependencies = [
+ "digest 0.10.7",
+ "md-5 0.10.6",
+ "num-bigint",
+ "sha1 0.10.7",
+]
+
+[[package]]
 name = "ironrdp-rdpsnd"
 version = "0.11.1"
 dependencies = [
@@ -4134,6 +4145,7 @@ dependencies = [
  "ironrdp-graphics",
  "ironrdp-pdu",
  "ironrdp-rdpei",
+ "ironrdp-rdpsec",
  "ironrdp-svc",
  "qoicoubeh",
  "tracing",

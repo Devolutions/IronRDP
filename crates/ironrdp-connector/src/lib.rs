@@ -339,10 +339,7 @@ pub struct Config {
     /// Allow Standard RDP Security (`PROTOCOL_RDP`, empty X.224 flags).
     ///
     /// When both [`enable_tls`](Self::enable_tls) and [`enable_credssp`](Self::enable_credssp) are
-    /// `false`, the connector would otherwise advertise no enhanced protocols. IronRDP only supports
-    /// the `ENCRYPTION_LEVEL_NONE` variant of standard RDP security (no RC4 Security Exchange), which
-    /// is appropriate for trusted local transports such as Windows Sandbox named pipes — not for
-    /// ordinary TCP sessions.
+    /// `false`, this permits the server to select legacy RC4 encryption or no encryption at all.
     ///
     /// Defaults should stay `false`. Enable this only for known-local paths that opt in explicitly
     /// (e.g. `Transport::NamedPipe`).

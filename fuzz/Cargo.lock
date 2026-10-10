@@ -1020,6 +1020,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironrdp-rdpsec"
+version = "0.1.0"
+dependencies = [
+ "digest 0.10.7",
+ "md-5",
+ "num-bigint",
+ "sha1 0.10.7",
+]
+
+[[package]]
 name = "ironrdp-rdpsnd"
 version = "0.11.1"
 dependencies = [
@@ -1067,6 +1077,7 @@ dependencies = [
  "ironrdp-graphics",
  "ironrdp-pdu",
  "ironrdp-rdpei",
+ "ironrdp-rdpsec",
  "ironrdp-svc",
  "tracing",
 ]

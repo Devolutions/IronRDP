@@ -34,14 +34,14 @@ use ironrdp::session::{ActiveStageBuilder, ActiveStageOutput};
 use ironrdp_pdu::rdp::client_info::{CompressionType, PerformanceFlags, TimezoneInfo};
 use sspi::network_client::reqwest_network_client::ReqwestNetworkClient;
 use tokio_rustls::rustls;
-use tracing::{debug, info, trace};
+use tracing::{debug, info, trace, warn};
 
 const HELP: &str = "\
 USAGE:
   cargo run --example=screenshot -- --host <HOSTNAME> -u/--username <USERNAME> -p/--password <PASSWORD>
                                     [--port <PORT>] [-o/--output <OUTPUT_FILE>] [-d/--domain <DOMAIN>]
                                     [--autologon <true|false>] [--tls-enabled <true|false>]
-                                    [--credssp-enabled <true|false>]
+                                    [--credssp-enabled <true|false>] [--standard-rdp-security]
                                     [--compression-enabled <true|false>] [--compression-level <0..3>]
                                     [--no-graphics-timeout-seconds <SECONDS>]
                                     [--after-first-graphics-seconds <SECONDS>]
@@ -54,6 +54,7 @@ OPTIONS:
   --autologon                    default: false
   --tls-enabled                  default: false (legacy TLS security protocol)
   --credssp-enabled              default: true (NLA)
+  --standard-rdp-security        use legacy RDP instead of TLS or NLA; may be unencrypted
   --compression-enabled          default: true
   --compression-level            default: 3
   --no-graphics-timeout-seconds  wait for first update; default: 3, greater than zero
@@ -108,6 +109,7 @@ struct RunConfig {
     autologon: bool,
     tls_enabled: bool,
     credssp_enabled: bool,
+    standard_rdp_security: bool,
     compression_enabled: bool,
     compression_level: u32,
     no_graphics_timeout_seconds: u64,
@@ -134,7 +136,13 @@ fn parse_args(mut args: pico_args::Arguments) -> anyhow::Result<Action> {
         let domain = args.opt_value_from_str(["-d", "--domain"])?;
         let autologon = args.opt_value_from_str("--autologon")?.unwrap_or(false);
         let tls_enabled = args.opt_value_from_str("--tls-enabled")?.unwrap_or(false);
-        let credssp_enabled = args.opt_value_from_str("--credssp-enabled")?.unwrap_or(true);
+        let standard_rdp_security = args.contains("--standard-rdp-security");
+        let credssp_enabled = args
+            .opt_value_from_str("--credssp-enabled")?
+            .unwrap_or(!standard_rdp_security);
+        if standard_rdp_security && (tls_enabled || credssp_enabled) {
+            anyhow::bail!("standard RDP security cannot be combined with TLS or CredSSP");
+        }
         let compression_enabled = args.opt_value_from_str("--compression-enabled")?.unwrap_or(true);
         let compression_level = args.opt_value_from_str("--compression-level")?.unwrap_or(3);
         let no_graphics_timeout_seconds = args.opt_value_from_str("--no-graphics-timeout-seconds")?.unwrap_or(3);
@@ -157,6 +165,7 @@ fn parse_args(mut args: pico_args::Arguments) -> anyhow::Result<Action> {
             autologon,
             tls_enabled,
             credssp_enabled,
+            standard_rdp_security,
             compression_enabled,
             compression_level,
             no_graphics_timeout_seconds,
@@ -193,21 +202,7 @@ fn setup_logging() -> anyhow::Result<()> {
 }
 
 fn run(config: RunConfig) -> anyhow::Result<()> {
-    let connector_config = build_config(
-        config.username,
-        config.password,
-        config.domain,
-        config.autologon,
-        config.tls_enabled,
-        config.credssp_enabled,
-        if config.compression_enabled {
-            Some(compression_type_from_level(config.compression_level)?)
-        } else {
-            None
-        },
-    );
-
-    let (connection_result, framed) = connect(connector_config, config.host, config.port).context("connect")?;
+    let (connection_result, framed) = connect(&config).context("connect")?;
     info!(compression_type = ?connection_result.compression_type, "Negotiated compression");
 
     let mut image = DecodedImage::new(
@@ -238,21 +233,16 @@ fn run(config: RunConfig) -> anyhow::Result<()> {
     deprecated,
     reason = "a `Config` literal must name every field, including the deprecated one"
 )]
-fn build_config(
-    username: String,
-    password: String,
-    domain: Option<String>,
-    autologon: bool,
-    tls_enabled: bool,
-    credssp_enabled: bool,
-    compression_type: Option<CompressionType>,
-) -> connector::Config {
+fn build_config(config: &RunConfig, compression_type: Option<CompressionType>) -> connector::Config {
     connector::Config {
-        credentials: Credentials::UsernamePassword { username, password },
-        domain,
-        enable_tls: tls_enabled,
-        enable_credssp: credssp_enabled,
-        enable_standard_rdp_security: false,
+        credentials: Credentials::UsernamePassword {
+            username: config.username.clone(),
+            password: config.password.clone(),
+        },
+        domain: config.domain.clone(),
+        enable_tls: config.tls_enabled,
+        enable_credssp: config.credssp_enabled,
+        enable_standard_rdp_security: config.standard_rdp_security,
         keyboard_type: KeyboardType::IBM_ENHANCED,
         keyboard_subtype: 0,
         keyboard_layout: 0,
@@ -291,7 +281,7 @@ fn build_config(
 
         enable_server_pointer: false, // Disable custom pointers (there is no user interaction anyway).
         request_data: None,
-        autologon,
+        autologon: config.autologon,
         enable_audio_playback: false,
         enable_audio_capture: false,
         redirect_multiple_audio_devices: false,
@@ -373,14 +363,79 @@ impl io::Write for DeadlineTcpStream {
     }
 }
 
-type UpgradedFramed = ironrdp_blocking::Framed<rustls::StreamOwned<rustls::ClientConnection, DeadlineTcpStream>>;
+/// The transport stream: either plain TCP (Standard RDP Security) or TLS-upgraded.
+enum RdpStream {
+    Plain(DeadlineTcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, DeadlineTcpStream>>),
+}
 
-fn connect(
+impl RdpStream {
+    fn set_read_deadline(&mut self, deadline: Instant) {
+        match self {
+            RdpStream::Plain(stream) => stream.set_read_deadline(deadline),
+            RdpStream::Tls(stream) => stream.get_mut().set_read_deadline(deadline),
+        }
+    }
+}
+
+impl Read for RdpStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            RdpStream::Plain(stream) => stream.read(buf),
+            RdpStream::Tls(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl io::Write for RdpStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            RdpStream::Plain(stream) => stream.write(buf),
+            RdpStream::Tls(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            RdpStream::Plain(stream) => stream.flush(),
+            RdpStream::Tls(stream) => stream.flush(),
+        }
+    }
+}
+
+type AnyFramed = ironrdp_blocking::Framed<RdpStream>;
+
+/// Drives the connection sequence, retrying on failure: some servers
+/// intermittently reset new connections during the X.224 negotiation.
+fn connect(config: &RunConfig) -> anyhow::Result<(ConnectionResult, AnyFramed)> {
+    const MAX_ATTEMPTS: usize = 12;
+
+    let compression_type = if config.compression_enabled {
+        Some(compression_type_from_level(config.compression_level)?)
+    } else {
+        None
+    };
+
+    let mut attempt = 1;
+    loop {
+        let connector_config = build_config(config, compression_type);
+        match connect_once(connector_config, &config.host, config.port) {
+            Err(error) if config.standard_rdp_security && attempt < MAX_ATTEMPTS => {
+                warn!(attempt, MAX_ATTEMPTS, error = %error.root_cause(), "Connection attempt failed");
+                attempt += 1;
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            result => return result,
+        }
+    }
+}
+
+fn connect_once(
     config: connector::Config,
-    server_name: String,
+    server_name: &str,
     port: u16,
-) -> anyhow::Result<(ConnectionResult, UpgradedFramed)> {
-    let server_addr = lookup_addr(&server_name, port).context("lookup addr")?;
+) -> anyhow::Result<(ConnectionResult, AnyFramed)> {
+    let server_addr = lookup_addr(server_name, port).context("lookup addr")?;
 
     info!(%server_addr, "Looked up server address");
 
@@ -395,36 +450,44 @@ fn connect(
 
     let mut framed = ironrdp_blocking::Framed::new(tcp_stream);
 
+    // Only the explicit standard-RDP-security opt-in skips the TLS upgrade;
+    // the connector refuses a server-selected protocol it did not offer.
+    let skip_tls = config.enable_standard_rdp_security && !config.enable_tls && !config.enable_credssp;
+
     let mut connector = connector::ClientConnector::new(config, client_addr);
 
     let should_upgrade = ironrdp_blocking::connect_begin(&mut framed, &mut connector).context("begin connection")?;
 
-    debug!("TLS upgrade");
-
-    // Ensure there is no leftover
     let initial_stream = framed.into_inner_no_leftover();
 
-    let (upgraded_stream, server_public_key) =
-        tls_upgrade(initial_stream, server_name.clone()).context("TLS upgrade")?;
+    let (stream, server_public_key) = if skip_tls {
+        debug!("Standard RDP security: skipping TLS upgrade");
+        (RdpStream::Plain(DeadlineTcpStream::new(initial_stream)), Vec::new())
+    } else {
+        debug!("TLS upgrade");
+        let (tls_stream, server_public_key) =
+            tls_upgrade(initial_stream, server_name.to_owned()).context("TLS upgrade")?;
+        (RdpStream::Tls(Box::new(tls_stream)), server_public_key)
+    };
 
     let upgraded = ironrdp_blocking::mark_as_upgraded(should_upgrade, &mut connector);
 
-    let mut upgraded_framed = ironrdp_blocking::Framed::new(upgraded_stream);
+    let mut framed = ironrdp_blocking::Framed::new(stream);
 
     let mut network_client = ReqwestNetworkClient;
     let connection_result = ironrdp_blocking::connect_finalize(
         upgraded,
         connector,
-        &mut upgraded_framed,
+        &mut framed,
         &mut network_client,
-        server_name.into(),
+        server_name.to_owned().into(),
         server_public_key,
         None,
     )
     .and_then(connector::ConnectionOutcome::into_connected)
     .context("finalize connection")?;
 
-    Ok((connection_result, upgraded_framed))
+    Ok((connection_result, framed))
 }
 
 fn capture_deadline(started_at: Instant, timeout: Duration) -> anyhow::Result<Instant> {
@@ -433,7 +496,7 @@ fn capture_deadline(started_at: Instant, timeout: Duration) -> anyhow::Result<In
 
 fn active_stage(
     connection_result: ConnectionResult,
-    mut framed: UpgradedFramed,
+    mut framed: AnyFramed,
     image: &mut DecodedImage,
     no_graphics_timeout: Duration,
     after_first_graphics: Duration,
@@ -447,13 +510,14 @@ fn active_stage(
         compression_type: connection_result.compression_type,
         enable_server_pointer: connection_result.enable_server_pointer,
         pointer_software_rendering: connection_result.pointer_software_rendering,
+        security: connection_result.security,
     }
     .build();
     capture_frames(
         &mut framed,
         no_graphics_timeout,
         after_first_graphics,
-        &mut |stream, deadline| stream.get_mut().set_read_deadline(deadline),
+        &mut RdpStream::set_read_deadline,
         &mut Instant::now,
         &mut |action, payload, received_at| Ok(active_stage.process(image, action, payload, received_at)?),
     )
@@ -607,6 +671,7 @@ mod tests {
             autologon,
             tls_enabled,
             credssp_enabled,
+            standard_rdp_security,
             compression_enabled,
             compression_level,
             no_graphics_timeout_seconds,
@@ -622,12 +687,37 @@ mod tests {
         assert!(!autologon);
         assert!(!tls_enabled);
         assert!(credssp_enabled);
+        assert!(!standard_rdp_security);
         assert!(compression_enabled);
         assert_eq!(compression_level, 3);
         // oracle: mutant changing the chosen initial-wait or grace-period defaults.
         assert_eq!(no_graphics_timeout_seconds, 3);
         assert_eq!(after_first_graphics_seconds, 8);
 
+        Ok(())
+    }
+
+    #[test]
+    fn standard_rdp_security_requires_an_exclusive_opt_in() -> anyhow::Result<()> {
+        let args = [
+            "--host",
+            "localhost",
+            "-u",
+            "user",
+            "-p",
+            "password",
+            "--standard-rdp-security",
+        ];
+        let Action::Run(config) = parse(&args)? else {
+            anyhow::bail!("expected run action");
+        };
+        let connector = super::build_config(&config, None);
+        assert!(connector.enable_standard_rdp_security);
+        assert!(!connector.enable_tls && !connector.enable_credssp);
+
+        for option in ["--tls-enabled", "--credssp-enabled"] {
+            assert!(parse(&[&args[..], &[option, "true"]].concat()).is_err());
+        }
         Ok(())
     }
 

@@ -173,6 +173,7 @@ pub mod ffi {
                 compression_type: connection_result.compression_type,
                 enable_server_pointer: connection_result.enable_server_pointer,
                 pointer_software_rendering: connection_result.pointer_software_rendering,
+                security: connection_result.security,
             }
             .build();
             stage.set_window_support_level(window_support_level);

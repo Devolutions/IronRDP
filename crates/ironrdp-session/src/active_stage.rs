@@ -1,7 +1,8 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use ironrdp_bulk::{BulkCompressor, CompressionType as BulkCompressionType};
-use ironrdp_core::{MonotonicInstant, ReadCursor, WriteBuf};
+use ironrdp_core::{MonotonicInstant, ReadCursor, WriteBuf, decode, decode_cursor, encode_vec};
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_displaycontrol::pdu::{DisplayControlCapabilities, DisplayControlMonitorLayout};
 use ironrdp_dvc::pdu::SoftSyncTunnelType;
@@ -9,14 +10,15 @@ use ironrdp_dvc::{DrdynvcClient, DvcClientProcessor, DvcMessageBatch, DynamicCha
 use ironrdp_egfx::client::GraphicsPipelineClient;
 use ironrdp_egfx::compositor::WindowUpdate;
 use ironrdp_graphics::pointer::DecodedPointer;
+use ironrdp_pdu::fast_path::{EncryptionFlags, FastPathHeader};
 use ironrdp_pdu::gcc::{ChannelName, Monitor};
 use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle, Rectangle as _};
-use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent};
+use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent, FastPathInputHeader};
 use ironrdp_pdu::pointer::PointerUpdateData;
 use ironrdp_pdu::rdp::autodetect::AutoDetectRequest;
 use ironrdp_pdu::rdp::capability_sets::WindowSupportLevel;
 use ironrdp_pdu::rdp::client_info::CompressionType;
-use ironrdp_pdu::rdp::headers::ShareDataPdu;
+use ironrdp_pdu::rdp::headers::{BASIC_SECURITY_HEADER_SIZE, ShareDataPdu};
 use ironrdp_pdu::rdp::multitransport::{MultitransportRequestPdu, MultitransportResponsePdu};
 use ironrdp_pdu::rdp::refresh_rectangle::RefreshRectanglePdu;
 use ironrdp_pdu::rdp::server_error_info::ErrorInfo;
@@ -28,14 +30,16 @@ use ironrdp_pdu::slow_path::{self, GraphicsUpdateType};
 use ironrdp_pdu::window::{
     WindowingOrder, WindowingOrdersUpdate, try_decode_fast_path_windowing_orders, try_decode_slow_path_windowing_orders,
 };
+use ironrdp_pdu::x224::X224;
 use ironrdp_pdu::{Action, mcs};
 use ironrdp_rdpei::RdpeiClient;
+use ironrdp_rdpsec::{SEC_AUTODETECT_RSP, SEC_ENCRYPT, SEC_SECURE_CHECKSUM, SEC_TRANSPORT_RSP, SharedSecurity};
 use ironrdp_svc::{StaticChannelSet, SvcMessage, SvcProcessor, SvcProcessorMessages};
 use tracing::{debug, trace, warn};
 
 use crate::fast_path::UpdateKind;
 use crate::image::DecodedImage;
-use crate::{SessionError, SessionErrorExt as _, SessionResult, fast_path, x224};
+use crate::{SessionError, SessionErrorExt as _, SessionResult, fast_path, reason_err, x224};
 
 fn to_bulk_compression_type(compression_type: CompressionType) -> BulkCompressionType {
     match compression_type {
@@ -57,6 +61,11 @@ pub struct ActiveStage {
     graphics_output_reset: Option<(u16, u16)>,
     server_error_info: Option<ErrorInfo>,
     damage_regions: Vec<InclusiveRectangle>,
+    io_channel_id: u16,
+    message_channel_id: Option<u16>,
+    /// Standard RDP Security cryptor shared with the connector; `None` when
+    /// the session was negotiated over TLS/CredSSP (or plaintext).
+    security: Option<SharedSecurity>,
 }
 
 /// Builder for [`ActiveStage`].
@@ -75,6 +84,9 @@ pub struct ActiveStageBuilder {
     pub enable_server_pointer: bool,
     /// Use software rendering mode for pointer bitmap generation.
     pub pointer_software_rendering: bool,
+    /// Standard RDP Security cryptor handed over by the connector
+    /// (`ConnectionResult::security`); `None` when not negotiated.
+    pub security: Option<SharedSecurity>,
 }
 
 impl ActiveStageBuilder {
@@ -88,6 +100,7 @@ impl ActiveStageBuilder {
             compression_type,
             enable_server_pointer,
             pointer_software_rendering,
+            security,
         } = self;
 
         let x224_processor = x224::Processor::new(
@@ -117,6 +130,9 @@ impl ActiveStageBuilder {
             graphics_output_reset: None,
             server_error_info: None,
             damage_regions: Vec::new(),
+            io_channel_id,
+            message_channel_id,
+            security,
         }
     }
 }
@@ -139,7 +155,7 @@ pub fn encode_fastpath_input(events: &[FastPathInputEvent]) -> SessionResult<Vec
         .map(|event_chunk| {
             // PERF: unnecessary copy
             let fastpath_input = FastPathInput::new(event_chunk.to_vec()).map_err(SessionError::decode)?;
-            ironrdp_core::encode_vec(&fastpath_input).map_err(SessionError::encode)
+            encode_vec(&fastpath_input).map_err(SessionError::encode)
         })
         .collect()
 }
@@ -189,11 +205,9 @@ impl ActiveStage {
         // Mouse move events are prevalent, so we can preallocate space for
         // response frames + graphics update.
         let mut output = Vec::with_capacity(events.len().div_ceil(FastPathInput::MAX_EVENTS) + 1);
-        output.extend(
-            encode_fastpath_input(events)?
-                .into_iter()
-                .map(ActiveStageOutput::ResponseFrame),
-        );
+        for frame in encode_fastpath_input(events)? {
+            output.push(ActiveStageOutput::ResponseFrame(self.secure_outgoing_frame(frame)?));
+        }
         output.extend(self.move_software_pointer(image, events)?);
 
         Ok(output)
@@ -259,23 +273,22 @@ impl ActiveStage {
         self.damage_regions.clear();
         let (mut stage_outputs, processor_updates) = match action {
             Action::FastPath => {
-                // Fast-path frames carry no security flags or data signature: IronRDP supports
-                // Enhanced RDP Security, and Standard RDP Security only at ENCRYPTION_LEVEL_NONE.
-                // The continuous bandwidth count therefore includes the entire frame.
+                let frame = self.decrypt_fast_path_frame(frame)?;
                 self.x224_processor.record_bandwidth_bytes(frame.len());
                 let mut output = WriteBuf::new();
                 let processor_updates =
                     self.fast_path_processor
-                        .process(image, frame, &mut output, &mut self.bulk_decompressor)?;
+                        .process(image, &frame, &mut output, &mut self.bulk_decompressor)?;
                 (
                     vec![ActiveStageOutput::ResponseFrame(output.into_inner())],
                     processor_updates,
                 )
             }
             Action::X224 => {
+                let frame = self.decrypt_x224_frame(frame)?;
                 let x224_outputs = self
                     .x224_processor
-                    .process(frame, &mut self.bulk_decompressor, received_at)?;
+                    .process(&frame, &mut self.bulk_decompressor, received_at)?;
                 let mut stage_outputs = Vec::new();
                 let mut processor_updates = Vec::new();
 
@@ -325,6 +338,12 @@ impl ActiveStage {
         };
 
         self.push_processor_updates(image, processor_updates, &mut stage_outputs)?;
+
+        for stage_output in &mut stage_outputs {
+            if let ActiveStageOutput::ResponseFrame(frame) = stage_output {
+                *frame = self.secure_outgoing_frame(core::mem::take(frame))?;
+            }
+        }
 
         Ok(stage_outputs)
     }
@@ -469,6 +488,245 @@ impl ActiveStage {
             self.damage_regions.push(region.clone());
             self.graphics_output_needs_full_refresh = false;
         }
+    }
+
+    //== Standard RDP Security (MS-RDPBCGR 5.3) ==//
+    //
+    // The cryptor (`SharedSecurity`) is created by the connector during the
+    // Secure Settings Exchange and handed over through `ConnectionResult`;
+    // from that point every byte on the wire (both directions) travels inside
+    // the `[flags u16][pad u16][MAC 8B][RC4 cipher]` envelope. `decrypt_checked`
+    // resynchronises the RC4 keystream via a MAC-guided scan, mirroring the
+    // server's per-PDU keystream consumption.
+
+    /// Decrypts an inbound fast-path frame. Unlike the slow-path envelope,
+    /// the server does not prepend a 12-byte security header: the MAC sits
+    /// directly after the fast-path header's length field, ahead of the
+    /// RC4-encrypted update data (`[fpHdr][len][MAC 8B][cipher]`). The frame
+    /// is rebuilt around the recovered update data with the ENCRYPTED bit
+    /// cleared. No-op when the cryptor is unarmed or the bit is not set.
+    fn decrypt_fast_path_frame<'a>(&self, frame: &'a [u8]) -> SessionResult<Cow<'a, [u8]>> {
+        let Some(security) = &self.security else {
+            return Ok(Cow::Borrowed(frame));
+        };
+
+        let mut cursor = ReadCursor::new(frame);
+        let header = decode_cursor::<FastPathHeader>(&mut cursor).map_err(SessionError::decode)?;
+        if !header.flags.contains(EncryptionFlags::ENCRYPTED) {
+            return Ok(Cow::Borrowed(frame));
+        }
+
+        let body_offset = frame.len().saturating_sub(header.data_length);
+        let Some(body) = frame.get(body_offset..) else {
+            return Err(reason_err!(
+                "fast path",
+                "encrypted fast-path frame has an inconsistent length"
+            ));
+        };
+        if body.len() < 8 {
+            return Err(reason_err!(
+                "fast path",
+                "encrypted fast-path PDU is too short for a MAC"
+            ));
+        }
+
+        let plaintext = security.lock().unwrap().decrypt_checked(&body[8..], &body[0..8]);
+
+        let header = FastPathHeader::new(header.flags & !EncryptionFlags::ENCRYPTED, plaintext.len());
+        let mut rebuilt = encode_vec(&header).map_err(SessionError::encode)?;
+        rebuilt.extend_from_slice(&plaintext);
+
+        Ok(Cow::Owned(rebuilt))
+    }
+
+    /// Decrypts an inbound slow-path frame: an MCS Send Data Indication whose
+    /// user data starts with the `SEC_ENCRYPT` envelope. The frame is
+    /// re-encoded around the recovered payload so the X.224 demux sees the
+    /// plaintext shape. Frames without the envelope pass through untouched
+    /// (this includes the plaintext license PDU quirk, whose embedded
+    /// BasicSecurityHeader is consumed downstream).
+    fn decrypt_x224_frame<'a>(&self, frame: &'a [u8]) -> SessionResult<Cow<'a, [u8]>> {
+        let Some(security) = &self.security else {
+            return Ok(Cow::Borrowed(frame));
+        };
+
+        let pdu = match decode::<X224<mcs::McsMessage<'_>>>(frame) {
+            Ok(pdu) => pdu,
+            Err(_) => return Ok(Cow::Borrowed(frame)),
+        };
+
+        let mcs::McsMessage::SendDataIndication(data) = pdu.0 else {
+            return Ok(Cow::Borrowed(frame));
+        };
+
+        if data.user_data.len() < 4 {
+            return Ok(Cow::Borrowed(frame));
+        }
+        let flags = u16::from_le_bytes([data.user_data[0], data.user_data[1]]);
+        if flags & SEC_ENCRYPT == 0 {
+            return Ok(Cow::Borrowed(frame));
+        }
+        if data.user_data.len() < 12 {
+            return Err(reason_err!("x224", "encrypted slow-path PDU is too short for a MAC"));
+        }
+
+        let plaintext = security
+            .lock()
+            .unwrap()
+            .decrypt_checked(&data.user_data[12..], &data.user_data[4..12]);
+
+        let plaintext = if Some(data.channel_id) == self.message_channel_id {
+            let type_flags = flags & !(SEC_ENCRYPT | SEC_SECURE_CHECKSUM);
+            let mut framed = Vec::with_capacity(BASIC_SECURITY_HEADER_SIZE + plaintext.len());
+            framed.extend_from_slice(&type_flags.to_le_bytes());
+            framed.extend_from_slice(&0u16.to_le_bytes());
+            framed.extend_from_slice(&plaintext);
+            framed
+        } else {
+            plaintext
+        };
+
+        let secured = mcs::McsMessage::SendDataIndication(mcs::SendDataIndication {
+            initiator_id: data.initiator_id,
+            channel_id: data.channel_id,
+            user_data: Cow::Owned(plaintext),
+        });
+        let rebuilt = encode_vec(&X224(secured)).map_err(SessionError::encode)?;
+
+        Ok(Cow::Owned(rebuilt))
+    }
+
+    /// Decrypts an inbound raw frame for out-of-band consumption, e.g. when the
+    /// caller drives a Deactivation-Reactivation Sequence directly and steps the
+    /// activation sequence itself. Keeping this in one place matters for
+    /// standard RDP security: every received frame must advance the receive
+    /// cipher stream — including fast-path updates the caller may discard — or
+    /// all later decryptions desync into garbage.
+    pub fn decrypt_inbound_frame<'a>(&self, action: Action, frame: &'a [u8]) -> SessionResult<Cow<'a, [u8]>> {
+        match action {
+            Action::FastPath => self.decrypt_fast_path_frame(frame),
+            Action::X224 => self.decrypt_x224_frame(frame),
+        }
+    }
+
+    /// Secures an outgoing plaintext frame produced by this stage: slow-path
+    /// frames (leading TPKT byte) get their MCS user data enveloped per the
+    /// channel MAC rules, fast-path input frames get an 8-byte MAC
+    /// ahead of the RC4-encrypted events. No-op when the
+    /// cryptor is unarmed.
+    ///
+    /// Public so callers that step a reactivation sequence themselves (and
+    /// therefore bypass [`Self::process`]) can still envelope their output;
+    /// sending those PDUs unencrypted makes the server drop the connection.
+    pub fn secure_outgoing_frame(&self, frame: Vec<u8>) -> SessionResult<Vec<u8>> {
+        let Some(security) = &self.security else {
+            return Ok(frame);
+        };
+
+        // The processor emits an empty response buffer for frames that need no
+        // reply; there is nothing to envelope and writing it is a no-op.
+        if frame.is_empty() {
+            return Ok(frame);
+        }
+
+        if frame.first() == Some(&0x03) {
+            self.secure_slow_path_frame(security, frame)
+        } else {
+            self.secure_fast_path_frame(security, frame)
+        }
+    }
+
+    /// Envelopes the MCS user data of an outgoing slow-path frame.
+    ///
+    /// The MAC variant follows the channel rules observed on the wire with
+    /// Windows servers: I/O-channel uplinks always carry the plain MAC, the
+    /// message channel always uses the SECURE_CHECKSUM counter MAC, and the
+    /// remaining static channels switch to the counter MAC once that variant
+    /// is armed (Demand Active extraFlags 0x10). Message-channel PDUs that
+    /// embed their own 4-byte BasicSecurityHeader (autodetect and
+    /// multitransport responses) dissolve it into the envelope: the type bits
+    /// travel in the envelope flags and the 4 bytes are struck from the body.
+    fn secure_slow_path_frame(&self, security: &SharedSecurity, frame: Vec<u8>) -> SessionResult<Vec<u8>> {
+        // A multi-chunk SVC payload (e.g. a Format Data Response split at the
+        // negotiated channel chunk size) arrives here as a concatenation of
+        // complete TPKT/X.224/MCS SendDataRequest PDUs. Each must be enveloped
+        // on its own: dropping the trailing PDUs would leave the peer's
+        // reassembly waiting forever, while enveloping the concatenation as a
+        // single PDU would corrupt the crypto state.
+        let mut secured = Vec::with_capacity(frame.len() + 64);
+        let mut cursor = ReadCursor::new(&frame);
+        while !cursor.is_empty() {
+            let pdu = decode_cursor::<X224<mcs::McsMessage<'_>>>(&mut cursor).map_err(SessionError::decode)?;
+            let mcs::McsMessage::SendDataRequest(req) = pdu.0 else {
+                return Err(reason_err!(
+                    "x224",
+                    "outgoing frame is not an MCS Send Data Request (this is a bug)"
+                ));
+            };
+
+            let mut flags = 0u16;
+            let mut body = req.user_data.as_ref();
+            let use_counter = if req.channel_id == self.io_channel_id {
+                false
+            } else if Some(req.channel_id) == self.message_channel_id {
+                if body.len() >= BASIC_SECURITY_HEADER_SIZE {
+                    let embedded = u16::from_le_bytes([body[0], body[1]]);
+                    if embedded == SEC_AUTODETECT_RSP || embedded == SEC_TRANSPORT_RSP {
+                        flags |= embedded;
+                        body = &body[BASIC_SECURITY_HEADER_SIZE..];
+                    }
+                }
+                true
+            } else {
+                security.lock().unwrap().secure_checksum
+            };
+            if use_counter {
+                flags |= SEC_SECURE_CHECKSUM;
+            }
+
+            let envelope = security.lock().unwrap().encrypt_envelope(flags, body, use_counter);
+
+            let single = mcs::SendDataRequest {
+                initiator_id: req.initiator_id,
+                channel_id: req.channel_id,
+                user_data: Cow::Owned(envelope),
+            };
+            secured.extend_from_slice(&encode_vec(&X224(single)).map_err(SessionError::encode)?);
+        }
+
+        Ok(secured)
+    }
+
+    /// Envelopes the events of an outgoing fast-path input frame. Fast-path
+    /// input travels on the I/O channel, so it always carries the plain MAC.
+    ///
+    /// Unlike the slow-path envelope ([flags u16][pad u16][MAC][cipher]), a
+    /// fast-path input frame carries no security header: the 8-byte MAC sits
+    /// directly after the fast-path header's length field ([MS-RDPBCGR 5.3.2]).
+    /// `encrypt_envelope` emits the slow-path preamble, so build the envelope
+    /// from the MAC and the RC4 keystream directly.
+    fn secure_fast_path_frame(&self, security: &SharedSecurity, frame: Vec<u8>) -> SessionResult<Vec<u8>> {
+        let mut cursor = ReadCursor::new(&frame);
+        let header = decode_cursor::<FastPathInputHeader>(&mut cursor).map_err(SessionError::decode)?;
+        let events_offset = frame.len().saturating_sub(header.data_length);
+
+        let (mac, body) = {
+            let mut security = security.lock().unwrap();
+            let mac = security.mac(&frame[events_offset..], None);
+            let body = security.encrypt(&frame[events_offset..]);
+            (mac, body)
+        };
+
+        let secured_header = FastPathInputHeader {
+            flags: EncryptionFlags::ENCRYPTED,
+            data_length: mac.len() + body.len(),
+            num_events: header.num_events,
+        };
+        let mut secured = encode_vec(&secured_header).map_err(SessionError::encode)?;
+        secured.extend_from_slice(&mac);
+        secured.extend_from_slice(&body);
+
+        Ok(secured)
     }
 
     /// Replaces the fast-path processor wholesale.
@@ -644,12 +902,18 @@ impl ActiveStage {
 
     /// Send a pdu on the static global channel. Typically used to send input events
     pub fn encode_static(&self, output: &mut WriteBuf, pdu: ShareDataPdu) -> SessionResult<usize> {
-        self.x224_processor.encode_static(output, pdu)
+        let mut frame = WriteBuf::new();
+        self.x224_processor.encode_static(&mut frame, pdu)?;
+
+        let frame = self.secure_outgoing_frame(frame.into_inner())?;
+        output.write_slice(&frame);
+        Ok(frame.len())
     }
 
     /// Encodes an Initiate Multitransport Response on the negotiated MCS message channel.
     pub fn encode_multitransport_response(&self, response: &MultitransportResponsePdu) -> SessionResult<Vec<u8>> {
-        self.x224_processor.encode_multitransport_response(response)
+        let frame = self.x224_processor.encode_multitransport_response(response)?;
+        self.secure_outgoing_frame(frame)
     }
 
     pub fn get_svc_processor<T: SvcProcessor + 'static>(&mut self) -> Option<&T> {
@@ -689,13 +953,24 @@ impl ActiveStage {
         Some(dvc.processor().ready())
     }
 
-    /// Completes user's SVC request with data, required to sent it over the network and returns
+    /// Completes the user's SVC request with data, required to sent it over the network and returns
     /// a buffer with encoded data.
     pub fn process_svc_processor_messages<C: SvcProcessor + 'static>(
         &self,
         messages: SvcProcessorMessages<C>,
     ) -> SessionResult<Vec<u8>> {
-        self.x224_processor.process_svc_processor_messages(messages)
+        let frame = self.x224_processor.process_svc_processor_messages(messages)?;
+        self.secure_outgoing_frame(frame)
+    }
+
+    /// Secures an externally-constructed plaintext slow-path frame
+    /// (TPKT+X224+MCS SendDataRequest) through the standard envelope.
+    ///
+    /// Used by the embedding client's MS_T120 announce replay: the T.124 payloads it sends
+    /// have no ShareDataPdu variant, so the frame is built by hand and only
+    /// the security envelope is delegated to the stage.
+    pub fn secure_raw_frame(&self, frame: Vec<u8>) -> SessionResult<Vec<u8>> {
+        self.secure_outgoing_frame(frame)
     }
 
     /// Completes an SVC request for a runtime-defined channel name.
@@ -704,7 +979,10 @@ impl ActiveStage {
         channel_name: &ChannelName,
         messages: Vec<SvcMessage>,
     ) -> SessionResult<Vec<u8>> {
-        self.x224_processor.process_svc_messages_by_name(channel_name, messages)
+        let frame = self
+            .x224_processor
+            .process_svc_messages_by_name(channel_name, messages)?;
+        self.secure_outgoing_frame(frame)
     }
 
     /// Marks the reliable UDP tunnel as available for DRDYNVC Soft-Sync.
@@ -1533,6 +1811,7 @@ mod tests {
             compression_type: None,
             enable_server_pointer: true,
             pointer_software_rendering: false,
+            security: None,
         }
         .build();
 
@@ -1555,6 +1834,7 @@ mod tests {
             compression_type: None,
             enable_server_pointer: true,
             pointer_software_rendering: false,
+            security: None,
         }
         .build();
 
@@ -1599,6 +1879,7 @@ mod tests {
             compression_type: None,
             enable_server_pointer: false,
             pointer_software_rendering: false,
+            security: None,
         }
         .build();
         let response = MultitransportResponsePdu::success(42);
@@ -1625,6 +1906,7 @@ mod tests {
             compression_type: None,
             enable_server_pointer: false,
             pointer_software_rendering: false,
+            security: None,
         }
         .build();
         let mut image = DecodedImage::new(PixelFormat::RgbA32, 1, 1);
@@ -1670,6 +1952,7 @@ mod tests {
             compression_type: None,
             enable_server_pointer: true,
             pointer_software_rendering: true,
+            security: None,
         }
         .build();
         let mut image = DecodedImage::new(PixelFormat::RgbA32, 8, 8);
@@ -2118,6 +2401,7 @@ mod tests {
             compression_type: None,
             enable_server_pointer: false,
             pointer_software_rendering: false,
+            security: None,
         }
         .build()
     }

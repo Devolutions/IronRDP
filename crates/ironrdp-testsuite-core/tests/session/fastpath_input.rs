@@ -78,6 +78,7 @@ fn active_stage_sends_the_same_frames() {
         compression_type: None,
         enable_server_pointer: true,
         pointer_software_rendering: false,
+        security: None,
     }
     .build();
     let mut image = DecodedImage::new(PixelFormat::RgbA32, 8, 8);

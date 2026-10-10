@@ -543,6 +543,7 @@ fn stage(static_channels: StaticChannelSet) -> ActiveStage {
         compression_type: None,
         enable_server_pointer: false,
         pointer_software_rendering: false,
+        security: None,
     }
     .build()
 }
