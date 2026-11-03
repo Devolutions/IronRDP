@@ -11,11 +11,13 @@ test = false
 
 [dependencies]
 arbitrary = { version = "1", features = ["derive"] }
+ironrdp-acceptor.path = "../ironrdp-acceptor"
 ironrdp-bulk.path = "../ironrdp-bulk"
+ironrdp-connector.path = "../ironrdp-connector"
 ironrdp-core.path = "../ironrdp-core"
 ironrdp-graphics.path = "../ironrdp-graphics"
 ironrdp-keyboard-layout.path = "../ironrdp-keyboard-layout"
-ironrdp-pdu.path = "../ironrdp-pdu"
+ironrdp-pdu = { path = "../ironrdp-pdu", features = ["arbitrary"] }
 ironrdp-cliprdr.path = "../ironrdp-cliprdr"
 ironrdp-rdpdr.path = "../ironrdp-rdpdr"
 ironrdp-rdpemt = { path = "../ironrdp-rdpemt", features = ["arbitrary"] }
