@@ -1028,16 +1028,18 @@ async fn a_new_connection_starts_without_the_previous_sessions_events() {
 
 /// A display that cannot start returns a `ServerErrorKind::ErrorInfo` error, and the client gets that code in a Set
 /// Error Info PDU, so it can tell the user why the session ended instead of reporting a lost connection.
+/// The Disconnect Provider Ultimatum follows the reason.
 // oracle: spec MS-RDPBCGR §2.2.5.1.1
+// oracle: spec MS-RDPBCGR §1.3.1.4.3
 // oracle: regression #2301
 #[tokio::test]
 async fn a_display_that_cannot_start_tells_the_client_why() {
     let error_info = ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::ServerInsufficientPrivileges);
 
-    let (reason, close) = Box::pin(run_failing_display_probe(Some(error_info), false)).await;
+    let (reasons, close) = Box::pin(run_failing_display_probe(Some(error_info), true, false)).await;
 
-    assert_reason(reason, error_info);
-    // The server closes the TLS session (close_notify) after the reason, as on a normal disconnect.
+    assert_reason_then_ultimatum(&reasons, error_info);
+    // The server closes the TLS session (close_notify) after the ultimatum, as on a normal disconnect.
     assert!(matches!(close, Some(Ok(0))), "{close:?}");
 }
 
@@ -1050,32 +1052,48 @@ async fn a_display_that_cannot_start_tells_the_client_why() {
 async fn a_client_still_sending_when_the_display_fails_gets_the_reason() {
     let error_info = ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::ServerInsufficientPrivileges);
 
-    let (reason, _) = Box::pin(run_failing_display_probe(Some(error_info), true)).await;
+    let (reasons, _) = Box::pin(run_failing_display_probe(Some(error_info), true, true)).await;
 
-    assert_reason(reason, error_info);
+    assert_reason_then_ultimatum(&reasons, error_info);
+}
+
+/// A client that did not set `RNS_UD_CS_SUPPORT_ERRINFO_PDU`, as FreeRDP 3 does not, gets no reason when the display
+/// cannot start, but still a provider-initiated Disconnect Provider Ultimatum, so it does not take the end of the
+/// session for a lost connection and reconnect.
+// oracle: spec MS-RDPBCGR §3.1.5.1.1
+// oracle: regression #2388
+#[tokio::test]
+async fn a_display_that_cannot_start_tells_a_client_without_error_info_that_the_server_ended_the_session() {
+    let error_info = ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::ServerInsufficientPrivileges);
+
+    let (reasons, _) = Box::pin(run_failing_display_probe(Some(error_info), false, false)).await;
+
+    assert!(
+        matches!(reasons.as_slice(), [session::GracefulDisconnectReason::ServerInitiated]),
+        "{reasons:?}"
+    );
 }
 
 /// Other display errors close the connection as before, with no Set Error Info PDU.
 // oracle: mutant a display error without ErrorInfo sending a Set Error Info PDU
 #[tokio::test]
 async fn a_display_error_without_error_info_sends_no_reason() {
-    let (reason, _) = Box::pin(run_failing_display_probe(None, false)).await;
-    assert!(reason.is_none(), "{reason:?}");
+    let (reasons, _) = Box::pin(run_failing_display_probe(None, true, false)).await;
+    assert!(reasons.is_empty(), "{reasons:?}");
 }
 
-/// Connects a client to a server whose display fails to start with `error_info`, or with a plain error. Returns the
-/// reason the client got for the end of the session, and, when it got one, the result of the next read on the TLS
-/// stream: `Ok(0)` when the server closed the TLS session with close_notify.
+/// Connects a client that sets `RNS_UD_CS_SUPPORT_ERRINFO_PDU` when `client_error_info` is true to a server whose
+/// display fails to start with `error_info`, or with a plain error. Returns every reason the client got for the end of
+/// the session, in order, and, when it got one, the result of the next read on the TLS stream: `Ok(0)` when the server
+/// closed the TLS session with close_notify.
 ///
 /// With `client_keeps_sending`, the client sends input while the server ends the connection, before it reads anything
 /// past the connection finalization, as [`keep_sending`] describes.
 async fn run_failing_display_probe(
     error_info: Option<ErrorInfo>,
+    client_error_info: bool,
     client_keeps_sending: bool,
-) -> (
-    Option<session::GracefulDisconnectReason>,
-    Option<std::io::Result<usize>>,
-) {
+) -> (Vec<session::GracefulDisconnectReason>, Option<std::io::Result<usize>>) {
     let cert_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/certs/server-cert.pem");
     let key_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/certs/server-key.pem");
     let identity = TlsIdentityCtx::init_from_paths(&cert_path, &key_path).expect("failed to init TLS identity");
@@ -1096,18 +1114,25 @@ async fn run_failing_display_probe(
         server.set_close_timeout_for_test(UNHURRIED_CLOSE);
     }
     let ev = server.event_sender().clone();
+    let opted_out = Arc::new(AtomicBool::new(false));
+    let client_opted_out = Arc::clone(&opted_out);
 
     let local = tokio::task::LocalSet::new();
-    Box::pin(local.run_until(async move {
+    let result = Box::pin(local.run_until(async move {
         let server_task = tokio::task::spawn_local(async move {
             let _ = server.run().await;
         });
 
         let server_addr = local_addr_of(&ev).await;
-        let (mut framed, connection_result) = connect_client(server_addr, |client_addr| {
-            connector::ClientConnector::new(default_client_config(), client_addr)
-        })
-        .await;
+        let make_connector = |client_addr| connector::ClientConnector::new(default_client_config(), client_addr);
+        let (mut framed, connection_result) =
+            connect_client_with(server_addr, make_connector, |stream| ErrorInfoOptOut {
+                inner: stream,
+                enabled: !client_error_info,
+                opted_out: client_opted_out,
+            })
+            .await
+            .expect("finalize connection");
         let mut stage = ActiveStageBuilder {
             static_channels: connection_result.static_channels,
             user_channel_id: connection_result.user_channel_id,
@@ -1127,24 +1152,38 @@ async fn run_failing_display_probe(
                 .expect("the client's input failed while the server ended the connection");
         }
 
-        // The server closes the connection right after the display fails.
+        // The server closes the connection right after the display fails. Read until the ultimatum, the end of
+        // the stream, or the deadline.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let reason = read_reason(&mut stage, &mut image, &mut framed, deadline).await;
+        let mut reasons = Vec::new();
+        while !matches!(reasons.last(), Some(session::GracefulDisconnectReason::ServerInitiated)) {
+            let Some(reason) = read_reason(&mut stage, &mut image, &mut framed, deadline).await else {
+                break;
+            };
+            reasons.push(reason);
+        }
 
-        let close = if reason.is_some() {
+        let close = if reasons.is_empty() {
+            None
+        } else {
             use tokio::io::AsyncReadExt as _;
 
             let (mut stream, _) = framed.into_inner();
             let mut buf = [0u8; 1];
             tokio::time::timeout_at(deadline, stream.read(&mut buf)).await.ok()
-        } else {
-            None
         };
 
         server_task.abort();
-        (reason, close)
+        (reasons, close)
     }))
-    .await
+    .await;
+
+    assert_eq!(
+        opted_out.load(Ordering::Relaxed),
+        !client_error_info,
+        "the client's RNS_UD_CS_SUPPORT_ERRINFO_PDU was not cleared"
+    );
+    result
 }
 
 /// Sends a mouse move every 10 ms for 500 ms, and returns the first write error.
@@ -1206,12 +1245,15 @@ fn assert_reason_then_ultimatum(reasons: &[session::GracefulDisconnectReason], e
 }
 
 /// Reads until the reason the server gives for the end of the session, the end of the stream, or `deadline`.
-async fn read_reason(
+async fn read_reason<S>(
     stage: &mut ActiveStage,
     image: &mut DecodedImage,
-    framed: &mut Framed<TokioStream<TlsStream<TcpStream>>>,
+    framed: &mut Framed<TokioStream<S>>,
     deadline: tokio::time::Instant,
-) -> Option<session::GracefulDisconnectReason> {
+) -> Option<session::GracefulDisconnectReason>
+where
+    S: AsyncRead + Send + Sync + Unpin,
+{
     loop {
         let Ok(Ok((action, frame))) = tokio::time::timeout_at(deadline, framed.read_pdu()).await else {
             return None;
