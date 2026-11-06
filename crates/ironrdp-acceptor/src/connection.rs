@@ -160,6 +160,7 @@ pub struct Acceptor {
     early_capability_flags: gcc::ClientEarlyCapabilityFlags,
     client_monitors: Vec<gcc::Monitor>,
     client_desktop_size: DesktopSize,
+    client_monitors_ex: Vec<gcc::ExtendedMonitorInfo>,
     routing_token: Option<String>,
     client_cluster_data: Option<gcc::ClientClusterData>,
     password_cookie: Option<PasswordCookie>,
@@ -487,6 +488,13 @@ pub struct AcceptorResult {
     ///
     /// [Client Core Data (TS_UD_CS_CORE), section 2.2.1.3.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/00f1da4a-ee9c-421a-852f-c19f92343d73
     pub client_desktop_size: DesktopSize,
+    /// The extended attributes of the client's monitors from its GCC Client
+    /// Monitor Extended Data (section 2.2.1.3.9): physical size, orientation
+    /// and scale factors, in the order it sent them, which matches
+    /// `client_monitors`.
+    ///
+    /// Empty when the client did not send the block.
+    pub client_monitors_ex: Vec<gcc::ExtendedMonitorInfo>,
     /// Multitransport (MS-RDPEMT) capability flags announced by the client in
     /// its GCC `MultiTransportChannelData` block (section 2.2.1.3.8).
     ///
@@ -584,6 +592,7 @@ impl Acceptor {
             early_capability_flags: gcc::ClientEarlyCapabilityFlags::empty(),
             client_monitors: Vec::new(),
             client_desktop_size: DesktopSize { width: 0, height: 0 },
+            client_monitors_ex: Vec::new(),
             routing_token: None,
             client_cluster_data: None,
             password_cookie: None,
@@ -913,6 +922,7 @@ impl Acceptor {
             early_capability_flags: consumed.early_capability_flags,
             client_monitors: consumed.client_monitors,
             client_desktop_size: consumed.client_desktop_size,
+            client_monitors_ex: consumed.client_monitors_ex,
             routing_token: consumed.routing_token,
             client_cluster_data: consumed.client_cluster_data,
             password_cookie: consumed.password_cookie,
@@ -1219,6 +1229,7 @@ impl Acceptor {
                 client_early_capability_flags: self.early_capability_flags,
                 client_monitors: self.client_monitors.clone(),
                 client_desktop_size: self.client_desktop_size,
+                client_monitors_ex: self.client_monitors_ex.clone(),
                 reactivation: self.reactivation,
                 credentials: self.credentials_for_result(),
                 auto_reconnect: self.received_auto_reconnect.take(),
@@ -1540,6 +1551,9 @@ impl Sequence for Acceptor {
                     width: gcc_blocks.core.desktop_width,
                     height: gcc_blocks.core.desktop_height,
                 };
+                self.client_monitors_ex = gcc_blocks
+                    .monitor_extended
+                    .map_or_else(Vec::new, |data| data.extended_monitors_info);
                 self.client_cluster_data.clone_from(&gcc_blocks.cluster);
                 self.client_name.clone_from(&gcc_blocks.core.client_name);
                 self.client_version = gcc_blocks.core.version;

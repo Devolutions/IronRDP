@@ -307,6 +307,10 @@ pub struct ConnectionInfo {
     /// It doesn't size the session, which [`RdpServerDisplay`] does, along with
     /// `RdpServerBuilder::with_honor_client_desktop_size`.
     pub client_desktop_size: DesktopSize,
+    /// See [`ironrdp_acceptor::AcceptorResult::client_monitors_ex`]. Taken from
+    /// GCC Client Monitor Extended Data (MS-RDPBCGR 2.2.1.3.9), empty when the
+    /// client sent none.
+    pub client_monitors_ex: Vec<ironrdp_pdu::gcc::ExtendedMonitorInfo>,
     /// See [`ironrdp_acceptor::AcceptorResult::routing_token`].
     pub routing_token: Option<String>,
     /// The session the client asked to reconnect to in its GCC Client Cluster Data (MS-RDPBCGR 2.2.1.3.5), as a
@@ -359,6 +363,7 @@ impl ConnectionInfo {
             auto_reconnect: false,
             client_monitors: Vec::new(),
             client_desktop_size: DesktopSize { width: 0, height: 0 },
+            client_monitors_ex: Vec::new(),
             routing_token: None,
             redirected_session_id: None,
             password_cookie: None,
@@ -6101,6 +6106,7 @@ impl RdpServer {
                     auto_reconnect: is_auto_reconnect,
                     client_monitors: result.client_monitors.clone(),
                     client_desktop_size: result.client_desktop_size,
+                    client_monitors_ex: result.client_monitors_ex.clone(),
                     routing_token: result.routing_token.clone(),
                     redirected_session_id: result
                         .client_cluster_data
