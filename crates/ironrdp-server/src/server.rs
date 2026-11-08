@@ -3312,6 +3312,15 @@ impl RdpServer {
             )
     }
 
+    /// Whether the acceptor takes a client's auto-reconnect packet as an attempt: when a cookie can match it, or with a
+    /// connection binder, which refuses every attempt and tells the client to stop.
+    /// Otherwise the acceptor ignores the packet and checks the Client Info credentials.
+    fn takes_auto_reconnect_attempts(&self) -> bool {
+        self.connection_binder.is_some()
+            || (self.supports_auto_reconnect()
+                && (self.auto_reconnect_cookie.is_some() || self.previous_auto_reconnect_cookie.is_some()))
+    }
+
     fn verify_auto_reconnect_cookie(&self, reconnect: &rdp::client_info::ClientAutoReconnect) -> bool {
         if !self.supports_auto_reconnect() {
             return false;
@@ -6629,6 +6638,7 @@ impl RdpServer {
     where
         S: AsyncRead + AsyncWrite + Sync + Send + Unpin,
     {
+        acceptor.set_accept_auto_reconnect(self.takes_auto_reconnect_attempts());
         let display = self.attach_channels(&mut acceptor).await;
         let udp_bind_addr = self
             .opts
