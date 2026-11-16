@@ -164,6 +164,7 @@ async fn run_remote_app_session(frames: Vec<Vec<u8>>, launch: Option<ExecutePdu>
         SecurityConfig {
             enable_credssp: true,
             enable_standard_rdp_security: false,
+            empty_client_info_password: false,
         },
     );
     let mut static_channels = ironrdp_svc::StaticChannelSet::new();
