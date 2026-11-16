@@ -31,6 +31,7 @@ mod printer;
 mod rdp_file;
 mod rdpdr;
 mod session;
+mod stats;
 
 mod wasm_bridge {
     use tracing::debug;
