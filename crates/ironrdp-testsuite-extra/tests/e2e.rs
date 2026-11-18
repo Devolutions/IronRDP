@@ -1635,6 +1635,33 @@ async fn a_refused_reconnect_still_reaches_a_client_that_keeps_sending(#[case] e
     );
 }
 
+/// A client that another client takes the session from, and that did not set `RNS_UD_CS_SUPPORT_ERRINFO_PDU`, gets no
+/// reason, but still a provider-initiated Disconnect Provider Ultimatum, so it does not reconnect and take the session
+/// back.
+// oracle: spec MS-RDPBCGR §3.1.5.1.1
+// oracle: spec MS-RDPBCGR §3.3.5.7.1
+#[tokio::test]
+async fn a_takeover_tells_a_client_without_error_info_that_the_server_ended_the_session() {
+    let reasons = Box::pin(run_disconnect_probe(false, SessionEnd::Takeover, false)).await;
+    assert!(
+        matches!(reasons.as_slice(), [session::GracefulDisconnectReason::ServerInitiated]),
+        "{reasons:?}"
+    );
+}
+
+/// A client that another client takes the session from gets `ERRINFO_DISCONNECTED_BY_OTHERCONNECTION` in a Set Error
+/// Info PDU, then the Disconnect Provider Ultimatum.
+// oracle: spec MS-RDPBCGR §1.3.1.4.3
+// oracle: spec MS-RDPBCGR §2.2.5.1.1
+#[tokio::test]
+async fn a_takeover_tells_an_error_info_client_the_reason_before_the_ultimatum() {
+    let reasons = Box::pin(run_disconnect_probe(true, SessionEnd::Takeover, false)).await;
+    assert_reason_then_ultimatum(
+        &reasons,
+        ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::DisconnectedByOtherconnection),
+    );
+}
+
 const DISCONNECT_REASON: ErrorInfo =
     ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::RpcInitiatedDisconnectByuser);
 
@@ -1650,6 +1677,8 @@ enum SessionEnd {
     /// The client presents the auto-reconnect cookie the server holds, but the server has a connection binder, and it
     /// refuses an auto-reconnect it can't restore to a credential-bound connection before any binding.
     ReconnectWithConnectionBinder,
+    /// A second client logs in and takes the session over.
+    Takeover,
 }
 
 /// Connects a client that sets `RNS_UD_CS_SUPPORT_ERRINFO_PDU` when `error_info` is true, ends the session as `end`
@@ -1662,27 +1691,35 @@ async fn run_disconnect_probe(
     end: SessionEnd,
     client_keeps_sending: bool,
 ) -> Vec<session::GracefulDisconnectReason> {
-    let identity = test_tls_identity();
-    let (display_tx, display_rx) = mpsc::unbounded_channel();
-    let mut server = RdpServer::builder()
-        .with_addr(([127, 0, 0, 1], 0))
-        .with_tls(identity.make_acceptor().expect("failed to build TLS acceptor"))
-        .with_input_handler(TestInputHandler)
-        .with_display_handler(TestDisplay {
-            rx: Arc::new(Mutex::new(display_rx)),
-            offers_display_control: false,
-        })
-        .build();
-    server.set_credentials(Some(server::Credentials {
-        username: USERNAME.into(),
-        password: PASSWORD.into(),
-        domain: None,
-    }));
+    let (mut server, display_tx, config) = match end {
+        SessionEnd::Disconnect | SessionEnd::RefusedReconnect | SessionEnd::ReconnectWithConnectionBinder => {
+            let (display_tx, display_rx) = mpsc::unbounded_channel();
+            let mut server = RdpServer::builder()
+                .with_addr(([127, 0, 0, 1], 0))
+                .with_tls(test_tls_identity().make_acceptor().expect("failed to build TLS acceptor"))
+                .with_input_handler(TestInputHandler)
+                .with_display_handler(TestDisplay {
+                    rx: Arc::new(Mutex::new(display_rx)),
+                    offers_display_control: false,
+                })
+                .build();
+            server.set_credentials(Some(server::Credentials {
+                username: USERNAME.into(),
+                password: PASSWORD.into(),
+                domain: None,
+            }));
+            (server, display_tx, default_client_config())
+        }
+        SessionEnd::Takeover => {
+            let (server, display_tx) = hybrid_server();
+            (server, display_tx, hybrid_client_config())
+        }
+    };
     if client_keeps_sending {
         server.set_close_timeout_for_test(UNHURRIED_CLOSE);
     }
     match end {
-        SessionEnd::Disconnect => {}
+        SessionEnd::Disconnect | SessionEnd::Takeover => {}
         SessionEnd::RefusedReconnect => {
             server.set_auto_reconnect_cookie(Some(HELD_COOKIE));
             server.set_credential_validator(Some(Arc::new(RejectingValidator)));
@@ -1705,9 +1742,9 @@ async fn run_disconnect_probe(
 
             let server_addr = local_addr_of(&ev).await;
             let make_connector = |client_addr| {
-                let connector = connector::ClientConnector::new(default_client_config(), client_addr);
+                let connector = connector::ClientConnector::new(config.clone(), client_addr);
                 match end {
-                    SessionEnd::Disconnect => connector,
+                    SessionEnd::Disconnect | SessionEnd::Takeover => connector,
                     SessionEnd::RefusedReconnect => connector.with_auto_reconnect_cookie(ServerAutoReconnect {
                         logon_id: 1,
                         random_bits: [0x66; 16],
@@ -1736,9 +1773,23 @@ async fn run_disconnect_probe(
             .build();
             let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
 
-            if matches!(end, SessionEnd::Disconnect) {
-                ev.send(ServerEvent::Disconnect(DISCONNECT_REASON)).unwrap();
-            }
+            let _second = match end {
+                SessionEnd::Disconnect => {
+                    ev.send(ServerEvent::Disconnect(DISCONNECT_REASON)).unwrap();
+                    None
+                }
+                SessionEnd::RefusedReconnect | SessionEnd::ReconnectWithConnectionBinder => None,
+                // The second client holds the session until the probe ends.
+                SessionEnd::Takeover => {
+                    let connect = connect_client(server_addr, |client_addr| {
+                        connector::ClientConnector::new(hybrid_client_config(), client_addr)
+                    });
+                    let second = tokio::time::timeout(Duration::from_secs(10), connect)
+                        .await
+                        .expect("the authenticated newcomer must be served (Preempt), not queued");
+                    Some(second)
+                }
+            };
             if client_keeps_sending {
                 keep_sending(&mut framed)
                     .await
