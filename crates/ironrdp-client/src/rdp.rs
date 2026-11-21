@@ -1211,6 +1211,16 @@ struct ResizeRequest {
 }
 
 impl ResizeRequest {
+    fn matches_size(&self, desktop_size: (u16, u16)) -> bool {
+        (self.width, self.height) == desktop_size
+    }
+
+    /// Reconnecting at the same pixel size cannot apply scale or physical dimensions.
+    /// An explicit monitor layout can change the topology within unchanged bounds.
+    fn is_metadata_only(&self, desktop_size: (u16, u16)) -> bool {
+        self.layout.is_none() && self.matches_size(desktop_size)
+    }
+
     fn from_layout(layout: DisplayControlMonitorLayout) -> Self {
         let (width, height) = layout.desktop_size();
         Self {
@@ -1331,6 +1341,13 @@ struct TimedResizeRequest {
     deadline: tokio::time::Instant,
 }
 
+struct InFlightResize {
+    request: ResizeRequest,
+    deadline: tokio::time::Instant,
+    /// Desktop size when the request was sent.
+    from_size: (u16, u16),
+}
+
 // The 8s timeout reflects a 30-connection comparison where 3s was too short during slow post-login DVC negotiation.
 const DISPLAY_CONTROL_READY_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -1346,8 +1363,10 @@ const MAX_VIRTUAL_DESKTOP_DIMENSION: u32 = 32_766;
 
 #[derive(Default)]
 struct ResizeQueue {
-    in_flight: Option<TimedResizeRequest>,
+    in_flight: Option<InFlightResize>,
     pending: Option<TimedResizeRequest>,
+    /// Last request followed by a matching reset or reactivation.
+    confirmed_layout: Option<ResizeRequest>,
 }
 
 impl ResizeQueue {
@@ -1360,45 +1379,90 @@ impl ResizeQueue {
         }
     }
 
-    fn defer(&mut self, request: ResizeRequest) {
+    fn submit(&mut self, request: ResizeRequest) {
+        let now = tokio::time::Instant::now();
+        if let Some(sent) = &self.in_flight {
+            // A retry can win the select against an already elapsed deadline.
+            if sent.request == request && now < sent.deadline {
+                // Returning to the layout in flight supersedes any intervening request.
+                self.pending = None;
+                return;
+            }
+            if sent.request.is_metadata_only(sent.from_size) {
+                // A server can silently ignore metadata.
+                // A later pixel resize must not wait for that request or inherit its deadline.
+                self.in_flight = None;
+                self.confirmed_layout = None;
+            }
+        }
         self.pending = Some(TimedResizeRequest {
             request,
-            deadline: tokio::time::Instant::now() + DISPLAY_CONTROL_READY_TIMEOUT,
+            deadline: now + DISPLAY_CONTROL_READY_TIMEOUT,
         });
     }
 
-    fn mark_in_flight(&mut self, request: ResizeRequest) {
-        self.in_flight = Some(TimedResizeRequest {
+    fn mark_in_flight(&mut self, request: ResizeRequest, desktop_size: (u16, u16)) {
+        self.in_flight = Some(InFlightResize {
             request,
             deadline: tokio::time::Instant::now() + DISPLAY_CONTROL_READY_TIMEOUT,
+            from_size: desktop_size,
         });
     }
 
-    fn completed(&mut self) {
-        self.in_flight = None;
+    fn completed(&mut self, desktop_size: (u16, u16)) {
+        self.confirmed_layout.take_if(|last| !last.matches_size(desktop_size));
+        let Some(sent) = self.in_flight.take() else {
+            return;
+        };
+        if sent.request.matches_size(desktop_size) {
+            // A size match links this reset to a request.
+            // It cannot tell us which individual scale or physical attributes the server honored.
+            self.confirmed_layout = Some(sent.request);
+        } else if sent.from_size == desktop_size {
+            // An unrelated reset at the starting size must not cancel the fallback.
+            self.in_flight = Some(sent);
+        }
+        // A different size is an adjustment by the server.
+        // Reconnecting to insist on our dimensions would not help.
     }
 
-    fn timed_out_request(&self, now: tokio::time::Instant) -> Option<(ResizeRequest, DisplayResizeFallbackReason)> {
-        if let Some(in_flight) = self.in_flight.as_ref()
-            && now >= in_flight.deadline
+    fn take_ready(&mut self, active_stage: &ActiveStage) -> Option<ResizeRequest> {
+        if self.in_flight.is_some() || self.pending.is_none() || active_stage.display_control_ready() == Some(false) {
+            return None;
+        }
+        self.pending.take().map(|pending| pending.request)
+    }
+
+    fn timed_out_request(
+        &mut self,
+        now: tokio::time::Instant,
+        desktop_size: (u16, u16),
+    ) -> Option<(ResizeRequest, DisplayResizeFallbackReason)> {
+        if let Some(sent) = self.in_flight.as_ref()
+            && now >= sent.deadline
         {
+            if sent.request.is_metadata_only(sent.from_size) {
+                self.in_flight = None;
+                self.confirmed_layout = None;
+                return None;
+            }
             return Some((
                 self.pending
                     .as_ref()
-                    .map_or_else(|| in_flight.request.clone(), |pending| pending.request.clone()),
+                    .map_or_else(|| sent.request.clone(), |pending| pending.request.clone()),
                 DisplayResizeFallbackReason::ReactivationTimedOut,
             ));
         }
 
-        self.pending
-            .as_ref()
-            .filter(|pending| now >= pending.deadline)
-            .map(|pending| {
-                (
-                    pending.request.clone(),
-                    DisplayResizeFallbackReason::CapabilitiesTimedOut,
-                )
-            })
+        let pending = self.pending.as_ref().filter(|pending| now >= pending.deadline)?;
+        if self.in_flight.is_none() && pending.request.is_metadata_only(desktop_size) {
+            self.pending = None;
+            return None;
+        }
+        Some((
+            pending.request.clone(),
+            DisplayResizeFallbackReason::CapabilitiesTimedOut,
+        ))
     }
 }
 
@@ -6033,6 +6097,7 @@ async fn active_session(
 
     let disconnect_reason = 'outer: loop {
         let shutting_down = graceful_shutdown_sent && initial_outputs.is_none();
+        let framebuffer_size = (image.width(), image.height());
         let resize_deadline = resize_queue.deadline();
         let input_batch_deadline = input_batcher.deadline();
         #[cfg(feature = "video")]
@@ -6105,6 +6170,51 @@ async fn active_session(
             ActiveSessionIteration::outputs(outputs)
         } else if let Some(iteration) = buffered_udp_iteration {
             iteration
+        } else if !graceful_shutdown_sent && let Some(mut request) = resize_queue.take_ready(&active_stage) {
+            // Send new and deferred requests through the same RAIL and DVC routing paths.
+            // Compare the layout after preparing it, since the server may accept fewer monitors.
+            match request.prepare(&mut active_stage) {
+                Some(Err(error)) if request.layout.is_some() => {
+                    if !report_rejected_monitor_layout(output_event_sender, close_receiver, &error).await? {
+                        return Ok(RdpControlFlow::TerminatedGracefully(
+                            GracefulDisconnectReason::UserInitiated,
+                        ));
+                    }
+                    ActiveSessionIteration::outputs(Vec::new())
+                }
+                _ if request.matches_size(framebuffer_size)
+                    && resize_queue.confirmed_layout.as_ref() == Some(&request) =>
+                {
+                    ActiveSessionIteration::outputs(Vec::new())
+                }
+                Some(batch) => {
+                    let iteration = ActiveSessionIteration::with_outputs(batch?, Vec::new());
+                    let (width, height) = (request.width, request.height);
+                    resize_queue.mark_in_flight(request, framebuffer_size);
+                    match crate::svc_transport::with_rail(&mut active_stage, |rail_client| {
+                        rail_client.update_desktop_size(width, height)
+                    }) {
+                        Some((messages, route)) => {
+                            iteration.with_channel(route.encode(&mut active_stage, messages.into())?)
+                        }
+                        None => iteration,
+                    }
+                }
+                None if request.is_metadata_only(framebuffer_size) => ActiveSessionIteration::outputs(Vec::new()),
+                None => {
+                    // TODO(#271): use the "auto-reconnect cookie": https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/15b0d1c9-2891-4adb-a45e-deb4aeeeab7c
+                    return Ok(reconnect_after_resize_fallback(
+                        &mut reader,
+                        &mut writer,
+                        &mut active_stage,
+                        &mut image,
+                        close_receiver,
+                        request,
+                        DisplayResizeFallbackReason::DisplayControlUnavailable,
+                    )
+                    .await);
+                }
+            }
         } else {
             #[cfg(feature = "udp")]
             if active_stage.reliable_udp_dvc_tunnel_in_use() && udp_tunnel.transport.is_none() {
@@ -6334,47 +6444,8 @@ async fn active_session(
                             }
                             _ => unreachable!("only resize events reach this arm"),
                         };
-                        let mut request = request;
-                        if resize_queue.in_flight.is_some() || active_stage.display_control_ready() == Some(false) {
-                            resize_queue.defer(request);
-                            ActiveSessionIteration::outputs(Vec::new())
-                        } else if let Some(dvc_batch) = request.prepare(&mut active_stage) {
-                            match dvc_batch {
-                                Err(error) if request.layout.is_some() => {
-                                    if !report_rejected_monitor_layout(output_event_sender, close_receiver, &error).await? {
-                                        return Ok(RdpControlFlow::TerminatedGracefully(
-                                            GracefulDisconnectReason::UserInitiated,
-                                        ));
-                                    }
-                                    ActiveSessionIteration::outputs(Vec::new())
-                                }
-                                dvc_batch => {
-                                    let (width, height) = (request.width, request.height);
-                                    resize_queue.mark_in_flight(request);
-                                    let iteration = ActiveSessionIteration::with_outputs(dvc_batch?, Vec::new());
-                                    match crate::svc_transport::with_rail(&mut active_stage, |rail_client| {
-                                        rail_client.update_desktop_size(width, height)
-                                    }) {
-                                        Some((messages, route)) => {
-                                            iteration.with_channel(route.encode(&mut active_stage, messages.into())?)
-                                        }
-                                        None => iteration,
-                                    }
-                                }
-                            }
-                        } else {
-                            // TODO(#271): use the "auto-reconnect cookie": https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/15b0d1c9-2891-4adb-a45e-deb4aeeeab7c
-                            return Ok(reconnect_after_resize_fallback(
-                                &mut reader,
-                                &mut writer,
-                                &mut active_stage,
-                                &mut image,
-                                close_receiver,
-                                request,
-                                DisplayResizeFallbackReason::DisplayControlUnavailable,
-                            )
-                            .await);
-                        }
+                        resize_queue.submit(request);
+                        ActiveSessionIteration::outputs(Vec::new())
                     }
                     RdpInputEvent::FastPath(events) => {
                         trace!(?events);
@@ -6771,24 +6842,24 @@ async fn active_session(
                     ActiveSessionIteration::channel(outgoing)
                 }
                 _ = async {
-                match resize_deadline {
-                    Some(deadline) => tokio::time::sleep_until(deadline).await,
-                    None => core::future::pending().await,
-                }
+                    match resize_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => core::future::pending().await,
+                    }
                 } => {
-                let (request, reason) = resize_queue
-                    .timed_out_request(tokio::time::Instant::now())
-                    .expect("resize deadline must correspond to a queued request");
-                return Ok(reconnect_after_resize_fallback(
-                    &mut reader,
-                    &mut writer,
-                    &mut active_stage,
-                    &mut image,
-                    close_receiver,
-                    request,
-                    reason,
-                )
-                .await);
+                    if let Some((request, reason)) = resize_queue.timed_out_request(tokio::time::Instant::now(), framebuffer_size) {
+                        return Ok(reconnect_after_resize_fallback(
+                            &mut reader,
+                            &mut writer,
+                            &mut active_stage,
+                            &mut image,
+                            close_receiver,
+                            request,
+                            reason,
+                        )
+                        .await);
+                    }
+                    ActiveSessionIteration::outputs(Vec::new())
                 }
                 _ = async {
                     match rail_queue_release_deadline {
@@ -7044,7 +7115,7 @@ async fn active_session(
         if let Some((width, height)) = active_stage.take_graphics_output_reset() {
             // MS-RDPEDISP 1.3: graphics-pipeline sessions reset surfaces instead of reactivating.
             debug!(width, height, "Graphics pipeline output reset completed");
-            resize_queue.completed();
+            resize_queue.completed((width, height));
             desktop_update_extent = None;
             if !send_active_output_event(
                 output_event_sender,
@@ -7412,7 +7483,7 @@ async fn active_session(
                             debug!(?desktop_size, "Deactivation-Reactivation Sequence completed");
                             image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
                             desktop_update_extent = None;
-                            resize_queue.completed();
+                            resize_queue.completed((desktop_size.width, desktop_size.height));
                             if !active_stage.reactivate(
                                 connection_activation.io_channel_id(),
                                 connection_activation.user_channel_id(),
@@ -7764,99 +7835,6 @@ async fn active_session(
             return Ok(RdpControlFlow::TerminatedGracefully(
                 GracefulDisconnectReason::UserInitiated,
             ));
-        }
-
-        if !graceful_shutdown_sent
-            && resize_queue.in_flight.is_none()
-            && let Some(pending) = resize_queue.pending.as_ref()
-        {
-            let mut request = pending.request.clone();
-            match active_stage.display_control_ready() {
-                Some(true) => 'pending_resize: {
-                    let batch = match request
-                        .prepare(&mut active_stage)
-                        .ok_or_else(|| ironrdp_session::general_err!("Display Control became unavailable"))?
-                    {
-                        Err(error) if request.layout.is_some() => {
-                            resize_queue.pending = None;
-                            if !report_rejected_monitor_layout(output_event_sender, close_receiver, &error).await? {
-                                return Ok(RdpControlFlow::TerminatedGracefully(
-                                    GracefulDisconnectReason::UserInitiated,
-                                ));
-                            }
-                            break 'pending_resize;
-                        }
-                        batch => batch?,
-                    };
-                    resize_queue.pending = None;
-                    resize_queue.mark_in_flight(request);
-                    let channel_id = batch.channel_id();
-                    let messages = batch.into_messages();
-                    #[cfg(feature = "udp")]
-                    let route_over_udp =
-                        active_stage.dvc_tunnel_for_channel(channel_id) == Some(SoftSyncTunnelType::RELIABLE_UDP);
-                    #[cfg(not(feature = "udp"))]
-                    let route_over_udp = {
-                        let _ = channel_id;
-                        false
-                    };
-                    if route_over_udp {
-                        #[cfg(feature = "udp")]
-                        {
-                            let Some(transport) = udp_tunnel.transport.as_ref() else {
-                                return Ok(RdpControlFlow::TransportFailure(ironrdp_session::general_err!(
-                                    "reliable UDP tunnel is unavailable for a Soft-Sync channel"
-                                )));
-                            };
-                            for message in messages {
-                                let payload = message
-                                    .encode_unframed_pdu()
-                                    .map_err(|error| ironrdp_session::custom_err!("encode tunneled resize", error))?;
-                                let Some(result) = cancelable_operation(transport.send(payload), close_receiver).await
-                                else {
-                                    return Ok(RdpControlFlow::TerminatedGracefully(
-                                        GracefulDisconnectReason::UserInitiated,
-                                    ));
-                                };
-                                if let Err(error) = result {
-                                    return Ok(RdpControlFlow::TransportFailure(ironrdp_session::custom_err!(
-                                        "write pending resize over reliable UDP",
-                                        error
-                                    )));
-                                }
-                            }
-                        }
-                    } else {
-                        let response_frame = active_stage.encode_dvc_messages(messages)?;
-                        let Some(result) =
-                            cancelable_operation(writer.write_all(&response_frame), close_receiver).await
-                        else {
-                            return Ok(RdpControlFlow::TerminatedGracefully(
-                                GracefulDisconnectReason::UserInitiated,
-                            ));
-                        };
-                        if let Err(error) = result {
-                            return Ok(RdpControlFlow::TransportFailure(ironrdp_session::custom_err!(
-                                "write pending resize",
-                                error
-                            )));
-                        }
-                    }
-                }
-                None => {
-                    return Ok(reconnect_after_resize_fallback(
-                        &mut reader,
-                        &mut writer,
-                        &mut active_stage,
-                        &mut image,
-                        close_receiver,
-                        request,
-                        DisplayResizeFallbackReason::DisplayControlUnavailable,
-                    )
-                    .await);
-                }
-                Some(false) => {}
-            }
         }
     };
 
@@ -8587,15 +8565,15 @@ mod tests {
         let first = resize_request(1024, 768);
         let latest = resize_request(1600, 900);
         let mut queue = ResizeQueue::default();
-        queue.mark_in_flight(first);
+        queue.mark_in_flight(first, (800, 600));
         let deadline = queue.deadline().expect("in-flight resize must have a deadline");
-        queue.defer(latest.clone());
+        queue.submit(latest.clone());
 
         assert_eq!(
-            queue.timed_out_request(deadline),
+            queue.timed_out_request(deadline, (800, 600)),
             Some((latest.clone(), DisplayResizeFallbackReason::ReactivationTimedOut))
         );
-        queue.completed();
+        queue.completed((1024, 768));
         assert!(queue.in_flight.is_none());
         assert_eq!(
             queue.pending.as_ref().map(|pending| pending.request.clone()),
@@ -8708,12 +8686,15 @@ mod tests {
     fn resize_queue_times_out_while_waiting_for_display_control_capabilities() {
         let request = resize_request(1280, 720);
         let mut queue = ResizeQueue::default();
-        queue.defer(request.clone());
+        queue.submit(request.clone());
         let deadline = queue.deadline().expect("pending resize must have a deadline");
 
-        assert_eq!(queue.timed_out_request(deadline - Duration::from_millis(1)), None);
         assert_eq!(
-            queue.timed_out_request(deadline),
+            queue.timed_out_request(deadline - Duration::from_millis(1), (800, 600)),
+            None
+        );
+        assert_eq!(
+            queue.timed_out_request(deadline, (800, 600)),
             Some((request, DisplayResizeFallbackReason::CapabilitiesTimedOut))
         );
     }
