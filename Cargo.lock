@@ -3669,6 +3669,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironrdp-server-session"
+version = "0.0.0"
+
+[[package]]
 name = "ironrdp-session"
 version = "0.13.0"
 dependencies = [
