@@ -1,6 +1,6 @@
 use ironrdp_ainput::{MouseEventFlags, MousePdu as AinputMousePdu};
 use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent};
-use ironrdp_pdu::input::scan_code::{KeyboardFlags as ScanCodeFlags, ScanCodePdu};
+use ironrdp_pdu::input::scan_code::ScanCodePdu;
 use ironrdp_server_session::{KeyboardEvent, MouseButton, MouseEvent};
 use rstest::rstest;
 
@@ -16,6 +16,30 @@ fn fast_path_keys(pdu: &[u8]) -> Vec<KeyboardEvent> {
         .collect()
 }
 
+fn key(code: u8, released: bool, extended: bool, extended1: bool) -> KeyboardEvent {
+    if released {
+        KeyboardEvent::Released {
+            code,
+            extended,
+            extended1,
+        }
+    } else {
+        KeyboardEvent::Pressed {
+            code,
+            extended,
+            extended1,
+        }
+    }
+}
+
+fn pressed(code: u8, extended1: bool) -> KeyboardEvent {
+    key(code, false, false, extended1)
+}
+
+fn released(code: u8, extended1: bool) -> KeyboardEvent {
+    key(code, true, false, extended1)
+}
+
 // oracle: regression #2376
 // oracle: spec MS-RDPBCGR §2.2.8.1.2.2.1 (eventFlags RELEASE = 0x01, EXTENDED1 = 0x04)
 #[test]
@@ -24,31 +48,15 @@ fn fast_path_pause_keeps_the_e1_prefix() {
     // Then E1 1D down, 45 down, E1 1D up, 45 up, each as eventHeader and keyCode.
     let events = fast_path_keys(&[0x10, 0x0a, 0x04, 0x1d, 0x00, 0x45, 0x05, 0x1d, 0x01, 0x45]);
 
-    assert!(matches!(
-        events.as_slice(),
+    assert_eq!(
+        events,
         [
-            KeyboardEvent::Pressed {
-                code: 0x1d,
-                extended: false,
-                extended1: true
-            },
-            KeyboardEvent::Pressed {
-                code: 0x45,
-                extended: false,
-                extended1: false
-            },
-            KeyboardEvent::Released {
-                code: 0x1d,
-                extended: false,
-                extended1: true
-            },
-            KeyboardEvent::Released {
-                code: 0x45,
-                extended: false,
-                extended1: false
-            },
+            pressed(0x1d, true),
+            pressed(0x45, false),
+            released(0x1d, true),
+            released(0x45, false)
         ]
-    ));
+    );
 }
 
 // oracle: spec MS-RDPBCGR §2.2.8.1.2.2.1 (eventFlags RELEASE = 0x01, EXTENDED1 = 0x04)
@@ -57,66 +65,54 @@ fn fast_path_ctrl_and_num_lock_have_no_e1_prefix() {
     // The Pause sequence above without EXTENDED1: Ctrl down, Num Lock down, Ctrl up, Num Lock up.
     let events = fast_path_keys(&[0x10, 0x0a, 0x00, 0x1d, 0x00, 0x45, 0x01, 0x1d, 0x01, 0x45]);
 
-    assert!(matches!(
-        events.as_slice(),
-        [
-            KeyboardEvent::Pressed {
-                code: 0x1d,
-                extended: false,
-                extended1: false
-            },
-            KeyboardEvent::Pressed {
-                code: 0x45,
-                extended: false,
-                extended1: false
-            },
-            KeyboardEvent::Released {
-                code: 0x1d,
-                extended: false,
-                extended1: false
-            },
-            KeyboardEvent::Released {
-                code: 0x45,
-                extended: false,
-                extended1: false
-            },
-        ]
-    ));
-}
-
-// oracle: regression #2376
-// oracle: spec MS-RDPBCGR §2.2.8.1.1.3.1.1.1 (keyboardFlags KBDFLAGS_EXTENDED1 and KBDFLAGS_RELEASE)
-#[test]
-fn slow_path_scan_code_keeps_the_e1_prefix() {
-    let down = ScanCodePdu {
-        flags: ScanCodeFlags::EXTENDED_1,
-        key_code: 0x1d,
-    };
-    let up = ScanCodePdu {
-        flags: ScanCodeFlags::EXTENDED_1 | ScanCodeFlags::RELEASE,
-        key_code: 0x1d,
-    };
-
-    let events: [KeyboardEvent; 2] = [(down.key_code, down.flags).into(), (up.key_code, up.flags).into()];
-
-    assert!(matches!(
+    assert_eq!(
         events,
         [
-            KeyboardEvent::Pressed {
-                code: 0x1d,
-                extended: false,
-                extended1: true
-            },
-            KeyboardEvent::Released {
-                code: 0x1d,
-                extended: false,
-                extended1: true
-            },
+            pressed(0x1d, false),
+            pressed(0x45, false),
+            released(0x1d, false),
+            released(0x45, false)
         ]
-    ));
+    );
+}
+
+// oracle: spec MS-RDPBCGR §2.2.8.1.2.2.1 (eventFlags RELEASE = 0x01, EXTENDED = 0x02, EXTENDED1 = 0x04)
+#[rstest]
+fn fast_path_keyboard_flags_decode_independently(
+    #[values(false, true)] released: bool,
+    #[values(false, true)] extended: bool,
+    #[values(false, true)] extended1: bool,
+) {
+    let event_flags = u8::from(released) | (u8::from(extended) << 1) | (u8::from(extended1) << 2);
+
+    // Header 0x04: fast-path action, one event; length 4.
+    let events = fast_path_keys(&[0x04, 0x04, event_flags, 0x1d]);
+
+    assert_eq!(events, [key(0x1d, released, extended, extended1)]);
 }
 
 // oracle: regression #2376
+// oracle: spec MS-RDPBCGR §2.2.8.1.1.3.1.1.1 (keyboardFlags KBDFLAGS_EXTENDED = 0x0100, KBDFLAGS_EXTENDED1 = 0x0200, KBDFLAGS_RELEASE = 0x8000)
+#[rstest]
+fn slow_path_keyboard_flags_decode_independently(
+    #[values(false, true)] released: bool,
+    #[values(false, true)] extended: bool,
+    #[values(false, true)] extended1: bool,
+) {
+    let flags = (u16::from(extended) << 8) | (u16::from(extended1) << 9) | (u16::from(released) << 15);
+    let mut pdu = [0u8; 6];
+    pdu[..2].copy_from_slice(&flags.to_le_bytes());
+    pdu[2] = 0x1d;
+
+    let decoded: ScanCodePdu = ironrdp_core::decode(&pdu).expect("slow-path keyboard event");
+    let event: KeyboardEvent = (decoded.key_code, decoded.flags).into();
+
+    assert_eq!(event, key(0x1d, released, extended, extended1));
+}
+
+// oracle: regression #2376
+// oracle: reference FreeRDP/FreeRDP@d0f30f8a1f2f:client/common/client.c (freerdp_client_send_extended_button_event sends PTR_XFLAGS_BUTTON1 and PTR_XFLAGS_BUTTON2 as AINPUT_XFLAGS_BUTTON1 and AINPUT_XFLAGS_BUTTON2, with x/y the pointer position outside relative mode)
+// oracle: spec MS-RDPBCGR §2.2.8.1.1.3.1.1.4 (PTR_XFLAGS_BUTTON1 and PTR_XFLAGS_BUTTON2 are extended mouse buttons 1 and 2)
 #[rstest]
 #[case::x1_down(MouseEventFlags::XBUTTON1 | MouseEventFlags::DOWN, MouseButton::X1, true)]
 #[case::x1_up(MouseEventFlags::XBUTTON1, MouseButton::X1, false)]

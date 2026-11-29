@@ -541,6 +541,7 @@ mod windows_main {
     impl RdpServerInputHandler for TermSrvInputHandler {
         fn keyboard(&mut self, event: KeyboardEvent) {
             match event {
+                // The helper's scancode message has no E1 flag: Pause reaches the session as Ctrl, Num Lock.
                 KeyboardEvent::Pressed { code, extended, .. } => {
                     self.update_pressed_input(PressedInput::Scancode { code, extended }, true);
                     self.send_scancode(code, extended, false);
