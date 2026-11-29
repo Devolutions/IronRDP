@@ -3176,6 +3176,232 @@ async fn egfx_moves_onto_the_udp_tunnel_with_soft_sync() {
         .await;
 }
 
+/// A Deactivate All ends the client loop, not the UDP accept the connection started.
+///
+/// The server sends a single Initiate Multitransport Request for each type of sideband channel ([MS-RDPBCGR] 3.3.5.15.1
+/// "Sending the Initiate Multitransport Request PDU"), so a reactivation brings no second request, and the accept
+/// started for the first one has to finish across it.
+/// The client here answers the request at once and starts its UDP handshake only after the server has resized the
+/// session, so the accept is still running when the first client loop ends.
+/// The server then has to move EGFX onto the tunnel that the accept brings up.
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/d4042074-6c78-4b73-ae96-f042b79d220c
+// oracle: spec MS-RDPBCGR §3.3.5.15.1 (a single Initiate Multitransport Request PDU for each type of sideband channel)
+#[tokio::test]
+async fn a_reactivation_during_the_udp_handshake_keeps_the_udp_accept() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .try_init();
+
+    let udp_port = std::net::UdpSocket::bind("127.0.0.1:0")
+        .and_then(|socket| socket.local_addr())
+        .expect("pick a free UDP port")
+        .port();
+    let udp_addr: SocketAddr = ([127, 0, 0, 1], udp_port).into();
+
+    let cert_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/certs/server-cert.pem");
+    let key_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/certs/server-key.pem");
+    let identity = TlsIdentityCtx::init_from_paths(&cert_path, &key_path).expect("failed to init TLS identity");
+    let acceptor = identity.make_acceptor().expect("failed to build TLS acceptor");
+
+    let (caps_tx, mut caps_rx) = mpsc::unbounded_channel();
+    let (display_tx, display_rx) = mpsc::unbounded_channel();
+    let mut server = RdpServer::builder()
+        .with_addr(([127, 0, 0, 1], 0))
+        .with_tls(acceptor)
+        .with_input_handler(TestInputHandler)
+        .with_display_handler(TestDisplay {
+            rx: Arc::new(Mutex::new(display_rx)),
+            offers_display_control: true,
+        })
+        .with_gfx_factory(Some(Box::new(TestGfxFactory { caps_tx })))
+        .with_udp_transport(udp_addr)
+        .build();
+    server.set_credentials(Some(server::Credentials {
+        username: USERNAME.into(),
+        password: PASSWORD.into(),
+        domain: None,
+    }));
+    let ev = server.event_sender().clone();
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(Box::pin(async move {
+            let server_task = tokio::task::spawn_local(async move {
+                let _ = server.run().await;
+            });
+
+            let server_addr = local_addr_of(&ev).await;
+            let tcp_stream = TcpStream::connect(server_addr).await.expect("TCP connect");
+            let client_addr = tcp_stream.local_addr().expect("local_addr");
+            let egfx = TestEgfxClient::default();
+            let egfx_channel = Arc::clone(&egfx.channel_id);
+            let client_config = connector::Config {
+                support_dyn_vc_gfx_protocol: true,
+                multitransport_flags: Some(
+                    gcc::MultiTransportFlags::TRANSPORT_TYPE_UDP_FECR | gcc::MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP,
+                ),
+                ..default_client_config()
+            };
+            let mut connector = connector::ClientConnector::new(client_config, client_addr)
+                .with_static_channel(DrdynvcClient::new().with_dynamic_channel(egfx));
+
+            let mut framed = ironrdp_tokio::TokioFramed::new(tcp_stream);
+            let should_upgrade = ironrdp_async::connect_begin(&mut framed, &mut connector)
+                .await
+                .expect("begin connection");
+            let (upgraded_stream, tls_cert) = ironrdp_tls::upgrade_with_certificate_validation(
+                framed.into_inner_no_leftover(),
+                "localhost",
+                ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate,
+            )
+            .await
+            .expect("TLS upgrade");
+            let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
+            let mut framed = ironrdp_tokio::TokioFramed::new(upgraded_stream);
+            let server_public_key =
+                ironrdp_tls::extract_tls_server_public_key(&tls_cert).expect("extract server public key");
+
+            // The request is kept for later: The handshake starts only after the reactivation.
+            let mut request = None;
+            let connection_result = ironrdp_async::connect_finalize_with_multitransport(
+                upgraded,
+                connector,
+                &mut framed,
+                &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
+                "localhost".into(),
+                server_public_key.to_owned(),
+                None,
+                async |pdu, soft_sync| {
+                    assert!(soft_sync, "both peers advertised SOFT_SYNC_TCP_TO_UDP");
+                    request = Some(pdu);
+                    Ok(connector::MultitransportResult::Success)
+                },
+            )
+            .await
+            .and_then(connector::ConnectionOutcome::into_connected)
+            .expect("finalize connection");
+            let request = request.expect("the server sent an Initiate Multitransport Request");
+            let activation_factory = connection_result.activation_factory;
+            let mut stage = ActiveStageBuilder {
+                static_channels: connection_result.static_channels,
+                user_channel_id: connection_result.user_channel_id,
+                io_channel_id: connection_result.io_channel_id,
+                message_channel_id: connection_result.message_channel_id,
+                share_id: connection_result.share_id,
+                compression_type: connection_result.compression_type,
+                enable_server_pointer: connection_result.enable_server_pointer,
+                pointer_software_rendering: connection_result.pointer_software_rendering,
+            }
+            .build();
+            let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    tokio::select! {
+                        caps = caps_rx.recv() => {
+                            caps.expect("capabilities reached the EGFX handler");
+                            break;
+                        }
+                        pdu = framed.read_pdu() => {
+                            let (action, frame) = pdu.expect("read PDU");
+                            for output in stage.process(&mut image, action, &frame, None).expect("stage process") {
+                                if let ActiveStageOutput::ResponseFrame(frame) = output {
+                                    framed.write_all(&frame).await.expect("write response frame");
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("the server opened the EGFX channel");
+            let egfx_channel_id = egfx_channel
+                .lock()
+                .unwrap()
+                .expect("the client opened the EGFX channel");
+
+            display_tx
+                .send(DisplayUpdate::Resize(DesktopSize {
+                    width: 2048,
+                    height: 2048,
+                }))
+                .unwrap();
+            'deactivated: loop {
+                let (action, frame) = tokio::time::timeout(Duration::from_secs(10), framed.read_pdu())
+                    .await
+                    .expect("the server deactivated the session")
+                    .expect("read PDU");
+                for output in stage.process(&mut image, action, &frame, None).expect("stage process") {
+                    match output {
+                        ActiveStageOutput::ResponseFrame(frame) => {
+                            framed.write_all(&frame).await.expect("write response frame");
+                        }
+                        ActiveStageOutput::DeactivateAll => break 'deactivated,
+                        _ => {}
+                    }
+                }
+            }
+            run_reactivation(&mut stage, &activation_factory, &mut framed).await;
+
+            let mut bootstrap = ironrdp_rdpeudp_tokio::MultitransportBootstrap::new(request);
+            bootstrap
+                .connect(
+                    udp_addr,
+                    "localhost".into(),
+                    ironrdp_rdpeudp::ConnectionConfig::default(),
+                    ironrdp_rdpeudp_tokio::UdpTlsConfig::new("localhost".into()),
+                )
+                .await
+                .expect("UDP tunnel handshake");
+            let tunnel = bootstrap.take_transport().expect("the UDP tunnel is up");
+            stage.enable_reliable_udp_dvc_tunnel().expect("DRDYNVC is present");
+
+            // The server takes the transport from the accept in its own time, so a batch is sent until one moves the
+            // channel.
+            // A batch sent before goes over TCP and doesn't stop a later one from asking to move.
+            let mut resend = tokio::time::interval(Duration::from_millis(100));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    tokio::select! {
+                        _ = resend.tick() => {
+                            let messages = ironrdp_dvc::encode_dvc_messages(
+                                egfx_channel_id,
+                                vec![Box::new(RawDvcPayload(b"egfx batch".to_vec()))],
+                                ironrdp::svc::ChannelFlags::empty(),
+                            )
+                            .expect("encode EGFX batch");
+                            ev.send(ServerEvent::Egfx(ironrdp_server::EgfxServerMessage::SendMessages {
+                                messages,
+                            }))
+                            .unwrap();
+                        }
+                        pdu = framed.read_pdu() => {
+                            let (action, frame) = pdu.expect("read PDU");
+                            for output in stage.process(&mut image, action, &frame, None).expect("stage process") {
+                                if let ActiveStageOutput::ResponseFrame(frame) = output {
+                                    framed.write_all(&frame).await.expect("write response frame");
+                                }
+                            }
+                            if stage.dvc_tunnel_for_channel(egfx_channel_id)
+                                == Some(ironrdp_dvc::pdu::SoftSyncTunnelType::RELIABLE_UDP)
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("the server moved EGFX onto the UDP tunnel after the reactivation");
+
+            drop(tunnel);
+            drop(framed);
+            server_task.abort();
+        }))
+        .await;
+}
+
 /// The client's core Frame Acknowledge capability (MS-RDPRFX 2.2.1.3) is defined
 /// for surface-command frames; by default it does not cap the EGFX window, at
 /// activation or after a reactivation.

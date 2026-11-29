@@ -6149,7 +6149,7 @@ impl RdpServer {
         message_channel_id: Option<u16>,
         encoder: UpdateEncoder,
         udp_transport: &mut Option<multitransport::UdpTransportHandle>,
-        pending_udp_accept: Option<task::JoinHandle<Option<multitransport::UdpTransportHandle>>>,
+        pending_udp_accept: &mut Option<task::JoinHandle<Option<multitransport::UdpTransportHandle>>>,
     ) -> ServerResult<RunState>
     where
         R: FramedRead,
@@ -6230,7 +6230,7 @@ impl RdpServer {
         message_channel_id: Option<u16>,
         mut encoder: UpdateEncoder,
         udp_transport: &mut Option<multitransport::UdpTransportHandle>,
-        mut pending_udp_accept: Option<task::JoinHandle<Option<multitransport::UdpTransportHandle>>>,
+        pending_udp_accept: &mut Option<task::JoinHandle<Option<multitransport::UdpTransportHandle>>>,
     ) -> ServerResult<RunState>
     where
         R: FramedRead,
@@ -6283,9 +6283,11 @@ impl RdpServer {
         let mut heartbeat_gate = HeartbeatGate::new(queue.writes.get());
         let mut heartbeat_tick_stalled = false;
 
-        // Keep the pending accept task across select iterations and only borrow it while waiting.
-        // A reactivation or disconnect drops an unfinished task's handle without aborting it.
-        // Its result is then lost, and its socket can remain bound until UDP_ACCEPT_TIMEOUT.
+        // The pending accept task is only borrowed while waiting.
+        // It belongs to the connection, not to this loop: A Deactivation-Reactivation ends the loop without repeating
+        // the multitransport bootstrap, so an unfinished accept outlives it and the next loop takes it over.
+        // A disconnect drops an unfinished task's handle without aborting it, and its socket can remain bound until
+        // UDP_ACCEPT_TIMEOUT.
         loop {
             let current_udp_transport = udp_transport.as_ref();
             let queued_bytes = queue.queued_bytes.get();
@@ -6423,7 +6425,7 @@ impl RdpServer {
                         None => core::future::pending().await,
                     }
                 } => {
-                    pending_udp_accept = None;
+                    *pending_udp_accept = None;
                     match accepted {
                         Ok(Some(transport)) => {
                             *udp_transport = Some(transport);
@@ -6507,7 +6509,7 @@ impl RdpServer {
         writer: &mut Framed<W>,
         (result, acceptor): (AcceptorResult, &Acceptor),
         udp_transport: &mut Option<multitransport::UdpTransportHandle>,
-        pending_udp_accept: Option<task::JoinHandle<Option<multitransport::UdpTransportHandle>>>,
+        pending_udp_accept: &mut Option<task::JoinHandle<Option<multitransport::UdpTransportHandle>>>,
     ) -> ServerResult<RunState>
     where
         R: FramedRead,
@@ -6811,8 +6813,12 @@ impl RdpServer {
                 .await?;
         }
 
-        let pending_udp_accept =
-            Self::drop_declined_udp_accept(pending_udp_accept, result.multitransport_response_success);
+        *pending_udp_accept =
+            Self::drop_declined_udp_accept(pending_udp_accept.take(), result.multitransport_response_success);
+        // UNTESTED: On a reactivation pass this is set again from the kept accept, so a failure response that arrives
+        // after the reactivation still stops the accept instead of leaving it to hold its socket until
+        // `multitransport::UDP_ACCEPT_TIMEOUT`.
+        // When changing the reactivation path, check that the abort handle still belongs to the accept that is pending.
         conn.pending_udp_accept_abort = pending_udp_accept.as_ref().map(task::JoinHandle::abort_handle);
 
         // See `udp_migration_allowed`: a successful response that arrives
@@ -6992,13 +6998,12 @@ impl RdpServer {
         // Borrowed by `client_loop`, which populates it once `pending_udp_accept`
         // (below) resolves.
         let mut udp_transport = None;
-        // Set once, by the handler below, the first time the acceptor
-        // actually sends a request. Taken (not cloned) when handed to
-        // `client_loop`, which awaits it in its own select loop: The full
-        // RDPEUDP2 + TLS + RDPEMT handshake this drives can take up to
-        // `multitransport::UDP_ACCEPT_TIMEOUT`, and the handler below runs
-        // synchronously as part of finalize, so establishing it must never
-        // block the RDP handshake finalize itself is driving.
+        // Set once, by the handler below, the first time the acceptor actually sends a request.
+        // Lent to `client_loop`, which awaits it in its own select loop and clears it once it resolves.
+        // An unfinished one stays here across a Deactivation-Reactivation pass, which does not send the request again.
+        // The full RDPEUDP2 + TLS + RDPEMT handshake this drives can take up to `multitransport::UDP_ACCEPT_TIMEOUT`,
+        // and the handler below runs synchronously as part of finalize, so establishing it must never block the RDP
+        // handshake finalize itself is driving.
         let mut pending_udp_accept: Option<task::JoinHandle<Option<multitransport::UdpTransportHandle>>> = None;
         loop {
             // Bounded: see `FINALIZE_TIMEOUT`. The bound belongs on THIS call
@@ -7056,7 +7061,7 @@ impl RdpServer {
                     &mut writer,
                     (result, &acceptor),
                     &mut udp_transport,
-                    pending_udp_accept.take(),
+                    &mut pending_udp_accept,
                 )
                 .await;
             let state = match state {
