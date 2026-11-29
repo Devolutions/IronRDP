@@ -18,7 +18,7 @@ use ironrdp_pdu::input::{MousePdu, MouseRelPdu, MouseXPdu, scan_code, unicode};
 /// [2.2.8.1.1.3.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/7acaec9f-c8a6-4ee9-87d6-d9b89cf56489
 /// [2.2.8.1.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/089d362b-31eb-4a1a-b6fa-92fe61bb5dbf
 ///
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum KeyboardEvent {
     Pressed { code: u8, extended: bool, extended1: bool },
     Released { code: u8, extended: bool, extended1: bool },
@@ -123,21 +123,12 @@ pub trait RdpServerInputHandler: Send {
 
 impl From<(u8, fast_path::KeyboardFlags)> for KeyboardEvent {
     fn from((key, flags): (u8, fast_path::KeyboardFlags)) -> Self {
-        let extended = flags.contains(fast_path::KeyboardFlags::EXTENDED);
-        let extended1 = flags.contains(fast_path::KeyboardFlags::EXTENDED1);
-        if flags.contains(fast_path::KeyboardFlags::RELEASE) {
-            KeyboardEvent::Released {
-                code: key,
-                extended,
-                extended1,
-            }
-        } else {
-            KeyboardEvent::Pressed {
-                code: key,
-                extended,
-                extended1,
-            }
-        }
+        scancode_event(
+            key,
+            flags.contains(fast_path::KeyboardFlags::EXTENDED),
+            flags.contains(fast_path::KeyboardFlags::EXTENDED1),
+            flags.contains(fast_path::KeyboardFlags::RELEASE),
+        )
     }
 }
 
@@ -158,21 +149,27 @@ impl From<(u16, scan_code::KeyboardFlags)> for KeyboardEvent {
         reason = "we are truncating the value on purpose"
     )]
     fn from((key, flags): (u16, scan_code::KeyboardFlags)) -> Self {
-        let extended = flags.contains(scan_code::KeyboardFlags::EXTENDED);
-        let extended1 = flags.contains(scan_code::KeyboardFlags::EXTENDED_1);
+        scancode_event(
+            key as u8,
+            flags.contains(scan_code::KeyboardFlags::EXTENDED),
+            flags.contains(scan_code::KeyboardFlags::EXTENDED_1),
+            flags.contains(scan_code::KeyboardFlags::RELEASE),
+        )
+    }
+}
 
-        if flags.contains(scan_code::KeyboardFlags::RELEASE) {
-            KeyboardEvent::Released {
-                code: key as u8,
-                extended,
-                extended1,
-            }
-        } else {
-            KeyboardEvent::Pressed {
-                code: key as u8,
-                extended,
-                extended1,
-            }
+fn scancode_event(code: u8, extended: bool, extended1: bool, released: bool) -> KeyboardEvent {
+    if released {
+        KeyboardEvent::Released {
+            code,
+            extended,
+            extended1,
+        }
+    } else {
+        KeyboardEvent::Pressed {
+            code,
+            extended,
+            extended1,
         }
     }
 }
