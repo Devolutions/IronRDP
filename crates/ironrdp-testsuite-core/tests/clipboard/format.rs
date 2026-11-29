@@ -105,6 +105,66 @@ fn dibv5_to_png_conversion_1() {
     assert_eq!(converted, input);
 }
 
+/// `CF_DIBV5` that Windows 11 synthesized after `Clipboard.SetImage` of `WINDOWS_DIBV5_IMAGE`: a 124-byte
+/// `BI_BITFIELDS` header with the standard masks, the three masks again, then 32 bytes of bottom-up pixels.
+const WINDOWS_DIBV5: &[u8] = include_bytes!("../../test_data/pdu/clipboard/cf_dibv5_bitfields_windows.pdu");
+
+/// The 4x2 image put on the Windows clipboard, top row first.
+#[rustfmt::skip]
+const WINDOWS_DIBV5_IMAGE: [[u8; 3]; 8] = [
+    [255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255],
+    [0, 0, 0], [255, 255, 0], [0, 255, 255], [128, 64, 32],
+];
+
+/// `WINDOWS_DIBV5` without the masks repeated after the header.
+fn windows_dibv5_without_repeated_masks() -> Vec<u8> {
+    let mut input = WINDOWS_DIBV5.to_vec();
+    input.drain(124..136);
+    input
+}
+
+/// Decodes a PNG produced by `dibv5_to_png` into its RGB pixels, top row first.
+fn png_rgb(png_bytes: &[u8]) -> Vec<[u8; 3]> {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(png_bytes)).read_info().unwrap();
+    let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    assert_eq!((info.width, info.height, info.color_type), (4, 2, ColorType::Rgba));
+    buf.chunks_exact(4)
+        .map(|pixel| [pixel[0], pixel[1], pixel[2]])
+        .collect()
+}
+
+// oracle: reference CF_DIBV5 captured from the Windows 11 clipboard after `Clipboard.SetImage` of
+// `WINDOWS_DIBV5_IMAGE`.
+#[test]
+fn dibv5_bitfields_skips_masks_repeated_after_the_header() {
+    assert_eq!(png_rgb(&dibv5_to_png(WINDOWS_DIBV5).unwrap()), WINDOWS_DIBV5_IMAGE);
+    assert_eq!(validate_dibv5(WINDOWS_DIBV5).unwrap(), WINDOWS_DIBV5.len());
+}
+
+// oracle: spec Standard Clipboard Formats §CF_DIBV5 ("a BITMAPV5HEADER structure followed by the bitmap color
+// space information and the bitmap bits"; the capture embeds no color profile).
+#[test]
+fn dibv5_bitfields_reads_pixels_right_after_the_header() {
+    let input = windows_dibv5_without_repeated_masks();
+
+    assert_eq!(png_rgb(&dibv5_to_png(&input).unwrap()), WINDOWS_DIBV5_IMAGE);
+    assert_eq!(validate_dibv5(&input).unwrap(), input.len());
+}
+
+// oracle: mutant skipping bytes that equal the masks without checking that a complete bitmap follows them.
+#[test]
+fn dibv5_bitfields_keeps_first_pixels_equal_to_the_masks() {
+    let mut input = windows_dibv5_without_repeated_masks();
+    // Pixels are BGRA, so the masks read as red, green and blue.
+    input[124..136].copy_from_slice(&[0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 0]);
+
+    // The bitmap is bottom-up: its first pixels start the bottom row.
+    let mut expected = WINDOWS_DIBV5_IMAGE;
+    expected[4..7].copy_from_slice(&[[255, 0, 0], [0, 255, 0], [0, 0, 255]]);
+    assert_eq!(png_rgb(&dibv5_to_png(&input).unwrap()), expected);
+}
+
 /// Reads the first pixel's RGBA bytes out of a PNG produced by `dibv5_to_png`, which always emits
 /// 8-bit RGBA (it is generated from the already-normalized, alpha-preserving BGRA `DIBV5` bitmap).
 fn first_pixel_rgba(png_bytes: &[u8]) -> [u8; 4] {
