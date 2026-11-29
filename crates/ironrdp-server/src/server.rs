@@ -6815,10 +6815,10 @@ impl RdpServer {
 
         *pending_udp_accept =
             Self::drop_declined_udp_accept(pending_udp_accept.take(), result.multitransport_response_success);
-        // UNTESTED: On a reactivation pass this is set again from the kept accept, so a failure response that arrives
-        // after the reactivation still stops the accept instead of leaving it to hold its socket until
-        // `multitransport::UDP_ACCEPT_TIMEOUT`.
-        // When changing the reactivation path, check that the abort handle still belongs to the accept that is pending.
+        // On a reactivation pass this is set again from the kept accept, so a failure response that arrives after the
+        // reactivation still stops the accept instead of leaving it to hold its socket until
+        // `multitransport::UDP_ACCEPT_TIMEOUT` (`a_failure_after_a_reactivation_stops_the_udp_accept` in
+        // ironrdp-testsuite-extra).
         conn.pending_udp_accept_abort = pending_udp_accept.as_ref().map(task::JoinHandle::abort_handle);
 
         // See `udp_migration_allowed`: a successful response that arrives
