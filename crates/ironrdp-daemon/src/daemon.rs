@@ -282,12 +282,26 @@ impl RdpdrDriveConfig {
 }
 
 /// Startup-only settings that are deliberately unavailable through session IPC.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct DaemonOptions {
     skip_certificate_check: bool,
     rdpdr_drives: Vec<RdpdrDriveConfig>,
     /// Enables Windows WinSCard smartcard redirection when the connect property is unset.
     smartcard: bool,
+    /// Composites the remote cursor into decoded frames when `true`, or emits separate pointer
+    /// state updates for a frontend overlay when `false`.
+    pointer_software_rendering: bool,
+}
+
+impl Default for DaemonOptions {
+    fn default() -> Self {
+        Self {
+            skip_certificate_check: false,
+            rdpdr_drives: Vec::new(),
+            smartcard: false,
+            pointer_software_rendering: true,
+        }
+    }
 }
 
 impl DaemonOptions {
@@ -323,6 +337,17 @@ impl DaemonOptions {
         self.smartcard = enabled;
         self
     }
+
+    /// Configures whether the RDP session composites the remote cursor into decoded frames.
+    ///
+    /// Defaults to `true` so headless callers see the cursor in screenshots.
+    /// Set to `false` when a frontend renders the pointer independently via
+    /// [`Daemon::current_cursor`].
+    #[must_use]
+    pub fn with_pointer_software_rendering(mut self, enabled: bool) -> Self {
+        self.pointer_software_rendering = enabled;
+        self
+    }
 }
 
 /// The daemon's mutable state: the (single) current session, plus the shared log buffer.
@@ -346,6 +371,8 @@ pub struct Daemon {
     certificate_validation: CertificateValidation,
     /// Default smartcard enablement when `ironrdp_smartcard` is absent from connect properties.
     smartcard_default: bool,
+    /// Whether the RDP session composites the remote cursor into decoded frames.
+    pointer_software_rendering: bool,
     #[cfg(windows)]
     rdpdr_backend_factory: Option<WindowsRdpdrBackendFactory>,
     /// Clipboard text, daemon-lifetime so it survives a reconnect. Read and written by
@@ -485,13 +512,18 @@ struct Live {
     properties: PropertySet,
     state: ConnState,
     error: Option<String>,
-    /// Most recent frame (with the cursor already composited in by the session). Replaced on every
-    /// graphics update; `None` until the first frame arrives.
+    /// Most recent frame (with the cursor already composited in when software pointer rendering is
+    /// enabled).
+    /// Replaced on every graphics update; `None` until the first frame arrives.
     frame: Option<Frame>,
     /// Number of frames received in this session, which is also the number of the frame in `frame`.
     ///
     /// INVARIANT: `frame` is `Some` exactly when `0 < frame_number`.
     frame_number: u64,
+    /// Monotonically incremented each time `cursor` changes in this session.
+    cursor_generation: u64,
+    /// Most recent remote pointer appearance for frontends that render the cursor independently.
+    cursor: PointerState,
     pending_pointer_position: Option<MousePosition>,
     rail_initial_execute: Option<(u16, String)>,
     rail: RailLedger,
@@ -660,12 +692,51 @@ impl RailLedger {
 }
 
 /// A decoded frame retained for screenshots. `pixels` are `0x00RRGGBB` (`to_be_bytes()` yields
-/// `[0, R, G, B]`), row-major, `width * height` entries, with the remote cursor blended in.
+/// `[0, R, G, B]`), row-major, `width * height` entries, with the remote cursor blended in when
+/// software pointer rendering is enabled.
 #[derive(Clone)]
 pub struct Frame {
     pub width: u16,
     pub height: u16,
     pub pixels: Vec<u32>,
+}
+
+/// A decoded remote pointer bitmap in non-premultiplied RGBA order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PointerBitmap {
+    /// Width of the pointer image in pixels.
+    pub width: u16,
+    /// Height of the pointer image in pixels.
+    pub height: u16,
+    /// Horizontal offset of the pointer hotspot in pixels.
+    pub hotspot_x: u16,
+    /// Vertical offset of the pointer hotspot in pixels.
+    pub hotspot_y: u16,
+    /// Row-major RGBA pixel bytes (`width * height * 4`).
+    pub rgba: Vec<u8>,
+}
+
+/// The remote pointer appearance retained for frontends that render the cursor independently.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PointerState {
+    /// The system default pointer should be shown.
+    #[default]
+    Default,
+    /// The pointer should be hidden.
+    Hidden,
+    /// A custom remote pointer bitmap should be shown.
+    Bitmap(PointerBitmap),
+}
+
+impl Live {
+    fn reset_cursor(&mut self) -> bool {
+        if self.cursor == PointerState::Default {
+            return false;
+        }
+        self.cursor = PointerState::Default;
+        self.cursor_generation = self.cursor_generation.saturating_add(1);
+        true
+    }
 }
 
 impl Daemon {
@@ -681,6 +752,7 @@ impl Daemon {
         let DaemonOptions {
             rdpdr_drives,
             smartcard,
+            pointer_software_rendering,
             ..
         } = options;
         // Overlay may pre-enable smartcard via `ironrdp_smartcard` without a dedicated CLI flag.
@@ -706,6 +778,7 @@ impl Daemon {
             next_rail_launch_id: AtomicU64::new(1),
             certificate_validation,
             smartcard_default,
+            pointer_software_rendering,
             #[cfg(windows)]
             rdpdr_backend_factory,
             clipboard: Arc::new(Mutex::new(crate::clipboard::ClipboardState::default())),
@@ -758,6 +831,25 @@ impl Daemon {
         guard
             .as_ref()
             .and_then(|session| session.live.lock().expect("session live state poisoned").frame.clone())
+    }
+
+    /// Returns the latest remote pointer generation and state.
+    ///
+    /// Returns `(0, PointerState::Default)` when no session is active.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the daemon or session state mutex is poisoned.
+    #[must_use]
+    pub fn current_cursor(&self) -> (u64, PointerState) {
+        let guard = self.state.lock().expect("daemon state poisoned");
+        guard
+            .as_ref()
+            .map(|session| {
+                let live = session.live.lock().expect("session live state poisoned");
+                (live.cursor_generation, live.cursor.clone())
+            })
+            .unwrap_or_default()
     }
 
     async fn handle(&self, request: Request) -> DaemonResponse {
@@ -925,9 +1017,9 @@ impl Daemon {
             // The headless agent observes validated RAIL state but does not implement local
             // move/size, taskbar, cloak, z-order, or display-power behavior.
             .with_rail_client_status_flags(0)
-            // Headless: composite the remote cursor into the framebuffer so it appears in
-            // screenshots (there is no separate overlay to draw it).
-            .with_pointer_software_rendering(true);
+            // Composite the remote cursor into the framebuffer by default so headless screenshots
+            // include it, or emit separate pointer events when software rendering is disabled.
+            .with_pointer_software_rendering(self.pointer_software_rendering);
         // Under strict validation, a certificate that fails is still accepted when the user has
         // pinned its exact fingerprint for this endpoint in the known-certificates store.
         // Entra RDS AAD connections forbid caller certificate-validation callbacks (AVD pins
@@ -1154,6 +1246,8 @@ impl Daemon {
             error: None,
             frame: None,
             frame_number: 0,
+            cursor_generation: 0,
+            cursor: PointerState::Default,
             pending_pointer_position: None,
             rail_initial_execute: initial_rail_execute.clone(),
             rail: RailLedger::new(
@@ -1281,12 +1375,18 @@ impl Daemon {
                         info!(destination = %session.destination, "Cancelling RDP connection");
                         session.input_tx.request_close();
                         live.state = ConnState::Disconnecting;
+                        if live.reset_cursor() {
+                            notify(&self.notification);
+                        }
                         Response::ok()
                     }
                     ConnState::Connected => {
                         info!(destination = %session.destination, "Disconnecting RDP session");
                         session.input_tx.request_graceful_close();
                         live.state = ConnState::Disconnecting;
+                        if live.reset_cursor() {
+                            notify(&self.notification);
+                        }
                         Response::ok()
                     }
                     // Already shutting down or terminated: nothing to do (idempotent).
@@ -2570,6 +2670,7 @@ async fn consume_output(
             RdpOutputEvent::DisplayResizeFallback(_) => {
                 guard.session_info = SessionInfo::default();
                 guard.since_reconnecting = None;
+                let _ = guard.reset_cursor();
                 let next_sequence = guard.rail.next_sequence;
                 guard.rail = RailLedger::new(
                     next_rail_generation.fetch_add(1, Ordering::Relaxed),
@@ -2600,8 +2701,30 @@ async fn consume_output(
                 guard.pending_pointer_position = Some(MousePosition { x, y });
                 false
             }
+            RdpOutputEvent::PointerDefault => {
+                guard.cursor = PointerState::Default;
+                guard.cursor_generation = guard.cursor_generation.saturating_add(1);
+                false
+            }
+            RdpOutputEvent::PointerHidden => {
+                guard.cursor = PointerState::Hidden;
+                guard.cursor_generation = guard.cursor_generation.saturating_add(1);
+                false
+            }
+            RdpOutputEvent::PointerBitmap(pointer) => {
+                guard.cursor = PointerState::Bitmap(PointerBitmap {
+                    width: pointer.width,
+                    height: pointer.height,
+                    hotspot_x: pointer.hotspot_x,
+                    hotspot_y: pointer.hotspot_y,
+                    rgba: pointer.bitmap_data.clone(),
+                });
+                guard.cursor_generation = guard.cursor_generation.saturating_add(1);
+                false
+            }
             RdpOutputEvent::ConnectionFailure(error) => {
                 guard.state = ConnState::Failed;
+                let _ = guard.reset_cursor();
                 let error = error.report();
                 let rejection = guard
                     .certificate_rejection
@@ -2618,6 +2741,7 @@ async fn consume_output(
             }
             RdpOutputEvent::Terminated(Ok(reason)) => {
                 guard.state = ConnState::Disconnected;
+                let _ = guard.reset_cursor();
                 // `ironrdp-agent session logoff` recognizes a logoff by finding the Set Error Info
                 // description from `ironrdp-pdu` in this message, so it must keep embedding the
                 // reason's description (`terminated_status_embeds_the_host_disconnect_description`).
@@ -2628,6 +2752,7 @@ async fn consume_output(
             }
             RdpOutputEvent::Terminated(Err(error)) => {
                 guard.state = ConnState::Failed;
+                let _ = guard.reset_cursor();
                 let error = error.report();
                 guard.error = Some(error.to_string());
                 let rail_changed = guard.rail.fail_pending_launches();
@@ -2639,10 +2764,11 @@ async fn consume_output(
                 // What was reported so far describes the server that redirected, not the target.
                 guard.session_info = SessionInfo::default();
                 guard.since_reconnecting = None;
+                let _ = guard.reset_cursor();
                 false
             }
-            // With software pointer rendering the cursor is composited into the `Image` frames
-            // above; the remaining pointer events (default/hidden) carry no live state we track.
+            // Remaining output events (such as RAIL window surfaces or desktop diffs) carry no live
+            // state tracked by the daemon.
             _ => false,
         };
         drop(guard);
@@ -2662,6 +2788,7 @@ async fn consume_output(
     ) {
         guard.state = ConnState::Disconnected;
     }
+    let _ = guard.reset_cursor();
     let rail_changed = guard.rail.fail_pending_launches();
     drop(guard);
     if rail_changed {
@@ -2882,9 +3009,9 @@ mod tests {
 
     use super::{
         BoundedLog, ConnState, Daemon, DaemonOptions, Frame, Live, MAX_PENDING_RAIL_LAUNCHES, MAX_RAIL_RETAINED_EVENTS,
-        MAX_UNICODE_TEXT_CHARS, NowEndpoint, OperationManager, RailLedger, RdpdrDriveConfig, Request, ResizeError,
-        Scancode, Session, consume_output, enqueue_unicode_text, filetime_to_unix_secs, negotiate_until_session_ends,
-        notify, spawn_output_consumer, system_time_to_filetime,
+        MAX_UNICODE_TEXT_CHARS, NowEndpoint, OperationManager, PointerBitmap, PointerState, RailLedger,
+        RdpdrDriveConfig, Request, ResizeError, Scancode, Session, consume_output, enqueue_unicode_text,
+        filetime_to_unix_secs, negotiate_until_session_ends, notify, spawn_output_consumer, system_time_to_filetime,
     };
     use crate::ipc::{AgentErrorCategory, Payload, Response};
     use ironrdp_rpc::ipc::{RailEventKind, RailExecuteRequest, RailLaunchInfo};
@@ -3079,6 +3206,8 @@ mod tests {
             error: None,
             frame: None,
             frame_number: 0,
+            cursor_generation: 0,
+            cursor: PointerState::Default,
             pending_pointer_position: None,
             rail_initial_execute: None,
             rail: RailLedger::new(1, 1, None),
@@ -4947,5 +5076,100 @@ mod tests {
                 ..crate::ipc::SessionInfo::default()
             }
         );
+    }
+
+    // oracle: mutant a DaemonOptions::default() that disables software pointer rendering or ignores with_pointer_software_rendering(false)
+    #[test]
+    fn daemon_options_pointer_software_rendering_defaults_true_and_toggles() {
+        let default_options = DaemonOptions::default();
+        assert!(default_options.pointer_software_rendering);
+
+        let disabled_options = DaemonOptions::default().with_pointer_software_rendering(false);
+        assert!(!disabled_options.pointer_software_rendering);
+
+        let default_daemon = Daemon::with_options(PropertySet::new(), default_options).expect("valid daemon options");
+        assert!(default_daemon.pointer_software_rendering);
+        assert_eq!(default_daemon.current_cursor(), (0, PointerState::Default));
+
+        let hardware_cursor_daemon =
+            Daemon::with_options(PropertySet::new(), disabled_options).expect("valid daemon options");
+        assert!(!hardware_cursor_daemon.pointer_software_rendering);
+    }
+
+    // oracle: mutant an output consumer that drops pointer appearance events, fails to bump generation, or fails to notify frontends
+    #[tokio::test]
+    async fn pointer_events_update_current_cursor_bump_generation_and_notify() {
+        use ironrdp_client::rdp::RdpOutputEvent;
+        use ironrdp_graphics::pointer::DecodedPointer;
+
+        let (daemon, _input_rx, live, rail_notify) = active_rail_session(false);
+        let (notify_tx, mut notify_rx) = mpsc::channel(1);
+        let (output_tx, output_rx) = output_channel(4);
+
+        let consumer = tokio::spawn(consume_output(
+            output_rx,
+            Arc::clone(&live),
+            Some(notify_tx),
+            rail_notify,
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(AtomicU64::new(2)),
+        ));
+
+        assert_eq!(daemon.current_cursor(), (0, PointerState::Default));
+
+        let rgba = vec![
+            0xFF, 0x00, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0x80, 0x00, 0x00, 0xFF, 0x40, 0xFF, 0xFF, 0xFF, 0x00,
+        ];
+        output_tx
+            .send(RdpOutputEvent::PointerBitmap(Arc::new(DecodedPointer {
+                width: 2,
+                height: 2,
+                hotspot_x: 1,
+                hotspot_y: 0,
+                bitmap_data: rgba.clone(),
+            })))
+            .await
+            .expect("send pointer bitmap");
+        assert_eq!(notify_rx.recv().await, Some(()));
+        assert_eq!(
+            daemon.current_cursor(),
+            (
+                1,
+                PointerState::Bitmap(PointerBitmap {
+                    width: 2,
+                    height: 2,
+                    hotspot_x: 1,
+                    hotspot_y: 0,
+                    rgba,
+                })
+            )
+        );
+
+        output_tx
+            .send(RdpOutputEvent::PointerHidden)
+            .await
+            .expect("send pointer hidden");
+        assert_eq!(notify_rx.recv().await, Some(()));
+        assert_eq!(daemon.current_cursor(), (2, PointerState::Hidden));
+
+        output_tx
+            .send(RdpOutputEvent::PointerDefault)
+            .await
+            .expect("send pointer default");
+        assert_eq!(notify_rx.recv().await, Some(()));
+        assert_eq!(daemon.current_cursor(), (3, PointerState::Default));
+
+        // Disconnecting after a non-default cursor resets it back to default and bumps generation.
+        output_tx
+            .send(RdpOutputEvent::PointerHidden)
+            .await
+            .expect("send pointer hidden before close");
+        assert_eq!(notify_rx.recv().await, Some(()));
+        assert_eq!(daemon.current_cursor(), (4, PointerState::Hidden));
+
+        drop(output_tx);
+        consumer.await.expect("consume output");
+        assert_eq!(notify_rx.recv().await, Some(()));
+        assert_eq!(daemon.current_cursor(), (5, PointerState::Default));
     }
 }
