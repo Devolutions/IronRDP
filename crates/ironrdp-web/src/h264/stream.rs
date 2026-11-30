@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use ironrdp_core::MonotonicInstant;
 use ironrdp_egfx::annex_b::{AccessUnit, ParameterSets};
-use ironrdp_egfx::decode::{DecodedPicture, DecoderError, DecoderResult, Yuv420Frame};
+use ironrdp_egfx::decode::{DecodedFrame, DecodedPicture, DecoderError, DecoderResult, Yuv420Frame};
 use tracing::warn;
 
 /// Upper bound on one access unit; a 4K IDR picture is well below.
@@ -616,6 +616,53 @@ pub(crate) fn expands_range(
     frame_matrix: Option<&str>,
 ) -> bool {
     stream_full_range && frame_full_range == Some(false) && frame_matrix.is_none_or(|matrix| matrix == "bt709")
+}
+
+const YUV420_FORMATS: [&str; 3] = ["I420", "I420A", "NV12"];
+const RGB_FORMATS: [&str; 4] = ["RGBA", "RGBX", "BGRA", "BGRX"];
+
+pub(crate) fn is_yuv420_format(format: &str) -> bool {
+    YUV420_FORMATS.contains(&format)
+}
+
+pub(crate) fn is_rgb_format(format: &str) -> bool {
+    RGB_FORMATS.contains(&format)
+}
+
+/// The opaque RGBA pixels of a `width` x `height` picture a `VideoFrame` copy wrote to `buffer` in
+/// the 8-bit RGB `format`, at the offset and stride of the single plane in `layout`.
+pub(crate) fn rgba_picture(
+    buffer: &[u8],
+    format: &str,
+    layout: &[(usize, usize)],
+    width: u16,
+    height: u16,
+) -> DecoderResult<DecodedFrame> {
+    let (red, blue) = match format {
+        "RGBA" | "RGBX" => (0, 2),
+        "BGRA" | "BGRX" => (2, 0),
+        _ => return Err(DecoderError::msg(format!("{format} is not an RGB format"))),
+    };
+    let &[(offset, stride)] = layout else {
+        return Err(DecoderError::msg(format!("a {format} copy with a wrong plane count")));
+    };
+    let (row_bytes, rows) = (usize::from(width) * 4, usize::from(height));
+    if stride < row_bytes {
+        return Err(DecoderError::msg("a plane stride narrower than its rows"));
+    }
+    let plane = stride
+        .checked_mul(rows.saturating_sub(1))
+        .and_then(|size| size.checked_add(row_bytes))
+        .and_then(|size| size.checked_add(offset))
+        .and_then(|end| buffer.get(offset..end))
+        .ok_or_else(|| DecoderError::msg("a plane outside the copied buffer"))?;
+    let mut rgba = Vec::with_capacity(row_bytes * rows);
+    for row in 0..rows {
+        for pixel in plane[row * stride..row * stride + row_bytes].chunks_exact(4) {
+            rgba.extend_from_slice(&[pixel[red], pixel[1], pixel[blue], u8::MAX]);
+        }
+    }
+    Ok(DecodedFrame::new(rgba, u32::from(width), u32::from(height)))
 }
 
 /// The planes a `VideoFrame` copy wrote to `buffer`, for a `width` x `height` picture in `format`,
@@ -1270,6 +1317,37 @@ mod tests {
         assert!(yuv420_planes(&buffer, "I420", &[(0, 1), (4, 1), (5, 1)], 2, 2, false).is_err());
         assert!(yuv420_planes(&buffer, "I420", &[(0, 2), (4, 1)], 2, 2, false).is_err());
         assert!(yuv420_planes(&buffer, "NV12", &[(0, 2), (4, 1)], 2, 2, false).is_err());
+    }
+
+    // oracle: spec WebCodecs §"Pixel Format" (BGRX: blue, green, red, then a padding byte), so a padded
+    // BGRX copy becomes opaque RGBA with its stride padding left out
+    #[wasm_bindgen_test]
+    fn a_bgrx_copy_becomes_opaque_rgba() {
+        #[rustfmt::skip]
+        let buffer = [
+            0xEE,
+            1, 2, 3, 0, 4, 5, 6, 0, 0xEE, 0xEE,
+            7, 8, 9, 0, 10, 11, 12, 0,
+        ];
+
+        let picture = rgba_picture(&buffer, "BGRX", &[(1, 10)], 2, 2).expect("pixels");
+
+        assert_eq!(
+            picture.data(),
+            [3, 2, 1, 255, 6, 5, 4, 255, 9, 8, 7, 255, 12, 11, 10, 255]
+        );
+    }
+
+    // oracle: mutant RGB copies with a missing plane, a narrow stride or rows past the buffer accepted
+    #[wasm_bindgen_test]
+    fn invalid_rgb_layouts_are_rejected() {
+        let buffer = [0u8; 16];
+
+        assert!(rgba_picture(&buffer, "RGBA", &[(0, 8)], 2, 2).is_ok());
+        assert!(rgba_picture(&buffer, "RGBA", &[(0, 4)], 2, 2).is_err());
+        assert!(rgba_picture(&buffer, "RGBA", &[(4, 8)], 2, 2).is_err());
+        assert!(rgba_picture(&buffer, "RGBA", &[(0, 8), (0, 8)], 2, 2).is_err());
+        assert!(rgba_picture(&buffer, "NV12", &[(0, 8)], 2, 2).is_err());
     }
 
     // oracle: spec MS-RDPEGFX §3.3.8.3.1 (the conversion is defined for 8-bit samples only)

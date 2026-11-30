@@ -339,7 +339,7 @@ impl Registered {
         let rect = visible_rect(frame)?;
         let options = copy_options(&rect);
         let bytes = copy_size(frame, &options, &rect)?;
-        let expand_range = self.expands_range(frame, number);
+        let expand_range = stream::is_yuv420_format(&format) && self.expands_range(frame, number);
         let reservation = self
             .budget
             .reserve(usize::try_from(bytes).unwrap_or(usize::MAX))
@@ -357,7 +357,17 @@ impl Registered {
 
     fn supported_format(&mut self, frame: &JsVideoFrame) -> DecoderResult<String> {
         let format = frame.format().unwrap_or_default();
-        if matches!(format.as_str(), "I420" | "I420A" | "NV12") {
+        if stream::is_yuv420_format(&format) {
+            return Ok(format);
+        }
+        if stream::is_rgb_format(&format) {
+            if !self.warned_format {
+                self.warned_format = true;
+                info!(
+                    format,
+                    "The browser converts H.264 pictures to RGB itself; colors follow its conversion, not MS-RDPEGFX's"
+                );
+            }
             return Ok(format);
         }
         if !self.warned_format {
@@ -441,7 +451,7 @@ fn copy_size(frame: &JsVideoFrame, options: &Object, rect: &VisibleRect) -> Deco
     let size = frame
         .allocation_size(options)
         .map_err(|e| DecoderError::msg(format!("VideoFrame.allocationSize: {e:?}")))?;
-    // Four bytes per pixel bounds every 8-bit 4:2:0 layout, alpha plane included.
+    // Four bytes per pixel bounds every accepted layout: 8-bit 4:2:0 with its alpha plane, or 8-bit RGB.
     let largest = f64::from(rect.width) * f64::from(rect.height) * 4.0;
     if !(0.0 < size && size <= largest) {
         return Err(DecoderError::msg(format!("a {size}-byte VideoFrame copy")));
@@ -498,9 +508,14 @@ impl PlaneCopy {
                     .and_then(|layout| {
                         let layout = plane_layout(&layout)
                             .ok_or_else(|| DecoderError::msg("an unreadable VideoFrame layout"))?;
-                        stream::yuv420_planes(&buffer.to_vec(), &format, &layout, width, height, expand_range)
-                    })
-                    .map(DecodedPicture::from);
+                        let buffer = buffer.to_vec();
+                        if stream::is_rgb_format(&format) {
+                            stream::rgba_picture(&buffer, &format, &layout, width, height).map(DecodedPicture::from)
+                        } else {
+                            stream::yuv420_planes(&buffer, &format, &layout, width, height, expand_range)
+                                .map(DecodedPicture::from)
+                        }
+                    });
                 registered
                     .pictures
                     .finish(generation, number, picture, Some(reservation));
