@@ -58,6 +58,35 @@ export function entraAssertion(sign: (serverNonce: string) => string | Promise<s
 export { entraReqCnf, generateEntraPopKey, signEntraAssertion } from './entra';
 export type { EntraAssertionParams } from './entra';
 
+/** What the server needs; an RDP session always asks for both. */
+export type CredentialsRequirement = 'username-and-password';
+
+/** Credentials for the RDP server account. */
+export interface Credentials {
+    username: string;
+    password: string;
+    /** Optional, for a local account. */
+    domain?: string;
+    /**
+     * Optional KDC proxy URL that Kerberos goes through, the only way to pass it.
+     * A proxy that authorizes a single realm can be set up here, once the user has entered the domain.
+     */
+    kdcProxyUrl?: string;
+}
+
+/**
+ * Supplies the RDP account credentials; the session ignores the username, password, and server domain set on the configuration.
+ * The callback runs once, before the connection opens, and the connection waits until its promise settles.
+ * A rejection ends the connection.
+ * While CredSSP is offered (the default), the callback is required, unless `entraAssertion` signs in.
+ * Without CredSSP (`enableCredssp(false)` or `enableStandardRdpSecurity(true)`) and without a callback, the user signs in on the Windows logon screen.
+ */
+export function credentialsCallback(
+    callback: (requirement: CredentialsRequirement) => Credentials | Promise<Credentials>,
+): Extension {
+    return new Extension('credentials_callback', callback);
+}
+
 /**
  * Receives the remote desktop's audio through the callback described in README.md, Audio playback.
  * Wave messages contain interleaved 16-bit little-endian PCM in a Uint8Array.
@@ -109,10 +138,6 @@ export function cameraSample(frame: Uint8Array): Extension {
  */
 export function cameraWanted(): Extension {
     return new Extension('camera_wanted', null);
-}
-
-export function kdcProxyUrl(url: string): Extension {
-    return new Extension('kdc_proxy_url', url);
 }
 
 export function outboundMessageSizeLimit(limit: number): Extension {

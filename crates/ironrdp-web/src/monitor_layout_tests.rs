@@ -141,9 +141,7 @@ async fn callback_receives_initial_changed_and_reactivated_layouts() {
         height: 600,
     };
     let config = build_config(
-        String::new(),
-        String::new(),
-        None,
+        Logon::default(),
         "ironrdp-web-test".to_owned(),
         DesktopSize {
             width: 800,

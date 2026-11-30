@@ -7,6 +7,7 @@ use std::rc::Rc;
 use crate::canvas::Canvas;
 use crate::clipboard;
 use crate::clipboard::{ClipboardData, FileMetadata, WasmClipboard, WasmClipboardBackend, WasmClipboardBackendMessage};
+use crate::credentials::{Logon, describe_js_value};
 use crate::drive::{DriveReply, DriveSpec, WasmDriveBackend, WasmDriveProxy};
 use crate::error::IronError;
 use crate::image::extract_partial_image;
@@ -62,21 +63,25 @@ struct SecurityConfig {
     enable_standard_rdp_security: bool,
 }
 
+impl SecurityConfig {
+    /// Whether the session offers CredSSP, which standard RDP security turns off.
+    fn credssp(self) -> bool {
+        self.enable_credssp && !self.enable_standard_rdp_security
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct SessionBuilder(Rc<RefCell<SessionBuilderInner>>);
 
 struct SessionBuilderInner {
-    username: Option<String>,
     destination: Option<String>,
-    server_domain: Option<String>,
-    password: Option<String>,
     proxy_address: Option<String>,
     websocket_protocols: Result<Option<js_sys::Array>, &'static str>,
     auth_token: Option<String>,
     pcb: Option<String>,
     vmconnect: Option<String>,
-    kdc_proxy_url: Option<String>,
     entra_assertion_callback: Option<js_sys::Function>,
+    credentials_callback: Option<js_sys::Function>,
     client_name: String,
     desktop_size: DesktopSize,
 
@@ -129,17 +134,14 @@ struct SessionBuilderInner {
 impl Default for SessionBuilderInner {
     fn default() -> Self {
         Self {
-            username: None,
             destination: None,
-            server_domain: None,
-            password: None,
             proxy_address: None,
             websocket_protocols: Ok(None),
             auth_token: None,
             pcb: None,
             vmconnect: None,
-            kdc_proxy_url: None,
             entra_assertion_callback: None,
+            credentials_callback: None,
             client_name: "ironrdp-web".to_owned(),
             desktop_size: DesktopSize {
                 width: DEFAULT_WIDTH,
@@ -197,9 +199,12 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
         Self(Rc::new(RefCell::new(SessionBuilderInner::default())))
     }
 
-    /// Required
+    /// Ignored: credentials come from the `credentials_callback` extension.
     fn username(&self, username: String) -> Self {
-        self.0.borrow_mut().username = Some(username);
+        // The `iron-remote-desktop` service passes an empty string for a value the application left out.
+        if !username.is_empty() {
+            warn!("Username is ignored by IronRDP; use the credentials_callback extension");
+        }
         self.clone()
     }
 
@@ -209,19 +214,21 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
         self.clone()
     }
 
-    /// Optional
+    /// Ignored: the domain comes from the `credentials_callback` extension.
     fn server_domain(&self, server_domain: String) -> Self {
-        self.0.borrow_mut().server_domain = if server_domain.is_empty() {
-            None
-        } else {
-            Some(server_domain)
-        };
+        // The `iron-remote-desktop` service passes an empty string for a value the application left out.
+        if !server_domain.is_empty() {
+            warn!("Server domain is ignored by IronRDP; use the credentials_callback extension");
+        }
         self.clone()
     }
 
-    /// Required
+    /// Ignored: credentials come from the `credentials_callback` extension.
     fn password(&self, password: String) -> Self {
-        self.0.borrow_mut().password = Some(password);
+        // The `iron-remote-desktop` service passes an empty string for a value the application left out.
+        if !password.is_empty() {
+            warn!("Password is ignored by IronRDP; use the credentials_callback extension");
+        }
         self.clone()
     }
 
@@ -327,11 +334,18 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             match ext;
             |pcb: String| { self.0.borrow_mut().pcb = Some(pcb) };
             |vmconnect: String| { self.0.borrow_mut().vmconnect = Some(vmconnect) };
-            |kdc_proxy_url: String| { self.0.borrow_mut().kdc_proxy_url = Some(kdc_proxy_url) };
             |entra_assertion: JsValue| {
                 // A function signing the RDP assertion (see entra::perform_entra_auth); anything else leaves
                 // Microsoft Entra ID sign-in off.
                 self.0.borrow_mut().entra_assertion_callback = entra_assertion.dyn_into::<js_sys::Function>().ok();
+            };
+            |credentials_callback: JsValue| {
+                // A function returning the credentials (see Logon::resolve).
+                match credentials_callback.dyn_into::<js_sys::Function>() {
+                    Ok(callback) => self.0.borrow_mut().credentials_callback = Some(callback),
+                    // The value may hold the credentials themselves, so only its type is logged.
+                    Err(value) => error!(value = %describe_js_value(&value), "Invalid credentials_callback extension"),
+                }
             };
             |display_control: bool| { self.0.borrow_mut().use_display_control = display_control };
             |audio_playback: JsValue| {
@@ -516,17 +530,14 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
 
     async fn connect(&self) -> Result<Self::Session, Self::Error> {
         let (
-            username,
             destination,
-            server_domain,
-            password,
             proxy_address,
             websocket_protocols,
             auth_token,
             pcb,
             vmconnect,
-            kdc_proxy_url,
             entra_assertion_callback,
+            credentials_callback,
             client_name,
             desktop_size,
             render_canvas,
@@ -559,25 +570,12 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
 
             websocket_protocols = inner.websocket_protocols.clone().map_err(anyhow::Error::msg)?;
             entra_assertion_callback = inner.entra_assertion_callback.clone();
-            // With Microsoft Entra ID sign-in the server takes the user from the access token.
-            let credentials_optional = entra_assertion_callback.is_some();
-            username = inner
-                .username
-                .clone()
-                .or_else(|| credentials_optional.then(String::new))
-                .context("username missing")?;
+            credentials_callback = inner.credentials_callback.clone();
             destination = inner.destination.clone().context("destination missing")?;
-            server_domain = inner.server_domain.clone();
-            password = inner
-                .password
-                .clone()
-                .or_else(|| credentials_optional.then(String::new))
-                .context("password missing")?;
             proxy_address = inner.proxy_address.clone().context("proxy_address missing")?;
             auth_token = inner.auth_token.clone().context("auth_token missing")?;
             pcb = inner.pcb.clone();
             vmconnect = inner.vmconnect.clone();
-            kdc_proxy_url = inner.kdc_proxy_url.clone();
             client_name = inner.client_name.clone();
             desktop_size = inner.desktop_size;
 
@@ -630,17 +628,22 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             );
         }
 
+        if vmconnect.is_some() && !security.credssp() {
+            return Err(anyhow::Error::msg("VMConnect requires CredSSP").into());
+        }
+
+        let mut logon = Logon::resolve(
+            entra_assertion_callback.is_some(),
+            credentials_callback.as_ref(),
+            security.credssp(),
+        )
+        .await?;
+
+        let kdc_proxy_url = logon.kdc_proxy_url.take();
+
         info!("Connect to RDP host");
 
-        let mut config = build_config(
-            username,
-            password,
-            server_domain,
-            client_name.clone(),
-            desktop_size,
-            legacy_graphics,
-            security,
-        );
+        let mut config = build_config(logon, client_name.clone(), desktop_size, legacy_graphics, security);
 
         // Audio playback (RDPSND) when a callback takes the audio.
         let audio_playback_callback = self.0.borrow().audio_playback_callback.clone();
@@ -2162,9 +2165,7 @@ fn parse_file_metadata_array(files: JsValue) -> Result<Vec<FileMetadata>, IronEr
     reason = "a `Config` literal must name every field, including the deprecated one"
 )]
 fn build_config(
-    username: String,
-    password: String,
-    domain: Option<String>,
+    logon: Logon,
     client_name: String,
     desktop_size: DesktopSize,
     legacy_graphics: bool,
@@ -2187,11 +2188,18 @@ fn build_config(
         }
     };
 
+    let Logon {
+        credentials,
+        domain,
+        autologon,
+        ..
+    } = logon;
+
     connector::Config {
-        credentials: Credentials::UsernamePassword { username, password },
+        credentials,
         domain,
         enable_tls: !security.enable_standard_rdp_security,
-        enable_credssp: security.enable_credssp && !security.enable_standard_rdp_security,
+        enable_credssp: security.credssp(),
         enable_standard_rdp_security: security.enable_standard_rdp_security,
         keyboard_type: ironrdp::pdu::gcc::KeyboardType::IBM_ENHANCED,
         keyboard_subtype: 0,
@@ -2221,7 +2229,7 @@ fn build_config(
         platform: ironrdp::pdu::rdp::capability_sets::MajorPlatformType::UNSPECIFIED,
         compression_type: None,
         enable_server_pointer: true,
-        autologon: false,
+        autologon,
         enable_audio_playback: false,
         enable_audio_capture: false,
         audio_playback_mode: None,
@@ -2834,9 +2842,7 @@ mod tests {
 
     fn connector_config(legacy_graphics: bool, security: SecurityConfig) -> connector::Config {
         build_config(
-            String::new(),
-            String::new(),
-            None,
+            Logon::default(),
             "ironrdp-web-test".to_owned(),
             DesktopSize {
                 width: DEFAULT_WIDTH,

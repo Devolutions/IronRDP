@@ -3,7 +3,12 @@
     import { userInteractionService } from '../../services/session.service';
     import type { UserInteraction } from '../../../static/iron-remote-desktop';
     import { Backend } from '../../../static/iron-remote-desktop-rdp';
-    import { preConnectionBlob, displayControl, kdcProxyUrl, vmConnect } from '../../../static/iron-remote-desktop-rdp';
+    import {
+        preConnectionBlob,
+        credentialsCallback,
+        displayControl,
+        vmConnect,
+    } from '../../../static/iron-remote-desktop-rdp';
 
     let userInteraction: UserInteraction;
     let cursorOverrideActive = false;
@@ -37,11 +42,17 @@
 
             const configBuilder = userInteraction
                 .configBuilder()
-                .withUsername(username)
-                .withPassword(password)
+                .withExtension(
+                    credentialsCallback(() => ({
+                        username,
+                        password,
+                        domain,
+                        kdcProxyUrl:
+                            typeof kdc_proxy_url === 'string' && kdc_proxy_url !== '' ? kdc_proxy_url : undefined,
+                    })),
+                )
                 .withDestination(hostname)
                 .withProxyAddress(gatewayAddress)
-                .withServerDomain(domain)
                 .withAuthToken(authtoken)
                 .withDesktopSize(desktopSize)
                 .withExtension(displayControl(true));
@@ -52,10 +63,6 @@
 
             if (typeof vmconnectId === 'string' && vmconnectId !== '') {
                 configBuilder.withExtension(vmConnect(vmconnectId, vmconnectMode ?? 'enhanced'));
-            }
-
-            if (typeof kdc_proxy_url === 'string' && kdc_proxy_url !== '') {
-                configBuilder.withExtension(kdcProxyUrl(kdc_proxy_url));
             }
 
             const config = configBuilder.build();
