@@ -376,11 +376,11 @@ impl From<ainput::MousePdu> for MouseEvent {
             }
             None if value.flags.contains(MouseEventFlags::WHEEL) => MouseEvent::Scroll { x: value.x, y: value.y },
             None if relative => MouseEvent::RelMove { x: value.x, y: value.y },
-            None if value.flags.contains(MouseEventFlags::MOVE) => {
+            // MOVE, or no flag this conversion knows: without REL, x/y are the pointer position.
+            None => {
                 let (x, y) = pos();
                 MouseEvent::Move { x, y }
             }
-            None => MouseEvent::Move { x: 0, y: 0 },
         }
     }
 }
