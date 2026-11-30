@@ -204,11 +204,10 @@ impl Yuv444Frame {
             let (u, v) = (&self.u[line..line + self.stride], &self.v[line..line + self.stride]);
             let mut pixels = out.chunks_exact_mut(4).zip(luma);
             if row % 2 == 0 {
-                // The row below is inside the padded planes: `rows` is even, and so is `row`.
+                // INVARIANT: the row below is inside the padded planes, because `rows` is even, and so is `row`.
                 let below = line + self.stride;
                 let (u_below, v_below) = (&self.u[below..below + self.stride], &self.v[below..below + self.stride]);
-                // Columns go in pairs that start at an even one, which is the one the filter
-                // applies to.
+                // INVARIANT: columns go in pairs that start at an even one, which is the one the filter applies to.
                 // A rectangle with an odd left edge starts at the second of a pair.
                 let mut col = left;
                 if col % 2 == 1 {
@@ -217,8 +216,8 @@ impl Yuv444Frame {
                     }
                     col += 1;
                 }
-                // The pair's second sample is inside the padded planes even when the rectangle
-                // ends before it: `stride` is even, and so is the first sample's column.
+                // INVARIANT: the pair's second sample is inside the padded planes even when the rectangle ends
+                // before it, because `stride` is even, and so is the first sample's column.
                 let pairs = u[col..]
                     .chunks_exact(2)
                     .zip(v[col..].chunks_exact(2))
