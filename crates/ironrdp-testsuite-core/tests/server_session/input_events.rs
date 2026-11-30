@@ -162,3 +162,23 @@ fn ainput_relative_buttons_carry_their_delta(
     };
     assert_eq!((x, y, button, pressed), (-3, 4, expected_button, expected_pressed));
 }
+
+// oracle: reference FreeRDP/FreeRDP@d0f30f8a1f2f:channels/ainput/client/ainput_main.c (ainput_send_input_event writes x and y on every event, whatever its flags)
+#[rstest]
+#[case::no_flag(MouseEventFlags::empty())]
+#[case::have_rel(MouseEventFlags::HAVE_REL)]
+#[case::unknown_bit(MouseEventFlags::from_bits_retain(0x8000_0000))]
+fn ainput_event_without_a_known_flag_moves_to_the_pdu_position(#[case] flags: MouseEventFlags) {
+    let event: MouseEvent = AinputMousePdu {
+        time: 0,
+        flags,
+        x: 100,
+        y: 200,
+    }
+    .into();
+
+    let MouseEvent::Move { x, y } = event else {
+        panic!("{flags:?} decoded as {event:?}");
+    };
+    assert_eq!((x, y), (100, 200));
+}
