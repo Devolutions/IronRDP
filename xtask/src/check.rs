@@ -316,12 +316,7 @@ pub fn tests_compile(sh: &Shell) -> anyhow::Result<()> {
     .run()?;
     cmd!(
         sh,
-        "{CARGO} test -p ironrdp-egfx --features openh264-bundled --lib --locked --no-run"
-    )
-    .run()?;
-    cmd!(
-        sh,
-        "{CARGO} test -p ironrdp-testsuite-core --features openh264-bundled --locked --no-run"
+        "{CARGO} test -p ironrdp-egfx -p ironrdp-testsuite-core --features ironrdp-egfx/openh264-bundled,ironrdp-testsuite-core/openh264-bundled --locked --no-run"
     )
     .run()?;
     println!("All good!");

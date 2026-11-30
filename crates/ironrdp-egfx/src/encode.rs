@@ -300,8 +300,10 @@ mod tests {
         let mut decoder = crate::decode::OpenH264Decoder::new().expect("bundled decoder");
         let frame = decoder.decode(&avc).expect("decode");
 
-        assert!(frame.width() >= W);
-        assert!(frame.height() >= H);
+        // 64x64 is macroblock-aligned, so the decoded picture has no padding to crop.
+        assert_eq!((frame.width(), frame.height()), (W, H));
+        // Pixels are not compared: the encoder converts RGB with BT.601 limited range,
+        // while the decoder applies the full-range BT.709 transform MS-RDPEGFX specifies.
     }
 
     #[test]

@@ -382,6 +382,7 @@ fn test_decode_garbage_input() {
     // OpenH264 may return Ok(no picture) which our decoder converts to an error,
     // or it may return a decode error directly. Either way it shouldn't succeed
     // with a valid frame.
+    // oracle: mutant decoder returning a frame for input that carries no valid NAL unit
     assert!(result.is_err(), "garbage NAL content should not produce a valid frame");
 }
 
