@@ -365,17 +365,17 @@ fn test_decode_nal_length_exceeds_buffer() {
     assert!(result.is_err(), "oversized NAL length should fail");
 }
 
+/// A NAL unit header whose `forbidden_zero_bit` is set is not a valid NAL unit.
+// oracle: spec ITU-T H.264 §7.4.1
 #[test]
 fn test_decode_garbage_input() {
     let mut decoder = OpenH264Decoder::new().expect("decoder should initialize");
 
-    // Valid AVC framing (length prefix) but garbage NAL content.
-    // OpenH264 should either return an error or no picture.
+    // Valid AVC framing (length prefix) but garbage NAL content: the 0xFF header byte sets
+    // forbidden_zero_bit. OpenH264 should either return an error or no picture.
     let nal_data = [0xFF, 0xFE, 0xFD, 0xFC, 0xFB, 0xFA];
     let mut data = Vec::new();
-
-    let len = u32::try_from(nal_data.len()).unwrap();
-    data.extend_from_slice(&len.to_be_bytes());
+    data.extend_from_slice(&6u32.to_be_bytes());
     data.extend_from_slice(&nal_data);
 
     let result = decoder.decode(&data);

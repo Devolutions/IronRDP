@@ -267,6 +267,7 @@ mod tests {
     /// `pdu::annex_b_to_avc` to exercise the AVC path.
     ///
     /// Run with: `cargo test -p ironrdp-egfx --features openh264-bundled`
+    // oracle: property round-trip
     #[test]
     fn openh264_encode_decode_round_trip() {
         const W: u32 = 64;
