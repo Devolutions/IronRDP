@@ -1674,9 +1674,9 @@ pub enum ServerEvent {
     /// `RNS_UD_CS_SUPPORT_ERRINFO_PDU` in its Client Core Data (MS-RDPBCGR
     /// 3.3.5.7.1 forbids it otherwise).
     /// Either way the connection ends with a provider-initiated MCS Disconnect
-    /// Provider Ultimatum, so a client without the reason still learns that the
-    /// server ended the session; FreeRDP 3, which leaves the flag unset by
-    /// default, then stays away too.
+    /// Provider Ultimatum ([MS-RDPBCGR 3.1.5.1.1]), so a client without the
+    /// reason still learns that the server ended the session; FreeRDP 3, which
+    /// leaves the flag unset by default, then stays away too.
     /// The anti-storm cooldown on [`RdpServer::run`] covers a client that
     /// reconnects anyway.
     ///
@@ -1686,6 +1686,8 @@ pub enum ServerEvent {
     /// reason is fixed (always `DisconnectedByOtherconnection`) and it is
     /// wired specifically to the preemption race, not exposed as a public
     /// handle.
+    ///
+    /// [MS-RDPBCGR 3.1.5.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/3efcb3f7-8fa5-488b-8388-bf4d32004b8c
     EvictedByOtherConnection,
     /// Disconnect the active client with a `ServerSetErrorInfoPdu` carrying
     /// the given reason and an MCS Disconnect Provider Ultimatum. See
@@ -7457,8 +7459,8 @@ async fn send_error_info(
     }
 }
 
-/// Ends a server-initiated disconnection as [MS-RDPBCGR 1.3.1.4.3] describes, best-effort: `error_info` in a Set
-/// Error Info PDU for a client that opted into it (see [`send_error_info`]), then the MCS Disconnect Provider Ultimatum.
+/// Ends a server-initiated disconnection as [MS-RDPBCGR 1.3.1.4.3] describes, best-effort: `error_info` in a Set Error
+/// Info PDU for a client that opted into it (see [`send_error_info`]), then the MCS Disconnect Provider Ultimatum.
 /// `reason` names the reason in the logs.
 ///
 /// [MS-RDPBCGR 1.3.1.4.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/43ad66ef-67ac-4034-ad70-8fda54eb5115

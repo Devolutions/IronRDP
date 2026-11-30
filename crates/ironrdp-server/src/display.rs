@@ -416,11 +416,13 @@ pub trait RdpServerDisplay: Send {
     /// On an error, the server closes the connection. Return a
     /// [`ServerErrorKind::ErrorInfo`](crate::ServerErrorKind::ErrorInfo) error to tell the client
     /// why: the server sends its code in a Set Error Info PDU ([MS-RDPBCGR 2.2.5.1.1]), then an MCS
-    /// Disconnect Provider Ultimatum, so a client that did not opt into the PDU still knows that the
-    /// server ended the session. With other errors, the client gets no reason and typically reports a
-    /// lost network connection.
+    /// Disconnect Provider Ultimatum ([MS-RDPBCGR 3.1.5.1.1]), so a client that did not opt into the
+    /// PDU still knows that the server ended the session, and does not reconnect. With other errors,
+    /// the client gets no reason and typically reports a lost network connection, and it may
+    /// reconnect: return them for a failure that a new connection can get past.
     ///
     /// [MS-RDPBCGR 2.2.5.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a21a1bd9-2303-49c1-90ec-3932435c248c
+    /// [MS-RDPBCGR 3.1.5.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/3efcb3f7-8fa5-488b-8388-bf4d32004b8c
     async fn updates(&mut self, ctx: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>>;
 
     /// Request a new size for the display
