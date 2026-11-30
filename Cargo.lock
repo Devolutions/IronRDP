@@ -2989,6 +2989,7 @@ dependencies = [
  "ironrdp-cliprdr",
  "ironrdp-cliprdr-format",
  "ironrdp-connector",
+ "ironrdp-graphics",
  "ironrdp-input",
  "ironrdp-pdu",
  "ironrdp-propertyset",

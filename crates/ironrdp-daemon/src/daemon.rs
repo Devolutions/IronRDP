@@ -282,12 +282,26 @@ impl RdpdrDriveConfig {
 }
 
 /// Startup-only settings that are deliberately unavailable through session IPC.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct DaemonOptions {
     skip_certificate_check: bool,
     rdpdr_drives: Vec<RdpdrDriveConfig>,
     /// Enables Windows WinSCard smartcard redirection when the connect property is unset.
     smartcard: bool,
+    /// Composites the remote cursor into decoded frames when `true`, or emits separate pointer
+    /// state updates for a frontend overlay when `false`.
+    pointer_software_rendering: bool,
+}
+
+impl Default for DaemonOptions {
+    fn default() -> Self {
+        Self {
+            skip_certificate_check: false,
+            rdpdr_drives: Vec::new(),
+            smartcard: false,
+            pointer_software_rendering: true,
+        }
+    }
 }
 
 impl DaemonOptions {
@@ -323,6 +337,17 @@ impl DaemonOptions {
         self.smartcard = enabled;
         self
     }
+
+    /// Configures whether the RDP session composites the remote cursor into decoded frames.
+    ///
+    /// Defaults to `true` so headless callers see the cursor in screenshots.
+    /// Set to `false` when a frontend renders the pointer independently via
+    /// [`Daemon::current_cursor`].
+    #[must_use]
+    pub fn with_pointer_software_rendering(mut self, enabled: bool) -> Self {
+        self.pointer_software_rendering = enabled;
+        self
+    }
 }
 
 /// The daemon's mutable state: the (single) current session, plus the shared log buffer.
@@ -346,6 +371,8 @@ pub struct Daemon {
     certificate_validation: CertificateValidation,
     /// Default smartcard enablement when `ironrdp_smartcard` is absent from connect properties.
     smartcard_default: bool,
+    /// Whether the RDP session composites the remote cursor into decoded frames.
+    pointer_software_rendering: bool,
     #[cfg(windows)]
     rdpdr_backend_factory: Option<WindowsRdpdrBackendFactory>,
     /// Clipboard text, daemon-lifetime so it survives a reconnect. Read and written by
@@ -485,13 +512,20 @@ struct Live {
     properties: PropertySet,
     state: ConnState,
     error: Option<String>,
-    /// Most recent frame (with the cursor already composited in by the session). Replaced on every
-    /// graphics update; `None` until the first frame arrives.
+    /// Most recent frame (with the cursor already composited in when software pointer rendering is
+    /// enabled).
+    /// Replaced on every graphics update; `None` until the first frame arrives.
     frame: Option<Frame>,
     /// Number of frames received in this session, which is also the number of the frame in `frame`.
     ///
     /// INVARIANT: `frame` is `Some` exactly when `0 < frame_number`.
     frame_number: u64,
+    /// Monotonically incremented each time `cursor` changes in this session.
+    cursor_generation: u64,
+    /// Most recent remote pointer appearance for frontends that render the cursor independently.
+    cursor: PointerState,
+    /// Prevents in-flight pointer updates from restoring a cursor after shutdown begins.
+    cursor_closed: bool,
     pending_pointer_position: Option<MousePosition>,
     rail_initial_execute: Option<(u16, String)>,
     rail: RailLedger,
@@ -660,12 +694,83 @@ impl RailLedger {
 }
 
 /// A decoded frame retained for screenshots. `pixels` are `0x00RRGGBB` (`to_be_bytes()` yields
-/// `[0, R, G, B]`), row-major, `width * height` entries, with the remote cursor blended in.
+/// `[0, R, G, B]`), row-major, `width * height` entries, with the remote cursor blended in when
+/// software pointer rendering is enabled.
 #[derive(Clone)]
 pub struct Frame {
     pub width: u16,
     pub height: u16,
     pub pixels: Vec<u32>,
+}
+
+/// A decoded remote pointer bitmap in non-premultiplied RGBA order.
+///
+/// Decoded from [2.2.9.1.1.4.4] Color Pointer Update (`TS_COLORPOINTERATTRIBUTE`) and
+/// [2.2.9.1.2.1.11] Fast-Path Large Pointer Update (`TS_FP_LARGEPOINTERATTRIBUTE`).
+///
+/// [2.2.9.1.1.4.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/09cb545c-6947-4090-a7bd-9a9ab4c2a225
+/// [2.2.9.1.2.1.11]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/f2bfd2bc-cb5f-416a-8c80-acbf14a6f4fd
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PointerBitmap {
+    /// Width of the pointer image in pixels.
+    pub width: u16,
+    /// Height of the pointer image in pixels.
+    pub height: u16,
+    /// Horizontal offset of the pointer hotspot in pixels.
+    pub hotspot_x: u16,
+    /// Vertical offset of the pointer hotspot in pixels.
+    pub hotspot_y: u16,
+    /// Row-major RGBA pixel bytes (`width * height * 4`).
+    pub rgba: Vec<u8>,
+}
+
+/// The remote pointer appearance retained for frontends that render the cursor independently.
+///
+/// Mirrors the system default, hidden, and bitmap pointer updates from [MS-RDPBCGR] section
+/// 2.2.9.1.1.4 ("Server Pointer Update PDU (TS_POINTER_PDU)") and [2.2.9.1.1.4.4] Color Pointer
+/// Update (`TS_COLORPOINTERATTRIBUTE`).
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+/// [2.2.9.1.1.4.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/09cb545c-6947-4090-a7bd-9a9ab4c2a225
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PointerState {
+    /// The system default pointer should be shown.
+    #[default]
+    Default,
+    /// The pointer should be hidden.
+    Hidden,
+    /// A custom remote pointer bitmap should be shown.
+    Bitmap(PointerBitmap),
+}
+
+impl Live {
+    fn set_cursor(&mut self, cursor: PointerState) -> bool {
+        if self.cursor == cursor {
+            return false;
+        }
+        self.cursor = cursor;
+        self.cursor_generation = self.cursor_generation.saturating_add(1);
+        true
+    }
+
+    fn reset_cursor(&mut self) -> bool {
+        self.set_cursor(PointerState::Default)
+    }
+
+    fn close_cursor(&mut self) -> bool {
+        self.cursor_closed = true;
+        self.reset_cursor()
+    }
+}
+
+struct PreparedConnect {
+    config: ironrdp_client::config::Config,
+    now_endpoint: Arc<NowEndpoint>,
+    certificate_rejection: Arc<Mutex<Option<CertificateRejection>>>,
+    #[cfg(windows)]
+    rdpdr_factory: Option<WindowsRdpdrBackendFactory>,
+    #[cfg(windows)]
+    drive_selection: Option<ironrdp_rdpdr_native::LogicalDriveSelection>,
 }
 
 impl Daemon {
@@ -681,6 +786,7 @@ impl Daemon {
         let DaemonOptions {
             rdpdr_drives,
             smartcard,
+            pointer_software_rendering,
             ..
         } = options;
         // Overlay may pre-enable smartcard via `ironrdp_smartcard` without a dedicated CLI flag.
@@ -706,6 +812,7 @@ impl Daemon {
             next_rail_launch_id: AtomicU64::new(1),
             certificate_validation,
             smartcard_default,
+            pointer_software_rendering,
             #[cfg(windows)]
             rdpdr_backend_factory,
             clipboard: Arc::new(Mutex::new(crate::clipboard::ClipboardState::default())),
@@ -758,6 +865,25 @@ impl Daemon {
         guard
             .as_ref()
             .and_then(|session| session.live.lock().expect("session live state poisoned").frame.clone())
+    }
+
+    /// Returns the latest remote pointer generation and state.
+    ///
+    /// Returns `(0, PointerState::Default)` when no session is active.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the daemon or session state mutex is poisoned.
+    #[must_use]
+    pub fn current_cursor(&self) -> (u64, PointerState) {
+        let guard = self.state.lock().expect("daemon state poisoned");
+        guard
+            .as_ref()
+            .map(|session| {
+                let live = session.live.lock().expect("session live state poisoned");
+                (live.cursor_generation, live.cursor.clone())
+            })
+            .unwrap_or_default()
     }
 
     async fn handle(&self, request: Request) -> DaemonResponse {
@@ -853,65 +979,35 @@ impl Daemon {
         }
     }
 
-    fn connect(&self, mut properties: PropertySet, log_directive: Option<String>) -> Response {
-        let _connect_guard = self.connect_lock.lock().expect("connect state poisoned");
-        debug!(?log_directive, "Received connect request");
-        // Refuse to clobber a live session: the previous RDP engine runs on its own thread and is
-        // not torn down by simply replacing the session slot. Require an explicit `disconnect` first.
-        {
-            let guard = self.state.lock().expect("daemon state poisoned");
-            if let Some(session) = guard.as_ref() {
-                let state = session.live.lock().expect("session live state poisoned").state;
-                if matches!(
-                    state,
-                    ConnState::Connecting | ConnState::Connected | ConnState::Disconnecting
-                ) {
-                    debug!("Refusing connect: a session is already active");
-                    return Response::typed_error(
-                        crate::ipc::AgentErrorCategory::Conflict,
-                        format!(
-                            "a session is already active at {}; run `ironrdp-agent session list` or `ironrdp-agent session disconnect`",
-                            session.destination
-                        ),
-                    );
-                }
-            }
-        }
-
+    fn prepare_connect(&self, mut properties: PropertySet) -> Result<PreparedConnect, Response> {
         // Layer the operator-provided overlay on top (overlay wins), so any setting — credentials
         // in particular — can be preconfigured without the (possibly untrusted) caller supplying it.
         properties.merge(&self.overlay);
 
         // Each RDP session receives a distinct DVC endpoint.
         // The negotiator started below connects to it once the remote host opens the channel.
-        let now_endpoint = match NowEndpoint::new() {
-            Ok(endpoint) => Arc::new(endpoint),
-            Err(error) => {
-                return Response::typed_error(
-                    crate::ipc::AgentErrorCategory::Internal,
-                    format!("failed to allocate NOW endpoint: {error}"),
-                );
-            }
-        };
+        let now_endpoint = NowEndpoint::new().map(Arc::new).map_err(|error| {
+            Response::typed_error(
+                crate::ipc::AgentErrorCategory::Internal,
+                format!("failed to allocate NOW endpoint: {error}"),
+            )
+        })?;
         let certificate_validation = match properties.get::<&str>("ironrdp_certificate_validation") {
             None | Some("strict") => self.certificate_validation,
             Some(value) => {
-                return Response::typed_error(
+                return Err(Response::typed_error(
                     crate::ipc::AgentErrorCategory::InvalidRequest,
                     format!("invalid certificate validation policy '{value}'; configure it when starting the daemon"),
-                );
+                ));
             }
         };
 
-        let builder = match ConfigBuilder::from_property_set(&properties) {
-            Ok(builder) => builder,
-            Err(error) => {
-                return Response::typed_error(
-                    crate::ipc::AgentErrorCategory::InvalidRequest,
-                    format!("invalid configuration: {error:#}"),
-                );
-            }
-        };
+        let builder = ConfigBuilder::from_property_set(&properties).map_err(|error| {
+            Response::typed_error(
+                crate::ipc::AgentErrorCategory::InvalidRequest,
+                format!("invalid configuration: {error:#}"),
+            )
+        })?;
 
         // Derive the headless client identity. These fields are never representable as `.rdp`
         // properties and are never prompted; the daemon supplies them itself.
@@ -925,9 +1021,9 @@ impl Daemon {
             // The headless agent observes validated RAIL state but does not implement local
             // move/size, taskbar, cloak, z-order, or display-power behavior.
             .with_rail_client_status_flags(0)
-            // Headless: composite the remote cursor into the framebuffer so it appears in
-            // screenshots (there is no separate overlay to draw it).
-            .with_pointer_software_rendering(true);
+            // Composite the remote cursor into the framebuffer by default so headless screenshots
+            // include it, or emit separate pointer events when software rendering is disabled.
+            .with_pointer_software_rendering(self.pointer_software_rendering);
         // Under strict validation, a certificate that fails is still accepted when the user has
         // pinned its exact fingerprint for this endpoint in the known-certificates store.
         // Entra RDS AAD connections forbid caller certificate-validation callbacks (AVD pins
@@ -937,30 +1033,25 @@ impl Daemon {
         let builder = if certificate_validation == CertificateValidation::Strict
             && (!entra_auth_enabled || properties.get::<&str>(ACCEPT_CERTIFICATE_PROPERTY).is_some())
         {
-            let mut store = match KnownCertificates::default_path().and_then(|path| KnownCertificates::load(&path)) {
-                Ok(store) => store,
-                Err(error) => {
-                    return Response::typed_error(
+            let mut store = KnownCertificates::default_path()
+                .and_then(|path| KnownCertificates::load(&path))
+                .map_err(|error| {
+                    Response::typed_error(
                         crate::ipc::AgentErrorCategory::InvalidRequest,
                         format!("invalid known-certificates store: {error:#}"),
-                    );
-                }
-            };
+                    )
+                })?;
             // A caller may accept one pinned certificate for this connection only (like mstsc's
             // "Yes" without "Don't ask me again"). It is no broader than an entry in the store.
             if let Some(entry) = properties.get::<&str>(ACCEPT_CERTIFICATE_PROPERTY) {
-                match KnownCertificates::parse(entry) {
-                    Ok(accepted) => {
-                        for (endpoint, fingerprint) in accepted.entries() {
-                            let _ = store.trust(endpoint, fingerprint);
-                        }
-                    }
-                    Err(error) => {
-                        return Response::typed_error(
-                            crate::ipc::AgentErrorCategory::InvalidRequest,
-                            format!("invalid {ACCEPT_CERTIFICATE_PROPERTY} property: {error:#}"),
-                        );
-                    }
+                let accepted = KnownCertificates::parse(entry).map_err(|error| {
+                    Response::typed_error(
+                        crate::ipc::AgentErrorCategory::InvalidRequest,
+                        format!("invalid {ACCEPT_CERTIFICATE_PROPERTY} property: {error:#}"),
+                    )
+                })?;
+                for (endpoint, fingerprint) in accepted.entries() {
+                    let _ = store.trust(endpoint, fingerprint);
                 }
             }
             let rejection = Arc::clone(&certificate_rejection);
@@ -994,20 +1085,18 @@ impl Daemon {
         let redirect_ports =
             properties.redirect_com_ports().unwrap_or(false) && properties.enable_rdpdr() != Some(false);
         #[cfg(windows)]
-        let rdpdr_factory = match resolve_rdpdr_factory(
+        let rdpdr_factory = resolve_rdpdr_factory(
             self.rdpdr_backend_factory.as_ref(),
             smartcard,
             redirect_printers,
             redirect_ports,
-        ) {
-            Ok(factory) => factory,
-            Err(error) => {
-                return Response::typed_error(
-                    crate::ipc::AgentErrorCategory::Internal,
-                    format!("invalid rdpdr configuration: {error:#}"),
-                );
-            }
-        };
+        )
+        .map_err(|error| {
+            Response::typed_error(
+                crate::ipc::AgentErrorCategory::Internal,
+                format!("invalid rdpdr configuration: {error:#}"),
+            )
+        })?;
         if let Some(value) = properties.drives_to_redirect() {
             for entry in ironrdp_cfg::DriveRedirection::unrecognized_entries(value) {
                 warn!(entry, "Ignoring unsupported drivestoredirect entry");
@@ -1020,16 +1109,13 @@ impl Daemon {
             .filter(|_| properties.enable_rdpdr() != Some(false))
             .unwrap_or_default();
         #[cfg(windows)]
-        let (rdpdr_factory, drive_selection) =
-            match crate::drives::logical_drive_factory(rdpdr_factory, drive_redirection) {
-                Ok(factory) => factory,
-                Err(error) => {
-                    return Response::typed_error(
-                        crate::ipc::AgentErrorCategory::Internal,
-                        format!("invalid rdpdr configuration: {error:#}"),
-                    );
-                }
-            };
+        let (rdpdr_factory, drive_selection) = crate::drives::logical_drive_factory(rdpdr_factory, drive_redirection)
+            .map_err(|error| {
+            Response::typed_error(
+                crate::ipc::AgentErrorCategory::Internal,
+                format!("invalid rdpdr configuration: {error:#}"),
+            )
+        })?;
         #[cfg(not(windows))]
         if properties.drive_redirection().is_some_and(|drives| !drives.is_empty()) {
             warn!("Ignoring drive redirection request; it is only available on Windows");
@@ -1042,10 +1128,10 @@ impl Daemon {
         };
         #[cfg(not(windows))]
         let builder = if smartcard {
-            return Response::typed_error(
+            return Err(Response::typed_error(
                 crate::ipc::AgentErrorCategory::InvalidRequest,
                 "smartcard redirection is only available on Windows",
-            );
+            ));
         } else {
             if redirect_printers {
                 // Unlike `ironrdp_smartcard`, stock `.rdp` files commonly carry this property.
@@ -1060,7 +1146,7 @@ impl Daemon {
 
         let missing = builder.missing();
         if !missing.is_empty() {
-            return Response::typed_error(
+            return Err(Response::typed_error(
                 crate::ipc::AgentErrorCategory::InvalidRequest,
                 format!(
                     "missing required fields: {}",
@@ -1070,14 +1156,60 @@ impl Daemon {
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),
-            );
+            ));
         }
 
-        let config = match builder.build() {
-            Ok(config) => config,
-            Err(error) => {
-                return Response::typed_error(crate::ipc::AgentErrorCategory::InvalidRequest, format!("{error:#}"));
+        let config = builder.build().map_err(|error| {
+            Response::typed_error(crate::ipc::AgentErrorCategory::InvalidRequest, format!("{error:#}"))
+        })?;
+
+        Ok(PreparedConnect {
+            config,
+            now_endpoint,
+            certificate_rejection,
+            #[cfg(windows)]
+            rdpdr_factory,
+            #[cfg(windows)]
+            drive_selection,
+        })
+    }
+
+    fn connect(&self, properties: PropertySet, log_directive: Option<String>) -> Response {
+        let _connect_guard = self.connect_lock.lock().expect("connect state poisoned");
+        debug!(?log_directive, "Received connect request");
+        // Refuse to clobber a live session: the previous RDP engine runs on its own thread and is
+        // not torn down by simply replacing the session slot. Require an explicit `disconnect` first.
+        {
+            let guard = self.state.lock().expect("daemon state poisoned");
+            if let Some(session) = guard.as_ref() {
+                let state = session.live.lock().expect("session live state poisoned").state;
+                if matches!(
+                    state,
+                    ConnState::Connecting | ConnState::Connected | ConnState::Disconnecting
+                ) {
+                    debug!("Refusing connect: a session is already active");
+                    return Response::typed_error(
+                        crate::ipc::AgentErrorCategory::Conflict,
+                        format!(
+                            "a session is already active at {}; run `ironrdp-agent session list` or `ironrdp-agent session disconnect`",
+                            session.destination
+                        ),
+                    );
+                }
             }
+        }
+
+        let PreparedConnect {
+            config,
+            now_endpoint,
+            certificate_rejection,
+            #[cfg(windows)]
+            rdpdr_factory,
+            #[cfg(windows)]
+            drive_selection,
+        } = match self.prepare_connect(properties) {
+            Ok(prepared) => prepared,
+            Err(response) => return response,
         };
 
         // `ConfigBuilder::build` strips every secret property, so the live bag carries no secrets.
@@ -1154,6 +1286,9 @@ impl Daemon {
             error: None,
             frame: None,
             frame_number: 0,
+            cursor_generation: 0,
+            cursor: PointerState::Default,
+            cursor_closed: false,
             pending_pointer_position: None,
             rail_initial_execute: initial_rail_execute.clone(),
             rail: RailLedger::new(
@@ -1281,12 +1416,18 @@ impl Daemon {
                         info!(destination = %session.destination, "Cancelling RDP connection");
                         session.input_tx.request_close();
                         live.state = ConnState::Disconnecting;
+                        if live.close_cursor() {
+                            notify(&self.notification);
+                        }
                         Response::ok()
                     }
                     ConnState::Connected => {
                         info!(destination = %session.destination, "Disconnecting RDP session");
                         session.input_tx.request_graceful_close();
                         live.state = ConnState::Disconnecting;
+                        if live.close_cursor() {
+                            notify(&self.notification);
+                        }
                         Response::ok()
                     }
                     // Already shutting down or terminated: nothing to do (idempotent).
@@ -2407,6 +2548,7 @@ async fn consume_output(
                 // afresh, so the facts from before belong to a session this connection didn't return to.
                 if let Some(reported_since) = guard.since_reconnecting.take() {
                     guard.session_info = reported_since;
+                    let _ = guard.reset_cursor();
                 }
                 guard.state = ConnState::Connected;
                 guard.error = None;
@@ -2570,6 +2712,7 @@ async fn consume_output(
             RdpOutputEvent::DisplayResizeFallback(_) => {
                 guard.session_info = SessionInfo::default();
                 guard.since_reconnecting = None;
+                let _ = guard.reset_cursor();
                 let next_sequence = guard.rail.next_sequence;
                 guard.rail = RailLedger::new(
                     next_rail_generation.fetch_add(1, Ordering::Relaxed),
@@ -2600,8 +2743,33 @@ async fn consume_output(
                 guard.pending_pointer_position = Some(MousePosition { x, y });
                 false
             }
+            RdpOutputEvent::PointerDefault => {
+                if !guard.cursor_closed {
+                    let _ = guard.set_cursor(PointerState::Default);
+                }
+                false
+            }
+            RdpOutputEvent::PointerHidden => {
+                if !guard.cursor_closed {
+                    let _ = guard.set_cursor(PointerState::Hidden);
+                }
+                false
+            }
+            RdpOutputEvent::PointerBitmap(pointer) => {
+                if !guard.cursor_closed {
+                    let _ = guard.set_cursor(PointerState::Bitmap(PointerBitmap {
+                        width: pointer.width,
+                        height: pointer.height,
+                        hotspot_x: pointer.hotspot_x,
+                        hotspot_y: pointer.hotspot_y,
+                        rgba: pointer.bitmap_data.clone(),
+                    }));
+                }
+                false
+            }
             RdpOutputEvent::ConnectionFailure(error) => {
                 guard.state = ConnState::Failed;
+                let _ = guard.close_cursor();
                 let error = error.report();
                 let rejection = guard
                     .certificate_rejection
@@ -2618,6 +2786,7 @@ async fn consume_output(
             }
             RdpOutputEvent::Terminated(Ok(reason)) => {
                 guard.state = ConnState::Disconnected;
+                let _ = guard.close_cursor();
                 // `ironrdp-agent session logoff` recognizes a logoff by finding the Set Error Info
                 // description from `ironrdp-pdu` in this message, so it must keep embedding the
                 // reason's description (`terminated_status_embeds_the_host_disconnect_description`).
@@ -2628,6 +2797,7 @@ async fn consume_output(
             }
             RdpOutputEvent::Terminated(Err(error)) => {
                 guard.state = ConnState::Failed;
+                let _ = guard.close_cursor();
                 let error = error.report();
                 guard.error = Some(error.to_string());
                 let rail_changed = guard.rail.fail_pending_launches();
@@ -2639,10 +2809,11 @@ async fn consume_output(
                 // What was reported so far describes the server that redirected, not the target.
                 guard.session_info = SessionInfo::default();
                 guard.since_reconnecting = None;
+                let _ = guard.reset_cursor();
                 false
             }
-            // With software pointer rendering the cursor is composited into the `Image` frames
-            // above; the remaining pointer events (default/hidden) carry no live state we track.
+            // Remaining output events (such as RAIL window surfaces or desktop diffs) carry no live
+            // state tracked by the daemon.
             _ => false,
         };
         drop(guard);
@@ -2662,6 +2833,7 @@ async fn consume_output(
     ) {
         guard.state = ConnState::Disconnected;
     }
+    let _ = guard.close_cursor();
     let rail_changed = guard.rail.fail_pending_launches();
     drop(guard);
     if rail_changed {
@@ -2882,9 +3054,9 @@ mod tests {
 
     use super::{
         BoundedLog, ConnState, Daemon, DaemonOptions, Frame, Live, MAX_PENDING_RAIL_LAUNCHES, MAX_RAIL_RETAINED_EVENTS,
-        MAX_UNICODE_TEXT_CHARS, NowEndpoint, OperationManager, RailLedger, RdpdrDriveConfig, Request, ResizeError,
-        Scancode, Session, consume_output, enqueue_unicode_text, filetime_to_unix_secs, negotiate_until_session_ends,
-        notify, spawn_output_consumer, system_time_to_filetime,
+        MAX_UNICODE_TEXT_CHARS, NowEndpoint, OperationManager, PointerBitmap, PointerState, RailLedger,
+        RdpdrDriveConfig, Request, ResizeError, Scancode, Session, consume_output, enqueue_unicode_text,
+        filetime_to_unix_secs, negotiate_until_session_ends, notify, spawn_output_consumer, system_time_to_filetime,
     };
     use crate::ipc::{AgentErrorCategory, Payload, Response};
     use ironrdp_rpc::ipc::{RailEventKind, RailExecuteRequest, RailLaunchInfo};
@@ -3079,6 +3251,9 @@ mod tests {
             error: None,
             frame: None,
             frame_number: 0,
+            cursor_generation: 0,
+            cursor: PointerState::Default,
+            cursor_closed: false,
             pending_pointer_position: None,
             rail_initial_execute: None,
             rail: RailLedger::new(1, 1, None),
@@ -4947,5 +5122,347 @@ mod tests {
                 ..crate::ipc::SessionInfo::default()
             }
         );
+    }
+
+    // oracle: mutant a Daemon::connect path that hardcodes pointer_software_rendering instead of forwarding DaemonOptions
+    #[test]
+    fn daemon_connect_config_applies_pointer_software_rendering_option() {
+        let mut properties = PropertySet::new();
+        properties.insert("full address", "127.0.0.1:3389");
+        properties.insert("username", "alice");
+        properties.set_clear_text_password("secret");
+
+        let default_daemon =
+            Daemon::with_options(PropertySet::new(), DaemonOptions::default()).expect("valid default daemon options");
+        let default_prepared = default_daemon
+            .prepare_connect(properties.clone())
+            .expect("default connect config builds");
+        assert!(default_prepared.config.connector().pointer_software_rendering);
+
+        let hardware_cursor_daemon = Daemon::with_options(
+            PropertySet::new(),
+            DaemonOptions::default().with_pointer_software_rendering(false),
+        )
+        .expect("valid hardware-cursor daemon options");
+        let hardware_cursor_prepared = hardware_cursor_daemon
+            .prepare_connect(properties)
+            .expect("hardware-cursor connect config builds");
+        assert!(!hardware_cursor_prepared.config.connector().pointer_software_rendering);
+    }
+
+    // oracle: mutant a Daemon::current_cursor that fails to report the default state when no session exists
+    #[test]
+    fn current_cursor_without_session_is_default() {
+        let daemon = Daemon::with_overlay(PropertySet::new());
+        assert_eq!(daemon.current_cursor(), (0, PointerState::Default));
+    }
+
+    // oracle: mutant an output consumer that drops pointer updates, fails to advance generation on change, or churns generation on unchanged cursor state
+    #[tokio::test]
+    async fn pointer_events_update_current_cursor_deduplicate_and_notify() {
+        use ironrdp_client::rdp::RdpOutputEvent;
+        use ironrdp_graphics::pointer::DecodedPointer;
+
+        let (daemon, _input_rx, live, rail_notify) = active_rail_session(false);
+        let (notify_tx, mut notify_rx) = mpsc::channel(1);
+        let (output_tx, output_rx) = output_channel(4);
+
+        let consumer = tokio::spawn(consume_output(
+            output_rx,
+            Arc::clone(&live),
+            Some(notify_tx),
+            rail_notify,
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(AtomicU64::new(2)),
+        ));
+
+        let (g0, state0) = daemon.current_cursor();
+        assert_eq!(state0, PointerState::Default);
+
+        // Repeating Default while already Default must not advance cursor_generation.
+        output_tx
+            .send(RdpOutputEvent::PointerDefault)
+            .await
+            .expect("send redundant pointer default");
+        assert_eq!(notify_rx.recv().await, Some(()));
+        assert_eq!(daemon.current_cursor(), (g0, PointerState::Default));
+
+        let rgba = vec![
+            0xFF, 0x00, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0x80, 0x00, 0x00, 0xFF, 0x40, 0xFF, 0xFF, 0xFF, 0x00,
+        ];
+        let expected_bitmap = PointerState::Bitmap(PointerBitmap {
+            width: 2,
+            height: 2,
+            hotspot_x: 1,
+            hotspot_y: 0,
+            rgba: rgba.clone(),
+        });
+        output_tx
+            .send(RdpOutputEvent::PointerBitmap(Arc::new(DecodedPointer {
+                width: 2,
+                height: 2,
+                hotspot_x: 1,
+                hotspot_y: 0,
+                bitmap_data: rgba.clone(),
+            })))
+            .await
+            .expect("send pointer bitmap");
+        assert_eq!(notify_rx.recv().await, Some(()));
+        let (g1, state1) = daemon.current_cursor();
+        assert!(g0 < g1);
+        assert_eq!(state1, expected_bitmap);
+
+        // Repeating an identical bitmap must not advance cursor_generation.
+        output_tx
+            .send(RdpOutputEvent::PointerBitmap(Arc::new(DecodedPointer {
+                width: 2,
+                height: 2,
+                hotspot_x: 1,
+                hotspot_y: 0,
+                bitmap_data: rgba,
+            })))
+            .await
+            .expect("send identical pointer bitmap");
+        assert_eq!(notify_rx.recv().await, Some(()));
+        assert_eq!(daemon.current_cursor(), (g1, expected_bitmap));
+
+        output_tx
+            .send(RdpOutputEvent::PointerHidden)
+            .await
+            .expect("send pointer hidden");
+        assert_eq!(notify_rx.recv().await, Some(()));
+        let (g2, state2) = daemon.current_cursor();
+        assert!(g1 < g2);
+        assert_eq!(state2, PointerState::Hidden);
+
+        // Repeating Hidden while already Hidden must not advance cursor_generation.
+        output_tx
+            .send(RdpOutputEvent::PointerHidden)
+            .await
+            .expect("send redundant pointer hidden");
+        assert_eq!(notify_rx.recv().await, Some(()));
+        assert_eq!(daemon.current_cursor(), (g2, PointerState::Hidden));
+
+        output_tx
+            .send(RdpOutputEvent::PointerDefault)
+            .await
+            .expect("send pointer default");
+        assert_eq!(notify_rx.recv().await, Some(()));
+        let (g3, state3) = daemon.current_cursor();
+        assert!(g2 < g3);
+        assert_eq!(state3, PointerState::Default);
+
+        // Channel close when cursor is already Default must not bump generation.
+        drop(output_tx);
+        consumer.await.expect("consume output");
+        assert_eq!(daemon.current_cursor(), (g3, PointerState::Default));
+    }
+
+    // oracle: mutant a disconnect path that notifies on no-op default reset or lets in-flight pointer updates overwrite shutdown reset
+    #[tokio::test]
+    async fn disconnect_resets_cursor_idempotently_and_rejects_subsequent_pointer_updates() {
+        use ironrdp_client::rdp::RdpOutputEvent;
+        use ironrdp_graphics::pointer::DecodedPointer;
+
+        // Disconnecting while cursor is already Default must not bump generation or notify.
+        let (daemon_default, _input_rx, _live, _rail_notify) = active_rail_session(false);
+        let (notify_tx, mut notify_rx) = mpsc::channel(1);
+        let daemon_default = daemon_default.with_notification(notify_tx);
+        let (g0, _) = daemon_default.current_cursor();
+        assert!(daemon_default.disconnect().is_ok());
+        assert_eq!(daemon_default.current_cursor(), (g0, PointerState::Default));
+        assert!(matches!(notify_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+
+        // Disconnecting with a non-default cursor resets it, notifies, and ignores pending pointer updates.
+        let (daemon, _input_rx, live, rail_notify) = active_rail_session(false);
+        let (notify_tx, mut notify_rx) = mpsc::channel(1);
+        let daemon = daemon.with_notification(notify_tx.clone());
+        {
+            let mut guard = live.lock().expect("session live state poisoned");
+            assert!(guard.set_cursor(PointerState::Hidden));
+        }
+        let (before_disconnect, state_before) = daemon.current_cursor();
+        assert_eq!(state_before, PointerState::Hidden);
+
+        assert!(daemon.disconnect().is_ok());
+        let (after_disconnect, state_after) = daemon.current_cursor();
+        assert!(before_disconnect < after_disconnect);
+        assert_eq!(state_after, PointerState::Default);
+        assert_eq!(notify_rx.try_recv(), Ok(()));
+
+        // Queue an in-flight frame and pointer appearance while shutting down; consume_output must
+        // keep cursor_closed and reject the pointer appearance even if a frame arrives first.
+        let (output_tx, output_rx) = output_channel(4);
+        output_tx
+            .send(frame_event())
+            .await
+            .expect("queue in-flight frame during disconnect");
+        output_tx
+            .send(RdpOutputEvent::PointerBitmap(Arc::new(DecodedPointer {
+                width: 1,
+                height: 1,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                bitmap_data: vec![0xFF, 0x00, 0x00, 0xFF],
+            })))
+            .await
+            .expect("queue pointer bitmap during disconnect");
+        drop(output_tx);
+        consume_output(
+            output_rx,
+            Arc::clone(&live),
+            Some(notify_tx),
+            rail_notify,
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(AtomicU64::new(2)),
+        )
+        .await;
+        assert_eq!(daemon.current_cursor(), (after_disconnect, PointerState::Default));
+    }
+
+    // oracle: mutant a cursor reset path that misses a boundary event or lets a pre-boundary queued pointer appearance restore the old cursor
+    #[tokio::test]
+    async fn cursor_resets_across_connection_and_termination_boundaries_without_stale_appearances() {
+        use ironrdp_client::rdp::{DisplayResizeFallbackReason, RdpOutputEvent};
+        use ironrdp_graphics::pointer::DecodedPointer;
+
+        // DisplayResizeFallback alone and followed immediately by Connected.
+        assert_boundary_resets_without_stale_appearance(vec![RdpOutputEvent::DisplayResizeFallback(
+            DisplayResizeFallbackReason::CapabilitiesTimedOut,
+        )])
+        .await;
+        assert_boundary_resets_without_stale_appearance(vec![
+            RdpOutputEvent::DisplayResizeFallback(DisplayResizeFallbackReason::CapabilitiesTimedOut),
+            RdpOutputEvent::Connected,
+        ])
+        .await;
+
+        // ServerRedirected alone and followed immediately by Connected.
+        assert_boundary_resets_without_stale_appearance(vec![RdpOutputEvent::ServerRedirected {
+            target: "target.example:3389".to_owned(),
+        }])
+        .await;
+        assert_boundary_resets_without_stale_appearance(vec![
+            RdpOutputEvent::ServerRedirected {
+                target: "target.example:3389".to_owned(),
+            },
+            RdpOutputEvent::Connected,
+        ])
+        .await;
+
+        // Terminated (Ok and Err) and ConnectionFailure.
+        assert_boundary_resets_without_stale_appearance(vec![RdpOutputEvent::Terminated(Ok(
+            ironrdp_session::GracefulDisconnectReason::UserInitiated,
+        ))])
+        .await;
+        assert_boundary_resets_without_stale_appearance(vec![RdpOutputEvent::Terminated(Err(
+            ironrdp_session::custom_err!("test", std::io::Error::other("boom")),
+        ))])
+        .await;
+        assert_boundary_resets_without_stale_appearance(vec![RdpOutputEvent::ConnectionFailure(
+            ironrdp_connector::custom_err!("test", std::io::Error::other("boom")),
+        )])
+        .await;
+
+        // Rejected automatic reconnect (AutoReconnecting -> Connected) resets cursor and drops stale bitmap.
+        let (response, _decision) = tokio::sync::oneshot::channel();
+        assert_boundary_resets_without_stale_appearance(vec![
+            RdpOutputEvent::AutoReconnecting {
+                disconnect_reason: 0,
+                attempt: 1,
+                maximum_attempts: 3,
+                response,
+            },
+            RdpOutputEvent::Connected,
+        ])
+        .await;
+
+        // Channel close without explicit Terminated event still resets a non-default cursor.
+        let (daemon, _input_rx, live, rail_notify) = active_rail_session(false);
+        let before_gen = {
+            let mut guard = live.lock().expect("session live state poisoned");
+            assert!(guard.set_cursor(PointerState::Hidden));
+            guard.cursor_generation
+        };
+        let (output_tx, output_rx) = output_channel(1);
+        drop(output_tx);
+        consume_output(
+            output_rx,
+            Arc::clone(&live),
+            None,
+            rail_notify,
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(AtomicU64::new(2)),
+        )
+        .await;
+        let (after_gen, state) = daemon.current_cursor();
+        assert!(before_gen < after_gen);
+        assert_eq!(state, PointerState::Default);
+
+        return;
+
+        /// Installs a non-default cursor, queues a stale pointer bitmap before `boundary_events`
+        /// without waiting for consumption, and asserts the reset happens while the channel is
+        /// still open (not masked by channel-close cleanup) and holds after close.
+        async fn assert_boundary_resets_without_stale_appearance(boundary_events: Vec<RdpOutputEvent>) {
+            let (daemon, _input_rx, live, rail_notify) = active_rail_session(false);
+            let before_gen = {
+                let mut guard = live.lock().expect("session live state poisoned");
+                assert!(guard.set_cursor(PointerState::Hidden));
+                guard.cursor_generation
+            };
+
+            let (output_tx, output_rx) = output_channel(boundary_events.len().max(1) + 2);
+            output_tx
+                .send(RdpOutputEvent::PointerBitmap(Arc::new(DecodedPointer {
+                    width: 1,
+                    height: 1,
+                    hotspot_x: 0,
+                    hotspot_y: 0,
+                    bitmap_data: vec![0xAA, 0x00, 0x00, 0xFF],
+                })))
+                .await
+                .expect("queue stale pointer bitmap before boundary");
+            for event in boundary_events {
+                output_tx.send(event).await.expect("queue boundary event");
+            }
+
+            let (notify_tx, mut notify_rx) = mpsc::channel(1);
+            let consumer = tokio::spawn(consume_output(
+                output_rx,
+                Arc::clone(&live),
+                Some(notify_tx),
+                rail_notify,
+                Arc::new(tokio::sync::Notify::new()),
+                Arc::new(AtomicU64::new(2)),
+            ));
+
+            // Send a sentinel `MustDeliver` event (`LoginComplete`) that does not touch the cursor
+            // and wait until it is observed, proving all prior boundary events (and any stale
+            // pointer slot) have been processed while `output_tx` is still open.
+            output_tx
+                .send(RdpOutputEvent::LoginComplete)
+                .await
+                .expect("queue synchronization sentinel");
+            loop {
+                let _ = notify_rx.recv().await;
+                if live
+                    .lock()
+                    .expect("session live state poisoned")
+                    .session_info
+                    .logon_complete
+                {
+                    break;
+                }
+            }
+
+            let (after_boundary_gen, state_while_open) = daemon.current_cursor();
+            assert!(before_gen < after_boundary_gen);
+            assert_eq!(state_while_open, PointerState::Default);
+
+            drop(output_tx);
+            consumer.await.expect("consume output");
+            assert_eq!(daemon.current_cursor(), (after_boundary_gen, PointerState::Default));
+        }
     }
 }
