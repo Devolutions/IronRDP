@@ -42,10 +42,7 @@ const CO_E_APPSINGLEUSE: i32 = -2_147_221_002;
 /// `wsandbox\<md5(TokenUser)>`.
 pub(crate) fn grpc_pipe_paths() -> anyhow::Result<[String; 2]> {
     let (user_sid, owner_sid) = current_user_and_owner_sid_strings()?;
-    Ok([
-        grpc_pipe_path_for_user_and_owner(&user_sid, &owner_sid),
-        grpc_pipe_path_for_sid(&user_sid),
-    ])
+    Ok(grpc_pipe_paths_for_sids(&user_sid, &owner_sid))
 }
 
 /// Hash a Windows SID string to a .NET `Guid(MD5(UTF-8(SID)))` mixed-endian string.
@@ -56,22 +53,18 @@ fn hash_sid_to_dotnet_guid(sid: &str) -> String {
     guid_string_from_dotnet_bytes(&bytes)
 }
 
-/// Map a Windows `TokenUser` SID string to the legacy SandboxCore named-pipe path.
-///
-/// Legacy layout: `\\.\pipe\wsandbox\{Guid(MD5(UTF-8(TokenUser)))}`.
-fn grpc_pipe_path_for_sid(sid: &str) -> String {
-    let guid = hash_sid_to_dotnet_guid(sid);
-    format!(r"\\.\pipe\wsandbox\{guid}")
-}
-
-/// Map Windows `TokenUser` and `TokenOwner` SID strings to the current SandboxCore named-pipe path.
+/// Build candidate SandboxCore named-pipe paths in preference order (two-GUID first, then legacy single-GUID).
 ///
 /// Current layout (`SandboxCommon.Grpc.GrpcServer.PipeName`):
 /// `\\.\pipe\wsandbox\{Guid(MD5(UTF-8(TokenUser)))}-{Guid(MD5(UTF-8(TokenOwner)))}`.
-fn grpc_pipe_path_for_user_and_owner(user_sid: &str, owner_sid: &str) -> String {
+/// Legacy layout:
+/// `\\.\pipe\wsandbox\{Guid(MD5(UTF-8(TokenUser)))}`.
+fn grpc_pipe_paths_for_sids(user_sid: &str, owner_sid: &str) -> [String; 2] {
     let user_guid = hash_sid_to_dotnet_guid(user_sid);
     let owner_guid = hash_sid_to_dotnet_guid(owner_sid);
-    format!(r"\\.\pipe\wsandbox\{user_guid}-{owner_guid}")
+    let legacy = format!(r"\\.\pipe\wsandbox\{user_guid}");
+    let current = format!("{legacy}-{owner_guid}");
+    [current, legacy]
 }
 
 /// `EnumerateSandboxVMs` → sandbox id list.
@@ -232,25 +225,21 @@ async fn unary(method: &str, request_proto: &[u8], timeout: Duration) -> anyhow:
     decode_grpc_message(data.freeze())
 }
 
-async fn open_pipe(paths: &[String]) -> anyhow::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
-    let mut last_not_found = None;
+async fn open_pipe(paths: &[String; 2]) -> anyhow::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
     for path in paths {
         let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
         loop {
             match ClientOptions::new().open(path) {
                 Ok(stream) => return Ok(stream),
                 Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
-                    if tokio::time::Instant::now() >= deadline {
+                    if deadline <= tokio::time::Instant::now() {
                         return Err(err).context(format!(
                             "open WindowsSandboxServer pipe {path} (still busy after timeout)"
                         ));
                     }
                     tokio::time::sleep(PIPE_BUSY_RETRY).await;
                 }
-                Err(err) if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND) => {
-                    last_not_found = Some(err);
-                    break;
-                }
+                Err(err) if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND) => break,
                 Err(err) => {
                     return Err(err).context(format!(
                         "open WindowsSandboxServer pipe {path} (is Windows Sandbox / WindowsSandboxServer running?)"
@@ -260,13 +249,10 @@ async fn open_pipe(paths: &[String]) -> anyhow::Result<tokio::net::windows::name
         }
     }
 
-    let tried = paths.join(", ");
-    match last_not_found {
-        Some(err) => Err(err).context(format!(
-            "open WindowsSandboxServer pipe (tried {tried}; is Windows Sandbox / WindowsSandboxServer running?)"
-        )),
-        None => bail!("no WindowsSandboxServer pipe candidates configured"),
-    }
+    let [primary, fallback] = paths;
+    Err(std::io::Error::from_raw_os_error(ERROR_FILE_NOT_FOUND)).context(format!(
+        "open WindowsSandboxServer pipe (tried {primary}, {fallback}; is Windows Sandbox / WindowsSandboxServer running?)"
+    ))
 }
 
 fn decode_grpc_message(data: Bytes) -> anyhow::Result<Vec<u8>> {
@@ -430,12 +416,12 @@ fn current_user_and_owner_sid_strings() -> anyhow::Result<(String, String)> {
     }
 
     let result = (|| {
-        let user_sid = token_sid_string(token, TokenUser, "TokenUser", |buf| {
-            // SAFETY: buffer was filled by GetTokenInformation with a TOKEN_USER.
+        let user_sid = token_sid_string(token, TokenUser, "TokenUser", size_of::<TOKEN_USER>(), |buf| {
+            // SAFETY: `token_sid_string` verified `size_of::<TOKEN_USER>() <= buf.len()` after `GetTokenInformation`.
             unsafe { buf.as_ptr().cast::<TOKEN_USER>().read_unaligned().User.Sid }
         })?;
-        let owner_sid = token_sid_string(token, TokenOwner, "TokenOwner", |buf| {
-            // SAFETY: buffer was filled by GetTokenInformation with a TOKEN_OWNER.
+        let owner_sid = token_sid_string(token, TokenOwner, "TokenOwner", size_of::<TOKEN_OWNER>(), |buf| {
+            // SAFETY: `token_sid_string` verified `size_of::<TOKEN_OWNER>() <= buf.len()` after `GetTokenInformation`.
             unsafe { buf.as_ptr().cast::<TOKEN_OWNER>().read_unaligned().Owner }
         })?;
         Ok((user_sid, owner_sid))
@@ -452,7 +438,8 @@ fn token_sid_string(
     token: HANDLE,
     class: TOKEN_INFORMATION_CLASS,
     label: &str,
-    extract_sid: impl FnOnce(&[u8]) -> PSID,
+    min_len: usize,
+    extract_sid: fn(&[u8]) -> PSID,
 ) -> anyhow::Result<String> {
     let mut len = 0u32;
     // SAFETY: probe call with null buffer; only `len` is written.
@@ -469,7 +456,12 @@ fn token_sid_string(
     unsafe { GetTokenInformation(token, class, Some(buf.as_mut_ptr().cast()), len, &mut len) }
         .with_context(|| format!("GetTokenInformation({label})"))?;
 
-    let sid_ptr = extract_sid(&buf);
+    let written_len = usize::try_from(len).with_context(|| format!("{label} returned length"))?;
+    if !(min_len <= written_len && written_len <= buf.len()) {
+        bail!("GetTokenInformation({label}) returned truncated buffer");
+    }
+
+    let sid_ptr = extract_sid(&buf[..written_len]);
     let mut sid_raw = PWSTR::null();
     // SAFETY: `sid_ptr` points into `buf`, which lives across `ConvertSidToStringSidW`.
     unsafe { ConvertSidToStringSidW(sid_ptr, &mut sid_raw) }.context("ConvertSidToStringSidW")?;
@@ -584,38 +576,118 @@ mod tests {
         );
     }
 
+    // oracle: reference live Windows 11 capture of legacy `\\.\pipe\wsandbox\{guid}` where EnumerateSandboxVMs succeeded
+    // Catches dropping the legacy single-GUID fallback candidate or breaking the MD5(UTF-8(TokenUser)) .NET Guid layout.
     #[test]
-    fn grpc_pipe_path_matches_live_windows_sandbox_server() {
-        // Captured on a Windows 11 host where `\\.\pipe\wsandbox\{guid}` existed and
-        // EnumerateSandboxVMs / GetRdpClientConfig succeeded. SID form is
-        // ConvertSidToStringSidW / .NET WindowsIdentity.User.Value; hash is MD5(UTF-8).
+    fn grpc_pipe_paths_include_legacy_single_guid_candidate() {
         const SID: &str = "S-1-12-1-3573885804-1222524852-3860206477-1718224648";
-        assert_eq!(
-            grpc_pipe_path_for_sid(SID),
-            r"\\.\pipe\wsandbox\4b6a999d-8a64-9e3b-dc96-aefb3c47388b"
-        );
+        let [_current, legacy] = grpc_pipe_paths_for_sids(SID, SID);
+        assert_eq!(legacy, r"\\.\pipe\wsandbox\4b6a999d-8a64-9e3b-dc96-aefb3c47388b");
     }
 
+    // oracle: reference live host capture (`\\.\pipe\` listing) and `SandboxCommon.Grpc.GrpcServer.PipeName` on Windows 11 26H2 (Build 26300.9974), MicrosoftWindows.WindowsSandbox 0.8.114.0 (elevated, TokenOwner = S-1-5-32-544)
+    // Independent .NET `new Guid(MD5.HashData(Encoding.UTF8.GetBytes(sid)))` breakdown:
+    // TokenUser MD5 is `f05077dfa5cbd6ffbd92f9c4126daf4b` -> `df7750f0-cba5-ffd6-bd92-f9c4126daf4b`.
+    // TokenOwner MD5 is `45c4a1c3e0afd788bd814130ffc120e8` -> `c3a1c445-afe0-88d7-bd81-4130ffc120e8`.
+    // Catches hashing TokenUser twice, swapping user/owner order, or ranking legacy ahead of two-GUID.
     #[test]
-    fn grpc_pipe_path_with_owner_matches_live_windows_sandbox_server() {
-        // Captured on Windows 11 26H2 (Build 26300.9974) with MicrosoftWindows.WindowsSandbox 0.8.114.0
-        // running elevated (TokenOwner = BUILTIN\Administrators, S-1-5-32-544).
+    fn grpc_pipe_paths_with_distinct_owner_match_elevated_windows_sandbox_server() {
         const USER_SID: &str = "S-1-5-21-1836277193-1273758988-2127231066-1001";
         const OWNER_SID: &str = "S-1-5-32-544";
         assert_eq!(
-            grpc_pipe_path_for_user_and_owner(USER_SID, OWNER_SID),
-            r"\\.\pipe\wsandbox\df7750f0-cba5-ffd6-bd92-f9c4126daf4b-c3a1c445-afe0-88d7-bd81-4130ffc120e8"
+            grpc_pipe_paths_for_sids(USER_SID, OWNER_SID),
+            [
+                r"\\.\pipe\wsandbox\df7750f0-cba5-ffd6-bd92-f9c4126daf4b-c3a1c445-afe0-88d7-bd81-4130ffc120e8"
+                    .to_owned(),
+                r"\\.\pipe\wsandbox\df7750f0-cba5-ffd6-bd92-f9c4126daf4b".to_owned(),
+            ]
         );
     }
 
+    // oracle: reference live host capture (`[IO.Directory]::GetFiles('\\.\pipe\')`) on Windows 11 26H2 (Build 26300.9974), MicrosoftWindows.WindowsSandbox 0.8.114.0 (non-elevated, TokenUser == TokenOwner)
+    // `SandboxCommon.Grpc.GrpcServer.PipeName` always formats `{user_guid}-{owner_guid}`, repeating
+    // `df7750f0-cba5-ffd6-bd92-f9c4126daf4b` (MD5 `f05077dfa5cbd6ffbd92f9c4126daf4b`) for non-elevated tokens.
+    // Catches collapsing equal SIDs into a single GUID or dropping the `-` separator on non-elevated hosts.
     #[test]
-    fn grpc_pipe_path_with_same_user_and_owner() {
-        // Non-elevated tokens typically have TokenUser == TokenOwner.
+    fn grpc_pipe_paths_with_same_user_and_owner_repeat_guid_first() {
         const SID: &str = "S-1-5-21-1836277193-1273758988-2127231066-1001";
         assert_eq!(
-            grpc_pipe_path_for_user_and_owner(SID, SID),
-            r"\\.\pipe\wsandbox\df7750f0-cba5-ffd6-bd92-f9c4126daf4b-df7750f0-cba5-ffd6-bd92-f9c4126daf4b"
+            grpc_pipe_paths_for_sids(SID, SID),
+            [
+                r"\\.\pipe\wsandbox\df7750f0-cba5-ffd6-bd92-f9c4126daf4b-df7750f0-cba5-ffd6-bd92-f9c4126daf4b"
+                    .to_owned(),
+                r"\\.\pipe\wsandbox\df7750f0-cba5-ffd6-bd92-f9c4126daf4b".to_owned(),
+            ]
         );
+    }
+
+    fn unique_test_pipe_pair(tag: &str) -> [String; 2] {
+        use core::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        [
+            format!(r"\\.\pipe\ironrdp-agent-test-{tag}-{pid}-{n}-primary"),
+            format!(r"\\.\pipe\ironrdp-agent-test-{tag}-{pid}-{n}-legacy"),
+        ]
+    }
+
+    // oracle: mutant open_pipe flipping candidate order connects to the legacy pipe when both exist
+    #[tokio::test]
+    async fn open_pipe_prefers_primary_candidate_over_legacy() {
+        use tokio::net::windows::named_pipe::ServerOptions;
+
+        let paths = unique_test_pipe_pair("prefer-primary");
+        let primary_server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&paths[0])
+            .expect("create primary test pipe");
+        let _legacy_server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&paths[1])
+            .expect("create legacy test pipe");
+
+        let client = open_pipe(&paths).await.expect("open primary pipe");
+        tokio::time::timeout(Duration::from_secs(2), primary_server.connect())
+            .await
+            .expect("primary server should observe connection")
+            .expect("accept primary pipe connection");
+        drop(client);
+    }
+
+    // oracle: mutant open_pipe failing on ERROR_FILE_NOT_FOUND instead of trying the fallback breaks legacy hosts
+    #[tokio::test]
+    async fn open_pipe_falls_back_to_legacy_when_primary_missing() {
+        use tokio::net::windows::named_pipe::ServerOptions;
+
+        let paths = unique_test_pipe_pair("fallback-legacy");
+        let legacy_server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&paths[1])
+            .expect("create legacy test pipe");
+
+        let client = open_pipe(&paths).await.expect("fall back to legacy pipe");
+        tokio::time::timeout(Duration::from_secs(2), legacy_server.connect())
+            .await
+            .expect("legacy server should observe fallback connection")
+            .expect("accept legacy pipe connection");
+        drop(client);
+    }
+
+    // oracle: mutant open_pipe omitting either attempted candidate hides which pipe layout failed
+    #[tokio::test]
+    async fn open_pipe_lists_all_tried_candidates_when_both_missing() {
+        let paths = unique_test_pipe_pair("both-missing");
+        let err = open_pipe(&paths).await.expect_err("missing pipes must fail");
+        let msg = format!("{err:#}");
+        assert!(msg.contains(&paths[0]), "error should list primary pipe: {msg}");
+        assert!(msg.contains(&paths[1]), "error should list legacy pipe: {msg}");
+        let io_err = err
+            .root_cause()
+            .downcast_ref::<std::io::Error>()
+            .expect("root cause should be io::Error");
+        assert_eq!(io_err.raw_os_error(), Some(ERROR_FILE_NOT_FOUND));
     }
 
     #[test]
