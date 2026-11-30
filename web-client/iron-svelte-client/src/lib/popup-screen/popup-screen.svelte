@@ -42,15 +42,7 @@
 
             const configBuilder = userInteraction
                 .configBuilder()
-                .withExtension(
-                    credentialsCallback(() => ({
-                        username,
-                        password,
-                        domain,
-                        kdcProxyUrl:
-                            typeof kdc_proxy_url === 'string' && kdc_proxy_url !== '' ? kdc_proxy_url : undefined,
-                    })),
-                )
+                .withExtension(credentialsCallback(() => ({ username, password, domain, kdcProxyUrl: kdc_proxy_url })))
                 .withDestination(hostname)
                 .withProxyAddress(gatewayAddress)
                 .withAuthToken(authtoken)

@@ -8,6 +8,7 @@ import wasm_init, {
     Extension,
     RdpFile,
 } from '../../../crates/ironrdp-web/pkg/ironrdp_web';
+import type { CredentialsRequirement } from '@devolutions/iron-remote-desktop';
 
 export async function init(log_level: string) {
     await wasm_init();
@@ -58,8 +59,8 @@ export function entraAssertion(sign: (serverNonce: string) => string | Promise<s
 export { entraReqCnf, generateEntraPopKey, signEntraAssertion } from './entra';
 export type { EntraAssertionParams } from './entra';
 
-/** What the server needs; an RDP session always asks for both. */
-export type CredentialsRequirement = 'username-and-password';
+// An RDP session always asks for `'username-and-password'`.
+export type { CredentialsRequirement };
 
 /** Credentials for the RDP server account. */
 export interface Credentials {

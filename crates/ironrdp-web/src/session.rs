@@ -81,7 +81,8 @@ struct SessionBuilderInner {
     pcb: Option<String>,
     vmconnect: Option<String>,
     entra_assertion_callback: Option<js_sys::Function>,
-    credentials_callback: Option<js_sys::Function>,
+    /// An error when the extension was given something other than a function, so `connect()` reports the misuse.
+    credentials_callback: Result<Option<js_sys::Function>, &'static str>,
     client_name: String,
     desktop_size: DesktopSize,
 
@@ -141,7 +142,7 @@ impl Default for SessionBuilderInner {
             pcb: None,
             vmconnect: None,
             entra_assertion_callback: None,
-            credentials_callback: None,
+            credentials_callback: Ok(None),
             client_name: "ironrdp-web".to_owned(),
             desktop_size: DesktopSize {
                 width: DEFAULT_WIDTH,
@@ -341,11 +342,15 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             };
             |credentials_callback: JsValue| {
                 // A function returning the credentials (see Logon::resolve).
-                match credentials_callback.dyn_into::<js_sys::Function>() {
-                    Ok(callback) => self.0.borrow_mut().credentials_callback = Some(callback),
-                    // The value may hold the credentials themselves, so only its type is logged.
-                    Err(value) => error!(value = %describe_js_value(&value), "Invalid credentials_callback extension"),
-                }
+                let callback = match credentials_callback.dyn_into::<js_sys::Function>() {
+                    Ok(callback) => Ok(Some(callback)),
+                    Err(value) => {
+                        // The value may hold the credentials themselves, so only its type is logged.
+                        error!(value = %describe_js_value(&value), "Invalid credentials_callback extension");
+                        Err("credentials_callback extension must be a function")
+                    }
+                };
+                self.0.borrow_mut().credentials_callback = callback;
             };
             |display_control: bool| { self.0.borrow_mut().use_display_control = display_control };
             |audio_playback: JsValue| {
@@ -570,7 +575,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
 
             websocket_protocols = inner.websocket_protocols.clone().map_err(anyhow::Error::msg)?;
             entra_assertion_callback = inner.entra_assertion_callback.clone();
-            credentials_callback = inner.credentials_callback.clone();
+            credentials_callback = inner.credentials_callback.clone().map_err(anyhow::Error::msg)?;
             destination = inner.destination.clone().context("destination missing")?;
             proxy_address = inner.proxy_address.clone().context("proxy_address missing")?;
             auth_token = inner.auth_token.clone().context("auth_token missing")?;
@@ -3398,6 +3403,39 @@ mod tests {
             assert_eq!(config.enable_tls, expected_tls, "{case}");
             assert_eq!(config.enable_credssp, expected_credssp, "{case}");
         }
+    }
+
+    #[test]
+    fn logon_reaches_the_connector_config() {
+        // oracle: input the test chose; mutant dropping the logon credentials, domain, or AUTOLOGON before the connector sees them.
+        let config = build_config(
+            Logon {
+                credentials: connector::Credentials::UsernamePassword {
+                    username: "alice".to_owned(),
+                    password: "secret".to_owned(),
+                },
+                domain: Some("CONTOSO".to_owned()),
+                autologon: true,
+                kdc_proxy_url: None,
+            },
+            "ironrdp-web-test".to_owned(),
+            DesktopSize {
+                width: DEFAULT_WIDTH,
+                height: DEFAULT_HEIGHT,
+            },
+            false,
+            SecurityConfig {
+                enable_credssp: false,
+                enable_standard_rdp_security: false,
+            },
+        );
+
+        let connector::Credentials::UsernamePassword { username, password } = &config.credentials else {
+            panic!("password credentials");
+        };
+        assert_eq!((username.as_str(), password.as_str()), ("alice", "secret"));
+        assert_eq!(config.domain.as_deref(), Some("CONTOSO"));
+        assert!(config.autologon);
     }
 
     #[test]

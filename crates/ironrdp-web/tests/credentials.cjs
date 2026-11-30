@@ -17,7 +17,7 @@ global.WebSocket = class WebSocket {
     close() {}
 };
 
-const { Extension, SessionBuilder } = require('../../../target/ironrdp-web-tests/ironrdp_web.js');
+const { Extension, IronErrorKind, SessionBuilder } = require('../../../target/ironrdp-web-tests/ironrdp_web.js');
 
 beforeEach(() => {
     events.length = 0;
@@ -37,9 +37,6 @@ function builder(t, extensions) {
     }
     return b;
 }
-
-// IronErrorKind.LogonFailure in web-client/iron-remote-desktop/src/interfaces/Error.ts.
-const LOGON_FAILURE = 2;
 
 async function rejection(b) {
     try {
@@ -68,11 +65,11 @@ test('CredSSP without a credentials callback rejects before opening the WebSocke
     assert.deepEqual(events, []);
 });
 
-test('a credentials_callback extension that is not a function is ignored', async (t) => {
-    // oracle: mutant taking the object as credentials, which turns a misuse into a logon with whatever it holds.
+test('a credentials_callback extension that is not a function is reported as such', async (t) => {
+    // oracle: mutant taking the object as credentials, or reporting the misuse as a missing extension.
     const b = builder(t, [['credentials_callback', { username: 'alice', password: 'secret' }]]);
 
-    assert.match((await rejection(b)).message, /CredSSP requires the credentials_callback extension/);
+    assert.match((await rejection(b)).message, /credentials_callback extension must be a function/);
     assert.deepEqual(events, []);
 });
 
@@ -115,7 +112,7 @@ for (const [name, callback] of [
 
         const { message, kind } = await rejection(b);
         assert.match(message, /dismissed/);
-        assert.equal(kind, LOGON_FAILURE);
+        assert.equal(kind, IronErrorKind.LogonFailure);
         assert.deepEqual(events, []);
     });
 }

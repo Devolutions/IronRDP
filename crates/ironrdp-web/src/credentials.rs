@@ -17,6 +17,10 @@ pub(crate) struct Logon {
     pub(crate) credentials: Credentials,
     pub(crate) domain: Option<String>,
     /// Whether the server logs on with the Client Info credentials instead of showing its logon screen.
+    ///
+    /// Without CredSSP, the server uses the Client Info credentials only when INFO_AUTOLOGON is set ([2.2.1.11.1.1] "Info Packet (TS_INFO_PACKET)").
+    ///
+    /// [2.2.1.11.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/732394f5-e2b5-4ac5-8a0a-35345386b0d1
     pub(crate) autologon: bool,
     /// The KDC proxy URL the application issued for the entered domain, when it uses one.
     pub(crate) kdc_proxy_url: Option<String>,
@@ -48,21 +52,11 @@ impl Logon {
 
         debug!("Requesting credentials from the application");
 
-        let CallbackCredentials {
-            credentials,
-            domain,
-            kdc_proxy_url,
-        } = request_credentials(callback).await?;
+        let logon = request_credentials(callback).await?;
 
         Ok(Self {
-            credentials,
-            domain,
-            kdc_proxy_url,
-            // Without CredSSP, the server uses the Client Info credentials only when AUTOLOGON is set, and shows its logon screen otherwise.
-            // [2.2.1.11.1.1] Info Packet (TS_INFO_PACKET)
-            //
-            // [2.2.1.11.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/732394f5-e2b5-4ac5-8a0a-35345386b0d1
             autologon: !credssp,
+            ..logon
         })
     }
 }
@@ -81,13 +75,6 @@ impl Default for Logon {
     }
 }
 
-/// What the application returned from the credentials callback.
-struct CallbackCredentials {
-    credentials: Credentials,
-    domain: Option<String>,
-    kdc_proxy_url: Option<String>,
-}
-
 /// Describes a value the application passed or threw without its contents, which may hold the credentials.
 ///
 /// Returns the message of an `Error`, and the type of anything else.
@@ -98,8 +85,8 @@ pub(crate) fn describe_js_value(value: &JsValue) -> String {
     }
 }
 
-/// Asks the application for credentials through `callback`.
-async fn request_credentials(callback: &js_sys::Function) -> Result<CallbackCredentials, IronError> {
+/// Asks the application for credentials through `callback`, returning them without AUTOLOGON.
+async fn request_credentials(callback: &js_sys::Function) -> Result<Logon, IronError> {
     let credentials = async {
         let returned = callback
             .call1(&JsValue::NULL, &JsValue::from_str("username-and-password"))
@@ -118,7 +105,7 @@ async fn request_credentials(callback: &js_sys::Function) -> Result<CallbackCred
         .map_err(|error| IronError::from(error).with_kind(IronErrorKind::LogonFailure))
 }
 
-fn parse_credentials(value: &JsValue) -> anyhow::Result<CallbackCredentials> {
+fn parse_credentials(value: &JsValue) -> anyhow::Result<Logon> {
     if !value.is_object() {
         anyhow::bail!("credentials callback must return an object");
     }
@@ -126,10 +113,12 @@ fn parse_credentials(value: &JsValue) -> anyhow::Result<CallbackCredentials> {
     let username = string_field(value, "username")?.context("credentials callback returned no username")?;
     let password = string_field(value, "password")?.context("credentials callback returned no password")?;
 
-    Ok(CallbackCredentials {
+    // An empty field from a form left blank counts as left out.
+    Ok(Logon {
         credentials: Credentials::UsernamePassword { username, password },
-        domain: string_field(value, "domain")?,
-        kdc_proxy_url: string_field(value, "kdcProxyUrl")?,
+        domain: string_field(value, "domain")?.filter(|domain| !domain.is_empty()),
+        autologon: false,
+        kdc_proxy_url: string_field(value, "kdcProxyUrl")?.filter(|url| !url.is_empty()),
     })
 }
 
@@ -251,6 +240,35 @@ mod tests {
 
         assert_eq!(returned.domain, None);
         assert_eq!(returned.kdc_proxy_url, None);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn empty_domain_and_kdc_proxy_url_count_as_left_out() {
+        // oracle: mutant passing on empty strings, which a form left blank returns for fields the user has none of.
+        let returned = parse_credentials(&object(&[
+            ("username", JsValue::from_str("alice")),
+            ("password", JsValue::from_str("secret")),
+            ("domain", JsValue::from_str("")),
+            ("kdcProxyUrl", JsValue::from_str("")),
+        ]))
+        .expect("credentials with empty optional fields");
+
+        assert_eq!(returned.domain, None);
+        assert_eq!(returned.kdc_proxy_url, None);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn non_string_kdc_proxy_url_is_rejected() {
+        // oracle: mutant dropping a mistyped KDC proxy URL, which sends Kerberos without the proxy and without telling the application.
+        let mistyped = object(&[
+            ("username", JsValue::from_str("alice")),
+            ("password", JsValue::from_str("secret")),
+            ("kdcProxyUrl", JsValue::from_f64(1234.0)),
+        ]);
+
+        assert!(parse_credentials(&mistyped).is_err());
     }
 
     #[cfg(target_arch = "wasm32")]
