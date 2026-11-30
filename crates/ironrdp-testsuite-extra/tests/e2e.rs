@@ -3384,6 +3384,83 @@ async fn client_server_with_display<D, DF, F, Fut, C>(
         .await;
 }
 
+/// A TLS server with display control and a UDP sideband, for the multitransport tests.
+///
+/// Returns the server, the UDP address it binds its sideband socket to, and the sender for its display updates.
+/// The server binds that socket to the configured port, so the client has to know the port before the server reports
+/// it.
+fn multitransport_server(gfx: Option<TestGfxFactory>) -> (RdpServer, SocketAddr, UnboundedSender<DisplayUpdate>) {
+    let udp_port = std::net::UdpSocket::bind("127.0.0.1:0")
+        .and_then(|socket| socket.local_addr())
+        .expect("pick a free UDP port")
+        .port();
+    let udp_addr: SocketAddr = ([127, 0, 0, 1], udp_port).into();
+
+    let cert_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/certs/server-cert.pem");
+    let key_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/certs/server-key.pem");
+    let identity = TlsIdentityCtx::init_from_paths(&cert_path, &key_path).expect("failed to init TLS identity");
+    let acceptor = identity.make_acceptor().expect("failed to build TLS acceptor");
+
+    let (display_tx, display_rx) = mpsc::unbounded_channel();
+    let mut server = RdpServer::builder()
+        .with_addr(([127, 0, 0, 1], 0))
+        .with_tls(acceptor)
+        .with_input_handler(TestInputHandler)
+        .with_display_handler(TestDisplay {
+            rx: Arc::new(Mutex::new(display_rx)),
+            offers_display_control: true,
+        })
+        .with_gfx_factory(gfx.map(|gfx| -> Box<dyn GfxServerFactory> { Box::new(gfx) }))
+        .with_udp_transport(udp_addr)
+        .build();
+    server.set_credentials(Some(server::Credentials {
+        username: USERNAME.into(),
+        password: PASSWORD.into(),
+        domain: None,
+    }));
+    (server, udp_addr, display_tx)
+}
+
+/// Connects a client to `server_addr` and takes it through TLS, up to `connect_finalize`.
+///
+/// Returns what the finalize step needs: the upgrade marker, the connector, the framed TLS stream and the server's
+/// public key.
+async fn connect_to_finalize(
+    server_addr: SocketAddr,
+    config: connector::Config,
+    egfx: Option<TestEgfxClient>,
+) -> (
+    ironrdp_async::Upgraded,
+    connector::ClientConnector,
+    Framed<TokioStream<TlsStream<TcpStream>>>,
+    Vec<u8>,
+) {
+    let tcp_stream = TcpStream::connect(server_addr).await.expect("TCP connect");
+    let client_addr = tcp_stream.local_addr().expect("local_addr");
+    let mut connector = connector::ClientConnector::new(config, client_addr);
+    if let Some(egfx) = egfx {
+        connector = connector.with_static_channel(DrdynvcClient::new().with_dynamic_channel(egfx));
+    }
+
+    let mut framed = ironrdp_tokio::TokioFramed::new(tcp_stream);
+    let should_upgrade = ironrdp_async::connect_begin(&mut framed, &mut connector)
+        .await
+        .expect("begin connection");
+    let (upgraded_stream, tls_cert) = ironrdp_tls::upgrade_with_certificate_validation(
+        framed.into_inner_no_leftover(),
+        "localhost",
+        ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate,
+    )
+    .await
+    .expect("TLS upgrade");
+    let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
+    let framed = ironrdp_tokio::TokioFramed::new(upgraded_stream);
+    let server_public_key = ironrdp_tls::extract_tls_server_public_key(&tls_cert)
+        .expect("extract server public key")
+        .to_owned();
+    (upgraded, connector, framed, server_public_key)
+}
+
 /// EGFX moves onto the UDP tunnel with Soft-Sync (MS-RDPEDYC 3.1.5.3), end to end.
 ///
 /// The server sends the Soft-Sync Request when EGFX first has data to send, and
@@ -3405,37 +3482,8 @@ async fn egfx_moves_onto_the_udp_tunnel_with_soft_sync() {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init();
 
-    // The server binds its sideband socket to the configured port, so the
-    // client has to know that port before the server reports it.
-    let udp_port = std::net::UdpSocket::bind("127.0.0.1:0")
-        .and_then(|socket| socket.local_addr())
-        .expect("pick a free UDP port")
-        .port();
-    let udp_addr: SocketAddr = ([127, 0, 0, 1], udp_port).into();
-
-    let cert_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/certs/server-cert.pem");
-    let key_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/certs/server-key.pem");
-    let identity = TlsIdentityCtx::init_from_paths(&cert_path, &key_path).expect("failed to init TLS identity");
-    let acceptor = identity.make_acceptor().expect("failed to build TLS acceptor");
-
     let (caps_tx, mut caps_rx) = mpsc::unbounded_channel();
-    let (_display_tx, display_rx) = mpsc::unbounded_channel();
-    let mut server = RdpServer::builder()
-        .with_addr(([127, 0, 0, 1], 0))
-        .with_tls(acceptor)
-        .with_input_handler(TestInputHandler)
-        .with_display_handler(TestDisplay {
-            rx: Arc::new(Mutex::new(display_rx)),
-            offers_display_control: true,
-        })
-        .with_gfx_factory(Some(Box::new(TestGfxFactory { caps_tx })))
-        .with_udp_transport(udp_addr)
-        .build();
-    server.set_credentials(Some(server::Credentials {
-        username: USERNAME.into(),
-        password: PASSWORD.into(),
-        domain: None,
-    }));
+    let (mut server, udp_addr, _display_tx) = multitransport_server(Some(TestGfxFactory { caps_tx }));
     let ev = server.event_sender().clone();
 
     let local = tokio::task::LocalSet::new();
@@ -3446,12 +3494,7 @@ async fn egfx_moves_onto_the_udp_tunnel_with_soft_sync() {
             });
 
             let client = tokio::task::spawn_local(async move {
-                let (tx, rx) = oneshot::channel();
-                ev.send(ServerEvent::GetLocalAddr(tx)).unwrap();
-                let server_addr = rx.await.unwrap().unwrap();
-                let tcp_stream = TcpStream::connect(server_addr).await.expect("TCP connect");
-                let client_addr = tcp_stream.local_addr().expect("local_addr");
-
+                let server_addr = local_addr_of(&ev).await;
                 let egfx = TestEgfxClient::default();
                 let egfx_channel = Arc::clone(&egfx.channel_id);
                 let egfx_received = Arc::clone(&egfx.received);
@@ -3463,24 +3506,8 @@ async fn egfx_moves_onto_the_udp_tunnel_with_soft_sync() {
                     ),
                     ..default_client_config()
                 };
-                let mut connector = connector::ClientConnector::new(client_config, client_addr)
-                    .with_static_channel(DrdynvcClient::new().with_dynamic_channel(egfx));
-
-                let mut framed = ironrdp_tokio::TokioFramed::new(tcp_stream);
-                let should_upgrade = ironrdp_async::connect_begin(&mut framed, &mut connector)
-                    .await
-                    .expect("begin connection");
-                let (upgraded_stream, tls_cert) = ironrdp_tls::upgrade_with_certificate_validation(
-                    framed.into_inner_no_leftover(),
-                    "localhost",
-                    ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate,
-                )
-                .await
-                .expect("TLS upgrade");
-                let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
-                let mut framed = ironrdp_tokio::TokioFramed::new(upgraded_stream);
-                let server_public_key =
-                    ironrdp_tls::extract_tls_server_public_key(&tls_cert).expect("extract server public key");
+                let (upgraded, connector, mut framed, server_public_key) =
+                    connect_to_finalize(server_addr, client_config, Some(egfx)).await;
 
                 let mut tunnel = None;
                 let connection_result = ironrdp_async::connect_finalize_with_multitransport(
@@ -3489,7 +3516,7 @@ async fn egfx_moves_onto_the_udp_tunnel_with_soft_sync() {
                     &mut framed,
                     &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
                     "localhost".into(),
-                    server_public_key.to_owned(),
+                    server_public_key,
                     None,
                     async |request, soft_sync| {
                         assert!(soft_sync, "both peers advertised SOFT_SYNC_TCP_TO_UDP");
@@ -3667,6 +3694,319 @@ async fn egfx_moves_onto_the_udp_tunnel_with_soft_sync() {
 
             tokio::try_join!(server, client).expect("join");
         })
+        .await;
+}
+
+/// A Deactivate All ends the client loop, not the UDP accept the connection started.
+///
+/// The server sends a single Initiate Multitransport Request for each type of sideband channel ([MS-RDPBCGR] 3.3.5.15.1
+/// "Sending the Initiate Multitransport Request PDU"), so a reactivation brings no second request, and the accept
+/// started for the first one has to finish across it.
+/// The client here answers the request at once and starts its UDP handshake only after the server has resized the
+/// session, so the accept is still running when the first client loop ends.
+/// The server then has to move EGFX onto the tunnel that the accept brings up.
+/// A reactivation re-runs only the Capability Exchange and Connection Finalization phases (MS-RDPBCGR 1.3.1.3), and the
+/// multitransport connection ends only when the main connection is disconnected (MS-RDPEMT 1.3.3), so the tunnel serves
+/// the reactivated session as it would have served the first.
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/d4042074-6c78-4b73-ae96-f042b79d220c
+// oracle: spec MS-RDPBCGR §3.3.5.15.1 (a single Initiate Multitransport Request PDU for each type of sideband channel)
+// oracle: spec MS-RDPBCGR §1.3.1.3 (a reactivation re-runs only the Capability Exchange and Connection Finalization phases)
+// oracle: spec MS-RDPEMT §1.3.3 (the multitransport connection lasts until the main connection is disconnected)
+#[tokio::test]
+async fn a_reactivation_during_the_udp_handshake_keeps_the_udp_accept() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .try_init();
+
+    let (caps_tx, mut caps_rx) = mpsc::unbounded_channel();
+    let (mut server, udp_addr, display_tx) = multitransport_server(Some(TestGfxFactory { caps_tx }));
+    let ev = server.event_sender().clone();
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(Box::pin(async move {
+            let server_task = tokio::task::spawn_local(async move {
+                let _ = server.run().await;
+            });
+
+            let server_addr = local_addr_of(&ev).await;
+            let egfx = TestEgfxClient::default();
+            let egfx_channel = Arc::clone(&egfx.channel_id);
+            let client_config = connector::Config {
+                support_dyn_vc_gfx_protocol: true,
+                multitransport_flags: Some(
+                    gcc::MultiTransportFlags::TRANSPORT_TYPE_UDP_FECR | gcc::MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP,
+                ),
+                ..default_client_config()
+            };
+            let (upgraded, connector, mut framed, server_public_key) =
+                connect_to_finalize(server_addr, client_config, Some(egfx)).await;
+
+            // The request is kept for later: The handshake starts only after the reactivation.
+            let mut request = None;
+            let connection_result = ironrdp_async::connect_finalize_with_multitransport(
+                upgraded,
+                connector,
+                &mut framed,
+                &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
+                "localhost".into(),
+                server_public_key,
+                None,
+                async |pdu, soft_sync| {
+                    assert!(soft_sync, "both peers advertised SOFT_SYNC_TCP_TO_UDP");
+                    request = Some(pdu);
+                    Ok(connector::MultitransportResult::Success)
+                },
+            )
+            .await
+            .and_then(connector::ConnectionOutcome::into_connected)
+            .expect("finalize connection");
+            let request = request.expect("the server sent an Initiate Multitransport Request");
+            let activation_factory = connection_result.activation_factory;
+            let mut stage = ActiveStageBuilder {
+                static_channels: connection_result.static_channels,
+                user_channel_id: connection_result.user_channel_id,
+                io_channel_id: connection_result.io_channel_id,
+                message_channel_id: connection_result.message_channel_id,
+                share_id: connection_result.share_id,
+                compression_type: connection_result.compression_type,
+                enable_server_pointer: connection_result.enable_server_pointer,
+                pointer_software_rendering: connection_result.pointer_software_rendering,
+            }
+            .build();
+            let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    tokio::select! {
+                        caps = caps_rx.recv() => {
+                            caps.expect("capabilities reached the EGFX handler");
+                            break;
+                        }
+                        pdu = framed.read_pdu() => {
+                            let (action, frame) = pdu.expect("read PDU");
+                            for output in stage.process(&mut image, action, &frame, None).expect("stage process") {
+                                if let ActiveStageOutput::ResponseFrame(frame) = output {
+                                    framed.write_all(&frame).await.expect("write response frame");
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("the server opened the EGFX channel");
+            let egfx_channel_id = egfx_channel
+                .lock()
+                .unwrap()
+                .expect("the client opened the EGFX channel");
+
+            display_tx
+                .send(DisplayUpdate::Resize(DesktopSize {
+                    width: 2048,
+                    height: 2048,
+                }))
+                .unwrap();
+            'deactivated: loop {
+                let (action, frame) = tokio::time::timeout(Duration::from_secs(10), framed.read_pdu())
+                    .await
+                    .expect("the server deactivated the session")
+                    .expect("read PDU");
+                for output in stage.process(&mut image, action, &frame, None).expect("stage process") {
+                    match output {
+                        ActiveStageOutput::ResponseFrame(frame) => {
+                            framed.write_all(&frame).await.expect("write response frame");
+                        }
+                        ActiveStageOutput::DeactivateAll => break 'deactivated,
+                        _ => {}
+                    }
+                }
+            }
+            run_reactivation(&mut stage, &activation_factory, &mut framed).await;
+
+            let mut bootstrap = ironrdp_rdpeudp_tokio::MultitransportBootstrap::new(request);
+            bootstrap
+                .connect(
+                    udp_addr,
+                    "localhost".into(),
+                    ironrdp_rdpeudp::ConnectionConfig::default(),
+                    ironrdp_rdpeudp_tokio::UdpTlsConfig::new("localhost".into()),
+                )
+                .await
+                .expect("UDP tunnel handshake");
+            let tunnel = bootstrap.take_transport().expect("the UDP tunnel is up");
+            stage.enable_reliable_udp_dvc_tunnel().expect("DRDYNVC is present");
+
+            // The server takes the transport from the accept in its own time, so a batch is sent until one moves the
+            // channel.
+            // A batch sent before goes over TCP and doesn't stop a later one from asking to move.
+            let mut resend = tokio::time::interval(Duration::from_millis(100));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    tokio::select! {
+                        _ = resend.tick() => {
+                            let messages = ironrdp_dvc::encode_dvc_messages(
+                                egfx_channel_id,
+                                vec![Box::new(RawDvcPayload(b"egfx batch".to_vec()))],
+                                ironrdp::svc::ChannelFlags::empty(),
+                            )
+                            .expect("encode EGFX batch");
+                            ev.send(ServerEvent::Egfx(ironrdp_server::EgfxServerMessage::SendMessages {
+                                messages,
+                            }))
+                            .unwrap();
+                        }
+                        pdu = framed.read_pdu() => {
+                            let (action, frame) = pdu.expect("read PDU");
+                            for output in stage.process(&mut image, action, &frame, None).expect("stage process") {
+                                if let ActiveStageOutput::ResponseFrame(frame) = output {
+                                    framed.write_all(&frame).await.expect("write response frame");
+                                }
+                            }
+                            if stage.dvc_tunnel_for_channel(egfx_channel_id)
+                                == Some(ironrdp_dvc::pdu::SoftSyncTunnelType::RELIABLE_UDP)
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("the server moved EGFX onto the UDP tunnel after the reactivation");
+
+            drop(tunnel);
+            drop(framed);
+            server_task.abort();
+        }))
+        .await;
+}
+
+/// A client that tried to bring UDP up and then failed reports it with an Initiate Multitransport Response, and
+/// without Soft-Sync it sends none while it is still trying (MS-RDPBCGR 3.2.5.15.1).
+/// The failure can therefore arrive after a reactivation, and it has to stop the accept that the reactivation kept.
+/// The accept binds its own socket on the server's UDP port, so the test sees it running while that port can't be
+/// bound, and sees it stopped once the port can be bound again well before `UDP_ACCEPT_TIMEOUT`.
+// oracle: spec MS-RDPBCGR §3.2.5.15.1 (without Soft-Sync, the response is sent if the client can't create the sideband channel)
+// oracle: spec MS-RDPBCGR §3.2.5.15.2 (a failure response means the client won't create a sideband channel)
+#[tokio::test]
+async fn a_failure_after_a_reactivation_stops_the_udp_accept() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .try_init();
+
+    let (mut server, udp_addr, display_tx) = multitransport_server(None);
+    let ev = server.event_sender().clone();
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(Box::pin(async move {
+            let server_task = tokio::task::spawn_local(async move {
+                let _ = server.run().await;
+            });
+
+            let server_addr = local_addr_of(&ev).await;
+            let client_config = connector::Config {
+                multitransport_flags: Some(gcc::MultiTransportFlags::TRANSPORT_TYPE_UDP_FECR),
+                ..default_client_config()
+            };
+            let (upgraded, connector, mut framed, server_public_key) =
+                connect_to_finalize(server_addr, client_config, None).await;
+
+            // A success without Soft-Sync sends no response, as for a client that is still bringing UDP up.
+            let mut request_id = None;
+            let connection_result = ironrdp_async::connect_finalize_with_multitransport(
+                upgraded,
+                connector,
+                &mut framed,
+                &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
+                "localhost".into(),
+                server_public_key,
+                None,
+                async |pdu, soft_sync| {
+                    assert!(!soft_sync, "the client didn't advertise SOFT_SYNC_TCP_TO_UDP");
+                    request_id = Some(pdu.request_id);
+                    Ok(connector::MultitransportResult::Success)
+                },
+            )
+            .await
+            .and_then(connector::ConnectionOutcome::into_connected)
+            .expect("finalize connection");
+            let request_id = request_id.expect("the server sent an Initiate Multitransport Request");
+            let activation_factory = connection_result.activation_factory;
+            let mut stage = ActiveStageBuilder {
+                static_channels: connection_result.static_channels,
+                user_channel_id: connection_result.user_channel_id,
+                io_channel_id: connection_result.io_channel_id,
+                message_channel_id: connection_result.message_channel_id,
+                share_id: connection_result.share_id,
+                compression_type: connection_result.compression_type,
+                enable_server_pointer: connection_result.enable_server_pointer,
+                pointer_software_rendering: connection_result.pointer_software_rendering,
+            }
+            .build();
+            let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+
+            display_tx
+                .send(DisplayUpdate::Resize(DesktopSize {
+                    width: 2048,
+                    height: 2048,
+                }))
+                .unwrap();
+            'deactivated: loop {
+                let (action, frame) = tokio::time::timeout(Duration::from_secs(10), framed.read_pdu())
+                    .await
+                    .expect("the server deactivated the session")
+                    .expect("read PDU");
+                for output in stage.process(&mut image, action, &frame, None).expect("stage process") {
+                    match output {
+                        ActiveStageOutput::ResponseFrame(frame) => {
+                            framed.write_all(&frame).await.expect("write response frame");
+                        }
+                        ActiveStageOutput::DeactivateAll => break 'deactivated,
+                        _ => {}
+                    }
+                }
+            }
+            run_reactivation(&mut stage, &activation_factory, &mut framed).await;
+
+            let held = std::net::UdpSocket::bind(udp_addr).expect_err("the accept still holds the UDP port");
+            assert_eq!(held.kind(), std::io::ErrorKind::AddrInUse);
+
+            let response = stage
+                .encode_multitransport_response(&pdu::rdp::multitransport::MultitransportResponsePdu::abort(request_id))
+                .expect("encode the failure response");
+            framed.write_all(&response).await.expect("write the failure response");
+
+            // The server reads the response in its client loop, so the client keeps answering until the port is free.
+            // oracle: mutant a reactivation that leaves the abort handle unset, so a later failure leaves the accept holding the port
+            let mut retry = tokio::time::interval(Duration::from_millis(50));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    tokio::select! {
+                        _ = retry.tick() => {
+                            if std::net::UdpSocket::bind(udp_addr).is_ok() {
+                                break;
+                            }
+                        }
+                        pdu = framed.read_pdu() => {
+                            let (action, frame) = pdu.expect("read PDU");
+                            for output in stage.process(&mut image, action, &frame, None).expect("stage process") {
+                                if let ActiveStageOutput::ResponseFrame(frame) = output {
+                                    framed.write_all(&frame).await.expect("write response frame");
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("the failure response stopped the UDP accept");
+
+            drop(framed);
+            server_task.abort();
+        }))
         .await;
 }
 
