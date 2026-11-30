@@ -46,7 +46,7 @@ use ironrdp_pdu::codecs::rfx::progressive::{ComponentCodecQuant, ProgressiveCode
 use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
 
 use crate::dwt_extrapolate::BandInfo;
-use crate::rectangle_processing::Region;
+use crate::rectangle_processing::{RectangleRuns, Region};
 use crate::rlgr::RlgrError;
 use crate::srl::{self, SrlError};
 
@@ -1250,42 +1250,6 @@ fn charge_region_clipping_work(used: &mut usize, units: usize) -> Result<(), Pro
     }
 }
 
-/// Finds the run of a clipping region's rectangles that a rectangle can intersect.
-///
-/// `Region::intersect_rectangle` scans the rectangles from the first one until one starts below the rectangle.
-/// The rectangles before the first one whose bottom reaches the rectangle's top intersect nothing, so only the run between the two needs scanning.
-/// The run is found with binary searches over running maxima, which need no ordering of the rectangles themselves.
-struct ClippingRows {
-    /// For each rectangle, the greatest top edge of it and the rectangles before it.
-    max_top: Vec<u16>,
-    /// For each rectangle, the greatest bottom edge of it and the rectangles before it.
-    max_bottom: Vec<u16>,
-}
-
-impl ClippingRows {
-    fn new(rectangles: &[InclusiveRectangle]) -> Self {
-        return Self {
-            max_top: running_max(rectangles.iter().map(|r| r.top)),
-            max_bottom: running_max(rectangles.iter().map(|r| r.bottom)),
-        };
-
-        fn running_max(edges: impl Iterator<Item = u16>) -> Vec<u16> {
-            edges
-                .scan(0, |max, edge| {
-                    *max = edge.max(*max);
-                    Some(*max)
-                })
-                .collect()
-        }
-    }
-
-    fn run(&self, rectangle: &InclusiveRectangle) -> core::ops::Range<usize> {
-        let start = self.max_bottom.partition_point(|&bottom| bottom < rectangle.top);
-        let end = self.max_top.partition_point(|&top| top <= rectangle.bottom);
-        start..end.max(start)
-    }
-}
-
 /// High-level progressive bitmap decoder for EGFX WireToSurface2 processing.
 ///
 /// Maintains progressive tile state and sub-band references per surface across
@@ -1468,7 +1432,7 @@ impl ProgressiveDecoder {
             // so clip them against every tile this surface has received in the frame
             // rather than only the newly decoded tiles.
             charge_region_clipping_work(&mut region_clipping_work, clipping_region.rectangles.len())?;
-            let clipping_rows = ClippingRows::new(&clipping_region.rectangles);
+            let clipping_runs = RectangleRuns::new(&clipping_region.rectangles);
             for &(x_idx, y_idx) in frame_tiles.iter() {
                 let left = x_idx.saturating_mul(TILE_DIM);
                 let top = y_idx.saturating_mul(TILE_DIM);
@@ -1485,7 +1449,7 @@ impl ProgressiveDecoder {
                     right: right - 1,
                     bottom: bottom - 1,
                 };
-                let run = clipping_rows.run(&tile_rectangle);
+                let run = clipping_runs.run(&tile_rectangle);
                 charge_region_clipping_work(&mut region_clipping_work, run.len().max(1))?;
                 let update_rectangles = Region::intersect_rectangles(&clipping_region.rectangles[run], &tile_rectangle)
                     .rectangles
@@ -2296,6 +2260,7 @@ mod tests {
         .unwrap()
     }
 
+    // oracle: mutant region building or tile clipping not charged to the budget, or the budget charged per rectangle
     #[test]
     fn decoder_bounds_region_clipping_work() {
         // Each disjoint rectangle grows the normalized Region by one entry.
@@ -2352,36 +2317,6 @@ mod tests {
 
         if let Err(error) = result {
             panic!("a REGION spread over the surface must be clipped within the work budget: {error}");
-        }
-    }
-
-    proptest::proptest! {
-        // oracle: reference Region::intersect_rectangle over all the rectangles of the region
-        #[test]
-        fn clipping_against_the_run_matches_the_whole_region(
-            rects in proptest::collection::vec((0u16..500, 0u16..500, 0u16..80, 0u16..80), 1..60),
-            (left, top, width, height) in (0u16..600, 0u16..600, 0u16..100, 0u16..100),
-        ) {
-            let mut region = Region::new();
-            for (left, top, width, height) in rects {
-                region.union_rectangle(InclusiveRectangle {
-                    left,
-                    top,
-                    right: left + width,
-                    bottom: top + height,
-                });
-            }
-            let rectangle = InclusiveRectangle {
-                left,
-                top,
-                right: left + width,
-                bottom: top + height,
-            };
-
-            let run = ClippingRows::new(&region.rectangles).run(&rectangle);
-            let clipped = Region::intersect_rectangles(&region.rectangles[run], &rectangle);
-
-            proptest::prop_assert_eq!(clipped.rectangles, region.intersect_rectangle(&rectangle).rectangles);
         }
     }
 
