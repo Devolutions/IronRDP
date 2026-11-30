@@ -2200,13 +2200,20 @@ async fn connect(
     .await?
     .into_connected()?;
 
+    // UNTESTED: that `framed` is the framer the connection sequence read with, so that its buffer holds what was
+    // read past the last connection PDU.
+    // A framer made anew from the stream drops those bytes, and a server that sent the DRDYNVC Capabilities Request
+    // with the Font Map PDU then shows a black screen.
+    // When changing what is returned here, connect to a Windows host with the graphics pipeline offered and check
+    // that the desktop appears.
     Ok((connection_result, framed))
 }
 
 /// Splits the connection's stream into the session's reader and writer.
 ///
 /// The reader starts with the bytes the connection sequence read past its last PDU.
-/// A server may send the first PDUs of the session, such as the DRDYNVC Capabilities Request, in the same read as the Font Map PDU.
+/// A server may send the first PDUs of the session, such as the DRDYNVC Capabilities Request, in
+/// the same read as the Font Map PDU.
 fn split_for_session<S>(
     framed: ironrdp_futures::LocalFuturesFramed<S>,
 ) -> (ironrdp_futures::LocalFuturesFramed<ReadHalf<S>>, WriteHalf<S>)
@@ -2879,6 +2886,28 @@ mod tests {
             .now_or_never()
             .expect("in-memory read should be ready")
             .expect("the session reads the PDU that came with the last connection PDU");
+
+        assert_eq!(action, ironrdp::pdu::Action::X224);
+        assert_eq!(pdu[..], FIRST_SESSION_PDU);
+    }
+
+    // oracle: regression #2545
+    #[test]
+    fn the_session_completes_a_pdu_the_connection_read_in_part() {
+        // An X.224 Data TPDU with two bytes of user data: a TPKT header (version 3, reserved, length), then LI 2,
+        // DT 0xF0 and EOT 0x80.
+        const FIRST_SESSION_PDU: [u8; 9] = [0x03, 0x00, 0x00, 0x09, 0x02, 0xF0, 0x80, 0xAB, 0xCD];
+        // The last read of the connection sequence ended inside the TPDU, after its length indicator.
+        let (read, unread) = FIRST_SESSION_PDU.split_at(5);
+        let framed =
+            ironrdp_futures::LocalFuturesFramed::new_with_leftover(Cursor::new(unread.to_vec()), BytesMut::from(read));
+
+        let (mut reader, _writer) = split_for_session(framed);
+        let (action, pdu) = reader
+            .read_pdu()
+            .now_or_never()
+            .expect("in-memory read should be ready")
+            .expect("the session reads the rest of the PDU from the stream");
 
         assert_eq!(action, ironrdp::pdu::Action::X224);
         assert_eq!(pdu[..], FIRST_SESSION_PDU);
