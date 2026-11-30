@@ -267,7 +267,6 @@ mod tests {
     /// `pdu::annex_b_to_avc` to exercise the AVC path.
     ///
     /// Run with: `cargo test -p ironrdp-egfx --features openh264-bundled`
-    // oracle: property round-trip
     #[test]
     fn openh264_encode_decode_round_trip() {
         const W: u32 = 64;
@@ -294,6 +293,7 @@ mod tests {
 
         assert!(!annex_b.is_empty());
         // Annex B starts with a 3- or 4-byte start code.
+        // oracle: spec ITU-T H.264 §B.1
         assert!(annex_b.starts_with(&[0, 0, 0, 1]) || annex_b.starts_with(&[0, 0, 1]));
 
         let avc = crate::pdu::annex_b_to_avc(&annex_b);
@@ -301,6 +301,7 @@ mod tests {
         let frame = decoder.decode(&avc).expect("decode");
 
         // 64x64 is macroblock-aligned, so the decoded picture has no padding to crop.
+        // oracle: property round-trip
         assert_eq!((frame.width(), frame.height()), (W, H));
         // Pixels are not compared: the encoder converts RGB with BT.601 limited range,
         // while the decoder applies the full-range BT.709 transform MS-RDPEGFX specifies.

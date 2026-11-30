@@ -365,7 +365,11 @@ fn test_decode_nal_length_exceeds_buffer() {
     assert!(result.is_err(), "oversized NAL length should fail");
 }
 
-/// A NAL unit header whose `forbidden_zero_bit` is set is not a valid NAL unit.
+/// [7.4.1] NAL unit semantics
+///
+/// `forbidden_zero_bit` shall be equal to 0, so a NAL unit header with it set is not a valid NAL unit.
+///
+/// [7.4.1]: https://www.itu.int/rec/T-REC-H.264
 // oracle: spec ITU-T H.264 §7.4.1
 #[test]
 fn test_decode_garbage_input() {

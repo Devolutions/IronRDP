@@ -373,15 +373,16 @@ pub fn tests_run(sh: &Shell) -> anyhow::Result<()> {
         "{CARGO} test -p ironrdp-testsuite-extra --features remote-guard --locked -- client::remote_guard"
     )
     .run()?;
-    // These run the real OpenH264 decoder, which the workspace run leaves off.
+    // The workspace run leaves `openh264-bundled` off. These run whole targets, so a test
+    // gated on it anywhere in these crates is not left out.
     cmd!(
         sh,
-        "{CARGO} test -p ironrdp-egfx --features openh264-bundled --lib --locked -- encode::tests"
+        "{CARGO} test -p ironrdp-egfx --features openh264-bundled --lib --locked"
     )
     .run()?;
     cmd!(
         sh,
-        "{CARGO} test -p ironrdp-testsuite-core --features openh264-bundled --locked -- egfx::decode rdpevor"
+        "{CARGO} test -p ironrdp-testsuite-core --features openh264-bundled --locked"
     )
     .run()?;
     println!("All good!");
