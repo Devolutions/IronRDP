@@ -3487,6 +3487,9 @@ struct NegotiationContext {
     display: Arc<Mutex<Box<dyn RdpServerDisplay>>>,
     credential_validator: Option<Arc<dyn CredentialValidator>>,
     requires_authenticated_credentials: bool,
+    /// Whether a graphics pipeline factory is configured, so the RDP Negotiation Response advertises the pipeline.
+    #[cfg(feature = "egfx")]
+    offers_graphics_pipeline: bool,
 }
 
 /// Negotiate and authenticate a candidate connection against a cloned `ctx`,
@@ -3530,6 +3533,10 @@ where
         },
     );
     pending.acceptor.set_credssp_backend(ctx.credssp_backend);
+    #[cfg(feature = "egfx")]
+    pending
+        .acceptor
+        .set_graphics_pipeline_offer(ctx.offers_graphics_pipeline);
 
     // NOTE: deliberately NO channel attachment here. Building the cliprdr /
     // sound / gfx backends means running user-supplied factories for a peer
@@ -3739,6 +3746,9 @@ impl RdpServer {
     /// RDP Security. The [`ServerAutoReconnect`] `logon_id` identifies the
     /// session; the server generates replacement randoms with a CSPRNG.
     ///
+    /// A server with a connection binder (see [`Self::set_connection_binder`]) sends no cookie, because it refuses
+    /// every auto-reconnect attempt, and a cookie set while a binder is set logs a warning saying so.
+    ///
     /// With [`Self::set_auto_reconnect_on_request`] the cookie is sent only on
     /// request, and the server regenerates it when the embedder vouches for a
     /// connection instead of after every accepted connection.
@@ -3752,6 +3762,9 @@ impl RdpServer {
     ///
     /// [`ServerAutoReconnect`]: ironrdp_pdu::rdp::session_info::ServerAutoReconnect
     pub fn set_auto_reconnect_cookie(&mut self, cookie: Option<rdp::session_info::ServerAutoReconnect>) {
+        if cookie.is_some() && self.connection_binder.is_some() {
+            warn!("Auto-reconnect cookie not sent, because a server with a connection binder refuses auto-reconnect");
+        }
         self.auto_reconnect_cookie = cookie;
         self.previous_auto_reconnect_cookie = None;
         self.auto_reconnect_sent = false;
@@ -3782,10 +3795,9 @@ impl RdpServer {
     /// is dropped and the replacement gets no cookie until the embedder vouches
     /// for it.
     ///
-    /// A server with a connection binder (see [`Self::set_connection_binder`])
-    /// refuses every auto-reconnect attempt, because a reconnect can't restore
-    /// a credential-bound connection safely, so this option has no useful
-    /// effect there.
+    /// A server with a connection binder (see [`Self::set_connection_binder`]) sends no cookie and refuses every
+    /// auto-reconnect attempt, because a reconnect can't restore a credential-bound connection safely, so this option
+    /// has no effect there.
     pub fn set_auto_reconnect_on_request(&mut self, on_request: bool) {
         self.auto_reconnect_on_request = on_request;
     }
@@ -3853,10 +3865,16 @@ impl RdpServer {
     }
 
     fn supports_auto_reconnect(&self) -> bool {
-        matches!(
-            &self.opts.security,
-            RdpServerSecurity::Tls(_) | RdpServerSecurity::Hybrid(_)
-        )
+        // A server with a connection binder refuses every auto-reconnect attempt in `client_accepted`, because the
+        // acceptor doesn't bind one, so it issues no cookie either.
+        // A client that presented a cookie would be refused without being told why if it doesn't advertise error-info
+        // support (MS-RDPBCGR 3.3.5.7.1), and would reconnect again at once.
+        // Without a cookie its reconnect is an ordinary logon that the binder binds.
+        self.connection_binder.is_none()
+            && matches!(
+                &self.opts.security,
+                RdpServerSecurity::Tls(_) | RdpServerSecurity::Hybrid(_)
+            )
     }
 
     fn verify_auto_reconnect_cookie(&self, reconnect: &rdp::client_info::ClientAutoReconnect) -> bool {
@@ -4120,6 +4138,9 @@ impl RdpServer {
     /// When set, the binder is called only when authenticated credentials are
     /// available. The returned display/input handlers replace the server
     /// defaults for the accepted connection.
+    ///
+    /// A client can't auto-reconnect to a bound connection, so with a binder the server sends no auto-reconnect cookie
+    /// and refuses a client that presents one.
     pub fn set_connection_binder(&mut self, binder: Option<Arc<dyn ConnectionBinder>>) {
         self.connection_binder = binder;
     }
@@ -4419,6 +4440,8 @@ impl RdpServer {
             display: Arc::clone(&self.display),
             credential_validator: self.credential_validator.clone(),
             requires_authenticated_credentials: self.connection_binder.is_some(),
+            #[cfg(feature = "egfx")]
+            offers_graphics_pipeline: self.gfx_factory.is_some(),
         }
     }
 
@@ -4651,6 +4674,10 @@ impl RdpServer {
             },
         );
         pending.acceptor.set_credssp_backend(self.credssp_backend);
+        // The response that advertises the graphics pipeline goes out before any channel is attached, so only the
+        // factory configured here can be known at that point, not a pipeline a `DynamicChannelFactory` adds.
+        #[cfg(feature = "egfx")]
+        pending.acceptor.set_graphics_pipeline_offer(self.gfx_factory.is_some());
         pending
     }
 
@@ -4819,6 +4846,13 @@ impl RdpServer {
             );
         }
 
+        if self.connection_binder.is_some() && self.auto_reconnect_cookie.is_some() {
+            warn!(
+                "An auto-reconnect cookie is configured with a connection binder, which refuses auto-reconnect, so no \
+                 cookie is sent"
+            );
+        }
+
         loop {
             let next = match pending.take() {
                 Some(winner) => NextConnection::Authenticated(winner),
@@ -4961,6 +4995,8 @@ impl RdpServer {
     /// `Preempt` outside [`RdpServerSecurity::Hybrid`] is the one who knows that
     /// the only bar to a takeover is then what its source and
     /// [`ConnectionHandler::on_accept`] check.
+    /// Nor does it repeat `serve`'s warning that an auto-reconnect cookie configured with a connection binder is never
+    /// sent.
     pub async fn serve_connection<C>(
         &mut self,
         connection: NextConnection<C::Stream>,
@@ -6149,7 +6185,7 @@ impl RdpServer {
         message_channel_id: Option<u16>,
         encoder: UpdateEncoder,
         udp_transport: &mut Option<multitransport::UdpTransportHandle>,
-        pending_udp_accept: Option<task::JoinHandle<Option<multitransport::UdpTransportHandle>>>,
+        pending_udp_accept: &mut Option<task::JoinHandle<Option<multitransport::UdpTransportHandle>>>,
     ) -> ServerResult<RunState>
     where
         R: FramedRead,
@@ -6230,7 +6266,7 @@ impl RdpServer {
         message_channel_id: Option<u16>,
         mut encoder: UpdateEncoder,
         udp_transport: &mut Option<multitransport::UdpTransportHandle>,
-        mut pending_udp_accept: Option<task::JoinHandle<Option<multitransport::UdpTransportHandle>>>,
+        pending_udp_accept: &mut Option<task::JoinHandle<Option<multitransport::UdpTransportHandle>>>,
     ) -> ServerResult<RunState>
     where
         R: FramedRead,
@@ -6283,9 +6319,11 @@ impl RdpServer {
         let mut heartbeat_gate = HeartbeatGate::new(queue.writes.get());
         let mut heartbeat_tick_stalled = false;
 
-        // Keep the pending accept task across select iterations and only borrow it while waiting.
-        // A reactivation or disconnect drops an unfinished task's handle without aborting it.
-        // Its result is then lost, and its socket can remain bound until UDP_ACCEPT_TIMEOUT.
+        // The pending accept task is only borrowed while waiting.
+        // It belongs to the connection, not to this loop: A Deactivation-Reactivation ends the loop without repeating
+        // the multitransport bootstrap, so an unfinished accept outlives it and the next loop takes it over.
+        // A disconnect drops an unfinished task's handle without aborting it, and its socket can remain bound until
+        // UDP_ACCEPT_TIMEOUT.
         loop {
             let current_udp_transport = udp_transport.as_ref();
             let queued_bytes = queue.queued_bytes.get();
@@ -6423,7 +6461,7 @@ impl RdpServer {
                         None => core::future::pending().await,
                     }
                 } => {
-                    pending_udp_accept = None;
+                    *pending_udp_accept = None;
                     match accepted {
                         Ok(Some(transport)) => {
                             *udp_transport = Some(transport);
@@ -6505,9 +6543,9 @@ impl RdpServer {
         conn: &mut ConnectionState,
         reader: &mut Framed<R>,
         writer: &mut Framed<W>,
-        (result, acceptor): (AcceptorResult, &Acceptor),
+        (result, acceptor): (AcceptorResult, &mut Acceptor),
         udp_transport: &mut Option<multitransport::UdpTransportHandle>,
-        pending_udp_accept: Option<task::JoinHandle<Option<multitransport::UdpTransportHandle>>>,
+        pending_udp_accept: &mut Option<task::JoinHandle<Option<multitransport::UdpTransportHandle>>>,
     ) -> ServerResult<RunState>
     where
         R: FramedRead,
@@ -6515,26 +6553,65 @@ impl RdpServer {
     {
         debug!("Client accepted");
 
-        let is_auto_reconnect = if let Some(reconnect) = result.auto_reconnect.as_ref() {
-            if !self.verify_auto_reconnect_cookie(reconnect) {
-                warn!("Auto-reconnect cookie validation rejected");
-                send_access_denied(acceptor, writer).await?;
-                return Err(ServerError::reason("auto-reconnect validation", "cookie rejected"));
+        let is_auto_reconnect = {
+            // For a client that presented an auto-reconnect cookie, the acceptor keeps its credentials past the
+            // result in case the cookie fails.
+            // They're taken here whatever the cookie's outcome, and dropped at the end of this block, so the acceptor
+            // ends up holding none, as for a connection without a cookie, and neither does this function, which runs
+            // the whole session.
+            // The result's own copy of the Client Info credentials, which the server doesn't read, stays with it as it
+            // does for every connection.
+            // UNTESTED: A verified cookie leaves no credentials in the acceptor only because they're taken here, ahead
+            // of the match. The fallback tests fail if they aren't taken at all, but no test can see the server's
+            // acceptor, so moving the take into the fallback arm would pass them. When changing this, keep the take
+            // ahead of the match.
+            let received = acceptor.take_received_credentials();
+            match result.auto_reconnect.as_ref() {
+                None => false,
+                Some(_) if self.connection_binder.is_some() => {
+                    // The acceptor skips capability-exchange binding for every auto-reconnect attempt, so neither a
+                    // verified cookie nor a fallback logon can be bound.
+                    warn!("Auto-reconnect cannot restore a credential-bound connection safely");
+                    send_access_denied(acceptor, writer).await?;
+                    return Err(ServerError::reason(
+                        "auto-reconnect validation",
+                        "unsupported with a connection binder",
+                    ));
+                }
+                Some(reconnect) if self.verify_auto_reconnect_cookie(reconnect) => {
+                    debug!("Auto-reconnect cookie validation accepted");
+                    true
+                }
+                Some(_) => {
+                    // MS-RDPBCGR 3.3.5.3.11: "If logon with the cookie fails, the credentials supplied in the Client
+                    // Info PDU SHOULD be used".
+                    // A cookie issued before the server restarted never verifies, so refusing here locks out every
+                    // client that auto-reconnects across a restart.
+                    // The connection continues exactly like one that sent no cookie, so the credential validator
+                    // decides.
+                    // After CredSSP with HYBRID_EX it has already run on the delegated credentials.
+                    // Otherwise the acceptor deferred it to the cookie, and it runs now on the credentials it would
+                    // have checked without one, the delegated ones under plain HYBRID and the Client Info ones
+                    // otherwise.
+                    debug!("Auto-reconnect cookie not recognized; continuing with a normal logon");
+                    if self
+                        .pending_authenticated_credentials
+                        .lock()
+                        .expect("authenticated credentials lock poisoned")
+                        .is_none()
+                    {
+                        if let Err(error) = self.prepare_authenticated_connection(received).await {
+                            warn!(%error, "Normal logon after an unrecognized auto-reconnect cookie failed");
+                            send_access_denied(acceptor, writer).await?;
+                            return Err(ServerError::reason(
+                                "auto-reconnect validation",
+                                "cookie rejected and the credentials did not validate",
+                            ));
+                        }
+                    }
+                    false
+                }
             }
-
-            if self.connection_binder.is_some() {
-                warn!("Auto-reconnect cannot restore a credential-bound connection safely");
-                send_access_denied(acceptor, writer).await?;
-                return Err(ServerError::reason(
-                    "auto-reconnect validation",
-                    "unsupported with a connection binder",
-                ));
-            }
-
-            debug!("Auto-reconnect cookie validation accepted");
-            true
-        } else {
-            false
         };
 
         if result.reactivation {
@@ -6641,6 +6718,30 @@ impl RdpServer {
             } else {
                 self.send_logon_notification(writer, request, result.io_channel_id, result.user_channel_id)
                     .await?;
+            }
+        }
+
+        // A client implementing the graphics pipeline sets RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL in its Client Core Data
+        // (MS-RDPEGFX 1.5.1), so a client that didn't set it isn't offered the channel, and the display gets no EGFX
+        // server to wait on.
+        // The channel is found by the types this crate registers it under, so a GraphicsPipelineServer an embedder
+        // wraps in its own dynamic channel processor is still offered.
+        // INVARIANT: DRDYNVC hasn't started yet, so the channel is still pending, and closing it only unregisters it
+        // without putting anything on the wire.
+        // The flags come from the Basic Settings Exchange, which a reactivation doesn't repeat (MS-RDPBCGR 1.3.1.3), so
+        // this happens once per connection.
+        #[cfg(feature = "egfx")]
+        if !result.reactivation
+            && !result
+                .client_early_capability_flags
+                .contains(ironrdp_pdu::gcc::ClientEarlyCapabilityFlags::SUPPORT_DYN_VC_GFX_PROTOCOL)
+        {
+            conn.gfx_handle = None;
+            if let Some(drdynvc) = conn.get_svc_processor::<dvc::DrdynvcServer>()
+                && let Some(channel_id) = crate::gfx::egfx_channel_id(drdynvc)
+            {
+                let _ = drdynvc.close_channel(channel_id);
+                debug!("Not offering the graphics pipeline to a client that didn't advertise it");
             }
         }
 
@@ -6811,8 +6912,12 @@ impl RdpServer {
                 .await?;
         }
 
-        let pending_udp_accept =
-            Self::drop_declined_udp_accept(pending_udp_accept, result.multitransport_response_success);
+        *pending_udp_accept =
+            Self::drop_declined_udp_accept(pending_udp_accept.take(), result.multitransport_response_success);
+        // On a reactivation pass this is set again from the kept accept, so a failure response that arrives after the
+        // reactivation still stops the accept instead of leaving it to hold its socket until
+        // `multitransport::UDP_ACCEPT_TIMEOUT` (`a_failure_after_a_reactivation_stops_the_udp_accept` in
+        // ironrdp-testsuite-extra).
         conn.pending_udp_accept_abort = pending_udp_accept.as_ref().map(task::JoinHandle::abort_handle);
 
         // See `udp_migration_allowed`: a successful response that arrives
@@ -6992,13 +7097,12 @@ impl RdpServer {
         // Borrowed by `client_loop`, which populates it once `pending_udp_accept`
         // (below) resolves.
         let mut udp_transport = None;
-        // Set once, by the handler below, the first time the acceptor
-        // actually sends a request. Taken (not cloned) when handed to
-        // `client_loop`, which awaits it in its own select loop: The full
-        // RDPEUDP2 + TLS + RDPEMT handshake this drives can take up to
-        // `multitransport::UDP_ACCEPT_TIMEOUT`, and the handler below runs
-        // synchronously as part of finalize, so establishing it must never
-        // block the RDP handshake finalize itself is driving.
+        // Set once, by the handler below, the first time the acceptor actually sends a request.
+        // Lent to `client_loop`, which awaits it in its own select loop and clears it once it resolves.
+        // An unfinished one stays here across a Deactivation-Reactivation pass, which does not send the request again.
+        // The full RDPEUDP2 + TLS + RDPEMT handshake this drives can take up to `multitransport::UDP_ACCEPT_TIMEOUT`,
+        // and the handler below runs synchronously as part of finalize, so establishing it must never block the RDP
+        // handshake finalize itself is driving.
         let mut pending_udp_accept: Option<task::JoinHandle<Option<multitransport::UdpTransportHandle>>> = None;
         loop {
             // Bounded: see `FINALIZE_TIMEOUT`. The bound belongs on THIS call
@@ -7054,9 +7158,9 @@ impl RdpServer {
                     &mut conn,
                     &mut reader,
                     &mut writer,
-                    (result, &acceptor),
+                    (result, &mut acceptor),
                     &mut udp_transport,
-                    pending_udp_accept.take(),
+                    &mut pending_udp_accept,
                 )
                 .await;
             let state = match state {
@@ -7477,6 +7581,16 @@ fn with_connection_handler<R>(
     handler.map(|h| f(h.borrow_mut().as_mut()))
 }
 
+/// Refuses the client: The access-denied Set Error Info PDU for a client that opted into it ([MS-RDPBCGR 3.3.5.7.1.1]
+/// User Authorization Failures), then the MCS Disconnect Provider Ultimatum, as for a server-side disconnection
+/// ([MS-RDPBCGR 1.3.1.4.3] Administrator-Initiated on Server).
+///
+/// A client without error-info support gets only the ultimatum, which tells it that the server ended the connection on
+/// purpose.
+/// FreeRDP takes a connection that closes without it for a network failure and reconnects into the same refusal.
+///
+/// [MS-RDPBCGR 3.3.5.7.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/26043070-85f8-4ee8-8721-d7f013c755ca
+/// [MS-RDPBCGR 1.3.1.4.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/43ad66ef-67ac-4034-ad70-8fda54eb5115
 async fn send_access_denied(acceptor: &Acceptor, writer: &mut impl FramedWrite) -> ServerResult<()> {
     let mut buf = WriteBuf::new();
     let written = acceptor
@@ -7488,6 +7602,7 @@ async fn send_access_denied(acceptor: &Acceptor, writer: &mut impl FramedWrite) 
             .await
             .map_err(|e| ServerError::io("write access denied", e))?;
     }
+    send_disconnect_ultimatum(writer).await;
     Ok(())
 }
 
@@ -7978,6 +8093,8 @@ mod preempt_tests {
             display: Arc::new(Mutex::new(Box::new(NoDisplay))),
             credential_validator: None,
             requires_authenticated_credentials: false,
+            #[cfg(feature = "egfx")]
+            offers_graphics_pipeline: false,
         }
     }
 

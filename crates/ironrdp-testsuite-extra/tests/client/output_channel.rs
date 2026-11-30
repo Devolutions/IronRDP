@@ -313,3 +313,59 @@ async fn must_deliver_is_not_starved_by_sustained_latest_only_traffic() {
     );
     flooder.abort();
 }
+
+// oracle: mutant an output channel that lets a queued pointer appearance outlive a connection boundary
+#[tokio::test]
+async fn connection_boundary_drops_stale_pointer_appearance_and_keeps_subsequent_updates() {
+    use ironrdp_client::rdp::DisplayResizeFallbackReason;
+
+    let (sender, mut receiver) = output_channel(4);
+
+    // Queue a pointer appearance before each boundary without consuming it first.
+    sender.send(pointer_bitmap(1)).await.unwrap();
+    sender
+        .send(RdpOutputEvent::DisplayResizeFallback(
+            DisplayResizeFallbackReason::CapabilitiesTimedOut,
+        ))
+        .await
+        .unwrap();
+    sender.send(RdpOutputEvent::Connected).await.unwrap();
+    sender.send(pointer_bitmap(2)).await.unwrap();
+
+    assert!(matches!(
+        receiver.recv().await,
+        Some(RdpOutputEvent::DisplayResizeFallback(_))
+    ));
+    assert!(matches!(receiver.recv().await, Some(RdpOutputEvent::Connected)));
+    match receiver.recv().await {
+        Some(RdpOutputEvent::PointerBitmap(pointer)) => assert_eq!(pointer.hotspot_x, 2),
+        other => panic!("expected post-connect pointer bitmap, got {other:?}"),
+    }
+
+    // A pointer appearance queued before redirect/termination must not arrive after it.
+    sender.send(RdpOutputEvent::PointerHidden).await.unwrap();
+    sender
+        .send(RdpOutputEvent::ServerRedirected {
+            target: "target.example:3389".to_owned(),
+        })
+        .await
+        .unwrap();
+    sender.send(pointer_bitmap(3)).await.unwrap();
+    sender
+        .send(RdpOutputEvent::Terminated(Ok(
+            ironrdp_session::GracefulDisconnectReason::UserInitiated,
+        )))
+        .await
+        .unwrap();
+    drop(sender);
+
+    assert!(matches!(
+        receiver.recv().await,
+        Some(RdpOutputEvent::ServerRedirected { .. })
+    ));
+    assert!(matches!(receiver.recv().await, Some(RdpOutputEvent::Terminated(Ok(_)))));
+    assert!(
+        receiver.recv().await.is_none(),
+        "channel must close without delivering stale pointer appearances"
+    );
+}

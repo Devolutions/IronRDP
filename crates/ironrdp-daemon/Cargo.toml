@@ -40,6 +40,7 @@ now-proto-pdu = "0.5"
 
 [dev-dependencies]
 ironrdp-connector = { path = "../ironrdp-connector" }
+ironrdp-graphics = { path = "../ironrdp-graphics" }
 ironrdp-session = { path = "../ironrdp-session" }
 tokio = { version = "1", features = ["test-util"] }
 
