@@ -110,10 +110,14 @@ fn parse_credentials(value: &JsValue) -> anyhow::Result<Logon> {
         anyhow::bail!("credentials callback must return an object");
     }
 
-    let username = string_field(value, "username")?.context("credentials callback returned no username")?;
-    let password = string_field(value, "password")?.context("credentials callback returned no password")?;
-
     // An empty field from a form left blank counts as left out.
+    let username = string_field(value, "username")?
+        .filter(|username| !username.is_empty())
+        .context("credentials callback returned no username")?;
+    let password = string_field(value, "password")?
+        .filter(|password| !password.is_empty())
+        .context("credentials callback returned no password")?;
+
     Ok(Logon {
         credentials: Credentials::UsernamePassword { username, password },
         domain: string_field(value, "domain")?.filter(|domain| !domain.is_empty()),
@@ -168,13 +172,20 @@ mod tests {
     #[wasm_bindgen_test::wasm_bindgen_test]
     async fn entra_id_excludes_a_callback() {
         // oracle: mutant asking for credentials during Entra ID sign-in, where the server takes the user from the token.
-        assert!(Logon::resolve(true, Some(&credentials_callback()), true).await.is_err());
+        let Err(error) = Logon::resolve(true, Some(&credentials_callback()), true).await else {
+            panic!("Entra ID sign-in rejects a credentials callback");
+        };
+
+        assert_eq!(
+            iron_remote_desktop::IronError::backtrace(&error),
+            "Microsoft Entra ID sign-in excludes the credentials callback"
+        );
     }
 
     #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen_test::wasm_bindgen_test]
     async fn callback_credentials_without_credssp_log_on_automatically() {
-        // oracle: spec MS-RDPBCGR §2.2.1.11.1.1 INFO_AUTOLOGON makes the server log on with the Info Packet credentials.
+        // oracle: mutant leaving AUTOLOGON off, so the server shows its logon screen although the application supplied credentials (MS-RDPBCGR 2.2.1.11.1.1 defines what INFO_AUTOLOGON does).
         let Ok(logon) = Logon::resolve(false, Some(&credentials_callback()), false).await else {
             panic!("the callback supplies credentials");
         };
@@ -200,6 +211,15 @@ mod tests {
             js_sys::Reflect::set(&object, &JsValue::from_str(key), value).expect("set a field on a plain object");
         }
         object.into()
+    }
+
+    /// Returns the message `parse_credentials` rejects `value` with.
+    #[cfg(target_arch = "wasm32")]
+    fn rejection(value: &JsValue) -> String {
+        match parse_credentials(value) {
+            Ok(_) => panic!("expected the credentials to be rejected"),
+            Err(error) => format!("{error:#}"),
+        }
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -268,16 +288,16 @@ mod tests {
             ("kdcProxyUrl", JsValue::from_f64(1234.0)),
         ]);
 
-        assert!(parse_credentials(&mistyped).is_err());
+        assert_eq!(rejection(&mistyped), "credential kdcProxyUrl must be a string");
     }
 
     #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen_test::wasm_bindgen_test]
     fn non_object_result_is_rejected() {
         // oracle: mutant connecting with empty credentials when the callback resolved to nothing.
-        assert!(parse_credentials(&JsValue::NULL).is_err());
-        assert!(parse_credentials(&JsValue::UNDEFINED).is_err());
-        assert!(parse_credentials(&JsValue::from_str("alice")).is_err());
+        for value in [JsValue::NULL, JsValue::UNDEFINED, JsValue::from_str("alice")] {
+            assert_eq!(rejection(&value), "credentials callback must return an object");
+        }
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -290,8 +310,8 @@ mod tests {
             ("password", JsValue::from_str("secret")),
         ]);
 
-        assert!(parse_credentials(&missing).is_err());
-        assert!(parse_credentials(&mistyped).is_err());
+        assert_eq!(rejection(&missing), "credentials callback returned no username");
+        assert_eq!(rejection(&mistyped), "credential username must be a string");
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -304,8 +324,25 @@ mod tests {
             ("password", JsValue::from_f64(1234.0)),
         ]);
 
-        assert!(parse_credentials(&missing).is_err());
-        assert!(parse_credentials(&mistyped).is_err());
+        assert_eq!(rejection(&missing), "credentials callback returned no password");
+        assert_eq!(rejection(&mistyped), "credential password must be a string");
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn empty_username_or_password_is_rejected() {
+        // oracle: mutant connecting with a blank login form, which fails only later at the server, or logs on with empty credentials without CredSSP.
+        let empty_username = object(&[
+            ("username", JsValue::from_str("")),
+            ("password", JsValue::from_str("secret")),
+        ]);
+        let empty_password = object(&[
+            ("username", JsValue::from_str("alice")),
+            ("password", JsValue::from_str("")),
+        ]);
+
+        assert_eq!(rejection(&empty_username), "credentials callback returned no username");
+        assert_eq!(rejection(&empty_password), "credentials callback returned no password");
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -318,7 +355,7 @@ mod tests {
             ("domain", JsValue::from_f64(1234.0)),
         ]);
 
-        assert!(parse_credentials(&mistyped).is_err());
+        assert_eq!(rejection(&mistyped), "credential domain must be a string");
     }
 
     #[cfg(target_arch = "wasm32")]

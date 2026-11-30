@@ -28,6 +28,7 @@ Import the `iron-remote-desktop-rdp.umd.cjs` from `node_modules/` folder.
 The session ignores `withUsername`, `withPassword`, and `withServerDomain`.
 The callback runs once, before the connection opens, and returns `{ username, password, domain, kdcProxyUrl }` or a promise of it; `domain` and `kdcProxyUrl` are optional.
 Rejecting the promise ends the connection, for example when the user dismisses a login dialog.
+An empty `username` or `password` ends the connection as a logon failure, and an empty `domain` or `kdcProxyUrl` counts as left out.
 
 ```ts
 import { ConfigBuilder } from '@devolutions/iron-remote-desktop';
