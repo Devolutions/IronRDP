@@ -567,9 +567,8 @@ fn decode_dib(input: &[u8]) -> Result<(BitmapInfoHeader, usize, &[u8]), BitmapEr
     let header_size = match header.compression {
         BitmapCompression::RGB => BitmapInfoHeader::FIXED_PART_SIZE,
         BitmapCompression::BITFIELDS if header.bit_count == 32 => {
-            const MASKS_SIZE: usize = 4 /* RedMask */ + 4 /* GreenMask */ + 4 /* BlueMask */;
             let masks = src.remaining().get(..MASKS_SIZE).ok_or(BitmapError::InvalidSize)?;
-            if masks != [0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 0] {
+            if masks != STANDARD_BGR_MASKS {
                 return Err(BitmapError::Unsupported("non-standard BGR color masks"));
             }
             BitmapInfoHeader::FIXED_PART_SIZE + MASKS_SIZE
@@ -581,13 +580,42 @@ fn decode_dib(input: &[u8]) -> Result<(BitmapInfoHeader, usize, &[u8]), BitmapEr
     Ok((header, header_size, bitmap))
 }
 
-fn decode_dibv5(input: &[u8]) -> Result<(BitmapV5Header, &[u8]), BitmapError> {
+/// Decodes a `CF_DIBV5` payload: a [BITMAPV5HEADER], optionally the color masks again, and the pixels.
+///
+/// For `BI_BITFIELDS`, [BITMAPV5HEADER] says that the color masks "are specified in the bV5RedMask, bV5GreenMask,
+/// and bV5BlueMask members", and also that "the bmiColors member contains three DWORD color masks", which places
+/// them after the header.
+/// Windows, when it synthesizes `CF_DIBV5`, and Qt write them in both places.
+///
+/// [BITMAPV5HEADER]: https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-bitmapv5header
+fn decode_dibv5(input: &[u8]) -> Result<(BitmapV5Header, usize, &[u8]), BitmapError> {
     let mut src = ReadCursor::new(input);
     let header = BitmapV5Header::decode(&mut src).map_err(BitmapError::Decode)?;
     validate_v5_header(&header)?;
-    let bitmap = bitmap_data(&header.v1, BitmapV5Header::FIXED_PART_SIZE, src.remaining())?;
-    Ok((header, bitmap))
+    // `validate_v5_header` accepts only the standard masks for `BI_BITFIELDS`, so repeated masks are
+    // `STANDARD_BGR_MASKS`.
+    // They are skipped only when a complete bitmap follows them, so that pixels which merely look like the masks
+    // are kept.
+    let header_size = match src.remaining().split_first_chunk::<MASKS_SIZE>() {
+        Some((masks, pixels))
+            if header.v1.compression == BitmapCompression::BITFIELDS
+                && *masks == STANDARD_BGR_MASKS
+                && bitmap_data(&header.v1, BitmapV5Header::FIXED_PART_SIZE + MASKS_SIZE, pixels).is_ok() =>
+        {
+            BitmapV5Header::FIXED_PART_SIZE + MASKS_SIZE
+        }
+        _ => BitmapV5Header::FIXED_PART_SIZE,
+    };
+    let pixels = input.get(header_size..).ok_or(BitmapError::InvalidSize)?;
+    let bitmap = bitmap_data(&header.v1, header_size, pixels)?;
+    Ok((header, header_size, bitmap))
 }
+
+/// Size of the color masks that follow a header with `BI_BITFIELDS` compression.
+const MASKS_SIZE: usize = 4 /* RedMask */ + 4 /* GreenMask */ + 4 /* BlueMask */;
+
+/// The color masks of a BGR bitmap, the only ones supported for `BI_BITFIELDS` compression, as stored after a header.
+const STANDARD_BGR_MASKS: [u8; MASKS_SIZE] = [0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 0];
 
 /// Validates a `CF_DIB` payload without allocating and returns its logical byte length.
 pub fn validate_dib(input: &[u8]) -> Result<usize, BitmapError> {
@@ -597,10 +625,8 @@ pub fn validate_dib(input: &[u8]) -> Result<usize, BitmapError> {
 
 /// Validates a `CF_DIBV5` payload without allocating and returns its logical byte length.
 pub fn validate_dibv5(input: &[u8]) -> Result<usize, BitmapError> {
-    let (_, bitmap) = decode_dibv5(input)?;
-    BitmapV5Header::FIXED_PART_SIZE
-        .checked_add(bitmap.len())
-        .ok_or(BitmapError::BufferTooBig)
+    let (_, header_size, bitmap) = decode_dibv5(input)?;
+    header_size.checked_add(bitmap.len()).ok_or(BitmapError::BufferTooBig)
 }
 
 fn bgra_to_top_down_rgba(
@@ -717,7 +743,7 @@ pub fn dib_to_png(input: &[u8]) -> Result<Vec<u8>, BitmapError> {
 
 /// Converts `CF_DIBV5` to PNG.
 pub fn dibv5_to_png(input: &[u8]) -> Result<Vec<u8>, BitmapError> {
-    let (header, bitmap) = decode_dibv5(input)?;
+    let (header, _, bitmap) = decode_dibv5(input)?;
     let png_ctx = bgra_to_top_down_rgba(&header.v1, bitmap, true)?;
     encode_png(&png_ctx)
 }
