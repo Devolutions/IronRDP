@@ -162,7 +162,11 @@ mod openh264_impl {
 
     impl H264Encoder for OpenH264Encoder {
         fn encode(&mut self, frame: EncodeFrame<'_>) -> EncoderResult<Vec<u8>> {
-            if frame.width == 0 || frame.height == 0 || frame.width % 2 != 0 || frame.height % 2 != 0 {
+            if frame.width == 0
+                || frame.height == 0
+                || !frame.width.is_multiple_of(2)
+                || !frame.height.is_multiple_of(2)
+            {
                 return Err(EncoderError::msg("frame dimensions must be non-zero and even"));
             }
 
@@ -268,14 +272,12 @@ mod tests {
         const W: u32 = 64;
         const H: u32 = 64;
 
-        let mut rgba = vec![0u8; (W * H * 4) as usize];
+        let mut rgba = Vec::new();
         for y in 0..H {
             for x in 0..W {
-                let i = ((y * W + x) * 4) as usize;
-                rgba[i] = (x * 4) as u8;
-                rgba[i + 1] = (y * 4) as u8;
-                rgba[i + 2] = 0x80;
-                rgba[i + 3] = 0xff;
+                let red = u8::try_from(x * 4).unwrap();
+                let green = u8::try_from(y * 4).unwrap();
+                rgba.extend_from_slice(&[red, green, 0x80, 0xff]);
             }
         }
 

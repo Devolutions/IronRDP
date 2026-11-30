@@ -63,6 +63,12 @@ pub fn lints(sh: &Shell) -> anyhow::Result<()> {
         "{CARGO} clippy --workspace --all-targets --features helper,__bench --locked -- -D warnings"
     )
     .run()?;
+    // The OpenH264 decoder tests sit behind `openh264-bundled`, which the workspace run above leaves off.
+    cmd!(
+        sh,
+        "{CARGO} clippy -p ironrdp-egfx -p ironrdp-testsuite-core --all-targets --features ironrdp-egfx/openh264-bundled,ironrdp-testsuite-core/openh264-bundled --locked -- -D warnings"
+    )
+    .run()?;
 
     println!("All good!");
 
@@ -308,6 +314,16 @@ pub fn tests_compile(sh: &Shell) -> anyhow::Result<()> {
         "{CARGO} test -p ironrdp-testsuite-extra --features remote-guard --locked --no-run"
     )
     .run()?;
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-egfx --features openh264-bundled --lib --locked --no-run"
+    )
+    .run()?;
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-testsuite-core --features openh264-bundled --locked --no-run"
+    )
+    .run()?;
     println!("All good!");
     Ok(())
 }
@@ -360,6 +376,17 @@ pub fn tests_run(sh: &Shell) -> anyhow::Result<()> {
     cmd!(
         sh,
         "{CARGO} test -p ironrdp-testsuite-extra --features remote-guard --locked -- client::remote_guard"
+    )
+    .run()?;
+    // These run the real OpenH264 decoder, which the workspace run leaves off.
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-egfx --features openh264-bundled --lib --locked -- encode::tests"
+    )
+    .run()?;
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-testsuite-core --features openh264-bundled --locked -- egfx::decode rdpevor"
     )
     .run()?;
     println!("All good!");

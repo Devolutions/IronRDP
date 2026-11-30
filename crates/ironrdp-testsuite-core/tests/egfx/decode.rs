@@ -62,8 +62,7 @@ fn annex_b_to_avc(data: &[u8]) -> Vec<u8> {
 
         let nal_data = &data[start..end];
 
-        #[expect(clippy::as_conversions, reason = "NAL unit length for test data")]
-        let len = nal_data.len() as u32;
+        let len = u32::try_from(nal_data.len()).unwrap();
         avc.extend_from_slice(&len.to_be_bytes());
         avc.extend_from_slice(nal_data);
     }
@@ -375,8 +374,7 @@ fn test_decode_garbage_input() {
     let nal_data = [0xFF, 0xFE, 0xFD, 0xFC, 0xFB, 0xFA];
     let mut data = Vec::new();
 
-    #[expect(clippy::as_conversions, reason = "test data length")]
-    let len = nal_data.len() as u32;
+    let len = u32::try_from(nal_data.len()).unwrap();
     data.extend_from_slice(&len.to_be_bytes());
     data.extend_from_slice(&nal_data);
 
