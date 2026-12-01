@@ -1559,7 +1559,15 @@ impl GraphicsPipelineClient {
         } else {
             DecoderKey::Shared
         };
-        let picture = HeldPicture::new(surface_id, key, dest_rect.clone(), stream.rectangles, returned);
+        let picture = HeldPicture {
+            surface_id,
+            decoder: key,
+            destination_rectangle: dest_rect.clone(),
+            region_rectangles: stream.rectangles,
+            frame: returned,
+            waiting_since: None,
+            flushed: false,
+        };
         if self.releasing {
             self.held.push_picture_front(picture);
         } else {

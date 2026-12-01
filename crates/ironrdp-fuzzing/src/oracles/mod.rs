@@ -617,8 +617,9 @@ pub fn egfx_annex_b(data: &[u8]) {
     }
     let _ = SequenceParameterSet::parse(data);
     let mut sets = ParameterSets::default();
-    sets.update(&AccessUnit::parse(data));
-    if let Some(key) = sets.key_access_unit(data) {
+    let unit = AccessUnit::parse(data);
+    sets.update(&unit);
+    if let Some(key) = sets.key_access_unit(&unit) {
         assert!(0 < key.sps.width && 0 < key.sps.height);
         assert!(data.len() <= key.data.len());
     }

@@ -111,33 +111,37 @@ fn leading_codes<const N: usize>(unit: &[u8], skip_bytes: usize) -> Option<[u32;
     Some(codes)
 }
 
+/// `value` as an identifier, when it is at most `max`.
+fn bounded_id(value: u32, max: u32) -> Option<u8> {
+    u8::try_from(value).ok().filter(|&id| u32::from(id) <= max)
+}
+
 /// `seq_parameter_set_id` of a sequence parameter set.
 fn sps_id(unit: &[u8]) -> Option<u8> {
     let [id] = leading_codes::<1>(unit, SPS_BYTES_BEFORE_ID)?;
-    u8::try_from(id).ok().filter(|_| id <= MAX_SPS_ID)
+    bounded_id(id, MAX_SPS_ID)
 }
 
 /// `pic_parameter_set_id` and `seq_parameter_set_id` of a picture parameter set.
 fn pps_and_sps_ids(unit: &[u8]) -> Option<(u8, u8)> {
     let [pps, sps] = leading_codes::<2>(unit, 0)?;
-    if !(pps <= MAX_PPS_ID && sps <= MAX_SPS_ID) {
-        return None;
-    }
-    Some((u8::try_from(pps).ok()?, u8::try_from(sps).ok()?))
+    Some((bounded_id(pps, MAX_PPS_ID)?, bounded_id(sps, MAX_SPS_ID)?))
 }
 
 /// `pic_parameter_set_id` of a slice, after `first_mb_in_slice` and `slice_type`.
 fn slice_pps_id(unit: &[u8]) -> Option<u8> {
     let [_, slice_type, pps] = leading_codes::<3>(unit, 0)?;
-    if !(slice_type <= MAX_SLICE_TYPE && pps <= MAX_PPS_ID) {
+    if MAX_SLICE_TYPE < slice_type {
         return None;
     }
-    u8::try_from(pps).ok()
+    bounded_id(pps, MAX_PPS_ID)
 }
 
 /// What an access unit holds, as a decoder starting on it needs to know.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AccessUnit<'a> {
+    /// The Annex B bytes of the access unit.
+    pub data: &'a [u8],
     /// A slice of an IDR picture, which decodes without earlier pictures.
     pub idr: bool,
     /// A slice of a non-IDR picture, which refers to earlier pictures.
@@ -155,7 +159,10 @@ pub struct AccessUnit<'a> {
 impl<'a> AccessUnit<'a> {
     /// Classifies the NAL units of the Annex B access unit `data`.
     pub fn parse(data: &'a [u8]) -> Self {
-        let mut unit = Self::default();
+        let mut unit = Self {
+            data,
+            ..Self::default()
+        };
         for nal in NalUnits::new(data) {
             match nal_unit_type(nal) {
                 Some(kind @ (NAL_IDR_SLICE | NAL_SLICE)) => {
@@ -229,20 +236,19 @@ impl ParameterSets {
         self.pps.clear();
     }
 
-    /// The IDR access unit `data` as a decoder starting on it needs it: behind the parameter sets
+    /// The IDR access unit `unit` as a decoder starting on it needs it: behind the parameter sets
     /// its slices refer to that it does not carry, which [`Self::update`] must have seen.
     ///
     /// Returns `None` for an access unit that is not an IDR picture, whose slices refer to
     /// parameter sets never seen or to different sequence parameter sets, or whose sequence
     /// parameter set is invalid.
-    pub fn key_access_unit(&self, data: &[u8]) -> Option<KeyAccessUnit> {
-        let unit = AccessUnit::parse(data);
+    pub fn key_access_unit(&self, unit: &AccessUnit<'_>) -> Option<KeyAccessUnit> {
         if !unit.is_idr() || unit.slice_pps.is_empty() {
             return None;
         }
         let pps_ids: BTreeSet<u8> = unit.slice_pps.iter().copied().collect();
-        let sps_id = self.single_sps_id(&unit, &pps_ids)?;
-        let sps_unit = self.sps_unit(&unit, sps_id)?;
+        let sps_id = self.single_sps_id(unit, &pps_ids)?;
+        let sps_unit = parameter_set(&unit.sps, &self.sps, sps_id)?;
         let sps = SequenceParameterSet::parse(sps_unit)?;
 
         let mut missing_sets = Vec::new();
@@ -254,31 +260,21 @@ impl ParameterSets {
                 missing_sets.push(self.pps.get(&pps_id)?.as_slice());
             }
         }
-        Some(KeyAccessUnit {
-            data: prepend_nal_units(&missing_sets, data),
-            sps,
-        })
-    }
-
-    fn sps_unit<'a>(&'a self, unit: &AccessUnit<'a>, id: u8) -> Option<&'a [u8]> {
-        unit.sps
-            .get(&id)
-            .copied()
-            .or_else(|| self.sps.get(&id).map(Vec::as_slice))
-    }
-
-    fn pps_unit<'a>(&'a self, unit: &AccessUnit<'a>, id: u8) -> Option<&'a [u8]> {
-        unit.pps
-            .get(&id)
-            .copied()
-            .or_else(|| self.pps.get(&id).map(Vec::as_slice))
+        let prefix_len: usize = missing_sets.iter().map(|set| START_CODE.len() + set.len()).sum();
+        let mut data = Vec::with_capacity(prefix_len + unit.data.len());
+        for set in missing_sets {
+            data.extend_from_slice(&START_CODE);
+            data.extend_from_slice(set);
+        }
+        data.extend_from_slice(unit.data);
+        Some(KeyAccessUnit { data, sps })
     }
 
     fn single_sps_id(&self, unit: &AccessUnit<'_>, pps_ids: &BTreeSet<u8>) -> Option<u8> {
         let sps_ids = pps_ids
             .iter()
             .map(|&pps_id| {
-                let (_, sps_id) = pps_and_sps_ids(self.pps_unit(unit, pps_id)?)?;
+                let (_, sps_id) = pps_and_sps_ids(parameter_set(&unit.pps, &self.pps, pps_id)?)?;
                 Some(sps_id)
             })
             .collect::<Option<BTreeSet<u8>>>()?;
@@ -290,15 +286,9 @@ impl ParameterSets {
     }
 }
 
-fn prepend_nal_units(units: &[&[u8]], data: &[u8]) -> Vec<u8> {
-    let prefix_len: usize = units.iter().map(|unit| START_CODE.len() + unit.len()).sum();
-    let mut joined = Vec::with_capacity(prefix_len + data.len());
-    for unit in units {
-        joined.extend_from_slice(&START_CODE);
-        joined.extend_from_slice(unit);
-    }
-    joined.extend_from_slice(data);
-    joined
+/// Parameter set `id` as the access unit carries it, or else as stored.
+fn parameter_set<'a>(in_unit: &BTreeMap<u8, &'a [u8]>, stored: &'a BTreeMap<u8, Vec<u8>>, id: u8) -> Option<&'a [u8]> {
+    in_unit.get(&id).copied().or_else(|| stored.get(&id).map(Vec::as_slice))
 }
 
 /// The fields of a sequence parameter set a decoder is configured from.
@@ -310,9 +300,13 @@ pub struct SequenceParameterSet {
     pub constraint_flags: u8,
     /// `level_idc`.
     pub level_idc: u8,
-    /// Picture width in pixels, after the frame cropping; never zero.
+    /// Picture width in pixels, after the frame cropping.
+    ///
+    /// INVARIANT: `0 < width`.
     pub width: u32,
-    /// Picture height in pixels, after the frame cropping; never zero.
+    /// Picture height in pixels, after the frame cropping.
+    ///
+    /// INVARIANT: `0 < height`.
     pub height: u32,
     /// `video_full_range_flag` of the VUI, or `None` when the SPS does not signal it (E.1.1).
     pub full_range: Option<bool>,

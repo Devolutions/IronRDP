@@ -34,7 +34,7 @@ fn a_captured_key_access_unit_is_self_contained() {
     let data = annex_b(FOUR, &[&SPS, &PPS, &IDR]);
 
     let unit = AccessUnit::parse(&data);
-    let key = ParameterSets::default().key_access_unit(&data);
+    let key = ParameterSets::default().key_access_unit(&AccessUnit::parse(&data));
 
     assert!(unit.is_idr());
     // oracle: spec ITU-T H.264 §7.3.2.2, §7.3.3 (decoded by hand: PPS 0 refers to SPS 0, the IDR slice to PPS 0)
@@ -64,7 +64,10 @@ fn parameter_sets_before_a_non_idr_slice_are_not_a_key_frame() {
     let unit = AccessUnit::parse(&data);
 
     assert!(!unit.is_idr());
-    assert_eq!(ParameterSets::default().key_access_unit(&data), None);
+    assert_eq!(
+        ParameterSets::default().key_access_unit(&AccessUnit::parse(&data)),
+        None
+    );
 }
 
 // oracle: spec ITU-T H.264 §7.4.1.2.3 (a sequence parameter set alone holds no picture)
@@ -73,7 +76,10 @@ fn a_sequence_parameter_set_alone_is_not_a_key_frame() {
     let data = annex_b(FOUR, &[&SPS]);
 
     assert!(!AccessUnit::parse(&data).is_idr());
-    assert_eq!(ParameterSets::default().key_access_unit(&data), None);
+    assert_eq!(
+        ParameterSets::default().key_access_unit(&AccessUnit::parse(&data)),
+        None
+    );
 }
 
 // oracle: spec ITU-T H.264 §7.4.1.2.1 (a slice refers to the parameter sets activated before it)
@@ -81,10 +87,12 @@ fn a_sequence_parameter_set_alone_is_not_a_key_frame() {
 fn an_idr_without_parameter_sets_gets_the_latest_ones() {
     let idr_only = annex_b(FOUR, &[&IDR]);
     let mut sets = ParameterSets::default();
-    let before_any = sets.key_access_unit(&idr_only);
+    let before_any = sets.key_access_unit(&AccessUnit::parse(&idr_only));
 
     sets.update(&AccessUnit::parse(&annex_b(FOUR, &[&SPS, &PPS, &IDR])));
-    let key = sets.key_access_unit(&idr_only).expect("parameter sets were seen");
+    let key = sets
+        .key_access_unit(&AccessUnit::parse(&idr_only))
+        .expect("parameter sets were seen");
 
     assert_eq!(before_any, None);
     assert_eq!(key.data, annex_b(FOUR, &[&SPS, &PPS, &IDR]));
@@ -124,7 +132,11 @@ fn converted_avc_input_classifies_like_annex_b() {
     avc_to_annex_b_into(&avc, &mut converted);
 
     assert!(AccessUnit::parse(&converted).is_idr());
-    assert!(ParameterSets::default().key_access_unit(&converted).is_some());
+    assert!(
+        ParameterSets::default()
+            .key_access_unit(&AccessUnit::parse(&converted))
+            .is_some()
+    );
 }
 
 // oracle: spec ITU-T H.264 §7.3.2.1.1 (fields decoded by hand: profile 66, constraints 0xC0, level 40,
@@ -271,7 +283,9 @@ fn an_idr_gets_the_parameter_sets_its_slice_refers_to() {
     sets.update(&AccessUnit::parse(&annex_b(FOUR, &[&sps_a, &pps_a, &sps_b, &pps_b])));
     let idr_on_a = annex_b(FOUR, &[&idr_slice(0)]);
 
-    let key = sets.key_access_unit(&idr_on_a).expect("the referenced sets were seen");
+    let key = sets
+        .key_access_unit(&AccessUnit::parse(&idr_on_a))
+        .expect("the referenced sets were seen");
 
     assert_eq!(key.data, annex_b(FOUR, &[&sps_a, &pps_a, &idr_slice(0)]));
     assert_eq!((key.sps.width, key.sps.height), (640, 480));
@@ -284,7 +298,10 @@ fn an_idr_referring_to_an_unknown_pps_is_not_a_key() {
     let mut sets = ParameterSets::default();
     sets.update(&AccessUnit::parse(&annex_b(FOUR, &[&sps(0, 40, 30), &pps(0, 0)])));
 
-    assert_eq!(sets.key_access_unit(&annex_b(FOUR, &[&idr_slice(5)])), None);
+    assert_eq!(
+        sets.key_access_unit(&AccessUnit::parse(&annex_b(FOUR, &[&idr_slice(5)]))),
+        None
+    );
 }
 
 /// Out-of-range identifiers mark the access unit malformed instead of being stored.
@@ -299,7 +316,7 @@ fn a_parameter_set_with_an_out_of_range_id_is_malformed() {
 }
 
 /// Cropping offsets large enough to overflow the crop arithmetic are rejected, not wrapped.
-// oracle: regression codex-web-h264-rereview R1 (frame_crop_left_offset 0x80000000 times CropUnitX 2 panicked)
+// oracle: regression fuzz_regression/egfx_annex_b/sps-crop-overflow.bin (frame_crop_left_offset 0x80000000 times CropUnitX 2 panicked)
 #[test]
 fn an_sps_with_an_overflowing_crop_is_rejected() {
     let unit = [

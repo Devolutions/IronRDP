@@ -428,13 +428,20 @@ fn visible_rect(frame: &JsVideoFrame) -> DecoderResult<VisibleRect> {
     ) else {
         return Err(DecoderError::msg("an unreadable VideoFrame visible rectangle"));
     };
-    if !(0 < width && width <= MAX_PICTURE_SIDE && 0 < height && height <= MAX_PICTURE_SIDE) {
-        return Err(DecoderError::msg(format!("a {width}x{height} picture")));
-    }
-    let (Ok(width), Ok(height)) = (u16::try_from(width), u16::try_from(height)) else {
-        return Err(DecoderError::msg("picture size past 65535"));
+    let side = |pixels: u32| {
+        u16::try_from(pixels)
+            .ok()
+            .filter(|&side| 0 < side && u32::from(side) <= MAX_PICTURE_SIDE)
     };
-    Ok(VisibleRect { x, y, width, height })
+    let (Some(visible_width), Some(visible_height)) = (side(width), side(height)) else {
+        return Err(DecoderError::msg(format!("a {width}x{height} picture")));
+    };
+    Ok(VisibleRect {
+        x,
+        y,
+        width: visible_width,
+        height: visible_height,
+    })
 }
 
 fn copy_options(rect: &VisibleRect) -> Object {

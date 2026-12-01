@@ -196,7 +196,7 @@ impl Stream {
         }
         self.parameter_sets.update(&unit);
         if unit.is_idr() {
-            return self.submit_idr(sink, data, number);
+            return self.submit_idr(sink, &unit, number);
         }
         if self.open.is_none() {
             return Err(DecoderError::msg("waiting for an IDR picture"));
@@ -209,10 +209,10 @@ impl Stream {
         Ok(Vec::new())
     }
 
-    fn submit_idr(&mut self, sink: &mut dyn Sink, data: &[u8], number: u64) -> DecoderResult<Vec<u64>> {
+    fn submit_idr(&mut self, sink: &mut dyn Sink, unit: &AccessUnit<'_>, number: u64) -> DecoderResult<Vec<u64>> {
         let key = self
             .parameter_sets
-            .key_access_unit(data)
+            .key_access_unit(unit)
             .ok_or_else(|| DecoderError::msg("an IDR picture without its parameter sets"))?;
         if MAX_ACCESS_UNIT_BYTES < key.data.len() {
             return Err(DecoderError::msg("an H.264 access unit past 4 MiB"));

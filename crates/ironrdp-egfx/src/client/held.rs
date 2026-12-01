@@ -85,24 +85,6 @@ pub(super) struct HeldPicture {
 }
 
 impl HeldPicture {
-    pub(super) fn new(
-        surface_id: u16,
-        decoder: DecoderKey,
-        destination_rectangle: ExclusiveRectangle,
-        region_rectangles: Vec<ExclusiveRectangle>,
-        frame: Option<DecoderResult<DecodedPicture>>,
-    ) -> Self {
-        Self {
-            surface_id,
-            decoder,
-            destination_rectangle,
-            region_rectangles,
-            frame,
-            waiting_since: None,
-            flushed: false,
-        }
-    }
-
     fn rectangle_bytes(&self) -> usize {
         self.region_rectangles.len() * size_of::<ExclusiveRectangle>()
     }

@@ -704,14 +704,7 @@ impl ActiveStage {
             .process_tunnel(tunnel_type, payload)
             .map_err(SessionError::pdu)?;
         let mut stage_outputs = Vec::new();
-        let (region, window_updates) = self.drain_graphics_pipeline(image)?;
-        if let Some(region) = region {
-            stage_outputs.push(ActiveStageOutput::GraphicsUpdate(region));
-        }
-        if !window_updates.is_empty() {
-            stage_outputs.push(ActiveStageOutput::WindowSurfaceUpdates(window_updates));
-        }
-        self.widen_to_full_refresh(image, &mut stage_outputs);
+        self.push_graphics_pipeline_outputs(image, &mut stage_outputs)?;
         Ok((batch, stage_outputs))
     }
 
@@ -743,6 +736,16 @@ impl ActiveStage {
             let batch = DvcMessageBatch::try_new(channel_id, messages).map_err(SessionError::pdu)?;
             stage_outputs.push(ActiveStageOutput::ResponseFrame(self.encode_dvc_batch_over_tcp(batch)?));
         }
+        self.push_graphics_pipeline_outputs(image, &mut stage_outputs)?;
+        Ok(stage_outputs)
+    }
+
+    /// Adds the graphics updates the graphics pipeline completed to `stage_outputs`.
+    fn push_graphics_pipeline_outputs(
+        &mut self,
+        image: &mut DecodedImage,
+        stage_outputs: &mut Vec<ActiveStageOutput>,
+    ) -> SessionResult<()> {
         let (region, window_updates) = self.drain_graphics_pipeline(image)?;
         if let Some(region) = region {
             stage_outputs.push(ActiveStageOutput::GraphicsUpdate(region));
@@ -750,8 +753,8 @@ impl ActiveStage {
         if !window_updates.is_empty() {
             stage_outputs.push(ActiveStageOutput::WindowSurfaceUpdates(window_updates));
         }
-        self.widen_to_full_refresh(image, &mut stage_outputs);
-        Ok(stage_outputs)
+        self.widen_to_full_refresh(image, stage_outputs);
+        Ok(())
     }
 
     /// Prepares a resize request for routing over TCP or a Soft-Sync tunnel.
