@@ -12,7 +12,7 @@ use std::rc::Rc;
 use ironrdp_core::MonotonicInstant;
 use ironrdp_egfx::annex_b::{AccessUnit, ParameterSets};
 use ironrdp_egfx::decode::{DecodedFrame, DecodedPicture, DecoderError, DecoderResult, Yuv420Frame};
-use tracing::warn;
+use tracing::{debug, warn};
 
 /// Upper bound on one access unit; a 4K IDR picture is well below.
 pub(crate) const MAX_ACCESS_UNIT_BYTES: usize = 4 << 20;
@@ -136,6 +136,9 @@ pub(crate) struct Stream {
     parameter_sets: ParameterSets,
     /// The configuration of the open `VideoDecoder`, `None` until an IDR picture opens one.
     open: Option<Config>,
+    /// The configuration the stream asked for when the open `VideoDecoder` was opened, which is
+    /// [`Stream::open`] unless the decoder fell back on the probed codec.
+    requested: Option<Config>,
     /// The `VideoDecoder` failed or was flushed, so its next chunk must be a key chunk.
     key_required: bool,
     /// `None` once a bound was passed, until the next IDR picture is given.
@@ -165,6 +168,7 @@ impl Stream {
         Self {
             parameter_sets: ParameterSets::default(),
             open: None,
+            requested: None,
             key_required: false,
             history: None,
             queue: VecDeque::new(),
@@ -218,7 +222,7 @@ impl Stream {
             size: Some((key.sps.width, key.sps.height)),
         };
         let mut lost = Vec::new();
-        if self.open.as_ref() != Some(&config) {
+        if self.open.is_none() || self.requested.as_ref() != Some(&config) {
             lost = self.drain_queued_pictures();
             self.reopen(sink, config)?;
         }
@@ -261,6 +265,7 @@ impl Stream {
             codec: self.probed_codec.clone(),
             size: None,
         };
+        self.requested = Some(stream_config.clone());
         for config in [stream_config, fallback] {
             if self.unsupported.contains(&config) {
                 continue;
@@ -590,6 +595,16 @@ impl Pictures {
         self.fail(self.polled..self.submitted, reason);
     }
 
+    /// Ends every picture not returned yet with an error when the `VideoDecoder` was closed or
+    /// replaced, from generation `before` to `after`, or pictures were `lost`. Returns whether it did.
+    pub(crate) fn fail_all_if_decoder_lost(&mut self, before: u64, after: u64, lost: &[u64]) -> bool {
+        let decoder_lost = !lost.is_empty() || before != after;
+        if decoder_lost {
+            self.fail_all("the WebCodecs decoder was closed");
+        }
+        decoder_lost
+    }
+
     /// The next picture in submission order, once returned; its memory is released.
     pub(crate) fn poll(&mut self) -> Option<DecoderResult<DecodedPicture>> {
         let (result, _reservation) = self.finished.remove(&self.polled)?;
@@ -603,6 +618,30 @@ impl Pictures {
         self.polled = self.submitted;
         self.finished.clear();
     }
+}
+
+/// Submits the Annex B access unit `data` as the next picture.
+///
+/// An access unit the stream cannot take, such as a delta picture while it waits for an IDR
+/// picture, ends that picture with an error, so the pipeline drops the update and keeps the
+/// session. Returns whether pictures ended.
+pub(crate) fn submit_picture(
+    stream: &mut Stream,
+    pictures: &mut Pictures,
+    sink: &mut dyn Sink,
+    data: &[u8],
+) -> DecoderResult<bool> {
+    let number = pictures.next_number()?;
+    let generation = stream.decoder_generation();
+    let submitted = stream.submit(sink, data, number);
+    let lost = submitted.as_ref().map_or(&[][..], Vec::as_slice);
+    let mut ended = pictures.fail_all_if_decoder_lost(generation, stream.decoder_generation(), lost);
+    pictures.submitted = number + 1;
+    if let Err(error) = submitted {
+        debug!(%error, "Dropping an H.264 picture the decoder cannot take");
+        ended |= pictures.finish(pictures.generation, number, Err(error), None);
+    }
+    Ok(ended)
 }
 
 /// Whether a picture's samples are expanded from limited to full range before the MS-RDPEGFX
@@ -1208,6 +1247,66 @@ mod tests {
         stream.submit(&mut sink, &key(), 1).expect("IDR on the fallback");
 
         assert_eq!(sink.requests, ["open avc1.42E01F None"]);
+    }
+
+    // oracle: mutant the fallback decoder closed and reopened by every IDR picture of its stream
+    #[wasm_bindgen_test]
+    fn consecutive_idr_pictures_keep_the_fallback_decoder() {
+        let mut sink = Recorder {
+            unsupported: vec!["avc1.42C028".to_owned()],
+            ..Recorder::default()
+        };
+        let mut stream = Stream::new("avc1.42E01F");
+        stream.submit(&mut sink, &key(), 0).expect("IDR on the fallback");
+        stream.pump(&mut sink, at(0));
+        let generation = stream.decoder_generation();
+        sink.requests.clear();
+
+        stream.submit(&mut sink, &key(), 1).expect("second IDR");
+        stream.pump(&mut sink, at(0));
+
+        assert_eq!(stream.decoder_generation(), generation);
+        assert_eq!(sink.requests, ["key 1"]);
+    }
+
+    /// An IDR access unit like [`key`] whose SPS names H.264 level `level_idc`.
+    fn key_at_level(level_idc: u8) -> Vec<u8> {
+        let mut sps = SPS;
+        sps[3] = level_idc;
+        annex_b(&[&sps, &PPS, &IDR])
+    }
+
+    // oracle: spec MS-RDPEGFX §2.2.4.4 (no client message restarts the AVC420 stream), so a delta
+    // picture the decoder cannot take ends only its own picture, not the session
+    #[wasm_bindgen_test]
+    fn a_delta_picture_while_waiting_for_an_idr_picture_fails_only_itself() {
+        let mut sink = Recorder::default();
+        let mut stream = Stream::new("avc1.42E01F");
+        let mut pictures = Pictures::default();
+
+        let ended = submit_picture(&mut stream, &mut pictures, &mut sink, &delta()).expect("not fatal");
+        submit_picture(&mut stream, &mut pictures, &mut sink, &key()).expect("IDR");
+
+        assert!(ended);
+        assert!(pictures.poll().expect("returned").is_err());
+        assert!(pictures.poll().is_none());
+    }
+
+    // oracle: mutant pictures of a closed decoder left waiting when its replacement cannot open
+    #[wasm_bindgen_test]
+    fn pictures_of_a_replaced_decoder_fail_when_its_replacement_cannot_open() {
+        let mut sink = Recorder::default();
+        let mut stream = Stream::new("avc1.42E01F");
+        let mut pictures = Pictures::default();
+        submit_picture(&mut stream, &mut pictures, &mut sink, &key()).expect("IDR");
+        stream.pump(&mut sink, at(0));
+        sink.unsupported = vec!["avc1.42C01F".to_owned(), "avc1.42E01F".to_owned()];
+
+        let ended = submit_picture(&mut stream, &mut pictures, &mut sink, &key_at_level(0x1F)).expect("not fatal");
+
+        assert!(ended);
+        assert!(pictures.poll().expect("first picture").is_err());
+        assert!(pictures.poll().expect("second picture").is_err());
     }
 
     fn picture() -> DecodedPicture {

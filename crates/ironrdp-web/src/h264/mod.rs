@@ -273,8 +273,11 @@ impl Registered {
 
     /// Fails every picture not returned yet when the `VideoDecoder` was closed or replaced.
     fn fail_pictures_if_decoder_lost(&mut self, generation_before: u64, lost: &[u64]) {
-        if !lost.is_empty() || self.stream.decoder_generation() != generation_before {
-            self.pictures.fail_all("the WebCodecs decoder was closed");
+        let generation_after = self.stream.decoder_generation();
+        if self
+            .pictures
+            .fail_all_if_decoder_lost(generation_before, generation_after, lost)
+        {
             (self.notify)();
         }
     }
@@ -287,11 +290,9 @@ impl Registered {
         } else {
             data
         };
-        let number = self.pictures.next_number()?;
-        let generation = self.stream.decoder_generation();
-        let lost = self.stream.submit(&mut self.sink, data, number)?;
-        self.fail_pictures_if_decoder_lost(generation, &lost);
-        self.pictures.submitted = number + 1;
+        if stream::submit_picture(&mut self.stream, &mut self.pictures, &mut self.sink, data)? {
+            (self.notify)();
+        }
         self.pump();
         Ok(DecodeStatus::Pending)
     }
