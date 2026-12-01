@@ -2193,7 +2193,19 @@ fn decode_execute_result(src: &mut ReadCursor<'_>) -> DecodeResult<ExecuteResult
             "does not match the remaining PDU body"
         ));
     }
-    let executable = decode_non_terminated_utf16(src, executable_length, "ExeOrFile", 1, MAX_EXECUTABLE_BYTES)?;
+    // FreeRDP-based servers, including the WSLg compositor, echo the program with its null
+    // terminator; accept one trailing terminator here but still reject an embedded null.
+    if !(1..=MAX_EXECUTABLE_BYTES).contains(&executable_length) {
+        return Err(invalid_field_err!(
+            "ExeOrFile",
+            "UTF-16 byte length is outside the permitted range"
+        ));
+    }
+    let executable = decode_utf16(src, executable_length, "ExeOrFile")?;
+    let executable = executable.strip_suffix('\0').map(str::to_owned).unwrap_or(executable);
+    if executable.contains('\0') {
+        return Err(invalid_field_err!("ExeOrFile", "must not contain a null terminator"));
+    }
     Ok(ExecuteResultPdu {
         flags,
         result,
