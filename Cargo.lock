@@ -3129,6 +3129,7 @@ dependencies = [
  "ironrdp-displaycontrol",
  "ironrdp-dvc",
  "ironrdp-egfx",
+ "ironrdp-gfxredir",
  "ironrdp-graphics",
  "ironrdp-pdu",
  "ironrdp-rdpadrv",
@@ -3146,6 +3147,16 @@ dependencies = [
  "ironrdp-rdpsnd",
  "ironrdp-svc",
  "ironrdp-w365",
+]
+
+[[package]]
+name = "ironrdp-gfxredir"
+version = "0.0.0"
+dependencies = [
+ "ironrdp-core 0.3.1",
+ "ironrdp-dvc",
+ "ironrdp-pdu",
+ "tracing",
 ]
 
 [[package]]
@@ -3743,6 +3754,7 @@ dependencies = [
  "ironrdp-egfx-native",
  "ironrdp-error 0.2.1",
  "ironrdp-fuzzing",
+ "ironrdp-gfxredir",
  "ironrdp-graphics",
  "ironrdp-input",
  "ironrdp-pdu",

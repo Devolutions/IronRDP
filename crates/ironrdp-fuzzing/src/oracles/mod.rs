@@ -250,6 +250,7 @@ pub fn pdu_decode(data: &[u8]) {
     let _ = decode::<ironrdp_rdpel::pdu::LocationPdu>(data);
     let _ = decode::<ironrdp_rdpet::pdu::TelemetryPdu>(data);
     let _ = decode::<ironrdp_rdpemsc::pdu::MouseCursorPdu>(data);
+    let _ = decode::<ironrdp_gfxredir::pdu::GfxRedirPdu>(data);
     let _ = decode::<ironrdp_rdpetxt::pdu::ServerPdu>(data);
     let _ = decode::<ironrdp_rdpetxt::pdu::ClientPdu>(data);
     let _ = decode::<ironrdp_rdpadrv::pdu::AudioLevelPdu>(data);
@@ -458,6 +459,9 @@ pub fn pdu_round_trip(data: &[u8]) {
 
     // Mouse cursor
     pdu_round_trip_one!(data, ironrdp_rdpemsc::pdu::MouseCursorPdu);
+
+    // RemoteApp graphics redirection
+    pdu_round_trip_one!(data, ironrdp_gfxredir::pdu::GfxRedirPdu);
 
     // Text input
     pdu_round_trip_one!(data, ironrdp_rdpetxt::pdu::ServerPdu);

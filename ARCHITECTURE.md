@@ -154,6 +154,11 @@ The crate sends only the connection milestones measured by its caller and reads 
 Mouse cursor dynamic channel client, server, and PDU codecs implemented as described in MS-RDPEMSC.
 The client queues pointer updates for the caller, which applies them through its existing MS-RDPBCGR pointer handling; the crate performs no I/O.
 
+#### [`crates/ironrdp-gfxredir`](./crates/ironrdp-gfxredir)
+
+RemoteApp graphics redirection dynamic channel client and PDU codecs, following FreeRDP's `gfxredir` channel since the channel has no published specification.
+The server presents RemoteApp windows from buffers in shared memory pools, as WSLg's compositor does; the crate performs no I/O, and an embedder maps the pools and shows the windows.
+
 #### [`crates/ironrdp-rdpadrv`](./crates/ironrdp-rdpadrv)
 
 Audio level and drive letter persistence dynamic channel clients, servers, and PDU codecs implemented as described in MS-RDPADRV.

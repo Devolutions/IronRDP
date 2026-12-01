@@ -57,6 +57,7 @@ ironrdp-fuzzing.path = "../ironrdp-fuzzing"
 ironrdp-graphics = { path = "../ironrdp-graphics", features = ["__test"] }
 ironrdp-str.path = "../ironrdp-str"
 ironrdp-svc.path = "../ironrdp-svc"
+ironrdp-gfxredir.path = "../ironrdp-gfxredir"
 ironrdp-input.path = "../ironrdp-input"
 ironrdp-rdcleanpath.path = "../ironrdp-rdcleanpath"
 ironrdp-rdpadrv.path = "../ironrdp-rdpadrv"
