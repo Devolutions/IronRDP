@@ -290,11 +290,13 @@ pub mod ffi {
             self.direct_dvc = Some(direct_dvc.clone());
         }
 
-        /// Selects every attached camera for MS-RDPECAM redirection.
+        /// Selects every attached camera for [MS-RDPECAM] redirection.
         ///
         /// Cameras attached during the session are selected as well.
         /// Call `ActiveStage::poll_camera` periodically to apply camera changes while the session is idle.
         /// Camera redirection is supported only on Windows.
+        ///
+        /// [MS-RDPECAM]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpecam/
         pub fn set_redirect_all_cameras(&mut self, enabled: bool) -> Result<(), Box<IronRdpError>> {
             self.redirected_cameras.set_redirect_all(enabled)
         }
@@ -587,7 +589,7 @@ mod tests {
     }
 
     #[cfg(not(windows))]
-    // oracle: reference ffi/src/connector/config.rs::ConfigBuilder::add_redirected_drive
+    // oracle: mutant allow camera redirection on unsupported platforms
     #[test]
     fn camera_redirection_is_rejected_on_unsupported_platforms() {
         let mut builder = super::ffi::ConfigBuilder::new();

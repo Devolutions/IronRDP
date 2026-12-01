@@ -23,6 +23,12 @@ struct IronRdpErrorInner {
     kind: IronRdpErrorKind,
 }
 
+impl Display for ffi::IronRdpError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&self.0.repr)
+    }
+}
+
 // Helper function to create an IronRdpError
 fn make_ffi_error(repr: String, kind: IronRdpErrorKind) -> Box<ffi::IronRdpError> {
     Box::new(ffi::IronRdpError(IronRdpErrorInner { repr, kind }))

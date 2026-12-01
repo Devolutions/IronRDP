@@ -481,6 +481,167 @@ fn overlapping_sample_requests_are_answered_on_their_own_channels() {
     assert_eq!(channels, [21, 20]);
 }
 
+// oracle: regression https://github.com/Devolutions/IronRDP/pull/2567#discussion_r4759931907
+#[test]
+fn closing_a_sample_channel_discards_its_pending_requests_even_when_the_id_is_reused() {
+    let uplink = Uplink::new();
+    let device = negotiated_device(ProtocolVersion::V2);
+    let mut listener = device.listener(|| Some(FakeCamera::new()), uplink.callback());
+    let mut control = listener.create(20).unwrap();
+    let mut stream = listener.create(21).unwrap();
+    control.start(20).unwrap();
+    stream.start(21).unwrap();
+
+    let send = |processor: &mut Box<dyn ironrdp_dvc::DvcClientProcessor>, channel_id, pdu| {
+        let encoded = encode_vec(&DeviceMessage::new(ProtocolVersion::V2, pdu)).unwrap();
+        processor.process(channel_id, &encoded).unwrap()
+    };
+    send(&mut control, 20, DevicePdu::ActivateDeviceRequest);
+    send(
+        &mut control,
+        20,
+        DevicePdu::StartStreamsRequest(vec![StartStreamInfo {
+            stream_index: 0,
+            media_type: media_type(),
+        }]),
+    );
+    send(&mut stream, 21, DevicePdu::SampleRequest(0));
+    stream.close(21);
+    let mut replacement = listener.create(21).unwrap();
+    replacement.start(21).unwrap();
+    send(&mut replacement, 21, DevicePdu::SampleRequest(0));
+
+    let client = control.as_any().downcast_ref::<DeviceClient<FakeCamera>>().unwrap();
+    let sink = client.with_backend(|backend| backend.sink.clone()).unwrap().unwrap();
+    assert_eq!(sink.send_sample(0, vec![0x55; 12]), SampleDelivery::Sent);
+    assert_eq!(sink.send_sample(0, vec![0x55; 12]), SampleDelivery::NotRequested);
+    assert_eq!(uplink.take().len(), 1);
+}
+
+// oracle: regression https://github.com/Devolutions/IronRDP/pull/2567#discussion_r4759931907
+#[test]
+fn queued_sample_lifetimes_end_when_streams_stop_or_are_replaced() {
+    let queued = Arc::new(Mutex::new(Vec::new()));
+    let received = Arc::clone(&queued);
+    let uplink = Arc::new(move |_channel, _messages, lifetime| {
+        received.lock().unwrap().push(lifetime);
+        Ok(())
+    });
+    let device = negotiated_device(ProtocolVersion::V2);
+    let mut client = DeviceClient::new_with_lifetime(&device, FakeCamera::new(), uplink);
+    client.start(7).unwrap();
+    exchange(&mut client, 7, DevicePdu::ActivateDeviceRequest);
+    let start = DevicePdu::StartStreamsRequest(vec![StartStreamInfo {
+        stream_index: 0,
+        media_type: media_type(),
+    }]);
+    exchange(&mut client, 7, start.clone());
+    exchange(&mut client, 7, DevicePdu::SampleRequest(0));
+    let first = client.with_backend(|backend| backend.sink.clone()).unwrap().unwrap();
+    assert_eq!(first.send_sample(0, vec![0x55; 12]), SampleDelivery::Sent);
+    assert!(queued.lock().unwrap()[0].is_active());
+
+    client.with_backend(|backend| backend.fail_next_start = true);
+    assert_eq!(
+        exchange(&mut client, 7, start.clone()),
+        Some(DevicePdu::ErrorResponse(ErrorCode::Unexpected))
+    );
+    assert!(queued.lock().unwrap()[0].is_active());
+    exchange(&mut client, 7, start);
+    assert!(!queued.lock().unwrap()[0].is_active());
+    exchange(&mut client, 7, DevicePdu::SampleRequest(0));
+    let second = client.with_backend(|backend| backend.sink.clone()).unwrap().unwrap();
+    assert_eq!(second.send_sample(0, vec![0x55; 12]), SampleDelivery::Sent);
+    assert!(queued.lock().unwrap()[1].is_active());
+    exchange(&mut client, 7, DevicePdu::StopStreamsRequest);
+    assert!(!queued.lock().unwrap()[1].is_active());
+}
+
+// oracle: regression https://github.com/Devolutions/IronRDP/pull/2567#discussion_r4759931907
+#[test]
+fn queued_sample_lifetime_ends_on_channel_close_even_if_the_id_is_reused() {
+    let queued = Arc::new(Mutex::new(Vec::new()));
+    let received = Arc::clone(&queued);
+    let uplink = Arc::new(move |_channel, _messages, lifetime| {
+        received.lock().unwrap().push(lifetime);
+        Ok(())
+    });
+    let device = negotiated_device(ProtocolVersion::V2);
+    let mut listener = device.listener_with_lifetime(|| Some(FakeCamera::new()), uplink);
+    let mut control = listener.create(20).unwrap();
+    let mut stream = listener.create(21).unwrap();
+    control.start(20).unwrap();
+    stream.start(21).unwrap();
+    let send = |processor: &mut Box<dyn ironrdp_dvc::DvcClientProcessor>, channel_id, pdu| {
+        let encoded = encode_vec(&DeviceMessage::new(ProtocolVersion::V2, pdu)).unwrap();
+        processor.process(channel_id, &encoded).unwrap()
+    };
+    send(&mut control, 20, DevicePdu::ActivateDeviceRequest);
+    send(
+        &mut control,
+        20,
+        DevicePdu::StartStreamsRequest(vec![StartStreamInfo {
+            stream_index: 0,
+            media_type: media_type(),
+        }]),
+    );
+    send(&mut stream, 21, DevicePdu::SampleRequest(0));
+    let client = control.as_any().downcast_ref::<DeviceClient<FakeCamera>>().unwrap();
+    let sink = client.with_backend(|backend| backend.sink.clone()).unwrap().unwrap();
+    assert_eq!(sink.send_sample(0, vec![0x55; 12]), SampleDelivery::Sent);
+    stream.close(21);
+    let mut replacement = listener.create(21).unwrap();
+    replacement.start(21).unwrap();
+    send(&mut replacement, 21, DevicePdu::SampleRequest(0));
+    assert_eq!(sink.send_sample(0, vec![0x55; 12]), SampleDelivery::Sent);
+    assert!(!queued.lock().unwrap()[0].is_active());
+    assert!(queued.lock().unwrap()[1].is_active());
+}
+
+// oracle: regression https://github.com/Devolutions/IronRDP/pull/2567#discussion_r4759931907
+#[test]
+fn sample_enqueued_during_channel_close_has_an_expired_lifetime() {
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    let resume_rx = Mutex::new(resume_rx);
+    let queued = Arc::new(Mutex::new(Vec::new()));
+    let received = Arc::clone(&queued);
+    let uplink = Arc::new(move |_channel, _messages, lifetime| {
+        entered_tx.send(()).unwrap();
+        resume_rx.lock().unwrap().recv().unwrap();
+        received.lock().unwrap().push(lifetime);
+        Ok(())
+    });
+    let device = negotiated_device(ProtocolVersion::V2);
+    let mut listener = device.listener_with_lifetime(|| Some(FakeCamera::new()), uplink);
+    let mut control = listener.create(20).unwrap();
+    let mut stream = listener.create(21).unwrap();
+    control.start(20).unwrap();
+    stream.start(21).unwrap();
+    let send = |processor: &mut Box<dyn ironrdp_dvc::DvcClientProcessor>, channel_id, pdu| {
+        let encoded = encode_vec(&DeviceMessage::new(ProtocolVersion::V2, pdu)).unwrap();
+        processor.process(channel_id, &encoded).unwrap()
+    };
+    send(&mut control, 20, DevicePdu::ActivateDeviceRequest);
+    send(
+        &mut control,
+        20,
+        DevicePdu::StartStreamsRequest(vec![StartStreamInfo {
+            stream_index: 0,
+            media_type: media_type(),
+        }]),
+    );
+    send(&mut stream, 21, DevicePdu::SampleRequest(0));
+    let client = control.as_any().downcast_ref::<DeviceClient<FakeCamera>>().unwrap();
+    let sink = client.with_backend(|backend| backend.sink.clone()).unwrap().unwrap();
+    let capture = std::thread::spawn(move || sink.send_sample(0, vec![0x55; 12]));
+    entered_rx.recv().unwrap();
+    stream.close(21);
+    resume_tx.send(()).unwrap();
+    assert_eq!(capture.join().unwrap(), SampleDelivery::Sent);
+    assert!(!queued.lock().unwrap()[0].is_active());
+}
+
 #[test]
 fn deactivating_on_another_channel_takes_over_the_activation() {
     let uplink = Uplink::new();

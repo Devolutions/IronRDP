@@ -25,9 +25,28 @@ pub const MAX_PENDING_SAMPLE_REQUESTS: u32 = 64;
 
 /// Callback used to push already-wrapped DRDYNVC messages into the session loop.
 ///
-/// Captured samples are produced outside the DVC processing call, so their Sample Responses are
-/// sent through this callback instead of being returned from [`DvcProcessor::process`].
+/// Captured samples are produced outside the DVC processing call, so their Sample Responses are sent through this callback instead of being returned from [`DvcProcessor::process`].
+/// Use [`SampleUplinkWithLifetime`] when responses are queued for later delivery.
 pub type SampleUplink = Arc<dyn Fn(u32, Vec<SvcMessage>) -> PduResult<()> + Send + Sync>;
+
+/// Callback that preserves the lifetime of a queued sample response.
+///
+/// Check the lifetime before sending a queued response, while serializing that check with DVC processing.
+pub type SampleUplinkWithLifetime = Arc<dyn Fn(u32, Vec<SvcMessage>, SampleLifetime) -> PduResult<()> + Send + Sync>;
+
+/// The stream and channel lifetimes associated with a sample response.
+#[derive(Clone, Debug)]
+pub struct SampleLifetime {
+    stream: Arc<AtomicBool>,
+    channel: Arc<AtomicBool>,
+}
+
+impl SampleLifetime {
+    /// Returns whether both the stream and the requesting channel are still active.
+    pub fn is_active(&self) -> bool {
+        self.stream.load(Ordering::Acquire) && self.channel.load(Ordering::Acquire)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EnumerationState {
@@ -107,6 +126,18 @@ impl RedirectedDevice {
     /// `factory` is called each time the server opens the device channel; returning `None`
     /// declines the channel.
     pub fn listener<B, F>(&self, factory: F, uplink: SampleUplink) -> DeviceChannelListener<B>
+    where
+        B: CameraBackend,
+        F: FnMut() -> Option<B> + Send + 'static,
+    {
+        self.listener_with_lifetime(
+            factory,
+            Arc::new(move |channel_id, messages, _| uplink(channel_id, messages)),
+        )
+    }
+
+    /// Creates a listener whose queued sample responses carry their lifetimes.
+    pub fn listener_with_lifetime<B, F>(&self, factory: F, uplink: SampleUplinkWithLifetime) -> DeviceChannelListener<B>
     where
         B: CameraBackend,
         F: FnMut() -> Option<B> + Send + 'static,
@@ -402,7 +433,7 @@ pub trait CameraBackend: Send + 'static {
 /// Result of offering a captured sample to a [`SampleSink`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SampleDelivery {
-    /// The sample answered an outstanding Sample Request.
+    /// The session accepted a response for an outstanding Sample Request.
     Sent,
     /// No Sample Request is outstanding; the backend may keep the sample for the next request.
     NotRequested,
@@ -419,14 +450,14 @@ struct SinkStream {
     media_type: MediaType,
     /// Channels of the unanswered Sample Requests, oldest first. Each response goes to the
     /// channel of the request it answers.
-    requests: spin::Mutex<VecDeque<u32>>,
+    requests: spin::Mutex<VecDeque<(u32, Arc<AtomicBool>)>>,
 }
 
 struct SampleSinkInner {
     version: ProtocolVersion,
-    active: AtomicBool,
+    active: Arc<AtomicBool>,
     streams: Vec<SinkStream>,
-    uplink: SampleUplink,
+    uplink: SampleUplinkWithLifetime,
 }
 
 /// Delivery handle for the streams selected by one Start Streams Request.
@@ -448,11 +479,11 @@ impl core::fmt::Debug for SampleSink {
 }
 
 impl SampleSink {
-    fn new(version: ProtocolVersion, streams: &[StartStreamInfo], uplink: SampleUplink) -> Self {
+    fn new(version: ProtocolVersion, streams: &[StartStreamInfo], uplink: SampleUplinkWithLifetime) -> Self {
         Self {
             inner: Arc::new(SampleSinkInner {
                 version,
-                active: AtomicBool::new(true),
+                active: Arc::new(AtomicBool::new(true)),
                 streams: streams
                     .iter()
                     .map(|stream| SinkStream {
@@ -474,7 +505,9 @@ impl SampleSink {
     /// Number of unanswered Sample Requests for `stream_index`.
     pub fn pending_requests(&self, stream_index: u8) -> u32 {
         self.stream(stream_index).map_or(0, |stream| {
-            u32::try_from(stream.requests.lock().len()).unwrap_or(u32::MAX)
+            let mut requests = stream.requests.lock();
+            requests.retain(|(_, active)| active.load(Ordering::Acquire));
+            u32::try_from(requests.len()).unwrap_or(u32::MAX)
         })
     }
 
@@ -517,30 +550,42 @@ impl SampleSink {
         if !self.is_active() {
             return SampleDelivery::Stopped;
         }
-        let Some(channel_id) = stream.requests.lock().pop_front() else {
-            return SampleDelivery::NotRequested;
+        let (channel_id, channel) = {
+            let mut requests = stream.requests.lock();
+            requests.retain(|(_, active)| active.load(Ordering::Acquire));
+            let Some(request) = requests.pop_front() else {
+                return SampleDelivery::NotRequested;
+            };
+            request
+        };
+        let lifetime = SampleLifetime {
+            stream: Arc::clone(&self.inner.active),
+            channel,
         };
         let message = DeviceMessage::new(self.inner.version, pdu);
         let result = encode_dvc_messages(channel_id, vec![Box::new(message)], ChannelFlags::empty())
             .map_err(|error| encode_err!(error))
-            .and_then(|messages| (self.inner.uplink)(channel_id, messages));
+            .and_then(|messages| (self.inner.uplink)(channel_id, messages, lifetime.clone()));
         match result {
             Ok(()) => SampleDelivery::Sent,
             Err(error) => {
                 trace!(%error, "Camera sample was not accepted by the session");
-                stream.requests.lock().push_front(channel_id);
+                if lifetime.is_active() {
+                    stream.requests.lock().push_front((channel_id, lifetime.channel));
+                }
                 SampleDelivery::Failed
             }
         }
     }
 
-    fn request(&self, stream_index: u8, channel_id: u32) -> Result<(), ErrorCode> {
+    fn request(&self, stream_index: u8, channel_id: u32, channel: Arc<AtomicBool>) -> Result<(), ErrorCode> {
         let stream = self.stream(stream_index).ok_or(ErrorCode::InvalidStreamNumber)?;
         let mut requests = stream.requests.lock();
+        requests.retain(|(_, active)| active.load(Ordering::Acquire));
         if MAX_PENDING_SAMPLE_REQUESTS <= u32::try_from(requests.len()).unwrap_or(u32::MAX) {
             return Err(ErrorCode::InvalidRequest);
         }
-        requests.push_back(channel_id);
+        requests.push_back((channel_id, channel));
         Ok(())
     }
 
@@ -624,9 +669,18 @@ pub struct DeviceClient<B> {
     session: Arc<SessionShared>,
     advertised: Arc<AtomicBool>,
     device: SharedDevice<B>,
-    uplink: SampleUplink,
+    uplink: SampleUplinkWithLifetime,
     version: ProtocolVersion,
     channel_id: Option<u32>,
+    channel_active: Option<Arc<AtomicBool>>,
+}
+
+impl<B> Drop for DeviceClient<B> {
+    fn drop(&mut self) {
+        if let Some(active) = &self.channel_active {
+            active.store(false, Ordering::Release);
+        }
+    }
 }
 
 impl<B> DeviceClient<B>
@@ -637,6 +691,15 @@ where
     ///
     /// [`RedirectedDevice::listener`] shares one device between all the channels the server opens.
     pub fn new(device: &RedirectedDevice, backend: B, uplink: SampleUplink) -> Self {
+        Self::new_with_lifetime(
+            device,
+            backend,
+            Arc::new(move |channel_id, messages, _| uplink(channel_id, messages)),
+        )
+    }
+
+    /// Creates a single-channel processor with lifetime-aware sample delivery.
+    pub fn new_with_lifetime(device: &RedirectedDevice, backend: B, uplink: SampleUplinkWithLifetime) -> Self {
         let state = Arc::new(spin::Mutex::new(DeviceState {
             backend: Some(backend),
             activation_depth: 0,
@@ -647,7 +710,7 @@ where
         Self::with_device(device, state, uplink)
     }
 
-    fn with_device(device: &RedirectedDevice, state: SharedDevice<B>, uplink: SampleUplink) -> Self {
+    fn with_device(device: &RedirectedDevice, state: SharedDevice<B>, uplink: SampleUplinkWithLifetime) -> Self {
         Self {
             channel_name: device.descriptor.channel_name.clone(),
             session: Arc::clone(&device.session),
@@ -656,6 +719,7 @@ where
             uplink,
             version: ProtocolVersion::V1,
             channel_id: None,
+            channel_active: None,
         }
     }
 
@@ -782,7 +846,13 @@ where
                     });
                 };
                 // Samples answer on the channel that asked for them.
-                return match sink.request(stream_index, channel_id) {
+                let Some(channel) = &self.channel_active else {
+                    return Some(DevicePdu::SampleErrorResponse {
+                        stream_index,
+                        error: ErrorCode::InvalidRequest,
+                    });
+                };
+                return match sink.request(stream_index, channel_id, Arc::clone(channel)) {
                     Ok(()) => {
                         backend.sample_requested(stream_index);
                         None
@@ -827,6 +897,9 @@ where
         let Some(channel_id) = self.channel_id else {
             return;
         };
+        if let Some(active) = self.channel_active.take() {
+            active.store(false, Ordering::Release);
+        }
         let mut state = self.device.lock();
         state.open_channels = state.open_channels.saturating_sub(1);
         let held = state.held_by(channel_id);
@@ -945,6 +1018,7 @@ where
         }
         self.version = self.session.version();
         self.channel_id = Some(channel_id);
+        self.channel_active = Some(Arc::new(AtomicBool::new(true)));
         self.device.lock().open_channels += 1;
         debug!(channel_id, version = ?self.version, "Camera device channel started");
         Ok(Vec::new())
@@ -1032,7 +1106,7 @@ pub struct DeviceChannelListener<B> {
     device: RedirectedDevice,
     state: SharedDevice<B>,
     factory: Box<dyn FnMut() -> Option<B> + Send>,
-    uplink: SampleUplink,
+    uplink: SampleUplinkWithLifetime,
 }
 
 impl<B> DvcChannelListener for DeviceChannelListener<B>

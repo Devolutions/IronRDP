@@ -44,10 +44,112 @@ impl CameraSelection {
 
     #[cfg(any(windows, test))]
     fn selects(&self, symbolic_link: &str, friendly_name: &str) -> bool {
-        self.redirect_all
-            || self.include.iter().any(|identifier| {
-                identifier.eq_ignore_ascii_case(symbolic_link) || identifier.eq_ignore_ascii_case(friendly_name)
+        if self.redirect_all {
+            return true;
+        }
+        let symbolic_link = symbolic_link.to_lowercase();
+        let friendly_name = friendly_name.to_lowercase();
+        self.include.iter().any(|identifier| {
+            let identifier = identifier.to_lowercase();
+            identifier == symbolic_link || identifier == friendly_name
+        })
+    }
+}
+
+#[cfg(any(windows, test))]
+mod sample_queue {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+    use std::sync::{Arc, Mutex};
+
+    use ironrdp::pdu::{PduResult, pdu_other_err};
+    use ironrdp::svc::SvcMessage;
+
+    pub(super) const CAPACITY: usize = 64;
+    // A maximum 64 MiB sample is split into DVC fragments, each with its own allocation.
+    pub(super) const BYTE_LIMIT: usize = 80 * 1024 * 1024;
+    const MESSAGE_ALLOCATION_OVERHEAD: usize = 64;
+
+    pub(super) struct Sender<T> {
+        sender: SyncSender<Queued<T>>,
+        bytes: Arc<AtomicUsize>,
+        limit: usize,
+    }
+
+    pub(super) struct Queue<T> {
+        receiver: Mutex<Receiver<Queued<T>>>,
+    }
+
+    pub(super) struct Queued<T> {
+        pub(super) item: T,
+        pub(super) charge: Charge,
+    }
+
+    pub(super) struct Charge {
+        bytes: Arc<AtomicUsize>,
+        pub(super) size: usize,
+    }
+
+    impl Drop for Charge {
+        fn drop(&mut self) {
+            self.bytes.fetch_sub(self.size, Ordering::AcqRel);
+        }
+    }
+
+    pub(super) fn channel<T>(capacity: usize, limit: usize) -> (Sender<T>, Queue<T>) {
+        let (sender, receiver) = mpsc::sync_channel(capacity);
+        (
+            Sender {
+                sender,
+                bytes: Arc::new(AtomicUsize::new(0)),
+                limit,
+            },
+            Queue {
+                receiver: Mutex::new(receiver),
+            },
+        )
+    }
+
+    pub(super) fn message_charge<T>(messages: &Vec<SvcMessage>) -> Option<usize> {
+        let base = messages
+            .capacity()
+            .checked_mul(size_of::<SvcMessage>())?
+            .checked_add(size_of::<Queued<T>>())?;
+        messages.iter().try_fold(base, |total, message| {
+            total
+                .checked_add(MESSAGE_ALLOCATION_OVERHEAD)?
+                .checked_add(message.unframed_pdu_size())
+        })
+    }
+
+    impl<T> Sender<T> {
+        pub(super) fn send(&self, item: T, size: usize) -> PduResult<()> {
+            self.bytes
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                    current.checked_add(size).filter(|next| *next <= self.limit)
+                })
+                .map_err(|_| pdu_other_err!("camera sample queue byte limit exceeded"))?;
+            let queued = Queued {
+                item,
+                charge: Charge {
+                    bytes: Arc::clone(&self.bytes),
+                    size,
+                },
+            };
+            self.sender.try_send(queued).map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => pdu_other_err!("camera sample queue is full"),
+                mpsc::TrySendError::Disconnected(_) => pdu_other_err!("camera sample queue is closed"),
             })
+        }
+    }
+
+    impl<T> Queue<T> {
+        pub(super) fn try_recv(&self) -> Result<Queued<T>, TryRecvError> {
+            self.receiver
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .try_recv()
+        }
     }
 }
 
@@ -59,28 +161,26 @@ pub(crate) struct CameraShared;
 #[cfg(windows)]
 mod native {
     use std::collections::{BTreeMap, HashSet};
-    use std::sync::mpsc::{Receiver, TrySendError, sync_channel};
     use std::sync::{Arc, Mutex};
 
-    use anyhow::Context as _;
     use ironrdp::connector::ClientConnector;
     use ironrdp::dvc::{DrdynvcClient, DvcMessageBatch};
     use ironrdp::pdu::pdu_other_err;
     use ironrdp::session::{ActiveStage, ActiveStageOutput};
-    use ironrdp_rdpecam::client::{CameraRedirectionSession, DeviceChannelListener, RedirectedDevice, SampleUplink};
+    use ironrdp_rdpecam::client::{
+        CameraRedirectionSession, DeviceChannelListener, RedirectedDevice, SampleLifetime, SampleUplinkWithLifetime,
+    };
     use ironrdp_rdpecam::{DeviceDescriptor, ENUMERATION_CHANNEL_NAME, EnumerationClient};
     use ironrdp_rdpecam_native::{
         CameraDeviceInfo as NativeCameraDeviceInfo, CameraEvent, CameraOptions, CameraWatcher, MediaFoundationCamera,
         enumerate_cameras,
     };
 
-    use super::CameraSelection;
-
-    const CAMERA_SAMPLE_QUEUE_CAPACITY: usize = 64;
+    use super::{CameraSelection, sample_queue};
 
     pub(crate) struct CameraShared {
         hotplug: Arc<CameraHotplug>,
-        samples: Mutex<Receiver<DvcMessageBatch>>,
+        samples: sample_queue::Queue<(SampleLifetime, DvcMessageBatch)>,
         devices: Arc<Mutex<Vec<RedirectedDevice>>>,
         device_channels: Mutex<HashSet<String>>,
         initial_cameras: Mutex<Option<Vec<NativeCameraDeviceInfo>>>,
@@ -112,7 +212,7 @@ mod native {
     struct CameraSelector {
         session: CameraRedirectionSession,
         config: CameraSelection,
-        uplink: SampleUplink,
+        uplink: SampleUplinkWithLifetime,
         channel_names: BTreeMap<String, String>,
     }
 
@@ -136,7 +236,7 @@ mod native {
                 crate::error::GenericError(anyhow::Error::new(error).context("unable to select camera"))
             })?;
             let symbolic_link = camera.symbolic_link.clone();
-            let listener = device.listener(
+            let listener = device.listener_with_lifetime(
                 move || {
                     Some(MediaFoundationCamera::with_options(
                         symbolic_link.clone(),
@@ -175,14 +275,12 @@ mod native {
             return Err("camera enumeration channel name is already registered".into());
         }
 
-        let (sample_sender, sample_receiver) = sync_channel(CAMERA_SAMPLE_QUEUE_CAPACITY);
-        let uplink: SampleUplink = Arc::new(move |channel_id, messages| {
+        let (sample_sender, sample_receiver) = sample_queue::channel(sample_queue::CAPACITY, sample_queue::BYTE_LIMIT);
+        let uplink: SampleUplinkWithLifetime = Arc::new(move |channel_id, messages, lifetime| {
+            let charge = sample_queue::message_charge::<(SampleLifetime, DvcMessageBatch)>(&messages)
+                .ok_or_else(|| pdu_other_err!("camera sample queue charge overflow"))?;
             let batch = DvcMessageBatch::try_new(channel_id, messages)?;
-            match sample_sender.try_send(batch) {
-                Ok(()) => Ok(()),
-                Err(TrySendError::Full(_)) => Err(pdu_other_err!("camera sample queue is full")),
-                Err(TrySendError::Disconnected(_)) => Err(pdu_other_err!("camera sample queue is closed")),
-            }
+            sample_sender.send((lifetime, batch), charge)
         });
         let session = CameraRedirectionSession::new();
         let mut selector = CameraSelector {
@@ -215,7 +313,7 @@ mod native {
         let devices = Arc::new(Mutex::new(devices));
         let shared = Arc::new(CameraShared {
             hotplug,
-            samples: Mutex::new(sample_receiver),
+            samples: sample_receiver,
             devices: Arc::clone(&devices),
             device_channels: Mutex::new(device_channels),
             initial_cameras: Mutex::new(Some(cameras)),
@@ -320,8 +418,11 @@ mod native {
                         HotplugChange::Added { device, listener } => {
                             let channel_name = device.descriptor().channel_name.clone();
                             devices.retain(|existing| existing.descriptor().channel_name != channel_name);
+                            // UNTESTED: Excess arrivals must not discard earlier changes, which would desynchronize enumeration.
+                            // Check a mixed hot-plug batch at the camera limit when changing this path.
                             if usize::from(u8::MAX) <= devices.len() {
-                                return Err("too many redirected cameras".into());
+                                tracing::warn!(channel = %channel_name, "Camera not advertised: redirected camera limit reached");
+                                continue;
                             }
                             drdynvc.attach_listener(listener);
                             devices.push(device.clone());
@@ -382,10 +483,24 @@ mod native {
             }
         }
 
-        let samples = lock(&camera.samples).try_iter().collect::<Vec<_>>();
-        for batch in samples {
+        let mut processed_bytes = 0usize;
+        for _ in 0..sample_queue::CAPACITY {
+            let Ok(sample) = camera.samples.try_recv() else {
+                break;
+            };
+            let sample_queue::Queued {
+                item: (lifetime, batch),
+                charge,
+            } = sample;
+            processed_bytes = processed_bytes.saturating_add(charge.size);
+            if !lifetime.is_active() {
+                continue;
+            }
             let frame = encode_batch(active_stage, batch)?;
             outputs.push(ActiveStageOutput::ResponseFrame(frame));
+            if sample_queue::BYTE_LIMIT <= processed_bytes {
+                break;
+            }
         }
         Ok(outputs)
     }
@@ -467,8 +582,6 @@ pub mod ffi {
     use std::collections::VecDeque;
 
     use crate::error::ffi::IronRdpError;
-    #[cfg(windows)]
-    use anyhow::Context as _;
 
     #[diplomat::opaque]
     pub struct CameraDeviceInfo {
@@ -539,7 +652,60 @@ pub mod ffi {
 
 #[cfg(test)]
 mod tests {
-    use super::CameraSelection;
+    use super::{CameraSelection, sample_queue};
+
+    // oracle: regression https://github.com/Devolutions/IronRDP/pull/2567#discussion_r4759931785
+    #[test]
+    fn sample_queue_charges_drained_batches_until_released() {
+        let (sender, queue) = sample_queue::channel(sample_queue::CAPACITY, 100);
+        sender.send(1, 60).unwrap();
+        let sample = queue.try_recv().unwrap();
+        assert_eq!(sample.item, 1);
+        assert_eq!(sample.charge.size, 60);
+        assert!(sender.send(2, 41).is_err());
+        drop(sample);
+        assert!(sender.send(2, 41).is_ok());
+    }
+
+    // oracle: regression https://github.com/Devolutions/IronRDP/pull/2567#discussion_r4759931785
+    #[test]
+    fn sample_queue_releases_reservation_after_failed_enqueue() {
+        let (sender, queue) = sample_queue::channel(1, 100);
+        sender.send(1, 40).unwrap();
+        assert!(sender.send(2, 50).is_err());
+        drop(queue.try_recv().unwrap());
+        assert!(sender.send(3, 100).is_ok());
+    }
+
+    // oracle: mutant reject a maximum-size RDPECAM sample due to DVC fragmentation overhead
+    #[test]
+    fn sample_queue_budget_accepts_a_maximum_fragmented_camera_sample() {
+        use ironrdp::dvc::pdu::{DataPdu, DrdynvcDataPdu};
+        use ironrdp::svc::SvcMessage;
+
+        const MAX_SAMPLE_WITH_HEADER: usize = 64 * 1024 * 1024 + 64;
+        let mut remaining = MAX_SAMPLE_WITH_HEADER;
+        let mut messages = Vec::new();
+        while remaining != 0 {
+            let size = remaining.min(DrdynvcDataPdu::MAX_DATA_SIZE);
+            messages.push(SvcMessage::from(DrdynvcDataPdu::Data(DataPdu::new(1, vec![0; size]))));
+            remaining -= size;
+        }
+        let charge = sample_queue::message_charge::<()>(&messages).unwrap();
+        assert!(charge <= sample_queue::BYTE_LIMIT);
+    }
+
+    // oracle: reference crates/ironrdp-rdpecam-native/src/media_foundation.rs::CameraDeviceInfo::identity_key
+    #[test]
+    fn camera_selection_matches_non_ascii_case() {
+        let selection = CameraSelection {
+            redirect_all: false,
+            include: vec!["Caméra".to_owned()],
+        };
+
+        assert!(selection.selects("camera-link", "CAMÉRA"));
+        assert!(selection.selects("CAMÉRA", "other camera"));
+    }
 
     // oracle: reference crates/ironrdp-client/src/camera.rs::CameraConfig::selects
     #[test]
