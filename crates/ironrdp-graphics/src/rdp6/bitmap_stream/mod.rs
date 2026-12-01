@@ -176,4 +176,38 @@ mod tests {
         // RGB (No alpha), with RLE
         encode_decode_test(include_bytes!("../test_assets/64x64_aycocg_rle.bmp"), 64, 64, true);
     }
+
+    /// An encoded alpha plane is announced in the header ([MS-RDPEGDI] 2.2.2.5.1: NA clear), so a
+    /// decoder reads the color planes after it rather than in its place.
+    fn encode_decode_alpha_test(rle: bool) {
+        let (width, height) = (64, 64);
+        let rgb = buffer_from_bmp(include_bytes!("../test_assets/64x64_aycocg_rle.bmp"), width, height);
+        let rgba: Vec<u8> = rgb
+            .chunks_exact(3)
+            .enumerate()
+            .flat_map(|(index, pixel)| [pixel[0], pixel[1], pixel[2], u8::try_from(index % 256).unwrap()])
+            .collect();
+
+        let mut pdu = vec![0; width * height * 4 + 2];
+        let written = BitmapStreamEncoder::new(width, height)
+            .encode_bitmap_alpha::<RgbAChannels>(&rgba, &mut pdu, rle)
+            .unwrap();
+        assert_eq!(pdu[0] & 0x20, 0, "the NA bit must be clear when an alpha plane follows");
+
+        let mut actual = Vec::new();
+        BitmapStreamDecoder::default()
+            .decode_bitmap_stream_to_rgb24(&pdu[..written], &mut actual, width, height)
+            .unwrap();
+        assert_eq!(rgb, actual);
+    }
+
+    #[test]
+    fn encode_decode_64x64_rgba_raw() {
+        encode_decode_alpha_test(false);
+    }
+
+    #[test]
+    fn encode_decode_64x64_rgba_rle() {
+        encode_decode_alpha_test(true);
+    }
 }
