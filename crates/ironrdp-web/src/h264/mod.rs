@@ -481,7 +481,8 @@ impl PlaneCopy {
     /// Copies the planes of `frame` in the background and files them as picture `number` of
     /// `generation` of decoder `id`.
     // UNTESTED: the copy owns its reservation until its promise settles, whatever happens to the
-    // picture meanwhile, and the frame is closed exactly once after that. No native test runs
+    // picture meanwhile, the converted picture is reserved before it is allocated, and the frame is
+    // closed exactly once after that. No native test runs
     // WebCodecs: when changing this, watch the browser's memory across resizes during a scroll.
     fn start(self, id: u32, generation: u64, number: u64, frame: JsVideoFrame) {
         let Self {
@@ -504,25 +505,46 @@ impl PlaneCopy {
                 if !registered.pictures.awaits(generation, number) {
                     return;
                 }
-                let picture = layout
+                let converted = layout
                     .map_err(|error| DecoderError::msg(format!("VideoFrame.copyTo: {error:?}")))
                     .and_then(|layout| {
                         let layout = plane_layout(&layout)
                             .ok_or_else(|| DecoderError::msg("an unreadable VideoFrame layout"))?;
-                        let buffer = buffer.to_vec();
-                        if stream::is_rgb_format(&format) {
+                        let converted_reservation = registered
+                            .budget
+                            .reserve(stream::converted_bytes(&format, width, height))
+                            .ok_or_else(|| DecoderError::msg("decoded pictures past their session memory budget"))?;
+                        let picture = if stream::is_rgb_format(&format) {
                             stream::rgba_picture(&buffer, &format, &layout, width, height).map(DecodedPicture::from)
                         } else {
                             stream::yuv420_planes(&buffer, &format, &layout, width, height, expand_range)
                                 .map(DecodedPicture::from)
-                        }
+                        }?;
+                        Ok((picture, converted_reservation))
                     });
-                registered
-                    .pictures
-                    .finish(generation, number, picture, Some(reservation));
+                drop(buffer);
+                drop(reservation);
+                let (picture, reservation) = match converted {
+                    Ok((picture, reservation)) => (Ok(picture), Some(reservation)),
+                    Err(error) => (Err(error), None),
+                };
+                registered.pictures.finish(generation, number, picture, reservation);
                 (registered.notify)();
             });
         });
+    }
+}
+
+impl stream::CopiedBuffer for Uint8Array {
+    fn byte_len(&self) -> usize {
+        usize::try_from(self.length()).unwrap_or(usize::MAX)
+    }
+
+    fn read(&self, offset: usize, bytes: &mut [u8]) {
+        // The caller checked the bytes lie within the buffer, whose length is a u32.
+        let start = u32::try_from(offset).unwrap_or(u32::MAX);
+        let end = u32::try_from(offset + bytes.len()).unwrap_or(u32::MAX);
+        self.subarray(start, end).copy_to(bytes);
     }
 }
 

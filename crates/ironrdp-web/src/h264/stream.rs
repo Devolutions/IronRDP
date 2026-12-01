@@ -668,10 +668,98 @@ pub(crate) fn is_rgb_format(format: &str) -> bool {
     RGB_FORMATS.contains(&format)
 }
 
+/// The buffer a `VideoFrame` copy wrote, read a plane at a time so it is never duplicated whole.
+pub(crate) trait CopiedBuffer {
+    fn byte_len(&self) -> usize;
+
+    /// Fills `bytes` with the bytes at `offset`, which the caller checked are in the buffer.
+    fn read(&self, offset: usize, bytes: &mut [u8]);
+}
+
+impl CopiedBuffer for [u8] {
+    fn byte_len(&self) -> usize {
+        self.len()
+    }
+
+    fn read(&self, offset: usize, bytes: &mut [u8]) {
+        bytes.copy_from_slice(&self[offset..offset + bytes.len()]);
+    }
+}
+
+/// The bytes a `width` x `height` picture copied in `format` holds once converted.
+pub(crate) fn converted_bytes(format: &str, width: u16, height: u16) -> usize {
+    let (width, height) = (usize::from(width), usize::from(height));
+    if is_rgb_format(format) {
+        width * height * 4
+    } else {
+        width * height + 2 * width.div_ceil(2) * height.div_ceil(2)
+    }
+}
+
+/// A plane of a copied buffer, checked to lie within it.
+#[derive(Clone, Copy)]
+struct Plane {
+    offset: usize,
+    stride: usize,
+    rows: usize,
+    row_bytes: usize,
+}
+
+impl Plane {
+    /// The plane at the offset and stride of `layout`, with `rows` rows of `row_bytes` bytes.
+    fn new<B: CopiedBuffer + ?Sized>(
+        buffer: &B,
+        (offset, stride): (usize, usize),
+        rows: usize,
+        row_bytes: usize,
+    ) -> DecoderResult<Self> {
+        if stride < row_bytes {
+            return Err(DecoderError::msg("a plane stride narrower than its rows"));
+        }
+        let fits = stride
+            .checked_mul(rows.saturating_sub(1))
+            .and_then(|size| size.checked_add(row_bytes))
+            .and_then(|size| size.checked_add(offset))
+            .is_some_and(|end| end <= buffer.byte_len());
+        if !fits {
+            return Err(DecoderError::msg("a plane outside the copied buffer"));
+        }
+        Ok(Self {
+            offset,
+            stride,
+            rows,
+            row_bytes,
+        })
+    }
+
+    /// The rows one after another, each sample mapped through `table` when there is one.
+    ///
+    /// The plane is read in one piece and its rows moved down over the padding between them.
+    fn packed<B: CopiedBuffer + ?Sized>(self, buffer: &B, table: Option<&[u8; 256]>) -> Vec<u8> {
+        let Some(last_row) = self.rows.checked_sub(1) else {
+            return Vec::new();
+        };
+        let mut packed = vec![0; self.stride * last_row + self.row_bytes];
+        buffer.read(self.offset, &mut packed);
+        for row in 1..self.rows {
+            let start = row * self.stride;
+            packed.copy_within(start..start + self.row_bytes, row * self.row_bytes);
+        }
+        packed.truncate(self.row_bytes * self.rows);
+        packed.shrink_to_fit();
+        if let Some(table) = table {
+            for sample in &mut packed {
+                *sample = table[usize::from(*sample)];
+            }
+        }
+        packed
+    }
+}
+
 /// The opaque RGBA pixels of a `width` x `height` picture a `VideoFrame` copy wrote to `buffer` in
 /// the 8-bit RGB `format`, at the offset and stride of the single plane in `layout`.
-pub(crate) fn rgba_picture(
-    buffer: &[u8],
+pub(crate) fn rgba_picture<B: CopiedBuffer + ?Sized>(
+    buffer: &B,
     format: &str,
     layout: &[(usize, usize)],
     width: u16,
@@ -682,24 +770,16 @@ pub(crate) fn rgba_picture(
         "BGRA" | "BGRX" => (2, 0),
         _ => return Err(DecoderError::msg(format!("{format} is not an RGB format"))),
     };
-    let &[(offset, stride)] = layout else {
+    let &[plane] = layout else {
         return Err(DecoderError::msg(format!("a {format} copy with a wrong plane count")));
     };
-    let (row_bytes, rows) = (usize::from(width) * 4, usize::from(height));
-    if stride < row_bytes {
-        return Err(DecoderError::msg("a plane stride narrower than its rows"));
-    }
-    let plane = stride
-        .checked_mul(rows.saturating_sub(1))
-        .and_then(|size| size.checked_add(row_bytes))
-        .and_then(|size| size.checked_add(offset))
-        .and_then(|end| buffer.get(offset..end))
-        .ok_or_else(|| DecoderError::msg("a plane outside the copied buffer"))?;
-    let mut rgba = Vec::with_capacity(row_bytes * rows);
-    for row in 0..rows {
-        for pixel in plane[row * stride..row * stride + row_bytes].chunks_exact(4) {
-            rgba.extend_from_slice(&[pixel[red], pixel[1], pixel[blue], u8::MAX]);
-        }
+    let plane = Plane::new(buffer, plane, usize::from(height), usize::from(width) * 4)?;
+    let mut rgba = plane.packed(buffer, None);
+    for pixel in rgba.chunks_exact_mut(4) {
+        let (r, b) = (pixel[red], pixel[blue]);
+        pixel[0] = r;
+        pixel[2] = b;
+        pixel[3] = u8::MAX;
     }
     Ok(DecodedFrame::new(rgba, u32::from(width), u32::from(height)))
 }
@@ -711,40 +791,71 @@ pub(crate) fn rgba_picture(
 /// its samples need another conversion than the one MS-RDPEGFX specifies.
 /// With `expand_range`, limited-range samples are expanded back to full range, undoing a browser
 /// that converted a full-range stream to limited range.
-pub(crate) fn yuv420_planes(
-    buffer: &[u8],
+pub(crate) fn yuv420_planes<B: CopiedBuffer + ?Sized>(
+    buffer: &B,
     format: &str,
     layout: &[(usize, usize)],
     width: u16,
     height: u16,
     expand_range: bool,
 ) -> DecoderResult<Yuv420Frame> {
-    let picture = yuv420_planes_as_copied(buffer, format, layout, width, height)?;
-    if !expand_range {
-        return Ok(picture);
-    }
-    let (luma, chroma) = (
-        expansion_table(LIMITED_LUMA_BLACK, LIMITED_LUMA_WHITE),
-        expansion_table(LIMITED_CHROMA_MIN, LIMITED_CHROMA_MAX),
-    );
-    let rows = |row: fn(&Yuv420Frame, usize) -> Option<&[u8]>, table: &[u8; 256]| {
-        let mut plane = Vec::new();
-        let mut index = 0;
-        while let Some(samples) = row(&picture, index) {
-            plane.extend(samples.iter().map(|&sample| table[usize::from(sample)]));
-            index += 1;
-        }
-        plane
+    let tables = expand_range.then(|| {
+        (
+            expansion_table(LIMITED_LUMA_BLACK, LIMITED_LUMA_WHITE),
+            expansion_table(LIMITED_CHROMA_MIN, LIMITED_CHROMA_MAX),
+        )
+    });
+    let (luma_table, chroma_table) = match &tables {
+        Some((luma, chroma)) => (Some(luma), Some(chroma)),
+        None => (None, None),
     };
-    Yuv420Frame::new(
-        width,
-        height,
-        rows(Yuv420Frame::luma_row, &luma),
-        usize::from(width),
-        rows(Yuv420Frame::u_row, &chroma),
-        rows(Yuv420Frame::v_row, &chroma),
-        usize::from(width.div_ceil(2)),
-    )
+    let rows = usize::from(height);
+    let chroma_rows = usize::from(height.div_ceil(2));
+    let luma_width = usize::from(width);
+    let chroma_width = usize::from(width.div_ceil(2));
+    match (format, layout) {
+        ("I420", &[y, u, v]) | ("I420A", &[y, u, v, _]) => {
+            let y = Plane::new(buffer, y, rows, luma_width)?;
+            let u = Plane::new(buffer, u, chroma_rows, chroma_width)?;
+            let v = Plane::new(buffer, v, chroma_rows, chroma_width)?;
+            Yuv420Frame::new(
+                width,
+                height,
+                y.packed(buffer, luma_table),
+                luma_width,
+                u.packed(buffer, chroma_table),
+                v.packed(buffer, chroma_table),
+                chroma_width,
+            )
+        }
+        ("NV12", &[y, uv]) => {
+            let y = Plane::new(buffer, y, rows, luma_width)?;
+            let uv = Plane::new(buffer, uv, chroma_rows, chroma_width * 2)?;
+            // The interleaved samples are split in place: U moves to the front, V to its own plane.
+            let mut u = uv.packed(buffer, chroma_table);
+            let samples = chroma_width * chroma_rows;
+            let mut v = Vec::with_capacity(samples);
+            for index in 0..samples {
+                v.push(u[2 * index + 1]);
+                u[index] = u[2 * index];
+            }
+            u.truncate(samples);
+            u.shrink_to_fit();
+            Yuv420Frame::new(
+                width,
+                height,
+                y.packed(buffer, luma_table),
+                luma_width,
+                u,
+                v,
+                chroma_width,
+            )
+        }
+        ("I420" | "I420A" | "NV12", _) => Err(DecoderError::msg(format!("a {format} copy with a wrong plane count"))),
+        _ => Err(DecoderError::msg(format!(
+            "unsupported VideoFrame format {format}: MS-RDPEGFX conversion needs 8-bit 4:2:0 planes"
+        ))),
+    }
 }
 
 const LIMITED_LUMA_BLACK: u8 = 16;
@@ -763,74 +874,6 @@ fn expansion_table(floor: u8, ceiling: u8) -> [u8; 256] {
         *expanded = u8::try_from(scaled.clamp(0, 255)).unwrap_or(u8::MAX);
     }
     table
-}
-
-fn yuv420_planes_as_copied(
-    buffer: &[u8],
-    format: &str,
-    layout: &[(usize, usize)],
-    width: u16,
-    height: u16,
-) -> DecoderResult<Yuv420Frame> {
-    let rows = usize::from(height);
-    let chroma_rows = usize::from(height.div_ceil(2));
-    let chroma_width = usize::from(width.div_ceil(2));
-    let plane = |(offset, stride): (usize, usize), rows: usize, row_bytes: usize| {
-        if stride < row_bytes {
-            return Err(DecoderError::msg("a plane stride narrower than its rows"));
-        }
-        let end = stride
-            .checked_mul(rows.saturating_sub(1))
-            .and_then(|size| size.checked_add(row_bytes))
-            .and_then(|size| size.checked_add(offset));
-        end.and_then(|end| buffer.get(offset..end))
-            .ok_or_else(|| DecoderError::msg("a plane outside the copied buffer"))
-    };
-    // Each plane is repacked with its stride, so its last row needs no padding after it.
-    let packed = |plane: &[u8], stride: usize, rows: usize, row_bytes: usize| {
-        let mut packed = Vec::with_capacity(row_bytes * rows);
-        for row in 0..rows {
-            packed.extend_from_slice(&plane[row * stride..row * stride + row_bytes]);
-        }
-        packed
-    };
-    let luma_width = usize::from(width);
-    match (format, layout) {
-        ("I420", &[y, u, v]) | ("I420A", &[y, u, v, _]) => Yuv420Frame::new(
-            width,
-            height,
-            packed(plane(y, rows, luma_width)?, y.1, rows, luma_width),
-            luma_width,
-            packed(plane(u, chroma_rows, chroma_width)?, u.1, chroma_rows, chroma_width),
-            packed(plane(v, chroma_rows, chroma_width)?, v.1, chroma_rows, chroma_width),
-            chroma_width,
-        ),
-        ("NV12", &[y, uv]) => {
-            let interleaved = plane(uv, chroma_rows, chroma_width * 2)?;
-            let mut u = Vec::with_capacity(chroma_width * chroma_rows);
-            let mut v = Vec::with_capacity(chroma_width * chroma_rows);
-            for row in 0..chroma_rows {
-                let start = row * uv.1;
-                for pair in interleaved[start..start + chroma_width * 2].chunks_exact(2) {
-                    u.push(pair[0]);
-                    v.push(pair[1]);
-                }
-            }
-            Yuv420Frame::new(
-                width,
-                height,
-                packed(plane(y, rows, luma_width)?, y.1, rows, luma_width),
-                luma_width,
-                u,
-                v,
-                chroma_width,
-            )
-        }
-        ("I420" | "I420A" | "NV12", _) => Err(DecoderError::msg(format!("a {format} copy with a wrong plane count"))),
-        _ => Err(DecoderError::msg(format!(
-            "unsupported VideoFrame format {format}: MS-RDPEGFX conversion needs 8-bit 4:2:0 planes"
-        ))),
-    }
 }
 
 #[cfg(all(test, target_arch = "wasm32"))]
@@ -1389,7 +1432,7 @@ mod tests {
             20, 21, 0xEE,
             22, 23,
         ];
-        let picture = yuv420_planes(&buffer, "I420", &[(0, 4), (12, 3), (18, 3)], 3, 3, false).expect("planes");
+        let picture = yuv420_planes(&buffer[..], "I420", &[(0, 4), (12, 3), (18, 3)], 3, 3, false).expect("planes");
 
         assert_eq!(picture.luma_row(2), Some(&[7, 8, 9][..]));
         assert_eq!(picture.u_row(1), Some(&[12, 13][..]));
@@ -1400,7 +1443,7 @@ mod tests {
     #[wasm_bindgen_test]
     fn nv12_chroma_is_deinterleaved() {
         let buffer = [1, 2, 3, 4, 10, 20, 0xEE, 0xEE];
-        let picture = yuv420_planes(&buffer, "NV12", &[(0, 2), (4, 4)], 2, 2, false).expect("planes");
+        let picture = yuv420_planes(&buffer[..], "NV12", &[(0, 2), (4, 4)], 2, 2, false).expect("planes");
 
         assert_eq!(picture.u_row(0), Some(&[10][..]));
         assert_eq!(picture.v_row(0), Some(&[20][..]));
@@ -1411,11 +1454,11 @@ mod tests {
     fn invalid_layouts_are_rejected() {
         let buffer = [0u8; 6];
 
-        assert!(yuv420_planes(&buffer, "I420", &[(0, 2), (4, 1), (5, 1)], 2, 2, false).is_ok());
-        assert!(yuv420_planes(&buffer, "I420", &[(0, 2), (4, 1), (6, 1)], 2, 2, false).is_err());
-        assert!(yuv420_planes(&buffer, "I420", &[(0, 1), (4, 1), (5, 1)], 2, 2, false).is_err());
-        assert!(yuv420_planes(&buffer, "I420", &[(0, 2), (4, 1)], 2, 2, false).is_err());
-        assert!(yuv420_planes(&buffer, "NV12", &[(0, 2), (4, 1)], 2, 2, false).is_err());
+        assert!(yuv420_planes(&buffer[..], "I420", &[(0, 2), (4, 1), (5, 1)], 2, 2, false).is_ok());
+        assert!(yuv420_planes(&buffer[..], "I420", &[(0, 2), (4, 1), (6, 1)], 2, 2, false).is_err());
+        assert!(yuv420_planes(&buffer[..], "I420", &[(0, 1), (4, 1), (5, 1)], 2, 2, false).is_err());
+        assert!(yuv420_planes(&buffer[..], "I420", &[(0, 2), (4, 1)], 2, 2, false).is_err());
+        assert!(yuv420_planes(&buffer[..], "NV12", &[(0, 2), (4, 1)], 2, 2, false).is_err());
     }
 
     // oracle: spec WebCodecs §"Pixel Format" (BGRX: blue, green, red, then a padding byte), so a padded
@@ -1429,7 +1472,7 @@ mod tests {
             7, 8, 9, 0, 10, 11, 12, 0,
         ];
 
-        let picture = rgba_picture(&buffer, "BGRX", &[(1, 10)], 2, 2).expect("pixels");
+        let picture = rgba_picture(&buffer[..], "BGRX", &[(1, 10)], 2, 2).expect("pixels");
 
         assert_eq!(
             picture.data(),
@@ -1442,11 +1485,11 @@ mod tests {
     fn invalid_rgb_layouts_are_rejected() {
         let buffer = [0u8; 16];
 
-        assert!(rgba_picture(&buffer, "RGBA", &[(0, 8)], 2, 2).is_ok());
-        assert!(rgba_picture(&buffer, "RGBA", &[(0, 4)], 2, 2).is_err());
-        assert!(rgba_picture(&buffer, "RGBA", &[(4, 8)], 2, 2).is_err());
-        assert!(rgba_picture(&buffer, "RGBA", &[(0, 8), (0, 8)], 2, 2).is_err());
-        assert!(rgba_picture(&buffer, "NV12", &[(0, 8)], 2, 2).is_err());
+        assert!(rgba_picture(&buffer[..], "RGBA", &[(0, 8)], 2, 2).is_ok());
+        assert!(rgba_picture(&buffer[..], "RGBA", &[(0, 4)], 2, 2).is_err());
+        assert!(rgba_picture(&buffer[..], "RGBA", &[(4, 8)], 2, 2).is_err());
+        assert!(rgba_picture(&buffer[..], "RGBA", &[(0, 8), (0, 8)], 2, 2).is_err());
+        assert!(rgba_picture(&buffer[..], "NV12", &[(0, 8)], 2, 2).is_err());
     }
 
     // oracle: spec MS-RDPEGFX §3.3.8.3.1 (the conversion is defined for 8-bit samples only)
@@ -1454,8 +1497,8 @@ mod tests {
     fn formats_without_an_rdp_conversion_are_rejected() {
         let buffer = [0u8; 64];
 
-        assert!(yuv420_planes(&buffer, "I420P10", &[(0, 4), (16, 2), (24, 2)], 2, 2, false).is_err());
-        assert!(yuv420_planes(&buffer, "RGBA", &[(0, 8)], 2, 2, false).is_err());
+        assert!(yuv420_planes(&buffer[..], "I420P10", &[(0, 4), (16, 2), (24, 2)], 2, 2, false).is_err());
+        assert!(yuv420_planes(&buffer[..], "RGBA", &[(0, 8)], 2, 2, false).is_err());
     }
 }
 
@@ -1469,12 +1512,34 @@ mod range_tests {
     #[wasm_bindgen_test]
     fn limited_range_samples_expand_to_full_range() {
         let buffer = [16, 235, 126, 125, 16, 240];
-        let picture = yuv420_planes(&buffer, "I420", &[(0, 2), (4, 1), (5, 1)], 2, 2, true).expect("planes");
+        let picture = yuv420_planes(&buffer[..], "I420", &[(0, 2), (4, 1), (5, 1)], 2, 2, true).expect("planes");
 
         assert_eq!(picture.luma_row(0), Some(&[0, 255][..]));
         assert_eq!(picture.luma_row(1), Some(&[128, 127][..]));
         assert_eq!(picture.u_row(0), Some(&[0][..]));
         assert_eq!(picture.v_row(0), Some(&[255][..]));
+    }
+
+    // oracle: spec ITU-R BT.709 §6.10, with the chroma of NV12 interleaved U then V
+    #[wasm_bindgen_test]
+    fn limited_range_nv12_chroma_expands_to_full_range() {
+        let buffer = [16, 235, 126, 125, 16, 240];
+        let picture = yuv420_planes(&buffer[..], "NV12", &[(0, 2), (4, 2)], 2, 2, true).expect("planes");
+
+        assert_eq!(picture.luma_row(0), Some(&[0, 255][..]));
+        assert_eq!(picture.u_row(0), Some(&[0][..]));
+        assert_eq!(picture.v_row(0), Some(&[255][..]));
+    }
+
+    // oracle: mutant a converted picture reserved for fewer bytes than its planes or pixels hold
+    #[wasm_bindgen_test]
+    fn converted_bytes_match_what_the_conversion_allocates() {
+        let buffer = [0u8; 64];
+        let yuv = yuv420_planes(&buffer[..], "I420", &[(0, 3), (9, 2), (13, 2)], 3, 3, false).expect("planes");
+        let rgba = rgba_picture(&buffer[..], "BGRX", &[(0, 12)], 3, 3).expect("pixels");
+
+        assert_eq!(converted_bytes("I420", 3, 3), yuv.allocated_bytes());
+        assert_eq!(converted_bytes("BGRX", 3, 3), rgba.data().len());
     }
 
     // oracle: spec WebCodecs §"VideoColorSpace" (range is reported apart from the matrix), so only a
