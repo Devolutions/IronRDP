@@ -3,6 +3,7 @@
 #![allow(clippy::needless_lifetimes)] // Diplomat requires lifetimes to be specified even if they can be elided in regular Rust code
 
 pub mod audio;
+pub mod camera;
 pub mod clipboard;
 pub mod connector;
 pub mod credssp;

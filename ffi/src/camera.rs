@@ -1,0 +1,588 @@
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CameraSelection {
+    redirect_all: bool,
+    include: Vec<String>,
+}
+
+impl CameraSelection {
+    pub(crate) fn set_redirect_all(&mut self, enabled: bool) -> Result<(), Box<crate::error::ffi::IronRdpError>> {
+        #[cfg(not(windows))]
+        if enabled {
+            return Err("camera redirection is supported only on Windows".into());
+        }
+
+        self.redirect_all = enabled;
+        Ok(())
+    }
+
+    #[cfg_attr(
+        not(windows),
+        expect(clippy::unused_self, reason = "camera selection is unsupported off Windows")
+    )]
+    pub(crate) fn add(&mut self, identifier: &str) -> Result<(), Box<crate::error::ffi::IronRdpError>> {
+        let identifier = identifier.trim();
+        if identifier.is_empty() {
+            return Err("camera identifier must not be empty".into());
+        }
+
+        #[cfg(not(windows))]
+        {
+            let _ = identifier;
+            Err("camera redirection is supported only on Windows".into())
+        }
+
+        #[cfg(windows)]
+        {
+            self.include.push(identifier.to_owned());
+            Ok(())
+        }
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.redirect_all || !self.include.is_empty()
+    }
+
+    #[cfg(any(windows, test))]
+    fn selects(&self, symbolic_link: &str, friendly_name: &str) -> bool {
+        self.redirect_all
+            || self.include.iter().any(|identifier| {
+                identifier.eq_ignore_ascii_case(symbolic_link) || identifier.eq_ignore_ascii_case(friendly_name)
+            })
+    }
+}
+
+#[cfg(windows)]
+pub(crate) use native::CameraShared;
+#[cfg(not(windows))]
+pub(crate) struct CameraShared;
+
+#[cfg(windows)]
+mod native {
+    use std::collections::{BTreeMap, HashSet};
+    use std::sync::mpsc::{Receiver, TrySendError, sync_channel};
+    use std::sync::{Arc, Mutex};
+
+    use anyhow::Context as _;
+    use ironrdp::connector::ClientConnector;
+    use ironrdp::dvc::{DrdynvcClient, DvcMessageBatch};
+    use ironrdp::pdu::pdu_other_err;
+    use ironrdp::session::{ActiveStage, ActiveStageOutput};
+    use ironrdp_rdpecam::client::{CameraRedirectionSession, DeviceChannelListener, RedirectedDevice, SampleUplink};
+    use ironrdp_rdpecam::{DeviceDescriptor, ENUMERATION_CHANNEL_NAME, EnumerationClient};
+    use ironrdp_rdpecam_native::{
+        CameraDeviceInfo as NativeCameraDeviceInfo, CameraEvent, CameraOptions, CameraWatcher, MediaFoundationCamera,
+        enumerate_cameras,
+    };
+
+    use super::CameraSelection;
+
+    const CAMERA_SAMPLE_QUEUE_CAPACITY: usize = 64;
+
+    pub(crate) struct CameraShared {
+        hotplug: Arc<CameraHotplug>,
+        samples: Mutex<Receiver<DvcMessageBatch>>,
+        devices: Arc<Mutex<Vec<RedirectedDevice>>>,
+        device_channels: Mutex<HashSet<String>>,
+        initial_cameras: Mutex<Option<Vec<NativeCameraDeviceInfo>>>,
+        // UNTESTED: Disposing the active stage must stop and join the Windows watcher thread to release its registration.
+        // Verify this lifecycle when changing camera ownership.
+        watcher: Mutex<Option<CameraWatcher>>,
+    }
+
+    struct CameraHotplug {
+        changes: Mutex<Vec<HotplugChange>>,
+        selector: Mutex<CameraSelector>,
+    }
+
+    enum DeviceChange {
+        Added(RedirectedDevice),
+        Removed(String),
+    }
+
+    enum HotplugChange {
+        Added {
+            device: RedirectedDevice,
+            listener: DeviceChannelListener<MediaFoundationCamera>,
+        },
+        Removed {
+            channel_name: String,
+        },
+    }
+
+    struct CameraSelector {
+        session: CameraRedirectionSession,
+        config: CameraSelection,
+        uplink: SampleUplink,
+        channel_names: BTreeMap<String, String>,
+    }
+
+    impl CameraSelector {
+        fn select(
+            &mut self,
+            camera: &NativeCameraDeviceInfo,
+        ) -> Result<
+            Option<(RedirectedDevice, DeviceChannelListener<MediaFoundationCamera>)>,
+            Box<crate::error::ffi::IronRdpError>,
+        > {
+            if !self.config.selects(&camera.symbolic_link, &camera.friendly_name) {
+                return Ok(None);
+            }
+
+            let channel_name = self.channel_name(&camera.symbolic_link);
+            let descriptor = DeviceDescriptor::new(camera.friendly_name.clone(), channel_name).map_err(|error| {
+                crate::error::GenericError(anyhow::Error::new(error).context("invalid camera descriptor"))
+            })?;
+            let device = self.session.select_device(descriptor).map_err(|error| {
+                crate::error::GenericError(anyhow::Error::new(error).context("unable to select camera"))
+            })?;
+            let symbolic_link = camera.symbolic_link.clone();
+            let listener = device.listener(
+                move || {
+                    Some(MediaFoundationCamera::with_options(
+                        symbolic_link.clone(),
+                        CameraOptions::default(),
+                    ))
+                },
+                Arc::clone(&self.uplink),
+            );
+            Ok(Some((device, listener)))
+        }
+
+        fn channel_name(&mut self, symbolic_link: &str) -> String {
+            let next = self.channel_names.len();
+            self.channel_names
+                .entry(NativeCameraDeviceInfo::identity_key(symbolic_link))
+                .or_insert_with(|| format!("RDCamera_Device_{next}"))
+                .clone()
+        }
+    }
+
+    pub(crate) fn attach(
+        connector: &mut ClientConnector,
+        config: &CameraSelection,
+    ) -> Result<Arc<CameraShared>, Box<crate::error::ffi::IronRdpError>> {
+        let cameras = enumerate_cameras().map_err(|error| {
+            crate::error::GenericError(anyhow::Error::new(error).context("unable to enumerate cameras"))
+        })?;
+
+        if connector.get_static_channel_processor_mut::<DrdynvcClient>().is_none() {
+            connector.attach_static_channel(DrdynvcClient::new());
+        }
+        let drdynvc = connector
+            .get_static_channel_processor_mut::<DrdynvcClient>()
+            .ok_or("failed to attach DRDYNVC static channel")?;
+        if drdynvc.has_channel_name(ENUMERATION_CHANNEL_NAME) {
+            return Err("camera enumeration channel name is already registered".into());
+        }
+
+        let (sample_sender, sample_receiver) = sync_channel(CAMERA_SAMPLE_QUEUE_CAPACITY);
+        let uplink: SampleUplink = Arc::new(move |channel_id, messages| {
+            let batch = DvcMessageBatch::try_new(channel_id, messages)?;
+            match sample_sender.try_send(batch) {
+                Ok(()) => Ok(()),
+                Err(TrySendError::Full(_)) => Err(pdu_other_err!("camera sample queue is full")),
+                Err(TrySendError::Disconnected(_)) => Err(pdu_other_err!("camera sample queue is closed")),
+            }
+        });
+        let session = CameraRedirectionSession::new();
+        let mut selector = CameraSelector {
+            session: session.clone(),
+            config: config.clone(),
+            uplink,
+            channel_names: BTreeMap::new(),
+        };
+
+        let mut devices = Vec::new();
+        for camera in &cameras {
+            if let Some((device, listener)) = selector.select(camera)? {
+                let channel_name = &device.descriptor().channel_name;
+                if drdynvc.has_channel_name(channel_name) {
+                    return Err("camera device channel name is already registered".into());
+                }
+                devices.push(device);
+                drdynvc.attach_listener(listener);
+            }
+        }
+
+        let device_channels = selector.channel_names.values().cloned().collect();
+        let hotplug = Arc::new(CameraHotplug {
+            changes: Mutex::new(Vec::new()),
+            selector: Mutex::new(selector),
+        });
+        session
+            .enumeration_client(devices.clone())
+            .map_err(|error| crate::error::GenericError(anyhow::Error::new(error)))?;
+        let devices = Arc::new(Mutex::new(devices));
+        let shared = Arc::new(CameraShared {
+            hotplug,
+            samples: Mutex::new(sample_receiver),
+            devices: Arc::clone(&devices),
+            device_channels: Mutex::new(device_channels),
+            initial_cameras: Mutex::new(Some(cameras)),
+            watcher: Mutex::new(None),
+        });
+        let session_for_factory = session.clone();
+        drdynvc.attach_dynamic_channel_factory(ENUMERATION_CHANNEL_NAME, move || {
+            let advertised = lock(&devices).clone();
+            session_for_factory
+                .enumeration_client(advertised)
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "Unable to advertise redirected cameras");
+                    session_for_factory
+                        .enumeration_client(Vec::new())
+                        .unwrap_or_else(|_| unreachable!("an empty camera list is always valid"))
+                })
+        });
+
+        Ok(shared)
+    }
+
+    pub(crate) fn start_watcher(camera: &Arc<CameraShared>) -> Result<(), Box<crate::error::ffi::IronRdpError>> {
+        let mut watcher_slot = lock(&camera.watcher);
+        if watcher_slot.is_some() {
+            return Ok(());
+        }
+        let initial_cameras = lock(&camera.initial_cameras)
+            .take()
+            .ok_or("camera watcher has already been started")?;
+        let hotplug = Arc::clone(&camera.hotplug);
+        let watcher = CameraWatcher::new(initial_cameras, move |event| {
+            // UNTESTED: Hot-plug events must keep the server's camera list and listeners synchronized to avoid stale channels.
+            // Verify additions and removals on Windows with a camera-capable server when changing this path.
+            let mut selector = lock(&hotplug.selector);
+            let change = match event {
+                CameraEvent::Added(camera_info) => {
+                    let Some((device, listener)) = selector.select(&camera_info).unwrap_or_else(|error| {
+                        tracing::warn!(%error, camera = %camera_info.friendly_name, "Unable to select camera");
+                        None
+                    }) else {
+                        return;
+                    };
+                    HotplugChange::Added { device, listener }
+                }
+                CameraEvent::Removed { symbolic_link } => {
+                    let Some(channel_name) = selector
+                        .channel_names
+                        .get(&NativeCameraDeviceInfo::identity_key(&symbolic_link))
+                        .cloned()
+                    else {
+                        return;
+                    };
+                    HotplugChange::Removed { channel_name }
+                }
+            };
+            lock(&hotplug.changes).push(change);
+        })
+        .map_err(|error| {
+            crate::error::GenericError(anyhow::Error::new(error).context("unable to watch for camera changes"))
+        })?;
+        *watcher_slot = Some(watcher);
+        Ok(())
+    }
+
+    pub(crate) fn poll(
+        active_stage: &mut ActiveStage,
+        camera: &CameraShared,
+    ) -> Result<Vec<ActiveStageOutput>, Box<crate::error::ffi::IronRdpError>> {
+        let mut outputs = Vec::new();
+        let changes = core::mem::take(&mut *lock(&camera.hotplug.changes));
+        if !changes.is_empty() {
+            let drdynvc = active_stage
+                .get_svc_processor_mut::<DrdynvcClient>()
+                .ok_or("camera DRDYNVC channel is unavailable")?;
+            let collision_index = {
+                let device_channels = lock(&camera.device_channels);
+                changes.iter().position(|change| {
+                    let HotplugChange::Added { device, .. } = change else {
+                        return false;
+                    };
+                    let channel_name = &device.descriptor().channel_name;
+                    drdynvc.has_channel_name(channel_name) && !device_channels.contains(channel_name)
+                })
+            };
+            if let Some(collision_index) = collision_index {
+                let mut remaining = changes
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(index, change)| (index != collision_index).then_some(change))
+                    .collect::<Vec<_>>();
+                let mut pending = lock(&camera.hotplug.changes);
+                remaining.append(&mut pending);
+                *pending = remaining;
+                return Err("camera device channel name is already registered".into());
+            }
+
+            let mut device_changes = Vec::with_capacity(changes.len());
+            {
+                let mut devices = lock(&camera.devices);
+                for change in changes {
+                    match change {
+                        HotplugChange::Added { device, listener } => {
+                            let channel_name = device.descriptor().channel_name.clone();
+                            devices.retain(|existing| existing.descriptor().channel_name != channel_name);
+                            if usize::from(u8::MAX) <= devices.len() {
+                                return Err("too many redirected cameras".into());
+                            }
+                            drdynvc.attach_listener(listener);
+                            devices.push(device.clone());
+                            lock(&camera.device_channels).insert(channel_name);
+                            device_changes.push(DeviceChange::Added(device));
+                        }
+                        HotplugChange::Removed { channel_name } => {
+                            devices.retain(|device| device.descriptor().channel_name != channel_name);
+                            device_changes.push(DeviceChange::Removed(channel_name));
+                        }
+                    }
+                }
+            }
+
+            let batch = if let Some(mut enumeration) = active_stage.get_dvc_mut::<EnumerationClient>() {
+                let channel_id = enumeration.channel_id();
+                let mut messages = Vec::new();
+                for change in device_changes {
+                    match change {
+                        DeviceChange::Added(device) => {
+                            let channel_name = device.descriptor().channel_name.clone();
+                            match enumeration.processor_mut().add_device(device) {
+                                Ok(change_messages) => messages.extend(change_messages),
+                                Err(error) => {
+                                    tracing::warn!(%error, channel = %channel_name, "Camera not advertised");
+                                    let advertised = enumeration
+                                        .processor_mut()
+                                        .advertised_channels()
+                                        .any(|advertised| advertised == channel_name);
+                                    if !advertised {
+                                        lock(&camera.devices)
+                                            .retain(|device| device.descriptor().channel_name != channel_name);
+                                    }
+                                }
+                            }
+                        }
+                        DeviceChange::Removed(channel_name) => {
+                            match enumeration.processor_mut().remove_device(&channel_name) {
+                                Ok(change_messages) => messages.extend(change_messages),
+                                Err(error) => {
+                                    tracing::debug!(%error, channel = %channel_name, "Camera removal not advertised");
+                                }
+                            }
+                        }
+                    }
+                }
+                if messages.is_empty() {
+                    None
+                } else {
+                    Some(DvcMessageBatch::try_new(channel_id, messages)?)
+                }
+            } else {
+                None
+            };
+            if let Some(batch) = batch {
+                let frame = encode_batch(active_stage, batch)?;
+                outputs.push(ActiveStageOutput::ResponseFrame(frame));
+            }
+        }
+
+        let samples = lock(&camera.samples).try_iter().collect::<Vec<_>>();
+        for batch in samples {
+            let frame = encode_batch(active_stage, batch)?;
+            outputs.push(ActiveStageOutput::ResponseFrame(frame));
+        }
+        Ok(outputs)
+    }
+
+    fn encode_batch(
+        active_stage: &mut ActiveStage,
+        batch: DvcMessageBatch,
+    ) -> Result<Vec<u8>, Box<crate::error::ffi::IronRdpError>> {
+        // UNTESTED: Camera DVC output cannot use multitransport tunnels because this path encodes the main transport.
+        // Verify tunneled output fails explicitly when changing this guard.
+        if active_stage.dvc_tunnel_for_channel(batch.channel_id()).is_some() {
+            return Err("camera messages routed through a multitransport tunnel are unsupported".into());
+        }
+        active_stage
+            .encode_dvc_messages(batch.into_messages())
+            .map_err(Into::into)
+    }
+
+    fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+pub(crate) fn attach(
+    connector: &mut ironrdp::connector::ClientConnector,
+    config: &CameraSelection,
+) -> Result<Option<std::sync::Arc<CameraShared>>, Box<crate::error::ffi::IronRdpError>> {
+    if !config.is_enabled() {
+        return Ok(None);
+    }
+
+    #[cfg(windows)]
+    {
+        Ok(Some(native::attach(connector, config)?))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = connector;
+        Err("camera redirection is supported only on Windows".into())
+    }
+}
+
+pub(crate) fn poll(
+    active_stage: &mut ironrdp::session::ActiveStage,
+    camera: &CameraShared,
+) -> Result<Vec<ironrdp::session::ActiveStageOutput>, Box<crate::error::ffi::IronRdpError>> {
+    #[cfg(windows)]
+    {
+        native::poll(active_stage, camera)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (active_stage, camera);
+        Err("camera redirection is supported only on Windows".into())
+    }
+}
+
+pub(crate) fn start_watcher(camera: &std::sync::Arc<CameraShared>) -> Result<(), Box<crate::error::ffi::IronRdpError>> {
+    #[cfg(windows)]
+    {
+        native::start_watcher(camera)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = camera;
+        Err("camera redirection is supported only on Windows".into())
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn reserves_dynamic_channel_name(channel_name: &str) -> bool {
+    channel_name == ironrdp_rdpecam::ENUMERATION_CHANNEL_NAME || channel_name.starts_with("RDCamera_Device_")
+}
+
+#[diplomat::bridge]
+pub mod ffi {
+    use core::fmt::Write as _;
+    use diplomat_runtime::DiplomatWrite;
+    use std::collections::VecDeque;
+
+    use crate::error::ffi::IronRdpError;
+    #[cfg(windows)]
+    use anyhow::Context as _;
+
+    #[diplomat::opaque]
+    pub struct CameraDeviceInfo {
+        symbolic_link: String,
+        friendly_name: String,
+    }
+
+    #[diplomat::opaque_mut]
+    pub struct CameraDeviceIterator(VecDeque<CameraDeviceInfo>);
+
+    impl CameraDeviceIterator {
+        /// Lists the cameras currently visible to Media Foundation.
+        ///
+        /// Camera redirection is supported only on Windows.
+        pub fn enumerate() -> Result<Box<Self>, Box<IronRdpError>> {
+            #[cfg(windows)]
+            {
+                let cameras = ironrdp_rdpecam_native::enumerate_cameras().map_err(|error| {
+                    crate::error::GenericError(anyhow::Error::new(error).context("unable to enumerate cameras"))
+                })?;
+                Ok(Box::new(Self(
+                    cameras
+                        .into_iter()
+                        .map(|camera| CameraDeviceInfo {
+                            symbolic_link: camera.symbolic_link,
+                            friendly_name: camera.friendly_name,
+                        })
+                        .collect(),
+                )))
+            }
+            #[cfg(not(windows))]
+            {
+                Err("camera redirection is supported only on Windows".into())
+            }
+        }
+
+        pub fn len(&self) -> usize {
+            self.0.len()
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.0.is_empty()
+        }
+
+        pub fn next(&mut self) -> Option<Box<CameraDeviceInfo>> {
+            self.0.pop_front().map(Box::new)
+        }
+    }
+
+    impl CameraDeviceInfo {
+        pub fn get_symbolic_link(&self, writeable: &mut DiplomatWrite) -> Result<(), Box<IronRdpError>> {
+            writeable
+                .write_str(&self.symbolic_link)
+                .map_err(|_| "failed to write camera symbolic link")?;
+            writeable.flush();
+            Ok(())
+        }
+
+        pub fn get_friendly_name(&self, writeable: &mut DiplomatWrite) -> Result<(), Box<IronRdpError>> {
+            writeable
+                .write_str(&self.friendly_name)
+                .map_err(|_| "failed to write camera friendly name")?;
+            writeable.flush();
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CameraSelection;
+
+    // oracle: reference crates/ironrdp-client/src/camera.rs::CameraConfig::selects
+    #[test]
+    fn camera_selection_combines_all_and_named_devices() {
+        let all_and_named = CameraSelection {
+            redirect_all: true,
+            include: vec!["Studio Camera".to_owned()],
+        };
+        let named_only = CameraSelection {
+            redirect_all: false,
+            include: vec!["Studio Camera".to_owned()],
+        };
+
+        assert!(all_and_named.selects("unlisted symbolic link", "Unlisted Camera"));
+        assert!(named_only.selects("camera-link", "studio camera"));
+        assert!(!named_only.selects("another-link", "Unlisted Camera"));
+    }
+
+    // oracle: reference crates/ironrdp-client/src/camera.rs::CameraConfig::default
+    #[test]
+    fn camera_selection_is_disabled_by_default() {
+        assert!(!CameraSelection::default().is_enabled());
+    }
+
+    // oracle: reference crates/ironrdp-client/src/camera.rs::CameraConfig::is_enabled
+    #[test]
+    fn camera_selection_is_enabled_when_all_is_selected() {
+        let selection = CameraSelection {
+            redirect_all: true,
+            include: Vec::new(),
+        };
+
+        assert!(selection.is_enabled());
+    }
+
+    // oracle: reference crates/ironrdp-client/src/camera.rs::CameraConfig::is_enabled
+    #[test]
+    fn camera_selection_is_enabled_when_a_camera_is_named() {
+        let selection = CameraSelection {
+            redirect_all: false,
+            include: vec!["Studio Camera".to_owned()],
+        };
+
+        assert!(selection.is_enabled());
+    }
+}

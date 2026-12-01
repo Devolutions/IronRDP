@@ -57,6 +57,7 @@ pub mod ffi {
         pub(crate) ironrdp::session::ActiveStage,
         pub(crate) ironrdp::connector::connection_activation::ConnectionActivationFactory,
         pub(crate) Option<std::sync::Arc<crate::audio::AudioShared>>,
+        pub(crate) Option<std::sync::Arc<crate::camera::CameraShared>>,
     );
 
     #[diplomat::attr(dotnet, manually_disposable)]
@@ -155,6 +156,7 @@ pub mod ffi {
 
         pub fn new(connection_result: &mut ConnectionResult) -> Result<Box<Self>, Box<IronRdpError>> {
             let audio = connection_result.1.take();
+            let camera = connection_result.2.take();
             let connection_result = connection_result
                 .0
                 .take()
@@ -177,7 +179,11 @@ pub mod ffi {
             .build();
             stage.set_window_support_level(window_support_level);
 
-            Ok(Box::new(ActiveStage(stage, activation_factory, audio)))
+            let stage = ActiveStage(stage, activation_factory, audio, camera);
+            if let Some(camera) = stage.3.as_ref() {
+                crate::camera::start_watcher(camera)?;
+            }
+            Ok(Box::new(stage))
         }
 
         /// Produces a fresh connection activation sequence to drive the Deactivation-Reactivation
@@ -211,6 +217,9 @@ pub mod ffi {
             });
             if session_continues {
                 outputs.extend(self.poll_rdpdr_deferred_output()?);
+                if let Some(camera) = self.3.as_deref() {
+                    outputs.extend(crate::camera::poll(&mut self.0, camera)?);
+                }
             }
             Ok(Box::new(ActiveStageOutputIterator(outputs.into())))
         }
@@ -236,6 +245,20 @@ pub mod ffi {
         pub fn stop_audio(&mut self, audio: &NativeAudio) -> Result<Box<ActiveStageOutputIterator>, Box<IronRdpError>> {
             super::ensure_native_audio_attached(self.2.as_ref(), &audio.0)?;
             let outputs = crate::audio::stop_audio(&mut self.0, &audio.0)?;
+            Ok(Box::new(ActiveStageOutputIterator(outputs.into())))
+        }
+
+        /// Drains camera sample and hotplug messages into transport frames.
+        ///
+        /// Call this at least every 50 ms while the session is idle.
+        /// `process` also drains pending camera output after each incoming PDU.
+        /// Serialize calls with `Process` and write the returned frames in order before the next operation.
+        /// Returns no frames when camera redirection is not configured.
+        pub fn poll_camera(&mut self) -> Result<Box<ActiveStageOutputIterator>, Box<IronRdpError>> {
+            let outputs = match self.3.as_deref() {
+                Some(camera) => crate::camera::poll(&mut self.0, camera)?,
+                None => Vec::new(),
+            };
             Ok(Box::new(ActiveStageOutputIterator(outputs.into())))
         }
 

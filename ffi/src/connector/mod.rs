@@ -104,6 +104,7 @@ pub mod ffi {
         pub(crate) Option<ironrdp::connector::ClientConnector>,
         pub(crate) Option<std::sync::Arc<crate::audio::AudioShared>>,
         pub(crate) super::RdpdrConfiguration,
+        pub(crate) Option<std::sync::Arc<crate::camera::CameraShared>>,
     );
 
     // Basic Impl for ClientConnector
@@ -132,7 +133,13 @@ pub mod ffi {
                 rdpdr_configuration.compatibility_rdpsnd = true;
             }
 
-            Ok(Box::new(ClientConnector(Some(connector), None, rdpdr_configuration)))
+            let camera = crate::camera::attach(&mut connector, &config.redirected_cameras)?;
+            Ok(Box::new(ClientConnector(
+                Some(connector),
+                None,
+                rdpdr_configuration,
+                camera,
+            )))
         }
 
         // FIXME: Naming: since this is not a builder pattern, use "attach"?
@@ -282,6 +289,10 @@ pub mod ffi {
         where
             T: DvcClientProcessor + 'static,
         {
+            #[cfg(windows)]
+            if self.3.is_some() && crate::camera::reserves_dynamic_channel_name(processor.channel_name()) {
+                return Err("dynamic channel name is reserved for camera redirection".into());
+            }
             if self
                 .1
                 .as_ref()
@@ -354,6 +365,16 @@ pub mod ffi {
             &mut self,
             config: &DvcPipeProxyConfig,
         ) -> Result<(), Box<IronRdpError>> {
+            #[cfg(windows)]
+            if self.3.is_some()
+                && config
+                    .descriptors
+                    .iter()
+                    .any(|descriptor| crate::camera::reserves_dynamic_channel_name(&descriptor.channel_name))
+            {
+                return Err("dynamic channel name is reserved for camera redirection".into());
+            }
+
             if self.1.as_ref().is_some_and(|audio| {
                 config
                     .descriptors
@@ -400,6 +421,16 @@ pub mod ffi {
         /// [MS-RDPEDYC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/
         #[expect(deprecated, reason = "audio playback is still driven through the legacy field")]
         pub fn with_dynamic_channel_direct(&mut self, config: &DirectDvcConfig) -> Result<(), Box<IronRdpError>> {
+            #[cfg(windows)]
+            if self.3.is_some()
+                && config
+                    .channel_names
+                    .iter()
+                    .any(|channel_name| crate::camera::reserves_dynamic_channel_name(channel_name))
+            {
+                return Err("dynamic channel name is reserved for camera redirection".into());
+            }
+
             let Some(connector) = self.0.as_mut() else {
                 return Err(ValueConsumedError::for_item("connector").into());
             };
@@ -577,7 +608,11 @@ pub mod ffi {
             let Some(connector) = self.0.take() else {
                 return Err(ValueConsumedError::for_item("connector").into());
             };
-            Ok(Box::new(ClientConnectorState(Some(connector.state), self.1.take())))
+            Ok(Box::new(ClientConnectorState(
+                Some(connector.state),
+                self.1.take(),
+                self.3.take(),
+            )))
         }
     }
 
@@ -640,6 +675,7 @@ mod tests {
             Some(ironrdp::connector::ClientConnector::new(config.connector, client_addr)),
             None,
             Default::default(),
+            None,
         ))
     }
 

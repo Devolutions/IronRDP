@@ -99,6 +99,43 @@ That call keeps the drives selected in the configuration.
 Drive IDs start at one, so choose a smartcard device ID that does not match a selected drive.
 Native audio playback can be attached before or after RDPDR without dropping its drive or smartcard configuration.
 
+## Windows camera redirection ([MS-RDPECAM])
+
+Enumerate cameras with `CameraDeviceIterator.Enumerate()`.
+Select one by its Media Foundation symbolic link or friendly name with `ConfigBuilder.AddRedirectedCamera`.
+Call `SetRedirectAllCameras(true)` to select every camera, including cameras attached during the session; named selections can be combined with this setting.
+Camera matching is case-insensitive.
+Camera selection requires a new connector and connection.
+Camera redirection is supported only on Windows; other platforms return an error.
+Camera redirection reserves dynamic channel names beginning with `RDCamera_Device_`.
+
+```csharp
+var cameras = CameraDeviceIterator.Enumerate();
+var camera = cameras.Next();
+
+var builder = ConfigBuilder.New();
+builder.WithUsernameAndPassword("user", "password");
+builder.SetDesktopSize(1080, 1920);
+builder.ClientName = "IronRdp";
+builder.ClientDir = @"C:\";
+builder.PerformanceFlags = PerformanceFlags.NewDefault();
+if (camera is not null)
+{
+    builder.AddRedirectedCamera(camera.GetSymbolicLink());
+}
+builder.SetRedirectAllCameras(true);
+var config = builder.Build();
+var connector = ClientConnector.New(config, "127.0.0.1:3389");
+```
+
+Call `ActiveStage.PollCamera()` at least every 50 ms while the session is idle.
+`ActiveStage.Process()` drains pending camera output after each incoming PDU.
+Serialize camera polling with `Process` and write each returned frame in order before the next operation.
+Camera redirection through multitransport tunnels is not supported.
+The Windows camera privacy settings must allow desktop apps to access the camera.
+Capture starts only when the server opens a selected camera channel.
+Dispose `ActiveStage` to stop the camera watcher.
+
 ## Native audio
 
 Attach native playback and, optionally, microphone capture before starting the connector.
@@ -196,3 +233,4 @@ Android audio is unsupported so that the Android API 21 baseline remains usable.
 
 [Diplomat]: https://github.com/rust-diplomat/diplomat
 [MS-RDPEDISP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedisp
+[MS-RDPECAM]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpecam

@@ -32,6 +32,8 @@ ironrdp-rdpsnd-native = { path = "../crates/ironrdp-rdpsnd-native", features = [
 
 [target.'cfg(windows)'.dependencies]
 ironrdp-rdpdr-native.path = "../crates/ironrdp-rdpdr-native"
+ironrdp-rdpecam.path = "../crates/ironrdp-rdpecam"
+ironrdp-rdpecam-native.path = "../crates/ironrdp-rdpecam-native"
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0"

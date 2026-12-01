@@ -38,6 +38,7 @@ pub mod ffi {
     pub struct ConnectionResult(
         pub(crate) Option<ironrdp::connector::ConnectionResult>,
         pub(crate) Option<std::sync::Arc<crate::audio::AudioShared>>,
+        pub(crate) Option<std::sync::Arc<crate::camera::CameraShared>>,
     );
 
     impl ConnectionResult {
