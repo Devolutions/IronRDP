@@ -183,6 +183,10 @@ jobs:
       - name: WASM (check)
         run: cargo xtask wasm check -v
 
+      - name: WASM (test)
+        if: matrix.os == 'linux'
+        run: cargo xtask wasm test -v
+
       - name: Lock files
         run: cargo xtask check locks -v
 
