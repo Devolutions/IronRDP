@@ -291,6 +291,22 @@ fn an_idr_gets_the_parameter_sets_its_slice_refers_to() {
     assert_eq!((key.sps.width, key.sps.height), (640, 480));
 }
 
+/// An IDR carrying its SPS but not its PPS gets the stored PPS after that SPS, not before it.
+// oracle: spec ITU-T H.264 §7.4.1.2.1 (a PPS refers to an SPS the decoder already has)
+#[test]
+fn a_stored_pps_follows_the_sps_the_idr_carries() {
+    let (sps_a, pps_a) = (sps(0, 40, 30), pps(0, 0));
+    let mut sets = ParameterSets::default();
+    sets.update(&AccessUnit::parse(&annex_b(FOUR, &[&sps_a, &pps_a])));
+    let idr_with_sps = annex_b(FOUR, &[&sps_a, &idr_slice(0)]);
+
+    let key = sets
+        .key_access_unit(&AccessUnit::parse(&idr_with_sps))
+        .expect("the referenced sets were seen");
+
+    assert_eq!(key.data, annex_b(FOUR, &[&sps_a, &pps_a, &sps_a, &idr_slice(0)]));
+}
+
 /// A slice naming a PPS never seen gives no key access unit.
 // oracle: spec ITU-T H.264 §7.4.3 (pic_parameter_set_id names an available PPS)
 #[test]

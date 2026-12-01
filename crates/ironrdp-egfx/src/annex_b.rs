@@ -237,7 +237,8 @@ impl ParameterSets {
     }
 
     /// The IDR access unit `unit` as a decoder starting on it needs it: behind the parameter sets
-    /// its slices refer to that it does not carry, which [`Self::update`] must have seen.
+    /// its slices refer to that it does not carry, which [`Self::update`] must have seen, with
+    /// their SPS ahead of a stored PPS even when `unit` carries that SPS.
     ///
     /// Returns `None` for an access unit that is not an IDR picture, whose slices refer to
     /// parameter sets never seen or to different sequence parameter sets, or whose sequence
@@ -251,15 +252,17 @@ impl ParameterSets {
         let sps_unit = parameter_set(&unit.sps, &self.sps, sps_id)?;
         let sps = SequenceParameterSet::parse(sps_unit)?;
 
+        let missing_pps = pps_ids
+            .into_iter()
+            .filter(|pps_id| !unit.pps.contains_key(pps_id))
+            .map(|pps_id| self.pps.get(&pps_id).map(Vec::as_slice))
+            .collect::<Option<Vec<_>>>()?;
+        // A PPS goes after its SPS, so an SPS the unit carries is repeated ahead of a stored PPS.
         let mut missing_sets = Vec::new();
-        if !unit.sps.contains_key(&sps_id) {
+        if !unit.sps.contains_key(&sps_id) || !missing_pps.is_empty() {
             missing_sets.push(sps_unit);
         }
-        for pps_id in pps_ids {
-            if !unit.pps.contains_key(&pps_id) {
-                missing_sets.push(self.pps.get(&pps_id)?.as_slice());
-            }
-        }
+        missing_sets.extend(missing_pps);
         let prefix_len: usize = missing_sets.iter().map(|set| START_CODE.len() + set.len()).sum();
         let mut data = Vec::with_capacity(prefix_len + unit.data.len());
         for set in missing_sets {
