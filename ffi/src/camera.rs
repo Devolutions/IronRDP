@@ -330,7 +330,7 @@ mod hotplug {
 
 #[cfg(windows)]
 mod native {
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
 
     use ironrdp::connector::ClientConnector;
@@ -354,7 +354,6 @@ mod native {
         hotplug: Arc<CameraHotplug>,
         samples: sample_queue::Queue<(SampleLifetime, DvcMessageBatch)>,
         devices: Arc<Mutex<Vec<RedirectedDevice>>>,
-        device_channels: Mutex<HashSet<String>>,
         initial_cameras: Mutex<Option<Vec<NativeCameraDeviceInfo>>>,
         // UNTESTED: Disposing the active stage must stop and join the Windows watcher thread to release its registration.
         // Verify this lifecycle when changing camera ownership.
@@ -469,7 +468,6 @@ mod native {
             }
         }
 
-        let device_channels = selector.channel_names.values().cloned().collect();
         let hotplug = Arc::new(CameraHotplug {
             changes: Mutex::new(Vec::new()),
             selector: Mutex::new(selector),
@@ -483,18 +481,16 @@ mod native {
             hotplug,
             samples: sample_receiver,
             devices: Arc::clone(&devices),
-            device_channels: Mutex::new(device_channels),
             initial_cameras: Mutex::new(Some(cameras)),
             watcher: Mutex::new(None),
         });
-        let session_for_factory = session.clone();
         drdynvc.attach_dynamic_channel_factory(ENUMERATION_CHANNEL_NAME, move || {
             let advertised = lock(&devices).clone();
-            session_for_factory
+            session
                 .enumeration_client(advertised)
                 .unwrap_or_else(|error| {
                     tracing::warn!(%error, "Unable to advertise redirected cameras");
-                    session_for_factory
+                    session
                         .enumeration_client(Vec::new())
                         .unwrap_or_else(|_| unreachable!("an empty camera list is always valid"))
                 })
@@ -559,33 +555,10 @@ mod native {
             let drdynvc = active_stage
                 .get_svc_processor_mut::<DrdynvcClient>()
                 .ok_or("camera DRDYNVC channel is unavailable")?;
-            let collision_index = {
-                let device_channels = lock(&camera.device_channels);
-                changes.iter().position(|change| {
-                    let HotplugChange::Added { device, .. } = change else {
-                        return false;
-                    };
-                    let channel_name = &device.descriptor().channel_name;
-                    drdynvc.has_channel_name(channel_name) && !device_channels.contains(channel_name)
-                })
-            };
-            if let Some(collision_index) = collision_index {
-                let mut remaining = changes
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(index, change)| (index != collision_index).then_some(change))
-                    .collect::<Vec<_>>();
-                let mut pending = lock(&camera.hotplug.changes);
-                remaining.append(&mut pending);
-                *pending = remaining;
-                return Err("camera device channel name is already registered".into());
-            }
-
             let device_changes = {
                 let mut devices = lock(&camera.devices);
-                hotplug::apply_device_changes(changes, &mut devices, |channel_name, listener| {
+                hotplug::apply_device_changes(changes, &mut devices, |_, listener| {
                     drdynvc.attach_listener(listener);
-                    lock(&camera.device_channels).insert(channel_name.to_owned());
                 })
             };
 

@@ -29,7 +29,7 @@ internal static class SmokeTests
     {
         if (OperatingSystem.IsWindows())
         {
-            // oracle: ffi/README.md, Windows camera redirection; PR #2567 review r4761310908
+            // oracle: mutant omit drdynvc when all cameras are selected
             yield return ("Windows all-camera config advertises drdynvc", () =>
             {
                 var builder = TlsConfigBuilder();
@@ -39,7 +39,7 @@ internal static class SmokeTests
                 AssertConnectorChannels(connector, "drdynvc");
             });
 
-            // oracle: ffi/README.md, Windows camera redirection; PR #2567 review r4761310908
+            // oracle: mutant allow direct DVC registration to replace a reserved camera channel
             yield return ("Windows camera config rejects reserved direct DVC names", () =>
             {
                 var builder = TlsConfigBuilder();
@@ -138,7 +138,7 @@ internal static class SmokeTests
         }
         else
         {
-            // oracle: ffi/README.md, Windows camera redirection; PR #2567 review r4761310908
+            // oracle: mutant allow camera enumeration on unsupported platforms
             yield return ("camera enumeration rejects unsupported platforms", () =>
             {
                 ThrowsWithMessage<IronRdpException>(
@@ -146,7 +146,7 @@ internal static class SmokeTests
                     "camera redirection is supported only on Windows");
             });
 
-            // oracle: ffi/README.md, Windows camera redirection; PR #2567 review r4761310908
+            // oracle: mutant allow all-camera selection on unsupported platforms
             yield return ("all-camera selection rejects unsupported platforms", () =>
             {
                 var builder = ConfigBuilder.New();
@@ -155,7 +155,7 @@ internal static class SmokeTests
                     "camera redirection is supported only on Windows");
             });
 
-            // oracle: ffi/README.md, Windows camera redirection; PR #2567 review r4761310908
+            // oracle: mutant allow named-camera selection on unsupported platforms
             yield return ("named camera selection rejects unsupported platforms", () =>
             {
                 var builder = ConfigBuilder.New();

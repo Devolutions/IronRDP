@@ -1067,7 +1067,7 @@ fn post_removal_request_returns_protocol_error_without_aborting_processing() {
     assert_eq!(client.with_backend(|backend| backend.deactivate_count).unwrap(), 1);
 }
 
-// oracle: regression https://github.com/Devolutions/IronRDP/pull/2567
+// oracle: regression https://github.com/Devolutions/IronRDP/pull/2567#discussion_r4760598804
 #[test]
 fn removing_a_camera_stops_capture_and_invalidates_queued_samples_without_another_request() {
     let session = CameraRedirectionSession::new();
@@ -1108,7 +1108,7 @@ fn removing_a_camera_stops_capture_and_invalidates_queued_samples_without_anothe
     assert!(!queued.lock().unwrap()[0].is_active());
 }
 
-// oracle: regression https://github.com/Devolutions/IronRDP/pull/2567
+// oracle: regression https://github.com/Devolutions/IronRDP/pull/2567#discussion_r4760598804
 #[test]
 fn enumeration_close_stops_shared_capture_and_invalidates_queued_samples() {
     let session = CameraRedirectionSession::new();
@@ -1162,7 +1162,7 @@ fn enumeration_close_stops_shared_capture_and_invalidates_queued_samples() {
     assert!(!queued.lock().unwrap()[0].is_active());
 }
 
-// oracle: regression https://github.com/Devolutions/IronRDP/pull/2567
+// oracle: regression https://github.com/Devolutions/IronRDP/pull/2567#discussion_r4760598804
 #[test]
 fn withdrawing_a_camera_without_an_enumeration_channel_stops_capture() {
     let session = CameraRedirectionSession::new();
@@ -1202,7 +1202,7 @@ fn withdrawing_a_camera_without_an_enumeration_channel_stops_capture() {
     assert!(!queued.lock().unwrap()[0].is_active());
 }
 
-// oracle: regression https://github.com/Devolutions/IronRDP/pull/2567
+// oracle: regression https://github.com/Devolutions/IronRDP/pull/2567#discussion_r4760598804
 #[test]
 fn removing_one_camera_does_not_stop_another() {
     let session = CameraRedirectionSession::new();
@@ -1232,7 +1232,7 @@ fn removing_one_camera_does_not_stop_another() {
     );
 }
 
-// oracle: regression https://github.com/Devolutions/IronRDP/pull/2567
+// oracle: regression https://github.com/Devolutions/IronRDP/pull/2567#discussion_r4760598804
 #[test]
 fn sample_enqueued_during_camera_removal_has_an_expired_lifetime() {
     let session = CameraRedirectionSession::new();

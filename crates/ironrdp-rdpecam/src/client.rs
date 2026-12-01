@@ -804,15 +804,6 @@ where
         let device = Arc::clone(&self.device);
         let mut state = device.lock();
         let state = &mut *state;
-        if !self.advertised.load(Ordering::Acquire) {
-            return Some(match request {
-                DevicePdu::SampleRequest(stream_index) => DevicePdu::SampleErrorResponse {
-                    stream_index,
-                    error: ErrorCode::NotInitialized,
-                },
-                _ => DevicePdu::ErrorResponse(ErrorCode::NotInitialized),
-            });
-        }
         let Some(backend) = state.backend.as_mut() else {
             return Some(DevicePdu::ErrorResponse(ErrorCode::Unexpected));
         };
