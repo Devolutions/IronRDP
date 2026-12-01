@@ -12,7 +12,8 @@ use crate::pdu::GfxPdu;
 /// Upper bound on the commands held back behind H.264 pictures still decoding.
 const MAX_HELD_COMMANDS: usize = 16384;
 
-/// Upper bound on the encoded size of the commands held back.
+/// Upper bound on the encoded size of the commands held back, with the region rectangles of the
+/// held pictures.
 const MAX_HELD_COMMAND_BYTES: usize = 32 << 20;
 
 /// Upper bound on the pictures submitted to a decoder and not returned yet, across all surfaces.
@@ -101,6 +102,10 @@ impl HeldPicture {
             flushed: false,
         }
     }
+
+    fn rectangle_bytes(&self) -> usize {
+        self.region_rectangles.len() * size_of::<ExclusiveRectangle>()
+    }
 }
 
 /// The held commands, with the resources they retain.
@@ -111,7 +116,8 @@ pub(super) struct HeldQueue {
     /// Held commands that end an H.264 stream, so AVC420 pictures arriving after one are held
     /// undecoded until it applies: their decoder resets first, and must not have pictures pending then.
     stream_ends: usize,
-    /// INVARIANT: the encoded size of the held `Held::Pdu` commands.
+    /// INVARIANT: the encoded size of the held `Held::Pdu` commands, plus the size of the region
+    /// rectangles of the held pictures.
     command_bytes: usize,
     pictures: PictureCharges,
 }
@@ -171,11 +177,13 @@ impl HeldQueue {
 
     pub(super) fn push_picture(&mut self, picture: HeldPicture) {
         self.pictures.hold(&picture);
+        self.command_bytes += picture.rectangle_bytes();
         self.commands.push_back(Held::Avc420(picture));
     }
 
     pub(super) fn push_picture_front(&mut self, picture: HeldPicture) {
         self.pictures.hold(&picture);
+        self.command_bytes += picture.rectangle_bytes();
         self.commands.push_front(Held::Avc420(picture));
     }
 
@@ -190,7 +198,10 @@ impl HeldQueue {
     pub(super) fn pop_front(&mut self) -> Option<Held> {
         let command = self.commands.pop_front()?;
         match &command {
-            Held::Avc420(picture) => self.pictures.release(picture),
+            Held::Avc420(picture) => {
+                self.pictures.release(picture);
+                self.command_bytes -= picture.rectangle_bytes();
+            }
             Held::Pdu(pdu) => {
                 if ends_stream(pdu) {
                     self.stream_ends -= 1;

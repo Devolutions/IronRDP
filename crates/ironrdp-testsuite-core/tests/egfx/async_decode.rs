@@ -683,6 +683,30 @@ fn held_command_bytes_past_the_budget_give_up_the_pending_picture() {
     assert!(log.take().contains(&"reset".to_owned()));
 }
 
+/// Held pictures whose region rectangles pass the byte budget give up the pending pictures, so the
+/// queue drains instead of retaining the rectangles.
+// oracle: mutant region rectangles of held pictures unbounded
+#[test]
+fn held_region_rectangles_past_the_budget_give_up_the_pending_pictures() {
+    let log = Log::default();
+    let mut client = active_client(&log, Box::new(SilentDecoder(log.clone())));
+    let regions = vec![Avc420Region::full_frame(16, 16, 22); 300_000];
+    let many_regions = GfxPdu::WireToSurface1(WireToSurface1Pdu {
+        surface_id: 1,
+        codec_id: Codec1Type::Avc420,
+        pixel_format: PixelFormat::XRgb,
+        destination_rectangle: full_surface(),
+        bitmap_data: encode_avc420_bitmap_stream(&regions, &[0, 0, 0, 1, 0x65, 1]),
+    });
+    send(&mut client, &[start_frame(1)]);
+    for _ in 0..14 {
+        send(&mut client, core::slice::from_ref(&many_regions));
+    }
+
+    assert!(!client.has_pending_decodes());
+    assert!(log.take().contains(&"reset".to_owned()));
+}
+
 /// Returned pictures waiting behind a pending one, larger than their budget, give the pending
 /// picture up, so the queue drains instead of retaining them.
 // oracle: mutant returned pictures held behind a pending one unbounded
