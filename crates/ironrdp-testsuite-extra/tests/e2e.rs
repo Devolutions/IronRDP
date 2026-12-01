@@ -285,6 +285,112 @@ async fn test_client_server_advertising_dyn_vc_gfx_protocol() {
     .await
 }
 
+/// A server with a graphics pipeline factory advertises the pipeline in its RDP Negotiation Response, also to a
+/// connection that negotiates while a session is live.
+///
+/// [MS-RDPBCGR] 2.2.1.2.1 RDP Negotiation Response (RDP_NEG_RSP): `DYNVC_GFX_PROTOCOL_SUPPORTED` means the server
+/// supports the Graphics Pipeline Extension.
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/b2975bdc-6d56-49ee-9c57-f2ff3a0b6817
+// oracle: spec MS-RDPBCGR §2.2.1.2.1 (the server supports the Graphics Pipeline Extension)
+// oracle: reference FreeRDP/FreeRDP@65c0333c8191:libfreerdp/core/nego.c (set when the server supports the pipeline)
+#[tokio::test]
+async fn a_server_with_a_graphics_pipeline_advertises_it_when_negotiating() {
+    let (idle, during_a_session) = negotiation_response_flags_idle_and_during_a_session(true).await;
+    assert!(idle.contains(pdu::nego::ResponseFlags::DYNVC_GFX_PROTOCOL_SUPPORTED));
+    assert!(during_a_session.contains(pdu::nego::ResponseFlags::DYNVC_GFX_PROTOCOL_SUPPORTED));
+}
+
+/// A server without a graphics pipeline factory doesn't claim to support the pipeline.
+// oracle: spec MS-RDPBCGR §2.2.1.2.1 (the flag claims support for the Graphics Pipeline Extension)
+#[tokio::test]
+async fn a_server_without_a_graphics_pipeline_does_not_advertise_one() {
+    let (idle, during_a_session) = negotiation_response_flags_idle_and_during_a_session(false).await;
+    assert!(!idle.contains(pdu::nego::ResponseFlags::DYNVC_GFX_PROTOCOL_SUPPORTED));
+    assert!(!during_a_session.contains(pdu::nego::ResponseFlags::DYNVC_GFX_PROTOCOL_SUPPORTED));
+}
+
+/// The flags of the RDP Negotiation Response a `Preempt` server sends to a connection while it's idle, and to one that
+/// arrives during a session and so negotiates alongside it.
+async fn negotiation_response_flags_idle_and_during_a_session(
+    with_graphics_pipeline: bool,
+) -> (pdu::nego::ResponseFlags, pdu::nego::ResponseFlags) {
+    let cert_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/certs/server-cert.pem");
+    let key_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/certs/server-key.pem");
+    let identity = TlsIdentityCtx::init_from_paths(&cert_path, &key_path).expect("failed to init TLS identity");
+    let acceptor = identity.make_acceptor().expect("failed to build TLS acceptor");
+
+    let (caps_tx, _caps_rx) = mpsc::unbounded_channel();
+    let gfx_factory: Option<Box<dyn GfxServerFactory>> = if with_graphics_pipeline {
+        Some(Box::new(TestGfxFactory { caps_tx }))
+    } else {
+        None
+    };
+    let (_display_tx, display_rx) = mpsc::unbounded_channel();
+    let mut server = RdpServer::builder()
+        .with_addr(([127, 0, 0, 1], 0))
+        .with_tls(acceptor)
+        .with_input_handler(TestInputHandler)
+        .with_display_handler(TestDisplay {
+            rx: Arc::new(Mutex::new(display_rx)),
+            offers_display_control: false,
+        })
+        .with_gfx_factory(gfx_factory)
+        .with_connection_policy(server::ConnectionPolicy::Preempt)
+        .build();
+    server.set_credentials(Some(server::Credentials {
+        username: USERNAME.into(),
+        password: PASSWORD.into(),
+        domain: None,
+    }));
+    let ev = server.event_sender().clone();
+
+    let local = tokio::task::LocalSet::new();
+    let test = Box::pin(local.run_until(async move {
+        let server_task = tokio::task::spawn_local(async move {
+            let _ = server.run().await;
+        });
+        let server_addr = local_addr_of(&ev).await;
+
+        let idle = negotiation_response_flags(server_addr).await;
+        let (session, _) = connect_client(server_addr, |client_addr| {
+            connector::ClientConnector::new(default_client_config(), client_addr)
+        })
+        .await;
+        let during_a_session = negotiation_response_flags(server_addr).await;
+
+        drop(session);
+        server_task.abort();
+        (idle, during_a_session)
+    }));
+    tokio::time::timeout(Duration::from_secs(20), test)
+        .await
+        .expect("both negotiations must finish")
+}
+
+/// Send `server_addr` a Connection Request for TLS and return the flags of the RDP Negotiation Response.
+async fn negotiation_response_flags(server_addr: SocketAddr) -> pdu::nego::ResponseFlags {
+    let stream = TcpStream::connect(server_addr).await.expect("connect to the server");
+    let mut framed = ironrdp_tokio::TokioFramed::new(stream);
+    let request = pdu::nego::ConnectionRequest {
+        nego_data: None,
+        flags: pdu::nego::RequestFlags::empty(),
+        protocol: pdu::nego::SecurityProtocol::SSL,
+        correlation_info: None,
+    };
+    let request = encode_vec(&X224(request)).expect("encode connection request");
+    framed.write_all(&request).await.expect("send connection request");
+    let (_, confirm) = framed.read_pdu().await.expect("read connection confirm");
+    let confirm = decode::<X224<pdu::nego::ConnectionConfirm>>(&confirm)
+        .expect("decode connection confirm")
+        .0;
+    let response = match confirm {
+        pdu::nego::ConnectionConfirm::Response { flags, .. } => Ok(flags),
+        pdu::nego::ConnectionConfirm::Failure { code } => Err(code),
+    };
+    response.expect("the server must accept the negotiation")
+}
+
 /// The server sizes fast-path updates by the client's Multifragment Update Capability Set.
 ///
 /// [MS-RDPBCGR] 2.2.7.2.6: MaxRequestSize is the size of the client's reassembly buffer, so no
@@ -1312,7 +1418,7 @@ impl RdpServerDisplay for FailingDisplay {
 // oracle: regression #2384
 #[tokio::test]
 async fn a_disconnect_tells_a_client_without_error_info_that_the_server_ended_the_session() {
-    let reasons = Box::pin(run_disconnect_probe(false, false)).await;
+    let reasons = Box::pin(run_disconnect_probe(false, SessionEnd::Disconnect, false)).await;
     assert!(
         matches!(reasons.as_slice(), [session::GracefulDisconnectReason::ServerInitiated]),
         "{reasons:?}"
@@ -1324,7 +1430,7 @@ async fn a_disconnect_tells_a_client_without_error_info_that_the_server_ended_th
 // oracle: spec MS-RDPBCGR §1.3.1.4.3
 #[tokio::test]
 async fn a_disconnect_tells_an_error_info_client_the_reason_before_the_ultimatum() {
-    let reasons = Box::pin(run_disconnect_probe(true, false)).await;
+    let reasons = Box::pin(run_disconnect_probe(true, SessionEnd::Disconnect, false)).await;
     assert_reason_then_ultimatum(&reasons, DISCONNECT_REASON);
 }
 
@@ -1336,7 +1442,7 @@ async fn a_disconnect_tells_an_error_info_client_the_reason_before_the_ultimatum
 // oracle: reference FreeRDP/FreeRDP@1845130fb53e:libfreerdp/core/transport.c
 #[tokio::test]
 async fn a_client_still_sending_when_the_server_disconnects_it_gets_the_reason_and_the_ultimatum() {
-    let reasons = Box::pin(run_disconnect_probe(true, true)).await;
+    let reasons = Box::pin(run_disconnect_probe(true, SessionEnd::Disconnect, true)).await;
     assert_reason_then_ultimatum(&reasons, DISCONNECT_REASON);
 }
 
@@ -1434,15 +1540,86 @@ async fn a_client_still_sending_on_a_plain_connection_gets_the_reason_and_the_ul
     assert_reason_then_ultimatum(&reasons, DISCONNECT_REASON);
 }
 
+/// A client that didn't set `RNS_UD_CS_SUPPORT_ERRINFO_PDU` and whose reconnect the server refuses learns from the
+/// Disconnect Provider Ultimatum that the server ended the connection, instead of finding it closed.
+// oracle: spec MS-RDPBCGR §1.3.1.4.3
+// oracle: reference FreeRDP/FreeRDP@1845130fb53e:libfreerdp/core/rdp.c
+#[rstest::rstest]
+#[case::unknown_cookie(SessionEnd::RefusedReconnect)]
+#[case::connection_binder(SessionEnd::ReconnectWithConnectionBinder)]
+#[tokio::test]
+async fn a_refused_reconnect_tells_a_client_without_error_info_that_the_server_ended_the_connection(
+    #[case] end: SessionEnd,
+) {
+    let reasons = Box::pin(run_disconnect_probe(false, end, false)).await;
+    assert!(
+        matches!(reasons.as_slice(), [session::GracefulDisconnectReason::ServerInitiated]),
+        "{reasons:?}"
+    );
+}
+
+/// A client that set `RNS_UD_CS_SUPPORT_ERRINFO_PDU` and whose reconnect the server refuses gets the reason, then the
+/// Disconnect Provider Ultimatum.
+// oracle: spec MS-RDPBCGR §1.3.1.4.3
+// oracle: reference FreeRDP/FreeRDP@1845130fb53e:libfreerdp/core/rdp.c
+#[rstest::rstest]
+#[case::unknown_cookie(SessionEnd::RefusedReconnect)]
+#[case::connection_binder(SessionEnd::ReconnectWithConnectionBinder)]
+#[tokio::test]
+async fn a_refused_reconnect_tells_an_error_info_client_the_reason_before_the_ultimatum(#[case] end: SessionEnd) {
+    let reasons = Box::pin(run_disconnect_probe(true, end, false)).await;
+    // oracle: spec MS-RDPBCGR §3.3.5.7.1.1
+    assert_reason_then_ultimatum(
+        &reasons,
+        ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::ServerInsufficientPrivileges),
+    );
+}
+
+/// A client that set `RNS_UD_CS_SUPPORT_ERRINFO_PDU`, whose reconnect the server refuses, and that is still sending
+/// input gets the reason and the ultimatum too.
+// oracle: spec MS-RDPBCGR §1.3.1.4.3
+// oracle: mutant closing the connection as soon as the last PDU is written
+// oracle: reference FreeRDP/FreeRDP@1845130fb53e:libfreerdp/core/transport.c
+#[rstest::rstest]
+#[case::unknown_cookie(SessionEnd::RefusedReconnect)]
+#[case::connection_binder(SessionEnd::ReconnectWithConnectionBinder)]
+#[tokio::test]
+async fn a_refused_reconnect_still_reaches_a_client_that_keeps_sending(#[case] end: SessionEnd) {
+    let reasons = Box::pin(run_disconnect_probe(true, end, true)).await;
+    // oracle: spec MS-RDPBCGR §3.3.5.7.1.1
+    assert_reason_then_ultimatum(
+        &reasons,
+        ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::ServerInsufficientPrivileges),
+    );
+}
+
 const DISCONNECT_REASON: ErrorInfo =
     ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::RpcInitiatedDisconnectByuser);
 
-/// Connects a client that sets `RNS_UD_CS_SUPPORT_ERRINFO_PDU` when `error_info` is true, ends the session with
-/// `ServerEvent::Disconnect(DISCONNECT_REASON)`, and returns every reason the client got for the end, in order.
+/// How [`run_disconnect_probe`] ends the session.
+#[derive(Clone, Copy, Debug)]
+enum SessionEnd {
+    /// `ServerEvent::Disconnect(DISCONNECT_REASON)` once the client is connected.
+    Disconnect,
+    /// The client presents an auto-reconnect cookie the server doesn't hold, and the credential validator rejects its
+    /// logon, so the server refuses the reconnect whether it refuses the cookie or falls back to the Client Info
+    /// credentials.
+    RefusedReconnect,
+    /// The client presents the auto-reconnect cookie the server holds, but the server has a connection binder, and it
+    /// refuses an auto-reconnect it can't restore to a credential-bound connection before any binding.
+    ReconnectWithConnectionBinder,
+}
+
+/// Connects a client that sets `RNS_UD_CS_SUPPORT_ERRINFO_PDU` when `error_info` is true, ends the session as `end`
+/// says, and returns every reason the client got for the end, in order.
 ///
 /// With `client_keeps_sending`, the client sends input while the server ends the session, before it reads anything,
 /// as [`keep_sending`] describes.
-async fn run_disconnect_probe(error_info: bool, client_keeps_sending: bool) -> Vec<session::GracefulDisconnectReason> {
+async fn run_disconnect_probe(
+    error_info: bool,
+    end: SessionEnd,
+    client_keeps_sending: bool,
+) -> Vec<session::GracefulDisconnectReason> {
     let identity = test_tls_identity();
     let (display_tx, display_rx) = mpsc::unbounded_channel();
     let mut server = RdpServer::builder()
@@ -1462,6 +1639,17 @@ async fn run_disconnect_probe(error_info: bool, client_keeps_sending: bool) -> V
     if client_keeps_sending {
         server.set_close_timeout_for_test(UNHURRIED_CLOSE);
     }
+    match end {
+        SessionEnd::Disconnect => {}
+        SessionEnd::RefusedReconnect => {
+            server.set_auto_reconnect_cookie(Some(HELD_COOKIE));
+            server.set_credential_validator(Some(Arc::new(RejectingValidator)));
+        }
+        SessionEnd::ReconnectWithConnectionBinder => {
+            server.set_auto_reconnect_cookie(Some(HELD_COOKIE));
+            server.set_connection_binder(Some(Arc::new(RejectingBinder)));
+        }
+    }
     let ev = server.event_sender().clone();
     let opted_out = Arc::new(AtomicBool::new(false));
 
@@ -1474,7 +1662,17 @@ async fn run_disconnect_probe(error_info: bool, client_keeps_sending: bool) -> V
             });
 
             let server_addr = local_addr_of(&ev).await;
-            let make_connector = |client_addr| connector::ClientConnector::new(default_client_config(), client_addr);
+            let make_connector = |client_addr| {
+                let connector = connector::ClientConnector::new(default_client_config(), client_addr);
+                match end {
+                    SessionEnd::Disconnect => connector,
+                    SessionEnd::RefusedReconnect => connector.with_auto_reconnect_cookie(ServerAutoReconnect {
+                        logon_id: 1,
+                        random_bits: [0x66; 16],
+                    }),
+                    SessionEnd::ReconnectWithConnectionBinder => connector.with_auto_reconnect_cookie(HELD_COOKIE),
+                }
+            };
             let (mut framed, connection_result) =
                 connect_client_with(server_addr, make_connector, |stream| ErrorInfoOptOut {
                     inner: stream,
@@ -1496,7 +1694,9 @@ async fn run_disconnect_probe(error_info: bool, client_keeps_sending: bool) -> V
             .build();
             let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
 
-            ev.send(ServerEvent::Disconnect(DISCONNECT_REASON)).unwrap();
+            if matches!(end, SessionEnd::Disconnect) {
+                ev.send(ServerEvent::Disconnect(DISCONNECT_REASON)).unwrap();
+            }
             if client_keeps_sending {
                 keep_sending(&mut framed)
                     .await
@@ -1520,6 +1720,26 @@ async fn run_disconnect_probe(error_info: bool, client_keeps_sending: bool) -> V
         "the client's RNS_UD_CS_SUPPORT_ERRINFO_PDU was not cleared"
     );
     reasons
+}
+
+/// The auto-reconnect cookie the server in [`run_disconnect_probe`] holds for a reconnect.
+const HELD_COOKIE: ServerAutoReconnect = ServerAutoReconnect {
+    logon_id: 1,
+    random_bits: [0x5a; 16],
+};
+
+/// Binds no connection; the refusals in [`run_disconnect_probe`] happen before any binding.
+struct RejectingBinder;
+
+#[async_trait::async_trait]
+impl server::ConnectionBinder for RejectingBinder {
+    async fn bind_connection(
+        &self,
+        _credentials: &server::Credentials,
+        _desktop_size: DesktopSize,
+    ) -> ServerResult<server::BoundConnection> {
+        Err(server::ServerError::reason("test binder", "no session to bind"))
+    }
 }
 
 /// Clears `RNS_UD_CS_SUPPORT_ERRINFO_PDU` in the client's MCS Connect Initial before TLS encrypts it, when `enabled`.
@@ -1609,6 +1829,23 @@ async fn display_control_channel_is_not_created_when_the_display_declines_it() {
     );
 }
 
+/// Serves the client until the echo channel has opened and the connection then goes quiet, for at most 5 seconds.
+///
+/// The server sends the Create request for every dynamic channel together, in its reply to the client's capabilities,
+/// so once the echo channel has opened and the connection goes quiet, every one of them has been processed.
+async fn serve_until_dynamic_channels_settle(
+    stage: &mut ActiveStage,
+    framed: &mut Framed<TokioStream<TlsStream<TcpStream>>>,
+    image: &mut DecodedImage,
+    echo_started: &AtomicBool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut settled = false;
+    while !settled && Instant::now() < deadline {
+        settled = !serve_one_pdu(stage, framed, image).await && echo_started.load(Ordering::Relaxed);
+    }
+}
+
 /// Connects a real client that registers a Display Control channel and an
 /// echo channel, and reports whether each was created by the server.
 ///
@@ -1648,12 +1885,7 @@ async fn run_display_control_probe(offers_display_control: bool) -> (bool, bool)
             let _display_tx = display_tx;
             let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
 
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let mut settled = false;
-            while !settled && Instant::now() < deadline {
-                settled =
-                    !serve_one_pdu(&mut stage, &mut framed, &mut image).await && observed_echo.load(Ordering::Relaxed);
-            }
+            serve_until_dynamic_channels_settle(&mut stage, &mut framed, &mut image, &observed_echo).await;
 
             (stage, framed)
         },
@@ -1664,6 +1896,262 @@ async fn run_display_control_probe(offers_display_control: bool) -> (bool, bool)
         echo_started.load(Ordering::Relaxed),
         display_control_started.load(Ordering::Relaxed),
     )
+}
+
+/// A client that sets RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL gets the graphics pipeline channel, and the display gets the
+/// connection's EGFX server.
+/// This shows the probe sees the channel at all, which the test below relies on to mean anything.
+// oracle: mutant the graphics pipeline held back from a client that advertises it, or its server kept from the display
+#[tokio::test]
+async fn egfx_channel_is_created_for_a_client_that_advertises_it() {
+    let probe = run_egfx_probe(true, EgfxRegistration::GfxFactory, false).await;
+
+    probe.assert_settled();
+    assert!(
+        probe.egfx_started,
+        "a client that advertises the graphics pipeline must get the channel created"
+    );
+    assert!(
+        probe.egfx_servers.contains(&true),
+        "the display must get the EGFX server of a client that advertises the graphics pipeline"
+    );
+}
+
+/// A client implementing the graphics pipeline sets RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL in the earlyCapabilityFlags of
+/// its Client Core Data to indicate support, per MS-RDPEGFX [1.5.1] Client Implementation Requirements, so a client
+/// that leaves it clear isn't offered the channel, even with an EGFX factory configured and an EGFX listener on the
+/// client.
+///
+/// [1.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/f75a7d5c-141d-4bbc-8b27-3299378f8ac6
+// oracle: mutant a server that offers the graphics pipeline to a client that didn't advertise it
+#[tokio::test]
+async fn egfx_channel_is_not_created_for_a_client_that_does_not_advertise_it() {
+    let probe = run_egfx_probe(false, EgfxRegistration::GfxFactory, false).await;
+
+    probe.assert_settled();
+    assert!(
+        !probe.egfx_started,
+        "a client that didn't advertise the graphics pipeline must not get the channel created"
+    );
+    // oracle: mutant handing the display an EGFX server whose channel is never offered
+    assert!(
+        !probe.egfx_servers.contains(&true),
+        "the display must not get an EGFX server for a client that didn't advertise the graphics pipeline"
+    );
+}
+
+/// A client that sets RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL gets a GraphicsPipelineServer added as a plain dynamic
+/// channel, through a dynamic channel factory and with no EGFX factory.
+/// This shows the probe sees a channel registered this way at all, which the test below relies on to mean anything.
+// oracle: mutant the graphics pipeline held back from a client that advertises it when no EGFX factory registered it
+#[tokio::test]
+async fn egfx_registered_as_a_dynamic_channel_is_created_for_a_client_that_advertises_it() {
+    let probe = run_egfx_probe(true, EgfxRegistration::DynamicChannel, false).await;
+
+    probe.assert_settled();
+    assert!(
+        probe.egfx_started,
+        "a client that advertises the graphics pipeline must get the dynamically registered channel"
+    );
+}
+
+/// The flag decides the channel whether an EGFX factory registered it or a dynamic channel factory added a
+/// GraphicsPipelineServer directly, so the latter isn't offered to a client that leaves
+/// RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL clear either.
+/// MS-RDPEGFX [1.5.1] Client Implementation Requirements makes the flag the client's signal of support.
+///
+/// [1.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/f75a7d5c-141d-4bbc-8b27-3299378f8ac6
+// oracle: mutant a server that offers the graphics pipeline to a client that didn't advertise it
+// oracle: mutant a graphics pipeline check that only finds the channel an EGFX factory registers
+#[tokio::test]
+async fn egfx_registered_as_a_dynamic_channel_is_not_created_for_a_client_that_does_not_advertise_it() {
+    let probe = run_egfx_probe(false, EgfxRegistration::DynamicChannel, false).await;
+
+    probe.assert_settled();
+    assert!(
+        !probe.egfx_started,
+        "a client that didn't advertise the graphics pipeline must not get the dynamically registered channel"
+    );
+}
+
+/// A client that sets RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL keeps its graphics pipeline when the server reactivates it.
+/// A Deactivation-Reactivation Sequence (MS-RDPBCGR 1.3.1.3) doesn't repeat the Basic Settings Exchange that carried
+/// the flag, so the display gets the connection's EGFX server again after one.
+// oracle: mutant a server that drops the graphics pipeline when it reactivates a client that advertised it
+#[tokio::test]
+async fn egfx_server_is_kept_across_a_reactivation() {
+    let probe = run_egfx_probe(true, EgfxRegistration::GfxFactory, true).await;
+
+    let egfx_servers = &probe.egfx_servers;
+    assert!(
+        2 <= egfx_servers.len() && egfx_servers.first() == Some(&true) && egfx_servers.last() == Some(&true),
+        "the display must get the EGFX server at activation and again after the reactivation, got {egfx_servers:?}"
+    );
+}
+
+/// How the server under test registers the graphics pipeline.
+enum EgfxRegistration {
+    /// Through an EGFX factory, which also hands the display the connection's EGFX server.
+    GfxFactory,
+    /// As a plain dynamic channel, through a dynamic channel factory.
+    DynamicChannel,
+}
+
+/// Adds a GraphicsPipelineServer to each connection's dynamic channels.
+struct DynamicEgfxChannel;
+
+impl server::DynamicChannelFactory for DynamicEgfxChannel {
+    fn attach(&self, channels: ironrdp_dvc::DrdynvcServer) -> ironrdp_dvc::DrdynvcServer {
+        channels.with_dynamic_channel(ironrdp_egfx::server::GraphicsPipelineServer::new(Box::new(
+            TestGfxHandler {
+                caps_tx: mpsc::unbounded_channel().0,
+            },
+        )))
+    }
+}
+
+/// What one connection showed of the graphics pipeline.
+struct EgfxProbe {
+    echo_started: bool,
+    egfx_started: bool,
+    /// Whether the display was handed an EGFX server, each time the server asked it for updates.
+    egfx_servers: Vec<bool>,
+}
+
+impl EgfxProbe {
+    /// Asserts the server created a dynamic channel at all, so the probe's other answers mean something.
+    fn assert_settled(&self) {
+        // oracle: mutant a server that creates no dynamic channel, which would let the negative tests pass on nothing
+        assert!(
+            self.echo_started,
+            "the echo channel must open for the probe to mean anything"
+        );
+    }
+}
+
+/// Connects a real client that registers an EGFX channel and an echo channel, with `support_dyn_vc_gfx_protocol` as
+/// given, to a server that registers the graphics pipeline as `registration` says, and reports what the server created.
+///
+/// The server asks the display for updates before any dynamic channel exists, so both answers are final once the
+/// dynamic channels have settled.
+/// With `reactivate`, the probe then resizes the display, which makes the server deactivate and reactivate the session,
+/// and serves the client for at most 5 seconds until the server asks the display for updates again.
+async fn run_egfx_probe(
+    support_dyn_vc_gfx_protocol: bool,
+    registration: EgfxRegistration,
+    reactivate: bool,
+) -> EgfxProbe {
+    let echo_started = Arc::new(AtomicBool::new(false));
+    let egfx_started = Arc::new(AtomicBool::new(false));
+    let egfx_servers = Arc::new(StdMutex::new(Vec::new()));
+
+    let connector_echo = Arc::clone(&echo_started);
+    let connector_egfx = Arc::clone(&egfx_started);
+    let observed_echo = Arc::clone(&echo_started);
+    let display_egfx_servers = Arc::clone(&egfx_servers);
+    let observed_egfx_servers = Arc::clone(&egfx_servers);
+
+    client_server_with_display(
+        move |rx| EgfxServerRecorder {
+            display: TestDisplay {
+                rx,
+                offers_display_control: true,
+            },
+            egfx_servers: display_egfx_servers,
+        },
+        None,
+        connector::Config {
+            support_dyn_vc_gfx_protocol,
+            ..default_client_config()
+        },
+        Vec::new(),
+        match registration {
+            EgfxRegistration::GfxFactory => TestServerOptions {
+                gfx_factory: Some(Box::new(TestGfxFactory {
+                    caps_tx: mpsc::unbounded_channel().0,
+                })),
+                ..Default::default()
+            },
+            EgfxRegistration::DynamicChannel => TestServerOptions {
+                dynamic_channel_factory: Some(Box::new(DynamicEgfxChannel)),
+                ..Default::default()
+            },
+        },
+        move |connector| {
+            connector.with_static_channel(
+                DrdynvcClient::new()
+                    .with_dynamic_channel(StartRecorder::new(ironrdp_egfx::CHANNEL_NAME, connector_egfx))
+                    .with_dynamic_channel(StartRecorder::new(ironrdp::echo::CHANNEL_NAME, connector_echo)),
+            )
+        },
+        move |mut stage, activation_factory, mut framed, display_tx, _echo_handle| async move {
+            let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+
+            serve_until_dynamic_channels_settle(&mut stage, &mut framed, &mut image, &observed_echo).await;
+
+            if reactivate {
+                display_tx
+                    .send(DisplayUpdate::Resize(DesktopSize {
+                        width: 2048,
+                        height: 2048,
+                    }))
+                    .unwrap();
+                'deactivated: loop {
+                    let (action, frame) = tokio::time::timeout(Duration::from_secs(10), framed.read_pdu())
+                        .await
+                        .expect("the server deactivated the session")
+                        .expect("read PDU");
+                    for output in stage.process(&mut image, action, &frame, None).expect("stage process") {
+                        match output {
+                            ActiveStageOutput::ResponseFrame(frame) => {
+                                framed.write_all(&frame).await.expect("write response frame");
+                            }
+                            ActiveStageOutput::DeactivateAll => break 'deactivated,
+                            _ => {}
+                        }
+                    }
+                }
+                run_reactivation(&mut stage, &activation_factory, &mut framed).await;
+
+                let mut image = DecodedImage::new(PixelFormat::RgbA32, 2048, 2048);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while observed_egfx_servers.lock().unwrap().len() < 2 && Instant::now() < deadline {
+                    serve_one_pdu(&mut stage, &mut framed, &mut image).await;
+                }
+            }
+
+            (stage, framed)
+        },
+    )
+    .await;
+
+    EgfxProbe {
+        echo_started: echo_started.load(Ordering::Relaxed),
+        egfx_started: egfx_started.load(Ordering::Relaxed),
+        egfx_servers: egfx_servers.lock().unwrap().clone(),
+    }
+}
+
+/// Test display that records, each time the server asks it for updates, whether it was handed an EGFX server.
+struct EgfxServerRecorder {
+    display: TestDisplay,
+    egfx_servers: Arc<StdMutex<Vec<bool>>>,
+}
+
+#[async_trait::async_trait]
+impl RdpServerDisplay for EgfxServerRecorder {
+    async fn size(&mut self) -> DesktopSize {
+        self.display.size().await
+    }
+
+    async fn updates(&mut self, ctx: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
+        self.egfx_servers.lock().unwrap().push(ctx.gfx_handle.is_some());
+        self.display.updates(ctx).await
+    }
+
+    async fn offers_display_control(&mut self) -> bool {
+        self.display.offers_display_control().await
+    }
 }
 
 /// A client that sets neither INFO_NOAUDIOPLAYBACK nor INFO_REMOTECONSOLEAUDIO gets its audio redirected, per
@@ -1677,7 +2165,10 @@ async fn run_display_control_probe(offers_display_control: bool) -> (bool, bool)
 // oracle: spec MS-RDPBCGR §2.2.1.11.1.1
 #[tokio::test]
 async fn rdpsnd_starts_for_a_client_that_wants_audio() {
-    assert!(run_rdpsnd_probe(true).await, "the server never started rdpsnd");
+    assert!(
+        run_rdpsnd_probe(connector::AudioPlaybackMode::Client).await,
+        "the server never started rdpsnd"
+    );
 }
 
 /// A client that sets INFO_NOAUDIOPLAYBACK still joins the rdpsnd channel here, and the server leaves it unstarted,
@@ -1688,23 +2179,23 @@ async fn rdpsnd_starts_for_a_client_that_wants_audio() {
 #[tokio::test]
 async fn rdpsnd_is_not_started_for_a_client_that_asked_for_no_audio() {
     assert!(
-        !run_rdpsnd_probe(false).await,
+        !run_rdpsnd_probe(connector::AudioPlaybackMode::Disabled).await,
         "the server started rdpsnd for a client that asked for no audio"
     );
 }
 
-/// Connects a client that joins the rdpsnd channel, with `enable_audio_playback` as given, and returns whether the
+/// Connects a client that joins the rdpsnd channel, with `audio_playback_mode` as given, and returns whether the
 /// server started the channel, which is when it asks its sound handler for the formats to offer.
 ///
 /// The client's echo channel opening is the sign that the connection has settled: the server starts its static
 /// channels, rdpsnd among them, before any dynamic channel exists.
-async fn run_rdpsnd_probe(enable_audio_playback: bool) -> bool {
+async fn run_rdpsnd_probe(audio_playback_mode: connector::AudioPlaybackMode) -> bool {
     let rdpsnd_started = Arc::new(AtomicBool::new(false));
     let echo_started = Arc::new(AtomicBool::new(false));
     let connector_echo = Arc::clone(&echo_started);
 
     let mut client_config = default_client_config();
-    client_config.enable_audio_playback = enable_audio_playback;
+    client_config.audio_playback_mode = Some(audio_playback_mode);
 
     client_server_with_connector(
         client_config,
@@ -2746,6 +3237,8 @@ struct TestServerOptions {
     max_static_channel_message_size: Option<usize>,
     max_dynamic_channel_message_size: Option<usize>,
     connection_handler: Option<Box<dyn server::ConnectionHandler>>,
+    gfx_factory: Option<Box<dyn GfxServerFactory>>,
+    dynamic_channel_factory: Option<Box<dyn server::DynamicChannelFactory>>,
 }
 
 async fn client_server_with_display<D, DF, F, Fut, C>(
@@ -2799,6 +3292,10 @@ async fn client_server_with_display<D, DF, F, Fut, C>(
         server_builder = server_builder.with_max_dynamic_channel_message_size(max_message_size);
     }
     server_builder = server_builder.with_connection_handler(server_options.connection_handler);
+    server_builder = server_builder.with_gfx_factory(server_options.gfx_factory);
+    if let Some(factory) = server_options.dynamic_channel_factory {
+        server_builder = server_builder.with_dynamic_channel_factory(factory);
+    }
     let mut server = server_builder.build();
     server.set_credentials(Some(server::Credentials {
         username: USERNAME.into(),
@@ -2889,6 +3386,83 @@ async fn client_server_with_display<D, DF, F, Fut, C>(
         .await;
 }
 
+/// A TLS server with display control and a UDP sideband, for the multitransport tests.
+///
+/// Returns the server, the UDP address it binds its sideband socket to, and the sender for its display updates.
+/// The server binds that socket to the configured port, so the client has to know the port before the server reports
+/// it.
+fn multitransport_server(gfx: Option<TestGfxFactory>) -> (RdpServer, SocketAddr, UnboundedSender<DisplayUpdate>) {
+    let udp_port = std::net::UdpSocket::bind("127.0.0.1:0")
+        .and_then(|socket| socket.local_addr())
+        .expect("pick a free UDP port")
+        .port();
+    let udp_addr: SocketAddr = ([127, 0, 0, 1], udp_port).into();
+
+    let cert_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/certs/server-cert.pem");
+    let key_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/certs/server-key.pem");
+    let identity = TlsIdentityCtx::init_from_paths(&cert_path, &key_path).expect("failed to init TLS identity");
+    let acceptor = identity.make_acceptor().expect("failed to build TLS acceptor");
+
+    let (display_tx, display_rx) = mpsc::unbounded_channel();
+    let mut server = RdpServer::builder()
+        .with_addr(([127, 0, 0, 1], 0))
+        .with_tls(acceptor)
+        .with_input_handler(TestInputHandler)
+        .with_display_handler(TestDisplay {
+            rx: Arc::new(Mutex::new(display_rx)),
+            offers_display_control: true,
+        })
+        .with_gfx_factory(gfx.map(|gfx| -> Box<dyn GfxServerFactory> { Box::new(gfx) }))
+        .with_udp_transport(udp_addr)
+        .build();
+    server.set_credentials(Some(server::Credentials {
+        username: USERNAME.into(),
+        password: PASSWORD.into(),
+        domain: None,
+    }));
+    (server, udp_addr, display_tx)
+}
+
+/// Connects a client to `server_addr` and takes it through TLS, up to `connect_finalize`.
+///
+/// Returns what the finalize step needs: the upgrade marker, the connector, the framed TLS stream and the server's
+/// public key.
+async fn connect_to_finalize(
+    server_addr: SocketAddr,
+    config: connector::Config,
+    egfx: Option<TestEgfxClient>,
+) -> (
+    ironrdp_async::Upgraded,
+    connector::ClientConnector,
+    Framed<TokioStream<TlsStream<TcpStream>>>,
+    Vec<u8>,
+) {
+    let tcp_stream = TcpStream::connect(server_addr).await.expect("TCP connect");
+    let client_addr = tcp_stream.local_addr().expect("local_addr");
+    let mut connector = connector::ClientConnector::new(config, client_addr);
+    if let Some(egfx) = egfx {
+        connector = connector.with_static_channel(DrdynvcClient::new().with_dynamic_channel(egfx));
+    }
+
+    let mut framed = ironrdp_tokio::TokioFramed::new(tcp_stream);
+    let should_upgrade = ironrdp_async::connect_begin(&mut framed, &mut connector)
+        .await
+        .expect("begin connection");
+    let (upgraded_stream, tls_cert) = ironrdp_tls::upgrade_with_certificate_validation(
+        framed.into_inner_no_leftover(),
+        "localhost",
+        ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate,
+    )
+    .await
+    .expect("TLS upgrade");
+    let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
+    let framed = ironrdp_tokio::TokioFramed::new(upgraded_stream);
+    let server_public_key = ironrdp_tls::extract_tls_server_public_key(&tls_cert)
+        .expect("extract server public key")
+        .to_owned();
+    (upgraded, connector, framed, server_public_key)
+}
+
 /// EGFX moves onto the UDP tunnel with Soft-Sync (MS-RDPEDYC 3.1.5.3), end to end.
 ///
 /// The server sends the Soft-Sync Request when EGFX first has data to send, and
@@ -2910,37 +3484,8 @@ async fn egfx_moves_onto_the_udp_tunnel_with_soft_sync() {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init();
 
-    // The server binds its sideband socket to the configured port, so the
-    // client has to know that port before the server reports it.
-    let udp_port = std::net::UdpSocket::bind("127.0.0.1:0")
-        .and_then(|socket| socket.local_addr())
-        .expect("pick a free UDP port")
-        .port();
-    let udp_addr: SocketAddr = ([127, 0, 0, 1], udp_port).into();
-
-    let cert_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/certs/server-cert.pem");
-    let key_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/certs/server-key.pem");
-    let identity = TlsIdentityCtx::init_from_paths(&cert_path, &key_path).expect("failed to init TLS identity");
-    let acceptor = identity.make_acceptor().expect("failed to build TLS acceptor");
-
     let (caps_tx, mut caps_rx) = mpsc::unbounded_channel();
-    let (_display_tx, display_rx) = mpsc::unbounded_channel();
-    let mut server = RdpServer::builder()
-        .with_addr(([127, 0, 0, 1], 0))
-        .with_tls(acceptor)
-        .with_input_handler(TestInputHandler)
-        .with_display_handler(TestDisplay {
-            rx: Arc::new(Mutex::new(display_rx)),
-            offers_display_control: true,
-        })
-        .with_gfx_factory(Some(Box::new(TestGfxFactory { caps_tx })))
-        .with_udp_transport(udp_addr)
-        .build();
-    server.set_credentials(Some(server::Credentials {
-        username: USERNAME.into(),
-        password: PASSWORD.into(),
-        domain: None,
-    }));
+    let (mut server, udp_addr, _display_tx) = multitransport_server(Some(TestGfxFactory { caps_tx }));
     let ev = server.event_sender().clone();
 
     let local = tokio::task::LocalSet::new();
@@ -2951,12 +3496,7 @@ async fn egfx_moves_onto_the_udp_tunnel_with_soft_sync() {
             });
 
             let client = tokio::task::spawn_local(async move {
-                let (tx, rx) = oneshot::channel();
-                ev.send(ServerEvent::GetLocalAddr(tx)).unwrap();
-                let server_addr = rx.await.unwrap().unwrap();
-                let tcp_stream = TcpStream::connect(server_addr).await.expect("TCP connect");
-                let client_addr = tcp_stream.local_addr().expect("local_addr");
-
+                let server_addr = local_addr_of(&ev).await;
                 let egfx = TestEgfxClient::default();
                 let egfx_channel = Arc::clone(&egfx.channel_id);
                 let egfx_received = Arc::clone(&egfx.received);
@@ -2968,24 +3508,8 @@ async fn egfx_moves_onto_the_udp_tunnel_with_soft_sync() {
                     ),
                     ..default_client_config()
                 };
-                let mut connector = connector::ClientConnector::new(client_config, client_addr)
-                    .with_static_channel(DrdynvcClient::new().with_dynamic_channel(egfx));
-
-                let mut framed = ironrdp_tokio::TokioFramed::new(tcp_stream);
-                let should_upgrade = ironrdp_async::connect_begin(&mut framed, &mut connector)
-                    .await
-                    .expect("begin connection");
-                let (upgraded_stream, tls_cert) = ironrdp_tls::upgrade_with_certificate_validation(
-                    framed.into_inner_no_leftover(),
-                    "localhost",
-                    ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate,
-                )
-                .await
-                .expect("TLS upgrade");
-                let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
-                let mut framed = ironrdp_tokio::TokioFramed::new(upgraded_stream);
-                let server_public_key =
-                    ironrdp_tls::extract_tls_server_public_key(&tls_cert).expect("extract server public key");
+                let (upgraded, connector, mut framed, server_public_key) =
+                    connect_to_finalize(server_addr, client_config, Some(egfx)).await;
 
                 let mut tunnel = None;
                 let connection_result = ironrdp_async::connect_finalize_with_multitransport(
@@ -2994,7 +3518,7 @@ async fn egfx_moves_onto_the_udp_tunnel_with_soft_sync() {
                     &mut framed,
                     &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
                     "localhost".into(),
-                    server_public_key.to_owned(),
+                    server_public_key,
                     None,
                     async |request, soft_sync| {
                         assert!(soft_sync, "both peers advertised SOFT_SYNC_TCP_TO_UDP");
@@ -3172,6 +3696,319 @@ async fn egfx_moves_onto_the_udp_tunnel_with_soft_sync() {
 
             tokio::try_join!(server, client).expect("join");
         })
+        .await;
+}
+
+/// A Deactivate All ends the client loop, not the UDP accept the connection started.
+///
+/// The server sends a single Initiate Multitransport Request for each type of sideband channel ([MS-RDPBCGR] 3.3.5.15.1
+/// "Sending the Initiate Multitransport Request PDU"), so a reactivation brings no second request, and the accept
+/// started for the first one has to finish across it.
+/// The client here answers the request at once and starts its UDP handshake only after the server has resized the
+/// session, so the accept is still running when the first client loop ends.
+/// The server then has to move EGFX onto the tunnel that the accept brings up.
+/// A reactivation re-runs only the Capability Exchange and Connection Finalization phases (MS-RDPBCGR 1.3.1.3), and the
+/// multitransport connection ends only when the main connection is disconnected (MS-RDPEMT 1.3.3), so the tunnel serves
+/// the reactivated session as it would have served the first.
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/d4042074-6c78-4b73-ae96-f042b79d220c
+// oracle: spec MS-RDPBCGR §3.3.5.15.1 (a single Initiate Multitransport Request PDU for each type of sideband channel)
+// oracle: spec MS-RDPBCGR §1.3.1.3 (a reactivation re-runs only the Capability Exchange and Connection Finalization phases)
+// oracle: spec MS-RDPEMT §1.3.3 (the multitransport connection lasts until the main connection is disconnected)
+#[tokio::test]
+async fn a_reactivation_during_the_udp_handshake_keeps_the_udp_accept() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .try_init();
+
+    let (caps_tx, mut caps_rx) = mpsc::unbounded_channel();
+    let (mut server, udp_addr, display_tx) = multitransport_server(Some(TestGfxFactory { caps_tx }));
+    let ev = server.event_sender().clone();
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(Box::pin(async move {
+            let server_task = tokio::task::spawn_local(async move {
+                let _ = server.run().await;
+            });
+
+            let server_addr = local_addr_of(&ev).await;
+            let egfx = TestEgfxClient::default();
+            let egfx_channel = Arc::clone(&egfx.channel_id);
+            let client_config = connector::Config {
+                support_dyn_vc_gfx_protocol: true,
+                multitransport_flags: Some(
+                    gcc::MultiTransportFlags::TRANSPORT_TYPE_UDP_FECR | gcc::MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP,
+                ),
+                ..default_client_config()
+            };
+            let (upgraded, connector, mut framed, server_public_key) =
+                connect_to_finalize(server_addr, client_config, Some(egfx)).await;
+
+            // The request is kept for later: The handshake starts only after the reactivation.
+            let mut request = None;
+            let connection_result = ironrdp_async::connect_finalize_with_multitransport(
+                upgraded,
+                connector,
+                &mut framed,
+                &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
+                "localhost".into(),
+                server_public_key,
+                None,
+                async |pdu, soft_sync| {
+                    assert!(soft_sync, "both peers advertised SOFT_SYNC_TCP_TO_UDP");
+                    request = Some(pdu);
+                    Ok(connector::MultitransportResult::Success)
+                },
+            )
+            .await
+            .and_then(connector::ConnectionOutcome::into_connected)
+            .expect("finalize connection");
+            let request = request.expect("the server sent an Initiate Multitransport Request");
+            let activation_factory = connection_result.activation_factory;
+            let mut stage = ActiveStageBuilder {
+                static_channels: connection_result.static_channels,
+                user_channel_id: connection_result.user_channel_id,
+                io_channel_id: connection_result.io_channel_id,
+                message_channel_id: connection_result.message_channel_id,
+                share_id: connection_result.share_id,
+                compression_type: connection_result.compression_type,
+                enable_server_pointer: connection_result.enable_server_pointer,
+                pointer_software_rendering: connection_result.pointer_software_rendering,
+            }
+            .build();
+            let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    tokio::select! {
+                        caps = caps_rx.recv() => {
+                            caps.expect("capabilities reached the EGFX handler");
+                            break;
+                        }
+                        pdu = framed.read_pdu() => {
+                            let (action, frame) = pdu.expect("read PDU");
+                            for output in stage.process(&mut image, action, &frame, None).expect("stage process") {
+                                if let ActiveStageOutput::ResponseFrame(frame) = output {
+                                    framed.write_all(&frame).await.expect("write response frame");
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("the server opened the EGFX channel");
+            let egfx_channel_id = egfx_channel
+                .lock()
+                .unwrap()
+                .expect("the client opened the EGFX channel");
+
+            display_tx
+                .send(DisplayUpdate::Resize(DesktopSize {
+                    width: 2048,
+                    height: 2048,
+                }))
+                .unwrap();
+            'deactivated: loop {
+                let (action, frame) = tokio::time::timeout(Duration::from_secs(10), framed.read_pdu())
+                    .await
+                    .expect("the server deactivated the session")
+                    .expect("read PDU");
+                for output in stage.process(&mut image, action, &frame, None).expect("stage process") {
+                    match output {
+                        ActiveStageOutput::ResponseFrame(frame) => {
+                            framed.write_all(&frame).await.expect("write response frame");
+                        }
+                        ActiveStageOutput::DeactivateAll => break 'deactivated,
+                        _ => {}
+                    }
+                }
+            }
+            run_reactivation(&mut stage, &activation_factory, &mut framed).await;
+
+            let mut bootstrap = ironrdp_rdpeudp_tokio::MultitransportBootstrap::new(request);
+            bootstrap
+                .connect(
+                    udp_addr,
+                    "localhost".into(),
+                    ironrdp_rdpeudp::ConnectionConfig::default(),
+                    ironrdp_rdpeudp_tokio::UdpTlsConfig::new("localhost".into()),
+                )
+                .await
+                .expect("UDP tunnel handshake");
+            let tunnel = bootstrap.take_transport().expect("the UDP tunnel is up");
+            stage.enable_reliable_udp_dvc_tunnel().expect("DRDYNVC is present");
+
+            // The server takes the transport from the accept in its own time, so a batch is sent until one moves the
+            // channel.
+            // A batch sent before goes over TCP and doesn't stop a later one from asking to move.
+            let mut resend = tokio::time::interval(Duration::from_millis(100));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    tokio::select! {
+                        _ = resend.tick() => {
+                            let messages = ironrdp_dvc::encode_dvc_messages(
+                                egfx_channel_id,
+                                vec![Box::new(RawDvcPayload(b"egfx batch".to_vec()))],
+                                ironrdp::svc::ChannelFlags::empty(),
+                            )
+                            .expect("encode EGFX batch");
+                            ev.send(ServerEvent::Egfx(ironrdp_server::EgfxServerMessage::SendMessages {
+                                messages,
+                            }))
+                            .unwrap();
+                        }
+                        pdu = framed.read_pdu() => {
+                            let (action, frame) = pdu.expect("read PDU");
+                            for output in stage.process(&mut image, action, &frame, None).expect("stage process") {
+                                if let ActiveStageOutput::ResponseFrame(frame) = output {
+                                    framed.write_all(&frame).await.expect("write response frame");
+                                }
+                            }
+                            if stage.dvc_tunnel_for_channel(egfx_channel_id)
+                                == Some(ironrdp_dvc::pdu::SoftSyncTunnelType::RELIABLE_UDP)
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("the server moved EGFX onto the UDP tunnel after the reactivation");
+
+            drop(tunnel);
+            drop(framed);
+            server_task.abort();
+        }))
+        .await;
+}
+
+/// A client that tried to bring UDP up and then failed reports it with an Initiate Multitransport Response, and
+/// without Soft-Sync it sends none while it is still trying (MS-RDPBCGR 3.2.5.15.1).
+/// The failure can therefore arrive after a reactivation, and it has to stop the accept that the reactivation kept.
+/// The accept binds its own socket on the server's UDP port, so the test sees it running while that port can't be
+/// bound, and sees it stopped once the port can be bound again well before `UDP_ACCEPT_TIMEOUT`.
+// oracle: spec MS-RDPBCGR §3.2.5.15.1 (without Soft-Sync, the response is sent if the client can't create the sideband channel)
+// oracle: spec MS-RDPBCGR §3.2.5.15.2 (a failure response means the client won't create a sideband channel)
+#[tokio::test]
+async fn a_failure_after_a_reactivation_stops_the_udp_accept() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .try_init();
+
+    let (mut server, udp_addr, display_tx) = multitransport_server(None);
+    let ev = server.event_sender().clone();
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(Box::pin(async move {
+            let server_task = tokio::task::spawn_local(async move {
+                let _ = server.run().await;
+            });
+
+            let server_addr = local_addr_of(&ev).await;
+            let client_config = connector::Config {
+                multitransport_flags: Some(gcc::MultiTransportFlags::TRANSPORT_TYPE_UDP_FECR),
+                ..default_client_config()
+            };
+            let (upgraded, connector, mut framed, server_public_key) =
+                connect_to_finalize(server_addr, client_config, None).await;
+
+            // A success without Soft-Sync sends no response, as for a client that is still bringing UDP up.
+            let mut request_id = None;
+            let connection_result = ironrdp_async::connect_finalize_with_multitransport(
+                upgraded,
+                connector,
+                &mut framed,
+                &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
+                "localhost".into(),
+                server_public_key,
+                None,
+                async |pdu, soft_sync| {
+                    assert!(!soft_sync, "the client didn't advertise SOFT_SYNC_TCP_TO_UDP");
+                    request_id = Some(pdu.request_id);
+                    Ok(connector::MultitransportResult::Success)
+                },
+            )
+            .await
+            .and_then(connector::ConnectionOutcome::into_connected)
+            .expect("finalize connection");
+            let request_id = request_id.expect("the server sent an Initiate Multitransport Request");
+            let activation_factory = connection_result.activation_factory;
+            let mut stage = ActiveStageBuilder {
+                static_channels: connection_result.static_channels,
+                user_channel_id: connection_result.user_channel_id,
+                io_channel_id: connection_result.io_channel_id,
+                message_channel_id: connection_result.message_channel_id,
+                share_id: connection_result.share_id,
+                compression_type: connection_result.compression_type,
+                enable_server_pointer: connection_result.enable_server_pointer,
+                pointer_software_rendering: connection_result.pointer_software_rendering,
+            }
+            .build();
+            let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+
+            display_tx
+                .send(DisplayUpdate::Resize(DesktopSize {
+                    width: 2048,
+                    height: 2048,
+                }))
+                .unwrap();
+            'deactivated: loop {
+                let (action, frame) = tokio::time::timeout(Duration::from_secs(10), framed.read_pdu())
+                    .await
+                    .expect("the server deactivated the session")
+                    .expect("read PDU");
+                for output in stage.process(&mut image, action, &frame, None).expect("stage process") {
+                    match output {
+                        ActiveStageOutput::ResponseFrame(frame) => {
+                            framed.write_all(&frame).await.expect("write response frame");
+                        }
+                        ActiveStageOutput::DeactivateAll => break 'deactivated,
+                        _ => {}
+                    }
+                }
+            }
+            run_reactivation(&mut stage, &activation_factory, &mut framed).await;
+
+            let held = std::net::UdpSocket::bind(udp_addr).expect_err("the accept still holds the UDP port");
+            assert_eq!(held.kind(), std::io::ErrorKind::AddrInUse);
+
+            let response = stage
+                .encode_multitransport_response(&pdu::rdp::multitransport::MultitransportResponsePdu::abort(request_id))
+                .expect("encode the failure response");
+            framed.write_all(&response).await.expect("write the failure response");
+
+            // The server reads the response in its client loop, so the client keeps answering until the port is free.
+            // oracle: mutant a reactivation that leaves the abort handle unset, so a later failure leaves the accept holding the port
+            let mut retry = tokio::time::interval(Duration::from_millis(50));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    tokio::select! {
+                        _ = retry.tick() => {
+                            if std::net::UdpSocket::bind(udp_addr).is_ok() {
+                                break;
+                            }
+                        }
+                        pdu = framed.read_pdu() => {
+                            let (action, frame) = pdu.expect("read PDU");
+                            for output in stage.process(&mut image, action, &frame, None).expect("stage process") {
+                                if let ActiveStageOutput::ResponseFrame(frame) = output {
+                                    framed.write_all(&frame).await.expect("write response frame");
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("the failure response stopped the UDP accept");
+
+            drop(framed);
+            server_task.abort();
+        }))
         .await;
 }
 
@@ -3543,14 +4380,14 @@ type FrameRewrite = fn(&[u8]) -> Option<Vec<u8>>;
 /// for a client that set INFO_LOGONNOTIFY, in the long form when it also set LONG_CREDENTIALS_SUPPORTED, and a
 /// plain notification otherwise.
 // oracle: spec MS-RDPBCGR §3.3.5.10.1
-// The IronRDP client sets INFO_LOGONNOTIFY and not LONG_CREDENTIALS_SUPPORTED, so the other cases rewrite what it sends.
+// The IronRDP client sets INFO_LOGONNOTIFY and LONG_CREDENTIALS_SUPPORTED, so the other cases rewrite what it sends.
 #[rstest::rstest]
-#[case::logon_notify(None, InfoType::Logon, Some((LOGON_USER, LOGON_DOMAIN)))]
-#[case::logon_notify_with_long_credentials(
-    Some::<FrameRewrite>(confirm_active_with_long_credentials),
-    InfoType::LogonLong,
+#[case::logon_notify(
+    Some::<FrameRewrite>(confirm_active_without_long_credentials),
+    InfoType::Logon,
     Some((LOGON_USER, LOGON_DOMAIN))
 )]
+#[case::logon_notify_with_long_credentials(None, InfoType::LogonLong, Some((LOGON_USER, LOGON_DOMAIN)))]
 #[case::no_logon_notify(Some::<FrameRewrite>(client_info_without_logon_notify), InfoType::PlainNotify, None)]
 #[tokio::test]
 async fn the_logon_notification_follows_the_client_flags(
@@ -3593,7 +4430,13 @@ async fn logon_information_is_sent_only_when_the_names_fit(
     #[case] domain: String,
     #[case] info_type: InfoType,
 ) {
-    let session = logon_session(None, &user, &domain).await;
+    // The fixed fields are those of the short form, which a client without LONG_CREDENTIALS_SUPPORTED gets.
+    let session = logon_session(
+        Some::<FrameRewrite>(confirm_active_without_long_credentials),
+        &user,
+        &domain,
+    )
+    .await;
 
     let info_types = session
         .logon_notifications()
@@ -3663,7 +4506,8 @@ async fn the_logon_information_names_the_auto_reconnect_session() {
         .infos
         .iter()
         .filter_map(|(_, info)| match &info.info_data {
-            InfoData::LogonInfoV1(LogonInfoVersion1 { logon_info }) => Some(logon_info.session_id),
+            InfoData::LogonInfoV1(LogonInfoVersion1 { logon_info })
+            | InfoData::LogonInfoV2(LogonInfoVersion2 { logon_info }) => Some(logon_info.session_id),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -4004,9 +4848,9 @@ fn client_info_without_logon_notify(frame: &[u8]) -> Option<Vec<u8>> {
     .ok()
 }
 
-/// Re-encodes `frame` with LONG_CREDENTIALS_SUPPORTED set in its General Capability Set, if it is a Confirm Active
-/// PDU.
-fn confirm_active_with_long_credentials(frame: &[u8]) -> Option<Vec<u8>> {
+/// Re-encodes `frame` with LONG_CREDENTIALS_SUPPORTED cleared in its General Capability Set, if it is a Confirm
+/// Active PDU.
+fn confirm_active_without_long_credentials(frame: &[u8]) -> Option<Vec<u8>> {
     let request = decode::<X224<pdu::mcs::SendDataRequest<'_>>>(frame).ok()?.0;
     let mut header = decode::<ShareControlHeader>(&request.user_data).ok()?;
     let ShareControlPdu::ClientConfirmActive(confirm) = &mut header.share_control_pdu else {
@@ -4022,7 +4866,7 @@ fn confirm_active_with_long_credentials(frame: &[u8]) -> Option<Vec<u8>> {
         })?;
     general
         .extra_flags
-        .insert(GeneralExtraFlags::LONG_CREDENTIALS_SUPPORTED);
+        .remove(GeneralExtraFlags::LONG_CREDENTIALS_SUPPORTED);
     let user_data = encode_vec(&header).ok()?;
     encode_vec(&X224(pdu::mcs::SendDataRequest {
         user_data: user_data.into(),
@@ -4209,10 +5053,7 @@ fn auto_reconnect_server(on_request: bool) -> (RdpServer, UnboundedSender<Displa
             rx: Arc::new(Mutex::new(display_rx)),
             offers_display_control: true,
         })
-        .with_auto_reconnect_cookie(Some(ServerAutoReconnect {
-            logon_id: 1,
-            random_bits: [0x5a; 16],
-        }))
+        .with_auto_reconnect_cookie(Some(issued_auto_reconnect_cookie()))
         .with_auto_reconnect_on_request(on_request)
         .build();
     server.set_credentials(Some(server::Credentials {
@@ -4266,17 +5107,21 @@ where
                 server.run().await.unwrap();
             });
 
-            let client = tokio::task::spawn_local(async move {
-                let (tx, rx) = oneshot::channel();
-                ev.send(ServerEvent::GetLocalAddr(tx)).unwrap();
-                let server_addr = rx.await.unwrap().unwrap();
-                let result = client(server_addr, cookie_handle, server_handle, display_tx).await;
-                ev.send(ServerEvent::Quit("bye".into())).unwrap();
-                result
+            let client = tokio::task::spawn_local({
+                let ev = ev.clone();
+                async move {
+                    let (tx, rx) = oneshot::channel();
+                    ev.send(ServerEvent::GetLocalAddr(tx)).unwrap();
+                    let server_addr = rx.await.unwrap().unwrap();
+                    client(server_addr, cookie_handle, server_handle, display_tx).await
+                }
             });
 
-            let (server, client) = tokio::join!(server, client);
-            server.expect("server task");
+            // Stop the server once the client is done, also when it panicked, so a failing assertion fails the test
+            // instead of leaving it waiting on the server.
+            let client = client.await;
+            let _ = ev.send(ServerEvent::Quit("bye".into()));
+            server.await.expect("server task");
             client.expect("client task")
         })
         .await
@@ -4293,8 +5138,17 @@ struct CookieProbe {
 impl CookieProbe {
     /// Connects to `server_addr`, presenting `cookie` as an auto-reconnect cookie if given.
     async fn connect(server_addr: SocketAddr, cookie: Option<ServerAutoReconnect>) -> Self {
-        let (stage, activation_factory, framed) =
-            connect_active_client(server_addr, default_client_config(), cookie).await;
+        Self::connect_with(server_addr, default_client_config(), cookie).await
+    }
+
+    /// Connects to `server_addr` as [`Self::connect`] does, with `client_config` instead of the default client
+    /// configuration.
+    async fn connect_with(
+        server_addr: SocketAddr,
+        client_config: connector::Config,
+        cookie: Option<ServerAutoReconnect>,
+    ) -> Self {
+        let (stage, activation_factory, framed) = connect_active_client(server_addr, client_config, cookie).await;
 
         Self {
             stage,
@@ -4378,8 +5232,10 @@ impl CookieProbe {
         }
     }
 
-    /// Whether the server accepts the cookie this client presented. An accepted cookie is
-    /// answered with a fresh one at activation; a rejected cookie ends the connection.
+    /// Whether the server accepts the cookie this client presented.
+    /// An accepted cookie is answered with a fresh one at activation.
+    /// A cookie that doesn't verify is a normal logon, which on request gets no cookie until the embedder vouches for
+    /// it.
     async fn cookie_accepted(&mut self, window: Duration) -> bool {
         self.watch_for_cookie(window).await.unwrap_or(false)
     }
@@ -4430,7 +5286,7 @@ async fn an_auto_reconnect_cookie_the_embedder_issues_invalidates_the_previous_o
         random_bits: [0x22; 16],
     };
 
-    let (first_still_works, second_works) = with_auto_reconnect_server(true, {
+    let (first_cookie, second_works) = with_auto_reconnect_server(true, {
         let (first, second) = (first.clone(), second.clone());
         async move |server_addr, cookie_handle, _display_tx| {
             // The embedder vouches for one connection, then for another.
@@ -4448,21 +5304,28 @@ async fn an_auto_reconnect_cookie_the_embedder_issues_invalidates_the_previous_o
                 probe.disconnect().await;
             }
 
-            // A verified cookie is sent another one at activation; a rejected one ends the connection.
+            // A verified cookie is sent another one at activation.
+            // One that doesn't verify logs on normally, and on request that connection gets no cookie.
             let mut with_first = CookieProbe::connect(server_addr, Some(first)).await;
-            let first_still_works = with_first.cookie_accepted(Duration::from_secs(1)).await;
+            let first_cookie = with_first.watch_for_cookie(Duration::from_secs(1)).await;
             drop(with_first);
 
             let mut with_second = CookieProbe::connect(server_addr, Some(second)).await;
             let second_works = with_second.cookie_accepted(Duration::from_secs(1)).await;
             with_second.disconnect().await;
 
-            (first_still_works, second_works)
+            (first_cookie, second_works)
         }
     })
     .await;
 
-    assert!(!first_still_works, "the earlier client's cookie is no longer accepted");
+    // oracle: spec MS-RDPBCGR §3.3.5.3.11 (a cookie that fails falls back to a normal logon)
+    // oracle: mutant the fallback reported to the embedder as auto-reconnected
+    assert_eq!(
+        first_cookie,
+        Ok(false),
+        "the earlier client's cookie is no longer accepted, so it logs on normally and gets no cookie"
+    );
     assert!(second_works, "the newest cookie is accepted");
 }
 
@@ -4515,6 +5378,383 @@ impl server::CredentialValidator for RejectingValidator {
     ) -> Result<server::CredentialDecision, server::CredentialValidationError> {
         Ok(server::CredentialDecision::Reject)
     }
+}
+
+/// The cookie the test server is configured with, as one a client was issued before it lost its connection.
+fn issued_auto_reconnect_cookie() -> ServerAutoReconnect {
+    ServerAutoReconnect {
+        logon_id: 1,
+        random_bits: [0x5a; 16],
+    }
+}
+
+/// A cookie the test server never issued, as one issued before a server restarted.
+fn stale_auto_reconnect_cookie() -> ServerAutoReconnect {
+    ServerAutoReconnect {
+        logon_id: 1,
+        random_bits: [0x77; 16],
+    }
+}
+
+/// A client that comes back with a cookie the server can't verify, such as one issued before the server restarted, logs
+/// on with its credentials instead, and is sent a fresh cookie at activation like any other connection.
+///
+/// MS-RDPBCGR [3.3.5.3.11] Processing Client Info PDU: "If logon with the cookie fails, the credentials supplied in the
+/// Client Info PDU SHOULD be used".
+///
+/// [3.3.5.3.11]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/ef9db6a5-36f4-4613-84b3-97501679d210
+// oracle: spec MS-RDPBCGR §3.3.5.3.11
+#[tokio::test]
+async fn an_unverifiable_auto_reconnect_cookie_falls_back_to_a_normal_logon() {
+    let admitted = with_auto_reconnect_server(false, async |server_addr, _cookie_handle, _display_tx| {
+        let mut probe = CookieProbe::connect(server_addr, Some(stale_auto_reconnect_cookie())).await;
+        let admitted = probe.cookie_within(Duration::from_secs(5)).await;
+        probe.disconnect().await;
+        admitted
+    })
+    .await;
+
+    assert!(admitted, "the client logs on and receives a fresh cookie");
+}
+
+/// With a credential validator, a client whose cookie fails logs on when the validator accepts its Client Info
+/// credentials.
+/// MS-RDPBCGR [3.3.5.3.11] Processing Client Info PDU says the server SHOULD use them when the cookie fails.
+///
+/// The credentials aren't empty, so the validator accepts only the ones the client sent.
+///
+/// [3.3.5.3.11]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/ef9db6a5-36f4-4613-84b3-97501679d210
+// oracle: spec MS-RDPBCGR §3.3.5.3.11
+// oracle: mutant the fallback validating empty credentials instead of the client's
+#[tokio::test]
+async fn an_unverifiable_auto_reconnect_cookie_logs_on_with_credentials_the_validator_accepts() {
+    let credentials = server::Credentials {
+        username: "alice".into(),
+        password: "secret".into(),
+        domain: None,
+    };
+    let (mut server, display_tx) = auto_reconnect_server(false);
+    server.set_credentials(Some(credentials.clone()));
+    server.set_credential_validator(Some(Arc::new(server::ExactMatchCredentialValidator::new(
+        credentials.clone(),
+    ))));
+    let client_config = connector::Config {
+        credentials: connector::Credentials::UsernamePassword {
+            username: credentials.username,
+            password: credentials.password,
+        },
+        ..default_client_config()
+    };
+
+    let admitted = with_server(
+        server,
+        display_tx,
+        async |server_addr, _cookie_handle, _server_handle, _display_tx| {
+            let mut probe =
+                CookieProbe::connect_with(server_addr, client_config, Some(stale_auto_reconnect_cookie())).await;
+            let admitted = probe.cookie_within(Duration::from_secs(5)).await;
+            probe.disconnect().await;
+            admitted
+        },
+    )
+    .await;
+
+    assert!(admitted, "the validator accepts the credentials, so the client logs on");
+}
+
+/// The same under NLA: CredSSP with HYBRID_EX runs the credential validator on the delegated credentials before the
+/// cookie is read, and a cookie that then fails doesn't run it again.
+/// The client still logs on, as MS-RDPBCGR [3.3.5.3.11] Processing Client Info PDU asks when the cookie fails.
+///
+/// [3.3.5.3.11]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/ef9db6a5-36f4-4613-84b3-97501679d210
+#[tokio::test]
+async fn an_unverifiable_auto_reconnect_cookie_logs_on_after_nla() {
+    let (mut server, display_tx) = hybrid_server();
+    server.set_auto_reconnect_cookie(Some(issued_auto_reconnect_cookie()));
+    let calls = Arc::new(StdMutex::new(Vec::new()));
+    server.set_credential_validator(Some(Arc::new(RecordingCredentialValidator(Arc::clone(&calls)))));
+
+    let admitted = with_server(
+        server,
+        display_tx,
+        async |server_addr, _cookie_handle, _server_handle, _display_tx| {
+            let mut probe =
+                CookieProbe::connect_with(server_addr, hybrid_client_config(), Some(stale_auto_reconnect_cookie()))
+                    .await;
+            let admitted = probe.cookie_within(Duration::from_secs(5)).await;
+            probe.disconnect().await;
+            admitted
+        },
+    )
+    .await;
+
+    // oracle: spec MS-RDPBCGR §3.3.5.3.11
+    assert!(admitted, "the client logs on after NLA and receives a fresh cookie");
+    // oracle: mutant the fallback running the validator again after HYBRID_EX
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [(HYBRID_USER.to_owned(), Some(server::CredentialOrigin::CredSspDelegated))],
+        "the validator runs once, during CredSSP"
+    );
+}
+
+/// The same under plain HYBRID, which FreeRDP before 3.32 negotiates by default: CredSSP leaves the credential validator
+/// to the cookie, so when the cookie fails it runs once, on the credentials CredSSP delegated, with their origin.
+/// The client logs on, as MS-RDPBCGR [3.3.5.3.11] Processing Client Info PDU asks when the cookie fails.
+///
+/// The IronRDP client always offers HYBRID_EX, so the connection goes through [`relay_without_hybrid_ex`], and the
+/// server selects plain HYBRID.
+///
+/// [3.3.5.3.11]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/ef9db6a5-36f4-4613-84b3-97501679d210
+#[tokio::test]
+async fn an_unverifiable_auto_reconnect_cookie_logs_on_with_the_delegated_credentials_under_plain_hybrid() {
+    let (mut server, display_tx) = hybrid_server();
+    server.set_auto_reconnect_cookie(Some(issued_auto_reconnect_cookie()));
+    let calls = Arc::new(StdMutex::new(Vec::new()));
+    server.set_credential_validator(Some(Arc::new(RecordingCredentialValidator(Arc::clone(&calls)))));
+
+    let (admitted, rewritten) = with_server(
+        server,
+        display_tx,
+        async |server_addr, _cookie_handle, _server_handle, _display_tx| {
+            let (relay_addr, rewritten) = relay_without_hybrid_ex(server_addr).await;
+            let mut probe =
+                CookieProbe::connect_with(relay_addr, hybrid_client_config(), Some(stale_auto_reconnect_cookie()))
+                    .await;
+            let admitted = probe.cookie_within(Duration::from_secs(5)).await;
+            probe.disconnect().await;
+            (admitted, rewritten.load(Ordering::Relaxed))
+        },
+    )
+    .await;
+
+    assert!(
+        rewritten,
+        "the relay did not clear HYBRID_EX from the Connection Request"
+    );
+    // oracle: spec MS-RDPBCGR §3.3.5.3.11
+    assert!(
+        admitted,
+        "the client logs on under plain HYBRID and receives a fresh cookie"
+    );
+    // oracle: mutant the acceptor dropping a cookie attempt's delegated credentials before the server takes them
+    // oracle: mutant the fallback validating the Client Info credentials instead of the delegated ones
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [(HYBRID_USER.to_owned(), Some(server::CredentialOrigin::CredSspDelegated))],
+        "the validator runs once, on the credentials CredSSP delegated"
+    );
+}
+
+/// Relays one connection to `server_addr` with `PROTOCOL_HYBRID_EX` cleared in the client's X.224 Connection Request,
+/// so a server that offers both CredSSP protocols selects plain HYBRID.
+///
+/// The Connection Request is the client's first TPKT and goes out before the security upgrade, so everything after it
+/// is copied unchanged. The returned flag is set once a request that offered HYBRID_EX has been sent on without it.
+async fn relay_without_hybrid_ex(server_addr: SocketAddr) -> (SocketAddr, Arc<AtomicBool>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind the relay");
+    let relay_addr = listener.local_addr().expect("relay address");
+    let rewritten = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&rewritten);
+    tokio::spawn(async move {
+        let (mut client, _) = listener.accept().await.expect("accept the client");
+        let mut server = TcpStream::connect(server_addr).await.expect("connect to the server");
+
+        let mut request = vec![0; 4];
+        client.read_exact(&mut request).await.expect("read the TPKT header");
+        request.resize(usize::from(u16::from_be_bytes([request[2], request[3]])), 0);
+        client
+            .read_exact(&mut request[4..])
+            .await
+            .expect("read the Connection Request");
+        let mut decoded = decode::<X224<pdu::nego::ConnectionRequest>>(&request)
+            .expect("decode the Connection Request")
+            .0;
+        let offered = decoded.protocol.contains(pdu::nego::SecurityProtocol::HYBRID_EX);
+        decoded.protocol.remove(pdu::nego::SecurityProtocol::HYBRID_EX);
+        let request = encode_vec(&X224(decoded)).expect("encode the Connection Request");
+        server.write_all(&request).await.expect("send the Connection Request");
+        flag.store(offered, Ordering::Relaxed);
+
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+    });
+    (relay_addr, rewritten)
+}
+
+/// A credential validator that accepts every call and records the user name, with the origin when the server passes one
+/// through [`validate_received`].
+///
+/// [`validate_received`]: server::CredentialValidator::validate_received
+struct RecordingCredentialValidator(ValidatorCalls);
+
+/// Each call a [`RecordingCredentialValidator`] saw, as the user name and the origin when the server passed one.
+type ValidatorCalls = Arc<StdMutex<Vec<(String, Option<server::CredentialOrigin>)>>>;
+
+#[async_trait::async_trait]
+impl server::CredentialValidator for RecordingCredentialValidator {
+    async fn validate(
+        &self,
+        credentials: &server::Credentials,
+    ) -> Result<server::CredentialDecision, server::CredentialValidationError> {
+        self.0.lock().unwrap().push((credentials.username.clone(), None));
+        Ok(server::CredentialDecision::Accept)
+    }
+
+    async fn validate_received(
+        &self,
+        credentials: &server::Credentials,
+        origin: server::CredentialOrigin,
+    ) -> Result<server::CredentialDecision, server::CredentialValidationError> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((credentials.username.clone(), Some(origin)));
+        Ok(server::CredentialDecision::Accept)
+    }
+}
+
+/// Falling back to a normal logon doesn't skip the credential validator.
+/// When it rejects the Client Info credentials, the connection is refused.
+// oracle: mutant the fallback admits a client whose credentials the validator rejects
+#[tokio::test]
+async fn an_unverifiable_auto_reconnect_cookie_is_refused_when_the_validator_rejects_the_credentials() {
+    let (mut server, display_tx) = auto_reconnect_server(false);
+    server.set_credential_validator(Some(Arc::new(server::ExactMatchCredentialValidator::new(
+        server::Credentials {
+            username: "someone-else".into(),
+            password: "other".into(),
+            domain: None,
+        },
+    ))));
+
+    let ended = with_server(
+        server,
+        display_tx,
+        async |server_addr, _cookie_handle, _server_handle, _display_tx| {
+            let mut probe = CookieProbe::connect(server_addr, Some(stale_auto_reconnect_cookie())).await;
+            probe.watch_for_cookie(Duration::from_secs(5)).await.is_err()
+        },
+    )
+    .await;
+
+    assert!(ended, "the server ends the connection");
+}
+
+/// With a connection binder, the server refuses every auto-reconnect attempt, whether its cookie verifies or not,
+/// because the acceptor skips capability-exchange binding for one, so admitting it would start a session no binder
+/// bound.
+/// The validator accepts the client's credentials, so nothing else refuses a fallback logon.
+// oracle: mutant a server with a connection binder admitting an auto-reconnect attempt it never binds
+#[rstest::rstest]
+#[case::stale_cookie(stale_auto_reconnect_cookie())]
+#[case::verified_cookie(issued_auto_reconnect_cookie())]
+#[tokio::test]
+async fn an_auto_reconnect_attempt_is_refused_with_a_connection_binder(#[case] cookie: ServerAutoReconnect) {
+    let (mut server, display_tx) = auto_reconnect_server(false);
+    let _bound_tx = install_test_binder(&mut server);
+
+    // A server that admits the attempt doesn't always end the run, so the run is bounded and running out of time counts
+    // as admitted.
+    let ended = tokio::time::timeout(
+        Duration::from_secs(20),
+        with_server(
+            server,
+            display_tx,
+            async |server_addr, _cookie_handle, _server_handle, _display_tx| {
+                let mut probe = CookieProbe::connect(server_addr, Some(cookie)).await;
+                probe.watch_for_cookie(Duration::from_secs(5)).await.is_err()
+            },
+        ),
+    )
+    .await
+    .unwrap_or(false);
+
+    assert!(ended, "the server ends the connection instead of admitting it");
+}
+
+/// Gives `server` a credential validator that accepts the test client's credentials and a [`TestBinder`], and returns
+/// the sender that feeds the bound display.
+///
+/// The caller keeps the sender for as long as a bound session should run: Once it drops, the bound display's updates
+/// end and the server closes the session.
+fn install_test_binder(server: &mut RdpServer) -> UnboundedSender<DisplayUpdate> {
+    server.set_credential_validator(Some(Arc::new(server::ExactMatchCredentialValidator::new(
+        server::Credentials {
+            username: USERNAME.into(),
+            password: PASSWORD.into(),
+            domain: None,
+        },
+    ))));
+    let (bound_tx, bound_rx) = mpsc::unbounded_channel();
+    server.set_connection_binder(Some(Arc::new(TestBinder(Arc::new(Mutex::new(bound_rx))))));
+    bound_tx
+}
+
+/// A connection binder that hands every connection the test display and input handler.
+struct TestBinder(DisplayUpdatesRx);
+
+#[async_trait::async_trait]
+impl server::ConnectionBinder for TestBinder {
+    async fn bind_connection(
+        &self,
+        _credentials: &server::Credentials,
+        _desktop_size: DesktopSize,
+    ) -> ServerResult<server::BoundConnection> {
+        Ok(server::BoundConnection {
+            display: Box::new(TestDisplay {
+                rx: Arc::clone(&self.0),
+                offers_display_control: true,
+            }),
+            input: Box::new(TestInputHandler),
+        })
+    }
+}
+
+/// A server with a connection binder sends no auto-reconnect cookie at activation, when the embedder issues one, or in
+/// the hourly update, because it refuses every auto-reconnect attempt, so a client's reconnect is an ordinary logon
+/// that the binder handles.
+///
+/// The hour passes on tokio's paused clock once the connection is up, as in the hourly update tests.
+// oracle: mutant a server with a connection binder issuing a cookie it will always refuse, on any of the three paths
+#[tokio::test]
+async fn a_server_with_a_connection_binder_issues_no_auto_reconnect_cookie() {
+    let (mut server, display_tx) = auto_reconnect_server(false);
+    let _bound_tx = install_test_binder(&mut server);
+
+    let (at_activation, issued, hourly) = with_server(
+        server,
+        display_tx,
+        async |server_addr, cookie_handle, _server_handle, _display_tx| {
+            let mut probe = CookieProbe::connect(server_addr, None).await;
+            let at_activation = probe.watch_for_cookie(Duration::from_secs(1)).await;
+
+            cookie_handle
+                .set(Some(ServerAutoReconnect {
+                    logon_id: 1,
+                    random_bits: [0x66; 16],
+                }))
+                .expect("issue the cookie");
+            let issued = probe.watch_for_cookie(Duration::from_secs(1)).await;
+
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(60 * 60 + 1)).await;
+            let hourly = probe.watch_for_cookie(Duration::from_secs(30)).await;
+
+            probe.disconnect().await;
+            (at_activation, issued, hourly)
+        },
+    )
+    .await;
+
+    assert_eq!(
+        at_activation,
+        Ok(false),
+        "the client logs on and is bound, and gets no cookie"
+    );
+    assert_eq!(issued, Ok(false), "a cookie the embedder issues is not sent");
+    assert_eq!(hourly, Ok(false), "the hourly update sends no cookie");
 }
 
 /// On request, a vouch belongs to the connection that was current when the embedder sent
@@ -4573,6 +5813,10 @@ async fn a_vouch_for_a_replaced_connection_does_not_reach_its_replacement() {
     );
 }
 
+#[expect(
+    deprecated,
+    reason = "a `Config` literal must name every field, including the deprecated one"
+)]
 pub(super) fn default_client_config() -> connector::Config {
     connector::Config {
         desktop_size: DesktopSize {
@@ -4634,6 +5878,7 @@ pub(super) fn default_client_config() -> connector::Config {
         autologon: false,
         enable_audio_playback: true,
         enable_audio_capture: false,
+        audio_playback_mode: None,
         license_cache: None,
         compression_type: None,
         enable_server_pointer: true,
@@ -5856,7 +7101,7 @@ async fn client_session_config_reported(desktop_limit: Option<DesktopSize>) -> V
                     width: 1280,
                     height: 720,
                 };
-                config.enable_audio_playback = false;
+                config.audio_playback_mode = Some(connector::AudioPlaybackMode::Disabled);
                 config.keyboard_layout = 0x0409;
                 config.keyboard_type = gcc::KeyboardType::JAPANESE;
                 config.keyboard_subtype = 0x1234_5678;
