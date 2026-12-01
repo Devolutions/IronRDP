@@ -1401,6 +1401,7 @@ impl RdpClient {
             // UNTESTED: a transport-loss retry after an RDSTLS hop starts from the first server without the target's
             // auto-reconnect cookie.
             // The target accepts an RDSTLS password once, so a retry straight to it would fail.
+            // Without the cookie, a failed broker connection is not retried automatically.
             // When changing this loop, check that a retry clears the target's cookie before reconnecting.
             if !core::mem::take(&mut just_redirected) && crate::redirection::reconnect_through_broker(&mut self.config)
             {

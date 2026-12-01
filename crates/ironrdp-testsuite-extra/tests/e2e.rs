@@ -7315,7 +7315,14 @@ async fn rdstls_redirection_rejects_an_unreported_tls_certificate_before_authent
                             .unwrap();
                     }
                     RdpOutputEvent::ConnectionFailure(error) => {
-                        assert!(format!("{error:?}").contains("certificate"));
+                        assert!(
+                            matches!(
+                                error.kind(),
+                                ironrdp_connector::ConnectorErrorKind::Reason(reason)
+                                    if reason == "the RDSTLS redirection target presented a certificate other than the one the redirecting server reported"
+                            ),
+                            "unexpected connection failure: {error:?}"
+                        );
                         break;
                     }
                     RdpOutputEvent::Terminated(result) => panic!("client terminated: {result:?}"),
