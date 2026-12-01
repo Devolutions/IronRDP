@@ -289,6 +289,8 @@ pub mod ffi {
         where
             T: DvcClientProcessor + 'static,
         {
+            // UNTESTED: Reject camera names before registration so built-in DVCs cannot replace camera listeners.
+            // Check rejection without mutation when changing this guard.
             #[cfg(windows)]
             if self.3.is_some() && crate::camera::reserves_dynamic_channel_name(processor.channel_name()) {
                 return Err("dynamic channel name is reserved for camera redirection".into());
@@ -365,6 +367,8 @@ pub mod ffi {
             &mut self,
             config: &DvcPipeProxyConfig,
         ) -> Result<(), Box<IronRdpError>> {
+            // UNTESTED: Reject the entire proxy configuration before registration when any name is reserved for cameras.
+            // Check rejection without mutation when changing this guard.
             #[cfg(windows)]
             if self.3.is_some()
                 && config
@@ -421,6 +425,8 @@ pub mod ffi {
         /// [MS-RDPEDYC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/
         #[expect(deprecated, reason = "audio playback is still driven through the legacy field")]
         pub fn with_dynamic_channel_direct(&mut self, config: &DirectDvcConfig) -> Result<(), Box<IronRdpError>> {
+            // UNTESTED: Reject the entire direct DVC configuration before registration when any name is reserved for cameras.
+            // Check rejection without mutation when changing this guard.
             #[cfg(windows)]
             if self.3.is_some()
                 && config

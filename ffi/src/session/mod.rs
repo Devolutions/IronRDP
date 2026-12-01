@@ -155,6 +155,12 @@ pub mod ffi {
         }
 
         pub fn new(connection_result: &mut ConnectionResult) -> Result<Box<Self>, Box<IronRdpError>> {
+            if connection_result.0.is_none() {
+                return Err(ValueConsumedError::for_item("connection_result").into());
+            }
+            if let Some(camera) = connection_result.2.as_ref() {
+                crate::camera::start_watcher(camera)?;
+            }
             let audio = connection_result.1.take();
             let camera = connection_result.2.take();
             let connection_result = connection_result
@@ -179,11 +185,7 @@ pub mod ffi {
             .build();
             stage.set_window_support_level(window_support_level);
 
-            let stage = ActiveStage(stage, activation_factory, audio, camera);
-            if let Some(camera) = stage.3.as_ref() {
-                crate::camera::start_watcher(camera)?;
-            }
-            Ok(Box::new(stage))
+            Ok(Box::new(ActiveStage(stage, activation_factory, audio, camera)))
         }
 
         /// Produces a fresh connection activation sequence to drive the Deactivation-Reactivation
@@ -201,6 +203,9 @@ pub mod ffi {
             action: &Action,
             payload: &[u8],
         ) -> Result<Box<ActiveStageOutputIterator>, Box<IronRdpError>> {
+            if let Some(camera) = self.3.as_deref() {
+                crate::camera::check(camera)?;
+            }
             // The .NET host calls this right after reading each frame, so the call time stands in
             // for the arrival time.
             let mut outputs = self
@@ -253,6 +258,7 @@ pub mod ffi {
         /// Call this at least every 50 ms while the session is idle.
         /// `process` also drains pending camera output after each incoming PDU.
         /// Serialize calls with `Process` and write the returned frames in order before the next operation.
+        /// If an H.264 picture is lost, close and reconnect the RDP session.
         /// Returns no frames when camera redirection is not configured.
         pub fn poll_camera(&mut self) -> Result<Box<ActiveStageOutputIterator>, Box<IronRdpError>> {
             let outputs = match self.3.as_deref() {
@@ -973,6 +979,102 @@ mod tests {
 
     use super::ffi::{ActiveStageOutput, ActiveStageOutputIterator, ActiveStageOutputType};
     use crate::error::ffi::IronRdpErrorKind;
+
+    // oracle: regression https://github.com/Devolutions/IronRDP/pull/2567#discussion_r4760598979
+    #[cfg(not(windows))]
+    #[test]
+    fn watcher_start_failure_preserves_connection_result() {
+        use std::sync::Arc;
+
+        use crate::connector::config::ffi::{ConfigBuilder, PerformanceFlags};
+        use crate::connector::result::ffi::ConnectionResult;
+
+        let mut builder = ConfigBuilder::default();
+        builder.with_username_and_password("user", "password");
+        builder.set_desktop_size(4, 8);
+        builder.set_client_name("test");
+        builder.set_client_dir("");
+        builder.set_performance_flags(&PerformanceFlags::new_default());
+        let config = builder.build().unwrap_or_else(|_| panic!("test config"));
+        let result = ironrdp::connector::ConnectionResult {
+            io_channel_id: 1,
+            user_channel_id: 2,
+            message_channel_id: None,
+            share_id: 3,
+            static_channels: ironrdp::svc::StaticChannelSet::new(),
+            desktop_size: ironrdp::connector::DesktopSize { width: 4, height: 8 },
+            input_flags: ironrdp::pdu::rdp::capability_sets::InputFlags::empty(),
+            enable_server_pointer: false,
+            pointer_software_rendering: false,
+            refresh_rect_support: false,
+            suppress_output_support: false,
+            window_support_level: None,
+            monitor_layout: None,
+            network_characteristics: None,
+            activation_factory: ironrdp::connector::connection_activation::ConnectionActivationFactory::new(
+                config.connector,
+                0,
+                0,
+            ),
+            compression_type: None,
+            server_rdp_version: ironrdp::pdu::gcc::RdpVersion(0),
+        };
+        let mut result = ConnectionResult(
+            Some(result),
+            None,
+            Some(Arc::new(crate::camera::CameraShared::default())),
+        );
+
+        assert!(super::ffi::ActiveStage::new(&mut result).is_err());
+        assert!(matches!(result.get_io_channel_id(), Ok(1)));
+        assert!(result.2.is_some());
+        assert!(super::ffi::ActiveStage::new(&mut result).is_err());
+        assert!(matches!(result.get_io_channel_id(), Ok(1)));
+    }
+
+    // oracle: regression https://github.com/Devolutions/IronRDP/pull/2567#discussion_r4760598894
+    #[cfg(not(windows))]
+    #[test]
+    fn failed_camera_rejects_process_and_poll() {
+        use std::sync::Arc;
+
+        use crate::connector::config::ffi::{ConfigBuilder, PerformanceFlags};
+        use crate::pdu::ffi::Action;
+        use crate::session::image::ffi::{DecodedImage, PixelFormat};
+
+        let mut builder = ConfigBuilder::default();
+        builder.with_username_and_password("user", "password");
+        builder.set_desktop_size(4, 8);
+        builder.set_client_name("test");
+        builder.set_client_dir("");
+        builder.set_performance_flags(&PerformanceFlags::new_default());
+        let config = builder.build().unwrap_or_else(|_| panic!("test config"));
+        let activation_factory =
+            ironrdp::connector::connection_activation::ConnectionActivationFactory::new(config.connector, 0, 0);
+        let stage = ironrdp::session::ActiveStageBuilder {
+            static_channels: ironrdp::svc::StaticChannelSet::new(),
+            user_channel_id: 2,
+            io_channel_id: 1,
+            message_channel_id: None,
+            share_id: 3,
+            compression_type: None,
+            enable_server_pointer: false,
+            pointer_software_rendering: false,
+        }
+        .build();
+        let camera = Arc::new(crate::camera::CameraShared::default());
+        camera.fail_for_test();
+        let mut stage = super::ffi::ActiveStage(stage, activation_factory, None, Some(camera));
+        let mut image = DecodedImage::new(PixelFormat::BgrA32, 4, 8);
+        let action = Action(ironrdp::pdu::Action::X224);
+
+        for _ in 0..2 {
+            let process_error = stage.process(&mut image, &action, &[]).err().unwrap();
+            assert!(matches!(process_error.get_kind(), IronRdpErrorKind::Generic));
+            let poll_error = stage.poll_camera().err().unwrap();
+            assert!(matches!(poll_error.get_kind(), IronRdpErrorKind::Generic));
+        }
+    }
 
     #[test]
     fn active_stage_output_iterator_preserves_response_frame_order() {

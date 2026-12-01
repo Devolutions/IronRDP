@@ -56,14 +56,47 @@ impl CameraSelection {
     }
 }
 
+#[derive(Default)]
+struct CameraFailure(core::sync::atomic::AtomicBool);
+
+impl CameraFailure {
+    fn check(&self) -> Result<(), Box<crate::error::ffi::IronRdpError>> {
+        if self.0.load(core::sync::atomic::Ordering::Acquire) {
+            return Err("camera H.264 picture was lost; close and reconnect the RDP session".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(any(windows, test))]
+    fn fail(&self) -> Box<crate::error::ffi::IronRdpError> {
+        self.0.store(true, core::sync::atomic::Ordering::Release);
+        "camera H.264 picture was lost; close and reconnect the RDP session".into()
+    }
+
+    #[cfg(any(windows, test))]
+    fn check_sample(
+        &self,
+        active: bool,
+        continuing_h264_picture: bool,
+    ) -> Result<bool, Box<crate::error::ffi::IronRdpError>> {
+        self.check()?;
+        if !active && continuing_h264_picture {
+            return Err(self.fail());
+        }
+        Ok(active)
+    }
+}
+
 #[cfg(any(windows, test))]
 mod sample_queue {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
     use std::sync::{Arc, Mutex};
 
     use ironrdp::pdu::{PduResult, pdu_other_err};
     use ironrdp::svc::SvcMessage;
+
+    use super::CameraFailure;
 
     pub(super) const CAPACITY: usize = 64;
     // A maximum 64 MiB sample is split into DVC fragments, each with its own allocation.
@@ -88,6 +121,11 @@ mod sample_queue {
     pub(super) struct Charge {
         bytes: Arc<AtomicUsize>,
         pub(super) size: usize,
+    }
+
+    pub(super) trait Sample {
+        fn is_active(&self) -> bool;
+        fn is_continuing_h264_picture(&self) -> bool;
     }
 
     impl Drop for Charge {
@@ -151,12 +189,54 @@ mod sample_queue {
                 .try_recv()
         }
     }
+
+    pub(super) fn drain<T: Sample, O>(
+        queue: &Queue<T>,
+        failure: &CameraFailure,
+        outputs: &mut Vec<O>,
+        mut encode: impl FnMut(T) -> Result<O, Box<crate::error::ffi::IronRdpError>>,
+    ) -> Result<(), Box<crate::error::ffi::IronRdpError>> {
+        failure.check()?;
+        let mut processed_bytes = 0usize;
+        let mut encoded_h264_picture = false;
+        for _ in 0..CAPACITY {
+            let Ok(sample) = queue.try_recv() else {
+                break;
+            };
+            let Queued { item, charge } = sample;
+            processed_bytes = processed_bytes.saturating_add(charge.size);
+            if !failure.check_sample(item.is_active(), item.is_continuing_h264_picture())? {
+                continue;
+            }
+            encoded_h264_picture |= item.is_continuing_h264_picture();
+            let output = match encode(item) {
+                Ok(output) => output,
+                Err(_) if encoded_h264_picture => return Err(failure.fail()),
+                Err(error) => return Err(error),
+            };
+            outputs.push(output);
+            if BYTE_LIMIT <= processed_bytes {
+                break;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(windows)]
 pub(crate) use native::CameraShared;
 #[cfg(not(windows))]
-pub(crate) struct CameraShared;
+#[derive(Default)]
+pub(crate) struct CameraShared {
+    failure: CameraFailure,
+}
+
+#[cfg(all(test, not(windows)))]
+impl CameraShared {
+    pub(crate) fn fail_for_test(&self) {
+        let _ = self.failure.fail();
+    }
+}
 
 #[cfg(windows)]
 mod native {
@@ -176,9 +256,10 @@ mod native {
         enumerate_cameras,
     };
 
-    use super::{CameraSelection, sample_queue};
+    use super::{CameraFailure, CameraSelection, sample_queue};
 
     pub(crate) struct CameraShared {
+        failure: CameraFailure,
         hotplug: Arc<CameraHotplug>,
         samples: sample_queue::Queue<(SampleLifetime, DvcMessageBatch)>,
         devices: Arc<Mutex<Vec<RedirectedDevice>>>,
@@ -187,6 +268,16 @@ mod native {
         // UNTESTED: Disposing the active stage must stop and join the Windows watcher thread to release its registration.
         // Verify this lifecycle when changing camera ownership.
         watcher: Mutex<Option<CameraWatcher>>,
+    }
+
+    impl sample_queue::Sample for (SampleLifetime, DvcMessageBatch) {
+        fn is_active(&self) -> bool {
+            self.0.is_active()
+        }
+
+        fn is_continuing_h264_picture(&self) -> bool {
+            self.0.is_continuing_h264_picture()
+        }
     }
 
     struct CameraHotplug {
@@ -312,6 +403,7 @@ mod native {
             .map_err(|error| crate::error::GenericError(anyhow::Error::new(error)))?;
         let devices = Arc::new(Mutex::new(devices));
         let shared = Arc::new(CameraShared {
+            failure: CameraFailure::default(),
             hotplug,
             samples: sample_receiver,
             devices: Arc::clone(&devices),
@@ -341,7 +433,8 @@ mod native {
             return Ok(());
         }
         let initial_cameras = lock(&camera.initial_cameras)
-            .take()
+            .as_ref()
+            .cloned()
             .ok_or("camera watcher has already been started")?;
         let hotplug = Arc::clone(&camera.hotplug);
         let watcher = CameraWatcher::new(initial_cameras, move |event| {
@@ -375,6 +468,7 @@ mod native {
             crate::error::GenericError(anyhow::Error::new(error).context("unable to watch for camera changes"))
         })?;
         *watcher_slot = Some(watcher);
+        lock(&camera.initial_cameras).take();
         Ok(())
     }
 
@@ -382,6 +476,7 @@ mod native {
         active_stage: &mut ActiveStage,
         camera: &CameraShared,
     ) -> Result<Vec<ActiveStageOutput>, Box<crate::error::ffi::IronRdpError>> {
+        camera.failure.check()?;
         let mut outputs = Vec::new();
         let changes = core::mem::take(&mut *lock(&camera.hotplug.changes));
         if !changes.is_empty() {
@@ -430,7 +525,14 @@ mod native {
                             device_changes.push(DeviceChange::Added(device));
                         }
                         HotplugChange::Removed { channel_name } => {
-                            devices.retain(|device| device.descriptor().channel_name != channel_name);
+                            devices.retain(|device| {
+                                if device.descriptor().channel_name == channel_name {
+                                    device.withdraw();
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
                             device_changes.push(DeviceChange::Removed(channel_name));
                         }
                     }
@@ -483,26 +585,14 @@ mod native {
             }
         }
 
-        let mut processed_bytes = 0usize;
-        for _ in 0..sample_queue::CAPACITY {
-            let Ok(sample) = camera.samples.try_recv() else {
-                break;
-            };
-            let sample_queue::Queued {
-                item: (lifetime, batch),
-                charge,
-            } = sample;
-            processed_bytes = processed_bytes.saturating_add(charge.size);
-            if !lifetime.is_active() {
-                continue;
-            }
-            let frame = encode_batch(active_stage, batch)?;
-            outputs.push(ActiveStageOutput::ResponseFrame(frame));
-            if sample_queue::BYTE_LIMIT <= processed_bytes {
-                break;
-            }
-        }
+        sample_queue::drain(&camera.samples, &camera.failure, &mut outputs, |(_, batch)| {
+            encode_batch(active_stage, batch).map(ActiveStageOutput::ResponseFrame)
+        })?;
         Ok(outputs)
+    }
+
+    pub(crate) fn check(camera: &CameraShared) -> Result<(), Box<crate::error::ffi::IronRdpError>> {
+        camera.failure.check()
     }
 
     fn encode_batch(
@@ -547,6 +637,7 @@ pub(crate) fn poll(
     active_stage: &mut ironrdp::session::ActiveStage,
     camera: &CameraShared,
 ) -> Result<Vec<ironrdp::session::ActiveStageOutput>, Box<crate::error::ffi::IronRdpError>> {
+    check(camera)?;
     #[cfg(windows)]
     {
         native::poll(active_stage, camera)
@@ -555,6 +646,17 @@ pub(crate) fn poll(
     {
         let _ = (active_stage, camera);
         Err("camera redirection is supported only on Windows".into())
+    }
+}
+
+pub(crate) fn check(camera: &CameraShared) -> Result<(), Box<crate::error::ffi::IronRdpError>> {
+    #[cfg(windows)]
+    {
+        native::check(camera)
+    }
+    #[cfg(not(windows))]
+    {
+        camera.failure.check()
     }
 }
 
@@ -572,6 +674,8 @@ pub(crate) fn start_watcher(camera: &std::sync::Arc<CameraShared>) -> Result<(),
 
 #[cfg(windows)]
 pub(crate) fn reserves_dynamic_channel_name(channel_name: &str) -> bool {
+    // UNTESTED: Camera names must remain reserved to prevent channel collisions.
+    // Verify enumeration and device names are rejected and unrelated names are accepted when changing this predicate.
     channel_name == ironrdp_rdpecam::ENUMERATION_CHANNEL_NAME || channel_name.starts_with("RDCamera_Device_")
 }
 
@@ -652,7 +756,172 @@ pub mod ffi {
 
 #[cfg(test)]
 mod tests {
-    use super::{CameraSelection, sample_queue};
+    use super::{CameraFailure, CameraSelection, sample_queue};
+
+    struct Sample {
+        active: bool,
+        continuing_h264_picture: bool,
+        value: u8,
+    }
+
+    impl sample_queue::Sample for Sample {
+        fn is_active(&self) -> bool {
+            self.active
+        }
+
+        fn is_continuing_h264_picture(&self) -> bool {
+            self.continuing_h264_picture
+        }
+    }
+
+    // oracle: regression https://github.com/Devolutions/IronRDP/pull/2567#discussion_r4760598894
+    #[test]
+    fn lost_h264_picture_permanently_fails_camera_output() {
+        let (sender, queue) = sample_queue::channel(2, 100);
+        sender
+            .send(
+                Sample {
+                    active: false,
+                    continuing_h264_picture: true,
+                    value: 1,
+                },
+                1,
+            )
+            .unwrap();
+        sender
+            .send(
+                Sample {
+                    active: true,
+                    continuing_h264_picture: true,
+                    value: 2,
+                },
+                1,
+            )
+            .unwrap();
+        let failure = CameraFailure::default();
+        let mut outputs = Vec::new();
+        assert!(sample_queue::drain(&queue, &failure, &mut outputs, |sample| Ok(sample.value)).is_err());
+        assert!(outputs.is_empty());
+        assert!(failure.check().is_err());
+        assert!(sample_queue::drain(&queue, &failure, &mut outputs, |sample| Ok(sample.value)).is_err());
+        assert!(outputs.is_empty());
+    }
+
+    // oracle: regression https://github.com/Devolutions/IronRDP/pull/2567#discussion_r4760598894
+    #[test]
+    fn stopped_or_non_h264_samples_do_not_fail_camera_output() {
+        let (sender, queue) = sample_queue::channel(3, 100);
+        for sample in [
+            Sample {
+                active: false,
+                continuing_h264_picture: false,
+                value: 1,
+            },
+            Sample {
+                active: false,
+                continuing_h264_picture: false,
+                value: 2,
+            },
+            Sample {
+                active: true,
+                continuing_h264_picture: true,
+                value: 3,
+            },
+        ] {
+            sender.send(sample, 1).unwrap();
+        }
+        let failure = CameraFailure::default();
+        let mut outputs = Vec::new();
+        assert!(sample_queue::drain(&queue, &failure, &mut outputs, |sample| Ok(sample.value)).is_ok());
+        assert_eq!(outputs, [3]);
+        assert!(failure.check().is_ok());
+    }
+
+    // oracle: regression https://github.com/Devolutions/IronRDP/pull/2567#discussion_r4760598894
+    #[test]
+    fn encoding_failure_after_h264_output_permanently_fails_camera_output() {
+        let (sender, queue) = sample_queue::channel(2, 100);
+        for sample in [
+            Sample {
+                active: true,
+                continuing_h264_picture: true,
+                value: 1,
+            },
+            Sample {
+                active: true,
+                continuing_h264_picture: false,
+                value: 2,
+            },
+        ] {
+            sender.send(sample, 1).unwrap();
+        }
+        let failure = CameraFailure::default();
+        let mut outputs = Vec::new();
+        assert!(
+            sample_queue::drain(&queue, &failure, &mut outputs, |sample| {
+                if sample.value == 2 {
+                    Err("encoding failed".into())
+                } else {
+                    Ok(sample.value)
+                }
+            })
+            .is_err()
+        );
+        assert!(failure.check().is_err());
+    }
+
+    // oracle: mutant failing the session when no H.264 picture was lost.
+    #[test]
+    fn encoding_failure_without_h264_does_not_fail_camera_output() {
+        let (sender, queue) = sample_queue::channel(1, 100);
+        sender
+            .send(
+                Sample {
+                    active: true,
+                    continuing_h264_picture: false,
+                    value: 1,
+                },
+                1,
+            )
+            .unwrap();
+        let failure = CameraFailure::default();
+        let mut outputs = Vec::<u8>::new();
+        assert!(sample_queue::drain(&queue, &failure, &mut outputs, |_| Err("encoding failed".into())).is_err());
+        assert!(failure.check().is_ok());
+    }
+
+    // oracle: mutant treating a rejected enqueue as a lost accepted picture.
+    #[test]
+    fn queue_pressure_does_not_fail_camera_output() {
+        let (sender, queue) = sample_queue::channel(1, 100);
+        sender
+            .send(
+                Sample {
+                    active: true,
+                    continuing_h264_picture: true,
+                    value: 1,
+                },
+                1,
+            )
+            .unwrap();
+        assert!(
+            sender
+                .send(
+                    Sample {
+                        active: true,
+                        continuing_h264_picture: true,
+                        value: 2,
+                    },
+                    1,
+                )
+                .is_err()
+        );
+        let failure = CameraFailure::default();
+        let mut outputs = Vec::new();
+        assert!(sample_queue::drain(&queue, &failure, &mut outputs, |sample| Ok(sample.value)).is_ok());
+        assert_eq!(outputs, [1]);
+        assert!(failure.check().is_ok());
+    }
 
     // oracle: regression https://github.com/Devolutions/IronRDP/pull/2567#discussion_r4759931785
     #[test]
@@ -700,11 +969,11 @@ mod tests {
     fn camera_selection_matches_non_ascii_case() {
         let selection = CameraSelection {
             redirect_all: false,
-            include: vec!["Caméra".to_owned()],
+            include: vec!["Cam\u{e9}ra".to_owned()],
         };
 
-        assert!(selection.selects("camera-link", "CAMÉRA"));
-        assert!(selection.selects("CAMÉRA", "other camera"));
+        assert!(selection.selects("camera-link", "CAM\u{c9}RA"));
+        assert!(selection.selects("CAM\u{c9}RA", "other camera"));
     }
 
     // oracle: reference crates/ironrdp-client/src/camera.rs::CameraConfig::selects

@@ -595,7 +595,88 @@ fn queued_sample_lifetime_ends_on_channel_close_even_if_the_id_is_reused() {
     send(&mut replacement, 21, DevicePdu::SampleRequest(0));
     assert_eq!(sink.send_sample(0, vec![0x55; 12]), SampleDelivery::Sent);
     assert!(!queued.lock().unwrap()[0].is_active());
+    assert!(!queued.lock().unwrap()[0].is_continuing_h264_picture());
     assert!(queued.lock().unwrap()[1].is_active());
+}
+
+// oracle: regression https://github.com/Devolutions/IronRDP/pull/2567#discussion_r4760598894
+#[test]
+fn closed_channel_h264_picture_is_lost_until_the_stream_stops() {
+    let queued = Arc::new(Mutex::new(Vec::new()));
+    let received = Arc::clone(&queued);
+    let uplink = Arc::new(move |_channel, _messages, lifetime| {
+        received.lock().unwrap().push(lifetime);
+        Ok(())
+    });
+    let media_type = MediaType::new(MediaFormat::H264, 640, 480, 30, 1, 1, 1, MediaType::DECODING_REQUIRED).unwrap();
+    let device = negotiated_device(ProtocolVersion::V2);
+    let mut listener = device.listener_with_lifetime(move || Some(FakeCamera::with_media_type(media_type)), uplink);
+    let mut control = listener.create(20).unwrap();
+    let mut stream = listener.create(21).unwrap();
+    control.start(20).unwrap();
+    stream.start(21).unwrap();
+    let send = |processor: &mut Box<dyn ironrdp_dvc::DvcClientProcessor>, channel_id, pdu| {
+        let encoded = encode_vec(&DeviceMessage::new(ProtocolVersion::V2, pdu)).unwrap();
+        processor.process(channel_id, &encoded).unwrap()
+    };
+    send(&mut control, 20, DevicePdu::ActivateDeviceRequest);
+    send(
+        &mut control,
+        20,
+        DevicePdu::StartStreamsRequest(vec![StartStreamInfo {
+            stream_index: 0,
+            media_type,
+        }]),
+    );
+    send(&mut stream, 21, DevicePdu::SampleRequest(0));
+    let client = control.as_any().downcast_ref::<DeviceClient<FakeCamera>>().unwrap();
+    let sink = client.with_backend(|backend| backend.sink.clone()).unwrap().unwrap();
+    assert_eq!(sink.send_sample(0, vec![0, 0, 1, 0x65]), SampleDelivery::Sent);
+    stream.close(21);
+
+    let mut replacement = listener.create(21).unwrap();
+    replacement.start(21).unwrap();
+    send(&mut replacement, 21, DevicePdu::SampleRequest(0));
+    assert_eq!(sink.send_error(0, ErrorCode::Unexpected), SampleDelivery::Sent);
+    {
+        let queued = queued.lock().unwrap();
+        assert!(!queued[0].is_active());
+        assert!(queued[0].is_continuing_h264_picture());
+        assert!(queued[1].is_active());
+        assert!(!queued[1].is_continuing_h264_picture());
+    }
+
+    send(&mut control, 20, DevicePdu::StopStreamsRequest);
+    assert!(!queued.lock().unwrap()[0].is_continuing_h264_picture());
+
+    send(
+        &mut control,
+        20,
+        DevicePdu::StartStreamsRequest(vec![StartStreamInfo {
+            stream_index: 0,
+            media_type,
+        }]),
+    );
+    send(&mut control, 20, DevicePdu::SampleRequest(0));
+    let client = control.as_any().downcast_ref::<DeviceClient<FakeCamera>>().unwrap();
+    let sink = client.with_backend(|backend| backend.sink.clone()).unwrap().unwrap();
+    assert_eq!(sink.send_sample(0, vec![0, 0, 1, 0x65]), SampleDelivery::Sent);
+    send(
+        &mut control,
+        20,
+        DevicePdu::StartStreamsRequest(vec![StartStreamInfo {
+            stream_index: 0,
+            media_type,
+        }]),
+    );
+    assert!(!queued.lock().unwrap()[2].is_continuing_h264_picture());
+
+    send(&mut control, 20, DevicePdu::SampleRequest(0));
+    let client = control.as_any().downcast_ref::<DeviceClient<FakeCamera>>().unwrap();
+    let sink = client.with_backend(|backend| backend.sink.clone()).unwrap().unwrap();
+    assert_eq!(sink.send_sample(0, vec![0, 0, 1, 0x65]), SampleDelivery::Sent);
+    device.withdraw();
+    assert!(!queued.lock().unwrap()[3].is_continuing_h264_picture());
 }
 
 // oracle: regression https://github.com/Devolutions/IronRDP/pull/2567#discussion_r4759931907
@@ -984,6 +1065,214 @@ fn post_removal_request_returns_protocol_error_without_aborting_processing() {
         })
     );
     assert_eq!(client.with_backend(|backend| backend.deactivate_count).unwrap(), 1);
+}
+
+// oracle: regression https://github.com/Devolutions/IronRDP/pull/2567
+#[test]
+fn removing_a_camera_stops_capture_and_invalidates_queued_samples_without_another_request() {
+    let session = CameraRedirectionSession::new();
+    let descriptor = DeviceDescriptor::new("Selected camera".into(), "RDCamera_Device_0".into()).unwrap();
+    let device = session.select_device(descriptor).unwrap();
+    let mut enumeration = session.enumeration_client(vec![device.clone()]).unwrap();
+    enumeration.start(41).unwrap();
+    let response = encode_vec(&EnumerationPdu::SelectVersionResponse(ProtocolVersion::V2)).unwrap();
+    enumeration.process(41, &response).unwrap();
+
+    let queued = Arc::new(Mutex::new(Vec::new()));
+    let received = Arc::clone(&queued);
+    let uplink = Arc::new(move |_channel, _messages, lifetime| {
+        received.lock().unwrap().push(lifetime);
+        Ok(())
+    });
+    let mut client = DeviceClient::new_with_lifetime(&device, FakeCamera::new(), uplink);
+    client.start(7).unwrap();
+    exchange(&mut client, 7, DevicePdu::ActivateDeviceRequest);
+    exchange(
+        &mut client,
+        7,
+        DevicePdu::StartStreamsRequest(vec![StartStreamInfo {
+            stream_index: 0,
+            media_type: media_type(),
+        }]),
+    );
+    exchange(&mut client, 7, DevicePdu::SampleRequest(0));
+    let sink = client.with_backend(|backend| backend.sink.clone()).unwrap().unwrap();
+    assert_eq!(sink.send_sample(0, vec![0x55; 12]), SampleDelivery::Sent);
+    assert!(queued.lock().unwrap()[0].is_active());
+
+    enumeration.remove_device("RDCamera_Device_0").unwrap();
+    assert!(!client.is_activated());
+    assert!(!client.is_streaming());
+    assert_eq!(client.with_backend(|backend| backend.deactivate_count).unwrap(), 1);
+    assert!(!sink.is_active());
+    assert!(!queued.lock().unwrap()[0].is_active());
+}
+
+// oracle: regression https://github.com/Devolutions/IronRDP/pull/2567
+#[test]
+fn enumeration_close_stops_shared_capture_and_invalidates_queued_samples() {
+    let session = CameraRedirectionSession::new();
+    let descriptor = DeviceDescriptor::new("Selected camera".into(), "RDCamera_Device_0".into()).unwrap();
+    let device = session.select_device(descriptor).unwrap();
+    let mut enumeration = session.enumeration_client(vec![device.clone()]).unwrap();
+    enumeration.start(41).unwrap();
+    let response = encode_vec(&EnumerationPdu::SelectVersionResponse(ProtocolVersion::V2)).unwrap();
+    enumeration.process(41, &response).unwrap();
+
+    let queued = Arc::new(Mutex::new(Vec::new()));
+    let received = Arc::clone(&queued);
+    let uplink = Arc::new(move |_channel, _messages, lifetime| {
+        received.lock().unwrap().push(lifetime);
+        Ok(())
+    });
+    let mut listener = device.listener_with_lifetime(|| Some(FakeCamera::new()), uplink);
+    let mut control = listener.create(20).unwrap();
+    let mut stream = listener.create(21).unwrap();
+    control.start(20).unwrap();
+    stream.start(21).unwrap();
+    let send = |processor: &mut Box<dyn ironrdp_dvc::DvcClientProcessor>, channel_id, pdu| {
+        let encoded = encode_vec(&DeviceMessage::new(ProtocolVersion::V2, pdu)).unwrap();
+        processor.process(channel_id, &encoded).unwrap()
+    };
+    send(&mut control, 20, DevicePdu::ActivateDeviceRequest);
+    send(
+        &mut control,
+        20,
+        DevicePdu::StartStreamsRequest(vec![StartStreamInfo {
+            stream_index: 0,
+            media_type: media_type(),
+        }]),
+    );
+    send(&mut stream, 21, DevicePdu::SampleRequest(0));
+    let client = control.as_any().downcast_ref::<DeviceClient<FakeCamera>>().unwrap();
+    let sink = client.with_backend(|backend| backend.sink.clone()).unwrap().unwrap();
+    assert_eq!(sink.send_sample(0, vec![0x55; 12]), SampleDelivery::Sent);
+    assert!(queued.lock().unwrap()[0].is_active());
+
+    enumeration.close(41);
+    assert!(!client.is_activated());
+    assert!(!client.is_streaming());
+    assert_eq!(client.with_backend(|backend| backend.deactivate_count).unwrap(), 1);
+    assert!(!sink.is_active());
+    assert!(!queued.lock().unwrap()[0].is_active());
+    assert!(listener.create(22).is_none());
+    enumeration.start(42).unwrap();
+    enumeration.process(42, &response).unwrap();
+    assert!(listener.create(22).is_some());
+    assert!(!queued.lock().unwrap()[0].is_active());
+}
+
+// oracle: regression https://github.com/Devolutions/IronRDP/pull/2567
+#[test]
+fn withdrawing_a_camera_without_an_enumeration_channel_stops_capture() {
+    let session = CameraRedirectionSession::new();
+    let descriptor = DeviceDescriptor::new("Selected camera".into(), "RDCamera_Device_0".into()).unwrap();
+    let device = session.select_device(descriptor).unwrap();
+    let mut enumeration = session.enumeration_client(vec![device.clone()]).unwrap();
+    enumeration.start(41).unwrap();
+    let response = encode_vec(&EnumerationPdu::SelectVersionResponse(ProtocolVersion::V2)).unwrap();
+    enumeration.process(41, &response).unwrap();
+
+    let queued = Arc::new(Mutex::new(Vec::new()));
+    let received = Arc::clone(&queued);
+    let uplink = Arc::new(move |_channel, _messages, lifetime| {
+        received.lock().unwrap().push(lifetime);
+        Ok(())
+    });
+    let mut client = DeviceClient::new_with_lifetime(&device, FakeCamera::new(), uplink);
+    client.start(7).unwrap();
+    exchange(&mut client, 7, DevicePdu::ActivateDeviceRequest);
+    exchange(
+        &mut client,
+        7,
+        DevicePdu::StartStreamsRequest(vec![StartStreamInfo {
+            stream_index: 0,
+            media_type: media_type(),
+        }]),
+    );
+    exchange(&mut client, 7, DevicePdu::SampleRequest(0));
+    let sink = client.with_backend(|backend| backend.sink.clone()).unwrap().unwrap();
+    assert_eq!(sink.send_sample(0, vec![0x55; 12]), SampleDelivery::Sent);
+    drop(enumeration);
+
+    device.withdraw();
+    assert!(!client.is_activated());
+    assert_eq!(client.with_backend(|backend| backend.deactivate_count).unwrap(), 1);
+    assert!(!sink.is_active());
+    assert!(!queued.lock().unwrap()[0].is_active());
+}
+
+// oracle: regression https://github.com/Devolutions/IronRDP/pull/2567
+#[test]
+fn removing_one_camera_does_not_stop_another() {
+    let session = CameraRedirectionSession::new();
+    let first = session
+        .select_device(DeviceDescriptor::new("First".into(), "RDCamera_Device_0".into()).unwrap())
+        .unwrap();
+    let second = session
+        .select_device(DeviceDescriptor::new("Second".into(), "RDCamera_Device_1".into()).unwrap())
+        .unwrap();
+    let mut enumeration = session.enumeration_client(vec![first.clone(), second.clone()]).unwrap();
+    enumeration.start(41).unwrap();
+    let response = encode_vec(&EnumerationPdu::SelectVersionResponse(ProtocolVersion::V2)).unwrap();
+    enumeration.process(41, &response).unwrap();
+    let mut first_client = DeviceClient::new(&first, FakeCamera::new(), Uplink::new().callback());
+    let mut second_client = DeviceClient::new(&second, FakeCamera::new(), Uplink::new().callback());
+    first_client.start(7).unwrap();
+    second_client.start(8).unwrap();
+    exchange(&mut first_client, 7, DevicePdu::ActivateDeviceRequest);
+    exchange(&mut second_client, 8, DevicePdu::ActivateDeviceRequest);
+
+    enumeration.remove_device("RDCamera_Device_0").unwrap();
+    assert!(!first_client.is_activated());
+    assert!(second_client.is_activated());
+    assert_eq!(
+        second_client.with_backend(|backend| backend.deactivate_count).unwrap(),
+        0
+    );
+}
+
+// oracle: regression https://github.com/Devolutions/IronRDP/pull/2567
+#[test]
+fn sample_enqueued_during_camera_removal_has_an_expired_lifetime() {
+    let session = CameraRedirectionSession::new();
+    let descriptor = DeviceDescriptor::new("Selected camera".into(), "RDCamera_Device_0".into()).unwrap();
+    let device = session.select_device(descriptor).unwrap();
+    let mut enumeration = session.enumeration_client(vec![device.clone()]).unwrap();
+    enumeration.start(41).unwrap();
+    let response = encode_vec(&EnumerationPdu::SelectVersionResponse(ProtocolVersion::V2)).unwrap();
+    enumeration.process(41, &response).unwrap();
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    let resume_rx = Mutex::new(resume_rx);
+    let queued = Arc::new(Mutex::new(Vec::new()));
+    let received = Arc::clone(&queued);
+    let uplink = Arc::new(move |_channel, _messages, lifetime| {
+        entered_tx.send(()).unwrap();
+        resume_rx.lock().unwrap().recv().unwrap();
+        received.lock().unwrap().push(lifetime);
+        Ok(())
+    });
+    let mut client = DeviceClient::new_with_lifetime(&device, FakeCamera::new(), uplink);
+    client.start(7).unwrap();
+    exchange(&mut client, 7, DevicePdu::ActivateDeviceRequest);
+    exchange(
+        &mut client,
+        7,
+        DevicePdu::StartStreamsRequest(vec![StartStreamInfo {
+            stream_index: 0,
+            media_type: media_type(),
+        }]),
+    );
+    exchange(&mut client, 7, DevicePdu::SampleRequest(0));
+    let sink = client.with_backend(|backend| backend.sink.clone()).unwrap().unwrap();
+    let capture = std::thread::spawn(move || sink.send_sample(0, vec![0x55; 12]));
+    entered_rx.recv().unwrap();
+    enumeration.remove_device("RDCamera_Device_0").unwrap();
+    resume_tx.send(()).unwrap();
+    assert_eq!(capture.join().unwrap(), SampleDelivery::Sent);
+    assert!(!queued.lock().unwrap()[0].is_active());
 }
 
 #[test]

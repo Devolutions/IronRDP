@@ -3,7 +3,7 @@
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -16,7 +16,7 @@ use tracing::{debug, trace, warn};
 
 use crate::ENUMERATION_CHANNEL_NAME;
 use crate::pdu::{
-    DeviceDescriptor, DeviceMessage, DevicePdu, EnumerationPdu, ErrorCode, MAX_PROPERTIES, MediaType,
+    DeviceDescriptor, DeviceMessage, DevicePdu, EnumerationPdu, ErrorCode, MAX_PROPERTIES, MediaFormat, MediaType,
     PropertyDescription, PropertyId, PropertySet, PropertyValue, ProtocolVersion, StartStreamInfo, StreamDescription,
 };
 
@@ -39,12 +39,18 @@ pub type SampleUplinkWithLifetime = Arc<dyn Fn(u32, Vec<SvcMessage>, SampleLifet
 pub struct SampleLifetime {
     stream: Arc<AtomicBool>,
     channel: Arc<AtomicBool>,
+    h264_picture: bool,
 }
 
 impl SampleLifetime {
     /// Returns whether both the stream and the requesting channel are still active.
     pub fn is_active(&self) -> bool {
         self.stream.load(Ordering::Acquire) && self.channel.load(Ordering::Acquire)
+    }
+
+    /// Returns whether losing this response would discard a picture from a continuing H.264 stream.
+    pub fn is_continuing_h264_picture(&self) -> bool {
+        self.h264_picture && self.stream.load(Ordering::Acquire)
     }
 }
 
@@ -89,6 +95,7 @@ impl CameraRedirectionSession {
             descriptor,
             session: Arc::clone(&self.shared),
             advertised: Arc::new(AtomicBool::new(false)),
+            states: Arc::new(spin::Mutex::new(Vec::new())),
         })
     }
 
@@ -109,16 +116,48 @@ impl Default for CameraRedirectionSession {
 }
 
 /// One explicitly selected device shared by enumeration and device-channel processors.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RedirectedDevice {
     descriptor: DeviceDescriptor,
     session: Arc<SessionShared>,
     advertised: Arc<AtomicBool>,
+    states: Arc<spin::Mutex<Vec<Weak<dyn DeviceShutdown>>>>,
+}
+
+impl core::fmt::Debug for RedirectedDevice {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RedirectedDevice")
+            .field("descriptor", &self.descriptor)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RedirectedDevice {
     pub fn descriptor(&self) -> &DeviceDescriptor {
         &self.descriptor
+    }
+
+    /// Stops capture and prevents new channels until the device is advertised again.
+    ///
+    /// Call this while serialized with enumeration and device-channel processing.
+    pub fn withdraw(&self) {
+        self.advertised.store(false, Ordering::Release);
+        self.states.lock().retain(|state| {
+            if let Some(state) = state.upgrade() {
+                state.shutdown();
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn register<B: CameraBackend>(&self, state: &SharedDevice<B>) {
+        let state = Arc::clone(state);
+        let state: Arc<dyn DeviceShutdown> = state;
+        let mut states = self.states.lock();
+        states.retain(|state| state.strong_count() != 0);
+        states.push(Arc::downgrade(&state));
     }
 
     /// Creates the device-channel listener.
@@ -142,15 +181,17 @@ impl RedirectedDevice {
         B: CameraBackend,
         F: FnMut() -> Option<B> + Send + 'static,
     {
+        let state = Arc::new(spin::Mutex::new(DeviceState {
+            backend: None,
+            activation_depth: 0,
+            holders: Vec::new(),
+            sink: None,
+            open_channels: 0,
+        }));
+        self.register(&state);
         DeviceChannelListener {
             device: self.clone(),
-            state: Arc::new(spin::Mutex::new(DeviceState {
-                backend: None,
-                activation_depth: 0,
-                holders: Vec::new(),
-                sink: None,
-                open_channels: 0,
-            })),
+            state,
             factory: Box::new(factory),
             uplink,
         }
@@ -264,7 +305,7 @@ impl EnumerationClient {
                     "redirected camera channel name is not advertised"
                 )
             })?;
-        self.devices[index].advertised.store(false, Ordering::Release);
+        self.devices[index].withdraw();
         if !self.ready() {
             self.devices.remove(index);
             return Ok(Vec::new());
@@ -305,7 +346,7 @@ impl DvcProcessor for EnumerationClient {
 
     fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
         for device in &self.devices {
-            device.advertised.store(false, Ordering::Release);
+            device.withdraw();
         }
         self.session.version.store(0, Ordering::Release);
         self.channel_id = Some(channel_id);
@@ -361,7 +402,7 @@ impl DvcProcessor for EnumerationClient {
     fn close(&mut self, channel_id: u32) {
         if self.channel_id == Some(channel_id) {
             for device in &self.devices {
-                device.advertised.store(false, Ordering::Release);
+                device.withdraw();
             }
             self.channel_id = None;
             self.state = EnumerationState::WaitingVersion;
@@ -561,6 +602,8 @@ impl SampleSink {
         let lifetime = SampleLifetime {
             stream: Arc::clone(&self.inner.active),
             channel,
+            h264_picture: stream.media_type.format == MediaFormat::H264
+                && matches!(pdu, DevicePdu::SampleResponse { .. }),
         };
         let message = DeviceMessage::new(self.inner.version, pdu);
         let result = encode_dvc_messages(channel_id, vec![Box::new(message)], ChannelFlags::empty())
@@ -663,6 +706,16 @@ where
 
 type SharedDevice<B> = Arc<spin::Mutex<DeviceState<B>>>;
 
+trait DeviceShutdown: Send + Sync {
+    fn shutdown(&self);
+}
+
+impl<B: CameraBackend> DeviceShutdown for spin::Mutex<DeviceState<B>> {
+    fn shutdown(&self) {
+        self.lock().shutdown();
+    }
+}
+
 /// Per-channel RDPECAM client processor for one redirected camera.
 pub struct DeviceClient<B> {
     channel_name: String,
@@ -707,6 +760,7 @@ where
             sink: None,
             open_channels: 0,
         }));
+        device.register(&state);
         Self::with_device(device, state, uplink)
     }
 
@@ -750,6 +804,15 @@ where
         let device = Arc::clone(&self.device);
         let mut state = device.lock();
         let state = &mut *state;
+        if !self.advertised.load(Ordering::Acquire) {
+            return Some(match request {
+                DevicePdu::SampleRequest(stream_index) => DevicePdu::SampleErrorResponse {
+                    stream_index,
+                    error: ErrorCode::NotInitialized,
+                },
+                _ => DevicePdu::ErrorResponse(ErrorCode::NotInitialized),
+            });
+        }
         let Some(backend) = state.backend.as_mut() else {
             return Some(DevicePdu::ErrorResponse(ErrorCode::Unexpected));
         };
