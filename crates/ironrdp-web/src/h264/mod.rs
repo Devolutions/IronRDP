@@ -311,6 +311,11 @@ impl Registered {
         self.pictures.reset();
     }
 
+    fn discard_pending(&mut self) {
+        self.stream.discard_pending(&mut self.sink);
+        self.pictures.reset();
+    }
+
     /// Handles a picture the `VideoDecoder` output: starts copying its planes, or drops it.
     fn output(&mut self, frame: JsVideoFrame) {
         self.stream.on_output();
@@ -705,5 +710,10 @@ impl H264Decoder for WebCodecsDecoder {
     fn reset(&mut self) {
         debug!("Resetting the WebCodecs H.264 decoder");
         with_registered(self.id, Registered::reset);
+    }
+
+    fn discard_pending(&mut self) {
+        debug!("Discarding the pending pictures of the WebCodecs H.264 decoder");
+        with_registered(self.id, Registered::discard_pending);
     }
 }

@@ -789,13 +789,12 @@ impl GraphicsPipelineClient {
         }
     }
 
-    /// Ends the pending pictures of `decoders` with an error and resets those decoders, which
-    /// discards whatever they still hold.
+    /// Ends the pending pictures of `decoders` with an error and has those decoders discard them.
     fn give_up(&mut self, decoders: &BTreeSet<DecoderKey>, reason: &str) {
         self.held.resolve_pending(decoders, reason);
         for &key in decoders {
             if let Some(decoder) = self.held_picture_decoder(key) {
-                decoder.reset();
+                decoder.discard_pending();
             }
         }
     }

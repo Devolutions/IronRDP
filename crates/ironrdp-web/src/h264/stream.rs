@@ -451,9 +451,17 @@ impl Stream {
 
     /// Discards everything for a new stream, the support decisions included.
     pub(crate) fn reset(&mut self, sink: &mut dyn Sink) {
+        self.discard_pending(sink);
+        self.parameter_sets.clear();
+        self.unsupported.clear();
+        self.full_range.clear();
+    }
+
+    /// Closes the `VideoDecoder` and drops what it was given, so the stream goes on from its next
+    /// IDR picture with the parameter sets and support decisions it already has.
+    pub(crate) fn discard_pending(&mut self, sink: &mut dyn Sink) {
         sink.close();
         self.decoder_generation += 1;
-        self.parameter_sets.clear();
         self.open = None;
         self.key_required = false;
         self.history = None;
@@ -461,8 +469,6 @@ impl Stream {
         self.stalled = None;
         self.queue.clear();
         self.outstanding = 0;
-        self.unsupported.clear();
-        self.full_range.clear();
     }
 }
 
@@ -1262,6 +1268,28 @@ mod tests {
 
         assert_eq!(first, ["open avc1.42C028 Some((1920, 1080))", "open avc1.42E01F None"]);
         assert_eq!(sink.requests, ["open avc1.42C028 Some((1920, 1080))"]);
+    }
+
+    // oracle: mutant pending pictures discarded by forgetting the parameter sets of the stream that goes on
+    #[wasm_bindgen_test]
+    fn discarding_pending_pictures_keeps_the_parameter_sets() {
+        let mut sink = Recorder::default();
+        let mut stream = Stream::new("avc1.42E01F");
+        stream.submit(&mut sink, &key(), 0).expect("IDR");
+        let bare_idr = annex_b(&[&IDR]);
+
+        stream.discard_pending(&mut sink);
+        sink.requests.clear();
+        let after_discard = stream.submit(&mut sink, &bare_idr, 1);
+        stream.reset(&mut sink);
+        let after_reset = stream.submit(&mut sink, &bare_idr, 2);
+
+        assert!(after_discard.is_ok());
+        assert_eq!(
+            sink.requests.first().map(String::as_str),
+            Some("open avc1.42C028 Some((1920, 1080))")
+        );
+        assert!(after_reset.is_err());
     }
 
     // oracle: mutant corrupt data taken for an unsupported configuration

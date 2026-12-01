@@ -149,6 +149,13 @@ impl H264Decoder for AsyncDecoder {
         state.decoding.clear();
         state.returned.clear();
     }
+
+    fn discard_pending(&mut self) {
+        self.log.push(format!("discard{}", self.name));
+        let mut state = self.state.lock().unwrap();
+        state.decoding.clear();
+        state.returned.clear();
+    }
 }
 
 /// An asynchronous decoder that never returns a picture, even when flushed.
@@ -170,6 +177,10 @@ impl H264Decoder for SilentDecoder {
 
     fn reset(&mut self) {
         self.0.push("reset".to_owned());
+    }
+
+    fn discard_pending(&mut self) {
+        self.0.push("discard".to_owned());
     }
 }
 
@@ -616,7 +627,7 @@ fn a_full_acknowledgement_window_flushes_the_decoder() {
 }
 
 /// A decoder that never returns a picture, even when flushed, is given up at the deadline: the
-/// update is dropped, its frame acknowledged, and the decoder reset, so the session goes on.
+/// update is dropped, its frame acknowledged, and the decoder discards it, so the session goes on.
 // oracle: mutant a pending picture waited for without a deadline
 #[test]
 fn a_decoder_that_never_answers_is_given_up_at_the_deadline() {
@@ -632,7 +643,7 @@ fn a_decoder_that_never_answers_is_given_up_at_the_deadline() {
     assert_eq!(acks_at_deadline, vec![1]);
     assert_eq!(client.dropped_updates(), 1);
     assert!(!client.has_pending_decodes());
-    assert_eq!(log.take(), ["submit 1", "flush", "reset", "end 1", "fill 9"]);
+    assert_eq!(log.take(), ["submit 1", "flush", "discard", "end 1", "fill 9"]);
 }
 
 /// More pictures pending than the budget allows are given up at once rather than queued.
@@ -680,7 +691,7 @@ fn held_command_bytes_past_the_budget_give_up_the_pending_picture() {
     }
 
     assert!(!client.has_pending_decodes());
-    assert!(log.take().contains(&"reset".to_owned()));
+    assert!(log.take().contains(&"discard".to_owned()));
 }
 
 /// Held pictures whose region rectangles pass the byte budget give up the pending pictures, so the
@@ -704,7 +715,7 @@ fn held_region_rectangles_past_the_budget_give_up_the_pending_pictures() {
     }
 
     assert!(!client.has_pending_decodes());
-    assert!(log.take().contains(&"reset".to_owned()));
+    assert!(log.take().contains(&"discard".to_owned()));
 }
 
 /// Returned pictures waiting behind a pending one, larger than their budget, give the pending
@@ -732,7 +743,7 @@ fn returned_picture_bytes_past_the_budget_give_up_the_pending_picture() {
     }
 
     assert_eq!(acks, (0..6).collect::<Vec<_>>());
-    assert!(log.take().contains(&"reset".to_owned()));
+    assert!(log.take().contains(&"discard".to_owned()));
 }
 
 /// A YUV 4:2:0 picture is converted with the full-range BT.709 transform of MS-RDPEGFX, whatever
@@ -854,6 +865,6 @@ fn large_pictures_returned_on_other_surfaces_give_up_the_pending_one() {
 
     assert_eq!(acks, vec![1]);
     assert!(!client.has_pending_decodes());
-    assert!(log.take().contains(&"reset@1".to_owned()));
+    assert!(log.take().contains(&"discard@1".to_owned()));
     assert_eq!(client.dropped_updates(), 1);
 }

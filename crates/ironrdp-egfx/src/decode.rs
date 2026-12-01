@@ -470,6 +470,16 @@ pub trait H264Decoder: Send {
     fn reset(&mut self) {
         // Default: no-op
     }
+
+    /// Discards the pictures still pending, which the pipeline has given up, and prepares for the
+    /// stream to go on from its next key frame.
+    ///
+    /// Unlike [`H264Decoder::reset`], the stream has not ended, so state it still needs, such as
+    /// parameter sets a later key frame may refer to without repeating, is kept. Defaults to
+    /// [`H264Decoder::reset`].
+    fn discard_pending(&mut self) {
+        self.reset();
+    }
 }
 
 /// Creates an H.264 decoder for a new stream, or `None` when none is available.
