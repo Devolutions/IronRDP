@@ -486,14 +486,12 @@ mod native {
         });
         drdynvc.attach_dynamic_channel_factory(ENUMERATION_CHANNEL_NAME, move || {
             let advertised = lock(&devices).clone();
-            session
-                .enumeration_client(advertised)
-                .unwrap_or_else(|error| {
-                    tracing::warn!(%error, "Unable to advertise redirected cameras");
-                    session
-                        .enumeration_client(Vec::new())
-                        .unwrap_or_else(|_| unreachable!("an empty camera list is always valid"))
-                })
+            session.enumeration_client(advertised).unwrap_or_else(|error| {
+                tracing::warn!(%error, "Unable to advertise redirected cameras");
+                session
+                    .enumeration_client(Vec::new())
+                    .unwrap_or_else(|_| unreachable!("an empty camera list is always valid"))
+            })
         });
 
         Ok(shared)
