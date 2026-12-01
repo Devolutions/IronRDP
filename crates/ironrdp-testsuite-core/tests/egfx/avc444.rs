@@ -11,6 +11,7 @@ use ironrdp_egfx::decode::{DecodedFrame, DecoderError, DecoderResult, H264Decode
 use ironrdp_egfx::pdu::{Avc420Region, CapabilitiesAdvertisePdu, CapabilitySet, Encoding};
 use ironrdp_egfx::server::GraphicsPipelineServer;
 use ironrdp_pdu::geometry::ExclusiveRectangle;
+use proptest::prelude::*;
 use rstest::rstest;
 
 /// Neither dimension is a whole number of macroblocks, so the views carry padding.
@@ -470,6 +471,65 @@ fn a_converted_picture_reads_back_unchanged() {
     let picture = Yuv444Frame::from_rgba(&original, WIDTH, HEIGHT).expect("picture");
     let difference = max_difference(&picture.to_rgba(&full_rect()), &original);
     assert!(difference <= TOLERANCE, "difference {difference}");
+}
+
+/// A picture size, and a rectangle that may be empty or reach past the picture.
+fn picture_and_rectangle() -> impl Strategy<Value = (u16, u16, ExclusiveRectangle)> {
+    (1u16..=33, 1u16..=33).prop_flat_map(|(width, height)| {
+        let columns = (0..=width + 2, 0..=width + 2);
+        let rows = (0..=height + 2, 0..=height + 2);
+        (Just(width), Just(height), columns, rows).prop_map(|(width, height, columns, rows)| {
+            let rect = ExclusiveRectangle {
+                left: columns.0.min(columns.1),
+                top: rows.0.min(rows.1),
+                right: columns.0.max(columns.1),
+                bottom: rows.0.max(rows.1),
+            };
+            (width, height, rect)
+        })
+    })
+}
+
+/// A checkerboard every pixel of which survives the round trip, whatever its sides.
+///
+/// When both sides are odd, the bottom-right pixel shares its chroma block with three neutral padding samples.
+/// A colored pixel there can differ from the block's average by less than the reverse chroma filter of
+/// [MS-RDPEGFX] 3.3.8.3.2 ("YUV420p Stream Combination for YUV444 mode") undoes, and would keep the average.
+/// That pixel is gray instead, which is the average.
+///
+/// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
+fn recoverable_checkerboard(seed: usize, width: usize, height: usize) -> Vec<u8> {
+    let mut rgba = checkerboard_of(seed, width, height);
+    if width % 2 == 1 && height % 2 == 1 {
+        let corner = rgba.len() - 4;
+        rgba[corner..corner + 3].fill(128);
+    }
+    rgba
+}
+
+proptest! {
+    /// A rectangle reads back the part of it that is inside the picture.
+    // oracle: property round-trip
+    #[test]
+    fn a_rectangle_of_a_converted_picture_reads_back_unchanged(
+        (width, height, rect) in picture_and_rectangle(),
+        seed in 0usize..4,
+    ) {
+        let original = recoverable_checkerboard(seed, usize::from(width), usize::from(height));
+        let picture = Yuv444Frame::from_rgba(&original, width, height).expect("picture");
+        let columns = usize::from(rect.left.min(width)) * 4..usize::from(rect.right.min(width)) * 4;
+        let expected: Vec<u8> = original
+            .chunks_exact(usize::from(width) * 4)
+            .take(usize::from(rect.bottom))
+            .skip(usize::from(rect.top))
+            .flat_map(|row| &row[columns.clone()])
+            .copied()
+            .collect();
+
+        let difference = max_difference(&picture.to_rgba(&rect), &expected);
+
+        prop_assert!(difference <= TOLERANCE, "difference {}", difference);
+    }
 }
 
 // oracle: spec MS-RDPEGFX §3.3.8.3.2
