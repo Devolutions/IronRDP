@@ -7130,6 +7130,52 @@ async fn rdp_client_follows_a_server_redirection_to_its_target() {
     .await;
 }
 
+// Redirection preserves the client's port, so route requests by the protocols they offer.
+async fn redirection_proxy(broker: SocketAddr, target: SocketAddr) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    use ironrdp::pdu::nego::{ConnectionRequest, SecurityProtocol};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                Some(result) = connections.join_next(), if !connections.is_empty() => result.unwrap(),
+                incoming = listener.accept() => {
+                    let (mut client, _) = incoming.unwrap();
+                    connections.spawn(async move {
+                        let mut header = [0; 4];
+                        client.read_exact(&mut header).await.unwrap();
+                        let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
+                        let mut request = vec![0; length];
+                        request[..4].copy_from_slice(&header);
+                        client.read_exact(&mut request[4..]).await.unwrap();
+                        let protocol = decode::<X224<ConnectionRequest>>(&request).unwrap().0.protocol;
+                        let destination = if protocol.contains(SecurityProtocol::RDSTLS) {
+                            target
+                        } else {
+                            broker
+                        };
+                        let mut server = TcpStream::connect(destination).await.unwrap();
+                        server.write_all(&request).await.unwrap();
+                        if let Err(error) = tokio::io::copy_bidirectional(&mut client, &mut server).await {
+                            assert!(matches!(
+                                error.kind(),
+                                std::io::ErrorKind::ConnectionAborted
+                                    | std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::BrokenPipe
+                                    | std::io::ErrorKind::UnexpectedEof
+                            ));
+                        }
+                    });
+                }
+            }
+        }
+    });
+    (address, task)
+}
+
 // oracle: spec MS-RDPBCGR §5.4.5.3.1
 // The reported certificate authenticates the target before the RDSTLS password is sent.
 #[tokio::test]
@@ -7168,9 +7214,8 @@ async fn rdstls_redirection_rejects_an_unreported_tls_certificate_before_authent
     Box::pin(local.run_until(async move {
         let server_task = tokio::task::spawn_local(async move { server.run().await.unwrap() });
         let server_addr = local_addr_of(&ev).await;
-        let listener = TcpListener::bind((Ipv4Addr::new(127, 0, 0, 2), server_addr.port()))
-            .await
-            .unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let (proxy_addr, proxy_task) = redirection_proxy(server_addr, listener.local_addr().unwrap()).await;
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
         let key = tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(
             tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()),
@@ -7237,7 +7282,7 @@ async fn rdstls_redirection_rejects_an_unreported_tls_certificate_before_authent
         });
 
         let config = ConfigBuilder::new()
-            .with_destination(Destination::from_parts("127.0.0.1", server_addr.port()))
+            .with_destination(Destination::from_parts("127.0.0.1", proxy_addr.port()))
             .with_username(HYBRID_USER)
             .with_password(HYBRID_PASSWORD)
             .with_client_build(1)
@@ -7259,7 +7304,7 @@ async fn rdstls_redirection_rejects_an_unreported_tls_certificate_before_authent
                             .redirect(ServerRedirectionPdu {
                                 session_id: 7,
                                 flags: ServerRedirectionFlags::PASSWORD_IS_PK_ENCRYPTED,
-                                target_net_address: Some("127.0.0.2".to_owned()),
+                                target_net_address: Some("127.0.0.1".to_owned()),
                                 password: Some(b"encrypted-password".to_vec()),
                                 redirection_guid: Some(b"guid".to_vec()),
                                 target_certificate: Some(TargetCertificateContainer::from_certificate_der(
@@ -7283,6 +7328,8 @@ async fn rdstls_redirection_rejects_an_unreported_tls_certificate_before_authent
         .expect("client rejects the target promptly");
         client_task.await.unwrap();
         server_task.abort();
+        proxy_task.abort();
+        assert!(proxy_task.await.unwrap_err().is_cancelled());
     }))
     .await;
 }
@@ -7667,7 +7714,7 @@ async fn resize_after_rdstls_redirection_reconnects_to_the_broker() {
         let (target_connections, mut target_rx) = mpsc::unbounded_channel();
         let (_target_display_tx, target_display_rx) = mpsc::unbounded_channel();
         let mut target = RdpServer::builder()
-            .with_addr(([127, 0, 0, 2], address.port()))
+            .with_addr(([127, 0, 0, 1], 0))
             .with_tls(identity.make_acceptor().unwrap())
             .with_input_handler(TestInputHandler)
             .with_display_handler(TestDisplay {
@@ -7678,10 +7725,11 @@ async fn resize_after_rdstls_redirection_reconnects_to_the_broker() {
             .build();
         let target_events = target.event_sender().clone();
         let target_task = tokio::task::spawn_local(async move { target.run().await.unwrap() });
-        local_addr_of(&target_events).await;
+        let target_address = local_addr_of(&target_events).await;
+        let (proxy_address, proxy_task) = redirection_proxy(address, target_address).await;
 
         let config = ConfigBuilder::new()
-            .with_destination(Destination::from_parts("127.0.0.1", address.port()))
+            .with_destination(Destination::from_parts("127.0.0.1", proxy_address.port()))
             .with_username(HYBRID_USER)
             .with_password(HYBRID_PASSWORD)
             .with_client_build(1)
@@ -7709,7 +7757,7 @@ async fn resize_after_rdstls_redirection_reconnects_to_the_broker() {
                                     .redirect(ServerRedirectionPdu {
                                         session_id: 7,
                                         flags: ServerRedirectionFlags::PASSWORD_IS_PK_ENCRYPTED,
-                                        target_net_address: Some("127.0.0.2".to_owned()),
+                                        target_net_address: Some("127.0.0.1".to_owned()),
                                         password: Some(b"encrypted-password".to_vec()),
                                         redirection_guid: Some(b"guid".to_vec()),
                                         target_certificate: Some(TargetCertificateContainer::from_certificate_der(
@@ -7751,6 +7799,8 @@ async fn resize_after_rdstls_redirection_reconnects_to_the_broker() {
         client_task.await.unwrap();
         target_task.abort();
         broker_task.abort();
+        proxy_task.abort();
+        assert!(proxy_task.await.unwrap_err().is_cancelled());
     }))
     .await;
 }
