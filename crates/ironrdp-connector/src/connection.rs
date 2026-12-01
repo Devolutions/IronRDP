@@ -2484,6 +2484,12 @@ fn create_client_info_pdu(
 
     if config.remote_application_mode {
         flags |= ClientInfoFlags::RAIL;
+        // Enhanced RemoteApp: the server presents each window from its own graphics pipeline
+        // surface, which the EGFX client maps to the window. FreeRDP-based servers, such as the
+        // WSLg compositor, refuse RemoteApp without it.
+        if config.support_dyn_vc_gfx_protocol {
+            flags |= ClientInfoFlags::HIDEF_RAIL_SUPPORTED;
+        }
     }
 
     // Advertise bulk compression support if configured
@@ -2581,6 +2587,37 @@ mod tests {
         assert!(client_info.alternate_shell.is_empty());
         assert!(client_info.work_dir.is_empty());
         assert!(!client_info.flags.contains(ClientInfoFlags::AUDIO_CAPTURE));
+    }
+
+    // oracle: reference microsoft/FreeRDP-mirror@f31f15e7cc3d:libfreerdp/core/info.c
+    // oracle: reference microsoft/weston-mirror@7fbf69314f8a:libweston/backend-rdp/rdp.c
+    #[test]
+    fn remote_application_with_graphics_pipeline_advertises_enhanced_remoteapp() {
+        // The WSLg compositor rejects RemoteApp ("HiDef-RAIL is required for RAIL") unless the
+        // Client Info flags carry INFO_HIDEF_RAIL_SUPPORTED.
+        let mut config = test_config();
+        config.remote_application_mode = true;
+        config.rail_support_level = RailSupportLevel::SUPPORTED;
+        config.support_dyn_vc_gfx_protocol = true;
+
+        let client_info =
+            create_client_info_pdu(&config, &"127.0.0.1:3389".parse().unwrap(), None, None, false, false).client_info;
+
+        assert!(client_info.flags.contains(ClientInfoFlags::HIDEF_RAIL_SUPPORTED));
+    }
+
+    #[test]
+    fn remote_application_without_graphics_pipeline_does_not_advertise_enhanced_remoteapp() {
+        // Enhanced RemoteApp presents windows only through graphics pipeline surfaces.
+        let mut config = test_config();
+        config.remote_application_mode = true;
+        config.rail_support_level = RailSupportLevel::SUPPORTED;
+        config.support_dyn_vc_gfx_protocol = false;
+
+        let client_info =
+            create_client_info_pdu(&config, &"127.0.0.1:3389".parse().unwrap(), None, None, false, false).client_info;
+
+        assert!(!client_info.flags.contains(ClientInfoFlags::HIDEF_RAIL_SUPPORTED));
     }
 
     #[test]
