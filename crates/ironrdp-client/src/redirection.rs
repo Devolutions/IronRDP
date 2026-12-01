@@ -144,20 +144,19 @@ pub(crate) fn apply_server_redirection(
                 "the redirection password is encrypted for RDSTLS, but the redirection carries no RedirectionGuid"
             ));
         };
+        // A smart card logon sends a PIN rather than the redirection password.
+        // UNTESTED: an RDSTLS redirection is refused with smart card credentials.
+        // The client configuration cannot hold them yet; once it can, cover this and check the RDSTLS user name.
+        if matches!(config.connector.credentials, Credentials::SmartCard { .. }) {
+            return Err(reason_err!(
+                "Redirect",
+                "an RDSTLS redirection needs password credentials, not a smart card"
+            ));
+        }
         Some(guid.clone())
     } else {
         None
     };
-    // A smart card logon keeps its own identity and sends the PIN in the Client Info PDU, so the RDSTLS request would
-    // carry no user name and the logon would not use the redirection password.
-    // UNTESTED: an RDSTLS redirection is refused with smart card credentials. The client configuration cannot hold
-    // smart card credentials yet, so no test reaches this; once it can, cover it and check the RDSTLS user name.
-    if rdstls_redirection_guid.is_some() && matches!(config.connector.credentials, Credentials::SmartCard { .. }) {
-        return Err(reason_err!(
-            "Redirect",
-            "an RDSTLS redirection needs password credentials, not a smart card"
-        ));
-    }
 
     let load_balance_info = redirection
         .load_balance_info
@@ -214,19 +213,6 @@ pub(crate) fn apply_server_redirection(
         connect_hosts.clear();
     }
 
-    if let Some(username) = &redirection.username {
-        match &mut config.connector.credentials {
-            Credentials::UsernamePassword { username: current, .. } => current.clone_from(username),
-            Credentials::SmartCard { .. } => debug!("Keeping the smart card identity across the redirection"),
-        }
-    }
-    if let Some(domain) = &redirection.domain {
-        config.connector.domain = (!domain.is_empty()).then(|| domain.clone());
-    }
-    if redirection.flags.contains(ServerRedirectionFlags::SMARTCARD_LOGON) {
-        debug!("The redirecting server allows a smart card logon on the target");
-    }
-
     let is_avd_gateway = config.properties.get::<i64>("gatewaybrokeringtype") == Some(1);
     let target_certificate = redirection
         .target_certificate
@@ -234,7 +220,8 @@ pub(crate) fn apply_server_redirection(
         .and_then(|container| container.certificate_der())
         .map(<[u8]>::to_vec)
         .or_else(|| {
-            is_avd_gateway
+            // RDSTLS authenticates the target against the certificate in this redirection, not a previous hop.
+            (is_avd_gateway && rdstls_redirection_guid.is_none())
                 .then(|| {
                     config
                         .redirection
@@ -253,6 +240,19 @@ pub(crate) fn apply_server_redirection(
             "Redirect",
             "the redirection password is encrypted for RDSTLS, but the redirection reports no target certificate"
         ));
+    }
+
+    if let Some(username) = &redirection.username {
+        match &mut config.connector.credentials {
+            Credentials::UsernamePassword { username: current, .. } => current.clone_from(username),
+            Credentials::SmartCard { .. } => debug!("Keeping the smart card identity across the redirection"),
+        }
+    }
+    if let Some(domain) = &redirection.domain {
+        config.connector.domain = (!domain.is_empty()).then(|| domain.clone());
+    }
+    if redirection.flags.contains(ServerRedirectionFlags::SMARTCARD_LOGON) {
+        debug!("The redirecting server allows a smart card logon on the target");
     }
 
     info!(

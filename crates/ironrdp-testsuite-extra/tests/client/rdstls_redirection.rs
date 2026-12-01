@@ -198,6 +198,17 @@ fn rdstls_redirection_target_with_another_certificate_is_refused() {
     assert!(__test_check_target_certificate(&config, REPORTED_CERTIFICATE).is_ok());
 }
 
+// oracle: mutant Config Debug exposing the redirection GUID or encrypted password bytes.
+#[test]
+fn redirected_config_debug_redacts_rdstls_credentials() {
+    let config = redirected_config(&rdstls_redirection());
+    let rendered = format!("{config:?}");
+
+    assert!(rendered.contains("target.invalid"));
+    assert!(!rendered.contains(&format!("{REDIRECTION_GUID:?}")));
+    assert!(!rendered.contains(&format!("{ENCRYPTED_PASSWORD:?}")));
+}
+
 // oracle: reference FreeRDP/FreeRDP@12d8399cf44c:libfreerdp/core/redirection.c
 // FreeRDP stores the TargetCertificate but never compares it with the one the target presents. Without RDSTLS,
 // certificate validation and CredSSP authenticate the target, so a mismatch is only reported.
@@ -239,4 +250,56 @@ fn rdstls_redirection_without_a_target_certificate_is_refused() {
     let mut config = broker_config();
 
     assert!(__test_apply_server_redirection(&mut config, &redirection).is_err());
+}
+
+// oracle: spec MS-RDPBCGR §2.2.1.1.1 and §5.4.5.3.1
+// Remote Credential Guard requires CredSSP rather than RDSTLS authentication.
+#[cfg(feature = "remote-guard")]
+#[test]
+fn remote_credential_guard_does_not_silently_discard_rdstls_redirection() {
+    let mut config = redirected_config(&rdstls_redirection());
+    config.__test_set_remote_guard_mode(ironrdp_client::config::RemoteGuardMode::Kerberos);
+
+    assert!(__test_build_connector(&config, None).is_err());
+}
+
+// oracle: spec MS-RDPBCGR §5.4.5.3.1
+// The target certificate comes from the Server Redirection Packet for the RDSTLS connection.
+#[test]
+fn rdstls_redirection_cannot_inherit_an_avd_certificate_from_a_previous_hop() {
+    let mut properties = ironrdp_propertyset::PropertySet::new();
+    properties.insert("gatewaybrokeringtype", 1i64);
+    properties.insert("gatewayhostname", "gateway.invalid:443");
+    properties.insert("gatewayusagemethod", 1i64);
+    let mut config = ConfigBuilder::new()
+        .with_property_set(&properties)
+        .unwrap()
+        .with_destination(Destination::from_parts("broker.invalid", 3389))
+        .with_username("broker_user")
+        .with_password("secret".to_owned())
+        .with_client_build(1)
+        .with_client_dir(r"C:\")
+        .with_client_name("client")
+        .with_platform(MajorPlatformType::WINDOWS)
+        .build()
+        .unwrap();
+    let first = ServerRedirectionPdu {
+        target_fqdn: Some("first.invalid".to_owned()),
+        target_certificate: Some(TargetCertificateContainer::from_certificate_der(
+            REPORTED_CERTIFICATE.to_vec(),
+        )),
+        ..ServerRedirectionPdu::default()
+    };
+    __test_apply_server_redirection(&mut config, &first).unwrap();
+    let second = ServerRedirectionPdu {
+        target_certificate: None,
+        ..rdstls_redirection()
+    };
+
+    assert!(__test_apply_server_redirection(&mut config, &second).is_err());
+    assert_eq!(config.destination().name(), "first.invalid");
+    assert!(matches!(
+        &config.connector().credentials,
+        Credentials::UsernamePassword { username, .. } if username == "broker_user"
+    ));
 }

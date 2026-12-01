@@ -312,6 +312,5 @@ fn read_unicode_field(src: &mut ReadCursor<'_>) -> DecodeResult<String> {
     if bytes.len() % 2 != 0 {
         return Err(invalid_field_err!("length", "odd length of a Unicode string", in: src));
     }
-    let text = utils::decode_string(bytes, CharacterSet::Unicode, false)?;
-    Ok(text.trim_end_matches('\0').to_owned())
+    utils::decode_string(bytes, CharacterSet::Unicode, false)
 }

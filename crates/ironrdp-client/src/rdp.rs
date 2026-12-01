@@ -1398,10 +1398,10 @@ impl RdpClient {
                 break;
             }
 
-            // UNTESTED: an attempt that does not follow a redirection, after an RDSTLS hop, starts again from the
-            // first server, without the auto-reconnect cookie of the target session.
-            // The target accepts an RDSTLS password once, so a retry or resize reconnection straight to it would fail.
-            // When changing this loop, check the retry, resize and redirection paths.
+            // UNTESTED: a transport-loss retry after an RDSTLS hop starts from the first server without the target's
+            // auto-reconnect cookie.
+            // The target accepts an RDSTLS password once, so a retry straight to it would fail.
+            // When changing this loop, check that a retry clears the target's cookie before reconnecting.
             if !core::mem::take(&mut just_redirected) && crate::redirection::reconnect_through_broker(&mut self.config)
             {
                 server_redirections = 0;
@@ -2934,6 +2934,17 @@ fn build_connector(
 
     connector = connector.with_cluster_data(client_cluster_data(config, enable_udp));
 
+    if config.remote_guard_mode.is_enabled()
+        && config
+            .redirection
+            .as_ref()
+            .is_some_and(|hop| hop.rdstls_redirection_guid.is_some())
+    {
+        return Err(ironrdp_connector::general_err!(
+            "RDSTLS redirection excludes remote credential guard"
+        ));
+    }
+
     if !config.remote_guard_mode.is_enabled()
         && let Some(hop) = &config.redirection
         && let Some(password_cookie) = hop.password_cookie.clone()
@@ -3835,9 +3846,6 @@ where
         .await
     };
     let (tls_stream, tls_cert) = tls_upgrade.map_err(|e| ironrdp_connector::custom_err!("TLS upgrade", e))?;
-    // UNTESTED: the target certificate is checked before `connect_finalize`, which presents the RDSTLS password.
-    // Checking it later would hand the password to a server other than the reported target.
-    // When changing this function, keep the check between the TLS upgrade and `connect_finalize`.
     check_target_certificate(config, || {
         use x509_cert::der::Encode as _;
 

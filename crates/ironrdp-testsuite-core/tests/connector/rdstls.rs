@@ -71,6 +71,34 @@ fn rdstls_redirection_requests_rdstls_and_tls_only() {
     assert_eq!(request.protocol, SecurityProtocol::RDSTLS | SecurityProtocol::SSL);
 }
 
+// oracle: spec MS-RDPBCGR §5.4.5.4.1 and §5.4.5.3.1
+// Entra and RDSTLS use different authentication sequences.
+#[test]
+fn rdstls_redirection_rejects_entra_authentication() {
+    let mut connector = connector().with_entra_auth();
+    let mut output = WriteBuf::new();
+
+    assert!(connector.step_no_input(&mut output).is_err());
+    assert_eq!(output.filled_len(), 0);
+}
+
+// oracle: spec MS-RDPBCGR §2.2.1.1.1 and §5.4.5.3.1
+// Remote Credential Guard requires CredSSP rather than RDSTLS authentication.
+#[cfg(feature = "remote-guard")]
+#[test]
+fn rdstls_redirection_rejects_remote_credential_guard() {
+    let mut config = super::test_config();
+    config.enable_credssp = true;
+    let mut connector = ClientConnector::new(config, "127.0.0.1:3389".parse().unwrap())
+        .with_remote_guard(ironrdp_dvc::DrdynvcClient::new())
+        .unwrap()
+        .with_rdstls_redirection(REDIRECTION_GUID.to_vec(), ENCRYPTED_PASSWORD.to_vec());
+    let mut output = WriteBuf::new();
+
+    assert!(connector.step_no_input(&mut output).is_err());
+    assert_eq!(output.filled_len(), 0);
+}
+
 // oracle: spec MS-RDPBCGR §2.2.1.2.1
 // The server selects a single protocol out of the requested ones.
 #[rstest::rstest]
@@ -90,8 +118,7 @@ fn rdstls_redirection_rejects_a_selection_it_did_not_request(#[case] selected_pr
 }
 
 // oracle: spec MS-RDPBCGR §2.2.17.2
-// The GUID and the password come from the Server Redirection Packet; user name and domain from the configuration
-// the client updated with it.
+// The request carries the supplied redirection GUID and password, and the configured user name and domain.
 #[test]
 fn capabilities_are_answered_with_the_redirection_credentials() {
     let mut connector = after_tls(SecurityProtocol::RDSTLS);

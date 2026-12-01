@@ -7130,6 +7130,163 @@ async fn rdp_client_follows_a_server_redirection_to_its_target() {
     .await;
 }
 
+// oracle: spec MS-RDPBCGR §5.4.5.3.1
+// The reported certificate authenticates the target before the RDSTLS password is sent.
+#[tokio::test]
+async fn rdstls_redirection_rejects_an_unreported_tls_certificate_before_authentication() {
+    use ironrdp::pdu::nego::{ConnectionConfirm, ConnectionRequest, ResponseFlags, SecurityProtocol};
+    use ironrdp::pdu::rdp::rdstls::{RDSTLS_VERSION_1, RdstlsCapabilities};
+    use ironrdp::pdu::rdp::server_redirection::{
+        ServerRedirectionFlags, ServerRedirectionPdu, TargetCertificateContainer,
+    };
+    use ironrdp_client::config::{ConfigBuilder, Destination};
+    use ironrdp_client::rdp::{RdpClient, RdpOutputEvent};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let identity = test_tls_identity();
+    let reported_certificate = identity.certs[0].to_vec();
+    let acceptor = identity.make_acceptor().unwrap();
+    let (_display_tx, display_rx) = mpsc::unbounded_channel();
+    let mut server = RdpServer::builder()
+        .with_addr(([127, 0, 0, 1], 0))
+        .with_hybrid(acceptor, identity.pub_key)
+        .with_input_handler(TestInputHandler)
+        .with_display_handler(TestDisplay {
+            rx: Arc::new(Mutex::new(display_rx)),
+            offers_display_control: true,
+        })
+        .build();
+    server.set_credentials(Some(server::Credentials {
+        username: HYBRID_USER.into(),
+        password: HYBRID_PASSWORD.into(),
+        domain: None,
+    }));
+    let redirection_handle = server.server_redirection_handle();
+    let ev = server.event_sender().clone();
+
+    let local = tokio::task::LocalSet::new();
+    Box::pin(local.run_until(async move {
+        let server_task = tokio::task::spawn_local(async move { server.run().await.unwrap() });
+        let server_addr = local_addr_of(&ev).await;
+        let listener = TcpListener::bind((Ipv4Addr::new(127, 0, 0, 2), server_addr.port()))
+            .await
+            .unwrap();
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let key = tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(
+            tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()),
+        );
+        let tls = tokio_rustls::TlsAcceptor::from(Arc::new(
+            tokio_rustls::rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![certified.cert.der().clone()], key)
+                .unwrap(),
+        ));
+        let target = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut header = [0; 4];
+            stream.read_exact(&mut header).await.unwrap();
+            let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
+            let mut request = vec![0; length];
+            request[..4].copy_from_slice(&header);
+            stream.read_exact(&mut request[4..]).await.unwrap();
+            assert_eq!(
+                decode::<X224<ConnectionRequest>>(&request).unwrap().0.protocol,
+                SecurityProtocol::RDSTLS | SecurityProtocol::SSL
+            );
+            stream
+                .write_all(
+                    &encode_vec(&X224(ConnectionConfirm::Response {
+                        flags: ResponseFlags::empty(),
+                        protocol: SecurityProtocol::RDSTLS,
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            let mut stream = tls.accept(stream).await.unwrap();
+            if let Err(error) = stream
+                .write_all(
+                    &encode_vec(&RdstlsCapabilities {
+                        supported_versions: RDSTLS_VERSION_1,
+                    })
+                    .unwrap(),
+                )
+                .await
+            {
+                assert!(matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                ));
+                return;
+            }
+
+            let mut request = [0; 256];
+            match tokio::time::timeout(Duration::from_secs(10), stream.read(&mut request)).await {
+                Ok(Ok(0)) => {}
+                Ok(Err(error))
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::UnexpectedEof
+                    ) => {}
+                other => panic!("target received authentication data or did not disconnect: {other:?}"),
+            }
+        });
+
+        let config = ConfigBuilder::new()
+            .with_destination(Destination::from_parts("127.0.0.1", server_addr.port()))
+            .with_username(HYBRID_USER)
+            .with_password(HYBRID_PASSWORD)
+            .with_client_build(1)
+            .with_client_dir("C:\\")
+            .with_platform(MajorPlatformType::WINDOWS)
+            .with_client_name("client")
+            .with_clipboard(ironrdp_client::config::ClipboardType::Disable)
+            .with_certificate_validation(ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate)
+            .build()
+            .unwrap();
+        let (output_tx, mut output_rx) = ironrdp_client::output_channel::output_channel(64);
+        let client = RdpClient::new(config, output_tx);
+        let client_task = tokio::task::spawn_local(client.run());
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match output_rx.recv().await.unwrap() {
+                    RdpOutputEvent::Connected => {
+                        redirection_handle
+                            .redirect(ServerRedirectionPdu {
+                                session_id: 7,
+                                flags: ServerRedirectionFlags::PASSWORD_IS_PK_ENCRYPTED,
+                                target_net_address: Some("127.0.0.2".to_owned()),
+                                password: Some(b"encrypted-password".to_vec()),
+                                redirection_guid: Some(b"guid".to_vec()),
+                                target_certificate: Some(TargetCertificateContainer::from_certificate_der(
+                                    reported_certificate.clone(),
+                                )),
+                                ..ServerRedirectionPdu::default()
+                            })
+                            .unwrap();
+                    }
+                    RdpOutputEvent::ConnectionFailure(error) => {
+                        assert!(format!("{error:?}").contains("certificate"));
+                        break;
+                    }
+                    RdpOutputEvent::Terminated(result) => panic!("client terminated: {result:?}"),
+                    _ => {}
+                }
+            }
+            target.await.unwrap();
+        })
+        .await
+        .expect("client rejects the target promptly");
+        client_task.await.unwrap();
+        server_task.abort();
+    }))
+    .await;
+}
+
 /// Redirects a strictly validating `RdpClient` to `localhost`, whose self-signed test certificate fails validation,
 /// and reports whether the client connected to the target.
 ///
@@ -7468,4 +7625,132 @@ async fn a_server_fault_is_not_logged_as_an_error_and_reaches_on_disconnected() 
     .await;
     assert_not_logged_as_an_error(&log);
     assert_eq!(*errors.lock().unwrap(), [true]);
+}
+
+// oracle: reference FreeRDP/FreeRDP@12d8399cf44c:libfreerdp/core/connection.c
+// A reconnection after an RDSTLS redirection starts at the first server to obtain a fresh password.
+#[tokio::test]
+async fn resize_after_rdstls_redirection_reconnects_to_the_broker() {
+    use ironrdp::pdu::rdp::server_redirection::{
+        ServerRedirectionFlags, ServerRedirectionPdu, TargetCertificateContainer,
+    };
+    use ironrdp_client::config::{ConfigBuilder, Destination};
+    use ironrdp_client::rdp::{RdpClient, RdpInputEvent, RdpOutputEvent};
+
+    let identity = test_tls_identity();
+    let certificate = identity.certs[0].to_vec();
+    let (broker_connections, mut broker_rx) = mpsc::unbounded_channel();
+    let (_broker_display_tx, broker_display_rx) = mpsc::unbounded_channel();
+    let mut broker = RdpServer::builder()
+        .with_addr(([127, 0, 0, 1], 0))
+        .with_hybrid(identity.make_acceptor().unwrap(), identity.pub_key)
+        .with_input_handler(TestInputHandler)
+        .with_display_handler(TestDisplay {
+            rx: Arc::new(Mutex::new(broker_display_rx)),
+            offers_display_control: false,
+        })
+        .with_connection_handler(Some(Box::new(RedirectionRecorder(broker_connections))))
+        .build();
+    broker.set_credentials(Some(server::Credentials {
+        username: HYBRID_USER.into(),
+        password: HYBRID_PASSWORD.into(),
+        domain: None,
+    }));
+    let redirection_handle = broker.server_redirection_handle();
+    let broker_events = broker.event_sender().clone();
+
+    let local = tokio::task::LocalSet::new();
+    Box::pin(local.run_until(async move {
+        let broker_task = tokio::task::spawn_local(async move { broker.run().await.unwrap() });
+        let address = local_addr_of(&broker_events).await;
+        let identity = test_tls_identity();
+        let (target_connections, mut target_rx) = mpsc::unbounded_channel();
+        let (_target_display_tx, target_display_rx) = mpsc::unbounded_channel();
+        let mut target = RdpServer::builder()
+            .with_addr(([127, 0, 0, 2], address.port()))
+            .with_tls(identity.make_acceptor().unwrap())
+            .with_input_handler(TestInputHandler)
+            .with_display_handler(TestDisplay {
+                rx: Arc::new(Mutex::new(target_display_rx)),
+                offers_display_control: false,
+            })
+            .with_connection_handler(Some(Box::new(RedirectionRecorder(target_connections))))
+            .build();
+        let target_events = target.event_sender().clone();
+        let target_task = tokio::task::spawn_local(async move { target.run().await.unwrap() });
+        local_addr_of(&target_events).await;
+
+        let config = ConfigBuilder::new()
+            .with_destination(Destination::from_parts("127.0.0.1", address.port()))
+            .with_username(HYBRID_USER)
+            .with_password(HYBRID_PASSWORD)
+            .with_client_build(1)
+            .with_client_dir("C:\\")
+            .with_platform(MajorPlatformType::WINDOWS)
+            .with_client_name("client")
+            .with_clipboard(ironrdp_client::config::ClipboardType::Disable)
+            .with_certificate_validation(ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate)
+            .build()
+            .unwrap();
+        let (output_tx, mut output_rx) = ironrdp_client::output_channel::output_channel(64);
+        let client = RdpClient::new(config, output_tx);
+        let input = client.input_sender();
+        let client_task = tokio::task::spawn_local(client.run());
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut connections = 0;
+            loop {
+                match output_rx.recv().await.unwrap() {
+                    RdpOutputEvent::Connected => {
+                        connections += 1;
+                        match connections {
+                            1 => {
+                                broker_rx.recv().await.unwrap();
+                                redirection_handle
+                                    .redirect(ServerRedirectionPdu {
+                                        session_id: 7,
+                                        flags: ServerRedirectionFlags::PASSWORD_IS_PK_ENCRYPTED,
+                                        target_net_address: Some("127.0.0.2".to_owned()),
+                                        password: Some(b"encrypted-password".to_vec()),
+                                        redirection_guid: Some(b"guid".to_vec()),
+                                        target_certificate: Some(TargetCertificateContainer::from_certificate_der(
+                                            certificate.clone(),
+                                        )),
+                                        ..ServerRedirectionPdu::default()
+                                    })
+                                    .unwrap();
+                            }
+                            2 => {
+                                assert_eq!(target_rx.recv().await.unwrap().redirected_session_id, Some(7));
+                                input
+                                    .try_send(RdpInputEvent::Resize {
+                                        width: 1280,
+                                        height: 720,
+                                        scale_factor: 100,
+                                        physical_size: None,
+                                    })
+                                    .unwrap();
+                            }
+                            3 => {
+                                let connection = broker_rx.recv().await.unwrap();
+                                assert_eq!(connection.redirected_session_id, None);
+                                assert_eq!(connection.password_cookie, None);
+                                break;
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    RdpOutputEvent::ConnectionFailure(error) => panic!("connection failed: {error:?}"),
+                    RdpOutputEvent::Terminated(result) => panic!("session terminated: {result:?}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("client reconnects through the broker");
+        input.request_close();
+        client_task.await.unwrap();
+        target_task.abort();
+        broker_task.abort();
+    }))
+    .await;
 }
