@@ -29,6 +29,33 @@ internal static class SmokeTests
     {
         if (OperatingSystem.IsWindows())
         {
+            // oracle: ffi/README.md, Windows camera redirection; PR #2567 review r4761310908
+            yield return ("Windows all-camera config advertises drdynvc", () =>
+            {
+                var builder = TlsConfigBuilder();
+                builder.SetRedirectAllCameras(true);
+                var connector = ClientConnector.New(builder.Build(), "127.0.0.1:33890");
+
+                AssertConnectorChannels(connector, "drdynvc");
+            });
+
+            // oracle: ffi/README.md, Windows camera redirection; PR #2567 review r4761310908
+            yield return ("Windows camera config rejects reserved direct DVC names", () =>
+            {
+                var builder = TlsConfigBuilder();
+                builder.AddRedirectedCamera("smoke-tests-unattached-camera");
+                var connector = ClientConnector.New(builder.Build(), "127.0.0.1:33890");
+                using var events = DirectDvcEventQueue.New(4);
+                var direct = NewDirectDvcConfig(events, "smoke-tests-channel");
+                direct.AddChannel("RDCamera_Device_0");
+
+                ThrowsWithMessage<IronRdpException>(
+                    () => connector.WithDynamicChannelDirect(direct),
+                    "dynamic channel name is reserved for camera redirection");
+                connector.WithDynamicChannelDirect(NewDirectDvcConfig(events, "smoke-tests-channel"));
+                AssertConnectorChannels(connector, "drdynvc");
+            });
+
             // oracle: mutant discard all drives configured before connector creation
             yield return ("Windows config with redirected drives advertises rdpdr and rdpsnd", () =>
             {
@@ -111,6 +138,32 @@ internal static class SmokeTests
         }
         else
         {
+            // oracle: ffi/README.md, Windows camera redirection; PR #2567 review r4761310908
+            yield return ("camera enumeration rejects unsupported platforms", () =>
+            {
+                ThrowsWithMessage<IronRdpException>(
+                    () => CameraDeviceIterator.Enumerate(),
+                    "camera redirection is supported only on Windows");
+            });
+
+            // oracle: ffi/README.md, Windows camera redirection; PR #2567 review r4761310908
+            yield return ("all-camera selection rejects unsupported platforms", () =>
+            {
+                var builder = ConfigBuilder.New();
+                ThrowsWithMessage<IronRdpException>(
+                    () => builder.SetRedirectAllCameras(true),
+                    "camera redirection is supported only on Windows");
+            });
+
+            // oracle: ffi/README.md, Windows camera redirection; PR #2567 review r4761310908
+            yield return ("named camera selection rejects unsupported platforms", () =>
+            {
+                var builder = ConfigBuilder.New();
+                ThrowsWithMessage<IronRdpException>(
+                    () => builder.AddRedirectedCamera("Studio Camera"),
+                    "camera redirection is supported only on Windows");
+            });
+
             // oracle: mutant allow redirected drives on unsupported platforms
             yield return ("drive redirection rejects unsupported platforms", () =>
             {

@@ -1071,8 +1071,16 @@ mod tests {
         for _ in 0..2 {
             let process_error = stage.process(&mut image, &action, &[]).err().unwrap();
             assert!(matches!(process_error.get_kind(), IronRdpErrorKind::Generic));
+            assert_eq!(
+                process_error.to_string(),
+                "camera H.264 picture was lost; close and reconnect the RDP session"
+            );
             let poll_error = stage.poll_camera().err().unwrap();
             assert!(matches!(poll_error.get_kind(), IronRdpErrorKind::Generic));
+            assert_eq!(
+                poll_error.to_string(),
+                "camera H.264 picture was lost; close and reconnect the RDP session"
+            );
         }
     }
 

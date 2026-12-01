@@ -20,8 +20,7 @@ impl CameraSelection {
         expect(clippy::unused_self, reason = "camera selection is unsupported off Windows")
     )]
     pub(crate) fn add(&mut self, identifier: &str) -> Result<(), Box<crate::error::ffi::IronRdpError>> {
-        let identifier = identifier.trim();
-        if identifier.is_empty() {
+        if identifier.trim().is_empty() {
             return Err("camera identifier must not be empty".into());
         }
 
@@ -231,10 +230,101 @@ pub(crate) struct CameraShared {
     failure: CameraFailure,
 }
 
-#[cfg(all(test, not(windows)))]
-impl CameraShared {
-    pub(crate) fn fail_for_test(&self) {
-        let _ = self.failure.fail();
+#[cfg(any(windows, test))]
+mod hotplug {
+    use ironrdp::dvc::DvcMessageBatch;
+    use ironrdp::svc::SvcMessage;
+    use ironrdp_rdpecam::client::{CameraBackend, DeviceChannelListener, EnumerationClient, RedirectedDevice};
+
+    pub(super) enum HotplugChange<B> {
+        Added {
+            device: RedirectedDevice,
+            listener: DeviceChannelListener<B>,
+        },
+        Removed {
+            channel_name: String,
+        },
+    }
+
+    pub(super) enum DeviceChange {
+        Added(RedirectedDevice),
+        Removed(String),
+    }
+
+    pub(super) fn apply_device_changes<B: CameraBackend>(
+        changes: Vec<HotplugChange<B>>,
+        devices: &mut Vec<RedirectedDevice>,
+        mut attach_listener: impl FnMut(&str, DeviceChannelListener<B>),
+    ) -> Vec<DeviceChange> {
+        let mut device_changes = Vec::with_capacity(changes.len());
+        for change in changes {
+            match change {
+                HotplugChange::Added { device, listener } => {
+                    let channel_name = device.descriptor().channel_name.clone();
+                    devices.retain(|existing| existing.descriptor().channel_name != channel_name);
+                    // UNTESTED: Excess arrivals must not discard earlier changes, which would desynchronize enumeration.
+                    // Check a mixed hot-plug batch at the camera limit when changing this path.
+                    if usize::from(u8::MAX) <= devices.len() {
+                        tracing::warn!(channel = %channel_name, "Camera not advertised: redirected camera limit reached");
+                        continue;
+                    }
+                    attach_listener(&channel_name, listener);
+                    devices.push(device.clone());
+                    device_changes.push(DeviceChange::Added(device));
+                }
+                HotplugChange::Removed { channel_name } => {
+                    devices.retain(|device| {
+                        if device.descriptor().channel_name == channel_name {
+                            device.withdraw();
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    device_changes.push(DeviceChange::Removed(channel_name));
+                }
+            }
+        }
+        device_changes
+    }
+
+    pub(super) fn update_enumeration(
+        device_changes: Vec<DeviceChange>,
+        devices: &mut Vec<RedirectedDevice>,
+        channel_id: u32,
+        enumeration: &mut EnumerationClient,
+    ) -> Result<Option<DvcMessageBatch>, Box<crate::error::ffi::IronRdpError>> {
+        let mut messages: Vec<SvcMessage> = Vec::new();
+        for change in device_changes {
+            match change {
+                DeviceChange::Added(device) => {
+                    let channel_name = device.descriptor().channel_name.clone();
+                    match enumeration.add_device(device) {
+                        Ok(change_messages) => messages.extend(change_messages),
+                        Err(error) => {
+                            tracing::warn!(%error, channel = %channel_name, "Camera not advertised");
+                            let advertised = enumeration
+                                .advertised_channels()
+                                .any(|advertised| advertised == channel_name);
+                            if !advertised {
+                                devices.retain(|device| device.descriptor().channel_name != channel_name);
+                            }
+                        }
+                    }
+                }
+                DeviceChange::Removed(channel_name) => match enumeration.remove_device(&channel_name) {
+                    Ok(change_messages) => messages.extend(change_messages),
+                    Err(error) => {
+                        tracing::debug!(%error, channel = %channel_name, "Camera removal not advertised");
+                    }
+                },
+            }
+        }
+        if messages.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(DvcMessageBatch::try_new(channel_id, messages)?))
+        }
     }
 }
 
@@ -256,6 +346,7 @@ mod native {
         enumerate_cameras,
     };
 
+    use super::hotplug::{self, HotplugChange};
     use super::{CameraFailure, CameraSelection, sample_queue};
 
     pub(crate) struct CameraShared {
@@ -281,23 +372,8 @@ mod native {
     }
 
     struct CameraHotplug {
-        changes: Mutex<Vec<HotplugChange>>,
+        changes: Mutex<Vec<HotplugChange<MediaFoundationCamera>>>,
         selector: Mutex<CameraSelector>,
-    }
-
-    enum DeviceChange {
-        Added(RedirectedDevice),
-        Removed(String),
-    }
-
-    enum HotplugChange {
-        Added {
-            device: RedirectedDevice,
-            listener: DeviceChannelListener<MediaFoundationCamera>,
-        },
-        Removed {
-            channel_name: String,
-        },
     }
 
     struct CameraSelector {
@@ -505,77 +581,22 @@ mod native {
                 return Err("camera device channel name is already registered".into());
             }
 
-            let mut device_changes = Vec::with_capacity(changes.len());
-            {
+            let device_changes = {
                 let mut devices = lock(&camera.devices);
-                for change in changes {
-                    match change {
-                        HotplugChange::Added { device, listener } => {
-                            let channel_name = device.descriptor().channel_name.clone();
-                            devices.retain(|existing| existing.descriptor().channel_name != channel_name);
-                            // UNTESTED: Excess arrivals must not discard earlier changes, which would desynchronize enumeration.
-                            // Check a mixed hot-plug batch at the camera limit when changing this path.
-                            if usize::from(u8::MAX) <= devices.len() {
-                                tracing::warn!(channel = %channel_name, "Camera not advertised: redirected camera limit reached");
-                                continue;
-                            }
-                            drdynvc.attach_listener(listener);
-                            devices.push(device.clone());
-                            lock(&camera.device_channels).insert(channel_name);
-                            device_changes.push(DeviceChange::Added(device));
-                        }
-                        HotplugChange::Removed { channel_name } => {
-                            devices.retain(|device| {
-                                if device.descriptor().channel_name == channel_name {
-                                    device.withdraw();
-                                    false
-                                } else {
-                                    true
-                                }
-                            });
-                            device_changes.push(DeviceChange::Removed(channel_name));
-                        }
-                    }
-                }
-            }
+                hotplug::apply_device_changes(changes, &mut devices, |channel_name, listener| {
+                    drdynvc.attach_listener(listener);
+                    lock(&camera.device_channels).insert(channel_name.to_owned());
+                })
+            };
 
             let batch = if let Some(mut enumeration) = active_stage.get_dvc_mut::<EnumerationClient>() {
                 let channel_id = enumeration.channel_id();
-                let mut messages = Vec::new();
-                for change in device_changes {
-                    match change {
-                        DeviceChange::Added(device) => {
-                            let channel_name = device.descriptor().channel_name.clone();
-                            match enumeration.processor_mut().add_device(device) {
-                                Ok(change_messages) => messages.extend(change_messages),
-                                Err(error) => {
-                                    tracing::warn!(%error, channel = %channel_name, "Camera not advertised");
-                                    let advertised = enumeration
-                                        .processor_mut()
-                                        .advertised_channels()
-                                        .any(|advertised| advertised == channel_name);
-                                    if !advertised {
-                                        lock(&camera.devices)
-                                            .retain(|device| device.descriptor().channel_name != channel_name);
-                                    }
-                                }
-                            }
-                        }
-                        DeviceChange::Removed(channel_name) => {
-                            match enumeration.processor_mut().remove_device(&channel_name) {
-                                Ok(change_messages) => messages.extend(change_messages),
-                                Err(error) => {
-                                    tracing::debug!(%error, channel = %channel_name, "Camera removal not advertised");
-                                }
-                            }
-                        }
-                    }
-                }
-                if messages.is_empty() {
-                    None
-                } else {
-                    Some(DvcMessageBatch::try_new(channel_id, messages)?)
-                }
+                hotplug::update_enumeration(
+                    device_changes,
+                    &mut lock(&camera.devices),
+                    channel_id,
+                    enumeration.processor_mut(),
+                )?
             } else {
                 None
             };
@@ -754,9 +775,41 @@ pub mod ffi {
     }
 }
 
+#[cfg(all(test, not(windows)))]
+impl CameraShared {
+    pub(crate) fn fail_for_test(&self) {
+        let _ = self.failure.fail();
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use ironrdp::dvc::pdu::{CreateRequestPdu, DrdynvcDataPdu, DrdynvcServerPdu};
+    use ironrdp::dvc::{DrdynvcClient, DvcChannelListener as _, DvcProcessor as _};
+    use ironrdp::svc::SvcProcessor as _;
+    use ironrdp_core::{decode, encode_vec};
+    use ironrdp_rdpecam::client::{CameraBackend, DeviceChannelListener, RedirectedDevice, SampleUplinkWithLifetime};
+    use ironrdp_rdpecam::pdu::{
+        DeviceDescriptor, EnumerationPdu, ErrorCode, MediaType, PropertyDescription, PropertyId, PropertySet,
+        PropertyValue, ProtocolVersion, StartStreamInfo, StreamDescription,
+    };
+
+    use super::hotplug::{self, HotplugChange};
     use super::{CameraFailure, CameraSelection, sample_queue};
+
+    // oracle: regression https://github.com/Devolutions/IronRDP/pull/2567#discussion_r4761310751
+    #[cfg(windows)]
+    #[test]
+    fn camera_selection_preserves_spaces_in_identifiers() {
+        let mut selection = CameraSelection::default();
+        assert!(selection.add(" Camera ").is_ok());
+        assert!(selection.selects("link", " Camera "));
+        assert!(!selection.selects("link", "Camera"));
+        assert!(selection.add("   ").is_err());
+    }
 
     struct Sample {
         active: bool,
@@ -1019,5 +1072,218 @@ mod tests {
         };
 
         assert!(selection.is_enabled());
+    }
+
+    struct SyntheticCamera;
+
+    impl CameraBackend for SyntheticCamera {
+        fn activate(&mut self) -> Result<(), ErrorCode> {
+            Ok(())
+        }
+
+        fn deactivate(&mut self) -> Result<(), ErrorCode> {
+            Ok(())
+        }
+
+        fn streams(&mut self) -> Result<Vec<StreamDescription>, ErrorCode> {
+            Err(ErrorCode::OperationNotSupported)
+        }
+
+        fn media_types(&mut self, _stream_index: u8) -> Result<Vec<MediaType>, ErrorCode> {
+            Err(ErrorCode::OperationNotSupported)
+        }
+
+        fn current_media_type(&mut self, _stream_index: u8) -> Result<MediaType, ErrorCode> {
+            Err(ErrorCode::OperationNotSupported)
+        }
+
+        fn start_streams(
+            &mut self,
+            _streams: &[StartStreamInfo],
+            _sink: ironrdp_rdpecam::client::SampleSink,
+        ) -> Result<(), ErrorCode> {
+            Err(ErrorCode::OperationNotSupported)
+        }
+
+        fn stop_streams(&mut self) -> Result<(), ErrorCode> {
+            Err(ErrorCode::OperationNotSupported)
+        }
+
+        fn properties(&mut self) -> Result<Vec<PropertyDescription>, ErrorCode> {
+            Ok(Vec::new())
+        }
+
+        fn property_value(
+            &mut self,
+            _property_set: PropertySet,
+            _property_id: PropertyId,
+        ) -> Result<PropertyValue, ErrorCode> {
+            Err(ErrorCode::ItemNotFound)
+        }
+
+        fn set_property_value(
+            &mut self,
+            _property_set: PropertySet,
+            _property_id: PropertyId,
+            _value: PropertyValue,
+        ) -> Result<(), ErrorCode> {
+            Err(ErrorCode::OperationNotSupported)
+        }
+
+        fn shutdown(&mut self) {}
+    }
+
+    fn synthetic_listener(
+        device: &RedirectedDevice,
+        factory_calls: Arc<AtomicUsize>,
+    ) -> DeviceChannelListener<SyntheticCamera> {
+        let uplink: SampleUplinkWithLifetime = Arc::new(|_, _, _| Ok(()));
+        device.listener_with_lifetime(
+            move || {
+                factory_calls.fetch_add(1, Ordering::Relaxed);
+                Some(SyntheticCamera)
+            },
+            uplink,
+        )
+    }
+
+    fn selected_device(session: &ironrdp_rdpecam::CameraRedirectionSession, friendly_name: &str) -> RedirectedDevice {
+        session
+            .select_device(DeviceDescriptor::new(friendly_name.to_owned(), "RDCamera_Device_0".to_owned()).unwrap())
+            .unwrap()
+    }
+
+    fn negotiated_enumeration(
+        session: &ironrdp_rdpecam::CameraRedirectionSession,
+        devices: Vec<RedirectedDevice>,
+        channel_id: u32,
+    ) -> ironrdp_rdpecam::client::EnumerationClient {
+        let mut enumeration = session.enumeration_client(devices).unwrap();
+        enumeration.start(channel_id).unwrap();
+        let response = encode_vec(&EnumerationPdu::SelectVersionResponse(ProtocolVersion::V1)).unwrap();
+        enumeration.process(channel_id, &response).unwrap();
+        enumeration
+    }
+
+    fn open_synthetic_device_listener(drdynvc: &mut DrdynvcClient, channel_id: u32) {
+        let create = encode_vec(&DrdynvcServerPdu::Create(CreateRequestPdu::new(
+            channel_id,
+            "RDCamera_Device_0".to_owned(),
+        )))
+        .unwrap();
+        drdynvc.process(&create).unwrap();
+    }
+
+    fn decode_enumeration_batch(batch: ironrdp::dvc::DvcMessageBatch) -> Vec<EnumerationPdu> {
+        batch
+            .into_messages()
+            .into_iter()
+            .map(|message| {
+                let pdu = decode::<DrdynvcServerPdu>(&message.encode_unframed_pdu().unwrap()).unwrap();
+                let DrdynvcServerPdu::Data(DrdynvcDataPdu::Data(pdu)) = pdu else {
+                    panic!("enumeration updates fit in one DVC data PDU");
+                };
+                decode::<EnumerationPdu>(pdu.data()).unwrap()
+            })
+            .collect()
+    }
+
+    // oracle: regression https://github.com/Devolutions/IronRDP/pull/2567#discussion_r4761310860
+    #[test]
+    fn hotplug_replug_updates_open_enumeration_and_replaces_listener() {
+        let session = ironrdp_rdpecam::CameraRedirectionSession::new();
+        let old_device = selected_device(&session, "Original camera");
+        let old_listener = synthetic_listener(&old_device, Arc::new(AtomicUsize::new(0)));
+        let old_probe = synthetic_listener(&old_device, Arc::new(AtomicUsize::new(0)));
+        let channel_name = old_device.descriptor().channel_name.clone();
+        let mut devices = vec![old_device];
+        let mut drdynvc = DrdynvcClient::new();
+        drdynvc.attach_listener(old_listener);
+        let mut enumeration = negotiated_enumeration(&session, devices.clone(), 41);
+        assert!(old_probe.is_available());
+
+        let replacement = selected_device(&session, "Replugged camera");
+        let new_factory_calls = Arc::new(AtomicUsize::new(0));
+        let replacement_listener = synthetic_listener(&replacement, Arc::clone(&new_factory_calls));
+        let changes = vec![
+            HotplugChange::Removed {
+                channel_name: channel_name.clone(),
+            },
+            HotplugChange::Added {
+                device: replacement.clone(),
+                listener: replacement_listener,
+            },
+        ];
+        let device_changes = hotplug::apply_device_changes(changes, &mut devices, |_, listener| {
+            drdynvc.attach_listener(listener);
+        });
+
+        assert!(!old_probe.is_available());
+        assert_eq!(
+            devices
+                .iter()
+                .map(|device| device.descriptor().display_name.as_str())
+                .collect::<Vec<_>>(),
+            ["Replugged camera"]
+        );
+        assert!(drdynvc.has_channel_name(&channel_name));
+
+        let batch = hotplug::update_enumeration(device_changes, &mut devices, 41, &mut enumeration)
+            .unwrap_or_else(|_| panic!("updating the open enumeration succeeds"))
+            .unwrap_or_else(|| panic!("replugging an advertised camera emits enumeration updates"));
+        assert_eq!(
+            decode_enumeration_batch(batch),
+            [
+                EnumerationPdu::DeviceRemoved {
+                    version: ProtocolVersion::V1,
+                    channel_name,
+                },
+                EnumerationPdu::DeviceAdded {
+                    version: ProtocolVersion::V1,
+                    device: replacement.descriptor().clone(),
+                },
+            ]
+        );
+        assert_eq!(
+            enumeration.advertised_channels().collect::<Vec<_>>(),
+            ["RDCamera_Device_0"]
+        );
+
+        open_synthetic_device_listener(&mut drdynvc, 42);
+        assert_eq!(new_factory_calls.load(Ordering::Relaxed), 1);
+    }
+
+    // oracle: regression https://github.com/Devolutions/IronRDP/pull/2567#discussion_r4761310860
+    #[test]
+    fn hotplug_while_enumeration_is_closed_is_advertised_on_reopen() {
+        let session = ironrdp_rdpecam::CameraRedirectionSession::new();
+        let mut drdynvc = DrdynvcClient::new();
+        let mut devices = Vec::new();
+        let mut closed_enumeration = negotiated_enumeration(&session, Vec::new(), 41);
+        ironrdp::dvc::DvcProcessor::close(&mut closed_enumeration, 41);
+
+        let camera = selected_device(&session, "Synthetic camera");
+        let factory_calls = Arc::new(AtomicUsize::new(0));
+        let listener = synthetic_listener(&camera, Arc::clone(&factory_calls));
+        let device_changes = hotplug::apply_device_changes(
+            vec![HotplugChange::Added {
+                device: camera.clone(),
+                listener,
+            }],
+            &mut devices,
+            |_, listener| {
+                drdynvc.attach_listener(listener);
+            },
+        );
+        drop(device_changes);
+        assert!(drdynvc.has_channel_name(&camera.descriptor().channel_name));
+
+        let reopened = negotiated_enumeration(&session, devices, 43);
+        assert_eq!(
+            reopened.advertised_channels().collect::<Vec<_>>(),
+            ["RDCamera_Device_0"]
+        );
+        open_synthetic_device_listener(&mut drdynvc, 44);
+        assert_eq!(factory_calls.load(Ordering::Relaxed), 1);
     }
 }
