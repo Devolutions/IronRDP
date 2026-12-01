@@ -75,3 +75,34 @@ fn the_largest_unfragmented_message_uses_a_data_pdu() {
     };
     assert_eq!(data.data(), payload);
 }
+
+// oracle: spec MS-RDPEDYC §2.2.3.1 and §2.2.3.2.
+#[test]
+fn encoded_batch_addresses_all_fragments_to_the_requested_channel() {
+    let payload = vec![0x42; DrdynvcDataPdu::MAX_DATA_SIZE + 1];
+    let batch = ironrdp_dvc::DvcMessageBatch::encode(
+        0x1234,
+        vec![Box::new(TestPayload(payload.clone()))],
+        ironrdp_svc::ChannelFlags::empty(),
+    )
+    .unwrap();
+    assert_eq!(batch.channel_id(), 0x1234);
+    assert_eq!(batch.messages().len(), 2);
+    let mut decoded_payload = Vec::new();
+    for (index, message) in batch.messages().iter().enumerate() {
+        let wire = message.encode_unframed_pdu().unwrap();
+        let DrdynvcClientPdu::Data(pdu) = ironrdp_core::decode::<DrdynvcClientPdu>(&wire).unwrap() else {
+            panic!("batch contains a non-data PDU");
+        };
+        assert_eq!(pdu.channel_id(), 0x1234);
+        match pdu {
+            DrdynvcDataPdu::DataFirst(first) if index == 0 => {
+                assert_eq!(first.length(), u32::try_from(payload.len()).unwrap());
+                decoded_payload.extend_from_slice(first.data());
+            }
+            DrdynvcDataPdu::Data(data) if index != 0 => decoded_payload.extend_from_slice(data.data()),
+            _ => panic!("unexpected fragment"),
+        }
+    }
+    assert_eq!(decoded_payload, payload);
+}

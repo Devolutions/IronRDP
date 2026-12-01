@@ -147,9 +147,8 @@ mod sample_queue {
         )
     }
 
-    pub(super) fn message_charge<T>(messages: &Vec<SvcMessage>) -> Option<usize> {
-        let base = messages
-            .capacity()
+    pub(super) fn message_charge<T>(messages: &[SvcMessage], capacity: usize) -> Option<usize> {
+        let base = capacity
             .checked_mul(size_of::<SvcMessage>())?
             .checked_add(size_of::<Queued<T>>())?;
         messages.iter().try_fold(base, |total, message| {
@@ -442,10 +441,12 @@ mod native {
         }
 
         let (sample_sender, sample_receiver) = sample_queue::channel(sample_queue::CAPACITY, sample_queue::BYTE_LIMIT);
-        let uplink: SampleUplinkWithLifetime = Arc::new(move |channel_id, messages, lifetime| {
-            let charge = sample_queue::message_charge::<(SampleLifetime, DvcMessageBatch)>(&messages)
-                .ok_or_else(|| pdu_other_err!("camera sample queue charge overflow"))?;
-            let batch = DvcMessageBatch::try_new(channel_id, messages)?;
+        let uplink: SampleUplinkWithLifetime = Arc::new(move |batch, lifetime| {
+            let charge = sample_queue::message_charge::<(SampleLifetime, DvcMessageBatch)>(
+                batch.messages(),
+                batch.message_capacity(),
+            )
+            .ok_or_else(|| pdu_other_err!("camera sample queue charge overflow"))?;
             sample_sender.send((lifetime, batch), charge)
         });
         let session = CameraRedirectionSession::new();
@@ -984,7 +985,7 @@ mod tests {
             messages.push(SvcMessage::from(DrdynvcDataPdu::Data(DataPdu::new(1, vec![0; size]))));
             remaining -= size;
         }
-        let charge = sample_queue::message_charge::<()>(&messages).unwrap();
+        let charge = sample_queue::message_charge::<()>(&messages, messages.capacity()).unwrap();
         assert!(charge <= sample_queue::BYTE_LIMIT);
     }
 
@@ -1108,7 +1109,7 @@ mod tests {
         device: &RedirectedDevice,
         factory_calls: Arc<AtomicUsize>,
     ) -> DeviceChannelListener<SyntheticCamera> {
-        let uplink: SampleUplinkWithLifetime = Arc::new(|_, _, _| Ok(()));
+        let uplink: SampleUplinkWithLifetime = Arc::new(|_, _| Ok(()));
         device.listener_with_lifetime(
             move || {
                 factory_calls.fetch_add(1, Ordering::Relaxed);

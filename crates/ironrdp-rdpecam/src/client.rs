@@ -9,7 +9,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use ironrdp_core::{AsAny, decode, impl_as_any, invalid_field_err};
-use ironrdp_dvc::{DvcChannelListener, DvcClientProcessor, DvcMessage, DvcProcessor, encode_dvc_messages};
+use ironrdp_dvc::{
+    DvcChannelListener, DvcClientProcessor, DvcMessage, DvcMessageBatch, DvcProcessor, encode_dvc_messages,
+};
 use ironrdp_pdu::{PduResult, encode_err, pdu_other_err};
 use ironrdp_svc::{ChannelFlags, SvcMessage};
 use tracing::{debug, trace, warn};
@@ -32,7 +34,7 @@ pub type SampleUplink = Arc<dyn Fn(u32, Vec<SvcMessage>) -> PduResult<()> + Send
 /// Callback that preserves the lifetime of a queued sample response.
 ///
 /// Check the lifetime before sending a queued response, while serializing that check with DVC processing.
-pub type SampleUplinkWithLifetime = Arc<dyn Fn(u32, Vec<SvcMessage>, SampleLifetime) -> PduResult<()> + Send + Sync>;
+pub type SampleUplinkWithLifetime = Arc<dyn Fn(DvcMessageBatch, SampleLifetime) -> PduResult<()> + Send + Sync>;
 
 /// The stream and channel lifetimes associated with a sample response.
 #[derive(Clone, Debug)]
@@ -171,7 +173,7 @@ impl RedirectedDevice {
     {
         self.listener_with_lifetime(
             factory,
-            Arc::new(move |channel_id, messages, _| uplink(channel_id, messages)),
+            Arc::new(move |batch, _| uplink(batch.channel_id(), batch.into_messages())),
         )
     }
 
@@ -606,9 +608,9 @@ impl SampleSink {
                 && matches!(pdu, DevicePdu::SampleResponse { .. }),
         };
         let message = DeviceMessage::new(self.inner.version, pdu);
-        let result = encode_dvc_messages(channel_id, vec![Box::new(message)], ChannelFlags::empty())
+        let result = DvcMessageBatch::encode(channel_id, vec![Box::new(message)], ChannelFlags::empty())
             .map_err(|error| encode_err!(error))
-            .and_then(|messages| (self.inner.uplink)(channel_id, messages, lifetime.clone()));
+            .and_then(|batch| (self.inner.uplink)(batch, lifetime.clone()));
         match result {
             Ok(()) => SampleDelivery::Sent,
             Err(error) => {
@@ -747,7 +749,7 @@ where
         Self::new_with_lifetime(
             device,
             backend,
-            Arc::new(move |channel_id, messages, _| uplink(channel_id, messages)),
+            Arc::new(move |batch, _| uplink(batch.channel_id(), batch.into_messages())),
         )
     }
 

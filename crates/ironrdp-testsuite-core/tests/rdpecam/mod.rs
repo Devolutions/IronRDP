@@ -523,8 +523,8 @@ fn closing_a_sample_channel_discards_its_pending_requests_even_when_the_id_is_re
 fn queued_sample_lifetimes_end_when_streams_stop_or_are_replaced() {
     let queued = Arc::new(Mutex::new(Vec::new()));
     let received = Arc::clone(&queued);
-    let uplink = Arc::new(move |_channel, _messages, lifetime| {
-        received.lock().unwrap().push(lifetime);
+    let uplink = Arc::new(move |batch: ironrdp_dvc::DvcMessageBatch, lifetime| {
+        received.lock().unwrap().push((batch.channel_id(), lifetime));
         Ok(())
     });
     let device = negotiated_device(ProtocolVersion::V2);
@@ -539,22 +539,24 @@ fn queued_sample_lifetimes_end_when_streams_stop_or_are_replaced() {
     exchange(&mut client, 7, DevicePdu::SampleRequest(0));
     let first = client.with_backend(|backend| backend.sink.clone()).unwrap().unwrap();
     assert_eq!(first.send_sample(0, vec![0x55; 12]), SampleDelivery::Sent);
-    assert!(queued.lock().unwrap()[0].is_active());
+    // oracle: spec MS-RDPEDYC §2.2.3.2.
+    assert_eq!(queued.lock().unwrap()[0].0, 7);
+    assert!(queued.lock().unwrap()[0].1.is_active());
 
     client.with_backend(|backend| backend.fail_next_start = true);
     assert_eq!(
         exchange(&mut client, 7, start.clone()),
         Some(DevicePdu::ErrorResponse(ErrorCode::Unexpected))
     );
-    assert!(queued.lock().unwrap()[0].is_active());
+    assert!(queued.lock().unwrap()[0].1.is_active());
     exchange(&mut client, 7, start);
-    assert!(!queued.lock().unwrap()[0].is_active());
+    assert!(!queued.lock().unwrap()[0].1.is_active());
     exchange(&mut client, 7, DevicePdu::SampleRequest(0));
     let second = client.with_backend(|backend| backend.sink.clone()).unwrap().unwrap();
     assert_eq!(second.send_sample(0, vec![0x55; 12]), SampleDelivery::Sent);
-    assert!(queued.lock().unwrap()[1].is_active());
+    assert!(queued.lock().unwrap()[1].1.is_active());
     exchange(&mut client, 7, DevicePdu::StopStreamsRequest);
-    assert!(!queued.lock().unwrap()[1].is_active());
+    assert!(!queued.lock().unwrap()[1].1.is_active());
 }
 
 // oracle: regression https://github.com/Devolutions/IronRDP/pull/2567#discussion_r4759931907
@@ -562,7 +564,7 @@ fn queued_sample_lifetimes_end_when_streams_stop_or_are_replaced() {
 fn queued_sample_lifetime_ends_on_channel_close_even_if_the_id_is_reused() {
     let queued = Arc::new(Mutex::new(Vec::new()));
     let received = Arc::clone(&queued);
-    let uplink = Arc::new(move |_channel, _messages, lifetime| {
+    let uplink = Arc::new(move |_batch, lifetime| {
         received.lock().unwrap().push(lifetime);
         Ok(())
     });
@@ -604,7 +606,7 @@ fn queued_sample_lifetime_ends_on_channel_close_even_if_the_id_is_reused() {
 fn closed_channel_h264_picture_is_lost_until_the_stream_stops() {
     let queued = Arc::new(Mutex::new(Vec::new()));
     let received = Arc::clone(&queued);
-    let uplink = Arc::new(move |_channel, _messages, lifetime| {
+    let uplink = Arc::new(move |_batch, lifetime| {
         received.lock().unwrap().push(lifetime);
         Ok(())
     });
@@ -687,7 +689,7 @@ fn sample_enqueued_during_channel_close_has_an_expired_lifetime() {
     let resume_rx = Mutex::new(resume_rx);
     let queued = Arc::new(Mutex::new(Vec::new()));
     let received = Arc::clone(&queued);
-    let uplink = Arc::new(move |_channel, _messages, lifetime| {
+    let uplink = Arc::new(move |_batch, lifetime| {
         entered_tx.send(()).unwrap();
         resume_rx.lock().unwrap().recv().unwrap();
         received.lock().unwrap().push(lifetime);
@@ -1080,7 +1082,7 @@ fn removing_a_camera_stops_capture_and_invalidates_queued_samples_without_anothe
 
     let queued = Arc::new(Mutex::new(Vec::new()));
     let received = Arc::clone(&queued);
-    let uplink = Arc::new(move |_channel, _messages, lifetime| {
+    let uplink = Arc::new(move |_batch, lifetime| {
         received.lock().unwrap().push(lifetime);
         Ok(())
     });
@@ -1121,7 +1123,7 @@ fn enumeration_close_stops_shared_capture_and_invalidates_queued_samples() {
 
     let queued = Arc::new(Mutex::new(Vec::new()));
     let received = Arc::clone(&queued);
-    let uplink = Arc::new(move |_channel, _messages, lifetime| {
+    let uplink = Arc::new(move |_batch, lifetime| {
         received.lock().unwrap().push(lifetime);
         Ok(())
     });
@@ -1175,7 +1177,7 @@ fn withdrawing_a_camera_without_an_enumeration_channel_stops_capture() {
 
     let queued = Arc::new(Mutex::new(Vec::new()));
     let received = Arc::clone(&queued);
-    let uplink = Arc::new(move |_channel, _messages, lifetime| {
+    let uplink = Arc::new(move |_batch, lifetime| {
         received.lock().unwrap().push(lifetime);
         Ok(())
     });
@@ -1248,7 +1250,7 @@ fn sample_enqueued_during_camera_removal_has_an_expired_lifetime() {
     let resume_rx = Mutex::new(resume_rx);
     let queued = Arc::new(Mutex::new(Vec::new()));
     let received = Arc::clone(&queued);
-    let uplink = Arc::new(move |_channel, _messages, lifetime| {
+    let uplink = Arc::new(move |_batch, lifetime| {
         entered_tx.send(()).unwrap();
         resume_rx.lock().unwrap().recv().unwrap();
         received.lock().unwrap().push(lifetime);
