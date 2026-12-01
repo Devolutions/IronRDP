@@ -2039,3 +2039,42 @@ fn egfx_server_and_bridge_bound_inbound_dvc_messages() {
     let bridge = GfxDvcBridge::new(Arc::new(Mutex::new(server)));
     assert_eq!(bridge.max_message_size(), expected);
 }
+
+// oracle: spec MS-RDPEGFX §2.2.2.20
+#[test]
+fn surface_mapped_to_a_window_is_announced_with_its_window_and_size() {
+    let mut server = GraphicsPipelineServer::new(Box::new(TestHandler::new()));
+    let client_caps_pdu = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[CapabilitySet::V10 {
+        flags: CapabilitiesV10Flags::SMALL_CACHE,
+    }]));
+    server
+        .process(0, &encode_pdu(&client_caps_pdu))
+        .expect("process capabilities");
+    let surface_id = server.create_surface(400, 300).expect("create surface");
+    server.drain_output();
+
+    assert!(server.map_surface_to_window(surface_id, 0x1_0000_0007, 400, 300));
+
+    let output = server.drain_output();
+    assert_eq!(output.len(), 1);
+    let encoded = encode_vec(output[0].as_ref()).expect("encode DVC message");
+    let mut decoded = Vec::new();
+    Decompressor::new()
+        .decompress(&encoded, &mut decoded)
+        .expect("decompress MapSurfaceToWindow");
+    let GfxPdu::MapSurfaceToWindow(map) = GfxPdu::decode(&mut ReadCursor::new(&decoded)).expect("decode PDU") else {
+        panic!("expected MapSurfaceToWindow");
+    };
+    assert_eq!(
+        (map.surface_id, map.window_id, map.mapped_width, map.mapped_height),
+        (surface_id, 0x1_0000_0007, 400, 300)
+    );
+}
+
+#[test]
+fn an_unknown_surface_is_not_mapped_to_a_window() {
+    let mut server = GraphicsPipelineServer::new(Box::new(TestHandler::new()));
+
+    assert!(!server.map_surface_to_window(9, 1, 10, 10));
+    assert!(server.drain_output().is_empty());
+}

@@ -75,8 +75,8 @@ use crate::pdu::{
     CapabilitiesAdvertisePdu, CapabilitiesConfirmPdu, CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags,
     CapabilitiesV103Flags, CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet, Codec1Type, Codec2Type,
     CreateSurfacePdu, DeleteSurfacePdu, Encoding, EndFramePdu, FrameAcknowledgePdu, GfxPdu, MapSurfaceToOutputPdu,
-    PixelFormat, QoeFrameAcknowledgePdu, ResetGraphicsPdu, StartFramePdu, Timestamp, WireToSurface1Pdu,
-    WireToSurface2Pdu, encode_avc420_bitmap_stream,
+    MapSurfaceToWindowPdu, PixelFormat, QoeFrameAcknowledgePdu, ResetGraphicsPdu, StartFramePdu, Timestamp,
+    WireToSurface1Pdu, WireToSurface2Pdu, encode_avc420_bitmap_stream,
 };
 
 // ============================================================================
@@ -1457,6 +1457,38 @@ impl GraphicsPipelineServer {
             }));
 
         debug!(surface_id, origin_x, origin_y, "Mapped surface to output");
+        true
+    }
+
+    /// Present a surface in a RemoteApp window instead of on the output, as Enhanced RemoteApp
+    /// does ([MS-RDPEGFX] 2.2.2.20 RDPGFX_MAP_SURFACE_TO_WINDOW_PDU).
+    ///
+    /// `mapped_width` and `mapped_height` are the part of the surface the window shows.
+    ///
+    /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/2ec1357c-ee65-4d9b-89f3-8fc49348c92a
+    pub fn map_surface_to_window(
+        &mut self,
+        surface_id: u16,
+        window_id: u64,
+        mapped_width: u32,
+        mapped_height: u32,
+    ) -> bool {
+        if !self.surfaces.contains(surface_id) {
+            return false;
+        }
+
+        self.output_queue
+            .push_back(GfxPdu::MapSurfaceToWindow(MapSurfaceToWindowPdu {
+                surface_id,
+                window_id,
+                mapped_width,
+                mapped_height,
+            }));
+
+        debug!(
+            surface_id,
+            window_id, mapped_width, mapped_height, "Mapped surface to window"
+        );
         true
     }
 
