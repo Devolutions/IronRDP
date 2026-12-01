@@ -765,6 +765,61 @@ fn a_yuv_picture_is_converted_with_the_rdp_transform() {
     assert_eq!(*captured.lock().unwrap(), [255, 81, 128, 255]);
 }
 
+/// A YUV picture paints only its region rectangle, converted from the matching columns.
+// oracle: spec MS-RDPEGFX §2.2.4.4.1 (regionRects are the parts of the picture the client copies)
+#[test]
+fn a_yuv_picture_paints_only_its_region_rectangle() {
+    struct HalfWhite;
+    impl H264Decoder for HalfWhite {
+        fn decode(&mut self, _data: &[u8]) -> DecoderResult<DecodedFrame> {
+            Err(DecoderError::msg("planes only"))
+        }
+
+        fn submit(&mut self, _data: &[u8]) -> DecoderResult<DecodeStatus> {
+            let luma = (0..16).flat_map(|_| [[0; 8], [255; 8]].concat()).collect();
+            let picture = Yuv420Frame::new(16, 16, luma, 16, vec![128; 64], vec![128; 64], 8)?;
+            Ok(DecodeStatus::Ready(picture.into()))
+        }
+    }
+    type Updates = Arc<Mutex<Vec<(ExclusiveRectangle, Vec<u8>)>>>;
+    struct Capture(Updates);
+    impl GraphicsPipelineHandler for Capture {
+        fn on_bitmap_updated(&mut self, update: &BitmapUpdate) {
+            let pixels = update.data.chunks_exact(4).map(|pixel| pixel[0]).collect();
+            self.0
+                .lock()
+                .unwrap()
+                .push((update.destination_rectangle.clone(), pixels));
+        }
+    }
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let mut client = GraphicsPipelineClient::new(Box::new(Capture(Arc::clone(&captured))), Some(Box::new(HalfWhite)));
+    client.start(0).expect("capabilities advertisement");
+    let right_half = GfxPdu::WireToSurface1(WireToSurface1Pdu {
+        surface_id: 1,
+        codec_id: Codec1Type::Avc420,
+        pixel_format: PixelFormat::XRgb,
+        destination_rectangle: full_surface(),
+        bitmap_data: encode_avc420_bitmap_stream(&[Avc420Region::new(8, 4, 16, 6, 22, 100)], &[0, 0, 0, 1, 0x65, 1]),
+    });
+    send(&mut client, &[confirm(), create_surface(1), right_half]);
+
+    let captured = captured.lock().unwrap();
+    let [(rectangle, reds)] = captured.as_slice() else {
+        panic!("one update expected, got {}", captured.len());
+    };
+    assert_eq!(
+        *rectangle,
+        ExclusiveRectangle {
+            left: 8,
+            top: 4,
+            right: 16,
+            bottom: 6
+        }
+    );
+    assert_eq!(*reds, vec![255; 16]);
+}
+
 /// Large pictures other surfaces' decoders returned while the oldest surface's picture is pending
 /// count against the budget, so they give the pending picture up instead of piling up unpolled.
 // oracle: mutant pictures returned behind a pending one of another decoder left uncounted
