@@ -39,7 +39,7 @@ use ironrdp::server::{
 };
 use ironrdp::session::image::DecodedImage;
 use ironrdp::session::{self, ActiveStage, ActiveStageBuilder, ActiveStageOutput};
-use ironrdp::svc::{StaticChannelSet, SvcMessage, SvcProcessor, SvcServerProcessor};
+use ironrdp::svc::{StaticChannelSet, SvcMessage, SvcProcessor, SvcProcessorMessages, SvcServerProcessor};
 use ironrdp_async::{Framed, FramedWrite as _};
 use ironrdp_bulk::{BulkCompressor, CompressionType as BulkCompressionType, flags as bulk_flags};
 use ironrdp_core::{ReadCursor, decode, decode_cursor};
@@ -53,10 +53,27 @@ use ironrdp_rdpdr::pdu::efs::{
 };
 use ironrdp_rdpdr::pdu::esc::{ScardCall, ScardIoCtlCode};
 use ironrdp_rdpdr::{Rdpdr, RdpdrBackend, RdpdrBackendFactory, RdpdrBackendProduct, RdpdrDrive};
-use ironrdp_server::{GfxContext, GfxServerFactory, MAX_FASTPATH_UPDATE_SIZE, ServerEventSender};
+use ironrdp_rdpeusb::client::{
+    DeviceManagerBackend, UrbdrcControlClient, UrbdrcDeviceBackend, UrbdrcDeviceClient, UrbdrcListener,
+};
+use ironrdp_rdpeusb::io::device::{
+    DeviceInfo, UsbClassCodes, UsbConnectionSpeed, UsbDeviceDescriptorInfo, UsbDeviceLocation,
+};
+use ironrdp_rdpeusb::io::{
+    DeviceText, InternalIoControlPacket, IoControlCompletionResult, IoControlPacket, RequestId,
+    TransferInCompletionResult, TransferInPacket, TransferOutCompletionResult, TransferOutPacket,
+};
+use ironrdp_rdpeusb::pdu::completion::ts_urb_result::{TsUrbResult, TsUrbResultHeader};
+use ironrdp_server::{
+    DeviceFactory, GfxContext, GfxServerFactory, MAX_FASTPATH_UPDATE_SIZE, RdpUsbDeviceAnnounceInfo, ServerEventSender,
+    UsbDeviceHandle, UsbRedirDevice, UsbRequestCompletion,
+};
 use ironrdp_testsuite_extra as _;
 use ironrdp_tls::TlsStream;
 use ironrdp_tokio::TokioStream;
+use ironrdp_usb::BcdVersion;
+use ironrdp_usb::control::{GetDescriptorRequest, Recipient};
+use ironrdp_usb::descriptor::descriptor_type;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -930,6 +947,323 @@ async fn test_echo_virtual_channel_end_to_end() {
             assert_eq!(measurement.payload, echo_payload);
             // oracle: spec MS-RDPEDYC §2.2.2.2
             assert!(echo_handle.is_channel_open(), "the client accepted the ECHO channel");
+
+            (stage, framed)
+        },
+    )
+    .await
+}
+
+/// Client side of the redirected test device: what the URBDRC listener assigned, and the
+/// transfer-in requests the device received, in arrival order.
+#[derive(Default)]
+struct UsbClientState {
+    capability_exchanged: bool,
+    control_channel: Option<u32>,
+    device_channel: Option<u32>,
+    transfer_in_requests: Vec<RequestId>,
+}
+
+type SharedUsbClientState = Arc<StdMutex<UsbClientState>>;
+
+/// Hands the test device to the first device channel the server creates.
+struct TestUsbDeviceManager {
+    state: SharedUsbClientState,
+    device: Option<Box<dyn UrbdrcDeviceBackend>>,
+}
+
+impl DeviceManagerBackend for TestUsbDeviceManager {
+    fn control_channel_assigned(&mut self, channel_id: u32) {
+        self.state.lock().unwrap().control_channel = Some(channel_id);
+    }
+
+    fn take_device_for_channel(&mut self, channel_id: u32) -> Option<Box<dyn UrbdrcDeviceBackend>> {
+        self.state.lock().unwrap().device_channel = Some(channel_id);
+        self.device.take()
+    }
+}
+
+/// A device that leaves every request pending, so the test decides when each one completes.
+struct TestUsbDevice(SharedUsbClientState);
+
+impl UrbdrcDeviceBackend for TestUsbDevice {
+    fn device_info(&mut self, _: u32) -> pdu::PduResult<DeviceInfo> {
+        Ok(DeviceInfo {
+            location: UsbDeviceLocation {
+                bus_number: 1,
+                address: 1,
+                port_numbers: vec![1],
+            },
+            descriptor: UsbDeviceDescriptorInfo {
+                vendor_id: 0x1234,
+                product_id: 0x5678,
+                device_version: 0x0100,
+                usb_version: BcdVersion::from_raw(0x0200),
+                class_codes: UsbClassCodes::PER_INTERFACE,
+                num_configurations: 1,
+            },
+            active_config: None,
+            speed: UsbConnectionSpeed::Full,
+            isochronous: false,
+        })
+    }
+
+    fn cancel_request(&mut self, _: RequestId, _: u32) {}
+
+    fn query_device_text(&mut self, _: u32, _: u32, _: u32) -> pdu::PduResult<DeviceText> {
+        Ok(DeviceText {
+            hresult: 0,
+            description: String::new(),
+        })
+    }
+
+    fn io_control(
+        &mut self,
+        _: u32,
+        _: RequestId,
+        _: IoControlPacket,
+    ) -> pdu::PduResult<Option<IoControlCompletionResult>> {
+        Ok(None)
+    }
+
+    fn internal_io_control(
+        &mut self,
+        _: u32,
+        _: RequestId,
+        _: InternalIoControlPacket,
+    ) -> pdu::PduResult<Option<IoControlCompletionResult>> {
+        Ok(None)
+    }
+
+    fn transfer_in(
+        &mut self,
+        _: u32,
+        request_id: RequestId,
+        _: TransferInPacket,
+    ) -> pdu::PduResult<Option<TransferInCompletionResult>> {
+        self.0.lock().unwrap().transfer_in_requests.push(request_id);
+        Ok(None)
+    }
+
+    fn transfer_out(
+        &mut self,
+        _: u32,
+        _: RequestId,
+        _: TransferOutPacket,
+    ) -> pdu::PduResult<Option<TransferOutCompletionResult>> {
+        Ok(None)
+    }
+
+    fn transfer_out_no_ack(&mut self, _: u32, _: RequestId, _: TransferOutPacket) -> pdu::PduResult<()> {
+        Ok(())
+    }
+
+    fn retract(&mut self, _: u32) -> pdu::PduResult<()> {
+        Ok(())
+    }
+}
+
+/// Passes the handle of each device the client announces to the test.
+struct TestUsbFactory(UnboundedSender<UsbDeviceHandle>);
+
+impl DeviceFactory for TestUsbFactory {
+    fn create_device(&mut self) -> Option<Box<dyn UsbRedirDevice>> {
+        Some(Box::new(TestUsbServerDevice(self.0.clone())))
+    }
+}
+
+struct TestUsbServerDevice(UnboundedSender<UsbDeviceHandle>);
+
+impl UsbRedirDevice for TestUsbServerDevice {
+    fn device_added(&mut self, info: RdpUsbDeviceAnnounceInfo) {
+        self.0.send(info.usb_handle).unwrap();
+    }
+
+    fn device_text(&mut self, _: DeviceText) {}
+}
+
+/// Logs `label` when the completion it waits on wakes it.
+struct WakeRecorder {
+    label: &'static str,
+    log: Arc<StdMutex<Vec<&'static str>>>,
+    woken: Arc<tokio::sync::Notify>,
+}
+
+impl std::task::Wake for WakeRecorder {
+    fn wake(self: Arc<Self>) {
+        self.log.lock().unwrap().push(self.label);
+        self.woken.notify_one();
+    }
+}
+
+/// Serves the client session until `ready` yields a value, or five seconds pass.
+async fn serve_until<T>(
+    stage: &mut ActiveStage,
+    framed: &mut Framed<TokioStream<TlsStream<TcpStream>>>,
+    mut ready: impl FnMut() -> Option<T>,
+) -> T {
+    let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(value) = ready() {
+            return value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the session did not reach the expected state"
+        );
+        serve_one_pdu(stage, framed, &mut image).await;
+    }
+}
+
+/// Sends `messages` on the DRDYNVC channel `channel_id`.
+async fn send_dvc_messages(
+    stage: &ActiveStage,
+    framed: &mut Framed<TokioStream<TlsStream<TcpStream>>>,
+    channel_id: u32,
+    messages: Vec<DvcMessage>,
+) {
+    let messages = ironrdp_dvc::encode_dvc_messages(channel_id, messages, ironrdp::svc::ChannelFlags::empty())
+        .expect("encode DVC messages");
+    let frame = stage
+        .process_svc_processor_messages(SvcProcessorMessages::<DrdynvcClient>::new(messages))
+        .expect("frame DVC messages");
+    framed.write_all(&frame).await.expect("write DVC messages");
+}
+
+fn usb_descriptor_request() -> GetDescriptorRequest {
+    GetDescriptorRequest {
+        recipient: Recipient::DEVICE,
+        descriptor_type: descriptor_type::DEVICE,
+        descriptor_index: 0,
+        index: 0,
+        requested_length: 18,
+    }
+}
+
+/// A successful transfer-in completion returning `data`.
+fn usb_transfer_in_completion(data: &[u8]) -> TransferInCompletionResult {
+    TransferInCompletionResult {
+        ts_urb_result: TsUrbResult {
+            header: TsUrbResultHeader {
+                usbd_status: 0, // USBD_STATUS_SUCCESS
+            },
+            payload: None,
+        },
+        hresult: 0, // S_OK
+        output_buffer: data.to_vec(),
+    }
+}
+
+fn usb_descriptor(completion: ServerResult<UsbRequestCompletion>) -> Vec<u8> {
+    let Ok(UsbRequestCompletion::Descriptor(Ok(data))) = completion else {
+        unreachable!("the completion is a successful descriptor: {completion:?}");
+    };
+    data
+}
+
+// oracle: mutant USB completions of one device made ready out of the order the client sends them, held back behind
+// requests submitted earlier, or delivered to another request.
+#[tokio::test]
+async fn usb_completions_become_ready_in_the_order_the_client_sends_them() {
+    let state = SharedUsbClientState::default();
+    let listener = UrbdrcListener::new(
+        Box::new({
+            let state = Arc::clone(&state);
+            move || {
+                state.lock().unwrap().capability_exchanged = true;
+                Ok(Vec::new())
+            }
+        }),
+        Box::new(TestUsbDeviceManager {
+            state: Arc::clone(&state),
+            device: Some(Box::new(TestUsbDevice(Arc::clone(&state)))),
+        }),
+    );
+    let (handle_tx, mut handle_rx) = mpsc::unbounded_channel();
+
+    client_server_with_display(
+        |rx| TestDisplay {
+            rx,
+            offers_display_control: true,
+        },
+        None,
+        default_client_config(),
+        Vec::new(),
+        TestServerOptions {
+            usb_factory: Some(Box::new(TestUsbFactory(handle_tx))),
+            ..Default::default()
+        },
+        |connector| connector.with_static_channel(DrdynvcClient::new().with_listener(listener)),
+        move |mut stage, _activation_factory, mut framed, display_tx, _echo_handle| async move {
+            let _display_tx = display_tx;
+
+            let control_channel = serve_until(&mut stage, &mut framed, || {
+                let state = state.lock().unwrap();
+                state.capability_exchanged.then(|| state.control_channel.unwrap())
+            })
+            .await;
+            let announcement = stage
+                .get_svc_processor_mut::<DrdynvcClient>()
+                .unwrap()
+                .get_dvc_by_channel_id::<UrbdrcControlClient>(control_channel)
+                .unwrap()
+                .processor()
+                .add_virtual_channel()
+                .unwrap();
+            send_dvc_messages(&stage, &mut framed, control_channel, vec![announcement]).await;
+            let handle = serve_until(&mut stage, &mut framed, || handle_rx.try_recv().ok()).await;
+
+            let mut first = handle.get_descriptor(usb_descriptor_request()).await.unwrap().wait();
+            let mut second = handle.get_descriptor(usb_descriptor_request()).await.unwrap().wait();
+            let (device_channel, first_id, second_id) = serve_until(&mut stage, &mut framed, || {
+                let state = state.lock().unwrap();
+                match *state.transfer_in_requests.as_slice() {
+                    [first_id, second_id] => Some((state.device_channel.unwrap(), first_id, second_id)),
+                    _ => None,
+                }
+            })
+            .await;
+
+            let log = Arc::new(StdMutex::new(Vec::new()));
+            let woken = Arc::new(tokio::sync::Notify::new());
+            for (future, label) in [(&mut first, "first"), (&mut second, "second")] {
+                let waker = Waker::from(Arc::new(WakeRecorder {
+                    label,
+                    log: Arc::clone(&log),
+                    woken: Arc::clone(&woken),
+                }));
+                assert!(Pin::new(future).poll(&mut Context::from_waker(&waker)).is_pending());
+            }
+
+            // Both completions travel in one write, so the server receives them back to back.
+            let completions = {
+                let drdynvc = stage.get_svc_processor_mut::<DrdynvcClient>().unwrap();
+                let mut channel = drdynvc
+                    .get_dvc_by_channel_id_mut::<UrbdrcDeviceClient>(device_channel)
+                    .unwrap();
+                let device = channel.processor_mut();
+                vec![
+                    device
+                        .transfer_in_completion(second_id, usb_transfer_in_completion(b"second"))
+                        .unwrap(),
+                    device
+                        .transfer_in_completion(first_id, usb_transfer_in_completion(b"first"))
+                        .unwrap(),
+                ]
+            };
+            send_dvc_messages(&stage, &mut framed, device_channel, completions).await;
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while log.lock().unwrap().len() < 2 {
+                    woken.notified().await;
+                }
+            })
+            .await
+            .expect("both completions became ready");
+            assert_eq!(*log.lock().unwrap(), ["second", "first"]);
+            assert_eq!(usb_descriptor(second.await), b"second");
+            assert_eq!(usb_descriptor(first.await), b"first");
 
             (stage, framed)
         },
@@ -3239,6 +3573,7 @@ struct TestServerOptions {
     connection_handler: Option<Box<dyn server::ConnectionHandler>>,
     gfx_factory: Option<Box<dyn GfxServerFactory>>,
     dynamic_channel_factory: Option<Box<dyn server::DynamicChannelFactory>>,
+    usb_factory: Option<Box<dyn DeviceFactory>>,
 }
 
 async fn client_server_with_display<D, DF, F, Fut, C>(
@@ -3296,6 +3631,7 @@ async fn client_server_with_display<D, DF, F, Fut, C>(
     if let Some(factory) = server_options.dynamic_channel_factory {
         server_builder = server_builder.with_dynamic_channel_factory(factory);
     }
+    server_builder = server_builder.with_usb_factory(server_options.usb_factory);
     let mut server = server_builder.build();
     server.set_credentials(Some(server::Credentials {
         username: USERNAME.into(),
