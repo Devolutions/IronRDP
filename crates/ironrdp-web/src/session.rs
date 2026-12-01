@@ -1157,9 +1157,25 @@ impl iron_remote_desktop::Session for Session {
         // UNTESTED: a pending picture is polled at least every 25 ms, so a WebCodecs decoder holding the
         // last picture of an idle stream is flushed; native tests drive `poll_decoded` directly. When
         // changing this loop, check in a browser that a static page paints after its only update.
-        let mut decode_interval = IntervalStream::new(DECODE_POLL_INTERVAL_MS).fuse();
+        // The interval runs only while pictures are pending, so other sessions never wake for it.
+        let mut decode_interval = None;
 
         let disconnect_reason = 'outer: loop {
+            let decodes_pending = active_stage
+                .get_dvc::<GraphicsPipelineClient>()
+                .is_some_and(|gfx| gfx.processor().has_pending_decodes());
+            if decodes_pending != decode_interval.is_some() {
+                decode_interval = decodes_pending.then(|| IntervalStream::new(DECODE_POLL_INTERVAL_MS).fuse());
+            }
+            let decode_tick = async {
+                match decode_interval.as_mut() {
+                    Some(interval) => interval.next().await,
+                    None => futures_util::future::pending().await,
+                }
+            }
+            .fuse();
+            futures_util::pin_mut!(decode_tick);
+
             let outputs = select! {
                 frame = framed.read_pdu().fuse() => {
                     let (action, payload) = frame.context("read frame")?;
@@ -1391,15 +1407,8 @@ impl iron_remote_desktop::Session for Session {
                         }
                     }
                 }
-                _ = decode_interval.next() => {
-                    let pending = active_stage
-                        .get_dvc::<GraphicsPipelineClient>()
-                        .is_some_and(|gfx| gfx.processor().has_pending_decodes());
-                    if pending {
-                        active_stage.poll_graphics_pipeline(&mut image, crate::h264::now())?
-                    } else {
-                        Vec::new()
-                    }
+                _ = decode_tick => {
+                    active_stage.poll_graphics_pipeline(&mut image, crate::h264::now())?
                 }
                 _ = cleanup_interval.next() => {
                     // Drive clipboard lock timeout cleanup
