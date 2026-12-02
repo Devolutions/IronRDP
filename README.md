@@ -161,6 +161,7 @@ They are under _Computer Configuration → Administrative Templates → Windows 
 - [ClawTank], an open-source RDP server for macOS with H.264 graphics, virtual displays and an MCP server for agents
 - [`qemu-rdp`][qemu-rdp], an RDP server for QEMU displays
 - [wayshare], a Hyprland desktop sharing server for RDP clients and the macOS Screen Sharing app
+- [Termalin], an SSH client with a built-in RDP client in its desktop apps and in the browser
 - A growing set of community projects building RDP servers and clients on the crate suite
 
 ## Rust version (MSRV)
@@ -208,6 +209,7 @@ Licensed under either [MIT] or [Apache-2.0] at your option.
 [ClawTank]: https://github.com/HMAKT99/ClawTank
 [qemu-rdp]: https://gitlab.com/marcandre.lureau/qemu-display
 [wayshare]: https://github.com/wesleygrimes/wayshare
+[Termalin]: https://termal.in/rdp-client/
 [Debian stable-backports]: https://packages.debian.org/search?suite=all&arch=any&searchon=names&keywords=rust
 [Fedora stable]: https://packages.fedoraproject.org/pkgs/rust/rust/
 [architecture policy]: ./ARCHITECTURE.md#msrv-policy
