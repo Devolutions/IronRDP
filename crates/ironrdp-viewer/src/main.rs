@@ -65,6 +65,12 @@ fn main() -> anyhow::Result<()> {
         let top = layout.monitors.iter().map(|monitor| monitor.top).min().unwrap_or(0);
         (left.min(0), top.min(0))
     });
+    // A WSLg session's service ID, whose first field tags its windows for WSLg's client plug-in.
+    let server_window_tag = config
+        .properties()
+        .get::<&str>("hvsocketserviceid")
+        .and_then(|id| u32::from_str_radix(id.trim_start_matches('{').get(..8)?, 16).ok())
+        .filter(|_| remote_app);
     let initial_window_size = PhysicalSize::new(
         u32::from(config.connector().desktop_size.width),
         u32::from(config.connector().desktop_size.height),
@@ -92,7 +98,8 @@ fn main() -> anyhow::Result<()> {
     let app = App::new(&event_loop, &input_event_sender, initial_window_size, remote_app)
         .context("unable to initialize App")?
         .with_local_ime(local_ime)
-        .with_desktop_origin(desktop_origin);
+        .with_desktop_origin(desktop_origin)
+        .with_server_window_tag(server_window_tag);
     #[cfg(target_os = "macos")]
     let mut app = match mac_clipboard {
         Some(clipboard) => app.with_clipboard(clipboard),
