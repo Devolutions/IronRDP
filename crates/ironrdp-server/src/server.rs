@@ -432,6 +432,24 @@ pub trait ConnectionHandler: Send {
         let _ = (peer, duration, error);
         PostConnectionAction::Continue
     }
+
+    /// Called once per connection when the CredSSP (NLA) exchange ends, with whether the client
+    /// authenticated. Only under [`RdpServerSecurity::Hybrid`]: other security modes have no credential
+    /// exchange, so no verdict to report; [`Self::on_connection_info`] is the activation edge for every
+    /// mode.
+    ///
+    /// `reason` describes a failure: most often rejected credentials (including a
+    /// [`CredentialValidator`] rejection), but also a client that aborted or a transport error during the
+    /// exchange. It is a description for logs and audit records, not a stable error code.
+    ///
+    /// Unlike [`Self::on_connection_info`], this also reports failures, which is what an audit log or a
+    /// brute-force counter needs. Under [`ConnectionPolicy::Preempt`] it is also called for a candidate
+    /// authenticating while another session is live, so it does not mean the session changed hands.
+    /// It is called from the direct entry points ([`RdpServer::run_connection`] and the others) as well
+    /// as from [`RdpServer::run`] and [`RdpServer::serve`].
+    fn on_authenticated(&mut self, success: bool, reason: Option<&str>) {
+        let _ = (success, reason);
+    }
 }
 
 /// Outcome of a successful [`CredentialValidator::validate`] call.
@@ -2086,6 +2104,8 @@ struct ServerCredentialsHandler {
     validator: Option<Arc<dyn CredentialValidator>>,
     require_authenticated: bool,
     authenticated_credentials: Option<Credentials>,
+    /// The handler told the CredSSP outcome, see [`ConnectionHandler::on_authenticated`].
+    auth_observer: Option<SharedConnectionHandler>,
 }
 
 #[async_trait::async_trait(?Send)]
@@ -3366,7 +3386,7 @@ where
         // uses this value in practice.
         let client_name = "rdp-client".to_owned();
 
-        ironrdp_acceptor::accept_credssp_with(
+        let result = ironrdp_acceptor::accept_credssp_with(
             framed,
             acceptor,
             &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
@@ -3375,8 +3395,12 @@ where
             None,
             credentials_handler,
         )
-        .await
-        .map_err_kind("accept_credssp", ServerErrorKind::Connector)?;
+        .await;
+        with_connection_handler(credentials_handler.auth_observer.as_ref(), |h| {
+            let reason = result.as_ref().err().map(ToString::to_string);
+            h.on_authenticated(result.is_ok(), reason.as_deref());
+        });
+        result.map_err_kind("accept_credssp", ServerErrorKind::Connector)?;
     }
 
     Ok(())
@@ -3564,6 +3588,8 @@ struct NegotiationContext {
     display: Arc<Mutex<Box<dyn RdpServerDisplay>>>,
     credential_validator: Option<Arc<dyn CredentialValidator>>,
     requires_authenticated_credentials: bool,
+    /// Told the candidate's CredSSP outcome, see [`ConnectionHandler::on_authenticated`].
+    connection_handler: Option<SharedConnectionHandler>,
     /// Whether a graphics pipeline factory is configured, so the RDP Negotiation Response advertises the pipeline.
     #[cfg(feature = "egfx")]
     offers_graphics_pipeline: bool,
@@ -3606,6 +3632,7 @@ where
         ServerCredentialsHandler {
             validator: ctx.credential_validator.clone(),
             require_authenticated: ctx.requires_authenticated_credentials,
+            auth_observer: ctx.connection_handler.clone(),
             ..ServerCredentialsHandler::default()
         },
     );
@@ -4518,6 +4545,7 @@ impl RdpServer {
             display: Arc::clone(&self.display),
             credential_validator: self.credential_validator.clone(),
             requires_authenticated_credentials: self.connection_binder.is_some(),
+            connection_handler: self.connection_handler.clone(),
             #[cfg(feature = "egfx")]
             offers_graphics_pipeline: self.gfx_factory.is_some(),
         }
@@ -4748,6 +4776,7 @@ impl RdpServer {
             ServerCredentialsHandler {
                 validator: self.credential_validator.clone(),
                 require_authenticated: self.connection_binder.is_some(),
+                auth_observer: self.connection_handler.clone(),
                 ..ServerCredentialsHandler::default()
             },
         );
@@ -8225,6 +8254,7 @@ mod preempt_tests {
             display: Arc::new(Mutex::new(Box::new(NoDisplay))),
             credential_validator: None,
             requires_authenticated_credentials: false,
+            connection_handler: None,
             #[cfg(feature = "egfx")]
             offers_graphics_pipeline: false,
         }
