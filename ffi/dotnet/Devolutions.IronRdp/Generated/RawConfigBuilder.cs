@@ -66,11 +66,20 @@ internal partial struct ConfigBuilder
     [DllImport(DiplomatNativeLib.Name, EntryPoint = "ConfigBuilder_set_autologon", CallingConvention = CallingConvention.Cdecl)]
     internal static unsafe extern void SetAutologon(ConfigBuilder* handle, [MarshalAs(UnmanagedType.U1)] bool autologon);
 
+    [DllImport(DiplomatNativeLib.Name, EntryPoint = "ConfigBuilder_set_audio_playback_mode", CallingConvention = CallingConvention.Cdecl)]
+    internal static unsafe extern void SetAudioPlaybackMode(ConfigBuilder* handle, AudioPlaybackMode mode);
+
     [DllImport(DiplomatNativeLib.Name, EntryPoint = "ConfigBuilder_set_pointer_software_rendering", CallingConvention = CallingConvention.Cdecl)]
     internal static unsafe extern void SetPointerSoftwareRendering(ConfigBuilder* handle, [MarshalAs(UnmanagedType.U1)] bool pointerSoftwareRendering);
 
     [DllImport(DiplomatNativeLib.Name, EntryPoint = "ConfigBuilder_set_dvc_pipe_proxy", CallingConvention = CallingConvention.Cdecl)]
     internal static unsafe extern void SetDvcPipeProxy(ConfigBuilder* handle, DvcPipeProxyConfig* dvcPipeProxy);
+
+    [DllImport(DiplomatNativeLib.Name, EntryPoint = "ConfigBuilder_set_direct_dvc", CallingConvention = CallingConvention.Cdecl)]
+    internal static unsafe extern void SetDirectDvc(ConfigBuilder* handle, DirectDvcConfig* directDvc);
+
+    [DllImport(DiplomatNativeLib.Name, EntryPoint = "ConfigBuilder_add_redirected_drive", CallingConvention = CallingConvention.Cdecl)]
+    internal static unsafe extern DiplomatResultVoidIronRdpError AddRedirectedDrive(ConfigBuilder* handle, DiplomatSliceU8 displayName, DiplomatSliceU8 rootPath, [MarshalAs(UnmanagedType.U1)] bool readOnly);
 
     [DllImport(DiplomatNativeLib.Name, EntryPoint = "ConfigBuilder_build", CallingConvention = CallingConvention.Cdecl)]
     internal static unsafe extern DiplomatResultConfigIronRdpError Build(ConfigBuilder* handle);

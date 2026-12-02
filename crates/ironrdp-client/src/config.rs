@@ -246,6 +246,12 @@ impl Config {
         self.remote_guard_mode = mode;
     }
 
+    #[cfg(all(feature = "__test", feature = "sound"))]
+    #[doc(hidden)]
+    pub fn __test_set_sound(&mut self, enabled: bool) {
+        self.channels.sound = enabled;
+    }
+
     /// Minimum interval between non-forced input batches.
     pub fn input_send_interval(&self) -> Option<Duration> {
         self.input_send_interval
@@ -427,7 +433,7 @@ pub struct ChannelConfig {
     pub qoi: bool,
 
     /// Enable QOIZ (QOI with zlib) bitmap codec.
-    #[cfg(feature = "qoiz")]
+    #[cfg(any(feature = "qoiz-zrip", feature = "qoiz-zstd"))]
     pub qoiz: bool,
 
     /// Enable native MS-RDPEWA WebAuthn redirection.
@@ -562,7 +568,7 @@ impl Default for ChannelConfig {
             rdpdr: RdpdrConfig::default(),
             #[cfg(feature = "qoi")]
             qoi: true,
-            #[cfg(feature = "qoiz")]
+            #[cfg(any(feature = "qoiz-zrip", feature = "qoiz-zstd"))]
             qoiz: true,
             #[cfg(feature = "webauthn")]
             webauthn: true,
@@ -1005,7 +1011,7 @@ pub struct ConfigBuilder {
     enable_server_pointer: Option<bool>,
     pointer_software_rendering: Option<bool>,
     performance_flags: Option<ironrdp_pdu::rdp::client_info::PerformanceFlags>,
-    enable_audio_playback: Option<bool>,
+    audio_playback_mode: Option<ironrdp_connector::AudioPlaybackMode>,
     enable_audio_capture: Option<bool>,
     compression_type: Option<ironrdp_pdu::rdp::client_info::CompressionType>,
     compression_enabled: Option<bool>,
@@ -1819,14 +1825,13 @@ impl ConfigBuilder {
 
     /// Set the public RDP audio redirection mode.
     ///
-    /// `PlayOnServer` and `Disabled` currently share the same client-info outcome:
-    /// both clear local RDPSND playback and set `INFO_NOAUDIOPLAYBACK`. Distinct
-    /// `INFO_REMOTECONSOLEAUDIO` (true “play on server console”) is not wired yet.
+    /// `PlayOnServer` sets `INFO_REMOTECONSOLEAUDIO` and `INFO_NOAUDIOPLAYBACK`;
+    /// `Disabled` sets only `INFO_NOAUDIOPLAYBACK`.
     #[cfg(feature = "sound")]
     #[must_use]
     pub fn with_audio_mode(mut self, mode: ironrdp_cfg::AudioMode) -> Self {
         self.channels.sound = matches!(mode, ironrdp_cfg::AudioMode::RedirectToClient);
-        self.enable_audio_playback = Some(matches!(mode, ironrdp_cfg::AudioMode::RedirectToClient));
+        self.audio_playback_mode = Some(audio_playback_mode(mode));
         self.properties.set_audio_mode(mode);
         self
     }
@@ -1969,7 +1974,7 @@ impl ConfigBuilder {
     }
 
     /// Enable or disable QOIZ bitmap codec at runtime.
-    #[cfg(feature = "qoiz")]
+    #[cfg(any(feature = "qoiz-zrip", feature = "qoiz-zstd"))]
     #[must_use]
     pub fn with_qoiz(mut self, enabled: bool) -> Self {
         self.channels.qoiz = enabled;
@@ -2337,6 +2342,10 @@ impl ConfigBuilder {
     )]
     // `mut` is only required when the vmconnect default-port path mutates destination/properties.
     #[cfg_attr(not(any(feature = "vmconnect", feature = "gateway")), expect(unused_mut))]
+    #[expect(
+        deprecated,
+        reason = "a `Config` literal must name every field, including the deprecated one"
+    )]
     pub fn build(mut self) -> anyhow::Result<Config> {
         use ironrdp_pdu::rdp::capability_sets::client_codecs_capabilities;
         use ironrdp_pdu::rdp::client_info::TimezoneInfo;
@@ -2710,6 +2719,7 @@ impl ConfigBuilder {
             None
         };
 
+        let audio_playback_mode = self.audio_playback_mode.unwrap_or_default();
         let connector = ironrdp_connector::Config {
             credentials: ironrdp_connector::Credentials::UsernamePassword {
                 username: self.username.unwrap_or_default(),
@@ -2750,8 +2760,10 @@ impl ConfigBuilder {
             license_cache: None,
             enable_server_pointer: self.enable_server_pointer.unwrap_or(true),
             autologon: self.autologon.unwrap_or(false),
-            enable_audio_playback: self.enable_audio_playback.unwrap_or(true),
+            // The legacy field mirrors the mode for consumers that still read it.
+            enable_audio_playback: audio_playback_mode == ironrdp_connector::AudioPlaybackMode::Client,
             enable_audio_capture: self.enable_audio_capture.unwrap_or(false),
+            audio_playback_mode: Some(audio_playback_mode),
             request_data: None,
             pointer_software_rendering: self.pointer_software_rendering.unwrap_or(false),
             multitransport_flags: None,
@@ -2874,7 +2886,7 @@ impl ConfigBuilder {
     pub fn with_property_set(mut self, ps: &PropertySet) -> anyhow::Result<Self> {
         #[cfg(feature = "gateway")]
         use ironrdp_cfg::GatewayUsageMethod;
-        use ironrdp_cfg::{AudioCaptureMode, AudioMode, TargetHost};
+        use ironrdp_cfg::{AudioCaptureMode, TargetHost};
 
         self.properties.merge(ps);
 
@@ -3023,23 +3035,12 @@ impl ConfigBuilder {
         if let Some(depth) = ps.color_depth() {
             self.color_depth = Some(depth);
         }
-        #[cfg(feature = "sound")]
-        match ps.audio_mode() {
-            Ok(Some(AudioMode::RedirectToClient)) => {
-                self.enable_audio_playback = Some(true);
-                self.channels.sound = true;
+        if let Ok(Some(mode)) = ps.audio_mode() {
+            self.audio_playback_mode = Some(audio_playback_mode(mode));
+            #[cfg(feature = "sound")]
+            {
+                self.channels.sound = matches!(mode, ironrdp_cfg::AudioMode::RedirectToClient);
             }
-            Ok(Some(AudioMode::PlayOnServer | AudioMode::Disabled)) => {
-                self.enable_audio_playback = Some(false);
-                self.channels.sound = false;
-            }
-            _ => {}
-        }
-        #[cfg(not(feature = "sound"))]
-        match ps.audio_mode() {
-            Ok(Some(AudioMode::PlayOnServer | AudioMode::Disabled)) => self.enable_audio_playback = Some(false),
-            Ok(Some(AudioMode::RedirectToClient)) => self.enable_audio_playback = Some(true),
-            _ => {}
         }
         #[cfg(feature = "sound")]
         match ps.audio_capture_mode() {
@@ -3241,7 +3242,7 @@ impl ConfigBuilder {
         if let Some(enabled) = ps.enable_qoi() {
             self.channels.qoi = enabled;
         }
-        #[cfg(feature = "qoiz")]
+        #[cfg(any(feature = "qoiz-zrip", feature = "qoiz-zstd"))]
         if let Some(enabled) = ps.enable_qoiz() {
             self.channels.qoiz = enabled;
         }
@@ -3352,6 +3353,14 @@ fn kerberos_config_from_properties(
             kdc_resolution: KdcResolution::KdcUrl(Some(url)),
             hostname: client_name.to_owned(),
         })
+}
+
+fn audio_playback_mode(mode: ironrdp_cfg::AudioMode) -> ironrdp_connector::AudioPlaybackMode {
+    match mode {
+        ironrdp_cfg::AudioMode::RedirectToClient => ironrdp_connector::AudioPlaybackMode::Client,
+        ironrdp_cfg::AudioMode::PlayOnServer => ironrdp_connector::AudioPlaybackMode::Server,
+        ironrdp_cfg::AudioMode::Disabled => ironrdp_connector::AudioPlaybackMode::Disabled,
+    }
 }
 
 #[cfg(test)]
@@ -3856,6 +3865,22 @@ mod tests {
         let builder = ConfigBuilder::from_property_set(&properties).expect("valid WebAuthn property");
         assert!(builder.channels.webauthn);
         assert!(builder.properties.redirect_webauthn().unwrap());
+    }
+
+    #[cfg(feature = "sound")]
+    #[test]
+    fn audio_mode_maps_to_connector_playback_mode() {
+        use ironrdp_cfg::AudioMode;
+        use ironrdp_connector::AudioPlaybackMode;
+
+        for (mode, expected) in [
+            (AudioMode::RedirectToClient, AudioPlaybackMode::Client),
+            (AudioMode::PlayOnServer, AudioPlaybackMode::Server),
+            (AudioMode::Disabled, AudioPlaybackMode::Disabled),
+        ] {
+            let builder = ConfigBuilder::new().with_audio_mode(mode);
+            assert_eq!(builder.audio_playback_mode, Some(expected));
+        }
     }
 
     #[cfg(feature = "webauthn")]

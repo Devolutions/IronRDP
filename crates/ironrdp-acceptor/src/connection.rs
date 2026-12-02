@@ -144,6 +144,7 @@ pub struct Acceptor {
     password_cookie: Option<PasswordCookie>,
     client_info_flags: Option<ClientInfoFlags>,
     performance_flags: PerformanceFlags,
+    timezone_info: Option<rdp::client_info::TimezoneInfo>,
     remote_app_capabilities: Option<RemoteAppCapabilities>,
     server_capabilities: Vec<CapabilitySet>,
     static_channels: StaticChannelSet,
@@ -157,6 +158,9 @@ pub struct Acceptor {
     allow_unverified_credentials: bool,
     reactivation: bool,
     honor_client_desktop_size: Option<DesktopSize>,
+    /// Whether the RDP Negotiation Response advertises the Graphics Pipeline Extension.
+    /// See `set_graphics_pipeline_offer()`.
+    offer_graphics_pipeline: bool,
     /// UDP multitransport flags to advertise to the client and, if it
     /// reciprocates, to offer. `None` disables the feature entirely: no
     /// Server MultiTransportChannelData block is sent, and no Initiate
@@ -358,6 +362,10 @@ pub struct AcceptorResult {
     pub ime_file_name: String,
     /// Desktop shell performance flags requested by the client in its Extended Client Info PDU (`performanceFlags`).
     pub performance_flags: PerformanceFlags,
+    /// Client time zone reported in Extended Client Info ([2.2.1.11.1.1.1.1] "Time Zone Information (TS_TIME_ZONE_INFORMATION)"), when present.
+    ///
+    /// [2.2.1.11.1.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/526ed635-d7a9-4d3c-bbe1-4e3fb17585f4
+    pub timezone_info: Option<rdp::client_info::TimezoneInfo>,
     /// Desktop scale factor announced by the client in its GCC Client Core Data
     /// ([2.2.1.3.2] Client Core Data (TS_UD_CS_CORE), `desktopScaleFactor`): the scale, as a percentage,
     /// the client wants applied to the session's UI, e.g. 200 for a client on a
@@ -489,6 +497,7 @@ impl Acceptor {
             password_cookie: None,
             client_info_flags: None,
             performance_flags: PerformanceFlags::empty(),
+            timezone_info: None,
             remote_app_capabilities: None,
             server_capabilities: capabilities,
             static_channels: StaticChannelSet::new(),
@@ -502,6 +511,7 @@ impl Acceptor {
             allow_unverified_credentials: false,
             reactivation: false,
             honor_client_desktop_size: None,
+            offer_graphics_pipeline: false,
             offer_multitransport: None,
             advertised_multitransport: None,
             sent_multitransport_request: None,
@@ -569,6 +579,21 @@ impl Acceptor {
     /// Allows ClientInfo credentials to be validated by an external logon provider.
     pub fn set_allow_unverified_credentials(&mut self, allow: bool) {
         self.allow_unverified_credentials = allow;
+    }
+
+    /// Advertise the [MS-RDPEGFX] Graphics Pipeline Extension by setting `DYNVC_GFX_PROTOCOL_SUPPORTED` in the
+    /// [\[MS-RDPBCGR\] 2.2.1.2.1] RDP Negotiation Response (RDP_NEG_RSP).
+    ///
+    /// This only advertises the extension.
+    /// The caller still has to register the graphics pipeline's dynamic virtual channel.
+    /// Only a call made before the response is sent takes effect.
+    ///
+    /// `false` is the default.
+    ///
+    /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
+    /// [\[MS-RDPBCGR\] 2.2.1.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/b2975bdc-6d56-49ee-9c57-f2ff3a0b6817
+    pub fn set_graphics_pipeline_offer(&mut self, offered: bool) {
+        self.offer_graphics_pipeline = offered;
     }
 
     /// Advertise UDP multitransport support (MS-RDPBCGR 2.2.1.4.6) and offer
@@ -749,6 +774,7 @@ impl Acceptor {
             password_cookie: consumed.password_cookie,
             client_info_flags: consumed.client_info_flags,
             performance_flags: consumed.performance_flags,
+            timezone_info: consumed.timezone_info,
             remote_app_capabilities: None,
             server_capabilities: consumed.server_capabilities,
             static_channels,
@@ -762,12 +788,19 @@ impl Acceptor {
             allow_unverified_credentials: consumed.allow_unverified_credentials,
             reactivation: true,
             honor_client_desktop_size: consumed.honor_client_desktop_size,
+            offer_graphics_pipeline: consumed.offer_graphics_pipeline,
             offer_multitransport: consumed.offer_multitransport,
             advertised_multitransport: consumed.advertised_multitransport,
             sent_multitransport_request: consumed.sent_multitransport_request,
             multitransport_security_rng: consumed.multitransport_security_rng,
             received_multitransport_response: consumed.received_multitransport_response,
         })
+    }
+
+    /// Bounds the messages of each static channel whose processor sets no limit of its own, in the channels attached so
+    /// far and those attached later; see [`StaticChannelSet::set_max_message_size`].
+    pub fn set_max_static_message_size(&mut self, max_message_size: usize) {
+        self.static_channels.set_max_message_size(max_message_size);
     }
 
     pub fn attach_static_channel<T>(&mut self, channel: T)
@@ -850,8 +883,22 @@ impl Acceptor {
     }
 
     /// Returns credentials received during the current handshake, if any.
+    ///
+    /// For a client that presented an auto-reconnect cookie they stay available after the result is taken, until
+    /// [`take_received_credentials`](Self::take_received_credentials), because the server checks them only if the
+    /// cookie fails to verify, as MS-RDPBCGR [3.3.5.3.11] Processing Client Info PDU asks.
+    ///
+    /// [3.3.5.3.11]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/ef9db6a5-36f4-4613-84b3-97501679d210
     pub fn received_credentials(&self) -> Option<&ReceivedCredentials> {
         self.received_credentials.as_ref()
+    }
+
+    /// Takes the credentials [`received_credentials`](Self::received_credentials) returns, leaving none.
+    ///
+    /// A server takes them when it checks an auto-reconnect cookie, so the acceptor doesn't keep them for the rest of
+    /// the connection.
+    pub fn take_received_credentials(&mut self) -> Option<ReceivedCredentials> {
+        self.received_credentials.take()
     }
 
     /// Returns the received Client Info flags, preserving them across reactivation.
@@ -907,8 +954,14 @@ impl Acceptor {
     }
 
     fn credentials_for_result(&mut self) -> Option<Credentials> {
-        self.received_credentials
-            .take()
+        // An auto-reconnect attempt leaves its credentials to the server, which checks them only if the cookie fails.
+        // They stay readable through `received_credentials` until the server takes them.
+        let received = if self.is_auto_reconnect_attempt() {
+            self.received_credentials.clone()
+        } else {
+            self.received_credentials.take()
+        };
+        received
             .filter(|received| received.origin == CredentialOrigin::ClientInfo)
             .map(|received| received.credentials)
     }
@@ -988,6 +1041,7 @@ impl Acceptor {
                 keyboard_functional_keys_count: self.keyboard_functional_keys_count,
                 ime_file_name: self.ime_file_name.clone(),
                 performance_flags: self.performance_flags,
+                timezone_info: self.timezone_info.clone(),
                 desktop_scale_factor: self.desktop_scale_factor,
                 device_scale_factor: self.device_scale_factor,
                 multitransport_flags: self
@@ -1167,6 +1221,7 @@ impl Sequence for Acceptor {
             AcceptorState::MultitransportBootstrapping { .. } => None,
             AcceptorState::CapabilitiesSendServer { .. } => None,
             AcceptorState::MonitorLayoutSend { .. } => None,
+            AcceptorState::CapabilitiesWaitConfirm { .. } if self.reactivation => Some(&pdu::RDP_HINT),
             AcceptorState::CapabilitiesWaitConfirm { .. } => Some(&pdu::X224_HINT),
             AcceptorState::ConnectionFinalization { finalization, .. } => finalization.next_pdu_hint(),
             AcceptorState::Accepted { .. } => None,
@@ -1243,10 +1298,11 @@ impl Sequence for Acceptor {
                         requested_protocol,
                     ));
                 };
-                let connection_confirm = nego::ConnectionConfirm::Response {
-                    flags: nego::ResponseFlags::EXTENDED_CLIENT_DATA_SUPPORTED,
-                    protocol,
-                };
+                let mut flags = nego::ResponseFlags::EXTENDED_CLIENT_DATA_SUPPORTED;
+                if self.offer_graphics_pipeline {
+                    flags |= nego::ResponseFlags::DYNVC_GFX_PROTOCOL_SUPPORTED;
+                }
+                let connection_confirm = nego::ConnectionConfirm::Response { flags, protocol };
 
                 debug!(message = ?connection_confirm, "Send");
 
@@ -1515,6 +1571,7 @@ impl Sequence for Acceptor {
                     .optional_data
                     .performance_flags()
                     .unwrap_or_else(PerformanceFlags::empty);
+                self.timezone_info = client_info.client_info.extra_info.optional_data.timezone().cloned();
 
                 let auto_reconnect = client_info
                     .client_info
@@ -1717,6 +1774,16 @@ impl Sequence for Acceptor {
             }
 
             AcceptorState::CapabilitiesWaitConfirm { ref channels } => {
+                if self.reactivation
+                    && input.first().is_some_and(|header| {
+                        matches!(pdu::Action::from_fp_output_header(*header), Ok(pdu::Action::FastPath))
+                    })
+                {
+                    self.pending_input_events.push(input)?;
+                    self.state = prev_state;
+                    return Ok(Written::Nothing);
+                }
+
                 let message = decode::<X224<mcs::McsMessage<'_>>>(input)
                     .map_err(ConnectorError::decode)
                     .map(|p| p.0);
@@ -1773,6 +1840,21 @@ impl Sequence for Acceptor {
                                 }
                             }
                         };
+
+                        if self.reactivation
+                            && data.channel_id == self.io_channel_id
+                            && matches!(
+                                &capabilities_confirm.share_control_pdu,
+                                ShareControlPdu::Data(rdp::headers::ShareDataHeader {
+                                    share_data_pdu: rdp::headers::ShareDataPdu::Input(_),
+                                    ..
+                                })
+                            )
+                        {
+                            self.pending_input_events.push(input)?;
+                            self.state = prev_state;
+                            return Ok(Written::Nothing);
+                        }
 
                         debug!(message = ?capabilities_confirm, "Received");
 

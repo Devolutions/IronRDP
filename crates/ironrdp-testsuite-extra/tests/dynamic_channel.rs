@@ -13,7 +13,9 @@ use ironrdp_pdu::PduResult;
 use ironrdp_pdu::mcs::SendDataIndication;
 use ironrdp_pdu::rdp::vc::ChannelPduHeader;
 use ironrdp_pdu::x224::X224;
-use ironrdp_server::{RdpServer, ServerEvent, SharedWriter, dispatch_static_channel_events};
+use ironrdp_server::{
+    OutboundQueue, QueuedWriter, RdpServer, ServerEvent, ServerResult, dispatch_static_channel_events,
+};
 use ironrdp_svc::{StaticChannelSet, SvcProcessor as _};
 use ironrdp_tokio::TokioFramed;
 use rstest::rstest;
@@ -117,17 +119,31 @@ fn peer(channels: &mut StaticChannelSet, pdu: DrdynvcClientPdu) {
         .unwrap();
 }
 
-async fn dispatch(
+/// Queues `events` as the client loop does, then writes the queue to `transport`.
+async fn dispatch_and_write(
     server: &mut RdpServer,
     channels: StaticChannelSet,
     mut events: Vec<ServerEvent>,
+    transport: &mut TokioFramed<tokio::io::DuplexStream>,
+) -> ServerResult<StaticChannelSet> {
+    let queue = OutboundQueue::default();
+    let channels =
+        dispatch_static_channel_events(server, channels, &mut events, &mut QueuedWriter::new(&queue)).await?;
+    queue.finish();
+    queue.write_queued(transport).await?;
+    Ok(channels)
+}
+
+async fn dispatch(
+    server: &mut RdpServer,
+    channels: StaticChannelSet,
+    events: Vec<ServerEvent>,
 ) -> (StaticChannelSet, Vec<DrdynvcServerPdu>) {
     let (stream, mut peer) = tokio::io::duplex(8192);
     let mut transport = TokioFramed::new(stream);
-    let channels =
-        dispatch_static_channel_events(server, channels, &mut events, &mut SharedWriter::new(&mut transport))
-            .await
-            .unwrap();
+    let channels = dispatch_and_write(server, channels, events, &mut transport)
+        .await
+        .unwrap();
     drop(transport);
     let mut bytes = Vec::new();
     peer.read_to_end(&mut bytes).await.unwrap();
@@ -380,7 +396,6 @@ mod completion {
     use core::time::Duration;
     use std::sync::Arc;
 
-    use ironrdp_async::FramedWrite as _;
     use ironrdp_core::{ReadCursor, decode_cursor, encode_vec, impl_as_any};
     use ironrdp_dvc::pdu::{
         CapabilitiesRequestPdu, CapabilitiesResponsePdu, CapsVersion, ClosePdu, CreateRequestPdu, CreateResponsePdu,
@@ -392,12 +407,19 @@ mod completion {
     use ironrdp_pdu::mcs::SendDataIndication;
     use ironrdp_pdu::rdp::vc::ChannelPduHeader;
     use ironrdp_pdu::x224::X224;
-    use ironrdp_server::{EchoDvcBridge, RdpServer, ServerEvent, SharedWriter, dispatch_static_channel_events};
+    use ironrdp_rdpeai::pdu::{
+        FormatChangePdu, FormatsPdu, OpenPdu, OpenReplyPdu, RdpeaiPdu, Version, VersionPdu, pcm_format,
+    };
+    use ironrdp_rdpeai::server::{RdpeaiServer, RdpeaiServerBackend, RdpeaiServerMessage};
+    use ironrdp_rdpsnd::pdu::AudioFormat;
+    use ironrdp_server::{EchoDvcBridge, RdpServer, ServerEvent, drive_static_channel_events};
     use ironrdp_svc::{StaticChannelSet, SvcMessage, SvcProcessor as _};
     use ironrdp_tokio::TokioFramed;
     use rstest::rstest;
     use tokio::io::AsyncReadExt as _;
     use tokio::sync::{Semaphore, oneshot};
+
+    use super::dispatch_and_write;
 
     const SVC_ID: u16 = 1004;
     const PAYLOAD: &[u8] = b"native channel data";
@@ -494,14 +516,9 @@ mod completion {
         let (event, processed) = write(channel_id);
         let (stream, mut peer) = tokio::io::duplex(128);
         let mut transport = TokioFramed::new(stream);
-        dispatch_static_channel_events(
-            &mut server,
-            channels(drdynvc),
-            &mut vec![event],
-            &mut SharedWriter::new(&mut transport),
-        )
-        .await
-        .unwrap();
+        dispatch_and_write(&mut server, channels(drdynvc), vec![event], &mut transport)
+            .await
+            .unwrap();
         processed.await.unwrap();
         drop(transport);
         let mut bytes = Vec::new();
@@ -575,14 +592,9 @@ mod completion {
         let (event, processed) = write(channel_id);
         let (stream, mut peer) = tokio::io::duplex(128);
         let mut transport = TokioFramed::new(stream);
-        dispatch_static_channel_events(
-            &mut server,
-            channels,
-            &mut vec![event],
-            &mut SharedWriter::new(&mut transport),
-        )
-        .await
-        .unwrap();
+        dispatch_and_write(&mut server, channels, vec![event], &mut transport)
+            .await
+            .unwrap();
         assert!(processed.await.is_err(), "an unsent batch was acknowledged");
         drop(transport);
         let mut bytes = Vec::new();
@@ -602,9 +614,7 @@ mod completion {
         let mut transport = TokioFramed::new(stream);
         let mut bytes = Vec::new();
         {
-            let mut writer = SharedWriter::new(&mut transport);
-            let mut events = vec![event];
-            let dispatch = dispatch_static_channel_events(&mut server, channels(drdynvc), &mut events, &mut writer);
+            let dispatch = dispatch_and_write(&mut server, channels(drdynvc), vec![event], &mut transport);
             tokio::pin!(dispatch);
             assert_pending(dispatch.as_mut()).await;
             assert_eq!(processed.try_recv(), Err(oneshot::error::TryRecvError::Empty));
@@ -636,9 +646,7 @@ mod completion {
         let mut transport = TokioFramed::new(stream);
         let mut bytes = Vec::new();
         {
-            let mut writer = SharedWriter::new(&mut transport);
-            let mut events = vec![event];
-            let dispatch = dispatch_static_channel_events(&mut server, channels(drdynvc), &mut events, &mut writer);
+            let dispatch = dispatch_and_write(&mut server, channels(drdynvc), vec![event], &mut transport);
             tokio::pin!(dispatch);
             assert_pending(dispatch.as_mut()).await;
             let mut first_byte = [0];
@@ -657,7 +665,7 @@ mod completion {
         peer: &mut tokio::io::DuplexStream,
         bytes: &mut Vec<u8>,
         mut dispatch: Pin<&mut impl Future<Output = ironrdp_server::ServerResult<T>>>,
-    ) {
+    ) -> T {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 tokio::select! {
@@ -667,7 +675,7 @@ mod completion {
             }
         })
         .await
-        .unwrap();
+        .unwrap()
     }
 
     async fn assert_pending(future: Pin<&mut impl Future>) {
@@ -679,45 +687,51 @@ mod completion {
         .await;
     }
 
-    async fn behind_writer(
+    async fn behind_event(
         permits: &Semaphore,
         event: ServerEvent,
         channels: StaticChannelSet,
+        channel_id: u32,
         after_wait: impl FnOnce(),
     ) -> Vec<u8> {
-        let (stream, mut peer) = tokio::io::duplex(8192);
-        let mut transport = TokioFramed::new(stream);
-        {
-            let mut writer = SharedWriter::new(&mut transport);
-            let mut competing_writer = writer.clone();
-            let blocker = vec![0; 8193];
-            let holding = competing_writer.write_all(&blocker);
-            tokio::pin!(holding);
-            assert_pending(holding.as_mut()).await;
-
-            let mut server = server();
-            let mut events = vec![event];
-            let dispatch = dispatch_static_channel_events(&mut server, channels, &mut events, &mut writer);
-            tokio::pin!(dispatch);
-            assert_pending(dispatch.as_mut()).await;
-            // oracle: mutant releasing a permit before writer-lock contention ends.
+        behind_stalled_event(event, channels, channel_id, || {
+            // oracle: mutant releasing a queued event's permit before it is dispatched or discarded.
             assert_eq!(permits.available_permits(), 0);
             after_wait();
+        })
+        .await
+        .1
+    }
 
-            tokio::time::timeout(Duration::from_secs(5), async {
-                let mut drained = vec![0; 8193];
-                let (written, read) = tokio::join!(&mut holding, peer.read_exact(&mut drained));
-                written.unwrap();
-                read.unwrap();
-                dispatch.await.unwrap();
-            })
-            .await
-            .unwrap();
-        }
-        drop(transport);
+    async fn behind_stalled_event(
+        event: ServerEvent,
+        channels: StaticChannelSet,
+        channel_id: u32,
+        after_wait: impl FnOnce(),
+    ) -> (StaticChannelSet, Vec<u8>) {
+        let (stream, mut peer) = tokio::io::duplex(1);
+        let mut transport = TokioFramed::new(stream);
+        let (blocker, mut blocker_done) = write(channel_id);
         let mut bytes = Vec::new();
+        let channels = {
+            let mut server = server();
+            let mut events = vec![blocker, event];
+            let dispatch = drive_static_channel_events(&mut server, channels, &mut events, &mut transport);
+            tokio::pin!(dispatch);
+            assert_pending(dispatch.as_mut()).await;
+            assert_eq!(blocker_done.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+            after_wait();
+
+            drain_write(&mut peer, &mut bytes, dispatch.as_mut()).await
+        };
+        blocker_done.await.unwrap();
+        drop(transport);
         peer.read_to_end(&mut bytes).await.unwrap();
-        bytes
+        let mut frames = ReadCursor::new(&bytes);
+        let _: X224<SendDataIndication<'_>> = decode_cursor(&mut frames).unwrap();
+        let remaining = frames.remaining();
+        assert_payload_and_destination(&bytes[..bytes.len() - remaining.len()], channel_id);
+        (channels, remaining.to_vec())
     }
 
     // oracle: regression https://github.com/Devolutions/IronRDP/pull/2337#issuecomment-6550401512.
@@ -735,14 +749,9 @@ mod completion {
 
         let (stream, mut peer) = tokio::io::duplex(128);
         let mut transport = TokioFramed::new(stream);
-        dispatch_static_channel_events(
-            &mut server,
-            channels(current_drdynvc),
-            &mut vec![event],
-            &mut SharedWriter::new(&mut transport),
-        )
-        .await
-        .unwrap();
+        dispatch_and_write(&mut server, channels(current_drdynvc), vec![event], &mut transport)
+            .await
+            .unwrap();
         assert!(processed.await.is_err(), "a stale producer was acknowledged");
         // oracle: mutant retaining a discarded stale event's permit.
         assert_eq!(permits.available_permits(), 1);
@@ -752,33 +761,33 @@ mod completion {
         assert!(bytes.is_empty(), "a stale write reached the replacement connection");
     }
 
-    // oracle: mutant checking producer validity only before waiting for the writer lock.
+    // oracle: mutant checking validity for the whole batch before writing its first event.
     #[tokio::test]
-    async fn producer_invalidation_is_checked_after_the_writer_lock() {
+    async fn producer_invalidation_is_checked_after_the_preceding_event() {
         let server = server();
         let (drdynvc, channel_id) = opened(&server);
         let permits = Arc::new(Semaphore::new(1));
         let (current, is_current) = current_producer();
         let (event, processed) = write_if_current(channel_id, &permits, is_current);
-        let bytes = behind_writer(&permits, event, channels(drdynvc), || {
+        let bytes = behind_event(&permits, event, channels(drdynvc), channel_id, || {
             current.store(false, Ordering::SeqCst)
         })
         .await;
-        assert!(bytes.is_empty(), "invalidated data escaped after the writer lock");
+        assert!(bytes.is_empty(), "invalidated data escaped after the preceding event");
         assert!(processed.await.is_err());
         // oracle: mutant retaining an invalidated event's permit.
         assert_eq!(permits.available_permits(), 1);
     }
 
-    // oracle: mutant checking receiver cancellation only before waiting for the writer lock.
+    // oracle: mutant checking cancellation for the whole batch before writing its first event.
     #[tokio::test]
-    async fn producer_cancellation_is_checked_after_the_writer_lock() {
+    async fn producer_cancellation_is_checked_after_the_preceding_event() {
         let server = server();
         let (drdynvc, channel_id) = opened(&server);
         let permits = Arc::new(Semaphore::new(1));
         let (event, processed) = write_if_current(channel_id, &permits, Box::new(|| true));
-        let bytes = behind_writer(&permits, event, channels(drdynvc), || drop(processed)).await;
-        assert!(bytes.is_empty(), "canceled data escaped after the writer lock");
+        let bytes = behind_event(&permits, event, channels(drdynvc), channel_id, || drop(processed)).await;
+        assert!(bytes.is_empty(), "canceled data escaped after the preceding event");
         // oracle: mutant retaining a canceled event's permit.
         assert_eq!(permits.available_permits(), 1);
     }
@@ -794,14 +803,9 @@ mod completion {
         drop(peer);
         let mut transport = TokioFramed::new(stream);
         assert!(
-            dispatch_static_channel_events(
-                &mut server,
-                channels(drdynvc),
-                &mut vec![event],
-                &mut SharedWriter::new(&mut transport),
-            )
-            .await
-            .is_err()
+            dispatch_and_write(&mut server, channels(drdynvc), vec![event], &mut transport)
+                .await
+                .is_err()
         );
         assert!(processed.await.is_err());
         // oracle: mutant retaining a failed write's permit.
@@ -908,16 +912,16 @@ mod completion {
         let permits = Arc::new(Semaphore::new(1));
         let (stream, mut peer) = tokio::io::duplex(128);
         let mut transport = TokioFramed::new(stream);
-        dispatch_static_channel_events(
+        dispatch_and_write(
             server,
             channels(drdynvc),
-            &mut vec![ServerEvent::DynamicChannelWithCompletion {
+            vec![ServerEvent::DynamicChannelWithCompletion {
                 batch,
                 completion,
                 permit: permits.try_acquire_owned().unwrap(),
                 is_current: Box::new(|| true),
             }],
-            &mut SharedWriter::new(&mut transport),
+            &mut transport,
         )
         .await
         .unwrap();
@@ -926,5 +930,206 @@ mod completion {
         let mut bytes = Vec::new();
         peer.read_to_end(&mut bytes).await.unwrap();
         assert!(bytes.is_empty(), "a control response reached the peer");
+    }
+
+    struct AudioBackend(Vec<AudioFormat>);
+
+    impl RdpeaiServerBackend for AudioBackend {
+        fn supported_formats(&self) -> &[AudioFormat] {
+            &self.0
+        }
+
+        fn on_audio_data(&mut self, _format: &AudioFormat, _data: &[u8]) {}
+    }
+
+    fn negotiated_audio_channel(server: &RdpServer, formats: Vec<AudioFormat>) -> (DrdynvcServer, u32, u32) {
+        let mut drdynvc = DrdynvcServer::new()
+            .with_dynamic_channel(EchoDvcBridge::new(server.echo_handle().clone()))
+            .with_dynamic_channel(RdpeaiServer::new(Box::new(AudioBackend(formats.clone()))));
+        drdynvc.start().unwrap();
+        drdynvc
+            .process(
+                &encode_vec(&DrdynvcClientPdu::Capabilities(CapabilitiesResponsePdu::new(
+                    CapsVersion::V3,
+                )))
+                .unwrap(),
+            )
+            .unwrap();
+        let echo_channel_id = drdynvc.get_channel_id_by_type::<EchoDvcBridge>().unwrap();
+        let static_audio_channel_id = drdynvc.get_channel_id_by_type::<RdpeaiServer>().unwrap();
+        let mut runtime_audio_channel_id = None;
+        let backend_formats = formats.clone();
+        drdynvc
+            .create_channel_with(|channel_id| {
+                runtime_audio_channel_id = Some(channel_id);
+                PduResult::Ok(RdpeaiServer::new(Box::new(AudioBackend(backend_formats))))
+            })
+            .unwrap();
+        let audio_channel_id = runtime_audio_channel_id.unwrap();
+        assert_ne!(audio_channel_id, static_audio_channel_id);
+        for channel_id in [echo_channel_id, static_audio_channel_id, audio_channel_id] {
+            drdynvc
+                .process(
+                    &encode_vec(&DrdynvcClientPdu::Create(CreateResponsePdu::new(
+                        channel_id,
+                        CreationStatus::OK,
+                    )))
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        for pdu in [
+            RdpeaiPdu::Version(VersionPdu::new(Version::V1)),
+            RdpeaiPdu::Formats(FormatsPdu::client(formats)),
+        ] {
+            for channel_id in [static_audio_channel_id, audio_channel_id] {
+                drdynvc
+                    .process(
+                        &encode_vec(&DrdynvcClientPdu::Data(DrdynvcDataPdu::Data(DataPdu::new(
+                            channel_id,
+                            encode_vec(&pdu).unwrap(),
+                        ))))
+                        .unwrap(),
+                    )
+                    .unwrap();
+            }
+        }
+        (drdynvc, echo_channel_id, audio_channel_id)
+    }
+
+    fn decode_audio_pdu(bytes: &[u8], expected_channel_id: u32) -> Option<RdpeaiPdu> {
+        let mut frames = ReadCursor::new(bytes);
+        let frame: X224<SendDataIndication<'_>> = decode_cursor(&mut frames).unwrap();
+        let mut payload = ReadCursor::new(frame.0.user_data.as_ref());
+        let _: ChannelPduHeader = decode_cursor(&mut payload).unwrap();
+        let DrdynvcServerPdu::Data(DrdynvcDataPdu::Data(data)) = decode_cursor(&mut payload).unwrap() else {
+            return None;
+        };
+        let pdu: RdpeaiPdu = decode_cursor(&mut ReadCursor::new(data.data())).unwrap();
+        assert_eq!(data, DataPdu::new(expected_channel_id, encode_vec(&pdu).unwrap()));
+        assert!(payload.is_empty());
+        assert!(frames.is_empty());
+        Some(pdu)
+    }
+
+    // oracle: mutant stale AUDIO_INPUT OpenOnChannel is written after capture stops while waiting for an earlier event.
+    #[tokio::test]
+    async fn stale_audio_open_is_discarded_after_preceding_event() {
+        let server = server();
+        let format_mono = pcm_format(1, 48_000, 16);
+        let (drdynvc, blocker_channel_id, audio_channel_id) =
+            negotiated_audio_channel(&server, vec![format_mono.clone()]);
+        let (current, is_current) = current_producer();
+        let event = ServerEvent::RdpeaiWithValidity {
+            message: RdpeaiServerMessage::OpenOnChannel {
+                channel_id: audio_channel_id,
+                frames_per_packet: 480,
+                initial_format: 0,
+                capture_format: format_mono.clone(),
+            },
+            is_current,
+        };
+
+        let (channels, bytes) = behind_stalled_event(event, channels(drdynvc), blocker_channel_id, || {
+            current.store(false, Ordering::SeqCst);
+        })
+        .await;
+        assert!(
+            bytes.is_empty(),
+            "invalidated AUDIO_INPUT Open escaped after the preceding event"
+        );
+
+        let (_current, is_current) = current_producer();
+        let event = ServerEvent::RdpeaiWithValidity {
+            message: RdpeaiServerMessage::OpenOnChannel {
+                channel_id: audio_channel_id,
+                frames_per_packet: 480,
+                initial_format: 0,
+                capture_format: format_mono.clone(),
+            },
+            is_current,
+        };
+        let (_, bytes) = behind_stalled_event(event, channels, blocker_channel_id, || {}).await;
+        assert_eq!(
+            decode_audio_pdu(&bytes, audio_channel_id),
+            Some(RdpeaiPdu::Open(OpenPdu {
+                frames_per_packet: 480,
+                initial_format: 0,
+                capture_format: format_mono,
+            }))
+        );
+    }
+
+    // oracle: mutant stale AUDIO_INPUT ChangeFormatOnChannel is written after capture stops while waiting for an earlier event.
+    #[tokio::test]
+    async fn stale_audio_format_change_is_discarded_after_preceding_event() {
+        let server = server();
+        let format_mono = pcm_format(1, 48_000, 16);
+        let format_stereo = pcm_format(2, 48_000, 16);
+        let (drdynvc, blocker_channel_id, audio_channel_id) =
+            negotiated_audio_channel(&server, vec![format_mono.clone(), format_stereo]);
+        let (_current, is_current) = current_producer();
+        let open_event = ServerEvent::RdpeaiWithValidity {
+            message: RdpeaiServerMessage::OpenOnChannel {
+                channel_id: audio_channel_id,
+                frames_per_packet: 480,
+                initial_format: 0,
+                capture_format: format_mono,
+            },
+            is_current,
+        };
+        let (mut channels, _) = behind_stalled_event(open_event, channels(drdynvc), blocker_channel_id, || {}).await;
+
+        for pdu in [
+            RdpeaiPdu::FormatChange(FormatChangePdu::new(0)),
+            RdpeaiPdu::OpenReply(OpenReplyPdu {
+                result: OpenReplyPdu::S_OK,
+            }),
+        ] {
+            channels
+                .get_by_type_mut::<DrdynvcServer>()
+                .unwrap()
+                .channel_processor_downcast_mut::<DrdynvcServer>()
+                .unwrap()
+                .process(
+                    &encode_vec(&DrdynvcClientPdu::Data(DrdynvcDataPdu::Data(DataPdu::new(
+                        audio_channel_id,
+                        encode_vec(&pdu).unwrap(),
+                    ))))
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+
+        let (current, is_current) = current_producer();
+        let stale_change = ServerEvent::RdpeaiWithValidity {
+            message: RdpeaiServerMessage::ChangeFormatOnChannel {
+                channel_id: audio_channel_id,
+                new_format: 1,
+            },
+            is_current,
+        };
+        let (channels, bytes) = behind_stalled_event(stale_change, channels, blocker_channel_id, || {
+            current.store(false, Ordering::SeqCst);
+        })
+        .await;
+        assert!(
+            bytes.is_empty(),
+            "invalidated AUDIO_INPUT FormatChange escaped after the preceding event"
+        );
+
+        let (_current, is_current) = current_producer();
+        let change_event = ServerEvent::RdpeaiWithValidity {
+            message: RdpeaiServerMessage::ChangeFormatOnChannel {
+                channel_id: audio_channel_id,
+                new_format: 1,
+            },
+            is_current,
+        };
+        let (_, bytes) = behind_stalled_event(change_event, channels, blocker_channel_id, || {}).await;
+        assert_eq!(
+            decode_audio_pdu(&bytes, audio_channel_id),
+            Some(RdpeaiPdu::FormatChange(FormatChangePdu::new(1)))
+        );
     }
 }

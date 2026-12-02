@@ -62,8 +62,7 @@ fn annex_b_to_avc(data: &[u8]) -> Vec<u8> {
 
         let nal_data = &data[start..end];
 
-        #[expect(clippy::as_conversions, reason = "NAL unit length for test data")]
-        let len = nal_data.len() as u32;
+        let len = u32::try_from(nal_data.len()).unwrap();
         avc.extend_from_slice(&len.to_be_bytes());
         avc.extend_from_slice(nal_data);
     }
@@ -366,24 +365,28 @@ fn test_decode_nal_length_exceeds_buffer() {
     assert!(result.is_err(), "oversized NAL length should fail");
 }
 
+/// [7.4.1] NAL unit semantics
+///
+/// `forbidden_zero_bit` shall be equal to 0, so a NAL unit header with it set is not a valid NAL unit.
+///
+/// [7.4.1]: https://www.itu.int/rec/T-REC-H.264
+// oracle: spec ITU-T H.264 §7.4.1
 #[test]
 fn test_decode_garbage_input() {
     let mut decoder = OpenH264Decoder::new().expect("decoder should initialize");
 
-    // Valid AVC framing (length prefix) but garbage NAL content.
-    // OpenH264 should either return an error or no picture.
+    // Valid AVC framing (length prefix) but garbage NAL content: the 0xFF header byte sets
+    // forbidden_zero_bit. OpenH264 should either return an error or no picture.
     let nal_data = [0xFF, 0xFE, 0xFD, 0xFC, 0xFB, 0xFA];
     let mut data = Vec::new();
-
-    #[expect(clippy::as_conversions, reason = "test data length")]
-    let len = nal_data.len() as u32;
-    data.extend_from_slice(&len.to_be_bytes());
+    data.extend_from_slice(&6u32.to_be_bytes());
     data.extend_from_slice(&nal_data);
 
     let result = decoder.decode(&data);
     // OpenH264 may return Ok(no picture) which our decoder converts to an error,
     // or it may return a decode error directly. Either way it shouldn't succeed
     // with a valid frame.
+    // oracle: mutant decoder returning a frame for input that carries no valid NAL unit
     assert!(result.is_err(), "garbage NAL content should not produce a valid frame");
 }
 

@@ -48,7 +48,9 @@ smartcard = ["rdpdr"]
 gateway = ["dep:ironrdp-mstsgu"]
 remote-guard = ["ironrdp-connector/remote-guard", "ironrdp-tokio/remote-guard"]
 qoi = ["ironrdp-connector/qoi", "ironrdp-session/qoi"]
-qoiz = ["ironrdp-connector/qoiz", "ironrdp-session/qoiz"]
+qoiz = ["qoiz-zstd"]
+qoiz-zrip = ["ironrdp-connector/qoiz", "ironrdp-session/qoiz-zrip"]
+qoiz-zstd = ["ironrdp-connector/qoiz", "ironrdp-session/qoiz-zstd"]
 dvc-pipe-proxy = ["dep:ironrdp-dvc-pipe-proxy"]
 dvc-com-plugin = ["dep:ironrdp-dvc-com-plugin"]
 # Prefer System32\webauthn.dll via the DVC COM plugin host (MSTSC parity / hash-only hosts).
@@ -148,8 +150,8 @@ ironrdp-vmconnect = { path = "../ironrdp-vmconnect", version = "0.2", optional =
 ironrdp-cfg = { path = "../ironrdp-cfg", version = "0.3" } # public
 ironrdp-propertyset = { path = "../ironrdp-propertyset", version = "0.1" } # public
 ironrdp-rail = { path = "../ironrdp-rail", version = "0.3" }
-ironrdp-rdpemsc = { path = "../ironrdp-rdpemsc", version = "0.0.0" }
-ironrdp-rdpeci = { path = "../ironrdp-rdpeci", version = "0.0.0", optional = true }
+ironrdp-rdpemsc = { path = "../ironrdp-rdpemsc", version = "0.1.0" }
+ironrdp-rdpeci = { path = "../ironrdp-rdpeci", version = "0.1.0", optional = true }
 
 # Optional protocol crates (activated by features above)
 ironrdp-cliprdr = { path = "../ironrdp-cliprdr", version = "0.9", optional = true } # public
@@ -158,8 +160,8 @@ ironrdp-rdpsnd = { path = "../ironrdp-rdpsnd", version = "0.11", optional = true
 ironrdp-rdpeai = { path = "../ironrdp-rdpeai", version = "0.2", optional = true }
 ironrdp-rdpel = { path = "../ironrdp-rdpel", version = "0.0.2", optional = true }
 ironrdp-rdpet = { path = "../ironrdp-rdpet", version = "0.1", optional = true } # public
-ironrdp-rdpetxt = { path = "../ironrdp-rdpetxt", version = "0.0.0", optional = true }
-ironrdp-rdpadrv = { path = "../ironrdp-rdpadrv", version = "0.0.0", optional = true } # public
+ironrdp-rdpetxt = { path = "../ironrdp-rdpetxt", version = "0.1.0", optional = true }
+ironrdp-rdpadrv = { path = "../ironrdp-rdpadrv", version = "0.1.0", optional = true } # public
 ironrdp-w365 = { path = "../ironrdp-w365", version = "0.1", optional = true } # public
 ironrdp-rdpegt = { path = "../ironrdp-rdpegt", version = "0.2", optional = true }
 ironrdp-rdpevor = { path = "../ironrdp-rdpevor", version = "0.2", optional = true }

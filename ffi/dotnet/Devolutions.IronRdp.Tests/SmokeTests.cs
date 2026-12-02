@@ -1,4 +1,8 @@
+using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using System.Reflection;
 
 namespace Devolutions.IronRdp.Tests;
 
@@ -23,6 +27,179 @@ internal static class SmokeTests
 
     internal static IEnumerable<(string Name, System.Action Run)> Cases()
     {
+        if (OperatingSystem.IsWindows())
+        {
+            // oracle: mutant discard all drives configured before connector creation
+            yield return ("Windows config with redirected drives advertises rdpdr and rdpsnd", () =>
+            {
+                var builder = TlsConfigBuilder();
+                AddWindowsDrives(builder);
+                var connector = ClientConnector.New(builder.Build(), "127.0.0.1:33890");
+
+                AssertConnectorChannels(connector, "rdpdr", "rdpsnd");
+            });
+
+            // oracle: mutant accept an invalid root or name
+            const string invalidRoot = "redirected drive root must be an absolute path on a logical volume";
+            foreach (var (caseName, displayName, root, message) in new[]
+            {
+                ("relative root", "Invalid", @"relative\folder", invalidRoot),
+                ("parent root", "Invalid", @"C:\folder\..\other", invalidRoot),
+                ("UNC root", "Invalid", @"\\server\share", invalidRoot),
+                ("device root", "Invalid", @"\\.\C:\folder", invalidRoot),
+                ("verbatim root", "Invalid", @"\\?\C:\folder", invalidRoot),
+                ("embedded NUL root", "Invalid", "C:\\folder\0bad", invalidRoot),
+                ("empty name", "", WindowsDriveRoot(), "redirected drive display name must not be empty"),
+                ("embedded NUL name", "bad\0name", WindowsDriveRoot(), "redirected drive display name must not contain NUL"),
+            })
+            {
+                yield return ($"Windows drive config rejects {caseName} without changing the builder", () =>
+                {
+                    var builder = TlsConfigBuilder();
+                    ThrowsWithMessage<IronRdpException>(() => builder.AddRedirectedDrive(displayName, root, false), message);
+                    AddWindowsDrives(builder);
+                    var connector = ClientConnector.New(builder.Build(), "127.0.0.1:33890");
+                    connector.WithStaticChannelRdpdr("smoke-tests", 3);
+                    AssertConnectorChannels(connector, "rdpdr", "rdpsnd");
+                });
+            }
+
+            // oracle: mutant reuse a redirected drive ID for the smartcard device
+            yield return ("Windows smartcard ID collision leaves the connector usable", () =>
+            {
+                var builder = TlsConfigBuilder();
+                AddWindowsDrives(builder);
+                var connector = ClientConnector.New(builder.Build(), "127.0.0.1:33890");
+
+                ThrowsWithMessage<IronRdpException>(
+                    () => connector.WithStaticChannelRdpdr("smoke-tests", 1),
+                    "smartcard device ID conflicts with a redirected drive");
+                ThrowsWithMessage<IronRdpException>(
+                    () => connector.WithStaticChannelRdpdr("smoke-tests", 2),
+                    "smartcard device ID conflicts with a redirected drive");
+                connector.WithStaticChannelRdpdr("smoke-tests", 0);
+                AssertConnectorChannels(connector, "rdpdr", "rdpsnd");
+            });
+
+            // oracle: mutant remove RDPDR after native playback when drives are configured
+            yield return ("Windows drives and smartcard precede native playback", () =>
+            {
+                var builder = TlsConfigBuilder();
+                AddWindowsDrives(builder);
+                var connector = ClientConnector.New(builder.Build(), "127.0.0.1:33890");
+                using var audio = NativeAudio.New(true, true, "", "", 0);
+                connector.WithStaticChannelRdpdr("smoke-tests", 0);
+                connector.WithNativeAudio(audio);
+                Throws<IronRdpException>(() => connector.WithStaticChannelRdpSnd());
+                Throws<IronRdpException>(() => connector.WithStaticChannelRdpdr("smoke-tests", 0));
+                AssertConnectorChannels(connector, "rdpdr", "rdpsnd", "drdynvc");
+            });
+
+            // oracle: mutant remove RDPDR after smartcard attachment when drives are configured
+            yield return ("Windows native playback precedes smartcard with drives", () =>
+            {
+                var builder = TlsConfigBuilder();
+                AddWindowsDrives(builder);
+                var connector = ClientConnector.New(builder.Build(), "127.0.0.1:33890");
+                using var audio = NativeAudio.New(true, true, "", "", 0);
+                connector.WithNativeAudio(audio);
+                connector.WithStaticChannelRdpdr("smoke-tests", 0);
+                Throws<IronRdpException>(() => connector.WithStaticChannelRdpSnd());
+                Throws<IronRdpException>(() => connector.WithStaticChannelRdpdr("smoke-tests", 0));
+                AssertConnectorChannels(connector, "rdpdr", "rdpsnd", "drdynvc");
+            });
+        }
+        else
+        {
+            // oracle: mutant allow redirected drives on unsupported platforms
+            yield return ("drive redirection rejects unsupported platforms", () =>
+            {
+                var builder = ConfigBuilder.New();
+                var error = Throws<IronRdpException>(() => builder.AddRedirectedDrive("Shared", @"C:\shared", true));
+                True(error.Message.Contains("drive redirection is supported only on Windows"), $"error message: {error.Message}");
+            });
+        }
+
+        // oracle: spec MS-RDPEFS §Appendix_A_1
+        yield return ("smartcard RDPDR advertises RDPSND without native playback", () =>
+        {
+            var connector = ClientConnector.New(TlsConfig(), "127.0.0.1:33890");
+            connector.WithStaticChannelRdpdr("smoke-tests", 0);
+            AssertConnectorChannels(connector, "rdpdr", "rdpsnd");
+        });
+
+        // oracle: mutant remove RDPDR compatibility when native playback is attached
+        yield return ("native playback can replace the RDPDR silent channel", () =>
+        {
+            var connector = ClientConnector.New(TlsConfig(), "127.0.0.1:33890");
+            using var audio = NativeAudio.New(true, true, "", "", 0);
+            connector.WithStaticChannelRdpdr("smoke-tests", 0);
+            connector.WithNativeAudio(audio);
+            Throws<IronRdpException>(() => connector.WithStaticChannelRdpSnd());
+            Throws<IronRdpException>(() => connector.WithStaticChannelRdpdr("smoke-tests", 0));
+            AssertConnectorChannels(connector, "rdpdr", "rdpsnd", "drdynvc");
+        });
+
+        // oracle: mutant remove DRDYNVC when attaching smartcard RDPDR
+        yield return ("smartcard RDPDR preserves existing native playback", () =>
+        {
+            var connector = ClientConnector.New(TlsConfig(), "127.0.0.1:33890");
+            using var audio = NativeAudio.New(true, true, "", "", 0);
+            connector.WithNativeAudio(audio);
+            connector.WithStaticChannelRdpdr("smoke-tests", 0);
+            Throws<IronRdpException>(() => connector.WithStaticChannelRdpSnd());
+            AssertConnectorChannels(connector, "rdpdr", "rdpsnd", "drdynvc");
+        });
+
+        // oracle: mutant remove RDPDR when capture-only audio is attached
+        yield return ("capture-only audio preserves the RDPDR silent channel", () =>
+        {
+            var connector = ClientConnector.New(TlsConfig(), "127.0.0.1:33890");
+            using var audio = NativeAudio.New(false, true, "", "", 0);
+            connector.WithStaticChannelRdpdr("smoke-tests", 0);
+            connector.WithNativeAudio(audio);
+            connector.WithStaticChannelRdpSnd();
+            AssertConnectorChannels(connector, "rdpdr", "rdpsnd", "drdynvc");
+        });
+
+        // oracle: mutant remove RDPDR after rejecting native audio
+        yield return ("rejected native playback leaves RDPDR and RDPSND usable", () =>
+        {
+            var first = ClientConnector.New(TlsConfig(), "127.0.0.1:33890");
+            var second = ClientConnector.New(TlsConfig(), "127.0.0.1:33890");
+            using var audio = NativeAudio.New(true, false, "", "", 0);
+            first.WithNativeAudio(audio);
+            second.WithStaticChannelRdpdr("smoke-tests", 0);
+            Throws<IronRdpException>(() => second.WithNativeAudio(audio));
+            using var replacement = NativeAudio.New(true, false, "", "", 0);
+            second.WithNativeAudio(replacement);
+            Throws<IronRdpException>(() => second.WithStaticChannelRdpSnd());
+            AssertConnectorChannels(second, "rdpdr", "rdpsnd", "drdynvc");
+        });
+
+        // oracle: mutant replace explicit static playback while attaching RDPDR
+        yield return ("smartcard RDPDR preserves explicit static playback", () =>
+        {
+            var connector = ClientConnector.New(TlsConfig(), "127.0.0.1:33890");
+            using var audio = NativeAudio.New(true, false, "", "", 0);
+            connector.WithStaticChannelRdpSnd();
+            connector.WithStaticChannelRdpdr("smoke-tests", 0);
+            Throws<IronRdpException>(() => connector.WithNativeAudio(audio));
+            AssertConnectorChannels(connector, "rdpdr", "rdpsnd");
+        });
+
+        // oracle: mutant alter connector state after rejecting a late channel attachment
+        yield return ("static playback cannot be attached after connecting starts", () =>
+        {
+            var connector = ClientConnector.New(TlsConfig(), "127.0.0.1:33890");
+            using var buf = WriteBuf.New();
+            connector.StepNoInput(buf);
+            Throws<IronRdpException>(() => connector.WithStaticChannelRdpSnd());
+            buf.Clear();
+            connector.Step(TpktX224ConfirmSelectingTls, buf);
+            True(connector.ShouldPerformSecurityUpgrade(), "connector continues after rejection");
+        });
+
         // oracle: ffi/INTENT.md "Copying into caller buffers" (bytes past the image)
         yield return ("decoded image exposes its size and zeroed data", () =>
         {
@@ -420,6 +597,177 @@ internal static class SmokeTests
             True(error.Message.Contains("credentials not set"), $"error message: {error.Message}");
         });
 
+        // oracle: mutant a Rust error from the KerberosConfig constructors that is swallowed or not mapped to IronRdpException
+        yield return ("kerberos config reports an unusable KDC URL as IronRdpException", () =>
+        {
+            KerberosConfig.New();
+            KerberosConfig.NewWithKdcUrl("tcp://dc.example.com:88");
+            KerberosConfig.NewWithKdcUrl("https://gateway.example.com/KdcProxy");
+            Throws<IronRdpException>(() => KerberosConfig.NewWithKdcUrl("dc.example.com"));
+            Throws<IronRdpException>(() => KerberosConfig.NewWithKdcUrl("udp://dc.example.com:88"));
+        });
+
+        // oracle: sspi 0.23.1 negotiate/mod.rs (`PackageListConfig::parse`: a package list of "kerberos" disables NTLM; `negotiate_protocol`: NTLM until a KDC is found for the realm); mechanism OIDs from RFC 4178/MS-SPNG (NTLM 1.3.6.1.4.1.311.2.2.10, Kerberos 1.2.840.113554.1.2.2 and 1.2.840.48018.1.2.2), NTLM's "NTLMSSP\0" signature from MS-NLMP section 2.2.1.1
+        yield return ("each CredSSP package offers the mechanisms it allows in its first token", () =>
+        {
+            var ntlmOnly = FirstCredsspToken("alice", CredsspPackage.Ntlm, null);
+            True(Contains(ntlmOnly, NtlmSignature), "NTLM sends an NTLM negotiate message");
+
+            var negotiateWithKdc = FirstCredsspToken("alice@EXAMPLE.INVALID", CredsspPackage.Negotiate,
+                KerberosConfig.NewWithKdcUrl("tcp://127.0.0.1:1"));
+            True(Contains(negotiateWithKdc, Krb5Oid) || Contains(negotiateWithKdc, MsKrb5Oid), "Negotiate with a KDC starts with Kerberos");
+            True(Contains(negotiateWithKdc, NtlmOid), "Negotiate still offers NTLM");
+
+            var kerberosOnly = FirstCredsspToken("alice@EXAMPLE.INVALID", CredsspPackage.Kerberos, null);
+            True(Contains(kerberosOnly, Krb5Oid) || Contains(kerberosOnly, MsKrb5Oid), "Kerberos package starts with Kerberos");
+            True(!Contains(kerberosOnly, NtlmOid) && !Contains(kerberosOnly, NtlmSignature), "Kerberos package never offers NTLM");
+        });
+
+        // oracle: mutant the FFI accepting a Kerberos configuration with the NTLM package (ffi/src/credssp/mod.rs validates the pair)
+        yield return ("ntlm package refuses a Kerberos configuration", () =>
+        {
+            Throws<IronRdpException>(() => FirstCredsspToken("alice", CredsspPackage.Ntlm, KerberosConfig.New()));
+        });
+
+        // oracle: spec RFC 4120 7.2.2; TCP may deliver one reply in several reads
+        yield return ("KDC TCP transport returns a reply that arrives in several writes", () =>
+        {
+            var request = LengthPrefixed(Enumerable.Range(0, 300).Select(i => (byte)i).ToArray());
+            // Empty, one byte, the old single-read size, exactly one write, and several writes.
+            foreach (var length in new[] { 0, 1, 8192, 20_000, 70_000 })
+            {
+                var reply = LengthPrefixed(Enumerable.Range(0, length).Select(i => (byte)(i * 7)).ToArray());
+                using var listener = new TcpListener(IPAddress.Loopback, 0);
+                listener.Start();
+                var kdc = Task.Run(async () =>
+                {
+                    using var client = await listener.AcceptTcpClientAsync();
+                    var stream = client.GetStream();
+                    var received = new byte[request.Length];
+                    await stream.ReadExactlyAsync(received);
+                    foreach (var chunk in reply.Chunk(20_000))
+                    {
+                        await stream.WriteAsync(chunk);
+                        await stream.FlushAsync();
+                        await Task.Delay(20);
+                    }
+                    return received;
+                });
+
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                var response = Connection.SendKdcTcpRequest(
+                    new Uri($"tcp://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}"), request, timeout.Token).GetAwaiter().GetResult();
+                True(kdc.GetAwaiter().GetResult().SequenceEqual(request), $"KDC received the request as sspi framed it ({length})");
+                True(response.SequenceEqual(reply), $"whole reply with its length prefix ({length})");
+            }
+        });
+
+        // oracle: mutant allocating the advertised length before checking it; the body never arrives, so only an up-front check passes
+        yield return ("KDC TCP transport rejects an oversized reply length before reading the body", () =>
+        {
+            using var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            using var release = new CancellationTokenSource();
+            var kdc = Task.Run(async () =>
+            {
+                using var client = await listener.AcceptTcpClientAsync();
+                var header = new byte[4];
+                BinaryPrimitives.WriteUInt32BigEndian(header, (uint)Connection.MaxKdcReplyLength + 1);
+                await client.GetStream().WriteAsync(header);
+                try { await Task.Delay(Timeout.Infinite, release.Token); } catch (OperationCanceledException) { }
+            });
+
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var error = Throws<IronRdpLibException>(() => Connection.SendKdcTcpRequest(
+                new Uri($"tcp://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}"), LengthPrefixed([1]), timeout.Token).GetAwaiter().GetResult());
+            Equal(IronRdpLibExceptionType.KdcRequestFailed, error.ErrorType, "error type");
+            release.Cancel();
+            kdc.GetAwaiter().GetResult();
+        });
+
+        // oracle: spec MS-KKDCP 2.1, the KDC_PROXY_MESSAGE is the body of an HTTP POST and the reply is the response body; application/kerberos is what MIT krb5's KKDCP client sends
+        yield return ("KDC proxy transport POSTs the request and returns the response body", () =>
+        {
+            var request = new byte[] { 0x30, 0x03, 0x01, 0x02, 0x03 };
+            var reply = Enumerable.Range(0, 5000).Select(i => (byte)i).ToArray();
+            var (listener, prefix) = StartHttpListener();
+            using var _ = listener;
+            var proxy = Task.Run(async () =>
+            {
+                var context = await listener.GetContextAsync();
+                using var body = new MemoryStream();
+                await context.Request.InputStream.CopyToAsync(body);
+                var seen = (context.Request.HttpMethod, context.Request.ContentType, body.ToArray());
+                await context.Response.OutputStream.WriteAsync(reply);
+                context.Response.Close();
+                return seen;
+            });
+
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var handler = new CountingHandler();
+            using var client = new HttpClient(handler);
+            var response = Connection.SendKdcProxyRequest(client, new Uri(prefix), request, timeout.Token).GetAwaiter().GetResult();
+            var (method, contentType, received) = proxy.GetAwaiter().GetResult();
+            Equal(1, handler.Requests, "requests through the caller's client");
+            Equal("POST", method, "method");
+            Equal("application/kerberos", contentType, "content type");
+            True(received.SequenceEqual(request), "request body");
+            True(response.SequenceEqual(reply), "response body");
+        });
+
+        // oracle: mutant relying on the client's buffer limit, which a caller's HttpClient does not set; the reply is chunked, so only a check while reading passes
+        yield return ("KDC proxy transport rejects a reply over the cap from a caller's client", () =>
+        {
+            var (listener, prefix) = StartHttpListener();
+            using var _ = listener;
+            var proxy = Task.Run(async () =>
+            {
+                var context = await listener.GetContextAsync();
+                await context.Request.InputStream.CopyToAsync(Stream.Null);
+                context.Response.SendChunked = true;
+                try
+                {
+                    var chunk = new byte[64 * 1024];
+                    for (var sent = 0; sent <= Connection.MaxKdcReplyLength; sent += chunk.Length)
+                    {
+                        await context.Response.OutputStream.WriteAsync(chunk);
+                    }
+                    context.Response.Close();
+                }
+                catch (HttpListenerException) { }
+            });
+
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            using var client = new HttpClient();
+            var error = Throws<IronRdpLibException>(() =>
+                Connection.SendKdcProxyRequest(client, new Uri(prefix), [0x30, 0x00], timeout.Token).GetAwaiter().GetResult());
+            Equal(IronRdpLibExceptionType.KdcRequestFailed, error.ErrorType, "error type");
+            listener.Stop();
+            proxy.GetAwaiter().GetResult();
+        });
+
+        // oracle: spec MS-KKDCP 3.1.5.3, a 403 from the proxy is distinguishable from other failures
+        yield return ("KDC proxy transport reports an HTTP error with its status code", () =>
+        {
+            var (listener, prefix) = StartHttpListener();
+            using var _ = listener;
+            var proxy = Task.Run(async () =>
+            {
+                var context = await listener.GetContextAsync();
+                await context.Request.InputStream.CopyToAsync(Stream.Null);
+                context.Response.StatusCode = 403;
+                context.Response.Close();
+            });
+
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            using var client = new HttpClient();
+            var error = Throws<IronRdpLibException>(() =>
+                Connection.SendKdcProxyRequest(client, new Uri(prefix), [0x30, 0x00], timeout.Token).GetAwaiter().GetResult());
+            proxy.GetAwaiter().GetResult();
+            Equal(IronRdpLibExceptionType.KdcRequestFailed, error.ErrorType, "error type");
+            Equal(HttpStatusCode.Forbidden, (error.InnerException as HttpRequestException)?.StatusCode, "status code");
+        });
+
         yield return ("connector sends an X.224 request and accepts the confirm", () =>
         {
             var config = TlsConfig();
@@ -448,12 +796,362 @@ internal static class SmokeTests
             True(!state.IsTerminal(), "state is not terminal");
         });
 
+        // oracle: mutant reject built-in channel replacement that would suppress direct events
+        yield return ("built-in DVC registration cannot replace a direct listener", () =>
+        {
+            using var events = DirectDvcEventQueue.New(1);
+            var connector = ClientConnector.New(TlsConfig(), "127.0.0.1:33890");
+            connector.WithDynamicChannelDirect(NewDirectDvcConfig(events));
+            ThrowsWithMessage<IronRdpException>(() => connector.WithDynamicChannelDisplayControl(), "already registered as a direct DVC");
+            ThrowsWithMessage<IronRdpException>(() => connector.WithDynamicChannelRdpei(10, false), "already registered as a direct DVC");
+        });
+
+        // oracle: mutant reject direct listener replacement that would suppress built-in handling
+        yield return ("direct DVC registration cannot replace a built-in listener", () =>
+        {
+            using var events = DirectDvcEventQueue.New(1);
+            var connector = ClientConnector.New(TlsConfig(), "127.0.0.1:33890");
+            connector.WithDynamicChannelDisplayControl();
+            ThrowsWithMessage<IronRdpException>(() => connector.WithDynamicChannelDirect(NewDirectDvcConfig(events)), "dynamic channel name is already registered");
+        });
+
+        // oracle: mutant preserve overwrite behavior between non-direct channel listeners
+        yield return ("built-in DVC registration can replace a non-direct listener", () =>
+        {
+            var connector = ClientConnector.New(TlsConfig(), "127.0.0.1:33890");
+            connector.WithDynamicChannelDisplayControl();
+            connector.WithDynamicChannelDisplayControl();
+        });
+
+        // oracle: mutant allow a pipe proxy to replace a direct listener and suppress its events
+        yield return ("pipe-proxy registration rejects a direct DVC name", () =>
+        {
+            using var events = DirectDvcEventQueue.New(4);
+            var pipeQueue = DvcPipeProxyMessageQueue.New(4);
+            var connector = ClientConnector.New(TlsConfig(), "127.0.0.1:33890");
+            connector.WithDynamicChannelDirect(NewDirectDvcConfig(events, "shared-channel"));
+            ThrowsWithMessage<IronRdpException>(
+                () => connector.WithDynamicChannelPipeProxy(NewPipeProxyConfig(pipeQueue, "shared-channel")),
+                "already registered as a direct DVC");
+        });
+
+        // oracle: mutant allow a direct listener to replace a pipe proxy
+        yield return ("direct registration rejects a pipe-proxy name", () =>
+        {
+            using var events = DirectDvcEventQueue.New(4);
+            var pipeQueue = DvcPipeProxyMessageQueue.New(4);
+            var connector = ClientConnector.New(TlsConfig(), "127.0.0.1:33890");
+            connector.WithDynamicChannelPipeProxy(NewPipeProxyConfig(pipeQueue, "shared-channel"));
+            ThrowsWithMessage<IronRdpException>(
+                () => connector.WithDynamicChannelDirect(NewDirectDvcConfig(events, "shared-channel")),
+                "dynamic channel name is already registered");
+        });
+
+        // oracle: mutant partially register a pipe-proxy batch before rejecting a direct-name conflict
+        yield return ("pipe-proxy collision rejection leaves the batch unregistered", () =>
+        {
+            using var events = DirectDvcEventQueue.New(4);
+            var pipeQueue = DvcPipeProxyMessageQueue.New(4);
+            var connector = ClientConnector.New(TlsConfig(), "127.0.0.1:33890");
+            connector.WithDynamicChannelDirect(NewDirectDvcConfig(events, "conflict"));
+            ThrowsWithMessage<IronRdpException>(
+                () => connector.WithDynamicChannelPipeProxy(NewPipeProxyConfig(pipeQueue, "first-in-batch", "conflict")),
+                "already registered as a direct DVC");
+            connector.WithDynamicChannelDirect(NewDirectDvcConfig(events, "first-in-batch"));
+        });
+
+        // oracle: mutant partially register duplicate direct names before rejecting the configuration
+        yield return ("direct registration rejects duplicate names without registering either", () =>
+        {
+            using var events = DirectDvcEventQueue.New(4);
+            var duplicate = DirectDvcConfig.New(events.Sink);
+            duplicate.AddChannel("duplicate");
+            duplicate.AddChannel("duplicate");
+            var connector = ClientConnector.New(TlsConfig(), "127.0.0.1:33890");
+            ThrowsWithMessage<IronRdpException>(
+                () => connector.WithDynamicChannelDirect(duplicate),
+                "direct DVC channel name is registered more than once");
+            connector.WithDynamicChannelDirect(NewDirectDvcConfig(events, "duplicate"));
+        });
+
+        // oracle: mutant retain received DVC payload bytes after the source frame is reused
+        yield return ("direct DVC data events own their payload", () =>
+        {
+            using var events = DirectDvcEventQueue.New(4);
+            var (stage, image) = ConnectedStage(8, 4, directDvc: NewDirectDvcConfig(events));
+            using (stage)
+            using (image)
+            {
+                using var opened = OpenDisplayControl(stage, image, events);
+                var frame = DisplayControlCapsPdu.ToArray();
+                var expected = frame[24..];
+                ProcessFrame(stage, image, frame);
+                Array.Clear(frame);
+                using var data = events.NextEvent() ?? throw new InvalidOperationException("missing data event");
+                Equal(DirectDvcEventKind.Data, data.Kind, "event kind");
+                Equal(opened.EndpointId, data.EndpointId, "data endpoint");
+                using var receivedData = data.TakeData();
+                True(expected.SequenceEqual(ToArray(receivedData)), "data event owns its payload");
+            }
+        });
+
+        // oracle: mutant reject a second concurrent opening of the same dynamic-channel name
+        yield return ("direct DVC openings of one name remain independent", () =>
+        {
+            foreach (var closingChannelId in new uint[] { 1, 2 })
+            {
+                using var events = DirectDvcEventQueue.New(8);
+                var (stage, image) = ConnectedStage(8, 4, directDvc: NewDirectDvcConfig(events));
+                using (stage)
+                using (image)
+                {
+                    using var first = OpenDisplayControl(stage, image, events);
+                    var secondCreate = DrdynvcDisplayControlCreateRequest.ToArray();
+                    secondCreate[23] = 2; // DYNVC_CREATE ChannelId.
+                    ProcessFrame(stage, image, secondCreate);
+                    using var second = events.NextEvent() ?? throw new InvalidOperationException("missing second open event");
+                    Equal(DirectDvcEventKind.Opened, second.Kind, "second event kind");
+                    Equal(1u, first.ChannelId, "first channel ID");
+                    Equal(2u, second.ChannelId, "second channel ID");
+                    Equal(first.ChannelName, second.ChannelName, "channel name");
+                    True(first.EndpointId != second.EndpointId, "distinct endpoint IDs");
+
+                    using var firstFrame = stage.SendDirectDvcData(first.ChannelId, first.EndpointId, [0x11]);
+                    using var secondFrame = stage.SendDirectDvcData(second.ChannelId, second.EndpointId, [0x22]);
+                    ThrowsWithMessage<IronRdpException>(
+                        () => stage.SendDirectDvcData(first.ChannelId, second.EndpointId, [0x11]),
+                        "direct DVC endpoint is no longer active");
+                    var closing = closingChannelId == first.ChannelId ? first : second;
+                    var surviving = closingChannelId == first.ChannelId ? second : first;
+                    using var closeFrame = stage.CloseDirectDvcChannel(closing.ChannelId, closing.EndpointId);
+                    using var closed = events.NextEvent() ?? throw new InvalidOperationException("missing close event");
+                    Equal(closing.EndpointId, closed.EndpointId, "closed endpoint");
+                    using var survivingFrame = stage.SendDirectDvcData(surviving.ChannelId, surviving.EndpointId, [0x33]);
+                    var data = DisplayControlCapsPdu.ToArray();
+                    data[23] = (byte)surviving.ChannelId; // DYNVC_DATA ChannelId.
+                    ProcessFrame(stage, image, data);
+                    using var received = events.NextEvent() ?? throw new InvalidOperationException("missing data event");
+                    Equal(DirectDvcEventKind.Data, received.Kind, "surviving event kind");
+                    Equal(surviving.EndpointId, received.EndpointId, "surviving endpoint");
+                    using var bytes = received.TakeData();
+                    True(data.AsSpan(24).SequenceEqual(ToArray(bytes)), "surviving endpoint data");
+                }
+            }
+        });
+
+        // oracle: mutant accept an endpoint after close or reuse it for a later opening
+        yield return ("direct DVC endpoints become stale on close and reopen", () =>
+        {
+            using var events = DirectDvcEventQueue.New(4);
+            var (stage, image) = ConnectedStage(8, 4, directDvc: NewDirectDvcConfig(events));
+            using (stage)
+            using (image)
+            {
+                using var opened = OpenDisplayControl(stage, image, events);
+                using var closeFrame = stage.CloseDirectDvcChannel(opened.ChannelId, opened.EndpointId);
+                using var closed = events.NextEvent() ?? throw new InvalidOperationException("missing close event");
+                Equal(DirectDvcEventKind.Closed, closed.Kind, "event kind");
+                Equal(opened.EndpointId, closed.EndpointId, "closed endpoint");
+                ThrowsWithMessage<IronRdpException>(
+                    () => stage.SendDirectDvcData(opened.ChannelId, opened.EndpointId, [0x01]),
+                    "direct DVC channel is not open");
+
+                ProcessFrame(stage, image, DrdynvcDisplayControlCreateRequest);
+                using var reopened = events.NextEvent() ?? throw new InvalidOperationException("missing reopen event");
+                Equal(DirectDvcEventKind.Opened, reopened.Kind, "event kind");
+                Equal(opened.ChannelId, reopened.ChannelId, "reused channel ID");
+                True(opened.EndpointId != reopened.EndpointId, "endpoint ID changes on reopen");
+                ThrowsWithMessage<IronRdpException>(
+                    () => stage.SendDirectDvcData(opened.ChannelId, opened.EndpointId, [0x01]),
+                    "direct DVC endpoint is no longer active");
+            }
+        });
+
+        // oracle: spec MS-RDPBCGR §2.2.9.1.1 (TPKT Header) and MS-RDPEDYC §2.2.3.2 (DVC Data)
+        yield return ("direct DVC send encodes the channel and exact payload", () =>
+        {
+            using var events = DirectDvcEventQueue.New(4);
+            var (stage, image) = ConnectedStage(8, 4, directDvc: NewDirectDvcConfig(events));
+            using (stage)
+            using (image)
+            {
+                using var opened = OpenDisplayControl(stage, image, events);
+                byte[] payload = [0x11, 0x22, 0x33];
+                using var outbound = stage.SendDirectDvcData(opened.ChannelId, opened.EndpointId, payload);
+                var outboundFrame = ToArray(outbound);
+                Equal(0x03, outboundFrame[0], "TPKT version");
+                Equal(0x00, outboundFrame[1], "TPKT reserved byte");
+                Equal(outboundFrame.Length, (int)BinaryPrimitives.ReadUInt16BigEndian(outboundFrame.AsSpan(2, 2)), "TPKT length");
+                byte[] expectedDvcData = [0x30, 0x01, 0x11, 0x22, 0x33];
+                True(outboundFrame.AsSpan(outboundFrame.Length - expectedDvcData.Length).SequenceEqual(expectedDvcData),
+                    "DYNVC_DATA command, channel ID and exact payload");
+            }
+        });
+
+        // oracle: mutant stop event delivery permanently after overflow, before draining queued events
+        yield return ("direct DVC queue stops event delivery after overflow", () =>
+        {
+            using var events = DirectDvcEventQueue.New(1);
+            var (stage, image) = ConnectedStage(8, 4, directDvc: NewDirectDvcConfig(events));
+            using (stage)
+            using (image)
+            {
+                ProcessFrame(stage, image, DrdynvcDisplayControlCreateRequest);
+                ThrowsWithMessage<IronRdpException>(
+                    () => ProcessFrame(stage, image, DisplayControlCapsPdu),
+                    "direct DVC event queue is full");
+                ThrowsWithMessage<IronRdpException>(() => events.NextEvent(), "direct DVC event queue overflowed");
+                ThrowsWithMessage<IronRdpException>(() => events.NextEvent(), "direct DVC event queue overflowed");
+                ThrowsWithMessage<IronRdpException>(
+                    () => ProcessFrame(stage, image, DisplayControlCapsPdu),
+                    "direct DVC event queue overflowed");
+                ThrowsWithMessage<IronRdpException>(() => events.NextEvent(), "direct DVC event queue overflowed");
+            }
+        });
+
+        // oracle: mutant omit Config.DirectDvc when setting up the connector
+        yield return ("ConfigBuilder direct DVC is attached during connector setup", () =>
+        {
+            using var events = DirectDvcEventQueue.New(4);
+            var directDvc = NewDirectDvcConfig(events, "configured-channel");
+            var config = TlsConfig(directDvc);
+            var connector = ClientConnector.New(config, "127.0.0.1:33890");
+
+            SetupConnector(connector, config);
+
+            ThrowsWithMessage<IronRdpException>(
+                () => connector.WithDynamicChannelDirect(directDvc),
+                "dynamic channel name is already registered");
+        });
+
         yield return ("display control is unavailable without its dynamic channel", () =>
         {
             var (stage, _) = ConnectedStage(8, 4);
             Equal(DisplayControlState.Unavailable, stage.DisplayControlState, "state");
             True(stage.DisplayControlCapabilities is null, "no capabilities");
             True(stage.EncodedResize(1024, 768) is null, "no resize frame");
+        });
+
+        // oracle: mutant attach one audio settings object to multiple connectors or replace native playback
+        yield return ("native playback settings attach to only one connector", () =>
+        {
+            using var audio = NativeAudio.New(true, false, "", "", 0);
+            var first = ClientConnector.New(TlsConfig(), "127.0.0.1:33890");
+            var second = ClientConnector.New(TlsConfig(), "127.0.0.1:33890");
+            first.WithNativeAudio(audio);
+            Throws<IronRdpException>(() => second.WithNativeAudio(audio));
+            Throws<IronRdpException>(() => first.WithStaticChannelRdpSnd());
+            // oracle: mutant attach native playback without RDPDR
+            AssertConnectorChannels(first, "rdpdr", "rdpsnd", "drdynvc");
+        });
+
+        // oracle: mutant silently replace an already attached static playback channel
+        yield return ("native playback rejects an existing static playback channel", () =>
+        {
+            var connector = ClientConnector.New(TlsConfig(), "127.0.0.1:33890");
+            using var audio = NativeAudio.New(true, false, "", "", 0);
+            connector.WithStaticChannelRdpSnd();
+            Throws<IronRdpException>(() => connector.WithNativeAudio(audio));
+
+            var other = ClientConnector.New(TlsConfig(), "127.0.0.1:33890");
+            other.WithNativeAudio(audio);
+        });
+
+        // oracle: mutant allow native playback and a playback pipe proxy to share a channel name
+        yield return ("native playback and a playback pipe proxy cannot share a channel name", () =>
+        {
+            var queue = DvcPipeProxyMessageQueue.New(1);
+            var proxy = DvcPipeProxyConfig.New(queue.Sink);
+            proxy.AddPipeProxy(DvcPipeProxyDescriptor.New("AUDIO_PLAYBACK_LOSSY_DVC", "test-playback"));
+            var first = ClientConnector.New(TlsConfig(), "127.0.0.1:33890");
+            first.WithDynamicChannelPipeProxy(proxy);
+            using var firstAudio = NativeAudio.New(true, false, "", "", 0);
+            Throws<IronRdpException>(() => first.WithNativeAudio(firstAudio));
+
+            var second = ClientConnector.New(TlsConfig(), "127.0.0.1:33890");
+            using var secondAudio = NativeAudio.New(true, false, "", "", 0);
+            second.WithNativeAudio(secondAudio);
+            Throws<IronRdpException>(() => second.WithDynamicChannelPipeProxy(proxy));
+        });
+
+        // oracle: mutant replace a direct DVC with native playback or replace native playback with a direct DVC
+        yield return ("native playback and direct DVCs cannot share a playback channel name", () =>
+        {
+            using var events = DirectDvcEventQueue.New(4);
+            var direct = NewDirectDvcConfig(events, "AUDIO_PLAYBACK_DVC");
+            var first = ClientConnector.New(TlsConfig(), "127.0.0.1:33890");
+            first.WithDynamicChannelDirect(direct);
+            using var firstAudio = NativeAudio.New(true, false, "", "", 0);
+            Throws<IronRdpException>(() => first.WithNativeAudio(firstAudio));
+
+            var second = ClientConnector.New(TlsConfig(), "127.0.0.1:33890");
+            using var secondAudio = NativeAudio.New(true, false, "", "", 0);
+            second.WithNativeAudio(secondAudio);
+            Throws<IronRdpException>(() => second.WithDynamicChannelDirect(direct));
+        });
+
+        // oracle: mutant partially register a pipe-proxy batch before rejecting a direct DVC collision
+        yield return ("pipe-proxy direct DVC collision remains atomic with playback attached", () =>
+        {
+            using var events = DirectDvcEventQueue.New(4);
+            var queue = DvcPipeProxyMessageQueue.New(4);
+            var connector = ClientConnector.New(TlsConfig(), "127.0.0.1:33890");
+            using var audio = NativeAudio.New(true, false, "", "", 0);
+            connector.WithNativeAudio(audio);
+            connector.WithDynamicChannelDirect(NewDirectDvcConfig(events, "direct-conflict"));
+            Throws<IronRdpException>(
+                () => connector.WithDynamicChannelPipeProxy(NewPipeProxyConfig(queue, "first-in-batch", "direct-conflict")));
+            connector.WithDynamicChannelDirect(NewDirectDvcConfig(events, "first-in-batch"));
+        });
+
+        // oracle: mutant stop playback attached to a different connection
+        yield return ("stopping playback requires the attached connection", () =>
+        {
+            using var audio = NativeAudio.New(true, false, "", "", 0);
+            using var other = NativeAudio.New(true, false, "", "", 0);
+            var connected = ConnectedStage(8, 4, audio: audio);
+            using var stage = connected.Stage;
+            using var image = connected.Image;
+            Throws<IronRdpException>(() => stage.StopAudio(other));
+            using var stopped = stage.StopAudio(audio);
+            // oracle: mutant stopping playback produces transport output
+            Equal(0ul, (ulong)stopped.Len(), "stopping playback requires no response frame");
+        });
+
+        // oracle: regression Devolutions/IronRDP#2469
+        yield return ("native audio requires an enabled direction", () =>
+        {
+            Throws<IronRdpException>(() => NativeAudio.New(false, false, "", "", 0));
+        });
+
+        // oracle: regression Devolutions/IronRDP#2469
+        yield return ("stopping capture closes the channel and prevents it reopening", () =>
+        {
+            using var audio = NativeAudio.New(false, true, "", "", 0);
+            var connected = ConnectedStage(8, 4, audio: audio, audioPlayback: false);
+            using var stage = connected.Stage;
+            using var image = connected.Image;
+            ProcessFrame(stage, image, DrdynvcAudioInputCreateRequest);
+            using (var closed = stage.StopAudio(audio))
+            {
+                Equal(1ul, (ulong)closed.Len(), "capture close frame");
+                True(closed.Next() is { EnumType: ActiveStageOutputType.ResponseFrame }, "close is a response frame");
+            }
+            ProcessFrame(stage, image, DrdynvcAudioInputCreateRequest);
+            using var stoppedAgain = stage.StopAudio(audio);
+            Equal(0ul, (ulong)stoppedAgain.Len(), "capture cannot reopen after stop");
+        });
+
+        // oracle: regression Devolutions/IronRDP#2469
+        yield return ("audio polling rejects a different connection", () =>
+        {
+            using var attached = NativeAudio.New(false, true, "", "", 0);
+            using var other = NativeAudio.New(false, true, "", "", 0);
+            var connected = ConnectedStage(8, 4, audio: attached, audioPlayback: false);
+            using var stage = connected.Stage;
+            using var image = connected.Image;
+            Throws<IronRdpException>(() => stage.PollAudio(other));
+            Throws<IronRdpException>(() => stage.StopAudio(other));
         });
 
         // oracle: spec MS-RDPEDISP §1.3 (the client sends a monitor layout only after the server's DISPLAYCONTROL_CAPS_PDU)
@@ -922,6 +1620,19 @@ internal static class SmokeTests
         0x02, 0x0c, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     };
 
+    // oracle: spec MS-RDPBCGR §2.2.1.4.4
+    // The Server Network Data block assigns 1004, 1005, and 1006 to the three requested static channels.
+    private static readonly byte[] McsConnectResponseWithPlayback =
+    {
+        0x03, 0x00, 0x00, 0x70, 0x02, 0xf0, 0x80, 0x7f, 0x66, 0x66, 0x0a, 0x01, 0x00, 0x02, 0x01, 0x00,
+        0x30, 0x1a, 0x02, 0x01, 0x22, 0x02, 0x01, 0x03, 0x02, 0x01, 0x00, 0x02, 0x01, 0x01, 0x02, 0x01,
+        0x00, 0x02, 0x01, 0x01, 0x02, 0x03, 0x00, 0xff, 0xf8, 0x02, 0x01, 0x02, 0x04, 0x42, 0x00, 0x05,
+        0x00, 0x14, 0x7c, 0x00, 0x01, 0x3a, 0x14, 0x00, 0x01, 0x01, 0x01, 0x00, 0x01, 0xc0, 0x00, 0x4d,
+        0x63, 0x44, 0x6e, 0x2c, 0x01, 0x0c, 0x10, 0x00, 0x04, 0x00, 0x08, 0x00, 0x01, 0x00, 0x00, 0x00,
+        0x08, 0x00, 0x00, 0x00, 0x03, 0x0c, 0x10, 0x00, 0xeb, 0x03, 0x03, 0x00, 0xec, 0x03, 0xed, 0x03,
+        0xee, 0x03, 0x00, 0x00, 0x02, 0x0c, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+
     // DRDYNVC Create Request for "Microsoft::Windows::RDS::DisplayControl" as channel 1 on static channel 1004
     // (MS-RDPEDYC §2.2.2.1), inside an MCS Send Data Indication.
     private static readonly byte[] DrdynvcDisplayControlCreateRequest =
@@ -939,6 +1650,15 @@ internal static class SmokeTests
         0x03, 0x00, 0x00, 0x2c, 0x02, 0xf0, 0x80, 0x68, 0x00, 0x01, 0x03, 0xec, 0x70, 0x1e, 0x16, 0x00,
         0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x30, 0x01, 0x05, 0x00, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00,
         0x02, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x60, 0x09, 0x00, 0x00,
+    };
+
+    // oracle: spec MS-RDPBCGR §2.2.9.1.1, §2.2.9.1.2, §2.2.6.1.1; T.125 §11.33; MS-RDPEDYC §2.2.2.1
+    // The DYNVC create request opens AUDIO_INPUT as channel 1 on static channel 1004.
+    private static readonly byte[] DrdynvcAudioInputCreateRequest =
+    {
+        0x03, 0x00, 0x00, 0x24, 0x02, 0xf0, 0x80, 0x68, 0x00, 0x01, 0x03, 0xec, 0x70, 0x16, 0x0e, 0x00,
+        0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x10, 0x01, 0x41, 0x55, 0x44, 0x49, 0x4f, 0x5f, 0x49, 0x4e,
+        0x50, 0x55, 0x54, 0x00,
     };
 
     // Server PDUs on static channel 1004 (MCS Send Data Indication, Virtual Channel PDU header with
@@ -968,7 +1688,45 @@ internal static class SmokeTests
         },
     };
 
-    private static (ActiveStage Stage, DecodedImage Image) ConnectedStage(ushort width, ushort height, bool displayControl = false, bool rdpei = false)
+    private static DirectDvcConfig NewDirectDvcConfig(DirectDvcEventQueue events)
+    {
+        var config = DirectDvcConfig.New(events.Sink);
+        config.AddChannel("Microsoft::Windows::RDS::DisplayControl");
+        config.AddChannel("Microsoft::Windows::RDS::Input");
+        return config;
+    }
+
+    private static DirectDvcConfig NewDirectDvcConfig(DirectDvcEventQueue events, string channelName)
+    {
+        var config = DirectDvcConfig.New(events.Sink);
+        config.AddChannel(channelName);
+        return config;
+    }
+
+    private static DvcPipeProxyConfig NewPipeProxyConfig(DvcPipeProxyMessageQueue queue, params string[] channelNames)
+    {
+        var config = DvcPipeProxyConfig.New(queue.Sink);
+        foreach (var channelName in channelNames)
+        {
+            config.AddPipeProxy(DvcPipeProxyDescriptor.New(channelName, "unused"));
+        }
+        return config;
+    }
+
+    private static DirectDvcEvent OpenDisplayControl(ActiveStage stage, DecodedImage image, DirectDvcEventQueue events)
+    {
+        ProcessFrame(stage, image, DrdynvcDisplayControlCreateRequest);
+        return events.NextEvent() ?? throw new InvalidOperationException("missing open event");
+    }
+
+    private static void SetupConnector(ClientConnector connector, Config config)
+    {
+        var helpers = typeof(Connection).Assembly.GetType("Devolutions.IronRdp.ConnectionHelpers", throwOnError: true)!;
+        var setup = helpers.GetMethod("SetupConnector", BindingFlags.Static | BindingFlags.NonPublic)!;
+        setup.Invoke(null, [connector, config, null]);
+    }
+
+    private static (ActiveStage Stage, DecodedImage Image) ConnectedStage(ushort width, ushort height, bool displayControl = false, bool rdpei = false, DirectDvcConfig? directDvc = null, NativeAudio? audio = null, bool audioPlayback = true)
     {
         var connector = ClientConnector.New(TlsConfig(), "127.0.0.1:33890");
         var serverPdus = HandshakeServerPdus.ToArray();
@@ -982,7 +1740,17 @@ internal static class SmokeTests
             connector.WithDynamicChannelRdpei(10, false);
         }
 
-        if (displayControl || rdpei)
+        if (directDvc is not null)
+        {
+            connector.WithDynamicChannelDirect(directDvc);
+        }
+
+        if (audio is not null)
+        {
+            connector.WithNativeAudio(audio);
+            serverPdus[1] = audioPlayback ? McsConnectResponseWithPlayback : McsConnectResponseWithDrdynvc;
+        }
+        else if (displayControl || rdpei || directDvc is not null)
         {
             serverPdus[1] = McsConnectResponseWithDrdynvc;
         }
@@ -1016,7 +1784,9 @@ internal static class SmokeTests
         }
 
         Equal(serverPdus.Length, i, "server PDUs consumed by the handshake");
-        var stage = ActiveStage.New(connector.ConsumeAndCastToClientConnectorState().GetConnectedResult());
+        using var state = connector.ConsumeAndCastToClientConnectorState();
+        using var result = state.GetConnectedResult();
+        var stage = ActiveStage.New(result);
         return (stage, DecodedImage.New(PixelFormat.BgrX32, width, height));
     }
 
@@ -1096,7 +1866,133 @@ internal static class SmokeTests
         throw new InvalidOperationException("SetSurfaceBits produced no GraphicsUpdate");
     }
 
-    private static Config TlsConfig()
+    private static readonly byte[] NtlmSignature = "NTLMSSP\0"u8.ToArray();
+    private static readonly byte[] NtlmOid = { 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0a };
+    private static readonly byte[] Krb5Oid = { 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02 };
+    private static readonly byte[] MsKrb5Oid = { 0x2a, 0x86, 0x48, 0x82, 0xf7, 0x12, 0x01, 0x02, 0x02 };
+
+    // The first TsRequest CredSSP sends, from a connector that negotiated HYBRID and finished TLS.
+    private static byte[] FirstCredsspToken(string username, CredsspPackage package, KerberosConfig? kerberosConfig)
+    {
+        var builder = ConfigBuilder.New();
+        builder.WithUsernameAndPassword(username, "password");
+        builder.SetDesktopSize(600, 800);
+        builder.ClientName = "smoke-tests";
+        builder.ClientDir = "C:\\Windows\\System32\\mstscax.dll";
+        builder.EnableTls = true;
+        builder.EnableCredssp = true;
+        builder.PerformanceFlags = PerformanceFlags.NewDefault();
+        var connector = ClientConnector.New(builder.Build(), "127.0.0.1:33890");
+        var buf = WriteBuf.New();
+        connector.StepNoInput(buf);
+        buf.Clear();
+        var confirmSelectingHybrid = TpktX224ConfirmSelectingTls.ToArray();
+        confirmSelectingHybrid[15] = 0x02;
+        connector.Step(confirmSelectingHybrid, buf);
+        connector.MarkSecurityUpgradeAsDone();
+        True(connector.ShouldPerformCredssp(), "CredSSP is next");
+
+        var init = CredsspSequence.Init(connector, "rdp.example.invalid", new byte[32], package, kerberosConfig);
+        var sequence = init.GetCredsspSequence();
+        ClientState clientState;
+        using (var generator = sequence.ProcessTsRequest(init.GetTsRequest()))
+        {
+            var state = generator.Start();
+            // sspi 0.23.1 kerberos/client/mod.rs: with CredSSP's USE_SESSION_KEY, the first Kerberos token is a user-to-user TGT_REQ to the server, built without contacting the KDC
+            True(state.IsCompleted(), "the first token needs no network request");
+            clientState = state.ClientStateIfCompleted;
+        }
+
+        True(clientState.IsReplyNeeded(), "CredSSP sends a first token");
+        buf.Clear();
+        sequence.HandleProcessResult(clientState, buf);
+        var filled = buf.Filled;
+        var bytes = new byte[(int)filled.Size];
+        filled.Fill(bytes);
+        return bytes;
+    }
+
+    private static bool Contains(byte[] haystack, byte[] needle) => haystack.AsSpan().IndexOf(needle) >= 0;
+
+    private static byte[] LengthPrefixed(byte[] body)
+    {
+        var message = new byte[4 + body.Length];
+        BinaryPrimitives.WriteUInt32BigEndian(message, (uint)body.Length);
+        body.CopyTo(message, 4);
+        return message;
+    }
+
+    // A free port can be taken between probing it and binding it, so retry with another one.
+    private static (HttpListener, string) StartHttpListener()
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            int port;
+            using (var probe = new TcpListener(IPAddress.Loopback, 0))
+            {
+                probe.Start();
+                port = ((IPEndPoint)probe.LocalEndpoint).Port;
+            }
+
+            var prefix = $"http://127.0.0.1:{port}/KdcProxy/";
+            var listener = new HttpListener();
+            listener.Prefixes.Add(prefix);
+            try
+            {
+                listener.Start();
+                return (listener, prefix);
+            }
+            catch (HttpListenerException) when (attempt < 10)
+            {
+                listener.Close();
+            }
+        }
+    }
+
+    private sealed class CountingHandler() : DelegatingHandler(new SocketsHttpHandler())
+    {
+        public int Requests;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref Requests);
+            return base.SendAsync(request, cancellationToken);
+        }
+    }
+
+    private static string WindowsDriveRoot() => Path.TrimEndingDirectorySeparator(Path.GetFullPath(AppContext.BaseDirectory));
+
+    private static void AddWindowsDrives(ConfigBuilder builder)
+    {
+        var root = WindowsDriveRoot();
+        var parent = Directory.GetParent(root)!.FullName;
+        builder.AddRedirectedDrive("ReadOnly", root, true);
+        builder.AddRedirectedDrive("Writable", parent, false);
+    }
+
+    private static void AssertConnectorChannels(ClientConnector connector, params string[] channels)
+    {
+        using var buf = WriteBuf.New();
+        connector.StepNoInput(buf);
+        buf.Clear();
+        connector.Step(TpktX224ConfirmSelectingTls, buf);
+        True(connector.ShouldPerformSecurityUpgrade(), "TLS upgrade is next");
+        connector.MarkSecurityUpgradeAsDone();
+        buf.Clear();
+        connector.StepNoInput(buf);
+        using var filled = buf.Filled;
+        var request = new byte[(int)filled.Size];
+        filled.Fill(request);
+        foreach (var channel in channels)
+        {
+            var name = System.Text.Encoding.ASCII.GetBytes(channel + "\0");
+            int first = request.AsSpan().IndexOf(name);
+            True(first >= 0, $"{channel} is advertised");
+            Equal(first, request.AsSpan().LastIndexOf(name), $"{channel} is advertised once");
+        }
+    }
+
+    private static ConfigBuilder TlsConfigBuilder()
     {
         var builder = ConfigBuilder.New();
         builder.WithUsernameAndPassword("user", "password");
@@ -1106,6 +2002,16 @@ internal static class SmokeTests
         builder.EnableTls = true;
         builder.EnableCredssp = false;
         builder.PerformanceFlags = PerformanceFlags.NewDefault();
+        return builder;
+    }
+
+    private static Config TlsConfig(DirectDvcConfig? directDvc = null)
+    {
+        var builder = TlsConfigBuilder();
+        if (directDvc is not null)
+        {
+            builder.DirectDvc = directDvc;
+        }
         return builder.Build();
     }
 
@@ -1218,6 +2124,12 @@ internal static class SmokeTests
         }
 
         throw new InvalidOperationException($"expected {typeof(T).Name}");
+    }
+
+    private static void ThrowsWithMessage<T>(System.Action action, string message) where T : Exception
+    {
+        var error = Throws<T>(action);
+        True(error.Message.Contains(message, StringComparison.Ordinal), $"error message: {error.Message}");
     }
 
     private static void True(bool condition, string what)

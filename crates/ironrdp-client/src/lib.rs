@@ -51,6 +51,21 @@ pub fn __test_apply_server_redirection(
 
 #[cfg(feature = "__test")]
 #[doc(hidden)]
+pub fn __test_check_target_certificate(
+    config: &config::Config,
+    certificate: &[u8],
+) -> ironrdp_connector::ConnectorResult<()> {
+    rdp::__test_check_target_certificate(config, certificate)
+}
+
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub fn __test_reconnect_through_broker(config: &mut config::Config) -> bool {
+    redirection::reconnect_through_broker(config)
+}
+
+#[cfg(feature = "__test")]
+#[doc(hidden)]
 pub fn __test_build_connector(
     config: &config::Config,
     auto_reconnect_cookie: Option<&ironrdp_pdu::rdp::session_info::ServerAutoReconnect>,
@@ -70,6 +85,16 @@ pub fn __test_process_input(
     Vec<ironrdp_session::ActiveStageOutput>,
 )> {
     rdp::__test_process_input(active_stage, image, events)
+}
+
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub async fn __test_send_connect_time_network_characteristics(
+    output_event_sender: &output_channel::OutputEventSender,
+    network: ironrdp_connector::NetworkCharacteristics,
+    close_receiver: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    rdp::__test_send_connect_time_network_characteristics(output_event_sender, network, close_receiver).await
 }
 
 #[cfg(any(feature = "cloud", feature = "entra-auth"))]

@@ -90,6 +90,38 @@ fn drop_policy_classification() {
     );
 }
 
+// oracle: mutant a client that drops the connect-time measurement or changes it on the way to the output channel
+#[tokio::test]
+async fn connect_time_network_characteristics_are_delivered_on_activation() {
+    use ironrdp_client::__test_send_connect_time_network_characteristics;
+    use ironrdp_connector::NetworkCharacteristics;
+    use tokio::sync::watch;
+
+    let (output_sender, mut output_receiver) = output_channel(1);
+    let (_close_sender, mut close_receiver) = watch::channel(false);
+
+    assert!(
+        __test_send_connect_time_network_characteristics(
+            &output_sender,
+            NetworkCharacteristics {
+                base_rtt_ms: Some(3),
+                bandwidth_kbps: Some(10_000),
+                average_rtt_ms: 4,
+            },
+            &mut close_receiver,
+        )
+        .await
+    );
+    assert!(matches!(
+        output_receiver.recv().await,
+        Some(RdpOutputEvent::NetworkCharacteristics {
+            base_rtt_ms: Some(3),
+            bandwidth_kbps: Some(10_000),
+            average_rtt_ms: 4,
+        })
+    ));
+}
+
 /// A burst of `LatestOnly` sends must never block, and the receiver must see
 /// only the newest value, not every intermediate one.
 #[tokio::test]
@@ -280,4 +312,60 @@ async fn must_deliver_is_not_starved_by_sustained_latest_only_traffic() {
         "Connected must not be starved by sustained Image traffic"
     );
     flooder.abort();
+}
+
+// oracle: mutant an output channel that lets a queued pointer appearance outlive a connection boundary
+#[tokio::test]
+async fn connection_boundary_drops_stale_pointer_appearance_and_keeps_subsequent_updates() {
+    use ironrdp_client::rdp::DisplayResizeFallbackReason;
+
+    let (sender, mut receiver) = output_channel(4);
+
+    // Queue a pointer appearance before each boundary without consuming it first.
+    sender.send(pointer_bitmap(1)).await.unwrap();
+    sender
+        .send(RdpOutputEvent::DisplayResizeFallback(
+            DisplayResizeFallbackReason::CapabilitiesTimedOut,
+        ))
+        .await
+        .unwrap();
+    sender.send(RdpOutputEvent::Connected).await.unwrap();
+    sender.send(pointer_bitmap(2)).await.unwrap();
+
+    assert!(matches!(
+        receiver.recv().await,
+        Some(RdpOutputEvent::DisplayResizeFallback(_))
+    ));
+    assert!(matches!(receiver.recv().await, Some(RdpOutputEvent::Connected)));
+    match receiver.recv().await {
+        Some(RdpOutputEvent::PointerBitmap(pointer)) => assert_eq!(pointer.hotspot_x, 2),
+        other => panic!("expected post-connect pointer bitmap, got {other:?}"),
+    }
+
+    // A pointer appearance queued before redirect/termination must not arrive after it.
+    sender.send(RdpOutputEvent::PointerHidden).await.unwrap();
+    sender
+        .send(RdpOutputEvent::ServerRedirected {
+            target: "target.example:3389".to_owned(),
+        })
+        .await
+        .unwrap();
+    sender.send(pointer_bitmap(3)).await.unwrap();
+    sender
+        .send(RdpOutputEvent::Terminated(Ok(
+            ironrdp_session::GracefulDisconnectReason::UserInitiated,
+        )))
+        .await
+        .unwrap();
+    drop(sender);
+
+    assert!(matches!(
+        receiver.recv().await,
+        Some(RdpOutputEvent::ServerRedirected { .. })
+    ));
+    assert!(matches!(receiver.recv().await, Some(RdpOutputEvent::Terminated(Ok(_)))));
+    assert!(
+        receiver.recv().await.is_none(),
+        "channel must close without delivering stale pointer appearances"
+    );
 }

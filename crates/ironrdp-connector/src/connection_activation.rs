@@ -601,7 +601,11 @@ fn create_client_confirm_active(
     server_capability_sets.extend_from_slice(&[
         CapabilitySet::General(General {
             major_platform_type: config.platform,
-            extra_flags: GeneralExtraFlags::FASTPATH_OUTPUT_SUPPORTED | GeneralExtraFlags::NO_BITMAP_COMPRESSION_HDR,
+            // Windows Server 2012 sends no graphics at all to a client that leaves LONG_CREDENTIALS_SUPPORTED
+            // unset, although the logon completes. The session decodes the long logon notification it selects.
+            extra_flags: GeneralExtraFlags::FASTPATH_OUTPUT_SUPPORTED
+                | GeneralExtraFlags::NO_BITMAP_COMPRESSION_HDR
+                | GeneralExtraFlags::LONG_CREDENTIALS_SUPPORTED,
             ..Default::default()
         }),
         CapabilitySet::Bitmap(Bitmap {
@@ -626,7 +630,7 @@ fn create_client_confirm_active(
         }),
         CapabilitySet::Input(Input {
             input_flags: InputFlags::all(),
-            keyboard_layout: 0,
+            keyboard_layout: config.keyboard_layout,
             keyboard_type: Some(config.keyboard_type),
             keyboard_subtype: config.keyboard_subtype,
             keyboard_function_key: config.keyboard_functional_keys_count,
@@ -841,6 +845,34 @@ mod tests {
     }
 
     #[test]
+    fn input_capability_carries_configured_keyboard_layout() {
+        // oracle: spec MS-RDPBCGR §2.2.7.1.6
+        let mut config = test_config(None);
+        config.keyboard_layout = 0x409;
+
+        let confirm = create_client_confirm_active(
+            &config,
+            Vec::new(),
+            DesktopSize {
+                width: 1024,
+                height: 768,
+            },
+            None,
+        )
+        .unwrap();
+
+        let input = confirm
+            .pdu
+            .capability_sets
+            .iter()
+            .find_map(|capability| match capability {
+                CapabilitySet::Input(input) => Some(input),
+                _ => None,
+            });
+        assert_eq!(input.map(|input| input.keyboard_layout), Some(0x409));
+    }
+
+    #[test]
     fn confirm_active_omits_surface_capabilities_without_bitmap_codecs() {
         for bitmap in [
             None,
@@ -930,6 +962,10 @@ mod tests {
         )));
     }
 
+    #[expect(
+        deprecated,
+        reason = "a `Config` literal must name every field, including the deprecated one"
+    )]
     fn test_config(bitmap: Option<BitmapConfig>) -> Config {
         Config {
             desktop_size: DesktopSize {
@@ -968,6 +1004,7 @@ mod tests {
             autologon: false,
             enable_audio_playback: false,
             enable_audio_capture: false,
+            audio_playback_mode: None,
             license_cache: None,
             compression_type: None,
             enable_server_pointer: false,
