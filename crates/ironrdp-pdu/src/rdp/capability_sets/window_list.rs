@@ -110,7 +110,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_window_support_level() {
-        assert!(decode::<WindowList>(&[3, 0, 0, 0, 0, 0, 0]).is_err());
+        assert!(decode::<WindowList>(&[4, 0, 0, 0, 0, 0, 0]).is_err());
     }
 
     #[test]
