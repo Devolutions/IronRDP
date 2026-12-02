@@ -218,12 +218,14 @@ async fn alpha_pointer_colors_survive_encoding_and_decoding(
 ) {
     use ironrdp_graphics::pointer::{DecodedPointer, PointerBitmapTarget};
 
-    // Windows' busy-cursor blue on the top row and its R/B swap, orange, on the bottom one.
+    // Windows' busy-cursor blue on the top row and a green on the bottom one. Neither color is the
+    // other's R/B swap, so a decoder that skips the color conversion, the vertical flip, or both
+    // cannot reproduce the expected pixels.
     const BLUE_BGRA: [u8; 4] = [0xD4, 0x78, 0x00, 0xFF];
-    const ORANGE_BGRA: [u8; 4] = [0x00, 0x78, 0xD4, 0xFF];
+    const GREEN_BGRA: [u8; 4] = [0x40, 0xC0, 0x20, 0xFF];
     let row = |pixel: [u8; 4]| pixel.repeat(usize::from(width));
     // Bottom-up: the bottom row first.
-    let data = [row(ORANGE_BGRA), row(BLUE_BGRA)].concat();
+    let data = [row(GREEN_BGRA), row(BLUE_BGRA)].concat();
     let mut encoder = test_encoder(20, flags);
     let mut updates = encoder.update(DisplayUpdate::RGBAPointer(RGBAPointer {
         cache_index: 0,
@@ -257,7 +259,7 @@ async fn alpha_pointer_colors_survive_encoding_and_decoding(
     assert_eq!(&pixels[..4], &[0x00, 0x78, 0xD4, 0xFF], "top-left pixel is blue");
     assert_eq!(
         &pixels[pixels.len() - 4..],
-        &[0xD4, 0x78, 0x00, 0xFF],
-        "bottom-right pixel is orange"
+        &[0x20, 0xC0, 0x40, 0xFF],
+        "bottom-right pixel is green"
     );
 }
