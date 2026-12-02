@@ -132,7 +132,8 @@ var connector = ClientConnector.New(config, "127.0.0.1:3389");
 Call `ActiveStage.PollCamera()` at least every 50 ms while the session is idle.
 `ActiveStage.Process()` drains pending camera output after each incoming PDU.
 Serialize camera polling with `Process` and write each returned frame in order before the next operation.
-If `Process` or `PollCamera` reports a lost H.264 picture, close and reconnect the RDP session.
+On a `Process` polling error, that call still returns its output; the next `Process` or `PollCamera` returns the error.
+Close and reconnect the RDP session after any camera polling error, including a lost H.264 picture.
 Camera redirection through multitransport tunnels is not supported.
 The Windows camera privacy settings must allow desktop apps to access the camera.
 Capture starts only when the server opens a selected camera channel.

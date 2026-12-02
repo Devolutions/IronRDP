@@ -223,7 +223,13 @@ pub mod ffi {
             if session_continues {
                 outputs.extend(self.poll_rdpdr_deferred_output()?);
                 if let Some(camera) = self.3.as_deref() {
-                    outputs.extend(crate::camera::poll(&mut self.0, camera)?);
+                    match crate::camera::poll(&mut self.0, camera) {
+                        Ok(camera_outputs) => outputs.extend(camera_outputs),
+                        Err(error) => {
+                            tracing::warn!(%error, "Camera polling failed; the RDP session must be closed");
+                            crate::camera::record_poll_failure(camera, &error.to_string());
+                        }
+                    }
                 }
             }
             Ok(Box::new(ActiveStageOutputIterator(outputs.into())))
@@ -258,11 +264,22 @@ pub mod ffi {
         /// Call this at least every 50 ms while the session is idle.
         /// `process` also drains pending camera output after each incoming PDU.
         /// Serialize calls with `Process` and write the returned frames in order before the next operation.
-        /// If an H.264 picture is lost, close and reconnect the RDP session.
+        /// `process` preserves its output when camera polling fails.
+        /// The next `process` or `poll_camera` call returns the error.
+        /// Close and reconnect the RDP session after any camera polling error, including a lost H.264 picture.
         /// Returns no frames when camera redirection is not configured.
         pub fn poll_camera(&mut self) -> Result<Box<ActiveStageOutputIterator>, Box<IronRdpError>> {
+            if let Some(camera) = self.3.as_deref() {
+                crate::camera::check(camera)?;
+            }
             let outputs = match self.3.as_deref() {
-                Some(camera) => crate::camera::poll(&mut self.0, camera)?,
+                Some(camera) => match crate::camera::poll(&mut self.0, camera) {
+                    Ok(outputs) => outputs,
+                    Err(error) => {
+                        crate::camera::record_poll_failure(camera, &error.to_string());
+                        return Err(error);
+                    }
+                },
                 None => Vec::new(),
             };
             Ok(Box::new(ActiveStageOutputIterator(outputs.into())))
@@ -1082,6 +1099,73 @@ mod tests {
                 "camera H.264 picture was lost; close and reconnect the RDP session"
             );
         }
+    }
+
+    // oracle: regression https://github.com/Devolutions/IronRDP/pull/2567#discussion_r4761750118.
+    #[cfg(not(windows))]
+    #[test]
+    fn camera_poll_failure_preserves_process_output_and_fails_next_operation() {
+        use std::sync::Arc;
+
+        use crate::connector::config::ffi::{ConfigBuilder, PerformanceFlags};
+        use crate::pdu::ffi::Action;
+        use crate::session::image::ffi::{DecodedImage, PixelFormat};
+        use ironrdp::pdu::fast_path::{EncryptionFlags, FastPathHeader, FastPathUpdatePdu, Fragmentation, UpdateCode};
+        use ironrdp_core::encode_vec;
+
+        let mut builder = ConfigBuilder::default();
+        builder.with_username_and_password("user", "password");
+        builder.set_desktop_size(4, 8);
+        builder.set_client_name("test");
+        builder.set_client_dir("");
+        builder.set_performance_flags(&PerformanceFlags::new_default());
+        let config = builder.build().unwrap_or_else(|_| panic!("test config"));
+        let activation_factory =
+            ironrdp::connector::connection_activation::ConnectionActivationFactory::new(config.connector, 0, 0);
+        let stage = ironrdp::session::ActiveStageBuilder {
+            static_channels: ironrdp::svc::StaticChannelSet::new(),
+            user_channel_id: 2,
+            io_channel_id: 1,
+            message_channel_id: None,
+            share_id: 3,
+            compression_type: None,
+            enable_server_pointer: false,
+            pointer_software_rendering: false,
+        }
+        .build();
+        let camera = Arc::new(crate::camera::CameraShared::default());
+        let mut stage = super::ffi::ActiveStage(stage, activation_factory, None, Some(camera));
+        let mut image = DecodedImage::new(PixelFormat::BgrA32, 4, 8);
+        let action = Action(ironrdp::pdu::Action::FastPath);
+        let update = encode_vec(&FastPathUpdatePdu {
+            fragmentation: Fragmentation::Single,
+            update_code: UpdateCode::Synchronize,
+            compression_flags: None,
+            compression_type: None,
+            data: &[],
+        })
+        .unwrap();
+        let mut payload = encode_vec(&FastPathHeader::new(EncryptionFlags::empty(), update.len())).unwrap();
+        payload.extend_from_slice(&update);
+
+        let result = stage.process(&mut image, &action, &payload);
+        assert!(
+            result.is_ok(),
+            "camera poll failure must not discard this frame's output: {}",
+            result.err().map(|error| error.to_string()).unwrap_or_default()
+        );
+        let mut outputs = result.unwrap_or_else(|_| panic!("camera poll error must be deferred"));
+        assert_eq!(outputs.len(), 1);
+        assert!(matches!(
+            outputs.next().unwrap().get_enum_type(),
+            ActiveStageOutputType::ResponseFrame
+        ));
+
+        let error = stage.poll_camera().err().unwrap();
+        assert_eq!(error.to_string(), "camera redirection is supported only on Windows");
+
+        let error = stage.process(&mut image, &action, &payload).err().unwrap();
+        assert_eq!(error.to_string(), "camera redirection is supported only on Windows");
     }
 
     #[test]

@@ -86,6 +86,26 @@ impl CameraFailure {
     }
 }
 
+#[derive(Default)]
+struct CameraPollFailure(std::sync::Mutex<Option<String>>);
+
+impl CameraPollFailure {
+    fn check(&self) -> Result<(), Box<crate::error::ffi::IronRdpError>> {
+        let error = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match error.as_deref() {
+            Some(error) => Err(error.into()),
+            None => Ok(()),
+        }
+    }
+
+    fn record(&self, error: &str) {
+        let mut failure = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if failure.is_none() {
+            *failure = Some(error.to_owned());
+        }
+    }
+}
+
 #[cfg(any(windows, test))]
 mod sample_queue {
     use core::sync::atomic::{AtomicUsize, Ordering};
@@ -227,6 +247,7 @@ pub(crate) use native::CameraShared;
 #[derive(Default)]
 pub(crate) struct CameraShared {
     failure: CameraFailure,
+    poll_failure: CameraPollFailure,
 }
 
 #[cfg(any(windows, test))]
@@ -346,10 +367,11 @@ mod native {
     };
 
     use super::hotplug::{self, HotplugChange};
-    use super::{CameraFailure, CameraSelection, sample_queue};
+    use super::{CameraFailure, CameraPollFailure, CameraSelection, sample_queue};
 
     pub(crate) struct CameraShared {
         failure: CameraFailure,
+        poll_failure: CameraPollFailure,
         hotplug: Arc<CameraHotplug>,
         samples: sample_queue::Queue<(SampleLifetime, DvcMessageBatch)>,
         devices: Arc<Mutex<Vec<RedirectedDevice>>>,
@@ -479,6 +501,7 @@ mod native {
         let devices = Arc::new(Mutex::new(devices));
         let shared = Arc::new(CameraShared {
             failure: CameraFailure::default(),
+            poll_failure: CameraPollFailure::default(),
             hotplug,
             samples: sample_receiver,
             devices: Arc::clone(&devices),
@@ -642,7 +665,12 @@ pub(crate) fn poll(
     }
 }
 
+pub(crate) fn record_poll_failure(camera: &CameraShared, error: &str) {
+    camera.poll_failure.record(error);
+}
+
 pub(crate) fn check(camera: &CameraShared) -> Result<(), Box<crate::error::ffi::IronRdpError>> {
+    camera.poll_failure.check()?;
     #[cfg(windows)]
     {
         native::check(camera)
