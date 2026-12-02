@@ -25,7 +25,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, PhysicalPosition, PhysicalSize};
 use winit::event::{self, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::PhysicalKey;
+use winit::keyboard::{Key, NamedKey, PhysicalKey};
 use winit::window::{Cursor, CursorIcon, CustomCursor, Window, WindowAttributes};
 
 use crate::keymap::{is_modifier, map_key_code};
@@ -101,6 +101,14 @@ pub struct RpcApp {
 }
 
 impl App {
+    /// Lets RemoteApp windows take text from the local input method, which goes to the server as
+    /// Unicode input instead of the keys typed into the input method.
+    #[must_use]
+    pub fn with_local_ime(mut self, enabled: bool) -> Self {
+        self.inner.rail_windows.set_local_ime(enabled);
+        self
+    }
+
     /// Creates the viewer; with `remote_app`, each RemoteApp window opens as a local window
     /// instead of a desktop window.
     pub fn new(
@@ -641,6 +649,19 @@ impl RpcApp {
                     self.release_pending = true;
                     self.send_pending_rail_input();
                 }
+            }
+            // The local input method took this key; its text comes as a commit.
+            WindowEvent::KeyboardInput { event, .. }
+                if self.rail_windows.local_ime() && event.logical_key == Key::Named(NamedKey::Process) => {}
+            WindowEvent::Ime(event::Ime::Commit(text)) => {
+                self.send_pending_rail_input();
+                let operations = text.chars().flat_map(|c| {
+                    [
+                        ironrdp::input::Operation::UnicodeKeyPressed(c),
+                        ironrdp::input::Operation::UnicodeKeyReleased(c),
+                    ]
+                });
+                apply_and_send_fast_path_events(&self.input_target, &mut self.input_database, operations);
             }
             input if is_input_event(&input) => {
                 // A layout switch reaches the server before the keys typed with it.

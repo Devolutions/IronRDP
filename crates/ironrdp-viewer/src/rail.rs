@@ -604,6 +604,9 @@ pub(crate) struct RailWindows {
     cursor: Option<Cursor>,
     /// Whether the server pointer is hidden; windows created later start the same way.
     cursor_hidden: bool,
+    /// Whether windows take text from the local input method, which goes to the server as
+    /// Unicode input.
+    local_ime: bool,
     /// The top-left corner of the client desktop, all monitors included, from the primary
     /// monitor's: negative with a monitor left of or above the primary.
     desktop_origin: (i32, i32),
@@ -621,6 +624,15 @@ impl RailWindows {
     pub(crate) fn session_origin(&self, window_id: u32) -> Option<(i32, i32)> {
         let model = self.model(window_id)?;
         Some((model.x - self.desktop_origin.0, model.y - self.desktop_origin.1))
+    }
+
+    /// Lets windows created from now on take text from the local input method.
+    pub(crate) fn set_local_ime(&mut self, enabled: bool) {
+        self.local_ime = enabled;
+    }
+
+    pub(crate) fn local_ime(&self) -> bool {
+        self.local_ime
     }
 
     /// Applies decoded windowing orders, creating, updating and closing local windows.
@@ -808,6 +820,7 @@ impl RailWindows {
         let owner = self.attachable_owner(window_id);
         let cursor = self.cursor.clone();
         let cursor_hidden = self.cursor_hidden;
+        let local_ime = self.local_ime;
         let Some(window) = self.windows.get_mut(&window_id) else {
             return;
         };
@@ -829,6 +842,7 @@ impl RailWindows {
                         local.window.set_cursor(cursor);
                     }
                     local.window.set_cursor_visible(!cursor_hidden);
+                    local.window.set_ime_allowed(local_ime);
                     window.local = Some(local);
                     self.attach_owned_windows(event_loop, context, window_id);
                 }

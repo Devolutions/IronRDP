@@ -58,6 +58,7 @@ fn main() -> anyhow::Result<()> {
     let event_loop_proxy = event_loop.create_proxy();
     let (output_event_sender, mut output_event_receiver) = output_channel(64);
     let remote_app = config.connector().remote_application_mode;
+    let local_ime = remote_app && ironrdp_cfg::PropertySetExt::local_ime(config.properties()).unwrap_or(false);
     // The client desktop's top-left corner, which a monitor left of or above the primary moves.
     let desktop_origin = config.connector().monitor_layout.as_ref().map_or((0, 0), |layout| {
         let left = layout.monitors.iter().map(|monitor| monitor.left).min().unwrap_or(0);
@@ -90,6 +91,7 @@ fn main() -> anyhow::Result<()> {
 
     let app = App::new(&event_loop, &input_event_sender, initial_window_size, remote_app)
         .context("unable to initialize App")?
+        .with_local_ime(local_ime)
         .with_desktop_origin(desktop_origin);
     #[cfg(target_os = "macos")]
     let mut app = match mac_clipboard {
