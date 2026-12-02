@@ -1363,123 +1363,70 @@ async fn a_new_connection_starts_without_the_previous_sessions_events() {
 
 /// A display that cannot start returns a `ServerErrorKind::ErrorInfo` error, and the client gets that code in a Set
 /// Error Info PDU, so it can tell the user why the session ended instead of reporting a lost connection.
+/// The Disconnect Provider Ultimatum follows the reason.
 // oracle: spec MS-RDPBCGR §2.2.5.1.1
+// oracle: spec MS-RDPBCGR §1.3.1.4.3
 // oracle: regression #2301
 #[tokio::test]
 async fn a_display_that_cannot_start_tells_the_client_why() {
     let error_info = ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::ServerInsufficientPrivileges);
 
-    let (reason, close) = Box::pin(run_failing_display_probe(Some(error_info), false)).await;
+    let reasons = Box::pin(run_disconnect_probe(
+        true,
+        SessionEnd::DisplayFails(Some(error_info)),
+        false,
+    ))
+    .await;
 
-    assert_reason(reason, error_info);
-    // The server closes the TLS session (close_notify) after the reason, as on a normal disconnect.
-    assert!(matches!(close, Some(Ok(0))), "{close:?}");
+    assert_reason_then_ultimatum(&reasons, error_info);
 }
 
-/// A client that is still sending when the display fails gets the reason too.
+/// A client that is still sending when the display fails gets the reason and the ultimatum too.
 /// The server reads what the client sends until the client closes the connection, so the client's writes don't fail
-/// before it has read the reason.
+/// before it has read them.
+// oracle: spec MS-RDPBCGR §1.3.1.4.3
 // oracle: mutant closing the connection as soon as the last PDU is written
 // oracle: reference FreeRDP/FreeRDP@1845130fb53e:libfreerdp/core/transport.c
 #[tokio::test]
-async fn a_client_still_sending_when_the_display_fails_gets_the_reason() {
+async fn a_client_still_sending_when_the_display_fails_gets_the_reason_and_the_ultimatum() {
     let error_info = ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::ServerInsufficientPrivileges);
 
-    let (reason, _) = Box::pin(run_failing_display_probe(Some(error_info), true)).await;
+    let reasons = Box::pin(run_disconnect_probe(
+        true,
+        SessionEnd::DisplayFails(Some(error_info)),
+        true,
+    ))
+    .await;
 
-    assert_reason(reason, error_info);
+    assert_reason_then_ultimatum(&reasons, error_info);
 }
 
-/// Other display errors close the connection as before, with no Set Error Info PDU.
-// oracle: mutant a display error without ErrorInfo sending a Set Error Info PDU
+/// A client that did not set `RNS_UD_CS_SUPPORT_ERRINFO_PDU`, as FreeRDP 3 does not, gets no reason when the display
+/// cannot start, but still a provider-initiated Disconnect Provider Ultimatum, so it does not take the end of the
+/// session for a lost connection and reconnect.
+// oracle: spec MS-RDPBCGR §3.1.5.1.1
+// oracle: regression #2388
+#[tokio::test]
+async fn a_display_that_cannot_start_tells_a_client_without_error_info_that_the_server_ended_the_session() {
+    let error_info = ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::ServerInsufficientPrivileges);
+
+    let reasons = Box::pin(run_disconnect_probe(
+        false,
+        SessionEnd::DisplayFails(Some(error_info)),
+        false,
+    ))
+    .await;
+
+    assert_ultimatum_only(&reasons);
+}
+
+/// Other display errors close the connection with nothing sent.
+// oracle: mutant sending a Set Error Info PDU or the Disconnect Provider Ultimatum for a display error that carries no
+// error code
 #[tokio::test]
 async fn a_display_error_without_error_info_sends_no_reason() {
-    let (reason, _) = Box::pin(run_failing_display_probe(None, false)).await;
-    assert!(reason.is_none(), "{reason:?}");
-}
-
-/// Connects a client to a server whose display fails to start with `error_info`, or with a plain error. Returns the
-/// reason the client got for the end of the session, and, when it got one, the result of the next read on the TLS
-/// stream: `Ok(0)` when the server closed the TLS session with close_notify.
-///
-/// With `client_keeps_sending`, the client sends input while the server ends the connection, before it reads anything
-/// past the connection finalization, as [`keep_sending`] describes.
-async fn run_failing_display_probe(
-    error_info: Option<ErrorInfo>,
-    client_keeps_sending: bool,
-) -> (
-    Option<session::GracefulDisconnectReason>,
-    Option<std::io::Result<usize>>,
-) {
-    let cert_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/certs/server-cert.pem");
-    let key_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/certs/server-key.pem");
-    let identity = TlsIdentityCtx::init_from_paths(&cert_path, &key_path).expect("failed to init TLS identity");
-    let acceptor = identity.make_acceptor().expect("failed to build TLS acceptor");
-
-    let mut server = RdpServer::builder()
-        .with_addr(([127, 0, 0, 1], 0))
-        .with_tls(acceptor)
-        .with_input_handler(TestInputHandler)
-        .with_display_handler(FailingDisplay { error_info })
-        .build();
-    server.set_credentials(Some(server::Credentials {
-        username: USERNAME.into(),
-        password: PASSWORD.into(),
-        domain: None,
-    }));
-    if client_keeps_sending {
-        server.set_close_timeout_for_test(UNHURRIED_CLOSE);
-    }
-    let ev = server.event_sender().clone();
-
-    let local = tokio::task::LocalSet::new();
-    Box::pin(local.run_until(async move {
-        let server_task = tokio::task::spawn_local(async move {
-            let _ = server.run().await;
-        });
-
-        let server_addr = local_addr_of(&ev).await;
-        let (mut framed, connection_result) = connect_client(server_addr, |client_addr| {
-            connector::ClientConnector::new(default_client_config(), client_addr)
-        })
-        .await;
-        let mut stage = ActiveStageBuilder {
-            static_channels: connection_result.static_channels,
-            user_channel_id: connection_result.user_channel_id,
-            io_channel_id: connection_result.io_channel_id,
-            message_channel_id: connection_result.message_channel_id,
-            share_id: connection_result.share_id,
-            compression_type: connection_result.compression_type,
-            enable_server_pointer: connection_result.enable_server_pointer,
-            pointer_software_rendering: connection_result.pointer_software_rendering,
-        }
-        .build();
-        let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
-
-        if client_keeps_sending {
-            keep_sending(&mut framed)
-                .await
-                .expect("the client's input failed while the server ended the connection");
-        }
-
-        // The server closes the connection right after the display fails.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let reason = read_reason(&mut stage, &mut image, &mut framed, deadline).await;
-
-        let close = if reason.is_some() {
-            use tokio::io::AsyncReadExt as _;
-
-            let (mut stream, _) = framed.into_inner();
-            let mut buf = [0u8; 1];
-            tokio::time::timeout_at(deadline, stream.read(&mut buf)).await.ok()
-        } else {
-            None
-        };
-
-        server_task.abort();
-        (reason, close)
-    }))
-    .await
+    let reasons = Box::pin(run_disconnect_probe(true, SessionEnd::DisplayFails(None), false)).await;
+    assert!(reasons.is_empty(), "{reasons:?}");
 }
 
 /// Sends a mouse move every 10 ms for 500 ms, and returns the first write error.
@@ -1530,6 +1477,15 @@ fn assert_reason(reason: Option<session::GracefulDisconnectReason>, expected: Er
     );
 }
 
+/// Asserts that the client got the Disconnect Provider Ultimatum and no reason before it.
+#[track_caller]
+fn assert_ultimatum_only(reasons: &[session::GracefulDisconnectReason]) {
+    assert!(
+        matches!(reasons, [session::GracefulDisconnectReason::ServerInitiated]),
+        "the client did not get the ultimatum alone, it got {reasons:?}"
+    );
+}
+
 /// Asserts that the client got `expected` in a Set Error Info PDU, then the Disconnect Provider Ultimatum.
 #[track_caller]
 fn assert_reason_then_ultimatum(reasons: &[session::GracefulDisconnectReason], expected: ErrorInfo) {
@@ -1541,12 +1497,15 @@ fn assert_reason_then_ultimatum(reasons: &[session::GracefulDisconnectReason], e
 }
 
 /// Reads until the reason the server gives for the end of the session, the end of the stream, or `deadline`.
-async fn read_reason(
+async fn read_reason<S>(
     stage: &mut ActiveStage,
     image: &mut DecodedImage,
-    framed: &mut Framed<TokioStream<TlsStream<TcpStream>>>,
+    framed: &mut Framed<TokioStream<S>>,
     deadline: tokio::time::Instant,
-) -> Option<session::GracefulDisconnectReason> {
+) -> Option<session::GracefulDisconnectReason>
+where
+    S: AsyncRead + Send + Sync + Unpin,
+{
     loop {
         let Ok(Ok((action, frame))) = tokio::time::timeout_at(deadline, framed.read_pdu()).await else {
             return None;
@@ -1754,10 +1713,7 @@ impl RdpServerDisplay for FailingDisplay {
 #[tokio::test]
 async fn a_disconnect_tells_a_client_without_error_info_that_the_server_ended_the_session() {
     let reasons = Box::pin(run_disconnect_probe(false, SessionEnd::Disconnect, false)).await;
-    assert!(
-        matches!(reasons.as_slice(), [session::GracefulDisconnectReason::ServerInitiated]),
-        "{reasons:?}"
-    );
+    assert_ultimatum_only(&reasons);
 }
 
 /// A client that set `RNS_UD_CS_SUPPORT_ERRINFO_PDU` gets the reason in a Set Error Info PDU, then the Disconnect
@@ -1887,10 +1843,7 @@ async fn a_refused_reconnect_tells_a_client_without_error_info_that_the_server_e
     #[case] end: SessionEnd,
 ) {
     let reasons = Box::pin(run_disconnect_probe(false, end, false)).await;
-    assert!(
-        matches!(reasons.as_slice(), [session::GracefulDisconnectReason::ServerInitiated]),
-        "{reasons:?}"
-    );
+    assert_ultimatum_only(&reasons);
 }
 
 /// A client that set `RNS_UD_CS_SUPPORT_ERRINFO_PDU` and whose reconnect the server refuses gets the reason, then the
@@ -1928,12 +1881,40 @@ async fn a_refused_reconnect_still_reaches_a_client_that_keeps_sending(#[case] e
     );
 }
 
+/// A client that another client takes the session from, and that did not set `RNS_UD_CS_SUPPORT_ERRINFO_PDU`, gets no
+/// reason, but still a provider-initiated Disconnect Provider Ultimatum, so it does not reconnect and take the session
+/// back.
+// oracle: spec MS-RDPBCGR §3.1.5.1.1
+// oracle: spec MS-RDPBCGR §3.3.5.7.1
+#[tokio::test]
+async fn a_takeover_tells_a_client_without_error_info_that_the_server_ended_the_session() {
+    let reasons = Box::pin(run_disconnect_probe(false, SessionEnd::Takeover, false)).await;
+    assert_ultimatum_only(&reasons);
+}
+
+/// A client that another client takes the session from gets `ERRINFO_DISCONNECTED_BY_OTHERCONNECTION` in a Set Error
+/// Info PDU, then the Disconnect Provider Ultimatum.
+/// MS-RDPBCGR 2.2.5.1.1 defines that code as "another user connected to the server, forcing the disconnection of the
+/// current connection".
+// oracle: spec MS-RDPBCGR §1.3.1.4.3
+// oracle: spec MS-RDPBCGR §2.2.5.1.1
+#[tokio::test]
+async fn a_takeover_tells_an_error_info_client_the_reason_before_the_ultimatum() {
+    let reasons = Box::pin(run_disconnect_probe(true, SessionEnd::Takeover, false)).await;
+    assert_reason_then_ultimatum(
+        &reasons,
+        ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::DisconnectedByOtherconnection),
+    );
+}
+
 const DISCONNECT_REASON: ErrorInfo =
     ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::RpcInitiatedDisconnectByuser);
 
 /// How [`run_disconnect_probe`] ends the session.
 #[derive(Clone, Copy, Debug)]
 enum SessionEnd {
+    /// The display fails to start with this code, or with a plain error.
+    DisplayFails(Option<ErrorInfo>),
     /// `ServerEvent::Disconnect(DISCONNECT_REASON)` once the client is connected.
     Disconnect,
     /// The client presents an auto-reconnect cookie the server doesn't hold, and the credential validator rejects its
@@ -1943,10 +1924,13 @@ enum SessionEnd {
     /// The client presents the auto-reconnect cookie the server holds, but the server has a connection binder, and it
     /// refuses an auto-reconnect it can't restore to a credential-bound connection before any binding.
     ReconnectWithConnectionBinder,
+    /// A second client logs in and takes the session over.
+    Takeover,
 }
 
 /// Connects a client that sets `RNS_UD_CS_SUPPORT_ERRINFO_PDU` when `error_info` is true, ends the session as `end`
 /// says, and returns every reason the client got for the end, in order.
+/// It asserts that the server then closes the TLS session with close_notify before the deadline.
 ///
 /// With `client_keeps_sending`, the client sends input while the server ends the session, before it reads anything,
 /// as [`keep_sending`] describes.
@@ -1955,27 +1939,30 @@ async fn run_disconnect_probe(
     end: SessionEnd,
     client_keeps_sending: bool,
 ) -> Vec<session::GracefulDisconnectReason> {
-    let identity = test_tls_identity();
-    let (display_tx, display_rx) = mpsc::unbounded_channel();
-    let mut server = RdpServer::builder()
-        .with_addr(([127, 0, 0, 1], 0))
-        .with_tls(identity.make_acceptor().expect("failed to build TLS acceptor"))
-        .with_input_handler(TestInputHandler)
-        .with_display_handler(TestDisplay {
-            rx: Arc::new(Mutex::new(display_rx)),
-            offers_display_control: false,
-        })
-        .build();
-    server.set_credentials(Some(server::Credentials {
-        username: USERNAME.into(),
-        password: PASSWORD.into(),
-        domain: None,
-    }));
+    let (mut server, display_tx, config) = match end {
+        SessionEnd::DisplayFails(code) => (
+            tls_server(FailingDisplay { error_info: code }),
+            None,
+            default_client_config(),
+        ),
+        SessionEnd::Disconnect | SessionEnd::RefusedReconnect | SessionEnd::ReconnectWithConnectionBinder => {
+            let (display_tx, display_rx) = mpsc::unbounded_channel();
+            let display = TestDisplay {
+                rx: Arc::new(Mutex::new(display_rx)),
+                offers_display_control: false,
+            };
+            (tls_server(display), Some(display_tx), default_client_config())
+        }
+        SessionEnd::Takeover => {
+            let (server, display_tx) = hybrid_server();
+            (server, Some(display_tx), hybrid_client_config())
+        }
+    };
     if client_keeps_sending {
         server.set_close_timeout_for_test(UNHURRIED_CLOSE);
     }
     match end {
-        SessionEnd::Disconnect => {}
+        SessionEnd::DisplayFails(_) | SessionEnd::Disconnect | SessionEnd::Takeover => {}
         SessionEnd::RefusedReconnect => {
             server.set_auto_reconnect_cookie(Some(HELD_COOKIE));
             server.set_credential_validator(Some(Arc::new(RejectingValidator)));
@@ -1989,7 +1976,7 @@ async fn run_disconnect_probe(
     let opted_out = Arc::new(AtomicBool::new(false));
 
     let local = tokio::task::LocalSet::new();
-    let reasons = Box::pin(local.run_until({
+    let (reasons, close) = Box::pin(local.run_until({
         let opted_out = Arc::clone(&opted_out);
         async move {
             let server_task = tokio::task::spawn_local(async move {
@@ -1998,9 +1985,9 @@ async fn run_disconnect_probe(
 
             let server_addr = local_addr_of(&ev).await;
             let make_connector = |client_addr| {
-                let connector = connector::ClientConnector::new(default_client_config(), client_addr);
+                let connector = connector::ClientConnector::new(config.clone(), client_addr);
                 match end {
-                    SessionEnd::Disconnect => connector,
+                    SessionEnd::DisplayFails(_) | SessionEnd::Disconnect | SessionEnd::Takeover => connector,
                     SessionEnd::RefusedReconnect => connector.with_auto_reconnect_cookie(ServerAutoReconnect {
                         logon_id: 1,
                         random_bits: [0x66; 16],
@@ -2029,22 +2016,53 @@ async fn run_disconnect_probe(
             .build();
             let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
 
-            if matches!(end, SessionEnd::Disconnect) {
-                ev.send(ServerEvent::Disconnect(DISCONNECT_REASON)).unwrap();
-            }
+            let _second = match end {
+                SessionEnd::Disconnect => {
+                    ev.send(ServerEvent::Disconnect(DISCONNECT_REASON)).unwrap();
+                    None
+                }
+                SessionEnd::DisplayFails(_)
+                | SessionEnd::RefusedReconnect
+                | SessionEnd::ReconnectWithConnectionBinder => None,
+                // The second client holds the session until the probe ends.
+                SessionEnd::Takeover => {
+                    let connect = connect_client(server_addr, |client_addr| {
+                        connector::ClientConnector::new(hybrid_client_config(), client_addr)
+                    });
+                    let second = tokio::time::timeout(Duration::from_secs(10), connect)
+                        .await
+                        .expect("the authenticated newcomer must be served (Preempt), not queued");
+                    Some(second)
+                }
+            };
             if client_keeps_sending {
                 keep_sending(&mut framed)
                     .await
                     .expect("the client's input failed while the server ended the session");
             }
 
-            // Read until the server closes the connection or the deadline passes.
+            // Read until the ultimatum, the end of the stream, or the deadline.
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            let reasons = read_reasons(&mut stage, &mut image, &mut framed, deadline).await;
+            let mut reasons = Vec::new();
+            while !matches!(reasons.last(), Some(session::GracefulDisconnectReason::ServerInitiated)) {
+                let Some(reason) = read_reason(&mut stage, &mut image, &mut framed, deadline).await else {
+                    break;
+                };
+                reasons.push(reason);
+            }
+
+            // `None` when the deadline passes before the server closes the connection.
+            let close = {
+                use tokio::io::AsyncReadExt as _;
+
+                let (mut stream, _) = framed.into_inner();
+                let mut buf = [0u8; 1];
+                tokio::time::timeout_at(deadline, stream.read(&mut buf)).await.ok()
+            };
 
             drop(display_tx);
             server_task.abort();
-            reasons
+            (reasons, close)
         }
     }))
     .await;
@@ -2054,7 +2072,32 @@ async fn run_disconnect_probe(
         !error_info,
         "the client's RNS_UD_CS_SUPPORT_ERRINFO_PDU was not cleared"
     );
+    // oracle: spec RFC 8446 §6.1
+    assert!(
+        matches!(close, Some(Ok(0))),
+        "the server did not close the TLS session with close_notify after {reasons:?}, the next read gave {close:?}"
+    );
     reasons
+}
+
+/// A server on loopback that takes TLS logins with [`USERNAME`] and [`PASSWORD`] and shows `display`.
+fn tls_server(display: impl RdpServerDisplay + 'static) -> RdpServer {
+    let mut server = RdpServer::builder()
+        .with_addr(([127, 0, 0, 1], 0))
+        .with_tls(
+            test_tls_identity()
+                .make_acceptor()
+                .expect("failed to build TLS acceptor"),
+        )
+        .with_input_handler(TestInputHandler)
+        .with_display_handler(display)
+        .build();
+    server.set_credentials(Some(server::Credentials {
+        username: USERNAME.into(),
+        password: PASSWORD.into(),
+        domain: None,
+    }));
+    server
 }
 
 /// The auto-reconnect cookie the server in [`run_disconnect_probe`] holds for a reconnect.
