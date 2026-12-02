@@ -27,10 +27,25 @@ The patches are in `server/cef/patches`:
 | `in-process-audio-shutdown.patch` | Chromium | Stops the in-process audio service before its `AudioManager` |
 | `disable-chromium-shutdown-signals.patch` | Chromium, POSIX only | Lets Rust own shutdown cleanup |
 
-Patched CEF builds are published as [cef-distro releases](https://github.com/mamoreau-devolutions/cef-distro/releases); this revision uses [`v156.0.31`](https://github.com/mamoreau-devolutions/cef-distro/releases/tag/v156.0.31).
-Download `cef-156.0.31-<target>.tar.gz` for the build host (`linux-x64`, `linux-arm64`, `windows-x64`, `windows-arm64`, `macos-x64` or `macos-arm64`), check it against the release's `SHA256SUMS`, extract it, and set `CEF_PATH` to the extracted `cef-156.0.31-<target>` directory before building or packaging.
-A cef-rs revision older than the release's CEF version rejects it and silently falls back to stock CEF, so move this pin and the release together.
+Patched CEF builds are published as [cef-distro releases](https://github.com/Devolutions/cef-distro/releases): CEF's standard minimal binary distribution per target, with its manifest, SBOM and `SHA256SUMS`.
+`server/cef/cef-distro.json` names the release this revision uses.
+`server/cef/fetch-cef.ps1` downloads it for the build host (or `-Target linux-x64`, `linux-arm64`, `windows-x64`, `windows-arm64`, `macos-x64` or `macos-arm64`), checks it against the manifest and `SHA256SUMS`, imports it with the `export-cef-dir` tool of the pinned cef-rs revision, and prints the `CEF_PATH` directory under `server/cef/dependencies/cef`:
+
+```powershell
+$env:CEF_PATH = ./server/cef/fetch-cef.ps1
+```
+
+```sh
+export CEF_PATH="$(pwsh server/cef/fetch-cef.ps1)"
+```
+
+A stock CEF distribution has the same file name as a patched one, so the script caches by release and checksum; never reuse a `CEF_PATH` across releases by name.
+A cef-rs revision older than the release's CEF version rejects the directory and silently falls back to stock CEF, so move the cef-rs pin and `cef-distro.json` together.
+`v156.0.31` predates this format and publishes a ready `CEF_PATH` (`cef-156.0.31-<target>.tar.gz`), which the script extracts as is.
 The packager copies only regular files, so the distribution framework must not use symlinked `Versions` directories.
+
+The **CEF browser** workflow (`.github/workflows/cef-browser.yml`) builds the Windows x64 bundle against the pinned release and runs the browser suites with `server/cef/testing/run-suites.ps1`; dispatch it with another `release` to check a new cef-distro release before moving `cef-distro.json` to it.
+cef-distro does not run these suites itself.
 The custom build has been validated on macOS ARM64; Linux and Windows remain unverified.
 
 Run commands from the repository root.

@@ -1,0 +1,78 @@
+name: CEF browser
+
+# Builds the CEF browser server against a patched CEF release from cef-distro
+# (server/cef/cef-distro.json) and runs its browser suites, which exercise what
+# the patches add at runtime. cef-distro does not test its releases with
+# IronRDP, so this is where a patched CEF release is checked for IronRDP.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: cef-distro release tag to test (default server/cef/cef-distro.json)
+        type: string
+        required: false
+      suites:
+        description: Comma-separated suites to run (default all)
+        type: string
+        required: false
+  pull_request:
+    paths:
+      - 'server/cef/**'
+      - '.github/workflows/cef-browser.yml'
+  push:
+    branches:
+      - master
+      - ironrdp-browser
+    paths:
+      - 'server/cef/**'
+      - '.github/workflows/cef-browser.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cef-browser-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  suites:
+    name: Browser suites (windows-x64)
+    runs-on: windows-2025
+    timeout-minutes: 150
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Fetch the patched CEF release
+        shell: pwsh
+        env:
+          RELEASE: ${{ inputs.release }}
+        run: |
+          $arguments = @{}
+          if ($env:RELEASE) { $arguments.Release = $env:RELEASE }
+          ./server/cef/fetch-cef.ps1 @arguments
+
+      # Real-time scanning holds files in fresh browser profiles open, so the
+      # server's profile removal at shutdown fails on hosted runners.
+      - name: Stop real-time malware scanning
+        shell: pwsh
+        run: |
+          Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP -ErrorAction SilentlyContinue
+
+      - name: Build and run the browser suites
+        shell: pwsh
+        env:
+          SUITES: ${{ inputs.suites }}
+        run: |
+          ./server/cef/testing/run-suites.ps1 -Artifacts "$env:RUNNER_TEMP\suites" -Suites $env:SUITES
+
+      - name: Upload logs and reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cef-browser-suites-windows-x64
+          path: ${{ runner.temp }}/suites
+          if-no-files-found: ignore
+          retention-days: 14
