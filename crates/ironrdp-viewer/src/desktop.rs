@@ -2,8 +2,9 @@
 //!
 //! RemoteApp windows are local windows, so the remote desktop has to match the local one: its
 //! size spans every monitor, each monitor is advertised where it is, and the work area that
-//! maximized windows fill is the local one. Like mstsc and msrdc, the viewer derives all of this
-//! from the local monitors in RemoteApp mode, unless the desktop size is set explicitly.
+//! maximized windows fill is the local one, and the server draws for the primary monitor's scale.
+//! Like mstsc and msrdc, the viewer derives all of this from the local monitors in RemoteApp mode,
+//! unless the desktop size is set explicitly.
 
 use anyhow::Context as _;
 use ironrdp::client::config::ConfigBuilder;
@@ -11,7 +12,9 @@ use ironrdp::pdu::gcc::{ClientMonitorData, Monitor, MonitorFlags};
 use ironrdp_rail::pdu::{ClientSystemParameter, SystemParameterRectangle};
 use windows::Win32::Foundation::{LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
-use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_SWAPBUTTON, SPI_GETDRAGFULLWINDOWS, SPI_GETKEYBOARDCUES, SPI_GETKEYBOARDPREF,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
@@ -31,6 +34,8 @@ pub struct LocalDesktop {
     pub monitors: Vec<Monitor>,
     /// The local values of the RAIL client system parameters, the primary's work area included.
     pub system_parameters: Vec<ClientSystemParameter>,
+    /// The primary monitor's scale, in percent: 150 at 144 DPI.
+    pub scale_factor: Option<u32>,
 }
 
 impl LocalDesktop {
@@ -61,6 +66,8 @@ impl LocalDesktop {
         let height = u16::try_from(bottom - top).context("the monitors are too tall")?;
 
         let primary = monitors.iter().find(|monitor| monitor.primary).unwrap_or(&monitors[0]);
+        // 96 DPI is 100% ([MS-RDPBCGR] 2.2.1.3.2 `desktopScaleFactor` goes from 100 to 500).
+        let scale_factor = primary.dpi.map(|dpi| (dpi * 100 / 96).clamp(100, 500));
         // The primary monitor's top-left corner is the origin, so its work area is never negative.
         let work_area = primary.work;
         system_parameters.push(ClientSystemParameter::WorkArea(SystemParameterRectangle {
@@ -91,17 +98,21 @@ impl LocalDesktop {
             height,
             monitors,
             system_parameters,
+            scale_factor,
         })
     }
 
-    /// Makes the session's desktop this one.
+    /// Makes the session's desktop this one, at the primary monitor's scale unless `keep_scale`.
     ///
     /// A single monitor needs no Client Monitor Data: the desktop size describes it.
-    pub fn apply(self, builder: ConfigBuilder) -> ConfigBuilder {
-        let builder = builder
+    pub fn apply(self, builder: ConfigBuilder, keep_scale: bool) -> ConfigBuilder {
+        let mut builder = builder
             .with_desktop_width(self.width)
             .with_desktop_height(self.height)
             .with_rail_system_parameters(self.system_parameters);
+        if let Some(scale) = self.scale_factor.filter(|_| !keep_scale) {
+            builder = builder.with_desktop_scale_factor(scale);
+        }
         if self.monitors.len() > 1 {
             builder.with_monitor_layout(ClientMonitorData {
                 monitors: self.monitors,
@@ -117,6 +128,8 @@ struct HostMonitor {
     rect: RECT,
     work: RECT,
     primary: bool,
+    /// The monitor's effective DPI, which its scale setting sets.
+    dpi: Option<u32>,
 }
 
 fn local_monitors() -> anyhow::Result<Vec<HostMonitor>> {
@@ -130,10 +143,17 @@ fn local_monitors() -> anyhow::Result<Vec<HostMonitor>> {
         };
         // SAFETY: `info` is a writable MONITORINFO with its size set.
         if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+            let (mut dpi_x, mut dpi_y) = (0, 0);
+            // SAFETY: `monitor` comes from the enumeration, and both outputs are writable.
+            let dpi = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }
+                .ok()
+                .map(|()| dpi_x)
+                .filter(|dpi| *dpi > 0);
             monitors.push(HostMonitor {
                 rect: info.rcMonitor,
                 work: info.rcWork,
                 primary: info.dwFlags & MONITOR_PRIMARY != 0,
+                dpi,
             });
         }
         BOOL::from(true)
@@ -193,12 +213,14 @@ mod tests {
                 rect: rect(0, 0, 1920, 1200),
                 work: rect(0, 0, 1920, 1140),
                 primary: true,
+                dpi: Some(192),
             }],
             Vec::new(),
         )
         .unwrap();
 
         assert_eq!((desktop.width, desktop.height), (1920, 1200));
+        assert_eq!(desktop.scale_factor, Some(200));
         assert_eq!(
             desktop.system_parameters,
             [ClientSystemParameter::WorkArea(SystemParameterRectangle {
@@ -220,11 +242,13 @@ mod tests {
                     rect: rect(0, 0, 2560, 1440),
                     work: rect(0, 0, 2560, 1392),
                     primary: true,
+                    dpi: Some(144),
                 },
                 HostMonitor {
                     rect: rect(-1920, 200, 0, 1280),
                     work: rect(-1920, 200, 0, 1280),
                     primary: false,
+                    dpi: Some(96),
                 },
             ],
             Vec::new(),
@@ -232,6 +256,7 @@ mod tests {
         .unwrap();
 
         assert_eq!((desktop.width, desktop.height), (4480, 1440));
+        assert_eq!(desktop.scale_factor, Some(150));
         assert!(desktop.monitors[0].flags.contains(MonitorFlags::PRIMARY));
         assert_eq!(desktop.monitors[1].left, -1920);
         assert_eq!(

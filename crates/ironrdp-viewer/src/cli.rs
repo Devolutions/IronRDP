@@ -794,6 +794,9 @@ impl ViewerConfig {
             && args.desktop_height.is_none()
             && matches!(properties.desktop_width(), Ok(None))
             && matches!(properties.desktop_height(), Ok(None));
+        // The server draws for the primary monitor's scale, unless the scale is set explicitly.
+        #[cfg(windows)]
+        let keep_scale = args.scale_desktop.is_some() || matches!(properties.desktop_scale_factor(), Ok(Some(_)));
 
         // CLI arguments take precedence: apply them on top of the `.rdp`-derived builder.
         let mut builder = apply_cli_to_builder(builder, args, redirect_clipboard, redirect_webauthn);
@@ -802,7 +805,7 @@ impl ViewerConfig {
             match crate::desktop::LocalDesktop::query() {
                 Ok(desktop) => {
                     tracing::debug!(?desktop, "Mirroring the local desktop");
-                    builder = desktop.apply(builder);
+                    builder = desktop.apply(builder, keep_scale);
                 }
                 Err(error) => tracing::warn!(%error, "Unable to read the local desktop; using the default size"),
             }
