@@ -276,9 +276,12 @@ pub(crate) mod system_commands {
     use ironrdp_rail::pdu::{SystemCommand, SystemCommandPdu};
     use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
     use tracing::debug;
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-    use windows::Win32::UI::WindowsAndMessaging::{SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, WM_NCDESTROY, WM_SYSCOMMAND};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowRect, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, WM_DPICHANGED, WM_GETDPISCALEDSIZE, WM_NCDESTROY,
+        WM_SYSCOMMAND,
+    };
     use winit::window::Window;
 
     thread_local! {
@@ -319,6 +322,26 @@ pub(crate) mod system_commands {
         id: usize,
         _data: usize,
     ) -> LRESULT {
+        // A RemoteApp window shows the server's pixels 1:1, so it keeps its size on a monitor with
+        // another DPI. This holds inside a move loop too, where the viewer's own handling of the
+        // change cannot run: the loop runs from within its event handler.
+        if message == WM_GETDPISCALEDSIZE {
+            let mut rect = RECT::default();
+            // SAFETY: `hwnd` is the live window this message is for; `rect` is a valid out pointer.
+            if unsafe { GetWindowRect(hwnd, &raw mut rect) }.is_ok() {
+                // SAFETY: For this message, `lparam` points to the SIZE the window will take.
+                let size = unsafe { &mut *core::ptr::with_exposed_provenance_mut::<SIZE>(lparam.0.cast_unsigned()) };
+                *size = SIZE {
+                    cx: rect.right - rect.left,
+                    cy: rect.bottom - rect.top,
+                };
+                return LRESULT(1);
+            }
+        }
+        if message == WM_DPICHANGED {
+            // The window stays where the user or the server put it, at its size.
+            return LRESULT(0);
+        }
         if message == WM_SYSCOMMAND {
             // The low four bits of the command are used by the system.
             let command = match u32::try_from(wparam.0 & 0xFFF0).unwrap_or(0) {
@@ -461,9 +484,25 @@ pub(crate) struct RailWindows {
     cursor: Option<Cursor>,
     /// Whether the server pointer is hidden; windows created later start the same way.
     cursor_hidden: bool,
+    /// The top-left corner of the client desktop, all monitors included, from the primary
+    /// monitor's: negative with a monitor left of or above the primary.
+    desktop_origin: (i32, i32),
 }
 
 impl RailWindows {
+    /// Sets the top-left corner of the client desktop, from the primary monitor's.
+    pub(crate) fn set_desktop_origin(&mut self, origin: (i32, i32)) {
+        self.desktop_origin = origin;
+    }
+
+    /// A window's position on the session desktop, whose origin is the client desktop's top-left
+    /// corner, as pointer input needs it ([MS-RDPBCGR] 2.2.8.1.1.3.1.1.3: relative to the top-left
+    /// corner of the server's desktop); window orders place windows from the primary monitor's.
+    pub(crate) fn session_origin(&self, window_id: u32) -> Option<(i32, i32)> {
+        let model = self.model(window_id)?;
+        Some((model.x - self.desktop_origin.0, model.y - self.desktop_origin.1))
+    }
+
     /// Applies decoded windowing orders, creating, updating and closing local windows.
     pub(crate) fn apply_orders(
         &mut self,

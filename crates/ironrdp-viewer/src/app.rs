@@ -121,6 +121,14 @@ impl App {
         })
     }
 
+    /// Sets the top-left corner of the client desktop from the primary monitor's: pointer
+    /// positions are relative to it, and RemoteApp window positions to the primary monitor.
+    #[must_use]
+    pub fn with_desktop_origin(mut self, origin: (i32, i32)) -> Self {
+        self.inner.rail_windows.set_desktop_origin(origin);
+        self
+    }
+
     /// Attaches a macOS clipboard bridge owned by the window event loop.
     #[cfg(target_os = "macos")]
     #[must_use]
@@ -624,7 +632,7 @@ impl RpcApp {
                 // A pending release goes out before any later input.
                 self.send_pending_rail_input();
                 // A RemoteApp window shows its server rectangle 1:1 at the server position.
-                let origin = self.rail_windows.model(rail_window_id).map(|model| (model.x, model.y));
+                let origin = self.rail_windows.session_origin(rail_window_id);
                 let to_session = |x: f64, y: f64| origin.and_then(|origin| window_point_to_desktop(origin, x, y));
                 forward_input_event(&self.input_target, &mut self.input_database, &input, &to_session);
             }
@@ -1301,6 +1309,7 @@ mod win32 {
     use ironrdp_rail::pdu::{MoveSizeType, Rectangle};
     use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
     use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, SC_MOVE, SC_SIZE, SendMessageW, WM_SYSCOMMAND};
     use winit::window::Window;
 
@@ -1331,6 +1340,13 @@ mod win32 {
             MoveSizeType::BottomLeft => sc_size + 7,
             MoveSizeType::BottomRight => sc_size + 8,
         };
+        // The window holds the mouse since the button press that led here (winit captures it),
+        // and a mouse move or size loop ends at once unless the capture is released first.
+        //
+        // SAFETY: No preconditions; it releases this thread's mouse capture, if any.
+        if let Err(error) = unsafe { ReleaseCapture() } {
+            tracing::debug!(%error, "Unable to release the mouse capture");
+        }
         // SAFETY: `hwnd` is a window of this thread, alive while `window` is borrowed; the loop
         // dispatches messages and returns when the move or resize ends.
         unsafe { SendMessageW(hwnd, WM_SYSCOMMAND, Some(WPARAM(command)), Some(LPARAM(0))) };
