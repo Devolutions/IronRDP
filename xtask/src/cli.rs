@@ -52,6 +52,7 @@ TASKS:
                           Fuzz a specific target if any or all targets for a limited duration (default is 5s)
   wasm check              Ensure WASM module is compatible for the web
   wasm install            Install dependencies required to build the WASM target
+  wasm test               Run the WASM unit tests with wasm-bindgen-test-runner
   web check               Ensure Web Client is building without error
   web install             Install dependencies required to build and run Web Client
   web build               Build the Web Client
@@ -154,6 +155,7 @@ pub enum Action {
     },
     WasmCheck,
     WasmInstall,
+    WasmTest,
     WebCheck,
     WebInstall,
     WebBuild,
@@ -258,6 +260,7 @@ pub fn parse_args() -> anyhow::Result<Args> {
             Some("wasm") => match args.subcommand()?.as_deref() {
                 Some("check") => Action::WasmCheck,
                 Some("install") => Action::WasmInstall,
+                Some("test") => Action::WasmTest,
                 Some(unknown) => anyhow::bail!("unknown wasm action: {unknown}"),
                 None => Action::ShowHelp,
             },

@@ -23,6 +23,7 @@ mod cursor;
 mod drive;
 mod entra;
 mod error;
+mod h264;
 mod image;
 mod input;
 mod network_client;
