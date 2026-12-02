@@ -1101,17 +1101,12 @@ mod tests {
         }
     }
 
-    // oracle: regression https://github.com/Devolutions/IronRDP/pull/2567#discussion_r4761750118.
     #[cfg(not(windows))]
-    #[test]
-    fn camera_poll_failure_preserves_process_output_and_fails_next_operation() {
+    fn active_stage_with_camera() -> (super::ffi::ActiveStage, Box<crate::session::image::ffi::DecodedImage>) {
         use std::sync::Arc;
 
         use crate::connector::config::ffi::{ConfigBuilder, PerformanceFlags};
-        use crate::pdu::ffi::Action;
         use crate::session::image::ffi::{DecodedImage, PixelFormat};
-        use ironrdp::pdu::fast_path::{EncryptionFlags, FastPathHeader, FastPathUpdatePdu, Fragmentation, UpdateCode};
-        use ironrdp_core::encode_vec;
 
         let mut builder = ConfigBuilder::default();
         builder.with_username_and_password("user", "password");
@@ -1134,8 +1129,21 @@ mod tests {
         }
         .build();
         let camera = Arc::new(crate::camera::CameraShared::default());
-        let mut stage = super::ffi::ActiveStage(stage, activation_factory, None, Some(camera));
-        let mut image = DecodedImage::new(PixelFormat::BgrA32, 4, 8);
+        (
+            super::ffi::ActiveStage(stage, activation_factory, None, Some(camera)),
+            DecodedImage::new(PixelFormat::BgrA32, 4, 8),
+        )
+    }
+
+    // oracle: regression https://github.com/Devolutions/IronRDP/pull/2567#discussion_r4761750118.
+    #[cfg(not(windows))]
+    #[test]
+    fn camera_poll_failure_preserves_process_output_and_fails_next_operation() {
+        use crate::pdu::ffi::Action;
+        use ironrdp::pdu::fast_path::{EncryptionFlags, FastPathHeader, FastPathUpdatePdu, Fragmentation, UpdateCode};
+        use ironrdp_core::encode_vec;
+
+        let (mut stage, mut image) = active_stage_with_camera();
         let action = Action(ironrdp::pdu::Action::FastPath);
         let update = encode_vec(&FastPathUpdatePdu {
             fragmentation: Fragmentation::Single,
@@ -1166,6 +1174,29 @@ mod tests {
 
         let error = stage.process(&mut image, &action, &payload).err().unwrap();
         assert_eq!(error.to_string(), "camera redirection is supported only on Windows");
+    }
+
+    // oracle: regression https://github.com/Devolutions/IronRDP/pull/2567#discussion_r4761750118.
+    #[cfg(not(windows))]
+    #[test]
+    fn poll_camera_failure_is_sticky_for_process() {
+        use crate::pdu::ffi::Action;
+
+        let (mut stage, mut image) = active_stage_with_camera();
+        let poll_error = stage.poll_camera().err().unwrap();
+        assert_eq!(
+            poll_error.to_string(),
+            "camera redirection is supported only on Windows"
+        );
+
+        let process_error = stage
+            .process(&mut image, &Action(ironrdp::pdu::Action::X224), &[])
+            .err()
+            .unwrap();
+        assert_eq!(
+            process_error.to_string(),
+            "camera redirection is supported only on Windows"
+        );
     }
 
     #[test]
