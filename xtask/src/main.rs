@@ -147,6 +147,7 @@ fn main() -> anyhow::Result<()> {
         Action::BenchRfxDecodeWasm { simd } => bench::rfx_decode_wasm(&sh, simd)?,
         Action::WasmCheck => wasm::check(&sh)?,
         Action::WasmInstall => wasm::install(&sh)?,
+        Action::WasmTest => wasm::test(&sh)?,
         Action::WebCheck => web::check(&sh)?,
         Action::WebBuild => web::build(&sh, false)?,
         Action::WebInstall => web::install(&sh)?,

@@ -6,6 +6,9 @@ use crate::bin_install::CargoPackage;
 pub const CARGO_FUZZ: CargoPackage = CargoPackage::new("cargo-fuzz", "0.13.2");
 pub const CARGO_HACK: CargoPackage = CargoPackage::new("cargo-hack", "0.6.45");
 pub const WASM_PACK: CargoPackage = CargoPackage::new("wasm-pack", "0.15.0");
+// Must match the wasm-bindgen version in Cargo.lock.
+pub const WASM_BINDGEN_CLI: CargoPackage =
+    CargoPackage::new("wasm-bindgen-cli", "0.2.129").with_binary_name("wasm-bindgen-test-runner");
 pub const TYPOS_CLI: CargoPackage = CargoPackage::new("typos-cli", "1.48.0").with_binary_name("typos");
 pub const DIPLOMAT_TOOL: CargoPackage = CargoPackage::new("diplomat-tool", "0.17.0").with_git_tag(
     "https://github.com/Devolutions/diplomat",
