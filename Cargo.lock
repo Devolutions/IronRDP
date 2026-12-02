@@ -3636,6 +3636,7 @@ dependencies = [
  "ironrdp-rdpeusb",
  "ironrdp-rdpsnd",
  "ironrdp-svc",
+ "ironrdp-tls",
  "ironrdp-tokio",
  "ironrdp-usb",
  "qoicoubeh",

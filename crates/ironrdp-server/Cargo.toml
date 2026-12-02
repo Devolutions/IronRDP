@@ -16,19 +16,21 @@ categories.workspace = true
 doctest = true
 test = false
 
+[[test]]
+name = "tls_provider"
+path = "tests/tls_provider.rs"
+required-features = ["helper"]
+
 [features]
 default = ["rayon", "qoi", "qoiz", "rustls-aws-lc-rs"]
 # The crypto provider this crate asks tokio-rustls for, named as in `ironrdp-tls`.
 # `rustls-aws-lc-rs` is the default, as aws-lc-rs is tokio-rustls' own; a consumer that runs its
 # TLS on ring disables default features and enables `rustls-ring` instead, so this crate does
-# not pull aws-lc-rs in. rustls chooses a provider by itself only when exactly one of its
-# providers is compiled in. When both are — both of these
-# features enabled, or one of them plus another dependency enabling tokio-rustls' or rustls'
-# other provider, since features are additive across the dependency graph — or when neither is,
-# the consumer installs the provider it wants with `CryptoProvider::install_default` before
-# building a `ServerConfig`, whichever provider that is. `TlsIdentityCtx::make_acceptor` returns
-# an error rather than letting rustls panic when no default is installed and this crate's own
-# features leave rustls no single provider to choose.
+# not pull aws-lc-rs in. `TlsIdentityCtx::make_acceptor` uses the process-level default provider
+# if one is installed, otherwise the provider named here (aws-lc-rs when both are), whatever other
+# dependencies compile into rustls; with neither it returns an error. A consumer that builds its
+# own configuration with `ServerConfig::builder()` still has to install a process-level default
+# when rustls has no provider, or more than one, compiled in.
 rustls-aws-lc-rs = ["tokio-rustls/aws_lc_rs"]
 rustls-ring = ["tokio-rustls/ring"]
 helper = ["dep:x509-cert", "dep:rustls-pemfile"]
@@ -87,6 +89,8 @@ qoicoubeh = { version = "0.5", optional = true }
 zstd-safe = { version = "7.2", optional = true }
 
 [dev-dependencies]
+# Compiles aws-lc-rs into rustls whatever this crate's own features are, for `tls_provider`.
+ironrdp-tls = { path = "../ironrdp-tls", features = ["rustls-aws-lc-rs"] }
 tokio = { version = "1", features = ["sync"] }
 
 [lints]

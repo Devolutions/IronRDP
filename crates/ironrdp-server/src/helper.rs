@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rustls_pemfile::{certs, pkcs8_private_keys};
+use tokio_rustls::rustls::crypto::CryptoProvider;
 use tokio_rustls::rustls::pki_types::pem::PemObject as _;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::{TlsAcceptor, rustls};
@@ -71,28 +72,17 @@ impl TlsIdentityCtx {
 
     /// Builds a TLS acceptor for this identity.
     ///
-    /// The crypto provider is the process-level default if one is installed, otherwise the one
-    /// rustls selects from the providers compiled in — which it does only when exactly one is.
-    /// With no process-level default, this returns an error rather than letting rustls panic when
-    /// this crate's `rustls-aws-lc-rs` and `rustls-ring` features are both off or both on. The
-    /// check reads this crate's features, not rustls' own: a graph in which another dependency
-    /// compiles a provider into rustls is refused when this crate's features are off, and when it
-    /// adds the provider this crate's feature did not choose, rustls itself cannot choose. In
-    /// either case install the provider to use as the process-level default, as the error says.
+    /// The crypto provider is the process-level default if one is installed, otherwise the one this
+    /// crate's features name: aws-lc-rs with `rustls-aws-lc-rs` (also when both features are on),
+    /// ring with `rustls-ring` alone. With neither feature and no process-level default, this
+    /// returns an error.
+    ///
+    /// The provider is always passed to rustls explicitly, so the providers other dependencies
+    /// compile into rustls do not affect the choice. No process-level default is installed.
     pub fn make_acceptor(&self) -> ServerResult<TlsAcceptor> {
-        if rustls::crypto::CryptoProvider::get_default().is_none()
-            && cfg!(any(
-                not(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring")),
-                all(feature = "rustls-aws-lc-rs", feature = "rustls-ring")
-            ))
-        {
-            return Err(ServerError::reason(
-                "TLS crypto provider",
-                "no process-level default is installed, and with this crate's `rustls-aws-lc-rs` and `rustls-ring` features both off or both on rustls cannot choose one: enable exactly one of them, or install the provider to use (including one another dependency compiles into rustls) with `CryptoProvider::install_default`",
-            ));
-        }
-
-        let mut server_config = rustls::ServerConfig::builder()
+        let mut server_config = rustls::ServerConfig::builder_with_provider(crypto_provider()?)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| ServerError::custom("TLS protocol versions", e))?
             .with_no_client_auth()
             .with_single_cert(self.certs.clone(), self.priv_key.clone_key())
             .map_err(|e| ServerError::custom("bad certificate/key", e))?;
@@ -101,5 +91,34 @@ impl TlsIdentityCtx {
         server_config.key_log = Arc::new(rustls::KeyLogFile::new());
 
         Ok(TlsAcceptor::from(Arc::new(server_config)))
+    }
+}
+
+/// The process-level default provider if installed, otherwise the one this crate's features name.
+///
+/// `ServerConfig::builder()` is not used because, with no process-level default, it panics unless
+/// exactly one provider is compiled into rustls, and Cargo unifies rustls' features across the
+/// whole dependency graph.
+fn crypto_provider() -> ServerResult<Arc<CryptoProvider>> {
+    if let Some(provider) = CryptoProvider::get_default() {
+        return Ok(Arc::clone(provider));
+    }
+
+    #[cfg(feature = "rustls-aws-lc-rs")]
+    {
+        Ok(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+    }
+
+    #[cfg(all(feature = "rustls-ring", not(feature = "rustls-aws-lc-rs")))]
+    {
+        Ok(Arc::new(rustls::crypto::ring::default_provider()))
+    }
+
+    #[cfg(not(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring")))]
+    {
+        Err(ServerError::reason(
+            "TLS crypto provider",
+            "no process-level default is installed and this crate's `rustls-aws-lc-rs` and `rustls-ring` features are both off: enable one of them, or install a provider with `CryptoProvider::install_default`",
+        ))
     }
 }
