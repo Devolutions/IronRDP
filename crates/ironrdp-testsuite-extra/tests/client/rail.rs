@@ -841,3 +841,21 @@ fn execute_result_with_a_null_terminated_program_decodes() {
     };
     assert_eq!(result.executable, "dummy-entry");
 }
+
+// oracle: spec MS-RDPERP §2.2.2.3.2 (ExeOrFile MUST be present: it names the program to launch)
+#[test]
+fn execute_result_with_only_a_null_terminator_is_rejected() {
+    // Without its terminator, nothing names the program, and the result could not be encoded again.
+    let bytes = [
+        0x80, 0x00, // orderType: TS_RAIL_ORDER_EXEC_RESULT
+        0x12, 0x00, // orderLength: 18
+        0x00, 0x00, // Flags
+        0x00, 0x00, // ExecResult: RAIL_EXEC_S_OK
+        0x00, 0x00, 0x00, 0x00, // RawResult
+        0x00, 0x00, // Padding
+        0x02, 0x00, // ExeOrFileLength: 2
+        0x00, 0x00, // ExeOrFile: a null terminator only
+    ];
+
+    assert!(decode::<RailPdu>(bytes.as_slice()).is_err());
+}

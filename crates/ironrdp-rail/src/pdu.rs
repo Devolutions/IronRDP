@@ -2191,6 +2191,9 @@ fn decode_execute_result(src: &mut ReadCursor<'_>) -> DecodeResult<ExecuteResult
     if executable.contains('\0') {
         return Err(invalid_field_err!("ExeOrFile", "must not contain a null terminator"));
     }
+    if executable.is_empty() {
+        return Err(invalid_field_err!("ExeOrFile", "must name a program"));
+    }
     Ok(ExecuteResultPdu {
         flags,
         result,
