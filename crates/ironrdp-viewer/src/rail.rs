@@ -493,6 +493,15 @@ pub(crate) mod system_commands {
     }
 }
 
+/// Sets the icon the taskbar and Alt+Tab show (Windows' big window icon), which winit keeps apart
+/// from the title bar's.
+fn set_taskbar_icon(window: &Window, icon: Option<Icon>) {
+    #[cfg(windows)]
+    winit::platform::windows::WindowExtWindows::set_taskbar_icon(window, icon);
+    #[cfg(not(windows))]
+    let _ = (window, icon);
+}
+
 /// Converts a TS_ICON_INFO ([MS-RDPERP] 2.2.1.2.3) to RGBA8888 rows, top-down.
 ///
 /// Color bitmaps are bottom-up DIB rows of 1, 4 or 8 bits per pixel (palette indexes),
@@ -589,7 +598,10 @@ struct RailWindow {
     model: RailWindowModel,
     local: Option<LocalWindow>,
     pixels: Option<WindowPixels>,
+    /// The title bar icon: the small icon, or the big one when the server sends no small one.
     icon: Option<Icon>,
+    /// The taskbar and Alt+Tab icon.
+    big_icon: Option<Icon>,
 }
 
 /// The local windows of a RemoteApp session.
@@ -699,11 +711,15 @@ impl RailWindows {
                     }
                 }
                 let pending_icons = &mut self.pending_icons;
-                let window = self.windows.entry(window_id).or_insert_with(|| RailWindow {
-                    model: RailWindowModel::default(),
-                    local: None,
-                    pixels: None,
-                    icon: pending_icons.remove(&window_id),
+                let window = self.windows.entry(window_id).or_insert_with(|| {
+                    let icon = pending_icons.remove(&window_id);
+                    RailWindow {
+                        model: RailWindowModel::default(),
+                        local: None,
+                        pixels: None,
+                        big_icon: icon.clone(),
+                        icon,
+                    }
                 });
                 let changes = window.model.apply(&state);
                 #[cfg(windows)]
@@ -768,8 +784,15 @@ impl RailWindows {
             }
             return;
         };
-        // The large icon is the one the taskbar shows; the small one only fills a gap.
-        if icon.big || window.icon.is_none() {
+        // The big icon is the one the taskbar and Alt+Tab show; the title bar takes the small
+        // one, or the big one until a small one comes.
+        if icon.big {
+            if let Some(local) = &window.local {
+                set_taskbar_icon(&local.window, Some(local_icon.clone()));
+            }
+            window.big_icon = Some(local_icon.clone());
+        }
+        if !icon.big || window.icon.is_none() {
             if let Some(local) = &window.local {
                 local.window.set_window_icon(Some(local_icon.clone()));
             }
@@ -838,6 +861,7 @@ impl RailWindows {
                     #[cfg(windows)]
                     system_commands::forward(&local.window, window_id);
                     local.window.set_window_icon(window.icon.clone());
+                    set_taskbar_icon(&local.window, window.big_icon.clone());
                     if let Some(cursor) = cursor {
                         local.window.set_cursor(cursor);
                     }
