@@ -371,7 +371,7 @@ mod native {
 
     pub(crate) struct CameraShared {
         failure: CameraFailure,
-        poll_failure: CameraPollFailure,
+        pub(super) poll_failure: CameraPollFailure,
         hotplug: Arc<CameraHotplug>,
         samples: sample_queue::Queue<(SampleLifetime, DvcMessageBatch)>,
         devices: Arc<Mutex<Vec<RedirectedDevice>>>,
