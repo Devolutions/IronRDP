@@ -261,6 +261,95 @@ pub fn fits_window_pixel_budget((width, height): (u16, u16), other_windows_pixel
     pixels <= MAX_WINDOW_PIXELS && other_windows_pixels.saturating_add(pixels) <= MAX_TOTAL_WINDOW_PIXELS
 }
 
+/// Minimize, maximize and restore commands on RemoteApp windows, which go to the server.
+///
+/// The taskbar, the keyboard (Win+Up, Win+Down) and Snap send them to the local window, which would
+/// act on them by itself and leave the server's window as it was. Like mstsc and msrdc, the viewer
+/// sends them to the server in Client System Command PDUs ([MS-RDPERP] 2.2.2.6.1) instead, and
+/// shows the window as the server's window orders then say.
+#[cfg(windows)]
+pub(crate) mod system_commands {
+    use core::cell::RefCell;
+
+    use ironrdp::client::rail::RailInputEvent;
+    use ironrdp::client::rdp::RdpInputSender;
+    use ironrdp_rail::pdu::{SystemCommand, SystemCommandPdu};
+    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    use tracing::debug;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, WM_NCDESTROY, WM_SYSCOMMAND};
+    use winit::window::Window;
+
+    thread_local! {
+        static SENDER: RefCell<Option<RdpInputSender>> = const { RefCell::new(None) };
+    }
+
+    /// Sends the RemoteApp windows' system commands through `sender`, from now on.
+    pub(crate) fn set_sender(sender: RdpInputSender) {
+        SENDER.with(|cell| *cell.borrow_mut() = Some(sender));
+    }
+
+    /// Sends `window`'s system commands to the server as the RAIL window `window_id`'s.
+    pub(crate) fn forward(window: &Window, window_id: u32) {
+        let Ok(handle) = window.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+            return;
+        };
+        let hwnd = HWND(core::ptr::with_exposed_provenance_mut(
+            handle.hwnd.get().cast_unsigned(),
+        ));
+        let Ok(id) = usize::try_from(window_id) else {
+            return;
+        };
+        // SAFETY: `hwnd` is a window of this thread; the subclass removes itself when the window
+        // is destroyed.
+        if !unsafe { SetWindowSubclass(hwnd, Some(subclass), id, 0) }.as_bool() {
+            debug!(window_id, "Unable to forward a RemoteApp window's system commands");
+        }
+    }
+
+    extern "system" fn subclass(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        if message == WM_SYSCOMMAND {
+            // The low four bits of the command are used by the system.
+            let command = match u32::try_from(wparam.0 & 0xFFF0).unwrap_or(0) {
+                SC_MINIMIZE => Some(SystemCommand::Minimize),
+                SC_MAXIMIZE => Some(SystemCommand::Maximize),
+                SC_RESTORE => Some(SystemCommand::Restore),
+                _ => None,
+            };
+            if let (Some(command), Ok(window_id)) = (command, u32::try_from(id)) {
+                let sent = SENDER.with(|cell| {
+                    cell.borrow().as_ref().is_some_and(|sender| {
+                        sender
+                            .try_send_rail_input(RailInputEvent::SystemCommand(SystemCommandPdu { window_id, command }))
+                            .is_ok()
+                    })
+                });
+                if sent {
+                    debug!(window_id, ?command, "Forwarded a system command to the server");
+                    return LRESULT(0);
+                }
+            }
+        }
+        if message == WM_NCDESTROY {
+            // SAFETY: Removes this subclass from the window being destroyed.
+            let _ = unsafe { RemoveWindowSubclass(hwnd, Some(subclass), id) };
+        }
+        // SAFETY: Passes the message on to the window's own procedure.
+        unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+    }
+}
+
 /// Converts a TS_ICON_INFO ([MS-RDPERP] 2.2.1.2.3) to RGBA8888 rows, top-down.
 ///
 /// Color bitmaps are bottom-up DIB rows of 1, 4 or 8 bits per pixel (palette indexes),
@@ -563,6 +652,8 @@ impl RailWindows {
             match create_local_window(event_loop, context, model, owner_window.as_deref()) {
                 Ok(mut local) => {
                     local.owner = owner_id;
+                    #[cfg(windows)]
+                    system_commands::forward(&local.window, window_id);
                     local.window.set_window_icon(window.icon.clone());
                     if let Some(cursor) = cursor {
                         local.window.set_cursor(cursor);

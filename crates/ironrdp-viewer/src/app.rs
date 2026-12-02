@@ -103,6 +103,10 @@ impl App {
         initial_window_size: PhysicalSize<u32>,
         remote_app: bool,
     ) -> anyhow::Result<Self> {
+        #[cfg(windows)]
+        if remote_app {
+            crate::rail::system_commands::set_sender(input_event_sender.clone());
+        }
         let inner = RpcApp::new_inner(
             event_loop,
             InputTarget::Direct(input_event_sender.clone()),
