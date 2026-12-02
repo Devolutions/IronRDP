@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Context as _;
-use ironrdp::client::rail::RailInputEvent;
+use ironrdp::client::rail::{RailControlEvent, RailInputEvent};
 use ironrdp::client::rdp::{
     AutoReconnectDecision, RDPEI_MAX_TOUCH_CONTACTS, RdpInputEvent, RdpInputSender, RdpOutputEvent,
 };
@@ -855,6 +855,10 @@ impl RpcApp {
                     "RAIL application identity received"
                 );
             }
+            RdpOutputEvent::RailControl(RailControlEvent::PowerDisplayRequest(pdu)) => {
+                debug!(active = pdu.active, "RAIL power display request");
+                keep_display_on(pdu.active);
+            }
             RdpOutputEvent::RailControl(control) => {
                 debug!(?control, "RAIL control received");
             }
@@ -1225,4 +1229,25 @@ fn mouse_button_operation(state: event::ElementState, button: event::MouseButton
         event::ElementState::Pressed => ironrdp::input::Operation::MouseButtonPressed(mouse_button),
         event::ElementState::Released => ironrdp::input::Operation::MouseButtonReleased(mouse_button),
     })
+}
+
+/// Keeps the local display on while the server's session is active ([MS-RDPERP] 2.2.2.13.1 Power
+/// Display Request), and lets it sleep again when the session goes idle. The request belongs to the
+/// event loop's thread, and ends with the process.
+fn keep_display_on(active: bool) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, SetThreadExecutionState};
+        let state = if active {
+            ES_CONTINUOUS | ES_DISPLAY_REQUIRED
+        } else {
+            ES_CONTINUOUS
+        };
+        // SAFETY: No preconditions; it only changes this thread's power request.
+        if unsafe { SetThreadExecutionState(state) }.0 == 0 {
+            debug!(active, "Unable to change the display power request");
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = active;
 }
