@@ -743,6 +743,20 @@ impl RailWindows {
         self.windows.get(&window_id).map(|window| &window.model)
     }
 
+    /// Returns the local window of a RAIL window, while it is shown.
+    pub(crate) fn local_window(&self, window_id: u32) -> Option<Arc<Window>> {
+        let local = self.windows.get(&window_id)?.local.as_ref()?;
+        Some(Arc::clone(&local.window))
+    }
+
+    /// Records where a window went after a local move or resize, so input keeps mapping to it.
+    pub(crate) fn set_origin(&mut self, window_id: u32, x: i32, y: i32) {
+        if let Some(window) = self.windows.get_mut(&window_id) {
+            window.model.x = x;
+            window.model.y = y;
+        }
+    }
+
     /// Returns the RAIL window ID of a local window.
     pub(crate) fn find(&self, id: WindowId) -> Option<u32> {
         self.windows.iter().find_map(|(window_id, window)| {
