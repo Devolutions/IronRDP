@@ -1,10 +1,11 @@
 use ironrdp_client::rail::{RailClient, RailControlEvent, RailEvent, RailInputEvent};
 use ironrdp_core::{decode, encode_vec};
+use ironrdp_pdu::rdp::capability_sets::RailSupportLevel;
 use ironrdp_rail::pdu::{
     AccentColor, ActivatePdu, ClientStatusPdu, ClientSystemParameter, ClientSystemParametersPdu, CloakPdu, ExecutePdu,
-    ExecuteResult, ExecuteResultPdu, FilterKeys, HandshakeExPdu, HandshakePdu, HighContrast, LocalMoveSizePdu,
-    MinMaxInfoPdu, MoveSizeType, RailPdu, Rectangle, SnapArrangePdu, StickyKeys, SystemParameterRectangle,
-    TaskbarInfoPdu, TaskbarMessage, ToggleKeys, WindowMovePdu,
+    ExecuteResult, ExecuteResultPdu, FilterKeys, HandshakeExPdu, HandshakePdu, HighContrast, LanguageImeInfoPdu,
+    LanguageProfileType, LocalMoveSizePdu, MinMaxInfoPdu, MoveSizeType, RailGuid, RailPdu, Rectangle, SnapArrangePdu,
+    StickyKeys, SystemParameterRectangle, TaskbarInfoPdu, TaskbarMessage, ToggleKeys, WindowMovePdu,
 };
 use ironrdp_svc::{SvcMessage, SvcProcessor as _};
 use proptest::prelude::*;
@@ -441,6 +442,32 @@ proptest! {
                 prop_assert_eq!(&emitted_requests, &queued_requests);
             }
         }
+    }
+}
+
+// oracle: spec MS-RDPERP §2.2.2.10.1 (the Language Profile Information PDU is sent only when both
+// endpoints advertise TS_RAIL_LEVEL_LANGUAGE_IME_SYNC_SUPPORTED)
+#[rstest]
+#[case::both_endpoints(RailSupportLevel::SUPPORTED | RailSupportLevel::LANGUAGE_IME_SYNC_SUPPORTED, true)]
+#[case::not_both_endpoints(RailSupportLevel::SUPPORTED, false)]
+#[case::not_negotiated(RailSupportLevel::empty(), false)]
+fn language_profile_needs_ime_sync_from_both_endpoints(#[case] negotiated: RailSupportLevel, #[case] sent: bool) {
+    let mut client = established_client(None);
+    client.set_negotiated_support_level(negotiated);
+    let profile = LanguageImeInfoPdu {
+        profile_type: LanguageProfileType::KeyboardLayout,
+        language_id: 0x0409,
+        language_profile_clsid: RailGuid::NULL,
+        profile_guid: RailGuid::NULL,
+        keyboard_layout: 0x0000_0409,
+    };
+
+    let result = client.queue_input(RailInputEvent::LanguageImeInfo(profile));
+
+    if sent {
+        assert_eq!(sent_pdus(result.unwrap().into()), [RailPdu::LanguageImeInfo(profile)]);
+    } else {
+        assert!(result.is_err());
     }
 }
 
