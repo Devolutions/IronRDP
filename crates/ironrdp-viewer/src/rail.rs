@@ -270,27 +270,131 @@ pub fn fits_window_pixel_budget((width, height): (u16, u16), other_windows_pixel
 #[cfg(windows)]
 pub(crate) mod system_commands {
     use core::cell::RefCell;
+    use std::collections::HashMap;
 
     use ironrdp::client::rail::RailInputEvent;
     use ironrdp::client::rdp::RdpInputSender;
-    use ironrdp_rail::pdu::{SystemCommand, SystemCommandPdu};
+    use ironrdp_rail::pdu::{Rectangle, SystemCommand, SystemCommandPdu, WindowMovePdu};
     use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
     use tracing::debug;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+    use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowRect, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, WM_DPICHANGED, WM_GETDPISCALEDSIZE, WM_NCDESTROY,
-        WM_SYSCOMMAND,
+        GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
+        IsZoomed, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, WM_DPICHANGED,
+        WM_GETDPISCALEDSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SYSCOMMAND,
     };
     use winit::window::Window;
 
+    /// Resize margins of a RemoteApp window: left, top, right and bottom, in pixels.
+    type Margins = [u32; 4];
+
     thread_local! {
         static SENDER: RefCell<Option<RdpInputSender>> = const { RefCell::new(None) };
+        /// The resize margins of the windows whose server leaves their shadows out, by window ID.
+        static MARGINS: RefCell<HashMap<usize, Margins>> = RefCell::new(HashMap::new());
+    }
+
+    /// Lets the RAIL window `window_id` be resized from its edges where its server gives it a
+    /// resize margin ([MS-RDPERP] 2.2.1.3.1.2.1): the server left out the shadow the user would
+    /// otherwise resize it from.
+    pub(crate) fn set_resize_margins(window_id: u32, x: Option<(u32, u32)>, y: Option<(u32, u32)>) {
+        let Ok(id) = usize::try_from(window_id) else {
+            return;
+        };
+        MARGINS.with(|cell| {
+            let mut margins = cell.borrow_mut();
+            let entry = margins.entry(id).or_default();
+            if let Some((left, right)) = x {
+                (entry[0], entry[2]) = (left, right);
+            }
+            if let Some((top, bottom)) = y {
+                (entry[1], entry[3]) = (top, bottom);
+            }
+            if *entry == [0; 4] {
+                margins.remove(&id);
+            }
+        });
+    }
+
+    /// Which edge or corner of `hwnd` resizes it at the screen point in `lparam`, if any: within
+    /// the system's sizing border of an edge with a resize margin.
+    fn resize_hit(hwnd: HWND, id: usize, lparam: LPARAM) -> Option<u32> {
+        let margins = MARGINS.with(|cell| cell.borrow().get(&id).copied())?;
+        // SAFETY: `hwnd` is the live window the message is for.
+        if unsafe { IsZoomed(hwnd) }.as_bool() {
+            return None;
+        }
+        let mut rect = RECT::default();
+        // SAFETY: As above; `rect` is a valid out pointer.
+        unsafe { GetWindowRect(hwnd, &raw mut rect) }.ok()?;
+        // The point is in the low and high words, signed on multiple monitors.
+        let bytes = lparam.0.to_le_bytes();
+        let (x, y) = (
+            i32::from(i16::from_le_bytes([bytes[0], bytes[1]])),
+            i32::from(i16::from_le_bytes([bytes[2], bytes[3]])),
+        );
+        // SAFETY: `hwnd` is the live window the message is for.
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        // SAFETY: A plain system metric query.
+        let frame = unsafe { GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) };
+        // SAFETY: As above.
+        let padding = unsafe { GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) };
+        let border = frame + padding;
+        let thickness = |margin: u32| i32::try_from(margin).unwrap_or(i32::MAX).min(border.max(1));
+        let left = margins[0] > 0 && x < rect.left + thickness(margins[0]);
+        let top = margins[1] > 0 && y < rect.top + thickness(margins[1]);
+        let right = margins[2] > 0 && x >= rect.right - thickness(margins[2]);
+        let bottom = margins[3] > 0 && y >= rect.bottom - thickness(margins[3]);
+        let hit = match (left, top, right, bottom) {
+            (true, true, _, _) => HTTOPLEFT,
+            (_, true, true, _) => HTTOPRIGHT,
+            (true, _, _, true) => HTBOTTOMLEFT,
+            (_, _, true, true) => HTBOTTOMRIGHT,
+            (true, ..) => HTLEFT,
+            (_, true, ..) => HTTOP,
+            (_, _, true, _) => HTRIGHT,
+            (.., true) => HTBOTTOM,
+            _ => return None,
+        };
+        Some(hit)
+    }
+
+    /// Tells the server where the user resized `hwnd`, the RAIL window `id`, to.
+    fn send_window_rect(hwnd: HWND, id: usize) {
+        let mut rect = RECT::default();
+        // SAFETY: `hwnd` is the live window the message is for; `rect` is a valid out pointer.
+        if unsafe { GetWindowRect(hwnd, &raw mut rect) }.is_err() {
+            return;
+        }
+        let Ok(window_id) = u32::try_from(id) else {
+            return;
+        };
+        let clamp = |value: i32| i16::try_from(value).unwrap_or(if value < 0 { i16::MIN } else { i16::MAX });
+        let rectangle = Rectangle {
+            left: clamp(rect.left),
+            top: clamp(rect.top),
+            right: clamp(rect.right),
+            bottom: clamp(rect.bottom),
+        };
+        if send(RailInputEvent::WindowMove(WindowMovePdu { window_id, rectangle })) {
+            debug!(window_id, ?rectangle, "Resized a RemoteApp window from its edge");
+        }
     }
 
     /// Sends the RemoteApp windows' system commands through `sender`, from now on.
     pub(crate) fn set_sender(sender: RdpInputSender) {
         SENDER.with(|cell| *cell.borrow_mut() = Some(sender));
+    }
+
+    /// Sends a RAIL message through the sender, if there is one and it has room.
+    fn send(event: RailInputEvent) -> bool {
+        SENDER.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .is_some_and(|sender| sender.try_send_rail_input(event).is_ok())
+        })
     }
 
     /// Sends `window`'s system commands to the server as the RAIL window `window_id`'s.
@@ -342,6 +446,21 @@ pub(crate) mod system_commands {
             // The window stays where the user or the server put it, at its size.
             return LRESULT(0);
         }
+        if message == WM_NCHITTEST
+            && let Some(hit) = resize_hit(hwnd, id, lparam)
+        {
+            return LRESULT(isize::try_from(hit).unwrap_or_default());
+        }
+        if message == WM_NCLBUTTONDOWN
+            && (HTLEFT..=HTBOTTOMRIGHT).contains(&u32::try_from(wparam.0).unwrap_or(HTCLIENT))
+        {
+            // The system's size loop runs until the user lets go; the server then resizes the
+            // app's window to match.
+            // SAFETY: Passes the message on to the window's own procedure.
+            let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+            send_window_rect(hwnd, id);
+            return result;
+        }
         if message == WM_SYSCOMMAND {
             // The low four bits of the command are used by the system.
             let command = match u32::try_from(wparam.0 & 0xFFF0).unwrap_or(0) {
@@ -365,6 +484,7 @@ pub(crate) mod system_commands {
             }
         }
         if message == WM_NCDESTROY {
+            MARGINS.with(|cell| cell.borrow_mut().remove(&id));
             // SAFETY: Removes this subclass from the window being destroyed.
             let _ = unsafe { RemoveWindowSubclass(hwnd, Some(subclass), id) };
         }
@@ -574,6 +694,17 @@ impl RailWindows {
                     icon: pending_icons.remove(&window_id),
                 });
                 let changes = window.model.apply(&state);
+                #[cfg(windows)]
+                if state.resize_margin_x.is_some() || state.resize_margin_y.is_some() {
+                    let pair = |margins: Option<ironrdp::pdu::window::ResizeMargins>| {
+                        margins.map(|margins| (margins.start, margins.end))
+                    };
+                    system_commands::set_resize_margins(
+                        window_id,
+                        pair(state.resize_margin_x),
+                        pair(state.resize_margin_y),
+                    );
+                }
                 self.sync_local_window(event_loop, context, window_id, changes);
             }
         }
