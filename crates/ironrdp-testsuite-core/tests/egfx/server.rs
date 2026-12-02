@@ -1747,6 +1747,53 @@ fn uncompressed_region_is_placed_at_its_rectangle() {
     assert_eq!(server.frames_in_flight(), 1);
 }
 
+#[test]
+fn alpha_region_goes_through_the_alpha_codec() {
+    // oracle: spec MS-RDPEGFX §3.3.5.1 (only the Alpha codec sets a window surface's alpha)
+    let (mut server, surface_id) = mixed_frame_server(CapabilitySet::V8 {
+        flags: CapabilitiesV8Flags::SMALL_CACHE,
+    });
+    let region = ExclusiveRectangle {
+        left: 2,
+        top: 3,
+        right: 6,
+        bottom: 5,
+    };
+    let alpha = [0, 0, 0x80, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+
+    server
+        .try_send_alpha_region(surface_id, &alpha, region.clone(), 7)
+        .expect("queue alpha");
+
+    let pdus = decode_drained_pdus(&mut server);
+    assert_eq!(pdus.len(), 3, "StartFrame, WireToSurface1 and EndFrame");
+    let GfxPdu::WireToSurface1(wire) = &pdus[1] else {
+        panic!("expected WireToSurface1");
+    };
+    assert_eq!(wire.codec_id, Codec1Type::Alpha);
+    assert_eq!(wire.destination_rectangle, region);
+    assert_eq!(wire.bitmap_data, ironrdp_graphics::alpha::encode(&alpha));
+}
+
+#[test]
+fn alpha_region_rejects_a_wrong_pixel_count() {
+    let (mut server, surface_id) = mixed_frame_server(CapabilitySet::V8 {
+        flags: CapabilitiesV8Flags::SMALL_CACHE,
+    });
+    let region = ExclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: 4,
+        bottom: 4,
+    };
+
+    assert_eq!(
+        server.try_send_alpha_region(surface_id, &[0xFF; 15], region, 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(server.drain_output().is_empty(), "a rejected region queues nothing");
+}
+
 #[rstest]
 #[case::empty_width(ExclusiveRectangle { left: 8, top: 0, right: 8, bottom: 4 }, 0)]
 #[case::empty_height(ExclusiveRectangle { left: 0, top: 4, right: 8, bottom: 4 }, 0)]

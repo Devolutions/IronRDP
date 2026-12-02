@@ -1,4 +1,4 @@
-use ironrdp_graphics::alpha::{AlphaDecodeError, AlphaRun, decode};
+use ironrdp_graphics::alpha::{AlphaDecodeError, AlphaRun, decode, encode};
 
 /// `alphaSig` (0x414C, "LA" on the wire) followed by `compressed`.
 fn header(compressed: u16) -> Vec<u8> {
@@ -201,4 +201,37 @@ fn wrong_signature_is_rejected() {
 fn missing_header_is_truncated() {
     // oracle: spec MS-RDPEGFX §2.2.4.3 (alphaSig and compressed are 2 bytes each)
     assert_eq!(decode_to_vec(&[0x4C, 0x41, 0], 1, 1), Err(AlphaDecodeError::Truncated));
+}
+
+#[test]
+fn encoded_runs_decode_to_the_same_opacity() {
+    // oracle: round trip through the decoder, which follows MS-RDPEGFX §2.2.4.3.1
+    let mut alpha = vec![0u8; 300];
+    alpha.extend(vec![0xFF; 70_000]);
+    alpha.extend([1, 2, 3, 4]);
+    let height = u16::try_from(alpha.len() / 2).unwrap();
+    let stream = encode(&alpha);
+    // The header, then segments of four, eight and four times two bytes.
+    assert_eq!(stream.len(), 4 + 4 + 8 + 8);
+    assert_eq!(decode_to_vec(&stream, 2, height), Ok(alpha));
+}
+
+#[test]
+fn varied_opacity_is_encoded_raw() {
+    // oracle: spec MS-RDPEGFX §2.2.4.3 (compressed 0 when runs would be larger)
+    let alpha: Vec<u8> = (0..=255).collect();
+    let stream = encode(&alpha);
+    assert_eq!(&stream[..4], &*header(0));
+    assert_eq!(decode_to_vec(&stream, 16, 16), Ok(alpha));
+}
+
+#[test]
+fn long_runs_use_the_wider_lengths() {
+    // oracle: spec MS-RDPEGFX §2.2.4.3.1 (0xFF and 0xFFFF escapes)
+    assert_eq!(encode(&[7; 254]), [header(1), vec![7, 254]].concat());
+    assert_eq!(encode(&[7; 255]), [header(1), vec![7, 0xFF, 0xFF, 0x00]].concat());
+    assert_eq!(
+        encode(&vec![7; 65_535]),
+        [header(1), vec![7, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00]].concat()
+    );
 }
