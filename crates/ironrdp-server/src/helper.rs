@@ -72,13 +72,13 @@ impl TlsIdentityCtx {
 
     /// Builds a TLS acceptor for this identity.
     ///
-    /// The crypto provider is the process-level default if one is installed, otherwise the one this
-    /// crate's features name: aws-lc-rs with `rustls-aws-lc-rs` (also when both features are on),
-    /// ring with `rustls-ring` alone. With neither feature and no process-level default, this
-    /// returns an error.
+    /// Uses the process-level default crypto provider if one is installed.
+    /// Otherwise uses the provider selected by this crate's features (`aws-lc-rs` with `rustls-aws-lc-rs`,
+    /// including when both features are on; `ring` with `rustls-ring` alone).
+    /// Returns an error when neither feature is enabled and no process-level default is installed.
     ///
-    /// The provider is always passed to rustls explicitly, so the providers other dependencies
-    /// compile into rustls do not affect the choice. No process-level default is installed.
+    /// Passes the provider to rustls explicitly so providers compiled in by other dependencies do not affect it.
+    /// Does not install a process-level default.
     pub fn make_acceptor(&self) -> ServerResult<TlsAcceptor> {
         let mut server_config = rustls::ServerConfig::builder_with_provider(crypto_provider()?)
             .with_safe_default_protocol_versions()

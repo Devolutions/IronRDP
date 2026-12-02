@@ -1,10 +1,9 @@
 //! The crypto provider `TlsIdentityCtx::make_acceptor` uses under each provider feature.
 //!
-//! The `ironrdp-tls` dev-dependency always compiles aws-lc-rs into rustls, so with `rustls-ring`
-//! rustls has two providers and `ServerConfig::builder()` would panic.
+//! The `tokio-rustls` dev-dependency always compiles `aws-lc-rs` into rustls, so with `rustls-ring` and no
+//! process-level default, rustls has two providers and `ServerConfig::builder()` would panic.
 //!
-//! The process-level default is global and set only once: this file holds a single test so that it
-//! owns its process.
+//! The process-level default is global and set only once: this file holds a single test so that it owns its process.
 
 #![allow(unused_crate_dependencies)]
 
