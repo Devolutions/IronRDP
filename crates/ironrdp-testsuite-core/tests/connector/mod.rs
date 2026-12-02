@@ -8,6 +8,7 @@ mod credssp_auth;
 mod debug_redaction;
 mod display_data;
 mod early_capabilities;
+mod enhanced_remoteapp;
 mod entra;
 mod license_exchange;
 mod rdstls;

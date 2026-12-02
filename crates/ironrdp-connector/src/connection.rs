@@ -2589,37 +2589,6 @@ mod tests {
         assert!(!client_info.flags.contains(ClientInfoFlags::AUDIO_CAPTURE));
     }
 
-    // oracle: reference microsoft/FreeRDP-mirror@f31f15e7cc3d:libfreerdp/core/info.c
-    // oracle: reference microsoft/weston-mirror@7fbf69314f8a:libweston/backend-rdp/rdp.c
-    #[test]
-    fn remote_application_with_graphics_pipeline_advertises_enhanced_remoteapp() {
-        // The WSLg compositor rejects RemoteApp ("HiDef-RAIL is required for RAIL") unless the
-        // Client Info flags carry INFO_HIDEF_RAIL_SUPPORTED.
-        let mut config = test_config();
-        config.remote_application_mode = true;
-        config.rail_support_level = RailSupportLevel::SUPPORTED;
-        config.support_dyn_vc_gfx_protocol = true;
-
-        let client_info =
-            create_client_info_pdu(&config, &"127.0.0.1:3389".parse().unwrap(), None, None, false, false).client_info;
-
-        assert!(client_info.flags.contains(ClientInfoFlags::HIDEF_RAIL_SUPPORTED));
-    }
-
-    #[test]
-    fn remote_application_without_graphics_pipeline_does_not_advertise_enhanced_remoteapp() {
-        // Enhanced RemoteApp presents windows only through graphics pipeline surfaces.
-        let mut config = test_config();
-        config.remote_application_mode = true;
-        config.rail_support_level = RailSupportLevel::SUPPORTED;
-        config.support_dyn_vc_gfx_protocol = false;
-
-        let client_info =
-            create_client_info_pdu(&config, &"127.0.0.1:3389".parse().unwrap(), None, None, false, false).client_info;
-
-        assert!(!client_info.flags.contains(ClientInfoFlags::HIDEF_RAIL_SUPPORTED));
-    }
-
     #[test]
     fn audio_capture_flag_is_set_when_enabled() {
         let mut config = test_config();
