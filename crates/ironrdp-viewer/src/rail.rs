@@ -86,13 +86,18 @@ pub struct ModelChanges {
     pub taskbar: bool,
 }
 
+/// The window ID of the server's desktop, which owns windows that have no owner of their own.
+const DESKTOP_WINDOW_ID: u32 = 0xFFFF_FFFF;
+
 impl RailWindowModel {
     /// Merges the fields present in a New or Existing Window order; absent fields keep their value.
     pub fn apply(&mut self, state: &WindowState) -> ModelChanges {
         let skipped_taskbar = self.skips_taskbar();
         let mut changes = ModelChanges::default();
         if let Some(owner) = state.owner_window_id {
-            self.owner_window_id = (owner != 0).then_some(owner);
+            // Servers name the desktop as the owner of windows that have none, as WSLg's Weston
+            // does (`RDP_RAIL_DESKTOP_WINDOW_ID`); others send zero.
+            self.owner_window_id = (owner != 0 && owner != DESKTOP_WINDOW_ID).then_some(owner);
         }
         if let Some(style) = state.style {
             self.extended_style = style.extended_style;

@@ -141,6 +141,19 @@ fn owned_windows_skip_the_taskbar() {
     assert!(model.skips_taskbar());
 }
 
+// oracle: WSLg's Weston names the desktop (0xFFFFFFFF) as the owner of windows without one, which
+// keep their taskbar buttons in Microsoft's client
+#[test]
+fn windows_owned_by_the_desktop_keep_their_taskbar_button() {
+    let model = model_with(WindowState {
+        owner_window_id: Some(0xFFFF_FFFF),
+        ..WindowState::default()
+    });
+
+    assert!(!model.skips_taskbar());
+    assert_eq!(model.owner_window_id, None);
+}
+
 // oracle: spec MS-RDPERP §2.2.1.3.1.2.1 (TaskbarButton 0x01 removes the window's taskbar tab, which
 // the viewer approximates by keeping the window off the taskbar)
 #[test]
