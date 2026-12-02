@@ -1162,6 +1162,7 @@ fn usb_descriptor(completion: ServerResult<UsbRequestCompletion>) -> Vec<u8> {
     data
 }
 
+// oracle: reference crates/ironrdp-server/src/urbdrc.rs UsbDeviceHandle "Completion order" docs
 // oracle: mutant USB completions of one device made ready out of the order the client sends them, held back behind
 // requests submitted earlier, or delivered to another request.
 #[tokio::test]
