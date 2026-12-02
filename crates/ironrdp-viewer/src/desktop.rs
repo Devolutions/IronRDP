@@ -21,6 +21,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::BOOL;
 
+/// The keyboard layout ID (KLID) of the calling thread's active keyboard layout, as the server
+/// expects it in Client Core Data and Language Profile Information PDUs: `0x00000409` for US
+/// English, `0x00011009` for Canadian Multilingual Standard.
+pub fn keyboard_layout() -> Option<u32> {
+    let mut name = [0u16; 9];
+    // SAFETY: `name` holds KL_NAMELENGTH (9) characters.
+    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayoutNameW(&mut name) }.ok()?;
+    let length = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    u32::from_str_radix(&String::from_utf16_lossy(&name[..length]), 16).ok()
+}
+
 /// `MONITORINFOF_PRIMARY`.
 const MONITOR_PRIMARY: u32 = 0x0000_0001;
 
