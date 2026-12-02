@@ -269,9 +269,6 @@ pub mod ffi {
         /// Close and reconnect the RDP session after any camera polling error, including a lost H.264 picture.
         /// Returns no frames when camera redirection is not configured.
         pub fn poll_camera(&mut self) -> Result<Box<ActiveStageOutputIterator>, Box<IronRdpError>> {
-            if let Some(camera) = self.3.as_deref() {
-                crate::camera::check(camera)?;
-            }
             let outputs = match self.3.as_deref() {
                 Some(camera) => match crate::camera::poll(&mut self.0, camera) {
                     Ok(outputs) => outputs,
