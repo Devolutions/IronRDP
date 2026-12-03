@@ -4,6 +4,8 @@ A Windows-only Remote Desktop client with a [Rustolonia] window around an in-pro
 The control is either the `IronRDP.ActiveX` control linked into the executable or the one in Windows' own `mstscax.dll`.
 The client drives either through the same `IMsRdpClient` automation interface that `mstsc.exe` uses.
 It builds to one executable that needs no registration, installer or companion files.
+Only the IronRDP control is inside it.
+The Windows control is the `mstscax.dll` that ships with Windows, so the client depends on that file only when it is chosen.
 
 ## Build
 
@@ -21,7 +23,8 @@ It then fails unless the executable meets all of these conditions:
 - It embeds the common controls version 6 manifest.
 
 The result is `target\release\ironrdp-mstsc.exe`.
-The Rustolonia host, the control, every native library they need and the C runtime are linked into it.
+The Rustolonia host, the IronRDP control, every native library they need and the C runtime are linked into it.
+The Windows control is not: `mstscax.dll` stays a Windows-provided library that the client loads by name at run time.
 
 ## Run
 
@@ -41,10 +44,11 @@ The client keeps its own state under `%APPDATA%\IronRDP\mstsc\` and never writes
 `preferences.txt` there holds the `ConfirmEnd`, `PinConnectionBar` and `Engine` settings.
 
 A session opens in full screen by default.
-Rest the pointer on the top edge of the screen to reveal the connection bar, which can pin itself, minimize, restore and close.
+With the IronRDP control, rest the pointer on the top edge of the screen to reveal the client's connection bar, which can pin itself, minimize, restore and close.
 The bar hides again a few seconds after the pointer leaves it, unless it is pinned or the window has lost the foreground.
 The pin is remembered between runs, and its tooltip names what a click will do.
-Closing the window or the bar during a session asks for confirmation, then exits.
+The Windows control draws its own bar, which the client's pin setting does not govern.
+Closing the window or the client's bar during a session asks for confirmation, then exits.
 Tick **Don't ask me again** to stop the question, and delete the `ConfirmEnd` line from `preferences.txt` to restore it.
 The window's system menu adds **Smart sizing**, **Full screen**, **About** and **Help**.
 **F1** opens help, and **Ctrl+Tab** and **Ctrl+Shift+Tab** move between the dialog's tabs.
@@ -115,7 +119,7 @@ The client does not check signatures on `.rdp` files.
 - Remote audio plays on this computer, and audio capture is off.
 - The keyboard shortcuts of Windows apply to the remote computer in full screen only.
 - Certificate validation uses the `mstsc` default of warning about hosts the control cannot validate.
-- The connection bar is shown, and a dropped connection is retried up to five times.
+- The connection bar is shown, and the control is asked to reconnect a dropped connection up to five times.
 
 ## Settings the control cannot honour
 
@@ -136,15 +140,21 @@ The help and explanatory text is written for this project.
 - The client targets Windows x64 only.
 - Resizing the window scales the local view.
   The remote desktop keeps the size it had at connect time.
-- Failures of the security handshake, such as a rejected certificate or credentials, still reach the client as the control's generic text, because the control does not report a reason for them.
+- With the IronRDP control, a failed security handshake such as rejected credentials reaches the client as the control's generic text with reason 0, because that control reports no reason for it.
+  A rejected certificate was not exercised with either control.
+  The Windows control asks for the credentials again in its own prompt instead of ending the connection.
 - The Windows credential prompt cannot save credentials, so **Allow me to save credentials** is dimmed.
 - A session on several monitors, a remote desktop gateway and audio capture are passed to the control as asked, and only the single-monitor, direct-connection and playback paths were exercised.
 - The connection bar is a window of the client with the IronRDP control, and a window of the control with the Windows control.
   The client's bar appears only on the primary screen, and its buttons cannot take keyboard focus.
 - The client's bar has no connection quality indicator.
-- Both controls were exercised against a local server through connect, drawing, keyboard and mouse input, resize, smart sizing, full screen, disconnect, reconnect and the failure messages.
+- The pin's persistence and the close confirmation were verified with the IronRDP control only.
+  Of the Windows control's own bar buttons, only restore was seen to reach the client.
+  One click on its close button left the client running, and minimize and the pin were not tried.
+- Both controls were exercised against a local server through connect, drawing, keyboard and mouse input, resize, smart sizing, full screen, disconnect, connecting again by hand once the server was back, and the message for an unreachable server.
   Certificate prompts, clipboard, drive redirection and the Windows control's multiple-monitor, gateway and audio paths were not.
-- The client does not reconnect on its own after a drop, and it has no Ctrl+Alt+Break or Ctrl+Alt+Home shortcut.
+- The client asks the control to reconnect a dropped connection and shows the attempts it reports, but neither control's automatic reconnection was exercised.
+  The client has no Ctrl+Alt+Break or Ctrl+Alt+Home shortcut.
 - The client does not import the stock `Default.rdp` or its list of recent computers.
 - The window is centred on the primary screen when it leaves full screen, at 80% of that screen.
 - The check boxes and sliders are the Rustolonia controls, so their drawing differs slightly from the stock dialog.

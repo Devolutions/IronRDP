@@ -98,12 +98,20 @@ impl IOleInPlaceSite_Impl for Site_Impl {
 
     fn GetWindowContext(
         &self,
-        _frame: OutRef<'_, IOleInPlaceFrame>,
-        _document: OutRef<'_, IOleInPlaceUIWindow>,
+        frame: OutRef<'_, IOleInPlaceFrame>,
+        document: OutRef<'_, IOleInPlaceUIWindow>,
         position: *mut RECT,
         clip: *mut RECT,
         frame_info: *mut OLEINPLACEFRAMEINFO,
     ) -> Result<()> {
+        // The frame and document interfaces stay null: the application has no menus, toolbars or border space to negotiate.
+        // The outputs are still written, because a successful call must not leave caller memory untouched.
+        if !frame.is_null() {
+            frame.write(None)?;
+        }
+        if !document.is_null() {
+            document.write(None)?;
+        }
         let rect = self.rect.get();
         // SAFETY: the control passes a valid out pointer, or null.
         if let Some(position) = unsafe { position.as_mut() } {
@@ -115,7 +123,6 @@ impl IOleInPlaceSite_Impl for Site_Impl {
         }
         // SAFETY: the control passes a valid out pointer, or null.
         if let Some(info) = unsafe { frame_info.as_mut() } {
-            // The frame and document interfaces stay null: the application has no menus, toolbars or border space to negotiate.
             // UNTESTED: the Windows control accepts null frame and document interfaces in every flow, though connect, resize, full screen, input and close were the only ones tried.
             // Give the control a frame object if a flow that negotiates border space ever fails with it.
             // The control still needs a frame window and a statement that the container has no accelerators.
@@ -189,5 +196,47 @@ impl IOleControlSite_Impl for Site_Impl {
 
     fn ShowPropertyFrame(&self) -> Result<()> {
         Err(Error::from_hresult(E_NOTIMPL))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::mem::ManuallyDrop;
+
+    use super::*;
+
+    #[test]
+    fn window_context_writes_every_output_it_succeeds_with() {
+        let site_rect = RECT {
+            left: 3,
+            top: 5,
+            right: 640,
+            bottom: 480,
+        };
+        let site: IOleInPlaceSite = Site::new(HWND::default(), site_rect).into();
+
+        // A caller may pass memory that still holds an old interface pointer, and the slots are never dropped, so the stale value is never released.
+        // SAFETY: `Option<interface>` is one non-null pointer or null, like `usize`.
+        let stale_frame = unsafe { core::mem::transmute::<usize, Option<IOleInPlaceFrame>>(8) };
+        // SAFETY: as above.
+        let stale_document = unsafe { core::mem::transmute::<usize, Option<IOleInPlaceUIWindow>>(8) };
+        let mut frame = ManuallyDrop::new(stale_frame);
+        let mut document = ManuallyDrop::new(stale_document);
+        let mut position = RECT::default();
+        let mut clip = RECT::default();
+        let mut info = OLEINPLACEFRAMEINFO::default();
+
+        // SAFETY: every pointer refers to a live local of the type the method writes.
+        unsafe { site.GetWindowContext(&raw mut *frame, &raw mut *document, &mut position, &mut clip, &mut info) }
+            .expect("the site reports its window context");
+
+        assert!(frame.is_none(), "the frame output keeps the caller's stale value");
+        assert!(document.is_none(), "the document output keeps the caller's stale value");
+        assert_eq!(
+            (position.left, position.top, position.right, position.bottom),
+            (3, 5, 640, 480)
+        );
+        assert_eq!((clip.left, clip.top, clip.right, clip.bottom), (3, 5, 640, 480));
+        assert_eq!(info.cAccelEntries, 0);
     }
 }
