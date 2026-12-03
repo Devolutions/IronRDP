@@ -10,7 +10,6 @@ use core::ptr::NonNull;
 use ironrdp_egfx::compositor::WindowUpdate;
 use ironrdp_gfxredir::{GfxRedirBackend, SharedMemoryPool, WindowPresentation};
 use ironrdp_pdu::geometry::ExclusiveRectangle;
-use tokio::sync::mpsc;
 use tracing::{debug, warn};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Memory::{
@@ -76,11 +75,11 @@ impl GfxRedirBackend for SharedMemoryPresenter {
             bottom,
         };
         let update = WindowUpdate::new(presentation.window_id, width, height, region, presentation.rgba);
-        match self.output.try_send(RdpOutputEvent::WindowSurfaceUpdates(vec![update])) {
-            Ok(()) => true,
-            Err(mpsc::error::TrySendError::Full(_)) => false,
-            Err(mpsc::error::TrySendError::Closed(_)) => true,
-        }
+        // The presentation is acknowledged once this returns, and an idle window presents nothing more,
+        // so the update must not be dropped. The session loop sends deferred events after this
+        // iteration, waiting for room before it reads more from the server.
+        self.output.defer(RdpOutputEvent::WindowSurfaceUpdates(vec![update]));
+        true
     }
 }
 
