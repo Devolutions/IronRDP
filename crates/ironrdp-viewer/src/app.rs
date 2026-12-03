@@ -104,6 +104,14 @@ pub struct RpcApp {
 }
 
 impl App {
+    /// Tags RemoteApp windows for WSLg's client plug-in with `provider`, the first field of WSLg's
+    /// service ID, as msrdc does.
+    #[must_use]
+    pub fn with_server_window_tag(mut self, provider: Option<u32>) -> Self {
+        self.inner.rail_windows.set_server_window_tag(provider);
+        self
+    }
+
     /// Lets RemoteApp windows take text from the local input method, which goes to the server as
     /// Unicode input instead of the keys typed into the input method.
     #[must_use]
@@ -983,6 +991,7 @@ impl RpcApp {
                     ?process_image_name,
                     "RAIL application identity received"
                 );
+                self.rail_windows.set_app_id(window_id, &application_id);
             }
             RdpOutputEvent::RailControl(RailControlEvent::PowerDisplayRequest(pdu)) => {
                 debug!(active = pdu.active, "RAIL power display request");
