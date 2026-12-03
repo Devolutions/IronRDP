@@ -11,6 +11,10 @@ doc = false
 test = false
 doctest = false
 
+[features]
+high-level-prototype = ["dep:ironrdp-client", "dep:ironrdp-tls", "dep:tokio"]
+high-level-devices = ["high-level-prototype", "ironrdp-client/sound", "ironrdp-client/rdpdr", "ironrdp-client/camera", "ironrdp-client/webauthn"]
+
 [dependencies]
 diplomat = { git = "https://github.com/Devolutions/diplomat", tag = "0.17.0-devo.1" }
 diplomat-runtime = { git = "https://github.com/Devolutions/diplomat", tag = "0.17.0-devo.1" }
@@ -21,6 +25,9 @@ ironrdp-core = { path = "../crates/ironrdp-core", features = ["alloc"] }
 ironrdp-vmconnect = { path = "../crates/ironrdp-vmconnect" }
 ironrdp-rdcleanpath.path = "../crates/ironrdp-rdcleanpath"
 ironrdp-rdpeai.path = "../crates/ironrdp-rdpeai"
+ironrdp-client = { path = "../crates/ironrdp-client", features = ["rustls"], optional = true }
+ironrdp-tls = { path = "../crates/ironrdp-tls", features = ["rustls"], optional = true }
+tokio = { version = "1", features = ["rt", "time", "sync"], optional = true }
 sspi = { version = "0.23", features = ["network_client"] }
 thiserror = "2"
 tracing = { version = "0.1", features = ["log"] }
