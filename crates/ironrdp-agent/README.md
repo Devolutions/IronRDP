@@ -369,6 +369,11 @@ wins). When the overlay carries a secret (password/token), `Request::Status` rep
 `credentials_loaded`, so a caller should check the status first to learn whether it still needs to
 supply a password.
 
+## Client add-ins
+
+`--plugin NAME` loads a dynamic virtual channel plugin by the name mstsc uses for `/plugin:NAME`: the `Name` value of the `Software\Microsoft\Terminal Server Client\Default\OptionalAddIns\NAME` registry key, for the current user first and then for the machine.
+WSL registers WSLg's start-menu plugin as `WSLDVC_PACKAGE`.
+
 ## Property overrides
 
 `connect` and `daemon start` both accept repeatable `--prop KEY:TYPE:VALUE` flags using the same grammar as a `.rdp` file line (`TYPE` is `i` for integer or `s` for string).

@@ -1,11 +1,12 @@
 use core::time::Duration;
 
 use ironrdp::pdu::pcb::{PcbVersion, PreconnectionBlob};
+use ironrdp_connector::ClientConnector;
 use ironrdp_core::decode;
 use ironrdp_tokio::TokioFramed;
 use ironrdp_vmconnect::{
     Mode, PCB_TRANSMIT_DEADLINE, encode_preconnection_blob, encode_preconnection_blob_payload,
-    preconnection_blob_payload, send_preconnection_blob,
+    preconnection_blob_payload, prepare_connector, send_preconnection_blob,
 };
 use tokio::io::AsyncReadExt as _;
 
@@ -122,4 +123,28 @@ fn native_credssp_binding_hash_matches_v5_v6_vector() {
         ironrdp_vmconnect::__test_binding_hash(SERVER_CLIENT_HASH_MAGIC, &nonce, &public_key).as_slice(),
         expected
     );
+}
+
+// Pre-X.224 CredSSP runs ordinary NLA, which would delegate the password before either
+// mode could be negotiated, so a connector requiring one must be refused up front.
+#[test]
+fn vmconnect_refuses_connectors_that_withhold_credentials() {
+    let connector = || ClientConnector::new(crate::e2e::default_client_config(), "127.0.0.1:3389".parse().unwrap());
+
+    prepare_connector(&connector()).expect("an ordinary NLA connector is accepted");
+
+    let error = prepare_connector(&connector().with_restricted_admin().unwrap())
+        .expect_err("Restricted Admin Mode must be refused");
+    assert!(error.to_string().contains("Restricted Admin Mode"), "{error}");
+
+    #[cfg(feature = "remote-guard")]
+    {
+        let error = prepare_connector(
+            &connector()
+                .with_remote_guard(ironrdp_dvc::DrdynvcClient::new())
+                .unwrap(),
+        )
+        .expect_err("Remote Credential Guard must be refused");
+        assert!(error.to_string().contains("Remote Credential Guard"), "{error}");
+    }
 }

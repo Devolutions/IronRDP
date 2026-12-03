@@ -622,6 +622,16 @@ pub trait PropertySetExt {
     /// Removes the `ironrdp_remote_guard` property.
     fn clear_remote_guard_mode(&mut self);
 
+    /// Whether Restricted Admin Mode is required (`ironrdp_restricted_admin`).
+    ///
+    /// When set, CredSSP authenticates the user but delegates no credentials, and the
+    /// connection fails if the server does not support Restricted Admin Mode.
+    fn restricted_admin(&self) -> Option<bool>;
+    /// Sets the `ironrdp_restricted_admin` property.
+    fn set_restricted_admin(&mut self, enabled: bool);
+    /// Removes the `ironrdp_restricted_admin` property.
+    fn clear_restricted_admin(&mut self);
+
     /// Target server address (`full address`).
     fn full_address(&self) -> Result<Option<TargetAddr>, ParseTargetAddrError>;
     /// Sets the `full address` property.
@@ -831,6 +841,17 @@ pub trait PropertySetExt {
         T: IntoIterator<Item = &'a std::path::Path>;
     /// Removes the `ironrdp_dvcplugin` property.
     fn clear_dvc_plugins(&mut self);
+
+    /// Client add-ins to load by name, comma-separated, as `mstsc /plugin:NAME` and
+    /// `msrdc /plugin:NAME` take them: each names a subkey of the `OptionalAddIns` registry key
+    /// whose `Name` value is the DLL path; Windows only (`ironrdp_optionaladdin`).
+    fn optional_addins(&self) -> impl Iterator<Item = &str>;
+    /// Sets the `ironrdp_optionaladdin` property from add-in names.
+    fn set_optional_addins<'a, T>(&mut self, names: T)
+    where
+        T: IntoIterator<Item = &'a str>;
+    /// Removes the `ironrdp_optionaladdin` property.
+    fn clear_optional_addins(&mut self);
 
     /// Compose text with the local input method in RemoteApp windows and send it as Unicode
     /// input, for servers without an input method of their own (`ironrdp_localime`).
@@ -1158,6 +1179,18 @@ impl PropertySetExt for PropertySet {
 
     fn clear_remote_guard_mode(&mut self) {
         self.remove("ironrdp_remote_guard");
+    }
+
+    fn restricted_admin(&self) -> Option<bool> {
+        self.get::<bool>("ironrdp_restricted_admin")
+    }
+
+    fn set_restricted_admin(&mut self, enabled: bool) {
+        self.insert("ironrdp_restricted_admin", i64::from(enabled));
+    }
+
+    fn clear_restricted_admin(&mut self) {
+        self.remove("ironrdp_restricted_admin");
     }
 
     fn full_address(&self) -> Result<Option<TargetAddr>, ParseTargetAddrError> {
@@ -1544,6 +1577,25 @@ impl PropertySetExt for PropertySet {
 
     fn clear_dvc_plugins(&mut self) {
         self.remove("ironrdp_dvcplugin");
+    }
+
+    fn optional_addins(&self) -> impl Iterator<Item = &str> {
+        self.get::<&str>("ironrdp_optionaladdin")
+            .into_iter()
+            .flat_map(|value| value.split(','))
+            .filter(|name| !name.is_empty())
+    }
+
+    fn set_optional_addins<'a, T>(&mut self, names: T)
+    where
+        T: IntoIterator<Item = &'a str>,
+    {
+        let value = names.into_iter().collect::<Vec<_>>().join(",");
+        self.insert("ironrdp_optionaladdin", value);
+    }
+
+    fn clear_optional_addins(&mut self) {
+        self.remove("ironrdp_optionaladdin");
     }
 
     fn local_ime(&self) -> Option<bool> {

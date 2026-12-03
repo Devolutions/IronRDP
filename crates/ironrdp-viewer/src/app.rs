@@ -94,6 +94,9 @@ pub struct RpcApp {
     /// Whether releasing every held key and button after a focus loss waits for room in the
     /// session input queue.
     release_pending: bool,
+    /// Text the local input method committed, which waits for room in the session input queue:
+    /// the input method already took the keys it was typed with.
+    pending_ime_text: String,
     /// The local keyboard layout the server last heard of, which RemoteApp windows report again
     /// when it changes.
     #[cfg(windows)]
@@ -216,6 +219,7 @@ impl RpcApp {
             rail_windows: RailWindows::default(),
             pending_rail_inputs: std::collections::VecDeque::new(),
             release_pending: false,
+            pending_ime_text: String::new(),
             // The connection advertised the layout active at startup in Client Core Data.
             #[cfg(windows)]
             keyboard_layout: crate::desktop::keyboard_layout(),
@@ -458,13 +462,15 @@ impl RpcApp {
         self.send_touch_frames();
         self.send_touch_mouse();
         self.send_pending_rail_input();
+        self.send_ime_text();
         // Input that found the session input queue full is retried shortly, since draining the queue
         // does not wake the event loop.
         // Frames held for a suspended server wait for the resume event, which wakes the loop.
         let touch_pending = (self.touch_frames.has_pending_frames() && !self.rdpei_input_state.suspended)
             || !self.pending_touch_mouse.is_empty()
             || self.release_pending
-            || !self.pending_rail_inputs.is_empty();
+            || !self.pending_rail_inputs.is_empty()
+            || !self.pending_ime_text.is_empty();
         let touch_retry = touch_pending.then(|| Instant::now() + Duration::from_millis(10));
         let deadline = touch_retry.into_iter().chain(self.resize_deadline()).min();
         event_loop.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
@@ -663,13 +669,8 @@ impl RpcApp {
                 if self.rail_windows.local_ime() && event.logical_key == Key::Named(NamedKey::Process) => {}
             WindowEvent::Ime(event::Ime::Commit(text)) => {
                 self.send_pending_rail_input();
-                let operations = text.chars().flat_map(|c| {
-                    [
-                        ironrdp::input::Operation::UnicodeKeyPressed(c),
-                        ironrdp::input::Operation::UnicodeKeyReleased(c),
-                    ]
-                });
-                apply_and_send_fast_path_events(&self.input_target, &mut self.input_database, operations);
+                self.pending_ime_text.push_str(&text);
+                self.send_ime_text();
             }
             input if is_input_event(&input) => {
                 // A layout switch reaches the server before the keys typed with it.
@@ -677,8 +678,9 @@ impl RpcApp {
                 if matches!(input, WindowEvent::KeyboardInput { .. }) {
                     self.sync_keyboard_layout();
                 }
-                // A pending release goes out before any later input.
+                // A pending release and committed text go out before any later input.
                 self.send_pending_rail_input();
+                self.send_ime_text();
                 // A RemoteApp window shows its server rectangle 1:1 at the server position.
                 let origin = self.rail_windows.session_origin(rail_window_id);
                 let to_session = |x: f64, y: f64| origin.and_then(|origin| window_point_to_desktop(origin, x, y));
@@ -744,6 +746,23 @@ impl RpcApp {
             profile_guid: RailGuid::NULL,
             keyboard_layout: layout,
         }));
+    }
+
+    /// Sends the text the local input method committed as Unicode keyboard events, keeping it while
+    /// the session input queue is full.
+    fn send_ime_text(&mut self) {
+        if self.pending_ime_text.is_empty() {
+            return;
+        }
+        let operations = self.pending_ime_text.chars().flat_map(|c| {
+            [
+                ironrdp::input::Operation::UnicodeKeyPressed(c),
+                ironrdp::input::Operation::UnicodeKeyReleased(c),
+            ]
+        });
+        if apply_and_send_fast_path_events(&self.input_target, &mut self.input_database, operations) {
+            self.pending_ime_text.clear();
+        }
     }
 
     /// Sends a RAIL control, or queues it behind earlier ones while the session input queue

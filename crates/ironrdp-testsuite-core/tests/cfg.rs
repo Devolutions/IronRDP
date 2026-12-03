@@ -169,3 +169,21 @@ fn property_set_drive_redirection_round_trips_through_rdp_file() {
     assert!(content.contains(r"drivestoredirect:s:C:\;DynamicDrives"), "{content}");
     assert!(content.contains("redirectdrives:i:1"), "{content}");
 }
+
+// oracle: mutant an optional_addins that keeps the empty names around stray commas
+#[test]
+fn optional_addins_are_comma_separated_names() {
+    use ironrdp_cfg::PropertySetExt as _;
+
+    let mut properties = ironrdp_propertyset::PropertySet::new();
+    assert_eq!(properties.optional_addins().count(), 0);
+
+    properties.set_optional_addins(["WSLDVC_PACKAGE", "Other"]);
+    assert_eq!(
+        properties.optional_addins().collect::<Vec<_>>(),
+        ["WSLDVC_PACKAGE", "Other"]
+    );
+
+    properties.insert("ironrdp_optionaladdin", ",First,,Second,");
+    assert_eq!(properties.optional_addins().collect::<Vec<_>>(), ["First", "Second"]);
+}
