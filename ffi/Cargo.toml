@@ -27,11 +27,16 @@ tracing = { version = "0.1", features = ["log"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1.0"
 
+[dev-dependencies]
+ironrdp-rdpecam.path = "../crates/ironrdp-rdpecam"
+
 [target.'cfg(not(target_os = "android"))'.dependencies]
 ironrdp-rdpsnd-native = { path = "../crates/ironrdp-rdpsnd-native", features = ["capture"] }
 
 [target.'cfg(windows)'.dependencies]
 ironrdp-rdpdr-native.path = "../crates/ironrdp-rdpdr-native"
+ironrdp-rdpecam.path = "../crates/ironrdp-rdpecam"
+ironrdp-rdpecam-native.path = "../crates/ironrdp-rdpecam-native"
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0"

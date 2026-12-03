@@ -78,6 +78,12 @@ internal partial struct ConfigBuilder
     [DllImport(DiplomatNativeLib.Name, EntryPoint = "ConfigBuilder_set_direct_dvc", CallingConvention = CallingConvention.Cdecl)]
     internal static unsafe extern void SetDirectDvc(ConfigBuilder* handle, DirectDvcConfig* directDvc);
 
+    [DllImport(DiplomatNativeLib.Name, EntryPoint = "ConfigBuilder_set_redirect_all_cameras", CallingConvention = CallingConvention.Cdecl)]
+    internal static unsafe extern DiplomatResultVoidIronRdpError SetRedirectAllCameras(ConfigBuilder* handle, [MarshalAs(UnmanagedType.U1)] bool enabled);
+
+    [DllImport(DiplomatNativeLib.Name, EntryPoint = "ConfigBuilder_add_redirected_camera", CallingConvention = CallingConvention.Cdecl)]
+    internal static unsafe extern DiplomatResultVoidIronRdpError AddRedirectedCamera(ConfigBuilder* handle, DiplomatSliceU8 identifier);
+
     [DllImport(DiplomatNativeLib.Name, EntryPoint = "ConfigBuilder_add_redirected_drive", CallingConvention = CallingConvention.Cdecl)]
     internal static unsafe extern DiplomatResultVoidIronRdpError AddRedirectedDrive(ConfigBuilder* handle, DiplomatSliceU8 displayName, DiplomatSliceU8 rootPath, [MarshalAs(UnmanagedType.U1)] bool readOnly);
 

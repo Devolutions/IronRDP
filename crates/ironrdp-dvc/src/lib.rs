@@ -56,6 +56,15 @@ impl DvcMessageBatch {
         Self { channel_id, messages }
     }
 
+    /// Encodes messages into a batch addressed to `channel_id`.
+    pub fn encode(
+        channel_id: DynamicChannelId,
+        messages: Vec<DvcMessage>,
+        flags: ironrdp_svc::ChannelFlags,
+    ) -> EncodeResult<Self> {
+        encode_dvc_messages(channel_id, messages, flags).map(|messages| Self::new(channel_id, messages))
+    }
+
     /// Creates a batch after verifying that every message is DVC data addressed to `channel_id`.
     ///
     /// Use this for messages obtained from outside this crate, where the channel ID has not
@@ -82,6 +91,11 @@ impl DvcMessageBatch {
 
     pub fn messages(&self) -> &[SvcMessage] {
         &self.messages
+    }
+
+    /// Returns the number of messages that fit in the allocated message buffer.
+    pub fn message_capacity(&self) -> usize {
+        self.messages.capacity()
     }
 
     pub fn into_messages(self) -> Vec<SvcMessage> {

@@ -553,6 +553,57 @@ public partial class ConfigBuilder
     }
 
     /// <exception cref="IronRdpException"></exception>
+    public void SetRedirectAllCameras(bool enabled)
+    {
+        unsafe
+        {
+            BorrowLease<Raw.ConfigBuilder>? selfLease = null;
+            try
+            {
+                selfLease = _diplomatHandle.Lease(BorrowKind.Exclusive);
+                var result = Raw.ConfigBuilder.SetRedirectAllCameras(selfLease!.Ptr, enabled);
+                if (!result.IsOk)
+                {
+                    throw new IronRdpException(new IronRdpError(result.Err));
+                }
+                return;
+            }
+            finally
+            {
+                selfLease?.Release();
+            }
+        }
+    }
+
+    /// <exception cref="IronRdpException"></exception>
+    public void AddRedirectedCamera(string identifier)
+    {
+        unsafe
+        {
+            if (identifier == null) throw new ArgumentNullException(nameof(identifier));
+            byte[] identifierBytes = Diplomat.Utf8.Clone(identifier);
+            BorrowLease<Raw.ConfigBuilder>? selfLease = null;
+            try
+            {
+                selfLease = _diplomatHandle.Lease(BorrowKind.Exclusive);
+                fixed (byte* identifierPtr = identifierBytes)
+                {
+                    var result = Raw.ConfigBuilder.AddRedirectedCamera(selfLease!.Ptr, new DiplomatSliceU8 { Ptr = identifierPtr, Len = (nuint)identifierBytes.Length });
+                    if (!result.IsOk)
+                    {
+                        throw new IronRdpException(new IronRdpError(result.Err));
+                    }
+                    return;
+                }
+            }
+            finally
+            {
+                selfLease?.Release();
+            }
+        }
+    }
+
+    /// <exception cref="IronRdpException"></exception>
     public void AddRedirectedDrive(string displayName, string rootPath, bool readOnly)
     {
         unsafe

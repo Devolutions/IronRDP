@@ -736,7 +736,7 @@ mod native {
                 1002,
             );
             (
-                ActiveStage(stage, factory, Some(Arc::clone(&audio.0))),
+                ActiveStage(stage, factory, Some(Arc::clone(&audio.0)), None),
                 audio,
                 playback,
                 observed,
@@ -1427,6 +1427,7 @@ mod native {
                     ironrdp::connector::connection_activation::ConnectionActivationFactory::new(config.connector, 0, 0)
                 },
                 Some(Arc::clone(&audio.0)),
+                None,
             );
             let backend: Arc<PlaybackBackend> = Arc::new(Mutex::new(Box::new(RdpsndBackend::with_config(
                 PlaybackConfig::default(),

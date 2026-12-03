@@ -77,6 +77,7 @@ pub mod ffi {
         pub(crate) dvc_pipe_proxy: Option<DvcPipeProxyConfig>,
         pub(crate) direct_dvc: Option<DirectDvcConfig>,
         pub(crate) redirected_drives: Vec<super::RedirectedDrive>,
+        pub(crate) redirected_cameras: crate::camera::CameraSelection,
     }
 
     impl Config {
@@ -126,6 +127,7 @@ pub mod ffi {
         pub timezone_info: Option<ironrdp::pdu::rdp::client_info::TimezoneInfo>,
         pub dvc_pipe_proxy: Option<DvcPipeProxyConfig>,
         pub direct_dvc: Option<DirectDvcConfig>,
+        pub(crate) redirected_cameras: crate::camera::CameraSelection,
         redirected_drives: Vec<super::RedirectedDrive>,
         /// Sanitized names of `redirected_drives`, kept so each addition checks for collisions without re-deriving them.
         #[cfg(windows)]
@@ -288,6 +290,27 @@ pub mod ffi {
             self.direct_dvc = Some(direct_dvc.clone());
         }
 
+        /// Selects every attached camera for [MS-RDPECAM] redirection.
+        ///
+        /// Cameras attached during the session are selected as well.
+        /// Call `ActiveStage::poll_camera` periodically to apply camera changes while the session is idle.
+        /// Camera redirection is supported only on Windows.
+        ///
+        /// [MS-RDPECAM]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpecam/
+        pub fn set_redirect_all_cameras(&mut self, enabled: bool) -> Result<(), Box<IronRdpError>> {
+            self.redirected_cameras.set_redirect_all(enabled)
+        }
+
+        /// Selects a camera by its Media Foundation symbolic link or friendly name.
+        ///
+        /// Matching is case-insensitive.
+        /// Multiple calls select multiple cameras and may be combined with `set_redirect_all_cameras`.
+        /// Call `ActiveStage::poll_camera` periodically to apply camera changes while the session is idle.
+        /// Camera redirection is supported only on Windows.
+        pub fn add_redirected_camera(&mut self, identifier: &str) -> Result<(), Box<IronRdpError>> {
+            self.redirected_cameras.add(identifier)
+        }
+
         /// Selects a Windows directory to redirect as a remote drive.
         ///
         /// The root must be an absolute, normalized drive-letter path.
@@ -418,6 +441,7 @@ pub mod ffi {
                 dvc_pipe_proxy,
                 direct_dvc,
                 redirected_drives: self.redirected_drives.clone(),
+                redirected_cameras: self.redirected_cameras.clone(),
             }))
         }
     }
@@ -562,6 +586,17 @@ mod tests {
         let mut builder = super::ffi::ConfigBuilder::new();
 
         assert!(builder.add_redirected_drive("Shared", "C:\\shared", true).is_err());
+    }
+
+    #[cfg(not(windows))]
+    // oracle: mutant allow camera redirection on unsupported platforms
+    #[test]
+    fn camera_redirection_is_rejected_on_unsupported_platforms() {
+        let mut builder = super::ffi::ConfigBuilder::new();
+
+        assert!(builder.set_redirect_all_cameras(true).is_err());
+        assert!(builder.add_redirected_camera("Studio Camera").is_err());
+        assert!(crate::camera::ffi::CameraDeviceIterator::enumerate().is_err());
     }
 
     #[test]

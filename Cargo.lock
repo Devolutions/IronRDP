@@ -1768,6 +1768,8 @@ dependencies = [
  "ironrdp-rdcleanpath",
  "ironrdp-rdpdr-native",
  "ironrdp-rdpeai",
+ "ironrdp-rdpecam",
+ "ironrdp-rdpecam-native",
  "ironrdp-rdpsnd-native",
  "ironrdp-vmconnect",
  "sspi",

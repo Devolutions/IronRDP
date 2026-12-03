@@ -4,7 +4,7 @@ use core::ffi::c_void;
 use core::fmt;
 use core::time::Duration;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::sync::{Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
 
 use ironrdp_rdpecam::{
@@ -41,10 +41,13 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, Interface as _, PWSTR};
 
+use crate::worker::{Worker, receive_while_failed};
+
 /// Index of the single capture stream exposed for each device.
 const STREAM_INDEX: u8 = 0;
 /// Longest time a backend call waits for the device worker thread.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const FAILED_SAMPLE_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 /// Largest number of captured H.264 pictures kept while the server has no outstanding request.
 ///
 /// H.264 pictures cannot be dropped individually, so they are queued; when the queue overflows,
@@ -327,8 +330,7 @@ unsafe extern "system" fn watcher_notification(
 pub struct MediaFoundationCamera {
     symbolic_link: String,
     options: CameraOptions,
-    worker: Option<Worker>,
-    pending: Arc<Mutex<PendingSamples>>,
+    worker: Option<Worker<PendingSamples, Command>>,
 }
 
 impl MediaFoundationCamera {
@@ -342,7 +344,6 @@ impl MediaFoundationCamera {
             symbolic_link: symbolic_link.into(),
             options,
             worker: None,
-            pending: Arc::new(Mutex::new(PendingSamples::default())),
         }
     }
 
@@ -367,6 +368,7 @@ impl MediaFoundationCamera {
         let Some(mut worker) = self.worker.take() else {
             return;
         };
+        lock(&worker.pending).reset();
         let (reply, response) = mpsc::sync_channel(1);
         if worker.commands.send(Command::Shutdown(reply)).is_ok() && response.recv_timeout(COMMAND_TIMEOUT).is_ok() {
             if let Some(thread) = worker.thread.take() {
@@ -389,19 +391,15 @@ impl CameraBackend for MediaFoundationCamera {
         if self.worker.is_some() {
             return Ok(());
         }
-        let (commands, command_receiver) = mpsc::channel();
         let (ready, ready_receiver) = mpsc::sync_channel(1);
         let symbolic_link = self.symbolic_link.clone();
         let options = self.options;
-        let pending = Arc::clone(&self.pending);
-        let thread = thread::Builder::new()
-            .name("rdpecam-capture".to_owned())
-            .spawn(move || worker_main(&symbolic_link, options, &command_receiver, &ready, &pending))
-            .map_err(|_| ErrorCode::OutOfMemory)?;
-        let mut worker = Worker {
-            commands,
-            thread: Some(thread),
-        };
+        // UNTESTED: A stalled Media Foundation worker must not affect a replacement's stream.
+        // Verify this with a blocked device across deactivation and reactivation when changing worker ownership.
+        let mut worker = Worker::spawn("rdpecam-capture", move |commands, pending| {
+            worker_main(&symbolic_link, options, &commands, &ready, &pending);
+        })
+        .map_err(|_| ErrorCode::OutOfMemory)?;
         match ready_receiver.recv_timeout(COMMAND_TIMEOUT) {
             Ok(Ok(())) => {
                 info!(symbolic_link = %self.symbolic_link, "Camera activated");
@@ -422,7 +420,6 @@ impl CameraBackend for MediaFoundationCamera {
     }
 
     fn deactivate(&mut self) -> Result<(), ErrorCode> {
-        lock(&self.pending).reset();
         self.stop_worker();
         debug!(symbolic_link = %self.symbolic_link, "Camera deactivated");
         Ok(())
@@ -459,13 +456,18 @@ impl CameraBackend for MediaFoundationCamera {
     }
 
     fn stop_streams(&mut self) -> Result<(), ErrorCode> {
+        let worker = self.worker.as_ref().ok_or(ErrorCode::NotInitialized)?;
         self.request(Command::Stop)?;
-        lock(&self.pending).reset();
+        // UNTESTED: A timed-out stop must preserve failed-stream retries so Sample Requests are answered.
+        // Verify a delayed Media Foundation stop with a full uplink when changing this reset.
+        lock(&worker.pending).reset();
         Ok(())
     }
 
     fn sample_requested(&mut self, _stream_index: u8) {
-        lock(&self.pending).flush();
+        if let Some(worker) = &self.worker {
+            lock(&worker.pending).flush();
+        }
     }
 
     fn properties(&mut self) -> Result<Vec<PropertyDescription>, ErrorCode> {
@@ -490,7 +492,6 @@ impl CameraBackend for MediaFoundationCamera {
     }
 
     fn shutdown(&mut self) {
-        lock(&self.pending).reset();
         self.stop_worker();
     }
 }
@@ -506,11 +507,6 @@ enum Command {
     GetProperty(PropertySet, PropertyId, Reply<PropertyValue>),
     SetProperty(PropertySet, PropertyId, PropertyValue, Reply<()>),
     Shutdown(Reply<()>),
-}
-
-struct Worker {
-    commands: mpsc::Sender<Command>,
-    thread: Option<JoinHandle<()>>,
 }
 
 struct Frame {
@@ -596,10 +592,14 @@ impl PendingSamples {
                 key_frame: frame.key_frame,
             });
             match sink.send_sample(STREAM_INDEX, frame.data) {
-                SampleDelivery::Sent | SampleDelivery::Rejected | SampleDelivery::NotRequested => {}
-                SampleDelivery::Failed => {
-                    // The session input queue is full: the request stays outstanding and the
-                    // picture is sent again with the next captured frame.
+                SampleDelivery::Sent => {}
+                SampleDelivery::Rejected => {
+                    if self.keep_all {
+                        self.resync();
+                        break;
+                    }
+                }
+                SampleDelivery::NotRequested | SampleDelivery::Failed => {
                     if let Some(frame) = retry {
                         self.frames.push_front(frame);
                     }
@@ -790,11 +790,20 @@ fn worker_main(
     }
 
     loop {
+        let failed = lock(pending).failed;
         let command = if device.streaming.is_some() {
             match commands.try_recv() {
                 Ok(command) => Some(command),
                 Err(mpsc::TryRecvError::Empty) => None,
                 Err(mpsc::TryRecvError::Disconnected) => break,
+            }
+        } else if failed {
+            // UNTESTED: Sample errors must reach the uplink after queue pressure clears.
+            // Verify this with a full uplink and a failing camera when changing this retry.
+            match receive_while_failed(commands, FAILED_SAMPLE_RETRY_INTERVAL, || lock(pending).flush()) {
+                Ok(Some(command)) => Some(command),
+                Ok(None) => continue,
+                Err(_) => break,
             }
         } else {
             match commands.recv() {

@@ -9,6 +9,7 @@ pub mod ffi {
     pub struct ClientConnectorState(
         pub(crate) Option<ironrdp::connector::ClientConnectorState>,
         pub(crate) Option<std::sync::Arc<crate::audio::AudioShared>>,
+        pub(crate) Option<std::sync::Arc<crate::camera::CameraShared>>,
     );
 
     pub enum ClientConnectorStateType {
@@ -182,7 +183,7 @@ pub mod ffi {
                 .ok_or_else(|| ValueConsumedError::for_item("ClientConnectorState"))?
             {
                 ironrdp::connector::ClientConnectorState::Connected { result } => Ok(Box::new(
-                    crate::connector::result::ffi::ConnectionResult(Some(result), self.1.take()),
+                    crate::connector::result::ffi::ConnectionResult(Some(result), self.1.take(), self.2.take()),
                 )),
                 _ => Err(IncorrectEnumTypeError::on_variant("Connected")
                     .of_enum("ClientConnectorState")
