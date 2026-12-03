@@ -106,10 +106,17 @@ impl LocalDesktop {
     ///
     /// A single monitor needs no Client Monitor Data: the desktop size describes it.
     pub fn apply(self, builder: ConfigBuilder, keep_scale: bool) -> ConfigBuilder {
+        // RemoteApp windows resize from their edges here, so a server may leave out the shadows
+        // its windows draw around themselves ([MS-RDPERP] 2.2.2.2.2).
+        let rail_flags = ironrdp_rail::pdu::ClientStatusPdu::Z_ORDER_SYNC
+            | ironrdp_rail::pdu::ClientStatusPdu::POWER_DISPLAY_REQUEST
+            | ironrdp_rail::pdu::ClientStatusPdu::BIDIRECTIONAL_CLOAK
+            | ironrdp_rail::pdu::ClientStatusPdu::WINDOW_RESIZE_MARGIN;
         let mut builder = builder
             .with_desktop_width(self.width)
             .with_desktop_height(self.height)
-            .with_rail_system_parameters(self.system_parameters);
+            .with_rail_system_parameters(self.system_parameters)
+            .with_rail_client_status_flags(rail_flags);
         if let Some(scale) = self.scale_factor.filter(|_| !keep_scale) {
             builder = builder.with_desktop_scale_factor(scale);
         }
