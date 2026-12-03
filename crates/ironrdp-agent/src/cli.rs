@@ -638,6 +638,11 @@ struct ConnectArgs {
     /// package with `kerberos` or `ntlm`, and defaults to `negotiate` (both, target picks).
     #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "negotiate")]
     remote_guard: Option<RemoteGuardArg>,
+    /// Require Restricted Admin Mode: authenticate with CredSSP but delegate no credentials, so
+    /// the remote session runs as the target computer's network identity. Fails if the server
+    /// does not support it.
+    #[arg(long, conflicts_with = "remote_guard")]
+    restricted_admin: bool,
     /// Tracing filter directive applied to this session's log capture (e.g.
     /// `ironrdp_connector=trace`), layered on top of the default `debug` level. Use it to raise
     /// verbosity up-front when troubleshooting a connection.
@@ -1223,6 +1228,10 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                     !properties.remote_guard_mode()?.unwrap_or_default().is_enabled(),
                     "remote credential guard requires --backend daemon"
                 );
+                anyhow::ensure!(
+                    !properties.restricted_admin().unwrap_or(false),
+                    "Restricted Admin Mode requires --backend daemon"
+                );
                 ensure_activex_backend(&endpoint).await?;
             }
             if should_start {
@@ -1676,6 +1685,9 @@ fn build_connect_request(args: ConnectArgs) -> anyhow::Result<Request> {
             RemoteGuardArg::Ntlm => ironrdp_cfg::RemoteGuardMode::Ntlm,
             RemoteGuardArg::Kerberos => ironrdp_cfg::RemoteGuardMode::Kerberos,
         });
+    }
+    if args.restricted_admin {
+        properties.set_restricted_admin(true);
     }
 
     #[cfg(windows)]
@@ -3565,6 +3577,40 @@ mod tests {
             let error = remote_guard_cli_dispatch_error(&arguments);
             assert_eq!(error.to_string(), "remote credential guard requires --backend daemon");
             assert!(error.downcast_ref::<ironrdp_cfg::InvalidRemoteGuardMode>().is_none());
+        }
+    }
+
+    #[test]
+    fn restricted_admin_cli_flag_sets_property() {
+        use ironrdp_cfg::PropertySetExt as _;
+
+        let properties = remote_guard_cli_properties(&["--restricted-admin"]);
+        assert_eq!(properties.restricted_admin(), Some(true));
+        assert_eq!(properties.get::<i64>("ironrdp_restricted_admin"), Some(1));
+
+        let properties = remote_guard_cli_properties(&[]);
+        assert_eq!(properties.restricted_admin(), None);
+
+        let properties = remote_guard_cli_properties(&["--prop", "ironrdp_restricted_admin:i:1"]);
+        assert_eq!(properties.restricted_admin(), Some(true));
+    }
+
+    #[test]
+    fn restricted_admin_cli_conflicts_with_remote_guard() {
+        let Err(error) = remote_guard_cli_parse(&["--restricted-admin", "--remote-guard"]) else {
+            panic!("--restricted-admin and --remote-guard must conflict");
+        };
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn restricted_admin_cli_activex_rejects_before_dispatch() {
+        for arguments in [
+            vec!["--restricted-admin"],
+            vec!["--prop", "ironrdp_restricted_admin:i:1"],
+        ] {
+            let error = remote_guard_cli_dispatch_error(&arguments);
+            assert_eq!(error.to_string(), "Restricted Admin Mode requires --backend daemon");
         }
     }
 

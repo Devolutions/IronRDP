@@ -622,6 +622,16 @@ pub trait PropertySetExt {
     /// Removes the `ironrdp_remote_guard` property.
     fn clear_remote_guard_mode(&mut self);
 
+    /// Whether Restricted Admin Mode is required (`ironrdp_restricted_admin`).
+    ///
+    /// When set, CredSSP authenticates the user but delegates no credentials, and the
+    /// connection fails if the server does not support Restricted Admin Mode.
+    fn restricted_admin(&self) -> Option<bool>;
+    /// Sets the `ironrdp_restricted_admin` property.
+    fn set_restricted_admin(&mut self, enabled: bool);
+    /// Removes the `ironrdp_restricted_admin` property.
+    fn clear_restricted_admin(&mut self);
+
     /// Target server address (`full address`).
     fn full_address(&self) -> Result<Option<TargetAddr>, ParseTargetAddrError>;
     /// Sets the `full address` property.
@@ -1150,6 +1160,18 @@ impl PropertySetExt for PropertySet {
 
     fn clear_remote_guard_mode(&mut self) {
         self.remove("ironrdp_remote_guard");
+    }
+
+    fn restricted_admin(&self) -> Option<bool> {
+        self.get::<bool>("ironrdp_restricted_admin")
+    }
+
+    fn set_restricted_admin(&mut self, enabled: bool) {
+        self.insert("ironrdp_restricted_admin", i64::from(enabled));
+    }
+
+    fn clear_restricted_admin(&mut self) {
+        self.remove("ironrdp_restricted_admin");
     }
 
     fn full_address(&self) -> Result<Option<TargetAddr>, ParseTargetAddrError> {

@@ -254,6 +254,20 @@ pub fn prepare_connector(connector: &ClientConnector) -> ConnectorResult<()> {
     if !connector.config.enable_credssp {
         return Err(reason_err!("vmconnect", "vmconnect requires CredSSP"));
     }
+    // Pre-X.224 CredSSP runs ordinary NLA and would delegate reusable credentials before
+    // the connector could negotiate either mode.
+    if connector.restricted_admin_enabled() {
+        return Err(reason_err!(
+            "vmconnect",
+            "vmconnect does not support Restricted Admin Mode"
+        ));
+    }
+    if connector.remote_guard_enabled() {
+        return Err(reason_err!(
+            "vmconnect",
+            "vmconnect does not support Remote Credential Guard"
+        ));
+    }
     Ok(())
 }
 
