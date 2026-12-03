@@ -104,7 +104,7 @@ Override with `--endpoint <PATH-OR-PIPE>` on any subcommand.
                                  Path: `%APPDATA%\ironrdp-agent\known_certificates` (Windows) or
                                  `~/.config/ironrdp-agent/known_certificates`; override with
                                  `IRONRDP_AGENT_KNOWN_CERTIFICATES`.
-- `connect [--no-prompt] [--wait] [--no-auto-start|--auto-start] [--rdp-file F] [--prop KEY:TYPE:VALUE]... [--server H[:PORT]] [-u USER] [-p PASS] [-d DOMAIN] [--remote-guard [negotiate|ntlm|kerberos]] [--vmconnect VM_ID] [--vmconnect-basic] [--vmconnect-current-user] [--hvsocket-service-id GUID] [--wslg-shared-memory-path DIRECTORY] [--sandbox-id ID] [--sandbox-pipe PATH] [--log-directive D]`
+- `connect [--no-prompt] [--wait] [--no-auto-start|--auto-start] [--rdp-file F] [--prop KEY:TYPE:VALUE]... [--server H[:PORT]] [-u USER] [-p PASS] [-d DOMAIN] [--remote-guard [negotiate|ntlm|kerberos]] [--vmconnect VM_ID] [--vmconnect-basic] [--vmconnect-current-user] [--hvsocket-service-id GUID] [--wslg-shared-memory-path DIRECTORY] [--plugin NAME]... [--sandbox-id ID] [--sandbox-pipe PATH] [--log-directive D]`
                                  Merge an optional .rdp file with CLI overrides into one config and
                                  open a session. The default daemon starts automatically when absent;
                                  `--no-auto-start` requires it to be running. An explicit
@@ -160,6 +160,9 @@ Override with `--endpoint <PATH-OR-PIPE>` on any subcommand.
                                  RemoteApp windows from shared memory, like msrdc
                                  `/wslgsharedmemorypath:`; WSLg's compositor needs it when its
                                  shared memory mount is set up.
+                                 On Windows, `--plugin NAME` loads the dynamic virtual channel plugin
+                                 registered as NAME under the Terminal Server Client OptionalAddIns
+                                 key (current user, then machine), like `mstsc /plugin:NAME`.
 - `gw-forward --gateway HOST[:PORT] (--socks5 | --target HOST:PORT) [--listen ADDR]`
                                  Forward TCP through an RD Gateway without an RDP session.
                                  `--socks5` serves SOCKS5 CONNECT (no auth); `--target` is an

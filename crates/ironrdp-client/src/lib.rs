@@ -7,6 +7,8 @@
 #![allow(clippy::cast_possible_wrap)]
 #![allow(clippy::cast_sign_loss)]
 
+#[cfg(all(windows, feature = "dvc-com-plugin"))]
+pub mod addins;
 #[cfg(feature = "sound")]
 pub mod audio;
 #[cfg(all(feature = "gateway", feature = "entra-auth"))]

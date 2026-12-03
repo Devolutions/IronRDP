@@ -681,6 +681,12 @@ struct ConnectArgs {
     #[cfg(windows)]
     #[arg(long, value_name = "DIRECTORY")]
     wslg_shared_memory_path: Option<String>,
+    /// Load the dynamic virtual channel plugin registered as NAME under
+    /// `Software\Microsoft\Terminal Server Client\Default\OptionalAddIns` (current user first, then the
+    /// machine), like `mstsc /plugin:NAME`. Repeatable. WSLg's start-menu plugin is `WSLDVC_PACKAGE`.
+    #[cfg(windows)]
+    #[arg(long = "plugin", value_name = "NAME")]
+    plugins: Vec<String>,
     /// Never prompt to accept an untrusted server certificate. Without it, an interactive terminal
     /// waits for the connection outcome and, like mstsc, offers to accept a certificate that failed
     /// validation once or permanently.
@@ -1700,6 +1706,13 @@ fn build_connect_request(args: ConnectArgs) -> anyhow::Result<Request> {
 
         if let Some(directory) = args.wslg_shared_memory_path {
             properties.set_wslg_shared_memory_path(directory);
+        }
+
+        if !args.plugins.is_empty() {
+            // The connection resolves the names through the registry, as msrdc does.
+            let mut names: Vec<String> = properties.optional_addins().map(str::to_owned).collect();
+            names.extend(args.plugins.iter().cloned());
+            properties.set_optional_addins(names.iter().map(String::as_str));
         }
 
         if let Some(vm_id) = args.vmconnect {

@@ -3379,6 +3379,14 @@ impl ConfigBuilder {
         #[cfg(all(windows, feature = "dvc-com-plugin"))]
         self.dvc_plugins.extend(ps.dvc_plugins());
 
+        #[cfg(all(windows, feature = "dvc-com-plugin"))]
+        for name in ps.optional_addins() {
+            match crate::addins::resolve_optional_addin(name) {
+                Ok(path) => self.dvc_plugins.push(path),
+                Err(error) => tracing::warn!(%error, "Skipping a client add-in"),
+            }
+        }
+
         Ok(self)
     }
 }
