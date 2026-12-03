@@ -260,6 +260,11 @@ impl Sequence for ConnectionActivationSequence {
 
                 let window_list = server_window_list(&capability_sets);
                 let window_support_level = negotiated_window_support_level(window_list.as_ref());
+                let rail_support_level = negotiated_rail_support_level(
+                    self.config.remote_application_mode,
+                    self.config.rail_support_level,
+                    &capability_sets,
+                );
 
                 let (refresh_rect_support, suppress_output_support) = capability_sets
                     .iter()
@@ -361,6 +366,7 @@ impl Sequence for ConnectionActivationSequence {
                         refresh_rect_support,
                         suppress_output_support,
                         window_support_level,
+                        rail_support_level,
                         connection_finalization: ConnectionFinalizationSequence::new(
                             self.io_channel_id,
                             self.user_channel_id,
@@ -377,6 +383,7 @@ impl Sequence for ConnectionActivationSequence {
                 refresh_rect_support,
                 suppress_output_support,
                 window_support_level,
+                rail_support_level,
                 mut connection_finalization,
             } => {
                 debug!("Connection Finalization");
@@ -392,6 +399,7 @@ impl Sequence for ConnectionActivationSequence {
                         refresh_rect_support,
                         suppress_output_support,
                         window_support_level,
+                        rail_support_level,
                         connection_finalization,
                     }
                 } else {
@@ -406,6 +414,7 @@ impl Sequence for ConnectionActivationSequence {
                         refresh_rect_support,
                         suppress_output_support,
                         window_support_level,
+                        rail_support_level,
                     }
                 };
 
@@ -435,6 +444,8 @@ pub enum ConnectionActivationState {
         suppress_output_support: bool,
         /// The server-negotiated Window List support level.
         window_support_level: Option<WindowSupportLevel>,
+        /// The RemoteApp support levels both the client and the server advertise.
+        rail_support_level: Option<RailSupportLevel>,
         connection_finalization: ConnectionFinalizationSequence,
     },
     Finalized {
@@ -457,6 +468,12 @@ pub enum ConnectionActivationState {
         suppress_output_support: bool,
         /// The server-negotiated Window List support level.
         window_support_level: Option<WindowSupportLevel>,
+        /// The RemoteApp support levels both the client and the server advertise ([MS-RDPERP] 2.2.1.1.1).
+        ///
+        /// `None` outside RemoteApp mode or when the server sent no Remote Programs Capability Set.
+        ///
+        /// [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/
+        rail_support_level: Option<RailSupportLevel>,
     },
     /// The server sent a Server Redirection PDU: the client must close this connection and connect to the target it
     /// describes ([MS-RDPBCGR] 3.2.5.13.1).
@@ -516,6 +533,27 @@ fn negotiated_window_support_level(window_list: Option<&WindowList>) -> Option<W
     window_list.and_then(|window_list| {
         (window_list.support_level != WindowSupportLevel::NotSupported).then_some(window_list.support_level)
     })
+}
+
+/// The RemoteApp support levels both the client, at `client_level`, and the server advertise, in
+/// RemoteApp mode: optional RemoteApp features are used only when both endpoints support them
+/// ([MS-RDPERP] 2.2.1.1.1).
+///
+/// [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/
+fn negotiated_rail_support_level(
+    remote_application_mode: bool,
+    client_level: RailSupportLevel,
+    server_capability_sets: &[CapabilitySet],
+) -> Option<RailSupportLevel> {
+    if !remote_application_mode {
+        return None;
+    }
+    server_capability_sets
+        .iter()
+        .find_map(|capability_set| match capability_set {
+            CapabilitySet::Rail(rail) => Some(rail.support_level & client_level),
+            _ => None,
+        })
 }
 
 fn remote_app_rail_capability(
@@ -747,8 +785,8 @@ mod tests {
     };
 
     use super::{
-        create_client_confirm_active, negotiated_window_support_level, remote_app_rail_capability,
-        requested_bitmap_color_depth, server_window_list,
+        create_client_confirm_active, negotiated_rail_support_level, negotiated_window_support_level,
+        remote_app_rail_capability, requested_bitmap_color_depth, server_window_list,
     };
     use crate::{BitmapConfig, Config, Credentials, DesktopSize};
 
@@ -767,6 +805,29 @@ mod tests {
                 expected_color_depth
             );
         }
+    }
+
+    // oracle: spec MS-RDPERP §2.2.1.1.1 (an optional RemoteApp feature needs its RailSupportLevel bit
+    // from both the client and the server)
+    #[test]
+    fn rail_support_level_is_what_both_endpoints_advertise() {
+        let client = RailSupportLevel::SUPPORTED | RailSupportLevel::LANGUAGE_IME_SYNC_SUPPORTED;
+        let server = |level| vec![CapabilitySet::Rail(Rail { support_level: level })];
+
+        assert_eq!(
+            negotiated_rail_support_level(
+                true,
+                client,
+                &server(client | RailSupportLevel::DOCKED_LANGBAR_SUPPORTED)
+            ),
+            Some(client)
+        );
+        assert_eq!(
+            negotiated_rail_support_level(true, client, &server(RailSupportLevel::SUPPORTED)),
+            Some(RailSupportLevel::SUPPORTED)
+        );
+        assert_eq!(negotiated_rail_support_level(true, client, &[]), None);
+        assert_eq!(negotiated_rail_support_level(false, client, &server(client)), None);
     }
 
     #[test]

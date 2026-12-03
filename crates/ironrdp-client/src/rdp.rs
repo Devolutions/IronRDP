@@ -4703,6 +4703,7 @@ async fn active_session(
     let mut refresh_rect_support = connection_result.refresh_rect_support;
     let mut suppress_output_support = connection_result.suppress_output_support;
     let window_support_level = connection_result.window_support_level;
+    let rail_support_level = connection_result.rail_support_level;
     let mut image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
     let mut desktop_update_extent = None;
 
@@ -4726,6 +4727,7 @@ async fn active_session(
         trace!("Reliable UDP tunnel established; awaiting DVC Soft-Sync");
     }
     active_stage.set_window_support_level(window_support_level);
+    set_rail_support_level(&mut active_stage, rail_support_level);
     if let Some(execute) = initial_rail_execute {
         let rail_client = active_stage
             .get_svc_processor_mut::<RailClient>()
@@ -5906,6 +5908,7 @@ async fn active_session(
                             refresh_rect_support: reactivated_refresh_rect_support,
                             suppress_output_support: reactivated_suppress_output_support,
                             window_support_level,
+                            rail_support_level,
                             ..
                         } = connection_activation.connection_activation_state()
                         {
@@ -5924,6 +5927,7 @@ async fn active_session(
                                 return Err(ironrdp_session::general_err!("invalid static channel chunk size"));
                             }
                             active_stage.set_window_support_level(window_support_level);
+                            set_rail_support_level(&mut active_stage, rail_support_level);
                             if !send_active_output_event(
                                 output_event_sender,
                                 RdpOutputEvent::ServerInputFlags(input_flags),
@@ -6394,6 +6398,17 @@ pub(crate) fn __test_process_input(
 ) -> SessionResult<(Option<DvcMessageBatch>, Vec<ActiveStageOutput>)> {
     let iteration = process_input(active_stage, image, events)?;
     Ok((iteration.dvc_batch, iteration.outputs))
+}
+
+/// Hands the RemoteApp support levels both endpoints advertised to the RAIL channel, which sends
+/// optional PDUs only when both support them.
+fn set_rail_support_level(
+    active_stage: &mut ActiveStage,
+    level: Option<ironrdp_pdu::rdp::capability_sets::RailSupportLevel>,
+) {
+    if let (Some(level), Some(rail_client)) = (level, active_stage.get_svc_processor_mut::<RailClient>()) {
+        rail_client.set_negotiated_support_level(level);
+    }
 }
 
 #[cfg(test)]
