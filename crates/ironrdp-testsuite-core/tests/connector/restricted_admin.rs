@@ -1,4 +1,8 @@
 use ironrdp_connector::credssp::{CredsspAuth, CredsspSequence};
+use ironrdp_connector::sspi::credssp::{CredSspServer, CredentialsProxy, ServerMode, ServerState, TsRequest};
+use ironrdp_connector::sspi::generator::GeneratorState;
+use ironrdp_connector::sspi::ntlm::NtlmConfig;
+use ironrdp_connector::sspi::{AuthIdentity, Username};
 use ironrdp_connector::{ClientConnector, ClientConnectorState, Credentials, Sequence as _};
 use ironrdp_core::{WriteBuf, decode, encode_vec};
 use ironrdp_pdu::mcs::SendDataRequest;
@@ -123,43 +127,89 @@ fn restricted_admin_and_remote_guard_are_mutually_exclusive() {
     );
 }
 
-#[test]
-fn restricted_admin_credssp_delegates_no_credentials() {
-    for auth in [CredsspAuth::Ntlm, CredsspAuth::Negotiate(None)] {
-        let mut connector = connector().with_restricted_admin().unwrap();
-        send_request(&mut connector);
-        connector
-            .step(
-                &confirm(
-                    nego::ResponseFlags::RESTRICTED_ADMIN_MODE_SUPPORTED,
-                    nego::SecurityProtocol::HYBRID_EX,
-                ),
-                None,
-                &mut WriteBuf::new(),
-            )
-            .unwrap();
-        connector.mark_security_upgrade_as_done();
+/// Hands the user's password to the CredSSP server so NTLM can verify the client.
+struct KnownUser;
 
-        let (sequence, _) =
-            CredsspSequence::init_for_connector(&connector, "server.example.test".into(), vec![1], auth).unwrap();
-        assert!(sequence.restricted_admin_enabled());
-        assert!(!sequence.remote_guard_enabled());
+impl CredentialsProxy for KnownUser {
+    type AuthenticationData = AuthIdentity;
+
+    fn auth_data_by_user(&mut self, username: &Username) -> std::io::Result<AuthIdentity> {
+        Ok(AuthIdentity {
+            username: username.clone(),
+            password: "secret-sentinel".to_owned().into(),
+        })
     }
 
-    let mut ordinary = connector();
-    send_request(&mut ordinary);
-    ordinary
+    fn auth_data(&mut self) -> std::io::Result<Vec<AuthIdentity>> {
+        Ok(Vec::new())
+    }
+}
+
+/// Runs the connector's CredSSP exchange to completion against sspi's NTLM server and
+/// returns the credentials the server decrypted from `TSCredentials`.
+fn delegated_credentials(mut connector: ClientConnector, flags: nego::ResponseFlags) -> AuthIdentity {
+    const PUBLIC_KEY: &[u8] = &[0x42; 32];
+
+    send_request(&mut connector);
+    connector
         .step(
-            &confirm(nego::ResponseFlags::empty(), nego::SecurityProtocol::HYBRID_EX),
+            &confirm(flags, nego::SecurityProtocol::HYBRID),
             None,
             &mut WriteBuf::new(),
         )
         .unwrap();
-    ordinary.mark_security_upgrade_as_done();
-    let (sequence, _) =
-        CredsspSequence::init_for_connector(&ordinary, "server.example.test".into(), vec![1], CredsspAuth::Ntlm)
-            .unwrap();
-    assert!(!sequence.restricted_admin_enabled());
+    connector.mark_security_upgrade_as_done();
+
+    let (mut client, mut request) = CredsspSequence::init_for_connector(
+        &connector,
+        "server.example.test".into(),
+        PUBLIC_KEY.to_vec(),
+        CredsspAuth::Ntlm,
+    )
+    .unwrap();
+    let mut server =
+        CredSspServer::new(PUBLIC_KEY.to_vec(), KnownUser, ServerMode::Ntlm(NtlmConfig::default())).unwrap();
+
+    loop {
+        let state = {
+            let mut generator = client.process_ts_request(request);
+            let GeneratorState::Completed(state) = generator.start() else {
+                panic!("NTLM needs no network request");
+            };
+            state.unwrap()
+        };
+        let mut wire = WriteBuf::new();
+        client.handle_process_result(state, &mut wire).unwrap();
+        let to_server = TsRequest::from_buffer(wire.filled()).unwrap();
+
+        let reply = {
+            let mut generator = server.process(to_server);
+            let GeneratorState::Completed(reply) = generator.start() else {
+                panic!("NTLM needs no network request");
+            };
+            reply.unwrap_or_else(|error| panic!("CredSSP server rejected the client: {}", error.error))
+        };
+        match reply {
+            ServerState::ReplyNeeded(next) => request = next,
+            ServerState::Finished(identity) => return identity,
+        }
+    }
+}
+
+// oracle: spec MS-CSSP 2.2.1.2.1, Restricted Admin sends TSPasswordCreds with empty fields
+#[test]
+fn restricted_admin_credssp_delegates_empty_credentials() {
+    let identity = delegated_credentials(
+        connector().with_restricted_admin().unwrap(),
+        nego::ResponseFlags::RESTRICTED_ADMIN_MODE_SUPPORTED,
+    );
+    assert_eq!(identity.username, Username::new("", None).unwrap());
+    assert_eq!(identity.password.as_ref(), "");
+
+    // Control: ordinary NLA through the same exchange delegates the password.
+    let identity = delegated_credentials(connector(), nego::ResponseFlags::empty());
+    assert_eq!(identity.username, Username::new("test", Some("example.test")).unwrap());
+    assert_eq!(identity.password.as_ref(), "secret-sentinel");
 }
 
 #[test]
