@@ -48,8 +48,9 @@ tokio = { version = "1", features = ["test-util"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-# WebAuthn redirection is Windows-only (webauthn.dll / WebAuthN* APIs).
-ironrdp-client = { path = "../ironrdp-client", version = "0.1", features = ["camera", "webauthn"] }
+# WebAuthn redirection is Windows-only (webauthn.dll / WebAuthN* APIs). Sound is built for Windows
+# only, so other platforms need no audio system libraries; sessions still play none unless asked.
+ironrdp-client = { path = "../ironrdp-client", version = "0.1", features = ["camera", "sound", "webauthn"] }
 ironrdp-rdpdr-native = { path = "../ironrdp-rdpdr-native", version = "0.9" }
 
 [lints]

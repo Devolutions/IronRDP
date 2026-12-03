@@ -1024,6 +1024,15 @@ impl Daemon {
             // Composite the remote cursor into the framebuffer by default so headless screenshots
             // include it, or emit separate pointer events when software rendering is disabled.
             .with_pointer_software_rendering(self.pointer_software_rendering);
+        // A headless session plays no sound unless the request asks for it with `audiomode`; the
+        // client default would make every agent session audible on the local output device. Sound
+        // is built for Windows only.
+        #[cfg(windows)]
+        let builder = if matches!(properties.audio_mode(), Ok(Some(_))) {
+            builder
+        } else {
+            builder.with_audio_mode(ironrdp_cfg::AudioMode::Disabled)
+        };
         // Under strict validation, a certificate that fails is still accepted when the user has
         // pinned its exact fingerprint for this endpoint in the known-certificates store.
         // Entra RDS AAD connections forbid caller certificate-validation callbacks (AVD pins
@@ -5148,6 +5157,31 @@ mod tests {
             .prepare_connect(properties)
             .expect("hardware-cursor connect config builds");
         assert!(!hardware_cursor_prepared.config.connector().pointer_software_rendering);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn daemon_connect_plays_no_audio_unless_the_request_sets_audiomode() {
+        let mut properties = PropertySet::new();
+        properties.insert("full address", "127.0.0.1:3389");
+        properties.insert("username", "alice");
+        properties.set_clear_text_password("secret");
+        let daemon = Daemon::with_overlay(PropertySet::new());
+
+        let silent = daemon
+            .prepare_connect(properties.clone())
+            .expect("connect config builds");
+        assert_eq!(
+            silent.config.connector().audio_playback_mode(),
+            ironrdp_connector::AudioPlaybackMode::Disabled
+        );
+
+        properties.set_audio_mode(ironrdp_cfg::AudioMode::RedirectToClient);
+        let audible = daemon.prepare_connect(properties).expect("connect config builds");
+        assert_eq!(
+            audible.config.connector().audio_playback_mode(),
+            ironrdp_connector::AudioPlaybackMode::Client
+        );
     }
 
     // oracle: mutant a Daemon::current_cursor that fails to report the default state when no session exists
