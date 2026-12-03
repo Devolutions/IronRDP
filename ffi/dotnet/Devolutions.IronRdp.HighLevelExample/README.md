@@ -33,9 +33,9 @@ The generated types are present in the .NET assembly even when the native featur
 They require the feature-enabled native library; the ordinary build does not export their symbols.
 The low-level bindings remain available in either build.
 
-## Shape
+## Shape and responsibilities
 
-This example enables Windows devices; omit those options on other platforms. and responsibilities
+This example enables Windows devices; omit those options on other platforms.
 
 ```csharp
 using var options = HighLevelOptions.New();
