@@ -136,6 +136,10 @@ Override with `--endpoint <PATH-OR-PIPE>` on any subcommand.
                                  DNS discovery needs a DNS account realm (UPN, or --domain with an unqualified user); for SAM/NetBIOS identities, supply an explicit KDC such as --prop kdcproxyurl:s:tcp://dc.ad.example.test:88.
                                  Named-pipe RDP, RDCleanPath, VMConnect, and automatic reconnect are unsupported.
                                  Windows interoperability remains experimental; do not disable certificate checking.
+                                 `--restricted-admin` (property `ironrdp_restricted_admin:i:1`) requires Restricted Admin Mode:
+                                 CredSSP authenticates you (Kerberos or NTLM) but delegates no credentials, so the session
+                                 logs on as the target computer's network identity. The server must allow it
+                                 (DisableRestrictedAdmin=0); it excludes --remote-guard and the ActiveX backend.
                                  On Windows, `--sandbox-id` resolves NamedPipe RDP settings via
                                  WindowsSandboxServer gRPC (create the VM first with `wsb start`).
                                  Sandbox defaults are the base; explicit file/prop/flags override
