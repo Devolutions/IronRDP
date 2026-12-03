@@ -1,0 +1,252 @@
+//! Win32 queries about the application window and the screen, and the window's system menu, icon and timer.
+
+use core::cell::Cell;
+use core::ffi::c_void;
+use core::ptr;
+
+use windows::Win32::Foundation::{E_INVALIDARG, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMenu, GetSystemMetrics, GetWindowThreadProcessId,
+    ICON_BIG, ICON_SMALL, IMAGE_ICON, InsertMenuW, KillTimer, LR_DEFAULTCOLOR, LoadImageW, MF_BYCOMMAND, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SC_CLOSE, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYICON, SM_CYSCREEN,
+    SM_CYSMICON, SW_MINIMIZE, SendMessageW, SetTimer, ShowWindow, WM_ACTIVATE, WM_NCDESTROY, WM_SETICON, WM_SYSCOMMAND,
+    WM_TIMER,
+};
+use windows_core::{HSTRING, PCWSTR, Result};
+
+/// The identifier of the icon group that the build embeds in the executable.
+const ICON_GROUP_ID: usize = 1;
+const SUBCLASS_ID: usize = 1;
+const TIMER_ID: usize = 1;
+
+/// The low four bits of a `WM_SYSCOMMAND` identifier belong to the system.
+const COMMAND_MASK: usize = 0xFFF0;
+
+/// The low word of the `WM_ACTIVATE` parameter holds the activation state; zero means the window lost activation.
+const ACTIVATION_STATE_MASK: usize = 0xFFFF;
+const WA_INACTIVE: usize = 0;
+
+/// A system menu command added by the application.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Command {
+    SmartSizing,
+    FullScreen,
+    About,
+    Help,
+}
+
+impl Command {
+    const ALL: [Self; 4] = [Self::SmartSizing, Self::FullScreen, Self::About, Self::Help];
+
+    /// The menu identifier, a multiple of 16 because the system owns the low four bits.
+    const fn id(self) -> usize {
+        match self {
+            Self::SmartSizing => 0x0100,
+            Self::FullScreen => 0x0110,
+            Self::About => 0x0120,
+            Self::Help => 0x0130,
+        }
+    }
+
+    fn from_id(id: usize) -> Option<Self> {
+        Self::ALL.into_iter().find(|command| command.id() == id)
+    }
+}
+
+/// What the window procedure reports to the application.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Message {
+    Command(Command),
+    Tick,
+    /// The window became the active window.
+    Activated,
+}
+
+/// One entry added to the system menu.
+pub(crate) struct MenuItem {
+    pub(crate) command: Command,
+    pub(crate) label: &'static str,
+    pub(crate) checked: bool,
+}
+
+thread_local! {
+    static HANDLER: Cell<Option<fn(Message)>> = const { Cell::new(None) };
+}
+
+/// Routes the window's system menu commands and timer ticks to `handler`, which runs on the window's thread.
+pub(crate) fn install(window: HWND, handler: fn(Message)) -> Result<()> {
+    HANDLER.set(Some(handler));
+    // SAFETY: `subclass` matches the subclass procedure signature, and the window belongs to this thread.
+    unsafe { SetWindowSubclass(window, Some(subclass), SUBCLASS_ID, 0).ok() }
+}
+
+unsafe extern "system" fn subclass(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    let report = match message {
+        WM_SYSCOMMAND => Command::from_id(wparam.0 & COMMAND_MASK).map(Message::Command),
+        WM_TIMER if wparam.0 == TIMER_ID => Some(Message::Tick),
+        _ => None,
+    };
+    if let Some(report) = report {
+        if let Some(handler) = HANDLER.get() {
+            handler(report);
+        }
+        return LRESULT(0);
+    }
+    if message == WM_ACTIVATE && wparam.0 & ACTIVATION_STATE_MASK != WA_INACTIVE {
+        // SAFETY: the arguments are the ones this procedure received.
+        let result = unsafe { DefSubclassProc(window, message, wparam, lparam) };
+        // The default handling restores the previous focus, so the application takes over only afterwards.
+        if let Some(handler) = HANDLER.get() {
+            handler(Message::Activated);
+        }
+        return result;
+    }
+    if message == WM_NCDESTROY {
+        // SAFETY: this is the subclass that `install` set on the window being destroyed.
+        let _ = unsafe { RemoveWindowSubclass(window, Some(subclass), SUBCLASS_ID) };
+    }
+    // SAFETY: the arguments are the ones this procedure received.
+    unsafe { DefSubclassProc(window, message, wparam, lparam) }
+}
+
+/// Puts `items` above the Close entry of the window's system menu, after restoring the standard menu.
+pub(crate) fn set_system_menu(window: HWND, items: &[MenuItem]) -> Result<()> {
+    // SAFETY: reverting the menu of a live window has no preconditions; the returned handle is not used.
+    unsafe { GetSystemMenu(window, true) };
+    if items.is_empty() {
+        return Ok(());
+    }
+    // SAFETY: `window` is live, and the menu belongs to it.
+    let menu = unsafe { GetSystemMenu(window, false) };
+    // A full screen window has no system menu to fill; leaving full screen fills it again.
+    if menu.is_invalid() {
+        return Ok(());
+    }
+    for item in items {
+        let label = HSTRING::from(item.label);
+        let flags = MF_BYCOMMAND | MF_STRING | if item.checked { MF_CHECKED } else { MF_UNCHECKED };
+        // SAFETY: the menu is live and the label outlives the call.
+        unsafe {
+            InsertMenuW(
+                menu,
+                SC_CLOSE,
+                flags,
+                item.command.id(),
+                PCWSTR::from_raw(label.as_ptr()),
+            )?;
+        }
+    }
+    // SAFETY: the menu is live; a separator takes no text.
+    unsafe { InsertMenuW(menu, SC_CLOSE, MF_BYCOMMAND | MF_SEPARATOR, 0, PCWSTR::null()) }
+}
+
+/// Starts a repeating timer on `window` whose ticks arrive as [`Message::Tick`].
+pub(crate) fn start_timer(window: HWND, milliseconds: u32) -> Result<()> {
+    // SAFETY: the window is live and a null procedure makes the system post `WM_TIMER`.
+    if unsafe { SetTimer(Some(window), TIMER_ID, milliseconds, None) } == 0 {
+        return Err(windows_core::Error::from_thread());
+    }
+    Ok(())
+}
+
+pub(crate) fn stop_timer(window: HWND) -> Result<()> {
+    // SAFETY: the window is live.
+    unsafe { KillTimer(Some(window), TIMER_ID) }
+}
+
+/// Minimizes the window through the system, which keeps a full-screen window full screen when it is restored.
+pub(crate) fn minimize(window: HWND) {
+    // SAFETY: the window is live, and the previous visibility the call reports is of no use.
+    _ = unsafe { ShowWindow(window, SW_MINIMIZE) };
+}
+
+/// Whether the foreground window belongs to the same process as `window`.
+pub(crate) fn is_foreground_process(window: HWND) -> bool {
+    let process_of = |handle: HWND| {
+        let mut process = 0u32;
+        // SAFETY: `process` is valid for writes, and a stale handle only makes the call report no thread.
+        let thread = unsafe { GetWindowThreadProcessId(handle, Some(&mut process)) };
+        (thread != 0).then_some(process)
+    };
+    // SAFETY: no preconditions.
+    let foreground = unsafe { GetForegroundWindow() };
+    !foreground.is_invalid() && process_of(foreground).is_some_and(|process| process_of(window) == Some(process))
+}
+
+/// The pointer position in physical screen pixels.
+pub(crate) fn cursor() -> Result<(i32, i32)> {
+    let mut point = POINT::default();
+    // SAFETY: `point` is valid for writes.
+    unsafe { GetCursorPos(&mut point)? };
+    Ok((point.x, point.y))
+}
+
+/// Gives the window the application icon, which the executable carries as resource 1.
+pub(crate) fn set_icons(window: HWND) -> Result<()> {
+    // SAFETY: querying the DPI of a live window has no preconditions.
+    let dpi = unsafe { GetDpiForWindow(window) };
+    // SAFETY: no preconditions.
+    let module = HINSTANCE(unsafe { GetModuleHandleW(None)? }.0);
+    for (kind, width, height) in [(ICON_BIG, SM_CXICON, SM_CYICON), (ICON_SMALL, SM_CXSMICON, SM_CYSMICON)] {
+        // SAFETY: querying a system metric has no preconditions.
+        let width = unsafe { GetSystemMetricsForDpi(width, dpi) };
+        // SAFETY: as above.
+        let height = unsafe { GetSystemMetricsForDpi(height, dpi) };
+        let name = PCWSTR::from_raw(ptr::without_provenance(ICON_GROUP_ID));
+        // SAFETY: the name is an integer resource identifier, which `LoadImageW` accepts in place of a string.
+        let icon = unsafe { LoadImageW(Some(module), name, IMAGE_ICON, width, height, LR_DEFAULTCOLOR)? };
+        let icon = LPARAM(icon.0.expose_provenance().cast_signed());
+        // SAFETY: the window is live and the icon handle stays valid for the process's life.
+        unsafe {
+            SendMessageW(
+                window,
+                WM_SETICON,
+                Some(WPARAM(usize::try_from(kind).map_err(|_| E_INVALIDARG)?)),
+                Some(icon),
+            )
+        };
+    }
+    Ok(())
+}
+
+/// The window a Rustolonia platform handle names.
+pub(crate) fn hwnd_from(handle: isize) -> Option<HWND> {
+    (handle != 0).then(|| HWND(ptr::with_exposed_provenance_mut::<c_void>(handle.cast_unsigned())))
+}
+
+/// The size of the primary screen in physical pixels.
+pub(crate) fn primary_screen() -> (i32, i32) {
+    // SAFETY: querying a system metric has no preconditions.
+    let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    // SAFETY: as above.
+    let height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    (width, height)
+}
+
+/// The whole client area of `window`, in physical pixels.
+pub(crate) fn client_rect(window: HWND) -> Result<RECT> {
+    let mut client = RECT::default();
+    // SAFETY: `window` is a live window and `client` is valid for writes.
+    unsafe { GetClientRect(window, &mut client)? };
+    Ok(client)
+}
+
+/// How many physical pixels a device-independent pixel covers on `window`'s monitor.
+pub(crate) fn scale_of(window: HWND) -> Result<f64> {
+    // SAFETY: querying the DPI of a live window has no preconditions.
+    let dpi = unsafe { GetDpiForWindow(window) };
+    if dpi == 0 {
+        return Err(E_INVALIDARG.into());
+    }
+    Ok(f64::from(dpi) / 96.0)
+}

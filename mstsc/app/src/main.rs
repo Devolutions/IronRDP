@@ -1,11 +1,22 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod activex;
+mod art;
 mod automation;
+mod bar;
+mod credentials;
+mod dialog;
+mod dialogs;
 mod events;
+mod files;
+mod form;
 mod holder;
+mod profile;
+mod session;
 mod site;
+mod store;
 mod ui;
+mod win;
 
 use core::error::Error;
 use std::process::ExitCode;

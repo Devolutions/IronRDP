@@ -2,19 +2,22 @@
 //!
 //! The control crate is linked into the executable, so its class factory is called directly and no registration is involved.
 
+use core::ffi::c_void;
 use core::ptr;
 
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::System::Com::{IClassFactory, IConnectionPoint, IConnectionPointContainer, IDispatch};
 use windows::Win32::System::Ole::{
-    IOleClientSite, IOleInPlaceObject, IOleObject, OLECLOSE_NOSAVE, OLEIVERB_INPLACEACTIVATE,
+    IOleClientSite, IOleInPlaceActiveObject, IOleInPlaceObject, IOleObject, OLECLOSE_NOSAVE, OLEIVERB_INPLACEACTIVATE,
 };
 use windows::Win32::System::Variant::VARIANT;
-use windows_core::{BSTR, ComObject, GUID, IUnknown, Interface as _, Result};
+use windows_core::{BSTR, ComObject, Error, GUID, HRESULT, IUnknown, Interface as _, Result};
 
 use crate::automation::Automation;
+use crate::credentials::Credentials;
 use crate::events::{Event, EventSink, IMsTscAxEvents};
 use crate::holder::Holder;
+use crate::profile::{ConnectionType, GatewayUsage, Profile};
 use crate::site::Site;
 
 /// `IronRDP.ActiveX` class identifier.
@@ -23,23 +26,28 @@ const CLSID_IRONRDP_ACTIVEX: GUID = GUID::from_u128(0x5D3E_2B4C_6860_462E_8E9D_0
 /// `IMsRdpClient10`, the newest published client interface.
 const IID_IMSRDPCLIENT10: GUID = GUID::from_u128(0x7ED9_2C39_EB38_4927_A70A_708A_C5A5_9321);
 
-/// `AuthenticationLevel` value that warns about certificates the control cannot validate, which is the `mstsc` default.
-const AUTHENTICATION_LEVEL_WARN: u32 = 2;
+/// `IMsRdpClientNonScriptable5`, which publishes `UseMultimon` through its vtable only.
+const IID_NON_SCRIPTABLE5: GUID = GUID::from_u128(0x4F69_96D5_D7B1_412C_B0FF_0637_1856_6907);
 
-/// Connection parameters supplied by the user.
-pub(crate) struct Settings {
-    pub(crate) server: String,
-    pub(crate) user_name: String,
-    pub(crate) domain: String,
-    pub(crate) password: String,
-    pub(crate) desktop_width: i32,
-    pub(crate) desktop_height: i32,
-    pub(crate) play_audio: bool,
-}
+/// `IMsRdpExtendedSettings`, which accepts named settings.
+const IID_EXTENDED_SETTINGS: GUID = GUID::from_u128(0x302D_8188_0052_4807_806A_362B_628F_9AC5);
+
+/// Vtable slots: `IUnknown`, then `IMsTscNonScriptable` through `IMsRdpClientNonScriptable4` (10 + 2 + 2 + 20 + 16 methods).
+const SLOT_PUT_USE_MULTIMON: usize = 53;
+const SLOT_GET_USE_MULTIMON: usize = 54;
+/// The first method after `IUnknown`.
+const SLOT_PUT_PROPERTY: usize = 3;
+
+/// The control retries a dropped connection 20 times by default; `mstsc` retries 5 times.
+const MAX_RECONNECT_ATTEMPTS: i32 = 5;
+
+/// `NetworkConnectionType` for "detect automatically".
+const NETWORK_TYPE_DETECT: u32 = 7;
 
 /// One hosted control: its OLE site, event connection, and automation surface.
 pub(crate) struct Control {
     automation: Automation,
+    client: IDispatch,
     ole: IOleObject,
     in_place: IOleInPlaceObject,
     site: ComObject<Site>,
@@ -71,7 +79,8 @@ impl Control {
         let cookie = unsafe { point.Advise(&sink)? };
 
         Ok(Self {
-            automation: Automation::new(client),
+            automation: Automation::new(client.clone()),
+            client,
             ole,
             in_place,
             site,
@@ -81,33 +90,80 @@ impl Control {
         })
     }
 
-    /// Applies the connection settings, which the control accepts only while disconnected.
-    pub(crate) fn configure(&self, settings: &Settings) -> Result<()> {
+    /// Applies the profile and the credentials, which the control accepts only while disconnected.
+    ///
+    /// Settings the connection cannot work without fail the call.
+    /// Every other setting the control refuses is returned as a note, so the shell can say what was not applied.
+    pub(crate) fn configure(
+        &self,
+        profile: &Profile,
+        credentials: &Credentials,
+        desktop_size: (i32, i32),
+        smart_sizing: bool,
+    ) -> Result<Vec<String>> {
         let control = &self.automation;
-        control.put("Server", settings.server.as_str())?;
-        control.put("UserName", settings.user_name.as_str())?;
-        control.put("Domain", settings.domain.as_str())?;
-        control.put("IronRdpPassword", settings.password.as_str())?;
-        control.put("DesktopWidth", settings.desktop_width)?;
-        control.put("DesktopHeight", settings.desktop_height)?;
-        control.put("ColorDepth", 32i32)?;
-
+        control.put("Server", profile.address.trim())?;
+        control.put("UserName", credentials.user_name.as_str())?;
+        control.put("Domain", credentials.domain.as_str())?;
+        control.put("IronRdpPassword", credentials.password())?;
+        control.put("DesktopWidth", desktop_size.0)?;
+        control.put("DesktopHeight", desktop_size.1)?;
+        control.put("ColorDepth", profile.color_depth.control_bits())?;
+        control.object("AdvancedSettings8")?.put(
+            "AuthenticationLevel",
+            u32::try_from(profile.server_authentication.level()).unwrap_or(2),
+        )?;
         let advanced = control.object("AdvancedSettings")?;
-        advanced.put("SmartSizing", true)?;
-        advanced.put("DisplayConnectionBar", false)?;
-        advanced.put("GrabFocusOnConnect", true)?;
-        // The control's defaults differ from `mstsc`, so every redirection is chosen here: only the clipboard is shared.
-        advanced.put("RedirectClipboard", true)?;
-        advanced.put("RedirectDrives", false)?;
-        advanced.put("RedirectPrinters", false)?;
-        advanced.put("RedirectPorts", false)?;
-        advanced.put("RedirectSmartCards", false)?;
-        // Mode 0 plays remote audio here, as `mstsc` does by default; mode 2 requests no audio channel at all.
-        advanced.put("AudioRedirectionMode", if settings.play_audio { 0u32 } else { 2u32 })?;
-        control
-            .object("AdvancedSettings8")?
-            .put("AuthenticationLevel", AUTHENTICATION_LEVEL_WARN)?;
-        Ok(())
+        // The shell owns the full-screen transition: the control only asks for it.
+        advanced.put("ContainerHandledFullScreen", 1i32)?;
+
+        let mut notes = Vec::new();
+        let mut note = |result: Result<()>| {
+            if let Err(error) = result {
+                notes.push(error.message());
+            }
+        };
+
+        note(advanced.put("SmartSizing", smart_sizing));
+        // The shell draws its own connection bar, so the control's bar stays off.
+        note(advanced.put("DisplayConnectionBar", false));
+        note(advanced.put("GrabFocusOnConnect", true));
+        note(advanced.put("Compress", 1i32));
+        note(advanced.put("BitmapPersistence", i32::from(profile.persistent_cache)));
+        note(advanced.put("EnableAutoReconnect", profile.auto_reconnect));
+        note(advanced.put("MaxReconnectAttempts", MAX_RECONNECT_ATTEMPTS));
+        note(advanced.put("RedirectClipboard", profile.redirect_clipboard));
+        note(advanced.put("RedirectPrinters", profile.redirect_printers));
+        note(advanced.put("RedirectDrives", profile.redirect_drives));
+        note(advanced.put("RedirectSmartCards", profile.redirect_smart_cards));
+        note(advanced.put("RedirectPorts", profile.redirect_ports));
+        note(advanced.put(
+            "AudioRedirectionMode",
+            u32::try_from(profile.audio_playback.value()).unwrap_or(2),
+        ));
+        note(advanced.put("AudioCaptureRedirectionMode", profile.audio_capture));
+        note(advanced.put(
+            "PerformanceFlags",
+            i32::try_from(profile.experience.performance_flags()).unwrap_or_default(),
+        ));
+        note(advanced.put("NetworkConnectionType", network_type(profile.connection_type)));
+        note(
+            control
+                .object("SecuredSettings")
+                .and_then(|secured| secured.put("KeyboardHookMode", profile.keyboard.value())),
+        );
+
+        if profile.gateway_usage == GatewayUsage::Always {
+            note(control.object("TransportSettings4").and_then(|gateway| {
+                gateway.put("GatewayHostname", profile.gateway_host.trim())?;
+                gateway.put("GatewayUsageMethod", 1u32)
+            }));
+        }
+
+        // The control shares the device location by default, which the dialog has no control for, so it is switched off here.
+        note(self.put_extended("EnableLocationRedirection", false));
+        note(self.put_multimon(profile.use_multimon));
+        Ok(notes)
     }
 
     /// Creates the control's window under the holder and shows it in place.
@@ -126,6 +182,13 @@ impl Control {
         }
     }
 
+    /// Gives the keyboard focus to the control, as a container does when its frame window is activated.
+    pub(crate) fn focus(&self) -> Result<()> {
+        let active: IOleInPlaceActiveObject = self.client.cast()?;
+        // SAFETY: `active` is the live in-place object of the hosted control.
+        unsafe { active.OnFrameWindowActivate(true) }
+    }
+
     /// Moves the control to `rect`, in the client coordinates of the application window.
     pub(crate) fn resize(&self, rect: RECT) -> Result<()> {
         self.holder.place(rect)?;
@@ -141,6 +204,16 @@ impl Control {
 
     pub(crate) fn disconnect(&self) -> Result<()> {
         self.automation.call("Disconnect", &mut []).map(drop)
+    }
+
+    /// Scales the remote desktop to the window (`true`) or shows it at its own size.
+    pub(crate) fn set_smart_sizing(&self, enabled: bool) -> Result<()> {
+        self.automation.object("AdvancedSettings")?.put("SmartSizing", enabled)
+    }
+
+    /// Records that the session is full screen, which the control needs to show its connection bar.
+    pub(crate) fn set_full_screen(&self, enabled: bool) -> Result<()> {
+        self.automation.put("FullScreen", enabled)
     }
 
     /// Describes why the session ended, always including the numeric codes the control reported.
@@ -176,6 +249,29 @@ impl Control {
         }
     }
 
+    /// Sets a setting that the control accepts by name only.
+    fn put_extended(&self, name: &str, value: bool) -> Result<()> {
+        let settings = VtableInterface::new(&self.client, &IID_EXTENDED_SETTINGS)?;
+        settings.put_property(SLOT_PUT_PROPERTY, name, value)
+    }
+
+    /// Turns multiple-monitor sessions on or off, then reads the value back to prove the right vtable entry was called.
+    fn put_multimon(&self, enabled: bool) -> Result<()> {
+        let monitors = VtableInterface::new(&self.client, &IID_NON_SCRIPTABLE5)?;
+        // Automation booleans are -1 for true, and the control rejects any other nonzero value.
+        let wanted = if enabled { -1 } else { 0 };
+        monitors.put_short(SLOT_PUT_USE_MULTIMON, wanted)?;
+        let stored = monitors.get_short(SLOT_GET_USE_MULTIMON)?;
+        if stored == wanted {
+            Ok(())
+        } else {
+            Err(Error::new(
+                HRESULT(-2_147_467_259),
+                format!("multiple-monitor setting reads back {stored} instead of {wanted}"),
+            ))
+        }
+    }
+
     fn close(&mut self) {
         // Teardown is best effort: every step must still run, and a failing step leaves nothing to retry.
         if let Some((point, cookie)) = self.connection.take() {
@@ -193,6 +289,63 @@ impl Control {
 impl Drop for Control {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+/// The `NetworkConnectionType` that matches a profile's connection speed.
+fn network_type(kind: ConnectionType) -> u32 {
+    if kind == ConnectionType::Detect {
+        NETWORK_TYPE_DETECT
+    } else {
+        u32::try_from(kind.value()).unwrap_or(NETWORK_TYPE_DETECT)
+    }
+}
+
+/// An interface of the control that is reached by vtable slot because automation does not publish its members.
+struct VtableInterface(IUnknown);
+
+impl VtableInterface {
+    fn new(client: &IDispatch, iid: &GUID) -> Result<Self> {
+        let mut raw = ptr::null_mut();
+        // SAFETY: `raw` receives one interface reference on success.
+        unsafe { client.query(iid, &mut raw) }.ok()?;
+        // SAFETY: a successful query transferred ownership of one reference.
+        Ok(Self(unsafe { IUnknown::from_raw(raw) }))
+    }
+
+    /// The address of vtable entry `slot`.
+    fn entry(&self, slot: usize) -> *const *const c_void {
+        // SAFETY: a COM object starts with a pointer to its vtable, which lists every method of the queried interface.
+        let vtable = unsafe { self.0.as_raw().cast::<*const *const c_void>().read() };
+        vtable.wrapping_add(slot)
+    }
+
+    fn put_short(&self, slot: usize, value: i16) -> Result<()> {
+        type Method = unsafe extern "system" fn(*mut c_void, i16) -> HRESULT;
+        // SAFETY: the slot holds the method with this signature, as the caller's slot constants state.
+        let method = unsafe { self.entry(slot).cast::<Method>().read() };
+        // SAFETY: the object and the argument are valid for the call.
+        unsafe { method(self.0.as_raw(), value) }.ok()
+    }
+
+    fn get_short(&self, slot: usize) -> Result<i16> {
+        type Method = unsafe extern "system" fn(*mut c_void, *mut i16) -> HRESULT;
+        // SAFETY: the slot holds the method with this signature, as the caller's slot constants state.
+        let method = unsafe { self.entry(slot).cast::<Method>().read() };
+        let mut value = 0;
+        // SAFETY: the object is valid and `value` receives the result.
+        unsafe { method(self.0.as_raw(), &mut value) }.ok()?;
+        Ok(value)
+    }
+
+    fn put_property(&self, slot: usize, name: &str, value: bool) -> Result<()> {
+        type Method = unsafe extern "system" fn(*mut c_void, *const u16, *mut VARIANT) -> HRESULT;
+        // SAFETY: the slot holds the method with this signature, as the caller's slot constants state.
+        let method = unsafe { self.entry(slot).cast::<Method>().read() };
+        let name = BSTR::from(name);
+        let mut value = VARIANT::from(value);
+        // SAFETY: the object, the name and the variant are valid for the call.
+        unsafe { method(self.0.as_raw(), name.as_ptr(), &mut value) }.ok()
     }
 }
 

@@ -18,10 +18,15 @@ const DISPID_ON_CONNECTING: i32 = 1;
 const DISPID_ON_CONNECTED: i32 = 2;
 const DISPID_ON_LOGIN_COMPLETE: i32 = 3;
 const DISPID_ON_DISCONNECTED: i32 = 4;
+const DISPID_ON_REQUEST_GO_FULL_SCREEN: i32 = 8;
+const DISPID_ON_REQUEST_LEAVE_FULL_SCREEN: i32 = 9;
 const DISPID_ON_FATAL_ERROR: i32 = 10;
 const DISPID_ON_REMOTE_DESKTOP_SIZE_CHANGE: i32 = 12;
+const DISPID_ON_REQUEST_CONTAINER_MINIMIZE: i32 = 14;
 const DISPID_ON_AUTHENTICATION_WARNING_DISPLAYED: i32 = 18;
 const DISPID_ON_LOGON_ERROR: i32 = 0x16;
+const DISPID_ON_AUTO_RECONNECTED: i32 = 33;
+const DISPID_ON_AUTO_RECONNECTING2: i32 = 34;
 
 /// The event dispinterface of the `MSTSCLib` control.
 #[interface("336D5562-EFA8-482E-8CB3-C5C0FC7A7DB6")]
@@ -33,11 +38,29 @@ pub(crate) enum Event {
     Connecting,
     Connected,
     LoginComplete,
-    Disconnected { reason: i32 },
-    FatalError { code: i32 },
-    LogonError { code: i32 },
-    DesktopSizeChanged { width: i32, height: i32 },
+    Disconnected {
+        reason: i32,
+    },
+    FatalError {
+        code: i32,
+    },
+    LogonError {
+        code: i32,
+    },
+    DesktopSizeChanged {
+        width: i32,
+        height: i32,
+    },
     CertificateWarningShown,
+    /// The control asks its container to enter full screen, because the container owns that transition.
+    RequestGoFullScreen,
+    RequestLeaveFullScreen,
+    RequestMinimize,
+    Reconnecting {
+        attempt: i32,
+        maximum: i32,
+    },
+    Reconnected,
 }
 
 #[implement(IMsTscAxEvents)]
@@ -120,6 +143,15 @@ impl IDispatch_Impl for EventSink_Impl {
                 height: integer(1),
             },
             DISPID_ON_AUTHENTICATION_WARNING_DISPLAYED => Event::CertificateWarningShown,
+            DISPID_ON_REQUEST_GO_FULL_SCREEN => Event::RequestGoFullScreen,
+            DISPID_ON_REQUEST_LEAVE_FULL_SCREEN => Event::RequestLeaveFullScreen,
+            DISPID_ON_REQUEST_CONTAINER_MINIMIZE => Event::RequestMinimize,
+            // The arguments are the disconnect reason, network availability, the attempt and the attempt limit.
+            DISPID_ON_AUTO_RECONNECTING2 => Event::Reconnecting {
+                attempt: integer(2),
+                maximum: integer(3),
+            },
+            DISPID_ON_AUTO_RECONNECTED => Event::Reconnected,
             // Events the shell does not use are accepted and dropped.
             _ => return Ok(()),
         };

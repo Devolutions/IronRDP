@@ -1,0 +1,114 @@
+//! Opening and saving `.rdp` files from the dialog.
+
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use rustolonia::{FileTypeFilter, OpenFilePickerOptions, PickerOutcome, SaveFilePickerOptions};
+
+use crate::dialogs;
+use crate::store;
+use crate::ui::Shell;
+
+fn rdp_files() -> FileTypeFilter {
+    FileTypeFilter::new("RDP Files (*.rdp)").with_extension("rdp")
+}
+
+fn chosen(outcome: &PickerOutcome) -> Result<Option<PathBuf>, &'static str> {
+    let Some(item) = outcome.items().first() else {
+        return Ok(None);
+    };
+    item.local_path()
+        .map(|path| Some(path.to_path_buf()))
+        .ok_or("The selected file is not on a local drive.")
+}
+
+/// Writes the dialog's settings to the file they were last saved to, or asks for one.
+pub(crate) fn save(shell: &Rc<Shell>) {
+    let known = shell.profile_path.borrow().clone();
+    match known {
+        Some(path) => write(shell, &path),
+        None => save_as(shell),
+    }
+}
+
+pub(crate) fn save_as(shell: &Rc<Shell>) {
+    let Some(window) = shell.window.get() else {
+        return;
+    };
+    let options = SaveFilePickerOptions::new()
+        .title("Save As")
+        .suggested_file_name("Default.rdp")
+        .default_extension("rdp")
+        .file_type(rdp_files());
+    let task = Rc::clone(shell);
+    let started = shell.scope.spawn_local(async move {
+        let outcome = task.scope.save_file_on(&window, &options).await;
+        match outcome.as_ref().map(chosen) {
+            Ok(Ok(Some(path))) => write(&task, &path),
+            Ok(Ok(None)) => {}
+            Ok(Err(reason)) => dialogs::message(&task, reason),
+            Err(error) => dialogs::message(&task, &format!("The file window could not be shown: {error}")),
+        }
+    });
+    if let Err(error) = started {
+        dialogs::message(shell, &format!("The file window could not be shown: {error}"));
+    }
+}
+
+fn write(shell: &Rc<Shell>, path: &Path) {
+    let profile = shell.form.to_profile();
+    match store::write_rdp(path, &profile) {
+        Ok(()) => *shell.profile_path.borrow_mut() = Some(path.to_path_buf()),
+        Err(error) => dialogs::message(shell, &format!("{} could not be saved: {error}", path.display())),
+    }
+}
+
+pub(crate) fn open(shell: &Rc<Shell>) {
+    let Some(window) = shell.window.get() else {
+        return;
+    };
+    let options = OpenFilePickerOptions::new().title("Open").file_type(rdp_files());
+    let task = Rc::clone(shell);
+    let started = shell.scope.spawn_local(async move {
+        let outcome = task.scope.open_files_on(&window, &options).await;
+        match outcome.as_ref().map(chosen) {
+            Ok(Ok(Some(path))) => load(&task, &path),
+            Ok(Ok(None)) => {}
+            Ok(Err(reason)) => dialogs::message(&task, reason),
+            Err(error) => dialogs::message(&task, &format!("The file window could not be shown: {error}")),
+        }
+    });
+    if let Err(error) = started {
+        dialogs::message(shell, &format!("The file window could not be shown: {error}"));
+    }
+}
+
+fn load(shell: &Rc<Shell>, path: &Path) {
+    let loaded = match store::read_rdp(path) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            dialogs::message(shell, &format!("{} could not be opened: {error}", path.display()));
+            return;
+        }
+    };
+    let ignored = loaded.profile.unsupported_requests();
+    shell.form.load(&loaded.profile);
+    *shell.profile_path.borrow_mut() = Some(path.to_path_buf());
+
+    let mut notes = Vec::new();
+    if loaded.skipped_lines > 0 {
+        notes.push(format!(
+            "{} lines could not be understood and were skipped.",
+            loaded.skipped_lines
+        ));
+    }
+    if !ignored.is_empty() {
+        notes.push(format!(
+            "This client does not support these settings from the file: {}.",
+            ignored.join(", ")
+        ));
+    }
+    if !notes.is_empty() {
+        dialogs::message(shell, &notes.join("\n\n"));
+    }
+}

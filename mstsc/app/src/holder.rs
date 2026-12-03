@@ -3,8 +3,8 @@
 //! The Rustolonia window is composed without a redirection bitmap, so a GDI-painted child window parented to it directly is never shown.
 //! A layered child window has its own surface, which is how Avalonia hosts native controls.
 //!
-//! UNTESTED: the holder sits below the toolbar, whose physical height is derived from the window's DPI.
-//! A wrong value overlaps the toolbar or leaves a gap, and only a display with a scale other than 100% shows it.
+//! UNTESTED: the holder fills the window's client area, whose physical size comes from the window's DPI.
+//! A wrong value clips the desktop or leaves a gap, and only a display with a scale other than 100% shows it.
 //! When changing the placement code, check the session on a scaled monitor and while moving between monitors.
 
 use windows::Win32::Foundation::{COLORREF, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RECT, WPARAM};

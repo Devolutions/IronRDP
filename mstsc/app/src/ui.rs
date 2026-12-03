@@ -1,51 +1,91 @@
-//! The Rustolonia shell: a connection form, and a session view whose toolbar sits above the control's window.
+//! The Rustolonia shell: the connection dialog, the connecting panel, and the session window that hosts the control.
 
 use core::cell::{Cell, RefCell};
-use core::ffi::c_void;
+use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 
 use rustolonia::{
-    AppScope, Border, Button, CheckBox, Dock, DockPanel, HorizontalAlignment, NodeRef, Orientation, Signal, StackPanel,
-    TextBlock, TextBox, TextWrapping, UiSender, VerticalAlignment, Window, color, rsx,
+    AppScope, Border, ControlKeyDownEventArgs, El, Key, KeyModifiers, NodeRef, Show, Signal, Style, ThemeVariant,
+    UiSender, Window, WindowCloseReason, WindowClosingEventArgs, WindowState, color,
 };
-use windows::Win32::Foundation::{E_HANDLE, E_INVALIDARG, HWND, RECT};
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+use windows::Win32::Foundation::{E_HANDLE, HWND, RECT};
 
-use crate::activex::{Control, Settings};
+use crate::activex::Control;
+use crate::bar::{Bar, Step};
+use crate::credentials;
+use crate::dialog;
+use crate::dialogs;
 use crate::events::Event;
+use crate::form::Form;
+use crate::profile::Profile;
+use crate::session;
+use crate::store;
+use crate::win::{self, Command, MenuItem, Message};
 
-const TOOLBAR_HEIGHT_DIP: u32 = 52;
-const MIN_DESKTOP_SIZE: i32 = 200;
+pub(crate) const TITLE: &str = "Remote Desktop Connection";
+
+/// How often the connection bar checks the pointer, in milliseconds.
+const BAR_POLL_MS: u32 = 150;
+
+/// What the window shows: the connection dialog, a panel that waits for the server, or the remote desktop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Dialog,
+    Connecting,
+    Session,
+}
 
 struct Session {
     control: Control,
     generation: u64,
-    server: String,
+    address: String,
+    /// The desktop size requested from the server, in physical pixels.
+    desktop: (i32, i32),
+    /// Whether the dialog asked for the whole screen.
+    full_screen: bool,
+    /// Whether the dialog asked for the connection bar in full screen mode.
+    show_bar: bool,
+    /// Whether the remote desktop is scaled to the window.
+    smart_sizing: bool,
+    /// Settings the control refused, reported once the session is up.
+    notes: Vec<String>,
     /// Errors the control reported before the session ended, kept to qualify the final disconnect message.
     errors: Vec<String>,
 }
 
 /// What an event changes in the window, decided while the session is borrowed and applied after it is released.
-enum Update {
+enum Outcome {
+    Nothing,
     Status(String),
+    Entered,
+    FullScreen(bool),
+    Minimize,
     Ended(String, Session),
 }
 
-struct Shell {
-    scope: AppScope,
-    window: NodeRef<Window>,
-    server: Signal<String>,
-    user_name: Signal<String>,
-    domain: Signal<String>,
-    password: Signal<String>,
-    play_audio: Signal<bool>,
-    status: Signal<String>,
-    notice: Signal<String>,
-    in_session: Signal<bool>,
+pub(crate) struct Shell {
+    pub(crate) scope: AppScope,
+    pub(crate) window: NodeRef<Window>,
+    pub(crate) form: Form,
+    pub(crate) recent: Signal<Vec<String>>,
+    pub(crate) mode: Signal<Mode>,
+    pub(crate) status: Signal<String>,
+    pub(crate) connecting_to: Signal<String>,
+    pub(crate) profile_path: RefCell<Option<PathBuf>>,
     session: RefCell<Option<Session>>,
+    bar: RefCell<Option<Bar>>,
+    /// Whether the timer that polls the pointer for the connection bar is running.
+    bar_timer: Cell<bool>,
+    /// Whether the window is in full screen mode.
+    full_screen: Cell<bool>,
     generation: Cell<u64>,
     events: UiSender<(u64, Event)>,
+    /// Control events waiting for their turn, so a dialog that pumps messages cannot run one inside another.
+    pending: RefCell<VecDeque<(u64, Event)>>,
+    draining: Cell<bool>,
+    /// Whether the user already heard that the control could not take the keyboard focus.
+    focus_error_shown: Cell<bool>,
 }
 
 thread_local! {
@@ -54,110 +94,70 @@ thread_local! {
 }
 
 pub(crate) fn run() -> rustolonia::Result<()> {
-    let result = rustolonia::App::load_from_env()?.run(|scope| {
+    let result = rustolonia::App::load_from_env()?.run_with_styles(styles(), |scope| {
+        // The dialog is drawn in a fixed light palette, whatever the system theme is.
+        scope.set_requested_theme_variant(ThemeVariant::Light)?;
+        let (profile, profile_error) = match store::load_default() {
+            Ok(loaded) => (loaded.profile, None),
+            Err(error) => (
+                Profile::default(),
+                Some(format!("The saved connection settings could not be read: {error}")),
+            ),
+        };
+        let (recent, recent_error) = match store::load_recent() {
+            Ok(recent) => (recent, None),
+            Err(error) => (
+                Vec::new(),
+                Some(format!("The list of recent computers could not be read: {error}")),
+            ),
+        };
         let shell = Rc::new_cyclic(|weak: &Weak<Shell>| {
             let weak = Weak::clone(weak);
             Shell {
                 scope: scope.clone(),
                 window: scope.node_ref::<Window>(),
-                server: scope.signal(String::new()),
-                user_name: scope.signal(String::new()),
-                domain: scope.signal(String::new()),
-                password: scope.signal(String::new()),
-                play_audio: scope.signal(true),
+                form: Form::new(&profile, win::primary_screen()),
+                recent: scope.signal(recent),
+                mode: scope.signal(Mode::Dialog),
                 status: scope.signal(String::new()),
-                notice: scope.signal(String::new()),
-                in_session: scope.signal(false),
+                connecting_to: scope.signal(String::new()),
+                profile_path: RefCell::new(None),
                 session: RefCell::new(None),
+                bar: RefCell::new(None),
+                bar_timer: Cell::new(false),
+                full_screen: Cell::new(false),
                 generation: Cell::new(0),
-                events: scope.channel(move |(generation, event): (u64, Event)| {
-                    if let Some(shell) = weak.upgrade() {
-                        shell.on_event(generation, event);
-                    }
+                events: scope.channel(move |(generation, event): (u64, Event)| match weak.upgrade() {
+                    Some(shell) => shell.queue_event(generation, event),
+                    None => Ok(()),
                 }),
+                pending: RefCell::new(VecDeque::new()),
+                draining: Cell::new(false),
+                focus_error_shown: Cell::new(false),
             }
         });
-        let has_notice = {
-            let notice = shell.notice;
-            scope.memo(move || !notice.get().is_empty())
-        };
 
-        let connect = Rc::clone(&shell);
-        let disconnect = Rc::clone(&shell);
-        let resize = Rc::clone(&shell);
         let closing = Rc::clone(&shell);
-        let (server, user_name, domain, password) = (shell.server, shell.user_name, shell.domain, shell.password);
-        let play_audio = shell.play_audio;
-        let (status, notice, in_session) = (shell.status, shell.notice, shell.in_session);
-
-        let window = rsx! {
-            Window {
-                ref: shell.window,
-                title: "IronRDP Remote Desktop Connection",
-                width: 1024.0,
-                height: 768.0,
-                min_width: 640.0,
-                min_height: 480.0,
-                on_size_changed: move |_| resize.on_resized(),
-                on_closing: move |_| closing.teardown(),
-                show in_session {
-                    DockPanel {
-                        Border {
-                            dock_panel_dock: Dock::Top,
-                            height: f64::from(TOOLBAR_HEIGHT_DIP),
-                            padding: 8.0,
-                            StackPanel {
-                                orientation: Orientation::Horizontal,
-                                spacing: 12.0,
-                                Button {
-                                    on_click: { let shell = Rc::clone(&disconnect); move |_| shell.user_disconnect() },
-                                    "Disconnect"
-                                }
-                                TextBlock {
-                                    vertical_alignment: VerticalAlignment::Center,
-                                    text: status,
-                                }
-                            }
-                        }
-                        Border { background: color!("#000000") }
-                    }
-                } else {
-                    StackPanel {
-                        orientation: Orientation::Vertical,
-                        horizontal_alignment: HorizontalAlignment::Center,
-                        vertical_alignment: VerticalAlignment::Center,
-                        width: 420.0,
-                        spacing: 8.0,
-                        margin: 24.0,
-                        TextBlock { font_size: 22.0, "Remote Desktop Connection" }
-                        TextBlock { "Computer" }
-                        TextBox { placeholder_text: "host or host:port", text: server.two_way() }
-                        TextBlock { "User name" }
-                        TextBox { text: user_name.two_way() }
-                        TextBlock { "Domain (optional)" }
-                        TextBox { text: domain.two_way() }
-                        TextBlock { "Password" }
-                        TextBox { password_char: u16::from(b'*'), text: password.two_way() }
-                        CheckBox { content: "Play remote audio on this computer", checked: play_audio.two_way() }
-                        Button {
-                            on_click: { let shell = Rc::clone(&connect); move |_| shell.connect() },
-                            "Connect"
-                        }
-                        show has_notice {
-                            TextBlock {
-                                text_wrapping: TextWrapping::Wrap,
-                                foreground: color!("#b42318"),
-                                text: notice,
-                            }
-                        } else {
-                            TextBlock { "" }
-                        }
-                    }
-                }
-            }
-        };
+        let resized = Rc::clone(&shell);
+        let keys = Rc::clone(&shell);
+        let window = Window::el()
+            .node_ref(shell.window)
+            .title(TITLE)
+            .background(color!("#F0F0F0"))
+            .width(dialog::WIDTH)
+            .height(dialog::COLLAPSED_HEIGHT)
+            .can_resize(false)
+            .can_maximize(false)
+            .on_size_changed(move |_| resized.on_resized())
+            .on_closing(move |args: &mut WindowClosingEventArgs| closing.on_closing(args))
+            .on_key_down(move |args: &mut ControlKeyDownEventArgs| keys.on_key(args))
+            .rsx_child(content(&shell));
         scope.mount_view(window)?;
-        SHELL.with_borrow_mut(|slot| *slot = Some(shell));
+        SHELL.with_borrow_mut(|slot| *slot = Some(Rc::clone(&shell)));
+        shell.install_native();
+        for text in profile_error.into_iter().chain(recent_error) {
+            dialogs::message(&shell, &text);
+        }
         Ok(())
     });
     // The control must be released before the caller uninitialises COM.
@@ -167,177 +167,710 @@ pub(crate) fn run() -> rustolonia::Result<()> {
     result
 }
 
+/// The window's content for the current mode.
+fn content(shell: &Rc<Shell>) -> El<Border> {
+    let mode = shell.mode;
+    let in_dialog = shell.scope.memo(move || mode.get() == Mode::Dialog);
+    let connecting = shell.scope.memo(move || mode.get() == Mode::Connecting);
+    let dialog_shell = Rc::clone(shell);
+    let panel_shell = Rc::clone(shell);
+    Show::when_else(
+        in_dialog,
+        move || dialog::view(&dialog_shell),
+        move || {
+            let panel_shell = Rc::clone(&panel_shell);
+            Show::when_else(
+                connecting,
+                move || session::connecting_view(&panel_shell),
+                || Border::el().background(color!("#000000")),
+            )
+        },
+    )
+}
+
+/// The look of the dialog's controls, which follow the size and spacing of a classic Windows dialog.
+fn styles() -> Vec<Style> {
+    let text = |name: &str| Style::select(name).font_size(12.0);
+    vec![
+        text("TextBlock"),
+        text("CheckBox"),
+        text("RadioButton"),
+        text("ComboBox"),
+        text("ComboBoxItem"),
+        text("TextBox"),
+        text("Button")
+            .min_height(21.0)
+            .padding((8.0, 0.0, 8.0, 0.0))
+            .background(color!("#FDFDFD"))
+            .foreground(color!("#000000"))
+            .border_brush(color!("#ADADAD"))
+            .border_thickness(1.0)
+            .corner_radius(4.0),
+        Style::select("Button:pointerover").background(color!("#F3F3F3")),
+        Style::select("Button:pressed").background(color!("#E6E6E6")),
+    ]
+}
+
 impl Shell {
-    fn window_handle(&self) -> Option<HWND> {
+    pub(crate) fn window_handle(&self) -> Option<HWND> {
         let window = self.window.get()?;
         let handle = self.scope.platform_handle(&window).ok()?;
-        (handle != 0).then_some(HWND(core::ptr::with_exposed_provenance_mut::<c_void>(
-            handle.cast_unsigned(),
-        )))
+        win::hwnd_from(handle)
     }
 
-    fn connect(&self) {
-        self.notice.set(String::new());
-        let server = self.server.get_untracked().trim().to_owned();
-        if server.is_empty() {
-            self.notice
-                .set("Enter the name or address of the computer to connect to.".to_owned());
+    /// Reports the error of a window change, which has no other place to go.
+    fn check(self: &Rc<Self>, what: &str, result: rustolonia::Result<()>) {
+        if let Err(error) = result {
+            dialogs::message(self, &format!("{what}: {error}"));
+        }
+    }
+
+    pub(crate) fn toggle_options(self: &Rc<Self>) {
+        let expanded = !self.form.expanded.get_untracked();
+        self.form.expanded.set(expanded);
+        self.size_dialog_window();
+    }
+
+    fn dialog_height(&self) -> f64 {
+        if self.form.expanded.get_untracked() {
+            dialog::EXPANDED_HEIGHT
+        } else {
+            dialog::COLLAPSED_HEIGHT
+        }
+    }
+
+    fn size_dialog_window(self: &Rc<Self>) {
+        let Some(window) = self.window.get() else {
+            return;
+        };
+        self.check(
+            "The dialog could not change its size",
+            window.set_height(self.dialog_height()),
+        );
+    }
+
+    pub(crate) fn connect(self: &Rc<Self>) {
+        if self.mode.get_untracked() != Mode::Dialog {
             return;
         }
-        let password = self.password.get_untracked();
-        // Without a password the control neither connects nor reports anything, and this shell has no credential prompt.
-        if password.is_empty() {
-            self.notice
-                .set("Enter the password; this client cannot prompt for credentials.".to_owned());
+        let profile = self.form.to_profile();
+        if profile.address.is_empty() {
+            dialogs::message(
+                self,
+                "Type the name or the address of the computer you want to connect to.",
+            );
             return;
         }
         let Some(parent) = self.window_handle() else {
-            self.notice.set("The application window is not ready yet.".to_owned());
+            dialogs::message(self, "The application window is not ready yet.");
             return;
         };
-
-        let rect = match session_rect(parent) {
-            Ok(rect) => rect,
+        let credentials = match credentials::prompt(parent, &profile.address, &profile.user_name) {
+            Ok(Some(credentials)) => credentials,
+            Ok(None) => return,
             Err(error) => {
-                self.notice
-                    .set(format!("Could not measure the window: {}", error.message()));
+                dialogs::message(
+                    self,
+                    &format!("The sign-in window could not be shown: {}", error.message()),
+                );
                 return;
             }
         };
-        let settings = Settings {
-            server: server.clone(),
-            user_name: self.user_name.get_untracked(),
-            domain: self.domain.get_untracked(),
-            password,
-            desktop_width: (rect.right - rect.left).max(MIN_DESKTOP_SIZE) & !3,
-            desktop_height: (rect.bottom - rect.top).max(MIN_DESKTOP_SIZE) & !1,
-            play_audio: self.play_audio.get_untracked(),
-        };
+        match store::remember(&profile.address) {
+            Ok(recent) => self.recent.set(recent),
+            Err(error) => dialogs::message(
+                self,
+                &format!("The list of recent computers could not be saved: {error}"),
+            ),
+        }
 
+        let wanted = if profile.full_screen {
+            win::primary_screen()
+        } else {
+            (profile.desktop_width, profile.desktop_height)
+        };
+        let desktop = Profile::desktop_size_for(wanted.0, wanted.1);
         let generation = self.generation.get() + 1;
         self.generation.set(generation);
         let sender = self.events.clone();
-        let started = Control::new(parent, rect, move |event| {
+        // The control stays out of sight until the server has accepted the sign-in.
+        let started = Control::new(parent, RECT::default(), move |event| {
             // The control calls this from inside its own methods, where an error cannot be reported or acted on.
             // A closed channel means the window is already shutting down.
             let _ = sender.send((generation, event));
         })
         .and_then(|control| {
-            control.configure(&settings)?;
+            let notes = control.configure(&profile, &credentials, desktop, true)?;
             control.activate()?;
             control.connect()?;
-            Ok(control)
+            Ok((control, notes))
         });
 
         match started {
-            Ok(control) => {
-                self.password.set(String::new());
-                self.status.set(format!("Connecting to {server}"));
-                self.in_session.set(true);
+            Ok((control, notes)) => {
+                self.connecting_to.set(profile.address.clone());
+                self.status.set("Connecting".to_owned());
                 *self.session.borrow_mut() = Some(Session {
                     control,
                     generation,
-                    server,
+                    address: profile.address,
+                    desktop,
+                    full_screen: profile.full_screen,
+                    show_bar: profile.show_connection_bar,
+                    smart_sizing: true,
+                    notes,
                     errors: Vec::new(),
                 });
+                self.mode.set(Mode::Connecting);
             }
-            Err(error) => self
-                .notice
-                .set(format!("Could not start the connection: {}", error.message())),
+            Err(error) => dialogs::message(
+                self,
+                &format!("The connection could not be started: {}", error.message()),
+            ),
         }
     }
 
-    fn user_disconnect(&self) {
+    /// Stops a connection that has not completed, or ends the session.
+    pub(crate) fn disconnect(self: &Rc<Self>) {
         let session = self.session.borrow_mut().take();
         let failure = session.and_then(|session| session.control.disconnect().err());
-        self.in_session.set(false);
-        self.status.set(String::new());
+        self.show_dialog_mode();
         if let Some(error) = failure {
-            self.notice.set(format!(
-                "The control reported an error while disconnecting: {}",
-                error.message()
-            ));
+            dialogs::message(
+                self,
+                &format!("The remote session reported an error while ending: {}", error.message()),
+            );
         }
     }
 
-    fn teardown(&self) {
+    /// Asks before ending the session from the connection bar, then leaves the application as the window's close button does.
+    pub(crate) fn confirm_disconnect(self: &Rc<Self>) {
+        let address = match self.session.borrow().as_ref() {
+            Some(session) => session.address.clone(),
+            None => return,
+        };
+        if !dialogs::confirm(self, &format!("End the session with {address}?")) {
+            return;
+        }
+        let closed = match self.window.get() {
+            Some(window) => window.close().map_err(|error| error.to_string()),
+            None => Err(String::from("the window is not ready")),
+        };
+        if let Err(error) = closed {
+            self.disconnect();
+            dialogs::message(self, &format!("The window could not be closed: {error}"));
+        }
+    }
+
+    /// Drops the control, if there is one, outside of any borrow of the session slot.
+    pub(crate) fn teardown(&self) {
         let session = self.session.borrow_mut().take();
         drop(session);
     }
 
-    fn on_resized(&self) {
-        let session = self.session.borrow();
-        let Some(session) = session.as_ref() else {
+    fn on_closing(self: &Rc<Self>, args: &mut WindowClosingEventArgs) {
+        let by_user = !args.is_programmatic && matches!(args.close_reason, WindowCloseReason::WindowClosing);
+        if by_user && self.mode.get_untracked() == Mode::Session && !dialogs::confirm(self, "End the remote session?") {
+            args.cancel = true;
+            return;
+        }
+        self.close_bar();
+        self.teardown();
+    }
+
+    fn show_dialog_mode(self: &Rc<Self>) {
+        self.close_bar();
+        self.full_screen.set(false);
+        self.mode.set(Mode::Dialog);
+        self.refresh_menu();
+        let Some(window) = self.window.get() else {
             return;
         };
-        let resized = self
-            .window_handle()
-            .ok_or_else(|| windows_core::Error::from(E_HANDLE))
-            .and_then(session_rect)
-            .and_then(|rect| session.control.resize(rect));
-        if let Err(error) = resized {
-            self.status
-                .set(format!("Could not resize the remote desktop view: {}", error.message()));
+        let height = self.dialog_height();
+        let restore = || -> rustolonia::Result<()> {
+            window.set_window_state(WindowState::Normal)?;
+            window.set_can_resize(false)?;
+            window.set_can_maximize(false)?;
+            window.set_title(TITLE)?;
+            window.set_width(dialog::WIDTH)?;
+            window.set_height(height)
+        };
+        self.check("The dialog could not be restored", restore());
+    }
+
+    fn on_resized(self: &Rc<Self>) {
+        if self.mode.get_untracked() == Mode::Session {
+            self.place_control();
         }
     }
 
-    fn on_event(&self, generation: u64, event: Event) {
+    /// Fits the control to the window's client area.
+    fn place_control(self: &Rc<Self>) {
+        let placed = {
+            let session = self.session.borrow();
+            let Some(session) = session.as_ref() else {
+                return;
+            };
+            self.window_handle()
+                .ok_or_else(|| windows_core::Error::from(E_HANDLE))
+                .and_then(win::client_rect)
+                .and_then(|rect| session.control.resize(rect))
+        };
+        if let Err(error) = placed {
+            dialogs::message(
+                self,
+                &format!("The remote desktop could not be resized: {}", error.message()),
+            );
+        }
+    }
+
+    /// Hands an event to a task of its own.
+    /// The channel handler stays short because a message box shown from it would run the next event inside the channel's own callback.
+    fn queue_event(self: &Rc<Self>, generation: u64, event: Event) -> rustolonia::Result<()> {
+        self.pending.borrow_mut().push_back((generation, event));
+        let shell = Rc::clone(self);
+        self.scope.spawn_local(async move { shell.drain_events() })
+    }
+
+    fn drain_events(self: &Rc<Self>) {
+        // A dialog shown while handling an event pumps messages, which start another drain; the first one picks up what it queued.
+        if self.draining.replace(true) {
+            return;
+        }
+        loop {
+            let next = self.pending.borrow_mut().pop_front();
+            let Some((generation, event)) = next else {
+                break;
+            };
+            self.on_event(generation, event);
+        }
+        self.draining.set(false);
+    }
+
+    fn on_event(self: &Rc<Self>, generation: u64, event: Event) {
         match self.apply_event(generation, event) {
-            Some(Update::Status(text)) => self.status.set(text),
-            Some(Update::Ended(notice, session)) => {
+            Outcome::Nothing => {}
+            Outcome::Status(text) => self.status.set(text),
+            Outcome::Entered => self.enter_session(),
+            Outcome::FullScreen(on) => self.set_full_screen(on),
+            Outcome::Minimize => self.minimize(),
+            Outcome::Ended(notice, session) => {
                 // Closing the control runs outside the session borrow, because its window teardown can re-enter the shell.
                 drop(session);
-                self.in_session.set(false);
-                self.status.set(String::new());
-                self.notice.set(notice);
+                self.show_dialog_mode();
+                dialogs::message(self, &notice);
             }
-            None => {}
         }
     }
 
-    fn apply_event(&self, generation: u64, event: Event) -> Option<Update> {
+    fn apply_event(&self, generation: u64, event: Event) -> Outcome {
         let mut slot = self.session.borrow_mut();
-        let session = slot.as_mut().filter(|session| session.generation == generation)?;
-        Some(match event {
-            Event::Connecting => Update::Status(format!("Connecting to {}", session.server)),
-            Event::Connected | Event::LoginComplete => Update::Status(format!("Connected to {}", session.server)),
-            Event::CertificateWarningShown => Update::Status("Waiting for a certificate decision".to_owned()),
+        let Some(session) = slot.as_mut().filter(|session| session.generation == generation) else {
+            return Outcome::Nothing;
+        };
+        match event {
+            Event::Connecting => Outcome::Status("Connecting".to_owned()),
+            Event::Connected => Outcome::Status("Logging on".to_owned()),
+            Event::LoginComplete => {
+                if self.mode.get_untracked() == Mode::Connecting {
+                    Outcome::Entered
+                } else {
+                    Outcome::Nothing
+                }
+            }
+            Event::CertificateWarningShown => {
+                Outcome::Status("Waiting for a decision about the certificate".to_owned())
+            }
             Event::FatalError { code } => {
                 session.errors.push(format!("fatal error {code}"));
-                Update::Status(format!("Connection error (code {code})"))
+                Outcome::Nothing
             }
             Event::LogonError { code } => {
                 session.errors.push(format!("logon error {code}"));
-                Update::Status(format!("Logon error (code {code})"))
+                Outcome::Nothing
             }
-            Event::DesktopSizeChanged { .. } => return None,
             Event::Disconnected { reason } => {
                 let mut notice = session.control.describe_disconnect(reason);
                 if !session.errors.is_empty() {
                     notice = format!("{notice} The control also reported: {}.", session.errors.join(", "));
                 }
-                let ended = slot.take()?;
-                Update::Ended(notice, ended)
+                match slot.take() {
+                    Some(ended) => Outcome::Ended(notice, ended),
+                    None => Outcome::Nothing,
+                }
             }
-        })
+            Event::RequestGoFullScreen => Outcome::FullScreen(true),
+            Event::RequestLeaveFullScreen => Outcome::FullScreen(false),
+            Event::RequestMinimize => Outcome::Minimize,
+            Event::Reconnecting { attempt, maximum } => {
+                Outcome::Status(format!("Reconnecting, attempt {attempt} of {maximum}"))
+            }
+            Event::Reconnected | Event::DesktopSizeChanged { .. } => Outcome::Nothing,
+        }
+    }
+
+    /// Sizes the window around a desktop of `desktop` pixels and centres it, for when it is not full screen.
+    fn place_session_window(&self, window: &Window, desktop: (i32, i32)) -> rustolonia::Result<()> {
+        let scale = self
+            .window_handle()
+            .map(win::scale_of)
+            .and_then(Result::ok)
+            .unwrap_or(1.0);
+        let screen = win::primary_screen();
+        // The window chrome and the taskbar take part of the screen, so the client area stays well inside it.
+        let client = (desktop.0.min(screen.0 / 10 * 8), desktop.1.min(screen.1 / 10 * 8));
+        window.set_width(f64::from(client.0) / scale)?;
+        window.set_height(f64::from(client.1) / scale)?;
+        window.set_position(((screen.0 - client.0) / 2, (screen.1 - client.1) / 2))
+    }
+
+    fn set_full_screen(self: &Rc<Self>, on: bool) {
+        let Some(window) = self.window.get() else {
+            return;
+        };
+        self.full_screen.set(on);
+        let state = if on {
+            WindowState::FullScreen
+        } else {
+            WindowState::Normal
+        };
+        self.check("The window could not change its state", window.set_window_state(state));
+        let desktop = self.session.borrow().as_ref().map(|session| session.desktop);
+        if let (false, Some(desktop)) = (on, desktop) {
+            // The size set before entering full screen is not kept as the size to return to.
+            self.check(
+                "The window could not be resized",
+                self.place_session_window(&window, desktop),
+            );
+        }
+        let applied = self
+            .session
+            .borrow()
+            .as_ref()
+            .map_or(Ok(()), |session| session.control.set_full_screen(on));
+        if let Err(error) = applied {
+            dialogs::message(
+                self,
+                &format!("The session could not switch full screen mode: {}", error.message()),
+            );
+        }
+        if on {
+            self.open_bar();
+        } else {
+            self.close_bar();
+        }
+        self.refresh_menu();
+        self.focus_control();
+    }
+
+    pub(crate) fn leave_full_screen(self: &Rc<Self>) {
+        self.set_full_screen(false);
+    }
+
+    pub(crate) fn minimize(self: &Rc<Self>) {
+        // The toolkit's own minimize leaves full screen, whereas the system minimize keeps the window state for the restore.
+        match self.window_handle() {
+            Some(handle) => win::minimize(handle),
+            None => dialogs::message(self, "The window could not be minimized because it is not ready."),
+        }
+    }
+
+    /// Returns the keyboard focus to the session after the connection bar took it.
+    pub(crate) fn focus_session(self: &Rc<Self>) {
+        if let Some(window) = self.window.get() {
+            self.check("The window could not be activated", self.scope.activate_window(&window));
+        }
+        self.focus_control();
+    }
+
+    /// Hands the keyboard focus to the control whenever the window is active, as a container does for its in-place object.
+    fn focus_control(self: &Rc<Self>) {
+        // The activation can arrive while a control call holds the session, in which case the call itself leaves the focus alone.
+        let Ok(slot) = self.session.try_borrow() else {
+            return;
+        };
+        let Some(session) = slot.as_ref() else {
+            return;
+        };
+        let focused = session.control.focus();
+        drop(slot);
+        // A message box would reactivate the window and fail again, so the failure is reported once per session.
+        if let Err(error) = focused
+            && !self.focus_error_shown.replace(true)
+        {
+            dialogs::message(
+                self,
+                &format!("The session could not take the keyboard focus: {}", error.message()),
+            );
+        }
+    }
+
+    pub(crate) fn show_connection_info(self: &Rc<Self>) {
+        let text = match self.session.borrow().as_ref() {
+            Some(session) => format!(
+                "Connected to {}.\nRequested desktop size: {} by {} pixels.\nSmart sizing: {}.",
+                session.address,
+                session.desktop.0,
+                session.desktop.1,
+                if session.smart_sizing { "on" } else { "off" },
+            ),
+            None => return,
+        };
+        dialogs::inform(self, &text);
+    }
+
+    /// Hooks the window's system menu and timer up to the shell and gives the window its icon.
+    fn install_native(self: &Rc<Self>) {
+        let Some(handle) = self.window_handle() else {
+            dialogs::message(
+                self,
+                "The system menu could not be set up because the window is not ready.",
+            );
+            return;
+        };
+        if let Err(error) = win::install(handle, native).and_then(|()| win::set_icons(handle)) {
+            dialogs::message(
+                self,
+                &format!(
+                    "The window's system menu and icon could not be set up: {}",
+                    error.message()
+                ),
+            );
+        }
+        self.refresh_menu();
+    }
+
+    /// Rebuilds the system menu for the current mode.
+    fn refresh_menu(self: &Rc<Self>) {
+        let Some(handle) = self.window_handle() else {
+            return;
+        };
+        let smart_sizing = self
+            .session
+            .borrow()
+            .as_ref()
+            .is_some_and(|session| session.smart_sizing);
+        let mut items = Vec::new();
+        if self.mode.get_untracked() == Mode::Session {
+            items.push(MenuItem {
+                command: Command::SmartSizing,
+                label: "Smart si&zing",
+                checked: smart_sizing,
+            });
+            items.push(MenuItem {
+                command: Command::FullScreen,
+                label: "&Full screen",
+                checked: self.full_screen.get(),
+            });
+        }
+        items.push(MenuItem {
+            command: Command::About,
+            label: "&About",
+            checked: false,
+        });
+        items.push(MenuItem {
+            command: Command::Help,
+            label: "&Help",
+            checked: false,
+        });
+        if let Err(error) = win::set_system_menu(handle, &items) {
+            dialogs::message(
+                self,
+                &format!("The system menu could not be updated: {}", error.message()),
+            );
+        }
+    }
+
+    fn on_native(self: &Rc<Self>, message: Message) {
+        match message {
+            Message::Command(Command::SmartSizing) => self.toggle_smart_sizing(),
+            Message::Command(Command::FullScreen) => {
+                let on = !self.full_screen.get();
+                self.set_full_screen(on);
+            }
+            Message::Command(Command::About) => dialogs::about(self),
+            Message::Command(Command::Help) => dialogs::help(self),
+            Message::Tick => self.bar_tick(),
+            Message::Activated => self.focus_control(),
+        }
+    }
+
+    fn toggle_smart_sizing(self: &Rc<Self>) {
+        let applied = {
+            let mut slot = self.session.borrow_mut();
+            let Some(session) = slot.as_mut() else {
+                return;
+            };
+            let enabled = !session.smart_sizing;
+            session
+                .control
+                .set_smart_sizing(enabled)
+                .map(|()| session.smart_sizing = enabled)
+        };
+        match applied {
+            Ok(()) => {
+                self.place_control();
+                self.refresh_menu();
+            }
+            Err(error) => dialogs::message(self, &format!("Smart sizing could not be changed: {}", error.message())),
+        }
+    }
+
+    /// Handles the shortcuts of the connection dialog.
+    fn on_key(self: &Rc<Self>, args: &mut ControlKeyDownEventArgs) {
+        if self.mode.get_untracked() != Mode::Dialog {
+            return;
+        }
+        let control = args.key_modifiers.contains(KeyModifiers::CONTROL);
+        let shift = args.key_modifiers.contains(KeyModifiers::SHIFT);
+        let step = match args.key {
+            Key::F1 => {
+                args.handled = true;
+                dialogs::help(self);
+                return;
+            }
+            Key::Tab if control && shift => -1,
+            Key::Tab | Key::PageDown if control => 1,
+            Key::PageUp if control => -1,
+            _ => return,
+        };
+        args.handled = true;
+        if !self.form.expanded.get_untracked() {
+            return;
+        }
+        let count = i32::try_from(dialog::TABS.len()).unwrap_or(1);
+        self.form
+            .tab
+            .set((self.form.tab.get_untracked() + step).rem_euclid(count));
+    }
+
+    fn open_bar(self: &Rc<Self>) {
+        if self.bar.borrow().is_some() {
+            return;
+        }
+        let address = match self.session.borrow().as_ref() {
+            Some(session) if session.show_bar => session.address.clone(),
+            _ => return,
+        };
+        if let Err(reason) = self.start_bar(&address) {
+            self.close_bar();
+            dialogs::message(self, &format!("The connection bar could not be shown: {reason}"));
+        }
+    }
+
+    fn start_bar(self: &Rc<Self>, address: &str) -> Result<(), String> {
+        let handle = self.window_handle().ok_or("the window is not ready")?;
+        let scale = win::scale_of(handle).map_err(|error| error.message())?;
+        let bar = Bar::create(self, address, scale, win::primary_screen().0).map_err(|error| error.to_string())?;
+        let revealed = bar.reveal(&self.scope);
+        *self.bar.borrow_mut() = Some(bar);
+        revealed.map_err(|error| error.to_string())?;
+        win::start_timer(handle, BAR_POLL_MS).map_err(|error| error.message())?;
+        self.bar_timer.set(true);
+        Ok(())
+    }
+
+    /// Removes the connection bar and its timer, reporting what could not be undone.
+    fn close_bar(&self) {
+        let mut problems = Vec::new();
+        if self.bar_timer.replace(false) {
+            let stopped = self
+                .window_handle()
+                .ok_or_else(|| windows_core::Error::from(E_HANDLE))
+                .and_then(win::stop_timer);
+            if let Err(error) = stopped {
+                problems.push(error.message());
+            }
+        }
+        let bar = self.bar.borrow_mut().take();
+        if let Some(Err(error)) = bar.map(Bar::close) {
+            problems.push(error.to_string());
+        }
+        if !problems.is_empty() {
+            dialogs::message(
+                self,
+                &format!("The connection bar could not be removed: {}", problems.join("; ")),
+            );
+        }
+    }
+
+    fn bar_tick(self: &Rc<Self>) {
+        if let Err(reason) = self.poll_bar() {
+            // Removing the bar first stops the timer, so the failure is reported once.
+            self.close_bar();
+            dialogs::message(self, &format!("The connection bar stopped working: {reason}"));
+        }
+    }
+
+    fn poll_bar(&self) -> Result<(), String> {
+        let bar = self.bar.borrow();
+        let Some(bar) = bar.as_ref() else {
+            return Ok(());
+        };
+        let handle = self.window_handle().ok_or("the window is not ready")?;
+        let pointer = win::cursor().map_err(|error| error.message())?;
+        match bar.step(pointer, win::is_foreground_process(handle)) {
+            Step::Reveal => bar.reveal(&self.scope),
+            Step::Conceal => bar.conceal(),
+            Step::Stay => Ok(()),
+        }
+        .map_err(|error| error.to_string())
+    }
+
+    /// Switches from the connecting panel to the remote desktop.
+    fn enter_session(self: &Rc<Self>) {
+        self.focus_error_shown.set(false);
+        let Some(window) = self.window.get() else {
+            return;
+        };
+        let (address, desktop, full_screen, notes) = {
+            let mut slot = self.session.borrow_mut();
+            let Some(session) = slot.as_mut() else {
+                return;
+            };
+            (
+                session.address.clone(),
+                session.desktop,
+                session.full_screen,
+                core::mem::take(&mut session.notes),
+            )
+        };
+        let screen = win::primary_screen();
+        let fits = desktop.0 <= screen.0 && desktop.1 <= screen.1;
+        let enter = || -> rustolonia::Result<()> {
+            window.set_title(format!("{address} - {TITLE}"))?;
+            window.set_can_resize(true)?;
+            window.set_can_maximize(true)?;
+            self.place_session_window(&window, desktop)?;
+            if !full_screen && !fits {
+                window.set_window_state(WindowState::Maximized)?;
+            }
+            Ok(())
+        };
+        self.check("The session window could not be shown", enter());
+        self.mode.set(Mode::Session);
+        if full_screen {
+            self.set_full_screen(true);
+        } else {
+            self.refresh_menu();
+        }
+        self.place_control();
+        if !notes.is_empty() {
+            dialogs::message(
+                self,
+                &format!(
+                    "The remote desktop control did not accept some settings: {}.",
+                    notes.join("; ")
+                ),
+            );
+        }
+        self.focus_session();
     }
 }
 
-/// The part of the window below the toolbar, in physical pixels.
-fn session_rect(window: HWND) -> windows_core::Result<RECT> {
-    let mut client = RECT::default();
-    // SAFETY: `window` is the live top-level window and `client` is valid for writes.
-    unsafe { GetClientRect(window, &mut client)? };
-    // SAFETY: querying the DPI of a live window has no preconditions.
-    let dpi = unsafe { GetDpiForWindow(window) };
-    if dpi == 0 {
-        return Err(E_INVALIDARG.into());
+/// Receives the system menu commands and timer ticks of the application window.
+fn native(message: Message) {
+    if let Some(shell) = SHELL.with_borrow(Clone::clone) {
+        shell.on_native(message);
     }
-    let toolbar = i32::try_from(TOOLBAR_HEIGHT_DIP * dpi / 96).unwrap_or(i32::MAX);
-    Ok(RECT {
-        left: client.left,
-        top: client.top.saturating_add(toolbar).min(client.bottom),
-        right: client.right,
-        bottom: client.bottom,
-    })
 }

@@ -1842,6 +1842,8 @@ name = "ironrdp-mstsc"
 version = "0.1.0"
 dependencies = [
  "ironrdp-activex",
+ "ironrdp-propertyset",
+ "ironrdp-rdpfile",
  "rustolonia",
  "windows",
  "windows-core",

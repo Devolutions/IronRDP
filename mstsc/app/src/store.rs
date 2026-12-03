@@ -1,0 +1,174 @@
+//! Reading and writing `.rdp` files, the default profile, and the list of recently used computers.
+
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+
+use ironrdp_propertyset::PropertySet;
+
+use crate::profile::Profile;
+
+const RECENT_LIMIT: usize = 10;
+const UTF16_LE_BOM: [u8; 2] = [0xFF, 0xFE];
+const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+
+/// A profile read from a file, with how many of its lines could not be understood.
+pub(crate) struct Loaded {
+    pub(crate) profile: Profile,
+    pub(crate) skipped_lines: usize,
+}
+
+pub(crate) fn read_rdp(path: &Path) -> io::Result<Loaded> {
+    let bytes = std::fs::read(path)?;
+    let text = decode(&bytes)?;
+    // Blank lines are legal in a file but are not properties, so they must not count as damage.
+    let body = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let parsed = ironrdp_rdpfile::parse(&body);
+    Ok(Loaded {
+        profile: Profile::from_properties(&parsed.properties),
+        skipped_lines: parsed.errors.len(),
+    })
+}
+
+/// Writes UTF-16 with a byte order mark and CRLF line ends, which is the encoding `mstsc` writes.
+pub(crate) fn write_rdp(path: &Path, profile: &Profile) -> io::Result<()> {
+    write_properties(path, &profile.to_properties())
+}
+
+fn write_properties(path: &Path, properties: &PropertySet) -> io::Result<()> {
+    let text = ironrdp_rdpfile::write(properties).replace('\n', "\r\n");
+    let mut bytes = UTF16_LE_BOM.to_vec();
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, bytes)
+}
+
+fn decode(bytes: &[u8]) -> io::Result<String> {
+    if let Some(body) = bytes.strip_prefix(&UTF16_LE_BOM) {
+        if !body.len().is_multiple_of(2) {
+            return Err(invalid("the UTF-16 text ends in the middle of a character"));
+        }
+        let units = body
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect::<Vec<_>>();
+        return String::from_utf16(&units).map_err(|_| invalid("the UTF-16 text is not valid"));
+    }
+    let body = bytes.strip_prefix(&UTF8_BOM).unwrap_or(bytes);
+    String::from_utf8(body.to_vec()).map_err(|_| invalid("the file is not UTF-8 or UTF-16 text"))
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, message)
+}
+
+fn config_directory() -> io::Result<PathBuf> {
+    std::env::var_os("APPDATA")
+        .map(|appdata| PathBuf::from(appdata).join("IronRDP").join("mstsc"))
+        .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "the APPDATA folder is not set"))
+}
+
+pub(crate) fn default_profile_path() -> io::Result<PathBuf> {
+    Ok(config_directory()?.join("Default.rdp"))
+}
+
+/// The profile the dialog opens with: the saved default if there is one, otherwise the built-in defaults.
+pub(crate) fn load_default() -> io::Result<Loaded> {
+    match read_rdp(&default_profile_path()?) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Loaded {
+            profile: Profile::default(),
+            skipped_lines: 0,
+        }),
+        other => other,
+    }
+}
+
+fn recent_path() -> io::Result<PathBuf> {
+    Ok(config_directory()?.join("recent.txt"))
+}
+
+/// The computers connected to before, newest first.
+pub(crate) fn load_recent() -> io::Result<Vec<String>> {
+    match std::fs::read_to_string(recent_path()?) {
+        Ok(text) => Ok(text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Puts `address` first in the saved list, dropping an earlier spelling of it and the oldest entries beyond the limit.
+pub(crate) fn remember(address: &str) -> io::Result<Vec<String>> {
+    let mut recent = load_recent()?;
+    recent.retain(|entry| !entry.eq_ignore_ascii_case(address));
+    recent.insert(0, address.to_owned());
+    recent.truncate(RECENT_LIMIT);
+    let path = recent_path()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, recent.join("\n"))?;
+    Ok(recent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch_file(name: &str) -> PathBuf {
+        std::env::temp_dir()
+            .join(format!("ironrdp-mstsc-test-{}", std::process::id()))
+            .join(name)
+    }
+
+    #[test]
+    fn written_files_are_utf16_with_a_byte_order_mark_and_read_back() {
+        let path = scratch_file("round-trip.rdp");
+        let profile = Profile {
+            address: "serveur-\u{e9}.example".to_owned(),
+            ..Profile::default()
+        };
+        write_rdp(&path, &profile).expect("write");
+        let bytes = std::fs::read(&path).expect("read bytes");
+        assert_eq!(bytes[..2], UTF16_LE_BOM);
+        let loaded = read_rdp(&path).expect("read");
+        assert_eq!(loaded.profile, profile);
+        assert_eq!(loaded.skipped_lines, 0);
+        drop(std::fs::remove_dir_all(path.parent().expect("parent")));
+    }
+
+    #[test]
+    fn utf8_files_with_blank_lines_and_bad_lines_are_read_and_counted() {
+        let path = scratch_file("utf8.rdp");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+        std::fs::write(
+            &path,
+            "\u{feff}full address:s:example.test\r\n\r\nscreen mode id:i:2\r\nnot a property\r\n",
+        )
+        .expect("write");
+        let loaded = read_rdp(&path).expect("read");
+        assert_eq!(loaded.profile.address, "example.test");
+        assert!(loaded.profile.full_screen);
+        assert_eq!(loaded.skipped_lines, 1);
+        drop(std::fs::remove_dir_all(path.parent().expect("parent")));
+    }
+
+    #[test]
+    fn truncated_utf16_is_rejected() {
+        assert_eq!(
+            decode(&[0xFF, 0xFE, 0x41]).expect_err("odd length").kind(),
+            ErrorKind::InvalidData
+        );
+    }
+}
