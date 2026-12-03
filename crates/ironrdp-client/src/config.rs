@@ -3157,17 +3157,33 @@ impl ConfigBuilder {
             });
         }
 
+        // The Hyper-V socket settings take two properties, which an overlay may set one at a time:
+        // when it sets either, resolve them from the merged properties.
+        #[cfg(windows)]
+        let hvsocket_service_id = if ps.hvsocket_enabled().is_some() || ps.hvsocket_service_id().is_some() {
+            if self.properties.hvsocket_enabled() == Some(true) {
+                let service_id = self
+                    .properties
+                    .hvsocket_service_id()
+                    .context("'hvsocketenabled' requires 'hvsocketserviceid'")?;
+                Some(service_id.to_owned())
+            } else {
+                // Turned off: fall back to a direct connection unless a later rule picks another transport.
+                if matches!(self.transport, TransportKind::HvSocket { .. }) {
+                    self.transport = TransportKind::Direct;
+                }
+                None
+            }
+        } else {
+            None
+        };
+
         // Transport: NamedPipe > HvSocket > RDCleanPath > Gateway > Direct.
         #[cfg(windows)]
         if let Some(path) = ps.named_pipe() {
             self.transport = TransportKind::NamedPipe { path: path.to_owned() };
-        } else if ps.hvsocket_enabled() == Some(true) {
-            let service_id = ps
-                .hvsocket_service_id()
-                .context("'hvsocketenabled' requires 'hvsocketserviceid'")?;
-            self.transport = TransportKind::HvSocket {
-                service_id: service_id.to_owned(),
-            };
+        } else if let Some(service_id) = hvsocket_service_id {
+            self.transport = TransportKind::HvSocket { service_id };
         } else if let Some((url, token)) = ps.rdcleanpath_url().zip(ps.rdcleanpath_token()) {
             let url = Url::parse(url).context("invalid 'ironrdp_rdcleanpathurl'")?;
             self.transport = TransportKind::RDCleanPath { url };

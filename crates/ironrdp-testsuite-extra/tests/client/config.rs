@@ -1955,6 +1955,99 @@ fn selecting_another_transport_drops_the_hvsocket_properties() {
     assert_eq!(config.properties().hvsocket_service_id(), None);
 }
 
+/// `builder` with the given properties layered on top.
+#[cfg(windows)]
+fn overlay(
+    builder: ConfigBuilder,
+    entries: &[(&'static str, ironrdp_propertyset::Value)],
+) -> anyhow::Result<ConfigBuilder> {
+    let mut properties = ironrdp_propertyset::PropertySet::new();
+    for (key, value) in entries {
+        properties.insert(*key, value.clone());
+    }
+    builder.with_property_set(&properties)
+}
+
+/// A complete builder that already connects to the WSLg service over a Hyper-V socket.
+#[cfg(windows)]
+fn wslg_builder() -> ConfigBuilder {
+    overlay(
+        complete_builder(),
+        &[
+            ("full address", WSL_VM_ID.into()),
+            ("hvsocketenabled", 1i64.into()),
+            ("hvsocketserviceid", WSLG_SERVICE_ID.into()),
+        ],
+    )
+    .expect("valid WSLg properties")
+}
+
+// oracle: mutant a with_property_set that reads the Hyper-V settings only from the overlay
+#[cfg(windows)]
+#[test]
+fn a_service_id_overlay_retargets_the_hvsocket() {
+    const OTHER_SERVICE_ID: &str = "00000002-FACB-11E6-BD58-64006A7986D3";
+
+    let config = overlay(wslg_builder(), &[("hvsocketserviceid", OTHER_SERVICE_ID.into())])
+        .expect("valid overlay")
+        .build()
+        .expect("valid configuration");
+
+    assert!(
+        matches!(config.transport(), Transport::HvSocket { service_id } if service_id == OTHER_SERVICE_ID),
+        "{:?}",
+        config.transport()
+    );
+    assert_eq!(config.properties().hvsocket_service_id(), Some(OTHER_SERVICE_ID));
+}
+
+// oracle: mutant a with_property_set that reads the Hyper-V settings only from the overlay
+#[cfg(windows)]
+#[test]
+fn an_enabled_overlay_uses_the_service_id_already_set() {
+    let builder = overlay(
+        complete_builder(),
+        &[
+            ("full address", WSL_VM_ID.into()),
+            ("hvsocketserviceid", WSLG_SERVICE_ID.into()),
+        ],
+    )
+    .expect("a service ID alone selects nothing");
+
+    let config = overlay(builder, &[("hvsocketenabled", 1i64.into())])
+        .expect("the merged properties name the service")
+        .build()
+        .expect("valid configuration");
+
+    assert!(
+        matches!(config.transport(), Transport::HvSocket { service_id } if service_id == WSLG_SERVICE_ID),
+        "{:?}",
+        config.transport()
+    );
+}
+
+// oracle: mutant a with_property_set that keeps the Hyper-V socket after an overlay turns it off
+#[cfg(windows)]
+#[test]
+fn a_disabled_overlay_leaves_the_hvsocket() {
+    let config = overlay(
+        wslg_builder(),
+        &[
+            ("hvsocketenabled", 0i64.into()),
+            ("full address", "rdp.example.test".into()),
+        ],
+    )
+    .expect("valid overlay")
+    .build()
+    .expect("valid configuration");
+
+    assert!(
+        matches!(config.transport(), Transport::Direct),
+        "{:?}",
+        config.transport()
+    );
+}
+
 #[cfg(windows)]
 #[test]
 fn server_redirection_is_rejected_over_hvsocket() {
