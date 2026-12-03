@@ -438,6 +438,7 @@ fn status_at_frame(frame_number: u64) -> ironrdp_rpc::ipc::Response {
         credentials_loaded: false,
         untrusted_certificate: None,
         frame_number: Some(frame_number),
+        session_id: None,
     }))
 }
 
