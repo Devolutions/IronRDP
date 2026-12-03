@@ -818,3 +818,44 @@ fn server_window_controls_reach_the_host() {
         ]
     );
 }
+
+// oracle: reference microsoft/FreeRDP-mirror@f31f15e7cc3d:channels/rail/server/rail_main.c
+#[test]
+fn execute_result_with_a_null_terminated_program_decodes() {
+    // The WSLg compositor echoes the requested program with its null terminator in ExeOrFile.
+    let mut bytes = vec![
+        0x80, 0x00, // orderType: TS_RAIL_ORDER_EXEC_RESULT
+        0x28, 0x00, // orderLength: 40
+        0x00, 0x00, // Flags
+        0x00, 0x00, // ExecResult: RAIL_EXEC_S_OK
+        0x00, 0x00, 0x00, 0x00, // RawResult
+        0x00, 0x00, // Padding
+        0x18, 0x00, // ExeOrFileLength: 24
+    ];
+    bytes.extend("dummy-entry ".encode_utf16().flat_map(u16::to_le_bytes));
+
+    let pdu: RailPdu = decode(bytes.as_slice()).expect("decode the execute result");
+
+    let RailPdu::ExecuteResult(result) = pdu else {
+        panic!("expected an execute result, got {pdu:?}");
+    };
+    assert_eq!(result.executable, "dummy-entry");
+}
+
+// oracle: spec MS-RDPERP §2.2.2.3.2 (ExeOrFile MUST be present: it names the program to launch)
+#[test]
+fn execute_result_with_only_a_null_terminator_is_rejected() {
+    // Without its terminator, nothing names the program, and the result could not be encoded again.
+    let bytes = [
+        0x80, 0x00, // orderType: TS_RAIL_ORDER_EXEC_RESULT
+        0x12, 0x00, // orderLength: 18
+        0x00, 0x00, // Flags
+        0x00, 0x00, // ExecResult: RAIL_EXEC_S_OK
+        0x00, 0x00, 0x00, 0x00, // RawResult
+        0x00, 0x00, // Padding
+        0x02, 0x00, // ExeOrFileLength: 2
+        0x00, 0x00, // ExeOrFile: a null terminator only
+    ];
+
+    assert!(decode::<RailPdu>(bytes.as_slice()).is_err());
+}
