@@ -529,6 +529,9 @@ struct Live {
     pending_pointer_position: Option<MousePosition>,
     rail_initial_execute: Option<(u16, String)>,
     rail: RailLedger,
+    /// RemoteApp windows composed into `frame` when the server presents them as graphics pipeline
+    /// surfaces instead of sending a desktop image.
+    rail_desktop: crate::rail_desktop::RailDesktop,
     /// Set by the certificate callback when strict validation rejects an untrusted certificate, so
     /// the connection failure can tell the caller which fingerprint to trust.
     certificate_rejection: Arc<Mutex<Option<CertificateRejection>>>,
@@ -1229,6 +1232,7 @@ impl Daemon {
         };
 
         let (output_tx, output_rx) = output_channel(16);
+        let desktop_size = config.connector().desktop_size;
         let client = RdpClient::new(config, output_tx);
         #[cfg(windows)]
         let client = match rdpdr_factory {
@@ -1296,6 +1300,7 @@ impl Daemon {
                 1,
                 initial_rail_execute,
             ),
+            rail_desktop: crate::rail_desktop::RailDesktop::new(desktop_size.width, desktop_size.height),
             certificate_rejection,
             session_info: SessionInfo::default(),
             since_reconnecting: None,
@@ -2615,6 +2620,12 @@ async fn consume_output(
                 false
             }
             RdpOutputEvent::WindowingOrders(orders) => {
+                guard.rail_desktop.apply_orders(&orders);
+                // Moving, hiding or closing a window changes the composed desktop too.
+                if let Some(frame) = guard.rail_desktop.compose() {
+                    guard.frame = Some(frame);
+                    guard.frame_number = guard.frame_number.saturating_add(1);
+                }
                 guard.rail.record(RailEventKind::WindowingOrders {
                     byte_count: u32::try_from(ironrdp_pdu::window::slow_path_windowing_orders_update_size(&orders))
                         .unwrap_or(u32::MAX),
@@ -2726,11 +2737,15 @@ async fn consume_output(
                 let height = height.get();
                 guard.properties.insert("desktopwidth", width);
                 guard.properties.insert("desktopheight", height);
-                guard.frame = Some(Frame {
+                // Once RemoteApp windows show content, the frame is composed from them: the
+                // session's own desktop image, which the server leaves blank, would hide them.
+                guard.rail_desktop.resize(width, height);
+                let frame = guard.rail_desktop.compose().unwrap_or(Frame {
                     width,
                     height,
                     pixels: buffer,
                 });
+                guard.frame = Some(frame);
                 guard.frame_number = guard.frame_number.saturating_add(1);
                 guard.state = ConnState::Connected;
                 guard.error = None;
@@ -2812,8 +2827,16 @@ async fn consume_output(
                 let _ = guard.reset_cursor();
                 false
             }
-            // Remaining output events (such as RAIL window surfaces or desktop diffs) carry no live
-            // state tracked by the daemon.
+            RdpOutputEvent::WindowSurfaceUpdates(updates) => {
+                if guard.rail_desktop.apply_surface_updates(&updates)
+                    && let Some(frame) = guard.rail_desktop.compose()
+                {
+                    guard.frame = Some(frame);
+                    guard.frame_number = guard.frame_number.saturating_add(1);
+                }
+                false
+            }
+            // Remaining output events (such as desktop diffs) carry no live state tracked by the daemon.
             _ => false,
         };
         drop(guard);
@@ -3257,6 +3280,7 @@ mod tests {
             pending_pointer_position: None,
             rail_initial_execute: None,
             rail: RailLedger::new(1, 1, None),
+            rail_desktop: crate::rail_desktop::RailDesktop::new(1024, 768),
             certificate_rejection: Arc::default(),
             session_info: Default::default(),
             since_reconnecting: None,
