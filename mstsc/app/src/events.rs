@@ -1,0 +1,131 @@
+//! The `IMsTscAxEvents` sink that turns the control's event calls into plain values.
+
+#![expect(
+    clippy::inline_always,
+    clippy::as_pointer_underscore,
+    clippy::transmute_ptr_to_ptr,
+    reason = "the `interface` and `implement` macros generate this code"
+)]
+
+use windows::Win32::Foundation::{DISP_E_UNKNOWNNAME, E_NOTIMPL};
+use windows::Win32::System::Com::{
+    DISPATCH_FLAGS, DISPPARAMS, EXCEPINFO, IDispatch, IDispatch_Impl, IDispatch_Vtbl, ITypeInfo,
+};
+use windows::Win32::System::Variant::VARIANT;
+use windows_core::{GUID, PCWSTR, Result, implement, interface};
+
+const DISPID_ON_CONNECTING: i32 = 1;
+const DISPID_ON_CONNECTED: i32 = 2;
+const DISPID_ON_LOGIN_COMPLETE: i32 = 3;
+const DISPID_ON_DISCONNECTED: i32 = 4;
+const DISPID_ON_FATAL_ERROR: i32 = 10;
+const DISPID_ON_REMOTE_DESKTOP_SIZE_CHANGE: i32 = 12;
+const DISPID_ON_AUTHENTICATION_WARNING_DISPLAYED: i32 = 18;
+const DISPID_ON_LOGON_ERROR: i32 = 0x16;
+
+/// The event dispinterface of the `MSTSCLib` control.
+#[interface("336D5562-EFA8-482E-8CB3-C5C0FC7A7DB6")]
+pub(crate) unsafe trait IMsTscAxEvents: IDispatch {}
+
+/// A control event the shell reacts to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Event {
+    Connecting,
+    Connected,
+    LoginComplete,
+    Disconnected { reason: i32 },
+    FatalError { code: i32 },
+    LogonError { code: i32 },
+    DesktopSizeChanged { width: i32, height: i32 },
+    CertificateWarningShown,
+}
+
+#[implement(IMsTscAxEvents)]
+pub(crate) struct EventSink {
+    on_event: Box<dyn Fn(Event)>,
+}
+
+impl EventSink {
+    pub(crate) fn new(on_event: impl Fn(Event) + 'static) -> Self {
+        Self {
+            on_event: Box::new(on_event),
+        }
+    }
+}
+
+#[expect(
+    clippy::renamed_function_params,
+    reason = "the trait uses Windows SDK parameter names, which are less readable"
+)]
+impl IDispatch_Impl for EventSink_Impl {
+    fn GetTypeInfoCount(&self) -> Result<u32> {
+        Ok(0)
+    }
+
+    fn GetTypeInfo(&self, _index: u32, _lcid: u32) -> Result<ITypeInfo> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn GetIDsOfNames(
+        &self,
+        _riid: *const GUID,
+        _names: *const PCWSTR,
+        _count: u32,
+        _lcid: u32,
+        _dispids: *mut i32,
+    ) -> Result<()> {
+        Err(DISP_E_UNKNOWNNAME.into())
+    }
+
+    fn Invoke(
+        &self,
+        dispid: i32,
+        _riid: *const GUID,
+        _lcid: u32,
+        _flags: DISPATCH_FLAGS,
+        params: *const DISPPARAMS,
+        _result: *mut VARIANT,
+        _exception: *mut EXCEPINFO,
+        _arg_error: *mut u32,
+    ) -> Result<()> {
+        // SAFETY: the caller passes a parameter block that is valid for the call, or null.
+        let arguments = unsafe { params.as_ref() }.map_or(&[][..], |params| {
+            if params.rgvarg.is_null() {
+                &[]
+            } else {
+                #[expect(clippy::as_conversions, reason = "u32 to usize cannot truncate on Windows targets")]
+                let count = params.cArgs as usize;
+                // SAFETY: `rgvarg` holds `cArgs` initialised variants for the duration of the call.
+                unsafe { core::slice::from_raw_parts(params.rgvarg, count) }
+            }
+        });
+        // Automation lists the arguments last to first.
+        let integer = |index: usize| {
+            arguments
+                .len()
+                .checked_sub(index + 1)
+                .and_then(|slot| i32::try_from(&arguments[slot]).ok())
+                .unwrap_or_default()
+        };
+
+        let event = match dispid {
+            DISPID_ON_CONNECTING => Event::Connecting,
+            DISPID_ON_CONNECTED => Event::Connected,
+            DISPID_ON_LOGIN_COMPLETE => Event::LoginComplete,
+            DISPID_ON_DISCONNECTED => Event::Disconnected { reason: integer(0) },
+            DISPID_ON_FATAL_ERROR => Event::FatalError { code: integer(0) },
+            DISPID_ON_LOGON_ERROR => Event::LogonError { code: integer(0) },
+            DISPID_ON_REMOTE_DESKTOP_SIZE_CHANGE => Event::DesktopSizeChanged {
+                width: integer(0),
+                height: integer(1),
+            },
+            DISPID_ON_AUTHENTICATION_WARNING_DISPLAYED => Event::CertificateWarningShown,
+            // Events the shell does not use are accepted and dropped.
+            _ => return Ok(()),
+        };
+        (self.on_event)(event);
+        Ok(())
+    }
+}
+
+impl IMsTscAxEvents_Impl for EventSink_Impl {}

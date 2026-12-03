@@ -1,0 +1,47 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod activex;
+mod automation;
+mod events;
+mod holder;
+mod site;
+mod ui;
+
+use core::error::Error;
+use std::process::ExitCode;
+
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+use windows_core::{HSTRING, w};
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            // The windowed subsystem has no console, so a failed start would otherwise leave no trace.
+            // SAFETY: both strings outlive the call, and there is no owner window.
+            unsafe {
+                MessageBoxW(
+                    None,
+                    &HSTRING::from(error.to_string()),
+                    w!("IronRDP Remote Desktop Connection"),
+                    MB_OK | MB_ICONERROR,
+                );
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), Box<dyn Error>> {
+    // The control is an apartment-threaded object, so it must live on the thread that runs the window's message loop.
+    // SAFETY: this is the first COM call on the process's only UI thread.
+    unsafe { OleInitialize(None) }?;
+    let result = ui::run();
+    // UNTESTED: every control and holder is dropped before `OleUninitialize` runs.
+    // A control released after it leaves its window and worker threads behind, which only shows as a hang or crash at exit.
+    // When changing `ui::run`, check that closing the window during a live session still exits the process.
+    // SAFETY: balances the successful `OleInitialize` above, after the UI has released every control.
+    unsafe { OleUninitialize() };
+    Ok(result?)
+}
