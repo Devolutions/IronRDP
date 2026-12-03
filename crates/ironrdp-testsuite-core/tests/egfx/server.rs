@@ -1747,6 +1747,53 @@ fn uncompressed_region_is_placed_at_its_rectangle() {
     assert_eq!(server.frames_in_flight(), 1);
 }
 
+#[test]
+fn alpha_region_goes_through_the_alpha_codec() {
+    // oracle: spec MS-RDPEGFX §3.3.5.1 (only the Alpha codec sets a window surface's alpha)
+    let (mut server, surface_id) = mixed_frame_server(CapabilitySet::V8 {
+        flags: CapabilitiesV8Flags::SMALL_CACHE,
+    });
+    let region = ExclusiveRectangle {
+        left: 2,
+        top: 3,
+        right: 6,
+        bottom: 5,
+    };
+    let alpha = [0, 0, 0x80, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+
+    server
+        .try_send_alpha_region(surface_id, &alpha, region.clone(), 7)
+        .expect("queue alpha");
+
+    let pdus = decode_drained_pdus(&mut server);
+    assert_eq!(pdus.len(), 3, "StartFrame, WireToSurface1 and EndFrame");
+    let GfxPdu::WireToSurface1(wire) = &pdus[1] else {
+        panic!("expected WireToSurface1");
+    };
+    assert_eq!(wire.codec_id, Codec1Type::Alpha);
+    assert_eq!(wire.destination_rectangle, region);
+    assert_eq!(wire.bitmap_data, ironrdp_graphics::alpha::encode(&alpha));
+}
+
+#[test]
+fn alpha_region_rejects_a_wrong_pixel_count() {
+    let (mut server, surface_id) = mixed_frame_server(CapabilitySet::V8 {
+        flags: CapabilitiesV8Flags::SMALL_CACHE,
+    });
+    let region = ExclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: 4,
+        bottom: 4,
+    };
+
+    assert_eq!(
+        server.try_send_alpha_region(surface_id, &[0xFF; 15], region, 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(server.drain_output().is_empty(), "a rejected region queues nothing");
+}
+
 #[rstest]
 #[case::empty_width(ExclusiveRectangle { left: 8, top: 0, right: 8, bottom: 4 }, 0)]
 #[case::empty_height(ExclusiveRectangle { left: 0, top: 4, right: 8, bottom: 4 }, 0)]
@@ -2038,4 +2085,64 @@ fn egfx_server_and_bridge_bound_inbound_dvc_messages() {
 
     let bridge = GfxDvcBridge::new(Arc::new(Mutex::new(server)));
     assert_eq!(bridge.max_message_size(), expected);
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.20
+#[test]
+fn surface_mapped_to_a_window_is_announced_with_its_window_and_size() {
+    let mut server = GraphicsPipelineServer::new(Box::new(TestHandler::new()));
+    let client_caps_pdu = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[CapabilitySet::V10 {
+        flags: CapabilitiesV10Flags::SMALL_CACHE,
+    }]));
+    server
+        .process(0, &encode_pdu(&client_caps_pdu))
+        .expect("process capabilities");
+    let surface_id = server.create_surface(400, 300).expect("create surface");
+    server.drain_output();
+
+    assert!(server.map_surface_to_window(surface_id, 0x1_0000_0007, 400, 300));
+
+    let output = server.drain_output();
+    assert_eq!(output.len(), 1);
+    let encoded = encode_vec(output[0].as_ref()).expect("encode DVC message");
+    let mut decoded = Vec::new();
+    Decompressor::new()
+        .decompress(&encoded, &mut decoded)
+        .expect("decompress MapSurfaceToWindow");
+    let GfxPdu::MapSurfaceToWindow(map) = GfxPdu::decode(&mut ReadCursor::new(&decoded)).expect("decode PDU") else {
+        panic!("expected MapSurfaceToWindow");
+    };
+    assert_eq!(
+        (map.surface_id, map.window_id, map.mapped_width, map.mapped_height),
+        (surface_id, 0x1_0000_0007, 400, 300)
+    );
+}
+
+#[test]
+fn an_unknown_surface_is_not_mapped_to_a_window() {
+    let mut server = GraphicsPipelineServer::new(Box::new(TestHandler::new()));
+
+    assert!(!server.map_surface_to_window(9, 1, 10, 10));
+    assert!(server.drain_output().is_empty());
+}
+
+// oracle: mutant queuing any mapped size, which a client that keeps only sizes from 1 up to the surface size ignores
+#[rstest]
+#[case::zero_width(0, 300)]
+#[case::zero_height(400, 0)]
+#[case::wider_than_the_surface(401, 300)]
+#[case::taller_than_the_surface(400, 301)]
+fn a_mapping_the_client_would_reject_is_not_sent(#[case] mapped_width: u32, #[case] mapped_height: u32) {
+    let mut server = GraphicsPipelineServer::new(Box::new(TestHandler::new()));
+    let client_caps_pdu = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[CapabilitySet::V10 {
+        flags: CapabilitiesV10Flags::SMALL_CACHE,
+    }]));
+    server
+        .process(0, &encode_pdu(&client_caps_pdu))
+        .expect("process capabilities");
+    let surface_id = server.create_surface(400, 300).expect("create surface");
+    server.drain_output();
+
+    assert!(!server.map_surface_to_window(surface_id, 1, mapped_width, mapped_height));
+    assert!(server.drain_output().is_empty());
 }

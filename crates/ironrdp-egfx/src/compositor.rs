@@ -93,6 +93,20 @@ pub struct WindowUpdate {
     pub data: Vec<u8>,
 }
 
+impl WindowUpdate {
+    /// Window content that reaches the client by another path than a graphics pipeline surface,
+    /// such as a shared memory buffer, so that it is presented the same way.
+    pub fn new(window_id: u64, width: u16, height: u16, region: ExclusiveRectangle, data: Vec<u8>) -> Self {
+        Self {
+            window_id,
+            width,
+            height,
+            region,
+            data,
+        }
+    }
+}
+
 /// A surface-space rectangle that changed within the frame being built.
 ///
 /// Regions rather than pixels: one PDU may carry 65,535 rectangles or destination

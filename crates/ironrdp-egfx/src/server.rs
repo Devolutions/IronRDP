@@ -75,8 +75,8 @@ use crate::pdu::{
     CapabilitiesAdvertisePdu, CapabilitiesConfirmPdu, CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags,
     CapabilitiesV103Flags, CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet, Codec1Type, Codec2Type,
     CreateSurfacePdu, DeleteSurfacePdu, Encoding, EndFramePdu, FrameAcknowledgePdu, GfxPdu, MapSurfaceToOutputPdu,
-    PixelFormat, QoeFrameAcknowledgePdu, ResetGraphicsPdu, StartFramePdu, Timestamp, WireToSurface1Pdu,
-    WireToSurface2Pdu, encode_avc420_bitmap_stream,
+    MapSurfaceToWindowPdu, PixelFormat, QoeFrameAcknowledgePdu, ResetGraphicsPdu, StartFramePdu, Timestamp,
+    WireToSurface1Pdu, WireToSurface2Pdu, encode_avc420_bitmap_stream,
 };
 
 // ============================================================================
@@ -1460,6 +1460,45 @@ impl GraphicsPipelineServer {
         true
     }
 
+    /// Present a surface in a RemoteApp window instead of on the output, as Enhanced RemoteApp
+    /// does ([MS-RDPEGFX] 2.2.2.20 RDPGFX_MAP_SURFACE_TO_WINDOW_PDU).
+    ///
+    /// `mapped_width` and `mapped_height` are the part of the surface the window shows. Returns
+    /// `false`, and queues nothing, for an unknown surface or a mapped size that is zero or larger
+    /// than the surface, which a client would reject.
+    ///
+    /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/2ec1357c-ee65-4d9b-89f3-8fc49348c92a
+    pub fn map_surface_to_window(
+        &mut self,
+        surface_id: u16,
+        window_id: u64,
+        mapped_width: u32,
+        mapped_height: u32,
+    ) -> bool {
+        let Some(surface) = self.surfaces.get(surface_id) else {
+            return false;
+        };
+        if !(1..=u32::from(surface.width)).contains(&mapped_width)
+            || !(1..=u32::from(surface.height)).contains(&mapped_height)
+        {
+            return false;
+        }
+
+        self.output_queue
+            .push_back(GfxPdu::MapSurfaceToWindow(MapSurfaceToWindowPdu {
+                surface_id,
+                window_id,
+                mapped_width,
+                mapped_height,
+            }));
+
+        debug!(
+            surface_id,
+            window_id, mapped_width, mapped_height, "Mapped surface to window"
+        );
+        true
+    }
+
     /// Get a surface by ID
     #[must_use]
     pub fn get_surface(&self, surface_id: u16) -> Option<&Surface> {
@@ -2192,6 +2231,54 @@ impl GraphicsPipelineServer {
             pixel_format: surface.pixel_format,
             destination_rectangle: region,
             bitmap_data: bitmap_data.to_vec(),
+        }));
+        self.output_queue.push_back(GfxPdu::EndFrame(EndFramePdu { frame_id }));
+
+        Ok(frame_id)
+    }
+
+    /// Queue the opacity of part of a surface as an Alpha codec bitmap ([MS-RDPEGFX] 2.2.4.3).
+    ///
+    /// For a surface mapped to a RemoteApp window this is the only way to make it translucent:
+    /// [MS-RDPEGFX] 3.3.5.1 has the client keep the alpha other codecs carry out of such a
+    /// surface. Send it after the color of the same region; the client keeps it while later
+    /// commands change only the color.
+    ///
+    /// `alpha` holds one opacity byte per pixel of `region`, row by row. `region` uses exclusive
+    /// right and bottom bounds and must lie inside the surface, which should use
+    /// [`PixelFormat::ARgb`]. The rejections are those of [`Self::try_send_uncompressed_region()`].
+    ///
+    /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
+    pub fn try_send_alpha_region(
+        &mut self,
+        surface_id: u16,
+        alpha: &[u8],
+        region: ExclusiveRectangle,
+        timestamp_ms: u32,
+    ) -> Result<u32, FrameSubmissionError> {
+        if region.left >= region.right || region.top >= region.bottom {
+            return Err(FrameSubmissionError::InvalidFrame);
+        }
+        // INVARIANT: the check above established that both extents are positive.
+        let area = usize::from(region.right - region.left) * usize::from(region.bottom - region.top);
+        if area != alpha.len() {
+            return Err(FrameSubmissionError::InvalidFrame);
+        }
+        let surface = self.prepare_with(surface_id, |_| Ok(()))?;
+        if !Self::rect_fits_surface(&surface, &region) {
+            return Err(FrameSubmissionError::InvalidFrame);
+        }
+
+        let timestamp = Self::make_timestamp(timestamp_ms);
+        let frame_id = self.frames.begin_frame(timestamp);
+        self.output_queue
+            .push_back(GfxPdu::StartFrame(StartFramePdu { timestamp, frame_id }));
+        self.output_queue.push_back(GfxPdu::WireToSurface1(WireToSurface1Pdu {
+            surface_id,
+            codec_id: Codec1Type::Alpha,
+            pixel_format: surface.pixel_format,
+            destination_rectangle: region,
+            bitmap_data: ironrdp_graphics::alpha::encode(alpha),
         }));
         self.output_queue.push_back(GfxPdu::EndFrame(EndFramePdu { frame_id }));
 
