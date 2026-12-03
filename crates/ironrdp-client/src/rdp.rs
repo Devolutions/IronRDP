@@ -2990,6 +2990,10 @@ fn build_connector(
         }
     };
 
+    if config.restricted_admin {
+        connector = connector.with_restricted_admin()?;
+    }
+
     #[cfg(feature = "entra-auth")]
     if config.entra_auth.is_some() {
         connector = connector.with_entra_auth();
@@ -3001,18 +3005,19 @@ fn build_connector(
 
     connector = connector.with_cluster_data(client_cluster_data(config, enable_udp));
 
-    if config.remote_guard_mode.is_enabled()
+    if (config.remote_guard_mode.is_enabled() || config.restricted_admin)
         && config
             .redirection
             .as_ref()
             .is_some_and(|hop| hop.rdstls_redirection_guid.is_some())
     {
         return Err(ironrdp_connector::general_err!(
-            "RDSTLS redirection excludes remote credential guard"
+            "RDSTLS redirection excludes remote credential guard and Restricted Admin Mode"
         ));
     }
 
     if !config.remote_guard_mode.is_enabled()
+        && !config.restricted_admin
         && let Some(hop) = &config.redirection
         && let Some(password_cookie) = hop.password_cookie.clone()
     {

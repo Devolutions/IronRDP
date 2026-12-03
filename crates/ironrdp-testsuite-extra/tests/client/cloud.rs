@@ -636,6 +636,7 @@ fn verify_microsoft_signed_avd_rdp_file_and_detect_tampering() {
 #[case::ironrdp_rdcleanpath_url("ironrdp_rdcleanpathurl:s:https://attacker.invalid/rdcleanpath")]
 #[case::ironrdp_rdcleanpath_token("ironrdp_rdcleanpathtoken:s:secret")]
 #[case::ironrdp_dvc_plugin("ironrdp_dvcplugin:s:evil.dll")]
+#[case::ironrdp_optional_addin("ironrdp_optionaladdin:s:WSLDVC_PACKAGE")]
 fn unsigned_sensitive_setting_is_rejected(#[case] unsigned_sensitive: &str) {
     let signed_rdp = microsoft_signed_avd_rdp();
     let root_der = digicert_root_g2_der();

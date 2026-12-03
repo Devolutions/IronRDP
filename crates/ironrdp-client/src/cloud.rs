@@ -1159,6 +1159,7 @@ const EXTRA_SENSITIVE_RDP_SETTINGS: &[&str] = &[
     "ironrdp_dvcplugin",
     "ironrdp_gatewayrpch",
     "ironrdp_named_pipe",
+    "ironrdp_optionaladdin",
     "ironrdp_rdcleanpathtoken",
     "ironrdp_rdcleanpathurl",
     "ironrdp_rdpdr",

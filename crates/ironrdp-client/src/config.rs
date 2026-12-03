@@ -122,6 +122,7 @@ pub struct Config {
     pub(crate) vmconnect_current_user: bool,
     pub(crate) kerberos_config: Option<ironrdp_connector::credssp::KerberosConfig>,
     pub(crate) remote_guard_mode: RemoteGuardMode,
+    pub(crate) restricted_admin: bool,
     pub(crate) input_send_interval: Option<Duration>,
     pub(crate) input_keepalive_interval: Option<Duration>,
     pub(crate) fake_events_interval: Option<Duration>,
@@ -240,6 +241,11 @@ impl Config {
         self.remote_guard_mode
     }
 
+    /// Whether Restricted Admin Mode is required.
+    pub fn restricted_admin(&self) -> bool {
+        self.restricted_admin
+    }
+
     #[cfg(feature = "__test")]
     #[doc(hidden)]
     pub fn __test_set_remote_guard_mode(&mut self, mode: RemoteGuardMode) {
@@ -352,6 +358,7 @@ impl fmt::Debug for Config {
         }
         s.field("kerberos_config", &self.kerberos_config);
         s.field("remote_guard_mode", &self.remote_guard_mode);
+        s.field("restricted_admin", &self.restricted_admin);
         s.field("input_send_interval", &self.input_send_interval);
         s.field("input_keepalive_interval", &self.input_keepalive_interval);
         s.field("fake_events_interval", &self.fake_events_interval);
@@ -1068,6 +1075,7 @@ pub struct ConfigBuilder {
     avd_sso_logon_token: Option<zeroize::Zeroizing<String>>,
     kerberos_config: Option<ironrdp_connector::credssp::KerberosConfig>,
     remote_guard_mode: RemoteGuardMode,
+    restricted_admin: bool,
     input_send_interval: Option<Duration>,
     input_keepalive_interval: Option<Duration>,
     fake_events_interval: Option<Duration>,
@@ -1795,6 +1803,18 @@ impl ConfigBuilder {
     pub fn with_remote_guard_mode(mut self, mode: RemoteGuardMode) -> Self {
         self.properties.set_remote_guard_mode(mode);
         self.remote_guard_mode = mode;
+        self
+    }
+
+    /// Require Restricted Admin Mode: CredSSP authenticates the user but delegates no credentials.
+    ///
+    /// The remote session then logs on as the target computer's network identity, and the
+    /// connection fails if the server does not support Restricted Admin Mode. Requires TLS and
+    /// CredSSP and excludes Remote Credential Guard.
+    #[must_use]
+    pub fn with_restricted_admin(mut self, enabled: bool) -> Self {
+        self.properties.set_restricted_admin(enabled);
+        self.restricted_admin = enabled;
         self
     }
 
@@ -2710,6 +2730,19 @@ impl ConfigBuilder {
         let enable_credssp =
             !entra_auth_enabled && !enable_standard_rdp_security && self.enable_credssp.unwrap_or(true);
 
+        if self.restricted_admin {
+            if self.remote_guard_mode.is_enabled() {
+                anyhow::bail!("Restricted Admin Mode and remote credential guard are mutually exclusive");
+            }
+            if !enable_tls || !enable_credssp || enable_standard_rdp_security {
+                anyhow::bail!("Restricted Admin Mode requires TLS and CredSSP");
+            }
+            #[cfg(feature = "vmconnect")]
+            if self.vm_id.is_some() {
+                anyhow::bail!("Restricted Admin Mode is not supported for VMConnect");
+            }
+        }
+
         if self.remote_guard_mode.is_enabled() {
             if !cfg!(feature = "remote-guard") {
                 anyhow::bail!("remote credential guard requires the experimental remote-guard build feature");
@@ -2878,6 +2911,7 @@ impl ConfigBuilder {
             vmconnect_current_user: self.vmconnect_current_user,
             kerberos_config,
             remote_guard_mode: self.remote_guard_mode,
+            restricted_admin: self.restricted_admin,
             input_send_interval: self.input_send_interval,
             input_keepalive_interval: self.input_keepalive_interval,
             fake_events_interval: self.fake_events_interval,
@@ -2979,6 +3013,9 @@ impl ConfigBuilder {
         }
         if let Some(mode) = ps.remote_guard_mode()? {
             self.remote_guard_mode = mode;
+        }
+        if let Some(restricted_admin) = ps.restricted_admin() {
+            self.restricted_admin = restricted_admin;
         }
         if let Some(enable_tls) = ps.enable_tls() {
             self.enable_tls = Some(enable_tls);
@@ -3341,6 +3378,14 @@ impl ConfigBuilder {
 
         #[cfg(all(windows, feature = "dvc-com-plugin"))]
         self.dvc_plugins.extend(ps.dvc_plugins());
+
+        #[cfg(all(windows, feature = "dvc-com-plugin"))]
+        for name in ps.optional_addins() {
+            match crate::addins::resolve_optional_addin(name) {
+                Ok(path) => self.dvc_plugins.push(path),
+                Err(error) => tracing::warn!(%error, "Skipping a client add-in"),
+            }
+        }
 
         Ok(self)
     }
