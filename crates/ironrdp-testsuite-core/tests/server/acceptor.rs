@@ -1453,25 +1453,40 @@ fn timezone_info_is_kept_and_survives_reactivation() {
     assert_eq!(result.timezone_info, Some(expected));
 }
 
-/// The `AlternateShell` and `WorkingDir` of the client's Info Packet, MS-RDPBCGR [2.2.1.11.1.1], reach the
-/// `AcceptorResult` as sent, and survive a reactivation like the flags, since the client does not send its Client Info
-/// PDU again, MS-RDPBCGR [1.3.1.3].
-///
-/// [2.2.1.11.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/732394f5-e2b5-4ac5-8a0a-35345386b0d1
-/// [1.3.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/dfc234ce-481a-4674-9a5d-2a7bafb14432
-// oracle: spec MS-RDPBCGR §2.2.1.11.1.1 and §1.3.1.3
-#[test]
-fn alternate_shell_and_work_dir_are_kept_as_sent() {
+/// The encoded Client Info PDU of [`CLIENT_INFO_UNICODE`] with an `AlternateShell` and a `WorkingDir`.
+fn client_info_with_shell_and_work_dir() -> Vec<u8> {
     let mut client_info = CLIENT_INFO_UNICODE.clone();
     client_info.alternate_shell = "curtain".to_owned();
     client_info.work_dir = "C:\\work".to_owned();
-    let client_info = client_info_pdu(client_info);
+    client_info_pdu(client_info)
+}
 
+/// The `AlternateShell` and `WorkingDir` of the client's Info Packet, MS-RDPBCGR [2.2.1.11.1.1], reach the
+/// `AcceptorResult` as sent.
+///
+/// [2.2.1.11.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/732394f5-e2b5-4ac5-8a0a-35345386b0d1
+// oracle: spec MS-RDPBCGR §2.2.1.11.1.1
+#[test]
+fn alternate_shell_and_work_dir_are_kept_as_sent() {
     let mut client_blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
     client_blocks.network = None;
-    let (acceptor, result, user_channel_id, io_channel_id) = accepted(client_blocks, &client_info);
+    let (_, result, _, _) = accepted(client_blocks, &client_info_with_shell_and_work_dir());
+
     assert_eq!(result.alternate_shell, "curtain");
     assert_eq!(result.work_dir, "C:\\work");
+}
+
+/// An MS-RDPBCGR [1.3.1.3] Deactivation-Reactivation Sequence doesn't resend the Client Info PDU, so the reactivated
+/// acceptor hands back the `AlternateShell` and `WorkingDir` the client sent the first time.
+///
+/// [1.3.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/dfc234ce-481a-4674-9a5d-2a7bafb14432
+// oracle: spec MS-RDPBCGR §1.3.1.3
+#[test]
+fn alternate_shell_and_work_dir_survive_reactivation() {
+    let mut client_blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
+    client_blocks.network = None;
+    let (acceptor, result, user_channel_id, io_channel_id) =
+        accepted(client_blocks, &client_info_with_shell_and_work_dir());
 
     let mut acceptor = Acceptor::new_deactivation_reactivation(acceptor, result.static_channels, DESKTOP_SIZE)
         .expect("rebuild the acceptor for reactivation");
