@@ -93,7 +93,13 @@ impl Automation {
                 } else {
                     HRESULT(exception.scode)
                 };
-                Err(Error::new(code, format!("{name}: {description}")))
+                // Some controls refuse a call without saying why, which would leave only the member name.
+                let reason = if description.is_empty() {
+                    format!("the control refused it ({:#010X})", code.0.cast_unsigned())
+                } else {
+                    description.to_string()
+                };
+                Err(Error::new(code, format!("{name}: {reason}")))
             }
             Err(error) => Err(Error::new(error.code(), format!("{name}: {}", error.message()))),
         }

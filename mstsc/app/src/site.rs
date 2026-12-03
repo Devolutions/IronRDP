@@ -17,7 +17,7 @@ use windows::Win32::System::Ole::{
     IOleInPlaceSite, IOleInPlaceSite_Impl, IOleInPlaceUIWindow, IOleWindow_Impl, KEYMODIFIERS, OLEGETMONIKER,
     OLEINPLACEFRAMEINFO, OLEWHICHMK, POINTF, XFORMCOORDS,
 };
-use windows::Win32::UI::WindowsAndMessaging::MSG;
+use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, HACCEL, MSG};
 use windows_core::{BOOL, Error, OutRef, Result, implement};
 
 #[implement(IOleClientSite, IOleInPlaceSite, IOleControlSite)]
@@ -102,7 +102,7 @@ impl IOleInPlaceSite_Impl for Site_Impl {
         _document: OutRef<'_, IOleInPlaceUIWindow>,
         position: *mut RECT,
         clip: *mut RECT,
-        _frame_info: *mut OLEINPLACEFRAMEINFO,
+        frame_info: *mut OLEINPLACEFRAMEINFO,
     ) -> Result<()> {
         let rect = self.rect.get();
         // SAFETY: the control passes a valid out pointer, or null.
@@ -113,7 +113,23 @@ impl IOleInPlaceSite_Impl for Site_Impl {
         if let Some(clip) = unsafe { clip.as_mut() } {
             *clip = rect;
         }
-        Err(Error::from_hresult(E_NOTIMPL))
+        // SAFETY: the control passes a valid out pointer, or null.
+        if let Some(info) = unsafe { frame_info.as_mut() } {
+            // The frame and document interfaces stay null: the application has no menus, toolbars or border space to negotiate.
+            // UNTESTED: the Windows control accepts null frame and document interfaces in every flow, though connect, resize, full screen, input and close were the only ones tried.
+            // Give the control a frame object if a flow that negotiates border space ever fails with it.
+            // The control still needs a frame window and a statement that the container has no accelerators.
+            // SAFETY: `parent` is the window that hosts the control.
+            let frame = unsafe { GetAncestor(self.parent, GA_ROOT) };
+            *info = OLEINPLACEFRAMEINFO {
+                cb: u32::try_from(size_of::<OLEINPLACEFRAMEINFO>()).unwrap_or_default(),
+                fMDIApp: false.into(),
+                hwndFrame: if frame.is_invalid() { self.parent } else { frame },
+                haccel: HACCEL::default(),
+                cAccelEntries: 0,
+            };
+        }
+        Ok(())
     }
 
     fn Scroll(&self, _extent: &SIZE) -> Result<()> {

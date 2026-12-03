@@ -17,6 +17,7 @@ use crate::cli::{self, Start};
 use crate::credentials;
 use crate::dialog;
 use crate::dialogs;
+use crate::engine::Engine;
 use crate::events::Event;
 use crate::files;
 use crate::form::Form;
@@ -29,6 +30,9 @@ pub(crate) const TITLE: &str = "Remote Desktop Connection";
 
 /// The preference that records whether ending a session asks first.
 const CONFIRM_END: &str = "ConfirmEnd";
+
+/// The preference that records which control hosts the session.
+const ENGINE_PREFERENCE: &str = "Engine";
 
 /// How often the connection bar checks the pointer, in milliseconds.
 const BAR_POLL_MS: u32 = 50;
@@ -66,7 +70,7 @@ enum Outcome {
     Entered,
     FullScreen(bool),
     Minimize,
-    Ended(Option<String>, Session),
+    Ended(Option<String>, Box<Session>),
 }
 
 pub(crate) struct Shell {
@@ -93,6 +97,8 @@ pub(crate) struct Shell {
     draining: Cell<bool>,
     /// Whether the user already heard that the control could not take the keyboard focus.
     focus_error_shown: Cell<bool>,
+    /// The control that hosts the next connection.
+    pub(crate) engine: Cell<Engine>,
 }
 
 thread_local! {
@@ -120,7 +126,13 @@ pub(crate) fn run(command: cli::Command) -> rustolonia::Result<()> {
                 Some(format!("The list of recent computers could not be read: {error}")),
             ),
         };
-        let messages = initial.messages.into_iter().chain(recent_error).collect::<Vec<_>>();
+        let (engine, engine_error) = initial_engine(command);
+        let messages = initial
+            .messages
+            .into_iter()
+            .chain(recent_error)
+            .chain(engine_error)
+            .collect::<Vec<_>>();
         let profile = initial.profile;
         let shell = Rc::new_cyclic(|weak: &Weak<Shell>| {
             let weak = Weak::clone(weak);
@@ -146,6 +158,7 @@ pub(crate) fn run(command: cli::Command) -> rustolonia::Result<()> {
                 pending: RefCell::new(VecDeque::new()),
                 draining: Cell::new(false),
                 focus_error_shown: Cell::new(false),
+                engine: Cell::new(engine),
             }
         });
 
@@ -195,6 +208,35 @@ struct Initial {
     messages: Vec<String>,
     /// Whether a file that was asked for was read, or none was asked for.
     readable: bool,
+}
+
+/// The control to host: the one the command line names, otherwise the saved choice, otherwise the linked IronRDP control.
+///
+/// A saved choice that cannot be read or understood falls back to the default and comes back as a message for the user.
+fn initial_engine(command: &cli::Command) -> (Engine, Option<String>) {
+    if let Some(engine) = command.engine {
+        return (engine, None);
+    }
+    match store::preference_text(ENGINE_PREFERENCE) {
+        Ok(None) => (Engine::default(), None),
+        Ok(Some(name)) => match Engine::from_switch_value(&name) {
+            Some(engine) => (engine, None),
+            None => (
+                Engine::default(),
+                Some(format!(
+                    "The saved control \"{name}\" is not known, so the {} is used.",
+                    Engine::default().label()
+                )),
+            ),
+        },
+        Err(error) => (
+            Engine::default(),
+            Some(format!(
+                "The saved choice of control could not be read, so the {} is used: {error}",
+                Engine::default().label()
+            )),
+        ),
+    }
 }
 
 fn initial_profile(command: &cli::Command) -> Initial {
@@ -359,7 +401,7 @@ impl Shell {
         self.generation.set(generation);
         let sender = self.events.clone();
         // The control stays out of sight until the server has accepted the sign-in.
-        let started = Control::new(parent, RECT::default(), move |event| {
+        let started = Control::new(self.engine.get(), parent, RECT::default(), move |event| {
             // The control calls this from inside its own methods, where an error cannot be reported or acted on.
             // A closed channel means the window is already shutting down.
             let _ = sender.send((generation, event));
@@ -381,7 +423,7 @@ impl Shell {
                     address: profile.address,
                     desktop,
                     full_screen: profile.full_screen,
-                    show_bar: profile.show_connection_bar,
+                    show_bar: profile.show_connection_bar && self.engine.get().shell_draws_connection_bar(),
                     smart_sizing: true,
                     notes,
                     errors: Vec::new(),
@@ -576,7 +618,7 @@ impl Shell {
                 }
             }
             Event::CertificateWarningShown => {
-                Outcome::Status("Waiting for a decision about the certificate".to_owned())
+                Outcome::Status("Waiting for a response to the security prompt".to_owned())
             }
             Event::FatalError { code } => {
                 session.errors.push(format!("fatal error {code}"));
@@ -604,7 +646,7 @@ impl Shell {
                 // A session that the user or this client ended needs no message, unless the control also reported an error.
                 let notice = (!ending.requested || reported).then_some(text);
                 match slot.take() {
-                    Some(ended) => Outcome::Ended(notice, ended),
+                    Some(ended) => Outcome::Ended(notice, Box::new(ended)),
                     None => Outcome::Nothing,
                 }
             }
@@ -717,8 +759,9 @@ impl Shell {
     pub(crate) fn show_connection_info(self: &Rc<Self>) {
         let text = match self.session.borrow().as_ref() {
             Some(session) => format!(
-                "Connected to {}.\nRequested desktop size: {} by {} pixels.\nSmart sizing: {}.",
+                "Connected to {}.\nControl: {}.\nRequested desktop size: {} by {} pixels.\nSmart sizing: {}.",
                 session.address,
+                session.control.describe(),
                 session.desktop.0,
                 session.desktop.1,
                 if session.smart_sizing { "on" } else { "off" },
@@ -772,6 +815,14 @@ impl Shell {
                 checked: self.full_screen.get(),
             });
         }
+        if self.mode.get_untracked() == Mode::Dialog {
+            // The control is fixed for the life of a session, so it is chosen between sessions.
+            items.extend(Engine::ALL.into_iter().map(|engine| MenuItem {
+                command: Command::UseEngine(engine),
+                label: engine.menu_label(),
+                checked: self.engine.get() == engine,
+            }));
+        }
         items.push(MenuItem {
             command: Command::About,
             label: "&About",
@@ -799,8 +850,24 @@ impl Shell {
             }
             Message::Command(Command::About) => dialogs::about(self),
             Message::Command(Command::Help) => dialogs::help(self),
+            Message::Command(Command::UseEngine(engine)) => self.choose_engine(engine),
             Message::Tick => self.bar_tick(),
             Message::Activated => self.focus_control(),
+        }
+    }
+
+    /// Picks the control for the next connection and remembers the choice for the next run.
+    fn choose_engine(self: &Rc<Self>, engine: Engine) {
+        if self.mode.get_untracked() != Mode::Dialog {
+            return;
+        }
+        self.engine.set(engine);
+        self.refresh_menu();
+        if let Err(error) = store::set_preference_text(ENGINE_PREFERENCE, engine.switch_value()) {
+            dialogs::message(
+                self,
+                &format!("The choice of control is used now but could not be saved: {error}"),
+            );
         }
     }
 

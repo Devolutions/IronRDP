@@ -1,7 +1,8 @@
 # IronRDP mstsc-style client
 
-A Windows-only Remote Desktop client with a [Rustolonia] window around the in-process `IronRDP.ActiveX` control.
-The client drives the control through the same `IMsRdpClient` automation interface that `mstsc.exe` uses.
+A Windows-only Remote Desktop client with a [Rustolonia] window around an in-process ActiveX control.
+The control is either the `IronRDP.ActiveX` control linked into the executable or the one in Windows' own `mstscax.dll`.
+The client drives either through the same `IMsRdpClient` automation interface that `mstsc.exe` uses.
 It builds to one executable that needs no registration, installer or companion files.
 
 ## Build
@@ -37,7 +38,7 @@ Keys the dialog does not edit survive a save.
 The computers you connect to are listed in the **Computer** box.
 
 The client keeps its own state under `%APPDATA%\IronRDP\mstsc\` and never writes to the registry key or `Default.rdp` of the stock client.
-`preferences.txt` there holds the `ConfirmEnd` and `PinConnectionBar` flags.
+`preferences.txt` there holds the `ConfirmEnd`, `PinConnectionBar` and `Engine` settings.
 
 A session opens in full screen by default.
 Rest the pointer on the top edge of the screen to reveal the connection bar, which can pin itself, minimize, restore and close.
@@ -55,7 +56,31 @@ An invalid gateway name keeps the gateway dialog open and focuses the name box.
 A failed or dropped connection shows one message that names the cause, such as a refused connection, a timeout or a lost connection.
 The message always ends with the numeric disconnect and extended reason codes, which are the only detail left when the control cannot describe the disconnect.
 
-The control is activated through its class factory inside the process, so nothing is registered in COM.
+Both controls are activated through their class factories inside the process, so nothing is registered in COM.
+
+## Control
+
+The IronRDP control is the default.
+Choose the Windows control from the window's system menu with **Use the Windows mstscax.dll**, or with `/engine:mstscax` for one run.
+The choice is saved as `Engine` in `preferences.txt` and applies to the next connection.
+**About** and the connection information name the control in use.
+
+The client loads `mstscax.dll` by name from the Windows system folder alone and creates the newest client class the library offers.
+It keeps the library loaded until every object it created is released, and leaves it mapped for the rest of the process if the library still reports a lock or object.
+If the library or its classes are missing, the client says so instead of connecting.
+
+The password goes to both controls through the published `IMsTscNonScriptable` password slot, because the Windows control has no password property to set by name.
+The controls are not interchangeable otherwise, and the client adapts to what each one does:
+
+| Behaviour | IronRDP control | Windows control |
+| --- | --- | --- |
+| Network Level Authentication | Turned on by the client. | Off until the client turns on `EnableCredSspSupport`, which it does, because a server that requires it otherwise fails with disconnect reason 2825. |
+| Failure text | The client asks for the failure and shows its own message. | The control never shows a failure itself, and the client shows its description. |
+| Rejected credentials | One failure message. | The control asks for the credentials again in a Windows security prompt, and the client reads "Waiting for a response to the security prompt" until it is answered. |
+| Connection bar | Drawn by the client. | Drawn by the control. `/nobbar` removes the pin and host name, and the minimize, restore and close buttons stay. |
+| Smart sizing | Scales evenly with bars at the sides. | Stretches to fill the window, so the aspect ratio can change. |
+
+When a control refuses a setting, the client lists it in a message as the session opens, with the error code if the control gives no description.
 
 ## Command line
 
@@ -69,7 +94,8 @@ A bare argument is an `.rdp` file to open.
 | `/w:<pixels>`, `/h:<pixels>` | Sets the desktop size and opens a window unless `/f` is also given. A lone value takes 800 wide or 600 high for the other, and values clamp to 200–8192. |
 | `/f`, `/fullscreen` | Starts in full screen. |
 | `/multimon` | Uses all monitors. |
-| `/nobbar` | Hides the connection bar in full screen. |
+| `/nobbar` | Hides the connection bar in full screen. The Windows control keeps its minimize, restore and close buttons. |
+| `/engine:<name>` | Uses `ironrdp` or `mstscax` for this run, over the saved choice. |
 | `/edit` | Opens the file in the dialog without connecting. It cannot be combined with `/public`. |
 | `/public` | Keeps the bitmap cache off and leaves the list of recent computers untouched, whatever a file or the **Experience** tab asks for. |
 | `/prompt` | Accepted for compatibility, because the Windows credential prompt always appears. |
@@ -113,8 +139,11 @@ The help and explanatory text is written for this project.
 - Failures of the security handshake, such as a rejected certificate or credentials, still reach the client as the control's generic text, because the control does not report a reason for them.
 - The Windows credential prompt cannot save credentials, so **Allow me to save credentials** is dimmed.
 - A session on several monitors, a remote desktop gateway and audio capture are passed to the control as asked, and only the single-monitor, direct-connection and playback paths were exercised.
-- The connection bar is a window of the client, not the control's, and it appears only on the primary screen.
-- The bar's buttons cannot take keyboard focus, and the bar has no connection quality indicator.
+- The connection bar is a window of the client with the IronRDP control, and a window of the control with the Windows control.
+  The client's bar appears only on the primary screen, and its buttons cannot take keyboard focus.
+- The client's bar has no connection quality indicator.
+- Both controls were exercised against a local server through connect, drawing, keyboard and mouse input, resize, smart sizing, full screen, disconnect, reconnect and the failure messages.
+  Certificate prompts, clipboard, drive redirection and the Windows control's multiple-monitor, gateway and audio paths were not.
 - The client does not reconnect on its own after a drop, and it has no Ctrl+Alt+Break or Ctrl+Alt+Home shortcut.
 - The client does not import the stock `Default.rdp` or its list of recent computers.
 - The window is centred on the primary screen when it leaves full screen, at 80% of that screen.
@@ -133,5 +162,8 @@ cargo clippy --locked --release -p ironrdp-mstsc
 
 Both commands need the `RUSTOLONIA_HOST_DIR` and `RUSTOLONIA_NO_DOWNLOAD=1` environment variables that `build-static.ps1` sets.
 Point `RUSTOLONIA_HOST_DIR` at the extracted host, which the script leaves in `target\rustolonia-host\<version>-win-x64-static`.
+
+The `ironrdp` crate's `server` example makes a local endpoint for trying both controls.
+It stops sending pictures to a client that negotiates audio, so test with `audiomode:i:2` in the `.rdp` file.
 
 [Rustolonia]: https://github.com/Devolutions/rustolonia

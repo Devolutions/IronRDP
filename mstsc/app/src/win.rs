@@ -17,6 +17,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_core::{HSTRING, PCWSTR, Result};
 
+use crate::engine::Engine;
+
 /// The identifier of the icon group that the build embeds in the executable.
 const ICON_GROUP_ID: usize = 1;
 const SUBCLASS_ID: usize = 1;
@@ -36,10 +38,19 @@ pub(crate) enum Command {
     FullScreen,
     About,
     Help,
+    /// Chooses the control that hosts the next connection.
+    UseEngine(Engine),
 }
 
 impl Command {
-    const ALL: [Self; 4] = [Self::SmartSizing, Self::FullScreen, Self::About, Self::Help];
+    const ALL: [Self; 6] = [
+        Self::SmartSizing,
+        Self::FullScreen,
+        Self::About,
+        Self::Help,
+        Self::UseEngine(Engine::IronRdp),
+        Self::UseEngine(Engine::Microsoft),
+    ];
 
     /// The menu identifier, a multiple of 16 because the system owns the low four bits.
     const fn id(self) -> usize {
@@ -48,6 +59,8 @@ impl Command {
             Self::FullScreen => 0x0110,
             Self::About => 0x0120,
             Self::Help => 0x0130,
+            Self::UseEngine(Engine::IronRdp) => 0x0140,
+            Self::UseEngine(Engine::Microsoft) => 0x0150,
         }
     }
 

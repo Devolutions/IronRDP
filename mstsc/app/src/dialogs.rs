@@ -200,21 +200,24 @@ fn panel(width: f64, height: f64) -> El<Canvas> {
 }
 
 pub(crate) fn about(shell: &Rc<Shell>) {
-    let body = panel(360.0, 150.0)
+    let body = panel(360.0, 170.0)
         .child(text(TITLE, 16.0, 16.0))
         .child(text(&format!("Version {}", env!("CARGO_PKG_VERSION")), 16.0, 38.0))
         .child(wrapped(
-            "A Windows-only connection client. The remote session is drawn by the IronRDP ActiveX control hosted \
-             inside this window.",
+            &format!(
+                "A Windows-only connection client. The remote session is drawn by an ActiveX control hosted inside \
+                 this window. Next connection: {}.",
+                shell.engine.get().label()
+            ),
             16.0,
             66.0,
             328.0,
         ));
-    modal(shell, "About", 360.0, 180.0, body, None);
+    modal(shell, "About", 360.0, 200.0, body, None);
 }
 
 pub(crate) fn help(shell: &Rc<Shell>) {
-    let body = panel(400.0, 220.0)
+    let body = panel(400.0, 240.0)
         .child(wrapped(
             "Type the name or address of a computer and choose Connect. You are asked for an account and a \
              password when the connection starts.",
@@ -237,12 +240,13 @@ pub(crate) fn help(shell: &Rc<Shell>) {
             368.0,
         ))
         .child(wrapped(
-            "Keys: F1 help, Ctrl+Tab and Ctrl+Shift+Tab switch tabs.",
+            "Keys: F1 help, Ctrl+Tab and Ctrl+Shift+Tab switch tabs. The system menu chooses the IronRDP control or \
+             the Windows mstscax.dll for the next connection.",
             16.0,
             158.0,
             368.0,
         ));
-    modal(shell, "Help", 400.0, 250.0, body, None);
+    modal(shell, "Help", 400.0, 270.0, body, None);
 }
 
 pub(crate) fn audio_settings(shell: &Rc<Shell>) {

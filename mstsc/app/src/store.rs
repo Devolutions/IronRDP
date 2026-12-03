@@ -98,21 +98,26 @@ fn preferences_path() -> io::Result<PathBuf> {
     Ok(config_directory()?.join("preferences.txt"))
 }
 
-/// Reads `name` from preference `text`, which holds one `name=0` or `name=1` per line.
-fn flag_in(text: &str, name: &str) -> Option<bool> {
+/// Reads `name` from preference `text`, which holds one `name=value` per line, the last one winning.
+fn value_in<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     text.lines()
         .filter_map(|line| line.split_once('='))
         .rev()
         .find(|(key, _)| key.trim().eq_ignore_ascii_case(name))
-        .and_then(|(_, value)| match value.trim() {
-            "0" => Some(false),
-            "1" => Some(true),
-            _ => None,
-        })
+        .map(|(_, value)| value.trim())
+}
+
+/// Reads a `name=0` or `name=1` line.
+fn flag_in(text: &str, name: &str) -> Option<bool> {
+    match value_in(text, name)? {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    }
 }
 
 /// Returns `text` with `name` set, replacing an earlier value and keeping every other line.
-fn with_flag(text: &str, name: &str, value: bool) -> String {
+fn with_value(text: &str, name: &str, value: &str) -> String {
     let mut lines = text
         .lines()
         .filter(|line| {
@@ -121,30 +126,45 @@ fn with_flag(text: &str, name: &str, value: bool) -> String {
         })
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    lines.push(format!("{name}={}", u8::from(value)));
+    lines.push(format!("{name}={value}"));
     lines.join("\n")
+}
+
+fn with_flag(text: &str, name: &str, value: bool) -> String {
+    with_value(text, name, if value { "1" } else { "0" })
+}
+
+fn read_preferences() -> io::Result<String> {
+    match std::fs::read_to_string(preferences_path()?) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(String::new()),
+        other => other,
+    }
+}
+
+fn write_preferences(text: &str) -> io::Result<()> {
+    let path = preferences_path()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, text)
 }
 
 /// Reads a setting that only this client keeps, so stock `mstsc` state is never touched.
 pub(crate) fn preference_flag(name: &str, default: bool) -> io::Result<bool> {
-    match std::fs::read_to_string(preferences_path()?) {
-        Ok(text) => Ok(flag_in(&text, name).unwrap_or(default)),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(default),
-        Err(error) => Err(error),
-    }
+    Ok(flag_in(&read_preferences()?, name).unwrap_or(default))
 }
 
 pub(crate) fn set_preference_flag(name: &str, value: bool) -> io::Result<()> {
-    let path = preferences_path()?;
-    let current = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error),
-    };
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, with_flag(&current, name, value))
+    write_preferences(&with_flag(&read_preferences()?, name, value))
+}
+
+/// Reads a text setting that only this client keeps.
+pub(crate) fn preference_text(name: &str) -> io::Result<Option<String>> {
+    Ok(value_in(&read_preferences()?, name).map(str::to_owned))
+}
+
+pub(crate) fn set_preference_text(name: &str, value: &str) -> io::Result<()> {
+    write_preferences(&with_value(&read_preferences()?, name, value))
 }
 
 /// The computers connected to before, newest first.
@@ -226,6 +246,14 @@ mod tests {
         assert_eq!(flag_in(&text, "PinBar"), Some(true));
         assert_eq!(flag_in(&text, "Missing"), None);
         assert_eq!(flag_in("ConfirmClose=maybe", "ConfirmClose"), None);
+    }
+
+    #[test]
+    fn a_text_preference_replaces_its_old_value_and_leaves_flags_alone() {
+        let text = with_value("PinBar=1\nEngine=ironrdp", "Engine", "mstscax");
+        assert_eq!(value_in(&text, "engine"), Some("mstscax"));
+        assert_eq!(flag_in(&text, "PinBar"), Some(true));
+        assert_eq!(value_in(&text, "Missing"), None);
     }
 
     #[test]

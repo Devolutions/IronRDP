@@ -8,6 +8,7 @@ mod cli;
 mod credentials;
 mod dialog;
 mod dialogs;
+mod engine;
 mod events;
 mod files;
 mod form;

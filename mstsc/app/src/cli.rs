@@ -3,6 +3,7 @@
 use core::fmt;
 use std::path::PathBuf;
 
+use crate::engine::Engine;
 use crate::profile::{GatewayUsage, MAX_DESKTOP_SIZE, MIN_DESKTOP_SIZE, Profile};
 
 /// The size a missing `/w` or `/h` falls back to when only the other one is given.
@@ -72,6 +73,8 @@ pub(crate) struct Command {
     pub(crate) multimon: bool,
     pub(crate) hide_bar: bool,
     pub(crate) public: bool,
+    /// The control to host for this run, instead of the saved choice.
+    pub(crate) engine: Option<Engine>,
     /// Switches that are understood but not available here.
     pub(crate) unsupported: Vec<String>,
 }
@@ -97,12 +100,13 @@ impl fmt::Display for UsageError {
 
 /// The text that explains the switches, shown with every command line error.
 pub(crate) const USAGE: &str = "Usage: ironrdp-mstsc [<file.rdp>] [/v:<computer>[:<port>]] [/g:<gateway>] [/f] \
-    [/w:<width> /h:<height>] [/multimon] [/noBBar] [/public] [/prompt] [/edit <file.rdp>]\n\n\
+    [/w:<width> /h:<height>] [/multimon] [/noBBar] [/public] [/prompt] [/engine:ironrdp|mstscax] [/edit <file.rdp>]\n\n\
     Giving a file or a computer connects at once, and /edit opens the file in the dialog instead.\n\
     A width without a height (or the reverse) is completed with 800 by 600, and sizes are kept between 200 and 8192.\n\
     A width and height make the window a normal window unless /f is given.\n\
     /public turns off the saved bitmap cache and does not remember the computer.\n\
-    /prompt is accepted because the sign-in prompt always appears.";
+    /prompt is accepted because the sign-in prompt always appears.\n\
+    /engine picks the control that draws the session for this run: the IronRDP control built into this program, or mstscax.dll from Windows.";
 
 impl Command {
     pub(crate) fn parse<I>(args: I) -> Result<Self, UsageError>
@@ -155,6 +159,13 @@ impl Command {
                 "multimon" => command.multimon = true,
                 "nobbar" => command.hide_bar = true,
                 "public" => command.public = true,
+                "engine" => {
+                    let name = value("The /engine switch needs ironrdp or mstscax.")?;
+                    command.engine = Some(
+                        Engine::from_switch_value(&name)
+                            .ok_or(UsageError::Value("The /engine switch accepts ironrdp or mstscax."))?,
+                    );
+                }
                 // The sign-in prompt is always shown, which is all /prompt asks for.
                 "prompt" => {}
                 other if UNSUPPORTED_FLAGS.contains(&other) => command.unsupported.push(format!("/{other}")),
@@ -316,6 +327,21 @@ mod tests {
         let command = parse(&["/v:host", "/shadow:3", "/admin", "/span"]).expect("parse");
         assert_eq!(command.unsupported, ["/shadow", "/admin", "/span"]);
         assert_eq!(command.file, None);
+    }
+
+    #[test]
+    fn the_engine_switch_names_one_of_the_two_controls() {
+        assert_eq!(parse(&[]).expect("parse").engine, None);
+        assert_eq!(
+            parse(&["/engine:mstscax"]).expect("parse").engine,
+            Some(Engine::Microsoft)
+        );
+        assert_eq!(
+            parse(&["/ENGINE", "IronRDP"]).expect("parse").engine,
+            Some(Engine::IronRdp)
+        );
+        assert!(matches!(parse(&["/engine:rdp"]), Err(UsageError::Value(_))));
+        assert!(matches!(parse(&["/engine"]), Err(UsageError::Value(_))));
     }
 
     #[test]

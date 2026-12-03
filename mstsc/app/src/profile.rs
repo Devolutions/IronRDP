@@ -482,6 +482,27 @@ pub(crate) fn is_valid_server_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_'))
 }
 
+/// Splits a name accepted by [`is_valid_server_name`] into the host and the port it carries, if any.
+///
+/// An IPv6 literal comes back without its brackets, which is how both controls take it in `Server`.
+pub(crate) fn split_server_address(name: &str) -> (String, Option<u16>) {
+    let name = name.trim();
+    if name.starts_with('[') {
+        if let Ok(address) = name.parse::<core::net::SocketAddrV6>() {
+            return (address.ip().to_string(), Some(address.port()));
+        }
+        let literal = name.trim_start_matches('[').trim_end_matches(']');
+        return (literal.to_owned(), None);
+    }
+    match name.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') => match port.parse::<u16>() {
+            Ok(port) => (host.to_owned(), Some(port)),
+            Err(_) => (name.to_owned(), None),
+        },
+        _ => (name.to_owned(), None),
+    }
+}
+
 /// `.rdp` features that are neither modelled nor available through the control.
 const UNSUPPORTED_FLAGS: &[(&str, &str)] = &[
     ("remoteapplicationmode", "RemoteApp launching"),
@@ -591,6 +612,19 @@ mod tests {
             &"a".repeat(257),
         ] {
             assert!(!is_valid_server_name(invalid), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn a_port_in_the_address_is_split_from_the_host() {
+        for (address, host, port) in [
+            ("gw", "gw", None),
+            ("gw:3390", "gw", Some(3390)),
+            (" 10.0.0.1:443 ", "10.0.0.1", Some(443)),
+            ("[::1]", "::1", None),
+            ("[::1]:3390", "::1", Some(3390)),
+        ] {
+            assert_eq!(split_server_address(address), (host.to_owned(), port), "{address}");
         }
     }
 

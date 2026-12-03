@@ -1,12 +1,14 @@
-//! In-process activation and hosting of the IronRDP ActiveX control.
+//! In-process activation and hosting of an ActiveX Remote Desktop client control.
 //!
-//! The control crate is linked into the executable, so its class factory is called directly and no registration is involved.
+//! The control is either the IronRDP control that is linked into the executable or the one in the Windows `mstscax.dll`.
+//! Both are created through their class factories, so no registration is involved.
+//! Both are driven through the same `IMsRdpClient10` interfaces, and the few members that only one of them has are gated by [`Engine`].
 
 use core::ffi::c_void;
 use core::ptr;
 
 use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::System::Com::{IClassFactory, IConnectionPoint, IConnectionPointContainer, IDispatch};
+use windows::Win32::System::Com::{IConnectionPoint, IConnectionPointContainer, IDispatch};
 use windows::Win32::System::Ole::{
     IOleClientSite, IOleInPlaceActiveObject, IOleInPlaceObject, IOleObject, OLECLOSE_NOSAVE, OLEIVERB_INPLACEACTIVATE,
 };
@@ -15,17 +17,15 @@ use windows_core::{BSTR, ComObject, Error, GUID, HRESULT, IUnknown, Interface as
 
 use crate::automation::Automation;
 use crate::credentials::Credentials;
+use crate::engine::{Engine, Module};
 use crate::events::{Event, EventSink, IMsTscAxEvents};
 use crate::holder::Holder;
-use crate::profile::{ConnectionType, GatewayUsage, Profile};
+use crate::profile::{ConnectionType, GatewayUsage, Profile, split_server_address};
 use crate::reasons;
 use crate::site::Site;
 
-/// `IronRDP.ActiveX` class identifier.
-const CLSID_IRONRDP_ACTIVEX: GUID = GUID::from_u128(0x5D3E_2B4C_6860_462E_8E9D_0C4D_2B09_4C5F);
-
-/// `IMsRdpClient10`, the newest published client interface.
-const IID_IMSRDPCLIENT10: GUID = GUID::from_u128(0x7ED9_2C39_EB38_4927_A70A_708A_C5A5_9321);
+/// `IMsTscNonScriptable`, which takes the password through its vtable only.
+const IID_NON_SCRIPTABLE: GUID = GUID::from_u128(0xC1E6_743A_41C1_4A74_832A_0DD0_6C1C_7A0E);
 
 /// `IMsRdpClientNonScriptable5`, which publishes `UseMultimon` through its vtable only.
 const IID_NON_SCRIPTABLE5: GUID = GUID::from_u128(0x4F69_96D5_D7B1_412C_B0FF_0637_1856_6907);
@@ -36,8 +36,8 @@ const IID_EXTENDED_SETTINGS: GUID = GUID::from_u128(0x302D_8188_0052_4807_806A_3
 /// Vtable slots: `IUnknown`, then `IMsTscNonScriptable` through `IMsRdpClientNonScriptable4` (10 + 2 + 2 + 20 + 16 methods).
 const SLOT_PUT_USE_MULTIMON: usize = 53;
 const SLOT_GET_USE_MULTIMON: usize = 54;
-/// The first method after `IUnknown`.
-const SLOT_PUT_PROPERTY: usize = 3;
+/// The first method after `IUnknown`: `put_Property` of `IMsRdpExtendedSettings` and `put_ClearTextPassword` of `IMsTscNonScriptable`.
+const SLOT_FIRST_METHOD: usize = 3;
 
 /// The control retries a dropped connection 20 times by default; `mstsc` retries 5 times.
 const MAX_RECONNECT_ATTEMPTS: i32 = 5;
@@ -54,6 +54,9 @@ pub(crate) struct Ending {
 
 /// One hosted control: its OLE site, event connection, and automation surface.
 pub(crate) struct Control {
+    engine: Engine,
+    /// Which class of the library was created, for diagnostics.
+    class: &'static str,
     automation: Automation,
     client: IDispatch,
     ole: IOleObject,
@@ -61,17 +64,24 @@ pub(crate) struct Control {
     site: ComObject<Site>,
     client_site: IOleClientSite,
     connection: Option<(IConnectionPoint, u32)>,
-    /// Declared last so the control's window is gone before the window that parents it.
+    /// Declared after every field that holds an interface of the control, so the control's code outlives all of them.
     holder: Holder,
+    /// Declared last: the window the holder destroys is served by the library, and so is every release above.
+    #[expect(
+        dead_code,
+        reason = "held only so the library stays loaded until the control is gone"
+    )]
+    module: Option<Module>,
 }
 
 impl Control {
     /// Creates the control inside `parent` at `rect`, in the client coordinates of `parent`, and subscribes `on_event` to its events.
     ///
     /// `on_event` runs on the calling thread while the control is executing a call, so it must not call back into the control.
-    pub(crate) fn new(parent: HWND, rect: RECT, on_event: impl Fn(Event) + 'static) -> Result<Self> {
+    pub(crate) fn new(engine: Engine, parent: HWND, rect: RECT, on_event: impl Fn(Event) + 'static) -> Result<Self> {
+        // `module` comes first so it is released last, after the holder's window and every interface of the control.
+        let crate::engine::Hosted { module, class, client } = engine.activate()?;
         let holder = Holder::new(parent, rect)?;
-        let client = create_client()?;
         let ole: IOleObject = client.cast()?;
         let in_place: IOleInPlaceObject = client.cast()?;
         let site = ComObject::new(Site::new(holder.hwnd(), local_rect(rect)));
@@ -87,6 +97,8 @@ impl Control {
         let cookie = unsafe { point.Advise(&sink)? };
 
         Ok(Self {
+            engine,
+            class,
             automation: Automation::new(client.clone()),
             client,
             ole,
@@ -95,7 +107,23 @@ impl Control {
             client_site,
             connection: Some((point, cookie)),
             holder,
+            module,
         })
+    }
+
+    /// The control this client hosts and the version it reports, such as "Windows mstscax.dll 10.0.26100 (version 12)".
+    pub(crate) fn describe(&self) -> String {
+        let version = self
+            .automation
+            .get("Version")
+            .ok()
+            .and_then(|value| BSTR::try_from(&value).ok())
+            .map(|text| text.to_string())
+            .filter(|text| !text.is_empty());
+        match version {
+            Some(version) => format!("{} {version} ({})", self.engine.label(), self.class),
+            None => format!("{} ({})", self.engine.label(), self.class),
+        }
     }
 
     /// Applies the profile and the credentials, which the control accepts only while disconnected.
@@ -110,10 +138,13 @@ impl Control {
         smart_sizing: bool,
     ) -> Result<Vec<String>> {
         let control = &self.automation;
-        control.put("Server", profile.address.trim())?;
+        // Both controls take the port apart from the host, as `mstsc` does.
+        let (host, port) = split_server_address(&profile.address);
+        control.put("Server", host.as_str())?;
         control.put("UserName", credentials.user_name.as_str())?;
         control.put("Domain", credentials.domain.as_str())?;
-        control.put("IronRdpPassword", credentials.password())?;
+        // The published password member is not scriptable, and it is the only one the Windows control has.
+        self.put_password(credentials.password())?;
         control.put("DesktopWidth", desktop_size.0)?;
         control.put("DesktopHeight", desktop_size.1)?;
         control.put("ColorDepth", profile.color_depth.control_bits())?;
@@ -122,6 +153,9 @@ impl Control {
             u32::try_from(profile.server_authentication.level()).unwrap_or(2),
         )?;
         let advanced = control.object("AdvancedSettings")?;
+        if let Some(port) = port {
+            advanced.put("RDPPort", i32::from(port))?;
+        }
         // The shell owns the full-screen transition: the control only asks for it.
         advanced.put("ContainerHandledFullScreen", 1i32)?;
 
@@ -132,9 +166,14 @@ impl Control {
             }
         };
 
+        // The Windows control leaves Network Level Authentication off until its container turns it on, as `mstsc` does.
+        note(advanced.put("EnableCredSspSupport", true));
         note(advanced.put("SmartSizing", smart_sizing));
-        // The shell draws its own connection bar, so the control's bar stays off.
-        note(advanced.put("DisplayConnectionBar", false));
+        // The shell draws its own connection bar over the IronRDP control, whereas the Windows control brings its own.
+        note(advanced.put(
+            "DisplayConnectionBar",
+            profile.show_connection_bar && !self.engine.shell_draws_connection_bar(),
+        ));
         note(advanced.put("GrabFocusOnConnect", true));
         note(advanced.put("Compress", 1i32));
         note(advanced.put("BitmapPersistence", i32::from(profile.persistent_cache)));
@@ -170,8 +209,10 @@ impl Control {
 
         // The control shares the device location by default, which the dialog has no control for, so it is switched off here.
         note(self.put_extended("EnableLocationRedirection", false));
-        // The shell reports every disconnect itself, so the control must not show a second failure dialog.
-        note(self.put_extended("IronRdpHostReportsFailures", true));
+        if self.engine.needs_failure_opt_in() {
+            // The shell reports every disconnect itself, so the control must not show a second failure dialog.
+            note(self.put_extended("IronRdpHostReportsFailures", true));
+        }
         note(self.put_multimon(profile.use_multimon));
         Ok(notes)
     }
@@ -283,7 +324,13 @@ impl Control {
     /// Sets a setting that the control accepts by name only.
     fn put_extended(&self, name: &str, value: bool) -> Result<()> {
         let settings = VtableInterface::new(&self.client, &IID_EXTENDED_SETTINGS)?;
-        settings.put_property(SLOT_PUT_PROPERTY, name, value)
+        settings.put_property(SLOT_FIRST_METHOD, name, value)
+    }
+
+    /// Sets the password through `IMsTscNonScriptable::put_ClearTextPassword`.
+    fn put_password(&self, password: &str) -> Result<()> {
+        let credentials = VtableInterface::new(&self.client, &IID_NON_SCRIPTABLE)?;
+        credentials.put_text(SLOT_FIRST_METHOD, password)
     }
 
     /// Turns multiple-monitor sessions on or off, then reads the value back to prove the right vtable entry was called.
@@ -369,6 +416,15 @@ impl VtableInterface {
         Ok(value)
     }
 
+    fn put_text(&self, slot: usize, text: &str) -> Result<()> {
+        type Method = unsafe extern "system" fn(*mut c_void, *const u16) -> HRESULT;
+        // SAFETY: the slot holds the method with this signature, as the caller's slot constants state.
+        let method = unsafe { self.entry(slot).cast::<Method>().read() };
+        let text = BSTR::from(text);
+        // SAFETY: the object and the string are valid for the call.
+        unsafe { method(self.0.as_raw(), text.as_ptr()) }.ok()
+    }
+
     fn put_property(&self, slot: usize, name: &str, value: bool) -> Result<()> {
         type Method = unsafe extern "system" fn(*mut c_void, *const u16, *mut VARIANT) -> HRESULT;
         // SAFETY: the slot holds the method with this signature, as the caller's slot constants state.
@@ -388,22 +444,4 @@ fn local_rect(rect: RECT) -> RECT {
         right: rect.right - rect.left,
         bottom: rect.bottom - rect.top,
     }
-}
-
-/// Creates the control and returns it as an `IMsRdpClient10` dispatch interface.
-pub(crate) fn create_client() -> Result<IDispatch> {
-    let mut raw = ptr::null_mut();
-    // SAFETY: both identifiers outlive the call and `raw` receives one factory reference.
-    unsafe { ironrdpax::DllGetClassObject(&CLSID_IRONRDP_ACTIVEX, &IClassFactory::IID, &mut raw) }.ok()?;
-    // SAFETY: a successful call transferred ownership of one `IClassFactory` reference.
-    let factory = unsafe { IClassFactory::from_raw(raw) };
-    // SAFETY: the factory is a live in-process object and there is no outer unknown.
-    let client: IDispatch = unsafe { factory.CreateInstance(None)? };
-    // The control must answer for the interface it is driven through.
-    let mut client10 = ptr::null_mut();
-    // SAFETY: `client10` receives one interface reference on success.
-    unsafe { client.query(&IID_IMSRDPCLIENT10, &mut client10) }.ok()?;
-    // SAFETY: a successful query transferred ownership of one reference.
-    drop(unsafe { IUnknown::from_raw(client10) });
-    Ok(client)
 }
