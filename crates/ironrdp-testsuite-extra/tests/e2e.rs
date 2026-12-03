@@ -317,11 +317,7 @@ struct ScratchDir(std::path::PathBuf);
 
 impl ScratchDir {
     fn new(name: &str) -> Self {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("{name}-{}-{nanos}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("{name}-{}", uuid::Uuid::new_v4()));
         // `create_dir`, not `create_dir_all`: a path that already exists fails the test instead of being reused.
         std::fs::create_dir(&path).unwrap();
         Self(path)
@@ -334,11 +330,11 @@ impl Drop for ScratchDir {
     }
 }
 
-// oracle: spec RFC 7468 §2 (a PEM block is the base64 of the DER between its labels), decoded by `pem_body`
+// oracle: spec RFC 7468 §2 and §3 (a PEM block is the base64 of the DER between its labels), decoded by `pem_body`
 // oracle: mutant init_from_paths reading PEM only from files with a .pem extension
 #[test]
 fn tls_identity_reads_pem_files_whatever_their_extension() {
-    let certs = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/certs");
+    let certs = cert_fixtures();
     let cert_pem = std::fs::read_to_string(certs.join("server-cert.pem")).unwrap();
     let key_pem = std::fs::read_to_string(certs.join("server-key.pem")).unwrap();
     let dir = ScratchDir::new("ironrdp-tls-identity");
@@ -353,6 +349,48 @@ fn tls_identity_reads_pem_files_whatever_their_extension() {
     assert_eq!(identity.priv_key.secret_der(), pem_body(&key_pem).as_slice());
     // rustls checks that the key belongs to the certificate.
     identity.make_acceptor().unwrap();
+}
+
+/// The test certificate fixtures directory.
+fn cert_fixtures() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/certs")
+}
+
+// oracle: spec RFC 7468 §2 and §3 (a PEM block is the base64 of the DER between its labels), decoded by `pem_body`
+// oracle: mutant init_from_paths reading only PKCS#8 keys
+#[rstest::rstest]
+#[case::pkcs1("server-key-pkcs1.pem", "RSA PRIVATE KEY")]
+#[case::sec1("ec-key-sec1.pem", "EC PRIVATE KEY")]
+fn tls_identity_reads_pkcs1_and_sec1_keys(#[case] file: &str, #[case] label: &str) {
+    let key_pem = std::fs::read_to_string(cert_fixtures().join(file)).unwrap();
+    assert!(key_pem.starts_with(&format!("-----BEGIN {label}-----")));
+
+    let identity =
+        TlsIdentityCtx::init_from_paths(&cert_fixtures().join("server-cert.pem"), &cert_fixtures().join(file)).unwrap();
+
+    assert_eq!(identity.priv_key.secret_der(), pem_body(&key_pem).as_slice());
+}
+
+// oracle: mutant init_from_paths mapping read failures to ServerErrorKind::Io, or a missing certificate to Custom
+#[test]
+fn tls_identity_errors_have_the_documented_kinds() {
+    let dir = ScratchDir::new("ironrdp-tls-identity-errors");
+    let (cert, key, empty) = (
+        cert_fixtures().join("server-cert.pem"),
+        cert_fixtures().join("server-key.pem"),
+        dir.0.join("empty.pem"),
+    );
+    std::fs::write(&empty, "").unwrap();
+    let error = |cert: &Path, key: &Path| match TlsIdentityCtx::init_from_paths(cert, key) {
+        Ok(_) => panic!("loading {} and {} succeeded", cert.display(), key.display()),
+        Err(error) => error,
+    };
+
+    let missing = dir.0.join("missing.pem");
+    assert!(matches!(error(&missing, &key).kind(), server::ServerErrorKind::Custom));
+    assert!(matches!(error(&cert, &missing).kind(), server::ServerErrorKind::Custom));
+    assert!(matches!(error(&cert, &empty).kind(), server::ServerErrorKind::Custom));
+    assert!(matches!(error(&empty, &key).kind(), server::ServerErrorKind::Reason(_)));
 }
 
 fn server_for_handle_tests(connection_handler: Option<Box<dyn server::ConnectionHandler>>) -> RdpServer {

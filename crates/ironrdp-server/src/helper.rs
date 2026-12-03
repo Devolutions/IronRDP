@@ -17,9 +17,16 @@ pub struct TlsIdentityCtx {
 impl TlsIdentityCtx {
     /// A constructor to create a `TlsIdentityCtx` from the given certificate and key paths.
     ///
-    /// Both files are read as PEM, whatever their extension.
-    /// The key may be PKCS#8, PKCS#1 or SEC1.
-    /// Errors reading or parsing either file are [`crate::ServerErrorKind::Custom`].
+    /// Both files are read as PEM ([RFC 7468]), whatever their extension.
+    /// The key may be PKCS#8 ([RFC 5208]), PKCS#1 ([RFC 8017]) or SEC1 ([RFC 5915]).
+    /// A file that cannot be read or parsed gives [`crate::ServerErrorKind::Custom`].
+    /// A certificate file without a certificate, or a certificate whose public key is not a whole number of bytes,
+    /// gives [`crate::ServerErrorKind::Reason`].
+    ///
+    /// [RFC 7468]: https://www.rfc-editor.org/rfc/rfc7468
+    /// [RFC 5208]: https://www.rfc-editor.org/rfc/rfc5208
+    /// [RFC 8017]: https://www.rfc-editor.org/rfc/rfc8017
+    /// [RFC 5915]: https://www.rfc-editor.org/rfc/rfc5915
     pub fn init_from_paths(cert_path: &Path, key_path: &Path) -> ServerResult<Self> {
         let certs = CertificateDer::pem_file_iter(cert_path)
             .map_err(|e| ServerError::custom("reading server cert", e))?
