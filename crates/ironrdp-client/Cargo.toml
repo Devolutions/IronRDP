@@ -52,7 +52,7 @@ qoiz = ["qoiz-zstd"]
 qoiz-zrip = ["ironrdp-connector/qoiz", "ironrdp-session/qoiz-zrip"]
 qoiz-zstd = ["ironrdp-connector/qoiz", "ironrdp-session/qoiz-zstd"]
 dvc-pipe-proxy = ["dep:ironrdp-dvc-pipe-proxy"]
-dvc-com-plugin = ["dep:ironrdp-dvc-com-plugin"]
+dvc-com-plugin = ["dep:ironrdp-dvc-com-plugin", "dep:windows"]
 # Prefer System32\webauthn.dll via the DVC COM plugin host (MSTSC parity / hash-only hosts).
 # Keep the pure-Rust RDPEWA path as a fallback when the COM plugin is unavailable.
 webauthn = ["dep:ironrdp-rdpewa", "dep:ironrdp-rdpewa-native", "dvc-com-plugin"]
@@ -210,6 +210,7 @@ windows = { version = "0.62", features = [
     "Security_Credentials",
     "Win32_Foundation",
     "Win32_System_Console",
+    "Win32_System_Registry",
     "Win32_System_WinRT",
     "Win32_UI_WindowsAndMessaging",
 ], optional = true }

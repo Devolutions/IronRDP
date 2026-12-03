@@ -807,6 +807,17 @@ pub trait PropertySetExt {
     /// Removes the `ironrdp_dvcplugin` property.
     fn clear_dvc_plugins(&mut self);
 
+    /// Client add-ins to load by name, comma-separated, as `mstsc /plugin:NAME` and
+    /// `msrdc /plugin:NAME` take them: each names a subkey of the `OptionalAddIns` registry key
+    /// whose `Name` value is the DLL path; Windows only (`ironrdp_optionaladdin`).
+    fn optional_addins(&self) -> impl Iterator<Item = &str>;
+    /// Sets the `ironrdp_optionaladdin` property from add-in names.
+    fn set_optional_addins<'a, T>(&mut self, names: T)
+    where
+        T: IntoIterator<Item = &'a str>;
+    /// Removes the `ironrdp_optionaladdin` property.
+    fn clear_optional_addins(&mut self);
+
     /// Enable the QOI bitmap codec (`ironrdp_qoi`).
     fn enable_qoi(&self) -> Option<bool>;
     /// Sets the `ironrdp_qoi` property.
@@ -1475,6 +1486,25 @@ impl PropertySetExt for PropertySet {
 
     fn clear_dvc_plugins(&mut self) {
         self.remove("ironrdp_dvcplugin");
+    }
+
+    fn optional_addins(&self) -> impl Iterator<Item = &str> {
+        self.get::<&str>("ironrdp_optionaladdin")
+            .into_iter()
+            .flat_map(|value| value.split(','))
+            .filter(|name| !name.is_empty())
+    }
+
+    fn set_optional_addins<'a, T>(&mut self, names: T)
+    where
+        T: IntoIterator<Item = &'a str>,
+    {
+        let value = names.into_iter().collect::<Vec<_>>().join(",");
+        self.insert("ironrdp_optionaladdin", value);
+    }
+
+    fn clear_optional_addins(&mut self) {
+        self.remove("ironrdp_optionaladdin");
     }
 
     fn enable_qoi(&self) -> Option<bool> {
