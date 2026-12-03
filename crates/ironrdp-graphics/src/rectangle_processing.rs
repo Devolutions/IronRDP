@@ -20,46 +20,69 @@ impl Region {
     }
 
     pub fn union_rectangle(&mut self, rectangle: InclusiveRectangle) {
+        // The band algorithm compares edges as half-open intervals, while `InclusiveRectangle`
+        // includes its right and bottom edges. Run it on exclusive coordinates instead. Clipping to
+        // `u16::MAX - 1` keeps the `+ 1` conversion from overflowing.
+        let Some(mut rectangle) = clip_for_exclusive(&rectangle) else {
+            return;
+        };
+
         if self.rectangles.is_empty() {
             *self = Self::from(rectangle);
-        } else {
-            let mut dst = Vec::with_capacity(self.rectangles.len() + 1);
-
-            handle_rectangle_higher_relative_to_extents(&rectangle, &self.extents, &mut dst);
-
-            // treat possibly overlapping region
-            let bands = split_bands(self.rectangles.as_slice());
-            let mut bands = bands.as_slice();
-            while let Some((band, bands_new)) = bands.split_first() {
-                bands = bands_new;
-
-                let top_inter_band = if band[0].bottom <= rectangle.top
-                    || rectangle.bottom <= band[0].top
-                    || rectangle_in_band(band, &rectangle)
-                {
-                    // `rectangle` is lower, higher, or in the current band
-                    dst.extend_from_slice(band);
-
-                    rectangle.top
-                } else {
-                    handle_rectangle_that_overlaps_band(&rectangle, band, &mut dst);
-
-                    band[0].bottom
-                };
-
-                if !bands.is_empty() {
-                    let next_band = bands[0];
-                    handle_rectangle_between_bands(&rectangle, band, next_band, &mut dst, top_inter_band);
-                }
-            }
-
-            handle_rectangle_lower_relative_to_extents(&rectangle, &self.extents, &mut dst);
-
-            self.rectangles = dst;
-            self.extents = self.extents.union(&rectangle);
-
-            self.simplify();
+            return;
         }
+
+        self.rectangles = self.rectangles.iter().filter_map(clip_for_exclusive).collect();
+        self.extents = InclusiveRectangle::union_all(&self.rectangles);
+
+        self.rectangles.iter_mut().for_each(to_exclusive);
+        to_exclusive(&mut self.extents);
+        to_exclusive(&mut rectangle);
+
+        self.union_exclusive_rectangle(&rectangle);
+
+        self.rectangles.iter_mut().for_each(to_inclusive);
+        to_inclusive(&mut self.extents);
+    }
+
+    /// Band algorithm working on half-open coordinates (`right` and `bottom` are exclusive).
+    fn union_exclusive_rectangle(&mut self, rectangle: &InclusiveRectangle) {
+        let mut dst = Vec::with_capacity(self.rectangles.len() + 1);
+
+        handle_rectangle_higher_relative_to_extents(rectangle, &self.extents, &mut dst);
+
+        // treat possibly overlapping region
+        let bands = split_bands(self.rectangles.as_slice());
+        let mut bands = bands.as_slice();
+        while let Some((band, bands_new)) = bands.split_first() {
+            bands = bands_new;
+
+            let top_inter_band = if band[0].bottom <= rectangle.top
+                || rectangle.bottom <= band[0].top
+                || rectangle_in_band(band, rectangle)
+            {
+                // `rectangle` is lower, higher, or in the current band
+                dst.extend_from_slice(band);
+
+                rectangle.top
+            } else {
+                handle_rectangle_that_overlaps_band(rectangle, band, &mut dst);
+
+                band[0].bottom
+            };
+
+            if !bands.is_empty() {
+                let next_band = bands[0];
+                handle_rectangle_between_bands(rectangle, band, next_band, &mut dst, top_inter_band);
+            }
+        }
+
+        handle_rectangle_lower_relative_to_extents(rectangle, &self.extents, &mut dst);
+
+        self.rectangles = dst;
+        self.extents = self.extents.union(rectangle);
+
+        self.simplify();
     }
 
     #[must_use]
@@ -140,6 +163,29 @@ impl From<InclusiveRectangle> for Region {
             rectangles: vec![r],
         }
     }
+}
+
+/// Clips to `0..=u16::MAX - 1` on both axes so that `to_exclusive` cannot overflow.
+// shortcut: pixels on row/column 65535 are dropped, upgrade if coordinates that large are ever used.
+fn clip_for_exclusive(r: &InclusiveRectangle) -> Option<InclusiveRectangle> {
+    const MAX: u16 = u16::MAX - 1;
+
+    (r.left <= MAX && r.top <= MAX).then(|| InclusiveRectangle {
+        left: r.left,
+        top: r.top,
+        right: min(r.right, MAX),
+        bottom: min(r.bottom, MAX),
+    })
+}
+
+fn to_exclusive(r: &mut InclusiveRectangle) {
+    r.right += 1;
+    r.bottom += 1;
+}
+
+fn to_inclusive(r: &mut InclusiveRectangle) {
+    r.right -= 1;
+    r.bottom -= 1;
 }
 
 fn handle_rectangle_higher_relative_to_extents(
@@ -603,8 +649,8 @@ mod tests {
         let existing_band_rectangle = InclusiveRectangle {
             left: 2,
             top: 3,
-            right: 7,
-            bottom: 7,
+            right: 6,
+            bottom: 6,
         };
         let mut region = Region {
             extents: existing_band_rectangle.clone(),
@@ -614,35 +660,35 @@ mod tests {
         let input_rectangle = InclusiveRectangle {
             left: 1,
             top: 2,
-            right: 4,
-            bottom: 4,
+            right: 3,
+            bottom: 3,
         };
 
         let expected_region = Region {
             extents: InclusiveRectangle {
                 left: 1,
                 top: 2,
-                right: 7,
-                bottom: 7,
+                right: 6,
+                bottom: 6,
             },
             rectangles: vec![
                 InclusiveRectangle {
                     left: 1,
                     top: 2,
-                    right: 4,
-                    bottom: 3,
+                    right: 3,
+                    bottom: 2,
                 },
                 InclusiveRectangle {
                     left: 1,
                     top: 3,
-                    right: 7,
-                    bottom: 4,
+                    right: 6,
+                    bottom: 3,
                 },
                 InclusiveRectangle {
                     left: 2,
                     top: 4,
-                    right: 7,
-                    bottom: 7,
+                    right: 6,
+                    bottom: 6,
                 },
             ],
         };
@@ -656,8 +702,8 @@ mod tests {
         let existing_band_rectangle = InclusiveRectangle {
             left: 2,
             top: 3,
-            right: 7,
-            bottom: 7,
+            right: 6,
+            bottom: 6,
         };
         let mut region = Region {
             extents: existing_band_rectangle.clone(),
@@ -667,35 +713,35 @@ mod tests {
         let input_rectangle = InclusiveRectangle {
             left: 5,
             top: 6,
-            right: 9,
-            bottom: 8,
+            right: 8,
+            bottom: 7,
         };
 
         let expected_region = Region {
             extents: InclusiveRectangle {
                 left: 2,
                 top: 3,
-                right: 9,
-                bottom: 8,
+                right: 8,
+                bottom: 7,
             },
             rectangles: vec![
                 InclusiveRectangle {
                     left: 2,
                     top: 3,
-                    right: 7,
-                    bottom: 6,
+                    right: 6,
+                    bottom: 5,
                 },
                 InclusiveRectangle {
                     left: 2,
                     top: 6,
-                    right: 9,
-                    bottom: 7,
+                    right: 8,
+                    bottom: 6,
                 },
                 InclusiveRectangle {
                     left: 5,
                     top: 7,
-                    right: 9,
-                    bottom: 8,
+                    right: 8,
+                    bottom: 7,
                 },
             ],
         };
@@ -709,8 +755,8 @@ mod tests {
         let existing_band_rectangle = InclusiveRectangle {
             left: 2,
             top: 3,
-            right: 7,
-            bottom: 7,
+            right: 6,
+            bottom: 6,
         };
         let mut region = Region {
             extents: existing_band_rectangle.clone(),
@@ -720,35 +766,35 @@ mod tests {
         let input_rectangle = InclusiveRectangle {
             left: 3,
             top: 1,
-            right: 5,
-            bottom: 11,
+            right: 4,
+            bottom: 10,
         };
 
         let expected_region = Region {
             extents: InclusiveRectangle {
                 left: 2,
                 top: 1,
-                right: 7,
-                bottom: 11,
+                right: 6,
+                bottom: 10,
             },
             rectangles: vec![
                 InclusiveRectangle {
                     left: 3,
                     top: 1,
-                    right: 5,
-                    bottom: 3,
+                    right: 4,
+                    bottom: 2,
                 },
                 InclusiveRectangle {
                     left: 2,
                     top: 3,
-                    right: 7,
-                    bottom: 7,
+                    right: 6,
+                    bottom: 6,
                 },
                 InclusiveRectangle {
                     left: 3,
                     top: 7,
-                    right: 5,
-                    bottom: 11,
+                    right: 4,
+                    bottom: 10,
                 },
             ],
         };
@@ -763,27 +809,27 @@ mod tests {
             extents: InclusiveRectangle {
                 left: 2,
                 top: 3,
-                right: 15,
-                bottom: 7,
+                right: 14,
+                bottom: 6,
             },
             rectangles: vec![
                 InclusiveRectangle {
                     left: 2,
                     top: 3,
-                    right: 7,
-                    bottom: 7,
+                    right: 6,
+                    bottom: 6,
                 },
                 InclusiveRectangle {
                     left: 8,
                     top: 3,
-                    right: 9,
-                    bottom: 7,
+                    right: 8,
+                    bottom: 6,
                 },
                 InclusiveRectangle {
                     left: 12,
                     top: 3,
-                    right: 15,
-                    bottom: 7,
+                    right: 14,
+                    bottom: 6,
                 },
             ],
         };
@@ -791,40 +837,40 @@ mod tests {
         let input_rectangle = InclusiveRectangle {
             left: 10,
             top: 3,
-            right: 11,
-            bottom: 7,
+            right: 10,
+            bottom: 6,
         };
         let expected_region = Region {
             extents: InclusiveRectangle {
                 left: 2,
                 top: 3,
-                right: 15,
-                bottom: 7,
+                right: 14,
+                bottom: 6,
             },
             rectangles: vec![
                 InclusiveRectangle {
                     left: 2,
                     top: 3,
-                    right: 7,
-                    bottom: 7,
+                    right: 6,
+                    bottom: 6,
                 },
                 InclusiveRectangle {
                     left: 8,
                     top: 3,
-                    right: 9,
-                    bottom: 7,
+                    right: 8,
+                    bottom: 6,
                 },
                 InclusiveRectangle {
                     left: 10,
                     top: 3,
-                    right: 11,
-                    bottom: 7,
+                    right: 10,
+                    bottom: 6,
                 },
                 InclusiveRectangle {
                     left: 12,
                     top: 3,
-                    right: 15,
-                    bottom: 7,
+                    right: 14,
+                    bottom: 6,
                 },
             ],
         };
@@ -903,27 +949,27 @@ mod tests {
             extents: InclusiveRectangle {
                 left: 2,
                 top: 3,
-                right: 15,
-                bottom: 7,
+                right: 14,
+                bottom: 6,
             },
             rectangles: vec![
                 InclusiveRectangle {
                     left: 2,
                     top: 3,
-                    right: 7,
-                    bottom: 7,
+                    right: 6,
+                    bottom: 6,
                 },
                 InclusiveRectangle {
                     left: 8,
                     top: 3,
-                    right: 10,
-                    bottom: 7,
+                    right: 9,
+                    bottom: 6,
                 },
                 InclusiveRectangle {
                     left: 13,
                     top: 3,
-                    right: 15,
-                    bottom: 7,
+                    right: 14,
+                    bottom: 6,
                 },
             ],
         };
@@ -931,34 +977,34 @@ mod tests {
         let input_rectangle = InclusiveRectangle {
             left: 10,
             top: 3,
-            right: 13,
-            bottom: 7,
+            right: 12,
+            bottom: 6,
         };
         let expected_region = Region {
             extents: InclusiveRectangle {
                 left: 2,
                 top: 3,
-                right: 15,
-                bottom: 7,
+                right: 14,
+                bottom: 6,
             },
             rectangles: vec![
                 InclusiveRectangle {
                     left: 2,
                     top: 3,
-                    right: 7,
-                    bottom: 7,
+                    right: 6,
+                    bottom: 6,
                 },
                 InclusiveRectangle {
                     left: 8,
                     top: 3,
-                    right: 13,
-                    bottom: 7,
+                    right: 12,
+                    bottom: 6,
                 },
                 InclusiveRectangle {
                     left: 13,
                     top: 3,
-                    right: 15,
-                    bottom: 7,
+                    right: 14,
+                    bottom: 6,
                 },
             ],
         };
@@ -973,21 +1019,21 @@ mod tests {
             extents: InclusiveRectangle {
                 left: 1,
                 top: 3,
-                right: 7,
-                bottom: 10,
+                right: 6,
+                bottom: 9,
             },
             rectangles: vec![
                 InclusiveRectangle {
                     left: 2,
                     top: 3,
-                    right: 7,
-                    bottom: 7,
+                    right: 6,
+                    bottom: 6,
                 },
                 InclusiveRectangle {
                     left: 1,
                     top: 8,
-                    right: 4,
-                    bottom: 10,
+                    right: 3,
+                    bottom: 9,
                 },
             ],
         };
@@ -995,34 +1041,34 @@ mod tests {
         let input_rectangle = InclusiveRectangle {
             left: 3,
             top: 4,
-            right: 4,
-            bottom: 9,
+            right: 3,
+            bottom: 8,
         };
         let expected_region = Region {
             extents: InclusiveRectangle {
                 left: 1,
                 top: 3,
-                right: 7,
-                bottom: 10,
+                right: 6,
+                bottom: 9,
             },
             rectangles: vec![
                 InclusiveRectangle {
                     left: 2,
                     top: 3,
-                    right: 7,
-                    bottom: 7,
+                    right: 6,
+                    bottom: 6,
                 },
                 InclusiveRectangle {
                     left: 3,
                     top: 7,
-                    right: 4,
-                    bottom: 8,
+                    right: 3,
+                    bottom: 7,
                 },
                 InclusiveRectangle {
                     left: 1,
                     top: 8,
-                    right: 4,
-                    bottom: 10,
+                    right: 3,
+                    bottom: 9,
                 },
             ],
         };
@@ -1632,5 +1678,78 @@ mod tests {
 
         let actual_region = region.intersect_rectangle(&input_rectangle);
         assert_eq!(expected_region, actual_region);
+    }
+
+    fn rect(left: u16, top: u16, right: u16, bottom: u16) -> InclusiveRectangle {
+        InclusiveRectangle {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    fn pixels(region: &Region) -> std::collections::BTreeSet<(u16, u16)> {
+        let mut set = std::collections::BTreeSet::new();
+        for r in &region.rectangles {
+            for y in r.top..=r.bottom {
+                for x in r.left..=r.right {
+                    assert!(set.insert((x, y)), "rectangles overlap at ({x}, {y})");
+                }
+            }
+        }
+        set
+    }
+
+    fn expected_pixels(rectangles: &[InclusiveRectangle]) -> std::collections::BTreeSet<(u16, u16)> {
+        rectangles
+            .iter()
+            .flat_map(|r| (r.top..=r.bottom).flat_map(move |y| (r.left..=r.right).map(move |x| (x, y))))
+            .collect()
+    }
+
+    fn union_all(rectangles: &[InclusiveRectangle]) -> Region {
+        let mut region = Region::new();
+        for r in rectangles {
+            region.union_rectangle(r.clone());
+        }
+        region
+    }
+
+    #[test]
+    fn union_rectangle_keeps_pixels_of_adjacent_rectangles_sharing_a_row() {
+        let input = [rect(0, 0, 3, 0), rect(4, 0, 7, 0), rect(0, 1, 7, 3)];
+        let region = union_all(&input);
+
+        assert_eq!(pixels(&region), expected_pixels(&input));
+        assert_eq!(region.extents, rect(0, 0, 7, 3));
+    }
+
+    #[test]
+    fn union_rectangle_treats_extents_as_inclusive() {
+        let input = [rect(0, 0, 0, 3), rect(2, 3, 2, 4), rect(4, 3, 4, 3)];
+        let region = union_all(&input);
+
+        assert_eq!(pixels(&region), expected_pixels(&input));
+        assert_eq!(region.extents, rect(0, 0, 4, 4));
+    }
+
+    #[test]
+    fn union_rectangle_handles_edges_at_65534_and_65535() {
+        // Coordinates are clipped to 65534: a rectangle starting at 65535 is ignored,
+        // and one ending at 65535 loses that last row and column.
+        let mut region = union_all(&[rect(65530, 65530, 65534, 65534), rect(10, 10, 20, 20)]);
+        region.union_rectangle(rect(65535, 0, 65535, 65535));
+        region.union_rectangle(rect(0, 65535, 65535, 65535));
+
+        assert_eq!(
+            pixels(&region),
+            expected_pixels(&[rect(65530, 65530, 65534, 65534), rect(10, 10, 20, 20)])
+        );
+
+        let mut region = union_all(&[rect(0, 0, 3, 3), rect(65534, 65534, 65535, 65535)]);
+        assert_eq!(region.extents, rect(0, 0, 65534, 65534));
+        region.union_rectangle(rect(0, 0, 65535, 65535));
+        assert_eq!(region.rectangles, vec![rect(0, 0, 65534, 65534)]);
     }
 }
