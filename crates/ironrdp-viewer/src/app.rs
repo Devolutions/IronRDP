@@ -687,6 +687,8 @@ impl RpcApp {
             RdpOutputEvent::LoginComplete => info!("RDP login complete"),
             // The viewer sends absolute pointer events only, so no input depends on these flags.
             RdpOutputEvent::ServerInputFlags(_) => {}
+            // The window follows the desktop image, which carries its own size.
+            RdpOutputEvent::DesktopSize(_) => {}
             RdpOutputEvent::RemoteSessionId(session_id) => debug!(session_id, "Remote session ID"),
             RdpOutputEvent::PostLogonDisplayRedraw => info!("Requested post-logon display redraw"),
             RdpOutputEvent::MalformedBitmapDisplayRedraw => {

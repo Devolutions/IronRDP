@@ -139,6 +139,12 @@ pub enum RdpOutputEvent {
     /// Sent after every connection and every Deactivation-Reactivation Sequence, so input that
     /// depends on a server capability (such as relative mouse events) can follow the server.
     ServerInputFlags(InputFlags),
+    /// The desktop size the server set for the current activation.
+    ///
+    /// Sent after every connection and every Deactivation-Reactivation Sequence, so a front-end
+    /// that composes its own desktop, as it does from RemoteApp window surfaces, knows the extent
+    /// even when no [`RdpOutputEvent::Image`] arrives.
+    DesktopSize(ironrdp_connector::DesktopSize),
     /// The server-reported remote monitor layout.
     ///
     /// The server may send this during activation or after activation.
@@ -1696,6 +1702,13 @@ impl RdpClient {
 
             if !self
                 .send_output_event(RdpOutputEvent::ServerInputFlags(connection_result.input_flags))
+                .await
+            {
+                self.emit_user_initiated_termination();
+                break;
+            }
+            if !self
+                .send_output_event(RdpOutputEvent::DesktopSize(connection_result.desktop_size))
                 .await
             {
                 self.emit_user_initiated_termination();
@@ -6012,6 +6025,17 @@ async fn active_session(
                             if !send_active_output_event(
                                 output_event_sender,
                                 RdpOutputEvent::ServerInputFlags(input_flags),
+                                close_receiver,
+                            )
+                            .await?
+                            {
+                                return Ok(RdpControlFlow::TerminatedGracefully(
+                                    GracefulDisconnectReason::UserInitiated,
+                                ));
+                            }
+                            if !send_active_output_event(
+                                output_event_sender,
+                                RdpOutputEvent::DesktopSize(desktop_size),
                                 close_receiver,
                             )
                             .await?
