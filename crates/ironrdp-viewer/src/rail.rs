@@ -765,7 +765,7 @@ impl RailWindows {
             taskbar::set_app_id(&local.window, application_id);
         }
         #[cfg(not(windows))]
-        let _ = (window_id, application_id);
+        let _ = (self, window_id, application_id);
     }
 
     /// Lets windows created from now on take text from the local input method.
@@ -974,6 +974,7 @@ impl RailWindows {
         let cursor = self.cursor.clone();
         let cursor_hidden = self.cursor_hidden;
         let local_ime = self.local_ime;
+        #[cfg(windows)]
         let server_window_tag = self.server_window_tag;
         let Some(window) = self.windows.get_mut(&window_id) else {
             return;
