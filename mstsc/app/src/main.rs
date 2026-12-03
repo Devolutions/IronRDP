@@ -4,6 +4,7 @@ mod activex;
 mod art;
 mod automation;
 mod bar;
+mod cli;
 mod credentials;
 mod dialog;
 mod dialogs;
@@ -12,6 +13,7 @@ mod files;
 mod form;
 mod holder;
 mod profile;
+mod reasons;
 mod session;
 mod site;
 mod store;
@@ -45,10 +47,23 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
+    let command = cli::Command::parse(
+        std::env::args_os()
+            .skip(1)
+            .map(|arg| arg.to_string_lossy().into_owned()),
+    )
+    .map_err(|error| format!("{error}\n\n{}", cli::USAGE))?;
+    if !command.unsupported.is_empty() {
+        return Err(format!(
+            "This client has no equivalent of {}, so nothing was started.",
+            command.unsupported.join(", ")
+        )
+        .into());
+    }
     // The control is an apartment-threaded object, so it must live on the thread that runs the window's message loop.
     // SAFETY: this is the first COM call on the process's only UI thread.
     unsafe { OleInitialize(None) }?;
-    let result = ui::run();
+    let result = ui::run(command);
     // UNTESTED: every control and holder is dropped before `OleUninitialize` runs.
     // A control released after it leaves its window and worker threads behind, which only shows as a hang or crash at exit.
     // When changing `ui::run`, check that closing the window during a live session still exits the process.

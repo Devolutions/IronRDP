@@ -94,6 +94,59 @@ fn recent_path() -> io::Result<PathBuf> {
     Ok(config_directory()?.join("recent.txt"))
 }
 
+fn preferences_path() -> io::Result<PathBuf> {
+    Ok(config_directory()?.join("preferences.txt"))
+}
+
+/// Reads `name` from preference `text`, which holds one `name=0` or `name=1` per line.
+fn flag_in(text: &str, name: &str) -> Option<bool> {
+    text.lines()
+        .filter_map(|line| line.split_once('='))
+        .rev()
+        .find(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+        .and_then(|(_, value)| match value.trim() {
+            "0" => Some(false),
+            "1" => Some(true),
+            _ => None,
+        })
+}
+
+/// Returns `text` with `name` set, replacing an earlier value and keeping every other line.
+fn with_flag(text: &str, name: &str, value: bool) -> String {
+    let mut lines = text
+        .lines()
+        .filter(|line| {
+            line.split_once('=')
+                .is_none_or(|(key, _)| !key.trim().eq_ignore_ascii_case(name))
+        })
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    lines.push(format!("{name}={}", u8::from(value)));
+    lines.join("\n")
+}
+
+/// Reads a setting that only this client keeps, so stock `mstsc` state is never touched.
+pub(crate) fn preference_flag(name: &str, default: bool) -> io::Result<bool> {
+    match std::fs::read_to_string(preferences_path()?) {
+        Ok(text) => Ok(flag_in(&text, name).unwrap_or(default)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(default),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn set_preference_flag(name: &str, value: bool) -> io::Result<()> {
+    let path = preferences_path()?;
+    let current = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error),
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, with_flag(&current, name, value))
+}
+
 /// The computers connected to before, newest first.
 pub(crate) fn load_recent() -> io::Result<Vec<String>> {
     match std::fs::read_to_string(recent_path()?) {
@@ -127,8 +180,9 @@ mod tests {
     use super::*;
 
     fn scratch_file(name: &str) -> PathBuf {
+        // Each test owns its directory, because tests run in parallel and remove it when they finish.
         std::env::temp_dir()
-            .join(format!("ironrdp-mstsc-test-{}", std::process::id()))
+            .join(format!("ironrdp-mstsc-test-{}-{name}", std::process::id()))
             .join(name)
     }
 
@@ -162,6 +216,16 @@ mod tests {
         assert!(loaded.profile.full_screen);
         assert_eq!(loaded.skipped_lines, 1);
         drop(std::fs::remove_dir_all(path.parent().expect("parent")));
+    }
+
+    #[test]
+    fn preferences_keep_other_lines_and_the_last_value_wins() {
+        let text = with_flag("PinBar=1\nConfirmClose=1", "confirmclose", false);
+        assert_eq!(text, "PinBar=1\nconfirmclose=0");
+        assert_eq!(flag_in(&text, "ConfirmClose"), Some(false));
+        assert_eq!(flag_in(&text, "PinBar"), Some(true));
+        assert_eq!(flag_in(&text, "Missing"), None);
+        assert_eq!(flag_in("ConfirmClose=maybe", "ConfirmClose"), None);
     }
 
     #[test]

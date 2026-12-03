@@ -36,13 +36,47 @@ The dialog loads `%APPDATA%\IronRDP\mstsc\Default.rdp` at start, so save there t
 Keys the dialog does not edit survive a save.
 The computers you connect to are listed in the **Computer** box.
 
+The client keeps its own state under `%APPDATA%\IronRDP\mstsc\` and never writes to the registry key or `Default.rdp` of the stock client.
+`preferences.txt` there holds the `ConfirmEnd` and `PinConnectionBar` flags.
+
 A session opens in full screen by default.
-Move the pointer to the top edge of the screen to reveal the connection bar, which can pin itself, minimize, restore and close.
+Rest the pointer on the top edge of the screen to reveal the connection bar, which can pin itself, minimize, restore and close.
+The bar hides again a few seconds after the pointer leaves it, unless it is pinned or the window has lost the foreground.
+The pin is remembered between runs, and its tooltip names what a click will do.
 Closing the window or the bar during a session asks for confirmation, then exits.
+Tick **Don't ask me again** to stop the question, and delete the `ConfirmEnd` line from `preferences.txt` to restore it.
 The window's system menu adds **Smart sizing**, **Full screen**, **About** and **Help**.
 **F1** opens help, and **Ctrl+Tab** and **Ctrl+Shift+Tab** move between the dialog's tabs.
 
+The **More...**, **Settings...** and gateway dialogs edit a copy of the settings.
+**OK** applies the copy, and **Cancel** or closing the dialog discards it.
+An invalid gateway name keeps the gateway dialog open and focuses the name box.
+
+A failed or dropped connection shows one message that names the cause, such as a refused connection, a timeout or a lost connection.
+The message always ends with the numeric disconnect and extended reason codes, which are the only detail left when the control cannot describe the disconnect.
+
 The control is activated through its class factory inside the process, so nothing is registered in COM.
+
+## Command line
+
+The switches start with `/` or `-`, and the value follows a colon, an equals sign or a space.
+A bare argument is an `.rdp` file to open.
+
+| Switch | Effect |
+| --- | --- |
+| `/v:<computer>` | Connects to the computer without showing the dialog. |
+| `/g:<gateway>` | Uses the remote desktop gateway. |
+| `/w:<pixels>`, `/h:<pixels>` | Sets the desktop size and opens a window unless `/f` is also given. A lone value takes 800 wide or 600 high for the other, and values clamp to 200–8192. |
+| `/f`, `/fullscreen` | Starts in full screen. |
+| `/multimon` | Uses all monitors. |
+| `/nobbar` | Hides the connection bar in full screen. |
+| `/edit` | Opens the file in the dialog without connecting. It cannot be combined with `/public`. |
+| `/public` | Keeps the bitmap cache off and leaves the list of recent computers untouched, whatever a file or the **Experience** tab asks for. |
+| `/prompt` | Accepted for compatibility, because the Windows credential prompt always appears. |
+
+The client refuses switches it cannot honour, such as `/admin`, `/span`, `/shadow` and `/control`, with a message and without connecting.
+An unknown switch shows the usage text.
+The client does not check signatures on `.rdp` files.
 
 ## Defaults
 
@@ -76,11 +110,13 @@ The help and explanatory text is written for this project.
 - The client targets Windows x64 only.
 - Resizing the window scales the local view.
   The remote desktop keeps the size it had at connect time.
-- The control shows its own dialog for a failed connection after the client's notice.
-  The control reports disconnect reason 0 for every connection timeout, so the notice relies on the control's error text to tell failures apart.
+- Failures of the security handshake, such as a rejected certificate or credentials, still reach the client as the control's generic text, because the control does not report a reason for them.
 - The Windows credential prompt cannot save credentials, so **Allow me to save credentials** is dimmed.
 - A session on several monitors, a remote desktop gateway and audio capture are passed to the control as asked, and only the single-monitor, direct-connection and playback paths were exercised.
 - The connection bar is a window of the client, not the control's, and it appears only on the primary screen.
+- The bar's buttons cannot take keyboard focus, and the bar has no connection quality indicator.
+- The client does not reconnect on its own after a drop, and it has no Ctrl+Alt+Break or Ctrl+Alt+Home shortcut.
+- The client does not import the stock `Default.rdp` or its list of recent computers.
 - The window is centred on the primary screen when it leaves full screen, at 80% of that screen.
 - The check boxes and sliders are the Rustolonia controls, so their drawing differs slightly from the stock dialog.
 - A display scale other than 100% is tested only at 125%.

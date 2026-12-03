@@ -11,9 +11,9 @@ use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindow
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMenu, GetSystemMetrics, GetWindowThreadProcessId,
     ICON_BIG, ICON_SMALL, IMAGE_ICON, InsertMenuW, KillTimer, LR_DEFAULTCOLOR, LoadImageW, MF_BYCOMMAND, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SC_CLOSE, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYICON, SM_CYSCREEN,
-    SM_CYSMICON, SW_MINIMIZE, SendMessageW, SetTimer, ShowWindow, WM_ACTIVATE, WM_NCDESTROY, WM_SETICON, WM_SYSCOMMAND,
-    WM_TIMER,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SC_CLOSE, SM_CXDOUBLECLK, SM_CXICON, SM_CXSCREEN, SM_CXSMICON,
+    SM_CYDOUBLECLK, SM_CYICON, SM_CYSCREEN, SM_CYSMICON, SW_MINIMIZE, SendMessageW, SetTimer, ShowWindow, WM_ACTIVATE,
+    WM_NCDESTROY, WM_SETICON, WM_SYSCOMMAND, WM_TIMER,
 };
 use windows_core::{HSTRING, PCWSTR, Result};
 
@@ -189,6 +189,15 @@ pub(crate) fn cursor() -> Result<(i32, i32)> {
     // SAFETY: `point` is valid for writes.
     unsafe { GetCursorPos(&mut point)? };
     Ok((point.x, point.y))
+}
+
+/// How far the pointer may drift while it rests, in physical pixels either way: half the system's double-click rectangle.
+pub(crate) fn rest_slop() -> (i32, i32) {
+    // SAFETY: querying a system metric has no preconditions.
+    let width = unsafe { GetSystemMetrics(SM_CXDOUBLECLK) };
+    // SAFETY: as above.
+    let height = unsafe { GetSystemMetrics(SM_CYDOUBLECLK) };
+    (width / 2, height / 2)
 }
 
 /// Gives the window the application icon, which the executable carries as resource 1.

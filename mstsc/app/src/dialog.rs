@@ -13,6 +13,7 @@ use rustolonia::{
 use crate::art;
 use crate::dialogs;
 use crate::files;
+use crate::form::Form;
 use crate::ui::Shell;
 
 pub(crate) const WIDTH: f64 = 432.0;
@@ -48,6 +49,7 @@ const CONNECTION_LABELS: [&str; 7] = [
 const AUTHENTICATION_LABELS: [&str; 3] = ["Connect and don't warn me", "Warn me", "Do not connect"];
 
 const UNSUPPORTED_TIP: &str = "This client's remote desktop control does not support this setting.";
+const PUBLIC_TIP: &str = "Public mode keeps the bitmap cache off.";
 
 pub(crate) fn view(shell: &Rc<Shell>) -> El<Canvas> {
     let form = &shell.form;
@@ -319,7 +321,7 @@ fn general_page(shell: &Rc<Shell>) -> El<Canvas> {
                 .canvas_top(175.0),
         )
         .child(text("Credentials are requested when you connect.", 78.0, 207.0))
-        .child(unsupported_check("Allow me to save credentials", 78.0, 245.0))
+        .child(unsupported_check("Allow me to save credentials", 78.0, 234.0))
         .child(frame("Connection settings", 13.0, 290.0, 400.0, 77.0))
         .child(art::folder(28.0).canvas_left(29.0).canvas_top(303.0))
         .child(wrapped(
@@ -378,7 +380,7 @@ fn display_page(shell: &Rc<Shell>) -> El<Canvas> {
                 .is_snap_to_tick_enabled(true)
                 .width(124.0)
                 .canvas_left(124.0)
-                .canvas_top(148.0),
+                .canvas_top(136.0),
         )
         .child(text("Large", 259.0, 154.0))
         .child(
@@ -394,7 +396,7 @@ fn display_page(shell: &Rc<Shell>) -> El<Canvas> {
             "Use all my monitors for the remote session",
             form.use_multimon,
             78.0,
-            210.0,
+            199.0,
         ))
         .child(frame("Colors", 13.0, 249.0, 400.0, 69.0))
         .child(art::gauge(30.0).canvas_left(29.0).canvas_top(262.0))
@@ -404,7 +406,7 @@ fn display_page(shell: &Rc<Shell>) -> El<Canvas> {
             "Display the connection bar when I use the full screen",
             form.show_connection_bar,
             14.0,
-            328.0,
+            317.0,
         ))
 }
 
@@ -433,8 +435,8 @@ fn resources_page(shell: &Rc<Shell>) -> El<Canvas> {
             279.0,
             320.0,
         ))
-        .child(check("Printers", form.redirect_printers, 85.0, 315.0))
-        .child(check("Clipboard", form.redirect_clipboard, 234.0, 315.0))
+        .child(check("Printers", form.redirect_printers, 85.0, 304.0))
+        .child(check("Clipboard", form.redirect_clipboard, 234.0, 304.0))
         .child(push("More...", 86.0, 342.0, 102.0).on_click({
             let shell = Rc::clone(shell);
             move |_| dialogs::more_devices(&shell)
@@ -457,17 +459,17 @@ fn experience_page(shell: &Rc<Shell>) -> El<Canvas> {
                 .width(WIDTH)
                 .height(EXPANDED_HEIGHT)
                 .child(text("Allow the following:", 78.0, 169.0))
-                .child(check("Desktop background", form.wallpaper, 78.0, 191.0))
-                .child(check("Font smoothing", form.font_smoothing, 78.0, 212.0))
-                .child(check("Desktop composition", form.composition, 78.0, 232.0))
+                .child(check("Desktop background", form.wallpaper, 78.0, 180.0))
+                .child(check("Font smoothing", form.font_smoothing, 78.0, 201.0))
+                .child(check("Desktop composition", form.composition, 78.0, 221.0))
                 .child(check(
                     "Show window contents while dragging",
                     form.full_window_drag,
                     78.0,
-                    253.0,
+                    242.0,
                 ))
-                .child(check("Menu and window animation", form.menu_animations, 78.0, 274.0))
-                .child(check("Visual styles", form.themes, 78.0, 295.0))
+                .child(check("Menu and window animation", form.menu_animations, 78.0, 263.0))
+                .child(check("Visual styles", form.themes, 78.0, 284.0))
         }
     };
     let detect_note = || {
@@ -492,12 +494,12 @@ fn experience_page(shell: &Rc<Shell>) -> El<Canvas> {
                 .width(WIDTH)
                 .height(EXPANDED_HEIGHT),
         )
-        .child(check("Persistent bitmap caching", form.persistent_cache, 14.0, 339.0))
+        .child(persistent_cache(form))
         .child(check(
             "Reconnect if the connection is dropped",
             form.auto_reconnect,
             14.0,
-            360.0,
+            351.0,
         ))
 }
 
@@ -540,7 +542,7 @@ fn advanced_page(shell: &Rc<Shell>) -> El<Canvas> {
         .child(unsupported_check(
             "Use a web account to sign in to the remote computer",
             78.0,
-            335.0,
+            324.0,
         ))
 }
 
@@ -562,6 +564,16 @@ pub(crate) fn check(content: &str, value: Signal<bool>, x: f64, y: f64) -> El<Ch
         .checked(value.two_way())
         .canvas_left(x)
         .canvas_top(y)
+}
+
+/// The bitmap cache box, which public mode turns off and locks.
+fn persistent_cache(form: &Form) -> El<CheckBox> {
+    let cache = check("Persistent bitmap caching", form.persistent_cache, 14.0, 330.0);
+    if form.public {
+        cache.enabled(false).tool_tip_tip(PUBLIC_TIP)
+    } else {
+        cache
+    }
 }
 
 pub(crate) fn unsupported_check(content: &str, x: f64, y: f64) -> El<CheckBox> {

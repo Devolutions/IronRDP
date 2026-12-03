@@ -18,6 +18,7 @@ use crate::credentials::Credentials;
 use crate::events::{Event, EventSink, IMsTscAxEvents};
 use crate::holder::Holder;
 use crate::profile::{ConnectionType, GatewayUsage, Profile};
+use crate::reasons;
 use crate::site::Site;
 
 /// `IronRDP.ActiveX` class identifier.
@@ -43,6 +44,13 @@ const MAX_RECONNECT_ATTEMPTS: i32 = 5;
 
 /// `NetworkConnectionType` for "detect automatically".
 const NETWORK_TYPE_DETECT: u32 = 7;
+
+/// How a session ended.
+pub(crate) struct Ending {
+    /// The user or this client asked for it, so nothing needs explaining.
+    pub(crate) requested: bool,
+    pub(crate) text: String,
+}
 
 /// One hosted control: its OLE site, event connection, and automation surface.
 pub(crate) struct Control {
@@ -162,6 +170,8 @@ impl Control {
 
         // The control shares the device location by default, which the dialog has no control for, so it is switched off here.
         note(self.put_extended("EnableLocationRedirection", false));
+        // The shell reports every disconnect itself, so the control must not show a second failure dialog.
+        note(self.put_extended("IronRdpHostReportsFailures", true));
         note(self.put_multimon(profile.use_multimon));
         Ok(notes)
     }
@@ -219,11 +229,12 @@ impl Control {
     /// Describes why the session ended, always including the numeric codes the control reported.
     ///
     /// The codes are the only detail that survives when the control cannot describe the disconnect.
-    pub(crate) fn describe_disconnect(&self, reason: i32) -> String {
+    pub(crate) fn describe_disconnect(&self, reason: i32) -> Ending {
         let extended = self
             .automation
             .get("ExtendedDisconnectReason")
             .and_then(|value| i32::try_from(&value));
+        let known = extended.as_ref().ok().copied();
         let codes = match &extended {
             Ok(extended) => format!("disconnect reason {reason}, extended reason {extended}"),
             Err(error) => format!(
@@ -233,19 +244,39 @@ impl Control {
         };
         let mut arguments = [
             VARIANT::from(reason.cast_unsigned()),
-            VARIANT::from(extended.unwrap_or_default().cast_unsigned()),
+            VARIANT::from(known.unwrap_or_default().cast_unsigned()),
         ];
-        let description = self
+        let described = self
             .automation
             .call("GetErrorDescription", &mut arguments)
             .and_then(|value| BSTR::try_from(&value));
-        match description {
-            Ok(text) if !text.is_empty() => format!("{text} ({codes})"),
-            Ok(_) => format!("The remote session ended ({codes})."),
-            Err(error) => format!(
-                "The remote session ended and the control could not describe why: {} ({codes})",
+
+        let ours = reasons::explain(reason, known);
+        let control = described
+            .as_ref()
+            .ok()
+            .map(ToString::to_string)
+            .filter(|text| !text.is_empty());
+        let mut paragraphs = Vec::new();
+        match (ours, control) {
+            (Some(ours), Some(control)) => {
+                paragraphs.push(ours.to_owned());
+                paragraphs.push(control);
+            }
+            (Some(text), None) => paragraphs.push(text.to_owned()),
+            (None, Some(text)) => paragraphs.push(text),
+            (None, None) => paragraphs.push("The remote session ended and the control gave no reason.".to_owned()),
+        }
+        if let Err(error) = &described {
+            paragraphs.push(format!(
+                "The control could not describe the disconnect: {}",
                 error.message()
-            ),
+            ));
+        }
+        paragraphs.push(format!("({codes})"));
+        Ending {
+            requested: reasons::is_requested(reason, known),
+            text: paragraphs.join("\n\n"),
         }
     }
 

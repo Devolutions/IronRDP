@@ -12,11 +12,13 @@ use rustolonia::{
 use windows::Win32::Foundation::{E_HANDLE, HWND, RECT};
 
 use crate::activex::Control;
-use crate::bar::{Bar, Step};
+use crate::bar::{self, Bar, Step};
+use crate::cli::{self, Start};
 use crate::credentials;
 use crate::dialog;
 use crate::dialogs;
 use crate::events::Event;
+use crate::files;
 use crate::form::Form;
 use crate::profile::Profile;
 use crate::session;
@@ -25,8 +27,11 @@ use crate::win::{self, Command, MenuItem, Message};
 
 pub(crate) const TITLE: &str = "Remote Desktop Connection";
 
+/// The preference that records whether ending a session asks first.
+const CONFIRM_END: &str = "ConfirmEnd";
+
 /// How often the connection bar checks the pointer, in milliseconds.
-const BAR_POLL_MS: u32 = 150;
+const BAR_POLL_MS: u32 = 50;
 
 /// What the window shows: the connection dialog, a panel that waits for the server, or the remote desktop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,7 +66,7 @@ enum Outcome {
     Entered,
     FullScreen(bool),
     Minimize,
-    Ended(String, Session),
+    Ended(Option<String>, Session),
 }
 
 pub(crate) struct Shell {
@@ -73,6 +78,8 @@ pub(crate) struct Shell {
     pub(crate) status: Signal<String>,
     pub(crate) connecting_to: Signal<String>,
     pub(crate) profile_path: RefCell<Option<PathBuf>>,
+    /// Whether the computer is left out of the list of recent computers.
+    public: bool,
     session: RefCell<Option<Session>>,
     bar: RefCell<Option<Bar>>,
     /// Whether the timer that polls the pointer for the connection bar is running.
@@ -93,16 +100,18 @@ thread_local! {
     static SHELL: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
 }
 
-pub(crate) fn run() -> rustolonia::Result<()> {
-    let result = rustolonia::App::load_from_env()?.run_with_styles(styles(), |scope| {
+pub(crate) fn run(command: cli::Command) -> rustolonia::Result<()> {
+    let result = rustolonia::App::load_from_env()?.run_with_styles(styles(), move |scope| {
+        let command = &command;
         // The dialog is drawn in a fixed light palette, whatever the system theme is.
         scope.set_requested_theme_variant(ThemeVariant::Light)?;
-        let (profile, profile_error) = match store::load_default() {
-            Ok(loaded) => (loaded.profile, None),
-            Err(error) => (
-                Profile::default(),
-                Some(format!("The saved connection settings could not be read: {error}")),
-            ),
+        let mut initial = initial_profile(command);
+        command.apply(&mut initial.profile);
+        // A file that cannot be read leaves nothing worth connecting with.
+        let start = if initial.readable {
+            command.start()
+        } else {
+            Start::Dialog
         };
         let (recent, recent_error) = match store::load_recent() {
             Ok(recent) => (recent, None),
@@ -111,17 +120,20 @@ pub(crate) fn run() -> rustolonia::Result<()> {
                 Some(format!("The list of recent computers could not be read: {error}")),
             ),
         };
+        let messages = initial.messages.into_iter().chain(recent_error).collect::<Vec<_>>();
+        let profile = initial.profile;
         let shell = Rc::new_cyclic(|weak: &Weak<Shell>| {
             let weak = Weak::clone(weak);
             Shell {
                 scope: scope.clone(),
                 window: scope.node_ref::<Window>(),
-                form: Form::new(&profile, win::primary_screen()),
+                form: Form::new(&profile, win::primary_screen(), command.public),
                 recent: scope.signal(recent),
                 mode: scope.signal(Mode::Dialog),
                 status: scope.signal(String::new()),
                 connecting_to: scope.signal(String::new()),
-                profile_path: RefCell::new(None),
+                profile_path: RefCell::new(initial.path),
+                public: command.public,
                 session: RefCell::new(None),
                 bar: RefCell::new(None),
                 bar_timer: Cell::new(false),
@@ -155,8 +167,15 @@ pub(crate) fn run() -> rustolonia::Result<()> {
         scope.mount_view(window)?;
         SHELL.with_borrow_mut(|slot| *slot = Some(Rc::clone(&shell)));
         shell.install_native();
-        for text in profile_error.into_iter().chain(recent_error) {
+        for text in messages {
             dialogs::message(&shell, &text);
+        }
+        if start == Start::Connect {
+            let task = Rc::clone(&shell);
+            // The window must be on screen before the sign-in prompt can be shown over it.
+            if let Err(error) = shell.scope.spawn_local(async move { task.connect() }) {
+                dialogs::message(&shell, &format!("The connection could not be started: {error}"));
+            }
         }
         Ok(())
     });
@@ -165,6 +184,50 @@ pub(crate) fn run() -> rustolonia::Result<()> {
         shell.teardown();
     }
     result
+}
+
+/// The settings the program starts from, before the command line switches are laid over them.
+struct Initial {
+    profile: Profile,
+    /// The file the settings came from, so saving writes back to it.
+    path: Option<PathBuf>,
+    /// Problems with reading them, to tell the user once the window is up.
+    messages: Vec<String>,
+    /// Whether a file that was asked for was read, or none was asked for.
+    readable: bool,
+}
+
+fn initial_profile(command: &cli::Command) -> Initial {
+    if let Some(path) = command.source() {
+        return match store::read_rdp(path) {
+            Ok(loaded) => Initial {
+                messages: files::notes(&loaded),
+                profile: loaded.profile,
+                path: Some(path.clone()),
+                readable: true,
+            },
+            Err(error) => Initial {
+                profile: Profile::default(),
+                path: None,
+                messages: vec![format!("{} could not be opened: {error}", path.display())],
+                readable: false,
+            },
+        };
+    }
+    match store::load_default() {
+        Ok(loaded) => Initial {
+            profile: loaded.profile,
+            path: None,
+            messages: Vec::new(),
+            readable: true,
+        },
+        Err(error) => Initial {
+            profile: Profile::default(),
+            path: None,
+            messages: vec![format!("The saved connection settings could not be read: {error}")],
+            readable: true,
+        },
+    }
 }
 
 /// The window's content for the current mode.
@@ -193,7 +256,7 @@ fn styles() -> Vec<Style> {
     let text = |name: &str| Style::select(name).font_size(12.0);
     vec![
         text("TextBlock"),
-        text("CheckBox"),
+        text("CheckBox").padding((4.0, 0.0, 0.0, 0.0)),
         text("RadioButton"),
         text("ComboBox"),
         text("ComboBoxItem"),
@@ -253,7 +316,7 @@ impl Shell {
         if self.mode.get_untracked() != Mode::Dialog {
             return;
         }
-        let profile = self.form.to_profile();
+        let profile = self.form.connection_profile();
         if profile.address.is_empty() {
             dialogs::message(
                 self,
@@ -276,12 +339,14 @@ impl Shell {
                 return;
             }
         };
-        match store::remember(&profile.address) {
-            Ok(recent) => self.recent.set(recent),
-            Err(error) => dialogs::message(
-                self,
-                &format!("The list of recent computers could not be saved: {error}"),
-            ),
+        if !self.public {
+            match store::remember(&profile.address) {
+                Ok(recent) => self.recent.set(recent),
+                Err(error) => dialogs::message(
+                    self,
+                    &format!("The list of recent computers could not be saved: {error}"),
+                ),
+            }
         }
 
         let wanted = if profile.full_screen {
@@ -349,7 +414,7 @@ impl Shell {
             Some(session) => session.address.clone(),
             None => return,
         };
-        if !dialogs::confirm(self, &format!("End the session with {address}?")) {
+        if !self.confirm_end(&address) {
             return;
         }
         let closed = match self.window.get() {
@@ -362,6 +427,28 @@ impl Shell {
         }
     }
 
+    /// Asks whether to end the session, unless the user chose not to be asked.
+    fn confirm_end(self: &Rc<Self>, address: &str) -> bool {
+        let asking = store::preference_flag(CONFIRM_END, true).unwrap_or_else(|error| {
+            dialogs::message(self, &format!("The saved preferences could not be read: {error}"));
+            true
+        });
+        if !asking {
+            return true;
+        }
+        let choice = dialogs::confirm_end_session(self, address);
+        if choice.end
+            && choice.stop_asking
+            && let Err(error) = store::set_preference_flag(CONFIRM_END, false)
+        {
+            dialogs::message(
+                self,
+                &format!("The choice not to be asked again could not be saved: {error}"),
+            );
+        }
+        choice.end
+    }
+
     /// Drops the control, if there is one, outside of any borrow of the session slot.
     pub(crate) fn teardown(&self) {
         let session = self.session.borrow_mut().take();
@@ -370,9 +457,17 @@ impl Shell {
 
     fn on_closing(self: &Rc<Self>, args: &mut WindowClosingEventArgs) {
         let by_user = !args.is_programmatic && matches!(args.close_reason, WindowCloseReason::WindowClosing);
-        if by_user && self.mode.get_untracked() == Mode::Session && !dialogs::confirm(self, "End the remote session?") {
-            args.cancel = true;
-            return;
+        if by_user && self.mode.get_untracked() == Mode::Session {
+            let address = self
+                .session
+                .borrow()
+                .as_ref()
+                .map(|session| session.address.clone())
+                .unwrap_or_default();
+            if !self.confirm_end(&address) {
+                args.cancel = true;
+                return;
+            }
         }
         self.close_bar();
         self.teardown();
@@ -458,7 +553,9 @@ impl Shell {
                 // Closing the control runs outside the session borrow, because its window teardown can re-enter the shell.
                 drop(session);
                 self.show_dialog_mode();
-                dialogs::message(self, &notice);
+                if let Some(notice) = notice {
+                    dialogs::message(self, &notice);
+                }
             }
         }
     }
@@ -490,10 +587,22 @@ impl Shell {
                 Outcome::Nothing
             }
             Event::Disconnected { reason } => {
-                let mut notice = session.control.describe_disconnect(reason);
-                if !session.errors.is_empty() {
-                    notice = format!("{notice} The control also reported: {}.", session.errors.join(", "));
+                let ending = session.control.describe_disconnect(reason);
+                let mut text = ending.text;
+                let reported = !session.errors.is_empty();
+                // A fatal error that repeats the disconnect reason adds nothing to the numeric codes already shown.
+                let repeated = format!("fatal error {reason}");
+                let others: Vec<&str> = session
+                    .errors
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|error| *error != repeated)
+                    .collect();
+                if !others.is_empty() {
+                    text = format!("{text}\n\nThe control also reported: {}.", others.join(", "));
                 }
+                // A session that the user or this client ended needs no message, unless the control also reported an error.
+                let notice = (!ending.requested || reported).then_some(text);
                 match slot.take() {
                     Some(ended) => Outcome::Ended(notice, ended),
                     None => Outcome::Nothing,
@@ -761,7 +870,12 @@ impl Shell {
     fn start_bar(self: &Rc<Self>, address: &str) -> Result<(), String> {
         let handle = self.window_handle().ok_or("the window is not ready")?;
         let scale = win::scale_of(handle).map_err(|error| error.message())?;
-        let bar = Bar::create(self, address, scale, win::primary_screen().0).map_err(|error| error.to_string())?;
+        let pinned = store::preference_flag(bar::PIN_BAR, false).unwrap_or_else(|error| {
+            dialogs::message(self, &format!("The saved preferences could not be read: {error}"));
+            false
+        });
+        let bar =
+            Bar::create(self, address, scale, win::primary_screen().0, pinned).map_err(|error| error.to_string())?;
         let revealed = bar.reveal(&self.scope);
         *self.bar.borrow_mut() = Some(bar);
         revealed.map_err(|error| error.to_string())?;

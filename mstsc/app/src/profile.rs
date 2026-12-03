@@ -439,6 +439,11 @@ impl Profile {
         found
     }
 
+    /// Applies what public mode overrides, whatever a file or the dialog asked for.
+    pub(crate) fn restrict_for_public_mode(&mut self) {
+        self.persistent_cache = false;
+    }
+
     /// The desktop size to request in a window of `width` by `height` pixels, kept inside the limits the protocol allows.
     pub(crate) fn desktop_size_for(width: i32, height: i32) -> (i32, i32) {
         (
@@ -446,6 +451,35 @@ impl Profile {
             height.clamp(MIN_DESKTOP_SIZE, MAX_DESKTOP_SIZE) & !1,
         )
     }
+}
+
+/// Accepts a host name or an address, optionally followed by a port, and nothing a server name cannot contain.
+pub(crate) fn is_valid_server_name(name: &str) -> bool {
+    const MAX_LENGTH: usize = 256;
+    if name.len() > MAX_LENGTH {
+        return false;
+    }
+    let host = match name.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') => {
+            if port.parse::<u16>().is_err() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+                return false;
+            }
+            host
+        }
+        _ => name,
+    };
+    if let Some(literal) = host.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+        return literal.parse::<core::net::Ipv6Addr>().is_ok();
+    }
+    if name.starts_with('[') {
+        return name.parse::<core::net::SocketAddrV6>().is_ok();
+    }
+    !host.is_empty()
+        && !host.starts_with(['.', '-'])
+        && !host.ends_with(['.', '-'])
+        && host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_'))
 }
 
 /// `.rdp` features that are neither modelled nor available through the control.
@@ -531,6 +565,36 @@ mod tests {
     }
 
     #[test]
+    fn server_names_are_checked_before_a_gateway_is_accepted() {
+        for valid in [
+            "gw",
+            "gw.example.com",
+            "10.0.0.1",
+            "gw_1.example:443",
+            "[::1]",
+            "[::1]:3390",
+        ] {
+            assert!(is_valid_server_name(valid), "{valid}");
+        }
+        for invalid in [
+            "",
+            "gw example",
+            ".gw",
+            "gw-",
+            "gw:",
+            "gw:99999",
+            "gw:+1",
+            "::1",
+            "[::1",
+            "[gw]",
+            "gw/path",
+            &"a".repeat(257),
+        ] {
+            assert!(!is_valid_server_name(invalid), "{invalid}");
+        }
+    }
+
+    #[test]
     fn rdp_text_round_trip_keeps_modeled_and_unmodeled_settings() {
         let profile = customised();
         let text = ironrdp_rdpfile::write(&profile.to_properties());
@@ -593,6 +657,27 @@ mod tests {
         }
         assert_eq!(ColorDepth::Bits24.control_bits(), 32);
         assert_eq!(ColorDepth::Bits15.control_bits(), 16);
+    }
+
+    #[test]
+    fn public_mode_keeps_the_bitmap_cache_off_for_profiles_imported_after_startup() {
+        let mut properties = PropertySet::new();
+        properties.insert("bitmapcachepersistenable", 1);
+        let imported = Profile::from_properties(&properties);
+        assert!(imported.persistent_cache);
+
+        let edited = Profile {
+            persistent_cache: true,
+            ..Profile::default()
+        };
+        for mut profile in [imported, edited] {
+            let mut public = profile.clone();
+            public.restrict_for_public_mode();
+            assert!(!public.persistent_cache);
+            assert!(profile.persistent_cache);
+            profile.restrict_for_public_mode();
+            assert!(!profile.persistent_cache);
+        }
     }
 
     #[test]

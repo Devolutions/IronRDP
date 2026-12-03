@@ -91,10 +91,17 @@ fn load(shell: &Rc<Shell>, path: &Path) {
             return;
         }
     };
-    let ignored = loaded.profile.unsupported_requests();
     shell.form.load(&loaded.profile);
     *shell.profile_path.borrow_mut() = Some(path.to_path_buf());
 
+    let notes = notes(&loaded);
+    if !notes.is_empty() {
+        dialogs::message(shell, &notes.join("\n\n"));
+    }
+}
+
+/// What the user should hear about a file that was read: lines that were skipped and settings that are not available here.
+pub(crate) fn notes(loaded: &store::Loaded) -> Vec<String> {
     let mut notes = Vec::new();
     if loaded.skipped_lines > 0 {
         notes.push(format!(
@@ -102,13 +109,12 @@ fn load(shell: &Rc<Shell>, path: &Path) {
             loaded.skipped_lines
         ));
     }
+    let ignored = loaded.profile.unsupported_requests();
     if !ignored.is_empty() {
         notes.push(format!(
             "This client does not support these settings from the file: {}.",
             ignored.join(", ")
         ));
     }
-    if !notes.is_empty() {
-        dialogs::message(shell, &notes.join("\n\n"));
-    }
+    notes
 }

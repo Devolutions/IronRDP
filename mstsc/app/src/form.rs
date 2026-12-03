@@ -67,10 +67,12 @@ pub(crate) struct Form {
     /// Settings the dialog has no control for, kept so that saving a loaded file does not drop them.
     pub(crate) unmodeled: RefCell<PropertySet>,
     pub(crate) screen: (i32, i32),
+    /// Whether public mode keeps the bitmap cache off, whatever a file or the user asks for.
+    pub(crate) public: bool,
 }
 
 impl Form {
-    pub(crate) fn new(profile: &Profile, screen: (i32, i32)) -> Self {
+    pub(crate) fn new(profile: &Profile, screen: (i32, i32), public: bool) -> Self {
         let form = Self {
             expanded: Signal::new(false),
             tab: Signal::new(0),
@@ -104,6 +106,7 @@ impl Form {
             applied_connection: Cell::new(0),
             unmodeled: RefCell::new(PropertySet::default()),
             screen,
+            public,
         };
         form.load(profile);
         form
@@ -134,7 +137,7 @@ impl Form {
         self.full_window_drag.set(profile.experience.full_window_drag);
         self.menu_animations.set(profile.experience.menu_animations);
         self.themes.set(profile.experience.themes);
-        self.persistent_cache.set(profile.persistent_cache);
+        self.persistent_cache.set(profile.persistent_cache && !self.public);
         self.auto_reconnect.set(profile.auto_reconnect);
         self.authentication_index.set(match profile.server_authentication {
             ServerAuthentication::ConnectSilently => 0,
@@ -200,6 +203,15 @@ impl Form {
         self.full_window_drag.set(preset.full_window_drag);
         self.menu_animations.set(preset.menu_animations);
         self.themes.set(preset.themes);
+    }
+
+    /// The settings to connect with: the dialog's, after what public mode overrides.
+    pub(crate) fn connection_profile(&self) -> Profile {
+        let mut profile = self.to_profile();
+        if self.public {
+            profile.restrict_for_public_mode();
+        }
+        profile
     }
 
     pub(crate) fn to_profile(&self) -> Profile {
@@ -288,4 +300,29 @@ fn slider_value(position: usize) -> f64 {
 )]
 fn slider_position(value: f64) -> usize {
     value.round().clamp(0.0, 1024.0) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_mode_keeps_the_bitmap_cache_off_after_a_file_is_opened_or_the_box_is_edited() {
+        let cached = Profile {
+            persistent_cache: true,
+            ..Profile::default()
+        };
+        let public = Form::new(&Profile::default(), (1920, 1080), true);
+        public.load(&cached);
+        assert!(!public.persistent_cache.get_untracked());
+        assert!(!public.connection_profile().persistent_cache);
+
+        public.persistent_cache.set(true);
+        assert!(public.to_profile().persistent_cache);
+        assert!(!public.connection_profile().persistent_cache);
+
+        let ordinary = Form::new(&Profile::default(), (1920, 1080), false);
+        ordinary.load(&cached);
+        assert!(ordinary.connection_profile().persistent_cache);
+    }
 }
