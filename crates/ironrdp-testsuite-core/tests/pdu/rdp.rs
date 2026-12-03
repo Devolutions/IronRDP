@@ -763,3 +763,20 @@ fn bitmap_cache_v3_round_trip_does_not_panic() {
     let encoded = encode_vec(&decoded).expect("re-encode must not panic");
     assert_eq!(encoded, input, "round-trip must reproduce the original bytes");
 }
+
+// oracle: reference microsoft/FreeRDP-mirror@f31f15e7cc3d:libfreerdp/core/settings.c
+#[test]
+fn window_list_capability_from_freerdp_decodes_as_supported_ex() {
+    use ironrdp_pdu::rdp::capability_sets::{WindowList, WindowSupportLevel};
+
+    // FreeRDP servers set wndSupportLevel to WINDOW_LEVEL_SUPPORTED | WINDOW_LEVEL_SUPPORTED_EX.
+    let buffer = [
+        0x03, 0x00, 0x00, 0x00, // wndSupportLevel
+        0x03, // numIconCaches
+        0x0c, 0x00, // numIconCacheEntries
+    ];
+
+    let window_list: WindowList = decode(buffer.as_slice()).expect("decode the FreeRDP window list capability");
+
+    assert_eq!(window_list.support_level, WindowSupportLevel::SupportedEx);
+}
