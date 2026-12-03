@@ -672,7 +672,7 @@ struct ConnectArgs {
     no_prompt: bool,
     /// Stay until the session ends, the way an RDP client window does: exit with success when the
     /// session ends gracefully and with an error when it fails. When the daemon already has an
-    /// active session to the same server, wait on that session instead of refusing to connect, so
+    /// active session to the same server and port, wait on that session instead of refusing to connect, so
     /// a supervisor that restarts this command does not lose a live session.
     #[arg(long)]
     wait: bool,
@@ -1724,51 +1724,71 @@ fn build_connect_request(args: ConnectArgs) -> anyhow::Result<Request> {
 
 /// Connects and returns only once the session ends: `Ok` for a graceful end, an error otherwise.
 ///
-/// A session already active at this endpoint to the same server is waited on rather than refused,
-/// so a supervisor that restarts this command (as WSLGd restarts its RDP client) keeps the session.
+/// A session already active at this endpoint to the same server and port is waited on rather than
+/// refused, so a supervisor that restarts this command (as WSLGd restarts its RDP client) keeps the
+/// session. The wait follows that one session by its number, never a session that replaces it.
 async fn connect_and_wait(endpoint: &Endpoint, request: Request) -> anyhow::Result<()> {
-    use ironrdp_rpc::ipc::{AgentErrorCategory, ConnState};
+    use ironrdp_rpc::ipc::AgentErrorCategory;
 
     const POLL_INTERVAL: core::time::Duration = core::time::Duration::from_secs(1);
 
     let Request::Connect { properties, .. } = &request else {
         anyhow::bail!("expected a connect request");
     };
-    let server = properties
-        .full_address()
-        .context("invalid 'full address'")?
-        .map(|address| address.host.to_string());
+    let requested = requested_endpoint(properties)?;
 
-    match transport::send_request(endpoint, &request).await? {
-        Response::Ok(_) => {}
+    let mut status = match transport::send_request(endpoint, &request).await? {
+        // The daemon refuses every other connect while this session is connecting, so the session
+        // it reports now is the one this request started.
+        Response::Ok(_) => query_status(endpoint).await?,
         Response::Err(error) if error.category == AgentErrorCategory::Conflict => {
             let status = query_status(endpoint).await?;
-            let active_host = status.destination.as_deref().map(destination_host);
-            let same_server = server
+            let active = status
+                .destination
                 .as_deref()
-                .zip(active_host)
-                .is_some_and(|(server, active)| server.eq_ignore_ascii_case(active));
-            anyhow::ensure!(same_server, "{}", error.message);
+                .and_then(|destination| ironrdp_daemon::known_certificates::normalize_endpoint(destination).ok());
+            anyhow::ensure!(requested.is_some() && requested == active, "{}", error.message);
             eprintln!(
                 "waiting on the session already active at {}",
                 status.destination.as_deref().unwrap_or_default()
             );
+            status
         }
         Response::Err(error) => anyhow::bail!("{error}"),
-    }
+    };
+    let session_id = status
+        .session_id
+        .context("the daemon does not number its sessions; restart it with this version to use --wait")?;
 
     loop {
-        let status = query_status(endpoint).await?;
-        match status.state {
-            ConnState::Connecting | ConnState::Connected | ConnState::Disconnecting => {
-                tokio::time::sleep(POLL_INTERVAL).await;
-            }
-            ConnState::Disconnected => return Ok(()),
-            ConnState::Failed => {
-                anyhow::bail!("{}", status.message.as_deref().unwrap_or("connection failed"))
-            }
-            ConnState::NoSession => anyhow::bail!("the daemon no longer has the session"),
+        if let Some(outcome) = session_outcome(session_id, &status) {
+            return outcome;
         }
+        tokio::time::sleep(POLL_INTERVAL).await;
+        status = query_status(endpoint).await?;
+    }
+}
+
+/// The outcome of session `session_id` according to `status`, or `None` while it lasts.
+fn session_outcome(session_id: u64, status: &ironrdp_rpc::ipc::StatusInfo) -> Option<anyhow::Result<()>> {
+    use ironrdp_rpc::ipc::ConnState;
+
+    if status.state == ConnState::NoSession {
+        return Some(Err(anyhow::anyhow!("the daemon no longer has the session")));
+    }
+    if status.session_id != Some(session_id) {
+        return Some(Err(anyhow::anyhow!(
+            "the session ended and the daemon started another one in its place"
+        )));
+    }
+    match status.state {
+        ConnState::Connecting | ConnState::Connected | ConnState::Disconnecting => None,
+        ConnState::Disconnected => Some(Ok(())),
+        ConnState::Failed => Some(Err(anyhow::anyhow!(
+            "{}",
+            status.message.as_deref().unwrap_or("connection failed")
+        ))),
+        ConnState::NoSession => Some(Err(anyhow::anyhow!("the daemon no longer has the session"))),
     }
 }
 
@@ -1780,12 +1800,36 @@ async fn query_status(endpoint: &Endpoint) -> anyhow::Result<ironrdp_rpc::ipc::S
     }
 }
 
-/// The host of a `host:port` destination, keeping IPv6 brackets as `TargetHost` displays them.
-fn destination_host(destination: &str) -> &str {
-    destination
-        .rsplit_once(':')
-        .filter(|(_, port)| port.parse::<u16>().is_ok())
-        .map_or(destination, |(host, _)| host)
+/// The normalized `host:port` endpoint a connect request names, chosen as the client chooses its
+/// destination: `full address`, else `alternate full address`, with `server port` when the address
+/// has no port, and the default port otherwise.
+///
+/// `None` when the request names no server, as when the daemon's overlay supplies it, and for
+/// VMConnect, whose endpoint is the Hyper-V host rather than the VM: an endpoint that does not
+/// identify the session never matches an active one.
+fn requested_endpoint(properties: &PropertySet) -> anyhow::Result<Option<String>> {
+    if properties.vmconnect_id().is_some() {
+        return Ok(None);
+    }
+    let address = match properties.full_address().context("invalid 'full address'")? {
+        Some(address) => Some(address),
+        None => properties
+            .alternate_full_address()
+            .context("invalid 'alternate full address'")?,
+    };
+    let Some(address) = address else {
+        return Ok(None);
+    };
+    let port = match address.port {
+        Some(port) => Some(port),
+        None => properties.server_port().context("invalid 'server port'")?,
+    };
+    let endpoint = TargetAddr {
+        host: address.host,
+        port,
+    }
+    .to_string();
+    ironrdp_daemon::known_certificates::normalize_endpoint(&endpoint).map(Some)
 }
 
 /// Connects, waits for the outcome, and, like mstsc, offers to accept a server certificate that
@@ -3530,13 +3574,75 @@ mod tests {
         }
     }
 
+    /// The endpoint requested by `.rdp` file `lines`.
+    fn requested(lines: &[&str]) -> Option<String> {
+        let mut properties = ironrdp_propertyset::PropertySet::new();
+        ironrdp_rdpfile::load(&mut properties, &lines.join("\r\n")).expect("valid .rdp lines");
+        super::requested_endpoint(&properties).expect("valid properties")
+    }
+
+    // oracle: mutant a requested_endpoint that drops the port or ignores the address fallbacks
+    #[rstest::rstest]
+    #[case::default_port(&["full address:s:RDP.example.test"], Some("rdp.example.test:3389"))]
+    #[case::own_port(&["full address:s:rdp.example.test:3390"], Some("rdp.example.test:3390"))]
+    #[case::server_port(&["full address:s:rdp.example.test", "server port:i:3391"], Some("rdp.example.test:3391"))]
+    #[case::alternate(&["alternate full address:s:alt.example.test"], Some("alt.example.test:3389"))]
+    #[case::full_over_alternate(
+        &["full address:s:rdp.example.test", "alternate full address:s:alt.example.test"],
+        Some("rdp.example.test:3389")
+    )]
+    #[case::ipv6(&["full address:s:[fe80::1]:3389"], Some("[fe80::1]:3389"))]
+    #[case::vm_id(
+        &["full address:s:932101F1-54BF-4DE3-8C76-29AADF8B8B10"],
+        Some("932101f1-54bf-4de3-8c76-29aadf8b8b10:3389")
+    )]
+    #[case::no_server(&[], None)]
+    #[case::vmconnect(
+        &["full address:s:hyperv.example.test", "ironrdp_vmconnect:s:932101F1-54BF-4DE3-8C76-29AADF8B8B10"],
+        None
+    )]
+    fn requested_endpoint_identifies_the_target(#[case] lines: &[&str], #[case] expected: Option<&str>) {
+        assert_eq!(requested(lines).as_deref(), expected);
+    }
+
+    fn status(state: ironrdp_rpc::ipc::ConnState, session_id: Option<u64>) -> ironrdp_rpc::ipc::StatusInfo {
+        ironrdp_rpc::ipc::StatusInfo {
+            state,
+            destination: Some("rdp.example.test:3389".to_owned()),
+            width: None,
+            height: None,
+            message: Some("server closed the connection".to_owned()),
+            credentials_loaded: false,
+            untrusted_certificate: None,
+            frame_number: None,
+            session_id,
+        }
+    }
+
+    // oracle: mutant a session_outcome that follows whichever session the daemon reports
     #[test]
-    fn destination_host_drops_only_the_port() {
-        assert_eq!(
-            super::destination_host("932101F1-54BF-4DE3-8C76-29AADF8B8B10:3389"),
-            "932101F1-54BF-4DE3-8C76-29AADF8B8B10"
+    fn the_wait_ends_with_its_own_session() {
+        use ironrdp_rpc::ipc::ConnState;
+
+        assert!(super::session_outcome(1, &status(ConnState::Connected, Some(1))).is_none());
+        assert!(matches!(
+            super::session_outcome(1, &status(ConnState::Disconnected, Some(1))),
+            Some(Ok(()))
+        ));
+        let failed = super::session_outcome(1, &status(ConnState::Failed, Some(1)));
+        assert!(
+            matches!(&failed, Some(Err(error)) if error.to_string() == "server closed the connection"),
+            "{failed:?}"
         );
-        assert_eq!(super::destination_host("[fe80::1]:3389"), "[fe80::1]");
-        assert_eq!(super::destination_host("rdp.example.test"), "rdp.example.test");
+        // A session that replaced this one says nothing about how this one ended.
+        let replaced = super::session_outcome(1, &status(ConnState::Connected, Some(2)));
+        assert!(
+            matches!(&replaced, Some(Err(error)) if error.to_string().contains("another one in its place")),
+            "{replaced:?}"
+        );
+        assert!(matches!(
+            super::session_outcome(1, &status(ConnState::NoSession, None)),
+            Some(Err(_))
+        ));
     }
 }

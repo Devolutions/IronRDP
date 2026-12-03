@@ -113,7 +113,7 @@ Override with `--endpoint <PATH-OR-PIPE>` on any subcommand.
                                  Always use `--no-prompt` for automation; it returns after the request is accepted.
                                  Otherwise a daemon-backed TTY waits up to 120 seconds for the outcome and may prompt to trust a certificate.
                                  `--wait` never prompts and returns only when the session ends: success for a graceful end,
-                                 an error when it fails. An active session to the same server is waited on instead of refused,
+                                 an error when it fails. An active session to the same server and port is waited on instead of refused,
                                  so a supervisor can restart the command without losing the session.
                                  Precedence (low to high): .rdp file -> `--prop`
                                  overrides -> named flags (`--server`/`-u`/`-p`/`-d`). When those

@@ -368,6 +368,8 @@ pub struct Daemon {
     next_rail_generation: Arc<AtomicU64>,
     /// Assigns RAIL launch IDs across every session so they remain unambiguous with their generation.
     next_rail_launch_id: AtomicU64,
+    /// Numbers the sessions, so a caller waiting on one can tell it from a session that replaced it.
+    next_session_id: AtomicU64,
     certificate_validation: CertificateValidation,
     /// Default smartcard enablement when `ironrdp_smartcard` is absent from connect properties.
     smartcard_default: bool,
@@ -386,6 +388,8 @@ pub struct Daemon {
 
 /// Per-session state owned by the request handler.
 struct Session {
+    /// Number of this session, unique within the daemon; see [`StatusInfo::session_id`].
+    id: u64,
     input_tx: RdpInputSender,
     input_db: Database,
     destination: String,
@@ -810,6 +814,7 @@ impl Daemon {
             credentials_loaded,
             next_rail_generation: Arc::new(AtomicU64::new(1)),
             next_rail_launch_id: AtomicU64::new(1),
+            next_session_id: AtomicU64::new(1),
             certificate_validation,
             smartcard_default,
             pointer_software_rendering,
@@ -1327,6 +1332,7 @@ impl Daemon {
         }
 
         let session = Session {
+            id: self.next_session_id.fetch_add(1, Ordering::Relaxed),
             input_tx,
             input_db: Database::new(),
             destination,
@@ -1449,16 +1455,17 @@ impl Daemon {
                 credentials_loaded: self.credentials_loaded,
                 untrusted_certificate: None,
                 frame_number: None,
+                session_id: None,
             },
             Some(session) => {
                 let live = session.live.lock().expect("session live state poisoned");
-                self.session_status(&session.destination, &live)
+                self.session_status(session.id, &session.destination, &live)
             }
         };
         Response::Ok(Payload::Status(info))
     }
 
-    fn session_status(&self, destination: &str, live: &Live) -> StatusInfo {
+    fn session_status(&self, session_id: u64, destination: &str, live: &Live) -> StatusInfo {
         let (width, height, frame_number) = match &live.frame {
             Some(frame) => (Some(frame.width), Some(frame.height), Some(live.frame_number)),
             None => (None, None, None),
@@ -1487,6 +1494,7 @@ impl Daemon {
             credentials_loaded: self.credentials_loaded,
             untrusted_certificate,
             frame_number,
+            session_id: Some(session_id),
         }
     }
 
@@ -1502,12 +1510,13 @@ impl Daemon {
                 format!("frame wait timeout exceeds {MAX_WAIT_TIMEOUT_MS} ms"),
             );
         }
-        let (destination, live, frame_notify) = {
+        let (session_id, destination, live, frame_notify) = {
             let guard = self.state.lock().expect("daemon state poisoned");
             let Some(session) = guard.as_ref() else {
                 return Response::typed_error(crate::ipc::AgentErrorCategory::Unavailable, "no active session");
             };
             (
+                session.id,
                 session.destination.clone(),
                 Arc::clone(&session.live),
                 Arc::clone(&session.frame_notify),
@@ -1522,7 +1531,7 @@ impl Daemon {
                 // A frame that arrives with the session's end or the deadline still counts, so it is checked first.
                 let live = live.lock().expect("session live state poisoned");
                 if after_frame < live.frame_number {
-                    return Response::Ok(Payload::Status(self.session_status(&destination, &live)));
+                    return Response::Ok(Payload::Status(self.session_status(session_id, &destination, &live)));
                 }
                 let failure = if matches!(live.state, ConnState::Disconnected | ConnState::Failed) {
                     Some("session ended")
@@ -3263,6 +3272,7 @@ mod tests {
         }));
         let rail_notify = Arc::new(tokio::sync::Notify::new());
         *daemon.state.lock().expect("daemon state poisoned") = Some(Session {
+            id: 7,
             input_tx,
             input_db: Database::new(),
             destination: "server.example".to_owned(),
@@ -3277,6 +3287,21 @@ mod tests {
             _drive_watcher: None,
         });
         (daemon, input_rx, live, rail_notify)
+    }
+
+    // oracle: mutant a Daemon::status that leaves out the session number
+    #[test]
+    fn status_reports_the_session_number() {
+        let Response::Ok(Payload::Status(status)) = Daemon::with_overlay(PropertySet::new()).status() else {
+            panic!("expected status response");
+        };
+        assert_eq!(status.session_id, None);
+
+        let (daemon, _input_rx, _live, _) = active_rail_session(false);
+        let Response::Ok(Payload::Status(status)) = daemon.status() else {
+            panic!("expected status response");
+        };
+        assert_eq!(status.session_id, Some(7));
     }
 
     #[test]
