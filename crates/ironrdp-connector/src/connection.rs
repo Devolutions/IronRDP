@@ -2484,6 +2484,12 @@ fn create_client_info_pdu(
 
     if config.remote_application_mode {
         flags |= ClientInfoFlags::RAIL;
+        // Enhanced RemoteApp: the server presents each window from its own graphics pipeline
+        // surface, which the EGFX client maps to the window. FreeRDP-based servers, such as the
+        // WSLg compositor, refuse RemoteApp without it.
+        if config.support_dyn_vc_gfx_protocol {
+            flags |= ClientInfoFlags::HIDEF_RAIL_SUPPORTED;
+        }
     }
 
     // Advertise bulk compression support if configured
