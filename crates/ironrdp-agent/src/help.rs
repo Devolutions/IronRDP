@@ -104,7 +104,7 @@ Override with `--endpoint <PATH-OR-PIPE>` on any subcommand.
                                  Path: `%APPDATA%\ironrdp-agent\known_certificates` (Windows) or
                                  `~/.config/ironrdp-agent/known_certificates`; override with
                                  `IRONRDP_AGENT_KNOWN_CERTIFICATES`.
-- `connect [--no-prompt] [--no-auto-start|--auto-start] [--rdp-file F] [--prop KEY:TYPE:VALUE]... [--server H[:PORT]] [-u USER] [-p PASS] [-d DOMAIN] [--remote-guard [negotiate|ntlm|kerberos]] [--vmconnect VM_ID] [--vmconnect-basic] [--vmconnect-current-user] [--sandbox-id ID] [--sandbox-pipe PATH] [--log-directive D]`
+- `connect [--no-prompt] [--wait] [--no-auto-start|--auto-start] [--rdp-file F] [--prop KEY:TYPE:VALUE]... [--server H[:PORT]] [-u USER] [-p PASS] [-d DOMAIN] [--remote-guard [negotiate|ntlm|kerberos]] [--vmconnect VM_ID] [--vmconnect-basic] [--vmconnect-current-user] [--sandbox-id ID] [--sandbox-pipe PATH] [--log-directive D]`
                                  Merge an optional .rdp file with CLI overrides into one config and
                                  open a session. The default daemon starts automatically when absent;
                                  `--no-auto-start` requires it to be running. An explicit
@@ -112,6 +112,9 @@ Override with `--endpoint <PATH-OR-PIPE>` on any subcommand.
                                  `--backend active-x` never auto-starts.
                                  Always use `--no-prompt` for automation; it returns after the request is accepted.
                                  Otherwise a daemon-backed TTY waits up to 120 seconds for the outcome and may prompt to trust a certificate.
+                                 `--wait` never prompts and returns only when the session ends: success for a graceful end,
+                                 an error when it fails. An active session to the same server is waited on instead of refused,
+                                 so a supervisor can restart the command without losing the session.
                                  Precedence (low to high): .rdp file -> `--prop`
                                  overrides -> named flags (`--server`/`-u`/`-p`/`-d`). When those
                                  flags are omitted, `RDP_HOSTNAME`, `RDP_USERNAME`, and

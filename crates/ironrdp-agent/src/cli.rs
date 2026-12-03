@@ -670,6 +670,12 @@ struct ConnectArgs {
     /// validation once or permanently.
     #[arg(long)]
     no_prompt: bool,
+    /// Stay until the session ends, the way an RDP client window does: exit with success when the
+    /// session ends gracefully and with an error when it fails. When the daemon already has an
+    /// active session to the same server, wait on that session instead of refusing to connect, so
+    /// a supervisor that restarts this command does not lose a live session.
+    #[arg(long)]
+    wait: bool,
     /// Require a running daemon instead of starting the default one automatically.
     #[arg(long, conflicts_with = "auto_start")]
     no_auto_start: bool,
@@ -1189,7 +1195,12 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                 anyhow::bail!("--auto-start requires --backend daemon");
             }
             let should_start = should_auto_start(cli.backend, explicit_endpoint, args.no_auto_start, args.auto_start);
-            let interactive = !args.no_prompt
+            let wait = args.wait;
+            if wait && cli.backend != Backend::Daemon {
+                anyhow::bail!("--wait requires --backend daemon");
+            }
+            let interactive = !wait
+                && !args.no_prompt
                 && cli.backend == Backend::Daemon
                 && std::io::stdin().is_terminal()
                 && std::io::stderr().is_terminal();
@@ -1206,6 +1217,9 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             if should_start {
                 crate::daemon_lifecycle::ensure_started(&endpoint, crate::daemon_lifecycle::Settings::default())
                     .await?;
+            }
+            if wait {
+                return connect_and_wait(&endpoint, request).await;
             }
             if interactive {
                 return connect_interactively(&endpoint, request).await;
@@ -1706,6 +1720,72 @@ fn build_connect_request(args: ConnectArgs) -> anyhow::Result<Request> {
         properties,
         log_directive: args.log_directive,
     })
+}
+
+/// Connects and returns only once the session ends: `Ok` for a graceful end, an error otherwise.
+///
+/// A session already active at this endpoint to the same server is waited on rather than refused,
+/// so a supervisor that restarts this command (as WSLGd restarts its RDP client) keeps the session.
+async fn connect_and_wait(endpoint: &Endpoint, request: Request) -> anyhow::Result<()> {
+    use ironrdp_rpc::ipc::{AgentErrorCategory, ConnState};
+
+    const POLL_INTERVAL: core::time::Duration = core::time::Duration::from_secs(1);
+
+    let Request::Connect { properties, .. } = &request else {
+        anyhow::bail!("expected a connect request");
+    };
+    let server = properties
+        .full_address()
+        .context("invalid 'full address'")?
+        .map(|address| address.host.to_string());
+
+    match transport::send_request(endpoint, &request).await? {
+        Response::Ok(_) => {}
+        Response::Err(error) if error.category == AgentErrorCategory::Conflict => {
+            let status = query_status(endpoint).await?;
+            let active_host = status.destination.as_deref().map(destination_host);
+            let same_server = server
+                .as_deref()
+                .zip(active_host)
+                .is_some_and(|(server, active)| server.eq_ignore_ascii_case(active));
+            anyhow::ensure!(same_server, "{}", error.message);
+            eprintln!(
+                "waiting on the session already active at {}",
+                status.destination.as_deref().unwrap_or_default()
+            );
+        }
+        Response::Err(error) => anyhow::bail!("{error}"),
+    }
+
+    loop {
+        let status = query_status(endpoint).await?;
+        match status.state {
+            ConnState::Connecting | ConnState::Connected | ConnState::Disconnecting => {
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+            ConnState::Disconnected => return Ok(()),
+            ConnState::Failed => {
+                anyhow::bail!("{}", status.message.as_deref().unwrap_or("connection failed"))
+            }
+            ConnState::NoSession => anyhow::bail!("the daemon no longer has the session"),
+        }
+    }
+}
+
+async fn query_status(endpoint: &Endpoint) -> anyhow::Result<ironrdp_rpc::ipc::StatusInfo> {
+    match transport::send_request(endpoint, &Request::Status).await? {
+        Response::Ok(Payload::Status(status)) => Ok(status),
+        Response::Ok(_) => anyhow::bail!("unexpected status response"),
+        Response::Err(error) => anyhow::bail!("{error}"),
+    }
+}
+
+/// The host of a `host:port` destination, keeping IPv6 brackets as `TargetHost` displays them.
+fn destination_host(destination: &str) -> &str {
+    destination
+        .rsplit_once(':')
+        .filter(|(_, port)| port.parse::<u16>().is_ok())
+        .map_or(destination, |(host, _)| host)
 }
 
 /// Connects, waits for the outcome, and, like mstsc, offers to accept a server certificate that
@@ -3448,5 +3528,15 @@ mod tests {
                 "ActiveX RPC endpoint is unavailable at \\\\.\\pipe\\remote-guard\0invalid; start an ActiveX host with IRONRDP_ACTIVEX_RPC=1"
             );
         }
+    }
+
+    #[test]
+    fn destination_host_drops_only_the_port() {
+        assert_eq!(
+            super::destination_host("932101F1-54BF-4DE3-8C76-29AADF8B8B10:3389"),
+            "932101F1-54BF-4DE3-8C76-29AADF8B8B10"
+        );
+        assert_eq!(super::destination_host("[fe80::1]:3389"), "[fe80::1]");
+        assert_eq!(super::destination_host("rdp.example.test"), "rdp.example.test");
     }
 }
