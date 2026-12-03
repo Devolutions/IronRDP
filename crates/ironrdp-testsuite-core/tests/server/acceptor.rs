@@ -2251,7 +2251,7 @@ async fn credssp_logon(
         protocol,
         "server.example.com".to_owned().into(),
         public_key.clone(),
-        None,
+        CredsspAuth::Ntlm,
     )
     .unwrap();
     let first_message = client_credssp_message(&mut client, request);
