@@ -205,3 +205,61 @@ async fn color_pointer_exceeding_the_negotiated_ceiling_is_dropped(
     }));
     assert!(updates.next().await.is_none());
 }
+
+// oracle: spec MS-RDPBCGR §2.2.9.1.1.4.4 (xorMaskData is a bottom-up DIB, whose 32 bpp pixels are B, G, R, A)
+// A colored pointer from a server keeps its colors and orientation on the client: blue stays blue, not orange.
+#[rstest::rstest]
+#[case::new_pointer(4, LargePointerSupportFlags::empty())]
+#[case::large_pointer(128, LargePointerSupportFlags::all())]
+#[tokio::test]
+async fn alpha_pointer_colors_survive_encoding_and_decoding(
+    #[case] width: u16,
+    #[case] flags: LargePointerSupportFlags,
+) {
+    use ironrdp_graphics::pointer::{DecodedPointer, PointerBitmapTarget};
+
+    // Windows' busy-cursor blue on the top row and a green on the bottom one. Neither color is the
+    // other's R/B swap, so a decoder that skips the color conversion, the vertical flip, or both
+    // cannot reproduce the expected pixels.
+    const BLUE_BGRA: [u8; 4] = [0xD4, 0x78, 0x00, 0xFF];
+    const GREEN_BGRA: [u8; 4] = [0x40, 0xC0, 0x20, 0xFF];
+    let row = |pixel: [u8; 4]| pixel.repeat(usize::from(width));
+    // Bottom-up: the bottom row first.
+    let data = [row(GREEN_BGRA), row(BLUE_BGRA)].concat();
+    let mut encoder = test_encoder(20, flags);
+    let mut updates = encoder.update(DisplayUpdate::RGBAPointer(RGBAPointer {
+        cache_index: 0,
+        width,
+        height: 2,
+        hot_x: 0,
+        hot_y: 0,
+        data,
+    }));
+    let mut fragmenter = updates.next().await.expect("a pointer update").unwrap();
+    let mut bytes = vec![0; 8192];
+    let length = fragmenter.next(&mut bytes).expect("pointer frame");
+    let mut cursor = ReadCursor::new(&bytes[..length]);
+    let _ = decode_cursor::<FastPathHeader>(&mut cursor).unwrap();
+    let pdu = decode_cursor::<FastPathUpdatePdu<'_>>(&mut cursor).unwrap();
+    let decoded = match pdu.update_code {
+        UpdateCode::NewPointer => DecodedPointer::decode_pointer_attribute(
+            &decode::<PointerAttribute<'_>>(pdu.data).unwrap(),
+            PointerBitmapTarget::Accelerated,
+        ),
+        UpdateCode::LargePointer => DecodedPointer::decode_large_pointer_attribute(
+            &decode::<LargePointerAttribute<'_>>(pdu.data).unwrap(),
+            PointerBitmapTarget::Accelerated,
+        ),
+        other => panic!("unexpected pointer update code: {other:?}"),
+    }
+    .unwrap();
+
+    // Decoded pointers are top-down R, G, B, A.
+    let pixels = decoded.bitmap_data;
+    assert_eq!(&pixels[..4], &[0x00, 0x78, 0xD4, 0xFF], "top-left pixel is blue");
+    assert_eq!(
+        &pixels[pixels.len() - 4..],
+        &[0x20, 0xC0, 0x40, 0xFF],
+        "bottom-right pixel is green"
+    );
+}
