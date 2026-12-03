@@ -8,14 +8,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Context as _;
-use ironrdp::client::rail::RailInputEvent;
+use ironrdp::client::rail::{RailControlEvent, RailInputEvent};
 use ironrdp::client::rdp::{
     AutoReconnectDecision, RDPEI_MAX_TOUCH_CONTACTS, RdpInputEvent, RdpInputSender, RdpOutputEvent,
 };
 use ironrdp::rdpei::RdpeiInputState;
 use ironrdp::rdpei::contact::{TouchFrameBuilder, TouchPhase};
 use ironrdp_daemon::daemon::{Daemon, ResizeError};
-use ironrdp_rail::pdu::{ActivatePdu, SystemCommand, SystemCommandPdu};
+use ironrdp_rail::pdu::{ActivatePdu, LocalMoveSizePdu, SystemCommand, SystemCommandPdu};
 use raw_window_handle::{DisplayHandle, HasDisplayHandle as _};
 use smallvec::SmallVec;
 use tracing::{debug, error, info, trace, warn};
@@ -103,6 +103,10 @@ impl App {
         initial_window_size: PhysicalSize<u32>,
         remote_app: bool,
     ) -> anyhow::Result<Self> {
+        #[cfg(windows)]
+        if remote_app {
+            crate::rail::system_commands::set_sender(input_event_sender.clone());
+        }
         let inner = RpcApp::new_inner(
             event_loop,
             InputTarget::Direct(input_event_sender.clone()),
@@ -115,6 +119,14 @@ impl App {
             #[cfg(target_os = "macos")]
             clipboard: None,
         })
+    }
+
+    /// Sets the top-left corner of the client desktop from the primary monitor's: pointer
+    /// positions are relative to it, and RemoteApp window positions to the primary monitor.
+    #[must_use]
+    pub fn with_desktop_origin(mut self, origin: (i32, i32)) -> Self {
+        self.inner.rail_windows.set_desktop_origin(origin);
+        self
     }
 
     /// Attaches a macOS clipboard bridge owned by the window event loop.
@@ -620,12 +632,50 @@ impl RpcApp {
                 // A pending release goes out before any later input.
                 self.send_pending_rail_input();
                 // A RemoteApp window shows its server rectangle 1:1 at the server position.
-                let origin = self.rail_windows.model(rail_window_id).map(|model| (model.x, model.y));
+                let origin = self.rail_windows.session_origin(rail_window_id);
                 let to_session = |x: f64, y: f64| origin.and_then(|origin| window_point_to_desktop(origin, x, y));
                 forward_input_event(&self.input_target, &mut self.input_database, &input, &to_session);
             }
             _ => {}
         }
+    }
+
+    /// Moves or resizes a local window for the server (MS-RDPERP 3.2.5.2.7).
+    ///
+    /// At a Move/Size Start, as when an app with client-side decorations is dragged by its title
+    /// bar, the local window manager runs its own move or size loop until the user lets go. The
+    /// window's new place then goes back in a Client Window Move PDU, and the button release the
+    /// loop took goes to the server, which needs it to end the move. At a Move/Size End, the
+    /// window goes where the server puts it.
+    fn on_local_move_size(&mut self, pdu: LocalMoveSizePdu) {
+        let (x, y) = (i32::from(pdu.x), i32::from(pdu.y));
+        if !pdu.is_start {
+            if let Some(window) = self.rail_windows.local_window(pdu.window_id) {
+                window.set_outer_position(PhysicalPosition::new(x, y));
+            }
+            self.rail_windows.set_origin(pdu.window_id, x, y);
+            return;
+        }
+        #[cfg(windows)]
+        {
+            let Some(window) = self.rail_windows.local_window(pdu.window_id) else {
+                return;
+            };
+            let Some(rectangle) = win32::run_move_size_loop(&window, pdu.move_size_type) else {
+                debug!(?pdu, "Unable to run a local move or resize");
+                return;
+            };
+            self.rail_windows
+                .set_origin(pdu.window_id, i32::from(rectangle.left), i32::from(rectangle.top));
+            self.send_rail_input(RailInputEvent::WindowMove(ironrdp_rail::pdu::WindowMovePdu {
+                window_id: pdu.window_id,
+                rectangle,
+            }));
+            self.release_pending = true;
+            self.send_pending_rail_input();
+        }
+        #[cfg(not(windows))]
+        debug!(?pdu, x, y, "Local move and resize are only supported on Windows");
     }
 
     /// Sends a RAIL control, or queues it behind earlier ones while the session input queue
@@ -855,6 +905,11 @@ impl RpcApp {
                     "RAIL application identity received"
                 );
             }
+            RdpOutputEvent::RailControl(RailControlEvent::PowerDisplayRequest(pdu)) => {
+                debug!(active = pdu.active, "RAIL power display request");
+                keep_display_on(pdu.active);
+            }
+            RdpOutputEvent::RailControl(RailControlEvent::LocalMoveSize(pdu)) => self.on_local_move_size(pdu),
             RdpOutputEvent::RailControl(control) => {
                 debug!(?control, "RAIL control received");
             }
@@ -1225,4 +1280,85 @@ fn mouse_button_operation(state: event::ElementState, button: event::MouseButton
         event::ElementState::Pressed => ironrdp::input::Operation::MouseButtonPressed(mouse_button),
         event::ElementState::Released => ironrdp::input::Operation::MouseButtonReleased(mouse_button),
     })
+}
+
+/// Keeps the local display on while the server's session is active ([MS-RDPERP] 2.2.2.13.1 Power
+/// Display Request), and lets it sleep again when the session goes idle. The request belongs to the
+/// event loop's thread, and ends with the process.
+fn keep_display_on(active: bool) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, SetThreadExecutionState};
+        let state = if active {
+            ES_CONTINUOUS | ES_DISPLAY_REQUIRED
+        } else {
+            ES_CONTINUOUS
+        };
+        // SAFETY: No preconditions; it only changes this thread's power request.
+        if unsafe { SetThreadExecutionState(state) }.0 == 0 {
+            debug!(active, "Unable to change the display power request");
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = active;
+}
+
+/// The Windows move and size loops behind RAIL local move and resize.
+#[cfg(windows)]
+mod win32 {
+    use ironrdp_rail::pdu::{MoveSizeType, Rectangle};
+    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, SC_MOVE, SC_SIZE, SendMessageW, WM_SYSCOMMAND};
+    use winit::window::Window;
+
+    /// `HTCAPTION`: a move with the mouse, as when the title bar is dragged.
+    const HTCAPTION: usize = 2;
+
+    /// Runs the window manager's modal move or size loop on `window`, which returns once the
+    /// user lets go, and returns the window's rectangle then.
+    pub(super) fn run_move_size_loop(window: &Window, kind: MoveSizeType) -> Option<Rectangle> {
+        let RawWindowHandle::Win32(handle) = window.window_handle().ok()?.as_raw() else {
+            return None;
+        };
+        let hwnd = HWND(core::ptr::with_exposed_provenance_mut(
+            handle.hwnd.get().cast_unsigned(),
+        ));
+        let (sc_move, sc_size) = (usize::try_from(SC_MOVE).ok()?, usize::try_from(SC_SIZE).ok()?);
+        // SC_SIZE plus the edge, numbered as WMSZ_LEFT (1) to WMSZ_BOTTOMRIGHT (8).
+        let command = match kind {
+            MoveSizeType::Move => sc_move | HTCAPTION,
+            MoveSizeType::KeyMove => sc_move,
+            MoveSizeType::KeySize => sc_size,
+            MoveSizeType::Left => sc_size + 1,
+            MoveSizeType::Right => sc_size + 2,
+            MoveSizeType::Top => sc_size + 3,
+            MoveSizeType::TopLeft => sc_size + 4,
+            MoveSizeType::TopRight => sc_size + 5,
+            MoveSizeType::Bottom => sc_size + 6,
+            MoveSizeType::BottomLeft => sc_size + 7,
+            MoveSizeType::BottomRight => sc_size + 8,
+        };
+        // The window holds the mouse since the button press that led here (winit captures it),
+        // and a mouse move or size loop ends at once unless the capture is released first.
+        //
+        // SAFETY: No preconditions; it releases this thread's mouse capture, if any.
+        if let Err(error) = unsafe { ReleaseCapture() } {
+            tracing::debug!(%error, "Unable to release the mouse capture");
+        }
+        // SAFETY: `hwnd` is a window of this thread, alive while `window` is borrowed; the loop
+        // dispatches messages and returns when the move or resize ends.
+        unsafe { SendMessageW(hwnd, WM_SYSCOMMAND, Some(WPARAM(command)), Some(LPARAM(0))) };
+        let mut rect = RECT::default();
+        // SAFETY: as above, and `rect` is a valid out pointer.
+        unsafe { GetWindowRect(hwnd, &raw mut rect) }.ok()?;
+        let clamp = |value: i32| i16::try_from(value).unwrap_or(if value < 0 { i16::MIN } else { i16::MAX });
+        Some(Rectangle {
+            left: clamp(rect.left),
+            top: clamp(rect.top),
+            right: clamp(rect.right),
+            bottom: clamp(rect.bottom),
+        })
+    }
 }

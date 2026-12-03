@@ -58,6 +58,12 @@ fn main() -> anyhow::Result<()> {
     let event_loop_proxy = event_loop.create_proxy();
     let (output_event_sender, mut output_event_receiver) = output_channel(64);
     let remote_app = config.connector().remote_application_mode;
+    // The client desktop's top-left corner, which a monitor left of or above the primary moves.
+    let desktop_origin = config.connector().monitor_layout.as_ref().map_or((0, 0), |layout| {
+        let left = layout.monitors.iter().map(|monitor| monitor.left).min().unwrap_or(0);
+        let top = layout.monitors.iter().map(|monitor| monitor.top).min().unwrap_or(0);
+        (left.min(0), top.min(0))
+    });
     let initial_window_size = PhysicalSize::new(
         u32::from(config.connector().desktop_size.width),
         u32::from(config.connector().desktop_size.height),
@@ -83,7 +89,8 @@ fn main() -> anyhow::Result<()> {
     let input_event_sender = client.input_sender();
 
     let app = App::new(&event_loop, &input_event_sender, initial_window_size, remote_app)
-        .context("unable to initialize App")?;
+        .context("unable to initialize App")?
+        .with_desktop_origin(desktop_origin);
     #[cfg(target_os = "macos")]
     let mut app = match mac_clipboard {
         Some(clipboard) => app.with_clipboard(clipboard),
