@@ -833,6 +833,7 @@ struct LocalWindow {
     owner: Option<u32>,
     /// Whether the window shows its content with per-pixel alpha (a layered window), as it has
     /// had transparency.
+    #[cfg(windows)]
     layered: bool,
 }
 
@@ -1451,6 +1452,7 @@ fn create_local_window(
         window,
         surface,
         owner: None,
+        #[cfg(windows)]
         layered: false,
     })
 }
