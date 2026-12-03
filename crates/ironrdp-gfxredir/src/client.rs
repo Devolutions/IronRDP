@@ -5,6 +5,9 @@
 //! window presentation, and acknowledges the present so the server may draw into the buffer again.
 //! Opening pools and presenting windows are left to a [`GfxRedirBackend`], so this crate performs no
 //! I/O.
+//!
+//! Only unrotated presents are shown, which are all WSLg's compositor sends. A present that asks
+//! for a rotation is acknowledged without being shown.
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -20,6 +23,13 @@ use crate::pdu::{
     CAPS_VERSION_2_0, CapabilitySet, CreateBufferPdu, GfxRedirPdu, PIXEL_FORMAT_ARGB_8888, PIXEL_FORMAT_XRGB_8888,
     PresentBufferPdu,
 };
+
+/// Largest edge of a scaled presentation, as for graphics pipeline output.
+const MAX_TARGET_DIM: u32 = 32766;
+
+/// Largest scaled presentation, in bytes, so that a server cannot make the client allocate more
+/// than its pool holds by asking for a huge target.
+const MAX_PRESENT_BYTES: usize = 256 * 1024 * 1024;
 
 /// A shared memory section the server opened as a pool.
 pub trait SharedMemoryPool: Send {
@@ -116,13 +126,13 @@ impl GfxRedirClient {
             let row_bytes = usize::try_from(create.width).ok()?.checked_mul(4)?;
             let height = usize::try_from(create.height).ok()?;
             let end = stride.checked_mul(height)?.checked_add(offset)?;
-            (row_bytes <= stride && end <= pool.len()).then_some(())
+            (row_bytes != 0 && height != 0 && row_bytes <= stride && end <= pool.len()).then_some(())
         };
         if fits().is_none() {
             warn!(
                 buffer_id = create.buffer_id,
                 pool_id = create.pool_id,
-                "Ignoring a buffer that does not fit its pool"
+                "Ignoring an empty buffer or one that does not fit its pool"
             );
             return;
         }
@@ -140,6 +150,14 @@ impl GfxRedirClient {
     }
 
     fn present(&mut self, present: &PresentBufferPdu) {
+        if present.orientation != 0 {
+            warn!(
+                window_id = present.window_id,
+                orientation = present.orientation,
+                "Ignoring a rotated present"
+            );
+            return;
+        }
         let Some(buffer) = self.buffers.get(&present.buffer_id).copied() else {
             debug!(buffer_id = present.buffer_id, "Present for an unknown buffer");
             return;
@@ -189,9 +207,26 @@ fn clip(rect: &crate::pdu::Rect32, width: u32, height: u32) -> (u32, u32, u32, u
 /// Converts one pixel to straight-alpha RGBA.
 ///
 /// Both pixel formats are little-endian 32-bit `0xAARRGGBB` words, so the bytes are B, G, R, A.
+/// ARGB colors are premultiplied by alpha, as WSLg's compositor copies them with pixman, so they
+/// are divided by it, rounding to the nearest value.
 fn to_rgba(pixel: &[u8], has_alpha: bool) -> [u8; 4] {
-    let alpha = if has_alpha { pixel[3] } else { 0xFF };
-    [pixel[2], pixel[1], pixel[0], alpha]
+    if !has_alpha {
+        return [pixel[2], pixel[1], pixel[0], 0xFF];
+    }
+    let alpha = pixel[3];
+    let unpremultiply = |color: u8| -> u8 {
+        if alpha == 0 {
+            return 0;
+        }
+        let straight = (u16::from(color) * 255 + u16::from(alpha) / 2) / u16::from(alpha);
+        u8::try_from(straight).unwrap_or(u8::MAX)
+    };
+    [
+        unpremultiply(pixel[2]),
+        unpremultiply(pixel[1]),
+        unpremultiply(pixel[0]),
+        alpha,
+    ]
 }
 
 fn read_row(pool: &dyn SharedMemoryPool, buffer: &Buffer, row: u32, row_bytes: &mut [u8]) -> Option<()> {
@@ -232,10 +267,21 @@ fn read_region(
 /// The whole buffer resampled to the target size with nearest-neighbour sampling.
 fn read_scaled(pool: &dyn SharedMemoryPool, buffer: &Buffer, present: &PresentBufferPdu) -> Option<WindowPresentation> {
     let (target_width, target_height) = (present.target_width, present.target_height);
+    if target_width > MAX_TARGET_DIM || target_height > MAX_TARGET_DIM {
+        return None;
+    }
+    let byte_len = usize::try_from(target_width)
+        .ok()?
+        .checked_mul(usize::try_from(target_height).ok()?)?
+        .checked_mul(4)?;
+    if byte_len > MAX_PRESENT_BYTES {
+        return None;
+    }
     let source_width = u64::from(buffer.width);
     let source_height = u64::from(buffer.height);
     let mut row = vec![0u8; usize::try_from(buffer.width).ok()? * 4];
-    let mut rgba = Vec::with_capacity(usize::try_from(u64::from(target_width) * u64::from(target_height) * 4).ok()?);
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(byte_len).ok()?;
     let mut loaded_row = None;
     for y in 0..target_height {
         let source_y = u32::try_from(u64::from(y) * source_height / u64::from(target_height)).ok()?;

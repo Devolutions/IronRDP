@@ -99,14 +99,15 @@ fn client_advertises_version_2_0_when_the_channel_opens() {
 }
 
 // oracle: spec wayland.xml §wl_shm argb8888 ("[31:0] A:R:G:B 8:8:8:8 little endian")
+// oracle: reference microsoft/weston-mirror@7fbf69314f8a:libweston/compositor.c (weston_surface_copy_content: "Pixman formats are premultiplied")
 #[test]
-fn presented_argb_pixels_reach_the_window_as_rgba() {
+fn presented_argb_pixels_reach_the_window_as_straight_rgba() {
     let backend = FakeBackend::default();
     let mut client = ready_client(&backend, 2, 1, 2, PIXEL_FORMAT_ARGB_8888);
     backend.write(
         0,
         &[
-            0x10, 0x20, 0x30, 0x80, // pixel (0, 0): B, G, R, A
+            0x10, 0x20, 0x30, 0x80, // pixel (0, 0): B, G, R, A, premultiplied
             0x40, 0x50, 0x60, 0xFF, // pixel (1, 0)
         ],
     );
@@ -123,9 +124,20 @@ fn presented_argb_pixels_reach_the_window_as_rgba() {
             top: 0,
             right: 2,
             bottom: 1,
-            rgba: vec![0x30, 0x20, 0x10, 0x80, 0x60, 0x50, 0x40, 0xFF],
+            rgba: vec![0x60, 0x40, 0x20, 0x80, 0x60, 0x50, 0x40, 0xFF],
         }]
     );
+}
+
+#[test]
+fn fully_transparent_pixels_are_presented_black() {
+    let backend = FakeBackend::default();
+    let mut client = ready_client(&backend, 1, 1, 1, PIXEL_FORMAT_ARGB_8888);
+    backend.write(0, &[0x10, 0x20, 0x30, 0x00]);
+
+    present(&mut client, 1, 0, 0, 1, 1);
+
+    assert_eq!(backend.presentations()[0].rgba, [0, 0, 0, 0]);
 }
 
 // oracle: reference microsoft/FreeRDP-mirror@f31f15e7cc3d:include/freerdp/channels/gfxredir.h
@@ -192,6 +204,57 @@ fn a_window_whose_presentation_was_dropped_is_presented_whole_next_time() {
     let presentations = backend.presentations();
     let last = presentations.last().expect("the second presentation was accepted");
     assert_eq!((last.left, last.top, last.right, last.bottom), (0, 0, 2, 2));
+}
+
+#[test]
+fn an_empty_buffer_is_never_presented() {
+    let backend = FakeBackend::default();
+    let mut client = GfxRedirClient::new(Box::new(backend.clone()));
+    client.start(CHANNEL_ID).unwrap();
+    open_pool(&mut client, 16);
+    process(
+        &mut client,
+        &GfxRedirPdu::CreateBuffer(CreateBufferPdu {
+            pool_id: 1,
+            buffer_id: 5,
+            offset: 0,
+            stride: 0,
+            width: 0,
+            height: 1,
+            format: PIXEL_FORMAT_ARGB_8888,
+        }),
+    );
+
+    let replies = process(&mut client, &with_target(present_pdu(1, 0, 0, 1, 1), 1, 1));
+
+    assert!(backend.presentations().is_empty());
+    assert_eq!(replies.len(), 1, "the present is still acknowledged");
+}
+
+#[test]
+fn a_target_far_larger_than_the_pool_is_not_presented() {
+    let backend = FakeBackend::default();
+    let mut client = ready_client(&backend, 1, 1, 1, PIXEL_FORMAT_ARGB_8888);
+
+    let replies = process(&mut client, &with_target(present_pdu(1, 0, 0, 1, 1), 65536, 65536));
+
+    assert!(backend.presentations().is_empty());
+    assert_eq!(replies.len(), 1, "the present is still acknowledged");
+}
+
+#[test]
+fn a_rotated_present_is_acknowledged_but_not_shown() {
+    let backend = FakeBackend::default();
+    let mut client = ready_client(&backend, 1, 1, 1, PIXEL_FORMAT_ARGB_8888);
+    let GfxRedirPdu::PresentBuffer(mut rotated) = present_pdu(1, 0, 0, 1, 1) else {
+        unreachable!()
+    };
+    rotated.orientation = 90;
+
+    let replies = process(&mut client, &GfxRedirPdu::PresentBuffer(rotated));
+
+    assert!(backend.presentations().is_empty());
+    assert_eq!(replies.len(), 1, "the present is still acknowledged");
 }
 
 #[test]
@@ -266,6 +329,15 @@ fn present_pdu(present_id: u64, left: u32, top: u32, width: u32, height: u32) ->
         },
         opaque_rects: Vec::new(),
     })
+}
+
+fn with_target(pdu: GfxRedirPdu, target_width: u32, target_height: u32) -> GfxRedirPdu {
+    let GfxRedirPdu::PresentBuffer(mut present) = pdu else {
+        unreachable!()
+    };
+    present.target_width = target_width;
+    present.target_height = target_height;
+    GfxRedirPdu::PresentBuffer(present)
 }
 
 fn present(client: &mut GfxRedirClient, present_id: u64, left: u32, top: u32, width: u32, height: u32) {
