@@ -77,7 +77,7 @@ fn main() -> anyhow::Result<()> {
         attach_windows_rdpdr_backend(client, enable_smartcard, printers.as_ref(), &ports, &drives, &server)?;
     // Kept alive, on this thread, until the event loop returns.
     #[cfg(windows)]
-    let (client, _clipboard) = attach_windows_clipboard(client, enable_clipboard)?;
+    let (client, _clipboard) = attach_windows_clipboard(client, enable_clipboard, remote_app)?;
     #[cfg(target_os = "macos")]
     let (client, mac_clipboard) = attach_macos_clipboard(client, enable_clipboard);
     let input_event_sender = client.input_sender();
@@ -204,6 +204,7 @@ fn run_rpc(cli: ViewerConfig) -> anyhow::Result<()> {
 fn attach_windows_clipboard(
     client: RdpClient,
     enabled: bool,
+    remote_app: bool,
 ) -> anyhow::Result<(RdpClient, Option<ironrdp_cliprdr_native::WinClipboard>)> {
     if !enabled {
         return Ok((client, None));
@@ -217,6 +218,9 @@ fn attach_windows_clipboard(
         true,
     )
     .context("unable to initialize the Windows clipboard")?;
+    // RemoteApp windows sit among local ones: copies made while one of them is active still
+    // come from local apps.
+    clipboard.set_announce_while_active(remote_app);
     let client = client.with_cliprdr_backend_factory(clipboard.backend_factory());
 
     Ok((client, Some(clipboard)))
