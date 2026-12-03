@@ -23,6 +23,7 @@ mod echo;
 mod egfx;
 mod error;
 mod fuzz_regression;
+mod gfxredir;
 mod graphics;
 mod input;
 mod pcb;

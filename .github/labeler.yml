@@ -22,6 +22,7 @@ scope/core:
           - "crates/ironrdp-displaycontrol/**"
           - "crates/ironrdp-ainput/**"
           - "crates/ironrdp-egfx/**"
+          - "crates/ironrdp-gfxredir/**"
           - "crates/ironrdp-rdpeusb/**"
           - "crates/ironrdp-echo/**"
           - "crates/ironrdp-bulk/**"
