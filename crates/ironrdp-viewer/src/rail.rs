@@ -11,12 +11,16 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+#[cfg(windows)]
+use ironrdp::client::rail::RailInputEvent;
 use ironrdp::input::MousePosition;
 use ironrdp::pdu::geometry::ExclusiveRectangle;
 use ironrdp::pdu::window::{
     DesktopOrder, IconInfo, IconSource, MonitoredDesktop, ShowState, WindowIcon, WindowOrder, WindowOrderBody,
     WindowState, WindowingOrder,
 };
+#[cfg(windows)]
+use ironrdp_rail::pdu::GetApplicationIdRequestPdu;
 use raw_window_handle::DisplayHandle;
 use tracing::{debug, warn};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -82,13 +86,18 @@ pub struct ModelChanges {
     pub taskbar: bool,
 }
 
+/// The window ID of the server's desktop, which owns windows that have no owner of their own.
+const DESKTOP_WINDOW_ID: u32 = 0xFFFF_FFFF;
+
 impl RailWindowModel {
     /// Merges the fields present in a New or Existing Window order; absent fields keep their value.
     pub fn apply(&mut self, state: &WindowState) -> ModelChanges {
         let skipped_taskbar = self.skips_taskbar();
         let mut changes = ModelChanges::default();
         if let Some(owner) = state.owner_window_id {
-            self.owner_window_id = (owner != 0).then_some(owner);
+            // Servers name the desktop as the owner of windows that have none, as WSLg's Weston
+            // does (`RDP_RAIL_DESKTOP_WINDOW_ID`); others send zero.
+            self.owner_window_id = (owner != 0 && owner != DESKTOP_WINDOW_ID).then_some(owner);
         }
         if let Some(style) = state.style {
             self.extended_style = style.extended_style;
@@ -192,7 +201,8 @@ pub fn crop_frame(
 pub struct WindowPixels {
     pub width: u16,
     pub height: u16,
-    /// `0x00RRGGBB` pixels, row-major.
+    /// `0xAARRGGBB` pixels, row-major. The alpha is opaque unless the server set it with the
+    /// graphics pipeline's Alpha codec, as for client-side shadows.
     pub pixels: Vec<u32>,
 }
 
@@ -221,8 +231,10 @@ impl WindowPixels {
                 if usize::from(self.width) <= x {
                     break;
                 }
-                self.pixels[y * usize::from(self.width) + x] =
-                    (u32::from(pixel[0]) << 16) | (u32::from(pixel[1]) << 8) | u32::from(pixel[2]);
+                self.pixels[y * usize::from(self.width) + x] = (u32::from(pixel[3]) << 24)
+                    | (u32::from(pixel[0]) << 16)
+                    | (u32::from(pixel[1]) << 8)
+                    | u32::from(pixel[2]);
             }
         }
     }
@@ -389,7 +401,7 @@ pub(crate) mod system_commands {
     }
 
     /// Sends a RAIL message through the sender, if there is one and it has room.
-    fn send(event: RailInputEvent) -> bool {
+    pub(crate) fn send(event: RailInputEvent) -> bool {
         SENDER.with(|cell| {
             cell.borrow()
                 .as_ref()
@@ -484,6 +496,7 @@ pub(crate) mod system_commands {
             }
         }
         if message == WM_NCDESTROY {
+            super::taskbar::untag_server_window(hwnd);
             MARGINS.with(|cell| cell.borrow_mut().remove(&id));
             // SAFETY: Removes this subclass from the window being destroyed.
             let _ = unsafe { RemoveWindowSubclass(hwnd, Some(subclass), id) };
@@ -491,6 +504,241 @@ pub(crate) mod system_commands {
         // SAFETY: Passes the message on to the window's own procedure.
         unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
     }
+}
+
+/// How RemoteApp windows join the Windows taskbar.
+#[cfg(windows)]
+pub(crate) mod taskbar {
+    use core::ffi::c_void;
+    use core::mem::ManuallyDrop;
+
+    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    use tracing::debug;
+    use windows::Win32::Foundation::{HANDLE, HWND};
+    use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+    use windows::Win32::System::Com::StructuredStorage::{
+        PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
+    };
+    use windows::Win32::System::Variant::VT_LPWSTR;
+    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+    use windows::Win32::UI::Shell::SHStrDupW;
+    use windows::Win32::UI::WindowsAndMessaging::{RemovePropW, SetPropW};
+    use windows::core::{HSTRING, w};
+    use winit::window::Window;
+
+    /// The window property WSLg's client plug-in finds a server window's local window by.
+    const SERVER_WINDOW_ID: windows::core::PCWSTR = w!("WslgServerWindowId");
+
+    pub(super) fn hwnd(window: &Window) -> Option<HWND> {
+        let RawWindowHandle::Win32(handle) = window.window_handle().ok()?.as_raw() else {
+            return None;
+        };
+        Some(HWND(core::ptr::with_exposed_provenance_mut(
+            handle.hwnd.get().cast_unsigned(),
+        )))
+    }
+
+    /// Tags `window` with the server window it shows, as msrdc does for WSLg: the
+    /// `WslgServerWindowId` property holds `provider` (the first field of WSLg's service ID) in its
+    /// high half and the window ID in its low half. WSLg's client plug-in finds the window by it to
+    /// give the taskbar the app's relaunch command, name and icon.
+    pub(crate) fn tag_server_window(window: &Window, provider: u32, window_id: u32) {
+        let Some(hwnd) = hwnd(window) else {
+            return;
+        };
+        let tag = (u64::from(provider) << 32) | u64::from(window_id);
+        let Ok(tag) = usize::try_from(tag) else {
+            return;
+        };
+        // SAFETY: `hwnd` is a live window of this thread; the property holds a number, not a handle.
+        if let Err(error) = unsafe {
+            SetPropW(
+                hwnd,
+                SERVER_WINDOW_ID,
+                Some(HANDLE(core::ptr::without_provenance_mut::<c_void>(tag))),
+            )
+        } {
+            debug!(%error, window_id, "Unable to tag a RemoteApp window");
+        }
+    }
+
+    /// Removes the tag from a window being destroyed.
+    pub(crate) fn untag_server_window(hwnd: HWND) {
+        // SAFETY: Removing a property the window may not have is harmless.
+        let _ = unsafe { RemovePropW(hwnd, SERVER_WINDOW_ID) };
+    }
+
+    /// Groups `window` on the taskbar with the other windows of the server's app
+    /// `application_id`, apart from the viewer's other windows.
+    pub(crate) fn set_app_id(window: &Window, application_id: &str) {
+        let Some(hwnd) = hwnd(window) else {
+            return;
+        };
+        // An AppUserModelID has no spaces and at most 128 characters.
+        let id: String = format!("IronRDP.RemoteApp.{application_id}")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .take(128)
+            .collect();
+        let set = || -> windows::core::Result<()> {
+            // SAFETY: `hwnd` is a live window of this thread.
+            let store: IPropertyStore = unsafe { SHGetPropertyStoreForWindow(hwnd) }?;
+            // SAFETY: Copies the string into memory the PROPVARIANT owns and frees on drop.
+            let text = unsafe { SHStrDupW(&HSTRING::from(id.as_str())) }?;
+            let value = PROPVARIANT {
+                Anonymous: PROPVARIANT_0 {
+                    Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
+                        vt: VT_LPWSTR,
+                        wReserved1: 0,
+                        wReserved2: 0,
+                        wReserved3: 0,
+                        Anonymous: PROPVARIANT_0_0_0 { pwszVal: text },
+                    }),
+                },
+            };
+            // SAFETY: `value` is a valid VT_LPWSTR PROPVARIANT.
+            unsafe { store.SetValue(&PKEY_AppUserModel_ID, &value) }?;
+            // SAFETY: No preconditions.
+            unsafe { store.Commit() }
+        };
+        match set() {
+            Ok(()) => debug!(%id, "RemoteApp window grouped on the taskbar"),
+            Err(error) => debug!(%error, %id, "Unable to group a RemoteApp window on the taskbar"),
+        }
+    }
+}
+
+/// Windows whose content has per-pixel alpha, shown with `UpdateLayeredWindow`: softbuffer
+/// presents opaque pixels only.
+#[cfg(windows)]
+mod layered {
+    use core::ffi::c_void;
+
+    use tracing::debug;
+    use windows::Win32::Foundation::{COLORREF, POINT, SIZE};
+    use windows::Win32::Graphics::Gdi::{
+        AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC,
+        CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, ULW_ALPHA, UpdateLayeredWindow, WS_EX_LAYERED,
+    };
+    use winit::window::Window;
+
+    /// Shows `pixels` (`0xAARRGGBB`, `width` by `height`) as `window`'s content with their alpha,
+    /// making it a layered window; returns whether it did.
+    pub(super) fn present(window: &Window, pixels: &[u32], width: u32, height: u32) -> bool {
+        let Some(hwnd) = super::taskbar::hwnd(window) else {
+            return false;
+        };
+        let (Ok(cx), Ok(cy)) = (i32::try_from(width), i32::try_from(height)) else {
+            return false;
+        };
+        let Ok(area) = usize::try_from(u64::from(width) * u64::from(height)) else {
+            return false;
+        };
+        if pixels.len() != area {
+            return false;
+        }
+        let layered = isize::try_from(WS_EX_LAYERED.0).unwrap_or(0);
+        // SAFETY: `hwnd` is a live window of this thread.
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+        if style & layered == 0 {
+            // SAFETY: As above; adding WS_EX_LAYERED leaves the window's other styles.
+            unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | layered) };
+        }
+
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: u32::try_from(size_of::<BITMAPINFOHEADER>()).unwrap_or(0),
+                biWidth: cx,
+                // Top-down rows.
+                biHeight: -cy,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // SAFETY: Gets the screen's device context, released below.
+        let screen = unsafe { GetDC(None) };
+        // SAFETY: A memory device context compatible with the screen, deleted below.
+        let memory = unsafe { CreateCompatibleDC(Some(screen)) };
+        let mut bits: *mut c_void = core::ptr::null_mut();
+        // SAFETY: `info` describes a top-down 32-bit bitmap; `bits` receives its memory.
+        let bitmap = unsafe { CreateDIBSection(Some(memory), &info, DIB_RGB_COLORS, &mut bits, None, 0) };
+        let presented = match bitmap {
+            Ok(bitmap) if !bits.is_null() => {
+                // SAFETY: The bitmap holds `area` 32-bit pixels at `bits` while it lives, and
+                // nothing else refers to them.
+                let target = unsafe { core::slice::from_raw_parts_mut(bits.cast::<u32>(), area) };
+                for (target, &pixel) in target.iter_mut().zip(pixels) {
+                    *target = premultiply(pixel);
+                }
+                // SAFETY: Selects the bitmap into the memory device context created above.
+                let previous = unsafe { SelectObject(memory, bitmap.into()) };
+                let blend = BLENDFUNCTION {
+                    BlendOp: u8::try_from(AC_SRC_OVER).unwrap_or(0),
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 0xFF,
+                    AlphaFormat: u8::try_from(AC_SRC_ALPHA).unwrap_or(1),
+                };
+                // SAFETY: `hwnd` is a live layered window of this thread; the device contexts and
+                // the selected bitmap are valid, and the size matches the bitmap.
+                let result = unsafe {
+                    UpdateLayeredWindow(
+                        hwnd,
+                        Some(screen),
+                        None,
+                        Some(&SIZE { cx, cy }),
+                        Some(memory),
+                        Some(&POINT { x: 0, y: 0 }),
+                        COLORREF(0),
+                        Some(&blend),
+                        ULW_ALPHA,
+                    )
+                };
+                // SAFETY: Restores the device context's bitmap, so the DIB can be deleted.
+                unsafe { SelectObject(memory, previous) };
+                // SAFETY: The DIB is no longer selected anywhere.
+                let _ = unsafe { DeleteObject(bitmap.into()) };
+                if let Err(error) = &result {
+                    debug!(%error, "Unable to show a RemoteApp window with alpha");
+                }
+                result.is_ok()
+            }
+            Ok(_) => false,
+            Err(error) => {
+                debug!(%error, "Unable to create a RemoteApp window bitmap");
+                false
+            }
+        };
+        // SAFETY: Deletes the memory device context created above.
+        let _ = unsafe { DeleteDC(memory) };
+        // SAFETY: Releases the screen device context obtained above.
+        unsafe { ReleaseDC(None, screen) };
+        presented
+    }
+
+    /// `0xAARRGGBB` with its color multiplied by its alpha, as layered windows take it.
+    fn premultiply(pixel: u32) -> u32 {
+        let alpha = pixel >> 24;
+        if alpha == 0xFF {
+            return pixel;
+        }
+        let channel = |shift: u32| (((pixel >> shift) & 0xFF) * alpha + 127) / 0xFF;
+        (alpha << 24) | (channel(16) << 16) | (channel(8) << 8) | channel(0)
+    }
+}
+
+/// Sets the icon the taskbar and Alt+Tab show (Windows' big window icon), which winit keeps apart
+/// from the title bar's.
+fn set_taskbar_icon(window: &Window, icon: Option<Icon>) {
+    #[cfg(windows)]
+    winit::platform::windows::WindowExtWindows::set_taskbar_icon(window, icon);
+    #[cfg(not(windows))]
+    let _ = (window, icon);
 }
 
 /// Converts a TS_ICON_INFO ([MS-RDPERP] 2.2.1.2.3) to RGBA8888 rows, top-down.
@@ -583,13 +831,20 @@ struct LocalWindow {
     surface: Surface,
     /// The RAIL window whose local window this one was created with as owner.
     owner: Option<u32>,
+    /// Whether the window shows its content with per-pixel alpha (a layered window), as it has
+    /// had transparency.
+    #[cfg(windows)]
+    layered: bool,
 }
 
 struct RailWindow {
     model: RailWindowModel,
     local: Option<LocalWindow>,
     pixels: Option<WindowPixels>,
+    /// The title bar icon: the small icon, or the big one when the server sends no small one.
     icon: Option<Icon>,
+    /// The taskbar and Alt+Tab icon.
+    big_icon: Option<Icon>,
 }
 
 /// The local windows of a RemoteApp session.
@@ -604,6 +859,11 @@ pub(crate) struct RailWindows {
     cursor: Option<Cursor>,
     /// Whether the server pointer is hidden; windows created later start the same way.
     cursor_hidden: bool,
+    /// Whether windows take text from the local input method, which goes to the server as
+    /// Unicode input.
+    local_ime: bool,
+    /// The first field of WSLg's service ID, which tags windows for WSLg's client plug-in.
+    server_window_tag: Option<u32>,
     /// The top-left corner of the client desktop, all monitors included, from the primary
     /// monitor's: negative with a monitor left of or above the primary.
     desktop_origin: (i32, i32),
@@ -621,6 +881,31 @@ impl RailWindows {
     pub(crate) fn session_origin(&self, window_id: u32) -> Option<(i32, i32)> {
         let model = self.model(window_id)?;
         Some((model.x - self.desktop_origin.0, model.y - self.desktop_origin.1))
+    }
+
+    /// Tags windows created from now on for WSLg's client plug-in, with `provider` (the first
+    /// field of WSLg's service ID).
+    pub(crate) fn set_server_window_tag(&mut self, provider: Option<u32>) {
+        self.server_window_tag = provider;
+    }
+
+    /// Groups a window on the taskbar by its server app.
+    pub(crate) fn set_app_id(&self, window_id: u32, application_id: &str) {
+        #[cfg(windows)]
+        if let Some(local) = self.windows.get(&window_id).and_then(|window| window.local.as_ref()) {
+            taskbar::set_app_id(&local.window, application_id);
+        }
+        #[cfg(not(windows))]
+        let _ = (self, window_id, application_id);
+    }
+
+    /// Lets windows created from now on take text from the local input method.
+    pub(crate) fn set_local_ime(&mut self, enabled: bool) {
+        self.local_ime = enabled;
+    }
+
+    pub(crate) fn local_ime(&self) -> bool {
+        self.local_ime
     }
 
     /// Applies decoded windowing orders, creating, updating and closing local windows.
@@ -687,11 +972,15 @@ impl RailWindows {
                     }
                 }
                 let pending_icons = &mut self.pending_icons;
-                let window = self.windows.entry(window_id).or_insert_with(|| RailWindow {
-                    model: RailWindowModel::default(),
-                    local: None,
-                    pixels: None,
-                    icon: pending_icons.remove(&window_id),
+                let window = self.windows.entry(window_id).or_insert_with(|| {
+                    let icon = pending_icons.remove(&window_id);
+                    RailWindow {
+                        model: RailWindowModel::default(),
+                        local: None,
+                        pixels: None,
+                        big_icon: icon.clone(),
+                        icon,
+                    }
                 });
                 let changes = window.model.apply(&state);
                 #[cfg(windows)]
@@ -756,8 +1045,15 @@ impl RailWindows {
             }
             return;
         };
-        // The large icon is the one the taskbar shows; the small one only fills a gap.
-        if icon.big || window.icon.is_none() {
+        // The big icon is the one the taskbar and Alt+Tab show; the title bar takes the small
+        // one, or the big one until a small one comes.
+        if icon.big {
+            if let Some(local) = &window.local {
+                set_taskbar_icon(&local.window, Some(local_icon.clone()));
+            }
+            window.big_icon = Some(local_icon.clone());
+        }
+        if !icon.big || window.icon.is_none() {
             if let Some(local) = &window.local {
                 local.window.set_window_icon(Some(local_icon.clone()));
             }
@@ -808,6 +1104,9 @@ impl RailWindows {
         let owner = self.attachable_owner(window_id);
         let cursor = self.cursor.clone();
         let cursor_hidden = self.cursor_hidden;
+        let local_ime = self.local_ime;
+        #[cfg(windows)]
+        let server_window_tag = self.server_window_tag;
         let Some(window) = self.windows.get_mut(&window_id) else {
             return;
         };
@@ -823,12 +1122,25 @@ impl RailWindows {
                 Ok(mut local) => {
                     local.owner = owner_id;
                     #[cfg(windows)]
-                    system_commands::forward(&local.window, window_id);
+                    {
+                        system_commands::forward(&local.window, window_id);
+                        if let Some(provider) = server_window_tag {
+                            taskbar::tag_server_window(&local.window, provider, window_id);
+                        }
+                        // Top-level windows group on the taskbar by the server's app.
+                        if owner_id.is_none() && model.activates_on_open() {
+                            system_commands::send(RailInputEvent::GetApplicationId(GetApplicationIdRequestPdu {
+                                window_id,
+                            }));
+                        }
+                    }
                     local.window.set_window_icon(window.icon.clone());
+                    set_taskbar_icon(&local.window, window.big_icon.clone());
                     if let Some(cursor) = cursor {
                         local.window.set_cursor(cursor);
                     }
                     local.window.set_cursor_visible(!cursor_hidden);
+                    local.window.set_ime_allowed(local_ime);
                     window.local = Some(local);
                     self.attach_owned_windows(event_loop, context, window_id);
                 }
@@ -1087,13 +1399,26 @@ impl RailWindows {
                 (size.width, size.height),
             ),
         };
+        // Content with transparency, such as client-side shadows, shows through to the windows
+        // below instead of as black; the session frame has no alpha.
+        #[cfg(windows)]
+        if window.pixels.is_some()
+            && (local.layered || pixels.iter().any(|pixel| pixel >> 24 != 0xFF))
+            && layered::present(&local.window, &pixels, size.width, size.height)
+        {
+            local.layered = true;
+            return;
+        }
         if let Err(error) = local.surface.resize(width, height) {
             debug!(window_id, %error, "Unable to resize a RemoteApp window surface");
             return;
         }
         match local.surface.buffer_mut() {
             Ok(mut buffer) => {
-                buffer.copy_from_slice(&pixels);
+                // softbuffer takes 0x00RRGGBB.
+                for (target, pixel) in buffer.iter_mut().zip(&pixels) {
+                    *target = pixel & 0x00FF_FFFF;
+                }
                 if let Err(error) = buffer.present() {
                     debug!(window_id, %error, "Unable to present a RemoteApp window");
                 }
@@ -1127,6 +1452,8 @@ fn create_local_window(
         window,
         surface,
         owner: None,
+        #[cfg(windows)]
+        layered: false,
     })
 }
 

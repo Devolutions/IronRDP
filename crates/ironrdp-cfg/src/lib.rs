@@ -853,6 +853,14 @@ pub trait PropertySetExt {
     /// Removes the `ironrdp_optionaladdin` property.
     fn clear_optional_addins(&mut self);
 
+    /// Compose text with the local input method in RemoteApp windows and send it as Unicode
+    /// input, for servers without an input method of their own (`ironrdp_localime`).
+    fn local_ime(&self) -> Option<bool>;
+    /// Sets the `ironrdp_localime` property.
+    fn set_local_ime(&mut self, enabled: bool);
+    /// Removes the `ironrdp_localime` property.
+    fn clear_local_ime(&mut self);
+
     /// Enable the QOI bitmap codec (`ironrdp_qoi`).
     fn enable_qoi(&self) -> Option<bool>;
     /// Sets the `ironrdp_qoi` property.
@@ -1588,6 +1596,18 @@ impl PropertySetExt for PropertySet {
 
     fn clear_optional_addins(&mut self) {
         self.remove("ironrdp_optionaladdin");
+    }
+
+    fn local_ime(&self) -> Option<bool> {
+        self.get::<bool>("ironrdp_localime")
+    }
+
+    fn set_local_ime(&mut self, enabled: bool) {
+        self.insert("ironrdp_localime", enabled);
+    }
+
+    fn clear_local_ime(&mut self) {
+        self.remove("ironrdp_localime");
     }
 
     fn enable_qoi(&self) -> Option<bool> {
