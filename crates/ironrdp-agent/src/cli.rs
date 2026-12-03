@@ -671,6 +671,11 @@ struct ConnectArgs {
     #[cfg(windows)]
     #[arg(long, value_name = "GUID", conflicts_with_all = ["sandbox_id", "sandbox_pipe", "vmconnect"])]
     hvsocket_service_id: Option<String>,
+    /// Object directory of WSLg's shared memory sections, such as `WSL\{VMId}\wslg`, like
+    /// `msrdc /wslgsharedmemorypath:`. RemoteApp windows are then presented from shared memory.
+    #[cfg(windows)]
+    #[arg(long, value_name = "DIRECTORY")]
+    wslg_shared_memory_path: Option<String>,
     /// Load the dynamic virtual channel plugin registered as NAME under
     /// `Software\Microsoft\Terminal Server Client\Default\OptionalAddIns` (current user first, then the
     /// machine), like `mstsc /plugin:NAME`. Repeatable. WSLg's start-menu plugin is `WSLDVC_PACKAGE`.
@@ -1685,6 +1690,10 @@ fn build_connect_request(args: ConnectArgs) -> anyhow::Result<Request> {
             properties.clear_named_pipe();
             properties.set_hvsocket_enabled(true);
             properties.set_hvsocket_service_id(service_id);
+        }
+
+        if let Some(directory) = args.wslg_shared_memory_path {
+            properties.set_wslg_shared_memory_path(directory);
         }
 
         if !args.plugins.is_empty() {

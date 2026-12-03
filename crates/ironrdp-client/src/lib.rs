@@ -43,6 +43,8 @@ pub mod telemetry;
 mod text_input;
 #[cfg(feature = "video")]
 pub mod video;
+#[cfg(all(windows, feature = "wslg"))]
+mod wslg;
 
 #[cfg(feature = "__test")]
 #[doc(hidden)]

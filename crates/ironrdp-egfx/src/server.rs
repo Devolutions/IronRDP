@@ -1044,6 +1044,27 @@ pub trait GraphicsPipelineHandler: Send {
     /// The handler should create surfaces and start sending frames.
     fn on_ready(&mut self, negotiated: &CapabilitySet);
 
+    /// Called with the capability set the server is about to confirm, before
+    /// the CapabilitiesConfirm is queued.
+    ///
+    /// Return `false` to decline the graphics pipeline for this client: no
+    /// CapabilitiesConfirm is sent, [`on_ready`](Self::on_ready) is not called,
+    /// and the server stays waiting for capabilities. MS-RDPEGFX has no decline
+    /// PDU; an unconfirmed pipeline is the state a client is in before the
+    /// server answers, and clients render the session's other graphics output
+    /// (bitmap updates) in it. Decline when the server can't produce anything
+    /// the client can decode, for example a server that only encodes H.264 and
+    /// a client that advertised `AVC_DISABLED` on every capability set.
+    /// Confirming the pipeline and then sending bitmap updates instead is a
+    /// protocol error some clients disconnect on (Windows App for Android
+    /// does, about two seconds after activation).
+    ///
+    /// The default accepts every negotiated set.
+    fn accept_capabilities(&mut self, negotiated: &CapabilitySet) -> bool {
+        let _ = negotiated;
+        true
+    }
+
     /// Called when a frame has been acknowledged by the client
     ///
     /// `total_frames_decoded` is the client's running decoded-frame count
@@ -2730,6 +2751,17 @@ impl GraphicsPipelineServer {
             }),
         );
 
+        if !self.handler.accept_capabilities(&negotiated) {
+            debug!(
+                ?negotiated,
+                "EGFX: the handler declined the graphics pipeline, no CapabilitiesConfirm sent"
+            );
+            self.negotiated_caps = None;
+            self.codec_caps = CodecCapabilities::default();
+            self.state = ServerState::WaitingForCapabilities;
+            return;
+        }
+
         self.codec_caps = CodecCapabilities::from_capability_set(&negotiated);
         self.state = ServerState::Ready;
         let negotiated = self.negotiated_caps.insert(negotiated);
@@ -3106,6 +3138,100 @@ mod tests {
         assert!(!tracker.resume_from_untracked_ack(during_pause, 99));
         tracker.clear();
         assert!(!tracker.suspend_from_untracked_ack(suspended_frame));
+    }
+
+    /// Declines every capability set and records the callbacks it gets.
+    #[derive(Default)]
+    struct DecliningHandler {
+        decline: bool,
+        offered: std::sync::Arc<core::sync::atomic::AtomicUsize>,
+        ready: std::sync::Arc<core::sync::atomic::AtomicUsize>,
+    }
+
+    impl GraphicsPipelineHandler for DecliningHandler {
+        fn capabilities_advertise(&mut self, _pdu: &CapabilitiesAdvertisePdu) {}
+        fn on_ready(&mut self, _negotiated: &CapabilitySet) {
+            self.ready.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        fn accept_capabilities(&mut self, _negotiated: &CapabilitySet) -> bool {
+            self.offered.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            !self.decline
+        }
+    }
+
+    fn avc_disabled_advertise() -> CapabilitiesAdvertisePdu {
+        CapabilitiesAdvertisePdu::from_typed(&[CapabilitySet::V10_7 {
+            flags: CapabilitiesV107Flags::AVC_DISABLED | CapabilitiesV107Flags::SMALL_CACHE,
+        }])
+    }
+
+    fn confirms(server: &GraphicsPipelineServer) -> usize {
+        server
+            .output_queue
+            .iter()
+            .filter(|pdu| matches!(pdu, GfxPdu::CapabilitiesConfirm(_)))
+            .count()
+    }
+
+    #[test]
+    fn a_declined_pipeline_sends_no_capabilities_confirm() {
+        let handler = DecliningHandler {
+            decline: true,
+            ..Default::default()
+        };
+        let (offered, ready) = (
+            std::sync::Arc::clone(&handler.offered),
+            std::sync::Arc::clone(&handler.ready),
+        );
+        let mut server = GraphicsPipelineServer::new(Box::new(handler));
+
+        server.handle_capabilities_advertise(avc_disabled_advertise());
+
+        assert_eq!(offered.load(core::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(confirms(&server), 0);
+        assert_eq!(ready.load(core::sync::atomic::Ordering::Relaxed), 0);
+        assert!(!server.is_ready());
+        assert!(server.negotiated_capabilities().is_none());
+    }
+
+    #[test]
+    fn an_accepted_pipeline_is_confirmed() {
+        let handler = DecliningHandler::default();
+        let ready = std::sync::Arc::clone(&handler.ready);
+        let mut server = GraphicsPipelineServer::new(Box::new(handler));
+
+        server.handle_capabilities_advertise(avc_disabled_advertise());
+
+        assert_eq!(confirms(&server), 1);
+        assert_eq!(ready.load(core::sync::atomic::Ordering::Relaxed), 1);
+        assert!(server.is_ready());
+    }
+
+    #[test]
+    fn a_declined_re_advertise_leaves_the_ready_state() {
+        let handler = DecliningHandler::default();
+        let mut server = GraphicsPipelineServer::new(Box::new(handler));
+        server.handle_capabilities_advertise(avc_disabled_advertise());
+        assert!(server.is_ready());
+        server.output_queue.clear();
+
+        server.handler = Box::new(DecliningHandler {
+            decline: true,
+            ..Default::default()
+        });
+        server.handle_capabilities_advertise(avc_disabled_advertise());
+
+        assert_eq!(confirms(&server), 0);
+        assert!(!server.is_ready());
+        assert!(server.negotiated_capabilities().is_none());
+    }
+
+    #[test]
+    fn the_default_handler_accepts_every_set() {
+        let mut server = GraphicsPipelineServer::new(Box::new(DefaultsHandler));
+        server.handle_capabilities_advertise(avc_disabled_advertise());
+        assert_eq!(confirms(&server), 1);
+        assert!(server.is_ready());
     }
 
     struct DefaultsHandler;

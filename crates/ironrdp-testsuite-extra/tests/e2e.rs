@@ -8244,6 +8244,13 @@ const HYBRID_PASSWORD: &str = "password";
 /// test: once it drops, the display stream ends and the server closes the
 /// session.
 pub(super) fn hybrid_server() -> (RdpServer, UnboundedSender<DisplayUpdate>) {
+    hybrid_server_with(None)
+}
+
+/// A [`hybrid_server`] with `handler` as its connection handler.
+fn hybrid_server_with(
+    handler: Option<Box<dyn server::ConnectionHandler>>,
+) -> (RdpServer, UnboundedSender<DisplayUpdate>) {
     let identity = test_tls_identity();
     let acceptor = identity.make_acceptor().expect("failed to build TLS acceptor");
 
@@ -8256,6 +8263,7 @@ pub(super) fn hybrid_server() -> (RdpServer, UnboundedSender<DisplayUpdate>) {
             rx: Arc::new(Mutex::new(display_rx)),
             offers_display_control: true,
         })
+        .with_connection_handler(handler)
         .build();
     server.set_credentials(Some(server::Credentials {
         username: HYBRID_USER.into(),
@@ -9541,4 +9549,180 @@ async fn resize_after_rdstls_redirection_reconnects_to_the_broker() {
         assert!(proxy_task.await.unwrap_err().is_cancelled());
     }))
     .await;
+}
+
+/// Records each `on_authenticated` call, and counts `on_connection_info` calls.
+#[derive(Default)]
+struct AuthOutcomes {
+    outcomes: StdMutex<Vec<(bool, Option<String>)>>,
+    activations: AtomicUsize,
+}
+
+struct AuthRecorder(Arc<AuthOutcomes>);
+
+impl server::ConnectionHandler for AuthRecorder {
+    fn on_authenticated(&mut self, success: bool, reason: Option<&str>) {
+        self.0
+            .outcomes
+            .lock()
+            .unwrap()
+            .push((success, reason.map(str::to_owned)));
+    }
+
+    fn on_connection_info(&mut self, _info: &server::ConnectionInfo) {
+        self.0.activations.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl AuthOutcomes {
+    fn outcomes(&self) -> Vec<(bool, Option<String>)> {
+        self.outcomes.lock().unwrap().clone()
+    }
+}
+
+/// Runs `server` and one `client` against it, then returns what the handler recorded once `done` holds.
+async fn auth_outcomes_for<F, Fut>(
+    mut server: RdpServer,
+    recorded: Arc<AuthOutcomes>,
+    done: impl Fn(&AuthOutcomes) -> bool,
+    client: F,
+) -> (Vec<(bool, Option<String>)>, usize)
+where
+    F: FnOnce(SocketAddr) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let handle = server.handle().clone();
+    let local = tokio::task::LocalSet::new();
+    let test = Box::pin(local.run_until(async move {
+        let server_task = tokio::task::spawn_local(async move { server.run().await });
+        let addr = handle.local_addr().await.unwrap().unwrap();
+        client(addr).await;
+        let called = poll_until(|| done(&recorded)).await;
+        server_task.abort();
+        assert!(
+            called,
+            "the handler was not called in time: {:?}, {} activation(s)",
+            recorded.outcomes(),
+            recorded.activations.load(Ordering::SeqCst)
+        );
+        (recorded.outcomes(), recorded.activations.load(Ordering::SeqCst))
+    }));
+    tokio::time::timeout(Duration::from_secs(15), test)
+        .await
+        .expect("test timed out")
+}
+
+// oracle: mutant dropping the `on_authenticated` call after `accept_credssp_with`, or reporting the wrong outcome.
+#[tokio::test]
+async fn on_authenticated_reports_a_successful_credssp_logon() {
+    let recorded = Arc::new(AuthOutcomes::default());
+    let (server, _display_tx) = hybrid_server_with(Some(Box::new(AuthRecorder(Arc::clone(&recorded)))));
+    let (outcomes, activations) = auth_outcomes_for(
+        server,
+        recorded,
+        |r| !r.outcomes().is_empty() && r.activations.load(Ordering::SeqCst) == 1,
+        |addr| async move {
+            let (client, _) = connect_client(addr, |client_addr| {
+                connector::ClientConnector::new(hybrid_client_config(), client_addr)
+            })
+            .await;
+            // Keep the session until the handler has seen the activation.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(client);
+        },
+    )
+    .await;
+    assert_eq!(outcomes, vec![(true, None)]);
+    assert_eq!(activations, 1);
+}
+
+// oracle: mutant reporting only successes (the audit gap `on_connection_info` leaves), or reporting no reason.
+#[tokio::test]
+async fn on_authenticated_reports_a_refused_credssp_logon_with_a_reason() {
+    let recorded = Arc::new(AuthOutcomes::default());
+    let (server, _display_tx) = hybrid_server_with(Some(Box::new(AuthRecorder(Arc::clone(&recorded)))));
+    let (outcomes, activations) = auth_outcomes_for(
+        server,
+        recorded,
+        |r| !r.outcomes().is_empty(),
+        |addr| async move {
+            let result = connect_client_with(
+                addr,
+                |client_addr| connector::ClientConnector::new(wrong_password_client_config(), client_addr),
+                |stream| stream,
+            )
+            .await;
+            assert!(result.is_err(), "the logon is refused");
+        },
+    )
+    .await;
+    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+    let (success, reason) = &outcomes[0];
+    assert!(!success);
+    assert!(
+        reason.as_deref().is_some_and(|r| !r.is_empty()),
+        "a refusal carries a reason"
+    );
+    assert_eq!(activations, 0, "a refused client never activates");
+}
+
+// oracle: mutant calling `on_authenticated` outside the CredSSP branch (TLS-only security has no verdict).
+#[tokio::test]
+async fn on_authenticated_is_not_called_without_credssp() {
+    let recorded = Arc::new(AuthOutcomes::default());
+    let (server, _display_tx) = handler_server(
+        Box::new(AuthRecorder(Arc::clone(&recorded))),
+        server::ConnectionPolicy::Queue,
+    );
+    let (outcomes, activations) = auth_outcomes_for(
+        server,
+        recorded,
+        |r| r.activations.load(Ordering::SeqCst) == 1,
+        |addr| async move {
+            let (client, _) = connect_client(addr, |client_addr| {
+                connector::ClientConnector::new(default_client_config(), client_addr)
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(client);
+        },
+    )
+    .await;
+    assert_eq!(activations, 1);
+    assert!(outcomes.is_empty(), "{outcomes:?}");
+}
+
+// oracle: mutant setting the observer only on the accept-loop path, leaving embedders that call
+// `run_connection` directly without the hook (#1484, point 3).
+#[tokio::test]
+async fn on_authenticated_reaches_an_embedder_calling_run_connection() {
+    let recorded = Arc::new(AuthOutcomes::default());
+    let (mut server, _display_tx) = hybrid_server_with(Some(Box::new(AuthRecorder(Arc::clone(&recorded)))));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let local = tokio::task::LocalSet::new();
+    let test = Box::pin(local.run_until(async move {
+        let server_task = tokio::task::spawn_local(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _ = server.run_connection(stream).await;
+        });
+        let result = connect_client_with(
+            addr,
+            |client_addr| connector::ClientConnector::new(wrong_password_client_config(), client_addr),
+            |stream| stream,
+        )
+        .await;
+        assert!(result.is_err(), "the logon is refused");
+        assert!(
+            poll_until(|| !recorded.outcomes().is_empty()).await,
+            "not called in time"
+        );
+        server_task.abort();
+        recorded.outcomes()
+    }));
+    let outcomes = tokio::time::timeout(Duration::from_secs(15), test)
+        .await
+        .expect("test timed out");
+    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+    assert!(!outcomes[0].0);
 }

@@ -2856,6 +2856,7 @@ dependencies = [
  "ironrdp-echo",
  "ironrdp-egfx",
  "ironrdp-egfx-native",
+ "ironrdp-gfxredir",
  "ironrdp-graphics",
  "ironrdp-mstsgu",
  "ironrdp-pdu",
