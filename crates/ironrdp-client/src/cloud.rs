@@ -1169,6 +1169,7 @@ const EXTRA_SENSITIVE_RDP_SETTINGS: &[&str] = &[
     "ironrdp_vmconnect_current_user",
     "kdcproxyurl",
     "redirectlocation",
+    "wslgsharedmemorypath",
 ];
 
 const SIGNATURE_HEADER_LEN: usize = 2 /* Version */ + 2 /* SignatureType */ + 4 /* Flags */ + 4 /* Length */;

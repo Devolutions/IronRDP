@@ -2699,6 +2699,16 @@ fn build_connector(
         ));
     }
 
+    // WSLg presents RemoteApp windows from shared memory when the client knows where its sections are.
+    #[cfg(all(windows, feature = "wslg"))]
+    if config.connector.remote_application_mode
+        && let Some(directory) = ironrdp_cfg::PropertySetExt::wslg_shared_memory_path(&config.properties)
+    {
+        drdynvc = drdynvc.with_dynamic_channel(ironrdp_gfxredir::GfxRedirClient::new(Box::new(
+            crate::wslg::SharedMemoryPresenter::new(directory.to_owned(), output_event_sender.clone()),
+        )));
+    }
+
     // Attach DVC pipe proxies.
     #[cfg(feature = "dvc-pipe-proxy")]
     for proxy in &config.dvc_pipe_proxies {
