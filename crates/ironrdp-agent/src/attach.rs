@@ -1018,6 +1018,7 @@ mod tests {
                         credentials_loaded: false,
                         untrusted_certificate: None,
                         frame_number: None,
+                        session_id: None,
                     })),
                 )
                 .await

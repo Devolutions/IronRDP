@@ -214,6 +214,14 @@ Each report carries the new number for the next wait, and `--after-frame 0` wait
 The command fails when the session ends or the timeout elapses first, so success always means a newer frame arrived.
 The ActiveX backend reports no frame number and rejects `wait-frame`.
 
+## Waiting for the session to end
+
+A supervisor that expects its RDP client to run as long as the session, as WSLg's WSLGd does, launches `connect --wait`.
+It returns only when the session ends, with success for a graceful end and an error when it fails.
+When the daemon already has an active session to the same server and port, `--wait` waits on that session instead of refusing the request, so restarting the command does not drop the session.
+A request that names no server, or a VMConnect request, never matches an active session.
+`--wait` follows the session it started or found: if that session ends and another one takes its place before the next status check, `--wait` fails instead of reporting the other session.
+
 ## Terminal screenshots
 
 `screenshot --terminal` renders the current frame inline instead of writing a PNG file:

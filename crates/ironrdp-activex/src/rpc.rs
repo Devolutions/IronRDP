@@ -672,6 +672,7 @@ fn status(shared: &Shared) -> Response {
         credentials_loaded: false,
         untrusted_certificate: None,
         frame_number: None,
+        session_id: None,
     }))
 }
 
