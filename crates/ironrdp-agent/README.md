@@ -281,6 +281,20 @@ The basic console accepts Hyper-V's private frame-buffer DVC and copies the host
 Omit `--vmconnect-basic` for Enhanced Session mode.
 Omit `--vmconnect-current-user` and supply host credentials when integrated authentication is not appropriate.
 
+## Hyper-V sockets
+
+On Windows, the daemon can connect over a Hyper-V socket to an RDP server listening on `AF_VSOCK` inside a local VM, such as the WSLg server in the WSL VM.
+`--server` is the VM ID and `--hvsocket-service-id` the service inside it, as in `msrdc /v:{VMId} /hvsocketserviceid:{ServiceId}`.
+The service ID of vsock port `N` is `N` as eight hex digits followed by `-FACB-11E6-BD58-64006A7986D3`.
+The connection uses standard RDP security with no encryption (`PROTOCOL_RDP` / `ENCRYPTION_LEVEL_NONE`) and needs no username or password.
+
+```powershell
+$vmId = wsl.exe -e wslinfo --vm-id -n
+ironrdp-agent connect --no-prompt --server $vmId --hvsocket-service-id 00000001-FACB-11E6-BD58-64006A7986D3
+```
+
+The same settings in a `.rdp` file are `hvsocketenabled:i:1`, `hvsocketserviceid:s:{ServiceId}`, and `full address:s:{VMId}`.
+
 ## Windows Sandbox
 
 On Windows with the Windows Sandbox feature enabled, the agent can create and attach to a sandbox over the product's default **named-pipe** transport (`\\.\pipe\{VMId}`).

@@ -533,6 +533,9 @@ struct Live {
     pending_pointer_position: Option<MousePosition>,
     rail_initial_execute: Option<(u16, String)>,
     rail: RailLedger,
+    /// RemoteApp windows composed into `frame` when the server presents them as graphics pipeline
+    /// surfaces instead of sending a desktop image.
+    rail_desktop: crate::rail_desktop::RailDesktop,
     /// Set by the certificate callback when strict validation rejects an untrusted certificate, so
     /// the connection failure can tell the caller which fingerprint to trust.
     certificate_rejection: Arc<Mutex<Option<CertificateRejection>>>,
@@ -1234,6 +1237,7 @@ impl Daemon {
         };
 
         let (output_tx, output_rx) = output_channel(16);
+        let desktop_size = config.connector().desktop_size;
         let client = RdpClient::new(config, output_tx);
         #[cfg(windows)]
         let client = match rdpdr_factory {
@@ -1301,6 +1305,7 @@ impl Daemon {
                 1,
                 initial_rail_execute,
             ),
+            rail_desktop: crate::rail_desktop::RailDesktop::new(desktop_size.width, desktop_size.height),
             certificate_rejection,
             session_info: SessionInfo::default(),
             since_reconnecting: None,
@@ -2558,6 +2563,7 @@ async fn consume_output(
                 if let Some(reported_since) = guard.since_reconnecting.take() {
                     guard.session_info = reported_since;
                     let _ = guard.reset_cursor();
+                    guard.rail_desktop.reset();
                 }
                 guard.state = ConnState::Connected;
                 guard.error = None;
@@ -2569,6 +2575,16 @@ async fn consume_output(
             RdpOutputEvent::AutoReconnecting { .. } => {
                 // The facts so far stay reported until the reconnect ends and says whether they still hold.
                 guard.since_reconnecting = Some(SessionInfo::default());
+                false
+            }
+            RdpOutputEvent::DesktopSize(size) => {
+                // RemoteApp windows may be all the session presents, with no desktop image to say
+                // the desktop changed size.
+                guard.rail_desktop.resize(size.width, size.height);
+                if let Some(frame) = guard.rail_desktop.compose() {
+                    guard.frame = Some(frame);
+                    guard.frame_number = guard.frame_number.saturating_add(1);
+                }
                 false
             }
             RdpOutputEvent::AutoReconnected => {
@@ -2624,6 +2640,12 @@ async fn consume_output(
                 false
             }
             RdpOutputEvent::WindowingOrders(orders) => {
+                guard.rail_desktop.apply_orders(&orders);
+                // Moving, hiding or closing a window changes the composed desktop too.
+                if let Some(frame) = guard.rail_desktop.compose() {
+                    guard.frame = Some(frame);
+                    guard.frame_number = guard.frame_number.saturating_add(1);
+                }
                 guard.rail.record(RailEventKind::WindowingOrders {
                     byte_count: u32::try_from(ironrdp_pdu::window::slow_path_windowing_orders_update_size(&orders))
                         .unwrap_or(u32::MAX),
@@ -2722,6 +2744,7 @@ async fn consume_output(
                 guard.session_info = SessionInfo::default();
                 guard.since_reconnecting = None;
                 let _ = guard.reset_cursor();
+                guard.rail_desktop.reset();
                 let next_sequence = guard.rail.next_sequence;
                 guard.rail = RailLedger::new(
                     next_rail_generation.fetch_add(1, Ordering::Relaxed),
@@ -2735,11 +2758,15 @@ async fn consume_output(
                 let height = height.get();
                 guard.properties.insert("desktopwidth", width);
                 guard.properties.insert("desktopheight", height);
-                guard.frame = Some(Frame {
+                // Once RemoteApp windows show content, the frame is composed from them: the
+                // session's own desktop image, which the server leaves blank, would hide them.
+                guard.rail_desktop.resize(width, height);
+                let frame = guard.rail_desktop.compose().unwrap_or(Frame {
                     width,
                     height,
                     pixels: buffer,
                 });
+                guard.frame = Some(frame);
                 guard.frame_number = guard.frame_number.saturating_add(1);
                 guard.state = ConnState::Connected;
                 guard.error = None;
@@ -2819,10 +2846,19 @@ async fn consume_output(
                 guard.session_info = SessionInfo::default();
                 guard.since_reconnecting = None;
                 let _ = guard.reset_cursor();
+                guard.rail_desktop.reset();
                 false
             }
-            // Remaining output events (such as RAIL window surfaces or desktop diffs) carry no live
-            // state tracked by the daemon.
+            RdpOutputEvent::WindowSurfaceUpdates(updates) => {
+                if guard.rail_desktop.apply_surface_updates(&updates)
+                    && let Some(frame) = guard.rail_desktop.compose()
+                {
+                    guard.frame = Some(frame);
+                    guard.frame_number = guard.frame_number.saturating_add(1);
+                }
+                false
+            }
+            // Remaining output events (such as desktop diffs) carry no live state tracked by the daemon.
             _ => false,
         };
         drop(guard);
@@ -3266,6 +3302,7 @@ mod tests {
             pending_pointer_position: None,
             rail_initial_execute: None,
             rail: RailLedger::new(1, 1, None),
+            rail_desktop: crate::rail_desktop::RailDesktop::new(1024, 768),
             certificate_rejection: Arc::default(),
             session_info: Default::default(),
             since_reconnecting: None,
@@ -3892,6 +3929,119 @@ mod tests {
             message,
             "[read frame] custom error, caused by: [decode transport] custom error, caused by: connection reset"
         );
+    }
+
+    /// A 2 x 2 red RemoteApp window surface for window 1.
+    fn red_window_surface() -> ironrdp_client::rdp::RdpOutputEvent {
+        let region = ironrdp_pdu::geometry::ExclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: 2,
+            bottom: 2,
+        };
+        ironrdp_client::rdp::RdpOutputEvent::WindowSurfaceUpdates(vec![ironrdp_egfx::compositor::WindowUpdate::new(
+            1,
+            2,
+            2,
+            region,
+            [0xFF, 0x00, 0x00, 0xFF].repeat(4),
+        )])
+    }
+
+    /// Feeds `events` to the output consumer of a fresh session and returns the frame it ends with.
+    async fn frame_after(events: Vec<ironrdp_client::rdp::RdpOutputEvent>) -> Frame {
+        let (_daemon, _input_rx, live, rail_notify) = active_rail_session(false);
+        let (output_tx, output_rx) = output_channel(16);
+        for event in events {
+            output_tx.send(event).await.expect("queue output event");
+        }
+        drop(output_tx);
+        consume_output(
+            output_rx,
+            Arc::clone(&live),
+            None,
+            rail_notify,
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(AtomicU64::new(2)),
+        )
+        .await;
+        let mut guard = live.lock().expect("session live state poisoned");
+        guard.frame.take().expect("a frame")
+    }
+
+    fn desktop_image() -> ironrdp_client::rdp::RdpOutputEvent {
+        let side = core::num::NonZeroU16::new(2).expect("nonzero frame side");
+        ironrdp_client::rdp::RdpOutputEvent::Image {
+            buffer: vec![0x0012_3456; 4],
+            width: side,
+            height: side,
+        }
+    }
+
+    // oracle: mutant a daemon that keeps composing RemoteApp windows from before a fresh connection
+    #[tokio::test]
+    async fn a_fresh_connection_presents_its_desktop_image_again() {
+        use ironrdp_client::rdp::{DisplayResizeFallbackReason, RdpOutputEvent};
+
+        let rejected_reconnect = || {
+            let (response, _decision) = tokio::sync::oneshot::channel();
+            vec![
+                RdpOutputEvent::AutoReconnecting {
+                    disconnect_reason: 0,
+                    attempt: 1,
+                    maximum_attempts: 3,
+                    response,
+                },
+                RdpOutputEvent::Connected,
+            ]
+        };
+        let boundaries = [
+            vec![RdpOutputEvent::ServerRedirected {
+                target: "target.example:3389".to_owned(),
+            }],
+            vec![RdpOutputEvent::DisplayResizeFallback(
+                DisplayResizeFallbackReason::CapabilitiesTimedOut,
+            )],
+            rejected_reconnect(),
+        ];
+        for boundary in boundaries {
+            let mut events = vec![red_window_surface()];
+            events.extend(boundary);
+            events.push(desktop_image());
+
+            let frame = frame_after(events).await;
+
+            assert_eq!(frame.pixels, [0x0012_3456; 4]);
+        }
+
+        // A resumed session keeps its windows, which the server presents again.
+        let (response, _decision) = tokio::sync::oneshot::channel();
+        let frame = frame_after(vec![
+            red_window_surface(),
+            RdpOutputEvent::AutoReconnecting {
+                disconnect_reason: 0,
+                attempt: 1,
+                maximum_attempts: 3,
+                response,
+            },
+            RdpOutputEvent::AutoReconnected,
+            desktop_image(),
+        ])
+        .await;
+        assert_eq!(frame.pixels, [0x00FF_0000; 4]);
+    }
+
+    // oracle: mutant a daemon that sizes the composed RemoteApp desktop only from desktop images
+    #[tokio::test]
+    async fn the_composed_desktop_follows_the_session_desktop_size() {
+        let frame = frame_after(vec![
+            red_window_surface(),
+            ironrdp_client::rdp::RdpOutputEvent::DesktopSize(ironrdp_connector::DesktopSize { width: 3, height: 2 }),
+        ])
+        .await;
+
+        assert_eq!((frame.width, frame.height), (3, 2));
+        assert_eq!(frame.pixels, [0x00FF_0000, 0x00FF_0000, 0, 0x00FF_0000, 0x00FF_0000, 0]);
     }
 
     fn frame_event() -> ironrdp_client::rdp::RdpOutputEvent {
