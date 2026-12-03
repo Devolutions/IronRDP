@@ -1463,7 +1463,9 @@ impl GraphicsPipelineServer {
     /// Present a surface in a RemoteApp window instead of on the output, as Enhanced RemoteApp
     /// does ([MS-RDPEGFX] 2.2.2.20 RDPGFX_MAP_SURFACE_TO_WINDOW_PDU).
     ///
-    /// `mapped_width` and `mapped_height` are the part of the surface the window shows.
+    /// `mapped_width` and `mapped_height` are the part of the surface the window shows. Returns
+    /// `false`, and queues nothing, for an unknown surface or a mapped size that is zero or larger
+    /// than the surface, which a client would reject.
     ///
     /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/2ec1357c-ee65-4d9b-89f3-8fc49348c92a
     pub fn map_surface_to_window(
@@ -1473,7 +1475,12 @@ impl GraphicsPipelineServer {
         mapped_width: u32,
         mapped_height: u32,
     ) -> bool {
-        if !self.surfaces.contains(surface_id) {
+        let Some(surface) = self.surfaces.get(surface_id) else {
+            return false;
+        };
+        if !(1..=u32::from(surface.width)).contains(&mapped_width)
+            || !(1..=u32::from(surface.height)).contains(&mapped_height)
+        {
             return false;
         }
 

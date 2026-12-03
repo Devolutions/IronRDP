@@ -2125,3 +2125,24 @@ fn an_unknown_surface_is_not_mapped_to_a_window() {
     assert!(!server.map_surface_to_window(9, 1, 10, 10));
     assert!(server.drain_output().is_empty());
 }
+
+// oracle: mutant queuing any mapped size, which a client that keeps only sizes from 1 up to the surface size ignores
+#[rstest]
+#[case::zero_width(0, 300)]
+#[case::zero_height(400, 0)]
+#[case::wider_than_the_surface(401, 300)]
+#[case::taller_than_the_surface(400, 301)]
+fn a_mapping_the_client_would_reject_is_not_sent(#[case] mapped_width: u32, #[case] mapped_height: u32) {
+    let mut server = GraphicsPipelineServer::new(Box::new(TestHandler::new()));
+    let client_caps_pdu = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[CapabilitySet::V10 {
+        flags: CapabilitiesV10Flags::SMALL_CACHE,
+    }]));
+    server
+        .process(0, &encode_pdu(&client_caps_pdu))
+        .expect("process capabilities");
+    let surface_id = server.create_surface(400, 300).expect("create surface");
+    server.drain_output();
+
+    assert!(!server.map_surface_to_window(surface_id, 1, mapped_width, mapped_height));
+    assert!(server.drain_output().is_empty());
+}
