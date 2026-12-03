@@ -665,6 +665,11 @@ struct ConnectArgs {
     #[cfg(windows)]
     #[arg(long, requires = "vmconnect")]
     vmconnect_current_user: bool,
+    /// Object directory of WSLg's shared memory sections, such as `WSL\{VMId}\wslg`, like
+    /// `msrdc /wslgsharedmemorypath:`. RemoteApp windows are then presented from shared memory.
+    #[cfg(windows)]
+    #[arg(long, value_name = "DIRECTORY")]
+    wslg_shared_memory_path: Option<String>,
     /// Never prompt to accept an untrusted server certificate. Without it, an interactive terminal
     /// waits for the connection outcome and, like mstsc, offers to accept a certificate that failed
     /// validation once or permanently.
@@ -1655,6 +1660,10 @@ fn build_connect_request(args: ConnectArgs) -> anyhow::Result<Request> {
 
     #[cfg(windows)]
     {
+        if let Some(directory) = args.wslg_shared_memory_path {
+            properties.set_wslg_shared_memory_path(directory);
+        }
+
         if let Some(vm_id) = args.vmconnect {
             properties.clear_named_pipe();
             properties.set_vmconnect_id(vm_id);

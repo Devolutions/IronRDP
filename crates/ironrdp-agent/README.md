@@ -306,6 +306,12 @@ ironrdp-agent connect --sandbox-pipe \\.\pipe\{VMId} -u WDAGUtilityAccount -p <p
 NamedPipe remains the default Windows Sandbox transport.
 Use VMConnect for Hyper-V VMs rather than replacing the Sandbox recipe.
 
+## WSLg shared memory
+
+`--wslg-shared-memory-path WSL\{VMId}\wslg` names the object directory of WSLg's shared memory sections, as `msrdc /wslgsharedmemorypath:` does.
+WSLg's compositor then draws each Linux window into a shared memory buffer, and the agent maps it and composes the window into its screenshots.
+When the system distro mounts shared memory, the compositor waits for this channel before it shows any window, so a WSLg session needs the flag.
+
 ## Prebuilt binaries
 
 Prebuilt, checksummed archives are attached to each GitHub Release under the `ironrdp-agent-v*`

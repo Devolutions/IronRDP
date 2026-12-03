@@ -764,6 +764,14 @@ pub trait PropertySetExt {
     /// Removes the `username` property.
     fn clear_username(&mut self);
 
+    /// Object directory of the shared memory sections WSLg presents RemoteApp windows from
+    /// (`wslgsharedmemorypath`), e.g. `WSL\{VMId}\wslg`.
+    fn wslg_shared_memory_path(&self) -> Option<&str>;
+    /// Sets the `wslgsharedmemorypath` property.
+    fn set_wslg_shared_memory_path(&mut self, value: impl Into<String>);
+    /// Removes the `wslgsharedmemorypath` property.
+    fn clear_wslg_shared_memory_path(&mut self);
+
     // ── IronRDP extensions ────────────────────────────────────────────────────
 
     /// Automatically log on by passing the `INFO_AUTOLOGON` flag (`ironrdp_autologon`).
@@ -1365,6 +1373,18 @@ impl PropertySetExt for PropertySet {
 
     fn clear_username(&mut self) {
         self.remove("username");
+    }
+
+    fn wslg_shared_memory_path(&self) -> Option<&str> {
+        self.get::<&str>("wslgsharedmemorypath")
+    }
+
+    fn set_wslg_shared_memory_path(&mut self, value: impl Into<String>) {
+        self.insert("wslgsharedmemorypath", value.into());
+    }
+
+    fn clear_wslg_shared_memory_path(&mut self) {
+        self.remove("wslgsharedmemorypath");
     }
 
     // ── IronRDP extensions ────────────────────────────────────────────────────

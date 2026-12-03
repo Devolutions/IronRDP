@@ -630,6 +630,7 @@ fn verify_microsoft_signed_avd_rdp_file_and_detect_tampering() {
 #[case::admin_session("administrative session:i:1")]
 #[case::ironrdp_tls("ironrdp_tls:i:0")]
 #[case::ironrdp_named_pipe("ironrdp_named_pipe:s:\\\\.\\pipe\\evil")]
+#[case::wslg_shared_memory_path(r"wslgsharedmemorypath:s:WSL\{00000000-0000-0000-0000-000000000000}\wslg")]
 #[case::ironrdp_rdcleanpath_url("ironrdp_rdcleanpathurl:s:https://attacker.invalid/rdcleanpath")]
 #[case::ironrdp_rdcleanpath_token("ironrdp_rdcleanpathtoken:s:secret")]
 #[case::ironrdp_dvc_plugin("ironrdp_dvcplugin:s:evil.dll")]
