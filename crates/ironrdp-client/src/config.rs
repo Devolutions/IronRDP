@@ -690,6 +690,16 @@ pub enum Transport {
         /// Full pipe path (`\\.\pipe\…`) or bare pipe name.
         path: String,
     },
+
+    /// Hyper-V socket to a service inside a local VM, such as the WSLg RDP server.
+    ///
+    /// [`Config::destination`] names the VM by its ID. The session uses standard RDP security
+    /// (`enable_tls` and `enable_credssp` both false).
+    #[cfg(windows)]
+    HvSocket {
+        /// Hyper-V socket service ID inside the VM.
+        service_id: String,
+    },
 }
 
 /// Transport selection used to configure a [`ConfigBuilder`].
@@ -752,6 +762,15 @@ pub enum TransportKind {
     NamedPipe {
         /// Full pipe path (`\\.\pipe\…`) or bare pipe name.
         path: String,
+    },
+
+    /// Hyper-V socket to a service inside a local VM, such as the WSLg RDP server.
+    ///
+    /// The destination is the VM ID, as with `mstsc /v:{VMId} /hvsocketserviceid:{ServiceId}`.
+    #[cfg(windows)]
+    HvSocket {
+        /// Hyper-V socket service ID inside the VM.
+        service_id: String,
     },
 }
 
@@ -1590,6 +1609,11 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_transport(mut self, transport: TransportKind) -> Self {
         self.properties.remove("ironrdp_gatewayrpch");
+        #[cfg(windows)]
+        {
+            self.properties.clear_hvsocket_enabled();
+            self.properties.clear_hvsocket_service_id();
+        }
         match &transport {
             TransportKind::Direct => {
                 self.properties.clear_rdcleanpath();
@@ -1630,6 +1654,14 @@ impl ConfigBuilder {
                 self.properties.clear_rdcleanpath();
                 self.properties.clear_gateway();
                 self.properties.set_named_pipe(path.clone());
+            }
+            #[cfg(windows)]
+            TransportKind::HvSocket { service_id } => {
+                self.properties.clear_rdcleanpath();
+                self.properties.clear_gateway();
+                self.properties.clear_named_pipe();
+                self.properties.set_hvsocket_enabled(true);
+                self.properties.set_hvsocket_service_id(service_id.clone());
             }
         }
         self.transport = transport;
@@ -2274,6 +2306,12 @@ impl ConfigBuilder {
         let uses_current_vmconnect_credentials = self.vm_id.is_some() && self.vmconnect_current_user;
         #[cfg(not(all(windows, feature = "vmconnect")))]
         let uses_current_vmconnect_credentials = false;
+        // The WSLg server behind a Hyper-V socket does not authenticate the client, and mstsc
+        // connects to it without credentials; a server that wants a logon shows its own prompt.
+        #[cfg(windows)]
+        let credentials_optional = matches!(self.transport, TransportKind::HvSocket { .. });
+        #[cfg(not(windows))]
+        let credentials_optional = false;
         #[cfg(feature = "gateway")]
         let gateway_uses_server_credentials = matches!(
             self.transport,
@@ -2288,6 +2326,7 @@ impl ConfigBuilder {
             missing.push(MissingField::ServerAddress);
         }
         if !uses_entra_auth
+            && !credentials_optional
             && self.username.is_none()
             && (!uses_current_vmconnect_credentials
                 || (gateway_uses_server_credentials && self.gateway_username.is_none()))
@@ -2295,6 +2334,7 @@ impl ConfigBuilder {
             missing.push(MissingField::Username);
         }
         if !uses_entra_auth
+            && !credentials_optional
             && self.password.is_none()
             && (!uses_current_vmconnect_credentials
                 || (gateway_uses_server_credentials && self.gateway_password.is_none()))
@@ -2533,11 +2573,15 @@ impl ConfigBuilder {
             codecs,
         };
 
-        // Named-pipe RDP (Windows Sandbox) is the only built-in path that opts into PROTOCOL_RDP
-        // with ENCRYPTION_LEVEL_NONE. Keep TCP/gateway paths on enhanced security by default.
+        // Named pipes (Windows Sandbox) and Hyper-V sockets (WSLg) are the only built-in paths that
+        // opt into PROTOCOL_RDP with ENCRYPTION_LEVEL_NONE: both stay on the local machine. Keep
+        // TCP/gateway paths on enhanced security by default.
         // Check before consuming `self.transport` below.
         #[cfg(windows)]
-        let enable_standard_rdp_security = matches!(&self.transport, TransportKind::NamedPipe { .. });
+        let enable_standard_rdp_security = matches!(
+            &self.transport,
+            TransportKind::NamedPipe { .. } | TransportKind::HvSocket { .. }
+        );
         #[cfg(not(windows))]
         let enable_standard_rdp_security = false;
 
@@ -2600,6 +2644,15 @@ impl ConfigBuilder {
             }),
             #[cfg(windows)]
             TransportKind::NamedPipe { path } => Transport::NamedPipe { path },
+            #[cfg(windows)]
+            TransportKind::HvSocket { service_id } => {
+                let vm_id = self.destination.as_ref().map(Destination::name).unwrap_or_default();
+                crate::hvsocket::parse_guid(vm_id)
+                    .with_context(|| format!("a Hyper-V socket server address must be a VM ID, got '{vm_id}'"))?;
+                crate::hvsocket::parse_guid(&service_id)
+                    .with_context(|| format!("invalid 'hvsocketserviceid': '{service_id}'"))?;
+                Transport::HvSocket { service_id }
+            }
         };
 
         #[cfg(feature = "vmconnect")]
@@ -3104,10 +3157,17 @@ impl ConfigBuilder {
             });
         }
 
-        // Transport: NamedPipe > RDCleanPath > Gateway > Direct.
+        // Transport: NamedPipe > HvSocket > RDCleanPath > Gateway > Direct.
         #[cfg(windows)]
         if let Some(path) = ps.named_pipe() {
             self.transport = TransportKind::NamedPipe { path: path.to_owned() };
+        } else if ps.hvsocket_enabled() == Some(true) {
+            let service_id = ps
+                .hvsocket_service_id()
+                .context("'hvsocketenabled' requires 'hvsocketserviceid'")?;
+            self.transport = TransportKind::HvSocket {
+                service_id: service_id.to_owned(),
+            };
         } else if let Some((url, token)) = ps.rdcleanpath_url().zip(ps.rdcleanpath_token()) {
             let url = Url::parse(url).context("invalid 'ironrdp_rdcleanpathurl'")?;
             self.transport = TransportKind::RDCleanPath { url };

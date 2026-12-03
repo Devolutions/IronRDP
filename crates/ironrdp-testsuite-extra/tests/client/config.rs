@@ -1849,3 +1849,124 @@ fn explicit_kerberos_config_clears_kdc_proxy_properties() {
     assert!(config.properties().kdc_proxy_name().is_none());
     assert!(config.properties().kdc_proxy_url().is_none());
 }
+
+/// `package/wslg.rdp` as WSLg ships it, which WSLGd passes to msrdc as the last argument.
+#[cfg(windows)]
+const WSLG_RDP: &str = "audiocapturemode:i:2\r\nauthentication level:i:0\r\ndisableconnectionsharing:i:1\r\nenablecredsspsupport:i:0\r\nhvsocketenabled:i:1\r\nremoteapplicationmode:i:1\r\nremoteapplicationprogram:s:dummy-entry";
+#[cfg(windows)]
+const WSL_VM_ID: &str = "932101f1-54bf-4de3-8c76-29aadf8b8b10";
+/// WSLGd's service ID template `%08X-FACB-11E6-BD58-64006A7986D3` for `AF_VSOCK` port 1.
+#[cfg(windows)]
+const WSLG_SERVICE_ID: &str = "00000001-FACB-11E6-BD58-64006A7986D3";
+
+/// The `.rdp` file plus the `/v:{VMId}` and `/hvsocketserviceid:{ServiceId}` that WSLGd adds on msrdc's command line.
+#[cfg(windows)]
+fn wslg_launch_rdp() -> String {
+    format!("{WSLG_RDP}\r\nfull address:s:{WSL_VM_ID}\r\nhvsocketserviceid:s:{WSLG_SERVICE_ID}\r\n")
+}
+
+// oracle: reference microsoft/wslg@6942bb534b53:WSLGd/main.cpp
+#[cfg(windows)]
+#[test]
+fn wslg_launch_settings_select_the_hvsocket_transport_to_the_vm() {
+    let config = parse_config_from_rdp(&wslg_launch_rdp(), &[]);
+
+    assert!(
+        matches!(config.transport(), Transport::HvSocket { service_id } if service_id == WSLG_SERVICE_ID),
+        "{:?}",
+        config.transport()
+    );
+    assert_eq!(config.destination().name(), WSL_VM_ID);
+}
+
+// oracle: reference microsoft/weston-mirror@7fbf69314f8a:libweston/backend-rdp/rdp.c
+#[cfg(windows)]
+#[test]
+fn hvsocket_offers_only_standard_rdp_security() {
+    // Over AF_VSOCK the WSLg server has no TLS certificate and turns NLA off, so it accepts only PROTOCOL_RDP.
+    let config = parse_config_from_rdp(&wslg_launch_rdp(), &[]);
+    let mut connector = ironrdp_client::__test_build_connector(&config, None).expect("build connector");
+
+    let mut buffer = ironrdp_core::WriteBuf::default();
+    ironrdp_connector::Sequence::step_no_input(&mut connector, &mut buffer).expect("encode the connection request");
+    let request =
+        ironrdp_core::decode::<ironrdp_pdu::x224::X224<ironrdp_pdu::nego::ConnectionRequest>>(buffer.filled())
+            .expect("decode the connection request");
+
+    assert_eq!(request.0.protocol, ironrdp_pdu::nego::SecurityProtocol::empty());
+}
+
+// oracle: reference microsoft/wslg@6942bb534b53:WSLGd/main.cpp
+#[cfg(windows)]
+#[test]
+fn hvsocket_needs_no_credentials() {
+    // WSLGd launches msrdc without a user name or password.
+    let builder = ConfigBuilder::new()
+        .with_destination(Destination::new(WSL_VM_ID).unwrap())
+        .with_transport(TransportKind::HvSocket {
+            service_id: WSLG_SERVICE_ID.to_owned(),
+        });
+
+    let missing = builder.missing();
+
+    assert!(!missing.contains(&MissingField::Username), "{missing:?}");
+    assert!(!missing.contains(&MissingField::Password), "{missing:?}");
+}
+
+// oracle: reference microsoft/wslg@6942bb534b53:WSLGd/main.cpp
+#[cfg(windows)]
+#[test]
+fn hvsocket_without_a_service_id_is_rejected() {
+    // A WSLg launch always names the service; without it there is nothing inside the VM to connect to.
+    let result = parse_config_from_rdp_result(&format!("{WSLG_RDP}\r\nfull address:s:{WSL_VM_ID}\r\n"), &[]);
+
+    let error = result.expect_err("hvsocketenabled without hvsocketserviceid must fail");
+    assert!(format!("{error:#}").contains("hvsocketserviceid"), "{error:#}");
+}
+
+// oracle: reference microsoft/wslg@6942bb534b53:WSLGd/main.cpp
+#[cfg(windows)]
+#[test]
+fn hvsocket_rejects_a_server_address_that_is_not_a_vm_id() {
+    // WSLGd passes the VM ID from `wslinfo --vm-id` as the server address.
+    let result = parse_config_from_rdp_result(
+        &format!("{WSLG_RDP}\r\nfull address:s:wsl.example\r\nhvsocketserviceid:s:{WSLG_SERVICE_ID}\r\n"),
+        &[],
+    );
+
+    let error = result.expect_err("a host name is not a VM ID");
+    assert!(format!("{error:#}").contains("VM ID"), "{error:#}");
+}
+
+#[cfg(windows)]
+#[test]
+fn selecting_another_transport_drops_the_hvsocket_properties() {
+    // Config::properties must describe the selected transport, or a reparse would reconnect over the Hyper-V socket.
+    let config = complete_builder()
+        .with_transport(TransportKind::HvSocket {
+            service_id: WSLG_SERVICE_ID.to_owned(),
+        })
+        .with_transport(TransportKind::Direct)
+        .build()
+        .expect("valid configuration");
+
+    assert!(matches!(config.transport(), Transport::Direct));
+    assert_eq!(config.properties().hvsocket_enabled(), None);
+    assert_eq!(config.properties().hvsocket_service_id(), None);
+}
+
+#[cfg(windows)]
+#[test]
+fn server_redirection_is_rejected_over_hvsocket() {
+    // A redirection target is a network host, which a Hyper-V socket cannot reach.
+    let mut config = parse_config_from_rdp(&wslg_launch_rdp(), &[]);
+    let redirection = ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu {
+        session_id: 1,
+        target_net_address: Some("192.0.2.1".to_owned()),
+        ..Default::default()
+    };
+
+    let error = ironrdp_client::__test_apply_server_redirection(&mut config, &redirection)
+        .expect_err("redirection must fail over a Hyper-V socket");
+    assert!(error.to_string().contains("Hyper-V socket"), "{error}");
+}

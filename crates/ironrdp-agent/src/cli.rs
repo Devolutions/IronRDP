@@ -665,6 +665,12 @@ struct ConnectArgs {
     #[cfg(windows)]
     #[arg(long, requires = "vmconnect")]
     vmconnect_current_user: bool,
+    /// Connect over a Hyper-V socket to this service ID inside the VM that `--server` names by its
+    /// VM ID, like `mstsc /v:{VMId} /hvsocketserviceid:{ServiceId}` does for WSLg.
+    /// Uses standard RDP security; credentials are optional.
+    #[cfg(windows)]
+    #[arg(long, value_name = "GUID", conflicts_with_all = ["sandbox_id", "sandbox_pipe", "vmconnect"])]
+    hvsocket_service_id: Option<String>,
     /// Never prompt to accept an untrusted server certificate. Without it, an interactive terminal
     /// waits for the connection outcome and, like mstsc, offers to accept a certificate that failed
     /// validation once or permanently.
@@ -1655,6 +1661,12 @@ fn build_connect_request(args: ConnectArgs) -> anyhow::Result<Request> {
 
     #[cfg(windows)]
     {
+        if let Some(service_id) = args.hvsocket_service_id {
+            properties.clear_named_pipe();
+            properties.set_hvsocket_enabled(true);
+            properties.set_hvsocket_service_id(service_id);
+        }
+
         if let Some(vm_id) = args.vmconnect {
             properties.clear_named_pipe();
             properties.set_vmconnect_id(vm_id);
