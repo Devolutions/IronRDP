@@ -665,6 +665,12 @@ struct ConnectArgs {
     #[cfg(windows)]
     #[arg(long, requires = "vmconnect")]
     vmconnect_current_user: bool,
+    /// Connect over a Hyper-V socket to this service ID inside the VM that `--server` names by its
+    /// VM ID, like `mstsc /v:{VMId} /hvsocketserviceid:{ServiceId}` does for WSLg.
+    /// Uses standard RDP security; credentials are optional.
+    #[cfg(windows)]
+    #[arg(long, value_name = "GUID", conflicts_with_all = ["sandbox_id", "sandbox_pipe", "vmconnect"])]
+    hvsocket_service_id: Option<String>,
     /// Load the dynamic virtual channel plugin registered as NAME under
     /// `Software\Microsoft\Terminal Server Client\Default\OptionalAddIns` (current user first, then the
     /// machine), like `mstsc /plugin:NAME`. Repeatable. WSLg's start-menu plugin is `WSLDVC_PACKAGE`.
@@ -1661,6 +1667,12 @@ fn build_connect_request(args: ConnectArgs) -> anyhow::Result<Request> {
 
     #[cfg(windows)]
     {
+        if let Some(service_id) = args.hvsocket_service_id {
+            properties.clear_named_pipe();
+            properties.set_hvsocket_enabled(true);
+            properties.set_hvsocket_service_id(service_id);
+        }
+
         if !args.plugins.is_empty() {
             // The connection resolves the names through the registry, as msrdc does.
             let mut names: Vec<String> = properties.optional_addins().map(str::to_owned).collect();

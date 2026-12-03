@@ -100,6 +100,13 @@ pub(crate) fn apply_server_redirection(
             "server redirection is not supported over a named pipe"
         ));
     }
+    #[cfg(windows)]
+    if matches!(config.transport, Transport::HvSocket { .. }) {
+        return Err(reason_err!(
+            "Redirect",
+            "server redirection is not supported over a Hyper-V socket"
+        ));
+    }
 
     // The server returns the TsvUrl the client sent in its load-balancing information; on a mismatch the client must
     // disconnect ([MS-RDPBCGR] 2.2.13.1).

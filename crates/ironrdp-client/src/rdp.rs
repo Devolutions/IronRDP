@@ -139,6 +139,12 @@ pub enum RdpOutputEvent {
     /// Sent after every connection and every Deactivation-Reactivation Sequence, so input that
     /// depends on a server capability (such as relative mouse events) can follow the server.
     ServerInputFlags(InputFlags),
+    /// The desktop size the server set for the current activation.
+    ///
+    /// Sent after every connection and every Deactivation-Reactivation Sequence, so a front-end
+    /// that composes its own desktop, as it does from RemoteApp window surfaces, knows the extent
+    /// even when no [`RdpOutputEvent::Image`] arrives.
+    DesktopSize(ironrdp_connector::DesktopSize),
     /// The server-reported remote monitor layout.
     ///
     /// The server may send this during activation or after activation.
@@ -1604,6 +1610,44 @@ impl RdpClient {
                         break;
                     }
                 },
+
+                #[cfg(windows)]
+                Transport::HvSocket { service_id } => match Box::pin(cancelable_operation(
+                    connect_hvsocket(
+                        &self.config,
+                        service_id,
+                        &self.input_event_sender,
+                        &self.output_event_sender,
+                        cliprdr_factory,
+                        rdpdr_factory,
+                        reconnect_cookie,
+                    ),
+                    &mut self.close_receiver,
+                ))
+                .await
+                {
+                    Some(Ok(result)) => result,
+                    Some(Err(error)) => {
+                        if self
+                            .try_auto_reconnect(
+                                auto_reconnect_policy,
+                                &mut reconnect_attempt,
+                                auto_reconnect_cookie.as_ref(),
+                            )
+                            .await
+                        {
+                            continue;
+                        }
+                        if !self.send_output_event(RdpOutputEvent::ConnectionFailure(error)).await {
+                            self.emit_user_initiated_termination();
+                        }
+                        break;
+                    }
+                    None => {
+                        self.emit_user_initiated_termination();
+                        break;
+                    }
+                },
             };
 
             // A successful ARC connection consumes the session-bound cookie.
@@ -1658,6 +1702,13 @@ impl RdpClient {
 
             if !self
                 .send_output_event(RdpOutputEvent::ServerInputFlags(connection_result.input_flags))
+                .await
+            {
+                self.emit_user_initiated_termination();
+                break;
+            }
+            if !self
+                .send_output_event(RdpOutputEvent::DesktopSize(connection_result.desktop_size))
                 .await
             {
                 self.emit_user_initiated_termination();
@@ -3365,6 +3416,49 @@ async fn connect_named_pipe(
         .map_err(|e| ironrdp_connector::custom_err!("named pipe connect", e))?;
 
     // Named pipes have no socket address; use a dummy loopback address for Client Info.
+    let client_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+    let framed = ironrdp_tokio::TokioFramed::new(stream);
+    let connector = build_connector(
+        config,
+        client_addr,
+        (input_sender, output_event_sender),
+        cliprdr_factory,
+        rdpdr_factory,
+        RdpdrDevicePolicy::ALLOW_ALL,
+        true,
+        false,
+        auto_reconnect_cookie,
+    )?;
+
+    Box::pin(security_upgrade_and_finalize(framed, connector, config, None)).await
+}
+
+/// Hyper-V socket RDP stream to a service inside a local VM (e.g. the WSLg RDP server).
+///
+/// The destination is the VM ID. Negotiation stays on PROTOCOL_RDP with ENCRYPTION_LEVEL_NONE,
+/// which is what a server listening on `AF_VSOCK` inside the VM accepts as a local connection.
+#[cfg(windows)]
+async fn connect_hvsocket(
+    config: &Config,
+    service_id: &str,
+    input_sender: &RdpInputSender,
+    output_event_sender: &crate::output_channel::OutputEventSender,
+    cliprdr_factory: CliprdrFactoryRef<'_>,
+    rdpdr_factory: RdpdrFactoryRef<'_>,
+    auto_reconnect_cookie: Option<&ServerAutoReconnect>,
+) -> ConnectorResult<ConnectOutput> {
+    let vm_id = crate::hvsocket::parse_guid(config.destination.name())
+        .map_err(|e| ironrdp_connector::custom_err!("Hyper-V socket VM ID", e))?;
+    let service_id = crate::hvsocket::parse_guid(service_id)
+        .map_err(|e| ironrdp_connector::custom_err!("Hyper-V socket service ID", e))?;
+
+    info!(%vm_id, %service_id, "Connecting over Hyper-V socket");
+
+    let stream = crate::hvsocket::connect(vm_id, service_id)
+        .await
+        .map_err(|e| ironrdp_connector::custom_err!("Hyper-V socket connect", e))?;
+
+    // A Hyper-V socket has no IP address; use a dummy loopback address for Client Info.
     let client_addr = SocketAddr::from(([127, 0, 0, 1], 0));
     let framed = ironrdp_tokio::TokioFramed::new(stream);
     let connector = build_connector(
@@ -5931,6 +6025,17 @@ async fn active_session(
                             if !send_active_output_event(
                                 output_event_sender,
                                 RdpOutputEvent::ServerInputFlags(input_flags),
+                                close_receiver,
+                            )
+                            .await?
+                            {
+                                return Ok(RdpControlFlow::TerminatedGracefully(
+                                    GracefulDisconnectReason::UserInitiated,
+                                ));
+                            }
+                            if !send_active_output_event(
+                                output_event_sender,
+                                RdpOutputEvent::DesktopSize(desktop_size),
                                 close_receiver,
                             )
                             .await?

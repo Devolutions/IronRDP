@@ -666,6 +666,23 @@ pub trait PropertySetExt {
     /// Removes the `gatewayusername` property.
     fn clear_gateway_username(&mut self);
 
+    /// Whether the connection uses a Hyper-V socket instead of TCP (`hvsocketenabled`).
+    ///
+    /// The `full address` is then the target VM ID, and [`Self::hvsocket_service_id`] selects the
+    /// service inside the VM.
+    fn hvsocket_enabled(&self) -> Option<bool>;
+    /// Sets the `hvsocketenabled` property.
+    fn set_hvsocket_enabled(&mut self, enabled: bool);
+    /// Removes the `hvsocketenabled` property.
+    fn clear_hvsocket_enabled(&mut self);
+
+    /// Hyper-V socket service ID the client connects to inside the VM (`hvsocketserviceid`).
+    fn hvsocket_service_id(&self) -> Option<&str>;
+    /// Sets the `hvsocketserviceid` property.
+    fn set_hvsocket_service_id(&mut self, value: impl Into<String>);
+    /// Removes the `hvsocketserviceid` property.
+    fn clear_hvsocket_service_id(&mut self);
+
     /// Kerberos KDC proxy name (`kdcproxyname`).
     fn kdc_proxy_name(&self) -> Option<&str>;
     /// Sets the `kdcproxyname` property.
@@ -1215,6 +1232,30 @@ impl PropertySetExt for PropertySet {
 
     fn clear_gateway_username(&mut self) {
         self.remove("gatewayusername");
+    }
+
+    fn hvsocket_enabled(&self) -> Option<bool> {
+        self.get::<bool>("hvsocketenabled")
+    }
+
+    fn set_hvsocket_enabled(&mut self, enabled: bool) {
+        self.insert("hvsocketenabled", i64::from(enabled));
+    }
+
+    fn clear_hvsocket_enabled(&mut self) {
+        self.remove("hvsocketenabled");
+    }
+
+    fn hvsocket_service_id(&self) -> Option<&str> {
+        self.get::<&str>("hvsocketserviceid")
+    }
+
+    fn set_hvsocket_service_id(&mut self, value: impl Into<String>) {
+        self.insert("hvsocketserviceid", value.into());
+    }
+
+    fn clear_hvsocket_service_id(&mut self) {
+        self.remove("hvsocketserviceid");
     }
 
     fn kdc_proxy_name(&self) -> Option<&str> {

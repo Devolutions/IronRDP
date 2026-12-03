@@ -104,7 +104,7 @@ Override with `--endpoint <PATH-OR-PIPE>` on any subcommand.
                                  Path: `%APPDATA%\ironrdp-agent\known_certificates` (Windows) or
                                  `~/.config/ironrdp-agent/known_certificates`; override with
                                  `IRONRDP_AGENT_KNOWN_CERTIFICATES`.
-- `connect [--no-prompt] [--no-auto-start|--auto-start] [--rdp-file F] [--prop KEY:TYPE:VALUE]... [--server H[:PORT]] [-u USER] [-p PASS] [-d DOMAIN] [--remote-guard [negotiate|ntlm|kerberos]] [--vmconnect VM_ID] [--vmconnect-basic] [--vmconnect-current-user] [--plugin NAME]... [--sandbox-id ID] [--sandbox-pipe PATH] [--log-directive D]`
+- `connect [--no-prompt] [--no-auto-start|--auto-start] [--rdp-file F] [--prop KEY:TYPE:VALUE]... [--server H[:PORT]] [-u USER] [-p PASS] [-d DOMAIN] [--remote-guard [negotiate|ntlm|kerberos]] [--vmconnect VM_ID] [--vmconnect-basic] [--vmconnect-current-user] [--hvsocket-service-id GUID] [--plugin NAME]... [--sandbox-id ID] [--sandbox-pipe PATH] [--log-directive D]`
                                  Merge an optional .rdp file with CLI overrides into one config and
                                  open a session. The default daemon starts automatically when absent;
                                  `--no-auto-start` requires it to be running. An explicit
@@ -145,6 +145,10 @@ Override with `--endpoint <PATH-OR-PIPE>` on any subcommand.
                                  caller's logon token, needs no username or password, and defaults
                                  an omitted server to localhost. Local VMConnect accepts the private
                                  frame-buffer DVC and reads its shared-memory DIB.
+                                 On Windows, `--hvsocket-service-id GUID` connects over a Hyper-V
+                                 socket to that service inside the VM that `--server VM_ID` names,
+                                 as msrdc does for WSLg. It uses standard RDP security and needs no
+                                 username or password.
                                  On Windows, `--plugin NAME` loads the dynamic virtual channel plugin
                                  registered as NAME under the Terminal Server Client OptionalAddIns
                                  key (current user, then machine), like `mstsc /plugin:NAME`.

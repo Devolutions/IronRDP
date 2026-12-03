@@ -22,6 +22,8 @@ pub mod egfx_cache;
 #[cfg(feature = "entra-auth")]
 pub mod entra;
 pub mod h264;
+#[cfg(windows)]
+mod hvsocket;
 #[cfg(feature = "entra-auth")]
 pub mod interactive_entra;
 #[cfg(feature = "multipoint")]
