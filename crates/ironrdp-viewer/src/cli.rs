@@ -805,6 +805,14 @@ impl ViewerConfig {
         if let Some(layout) = crate::desktop::keyboard_layout() {
             builder = builder.with_keyboard_layout(layout);
         }
+        // RemoteApp windows report later layout switches in Language Profile Information PDUs,
+        // which both endpoints must advertise ([MS-RDPERP] 2.2.2.10.1).
+        #[cfg(windows)]
+        if properties.remote_application_mode() == Some(true) {
+            use ironrdp::pdu::rdp::capability_sets::RailSupportLevel;
+            builder = builder
+                .with_rail_support_level(RailSupportLevel::SUPPORTED | RailSupportLevel::LANGUAGE_IME_SYNC_SUPPORTED);
+        }
         #[cfg(windows)]
         if mirror_local_desktop {
             match crate::desktop::LocalDesktop::query() {
