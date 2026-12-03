@@ -3,8 +3,8 @@
 //! With Enhanced RemoteApp the server presents each window from its own graphics pipeline surface
 //! ([MS-RDPEGFX] 2.2.2.20 RDPGFX_MAP_SURFACE_TO_WINDOW_PDU) and sends no desktop image, so a
 //! headless client has nothing to capture unless it places the windows itself. Windows are placed
-//! at the window offsets of the RAIL window orders ([MS-RDPERP] 2.2.1.3.1) and stacked by the
-//! z-order of the last Desktop Information order.
+//! at the window offsets of the RAIL window orders ([MS-RDPERP] 2.2.1.3.1), clipped to their
+//! window rectangles, and stacked by the z-order of the last Desktop Information order.
 //!
 //! [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx
 //! [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp
@@ -14,8 +14,16 @@ use std::collections::BTreeMap;
 use ironrdp_egfx::compositor::WindowUpdate;
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 use ironrdp_pdu::window::{DesktopOrder, ShowState, WindowOrder, WindowOrderBody, WindowingOrder};
+use tracing::warn;
 
 use crate::daemon::Frame;
+
+/// Most window pixel bytes retained at once, the same budget as the graphics pipeline compositor
+/// the window surfaces come from.
+///
+/// That compositor releases what it charged for an update once the update is drained, so the copies
+/// kept here need a budget of their own.
+const MAX_RETAINED_BYTES: usize = 256 * 1024 * 1024;
 
 /// RemoteApp windows and the desktop they are composed onto.
 pub(crate) struct RailDesktop {
@@ -26,6 +34,8 @@ pub(crate) struct RailDesktop {
     z_order: Vec<u32>,
     /// Whether any window content arrived, so that the desktop is presented from windows.
     presented: bool,
+    /// Total length of every window's `rgba`, held within [`MAX_RETAINED_BYTES`].
+    retained_bytes: usize,
 }
 
 #[derive(Default)]
@@ -33,6 +43,9 @@ struct RailWindow {
     x: i32,
     y: i32,
     visible: bool,
+    /// The window rectangles of the last order that carried them, in window coordinates, or `None`
+    /// for a rectangular window.
+    shape: Option<Vec<ExclusiveRectangle>>,
     width: u16,
     height: u16,
     /// RGBA8888, row-major, `width * height * 4` bytes.
@@ -47,6 +60,7 @@ impl RailDesktop {
             windows: BTreeMap::new(),
             z_order: Vec::new(),
             presented: false,
+            retained_bytes: 0,
         }
     }
 
@@ -56,19 +70,35 @@ impl RailDesktop {
         self.height = height;
     }
 
+    /// Forgets every window and goes back to presenting the session's desktop image, for a
+    /// connection that does not resume the session the windows belong to.
+    pub(crate) fn reset(&mut self) {
+        self.clear_windows();
+        self.presented = false;
+    }
+
+    fn clear_windows(&mut self) {
+        self.windows.clear();
+        self.z_order.clear();
+        self.retained_bytes = 0;
+    }
+
     /// Tracks window placement, visibility and stacking from RAIL windowing orders.
     pub(crate) fn apply_orders(&mut self, orders: &[WindowingOrder]) {
         for order in orders {
             match order {
                 WindowingOrder::Window(order) => self.apply_window_order(order),
-                WindowingOrder::Desktop(DesktopOrder::ActivelyMonitored(desktop)) => {
-                    if let Some(z_order) = &desktop.z_order {
+                WindowingOrder::Desktop(desktop) => {
+                    // A server that stops monitoring the desktop, or resends it after an automatic
+                    // reconnect, replaces every window ([MS-RDPERP] 3.2.5.1.8).
+                    if desktop.resets_windows() {
+                        self.clear_windows();
+                    }
+                    if let DesktopOrder::ActivelyMonitored(desktop) = desktop
+                        && let Some(z_order) = &desktop.z_order
+                    {
                         self.z_order.clone_from(z_order);
                     }
-                }
-                WindowingOrder::Desktop(DesktopOrder::NonMonitored) => {
-                    self.windows.clear();
-                    self.z_order.clear();
                 }
                 WindowingOrder::NotifyIcon(_) => {}
             }
@@ -78,7 +108,9 @@ impl RailDesktop {
     fn apply_window_order(&mut self, order: &WindowOrder) {
         match &order.body {
             WindowOrderBody::Deleted => {
-                self.windows.remove(&order.window_id);
+                if let Some(window) = self.windows.remove(&order.window_id) {
+                    self.retained_bytes -= window.rgba.len();
+                }
                 self.z_order.retain(|id| *id != order.window_id);
             }
             WindowOrderBody::State(state) => {
@@ -92,6 +124,9 @@ impl RailDesktop {
                 }
                 if let Some(show_state) = state.show_state {
                     window.visible = !matches!(show_state, ShowState::Hide | ShowState::Minimized);
+                }
+                if let Some(rects) = &state.window_rects {
+                    window.shape = (!rects.is_empty()).then(|| rects.clone());
                 }
             }
             WindowOrderBody::Icon(_) => {}
@@ -129,12 +164,32 @@ impl RailDesktop {
             visible: true,
             ..RailWindow::default()
         });
-        self.presented = true;
         if window.width != width || window.height != height {
+            self.retained_bytes -= window.rgba.len();
+            window.rgba = Vec::new();
+            window.width = 0;
+            window.height = 0;
+
+            let len = usize::from(width)
+                .checked_mul(usize::from(height))
+                .and_then(|pixels| pixels.checked_mul(4))
+                .filter(|len| self.retained_bytes.saturating_add(*len) <= MAX_RETAINED_BYTES);
+            let Some(len) = len else {
+                warn!(
+                    window_id,
+                    width,
+                    height,
+                    retained_bytes = self.retained_bytes,
+                    "RemoteApp window pixels exceed the retained budget"
+                );
+                return false;
+            };
+            self.retained_bytes += len;
+            window.rgba = vec![0; len];
             window.width = width;
             window.height = height;
-            window.rgba = vec![0; usize::from(width) * usize::from(height) * 4];
         }
+        self.presented = true;
         window.copy_region(region, data)
     }
 
@@ -194,27 +249,51 @@ impl RailWindow {
         changed
     }
 
+    /// Draws the window over `desktop`, only inside its window rectangles.
     fn draw(&self, desktop: &mut [u32], desktop_width: u16, desktop_height: u16) {
-        let width = i64::from(self.width);
-        for row in 0..i64::from(self.height) {
-            let y = i64::from(self.y) + row;
+        let whole = [ExclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: self.width,
+            bottom: self.height,
+        }];
+        let rects = self.shape.as_deref().unwrap_or(&whole);
+        let mut spans = Vec::new();
+        for row in 0..self.height {
+            let y = i64::from(self.y) + i64::from(row);
             if y < 0 || y >= i64::from(desktop_height) {
                 continue;
             }
-            for column in 0..width {
-                let x = i64::from(self.x) + column;
-                if x < 0 || x >= i64::from(desktop_width) {
-                    continue;
+
+            // The parts of this row inside the shape, each column once even where rectangles overlap.
+            spans.clear();
+            spans.extend(
+                rects
+                    .iter()
+                    .filter(|rect| rect.top <= row && row < rect.bottom)
+                    .map(|rect| (rect.left.min(self.width), rect.right.min(self.width)))
+                    .filter(|(left, right)| left < right),
+            );
+            spans.sort_unstable();
+            let mut drawn_to = 0;
+            for &(left, right) in &spans {
+                for column in left.max(drawn_to)..right {
+                    let x = i64::from(self.x) + i64::from(column);
+                    if x < 0 || x >= i64::from(desktop_width) {
+                        continue;
+                    }
+                    let source = (usize::from(row) * usize::from(self.width) + usize::from(column)) * 4;
+                    let [red, green, blue, alpha] = [
+                        self.rgba[source],
+                        self.rgba[source + 1],
+                        self.rgba[source + 2],
+                        self.rgba[source + 3],
+                    ];
+                    let target =
+                        usize::try_from(y * i64::from(desktop_width) + x).expect("desktop pixel index fits usize");
+                    desktop[target] = blend(desktop[target], red, green, blue, alpha);
                 }
-                let source = usize::try_from((row * width + column) * 4).expect("window pixel index fits usize");
-                let [red, green, blue, alpha] = [
-                    self.rgba[source],
-                    self.rgba[source + 1],
-                    self.rgba[source + 2],
-                    self.rgba[source + 3],
-                ];
-                let target = usize::try_from(y * i64::from(desktop_width) + x).expect("desktop pixel index fits usize");
-                desktop[target] = blend(desktop[target], red, green, blue, alpha);
+                drawn_to = drawn_to.max(right);
             }
         }
     }
@@ -356,6 +435,119 @@ mod tests {
         let frame = desktop.compose().expect("windows were presented");
 
         assert_eq!(frame.pixels, [0; 4]);
+    }
+
+    // oracle: mutant a compositor that keeps windows across an auto-reconnect resend of the desktop
+    #[test]
+    fn a_desktop_resend_replaces_every_window() {
+        // MS-RDPERP §3.2.5.1.8: with ARC_BEGAN the client discards its windows before the resend.
+        let mut desktop = RailDesktop::new(2, 1);
+        desktop.apply_orders(&[placed_at(1, 0, 0), placed_at(2, 1, 0)]);
+        fill(&mut desktop, 1, 1, 1, RED);
+        fill(&mut desktop, 2, 1, 1, BLUE);
+
+        desktop.apply_orders(&[
+            WindowingOrder::Desktop(DesktopOrder::ActivelyMonitored(MonitoredDesktop {
+                hooked: true,
+                arc_began: true,
+                ..MonitoredDesktop::default()
+            })),
+            placed_at(2, 1, 0),
+        ]);
+        fill(&mut desktop, 2, 1, 1, BLUE);
+
+        let frame = desktop.compose().expect("a window has pixels");
+
+        assert_eq!(frame.pixels, [0, 0x0000_00FF]);
+    }
+
+    // oracle: spec MS-RDPERP §2.2.1.3.1.2.1
+    #[test]
+    fn a_window_is_drawn_only_inside_its_window_rectangles() {
+        // WindowRects describe the window geometry in window coordinates; the holes show what is below.
+        let mut desktop = RailDesktop::new(4, 1);
+        desktop.apply_orders(&[
+            placed_at(1, 0, 0),
+            placed_at(2, 0, 0),
+            WindowingOrder::Desktop(DesktopOrder::ActivelyMonitored(MonitoredDesktop {
+                z_order: Some(vec![2, 1]),
+                ..MonitoredDesktop::default()
+            })),
+            WindowingOrder::Window(WindowOrder {
+                window_id: 2,
+                is_new: false,
+                body: WindowOrderBody::State(Box::new(WindowState {
+                    window_rects: Some(vec![
+                        ExclusiveRectangle {
+                            left: 0,
+                            top: 0,
+                            right: 2,
+                            bottom: 1,
+                        },
+                        // Overlaps the first rectangle, so a translucent pixel there would blend twice.
+                        ExclusiveRectangle {
+                            left: 1,
+                            top: 0,
+                            right: 2,
+                            bottom: 1,
+                        },
+                    ]),
+                    ..WindowState::default()
+                })),
+            }),
+        ]);
+        fill(&mut desktop, 1, 4, 1, RED);
+        fill(&mut desktop, 2, 4, 1, [0x00, 0x00, 0xFF, 0x80]);
+
+        let frame = desktop.compose().expect("windows have pixels");
+
+        let blended = blend(0x00FF_0000, 0x00, 0x00, 0xFF, 0x80);
+        assert_eq!(frame.pixels, [blended, blended, 0x00FF_0000, 0x00FF_0000]);
+    }
+
+    // oracle: mutant a compositor that allocates window pixels without a total budget
+    #[test]
+    fn retained_window_pixels_stay_within_the_budget() {
+        const SIDE: u16 = 4096;
+        let window_bytes = usize::from(SIDE) * usize::from(SIDE) * 4;
+        let fitting = u32::try_from(MAX_RETAINED_BYTES / window_bytes).expect("window count fits u32");
+        let mut desktop = RailDesktop::new(1, 1);
+        let region = ExclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: 1,
+            bottom: 1,
+        };
+
+        for window_id in 1..=fitting {
+            assert!(desktop.apply_surface_pixels(u64::from(window_id), SIDE, SIDE, &region, &RED));
+        }
+        assert!(!desktop.apply_surface_pixels(u64::from(fitting + 1), SIDE, SIDE, &region, &RED));
+        assert_eq!(desktop.retained_bytes, MAX_RETAINED_BYTES);
+
+        // Deleting a window releases its pixels for another.
+        desktop.apply_orders(&[WindowingOrder::Window(WindowOrder {
+            window_id: 1,
+            is_new: false,
+            body: WindowOrderBody::Deleted,
+        })]);
+        assert!(desktop.apply_surface_pixels(u64::from(fitting + 1), SIDE, SIDE, &region, &RED));
+
+        // A window that shrinks gives back the difference.
+        assert!(desktop.apply_surface_pixels(2, 1, 1, &region, &RED));
+        assert_eq!(desktop.retained_bytes, MAX_RETAINED_BYTES - window_bytes + 4);
+    }
+
+    #[test]
+    fn a_reset_desktop_presents_no_windows() {
+        let mut desktop = RailDesktop::new(2, 2);
+        desktop.apply_orders(&[placed_at(1, 0, 0)]);
+        fill(&mut desktop, 1, 2, 2, RED);
+
+        desktop.reset();
+
+        assert!(desktop.compose().is_none());
+        assert_eq!(desktop.retained_bytes, 0);
     }
 
     #[test]
