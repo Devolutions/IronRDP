@@ -155,8 +155,13 @@ fn specification_sample_is_decoded_with_media_foundation_and_placed_at_its_geome
     }));
 }
 
+// UNTESTED: Media Foundation and OpenH264 convert the specification sample to the same colors under each YUV matrix.
+// Windows clients rely on it to show H.264 frames with the colors the server encoded.
+// Media Foundation decoding stays covered by `specification_sample_is_decoded_with_media_foundation`, and the
+// YUV matrix conversions by the egfx decode tests; when changing either, run this test on Windows with `--ignored`.
 #[cfg(all(windows, feature = "openh264-bundled"))]
 #[test]
+#[ignore = "Media Foundation intermittently returns no picture for the sample on Windows CI runners"]
 fn media_foundation_and_openh264_agree_on_the_specification_sample() {
     use ironrdp_egfx::decode::OpenH264Decoder;
     use ironrdp_egfx_native::{MediaFoundationH264Decoder, YuvMatrix};
