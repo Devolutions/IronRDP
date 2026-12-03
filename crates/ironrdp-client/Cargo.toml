@@ -204,6 +204,8 @@ ironrdp-rdpewa-native = { path = "../ironrdp-rdpewa-native", version = "0.2", op
 ironrdp-rdpecam = { path = "../ironrdp-rdpecam", version = "0.2", optional = true }
 ironrdp-rdpecam-native = { path = "../ironrdp-rdpecam-native", version = "0.2", optional = true }
 ironrdp-egfx-native = { path = "../ironrdp-egfx-native", version = "0.2" }
+socket2 = "0.6"
+uuid = "1"
 windows = { version = "0.62", features = [
     "Foundation_Collections",
     "Security_Authentication_Web_Core",

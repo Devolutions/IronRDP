@@ -1152,6 +1152,8 @@ const EXTRA_SENSITIVE_RDP_SETTINGS: &[&str] = &[
     "cleartextpassword",
     "gatewaypassword",
     "gatewayusername",
+    "hvsocketenabled",
+    "hvsocketserviceid",
     "ironrdp_autologon",
     "ironrdp_dvcpipeproxy",
     "ironrdp_dvcplugin",
