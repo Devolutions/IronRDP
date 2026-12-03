@@ -3,6 +3,8 @@
 //! The views travel through a decoder that returns the planes it was given, so the tests check the
 //! view packing, the stream handling and the color conversion without H.264 quantization.
 
+use std::sync::{Arc, Mutex};
+
 use ironrdp_core::encode_vec;
 use ironrdp_dvc::{DvcMessage, DvcProcessor as _};
 use ironrdp_egfx::avc444::{Avc444Layout, Yuv444Frame};
@@ -29,24 +31,30 @@ const TOLERANCE: u8 = 4;
 /// A decoder whose bitstream is the view itself, as written by [`pack`].
 struct PlaneDecoder;
 
+/// Splits a view written by [`pack`] into its size and planes.
+fn unpack(data: &[u8]) -> DecoderResult<(u16, u16, [&[u8]; 3])> {
+    let header = data.get(..4).ok_or_else(|| DecoderError::msg("missing view header"))?;
+    let width = u16::from_le_bytes([header[0], header[1]]);
+    let height = u16::from_le_bytes([header[2], header[3]]);
+    let (chroma_width, chroma_height) = (width.div_ceil(2), height.div_ceil(2));
+    let luma_size = usize::from(width) * usize::from(height);
+    let chroma_size = usize::from(chroma_width) * usize::from(chroma_height);
+    let planes = &data[4..];
+    if planes.len() != luma_size + 2 * chroma_size {
+        return Err(DecoderError::msg("view size mismatch"));
+    }
+    let (y, chroma) = planes.split_at(luma_size);
+    let (u, v) = chroma.split_at(chroma_size);
+    Ok((width, height, [y, u, v]))
+}
+
 impl H264Decoder for PlaneDecoder {
     fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
         self.decode_yuv420(data).map(|view| view.to_rgba())
     }
 
     fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
-        let header = data.get(..4).ok_or_else(|| DecoderError::msg("missing view header"))?;
-        let width = u16::from_le_bytes([header[0], header[1]]);
-        let height = u16::from_le_bytes([header[2], header[3]]);
-        let (chroma_width, chroma_height) = (width.div_ceil(2), height.div_ceil(2));
-        let luma_size = usize::from(width) * usize::from(height);
-        let chroma_size = usize::from(chroma_width) * usize::from(chroma_height);
-        let planes = &data[4..];
-        if planes.len() != luma_size + 2 * chroma_size {
-            return Err(DecoderError::msg("view size mismatch"));
-        }
-        let (y, chroma) = planes.split_at(luma_size);
-        let (u, v) = chroma.split_at(chroma_size);
+        let (width, height, [y, u, v]) = unpack(data)?;
         Yuv420Frame::new(
             width,
             height,
@@ -54,8 +62,45 @@ impl H264Decoder for PlaneDecoder {
             usize::from(width),
             u.to_vec(),
             v.to_vec(),
-            usize::from(chroma_width),
+            usize::from(width.div_ceil(2)),
         )
+    }
+
+    fn supports_yuv420(&self) -> bool {
+        true
+    }
+}
+
+/// Where the planes of the picture given to [`ReusingDecoder`] were before and after each decode.
+type PlaneLog = Arc<Mutex<Vec<(usize, usize)>>>;
+
+/// A [`PlaneDecoder`] that decodes into the picture it is given, and logs that picture's planes.
+struct ReusingDecoder(PlaneLog);
+
+impl H264Decoder for ReusingDecoder {
+    fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
+        PlaneDecoder.decode(data)
+    }
+
+    fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
+        PlaneDecoder.decode_yuv420(data)
+    }
+
+    fn decode_yuv420_into(&mut self, data: &[u8], out: &mut Yuv420Frame) -> DecoderResult<()> {
+        let plane = |out: &Yuv420Frame| out.luma_row(0).map_or(0, |row| row.as_ptr().addr());
+        let before = plane(out);
+        let (width, height, [y, u, v]) = unpack(data)?;
+        out.refill(
+            width,
+            height,
+            y,
+            usize::from(width),
+            u,
+            v,
+            usize::from(width.div_ceil(2)),
+        )?;
+        self.0.lock().unwrap().push((before, plane(out)));
+        Ok(())
     }
 
     fn supports_yuv420(&self) -> bool {
@@ -163,6 +208,10 @@ struct Session {
 
 impl Session {
     fn new() -> Self {
+        Self::with_decoder(Box::new(PlaneDecoder))
+    }
+
+    fn with_decoder(decoder: Box<dyn H264Decoder>) -> Self {
         struct ServerSink;
         impl ironrdp_egfx::server::GraphicsPipelineHandler for ServerSink {
             fn capabilities_advertise(&mut self, _pdu: &CapabilitiesAdvertisePdu) {}
@@ -172,7 +221,7 @@ impl Session {
         impl ironrdp_egfx::client::GraphicsPipelineHandler for ClientSink {}
 
         let mut server = GraphicsPipelineServer::new(Box::new(ServerSink));
-        let mut client = GraphicsPipelineClient::new(Box::new(ClientSink), Some(Box::new(PlaneDecoder)));
+        let mut client = GraphicsPipelineClient::new(Box::new(ClientSink), Some(decoder));
         for advertise in client.start(0).expect("client start") {
             for confirm in server
                 .process(0, &bytes(&advertise))
@@ -813,4 +862,82 @@ fn a_decoder_without_yuv_planes_advertises_no_avc444() {
             ironrdp_egfx::pdu::CapabilityVersion::V8
         ]
     );
+}
+
+// oracle: mutant the pipeline allocates a picture per decode, or hands both AVC444 views one buffer
+#[rstest]
+#[case::avc444(Avc444Layout::V1)]
+#[case::avc444v2(Avc444Layout::V2)]
+fn avc444_views_decode_into_two_reused_pictures(#[case] layout: Avc444Layout) {
+    let log = PlaneLog::default();
+    let mut session = Session::with_decoder(Box::new(ReusingDecoder(Arc::clone(&log))));
+    let regions = [region(0, WIDTH)];
+
+    let mut last = Vec::new();
+    for seed in 0..3 {
+        last = checkerboard(seed);
+        let (main, auxiliary) = Yuv444Frame::from_rgba(&last, WIDTH, HEIGHT)
+            .expect("picture")
+            .split(layout)
+            .expect("views");
+        session.send(
+            layout,
+            Encoding::LUMA_AND_CHROMA,
+            (&main, &regions),
+            Some((&auxiliary, &regions)),
+        );
+    }
+
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 6, "a main and an auxiliary decode per frame");
+    let main_planes: Vec<_> = log.iter().step_by(2).collect();
+    let auxiliary_planes: Vec<_> = log.iter().skip(1).step_by(2).collect();
+    for planes in [&main_planes, &auxiliary_planes] {
+        // A view's planes are the ones its previous decode wrote, so none is reallocated.
+        assert!(planes.windows(2).all(|pair| pair[0].1 == pair[1].0), "{planes:?}");
+    }
+    assert_ne!(main_planes[0].1, auxiliary_planes[0].1, "the views share a buffer");
+    // Reuse must not smear the previous picture into the next.
+    let difference = max_difference(&session.canvas, &last);
+    assert!(difference <= TOLERANCE, "difference {difference}");
+}
+
+// oracle: mutant the AVC420 scratch picture is dropped or painted before the decode
+#[test]
+fn avc420_decodes_into_one_reused_picture() {
+    let log = PlaneLog::default();
+    let mut session = Session::with_decoder(Box::new(ReusingDecoder(Arc::clone(&log))));
+    let regions = [region(0, WIDTH)];
+
+    for level in [60, 120, 180] {
+        let yuv = Yuv444Frame::from_rgba(&gray(level), WIDTH, HEIGHT).expect("picture");
+        let (main, _) = yuv.split(Avc444Layout::V1).expect("views");
+        session
+            .server
+            .try_send_avc420_frame(session.surface_id, &pack(&main), &regions, 0)
+            .expect("the server queues the frame");
+        session.flush();
+        let difference = max_difference(&session.canvas, &gray(level));
+        assert!(difference <= TOLERANCE, "level {level}: difference {difference}");
+    }
+
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 3);
+    assert!(log.windows(2).all(|pair| pair[0].1 == pair[1].0), "{log:?}");
+}
+
+// oracle: mutant the default decode_yuv420_into ignores the decoder's picture
+#[test]
+fn the_default_decode_yuv420_into_returns_the_decoded_picture() {
+    let (main, _) = Yuv444Frame::from_rgba(&gray(77), WIDTH, HEIGHT)
+        .expect("picture")
+        .split(Avc444Layout::V1)
+        .expect("views");
+    let mut out = Yuv420Frame::default();
+
+    PlaneDecoder.decode_yuv420_into(&pack(&main), &mut out).expect("decode");
+
+    assert_eq!((out.width(), out.height()), (main.width(), main.height()));
+    assert_eq!(out.to_rgba().data(), main.to_rgba().data());
+    assert!(PlaneDecoder.decode_yuv420_into(&[0], &mut out).is_err());
 }

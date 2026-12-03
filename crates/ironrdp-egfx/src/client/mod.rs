@@ -84,7 +84,9 @@ use crate::cache::{
     SMALL_CACHE_BYTES, SMALL_CACHE_SLOTS,
 };
 use crate::compositor::{Compositor, OutputUpdate};
-use crate::decode::{DecodeStatus, DecodedPicture, DecoderError, DecoderFactory, DecoderResult, H264Decoder};
+use crate::decode::{
+    DecodeStatus, DecodedPicture, DecoderError, DecoderFactory, DecoderResult, H264Decoder, Yuv420Frame,
+};
 use crate::pdu::{
     Avc420BitmapStream, Avc444BitmapStream, CacheImportOfferPdu, CacheImportReplyPdu, CacheToSurfacePdu,
     CapabilitiesAdvertisePdu, CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags,
@@ -473,6 +475,10 @@ pub struct GraphicsPipelineClient {
     /// Combined AVC444 picture of each surface, kept between updates so a luma-only or
     /// chroma-only update combines with what earlier ones left.
     avc444_frames: BTreeMap<u16, Yuv444Frame>,
+    /// Pictures the YUV 4:2:0 decode path writes into, so each decode reuses the previous
+    /// picture's planes. A decode overwrites the whole picture, so none of it is per surface.
+    /// Index 0 is the AVC420 picture and the AVC444 main view, index 1 the AVC444 auxiliary view.
+    yuv420_scratch: [Yuv420Frame; 2],
     /// Built on first use via [`Self::decode_clearcodec`]. `None` means no ClearCodec
     /// frame has arrived yet, not that the codec is unsupported: keeping the ~1.37 MiB
     /// V-bar and glyph cache spine (see `ClearCodecDecoder::new`) unallocated saves that
@@ -528,6 +534,7 @@ impl GraphicsPipelineClient {
             h264_decoder_surface: None,
             surface_h264_decoders: BTreeMap::new(),
             avc444_frames: BTreeMap::new(),
+            yuv420_scratch: [Yuv420Frame::default(), Yuv420Frame::default()],
             clearcodec_decoder: None,
             planar_decoder: BitmapStreamDecoder::default(),
             progressive_decoder: ProgressiveDecoder::new(),
@@ -1245,6 +1252,7 @@ impl GraphicsPipelineClient {
         }
         self.h264_decoder_surface = None;
         self.surface_h264_decoders.clear();
+        self.yuv420_scratch = [Yuv420Frame::default(), Yuv420Frame::default()];
     }
 
     /// The decoder for `surface_id`'s H.264 stream, or `None` when the client has no decoder.
@@ -1530,6 +1538,8 @@ impl GraphicsPipelineClient {
         let stream = Avc420BitmapStream::decode(&mut cursor).map_err(|e| decode_err!(e))?;
         let behind_held_commands = !self.releasing && !self.held.is_empty();
 
+        // Taken before the decoder borrows `self`, and put back once the picture is painted.
+        let mut picture = core::mem::take(&mut self.yuv420_scratch[0]);
         let Some(decoder) = self.surface_h264_decoder(surface_id)? else {
             debug!("No H.264 decoder configured, skipping AVC420 frame");
             return Ok(());
@@ -1539,12 +1549,24 @@ impl GraphicsPipelineClient {
         // specifies, whatever matrix it would convert with itself.
         let status = if decoder.supports_yuv420() {
             decoder
-                .decode_yuv420(stream.data)
-                .map(|picture| DecodeStatus::Ready(picture.into()))
+                .decode_yuv420_into(stream.data, &mut picture)
+                .map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
+            if !behind_held_commands {
+                // Paint straight from the scratch picture, then keep its planes for the next decode.
+                let frame = DecodedPicture::Yuv420(picture);
+                let result = self.paint_avc420(surface_id, dest_rect, &stream.rectangles, &frame);
+                if let DecodedPicture::Yuv420(picture) = frame {
+                    self.yuv420_scratch[0] = picture;
+                }
+                return result;
+            }
+            // The held picture owns its planes, so the next decode allocates fresh ones.
+            DecodeStatus::Ready(picture.into())
         } else {
-            decoder.submit(stream.data)
-        }
-        .map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
+            decoder
+                .submit(stream.data)
+                .map_err(|e| pdu_other_err!("H.264 decode", source: e))?
+        };
 
         let returned = match status {
             DecodeStatus::Ready(frame) if !behind_held_commands => {
@@ -1737,6 +1759,8 @@ impl GraphicsPipelineClient {
             Encoding::CHROMA => (None, Some(&stream.stream1)),
             _ => (Some(&stream.stream1), stream.stream2.as_ref()),
         };
+        // Taken before the decoder borrows `self`, and put back once the views are applied.
+        let [mut main_scratch, mut auxiliary_scratch] = core::mem::take(&mut self.yuv420_scratch);
         // The caller forwards AVC444 to the handler unless a YUV decoder is present.
         let decoder = self
             .surface_h264_decoder(surface_id)?
@@ -1746,17 +1770,19 @@ impl GraphicsPipelineClient {
         // pair a main view with the previous auxiliary view; the tests use a decoder that cannot
         // delay. Check a Windows server's AVC444 output with the decoder in use when changing this.
         let main_view = main
-            .map(|main| decoder.decode_yuv420(main.data))
+            .map(|main| decoder.decode_yuv420_into(main.data, &mut main_scratch))
             .transpose()
-            .map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
+            .map_err(|e| pdu_other_err!("H.264 decode", source: e))?
+            .map(|()| &main_scratch);
         let auxiliary_view = auxiliary
-            .map(|auxiliary| decoder.decode_yuv420(auxiliary.data))
+            .map(|auxiliary| decoder.decode_yuv420_into(auxiliary.data, &mut auxiliary_scratch))
             .transpose()
-            .map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
+            .map_err(|e| pdu_other_err!("H.264 decode", source: e))?
+            .map(|()| &auxiliary_scratch);
 
         // Both views describe one picture. Views of two different sizes are two pictures, and
         // combining them paints the wrong chroma over the main view.
-        if let (Some(main), Some(auxiliary)) = (&main_view, &auxiliary_view)
+        if let (Some(main), Some(auxiliary)) = (main_view, auxiliary_view)
             && (main.width(), main.height()) != (auxiliary.width(), auxiliary.height())
         {
             return Err(pdu_other_err!("AVC444 views differ in size"));
@@ -1782,12 +1808,14 @@ impl GraphicsPipelineClient {
                 entry.insert(Yuv444Frame::new(width, height))
             }
         };
-        if let (Some(main), Some(view)) = (main, &main_view) {
+        if let (Some(main), Some(view)) = (main, main_view) {
             frame.apply_main_view(view, &main.rectangles);
         }
-        if let (Some(auxiliary), Some(view)) = (auxiliary, &auxiliary_view) {
+        if let (Some(auxiliary), Some(view)) = (auxiliary, auxiliary_view) {
             frame.apply_auxiliary_view(layout, view, &auxiliary.rectangles);
         }
+        // Keep both pictures' planes for the next update.
+        self.yuv420_scratch = [main_scratch, auxiliary_scratch];
 
         let mut painted = BTreeSet::new();
         for rect in main
