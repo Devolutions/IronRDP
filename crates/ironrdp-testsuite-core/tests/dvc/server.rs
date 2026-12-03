@@ -206,6 +206,8 @@ fn close_channel_suppresses_pdu_for_pending_and_declined_channels() {
 #[case::processor_limit(DrdynvcServer::new(), Some(8))]
 // oracle: mutant ignoring the server-wide message limit for a channel whose processor sets none.
 #[case::server_limit(DrdynvcServer::new().with_max_message_size(8), None)]
+// oracle: mutant leaving a channel without any configured limit unbounded.
+#[case::default_limit(DrdynvcServer::new(), None)]
 fn server_rejects_oversized_fragmented_messages_before_reassembly(
     #[case] server: DrdynvcServer,
     #[case] maximum: Option<usize>,
