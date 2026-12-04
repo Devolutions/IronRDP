@@ -132,8 +132,6 @@ pub(super) struct ExtendedSettings {
     pub(super) rdg_is_kdc_proxy: bool,
     pub(super) kdc_proxy_name: String,
     pub(super) kdc_proxy_url: String,
-    /// `EnableHardwareMode`, stored for the host; IronRDP always presents and decodes graphics in software.
-    pub(super) enable_hardware_mode: bool,
 }
 
 impl Default for ExtendedSettings {
@@ -156,7 +154,6 @@ impl Default for ExtendedSettings {
             rdg_is_kdc_proxy: false,
             kdc_proxy_name: String::new(),
             kdc_proxy_url: String::new(),
-            enable_hardware_mode: false,
         }
     }
 }
@@ -407,9 +404,9 @@ fn supported_property_put(name: &str) -> Option<PropertyPut> {
             control.compatibility.borrow_mut().extended.disable_auto_reconnect = variant_bool(value, ptr::null_mut())?;
             Ok(())
         },
-        // Stored for the host only: IronRDP always presents and decodes graphics in software.
-        "EnableHardwareMode" => |control, value| {
-            control.compatibility.borrow_mut().extended.enable_hardware_mode = variant_bool(value, ptr::null_mut())?;
+        // mstscax stores the value without exposing it, and IronRDP always presents and decodes graphics in software.
+        "EnableHardwareMode" => |_, value| {
+            variant_bool(value, ptr::null_mut()).map_err(|_| Error::from_hresult(E_FAIL))?;
             Ok(())
         },
         // IronRDP always sets INFO_LOGONNOTIFY, so the server always reports the session ID.
@@ -613,7 +610,8 @@ pub(super) fn get_property(control: &Control, name: &str, value: *mut VARIANT) -
         "DisableTouchRemoting" => variant_bool_value(extended.disable_touch_remoting),
         "MaximumTouchContacts" => variant_u32_out(u32::from(extended.max_touch_contacts)),
         "ShowConnectionInformation" | "ManualClipboardSyncEnabled" => variant_bool_value(false),
-        "EnableHardwareMode" => variant_bool_value(extended.enable_hardware_mode),
+        // Like mstscax, the value cannot be read back.
+        "EnableHardwareMode" => return Some(Err(Error::from_hresult(E_UNEXPECTED))),
         "DisableAutoReconnectComponent" => variant_bool_value(extended.disable_auto_reconnect),
         "EnableLocationRedirection" => variant_bool_value(extended.enable_location_redirection),
         "SelectedMonitors" => variant_bstr(format_selected_monitors(&extended.selected_monitors)),
@@ -1151,16 +1149,21 @@ mod tests {
         assert!(get_property(&control, "ServerSupportsEdgeActions", &mut value).is_none());
     }
 
-    /// Oracle: hosts such as Remote Desktop Manager set `EnableHardwareMode` unconditionally, so the control
-    /// accepts either value and reports it back even though IronRDP always renders in software.
+    /// Oracle: mstscax 10.0.26100 accepts a `VT_BOOL` `EnableHardwareMode` even while connected.
+    /// It rejects any other type with `E_FAIL` and fails every read with `E_UNEXPECTED`.
     #[test]
-    fn hardware_mode_is_stored_for_the_host() {
+    fn hardware_mode_is_write_only_like_mstscax() {
         let control = Control::new();
-        assert!(!get_bool(&control, "EnableHardwareMode"));
         put(&control, "EnableHardwareMode", variant_bool_value(true)).expect("accepted");
-        assert!(get_bool(&control, "EnableHardwareMode"));
-        put(&control, "EnableHardwareMode", variant_bool_value(false)).expect("accepted");
-        assert!(!get_bool(&control, "EnableHardwareMode"));
+        control.state.set(ConnectionState::Connected);
+        put(&control, "EnableHardwareMode", variant_bool_value(false)).expect("accepted while connected");
+        let error = put(&control, "EnableHardwareMode", variant_i32(1)).expect_err("not a Boolean");
+        assert_eq!(error.code(), E_FAIL);
+        let mut value = VARIANT::default();
+        let error = get_property(&control, "EnableHardwareMode", &mut value)
+            .expect("handled")
+            .expect_err("write-only");
+        assert_eq!(error.code(), E_UNEXPECTED);
     }
 
     #[test]
