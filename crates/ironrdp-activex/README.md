@@ -744,9 +744,12 @@ default CredSSP-enabled security negotiation. Smart sizing fits the remote frame
 ActiveX bounds while preserving its aspect ratio; when disabled, the renderer retains the
 framebuffer's native size. Both modes apply the extended `ZoomLevel` factor and repaint immediately
 after either setting changes. `RedirectDirectX` reports disabled; its setter is a deprecated no-op (see
-[AdvancedSettings compatibility slots](#advancedsettings-compatibility-slots)). `BandwidthDetection` and
-`ClientProtocolSpec` return `E_NOTIMPL` because IronRDP has no equivalent automatic-detection or
-client-protocol policy; their getter outputs are initialized before failure. Gateway settings are wired
+[AdvancedSettings compatibility slots](#advancedsettings-compatibility-slots)). `BandwidthDetection` reports
+enabled because IronRDP always advertises network characteristics detection; setting it to `false` returns
+`E_NOTIMPL`. `ClientProtocolSpec` supports only `FullMode` (`0`); `ThinClientMode` and `SmallCacheMode`
+return `E_NOTIMPL`, and other values return `E_INVALIDARG`. `VideoPlaybackMode` supports only server-side
+rendering (`0`); client-side decoding (`1`) returns `E_NOTIMPL` because the control has no video
+redirection channel, and other values return `E_INVALIDARG`. Gateway settings are wired
 to IronRDP's MS-TSGU gateway transport. `GatewayUsageMethod` accepts direct,
 explicit-gateway, and detect modes; detect selects an explicitly configured gateway eagerly because
 IronRDP cannot yet retry through a gateway after a direct connection fails.
@@ -864,7 +867,8 @@ so the control does not expose it.
 `PerformanceFlags` configures the next Client Info PDU with the documented wallpaper, animation,
 theme, cursor, font-smoothing, and desktop-composition bitmask. Unknown bits return `E_INVALIDARG`.
 `NetworkConnectionType` maps the documented modem through auto-detect values (`1`–`7`) into the
-next GCC Client Core Data block; out-of-range values return `E_INVALIDARG`.
+next GCC Client Core Data block; out-of-range values return `E_INVALIDARG`. The default stays LAN (`6`);
+auto-detect (`7`) asks the server to measure the connection.
 `KeyBoardLayoutStr` accepts an eight-digit hexadecimal keyboard-layout HKL and maps it into the
 next GCC Client Core Data block; malformed values return `E_INVALIDARG`.
 
@@ -1022,7 +1026,7 @@ A name IronRDP does not support returns `E_NOTIMPL`, and its getter clears the o
 | `DisableAutoReconnectComponent` | Supported at any time: `true` turns automatic reconnection off, whatever `EnableAutoReconnect` says. |
 | `IsCollabScenario` | Not supported. |
 | `EnableZoom` | Not supported. |
-| `EnableHardwareMode` | Not supported. |
+| `EnableHardwareMode` | `false` only: IronRDP presents and decodes graphics in software. `true` returns `E_NOTIMPL`. |
 | `RequestUseNewOutputPresenter` | Not supported. |
 | `DisableH264HardwareDecode` | Not supported. |
 | `CorrelationId` | Not supported. |

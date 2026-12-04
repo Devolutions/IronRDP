@@ -2533,13 +2533,11 @@ advanced_put_not_implemented!(
     (7, advanced_put_plugin_dlls, Bstr),
     (150, advanced_put_redirect_devices, i16),
     (161, advanced_put_pcb, Bstr),
-    (173, advanced_put_video_playback_mode, u32),
     (179, advanced_put_negotiate_security_layer, i16),
 );
 
 advanced_get_not_implemented!(
     (151, advanced_get_redirect_devices, i16),
-    (174, advanced_get_video_playback_mode, u32),
     (180, advanced_get_negotiate_security_layer, i16),
 );
 
@@ -3982,30 +3980,50 @@ unsafe extern "system" fn advanced_get_network_connection_type(this: *mut c_void
     write_out(value, u32::from(connection_type)).map_or_else(|error| error.code(), |_| S_OK)
 }
 
-unsafe extern "system" fn advanced_put_bandwidth_detection(_this: *mut c_void, _value: i16) -> HRESULT {
+// IronRDP always advertises network characteristics detection, so detection cannot be switched off.
+unsafe extern "system" fn advanced_put_bandwidth_detection(_this: *mut c_void, value: i16) -> HRESULT {
     trace_host_call("IMsRdpClientAdvancedSettings8::put_BandwidthDetection");
-    E_NOTIMPL
+    match normalize_variant_bool(value) {
+        Ok(value) if value == VARIANT_TRUE.0 => S_OK,
+        Ok(_) => E_NOTIMPL,
+        Err(error) => error.code(),
+    }
 }
 
 unsafe extern "system" fn advanced_get_bandwidth_detection(_this: *mut c_void, value: *mut i16) -> HRESULT {
     trace_host_call("IMsRdpClientAdvancedSettings8::get_BandwidthDetection");
-    if let Err(error) = write_out(value, VARIANT_FALSE.0) {
-        return error.code();
-    }
-    E_NOTIMPL
+    write_out(value, VARIANT_TRUE.0).map_or_else(|error| error.code(), |_| S_OK)
 }
 
-unsafe extern "system" fn advanced_put_client_protocol_spec(_this: *mut c_void, _value: i32) -> HRESULT {
+// `ClientSpec`: IronRDP implements only `FullMode` (0); `ThinClientMode` (1) and `SmallCacheMode` (2) are refused.
+unsafe extern "system" fn advanced_put_client_protocol_spec(_this: *mut c_void, value: i32) -> HRESULT {
     trace_host_call("IMsRdpClientAdvancedSettings8::put_ClientProtocolSpec");
-    E_NOTIMPL
+    match value {
+        0 => S_OK,
+        1 | 2 => E_NOTIMPL,
+        _ => E_INVALIDARG,
+    }
 }
 
 unsafe extern "system" fn advanced_get_client_protocol_spec(_this: *mut c_void, value: *mut i32) -> HRESULT {
     trace_host_call("IMsRdpClientAdvancedSettings8::get_ClientProtocolSpec");
-    if let Err(error) = write_out(value, 0) {
-        return error.code();
+    write_out(value, 0).map_or_else(|error| error.code(), |_| S_OK)
+}
+
+// `VideoPlaybackMode`: video is always rendered on the server (0); client-side decoding (1) needs a video
+// redirection channel this control does not provide.
+unsafe extern "system" fn advanced_put_video_playback_mode(_this: *mut c_void, value: u32) -> HRESULT {
+    trace_host_call("IMsRdpClientAdvancedSettings7::put_VideoPlaybackMode");
+    match value {
+        0 => S_OK,
+        1 => E_NOTIMPL,
+        _ => E_INVALIDARG,
     }
-    E_NOTIMPL
+}
+
+unsafe extern "system" fn advanced_get_video_playback_mode(_this: *mut c_void, value: *mut u32) -> HRESULT {
+    trace_host_call("IMsRdpClientAdvancedSettings7::get_VideoPlaybackMode");
+    write_out(value, 0).map_or_else(|error| error.code(), |_| S_OK)
 }
 
 unsafe extern "system" fn secured_get_keyboard_hook(this: *mut c_void, value: *mut i32) -> HRESULT {
@@ -21900,24 +21918,6 @@ mod tests {
         );
         assert_eq!(network_connection_type, 2);
         assert_eq!(unsafe { advanced_put_network_connection_type(this, 0) }, E_INVALIDARG);
-        let mut bandwidth_detection = VARIANT_TRUE.0;
-        assert_eq!(
-            unsafe { advanced_get_bandwidth_detection(this, &mut bandwidth_detection) },
-            E_NOTIMPL
-        );
-        assert_eq!(bandwidth_detection, VARIANT_FALSE.0);
-        let mut client_protocol_spec = -1;
-        assert_eq!(
-            unsafe { advanced_get_client_protocol_spec(this, &mut client_protocol_spec) },
-            E_NOTIMPL
-        );
-        assert_eq!(client_protocol_spec, 0);
-        assert_eq!(
-            unsafe { advanced_put_bandwidth_detection(this, VARIANT_FALSE.0) },
-            E_NOTIMPL
-        );
-        assert_eq!(unsafe { advanced_put_client_protocol_spec(this, 0) }, E_NOTIMPL);
-        assert_eq!(unsafe { advanced_put_client_protocol_spec(this, 1) }, E_NOTIMPL);
 
         let vtable = advanced_vtable();
         assert_eq!(vtable.slots[0], advanced_put_compress as *const () as usize);
@@ -22280,6 +22280,89 @@ try {
                 "keep.max=2147483647",
             ]
         );
+    }
+
+    /// Oracles: mstscax ([MS-RDPBCGR] 2.2.1.3.2 `connectionType` values 1 through 7, the Microsoft Learn
+    /// `ClientSpec` and `VideoPlaybackMode` pages), and IronRDP's own capabilities: the connector always
+    /// advertises `RNS_UD_CS_SUPPORT_NETCHAR_AUTODETECT`, and the ActiveX build has no MS-RDPEVOR video channel.
+    #[test]
+    fn network_and_media_settings_accept_only_what_ironrdp_does() {
+        let settings = Rc::new(RefCell::new(CompatibilitySettings::default()));
+        let mut object = CompatibilitySettingsObject {
+            vtable: advanced_vtable(),
+            references: AtomicU32::new(1),
+            settings: Rc::clone(&settings),
+            native_mstsc_credential_bridge: None,
+            remote_program_bridge: None,
+            server_object: false,
+        };
+        let this = (&mut object as *mut AdvancedSettingsObject).cast::<c_void>();
+
+        let mut bandwidth_detection = VARIANT_FALSE.0;
+        assert_eq!(
+            unsafe { advanced_get_bandwidth_detection(this, &mut bandwidth_detection) },
+            S_OK
+        );
+        assert_eq!(bandwidth_detection, VARIANT_TRUE.0);
+        assert_eq!(unsafe { advanced_put_bandwidth_detection(this, VARIANT_TRUE.0) }, S_OK);
+        assert_eq!(
+            unsafe { advanced_put_bandwidth_detection(this, VARIANT_FALSE.0) },
+            E_NOTIMPL
+        );
+        assert_eq!(unsafe { advanced_put_bandwidth_detection(this, 1) }, E_INVALIDARG);
+        assert_eq!(
+            unsafe { advanced_get_bandwidth_detection(this, ptr::null_mut()) },
+            E_POINTER
+        );
+
+        for (value, expected) in [(1, ConnectionType::Modem), (7, ConnectionType::Autodetect)] {
+            assert_eq!(unsafe { advanced_put_network_connection_type(this, value) }, S_OK);
+            assert_eq!(settings.borrow().network_connection_type, expected);
+            let mut network_connection_type = 0;
+            assert_eq!(
+                unsafe { advanced_get_network_connection_type(this, &mut network_connection_type) },
+                S_OK
+            );
+            assert_eq!(network_connection_type, value);
+        }
+        for value in [0, 8, u32::MAX] {
+            assert_eq!(
+                unsafe { advanced_put_network_connection_type(this, value) },
+                E_INVALIDARG,
+                "{value}"
+            );
+        }
+        assert_eq!(settings.borrow().network_connection_type, ConnectionType::Autodetect);
+
+        let mut client_protocol_spec = -1;
+        assert_eq!(
+            unsafe { advanced_get_client_protocol_spec(this, &mut client_protocol_spec) },
+            S_OK
+        );
+        assert_eq!(client_protocol_spec, 0, "FullMode");
+        assert_eq!(unsafe { advanced_put_client_protocol_spec(this, 0) }, S_OK);
+        for thin_or_small_cache in [1, 2] {
+            assert_eq!(
+                unsafe { advanced_put_client_protocol_spec(this, thin_or_small_cache) },
+                E_NOTIMPL
+            );
+        }
+        for undefined in [-1, 3] {
+            assert_eq!(
+                unsafe { advanced_put_client_protocol_spec(this, undefined) },
+                E_INVALIDARG
+            );
+        }
+
+        let mut video_playback_mode = 1;
+        assert_eq!(
+            unsafe { advanced_get_video_playback_mode(this, &mut video_playback_mode) },
+            S_OK
+        );
+        assert_eq!(video_playback_mode, 0, "rendered on the server");
+        assert_eq!(unsafe { advanced_put_video_playback_mode(this, 0) }, S_OK);
+        assert_eq!(unsafe { advanced_put_video_playback_mode(this, 1) }, E_NOTIMPL);
+        assert_eq!(unsafe { advanced_put_video_playback_mode(this, 2) }, E_INVALIDARG);
     }
 
     #[test]
