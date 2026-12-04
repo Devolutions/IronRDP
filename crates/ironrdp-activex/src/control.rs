@@ -11268,7 +11268,7 @@ impl Control {
         let mut username_len = username.len() as u32;
         let mut domain_len = domain.len() as u32;
         let mut password_len = password.len() as u32;
-        // SAFETY: uffer holds uffer_size bytes from CredUI; each output buffer holds its length.
+        // SAFETY: `buffer` holds `buffer_size` bytes from CredUI; each output buffer holds its length.
         let unpacked = unsafe {
             CredUnPackAuthenticationBufferW(
                 CRED_PACK_PROTECTED_CREDENTIALS,
@@ -11282,7 +11282,7 @@ impl Control {
                 &mut password_len,
             )
         };
-        // SAFETY: CredUI allocated uffer_size bytes at uffer with CoTaskMemAlloc.
+        // SAFETY: CredUI allocated `buffer_size` bytes at `buffer` with CoTaskMemAlloc.
         unsafe {
             ptr::write_bytes(buffer.cast::<u8>(), 0, buffer_size as usize);
             CoTaskMemFree(Some(buffer));
