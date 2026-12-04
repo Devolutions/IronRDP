@@ -1019,6 +1019,50 @@ fn multitransport_not_offered_when_client_does_not_reciprocate() {
     assert!(acceptor.multitransport_request().is_none());
 }
 
+/// A server that asks for lossy UDP (`UdpFecL`) and offers it gets a lossy request on the
+/// message channel when the client supports it, MS-RDPBCGR 2.2.15.1.
+#[test]
+fn multitransport_request_asks_for_the_chosen_lossy_transport() {
+    let lossy = MultiTransportFlags::TRANSPORT_TYPE_UDP_FECL;
+    let mut acceptor = multitransport_acceptor(Some(lossy));
+    acceptor.set_multitransport_requested_protocol(RequestedProtocol::UdpFecL);
+
+    let client_blocks = client_gcc_with_message_channel_and_multitransport(Some(lossy));
+    let (_, _, message_channel_id, server_multitransport) =
+        drive_to_secure_settings_exchange(&mut acceptor, client_blocks);
+    let message_channel_id = message_channel_id.expect("message channel negotiated");
+    assert_eq!(server_multitransport, Some(lossy));
+
+    acceptor.step(&[], None, &mut WriteBuf::new()).unwrap(); // LicensingExchange
+    let mut output = WriteBuf::new();
+    let written = acceptor.step(&[], None, &mut output).unwrap(); // MultitransportBootstrapping
+    assert!(!matches!(written, Written::Nothing), "expected the request to be sent");
+
+    let sent_request = acceptor.multitransport_request().expect("request recorded").clone();
+    assert_eq!(sent_request.requested_protocol, RequestedProtocol::UdpFecL);
+    let ctx = mcs::decode_send_data_indication(output.filled()).unwrap();
+    assert_eq!(ctx.channel_id, message_channel_id);
+    assert_eq!(decode::<MultitransportRequestPdu>(ctx.user_data).unwrap(), sent_request);
+}
+
+/// A lossy request goes out only to a client that supports lossy UDP: one that advertises
+/// reliable UDP alone gets no request, even though the server offered both.
+#[test]
+fn multitransport_lossy_request_needs_client_support_for_lossy() {
+    let both = MultiTransportFlags::TRANSPORT_TYPE_UDP_FECR | MultiTransportFlags::TRANSPORT_TYPE_UDP_FECL;
+    let mut acceptor = multitransport_acceptor(Some(both));
+    acceptor.set_multitransport_requested_protocol(RequestedProtocol::UdpFecL);
+
+    let client_blocks =
+        client_gcc_with_message_channel_and_multitransport(Some(MultiTransportFlags::TRANSPORT_TYPE_UDP_FECR));
+    drive_to_secure_settings_exchange(&mut acceptor, client_blocks);
+
+    acceptor.step(&[], None, &mut WriteBuf::new()).unwrap(); // LicensingExchange
+    let written = acceptor.step(&[], None, &mut WriteBuf::new()).unwrap(); // MultitransportBootstrapping
+    assert!(matches!(written, Written::Nothing));
+    assert!(acceptor.multitransport_request().is_none());
+}
+
 /// Drives a fresh acceptor through the whole connection sequence, from the Connection Request to `Connected`, with
 /// `monitors` sent as the client's GCC [2.2.1.3.6] Client Monitor Data (TS_UD_CS_MONITOR), or with no such block
 /// when `None`.
