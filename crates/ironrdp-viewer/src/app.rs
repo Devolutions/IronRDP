@@ -10,7 +10,7 @@ use std::time::Instant;
 use anyhow::Context as _;
 use ironrdp::client::rail::{RailControlEvent, RailInputEvent};
 use ironrdp::client::rdp::{
-    AutoReconnectDecision, RDPEI_MAX_TOUCH_CONTACTS, RdpInputEvent, RdpInputSender, RdpOutputEvent,
+    AutoReconnectDecision, RDPEI_MAX_TOUCH_CONTACTS, RdpInputEvent, RdpInputSender, RdpOutputEvent, TextInputArea,
 };
 use ironrdp::rdpei::RdpeiInputState;
 use ironrdp::rdpei::contact::{TouchFrameBuilder, TouchPhase};
@@ -97,6 +97,10 @@ pub struct RpcApp {
     /// Text the local input method committed, which waits for room in the session input queue:
     /// the input method already took the keys it was typed with.
     pending_ime_text: String,
+    /// Where the server's focused edit control takes text, in the server's screen coordinates.
+    text_input_area: Option<TextInputArea>,
+    /// The RemoteApp window holding local keyboard focus.
+    focused_rail_window: Option<u32>,
     /// The local keyboard layout the server last heard of, which RemoteApp windows report again
     /// when it changes.
     #[cfg(windows)]
@@ -220,6 +224,8 @@ impl RpcApp {
             pending_rail_inputs: std::collections::VecDeque::new(),
             release_pending: false,
             pending_ime_text: String::new(),
+            text_input_area: None,
+            focused_rail_window: None,
             // The connection advertised the layout active at startup in Client Core Data.
             #[cfg(windows)]
             keyboard_layout: crate::desktop::keyboard_layout(),
@@ -653,6 +659,12 @@ impl RpcApp {
                 if focused {
                     self.sync_keyboard_layout();
                 }
+                if focused {
+                    self.focused_rail_window = Some(rail_window_id);
+                    self.place_ime_area();
+                } else if self.focused_rail_window == Some(rail_window_id) {
+                    self.focused_rail_window = None;
+                }
                 self.send_rail_input(RailInputEvent::Activate(ActivatePdu {
                     window_id: rail_window_id,
                     enabled: focused,
@@ -704,6 +716,7 @@ impl RpcApp {
                 window.set_outer_position(PhysicalPosition::new(x, y));
             }
             self.rail_windows.set_origin(pdu.window_id, x, y);
+            self.place_ime_area();
             return;
         }
         #[cfg(windows)]
@@ -717,6 +730,8 @@ impl RpcApp {
             };
             self.rail_windows
                 .set_origin(pdu.window_id, i32::from(rectangle.left), i32::from(rectangle.top));
+            // The area stays where it is on the screen when the window holding it moves.
+            self.place_ime_area();
             self.send_rail_input(RailInputEvent::WindowMove(ironrdp_rail::pdu::WindowMovePdu {
                 window_id: pdu.window_id,
                 rectangle,
@@ -746,6 +761,20 @@ impl RpcApp {
             profile_guid: RailGuid::NULL,
             keyboard_layout: layout,
         }));
+    }
+
+    /// Opens the local input method's windows at the server's focused edit control, over the
+    /// RemoteApp window holding keyboard focus.
+    ///
+    /// The area is left in place when no remote edit control has focus, since the input method
+    /// then has no composition to show.
+    ///
+    /// UNTESTED: that the input method's windows open at the area, which only a real input method
+    /// over a real window shows.
+    fn place_ime_area(&self) {
+        if let (Some(area), Some(window_id)) = (self.text_input_area, self.focused_rail_window) {
+            self.rail_windows.set_ime_cursor_area(window_id, area);
+        }
     }
 
     /// Sends the text the local input method committed as Unicode keyboard events, keeping it while
@@ -1004,6 +1033,8 @@ impl RpcApp {
             RdpOutputEvent::WindowingOrders(orders) => {
                 if self.remote_app {
                     self.rail_windows.apply_orders(event_loop, &self.context, orders);
+                    // The area stays where it is on the screen when the window holding it moves.
+                    self.place_ime_area();
                 } else {
                     debug!("Ignoring windowing orders outside RemoteApp mode");
                 }
@@ -1049,6 +1080,11 @@ impl RpcApp {
             }
             // Only produced when the MultiPoint persistence channels are configured, which the viewer does not do.
             RdpOutputEvent::MultipointSettingsChanged => debug!("MultiPoint session settings changed"),
+            RdpOutputEvent::TextInputArea(area) => {
+                trace!(?area, "Text input area changed");
+                self.text_input_area = area;
+                self.place_ime_area();
+            }
         }
     }
 }

@@ -9,12 +9,13 @@ use ironrdp_rdpetxt::pdu::{
     CandidateList, CharacterEventPdu, ClientOptions, ClientPdu, CompositionTerminatedPdu,
     ControlConversionModeUpdatedPdu, CoreInputProfile, CoreInputViewOcclusion, DoReconversionPdu, EditControlFocusPdu,
     EditControlInfo, EditControlRange, FocusDepartCompletedPdu, FocusNavigatingEventPdu, GeometryChangedPdu, Guid,
-    HostFocusPdu, HotKeyRegistrationData, HotKeyRegistrationPdu, InputProfileChangedPdu, KeyEventHostInfo,
-    KeyEventPayloadPdu, NavigateFocusCompleteInfo, NavigateFocusInfo, NotifyClientVersionPdu, NotifyServerVersionPdu,
-    OccludingViewsPdu, OcclusionList, PduLayout, ReconversionCandidatesPdu, RefreshClientPdu,
+    HostFocusPdu, HostForegroundPdu, HotKeyRegistrationData, HotKeyRegistrationPdu, InputProfileChangedPdu,
+    KeyEventHostInfo, KeyEventPayloadPdu, NavigateFocusCompleteInfo, NavigateFocusInfo, NotifyClientVersionPdu,
+    NotifyServerVersionPdu, OccludingViewsPdu, OcclusionList, PduLayout, ReconversionCandidatesPdu, RefreshClientPdu,
     RegisterRemoteEditControlPdu, RegisterRemoteKeyTargetPdu, ReportClientOptionsPdu, SelectionChangedPdu, ServerPdu,
     TextChangedPdu, TextFormat, TextInputHostSettings, TextInputRect, TextString, UndoPendingKeyEventsPdu,
-    UnregisterRemoteEditControlPdu, UpdateFormatPdu, UpdateInputProfilePdu, UpdateTextAndSelectionPdu, UpdateTextPdu,
+    UnregisterRemoteEditControlPdu, UnregisterRemoteKeyTargetPdu, UpdateFormatPdu, UpdateInputProfilePdu,
+    UpdateModePdu, UpdateTextAndSelectionPdu, UpdateTextPdu,
 };
 use ironrdp_rdpetxt::server::{self, TextInputServer, TextInputServerHandler};
 use ironrdp_rdpetxt::{MAX_PENDING_PDUS, QueueFull};
@@ -461,6 +462,7 @@ fn client_answers_the_server_version_once_its_channel_opens() {
         version_major: 7,
         version_minor: 0x10,
         options: ClientOptions::ENABLE_PREDICTED_KEY_REPORTING,
+        geometry_tracking: false,
     };
     let client = TextInputClient::new(config).into_shared();
     let mut server_to_client = client::ServerToClientChannel::new(Arc::clone(&client));
@@ -1186,4 +1188,420 @@ fn focus_gain_in_another_text_input_client_folds_no_loss() {
     receive(&mut server_to_client, &[focus_gain_after(8, 3, 2, 0)]);
 
     assert!(sent(&mut client_to_server).is_empty());
+}
+
+fn geometry_changed(
+    text_input_client_id: u32,
+    edit_control_id: u32,
+    control_bounds: TextInputRect,
+    range_bounds: TextInputRect,
+) -> ServerPdu {
+    ServerPdu::GeometryChanged(GeometryChangedPdu {
+        text_input_client_id,
+        edit_control_id,
+        control_bounds,
+        range: EditControlRange { begin: 3, end: 3 },
+        range_bounds,
+    })
+}
+
+fn rect(left: u32, top: u32, right: u32, bottom: u32) -> TextInputRect {
+    TextInputRect {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+fn focus_gain_with_bounds(text_input_client_id: u32, edit_control_id: u32, bounds: TextInputRect) -> ServerPdu {
+    let ServerPdu::EditControlFocus(mut gain) = edit_control_focus(text_input_client_id, edit_control_id, true) else {
+        unreachable!()
+    };
+    gain.control_bounds = bounds;
+    ServerPdu::EditControlFocus(gain)
+}
+
+// oracle: spec MS-RDPETXT §2.2.2.32, §2.2.2.39
+#[test]
+fn input_method_bounds_follow_the_selection_once_the_server_reports_them() {
+    let (mut server_to_client, _client_to_server) = client_channels(TextInputConfig::default());
+    receive(
+        &mut server_to_client,
+        &[focus_gain_with_bounds(7, 2, rect(100, 200, 400, 230))],
+    );
+    {
+        let client = server_to_client.client().lock().unwrap();
+        let focus = client.focused_edit_control().unwrap();
+        assert_eq!(focus.range_bounds, None);
+        assert_eq!(focus.text_input_bounds(), rect(100, 200, 400, 230));
+    }
+
+    receive(
+        &mut server_to_client,
+        &[geometry_changed(
+            7,
+            2,
+            rect(110, 200, 410, 230),
+            rect(150, 205, 151, 225),
+        )],
+    );
+
+    let client = server_to_client.client().lock().unwrap();
+    let focus = client.focused_edit_control().unwrap();
+    assert_eq!(focus.bounds, rect(110, 200, 410, 230));
+    assert_eq!(focus.range_bounds, Some(rect(150, 205, 151, 225)));
+    assert_eq!(focus.text_input_bounds(), rect(150, 205, 151, 225));
+}
+
+// oracle: mutant applying the geometry of a control that does not have focus
+#[test]
+fn geometry_of_another_control_leaves_the_focus_bounds() {
+    let (mut server_to_client, _client_to_server) = client_channels(TextInputConfig::default());
+    receive(
+        &mut server_to_client,
+        &[
+            focus_gain_with_bounds(7, 2, rect(100, 200, 400, 230)),
+            geometry_changed(7, 3, rect(0, 0, 10, 10), rect(1, 1, 2, 9)),
+            geometry_changed(8, 2, rect(0, 0, 10, 10), rect(1, 1, 2, 9)),
+        ],
+    );
+
+    let client = server_to_client.client().lock().unwrap();
+    let focus = client.focused_edit_control().unwrap();
+    assert_eq!(focus.bounds, rect(100, 200, 400, 230));
+    assert_eq!(focus.range_bounds, None);
+}
+
+// oracle: mutant keeping the selection bounds of the control that lost focus
+#[test]
+fn focus_gain_forgets_the_selection_bounds_of_the_previous_control() {
+    let (mut server_to_client, _client_to_server) = client_channels(TextInputConfig::default());
+    receive(
+        &mut server_to_client,
+        &[
+            focus_gain_with_bounds(7, 2, rect(100, 200, 400, 230)),
+            geometry_changed(7, 2, rect(100, 200, 400, 230), rect(150, 205, 151, 225)),
+            focus_gain_with_bounds(7, 4, rect(100, 300, 400, 330)),
+        ],
+    );
+
+    let client = server_to_client.client().lock().unwrap();
+    let focus = client.focused_edit_control().unwrap();
+    assert_eq!(focus.range_bounds, None);
+    assert_eq!(focus.text_input_bounds(), rect(100, 300, 400, 330));
+}
+
+/// Server PDUs of DRDYNVC data messages, which must be addressed to the server-to-client channel.
+fn server_pdus(messages: &[ironrdp_svc::SvcMessage]) -> Vec<ServerPdu> {
+    messages
+        .iter()
+        .map(|message| {
+            let encoded = message.encode_unframed_pdu().unwrap();
+            let ironrdp_dvc::pdu::DrdynvcServerPdu::Data(data) = decode(&encoded).unwrap() else {
+                panic!("expected DRDYNVC data");
+            };
+            // oracle: spec MS-RDPETXT §2.1
+            assert_eq!(data.channel_id(), SERVER_TO_CLIENT_ID);
+            let DrdynvcDataPdu::Data(data) = data else {
+                panic!("expected unsplit DRDYNVC data");
+            };
+            decode(data.data()).unwrap()
+        })
+        .collect()
+}
+
+fn acknowledging_server() -> TextInputServer {
+    TextInputServer::new(Box::new(AcknowledgingHandler {
+        received: Arc::new(Mutex::new(Vec::new())),
+    }))
+}
+
+// oracle: spec MS-RDPETXT §2.1
+#[test]
+fn server_state_sends_on_the_server_to_client_channel_while_it_is_open() {
+    let server = acknowledging_server().into_shared();
+    let mut server_to_client = server::ServerToClientChannel::new(Arc::clone(&server));
+    let geometry = geometry_changed(7, 2, rect(0, 0, 10, 10), rect(1, 1, 2, 9));
+
+    server.lock().unwrap().send(geometry.clone()).unwrap();
+    assert_eq!(server.lock().unwrap().channel_id(), None);
+    assert!(server.lock().unwrap().pending_messages().unwrap().is_empty());
+
+    server_to_client.start(SERVER_TO_CLIENT_ID).unwrap();
+    assert_eq!(server.lock().unwrap().channel_id(), Some(SERVER_TO_CLIENT_ID));
+    server.lock().unwrap().send(geometry.clone()).unwrap();
+    let messages = server.lock().unwrap().pending_messages().unwrap();
+    assert_eq!(server_pdus(&messages), [geometry]);
+
+    server_to_client.close(SERVER_TO_CLIENT_ID);
+    assert_eq!(server.lock().unwrap().channel_id(), None);
+}
+
+// oracle: spec MS-RDPETXT §1.7 (the server announces its version first)
+#[test]
+fn server_pdus_queued_before_the_channel_opens_follow_the_version() {
+    let server = acknowledging_server().into_shared();
+    let mut server_to_client = server::ServerToClientChannel::new(Arc::clone(&server));
+    let geometry = geometry_changed(7, 2, rect(0, 0, 10, 10), rect(1, 1, 2, 9));
+    server.lock().unwrap().send(geometry.clone()).unwrap();
+
+    let started: Vec<ServerPdu> = server_to_client
+        .start(SERVER_TO_CLIENT_ID)
+        .unwrap()
+        .iter()
+        .map(|message| decode(&encode_vec(message.as_ref()).unwrap()).unwrap())
+        .collect();
+
+    assert!(matches!(started.as_slice(), [ServerPdu::NotifyServerVersion(_), pdu] if *pdu == geometry));
+}
+
+// oracle: spec MS-RDPETXT §2.1
+#[tokio::test]
+async fn server_handle_writes_queued_pdus_on_the_open_channel() {
+    let handle = ironrdp_server::TextInputServerHandle::with_server(acknowledging_server());
+    let mut server_to_client = server::ServerToClientChannel::new(Arc::clone(handle.server()));
+    server_to_client.start(SERVER_TO_CLIENT_ID).unwrap();
+    assert!(handle.is_channel_open());
+    let geometry = geometry_changed(7, 2, rect(0, 0, 10, 10), rect(1, 1, 2, 9));
+    handle.send(geometry.clone()).unwrap();
+
+    let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let flush = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.flush(&events).await }
+    });
+    let Some(ironrdp_server::ServerEvent::DynamicChannelWithCompletion {
+        batch,
+        completion,
+        is_current,
+        ..
+    }) = received.recv().await
+    else {
+        panic!("expected a dynamic channel write");
+    };
+    assert_eq!(batch.channel_id(), SERVER_TO_CLIENT_ID);
+    assert_eq!(server_pdus(batch.messages()), [geometry]);
+    assert!(is_current());
+    completion.send(()).unwrap();
+    flush.await.unwrap().unwrap();
+
+    // A batch encoded for a channel that closed is no longer written.
+    server_to_client.close(SERVER_TO_CLIENT_ID);
+    assert!(!is_current());
+    assert!(!handle.is_channel_open());
+}
+
+// oracle: mutant dropping PDUs flushed while the channel is closed
+#[tokio::test]
+async fn server_handle_keeps_pdus_flushed_while_the_channel_is_closed() {
+    let handle = ironrdp_server::TextInputServerHandle::with_server(acknowledging_server());
+    let geometry = geometry_changed(7, 2, rect(0, 0, 10, 10), rect(1, 1, 2, 9));
+    handle.send(geometry).unwrap();
+    let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+
+    handle.flush(&events).await.unwrap();
+
+    assert!(received.try_recv().is_err());
+    let mut server_to_client = server::ServerToClientChannel::new(Arc::clone(handle.server()));
+    let started = server_to_client.start(SERVER_TO_CLIENT_ID).unwrap();
+    assert_eq!(started.len(), 2, "the version announcement, then the queued PDU");
+}
+
+fn update_modes(pdus: &[ClientPdu]) -> Vec<UpdateModePdu> {
+    pdus.iter()
+        .filter_map(|pdu| match pdu {
+            ClientPdu::UpdateMode(update) => Some(update.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn geometry_tracking_channels() -> (client::ServerToClientChannel, client::ClientToServerChannel) {
+    client_channels(TextInputConfig {
+        geometry_tracking: true,
+        ..TextInputConfig::default()
+    })
+}
+
+fn host_foreground(object_id: u32) -> ServerPdu {
+    ServerPdu::HostForeground(HostForegroundPdu {
+        object_id,
+        window_instance_id: 0,
+    })
+}
+
+// oracle: spec MS-RDPETXT §2.2.2.19 (LayoutChangeTracking, SelectionTracking cause geometry changes)
+#[test]
+fn geometry_tracking_client_asks_for_it_as_each_control_gains_focus() {
+    let (mut server_to_client, mut client_to_server) = geometry_tracking_channels();
+    receive(
+        &mut server_to_client,
+        &[
+            register_key_target(5, 7),
+            host_foreground(5),
+            focus_gain_with_bounds(7, 2, rect(100, 200, 400, 230)),
+        ],
+    );
+
+    let updates = update_modes(&sent(&mut client_to_server));
+
+    let [update] = updates.as_slice() else {
+        panic!("expected one mode update, got {updates:?}");
+    };
+    assert_eq!(
+        (
+            update.text_input_host_id,
+            update.text_input_client_id,
+            update.edit_control_id
+        ),
+        (5, 7, 2)
+    );
+    assert_eq!(update.features, 0x0000_000C);
+    assert!(update.enabled);
+    assert_ne!(update.operation_id, 0);
+}
+
+// oracle: spec MS-RDPETXT §2.2.2.19 (textInputHostId is the foreground TextInputHost), §2.2.2.34
+#[test]
+fn geometry_tracking_addresses_the_foreground_key_target() {
+    let (mut server_to_client, mut client_to_server) = geometry_tracking_channels();
+    receive(
+        &mut server_to_client,
+        &[
+            register_key_target(5, 7),
+            register_key_target(6, 7),
+            host_focus(5, 0, true),
+            host_foreground(6),
+            focus_gain_with_bounds(7, 2, rect(100, 200, 400, 230)),
+        ],
+    );
+
+    let hosts: Vec<u32> = update_modes(&sent(&mut client_to_server))
+        .iter()
+        .map(|update| update.text_input_host_id)
+        .collect();
+
+    assert_eq!(hosts, [6]);
+}
+
+// oracle: mutant keeping the foreground key target after the server unregisters it
+#[test]
+fn geometry_tracking_falls_back_to_the_focused_key_target() {
+    let (mut server_to_client, mut client_to_server) = geometry_tracking_channels();
+    receive(
+        &mut server_to_client,
+        &[
+            register_key_target(5, 7),
+            register_key_target(6, 7),
+            host_foreground(6),
+            ServerPdu::UnregisterRemoteKeyTarget(UnregisterRemoteKeyTargetPdu { object_id: 6 }),
+            host_focus(5, 0, true),
+            focus_gain_with_bounds(7, 2, rect(100, 200, 400, 230)),
+        ],
+    );
+
+    let hosts: Vec<u32> = update_modes(&sent(&mut client_to_server))
+        .iter()
+        .map(|update| update.text_input_host_id)
+        .collect();
+
+    assert_eq!(hosts, [5]);
+}
+
+// oracle: mutant asking for geometry tracking without the configuration
+#[test]
+fn default_client_asks_for_no_geometry_tracking() {
+    let (mut server_to_client, mut client_to_server) = client_channels(TextInputConfig::default());
+    receive(
+        &mut server_to_client,
+        &[focus_gain_with_bounds(7, 2, rect(100, 200, 400, 230))],
+    );
+
+    assert!(update_modes(&sent(&mut client_to_server)).is_empty());
+}
+
+// oracle: mutant clearing the open channel when the processor of a previous connection closes
+#[test]
+fn close_of_a_previous_connection_keeps_the_open_channel_and_its_queue() {
+    let server = acknowledging_server().into_shared();
+    let (mut first, _) = server::channels(&server);
+    first.start(SERVER_TO_CLIENT_ID).unwrap();
+    let (mut second, _) = server::channels(&server);
+    second.start(SERVER_TO_CLIENT_ID).unwrap();
+    let geometry = geometry_changed(7, 2, rect(0, 0, 10, 10), rect(1, 1, 2, 9));
+    server.lock().unwrap().send(geometry.clone()).unwrap();
+
+    first.close(SERVER_TO_CLIENT_ID);
+
+    assert!(first.pending_messages().unwrap().is_empty());
+    let messages = second.pending_messages().unwrap();
+    assert_eq!(server_pdus(&messages), [geometry]);
+    assert!(server.lock().unwrap().open_channel().is_some());
+}
+
+// oracle: mutant sending the next client PDUs queued for the previous one
+#[test]
+fn new_connection_drops_the_pdus_queued_for_the_previous_one() {
+    let server = acknowledging_server().into_shared();
+    let _first = server::channels(&server);
+    server
+        .lock()
+        .unwrap()
+        .send(geometry_changed(7, 2, rect(0, 0, 10, 10), rect(1, 1, 2, 9)))
+        .unwrap();
+    let (mut second, _) = server::channels(&server);
+
+    let started = second.start(SERVER_TO_CLIENT_ID).unwrap();
+
+    assert_eq!(started.len(), 1, "only the version announcement");
+}
+
+// oracle: spec MS-RDPETXT §1.7 (each channel opening negotiates the version again)
+#[test]
+fn client_pdus_of_a_previous_connection_leave_the_shared_state() {
+    let server = acknowledging_server().into_shared();
+    let (_, mut first) = server::channels(&server);
+    let (_, mut second) = server::channels(&server);
+    let version = encode_vec(&ClientPdu::NotifyClientVersion(NotifyClientVersionPdu {
+        version_major: 1,
+        version_minor: 2,
+    }))
+    .unwrap();
+
+    first.process(CLIENT_TO_SERVER_ID, &version).unwrap();
+    assert_eq!(server.lock().unwrap().client_version(), None);
+
+    second.process(CLIENT_TO_SERVER_ID, &version).unwrap();
+    assert_eq!(server.lock().unwrap().client_version(), Some((1, 2)));
+}
+
+// oracle: reference ironrdp-server README, Dynamic-channel writes (channel IDs are reused across connections)
+#[tokio::test]
+async fn server_handle_batch_is_stale_once_the_next_connection_reuses_its_channel_id() {
+    let handle = ironrdp_server::TextInputServerHandle::with_server(acknowledging_server());
+    let (mut first, _) = server::channels(handle.server());
+    first.start(SERVER_TO_CLIENT_ID).unwrap();
+    handle
+        .send(geometry_changed(7, 2, rect(0, 0, 10, 10), rect(1, 1, 2, 9)))
+        .unwrap();
+    let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let flush = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.flush(&events).await }
+    });
+    let Some(ironrdp_server::ServerEvent::DynamicChannelWithCompletion {
+        completion, is_current, ..
+    }) = received.recv().await
+    else {
+        panic!("expected a dynamic channel write");
+    };
+    assert!(is_current());
+
+    let (mut second, _) = server::channels(handle.server());
+    second.start(SERVER_TO_CLIENT_ID).unwrap();
+
+    assert!(!is_current());
+    drop(completion);
+    flush.await.unwrap().unwrap();
 }

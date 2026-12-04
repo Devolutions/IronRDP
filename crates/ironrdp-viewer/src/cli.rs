@@ -833,6 +833,12 @@ impl ViewerConfig {
             builder = builder
                 .with_rail_support_level(RailSupportLevel::SUPPORTED | RailSupportLevel::LANGUAGE_IME_SYNC_SUPPORTED);
         }
+        // A RemoteApp session typing through the local input method learns where the server's
+        // focused edit control takes text over the MS-RDPETXT channels, so that the composition
+        // and candidate windows open at its caret.
+        if properties.remote_application_mode() == Some(true) && properties.local_ime() == Some(true) {
+            builder = builder.with_text_input(true);
+        }
         #[cfg(windows)]
         if mirror_local_desktop {
             match crate::desktop::LocalDesktop::query() {

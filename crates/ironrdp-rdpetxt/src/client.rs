@@ -28,8 +28,8 @@ use crate::channel::{lock, process_frames, versioned_messages};
 use crate::pdu::{
     AcknowledgeHostOperationPdu, AcknowledgeOperationPdu, AcknowledgeUndoPendingKeyEventsPdu, AcknowledgementType,
     CandidateList, ClientOptions, ClientPdu, EditControlFocusPdu, EditControlInfo, EditControlRange,
-    NotifyClientVersionPdu, PduLayout, ReconversionCandidatesPdu, ReportClientOptionsPdu, ServerPdu, TextInputRect,
-    TextString, UpdateTextAndSelectionPdu,
+    NotifyClientVersionPdu, PduLayout, ReconversionCandidatesPdu, ReportClientOptionsPdu, ServerPdu, TextInputFeature,
+    TextInputRect, TextString, UpdateModePdu, UpdateTextAndSelectionPdu,
 };
 use crate::{
     CLIENT_TO_SERVER_CHANNEL_NAME, MAX_MESSAGE_SIZE, MAX_PENDING_PDUS, QueueFull, SERVER_TO_CLIENT_CHANNEL_NAME,
@@ -74,6 +74,15 @@ pub struct TextInputConfig {
     pub version_minor: u32,
     /// Options reported after the version; none are reported when empty.
     pub options: ClientOptions,
+    /// Asks the server, as each edit control gains focus, to report where the control and its
+    /// selection move, which an input method needs to place its candidate window
+    /// ([`FocusedEditControl::range_bounds`]).
+    ///
+    /// The server sends `RDPTXT_GEOMETRY_CHANGED_PDU` only for the features turned on with
+    /// `RDPTXT_UPDATE_MODE_PDU` ([2.2.2.19]).
+    ///
+    /// [2.2.2.19]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpetxt/
+    pub geometry_tracking: bool,
 }
 
 impl Default for TextInputConfig {
@@ -81,7 +90,7 @@ impl Default for TextInputConfig {
     /// (minor bit 0x00000002), and predicted key reporting.
     ///
     /// The client hosts no input method, so it has no local text input system to wait for the keys
-    /// it sends.
+    /// it sends, nor a candidate window to place: geometry tracking is off.
     /// Without the option, the server routes keys back for the client input method with
     /// `RDPTXT_SEND_KEY_TO_HOST_PDU`, which this client cannot process ([2.2.2.54]).
     ///
@@ -91,6 +100,7 @@ impl Default for TextInputConfig {
             version_major: 1,
             version_minor: 0x0000_0002,
             options: ClientOptions::ENABLE_PREDICTED_KEY_REPORTING,
+            geometry_tracking: false,
         }
     }
 }
@@ -104,9 +114,20 @@ pub struct FocusedEditControl {
     /// Selection, or caret when empty, as last reported by the server or set by
     /// [`TextInputClient::commit_text`].
     pub selection: EditControlRange,
+    /// Bounding box of the selection, or of the caret when the selection is empty, from the last
+    /// `RDPTXT_GEOMETRY_CHANGED_PDU` for this control ([2.2.2.39]); `None` until one arrives.
+    ///
+    /// [2.2.2.39]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpetxt/
+    pub range_bounds: Option<TextInputRect>,
 }
 
 impl FocusedEditControl {
+    /// Where an input method places its composition and candidate windows: the selection or caret
+    /// bounds once the server reported them, else the bounds of the control.
+    pub fn text_input_bounds(&self) -> TextInputRect {
+        self.range_bounds.unwrap_or(self.bounds)
+    }
+
     fn is(&self, text_input_client_id: u32, edit_control_id: u32) -> bool {
         self.text_input_client_id == text_input_client_id && self.info.id == edit_control_id
     }
@@ -139,6 +160,10 @@ pub struct TextInputClient {
     /// gained focus, before the server reported the loss itself.
     folded_host_losses: BTreeSet<u32>,
     focused_host: Option<u32>,
+    /// The key target last reported in the foreground (`RDPTXT_HOST_FOREGROUND_PDU`, [2.2.2.34]).
+    ///
+    /// [2.2.2.34]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpetxt/
+    foreground_host: Option<u32>,
     focus: Option<FocusedEditControl>,
     /// INVARIANT: never zero, which the PDUs without an operation identifier carry.
     next_operation_id: u32,
@@ -158,6 +183,7 @@ impl TextInputClient {
             folded_control_losses: BTreeSet::new(),
             folded_host_losses: BTreeSet::new(),
             focused_host: None,
+            foreground_host: None,
             focus: None,
             next_operation_id: 1,
             pending: Vec::new(),
@@ -299,7 +325,11 @@ impl TextInputClient {
                 if self.focused_host == Some(target.object_id) {
                     self.focused_host = None;
                 }
+                if self.foreground_host == Some(target.object_id) {
+                    self.foreground_host = None;
+                }
             }
+            ServerPdu::HostForeground(host) => self.foreground_host = Some(host.object_id),
             ServerPdu::RegisterRemoteEditControl(control) => {
                 let key = (control.text_input_client_id, control.edit_control_id);
                 if !self.edit_controls.contains_key(&key) && self.edit_controls.len() == MAX_EDIT_CONTROLS {
@@ -340,7 +370,11 @@ impl TextInputClient {
                         info: focus.edit_info,
                         bounds: focus.control_bounds,
                         selection: EditControlRange::default(),
+                        range_bounds: None,
                     });
+                    if self.config.geometry_tracking {
+                        self.track_geometry(focus.text_input_client_id, focus.edit_info.id)?;
+                    }
                 } else {
                     if self
                         .focus
@@ -429,6 +463,7 @@ impl TextInputClient {
             ServerPdu::GeometryChanged(geometry) => {
                 if let Some(focus) = self.focused_control(geometry.text_input_client_id, geometry.edit_control_id) {
                     focus.bounds = geometry.control_bounds;
+                    focus.range_bounds = Some(geometry.range_bounds);
                 }
             }
             ServerPdu::CompositionTerminated(termination) => self.acknowledge_control(
@@ -498,6 +533,7 @@ impl TextInputClient {
         self.folded_control_losses.clear();
         self.folded_host_losses.clear();
         self.focused_host = None;
+        self.foreground_host = None;
         self.focus = None;
     }
 
@@ -577,6 +613,27 @@ impl TextInputClient {
         })
     }
 
+    /// Asks the server to report where the edit control and its selection move.
+    ///
+    /// [2.2.2.19]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpetxt/
+    fn track_geometry(&mut self, text_input_client_id: u32, edit_control_id: u32) -> Result<(), QueueFull> {
+        // The update addresses the foreground key target ([2.2.2.19]); before the server reports
+        // one, the focused key target is the best guess.
+        // UNTESTED: no live server confirms that it accepts the focused key target in its place.
+        let text_input_host_id = self.foreground_host.or(self.focused_host).unwrap_or(0);
+        let operation_id = self.next_operation_id();
+        self.send(UpdateModePdu {
+            text_input_host_id,
+            text_input_client_id,
+            edit_control_id,
+            features: (TextInputFeature::LAYOUT_CHANGE_TRACKING | TextInputFeature::SELECTION_TRACKING).0,
+            enabled: true,
+            custom_range: EditControlRange::default(),
+            prediction_mode_triggers: TextString::new(""),
+            operation_id,
+        })
+    }
+
     /// The focused edit control, when it is `edit_control_id` of `text_input_client_id`.
     fn focused_control(&mut self, text_input_client_id: u32, edit_control_id: u32) -> Option<&mut FocusedEditControl> {
         self.focus
@@ -604,6 +661,7 @@ impl core::fmt::Debug for TextInputClient {
             .field("config", &self.config)
             .field("server_version", &self.server_version)
             .field("focused_host", &self.focused_host)
+            .field("foreground_host", &self.foreground_host)
             .field("focus", &self.focus)
             .field("pending", &self.pending.len())
             .finish_non_exhaustive()
