@@ -132,6 +132,8 @@ pub(super) struct ExtendedSettings {
     pub(super) rdg_is_kdc_proxy: bool,
     pub(super) kdc_proxy_name: String,
     pub(super) kdc_proxy_url: String,
+    /// `EnableHardwareMode`, stored for the host; IronRDP always presents and decodes graphics in software.
+    pub(super) enable_hardware_mode: bool,
 }
 
 impl Default for ExtendedSettings {
@@ -154,6 +156,7 @@ impl Default for ExtendedSettings {
             rdg_is_kdc_proxy: false,
             kdc_proxy_name: String::new(),
             kdc_proxy_url: String::new(),
+            enable_hardware_mode: false,
         }
     }
 }
@@ -404,6 +407,11 @@ fn supported_property_put(name: &str) -> Option<PropertyPut> {
             control.compatibility.borrow_mut().extended.disable_auto_reconnect = variant_bool(value, ptr::null_mut())?;
             Ok(())
         },
+        // Stored for the host only: IronRDP always presents and decodes graphics in software.
+        "EnableHardwareMode" => |control, value| {
+            control.compatibility.borrow_mut().extended.enable_hardware_mode = variant_bool(value, ptr::null_mut())?;
+            Ok(())
+        },
         // IronRDP always sets INFO_LOGONNOTIFY, so the server always reports the session ID.
         "RequestSessionId" => |_, value| {
             if variant_bool(value, ptr::null_mut())? {
@@ -412,9 +420,8 @@ fn supported_property_put(name: &str) -> Option<PropertyPut> {
                 Err(Error::from_hresult(E_NOTIMPL))
             }
         },
-        // IronRDP synchronizes the clipboard automatically, has no connection information panel, and presents and
-        // decodes graphics in software.
-        "ManualClipboardSyncEnabled" | "ShowConnectionInformation" | "EnableHardwareMode" => |_, value| {
+        // IronRDP synchronizes the clipboard automatically and has no connection information panel.
+        "ManualClipboardSyncEnabled" | "ShowConnectionInformation" => |_, value| {
             if variant_bool(value, ptr::null_mut())? {
                 Err(Error::from_hresult(E_NOTIMPL))
             } else {
@@ -605,7 +612,8 @@ pub(super) fn get_property(control: &Control, name: &str, value: *mut VARIANT) -
         ),
         "DisableTouchRemoting" => variant_bool_value(extended.disable_touch_remoting),
         "MaximumTouchContacts" => variant_u32_out(u32::from(extended.max_touch_contacts)),
-        "ShowConnectionInformation" | "ManualClipboardSyncEnabled" | "EnableHardwareMode" => variant_bool_value(false),
+        "ShowConnectionInformation" | "ManualClipboardSyncEnabled" => variant_bool_value(false),
+        "EnableHardwareMode" => variant_bool_value(extended.enable_hardware_mode),
         "DisableAutoReconnectComponent" => variant_bool_value(extended.disable_auto_reconnect),
         "EnableLocationRedirection" => variant_bool_value(extended.enable_location_redirection),
         "SelectedMonitors" => variant_bstr(format_selected_monitors(&extended.selected_monitors)),
@@ -1124,11 +1132,7 @@ mod tests {
         put(&control, "RequestSessionId", variant_bool_value(true)).expect("the session ID is always requested");
         let error = put(&control, "RequestSessionId", variant_bool_value(false)).expect_err("cannot opt out");
         assert_eq!(error.code(), E_NOTIMPL);
-        for name in [
-            "ManualClipboardSyncEnabled",
-            "ShowConnectionInformation",
-            "EnableHardwareMode",
-        ] {
+        for name in ["ManualClipboardSyncEnabled", "ShowConnectionInformation"] {
             put(&control, name, variant_bool_value(false)).expect("the default behavior");
             let error = put(&control, name, variant_bool_value(true)).expect_err("not implemented");
             assert_eq!(error.code(), E_NOTIMPL, "{name}");
@@ -1145,6 +1149,18 @@ mod tests {
         put(&control, "EnableFrameBufferRedirection", variant_bool_value(true)).unwrap();
         assert!(get_bool(&control, "EnableFrameBufferRedirection"));
         assert!(get_property(&control, "ServerSupportsEdgeActions", &mut value).is_none());
+    }
+
+    /// Oracle: hosts such as Remote Desktop Manager set `EnableHardwareMode` unconditionally, so the control
+    /// accepts either value and reports it back even though IronRDP always renders in software.
+    #[test]
+    fn hardware_mode_is_stored_for_the_host() {
+        let control = Control::new();
+        assert!(!get_bool(&control, "EnableHardwareMode"));
+        put(&control, "EnableHardwareMode", variant_bool_value(true)).expect("accepted");
+        assert!(get_bool(&control, "EnableHardwareMode"));
+        put(&control, "EnableHardwareMode", variant_bool_value(false)).expect("accepted");
+        assert!(!get_bool(&control, "EnableHardwareMode"));
     }
 
     #[test]

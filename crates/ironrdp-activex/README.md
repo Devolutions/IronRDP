@@ -744,12 +744,11 @@ default CredSSP-enabled security negotiation. Smart sizing fits the remote frame
 ActiveX bounds while preserving its aspect ratio; when disabled, the renderer retains the
 framebuffer's native size. Both modes apply the extended `ZoomLevel` factor and repaint immediately
 after either setting changes. `RedirectDirectX` reports disabled; its setter is a deprecated no-op (see
-[AdvancedSettings compatibility slots](#advancedsettings-compatibility-slots)). `BandwidthDetection` reports
-enabled because IronRDP always advertises network characteristics detection; setting it to `false` returns
-`E_NOTIMPL`. `ClientProtocolSpec` supports only `FullMode` (`0`); `ThinClientMode` and `SmallCacheMode`
-return `E_NOTIMPL`, and other values return `E_INVALIDARG`. `VideoPlaybackMode` supports only server-side
-rendering (`0`); client-side decoding (`1`) returns `E_NOTIMPL` because the control has no video
-redirection channel, and other values return `E_INVALIDARG`. Gateway settings are wired
+[AdvancedSettings compatibility slots](#advancedsettings-compatibility-slots)). `BandwidthDetection`,
+`ClientProtocolSpec`, and `VideoPlaybackMode` accept any value, as mstscax does, and report it back, but do
+not change the connection: IronRDP always advertises network characteristics detection, always runs the full
+protocol, and always leaves video decoding and rendering to the server because the control has no video
+redirection channel. They default to `TRUE`, `0`, and `1`. Gateway settings are wired
 to IronRDP's MS-TSGU gateway transport. `GatewayUsageMethod` accepts direct,
 explicit-gateway, and detect modes; detect selects an explicitly configured gateway eagerly because
 IronRDP cannot yet retry through a gateway after a direct connection fails.
@@ -1058,7 +1057,7 @@ A name IronRDP does not support returns `E_NOTIMPL`, and its getter clears the o
 | `DisableAutoReconnectComponent` | Supported at any time: `true` turns automatic reconnection off, whatever `EnableAutoReconnect` says. |
 | `IsCollabScenario` | Not supported. |
 | `EnableZoom` | Not supported. |
-| `EnableHardwareMode` | `false` only: IronRDP presents and decodes graphics in software. `true` returns `E_NOTIMPL`. |
+| `EnableHardwareMode` | Accepted and reported back, but IronRDP always presents and decodes graphics in software. |
 | `RequestUseNewOutputPresenter` | Not supported. |
 | `DisableH264HardwareDecode` | Not supported. |
 | `CorrelationId` | Not supported. |
