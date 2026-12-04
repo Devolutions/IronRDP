@@ -1801,15 +1801,15 @@ mod tests {
     }
 
     #[test]
-    fn super_pan_restores_host_raw_registration_without_overwriting_a_new_owner() {
-        // oracle: spec Microsoft RegisterRawInputDevices, Remarks: one target per device class in a process.
+    fn super_pan_registration_survives_input_cancel_and_resumes_after_reenable() {
+        // oracle: Microsoft EnableSuperPan documents edge panning; RegisterRawInputDevices documents process-wide registration ownership.
         use windows::Win32::UI::Input::{GetRegisteredRawInputDevices, RIDEV_INPUTSINK};
 
         if std::env::var_os("IRONRDP_TEST_SUPER_PAN_REGISTRATION").is_none() {
             let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
                 .args([
                     "--exact",
-                    "control::input_policy::tests::super_pan_restores_host_raw_registration_without_overwriting_a_new_owner",
+                    "control::input_policy::tests::super_pan_registration_survives_input_cancel_and_resumes_after_reenable",
                 ])
                 .env("IRONRDP_TEST_SUPER_PAN_REGISTRATION", "1")
                 .status()
@@ -1860,6 +1860,12 @@ mod tests {
         control.state.set(ConnectionState::Connected);
 
         update_super_pan(&control, renderer);
+        assert_registration(renderer, windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS(0));
+        control.handle_activex_window_message(renderer, WM_CANCELMODE, WPARAM(0), LPARAM(0));
+        assert_registration(renderer, windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS(0));
+        control.handle_activex_window_message(renderer, WM_ENABLE, WPARAM(0), LPARAM(0));
+        assert_registration(host, RIDEV_INPUTSINK);
+        control.handle_activex_window_message(renderer, WM_ENABLE, WPARAM(1), LPARAM(0));
         assert_registration(renderer, windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS(0));
         release_super_pan(&control);
         assert_registration(host, RIDEV_INPUTSINK);

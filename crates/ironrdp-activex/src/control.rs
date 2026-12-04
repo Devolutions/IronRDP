@@ -15553,8 +15553,17 @@ impl Control {
                 // DefWindowProc releases the raw input buffer.
                 false
             }
-            WM_CANCELMODE | WM_ENABLE if wparam.0 == 0 => {
+            WM_CANCELMODE if wparam.0 == 0 => {
                 self.release_input();
+                input_policy::update_super_pan(self, window);
+                false
+            }
+            WM_ENABLE if wparam.0 == 0 => {
+                self.release_input();
+                false
+            }
+            WM_ENABLE => {
+                input_policy::update_super_pan(self, window);
                 false
             }
             WM_KILLFOCUS | WM_CAPTURECHANGED => {
