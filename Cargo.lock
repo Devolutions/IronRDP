@@ -1770,6 +1770,7 @@ dependencies = [
  "ironrdp-rdpeai",
  "ironrdp-rdpsnd-native",
  "ironrdp-vmconnect",
+ "objc2-foundation 0.2.2",
  "sspi",
  "thiserror 2.0.21",
  "tracing",

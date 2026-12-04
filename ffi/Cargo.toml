@@ -33,6 +33,9 @@ ironrdp-rdpsnd-native = { path = "../crates/ironrdp-rdpsnd-native", features = [
 [target.'cfg(windows)'.dependencies]
 ironrdp-rdpdr-native.path = "../crates/ironrdp-rdpdr-native"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { version = "0.2", features = ["NSThread"] }
+
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0"
 
