@@ -2710,6 +2710,7 @@ dependencies = [
  "ironrdp-rail",
  "ironrdp-rdpdr-native",
  "ironrdp-rdpei",
+ "ironrdp-rdpeusb-native",
  "ironrdp-rdpfile",
  "ironrdp-rpc",
  "ironrdp-session",

@@ -247,6 +247,43 @@ fn vmconnect_current_user_needs_no_password_and_preserves_explicit_product_id() 
 
 #[cfg(windows)]
 #[test]
+fn vmconnect_framebuffer_redirection_can_be_disabled() {
+    // oracle: reference mstscax EnableFrameBufferRedirection=false disables the shared-framebuffer channel.
+    let config = ConfigBuilder::new()
+        .with_destination(Destination::new("localhost").unwrap())
+        .with_client_build(1)
+        .with_client_dir("C:\\")
+        .with_platform(MajorPlatformType::WINDOWS)
+        .with_client_name("client")
+        .with_vmconnect("efd1efab-c750-4262-b1bb-af0f7733bdd6")
+        .with_vmconnect_current_user(true)
+        .with_vmconnect_framebuffer_redirection(false)
+        .build()
+        .unwrap();
+    assert!(!config.vmconnect_framebuffer_redirection());
+    assert!(config.connector().dig_product_id.is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn vmconnect_framebuffer_redirection_rejects_remote_hosts() {
+    // oracle: reference Hyper-V shared framebuffers require a same-machine connection.
+    let error = ConfigBuilder::new()
+        .with_destination(Destination::new("hyperv.example.com").unwrap())
+        .with_client_build(1)
+        .with_client_dir("C:\\")
+        .with_platform(MajorPlatformType::WINDOWS)
+        .with_client_name("client")
+        .with_vmconnect("efd1efab-c750-4262-b1bb-af0f7733bdd6")
+        .with_vmconnect_current_user(true)
+        .with_vmconnect_framebuffer_redirection(true)
+        .build()
+        .unwrap_err();
+    assert!(error.to_string().contains("requires a direct loopback connection"));
+}
+
+#[cfg(windows)]
+#[test]
 fn vmconnect_current_user_rejects_rdcleanpath() {
     const VM_ID: &str = "efd1efab-c750-4262-b1bb-af0f7733bdd6";
     let error = parse_config_from_rdp_result(

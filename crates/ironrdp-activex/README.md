@@ -776,11 +776,15 @@ The worker receives the selected drive IDs plus a bounded A-through-Z logical-vo
 Connected `IMsRdpDrive::RedirectionState` changes use the same RDPDR announce/remove path, while connecting and stopping states reject mutation.
 These updates follow [MS-RDPEFS sections 3.2.5.1.9 and 3.2.5.2.2], including the requirement to announce only new devices and remove disconnected devices before reusing their IDs.
 `RedirectDynamicDevices` reports disabled and rejects enablement because generic Plug and Play devices have no IronRDP backend.
-`IMsRdpDeviceCollection` is therefore retained as an empty collection whose rescan operation returns `E_NOTIMPL`.
-Printer, serial, and parallel-port redirection remain unsupported; smartcard redirection remains independent of drive selection.
-`IMsRdpPreferredRedirectionInfo::UseRedirectionServerName` likewise reports disabled and rejects
-enabling it because IronRDP does not currently consume load-balancing redirection names. Remote
-actions also return `E_NOTIMPL` until an IronRDP session-operation mapping exists.
+`IMsRdpDeviceCollection` enumerates local USB devices and exposes their instance IDs, available product names, and redirection selections.
+`RescanDevices` preserves known selections and applies its Boolean argument to newly discovered devices.
+AdvancedSettings `RedirectDevices` selects or clears the current USB catalog.
+Selections configure the next URBDRC connection; live changes and rescans return `E_NOTIMPL`.
+Native USB safety exclusions still apply, and redirection requires a compatible WinUSB or TSUSB driver.
+Missing product names return `E_NOTIMPL` rather than invented device descriptions.
+Driver claims and remote USB access require hardware validation.
+`RedirectPorts` enables serial and parallel-port redirection; smartcard redirection remains independent of drive selection.
+`IMsRdpPreferredRedirectionInfo::UseRedirectionServerName` selects the server-provided name rather than its IP address when following load-balancing redirection.
 `EnableWindowsKey` likewise controls left/right Windows-key fast-path forwarding. A key-up that
 matches a key forwarded before the setting changed is preserved so the remote modifier state cannot
 become stuck.
@@ -877,12 +881,30 @@ Cancelling keeps the control idle; accepted credentials remain only in the in-me
 configuration. `IMsRdpExtendedSettings`
 retains `ZoomLevel` values from 10 through 500, accepting the host's `VT_I4` or `VT_UI4` input and
 returning `VT_I4`. `ClientDeviceName` accepts up to 15 UTF-16 code units and configures the next
-IronRDP connection’s client name. `DisableUdpTransport=true` is accepted because the ActiveX host
-does not expose a UDP transport; attempting to enable UDP returns `E_NOTIMPL`. Other extended
-properties clear getter outputs before returning `E_NOTIMPL` rather than reporting ineffective
-success. The ActiveX renderer centers and scales the framebuffer by the retained zoom level,
+IronRDP connection’s client name.
+`DisableUdpTransport` defaults to true; set it to false before connecting to enable reliable UDP negotiation for direct, non-VMConnect sessions using enhanced RDP security.
+`UDPTransportConnected` reports false while disconnected or UDP is disabled, and returns `E_NOTIMPL` while connected with UDP enabled because the client does not publish live transport state.
+Other extended properties clear getter outputs before returning `E_NOTIMPL` rather than reporting ineffective success.
+The ActiveX renderer centers and scales the framebuffer by the retained zoom level,
 preserves aspect ratio during smart sizing, and translates pointer coordinates through the same
 viewport.
+
+For Hyper-V consoles, set AdvancedSettings `PCB` to the VM GUID for basic mode or append `;EnhancedMode=1` for enhanced mode, set `NegotiateSecurityLayer=false`, and leave CredSSP and TLS enabled.
+Both AdvancedSettings and NonScriptable3 share the security-layer setting.
+VMConnect defaults to port 2179 unless `RDPPort` overrides it and uses the current Windows identity when no password is supplied.
+`EnableFrameBufferRedirection=true` enables shared framebuffers only for direct loopback VMConnect connections; other targets fail at connection setup.
+It defaults to false.
+An empty PCB clears VMConnect; non-VM GUID routing blobs and unknown suffixes return `E_INVALIDARG`.
+Disabling security-layer negotiation without a VMConnect PCB fails at connection setup rather than downgrading an ordinary RDP connection.
+
+`RestrictedLogon` enables Restricted Admin and `RedirectedAuthentication` enables Remote Credential Guard.
+They are mutually exclusive and require the client's existing strict TLS and CredSSP policies; initial authentication still requires explicit credentials.
+`DisableCredentialsDelegation=true` requires one of these modes rather than silently delegating credentials.
+`KDCProxyName` selects `https://<host[:port]>/KdcProxy`; the MsRdpEx-compatible `KDCProxyURL` extension selects an explicit HTTPS URL.
+URLs cannot contain credentials, query strings, or fragments.
+IronRDP uses `KDCProxyURL` first, then `KDCProxyName`; `RDGIsKDCProxy=true` supplies the active RD Gateway's `/KdcProxy` endpoint only when neither explicit setting is present.
+This precedence is IronRDP's rule, not a claim of mstscax parity.
+COM proxy settings override the RPC Kerberos KDC endpoint without discarding its hostname.
 
 ### AdvancedSettings compatibility slots
 
@@ -906,7 +928,7 @@ markers.
 | 38/39 | `MaximizeShell` | IronRDP always sets `INFO_MAXIMIZESHELL` in the Client Info PDU, mstscax's default. Nonzero values succeed; `0` returns `E_NOTIMPL`. The getter returns `1`. |
 | 158/159 | `AuthenticationServiceClass` | IronRDP always uses the `TERMSRV` Kerberos service class, mstscax's default. Setting `TERMSRV` (any case) succeeds and other values return `E_NOTIMPL`. The getter returns `TERMSRV`. |
 | 8, 9 | `IconFile`, `IconIndex` | `E_NOTIMPL`. mstscax applies them to its own full-screen container window, which IronRDP does not create. |
-| 7 | `PluginDlls` | `E_NOTIMPL`. mstscax loads the named DLLs as static virtual channel add-ins (`VirtualChannelEntry`). IronRDP has no static add-in host; its DVC plugins are configured through `IronRdpDvcPluginPaths` (see [DVC COM plugins](#dvc-com-plugins)). |
+| 7 | `PluginDlls` | Comma-separated DVC DLL paths, optionally suffixed with `:{CLSID}`; requires the same opt-in and local-path policy as [DVC COM plugins](#dvc-com-plugins). Static `VirtualChannelEntry` add-ins remain unsupported. |
 | 93/94 | `BitmapPersistence` | Enables the persistent graphics-pipeline bitmap cache for the next connection, the same setting as the `.rdp` key `bitmapcachepersistenable`. Any nonzero value turns it on and reads back as 1. Unlike mstscax, it defaults to 0, so no desktop pixels are written to disk unless the host asks. |
 | 2/3, 64/65 | `BitmapPeristence`, `CachePersistenceActive` | `E_NOTIMPL`. mstscax routes both, and slots 93/94, to one persistence flag. |
 | 56/57, 58/59, 122–125, 154/155 | `BitmapCacheSize`, `BitmapVirtualCacheSize`, `BitmapVirtualCache16BppSize`, `BitmapVirtualCache24BppSize`, `BitmapVirtualCache32BppSize` | `E_NOTIMPL`. |
@@ -938,6 +960,13 @@ without that explicit opt-in, the property returns `E_NOTIMPL`. The BSTR value i
 list of at most 16 local absolute paths. Each path is canonicalized, must name a distinct existing
 `.dll`, rejects UNC paths, and can only be changed while disconnected. An empty value clears the
 configured list.
+
+AdvancedSettings `PluginDlls` accepts the same local absolute paths, separated by commas.
+A bare DLL must export `VirtualChannelGetInstance`; `dll:{CLSID}` calls that DLL's `DllGetClassObject` and class factory, never registry-based COM activation.
+Relative DLL names, UNC paths, malformed class IDs, and duplicate registrations are rejected.
+The loader supports up to 16 registrations and waits for plugin termination before reconnecting.
+MsRdpEx's separate `SetWTSPluginObject` handoff remains the embedding host's responsibility; its session GUID must already identify a plugin object in that DLL.
+Registry add-in discovery and static `VirtualChannelEntry` hosting are not implemented.
 
 The DVC loader owns each plugin's COM objects on dedicated worker threads and bridges channel data
 through IronRDP's `drdynvc` implementation. It does not grant remote code execution: the embedding
@@ -983,8 +1012,8 @@ A name IronRDP does not support returns `E_NOTIMPL`, and its getter clears the o
 | `IgnoreServerGeneratedMouseMoves` | Supported; see [Keyboard hotkeys and input policy](#keyboard-hotkeys-and-input-policy). |
 | `IgnoreClientSideMouseInput` | Supported; see [Keyboard hotkeys and input policy](#keyboard-hotkeys-and-input-policy). |
 | `ConnectionBarShowQualityButton` | Not supported. |
-| `RDGIsKDCProxy` | Not supported. |
-| `KDCProxyName` | Not supported. |
+| `RDGIsKDCProxy` | `VT_BOOL`: use the active RD Gateway's HTTPS `/KdcProxy` endpoint when no explicit proxy is configured. |
+| `KDCProxyName` | `VT_BSTR`: KDC proxy hostname with optional port; empty clears it. |
 | `ShowSessionDiagnostics` | Not supported. |
 | `ConnectToChildSession` | Not supported. |
 | `ConnectToAgentSession` | Not supported. |
@@ -993,8 +1022,8 @@ A name IronRDP does not support returns `E_NOTIMPL`, and its getter clears the o
 | `DesktopOrientation` | Supported before connecting: 0, 90, 180 or 270 degrees, sent in Client Core Data. Otherwise the orientation follows the desktop size. |
 | `DesktopScaleFactor` | Supported before connecting: 100 through 500, sent in Client Core Data and, with `UseMultimon`, for every monitor. Shares its value with `IronRdpDesktopScaleFactor`. |
 | `DeviceScaleFactor` | Supported before connecting: 100, 140 or 180, sent in Client Core Data and, with `UseMultimon`, for every monitor. |
-| `DisableCredentialsDelegation` | Not supported. |
-| `EnableFrameBufferRedirection` | Not supported. |
+| `DisableCredentialsDelegation` | `VT_BOOL`: requires Restricted Admin or Remote Credential Guard when true; reads true whenever either mode is enabled. |
+| `EnableFrameBufferRedirection` | `VT_BOOL`, default false: shared framebuffer support for direct loopback VMConnect connections only. |
 | `FrameBufferRedirectionPresenter` | Not supported. |
 | `EnableRemoteEdgeBar` | Not supported. |
 | `RdpPerfLogger` | Not supported. |
@@ -1032,8 +1061,8 @@ A name IronRDP does not support returns `E_NOTIMPL`, and its getter clears the o
 | `EnableRdsAadAuth` | Not supported. |
 | `allowed security protocols` | Not supported. |
 | `HvsiPolicy` | Not supported. |
-| `RestrictedLogon` | Not supported. |
-| `RedirectedAuthentication` | Not supported. |
+| `RestrictedLogon` | `VT_BOOL`: enable Restricted Admin for the next connection. |
+| `RedirectedAuthentication` | `VT_BOOL`: enable Remote Credential Guard negotiation for the next connection. |
 | `UseURCP` | Not supported. |
 | `HiDefRemoteAppContainerGUID` | Not supported. |
 | `GatewayCertificateLogonAuthority` | Not supported. |
@@ -1061,7 +1090,7 @@ A name IronRDP does not support returns `E_NOTIMPL`, and its getter clears the o
 | `ServerSupportsEdgeActions` | Not supported. |
 | `ServerSupportsEdgeActions2` | Not supported. |
 | `TSGTransportIsUsed` | Not supported. |
-| `UDPTransportConnected` | Read-only: always `false`, as the ActiveX client has no UDP transport. |
+| `UDPTransportConnected` | Read-only: false when disconnected or UDP is disabled; `E_NOTIMPL` for an active session with UDP enabled because live transport state is unavailable. |
 
 When `UseMultimon` is on, the connection also sends GCC Client Monitor Extended Data with each monitor's orientation and desktop and device scale factors.
 The monitors' own DPI provides the scale factors unless `DesktopScaleFactor` or `DeviceScaleFactor` overrides them; the physical size of each monitor is left unspecified.
@@ -1309,7 +1338,7 @@ Connection points retain sinks through `Advise`/`Unadvise`, enumerate correctly,
 sink for the event interface IID before retaining its `IDispatch`.
 
 This is an Automation, lifecycle, hosting, framebuffer, basic input, RemoteApp projection, persistence, static virtual-channel, default-printer redirection, and bounded read-only OLE clipboard-snapshot foundation.
-It does not implement writable or file-backed OLE clipboard exchange, monikers, serial/parallel or generic PnP/USB redirection, or arbitrary persisted designer state.
+It does not implement writable or file-backed OLE clipboard exchange, monikers, generic PnP redirection, or arbitrary persisted designer state.
 Those contracts must be added as exact ABI implementations before advertising their individual methods as supported.
 
 [MS-RDPEFS sections 3.2.5.1.9 and 3.2.5.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/34d9de58-b2b5-40b6-b970-f82d4603bdb5
