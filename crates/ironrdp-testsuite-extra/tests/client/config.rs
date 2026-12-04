@@ -247,6 +247,27 @@ fn vmconnect_current_user_needs_no_password_and_preserves_explicit_product_id() 
 
 #[cfg(windows)]
 #[test]
+fn vmconnect_framebuffer_redirection_is_disabled_after_redirect_to_remote_host() {
+    // oracle: regression #2615
+    let mut config = parse_config_from_rdp(
+        "full address:s:localhost\nironrdp_vmconnect:s:efd1efab-c750-4262-b1bb-af0f7733bdd6\nironrdp_vmconnect_current_user:i:1\n",
+        &["--dig-product-id", "0123456789abcdef0123456789abcde"],
+    );
+    assert!(config.vmconnect_framebuffer_redirection());
+    let redirection = ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu {
+        session_id: 1,
+        target_net_address: Some("192.0.2.1".to_owned()),
+        ..Default::default()
+    };
+
+    ironrdp_client::__test_apply_server_redirection(&mut config, &redirection).expect("apply server redirection");
+
+    assert_eq!(config.destination().name(), "192.0.2.1");
+    assert!(!config.vmconnect_framebuffer_redirection());
+}
+
+#[cfg(windows)]
+#[test]
 fn vmconnect_framebuffer_redirection_can_be_disabled() {
     // oracle: reference mstscax EnableFrameBufferRedirection=false disables the shared-framebuffer channel.
     let config = ConfigBuilder::new()

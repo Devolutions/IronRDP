@@ -231,6 +231,9 @@ impl Config {
     /// Whether this local VMConnect session accepts Hyper-V frame-buffer redirection.
     pub fn vmconnect_framebuffer_redirection(&self) -> bool {
         self.vmconnect_framebuffer_redirection
+            && self.vm_id.is_some()
+            && matches!(&self.transport, Transport::Direct)
+            && is_loopback_host(self.destination.name())
     }
 
     /// Optional Kerberos/KDC proxy configuration.
