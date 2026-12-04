@@ -151,8 +151,9 @@ fn identity_from_certificate(certificate: &CERT_CONTEXT) -> Result<SmartCardIden
     if reader_name.is_empty() {
         return Err(Error::new(E_INVALIDARG, "smart-card reader is unavailable"));
     }
-    // UNTESTED: Remote logon must unlock this reader/container with the PIN so Windows can use its key.
-    // Verify PKINIT and delegated smart-card logon with a physical card when changing this mapping.
+    // UNTESTED: The Windows store/provider must resolve the selected certificate to the card's reader/container.
+    // This association must support PKINIT and delegated logon without exporting the key.
+    // Verify both logons with a physical card when changing this resolution.
     Ok(SmartCardIdentity {
         certificate: unsafe {
             std::slice::from_raw_parts(
