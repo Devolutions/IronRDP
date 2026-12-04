@@ -1,11 +1,16 @@
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
 use core::fmt;
 
 use ironrdp_core::{Decode as _, ReadCursor, impl_as_any};
+use ironrdp_dvc::pdu::CreationStatus;
+use ironrdp_dvc::{DvcMessage, DvcProcessor, DvcServerProcessor};
 use ironrdp_pdu::gcc::ChannelName;
 use ironrdp_pdu::{PduResult, decode_err, pdu_other_err};
 use ironrdp_svc::{CompressionCondition, SvcMessage, SvcProcessor, SvcProcessorMessages, SvcServerProcessor};
 use tracing::{debug, error, trace, warn};
 
+use crate::client::DVC_CHANNEL_NAME;
 use crate::pdu::{self, ClientAudioFormatPdu, QualityMode};
 
 pub type RdpsndSvcMessages = SvcProcessorMessages<RdpsndServer>;
@@ -204,7 +209,7 @@ impl fmt::Debug for SentBlocks {
 
 /// Stream counters, logged when the stream ends.
 #[cfg_attr(feature = "__test", visibility::make(pub))]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct StreamStats {
     pub waves_sent: u64,
     pub bytes_sent: u64,
@@ -220,7 +225,7 @@ struct StreamStats {
     pub stale_confirms: u64,
 }
 
-/// Handler for the server side of the Audio Output Virtual Channel (`RDPSND`).
+/// Handler for the server side of the Audio Output Virtual Channel (`RDPSND` or `AUDIO_PLAYBACK_DVC`).
 ///
 /// Implementations supply the list of audio formats the server offers, choose
 /// which negotiated format to use once the client replies, and produce the
@@ -307,8 +312,76 @@ enum RdpsndState {
     Stop,
 }
 
+/// Virtual channel that carries the server's audio output.
+///
+/// [MS-RDPEA] 2.1 "Transport" names the channels, and Windows servers try the dynamic channel before the static one ([MS-RDPEA] 3.1.3 "Initialization", product behavior note 11).
+///
+/// [MS-RDPEA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/bea2d5cf-e3b9-4419-92e5-0e074ff9bc5b
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RdpsndTransport {
+    /// The `RDPSND` static virtual channel.
+    #[default]
+    Static,
+    /// The `AUDIO_PLAYBACK_DVC` dynamic virtual channel, or the `RDPSND` static virtual channel when the client declines the dynamic one.
+    Dynamic,
+}
+
+/// Channel a negotiation runs on.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum Carrier {
+    Static,
+    Dynamic,
+}
+
+/// Where `AUDIO_PLAYBACK_DVC` stands, when the server offers it.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum DvcState {
+    /// Offered, and the client has not answered yet.
+    Offered,
+    Opened,
+    /// Declined by the client, or unavailable because it did not join `DRDYNVC`.
+    Declined,
+    /// Closed by the client after it was opened.
+    Closed,
+}
+
+/// One PDU the server sends, on either channel.
+enum ServerOutput {
+    Pdu(pdu::ServerAudioOutputPdu<'static>),
+    /// The bare Wave PDU that follows a WaveInfo PDU.
+    WaveData(pdu::WaveDataPdu),
+}
+
+impl From<ServerOutput> for SvcMessage {
+    fn from(output: ServerOutput) -> Self {
+        match output {
+            ServerOutput::Pdu(pdu) => pdu.into(),
+            ServerOutput::WaveData(pdu) => pdu.into(),
+        }
+    }
+}
+
+impl From<ServerOutput> for DvcMessage {
+    fn from(output: ServerOutput) -> Self {
+        match output {
+            ServerOutput::Pdu(pdu) => Box::new(pdu),
+            ServerOutput::WaveData(pdu) => Box::new(pdu),
+        }
+    }
+}
+
+fn svc_messages(outputs: Vec<ServerOutput>) -> RdpsndSvcMessages {
+    RdpsndSvcMessages::new(outputs.into_iter().map(SvcMessage::from).collect())
+}
+
+fn dvc_messages(outputs: Vec<ServerOutput>) -> Vec<DvcMessage> {
+    outputs.into_iter().map(DvcMessage::from).collect()
+}
+
+/// Audio output server protocol state, independent of the channel that carries it.
 #[derive(Debug)]
-pub struct RdpsndServer {
+struct AudioOutputServer {
     handler: Box<dyn RdpsndServerHandler>,
     state: RdpsndState,
     client_format: Option<ClientAudioFormatPdu>,
@@ -317,12 +390,18 @@ pub struct RdpsndServer {
     format_no: Option<u16>,
     sent_blocks: SentBlocks,
     stats: StreamStats,
+    /// Channel the negotiation runs on, once one has started.
+    carrier: Option<Carrier>,
+    /// `None` when the server offers no dynamic channel.
+    dvc: Option<DvcState>,
+    /// The static channel was started while the dynamic channel was on offer, and waits for the client's answer.
+    static_deferred: bool,
+    /// The handler was told the stream ended.
+    stopped: bool,
 }
 
-impl RdpsndServer {
-    pub const NAME: ChannelName = ChannelName::from_static(b"rdpsnd\0\0");
-
-    pub fn new(handler: Box<dyn RdpsndServerHandler>) -> Self {
+impl AudioOutputServer {
+    fn new(handler: Box<dyn RdpsndServerHandler>, dvc: Option<DvcState>) -> Self {
         Self {
             handler,
             state: RdpsndState::Start,
@@ -332,10 +411,14 @@ impl RdpsndServer {
             block_no: 0,
             sent_blocks: SentBlocks::default(),
             stats: StreamStats::default(),
+            carrier: None,
+            dvc,
+            static_deferred: false,
+            stopped: false,
         }
     }
 
-    pub fn version(&self) -> PduResult<pdu::Version> {
+    fn version(&self) -> PduResult<pdu::Version> {
         let client_format = self
             .client_format
             .as_ref()
@@ -344,18 +427,7 @@ impl RdpsndServer {
         Ok(client_format.version)
     }
 
-    /// Whether negotiation has finished and a format was accepted, so wave data
-    /// has somewhere to go.
-    pub fn is_ready(&self) -> bool {
-        self.state == RdpsndState::Ready && self.format_no.is_some()
-    }
-
-    #[cfg(feature = "__test")]
-    pub fn stats(&self) -> &StreamStats {
-        &self.stats
-    }
-
-    pub fn flags(&self) -> PduResult<pdu::AudioFormatFlags> {
+    fn flags(&self) -> PduResult<pdu::AudioFormatFlags> {
         let client_format = self
             .client_format
             .as_ref()
@@ -364,18 +436,74 @@ impl RdpsndServer {
         Ok(client_format.flags)
     }
 
-    pub fn training_pdu(&mut self) -> PduResult<RdpsndSvcMessages> {
+    /// Rejects sending on `carrier` unless the negotiation runs on it, so the other channel's stream keeps its block numbers.
+    fn ensure_carrier(&self, carrier: Carrier) -> PduResult<()> {
+        if self.carrier != Some(carrier) {
+            return Err(pdu_other_err!(
+                "invalid state, the negotiation does not run on this channel"
+            ));
+        }
+        Ok(())
+    }
+
+    fn is_ready_on(&self, carrier: Carrier) -> bool {
+        self.carrier == Some(carrier) && self.state == RdpsndState::Ready && self.format_no.is_some()
+    }
+
+    /// Opens the exchange on `carrier` with the Server Audio Formats and Version PDU ([MS-RDPEA] 3.3.5.1.1.1 "Sending a Server Audio Formats and Version PDU").
+    ///
+    /// [MS-RDPEA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/bea2d5cf-e3b9-4419-92e5-0e074ff9bc5b
+    fn begin(&mut self, carrier: Carrier) -> Vec<ServerOutput> {
+        if self.state != RdpsndState::Start {
+            error!(state = ?self.state, "Attempted to start rdpsnd channel in invalid state");
+        }
+
+        let formats = self.handler.get_formats();
+        debug!(
+            ?carrier,
+            count = formats.len(),
+            formats = %FormatList(formats),
+            "Sending server audio formats"
+        );
+        let pdu = pdu::ServerAudioOutputPdu::AudioFormat(pdu::ServerAudioFormatPdu {
+            version: pdu::Version::V8,
+            formats: formats.into(),
+        });
+
+        self.carrier = Some(carrier);
+        self.stopped = false;
+        self.client_format = None;
+        self.quality_mode = None;
+        self.format_no = None;
+        self.state = RdpsndState::WaitingForClientFormats;
+        vec![ServerOutput::Pdu(pdu)]
+    }
+
+    /// Ends the stream, telling the handler once.
+    fn stop(&mut self) {
+        self.state = RdpsndState::Stop;
+        self.format_no = None;
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
+        if self.stats.waves_sent > 0 {
+            debug!(stats = ?self.stats, "RDPSND stream ended");
+        }
+        self.handler.stop();
+    }
+
+    fn training_pdu() -> Vec<ServerOutput> {
         let pdu = pdu::TrainingPdu {
             timestamp: 4231, // a random number
             data: vec![],
         };
         debug!(timestamp = pdu.timestamp, "Sending RDPSND training PDU");
-        Ok(RdpsndSvcMessages::new(vec![
-            pdu::ServerAudioOutputPdu::Training(pdu).into(),
-        ]))
+        vec![ServerOutput::Pdu(pdu::ServerAudioOutputPdu::Training(pdu))]
     }
 
-    pub fn wave(&mut self, data: Vec<u8>, ts: u32) -> PduResult<RdpsndSvcMessages> {
+    fn wave(&mut self, carrier: Carrier, data: Vec<u8>, ts: u32) -> PduResult<Vec<ServerOutput>> {
+        self.ensure_carrier(carrier)?;
         let version = self.version()?;
         let format_no = self
             .format_no
@@ -399,9 +527,10 @@ impl RdpsndServer {
                 format_no,
                 data: data.into(),
             };
-            RdpsndSvcMessages::new(vec![pdu::ServerAudioOutputPdu::Wave2(pdu).into()])
+            vec![ServerOutput::Pdu(pdu::ServerAudioOutputPdu::Wave2(pdu))]
         } else {
             // Pre-v8: WaveInfo PDU (§2.2.3.3), then a bare Wave payload (§2.2.3.4).
+            // MS-RDPEA 2.2.3.3 sends WaveInfo on static channels only, and a negotiation below version 8 on AUDIO_PLAYBACK_DVC falls back to RDPSND, so this pair never goes out on the dynamic channel.
             if data.len() < usize::from(pdu::WavePdu::MIN_AUDIO_LENGTH) {
                 return Err(pdu_other_err!("wave data shorter than WaveInfo Data prefix"));
             }
@@ -422,7 +551,10 @@ impl RdpsndServer {
             let wave_data = pdu::WaveDataPdu {
                 data: data[4..].to_vec(),
             };
-            RdpsndSvcMessages::new(vec![pdu::ServerAudioOutputPdu::Wave(info).into(), wave_data.into()])
+            vec![
+                ServerOutput::Pdu(pdu::ServerAudioOutputPdu::Wave(info)),
+                ServerOutput::WaveData(wave_data),
+            ]
         };
 
         let unconfirmed_changed = if let Some(sent_timestamp) = self.sent_blocks.record(self.block_no, wire_timestamp) {
@@ -453,7 +585,8 @@ impl RdpsndServer {
         Ok(msg)
     }
 
-    pub fn set_volume(&mut self, volume_left: u16, volume_right: u16) -> PduResult<RdpsndSvcMessages> {
+    fn set_volume(&mut self, carrier: Carrier, volume_left: u16, volume_right: u16) -> PduResult<Vec<ServerOutput>> {
+        self.ensure_carrier(carrier)?;
         if !self.flags()?.contains(pdu::AudioFormatFlags::VOLUME) {
             return Err(pdu_other_err!("client doesn't support volume"));
         }
@@ -462,55 +595,17 @@ impl RdpsndServer {
             volume_right,
         };
         debug!(volume_left, volume_right, "Sending RDPSND volume");
-        Ok(RdpsndSvcMessages::new(vec![
-            pdu::ServerAudioOutputPdu::Volume(pdu).into(),
-        ]))
+        Ok(vec![ServerOutput::Pdu(pdu::ServerAudioOutputPdu::Volume(pdu))])
     }
 
-    pub fn close(&mut self) -> PduResult<RdpsndSvcMessages> {
+    fn close(&self, carrier: Carrier) -> PduResult<Vec<ServerOutput>> {
+        self.ensure_carrier(carrier)?;
         debug!("Sending RDPSND close");
-        Ok(RdpsndSvcMessages::new(vec![pdu::ServerAudioOutputPdu::Close.into()]))
-    }
-}
-
-/// Build the set of formats common to the server (`server_formats`, kept in the
-/// server's preference order) and the client (`client_formats`), each tagged
-/// with its `wFormatNo` — its index in the *client's* list, which is what the
-/// client resolves waves against (MS-RDPEA). The result mirrors the server's
-/// ordering so the handler can express preference simply by `get_formats`
-/// order, while the `wFormatNo` always points into the client list.
-#[cfg_attr(feature = "__test", visibility::make(pub))]
-fn negotiate_formats(
-    server_formats: &[pdu::AudioFormat],
-    client_formats: &[pdu::AudioFormat],
-) -> Vec<NegotiatedFormat> {
-    server_formats
-        .iter()
-        .filter_map(|server_format| {
-            client_formats
-                .iter()
-                .position(|client_fmt| client_fmt.matches_for_negotiation(server_format))
-                .and_then(|idx| u16::try_from(idx).ok())
-                .map(|wformat_no| NegotiatedFormat {
-                    format: server_format.clone(),
-                    wformat_no,
-                })
-        })
-        .collect()
-}
-
-impl_as_any!(RdpsndServer);
-
-impl SvcProcessor for RdpsndServer {
-    fn channel_name(&self) -> ChannelName {
-        Self::NAME
+        Ok(vec![ServerOutput::Pdu(pdu::ServerAudioOutputPdu::Close)])
     }
 
-    fn compression_condition(&self) -> CompressionCondition {
-        CompressionCondition::Never
-    }
-
-    fn process(&mut self, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
+    /// Processes one PDU received on the channel the negotiation runs on.
+    fn process(&mut self, payload: &[u8]) -> PduResult<Vec<ServerOutput>> {
         let pdu = pdu::ClientAudioOutputPdu::decode(&mut ReadCursor::new(payload)).map_err(|e| decode_err!(e))?;
         let msg = match self.state {
             RdpsndState::WaitingForClientFormats => {
@@ -535,13 +630,25 @@ impl SvcProcessor for RdpsndServer {
                 if !af.flags.contains(pdu::AudioFormatFlags::ALIVE) {
                     warn!(flags = ?af.flags, "Client audio formats lack the ALIVE flag; the client may play nothing");
                 }
+                // Below version 8 the client receives audio only in WaveInfo and Wave PDUs, and MS-RDPEA 2.2.3.3 sends
+                // WaveInfo on static channels only, so the negotiation moves to RDPSND before training.
+                if self.carrier == Some(Carrier::Dynamic) && af.version < pdu::Version::V8 {
+                    warn!(
+                        version = ?af.version,
+                        "Client negotiated below version 8 on AUDIO_PLAYBACK_DVC; falling back to RDPSND"
+                    );
+                    self.carrier = None;
+                    self.dvc = Some(DvcState::Declined);
+                    self.state = RdpsndState::Start;
+                    return Ok(vec![]);
+                }
                 self.client_format = Some(af);
                 if self.version()? >= pdu::Version::V6 {
                     self.state = RdpsndState::WaitingForQualityMode;
                     vec![]
                 } else {
                     self.state = RdpsndState::WaitingForTrainingConfirm;
-                    self.training_pdu()?.into()
+                    Self::training_pdu()
                 }
             }
             RdpsndState::WaitingForQualityMode => {
@@ -553,7 +660,7 @@ impl SvcProcessor for RdpsndServer {
                 debug!(quality_mode = ?pdu.quality_mode, "Received client quality mode");
                 self.quality_mode = Some(pdu.quality_mode);
                 self.state = RdpsndState::WaitingForTrainingConfirm;
-                self.training_pdu()?.into()
+                Self::training_pdu()
             }
             RdpsndState::WaitingForTrainingConfirm => {
                 let pdu::ClientAudioOutputPdu::TrainingConfirm(training_confirm) = pdu else {
@@ -667,34 +774,297 @@ impl SvcProcessor for RdpsndServer {
         Ok(msg)
     }
 
-    fn start(&mut self) -> PduResult<Vec<SvcMessage>> {
-        if self.state != RdpsndState::Start {
-            error!(state = ?self.state, "Attempted to start rdpsnd channel in invalid state");
+    /// Processes one PDU received on `carrier`, ignoring it when the negotiation runs on the other channel.
+    fn process_on(&mut self, carrier: Carrier, payload: &[u8]) -> PduResult<Vec<ServerOutput>> {
+        if self.carrier != Some(carrier) {
+            debug!(
+                ?carrier,
+                negotiated_on = ?self.carrier,
+                "Ignoring RDPSND PDU on a channel the negotiation does not run on"
+            );
+            return Ok(vec![]);
         }
-
-        let formats = self.handler.get_formats();
-        debug!(
-            count = formats.len(),
-            formats = %FormatList(formats),
-            "Sending server audio formats"
-        );
-        let pdu = pdu::ServerAudioOutputPdu::AudioFormat(pdu::ServerAudioFormatPdu {
-            version: pdu::Version::V8,
-            formats: formats.into(),
-        });
-
-        self.state = RdpsndState::WaitingForClientFormats;
-        Ok(vec![SvcMessage::from(pdu)])
+        self.process(payload)
     }
 }
 
-impl Drop for RdpsndServer {
+impl Drop for AudioOutputServer {
     fn drop(&mut self) {
-        if self.stats.waves_sent > 0 {
-            debug!(stats = ?self.stats, "RDPSND stream ended");
+        self.stop();
+    }
+}
+
+type SharedServer = Arc<Mutex<AudioOutputServer>>;
+
+fn lock(server: &SharedServer) -> MutexGuard<'_, AudioOutputServer> {
+    server.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Audio output server on the `RDPSND` static virtual channel.
+///
+/// Created with [`new`](Self::new) to serve the static channel alone, or with [`new_dynamic`](Self::new_dynamic) together with an [`RdpsndDvcServer`] that it falls back from.
+#[derive(Debug)]
+pub struct RdpsndServer {
+    inner: SharedServer,
+}
+
+impl RdpsndServer {
+    pub const NAME: ChannelName = ChannelName::from_static(b"rdpsnd\0\0");
+
+    pub fn new(handler: Box<dyn RdpsndServerHandler>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(AudioOutputServer::new(handler, None))),
         }
-        self.handler.stop();
+    }
+
+    /// Serves audio output on `AUDIO_PLAYBACK_DVC`, and on the `RDPSND` static channel when the client declines the dynamic one, as Windows servers do ([MS-RDPEA] 3.1.3 "Initialization", product behavior note 11).
+    ///
+    /// Register the returned [`RdpsndDvcServer`] with the `DRDYNVC` channel and attach this processor as the static channel.
+    /// Its [`start`](SvcProcessor::start) sends nothing while the dynamic channel is on offer; once the client declines it, [`start_deferred`](Self::start_deferred) opens the exchange on the static channel.
+    /// Call [`decline_dynamic_channel`](Self::decline_dynamic_channel) for a client that did not join `DRDYNVC`.
+    ///
+    /// [MS-RDPEA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/bea2d5cf-e3b9-4419-92e5-0e074ff9bc5b
+    pub fn new_dynamic(handler: Box<dyn RdpsndServerHandler>) -> (Self, RdpsndDvcServer) {
+        let inner = Arc::new(Mutex::new(AudioOutputServer::new(handler, Some(DvcState::Offered))));
+        let dvc = RdpsndDvcServer {
+            inner: Arc::clone(&inner),
+        };
+        (Self { inner }, dvc)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, AudioOutputServer> {
+        lock(&self.inner)
+    }
+
+    pub fn version(&self) -> PduResult<pdu::Version> {
+        self.lock().version()
+    }
+
+    /// Whether negotiation has finished on this channel and a format was accepted, so wave data
+    /// has somewhere to go.
+    pub fn is_ready(&self) -> bool {
+        self.lock().is_ready_on(Carrier::Static)
+    }
+
+    #[cfg(feature = "__test")]
+    pub fn stats(&self) -> StreamStats {
+        self.lock().stats.clone()
+    }
+
+    pub fn flags(&self) -> PduResult<pdu::AudioFormatFlags> {
+        self.lock().flags()
+    }
+
+    pub fn training_pdu(&mut self) -> PduResult<RdpsndSvcMessages> {
+        Ok(svc_messages(AudioOutputServer::training_pdu()))
+    }
+
+    pub fn wave(&mut self, data: Vec<u8>, ts: u32) -> PduResult<RdpsndSvcMessages> {
+        Ok(svc_messages(self.lock().wave(Carrier::Static, data, ts)?))
+    }
+
+    pub fn set_volume(&mut self, volume_left: u16, volume_right: u16) -> PduResult<RdpsndSvcMessages> {
+        Ok(svc_messages(self.lock().set_volume(
+            Carrier::Static,
+            volume_left,
+            volume_right,
+        )?))
+    }
+
+    pub fn close(&mut self) -> PduResult<RdpsndSvcMessages> {
+        Ok(svc_messages(self.lock().close(Carrier::Static)?))
+    }
+
+    /// Records that the client cannot open `AUDIO_PLAYBACK_DVC` because it did not join `DRDYNVC`, so [`start`](SvcProcessor::start) negotiates on the static channel.
+    ///
+    /// Does nothing for a processor created with [`new`](Self::new).
+    pub fn decline_dynamic_channel(&mut self) {
+        let mut inner = self.lock();
+        if inner.dvc == Some(DvcState::Offered) {
+            debug!("The client cannot open AUDIO_PLAYBACK_DVC; RDPSND carries the audio output");
+            inner.dvc = Some(DvcState::Declined);
+        }
+    }
+
+    /// Opens the exchange on the static channel once the client has declined `AUDIO_PLAYBACK_DVC`.
+    ///
+    /// Returns the PDUs to send on the static channel, or `None` when the static channel was not started yet, the dynamic channel is still on offer or carries the audio, or the exchange already started.
+    pub fn start_deferred(&mut self) -> Option<RdpsndSvcMessages> {
+        let mut inner = self.lock();
+        if !(inner.static_deferred && inner.dvc == Some(DvcState::Declined) && inner.carrier.is_none()) {
+            return None;
+        }
+        inner.static_deferred = false;
+        Some(svc_messages(inner.begin(Carrier::Static)))
+    }
+}
+
+impl_as_any!(RdpsndServer);
+
+impl SvcProcessor for RdpsndServer {
+    fn channel_name(&self) -> ChannelName {
+        Self::NAME
+    }
+
+    fn compression_condition(&self) -> CompressionCondition {
+        CompressionCondition::Never
+    }
+
+    fn process(&mut self, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
+        let outputs = self.lock().process_on(Carrier::Static, payload)?;
+        Ok(outputs.into_iter().map(SvcMessage::from).collect())
+    }
+
+    fn start(&mut self) -> PduResult<Vec<SvcMessage>> {
+        let mut inner = self.lock();
+        match inner.dvc {
+            Some(DvcState::Offered) => {
+                debug!("Deferring RDPSND until the client answers for AUDIO_PLAYBACK_DVC");
+                inner.static_deferred = true;
+                Ok(vec![])
+            }
+            Some(DvcState::Opened | DvcState::Closed) => {
+                debug!("Not starting RDPSND: AUDIO_PLAYBACK_DVC carries the audio output");
+                Ok(vec![])
+            }
+            None | Some(DvcState::Declined) => {
+                Ok(inner.begin(Carrier::Static).into_iter().map(SvcMessage::from).collect())
+            }
+        }
     }
 }
 
 impl SvcServerProcessor for RdpsndServer {}
+
+/// Audio output server on the `AUDIO_PLAYBACK_DVC` dynamic virtual channel ([MS-RDPEA] 2.1 "Transport").
+///
+/// Created by [`RdpsndServer::new_dynamic`], with which it shares one stream.
+/// The exchange is the one the static channel carries: the server opens it with its format list once the client creates the channel.
+///
+/// [MS-RDPEA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/bea2d5cf-e3b9-4419-92e5-0e074ff9bc5b
+#[derive(Debug)]
+pub struct RdpsndDvcServer {
+    inner: SharedServer,
+}
+
+impl RdpsndDvcServer {
+    pub const NAME: &'static str = DVC_CHANNEL_NAME;
+
+    fn lock(&self) -> MutexGuard<'_, AudioOutputServer> {
+        lock(&self.inner)
+    }
+
+    /// Whether negotiation has finished on this channel and a format was accepted, so wave data
+    /// has somewhere to go.
+    pub fn is_ready(&self) -> bool {
+        self.lock().is_ready_on(Carrier::Dynamic)
+    }
+
+    #[cfg(feature = "__test")]
+    pub fn stats(&self) -> StreamStats {
+        self.lock().stats.clone()
+    }
+
+    pub fn wave(&mut self, data: Vec<u8>, ts: u32) -> PduResult<Vec<DvcMessage>> {
+        Ok(dvc_messages(self.lock().wave(Carrier::Dynamic, data, ts)?))
+    }
+
+    pub fn set_volume(&mut self, volume_left: u16, volume_right: u16) -> PduResult<Vec<DvcMessage>> {
+        Ok(dvc_messages(self.lock().set_volume(
+            Carrier::Dynamic,
+            volume_left,
+            volume_right,
+        )?))
+    }
+
+    /// Builds the Close PDU, which tells the client the stream ends.
+    ///
+    /// Named apart from [`DvcProcessor::close`], which reports the channel closing.
+    pub fn close_pdu(&mut self) -> PduResult<Vec<DvcMessage>> {
+        Ok(dvc_messages(self.lock().close(Carrier::Dynamic)?))
+    }
+}
+
+impl_as_any!(RdpsndDvcServer);
+
+impl DvcProcessor for RdpsndDvcServer {
+    fn channel_name(&self) -> &str {
+        Self::NAME
+    }
+
+    fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
+        let mut inner = self.lock();
+        inner.dvc = Some(DvcState::Opened);
+        if inner.carrier == Some(Carrier::Static) {
+            debug!(
+                channel_id,
+                "Not using AUDIO_PLAYBACK_DVC: RDPSND already carries the audio output"
+            );
+            return Ok(vec![]);
+        }
+        debug!(channel_id, "AUDIO_PLAYBACK_DVC opened");
+        inner.state = RdpsndState::Start;
+        Ok(dvc_messages(inner.begin(Carrier::Dynamic)))
+    }
+
+    fn process(&mut self, _channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
+        Ok(dvc_messages(self.lock().process_on(Carrier::Dynamic, payload)?))
+    }
+
+    fn close(&mut self, channel_id: u32) {
+        let mut inner = self.lock();
+        inner.dvc = Some(DvcState::Closed);
+        if inner.carrier == Some(Carrier::Dynamic) {
+            debug!(channel_id, "AUDIO_PLAYBACK_DVC closed; audio output stopped");
+            inner.carrier = None;
+            inner.stop();
+        }
+    }
+}
+
+impl DvcServerProcessor for RdpsndDvcServer {
+    fn creation_failed(&mut self, channel_id: u32, status: CreationStatus) {
+        let mut inner = self.lock();
+        inner.dvc = Some(DvcState::Declined);
+        if inner.static_deferred {
+            debug!(
+                channel_id,
+                ?status,
+                "The client declined AUDIO_PLAYBACK_DVC; falling back to RDPSND"
+            );
+        } else {
+            // The static channel is started before the dynamic channel is offered, so it was not started at all.
+            warn!(
+                channel_id,
+                ?status,
+                "The client declined AUDIO_PLAYBACK_DVC and RDPSND was not started; no audio output"
+            );
+        }
+    }
+}
+
+/// Build the set of formats common to the server (`server_formats`, kept in the
+/// server's preference order) and the client (`client_formats`), each tagged
+/// with its `wFormatNo` — its index in the *client's* list, which is what the
+/// client resolves waves against (MS-RDPEA). The result mirrors the server's
+/// ordering so the handler can express preference simply by `get_formats`
+/// order, while the `wFormatNo` always points into the client list.
+#[cfg_attr(feature = "__test", visibility::make(pub))]
+fn negotiate_formats(
+    server_formats: &[pdu::AudioFormat],
+    client_formats: &[pdu::AudioFormat],
+) -> Vec<NegotiatedFormat> {
+    server_formats
+        .iter()
+        .filter_map(|server_format| {
+            client_formats
+                .iter()
+                .position(|client_fmt| client_fmt.matches_for_negotiation(server_format))
+                .and_then(|idx| u16::try_from(idx).ok())
+                .map(|wformat_no| NegotiatedFormat {
+                    format: server_format.clone(),
+                    wformat_no,
+                })
+        })
+        .collect()
+}

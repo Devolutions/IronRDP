@@ -212,3 +212,32 @@ async fn invalidated_wave_behind_stalled_write_neither_sends_nor_consumes_wave_k
         "all 4 remaining current waves must be sent without the invalidated wave consuming a WAVE_KEEP slot"
     );
 }
+
+/// An `RDPSND` processor that was attached but never negotiated, joined under `channel_id` when it is `Some`.
+fn unnegotiated_rdpsnd(channel_id: Option<u16>) -> StaticChannelSet {
+    let mut channels = StaticChannelSet::new();
+    channels.insert(RdpsndServer::new(Box::new(WaveCounter {
+        formats: Vec::new(),
+        unconfirmed: Arc::new(Mutex::new(Vec::new())),
+    })));
+    if let Some(channel_id) = channel_id {
+        channels.attach_channel_id(TypeId::of::<RdpsndServer>(), channel_id);
+    }
+    channels
+}
+
+#[rstest::rstest]
+// oracle: mutant a Close event ending the connection because the client never joined RDPSND
+#[case::not_joined(None)]
+// oracle: spec MS-RDPEA §3.3.5.1.1.1 (the first message the server sends is the Server Audio Formats and Version PDU)
+#[case::joined(Some(1005))]
+#[tokio::test]
+async fn close_before_negotiation_sends_nothing(#[case] channel_id: Option<u16>) {
+    let queue = OutboundQueue::default();
+    let mut writer = QueuedWriter::new(&queue);
+    let mut events = vec![ServerEvent::Rdpsnd(RdpsndServerMessage::Close)];
+    dispatch_static_channel_events(&mut server(), unnegotiated_rdpsnd(channel_id), &mut events, &mut writer)
+        .await
+        .unwrap();
+    assert_eq!(queue.queued_bytes(), (0, 0));
+}

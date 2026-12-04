@@ -29,9 +29,11 @@ use ironrdp::pdu::rdp::session_info::{
 };
 use ironrdp::pdu::x224::{X224, X224Data};
 use ironrdp::pdu::{self, gcc};
-use ironrdp::rdpsnd::client::{NoopRdpsndBackend, Rdpsnd};
-use ironrdp::rdpsnd::pdu::AudioFormat;
-use ironrdp::rdpsnd::server::{NegotiatedFormat, RdpsndError, RdpsndServer, RdpsndServerHandler};
+use ironrdp::rdpsnd::client::{NoopRdpsndBackend, Rdpsnd, RdpsndClientHandler, RdpsndDvc};
+use ironrdp::rdpsnd::pdu::{AudioFormat, PitchPdu, VolumePdu, WaveFormat};
+use ironrdp::rdpsnd::server::{
+    NegotiatedFormat, RdpsndError, RdpsndServer, RdpsndServerHandler, RdpsndServerMessage, RdpsndTransport,
+};
 use ironrdp::server::{
     self, Acceptor, DesktopSize, DisplayContext, DisplayUpdate, KeyboardEvent, MouseEvent, PixelFormat, RdpServer,
     RdpServerDisplay, RdpServerDisplayUpdates, RdpServerInputHandler, ServerErrorExt as _, ServerEvent, ServerResult,
@@ -66,7 +68,7 @@ use ironrdp_rdpeusb::io::{
 use ironrdp_rdpeusb::pdu::completion::ts_urb_result::{TsUrbResult, TsUrbResultHeader};
 use ironrdp_server::{
     DeviceFactory, GfxContext, GfxServerFactory, MAX_FASTPATH_UPDATE_SIZE, RdpUsbDeviceAnnounceInfo, ServerEventSender,
-    UsbDeviceHandle, UsbRedirDevice, UsbRequestCompletion,
+    SoundServerFactory, UsbDeviceHandle, UsbRedirDevice, UsbRequestCompletion,
 };
 use ironrdp_testsuite_extra as _;
 use ironrdp_tls::TlsStream;
@@ -2683,6 +2685,258 @@ impl RdpsndServerHandler for RdpsndProbe {
     fn stop(&mut self) {}
 }
 
+/// The audio sample the test server streams once a format is negotiated.
+const AUDIO_SAMPLE: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+
+/// The one format both the test server and the test client offer.
+const AUDIO_FORMAT: AudioFormat = AudioFormat {
+    format: WaveFormat::PCM,
+    n_channels: 2,
+    n_samples_per_sec: 44100,
+    n_avg_bytes_per_sec: 176_400,
+    n_block_align: 4,
+    bits_per_sample: 16,
+    data: None,
+};
+
+static AUDIO_FORMATS: [AudioFormat; 1] = [AUDIO_FORMAT];
+
+/// What the client played on each audio channel, and the blocks the server saw confirmed.
+#[derive(Debug, Default)]
+struct AudioProbe {
+    dvc_waves: Vec<Vec<u8>>,
+    static_waves: Vec<Vec<u8>>,
+    confirmed_blocks: Vec<u8>,
+}
+
+/// A client that joins `RDPSND`, joins `DRDYNVC` only when `drdynvc` holds, and listens on `AUDIO_PLAYBACK_DVC` only when `audio_dvc` holds.
+#[derive(Debug, Clone, Copy)]
+struct AudioClient {
+    drdynvc: bool,
+    audio_dvc: bool,
+}
+
+/// Connects `client` to a server streaming one audio sample over `transport`, and serves the session until the server sees the sample confirmed or five seconds pass.
+async fn run_audio_probe(transport: RdpsndTransport, client: AudioClient) -> AudioProbe {
+    let probe = Arc::new(StdMutex::new(AudioProbe::default()));
+    let connector_probe = Arc::clone(&probe);
+    let session_probe = Arc::clone(&probe);
+
+    let mut client_config = default_client_config();
+    client_config.audio_playback_mode = Some(connector::AudioPlaybackMode::Client);
+
+    client_server_with_display(
+        |rx| TestDisplay {
+            rx,
+            offers_display_control: false,
+        },
+        None,
+        client_config,
+        Vec::new(),
+        TestServerOptions {
+            sound_factory: Some(Box::new(AudioSourceFactory {
+                transport,
+                sender: Arc::new(StdMutex::new(None)),
+                probe: Arc::clone(&probe),
+            })),
+            ..Default::default()
+        },
+        move |connector| {
+            let connector = connector.with_static_channel(Rdpsnd::new(Box::new(AudioSink {
+                probe: Arc::clone(&connector_probe),
+                dynamic: false,
+            })));
+            if !client.drdynvc {
+                return connector;
+            }
+            let drdynvc = DrdynvcClient::new();
+            let drdynvc = if client.audio_dvc {
+                drdynvc.with_dynamic_channel(RdpsndDvc::new(Box::new(AudioSink {
+                    probe: connector_probe,
+                    dynamic: true,
+                })))
+            } else {
+                drdynvc
+            };
+            connector.with_static_channel(drdynvc)
+        },
+        move |mut stage, _activation_factory, mut framed, display_tx, _echo_handle| async move {
+            let _display_tx = display_tx;
+            let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while session_probe.lock().unwrap().confirmed_blocks.is_empty() && Instant::now() < deadline {
+                serve_one_pdu(&mut stage, &mut framed, &mut image).await;
+            }
+
+            (stage, framed)
+        },
+    )
+    .await;
+
+    let probe = probe.lock().unwrap();
+    AudioProbe {
+        dvc_waves: probe.dvc_waves.clone(),
+        static_waves: probe.static_waves.clone(),
+        confirmed_blocks: probe.confirmed_blocks.clone(),
+    }
+}
+
+// oracle: spec MS-RDPEA §2.1 (AUDIO_PLAYBACK_DVC carries the same PDUs) and §3.1.3 (Windows tries the dynamic channel
+// first and the static one only if that fails)
+#[tokio::test]
+async fn the_dynamic_transport_streams_audio_over_audio_playback_dvc() {
+    let probe = run_audio_probe(
+        RdpsndTransport::Dynamic,
+        AudioClient {
+            drdynvc: true,
+            audio_dvc: true,
+        },
+    )
+    .await;
+
+    assert_eq!(probe.dvc_waves, [AUDIO_SAMPLE.to_vec()]);
+    assert!(probe.static_waves.is_empty());
+    assert_eq!(probe.confirmed_blocks, [0]);
+}
+
+// oracle: spec MS-RDPEA §3.1.3 (if creating the dynamic channel fails, Windows tries the static channel)
+#[tokio::test]
+async fn the_dynamic_transport_falls_back_to_rdpsnd_when_the_client_declines_the_dvc() {
+    let probe = run_audio_probe(
+        RdpsndTransport::Dynamic,
+        AudioClient {
+            drdynvc: true,
+            audio_dvc: false,
+        },
+    )
+    .await;
+
+    assert_eq!(probe.static_waves, [AUDIO_SAMPLE.to_vec()]);
+    assert_eq!(probe.confirmed_blocks, [0]);
+}
+
+// oracle: spec MS-RDPEA §3.1.3 (a client without DRDYNVC cannot create the dynamic channel, so the static one is tried)
+#[tokio::test]
+async fn the_dynamic_transport_uses_rdpsnd_for_a_client_without_drdynvc() {
+    let probe = run_audio_probe(
+        RdpsndTransport::Dynamic,
+        AudioClient {
+            drdynvc: false,
+            audio_dvc: false,
+        },
+    )
+    .await;
+
+    assert_eq!(probe.static_waves, [AUDIO_SAMPLE.to_vec()]);
+    assert_eq!(probe.confirmed_blocks, [0]);
+}
+
+// oracle: mutant the default transport moving audio off the static channel for existing sound factories
+#[tokio::test]
+async fn the_default_transport_streams_audio_over_rdpsnd() {
+    let probe = run_audio_probe(
+        RdpsndTransport::default(),
+        AudioClient {
+            drdynvc: true,
+            audio_dvc: true,
+        },
+    )
+    .await;
+
+    assert_eq!(probe.static_waves, [AUDIO_SAMPLE.to_vec()]);
+    assert!(probe.dvc_waves.is_empty());
+}
+
+struct AudioSourceFactory {
+    transport: RdpsndTransport,
+    sender: Arc<StdMutex<Option<UnboundedSender<ServerEvent>>>>,
+    probe: Arc<StdMutex<AudioProbe>>,
+}
+
+impl ServerEventSender for AudioSourceFactory {
+    fn set_sender(&mut self, sender: UnboundedSender<ServerEvent>) {
+        *self.sender.lock().unwrap() = Some(sender);
+    }
+}
+
+impl SoundServerFactory for AudioSourceFactory {
+    fn build_backend(&self) -> Box<dyn RdpsndServerHandler> {
+        Box::new(AudioSource {
+            formats: vec![AUDIO_FORMAT],
+            sender: Arc::clone(&self.sender),
+            probe: Arc::clone(&self.probe),
+        })
+    }
+
+    fn transport(&self) -> RdpsndTransport {
+        self.transport
+    }
+}
+
+/// Streams [`AUDIO_SAMPLE`] once the stream starts, and records the confirmed blocks.
+#[derive(Debug)]
+struct AudioSource {
+    formats: Vec<AudioFormat>,
+    sender: Arc<StdMutex<Option<UnboundedSender<ServerEvent>>>>,
+    probe: Arc<StdMutex<AudioProbe>>,
+}
+
+impl RdpsndServerHandler for AudioSource {
+    fn get_formats(&self) -> &[AudioFormat] {
+        &self.formats
+    }
+
+    fn choose_format<'a>(&mut self, common: &'a [NegotiatedFormat]) -> Option<&'a NegotiatedFormat> {
+        common.first()
+    }
+
+    fn start(&mut self, _format: &NegotiatedFormat) -> Result<(), Box<dyn RdpsndError>> {
+        let sender = self.sender.lock().unwrap();
+        let sender = sender.as_ref().expect("the server hands its sender to the factory");
+        sender
+            .send(ServerEvent::Rdpsnd(RdpsndServerMessage::Wave(AUDIO_SAMPLE.to_vec(), 0)))
+            .expect("the server receives its events");
+        Ok(())
+    }
+
+    fn stop(&mut self) {}
+
+    fn wave_confirm(&mut self, block_no: u8, _timestamp: u16) {
+        self.probe.lock().unwrap().confirmed_blocks.push(block_no);
+    }
+}
+
+/// Records the waves a client audio channel plays.
+#[derive(Debug)]
+struct AudioSink {
+    probe: Arc<StdMutex<AudioProbe>>,
+    dynamic: bool,
+}
+
+impl RdpsndClientHandler for AudioSink {
+    fn get_formats(&self) -> &[AudioFormat] {
+        &AUDIO_FORMATS
+    }
+
+    fn wave(&mut self, format: &AudioFormat, _ts: u32, data: std::borrow::Cow<'_, [u8]>) {
+        assert_eq!(*format, AUDIO_FORMAT);
+        let mut probe = self.probe.lock().unwrap();
+        let waves = if self.dynamic {
+            &mut probe.dvc_waves
+        } else {
+            &mut probe.static_waves
+        };
+        waves.push(data.into_owned());
+    }
+
+    fn set_volume(&mut self, _volume: VolumePdu) {}
+
+    fn set_pitch(&mut self, _pitch: PitchPdu) {}
+
+    fn close(&mut self) {}
+}
+
 #[tokio::test]
 async fn rdpdr_static_channel_announces_a_drive_and_completes_an_unsupported_create() {
     let fixture = RdpdrFixtureFactory::new(RdpdrFixtureOperation::UnsupportedCreate);
@@ -3694,6 +3948,7 @@ struct TestServerOptions {
     gfx_factory: Option<Box<dyn GfxServerFactory>>,
     dynamic_channel_factory: Option<Box<dyn server::DynamicChannelFactory>>,
     usb_factory: Option<Box<dyn DeviceFactory>>,
+    sound_factory: Option<Box<dyn SoundServerFactory>>,
 }
 
 async fn client_server_with_display<D, DF, F, Fut, C>(
@@ -3752,6 +4007,7 @@ async fn client_server_with_display<D, DF, F, Fut, C>(
         server_builder = server_builder.with_dynamic_channel_factory(factory);
     }
     server_builder = server_builder.with_usb_factory(server_options.usb_factory);
+    server_builder = server_builder.with_sound_factory(server_options.sound_factory);
     let mut server = server_builder.build();
     server.set_credentials(Some(server::Credentials {
         username: USERNAME.into(),

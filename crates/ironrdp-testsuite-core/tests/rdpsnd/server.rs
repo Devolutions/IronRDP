@@ -9,15 +9,18 @@
 
 use std::sync::{Arc, Mutex};
 
-use ironrdp_core::encode_vec;
+use ironrdp_core::{decode, encode_vec};
+use ironrdp_dvc::pdu::CreationStatus;
+use ironrdp_dvc::{DvcMessage, DvcProcessor as _, DvcServerProcessor as _};
 use ironrdp_rdpsnd::pdu::{
-    AudioFormat, AudioFormatFlags, ClientAudioFormatPdu, ClientAudioOutputPdu, TrainingConfirmPdu, Version,
-    WaveConfirmPdu, WaveFormat,
+    AudioFormat, AudioFormatFlags, ClientAudioFormatPdu, ClientAudioOutputPdu, QualityMode, QualityModePdu,
+    ServerAudioOutputPdu, TrainingConfirmPdu, Version, WaveConfirmPdu, WaveFormat,
 };
 use ironrdp_rdpsnd::server::{
-    ConfirmKind, NegotiatedFormat, RdpsndError, RdpsndServer, RdpsndServerHandler, SentBlocks, negotiate_formats,
+    ConfirmKind, NegotiatedFormat, RdpsndDvcServer, RdpsndError, RdpsndServer, RdpsndServerHandler, SentBlocks,
+    negotiate_formats,
 };
-use ironrdp_svc::{StaticVirtualChannel, SvcProcessor as _};
+use ironrdp_svc::{StaticVirtualChannel, SvcMessage, SvcProcessor as _};
 
 fn fmt(format: WaveFormat, rate: u32) -> AudioFormat {
     AudioFormat {
@@ -141,6 +144,7 @@ struct Recording {
     chosen_wformat: Option<u16>,
     wave_confirms: Vec<(u8, u16)>,
     unconfirmed_waves: Vec<usize>,
+    stop_calls: usize,
 }
 
 #[derive(Debug)]
@@ -172,7 +176,9 @@ impl RdpsndServerHandler for FakeHandler {
         }
     }
 
-    fn stop(&mut self) {}
+    fn stop(&mut self) {
+        self.rec.lock().expect("poisoned").stop_calls += 1;
+    }
 
     fn wave_confirm(&mut self, block_no: u8, timestamp: u16) {
         self.rec
@@ -511,4 +517,167 @@ fn unconfirmed_waves_changed_tracks_sends_and_first_valid_confirms() {
         .process(&encode_vec(&confirm).expect("encode wave confirm"))
         .expect("process wave confirm");
     assert_eq!(rec.lock().expect("poisoned").unconfirmed_waves, vec![1, 2, 1, 0]);
+}
+
+// ============================================================================
+// Static channel and AUDIO_PLAYBACK_DVC sharing one stream
+// ============================================================================
+
+fn dynamic_server(rec: &Arc<Mutex<Recording>>) -> (RdpsndServer, RdpsndDvcServer) {
+    RdpsndServer::new_dynamic(Box::new(FakeHandler {
+        formats: vec![fmt(WaveFormat::PCM, 44100)],
+        rec: Arc::clone(rec),
+        start_ok: true,
+    }))
+}
+
+fn decode_dvc(message: &DvcMessage) -> Vec<u8> {
+    encode_vec(message.as_ref()).expect("encode")
+}
+
+// oracle: spec MS-RDPEA §3.1.3 (Windows tries the dynamic channel first, and the static channel only if that fails)
+#[test]
+fn the_static_channel_opens_only_once_the_client_declines_the_dynamic_one() {
+    let rec = Arc::new(Mutex::new(Recording::default()));
+    let (mut rdpsnd, mut dvc) = dynamic_server(&rec);
+
+    assert!(rdpsnd.start().expect("start").is_empty());
+    assert!(rdpsnd.start_deferred().is_none(), "the client has not answered yet");
+
+    dvc.creation_failed(7, CreationStatus::NO_LISTENER);
+
+    let messages: Vec<SvcMessage> = rdpsnd.start_deferred().expect("fallback start").into();
+    let [message] = messages.as_slice() else {
+        panic!("expected one message, got {}", messages.len());
+    };
+    // oracle: spec MS-RDPEA §3.3.5.1.1.1 (the first message is the Server Audio Formats and Version PDU)
+    let encoded = message.encode_unframed_pdu().expect("encode");
+    let ServerAudioOutputPdu::AudioFormat(formats) = decode(&encoded).expect("decode") else {
+        panic!("expected the server audio formats");
+    };
+    assert_eq!(formats.formats, vec![fmt(WaveFormat::PCM, 44100)]);
+}
+
+// oracle: spec MS-RDPEA §3.1.3 (the static channel is tried only if creating the dynamic one fails)
+#[test]
+fn the_static_channel_stays_silent_once_the_dynamic_one_opens() {
+    let rec = Arc::new(Mutex::new(Recording::default()));
+    let (mut rdpsnd, mut dvc) = dynamic_server(&rec);
+
+    assert!(rdpsnd.start().expect("start").is_empty());
+    let messages = dvc.start(7).expect("dvc start");
+    // oracle: spec MS-RDPEA §3.3.5.1.1.1 (the first message is the Server Audio Formats and Version PDU)
+    let [message] = messages.as_slice() else {
+        panic!("expected one message, got {}", messages.len());
+    };
+    assert!(matches!(
+        decode::<ServerAudioOutputPdu<'_>>(&decode_dvc(message)).expect("decode"),
+        ServerAudioOutputPdu::AudioFormat(_)
+    ));
+
+    assert!(rdpsnd.start_deferred().is_none());
+}
+
+fn client_formats(version: Version) -> ClientAudioOutputPdu {
+    ClientAudioOutputPdu::AudioFormat(ClientAudioFormatPdu {
+        version,
+        flags: AudioFormatFlags::ALIVE | AudioFormatFlags::VOLUME,
+        formats: vec![fmt(WaveFormat::PCM, 44100)],
+        volume_left: 0,
+        volume_right: 0,
+        pitch: 0,
+        dgram_port: 0,
+    })
+}
+
+/// Negotiates on the dynamic channel with a version 8 client that supports volume changes.
+fn negotiate_on_dvc(dvc: &mut RdpsndDvcServer) {
+    dvc.start(7).expect("dvc start");
+    dvc.process(
+        7,
+        &encode_vec(&client_formats(Version::V8)).expect("encode client formats"),
+    )
+    .expect("process client formats");
+    let quality = ClientAudioOutputPdu::QualityMode(QualityModePdu {
+        quality_mode: QualityMode::High,
+    });
+    dvc.process(7, &encode_vec(&quality).expect("encode quality mode"))
+        .expect("process quality mode");
+    let confirm = ClientAudioOutputPdu::TrainingConfirm(TrainingConfirmPdu {
+        timestamp: 0,
+        pack_size: 0,
+    });
+    dvc.process(7, &encode_vec(&confirm).expect("encode training confirm"))
+        .expect("process training confirm");
+}
+
+// oracle: mutant the static channel sending on a stream negotiated on the dynamic channel and advancing its block number
+#[test]
+fn the_channel_without_the_stream_cannot_send() {
+    let rec = Arc::new(Mutex::new(Recording::default()));
+    let (mut rdpsnd, mut dvc) = dynamic_server(&rec);
+    negotiate_on_dvc(&mut dvc);
+
+    assert!(rdpsnd.wave(vec![0; 8], 0).is_err());
+    assert!(rdpsnd.set_volume(0xFFFF, 0xFFFF).is_err());
+    assert!(rdpsnd.close().is_err());
+
+    let messages = dvc.wave(vec![0; 8], 0).expect("wave on the dynamic channel");
+    let [message] = messages.as_slice() else {
+        panic!("expected one message, got {}", messages.len());
+    };
+    let ServerAudioOutputPdu::Wave2(wave) = decode::<ServerAudioOutputPdu<'_>>(&decode_dvc(message)).expect("decode")
+    else {
+        panic!("expected a Wave2 PDU");
+    };
+    assert_eq!(wave.block_no, 0);
+}
+
+// oracle: spec MS-RDPEA §2.2.3.3 (the WaveInfo PDU, the only way to send audio below version 8, MUST be sent using
+// static virtual channels)
+#[test]
+fn a_client_below_version_8_on_the_dynamic_channel_falls_back_to_the_static_one() {
+    let rec = Arc::new(Mutex::new(Recording::default()));
+    let (mut rdpsnd, mut dvc) = dynamic_server(&rec);
+
+    assert!(rdpsnd.start().expect("start").is_empty());
+    dvc.start(7).expect("dvc start");
+    let replies = dvc
+        .process(
+            7,
+            &encode_vec(&client_formats(Version::V6)).expect("encode client formats"),
+        )
+        .expect("process client formats");
+    assert!(replies.is_empty(), "no training on the dynamic channel");
+    assert!(dvc.wave(vec![0; 8], 0).is_err());
+
+    let messages: Vec<SvcMessage> = rdpsnd.start_deferred().expect("fallback start").into();
+    let [message] = messages.as_slice() else {
+        panic!("expected one message, got {}", messages.len());
+    };
+    let encoded = message.encode_unframed_pdu().expect("encode");
+    assert!(matches!(
+        decode::<ServerAudioOutputPdu<'_>>(&encoded).expect("decode"),
+        ServerAudioOutputPdu::AudioFormat(_)
+    ));
+}
+
+// oracle: mutant the handler stopped again when the processors sharing the stream are dropped, or not stopped when
+// the client closes the dynamic channel
+#[test]
+fn closing_the_dynamic_channel_stops_the_stream_once() {
+    let rec = Arc::new(Mutex::new(Recording::default()));
+    let (rdpsnd, mut dvc) = dynamic_server(&rec);
+
+    negotiate_on_dvc(&mut dvc);
+    assert!(dvc.is_ready());
+    assert!(!rdpsnd.is_ready(), "the stream runs on the dynamic channel");
+
+    dvc.close(7);
+    assert_eq!(rec.lock().expect("poisoned").stop_calls, 1);
+    assert!(!dvc.is_ready());
+
+    drop(dvc);
+    drop(rdpsnd);
+    assert_eq!(rec.lock().expect("poisoned").stop_calls, 1);
 }

@@ -20,6 +20,12 @@ formats to advertise from the server's list and plays the wave data:
 - Wave Confirm PDUs report the server timestamp plus the time the client held the block plus the
   handler's playback latency, measured with a caller-supplied clock.
 
+The server processors drive an `RdpsndServerHandler`, which offers formats, picks the negotiated one and
+produces the wave data. `RdpsndServer` serves the static channel alone, or, created with
+`RdpsndServer::new_dynamic`, shares one stream with an `RdpsndDvcServer` on `AUDIO_PLAYBACK_DVC` and
+falls back to the static channel when the client declines the dynamic one, as Windows servers do. The
+server sends nothing on `AUDIO_PLAYBACK_LOSSY_DVC`, which Windows uses only over a UDP transport.
+
 The crate performs no I/O. It also provides:
 
 - `codec`: decoders and encoders for PCM, G.711 A-law and µ-law, IMA ADPCM and Microsoft ADPCM;
