@@ -396,6 +396,11 @@ impl Bar {
         })?;
         win::install_bar(handle, crate::ui::bar_native)
             .map_err(|error| rustolonia::Error::InvalidValue(error.message()))?;
+        let owner = shell
+            .window_handle()
+            .ok_or_else(|| rustolonia::Error::InvalidValue("bar owner has no HWND".into()))?;
+        win::shadow_bar(handle, owner, colors.high_contrast)
+            .map_err(|error| rustolonia::Error::InvalidValue(error.message()))?;
         Ok(Self {
             window,
             content_scope: RefCell::new(content_scope),

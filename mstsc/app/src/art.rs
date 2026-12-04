@@ -226,51 +226,35 @@ fn bar_shape(data: &'static str, left: f64, top: f64, width: f64, height: f64) -
 }
 
 pub(crate) fn bar_glyph(glyph: BarGlyph) -> El<Canvas> {
-    // Filled outlines inherit the button's interaction colors through PathIcon.Foreground.
+    // One filled geometry inherits Foreground without rounding each component's layout independently.
     let canvas = Canvas::el().width(12.0).height(12.0);
     match glyph {
         BarGlyph::Pin | BarGlyph::Unpin => {
-            let head = match glyph {
+            let data = match glyph {
                 BarGlyph::Pin => {
-                    "F1 M2.8485,0 L10.0485,0 L10.0485,4.3515 L12.8971,7.2 L0,7.2 L2.8485,4.3515 Z M4.0485,4.8485 L2.8971,6 L10,6 L8.8485,4.8485 L8.8485,1.2 L4.0485,1.2 Z"
+                    "F1 M2.8485,0 L10.0485,0 L10.0485,4.3515 L12.8971,7.2 L0,7.2 L2.8485,4.3515 Z M4.0485,4.8485 L2.8971,6 L10,6 L8.8485,4.8485 L8.8485,1.2 L4.0485,1.2 Z M5.8485,6.6 H7.0485 V10.6 H5.8485 Z"
                 }
-                _ => "M2.8485,0 L10.0485,0 L10.0485,4.3515 L12.8971,7.2 L0,7.2 L2.8485,4.3515 Z",
+                _ => {
+                    "F1 M2.8485,0 L10.0485,0 L10.0485,4.3515 L12.8971,7.2 L0,7.2 L2.8485,4.3515 Z M5.8485,6.6 H7.0485 V10.6 H5.8485 Z"
+                }
             };
-            canvas
-                .child(bar_shape(head, -0.4485, 0.4, 12.8971, 7.2))
-                .child(bar_shape("M0,0 H1.2 V4 H0 Z", 5.4, 7.0, 1.2, 4.0))
+            canvas.child(bar_shape(data, -0.4485, 0.4, 12.8971, 10.6))
         }
         BarGlyph::Minimize => canvas.child(bar_shape("M0,0 H9 V1.4 H0 Z", 1.5, 8.8, 9.0, 1.4)),
-        BarGlyph::Restore => canvas
-            .child(bar_shape(
-                "F1 M0,0 H8.2 V8.2 H0 Z M1.2,7 H7 V1.2 H1.2 Z",
-                0.9,
-                2.9,
-                8.2,
-                8.2,
-            ))
-            .child(bar_shape(
-                "M0,2.6 V0 H8.2 V8.2 H5.6 V7 H7 V1.2 H1.2 V2.6 Z",
-                2.9,
-                0.9,
-                8.2,
-                8.2,
-            )),
-        BarGlyph::Close => canvas
-            .child(bar_shape(
-                "M0.9899,0 L8.9899,8 L8,8.9899 L0,0.9899 Z",
-                1.505,
-                1.505,
-                8.9899,
-                8.9899,
-            ))
-            .child(bar_shape(
-                "M8.9899,0.9899 L0.9899,8.9899 L0,8 L8,0 Z",
-                1.505,
-                1.505,
-                8.9899,
-                8.9899,
-            )),
+        BarGlyph::Restore => canvas.child(bar_shape(
+            "F1 M0,2 H8.2 V10.2 H0 Z M1.2,9 H7 V3.2 H1.2 Z M2,2.6 V0 H10.2 V8.2 H7.6 V7 H9 V1.2 H3.2 V2.6 Z",
+            0.9,
+            0.9,
+            10.2,
+            10.2,
+        )),
+        BarGlyph::Close => canvas.child(bar_shape(
+            "F1 M0.9899,0 L8.9899,8 L8,8.9899 L0,0.9899 Z M8.9899,0.9899 L0.9899,8.9899 L0,8 L8,0 Z",
+            1.505,
+            1.505,
+            8.9899,
+            8.9899,
+        )),
     }
 }
 
