@@ -92,9 +92,10 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Media::KernelStreaming::KSCATEGORY_VIDEO_CAMERA;
 use windows::Win32::Security::Credentials::{
-    CERT_CREDENTIAL_INFO, CRED_MARSHAL_TYPE, CREDUI_FLAGS_ALWAYS_SHOW_UI, CREDUI_FLAGS_DO_NOT_PERSIST,
-    CREDUI_FLAGS_GENERIC_CREDENTIALS, CREDUI_FLAGS_REQUIRE_SMARTCARD, CREDUI_INFOW, CertCredential, CredFree,
-    CredIsMarshaledCredentialW, CredUIPromptForCredentialsW, CredUnmarshalCredentialW,
+    CERT_CREDENTIAL_INFO, CRED_MARSHAL_TYPE, CRED_PACK_PROTECTED_CREDENTIALS, CREDUI_FLAGS_ALWAYS_SHOW_UI,
+    CREDUI_FLAGS_DO_NOT_PERSIST, CREDUI_FLAGS_GENERIC_CREDENTIALS, CREDUI_FLAGS_REQUIRE_SMARTCARD, CREDUI_INFOW,
+    CREDUIWIN_FLAGS, CertCredential, CredFree, CredIsMarshaledCredentialW, CredUIPromptForCredentialsW,
+    CredUIPromptForWindowsCredentialsW, CredUnPackAuthenticationBufferW, CredUnmarshalCredentialW,
 };
 use windows::Win32::Security::Cryptography::{
     CERT_CONTEXT, CERT_FIND_SHA1_HASH, CERT_KEY_PROV_INFO_PROP_ID, CERT_NAME_UPN_TYPE, CRYPT_INTEGER_BLOB,
@@ -104,13 +105,13 @@ use windows::Win32::Security::Cryptography::{
 };
 use windows::Win32::Storage::FileSystem::GetLogicalDrives;
 use windows::Win32::System::Com::{
-    CONNECTDATA, CoTaskMemAlloc, DATADIR_GET, DATADIR_SET, DISPATCH_FLAGS, DISPATCH_METHOD, DISPATCH_PROPERTYGET,
-    DISPATCH_PROPERTYPUT, DISPPARAMS, DVASPECT, DVASPECT_CONTENT, DVTARGETDEVICE, EXCEPINFO, FORMATETC, IAdviseSink,
-    IConnectionPoint, IConnectionPoint_Impl, IConnectionPointContainer, IConnectionPointContainer_Impl, IDataObject,
-    IDataObject_Impl, IDispatch, IDispatch_Impl, IDispatch_Vtbl, IEnumConnectionPoints, IEnumConnectionPoints_Impl,
-    IEnumConnections, IEnumConnections_Impl, IEnumFORMATETC, IEnumFORMATETC_Impl, IEnumSTATDATA, IEnumSTATDATA_Impl,
-    IPersist_Impl, IPersistStreamInit, IPersistStreamInit_Impl, IStream, ITypeInfo, STATDATA, STGMEDIUM, STGMEDIUM_0,
-    TYMED_HGLOBAL,
+    CONNECTDATA, CoTaskMemAlloc, CoTaskMemFree, DATADIR_GET, DATADIR_SET, DISPATCH_FLAGS, DISPATCH_METHOD,
+    DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT, DISPPARAMS, DVASPECT, DVASPECT_CONTENT, DVTARGETDEVICE, EXCEPINFO,
+    FORMATETC, IAdviseSink, IConnectionPoint, IConnectionPoint_Impl, IConnectionPointContainer,
+    IConnectionPointContainer_Impl, IDataObject, IDataObject_Impl, IDispatch, IDispatch_Impl, IDispatch_Vtbl,
+    IEnumConnectionPoints, IEnumConnectionPoints_Impl, IEnumConnections, IEnumConnections_Impl, IEnumFORMATETC,
+    IEnumFORMATETC_Impl, IEnumSTATDATA, IEnumSTATDATA_Impl, IPersist_Impl, IPersistStreamInit, IPersistStreamInit_Impl,
+    IStream, ITypeInfo, STATDATA, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
@@ -3587,7 +3588,8 @@ fn domain_qualified_username(domain: &str, username: &str) -> String {
 const GATEWAY_CREDS_USERPASS: u32 = 0;
 /// `TSC_PROXY_CREDS_MODE_SMARTCARD`: smart-card authentication selected through a native prompt.
 const GATEWAY_CREDS_SMARTCARD: u32 = 1;
-/// `TSC_PROXY_CREDS_MODE_ANY`: run as password mode, the only interactive method IronRDP offers.
+/// `TSC_PROXY_CREDS_MODE_ANY`: explicit gateway credentials or shared credentials, otherwise a prompt
+/// offering every Windows credential provider, including password and smart card.
 const GATEWAY_CREDS_ANY: u32 = 4;
 /// Highest `TSC_PROXY_CREDS_MODE_*` value mstscax accepts.
 const GATEWAY_CREDS_MAX: u32 = 6;
@@ -3596,12 +3598,14 @@ const GATEWAY_CREDS_MAX: u32 = 6;
 enum GatewayCredsMode {
     UserPass,
     SmartCard,
+    Any,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GatewayPrompt {
     Password,
     SmartCard,
+    Any,
 }
 
 enum PromptedGatewayCredentials {
@@ -3615,7 +3619,8 @@ enum PromptedGatewayCredentials {
 /// sequence reach the later setters; modes IronRDP cannot honor fail here instead.
 fn gateway_creds_mode(value: u32) -> Result<GatewayCredsMode> {
     match value {
-        GATEWAY_CREDS_USERPASS | GATEWAY_CREDS_ANY => Ok(GatewayCredsMode::UserPass),
+        GATEWAY_CREDS_USERPASS => Ok(GatewayCredsMode::UserPass),
+        GATEWAY_CREDS_ANY => Ok(GatewayCredsMode::Any),
         GATEWAY_CREDS_SMARTCARD => Ok(GatewayCredsMode::SmartCard),
         // 5 (TSC_PROXY_CREDS_MODE_COOKIE) needs GatewayEncryptedAuthCookie, which is not supported.
         2..=GATEWAY_CREDS_MAX => Err(Error::new(
@@ -3658,12 +3663,14 @@ fn active_x_gateway_prompt(compatibility: &CompatibilitySettings) -> Result<Opti
     Ok(match active_x_gateway_credentials_source(compatibility)? {
         None => None,
         Some(GatewayCredsMode::SmartCard) => Some(GatewayPrompt::SmartCard),
-        Some(GatewayCredsMode::UserPass) => {
+        Some(mode @ (GatewayCredsMode::UserPass | GatewayCredsMode::Any)) => {
             let shares_server_credentials = compatibility.gateway_cred_sharing != 0;
-            if compatibility.gateway_password.is_empty() && !shares_server_credentials {
-                Some(GatewayPrompt::Password)
-            } else {
+            if !compatibility.gateway_password.is_empty() || shares_server_credentials {
                 None
+            } else if mode == GatewayCredsMode::Any {
+                Some(GatewayPrompt::Any)
+            } else {
+                Some(GatewayPrompt::Password)
             }
         }
     })
@@ -3843,7 +3850,7 @@ fn active_x_transport(
                 ));
             }
         },
-        (GatewayCredsMode::UserPass, Some(_)) => match prompted_gateway_credentials {
+        (mode @ (GatewayCredsMode::UserPass | GatewayCredsMode::Any), Some(_)) => match prompted_gateway_credentials {
             None => return Ok(None),
             Some(PromptedGatewayCredentials::Password(_, password)) if password.is_empty() => return Ok(None),
             Some(PromptedGatewayCredentials::Password(username, password)) => (
@@ -3851,6 +3858,9 @@ fn active_x_transport(
                 password,
                 None,
             ),
+            Some(PromptedGatewayCredentials::SmartCard(smart_card)) if mode == GatewayCredsMode::Any => {
+                (smart_card.username.clone(), String::new(), Some(smart_card))
+            }
             Some(PromptedGatewayCredentials::SmartCard(_)) => {
                 return Err(Error::new(
                     E_UNEXPECTED,
@@ -3858,13 +3868,13 @@ fn active_x_transport(
                 ));
             }
         },
-        (GatewayCredsMode::UserPass, None) if !compatibility.gateway_password.is_empty() => (
+        (GatewayCredsMode::UserPass | GatewayCredsMode::Any, None) if !compatibility.gateway_password.is_empty() => (
             domain_qualified_username(&compatibility.gateway_domain, &compatibility.gateway_username),
             compatibility.gateway_password.clone(),
             None,
         ),
         // GatewayCredSharing: reuse the session host credentials for the gateway.
-        (GatewayCredsMode::UserPass, None) => (
+        (GatewayCredsMode::UserPass | GatewayCredsMode::Any, None) => (
             domain_qualified_username(&settings.domain, &settings.username),
             settings
                 .password
@@ -11208,6 +11218,105 @@ impl Control {
         credentials
     }
 
+    // UNTESTED: CredUI must offer the password and smart-card providers, and a smart-card choice
+    // must unpack to a marshaled certificate credential with the PIN as the password, as documented
+    // for KERB_CERTIFICATE_LOGON. A real card and RD Gateway are needed to check this path; verify
+    // it against one when changing the prompt flags or the unpacking.
+    fn prompt_for_gateway_any_credentials(&self, endpoint: &str) -> Result<Option<PromptedGatewayCredentials>> {
+        trace_host_call("ActiveXGatewayAnyPrompt::Prompt");
+        let message = HSTRING::from(format!("Enter credentials for RD Gateway {endpoint}"));
+        let caption = HSTRING::from("IronRDP RD Gateway Credentials");
+        let prompt = CREDUI_INFOW {
+            cbSize: size_of::<CREDUI_INFOW>() as u32,
+            hwndParent: self.credential_prompt_parent(),
+            pszMessageText: PCWSTR(message.as_ptr()),
+            pszCaptionText: PCWSTR(caption.as_ptr()),
+            hbmBanner: Default::default(),
+        };
+        let mut auth_package = 0u32;
+        let mut buffer = ptr::null_mut::<c_void>();
+        let mut buffer_size = 0u32;
+        // SAFETY: prompt and the out pointers are valid locals; no input buffer is passed.
+        let result = unsafe {
+            CredUIPromptForWindowsCredentialsW(
+                Some(&prompt),
+                0,
+                &mut auth_package,
+                None,
+                0,
+                &mut buffer,
+                &mut buffer_size,
+                None,
+                CREDUIWIN_FLAGS(0),
+            )
+        };
+        if result == ERROR_CANCELLED.0 {
+            trace_host_call("ActiveXGatewayAnyPrompt::Cancelled");
+            return Ok(None);
+        }
+        if result != 0 {
+            trace_host_call("ActiveXGatewayAnyPrompt::PromptFailed");
+            return Err(Error::new(
+                E_FAIL,
+                format!("gateway credential prompt failed with Win32 error {result}"),
+            ));
+        }
+
+        let mut username = credential_prompt_buffer("", CREDUI_USERNAME_BUFFER_LENGTH);
+        let mut domain = credential_prompt_buffer("", CREDUI_USERNAME_BUFFER_LENGTH);
+        let mut password = credential_prompt_buffer("", CREDUI_PASSWORD_BUFFER_LENGTH);
+        let mut username_len = username.len() as u32;
+        let mut domain_len = domain.len() as u32;
+        let mut password_len = password.len() as u32;
+        // SAFETY: uffer holds uffer_size bytes from CredUI; each output buffer holds its length.
+        let unpacked = unsafe {
+            CredUnPackAuthenticationBufferW(
+                CRED_PACK_PROTECTED_CREDENTIALS,
+                buffer,
+                buffer_size,
+                Some(windows_core::PWSTR(username.as_mut_ptr())),
+                &mut username_len,
+                Some(windows_core::PWSTR(domain.as_mut_ptr())),
+                Some(&mut domain_len),
+                Some(windows_core::PWSTR(password.as_mut_ptr())),
+                &mut password_len,
+            )
+        };
+        // SAFETY: CredUI allocated uffer_size bytes at uffer with CoTaskMemAlloc.
+        unsafe {
+            ptr::write_bytes(buffer.cast::<u8>(), 0, buffer_size as usize);
+            CoTaskMemFree(Some(buffer));
+        }
+
+        let credentials = unpacked
+            .map_err(|error| Error::new(E_FAIL, format!("unpack gateway credentials: {error}")))
+            .and_then(|()| {
+                let text = |buffer: &[u16]| {
+                    String::from_utf16_lossy(&buffer[..buffer.iter().position(|c| *c == 0).unwrap_or(buffer.len())])
+                };
+                // SAFETY: CredUnPackAuthenticationBufferW wrote a null-terminated username.
+                if unsafe { CredIsMarshaledCredentialW(PCWSTR(username.as_ptr())) }.as_bool() {
+                    // SAFETY: as above.
+                    let card = unsafe { gateway_smart_card_from_marshaled_credential(PCWSTR(username.as_ptr())) }?;
+                    trace_host_call("ActiveXGatewayAnyPrompt::CardSelected");
+                    return Ok(PromptedGatewayCredentials::SmartCard(Box::new(
+                        GwSmartCardCredentials {
+                            pin: text(&password),
+                            ..card
+                        },
+                    )));
+                }
+                let domain = text(&domain);
+                let username = domain_qualified_username(&domain, &text(&username));
+                trace_host_call("ActiveXGatewayAnyPrompt::CredentialsAccepted");
+                Ok(PromptedGatewayCredentials::Password(username, text(&password)))
+            });
+        username.fill(0);
+        domain.fill(0);
+        password.fill(0);
+        credentials.map(Some)
+    }
+
     fn native_mstsc_server_from_host_ui(&self) -> Option<String> {
         let activex_window = self.activex_window.get();
         if activex_window.0.is_null() {
@@ -12645,6 +12754,12 @@ impl Control {
                     return Ok(());
                 };
                 Some(PromptedGatewayCredentials::Password(username, password))
+            }
+            Some((GatewayPrompt::Any, endpoint, _)) => {
+                let Some(credentials) = self.prompt_for_gateway_any_credentials(&endpoint)? else {
+                    return Ok(());
+                };
+                Some(credentials)
             }
             Some((GatewayPrompt::SmartCard, endpoint, _)) => {
                 let Some(smart_card) = self.prompt_for_gateway_smart_card(&endpoint)? else {
@@ -19944,7 +20059,7 @@ mod tests {
     use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
     use ironrdp_pdu::rdp::capability_sets::{CodecProperty, client_codecs_capabilities};
     use windows::Win32::System::Com::{
-        CoTaskMemFree, IAdviseSink_Impl, IMoniker, IPersist, STREAM_SEEK_SET, StructuredStorage::CreateStreamOnHGlobal,
+        IAdviseSink_Impl, IMoniker, IPersist, STREAM_SEEK_SET, StructuredStorage::CreateStreamOnHGlobal,
     };
     use windows::Win32::System::Ole::{OLECLOSE_NOSAVE, ReleaseStgMedium};
     use windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
@@ -21071,7 +21186,7 @@ mod tests {
     }
 
     #[test]
-    fn gateway_creds_source_any_signs_in_with_a_password_and_others_fail_at_connect() {
+    fn gateway_creds_source_any_signs_in_with_a_password_or_card_and_others_fail_at_connect() {
         let (settings, mut compatibility) = gateway_test_settings();
         compatibility.gateway_creds_source = GATEWAY_CREDS_ANY;
         assert_eq!(active_x_gateway_prompt(&compatibility).expect("ANY is supported"), None);
@@ -21083,8 +21198,41 @@ mod tests {
         compatibility.gateway_cred_sharing = 0;
         assert_eq!(
             active_x_gateway_prompt(&compatibility).expect("ANY is supported"),
-            Some(GatewayPrompt::Password)
+            Some(GatewayPrompt::Any)
         );
+        let (_, username, password, smart_card) = gateway_test_transport(
+            &settings,
+            &compatibility,
+            Some(PromptedGatewayCredentials::Password(
+                "GATEWAY\\prompted-user".to_owned(),
+                "prompted-password".to_owned(),
+            )),
+        );
+        assert_eq!(username, "GATEWAY\\prompted-user");
+        assert_eq!(password, "prompted-password");
+        assert!(smart_card.is_none());
+        let (_, username, password, smart_card) = gateway_test_transport(
+            &settings,
+            &compatibility,
+            Some(PromptedGatewayCredentials::SmartCard(Box::new(
+                gateway_test_smart_card(),
+            ))),
+        );
+        assert_eq!(username, "user@example.test");
+        assert!(password.is_empty());
+        assert_eq!(smart_card.expect("ANY accepts a smart card").pin, "1234");
+        let cancelled = active_x_transport(&settings, &compatibility, None).expect("cancellation is not an error");
+        assert!(cancelled.is_none());
+
+        compatibility.gateway_creds_source = GATEWAY_CREDS_USERPASS;
+        let wrong_kind = active_x_transport(
+            &settings,
+            &compatibility,
+            Some(PromptedGatewayCredentials::SmartCard(Box::new(
+                gateway_test_smart_card(),
+            ))),
+        );
+        assert_eq!(wrong_kind.err().map(|error| error.code()), Some(E_UNEXPECTED));
 
         for value in [2, 3, 5, 6] {
             compatibility.gateway_creds_source = value;

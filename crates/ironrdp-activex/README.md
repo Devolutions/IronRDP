@@ -756,9 +756,9 @@ In password mode, a non-empty `GatewayPassword` signs in with `GatewayDomain\Gat
 Without one, `GatewayCredSharing` (default 1) reuses the RDP credentials, and 0 shows a gateway credential prompt; cancelling it does not connect.
 `GatewayCredSharing` accepts only 0 and 1.
 Smart-card mode shows a Windows smart-card prompt, then signs in with the selected certificate's UPN and PIN through the Windows smart-card provider.
-The Kerberos KDC comes from the `SSPI_KDC_URL` environment variable.
+Kerberos finds the KDC for the user's realm from `SSPI_KDC_URL_<REALM>` or `SSPI_KDC_URL`, then the Windows Kerberos domain registry, then DNS SRV records; a gateway KDC proxy is not supported.
 `GatewayCredsSource` stores every mstscax value from 0 through 6; larger values return `E_INVALIDARG`.
-`TSC_PROXY_CREDS_MODE_ANY` (4) signs in like password mode.
+`TSC_PROXY_CREDS_MODE_ANY` (4) uses explicit or shared credentials like password mode; otherwise its prompt offers every Windows credential provider, so the user can sign in with a password or a smart card.
 Sources 2, 3, 5 and 6 fail the connection with `E_NOTIMPL`; 5 needs `GatewayEncryptedAuthCookie`, which is not supported.
 `GatewayProfileUsageMethod` stores 0 and 1 like mstscax, but IronRDP reads no gateway profile and always uses the explicit gateway settings.
 `GatewayUserSelectedCredsSource`, `GatewayEncryptedAuthCookie`, its size, and the system-default gateway-policy mode return `E_NOTIMPL` rather than silently changing authentication or routing behavior.
