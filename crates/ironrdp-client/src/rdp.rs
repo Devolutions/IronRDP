@@ -130,6 +130,42 @@ pub enum RailExecuteFailureReason {
 /// [MS-RDPEI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpei/deb1ca39-344a-467a-b9d4-dfe196b46c9d
 pub const RDPEI_MAX_TOUCH_CONTACTS: u16 = 10;
 
+/// The selection or caret of the focused remote edit control, or the control itself until the
+/// server reports its selection, in the server's screen coordinates, which place RemoteApp windows
+/// in window orders.
+///
+/// [MS-RDPETXT] gives the bounds as unsigned integers; they are read as signed here because a
+/// monitor left of or above the primary one has negative screen coordinates.
+///
+/// [MS-RDPETXT]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpetxt/
+#[cfg(feature = "text-input")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextInputArea {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[cfg(feature = "text-input")]
+impl TextInputArea {
+    /// The area of an MS-RDPETXT `TextInputRect`, measured as a Windows `RECT`: the width is the
+    /// right edge minus the left one.
+    ///
+    /// An inverted rectangle has no width or height.
+    pub fn from_bounds(left: u32, top: u32, right: u32, bottom: u32) -> Self {
+        let (left, top) = (left.cast_signed(), top.cast_signed());
+        let (right, bottom) = (right.cast_signed(), bottom.cast_signed());
+        let extent = |from: i32, to: i32| to.checked_sub(from).and_then(|extent| u32::try_from(extent).ok());
+        Self {
+            x: left,
+            y: top,
+            width: extent(left, right).unwrap_or(0),
+            height: extent(top, bottom).unwrap_or(0),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum RdpOutputEvent {
     /// Connection negotiation and activation have completed.
@@ -343,6 +379,12 @@ pub enum RdpOutputEvent {
     /// Save the settings so that the next connection restores them.
     #[cfg(feature = "multipoint")]
     MultipointSettingsChanged,
+    /// Where the focused remote edit control takes text changed, or no remote edit control has
+    /// focus any longer (`None`), as the server reports it over the MS-RDPETXT text input channels.
+    ///
+    /// A local input method places its composition and candidate windows over this area.
+    #[cfg(feature = "text-input")]
+    TextInputArea(Option<TextInputArea>),
     Terminated(SessionResult<GracefulDisconnectReason>),
 }
 
@@ -4815,6 +4857,9 @@ async fn active_session(
     let rail_support_level = connection_result.rail_support_level;
     let mut image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
     let mut desktop_update_extent = None;
+    // The text input area last reported to the front end.
+    #[cfg(feature = "text-input")]
+    let mut text_input_area = None;
 
     // We retain the factory to drive the Deactivation-Reactivation Sequence locally.
     let activation_factory = connection_result.activation_factory;
@@ -5621,6 +5666,23 @@ async fn active_session(
         if crate::text_input::flush(&mut active_stage, &mut iteration.outputs, &mut iteration.dvc_batch)? {
             // Text input replies travel on their own channel, whatever produced the iteration.
             iteration.reply_tunnel = None;
+        }
+
+        // UNTESTED: that a change of the area reaches the front end once, after the PDUs that
+        // made it; only the area itself is tested.
+        #[cfg(feature = "text-input")]
+        {
+            let area = crate::text_input::area(&active_stage);
+            if area != text_input_area {
+                text_input_area = area;
+                if !send_active_output_event(output_event_sender, RdpOutputEvent::TextInputArea(area), close_receiver)
+                    .await?
+                {
+                    return Ok(RdpControlFlow::TerminatedGracefully(
+                        GracefulDisconnectReason::UserInitiated,
+                    ));
+                }
+            }
         }
 
         if shutting_down {

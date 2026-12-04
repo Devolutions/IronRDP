@@ -4,7 +4,7 @@
 //! [`CLIENT_TO_SERVER_CHANNEL_NAME`], so both processors share one [`TextInputServer`]:
 //! [`ClientToServerChannel`] hands it client PDUs, and the PDUs it queues leave through
 //! [`ServerToClientChannel`], when that channel opens and then whenever the server drains
-//! [`ServerToClientChannel::pending_messages`].
+//! [`ServerToClientChannel::pending_messages`] or [`TextInputServer::pending_messages`].
 //!
 //! The application behind the text input objects, which acknowledges operations and reports
 //! focus and text changes, is the [`TextInputServerHandler`].
@@ -37,6 +37,8 @@ pub struct TextInputServer {
     version_major: u32,
     version_minor: u32,
     client_version: Option<(u32, u32)>,
+    /// The open server-to-client channel.
+    channel_id: Option<u32>,
     handler: Box<dyn TextInputServerHandler>,
     /// INVARIANT: `pending.len() <= MAX_PENDING_PDUS`.
     pending: Vec<ServerPdu>,
@@ -50,6 +52,7 @@ impl TextInputServer {
             version_major: 1,
             version_minor: 0x0000_0002,
             client_version: None,
+            channel_id: None,
             handler,
             pending: Vec::new(),
         }
@@ -78,6 +81,27 @@ impl TextInputServer {
         self.client_version.map_or(PduLayout::BASE, |client_version| {
             PduLayout::negotiated((self.version_major, self.version_minor), client_version)
         })
+    }
+
+    /// Identifier of the server-to-client channel, while it is open.
+    pub fn channel_id(&self) -> Option<u32> {
+        self.channel_id
+    }
+
+    /// Encodes the PDUs queued for the client, for the channel [`Self::channel_id`] names, or
+    /// nothing while that channel is closed.
+    ///
+    /// Lets an embedder that no longer holds [`ServerToClientChannel`], as when the server owns
+    /// the processor, send the PDUs it queues with [`Self::send`].
+    pub fn pending_messages(&mut self) -> PduResult<Vec<SvcMessage>> {
+        let Some(channel_id) = self.channel_id else {
+            return Ok(Vec::new());
+        };
+        let messages = take_dvc_messages(self);
+        if messages.is_empty() {
+            return Ok(Vec::new());
+        }
+        encode_dvc_messages(channel_id, messages, ChannelFlags::empty()).map_err(|error| encode_err!(error))
     }
 
     /// Queues `pdu` for the client, unless [`MAX_PENDING_PDUS`] PDUs are queued already.
@@ -127,6 +151,7 @@ impl core::fmt::Debug for TextInputServer {
             .field("version_major", &self.version_major)
             .field("version_minor", &self.version_minor)
             .field("client_version", &self.client_version)
+            .field("channel_id", &self.channel_id)
             .field("pending", &self.pending.len())
             .finish_non_exhaustive()
     }
@@ -136,15 +161,11 @@ impl core::fmt::Debug for TextInputServer {
 #[derive(Debug)]
 pub struct ServerToClientChannel {
     server: SharedTextInputServer,
-    channel_id: Option<u32>,
 }
 
 impl ServerToClientChannel {
     pub fn new(server: SharedTextInputServer) -> Self {
-        Self {
-            server,
-            channel_id: None,
-        }
+        Self { server }
     }
 
     pub fn server(&self) -> &SharedTextInputServer {
@@ -153,14 +174,7 @@ impl ServerToClientChannel {
 
     /// Encodes the PDUs queued for the client, or nothing while the channel is closed.
     pub fn pending_messages(&mut self) -> PduResult<Vec<SvcMessage>> {
-        let Some(channel_id) = self.channel_id else {
-            return Ok(Vec::new());
-        };
-        let messages = take_dvc_messages(&mut lock(&self.server));
-        if messages.is_empty() {
-            return Ok(Vec::new());
-        }
-        encode_dvc_messages(channel_id, messages, ChannelFlags::empty()).map_err(|error| encode_err!(error))
+        lock(&self.server).pending_messages()
     }
 }
 
@@ -172,9 +186,9 @@ impl DvcProcessor for ServerToClientChannel {
     }
 
     fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
-        self.channel_id = Some(channel_id);
         debug!(channel_id, "Text input server-to-client channel started");
         let mut server = lock(&self.server);
+        server.channel_id = Some(channel_id);
         server.client_version = None;
         // The server announces its version first ([1.7] Versioning and Capability Negotiation).
         let mut messages: Vec<DvcMessage> = vec![Box::new(server.version_pdu())];
@@ -192,8 +206,9 @@ impl DvcProcessor for ServerToClientChannel {
     }
 
     fn close(&mut self, _channel_id: u32) {
-        self.channel_id = None;
-        lock(&self.server).take_pending();
+        let mut server = lock(&self.server);
+        server.channel_id = None;
+        server.take_pending();
         debug!("Text input server-to-client channel closed");
     }
 }

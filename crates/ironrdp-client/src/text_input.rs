@@ -9,8 +9,11 @@ use std::sync::{Arc, PoisonError};
 
 use ironrdp_dvc::{DrdynvcClient, DvcMessageBatch};
 use ironrdp_rdpetxt::client::{ClientToServerChannel, ServerToClientChannel, TextInputClient};
+use ironrdp_rdpetxt::pdu::TextInputRect;
 use ironrdp_session::{ActiveStage, ActiveStageOutput, SessionResult};
 use tracing::{debug, warn};
+
+use crate::rdp::TextInputArea;
 
 /// Registers both text input channels around one shared client.
 pub(crate) fn attach(drdynvc: DrdynvcClient) -> DrdynvcClient {
@@ -100,4 +103,24 @@ fn pending_batch(active_stage: &mut ActiveStage) -> Option<DvcMessageBatch> {
             None
         }
     }
+}
+
+/// Where the focused remote edit control takes text, or `None` while no remote edit control has
+/// focus.
+pub(crate) fn area(active_stage: &ActiveStage) -> Option<TextInputArea> {
+    let channel = active_stage.get_dvc::<ServerToClientChannel>()?;
+    let client = channel
+        .processor()
+        .client()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    client.focused_edit_control().map(|focus| {
+        let TextInputRect {
+            left,
+            top,
+            right,
+            bottom,
+        } = focus.text_input_bounds();
+        TextInputArea::from_bounds(left, top, right, bottom)
+    })
 }

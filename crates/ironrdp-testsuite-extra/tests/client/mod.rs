@@ -15,4 +15,5 @@ mod rail;
 mod rdstls_redirection;
 mod remote_guard;
 mod telemetry;
+mod text_input;
 mod viewer_rail;

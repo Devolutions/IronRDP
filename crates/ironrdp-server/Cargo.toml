@@ -42,6 +42,8 @@ usb = ["dep:ironrdp-rdpeusb", "dep:ironrdp-usb"]
 # bitmap codec fallback (e.g., RemoteFX-only or H.264-capable clients) don't
 # pay the extra build cost.
 nscodec = ["dep:ironrdp-nscodec"]
+# MS-RDPETXT text input channels, through `TextInputServerHandle`.
+text-input = ["dep:ironrdp-rdpetxt"]
 
 # Internal (PRIVATE!) features used to aid testing.
 # Don't rely on these whatsoever. They may disappear at any time.
@@ -73,6 +75,7 @@ ironrdp-rdpdr = { path = "../ironrdp-rdpdr", version = "0.9" } # public
 ironrdp-rdpsnd = { path = "../ironrdp-rdpsnd", version = "0.11" } # public
 ironrdp-rdpei = { path = "../ironrdp-rdpei", version = "0.3" } # public
 ironrdp-rdpeai = { path = "../ironrdp-rdpeai", version = "0.2" } # public
+ironrdp-rdpetxt = { path = "../ironrdp-rdpetxt", version = "0.1", optional = true } # public
 ironrdp-rdpeusb = { path = "../ironrdp-rdpeusb", version = "0.2", optional = true }
 ironrdp-usb = { path = "../ironrdp-usb", version = "0.1", optional = true }
 ironrdp-rdpemt = { path = "../ironrdp-rdpemt", version = "0.1" } # public

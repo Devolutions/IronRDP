@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 #[cfg(windows)]
 use ironrdp::client::rail::RailInputEvent;
+use ironrdp::client::rdp::TextInputArea;
 use ironrdp::input::MousePosition;
 use ironrdp::pdu::geometry::ExclusiveRectangle;
 use ironrdp::pdu::window::{
@@ -142,6 +143,12 @@ impl RailWindowModel {
     /// as they do on the server.
     pub fn activates_on_open(&self) -> bool {
         self.extended_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) == 0
+    }
+
+    /// Where a point of the server's screen, in the coordinates window orders place windows with,
+    /// lies relative to this window's top-left corner, which its local window shows 1:1.
+    pub fn window_relative(&self, x: i32, y: i32) -> (i32, i32) {
+        (x.saturating_sub(self.x), y.saturating_sub(self.y))
     }
 }
 
@@ -906,6 +913,24 @@ impl RailWindows {
 
     pub(crate) fn local_ime(&self) -> bool {
         self.local_ime
+    }
+
+    /// Places the local input method's composition and candidate windows of a RemoteApp window
+    /// over `area`, given in the server's screen coordinates.
+    pub(crate) fn set_ime_cursor_area(&self, window_id: u32, area: TextInputArea) {
+        let Some(window) = self.windows.get(&window_id) else {
+            return;
+        };
+        let Some(local) = window.local.as_ref() else {
+            return;
+        };
+        let (x, y) = window.model.window_relative(area.x, area.y);
+        // A caret is often reported as an empty rectangle, which the input method would not keep
+        // clear of its windows.
+        local.window.set_ime_cursor_area(
+            PhysicalPosition::new(x, y),
+            PhysicalSize::new(area.width.max(1), area.height.max(1)),
+        );
     }
 
     /// Applies decoded windowing orders, creating, updating and closing local windows.

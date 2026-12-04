@@ -104,9 +104,20 @@ pub struct FocusedEditControl {
     /// Selection, or caret when empty, as last reported by the server or set by
     /// [`TextInputClient::commit_text`].
     pub selection: EditControlRange,
+    /// Bounding box of the selection, or of the caret when the selection is empty, from the last
+    /// `RDPTXT_GEOMETRY_CHANGED_PDU` for this control ([2.2.2.39]); `None` until one arrives.
+    ///
+    /// [2.2.2.39]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpetxt/
+    pub range_bounds: Option<TextInputRect>,
 }
 
 impl FocusedEditControl {
+    /// Where an input method places its composition and candidate windows: the selection or caret
+    /// bounds once the server reported them, else the bounds of the control.
+    pub fn text_input_bounds(&self) -> TextInputRect {
+        self.range_bounds.unwrap_or(self.bounds)
+    }
+
     fn is(&self, text_input_client_id: u32, edit_control_id: u32) -> bool {
         self.text_input_client_id == text_input_client_id && self.info.id == edit_control_id
     }
@@ -340,6 +351,7 @@ impl TextInputClient {
                         info: focus.edit_info,
                         bounds: focus.control_bounds,
                         selection: EditControlRange::default(),
+                        range_bounds: None,
                     });
                 } else {
                     if self
@@ -429,6 +441,7 @@ impl TextInputClient {
             ServerPdu::GeometryChanged(geometry) => {
                 if let Some(focus) = self.focused_control(geometry.text_input_client_id, geometry.edit_control_id) {
                     focus.bounds = geometry.control_bounds;
+                    focus.range_bounds = Some(geometry.range_bounds);
                 }
             }
             ServerPdu::CompositionTerminated(termination) => self.acknowledge_control(
