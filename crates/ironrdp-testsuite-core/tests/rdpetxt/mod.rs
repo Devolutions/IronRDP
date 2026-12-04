@@ -9,13 +9,13 @@ use ironrdp_rdpetxt::pdu::{
     CandidateList, CharacterEventPdu, ClientOptions, ClientPdu, CompositionTerminatedPdu,
     ControlConversionModeUpdatedPdu, CoreInputProfile, CoreInputViewOcclusion, DoReconversionPdu, EditControlFocusPdu,
     EditControlInfo, EditControlRange, FocusDepartCompletedPdu, FocusNavigatingEventPdu, GeometryChangedPdu, Guid,
-    HostFocusPdu, HotKeyRegistrationData, HotKeyRegistrationPdu, InputProfileChangedPdu, KeyEventHostInfo,
-    KeyEventPayloadPdu, NavigateFocusCompleteInfo, NavigateFocusInfo, NotifyClientVersionPdu, NotifyServerVersionPdu,
-    OccludingViewsPdu, OcclusionList, PduLayout, ReconversionCandidatesPdu, RefreshClientPdu,
+    HostFocusPdu, HostForegroundPdu, HotKeyRegistrationData, HotKeyRegistrationPdu, InputProfileChangedPdu,
+    KeyEventHostInfo, KeyEventPayloadPdu, NavigateFocusCompleteInfo, NavigateFocusInfo, NotifyClientVersionPdu,
+    NotifyServerVersionPdu, OccludingViewsPdu, OcclusionList, PduLayout, ReconversionCandidatesPdu, RefreshClientPdu,
     RegisterRemoteEditControlPdu, RegisterRemoteKeyTargetPdu, ReportClientOptionsPdu, SelectionChangedPdu, ServerPdu,
     TextChangedPdu, TextFormat, TextInputHostSettings, TextInputRect, TextString, UndoPendingKeyEventsPdu,
-    UnregisterRemoteEditControlPdu, UpdateFormatPdu, UpdateInputProfilePdu, UpdateModePdu, UpdateTextAndSelectionPdu,
-    UpdateTextPdu,
+    UnregisterRemoteEditControlPdu, UnregisterRemoteKeyTargetPdu, UpdateFormatPdu, UpdateInputProfilePdu,
+    UpdateModePdu, UpdateTextAndSelectionPdu, UpdateTextPdu,
 };
 use ironrdp_rdpetxt::server::{self, TextInputServer, TextInputServerHandler};
 use ironrdp_rdpetxt::{MAX_PENDING_PDUS, QueueFull};
@@ -1417,18 +1417,29 @@ fn update_modes(pdus: &[ClientPdu]) -> Vec<UpdateModePdu> {
         .collect()
 }
 
+fn geometry_tracking_channels() -> (client::ServerToClientChannel, client::ClientToServerChannel) {
+    client_channels(TextInputConfig {
+        geometry_tracking: true,
+        ..TextInputConfig::default()
+    })
+}
+
+fn host_foreground(object_id: u32) -> ServerPdu {
+    ServerPdu::HostForeground(HostForegroundPdu {
+        object_id,
+        window_instance_id: 0,
+    })
+}
+
 // oracle: spec MS-RDPETXT §2.2.2.19 (LayoutChangeTracking, SelectionTracking cause geometry changes)
 #[test]
 fn geometry_tracking_client_asks_for_it_as_each_control_gains_focus() {
-    let config = TextInputConfig {
-        geometry_tracking: true,
-        ..TextInputConfig::default()
-    };
-    let (mut server_to_client, mut client_to_server) = client_channels(config);
+    let (mut server_to_client, mut client_to_server) = geometry_tracking_channels();
     receive(
         &mut server_to_client,
         &[
             register_key_target(5, 7),
+            host_foreground(5),
             focus_gain_with_bounds(7, 2, rect(100, 200, 400, 230)),
         ],
     );
@@ -1449,6 +1460,53 @@ fn geometry_tracking_client_asks_for_it_as_each_control_gains_focus() {
     assert_eq!(update.features, 0x0000_000C);
     assert!(update.enabled);
     assert_ne!(update.operation_id, 0);
+}
+
+// oracle: spec MS-RDPETXT §2.2.2.19 (textInputHostId is the foreground TextInputHost), §2.2.2.34
+#[test]
+fn geometry_tracking_addresses_the_foreground_key_target() {
+    let (mut server_to_client, mut client_to_server) = geometry_tracking_channels();
+    receive(
+        &mut server_to_client,
+        &[
+            register_key_target(5, 7),
+            register_key_target(6, 7),
+            host_focus(5, 0, true),
+            host_foreground(6),
+            focus_gain_with_bounds(7, 2, rect(100, 200, 400, 230)),
+        ],
+    );
+
+    let hosts: Vec<u32> = update_modes(&sent(&mut client_to_server))
+        .iter()
+        .map(|update| update.text_input_host_id)
+        .collect();
+
+    assert_eq!(hosts, [6]);
+}
+
+// oracle: mutant keeping the foreground key target after the server unregisters it
+#[test]
+fn geometry_tracking_falls_back_to_the_focused_key_target() {
+    let (mut server_to_client, mut client_to_server) = geometry_tracking_channels();
+    receive(
+        &mut server_to_client,
+        &[
+            register_key_target(5, 7),
+            register_key_target(6, 7),
+            host_foreground(6),
+            ServerPdu::UnregisterRemoteKeyTarget(UnregisterRemoteKeyTargetPdu { object_id: 6 }),
+            host_focus(5, 0, true),
+            focus_gain_with_bounds(7, 2, rect(100, 200, 400, 230)),
+        ],
+    );
+
+    let hosts: Vec<u32> = update_modes(&sent(&mut client_to_server))
+        .iter()
+        .map(|update| update.text_input_host_id)
+        .collect();
+
+    assert_eq!(hosts, [5]);
 }
 
 // oracle: mutant asking for geometry tracking without the configuration

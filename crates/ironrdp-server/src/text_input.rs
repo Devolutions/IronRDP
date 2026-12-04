@@ -90,18 +90,18 @@ impl TextInputServerHandle {
         if messages.is_empty() {
             return Ok(());
         }
-        let batch = dvc::DvcMessageBatch::try_new(channel.channel_id, messages)
+        let batch = dvc::DvcMessageBatch::try_new(channel.channel_id(), messages)
             .map_err(|error| ServerError::reason("batch text input PDUs", error.to_string()))?;
         let (completion, done) = oneshot::channel();
-        let server = Arc::clone(&self.server);
         events
             .send(ServerEvent::DynamicChannelWithCompletion {
                 batch,
                 completion,
                 permit,
                 // A reopened channel answers another version exchange, and the next connection
-                // reuses channel IDs, so the batch belongs to the channel it was encoded for.
-                is_current: Box::new(move || lock(&server).open_channel() == Some(channel)),
+                // reuses channel IDs, so the batch belongs to the opening it was encoded for. The
+                // check reads an atomic counter: the predicate must not block the connection loop.
+                is_current: Box::new(move || channel.is_current()),
             })
             .map_err(|_closed| ServerError::channel("send text input PDUs"))?;
         // A closed receiver means the batch was discarded; the server's queue for the next

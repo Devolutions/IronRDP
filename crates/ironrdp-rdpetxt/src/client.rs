@@ -160,6 +160,10 @@ pub struct TextInputClient {
     /// gained focus, before the server reported the loss itself.
     folded_host_losses: BTreeSet<u32>,
     focused_host: Option<u32>,
+    /// The key target last reported in the foreground (`RDPTXT_HOST_FOREGROUND_PDU`, [2.2.2.34]).
+    ///
+    /// [2.2.2.34]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpetxt/
+    foreground_host: Option<u32>,
     focus: Option<FocusedEditControl>,
     /// INVARIANT: never zero, which the PDUs without an operation identifier carry.
     next_operation_id: u32,
@@ -179,6 +183,7 @@ impl TextInputClient {
             folded_control_losses: BTreeSet::new(),
             folded_host_losses: BTreeSet::new(),
             focused_host: None,
+            foreground_host: None,
             focus: None,
             next_operation_id: 1,
             pending: Vec::new(),
@@ -320,7 +325,11 @@ impl TextInputClient {
                 if self.focused_host == Some(target.object_id) {
                     self.focused_host = None;
                 }
+                if self.foreground_host == Some(target.object_id) {
+                    self.foreground_host = None;
+                }
             }
+            ServerPdu::HostForeground(host) => self.foreground_host = Some(host.object_id),
             ServerPdu::RegisterRemoteEditControl(control) => {
                 let key = (control.text_input_client_id, control.edit_control_id);
                 if !self.edit_controls.contains_key(&key) && self.edit_controls.len() == MAX_EDIT_CONTROLS {
@@ -524,6 +533,7 @@ impl TextInputClient {
         self.folded_control_losses.clear();
         self.folded_host_losses.clear();
         self.focused_host = None;
+        self.foreground_host = None;
         self.focus = None;
     }
 
@@ -604,16 +614,13 @@ impl TextInputClient {
     }
 
     /// Asks the server to report where the edit control and its selection move.
+    ///
+    /// [2.2.2.19]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpetxt/
     fn track_geometry(&mut self, text_input_client_id: u32, edit_control_id: u32) -> Result<(), QueueFull> {
-        // The key target whose text target is the control's text input client, else the focused
-        // one.
-        // UNTESTED: no live server confirms which host identifier it expects here.
-        let text_input_host_id = self
-            .key_targets
-            .iter()
-            .find_map(|(&host, &text_target)| (text_target == text_input_client_id).then_some(host))
-            .or(self.focused_host)
-            .unwrap_or(0);
+        // The update addresses the foreground key target ([2.2.2.19]); before the server reports
+        // one, the focused key target is the best guess.
+        // UNTESTED: no live server confirms that it accepts the focused key target in its place.
+        let text_input_host_id = self.foreground_host.or(self.focused_host).unwrap_or(0);
         let operation_id = self.next_operation_id();
         self.send(UpdateModePdu {
             text_input_host_id,
@@ -654,6 +661,7 @@ impl core::fmt::Debug for TextInputClient {
             .field("config", &self.config)
             .field("server_version", &self.server_version)
             .field("focused_host", &self.focused_host)
+            .field("foreground_host", &self.foreground_host)
             .field("focus", &self.focus)
             .field("pending", &self.pending.len())
             .finish_non_exhaustive()

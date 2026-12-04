@@ -8,12 +8,13 @@
 //!
 //! A server that keeps one [`TextInputServer`] across connections makes the processors of each
 //! connection with [`channels`]: the processors of an earlier connection then no longer change the
-//! shared state, and [`OpenChannel`] tells a channel opened on one connection from the same channel
-//! ID reused by the next.
+//! shared state, and [`OpenChannel`] tells one opening of the channel from a later one, as when
+//! the next connection reuses its channel ID.
 //!
 //! The application behind the text input objects, which acknowledges operations and reports
 //! focus and text changes, is the [`TextInputServerHandler`].
 
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ironrdp_core::impl_as_any;
@@ -37,15 +38,30 @@ pub trait TextInputServerHandler: Send {
 /// Server state shared by both text input channel processors.
 pub type SharedTextInputServer = Arc<Mutex<TextInputServer>>;
 
-/// The server-to-client channel as opened on one connection.
+/// One opening of the server-to-client channel.
 ///
 /// Channel IDs start over with each connection, so the ID alone does not tell whether a batch
 /// encoded for the channel still belongs to it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct OpenChannel {
-    /// The connection, counted by [`channels`].
-    pub connection: u64,
-    pub channel_id: u32,
+    channel_id: u32,
+    /// The value of `openings` while this opening lasts.
+    opening: u64,
+    openings: Arc<AtomicU64>,
+}
+
+impl OpenChannel {
+    pub fn channel_id(&self) -> u32 {
+        self.channel_id
+    }
+
+    /// True while this opening lasts: the channel has not closed or opened again, and no other
+    /// connection has started since.
+    ///
+    /// Reads an atomic counter, so it never waits on the [`SharedTextInputServer`] lock.
+    pub fn is_current(&self) -> bool {
+        self.openings.load(Ordering::Acquire) == self.opening
+    }
 }
 
 /// Server protocol state for MS-RDPETXT.
@@ -57,6 +73,9 @@ pub struct TextInputServer {
     connection: u64,
     /// The open server-to-client channel of that connection.
     channel_id: Option<u32>,
+    /// Advances whenever the channel opens or closes and when another connection starts, so that
+    /// [`OpenChannel::is_current`] tells openings apart without the lock.
+    openings: Arc<AtomicU64>,
     handler: Box<dyn TextInputServerHandler>,
     /// INVARIANT: `pending.len() <= MAX_PENDING_PDUS`.
     pending: Vec<ServerPdu>,
@@ -72,6 +91,7 @@ impl TextInputServer {
             client_version: None,
             connection: 0,
             channel_id: None,
+            openings: Arc::new(AtomicU64::new(0)),
             handler,
             pending: Vec::new(),
         }
@@ -107,12 +127,19 @@ impl TextInputServer {
         self.channel_id
     }
 
-    /// The server-to-client channel and the connection it is open on, while it is open.
+    /// The current opening of the server-to-client channel, while it is open.
     pub fn open_channel(&self) -> Option<OpenChannel> {
         self.channel_id.map(|channel_id| OpenChannel {
-            connection: self.connection,
             channel_id,
+            opening: self.openings.load(Ordering::Acquire),
+            openings: Arc::clone(&self.openings),
         })
+    }
+
+    /// Sets the open channel, which ends any opening before it.
+    fn set_channel(&mut self, channel_id: Option<u32>) {
+        self.channel_id = channel_id;
+        self.openings.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Encodes the PDUs queued for the client, for the channel [`Self::channel_id`] names, or
@@ -167,7 +194,7 @@ impl TextInputServer {
     /// the PDUs still queued for it are dropped.
     fn begin_connection(&mut self) -> u64 {
         self.connection = self.connection.wrapping_add(1);
-        self.channel_id = None;
+        self.set_channel(None);
         self.client_version = None;
         self.pending.clear();
         self.connection
@@ -257,7 +284,7 @@ impl DvcProcessor for ServerToClientChannel {
             return Ok(Vec::new());
         }
         debug!(channel_id, "Text input server-to-client channel started");
-        server.channel_id = Some(channel_id);
+        server.set_channel(Some(channel_id));
         server.client_version = None;
         // The server announces its version first ([1.7] Versioning and Capability Negotiation).
         let mut messages: Vec<DvcMessage> = vec![Box::new(server.version_pdu())];
@@ -280,7 +307,7 @@ impl DvcProcessor for ServerToClientChannel {
             debug!(channel_id, "Ignoring the close of a text input channel no longer open");
             return;
         }
-        server.channel_id = None;
+        server.set_channel(None);
         server.take_pending();
         debug!(channel_id, "Text input server-to-client channel closed");
     }
