@@ -13,7 +13,7 @@ fn parse_plugin_dlls(value: &str) -> Result<Vec<PluginRegistration>> {
 
     let mut plugins = Vec::new();
     for entry in value.split(',') {
-        if !(plugins.len() < MAX_ACTIVEX_DVC_PLUGINS) || entry.is_empty() {
+        if MAX_ACTIVEX_DVC_PLUGINS <= plugins.len() || entry.is_empty() {
             return Err(Error::from_hresult(E_INVALIDARG));
         }
         let (path, class_id) = if let Some((path, class)) = entry.rsplit_once(":{") {

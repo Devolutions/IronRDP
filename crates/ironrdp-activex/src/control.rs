@@ -3351,6 +3351,9 @@ unsafe extern "system" fn advanced_put_enable_auto_reconnect(this: *mut c_void, 
     if settings.connection_settings_sealed {
         return E_FAIL;
     }
+    if value != VARIANT_FALSE.0 && settings.extended.remote_guard_mode.is_enabled() {
+        return E_NOTIMPL;
+    }
     settings.enable_auto_reconnect = value != VARIANT_FALSE.0;
     S_OK
 }
@@ -3422,6 +3425,12 @@ fn apply_rpc_config(
 ) {
     let connector = config.connector();
     compatibility.enable_credssp = Some(connector.enable_credssp);
+    compatibility.extended.remote_guard_mode = config.remote_guard_mode();
+    compatibility.extended.restricted_logon = config.restricted_admin();
+    compatibility.udp_transport = config.udp_transport_enabled();
+    if config.remote_guard_mode().is_enabled() {
+        compatibility.enable_auto_reconnect = false;
+    }
     compatibility.enable_tls = Some(connector.enable_tls);
     compatibility.compression = Some(connector.compression_type.is_some());
     compatibility.bitmap_persistence = config.channels().egfx_persistent_cache.is_some();
@@ -12530,6 +12539,12 @@ impl Control {
                 );
             }
         };
+        if config.vm_id().is_some() || config.channels().usb.is_some() {
+            return ironrdp_agent::ipc::Response::typed_error(
+                ironrdp_agent::ipc::AgentErrorCategory::InvalidRequest,
+                "VMConnect and USB redirection must be configured through the ActiveX COM interfaces",
+            );
+        }
         if let Transport::RDCleanPath(rdcleanpath) = config.transport()
             && !matches!(rdcleanpath.url.scheme(), "ws" | "wss")
         {
@@ -12911,8 +12926,9 @@ impl Control {
         let public_mode = compatibility.public_mode;
         let use_multimon = compatibility.use_multimon;
         let auto_reconnect_maximum_attempts = (compatibility.enable_auto_reconnect
-            && !compatibility.extended.disable_auto_reconnect)
-            .then_some(compatibility.max_reconnect_attempts);
+            && !compatibility.extended.disable_auto_reconnect
+            && !compatibility.extended.remote_guard_mode.is_enabled())
+        .then_some(compatibility.max_reconnect_attempts);
         let extended = compatibility.extended.clone();
         let usb_redirection = compatibility.usb_catalog.borrow().configuration();
         // An explicit device scale factor takes effect only alongside a valid desktop scale factor
@@ -28586,5 +28602,35 @@ try {
         apply_rpc_config(&mut compatibility, &config, CertificateValidation::Strict);
 
         assert_eq!(compatibility.audio_redirection_mode, audiomode);
+    }
+
+    #[rstest::rstest]
+    #[case::negotiate(ironrdp_cfg::RemoteGuardMode::Negotiate)]
+    #[case::ntlm(ironrdp_cfg::RemoteGuardMode::Ntlm)]
+    #[case::kerberos(ironrdp_cfg::RemoteGuardMode::Kerberos)]
+    fn rpc_config_preserves_the_requested_credential_protection_mode(#[case] mode: ironrdp_cfg::RemoteGuardMode) {
+        // oracle: mutant dropping the requested Remote Guard mode when rebuilding RPC settings.
+        let builder = || {
+            ConfigBuilder::new()
+                .with_destination(Destination::new("rdp.example.test").unwrap())
+                .with_username("user")
+                .with_password("password")
+                .with_client_build(10_000)
+                .with_client_dir("C:\\")
+                .with_client_name("client")
+                .with_platform(MajorPlatformType::WINDOWS)
+                .with_certificate_validation(CertificateValidation::Strict)
+        };
+        let config = builder().with_remote_guard_mode(mode).build().unwrap();
+        let mut compatibility = CompatibilitySettings::default();
+        apply_rpc_config(&mut compatibility, &config, CertificateValidation::Strict);
+        assert!(!compatibility.enable_auto_reconnect);
+        let rebuilt = compatibility
+            .extended
+            .apply_authentication(builder(), config.kerberos_config().cloned(), "client", None)
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(rebuilt.remote_guard_mode(), mode);
     }
 }

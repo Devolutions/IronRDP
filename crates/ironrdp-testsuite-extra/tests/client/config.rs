@@ -284,6 +284,32 @@ fn vmconnect_framebuffer_redirection_rejects_remote_hosts() {
 
 #[cfg(windows)]
 #[test]
+fn current_user_vmconnect_rejects_an_explicit_kdc_proxy() {
+    // oracle: mutant accepting a KDC proxy that native current-user VMConnect never consumes.
+    let error = ConfigBuilder::new()
+        .with_destination(Destination::new("127.0.0.1").unwrap())
+        .with_client_build(1)
+        .with_client_dir("C:\\")
+        .with_platform(MajorPlatformType::WINDOWS)
+        .with_client_name("client")
+        .with_vmconnect("efd1efab-c750-4262-b1bb-af0f7733bdd6")
+        .with_vmconnect_current_user(true)
+        .with_vmconnect_framebuffer_redirection(false)
+        .with_kerberos_config(KerberosConfig {
+            kdc_resolution: KdcResolution::KdcUrl(Some("https://proxy.example.com/KdcProxy".parse().unwrap())),
+            hostname: "client".to_owned(),
+        })
+        .build()
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("does not support explicit Kerberos or KDC proxy")
+    );
+}
+
+#[cfg(windows)]
+#[test]
 fn vmconnect_current_user_rejects_rdcleanpath() {
     const VM_ID: &str = "efd1efab-c750-4262-b1bb-af0f7733bdd6";
     let error = parse_config_from_rdp_result(

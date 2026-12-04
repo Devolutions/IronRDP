@@ -2849,6 +2849,12 @@ impl ConfigBuilder {
             }
         }
 
+        #[cfg(all(windows, feature = "vmconnect"))]
+        anyhow::ensure!(
+            !(self.vm_id.is_some() && self.vmconnect_current_user && kerberos_config.is_some()),
+            "current-user VMConnect does not support explicit Kerberos or KDC proxy configuration"
+        );
+
         let remote_application_mode = self.remote_application_mode.unwrap_or(false);
         let rail_support_level = self
             .rail_support_level

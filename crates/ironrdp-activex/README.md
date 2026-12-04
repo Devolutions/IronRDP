@@ -892,6 +892,7 @@ viewport.
 For Hyper-V consoles, set AdvancedSettings `PCB` to the VM GUID for basic mode or append `;EnhancedMode=1` for enhanced mode, set `NegotiateSecurityLayer=false`, and leave CredSSP and TLS enabled.
 Both AdvancedSettings and NonScriptable3 share the security-layer setting.
 VMConnect defaults to port 2179 unless `RDPPort` overrides it and uses the current Windows identity when no password is supplied.
+Current-user VMConnect rejects explicit Kerberos or KDC proxy configuration because native SSPI does not consume those client settings.
 `EnableFrameBufferRedirection=true` enables shared framebuffers only for direct loopback VMConnect connections; other targets fail at connection setup.
 It defaults to false.
 An empty PCB clears VMConnect; non-VM GUID routing blobs and unknown suffixes return `E_INVALIDARG`.
@@ -899,12 +900,14 @@ Disabling security-layer negotiation without a VMConnect PCB fails at connection
 
 `RestrictedLogon` enables Restricted Admin and `RedirectedAuthentication` enables Remote Credential Guard.
 They are mutually exclusive and require the client's existing strict TLS and CredSSP policies; initial authentication still requires explicit credentials.
+Enabling Remote Credential Guard disables automatic reconnect; attempts to re-enable reconnect while that mode is selected return `E_NOTIMPL`.
 `DisableCredentialsDelegation=true` requires one of these modes rather than silently delegating credentials.
 `KDCProxyName` selects `https://<host[:port]>/KdcProxy`; the MsRdpEx-compatible `KDCProxyURL` extension selects an explicit HTTPS URL.
 URLs cannot contain credentials, query strings, or fragments.
 IronRDP uses `KDCProxyURL` first, then `KDCProxyName`; `RDGIsKDCProxy=true` supplies the active RD Gateway's `/KdcProxy` endpoint only when neither explicit setting is present.
 This precedence is IronRDP's rule, not a claim of mstscax parity.
 COM proxy settings override the RPC Kerberos KDC endpoint without discarding its hostname.
+RPC requests preserve their credential-protection mode and UDP policy, but VMConnect and USB selection must be configured through COM.
 
 ### AdvancedSettings compatibility slots
 

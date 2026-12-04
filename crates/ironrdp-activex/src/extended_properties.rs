@@ -3,6 +3,8 @@
 //! mstscax accepts a fixed set of names in `put_Property` and `get_Property`. The names IronRDP can honor are
 //! handled here; the others fail with `E_NOTIMPL`, so a host never believes a setting took effect when it did not.
 
+use ironrdp_client::config::RemoteGuardMode;
+
 use super::*;
 
 /// Every name mstscax accepts in `IMsRdpExtendedSettings::put_Property`.
@@ -125,7 +127,7 @@ pub(super) struct ExtendedSettings {
     /// `AudioCaptureDevice`: a WASAPI endpoint ID; empty follows the system default.
     pub(super) audio_capture_device: String,
     pub(super) restricted_logon: bool,
-    pub(super) redirected_authentication: bool,
+    pub(super) remote_guard_mode: RemoteGuardMode,
     pub(super) disable_credentials_delegation: bool,
     pub(super) rdg_is_kdc_proxy: bool,
     pub(super) kdc_proxy_name: String,
@@ -147,7 +149,7 @@ impl Default for ExtendedSettings {
             audio_playback_device: String::new(),
             audio_capture_device: String::new(),
             restricted_logon: false,
-            redirected_authentication: false,
+            remote_guard_mode: RemoteGuardMode::Disabled,
             disable_credentials_delegation: false,
             rdg_is_kdc_proxy: false,
             kdc_proxy_name: String::new(),
@@ -164,10 +166,9 @@ impl ExtendedSettings {
         client_name: &str,
         gateway_endpoint: Option<&str>,
     ) -> Result<ConfigBuilder> {
-        use ironrdp_client::config::RemoteGuardMode;
         use ironrdp_connector::credssp::{KdcResolution, KerberosConfig};
 
-        if self.disable_credentials_delegation && !self.restricted_logon && !self.redirected_authentication {
+        if self.disable_credentials_delegation && !self.restricted_logon && !self.remote_guard_mode.is_enabled() {
             return Err(Error::new(
                 E_INVALIDARG,
                 "DisableCredentialsDelegation requires RestrictedLogon or RedirectedAuthentication",
@@ -197,11 +198,7 @@ impl ExtendedSettings {
         };
         let builder = builder
             .with_restricted_admin(self.restricted_logon)
-            .with_remote_guard_mode(if self.redirected_authentication {
-                RemoteGuardMode::Negotiate
-            } else {
-                RemoteGuardMode::Disabled
-            });
+            .with_remote_guard_mode(self.remote_guard_mode);
         Ok(if let Some(config) = kerberos_config {
             builder.with_kerberos_config(config)
         } else {
@@ -432,7 +429,15 @@ fn supported_property_put(name: &str) -> Option<PropertyPut> {
         },
         "RedirectedAuthentication" => |control, value| {
             before_connecting(control, |compatibility| {
-                compatibility.extended.redirected_authentication = variant_bool(value, ptr::null_mut())?;
+                let enabled = variant_bool(value, ptr::null_mut())?;
+                compatibility.extended.remote_guard_mode = if enabled {
+                    RemoteGuardMode::Negotiate
+                } else {
+                    RemoteGuardMode::Disabled
+                };
+                if enabled {
+                    compatibility.enable_auto_reconnect = false;
+                }
                 Ok(())
             })
         },
@@ -574,9 +579,11 @@ pub(super) fn get_property(control: &Control, name: &str, value: *mut VARIANT) -
         "AudioPlaybackDevice" => variant_bstr(extended.audio_playback_device.clone()),
         "AudioCaptureDevice" => variant_bstr(extended.audio_capture_device.clone()),
         "RestrictedLogon" => variant_bool_value(extended.restricted_logon),
-        "RedirectedAuthentication" => variant_bool_value(extended.redirected_authentication),
+        "RedirectedAuthentication" => variant_bool_value(extended.remote_guard_mode.is_enabled()),
         "DisableCredentialsDelegation" => variant_bool_value(
-            extended.disable_credentials_delegation || extended.restricted_logon || extended.redirected_authentication,
+            extended.disable_credentials_delegation
+                || extended.restricted_logon
+                || extended.remote_guard_mode.is_enabled(),
         ),
         "RDGIsKDCProxy" => variant_bool_value(extended.rdg_is_kdc_proxy),
         "KDCProxyName" => variant_bstr(extended.kdc_proxy_name.clone()),
@@ -631,7 +638,9 @@ pub(super) fn touch_remoting_enabled(control: &Control) -> bool {
 /// Whether the session may reconnect automatically after a network failure.
 pub(super) fn auto_reconnect_enabled(control: &Control) -> bool {
     let compatibility = control.compatibility.borrow();
-    compatibility.enable_auto_reconnect && !compatibility.extended.disable_auto_reconnect
+    compatibility.enable_auto_reconnect
+        && !compatibility.extended.disable_auto_reconnect
+        && !compatibility.extended.remote_guard_mode.is_enabled()
 }
 
 #[cfg(test)]
@@ -700,6 +709,8 @@ mod tests {
 
         put(&control, "RestrictedLogon", variant_bool_value(false)).expect("clear Restricted Admin");
         put(&control, "RedirectedAuthentication", variant_bool_value(true)).expect("require Remote Credential Guard");
+        assert!(!control.compatibility.borrow().enable_auto_reconnect);
+        assert!(!auto_reconnect_enabled(&control));
         put(&control, "DisableCredentialsDelegation", variant_bool_value(true)).expect("disable delegation");
         let config = control
             .compatibility
@@ -709,10 +720,7 @@ mod tests {
             .expect("apply Remote Credential Guard")
             .build()
             .expect("valid Remote Credential Guard configuration");
-        assert_eq!(
-            config.remote_guard_mode(),
-            ironrdp_client::config::RemoteGuardMode::Negotiate
-        );
+        assert_eq!(config.remote_guard_mode(), RemoteGuardMode::Negotiate);
         assert!(!config.restricted_admin());
         assert!(get_bool(&control, "DisableCredentialsDelegation"));
     }

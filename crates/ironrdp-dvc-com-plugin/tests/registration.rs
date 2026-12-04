@@ -12,7 +12,7 @@ use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_core as _;
 
 fn system_library() -> PathBuf {
-    let mut buffer = vec![0_u16; 32768];
+    let mut buffer = vec![0u16; 32768];
     // SAFETY: The buffer is writable for its entire declared length.
     let length = unsafe { GetSystemDirectoryW(Some(&mut buffer)) };
     let length = usize::try_from(length).expect("system directory length fits usize");
