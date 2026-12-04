@@ -7,7 +7,7 @@
     reason = "the `interface` and `implement` macros generate this code"
 )]
 
-use windows::Win32::Foundation::{DISP_E_UNKNOWNNAME, E_NOTIMPL, VARIANT_FALSE};
+use windows::Win32::Foundation::{DISP_E_BADPARAMCOUNT, DISP_E_UNKNOWNNAME, E_INVALIDARG, E_NOTIMPL, VARIANT_FALSE};
 use windows::Win32::System::Com::{
     DISPATCH_FLAGS, DISPPARAMS, EXCEPINFO, IDispatch, IDispatch_Impl, IDispatch_Vtbl, ITypeInfo,
 };
@@ -26,6 +26,8 @@ const DISPID_ON_REQUEST_CONTAINER_MINIMIZE: i32 = 14;
 const DISPID_ON_CONFIRM_CLOSE: i32 = 15;
 const DISPID_ON_AUTHENTICATION_WARNING_DISPLAYED: i32 = 18;
 const DISPID_ON_LOGON_ERROR: i32 = 0x16;
+const DISPID_ON_CONNECTION_BAR_PULL_DOWN: i32 = 30;
+const DISPID_ON_NETWORK_STATUS_CHANGED: i32 = 32;
 const DISPID_ON_AUTO_RECONNECTED: i32 = 33;
 const DISPID_ON_AUTO_RECONNECTING2: i32 = 34;
 
@@ -57,6 +59,8 @@ pub(crate) enum Event {
     RequestGoFullScreen,
     RequestLeaveFullScreen,
     RequestMinimize,
+    ConnectionBarPullDown,
+    NetworkStatusChanged(NetworkStatus),
     /// The user asked the control to close, for example from its own connection bar, and the control waits for the container's answer.
     /// The sink has already refused on the control's behalf, so the shell decides afterwards whether to end the session.
     CloseRequested,
@@ -65,6 +69,60 @@ pub(crate) enum Event {
         maximum: i32,
     },
     Reconnected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NetworkStatus {
+    pub(crate) quality: u32,
+    pub(crate) bandwidth_kbps: Option<u32>,
+    pub(crate) rtt_ms: Option<u32>,
+}
+
+impl NetworkStatus {
+    fn from_arguments(arguments: &[VARIANT]) -> Result<Self> {
+        let [rtt, bandwidth, quality] = arguments else {
+            return Err(DISP_E_BADPARAMCOUNT.into());
+        };
+        let quality = u32::try_from(quality)?;
+        if 4 < quality {
+            return Err(E_INVALIDARG.into());
+        }
+        Ok(Self {
+            quality,
+            bandwidth_kbps: metric(i32::try_from(bandwidth)?)?,
+            rtt_ms: metric(i32::try_from(rtt)?)?,
+        })
+    }
+
+    pub(crate) fn quality_text(self) -> &'static str {
+        match self.quality {
+            1 => "Poor",
+            2 => "Fair",
+            3 => "Good",
+            4 => "Excellent",
+            _ => "Not reported",
+        }
+    }
+
+    pub(crate) fn description(self) -> String {
+        let bandwidth = self
+            .bandwidth_kbps
+            .map_or_else(|| "Not reported".to_owned(), |value| format!("{value} kbps"));
+        let latency = self
+            .rtt_ms
+            .map_or_else(|| "Not reported".to_owned(), |value| format!("{value} ms"));
+        format!(
+            "Connection quality: {}.\nAvailable bandwidth: {bandwidth}.\nRound-trip latency: {latency}.",
+            self.quality_text()
+        )
+    }
+}
+
+fn metric(value: i32) -> Result<Option<u32>> {
+    match value {
+        -1 => Ok(None),
+        value => u32::try_from(value).map(Some).map_err(|_| E_INVALIDARG.into()),
+    }
 }
 
 #[implement(IMsTscAxEvents)]
@@ -150,6 +208,8 @@ impl IDispatch_Impl for EventSink_Impl {
             DISPID_ON_REQUEST_GO_FULL_SCREEN => Event::RequestGoFullScreen,
             DISPID_ON_REQUEST_LEAVE_FULL_SCREEN => Event::RequestLeaveFullScreen,
             DISPID_ON_REQUEST_CONTAINER_MINIMIZE => Event::RequestMinimize,
+            DISPID_ON_CONNECTION_BAR_PULL_DOWN => Event::ConnectionBarPullDown,
+            DISPID_ON_NETWORK_STATUS_CHANGED => Event::NetworkStatusChanged(NetworkStatus::from_arguments(arguments)?),
             // An answer that cannot be given leaves the control's default, which is to close without asking.
             DISPID_ON_CONFIRM_CLOSE if refuse_close(arguments) => Event::CloseRequested,
             // The arguments are the disconnect reason, network availability, the attempt and the attempt limit.
@@ -222,6 +282,10 @@ mod tests {
     }
 
     fn invoke(sink: &IDispatch, arguments: &mut [VARIANT]) -> Result<()> {
+        invoke_event(sink, DISPID_ON_CONFIRM_CLOSE, arguments)
+    }
+
+    fn invoke_event(sink: &IDispatch, dispid: i32, arguments: &mut [VARIANT]) -> Result<()> {
         let params = DISPPARAMS {
             rgvarg: arguments.as_mut_ptr(),
             rgdispidNamedArgs: ptr::null_mut(),
@@ -231,7 +295,7 @@ mod tests {
         // SAFETY: the parameter block and its arguments outlive the call, and the optional outputs are null.
         unsafe {
             sink.Invoke(
-                DISPID_ON_CONFIRM_CLOSE,
+                dispid,
                 &GUID::zeroed(),
                 0,
                 DISPATCH_METHOD,
@@ -248,6 +312,77 @@ mod tests {
         let sink: IMsTscAxEvents =
             ComObject::new(EventSink::new(move |event| events.borrow_mut().push(event))).to_interface();
         sink.cast().expect("the event interface is a dispatch interface")
+    }
+
+    #[test]
+    fn network_status_preserves_com_order_and_unknown_measurements() {
+        // oracle: spec IMsTscAxEvents::OnNetworkStatusChanged §Syntax; DISPPARAMS §Members.
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let sink = sink(&events);
+        invoke_event(
+            &sink,
+            32,
+            &mut [VARIANT::from(42i32), VARIANT::from(16000i32), VARIANT::from(3u32)],
+        )
+        .unwrap();
+        invoke_event(
+            &sink,
+            32,
+            &mut [VARIANT::from(-1i32), VARIANT::from(-1i32), VARIANT::from(0u32)],
+        )
+        .unwrap();
+        assert_eq!(
+            *events.borrow(),
+            [
+                Event::NetworkStatusChanged(NetworkStatus {
+                    quality: 3,
+                    bandwidth_kbps: Some(16000),
+                    rtt_ms: Some(42)
+                }),
+                // oracle: reference mstscax.dll 10.0.26100.8875 CBBar::SetQualityLevel uses zero for unknown quality.
+                // oracle: mutant replacing the -1 metric sentinel with a measured zero.
+                Event::NetworkStatusChanged(NetworkStatus {
+                    quality: 0,
+                    bandwidth_kbps: None,
+                    rtt_ms: None
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn malformed_network_status_cannot_become_a_good_connection() {
+        // oracle: spec IMsTscAxEvents::OnNetworkStatusChanged §Syntax requires three arguments.
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let sink = sink(&events);
+        assert!(invoke_event(&sink, 32, &mut [VARIANT::from(-1i32)]).is_err());
+        // oracle: reference mstscax.dll 10.0.26100.8875 CBBar::SetQualityLevel accepts only 0..=4.
+        assert!(
+            invoke_event(
+                &sink,
+                32,
+                &mut [VARIANT::from(1i32), VARIANT::from(1i32), VARIANT::from(5u32)]
+            )
+            .is_err()
+        );
+        // oracle: mutant accepting a negative metric other than the -1 sentinel.
+        assert!(
+            invoke_event(
+                &sink,
+                32,
+                &mut [VARIANT::from(-2i32), VARIANT::from(1i32), VARIANT::from(1u32)]
+            )
+            .is_err()
+        );
+        assert!(events.borrow().is_empty());
+    }
+
+    #[test]
+    fn connection_bar_pull_down_reaches_the_host_without_arguments() {
+        // oracle: reference mstscax.dll 10.0.26100.8875 OnCoreApiConnectionBarPullDown sends parameterless DISPID 30.
+        let events = Rc::new(RefCell::new(Vec::new()));
+        invoke_event(&sink(&events), 30, &mut []).unwrap();
+        assert_eq!(*events.borrow(), [Event::ConnectionBarPullDown]);
     }
 
     #[test]

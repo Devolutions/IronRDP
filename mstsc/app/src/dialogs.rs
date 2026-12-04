@@ -12,13 +12,13 @@ use windows::Win32::UI::Controls::{
     TDF_POSITION_RELATIVE_TO_WINDOW, TaskDialogIndirect,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    IDOK, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO, MESSAGEBOX_STYLE, MessageBoxW,
+    IDOK, IDYES, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_YESNO, MESSAGEBOX_STYLE, MessageBoxW,
 };
 use windows_core::{BOOL, HSTRING, PCWSTR};
 
 use crate::dialog::{check, dropdown, frame, push, text, unsupported_check, wrapped};
 use crate::profile::{AudioPlayback, is_valid_server_name};
-use crate::ui::{Shell, TITLE};
+use crate::ui::{Mode, Shell, TITLE};
 use crate::win;
 
 fn show(shell: &Shell, content: &str, style: MESSAGEBOX_STYLE) -> bool {
@@ -38,9 +38,21 @@ pub(crate) fn message(shell: &Shell, content: &str) {
     show(shell, content, MB_OK | MB_ICONERROR);
 }
 
-/// Gives the user a piece of information.
-pub(crate) fn inform(shell: &Shell, content: &str) {
-    show(shell, content, MB_OK | MB_ICONINFORMATION);
+pub(crate) fn connection_info(shell: &Rc<Shell>, details: String) {
+    let network = shell.network;
+    let mode = shell.mode;
+    let content = shell.scope.memo(move || {
+        if mode.get() != Mode::Session {
+            return String::from("This session has ended.");
+        }
+        let measurements = network.get().map_or_else(
+            || String::from("Network measurements have not been reported."),
+            |status| status.description(),
+        );
+        format!("{details}\n\nLast reported network status:\n{measurements}")
+    });
+    let body = panel(440.0, 260.0).child(wrapped("", 16.0, 16.0, 408.0).text(content));
+    modal(shell, "Connection information", 440.0, 300.0, body, None);
 }
 
 /// Asks a yes or no question.

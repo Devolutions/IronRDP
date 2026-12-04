@@ -4,17 +4,25 @@ use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr;
 
-use windows::Win32::Foundation::{E_INVALIDARG, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    E_FAIL, E_INVALIDARG, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SetLastError, WIN32_ERROR,
+    WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, IsWindowEnabled, ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMenu, GetSystemMetrics, GetWindowThreadProcessId, HICON,
-    ICON_BIG, ICON_SMALL, IMAGE_ICON, InsertMenuW, IsIconic, KillTimer, LR_DEFAULTCOLOR, LoadImageW, MF_BYCOMMAND,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SC_CLOSE, SM_CXDOUBLECLK, SM_CXICON, SM_CXSCREEN, SM_CXSMICON,
-    SM_CYDOUBLECLK, SM_CYICON, SM_CYSCREEN, SM_CYSMICON, SW_MINIMIZE, SendMessageW, SetTimer, ShowWindow, WM_ACTIVATE,
-    WM_NCDESTROY, WM_SETICON, WM_SYSCOMMAND, WM_TIMER,
+    GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMenu,
+    GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HICON, HTCAPTION, ICON_BIG, ICON_SMALL,
+    IMAGE_ICON, InsertMenuW, IsIconic, KillTimer, LR_DEFAULTCOLOR, LoadImageW, MA_NOACTIVATE, MA_NOACTIVATEANDEAT,
+    MF_BYCOMMAND, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PostMessageW, SC_CLOSE, SC_MOVE, SM_CXDOUBLECLK,
+    SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYDOUBLECLK, SM_CYICON, SM_CYSCREEN, SM_CYSMICON, SPI_GETWINARRANGING,
+    SW_MINIMIZE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_ACTIVATE,
+    WM_CAPTURECHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY,
+    WM_SETICON, WM_SYSCOMMAND, WM_TIMER, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows_core::{HSTRING, PCWSTR, Result};
 
@@ -25,6 +33,18 @@ const ICON_GROUP_ID: usize = 1;
 const SUBCLASS_ID: usize = 1;
 const ICON_SUBCLASS_ID: usize = 2;
 const TIMER_ID: usize = 1;
+const BAR_SUBCLASS_ID: usize = 3;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum BarInput {
+    Cursor,
+    Activate,
+    Pressed((i32, i32)),
+    Moved((i32, i32)),
+    Released,
+    CaptureLost,
+    DoubleClick((i32, i32)),
+}
 
 /// The low four bits of a `WM_SYSCOMMAND` identifier belong to the system.
 const COMMAND_MASK: usize = 0xFFF0;
@@ -87,8 +107,11 @@ pub(crate) struct MenuItem {
     pub(crate) checked: bool,
 }
 
+type BarHandler = fn(BarInput) -> bool;
+
 thread_local! {
     static HANDLER: Cell<Option<fn(Message)>> = const { Cell::new(None) };
+    static BAR_HANDLER: Cell<Option<BarHandler>> = const { Cell::new(None) };
     /// The application icons loaded so far, by size in pixels, kept for the process's life because windows go on using them.
     static ICONS: RefCell<Vec<((i32, i32), HICON)>> = const { RefCell::new(Vec::new()) };
 }
@@ -181,6 +204,288 @@ pub(crate) fn stop_timer(window: HWND) -> Result<()> {
     unsafe { KillTimer(Some(window), TIMER_ID) }
 }
 
+/// Gives the frameless bar popup semantics rather than the minimum height of an overlapped window.
+pub(crate) fn size_bar(window: HWND, size: (i32, i32)) -> Result<()> {
+    let [style, extended] = [GWL_STYLE, GWL_EXSTYLE].map(|index| {
+        // SAFETY: the caller owns this live bar window and the index identifies a style.
+        unsafe { GetWindowLongPtrW(window, index) }
+    });
+    for (index, value) in [
+        (
+            GWL_STYLE,
+            style | isize::try_from(WS_POPUP.0).expect("window style fits isize"),
+        ),
+        (
+            GWL_EXSTYLE,
+            (extended | isize::try_from(WS_EX_TOOLWINDOW.0).expect("window style fits isize"))
+                & !isize::try_from(WS_EX_APPWINDOW.0).expect("window style fits isize"),
+        ),
+    ] {
+        // SAFETY: setting this thread's error value has no preconditions.
+        unsafe { SetLastError(WIN32_ERROR(0)) };
+        // SAFETY: the window and style index are valid.
+        let previous = unsafe { SetWindowLongPtrW(window, index, value) };
+        // SAFETY: reads only this thread's error value.
+        if previous == 0 && unsafe { GetLastError() } != WIN32_ERROR(0) {
+            return Err(windows_core::Error::from_thread());
+        }
+    }
+    // SAFETY: the caller owns this live bar window.
+    unsafe {
+        SetWindowPos(
+            window,
+            None,
+            0,
+            0,
+            size.0,
+            size.1,
+            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_FRAMECHANGED,
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn install_bar(window: HWND, handler: BarHandler) -> Result<()> {
+    // SAFETY: the window belongs to this UI thread and the callback has the required ABI.
+    unsafe { SetWindowSubclass(window, Some(bar_subclass), BAR_SUBCLASS_ID, 0).ok()? };
+    BAR_HANDLER.set(Some(handler));
+    Ok(())
+}
+
+unsafe extern "system" fn bar_subclass(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    let bytes = lparam.0.to_le_bytes();
+    let point = (
+        i32::from(i16::from_le_bytes([bytes[0], bytes[1]])),
+        i32::from(i16::from_le_bytes([bytes[2], bytes[3]])),
+    );
+    let input = match message {
+        windows::Win32::UI::WindowsAndMessaging::WM_SETCURSOR if bytes[0] == 1 && bytes[1] == 0 => {
+            Some(BarInput::Cursor)
+        }
+        WM_LBUTTONDOWN => Some(BarInput::Pressed(point)),
+        WM_MOUSEMOVE => Some(BarInput::Moved(point)),
+        WM_LBUTTONUP => Some(BarInput::Released),
+        WM_CAPTURECHANGED => Some(BarInput::CaptureLost),
+        WM_LBUTTONDBLCLK => Some(BarInput::DoubleClick(point)),
+        WM_MOUSEACTIVATE => Some(BarInput::Activate),
+        _ => None,
+    };
+    if message == WM_MOUSEACTIVATE {
+        // SAFETY: the callback's window is live; its owner may have been disabled by a modal dialog.
+        let disabled =
+            unsafe { GetWindow(window, GW_OWNER) }.is_ok_and(|owner| !unsafe { IsWindowEnabled(owner) }.as_bool());
+        if disabled {
+            return LRESULT(isize::try_from(MA_NOACTIVATEANDEAT).expect("activation result fits isize"));
+        }
+    }
+    let handled = input.is_some_and(|input| BAR_HANDLER.get().is_some_and(|handler| handler(input)));
+    if message == WM_MOUSEACTIVATE {
+        return LRESULT(isize::try_from(MA_NOACTIVATE).expect("activation result fits isize"));
+    }
+    if handled {
+        return LRESULT(isize::from(
+            message == windows::Win32::UI::WindowsAndMessaging::WM_SETCURSOR,
+        ));
+    }
+    if message == WM_NCDESTROY {
+        BAR_HANDLER.set(None);
+        // SAFETY: removes this callback from the window being destroyed.
+        let _ = unsafe { RemoveWindowSubclass(window, Some(bar_subclass), BAR_SUBCLASS_ID) };
+    }
+    // SAFETY: forwards the unmodified callback arguments.
+    unsafe { DefSubclassProc(window, message, wparam, lparam) }
+}
+
+pub(crate) fn capture_mouse(window: HWND) -> Result<()> {
+    // SAFETY: only this thread's bar receives capture.
+    unsafe { SetCapture(window) };
+    // SAFETY: querying the calling thread's capture has no preconditions.
+    if unsafe { GetCapture() } != window {
+        return Err(windows_core::Error::new(
+            E_FAIL,
+            "the connection bar could not capture the pointer",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn focus_bar(window: HWND) -> Result<()> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+    // SAFETY: the caller owns this live bar on the calling UI thread.
+    let _previous = unsafe { SetFocus(Some(window)) };
+    // SAFETY: querying the calling thread's focus has no preconditions.
+    if unsafe { GetFocus() } != window {
+        return Err(windows_core::Error::new(
+            E_FAIL,
+            "the connection bar could not receive keyboard input",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn resize_cursor() -> Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::{IDC_SIZEWE, LoadCursorW, SetCursor};
+    // SAFETY: the cursor is a shared system resource and is not destroyed by this application.
+    let cursor = unsafe { LoadCursorW(None, IDC_SIZEWE)? };
+    // SAFETY: the shared cursor is live.
+    unsafe { SetCursor(Some(cursor)) };
+    Ok(())
+}
+
+pub(crate) fn is_enabled(window: HWND) -> bool {
+    // SAFETY: the caller owns this live window.
+    unsafe { IsWindowEnabled(window).as_bool() }
+}
+
+pub(crate) fn release_mouse(window: HWND) -> Result<()> {
+    // SAFETY: do not release capture belonging to another window.
+    if unsafe { GetCapture() } == window {
+        // SAFETY: this thread's bar owns capture.
+        unsafe { ReleaseCapture()? };
+    }
+    Ok(())
+}
+
+pub(crate) fn screen_point(window: HWND, point: (i32, i32)) -> Result<(i32, i32)> {
+    let mut point = POINT { x: point.0, y: point.1 };
+    // SAFETY: the point is live and belongs to the caller's window.
+    unsafe { windows::Win32::Graphics::Gdi::ClientToScreen(window, &mut point).ok()? };
+    Ok((point.x, point.y))
+}
+
+pub(crate) fn window_arranging() -> Result<bool> {
+    let mut enabled = windows_core::BOOL::default();
+    // SAFETY: the setting writes one BOOL, and no global setting is changed.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETWINARRANGING,
+            0,
+            Some(ptr::from_mut(&mut enabled).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )?
+    };
+    Ok(enabled.as_bool())
+}
+
+pub(crate) fn begin_window_move(window: HWND) -> Result<()> {
+    // SAFETY: posts the standard move command to this client's own restored window, without injecting input.
+    unsafe {
+        PostMessageW(
+            Some(window),
+            WM_SYSCOMMAND,
+            WPARAM(usize::try_from(SC_MOVE | HTCAPTION).expect("system command fits usize")),
+            LPARAM(0),
+        )
+    }
+}
+
+pub(crate) fn caption_drag_offset(window: HWND) -> Result<(i32, i32)> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, SM_CXPADDEDBORDER, SM_CYCAPTION, SM_CYFRAME};
+    let mut rect = RECT::default();
+    // SAFETY: the caller owns this live window and the rectangle is writable.
+    unsafe { GetWindowRect(window, &mut rect)? };
+    // SAFETY: the window is live.
+    let dpi = unsafe { GetDpiForWindow(window) };
+    if dpi == 0 {
+        return Err(E_INVALIDARG.into());
+    }
+    let [frame, padding, caption] = [SM_CYFRAME, SM_CXPADDEDBORDER, SM_CYCAPTION].map(|metric| {
+        // SAFETY: the metric and DPI are valid.
+        unsafe { GetSystemMetricsForDpi(metric, dpi) }
+    });
+    Ok(((rect.right - rect.left) / 2, frame + padding + caption / 2))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BarColors {
+    pub(crate) background: u32,
+    pub(crate) foreground: u32,
+    pub(crate) hover: u32,
+    pub(crate) pressed: u32,
+    pub(crate) close: u32,
+}
+
+pub(crate) fn bar_colors() -> Result<BarColors> {
+    // UNTESTED: Theme changes must keep text and glyphs legible; check live light/dark and high-contrast transitions.
+    use windows::UI::ViewManagement::{UIColorType, UISettings};
+    use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor};
+    use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+    use windows::Win32::UI::WindowsAndMessaging::SPI_GETHIGHCONTRAST;
+    let mut contrast = HIGHCONTRASTW {
+        cbSize: u32::try_from(size_of::<HIGHCONTRASTW>()).expect("structure size fits u32"),
+        ..Default::default()
+    };
+    // SAFETY: the initialized structure matches the action's required size.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            contrast.cbSize,
+            Some(ptr::from_mut(&mut contrast).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )?;
+    }
+    if contrast.dwFlags.contains(HCF_HIGHCONTRASTON) {
+        let rgb = |value: u32| 0xFF00_0000 | ((value & 0xFF) << 16) | (value & 0xFF00) | ((value >> 16) & 0xFF);
+        let [background, foreground] = [COLOR_WINDOW, COLOR_WINDOWTEXT].map(|index| {
+            // SAFETY: this is a defined system color index.
+            rgb(unsafe { GetSysColor(index) })
+        });
+        return Ok(BarColors {
+            background,
+            foreground,
+            hover: background,
+            pressed: background,
+            close: background,
+        });
+    }
+    let foreground = UISettings::new()?.GetColorValue(UIColorType::Foreground)?;
+    Ok(
+        if 384 < u16::from(foreground.R) + u16::from(foreground.G) + u16::from(foreground.B) {
+            BarColors {
+                background: 0xFF20_2020,
+                foreground: 0xFFFF_FFFF,
+                hover: 0xFF32_3130,
+                pressed: 0xFF29_2827,
+                close: 0xFFC4_2B1C,
+            }
+        } else {
+            BarColors {
+                background: 0xFFF3_F3F3,
+                foreground: 0xFF16_1514,
+                hover: 0xFFED_EBE9,
+                pressed: 0xFFE1_DFDD,
+                close: 0xFFC4_2B1C,
+            }
+        },
+    )
+}
+
+pub(crate) fn round_bar(window: HWND) -> Result<()> {
+    // UNTESTED: Windows 10 must retain a usable square bar; check its unsupported-attribute path on that OS.
+    use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
+    // SAFETY: the attribute takes a DWM_WINDOW_CORNER_PREFERENCE value.
+    let result = unsafe {
+        DwmSetWindowAttribute(
+            window,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            ptr::from_ref(&DWMWCP_ROUND).cast(),
+            u32::try_from(size_of_val(&DWMWCP_ROUND)).expect("attribute size fits u32"),
+        )
+    };
+    match result {
+        // Windows 10 does not implement the corner preference attribute.
+        Err(error) if error.code() == E_INVALIDARG => Ok(()),
+        result => result,
+    }
+}
+
 /// Minimizes the window through the system, which keeps a full-screen window full screen when it is restored.
 pub(crate) fn minimize(window: HWND) {
     // SAFETY: the window is live, and the previous visibility the call reports is of no use.
@@ -226,13 +531,13 @@ pub(crate) fn cursor() -> Result<(i32, i32)> {
     Ok((point.x, point.y))
 }
 
-/// How far the pointer may drift while it rests, in physical pixels either way: half the system's double-click rectangle.
+/// The system's double-click dimensions, whose product is the bar's squared movement threshold.
 pub(crate) fn rest_slop() -> (i32, i32) {
     // SAFETY: querying a system metric has no preconditions.
     let width = unsafe { GetSystemMetrics(SM_CXDOUBLECLK) };
     // SAFETY: as above.
     let height = unsafe { GetSystemMetrics(SM_CYDOUBLECLK) };
-    (width / 2, height / 2)
+    (width, height)
 }
 
 /// Gives the window the application icon, which the executable carries as resource 1, and keeps it there.

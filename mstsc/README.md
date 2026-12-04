@@ -40,19 +40,33 @@ The dialog loads `%APPDATA%\IronRDP\mstsc\Default.rdp` at start, so save there t
 Keys the dialog does not edit survive a save.
 The computers you connect to are listed in the **Computer** box.
 
-The client keeps its own state under `%APPDATA%\IronRDP\mstsc\` and never writes to the registry key or `Default.rdp` of the stock client.
-`preferences.txt` there holds the `ConfirmEnd`, `PinConnectionBar` and `Engine` settings.
+The client keeps its own state under `%APPDATA%\IronRDP\mstsc\`, separate from the stock client's `Default.rdp`.
+`preferences.txt` there holds `ConfirmEnd`, `PinConnectionBar`, `ConnectionBarGeometry` and `Engine`.
+The Windows control manages its native bar preferences in `HKCU\SOFTWARE\Microsoft\Terminal Server Client`; the IronRDP bar uses only the client's own preferences.
 
 A session opens in full screen by default.
-With the IronRDP control, rest the pointer on the top edge above the session window to reveal the client's connection bar, which can pin itself, minimize, restore and close.
-The bar follows the session window's monitor and hides a few seconds after the pointer leaves it, unless it is pinned or one of its buttons has keyboard focus.
+With the IronRDP control, rest the pointer anywhere in the top five pixels of the session monitor for a quarter second to reveal the client's connection bar.
+It can pin itself, minimize, restore and close.
+The bar follows the session window's monitor and display scale.
+It is pinned by default; unpinned, it waits five seconds after its first appearance and three seconds after later activity.
+Dragging, resizing, pointer presence, keyboard focus and modal dialogs keep it available.
 It stays hidden while the client is minimized or another application is active.
-The pin is remembered between runs, and its tooltip names what a click will do.
+Pin state, horizontal position and width are remembered between runs.
+
+Drag the title to move it, either end to resize it, or downward to restore and drag the session window when Windows window arrangement is enabled.
+The pin's tooltip names what a click will do.
+
+**Ctrl+Alt+Home** focuses the bar, **Tab** and **Shift+Tab** cycle its buttons, and **Escape** returns to the session without leaving full screen.
+**Ctrl+Alt+Break** toggles full screen.
+The bar-focus shortcut remains available with `/nobbar`, with only the window controls shown.
+When the control reports network status, the quality button opens live connection information; unreported measurements remain unknown.
 The Windows control draws its own bar, which the client's pin setting does not govern.
+
 Closing the window or the client's bar during a session asks for confirmation, then exits.
 The Windows control's own close button asks the server to end the session, and the client exits once it ends.
 The control asks the client for confirmation only if the server declines that request.
 Tick **Don't ask me again** to stop the question, and delete the `ConfirmEnd` line from `preferences.txt` to restore it.
+
 The window's system menu adds **Smart sizing**, **Full screen**, **About** and **Help**.
 **F1** opens help, and **Ctrl+Tab** and **Ctrl+Shift+Tab** move between the dialog's tabs.
 
@@ -85,7 +99,7 @@ The controls are not interchangeable otherwise, and the client adapts to what ea
 | Network Level Authentication | Turned on by the client. | Off until the client turns on `EnableCredSspSupport`, which it does, because a server that requires it otherwise fails with disconnect reason 2825. |
 | Failure text | The client asks for the failure and shows its own message. | The control never shows a failure itself, and the client shows its description. |
 | Rejected credentials | One failure message. | The control asks for the credentials again in a Windows security prompt, and the client reads "Waiting for a response to the security prompt" until it is answered. |
-| Connection bar | Drawn by the client. | Drawn by the control. `/nobbar` removes the pin and host name, and the minimize, restore and close buttons stay. |
+| Connection bar | Drawn by the client. | Drawn by the control. With `/nobbar`, keyboard access keeps the title, minimize, restore and close controls, but not the pin. |
 | Smart sizing | Scales evenly with bars at the sides. | Stretches to fill the window, so the aspect ratio can change. |
 
 When a control refuses a setting, the client lists it in a message as the session opens, with the error code if the control gives no description.
@@ -150,7 +164,9 @@ The help and explanatory text is written for this project.
 - The Windows credential prompt cannot save credentials, so **Allow me to save credentials** is dimmed.
 - A session on several monitors, a remote desktop gateway and audio capture are passed to the control as asked, and only the single-monitor, direct-connection and playback paths were exercised.
 - The connection bar is a window of the client with the IronRDP control, and a window of the control with the Windows control.
-- The client's bar has no connection quality indicator.
+- The client's bar does not offer authentication details, USB devices, legacy remote actions, touch-specific sizing or RTL layouts.
+  Its high-contrast colors follow the system, but it does not reproduce the native selected-state inversion or pre-Windows-11 border.
+  Native and Rustolonia glyphs and font rasterization differ.
 - The pin's persistence was verified with the IronRDP control only, and the pin of the Windows control's bar was not tried.
   Of that bar's buttons, restore and minimize were seen to leave full screen and to minimize the window.
 - The close confirmation of the Windows control's bar was verified only against a local server patched to decline the request to end the session, not against a Windows server.
@@ -159,9 +175,8 @@ The help and explanatory text is written for this project.
   A clean server sign-out and a server disconnect for insufficient privileges were also exercised with both controls.
   Certificate prompts, clipboard, drive redirection and the Windows control's multiple-monitor, gateway and audio paths were not.
 - The client asks the control to reconnect a dropped connection and shows the attempts it reports, but neither control's automatic reconnection was exercised.
-  The client has no Ctrl+Alt+Break or Ctrl+Alt+Home shortcut.
 - The client does not import the stock `Default.rdp` or its list of recent computers.
-- The window is centred on the primary screen when it leaves full screen, at 80% of that screen.
+- The restored window is centred on its current monitor and limited to 80% of its dimensions.
 - The check boxes and sliders are the Rustolonia controls, so their drawing differs slightly from the stock dialog.
 - A display scale other than 100% is tested only at 125%.
 

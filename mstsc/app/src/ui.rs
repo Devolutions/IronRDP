@@ -14,17 +14,12 @@ use windows::Win32::Foundation::{E_HANDLE, HWND, RECT};
 use crate::activex::Control;
 use crate::bar::{self, Bar, Step};
 use crate::cli::{self, Start};
-use crate::credentials;
-use crate::dialog;
-use crate::dialogs;
 use crate::engine::Engine;
-use crate::events::Event;
-use crate::files;
+use crate::events::{Event, NetworkStatus};
 use crate::form::Form;
 use crate::profile::Profile;
-use crate::session;
-use crate::store;
 use crate::win::{self, Command, MenuItem, Message};
+use crate::{credentials, dialog, dialogs, files, session, store};
 
 pub(crate) const TITLE: &str = "Remote Desktop Connection";
 
@@ -72,6 +67,12 @@ enum Outcome {
     Minimize,
     /// The control waits to be told whether it may close, so the shell asks as it does for its own close button.
     ConfirmClose,
+    ConnectionBar,
+    NetworkStatus(NetworkStatus),
+    Reconnecting {
+        attempt: i32,
+        maximum: i32,
+    },
     /// The control ended the session at the local user's request, so the application ends with it.
     Leave(Box<Session>),
     Ended(Option<String>, Box<Session>),
@@ -87,6 +88,7 @@ pub(crate) struct Shell {
     pub(crate) mode: Signal<Mode>,
     pub(crate) status: Signal<String>,
     pub(crate) connecting_to: Signal<String>,
+    pub(crate) network: Signal<Option<NetworkStatus>>,
     pub(crate) profile_path: RefCell<Option<PathBuf>>,
     /// Whether the computer is left out of the list of recent computers.
     public: bool,
@@ -153,6 +155,7 @@ pub(crate) fn run(command: cli::Command) -> rustolonia::Result<()> {
                 mode: scope.signal(Mode::Dialog),
                 status: scope.signal(String::new()),
                 connecting_to: scope.signal(String::new()),
+                network: scope.signal(None),
                 profile_path: RefCell::new(initial.path),
                 public: command.public,
                 session: RefCell::new(None),
@@ -444,6 +447,7 @@ impl Shell {
         };
         let desktop = Profile::desktop_size_for(wanted.0, wanted.1);
         let generation = self.generation.get() + 1;
+        self.network.set(None);
         self.generation.set(generation);
         let sender = self.events.clone();
         // The control stays out of sight until the server has accepted the sign-in.
@@ -643,6 +647,12 @@ impl Shell {
             Outcome::FullScreen(on) => self.set_full_screen(on),
             Outcome::Minimize => self.minimize(),
             Outcome::ConfirmClose => self.confirm_disconnect(),
+            Outcome::ConnectionBar => self.connection_bar_request(),
+            Outcome::NetworkStatus(status) => self.network.set(Some(status)),
+            Outcome::Reconnecting { attempt, maximum } => {
+                self.network.set(None);
+                self.status.set(format!("Reconnecting, attempt {attempt} of {maximum}"));
+            }
             Outcome::Leave(session) => {
                 drop(session);
                 self.leave();
@@ -712,26 +722,29 @@ impl Shell {
             Event::RequestLeaveFullScreen => Outcome::FullScreen(false),
             Event::RequestMinimize => Outcome::Minimize,
             Event::CloseRequested => Outcome::ConfirmClose,
-            Event::Reconnecting { attempt, maximum } => {
-                Outcome::Status(format!("Reconnecting, attempt {attempt} of {maximum}"))
-            }
+            Event::ConnectionBarPullDown => Outcome::ConnectionBar,
+            Event::NetworkStatusChanged(status) => Outcome::NetworkStatus(status),
+            Event::Reconnecting { attempt, maximum } => Outcome::Reconnecting { attempt, maximum },
             Event::Reconnected | Event::DesktopSizeChanged { .. } => Outcome::Nothing,
         }
     }
 
     /// Sizes the window around a desktop of `desktop` pixels and centres it, for when it is not full screen.
     fn place_session_window(&self, window: &Window, desktop: (i32, i32)) -> rustolonia::Result<()> {
-        let scale = self
+        let handle = self
             .window_handle()
-            .map(win::scale_of)
-            .and_then(Result::ok)
-            .unwrap_or(1.0);
-        let screen = win::primary_screen();
+            .ok_or_else(|| rustolonia::Error::InvalidValue("the window is not ready".into()))?;
+        let scale = win::scale_of(handle).map_err(|error| rustolonia::Error::InvalidValue(error.message()))?;
+        let monitor = win::monitor_bounds(handle).map_err(|error| rustolonia::Error::InvalidValue(error.message()))?;
+        let screen = (monitor.right - monitor.left, monitor.bottom - monitor.top);
         // The window chrome and the taskbar take part of the screen, so the client area stays well inside it.
         let client = (desktop.0.min(screen.0 / 10 * 8), desktop.1.min(screen.1 / 10 * 8));
         window.set_width(f64::from(client.0) / scale)?;
         window.set_height(f64::from(client.1) / scale)?;
-        window.set_position(((screen.0 - client.0) / 2, (screen.1 - client.1) / 2))
+        window.set_position((
+            monitor.left + (screen.0 - client.0) / 2,
+            monitor.top + (screen.1 - client.1) / 2,
+        ))
     }
 
     fn set_full_screen(self: &Rc<Self>, on: bool) {
@@ -775,6 +788,51 @@ impl Shell {
 
     pub(crate) fn leave_full_screen(self: &Rc<Self>) {
         self.set_full_screen(false);
+    }
+
+    fn connection_bar_request(self: &Rc<Self>) {
+        if !self.full_screen.get() || self.mode.get_untracked() != Mode::Session {
+            return;
+        }
+        if self.engine.get().shell_draws_connection_bar() {
+            if self.bar.borrow().is_none() {
+                let address = self.session.borrow().as_ref().map(|session| session.address.clone());
+                if let Some(address) = address
+                    && let Err(error) = self.start_bar(&address)
+                {
+                    dialogs::message(self, &format!("The connection bar could not be shown: {error}"));
+                    return;
+                }
+            }
+            let result = match (self.bar.borrow().as_ref(), self.window.get()) {
+                (Some(bar), Some(owner)) => bar.reveal(&self.scope, &owner).and_then(|()| bar.focus()),
+                _ => return,
+            };
+            self.check("The connection bar could not take focus", result);
+        } else {
+            self.pull_down_session(None);
+        }
+    }
+
+    fn pull_down_session(self: &Rc<Self>, point: Option<(i32, i32)>) {
+        // UNTESTED: Drag-out must keep tracking the restored caption; check an input desktop with window arrangement on and off.
+        let move_window = || -> Result<(), String> {
+            if !win::window_arranging().map_err(|error| error.message())? {
+                return Ok(());
+            }
+            let point = point.map_or_else(win::cursor, Ok).map_err(|error| error.message())?;
+            self.set_full_screen(false);
+            let window = self.window.get().ok_or("the window is not ready")?;
+            let handle = self.window_handle().ok_or("the window is not ready")?;
+            let offset = win::caption_drag_offset(handle).map_err(|error| error.message())?;
+            window
+                .set_position((point.0 - offset.0, point.1 - offset.1))
+                .map_err(|error| error.to_string())?;
+            win::begin_window_move(handle).map_err(|error| error.message())
+        };
+        if let Err(error) = move_window() {
+            dialogs::message(self, &format!("The session window could not be dragged: {error}"));
+        }
     }
 
     pub(crate) fn minimize(self: &Rc<Self>) {
@@ -827,7 +885,7 @@ impl Shell {
             ),
             None => return,
         };
-        dialogs::inform(self, &text);
+        dialogs::connection_info(self, text);
     }
 
     /// Hooks the window's system menu and timer up to the shell and gives the window its icon.
@@ -996,11 +1054,12 @@ impl Shell {
         let handle = self.window_handle().ok_or("the window is not ready")?;
         let scale = win::scale_of(handle).map_err(|error| error.message())?;
         let monitor = win::monitor_bounds(handle).map_err(|error| error.message())?;
-        let pinned = store::preference_flag(bar::PIN_BAR, false).unwrap_or_else(|error| {
+        let pinned = store::preference_flag(bar::PIN_BAR, true).unwrap_or_else(|error| {
             dialogs::message(self, &format!("The saved preferences could not be read: {error}"));
-            false
+            true
         });
-        let bar = Bar::create(self, address, scale, monitor, pinned).map_err(|error| error.to_string())?;
+        let controls = self.session.borrow().as_ref().is_none_or(|session| session.show_bar);
+        let bar = Bar::create(self, address, scale, monitor, pinned, controls).map_err(|error| error.to_string())?;
         let revealed = bar.reveal(&self.scope, &window);
         *self.bar.borrow_mut() = Some(bar);
         revealed.map_err(|error| error.to_string())?;
@@ -1049,11 +1108,12 @@ impl Shell {
         }
     }
 
-    fn poll_bar(&self) -> Result<(), String> {
+    fn poll_bar(self: &Rc<Self>) -> Result<(), String> {
         let bar = self.bar.borrow();
         let Some(bar) = bar.as_ref() else {
             return Ok(());
         };
+        bar.refresh_colors(self).map_err(|error| error.to_string())?;
         let handle = self.window_handle().ok_or("the window is not ready")?;
         if win::is_minimized(handle) || !win::is_foreground_process(handle) {
             return bar.conceal().map_err(|error| error.to_string());
@@ -1061,9 +1121,10 @@ impl Shell {
         let window = self.window.get().ok_or("the window is not ready")?;
         let monitor = win::monitor_bounds(handle).map_err(|error| error.message())?;
         let scale = win::scale_of(handle).map_err(|error| error.message())?;
+        // UNTESTED: Physical monitor/DPI changes must move the bar and reveal edge together; check mixed-DPI monitors.
         bar.place(monitor, scale).map_err(|error| error.to_string())?;
         let pointer = win::cursor().map_err(|error| error.message())?;
-        match bar.step(pointer, true) {
+        match bar.step(pointer, true, !win::is_enabled(handle)) {
             Step::Reveal => bar.reveal(&self.scope, &window),
             Step::Conceal => bar.conceal(),
             Step::Stay => Ok(()),
@@ -1126,5 +1187,32 @@ impl Shell {
 fn native(message: Message) {
     if let Some(shell) = SHELL.with_borrow(Clone::clone) {
         shell.on_native(message);
+    }
+}
+
+pub(crate) fn bar_native(input: win::BarInput) -> bool {
+    let Some(shell) = SHELL.with_borrow(Clone::clone) else {
+        return false;
+    };
+    let result = shell.bar.borrow().as_ref().map(|bar| bar.input(input));
+    match result {
+        None | Some(Ok(bar::Action::Pass)) => false,
+        Some(Ok(bar::Action::Handled)) => true,
+        Some(Ok(bar::Action::FocusOwner)) => {
+            shell.focus_session();
+            true
+        }
+        Some(Ok(bar::Action::Restore)) => {
+            shell.leave_full_screen();
+            true
+        }
+        Some(Ok(bar::Action::PullDown(point))) => {
+            shell.pull_down_session(Some(point));
+            true
+        }
+        Some(Err(error)) => {
+            dialogs::message(&shell, &format!("The connection bar could not be manipulated: {error}"));
+            true
+        }
     }
 }

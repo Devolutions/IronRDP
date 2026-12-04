@@ -211,7 +211,6 @@ pub(crate) fn options_chevron(up: bool) -> El<Canvas> {
 pub(crate) enum BarGlyph {
     Pin,
     Unpin,
-    Info,
     Minimize,
     Restore,
     Close,
@@ -224,13 +223,27 @@ pub(crate) fn bar_glyph(glyph: BarGlyph, ink: Color) -> El<Canvas> {
         BarGlyph::Unpin => canvas
             .child(shape("M3,1 H9 V5 L11,7 H1 L3,5 Z", Some(ink), Some(ink), 1.2))
             .child(shape("M6,7 V11", None, Some(ink), 1.2)),
-        BarGlyph::Info => canvas
-            .child(shape("M6,0.8 A5.2,5.2 0 1 0 6.01,0.8 Z", None, Some(ink), 1.1))
-            .child(shape("M6,5 V9 M6,2.8 V3.6", None, Some(ink), 1.4)),
         BarGlyph::Minimize => canvas.child(shape("M1.5,9.5 H10.5", None, Some(ink), 1.4)),
         BarGlyph::Restore => canvas
             .child(shape("M1.5,3.5 H8.5 V10.5 H1.5 Z", None, Some(ink), 1.2))
             .child(shape("M3.5,3.5 V1.5 H10.5 V8.5 H8.5", None, Some(ink), 1.2)),
         BarGlyph::Close => canvas.child(shape("M2,2 L10,10 M10,2 L2,10", None, Some(ink), 1.4)),
     }
+}
+
+pub(crate) fn quality_glyph(scope: &rustolonia::AppScope, level: rustolonia::Memo<u32>, ink: Color) -> El<Canvas> {
+    let mut canvas = Canvas::el().width(12.0).height(12.0);
+    for index in 0..4u32 {
+        let height = 3.0 + f64::from(index) * 2.5;
+        canvas = canvas.child(
+            rustolonia::Rectangle::el()
+                .width(2.0)
+                .height(height)
+                .canvas_left(f64::from(index) * 3.0)
+                .canvas_top(12.0 - height)
+                .fill(solid(ink))
+                .opacity(scope.memo(move || if index < level.get() { 1.0 } else { 0.2 })),
+        );
+    }
+    canvas
 }

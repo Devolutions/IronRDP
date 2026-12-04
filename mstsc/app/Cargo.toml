@@ -17,7 +17,9 @@ ironrdp-rdpfile = { path = "../../crates/ironrdp-rdpfile" }
 # `static-host` links the Rustolonia host into the executable instead of loading rustolonia_host.dll next to it.
 rustolonia = { git = "https://github.com/Devolutions/rustolonia", tag = "v12.2.1", default-features = false, features = ["static-host"] }
 windows = { version = "0.62", features = [
+    "UI_ViewManagement",
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Globalization",
     "Win32_Security_Credentials",
@@ -26,6 +28,7 @@ windows = { version = "0.62", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Ole",
     "Win32_System_Variant",
+    "Win32_UI_Accessibility",
     "Win32_UI_Controls",
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_HiDpi",
