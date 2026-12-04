@@ -2959,8 +2959,7 @@ unsafe extern "system" fn advanced_put_smart_sizing(this: *mut c_void, value: i1
         mark_compatibility_persistence_dirty(&settings);
         settings.renderer_window
     };
-    invalidate_renderer(renderer_window);
-    HRESULT(0)
+    input_policy::post_input_policy_update(renderer_window).map_or_else(|error| error.code(), |_| S_OK)
 }
 
 unsafe extern "system" fn advanced_get_smart_sizing(this: *mut c_void, value: *mut i16) -> HRESULT {
@@ -8972,7 +8971,7 @@ pub(crate) struct Control {
     rdpei_input_state: Cell<RdpeiInputState>,
     relative_mouse: RefCell<RelativeMouse>,
     super_pan_offset: Cell<(i32, i32)>,
-    super_pan_raw_input: Cell<bool>,
+    super_pan_raw_input: Cell<Option<input_policy::RawMouseRegistration>>,
     /// RDPEI events built while the session input queue was full, sent before any newer input.
     pending_rdpei_events: RefCell<VecDeque<RdpInputEvent>>,
     /// Route chosen for each touch or pen pointer when it appeared, kept until it leaves.
@@ -9425,7 +9424,7 @@ impl Control {
             rdpei_input_state: Cell::new(RdpeiInputState::default()),
             relative_mouse: RefCell::new(RelativeMouse::default()),
             super_pan_offset: Cell::new((0, 0)),
-            super_pan_raw_input: Cell::new(false),
+            super_pan_raw_input: Cell::new(None),
             pending_rdpei_events: RefCell::new(VecDeque::new()),
             pointer_routes: RefCell::new(HashMap::new()),
             sinks: Rc::new(RefCell::new(BTreeMap::new())),

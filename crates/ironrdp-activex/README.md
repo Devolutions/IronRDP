@@ -885,6 +885,7 @@ Rendering, damage rectangles, and pointer coordinates share the panned viewport.
 Panning pauses outside fullscreen, while smart sizing or relative mouse input is active, and for RemoteApp or multimonitor sessions.
 Enabling it while RemoteApp or multimonitor mode is configured returns `E_NOTIMPL`; invalid `VARIANT_BOOL` values return `E_INVALIDARG`.
 Raw mouse registration is limited to the focused, visible, connected renderer and is released on focus loss, input cancellation, disconnection, and renderer destruction.
+Existing host registrations are restored unless another component has taken ownership.
 
 mstscax's `put_InputAllowed` belongs to a private interface outside the published type library,
 so the control does not expose it.
