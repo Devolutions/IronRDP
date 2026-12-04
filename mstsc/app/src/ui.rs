@@ -817,7 +817,7 @@ impl Shell {
             );
             return;
         };
-        if let Err(error) = win::install(handle, native).and_then(|()| win::set_icons(handle)) {
+        if let Err(error) = win::install(handle, native).and_then(|()| win::keep_icon(handle)) {
             dialogs::message(
                 self,
                 &format!(

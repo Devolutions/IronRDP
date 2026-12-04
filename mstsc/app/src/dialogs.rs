@@ -184,6 +184,16 @@ fn modal(shell: &Rc<Shell>, title: &str, width: f64, height: f64, body: El<Canva
             return;
         }
     };
+    // The icon goes on before the window is shown, because showing the window clears it.
+    let icon = shell
+        .scope
+        .platform_handle(&dialog)
+        .map_err(|error| error.to_string())
+        .and_then(|handle| win::hwnd_from(handle).ok_or_else(|| "the window has no handle".to_owned()))
+        .and_then(|window| win::keep_icon(window).map_err(|error| error.message()));
+    if let Err(error) = icon {
+        message(shell, &format!("The window's icon could not be set: {error}"));
+    }
     let task = Rc::clone(shell);
     let started = shell.scope.spawn_local(async move {
         if let Err(error) = task.scope.show_modal_on(&owner, &dialog).await {
