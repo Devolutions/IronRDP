@@ -2,14 +2,14 @@
 //!
 //! The remote desktop is a native child window that covers the application window, so the bar is a window of its own above it.
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::time::Duration;
 use std::rc::Rc;
 use std::time::Instant;
 
 use rustolonia::{
     AppScope, Border, Button, Canvas, Color, ControlKeyDownEventArgs, El, FontWeight, HorizontalAlignment, Key,
-    KeyModifiers, NavigationMethod, NodeRef, PixelPoint, Show, Signal, Style, TextAlignment, TextBlock,
+    KeyModifiers, NavigationMethod, NodeRef, PixelPoint, ReactiveScope, Show, Signal, Style, TextAlignment, TextBlock,
     VerticalAlignment, Viewbox, Window, WindowDecorations,
 };
 use windows::Win32::Foundation::{HWND, RECT};
@@ -258,8 +258,17 @@ struct Navigation {
     keyboard: Rc<Cell<bool>>,
 }
 
+struct ContentScope(ReactiveScope);
+
+impl Drop for ContentScope {
+    fn drop(&mut self) {
+        self.0.dispose();
+    }
+}
+
 pub(crate) struct Bar {
     window: Window,
+    content_scope: RefCell<ContentScope>,
     handle: HWND,
     pinned: Signal<bool>,
     focused: Signal<bool>,
@@ -309,6 +318,12 @@ impl Bar {
             current,
             keyboard,
         };
+        let content_scope = ContentScope(ReactiveScope::new());
+        let canvas = content_scope.0.run(|| {
+            content(shell, address, pinned, layout, &navigation, controls, colors)
+                .styles(styles(colors))
+                .build(&shell.scope)
+        })?;
         let window = Window::el()
             .title(String::from("Connection bar"))
             .background(Color::from_argb_u32(colors.background))
@@ -327,6 +342,12 @@ impl Bar {
             .on_lost_focus(move |_| focused.set(false))
             .on_key_down(move |args: &mut ControlKeyDownEventArgs| -> rustolonia::Result<()> {
                 match args.key {
+                    Key::Cancel | Key::Pause
+                        if args.key_modifiers.contains(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        args.handled = true;
+                        keys.leave_full_screen();
+                    }
                     Key::Tab => {
                         args.handled = true;
                         key_mode.set(true);
@@ -356,8 +377,7 @@ impl Bar {
                 }
                 Ok(())
             })
-            .styles(styles(colors))
-            .rsx_child(content(shell, address, pinned, layout, &navigation, controls, colors))
+            .with_op(move |_, window| window.set_content(&canvas))
             .build(&shell.scope)?;
         window.set_position(PixelPoint::from(position))?;
         let handle = shell.scope.platform_handle(&window).and_then(|handle| {
@@ -367,6 +387,7 @@ impl Bar {
             .map_err(|error| rustolonia::Error::InvalidValue(error.message()))?;
         Ok(Self {
             window,
+            content_scope: RefCell::new(content_scope),
             handle,
             pinned,
             focused,
@@ -444,10 +465,9 @@ impl Bar {
         }
         let focused = self.focused.get_untracked();
         let selected = self.navigation.current.get();
-        shell.scope.apply_control_styles(&self.window, styles(colors))?;
-        self.window.set_background(Color::from_argb_u32(colors.background))?;
-        self.window.set_content(
-            &content(
+        let next_scope = ContentScope(ReactiveScope::new());
+        let canvas = next_scope.0.run(|| {
+            content(
                 shell,
                 &self.address,
                 self.pinned,
@@ -456,8 +476,12 @@ impl Bar {
                 self.controls,
                 colors,
             )
-            .build(&shell.scope)?,
-        )?;
+            .styles(styles(colors))
+            .build(&shell.scope)
+        })?;
+        self.window.set_background(Color::from_argb_u32(colors.background))?;
+        self.window.set_content(&canvas)?;
+        self.content_scope.replace(next_scope);
         self.colors.set(colors);
         if focused {
             Self::focus_button(self.navigation.buttons[selected])?;
