@@ -626,9 +626,9 @@ dependencies = [
 
 [[package]]
 name = "byteorder"
-version = "1.5.0"
+version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
+checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
 
 [[package]]
 name = "byteorder-lite"
@@ -7016,7 +7016,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
@@ -8787,9 +8787,9 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zrip"
-version = "0.8.31"
+version = "0.8.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3451f705b66207cab69fefc75eacbd132ce4f79b794dd46e1bbbc090ab8e625"
+checksum = "3030a974626e31244e1496a87676b529dd587188001524cfdd16c5c64fb4990d"
 dependencies = [
  "zrip-core",
  "zrip-decode",
@@ -8798,15 +8798,15 @@ dependencies = [
 
 [[package]]
 name = "zrip-core"
-version = "0.14.5"
+version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e272c169a339565f59a6cbef7095b21450c0b745c73445ecd4ba2b4735626b53"
+checksum = "076b01de039bb18dce66629e4b457ce51c1cc5f2d15c7fbe74aa70cfbc8d09c1"
 
 [[package]]
 name = "zrip-decode"
-version = "0.8.23"
+version = "0.8.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "044e3b74d640997a7bc77902ee11983d51d9e6494b5cdf4ef587142a7b1d0e3b"
+checksum = "bd250219eadbaad8f43f48d956d33a49e3ac96d76e30299a17f8b1f477e57928"
 dependencies = [
  "fearless_simd",
  "zrip-core",
@@ -8814,9 +8814,9 @@ dependencies = [
 
 [[package]]
 name = "zrip-encode"
-version = "0.10.8"
+version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4214e805c6a36a8480ae461fb2a58797a3cc13c3ad0cc584b7b9fc4fdc7e45e0"
+checksum = "77a1ac683b3afdf9aaf3345683791dd8710439767a13c35795bce9ca3650fb51"
 dependencies = [
  "fearless_simd",
  "zrip-core",
