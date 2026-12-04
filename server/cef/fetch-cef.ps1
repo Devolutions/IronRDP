@@ -2,15 +2,20 @@
 # CEF_PATH directory for this crate's pinned cef-rs.
 #
 # A cef-distro release publishes, per target, CEF's standard minimal binary
-# distribution (cef_binary_<version>_<platform>_minimal.tar.bz2), its manifest
-# and SBOM, and a SHA256SUMS. This script checks the archive against both the
-# manifest and SHA256SUMS, then imports it with the export-cef-dir tool of the
-# cef-rs revision server/cef/Cargo.toml pins, so cef-rs accepts the directory
-# instead of silently falling back to stock CEF. v156.0.31 instead publishes a
-# ready CEF_PATH (cef-156.0.31-<target>.tar.gz), which is extracted as is.
+# distribution, its manifest and SBOMs, and a SHA256SUMS. This script checks
+# the archive against both the manifest and SHA256SUMS, then imports it with
+# the export-cef-dir tool of the cef-rs revision server/cef/Cargo.toml pins, so
+# cef-rs accepts the directory instead of silently falling back to stock CEF.
+# export-cef-dir reads only a .tar.bz2 under CEF's name
+# (cef_binary_<version>_<platform>_minimal.tar.bz2), as releases up to
+# v156.0.32 publish it; later releases publish cef-<version>-<target>.tar.gz
+# with CEF's name in the manifest's distrib_archive, so that archive is
+# recompressed under CEF's name first. v156.0.31 instead publishes a ready
+# CEF_PATH (cef-156.0.31-<target>.tar.gz, the manifest's package), which is
+# extracted as is.
 #
-# A stock CEF distribution has the same file name as a patched one, so the
-# result is cached by release, target and checksum, never by file name.
+# A stock CEF distribution has the same name as a patched one, so the result is
+# cached by release, target and checksum, never by file name.
 #
 # Prints the CEF_PATH directory; on GitHub Actions it also sets CEF_PATH for
 # later steps.
@@ -99,6 +104,30 @@ try {
             $root = $file.Substring(0, $file.Length - '.tar.gz'.Length)
             Move-Item -LiteralPath (Join-Path $staging $root) -Destination (Join-Path $staging 'cef')
         } else {
+            if ($manifest.distrib_archive) {
+                # export-cef-dir reads only bzip2 and takes the extracted
+                # directory's name, and the CEF version cef-rs checks, from the
+                # archive's name: recompress the archive under CEF's name.
+                $distrib = $manifest.distrib_archive
+                if ($distrib -cnotmatch '^cef_binary_[A-Za-z0-9._+-]+_minimal\.tar\.gz$') { throw "Invalid distrib_archive in manifest-$Target.json" }
+                $root = $distrib.Substring(0, $distrib.Length - '.tar.gz'.Length)
+                $entries = @(& tar -tzf $archive)
+                if ($LASTEXITCODE -ne 0) { throw "Cannot list $file" }
+                foreach ($entry in $entries) {
+                    $parts = $entry.Split('/')
+                    if ($parts[0] -cne $root -or $parts -contains '..' -or $entry.Contains('\')) { throw "Unexpected path in ${file}: $entry" }
+                }
+                $unpacked = Join-Path $work 'unpacked'
+                New-Item -ItemType Directory -Path $unpacked | Out-Null
+                Write-Host "Recompressing $file as $root.tar.bz2"
+                & tar -xzf $archive -C $unpacked | Out-Host
+                if ($LASTEXITCODE -ne 0) { throw "Cannot extract $file" }
+                Remove-Item -LiteralPath $archive
+                $archive = Join-Path $work "$root.tar.bz2"
+                & tar -cjf $archive -C $unpacked $root | Out-Host
+                if ($LASTEXITCODE -ne 0) { throw "Cannot recompress $file" }
+                Remove-Item -LiteralPath $unpacked -Recurse -Force
+            }
             # export-cef-dir from the cef-rs revision the crate builds with.
             $cargoToml = Get-Content -Raw -LiteralPath (Join-Path $crate 'Cargo.toml')
             $pin = [regex]::Match($cargoToml, 'git = "(https://github\.com/tauri-apps/cef-rs)", rev = "([0-9a-f]{40})"')
