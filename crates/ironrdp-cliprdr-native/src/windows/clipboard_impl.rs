@@ -702,6 +702,8 @@ pub(crate) struct ClipboardWindowState {
     inner: UnsafeCell<WinClipboardImpl>,
     busy: Cell<bool>,
     window_is_active: Cell<bool>,
+    /// Local clipboard changes are announced even while this process is active.
+    announce_while_active: Cell<bool>,
     missed_backend_events: Cell<u32>,
     missed_clipboard_update: Cell<bool>,
     missed_retry_timer: Cell<bool>,
@@ -725,6 +727,7 @@ impl ClipboardWindowState {
             inner: UnsafeCell::new(inner),
             busy: Cell::new(false),
             window_is_active: Cell::new(window_is_active),
+            announce_while_active: Cell::new(false),
             missed_backend_events: Cell::new(0),
             missed_clipboard_update: Cell::new(false),
             missed_retry_timer: Cell::new(false),
@@ -770,12 +773,21 @@ impl ClipboardWindowState {
         Some(result)
     }
 
+    pub(crate) fn set_announce_while_active(&self, announce: bool) {
+        self.announce_while_active.set(announce);
+    }
+
     fn on_clipboard_update(&self, ctx: &mut WinClipboardImpl) {
         // We need to send copy message from remote only when window is NOT active, because if
         // it is active, then user wants to perform copy from remote instead. Also, we need to
         // check that we are not the source of the clipboard change, because if we are,
         // then we don't need to send copy message to remote.
-        if !(self.window_is_active.get() || ctx.owns_clipboard()) {
+        //
+        // A RemoteApp client shares the desktop with local apps, and its windows are often
+        // active while the clipboard changes elsewhere (clipboard history, background tools), so
+        // it announces every change it did not make itself.
+        let suppressed_by_focus = self.window_is_active.get() && !self.announce_while_active.get();
+        if !(suppressed_by_focus || ctx.owns_clipboard()) {
             ctx.handle_event(BackendEvent::ClipboardUpdated);
         }
     }

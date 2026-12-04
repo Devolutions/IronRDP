@@ -1,10 +1,11 @@
 use ironrdp_client::rail::{RailClient, RailControlEvent, RailEvent, RailInputEvent};
 use ironrdp_core::{decode, encode_vec};
+use ironrdp_pdu::rdp::capability_sets::RailSupportLevel;
 use ironrdp_rail::pdu::{
     AccentColor, ActivatePdu, ClientStatusPdu, ClientSystemParameter, ClientSystemParametersPdu, CloakPdu, ExecutePdu,
-    ExecuteResult, ExecuteResultPdu, FilterKeys, HandshakeExPdu, HandshakePdu, HighContrast, LocalMoveSizePdu,
-    MinMaxInfoPdu, MoveSizeType, RailPdu, Rectangle, SnapArrangePdu, StickyKeys, SystemParameterRectangle,
-    TaskbarInfoPdu, TaskbarMessage, ToggleKeys, WindowMovePdu,
+    ExecuteResult, ExecuteResultPdu, FilterKeys, HandshakeExPdu, HandshakePdu, HighContrast, LanguageImeInfoPdu,
+    LanguageProfileType, LocalMoveSizePdu, MinMaxInfoPdu, MoveSizeType, RailGuid, RailPdu, Rectangle, SnapArrangePdu,
+    StickyKeys, SystemParameterRectangle, TaskbarInfoPdu, TaskbarMessage, ToggleKeys, WindowMovePdu,
 };
 use ironrdp_svc::{SvcMessage, SvcProcessor as _};
 use proptest::prelude::*;
@@ -444,6 +445,32 @@ proptest! {
     }
 }
 
+// oracle: spec MS-RDPERP §2.2.2.10.1 (the Language Profile Information PDU is sent only when both
+// endpoints advertise TS_RAIL_LEVEL_LANGUAGE_IME_SYNC_SUPPORTED)
+#[rstest]
+#[case::both_endpoints(RailSupportLevel::SUPPORTED | RailSupportLevel::LANGUAGE_IME_SYNC_SUPPORTED, true)]
+#[case::not_both_endpoints(RailSupportLevel::SUPPORTED, false)]
+#[case::not_negotiated(RailSupportLevel::empty(), false)]
+fn language_profile_needs_ime_sync_from_both_endpoints(#[case] negotiated: RailSupportLevel, #[case] sent: bool) {
+    let mut client = established_client(None);
+    client.set_negotiated_support_level(negotiated);
+    let profile = LanguageImeInfoPdu {
+        profile_type: LanguageProfileType::KeyboardLayout,
+        language_id: 0x0409,
+        language_profile_clsid: RailGuid::NULL,
+        profile_guid: RailGuid::NULL,
+        keyboard_layout: 0x0000_0409,
+    };
+
+    let result = client.queue_input(RailInputEvent::LanguageImeInfo(profile));
+
+    if sent {
+        assert_eq!(sent_pdus(result.unwrap().into()), [RailPdu::LanguageImeInfo(profile)]);
+    } else {
+        assert!(result.is_err());
+    }
+}
+
 fn handshake(client: &mut RailClient, handshake_ex_flags: Option<u32>) -> Vec<SvcMessage> {
     let pdu = match handshake_ex_flags {
         Some(flags) => RailPdu::HandshakeEx(HandshakeExPdu { build_number: 1, flags }),
@@ -817,4 +844,45 @@ fn server_window_controls_reach_the_host() {
             RailEvent::Control(RailControlEvent::TaskbarInfo(taskbar)),
         ]
     );
+}
+
+// oracle: reference microsoft/FreeRDP-mirror@f31f15e7cc3d:channels/rail/server/rail_main.c
+#[test]
+fn execute_result_with_a_null_terminated_program_decodes() {
+    // The WSLg compositor echoes the requested program with its null terminator in ExeOrFile.
+    let mut bytes = vec![
+        0x80, 0x00, // orderType: TS_RAIL_ORDER_EXEC_RESULT
+        0x28, 0x00, // orderLength: 40
+        0x00, 0x00, // Flags
+        0x00, 0x00, // ExecResult: RAIL_EXEC_S_OK
+        0x00, 0x00, 0x00, 0x00, // RawResult
+        0x00, 0x00, // Padding
+        0x18, 0x00, // ExeOrFileLength: 24
+    ];
+    bytes.extend("dummy-entry ".encode_utf16().flat_map(u16::to_le_bytes));
+
+    let pdu: RailPdu = decode(bytes.as_slice()).expect("decode the execute result");
+
+    let RailPdu::ExecuteResult(result) = pdu else {
+        panic!("expected an execute result, got {pdu:?}");
+    };
+    assert_eq!(result.executable, "dummy-entry");
+}
+
+// oracle: spec MS-RDPERP §2.2.2.3.2 (ExeOrFile MUST be present: it names the program to launch)
+#[test]
+fn execute_result_with_only_a_null_terminator_is_rejected() {
+    // Without its terminator, nothing names the program, and the result could not be encoded again.
+    let bytes = [
+        0x80, 0x00, // orderType: TS_RAIL_ORDER_EXEC_RESULT
+        0x12, 0x00, // orderLength: 18
+        0x00, 0x00, // Flags
+        0x00, 0x00, // ExecResult: RAIL_EXEC_S_OK
+        0x00, 0x00, 0x00, 0x00, // RawResult
+        0x00, 0x00, // Padding
+        0x02, 0x00, // ExeOrFileLength: 2
+        0x00, 0x00, // ExeOrFile: a null terminator only
+    ];
+
+    assert!(decode::<RailPdu>(bytes.as_slice()).is_err());
 }

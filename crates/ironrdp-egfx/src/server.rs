@@ -75,8 +75,8 @@ use crate::pdu::{
     CapabilitiesAdvertisePdu, CapabilitiesConfirmPdu, CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags,
     CapabilitiesV103Flags, CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet, Codec1Type, Codec2Type,
     CreateSurfacePdu, DeleteSurfacePdu, Encoding, EndFramePdu, FrameAcknowledgePdu, GfxPdu, MapSurfaceToOutputPdu,
-    PixelFormat, QoeFrameAcknowledgePdu, ResetGraphicsPdu, StartFramePdu, Timestamp, WireToSurface1Pdu,
-    WireToSurface2Pdu, encode_avc420_bitmap_stream,
+    MapSurfaceToWindowPdu, PixelFormat, QoeFrameAcknowledgePdu, ResetGraphicsPdu, StartFramePdu, Timestamp,
+    WireToSurface1Pdu, WireToSurface2Pdu, encode_avc420_bitmap_stream,
 };
 
 // ============================================================================
@@ -765,19 +765,26 @@ impl FrameTracker {
 
     /// Discard pending frames for a graphics reset without ending the DVC generation.
     /// Previously issued frames can still be named by delayed suspend ACKs.
+    /// A suspension outlives the reset.
+    /// The client does not repeat SUSPEND_FRAME_ACKNOWLEDGEMENT after RDPGFX_RESET_GRAPHICS_PDU.
     fn clear_pending_frames(&mut self) {
         self.unacknowledged.clear();
         self.client_queue_depth = 0;
+        self.last_backpressure_state = false;
+    }
+
+    /// Discard pending frames and any suspension ahead of a new capability exchange.
+    fn clear_acknowledgement_state(&mut self) {
+        self.clear_pending_frames();
         self.ack_suspended = false;
         self.suspension_outstanding.clear();
         self.suspension_first_frame_id = None;
-        self.last_backpressure_state = false;
         self.last_ack_suspended_state = false;
     }
 
     /// Clear per-channel tracking while preserving operator config and the connection ceiling.
     pub fn clear(&mut self) {
-        self.clear_pending_frames();
+        self.clear_acknowledgement_state();
         self.generation_first_frame_id = self.next_frame_id;
     }
 }
@@ -1036,6 +1043,27 @@ pub trait GraphicsPipelineHandler: Send {
     /// At this point, capability negotiation is complete.
     /// The handler should create surfaces and start sending frames.
     fn on_ready(&mut self, negotiated: &CapabilitySet);
+
+    /// Called with the capability set the server is about to confirm, before
+    /// the CapabilitiesConfirm is queued.
+    ///
+    /// Return `false` to decline the graphics pipeline for this client: no
+    /// CapabilitiesConfirm is sent, [`on_ready`](Self::on_ready) is not called,
+    /// and the server stays waiting for capabilities. MS-RDPEGFX has no decline
+    /// PDU; an unconfirmed pipeline is the state a client is in before the
+    /// server answers, and clients render the session's other graphics output
+    /// (bitmap updates) in it. Decline when the server can't produce anything
+    /// the client can decode, for example a server that only encodes H.264 and
+    /// a client that advertised `AVC_DISABLED` on every capability set.
+    /// Confirming the pipeline and then sending bitmap updates instead is a
+    /// protocol error some clients disconnect on (Windows App for Android
+    /// does, about two seconds after activation).
+    ///
+    /// The default accepts every negotiated set.
+    fn accept_capabilities(&mut self, negotiated: &CapabilitySet) -> bool {
+        let _ = negotiated;
+        true
+    }
 
     /// Called when a frame has been acknowledged by the client
     ///
@@ -1450,6 +1478,45 @@ impl GraphicsPipelineServer {
             }));
 
         debug!(surface_id, origin_x, origin_y, "Mapped surface to output");
+        true
+    }
+
+    /// Present a surface in a RemoteApp window instead of on the output, as Enhanced RemoteApp
+    /// does ([MS-RDPEGFX] 2.2.2.20 RDPGFX_MAP_SURFACE_TO_WINDOW_PDU).
+    ///
+    /// `mapped_width` and `mapped_height` are the part of the surface the window shows. Returns
+    /// `false`, and queues nothing, for an unknown surface or a mapped size that is zero or larger
+    /// than the surface, which a client would reject.
+    ///
+    /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/2ec1357c-ee65-4d9b-89f3-8fc49348c92a
+    pub fn map_surface_to_window(
+        &mut self,
+        surface_id: u16,
+        window_id: u64,
+        mapped_width: u32,
+        mapped_height: u32,
+    ) -> bool {
+        let Some(surface) = self.surfaces.get(surface_id) else {
+            return false;
+        };
+        if !(1..=u32::from(surface.width)).contains(&mapped_width)
+            || !(1..=u32::from(surface.height)).contains(&mapped_height)
+        {
+            return false;
+        }
+
+        self.output_queue
+            .push_back(GfxPdu::MapSurfaceToWindow(MapSurfaceToWindowPdu {
+                surface_id,
+                window_id,
+                mapped_width,
+                mapped_height,
+            }));
+
+        debug!(
+            surface_id,
+            window_id, mapped_width, mapped_height, "Mapped surface to window"
+        );
         true
     }
 
@@ -2191,6 +2258,54 @@ impl GraphicsPipelineServer {
         Ok(frame_id)
     }
 
+    /// Queue the opacity of part of a surface as an Alpha codec bitmap ([MS-RDPEGFX] 2.2.4.3).
+    ///
+    /// For a surface mapped to a RemoteApp window this is the only way to make it translucent:
+    /// [MS-RDPEGFX] 3.3.5.1 has the client keep the alpha other codecs carry out of such a
+    /// surface. Send it after the color of the same region; the client keeps it while later
+    /// commands change only the color.
+    ///
+    /// `alpha` holds one opacity byte per pixel of `region`, row by row. `region` uses exclusive
+    /// right and bottom bounds and must lie inside the surface, which should use
+    /// [`PixelFormat::ARgb`]. The rejections are those of [`Self::try_send_uncompressed_region()`].
+    ///
+    /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
+    pub fn try_send_alpha_region(
+        &mut self,
+        surface_id: u16,
+        alpha: &[u8],
+        region: ExclusiveRectangle,
+        timestamp_ms: u32,
+    ) -> Result<u32, FrameSubmissionError> {
+        if region.left >= region.right || region.top >= region.bottom {
+            return Err(FrameSubmissionError::InvalidFrame);
+        }
+        // INVARIANT: the check above established that both extents are positive.
+        let area = usize::from(region.right - region.left) * usize::from(region.bottom - region.top);
+        if area != alpha.len() {
+            return Err(FrameSubmissionError::InvalidFrame);
+        }
+        let surface = self.prepare_with(surface_id, |_| Ok(()))?;
+        if !Self::rect_fits_surface(&surface, &region) {
+            return Err(FrameSubmissionError::InvalidFrame);
+        }
+
+        let timestamp = Self::make_timestamp(timestamp_ms);
+        let frame_id = self.frames.begin_frame(timestamp);
+        self.output_queue
+            .push_back(GfxPdu::StartFrame(StartFramePdu { timestamp, frame_id }));
+        self.output_queue.push_back(GfxPdu::WireToSurface1(WireToSurface1Pdu {
+            surface_id,
+            codec_id: Codec1Type::Alpha,
+            pixel_format: surface.pixel_format,
+            destination_rectangle: region,
+            bitmap_data: ironrdp_graphics::alpha::encode(alpha),
+        }));
+        self.output_queue.push_back(GfxPdu::EndFrame(EndFramePdu { frame_id }));
+
+        Ok(frame_id)
+    }
+
     /// Queue a RemoteFX Progressive frame for transmission.
     ///
     /// Progressive frames use `WireToSurface2Pdu` with a pre-encoded progressive
@@ -2490,12 +2605,8 @@ impl GraphicsPipelineServer {
         let mode = self.compression_mode;
         let pdus: Vec<_> = self.output_queue.drain(..).collect();
 
-        // D2: ZGFX compression timing. drain_output runs synchronously on the
-        // event-dispatch thread and is held under both `this.lock()` and the
-        // SharedWriter lock — so any slowness here blocks both inbound PDU
-        // processing AND outbound writes. Sum per-PDU compress times; log
-        // INFO if the batch exceeded a budget so operators can see when ZGFX
-        // is the limiter on a slow VM.
+        // `drain_output` runs synchronously on the caller's send path (for example under `GfxServerHandle`'s mutex on
+        // the connection task), so slow ZGFX compression delays inbound PDU processing and outbound queuing.
         let drain_start = Instant::now();
         let mut total_uncompressed: usize = 0;
         let mut total_compressed: usize = 0;
@@ -2544,9 +2655,8 @@ impl GraphicsPipelineServer {
             })
             .collect();
 
-        // D2: log batch timing. INFO threshold at 10ms — anything above is
-        // significant for the per-frame budget. Always log at DEBUG so the
-        // ZGFX ratio is visible during normal debug sessions.
+        // Log batches taking at least 10 ms at INFO because they eat into the per-frame budget, and shorter non-empty
+        // batches at DEBUG so the ZGFX compression ratio stays visible in debug traces.
         let elapsed = drain_start.elapsed();
         if elapsed >= core::time::Duration::from_millis(10) {
             tracing::info!(
@@ -2604,7 +2714,7 @@ impl GraphicsPipelineServer {
                  state for re-initialization (no DeleteSurface PDU emitted, surface ID counter reset)"
             );
             self.surfaces.reset_for_reinit();
-            self.frames.clear_pending_frames();
+            self.frames.clear_acknowledgement_state();
             self.reset_graphics_sent = false;
         }
 
@@ -2640,6 +2750,17 @@ impl GraphicsPipelineServer {
                 })
             }),
         );
+
+        if !self.handler.accept_capabilities(&negotiated) {
+            debug!(
+                ?negotiated,
+                "EGFX: the handler declined the graphics pipeline, no CapabilitiesConfirm sent"
+            );
+            self.negotiated_caps = None;
+            self.codec_caps = CodecCapabilities::default();
+            self.state = ServerState::WaitingForCapabilities;
+            return;
+        }
 
         self.codec_caps = CodecCapabilities::from_capability_set(&negotiated);
         self.state = ServerState::Ready;
@@ -2722,6 +2843,10 @@ impl_as_any!(GraphicsPipelineServer);
 impl DvcProcessor for GraphicsPipelineServer {
     fn channel_name(&self) -> &str {
         CHANNEL_NAME
+    }
+
+    fn max_message_size(&self) -> Option<usize> {
+        Some(256 * 1024)
     }
 
     fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
@@ -3013,6 +3138,100 @@ mod tests {
         assert!(!tracker.resume_from_untracked_ack(during_pause, 99));
         tracker.clear();
         assert!(!tracker.suspend_from_untracked_ack(suspended_frame));
+    }
+
+    /// Declines every capability set and records the callbacks it gets.
+    #[derive(Default)]
+    struct DecliningHandler {
+        decline: bool,
+        offered: std::sync::Arc<core::sync::atomic::AtomicUsize>,
+        ready: std::sync::Arc<core::sync::atomic::AtomicUsize>,
+    }
+
+    impl GraphicsPipelineHandler for DecliningHandler {
+        fn capabilities_advertise(&mut self, _pdu: &CapabilitiesAdvertisePdu) {}
+        fn on_ready(&mut self, _negotiated: &CapabilitySet) {
+            self.ready.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        fn accept_capabilities(&mut self, _negotiated: &CapabilitySet) -> bool {
+            self.offered.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            !self.decline
+        }
+    }
+
+    fn avc_disabled_advertise() -> CapabilitiesAdvertisePdu {
+        CapabilitiesAdvertisePdu::from_typed(&[CapabilitySet::V10_7 {
+            flags: CapabilitiesV107Flags::AVC_DISABLED | CapabilitiesV107Flags::SMALL_CACHE,
+        }])
+    }
+
+    fn confirms(server: &GraphicsPipelineServer) -> usize {
+        server
+            .output_queue
+            .iter()
+            .filter(|pdu| matches!(pdu, GfxPdu::CapabilitiesConfirm(_)))
+            .count()
+    }
+
+    #[test]
+    fn a_declined_pipeline_sends_no_capabilities_confirm() {
+        let handler = DecliningHandler {
+            decline: true,
+            ..Default::default()
+        };
+        let (offered, ready) = (
+            std::sync::Arc::clone(&handler.offered),
+            std::sync::Arc::clone(&handler.ready),
+        );
+        let mut server = GraphicsPipelineServer::new(Box::new(handler));
+
+        server.handle_capabilities_advertise(avc_disabled_advertise());
+
+        assert_eq!(offered.load(core::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(confirms(&server), 0);
+        assert_eq!(ready.load(core::sync::atomic::Ordering::Relaxed), 0);
+        assert!(!server.is_ready());
+        assert!(server.negotiated_capabilities().is_none());
+    }
+
+    #[test]
+    fn an_accepted_pipeline_is_confirmed() {
+        let handler = DecliningHandler::default();
+        let ready = std::sync::Arc::clone(&handler.ready);
+        let mut server = GraphicsPipelineServer::new(Box::new(handler));
+
+        server.handle_capabilities_advertise(avc_disabled_advertise());
+
+        assert_eq!(confirms(&server), 1);
+        assert_eq!(ready.load(core::sync::atomic::Ordering::Relaxed), 1);
+        assert!(server.is_ready());
+    }
+
+    #[test]
+    fn a_declined_re_advertise_leaves_the_ready_state() {
+        let handler = DecliningHandler::default();
+        let mut server = GraphicsPipelineServer::new(Box::new(handler));
+        server.handle_capabilities_advertise(avc_disabled_advertise());
+        assert!(server.is_ready());
+        server.output_queue.clear();
+
+        server.handler = Box::new(DecliningHandler {
+            decline: true,
+            ..Default::default()
+        });
+        server.handle_capabilities_advertise(avc_disabled_advertise());
+
+        assert_eq!(confirms(&server), 0);
+        assert!(!server.is_ready());
+        assert!(server.negotiated_capabilities().is_none());
+    }
+
+    #[test]
+    fn the_default_handler_accepts_every_set() {
+        let mut server = GraphicsPipelineServer::new(Box::new(DefaultsHandler));
+        server.handle_capabilities_advertise(avc_disabled_advertise());
+        assert_eq!(confirms(&server), 1);
+        assert!(server.is_ready());
     }
 
     struct DefaultsHandler;

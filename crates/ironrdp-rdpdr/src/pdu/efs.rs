@@ -302,6 +302,16 @@ impl CoreCapability {
             .any(|capability| capability.header.cap_type == CapabilityType::Port)
     }
 
+    /// Returns whether the general capability set supports [3.3.5.1.5] Sending a Server User Logged On Message.
+    ///
+    /// [3.3.5.1.5]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/2ecd5c18-8c8c-4f5d-97ef-794ce19e91ba
+    pub fn supports_user_logged_on(&self) -> bool {
+        self.capabilities.iter().any(|capability| {
+            matches!(&capability.capability_data, CapabilityData::General(general)
+                if general.extended_pdu.contains(ExtendedPdu::RDPDR_USER_LOGGEDON_PDU))
+        })
+    }
+
     pub fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         ensure_size!(ctx: self.name(), in: dst, size: self.size());
         dst.write_u16(cast_length!(
@@ -1327,27 +1337,38 @@ impl DeviceAnnounceHeader {
         }
     }
 
+    /// Returns the name a drive announce carries in DeviceData for a drive named `name`.
+    ///
+    /// [MS-RDPEFS] 2.2.1.3, "Device Announce Header (DEVICE_ANNOUNCE)", lists `<`, `>`, `"`, `/`, `\`
+    /// and `|` as invalid in PreferredDosName, and a colon anywhere but at the end.
+    /// It sets no such rule for DeviceData, but Windows refuses a drive whose DeviceData name holds one of them.
+    /// Like FreeRDP, this function replaces each of them with `_`, and NUL too, since it would end the name early.
+    /// Every other character is kept.
+    /// The announce writes the result as its UTF-8 bytes followed by a NUL terminator.
+    ///
+    /// INVARIANT: the result holds none of `<`, `>`, `"`, `/`, `\`, `|` and NUL,
+    /// and a colon only as its last character.
+    ///
+    /// [MS-RDPEFS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/32e34332-774b-4ead-8c9d-5d64720d6bf9
+    pub fn announced_drive_name(name: &str) -> String {
+        name.char_indices()
+            .map(|(i, c)| match c {
+                '<' | '>' | '"' | '/' | '\\' | '|' | '\0' => '_',
+                // `i` is a byte offset and a colon is one byte,
+                // so the colon ends `name` exactly when `i + 1` is its length.
+                ':' if i + 1 != name.len() => '_',
+                _ => c,
+            })
+            .collect()
+    }
+
     fn new_drive(device_id: u32, name: String) -> Self {
         // MS-RDPEFS 2.2.3.1 asks for the name in DeviceData as a Unicode string with DRIVE_CAPABILITY_VERSION_02,
         // which this client advertises, but Windows 11 and Windows Server 2022 and 2025 read the field as 8-bit
-        // characters: a UTF-16 name shows as its first letter. FreeRDP's client writes the name as 8-bit characters too.
-        let device_data = {
-            let char_count = name.chars().count();
-            let mut out: Vec<u8> = name
-                .chars()
-                .enumerate()
-                .map(|(i, c)| match c {
-                    // Windows refuses an 8-bit name with a character MS-RDPEFS 2.2.1.3 forbids in a device name, or
-                    // a colon before its end; FreeRDP replaces them too. A NUL would end the name early.
-                    '<' | '>' | '"' | '/' | '\\' | '|' | '\0' => b'_',
-                    ':' if i + 1 != char_count => b'_',
-                    // A character outside ASCII has no 8-bit form here.
-                    _ => u8::try_from(c).ok().filter(u8::is_ascii).unwrap_or(b'_'),
-                })
-                .collect();
-            out.push(0 /* NUL terminator */);
-            out
-        };
+        // characters: a UTF-16 name shows as its first letter. FreeRDP's client writes the name as 8-bit characters too:
+        // the bytes of its UTF-8 name, which Windows Server 2025 shows with the characters outside ASCII intact.
+        let mut device_data = Self::announced_drive_name(&name).into_bytes();
+        device_data.push(0 /* NUL terminator */);
 
         Self {
             device_type: DeviceType::Filesystem,
@@ -1547,7 +1568,8 @@ impl DeviceAnnounceHeader {
         self.preferred_dos_name.0.strip_prefix("PRN")?.parse().ok()
     }
 
-    pub(crate) fn device_type(&self) -> DeviceType {
+    /// Returns the announced device type.
+    pub fn device_type(&self) -> DeviceType {
         self.device_type
     }
 
@@ -1565,7 +1587,8 @@ impl DeviceAnnounceHeader {
     /// For [`DeviceType::Filesystem`], the full drive name, null-terminated, as 8-bit characters.
     /// [2.2.3.1] Client Device List Announce (DR_DEVICELIST_ANNOUNCE) asks for a null-terminated Unicode string, but
     /// Windows reads the field as 8-bit characters, so a UTF-16 name shows as its first letter.
-    /// Characters outside ASCII, a NUL, and the characters a device name may not contain become `_`.
+    /// Characters outside ASCII go as their UTF-8 bytes; a NUL, and the characters a device name may not contain,
+    /// become `_`.
     ///
     /// [2.2.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/d8b2bc1c-0207-4c15-abe3-62eaa2afcaf1
     pub fn device_data(&self) -> &[u8] {
@@ -5628,6 +5651,16 @@ pub struct ClientDriveSetInformationResponse {
 
 impl ClientDriveSetInformationResponse {
     const NAME: &'static str = "DR_DRIVE_SET_INFORMATION_RSP";
+
+    /// Returns the device and completion identifiers and the operation status.
+    pub fn device_io_reply(&self) -> &DeviceIoResponse {
+        &self.device_io_reply
+    }
+
+    /// Returns the length acknowledged by the client.
+    pub fn length(&self) -> u32 {
+        self.length
+    }
 
     pub fn new(req: &ServerDriveSetInformationRequest, io_status: NtStatus) -> EncodeResult<Self> {
         Ok(Self {

@@ -105,6 +105,66 @@ fn dibv5_to_png_conversion_1() {
     assert_eq!(converted, input);
 }
 
+/// `CF_DIBV5` that Windows 11 synthesized after `Clipboard.SetImage` of `WINDOWS_DIBV5_IMAGE`: a 124-byte
+/// `BI_BITFIELDS` header with the standard masks, the three masks again, then 32 bytes of bottom-up pixels.
+const WINDOWS_DIBV5: &[u8] = include_bytes!("../../test_data/pdu/clipboard/cf_dibv5_bitfields_windows.pdu");
+
+/// The 4x2 image put on the Windows clipboard, top row first.
+#[rustfmt::skip]
+const WINDOWS_DIBV5_IMAGE: [[u8; 3]; 8] = [
+    [255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255],
+    [0, 0, 0], [255, 255, 0], [0, 255, 255], [128, 64, 32],
+];
+
+/// `WINDOWS_DIBV5` without the masks repeated after the header.
+fn windows_dibv5_without_repeated_masks() -> Vec<u8> {
+    let mut input = WINDOWS_DIBV5.to_vec();
+    input.drain(124..136);
+    input
+}
+
+/// Decodes a PNG produced by `dibv5_to_png` into its RGB pixels, top row first.
+fn png_rgb(png_bytes: &[u8]) -> Vec<[u8; 3]> {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(png_bytes)).read_info().unwrap();
+    let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    assert_eq!((info.width, info.height, info.color_type), (4, 2, ColorType::Rgba));
+    buf.chunks_exact(4)
+        .map(|pixel| [pixel[0], pixel[1], pixel[2]])
+        .collect()
+}
+
+// oracle: reference CF_DIBV5 captured from the Windows 11 clipboard after `Clipboard.SetImage` of
+// `WINDOWS_DIBV5_IMAGE`.
+#[test]
+fn dibv5_bitfields_skips_masks_repeated_after_the_header() {
+    assert_eq!(png_rgb(&dibv5_to_png(WINDOWS_DIBV5).unwrap()), WINDOWS_DIBV5_IMAGE);
+    assert_eq!(validate_dibv5(WINDOWS_DIBV5).unwrap(), WINDOWS_DIBV5.len());
+}
+
+// oracle: spec Standard Clipboard Formats §CF_DIBV5 ("a BITMAPV5HEADER structure followed by the bitmap color
+// space information and the bitmap bits"; the capture embeds no color profile).
+#[test]
+fn dibv5_bitfields_reads_pixels_right_after_the_header() {
+    let input = windows_dibv5_without_repeated_masks();
+
+    assert_eq!(png_rgb(&dibv5_to_png(&input).unwrap()), WINDOWS_DIBV5_IMAGE);
+    assert_eq!(validate_dibv5(&input).unwrap(), input.len());
+}
+
+// oracle: mutant skipping bytes that equal the masks without checking that a complete bitmap follows them.
+#[test]
+fn dibv5_bitfields_keeps_first_pixels_equal_to_the_masks() {
+    let mut input = windows_dibv5_without_repeated_masks();
+    // Pixels are BGRA, so the masks read as red, green and blue.
+    input[124..136].copy_from_slice(&[0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 0]);
+
+    // The bitmap is bottom-up: its first pixels start the bottom row.
+    let mut expected = WINDOWS_DIBV5_IMAGE;
+    expected[4..7].copy_from_slice(&[[255, 0, 0], [0, 255, 0], [0, 0, 255]]);
+    assert_eq!(png_rgb(&dibv5_to_png(&input).unwrap()), expected);
+}
+
 /// Reads the first pixel's RGBA bytes out of a PNG produced by `dibv5_to_png`, which always emits
 /// 8-bit RGBA (it is generated from the already-normalized, alpha-preserving BGRA `DIBV5` bitmap).
 fn first_pixel_rgba(png_bytes: &[u8]) -> [u8; 4] {
@@ -152,6 +212,46 @@ fn html_failure() {
     assert!(cf_html_to_plain_html(b"Version:0.9\r\n<html>nopers</html>").is_err());
     // Out of bounds headers
     assert!(cf_html_to_plain_html(b"StartFragment:999\r\nEndFragment:9999\r\n<html>nopers</html>").is_err());
+}
+
+/// `CF_HTML` the way the Windows 11 Photos app writes it with each copied image.
+/// Its markers are `<!--StartFragment -->` and `<!--EndFragment -->`, with a space before `-->`.
+fn photos_cf_html(start_marker: &str, end_marker: &str) -> Vec<u8> {
+    let fragment = "<p><img src=\"file:///C:/Users/user/Pictures/photo.jpg\"></p>";
+    let before = format!("<!DOCTYPE><HTML><HEAD></HEAD><BODY>{start_marker}");
+    let after = format!("{end_marker}</BODY></HTML>");
+    let header_len =
+        "Version:1.0\r\nStartHTML:00000000\r\nEndHTML:00000000\r\nStartFragment:00000000\r\nEndFragment:00000000\r\n"
+            .len();
+    let start_fragment = header_len + before.len();
+    let end_fragment = start_fragment + fragment.len();
+    let end_html = end_fragment + after.len();
+    let mut out = format!(
+        "Version:1.0\r\nStartHTML:{header_len:08}\r\nEndHTML:{end_html:08}\r\nStartFragment:{start_fragment:08}\r\nEndFragment:{end_fragment:08}\r\n{before}{fragment}{after}"
+    )
+    .into_bytes();
+    out.push(0); // The clipboard data is null-terminated.
+    out
+}
+
+#[test]
+fn cf_html_with_space_before_marker_end_is_read() {
+    // oracle: reference Windows 11 Photos app clipboard (marker form and header layout as it writes them)
+    let input = photos_cf_html("<!--StartFragment -->", "<!--EndFragment -->");
+    assert_eq!(
+        cf_html_to_plain_html(&input).unwrap(),
+        "<p><img src=\"file:///C:/Users/user/Pictures/photo.jpg\"></p>"
+    );
+    assert_eq!(validate_cf_html(&input).unwrap(), input.len() - 1);
+}
+
+#[test]
+fn cf_html_without_fragment_markers_is_rejected() {
+    // oracle: mutant accepting any comment around the fragment offsets
+    let input = photos_cf_html("<!--Start Fragment-->", "<!--EndFragment-->");
+    assert!(cf_html_to_plain_html(&input).is_err());
+    let input = photos_cf_html("<!--StartFragment-->", "<!--EndFragment- ->");
+    assert!(cf_html_to_plain_html(&input).is_err());
 }
 
 #[test]

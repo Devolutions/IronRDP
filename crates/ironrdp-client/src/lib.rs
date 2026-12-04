@@ -7,6 +7,8 @@
 #![allow(clippy::cast_possible_wrap)]
 #![allow(clippy::cast_sign_loss)]
 
+#[cfg(all(windows, feature = "dvc-com-plugin"))]
+pub mod addins;
 #[cfg(feature = "sound")]
 pub mod audio;
 #[cfg(all(feature = "gateway", feature = "entra-auth"))]
@@ -20,6 +22,8 @@ pub mod egfx_cache;
 #[cfg(feature = "entra-auth")]
 pub mod entra;
 pub mod h264;
+#[cfg(windows)]
+mod hvsocket;
 #[cfg(feature = "entra-auth")]
 pub mod interactive_entra;
 #[cfg(feature = "multipoint")]
@@ -39,6 +43,8 @@ pub mod telemetry;
 mod text_input;
 #[cfg(feature = "video")]
 pub mod video;
+#[cfg(all(windows, feature = "wslg"))]
+mod wslg;
 
 #[cfg(feature = "__test")]
 #[doc(hidden)]
@@ -47,6 +53,21 @@ pub fn __test_apply_server_redirection(
     redirection: &ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu,
 ) -> ironrdp_connector::ConnectorResult<String> {
     redirection::apply_server_redirection(config, redirection)
+}
+
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub fn __test_check_target_certificate(
+    config: &config::Config,
+    certificate: &[u8],
+) -> ironrdp_connector::ConnectorResult<()> {
+    rdp::__test_check_target_certificate(config, certificate)
+}
+
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub fn __test_reconnect_through_broker(config: &mut config::Config) -> bool {
+    redirection::reconnect_through_broker(config)
 }
 
 #[cfg(feature = "__test")]
@@ -70,6 +91,16 @@ pub fn __test_process_input(
     Vec<ironrdp_session::ActiveStageOutput>,
 )> {
     rdp::__test_process_input(active_stage, image, events)
+}
+
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub async fn __test_send_connect_time_network_characteristics(
+    output_event_sender: &output_channel::OutputEventSender,
+    network: ironrdp_connector::NetworkCharacteristics,
+    close_receiver: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    rdp::__test_send_connect_time_network_characteristics(output_event_sender, network, close_receiver).await
 }
 
 #[cfg(any(feature = "cloud", feature = "entra-auth"))]

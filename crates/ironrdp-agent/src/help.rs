@@ -51,6 +51,16 @@ Override with `--endpoint <PATH-OR-PIPE>` on any subcommand.
                                  and wait for termination. The daemon keeps running.
                                  `--server` is a safety check against disconnecting a different
                                  destination, not a way to select among multiple sessions.
+- `session info [--format human|json|ndjson]`
+                                 Report what the server sent about the session: the remote session
+                                 ID, whether the logon completed, the network characteristics it
+                                 measured (round-trip times in ms, bandwidth in kbps), its monitor
+                                 layout (inclusive right and bottom, `primary` marked), and the
+                                 last logon error, warning or status. A fact the server has not
+                                 sent is absent (`null` in JSON), except that the logon reads as
+                                 not completed until the server's logon notification arrives. A
+                                 redirection or a resize that falls back to a new connection
+                                 clears them all.
 - `session logoff [--timeout-secs N]`
                                  Log the user off the remote session, ending it on the host instead of
                                  leaving it disconnected. Requires Devolutions Agent (the NOW agent) in
@@ -94,7 +104,7 @@ Override with `--endpoint <PATH-OR-PIPE>` on any subcommand.
                                  Path: `%APPDATA%\ironrdp-agent\known_certificates` (Windows) or
                                  `~/.config/ironrdp-agent/known_certificates`; override with
                                  `IRONRDP_AGENT_KNOWN_CERTIFICATES`.
-- `connect [--no-prompt] [--no-auto-start|--auto-start] [--rdp-file F] [--prop KEY:TYPE:VALUE]... [--server H[:PORT]] [-u USER] [-p PASS] [-d DOMAIN] [--remote-guard [negotiate|ntlm|kerberos]] [--vmconnect VM_ID] [--vmconnect-basic] [--vmconnect-current-user] [--sandbox-id ID] [--sandbox-pipe PATH] [--log-directive D]`
+- `connect [--no-prompt] [--wait] [--no-auto-start|--auto-start] [--rdp-file F] [--prop KEY:TYPE:VALUE]... [--server H[:PORT]] [-u USER] [-p PASS] [-d DOMAIN] [--remote-guard [negotiate|ntlm|kerberos]] [--vmconnect VM_ID] [--vmconnect-basic] [--vmconnect-current-user] [--hvsocket-service-id GUID] [--wslg-shared-memory-path DIRECTORY] [--plugin NAME]... [--sandbox-id ID] [--sandbox-pipe PATH] [--log-directive D]`
                                  Merge an optional .rdp file with CLI overrides into one config and
                                  open a session. The default daemon starts automatically when absent;
                                  `--no-auto-start` requires it to be running. An explicit
@@ -102,6 +112,9 @@ Override with `--endpoint <PATH-OR-PIPE>` on any subcommand.
                                  `--backend active-x` never auto-starts.
                                  Always use `--no-prompt` for automation; it returns after the request is accepted.
                                  Otherwise a daemon-backed TTY waits up to 120 seconds for the outcome and may prompt to trust a certificate.
+                                 `--wait` never prompts and returns only when the session ends: success for a graceful end,
+                                 an error when it fails. An active session to the same server and port is waited on instead of refused,
+                                 so a supervisor can restart the command without losing the session.
                                  Precedence (low to high): .rdp file -> `--prop`
                                  overrides -> named flags (`--server`/`-u`/`-p`/`-d`). When those
                                  flags are omitted, `RDP_HOSTNAME`, `RDP_USERNAME`, and
@@ -123,6 +136,10 @@ Override with `--endpoint <PATH-OR-PIPE>` on any subcommand.
                                  DNS discovery needs a DNS account realm (UPN, or --domain with an unqualified user); for SAM/NetBIOS identities, supply an explicit KDC such as --prop kdcproxyurl:s:tcp://dc.ad.example.test:88.
                                  Named-pipe RDP, RDCleanPath, VMConnect, and automatic reconnect are unsupported.
                                  Windows interoperability remains experimental; do not disable certificate checking.
+                                 `--restricted-admin` (property `ironrdp_restricted_admin:i:1`) requires Restricted Admin Mode:
+                                 CredSSP authenticates you (Kerberos or NTLM) but delegates no credentials, so the session
+                                 logs on as the target computer's network identity. The server must allow it
+                                 (DisableRestrictedAdmin=0); it excludes --remote-guard and the ActiveX backend.
                                  On Windows, `--sandbox-id` resolves NamedPipe RDP settings via
                                  WindowsSandboxServer gRPC (create the VM first with `wsb start`).
                                  Sandbox defaults are the base; explicit file/prop/flags override
@@ -135,6 +152,17 @@ Override with `--endpoint <PATH-OR-PIPE>` on any subcommand.
                                  caller's logon token, needs no username or password, and defaults
                                  an omitted server to localhost. Local VMConnect accepts the private
                                  frame-buffer DVC and reads its shared-memory DIB.
+                                 On Windows, `--hvsocket-service-id GUID` connects over a Hyper-V
+                                 socket to that service inside the VM that `--server VM_ID` names,
+                                 as msrdc does for WSLg. It uses standard RDP security and needs no
+                                 username or password.
+                                 `--wslg-shared-memory-path WSL\{VMId}\wslg` presents WSLg's
+                                 RemoteApp windows from shared memory, like msrdc
+                                 `/wslgsharedmemorypath:`; WSLg's compositor needs it when its
+                                 shared memory mount is set up.
+                                 On Windows, `--plugin NAME` loads the dynamic virtual channel plugin
+                                 registered as NAME under the Terminal Server Client OptionalAddIns
+                                 key (current user, then machine), like `mstsc /plugin:NAME`.
 - `gw-forward --gateway HOST[:PORT] (--socks5 | --target HOST:PORT) [--listen ADDR]`
                                  Forward TCP through an RD Gateway without an RDP session.
                                  `--socks5` serves SOCKS5 CONNECT (no auth); `--target` is an
@@ -145,9 +173,17 @@ Override with `--endpoint <PATH-OR-PIPE>` on any subcommand.
 - `disconnect [--server HOST[:PORT]]`  Alias for `session disconnect`; the optional server
                                  must match the active destination before any disconnect occurs.
 - `logoff [--timeout-secs N]`    Alias for `session logoff`.
-- `status`                       Report connection state, destination, last frame size, and whether
-                                 credentials are preloaded (`credentials loaded: true|false`). Query
-                                 this first to decide whether you must supply a password.
+- `status`                       Report connection state, destination, last frame size and number
+                                 (`frame: N`), and whether credentials are preloaded
+                                 (`credentials loaded: true|false`). Query this first to decide
+                                 whether you must supply a password.
+- `wait-frame --after-frame N [--timeout-ms MS]`
+                                 Wait without polling for a frame numbered above N, then print the
+                                 same report as `status`. Read N from `status` before the action
+                                 whose result you wait for, so a frame that arrives early still
+                                 counts; use 0 to wait for the first frame. Fails (exit 1) when the
+                                 session ends or the timeout (default 30000, at most 60000) elapses
+                                 first, so success always means a newer frame.
 
 ## Inspection
 

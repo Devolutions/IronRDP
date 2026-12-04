@@ -146,6 +146,17 @@ pub enum DynamicStaticChannelAttachError {
     DuplicateChannelName,
 }
 
+/// Network measurements reported by the server during connection setup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetworkCharacteristics {
+    /// Lowest detected RTT in milliseconds, when the server reported it.
+    pub base_rtt_ms: Option<u32>,
+    /// Current bandwidth in kilobits per second, when the server reported it.
+    pub bandwidth_kbps: Option<u32>,
+    /// Current average RTT in milliseconds.
+    pub average_rtt_ms: u32,
+}
+
 #[derive(Debug)]
 pub struct ConnectionResult {
     pub io_channel_id: u16,
@@ -176,8 +187,17 @@ pub struct ConnectionResult {
     /// `None` means Window List was absent or disabled, so windowing orders
     /// retain ordinary desktop-session handling.
     pub window_support_level: Option<WindowSupportLevel>,
+    /// The RemoteApp support levels both the client and the server advertise ([MS-RDPERP] 2.2.1.1.1),
+    /// which optional RemoteApp features such as language and IME synchronization need.
+    ///
+    /// `None` outside RemoteApp mode or when the server sent no Remote Programs Capability Set.
+    ///
+    /// [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/
+    pub rail_support_level: Option<rdp::capability_sets::RailSupportLevel>,
     /// The monitor layout reported by the server during connection finalization.
     pub monitor_layout: Option<rdp::finalization_messages::MonitorLayoutPdu>,
+    /// The latest network characteristics reported before connection activation.
+    pub network_characteristics: Option<NetworkCharacteristics>,
     /// Factory for producing connection activation sequences.
     ///
     /// Used to drive the [Deactivation-Reactivation Sequence] when a Server Deactivate All PDU is
@@ -187,6 +207,14 @@ pub struct ConnectionResult {
     pub activation_factory: ConnectionActivationFactory,
     /// The bulk compression type that was negotiated, if any.
     pub compression_type: Option<rdp::client_info::CompressionType>,
+    /// The RDP version the server announced in its Server Core Data
+    /// ([MS-RDPBCGR] 2.2.1.4.2).
+    ///
+    /// Servers that announce an old version may ignore newer client settings;
+    /// for example xrdp announces RDP 5 and does not apply the desktop scale factor.
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/379a020e-9925-4b4f-98f3-7d634e10b411
+    pub server_rdp_version: gcc::RdpVersion,
 }
 
 impl ConnectionResult {
@@ -252,6 +280,10 @@ pub enum ClientConnectorState {
     },
     /// Waiting for the server's authentication and authorization result.
     EntraAuthWaitResult,
+    /// Waiting for the RDSTLS Capabilities PDU over TLS.
+    RdstlsWaitCapabilities,
+    /// Waiting for the RDSTLS Authentication Response PDU.
+    RdstlsWaitResponse,
     BasicSettingsExchangeSendInitial {
         selected_protocol: nego::SecurityProtocol,
     },
@@ -372,6 +404,8 @@ impl State for ClientConnectorState {
             Self::EntraAuthWaitNonce => "EntraAuthWaitNonce",
             Self::EntraAuthPending { .. } => "EntraAuthPending",
             Self::EntraAuthWaitResult => "EntraAuthWaitResult",
+            Self::RdstlsWaitCapabilities => "RdstlsWaitCapabilities",
+            Self::RdstlsWaitResponse => "RdstlsWaitResponse",
             Self::BasicSettingsExchangeSendInitial { .. } => "BasicSettingsExchangeSendInitial",
             Self::BasicSettingsExchangeWaitResponse { .. } => "BasicSettingsExchangeWaitResponse",
             Self::ChannelConnection { .. } => "ChannelConnection",
@@ -424,12 +458,17 @@ pub struct ClientConnector {
     /// advertised `SOFTSYNC_TCP_TO_UDP`, so the outcome reported back depends on
     /// what both peers advertised.
     pub server_multitransport_flags: Option<gcc::MultiTransportFlags>,
+    /// RDP version from the server's Server Core Data, once received.
+    pub server_rdp_version: Option<gcc::RdpVersion>,
     /// Auto-reconnect cookie from a previous session, when reconnecting.
     ///
     /// Set via [`ClientConnector::with_auto_reconnect_cookie`].
     pub auto_reconnect_cookie: Option<ServerAutoReconnect>,
     /// Password cookie from a Server Redirection PDU, sent in the Client Info PDU.
-    redirection_password_cookie: Option<Vec<u8>>,
+    redirection_password_cookie: Option<rdp::client_info::PasswordCookie>,
+    /// `RedirectionGuid` of a redirection whose password cookie is encrypted for the target and presented through
+    /// RDSTLS.
+    rdstls_redirection_guid: Option<Vec<u8>>,
     /// Start of the in-flight connect-time bandwidth measurement window.
     ///
     /// Set when the server's Bandwidth Measure Start arrives, and only when the
@@ -442,8 +481,12 @@ pub struct ClientConnector {
     /// Only accumulated while a window is open, since a total with no interval to
     /// divide it by is not a measurement of anything.
     connect_time_bw_bytes: u32,
+    /// Latest network characteristics reported during connection negotiation.
+    network_characteristics: Option<NetworkCharacteristics>,
     remote_guard: bool,
     remote_guard_ready: bool,
+    /// Restricted Admin Mode: authenticate with CredSSP but delegate no credentials.
+    restricted_admin: bool,
     // None disables NTLM; Some(None) binds it to the configured identity.
     #[cfg(feature = "remote-guard")]
     remote_guard_ntlm: Option<Option<sspi::rcg::NtlmRedirectionNames>>,
@@ -467,12 +510,16 @@ impl ClientConnector {
             response_flags: nego::ResponseFlags::empty(),
             entra_auth: false,
             server_multitransport_flags: None,
+            server_rdp_version: None,
             auto_reconnect_cookie: None,
             redirection_password_cookie: None,
+            rdstls_redirection_guid: None,
             connect_time_bw_started_at: None,
             connect_time_bw_bytes: 0,
+            network_characteristics: None,
             remote_guard: false,
             remote_guard_ready: false,
+            restricted_admin: false,
             #[cfg(feature = "remote-guard")]
             remote_guard_ntlm: None,
             #[cfg(feature = "remote-guard")]
@@ -517,6 +564,39 @@ impl ClientConnector {
         Ok(written)
     }
 
+    /// Requires Restricted Admin Mode ([MS-RDPBCGR] 2.2.1.1.1, `RESTRICTED_ADMIN_MODE_REQUIRED`).
+    ///
+    /// CredSSP authenticates the user (Kerberos or NTLM) but delegates empty credentials
+    /// ([MS-CSSP] 2.2.1.2.1), so the remote session logs on as the target computer's network
+    /// identity and no password, smart-card PIN, or ticket reaches the server. The server must
+    /// confirm `RESTRICTED_ADMIN_MODE_SUPPORTED` with CredSSP; otherwise the connection fails
+    /// instead of falling back to delegation. The Client Info PDU carries no password either.
+    ///
+    /// Excludes Remote Credential Guard, RDS AAD authentication, and RDSTLS redirection.
+    /// Call this before starting negotiation.
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+    /// [MS-CSSP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-cssp/
+    pub fn with_restricted_admin(mut self) -> ConnectorResult<Self> {
+        if !matches!(self.state, ClientConnectorState::ConnectionInitiationSendRequest)
+            || self.remote_guard
+            || self.entra_auth
+            || self.rdstls_redirection_guid.is_some()
+            || !self.config.enable_credssp
+        {
+            return Err(general_err!(
+                "Restricted Admin Mode requires a fresh CredSSP connection without RCG, Entra or RDSTLS"
+            ));
+        }
+        self.restricted_admin = true;
+        Ok(self)
+    }
+
+    /// Whether Restricted Admin Mode is required.
+    pub fn restricted_admin_enabled(&self) -> bool {
+        self.restricted_admin
+    }
+
     /// Enables experimental, Kerberos-only Remote Credential Guard.
     ///
     /// Supply all other dynamic channels in `drdynvc`; do not attach a second DRDYNVC carrier.
@@ -525,6 +605,7 @@ impl ClientConnector {
     pub fn with_remote_guard(mut self, drdynvc: ironrdp_dvc::DrdynvcClient) -> ConnectorResult<Self> {
         if !matches!(self.state, ClientConnectorState::ConnectionInitiationSendRequest)
             || self.remote_guard
+            || self.restricted_admin
             || self.entra_auth
             || !self.config.enable_credssp
             || self.auto_reconnect_cookie.is_some()
@@ -613,6 +694,17 @@ impl ClientConnector {
             .count()
     }
 
+    #[cfg(feature = "__test")]
+    #[doc(hidden)]
+    pub fn __test_respond_to_connect_time_autodetect(
+        &mut self,
+        request: rdp::autodetect::AutoDetectRequest,
+    ) -> ConnectorResult<Option<NetworkCharacteristics>> {
+        let mut output = WriteBuf::default();
+        self.respond_to_connect_time_autodetect(request, None, 1004, 1003, &mut output)?;
+        Ok(self.network_characteristics)
+    }
+
     pub fn remote_guard_enabled(&self) -> bool {
         self.remote_guard
     }
@@ -624,7 +716,9 @@ impl ClientConnector {
         if !self.should_perform_credssp() || !sequence.is_finished() {
             return Err(general_err!("CredSSP exchange is not complete"));
         }
-        if self.remote_guard != sequence.remote_guard_enabled() {
+        if self.remote_guard != sequence.remote_guard_enabled()
+            || self.restricted_admin != sequence.restricted_admin_enabled()
+        {
             return Err(general_err!("CredSSP security mode does not match the connector"));
         }
         #[cfg(feature = "remote-guard")]
@@ -700,7 +794,27 @@ impl ClientConnector {
     /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
     #[must_use]
     pub fn with_redirection_password_cookie(mut self, cookie: Vec<u8>) -> Self {
-        self.redirection_password_cookie = Some(cookie);
+        self.redirection_password_cookie = Some(rdp::client_info::PasswordCookie(cookie));
+        self
+    }
+
+    /// Authenticate to the target of a Server Redirection PDU through RDSTLS.
+    ///
+    /// Use it when the PDU sets `LB_PASSWORD_IS_PK_ENCRYPTED`: its `Password` field is then a blob only the target
+    /// server can decrypt, which the client presents unchanged in the
+    /// [\[MS-RDPBCGR\] 2.2.17.2 RDSTLS Authentication Request PDU with Password Credentials], together with the
+    /// `RedirectionGuid` and the configured user name and domain.
+    ///
+    /// The connector then requests `PROTOCOL_RDSTLS` and `PROTOCOL_SSL` only, since the blob cannot authenticate
+    /// CredSSP.
+    /// The blob also goes in the Client Info PDU as the password cookie, as
+    /// [`with_redirection_password_cookie`](Self::with_redirection_password_cookie) sends it.
+    ///
+    /// [\[MS-RDPBCGR\] 2.2.17.2 RDSTLS Authentication Request PDU with Password Credentials]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/d0c153e4-2727-4f9f-a149-765b7dc52c31
+    #[must_use]
+    pub fn with_rdstls_redirection(mut self, redirection_guid: Vec<u8>, password: Vec<u8>) -> Self {
+        self.redirection_password_cookie = Some(rdp::client_info::PasswordCookie(password));
+        self.rdstls_redirection_guid = Some(redirection_guid);
         self
     }
 
@@ -736,9 +850,23 @@ impl ClientConnector {
     }
 
     fn enabled_security_protocols(&self) -> ConnectorResult<nego::SecurityProtocol> {
+        if self.rdstls_redirection_guid.is_some() {
+            if self.remote_guard || self.restricted_admin || self.entra_auth {
+                return Err(general_err!(
+                    "RDSTLS redirection excludes RCG, Restricted Admin Mode and Entra authentication"
+                ));
+            }
+            return Ok(nego::SecurityProtocol::RDSTLS | nego::SecurityProtocol::SSL);
+        }
         if self.remote_guard {
             if !self.config.enable_credssp || self.entra_auth || self.auto_reconnect_cookie.is_some() {
                 return Err(general_err!("RCG requires CredSSP and does not support auto-reconnect"));
+            }
+            return Ok(nego::SecurityProtocol::HYBRID | nego::SecurityProtocol::HYBRID_EX);
+        }
+        if self.restricted_admin {
+            if !self.config.enable_credssp || self.entra_auth {
+                return Err(general_err!("Restricted Admin Mode requires CredSSP"));
             }
             return Ok(nego::SecurityProtocol::HYBRID | nego::SecurityProtocol::HYBRID_EX);
         }
@@ -783,6 +911,12 @@ impl ClientConnector {
         {
             return Err(general_err!("RCG cannot negotiate without CredSSP"));
         }
+        if self.restricted_admin
+            && (security_protocol.is_empty()
+                || !(nego::SecurityProtocol::HYBRID | nego::SecurityProtocol::HYBRID_EX).contains(security_protocol))
+        {
+            return Err(general_err!("Restricted Admin Mode cannot negotiate without CredSSP"));
+        }
         let connection_request = nego::ConnectionRequest {
             nego_data: if self.load_balance_info.is_none() {
                 self.config.request_data.clone().or_else(|| {
@@ -796,6 +930,8 @@ impl ClientConnector {
             },
             flags: if self.remote_guard {
                 nego::RequestFlags::REDIRECTED_AUTHENTICATION_MODE_REQUIRED
+            } else if self.restricted_admin {
+                nego::RequestFlags::RESTRICTED_ADMIN_MODE_REQUIRED
             } else {
                 nego::RequestFlags::empty()
             },
@@ -1274,6 +1410,22 @@ impl ClientConnector {
                 let written = encode_send_data_request(user_channel_id, message_channel_id, &response, output)?;
                 Written::from_size(written)
             }
+            AutoDetectRequest::NetworkCharacteristicsResult {
+                base_rtt_ms,
+                bandwidth_kbps,
+                average_rtt_ms,
+                ..
+            } => {
+                // [MS-RDPBCGR] 2.2.14.1.5 makes baseRTT and bandwidth optional in each result.
+                // A result without one keeps the value reported before, and averageRTT is in every result.
+                let previous = self.network_characteristics;
+                self.network_characteristics = Some(NetworkCharacteristics {
+                    base_rtt_ms: base_rtt_ms.or_else(|| previous.and_then(|network| network.base_rtt_ms)),
+                    bandwidth_kbps: bandwidth_kbps.or_else(|| previous.and_then(|network| network.bandwidth_kbps)),
+                    average_rtt_ms,
+                });
+                Ok(Written::Nothing)
+            }
             // A Stop reaching here with any other requestType means a nonconformant
             // server. [MS-RDPBCGR] 2.2.14.1.4 scopes 0x0429-via-Auto-Detect-Request-PDU
             // to after the RDP Connection Sequence has completed, so during connect-time
@@ -1294,9 +1446,8 @@ impl ClientConnector {
                 );
                 Ok(Written::Nothing)
             }
-            // The Network Characteristics Result is informational; nothing to send.
-            //
-            // This also catches the continuous-detection Bandwidth Measure Start,
+            // Other request types are informational or belong to continuous detection.
+            // In particular, this catches the continuous-detection Bandwidth Measure Start,
             // answered on a multitransport channel under a different procedure.
             // Reaching it here means a server started continuous detection before the
             // connection sequence completed (Windows Server 2022 does, during
@@ -1453,6 +1604,8 @@ impl Sequence for ClientConnector {
                 Some(&crate::entra::ENTRA_JSON_HINT)
             }
             ClientConnectorState::EntraAuthPending { .. } => None,
+            ClientConnectorState::RdstlsWaitCapabilities => Some(&crate::rdstls::CAPABILITIES_HINT),
+            ClientConnectorState::RdstlsWaitResponse => Some(&crate::rdstls::AUTHENTICATION_RESPONSE_HINT),
             ClientConnectorState::BasicSettingsExchangeSendInitial { .. } => None,
             ClientConnectorState::BasicSettingsExchangeWaitResponse { .. } if self.entra_auth => {
                 Some(&crate::entra::ENTRA_POST_AUTH_X224_HINT)
@@ -1558,6 +1711,9 @@ impl Sequence for ClientConnector {
                     requested_protocol.is_standard_rdp_security()
                 } else if self.entra_auth {
                     selected_protocol == nego::SecurityProtocol::RDSAAD
+                } else if self.rdstls_redirection_guid.is_some() {
+                    selected_protocol == nego::SecurityProtocol::RDSTLS
+                        || selected_protocol == nego::SecurityProtocol::SSL
                 } else {
                     selected_protocol.intersects(requested_protocol)
                 };
@@ -1578,6 +1734,18 @@ impl Sequence for ClientConnector {
                         ))
                 {
                     return Err(general_err!("server did not confirm Kerberos RCG with CredSSP"));
+                }
+
+                if self.restricted_admin
+                    && (!flags.contains(nego::ResponseFlags::RESTRICTED_ADMIN_MODE_SUPPORTED)
+                        || !matches!(
+                            selected_protocol,
+                            nego::SecurityProtocol::HYBRID | nego::SecurityProtocol::HYBRID_EX
+                        ))
+                {
+                    return Err(general_err!(
+                        "server did not confirm Restricted Admin Mode with CredSSP"
+                    ));
                 }
 
                 (
@@ -1601,6 +1769,9 @@ impl Sequence for ClientConnector {
                     ClientConnectorState::Credssp { selected_protocol }
                 } else if selected_protocol == nego::SecurityProtocol::RDSAAD {
                     ClientConnectorState::EntraAuthWaitNonce
+                } else if selected_protocol == nego::SecurityProtocol::RDSTLS {
+                    debug!("Begin RDSTLS authentication");
+                    ClientConnectorState::RdstlsWaitCapabilities
                 } else {
                     debug!("CredSSP is disabled, skipping NLA");
                     ClientConnectorState::BasicSettingsExchangeSendInitial { selected_protocol }
@@ -1639,6 +1810,54 @@ impl Sequence for ClientConnector {
                     Written::Nothing,
                     ClientConnectorState::BasicSettingsExchangeSendInitial {
                         selected_protocol: nego::SecurityProtocol::RDSAAD,
+                    },
+                )
+            }
+
+            //== RDSTLS ==//
+            ClientConnectorState::RdstlsWaitCapabilities => {
+                use ironrdp_pdu::rdp::rdstls::{
+                    RDSTLS_VERSION_1, RdstlsCapabilities, RdstlsPasswordAuthenticationRequest,
+                };
+
+                let capabilities = decode::<RdstlsCapabilities>(input).map_err(ConnectorError::decode)?;
+                debug!(message = ?capabilities, "Received");
+                if capabilities.supported_versions & RDSTLS_VERSION_1 == 0 {
+                    return Err(reason_err!("RDSTLS", "the server does not support RDSTLS version 1"));
+                }
+
+                let (Some(redirection_guid), Some(password)) =
+                    (&self.rdstls_redirection_guid, &self.redirection_password_cookie)
+                else {
+                    return Err(general_err!("RDSTLS was negotiated without redirection credentials"));
+                };
+                let request = RdstlsPasswordAuthenticationRequest {
+                    redirection_guid: redirection_guid.clone(),
+                    username: self.config.credentials.username().unwrap_or_default().to_owned(),
+                    domain: self.config.domain.clone().unwrap_or_default(),
+                    password: password.0.clone(),
+                };
+                debug!(message = ?request, "Send");
+                let written = ironrdp_core::encode_buf(&request, output).map_err(ConnectorError::encode)?;
+
+                (Written::from_size(written)?, ClientConnectorState::RdstlsWaitResponse)
+            }
+            ClientConnectorState::RdstlsWaitResponse => {
+                use ironrdp_pdu::rdp::rdstls::{RdstlsAuthenticationResponse, RdstlsResultCode};
+
+                let response = decode::<RdstlsAuthenticationResponse>(input).map_err(ConnectorError::decode)?;
+                debug!(message = ?response, "Received");
+                if response.result_code != RdstlsResultCode::SUCCESS {
+                    return Err(ConnectorError::new(
+                        "RDSTLS",
+                        ConnectorErrorKind::Rdstls(response.result_code),
+                    ));
+                }
+
+                (
+                    Written::Nothing,
+                    ClientConnectorState::BasicSettingsExchangeSendInitial {
+                        selected_protocol: nego::SecurityProtocol::RDSTLS,
                     },
                 )
             }
@@ -1702,6 +1921,8 @@ impl Sequence for ClientConnector {
                     .multi_transport_channel
                     .as_ref()
                     .map(|data| data.flags);
+
+                self.server_rdp_version = Some(server_gcc_blocks.core.version);
 
                 let static_channel_ids = server_gcc_blocks.network.channel_ids;
                 let io_channel_id = server_gcc_blocks.network.io_channel;
@@ -1785,9 +2006,9 @@ impl Sequence for ClientConnector {
                     &self.config,
                     &self.client_addr,
                     self.auto_reconnect_cookie.as_ref(),
-                    self.redirection_password_cookie.as_deref(),
+                    self.redirection_password_cookie.as_ref(),
                     self.entra_auth,
-                    self.remote_guard,
+                    self.remote_guard || self.restricted_admin,
                 );
 
                 debug!(message = ?client_info, "Send");
@@ -2046,11 +2267,16 @@ impl Sequence for ClientConnector {
                             refresh_rect_support,
                             suppress_output_support,
                             window_support_level,
+                            rail_support_level,
                         } => {
                             let mut static_channels = mem::take(&mut self.static_channels);
                             if !static_channels.set_maximum_chunk_size(static_channel_chunk_size) {
                                 return Err(general_err!("invalid static channel chunk size"));
                             }
+
+                            let server_rdp_version = self
+                                .server_rdp_version
+                                .ok_or_else(|| general_err!("no Server Core Data before finalization"))?;
 
                             ClientConnectorState::Connected {
                                 result: ConnectionResult {
@@ -2066,7 +2292,9 @@ impl Sequence for ClientConnector {
                                     refresh_rect_support,
                                     suppress_output_support,
                                     window_support_level,
+                                    rail_support_level,
                                     monitor_layout: connection_activation.monitor_layout(),
+                                    network_characteristics: self.network_characteristics.take(),
                                     activation_factory: ConnectionActivationFactory::new(
                                         self.config.clone(),
                                         connection_activation.io_channel_id(),
@@ -2074,6 +2302,7 @@ impl Sequence for ClientConnector {
                                     )
                                     .with_multitransport_soft_sync(self.soft_sync_negotiated()),
                                     compression_type: self.config.compression_type,
+                                    server_rdp_version,
                                 },
                             }
                         }
@@ -2282,14 +2511,16 @@ fn create_client_info_pdu(
     config: &Config,
     client_addr: &SocketAddr,
     auto_reconnect_cookie: Option<&ServerAutoReconnect>,
-    password_cookie: Option<&[u8]>,
+    password_cookie: Option<&rdp::client_info::PasswordCookie>,
     entra_auth: bool,
-    remote_guard: bool,
+    // Remote Credential Guard or Restricted Admin Mode: CredSSP delegated no reusable credential,
+    // so the Client Info PDU must not carry one either.
+    credentials_withheld: bool,
 ) -> rdp::ClientInfoPdu {
     use ironrdp_pdu::rdp::ClientInfoPdu;
     use ironrdp_pdu::rdp::client_info::{
         AddressFamily, ClientAutoReconnect, ClientInfo, ClientInfoFlags, CompressionType, Credentials,
-        ExtendedClientInfo, ExtendedClientOptionalInfo, PasswordCookie,
+        ExtendedClientInfo, ExtendedClientOptionalInfo,
     };
     use ironrdp_pdu::rdp::headers::{BasicSecurityHeader, BasicSecurityHeaderFlags};
 
@@ -2312,12 +2543,17 @@ fn create_client_info_pdu(
         flags |= ClientInfoFlags::AUTOLOGON;
     }
 
-    if !entra_auth && !remote_guard && matches!(&config.credentials, crate::Credentials::SmartCard { .. }) {
+    if !entra_auth && !credentials_withheld && matches!(&config.credentials, crate::Credentials::SmartCard { .. }) {
         flags |= ClientInfoFlags::PASSWORD_IS_SC_PIN;
     }
 
-    if !config.enable_audio_playback {
-        flags |= ClientInfoFlags::NO_AUDIO_PLAYBACK;
+    // Remote console audio is always sent together with INFO_NOAUDIOPLAYBACK, as other clients do.
+    match config.audio_playback_mode() {
+        crate::AudioPlaybackMode::Client => {}
+        crate::AudioPlaybackMode::Server => {
+            flags |= ClientInfoFlags::NO_AUDIO_PLAYBACK | ClientInfoFlags::REMOTE_CONSOLE_AUDIO;
+        }
+        crate::AudioPlaybackMode::Disabled => flags |= ClientInfoFlags::NO_AUDIO_PLAYBACK,
     }
 
     if config.enable_audio_capture {
@@ -2326,6 +2562,12 @@ fn create_client_info_pdu(
 
     if config.remote_application_mode {
         flags |= ClientInfoFlags::RAIL;
+        // Enhanced RemoteApp: the server presents each window from its own graphics pipeline
+        // surface, which the EGFX client maps to the window. FreeRDP-based servers, such as the
+        // WSLg compositor, refuse RemoteApp without it.
+        if config.support_dyn_vc_gfx_protocol {
+            flags |= ClientInfoFlags::HIDEF_RAIL_SUPPORTED;
+        }
     }
 
     // Advertise bulk compression support if configured
@@ -2347,17 +2589,18 @@ fn create_client_info_pdu(
     let client_info = ClientInfo {
         credentials: Credentials {
             username: config.credentials.username().unwrap_or("").to_owned(),
-            password: if entra_auth || remote_guard {
+            password: if entra_auth || credentials_withheld {
                 String::new()
             } else {
                 config.credentials.secret().to_owned()
             },
             domain: config.domain.clone(),
         },
-        // A smart card, Entra, or Remote Credential Guard logon never sends a redirection password cookie.
+        // A smart card, Entra, Remote Credential Guard, or Restricted Admin logon never sends a
+        // redirection password cookie.
         password_cookie: password_cookie
-            .filter(|_| !entra_auth && !remote_guard && !flags.contains(ClientInfoFlags::PASSWORD_IS_SC_PIN))
-            .map(|cookie| PasswordCookie(cookie.to_vec())),
+            .filter(|_| !entra_auth && !credentials_withheld && !flags.contains(ClientInfoFlags::PASSWORD_IS_SC_PIN))
+            .cloned(),
         code_page: 0, // ignored if the keyboardLayout field of the Client Core Data is set to zero
         flags,
         compression_type,
@@ -2402,61 +2645,19 @@ mod tests {
     use ironrdp_pdu::{gcc, nego};
 
     use super::{create_client_info_pdu, create_gcc_blocks};
-    use crate::{Config, Credentials, DesktopSize};
+    use crate::{AudioPlaybackMode, Config, Credentials, DesktopSize};
 
     #[test]
     fn remote_application_client_info_uses_rail_launch_data() {
-        let config = Config {
-            desktop_size: DesktopSize {
-                width: 1024,
-                height: 768,
-            },
-            monitor_layout: None,
-            desktop_scale_factor: 0,
-            desktop_physical_size: None,
-            desktop_orientation: None,
-            device_scale_factor: None,
-            monitor_extended_layout: None,
-            relative_mouse_input: false,
-            enable_tls: true,
-            enable_credssp: false,
-            enable_standard_rdp_security: false,
-            credentials: Credentials::UsernamePassword {
-                username: "test".into(),
-                password: "test".into(),
-            },
-            domain: None,
-            client_build: 0,
-            client_name: "test".into(),
-            keyboard_type: gcc::KeyboardType::IBM_ENHANCED,
-            keyboard_subtype: 0,
-            keyboard_functional_keys_count: 12,
-            keyboard_layout: 0,
-            connection_type: gcc::ConnectionType::Lan,
-            ime_file_name: String::new(),
-            bitmap: None,
-            dig_product_id: String::new(),
-            client_dir: String::new(),
-            alternate_shell: "app.exe".into(),
-            work_dir: "C:\\apps".into(),
-            remote_application_mode: true,
-            rail_support_level: RailSupportLevel::SUPPORTED,
-            platform: MajorPlatformType::UNIX,
-            hardware_id: None,
-            request_data: None,
-            autologon: false,
-            enable_audio_playback: false,
-            enable_audio_capture: false,
-            performance_flags: Default::default(),
-            license_cache: None,
-            timezone_info: Default::default(),
-            compression_type: None,
-            enable_server_pointer: false,
-            pointer_software_rendering: false,
-            multitransport_flags: None,
-            support_dyn_vc_gfx_protocol: false,
-            rdp_version: gcc::RdpVersion::V5_PLUS,
+        let mut config = test_config();
+        config.desktop_size = DesktopSize {
+            width: 1024,
+            height: 768,
         };
+        config.alternate_shell = "app.exe".into();
+        config.work_dir = "C:\\apps".into();
+        config.remote_application_mode = true;
+        config.rail_support_level = RailSupportLevel::SUPPORTED;
 
         let client_info =
             create_client_info_pdu(&config, &"127.0.0.1:3389".parse().unwrap(), None, None, false, false).client_info;
@@ -2469,57 +2670,13 @@ mod tests {
 
     #[test]
     fn audio_capture_flag_is_set_when_enabled() {
-        let mut config = Config {
-            desktop_size: DesktopSize {
-                width: 1024,
-                height: 768,
-            },
-            monitor_layout: None,
-            desktop_scale_factor: 0,
-            desktop_physical_size: None,
-            desktop_orientation: None,
-            device_scale_factor: None,
-            monitor_extended_layout: None,
-            relative_mouse_input: false,
-            enable_tls: true,
-            enable_credssp: false,
-            enable_standard_rdp_security: false,
-            credentials: Credentials::UsernamePassword {
-                username: "test".into(),
-                password: "test".into(),
-            },
-            domain: None,
-            client_build: 0,
-            client_name: "test".into(),
-            keyboard_type: gcc::KeyboardType::IBM_ENHANCED,
-            keyboard_subtype: 0,
-            keyboard_functional_keys_count: 12,
-            keyboard_layout: 0,
-            connection_type: gcc::ConnectionType::Lan,
-            ime_file_name: String::new(),
-            bitmap: None,
-            dig_product_id: String::new(),
-            client_dir: String::new(),
-            alternate_shell: String::new(),
-            work_dir: String::new(),
-            remote_application_mode: false,
-            rail_support_level: RailSupportLevel::empty(),
-            platform: MajorPlatformType::UNIX,
-            hardware_id: None,
-            request_data: None,
-            autologon: false,
-            enable_audio_playback: true,
-            enable_audio_capture: true,
-            performance_flags: Default::default(),
-            license_cache: None,
-            timezone_info: Default::default(),
-            compression_type: None,
-            enable_server_pointer: false,
-            pointer_software_rendering: false,
-            multitransport_flags: None,
-            support_dyn_vc_gfx_protocol: false,
-            rdp_version: gcc::RdpVersion::V5_PLUS,
+        let mut config = test_config();
+        config.desktop_size = DesktopSize {
+            width: 1024,
+            height: 768,
         };
+        config.audio_playback_mode = Some(AudioPlaybackMode::Client);
+        config.enable_audio_capture = true;
 
         let client_info =
             create_client_info_pdu(&config, &"127.0.0.1:3389".parse().unwrap(), None, None, false, false).client_info;
@@ -2533,6 +2690,10 @@ mod tests {
     }
 
     /// A plain client [`Config`] for tests to change what they look at.
+    #[expect(
+        deprecated,
+        reason = "a `Config` literal must name every field, including the deprecated one"
+    )]
     fn test_config() -> Config {
         Config {
             desktop_size: DesktopSize {
@@ -2575,6 +2736,7 @@ mod tests {
             autologon: false,
             enable_audio_playback: false,
             enable_audio_capture: false,
+            audio_playback_mode: None,
             performance_flags: Default::default(),
             license_cache: None,
             timezone_info: Default::default(),
@@ -2615,66 +2777,34 @@ mod tests {
     }
 
     #[test]
+    fn gcc_blocks_carry_the_configured_keyboard_layout() {
+        // oracle: spec MS-RDPBCGR §2.2.1.3.2
+        let mut config = test_config();
+        config.keyboard_layout = 0x409;
+
+        let blocks = create_gcc_blocks(
+            &config,
+            None,
+            nego::SecurityProtocol::empty(),
+            true,
+            core::iter::empty(),
+        )
+        .expect("valid GCC blocks");
+        assert_eq!(blocks.core.keyboard_layout, 0x409);
+    }
+
+    #[test]
     fn gcc_blocks_advertise_monitor_layout_when_supported() {
-        let mut config = Config {
-            desktop_size: DesktopSize {
-                width: 1_920,
-                height: 1_080,
-            },
-            monitor_layout: Some(gcc::ClientMonitorData {
-                monitors: vec![gcc::Monitor {
-                    left: 0,
-                    top: 0,
-                    right: 1_919,
-                    bottom: 1_079,
-                    flags: gcc::MonitorFlags::PRIMARY,
-                }],
-            }),
-            desktop_scale_factor: 0,
-            desktop_physical_size: None,
-            desktop_orientation: None,
-            device_scale_factor: None,
-            monitor_extended_layout: None,
-            relative_mouse_input: false,
-            enable_tls: true,
-            enable_credssp: false,
-            enable_standard_rdp_security: false,
-            credentials: Credentials::UsernamePassword {
-                username: "test".into(),
-                password: "test".into(),
-            },
-            domain: None,
-            client_build: 0,
-            client_name: "test".into(),
-            keyboard_type: gcc::KeyboardType::IBM_ENHANCED,
-            keyboard_subtype: 0,
-            keyboard_functional_keys_count: 12,
-            keyboard_layout: 0,
-            connection_type: gcc::ConnectionType::Lan,
-            ime_file_name: String::new(),
-            bitmap: None,
-            dig_product_id: String::new(),
-            client_dir: String::new(),
-            alternate_shell: String::new(),
-            work_dir: String::new(),
-            remote_application_mode: false,
-            rail_support_level: RailSupportLevel::empty(),
-            platform: MajorPlatformType::UNIX,
-            hardware_id: None,
-            request_data: None,
-            autologon: false,
-            enable_audio_playback: false,
-            enable_audio_capture: false,
-            performance_flags: Default::default(),
-            license_cache: None,
-            timezone_info: Default::default(),
-            compression_type: None,
-            enable_server_pointer: false,
-            pointer_software_rendering: false,
-            multitransport_flags: None,
-            support_dyn_vc_gfx_protocol: false,
-            rdp_version: gcc::RdpVersion::V5_PLUS,
-        };
+        let mut config = test_config();
+        config.monitor_layout = Some(gcc::ClientMonitorData {
+            monitors: vec![gcc::Monitor {
+                left: 0,
+                top: 0,
+                right: 1_919,
+                bottom: 1_079,
+                flags: gcc::MonitorFlags::PRIMARY,
+            }],
+        });
 
         let blocks = create_gcc_blocks(
             &config,

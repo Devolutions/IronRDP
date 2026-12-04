@@ -555,26 +555,10 @@ impl ActiveStage {
     ) -> SessionResult<Vec<Vec<u8>>> {
         debug_assert!(width != 0 && height != 0);
         if suppress_output_support {
-            let mut suppress = WriteBuf::new();
-            self.x224_processor.encode_static(
-                &mut suppress,
-                ShareDataPdu::SuppressOutput(SuppressOutputPdu { desktop_rect: None }),
-            )?;
-
-            let mut resume = WriteBuf::new();
-            self.x224_processor.encode_static(
-                &mut resume,
-                ShareDataPdu::SuppressOutput(SuppressOutputPdu {
-                    desktop_rect: Some(InclusiveRectangle {
-                        left: 0,
-                        top: 0,
-                        right: width.saturating_sub(1),
-                        bottom: height.saturating_sub(1),
-                    }),
-                }),
-            )?;
-
-            return Ok(vec![suppress.into_inner(), resume.into_inner()]);
+            return Ok(vec![
+                self.encode_suppress_output(None)?,
+                self.encode_suppress_output(Some((width, height)))?,
+            ]);
         }
 
         if refresh_rect_support {
@@ -582,6 +566,29 @@ impl ActiveStage {
         }
 
         Ok(Vec::new())
+    }
+
+    /// Encodes a [2.2.11.3.1] Suppress Output PDU Data (TS_SUPPRESS_OUTPUT_PDU).
+    ///
+    /// `None` stops the server's display updates, as a client does when its window is minimized.
+    /// `Some((width, height))` resumes them for the whole desktop of that size, and the server repaints it.
+    /// Send it only when the server advertised Suppress Output support in its General Capability Set.
+    ///
+    /// [2.2.11.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/0be71491-0b01-402c-947d-080706ccf91b
+    pub fn encode_suppress_output(&self, resume: Option<(u16, u16)>) -> SessionResult<Vec<u8>> {
+        let mut frame = WriteBuf::new();
+        self.x224_processor.encode_static(
+            &mut frame,
+            ShareDataPdu::SuppressOutput(SuppressOutputPdu {
+                desktop_rect: resume.map(|(width, height)| InclusiveRectangle {
+                    left: 0,
+                    top: 0,
+                    right: width.saturating_sub(1),
+                    bottom: height.saturating_sub(1),
+                }),
+            }),
+        )?;
+        Ok(frame.into_inner())
     }
 
     /// Send a pdu on the static global channel. Typically used to send input events
@@ -704,6 +711,48 @@ impl ActiveStage {
             .process_tunnel(tunnel_type, payload)
             .map_err(SessionError::pdu)?;
         let mut stage_outputs = Vec::new();
+        self.push_graphics_pipeline_outputs(image, &mut stage_outputs)?;
+        Ok((batch, stage_outputs))
+    }
+
+    /// Paints the H.264 pictures the graphics pipeline's asynchronous decoder returned, with the
+    /// commands held back behind them, and sends the acknowledgements of the frames this completed.
+    ///
+    /// Call it when that decoder signals a returned picture ([`ironrdp_egfx::decode::H264Decoder::submit`]),
+    /// and regularly while [`GraphicsPipelineClient::has_pending_decodes`], with `now` read from a
+    /// monotonic clock: the pipeline flushes and then gives up pictures that stay pending
+    /// ([`GraphicsPipelineClient::poll_decoded`]).
+    /// Returns the frame to send and the graphics updates, like [`Self::process`], and nothing
+    /// without a graphics pipeline.
+    /// Returns an error when Soft-Sync routes the graphics pipeline through a multitransport tunnel.
+    pub fn poll_graphics_pipeline(
+        &mut self,
+        image: &mut DecodedImage,
+        now: MonotonicInstant,
+    ) -> SessionResult<Vec<ActiveStageOutput>> {
+        self.damage_regions.clear();
+        let Some(mut gfx) = self.get_dvc_mut::<GraphicsPipelineClient>() else {
+            return Ok(Vec::new());
+        };
+        let channel_id = gfx.channel_id();
+        let messages = gfx.processor_mut().poll_decoded(now).map_err(SessionError::pdu)?;
+        let mut stage_outputs = Vec::new();
+        if !messages.is_empty() {
+            let messages = ironrdp_dvc::encode_dvc_messages(channel_id, messages, ironrdp_svc::ChannelFlags::empty())
+                .map_err(SessionError::encode)?;
+            let batch = DvcMessageBatch::try_new(channel_id, messages).map_err(SessionError::pdu)?;
+            stage_outputs.push(ActiveStageOutput::ResponseFrame(self.encode_dvc_batch_over_tcp(batch)?));
+        }
+        self.push_graphics_pipeline_outputs(image, &mut stage_outputs)?;
+        Ok(stage_outputs)
+    }
+
+    /// Adds the graphics updates the graphics pipeline completed to `stage_outputs`.
+    fn push_graphics_pipeline_outputs(
+        &mut self,
+        image: &mut DecodedImage,
+        stage_outputs: &mut Vec<ActiveStageOutput>,
+    ) -> SessionResult<()> {
         let (region, window_updates) = self.drain_graphics_pipeline(image)?;
         if let Some(region) = region {
             stage_outputs.push(ActiveStageOutput::GraphicsUpdate(region));
@@ -711,8 +760,8 @@ impl ActiveStage {
         if !window_updates.is_empty() {
             stage_outputs.push(ActiveStageOutput::WindowSurfaceUpdates(window_updates));
         }
-        self.widen_to_full_refresh(image, &mut stage_outputs);
-        Ok((batch, stage_outputs))
+        self.widen_to_full_refresh(image, stage_outputs);
+        Ok(())
     }
 
     /// Prepares a resize request for routing over TCP or a Soft-Sync tunnel.
@@ -1363,6 +1412,50 @@ mod tests {
 
         assert_eq!(stage.request_full_redraw(1024, 768, true, false).unwrap().len(), 1);
         assert!(stage.request_full_redraw(1024, 768, false, false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn suppress_output_stops_updates_or_resumes_the_whole_desktop() {
+        let stage = ActiveStageBuilder {
+            static_channels: StaticChannelSet::new(),
+            user_channel_id: 1001,
+            io_channel_id: 1003,
+            message_channel_id: None,
+            share_id: 1,
+            compression_type: None,
+            enable_server_pointer: true,
+            pointer_software_rendering: false,
+        }
+        .build();
+
+        // oracle: spec MS-RDPBCGR §2.2.11.3.1 for the PDU, §2.2.8.1.1.1.1 and §2.2.8.1.1.1.2 for its headers.
+        // The bytes are written by hand, not produced by the encoder.
+        // Of the stream priorities the spec allows, `encode_share_data` writes STREAM_MED for every PDU.
+        // It also writes the length of what follows the Share Data Header as uncompressedLength.
+        #[rustfmt::skip]
+        let suppress: &[u8] = &[
+            0x03, 0x00, 0x00, 0x24, // TPKT header, length 36
+            0x02, 0xf0, 0x80, // X.224 Data TPDU
+            0x64, 0x00, 0x00, 0x03, 0xeb, 0x70, 0x16, // MCS Send Data Request: user 1001, I/O channel 1003, 22 bytes
+            0x16, 0x00, 0x17, 0x00, 0xe9, 0x03, // Share Control Header: totalLength 22, PDUTYPE_DATAPDU, source 1001
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x02, 0x04, 0x00, // Share Data Header: shareID 1, pad1, streamID STREAM_MED (0x02), uncompressedLength 4
+            0x23, 0x00, 0x00, 0x00, // pduType2 PDUTYPE2_SUPPRESS_OUTPUT, not compressed
+            0x00, 0x00, 0x00, 0x00, // allowDisplayUpdates SUPPRESS_DISPLAY_UPDATES, pad, no desktopRect
+        ];
+        #[rustfmt::skip]
+        let resume: &[u8] = &[
+            0x03, 0x00, 0x00, 0x2c, // TPKT header, length 44
+            0x02, 0xf0, 0x80, // X.224 Data TPDU
+            0x64, 0x00, 0x00, 0x03, 0xeb, 0x70, 0x1e, // MCS Send Data Request: user 1001, I/O channel 1003, 30 bytes
+            0x1e, 0x00, 0x17, 0x00, 0xe9, 0x03, // Share Control Header: totalLength 30, PDUTYPE_DATAPDU, source 1001
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x02, 0x0c, 0x00, // Share Data Header: shareID 1, pad1, streamID STREAM_MED (0x02), uncompressedLength 12
+            0x23, 0x00, 0x00, 0x00, // pduType2 PDUTYPE2_SUPPRESS_OUTPUT, not compressed
+            0x01, 0x00, 0x00, 0x00, // allowDisplayUpdates ALLOW_DISPLAY_UPDATES, pad
+            0x00, 0x00, 0x00, 0x00, 0xff, 0x03, 0xff, 0x02, // desktopRect: inclusive 0, 0, 1023, 767
+        ];
+
+        assert_eq!(stage.encode_suppress_output(None).unwrap(), suppress);
+        assert_eq!(stage.encode_suppress_output(Some((1024, 768))).unwrap(), resume);
     }
 
     #[test]

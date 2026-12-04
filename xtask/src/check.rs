@@ -68,6 +68,12 @@ pub fn lints(sh: &Shell) -> anyhow::Result<()> {
         "{CARGO} clippy -p ironrdp-graphics --all-targets --features rayon --locked -- -D warnings"
     )
     .run()?;
+    // The OpenH264 decoder tests sit behind `openh264-bundled`, which the workspace run above leaves off.
+    cmd!(
+        sh,
+        "{CARGO} clippy -p ironrdp-egfx -p ironrdp-testsuite-core --all-targets --features ironrdp-egfx/openh264-bundled,ironrdp-testsuite-core/openh264-bundled --locked -- -D warnings"
+    )
+    .run()?;
 
     println!("All good!");
 
@@ -262,9 +268,30 @@ pub fn install(sh: &Shell) -> anyhow::Result<()> {
 pub fn tests_compile(sh: &Shell) -> anyhow::Result<()> {
     let _s = Section::new("TESTS-COMPILE");
     cmd!(sh, "{CARGO} test --workspace --locked --no-run").run()?;
+    cmd!(sh, "{CARGO} test --locked -p ffi --lib --no-run").run()?;
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-rdpsnd-native --features capture --lib --locked --no-run"
+    )
+    .run()?;
     cmd!(
         sh,
         "{CARGO} test -p ironrdp-tls --test native_tls --features native-tls --locked --no-run"
+    )
+    .run()?;
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-server --test tls_provider --features helper,rustls-ring --locked --no-run"
+    )
+    .run()?;
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-server --test tls_provider --no-default-features --features helper,rustls-ring --locked --no-run"
+    )
+    .run()?;
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-server --test tls_provider --no-default-features --features helper --locked --no-run"
     )
     .run()?;
     cmd!(
@@ -312,6 +339,11 @@ pub fn tests_compile(sh: &Shell) -> anyhow::Result<()> {
         "{CARGO} test -p ironrdp-graphics --lib --features rayon --locked --no-run"
     )
     .run()?;
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-egfx -p ironrdp-testsuite-core --features ironrdp-egfx/openh264-bundled,ironrdp-testsuite-core/openh264-bundled --locked --no-run"
+    )
+    .run()?;
     println!("All good!");
     Ok(())
 }
@@ -319,9 +351,30 @@ pub fn tests_compile(sh: &Shell) -> anyhow::Result<()> {
 pub fn tests_run(sh: &Shell) -> anyhow::Result<()> {
     let _s = Section::new("TESTS-RUN");
     cmd!(sh, "{CARGO} test --workspace --locked").run()?;
+    cmd!(sh, "{CARGO} test --locked -p ffi --lib").run()?;
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-rdpsnd-native --features capture --lib --locked"
+    )
+    .run()?;
     cmd!(
         sh,
         "{CARGO} test -p ironrdp-tls --test native_tls --features native-tls --locked"
+    )
+    .run()?;
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-server --test tls_provider --features helper,rustls-ring --locked"
+    )
+    .run()?;
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-server --test tls_provider --no-default-features --features helper,rustls-ring --locked"
+    )
+    .run()?;
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-server --test tls_provider --no-default-features --features helper --locked"
     )
     .run()?;
     cmd!(
@@ -361,6 +414,18 @@ pub fn tests_run(sh: &Shell) -> anyhow::Result<()> {
     )
     .run()?;
     cmd!(sh, "{CARGO} test -p ironrdp-graphics --lib --features rayon --locked").run()?;
+    // The workspace run leaves `openh264-bundled` off. These run whole targets, so a test
+    // gated on it anywhere in these crates is not left out.
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-egfx --features openh264-bundled --lib --locked"
+    )
+    .run()?;
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-testsuite-core --features openh264-bundled --locked"
+    )
+    .run()?;
     println!("All good!");
     Ok(())
 }

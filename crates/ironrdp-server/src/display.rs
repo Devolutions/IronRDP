@@ -321,11 +321,13 @@ pub struct DisplayContext {
     /// The connection's auto-detect measurements, for flow control.
     pub autodetect: AutoDetectHandles,
 
-    /// The connection's EGFX server, when a
-    /// [`GfxServerFactory`](crate::GfxServerFactory) is configured. This is also
-    /// available when the factory uses the `build_gfx_handler` fallback.
-    /// The display calls `send_avc420_frame()` / `send_avc444_frame()` on it
-    /// and then signals the event loop via `ServerEvent::Egfx`.
+    /// The connection's EGFX server, when a [`GfxServerFactory`](crate::GfxServerFactory) is configured and the client
+    /// set RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL in its MS-RDPBCGR [2.2.1.3.2] Client Core Data (TS_UD_CS_CORE).
+    /// This is also available when the factory uses the `build_gfx_handler` fallback.
+    /// The display calls `send_avc420_frame()` / `send_avc444_frame()` on it and then signals the event loop via
+    /// `ServerEvent::Egfx`.
+    ///
+    /// [2.2.1.3.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/00f1da4a-ee9c-421a-852f-c19f92343d73
     #[cfg(feature = "egfx")]
     pub gfx_handle: Option<GfxServerHandle>,
 
@@ -413,10 +415,14 @@ pub trait RdpServerDisplay: Send {
     ///
     /// On an error, the server closes the connection. Return a
     /// [`ServerErrorKind::ErrorInfo`](crate::ServerErrorKind::ErrorInfo) error to tell the client
-    /// why: the server sends its code in a Set Error Info PDU ([MS-RDPBCGR 2.2.5.1.1]). With other
-    /// errors, the client gets no reason and typically reports a lost network connection.
+    /// why: the server sends its code in a Set Error Info PDU ([MS-RDPBCGR 2.2.5.1.1]), then an MCS
+    /// Disconnect Provider Ultimatum ([MS-RDPBCGR 3.1.5.1.1]), so a client that did not opt into the
+    /// PDU still knows that the server ended the session, and does not reconnect. With other errors,
+    /// the client gets no reason and typically reports a lost network connection, and it may
+    /// reconnect: return them for a failure that a new connection can get past.
     ///
     /// [MS-RDPBCGR 2.2.5.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a21a1bd9-2303-49c1-90ec-3932435c248c
+    /// [MS-RDPBCGR 3.1.5.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/3efcb3f7-8fa5-488b-8388-bf4d32004b8c
     async fn updates(&mut self, ctx: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>>;
 
     /// Request a new size for the display

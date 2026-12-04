@@ -1730,8 +1730,12 @@ impl RdpeudpConnection {
         let reference_data = recv_window.highest_seq();
         let data_seq = seq::reconstruct_seq(dh.data_seq_num, reference_data);
 
+        // ChannelSeqNum goes 65535 -> 1 (see `channel_seq_to_wire`)
         let reference_channel = recv_window.next_channel_seq();
-        let channel_seq = seq::reconstruct_seq(db.channel_seq_num, reference_channel);
+        let Some(channel_seq) = seq::channel_seq_from_wire(db.channel_seq_num, reference_channel) else {
+            warn!(data_seq, "Data packet with ChannelSeqNum 0, dropped");
+            return;
+        };
 
         // Record the packet in the receive window
         let is_new = recv_window.receive(data_seq, channel_seq, db.data.clone());
@@ -2026,7 +2030,7 @@ impl RdpeudpConnection {
             }),
             ack_vector,
             data_body: Some(DataBody {
-                channel_seq_num: seq::truncate_seq(channel_seq),
+                channel_seq_num: seq::channel_seq_to_wire(channel_seq),
                 data,
             }),
         };

@@ -424,9 +424,12 @@ impl RailPdu {
         pdu_length(body_size)?;
 
         match self {
-            Self::Handshake(_) | Self::MinMaxInfo(_) | Self::SystemMenu(_) | Self::Activate(_) => Ok(()),
-            Self::ClientStatus(pdu) => validate_bits(pdu.flags, ClientStatusPdu::VALID_FLAGS, "Flags"),
-            Self::HandshakeEx(pdu) => validate_bits(pdu.flags, HandshakeExPdu::VALID_FLAGS, "railHandshakeFlags"),
+            Self::Handshake(_)
+            | Self::ClientStatus(_)
+            | Self::HandshakeEx(_)
+            | Self::MinMaxInfo(_)
+            | Self::SystemMenu(_)
+            | Self::Activate(_) => Ok(()),
             Self::Execute(pdu) => pdu.validate(),
             Self::ExecuteResult(pdu) => pdu.validate(),
             Self::ClientSystemParameters(pdu) => pdu.parameter.validate(),
@@ -620,6 +623,9 @@ pub struct HandshakePdu {
 }
 
 /// Client Information PDU ([MS-RDPERP] 2.2.2.2.2).
+///
+/// `flags` advertises client features. Bits this crate does not name are kept as received rather
+/// than rejected, so a client newer than this crate is not refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClientStatusPdu {
     pub flags: u32,
@@ -633,12 +639,18 @@ impl ClientStatusPdu {
     pub const HIGH_DPI_ICONS: u32 = 0x0000_0020;
     pub const APPBAR_REMOTING: u32 = 0x0000_0040;
     pub const POWER_DISPLAY_REQUEST: u32 = 0x0000_0080;
+    /// The client accepts the Server Get Application ID Extended Response PDU ([MS-RDPERP]
+    /// 2.2.2.8.2). The 2.2.2.2.2 flag table does not list it, but Windows clients set it.
+    pub const GET_APPID_RESPONSE_EX: u32 = 0x0000_0100;
     pub const BIDIRECTIONAL_CLOAK: u32 = 0x0000_0200;
     pub const SUPPRESS_ICON_ORDERS: u32 = 0x0000_0400;
-    pub const VALID_FLAGS: u32 = 0x0000_06F7;
+    /// Every flag this crate names. Other bits are retained, not rejected.
+    pub const VALID_FLAGS: u32 = 0x0000_07F7;
 }
 
 /// HandshakeEx PDU ([MS-RDPERP] 2.2.2.2.3).
+///
+/// `flags` advertises server features; bits this crate does not name are kept as received.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HandshakeExPdu {
     pub build_number: u32,
@@ -653,7 +665,6 @@ impl HandshakeExPdu {
     pub const CARET_BLINK: u32 = 0x0000_0010;
     pub const EXTENDED_SPI_2: u32 = 0x0000_0020;
     pub const EXTENDED_SPI_3: u32 = 0x0000_0040;
-    const VALID_FLAGS: u32 = 0x0000_007F;
 }
 
 /// Client Execute PDU ([MS-RDPERP] 2.2.2.3.1).
@@ -843,9 +854,6 @@ impl ClientSystemParameter {
             Self::CaretWidth(value) if *value == 0 => {
                 Err(invalid_field_err!("CaretWidth", "caret width must be nonzero"))
             }
-            Self::StickyKeys(value) => value.validate(),
-            Self::ToggleKeys(value) => value.validate(),
-            Self::FilterKeys(value) => value.validate(),
             Self::AccentColor(value) => value.validate(),
             _ => Ok(()),
         }
@@ -882,6 +890,9 @@ impl ClientSystemParameter {
 }
 
 /// TS_HIGHCONTRAST ([MS-RDPERP] 2.2.2.4.2).
+///
+/// `flags` mirrors the Windows `HIGHCONTRAST` flags, which define more bits than the
+/// specification lists (msrdc sends `HCF_INDICATOR` and `HCF_HOTKEYAVAILABLE`); every bit is kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HighContrast {
     pub flags: u32,
@@ -889,14 +900,11 @@ pub struct HighContrast {
 }
 
 impl HighContrast {
-    const VALID_FLAGS: u32 = 0x0000_001F;
-
     fn size(&self) -> usize {
         4 + 4 + utf16_bytes(&self.color_scheme).saturating_add(2)
     }
 
     fn validate(&self) -> EncodeResult<()> {
-        validate_bits(self.flags, Self::VALID_FLAGS, "HighContrast.Flags")?;
         validate_null_terminated_utf16(&self.color_scheme, "ColorScheme", MAX_PDU_SIZE - 8)
     }
 
@@ -909,6 +917,8 @@ impl HighContrast {
 }
 
 /// TS_FILTERKEYS ([MS-RDPERP] 2.2.2.4.3).
+///
+/// `flags` mirrors the Windows `FILTERKEYS` flags; every bit is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FilterKeys {
     pub flags: u32,
@@ -920,11 +930,6 @@ pub struct FilterKeys {
 
 impl FilterKeys {
     const SIZE: usize = 20;
-    const VALID_FLAGS: u32 = 0x0000_007F;
-
-    fn validate(self) -> EncodeResult<()> {
-        validate_bits(self.flags, Self::VALID_FLAGS, "FilterKeys.Flags")
-    }
 
     fn encode(self, dst: &mut WriteCursor<'_>) {
         dst.write_u32(self.flags);
@@ -936,31 +941,20 @@ impl FilterKeys {
 }
 
 /// TS_TOGGLEKEYS ([MS-RDPERP] 2.2.2.4.4).
+///
+/// `flags` mirrors the Windows `TOGGLEKEYS` flags, which define more bits than the specification
+/// lists (msrdc sends `TKF_INDICATOR`); every bit is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ToggleKeys {
     pub flags: u32,
 }
 
-impl ToggleKeys {
-    const VALID_FLAGS: u32 = 0x0000_001F;
-
-    fn validate(self) -> EncodeResult<()> {
-        validate_bits(self.flags, Self::VALID_FLAGS, "ToggleKeys.Flags")
-    }
-}
-
 /// TS_STICKYKEYS ([MS-RDPERP] 2.2.2.4.5).
+///
+/// `flags` mirrors the Windows `STICKYKEYS` flags; every bit is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StickyKeys {
     pub flags: u32,
-}
-
-impl StickyKeys {
-    const VALID_FLAGS: u32 = 0xFFFF_01FF;
-
-    fn validate(self) -> EncodeResult<()> {
-        validate_bits(self.flags, Self::VALID_FLAGS, "StickyKeys.Flags")
-    }
 }
 
 /// TS_ACCENTCOLOR ([MS-RDPERP] 2.2.2.4.6).
@@ -984,14 +978,12 @@ pub struct AccentColor {
 
 impl AccentColor {
     const FIXED_SIZE: usize = 12 * 4;
-    const VALID_FLAGS: u32 = 0x0000_0BFF;
 
     fn size(&self) -> usize {
         Self::FIXED_SIZE + 4 /* AccentPaletteLength */ + self.accent_palette.len().saturating_mul(4)
     }
 
     fn validate(&self) -> EncodeResult<()> {
-        validate_bits(self.fields_valid_flags, Self::VALID_FLAGS, "FieldsValidFlags")?;
         let palette_length = self
             .accent_palette
             .len()
@@ -1797,13 +1789,11 @@ fn decode_client_system_parameter(kind: u32, src: &mut ReadCursor<'_>) -> Decode
         0x0000_003B => {
             expect_exact(src, 4, "SPI_SETSTICKYKEYS")?;
             let flags = src.read_u32();
-            validate_bits_decode(flags, StickyKeys::VALID_FLAGS, "StickyKeys.Flags")?;
             ClientSystemParameter::StickyKeys(StickyKeys { flags })
         }
         0x0000_0035 => {
             expect_exact(src, 4, "SPI_SETTOGGLEKEYS")?;
             let flags = src.read_u32();
-            validate_bits_decode(flags, ToggleKeys::VALID_FLAGS, "ToggleKeys.Flags")?;
             ClientSystemParameter::ToggleKeys(ToggleKeys { flags })
         }
         0x0000_0033 => ClientSystemParameter::FilterKeys(decode_filter_keys(src)?),
@@ -1858,7 +1848,6 @@ fn decode_caption_byte(
 fn decode_high_contrast(src: &mut ReadCursor<'_>) -> DecodeResult<HighContrast> {
     ensure_remaining!(src.len(), 8, "TS_HIGHCONTRAST");
     let flags = src.read_u32();
-    validate_bits_decode(flags, HighContrast::VALID_FLAGS, "HighContrast.Flags")?;
     let color_scheme_length = usize::try_from(src.read_u32())
         .map_err(|_| invalid_field_err!("ColorSchemeLength", "does not fit in memory"))?;
     if color_scheme_length != src.len() {
@@ -1874,7 +1863,6 @@ fn decode_high_contrast(src: &mut ReadCursor<'_>) -> DecodeResult<HighContrast> 
 fn decode_filter_keys(src: &mut ReadCursor<'_>) -> DecodeResult<FilterKeys> {
     expect_exact(src, FilterKeys::SIZE, "TS_FILTERKEYS")?;
     let flags = src.read_u32();
-    validate_bits_decode(flags, FilterKeys::VALID_FLAGS, "FilterKeys.Flags")?;
     Ok(FilterKeys {
         flags,
         wait_time: src.read_u32(),
@@ -1887,7 +1875,6 @@ fn decode_filter_keys(src: &mut ReadCursor<'_>) -> DecodeResult<FilterKeys> {
 fn decode_accent_color(src: &mut ReadCursor<'_>) -> DecodeResult<AccentColor> {
     ensure_remaining!(src.len(), AccentColor::FIXED_SIZE + 4, "TS_ACCENTCOLOR");
     let fields_valid_flags = src.read_u32();
-    validate_bits_decode(fields_valid_flags, AccentColor::VALID_FLAGS, "FieldsValidFlags")?;
     let accent_color = src.read_u32();
     let colorization_color = src.read_u32();
     let colorization_color_balance = src.read_u32();
@@ -1939,14 +1926,12 @@ fn decode_body(kind: RailOrderType, src: &mut ReadCursor<'_>) -> DecodeResult<Ra
         RailOrderType::ClientStatus => {
             expect_exact(src, 4, "TS_RAIL_ORDER_CLIENTSTATUS")?;
             let flags = src.read_u32();
-            validate_bits_decode(flags, ClientStatusPdu::VALID_FLAGS, "Flags")?;
             RailPdu::ClientStatus(ClientStatusPdu { flags })
         }
         RailOrderType::HandshakeEx => {
             expect_exact(src, 8, "TS_RAIL_ORDER_HANDSHAKE_EX")?;
             let build_number = src.read_u32();
             let flags = src.read_u32();
-            validate_bits_decode(flags, HandshakeExPdu::VALID_FLAGS, "railHandshakeFlags")?;
             RailPdu::HandshakeEx(HandshakeExPdu { build_number, flags })
         }
         RailOrderType::Execute => RailPdu::Execute(decode_execute(src)?),
@@ -2193,7 +2178,22 @@ fn decode_execute_result(src: &mut ReadCursor<'_>) -> DecodeResult<ExecuteResult
             "does not match the remaining PDU body"
         ));
     }
-    let executable = decode_non_terminated_utf16(src, executable_length, "ExeOrFile", 1, MAX_EXECUTABLE_BYTES)?;
+    // FreeRDP-based servers, including the WSLg compositor, echo the program with its null
+    // terminator; accept one trailing terminator here but still reject an embedded null.
+    if !(1..=MAX_EXECUTABLE_BYTES).contains(&executable_length) {
+        return Err(invalid_field_err!(
+            "ExeOrFile",
+            "UTF-16 byte length is outside the permitted range"
+        ));
+    }
+    let executable = decode_utf16(src, executable_length, "ExeOrFile")?;
+    let executable = executable.strip_suffix('\0').map(str::to_owned).unwrap_or(executable);
+    if executable.contains('\0') {
+        return Err(invalid_field_err!("ExeOrFile", "must not contain a null terminator"));
+    }
+    if executable.is_empty() {
+        return Err(invalid_field_err!("ExeOrFile", "must name a program"));
+    }
     Ok(ExecuteResultPdu {
         flags,
         result,
@@ -2471,6 +2471,49 @@ mod tests {
         for parameter in parameters {
             assert_round_trip(RailPdu::ClientSystemParameters(ClientSystemParametersPdu { parameter }));
         }
+    }
+
+    // oracle: reference msrdc 1.2.7214 capture (Windows build 26200), RemoteApp session to WSLg.
+    #[test]
+    fn keeps_flag_bits_msrdc_sends_beyond_the_specification() {
+        let captures: [(&[u8], RailPdu); 3] = [
+            (
+                &[0x0B, 0x00, 0x08, 0x00, 0xF5, 0x03, 0x00, 0x00],
+                RailPdu::ClientStatus(ClientStatusPdu { flags: 0x0000_03F5 }),
+            ),
+            (
+                &[0x03, 0x00, 0x0C, 0x00, 0x35, 0x00, 0x00, 0x00, 0x3E, 0x00, 0x00, 0x00],
+                RailPdu::ClientSystemParameters(ClientSystemParametersPdu {
+                    parameter: ClientSystemParameter::ToggleKeys(ToggleKeys { flags: 0x0000_003E }),
+                }),
+            ),
+            (
+                &[
+                    0x03, 0x00, 0x12, 0x00, 0x43, 0x00, 0x00, 0x00, 0x7E, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+                    0x00, 0x00,
+                ],
+                RailPdu::ClientSystemParameters(ClientSystemParametersPdu {
+                    parameter: ClientSystemParameter::HighContrast(HighContrast {
+                        flags: 0x0000_007E,
+                        color_scheme: String::new(),
+                    }),
+                }),
+            ),
+        ];
+
+        for (bytes, expected) in captures {
+            let decoded: RailPdu = decode(bytes).expect("msrdc PDU decodes");
+            assert_eq!(decoded, expected);
+            assert_eq!(encode_vec(&decoded).expect("PDU re-encodes"), bytes);
+        }
+    }
+
+    #[test]
+    fn keeps_unnamed_handshake_ex_flags() {
+        assert_round_trip(RailPdu::HandshakeEx(HandshakeExPdu {
+            build_number: 1,
+            flags: HandshakeExPdu::HIDEF | 0x8000_0000,
+        }));
     }
 
     #[test]

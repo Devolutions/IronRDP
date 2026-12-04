@@ -16,7 +16,7 @@ use core::time::Duration;
 use ironrdp_async::{
     Framed, FramedRead, FramedWrite, NetworkClient, Upgraded, connect_begin, mark_as_upgraded, perform_credssp,
 };
-use ironrdp_connector::credssp::{CredsspSequence, KerberosConfig};
+use ironrdp_connector::credssp::{CredsspAuth, CredsspSequence, KerberosConfig};
 use ironrdp_connector::{
     ClientConnector, ClientConnectorState, ConnectorError, ConnectorErrorExt as _, ConnectorResult, Credentials,
     ServerName, State as _, custom_err, reason_err,
@@ -173,7 +173,7 @@ where
         PRE_X224_CREDSSP_PROTOCOL,
         server_name,
         server_public_key.to_owned(),
-        kerberos_config,
+        kerberos_config.map_or(CredsspAuth::Ntlm, |config| CredsspAuth::Negotiate(Some(config))),
     )?;
     perform_credssp(framed, network_client, &mut buf, sequence, ts_request).await?;
 
@@ -253,6 +253,20 @@ pub fn prepare_connector(connector: &ClientConnector) -> ConnectorResult<()> {
     }
     if !connector.config.enable_credssp {
         return Err(reason_err!("vmconnect", "vmconnect requires CredSSP"));
+    }
+    // Pre-X.224 CredSSP runs ordinary NLA and would delegate reusable credentials before
+    // the connector could negotiate either mode.
+    if connector.restricted_admin_enabled() {
+        return Err(reason_err!(
+            "vmconnect",
+            "vmconnect does not support Restricted Admin Mode"
+        ));
+    }
+    if connector.remote_guard_enabled() {
+        return Err(reason_err!(
+            "vmconnect",
+            "vmconnect does not support Remote Credential Guard"
+        ));
     }
     Ok(())
 }

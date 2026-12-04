@@ -13,6 +13,26 @@ public partial class ConfigBuilder
 
     private static readonly unsafe RustDestructor<Raw.ConfigBuilder> _destroy = Raw.ConfigBuilder.Destroy;
 
+    public AudioPlaybackMode AudioPlaybackMode
+    {
+        set
+        {
+            unsafe
+            {
+                BorrowLease<Raw.ConfigBuilder>? selfLease = null;
+                try
+                {
+                    selfLease = _diplomatHandle.Lease(BorrowKind.Exclusive);
+                    Raw.ConfigBuilder.SetAudioPlaybackMode(selfLease!.Ptr, value);
+                }
+                finally
+                {
+                    selfLease?.Release();
+                }
+            }
+        }
+    }
+
     public bool Autologon
     {
         set
@@ -147,6 +167,30 @@ public partial class ConfigBuilder
                 finally
                 {
                     selfLease?.Release();
+                }
+            }
+        }
+    }
+
+    public DirectDvcConfig DirectDvc
+    {
+        set
+        {
+            unsafe
+            {
+                if (value == null) throw new ArgumentNullException(nameof(value));
+                BorrowLease<Raw.ConfigBuilder>? selfLease = null;
+                BorrowLease<Raw.DirectDvcConfig>? valueLease = null;
+                try
+                {
+                    selfLease = _diplomatHandle.Lease(BorrowKind.Exclusive);
+                    valueLease = value._diplomatHandle.Lease(BorrowKind.Shared);
+                    Raw.ConfigBuilder.SetDirectDvc(selfLease!.Ptr, valueLease!.Ptr);
+                }
+                finally
+                {
+                    selfLease?.Release();
+                    valueLease?.Release();
                 }
             }
         }
@@ -500,6 +544,37 @@ public partial class ConfigBuilder
             {
                 selfLease = _diplomatHandle.Lease(BorrowKind.Exclusive);
                 Raw.ConfigBuilder.SetDesktopSize(selfLease!.Ptr, height, width);
+            }
+            finally
+            {
+                selfLease?.Release();
+            }
+        }
+    }
+
+    /// <exception cref="IronRdpException"></exception>
+    public void AddRedirectedDrive(string displayName, string rootPath, bool readOnly)
+    {
+        unsafe
+        {
+            if (displayName == null) throw new ArgumentNullException(nameof(displayName));
+            if (rootPath == null) throw new ArgumentNullException(nameof(rootPath));
+            byte[] displayNameBytes = Diplomat.Utf8.Clone(displayName);
+            byte[] rootPathBytes = Diplomat.Utf8.Clone(rootPath);
+            BorrowLease<Raw.ConfigBuilder>? selfLease = null;
+            try
+            {
+                selfLease = _diplomatHandle.Lease(BorrowKind.Exclusive);
+                fixed (byte* displayNamePtr = displayNameBytes)
+                fixed (byte* rootPathPtr = rootPathBytes)
+                {
+                    var result = Raw.ConfigBuilder.AddRedirectedDrive(selfLease!.Ptr, new DiplomatSliceU8 { Ptr = displayNamePtr, Len = (nuint)displayNameBytes.Length }, new DiplomatSliceU8 { Ptr = rootPathPtr, Len = (nuint)rootPathBytes.Length }, readOnly);
+                    if (!result.IsOk)
+                    {
+                        throw new IronRdpException(new IronRdpError(result.Err));
+                    }
+                    return;
+                }
             }
             finally
             {

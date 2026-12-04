@@ -1152,11 +1152,14 @@ const EXTRA_SENSITIVE_RDP_SETTINGS: &[&str] = &[
     "cleartextpassword",
     "gatewaypassword",
     "gatewayusername",
+    "hvsocketenabled",
+    "hvsocketserviceid",
     "ironrdp_autologon",
     "ironrdp_dvcpipeproxy",
     "ironrdp_dvcplugin",
     "ironrdp_gatewayrpch",
     "ironrdp_named_pipe",
+    "ironrdp_optionaladdin",
     "ironrdp_rdcleanpathtoken",
     "ironrdp_rdcleanpathurl",
     "ironrdp_rdpdr",
@@ -1167,6 +1170,7 @@ const EXTRA_SENSITIVE_RDP_SETTINGS: &[&str] = &[
     "ironrdp_vmconnect_current_user",
     "kdcproxyurl",
     "redirectlocation",
+    "wslgsharedmemorypath",
 ];
 
 const SIGNATURE_HEADER_LEN: usize = 2 /* Version */ + 2 /* SignatureType */ + 4 /* Flags */ + 4 /* Length */;

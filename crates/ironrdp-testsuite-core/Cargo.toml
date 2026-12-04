@@ -57,6 +57,7 @@ ironrdp-fuzzing.path = "../ironrdp-fuzzing"
 ironrdp-graphics = { path = "../ironrdp-graphics", features = ["__test"] }
 ironrdp-str.path = "../ironrdp-str"
 ironrdp-svc.path = "../ironrdp-svc"
+ironrdp-gfxredir.path = "../ironrdp-gfxredir"
 ironrdp-input.path = "../ironrdp-input"
 ironrdp-rdcleanpath.path = "../ironrdp-rdcleanpath"
 ironrdp-rdpadrv.path = "../ironrdp-rdpadrv"
@@ -75,11 +76,12 @@ ironrdp-rdpemt = { path = "../ironrdp-rdpemt", features = ["std"] }
 ironrdp-rdpetxt.path = "../ironrdp-rdpetxt"
 ironrdp-rdpeudp = { path = "../ironrdp-rdpeudp", features = ["std"] }
 ironrdp-rdpeusb.path = "../ironrdp-rdpeusb"
+ironrdp-rdpewa.path = "../ironrdp-rdpewa"
 ironrdp-usb.path = "../ironrdp-usb"
 ironrdp-w365.path = "../ironrdp-w365"
 ironrdp-rdpsnd = { path = "../ironrdp-rdpsnd", features = ["__test"] }
 ironrdp-server = { path = "../ironrdp-server", features = ["qoiz", "__test", "egfx"] }
-ironrdp-session = { path = "../ironrdp-session", features = ["qoiz", "__test"] }
+ironrdp-session = { path = "../ironrdp-session", features = ["qoi", "qoiz-zrip", "qoiz-zstd", "__test"] }
 ironrdp-cfg.path = "../ironrdp-cfg"
 ironrdp-propertyset.path = "../ironrdp-propertyset"
 ironrdp-rdpfile.path = "../ironrdp-rdpfile"

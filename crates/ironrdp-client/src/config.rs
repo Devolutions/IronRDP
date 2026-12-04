@@ -122,6 +122,7 @@ pub struct Config {
     pub(crate) vmconnect_current_user: bool,
     pub(crate) kerberos_config: Option<ironrdp_connector::credssp::KerberosConfig>,
     pub(crate) remote_guard_mode: RemoteGuardMode,
+    pub(crate) restricted_admin: bool,
     pub(crate) input_send_interval: Option<Duration>,
     pub(crate) input_keepalive_interval: Option<Duration>,
     pub(crate) fake_events_interval: Option<Duration>,
@@ -240,10 +241,21 @@ impl Config {
         self.remote_guard_mode
     }
 
+    /// Whether Restricted Admin Mode is required.
+    pub fn restricted_admin(&self) -> bool {
+        self.restricted_admin
+    }
+
     #[cfg(feature = "__test")]
     #[doc(hidden)]
     pub fn __test_set_remote_guard_mode(&mut self, mode: RemoteGuardMode) {
         self.remote_guard_mode = mode;
+    }
+
+    #[cfg(all(feature = "__test", feature = "sound"))]
+    #[doc(hidden)]
+    pub fn __test_set_sound(&mut self, enabled: bool) {
+        self.channels.sound = enabled;
     }
 
     /// Minimum interval between non-forced input batches.
@@ -346,6 +358,7 @@ impl fmt::Debug for Config {
         }
         s.field("kerberos_config", &self.kerberos_config);
         s.field("remote_guard_mode", &self.remote_guard_mode);
+        s.field("restricted_admin", &self.restricted_admin);
         s.field("input_send_interval", &self.input_send_interval);
         s.field("input_keepalive_interval", &self.input_keepalive_interval);
         s.field("fake_events_interval", &self.fake_events_interval);
@@ -427,7 +440,7 @@ pub struct ChannelConfig {
     pub qoi: bool,
 
     /// Enable QOIZ (QOI with zlib) bitmap codec.
-    #[cfg(feature = "qoiz")]
+    #[cfg(any(feature = "qoiz-zrip", feature = "qoiz-zstd"))]
     pub qoiz: bool,
 
     /// Enable native MS-RDPEWA WebAuthn redirection.
@@ -562,7 +575,7 @@ impl Default for ChannelConfig {
             rdpdr: RdpdrConfig::default(),
             #[cfg(feature = "qoi")]
             qoi: true,
-            #[cfg(feature = "qoiz")]
+            #[cfg(any(feature = "qoiz-zrip", feature = "qoiz-zstd"))]
             qoiz: true,
             #[cfg(feature = "webauthn")]
             webauthn: true,
@@ -684,6 +697,16 @@ pub enum Transport {
         /// Full pipe path (`\\.\pipe\…`) or bare pipe name.
         path: String,
     },
+
+    /// Hyper-V socket to a service inside a local VM, such as the WSLg RDP server.
+    ///
+    /// [`Config::destination`] names the VM by its ID. The session uses standard RDP security
+    /// (`enable_tls` and `enable_credssp` both false).
+    #[cfg(windows)]
+    HvSocket {
+        /// Hyper-V socket service ID inside the VM.
+        service_id: String,
+    },
 }
 
 /// Transport selection used to configure a [`ConfigBuilder`].
@@ -746,6 +769,15 @@ pub enum TransportKind {
     NamedPipe {
         /// Full pipe path (`\\.\pipe\…`) or bare pipe name.
         path: String,
+    },
+
+    /// Hyper-V socket to a service inside a local VM, such as the WSLg RDP server.
+    ///
+    /// The destination is the VM ID, as with `mstsc /v:{VMId} /hvsocketserviceid:{ServiceId}`.
+    #[cfg(windows)]
+    HvSocket {
+        /// Hyper-V socket service ID inside the VM.
+        service_id: String,
     },
 }
 
@@ -1005,7 +1037,7 @@ pub struct ConfigBuilder {
     enable_server_pointer: Option<bool>,
     pointer_software_rendering: Option<bool>,
     performance_flags: Option<ironrdp_pdu::rdp::client_info::PerformanceFlags>,
-    enable_audio_playback: Option<bool>,
+    audio_playback_mode: Option<ironrdp_connector::AudioPlaybackMode>,
     enable_audio_capture: Option<bool>,
     compression_type: Option<ironrdp_pdu::rdp::client_info::CompressionType>,
     compression_enabled: Option<bool>,
@@ -1043,6 +1075,7 @@ pub struct ConfigBuilder {
     avd_sso_logon_token: Option<zeroize::Zeroizing<String>>,
     kerberos_config: Option<ironrdp_connector::credssp::KerberosConfig>,
     remote_guard_mode: RemoteGuardMode,
+    restricted_admin: bool,
     input_send_interval: Option<Duration>,
     input_keepalive_interval: Option<Duration>,
     fake_events_interval: Option<Duration>,
@@ -1584,6 +1617,11 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_transport(mut self, transport: TransportKind) -> Self {
         self.properties.remove("ironrdp_gatewayrpch");
+        #[cfg(windows)]
+        {
+            self.properties.clear_hvsocket_enabled();
+            self.properties.clear_hvsocket_service_id();
+        }
         match &transport {
             TransportKind::Direct => {
                 self.properties.clear_rdcleanpath();
@@ -1624,6 +1662,14 @@ impl ConfigBuilder {
                 self.properties.clear_rdcleanpath();
                 self.properties.clear_gateway();
                 self.properties.set_named_pipe(path.clone());
+            }
+            #[cfg(windows)]
+            TransportKind::HvSocket { service_id } => {
+                self.properties.clear_rdcleanpath();
+                self.properties.clear_gateway();
+                self.properties.clear_named_pipe();
+                self.properties.set_hvsocket_enabled(true);
+                self.properties.set_hvsocket_service_id(service_id.clone());
             }
         }
         self.transport = transport;
@@ -1760,6 +1806,18 @@ impl ConfigBuilder {
         self
     }
 
+    /// Require Restricted Admin Mode: CredSSP authenticates the user but delegates no credentials.
+    ///
+    /// The remote session then logs on as the target computer's network identity, and the
+    /// connection fails if the server does not support Restricted Admin Mode. Requires TLS and
+    /// CredSSP and excludes Remote Credential Guard.
+    #[must_use]
+    pub fn with_restricted_admin(mut self, enabled: bool) -> Self {
+        self.properties.set_restricted_admin(enabled);
+        self.restricted_admin = enabled;
+        self
+    }
+
     #[cfg(feature = "__test")]
     #[doc(hidden)]
     pub fn __test_remote_guard_mode_and_properties(&self) -> (RemoteGuardMode, &PropertySet) {
@@ -1819,14 +1877,13 @@ impl ConfigBuilder {
 
     /// Set the public RDP audio redirection mode.
     ///
-    /// `PlayOnServer` and `Disabled` currently share the same client-info outcome:
-    /// both clear local RDPSND playback and set `INFO_NOAUDIOPLAYBACK`. Distinct
-    /// `INFO_REMOTECONSOLEAUDIO` (true “play on server console”) is not wired yet.
+    /// `PlayOnServer` sets `INFO_REMOTECONSOLEAUDIO` and `INFO_NOAUDIOPLAYBACK`;
+    /// `Disabled` sets only `INFO_NOAUDIOPLAYBACK`.
     #[cfg(feature = "sound")]
     #[must_use]
     pub fn with_audio_mode(mut self, mode: ironrdp_cfg::AudioMode) -> Self {
         self.channels.sound = matches!(mode, ironrdp_cfg::AudioMode::RedirectToClient);
-        self.enable_audio_playback = Some(matches!(mode, ironrdp_cfg::AudioMode::RedirectToClient));
+        self.audio_playback_mode = Some(audio_playback_mode(mode));
         self.properties.set_audio_mode(mode);
         self
     }
@@ -1969,7 +2026,7 @@ impl ConfigBuilder {
     }
 
     /// Enable or disable QOIZ bitmap codec at runtime.
-    #[cfg(feature = "qoiz")]
+    #[cfg(any(feature = "qoiz-zrip", feature = "qoiz-zstd"))]
     #[must_use]
     pub fn with_qoiz(mut self, enabled: bool) -> Self {
         self.channels.qoiz = enabled;
@@ -2269,6 +2326,12 @@ impl ConfigBuilder {
         let uses_current_vmconnect_credentials = self.vm_id.is_some() && self.vmconnect_current_user;
         #[cfg(not(all(windows, feature = "vmconnect")))]
         let uses_current_vmconnect_credentials = false;
+        // The WSLg server behind a Hyper-V socket does not authenticate the client, and mstsc
+        // connects to it without credentials; a server that wants a logon shows its own prompt.
+        #[cfg(windows)]
+        let credentials_optional = matches!(self.transport, TransportKind::HvSocket { .. });
+        #[cfg(not(windows))]
+        let credentials_optional = false;
         #[cfg(feature = "gateway")]
         let gateway_uses_server_credentials = matches!(
             self.transport,
@@ -2283,6 +2346,7 @@ impl ConfigBuilder {
             missing.push(MissingField::ServerAddress);
         }
         if !uses_entra_auth
+            && !credentials_optional
             && self.username.is_none()
             && (!uses_current_vmconnect_credentials
                 || (gateway_uses_server_credentials && self.gateway_username.is_none()))
@@ -2290,6 +2354,7 @@ impl ConfigBuilder {
             missing.push(MissingField::Username);
         }
         if !uses_entra_auth
+            && !credentials_optional
             && self.password.is_none()
             && (!uses_current_vmconnect_credentials
                 || (gateway_uses_server_credentials && self.gateway_password.is_none()))
@@ -2337,6 +2402,10 @@ impl ConfigBuilder {
     )]
     // `mut` is only required when the vmconnect default-port path mutates destination/properties.
     #[cfg_attr(not(any(feature = "vmconnect", feature = "gateway")), expect(unused_mut))]
+    #[expect(
+        deprecated,
+        reason = "a `Config` literal must name every field, including the deprecated one"
+    )]
     pub fn build(mut self) -> anyhow::Result<Config> {
         use ironrdp_pdu::rdp::capability_sets::client_codecs_capabilities;
         use ironrdp_pdu::rdp::client_info::TimezoneInfo;
@@ -2524,11 +2593,15 @@ impl ConfigBuilder {
             codecs,
         };
 
-        // Named-pipe RDP (Windows Sandbox) is the only built-in path that opts into PROTOCOL_RDP
-        // with ENCRYPTION_LEVEL_NONE. Keep TCP/gateway paths on enhanced security by default.
+        // Named pipes (Windows Sandbox) and Hyper-V sockets (WSLg) are the only built-in paths that
+        // opt into PROTOCOL_RDP with ENCRYPTION_LEVEL_NONE: both stay on the local machine. Keep
+        // TCP/gateway paths on enhanced security by default.
         // Check before consuming `self.transport` below.
         #[cfg(windows)]
-        let enable_standard_rdp_security = matches!(&self.transport, TransportKind::NamedPipe { .. });
+        let enable_standard_rdp_security = matches!(
+            &self.transport,
+            TransportKind::NamedPipe { .. } | TransportKind::HvSocket { .. }
+        );
         #[cfg(not(windows))]
         let enable_standard_rdp_security = false;
 
@@ -2591,6 +2664,15 @@ impl ConfigBuilder {
             }),
             #[cfg(windows)]
             TransportKind::NamedPipe { path } => Transport::NamedPipe { path },
+            #[cfg(windows)]
+            TransportKind::HvSocket { service_id } => {
+                let vm_id = self.destination.as_ref().map(Destination::name).unwrap_or_default();
+                crate::hvsocket::parse_guid(vm_id)
+                    .with_context(|| format!("a Hyper-V socket server address must be a VM ID, got '{vm_id}'"))?;
+                crate::hvsocket::parse_guid(&service_id)
+                    .with_context(|| format!("invalid 'hvsocketserviceid': '{service_id}'"))?;
+                Transport::HvSocket { service_id }
+            }
         };
 
         #[cfg(feature = "vmconnect")]
@@ -2647,6 +2729,19 @@ impl ConfigBuilder {
         };
         let enable_credssp =
             !entra_auth_enabled && !enable_standard_rdp_security && self.enable_credssp.unwrap_or(true);
+
+        if self.restricted_admin {
+            if self.remote_guard_mode.is_enabled() {
+                anyhow::bail!("Restricted Admin Mode and remote credential guard are mutually exclusive");
+            }
+            if !enable_tls || !enable_credssp || enable_standard_rdp_security {
+                anyhow::bail!("Restricted Admin Mode requires TLS and CredSSP");
+            }
+            #[cfg(feature = "vmconnect")]
+            if self.vm_id.is_some() {
+                anyhow::bail!("Restricted Admin Mode is not supported for VMConnect");
+            }
+        }
 
         if self.remote_guard_mode.is_enabled() {
             if !cfg!(feature = "remote-guard") {
@@ -2710,6 +2805,7 @@ impl ConfigBuilder {
             None
         };
 
+        let audio_playback_mode = self.audio_playback_mode.unwrap_or_default();
         let connector = ironrdp_connector::Config {
             credentials: ironrdp_connector::Credentials::UsernamePassword {
                 username: self.username.unwrap_or_default(),
@@ -2750,8 +2846,10 @@ impl ConfigBuilder {
             license_cache: None,
             enable_server_pointer: self.enable_server_pointer.unwrap_or(true),
             autologon: self.autologon.unwrap_or(false),
-            enable_audio_playback: self.enable_audio_playback.unwrap_or(true),
+            // The legacy field mirrors the mode for consumers that still read it.
+            enable_audio_playback: audio_playback_mode == ironrdp_connector::AudioPlaybackMode::Client,
             enable_audio_capture: self.enable_audio_capture.unwrap_or(false),
+            audio_playback_mode: Some(audio_playback_mode),
             request_data: None,
             pointer_software_rendering: self.pointer_software_rendering.unwrap_or(false),
             multitransport_flags: None,
@@ -2813,6 +2911,7 @@ impl ConfigBuilder {
             vmconnect_current_user: self.vmconnect_current_user,
             kerberos_config,
             remote_guard_mode: self.remote_guard_mode,
+            restricted_admin: self.restricted_admin,
             input_send_interval: self.input_send_interval,
             input_keepalive_interval: self.input_keepalive_interval,
             fake_events_interval: self.fake_events_interval,
@@ -2874,7 +2973,7 @@ impl ConfigBuilder {
     pub fn with_property_set(mut self, ps: &PropertySet) -> anyhow::Result<Self> {
         #[cfg(feature = "gateway")]
         use ironrdp_cfg::GatewayUsageMethod;
-        use ironrdp_cfg::{AudioCaptureMode, AudioMode, TargetHost};
+        use ironrdp_cfg::{AudioCaptureMode, TargetHost};
 
         self.properties.merge(ps);
 
@@ -2914,6 +3013,9 @@ impl ConfigBuilder {
         }
         if let Some(mode) = ps.remote_guard_mode()? {
             self.remote_guard_mode = mode;
+        }
+        if let Some(restricted_admin) = ps.restricted_admin() {
+            self.restricted_admin = restricted_admin;
         }
         if let Some(enable_tls) = ps.enable_tls() {
             self.enable_tls = Some(enable_tls);
@@ -3023,23 +3125,12 @@ impl ConfigBuilder {
         if let Some(depth) = ps.color_depth() {
             self.color_depth = Some(depth);
         }
-        #[cfg(feature = "sound")]
-        match ps.audio_mode() {
-            Ok(Some(AudioMode::RedirectToClient)) => {
-                self.enable_audio_playback = Some(true);
-                self.channels.sound = true;
+        if let Ok(Some(mode)) = ps.audio_mode() {
+            self.audio_playback_mode = Some(audio_playback_mode(mode));
+            #[cfg(feature = "sound")]
+            {
+                self.channels.sound = matches!(mode, ironrdp_cfg::AudioMode::RedirectToClient);
             }
-            Ok(Some(AudioMode::PlayOnServer | AudioMode::Disabled)) => {
-                self.enable_audio_playback = Some(false);
-                self.channels.sound = false;
-            }
-            _ => {}
-        }
-        #[cfg(not(feature = "sound"))]
-        match ps.audio_mode() {
-            Ok(Some(AudioMode::PlayOnServer | AudioMode::Disabled)) => self.enable_audio_playback = Some(false),
-            Ok(Some(AudioMode::RedirectToClient)) => self.enable_audio_playback = Some(true),
-            _ => {}
         }
         #[cfg(feature = "sound")]
         match ps.audio_capture_mode() {
@@ -3103,10 +3194,33 @@ impl ConfigBuilder {
             });
         }
 
-        // Transport: NamedPipe > RDCleanPath > Gateway > Direct.
+        // The Hyper-V socket settings take two properties, which an overlay may set one at a time:
+        // when it sets either, resolve them from the merged properties.
+        #[cfg(windows)]
+        let hvsocket_service_id = if ps.hvsocket_enabled().is_some() || ps.hvsocket_service_id().is_some() {
+            if self.properties.hvsocket_enabled() == Some(true) {
+                let service_id = self
+                    .properties
+                    .hvsocket_service_id()
+                    .context("'hvsocketenabled' requires 'hvsocketserviceid'")?;
+                Some(service_id.to_owned())
+            } else {
+                // Turned off: fall back to a direct connection unless a later rule picks another transport.
+                if matches!(self.transport, TransportKind::HvSocket { .. }) {
+                    self.transport = TransportKind::Direct;
+                }
+                None
+            }
+        } else {
+            None
+        };
+
+        // Transport: NamedPipe > HvSocket > RDCleanPath > Gateway > Direct.
         #[cfg(windows)]
         if let Some(path) = ps.named_pipe() {
             self.transport = TransportKind::NamedPipe { path: path.to_owned() };
+        } else if let Some(service_id) = hvsocket_service_id {
+            self.transport = TransportKind::HvSocket { service_id };
         } else if let Some((url, token)) = ps.rdcleanpath_url().zip(ps.rdcleanpath_token()) {
             let url = Url::parse(url).context("invalid 'ironrdp_rdcleanpathurl'")?;
             self.transport = TransportKind::RDCleanPath { url };
@@ -3241,7 +3355,7 @@ impl ConfigBuilder {
         if let Some(enabled) = ps.enable_qoi() {
             self.channels.qoi = enabled;
         }
-        #[cfg(feature = "qoiz")]
+        #[cfg(any(feature = "qoiz-zrip", feature = "qoiz-zstd"))]
         if let Some(enabled) = ps.enable_qoiz() {
             self.channels.qoiz = enabled;
         }
@@ -3264,6 +3378,14 @@ impl ConfigBuilder {
 
         #[cfg(all(windows, feature = "dvc-com-plugin"))]
         self.dvc_plugins.extend(ps.dvc_plugins());
+
+        #[cfg(all(windows, feature = "dvc-com-plugin"))]
+        for name in ps.optional_addins() {
+            match crate::addins::resolve_optional_addin(name) {
+                Ok(path) => self.dvc_plugins.push(path),
+                Err(error) => tracing::warn!(%error, "Skipping a client add-in"),
+            }
+        }
 
         Ok(self)
     }
@@ -3352,6 +3474,14 @@ fn kerberos_config_from_properties(
             kdc_resolution: KdcResolution::KdcUrl(Some(url)),
             hostname: client_name.to_owned(),
         })
+}
+
+fn audio_playback_mode(mode: ironrdp_cfg::AudioMode) -> ironrdp_connector::AudioPlaybackMode {
+    match mode {
+        ironrdp_cfg::AudioMode::RedirectToClient => ironrdp_connector::AudioPlaybackMode::Client,
+        ironrdp_cfg::AudioMode::PlayOnServer => ironrdp_connector::AudioPlaybackMode::Server,
+        ironrdp_cfg::AudioMode::Disabled => ironrdp_connector::AudioPlaybackMode::Disabled,
+    }
 }
 
 #[cfg(test)]
@@ -3856,6 +3986,22 @@ mod tests {
         let builder = ConfigBuilder::from_property_set(&properties).expect("valid WebAuthn property");
         assert!(builder.channels.webauthn);
         assert!(builder.properties.redirect_webauthn().unwrap());
+    }
+
+    #[cfg(feature = "sound")]
+    #[test]
+    fn audio_mode_maps_to_connector_playback_mode() {
+        use ironrdp_cfg::AudioMode;
+        use ironrdp_connector::AudioPlaybackMode;
+
+        for (mode, expected) in [
+            (AudioMode::RedirectToClient, AudioPlaybackMode::Client),
+            (AudioMode::PlayOnServer, AudioPlaybackMode::Server),
+            (AudioMode::Disabled, AudioPlaybackMode::Disabled),
+        ] {
+            let builder = ConfigBuilder::new().with_audio_mode(mode);
+            assert_eq!(builder.audio_playback_mode, Some(expected));
+        }
     }
 
     #[cfg(feature = "webauthn")]

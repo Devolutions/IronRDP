@@ -19,7 +19,7 @@ use ironrdp_cliprdr::backend::ClipboardMessage;
 #[cfg(feature = "clipboard")]
 pub use ironrdp_cliprdr::backend::CliprdrBackendFactory;
 use ironrdp_connector::connection_activation::ConnectionActivationState;
-use ironrdp_connector::{ConnectionOutcome, ConnectionResult, ConnectorResult};
+use ironrdp_connector::{AudioPlaybackMode, ConnectionOutcome, ConnectionResult, ConnectorResult};
 use ironrdp_core::WriteBuf;
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_displaycontrol::pdu::{DisplayControlCapabilities, DisplayControlMonitorLayout, MonitorLayoutEntry};
@@ -139,6 +139,12 @@ pub enum RdpOutputEvent {
     /// Sent after every connection and every Deactivation-Reactivation Sequence, so input that
     /// depends on a server capability (such as relative mouse events) can follow the server.
     ServerInputFlags(InputFlags),
+    /// The desktop size the server set for the current activation.
+    ///
+    /// Sent after every connection and every Deactivation-Reactivation Sequence, so a front-end
+    /// that composes its own desktop, as it does from RemoteApp window surfaces, knows the extent
+    /// even when no [`RdpOutputEvent::Image`] arrives.
+    DesktopSize(ironrdp_connector::DesktopSize),
     /// The server-reported remote monitor layout.
     ///
     /// The server may send this during activation or after activation.
@@ -1389,6 +1395,8 @@ impl RdpClient {
         let mut auto_reconnect_cookie = None;
         let mut reconnect_attempt = 0;
         let mut server_redirections = 0;
+        // Whether a Server Redirection PDU set up the next attempt, which then goes to its target.
+        let mut just_redirected = false;
 
         loop {
             if *self.close_receiver.borrow_and_update() {
@@ -1396,6 +1404,20 @@ impl RdpClient {
                 break;
             }
 
+            // UNTESTED: a transport-loss retry after an RDSTLS hop starts from the first server without the target's
+            // auto-reconnect cookie.
+            // The target accepts an RDSTLS password once, so a retry straight to it would fail.
+            // Without the cookie, a failed broker connection is not retried automatically.
+            // When changing this loop, check that a retry clears the target's cookie before reconnecting.
+            if !core::mem::take(&mut just_redirected) && crate::redirection::reconnect_through_broker(&mut self.config)
+            {
+                server_redirections = 0;
+                // The cookie belongs to the target session; the first server redirects there again.
+                auto_reconnect_cookie = None;
+                self.input_event_sender
+                    .session_status
+                    .set_auto_reconnect_cookie_available(false);
+            }
             // Only a transport-loss retry may attach the session-bound ARC cookie. Display
             // fallback reconnects establish a new desktop session and must not reuse it.
             let reconnect_cookie = (reconnect_attempt != 0)
@@ -1588,6 +1610,44 @@ impl RdpClient {
                         break;
                     }
                 },
+
+                #[cfg(windows)]
+                Transport::HvSocket { service_id } => match Box::pin(cancelable_operation(
+                    connect_hvsocket(
+                        &self.config,
+                        service_id,
+                        &self.input_event_sender,
+                        &self.output_event_sender,
+                        cliprdr_factory,
+                        rdpdr_factory,
+                        reconnect_cookie,
+                    ),
+                    &mut self.close_receiver,
+                ))
+                .await
+                {
+                    Some(Ok(result)) => result,
+                    Some(Err(error)) => {
+                        if self
+                            .try_auto_reconnect(
+                                auto_reconnect_policy,
+                                &mut reconnect_attempt,
+                                auto_reconnect_cookie.as_ref(),
+                            )
+                            .await
+                        {
+                            continue;
+                        }
+                        if !self.send_output_event(RdpOutputEvent::ConnectionFailure(error)).await {
+                            self.emit_user_initiated_termination();
+                        }
+                        break;
+                    }
+                    None => {
+                        self.emit_user_initiated_termination();
+                        break;
+                    }
+                },
             };
 
             // A successful ARC connection consumes the session-bound cookie.
@@ -1610,6 +1670,7 @@ impl RdpClient {
                     {
                         Ok(true) => {
                             // The target is a new connection, not a resumption of the redirecting one.
+                            just_redirected = true;
                             auto_reconnect_cookie = None;
                             self.input_event_sender
                                 .session_status
@@ -1628,8 +1689,26 @@ impl RdpClient {
                 }
             };
 
+            if !send_connect_time_network_characteristics(
+                &self.output_event_sender,
+                connection_result.network_characteristics,
+                &mut self.close_receiver,
+            )
+            .await
+            {
+                self.emit_user_initiated_termination();
+                break;
+            }
+
             if !self
                 .send_output_event(RdpOutputEvent::ServerInputFlags(connection_result.input_flags))
+                .await
+            {
+                self.emit_user_initiated_termination();
+                break;
+            }
+            if !self
+                .send_output_event(RdpOutputEvent::DesktopSize(connection_result.desktop_size))
                 .await
             {
                 self.emit_user_initiated_termination();
@@ -1734,6 +1813,7 @@ impl RdpClient {
                         .await
                     {
                         Ok(true) => {
+                            just_redirected = true;
                             auto_reconnect_cookie = None;
                             self.input_event_sender
                                 .session_status
@@ -1978,6 +2058,37 @@ async fn send_active_output_event(
     send_cancellable_output_event(output_event_sender, event, close_receiver)
         .await
         .map_err(|error| ironrdp_session::custom_err!("output_event_sender", error))
+}
+
+async fn send_connect_time_network_characteristics(
+    output_event_sender: &crate::output_channel::OutputEventSender,
+    network: Option<ironrdp_connector::NetworkCharacteristics>,
+    close_receiver: &mut watch::Receiver<bool>,
+) -> bool {
+    let Some(network) = network else {
+        return true;
+    };
+
+    send_cancellable_output_event(
+        output_event_sender,
+        RdpOutputEvent::NetworkCharacteristics {
+            base_rtt_ms: network.base_rtt_ms,
+            bandwidth_kbps: network.bandwidth_kbps,
+            average_rtt_ms: network.average_rtt_ms,
+        },
+        close_receiver,
+    )
+    .await
+    .unwrap_or(false)
+}
+
+#[cfg(feature = "__test")]
+pub(crate) async fn __test_send_connect_time_network_characteristics(
+    output_event_sender: &crate::output_channel::OutputEventSender,
+    network: ironrdp_connector::NetworkCharacteristics,
+    close_receiver: &mut watch::Receiver<bool>,
+) -> bool {
+    send_connect_time_network_characteristics(output_event_sender, Some(network), close_receiver).await
 }
 
 // ── Connector builder ─────────────────────────────────────────────────────────
@@ -2588,6 +2699,16 @@ fn build_connector(
         ));
     }
 
+    // WSLg presents RemoteApp windows from shared memory when the client knows where its sections are.
+    #[cfg(all(windows, feature = "wslg"))]
+    if config.connector.remote_application_mode
+        && let Some(directory) = ironrdp_cfg::PropertySetExt::wslg_shared_memory_path(&config.properties)
+    {
+        drdynvc = drdynvc.with_dynamic_channel(ironrdp_gfxredir::GfxRedirClient::new(Box::new(
+            crate::wslg::SharedMemoryPresenter::new(directory.to_owned(), output_event_sender.clone()),
+        )));
+    }
+
     // Attach DVC pipe proxies.
     #[cfg(feature = "dvc-pipe-proxy")]
     for proxy in &config.dvc_pipe_proxies {
@@ -2773,18 +2894,31 @@ fn build_connector(
         drdynvc = crate::pnp::attach(drdynvc, pnp, input_sender);
     }
 
-    // Audio output: one backend for the static RDPSND channel and the AUDIO_PLAYBACK_DVC channels.
+    // Sound turned off at runtime, or compiled out, leaves no local playback backend.
+    // Redirection to the client is then disabled, while playing on the server needs no local channel and is kept.
     #[cfg(feature = "sound")]
-    let playback = (config.channels.sound && config.connector.enable_audio_playback)
-        .then(|| crate::audio::SharedPlayback::new(&config.channels.audio));
+    let sound = config.channels.sound;
+    #[cfg(not(feature = "sound"))]
+    let sound = false;
+    let audio_playback_mode = match config.connector.audio_playback_mode() {
+        AudioPlaybackMode::Client if !sound => AudioPlaybackMode::Disabled,
+        mode => mode,
+    };
+    #[cfg(any(feature = "sound", feature = "rdpdr"))]
+    let audio_playback = audio_playback_mode == AudioPlaybackMode::Client;
+
+    // Audio output: one backend for the static RDPSND channel and the AUDIO_PLAYBACK_DVC channels.
+    // INVARIANT: `playback` is `Some` exactly when `audio_playback` holds.
+    #[cfg(feature = "sound")]
+    let playback = audio_playback.then(|| crate::audio::SharedPlayback::new(&config.channels.audio));
     #[cfg(feature = "sound")]
     if let Some(playback) = &playback {
         drdynvc = crate::audio::attach_playback(drdynvc, playback, config.audio_quality_mode.into_rdpsnd());
     }
 
-    // Clone the connector config so we can apply runtime overrides before handing it to the
-    // connector.  We want to set `enable_audio_playback` consistently with `channels.sound`.
+    // Clone the connector config so we can apply runtime overrides before handing it to the connector.
     let mut connector_config = config.connector.clone();
+    connector_config.audio_playback_mode = Some(audio_playback_mode);
     #[cfg(feature = "udp")]
     {
         connector_config.multitransport_flags = reliable_udp_multitransport_flags(enable_udp);
@@ -2792,16 +2926,10 @@ fn build_connector(
     #[cfg(not(feature = "udp"))]
     let _ = enable_udp;
 
-    // If sound is disabled at runtime (or the feature is off) ensure the connector doesn't
-    // advertise audio support, which would confuse the server.
+    // Without the sound feature, no capture backend exists, so the connector must not advertise one.
     #[cfg(not(feature = "sound"))]
     {
-        connector_config.enable_audio_playback = false;
         connector_config.enable_audio_capture = false;
-    }
-    #[cfg(feature = "sound")]
-    if !config.channels.sound {
-        connector_config.enable_audio_playback = false;
     }
     #[cfg(feature = "sound")]
     {
@@ -2811,21 +2939,19 @@ fn build_connector(
     // Honor the runtime QOI/QOIZ codec toggles. Both codecs are compiled in and advertised by
     // default, but can be disabled at runtime; when disabled we drop them from the advertised
     // bitmap codec list so the server won't negotiate them.
-    #[cfg(any(feature = "qoi", feature = "qoiz"))]
+    #[cfg(any(feature = "qoi", feature = "qoiz-zrip", feature = "qoiz-zstd"))]
     if let Some(bitmap) = connector_config.bitmap.as_mut() {
         use ironrdp_pdu::rdp::capability_sets::CodecProperty;
 
         bitmap.codecs.0.retain(|codec| match codec.property {
             #[cfg(feature = "qoi")]
             CodecProperty::Qoi => config.channels.qoi,
-            #[cfg(feature = "qoiz")]
+            #[cfg(any(feature = "qoiz-zrip", feature = "qoiz-zstd"))]
             CodecProperty::QoiZ => config.channels.qoiz,
             _ => true,
         });
     }
 
-    #[cfg(any(feature = "sound", feature = "rdpdr"))]
-    let audio_playback = connector_config.enable_audio_playback;
     let rail_client = if connector_config.remote_application_mode {
         let rail_client = RailClient::new(
             connector_config.client_build,
@@ -2864,6 +2990,10 @@ fn build_connector(
         }
     };
 
+    if config.restricted_admin {
+        connector = connector.with_restricted_admin()?;
+    }
+
     #[cfg(feature = "entra-auth")]
     if config.entra_auth.is_some() {
         connector = connector.with_entra_auth();
@@ -2875,10 +3005,30 @@ fn build_connector(
 
     connector = connector.with_cluster_data(client_cluster_data(config, enable_udp));
 
-    if !config.remote_guard_mode.is_enabled()
-        && let Some(password_cookie) = config.redirection.as_ref().and_then(|hop| hop.password_cookie.clone())
+    if (config.remote_guard_mode.is_enabled() || config.restricted_admin)
+        && config
+            .redirection
+            .as_ref()
+            .is_some_and(|hop| hop.rdstls_redirection_guid.is_some())
     {
-        connector = connector.with_redirection_password_cookie(password_cookie);
+        return Err(ironrdp_connector::general_err!(
+            "RDSTLS redirection excludes remote credential guard and Restricted Admin Mode"
+        ));
+    }
+
+    if !config.remote_guard_mode.is_enabled()
+        && !config.restricted_admin
+        && let Some(hop) = &config.redirection
+        && let Some(password_cookie) = hop.password_cookie.clone()
+    {
+        connector = match hop.rdstls_redirection_guid.clone() {
+            Some(redirection_guid) => {
+                // The redirection password logs the user on, so the logon needs no prompt, as in FreeRDP.
+                connector.config.autologon = true;
+                connector.with_rdstls_redirection(redirection_guid, password_cookie)
+            }
+            None => connector.with_redirection_password_cookie(password_cookie),
+        };
     }
 
     if let Some(rail_client) = rail_client {
@@ -2900,37 +3050,25 @@ fn build_connector(
             .is_some_and(ironrdp_rdpdr::Rdpdr::drive_hotplug_available),
     );
 
-    // Windows servers only issue RDPDR traffic when RDPSND is also advertised.
     #[cfg(any(feature = "sound", feature = "rdpdr"))]
-    {
+    let rdpsnd_kind = {
         #[cfg(feature = "rdpdr")]
         let rdpdr_attached = rdpdr_channel.is_some();
         #[cfg(not(feature = "rdpdr"))]
         let rdpdr_attached = false;
 
-        if let Some(kind) = rdpsnd_backend_kind(audio_playback, rdpdr_attached) {
-            match kind {
-                #[cfg(feature = "sound")]
-                RdpsndBackendKind::Playback => {
-                    // INVARIANT: `audio_playback` is `config.channels.sound && connector.enable_audio_playback`,
-                    // the condition that created `playback`, so the static channel and the dynamic
-                    // channels drive the same backend.
-                    let playback = playback.expect("the shared playback backend exists when audio playback is enabled");
-                    connector = connector.with_static_channel(
-                        ironrdp_rdpsnd::client::Rdpsnd::new(Box::new(playback))
-                            .with_quality_mode(config.audio_quality_mode.into_rdpsnd())
-                            .with_clock(crate::audio::clock()),
-                    );
-                }
-                #[cfg(feature = "rdpdr")]
-                RdpsndBackendKind::Noop => {
-                    connector = connector.with_static_channel(
-                        ironrdp_rdpsnd::client::Rdpsnd::new(Box::new(ironrdp_rdpsnd::client::NoopRdpsndBackend))
-                            .with_quality_mode(config.audio_quality_mode.into_rdpsnd()),
-                    );
-                }
-            }
-        }
+        rdpsnd_backend_kind(audio_playback, rdpdr_attached)
+    };
+
+    #[cfg(feature = "sound")]
+    if matches!(rdpsnd_kind, Some(RdpsndBackendKind::Playback)) {
+        // `playback` is `Some` exactly when `audio_playback` holds, so the static channel and the dynamic channels drive the same backend.
+        let playback = playback.expect("the shared playback backend exists when audio playback is enabled");
+        connector = connector.with_static_channel(
+            ironrdp_rdpsnd::client::Rdpsnd::new(Box::new(playback))
+                .with_quality_mode(config.audio_quality_mode.into_rdpsnd())
+                .with_clock(crate::audio::clock()),
+        );
     }
 
     #[cfg(feature = "rdpdr")]
@@ -2946,8 +3084,31 @@ fn build_connector(
     }
 
     // Attach user-defined static channels from the extension registry.
+    let rdpsnd_before_extensions = connector
+        .static_channels
+        .get_by_channel_name_key(&ChannelName::from_static(b"rdpsnd\0\0"))
+        .is_some();
     for attach_sc in &config.extensions.static_channels {
         attach_sc(&mut connector, &config.properties);
+    }
+    let rdpsnd_after_extensions = connector
+        .static_channels
+        .get_by_channel_name_key(&ChannelName::from_static(b"rdpsnd\0\0"))
+        .is_some();
+    if !rdpsnd_before_extensions
+        && config.connector.audio_playback_mode() == AudioPlaybackMode::Client
+        && rdpsnd_after_extensions
+    {
+        connector.config.audio_playback_mode = Some(AudioPlaybackMode::Client);
+    }
+
+    // Windows servers only issue RDPDR traffic when RDPSND is also advertised.
+    #[cfg(feature = "rdpdr")]
+    if !rdpsnd_after_extensions && matches!(rdpsnd_kind, Some(RdpsndBackendKind::Noop)) {
+        connector = connector.with_static_channel(
+            ironrdp_rdpsnd::client::Rdpsnd::new(Box::new(ironrdp_rdpsnd::client::NoopRdpsndBackend))
+                .with_quality_mode(config.audio_quality_mode.into_rdpsnd()),
+        );
     }
 
     if let Some(cookie) = auto_reconnect_cookie {
@@ -3270,6 +3431,49 @@ async fn connect_named_pipe(
         .map_err(|e| ironrdp_connector::custom_err!("named pipe connect", e))?;
 
     // Named pipes have no socket address; use a dummy loopback address for Client Info.
+    let client_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+    let framed = ironrdp_tokio::TokioFramed::new(stream);
+    let connector = build_connector(
+        config,
+        client_addr,
+        (input_sender, output_event_sender),
+        cliprdr_factory,
+        rdpdr_factory,
+        RdpdrDevicePolicy::ALLOW_ALL,
+        true,
+        false,
+        auto_reconnect_cookie,
+    )?;
+
+    Box::pin(security_upgrade_and_finalize(framed, connector, config, None)).await
+}
+
+/// Hyper-V socket RDP stream to a service inside a local VM (e.g. the WSLg RDP server).
+///
+/// The destination is the VM ID. Negotiation stays on PROTOCOL_RDP with ENCRYPTION_LEVEL_NONE,
+/// which is what a server listening on `AF_VSOCK` inside the VM accepts as a local connection.
+#[cfg(windows)]
+async fn connect_hvsocket(
+    config: &Config,
+    service_id: &str,
+    input_sender: &RdpInputSender,
+    output_event_sender: &crate::output_channel::OutputEventSender,
+    cliprdr_factory: CliprdrFactoryRef<'_>,
+    rdpdr_factory: RdpdrFactoryRef<'_>,
+    auto_reconnect_cookie: Option<&ServerAutoReconnect>,
+) -> ConnectorResult<ConnectOutput> {
+    let vm_id = crate::hvsocket::parse_guid(config.destination.name())
+        .map_err(|e| ironrdp_connector::custom_err!("Hyper-V socket VM ID", e))?;
+    let service_id = crate::hvsocket::parse_guid(service_id)
+        .map_err(|e| ironrdp_connector::custom_err!("Hyper-V socket service ID", e))?;
+
+    info!(%vm_id, %service_id, "Connecting over Hyper-V socket");
+
+    let stream = crate::hvsocket::connect(vm_id, service_id)
+        .await
+        .map_err(|e| ironrdp_connector::custom_err!("Hyper-V socket connect", e))?;
+
+    // A Hyper-V socket has no IP address; use a dummy loopback address for Client Info.
     let client_addr = SocketAddr::from(([127, 0, 0, 1], 0));
     let framed = ironrdp_tokio::TokioFramed::new(stream);
     let connector = build_connector(
@@ -3635,7 +3839,7 @@ async fn connect_rdcleanpath_transport(
     let destination = config.destination.to_string();
     let mut network_client = ReqwestNetworkClient::new();
     let server_name = ironrdp_connector::ServerName::from(&config.destination);
-    let (upgraded, server_public_key) = rdcleanpath_handshake(
+    let (upgraded, server_public_key, server_certificate) = rdcleanpath_handshake(
         &mut framed,
         &mut connector,
         &mut network_client,
@@ -3652,6 +3856,10 @@ async fn connect_rdcleanpath_transport(
         },
     )
     .await?;
+    // UNTESTED: the target certificate is checked before `connect_finalize`, which presents the RDSTLS password.
+    // Checking it later would hand the password to a server other than the reported target.
+    // When changing this function, keep the check between the RDCleanPath handshake and `connect_finalize`.
+    check_target_certificate(config, || Ok(server_certificate))?;
 
     let connection_result = ironrdp_tokio::connect_finalize(
         upgraded,
@@ -3697,6 +3905,19 @@ where
     // A bare `enable_tls = false` + `enable_credssp = false` still fails earlier in the connector.
     if config.connector.enable_standard_rdp_security && !config.connector.enable_tls && !config.connector.enable_credssp
     {
+        // Such a configuration requests standard RDP security only, except for an RDSTLS redirection, which requests
+        // RDSTLS and TLS; skipping TLS for either would send the redirection password in the clear.
+        // UNTESTED: a selection other than standard RDP security ends the connection here. Only a named pipe
+        // transport, built on Windows, reaches this branch, so no test does; when changing it, check that no
+        // selection that implies TLS continues without it.
+        if let ironrdp_connector::ClientConnectorState::EnhancedSecurityUpgrade { selected_protocol } = connector.state
+            && !selected_protocol.is_standard_rdp_security()
+        {
+            return Err(ironrdp_connector::reason_err!(
+                "Initiation",
+                "the server selected {selected_protocol}, which needs TLS, on a transport configured without it"
+            ));
+        }
         debug!("Skipping TLS upgrade (standard RDP security / plain transport)");
         let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
         let (stream, leftover_bytes) = framed.into_inner();
@@ -3741,7 +3962,13 @@ where
         .await
     };
     let (tls_stream, tls_cert) = tls_upgrade.map_err(|e| ironrdp_connector::custom_err!("TLS upgrade", e))?;
-    warn_on_unexpected_target_certificate(config, &tls_cert);
+    check_target_certificate(config, || {
+        use x509_cert::der::Encode as _;
+
+        tls_cert
+            .to_der()
+            .map_err(|e| ironrdp_connector::custom_err!("server certificate encoding", e))
+    })?;
 
     let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
 
@@ -3862,27 +4089,41 @@ fn redirection_certificate_callback(config: &Config) -> Option<ironrdp_tls::Cert
     }))
 }
 
-/// Reports a redirection target whose certificate differs from the one the redirecting server reported, when
-/// certificate validation does not check it.
-fn warn_on_unexpected_target_certificate(config: &Config, tls_cert: &x509_cert::Certificate) {
-    use x509_cert::der::Encode as _;
-
-    let Some(expected) = config
-        .redirection
-        .as_ref()
-        .and_then(|hop| hop.target_certificate.as_ref())
-    else {
-        return;
+/// Compares the certificate a redirection target presents with the one the redirecting server reported.
+///
+/// [MS-RDPBCGR] 5.4.5.3.1 requires them to be identical.
+/// A mismatch ends an RDSTLS hop before its password is presented: unlike CredSSP, RDSTLS does not bind the password
+/// to the server key, so any server that completes the TLS handshake could replay it to the target.
+/// Other hops only report a mismatch.
+///
+/// `certificate` yields the DER encoding of the presented certificate; it is called only when there is a reported
+/// certificate to compare with, so connections without one never encode theirs.
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+fn check_target_certificate(
+    config: &Config,
+    certificate: impl FnOnce() -> ConnectorResult<Vec<u8>>,
+) -> ConnectorResult<()> {
+    let Some(hop) = config.redirection.as_ref() else {
+        return Ok(());
     };
-    let Ok(certificate) = tls_cert.to_der() else {
-        return;
+    let Some(expected) = hop.target_certificate.as_deref() else {
+        return Ok(());
     };
-    if certificate != *expected {
-        warn!(
-            server = %config.destination,
-            "The redirection target presented a certificate other than the one the redirecting server reported"
-        );
+    if certificate()? == expected {
+        return Ok(());
     }
+    if hop.rdstls_redirection_guid.is_some() {
+        return Err(ironrdp_connector::reason_err!(
+            "Redirect",
+            "the RDSTLS redirection target presented a certificate other than the one the redirecting server reported"
+        ));
+    }
+    warn!(
+        server = %config.destination,
+        "The redirection target presented a certificate other than the one the redirecting server reported"
+    );
+    Ok(())
 }
 
 #[cfg(feature = "entra-auth")]
@@ -4043,7 +4284,7 @@ async fn rdcleanpath_handshake<S, N>(
     connector: &mut ironrdp_connector::ClientConnector,
     network_client: &mut N,
     params: RDCleanPathHandshakeParams,
-) -> ConnectorResult<(ironrdp_tokio::Upgraded, Vec<u8>)>
+) -> ConnectorResult<(ironrdp_tokio::Upgraded, Vec<u8>, Vec<u8>)>
 where
     S: ironrdp_tokio::FramedRead + FramedWrite,
     N: ironrdp_tokio::NetworkClient,
@@ -4244,7 +4485,7 @@ where
             }
         };
 
-        Ok((upgraded, server_public_key))
+        Ok((upgraded, server_public_key, server_cert.as_bytes().to_vec()))
     }
 }
 
@@ -4571,6 +4812,7 @@ async fn active_session(
     let mut refresh_rect_support = connection_result.refresh_rect_support;
     let mut suppress_output_support = connection_result.suppress_output_support;
     let window_support_level = connection_result.window_support_level;
+    let rail_support_level = connection_result.rail_support_level;
     let mut image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
     let mut desktop_update_extent = None;
 
@@ -4594,6 +4836,7 @@ async fn active_session(
         trace!("Reliable UDP tunnel established; awaiting DVC Soft-Sync");
     }
     active_stage.set_window_support_level(window_support_level);
+    set_rail_support_level(&mut active_stage, rail_support_level);
     if let Some(execute) = initial_rail_execute {
         let rail_client = active_stage
             .get_svc_processor_mut::<RailClient>()
@@ -4643,6 +4886,7 @@ async fn active_session(
     let mut connection_telemetry = crate::telemetry::ConnectionTelemetry::new(connection_started);
 
     let disconnect_reason = 'outer: loop {
+        let shutting_down = graceful_shutdown_sent && initial_outputs.is_none();
         let resize_deadline = resize_queue.deadline();
         let input_batch_deadline = input_batcher.deadline();
         #[cfg(feature = "video")]
@@ -4695,6 +4939,7 @@ async fn active_session(
                 _ = graceful_close_receiver.changed() => {
                     let outputs = if *graceful_close_receiver.borrow_and_update() && !graceful_shutdown_sent {
                         graceful_shutdown_sent = true;
+                        resize_queue = ResizeQueue::default();
                         active_stage.graceful_shutdown()?
                     } else {
                         Vec::new()
@@ -4704,6 +4949,13 @@ async fn active_session(
                 frame = reader.read_pdu() => {
                     let (action, payload) = match frame {
                         Ok(frame) => frame,
+                        Err(error)
+                            if graceful_shutdown_sent
+                                && error.kind() == io::ErrorKind::UnexpectedEof
+                                && reader.peek().is_empty() =>
+                        {
+                            break 'outer GracefulDisconnectReason::UserInitiated;
+                        }
                         Err(error) if is_transport_read_error(&error) => {
                             return Ok(RdpControlFlow::TransportFailure(
                                 ironrdp_session::custom_err!("read frame", error),
@@ -4862,6 +5114,9 @@ async fn active_session(
                     }
 
                     match input_event {
+                    RdpInputEvent::Resize { .. } | RdpInputEvent::MonitorLayout(_) if graceful_shutdown_sent => {
+                        ActiveSessionIteration::outputs(Vec::new())
+                    }
                     resize_event @ (RdpInputEvent::Resize { .. } | RdpInputEvent::MonitorLayout(_)) => {
                         let request = match resize_event {
                             RdpInputEvent::Resize { width, height, scale_factor, physical_size } => {
@@ -4979,7 +5234,16 @@ async fn active_session(
                             None => ActiveSessionIteration::outputs(Vec::new()),
                         }
                     }
-                    RdpInputEvent::Close => ActiveSessionIteration::outputs(active_stage.graceful_shutdown()?),
+                    RdpInputEvent::Close => {
+                        let outputs = if !graceful_shutdown_sent {
+                            graceful_shutdown_sent = true;
+                            resize_queue = ResizeQueue::default();
+                            active_stage.graceful_shutdown()?
+                        } else {
+                            Vec::new()
+                        };
+                        ActiveSessionIteration::outputs(outputs)
+                    }
                     #[cfg(feature = "clipboard")]
                     RdpInputEvent::Clipboard(event) => {
                         ActiveSessionIteration::outputs(process_clipboard_message(&mut active_stage, event)?)
@@ -5359,6 +5623,19 @@ async fn active_session(
             iteration.reply_tunnel = None;
         }
 
+        if shutting_down {
+            // Only terminating responses may be written once ShutdownRequest has been sent.
+            iteration.dvc_batch = None;
+            let terminating = iteration
+                .outputs
+                .iter()
+                .any(|output| matches!(output, ActiveStageOutput::Terminate(_)));
+            iteration.outputs.retain(|output| {
+                !matches!(output, ActiveStageOutput::DeactivateAll)
+                    && (terminating || !matches!(output, ActiveStageOutput::ResponseFrame(_)))
+            });
+        }
+
         if let Some(batch) = iteration.dvc_batch {
             let channel_id = batch.channel_id();
             let messages = batch.into_messages();
@@ -5597,7 +5874,7 @@ async fn active_session(
                     }
                 }
                 ActiveStageOutput::SaveSessionInfo { logon_complete: true } => {
-                    if !post_logon_redraw_requested {
+                    if !post_logon_redraw_requested && !graceful_shutdown_sent {
                         post_logon_redraw_requested = true;
                         let redraw_frames = active_stage.request_full_redraw(
                             image.width(),
@@ -5740,6 +6017,7 @@ async fn active_session(
                             refresh_rect_support: reactivated_refresh_rect_support,
                             suppress_output_support: reactivated_suppress_output_support,
                             window_support_level,
+                            rail_support_level,
                             ..
                         } = connection_activation.connection_activation_state()
                         {
@@ -5758,9 +6036,21 @@ async fn active_session(
                                 return Err(ironrdp_session::general_err!("invalid static channel chunk size"));
                             }
                             active_stage.set_window_support_level(window_support_level);
+                            set_rail_support_level(&mut active_stage, rail_support_level);
                             if !send_active_output_event(
                                 output_event_sender,
                                 RdpOutputEvent::ServerInputFlags(input_flags),
+                                close_receiver,
+                            )
+                            .await?
+                            {
+                                return Ok(RdpControlFlow::TerminatedGracefully(
+                                    GracefulDisconnectReason::UserInitiated,
+                                ));
+                            }
+                            if !send_active_output_event(
+                                output_event_sender,
+                                RdpOutputEvent::DesktopSize(desktop_size),
                                 close_receiver,
                             )
                             .await?
@@ -5877,7 +6167,9 @@ async fn active_session(
                         ironrdp_connector::MultitransportResult::Failure(MultitransportResponsePdu::E_ABORT)
                     };
 
-                    if let Some(response) = outcome.response_pdu(request.request_id, multitransport_soft_sync) {
+                    if !graceful_shutdown_sent
+                        && let Some(response) = outcome.response_pdu(request.request_id, multitransport_soft_sync)
+                    {
                         let frame = active_stage.encode_multitransport_response(&response)?;
                         let Some(result) = cancelable_operation(writer.write_all(&frame), close_receiver).await else {
                             return Ok(RdpControlFlow::TerminatedGracefully(
@@ -6025,7 +6317,8 @@ async fn active_session(
             ));
         }
 
-        if resize_queue.in_flight.is_none()
+        if !graceful_shutdown_sent
+            && resize_queue.in_flight.is_none()
             && let Some(pending) = resize_queue.pending.as_ref()
         {
             let mut request = pending.request.clone();
@@ -6183,6 +6476,11 @@ fn process_clipboard_message(
 }
 
 #[cfg(feature = "__test")]
+pub(crate) fn __test_check_target_certificate(config: &Config, certificate: &[u8]) -> ConnectorResult<()> {
+    check_target_certificate(config, || Ok(certificate.to_vec()))
+}
+
+#[cfg(feature = "__test")]
 pub(crate) fn __test_build_connector(
     config: &Config,
     auto_reconnect_cookie: Option<&ServerAutoReconnect>,
@@ -6220,6 +6518,17 @@ pub(crate) fn __test_process_input(
 ) -> SessionResult<(Option<DvcMessageBatch>, Vec<ActiveStageOutput>)> {
     let iteration = process_input(active_stage, image, events)?;
     Ok((iteration.dvc_batch, iteration.outputs))
+}
+
+/// Hands the RemoteApp support levels both endpoints advertised to the RAIL channel, which sends
+/// optional PDUs only when both support them.
+fn set_rail_support_level(
+    active_stage: &mut ActiveStage,
+    level: Option<ironrdp_pdu::rdp::capability_sets::RailSupportLevel>,
+) {
+    if let (Some(level), Some(rail_client)) = (level, active_stage.get_svc_processor_mut::<RailClient>()) {
+        rail_client.set_negotiated_support_level(level);
+    }
 }
 
 #[cfg(test)]
@@ -6501,16 +6810,23 @@ mod tests {
         core::marker::PhantomData
     }
 
-    #[cfg(feature = "rdpdr")]
-    fn test_config() -> Config {
-        crate::config::ConfigBuilder::new()
+    fn test_config_builder() -> crate::config::ConfigBuilder {
+        let builder = crate::config::ConfigBuilder::new()
             .with_destination(crate::config::Destination::from_parts("127.0.0.1", 3389))
             .with_username("user")
             .with_password("password")
             .with_client_build(1)
             .with_client_dir(r"C:\")
             .with_platform(ironrdp_pdu::rdp::capability_sets::MajorPlatformType::WINDOWS)
-            .with_client_name("client")
+            .with_client_name("client");
+        #[cfg(feature = "rdpdr")]
+        let builder = builder.with_rdpdr(false);
+        builder
+    }
+
+    #[cfg(feature = "rdpdr")]
+    fn test_config() -> Config {
+        test_config_builder()
             .with_rdpdr(true)
             .build()
             .expect("test configuration should build")
@@ -8106,5 +8422,78 @@ mod tests {
     fn rdpsnd_backend_kind_playback_only_without_rdpdr() {
         assert_eq!(rdpsnd_backend_kind(true, false), Some(RdpsndBackendKind::Playback));
         assert_eq!(rdpsnd_backend_kind(false, false), None);
+    }
+
+    /// Builds a connector with sound turned off at runtime and the given `.rdp` audio playback mode.
+    #[cfg(feature = "rdpdr")]
+    fn build_rdpsnd_test_connector(
+        builder: crate::config::ConfigBuilder,
+        audio_playback_mode: AudioPlaybackMode,
+    ) -> (ironrdp_connector::ClientConnector, bool) {
+        let mut config = builder.build().expect("test configuration should build");
+        #[cfg(feature = "sound")]
+        {
+            config.channels.sound = false;
+        }
+        config.connector.audio_playback_mode = Some(audio_playback_mode);
+
+        #[cfg(feature = "clipboard")]
+        let cliprdr_factory: CliprdrFactoryRef<'static> = None;
+        #[cfg(not(feature = "clipboard"))]
+        let cliprdr_factory: CliprdrFactoryRef<'static> = core::marker::PhantomData;
+
+        #[cfg(feature = "rdpdr")]
+        let rdpdr_factory: RdpdrFactoryRef<'static> = None;
+        #[cfg(not(feature = "rdpdr"))]
+        let rdpdr_factory: RdpdrFactoryRef<'static> = core::marker::PhantomData;
+
+        let (input_sender, _input_receiver) = RdpInputSender::channel(1);
+        let (output_sender, _output_receiver) = crate::output_channel::output_channel(1);
+        let connector = build_connector(
+            &config,
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            (&input_sender, &output_sender),
+            cliprdr_factory,
+            rdpdr_factory,
+            RdpdrDevicePolicy::ALLOW_ALL,
+            false,
+            false,
+            None,
+        )
+        .expect("test connector should build");
+        let has_rdpsnd = connector
+            .static_channels
+            .get_by_channel_name_key(&ChannelName::from_static(b"rdpsnd\0\0"))
+            .is_some();
+
+        (connector, has_rdpsnd)
+    }
+
+    // oracle: spec MS-RDPBCGR §2.2.1.11.1.1 (INFO_NOAUDIOPLAYBACK disables audio redirection when only the no-op RDPDR companion channel is registered)
+    #[cfg(feature = "rdpdr")]
+    #[test]
+    fn noop_rdpsnd_companion_keeps_audio_playback_disabled() {
+        let (connector, has_rdpsnd) =
+            build_rdpsnd_test_connector(test_config_builder().with_rdpdr(true), AudioPlaybackMode::Client);
+
+        assert_eq!(connector.config.audio_playback_mode(), AudioPlaybackMode::Disabled);
+        assert!(has_rdpsnd);
+    }
+
+    // oracle: spec MS-RDPBCGR §2.2.1.11.1.1 (INFO_NOAUDIOPLAYBACK is omitted when audio playback is redirected to the client over RDPSND, even when RDPDR is enabled)
+    #[cfg(feature = "rdpdr")]
+    #[test]
+    fn custom_rdpsnd_with_rdpdr_keeps_audio_playback_enabled() {
+        let (connector, has_rdpsnd) = build_rdpsnd_test_connector(
+            test_config_builder().with_rdpdr(true).with_static_channel(|_| {
+                Some(ironrdp_rdpsnd::client::Rdpsnd::new(Box::new(
+                    ironrdp_rdpsnd::client::NoopRdpsndBackend,
+                )))
+            }),
+            AudioPlaybackMode::Client,
+        );
+
+        assert_eq!(connector.config.audio_playback_mode(), AudioPlaybackMode::Client);
+        assert!(has_rdpsnd);
     }
 }

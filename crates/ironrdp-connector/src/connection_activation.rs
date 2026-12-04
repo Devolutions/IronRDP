@@ -260,6 +260,11 @@ impl Sequence for ConnectionActivationSequence {
 
                 let window_list = server_window_list(&capability_sets);
                 let window_support_level = negotiated_window_support_level(window_list.as_ref());
+                let rail_support_level = negotiated_rail_support_level(
+                    self.config.remote_application_mode,
+                    self.config.rail_support_level,
+                    &capability_sets,
+                );
 
                 let (refresh_rect_support, suppress_output_support) = capability_sets
                     .iter()
@@ -361,6 +366,7 @@ impl Sequence for ConnectionActivationSequence {
                         refresh_rect_support,
                         suppress_output_support,
                         window_support_level,
+                        rail_support_level,
                         connection_finalization: ConnectionFinalizationSequence::new(
                             self.io_channel_id,
                             self.user_channel_id,
@@ -377,6 +383,7 @@ impl Sequence for ConnectionActivationSequence {
                 refresh_rect_support,
                 suppress_output_support,
                 window_support_level,
+                rail_support_level,
                 mut connection_finalization,
             } => {
                 debug!("Connection Finalization");
@@ -392,6 +399,7 @@ impl Sequence for ConnectionActivationSequence {
                         refresh_rect_support,
                         suppress_output_support,
                         window_support_level,
+                        rail_support_level,
                         connection_finalization,
                     }
                 } else {
@@ -406,6 +414,7 @@ impl Sequence for ConnectionActivationSequence {
                         refresh_rect_support,
                         suppress_output_support,
                         window_support_level,
+                        rail_support_level,
                     }
                 };
 
@@ -435,6 +444,8 @@ pub enum ConnectionActivationState {
         suppress_output_support: bool,
         /// The server-negotiated Window List support level.
         window_support_level: Option<WindowSupportLevel>,
+        /// The RemoteApp support levels both the client and the server advertise.
+        rail_support_level: Option<RailSupportLevel>,
         connection_finalization: ConnectionFinalizationSequence,
     },
     Finalized {
@@ -457,6 +468,12 @@ pub enum ConnectionActivationState {
         suppress_output_support: bool,
         /// The server-negotiated Window List support level.
         window_support_level: Option<WindowSupportLevel>,
+        /// The RemoteApp support levels both the client and the server advertise ([MS-RDPERP] 2.2.1.1.1).
+        ///
+        /// `None` outside RemoteApp mode or when the server sent no Remote Programs Capability Set.
+        ///
+        /// [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/
+        rail_support_level: Option<RailSupportLevel>,
     },
     /// The server sent a Server Redirection PDU: the client must close this connection and connect to the target it
     /// describes ([MS-RDPBCGR] 3.2.5.13.1).
@@ -516,6 +533,27 @@ fn negotiated_window_support_level(window_list: Option<&WindowList>) -> Option<W
     window_list.and_then(|window_list| {
         (window_list.support_level != WindowSupportLevel::NotSupported).then_some(window_list.support_level)
     })
+}
+
+/// The RemoteApp support levels both the client, at `client_level`, and the server advertise, in
+/// RemoteApp mode: optional RemoteApp features are used only when both endpoints support them
+/// ([MS-RDPERP] 2.2.1.1.1).
+///
+/// [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/
+fn negotiated_rail_support_level(
+    remote_application_mode: bool,
+    client_level: RailSupportLevel,
+    server_capability_sets: &[CapabilitySet],
+) -> Option<RailSupportLevel> {
+    if !remote_application_mode {
+        return None;
+    }
+    server_capability_sets
+        .iter()
+        .find_map(|capability_set| match capability_set {
+            CapabilitySet::Rail(rail) => Some(rail.support_level & client_level),
+            _ => None,
+        })
 }
 
 fn remote_app_rail_capability(
@@ -601,7 +639,11 @@ fn create_client_confirm_active(
     server_capability_sets.extend_from_slice(&[
         CapabilitySet::General(General {
             major_platform_type: config.platform,
-            extra_flags: GeneralExtraFlags::FASTPATH_OUTPUT_SUPPORTED | GeneralExtraFlags::NO_BITMAP_COMPRESSION_HDR,
+            // Windows Server 2012 sends no graphics at all to a client that leaves LONG_CREDENTIALS_SUPPORTED
+            // unset, although the logon completes. The session decodes the long logon notification it selects.
+            extra_flags: GeneralExtraFlags::FASTPATH_OUTPUT_SUPPORTED
+                | GeneralExtraFlags::NO_BITMAP_COMPRESSION_HDR
+                | GeneralExtraFlags::LONG_CREDENTIALS_SUPPORTED,
             ..Default::default()
         }),
         CapabilitySet::Bitmap(Bitmap {
@@ -626,7 +668,7 @@ fn create_client_confirm_active(
         }),
         CapabilitySet::Input(Input {
             input_flags: InputFlags::all(),
-            keyboard_layout: 0,
+            keyboard_layout: config.keyboard_layout,
             keyboard_type: Some(config.keyboard_type),
             keyboard_subtype: config.keyboard_subtype,
             keyboard_function_key: config.keyboard_functional_keys_count,
@@ -743,8 +785,8 @@ mod tests {
     };
 
     use super::{
-        create_client_confirm_active, negotiated_window_support_level, remote_app_rail_capability,
-        requested_bitmap_color_depth, server_window_list,
+        create_client_confirm_active, negotiated_rail_support_level, negotiated_window_support_level,
+        remote_app_rail_capability, requested_bitmap_color_depth, server_window_list,
     };
     use crate::{BitmapConfig, Config, Credentials, DesktopSize};
 
@@ -763,6 +805,29 @@ mod tests {
                 expected_color_depth
             );
         }
+    }
+
+    // oracle: spec MS-RDPERP §2.2.1.1.1 (an optional RemoteApp feature needs its RailSupportLevel bit
+    // from both the client and the server)
+    #[test]
+    fn rail_support_level_is_what_both_endpoints_advertise() {
+        let client = RailSupportLevel::SUPPORTED | RailSupportLevel::LANGUAGE_IME_SYNC_SUPPORTED;
+        let server = |level| vec![CapabilitySet::Rail(Rail { support_level: level })];
+
+        assert_eq!(
+            negotiated_rail_support_level(
+                true,
+                client,
+                &server(client | RailSupportLevel::DOCKED_LANGBAR_SUPPORTED)
+            ),
+            Some(client)
+        );
+        assert_eq!(
+            negotiated_rail_support_level(true, client, &server(RailSupportLevel::SUPPORTED)),
+            Some(RailSupportLevel::SUPPORTED)
+        );
+        assert_eq!(negotiated_rail_support_level(true, client, &[]), None);
+        assert_eq!(negotiated_rail_support_level(false, client, &server(client)), None);
     }
 
     #[test]
@@ -838,6 +903,34 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn input_capability_carries_configured_keyboard_layout() {
+        // oracle: spec MS-RDPBCGR §2.2.7.1.6
+        let mut config = test_config(None);
+        config.keyboard_layout = 0x409;
+
+        let confirm = create_client_confirm_active(
+            &config,
+            Vec::new(),
+            DesktopSize {
+                width: 1024,
+                height: 768,
+            },
+            None,
+        )
+        .unwrap();
+
+        let input = confirm
+            .pdu
+            .capability_sets
+            .iter()
+            .find_map(|capability| match capability {
+                CapabilitySet::Input(input) => Some(input),
+                _ => None,
+            });
+        assert_eq!(input.map(|input| input.keyboard_layout), Some(0x409));
     }
 
     #[test]
@@ -930,6 +1023,10 @@ mod tests {
         )));
     }
 
+    #[expect(
+        deprecated,
+        reason = "a `Config` literal must name every field, including the deprecated one"
+    )]
     fn test_config(bitmap: Option<BitmapConfig>) -> Config {
         Config {
             desktop_size: DesktopSize {
@@ -968,6 +1065,7 @@ mod tests {
             autologon: false,
             enable_audio_playback: false,
             enable_audio_capture: false,
+            audio_playback_mode: None,
             license_cache: None,
             compression_type: None,
             enable_server_pointer: false,

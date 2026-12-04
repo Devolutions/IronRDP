@@ -133,6 +133,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
+      - name: Set up .NET
+        if: matrix.os == 'windows'
+        uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+
       - name: Install build dependencies
         uses: ./.github/actions/install-build-deps
 
@@ -177,6 +183,10 @@ jobs:
       - name: WASM (check)
         run: cargo xtask wasm check -v
 
+      - name: WASM (test)
+        if: matrix.os == 'linux'
+        run: cargo xtask wasm test -v
+
       - name: Lock files
         run: cargo xtask check locks -v
 
@@ -214,7 +224,7 @@ jobs:
 
   web:
     name: Web Client
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - uses: actions/checkout@v6
@@ -236,8 +246,22 @@ jobs:
       - name: Prepare
         run: cargo xtask web install -v
 
+      - name: Prepare replay web packages
+        run: cargo xtask web install-replay -v
+
       - name: Check
         run: cargo xtask web check -v
+
+      - name: Install replay browser
+        run: npx playwright install --with-deps chromium
+        working-directory: web-client/iron-replay-player
+
+      - name: Check replay web packages
+        run: cargo xtask web check-replay -v
+
+      - name: Check replay browser tests
+        run: npm run test:browser
+        working-directory: web-client/iron-replay-player
 
       - name: Lock files
         run: cargo xtask check locks -v
@@ -248,6 +272,14 @@ jobs:
 
     steps:
       - uses: actions/checkout@v6
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+
+      - name: Install native build dependencies
+        uses: ./.github/actions/install-build-deps
 
       - name: Set up the pinned diplomat-tool
         uses: ./.github/actions/setup-diplomat-tool
@@ -270,6 +302,14 @@ jobs:
 
     steps:
       - uses: actions/checkout@v6
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+
+      - name: Install native build dependencies
+        uses: ./.github/actions/install-build-deps
 
       - name: Set up the pinned diplomat-tool
         uses: ./.github/actions/setup-diplomat-tool
@@ -301,6 +341,29 @@ jobs:
 
       - name: Run .NET smoke tests
         run: dotnet run --project ffi/dotnet/Devolutions.IronRdp.Tests -c Release --no-build
+
+  ffi-windows-production:
+    name: FFI Windows production [${{ matrix.target }}]
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-pc-windows-msvc, aarch64-pc-windows-msvc]
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install native build dependencies
+        uses: ./.github/actions/install-build-deps
+
+      - name: Build native library with static CRT
+        shell: pwsh
+        run: |
+          rustup target add ${{ matrix.target }}
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $Env:RUSTFLAGS = '-C target-feature=+crt-static'
+          $Env:CMAKE_TOOLCHAIN_FILE = Join-Path $PWD 'ffi/cmake/opus-static-runtime.cmake'
+          cargo build -p ffi --profile production-ffi --target ${{ matrix.target }} --locked
 
   feature-matrix-setup:
     name: feature matrix setup
@@ -366,7 +429,7 @@ jobs:
   success:
     name: Success
     if: ${{ always() }}
-    needs: [formatting, test-settings, typos, openai-agent, checks, fuzz, web, ffi, ffi-bindings-check, feature-matrix-setup, feature-matrix]
+    needs: [formatting, test-settings, typos, openai-agent, checks, fuzz, web, ffi, ffi-bindings-check, ffi-windows-production, feature-matrix-setup, feature-matrix]
     runs-on: ubuntu-latest
 
     steps:

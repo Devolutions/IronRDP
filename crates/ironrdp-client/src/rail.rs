@@ -2,13 +2,15 @@ use std::collections::VecDeque;
 
 use ironrdp_core::{AsAny, decode};
 use ironrdp_pdu::gcc::{ChannelName, ChannelOptions};
+use ironrdp_pdu::rdp::capability_sets::RailSupportLevel;
 use ironrdp_pdu::{PduError, PduErrorExt as _, PduErrorKind, PduResult, decode_err};
 use ironrdp_rail::pdu::{
     ActivatePdu, ClientStatusPdu, ClientSystemParameter, ClientSystemParametersPdu, CloakPdu, CompartmentInfoPdu,
     ExecutePdu, ExecuteResultPdu, GetApplicationIdRequestPdu, GetApplicationIdResponseExPdu,
-    GetApplicationIdResponsePdu, HandshakeExPdu, HandshakePdu, LanguageBarInfoPdu, LocalMoveSizePdu, MinMaxInfoPdu,
-    NotifyEventPdu, PowerDisplayRequestPdu, RailPdu, ServerSystemParametersPdu, SnapArrangePdu, SystemCommandPdu,
-    SystemMenuPdu, SystemParameterRectangle, TaskbarInfoPdu, WindowMovePdu, ZOrderSyncPdu,
+    GetApplicationIdResponsePdu, HandshakeExPdu, HandshakePdu, LanguageBarInfoPdu, LanguageImeInfoPdu,
+    LocalMoveSizePdu, MinMaxInfoPdu, NotifyEventPdu, PowerDisplayRequestPdu, RailPdu, ServerSystemParametersPdu,
+    SnapArrangePdu, SystemCommandPdu, SystemMenuPdu, SystemParameterRectangle, TaskbarInfoPdu, WindowMovePdu,
+    ZOrderSyncPdu,
 };
 use ironrdp_svc::{ChannelFlags, SvcClientProcessor, SvcMessage, SvcProcessor, SvcProcessorMessages};
 
@@ -37,6 +39,13 @@ pub enum RailInputEvent {
     /// MS-RDPERP 2.2.2.12.1 Window Cloak State Change PDU (TS_RAIL_ORDER_CLOAK): the local
     /// shell cloaked or uncloaked a window.
     Cloak(CloakPdu),
+    /// MS-RDPERP 2.2.2.10.1 Language Profile Information PDU (TS_RAIL_ORDER_LANGUAGEIMEINFO): the
+    /// user switched the local keyboard layout or input method.
+    ///
+    /// Only sent when both the client, through its configured RAIL support level, and the server
+    /// advertise `TS_RAIL_LEVEL_LANGUAGE_IME_SYNC_SUPPORTED`; [`RailClient::queue_input`] fails
+    /// otherwise.
+    LanguageImeInfo(LanguageImeInfoPdu),
 }
 
 impl From<RailInputEvent> for RailPdu {
@@ -50,6 +59,7 @@ impl From<RailInputEvent> for RailPdu {
             RailInputEvent::WindowMove(pdu) => Self::WindowMove(pdu),
             RailInputEvent::SnapArrange(pdu) => Self::SnapArrange(pdu),
             RailInputEvent::Cloak(pdu) => Self::Cloak(pdu),
+            RailInputEvent::LanguageImeInfo(pdu) => Self::LanguageImeInfo(pdu),
         }
     }
 }
@@ -135,6 +145,8 @@ pub struct RailClient {
     system_parameters: Vec<ClientSystemParameter>,
     /// The server's HandshakeEx flags, or `0` after a plain Handshake.
     handshake_ex_flags: u32,
+    /// The RemoteApp support levels both endpoints advertise, which gate optional PDUs.
+    negotiated_support_level: RailSupportLevel,
     state: RailState,
     desktop_synchronized: bool,
     queued_pdus: VecDeque<QueuedRailPdu>,
@@ -164,6 +176,7 @@ impl RailClient {
                 ClientSystemParameter::MouseButtonSwap(false),
             ],
             handshake_ex_flags: 0,
+            negotiated_support_level: RailSupportLevel::empty(),
             state: RailState::WaitingForHandshake,
             desktop_synchronized: false,
             queued_pdus: VecDeque::new(),
@@ -228,7 +241,26 @@ impl RailClient {
 
     /// Queues a client-originated RAIL input event.
     pub fn queue_input(&mut self, event: RailInputEvent) -> PduResult<RailSvcMessages> {
+        // [MS-RDPERP] 2.2.2.10.1: only when both endpoints support language and IME sync.
+        if matches!(event, RailInputEvent::LanguageImeInfo(_))
+            && !self
+                .negotiated_support_level
+                .contains(RailSupportLevel::LANGUAGE_IME_SYNC_SUPPORTED)
+        {
+            return Err(PduError::new(
+                "RAIL",
+                PduErrorKind::Other {
+                    description: "Language Profile Information needs TS_RAIL_LEVEL_LANGUAGE_IME_SYNC_SUPPORTED from both endpoints",
+                },
+            ));
+        }
         self.queue_pdu(QueuedRailPdu::Input(event))
+    }
+
+    /// Sets the RemoteApp support levels both the client and the server advertised, from
+    /// `ConnectionResult::rail_support_level`, which decide the optional PDUs the client may send.
+    pub fn set_negotiated_support_level(&mut self, level: RailSupportLevel) {
+        self.negotiated_support_level = level;
     }
 
     /// Releases queued RAIL input after the server completes desktop synchronization.

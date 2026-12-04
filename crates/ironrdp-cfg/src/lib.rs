@@ -622,6 +622,16 @@ pub trait PropertySetExt {
     /// Removes the `ironrdp_remote_guard` property.
     fn clear_remote_guard_mode(&mut self);
 
+    /// Whether Restricted Admin Mode is required (`ironrdp_restricted_admin`).
+    ///
+    /// When set, CredSSP authenticates the user but delegates no credentials, and the
+    /// connection fails if the server does not support Restricted Admin Mode.
+    fn restricted_admin(&self) -> Option<bool>;
+    /// Sets the `ironrdp_restricted_admin` property.
+    fn set_restricted_admin(&mut self, enabled: bool);
+    /// Removes the `ironrdp_restricted_admin` property.
+    fn clear_restricted_admin(&mut self);
+
     /// Target server address (`full address`).
     fn full_address(&self) -> Result<Option<TargetAddr>, ParseTargetAddrError>;
     /// Sets the `full address` property.
@@ -665,6 +675,23 @@ pub trait PropertySetExt {
     fn set_gateway_username(&mut self, value: impl Into<String>);
     /// Removes the `gatewayusername` property.
     fn clear_gateway_username(&mut self);
+
+    /// Whether the connection uses a Hyper-V socket instead of TCP (`hvsocketenabled`).
+    ///
+    /// The `full address` is then the target VM ID, and [`Self::hvsocket_service_id`] selects the
+    /// service inside the VM.
+    fn hvsocket_enabled(&self) -> Option<bool>;
+    /// Sets the `hvsocketenabled` property.
+    fn set_hvsocket_enabled(&mut self, enabled: bool);
+    /// Removes the `hvsocketenabled` property.
+    fn clear_hvsocket_enabled(&mut self);
+
+    /// Hyper-V socket service ID the client connects to inside the VM (`hvsocketserviceid`).
+    fn hvsocket_service_id(&self) -> Option<&str>;
+    /// Sets the `hvsocketserviceid` property.
+    fn set_hvsocket_service_id(&mut self, value: impl Into<String>);
+    /// Removes the `hvsocketserviceid` property.
+    fn clear_hvsocket_service_id(&mut self);
 
     /// Kerberos KDC proxy name (`kdcproxyname`).
     fn kdc_proxy_name(&self) -> Option<&str>;
@@ -764,6 +791,14 @@ pub trait PropertySetExt {
     /// Removes the `username` property.
     fn clear_username(&mut self);
 
+    /// Object directory of the shared memory sections WSLg presents RemoteApp windows from
+    /// (`wslgsharedmemorypath`), e.g. `WSL\{VMId}\wslg`.
+    fn wslg_shared_memory_path(&self) -> Option<&str>;
+    /// Sets the `wslgsharedmemorypath` property.
+    fn set_wslg_shared_memory_path(&mut self, value: impl Into<String>);
+    /// Removes the `wslgsharedmemorypath` property.
+    fn clear_wslg_shared_memory_path(&mut self);
+
     // ── IronRDP extensions ────────────────────────────────────────────────────
 
     /// Automatically log on by passing the `INFO_AUTOLOGON` flag (`ironrdp_autologon`).
@@ -806,6 +841,25 @@ pub trait PropertySetExt {
         T: IntoIterator<Item = &'a std::path::Path>;
     /// Removes the `ironrdp_dvcplugin` property.
     fn clear_dvc_plugins(&mut self);
+
+    /// Client add-ins to load by name, comma-separated, as `mstsc /plugin:NAME` and
+    /// `msrdc /plugin:NAME` take them: each names a subkey of the `OptionalAddIns` registry key
+    /// whose `Name` value is the DLL path; Windows only (`ironrdp_optionaladdin`).
+    fn optional_addins(&self) -> impl Iterator<Item = &str>;
+    /// Sets the `ironrdp_optionaladdin` property from add-in names.
+    fn set_optional_addins<'a, T>(&mut self, names: T)
+    where
+        T: IntoIterator<Item = &'a str>;
+    /// Removes the `ironrdp_optionaladdin` property.
+    fn clear_optional_addins(&mut self);
+
+    /// Compose text with the local input method in RemoteApp windows and send it as Unicode
+    /// input, for servers without an input method of their own (`ironrdp_localime`).
+    fn local_ime(&self) -> Option<bool>;
+    /// Sets the `ironrdp_localime` property.
+    fn set_local_ime(&mut self, enabled: bool);
+    /// Removes the `ironrdp_localime` property.
+    fn clear_local_ime(&mut self);
 
     /// Enable the QOI bitmap codec (`ironrdp_qoi`).
     fn enable_qoi(&self) -> Option<bool>;
@@ -1127,6 +1181,18 @@ impl PropertySetExt for PropertySet {
         self.remove("ironrdp_remote_guard");
     }
 
+    fn restricted_admin(&self) -> Option<bool> {
+        self.get::<bool>("ironrdp_restricted_admin")
+    }
+
+    fn set_restricted_admin(&mut self, enabled: bool) {
+        self.insert("ironrdp_restricted_admin", i64::from(enabled));
+    }
+
+    fn clear_restricted_admin(&mut self) {
+        self.remove("ironrdp_restricted_admin");
+    }
+
     fn full_address(&self) -> Result<Option<TargetAddr>, ParseTargetAddrError> {
         self.get::<&str>("full address").map(|s| s.parse()).transpose()
     }
@@ -1204,6 +1270,30 @@ impl PropertySetExt for PropertySet {
 
     fn clear_gateway_username(&mut self) {
         self.remove("gatewayusername");
+    }
+
+    fn hvsocket_enabled(&self) -> Option<bool> {
+        self.get::<bool>("hvsocketenabled")
+    }
+
+    fn set_hvsocket_enabled(&mut self, enabled: bool) {
+        self.insert("hvsocketenabled", i64::from(enabled));
+    }
+
+    fn clear_hvsocket_enabled(&mut self) {
+        self.remove("hvsocketenabled");
+    }
+
+    fn hvsocket_service_id(&self) -> Option<&str> {
+        self.get::<&str>("hvsocketserviceid")
+    }
+
+    fn set_hvsocket_service_id(&mut self, value: impl Into<String>) {
+        self.insert("hvsocketserviceid", value.into());
+    }
+
+    fn clear_hvsocket_service_id(&mut self) {
+        self.remove("hvsocketserviceid");
     }
 
     fn kdc_proxy_name(&self) -> Option<&str> {
@@ -1367,6 +1457,18 @@ impl PropertySetExt for PropertySet {
         self.remove("username");
     }
 
+    fn wslg_shared_memory_path(&self) -> Option<&str> {
+        self.get::<&str>("wslgsharedmemorypath")
+    }
+
+    fn set_wslg_shared_memory_path(&mut self, value: impl Into<String>) {
+        self.insert("wslgsharedmemorypath", value.into());
+    }
+
+    fn clear_wslg_shared_memory_path(&mut self) {
+        self.remove("wslgsharedmemorypath");
+    }
+
     // ── IronRDP extensions ────────────────────────────────────────────────────
 
     fn autologon(&self) -> Option<bool> {
@@ -1475,6 +1577,37 @@ impl PropertySetExt for PropertySet {
 
     fn clear_dvc_plugins(&mut self) {
         self.remove("ironrdp_dvcplugin");
+    }
+
+    fn optional_addins(&self) -> impl Iterator<Item = &str> {
+        self.get::<&str>("ironrdp_optionaladdin")
+            .into_iter()
+            .flat_map(|value| value.split(','))
+            .filter(|name| !name.is_empty())
+    }
+
+    fn set_optional_addins<'a, T>(&mut self, names: T)
+    where
+        T: IntoIterator<Item = &'a str>,
+    {
+        let value = names.into_iter().collect::<Vec<_>>().join(",");
+        self.insert("ironrdp_optionaladdin", value);
+    }
+
+    fn clear_optional_addins(&mut self) {
+        self.remove("ironrdp_optionaladdin");
+    }
+
+    fn local_ime(&self) -> Option<bool> {
+        self.get::<bool>("ironrdp_localime")
+    }
+
+    fn set_local_ime(&mut self, enabled: bool) {
+        self.insert("ironrdp_localime", enabled);
+    }
+
+    fn clear_local_ime(&mut self) {
+        self.remove("ironrdp_localime");
     }
 
     fn enable_qoi(&self) -> Option<bool> {

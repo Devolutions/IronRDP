@@ -630,9 +630,13 @@ fn verify_microsoft_signed_avd_rdp_file_and_detect_tampering() {
 #[case::admin_session("administrative session:i:1")]
 #[case::ironrdp_tls("ironrdp_tls:i:0")]
 #[case::ironrdp_named_pipe("ironrdp_named_pipe:s:\\\\.\\pipe\\evil")]
+#[case::hvsocket_enabled("hvsocketenabled:i:1")]
+#[case::hvsocket_service_id("hvsocketserviceid:s:00000001-FACB-11E6-BD58-64006A7986D3")]
+#[case::wslg_shared_memory_path(r"wslgsharedmemorypath:s:WSL\{00000000-0000-0000-0000-000000000000}\wslg")]
 #[case::ironrdp_rdcleanpath_url("ironrdp_rdcleanpathurl:s:https://attacker.invalid/rdcleanpath")]
 #[case::ironrdp_rdcleanpath_token("ironrdp_rdcleanpathtoken:s:secret")]
 #[case::ironrdp_dvc_plugin("ironrdp_dvcplugin:s:evil.dll")]
+#[case::ironrdp_optional_addin("ironrdp_optionaladdin:s:WSLDVC_PACKAGE")]
 fn unsigned_sensitive_setting_is_rejected(#[case] unsigned_sensitive: &str) {
     let signed_rdp = microsoft_signed_avd_rdp();
     let root_der = digicert_root_g2_der();

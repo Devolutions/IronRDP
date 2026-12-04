@@ -16,8 +16,22 @@ categories.workspace = true
 doctest = true
 test = false
 
+[[test]]
+name = "tls_provider"
+path = "tests/tls_provider.rs"
+required-features = ["helper"]
+
 [features]
-default = ["rayon", "qoi", "qoiz"]
+default = ["rayon", "qoi", "qoiz", "rustls-aws-lc-rs"]
+# The crypto provider this crate asks tokio-rustls for, named as in `ironrdp-tls`.
+# `rustls-aws-lc-rs` is enabled by default, matching tokio-rustls' own default.
+# Disable default features and enable `rustls-ring` to avoid pulling `aws-lc-rs` in.
+# `TlsIdentityCtx::make_acceptor` uses the process-level default provider if installed, otherwise the provider
+# selected here (`aws-lc-rs` when both are on), and returns an error if neither is enabled.
+# Consumers calling `ServerConfig::builder()` directly must still install a process-level default when rustls has
+# zero or multiple providers compiled in.
+rustls-aws-lc-rs = ["tokio-rustls/aws_lc_rs"]
+rustls-ring = ["tokio-rustls/ring"]
 helper = ["dep:x509-cert", "dep:rustls-pemfile"]
 rayon = ["dep:rayon"]
 qoi = ["dep:qoicoubeh", "ironrdp-pdu/qoi"]
@@ -37,7 +51,7 @@ __test = ["dep:visibility"]
 [dependencies]
 rand = "0.9"
 tokio = { version = "1", features = ["net", "macros", "sync", "rt", "time"] } # public
-tokio-rustls = "0.26" # public
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12"] } # public
 async-trait = "0.1"
 ironrdp-async = { path = "../ironrdp-async", version = "0.12" }
 ironrdp-ainput = { path = "../ironrdp-ainput", version = "0.10" }
@@ -74,6 +88,8 @@ qoicoubeh = { version = "0.5", optional = true }
 zstd-safe = { version = "7.2", optional = true }
 
 [dev-dependencies]
+# Compiles aws-lc-rs into rustls regardless of this crate's features, for `tls_provider`.
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 tokio = { version = "1", features = ["sync"] }
 
 [lints]

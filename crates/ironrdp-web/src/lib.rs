@@ -15,14 +15,21 @@ extern crate getrandom2 as _;
 extern crate getrandom4 as _;
 extern crate time as _;
 
+mod audio;
+mod camera;
 mod canvas;
 mod clipboard;
+mod cursor;
+mod drive;
+mod entra;
 mod error;
+mod h264;
 mod image;
 mod input;
 mod network_client;
 mod printer;
 mod rdp_file;
+mod rdpdr;
 mod session;
 
 mod wasm_bridge {

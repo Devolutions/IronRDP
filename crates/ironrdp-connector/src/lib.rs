@@ -10,6 +10,7 @@ mod connection_finalization;
 pub mod credssp;
 pub mod entra;
 mod license_exchange;
+mod rdstls;
 #[cfg(all(feature = "remote-guard", not(feature = "__test")))]
 #[expect(
     unreachable_pub,
@@ -36,7 +37,7 @@ pub use sspi;
 pub use self::channel_connection::{ChannelConnectionSequence, ChannelConnectionState};
 pub use self::connection::{
     ClientConnector, ClientConnectorState, ConnectionOutcome, ConnectionResult, DynamicStaticChannelAttachError,
-    MultitransportResult, encode_send_data_request,
+    MultitransportResult, NetworkCharacteristics, encode_send_data_request,
 };
 pub use self::connection_finalization::{ConnectionFinalizationSequence, ConnectionFinalizationState};
 pub use self::license_exchange::{LicenseExchangeSequence, LicenseExchangeState, LicenseRng};
@@ -190,6 +191,20 @@ impl Credentials {
     }
 }
 
+/// Where the server plays audio, as in the `audiomode` `.rdp` property.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AudioPlaybackMode {
+    /// Redirect audio to the client (`audiomode:i:0`).
+    #[default]
+    Client,
+    /// Leave audio playing on the server console (`audiomode:i:1`).
+    ///
+    /// Sets `INFO_REMOTECONSOLEAUDIO` together with `INFO_NOAUDIOPLAYBACK`.
+    Server,
+    /// Do not play audio anywhere (`audiomode:i:2`). Sets `INFO_NOAUDIOPLAYBACK`.
+    Disabled,
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     /// The initial desktop size to request
@@ -338,10 +353,20 @@ pub struct Config {
     pub autologon: bool,
     /// If true, local audio playback is enabled and `INFO_NOAUDIOPLAYBACK` is left clear
     /// in the [`ClientInfoPdu`](ironrdp_pdu::rdp::ClientInfoPdu).
+    ///
+    /// Ignored when [`audio_playback_mode`](Self::audio_playback_mode) is set.
+    #[deprecated(
+        since = "0.13.0",
+        note = "set `audio_playback_mode`, which can also express playing on the server"
+    )]
     pub enable_audio_playback: bool,
     /// If true, client microphone capture is enabled and `INFO_AUDIOCAPTURE` is set
     /// in the [`ClientInfoPdu`](ironrdp_pdu::rdp::ClientInfoPdu).
     pub enable_audio_capture: bool,
+    /// Where audio playback goes. When set, this takes precedence over the legacy `enable_audio_playback`.
+    ///
+    /// `None` derives the mode from `enable_audio_playback`.
+    pub audio_playback_mode: Option<AudioPlaybackMode>,
     pub performance_flags: PerformanceFlags,
 
     pub license_cache: Option<Arc<dyn LicenseCache>>,
@@ -389,7 +414,7 @@ pub struct Config {
     /// The default is `false`, so EGFX is not advertised.
     ///
     /// [\[MS-RDPBCGR\] 2.2.1.3.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/00f1da4a-ee9c-421a-852f-c19f92343d73
-    /// [\[MS-RDPEGFX\] 1.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
+    /// [\[MS-RDPEGFX\] 1.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/f75a7d5c-141d-4bbc-8b27-3299378f8ac6
     /// [`DvcClientProcessor`]: https://docs.rs/ironrdp-dvc/latest/ironrdp_dvc/trait.DvcClientProcessor.html
     /// [`DrdynvcClient::with_dynamic_channel`]: https://docs.rs/ironrdp-dvc/latest/ironrdp_dvc/struct.DrdynvcClient.html#method.with_dynamic_channel
     /// [`GraphicsPipelineClient`]: https://docs.rs/ironrdp-egfx/latest/ironrdp_egfx/client/struct.GraphicsPipelineClient.html
@@ -410,6 +435,22 @@ pub struct Config {
     ///
     /// [\[MS-RDPBCGR\] 2.2.7.1.6]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/b3bc76ae-9ee5-454f-b197-ede845ca69cc
     pub rdp_version: gcc::RdpVersion,
+}
+
+impl Config {
+    /// The effective audio playback mode, falling back to `enable_audio_playback` when unset.
+    #[must_use]
+    #[expect(
+        deprecated,
+        reason = "the legacy field still drives the mode when `audio_playback_mode` is unset"
+    )]
+    pub fn audio_playback_mode(&self) -> AudioPlaybackMode {
+        self.audio_playback_mode.unwrap_or(if self.enable_audio_playback {
+            AudioPlaybackMode::Client
+        } else {
+            AudioPlaybackMode::Disabled
+        })
+    }
 }
 
 ironrdp_core::assert_impl!(Config: Send, Sync);
@@ -533,6 +574,8 @@ pub enum ConnectorErrorKind {
     Decode(ironrdp_core::DecodeError),
     Credssp(sspi::Error),
     EntraAuth(u32),
+    /// The server refused the RDSTLS authentication of a redirected connection.
+    Rdstls(ironrdp_pdu::rdp::rdstls::RdstlsResultCode),
     Reason(String),
     AccessDenied,
     General,
@@ -547,6 +590,7 @@ impl fmt::Display for ConnectorErrorKind {
             ConnectorErrorKind::Decode(_) => write!(f, "decode error"),
             ConnectorErrorKind::Credssp(_) => write!(f, "CredSSP"),
             ConnectorErrorKind::EntraAuth(code) => write!(f, "Entra authentication failed (HRESULT 0x{code:08x})"),
+            ConnectorErrorKind::Rdstls(code) => write!(f, "RDSTLS authentication failed ({code})"),
             ConnectorErrorKind::Reason(description) => write!(f, "reason: {description}"),
             ConnectorErrorKind::AccessDenied => write!(f, "access denied"),
             ConnectorErrorKind::General => write!(f, "general error"),
@@ -563,6 +607,7 @@ impl core::error::Error for ConnectorErrorKind {
             ConnectorErrorKind::Decode(e) => Some(e),
             ConnectorErrorKind::Credssp(e) => Some(e),
             ConnectorErrorKind::EntraAuth(_) => None,
+            ConnectorErrorKind::Rdstls(_) => None,
             ConnectorErrorKind::Reason(_) => None,
             ConnectorErrorKind::AccessDenied => None,
             ConnectorErrorKind::Custom => None,

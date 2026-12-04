@@ -73,7 +73,11 @@ pub use server::{
     StaticChannelFactory, TransportTls, WindowingOrders, WindowingOrdersStatus, pick_remotefx_entropy_coder,
 };
 #[cfg(feature = "__test")]
-pub use server::{SharedWriter, client_max_request_size, dispatch_static_channel_events, pick_remotefx_codec};
+pub use server::{
+    ConnectionOutput, ConnectionState, FINAL_FLUSH_TIMEOUT, MAX_QUEUED_REPLY_BYTES, OutboundQueue, PduContext,
+    QueuedWriter, client_max_request_size, dispatch_static_channel_events, drive_static_channel_events,
+    pick_remotefx_codec,
+};
 pub use sound::{RdpsndServerHandler, RdpsndServerMessage, SoundServerFactory};
 #[cfg(feature = "usb")]
 pub use urbdrc::{

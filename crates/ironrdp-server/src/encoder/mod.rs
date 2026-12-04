@@ -34,22 +34,6 @@ pub(crate) mod rfx;
 pub(crate) use fast_path::*;
 use ironrdp_graphics::rdp6::BitmapEncodeError;
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-#[repr(u8)]
-enum CodecId {
-    None = 0x0,
-}
-
-impl CodecId {
-    #[expect(
-        clippy::as_conversions,
-        reason = "guarantees discriminant layout, and as is the only way to cast enum -> primitive"
-    )]
-    fn as_u8(self) -> u8 {
-        self as u8
-    }
-}
-
 #[cfg_attr(any(feature = "__test", feature = "__bench"), visibility::make(pub))]
 #[derive(Debug)]
 pub(crate) struct UpdateEncoderCodecs {
@@ -195,7 +179,11 @@ impl UpdateEncoder {
                     nscodec: Some((id, cll)),
                     ..
                 } => BitmapUpdater::NsCodec(NsCodecHandler::new(id, cll)),
-                _ => BitmapUpdater::None(NoneHandler),
+                // No shared codec: send RDP 6.0 compressed bitmap updates,
+                // which every client decodes and which are lossless, rather
+                // than uncompressed surface bits (~25x the bytes on a moving
+                // 1080p window).
+                _ => BitmapUpdater::Bitmap(BitmapHandler::new()),
             }
         } else {
             BitmapUpdater::Bitmap(BitmapHandler::new())
@@ -790,7 +778,6 @@ impl EncoderIter<'_> {
 
 #[derive(Debug)]
 enum BitmapUpdater {
-    None(NoneHandler),
     Bitmap(BitmapHandler),
     RemoteFx(RemoteFxHandler),
     #[cfg(feature = "qoi")]
@@ -804,7 +791,6 @@ enum BitmapUpdater {
 impl BitmapUpdater {
     fn handle(&mut self, bitmap: &BitmapUpdate) -> ServerResult<UpdateFragmenter> {
         match self {
-            Self::None(up) => up.handle(bitmap),
             Self::Bitmap(up) => up.handle(bitmap),
             Self::RemoteFx(up) => up.handle(bitmap),
             #[cfg(feature = "qoi")]
@@ -827,23 +813,9 @@ trait BitmapUpdateHandler {
     fn handle(&mut self, bitmap: &BitmapUpdate) -> ServerResult<UpdateFragmenter>;
 }
 
-#[derive(Clone, Debug)]
-struct NoneHandler;
-
-impl BitmapUpdateHandler for NoneHandler {
-    fn handle(&mut self, bitmap: &BitmapUpdate) -> ServerResult<UpdateFragmenter> {
-        let stride = usize::from(bitmap.format.bytes_per_pixel()) * usize::from(bitmap.width.get());
-        let mut data = Vec::with_capacity(stride * usize::from(bitmap.height.get()));
-        for row in bitmap.data.chunks(bitmap.stride.get()).rev() {
-            data.extend_from_slice(&row[..stride]);
-        }
-        set_surface(bitmap, CodecId::None.as_u8(), &data)
-    }
-}
-
-#[derive(Clone)]
 struct BitmapHandler {
     bitmap: BitmapEncoder,
+    buffer: Vec<u8>,
 }
 
 impl fmt::Debug for BitmapHandler {
@@ -856,20 +828,24 @@ impl BitmapHandler {
     fn new() -> Self {
         Self {
             bitmap: BitmapEncoder::new(),
+            buffer: Vec::new(),
         }
     }
 }
 
 impl BitmapUpdateHandler for BitmapHandler {
     fn handle(&mut self, bitmap: &BitmapUpdate) -> ServerResult<UpdateFragmenter> {
-        let mut buffer = vec![0; bitmap.data.len() * 2]; // TODO: estimate bitmap encoded size
+        let min_len = bitmap.data.len() * 2; // TODO: estimate bitmap encoded size
+        if self.buffer.len() < min_len {
+            self.buffer.resize(min_len, 0);
+        }
         let len = loop {
-            match self.bitmap.encode(bitmap, buffer.as_mut_slice()) {
+            match self.bitmap.encode(bitmap, self.buffer.as_mut_slice()) {
                 Err(err) => match err {
                     BitmapEncodeError::Encode(e) => match e.kind() {
                         ironrdp_core::EncodeErrorKind::NotEnoughBytes { .. } => {
-                            buffer.resize(buffer.len() * 2, 0);
-                            debug!("encoder buffer resized to: {}", buffer.len() * 2);
+                            self.buffer.resize(self.buffer.len() * 2, 0);
+                            debug!(len = self.buffer.len(), "Resized bitmap encoder buffer");
                         }
                         _ => return Err(ServerError::encode(e)).with_context("bitmap encode error"),
                     },
@@ -879,8 +855,9 @@ impl BitmapUpdateHandler for BitmapHandler {
             }
         };
 
-        buffer.truncate(len);
-        Ok(UpdateFragmenter::new(UpdateCode::Bitmap, buffer))
+        // INVARIANT: The encoder writes every byte up to `len`, so what an earlier, larger update left past it is never
+        // sent.
+        Ok(UpdateFragmenter::new(UpdateCode::Bitmap, self.buffer[..len].to_vec()))
     }
 }
 
