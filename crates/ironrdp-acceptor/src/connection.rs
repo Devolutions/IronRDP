@@ -193,8 +193,8 @@ pub struct Acceptor {
     /// success. `None` until a matching response arrives. See
     /// [`AcceptorResult::multitransport_response_success`].
     received_multitransport_response: Option<bool>,
-    // (macrdp divergence 5) Which UDP transport the Initiate Multitransport Request
-    // asks for. See `set_multitransport_requested_protocol()`.
+    /// Which UDP transport the Initiate Multitransport Request asks for. See
+    /// [`Acceptor::set_multitransport_requested_protocol`].
     requested_multitransport_protocol: rdp::multitransport::RequestedProtocol,
 }
 
@@ -696,8 +696,8 @@ impl Acceptor {
         self.offer_multitransport = flags;
     }
 
-    /// (macrdp divergence 5) Choose which UDP transport the Initiate Multitransport
-    /// Request asks for: reliable (`UdpFecR`, the default) or lossy (`UdpFecL`).
+    /// Chooses which UDP transport the Initiate Multitransport Request (MS-RDPBCGR
+    /// 2.2.15.1) asks for: reliable (`UdpFecR`, the default) or lossy (`UdpFecL`).
     ///
     /// The request is sent only when [`set_multitransport_offer()`](Self::set_multitransport_offer)
     /// advertised the matching transport flag (`TRANSPORT_TYPE_UDP_FECR` /
@@ -1760,7 +1760,7 @@ impl Sequence for Acceptor {
                     channels,
                 };
 
-                // (macrdp divergence 5) Gate on the transport actually requested.
+                // Gate on the transport actually requested.
                 let requested_protocol = self.requested_multitransport_protocol;
                 let transport_flag = match requested_protocol {
                     rdp::multitransport::RequestedProtocol::UdpFecR => {
