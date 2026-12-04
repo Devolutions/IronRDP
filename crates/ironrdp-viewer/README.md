@@ -69,6 +69,11 @@ ironrdp-viewer localhost --vmconnect <VM_ID> --vmconnect-basic --vmconnect-curre
 List VM IDs with `Get-VM | Select-Object Name, Id`.
 On local Windows VMConnect connections, the viewer accepts Hyper-V's private frame-buffer DVC and renders its shared-memory DIB.
 
+On Windows, `--wslg-shared-memory-path <DIRECTORY>` (or `wslgsharedmemorypath:s:<DIRECTORY>` in a `.rdp` file) names the object directory of WSLg's shared memory sections, such as `WSL\{VMId}\wslg`, as `msrdc /wslgsharedmemorypath:` does.
+In RemoteApp mode the viewer then opens the RemoteApp graphics redirection channel and shows each window from the buffer the server draws it into, with its per-pixel alpha.
+Without it, or when the server does not open that channel, windows come through the graphics pipeline.
+WSLg's Weston compositor shows no window content until a client takes part in that channel when the VM's shared memory is mounted.
+
 ## Agent RPC host
 
 The viewer can host the same local RPC protocol used by `ironrdp-agent`, while keeping its visible

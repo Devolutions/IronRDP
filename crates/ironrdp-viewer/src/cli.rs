@@ -457,6 +457,16 @@ struct Args {
     /// Working directory of the RemoteApp program (`shell working directory`).
     #[clap(long, value_name = "DIR", requires = "remote_app")]
     remote_app_dir: Option<String>,
+
+    /// Object directory of WSLg's shared memory sections, such as `WSL\{VMId}\wslg`, like
+    /// `msrdc /wslgsharedmemorypath:` (`wslgsharedmemorypath`).
+    ///
+    /// RemoteApp windows are then presented from the shared memory the server maps, over the
+    /// RemoteApp graphics redirection channel; without it, or when the server does not open that
+    /// channel, they come through the graphics pipeline.
+    #[cfg(windows)]
+    #[clap(long, value_name = "DIRECTORY")]
+    wslg_shared_memory_path: Option<String>,
 }
 
 /// A local directory redirected as a named drive (`--drive NAME,PATH`).
@@ -699,6 +709,12 @@ impl ViewerConfig {
                     "--rpc cannot be combined with port options; pass redirectcomports in the connect properties"
                 );
             }
+            #[cfg(windows)]
+            if args.wslg_shared_memory_path.is_some() {
+                anyhow::bail!(
+                    "--rpc cannot be combined with --wslg-shared-memory-path; pass wslgsharedmemorypath in the connect properties"
+                );
+            }
             return Ok(Self {
                 builder: ConfigBuilder::new(),
                 log_file,
@@ -764,6 +780,10 @@ impl ViewerConfig {
         }
         if let Some(directory) = args.remote_app_dir.take() {
             properties.set_shell_working_directory(directory);
+        }
+        #[cfg(windows)]
+        if let Some(directory) = args.wslg_shared_memory_path.take() {
+            properties.set_wslg_shared_memory_path(directory);
         }
 
         // The library overlays everything expressible as a `.rdp` property: destination, credentials,

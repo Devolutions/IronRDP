@@ -3824,6 +3824,7 @@ dependencies = [
  "ironrdp-dvc",
  "ironrdp-dvc-pipe-proxy",
  "ironrdp-egfx",
+ "ironrdp-gfxredir",
  "ironrdp-graphics",
  "ironrdp-input",
  "ironrdp-pdu",
