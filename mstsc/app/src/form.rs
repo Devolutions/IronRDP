@@ -29,7 +29,7 @@ const STANDARD_SIZES: [(i32, i32); 15] = [
 ];
 
 /// Reads the computer name the dialog's box shows, or returns `None` while no box is shown.
-type AddressReader = Box<dyn Fn() -> Option<String>>;
+type AddressReader = Box<dyn Fn() -> rustolonia::Result<Option<String>>>;
 
 /// One signal per dialog setting.
 ///
@@ -213,41 +213,45 @@ impl Form {
     }
 
     /// Makes the form take the computer name from `read`, which returns what the dialog's box shows, or `None` while no box is shown.
-    pub(crate) fn read_address_from(&self, read: impl Fn() -> Option<String> + 'static) {
+    pub(crate) fn read_address_from(&self, read: impl Fn() -> rustolonia::Result<Option<String>> + 'static) {
         *self.shown_address.borrow_mut() = Some(Box::new(read));
     }
 
     /// Copies the computer name the box shows into `address`, so that a box drawn in its place shows the same name.
-    pub(crate) fn commit_address(&self) {
-        self.address.set_if_changed(self.current_address());
+    pub(crate) fn commit_address(&self) -> rustolonia::Result<()> {
+        self.address.set_if_changed(self.current_address()?);
+        Ok(())
     }
 
-    fn current_address(&self) -> String {
-        self.shown_address
+    fn current_address(&self) -> rustolonia::Result<String> {
+        Ok(self
+            .shown_address
             .borrow()
             .as_ref()
-            .and_then(|read| read())
-            .unwrap_or_else(|| self.address.get_untracked())
+            .map(|read| read())
+            .transpose()?
+            .flatten()
+            .unwrap_or_else(|| self.address.get_untracked()))
     }
 
     /// The settings to connect with: the dialog's, after what public mode overrides.
-    pub(crate) fn connection_profile(&self) -> Profile {
-        let mut profile = self.to_profile();
+    pub(crate) fn connection_profile(&self) -> rustolonia::Result<Profile> {
+        let mut profile = self.to_profile()?;
         if self.public {
             profile.restrict_for_public_mode();
         }
-        profile
+        Ok(profile)
     }
 
-    pub(crate) fn to_profile(&self) -> Profile {
+    pub(crate) fn to_profile(&self) -> rustolonia::Result<Profile> {
         let position = slider_position(self.size_position.get_untracked());
         let (full_screen, size) = self.sizes.with_untracked(|sizes| match sizes.get(position) {
             Some(&size) => (false, size),
             None => (true, self.screen),
         });
         let default = Profile::default();
-        Profile {
-            address: self.current_address().trim().to_owned(),
+        Ok(Profile {
+            address: self.current_address()?.trim().to_owned(),
             user_name: self.user_name.get_untracked().trim().to_owned(),
             full_screen,
             desktop_width: size.0,
@@ -294,7 +298,7 @@ impl Form {
             },
             gateway_host: self.gateway_host.get_untracked().trim().to_owned(),
             unmodeled: self.unmodeled.borrow().clone(),
-        }
+        })
     }
 }
 
@@ -340,31 +344,34 @@ mod tests {
         let public = Form::new(&Profile::default(), (1920, 1080), true);
         public.load(&cached);
         assert!(!public.persistent_cache.get_untracked());
-        assert!(!public.connection_profile().persistent_cache);
+        assert!(!public.connection_profile().expect("readable form").persistent_cache);
 
         public.persistent_cache.set(true);
-        assert!(public.to_profile().persistent_cache);
-        assert!(!public.connection_profile().persistent_cache);
+        assert!(public.to_profile().expect("readable form").persistent_cache);
+        assert!(!public.connection_profile().expect("readable form").persistent_cache);
 
         let ordinary = Form::new(&Profile::default(), (1920, 1080), false);
         ordinary.load(&cached);
-        assert!(ordinary.connection_profile().persistent_cache);
+        assert!(ordinary.connection_profile().expect("readable form").persistent_cache);
     }
 
     #[test]
     fn connect_uses_the_computer_the_box_shows_when_the_box_reported_no_edit() {
         // oracle: the reported defect, where the dialog showed a computer name and Connect still found none.
         let form = Form::new(&Profile::default(), (1920, 1080), false);
-        form.read_address_from(|| Some("test-host.local".to_owned()));
-        assert_eq!(form.connection_profile().address, "test-host.local");
+        form.read_address_from(|| Ok(Some("test-host.local".to_owned())));
+        assert_eq!(
+            form.connection_profile().expect("readable form").address,
+            "test-host.local"
+        );
     }
 
     #[test]
     fn a_view_change_keeps_the_computer_the_box_shows() {
         // oracle: the reported defect; Show Options and the tabs draw a new box from `address`, which must not lose an edit.
         let form = Form::new(&Profile::default(), (1920, 1080), false);
-        form.read_address_from(|| Some("test-host.local".to_owned()));
-        form.commit_address();
+        form.read_address_from(|| Ok(Some("test-host.local".to_owned())));
+        form.commit_address().expect("readable form");
         assert_eq!(form.address.get_untracked(), "test-host.local");
     }
 
@@ -376,8 +383,27 @@ mod tests {
             ..Profile::default()
         };
         let form = Form::new(&profile, (1920, 1080), false);
-        form.read_address_from(|| None);
-        form.commit_address();
-        assert_eq!(form.connection_profile().address, "test-host.local");
+        form.read_address_from(|| Ok(None));
+        form.commit_address().expect("no mounted box");
+        assert_eq!(
+            form.connection_profile().expect("no mounted box").address,
+            "test-host.local"
+        );
+    }
+
+    #[test]
+    fn a_failed_computer_read_never_uses_the_previous_destination() {
+        // oracle: a visible box that cannot be read must block Connect, Save and view changes, not accept a stale destination.
+        let profile = Profile {
+            address: "previous-host.local".to_owned(),
+            ..Profile::default()
+        };
+        let form = Form::new(&profile, (1920, 1080), false);
+        form.read_address_from(|| Err(rustolonia::Error::NoUiContext));
+
+        assert!(matches!(form.connection_profile(), Err(rustolonia::Error::NoUiContext)));
+        assert!(matches!(form.to_profile(), Err(rustolonia::Error::NoUiContext)));
+        assert!(matches!(form.commit_address(), Err(rustolonia::Error::NoUiContext)));
+        assert_eq!(form.address.get_untracked(), "previous-host.local");
     }
 }

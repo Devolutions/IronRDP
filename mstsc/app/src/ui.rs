@@ -169,12 +169,9 @@ pub(crate) fn run(command: cli::Command) -> rustolonia::Result<()> {
             }
         });
         let field = shell.address_field;
-        // A box whose text cannot be read leaves the name the form last had.
-        shell.form.read_address_from(move || {
-            field
-                .get()
-                .and_then(|field| field.text().ok())
-                .map(Option::unwrap_or_default)
+        shell.form.read_address_from(move || match field.get() {
+            Some(field) => field.text().map(|text| Some(text.unwrap_or_default())),
+            None => Ok(None),
         });
 
         let closing = Rc::clone(&shell);
@@ -347,15 +344,29 @@ impl Shell {
 
     pub(crate) fn toggle_options(self: &Rc<Self>) {
         let expanded = !self.form.expanded.get_untracked();
-        self.form.commit_address();
+        if !self.commit_address() {
+            return;
+        }
         self.form.expanded.set(expanded);
         self.size_dialog_window();
     }
 
     /// Shows the tab at `index`, keeping the computer name typed on the tab it leaves.
-    pub(crate) fn select_tab(&self, index: i32) {
-        self.form.commit_address();
+    pub(crate) fn select_tab(self: &Rc<Self>, index: i32) {
+        if !self.commit_address() {
+            return;
+        }
         self.form.tab.set(index);
+    }
+
+    fn commit_address(self: &Rc<Self>) -> bool {
+        match self.form.commit_address() {
+            Ok(()) => true,
+            Err(error) => {
+                dialogs::message(self, &format!("The computer name could not be read: {error}"));
+                false
+            }
+        }
     }
 
     fn dialog_height(&self) -> f64 {
@@ -381,8 +392,16 @@ impl Shell {
             return;
         }
         // The dialog makes way for the connecting panel, and draws its box again from the form if the connection fails.
-        self.form.commit_address();
-        let profile = self.form.connection_profile();
+        if !self.commit_address() {
+            return;
+        }
+        let profile = match self.form.connection_profile() {
+            Ok(profile) => profile,
+            Err(error) => {
+                dialogs::message(self, &format!("The computer name could not be read: {error}"));
+                return;
+            }
+        };
         if profile.address.is_empty() {
             dialogs::message(
                 self,

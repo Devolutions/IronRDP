@@ -56,7 +56,13 @@ pub(crate) fn save_as(shell: &Rc<Shell>) {
 }
 
 fn write(shell: &Rc<Shell>, path: &Path) {
-    let profile = shell.form.to_profile();
+    let profile = match shell.form.to_profile() {
+        Ok(profile) => profile,
+        Err(error) => {
+            dialogs::message(shell, &format!("The computer name could not be read: {error}"));
+            return;
+        }
+    };
     match store::write_rdp(path, &profile) {
         Ok(()) => *shell.profile_path.borrow_mut() = Some(path.to_path_buf()),
         Err(error) => dialogs::message(shell, &format!("{} could not be saved: {error}", path.display())),
