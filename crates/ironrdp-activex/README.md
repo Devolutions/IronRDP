@@ -1197,6 +1197,8 @@ The RDP worker sends tightly packed dirty regions; fully covered pending unions 
 The STA copies each region into the retained DIB by row and maps it through smart sizing and zoom to the GDI invalidation rectangle.
 The first update after activation, `ResetGraphics`, or an extent change covers the full framebuffer so resize and reactivation never depend on stale surface contents.
 Each paint composes the black letterbox areas and scaled frame into a retained client-size memory backbuffer, then copies the clipped result to the visible window so the intermediate clear is not exposed.
+Desktop and RemoteApp paints use GDI `HALFTONE` filtering when either axis shrinks, with the required brush-origin reset, rather than the default color-destructive `BLACKONWHITE` mode.
+Filtering costs more than point sampling; 1:1 and enlarged paints explicitly select `COLORONCOLOR`, even after a reduction on the same DC.
 Consumers that do not opt into dirty-region delivery keep receiving complete `RdpOutputEvent::Image` snapshots.
 
 Every connection advertises the graphics pipeline and registers the `Microsoft::Windows::RDS::Graphics` dynamic virtual channel.

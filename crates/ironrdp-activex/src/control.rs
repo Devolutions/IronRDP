@@ -88,7 +88,7 @@ use windows::Win32::Graphics::Gdi::{
     DEVMODEW, DIB_RGB_COLORS, DMDO_90, DMDO_180, DMDO_270, DeleteDC, DeleteObject, ENUM_CURRENT_SETTINGS,
     ENUM_DISPLAY_SETTINGS_FLAGS, EndPaint, EnumDisplayMonitors, EnumDisplaySettingsExW, GdiFlush, GetMonitorInfoW,
     HBITMAP, HDC, HGDIOBJ, HMONITOR, InvalidateRect, MONITORINFO, MONITORINFOEXW, PAINTSTRUCT, PatBlt, SRCCOPY,
-    ScreenToClient, SelectObject, SetWindowRgn, StretchBlt, StretchDIBits,
+    ScreenToClient, SelectObject, SetWindowRgn, StretchDIBits,
 };
 use windows::Win32::Media::KernelStreaming::KSCATEGORY_VIDEO_CAMERA;
 use windows::Win32::Security::Credentials::{
@@ -6125,7 +6125,7 @@ fn paint_projected_rail_window_surface(
     context: &ProjectedRailWindowContext,
     client_width: i32,
     client_height: i32,
-) -> Option<bool> {
+) -> Option<Result<()>> {
     let surface = context.shell.surface.borrow();
     let surface = surface.as_ref()?.borrow();
     let geometry = context.geometry.get();
@@ -6158,48 +6158,48 @@ fn paint_projected_rail_window(hwnd: HWND, context: &ProjectedRailWindowContext)
     if unsafe { GetClientRect(hwnd, &mut client_rect) }.is_ok() {
         let client_width = (client_rect.right - client_rect.left).max(0);
         let client_height = (client_rect.bottom - client_rect.top).max(0);
-        let content_rect = context.content.get();
-        if let Some(painted) = paint_projected_rail_window_surface(device_context, context, client_width, client_height)
-        {
-            if !painted {
-                tracing::debug!(
-                    window_id = context.window_id,
-                    "Unable to paint projected RAIL window surface"
-                );
-            }
-            unsafe {
-                let _ = EndPaint(hwnd, &paint);
-            }
-            return;
-        }
-        let surface = context.presentation_surface.borrow();
-        if let Some(surface) = surface.as_ref()
-            && content_rect.width > 0
-            && content_rect.height > 0
-            && client_width > 0
-            && client_height > 0
-            && !unsafe {
-                StretchBlt(
-                    device_context,
-                    0,
-                    0,
-                    client_width,
-                    client_height,
-                    Some(surface.device_context),
-                    content_rect.x,
-                    content_rect.y,
-                    content_rect.width,
-                    content_rect.height,
-                    SRCCOPY,
-                )
-            }
-            .as_bool()
-        {
-            tracing::debug!(window_id = context.window_id, "Unable to paint projected RAIL window");
-        }
+        paint_projected_rail_window_content(device_context, context, client_width, client_height);
     }
     unsafe {
         let _ = EndPaint(hwnd, &paint);
+    }
+}
+
+fn paint_projected_rail_window_content(
+    device_context: HDC,
+    context: &ProjectedRailWindowContext,
+    client_width: i32,
+    client_height: i32,
+) {
+    if let Some(result) = paint_projected_rail_window_surface(device_context, context, client_width, client_height) {
+        if let Err(error) = result {
+            tracing::debug!(
+                ?error,
+                window_id = context.window_id,
+                "Unable to paint projected RAIL window surface"
+            );
+        }
+        return;
+    }
+    let content_rect = context.content.get();
+    let surface = context.presentation_surface.borrow();
+    if let Some(surface) = surface.as_ref()
+        && 0 < content_rect.width
+        && 0 < content_rect.height
+        && 0 < client_width
+        && 0 < client_height
+        && let Err(error) = crate::gdi::stretch_color_bitmap(
+            device_context,
+            (0, 0, client_width, client_height),
+            surface.device_context,
+            (content_rect.x, content_rect.y, content_rect.width, content_rect.height),
+        )
+    {
+        tracing::debug!(
+            ?error,
+            window_id = context.window_id,
+            "Unable to paint projected RAIL window"
+        );
     }
 }
 
@@ -14727,25 +14727,14 @@ impl Control {
                     }
                     let (destination_x, destination_y, destination_width, destination_height) =
                         self.frame_viewport(&client_rect, frame.width, frame.height);
-                    if !unsafe {
-                        StretchBlt(
-                            backbuffer.device_context,
-                            destination_x,
-                            destination_y,
-                            destination_width,
-                            destination_height,
-                            Some(surface.device_context),
-                            0,
-                            0,
-                            i32::from(frame.width),
-                            i32::from(frame.height),
-                            SRCCOPY,
-                        )
-                    }
-                    .as_bool()
-                    {
+                    if let Err(error) = crate::gdi::stretch_color_bitmap(
+                        backbuffer.device_context,
+                        (destination_x, destination_y, destination_width, destination_height),
+                        surface.device_context,
+                        (0, 0, i32::from(frame.width), i32::from(frame.height)),
+                    ) {
                         trace_host_call("Renderer::PaintFrameFailed");
-                        tracing::debug!("Unable to paint the ActiveX retained presentation surface");
+                        tracing::debug!(?error, "Unable to paint the ActiveX retained presentation surface");
                     }
                 }
             }
@@ -28117,6 +28106,314 @@ try {
 
         assert!(backbuffer.matches_extent(120, 80));
         assert!(!backbuffer.matches_extent(80, 120));
+    }
+
+    struct OffscreenPaintWindow(HWND);
+
+    impl OffscreenPaintWindow {
+        fn new(width: i32, height: i32) -> Self {
+            // SAFETY: STATIC is a system class; WS_VISIBLE is absent and no window is activated.
+            let window = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("STATIC"),
+                    w!("Off-screen presentation test"),
+                    WS_POPUP,
+                    0,
+                    0,
+                    width,
+                    height,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("create hidden paint window");
+            Self(window)
+        }
+
+        fn paint(&self, control: &Control) -> Vec<u32> {
+            // SAFETY: only the hidden window owned by this fixture is invalidated.
+            assert!(unsafe { InvalidateRect(Some(self.0), None, false) }.as_bool());
+            control.paint_activex_window(self.0);
+            let backbuffer = control.presentation_backbuffer.borrow();
+            let backbuffer = backbuffer.as_ref().expect("paint creates the backbuffer");
+            read_paint_pixels(backbuffer)
+        }
+    }
+
+    impl Drop for OffscreenPaintWindow {
+        fn drop(&mut self) {
+            // SAFETY: this fixture owns the hidden window on the creating thread.
+            unsafe { DestroyWindow(self.0) }.expect("destroy hidden paint window");
+        }
+    }
+
+    fn read_paint_pixels(backbuffer: &PresentationBackbuffer) -> Vec<u32> {
+        // SAFETY: pending GDI writes must finish before reading the DIB section.
+        assert!(unsafe { GdiFlush() }.as_bool());
+        let count = usize::try_from(backbuffer.width * backbuffer.height).expect("small test bitmap");
+        // SAFETY: the live backbuffer owns count initialized 32-bit DIB pixels.
+        unsafe { slice::from_raw_parts(backbuffer.pixels, count) }
+            .iter()
+            .map(|pixel| pixel & 0x00ff_ffff)
+            .collect()
+    }
+
+    fn and_sensitive_pixels(width: u16, height: u16) -> Vec<u32> {
+        (0..height)
+            .flat_map(|y| (0..width).map(move |x| if (x + y) % 2 == 0 { 0x007f_bfdf } else { 0x0080_c0e0 }))
+            .collect()
+    }
+
+    fn assert_averaged_colors(pixels: &[u32]) {
+        for &pixel in pixels {
+            assert!((127..=128).contains(&((pixel >> 16) & 255)), "red channel: {pixel:06x}");
+            assert!(
+                (191..=192).contains(&((pixel >> 8) & 255)),
+                "green channel: {pixel:06x}"
+            );
+            assert!((223..=224).contains(&(pixel & 255)), "blue channel: {pixel:06x}");
+        }
+    }
+
+    #[test]
+    fn gdi_desktop_downscale_preserves_color_and_letterboxing() {
+        // oracle: spec Win32 SetStretchBltMode, HALFTONE approximates source-block averages.
+        // Equal samples average to (127.5, 191.5, 223.5).
+        let control = Control::new();
+        control.compatibility.borrow_mut().smart_sizing = true;
+        control.present_frame(FrameUpdate::full(and_sensitive_pixels(4, 4), 4, 4).expect("full synthetic frame"));
+        let window = OffscreenPaintWindow::new(4, 2);
+
+        let pixels = window.paint(&control);
+
+        assert_eq!(pixels.len(), 8);
+        for row in pixels.chunks_exact(4) {
+            assert_eq!(row[0], 0, "left letterbox stays black");
+            assert_eq!(row[3], 0, "right letterbox stays black");
+            assert_averaged_colors(&row[1..3]);
+        }
+        // oracle: reference centered aspect-fit geometry, mapping two displayed columns to source columns zero and two.
+        assert_eq!(control.mouse_position(window.0, 0, 0), None);
+        assert_eq!(
+            control.mouse_position(window.0, 1, 0),
+            Some(MousePosition { x: 0, y: 0 })
+        );
+        assert_eq!(
+            control.mouse_position(window.0, 2, 1),
+            Some(MousePosition { x: 2, y: 2 })
+        );
+        assert_eq!(control.mouse_position(window.0, 3, 0), None);
+    }
+
+    #[test]
+    fn gdi_desktop_downscale_preserves_fine_text_coverage() {
+        // oracle: reference the hand-counted 2x2 coverage of a thin-stroke I.
+        // Filtering must be closer to area coverage than any selection of a black or white source pixel.
+        let pixels = (0..8)
+            .flat_map(|y| {
+                (0..8).map(move |x| {
+                    if ((y == 0 || y == 7) && (1..7).contains(&x)) || (3..5).contains(&x) {
+                        0
+                    } else {
+                        0x00ff_ffff
+                    }
+                })
+            })
+            .collect();
+        let control = Control::new();
+        control.compatibility.borrow_mut().smart_sizing = true;
+        control.present_frame(FrameUpdate::full(pixels, 8, 8).expect("fine-stroke glyph"));
+
+        let pixels = OffscreenPaintWindow::new(4, 4).paint(&control);
+
+        let expected = [
+            191u32, 64, 64, 191, 255, 128, 128, 255, 255, 128, 128, 255, 191, 64, 64, 191,
+        ];
+        let point_sample_error_floor: u32 = expected.iter().map(|&coverage| coverage.min(255 - coverage)).sum();
+        let filtered_error: u32 = pixels
+            .into_iter()
+            .zip(expected)
+            .map(|(pixel, coverage)| {
+                let gray = pixel & 255;
+                assert_eq!(pixel, gray * 0x0001_0101, "grayscale strokes remain neutral");
+                gray.abs_diff(coverage)
+            })
+            .sum();
+        assert!(
+            filtered_error < point_sample_error_floor,
+            "filtered coverage error {filtered_error} must beat point sampling's lower bound {point_sample_error_floor}"
+        );
+    }
+
+    #[test]
+    fn gdi_desktop_reused_dc_resets_after_downscale_for_identity_and_upscale() {
+        use windows::Win32::Graphics::Gdi::{COLORONCOLOR, GetBrushOrgEx, GetStretchBltMode, HALFTONE, SetBrushOrgEx};
+
+        // oracle: spec Win32 SetStretchBltMode, brush-origin reset after HALFTONE and COLORONCOLOR sampling.
+        let control = Control::new();
+        control.compatibility.borrow_mut().smart_sizing = true;
+        control
+            .update_presentation_backbuffer(4, 4)
+            .expect("persistent paint target");
+        let dc = control
+            .presentation_backbuffer
+            .borrow()
+            .as_ref()
+            .expect("backbuffer")
+            .device_context;
+        assert!(unsafe { SetBrushOrgEx(dc, 17, 23, None) }.as_bool());
+        let window = OffscreenPaintWindow::new(4, 4);
+        control.present_frame(FrameUpdate::full(and_sensitive_pixels(8, 8), 8, 8).expect("reduced frame"));
+
+        assert_averaged_colors(&window.paint(&control));
+        assert_eq!(unsafe { GetStretchBltMode(dc) }, HALFTONE.0);
+        let mut origin = POINT::default();
+        assert!(unsafe { GetBrushOrgEx(dc, &mut origin) }.as_bool());
+        assert_eq!((origin.x, origin.y), (0, 0));
+
+        let identity: Vec<u32> = (0..16).map(|index| index * 0x0010_0804).collect();
+        control.present_frame(FrameUpdate::full(identity.clone(), 4, 4).expect("identity frame"));
+        assert_eq!(window.paint(&control), identity);
+        assert_eq!(unsafe { GetStretchBltMode(dc) }, COLORONCOLOR.0);
+
+        control.present_frame(FrameUpdate::full(and_sensitive_pixels(8, 8), 8, 8).expect("second reduced frame"));
+        assert_averaged_colors(&window.paint(&control));
+        control.present_frame(
+            FrameUpdate::full(vec![0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0x00ff_ffff], 2, 2).expect("enlarged frame"),
+        );
+        assert_eq!(
+            window.paint(&control),
+            [
+                0x00ff_0000,
+                0x00ff_0000,
+                0x0000_ff00,
+                0x0000_ff00,
+                0x00ff_0000,
+                0x00ff_0000,
+                0x0000_ff00,
+                0x0000_ff00,
+                0x0000_00ff,
+                0x0000_00ff,
+                0x00ff_ffff,
+                0x00ff_ffff,
+                0x0000_00ff,
+                0x0000_00ff,
+                0x00ff_ffff,
+                0x00ff_ffff,
+            ]
+        );
+        assert_eq!(unsafe { GetStretchBltMode(dc) }, COLORONCOLOR.0);
+        assert_eq!(
+            control
+                .presentation_backbuffer
+                .borrow()
+                .as_ref()
+                .expect("retained backbuffer")
+                .device_context,
+            dc
+        );
+    }
+
+    fn cropped_rail_paint_context(control: &Control) -> ProjectedRailWindowContext {
+        ProjectedRailWindowContext {
+            window_id: 1,
+            input_sender: RdpInputSender::channel(1).0,
+            input_database: Rc::clone(&control.input_database),
+            compatibility: Rc::clone(&control.compatibility),
+            frame: Rc::clone(&control.frame),
+            presentation_surface: Rc::clone(&control.presentation_surface),
+            content: Rc::new(Cell::new(ProjectedRailContent {
+                x: 1,
+                y: 1,
+                width: 4,
+                height: 4,
+            })),
+            geometry: Rc::new(Cell::new(ProjectedRailGeometry {
+                x: 0,
+                y: 0,
+                width: 6,
+                height: 6,
+            })),
+            shell: RailWindowShell::default(),
+            close_pending: Cell::new(false),
+            close_queued: Cell::new(false),
+            release_pending: Cell::new(false),
+        }
+    }
+
+    fn cropped_rail_pixels() -> Vec<u32> {
+        let mut pixels = vec![0x00ff_00ff; 36];
+        for (row, source) in pixels
+            .chunks_exact_mut(6)
+            .skip(1)
+            .zip(and_sensitive_pixels(4, 4).chunks_exact(4))
+        {
+            row[1..5].copy_from_slice(source);
+        }
+        pixels
+    }
+
+    #[test]
+    fn gdi_rail_fallback_downscale_preserves_cropped_colors() {
+        // oracle: spec Win32 SetStretchBltMode, HALFTONE source-block averaging.
+        // The crop excludes the magenta window border.
+        let control = Control::new();
+        control.present_frame(FrameUpdate::full(cropped_rail_pixels(), 6, 6).expect("desktop with window border"));
+        let context = cropped_rail_paint_context(&control);
+        let target = PresentationBackbuffer::new(2, 2).expect("off-screen RAIL target");
+
+        paint_projected_rail_window_content(target.device_context, &context, 2, 2);
+
+        assert_averaged_colors(&read_paint_pixels(&target));
+    }
+
+    #[rstest::rstest]
+    #[case::horizontal_reduction(2, 8)]
+    #[case::vertical_reduction(8, 2)]
+    fn gdi_mapped_rail_mixed_axis_scaling_preserves_cropped_colors(#[case] width: i32, #[case] height: i32) {
+        // oracle: spec Win32 SetStretchBltMode, HALFTONE source-block averaging instead of bitwise AND.
+        let control = Control::new();
+        control.present_frame(FrameUpdate::full(vec![0x0000_ff00; 36], 6, 6).expect("distinct fallback frame"));
+        let context = cropped_rail_paint_context(&control);
+        let update = WindowUpdate::new(
+            1,
+            6,
+            6,
+            ironrdp_pdu::geometry::ExclusiveRectangle {
+                left: 0,
+                top: 0,
+                right: 6,
+                bottom: 6,
+            },
+            cropped_rail_pixels()
+                .into_iter()
+                .flat_map(|pixel| [(pixel >> 16) as u8, (pixel >> 8) as u8, pixel as u8, 255])
+                .collect(),
+        );
+        let surface = RailWindowSurface::for_update(None, &update, 0).expect("mapped window surface");
+        surface.borrow_mut().apply(&update);
+        context.shell.surface.replace(Some(surface));
+        let target = PresentationBackbuffer::new(width, height).expect("off-screen mapped RAIL target");
+
+        paint_projected_rail_window_content(target.device_context, &context, width, height);
+
+        assert_averaged_colors(&read_paint_pixels(&target));
+    }
+
+    #[test]
+    fn gdi_stretch_failures_are_returned_without_painting() {
+        // oracle: spec Win32 SetStretchBltMode and StretchBlt return failure for invalid DCs.
+        // Failed setup must not draw using an inherited mode.
+        let target = PresentationBackbuffer::new(2, 2).expect("valid target");
+        let area = (0, 0, 2, 2);
+        crate::gdi::stretch_color_bitmap(HDC::default(), area, target.device_context, area)
+            .expect_err("invalid destination rejects mode selection");
+        crate::gdi::stretch_color_bitmap(target.device_context, area, HDC::default(), area)
+            .expect_err("invalid source rejects the blit");
+        assert_eq!(read_paint_pixels(&target), [0; 4]);
     }
 
     #[test]

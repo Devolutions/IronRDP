@@ -23,8 +23,7 @@ use windows::Win32::Foundation::{E_OUTOFMEMORY, HWND, LPARAM, POINT, RECT, WPARA
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CombineRgn, CreateCompatibleDC, CreateDIBSection, CreateRectRgn,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP, HDC, HGDIOBJ, HRGN, RGN_OR, SRCCOPY, SelectObject, SetWindowRgn,
-    StretchBlt,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP, HDC, HGDIOBJ, HRGN, RGN_OR, SelectObject, SetWindowRgn,
 };
 use windows::Win32::UI::Accessibility::{FILTERKEYS, HIGHCONTRASTW, STICKYKEYS, TOGGLEKEYS};
 use windows::Win32::UI::Shell::{ABM_GETTASKBARPOS, APPBARDATA, SHAppBarMessage};
@@ -379,24 +378,23 @@ impl RailWindowSurface {
     }
 
     /// Stretches the `source` rectangle of the surface onto `destination` in `device_context`.
-    pub(crate) fn paint(&self, device_context: HDC, destination: RECT, source: RECT) -> bool {
-        // SAFETY: both DCs are valid for the duration of the call.
-        unsafe {
-            StretchBlt(
-                device_context,
+    pub(crate) fn paint(&self, device_context: HDC, destination: RECT, source: RECT) -> windows_core::Result<()> {
+        crate::gdi::stretch_color_bitmap(
+            device_context,
+            (
                 destination.left,
                 destination.top,
                 destination.right - destination.left,
                 destination.bottom - destination.top,
-                Some(self.device_context),
+            ),
+            self.device_context,
+            (
                 source.left,
                 source.top,
                 source.right - source.left,
                 source.bottom - source.top,
-                SRCCOPY,
-            )
-        }
-        .as_bool()
+            ),
+        )
     }
 }
 
