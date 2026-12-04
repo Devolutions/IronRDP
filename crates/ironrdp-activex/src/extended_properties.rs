@@ -412,8 +412,9 @@ fn supported_property_put(name: &str) -> Option<PropertyPut> {
                 Err(Error::from_hresult(E_NOTIMPL))
             }
         },
-        // IronRDP synchronizes the clipboard automatically and has no connection information panel.
-        "ManualClipboardSyncEnabled" | "ShowConnectionInformation" => |_, value| {
+        // IronRDP synchronizes the clipboard automatically, has no connection information panel, and presents and
+        // decodes graphics in software.
+        "ManualClipboardSyncEnabled" | "ShowConnectionInformation" | "EnableHardwareMode" => |_, value| {
             if variant_bool(value, ptr::null_mut())? {
                 Err(Error::from_hresult(E_NOTIMPL))
             } else {
@@ -604,7 +605,7 @@ pub(super) fn get_property(control: &Control, name: &str, value: *mut VARIANT) -
         ),
         "DisableTouchRemoting" => variant_bool_value(extended.disable_touch_remoting),
         "MaximumTouchContacts" => variant_u32_out(u32::from(extended.max_touch_contacts)),
-        "ShowConnectionInformation" | "ManualClipboardSyncEnabled" => variant_bool_value(false),
+        "ShowConnectionInformation" | "ManualClipboardSyncEnabled" | "EnableHardwareMode" => variant_bool_value(false),
         "DisableAutoReconnectComponent" => variant_bool_value(extended.disable_auto_reconnect),
         "EnableLocationRedirection" => variant_bool_value(extended.enable_location_redirection),
         "SelectedMonitors" => variant_bstr(format_selected_monitors(&extended.selected_monitors)),
@@ -1123,7 +1124,11 @@ mod tests {
         put(&control, "RequestSessionId", variant_bool_value(true)).expect("the session ID is always requested");
         let error = put(&control, "RequestSessionId", variant_bool_value(false)).expect_err("cannot opt out");
         assert_eq!(error.code(), E_NOTIMPL);
-        for name in ["ManualClipboardSyncEnabled", "ShowConnectionInformation"] {
+        for name in [
+            "ManualClipboardSyncEnabled",
+            "ShowConnectionInformation",
+            "EnableHardwareMode",
+        ] {
             put(&control, name, variant_bool_value(false)).expect("the default behavior");
             let error = put(&control, name, variant_bool_value(true)).expect_err("not implemented");
             assert_eq!(error.code(), E_NOTIMPL, "{name}");
