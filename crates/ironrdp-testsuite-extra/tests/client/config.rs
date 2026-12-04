@@ -1446,6 +1446,27 @@ fn remote_application_mode_requires_remote_programs_support() {
     assert!(error.to_string().contains("RAIL support level"), "{error:?}");
 }
 
+// oracle: spec MS-RDPERP §2.2.2.10.1 (the client sends Language Profile Information only when
+// both endpoints advertise TS_RAIL_LEVEL_LANGUAGE_IME_SYNC_SUPPORTED)
+#[cfg(windows)]
+#[test]
+fn viewer_remote_app_advertises_language_sync() {
+    let config = parse_config_from([
+        "ironrdp-viewer",
+        "-u",
+        "test-user",
+        "-p",
+        "test-pass",
+        "--remote-app",
+        "notepad",
+        "rdp.example.com",
+    ])
+    .expect("valid RemoteApp configuration");
+
+    let level = config.connector().rail_support_level;
+    assert!(level.contains(RailSupportLevel::SUPPORTED | RailSupportLevel::LANGUAGE_IME_SYNC_SUPPORTED));
+}
+
 #[test]
 fn remote_application_mode_is_preserved_in_properties() {
     let config = complete_builder()

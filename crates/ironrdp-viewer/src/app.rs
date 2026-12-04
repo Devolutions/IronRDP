@@ -16,6 +16,8 @@ use ironrdp::rdpei::RdpeiInputState;
 use ironrdp::rdpei::contact::{TouchFrameBuilder, TouchPhase};
 use ironrdp_daemon::daemon::{Daemon, ResizeError};
 use ironrdp_rail::pdu::{ActivatePdu, LocalMoveSizePdu, SystemCommand, SystemCommandPdu};
+#[cfg(windows)]
+use ironrdp_rail::pdu::{LanguageImeInfoPdu, LanguageProfileType, RailGuid};
 use raw_window_handle::{DisplayHandle, HasDisplayHandle as _};
 use smallvec::SmallVec;
 use tracing::{debug, error, info, trace, warn};
@@ -23,7 +25,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, PhysicalPosition, PhysicalSize};
 use winit::event::{self, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::PhysicalKey;
+use winit::keyboard::{Key, NamedKey, PhysicalKey};
 use winit::window::{Cursor, CursorIcon, CustomCursor, Window, WindowAttributes};
 
 use crate::keymap::{is_modifier, map_key_code};
@@ -92,9 +94,32 @@ pub struct RpcApp {
     /// Whether releasing every held key and button after a focus loss waits for room in the
     /// session input queue.
     release_pending: bool,
+    /// Text the local input method committed, which waits for room in the session input queue:
+    /// the input method already took the keys it was typed with.
+    pending_ime_text: String,
+    /// The local keyboard layout the server last heard of, which RemoteApp windows report again
+    /// when it changes.
+    #[cfg(windows)]
+    keyboard_layout: Option<u32>,
 }
 
 impl App {
+    /// Tags RemoteApp windows for WSLg's client plug-in with `provider`, the first field of WSLg's
+    /// service ID, as msrdc does.
+    #[must_use]
+    pub fn with_server_window_tag(mut self, provider: Option<u32>) -> Self {
+        self.inner.rail_windows.set_server_window_tag(provider);
+        self
+    }
+
+    /// Lets RemoteApp windows take text from the local input method, which goes to the server as
+    /// Unicode input instead of the keys typed into the input method.
+    #[must_use]
+    pub fn with_local_ime(mut self, enabled: bool) -> Self {
+        self.inner.rail_windows.set_local_ime(enabled);
+        self
+    }
+
     /// Creates the viewer; with `remote_app`, each RemoteApp window opens as a local window
     /// instead of a desktop window.
     pub fn new(
@@ -194,6 +219,10 @@ impl RpcApp {
             rail_windows: RailWindows::default(),
             pending_rail_inputs: std::collections::VecDeque::new(),
             release_pending: false,
+            pending_ime_text: String::new(),
+            // The connection advertised the layout active at startup in Client Core Data.
+            #[cfg(windows)]
+            keyboard_layout: crate::desktop::keyboard_layout(),
         })
     }
 
@@ -433,13 +462,15 @@ impl RpcApp {
         self.send_touch_frames();
         self.send_touch_mouse();
         self.send_pending_rail_input();
+        self.send_ime_text();
         // Input that found the session input queue full is retried shortly, since draining the queue
         // does not wake the event loop.
         // Frames held for a suspended server wait for the resume event, which wakes the loop.
         let touch_pending = (self.touch_frames.has_pending_frames() && !self.rdpei_input_state.suspended)
             || !self.pending_touch_mouse.is_empty()
             || self.release_pending
-            || !self.pending_rail_inputs.is_empty();
+            || !self.pending_rail_inputs.is_empty()
+            || !self.pending_ime_text.is_empty();
         let touch_retry = touch_pending.then(|| Instant::now() + Duration::from_millis(10));
         let deadline = touch_retry.into_iter().chain(self.resize_deadline()).min();
         event_loop.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
@@ -617,6 +648,11 @@ impl RpcApp {
                 }));
             }
             WindowEvent::Focused(focused) => {
+                // Windows keeps a layout per app or thread, so focus may bring another one.
+                #[cfg(windows)]
+                if focused {
+                    self.sync_keyboard_layout();
+                }
                 self.send_rail_input(RailInputEvent::Activate(ActivatePdu {
                     window_id: rail_window_id,
                     enabled: focused,
@@ -628,9 +664,23 @@ impl RpcApp {
                     self.send_pending_rail_input();
                 }
             }
-            input if is_input_event(&input) => {
-                // A pending release goes out before any later input.
+            // The local input method took this key; its text comes as a commit.
+            WindowEvent::KeyboardInput { event, .. }
+                if self.rail_windows.local_ime() && event.logical_key == Key::Named(NamedKey::Process) => {}
+            WindowEvent::Ime(event::Ime::Commit(text)) => {
                 self.send_pending_rail_input();
+                self.pending_ime_text.push_str(&text);
+                self.send_ime_text();
+            }
+            input if is_input_event(&input) => {
+                // A layout switch reaches the server before the keys typed with it.
+                #[cfg(windows)]
+                if matches!(input, WindowEvent::KeyboardInput { .. }) {
+                    self.sync_keyboard_layout();
+                }
+                // A pending release and committed text go out before any later input.
+                self.send_pending_rail_input();
+                self.send_ime_text();
                 // A RemoteApp window shows its server rectangle 1:1 at the server position.
                 let origin = self.rail_windows.session_origin(rail_window_id);
                 let to_session = |x: f64, y: f64| origin.and_then(|origin| window_point_to_desktop(origin, x, y));
@@ -676,6 +726,43 @@ impl RpcApp {
         }
         #[cfg(not(windows))]
         debug!(?pdu, x, y, "Local move and resize are only supported on Windows");
+    }
+
+    /// Reports a switch of the local keyboard layout to the server (MS-RDPERP 3.2.5.2.6.2), which
+    /// reads scan codes with it.
+    #[cfg(windows)]
+    fn sync_keyboard_layout(&mut self) {
+        let Some(layout) = crate::desktop::keyboard_layout() else {
+            return;
+        };
+        if self.keyboard_layout.replace(layout) == Some(layout) {
+            return;
+        }
+        debug!(layout = format_args!("{layout:08X}"), "Local keyboard layout changed");
+        self.send_rail_input(RailInputEvent::LanguageImeInfo(LanguageImeInfoPdu {
+            profile_type: LanguageProfileType::KeyboardLayout,
+            language_id: u16::try_from(layout & 0xFFFF).expect("masked to 16 bits"),
+            language_profile_clsid: RailGuid::NULL,
+            profile_guid: RailGuid::NULL,
+            keyboard_layout: layout,
+        }));
+    }
+
+    /// Sends the text the local input method committed as Unicode keyboard events, keeping it while
+    /// the session input queue is full.
+    fn send_ime_text(&mut self) {
+        if self.pending_ime_text.is_empty() {
+            return;
+        }
+        let operations = self.pending_ime_text.chars().flat_map(|c| {
+            [
+                ironrdp::input::Operation::UnicodeKeyPressed(c),
+                ironrdp::input::Operation::UnicodeKeyReleased(c),
+            ]
+        });
+        if apply_and_send_fast_path_events(&self.input_target, &mut self.input_database, operations) {
+            self.pending_ime_text.clear();
+        }
     }
 
     /// Sends a RAIL control, or queues it behind earlier ones while the session input queue
@@ -904,6 +991,7 @@ impl RpcApp {
                     ?process_image_name,
                     "RAIL application identity received"
                 );
+                self.rail_windows.set_app_id(window_id, &application_id);
             }
             RdpOutputEvent::RailControl(RailControlEvent::PowerDisplayRequest(pdu)) => {
                 debug!(active = pdu.active, "RAIL power display request");

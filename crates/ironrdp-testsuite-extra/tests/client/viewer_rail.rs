@@ -141,6 +141,19 @@ fn owned_windows_skip_the_taskbar() {
     assert!(model.skips_taskbar());
 }
 
+// oracle: WSLg's Weston names the desktop (0xFFFFFFFF) as the owner of windows without one, which
+// keep their taskbar buttons in Microsoft's client
+#[test]
+fn windows_owned_by_the_desktop_keep_their_taskbar_button() {
+    let model = model_with(WindowState {
+        owner_window_id: Some(0xFFFF_FFFF),
+        ..WindowState::default()
+    });
+
+    assert!(!model.skips_taskbar());
+    assert_eq!(model.owner_window_id, None);
+}
+
 // oracle: spec MS-RDPERP §2.2.1.3.1.2.1 (TaskbarButton 0x01 removes the window's taskbar tab, which
 // the viewer approximates by keeping the window off the taskbar)
 #[test]
@@ -259,7 +272,7 @@ fn crop_larger_than_the_frame_on_both_axes_surrounds_it_with_black() {
 }
 
 // oracle: reference crates/ironrdp-egfx/src/compositor.rs WindowUpdate (tightly-packed RGBA8888) and
-// softbuffer's 0x00RRGGBB pixel format
+// WindowPixels' 0xAARRGGBB pixel format
 #[test]
 fn surface_updates_paint_their_region() {
     let mut pixels = WindowPixels::default();
@@ -272,7 +285,24 @@ fn surface_updates_paint_their_region() {
 
     pixels.apply((2, 2), &region, &[0x11, 0x22, 0x33, 0xFF, 0x44, 0x55, 0x66, 0xFF]);
 
-    assert_eq!(pixels.pixels, [0, 0x0011_2233, 0, 0x0044_5566]);
+    assert_eq!(pixels.pixels, [0, 0xFF11_2233, 0, 0xFF44_5566]);
+}
+
+// oracle: spec MS-RDPEGFX §3.3.5.1 (a window surface's alpha comes from the Alpha codec, which
+// crates/ironrdp-egfx/src/compositor.rs passes on in WindowUpdate)
+#[test]
+fn surface_updates_keep_their_alpha() {
+    let mut pixels = WindowPixels::default();
+    let region = ExclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: 2,
+        bottom: 1,
+    };
+
+    pixels.apply((2, 1), &region, &[0x11, 0x22, 0x33, 0x00, 0x44, 0x55, 0x66, 0x80]);
+
+    assert_eq!(pixels.pixels, [0x0011_2233, 0x8044_5566]);
 }
 
 // oracle: reference crates/ironrdp-egfx/src/compositor.rs WindowUpdate (an empty region carries no pixels)
