@@ -18,6 +18,12 @@ internal partial struct HighLevelSession
     [DllImport(DiplomatNativeLib.Name, EntryPoint = "HighLevelSession_poll", CallingConvention = CallingConvention.Cdecl)]
     internal static unsafe extern DiplomatResultHighLevelEventIronRdpError Poll(HighLevelSession* handle, uint timeoutMs);
 
+    [DllImport(DiplomatNativeLib.Name, EntryPoint = "HighLevelSession_poll_certificate_request", CallingConvention = CallingConvention.Cdecl)]
+    internal static unsafe extern HighLevelCertificateRequest* PollCertificateRequest(HighLevelSession* handle);
+
+    [DllImport(DiplomatNativeLib.Name, EntryPoint = "HighLevelSession_respond_certificate", CallingConvention = CallingConvention.Cdecl)]
+    internal static unsafe extern DiplomatResultVoidIronRdpError RespondCertificate(HighLevelSession* handle, ulong id, [MarshalAs(UnmanagedType.U1)] bool approve);
+
     [DllImport(DiplomatNativeLib.Name, EntryPoint = "HighLevelSession_send_input", CallingConvention = CallingConvention.Cdecl)]
     internal static unsafe extern DiplomatResultVoidIronRdpError SendInput(HighLevelSession* handle, FastPathInputEventIterator* events);
 

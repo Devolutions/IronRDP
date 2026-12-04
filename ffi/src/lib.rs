@@ -11,6 +11,8 @@ pub mod error;
 pub mod graphics;
 #[cfg(feature = "high-level-prototype")]
 pub mod high_level;
+#[cfg(feature = "high-level-prototype")]
+mod high_level_framebuffer;
 pub mod input;
 pub mod log;
 pub mod pcb;

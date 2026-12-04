@@ -315,6 +315,171 @@ public partial class HighLevelEvent: IDisposable
     }
 
     /// <exception cref="IronRdpException"></exception>
+    public ushort DesktopWidth()
+    {
+        unsafe
+        {
+            BorrowLease<Raw.HighLevelEvent>? selfLease = null;
+            try
+            {
+                selfLease = _diplomatHandle.Lease(BorrowKind.Shared);
+                var result = Raw.HighLevelEvent.DesktopWidth(selfLease!.Ptr);
+                if (!result.IsOk)
+                {
+                    throw new IronRdpException(new IronRdpError(result.Err));
+                }
+                return result.Ok;
+            }
+            finally
+            {
+                selfLease?.Release();
+            }
+        }
+    }
+
+    /// <exception cref="IronRdpException"></exception>
+    public ushort DesktopHeight()
+    {
+        unsafe
+        {
+            BorrowLease<Raw.HighLevelEvent>? selfLease = null;
+            try
+            {
+                selfLease = _diplomatHandle.Lease(BorrowKind.Shared);
+                var result = Raw.HighLevelEvent.DesktopHeight(selfLease!.Ptr);
+                if (!result.IsOk)
+                {
+                    throw new IronRdpException(new IronRdpError(result.Err));
+                }
+                return result.Ok;
+            }
+            finally
+            {
+                selfLease?.Release();
+            }
+        }
+    }
+
+    /// <exception cref="IronRdpException"></exception>
+    public ushort DesktopLeft()
+    {
+        unsafe
+        {
+            BorrowLease<Raw.HighLevelEvent>? selfLease = null;
+            try
+            {
+                selfLease = _diplomatHandle.Lease(BorrowKind.Shared);
+                var result = Raw.HighLevelEvent.DesktopLeft(selfLease!.Ptr);
+                if (!result.IsOk)
+                {
+                    throw new IronRdpException(new IronRdpError(result.Err));
+                }
+                return result.Ok;
+            }
+            finally
+            {
+                selfLease?.Release();
+            }
+        }
+    }
+
+    /// <exception cref="IronRdpException"></exception>
+    public ushort DesktopTop()
+    {
+        unsafe
+        {
+            BorrowLease<Raw.HighLevelEvent>? selfLease = null;
+            try
+            {
+                selfLease = _diplomatHandle.Lease(BorrowKind.Shared);
+                var result = Raw.HighLevelEvent.DesktopTop(selfLease!.Ptr);
+                if (!result.IsOk)
+                {
+                    throw new IronRdpException(new IronRdpError(result.Err));
+                }
+                return result.Ok;
+            }
+            finally
+            {
+                selfLease?.Release();
+            }
+        }
+    }
+
+    /// <exception cref="IronRdpException"></exception>
+    public ushort DesktopRight()
+    {
+        unsafe
+        {
+            BorrowLease<Raw.HighLevelEvent>? selfLease = null;
+            try
+            {
+                selfLease = _diplomatHandle.Lease(BorrowKind.Shared);
+                var result = Raw.HighLevelEvent.DesktopRight(selfLease!.Ptr);
+                if (!result.IsOk)
+                {
+                    throw new IronRdpException(new IronRdpError(result.Err));
+                }
+                return result.Ok;
+            }
+            finally
+            {
+                selfLease?.Release();
+            }
+        }
+    }
+
+    /// <exception cref="IronRdpException"></exception>
+    public ushort DesktopBottom()
+    {
+        unsafe
+        {
+            BorrowLease<Raw.HighLevelEvent>? selfLease = null;
+            try
+            {
+                selfLease = _diplomatHandle.Lease(BorrowKind.Shared);
+                var result = Raw.HighLevelEvent.DesktopBottom(selfLease!.Ptr);
+                if (!result.IsOk)
+                {
+                    throw new IronRdpException(new IronRdpError(result.Err));
+                }
+                return result.Ok;
+            }
+            finally
+            {
+                selfLease?.Release();
+            }
+        }
+    }
+
+    /// <exception cref="IronRdpException"></exception>
+    public void CopyDesktopUpdate(uint[] pixels, nuint stride)
+    {
+        unsafe
+        {
+            if (pixels == null) throw new ArgumentNullException(nameof(pixels));
+            BorrowLease<Raw.HighLevelEvent>? selfLease = null;
+            try
+            {
+                selfLease = _diplomatHandle.Lease(BorrowKind.Shared);
+                fixed (uint* pixelsPtr = pixels)
+                {
+                    var result = Raw.HighLevelEvent.CopyDesktopUpdate(selfLease!.Ptr, new DiplomatSliceMutU32 { Ptr = pixelsPtr, Len = (nuint)pixels.Length }, stride);
+                    if (!result.IsOk)
+                    {
+                        throw new IronRdpException(new IronRdpError(result.Err));
+                    }
+                    return;
+                }
+            }
+            finally
+            {
+                selfLease?.Release();
+            }
+        }
+    }
+
+    /// <exception cref="IronRdpException"></exception>
     public string Detail()
     {
         unsafe

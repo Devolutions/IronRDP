@@ -1,10 +1,16 @@
+use core::sync::atomic::{AtomicU64, Ordering};
+use core::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use ironrdp_client::output_channel::OutputEventReceiver;
 use ironrdp_client::rdp::RdpInputSender;
 
 #[derive(Default)]
 struct Options {
+    certificate_timeout_ms: u32,
+    desktop_updates: bool,
     playback: bool,
     capture: bool,
     output_device: String,
@@ -23,16 +29,134 @@ struct Drive {
     read_only: bool,
 }
 
+#[derive(Clone)]
+struct CertificateRequest {
+    id: u64,
+    der: Vec<u8>,
+    endpoint: String,
+    failure: String,
+}
+
+struct PendingCertificate {
+    request: CertificateRequest,
+    deadline: Instant,
+    delivered: bool,
+    decision: Option<bool>,
+}
+
+#[derive(Default)]
+struct CertificateState {
+    stopped: bool,
+    pending: Option<PendingCertificate>,
+}
+
+static NEXT_CERTIFICATE_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Default)]
+struct CertificateBroker {
+    state: Mutex<CertificateState>,
+    changed: Condvar,
+}
+
+impl CertificateBroker {
+    fn request(&self, der: &[u8], endpoint: &str, failure: &str, timeout: Duration) -> bool {
+        let Ok(mut state) = self.state.lock() else { return false };
+        if state.stopped || state.pending.is_some() {
+            return false;
+        }
+        let Ok(id) =
+            NEXT_CERTIFICATE_REQUEST_ID.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        else {
+            return false;
+        };
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            return false;
+        };
+        state.pending = Some(PendingCertificate {
+            request: CertificateRequest {
+                id,
+                der: der.to_vec(),
+                endpoint: endpoint.to_owned(),
+                failure: failure.to_owned(),
+            },
+            deadline,
+            delivered: false,
+            decision: None,
+        });
+        loop {
+            let Some(pending) = state.pending.as_ref() else {
+                return false;
+            };
+            if state.stopped || Instant::now() >= pending.deadline {
+                state.pending = None;
+                return false;
+            }
+            if let Some(decision) = pending.decision {
+                state.pending = None;
+                return decision;
+            }
+            let remaining = pending.deadline.saturating_duration_since(Instant::now());
+            let Ok((next, _)) = self.changed.wait_timeout(state, remaining) else {
+                return false;
+            };
+            state = next;
+        }
+    }
+
+    fn take_request(&self) -> Option<CertificateRequest> {
+        let mut state = self.state.lock().ok()?;
+        if state.stopped {
+            return None;
+        }
+        let pending = state.pending.as_mut()?;
+        if pending.delivered || pending.decision.is_some() || Instant::now() >= pending.deadline {
+            return None;
+        }
+        pending.delivered = true;
+        Some(pending.request.clone())
+    }
+
+    fn respond(&self, id: u64, approve: bool) -> bool {
+        let Ok(mut state) = self.state.lock() else { return false };
+        if state.stopped {
+            return false;
+        }
+        let Some(pending) = state.pending.as_mut() else {
+            return false;
+        };
+        if pending.request.id != id
+            || !pending.delivered
+            || pending.decision.is_some()
+            || Instant::now() >= pending.deadline
+        {
+            return false;
+        }
+        pending.decision = Some(approve);
+        self.changed.notify_one();
+        true
+    }
+
+    fn stop(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.stopped = true;
+            state.pending = None;
+            self.changed.notify_all();
+        }
+    }
+}
+
 struct Session {
     input: RdpInputSender,
     receiver: OutputEventReceiver,
-    runtime: tokio::runtime::Handle,
+    poll_runtime: tokio::runtime::Runtime,
+    certificates: Arc<CertificateBroker>,
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Session {
     fn stop(&mut self) -> std::thread::Result<()> {
+        self.certificates.stop();
         if let Some(cancel) = self.cancel.take() {
             let _ = cancel.send(());
         }
@@ -77,9 +201,14 @@ pub mod ffi {
     #[diplomat::opaque_mut]
     pub struct HighLevelOptions(super::Options);
 
+    #[diplomat::attr(dotnet, manually_disposable)]
+    #[diplomat::opaque]
+    pub struct HighLevelCertificateRequest(pub(super) super::CertificateRequest);
+
     pub enum HighLevelEventType {
         Connected,
         Image,
+        DesktopUpdate,
         ConnectionFailure,
         Terminated,
         LoginComplete,
@@ -110,6 +239,18 @@ pub mod ffi {
     impl HighLevelOptions {
         pub fn new() -> Box<Self> {
             Box::new(Self(super::Options::default()))
+        }
+
+        pub fn desktop_updates(&mut self, enabled: bool) {
+            self.0.desktop_updates = enabled;
+        }
+
+        pub fn certificate_trust(&mut self, timeout_ms: u32) -> Result<(), Box<IronRdpError>> {
+            if timeout_ms == 0 {
+                return Err("certificate trust timeout must be nonzero".into());
+            }
+            self.0.certificate_timeout_ms = timeout_ms;
+            Ok(())
         }
 
         pub fn audio(
@@ -214,6 +355,7 @@ pub mod ffi {
             if host.is_empty() || port == 0 || width == 0 || height == 0 {
                 return Err("host, port and desktop dimensions must be nonempty".into());
             }
+            let certificates = std::sync::Arc::new(super::CertificateBroker::default());
             let builder = ConfigBuilder::new()
                 .with_destination(Destination::from_parts(host, port))
                 .with_username(username)
@@ -226,9 +368,18 @@ pub mod ffi {
                 .with_desktop_height(height)
                 .with_server_pointer(true)
                 .with_pointer_software_rendering(false)
-                // UNTESTED: The FFI connection rejects untrusted or mismatched server certificates.
-                // Check a real TLS handshake when changing this policy, because credentials depend on peer identity.
+                // UNTESTED: A platform-trusted certificate completes validation without prompting.
+                // Check a trusted TLS handshake when changing this policy, because valid servers must connect normally.
                 .with_certificate_validation(ironrdp_tls::CertificateValidation::Strict);
+            let builder = if options.0.certificate_timeout_ms == 0 {
+                builder
+            } else {
+                let certificates = std::sync::Arc::clone(&certificates);
+                let timeout = Duration::from_millis(u64::from(options.0.certificate_timeout_ms));
+                builder.with_certificate_validation_callback(std::sync::Arc::new(move |der, endpoint, failure| {
+                    certificates.request(der, endpoint, failure, timeout)
+                }))
+            };
             #[cfg(feature = "high-level-devices")]
             let builder = {
                 let mut cameras = ironrdp_client::camera::CameraConfig::default();
@@ -258,9 +409,14 @@ pub mod ffi {
             let _ = options;
             let config = builder.build().map_err(GenericError)?;
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-            let handle = runtime.handle().clone();
+            let poll_runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
             let (output, receiver) = ironrdp_client::output_channel::output_channel(64);
             let client = RdpClient::new(config, output);
+            let client = if options.0.desktop_updates {
+                client.with_desktop_updates()
+            } else {
+                client
+            };
             #[cfg(all(windows, feature = "high-level-devices"))]
             let client = if options.0.drives.is_empty() {
                 client
@@ -298,7 +454,8 @@ pub mod ffi {
             Ok(Box::new(Self(super::Session {
                 input,
                 receiver,
-                runtime: handle,
+                poll_runtime,
+                certificates,
                 cancel: Some(cancel),
                 thread: Some(thread),
             })))
@@ -312,7 +469,7 @@ pub mod ffi {
                 return Err("session thread stopped unexpectedly".into());
             }
             let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-                self.0.runtime.block_on(async {
+                self.0.poll_runtime.block_on(async {
                     tokio::time::timeout(Duration::from_millis(u64::from(timeout_ms)), self.0.receiver.recv()).await
                 })
             }))
@@ -322,6 +479,20 @@ pub mod ffi {
                 Ok(None) => Err("session has stopped".into()),
                 Err(_) => Ok(None),
             }
+        }
+
+        pub fn poll_certificate_request(&mut self) -> Option<Box<HighLevelCertificateRequest>> {
+            self.0
+                .certificates
+                .take_request()
+                .map(|request| Box::new(HighLevelCertificateRequest(request)))
+        }
+
+        pub fn respond_certificate(&mut self, id: u64, approve: bool) -> Result<(), Box<IronRdpError>> {
+            if !self.0.certificates.respond(id, approve) {
+                return Err("certificate request is no longer pending".into());
+            }
+            Ok(())
         }
 
         pub fn send_input(&self, events: &FastPathInputEventIterator) -> Result<(), Box<IronRdpError>> {
@@ -352,6 +523,7 @@ pub mod ffi {
             if self.0.cancel.is_none() {
                 return Err("session has stopped".into());
             }
+            self.0.certificates.stop();
             self.0.input.request_graceful_close();
             Ok(())
         }
@@ -363,12 +535,41 @@ pub mod ffi {
         }
     }
 
+    impl HighLevelCertificateRequest {
+        pub fn id(&self) -> u64 {
+            self.0.id
+        }
+
+        pub fn der_len(&self) -> usize {
+            self.0.der.len()
+        }
+
+        pub fn copy_der(&self, destination: &mut [u8]) -> Result<(), Box<IronRdpError>> {
+            let Some(destination) = destination.get_mut(..self.0.der.len()) else {
+                return Err("certificate buffer is too short".into());
+            };
+            destination.copy_from_slice(&self.0.der);
+            Ok(())
+        }
+
+        pub fn endpoint(&self, writeable: &mut DiplomatWrite) {
+            let _ = write!(writeable, "{}", self.0.endpoint);
+            writeable.flush();
+        }
+
+        pub fn failure(&self, writeable: &mut DiplomatWrite) {
+            let _ = write!(writeable, "{}", self.0.failure);
+            writeable.flush();
+        }
+    }
+
     impl HighLevelEvent {
         #[diplomat::attr(auto, getter = "event_type")]
         pub fn get_event_type(&self) -> HighLevelEventType {
             match self.0 {
                 RdpOutputEvent::Connected => HighLevelEventType::Connected,
                 RdpOutputEvent::Image { .. } => HighLevelEventType::Image,
+                RdpOutputEvent::DesktopUpdate(_) => HighLevelEventType::DesktopUpdate,
                 RdpOutputEvent::ConnectionFailure(_) => HighLevelEventType::ConnectionFailure,
                 RdpOutputEvent::Terminated(_) => HighLevelEventType::Terminated,
                 RdpOutputEvent::LoginComplete => HighLevelEventType::LoginComplete,
@@ -496,6 +697,57 @@ pub mod ffi {
             Ok(())
         }
 
+        pub fn desktop_width(&self) -> Result<u16, Box<IronRdpError>> {
+            match &self.0 {
+                RdpOutputEvent::DesktopUpdate(update) => Ok(update.width().get()),
+                _ => Err("event is not a desktop update".into()),
+            }
+        }
+
+        pub fn desktop_height(&self) -> Result<u16, Box<IronRdpError>> {
+            match &self.0 {
+                RdpOutputEvent::DesktopUpdate(update) => Ok(update.height().get()),
+                _ => Err("event is not a desktop update".into()),
+            }
+        }
+
+        pub fn desktop_left(&self) -> Result<u16, Box<IronRdpError>> {
+            match &self.0 {
+                RdpOutputEvent::DesktopUpdate(update) => Ok(update.region().left),
+                _ => Err("event is not a desktop update".into()),
+            }
+        }
+
+        pub fn desktop_top(&self) -> Result<u16, Box<IronRdpError>> {
+            match &self.0 {
+                RdpOutputEvent::DesktopUpdate(update) => Ok(update.region().top),
+                _ => Err("event is not a desktop update".into()),
+            }
+        }
+
+        pub fn desktop_right(&self) -> Result<u16, Box<IronRdpError>> {
+            match &self.0 {
+                RdpOutputEvent::DesktopUpdate(update) => Ok(update.region().right),
+                _ => Err("event is not a desktop update".into()),
+            }
+        }
+
+        pub fn desktop_bottom(&self) -> Result<u16, Box<IronRdpError>> {
+            match &self.0 {
+                RdpOutputEvent::DesktopUpdate(update) => Ok(update.region().bottom),
+                _ => Err("event is not a desktop update".into()),
+            }
+        }
+
+        pub fn copy_desktop_update(&self, pixels: &mut [u32], stride: usize) -> Result<(), Box<IronRdpError>> {
+            match &self.0 {
+                RdpOutputEvent::DesktopUpdate(update) => {
+                    crate::high_level_framebuffer::copy_update(update, pixels, stride).map_err(Into::into)
+                }
+                _ => Err("event is not a desktop update".into()),
+            }
+        }
+
         pub fn detail(&self, writeable: &mut DiplomatWrite) -> Result<(), Box<IronRdpError>> {
             match &self.0 {
                 RdpOutputEvent::ConnectionFailure(error) => {
@@ -520,12 +772,160 @@ pub mod ffi {
 
 #[cfg(test)]
 mod tests {
+    use core::time::Duration;
     use std::num::NonZeroU16;
     use std::sync::Arc;
+    use std::time::Instant;
 
     use ironrdp_client::rdp::{DisplayResizeFallbackReason, RdpInputEvent, RdpOutputEvent};
 
     use super::ffi::{HighLevelDisconnectReason, HighLevelEvent, HighLevelEventType, HighLevelResizeFallbackReason};
+
+    // oracle: mutant lose region geometry or corrupt a managed framebuffer
+    #[test]
+    fn desktop_update_copies_only_its_region() {
+        let update = ironrdp_client::rdp::DesktopUpdate::new(
+            vec![1, 2],
+            NonZeroU16::new(4).unwrap(),
+            NonZeroU16::new(2).unwrap(),
+            ironrdp::pdu::geometry::InclusiveRectangle {
+                left: 1,
+                top: 1,
+                right: 2,
+                bottom: 1,
+            },
+        )
+        .unwrap();
+        let event = HighLevelEvent(RdpOutputEvent::DesktopUpdate(update));
+        assert!(matches!(event.get_event_type(), HighLevelEventType::DesktopUpdate));
+        assert!(matches!(event.desktop_width(), Ok(4)));
+        assert!(matches!(event.desktop_height(), Ok(2)));
+        assert!(matches!(event.desktop_left(), Ok(1)));
+        assert!(matches!(event.desktop_top(), Ok(1)));
+        assert!(matches!(event.desktop_right(), Ok(2)));
+        assert!(matches!(event.desktop_bottom(), Ok(1)));
+        let mut pixels = [9; 8];
+        assert!(event.copy_desktop_update(&mut pixels, 4).is_ok());
+        assert_eq!(pixels, [9, 9, 9, 9, 9, 1, 2, 9]);
+    }
+
+    fn wait_for_certificate(broker: &super::CertificateBroker) -> super::CertificateRequest {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(request) = broker.take_request() {
+                return request;
+            }
+            assert!(Instant::now() < deadline, "certificate request was not delivered");
+            std::thread::yield_now();
+        }
+    }
+
+    // oracle: explicit per-handshake approval must not approve a different or later request
+    #[test]
+    fn certificate_response_is_scoped_to_the_pending_request() {
+        let broker = Arc::new(super::CertificateBroker::default());
+        let worker = Arc::clone(&broker);
+        let thread = std::thread::spawn(move || {
+            worker.request(&[1, 2, 3], "host:3389", "invalid certificate", Duration::from_secs(5))
+        });
+        let request = wait_for_certificate(&broker);
+        assert_eq!(request.der, [1, 2, 3]);
+        assert_eq!(request.endpoint, "host:3389");
+        assert_eq!(request.failure, "invalid certificate");
+        assert!(broker.take_request().is_none());
+        assert!(!broker.respond(request.id + 1, true));
+
+        let other_broker = Arc::new(super::CertificateBroker::default());
+        let worker = Arc::clone(&other_broker);
+        let other_thread = std::thread::spawn(move || worker.request(&[5], "other", "invalid", Duration::from_secs(5)));
+        let other = wait_for_certificate(&other_broker);
+        assert_ne!(request.id, other.id);
+        assert!(!other_broker.respond(request.id, true));
+        assert!(!broker.respond(other.id, true));
+        assert!(other_broker.respond(other.id, false));
+        assert!(!other_thread.join().unwrap());
+
+        assert!(broker.respond(request.id, true));
+        assert!(!broker.respond(request.id, true));
+        assert!(thread.join().unwrap());
+        assert!(!broker.respond(request.id, true));
+
+        let worker = Arc::clone(&broker);
+        let thread = std::thread::spawn(move || worker.request(&[4], "host:3389", "invalid", Duration::from_secs(5)));
+        let next = wait_for_certificate(&broker);
+        assert_ne!(request.id, next.id);
+        assert!(!broker.respond(request.id, true));
+        assert!(broker.respond(next.id, false));
+        assert!(!thread.join().unwrap());
+    }
+
+    // oracle: a timeout or disposal rejects the unanswered handshake and any late response
+    #[test]
+    fn certificate_timeout_and_stop_reject_pending_requests() {
+        let broker = Arc::new(super::CertificateBroker::default());
+        let worker = Arc::clone(&broker);
+        let thread = std::thread::spawn(move || worker.request(&[1], "host", "invalid", Duration::from_millis(100)));
+        let request = wait_for_certificate(&broker);
+        assert!(!thread.join().unwrap());
+        assert!(!broker.respond(request.id, true));
+
+        let worker = Arc::clone(&broker);
+        let thread = std::thread::spawn(move || worker.request(&[1], "host", "invalid", Duration::from_secs(30)));
+        let request = wait_for_certificate(&broker);
+        broker.stop();
+        assert!(!thread.join().unwrap());
+        assert!(!broker.respond(request.id, true));
+        assert!(!broker.request(&[1], "host", "invalid", Duration::from_secs(1)));
+    }
+
+    // oracle: ffi/INTENT.md §Copying into caller buffers
+    #[test]
+    fn certificate_copy_rejects_short_buffers_without_writing() {
+        let request = super::ffi::HighLevelCertificateRequest(super::CertificateRequest {
+            id: 1,
+            der: vec![1, 2, 3],
+            endpoint: "host".to_owned(),
+            failure: "invalid".to_owned(),
+        });
+        let mut short = [9, 9];
+        assert!(request.copy_der(&mut short).is_err());
+        assert_eq!(short, [9, 9]);
+        let mut bytes = [9, 9, 9, 9];
+        assert!(request.copy_der(&mut bytes).is_ok());
+        assert_eq!(bytes, [1, 2, 3, 9]);
+    }
+
+    // oracle: polling must time out and close must interrupt a verifier blocked on the worker
+    #[test]
+    fn session_poll_and_close_work_while_verifier_waits() {
+        let (input, _incoming) = ironrdp_client::rdp::RdpInputSender::channel(1);
+        let (output, receiver) = ironrdp_client::output_channel::output_channel(1);
+        let (cancel, _) = tokio::sync::oneshot::channel();
+        let broker = Arc::new(super::CertificateBroker::default());
+        let worker = Arc::clone(&broker);
+        let thread = std::thread::spawn(move || {
+            let _output = output;
+            assert!(!worker.request(&[1], "host", "invalid", Duration::from_secs(30)));
+        });
+        let mut session = super::ffi::HighLevelSession(super::Session {
+            input,
+            receiver,
+            poll_runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+            certificates: Arc::clone(&broker),
+            cancel: Some(cancel),
+            thread: Some(thread),
+        });
+        let request = wait_for_certificate(&broker);
+        let started = Instant::now();
+        assert!(matches!(session.poll(10), Ok(None)));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(session.close().is_ok());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(session.respond_certificate(request.id, true).is_err());
+    }
 
     // oracle: intent ffi/INTENT.md §Copying into caller buffers
     #[test]
@@ -599,7 +999,8 @@ mod tests {
         let session = super::ffi::HighLevelSession(super::Session {
             input,
             receiver,
-            runtime: runtime.handle().clone(),
+            poll_runtime: runtime,
+            certificates: Arc::default(),
             cancel: Some(cancel),
             thread: None,
         });

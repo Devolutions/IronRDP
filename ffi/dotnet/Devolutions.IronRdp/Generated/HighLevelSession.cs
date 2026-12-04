@@ -149,6 +149,50 @@ public partial class HighLevelSession: IDisposable
         }
     }
 
+    /// <returns>
+    /// A <c>HighLevelCertificateRequest</c> allocated on Rust side.
+    /// </returns>
+    public HighLevelCertificateRequest? PollCertificateRequest()
+    {
+        unsafe
+        {
+            BorrowLease<Raw.HighLevelSession>? selfLease = null;
+            try
+            {
+                selfLease = _diplomatHandle.Lease(BorrowKind.Exclusive);
+                Raw.HighLevelCertificateRequest* result = Raw.HighLevelSession.PollCertificateRequest(selfLease!.Ptr);
+                return result == null ? null : new HighLevelCertificateRequest(result);
+            }
+            finally
+            {
+                selfLease?.Release();
+            }
+        }
+    }
+
+    /// <exception cref="IronRdpException"></exception>
+    public void RespondCertificate(ulong id, bool approve)
+    {
+        unsafe
+        {
+            BorrowLease<Raw.HighLevelSession>? selfLease = null;
+            try
+            {
+                selfLease = _diplomatHandle.Lease(BorrowKind.Exclusive);
+                var result = Raw.HighLevelSession.RespondCertificate(selfLease!.Ptr, id, approve);
+                if (!result.IsOk)
+                {
+                    throw new IronRdpException(new IronRdpError(result.Err));
+                }
+                return;
+            }
+            finally
+            {
+                selfLease?.Release();
+            }
+        }
+    }
+
     /// <exception cref="IronRdpException"></exception>
     public void SendInput(FastPathInputEventIterator events)
     {

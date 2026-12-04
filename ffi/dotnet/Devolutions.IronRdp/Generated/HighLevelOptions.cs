@@ -69,6 +69,46 @@ public partial class HighLevelOptions: IDisposable
         }
     }
 
+    public void DesktopUpdates(bool enabled)
+    {
+        unsafe
+        {
+            BorrowLease<Raw.HighLevelOptions>? selfLease = null;
+            try
+            {
+                selfLease = _diplomatHandle.Lease(BorrowKind.Exclusive);
+                Raw.HighLevelOptions.DesktopUpdates(selfLease!.Ptr, enabled);
+            }
+            finally
+            {
+                selfLease?.Release();
+            }
+        }
+    }
+
+    /// <exception cref="IronRdpException"></exception>
+    public void CertificateTrust(uint timeoutMs)
+    {
+        unsafe
+        {
+            BorrowLease<Raw.HighLevelOptions>? selfLease = null;
+            try
+            {
+                selfLease = _diplomatHandle.Lease(BorrowKind.Exclusive);
+                var result = Raw.HighLevelOptions.CertificateTrust(selfLease!.Ptr, timeoutMs);
+                if (!result.IsOk)
+                {
+                    throw new IronRdpException(new IronRdpError(result.Err));
+                }
+                return;
+            }
+            finally
+            {
+                selfLease?.Release();
+            }
+        }
+    }
+
     /// <exception cref="IronRdpException"></exception>
     public void Audio(bool playback, bool capture, string outputDevice, string inputDevice)
     {

@@ -6,6 +6,7 @@ using Devolutions.IronRdp;
 if (args.Contains("--self-test"))
 {
     SelfTest();
+    await CertificateSelfTest();
     return;
 }
 
@@ -17,6 +18,8 @@ string password = Environment.GetEnvironmentVariable("IRONRDP_PASSWORD")
     ?? throw new InvalidOperationException("Set IRONRDP_PASSWORD");
 ushort port = ushort.Parse(Environment.GetEnvironmentVariable("IRONRDP_PORT") ?? "3389");
 using var options = HighLevelOptions.New();
+if (Enabled("IRONRDP_CERTIFICATE_PROMPT")) options.CertificateTrust(30000);
+options.DesktopUpdates(Enabled("IRONRDP_DIRTY_UPDATES"));
 options.Audio(Enabled("IRONRDP_AUDIO"), Enabled("IRONRDP_MICROPHONE"), "", "");
 if (Enabled("IRONRDP_CAMERAS")) options.Cameras(true);
 if (Enabled("IRONRDP_WEBAUTHN")) options.Webauthn(true, 0);
@@ -27,11 +30,36 @@ var input = InputDatabase.New();
 using var stop = new CancellationTokenSource();
 bool saved = false;
 bool closing = false;
+uint[] framebuffer = [];
+ushort framebufferWidth = 0, framebufferHeight = 0;
 Stopwatch? shutdownTimer = null;
 Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
 
 while (true)
 {
+    using var certificate = session.PollCertificateRequest();
+    if (certificate is not null)
+    {
+        if (stop.IsCancellationRequested)
+        {
+            try { session.RespondCertificate(certificate.Id(), false); }
+            catch (IronRdpException) { }
+            break;
+        }
+        var der = new byte[checked((int)certificate.DerLen())];
+        certificate.CopyDer(der);
+        Console.WriteLine($"Certificate validation failed for {certificate.Endpoint()}: {certificate.Failure()}");
+        Console.WriteLine($"Leaf SHA-256: {Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(der))}");
+        Console.Write("Trust this certificate for this handshake only? Type YES to approve: ");
+        using var promptTimeout = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+        promptTimeout.CancelAfter(TimeSpan.FromSeconds(25));
+        string? answer = null;
+        try { answer = await Console.In.ReadLineAsync(promptTimeout.Token); }
+        catch (OperationCanceledException) { }
+        try { session.RespondCertificate(certificate.Id(), answer == "YES" && !stop.IsCancellationRequested); }
+        catch (IronRdpException) { Console.WriteLine("Certificate request expired or was cancelled"); }
+        if (stop.IsCancellationRequested) break;
+    }
     if (stop.IsCancellationRequested && !closing)
     {
         session.RequestGracefulClose();
@@ -84,6 +112,23 @@ while (true)
                 evt.CopyImage(pixels);
                 SavePpm("desktop.ppm", width, height, pixels);
                 Console.WriteLine($"Saved {width}x{height} desktop to desktop.ppm");
+                saved = true;
+            }
+            break;
+        case HighLevelEventType.DesktopUpdate:
+            var desktopWidth = evt.DesktopWidth();
+            var desktopHeight = evt.DesktopHeight();
+            if (desktopWidth != framebufferWidth || desktopHeight != framebufferHeight)
+            {
+                framebuffer = new uint[checked(desktopWidth * desktopHeight)];
+                framebufferWidth = desktopWidth;
+                framebufferHeight = desktopHeight;
+            }
+            evt.CopyDesktopUpdate(framebuffer, desktopWidth);
+            Console.WriteLine($"Updated [{evt.DesktopLeft()},{evt.DesktopTop()}]-[{evt.DesktopRight()},{evt.DesktopBottom()}]");
+            if (!saved)
+            {
+                SavePpm("desktop.ppm", desktopWidth, desktopHeight, framebuffer);
                 saved = true;
             }
             break;
@@ -170,4 +215,99 @@ static void ExpectFailure(System.Action action)
     try { action(); }
     catch (IronRdpException) { return; }
     throw new Exception("Expected IronRdpException");
+}
+
+static async Task CertificateSelfTest()
+{
+    await CertificateHandshake("default");
+    await CertificateHandshake("approve");
+    await CertificateHandshake("reject");
+    await CertificateHandshake("timeout");
+    await CertificateHandshake("close");
+    await CertificateHandshake("graceful");
+    await CertificateHandshake("dispose");
+    Console.WriteLine("Loopback certificate checks passed");
+}
+
+// oracle: strict verification first, explicit handshake-scoped approval, rejection on close or timeout
+static async Task CertificateHandshake(string mode)
+{
+    using var key = System.Security.Cryptography.RSA.Create(2048);
+    var builder = new System.Security.Cryptography.X509Certificates.CertificateRequest(
+        "CN=localhost", key, System.Security.Cryptography.HashAlgorithmName.SHA256,
+        System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+    using var serverCertificate = builder.CreateSelfSigned(
+        DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
+    using var listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+    ushort port = checked((ushort)((IPEndPoint)listener.LocalEndpoint).Port);
+    using var serverTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+    var server = Task.Run(async () =>
+    {
+        using var peer = await listener.AcceptTcpClientAsync(serverTimeout.Token);
+        using var stream = peer.GetStream();
+        var header = new byte[4];
+        await stream.ReadExactlyAsync(header, serverTimeout.Token);
+        var remaining = new byte[(header[2] << 8 | header[3]) - header.Length];
+        await stream.ReadExactlyAsync(remaining, serverTimeout.Token);
+        byte[] response = [3, 0, 0, 19, 14, 0xd0, 0, 0, 0, 0, 0, 2, 0, 8, 0, 2, 0, 0, 0];
+        await stream.WriteAsync(response, serverTimeout.Token);
+        using var tls = new System.Net.Security.SslStream(stream);
+        try
+        {
+            await tls.AuthenticateAsServerAsync(
+                new System.Net.Security.SslServerAuthenticationOptions { ServerCertificate = serverCertificate },
+                serverTimeout.Token);
+            return true;
+        }
+        catch (Exception error) when (error is System.Security.Authentication.AuthenticationException or IOException)
+        {
+            return false;
+        }
+    });
+
+    using var options = HighLevelOptions.New();
+    if (mode != "default") options.CertificateTrust(mode == "timeout" ? 1000u : 5000u);
+    using var session = HighLevelSession.ConnectWithOptions("127.0.0.1", port, "user", "password", 32, 32, options);
+    var elapsed = Stopwatch.StartNew();
+    HighLevelCertificateRequest? request = null;
+    bool failed = false;
+    while (elapsed.Elapsed < TimeSpan.FromSeconds(5))
+    {
+        request = session.PollCertificateRequest();
+        if (request is not null) break;
+        using var evt = session.Poll(20);
+        if (evt?.EventType == HighLevelEventType.ConnectionFailure)
+        {
+            failed = true;
+            break;
+        }
+    }
+
+    if (mode == "default")
+    {
+        if (!failed || request is not null) throw new Exception("Default trust accepted an untrusted certificate");
+    }
+    else
+    {
+        using (request ?? throw new Exception("Missing certificate request"))
+        {
+            var der = new byte[checked((int)request.DerLen())];
+            request.CopyDer(der);
+            if (!der.SequenceEqual(serverCertificate.RawData) || !request.Endpoint().Contains(port.ToString())
+                || string.IsNullOrWhiteSpace(request.Failure()))
+                throw new Exception("Certificate request payload mismatch");
+            using var pending = session.Poll(30);
+            if (pending is not null) throw new Exception("Unexpected event while certificate verification waits");
+            if (mode == "close") session.Close();
+            else if (mode == "graceful") session.RequestGracefulClose();
+            else if (mode == "dispose") session.Dispose();
+            else if (mode == "timeout") await Task.Delay(1200);
+            else session.RespondCertificate(request.Id(), mode == "approve");
+            if (mode != "dispose") ExpectFailure(() => session.RespondCertificate(request.Id(), true));
+        }
+    }
+    bool accepted = await server.WaitAsync(TimeSpan.FromSeconds(5));
+    if (accepted != (mode == "approve")) throw new Exception($"Unexpected TLS outcome for {mode}");
+    if (mode != "dispose") session.Close();
 }
