@@ -2,6 +2,7 @@ use ironrdp_core::{WriteBuf, other_err};
 use ironrdp_pdu::{PduHint, nego};
 use picky::key::PrivateKey;
 use picky_asn1_x509::{Certificate, ExtensionView, GeneralName, oids};
+use picky_krb::gss_api::{ApplicationTag0, GssApiNegInit, MechType, NegTokenTarg1};
 use sspi::credssp::{self, ClientState, CredSspClient};
 use sspi::generator::{Generator, NetworkRequest};
 use sspi::{Secret, Username};
@@ -118,6 +119,9 @@ pub struct CredsspSequence {
     selected_protocol: nego::SecurityProtocol,
     remote_guard: bool,
     restricted_admin: bool,
+    negotiating: bool,
+    pending_kerberos: Option<bool>,
+    kerberos: Option<bool>,
     #[cfg(feature = "remote-guard")]
     remote_guard_ntlm: bool,
 }
@@ -221,6 +225,11 @@ impl CredsspSequence {
         self.restricted_admin
     }
 
+    /// Reports Kerberos only after this CredSSP exchange completes successfully.
+    pub fn kerberos_authenticated(&self) -> bool {
+        self.is_finished() && self.kerberos == Some(true)
+    }
+
     #[cfg(all(feature = "__test", feature = "remote-guard"))]
     #[doc(hidden)]
     pub fn __test_is_finished(&self) -> bool {
@@ -270,6 +279,22 @@ impl CredsspSequence {
         delegation: Delegation,
     ) -> ConnectorResult<(Self, credssp::TsRequest)> {
         let remote_guard = delegation == Delegation::RemoteGuard;
+        if matches!(credentials, Credentials::SmartCard { .. })
+            && !matches!(
+                protocol,
+                nego::SecurityProtocol::HYBRID | nego::SecurityProtocol::HYBRID_EX
+            )
+        {
+            return Err(general_err!("smart card authentication requires CredSSP"));
+        }
+        let auth = if matches!(credentials, Credentials::SmartCard { .. }) {
+            match auth {
+                CredsspAuth::Negotiate(config) | CredsspAuth::Kerberos(config) => CredsspAuth::Kerberos(config),
+                CredsspAuth::Ntlm => CredsspAuth::Kerberos(None),
+            }
+        } else {
+            auth
+        };
         if remote_guard
             && !matches!(
                 &auth,
@@ -298,8 +323,26 @@ impl CredsspSequence {
                 Some(config) => {
                     let cert: Certificate = picky_asn1_der::from_bytes(&config.certificate)
                         .map_err(|_e| general_err!("can't parse certificate"))?;
-                    let key = PrivateKey::from_pkcs1(&config.private_key)
-                        .map_err(|_e| general_err!("can't parse private key"))?;
+                    let (private_key, scard_type) = match &config.private_key {
+                        Some(key) => (
+                            Some(
+                                PrivateKey::from_pkcs1(key)
+                                    .map_err(|_e| general_err!("can't parse private key"))?
+                                    .into(),
+                            ),
+                            sspi::SmartCardType::Emulated {
+                                scard_pin: Secret::new(pin.as_bytes().to_vec()),
+                            },
+                        ),
+                        #[cfg(target_os = "windows")]
+                        // UNTESTED: native PIN authentication must use the card without exporting its key.
+                        // Verify sign-in with a physical Windows card and domain KDC when changing this selection.
+                        None => (None, sspi::SmartCardType::WindowsNative),
+                        #[cfg(not(target_os = "windows"))]
+                        None => {
+                            return Err(general_err!("smart card without a private key requires Windows"));
+                        }
+                    };
                     let identity = sspi::SmartCardIdentity {
                         username: extract_user_principal_name(&cert)
                             .or_else(|| extract_user_name(&cert))
@@ -310,10 +353,8 @@ impl CredsspSequence {
                         container_name: Some(config.container_name.clone()),
                         csp_name: config.csp_name.clone(),
                         pin: pin.as_bytes().to_vec().into(),
-                        private_key: Some(key.into()),
-                        scard_type: sspi::SmartCardType::Emulated {
-                            scard_pin: Secret::new(pin.as_bytes().to_vec()),
-                        },
+                        private_key,
+                        scard_type,
                     };
                     sspi::Credentials::SmartCard(Box::new(identity))
                 }
@@ -328,6 +369,7 @@ impl CredsspSequence {
         let service_principal_name = format!("TERMSRV/{}", &server_name);
 
         let kerberos_only = matches!(auth, CredsspAuth::Kerberos(_));
+        let negotiating = !matches!(auth, CredsspAuth::Ntlm);
         let client_mode = match auth {
             CredsspAuth::Ntlm => credssp::ClientMode::Ntlm(sspi::ntlm::NtlmConfig::default()),
             CredsspAuth::Negotiate(kerberos_config) | CredsspAuth::Kerberos(kerberos_config) => {
@@ -369,6 +411,9 @@ impl CredsspSequence {
             selected_protocol: protocol,
             remote_guard,
             restricted_admin: delegation == Delegation::None,
+            negotiating,
+            pending_kerberos: None,
+            kerberos: None,
             #[cfg(feature = "remote-guard")]
             remote_guard_ntlm: false,
         };
@@ -402,6 +447,7 @@ impl CredsspSequence {
                         Ok(None)
                     }
                     credssp::EarlyUserAuthResult::AccessDenied => {
+                        self.state = CredsspState::Failed;
                         Err(ConnectorError::new("CredSSP", ConnectorErrorKind::AccessDenied))
                     }
                 }
@@ -413,6 +459,17 @@ impl CredsspSequence {
     }
 
     pub fn process_ts_request(&mut self, request: credssp::TsRequest) -> CredsspProcessGenerator<'_> {
+        // SSPI accepts supportedMech while negotiation is in progress.
+        self.pending_kerberos = if self.negotiating {
+            request
+                .nego_tokens
+                .as_deref()
+                .and_then(|token| picky_asn1_der::from_bytes::<NegTokenTarg1>(token).ok())
+                .and_then(|token| token.0.supported_mech.0)
+                .map(|mech| is_kerberos_mechanism(&mech.0))
+        } else {
+            None
+        };
         self.client.process(request)
     }
 
@@ -433,6 +490,27 @@ impl CredsspSequence {
 
                 debug!(message = ?ts_request_from_client, "Send");
 
+                if self.negotiating && self.kerberos.is_none() {
+                    self.kerberos = ts_request_from_client
+                        .nego_tokens
+                        .as_deref()
+                        .and_then(|token| picky_asn1_der::from_bytes::<ApplicationTag0<GssApiNegInit>>(token).ok())
+                        .and_then(|token| token.0.neg_token_init.0.mech_types.0)
+                        .and_then(|mechanisms| mechanisms.0.0.into_iter().next())
+                        .map(|mech| is_kerberos_mechanism(&mech));
+                }
+                if let Some(kerberos) = self.pending_kerberos.take() {
+                    self.kerberos = Some(kerberos);
+                }
+                let verifying_mic = ts_request_from_client
+                    .nego_tokens
+                    .as_deref()
+                    .and_then(|token| picky_asn1_der::from_bytes::<NegTokenTarg1>(token).ok())
+                    .is_some_and(|token| token.0.mech_list_mic.0.is_some());
+                // SSPI ignores supportedMech during MIC verification and after public-key binding.
+                if verifying_mic || ts_request_from_client.pub_key_auth.is_some() {
+                    self.negotiating = false;
+                }
                 let written = write_credssp_request(ts_request_from_client, output)?;
 
                 Ok((Written::from_size(written)?, next_state))
@@ -446,6 +524,10 @@ impl CredsspSequence {
 
         Ok(size)
     }
+}
+
+fn is_kerberos_mechanism(mechanism: &MechType) -> bool {
+    mechanism.0 == oids::krb5() || mechanism.0 == oids::ms_krb5() || mechanism.0 == oids::iakerb5()
 }
 
 fn extract_user_name(cert: &Certificate) -> Option<String> {
