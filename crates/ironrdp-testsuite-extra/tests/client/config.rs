@@ -1959,6 +1959,62 @@ fn hvsocket_rejects_a_server_address_that_is_not_a_vm_id() {
     assert!(format!("{error:#}").contains("VM ID"), "{error:#}");
 }
 
+/// WSLGd's `WSL2_SHARED_MEMORY_OB_DIRECTORY`, which it passes to msrdc as `/wslgsharedmemorypath:`. Object names
+/// are case-sensitive here, so the VM ID's case must reach the client unchanged.
+#[cfg(windows)]
+const WSLG_SHARED_MEMORY_DIRECTORY: &str = r"WSL\{932101F1-54bf-4DE3-8c76-29aadf8b8b10}\wslg";
+
+// oracle: reference microsoft/wslg@6942bb534b53:WSLGd/main.cpp
+#[cfg(windows)]
+#[test]
+fn viewer_wslg_shared_memory_path_reaches_the_client_unchanged() {
+    let config = parse_config_from_rdp(
+        &wslg_launch_rdp(),
+        &["--wslg-shared-memory-path", WSLG_SHARED_MEMORY_DIRECTORY],
+    );
+
+    assert_eq!(
+        config.properties().wslg_shared_memory_path(),
+        Some(WSLG_SHARED_MEMORY_DIRECTORY)
+    );
+    // The client opens the graphics redirection channel only for RemoteApp sessions.
+    assert_eq!(config.properties().remote_application_mode(), Some(true));
+}
+
+// oracle: mutant the property-override parser splitting the value on `\` or `:`, or dropping `{}`
+#[cfg(windows)]
+#[test]
+fn viewer_wslg_shared_memory_path_property_override_reaches_the_client_unchanged() {
+    let config = parse_config_from_rdp(
+        &wslg_launch_rdp(),
+        &[
+            "--prop",
+            &format!("wslgsharedmemorypath:s:{WSLG_SHARED_MEMORY_DIRECTORY}"),
+        ],
+    );
+
+    assert_eq!(
+        config.properties().wslg_shared_memory_path(),
+        Some(WSLG_SHARED_MEMORY_DIRECTORY)
+    );
+}
+
+// oracle: mutant the flag silently ignored in RPC mode, where the agent's connect properties configure the session
+#[cfg(windows)]
+#[test]
+fn viewer_rpc_mode_rejects_wslg_shared_memory_path() {
+    let Err(error) = ViewerConfig::parse_from([
+        "ironrdp-viewer",
+        "--rpc",
+        "--wslg-shared-memory-path",
+        WSLG_SHARED_MEMORY_DIRECTORY,
+    ]) else {
+        panic!("--rpc takes the path from the connect properties");
+    };
+
+    assert!(format!("{error:#}").contains("wslgsharedmemorypath"), "{error:#}");
+}
+
 #[cfg(windows)]
 #[test]
 fn selecting_another_transport_drops_the_hvsocket_properties() {

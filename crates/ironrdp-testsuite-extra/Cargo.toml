@@ -35,7 +35,7 @@ ironrdp-async.path = "../ironrdp-async"
 ironrdp-agent.path = "../ironrdp-agent"
 ironrdp-daemon.path = "../ironrdp-daemon"
 ironrdp-bulk.path = "../ironrdp-bulk"
-ironrdp-client = { path = "../ironrdp-client", features = ["__test", "camera", "cloud", "core-input", "entra-auth", "gateway", "multipoint", "rustls", "sound", "telemetry", "text-input", "udp", "usb", "video"] }
+ironrdp-client = { path = "../ironrdp-client", features = ["__test", "camera", "cloud", "core-input", "entra-auth", "gateway", "multipoint", "rustls", "sound", "telemetry", "text-input", "udp", "usb", "video", "wslg"] }
 ironrdp-connector = { path = "../ironrdp-connector", features = ["__test"] }
 ironrdp-core.path = "../ironrdp-core"
 ironrdp-dvc.path = "../ironrdp-dvc"
@@ -96,6 +96,7 @@ ironrdp-cliprdr.path = "../ironrdp-cliprdr"
 ironrdp-cliprdr-native = { path = "../ironrdp-cliprdr-native", features = ["__test"] }
 
 [target.'cfg(windows)'.dev-dependencies]
+ironrdp-gfxredir.path = "../ironrdp-gfxredir"
 ironrdp-rdpei.path = "../ironrdp-rdpei"
 ironrdp-rdpei-native = { path = "../ironrdp-rdpei-native", features = ["__test"] }
 ironrdp-cliprdr = { path = "../ironrdp-cliprdr", features = ["__test"] }

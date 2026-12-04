@@ -64,6 +64,17 @@ pub fn __test_check_target_certificate(
     rdp::__test_check_target_certificate(config, certificate)
 }
 
+/// The backend a RemoteApp session gives the graphics redirection channel when `wslgsharedmemorypath` names
+/// `directory`: it maps pool sections inside that object directory and defers window surface updates to `output`.
+#[cfg(all(windows, feature = "wslg", feature = "__test"))]
+#[doc(hidden)]
+pub fn __test_wslg_presenter(
+    directory: &str,
+    output: output_channel::OutputEventSender,
+) -> Box<dyn ironrdp_gfxredir::GfxRedirBackend> {
+    Box::new(wslg::SharedMemoryPresenter::new(directory.to_owned(), output))
+}
+
 #[cfg(feature = "__test")]
 #[doc(hidden)]
 pub fn __test_reconnect_through_broker(config: &mut config::Config) -> bool {
