@@ -55,6 +55,8 @@ Pin state, horizontal position and width are remembered between runs.
 
 Drag the title to move it, either end to resize it, or downward to restore and drag the session window when Windows window arrangement is enabled.
 The pin's tooltip names what a click will do.
+High-contrast interaction inverts the system window/text colors, and Windows 10 adds a one-pixel border on the sides and bottom.
+The bar disables its class shadow in high contrast and remote Windows sessions.
 
 **Ctrl+Alt+Home** focuses the bar, **Tab** and **Shift+Tab** cycle its buttons, and **Escape** returns to the session without leaving full screen.
 **Ctrl+Alt+Break** toggles full screen.
@@ -165,7 +167,8 @@ The help and explanatory text is written for this project.
 - A session on several monitors, a remote desktop gateway and audio capture are passed to the control as asked, and only the single-monitor, direct-connection and playback paths were exercised.
 - The connection bar is a window of the client with the IronRDP control, and a window of the control with the Windows control.
 - The client's bar does not offer authentication details, USB devices, legacy remote actions, touch-specific sizing or RTL layouts.
-  Its high-contrast colors follow the system, but it does not reproduce the native selected-state inversion or pre-Windows-11 border.
+  Buttons have accessible names; the pin names its pinned/unpinned state but does not expose UI Automation's TogglePattern.
+  Windows 10 rendering, compositor shadows and live system-theme transitions remain unverified.
   Native and Rustolonia glyphs and font rasterization differ.
 - The pin's persistence was verified with the IronRDP control only, and the pin of the Windows control's bar was not tried.
   Of that bar's buttons, restore and minimize were seen to leave full screen and to minimize the window.

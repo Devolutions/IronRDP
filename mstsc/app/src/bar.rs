@@ -113,10 +113,11 @@ struct Layout {
     inset: f64,
     icon: f64,
     text_inset: f64,
+    border: f64,
 }
 
 impl Layout {
-    fn new(width: i32, scale: f64) -> Self {
+    fn new(width: i32, scale: f64, border: i32) -> Self {
         let metrics = Metrics::at(scale);
         Self {
             width: f64::from(width) / scale,
@@ -126,7 +127,12 @@ impl Layout {
             inset: f64::from(END_PANEL) / scale,
             icon: f64::from(metrics.height / 2) / scale,
             text_inset: f64::from(metrics.text_inset) / scale,
+            border: f64::from(border) / scale,
         }
+    }
+
+    fn window_height(self) -> f64 {
+        self.height + self.border
     }
 }
 
@@ -274,6 +280,7 @@ pub(crate) struct Bar {
     focused: Signal<bool>,
     layout: Signal<Layout>,
     scale: Cell<f64>,
+    border: i32,
     navigation: Navigation,
     drag: Cell<Option<Drag>>,
     controls: bool,
@@ -303,8 +310,11 @@ impl Bar {
             );
             None
         });
-        let (position, size) = restored_placement(monitor, scale, saved);
-        let dimensions = Layout::new(size.0, scale);
+        let border =
+            i32::from(win::legacy_bar_border().map_err(|error| rustolonia::Error::InvalidValue(error.message()))?);
+        let (position, mut size) = restored_placement(monitor, scale, saved);
+        size.1 += border;
+        let dimensions = Layout::new(size.0, scale, border);
         let layout = shell.scope.signal(dimensions);
         let buttons = core::array::from_fn(|_| shell.scope.node_ref::<Button>());
         let current = Rc::new(Cell::new(0usize));
@@ -334,10 +344,10 @@ impl Bar {
             .show_activated(false)
             .window_decorations(WindowDecorations::None)
             // Apply the frameless style before sizing, and replace the system's minimum track height.
-            .min_height(dimensions.height)
-            .max_height(dimensions.height)
+            .min_height(dimensions.window_height())
+            .max_height(dimensions.window_height())
             .width(dimensions.width)
-            .height(dimensions.height)
+            .height(dimensions.window_height())
             .on_got_focus(move |_| focused.set(true))
             .on_lost_focus(move |_| focused.set(false))
             .on_key_down(move |args: &mut ControlKeyDownEventArgs| -> rustolonia::Result<()> {
@@ -353,11 +363,12 @@ impl Bar {
                         key_mode.set(true);
                         let backward = args.key_modifiers.contains(KeyModifiers::SHIFT);
                         let start = key_current.get();
-                        for offset in 1..=buttons.len() {
+                        let count = buttons.len();
+                        for offset in 1..=count {
                             let index = if backward {
-                                (start + buttons.len() - offset) % buttons.len()
+                                (start + count - offset) % count
                             } else {
-                                (start + offset) % buttons.len()
+                                (start + offset) % count
                             };
                             if let Some(button) = buttons[index].get()
                                 && button.is_visible()?
@@ -393,6 +404,7 @@ impl Bar {
             focused,
             layout,
             scale: Cell::new(scale),
+            border,
             navigation,
             drag: Cell::new(None),
             controls,
@@ -411,12 +423,13 @@ impl Bar {
         self.drag.set(None);
         win::release_mouse(self.handle).map_err(|error| rustolonia::Error::InvalidValue(error.message()))?;
         let saved = Some((self.autohide.position.get().0, self.autohide.size.get().0));
-        let (position, size) = restored_placement(monitor, scale, saved);
-        let layout = Layout::new(size.0, scale);
-        self.window.set_min_height(layout.height)?;
-        self.window.set_max_height(layout.height)?;
+        let (position, mut size) = restored_placement(monitor, scale, saved);
+        size.1 += self.border;
+        let layout = Layout::new(size.0, scale, self.border);
+        self.window.set_min_height(layout.window_height())?;
+        self.window.set_max_height(layout.window_height())?;
         self.window.set_width(layout.width)?;
-        self.window.set_height(layout.height)?;
+        self.window.set_height(layout.window_height())?;
         self.window.set_position(PixelPoint::from(position))?;
         win::size_bar(self.handle, size).map_err(|error| rustolonia::Error::InvalidValue(error.message()))?;
         self.layout.set(layout);
@@ -430,7 +443,14 @@ impl Bar {
         self.window.show_with_window(owner)?;
         win::size_bar(self.handle, self.autohide.size.get())
             .map_err(|error| rustolonia::Error::InvalidValue(error.message()))?;
-        win::round_bar(self.handle).map_err(|error| rustolonia::Error::InvalidValue(error.message()))?;
+        if self.border == 0 {
+            win::round_bar(self.handle).map_err(|error| rustolonia::Error::InvalidValue(error.message()))?;
+        }
+        let owner = scope.platform_handle(owner).and_then(|handle| {
+            win::hwnd_from(handle).ok_or_else(|| rustolonia::Error::InvalidValue("bar owner has no HWND".into()))
+        })?;
+        win::shadow_bar(self.handle, owner, self.colors.get().high_contrast)
+            .map_err(|error| rustolonia::Error::InvalidValue(error.message()))?;
         scope.set_topmost(&self.window, true)?;
         self.autohide.shown(Instant::now());
         Ok(())
@@ -460,6 +480,11 @@ impl Bar {
         }
         self.theme_checked.set(now);
         let colors = win::bar_colors().map_err(|error| rustolonia::Error::InvalidValue(error.message()))?;
+        let owner = shell
+            .window_handle()
+            .ok_or_else(|| rustolonia::Error::InvalidValue("bar owner has no HWND".into()))?;
+        win::shadow_bar(self.handle, owner, colors.high_contrast)
+            .map_err(|error| rustolonia::Error::InvalidValue(error.message()))?;
         if colors == self.colors.get() {
             return Ok(());
         }
@@ -554,13 +579,13 @@ impl Bar {
                     return Ok(Action::PullDown(pointer));
                 }
                 let monitor = self.autohide.monitor.get();
-                let minimum = (height * 14).min(monitor.right - monitor.left);
+                let minimum = (Metrics::at(self.scale.get()).height * 14).min(monitor.right - monitor.left);
                 let Some((left, width)) = drag.geometry(pointer.0, monitor, minimum) else {
                     return Ok(Action::Handled);
                 };
                 let position = (left, monitor.top);
                 let size = (width, height);
-                let layout = Layout::new(width, self.scale.get());
+                let layout = Layout::new(width, self.scale.get(), self.border);
                 self.layout.set(layout);
                 self.window.set_width(layout.width).map_err(|error| error.to_string())?;
                 self.window
@@ -599,7 +624,7 @@ impl Bar {
         if !((0..width).contains(&point.0) && (0..height).contains(&point.1)) {
             return None;
         }
-        let button = height * 3 / 2;
+        let button = Metrics::at(self.scale.get()).height * 3 / 2;
         let left_count = if !self.controls {
             0
         } else if self.network.get_untracked().is_some() {
@@ -703,8 +728,8 @@ fn glyph_button(
     glyph: BarGlyph,
     tip: &str,
     action: impl Fn() + 'static,
-    ink: Color,
 ) -> El<Button> {
+    // ContentControlAutomationPeer uses the first content TextBlock as the button's accessible name.
     button(scope, layout, index, action)
         .tool_tip_tip(tip.to_owned())
         .rsx_child(
@@ -713,7 +738,7 @@ fn glyph_button(
                 .height(scope.memo(move || layout.get().icon))
                 .horizontal_alignment(HorizontalAlignment::Center)
                 .vertical_alignment(VerticalAlignment::Center)
-                .child(bar_glyph(glyph, ink)),
+                .child(bar_glyph(glyph).child(TextBlock::el().text(tip.to_owned()).is_visible(false))),
         )
 }
 
@@ -764,8 +789,14 @@ fn content(
             .vertical_alignment(VerticalAlignment::Center)
             .rsx_child(Show::when_else(
                 pinned,
-                move || bar_glyph(BarGlyph::Unpin, ink),
-                move || bar_glyph(BarGlyph::Pin, ink),
+                move || {
+                    bar_glyph(BarGlyph::Unpin)
+                        .child(TextBlock::el().text("Pin connection bar (pinned)").is_visible(false))
+                },
+                move || {
+                    bar_glyph(BarGlyph::Pin)
+                        .child(TextBlock::el().text("Pin connection bar (unpinned)").is_visible(false))
+                },
             )),
     );
     let focus = |button: El<Button>, index: usize| {
@@ -794,12 +825,22 @@ fn content(
             Viewbox::el()
                 .width(scope.memo(move || layout.get().icon))
                 .height(scope.memo(move || layout.get().icon))
-                .child(quality_glyph(scope, quality, ink)),
+                .child(quality_glyph(scope, quality).child(TextBlock::el().text(quality_tip).is_visible(false))),
         );
     Canvas::el()
         .width(scope.memo(move || layout.get().width))
-        .height(scope.memo(move || layout.get().height))
+        .height(scope.memo(move || layout.get().window_height()))
         .background(Color::from_argb_u32(colors.background))
+        .child(
+            Border::el()
+                .width(scope.memo(move || layout.get().width))
+                .height(scope.memo(move || layout.get().window_height()))
+                .border_brush(Color::from_argb_u32(colors.border))
+                .border_thickness(scope.memo(move || {
+                    let border = layout.get().border;
+                    rustolonia::Thickness::new(border, 0.0, border, border)
+                })),
+        )
         .child(focus(pin, 0))
         .child(focus(quality_button, 1))
         .child(
@@ -827,16 +868,8 @@ fn content(
                 ),
         )
         .child(focus(
-            glyph_button(
-                scope,
-                layout,
-                1,
-                BarGlyph::Minimize,
-                "Minimize",
-                on(Shell::minimize),
-                ink,
-            )
-            .name(String::from("MinimizeSession")),
+            glyph_button(scope, layout, 1, BarGlyph::Minimize, "Minimize", on(Shell::minimize))
+                .name(String::from("MinimizeSession")),
             2,
         ))
         .child(focus(
@@ -847,7 +880,6 @@ fn content(
                 BarGlyph::Restore,
                 "Restore",
                 on(Shell::leave_full_screen),
-                ink,
             )
             .name(String::from("RestoreSession")),
             3,
@@ -860,7 +892,6 @@ fn content(
                 BarGlyph::Close,
                 "Close",
                 on(Shell::confirm_disconnect),
-                ink,
             )
             .class("close")
             .name(String::from("CloseSession")),
@@ -877,16 +908,21 @@ fn styles(colors: win::BarColors) -> [Style; 6] {
             .border_thickness(0.0)
             .corner_radius(0.0)
             .background(Color::from_argb_u32(colors.background))
+            .foreground(Color::from_argb_u32(colors.foreground))
             .border_brush(Color::from_argb_u32(colors.foreground)),
-        Style::select("Button.bar:pointerover /template/ ContentPresenter#PART_ContentPresenter")
-            .background(Color::from_argb_u32(colors.hover)),
-        Style::select("Button.bar:pressed /template/ ContentPresenter#PART_ContentPresenter")
-            .background(Color::from_argb_u32(colors.pressed)),
+        Style::select("Button.bar:pointerover")
+            .background(Color::from_argb_u32(colors.hover))
+            .foreground(Color::from_argb_u32(colors.hover_foreground)),
+        Style::select("Button.bar:pressed")
+            .background(Color::from_argb_u32(colors.pressed))
+            .foreground(Color::from_argb_u32(colors.pressed_foreground)),
         Style::select("Button.bar:focus-visible").border_thickness(1.0),
-        Style::select("Button.bar.close:pointerover /template/ ContentPresenter#PART_ContentPresenter")
-            .background(Color::from_argb_u32(colors.close)),
-        Style::select("Button.bar.close:pressed /template/ ContentPresenter#PART_ContentPresenter")
-            .background(Color::from_argb_u32(colors.close)),
+        Style::select("Button.bar.close:pointerover")
+            .background(Color::from_argb_u32(colors.close))
+            .foreground(Color::from_argb_u32(colors.close_foreground)),
+        Style::select("Button.bar.close:pressed")
+            .background(Color::from_argb_u32(colors.close))
+            .foreground(Color::from_argb_u32(colors.close_pressed_foreground)),
     ]
 }
 

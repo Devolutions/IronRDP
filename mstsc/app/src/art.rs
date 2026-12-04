@@ -2,7 +2,7 @@
 //!
 //! Every glyph is an original drawing in a small coordinate space and is scaled by a viewbox.
 
-use rustolonia::{Canvas, Color, El, Ellipse, Paint, Path, Stretch, Viewbox, color};
+use rustolonia::{Canvas, Color, El, Ellipse, Paint, Path, PathIcon, Stretch, Viewbox, color};
 
 const GLYPH_SPACE: f64 = 64.0;
 
@@ -216,32 +216,75 @@ pub(crate) enum BarGlyph {
     Close,
 }
 
-pub(crate) fn bar_glyph(glyph: BarGlyph, ink: Color) -> El<Canvas> {
+fn bar_shape(data: &'static str, left: f64, top: f64, width: f64, height: f64) -> El<PathIcon> {
+    PathIcon::el()
+        .data(data)
+        .canvas_left(left)
+        .canvas_top(top)
+        .width(width)
+        .height(height)
+}
+
+pub(crate) fn bar_glyph(glyph: BarGlyph) -> El<Canvas> {
+    // Filled outlines inherit the button's interaction colors through PathIcon.Foreground.
     let canvas = Canvas::el().width(12.0).height(12.0);
     match glyph {
-        BarGlyph::Pin => canvas.child(shape("M3,1 H9 V5 L11,7 H1 L3,5 Z M6,7 V11", None, Some(ink), 1.2)),
-        BarGlyph::Unpin => canvas
-            .child(shape("M3,1 H9 V5 L11,7 H1 L3,5 Z", Some(ink), Some(ink), 1.2))
-            .child(shape("M6,7 V11", None, Some(ink), 1.2)),
-        BarGlyph::Minimize => canvas.child(shape("M1.5,9.5 H10.5", None, Some(ink), 1.4)),
+        BarGlyph::Pin | BarGlyph::Unpin => {
+            let head = match glyph {
+                BarGlyph::Pin => {
+                    "F1 M2.8485,0 L10.0485,0 L10.0485,4.3515 L12.8971,7.2 L0,7.2 L2.8485,4.3515 Z M4.0485,4.8485 L2.8971,6 L10,6 L8.8485,4.8485 L8.8485,1.2 L4.0485,1.2 Z"
+                }
+                _ => "M2.8485,0 L10.0485,0 L10.0485,4.3515 L12.8971,7.2 L0,7.2 L2.8485,4.3515 Z",
+            };
+            canvas
+                .child(bar_shape(head, -0.4485, 0.4, 12.8971, 7.2))
+                .child(bar_shape("M0,0 H1.2 V4 H0 Z", 5.4, 7.0, 1.2, 4.0))
+        }
+        BarGlyph::Minimize => canvas.child(bar_shape("M0,0 H9 V1.4 H0 Z", 1.5, 8.8, 9.0, 1.4)),
         BarGlyph::Restore => canvas
-            .child(shape("M1.5,3.5 H8.5 V10.5 H1.5 Z", None, Some(ink), 1.2))
-            .child(shape("M3.5,3.5 V1.5 H10.5 V8.5 H8.5", None, Some(ink), 1.2)),
-        BarGlyph::Close => canvas.child(shape("M2,2 L10,10 M10,2 L2,10", None, Some(ink), 1.4)),
+            .child(bar_shape(
+                "F1 M0,0 H8.2 V8.2 H0 Z M1.2,7 H7 V1.2 H1.2 Z",
+                0.9,
+                2.9,
+                8.2,
+                8.2,
+            ))
+            .child(bar_shape(
+                "M0,2.6 V0 H8.2 V8.2 H5.6 V7 H7 V1.2 H1.2 V2.6 Z",
+                2.9,
+                0.9,
+                8.2,
+                8.2,
+            )),
+        BarGlyph::Close => canvas
+            .child(bar_shape(
+                "M0.9899,0 L8.9899,8 L8,8.9899 L0,0.9899 Z",
+                1.505,
+                1.505,
+                8.9899,
+                8.9899,
+            ))
+            .child(bar_shape(
+                "M8.9899,0.9899 L0.9899,8.9899 L0,8 L8,0 Z",
+                1.505,
+                1.505,
+                8.9899,
+                8.9899,
+            )),
     }
 }
 
-pub(crate) fn quality_glyph(scope: &rustolonia::AppScope, level: rustolonia::Memo<u32>, ink: Color) -> El<Canvas> {
+pub(crate) fn quality_glyph(scope: &rustolonia::AppScope, level: rustolonia::Memo<u32>) -> El<Canvas> {
     let mut canvas = Canvas::el().width(12.0).height(12.0);
     for index in 0..4u32 {
         let height = 3.0 + f64::from(index) * 2.5;
         canvas = canvas.child(
-            rustolonia::Rectangle::el()
+            PathIcon::el()
+                .data(format!("M0,0 H2 V{height} H0 Z"))
                 .width(2.0)
                 .height(height)
                 .canvas_left(f64::from(index) * 3.0)
                 .canvas_top(12.0 - height)
-                .fill(solid(ink))
                 .opacity(scope.memo(move || if index < level.get() { 1.0 } else { 0.2 })),
         );
     }

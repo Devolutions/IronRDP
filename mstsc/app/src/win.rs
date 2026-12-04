@@ -408,8 +408,64 @@ pub(crate) struct BarColors {
     pub(crate) background: u32,
     pub(crate) foreground: u32,
     pub(crate) hover: u32,
+    pub(crate) hover_foreground: u32,
     pub(crate) pressed: u32,
+    pub(crate) pressed_foreground: u32,
     pub(crate) close: u32,
+    pub(crate) close_foreground: u32,
+    pub(crate) close_pressed_foreground: u32,
+    pub(crate) high_contrast: bool,
+    pub(crate) border: u32,
+}
+
+impl BarColors {
+    fn high_contrast(background: u32, foreground: u32) -> Self {
+        Self {
+            background,
+            foreground,
+            hover: foreground,
+            hover_foreground: background,
+            pressed: foreground,
+            pressed_foreground: background,
+            close: foreground,
+            close_foreground: background,
+            close_pressed_foreground: background,
+            high_contrast: true,
+            border: foreground,
+        }
+    }
+
+    fn themed(dark: bool, border: u32) -> Self {
+        if dark {
+            Self {
+                background: 0xFF20_2020,
+                foreground: 0xFFFF_FFFF,
+                hover: 0xFF32_3130,
+                hover_foreground: 0xFFFF_FFFF,
+                pressed: 0xFF29_2827,
+                pressed_foreground: 0xFFD2_D0CE,
+                close: 0xFFC4_2B1C,
+                close_foreground: 0xFFFF_FFFF,
+                close_pressed_foreground: 0xFFD2_D0CE,
+                high_contrast: false,
+                border,
+            }
+        } else {
+            Self {
+                background: 0xFFF3_F3F3,
+                foreground: 0xFF16_1514,
+                hover: 0xFFED_EBE9,
+                hover_foreground: 0xFF16_1514,
+                pressed: 0xFFED_EBE9,
+                pressed_foreground: 0xFF60_5E5C,
+                close: 0xFFC4_2B1C,
+                close_foreground: 0xFFFF_FFFF,
+                close_pressed_foreground: 0xFFD2_D0CE,
+                high_contrast: false,
+                border,
+            }
+        }
+    }
 }
 
 pub(crate) fn bar_colors() -> Result<BarColors> {
@@ -431,44 +487,93 @@ pub(crate) fn bar_colors() -> Result<BarColors> {
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         )?;
     }
+    let rgb = |value: u32| 0xFF00_0000 | ((value & 0xFF) << 16) | (value & 0xFF00) | ((value >> 16) & 0xFF);
+    let [background, border] = [COLOR_WINDOW, COLOR_WINDOWTEXT].map(|index| {
+        // SAFETY: this is a defined system color index.
+        rgb(unsafe { GetSysColor(index) })
+    });
     if contrast.dwFlags.contains(HCF_HIGHCONTRASTON) {
-        let rgb = |value: u32| 0xFF00_0000 | ((value & 0xFF) << 16) | (value & 0xFF00) | ((value >> 16) & 0xFF);
-        let [background, foreground] = [COLOR_WINDOW, COLOR_WINDOWTEXT].map(|index| {
-            // SAFETY: this is a defined system color index.
-            rgb(unsafe { GetSysColor(index) })
-        });
-        return Ok(BarColors {
-            background,
-            foreground,
-            hover: background,
-            pressed: background,
-            close: background,
-        });
+        return Ok(BarColors::high_contrast(background, border));
     }
     let foreground = UISettings::new()?.GetColorValue(UIColorType::Foreground)?;
-    Ok(
-        if 384 < u16::from(foreground.R) + u16::from(foreground.G) + u16::from(foreground.B) {
-            BarColors {
-                background: 0xFF20_2020,
-                foreground: 0xFFFF_FFFF,
-                hover: 0xFF32_3130,
-                pressed: 0xFF29_2827,
-                close: 0xFFC4_2B1C,
-            }
-        } else {
-            BarColors {
-                background: 0xFFF3_F3F3,
-                foreground: 0xFF16_1514,
-                hover: 0xFFED_EBE9,
-                pressed: 0xFFE1_DFDD,
-                close: 0xFFC4_2B1C,
-            }
-        },
-    )
+    Ok(BarColors::themed(
+        384 < u16::from(foreground.R) + u16::from(foreground.G) + u16::from(foreground.B),
+        border,
+    ))
+}
+
+pub(crate) fn legacy_bar_border() -> Result<bool> {
+    // UNTESTED: Check the legacy frame on Windows 10; injected policy checks do not verify its compositor.
+    use windows::Win32::System::SystemInformation::{GetVersionExW, OSVERSIONINFOW};
+    let mut version = OSVERSIONINFOW {
+        dwOSVersionInfoSize: u32::try_from(size_of::<OSVERSIONINFOW>()).expect("structure size fits u32"),
+        ..Default::default()
+    };
+    // The executable manifest declares Windows 10 compatibility so this reports the actual build.
+    // SAFETY: the initialized structure has the required size and is valid for writes.
+    unsafe { GetVersionExW(&mut version)? };
+    Ok(version.dwMajorVersion < 10 || (version.dwMajorVersion == 10 && version.dwBuildNumber < 22000))
+}
+
+pub(crate) fn shadow_bar(window: HWND, owner: HWND, high_contrast: bool) -> Result<()> {
+    // UNTESTED: Class-style changes must draw the right shadow; check local, remote and high-contrast compositors.
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CS_DROPSHADOW, GCL_STYLE, GCW_ATOM, GetClassLongPtrW, IsWindowVisible, SM_REMOTESESSION, SW_HIDE,
+        SW_SHOWNOACTIVATE, SetClassLongPtrW,
+    };
+    // Avalonia gives each window its own class; refuse to change a class shared with the owner.
+    let class_of = |window| {
+        // SAFETY: the caller supplies a live window in this process.
+        unsafe { GetClassLongPtrW(window, GCW_ATOM) }
+    };
+    let (bar_class, owner_class) = (class_of(window), class_of(owner));
+    if bar_class == 0 || owner_class == 0 || bar_class == owner_class {
+        return Err(E_INVALIDARG.into());
+    }
+    // SAFETY: querying this system metric has no preconditions.
+    let remote = unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0;
+    // SAFETY: the bar has a live, per-window class.
+    let style = unsafe { GetClassLongPtrW(window, GCL_STYLE) };
+    let shadow = usize::try_from(CS_DROPSHADOW.0).expect("class style fits usize");
+    let next = if high_contrast || remote {
+        style & !shadow
+    } else {
+        style | shadow
+    };
+    if next == style {
+        return Ok(());
+    }
+    // SAFETY: the bar is a live window in this process.
+    let visible = unsafe { IsWindowVisible(window).as_bool() };
+    if visible {
+        // SAFETY: only this bar is hidden.
+        _ = unsafe { ShowWindow(window, SW_HIDE) };
+    }
+    // SAFETY: setting this thread's error value has no preconditions.
+    unsafe { SetLastError(WIN32_ERROR(0)) };
+    // SAFETY: the class belongs only to this bar, and the style preserves all unrelated bits.
+    let previous = unsafe {
+        SetClassLongPtrW(
+            window,
+            GCL_STYLE,
+            isize::try_from(next).expect("class style fits isize"),
+        )
+    };
+    // SAFETY: reads only this thread's error value.
+    let result = if previous == 0 && unsafe { GetLastError() } != WIN32_ERROR(0) {
+        Err(windows_core::Error::from_thread())
+    } else {
+        Ok(())
+    };
+    if visible {
+        // SAFETY: restoring this bar's visibility does not activate it.
+        _ = unsafe { ShowWindow(window, SW_SHOWNOACTIVATE) };
+    }
+    result
 }
 
 pub(crate) fn round_bar(window: HWND) -> Result<()> {
-    // UNTESTED: Windows 10 must retain a usable square bar; check its unsupported-attribute path on that OS.
+    // UNTESTED: DWM must realize rounded corners; check the active compositor, not just the attribute result.
     use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
     // SAFETY: the attribute takes a DWM_WINDOW_CORNER_PREFERENCE value.
     let result = unsafe {
