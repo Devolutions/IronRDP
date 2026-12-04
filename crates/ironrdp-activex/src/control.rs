@@ -13150,9 +13150,7 @@ impl Control {
         let builder = ConfigBuilder::new()
             .with_udp_transport(udp_transport)
             .with_destination(destination)
-            .with_username(settings.username.clone())
             .with_domain(settings.domain.clone())
-            .with_password(password)
             .with_desktop_width(desktop_width)
             .with_desktop_height(desktop_height)
             .with_color_depth(settings.color_depth)
@@ -13220,15 +13218,11 @@ impl Control {
             );
         let builder = if let Some(identity) = smart_card_identity {
             builder.with_credentials(Credentials::SmartCard {
-                pin: settings
-                    .password
-                    .clone()
-                    .or_else(|| self.compatibility.borrow().clear_text_password.clone())
-                    .ok_or_else(|| Error::new(E_INVALIDARG, "smart-card PIN is required"))?,
+                pin: password,
                 config: Some(identity),
             })
         } else {
-            builder
+            builder.with_username(settings.username.clone()).with_password(password)
         };
         let builder = vmconnect.apply(builder, vmconnect_current_user)?;
         let builder = if let Some(topology) = &monitor_topology {
@@ -17063,26 +17057,6 @@ impl IMsRdpExtendedSettings_Impl for Control_Impl {
         trace_host_call("IMsRdpExtendedSettings::put_Property");
         self.remember_callback_owner(self);
         let name = string_from_bstr(name)?;
-        if name.eq_ignore_ascii_case("KerbCertificateLogon") || name.eq_ignore_ascii_case("PasswordContainsSCardPin") {
-            if value.is_null() {
-                return Err(Error::from_hresult(E_POINTER));
-            }
-            let header = variant_header(unsafe { &*value });
-            let enabled = match header.vt {
-                VT_BOOL => unsafe { header.Anonymous.boolVal }.0 != 0,
-                VT_I4 => (unsafe { header.Anonymous.lVal }) != 0,
-                VT_UI4 => (unsafe { header.Anonymous.ulVal }) != 0,
-                _ => return Err(Error::from_hresult(DISP_E_TYPEMISMATCH)),
-            };
-            let mut compatibility = self.compatibility.borrow_mut();
-            active_x_connection_settings_mutable(self.state.get(), &compatibility)?;
-            if name.eq_ignore_ascii_case("KerbCertificateLogon") {
-                compatibility.kerb_certificate_logon = enabled;
-            } else {
-                compatibility.password_contains_scard_pin = enabled;
-            }
-            return Ok(());
-        }
         if name.eq_ignore_ascii_case("ZoomLevel") {
             if value.is_null() {
                 return Err(Error::from_hresult(E_POINTER));
@@ -17123,6 +17097,26 @@ impl IMsRdpExtendedSettings_Impl for Control_Impl {
             if name.is_empty() {
                 return Ok(());
             }
+        }
+        if name.eq_ignore_ascii_case("KerbCertificateLogon") || name.eq_ignore_ascii_case("PasswordContainsSCardPin") {
+            if value.is_null() {
+                return Err(Error::from_hresult(E_POINTER));
+            }
+            let header = variant_header(unsafe { &*value });
+            let enabled = match header.vt {
+                VT_BOOL => unsafe { header.Anonymous.boolVal }.0 != 0,
+                VT_I4 => (unsafe { header.Anonymous.lVal }) != 0,
+                VT_UI4 => (unsafe { header.Anonymous.ulVal }) != 0,
+                _ => return Err(Error::from_hresult(DISP_E_TYPEMISMATCH)),
+            };
+            let mut compatibility = self.compatibility.borrow_mut();
+            active_x_connection_settings_mutable(self.state.get(), &compatibility)?;
+            if name.eq_ignore_ascii_case("KerbCertificateLogon") {
+                compatibility.kerb_certificate_logon = enabled;
+            } else {
+                compatibility.password_contains_scard_pin = enabled;
+            }
+            return Ok(());
         }
         if name.eq_ignore_ascii_case(ACTIVEX_RDCLEANPATH_URL_PROPERTY) {
             if value.is_null() {
@@ -20779,7 +20773,7 @@ mod tests {
     }
 
     #[test]
-    // oracle: MsRdpEx RdpSettings.cpp accepts these smart-card sign-in flags.
+    // oracle: property round-trip.
     fn extended_settings_smart_card_flags_round_trip() {
         let control: IMsRdpClient10 = Control::new().into();
         let extended = control.cast::<IMsRdpExtendedSettings>().expect("extended settings");
@@ -20797,10 +20791,50 @@ mod tests {
         }
     }
 
+    #[test]
+    // oracle: mutant smart-card setting writes leaving an armed native credential prompt.
+    fn smart_card_flags_interrupt_native_mstsc_preflight() {
+        if !native_mstsc_credential_bridge_enabled() {
+            let output = Command::new(std::env::current_exe().expect("test executable"))
+                .args([
+                    "--exact",
+                    "control::tests::smart_card_flags_interrupt_native_mstsc_preflight",
+                    "--nocapture",
+                ])
+                .env("IRONRDP_ACTIVEX_NATIVE_MSTSC_CREDENTIAL_BRIDGE", "1")
+                .output()
+                .expect("isolated native preflight test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+
+        for name in ["KerbCertificateLogon", "PasswordContainsSCardPin"] {
+            let client: IMsRdpClient10 = Control::new().into();
+            let control = unsafe { AsImpl::<Control>::as_impl(&client) };
+            control
+                .native_mstsc_preflight
+                .set(NativeMstscPreflight::SecondEmptyProperty);
+            let extended = client.cast::<IMsRdpExtendedSettings>().expect("extended settings");
+            let mut enabled = variant_bool_value(true);
+            unsafe {
+                extended
+                    .put_Property(BSTR::from(name).as_ptr(), &mut enabled)
+                    .expect("smart-card setting");
+            }
+            assert_eq!(control.native_mstsc_preflight.get(), NativeMstscPreflight::Idle);
+        }
+    }
+
     #[rstest::rstest]
     #[case::kerberos("KerbCertificateLogon")]
     #[case::pin("PasswordContainsSCardPin")]
-    // oracle: MsRdpEx accepts VT_BOOL, VT_I4, and VT_UI4 for both flags, not strings or null pointers.
+    // oracle: reference Devolutions/MsRdpEx@5b601f2f6d75:dll/RdpSettings.cpp, Boolean and integer flag inputs.
     fn smart_card_flags_validate_com_arguments(#[case] name: &str) {
         let client: IMsRdpClient10 = Control::new().into();
         let extended = client.cast::<IMsRdpExtendedSettings>().expect("extended settings");
@@ -20905,8 +20939,9 @@ mod tests {
     }
 
     #[test]
-    // oracle: A marshaled certificate credential identifies a certificate in the current user's MY store.
+    // oracle: spec CertFindCertificateInStore §Return value, CRYPT_E_NOT_FOUND for an absent certificate.
     fn smart_card_connect_rejects_missing_certificate() {
+        use windows::Win32::Foundation::CRYPT_E_NOT_FOUND;
         use windows::Win32::Security::Credentials::{
             CERT_CREDENTIAL_INFO, CertCredential, CredFree, CredMarshalCredentialW,
         };
@@ -20938,7 +20973,7 @@ mod tests {
         let client: IMsRdpClient10 = control.into();
         let control = unsafe { AsImpl::<Control>::as_impl(&client) };
         let error = control.start_connection().expect_err("missing certificate");
-        assert!(error.message().contains("certificate is not available"));
+        assert_eq!(error.code(), CRYPT_E_NOT_FOUND);
     }
 
     #[test]
@@ -20990,7 +21025,7 @@ mod tests {
     #[case::certificate(true, false, 1)]
     #[case::kerberos(false, true, 2)]
     #[case::both(true, true, 3)]
-    // oracle: IMsRdpClientAdvancedSettings6.AuthenticationType documents values 0, 1, 2, and 3.
+    // oracle: spec IMsRdpClientAdvancedSettings6.AuthenticationType §Property value.
     fn authentication_type_reports_session_result(
         #[case] certificate: bool,
         #[case] kerberos: bool,
@@ -21029,7 +21064,7 @@ mod tests {
     }
 
     #[test]
-    // oracle: AuthenticationType describes this connection, not a result from an earlier connection.
+    // oracle: spec IMsRdpClientAdvancedSettings6.AuthenticationType §Property value, this connection's result.
     fn authentication_type_ignores_stale_connection_events() {
         let client: IMsRdpClient10 = Control::new().into();
         let control = unsafe { AsImpl::<Control>::as_impl(&client) };
