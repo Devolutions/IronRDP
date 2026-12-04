@@ -745,10 +745,13 @@ ActiveX bounds while preserving its aspect ratio; when disabled, the renderer re
 framebuffer's native size. Both modes apply the extended `ZoomLevel` factor and repaint immediately
 after either setting changes. `RedirectDirectX` reports disabled; its setter is a deprecated no-op (see
 [AdvancedSettings compatibility slots](#advancedsettings-compatibility-slots)). `BandwidthDetection`,
-`ClientProtocolSpec`, and `VideoPlaybackMode` accept any value, as mstscax does, and report it back, but do
-not change the connection: IronRDP always advertises network characteristics detection, always runs the full
-protocol, and always leaves video decoding and rendering to the server because the control has no video
-redirection channel. They default to `TRUE`, `0`, and `1`. Gateway settings are wired
+`ClientProtocolSpec`, and `VideoPlaybackMode` follow mstscax but do not change the connection:
+IronRDP always advertises network characteristics detection, always runs the full protocol, and always
+leaves video decoding and rendering to the server because the control has no video redirection channel.
+`ClientProtocolSpec` accepts and reports back any value and defaults to `0`.
+`VideoPlaybackMode` accepts `0`–`2`, returns `E_INVALIDARG` otherwise, and defaults to `1`.
+`BandwidthDetection` accepts any value, but reading it fails with `0x8345000A`, as it does in mstscax.
+Like other connection settings, all three return `E_FAIL` once a connection starts. Gateway settings are wired
 to IronRDP's MS-TSGU gateway transport. `GatewayUsageMethod` accepts direct,
 explicit-gateway, and detect modes; detect selects an explicitly configured gateway eagerly because
 IronRDP cannot yet retry through a gateway after a direct connection fails.
@@ -866,8 +869,9 @@ so the control does not expose it.
 `PerformanceFlags` configures the next Client Info PDU with the documented wallpaper, animation,
 theme, cursor, font-smoothing, and desktop-composition bitmask. Unknown bits return `E_INVALIDARG`.
 `NetworkConnectionType` maps the documented modem through auto-detect values (`1`–`7`) into the
-next GCC Client Core Data block; out-of-range values return `E_INVALIDARG`. The default stays LAN (`6`);
-auto-detect (`7`) asks the server to measure the connection.
+next GCC Client Core Data block; out-of-range values return `E_INVALIDARG`, and changes after a connection
+starts return `E_FAIL`. As in mstscax, the default is auto-detect (`7`), which asks the server to measure
+the connection.
 `KeyBoardLayoutStr` accepts an eight-digit hexadecimal keyboard-layout HKL and maps it into the
 next GCC Client Core Data block; malformed values return `E_INVALIDARG`.
 
@@ -1025,7 +1029,7 @@ A name IronRDP does not support returns `E_NOTIMPL`, and its getter clears the o
 | `DisableAutoReconnectComponent` | Supported at any time: `true` turns automatic reconnection off, whatever `EnableAutoReconnect` says. |
 | `IsCollabScenario` | Not supported. |
 | `EnableZoom` | Not supported. |
-| `EnableHardwareMode` | Accepted and reported back, but IronRDP always presents and decodes graphics in software. |
+| `EnableHardwareMode` | Accepts a Boolean at any time and returns `E_FAIL` for other types; reading it returns `E_UNEXPECTED`, as in mstscax. IronRDP always presents and decodes graphics in software. |
 | `RequestUseNewOutputPresenter` | Not supported. |
 | `DisableH264HardwareDecode` | Not supported. |
 | `CorrelationId` | Not supported. |
