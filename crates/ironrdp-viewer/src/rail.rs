@@ -201,7 +201,8 @@ pub fn crop_frame(
 pub struct WindowPixels {
     pub width: u16,
     pub height: u16,
-    /// `0x00RRGGBB` pixels, row-major.
+    /// `0xAARRGGBB` pixels, row-major. The alpha is opaque unless the server set it with the
+    /// graphics pipeline's Alpha codec, as for client-side shadows.
     pub pixels: Vec<u32>,
 }
 
@@ -230,8 +231,10 @@ impl WindowPixels {
                 if usize::from(self.width) <= x {
                     break;
                 }
-                self.pixels[y * usize::from(self.width) + x] =
-                    (u32::from(pixel[0]) << 16) | (u32::from(pixel[1]) << 8) | u32::from(pixel[2]);
+                self.pixels[y * usize::from(self.width) + x] = (u32::from(pixel[3]) << 24)
+                    | (u32::from(pixel[0]) << 16)
+                    | (u32::from(pixel[1]) << 8)
+                    | u32::from(pixel[2]);
             }
         }
     }
@@ -526,7 +529,7 @@ pub(crate) mod taskbar {
     /// The window property WSLg's client plug-in finds a server window's local window by.
     const SERVER_WINDOW_ID: windows::core::PCWSTR = w!("WslgServerWindowId");
 
-    fn hwnd(window: &Window) -> Option<HWND> {
+    pub(super) fn hwnd(window: &Window) -> Option<HWND> {
         let RawWindowHandle::Win32(handle) = window.window_handle().ok()?.as_raw() else {
             return None;
         };
@@ -602,6 +605,130 @@ pub(crate) mod taskbar {
             Ok(()) => debug!(%id, "RemoteApp window grouped on the taskbar"),
             Err(error) => debug!(%error, %id, "Unable to group a RemoteApp window on the taskbar"),
         }
+    }
+}
+
+/// Windows whose content has per-pixel alpha, shown with `UpdateLayeredWindow`: softbuffer
+/// presents opaque pixels only.
+#[cfg(windows)]
+mod layered {
+    use core::ffi::c_void;
+
+    use tracing::debug;
+    use windows::Win32::Foundation::{COLORREF, POINT, SIZE};
+    use windows::Win32::Graphics::Gdi::{
+        AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC,
+        CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, ULW_ALPHA, UpdateLayeredWindow, WS_EX_LAYERED,
+    };
+    use winit::window::Window;
+
+    /// Shows `pixels` (`0xAARRGGBB`, `width` by `height`) as `window`'s content with their alpha,
+    /// making it a layered window; returns whether it did.
+    pub(super) fn present(window: &Window, pixels: &[u32], width: u32, height: u32) -> bool {
+        let Some(hwnd) = super::taskbar::hwnd(window) else {
+            return false;
+        };
+        let (Ok(cx), Ok(cy)) = (i32::try_from(width), i32::try_from(height)) else {
+            return false;
+        };
+        let Ok(area) = usize::try_from(u64::from(width) * u64::from(height)) else {
+            return false;
+        };
+        if pixels.len() != area {
+            return false;
+        }
+        let layered = isize::try_from(WS_EX_LAYERED.0).unwrap_or(0);
+        // SAFETY: `hwnd` is a live window of this thread.
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+        if style & layered == 0 {
+            // SAFETY: As above; adding WS_EX_LAYERED leaves the window's other styles.
+            unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | layered) };
+        }
+
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: u32::try_from(size_of::<BITMAPINFOHEADER>()).unwrap_or(0),
+                biWidth: cx,
+                // Top-down rows.
+                biHeight: -cy,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // SAFETY: Gets the screen's device context, released below.
+        let screen = unsafe { GetDC(None) };
+        // SAFETY: A memory device context compatible with the screen, deleted below.
+        let memory = unsafe { CreateCompatibleDC(Some(screen)) };
+        let mut bits: *mut c_void = core::ptr::null_mut();
+        // SAFETY: `info` describes a top-down 32-bit bitmap; `bits` receives its memory.
+        let bitmap = unsafe { CreateDIBSection(Some(memory), &info, DIB_RGB_COLORS, &mut bits, None, 0) };
+        let presented = match bitmap {
+            Ok(bitmap) if !bits.is_null() => {
+                // SAFETY: The bitmap holds `area` 32-bit pixels at `bits` while it lives, and
+                // nothing else refers to them.
+                let target = unsafe { core::slice::from_raw_parts_mut(bits.cast::<u32>(), area) };
+                for (target, &pixel) in target.iter_mut().zip(pixels) {
+                    *target = premultiply(pixel);
+                }
+                // SAFETY: Selects the bitmap into the memory device context created above.
+                let previous = unsafe { SelectObject(memory, bitmap.into()) };
+                let blend = BLENDFUNCTION {
+                    BlendOp: u8::try_from(AC_SRC_OVER).unwrap_or(0),
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 0xFF,
+                    AlphaFormat: u8::try_from(AC_SRC_ALPHA).unwrap_or(1),
+                };
+                // SAFETY: `hwnd` is a live layered window of this thread; the device contexts and
+                // the selected bitmap are valid, and the size matches the bitmap.
+                let result = unsafe {
+                    UpdateLayeredWindow(
+                        hwnd,
+                        Some(screen),
+                        None,
+                        Some(&SIZE { cx, cy }),
+                        Some(memory),
+                        Some(&POINT { x: 0, y: 0 }),
+                        COLORREF(0),
+                        Some(&blend),
+                        ULW_ALPHA,
+                    )
+                };
+                // SAFETY: Restores the device context's bitmap, so the DIB can be deleted.
+                unsafe { SelectObject(memory, previous) };
+                // SAFETY: The DIB is no longer selected anywhere.
+                let _ = unsafe { DeleteObject(bitmap.into()) };
+                if let Err(error) = &result {
+                    debug!(%error, "Unable to show a RemoteApp window with alpha");
+                }
+                result.is_ok()
+            }
+            Ok(_) => false,
+            Err(error) => {
+                debug!(%error, "Unable to create a RemoteApp window bitmap");
+                false
+            }
+        };
+        // SAFETY: Deletes the memory device context created above.
+        let _ = unsafe { DeleteDC(memory) };
+        // SAFETY: Releases the screen device context obtained above.
+        unsafe { ReleaseDC(None, screen) };
+        presented
+    }
+
+    /// `0xAARRGGBB` with its color multiplied by its alpha, as layered windows take it.
+    fn premultiply(pixel: u32) -> u32 {
+        let alpha = pixel >> 24;
+        if alpha == 0xFF {
+            return pixel;
+        }
+        let channel = |shift: u32| (((pixel >> shift) & 0xFF) * alpha + 127) / 0xFF;
+        (alpha << 24) | (channel(16) << 16) | (channel(8) << 8) | channel(0)
     }
 }
 
@@ -704,6 +831,10 @@ struct LocalWindow {
     surface: Surface,
     /// The RAIL window whose local window this one was created with as owner.
     owner: Option<u32>,
+    /// Whether the window shows its content with per-pixel alpha (a layered window), as it has
+    /// had transparency.
+    #[cfg(windows)]
+    layered: bool,
 }
 
 struct RailWindow {
@@ -1268,13 +1399,26 @@ impl RailWindows {
                 (size.width, size.height),
             ),
         };
+        // Content with transparency, such as client-side shadows, shows through to the windows
+        // below instead of as black; the session frame has no alpha.
+        #[cfg(windows)]
+        if window.pixels.is_some()
+            && (local.layered || pixels.iter().any(|pixel| pixel >> 24 != 0xFF))
+            && layered::present(&local.window, &pixels, size.width, size.height)
+        {
+            local.layered = true;
+            return;
+        }
         if let Err(error) = local.surface.resize(width, height) {
             debug!(window_id, %error, "Unable to resize a RemoteApp window surface");
             return;
         }
         match local.surface.buffer_mut() {
             Ok(mut buffer) => {
-                buffer.copy_from_slice(&pixels);
+                // softbuffer takes 0x00RRGGBB.
+                for (target, pixel) in buffer.iter_mut().zip(&pixels) {
+                    *target = pixel & 0x00FF_FFFF;
+                }
                 if let Err(error) = buffer.present() {
                     debug!(window_id, %error, "Unable to present a RemoteApp window");
                 }
@@ -1308,6 +1452,8 @@ fn create_local_window(
         window,
         surface,
         owner: None,
+        #[cfg(windows)]
+        layered: false,
     })
 }
 
