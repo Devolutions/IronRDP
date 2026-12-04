@@ -194,9 +194,11 @@ fn collapsed_form(shell: &Rc<Shell>) -> El<Canvas> {
 }
 
 fn address_box(shell: &Rc<Shell>, x: f64, y: f64, width: f64) -> El<ComboBox> {
+    // The box does not report its edits, so the form reads its text through `address_field`.
     let mut combo = ComboBox::el()
         .is_editable(true)
-        .text(shell.form.address.two_way())
+        .node_ref(shell.address_field)
+        .text(shell.form.address)
         .width(width)
         .height(22.0)
         .min_height(22.0)
@@ -244,7 +246,10 @@ fn tabs(shell: &Rc<Shell>) -> El<Canvas> {
                 .background(fill)
                 .border_brush(color!("#E5E5E5"))
                 .border_thickness((1.0, 1.0, 1.0, 0.0))
-                .on_tapped(move |_| tab.set(index))
+                .on_tapped({
+                    let shell = Rc::clone(shell);
+                    move |_| shell.select_tab(index)
+                })
                 .child(
                     TextBlock::el()
                         .text(*label)

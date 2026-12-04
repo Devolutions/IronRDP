@@ -28,13 +28,19 @@ const STANDARD_SIZES: [(i32, i32); 15] = [
     (1920, 1200),
 ];
 
+/// Reads the computer name the dialog's box shows, or returns `None` while no box is shown.
+type AddressReader = Box<dyn Fn() -> Option<String>>;
+
 /// One signal per dialog setting.
 ///
 /// Every field is a handle, so the dialog and the connect action share the same state.
 pub(crate) struct Form {
     pub(crate) expanded: Signal<bool>,
     pub(crate) tab: Signal<i32>,
+    /// The computer name a newly drawn box shows.
+    /// INVARIANT: while a box is shown, the box holds the current name, because its edits do not reach this signal.
     pub(crate) address: Signal<String>,
+    shown_address: RefCell<Option<AddressReader>>,
     pub(crate) user_name: Signal<String>,
     /// Desktop sizes the slider steps through; the position after the last one is the full screen.
     pub(crate) sizes: Signal<Vec<(i32, i32)>>,
@@ -77,6 +83,7 @@ impl Form {
             expanded: Signal::new(false),
             tab: Signal::new(0),
             address: Signal::new(String::new()),
+            shown_address: RefCell::new(None),
             user_name: Signal::new(String::new()),
             sizes: Signal::new(Vec::new()),
             size_position: Signal::new(0.0),
@@ -205,6 +212,24 @@ impl Form {
         self.themes.set(preset.themes);
     }
 
+    /// Makes the form take the computer name from `read`, which returns what the dialog's box shows, or `None` while no box is shown.
+    pub(crate) fn read_address_from(&self, read: impl Fn() -> Option<String> + 'static) {
+        *self.shown_address.borrow_mut() = Some(Box::new(read));
+    }
+
+    /// Copies the computer name the box shows into `address`, so that a box drawn in its place shows the same name.
+    pub(crate) fn commit_address(&self) {
+        self.address.set_if_changed(self.current_address());
+    }
+
+    fn current_address(&self) -> String {
+        self.shown_address
+            .borrow()
+            .as_ref()
+            .and_then(|read| read())
+            .unwrap_or_else(|| self.address.get_untracked())
+    }
+
     /// The settings to connect with: the dialog's, after what public mode overrides.
     pub(crate) fn connection_profile(&self) -> Profile {
         let mut profile = self.to_profile();
@@ -222,7 +247,7 @@ impl Form {
         });
         let default = Profile::default();
         Profile {
-            address: self.address.get_untracked().trim().to_owned(),
+            address: self.current_address().trim().to_owned(),
             user_name: self.user_name.get_untracked().trim().to_owned(),
             full_screen,
             desktop_width: size.0,
@@ -324,5 +349,35 @@ mod tests {
         let ordinary = Form::new(&Profile::default(), (1920, 1080), false);
         ordinary.load(&cached);
         assert!(ordinary.connection_profile().persistent_cache);
+    }
+
+    #[test]
+    fn connect_uses_the_computer_the_box_shows_when_the_box_reported_no_edit() {
+        // oracle: the reported defect, where the dialog showed a computer name and Connect still found none.
+        let form = Form::new(&Profile::default(), (1920, 1080), false);
+        form.read_address_from(|| Some("test-host.local".to_owned()));
+        assert_eq!(form.connection_profile().address, "test-host.local");
+    }
+
+    #[test]
+    fn a_view_change_keeps_the_computer_the_box_shows() {
+        // oracle: the reported defect; Show Options and the tabs draw a new box from `address`, which must not lose an edit.
+        let form = Form::new(&Profile::default(), (1920, 1080), false);
+        form.read_address_from(|| Some("test-host.local".to_owned()));
+        form.commit_address();
+        assert_eq!(form.address.get_untracked(), "test-host.local");
+    }
+
+    #[test]
+    fn without_a_box_the_form_keeps_its_computer() {
+        // oracle: a tab without the Computer box, or a /v connection before the dialog is drawn, still has a computer to connect to.
+        let profile = Profile {
+            address: "test-host.local".to_owned(),
+            ..Profile::default()
+        };
+        let form = Form::new(&profile, (1920, 1080), false);
+        form.read_address_from(|| None);
+        form.commit_address();
+        assert_eq!(form.connection_profile().address, "test-host.local");
     }
 }

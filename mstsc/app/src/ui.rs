@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 
 use rustolonia::{
-    AppScope, Border, ControlKeyDownEventArgs, El, Key, KeyModifiers, NodeRef, Show, Signal, Style, ThemeVariant,
-    UiSender, Window, WindowCloseReason, WindowClosingEventArgs, WindowState, color,
+    AppScope, Border, ComboBox, ControlKeyDownEventArgs, El, Key, KeyModifiers, NodeRef, Show, Signal, Style,
+    ThemeVariant, UiSender, Window, WindowCloseReason, WindowClosingEventArgs, WindowState, color,
 };
 use windows::Win32::Foundation::{E_HANDLE, HWND, RECT};
 
@@ -81,6 +81,8 @@ pub(crate) struct Shell {
     pub(crate) scope: AppScope,
     pub(crate) window: NodeRef<Window>,
     pub(crate) form: Form,
+    /// The box that shows the computer name, while the dialog shows one.
+    pub(crate) address_field: NodeRef<ComboBox>,
     pub(crate) recent: Signal<Vec<String>>,
     pub(crate) mode: Signal<Mode>,
     pub(crate) status: Signal<String>,
@@ -144,6 +146,7 @@ pub(crate) fn run(command: cli::Command) -> rustolonia::Result<()> {
                 scope: scope.clone(),
                 window: scope.node_ref::<Window>(),
                 form: Form::new(&profile, win::primary_screen(), command.public),
+                address_field: scope.node_ref::<ComboBox>(),
                 recent: scope.signal(recent),
                 mode: scope.signal(Mode::Dialog),
                 status: scope.signal(String::new()),
@@ -164,6 +167,14 @@ pub(crate) fn run(command: cli::Command) -> rustolonia::Result<()> {
                 focus_error_shown: Cell::new(false),
                 engine: Cell::new(engine),
             }
+        });
+        let field = shell.address_field;
+        // A box whose text cannot be read leaves the name the form last had.
+        shell.form.read_address_from(move || {
+            field
+                .get()
+                .and_then(|field| field.text().ok())
+                .map(Option::unwrap_or_default)
         });
 
         let closing = Rc::clone(&shell);
@@ -336,8 +347,15 @@ impl Shell {
 
     pub(crate) fn toggle_options(self: &Rc<Self>) {
         let expanded = !self.form.expanded.get_untracked();
+        self.form.commit_address();
         self.form.expanded.set(expanded);
         self.size_dialog_window();
+    }
+
+    /// Shows the tab at `index`, keeping the computer name typed on the tab it leaves.
+    pub(crate) fn select_tab(&self, index: i32) {
+        self.form.commit_address();
+        self.form.tab.set(index);
     }
 
     fn dialog_height(&self) -> f64 {
@@ -362,6 +380,8 @@ impl Shell {
         if self.mode.get_untracked() != Mode::Dialog {
             return;
         }
+        // The dialog makes way for the connecting panel, and draws its box again from the form if the connection fails.
+        self.form.commit_address();
         let profile = self.form.connection_profile();
         if profile.address.is_empty() {
             dialogs::message(
@@ -932,9 +952,7 @@ impl Shell {
             return;
         }
         let count = i32::try_from(dialog::TABS.len()).unwrap_or(1);
-        self.form
-            .tab
-            .set((self.form.tab.get_untracked() + step).rem_euclid(count));
+        self.select_tab((self.form.tab.get_untracked() + step).rem_euclid(count));
     }
 
     fn open_bar(self: &Rc<Self>) {
