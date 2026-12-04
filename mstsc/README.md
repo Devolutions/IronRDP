@@ -49,6 +49,8 @@ The bar hides again a few seconds after the pointer leaves it, unless it is pinn
 The pin is remembered between runs, and its tooltip names what a click will do.
 The Windows control draws its own bar, which the client's pin setting does not govern.
 Closing the window or the client's bar during a session asks for confirmation, then exits.
+The Windows control's own close button asks the server to end the session, and the client exits once it ends.
+The control asks the client for confirmation only if the server declines that request.
 Tick **Don't ask me again** to stop the question, and delete the `ConfirmEnd` line from `preferences.txt` to restore it.
 The window's system menu adds **Smart sizing**, **Full screen**, **About** and **Help**.
 **F1** opens help, and **Ctrl+Tab** and **Ctrl+Shift+Tab** move between the dialog's tabs.
@@ -148,9 +150,10 @@ The help and explanatory text is written for this project.
 - The connection bar is a window of the client with the IronRDP control, and a window of the control with the Windows control.
   The client's bar appears only on the primary screen, and its buttons cannot take keyboard focus.
 - The client's bar has no connection quality indicator.
-- The pin's persistence and the close confirmation were verified with the IronRDP control only.
-  Of the Windows control's own bar buttons, only restore was seen to reach the client.
-  One click on its close button left the client running, and minimize and the pin were not tried.
+- The pin's persistence was verified with the IronRDP control only, and the pin of the Windows control's bar was not tried.
+  Of that bar's buttons, restore and minimize were seen to leave full screen and to minimize the window.
+- The close confirmation of the Windows control's bar was verified only against a local server patched to decline the request to end the session, not against a Windows server.
+  The unpatched local `ironrdp-server` accepts the request, so the control ends the session without asking and the client exits.
 - Both controls were exercised against a local server through connect, drawing, keyboard and mouse input, resize, smart sizing, full screen, disconnect, connecting again by hand once the server was back, and the message for an unreachable server.
   Certificate prompts, clipboard, drive redirection and the Windows control's multiple-monitor, gateway and audio paths were not.
 - The client asks the control to reconnect a dropped connection and shows the attempts it reports, but neither control's automatic reconnection was exercised.

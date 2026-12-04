@@ -69,9 +69,25 @@ pub(crate) fn is_requested(reason: i32, extended: Option<i32>) -> bool {
     matches!(reason, 1 | 2) || (reason == 0 && matches!(extended, Some(1 | 2)))
 }
 
+/// Whether the control ended the session itself because the local user asked it to, as its own connection bar does.
+pub(crate) fn is_local_close(reason: i32, extended: Option<i32>) -> bool {
+    reason == 1 || (reason == 0 && extended == Some(1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_local_user_closing_the_control_is_a_local_close() {
+        assert!(is_local_close(1, None));
+        assert!(is_local_close(1, Some(0)));
+        assert!(is_local_close(0, Some(1)));
+        assert!(!is_local_close(2, Some(0)));
+        assert!(!is_local_close(0, Some(2)));
+        assert!(!is_local_close(3, Some(1)));
+        assert!(!is_local_close(0, None));
+    }
 
     #[test]
     fn a_local_or_remote_user_ending_the_session_is_not_a_failure() {

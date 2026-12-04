@@ -7,11 +7,11 @@
     reason = "the `interface` and `implement` macros generate this code"
 )]
 
-use windows::Win32::Foundation::{DISP_E_UNKNOWNNAME, E_NOTIMPL};
+use windows::Win32::Foundation::{DISP_E_UNKNOWNNAME, E_NOTIMPL, VARIANT_FALSE};
 use windows::Win32::System::Com::{
     DISPATCH_FLAGS, DISPPARAMS, EXCEPINFO, IDispatch, IDispatch_Impl, IDispatch_Vtbl, ITypeInfo,
 };
-use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BYREF};
 use windows_core::{GUID, PCWSTR, Result, implement, interface};
 
 const DISPID_ON_CONNECTING: i32 = 1;
@@ -23,6 +23,7 @@ const DISPID_ON_REQUEST_LEAVE_FULL_SCREEN: i32 = 9;
 const DISPID_ON_FATAL_ERROR: i32 = 10;
 const DISPID_ON_REMOTE_DESKTOP_SIZE_CHANGE: i32 = 12;
 const DISPID_ON_REQUEST_CONTAINER_MINIMIZE: i32 = 14;
+const DISPID_ON_CONFIRM_CLOSE: i32 = 15;
 const DISPID_ON_AUTHENTICATION_WARNING_DISPLAYED: i32 = 18;
 const DISPID_ON_LOGON_ERROR: i32 = 0x16;
 const DISPID_ON_AUTO_RECONNECTED: i32 = 33;
@@ -56,6 +57,9 @@ pub(crate) enum Event {
     RequestGoFullScreen,
     RequestLeaveFullScreen,
     RequestMinimize,
+    /// The user asked the control to close, for example from its own connection bar, and the control waits for the container's answer.
+    /// The sink has already refused on the control's behalf, so the shell decides afterwards whether to end the session.
+    CloseRequested,
     Reconnecting {
         attempt: i32,
         maximum: i32,
@@ -146,6 +150,8 @@ impl IDispatch_Impl for EventSink_Impl {
             DISPID_ON_REQUEST_GO_FULL_SCREEN => Event::RequestGoFullScreen,
             DISPID_ON_REQUEST_LEAVE_FULL_SCREEN => Event::RequestLeaveFullScreen,
             DISPID_ON_REQUEST_CONTAINER_MINIMIZE => Event::RequestMinimize,
+            // An answer that cannot be given leaves the control's default, which is to close without asking.
+            DISPID_ON_CONFIRM_CLOSE if refuse_close(arguments) => Event::CloseRequested,
             // The arguments are the disconnect reason, network availability, the attempt and the attempt limit.
             DISPID_ON_AUTO_RECONNECTING2 => Event::Reconnecting {
                 attempt: integer(2),
@@ -161,3 +167,107 @@ impl IDispatch_Impl for EventSink_Impl {
 }
 
 impl IMsTscAxEvents_Impl for EventSink_Impl {}
+
+/// Answers `false` to the control's `OnConfirmClose`, whose only argument is a boolean passed by reference.
+///
+/// The answer must be written during the call, because the control reads it as soon as the call returns and the pointer is not valid afterwards.
+/// Returns whether the answer was written.
+fn refuse_close(arguments: &[VARIANT]) -> bool {
+    let Some(argument) = arguments.first() else {
+        return false;
+    };
+    // SAFETY: every variant starts with the type tag, and the tag is checked before the pointer member is read.
+    let header = unsafe { &argument.Anonymous.Anonymous };
+    if header.vt != VT_BOOL | VT_BYREF {
+        return false;
+    }
+    // SAFETY: a by-reference boolean variant holds a pointer to the caller's boolean, or null.
+    let pointer = unsafe { header.Anonymous.pboolVal };
+    // SAFETY: the pointer is null or valid for the duration of the call, and nothing else accesses the boolean during it.
+    let answer = unsafe { pointer.as_mut() };
+    answer.is_some_and(|answer| {
+        *answer = VARIANT_FALSE;
+        true
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use core::cell::RefCell;
+    use core::mem::ManuallyDrop;
+    use core::ptr;
+    use std::rc::Rc;
+
+    use windows::Win32::Foundation::{VARIANT_BOOL, VARIANT_TRUE};
+    use windows::Win32::System::Com::DISPATCH_METHOD;
+    use windows::Win32::System::Variant::{VARIANT_0, VARIANT_0_0, VARIANT_0_0_0};
+    use windows_core::{ComObject, Interface as _};
+
+    use super::*;
+
+    fn variant_bool_byref(value: &mut VARIANT_BOOL) -> VARIANT {
+        VARIANT {
+            Anonymous: VARIANT_0 {
+                Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                    vt: VT_BOOL | VT_BYREF,
+                    wReserved1: 0,
+                    wReserved2: 0,
+                    wReserved3: 0,
+                    Anonymous: VARIANT_0_0_0 {
+                        pboolVal: ptr::from_mut(value),
+                    },
+                }),
+            },
+        }
+    }
+
+    fn invoke(sink: &IDispatch, arguments: &mut [VARIANT]) -> Result<()> {
+        let params = DISPPARAMS {
+            rgvarg: arguments.as_mut_ptr(),
+            rgdispidNamedArgs: ptr::null_mut(),
+            cArgs: u32::try_from(arguments.len()).expect("a few arguments"),
+            cNamedArgs: 0,
+        };
+        // SAFETY: the parameter block and its arguments outlive the call, and the optional outputs are null.
+        unsafe {
+            sink.Invoke(
+                DISPID_ON_CONFIRM_CLOSE,
+                &GUID::zeroed(),
+                0,
+                DISPATCH_METHOD,
+                &raw const params,
+                None,
+                None,
+                None,
+            )
+        }
+    }
+
+    fn sink(events: &Rc<RefCell<Vec<Event>>>) -> IDispatch {
+        let events = Rc::clone(events);
+        let sink: IMsTscAxEvents =
+            ComObject::new(EventSink::new(move |event| events.borrow_mut().push(event))).to_interface();
+        sink.cast().expect("the event interface is a dispatch interface")
+    }
+
+    #[test]
+    fn confirm_close_is_refused_during_the_call_and_reported_to_the_shell() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut allow_close = VARIANT_TRUE;
+        let mut arguments = [variant_bool_byref(&mut allow_close)];
+
+        invoke(&sink(&events), &mut arguments).expect("the sink accepts the event");
+
+        assert_eq!(allow_close, VARIANT_FALSE);
+        assert_eq!(*events.borrow(), [Event::CloseRequested]);
+    }
+
+    #[test]
+    fn confirm_close_without_an_answer_slot_is_left_to_the_control() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+
+        invoke(&sink(&events), &mut []).expect("the sink accepts the event");
+
+        assert!(events.borrow().is_empty());
+    }
+}

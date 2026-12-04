@@ -70,6 +70,10 @@ enum Outcome {
     Entered,
     FullScreen(bool),
     Minimize,
+    /// The control waits to be told whether it may close, so the shell asks as it does for its own close button.
+    ConfirmClose,
+    /// The control ended the session at the local user's request, so the application ends with it.
+    Leave(Box<Session>),
     Ended(Option<String>, Box<Session>),
 }
 
@@ -450,7 +454,7 @@ impl Shell {
         }
     }
 
-    /// Asks before ending the session from the connection bar, then leaves the application as the window's close button does.
+    /// Asks before ending the session from a connection bar, then leaves the application as the window's close button does.
     pub(crate) fn confirm_disconnect(self: &Rc<Self>) {
         let address = match self.session.borrow().as_ref() {
             Some(session) => session.address.clone(),
@@ -459,6 +463,11 @@ impl Shell {
         if !self.confirm_end(&address) {
             return;
         }
+        self.leave();
+    }
+
+    /// Closes the window, which tears the session down without asking again.
+    fn leave(self: &Rc<Self>) {
         let closed = match self.window.get() {
             Some(window) => window.close().map_err(|error| error.to_string()),
             None => Err(String::from("the window is not ready")),
@@ -591,6 +600,11 @@ impl Shell {
             Outcome::Entered => self.enter_session(),
             Outcome::FullScreen(on) => self.set_full_screen(on),
             Outcome::Minimize => self.minimize(),
+            Outcome::ConfirmClose => self.confirm_disconnect(),
+            Outcome::Leave(session) => {
+                drop(session);
+                self.leave();
+            }
             Outcome::Ended(notice, session) => {
                 // Closing the control runs outside the session borrow, because its window teardown can re-enter the shell.
                 drop(session);
@@ -645,7 +659,9 @@ impl Shell {
                 }
                 // A session that the user or this client ended needs no message, unless the control also reported an error.
                 let notice = (!ending.requested || reported).then_some(text);
+                let leaves = ending.local && !reported && self.mode.get_untracked() == Mode::Session;
                 match slot.take() {
+                    Some(ended) if leaves => Outcome::Leave(Box::new(ended)),
                     Some(ended) => Outcome::Ended(notice, Box::new(ended)),
                     None => Outcome::Nothing,
                 }
@@ -653,6 +669,7 @@ impl Shell {
             Event::RequestGoFullScreen => Outcome::FullScreen(true),
             Event::RequestLeaveFullScreen => Outcome::FullScreen(false),
             Event::RequestMinimize => Outcome::Minimize,
+            Event::CloseRequested => Outcome::ConfirmClose,
             Event::Reconnecting { attempt, maximum } => {
                 Outcome::Status(format!("Reconnecting, attempt {attempt} of {maximum}"))
             }

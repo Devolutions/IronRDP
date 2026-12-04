@@ -49,6 +49,8 @@ const NETWORK_TYPE_DETECT: u32 = 7;
 pub(crate) struct Ending {
     /// The user or this client asked for it, so nothing needs explaining.
     pub(crate) requested: bool,
+    /// The control closed the session because the local user asked it to, without the shell being involved.
+    pub(crate) local: bool,
     pub(crate) text: String,
 }
 
@@ -317,6 +319,7 @@ impl Control {
         paragraphs.push(format!("({codes})"));
         Ending {
             requested: reasons::is_requested(reason, known),
+            local: reasons::is_local_close(reason, known),
             text: paragraphs.join("\n\n"),
         }
     }
