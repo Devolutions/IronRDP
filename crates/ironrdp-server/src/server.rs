@@ -237,6 +237,18 @@ pub enum PostConnectionAction {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ConnectionInfo {
+    /// See [`ironrdp_acceptor::AcceptorResult::client_name`].
+    pub client_name: String,
+    /// See [`ironrdp_acceptor::AcceptorResult::client_version`].
+    pub client_version: ironrdp_pdu::gcc::RdpVersion,
+    /// See [`ironrdp_acceptor::AcceptorResult::client_build`].
+    pub client_build: u32,
+    /// The General Capability Set the client sent in its Confirm Active PDU
+    /// (MS-RDPBCGR 2.2.7.1.1): its platform (`major_platform_type`,
+    /// `minor_platform_type`), protocol version and extra flags. `None` if the
+    /// client sent none. Like the fields above, informational: a client can
+    /// claim any platform.
+    pub client_general_capabilities: Option<rdp::capability_sets::General>,
     /// See [`ironrdp_acceptor::AcceptorResult::keyboard_layout`].
     pub keyboard_layout: u32,
     /// See [`ironrdp_acceptor::AcceptorResult::keyboard_type`].
@@ -298,6 +310,10 @@ impl ConnectionInfo {
     /// result, e.g. `info.desktop_scale_factor = Some(200);` to exercise a 2x client.
     pub fn new(keyboard_layout: u32, keyboard_type: ironrdp_pdu::gcc::KeyboardType, ime_file_name: String) -> Self {
         Self {
+            client_name: String::new(),
+            client_version: ironrdp_pdu::gcc::RdpVersion(0),
+            client_build: 0,
+            client_general_capabilities: None,
             keyboard_layout,
             keyboard_type,
             keyboard_subtype: 0,
@@ -6755,8 +6771,16 @@ impl RdpServer {
         }
 
         if !result.reactivation {
+            let client_general_capabilities = result.capabilities.iter().find_map(|cap| match cap {
+                CapabilitySet::General(general) => Some(general.clone()),
+                _ => None,
+            });
             with_connection_handler(self.connection_handler.as_ref(), |h| {
                 h.on_connection_info(&ConnectionInfo {
+                    client_name: result.client_name.clone(),
+                    client_version: result.client_version,
+                    client_build: result.client_build,
+                    client_general_capabilities,
                     keyboard_layout: result.keyboard_layout,
                     keyboard_type: result.keyboard_type,
                     keyboard_subtype: result.keyboard_subtype,

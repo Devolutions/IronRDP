@@ -7815,6 +7815,32 @@ async fn connection_info_reported_for(
         .await
 }
 
+/// The client's name, RDP version and build from its GCC Client Core Data, MS-RDPBCGR [2.2.1.3.2], and the General
+/// Capability Set from its Confirm Active PDU, [2.2.7.1.1], reach `ConnectionInfo`.
+///
+/// [2.2.1.3.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/00f1da4a-ee9c-421a-852f-c19f92343d73
+/// [2.2.7.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/41dc6845-07dc-4af6-bc14-d8281acd4877
+// oracle: spec MS-RDPBCGR §2.2.1.3.2 (clientName, version, clientBuild) and §2.2.7.1.1 (osMajorType)
+// oracle: mutant RdpServer leaving the client identity fields at their defaults, or reporting the server's own version
+#[tokio::test]
+async fn connection_info_reports_the_client_identity() {
+    let info = Box::pin(connection_info_reported_for(|config| {
+        config.client_name = "KIOSK-7".to_owned();
+        config.client_build = 26100;
+        config.rdp_version = gcc::RdpVersion::V10_9;
+        config.platform = MajorPlatformType::ANDROID;
+    }))
+    .await;
+
+    assert_eq!(info.client_name, "KIOSK-7");
+    assert_eq!(info.client_build, 26100);
+    assert_eq!(info.client_version, gcc::RdpVersion::V10_9);
+    let general = info
+        .client_general_capabilities
+        .expect("the client sends a General Capability Set");
+    assert_eq!(general.major_platform_type, MajorPlatformType::ANDROID);
+}
+
 /// The client's `AlternateShell` and `WorkingDir`, MS-RDPBCGR [2.2.1.11.1.1], reach `ConnectionInfo` each in its own
 /// field.
 ///
@@ -7860,6 +7886,10 @@ fn connection_info_scale_factors_can_be_set_downstream() {
 #[test]
 fn connection_info_new_defaults_client_session_fields() {
     let info = server::ConnectionInfo::new(0, gcc::KeyboardType::IBM_ENHANCED, String::new());
+    assert!(info.client_name.is_empty());
+    assert_eq!(info.client_version, gcc::RdpVersion(0));
+    assert_eq!(info.client_build, 0);
+    assert!(info.client_general_capabilities.is_none());
     assert_eq!(info.keyboard_subtype, 0);
     assert_eq!(info.keyboard_functional_keys_count, 0);
     assert_eq!(info.performance_flags, PerformanceFlags::empty());
