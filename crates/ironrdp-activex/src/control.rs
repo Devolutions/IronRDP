@@ -20834,7 +20834,6 @@ mod tests {
     #[rstest::rstest]
     #[case::kerberos("KerbCertificateLogon")]
     #[case::pin("PasswordContainsSCardPin")]
-    // oracle: reference Devolutions/MsRdpEx@5b601f2f6d75:dll/RdpSettings.cpp, Boolean and integer flag inputs.
     fn smart_card_flags_validate_com_arguments(#[case] name: &str) {
         let client: IMsRdpClient10 = Control::new().into();
         let extended = client.cast::<IMsRdpExtendedSettings>().expect("extended settings");
@@ -20860,6 +20859,7 @@ mod tests {
                 .expect_err("string flag");
             free_owned_bstr_variant(&mut invalid);
             assert_eq!(error.code(), DISP_E_TYPEMISMATCH);
+            // oracle: reference Devolutions/MsRdpEx@5b601f2f6d75:dll/RdpSettings.cpp, integer flag inputs.
             for mut integer in [variant_i32(1), variant_u32(1)] {
                 extended
                     .put_Property(name.as_ptr(), &mut integer)
