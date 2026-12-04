@@ -13,8 +13,8 @@ use ironrdp_core::{decode, encode_vec};
 use ironrdp_dvc::pdu::CreationStatus;
 use ironrdp_dvc::{DvcMessage, DvcProcessor as _, DvcServerProcessor as _};
 use ironrdp_rdpsnd::pdu::{
-    AudioFormat, AudioFormatFlags, ClientAudioFormatPdu, ClientAudioOutputPdu, ServerAudioOutputPdu,
-    TrainingConfirmPdu, Version, WaveConfirmPdu, WaveFormat,
+    AudioFormat, AudioFormatFlags, ClientAudioFormatPdu, ClientAudioOutputPdu, QualityMode, QualityModePdu,
+    ServerAudioOutputPdu, TrainingConfirmPdu, Version, WaveConfirmPdu, WaveFormat,
 };
 use ironrdp_rdpsnd::server::{
     ConfirmKind, NegotiatedFormat, RdpsndDvcServer, RdpsndError, RdpsndServer, RdpsndServerHandler, SentBlocks,
@@ -578,21 +578,31 @@ fn the_static_channel_stays_silent_once_the_dynamic_one_opens() {
     assert!(rdpsnd.start_deferred().is_none());
 }
 
-/// Negotiates on the dynamic channel with a version 5 client that supports volume changes, which skips the Quality
-/// Mode PDU.
-fn negotiate_on_dvc(dvc: &mut RdpsndDvcServer) {
-    dvc.start(7).expect("dvc start");
-    let client_af = ClientAudioOutputPdu::AudioFormat(ClientAudioFormatPdu {
-        version: Version::V5,
+fn client_formats(version: Version) -> ClientAudioOutputPdu {
+    ClientAudioOutputPdu::AudioFormat(ClientAudioFormatPdu {
+        version,
         flags: AudioFormatFlags::ALIVE | AudioFormatFlags::VOLUME,
         formats: vec![fmt(WaveFormat::PCM, 44100)],
         volume_left: 0,
         volume_right: 0,
         pitch: 0,
         dgram_port: 0,
+    })
+}
+
+/// Negotiates on the dynamic channel with a version 8 client that supports volume changes.
+fn negotiate_on_dvc(dvc: &mut RdpsndDvcServer) {
+    dvc.start(7).expect("dvc start");
+    dvc.process(
+        7,
+        &encode_vec(&client_formats(Version::V8)).expect("encode client formats"),
+    )
+    .expect("process client formats");
+    let quality = ClientAudioOutputPdu::QualityMode(QualityModePdu {
+        quality_mode: QualityMode::High,
     });
-    dvc.process(7, &encode_vec(&client_af).expect("encode client formats"))
-        .expect("process client formats");
+    dvc.process(7, &encode_vec(&quality).expect("encode quality mode"))
+        .expect("process quality mode");
     let confirm = ClientAudioOutputPdu::TrainingConfirm(TrainingConfirmPdu {
         timestamp: 0,
         pack_size: 0,
@@ -613,12 +623,43 @@ fn the_channel_without_the_stream_cannot_send() {
     assert!(rdpsnd.close().is_err());
 
     let messages = dvc.wave(vec![0; 8], 0).expect("wave on the dynamic channel");
-    let ServerAudioOutputPdu::Wave(info) =
-        decode::<ServerAudioOutputPdu<'_>>(&decode_dvc(&messages[0])).expect("decode")
-    else {
-        panic!("expected a WaveInfo PDU");
+    let [message] = messages.as_slice() else {
+        panic!("expected one message, got {}", messages.len());
     };
-    assert_eq!(info.block_no, 0);
+    let ServerAudioOutputPdu::Wave2(wave) = decode::<ServerAudioOutputPdu<'_>>(&decode_dvc(message)).expect("decode")
+    else {
+        panic!("expected a Wave2 PDU");
+    };
+    assert_eq!(wave.block_no, 0);
+}
+
+// oracle: spec MS-RDPEA §2.2.3.3 (the WaveInfo PDU, the only way to send audio below version 8, MUST be sent using
+// static virtual channels)
+#[test]
+fn a_client_below_version_8_on_the_dynamic_channel_falls_back_to_the_static_one() {
+    let rec = Arc::new(Mutex::new(Recording::default()));
+    let (mut rdpsnd, mut dvc) = dynamic_server(&rec);
+
+    assert!(rdpsnd.start().expect("start").is_empty());
+    dvc.start(7).expect("dvc start");
+    let replies = dvc
+        .process(
+            7,
+            &encode_vec(&client_formats(Version::V6)).expect("encode client formats"),
+        )
+        .expect("process client formats");
+    assert!(replies.is_empty(), "no training on the dynamic channel");
+    assert!(dvc.wave(vec![0; 8], 0).is_err());
+
+    let messages: Vec<SvcMessage> = rdpsnd.start_deferred().expect("fallback start").into();
+    let [message] = messages.as_slice() else {
+        panic!("expected one message, got {}", messages.len());
+    };
+    let encoded = message.encode_unframed_pdu().expect("encode");
+    assert!(matches!(
+        decode::<ServerAudioOutputPdu<'_>>(&encoded).expect("decode"),
+        ServerAudioOutputPdu::AudioFormat(_)
+    ));
 }
 
 // oracle: mutant the handler stopped again when the processors sharing the stream are dropped, or not stopped when

@@ -530,7 +530,7 @@ impl AudioOutputServer {
             vec![ServerOutput::Pdu(pdu::ServerAudioOutputPdu::Wave2(pdu))]
         } else {
             // Pre-v8: WaveInfo PDU (§2.2.3.3), then a bare Wave payload (§2.2.3.4).
-            // MS-RDPEA 2.2.3.3 reserves WaveInfo for the static channel, but a client that negotiates below version 8 on AUDIO_PLAYBACK_DVC has no other PDU to receive audio in, so the pair goes out as two messages there too.
+            // MS-RDPEA 2.2.3.3 sends WaveInfo on static channels only, and a negotiation below version 8 on AUDIO_PLAYBACK_DVC falls back to RDPSND, so this pair never goes out on the dynamic channel.
             if data.len() < usize::from(pdu::WavePdu::MIN_AUDIO_LENGTH) {
                 return Err(pdu_other_err!("wave data shorter than WaveInfo Data prefix"));
             }
@@ -629,6 +629,18 @@ impl AudioOutputServer {
                 // consume audio, whatever format ends up negotiated.
                 if !af.flags.contains(pdu::AudioFormatFlags::ALIVE) {
                     warn!(flags = ?af.flags, "Client audio formats lack the ALIVE flag; the client may play nothing");
+                }
+                // Below version 8 the client receives audio only in WaveInfo and Wave PDUs, and MS-RDPEA 2.2.3.3 sends
+                // WaveInfo on static channels only, so the negotiation moves to RDPSND before training.
+                if self.carrier == Some(Carrier::Dynamic) && af.version < pdu::Version::V8 {
+                    warn!(
+                        version = ?af.version,
+                        "Client negotiated below version 8 on AUDIO_PLAYBACK_DVC; falling back to RDPSND"
+                    );
+                    self.carrier = None;
+                    self.dvc = Some(DvcState::Declined);
+                    self.state = RdpsndState::Start;
+                    return Ok(vec![]);
                 }
                 self.client_format = Some(af);
                 if self.version()? >= pdu::Version::V6 {
