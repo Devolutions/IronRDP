@@ -28,8 +28,8 @@ use crate::channel::{lock, process_frames, versioned_messages};
 use crate::pdu::{
     AcknowledgeHostOperationPdu, AcknowledgeOperationPdu, AcknowledgeUndoPendingKeyEventsPdu, AcknowledgementType,
     CandidateList, ClientOptions, ClientPdu, EditControlFocusPdu, EditControlInfo, EditControlRange,
-    NotifyClientVersionPdu, PduLayout, ReconversionCandidatesPdu, ReportClientOptionsPdu, ServerPdu, TextInputRect,
-    TextString, UpdateTextAndSelectionPdu,
+    NotifyClientVersionPdu, PduLayout, ReconversionCandidatesPdu, ReportClientOptionsPdu, ServerPdu, TextInputFeature,
+    TextInputRect, TextString, UpdateModePdu, UpdateTextAndSelectionPdu,
 };
 use crate::{
     CLIENT_TO_SERVER_CHANNEL_NAME, MAX_MESSAGE_SIZE, MAX_PENDING_PDUS, QueueFull, SERVER_TO_CLIENT_CHANNEL_NAME,
@@ -74,6 +74,15 @@ pub struct TextInputConfig {
     pub version_minor: u32,
     /// Options reported after the version; none are reported when empty.
     pub options: ClientOptions,
+    /// Asks the server, as each edit control gains focus, to report where the control and its
+    /// selection move, which an input method needs to place its candidate window
+    /// ([`FocusedEditControl::range_bounds`]).
+    ///
+    /// The server sends `RDPTXT_GEOMETRY_CHANGED_PDU` only for the features turned on with
+    /// `RDPTXT_UPDATE_MODE_PDU` ([2.2.2.19]).
+    ///
+    /// [2.2.2.19]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpetxt/
+    pub geometry_tracking: bool,
 }
 
 impl Default for TextInputConfig {
@@ -81,7 +90,7 @@ impl Default for TextInputConfig {
     /// (minor bit 0x00000002), and predicted key reporting.
     ///
     /// The client hosts no input method, so it has no local text input system to wait for the keys
-    /// it sends.
+    /// it sends, nor a candidate window to place: geometry tracking is off.
     /// Without the option, the server routes keys back for the client input method with
     /// `RDPTXT_SEND_KEY_TO_HOST_PDU`, which this client cannot process ([2.2.2.54]).
     ///
@@ -91,6 +100,7 @@ impl Default for TextInputConfig {
             version_major: 1,
             version_minor: 0x0000_0002,
             options: ClientOptions::ENABLE_PREDICTED_KEY_REPORTING,
+            geometry_tracking: false,
         }
     }
 }
@@ -353,6 +363,9 @@ impl TextInputClient {
                         selection: EditControlRange::default(),
                         range_bounds: None,
                     });
+                    if self.config.geometry_tracking {
+                        self.track_geometry(focus.text_input_client_id, focus.edit_info.id)?;
+                    }
                 } else {
                     if self
                         .focus
@@ -586,6 +599,30 @@ impl TextInputClient {
             text_input_client_id,
             edit_control_id,
             acknowledgement_type,
+            operation_id,
+        })
+    }
+
+    /// Asks the server to report where the edit control and its selection move.
+    fn track_geometry(&mut self, text_input_client_id: u32, edit_control_id: u32) -> Result<(), QueueFull> {
+        // The key target whose text target is the control's text input client, else the focused
+        // one.
+        // UNTESTED: no live server confirms which host identifier it expects here.
+        let text_input_host_id = self
+            .key_targets
+            .iter()
+            .find_map(|(&host, &text_target)| (text_target == text_input_client_id).then_some(host))
+            .or(self.focused_host)
+            .unwrap_or(0);
+        let operation_id = self.next_operation_id();
+        self.send(UpdateModePdu {
+            text_input_host_id,
+            text_input_client_id,
+            edit_control_id,
+            features: (TextInputFeature::LAYOUT_CHANGE_TRACKING | TextInputFeature::SELECTION_TRACKING).0,
+            enabled: true,
+            custom_range: EditControlRange::default(),
+            prediction_mode_triggers: TextString::new(""),
             operation_id,
         })
     }

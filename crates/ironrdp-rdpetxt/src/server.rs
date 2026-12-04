@@ -6,6 +6,11 @@
 //! [`ServerToClientChannel`], when that channel opens and then whenever the server drains
 //! [`ServerToClientChannel::pending_messages`] or [`TextInputServer::pending_messages`].
 //!
+//! A server that keeps one [`TextInputServer`] across connections makes the processors of each
+//! connection with [`channels`]: the processors of an earlier connection then no longer change the
+//! shared state, and [`OpenChannel`] tells a channel opened on one connection from the same channel
+//! ID reused by the next.
+//!
 //! The application behind the text input objects, which acknowledges operations and reports
 //! focus and text changes, is the [`TextInputServerHandler`].
 
@@ -32,12 +37,25 @@ pub trait TextInputServerHandler: Send {
 /// Server state shared by both text input channel processors.
 pub type SharedTextInputServer = Arc<Mutex<TextInputServer>>;
 
+/// The server-to-client channel as opened on one connection.
+///
+/// Channel IDs start over with each connection, so the ID alone does not tell whether a batch
+/// encoded for the channel still belongs to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenChannel {
+    /// The connection, counted by [`channels`].
+    pub connection: u64,
+    pub channel_id: u32,
+}
+
 /// Server protocol state for MS-RDPETXT.
 pub struct TextInputServer {
     version_major: u32,
     version_minor: u32,
     client_version: Option<(u32, u32)>,
-    /// The open server-to-client channel.
+    /// The connection whose processors change this state; see [`channels`].
+    connection: u64,
+    /// The open server-to-client channel of that connection.
     channel_id: Option<u32>,
     handler: Box<dyn TextInputServerHandler>,
     /// INVARIANT: `pending.len() <= MAX_PENDING_PDUS`.
@@ -52,6 +70,7 @@ impl TextInputServer {
             version_major: 1,
             version_minor: 0x0000_0002,
             client_version: None,
+            connection: 0,
             channel_id: None,
             handler,
             pending: Vec::new(),
@@ -86,6 +105,14 @@ impl TextInputServer {
     /// Identifier of the server-to-client channel, while it is open.
     pub fn channel_id(&self) -> Option<u32> {
         self.channel_id
+    }
+
+    /// The server-to-client channel and the connection it is open on, while it is open.
+    pub fn open_channel(&self) -> Option<OpenChannel> {
+        self.channel_id.map(|channel_id| OpenChannel {
+            connection: self.connection,
+            channel_id,
+        })
     }
 
     /// Encodes the PDUs queued for the client, for the channel [`Self::channel_id`] names, or
@@ -136,6 +163,16 @@ impl TextInputServer {
             .try_for_each(|reply| self.send(reply))
     }
 
+    /// Starts the state of another connection: what the client of the previous one announced and
+    /// the PDUs still queued for it are dropped.
+    fn begin_connection(&mut self) -> u64 {
+        self.connection = self.connection.wrapping_add(1);
+        self.channel_id = None;
+        self.client_version = None;
+        self.pending.clear();
+        self.connection
+    }
+
     fn version_pdu(&self) -> ServerPdu {
         ServerPdu::NotifyServerVersion(NotifyServerVersionPdu {
             container_id: Guid::default(),
@@ -151,30 +188,58 @@ impl core::fmt::Debug for TextInputServer {
             .field("version_major", &self.version_major)
             .field("version_minor", &self.version_minor)
             .field("client_version", &self.client_version)
+            .field("connection", &self.connection)
             .field("channel_id", &self.channel_id)
             .field("pending", &self.pending.len())
             .finish_non_exhaustive()
     }
 }
 
+/// Makes the processors of both channels for a new connection.
+///
+/// The state of the previous connection is dropped, and its processors no longer change `server`,
+/// even when they start, receive or close late.
+pub fn channels(server: &SharedTextInputServer) -> (ServerToClientChannel, ClientToServerChannel) {
+    let connection = lock(server).begin_connection();
+    (
+        ServerToClientChannel {
+            server: Arc::clone(server),
+            connection,
+        },
+        ClientToServerChannel {
+            server: Arc::clone(server),
+            connection,
+        },
+    )
+}
+
 /// Server processor for [`SERVER_TO_CLIENT_CHANNEL_NAME`].
 #[derive(Debug)]
 pub struct ServerToClientChannel {
     server: SharedTextInputServer,
+    /// The connection this processor serves.
+    connection: u64,
 }
 
 impl ServerToClientChannel {
+    /// Makes a processor for the connection `server` serves now; [`channels`] starts another.
     pub fn new(server: SharedTextInputServer) -> Self {
-        Self { server }
+        let connection = lock(&server).connection;
+        Self { server, connection }
     }
 
     pub fn server(&self) -> &SharedTextInputServer {
         &self.server
     }
 
-    /// Encodes the PDUs queued for the client, or nothing while the channel is closed.
+    /// Encodes the PDUs queued for the client, or nothing while the channel is closed or the
+    /// server serves a later connection.
     pub fn pending_messages(&mut self) -> PduResult<Vec<SvcMessage>> {
-        lock(&self.server).pending_messages()
+        let mut server = lock(&self.server);
+        if server.connection != self.connection {
+            return Ok(Vec::new());
+        }
+        server.pending_messages()
     }
 }
 
@@ -186,8 +251,12 @@ impl DvcProcessor for ServerToClientChannel {
     }
 
     fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
-        debug!(channel_id, "Text input server-to-client channel started");
         let mut server = lock(&self.server);
+        if server.connection != self.connection {
+            debug!(channel_id, "Ignoring the text input channel of a previous connection");
+            return Ok(Vec::new());
+        }
+        debug!(channel_id, "Text input server-to-client channel started");
         server.channel_id = Some(channel_id);
         server.client_version = None;
         // The server announces its version first ([1.7] Versioning and Capability Negotiation).
@@ -205,11 +274,15 @@ impl DvcProcessor for ServerToClientChannel {
         Ok(Vec::new())
     }
 
-    fn close(&mut self, _channel_id: u32) {
+    fn close(&mut self, channel_id: u32) {
         let mut server = lock(&self.server);
+        if server.connection != self.connection || server.channel_id != Some(channel_id) {
+            debug!(channel_id, "Ignoring the close of a text input channel no longer open");
+            return;
+        }
         server.channel_id = None;
         server.take_pending();
-        debug!("Text input server-to-client channel closed");
+        debug!(channel_id, "Text input server-to-client channel closed");
     }
 }
 
@@ -219,11 +292,15 @@ impl DvcServerProcessor for ServerToClientChannel {}
 #[derive(Debug)]
 pub struct ClientToServerChannel {
     server: SharedTextInputServer,
+    /// The connection this processor serves.
+    connection: u64,
 }
 
 impl ClientToServerChannel {
+    /// Makes a processor for the connection `server` serves now; [`channels`] starts another.
     pub fn new(server: SharedTextInputServer) -> Self {
-        Self { server }
+        let connection = lock(&server).connection;
+        Self { server, connection }
     }
 
     pub fn server(&self) -> &SharedTextInputServer {
@@ -247,9 +324,14 @@ impl DvcProcessor for ClientToServerChannel {
         Ok(Vec::new())
     }
 
-    fn process(&mut self, _channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
+    fn process(&mut self, channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
+        let mut server = lock(&self.server);
+        if server.connection != self.connection {
+            debug!(channel_id, "Ignoring text input PDUs of a previous connection");
+            return Ok(Vec::new());
+        }
         process_frames(
-            &mut *lock(&self.server),
+            &mut *server,
             payload,
             TextInputServer::layout,
             ClientPdu::decode_body,

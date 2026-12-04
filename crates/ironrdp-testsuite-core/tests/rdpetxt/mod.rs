@@ -14,7 +14,8 @@ use ironrdp_rdpetxt::pdu::{
     OccludingViewsPdu, OcclusionList, PduLayout, ReconversionCandidatesPdu, RefreshClientPdu,
     RegisterRemoteEditControlPdu, RegisterRemoteKeyTargetPdu, ReportClientOptionsPdu, SelectionChangedPdu, ServerPdu,
     TextChangedPdu, TextFormat, TextInputHostSettings, TextInputRect, TextString, UndoPendingKeyEventsPdu,
-    UnregisterRemoteEditControlPdu, UpdateFormatPdu, UpdateInputProfilePdu, UpdateTextAndSelectionPdu, UpdateTextPdu,
+    UnregisterRemoteEditControlPdu, UpdateFormatPdu, UpdateInputProfilePdu, UpdateModePdu, UpdateTextAndSelectionPdu,
+    UpdateTextPdu,
 };
 use ironrdp_rdpetxt::server::{self, TextInputServer, TextInputServerHandler};
 use ironrdp_rdpetxt::{MAX_PENDING_PDUS, QueueFull};
@@ -461,6 +462,7 @@ fn client_answers_the_server_version_once_its_channel_opens() {
         version_major: 7,
         version_minor: 0x10,
         options: ClientOptions::ENABLE_PREDICTED_KEY_REPORTING,
+        geometry_tracking: false,
     };
     let client = TextInputClient::new(config).into_shared();
     let mut server_to_client = client::ServerToClientChannel::new(Arc::clone(&client));
@@ -1404,4 +1406,144 @@ async fn server_handle_keeps_pdus_flushed_while_the_channel_is_closed() {
     let mut server_to_client = server::ServerToClientChannel::new(Arc::clone(handle.server()));
     let started = server_to_client.start(SERVER_TO_CLIENT_ID).unwrap();
     assert_eq!(started.len(), 2, "the version announcement, then the queued PDU");
+}
+
+fn update_modes(pdus: &[ClientPdu]) -> Vec<UpdateModePdu> {
+    pdus.iter()
+        .filter_map(|pdu| match pdu {
+            ClientPdu::UpdateMode(update) => Some(update.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+// oracle: spec MS-RDPETXT §2.2.2.19 (LayoutChangeTracking, SelectionTracking cause geometry changes)
+#[test]
+fn geometry_tracking_client_asks_for_it_as_each_control_gains_focus() {
+    let config = TextInputConfig {
+        geometry_tracking: true,
+        ..TextInputConfig::default()
+    };
+    let (mut server_to_client, mut client_to_server) = client_channels(config);
+    receive(
+        &mut server_to_client,
+        &[
+            register_key_target(5, 7),
+            focus_gain_with_bounds(7, 2, rect(100, 200, 400, 230)),
+        ],
+    );
+
+    let updates = update_modes(&sent(&mut client_to_server));
+
+    let [update] = updates.as_slice() else {
+        panic!("expected one mode update, got {updates:?}");
+    };
+    assert_eq!(
+        (
+            update.text_input_host_id,
+            update.text_input_client_id,
+            update.edit_control_id
+        ),
+        (5, 7, 2)
+    );
+    assert_eq!(update.features, 0x0000_000C);
+    assert!(update.enabled);
+    assert_ne!(update.operation_id, 0);
+}
+
+// oracle: mutant asking for geometry tracking without the configuration
+#[test]
+fn default_client_asks_for_no_geometry_tracking() {
+    let (mut server_to_client, mut client_to_server) = client_channels(TextInputConfig::default());
+    receive(
+        &mut server_to_client,
+        &[focus_gain_with_bounds(7, 2, rect(100, 200, 400, 230))],
+    );
+
+    assert!(update_modes(&sent(&mut client_to_server)).is_empty());
+}
+
+// oracle: mutant clearing the open channel when the processor of a previous connection closes
+#[test]
+fn close_of_a_previous_connection_keeps_the_open_channel_and_its_queue() {
+    let server = acknowledging_server().into_shared();
+    let (mut first, _) = server::channels(&server);
+    first.start(SERVER_TO_CLIENT_ID).unwrap();
+    let (mut second, _) = server::channels(&server);
+    second.start(SERVER_TO_CLIENT_ID).unwrap();
+    let geometry = geometry_changed(7, 2, rect(0, 0, 10, 10), rect(1, 1, 2, 9));
+    server.lock().unwrap().send(geometry.clone()).unwrap();
+
+    first.close(SERVER_TO_CLIENT_ID);
+
+    assert!(first.pending_messages().unwrap().is_empty());
+    let messages = second.pending_messages().unwrap();
+    assert_eq!(server_pdus(&messages), [geometry]);
+    assert!(server.lock().unwrap().open_channel().is_some());
+}
+
+// oracle: mutant sending the next client PDUs queued for the previous one
+#[test]
+fn new_connection_drops_the_pdus_queued_for_the_previous_one() {
+    let server = acknowledging_server().into_shared();
+    let _first = server::channels(&server);
+    server
+        .lock()
+        .unwrap()
+        .send(geometry_changed(7, 2, rect(0, 0, 10, 10), rect(1, 1, 2, 9)))
+        .unwrap();
+    let (mut second, _) = server::channels(&server);
+
+    let started = second.start(SERVER_TO_CLIENT_ID).unwrap();
+
+    assert_eq!(started.len(), 1, "only the version announcement");
+}
+
+// oracle: spec MS-RDPETXT §1.7 (each channel opening negotiates the version again)
+#[test]
+fn client_pdus_of_a_previous_connection_leave_the_shared_state() {
+    let server = acknowledging_server().into_shared();
+    let (_, mut first) = server::channels(&server);
+    let (_, mut second) = server::channels(&server);
+    let version = encode_vec(&ClientPdu::NotifyClientVersion(NotifyClientVersionPdu {
+        version_major: 1,
+        version_minor: 2,
+    }))
+    .unwrap();
+
+    first.process(CLIENT_TO_SERVER_ID, &version).unwrap();
+    assert_eq!(server.lock().unwrap().client_version(), None);
+
+    second.process(CLIENT_TO_SERVER_ID, &version).unwrap();
+    assert_eq!(server.lock().unwrap().client_version(), Some((1, 2)));
+}
+
+// oracle: reference ironrdp-server README, Dynamic-channel writes (channel IDs are reused across connections)
+#[tokio::test]
+async fn server_handle_batch_is_stale_once_the_next_connection_reuses_its_channel_id() {
+    let handle = ironrdp_server::TextInputServerHandle::with_server(acknowledging_server());
+    let (mut first, _) = server::channels(handle.server());
+    first.start(SERVER_TO_CLIENT_ID).unwrap();
+    handle
+        .send(geometry_changed(7, 2, rect(0, 0, 10, 10), rect(1, 1, 2, 9)))
+        .unwrap();
+    let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let flush = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.flush(&events).await }
+    });
+    let Some(ironrdp_server::ServerEvent::DynamicChannelWithCompletion {
+        completion, is_current, ..
+    }) = received.recv().await
+    else {
+        panic!("expected a dynamic channel write");
+    };
+    assert!(is_current());
+
+    let (mut second, _) = server::channels(handle.server());
+    second.start(SERVER_TO_CLIENT_ID).unwrap();
+
+    assert!(!is_current());
+    drop(completion);
+    flush.await.unwrap().unwrap();
 }

@@ -8,7 +8,7 @@
 use std::sync::{Arc, PoisonError};
 
 use ironrdp_dvc::{DrdynvcClient, DvcMessageBatch};
-use ironrdp_rdpetxt::client::{ClientToServerChannel, ServerToClientChannel, TextInputClient};
+use ironrdp_rdpetxt::client::{ClientToServerChannel, ServerToClientChannel, TextInputClient, TextInputConfig};
 use ironrdp_rdpetxt::pdu::TextInputRect;
 use ironrdp_session::{ActiveStage, ActiveStageOutput, SessionResult};
 use tracing::{debug, warn};
@@ -17,7 +17,13 @@ use crate::rdp::TextInputArea;
 
 /// Registers both text input channels around one shared client.
 pub(crate) fn attach(drdynvc: DrdynvcClient) -> DrdynvcClient {
-    let client = TextInputClient::default().into_shared();
+    // The front end places the local input method at the caret, which the server reports only
+    // when asked to.
+    let client = TextInputClient::new(TextInputConfig {
+        geometry_tracking: true,
+        ..TextInputConfig::default()
+    })
+    .into_shared();
     let server_to_client = Arc::clone(&client);
     // The server may close and reopen the channels during a session, so each opening gets a new
     // processor sharing the client.

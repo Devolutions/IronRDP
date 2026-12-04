@@ -4857,9 +4857,10 @@ async fn active_session(
     let rail_support_level = connection_result.rail_support_level;
     let mut image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
     let mut desktop_update_extent = None;
-    // The text input area last reported to the front end.
+    // The text input area last reported to the front end, or `None` until the first report of this
+    // connection, which then also clears an area the previous connection left.
     #[cfg(feature = "text-input")]
-    let mut text_input_area = None;
+    let mut text_input_area: Option<Option<TextInputArea>> = None;
 
     // We retain the factory to drive the Deactivation-Reactivation Sequence locally.
     let activation_factory = connection_result.activation_factory;
@@ -5668,13 +5669,13 @@ async fn active_session(
             iteration.reply_tunnel = None;
         }
 
-        // UNTESTED: that a change of the area reaches the front end once, after the PDUs that
-        // made it; only the area itself is tested.
+        // UNTESTED: that a change of the area, and the first area of each connection, reach the
+        // front end once, after the PDUs that made it; only the area itself is tested.
         #[cfg(feature = "text-input")]
         {
             let area = crate::text_input::area(&active_stage);
-            if area != text_input_area {
-                text_input_area = area;
+            if text_input_area != Some(area) {
+                text_input_area = Some(area);
                 if !send_active_output_event(output_event_sender, RdpOutputEvent::TextInputArea(area), close_receiver)
                     .await?
                 {

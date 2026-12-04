@@ -12,9 +12,7 @@ use ironrdp_dvc as dvc;
 use ironrdp_error::ResultExt as _;
 use ironrdp_rdpetxt::QueueFull;
 use ironrdp_rdpetxt::pdu::ServerPdu;
-use ironrdp_rdpetxt::server::{
-    ClientToServerChannel, ServerToClientChannel, SharedTextInputServer, TextInputServer, TextInputServerHandler,
-};
+use ironrdp_rdpetxt::server::{SharedTextInputServer, TextInputServer, TextInputServerHandler};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::error::{ServerError, ServerErrorExt as _, ServerErrorKind, ServerResult};
@@ -28,7 +26,8 @@ use crate::server::{DynamicChannelFactory, ServerEvent};
 /// Replies the [`TextInputServerHandler`] returns for client PDUs are queued the same way and leave
 /// with the next flush.
 ///
-/// The handle tracks one connection at a time, as `RdpServer` serves them.
+/// The handle tracks one connection at a time, as `RdpServer` serves them: each connection starts
+/// with no PDU queued, and a batch encoded for one connection is never written on the next.
 #[derive(Clone)]
 pub struct TextInputServerHandle {
     server: SharedTextInputServer,
@@ -62,7 +61,7 @@ impl TextInputServerHandle {
     /// Queues `pdu` for the client.
     ///
     /// PDUs queued while the channel is closed leave when it opens, after the version
-    /// announcement.
+    /// announcement, unless another connection starts first.
     pub fn send(&self, pdu: impl Into<ServerPdu>) -> Result<(), QueueFull> {
         lock(&self.server).send(pdu)
     }
@@ -78,20 +77,20 @@ impl TextInputServerHandle {
             .acquire_owned()
             .await
             .map_err(|_closed| ServerError::channel("acquire text input write permit"))?;
-        let (channel_id, messages) = {
+        let (channel, messages) = {
             let mut server = lock(&self.server);
-            let Some(channel_id) = server.channel_id() else {
+            let Some(channel) = server.open_channel() else {
                 return Ok(());
             };
             let messages = server
                 .pending_messages()
                 .map_err_kind("encode text input PDUs", ServerErrorKind::Pdu)?;
-            (channel_id, messages)
+            (channel, messages)
         };
         if messages.is_empty() {
             return Ok(());
         }
-        let batch = dvc::DvcMessageBatch::try_new(channel_id, messages)
+        let batch = dvc::DvcMessageBatch::try_new(channel.channel_id, messages)
             .map_err(|error| ServerError::reason("batch text input PDUs", error.to_string()))?;
         let (completion, done) = oneshot::channel();
         let server = Arc::clone(&self.server);
@@ -100,9 +99,9 @@ impl TextInputServerHandle {
                 batch,
                 completion,
                 permit,
-                // A reopened channel answers another version exchange, so the batch belongs to
-                // the channel it was encoded for.
-                is_current: Box::new(move || lock(&server).channel_id() == Some(channel_id)),
+                // A reopened channel answers another version exchange, and the next connection
+                // reuses channel IDs, so the batch belongs to the channel it was encoded for.
+                is_current: Box::new(move || lock(&server).open_channel() == Some(channel)),
             })
             .map_err(|_closed| ServerError::channel("send text input PDUs"))?;
         // A closed receiver means the batch was discarded; the server's queue for the next
@@ -122,9 +121,11 @@ impl core::fmt::Debug for TextInputServerHandle {
 
 impl DynamicChannelFactory for TextInputServerHandle {
     fn attach(&self, channels: dvc::DrdynvcServer) -> dvc::DrdynvcServer {
+        // Each attachment serves a new connection.
+        let (server_to_client, client_to_server) = ironrdp_rdpetxt::server::channels(&self.server);
         channels
-            .with_dynamic_channel(ServerToClientChannel::new(Arc::clone(&self.server)))
-            .with_dynamic_channel(ClientToServerChannel::new(Arc::clone(&self.server)))
+            .with_dynamic_channel(server_to_client)
+            .with_dynamic_channel(client_to_server)
     }
 }
 

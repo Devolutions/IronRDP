@@ -716,6 +716,7 @@ impl RpcApp {
                 window.set_outer_position(PhysicalPosition::new(x, y));
             }
             self.rail_windows.set_origin(pdu.window_id, x, y);
+            self.place_ime_area();
             return;
         }
         #[cfg(windows)]
@@ -729,6 +730,8 @@ impl RpcApp {
             };
             self.rail_windows
                 .set_origin(pdu.window_id, i32::from(rectangle.left), i32::from(rectangle.top));
+            // The area stays where it is on the screen when the window holding it moves.
+            self.place_ime_area();
             self.send_rail_input(RailInputEvent::WindowMove(ironrdp_rail::pdu::WindowMovePdu {
                 window_id: pdu.window_id,
                 rectangle,
