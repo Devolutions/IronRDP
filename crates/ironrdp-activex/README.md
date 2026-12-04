@@ -285,7 +285,7 @@ secret.
 
 ### `IMsRdpClient8::SendRemoteAction`
 
-`SendRemoteAction` is supported only for an active session and translates the documented `RemoteSessionActionType` shell actions into the corresponding complete RDP scancode shortcut.
+`SendRemoteAction` translates the documented `RemoteSessionActionType` shell actions into complete RDP scancode shortcuts for an active session.
 It does not use a local keyboard hook, so these actions are sent to the remote session regardless of host focus.
 IronRDP sends each key press and release as a Fast-Path keyboard event as specified by [MS-RDPBCGR 2.2.8.1.2.2.1].
 Held modifiers and shortcut keys are released before the action, then restored within the same transaction.
@@ -299,10 +299,10 @@ Held modifiers and shortcut keys are released before the action, then restored w
 | `RemoteSessionActionActionCenter` | 5 | `Win+A` |
 | `RemoteSessionActionTaskManager` | 6 | `Ctrl+Shift+Esc` |
 
-`RemoteSessionActionSnap` (2) is deprecated by Microsoft and returns `E_NOTIMPL`.
+`RemoteSessionActionSnap` (2) is deprecated and returns `S_OK` without sending input, even while disconnected, matching mstscax.
 
 Unknown action values return `E_INVALIDARG`.
-An inactive session returns `E_UNEXPECTED`.
+Other supported actions return `E_UNEXPECTED` while disconnected.
 `RemoteSessionActionType` contains remote shell UI actions only; it does not include session shutdown, reconnect, or other lifecycle requests.
 
 [RemoteSessionActionType]: https://learn.microsoft.com/windows/win32/termserv/remotesessionactiontype
@@ -821,6 +821,20 @@ mstscax turns the Alt replacements off while its low-level keyboard hook sends t
 combinations; IronRDP installs no such hook, so the replacements work in every `KeyboardHookMode`.
 The hotkey properties and `AcceleratorPassthrough` accept any value while disconnected and return
 `E_FAIL` once a connection starts, as in mstscax.
+
+`allowBackgroundInput` defaults to 0: keyboard and pointer messages delivered to an unfocused renderer are ignored.
+Setting it to 1 or -1 accepts host-delivered input without installing a global input hook; other values return `E_INVALIDARG`.
+Mouse clicks still focus the renderer.
+Focus loss or disabling background input while unfocused releases held keys and buttons.
+
+The MsRdpEx extended properties `KeyboardHookToggleShortcutEnabled` (`VT_BOOL`, default false) and `KeyboardHookToggleShortcutKey` (`VT_BSTR`, default `"Space"`) enable Ctrl+Alt+key to switch `KeyboardHookMode` from 0 to 1, or from 1 or 2 to 0.
+As in [MsRdpEx], the shortcut also reaches the remote session, responds to repeated `WM_KEYDOWN` messages, and is not restricted to fullscreen.
+Key names are case-insensitive and use MsRdpEx's mapped key names, including letters, digits, F1 through F12, `Space`, navigation keys, punctuation, and numeric-keypad keys.
+Unmapped names, including `None`, `PrintScreen`, and `NumPad_Enter`, return `E_INVALIDARG` rather than silently disabling the shortcut.
+The toggle changes the control's existing keyboard-redirection policy; it does not install a low-level keyboard hook.
+
+[MsRdpEx]: https://github.com/Devolutions/MsRdpEx/blob/5b601f2f6d75a3cf81cf79ee1882ff88d0246aa1/dll/ApiHooks.cpp
+
 The up and down focus-release hotkeys (Ctrl+Alt+Up and Ctrl+Alt+Down, `OnFocusReleased(2)` and
 `OnFocusReleased(-2)`) use their mstscax defaults; mstscax places their accessors past the
 `IMsRdpClientAdvancedSettings8` members, outside the published type library, and the control keeps
@@ -863,8 +877,14 @@ Settings without an IronRDP effect accept only the value that matches IronRDP's 
 - `SasSequence` reads `0xAA03` (`RNS_US_SAS_DEL_ALT_CTRL`), the sequence the Ctrl+Alt+End hotkey sends.
 - `RelativeMouseMode` reads false. In mstscax it accepts a server-requested switch through an
   undocumented input-mode PDU that IronRDP does not decode; use `AllowRelativeMouseMode` instead.
-- `EnableSuperPan` reads false because the renderer scales or centers the remote desktop and never
-  pans it. `SuperPanAccelerationFactor` returns `E_NOTIMPL` in both directions.
+
+`EnableSuperPan` enables edge panning of an oversized fullscreen desktop without smart sizing.
+Outward raw mouse motion at a renderer edge scrolls that axis by the motion delta times `SuperPanAccelerationFactor`; motion that would cross the desktop boundary is ignored.
+The factor defaults to 1, rejects 0 with `E_INVALIDARG`, and caps values above 50 like mstscax.
+Rendering, damage rectangles, and pointer coordinates share the panned viewport.
+Panning pauses outside fullscreen, while smart sizing or relative mouse input is active, and for RemoteApp or multimonitor sessions.
+Enabling it while RemoteApp or multimonitor mode is configured returns `E_NOTIMPL`; invalid `VARIANT_BOOL` values return `E_INVALIDARG`.
+Raw mouse registration is limited to the focused, visible, connected renderer and is released on focus loss, input cancellation, disconnection, and renderer destruction.
 
 mstscax's `put_InputAllowed` belongs to a private interface outside the published type library,
 so the control does not expose it.
