@@ -1649,6 +1649,7 @@ struct CompatibilitySettings {
     gateway_usage_method: u32,
     gateway_creds_source: u32,
     gateway_cred_sharing: u32,
+    gateway_profile_usage_method: u32,
     secured_start_program: String,
     secured_work_dir: String,
     secured_fullscreen: i32,
@@ -1741,6 +1742,7 @@ impl Default for CompatibilitySettings {
             gateway_usage_method: 0,
             gateway_creds_source: GATEWAY_CREDS_USERPASS,
             gateway_cred_sharing: 1,
+            gateway_profile_usage_method: 0,
             secured_start_program: String::new(),
             secured_work_dir: String::new(),
             secured_fullscreen: 0,
@@ -3585,6 +3587,8 @@ fn domain_qualified_username(domain: &str, username: &str) -> String {
 const GATEWAY_CREDS_USERPASS: u32 = 0;
 /// `TSC_PROXY_CREDS_MODE_SMARTCARD`: smart-card authentication selected through a native prompt.
 const GATEWAY_CREDS_SMARTCARD: u32 = 1;
+/// `TSC_PROXY_CREDS_MODE_ANY`: run as password mode, the only interactive method IronRDP offers.
+const GATEWAY_CREDS_ANY: u32 = 4;
 /// Highest `TSC_PROXY_CREDS_MODE_*` value mstscax accepts.
 const GATEWAY_CREDS_MAX: u32 = 6;
 
@@ -3605,13 +3609,20 @@ enum PromptedGatewayCredentials {
     SmartCard(Box<GwSmartCardCredentials>),
 }
 
-fn gateway_creds_mode(value: u32) -> core::result::Result<GatewayCredsMode, HRESULT> {
+/// Resolves a stored `GatewayCredsSource` to the sign-in IronRDP performs at connect time.
+///
+/// The setter stores every value mstscax accepts, so hosts that set the gateway properties in
+/// sequence reach the later setters; modes IronRDP cannot honor fail here instead.
+fn gateway_creds_mode(value: u32) -> Result<GatewayCredsMode> {
     match value {
-        GATEWAY_CREDS_USERPASS => Ok(GatewayCredsMode::UserPass),
+        GATEWAY_CREDS_USERPASS | GATEWAY_CREDS_ANY => Ok(GatewayCredsMode::UserPass),
         GATEWAY_CREDS_SMARTCARD => Ok(GatewayCredsMode::SmartCard),
-        // mstscax accepts these modes; IronRDP cannot honor them, including ANY (4).
-        2..=GATEWAY_CREDS_MAX => Err(E_NOTIMPL),
-        _ => Err(E_INVALIDARG),
+        // 5 (TSC_PROXY_CREDS_MODE_COOKIE) needs GatewayEncryptedAuthCookie, which is not supported.
+        2..=GATEWAY_CREDS_MAX => Err(Error::new(
+            E_NOTIMPL,
+            format!("GatewayCredsSource {value} is not supported; use 0 (password), 1 (smart card) or 4 (any)"),
+        )),
+        _ => Err(Error::new(E_INVALIDARG, format!("invalid GatewayCredsSource {value}"))),
     }
 }
 
@@ -3639,9 +3650,7 @@ fn active_x_gateway_credentials_source(compatibility: &CompatibilitySettings) ->
         ));
     }
 
-    gateway_creds_mode(compatibility.gateway_creds_source)
-        .map(Some)
-        .map_err(Error::from_hresult)
+    gateway_creds_mode(compatibility.gateway_creds_source).map(Some)
 }
 
 /// Returns the native prompt `start_connection` must show before building the gateway transport.
@@ -4160,26 +4169,28 @@ unsafe extern "system" fn transport_get_gateway_usage_method(this: *mut c_void, 
     }
 }
 
-unsafe extern "system" fn transport_put_gateway_profile_usage_method(_this: *mut c_void, value: u32) -> HRESULT {
-    let _ = value;
-    trace_host_call("E_NOTIMPL:TransportSettings::put_GatewayProfileUsageMethod");
-    E_NOTIMPL
+// IronRDP reads no gateway profile, so both TSC_PROXY_PROFILE_MODE values connect with the explicit
+// transport settings; storing the value keeps hosts that set it before the gateway hostname working.
+unsafe extern "system" fn transport_put_gateway_profile_usage_method(this: *mut c_void, value: u32) -> HRESULT {
+    if value > 1 {
+        return E_INVALIDARG;
+    }
+    let object = unsafe { &*(this.cast::<TransportSettingsObject>()) };
+    object.settings.borrow_mut().gateway_profile_usage_method = value;
+    S_OK
 }
 
-unsafe extern "system" fn transport_get_gateway_profile_usage_method(_this: *mut c_void, value: *mut u32) -> HRESULT {
-    if let Err(error) = write_out(value, 0) {
-        return error.code();
+unsafe extern "system" fn transport_get_gateway_profile_usage_method(this: *mut c_void, value: *mut u32) -> HRESULT {
+    let object = unsafe { &*(this.cast::<TransportSettingsObject>()) };
+    match write_out(value, object.settings.borrow().gateway_profile_usage_method) {
+        Ok(()) => S_OK,
+        Err(error) => error.code(),
     }
-    trace_host_call("E_NOTIMPL:TransportSettings::get_GatewayProfileUsageMethod");
-    E_NOTIMPL
 }
 
 unsafe extern "system" fn transport_put_gateway_creds_source(this: *mut c_void, value: u32) -> HRESULT {
-    if let Err(code) = gateway_creds_mode(value) {
-        if code == E_NOTIMPL {
-            trace_host_call("E_NOTIMPL:TransportSettings::put_GatewayCredsSource");
-        }
-        return code;
+    if value > GATEWAY_CREDS_MAX {
+        return E_INVALIDARG;
     }
     let object = unsafe { &*(this.cast::<TransportSettingsObject>()) };
     object.settings.borrow_mut().gateway_creds_source = value;
@@ -21027,7 +21038,7 @@ mod tests {
     }
 
     #[test]
-    fn gateway_creds_source_accepts_only_honored_microsoft_values() {
+    fn gateway_creds_source_stores_every_mstscax_value() {
         let settings = Rc::new(RefCell::new(CompatibilitySettings::default()));
         let mut object = CompatibilitySettingsObject {
             vtable: transport_vtable(),
@@ -21039,19 +21050,15 @@ mod tests {
         };
         let this = (&mut object as *mut TransportSettingsObject).cast::<c_void>();
 
-        for value in [GATEWAY_CREDS_SMARTCARD, GATEWAY_CREDS_USERPASS] {
-            assert_eq!(unsafe { transport_put_gateway_creds_source(this, value) }, S_OK);
+        for value in 0..=GATEWAY_CREDS_MAX {
+            assert_eq!(
+                unsafe { transport_put_gateway_creds_source(this, value) },
+                S_OK,
+                "{value}"
+            );
             let mut returned = u32::MAX;
             assert_eq!(unsafe { transport_get_gateway_creds_source(this, &mut returned) }, S_OK);
             assert_eq!(returned, value);
-        }
-        // mstscax accepts 2..=6; IronRDP cannot honor them, including TSC_PROXY_CREDS_MODE_ANY (4).
-        for value in 2..=6 {
-            assert_eq!(
-                unsafe { transport_put_gateway_creds_source(this, value) },
-                E_NOTIMPL,
-                "{value}"
-            );
         }
         for value in [7, 99, u32::MAX] {
             assert_eq!(
@@ -21060,9 +21067,114 @@ mod tests {
                 "{value}"
             );
         }
-        assert_eq!(settings.borrow().gateway_creds_source, GATEWAY_CREDS_USERPASS);
+        assert_eq!(settings.borrow().gateway_creds_source, GATEWAY_CREDS_MAX);
     }
 
+    #[test]
+    fn gateway_creds_source_any_signs_in_with_a_password_and_others_fail_at_connect() {
+        let (settings, mut compatibility) = gateway_test_settings();
+        compatibility.gateway_creds_source = GATEWAY_CREDS_ANY;
+        assert_eq!(active_x_gateway_prompt(&compatibility).expect("ANY is supported"), None);
+        let (_, username, password, smart_card) = gateway_test_transport(&settings, &compatibility, None);
+        assert_eq!(username, "RDP\\server-user");
+        assert_eq!(password, "server-password");
+        assert!(smart_card.is_none());
+
+        compatibility.gateway_cred_sharing = 0;
+        assert_eq!(
+            active_x_gateway_prompt(&compatibility).expect("ANY is supported"),
+            Some(GatewayPrompt::Password)
+        );
+
+        for value in [2, 3, 5, 6] {
+            compatibility.gateway_creds_source = value;
+            let error = match active_x_transport(&settings, &compatibility, None) {
+                Ok(_) => panic!("GatewayCredsSource {value} must not connect"),
+                Err(error) => error,
+            };
+            assert_eq!(error.code(), E_NOTIMPL, "{value}");
+            assert!(error.message().contains("GatewayCredsSource"), "{value}");
+        }
+    }
+
+    #[test]
+    fn gateway_profile_usage_method_round_trips_and_rejects_other_values() {
+        let settings = Rc::new(RefCell::new(CompatibilitySettings::default()));
+        let mut object = CompatibilitySettingsObject {
+            vtable: transport_vtable(),
+            references: AtomicU32::new(1),
+            settings: Rc::clone(&settings),
+            native_mstsc_credential_bridge: None,
+            remote_program_bridge: None,
+            server_object: false,
+        };
+        let this = (&mut object as *mut TransportSettingsObject).cast::<c_void>();
+
+        let mut returned = u32::MAX;
+        assert_eq!(
+            unsafe { transport_get_gateway_profile_usage_method(this, &mut returned) },
+            S_OK
+        );
+        assert_eq!(returned, 0);
+        assert_eq!(unsafe { transport_put_gateway_profile_usage_method(this, 1) }, S_OK);
+        assert_eq!(
+            unsafe { transport_get_gateway_profile_usage_method(this, &mut returned) },
+            S_OK
+        );
+        assert_eq!(returned, 1);
+        assert_eq!(
+            unsafe { transport_put_gateway_profile_usage_method(this, 2) },
+            E_INVALIDARG
+        );
+        assert_eq!(settings.borrow().gateway_profile_usage_method, 1);
+    }
+
+    /// A host may set every gateway property inside one error handler, so any failing setter skips
+    /// the hostname and credentials that follow it.
+    #[test]
+    fn gateway_setter_sequence_with_any_mode_configures_the_gateway() {
+        let settings = Rc::new(RefCell::new(CompatibilitySettings::default()));
+        let mut object = CompatibilitySettingsObject {
+            vtable: transport_vtable(),
+            references: AtomicU32::new(1),
+            settings: Rc::clone(&settings),
+            native_mstsc_credential_bridge: None,
+            remote_program_bridge: None,
+            server_object: false,
+        };
+        let this = (&mut object as *mut TransportSettingsObject).cast::<c_void>();
+        let hostname = BSTR::from("gateway.example.test:443");
+        let username = BSTR::from("gateway-user");
+        let domain = BSTR::from("GATEWAY");
+        let password = BSTR::from("gateway-password");
+
+        let results = unsafe {
+            [
+                transport_put_gateway_creds_source(this, GATEWAY_CREDS_ANY),
+                transport_put_gateway_usage_method(this, GatewayUsageMethod::UseAlways.as_i64() as u32),
+                transport_put_gateway_profile_usage_method(this, 0),
+                transport_put_gateway_cred_sharing(this, 0),
+                transport_put_gateway_hostname(this, hostname.as_ptr()),
+                transport_put_gateway_username(this, username.as_ptr()),
+                transport_put_gateway_domain(this, domain.as_ptr()),
+                transport_put_gateway_password(this, password.as_ptr()),
+            ]
+        };
+        assert_eq!(results, [S_OK; 8]);
+
+        let server = Settings {
+            username: "server-user".to_owned(),
+            password: Some("server-password".to_owned()),
+            ..Settings::default()
+        };
+        let compatibility = settings.borrow();
+        assert_eq!(active_x_gateway_prompt(&compatibility).expect("ANY is supported"), None);
+        let (endpoint, username, password, smart_card) = gateway_test_transport(&server, &compatibility, None);
+        assert_eq!(endpoint, "gateway.example.test:443");
+        assert_eq!(username, "GATEWAY\\gateway-user");
+        assert_eq!(password, "gateway-password");
+        assert!(smart_card.is_none());
+    }
     #[test]
     fn gateway_cred_sharing_round_trips_and_rejects_other_values() {
         let settings = Rc::new(RefCell::new(CompatibilitySettings::default()));
