@@ -674,6 +674,41 @@ proptest! {
 }
 
 #[test]
+fn static_channel_decompresses_chunks_before_reassembly() {
+    let mut channel = StaticVirtualChannel::new(ContextChannel::new(Some(7), None));
+    let compressed = ChannelControlFlags::PACKET_COMPRESSED;
+    let mut calls = 0;
+    let mut decompress = |chunk: &[u8], flags: ChannelControlFlags| {
+        calls += 1;
+        assert!(flags.contains(compressed));
+        Ok(match chunk {
+            b"abc" => b"hello ".to_vec(),
+            b"de" => b"world".to_vec(),
+            other => panic!("unexpected compressed chunk {other:?}"),
+        })
+    };
+
+    let reply = channel
+        .process_with_decompression(
+            &channel_chunk(b"abc", 11, ChannelControlFlags::FLAG_FIRST | compressed),
+            &mut decompress,
+        )
+        .expect("first compressed chunk should be accepted");
+    assert!(reply.is_empty());
+
+    let reply = channel
+        .process_with_decompression(
+            &channel_chunk(b"de", 11, ChannelControlFlags::FLAG_LAST | compressed),
+            &mut decompress,
+        )
+        .expect("last compressed chunk should complete the message");
+
+    assert_eq!(reply.len(), 1);
+    assert_eq!(delivered(&channel), &[(7, b"hello world".to_vec())]);
+    assert_eq!(calls, 2);
+}
+
+#[test]
 fn static_channel_chunks_show_protocol_header_only_when_requested() {
     // Windows drops multi-chunk RDPDR PDUs that carry CHANNEL_FLAG_SHOW_PROTOCOL, so chunking
     // must not add it on its own.
