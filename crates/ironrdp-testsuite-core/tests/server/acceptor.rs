@@ -2308,6 +2308,62 @@ async fn credssp_failed_logon_is_reported_as_logon_failure(
     assert_eq!(ts_request.error_code, Some(NStatusCode::LOGON_FAILURE));
 }
 
+/// A refused logon reports the refusal status in errorCode, also for credentials that are correct,
+/// so that the client can tell the user why.
+// oracle: spec MS-CSSP §2.2.1 (errorCode carries the NTSTATUS failure code for versions 3, 4 and 6)
+// oracle: reference mstsc on Windows 10 22H2 shows "the user account has been locked" for STATUS_ACCOUNT_LOCKED_OUT
+#[rstest::rstest]
+#[tokio::test]
+async fn credssp_refused_logon_reports_the_refusal_status(
+    #[values(SecurityProtocol::HYBRID, SecurityProtocol::HYBRID_EX)] protocol: SecurityProtocol,
+) {
+    let mut acceptor = negotiated_acceptor(protocol);
+    acceptor.refuse_logon(NStatusCode::ACCOUNT_LOCKED_OUT);
+    let public_key = vec![0x42; 32];
+    let (mut client, request) = CredsspSequence::init(
+        ironrdp_connector::Credentials::UsernamePassword {
+            username: "alice".to_owned(),
+            password: "secret".to_owned(),
+        },
+        None,
+        protocol,
+        "server.example.com".to_owned().into(),
+        public_key.clone(),
+        CredsspAuth::Ntlm,
+    )
+    .unwrap();
+    let first_message = client_credssp_message(&mut client, request);
+    let mut framed = Framed::<HandshakeStream>::new(HandshakeStream {
+        incoming: [first_message].into(),
+        credssp_client: Some(client),
+        ..HandshakeStream::default()
+    });
+    let outgoing = Rc::clone(&framed.get_inner().0.outgoing);
+    let mut handler = SetupHandler::default();
+    let result = accept_credssp_with(
+        &mut framed,
+        &mut acceptor,
+        &mut NoNetwork,
+        "client.example.com".to_owned().into(),
+        public_key,
+        None,
+        &mut handler,
+    )
+    .await;
+
+    assert!(result.is_err(), "the logon should be refused");
+    assert!(handler.received.is_empty());
+
+    let outgoing = outgoing.borrow();
+    let mut writes = outgoing.iter().rev();
+    if protocol == SecurityProtocol::HYBRID_EX {
+        // oracle: spec MS-RDPBCGR §2.2.10.2 (Early User Authorization Result PDU, AUTHZ_ACCESS_DENIED)
+        assert_eq!(writes.next().unwrap(), &5u32.to_le_bytes());
+    }
+    let ts_request = TsRequest::from_buffer(writes.next().unwrap()).unwrap();
+    assert_eq!(ts_request.error_code, Some(NStatusCode::ACCOUNT_LOCKED_OUT));
+}
+
 /// Alice and Bob, the accounts the several-credentials tests accept.
 fn two_accounts() -> Vec<Credentials> {
     vec![
