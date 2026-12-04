@@ -11,8 +11,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_SUBTRACT, VK_UP,
 };
 use windows::Win32::UI::Input::{
-    GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
-    RIDEV_CAPTUREMOUSE, RIDEV_NOLEGACY, RIDEV_REMOVE, RIM_TYPEMOUSE, RegisterRawInputDevices,
+    GetRawInputData, GetRegisteredRawInputDevices, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE,
+    RAWINPUTHEADER, RID_INPUT, RIDEV_CAPTUREMOUSE, RIDEV_NOLEGACY, RIDEV_REMOVE, RIM_TYPEMOUSE,
+    RegisterRawInputDevices,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ClipCursor, RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP, RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP,
@@ -306,6 +307,7 @@ pub(super) struct RelativeMouse {
 }
 
 struct RelativeMouseCapture {
+    raw_input: RawMouseRegistration,
     restore_position: Option<POINT>,
     /// Buttons the server saw go down through relative events and has not seen released.
     pressed: PointerRelFlags,
@@ -388,6 +390,59 @@ fn register_raw_mouse(window: HWND, flags: windows::Win32::UI::Input::RAWINPUTDE
     unsafe { RegisterRawInputDevices(&[device], size_of::<RAWINPUTDEVICE>() as u32) }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct RawMouseRegistration {
+    window: HWND,
+    flags: windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS,
+    previous: Option<RAWINPUTDEVICE>,
+}
+
+impl RawMouseRegistration {
+    fn acquire(window: HWND, flags: windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS) -> Result<Self> {
+        let previous = registered_raw_mouse()?;
+        register_raw_mouse(window, flags)?;
+        Ok(Self {
+            window,
+            flags,
+            previous,
+        })
+    }
+
+    fn release(&self) -> Result<()> {
+        if let Some(current) = registered_raw_mouse()?
+            && current.hwndTarget == self.window
+            && current.dwFlags == self.flags
+        {
+            if let Some(previous) = self.previous {
+                unsafe { RegisterRawInputDevices(&[previous], size_of::<RAWINPUTDEVICE>() as u32) }?;
+            } else {
+                register_raw_mouse(HWND::default(), RIDEV_REMOVE)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn registered_raw_mouse() -> Result<Option<RAWINPUTDEVICE>> {
+    let mut count = 0;
+    let size = size_of::<RAWINPUTDEVICE>() as u32;
+    if unsafe { GetRegisteredRawInputDevices(None, &mut count, size) } == u32::MAX {
+        return Err(Error::from_thread());
+    }
+    if count == 0 {
+        return Ok(None);
+    }
+    let mut devices = vec![RAWINPUTDEVICE::default(); count as usize];
+    let written = unsafe { GetRegisteredRawInputDevices(Some(devices.as_mut_ptr()), &mut count, size) };
+    if written == u32::MAX {
+        return Err(Error::from_thread());
+    }
+    Ok(devices
+        .into_iter()
+        .take(written as usize)
+        .find(|device| device.usUsagePage == 0x01 && device.usUsage == 0x02))
+}
+
 pub(super) fn super_pan_enabled(control: &Control) -> bool {
     let compatibility = control.compatibility.borrow();
     compatibility.input_policy.super_pan_enabled
@@ -413,7 +468,6 @@ pub(super) fn post_input_policy_update(window: HWND) -> Result<()> {
 
 pub(super) fn update_super_pan(control: &Control, window: HWND) {
     if control.relative_mouse.borrow().capture.is_some() {
-        control.super_pan_raw_input.set(false);
         return;
     }
     let enabled = super_pan_enabled(control);
@@ -425,26 +479,25 @@ pub(super) fn update_super_pan(control: &Control, window: HWND) {
         && !window.0.is_null()
         && unsafe { IsWindowVisible(window) }.as_bool()
         && unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() } == window;
-    if control.super_pan_raw_input.get() == register {
+    if control.super_pan_raw_input.get().is_some() == register {
         return;
     }
-    let (target, flags) = if register {
-        (window, windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS(0))
+    if register {
+        // UNTESTED: check focus transfers between controls and relative-mode transitions in a live host.
+        // Raw mouse registration is process-wide, so its restoration must preserve the host's input routing.
+        match RawMouseRegistration::acquire(window, windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS(0)) {
+            Ok(registration) => control.super_pan_raw_input.set(Some(registration)),
+            Err(error) => tracing::warn!(%error, "Unable to update ActiveX SuperPan raw mouse input"),
+        }
     } else {
-        (HWND::default(), RIDEV_REMOVE)
-    };
-    // UNTESTED: raw mouse registration belongs to the host process, not the control.
-    // Check focus transfers between controls and relative-mode transitions to ensure teardown restores legacy input.
-    match register_raw_mouse(target, flags) {
-        Ok(()) => control.super_pan_raw_input.set(register),
-        Err(error) => tracing::warn!(%error, "Unable to update ActiveX SuperPan raw mouse input"),
+        release_super_pan(control);
     }
 }
 
 pub(super) fn release_super_pan(control: &Control) {
-    if control.super_pan_raw_input.get() {
-        match register_raw_mouse(HWND::default(), RIDEV_REMOVE) {
-            Ok(()) => control.super_pan_raw_input.set(false),
+    if let Some(registration) = control.super_pan_raw_input.get() {
+        match registration.release() {
+            Ok(()) => control.super_pan_raw_input.set(None),
             Err(error) => tracing::warn!(%error, "Unable to release ActiveX SuperPan raw mouse input"),
         }
     }
@@ -606,10 +659,14 @@ fn toggle_relative_mouse(control: &Control, window: HWND) -> bool {
 
     // The pointer's absolute position stops tracking the local cursor, so drop pressed buttons first.
     control.release_input();
-    if let Err(error) = register_raw_mouse(window, RIDEV_NOLEGACY | RIDEV_CAPTUREMOUSE) {
-        tracing::debug!(?error, "Unable to capture the mouse for relative pointer input");
-        return false;
-    }
+    let raw_input = match RawMouseRegistration::acquire(window, RIDEV_NOLEGACY | RIDEV_CAPTUREMOUSE) {
+        Ok(registration) => registration,
+        Err(error) => {
+            tracing::debug!(?error, "Unable to capture the mouse for relative pointer input");
+            update_super_pan(control, window);
+            return false;
+        }
+    };
 
     let mut restore_position = POINT::default();
     let restore_position = unsafe { GetCursorPos(&mut restore_position) }
@@ -627,10 +684,10 @@ fn toggle_relative_mouse(control: &Control, window: HWND) -> bool {
     unsafe { ShowCursor(false) };
     trace_host_call("IMsTscAx::RelativeMouseCaptured");
     control.relative_mouse.borrow_mut().capture = Some(RelativeMouseCapture {
+        raw_input,
         restore_position,
         pressed: PointerRelFlags::empty(),
     });
-    control.super_pan_raw_input.set(false);
     control.fire_event_values(DISPID_ON_MOUSE_INPUT_MODE_CHANGED, vec![VariantValue::Bool(true)]);
     true
 }
@@ -642,10 +699,9 @@ pub(super) fn release_relative_mouse(control: &Control) {
     };
 
     send_relative_events(control, relative_releases(capture.pressed));
-    // UNTESTED: removing the registration restores legacy mouse messages for the whole host process, and
-    // releasing the clip and restoring the position give the user their cursor back where it was. Verify
-    // manually with a server that advertises relative mouse support.
-    if let Err(error) = register_raw_mouse(HWND(ptr::null_mut()), RIDEV_REMOVE) {
+    // UNTESTED: releasing the clip and restoring the position give the user their cursor back where it was.
+    // Verify manually with a server that advertises relative mouse support.
+    if let Err(error) = capture.raw_input.release() {
         tracing::debug!(?error, "Unable to release the relative pointer capture");
     }
     unsafe {
@@ -666,7 +722,7 @@ pub(super) fn release_relative_mouse(control: &Control) {
 /// Handles `WM_INPUT` while relative pointer input is active.
 pub(super) fn handle_raw_input(control: &Control, window: HWND, lparam: LPARAM) {
     update_super_pan(control, window);
-    if (control.relative_mouse.borrow().capture.is_none() && !control.super_pan_raw_input.get())
+    if (control.relative_mouse.borrow().capture.is_none() && control.super_pan_raw_input.get().is_none())
         || !local_mouse_input_enabled(control)
     {
         return;
@@ -1742,6 +1798,140 @@ mod tests {
             Ok(RdpInputEvent::FastPath(events))
                 if matches!(events.as_slice(), [FastPathInputEvent::MouseEvent(event)] if event.x_position == 209 && event.y_position == 104)
         ));
+    }
+
+    #[test]
+    fn super_pan_restores_host_raw_registration_without_overwriting_a_new_owner() {
+        // oracle: spec Microsoft RegisterRawInputDevices, Remarks: one target per device class in a process.
+        use windows::Win32::UI::Input::{GetRegisteredRawInputDevices, RIDEV_INPUTSINK};
+
+        if std::env::var_os("IRONRDP_TEST_SUPER_PAN_REGISTRATION").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args([
+                    "--exact",
+                    "control::input_policy::tests::super_pan_restores_host_raw_registration_without_overwriting_a_new_owner",
+                ])
+                .env("IRONRDP_TEST_SUPER_PAN_REGISTRATION", "1")
+                .status()
+                .expect("run process-wide registration test in isolation");
+            assert!(status.success());
+            return;
+        }
+        let host = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                -30_000,
+                -30_000,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("create host target");
+        let renderer = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP | WS_VISIBLE,
+                -30_000,
+                -30_000,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("create renderer target");
+        unsafe { SetFocus(Some(renderer)) }.expect("focus isolated renderer");
+        register_raw_mouse(host, RIDEV_INPUTSINK).expect("register host input");
+        let control = Control::new();
+        control.compatibility.borrow_mut().renderer_window = renderer;
+        control.compatibility.borrow_mut().input_policy.super_pan_enabled = true;
+        control.settings.borrow_mut().fullscreen = true;
+        control.state.set(ConnectionState::Connected);
+
+        update_super_pan(&control, renderer);
+        assert_registration(renderer, windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS(0));
+        release_super_pan(&control);
+        assert_registration(host, RIDEV_INPUTSINK);
+
+        update_super_pan(&control, renderer);
+        register_raw_mouse(host, windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS(0))
+            .expect("host takes registration back");
+        release_super_pan(&control);
+        assert_registration(host, windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS(0));
+        register_raw_mouse(HWND::default(), RIDEV_REMOVE).expect("remove isolated registration");
+        unsafe { DestroyWindow(renderer) }.expect("destroy renderer");
+        unsafe { DestroyWindow(host) }.expect("destroy host");
+        return;
+
+        fn assert_registration(target: HWND, flags: windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS) {
+            let mut device = RAWINPUTDEVICE::default();
+            let mut count = 1;
+            assert_eq!(
+                unsafe {
+                    GetRegisteredRawInputDevices(Some(&mut device), &mut count, size_of::<RAWINPUTDEVICE>() as u32)
+                },
+                1,
+            );
+            assert_eq!(device.hwndTarget, target);
+            assert_eq!(device.dwFlags, flags);
+        }
+    }
+
+    #[test]
+    fn changing_smart_sizing_posts_a_super_pan_policy_update() {
+        // oracle: spec Microsoft IMsRdpClientAdvancedSettings7::EnableSuperPan, oversized fullscreen navigation.
+        use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW};
+
+        let window = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("create hidden renderer");
+        let settings = Rc::new(RefCell::new(CompatibilitySettings::default()));
+        settings.borrow_mut().renderer_window = window;
+        settings.borrow_mut().smart_sizing = true;
+        settings.borrow_mut().input_policy.super_pan_enabled = true;
+        let mut object = advanced_settings_object(&settings);
+        let this = (&mut object as *mut AdvancedSettingsObject).cast::<c_void>();
+        assert_eq!(unsafe { advanced_put_smart_sizing(this, VARIANT_FALSE.0) }, S_OK);
+        let mut message = MSG::default();
+        assert!(
+            unsafe {
+                PeekMessageW(
+                    &mut message,
+                    Some(window),
+                    WM_UPDATE_INPUT_POLICY,
+                    WM_UPDATE_INPUT_POLICY,
+                    PM_REMOVE,
+                )
+            }
+            .as_bool(),
+            "input registration must update without another focus or geometry event"
+        );
+        unsafe { DestroyWindow(window) }.expect("destroy hidden renderer");
     }
 
     #[test]
