@@ -142,14 +142,14 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetAsyncKeyState, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE,
-    TRACKMOUSEEVENT, TrackMouseEvent, VK_CANCEL, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_MENU, VK_PAUSE, VK_RBUTTON,
-    VK_SHIFT, VK_TAB,
+    EnableWindow, GetAsyncKeyState, GetCapture, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, SetFocus,
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CANCEL, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_MENU, VK_PAUSE,
+    VK_RBUTTON, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::Input::Pointer::{
     GetPointerFrameTouchInfo, GetPointerInfo, GetPointerPenInfo, GetPointerPenInfoHistory, POINTER_FLAG_CANCELED,
-    POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_UP, POINTER_INFO, POINTER_PEN_INFO,
-    POINTER_TOUCH_INFO, SkipPointerFrameMessages,
+    POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_UP, POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
+    SkipPointerFrameMessages,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -14918,6 +14918,17 @@ impl Control {
             PT_PEN => rdpei.pen,
             _ => return false,
         };
+        if message == WM_POINTERDOWN
+            && (accepted || input_policy::local_mouse_input_enabled(self) && !self.suppress_mouse_for_touch())
+            && let Err(error) = unsafe { SetFocus(Some(window)) }
+        {
+            tracing::debug!(?error, "Unable to focus ActiveX rendering window for pointer input");
+        }
+        if !matches!(message, WM_POINTERLEAVE | WM_POINTERCAPTURECHANGED)
+            && !input_policy::local_input_enabled(self, window)
+        {
+            return true;
+        }
         let leaving = (info.pointerFlags & POINTER_FLAG_INRANGE).0 == 0
             || (info.pointerFlags & POINTER_FLAG_CANCELED).0 != 0
             || matches!(message, WM_POINTERLEAVE | WM_POINTERCAPTURECHANGED);
@@ -15140,12 +15151,6 @@ impl Control {
                 tilt_y,
                 timestamp_us,
             });
-        }
-
-        if (latest.pointerInfo.pointerFlags & POINTER_FLAG_DOWN).0 != 0
-            && let Err(error) = unsafe { SetFocus(Some(window)) }
-        {
-            tracing::debug!(?error, "Unable to focus ActiveX rendering window for pen input");
         }
 
         // Pen input is read per pointer, so `SkipPointerFrameMessages` would drop other pens of the same frame.
@@ -15391,7 +15396,7 @@ impl Control {
         }
     }
 
-    fn release_mouse_capture_if_idle(&self) {
+    fn release_mouse_capture_if_idle(&self, window: HWND) {
         let has_pressed_buttons = {
             let input_database = self.input_database.borrow();
             [
@@ -15405,8 +15410,12 @@ impl Control {
             .any(|button| input_database.is_mouse_button_pressed(button))
         };
 
-        if !has_pressed_buttons && unsafe { ReleaseCapture() }.is_err() {
-            tracing::debug!("Unable to release ActiveX mouse capture");
+        if !has_pressed_buttons
+            && !window.0.is_null()
+            && unsafe { GetCapture() } == window
+            && let Err(error) = unsafe { ReleaseCapture() }
+        {
+            tracing::debug!(?error, "Unable to release ActiveX mouse capture");
         }
     }
 
@@ -15428,21 +15437,21 @@ impl Control {
                 | WM_XBUTTONUP
                 | WM_MOUSEWHEEL
                 | WM_MOUSEHWHEEL
-                | WM_POINTERENTER
-                | WM_POINTERUPDATE
-                | WM_POINTERDOWN
-                | WM_POINTERUP
                 | windows::Win32::UI::WindowsAndMessaging::WM_INPUT
         );
         if matches!(
             message,
-            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_POINTERDOWN
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
         ) && input_policy::local_mouse_input_enabled(self)
+            && !self.suppress_mouse_for_touch()
             && let Err(error) = unsafe { SetFocus(Some(window)) }
         {
             tracing::debug!(?error, "Unable to focus ActiveX rendering window");
         }
         if local_input && !input_policy::local_input_enabled(self, window) {
+            if matches!(message, WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP) {
+                self.release_mouse_capture_if_idle(window);
+            }
             return message != windows::Win32::UI::WindowsAndMessaging::WM_INPUT;
         }
         match message {
@@ -15463,7 +15472,14 @@ impl Control {
             }
             WM_SHOWWINDOW => {
                 self.renderer_visibility_changed(wparam.0 != 0);
-                input_policy::update_super_pan(self, window);
+                if wparam.0 != 0
+                    && let Err(error) = input_policy::post_input_policy_update(window)
+                {
+                    tracing::warn!(
+                        ?error,
+                        "Unable to refresh ActiveX input policy after showing the renderer"
+                    );
+                }
                 false
             }
             WM_DPICHANGED => {
@@ -15590,7 +15606,7 @@ impl Control {
                     _ => MouseButton::X2,
                 };
                 self.apply_mouse_operation(window, lparam, Operation::MouseButtonReleased(button));
-                self.release_mouse_capture_if_idle();
+                self.release_mouse_capture_if_idle(window);
                 true
             }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
@@ -15629,7 +15645,12 @@ impl Control {
                 input_policy::update_super_pan(self, window);
                 false
             }
-            WM_KILLFOCUS | WM_CAPTURECHANGED => {
+            WM_KILLFOCUS => {
+                self.release_input();
+                self.release_mouse_capture_if_idle(window);
+                true
+            }
+            WM_CAPTURECHANGED => {
                 self.release_input();
                 input_policy::update_super_pan(self, window);
                 true

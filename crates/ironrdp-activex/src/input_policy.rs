@@ -6,6 +6,7 @@
 
 use ironrdp_pdu::input::fast_path::FastPathInputEvent;
 use ironrdp_pdu::input::mouse_rel::{MouseRelPdu, PointerRelFlags};
+use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_ADD, VK_DELETE, VK_DOWN, VK_END, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT, VK_OEM_5, VK_PRIOR, VK_RIGHT,
     VK_SUBTRACT, VK_UP,
@@ -427,7 +428,10 @@ fn registered_raw_mouse() -> Result<Option<RAWINPUTDEVICE>> {
     let mut count = 0;
     let size = size_of::<RAWINPUTDEVICE>() as u32;
     if unsafe { GetRegisteredRawInputDevices(None, &mut count, size) } == u32::MAX {
-        return Err(Error::from_thread());
+        let error = Error::from_thread();
+        if error.code() != HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0) {
+            return Err(error);
+        }
     }
     if count == 0 {
         return Ok(None);
@@ -450,7 +454,6 @@ pub(super) fn super_pan_enabled(control: &Control) -> bool {
         && !compatibility.use_multimon
         && !compatibility.remote_program_mode
         && control.settings.borrow().fullscreen
-        && control.relative_mouse.borrow().capture.is_none()
 }
 
 pub(super) fn local_input_enabled(control: &Control, window: HWND) -> bool {
@@ -477,6 +480,7 @@ pub(super) fn update_super_pan(control: &Control, window: HWND) {
     let register = enabled
         && control.state.get() == ConnectionState::Connected
         && !window.0.is_null()
+        && unsafe { IsWindowEnabled(window) }.as_bool()
         && unsafe { IsWindowVisible(window) }.as_bool()
         && unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() } == window;
     if control.super_pan_raw_input.get().is_some() == register {
@@ -1801,9 +1805,36 @@ mod tests {
     }
 
     #[test]
+    fn relative_capture_keeps_the_panned_viewport() {
+        let control = Control::new();
+        control.compatibility.borrow_mut().input_policy.super_pan_enabled = true;
+        control.settings.borrow_mut().fullscreen = true;
+        control.super_pan_offset.set((25, 10));
+        let client = RECT {
+            right: 200,
+            bottom: 100,
+            ..Default::default()
+        };
+        control.relative_mouse.borrow_mut().capture = Some(RelativeMouseCapture {
+            raw_input: RawMouseRegistration {
+                window: HWND::default(),
+                flags: Default::default(),
+                previous: None,
+            },
+            restore_position: None,
+            pressed: PointerRelFlags::empty(),
+        });
+        let viewport = control.frame_viewport(&client, 400, 200);
+        control.relative_mouse.borrow_mut().capture = None;
+        assert_eq!(viewport, (-25, -10, 400, 200));
+    }
+
+    #[test]
     fn super_pan_registration_survives_input_cancel_and_resumes_after_reenable() {
         // oracle: Microsoft EnableSuperPan documents edge panning; RegisterRawInputDevices documents process-wide registration ownership.
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
         use windows::Win32::UI::Input::{GetRegisteredRawInputDevices, RIDEV_INPUTSINK};
+        use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW};
 
         if std::env::var_os("IRONRDP_TEST_SUPER_PAN_REGISTRATION").is_none() {
             let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
@@ -1867,6 +1898,38 @@ mod tests {
         assert_registration(host, RIDEV_INPUTSINK);
         control.handle_activex_window_message(renderer, WM_ENABLE, WPARAM(1), LPARAM(0));
         assert_registration(renderer, windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS(0));
+        // WM_SHOWWINDOW announces the hide before the visible style changes.
+        control.handle_activex_window_message(renderer, WM_SHOWWINDOW, WPARAM(0), LPARAM(0));
+        assert_registration(host, RIDEV_INPUTSINK);
+        control.handle_activex_window_message(renderer, WM_SHOWWINDOW, WPARAM(1), LPARAM(0));
+        assert_registration(host, RIDEV_INPUTSINK);
+        let mut refresh = MSG::default();
+        assert!(
+            unsafe {
+                PeekMessageW(
+                    &mut refresh,
+                    Some(renderer),
+                    WM_UPDATE_INPUT_POLICY,
+                    WM_UPDATE_INPUT_POLICY,
+                    PM_REMOVE,
+                )
+            }
+            .as_bool()
+        );
+        control.handle_activex_window_message(renderer, refresh.message, refresh.wParam, refresh.lParam);
+        assert_registration(renderer, windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS(0));
+
+        unsafe {
+            SetCapture(renderer);
+            SetFocus(None).expect("move focus away from the renderer");
+        }
+        control.handle_activex_window_message(renderer, WM_KILLFOCUS, WPARAM(0), LPARAM(0));
+        assert_ne!(unsafe { GetCapture() }, renderer);
+        assert_registration(host, RIDEV_INPUTSINK);
+        let _ = unsafe { SetFocus(Some(renderer)) };
+        assert_eq!(unsafe { GetFocus() }, renderer);
+        update_super_pan(&control, renderer);
+
         release_super_pan(&control);
         assert_registration(host, RIDEV_INPUTSINK);
 
