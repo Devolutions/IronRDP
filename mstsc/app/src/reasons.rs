@@ -66,7 +66,7 @@ pub(crate) fn explain(reason: i32, extended: Option<i32>) -> Option<&'static str
 
 /// Whether the codes mean the user or this client ended the session, which needs no explanation.
 pub(crate) fn is_requested(reason: i32, extended: Option<i32>) -> bool {
-    matches!(reason, 1 | 2) || (reason == 0 && matches!(extended, Some(1 | 2)))
+    matches!(reason, 1 | 2) || matches!((reason, extended), (0, Some(1)) | (0 | 3, Some(2 | 11 | 12)))
 }
 
 /// Whether the control ended the session itself because the local user asked it to, as its own connection bar does.
@@ -97,6 +97,30 @@ mod tests {
         assert!(!is_requested(3, Some(0)));
         assert!(!is_requested(0, Some(0)));
         assert!(!is_requested(0x108, None));
+    }
+
+    #[test]
+    fn server_logoff_returns_to_the_dialog_without_a_failure() {
+        // oracle: spec ExtendedDisconnectReasonCode
+        assert!(is_requested(3, Some(12)));
+        assert!(is_requested(0, Some(12)));
+        assert!(is_requested(2, Some(12)));
+        assert!(!is_local_close(3, Some(12)));
+        assert!(!is_local_close(0, Some(12)));
+        assert!(!is_local_close(2, Some(12)));
+    }
+
+    #[test]
+    fn genuine_failures_are_not_user_requested_disconnects() {
+        // oracle: mutant classifying an unknown or failed disconnect as a requested logoff
+        assert!(!is_requested(0, None));
+        assert!(!is_requested(0, Some(0)));
+        assert!(!is_requested(3, Some(0)));
+        assert!(!is_requested(3, Some(3)));
+        assert!(!is_requested(3, Some(9)));
+        assert!(!is_requested(0x904, Some(12)));
+        assert!(!is_requested(0x807, Some(12)));
+        assert!(!is_requested(0x1B07, Some(12)));
     }
 
     #[test]
