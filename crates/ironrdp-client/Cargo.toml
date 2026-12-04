@@ -44,7 +44,7 @@ sound = [
 ]
 clipboard = ["dep:ironrdp-cliprdr", "dep:ironrdp-cliprdr-native"]
 rdpdr = ["dep:ironrdp-rdpdr", "dep:ironrdp-rdpsnd"]
-smartcard = ["rdpdr"]
+smartcard = ["rdpdr", "ironrdp-mstsgu?/smartcard"]
 gateway = ["dep:ironrdp-mstsgu"]
 remote-guard = ["ironrdp-connector/remote-guard", "ironrdp-tokio/remote-guard"]
 qoi = ["ironrdp-connector/qoi", "ironrdp-session/qoi"]

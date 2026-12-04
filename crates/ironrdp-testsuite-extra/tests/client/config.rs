@@ -268,6 +268,57 @@ fn vmconnect_current_user_rejects_rdcleanpath() {
     );
 }
 
+#[test]
+fn gateway_smart_card_replaces_gateway_password() {
+    use ironrdp_client::config::{MissingField, TransportKind};
+
+    let smart_card = ironrdp_mstsgu::GwSmartCardCredentials {
+        username: "user@example.test".to_owned(),
+        pin: "1234".to_owned(),
+        certificate: vec![0x30, 0x00],
+        private_key: None,
+        reader_name: String::new(),
+        card_name: None,
+        container_name: Some("container".to_owned()),
+        csp_name: Some("Microsoft Base Smart Card Crypto Provider".to_owned()),
+    };
+    let builder = |transport: TransportKind| {
+        ConfigBuilder::new()
+            .with_destination(Destination::new("server.example.test").expect("valid destination"))
+            .with_username("server-user")
+            .with_password("server-password")
+            .with_client_build(1)
+            .with_client_dir("C:\\")
+            .with_platform(MajorPlatformType::WINDOWS)
+            .with_client_name("client")
+            .with_transport(transport)
+            .with_gateway_smart_card(smart_card.clone())
+    };
+
+    let http = builder(TransportKind::Gateway {
+        endpoint: "gateway.example.test:443".to_owned(),
+        prefer_direct: false,
+    });
+    assert!(!http.missing().contains(&MissingField::GatewayPassword));
+    let config = http.build().expect("smart-card gateway config");
+    let Transport::Gateway(gateway) = config.transport() else {
+        panic!("expected HTTP gateway transport");
+    };
+    let configured = gateway.smart_card.as_deref().expect("smart card reaches the gateway");
+    assert_eq!(configured.username, "user@example.test");
+    assert_eq!(configured.container_name.as_deref(), Some("container"));
+
+    let error = builder(TransportKind::GatewayRpch {
+        endpoint: "gateway.example.test:443".to_owned(),
+        prefer_direct: false,
+    })
+    .with_gateway_username("gateway-user")
+    .with_gateway_password("gateway-password")
+    .build()
+    .expect_err("RPC-over-HTTP cannot carry smart-card credentials");
+    assert!(error.to_string().contains("smart-card"), "unexpected error: {error:#}");
+}
+
 #[cfg(windows)]
 #[test]
 fn current_user_vmconnect_requires_gateway_source_credentials() {

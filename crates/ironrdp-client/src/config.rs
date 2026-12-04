@@ -791,6 +791,8 @@ pub struct GatewayConfig {
     pub username: String,
     /// Gateway password.
     pub password: String,
+    /// Smart-card credentials that replace `username` and `password` for HTTP gateway authentication.
+    pub smart_card: Option<Box<ironrdp_mstsgu::GwSmartCardCredentials>>,
     /// When `true` (`GatewayUsageMethod::Detect`), try direct TCP first and fall back to the
     /// gateway on connection failure.
     pub prefer_direct: bool,
@@ -1006,6 +1008,8 @@ pub struct ConfigBuilder {
     platform: Option<ironrdp_pdu::rdp::capability_sets::MajorPlatformType>,
     gateway_username: Option<String>,
     gateway_password: Option<String>,
+    #[cfg(feature = "gateway")]
+    gateway_smart_card: Option<Box<ironrdp_mstsgu::GwSmartCardCredentials>>,
 
     // Optional (defaulted at build time).
     domain: Option<String>,
@@ -1149,6 +1153,16 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_gateway_password(mut self, password: impl Into<String>) -> Self {
         self.gateway_password = Some(password.into());
+        self
+    }
+
+    /// Authenticates to an HTTP RD Gateway with a smart card instead of a gateway username and password.
+    ///
+    /// Requires the `smartcard` feature at connect time; RPC-over-HTTP gateways reject it at build time.
+    #[cfg(feature = "gateway")]
+    #[must_use]
+    pub fn with_gateway_smart_card(mut self, smart_card: ironrdp_mstsgu::GwSmartCardCredentials) -> Self {
+        self.gateway_smart_card = Some(Box::new(smart_card));
         self
     }
 
@@ -2367,6 +2381,7 @@ impl ConfigBuilder {
             TransportKind::Gateway { .. } | TransportKind::GatewayRpch { .. }
         ) && !gateway_uses_server_credentials
             && !is_avd_gateway
+            && self.gateway_smart_card.is_none()
         {
             if self.gateway_username.is_none() {
                 missing.push(MissingField::GatewayUsername);
@@ -2646,18 +2661,26 @@ impl ConfigBuilder {
                 endpoint,
                 username: self.gateway_username.unwrap_or_default(),
                 password: self.gateway_password.unwrap_or_default(),
+                smart_card: self.gateway_smart_card,
                 prefer_direct,
             }),
             #[cfg(feature = "gateway")]
             TransportKind::GatewayRpch {
                 endpoint,
                 prefer_direct,
-            } => Transport::GatewayRpch(GatewayConfig {
-                endpoint,
-                username: self.gateway_username.unwrap(),
-                password: self.gateway_password.unwrap(),
-                prefer_direct,
-            }),
+            } => {
+                anyhow::ensure!(
+                    self.gateway_smart_card.is_none(),
+                    "smart-card authentication is not supported for RPC-over-HTTP gateways"
+                );
+                Transport::GatewayRpch(GatewayConfig {
+                    endpoint,
+                    username: self.gateway_username.unwrap(),
+                    password: self.gateway_password.unwrap(),
+                    smart_card: None,
+                    prefer_direct,
+                })
+            }
             TransportKind::RDCleanPath { url } => Transport::RDCleanPath(RDCleanPathConfig {
                 url,
                 auth_token: self.rdcleanpath_token.unwrap(),
