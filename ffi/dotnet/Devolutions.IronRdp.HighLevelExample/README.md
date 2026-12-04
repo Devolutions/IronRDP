@@ -27,6 +27,8 @@ Optional environment variables grant the remote session access to local resource
 - `IRONRDP_DRIVE_PATH` shares the selected Windows directory as a read-only drive.
 - `IRONRDP_CERTIFICATE_PROMPT=1` offers a one-handshake exception for a certificate that fails validation.
 - `IRONRDP_DIRTY_UPDATES=1` copies changed regions into a .NET-owned framebuffer.
+- `IRONRDP_RAW_TRANSPORT=1` opens the TCP socket in .NET and pumps its bytes to the client.
+- `IRONRDP_KDC_PROXY_URL` forwards KDC proxy requests to exactly this HTTP(S) URL.
 
 Microphone and camera capture need operating-system permission.
 Enable devices only for a trusted remote session.
@@ -88,9 +90,24 @@ Automatic reconnect decisions and production-grade error classification are not 
 
 ## Transport, authentication and devices
 
-The prototype accepts a host, port and username/password and always selects the client's direct TCP transport.
-Neither it nor the current `RdpClient` constructor accepts a host-supplied stream or authentication provider.
-Supporting a .NET transport or a custom CredSSP/KDC exchange would require a new runtime seam and a carefully designed asynchronous cross-language ownership, cancellation and backpressure boundary.
+The prototype accepts a host, port and username/password.
+The host can instead open a raw TCP connection, supply its local address with `RawTransport`, and move bytes with `TransportRead`, `TransportWrite`, and `TransportEndInput`.
+The .NET example uses an asynchronous socket reader and a bounded queue; the session thread serializes all native calls and retains bytes not yet accepted by the client.
+Each native transport direction buffers at most 64 KiB, and the example uses a one-element queue and 16 KiB network reads.
+Transport reads and writes return `-1` on timeout, reads return zero on EOF, and writes can be partial.
+`TransportEndInput` signals socket EOF, and disposing the session and pump cancels pending work.
+Rust still performs TLS and verifies the configured server identity; do not pass an already encrypted stream.
+This single-use stream cannot follow redirection, resize reconnect or retry, and those paths fail rather than opening a different socket.
+The pump is illustrative, not optimized for throughput.
+`KdcForwarding(true)` forwards Rust SSPI network requests to the host without exposing the full CredSSP exchange.
+Poll for requests, authorize their protocol and URL, then deliver opaque response bytes, an error, or cancellation by request ID.
+The host must enforce its own deadline, destination policy and cancellation of in-flight operations.
+The example allows only HTTP(S) to the exact configured URL, disables redirects, cookies and proxies, and limits response size and request time.
+Use HTTPS outside a controlled loopback test: HTTP exposes authentication traffic.
+TCP and UDP KDC requests are rejected by the example; Entra, AVD brokering and native current-user VMConnect do not support this forwarding path.
+Native current-user authentication outside this client seam can bypass Rust SSPI.
+Full CredSSP and KDC interoperability, including redirected connections, remain unverified.
+Customizing the complete CredSSP exchange would require another runtime seam and a cross-language ownership and cancellation boundary.
 The existing low-level connector and `Framed<T>` let a host drive its own stream and CredSSP sequence.
 The client also has built-in gateway and RDCleanPath transports and optional Entra and Remote Credential Guard paths, but this experiment does not expose them.
 
@@ -121,6 +138,7 @@ Treat diagnostic text as potentially sensitive.
 
 The loopback self-test checks cancellation during negotiation, input and resize enqueueing, device configuration and connection-failure delivery.
 It also tests an untrusted TLS certificate with default rejection, explicit approval and rejection, timeout, graceful shutdown, close and disposal.
+It pumps raw negotiation bytes through a .NET-owned loopback socket and tests KDC HTTP success, failure and cancellation without a KDC.
 It has been run on macOS.
 The native tests check framebuffer copying, event variants, resize and platform rejection.
 No live server, platform-trusted TLS handshake, rendered desktop, actual remote input, Windows build or device redirection has been verified for this experiment.

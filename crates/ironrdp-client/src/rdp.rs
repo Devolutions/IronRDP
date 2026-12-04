@@ -98,8 +98,13 @@ use ironrdp_rdpewa::{RdpewaClient, RdpewaClientListener};
 use ironrdp_rdpewa_native::{WindowsRdpewaBackend, WindowsRdpewaSessionState};
 
 use crate::config::{Config, RDCleanPathConfig, Transport};
+use crate::external_kdc::ExternalKdcClient;
 use crate::rail::{RailClient, RailControlEvent, RailEvent, RailInputEvent, RailSvcMessages};
 use ironrdp_rail::pdu::{ExecutePdu, ExecuteResultPdu};
+
+#[doc(hidden)]
+#[path = "raw_transport.rs"]
+pub mod raw_transport;
 
 // ── Public event types ────────────────────────────────────────────────────────
 
@@ -1172,6 +1177,8 @@ pub struct RdpClient {
     graceful_close_receiver: watch::Receiver<bool>,
     auto_reconnect_maximum_attempts: Option<u32>,
     desktop_update_enabled: bool,
+    raw_transport: Option<raw_transport::RawTransport>,
+    external_kdc_client: Option<ExternalKdcClient>,
     #[cfg(feature = "clipboard")]
     cliprdr_backend_factory: Option<Box<dyn CliprdrBackendFactory + Send>>,
     #[cfg(feature = "rdpdr")]
@@ -1197,6 +1204,8 @@ impl RdpClient {
             graceful_close_receiver,
             auto_reconnect_maximum_attempts: None,
             desktop_update_enabled: false,
+            raw_transport: None,
+            external_kdc_client: None,
             #[cfg(feature = "clipboard")]
             cliprdr_backend_factory: None,
             #[cfg(feature = "rdpdr")]
@@ -1237,6 +1246,51 @@ impl RdpClient {
     pub fn with_auto_reconnect(mut self, maximum_attempts: u32) -> Self {
         self.auto_reconnect_maximum_attempts = Some(maximum_attempts);
         self
+    }
+
+    /// Forwards Rust SSPI KDC requests to the supplied host instead of using built-in networking.
+    ///
+    /// Service the paired host independently while this client runs.
+    /// Redirects and reconnections retain the same forwarding pair and request-ID sequence.
+    /// Native current-user VMConnect, Entra authentication, and AVD brokering are unsupported.
+    /// Other network traffic, including DNS and gateway authentication, is not redirected.
+    pub fn with_external_kdc_client(mut self, client: ExternalKdcClient) -> io::Result<Self> {
+        validate_external_kdc_config(&self.config)?;
+        self.external_kdc_client = Some(client);
+        Ok(self)
+    }
+
+    /// Supplies a single raw stream for direct RDP negotiation.
+    ///
+    /// TLS and certificate validation remain owned by the client.
+    /// This experimental stream cannot be reused for redirects, resize fallback, or reconnection.
+    #[doc(hidden)]
+    pub fn with_raw_transport(mut self, transport: raw_transport::RawTransport) -> io::Result<Self> {
+        if !matches!(self.config.transport, Transport::Direct)
+            || !self.config.connector.enable_tls
+            || self.config.connector.enable_standard_rdp_security
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "raw transport requires direct RDP with TLS",
+            ));
+        }
+        #[cfg(feature = "udp")]
+        if self.config.udp_transport_enabled {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "raw transport does not support UDP",
+            ));
+        }
+        #[cfg(feature = "vmconnect")]
+        if self.config.vm_id().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "raw transport does not support VMConnect",
+            ));
+        }
+        self.raw_transport = Some(transport);
+        Ok(self)
     }
 
     /// Delivers tightly packed dirty regions ([`RdpOutputEvent::DesktopUpdate`]) instead of full
@@ -1389,12 +1443,32 @@ impl RdpClient {
         let mut auto_reconnect_cookie = None;
         let mut reconnect_attempt = 0;
         let mut server_redirections = 0;
+        let raw_transport_enabled = self.raw_transport.is_some();
         // Whether a Server Redirection PDU set up the next attempt, which then goes to its target.
         let mut just_redirected = false;
 
         loop {
             if *self.close_receiver.borrow_and_update() {
                 self.emit_user_initiated_termination();
+                break;
+            }
+            if self.external_kdc_client.is_some()
+                && let Err(error) = validate_external_kdc_config(&self.config)
+            {
+                let error = ironrdp_connector::custom_err!("external KDC configuration", error);
+                if !self.send_output_event(RdpOutputEvent::ConnectionFailure(error)).await {
+                    self.emit_user_initiated_termination();
+                }
+                break;
+            }
+            // UNTESTED: retries, redirects, and resize fallback never open a built-in socket after the raw stream is used.
+            // Opening a different socket would bypass the host's transport policy.
+            // When changing the connection loop, check every path back to a connection attempt.
+            if raw_transport_enabled && self.raw_transport.is_none() {
+                let error = ironrdp_connector::general_err!("raw transport cannot be reused for another connection");
+                if !self.send_output_event(RdpOutputEvent::ConnectionFailure(error)).await {
+                    self.emit_user_initiated_termination();
+                }
                 break;
             }
 
@@ -1418,44 +1492,66 @@ impl RdpClient {
                 .then_some(auto_reconnect_cookie.as_ref())
                 .flatten();
             let used_auto_reconnect_cookie = reconnect_cookie.is_some();
+            let attempt = ConnectionAttempt {
+                external_kdc_client: self.external_kdc_client.as_ref(),
+                auto_reconnect_cookie: reconnect_cookie,
+            };
             #[cfg(feature = "telemetry")]
             let connection_started = Instant::now();
             let (connection_outcome, framed, udp_tunnel) = match &self.config.transport {
-                Transport::Direct => match Box::pin(cancelable_operation(
-                    connect_direct(
-                        &self.config,
-                        &self.input_event_sender,
-                        &self.output_event_sender,
-                        cliprdr_factory,
-                        rdpdr_factory,
-                        reconnect_cookie,
-                    ),
-                    &mut self.close_receiver,
-                ))
-                .await
-                {
-                    Some(Ok(result)) => result,
-                    Some(Err(error)) => {
-                        if self
-                            .try_auto_reconnect(
-                                auto_reconnect_policy,
-                                &mut reconnect_attempt,
-                                auto_reconnect_cookie.as_ref(),
-                            )
-                            .await
-                        {
-                            continue;
+                Transport::Direct => {
+                    let result = if let Some(transport) = self.raw_transport.take() {
+                        Box::pin(cancelable_operation(
+                            connect_raw(
+                                transport,
+                                &self.config,
+                                &self.input_event_sender,
+                                &self.output_event_sender,
+                                cliprdr_factory,
+                                rdpdr_factory,
+                                attempt,
+                            ),
+                            &mut self.close_receiver,
+                        ))
+                        .await
+                    } else {
+                        Box::pin(cancelable_operation(
+                            connect_direct(
+                                &self.config,
+                                &self.input_event_sender,
+                                &self.output_event_sender,
+                                cliprdr_factory,
+                                rdpdr_factory,
+                                attempt,
+                            ),
+                            &mut self.close_receiver,
+                        ))
+                        .await
+                    };
+                    match result {
+                        Some(Ok(result)) => result,
+                        Some(Err(error)) => {
+                            if self
+                                .try_auto_reconnect(
+                                    auto_reconnect_policy,
+                                    &mut reconnect_attempt,
+                                    auto_reconnect_cookie.as_ref(),
+                                )
+                                .await
+                            {
+                                continue;
+                            }
+                            if !self.send_output_event(RdpOutputEvent::ConnectionFailure(error)).await {
+                                self.emit_user_initiated_termination();
+                            }
+                            break;
                         }
-                        if !self.send_output_event(RdpOutputEvent::ConnectionFailure(error)).await {
+                        None => {
                             self.emit_user_initiated_termination();
+                            break;
                         }
-                        break;
                     }
-                    None => {
-                        self.emit_user_initiated_termination();
-                        break;
-                    }
-                },
+                }
 
                 #[cfg(feature = "gateway")]
                 Transport::Gateway(gw) | Transport::GatewayRpch(gw) => {
@@ -1471,7 +1567,7 @@ impl RdpClient {
                                 &self.output_event_sender,
                                 cliprdr_factory,
                                 rdpdr_factory,
-                                reconnect_cookie,
+                                attempt,
                             )
                             .await
                         } else {
@@ -1482,7 +1578,7 @@ impl RdpClient {
                                 &self.output_event_sender,
                                 cliprdr_factory,
                                 rdpdr_factory,
-                                reconnect_cookie,
+                                attempt,
                             )
                             .await
                         }
@@ -1496,7 +1592,7 @@ impl RdpClient {
                                 &self.output_event_sender,
                                 cliprdr_factory,
                                 rdpdr_factory,
-                                reconnect_cookie,
+                                attempt,
                             ),
                             || gateway_connect,
                         ))
@@ -1538,7 +1634,7 @@ impl RdpClient {
                         &self.output_event_sender,
                         cliprdr_factory,
                         rdpdr_factory,
-                        reconnect_cookie,
+                        attempt,
                     ),
                     &mut self.close_receiver,
                 ))
@@ -1576,7 +1672,7 @@ impl RdpClient {
                         &self.output_event_sender,
                         cliprdr_factory,
                         rdpdr_factory,
-                        reconnect_cookie,
+                        attempt,
                     ),
                     &mut self.close_receiver,
                 ))
@@ -3205,6 +3301,71 @@ async fn bootstrap_udp_transport(
 
 pub(crate) type ConnectOutput = (ConnectionOutcome, UpgradedFramed, UdpTunnel);
 
+#[derive(Clone, Copy)]
+struct ConnectionAttempt<'a> {
+    external_kdc_client: Option<&'a ExternalKdcClient>,
+    auto_reconnect_cookie: Option<&'a ServerAutoReconnect>,
+}
+
+fn validate_external_kdc_config(config: &Config) -> io::Result<()> {
+    #[cfg(feature = "entra-auth")]
+    let entra_auth = config.entra_auth.is_some();
+    #[cfg(not(feature = "entra-auth"))]
+    let entra_auth = false;
+    if entra_auth || config.properties.get::<bool>("enablerdsaadauth") == Some(true) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "external KDC forwarding does not support Entra authentication",
+        ));
+    }
+    #[cfg(feature = "gateway")]
+    if matches!(config.transport, Transport::Gateway(_) | Transport::GatewayRpch(_))
+        && config.properties.get::<i64>("gatewaybrokeringtype") == Some(1)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "external KDC forwarding does not support AVD brokering",
+        ));
+    }
+    #[cfg(all(windows, feature = "vmconnect"))]
+    if config.vmconnect_current_user() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "external KDC forwarding does not support native current-user VMConnect",
+        ));
+    }
+    Ok(())
+}
+
+// UNTESTED: Full CredSSP handshakes across every transport and redirected target retain this selection.
+// A built-in client on any opted-in route would bypass the host's KDC policy.
+// When changing connection helpers, check every handshake and finalization NetworkClient argument.
+enum KdcNetworkClient {
+    Default(ReqwestNetworkClient),
+    External(ExternalKdcClient),
+}
+
+impl KdcNetworkClient {
+    fn new(external: Option<&ExternalKdcClient>) -> Self {
+        match external {
+            Some(client) => Self::External(client.clone()),
+            None => Self::Default(ReqwestNetworkClient::new()),
+        }
+    }
+}
+
+impl ironrdp_tokio::NetworkClient for KdcNetworkClient {
+    async fn send(
+        &mut self,
+        network_request: &ironrdp_connector::sspi::generator::NetworkRequest,
+    ) -> ConnectorResult<Vec<u8>> {
+        match self {
+            Self::Default(client) => client.send(network_request).await,
+            Self::External(client) => client.send(network_request).await,
+        }
+    }
+}
+
 /// Opens a TCP connection, abandoning each resolved address after `attempt_timeout`.
 async fn connect_tcp(dest: &str, attempt_timeout: Option<Duration>) -> io::Result<TcpStream> {
     let Some(attempt_timeout) = attempt_timeout else {
@@ -3234,7 +3395,7 @@ async fn connect_direct(
     output_event_sender: &crate::output_channel::OutputEventSender,
     cliprdr_factory: CliprdrFactoryRef<'_>,
     rdpdr_factory: RdpdrFactoryRef<'_>,
-    auto_reconnect_cookie: Option<&ServerAutoReconnect>,
+    attempt: ConnectionAttempt<'_>,
 ) -> ConnectorResult<ConnectOutput> {
     let stream = tcp_connect_destination(config).await?;
     #[cfg(feature = "vmconnect")]
@@ -3278,7 +3439,7 @@ async fn connect_direct(
         RdpdrDevicePolicy::ALLOW_ALL,
         true,
         enable_udp,
-        auto_reconnect_cookie,
+        attempt.auto_reconnect_cookie,
     )?;
     #[cfg(feature = "vmconnect")]
     if config.vm_id().is_some() {
@@ -3286,13 +3447,54 @@ async fn connect_direct(
             framed,
             connector,
             config,
+            attempt.external_kdc_client,
             pcb_deadline,
         ))
         .await;
     }
     #[cfg(not(feature = "udp"))]
     let udp_peer = None;
-    Box::pin(security_upgrade_and_finalize(framed, connector, config, udp_peer)).await
+    Box::pin(security_upgrade_and_finalize(
+        framed,
+        connector,
+        config,
+        attempt.external_kdc_client,
+        udp_peer,
+    ))
+    .await
+}
+
+async fn connect_raw(
+    transport: raw_transport::RawTransport,
+    config: &Config,
+    input_sender: &RdpInputSender,
+    output_event_sender: &crate::output_channel::OutputEventSender,
+    cliprdr_factory: CliprdrFactoryRef<'_>,
+    rdpdr_factory: RdpdrFactoryRef<'_>,
+    attempt: ConnectionAttempt<'_>,
+) -> ConnectorResult<ConnectOutput> {
+    let (stream, client_addr) = transport.into_parts();
+    let connector = build_connector(
+        config,
+        client_addr,
+        (input_sender, output_event_sender),
+        cliprdr_factory,
+        rdpdr_factory,
+        RdpdrDevicePolicy::ALLOW_ALL,
+        true,
+        false,
+        attempt.auto_reconnect_cookie,
+    )?;
+    // UNTESTED: a complete TLS handshake over the raw stream still validates the configured server identity.
+    // Peer identity protects credentials, so verify trusted, untrusted, and mismatched certificates when changing this path.
+    Box::pin(security_upgrade_and_finalize(
+        ironrdp_tokio::TokioFramed::new(stream),
+        connector,
+        config,
+        attempt.external_kdc_client,
+        None,
+    ))
+    .await
 }
 
 /// Opens the TCP connection of a direct transport.
@@ -3346,7 +3548,7 @@ async fn connect_named_pipe(
     output_event_sender: &crate::output_channel::OutputEventSender,
     cliprdr_factory: CliprdrFactoryRef<'_>,
     rdpdr_factory: RdpdrFactoryRef<'_>,
-    auto_reconnect_cookie: Option<&ServerAutoReconnect>,
+    attempt: ConnectionAttempt<'_>,
 ) -> ConnectorResult<ConnectOutput> {
     use tokio::net::windows::named_pipe::ClientOptions;
 
@@ -3376,10 +3578,17 @@ async fn connect_named_pipe(
         RdpdrDevicePolicy::ALLOW_ALL,
         true,
         false,
-        auto_reconnect_cookie,
+        attempt.auto_reconnect_cookie,
     )?;
 
-    Box::pin(security_upgrade_and_finalize(framed, connector, config, None)).await
+    Box::pin(security_upgrade_and_finalize(
+        framed,
+        connector,
+        config,
+        attempt.external_kdc_client,
+        None,
+    ))
+    .await
 }
 
 /// RDS gateway TCP → gateway auth → TLS connection.
@@ -3391,10 +3600,15 @@ async fn connect_gateway(
     output_event_sender: &crate::output_channel::OutputEventSender,
     cliprdr_factory: CliprdrFactoryRef<'_>,
     rdpdr_factory: RdpdrFactoryRef<'_>,
-    auto_reconnect_cookie: Option<&ServerAutoReconnect>,
+    attempt: ConnectionAttempt<'_>,
 ) -> ConnectorResult<ConnectOutput> {
     #[cfg(feature = "entra-auth")]
     if config.properties.get::<i64>("gatewaybrokeringtype") == Some(1) {
+        if attempt.external_kdc_client.is_some() {
+            return Err(ironrdp_connector::general_err!(
+                "external KDC forwarding does not support AVD brokering"
+            ));
+        }
         return crate::avd::connect_avd_gateway(
             config,
             gw,
@@ -3402,7 +3616,7 @@ async fn connect_gateway(
             output_event_sender,
             cliprdr_factory,
             rdpdr_factory,
-            auto_reconnect_cookie,
+            attempt.auto_reconnect_cookie,
         )
         .await;
     }
@@ -3420,7 +3634,7 @@ async fn connect_gateway(
     .map_err(|e| ironrdp_connector::custom_err!("GW connect", e))?;
 
     let tunnel_policy = gw_stream.tunnel_policy().clone();
-    finish_gateway_connection(
+    finish_gateway_connection_with_network_client(
         config,
         gw_stream,
         GatewayConnectionInfo {
@@ -3431,7 +3645,7 @@ async fn connect_gateway(
         (input_sender, output_event_sender),
         cliprdr_factory,
         rdpdr_factory,
-        auto_reconnect_cookie,
+        attempt,
     )
     .await
 }
@@ -3444,7 +3658,7 @@ async fn connect_gateway_rpch(
     output_event_sender: &crate::output_channel::OutputEventSender,
     cliprdr_factory: CliprdrFactoryRef<'_>,
     rdpdr_factory: RdpdrFactoryRef<'_>,
-    auto_reconnect_cookie: Option<&ServerAutoReconnect>,
+    attempt: ConnectionAttempt<'_>,
 ) -> ConnectorResult<ConnectOutput> {
     let gw_target = gateway_connect_target(config, gw);
     let (gw_stream, client_addr) = ironrdp_mstsgu::RpchStream::connect_with_port_and_certificate_validation(
@@ -3458,7 +3672,7 @@ async fn connect_gateway_rpch(
     .map_err(|e| ironrdp_connector::custom_err!("RPCH gateway connect", e))?;
     let redirection_flags = gw_stream.redirection_flags();
     let gw_stream = SyncGatewayStream(std::sync::Mutex::new(gw_stream));
-    finish_gateway_connection(
+    finish_gateway_connection_with_network_client(
         config,
         gw_stream,
         GatewayConnectionInfo {
@@ -3469,7 +3683,7 @@ async fn connect_gateway_rpch(
         (input_sender, output_event_sender),
         cliprdr_factory,
         rdpdr_factory,
-        auto_reconnect_cookie,
+        attempt,
     )
     .await
 }
@@ -3544,7 +3758,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SyncGatewayStream<S> {
     }
 }
 
-#[cfg(feature = "gateway")]
+#[cfg(all(feature = "gateway", feature = "entra-auth"))]
 pub(crate) async fn finish_gateway_connection<S>(
     config: &Config,
     gw_stream: S,
@@ -3553,6 +3767,34 @@ pub(crate) async fn finish_gateway_connection<S>(
     cliprdr_factory: CliprdrFactoryRef<'_>,
     rdpdr_factory: RdpdrFactoryRef<'_>,
     auto_reconnect_cookie: Option<&ServerAutoReconnect>,
+) -> ConnectorResult<ConnectOutput>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+{
+    finish_gateway_connection_with_network_client(
+        config,
+        gw_stream,
+        connection_info,
+        event_senders,
+        cliprdr_factory,
+        rdpdr_factory,
+        ConnectionAttempt {
+            external_kdc_client: None,
+            auto_reconnect_cookie,
+        },
+    )
+    .await
+}
+
+#[cfg(feature = "gateway")]
+async fn finish_gateway_connection_with_network_client<S>(
+    config: &Config,
+    gw_stream: S,
+    connection_info: GatewayConnectionInfo,
+    event_senders: (&RdpInputSender, &crate::output_channel::OutputEventSender),
+    cliprdr_factory: CliprdrFactoryRef<'_>,
+    rdpdr_factory: RdpdrFactoryRef<'_>,
+    attempt: ConnectionAttempt<'_>,
 ) -> ConnectorResult<ConnectOutput>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
@@ -3660,7 +3902,7 @@ where
         rdpdr_policy,
         pnp_allowed,
         udp_peer.is_some(),
-        auto_reconnect_cookie,
+        attempt.auto_reconnect_cookie,
     )?;
     #[cfg(feature = "vmconnect")]
     if config.vm_id().is_some() {
@@ -3671,11 +3913,19 @@ where
             framed,
             connector,
             config,
+            attempt.external_kdc_client,
             pcb_deadline,
         ))
         .await;
     }
-    Box::pin(security_upgrade_and_finalize(framed, connector, config, udp_peer)).await
+    Box::pin(security_upgrade_and_finalize(
+        framed,
+        connector,
+        config,
+        attempt.external_kdc_client,
+        udp_peer,
+    ))
+    .await
 }
 
 /// RDCleanPath WebSocket → RDCleanPath handshake connection.
@@ -3686,7 +3936,7 @@ async fn connect_rdcleanpath_transport(
     output_event_sender: &crate::output_channel::OutputEventSender,
     cliprdr_factory: CliprdrFactoryRef<'_>,
     rdpdr_factory: RdpdrFactoryRef<'_>,
-    auto_reconnect_cookie: Option<&ServerAutoReconnect>,
+    attempt: ConnectionAttempt<'_>,
 ) -> ConnectorResult<ConnectOutput> {
     if config.remote_guard_mode.is_enabled() {
         return Err(ironrdp_connector::general_err!(
@@ -3724,11 +3974,11 @@ async fn connect_rdcleanpath_transport(
         RdpdrDevicePolicy::ALLOW_ALL,
         true,
         false,
-        auto_reconnect_cookie,
+        attempt.auto_reconnect_cookie,
     )?;
 
     let destination = config.destination.to_string();
-    let mut network_client = ReqwestNetworkClient::new();
+    let mut network_client = KdcNetworkClient::new(attempt.external_kdc_client);
     let server_name = ironrdp_connector::ServerName::from(&config.destination);
     let (upgraded, server_public_key, server_certificate) = rdcleanpath_handshake(
         &mut framed,
@@ -3778,6 +4028,7 @@ async fn security_upgrade_and_finalize<S>(
     mut framed: ironrdp_tokio::TokioFramed<S>,
     mut connector: ironrdp_connector::ClientConnector,
     config: &Config,
+    external_kdc_client: Option<&ExternalKdcClient>,
     #[cfg_attr(
         not(feature = "udp"),
         expect(
@@ -3790,6 +4041,7 @@ async fn security_upgrade_and_finalize<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
 {
+    let mut network_client = KdcNetworkClient::new(external_kdc_client);
     let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector).await?;
 
     // Only the explicit standard-RDP opt-in (NamedPipe / local plain transports) skips TLS.
@@ -3819,7 +4071,7 @@ where
             upgraded,
             connector,
             &mut upgraded_framed,
-            &mut ReqwestNetworkClient::new(),
+            &mut network_client,
             (&config.destination).into(),
             Vec::new(),
             config.kerberos_config.clone(),
@@ -3892,7 +4144,7 @@ where
             upgraded,
             connector,
             &mut upgraded_framed,
-            &mut ReqwestNetworkClient::new(),
+            &mut network_client,
             (&config.destination).into(),
             server_public_key,
             config.kerberos_config.clone(),
@@ -3942,7 +4194,7 @@ where
         upgraded,
         connector,
         &mut upgraded_framed,
-        &mut ReqwestNetworkClient::new(),
+        &mut network_client,
         (&config.destination).into(),
         server_public_key,
         config.kerberos_config.clone(),
@@ -4075,11 +4327,18 @@ async fn vmconnect_handshake_and_finalize<S>(
     mut framed: ironrdp_tokio::TokioFramed<S>,
     mut connector: ironrdp_connector::ClientConnector,
     config: &Config,
+    external_kdc_client: Option<&ExternalKdcClient>,
     pcb_deadline: tokio::time::Instant,
 ) -> ConnectorResult<ConnectOutput>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
 {
+    #[cfg(windows)]
+    if external_kdc_client.is_some() && config.vmconnect_current_user() {
+        return Err(ironrdp_connector::general_err!(
+            "external KDC forwarding does not support native current-user VMConnect"
+        ));
+    }
     let vm_id = config
         .vm_id()
         .ok_or_else(|| ironrdp_connector::general_err!("vmconnect path requires a VM ID"))?;
@@ -4109,7 +4368,7 @@ where
         .ok_or_else(|| ironrdp_connector::general_err!("unable to extract tls server public key"))?
         .to_owned();
 
-    let mut network_client = ReqwestNetworkClient::new();
+    let mut network_client = KdcNetworkClient::new(external_kdc_client);
     let server_name = ironrdp_connector::ServerName::from(&config.destination);
     #[cfg(windows)]
     let upgraded = if config.vmconnect_current_user() {
@@ -6687,6 +6946,202 @@ mod tests {
         #[cfg(feature = "rdpdr")]
         let builder = builder.with_rdpdr(false);
         builder
+    }
+
+    #[tokio::test]
+    async fn external_kdc_omitted_retains_default_networking() -> anyhow::Result<()> {
+        use ironrdp_tokio::NetworkClient as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        use crate::external_kdc::KdcProtocol;
+
+        // oracle: Without opt-in, the existing ReqwestNetworkClient must still exchange framed bytes with a TCP endpoint.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let config = test_config_builder().build()?;
+        let (output, _events) = crate::output_channel::output_channel(8);
+        let client = RdpClient::new(config, output);
+        let mut network = KdcNetworkClient::new(client.external_kdc_client.as_ref());
+        let request = ironrdp_connector::sspi::generator::NetworkRequest {
+            protocol: KdcProtocol::Tcp,
+            url: url::Url::parse(&format!("tcp://{}", listener.local_addr()?))?,
+            data: vec![0, 0, 0, 1, 42],
+        };
+        let server = async {
+            let (mut stream, _) = listener.accept().await?;
+            let mut received = [0; 5];
+            stream.read_exact(&mut received).await?;
+            stream.write_all(&[0, 0, 0, 1, 43]).await?;
+            io::Result::Ok(received)
+        };
+        let (response, received) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(network.send(&request), server)
+        })
+        .await?;
+        assert_eq!(received?, [0, 0, 0, 1, 42]);
+        assert_eq!(response?, [0, 0, 0, 1, 43]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn external_kdc_opt_in_forwards_requests_across_connection_attempts() -> anyhow::Result<()> {
+        use futures_util::poll;
+        use ironrdp_tokio::NetworkClient as _;
+
+        use crate::external_kdc::{ExternalKdcLimits, ExternalKdcResponse, KdcProtocol};
+
+        // oracle: The requested opt-in must forward unchanged data and retain distinct IDs across connection attempts.
+        let config = test_config_builder().build()?;
+        let (output, _events) = crate::output_channel::output_channel(8);
+        let (network, host) = ExternalKdcClient::new(ExternalKdcLimits::default())?;
+        let client = RdpClient::new(config, output).with_external_kdc_client(network)?;
+        let request = ironrdp_connector::sspi::generator::NetworkRequest {
+            protocol: KdcProtocol::Tcp,
+            url: url::Url::parse("tcp://127.0.0.1:9")?,
+            data: vec![0, 0, 0, 1, 42],
+        };
+        let mut previous_id = None;
+        for _ in 0..2 {
+            let mut network = KdcNetworkClient::new(client.external_kdc_client.as_ref());
+            let send = network.send(&request);
+            tokio::pin!(send);
+            assert!(poll!(&mut send).is_pending());
+            let forwarded = host
+                .next_request()
+                .await
+                .ok_or_else(|| anyhow::anyhow!("missing request"))?;
+            assert_ne!(Some(forwarded.id), previous_id);
+            previous_id = Some(forwarded.id);
+            assert_eq!(forwarded.protocol, request.protocol);
+            assert_eq!(forwarded.url, request.url);
+            assert_eq!(forwarded.data, request.data);
+            host.respond(forwarded.id, ExternalKdcResponse::Bytes(vec![0, 0, 0, 1, 43]))?;
+            assert_eq!(send.await?, [0, 0, 0, 1, 43]);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn external_kdc_close_cancels_waiter_and_invalidates_request() -> anyhow::Result<()> {
+        use futures_util::poll;
+        use ironrdp_tokio::NetworkClient as _;
+
+        use crate::external_kdc::{ExternalKdcLimits, ExternalKdcResponse, KdcProtocol};
+
+        // oracle: Closing RdpClient must interrupt its KDC wait and prevent a late response from reaching another attempt.
+        let config = test_config_builder().build()?;
+        let (output, _events) = crate::output_channel::output_channel(8);
+        let (network, host) = ExternalKdcClient::new(ExternalKdcLimits::default())?;
+        let mut client = RdpClient::new(config, output).with_external_kdc_client(network)?;
+        let input = client.input_sender();
+        let mut network = KdcNetworkClient::new(client.external_kdc_client.as_ref());
+        let request = ironrdp_connector::sspi::generator::NetworkRequest {
+            protocol: KdcProtocol::Tcp,
+            url: url::Url::parse("tcp://127.0.0.1:9")?,
+            data: vec![0, 0, 0, 1, 42],
+        };
+        let id = {
+            let operation = cancelable_operation(network.send(&request), &mut client.close_receiver);
+            tokio::pin!(operation);
+            assert!(poll!(&mut operation).is_pending());
+            let forwarded = host
+                .next_request()
+                .await
+                .ok_or_else(|| anyhow::anyhow!("missing request"))?;
+            input.request_close();
+            assert!(operation.await.is_none());
+            forwarded.id
+        };
+        assert!(!host.is_pending(id));
+        assert_eq!(
+            host.respond(id, ExternalKdcResponse::Bytes(vec![1]))
+                .expect_err("late response")
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn external_kdc_host_failure_never_falls_back_to_reqwest() -> anyhow::Result<()> {
+        use core::error::Error as _;
+
+        use ironrdp_tokio::NetworkClient as _;
+
+        use crate::external_kdc::{ExternalKdcLimits, KdcProtocol};
+
+        // oracle: Opting into external forwarding must not silently open a built-in KDC connection when the host closes.
+        let config = test_config_builder().build()?;
+        let (output, _events) = crate::output_channel::output_channel(8);
+        let (network, host) = ExternalKdcClient::new(ExternalKdcLimits::default())?;
+        let client = RdpClient::new(config, output).with_external_kdc_client(network)?;
+        drop(host);
+        let mut network = KdcNetworkClient::new(client.external_kdc_client.as_ref());
+        let request = ironrdp_connector::sspi::generator::NetworkRequest {
+            protocol: KdcProtocol::Tcp,
+            url: url::Url::parse("tcp://127.0.0.1:9")?,
+            data: vec![42],
+        };
+        let error = network.send(&request).await.expect_err("external host closed");
+        assert_eq!(
+            error
+                .source()
+                .and_then(|source| source.downcast_ref::<io::Error>())
+                .map(io::Error::kind),
+            Some(io::ErrorKind::BrokenPipe)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn external_kdc_rejects_entra_authentication() -> anyhow::Result<()> {
+        use crate::external_kdc::ExternalKdcLimits;
+
+        // oracle: An opt-in path outside Rust SSPI must fail explicitly rather than ignore the host's KDC client.
+        let mut config = test_config_builder().build()?;
+        config.properties.insert("enablerdsaadauth", true);
+        let (output, _events) = crate::output_channel::output_channel(8);
+        let (network, _host) = ExternalKdcClient::new(ExternalKdcLimits::default())?;
+        let result = RdpClient::new(config, output).with_external_kdc_client(network);
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Unsupported));
+        Ok(())
+    }
+
+    #[cfg(feature = "gateway")]
+    #[test]
+    fn external_kdc_rejects_avd_brokering() -> anyhow::Result<()> {
+        use crate::external_kdc::ExternalKdcLimits;
+
+        // oracle: AVD orchestration cannot receive this client and must not silently select its default network client.
+        let mut config = test_config_builder().build()?;
+        config.properties.insert("gatewaybrokeringtype", 1i64);
+        config.transport = Transport::Gateway(crate::config::GatewayConfig {
+            endpoint: "127.0.0.1:9".to_owned(),
+            username: "user".to_owned(),
+            password: "password".to_owned(),
+            prefer_direct: true,
+        });
+        let (output, _events) = crate::output_channel::output_channel(8);
+        let (network, _host) = ExternalKdcClient::new(ExternalKdcLimits::default())?;
+        let result = RdpClient::new(config, output).with_external_kdc_client(network);
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Unsupported));
+        Ok(())
+    }
+
+    #[cfg(all(windows, feature = "vmconnect"))]
+    #[test]
+    fn external_kdc_rejects_native_current_user_vmconnect() -> anyhow::Result<()> {
+        use crate::external_kdc::ExternalKdcLimits;
+
+        // oracle: Native Windows authentication bypasses the NetworkClient seam and must reject external forwarding.
+        let config = test_config_builder()
+            .with_vmconnect("00000000-0000-0000-0000-000000000001")
+            .with_vmconnect_current_user(true)
+            .build()?;
+        let (output, _events) = crate::output_channel::output_channel(8);
+        let (network, _host) = ExternalKdcClient::new(ExternalKdcLimits::default())?;
+        let result = RdpClient::new(config, output).with_external_kdc_client(network);
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Unsupported));
+        Ok(())
     }
 
     #[cfg(feature = "rdpdr")]

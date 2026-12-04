@@ -87,6 +87,51 @@ public partial class HighLevelOptions: IDisposable
     }
 
     /// <exception cref="IronRdpException"></exception>
+    public void RawTransport(string localAddress)
+    {
+        unsafe
+        {
+            if (localAddress == null) throw new ArgumentNullException(nameof(localAddress));
+            byte[] localAddressBytes = Diplomat.Utf8.Clone(localAddress);
+            BorrowLease<Raw.HighLevelOptions>? selfLease = null;
+            try
+            {
+                selfLease = _diplomatHandle.Lease(BorrowKind.Exclusive);
+                fixed (byte* localAddressPtr = localAddressBytes)
+                {
+                    var result = Raw.HighLevelOptions.RawTransport(selfLease!.Ptr, new DiplomatSliceU8 { Ptr = localAddressPtr, Len = (nuint)localAddressBytes.Length });
+                    if (!result.IsOk)
+                    {
+                        throw new IronRdpException(new IronRdpError(result.Err));
+                    }
+                    return;
+                }
+            }
+            finally
+            {
+                selfLease?.Release();
+            }
+        }
+    }
+
+    public void KdcForwarding(bool enabled)
+    {
+        unsafe
+        {
+            BorrowLease<Raw.HighLevelOptions>? selfLease = null;
+            try
+            {
+                selfLease = _diplomatHandle.Lease(BorrowKind.Exclusive);
+                Raw.HighLevelOptions.KdcForwarding(selfLease!.Ptr, enabled);
+            }
+            finally
+            {
+                selfLease?.Release();
+            }
+        }
+    }
+
+    /// <exception cref="IronRdpException"></exception>
     public void CertificateTrust(uint timeoutMs)
     {
         unsafe

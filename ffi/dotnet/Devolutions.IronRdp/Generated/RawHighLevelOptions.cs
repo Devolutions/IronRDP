@@ -15,6 +15,12 @@ internal partial struct HighLevelOptions
     [DllImport(DiplomatNativeLib.Name, EntryPoint = "HighLevelOptions_desktop_updates", CallingConvention = CallingConvention.Cdecl)]
     internal static unsafe extern void DesktopUpdates(HighLevelOptions* handle, [MarshalAs(UnmanagedType.U1)] bool enabled);
 
+    [DllImport(DiplomatNativeLib.Name, EntryPoint = "HighLevelOptions_raw_transport", CallingConvention = CallingConvention.Cdecl)]
+    internal static unsafe extern DiplomatResultVoidIronRdpError RawTransport(HighLevelOptions* handle, DiplomatSliceU8 localAddress);
+
+    [DllImport(DiplomatNativeLib.Name, EntryPoint = "HighLevelOptions_kdc_forwarding", CallingConvention = CallingConvention.Cdecl)]
+    internal static unsafe extern void KdcForwarding(HighLevelOptions* handle, [MarshalAs(UnmanagedType.U1)] bool enabled);
+
     [DllImport(DiplomatNativeLib.Name, EntryPoint = "HighLevelOptions_certificate_trust", CallingConvention = CallingConvention.Cdecl)]
     internal static unsafe extern DiplomatResultVoidIronRdpError CertificateTrust(HighLevelOptions* handle, uint timeoutMs);
 

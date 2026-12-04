@@ -11,6 +11,8 @@ use ironrdp_client::rdp::RdpInputSender;
 struct Options {
     certificate_timeout_ms: u32,
     desktop_updates: bool,
+    raw_transport_addr: Option<std::net::SocketAddr>,
+    kdc_forwarding: bool,
     playback: bool,
     capture: bool,
     output_device: String,
@@ -150,6 +152,9 @@ struct Session {
     receiver: OutputEventReceiver,
     poll_runtime: tokio::runtime::Runtime,
     certificates: Arc<CertificateBroker>,
+    raw_transport: Option<ironrdp_client::rdp::raw_transport::RawTransportHost>,
+    kdc: Option<ironrdp_client::external_kdc::ExternalKdcHost>,
+    kdc_ids: std::collections::HashMap<u64, ironrdp_client::external_kdc::ExternalKdcRequestId>,
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -163,6 +168,8 @@ impl Session {
         if let Some(thread) = self.thread.take() {
             thread.join()?;
         }
+        self.kdc.take();
+        self.kdc_ids.clear();
         Ok(())
     }
 }
@@ -205,10 +212,20 @@ pub mod ffi {
     #[diplomat::opaque]
     pub struct HighLevelCertificateRequest(pub(super) super::CertificateRequest);
 
+    #[diplomat::attr(dotnet, manually_disposable)]
+    #[diplomat::opaque]
+    pub struct HighLevelKdcRequest(pub(super) ironrdp_client::external_kdc::ExternalKdcRequest);
+
+    pub enum HighLevelKdcProtocol {
+        Tcp,
+        Udp,
+        Http,
+        Https,
+    }
+
     pub enum HighLevelEventType {
         Connected,
         Image,
-        DesktopUpdate,
         ConnectionFailure,
         Terminated,
         LoginComplete,
@@ -221,6 +238,7 @@ pub mod ffi {
         ResizeFallback,
         MonitorLayoutRejected,
         Other,
+        DesktopUpdate,
     }
 
     pub enum HighLevelDisconnectReason {
@@ -243,6 +261,19 @@ pub mod ffi {
 
         pub fn desktop_updates(&mut self, enabled: bool) {
             self.0.desktop_updates = enabled;
+        }
+
+        pub fn raw_transport(&mut self, local_address: &str) -> Result<(), Box<IronRdpError>> {
+            self.0.raw_transport_addr = Some(
+                local_address
+                    .parse()
+                    .map_err(|error| GenericError(anyhow::anyhow!("invalid local socket address: {error}")))?,
+            );
+            Ok(())
+        }
+
+        pub fn kdc_forwarding(&mut self, enabled: bool) {
+            self.0.kdc_forwarding = enabled;
         }
 
         pub fn certificate_trust(&mut self, timeout_ms: u32) -> Result<(), Box<IronRdpError>> {
@@ -417,6 +448,18 @@ pub mod ffi {
             } else {
                 client
             };
+            let (client, raw_transport) = if let Some(address) = options.0.raw_transport_addr {
+                let (transport, host) = ironrdp_client::rdp::raw_transport::RawTransport::new(address);
+                (client.with_raw_transport(transport)?, Some(host))
+            } else {
+                (client, None)
+            };
+            let (client, kdc) = if options.0.kdc_forwarding {
+                let (forwarder, host) = ironrdp_client::external_kdc::ExternalKdcClient::new(Default::default())?;
+                (client.with_external_kdc_client(forwarder)?, Some(host))
+            } else {
+                (client, None)
+            };
             #[cfg(all(windows, feature = "high-level-devices"))]
             let client = if options.0.drives.is_empty() {
                 client
@@ -456,6 +499,9 @@ pub mod ffi {
                 receiver,
                 poll_runtime,
                 certificates,
+                raw_transport,
+                kdc,
+                kdc_ids: Default::default(),
                 cancel: Some(cancel),
                 thread: Some(thread),
             })))
@@ -492,6 +538,91 @@ pub mod ffi {
             if !self.0.certificates.respond(id, approve) {
                 return Err("certificate request is no longer pending".into());
             }
+            Ok(())
+        }
+
+        pub fn transport_read(&mut self, buffer: &mut [u8], timeout_ms: u32) -> Result<i32, Box<IronRdpError>> {
+            if buffer.is_empty() || buffer.len() > ironrdp_client::rdp::raw_transport::RAW_TRANSPORT_CAPACITY {
+                return Err("invalid transport buffer length".into());
+            }
+            let host = self.0.raw_transport.as_ref().ok_or("raw transport is not enabled")?;
+            match self.0.poll_runtime.block_on(async {
+                tokio::time::timeout(Duration::from_millis(u64::from(timeout_ms)), host.read(buffer)).await
+            }) {
+                Ok(result) => Ok(i32::try_from(result?).map_err(|_| "transport read length overflow")?),
+                Err(_) => Ok(-1),
+            }
+        }
+
+        pub fn transport_write(&mut self, buffer: &[u8], timeout_ms: u32) -> Result<i32, Box<IronRdpError>> {
+            if buffer.is_empty() || buffer.len() > ironrdp_client::rdp::raw_transport::RAW_TRANSPORT_CAPACITY {
+                return Err("invalid transport buffer length".into());
+            }
+            let host = self.0.raw_transport.as_ref().ok_or("raw transport is not enabled")?;
+            match self.0.poll_runtime.block_on(async {
+                tokio::time::timeout(Duration::from_millis(u64::from(timeout_ms)), host.write(buffer)).await
+            }) {
+                Ok(result) => Ok(i32::try_from(result?).map_err(|_| "transport write length overflow")?),
+                Err(_) => Ok(-1),
+            }
+        }
+
+        pub fn transport_end_input(&mut self) -> Result<(), Box<IronRdpError>> {
+            let host = self.0.raw_transport.as_ref().ok_or("raw transport is not enabled")?;
+            self.0.poll_runtime.block_on(host.shutdown_write())?;
+            Ok(())
+        }
+
+        pub fn poll_kdc_request(
+            &mut self,
+            timeout_ms: u32,
+        ) -> Result<Option<Box<HighLevelKdcRequest>>, Box<IronRdpError>> {
+            let host = self.0.kdc.as_ref().ok_or("KDC forwarding is not enabled")?;
+            self.0.kdc_ids.retain(|_, id| host.is_pending(*id));
+            let result = self.0.poll_runtime.block_on(async {
+                tokio::time::timeout(Duration::from_millis(u64::from(timeout_ms)), host.next_request()).await
+            });
+            match result {
+                Ok(Some(request)) => {
+                    self.0.kdc_ids.insert(request.id.get(), request.id);
+                    Ok(Some(Box::new(HighLevelKdcRequest(request))))
+                }
+                Ok(None) => Ok(None),
+                Err(_) => Ok(None),
+            }
+        }
+
+        pub fn kdc_request_pending(&self, id: u64) -> bool {
+            self.0
+                .kdc
+                .as_ref()
+                .is_some_and(|host| self.0.kdc_ids.get(&id).is_some_and(|id| host.is_pending(*id)))
+        }
+
+        pub fn respond_kdc(&mut self, id: u64, response: &[u8]) -> Result<(), Box<IronRdpError>> {
+            use ironrdp_client::external_kdc::{ExternalKdcLimits, ExternalKdcResponse};
+
+            let host = self.0.kdc.as_ref().ok_or("KDC forwarding is not enabled")?;
+            let request_id = self.0.kdc_ids.remove(&id).ok_or("KDC request is not pending")?;
+            if response.len() > ExternalKdcLimits::default().max_response_bytes {
+                host.respond(request_id, ExternalKdcResponse::Error(std::io::ErrorKind::InvalidData))?;
+                return Err("KDC response exceeds byte limit".into());
+            }
+            host.respond(request_id, ExternalKdcResponse::Bytes(response.to_vec()))?;
+            Ok(())
+        }
+
+        pub fn fail_kdc(&mut self, id: u64, cancelled: bool) -> Result<(), Box<IronRdpError>> {
+            use ironrdp_client::external_kdc::ExternalKdcResponse;
+
+            let host = self.0.kdc.as_ref().ok_or("KDC forwarding is not enabled")?;
+            let request_id = self.0.kdc_ids.remove(&id).ok_or("KDC request is not pending")?;
+            let response = if cancelled {
+                ExternalKdcResponse::Cancelled
+            } else {
+                ExternalKdcResponse::Error(std::io::ErrorKind::Other)
+            };
+            host.respond(request_id, response)?;
             Ok(())
         }
 
@@ -532,6 +663,39 @@ pub mod ffi {
             self.0
                 .stop()
                 .map_err(|_| -> Box<IronRdpError> { "session thread panicked".into() })
+        }
+    }
+
+    impl HighLevelKdcRequest {
+        pub fn id(&self) -> u64 {
+            self.0.id.get()
+        }
+
+        pub fn protocol(&self) -> HighLevelKdcProtocol {
+            use ironrdp_client::external_kdc::KdcProtocol;
+            match self.0.protocol {
+                KdcProtocol::Tcp => HighLevelKdcProtocol::Tcp,
+                KdcProtocol::Udp => HighLevelKdcProtocol::Udp,
+                KdcProtocol::Http => HighLevelKdcProtocol::Http,
+                KdcProtocol::Https => HighLevelKdcProtocol::Https,
+            }
+        }
+
+        pub fn url(&self, writeable: &mut DiplomatWrite) {
+            let _ = write!(writeable, "{}", self.0.url);
+            writeable.flush();
+        }
+
+        pub fn data_len(&self) -> usize {
+            self.0.data.len()
+        }
+
+        pub fn copy_data(&self, destination: &mut [u8]) -> Result<(), Box<IronRdpError>> {
+            let Some(destination) = destination.get_mut(..self.0.data.len()) else {
+                return Err("KDC request buffer is too short".into());
+            };
+            destination.copy_from_slice(&self.0.data);
+            Ok(())
         }
     }
 
@@ -781,6 +945,75 @@ mod tests {
 
     use super::ffi::{HighLevelDisconnectReason, HighLevelEvent, HighLevelEventType, HighLevelResizeFallbackReason};
 
+    // oracle: mutant lose, misroute, or silently accept failed KDC requests
+    #[test]
+    fn kdc_forwarding_delivers_response_failure_and_cancellation() {
+        use ironrdp_client::external_kdc::{ExternalKdcClient, KdcProtocol};
+        use ironrdp_tokio::NetworkClient as _;
+
+        let (mut client, host) = ExternalKdcClient::new(Default::default()).unwrap();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let producer = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                for _ in 0..3 {
+                    let request = sspi::generator::NetworkRequest {
+                        protocol: KdcProtocol::Https,
+                        url: "https://kdc.invalid/KdcProxy".parse().unwrap(),
+                        data: vec![1, 2],
+                    };
+                    let result = client.send(&request).await;
+                    result_tx.send(result.map_err(|_| ())).unwrap();
+                }
+            });
+        });
+        let (input, _incoming) = ironrdp_client::rdp::RdpInputSender::channel(1);
+        let (_, receiver) = ironrdp_client::output_channel::output_channel(1);
+        let mut session = super::ffi::HighLevelSession(super::Session {
+            input,
+            receiver,
+            poll_runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+            certificates: Arc::default(),
+            raw_transport: None,
+            kdc: Some(host),
+            kdc_ids: Default::default(),
+            cancel: None,
+            thread: None,
+        });
+        for index in 0..3 {
+            let request = session.poll_kdc_request(1000).ok().flatten().expect("KDC request");
+            let id = request.id();
+            assert!(matches!(request.protocol(), super::ffi::HighLevelKdcProtocol::Https));
+            let mut short = [7];
+            assert!(request.copy_data(&mut short).is_err());
+            assert_eq!(short, [7]);
+            let mut data = [0; 3];
+            assert!(request.copy_data(&mut data).is_ok());
+            assert_eq!(data, [1, 2, 0]);
+            assert!(session.kdc_request_pending(id));
+            match index {
+                0 => assert!(session.respond_kdc(id, &[9, 8]).is_ok()),
+                1 => assert!(session.fail_kdc(id, false).is_ok()),
+                _ => assert!(session.fail_kdc(id, true).is_ok()),
+            }
+            let result = result_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            if index == 0 {
+                assert_eq!(result.unwrap(), [9, 8]);
+            } else {
+                assert!(result.is_err());
+            }
+            assert!(!session.kdc_request_pending(id));
+            assert!(session.respond_kdc(id, &[1]).is_err());
+        }
+        producer.join().unwrap();
+    }
+
     // oracle: mutant lose region geometry or corrupt a managed framebuffer
     #[test]
     fn desktop_update_copies_only_its_region() {
@@ -915,6 +1148,9 @@ mod tests {
                 .build()
                 .unwrap(),
             certificates: Arc::clone(&broker),
+            raw_transport: None,
+            kdc: None,
+            kdc_ids: Default::default(),
             cancel: Some(cancel),
             thread: Some(thread),
         });
@@ -1001,6 +1237,9 @@ mod tests {
             receiver,
             poll_runtime: runtime,
             certificates: Arc::default(),
+            raw_transport: None,
+            kdc: None,
+            kdc_ids: Default::default(),
             cancel: Some(cancel),
             thread: None,
         });

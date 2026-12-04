@@ -24,6 +24,28 @@ internal partial struct HighLevelSession
     [DllImport(DiplomatNativeLib.Name, EntryPoint = "HighLevelSession_respond_certificate", CallingConvention = CallingConvention.Cdecl)]
     internal static unsafe extern DiplomatResultVoidIronRdpError RespondCertificate(HighLevelSession* handle, ulong id, [MarshalAs(UnmanagedType.U1)] bool approve);
 
+    [DllImport(DiplomatNativeLib.Name, EntryPoint = "HighLevelSession_transport_read", CallingConvention = CallingConvention.Cdecl)]
+    internal static unsafe extern DiplomatResultIntIronRdpError TransportRead(HighLevelSession* handle, DiplomatSliceMutU8 buffer, uint timeoutMs);
+
+    [DllImport(DiplomatNativeLib.Name, EntryPoint = "HighLevelSession_transport_write", CallingConvention = CallingConvention.Cdecl)]
+    internal static unsafe extern DiplomatResultIntIronRdpError TransportWrite(HighLevelSession* handle, DiplomatSliceU8 buffer, uint timeoutMs);
+
+    [DllImport(DiplomatNativeLib.Name, EntryPoint = "HighLevelSession_transport_end_input", CallingConvention = CallingConvention.Cdecl)]
+    internal static unsafe extern DiplomatResultVoidIronRdpError TransportEndInput(HighLevelSession* handle);
+
+    [DllImport(DiplomatNativeLib.Name, EntryPoint = "HighLevelSession_poll_kdc_request", CallingConvention = CallingConvention.Cdecl)]
+    internal static unsafe extern DiplomatResultHighLevelKdcRequestIronRdpError PollKdcRequest(HighLevelSession* handle, uint timeoutMs);
+
+    [DllImport(DiplomatNativeLib.Name, EntryPoint = "HighLevelSession_kdc_request_pending", CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static unsafe extern bool KdcRequestPending(HighLevelSession* handle, ulong id);
+
+    [DllImport(DiplomatNativeLib.Name, EntryPoint = "HighLevelSession_respond_kdc", CallingConvention = CallingConvention.Cdecl)]
+    internal static unsafe extern DiplomatResultVoidIronRdpError RespondKdc(HighLevelSession* handle, ulong id, DiplomatSliceU8 response);
+
+    [DllImport(DiplomatNativeLib.Name, EntryPoint = "HighLevelSession_fail_kdc", CallingConvention = CallingConvention.Cdecl)]
+    internal static unsafe extern DiplomatResultVoidIronRdpError FailKdc(HighLevelSession* handle, ulong id, [MarshalAs(UnmanagedType.U1)] bool cancelled);
+
     [DllImport(DiplomatNativeLib.Name, EntryPoint = "HighLevelSession_send_input", CallingConvention = CallingConvention.Cdecl)]
     internal static unsafe extern DiplomatResultVoidIronRdpError SendInput(HighLevelSession* handle, FastPathInputEventIterator* events);
 

@@ -194,6 +194,176 @@ public partial class HighLevelSession: IDisposable
     }
 
     /// <exception cref="IronRdpException"></exception>
+    public int TransportRead(byte[] buffer, uint timeoutMs)
+    {
+        unsafe
+        {
+            if (buffer == null) throw new ArgumentNullException(nameof(buffer));
+            BorrowLease<Raw.HighLevelSession>? selfLease = null;
+            try
+            {
+                selfLease = _diplomatHandle.Lease(BorrowKind.Exclusive);
+                fixed (byte* bufferPtr = buffer)
+                {
+                    var result = Raw.HighLevelSession.TransportRead(selfLease!.Ptr, new DiplomatSliceMutU8 { Ptr = bufferPtr, Len = (nuint)buffer.Length }, timeoutMs);
+                    if (!result.IsOk)
+                    {
+                        throw new IronRdpException(new IronRdpError(result.Err));
+                    }
+                    return result.Ok;
+                }
+            }
+            finally
+            {
+                selfLease?.Release();
+            }
+        }
+    }
+
+    /// <exception cref="IronRdpException"></exception>
+    public int TransportWrite(byte[] buffer, uint timeoutMs)
+    {
+        unsafe
+        {
+            if (buffer == null) throw new ArgumentNullException(nameof(buffer));
+            BorrowLease<Raw.HighLevelSession>? selfLease = null;
+            try
+            {
+                selfLease = _diplomatHandle.Lease(BorrowKind.Exclusive);
+                fixed (byte* bufferPtr = buffer)
+                {
+                    var result = Raw.HighLevelSession.TransportWrite(selfLease!.Ptr, new DiplomatSliceU8 { Ptr = bufferPtr, Len = (nuint)buffer.Length }, timeoutMs);
+                    if (!result.IsOk)
+                    {
+                        throw new IronRdpException(new IronRdpError(result.Err));
+                    }
+                    return result.Ok;
+                }
+            }
+            finally
+            {
+                selfLease?.Release();
+            }
+        }
+    }
+
+    /// <exception cref="IronRdpException"></exception>
+    public void TransportEndInput()
+    {
+        unsafe
+        {
+            BorrowLease<Raw.HighLevelSession>? selfLease = null;
+            try
+            {
+                selfLease = _diplomatHandle.Lease(BorrowKind.Exclusive);
+                var result = Raw.HighLevelSession.TransportEndInput(selfLease!.Ptr);
+                if (!result.IsOk)
+                {
+                    throw new IronRdpException(new IronRdpError(result.Err));
+                }
+                return;
+            }
+            finally
+            {
+                selfLease?.Release();
+            }
+        }
+    }
+
+    /// <exception cref="IronRdpException"></exception>
+    /// <returns>
+    /// A <c>HighLevelKdcRequest</c> allocated on Rust side.
+    /// </returns>
+    public HighLevelKdcRequest? PollKdcRequest(uint timeoutMs)
+    {
+        unsafe
+        {
+            BorrowLease<Raw.HighLevelSession>? selfLease = null;
+            try
+            {
+                selfLease = _diplomatHandle.Lease(BorrowKind.Exclusive);
+                var result = Raw.HighLevelSession.PollKdcRequest(selfLease!.Ptr, timeoutMs);
+                if (!result.IsOk)
+                {
+                    throw new IronRdpException(new IronRdpError(result.Err));
+                }
+                return result.Ok == null ? null : new HighLevelKdcRequest(result.Ok);
+            }
+            finally
+            {
+                selfLease?.Release();
+            }
+        }
+    }
+
+    public bool KdcRequestPending(ulong id)
+    {
+        unsafe
+        {
+            BorrowLease<Raw.HighLevelSession>? selfLease = null;
+            try
+            {
+                selfLease = _diplomatHandle.Lease(BorrowKind.Shared);
+                return Raw.HighLevelSession.KdcRequestPending(selfLease!.Ptr, id);
+            }
+            finally
+            {
+                selfLease?.Release();
+            }
+        }
+    }
+
+    /// <exception cref="IronRdpException"></exception>
+    public void RespondKdc(ulong id, byte[] response)
+    {
+        unsafe
+        {
+            if (response == null) throw new ArgumentNullException(nameof(response));
+            BorrowLease<Raw.HighLevelSession>? selfLease = null;
+            try
+            {
+                selfLease = _diplomatHandle.Lease(BorrowKind.Exclusive);
+                fixed (byte* responsePtr = response)
+                {
+                    var result = Raw.HighLevelSession.RespondKdc(selfLease!.Ptr, id, new DiplomatSliceU8 { Ptr = responsePtr, Len = (nuint)response.Length });
+                    if (!result.IsOk)
+                    {
+                        throw new IronRdpException(new IronRdpError(result.Err));
+                    }
+                    return;
+                }
+            }
+            finally
+            {
+                selfLease?.Release();
+            }
+        }
+    }
+
+    /// <exception cref="IronRdpException"></exception>
+    public void FailKdc(ulong id, bool cancelled)
+    {
+        unsafe
+        {
+            BorrowLease<Raw.HighLevelSession>? selfLease = null;
+            try
+            {
+                selfLease = _diplomatHandle.Lease(BorrowKind.Exclusive);
+                var result = Raw.HighLevelSession.FailKdc(selfLease!.Ptr, id, cancelled);
+                if (!result.IsOk)
+                {
+                    throw new IronRdpException(new IronRdpError(result.Err));
+                }
+                return;
+            }
+            finally
+            {
+                selfLease?.Release();
+            }
+        }
+    }
+
+    /// <exception cref="IronRdpException"></exception>
     public void SendInput(FastPathInputEventIterator events)
     {
         unsafe

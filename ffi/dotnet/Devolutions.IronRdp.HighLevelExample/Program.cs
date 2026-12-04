@@ -7,6 +7,8 @@ if (args.Contains("--self-test"))
 {
     SelfTest();
     await CertificateSelfTest();
+    await RawTransportSelfTest();
+    await KdcHttpSelfTest();
     return;
 }
 
@@ -17,7 +19,16 @@ string username = Environment.GetEnvironmentVariable("IRONRDP_USERNAME")
 string password = Environment.GetEnvironmentVariable("IRONRDP_PASSWORD")
     ?? throw new InvalidOperationException("Set IRONRDP_PASSWORD");
 ushort port = ushort.Parse(Environment.GetEnvironmentVariable("IRONRDP_PORT") ?? "3389");
+using var stop = new CancellationTokenSource();
+Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
+await using var transport = Enabled("IRONRDP_RAW_TRANSPORT")
+    ? await RawTransportPump.ConnectAsync(host, port, stop.Token)
+    : null;
+string? kdcUrl = Environment.GetEnvironmentVariable("IRONRDP_KDC_PROXY_URL");
+await using var kdc = kdcUrl is null ? null : new KdcPump(kdcUrl);
 using var options = HighLevelOptions.New();
+if (transport is not null) options.RawTransport(transport.LocalAddress);
+options.KdcForwarding(kdc is not null);
 if (Enabled("IRONRDP_CERTIFICATE_PROMPT")) options.CertificateTrust(30000);
 options.DesktopUpdates(Enabled("IRONRDP_DIRTY_UPDATES"));
 options.Audio(Enabled("IRONRDP_AUDIO"), Enabled("IRONRDP_MICROPHONE"), "", "");
@@ -27,16 +38,21 @@ if (Environment.GetEnvironmentVariable("IRONRDP_DRIVE_PATH") is { } drivePath)
     options.AddDrive("Shared", drivePath, readOnly: true);
 using var session = HighLevelSession.ConnectWithOptions(host, port, username, password, 1024, 768, options);
 var input = InputDatabase.New();
-using var stop = new CancellationTokenSource();
 bool saved = false;
 bool closing = false;
 uint[] framebuffer = [];
 ushort framebufferWidth = 0, framebufferHeight = 0;
 Stopwatch? shutdownTimer = null;
-Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
 
 while (true)
 {
+    if (kdc is not null && !stop.IsCancellationRequested)
+        kdc.Service(session);
+    if (transport is not null && !stop.IsCancellationRequested)
+    {
+        try { await transport.ServiceAsync(session, stop.Token); }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { break; }
+    }
     using var certificate = session.PollCertificateRequest();
     if (certificate is not null)
     {
@@ -67,7 +83,7 @@ while (true)
         shutdownTimer = Stopwatch.StartNew();
     }
     if (shutdownTimer?.Elapsed > TimeSpan.FromSeconds(5)) break;
-    using var evt = session.Poll(100);
+    using var evt = session.Poll(transport is null ? 100u : 5u);
     if (evt is null) continue;
 
     switch (evt.EventType)
@@ -144,6 +160,85 @@ while (true)
 session.Close();
 
 static bool Enabled(string name) => Environment.GetEnvironmentVariable(name) == "1";
+
+static async Task RawTransportSelfTest()
+{
+    // oracle: mutant bypass the supplied socket or fail to deliver EOF to the client
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    using var listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+    var port = checked((ushort)((IPEndPoint)listener.LocalEndpoint).Port);
+    await using var transport = await RawTransportPump.ConnectAsync("127.0.0.1", port, deadline.Token);
+    using var peer = await listener.AcceptTcpClientAsync(deadline.Token);
+    using var options = HighLevelOptions.New();
+    options.RawTransport(transport.LocalAddress);
+    using var session = HighLevelSession.ConnectWithOptions("127.0.0.1", port, "user", "password", 32, 32, options);
+    ExpectFailure(() => session.TransportRead([], 1));
+    while (!peer.GetStream().DataAvailable)
+    {
+        deadline.Token.ThrowIfCancellationRequested();
+        await transport.ServiceAsync(session, deadline.Token);
+    }
+    byte[] request = new byte[4096];
+    if (await peer.GetStream().ReadAsync(request, deadline.Token) == 0)
+        throw new Exception("Raw transport did not deliver negotiation bytes");
+    peer.Close();
+    while (true)
+    {
+        deadline.Token.ThrowIfCancellationRequested();
+        await transport.ServiceAsync(session, deadline.Token);
+        using var evt = session.Poll(1);
+        if (evt?.EventType == HighLevelEventType.ConnectionFailure) break;
+    }
+    session.Close();
+    Console.WriteLine("Loopback raw transport checks passed");
+}
+
+static async Task KdcHttpSelfTest()
+{
+    // oracle: mutant lose KDC bytes, accept HTTP errors, or ignore cancellation
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    using var listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+    int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+    var server = Task.Run(async () =>
+    {
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            using var peer = await listener.AcceptTcpClientAsync(deadline.Token);
+            NetworkStream stream = peer.GetStream();
+            var header = new List<byte>();
+            byte[] one = new byte[1];
+            while (header.Count < 8192)
+            {
+                if (await stream.ReadAsync(one, deadline.Token) == 0) throw new Exception("Incomplete HTTP request");
+                header.Add(one[0]);
+                if (header.Count >= 4 && header.TakeLast(4).SequenceEqual(new byte[] { 13, 10, 13, 10 })) break;
+            }
+            if (!System.Text.Encoding.ASCII.GetString(header.ToArray()).Contains("Content-Length: 2", StringComparison.OrdinalIgnoreCase))
+                throw new Exception("KDC request length was not preserved");
+            var body = new byte[2];
+            await stream.ReadExactlyAsync(body, deadline.Token);
+            if (!body.SequenceEqual(new byte[] { 1, 2 })) throw new Exception("KDC request bytes changed");
+            string response = attempt == 0
+                ? "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
+                : "HTTP/1.1 500 Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            await stream.WriteAsync(System.Text.Encoding.ASCII.GetBytes(response), deadline.Token);
+        }
+    }, deadline.Token);
+    await using var pump = new KdcPump($"http://127.0.0.1:{port}/kdc");
+    var success = await pump.ForwardAsync([1, 2], deadline.Token);
+    if (success.Response is null || !success.Response.SequenceEqual("OK"u8.ToArray()))
+        throw new Exception("KDC response bytes changed");
+    var failure = await pump.ForwardAsync([1, 2], deadline.Token);
+    if (failure.Response is not null || failure.Cancelled) throw new Exception("HTTP failure was not reported");
+    using var cancelled = new CancellationTokenSource();
+    cancelled.Cancel();
+    if (!(await pump.ForwardAsync([1, 2], cancelled.Token)).Cancelled)
+        throw new Exception("KDC cancellation was not reported");
+    await server;
+    Console.WriteLine("Loopback KDC HTTP checks passed");
+}
 
 static void SavePpm(string path, int width, int height, uint[] pixels)
 {

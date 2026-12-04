@@ -1771,6 +1771,7 @@ dependencies = [
  "ironrdp-rdpeai",
  "ironrdp-rdpsnd-native",
  "ironrdp-tls",
+ "ironrdp-tokio",
  "ironrdp-vmconnect",
  "sspi",
  "thiserror 2.0.21",
