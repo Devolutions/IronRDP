@@ -44,8 +44,9 @@ The client keeps its own state under `%APPDATA%\IronRDP\mstsc\` and never writes
 `preferences.txt` there holds the `ConfirmEnd`, `PinConnectionBar` and `Engine` settings.
 
 A session opens in full screen by default.
-With the IronRDP control, rest the pointer on the top edge of the screen to reveal the client's connection bar, which can pin itself, minimize, restore and close.
-The bar hides again a few seconds after the pointer leaves it, unless it is pinned or the window has lost the foreground.
+With the IronRDP control, rest the pointer on the top edge above the session window to reveal the client's connection bar, which can pin itself, minimize, restore and close.
+The bar follows the session window's monitor and hides a few seconds after the pointer leaves it, unless it is pinned or one of its buttons has keyboard focus.
+It stays hidden while the client is minimized or another application is active.
 The pin is remembered between runs, and its tooltip names what a click will do.
 The Windows control draws its own bar, which the client's pin setting does not govern.
 Closing the window or the client's bar during a session asks for confirmation, then exits.
@@ -59,7 +60,8 @@ The **More...**, **Settings...** and gateway dialogs edit a copy of the settings
 **OK** applies the copy, and **Cancel** or closing the dialog discards it.
 An invalid gateway name keeps the gateway dialog open and focuses the name box.
 
-A failed or dropped connection shows one message that names the cause, such as a refused connection, a timeout or a lost connection.
+A clean server-side sign-out returns to the connection dialog without an error message.
+A failed or unexpectedly dropped connection shows one message that names the cause, such as a refused connection, a timeout or a lost connection.
 The message always ends with the numeric disconnect and extended reason codes, which are the only detail left when the control cannot describe the disconnect.
 
 Both controls are activated through their class factories inside the process, so nothing is registered in COM.
@@ -148,13 +150,13 @@ The help and explanatory text is written for this project.
 - The Windows credential prompt cannot save credentials, so **Allow me to save credentials** is dimmed.
 - A session on several monitors, a remote desktop gateway and audio capture are passed to the control as asked, and only the single-monitor, direct-connection and playback paths were exercised.
 - The connection bar is a window of the client with the IronRDP control, and a window of the control with the Windows control.
-  The client's bar appears only on the primary screen, and its buttons cannot take keyboard focus.
 - The client's bar has no connection quality indicator.
 - The pin's persistence was verified with the IronRDP control only, and the pin of the Windows control's bar was not tried.
   Of that bar's buttons, restore and minimize were seen to leave full screen and to minimize the window.
 - The close confirmation of the Windows control's bar was verified only against a local server patched to decline the request to end the session, not against a Windows server.
   The unpatched local `ironrdp-server` accepts the request, so the control ends the session without asking and the client exits.
 - Both controls were exercised against a local server through connect, drawing, keyboard and mouse input, resize, smart sizing, full screen, disconnect, connecting again by hand once the server was back, and the message for an unreachable server.
+  A clean server sign-out and a server disconnect for insufficient privileges were also exercised with both controls.
   Certificate prompts, clipboard, drive redirection and the Windows control's multiple-monitor, gateway and audio paths were not.
 - The client asks the control to reconnect a dropped connection and shows the attempts it reports, but neither control's automatic reconnection was exercised.
   The client has no Ctrl+Alt+Break or Ctrl+Alt+Home shortcut.

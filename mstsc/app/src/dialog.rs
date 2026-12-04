@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use rustolonia::{
     Border, Button, Canvas, CheckBox, ComboBox, ComboBoxItem, ControlTappedEventArgs, El, FontWeight,
-    HorizontalAlignment, Show, Signal, Slider, TextAlignment, TextBlock, TextBox, TextWrapping, TickPlacement,
+    HorizontalAlignment, Show, Signal, Slider, Style, TextAlignment, TextBlock, TextBox, TextWrapping, TickPlacement,
     VerticalAlignment, color,
 };
 
@@ -196,12 +196,14 @@ fn collapsed_form(shell: &Rc<Shell>) -> El<Canvas> {
 fn address_box(shell: &Rc<Shell>, x: f64, y: f64, width: f64) -> El<ComboBox> {
     // The box does not report its edits, so the form reads its text through `address_field`.
     let mut combo = ComboBox::el()
+        .styles(Style::select("TextBox").min_height(0.0))
         .is_editable(true)
         .node_ref(shell.address_field)
         .text(shell.form.address)
         .width(width)
         .height(22.0)
         .min_height(22.0)
+        .padding((6.0, 0.0, 0.0, 0.0))
         .canvas_left(x)
         .canvas_top(y);
     for recent in shell.recent.get_untracked() {

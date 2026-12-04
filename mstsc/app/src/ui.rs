@@ -94,6 +94,8 @@ pub(crate) struct Shell {
     bar: RefCell<Option<Bar>>,
     /// Whether the timer that polls the pointer for the connection bar is running.
     bar_timer: Cell<bool>,
+    /// Whether a polling failure has already been reported while the bar waits to recover.
+    bar_error_shown: Cell<bool>,
     /// Whether the window is in full screen mode.
     full_screen: Cell<bool>,
     generation: Cell<u64>,
@@ -156,6 +158,7 @@ pub(crate) fn run(command: cli::Command) -> rustolonia::Result<()> {
                 session: RefCell::new(None),
                 bar: RefCell::new(None),
                 bar_timer: Cell::new(false),
+                bar_error_shown: Cell::new(false),
                 full_screen: Cell::new(false),
                 generation: Cell::new(0),
                 events: scope.channel(move |(generation, event): (u64, Event)| match weak.upgrade() {
@@ -989,24 +992,27 @@ impl Shell {
     }
 
     fn start_bar(self: &Rc<Self>, address: &str) -> Result<(), String> {
+        let window = self.window.get().ok_or("the window is not ready")?;
         let handle = self.window_handle().ok_or("the window is not ready")?;
         let scale = win::scale_of(handle).map_err(|error| error.message())?;
+        let monitor = win::monitor_bounds(handle).map_err(|error| error.message())?;
         let pinned = store::preference_flag(bar::PIN_BAR, false).unwrap_or_else(|error| {
             dialogs::message(self, &format!("The saved preferences could not be read: {error}"));
             false
         });
-        let bar =
-            Bar::create(self, address, scale, win::primary_screen().0, pinned).map_err(|error| error.to_string())?;
-        let revealed = bar.reveal(&self.scope);
+        let bar = Bar::create(self, address, scale, monitor, pinned).map_err(|error| error.to_string())?;
+        let revealed = bar.reveal(&self.scope, &window);
         *self.bar.borrow_mut() = Some(bar);
         revealed.map_err(|error| error.to_string())?;
         win::start_timer(handle, BAR_POLL_MS).map_err(|error| error.message())?;
         self.bar_timer.set(true);
+        self.bar_error_shown.set(false);
         Ok(())
     }
 
     /// Removes the connection bar and its timer, reporting what could not be undone.
     fn close_bar(&self) {
+        self.bar_error_shown.set(false);
         let mut problems = Vec::new();
         if self.bar_timer.replace(false) {
             let stopped = self
@@ -1030,10 +1036,16 @@ impl Shell {
     }
 
     fn bar_tick(self: &Rc<Self>) {
-        if let Err(reason) = self.poll_bar() {
-            // Removing the bar first stops the timer, so the failure is reported once.
-            self.close_bar();
-            dialogs::message(self, &format!("The connection bar stopped working: {reason}"));
+        match self.poll_bar() {
+            Ok(()) => self.bar_error_shown.set(false),
+            Err(reason) => {
+                if !self.bar_error_shown.replace(true) {
+                    dialogs::message(
+                        self,
+                        &format!("The connection bar could not be updated and will retry: {reason}"),
+                    );
+                }
+            }
         }
     }
 
@@ -1043,9 +1055,16 @@ impl Shell {
             return Ok(());
         };
         let handle = self.window_handle().ok_or("the window is not ready")?;
+        if win::is_minimized(handle) || !win::is_foreground_process(handle) {
+            return bar.conceal().map_err(|error| error.to_string());
+        }
+        let window = self.window.get().ok_or("the window is not ready")?;
+        let monitor = win::monitor_bounds(handle).map_err(|error| error.message())?;
+        let scale = win::scale_of(handle).map_err(|error| error.message())?;
+        bar.place(monitor, scale).map_err(|error| error.to_string())?;
         let pointer = win::cursor().map_err(|error| error.message())?;
-        match bar.step(pointer, win::is_foreground_process(handle)) {
-            Step::Reveal => bar.reveal(&self.scope),
+        match bar.step(pointer, true) {
+            Step::Reveal => bar.reveal(&self.scope, &window),
             Step::Conceal => bar.conceal(),
             Step::Stay => Ok(()),
         }

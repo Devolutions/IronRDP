@@ -5,13 +5,14 @@ use core::ffi::c_void;
 use core::ptr;
 
 use windows::Win32::Foundation::{E_INVALIDARG, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMenu, GetSystemMetrics, GetWindowThreadProcessId, HICON,
-    ICON_BIG, ICON_SMALL, IMAGE_ICON, InsertMenuW, KillTimer, LR_DEFAULTCOLOR, LoadImageW, MF_BYCOMMAND, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SC_CLOSE, SM_CXDOUBLECLK, SM_CXICON, SM_CXSCREEN, SM_CXSMICON,
+    ICON_BIG, ICON_SMALL, IMAGE_ICON, InsertMenuW, IsIconic, KillTimer, LR_DEFAULTCOLOR, LoadImageW, MF_BYCOMMAND,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SC_CLOSE, SM_CXDOUBLECLK, SM_CXICON, SM_CXSCREEN, SM_CXSMICON,
     SM_CYDOUBLECLK, SM_CYICON, SM_CYSCREEN, SM_CYSMICON, SW_MINIMIZE, SendMessageW, SetTimer, ShowWindow, WM_ACTIVATE,
     WM_NCDESTROY, WM_SETICON, WM_SYSCOMMAND, WM_TIMER,
 };
@@ -197,6 +198,24 @@ pub(crate) fn is_foreground_process(window: HWND) -> bool {
     // SAFETY: no preconditions.
     let foreground = unsafe { GetForegroundWindow() };
     !foreground.is_invalid() && process_of(foreground).is_some_and(|process| process_of(window) == Some(process))
+}
+
+pub(crate) fn is_minimized(window: HWND) -> bool {
+    // SAFETY: querying the state of a window has no preconditions.
+    unsafe { IsIconic(window).as_bool() }
+}
+
+/// The bounds of the session window's monitor, in physical screen pixels.
+pub(crate) fn monitor_bounds(window: HWND) -> Result<RECT> {
+    // SAFETY: the window is live, and the nearest-monitor fallback covers a window being moved.
+    let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: u32::try_from(size_of::<MONITORINFO>()).expect("MONITORINFO size fits in u32"),
+        ..MONITORINFO::default()
+    };
+    // SAFETY: `info` has the required size and is valid for writes.
+    unsafe { GetMonitorInfoW(monitor, &mut info).ok()? };
+    Ok(info.rcMonitor)
 }
 
 /// The pointer position in physical screen pixels.

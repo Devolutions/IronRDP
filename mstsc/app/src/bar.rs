@@ -8,9 +8,10 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use rustolonia::{
-    AppScope, Border, Canvas, ControlTappedEventArgs, El, HorizontalAlignment, PixelPoint, Show, Signal, TextAlignment,
+    AppScope, Border, Button, Canvas, El, HorizontalAlignment, PixelPoint, Show, Signal, Style, TextAlignment,
     TextBlock, VerticalAlignment, Window, WindowDecorations, color,
 };
+use windows::Win32::Foundation::RECT;
 
 use crate::art::{BarGlyph, bar_glyph};
 use crate::dialogs;
@@ -18,8 +19,8 @@ use crate::store;
 use crate::ui::Shell;
 use crate::win;
 
-const WIDTH: f64 = 280.0;
-const HEIGHT: f64 = 26.0;
+const WIDTH: f64 = 360.0;
+const HEIGHT: f64 = 28.0;
 const BUTTON: f64 = 28.0;
 
 /// The preference that records whether the bar stays down.
@@ -41,9 +42,9 @@ pub(crate) enum Step {
 
 /// Decides when the bar drops down and when it goes away again, from the pointer alone.
 struct Autohide {
-    /// The left edge and the size of the bar on the screen, in physical pixels.
-    left: i32,
-    size: (i32, i32),
+    /// The origin and size of the bar on its monitor, in physical screen pixels.
+    position: Cell<(i32, i32)>,
+    size: Cell<(i32, i32)>,
     /// How far the pointer may drift while it rests on the edge.
     slop: (i32, i32),
     visible: Cell<bool>,
@@ -53,10 +54,10 @@ struct Autohide {
 }
 
 impl Autohide {
-    fn new(left: i32, size: (i32, i32), slop: (i32, i32), now: Instant) -> Self {
+    fn new(position: (i32, i32), size: (i32, i32), slop: (i32, i32), now: Instant) -> Self {
         Self {
-            left,
-            size,
+            position: Cell::new(position),
+            size: Cell::new(size),
             slop,
             visible: Cell::new(false),
             last_active: Cell::new(now),
@@ -72,6 +73,14 @@ impl Autohide {
 
     fn hidden(&self) {
         self.visible.set(false);
+        self.resting.set(None);
+    }
+
+    fn relocated(&self, position: (i32, i32), size: (i32, i32), now: Instant) {
+        self.position.set(position);
+        self.size.set(size);
+        self.resting.set(None);
+        self.last_active.set(now);
     }
 
     /// `active` says whether this application owns the foreground window; the bar stays away otherwise.
@@ -82,9 +91,11 @@ impl Autohide {
             self.resting.set(None);
             return if visible { Step::Conceal } else { Step::Stay };
         }
-        let across = (self.left..self.left + self.size.0).contains(&pointer.0);
+        let (left, top) = self.position.get();
+        let (width, height) = self.size.get();
+        let across = (left..left + width).contains(&pointer.0);
         if visible {
-            if pinned || (across && (0..=self.size.1).contains(&pointer.1)) {
+            if pinned || (across && (top..top + height).contains(&pointer.1)) {
                 self.last_active.set(now);
                 return Step::Stay;
             }
@@ -97,7 +108,7 @@ impl Autohide {
         if pinned {
             return Step::Reveal;
         }
-        if !(across && (0..=1).contains(&pointer.1)) {
+        if !(across && (top..=top + 1).contains(&pointer.1)) {
             self.resting.set(None);
             return Step::Stay;
         }
@@ -120,19 +131,21 @@ impl Autohide {
 pub(crate) struct Bar {
     window: Window,
     pinned: Signal<bool>,
+    focused: Signal<bool>,
     autohide: Autohide,
 }
 
 impl Bar {
-    /// Builds the bar for `address`, centred on a screen `screen_width` physical pixels wide, without showing it.
+    /// Builds the bar for `address`, centred at the top of the session's monitor, without showing it.
     pub(crate) fn create(
         shell: &Rc<Shell>,
         address: &str,
         scale: f64,
-        screen_width: i32,
+        monitor: RECT,
         pinned: bool,
     ) -> rustolonia::Result<Self> {
         let pinned = shell.scope.signal(pinned);
+        let focused = shell.scope.signal(false);
         let window = Window::el()
             .title(String::from("Connection bar"))
             .width(WIDTH)
@@ -143,28 +156,56 @@ impl Bar {
             .show_in_taskbar(false)
             .show_activated(false)
             .window_decorations(WindowDecorations::None)
+            .on_got_focus(move |_| focused.set(true))
+            .on_lost_focus(move |_| focused.set(false))
+            .styles([
+                Style::select("Button.bar")
+                    .min_width(0.0)
+                    .min_height(0.0)
+                    .padding(0.0)
+                    .border_thickness(0.0)
+                    .corner_radius(0.0)
+                    .background(color!("#242424")),
+                Style::select("Button.bar:pointerover").background(color!("#414141")),
+                Style::select("Button.bar:pressed").background(color!("#515151")),
+                Style::select("Button.bar:focus-visible")
+                    .border_thickness(1.0)
+                    .border_brush(color!("#FFFFFF")),
+                Style::select("Button.bar.close:pointerover").background(color!("#C42B1C")),
+            ])
             .rsx_child(content(shell, address, pinned))
             .build(&shell.scope)?;
-        let size = (physical(WIDTH, scale), physical(HEIGHT, scale));
-        let left = (screen_width - size.0) / 2;
-        window.set_position(PixelPoint::new(left, 0))?;
+        let (position, size) = placement(monitor, scale);
+        window.set_position(PixelPoint::from(position))?;
         Ok(Self {
             window,
             pinned,
-            autohide: Autohide::new(left, size, win::rest_slop(), Instant::now()),
+            focused,
+            autohide: Autohide::new(position, size, win::rest_slop(), Instant::now()),
         })
     }
 
+    pub(crate) fn place(&self, monitor: RECT, scale: f64) -> rustolonia::Result<()> {
+        let (position, size) = placement(monitor, scale);
+        if position != self.autohide.position.get() || size != self.autohide.size.get() {
+            self.window.set_position(PixelPoint::from(position))?;
+            self.autohide.relocated(position, size, Instant::now());
+        }
+        Ok(())
+    }
+
     /// Shows the bar above the other windows without taking the keyboard focus from the session.
-    pub(crate) fn reveal(&self, scope: &AppScope) -> rustolonia::Result<()> {
-        scope.show_window(&self.window, false)?;
+    pub(crate) fn reveal(&self, scope: &AppScope, owner: &Window) -> rustolonia::Result<()> {
+        self.window.show_with_window(owner)?;
         scope.set_topmost(&self.window, true)?;
         self.autohide.shown(Instant::now());
         Ok(())
     }
 
     pub(crate) fn conceal(&self) -> rustolonia::Result<()> {
-        self.window.hide()?;
+        if self.autohide.visible.get() {
+            self.window.hide()?;
+        }
         self.autohide.hidden();
         Ok(())
     }
@@ -175,9 +216,19 @@ impl Bar {
 
     /// Decides from the pointer position, in physical screen pixels, whether to show or hide the bar.
     pub(crate) fn step(&self, pointer: (i32, i32), active: bool) -> Step {
-        self.autohide
-            .step(pointer, active, self.pinned.get_untracked(), Instant::now())
+        self.autohide.step(
+            pointer,
+            active,
+            self.pinned.get_untracked() || self.focused.get_untracked(),
+            Instant::now(),
+        )
     }
+}
+
+fn placement(monitor: RECT, scale: f64) -> ((i32, i32), (i32, i32)) {
+    let size = (physical(WIDTH, scale), physical(HEIGHT, scale));
+    let left = monitor.left + (monitor.right - monitor.left - size.0) / 2;
+    ((left, monitor.top), size)
 }
 
 #[expect(
@@ -189,19 +240,19 @@ fn physical(size: f64, scale: f64) -> i32 {
     (size * scale).round().clamp(0.0, f64::from(i32::MAX)) as i32
 }
 
-/// A square face of the bar that runs `action` when tapped; the caller adds the glyph.
-fn button(x: f64, action: impl Fn() + 'static) -> El<Border> {
-    Border::el()
+/// A keyboard-focusable face of the bar; the caller adds the glyph.
+fn button(x: f64, action: impl Fn() + 'static) -> El<Button> {
+    Button::el()
+        .class("bar")
         .width(BUTTON)
         .height(HEIGHT)
         .canvas_left(x)
         .canvas_top(0.0)
-        .background(color!("#2F5E9E"))
-        .on_tapped(move |_: &mut ControlTappedEventArgs| action())
+        .on_click(move |_| action())
 }
 
-fn glyph_button(x: f64, glyph: BarGlyph, action: impl Fn() + 'static) -> El<Border> {
-    button(x, action).child(
+fn glyph_button(x: f64, glyph: BarGlyph, tip: &str, action: impl Fn() + 'static) -> El<Button> {
+    button(x, action).tool_tip_tip(tip.to_owned()).rsx_child(
         bar_glyph(glyph, color!("#FFFFFF"))
             .horizontal_alignment(HorizontalAlignment::Center)
             .vertical_alignment(VerticalAlignment::Center),
@@ -231,7 +282,7 @@ fn content(shell: &Rc<Shell>, address: &str, pinned: Signal<bool>) -> El<Canvas>
         pin_shell.focus_session();
     })
     .tool_tip_tip(pin_tip)
-    .child(
+    .rsx_child(
         Show::when_else(
             pinned,
             move || bar_glyph(BarGlyph::Unpin, ink),
@@ -244,31 +295,50 @@ fn content(shell: &Rc<Shell>, address: &str, pinned: Signal<bool>) -> El<Canvas>
     Canvas::el()
         .width(WIDTH)
         .height(HEIGHT)
-        .background(color!("#2F5E9E"))
+        .background(color!("#242424"))
         .child(pin)
         .child(
-            TextBlock::el()
-                .text(address.to_owned())
-                .font_size(12.0)
-                .foreground(color!("#FFFFFF"))
-                .text_alignment(TextAlignment::Center)
-                .text_trimming(String::from("CharacterEllipsis"))
+            Border::el()
                 .width(right - BUTTON)
+                .height(HEIGHT)
                 .canvas_left(BUTTON)
-                .canvas_top(5.0),
+                .child(
+                    TextBlock::el()
+                        .text(address.to_owned())
+                        .font_size(12.0)
+                        .foreground(color!("#FFFFFF"))
+                        .text_alignment(TextAlignment::Center)
+                        .text_trimming(String::from("CharacterEllipsis"))
+                        .vertical_alignment(VerticalAlignment::Center),
+                ),
         )
-        .child(glyph_button(right, BarGlyph::Info, on(Shell::show_connection_info)))
-        .child(glyph_button(right + BUTTON, BarGlyph::Minimize, on(Shell::minimize)))
+        .child(glyph_button(
+            right,
+            BarGlyph::Info,
+            "Connection information",
+            on(Shell::show_connection_info),
+        ))
+        .child(glyph_button(
+            right + BUTTON,
+            BarGlyph::Minimize,
+            "Minimize",
+            on(Shell::minimize),
+        ))
         .child(glyph_button(
             right + 2.0 * BUTTON,
             BarGlyph::Restore,
+            "Restore",
             on(Shell::leave_full_screen),
         ))
-        .child(glyph_button(
-            right + 3.0 * BUTTON,
-            BarGlyph::Close,
-            on(Shell::confirm_disconnect),
-        ))
+        .child(
+            glyph_button(
+                right + 3.0 * BUTTON,
+                BarGlyph::Close,
+                "Close",
+                on(Shell::confirm_disconnect),
+            )
+            .class("close"),
+        )
 }
 
 #[cfg(test)]
@@ -278,7 +348,7 @@ mod tests {
     const EDGE: (i32, i32) = (960, 0);
 
     fn hidden_bar(start: Instant) -> Autohide {
-        Autohide::new(800, (320, 30), (2, 2), start)
+        Autohide::new((800, 0), (320, 30), (2, 2), start)
     }
 
     fn shown_bar(start: Instant) -> Autohide {
@@ -356,5 +426,52 @@ mod tests {
         let start = Instant::now();
         let bar = shown_bar(start);
         assert_eq!(bar.step(EDGE, false, true, start), Step::Conceal);
+    }
+
+    #[test]
+    fn a_relocated_bar_reveals_at_its_current_monitor_edge() {
+        // oracle: mutant keeping the reveal region on the previous monitor
+        let start = Instant::now();
+        let bar = hidden_bar(start);
+        assert_eq!(bar.step(EDGE, true, false, start), Step::Stay);
+        bar.relocated((-1740, 120), (360, 28), after(start, 100));
+        assert_eq!(bar.step(EDGE, true, false, after(start, 400)), Step::Stay);
+        let edge = (-1560, 120);
+        assert_eq!(bar.step(edge, true, false, after(start, 500)), Step::Stay);
+        assert_eq!(bar.step(edge, true, false, after(start, 750)), Step::Reveal);
+        bar.shown(after(start, 750));
+        assert_eq!(bar.step((-1560, 130), true, false, after(start, 5000)), Step::Stay);
+    }
+
+    #[test]
+    fn resizing_restarts_the_reveal_dwell_and_visible_linger() {
+        // oracle: mutant reusing the previous reveal dwell and linger after relocation
+        let start = Instant::now();
+        let bar = hidden_bar(start);
+        assert_eq!(bar.step(EDGE, true, false, start), Step::Stay);
+        bar.relocated((720, 0), (480, 42), after(start, 200));
+        assert_eq!(bar.step(EDGE, true, false, after(start, 250)), Step::Stay);
+        assert_eq!(bar.step(EDGE, true, false, after(start, 499)), Step::Stay);
+        assert_eq!(bar.step(EDGE, true, false, after(start, 500)), Step::Reveal);
+        bar.shown(after(start, 500));
+        bar.relocated((600, -1080), (720, 56), after(start, 60_000));
+        assert_eq!(bar.step((0, 0), true, false, after(start, 62_900)), Step::Stay);
+        assert_eq!(bar.step((0, 0), true, false, after(start, 63_000)), Step::Conceal);
+    }
+
+    #[test]
+    fn placement_centers_on_the_owner_monitor_at_each_scale() {
+        // oracle: mutant centering on the primary screen instead of the session's monitor
+        let monitor = RECT {
+            left: -1920,
+            top: 120,
+            right: 0,
+            bottom: 1200,
+        };
+        for scale in [1.0, 1.25, 1.5, 1.75] {
+            let (position, size) = placement(monitor, scale);
+            assert!((position.0 + size.0 / 2 + 960).abs() <= 1, "scale {scale}");
+            assert_eq!(position.1, 120, "scale {scale}");
+        }
     }
 }
