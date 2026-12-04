@@ -159,6 +159,10 @@ pub struct NetworkCharacteristics {
 
 #[derive(Debug)]
 pub struct ConnectionResult {
+    /// The security protocol selected by the server.
+    pub selected_protocol: nego::SecurityProtocol,
+    /// Whether the completed CredSSP exchange authenticated with Kerberos.
+    pub kerberos_authenticated: bool,
     pub io_channel_id: u16,
     pub user_channel_id: u16,
     /// MCS channel ID of the message channel, when one was negotiated.
@@ -483,6 +487,8 @@ pub struct ClientConnector {
     connect_time_bw_bytes: u32,
     /// Latest network characteristics reported during connection negotiation.
     network_characteristics: Option<NetworkCharacteristics>,
+    selected_protocol: nego::SecurityProtocol,
+    kerberos_authenticated: bool,
     remote_guard: bool,
     remote_guard_ready: bool,
     /// Restricted Admin Mode: authenticate with CredSSP but delegate no credentials.
@@ -517,6 +523,8 @@ impl ClientConnector {
             connect_time_bw_started_at: None,
             connect_time_bw_bytes: 0,
             network_characteristics: None,
+            selected_protocol: nego::SecurityProtocol::empty(),
+            kerberos_authenticated: false,
             remote_guard: false,
             remote_guard_ready: false,
             restricted_admin: false,
@@ -747,6 +755,7 @@ impl ClientConnector {
         }
         #[cfg(not(feature = "remote-guard"))]
         let _ = &mut sequence;
+        self.kerberos_authenticated = sequence.kerberos_authenticated();
         self.step(&[], None, &mut WriteBuf::new())?;
         Ok(())
     }
@@ -850,6 +859,12 @@ impl ClientConnector {
     }
 
     fn enabled_security_protocols(&self) -> ConnectorResult<nego::SecurityProtocol> {
+        if matches!(self.config.credentials, crate::Credentials::SmartCard { .. }) {
+            if !self.config.enable_credssp || self.entra_auth || self.rdstls_redirection_guid.is_some() {
+                return Err(general_err!("smart card authentication requires CredSSP"));
+            }
+            return Ok(nego::SecurityProtocol::HYBRID | nego::SecurityProtocol::HYBRID_EX);
+        }
         if self.rdstls_redirection_guid.is_some() {
             if self.remote_guard || self.restricted_admin || self.entra_auth {
                 return Err(general_err!(
@@ -905,6 +920,12 @@ impl ClientConnector {
         security_protocol: nego::SecurityProtocol,
         output: &mut WriteBuf,
     ) -> ConnectorResult<Written> {
+        if matches!(self.config.credentials, crate::Credentials::SmartCard { .. })
+            && (security_protocol.is_empty()
+                || !(nego::SecurityProtocol::HYBRID | nego::SecurityProtocol::HYBRID_EX).contains(security_protocol))
+        {
+            return Err(general_err!("smart card authentication requires CredSSP"));
+        }
         if self.remote_guard
             && (security_protocol.is_empty()
                 || !(nego::SecurityProtocol::HYBRID | nego::SecurityProtocol::HYBRID_EX).contains(security_protocol))
@@ -1724,6 +1745,15 @@ impl Sequence for ClientConnector {
                     ));
                 }
 
+                if matches!(self.config.credentials, crate::Credentials::SmartCard { .. })
+                    && !matches!(
+                        selected_protocol,
+                        nego::SecurityProtocol::HYBRID | nego::SecurityProtocol::HYBRID_EX
+                    )
+                {
+                    return Err(general_err!("smart card authentication requires CredSSP"));
+                }
+                self.selected_protocol = selected_protocol;
                 self.response_flags = flags;
 
                 if self.remote_guard
@@ -2280,6 +2310,8 @@ impl Sequence for ClientConnector {
 
                             ClientConnectorState::Connected {
                                 result: ConnectionResult {
+                                    selected_protocol: self.selected_protocol,
+                                    kerberos_authenticated: self.kerberos_authenticated,
                                     io_channel_id: connection_activation.io_channel_id(),
                                     user_channel_id: connection_activation.user_channel_id(),
                                     message_channel_id: self.message_channel_id,
