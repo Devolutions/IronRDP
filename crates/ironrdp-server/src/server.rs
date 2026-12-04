@@ -5552,7 +5552,7 @@ impl RdpServer {
                     rdpsnd.wave(data, ts)
                 }
                 RdpsndServerMessage::SetVolume { left, right } => rdpsnd.set_volume(left, right),
-                RdpsndServerMessage::Close => Ok(rdpsnd.close_pdu()),
+                RdpsndServerMessage::Close => rdpsnd.close_pdu(),
                 RdpsndServerMessage::Error(error) => {
                     error!(?error, "Handling rdpsnd event");
                     return Ok(());
@@ -5603,7 +5603,15 @@ impl RdpServer {
                 }
                 rdpsnd.set_volume(left, right)
             }
-            RdpsndServerMessage::Close => rdpsnd.close(),
+            RdpsndServerMessage::Close => {
+                // Before the exchange opens, a Close would precede the Server Audio Formats and Version PDU, and a
+                // client that negotiated on AUDIO_PLAYBACK_DVC, or never joined RDPSND, has no stream here to close.
+                if !rdpsnd.is_ready() {
+                    debug!("Dropping close: rdpsnd channel not negotiated");
+                    return Ok(());
+                }
+                rdpsnd.close()
+            }
             RdpsndServerMessage::Error(error) => {
                 error!(?error, "Handling rdpsnd event");
                 return Ok(());

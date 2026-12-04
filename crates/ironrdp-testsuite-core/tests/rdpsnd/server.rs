@@ -578,17 +578,13 @@ fn the_static_channel_stays_silent_once_the_dynamic_one_opens() {
     assert!(rdpsnd.start_deferred().is_none());
 }
 
-// oracle: mutant the handler stopped again when the processors sharing the stream are dropped, or not stopped when
-// the client closes the dynamic channel
-#[test]
-fn closing_the_dynamic_channel_stops_the_stream_once() {
-    let rec = Arc::new(Mutex::new(Recording::default()));
-    let (rdpsnd, mut dvc) = dynamic_server(&rec);
-
+/// Negotiates on the dynamic channel with a version 5 client that supports volume changes, which skips the Quality
+/// Mode PDU.
+fn negotiate_on_dvc(dvc: &mut RdpsndDvcServer) {
     dvc.start(7).expect("dvc start");
     let client_af = ClientAudioOutputPdu::AudioFormat(ClientAudioFormatPdu {
         version: Version::V5,
-        flags: AudioFormatFlags::ALIVE,
+        flags: AudioFormatFlags::ALIVE | AudioFormatFlags::VOLUME,
         formats: vec![fmt(WaveFormat::PCM, 44100)],
         volume_left: 0,
         volume_right: 0,
@@ -603,6 +599,36 @@ fn closing_the_dynamic_channel_stops_the_stream_once() {
     });
     dvc.process(7, &encode_vec(&confirm).expect("encode training confirm"))
         .expect("process training confirm");
+}
+
+// oracle: mutant the static channel sending on a stream negotiated on the dynamic channel and advancing its block number
+#[test]
+fn the_channel_without_the_stream_cannot_send() {
+    let rec = Arc::new(Mutex::new(Recording::default()));
+    let (mut rdpsnd, mut dvc) = dynamic_server(&rec);
+    negotiate_on_dvc(&mut dvc);
+
+    assert!(rdpsnd.wave(vec![0; 8], 0).is_err());
+    assert!(rdpsnd.set_volume(0xFFFF, 0xFFFF).is_err());
+    assert!(rdpsnd.close().is_err());
+
+    let messages = dvc.wave(vec![0; 8], 0).expect("wave on the dynamic channel");
+    let ServerAudioOutputPdu::Wave(info) =
+        decode::<ServerAudioOutputPdu<'_>>(&decode_dvc(&messages[0])).expect("decode")
+    else {
+        panic!("expected a WaveInfo PDU");
+    };
+    assert_eq!(info.block_no, 0);
+}
+
+// oracle: mutant the handler stopped again when the processors sharing the stream are dropped, or not stopped when
+// the client closes the dynamic channel
+#[test]
+fn closing_the_dynamic_channel_stops_the_stream_once() {
+    let rec = Arc::new(Mutex::new(Recording::default()));
+    let (rdpsnd, mut dvc) = dynamic_server(&rec);
+
+    negotiate_on_dvc(&mut dvc);
     assert!(dvc.is_ready());
     assert!(!rdpsnd.is_ready(), "the stream runs on the dynamic channel");
 

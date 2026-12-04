@@ -436,6 +436,16 @@ impl AudioOutputServer {
         Ok(client_format.flags)
     }
 
+    /// Rejects sending on `carrier` unless the negotiation runs on it, so the other channel's stream keeps its block numbers.
+    fn ensure_carrier(&self, carrier: Carrier) -> PduResult<()> {
+        if self.carrier != Some(carrier) {
+            return Err(pdu_other_err!(
+                "invalid state, the negotiation does not run on this channel"
+            ));
+        }
+        Ok(())
+    }
+
     fn is_ready_on(&self, carrier: Carrier) -> bool {
         self.carrier == Some(carrier) && self.state == RdpsndState::Ready && self.format_no.is_some()
     }
@@ -492,7 +502,8 @@ impl AudioOutputServer {
         vec![ServerOutput::Pdu(pdu::ServerAudioOutputPdu::Training(pdu))]
     }
 
-    fn wave(&mut self, data: Vec<u8>, ts: u32) -> PduResult<Vec<ServerOutput>> {
+    fn wave(&mut self, carrier: Carrier, data: Vec<u8>, ts: u32) -> PduResult<Vec<ServerOutput>> {
+        self.ensure_carrier(carrier)?;
         let version = self.version()?;
         let format_no = self
             .format_no
@@ -574,7 +585,8 @@ impl AudioOutputServer {
         Ok(msg)
     }
 
-    fn set_volume(&mut self, volume_left: u16, volume_right: u16) -> PduResult<Vec<ServerOutput>> {
+    fn set_volume(&mut self, carrier: Carrier, volume_left: u16, volume_right: u16) -> PduResult<Vec<ServerOutput>> {
+        self.ensure_carrier(carrier)?;
         if !self.flags()?.contains(pdu::AudioFormatFlags::VOLUME) {
             return Err(pdu_other_err!("client doesn't support volume"));
         }
@@ -586,9 +598,10 @@ impl AudioOutputServer {
         Ok(vec![ServerOutput::Pdu(pdu::ServerAudioOutputPdu::Volume(pdu))])
     }
 
-    fn close() -> Vec<ServerOutput> {
+    fn close(&self, carrier: Carrier) -> PduResult<Vec<ServerOutput>> {
+        self.ensure_carrier(carrier)?;
         debug!("Sending RDPSND close");
-        vec![ServerOutput::Pdu(pdu::ServerAudioOutputPdu::Close)]
+        Ok(vec![ServerOutput::Pdu(pdu::ServerAudioOutputPdu::Close)])
     }
 
     /// Processes one PDU received on the channel the negotiation runs on.
@@ -835,15 +848,19 @@ impl RdpsndServer {
     }
 
     pub fn wave(&mut self, data: Vec<u8>, ts: u32) -> PduResult<RdpsndSvcMessages> {
-        Ok(svc_messages(self.lock().wave(data, ts)?))
+        Ok(svc_messages(self.lock().wave(Carrier::Static, data, ts)?))
     }
 
     pub fn set_volume(&mut self, volume_left: u16, volume_right: u16) -> PduResult<RdpsndSvcMessages> {
-        Ok(svc_messages(self.lock().set_volume(volume_left, volume_right)?))
+        Ok(svc_messages(self.lock().set_volume(
+            Carrier::Static,
+            volume_left,
+            volume_right,
+        )?))
     }
 
     pub fn close(&mut self) -> PduResult<RdpsndSvcMessages> {
-        Ok(svc_messages(AudioOutputServer::close()))
+        Ok(svc_messages(self.lock().close(Carrier::Static)?))
     }
 
     /// Records that the client cannot open `AUDIO_PLAYBACK_DVC` because it did not join `DRDYNVC`, so [`start`](SvcProcessor::start) negotiates on the static channel.
@@ -937,18 +954,22 @@ impl RdpsndDvcServer {
     }
 
     pub fn wave(&mut self, data: Vec<u8>, ts: u32) -> PduResult<Vec<DvcMessage>> {
-        Ok(dvc_messages(self.lock().wave(data, ts)?))
+        Ok(dvc_messages(self.lock().wave(Carrier::Dynamic, data, ts)?))
     }
 
     pub fn set_volume(&mut self, volume_left: u16, volume_right: u16) -> PduResult<Vec<DvcMessage>> {
-        Ok(dvc_messages(self.lock().set_volume(volume_left, volume_right)?))
+        Ok(dvc_messages(self.lock().set_volume(
+            Carrier::Dynamic,
+            volume_left,
+            volume_right,
+        )?))
     }
 
     /// Builds the Close PDU, which tells the client the stream ends.
     ///
     /// Named apart from [`DvcProcessor::close`], which reports the channel closing.
-    pub fn close_pdu(&mut self) -> Vec<DvcMessage> {
-        dvc_messages(AudioOutputServer::close())
+    pub fn close_pdu(&mut self) -> PduResult<Vec<DvcMessage>> {
+        Ok(dvc_messages(self.lock().close(Carrier::Dynamic)?))
     }
 }
 
