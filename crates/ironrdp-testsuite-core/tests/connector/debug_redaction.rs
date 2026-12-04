@@ -33,7 +33,7 @@ fn smart_card_identity_debug_redacts_certificate_and_private_key() {
         reader_name: "Reader0".to_owned(),
         container_name: "Container".to_owned(),
         csp_name: "CSP".to_owned(),
-        private_key: b"keysecret".to_vec(),
+        private_key: Some(b"keysecret".to_vec()),
     };
 
     let rendered = format!("{identity:?}");

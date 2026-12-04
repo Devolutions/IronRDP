@@ -124,10 +124,10 @@ pub struct SmartCardIdentity {
     pub container_name: String,
     /// Smart card CSP name
     pub csp_name: String,
-    /// DER-encoded RSA 2048-bit private key.
+    /// DER-encoded RSA 2048-bit private key, or `None` for a native Windows smart card.
     ///
-    /// INVARIANT: `Debug` output reports only `private_key.len()`, never raw bytes.
-    pub private_key: Vec<u8>,
+    /// INVARIANT: `Debug` output reports only the key length, never raw bytes.
+    pub private_key: Option<Vec<u8>>,
 }
 
 impl fmt::Debug for SmartCardIdentity {
@@ -137,7 +137,7 @@ impl fmt::Debug for SmartCardIdentity {
             .field("reader_name", &self.reader_name)
             .field("container_name", &self.container_name)
             .field("csp_name", &self.csp_name)
-            .field("private_key_len", &self.private_key.len())
+            .field("private_key_len", &self.private_key.as_ref().map(Vec::len))
             .finish()
     }
 }

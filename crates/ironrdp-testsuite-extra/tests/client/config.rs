@@ -4,14 +4,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use ironrdp::connector::credssp::{KdcResolution, KerberosConfig};
-#[cfg(windows)]
 use ironrdp_cfg::GatewayCredentialsSource;
 use ironrdp_cfg::PropertySetExt as _;
-use ironrdp_client::config::{
-    AudioQualityMode, ClipboardType, ConfigBuilder, Destination, DriveRedirection, Transport, UdpVersion, VmConnectMode,
-};
 #[cfg(windows)]
-use ironrdp_client::config::{MissingField, TransportKind};
+use ironrdp_client::config::MissingField;
+use ironrdp_client::config::{
+    AudioQualityMode, ClipboardType, ConfigBuilder, Destination, DriveRedirection, Transport, TransportKind,
+    UdpVersion, VmConnectMode,
+};
 use ironrdp_client::h264::H264DecoderFactory;
 use ironrdp_pdu::gcc::{ClientMonitorData, Monitor, MonitorFlags};
 use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
@@ -1098,6 +1098,172 @@ fn complete_builder() -> ConfigBuilder {
         .with_client_dir("C:\\")
         .with_platform(MajorPlatformType::WINDOWS)
         .with_client_name("client")
+}
+
+// oracle: regression explicit credentials override username and password inputs regardless of setter order.
+#[test]
+fn explicit_credentials_override_password_inputs() {
+    let config = complete_builder()
+        .with_credentials(ironrdp_connector::Credentials::UsernamePassword {
+            username: "explicit-user".into(),
+            password: "explicit-secret".into(),
+        })
+        .with_username("ignored-user")
+        .with_password("ignored-secret")
+        .build()
+        .unwrap();
+    let ironrdp_connector::Credentials::UsernamePassword { username, password } = &config.connector().credentials
+    else {
+        panic!("expected explicit password credentials");
+    };
+    assert_eq!(username, "explicit-user");
+    assert_eq!(password, "explicit-secret");
+}
+
+fn smart_card_credentials() -> ironrdp_connector::Credentials {
+    ironrdp_connector::Credentials::SmartCard {
+        pin: "pin-sentinel".into(),
+        config: Some(ironrdp_connector::SmartCardIdentity {
+            certificate: vec![],
+            reader_name: "reader".into(),
+            container_name: "container".into(),
+            csp_name: "provider".into(),
+            private_key: None,
+        }),
+    }
+}
+
+// oracle: regression smart-card Kerberos sign-in, no password inputs or TLS-only fallback.
+#[test]
+fn smart_card_credentials_require_only_credssp() {
+    let mut properties = ironrdp_propertyset::PropertySet::new();
+    properties.insert("ClearTextPassword", "pin-sentinel");
+    let config = ConfigBuilder::new()
+        .with_property_set(&properties)
+        .unwrap()
+        .with_destination(Destination::new("server.example:3389").unwrap())
+        .with_client_build(1)
+        .with_client_dir("C:\\")
+        .with_platform(MajorPlatformType::WINDOWS)
+        .with_client_name("client")
+        .with_credentials(smart_card_credentials())
+        .build()
+        .unwrap();
+    assert!(matches!(
+        config.connector().credentials,
+        ironrdp_connector::Credentials::SmartCard { .. }
+    ));
+    assert!(config.connector().enable_credssp);
+    assert!(!config.connector().enable_tls);
+    assert!(!config.connector().enable_standard_rdp_security);
+    assert!(config.properties().clear_text_password().is_none());
+}
+
+// oracle: regression smart-card Kerberos sign-in, disabled CredSSP must fail explicitly.
+#[test]
+fn smart_card_credentials_reject_disabled_credssp() {
+    let result = complete_builder()
+        .with_credentials(smart_card_credentials())
+        .with_credssp(false)
+        .build();
+    assert!(result.unwrap_err().to_string().contains("requires CredSSP"));
+}
+
+// oracle: regression smart-card PIN secrecy, a target PIN is never a gateway password.
+#[test]
+fn smart_card_credentials_reject_gateway_password_reuse() {
+    let mut properties = ironrdp_propertyset::PropertySet::new();
+    properties.set_gateway_credentials_source(GatewayCredentialsSource::UseServerCredentials);
+    let result = complete_builder()
+        .with_property_set(&properties)
+        .unwrap()
+        .with_credentials(smart_card_credentials())
+        .with_password("pin-sentinel")
+        .with_transport(TransportKind::Gateway {
+            endpoint: "gateway.example:443".into(),
+            prefer_direct: false,
+        })
+        .build();
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("cannot reuse a smart-card PIN"));
+    assert!(!error.contains("pin-sentinel"));
+}
+
+fn smart_card_sequence(
+    private_key: Option<Vec<u8>>,
+) -> ironrdp_connector::ConnectorResult<(
+    ironrdp_connector::credssp::CredsspSequence,
+    ironrdp_connector::sspi::credssp::TsRequest,
+)> {
+    use ironrdp_connector::credssp::{CredsspAuth, CredsspSequence};
+
+    let certificate = picky::pem::parse_pem(include_str!("../certs/server-cert.pem"))
+        .unwrap()
+        .data()
+        .to_vec();
+    CredsspSequence::init(
+        ironrdp_connector::Credentials::SmartCard {
+            pin: "pin-sentinel".into(),
+            config: Some(ironrdp_connector::SmartCardIdentity {
+                certificate,
+                reader_name: "reader".into(),
+                container_name: "container".into(),
+                csp_name: "provider".into(),
+                private_key,
+            }),
+        },
+        None,
+        ironrdp_pdu::nego::SecurityProtocol::HYBRID,
+        "server.example.invalid".into(),
+        vec![0x42; 32],
+        CredsspAuth::Ntlm,
+    )
+}
+
+// oracle: regression native smart-card Kerberos sign-in, Windows keys need not be exported.
+#[cfg(windows)]
+#[test]
+fn smart_card_backend_accepts_native_windows_keys() {
+    smart_card_sequence(None).unwrap();
+}
+
+// oracle: regression native smart-card Kerberos sign-in, native keys must explicitly fail elsewhere.
+#[cfg(not(windows))]
+#[test]
+fn smart_card_backend_rejects_native_keys_without_windows() {
+    assert!(
+        smart_card_sequence(None)
+            .unwrap_err()
+            .to_string()
+            .contains("requires Windows")
+    );
+}
+
+// oracle: regression smart-card Kerberos sign-in and spec RFC 4178 §4.2.1 mechanism OIDs.
+#[test]
+fn smart_card_backend_preserves_emulation_without_ntlm() {
+    use ironrdp_connector::sspi::generator::GeneratorState;
+
+    let key = picky::key::PrivateKey::from_pem_str(include_str!("../certs/server-key.pem"))
+        .unwrap()
+        .to_pkcs1()
+        .unwrap();
+    let (mut sequence, request) = smart_card_sequence(Some(key)).unwrap();
+    let result = {
+        let mut generator = sequence.process_ts_request(request);
+        let GeneratorState::Completed(result) = generator.start() else {
+            panic!("the initial SPNEGO offer requires no KDC request");
+        };
+        result.unwrap()
+    };
+    let mut output = ironrdp_core::WriteBuf::new();
+    sequence.handle_process_result(result, &mut output).unwrap();
+    let token = output.filled();
+    assert!(!token.windows(8).any(|window| window == b"NTLMSSP\0"));
+    let ntlm_oid = [0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0a];
+    assert!(!token.windows(ntlm_oid.len()).any(|window| window == ntlm_oid));
+    let kerberos_oid = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02];
+    assert!(token.windows(kerberos_oid.len()).any(|window| window == kerberos_oid));
 }
 
 #[test]

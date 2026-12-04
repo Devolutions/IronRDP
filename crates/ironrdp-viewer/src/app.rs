@@ -840,6 +840,7 @@ impl RpcApp {
 
     fn handle_output_event(&mut self, event_loop: &ActiveEventLoop, event: RdpOutputEvent) {
         match event {
+            RdpOutputEvent::Authentication { .. } => {}
             RdpOutputEvent::Connected => {
                 self.close_requested = false;
                 info!("RDP session connected");
