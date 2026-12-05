@@ -13,7 +13,7 @@ Use the repository's Rust toolchain, CMake, Ninja, and Python 3.9 or later.
 Build on the intended operating system: `package-cef` is a native-host packager, not a cross-packager.
 macOS needs the Xcode command-line tools; Windows needs the MSVC C++ build tools and Windows SDK; Linux needs a C++ toolchain and CEF's X11, GTK, NSS, GBM, and ALSA runtime libraries.
 The package has its own Cargo workspace and lockfile, so root-workspace builds do not build or download CEF.
-The pinned `tauri-apps/cef-rs` revision is `7b6bf84e76e919790bd61df077e29dc4132eb5e2`, using CEF `156.7.0+156.0.31`.
+The pinned `tauri-apps/cef-rs` revision is `32107920c9e9a4ffcd30a8a9bd7243f40d875122`, using CEF `158.0.0+158.0.6`.
 Building the native feature downloads a large CEF distribution and compiles its wrapper.
 The default `package-cef` command uses stock CEF.
 The server requires patched CEF even when CLIPRDR redirection is disabled; it rejects stock CEF at browser startup.
