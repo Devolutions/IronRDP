@@ -1,4 +1,4 @@
-use ironrdp_connector::{Credentials, SmartCardIdentity};
+use ironrdp_connector::{Credentials, SmartCardIdentity, SmartCardKey};
 
 // oracle: mutant Credentials::UsernamePassword Debug output exposing the password or omitting the username.
 #[test]
@@ -33,7 +33,7 @@ fn smart_card_identity_debug_redacts_certificate_and_private_key() {
         reader_name: "Reader0".to_owned(),
         container_name: "Container".to_owned(),
         csp_name: "CSP".to_owned(),
-        private_key: Some(b"keysecret".to_vec()),
+        key: SmartCardKey::Emulated(b"keysecret".to_vec()),
     };
 
     let rendered = format!("{identity:?}");
