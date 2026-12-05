@@ -142,14 +142,14 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetAsyncKeyState, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE,
-    TRACKMOUSEEVENT, TrackMouseEvent, VK_CANCEL, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_MENU, VK_PAUSE, VK_RBUTTON,
-    VK_SHIFT, VK_TAB,
+    EnableWindow, GetAsyncKeyState, GetCapture, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, SetFocus,
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CANCEL, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_MENU, VK_PAUSE,
+    VK_RBUTTON, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::Input::Pointer::{
     GetPointerFrameTouchInfo, GetPointerInfo, GetPointerPenInfo, GetPointerPenInfoHistory, POINTER_FLAG_CANCELED,
-    POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_UP, POINTER_INFO, POINTER_PEN_INFO,
-    POINTER_TOUCH_INFO, SkipPointerFrameMessages,
+    POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_UP, POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
+    SkipPointerFrameMessages,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -1655,6 +1655,7 @@ struct CompatibilitySettings {
     network_connection_type: ConnectionType,
     keyboard_hook_mode: i32,
     input_policy: InputPolicy,
+    keyboard_hook_toggle_key_name: String,
     zoom_level: i32,
     gateway_hostname: String,
     gateway_username: String,
@@ -1753,6 +1754,7 @@ impl Default for CompatibilitySettings {
             network_connection_type: ConnectionType::Lan,
             keyboard_hook_mode: 2,
             input_policy: InputPolicy::default(),
+            keyboard_hook_toggle_key_name: "Space".to_owned(),
             zoom_level: 100,
             gateway_hostname: String::new(),
             gateway_username: String::new(),
@@ -2805,8 +2807,12 @@ unsafe extern "system" fn advanced_put_allow_background_input(this: *mut c_void,
         return E_INVALIDARG;
     }
     let object = unsafe { &*(this.cast::<AdvancedSettingsObject>()) };
-    object.settings.borrow_mut().allow_background_input = value;
-    S_OK
+    let window = {
+        let mut settings = object.settings.borrow_mut();
+        settings.allow_background_input = value;
+        settings.renderer_window
+    };
+    input_policy::post_input_policy_update(window).map_or_else(|error| error.code(), |_| S_OK)
 }
 
 unsafe extern "system" fn advanced_get_allow_background_input(this: *mut c_void, value: *mut i32) -> HRESULT {
@@ -2975,8 +2981,7 @@ unsafe extern "system" fn advanced_put_smart_sizing(this: *mut c_void, value: i1
         mark_compatibility_persistence_dirty(&settings);
         settings.renderer_window
     };
-    invalidate_renderer(renderer_window);
-    HRESULT(0)
+    input_policy::post_input_policy_update(renderer_window).map_or_else(|error| error.code(), |_| S_OK)
 }
 
 unsafe extern "system" fn advanced_get_smart_sizing(this: *mut c_void, value: *mut i16) -> HRESULT {
@@ -8950,6 +8955,8 @@ pub(crate) struct Control {
     /// What the server's RDPEI channel accepts; touch and pen fall back to mouse emulation otherwise.
     rdpei_input_state: Cell<RdpeiInputState>,
     relative_mouse: RefCell<RelativeMouse>,
+    super_pan_offset: Cell<(i32, i32)>,
+    super_pan_raw_input: Cell<Option<input_policy::RawMouseRegistration>>,
     /// RDPEI events built while the session input queue was full, sent before any newer input.
     pending_rdpei_events: RefCell<VecDeque<RdpInputEvent>>,
     /// Route chosen for each touch or pen pointer when it appeared, kept until it leaves.
@@ -9401,6 +9408,8 @@ impl Control {
             pen_tracker: RefCell::new(PenContactTracker::new()),
             rdpei_input_state: Cell::new(RdpeiInputState::default()),
             relative_mouse: RefCell::new(RelativeMouse::default()),
+            super_pan_offset: Cell::new((0, 0)),
+            super_pan_raw_input: Cell::new(None),
             pending_rdpei_events: RefCell::new(VecDeque::new()),
             pointer_routes: RefCell::new(HashMap::new()),
             sinks: Rc::new(RefCell::new(BTreeMap::new())),
@@ -10829,6 +10838,8 @@ impl Control {
         }
 
         self.settings.borrow_mut().fullscreen = fullscreen;
+        input_policy::update_super_pan(self, self.compatibility.borrow().renderer_window);
+        invalidate_renderer(self.compatibility.borrow().renderer_window);
         self.persistence_dirty.set(true);
         if self.native_mstsc_shell_window().is_none() {
             self.fire_event(
@@ -12165,6 +12176,7 @@ impl Control {
                         {
                             tracing::debug!(?error, "Unable to focus ActiveX renderer after connecting");
                         }
+                        input_policy::update_super_pan(self, renderer_window);
                     } else if self.state.get() == ConnectionState::Connected {
                         // A Display Control fallback reconnect completed. It is not an automatic
                         // reconnect contract and must not raise additional lifecycle events.
@@ -13792,6 +13804,7 @@ impl Control {
         self.rdpei_input_state.set(RdpeiInputState::default());
         self.pending_rdpei_events.borrow_mut().clear();
         self.pointer_routes.borrow_mut().clear();
+        self.super_pan_offset.set((0, 0));
         self.state.set(ConnectionState::Connecting);
         self.fire_event(DISPID_ON_CONNECTING, &[]);
         if self.state.get() == ConnectionState::Connecting {
@@ -14890,6 +14903,17 @@ impl Control {
             PT_PEN => rdpei.pen,
             _ => return false,
         };
+        if message == WM_POINTERDOWN
+            && (accepted || input_policy::local_mouse_input_enabled(self) && !self.suppress_mouse_for_touch())
+            && let Err(error) = unsafe { SetFocus(Some(window)) }
+        {
+            tracing::debug!(?error, "Unable to focus ActiveX rendering window for pointer input");
+        }
+        if !matches!(message, WM_POINTERLEAVE | WM_POINTERCAPTURECHANGED)
+            && !input_policy::local_input_enabled(self, window)
+        {
+            return true;
+        }
         let leaving = (info.pointerFlags & POINTER_FLAG_INRANGE).0 == 0
             || (info.pointerFlags & POINTER_FLAG_CANCELED).0 != 0
             || matches!(message, WM_POINTERLEAVE | WM_POINTERCAPTURECHANGED);
@@ -15114,12 +15138,6 @@ impl Control {
             });
         }
 
-        if (latest.pointerInfo.pointerFlags & POINTER_FLAG_DOWN).0 != 0
-            && let Err(error) = unsafe { SetFocus(Some(window)) }
-        {
-            tracing::debug!(?error, "Unable to focus ActiveX rendering window for pen input");
-        }
-
         // Pen input is read per pointer, so `SkipPointerFrameMessages` would drop other pens of the same frame.
         self.send_pen_event_with(|tracker| tracker.process_samples(&samples, now_us));
         true
@@ -15177,7 +15195,7 @@ impl Control {
         let shortcut: &[Scancode] = match action {
             REMOTE_SESSION_ACTION_CHARMS => &[Scancode::from_u8(true, 0x5b), Scancode::from_u8(false, 0x2e)],
             REMOTE_SESSION_ACTION_APPBAR => &[Scancode::from_u8(true, 0x5b), Scancode::from_u8(false, 0x2c)],
-            REMOTE_SESSION_ACTION_SNAP => return Err(Error::from_hresult(E_NOTIMPL)),
+            REMOTE_SESSION_ACTION_SNAP => return Ok(()),
             REMOTE_SESSION_ACTION_START_SCREEN => &[Scancode::from_u8(true, 0x5b)],
             REMOTE_SESSION_ACTION_APP_SWITCH => &[Scancode::from_u8(false, 0x38), Scancode::from_u8(false, 0x0f)],
             REMOTE_SESSION_ACTION_ACTION_CENTER => &[Scancode::from_u8(true, 0x5b), Scancode::from_u8(false, 0x1e)],
@@ -15238,6 +15256,7 @@ impl Control {
 
     fn release_input(&self) {
         input_policy::release_relative_mouse(self);
+        input_policy::release_super_pan(self);
         self.release_touch_contacts();
         self.release_pen_contacts();
         // Pointers that leave while the window has no focus never report it.
@@ -15285,11 +15304,13 @@ impl Control {
         let client_height = (client_rect.bottom - client_rect.top).max(1);
         let compatibility = self.compatibility.borrow();
         let zoom_level = i64::from(compatibility.zoom_level);
+        let super_pan = input_policy::super_pan_enabled(self);
         let fit_to_client = compatibility.smart_sizing
-            || native_shell_presentation_enabled(
-                native_mstsc_shell_integration_enabled(),
-                self.native_mstsc_shell_window().is_some(),
-            );
+            || !super_pan
+                && native_shell_presentation_enabled(
+                    native_mstsc_shell_integration_enabled(),
+                    self.native_mstsc_shell_window().is_some(),
+                );
         let (base_width, base_height) = if fit_to_client {
             let scale_width = i64::from(client_width) * i64::from(frame_height);
             let scale_height = i64::from(client_height) * i64::from(frame_width);
@@ -15303,6 +15324,23 @@ impl Control {
         };
         let width = (base_width * zoom_level / 100).clamp(1, i64::from(i32::MAX)) as i32;
         let height = (base_height * zoom_level / 100).clamp(1, i64::from(i32::MAX)) as i32;
+        if super_pan {
+            let (x, y) = self.super_pan_offset.get();
+            return (
+                if client_width < width {
+                    -x.clamp(0, width - client_width)
+                } else {
+                    (client_width - width) / 2
+                },
+                if client_height < height {
+                    -y.clamp(0, height - client_height)
+                } else {
+                    (client_height - height) / 2
+                },
+                width,
+                height,
+            );
+        }
         ((client_width - width) / 2, (client_height - height) / 2, width, height)
     }
 
@@ -15343,7 +15381,7 @@ impl Control {
         }
     }
 
-    fn release_mouse_capture_if_idle(&self) {
+    fn release_mouse_capture_if_idle(&self, window: HWND) {
         let has_pressed_buttons = {
             let input_database = self.input_database.borrow();
             [
@@ -15357,19 +15395,80 @@ impl Control {
             .any(|button| input_database.is_mouse_button_pressed(button))
         };
 
-        if !has_pressed_buttons && unsafe { ReleaseCapture() }.is_err() {
-            tracing::debug!("Unable to release ActiveX mouse capture");
+        if !has_pressed_buttons
+            && !window.0.is_null()
+            && unsafe { GetCapture() } == window
+            && let Err(error) = unsafe { ReleaseCapture() }
+        {
+            tracing::debug!(?error, "Unable to release ActiveX mouse capture");
         }
     }
 
     fn handle_activex_window_message(&self, window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
+        let local_input = matches!(
+            message,
+            WM_KEYDOWN
+                | WM_SYSKEYDOWN
+                | WM_KEYUP
+                | WM_SYSKEYUP
+                | WM_MOUSEMOVE
+                | WM_LBUTTONDOWN
+                | WM_LBUTTONUP
+                | WM_RBUTTONDOWN
+                | WM_RBUTTONUP
+                | WM_MBUTTONDOWN
+                | WM_MBUTTONUP
+                | WM_XBUTTONDOWN
+                | WM_XBUTTONUP
+                | WM_MOUSEWHEEL
+                | WM_MOUSEHWHEEL
+                | windows::Win32::UI::WindowsAndMessaging::WM_INPUT
+        );
+        if matches!(
+            message,
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+        ) && input_policy::local_mouse_input_enabled(self)
+            && !self.suppress_mouse_for_touch()
+            && let Err(error) = unsafe { SetFocus(Some(window)) }
+        {
+            tracing::debug!(?error, "Unable to focus ActiveX rendering window");
+        }
+        if local_input && !input_policy::local_input_enabled(self, window) {
+            if matches!(message, WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP) {
+                self.release_mouse_capture_if_idle(window);
+            }
+            // Background input policy governs remote input only, so local connection bar UI still responds.
+            if message == WM_MOUSEMOVE && i32::from((lparam.0 >> 16) as i16) <= 4 {
+                self.expose_connection_bar();
+            }
+            return message != windows::Win32::UI::WindowsAndMessaging::WM_INPUT;
+        }
         match message {
+            input_policy::WM_UPDATE_INPUT_POLICY => {
+                if !input_policy::local_input_enabled(self, window) {
+                    self.release_input();
+                }
+                input_policy::update_super_pan(self, window);
+                true
+            }
+            windows::Win32::UI::WindowsAndMessaging::WM_SETFOCUS => {
+                input_policy::update_super_pan(self, window);
+                false
+            }
             WM_UPDATE_CONNECTION_BAR => {
                 self.update_connection_bar();
                 true
             }
             WM_SHOWWINDOW => {
                 self.renderer_visibility_changed(wparam.0 != 0);
+                if wparam.0 != 0
+                    && let Err(error) = input_policy::post_input_policy_update(window)
+                {
+                    tracing::warn!(
+                        ?error,
+                        "Unable to refresh ActiveX input policy after showing the renderer"
+                    );
+                }
                 false
             }
             WM_DPICHANGED => {
@@ -15396,6 +15495,7 @@ impl Control {
                     self.cancel_pending_display_resize(window);
                 }
                 self.renderer_geometry_changed();
+                input_policy::update_super_pan(self, window);
                 false
             }
             WM_TIMER if wparam.0 == RDPEI_INPUT_RETRY_TIMER_ID => {
@@ -15415,6 +15515,9 @@ impl Control {
                 true
             }
             WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
+                if message == WM_KEYDOWN {
+                    input_policy::handle_keyboard_hook_toggle(self, wparam);
+                }
                 // A hotkey's key-up needs no handling: its key-down never reached the session.
                 if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN)
                     && input_policy::handle_hotkey_message(self, window, wparam, lparam)
@@ -15467,9 +15570,6 @@ impl Control {
                 if !input_policy::local_mouse_input_enabled(self) || self.suppress_mouse_for_touch() {
                     return true;
                 }
-                if let Err(error) = unsafe { SetFocus(Some(window)) } {
-                    tracing::debug!(?error, "Unable to focus ActiveX rendering window");
-                }
                 unsafe {
                     SetCapture(window);
                 }
@@ -15495,7 +15595,7 @@ impl Control {
                     _ => MouseButton::X2,
                 };
                 self.apply_mouse_operation(window, lparam, Operation::MouseButtonReleased(button));
-                self.release_mouse_capture_if_idle();
+                self.release_mouse_capture_if_idle(window);
                 true
             }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
@@ -15517,16 +15617,31 @@ impl Control {
                 true
             }
             windows::Win32::UI::WindowsAndMessaging::WM_INPUT => {
-                input_policy::handle_raw_input(self, lparam);
+                input_policy::handle_raw_input(self, window, lparam);
                 // DefWindowProc releases the raw input buffer.
                 false
             }
-            WM_CANCELMODE | WM_ENABLE if wparam.0 == 0 => {
+            WM_CANCELMODE if wparam.0 == 0 => {
+                self.release_input();
+                input_policy::update_super_pan(self, window);
+                false
+            }
+            WM_ENABLE if wparam.0 == 0 => {
                 self.release_input();
                 false
             }
-            WM_KILLFOCUS | WM_CAPTURECHANGED => {
+            WM_ENABLE => {
+                input_policy::update_super_pan(self, window);
+                false
+            }
+            WM_KILLFOCUS => {
                 self.release_input();
+                self.release_mouse_capture_if_idle(window);
+                true
+            }
+            WM_CAPTURECHANGED => {
+                self.release_input();
+                input_policy::update_super_pan(self, window);
                 true
             }
             _ => false,
@@ -23408,6 +23523,7 @@ try {
     #[test]
     fn disabled_windows_keys_are_not_forwarded_but_existing_keys_are_released() {
         let control = Control::new();
+        control.compatibility.borrow_mut().allow_background_input = 1;
         let windows_key = Scancode::from_u8(true, 0x5b);
         let lparam = LPARAM(((0x5bi32 << 16) | 0x0100_0000) as isize);
         control.compatibility.borrow_mut().enable_windows_key = false;
@@ -23432,6 +23548,7 @@ try {
     #[test]
     fn keyboard_hook_mode_forwards_windows_keys_only_when_requested() {
         let control = Control::new();
+        control.compatibility.borrow_mut().allow_background_input = 1;
         let windows_key = Scancode::from_u8(true, 0x5b);
         let lparam = LPARAM(((0x5bi32 << 16) | 0x0100_0000) as isize);
 
@@ -23751,16 +23868,23 @@ try {
     }
 
     #[test]
+    fn deprecated_snap_matches_mstsc_without_sending_input() {
+        // oracle: reference mstscax.dll 10.0.26100.8875 CMsTscAx::SendRemoteAction returns S_OK immediately for action 2.
+        let control = Control::new();
+        let (sender, mut receiver) = RdpInputSender::channel(1);
+        *control.input_sender.borrow_mut() = Some(sender);
+        let client: IMsRdpClient10 = control.into();
+        unsafe { client.SendRemoteAction(REMOTE_SESSION_ACTION_SNAP) }.expect("Snap succeeds while disconnected");
+        let control = unsafe { AsImpl::<Control>::as_impl(&client) };
+        control.state.set(ConnectionState::Connected);
+        unsafe { client.SendRemoteAction(REMOTE_SESSION_ACTION_SNAP) }.expect("Snap succeeds while connected");
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
     fn send_remote_action_rejects_unsupported_and_inactive_actions() {
         let control = Control::new();
 
-        assert_eq!(
-            control
-                .send_remote_action(REMOTE_SESSION_ACTION_SNAP)
-                .expect_err("deprecated snap action is unavailable")
-                .code(),
-            E_NOTIMPL
-        );
         assert_eq!(
             control
                 .send_remote_action(-1)
@@ -26237,9 +26361,8 @@ try {
         let error = unsafe { client.SendRemoteAction(REMOTE_SESSION_ACTION_CHARMS) }
             .expect_err("remote actions require an active session");
         assert_eq!(error.code(), E_UNEXPECTED);
-        let error = unsafe { client.SendRemoteAction(REMOTE_SESSION_ACTION_SNAP) }
-            .expect_err("deprecated remote snap action is unavailable");
-        assert_eq!(error.code(), E_NOTIMPL);
+        // oracle: reference mstscax.dll 10.0.26100.8875 CMsTscAx::SendRemoteAction returns S_OK immediately for action 2.
+        unsafe { client.SendRemoteAction(REMOTE_SESSION_ACTION_SNAP) }.expect("deprecated Snap is a successful no-op");
 
         let preferred = control
             .cast::<IMsRdpPreferredRedirectionInfo>()
