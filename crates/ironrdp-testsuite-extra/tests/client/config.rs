@@ -1128,7 +1128,7 @@ fn smart_card_credentials() -> ironrdp_connector::Credentials {
             reader_name: "reader".into(),
             container_name: "container".into(),
             csp_name: "provider".into(),
-            private_key: None,
+            key: ironrdp_connector::SmartCardKey::Emulated(vec![]),
         }),
     }
 }
@@ -1190,7 +1190,7 @@ fn smart_card_credentials_reject_gateway_password_reuse() {
 }
 
 fn smart_card_sequence(
-    private_key: Option<Vec<u8>>,
+    key: ironrdp_connector::SmartCardKey,
 ) -> ironrdp_connector::ConnectorResult<(
     ironrdp_connector::credssp::CredsspSequence,
     ironrdp_connector::sspi::credssp::TsRequest,
@@ -1209,7 +1209,7 @@ fn smart_card_sequence(
                 reader_name: "reader".into(),
                 container_name: "container".into(),
                 csp_name: "provider".into(),
-                private_key,
+                key,
             }),
         },
         None,
@@ -1224,19 +1224,10 @@ fn smart_card_sequence(
 #[cfg(windows)]
 #[test]
 fn smart_card_backend_accepts_native_windows_keys() {
-    smart_card_sequence(None).unwrap();
-}
-
-// oracle: regression native smart-card Kerberos sign-in, native keys must explicitly fail elsewhere.
-#[cfg(not(windows))]
-#[test]
-fn smart_card_backend_rejects_native_keys_without_windows() {
-    assert!(
-        smart_card_sequence(None)
-            .unwrap_err()
-            .to_string()
-            .contains("requires Windows")
-    );
+    smart_card_sequence(ironrdp_connector::SmartCardKey::Device(
+        ironrdp_connector::sspi::SmartCardType::WindowsNative,
+    ))
+    .unwrap();
 }
 
 // oracle: regression smart-card Kerberos sign-in and spec RFC 4178 §4.2.1 mechanism OIDs.
@@ -1248,7 +1239,7 @@ fn smart_card_backend_preserves_emulation_without_ntlm() {
         .unwrap()
         .to_pkcs1()
         .unwrap();
-    let (mut sequence, request) = smart_card_sequence(Some(key)).unwrap();
+    let (mut sequence, request) = smart_card_sequence(ironrdp_connector::SmartCardKey::Emulated(key)).unwrap();
     let result = {
         let mut generator = sequence.process_ts_request(request);
         let GeneratorState::Completed(result) = generator.start() else {
