@@ -261,7 +261,7 @@ mod tests {
     use windows::Win32::Foundation::{VARIANT_BOOL, VARIANT_TRUE};
     use windows::Win32::System::Com::DISPATCH_METHOD;
     use windows::Win32::System::Variant::{VARIANT_0, VARIANT_0_0, VARIANT_0_0_0};
-    use windows_core::{ComObject, Interface as _};
+    use windows_core::{BSTR, ComObject, Interface as _};
 
     use super::*;
 
@@ -404,5 +404,235 @@ mod tests {
         invoke(&sink(&events), &mut []).expect("the sink accepts the event");
 
         assert!(events.borrow().is_empty());
+    }
+
+    #[test]
+    fn network_status_accepts_each_documented_quality_level() {
+        // oracle: reference mstscax.dll 10.0.26100.8875 CBBar::SetQualityLevel accepts 0..=4, with zero unknown.
+        for (name, quality) in [
+            ("unknown", 0u32),
+            ("poor", 1),
+            ("fair", 2),
+            ("good", 3),
+            ("excellent", 4),
+        ] {
+            let events = Rc::new(RefCell::new(Vec::new()));
+            invoke_event(
+                &sink(&events),
+                32,
+                &mut [VARIANT::from(23i32), VARIANT::from(1700i32), VARIANT::from(quality)],
+            )
+            .expect(name);
+
+            assert_eq!(
+                *events.borrow(),
+                [Event::NetworkStatusChanged(NetworkStatus {
+                    quality,
+                    bandwidth_kbps: Some(1700),
+                    rtt_ms: Some(23),
+                })],
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn network_status_keeps_zero_and_independently_unknown_metrics() {
+        // oracle: spec IMsTscAxEvents::OnNetworkStatusChanged Syntax; DISPPARAMS Members.
+        // oracle: mutant conflating measured zero with the -1 sentinel or clearing both metrics for one unknown value.
+        for (name, rtt, bandwidth, expected_rtt, expected_bandwidth) in [
+            ("both_zero", 0, 0, Some(0), Some(0)),
+            ("unknown_rtt_zero_bandwidth", -1, 0, None, Some(0)),
+            ("zero_rtt_unknown_bandwidth", 0, -1, Some(0), None),
+            ("unknown_rtt_known_bandwidth", -1, 1700, None, Some(1700)),
+            ("known_rtt_unknown_bandwidth", 23, -1, Some(23), None),
+            (
+                "maximum_signed_metrics",
+                i32::MAX,
+                i32::MAX,
+                Some(2_147_483_647),
+                Some(2_147_483_647),
+            ),
+        ] {
+            let events = Rc::new(RefCell::new(Vec::new()));
+            invoke_event(
+                &sink(&events),
+                32,
+                &mut [VARIANT::from(rtt), VARIANT::from(bandwidth), VARIANT::from(4u32)],
+            )
+            .expect(name);
+
+            assert_eq!(
+                *events.borrow(),
+                [Event::NetworkStatusChanged(NetworkStatus {
+                    quality: 4,
+                    bandwidth_kbps: expected_bandwidth,
+                    rtt_ms: expected_rtt,
+                })],
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn network_status_rejects_missing_and_extra_arguments() {
+        // oracle: spec IMsTscAxEvents::OnNetworkStatusChanged Syntax requires exactly three arguments.
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let sink = sink(&events);
+        for (name, mut arguments) in [
+            ("none", Vec::new()),
+            ("missing_quality", vec![VARIANT::from(23i32), VARIANT::from(1700i32)]),
+            (
+                "extra",
+                vec![
+                    VARIANT::from(99i32),
+                    VARIANT::from(23i32),
+                    VARIANT::from(1700i32),
+                    VARIANT::from(4u32),
+                ],
+            ),
+        ] {
+            let error = invoke_event(&sink, 32, &mut arguments).expect_err(name);
+            assert_eq!(error.code(), DISP_E_BADPARAMCOUNT, "{name}");
+            assert_eq!(*events.borrow(), Vec::<Event>::new(), "{name}");
+        }
+    }
+
+    #[test]
+    fn invalid_network_values_do_not_replace_the_last_report() {
+        // oracle: reference mstscax.dll 10.0.26100.8875 CBBar::SetQualityLevel rejects quality outside 0..=4.
+        // oracle: mutant emitting a replacement report for nonnumeric data or a negative metric other than -1.
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let sink = sink(&events);
+        let known = Event::NetworkStatusChanged(NetworkStatus {
+            quality: 3,
+            bandwidth_kbps: Some(16000),
+            rtt_ms: Some(42),
+        });
+        invoke_event(
+            &sink,
+            32,
+            &mut [VARIANT::from(42i32), VARIANT::from(16000i32), VARIANT::from(3u32)],
+        )
+        .expect("initial report");
+
+        for (name, mut arguments) in [
+            (
+                "negative_bandwidth",
+                [VARIANT::from(1i32), VARIANT::from(-2i32), VARIANT::from(1u32)],
+            ),
+            (
+                "minimum_bandwidth",
+                [VARIANT::from(1i32), VARIANT::from(i32::MIN), VARIANT::from(1u32)],
+            ),
+            (
+                "negative_rtt",
+                [VARIANT::from(-2i32), VARIANT::from(1i32), VARIANT::from(1u32)],
+            ),
+            (
+                "minimum_rtt",
+                [VARIANT::from(i32::MIN), VARIANT::from(1i32), VARIANT::from(1u32)],
+            ),
+            (
+                "negative_quality",
+                [VARIANT::from(1i32), VARIANT::from(1i32), VARIANT::from(-1i32)],
+            ),
+            (
+                "maximum_unsigned_quality",
+                [VARIANT::from(1i32), VARIANT::from(1i32), VARIANT::from(u32::MAX)],
+            ),
+            (
+                "nonnumeric_bandwidth",
+                [
+                    VARIANT::from(1i32),
+                    VARIANT::from(BSTR::from("invalid")),
+                    VARIANT::from(1u32),
+                ],
+            ),
+            (
+                "nonnumeric_rtt",
+                [
+                    VARIANT::from(BSTR::from("invalid")),
+                    VARIANT::from(1i32),
+                    VARIANT::from(1u32),
+                ],
+            ),
+            (
+                "nonnumeric_quality",
+                [
+                    VARIANT::from(1i32),
+                    VARIANT::from(1i32),
+                    VARIANT::from(BSTR::from("invalid")),
+                ],
+            ),
+        ] {
+            assert!(invoke_event(&sink, 32, &mut arguments).is_err(), "{name}");
+            assert_eq!(*events.borrow(), [known], "{name}");
+        }
+
+        invoke_event(
+            &sink,
+            32,
+            &mut [VARIANT::from(-1i32), VARIANT::from(-1i32), VARIANT::from(0u32)],
+        )
+        .expect("valid report after rejected data");
+        assert_eq!(
+            *events.borrow(),
+            [
+                known,
+                Event::NetworkStatusChanged(NetworkStatus {
+                    quality: 0,
+                    bandwidth_kbps: None,
+                    rtt_ms: None,
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn reconnection_events_preserve_attempt_bounds_between_quality_reports() {
+        // oracle: spec IMsTscAxEvents::OnAutoReconnecting2 Syntax; DISPPARAMS Members.
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let sink = sink(&events);
+        for (dispid, mut arguments) in [
+            (
+                32,
+                vec![VARIANT::from(9i32), VARIANT::from(4096i32), VARIANT::from(2u32)],
+            ),
+            (
+                34,
+                vec![
+                    VARIANT::from(7i32),
+                    VARIANT::from(2i32),
+                    VARIANT::from(true),
+                    VARIANT::from(0x904i32),
+                ],
+            ),
+            (33, Vec::new()),
+            (
+                32,
+                vec![VARIANT::from(-1i32), VARIANT::from(-1i32), VARIANT::from(0u32)],
+            ),
+        ] {
+            invoke_event(&sink, dispid, &mut arguments).expect("event accepted");
+        }
+
+        assert_eq!(
+            *events.borrow(),
+            [
+                Event::NetworkStatusChanged(NetworkStatus {
+                    quality: 2,
+                    bandwidth_kbps: Some(4096),
+                    rtt_ms: Some(9),
+                }),
+                Event::Reconnecting { attempt: 2, maximum: 7 },
+                Event::Reconnected,
+                Event::NetworkStatusChanged(NetworkStatus {
+                    quality: 0,
+                    bandwidth_kbps: None,
+                    rtt_ms: None,
+                }),
+            ]
+        );
     }
 }

@@ -263,4 +263,61 @@ mod tests {
             ErrorKind::InvalidData
         );
     }
+
+    #[test]
+    fn duplicate_preferences_use_the_last_case_insensitive_value() {
+        // oracle: mutant reading the first duplicate or comparing preference keys case-sensitively.
+        let text = " PinConnectionBar = 1\r\nEngine=ironrdp\r\npinconnectionbar=0\r\n ENGINE = mstscax ";
+        assert_eq!(flag_in(text, "PinConnectionBar"), Some(false));
+        assert_eq!(value_in(text, "engine"), Some("mstscax"));
+        assert_eq!(
+            flag_in("pinconnectionbar=0\n PINCONNECTIONBAR = 1 ", "PinConnectionBar"),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn a_missing_or_malformed_final_flag_has_no_boolean_value() {
+        // oracle: mutant resurrecting an earlier valid flag when its final value is malformed.
+        assert_eq!(flag_in("PinConnectionBar\nOther=1", "PinConnectionBar"), None);
+        for (name, value) in [
+            ("empty", ""),
+            ("blank", " \t "),
+            ("word", "true"),
+            ("above_binary", "2"),
+            ("negative", "-1"),
+            ("extra_equals", "1=0"),
+        ] {
+            let text = format!("PinConnectionBar=1\npinconnectionbar={value}");
+            assert_eq!(flag_in(&text, "PinConnectionBar"), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn flag_updates_round_trip_and_are_idempotent_with_duplicates() {
+        // oracle: property round-trip.
+        // oracle: property idempotent.
+        let text = "PinConnectionBar=0\npinconnectionbar=1\nEngine=mstscax";
+        for (name, value) in [("unpinned", false), ("pinned", true)] {
+            let updated = with_flag(text, "PinConnectionBar", value);
+
+            assert_eq!(flag_in(&updated, "pinconnectionbar"), Some(value), "{name}");
+            assert_eq!(value_in(&updated, "Engine"), Some("mstscax"), "{name}");
+            assert_eq!(with_flag(&updated, "PinConnectionBar", value), updated, "{name}");
+        }
+    }
+
+    #[test]
+    fn text_updates_round_trip_empty_and_equals_values() {
+        // oracle: property round-trip.
+        // oracle: property idempotent.
+        let text = "Engine=ironrdp\nENGINE=mstscax\nPinConnectionBar=1";
+        for (name, value) in [("empty", ""), ("plain", "ironrdp"), ("equals", "custom=value=more")] {
+            let updated = with_value(text, "Engine", value);
+
+            assert_eq!(value_in(&updated, "engine"), Some(value), "{name}");
+            assert_eq!(flag_in(&updated, "PinConnectionBar"), Some(true), "{name}");
+            assert_eq!(with_value(&updated, "Engine", value), updated, "{name}");
+        }
+    }
 }

@@ -138,4 +138,69 @@ mod tests {
         assert_eq!(explain(0, Some(0)), None);
         assert_eq!(explain(0x5555, None), None);
     }
+
+    #[test]
+    fn remote_requested_disconnects_are_not_local_window_closes() {
+        // oracle: reference crates/ironrdp-pdu/src/rdp/server_error_info.rs ProtocolIndependentCode.
+        for (name, extended) in [
+            ("administrative_logoff", 2),
+            ("server_user_disconnect", 11),
+            ("user_logoff", 12),
+        ] {
+            for reason in [0, 3] {
+                assert!(is_requested(reason, Some(extended)), "{name}: reason={reason}");
+                assert!(!is_local_close(reason, Some(extended)), "{name}: reason={reason}");
+            }
+        }
+    }
+
+    #[test]
+    fn server_error_info_failures_are_not_clean_signouts() {
+        // oracle: reference crates/ironrdp-pdu/src/rdp/server_error_info.rs server and licensing failure codes.
+        // oracle: mutant classifying an unrecognized extended failure as a clean signout.
+        for (name, extended) in [
+            ("fresh_credentials_required", 10),
+            ("adjacent_to_logoff", 13),
+            ("driver_not_ready", 15),
+            ("dwm_crash", 16),
+            ("driver_failure", 17),
+            ("driver_interface_failure", 18),
+            ("winlogon_crash", 23),
+            ("csrss_crash", 24),
+            ("server_shutdown", 25),
+            ("server_reboot", 26),
+            ("license_server_missing", 257),
+            ("protocol_failure", 0x112F),
+            ("unknown", i32::MAX),
+            ("invalid_signed", i32::MIN),
+        ] {
+            for reason in [0, 3] {
+                assert!(!is_requested(reason, Some(extended)), "{name}: reason={reason}");
+                assert!(!is_local_close(reason, Some(extended)), "{name}: reason={reason}");
+            }
+        }
+    }
+
+    #[test]
+    fn failed_primary_reasons_are_not_hidden_by_clean_extended_codes() {
+        // oracle: mutant hiding a failed connection behind a stale user-requested extended disconnect code.
+        for (cause, reason) in [
+            ("name_not_found", 0x104),
+            ("connection_refused", 0x204),
+            ("timeout", 0x108),
+            ("transport_lost", 0x904),
+            ("authentication", 0x807),
+            ("certificate_expired", 0x1B07),
+        ] {
+            for (end, extended) in [
+                ("api_disconnect", 1),
+                ("administrative_logoff", 2),
+                ("server_user_disconnect", 11),
+                ("user_logoff", 12),
+            ] {
+                assert!(!is_requested(reason, Some(extended)), "{cause}: {end}");
+                assert!(!is_local_close(reason, Some(extended)), "{cause}: {end}");
+            }
+        }
+    }
 }
