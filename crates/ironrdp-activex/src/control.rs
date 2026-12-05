@@ -179,6 +179,9 @@ use windows_core::{
 // control.rs instead of in a control/ directory.
 #[path = "advanced_settings_compat.rs"]
 mod advanced_settings_compat;
+#[path = "plugins.rs"]
+mod plugins;
+use plugins::advanced_put_plugin_dlls;
 
 use self::advanced_settings_compat::{
     AdvancedSettingsCompat, DISPID_ON_IDLE_TIMEOUT_NOTIFICATION, WorkerOutput, WorkerTimers,
@@ -231,6 +234,12 @@ use self::session_events::{NetworkStatusTracker, REMOTE_APP_WINDOW_DISPLAYED, Se
 mod extended_properties;
 #[path = "rdp_properties.rs"]
 mod rdp_properties;
+#[path = "usb_devices.rs"]
+mod usb_devices;
+#[path = "vmconnect.rs"]
+mod vmconnect;
+
+use self::usb_devices::{DeviceCollection, UsbCatalog, advanced_get_redirect_devices, advanced_put_redirect_devices};
 
 /// The IronRDP-owned class identifier registered by this DLL.
 pub(crate) const CLSID_IRONRDP_ACTIVEX: GUID = GUID::from_u128(0x5d3e_2b4c_6860_462e_8e9d_0c4d_2b09_4c5f);
@@ -1612,6 +1621,8 @@ struct CompatibilitySettings {
     smart_sizing: bool,
     grab_focus_on_connect: bool,
     enable_credssp: Option<bool>,
+    vmconnect: vmconnect::VmConnectSettings,
+    udp_transport: bool,
     compression: Option<bool>,
     bitmap_persistence: bool,
     min_input_send_interval_ms: i32,
@@ -1632,6 +1643,8 @@ struct CompatibilitySettings {
     redirect_smart_cards: bool,
     disable_rdpdr: bool,
     drive_catalog: Rc<RefCell<DriveCatalog>>,
+    usb_catalog: Rc<RefCell<UsbCatalog>>,
+    redirect_devices: bool,
     warn_about_sending_credentials: bool,
     warn_about_clipboard_redirection: bool,
     performance_flags: PerformanceFlags,
@@ -1664,6 +1677,7 @@ struct CompatibilitySettings {
     prompt_for_credentials: bool,
     client_name: Option<String>,
     dvc_plugin_paths: Vec<PathBuf>,
+    plugin_dlls: Vec<plugins::PluginRegistration>,
     enable_tls: Option<bool>,
     autologon: Option<bool>,
     desktop_scale_factor: Option<u32>,
@@ -1703,6 +1717,8 @@ impl Default for CompatibilitySettings {
             smart_sizing: false,
             grab_focus_on_connect: false,
             enable_credssp: None,
+            vmconnect: vmconnect::VmConnectSettings::default(),
+            udp_transport: false,
             compression: None,
             // Off unless the host asks, unlike mstscax.dll, whose `BitmapPersistenceEnabled`
             // defaults to on.
@@ -1725,6 +1741,8 @@ impl Default for CompatibilitySettings {
             redirect_smart_cards: false,
             disable_rdpdr: false,
             drive_catalog: Rc::new(RefCell::new(DriveCatalog::new())),
+            usb_catalog: Rc::new(RefCell::new(UsbCatalog::default())),
+            redirect_devices: false,
             warn_about_sending_credentials: false,
             warn_about_clipboard_redirection: false,
             performance_flags: PerformanceFlags::default(),
@@ -1756,6 +1774,7 @@ impl Default for CompatibilitySettings {
             prompt_for_credentials: false,
             client_name: None,
             dvc_plugin_paths: Vec::new(),
+            plugin_dlls: Vec::new(),
             enable_tls: None,
             autologon: None,
             desktop_scale_factor: None,
@@ -2529,19 +2548,47 @@ macro_rules! advanced_get_not_implemented {
     };
 }
 
-advanced_put_not_implemented!(
-    (7, advanced_put_plugin_dlls, Bstr),
-    (150, advanced_put_redirect_devices, i16),
-    (161, advanced_put_pcb, Bstr),
-    (173, advanced_put_video_playback_mode, u32),
-    (179, advanced_put_negotiate_security_layer, i16),
-);
+advanced_put_not_implemented!((173, advanced_put_video_playback_mode, u32),);
 
-advanced_get_not_implemented!(
-    (151, advanced_get_redirect_devices, i16),
-    (174, advanced_get_video_playback_mode, u32),
-    (180, advanced_get_negotiate_security_layer, i16),
-);
+advanced_get_not_implemented!((174, advanced_get_video_playback_mode, u32),);
+
+unsafe extern "system" fn advanced_put_pcb(this: *mut c_void, value: Bstr) -> HRESULT {
+    let object = unsafe { &*(this.cast::<AdvancedSettingsObject>()) };
+    let result = (|| {
+        let value = string_from_bstr(value)?;
+        let mut settings = object.settings.borrow_mut();
+        if settings.connection_settings_sealed {
+            return Err(Error::from_hresult(E_FAIL));
+        }
+        settings.vmconnect.set_pcb(&value)
+    })();
+    result.map_or_else(|error| error.code(), |()| S_OK)
+}
+
+unsafe extern "system" fn advanced_put_negotiate_security_layer(this: *mut c_void, value: i16) -> HRESULT {
+    let object = unsafe { &*(this.cast::<AdvancedSettingsObject>()) };
+    let mut settings = object.settings.borrow_mut();
+    if settings.connection_settings_sealed {
+        return E_FAIL;
+    }
+    settings
+        .vmconnect
+        .set_negotiate_security_layer(value != VARIANT_FALSE.0);
+    S_OK
+}
+
+unsafe extern "system" fn advanced_get_negotiate_security_layer(this: *mut c_void, value: *mut i16) -> HRESULT {
+    let object = unsafe { &*(this.cast::<AdvancedSettingsObject>()) };
+    write_out(
+        value,
+        if object.settings.borrow().vmconnect.negotiate_security_layer() {
+            VARIANT_TRUE.0
+        } else {
+            VARIANT_FALSE.0
+        },
+    )
+    .map_or_else(|error| error.code(), |()| S_OK)
+}
 
 // Re-run the ignored `native_mstsc_input_timing_properties_match` parity test after Windows updates.
 const DEFAULT_MIN_INPUT_SEND_INTERVAL_MS: i32 = 100;
@@ -2715,12 +2762,9 @@ unsafe extern "system" fn advanced_get_public_mode(this: *mut c_void, value: *mu
     .map_or_else(|error| error.code(), |_| S_OK)
 }
 
-unsafe extern "system" fn advanced_get_pcb(_this: *mut c_void, value: BstrOut) -> HRESULT {
-    if let Err(error) = write_out(value, ptr::null()) {
-        return error.code();
-    }
-    trace_host_call("E_NOTIMPL:AdvancedSettings::slot_160");
-    E_NOTIMPL
+unsafe extern "system" fn advanced_get_pcb(this: *mut c_void, value: BstrOut) -> HRESULT {
+    let object = unsafe { &*(this.cast::<AdvancedSettingsObject>()) };
+    write_bstr(value, &object.settings.borrow().vmconnect.pcb).map_or_else(|error| error.code(), |()| S_OK)
 }
 
 fn dispatch_vtable<const SLOTS: usize>() -> IDispatch_Vtbl {
@@ -3307,6 +3351,9 @@ unsafe extern "system" fn advanced_put_enable_auto_reconnect(this: *mut c_void, 
     if settings.connection_settings_sealed {
         return E_FAIL;
     }
+    if value != VARIANT_FALSE.0 && settings.extended.remote_guard_mode.is_enabled() {
+        return E_NOTIMPL;
+    }
     settings.enable_auto_reconnect = value != VARIANT_FALSE.0;
     S_OK
 }
@@ -3378,6 +3425,12 @@ fn apply_rpc_config(
 ) {
     let connector = config.connector();
     compatibility.enable_credssp = Some(connector.enable_credssp);
+    compatibility.extended.remote_guard_mode = config.remote_guard_mode();
+    compatibility.extended.restricted_logon = config.restricted_admin();
+    compatibility.udp_transport = config.udp_transport_enabled();
+    if config.remote_guard_mode().is_enabled() {
+        compatibility.enable_auto_reconnect = false;
+    }
     compatibility.enable_tls = Some(connector.enable_tls);
     compatibility.compression = Some(connector.compression_type.is_some());
     compatibility.bitmap_persistence = config.channels().egfx_persistent_cache.is_some();
@@ -7424,40 +7477,6 @@ struct ViewAdvise {
     sink: IAdviseSink,
 }
 
-#[implement(IMsRdpDeviceCollection)]
-struct UnsupportedDeviceCollection {
-    _lifetime: ServerObjectLifetime,
-}
-
-impl UnsupportedDeviceCollection {
-    fn new() -> Self {
-        Self {
-            _lifetime: ServerObjectLifetime::new(),
-        }
-    }
-}
-
-impl IMsRdpDeviceCollection_Impl for UnsupportedDeviceCollection_Impl {
-    unsafe fn RescanDevices(&self, dynamic_redirection: i16) -> Result<()> {
-        normalize_variant_bool(dynamic_redirection)?;
-        Err(Error::from_hresult(E_NOTIMPL))
-    }
-
-    unsafe fn get_DeviceByIndex(&self, _index: u32, device: InterfaceOut) -> Result<()> {
-        write_out(device, ptr::null_mut())?;
-        Err(Error::from_hresult(E_INVALIDARG))
-    }
-
-    unsafe fn get_DeviceById(&self, _instance_id: Bstr, device: InterfaceOut) -> Result<()> {
-        write_out(device, ptr::null_mut())?;
-        Err(Error::from_hresult(E_INVALIDARG))
-    }
-
-    unsafe fn get_DeviceCount(&self, count: *mut u32) -> Result<()> {
-        write_out(count, 0)
-    }
-}
-
 struct DriveCatalogEntry {
     device_id: u32,
     name: String,
@@ -9328,7 +9347,8 @@ impl Control {
         let state = Rc::new(Cell::new(ConnectionState::Disconnected));
         let input_sender = Rc::new(RefCell::new(None));
         let drive_session = Rc::new(DriveSessionState::default());
-        let device_collection: IMsRdpDeviceCollection = UnsupportedDeviceCollection::new().into();
+        let device_collection: IMsRdpDeviceCollection =
+            DeviceCollection::new(Rc::clone(&compatibility), Rc::clone(&state)).into();
         let drive_collection: IMsRdpDriveCollection = DriveCollection::new(
             drive_catalog,
             Rc::clone(&compatibility),
@@ -12519,6 +12539,12 @@ impl Control {
                 );
             }
         };
+        if config.vm_id().is_some() || config.channels().usb.is_some() {
+            return ironrdp_agent::ipc::Response::typed_error(
+                ironrdp_agent::ipc::AgentErrorCategory::InvalidRequest,
+                "VMConnect and USB redirection must be configured through the ActiveX COM interfaces",
+            );
+        }
         if let Transport::RDCleanPath(rdcleanpath) = config.transport()
             && !matches!(rdcleanpath.url.scheme(), "ws" | "wss")
         {
@@ -12722,7 +12748,9 @@ impl Control {
             .password
             .clone()
             .or_else(|| self.compatibility.borrow().clear_text_password.clone());
-        if password.is_none() {
+        let vmconnect_current_user =
+            password.as_deref().is_none_or(str::is_empty) && self.compatibility.borrow().vmconnect.enabled();
+        if password.is_none() && !vmconnect_current_user {
             let prompt_for_credentials = self.compatibility.borrow().prompt_for_credentials;
             let should_prompt = should_prompt_for_credentials(&settings.server, false, prompt_for_credentials);
             drop(settings);
@@ -12778,9 +12806,15 @@ impl Control {
             .rdp_port
             .map(|port| Destination::from_parts(destination.name().to_owned(), port))
             .unwrap_or(destination);
-        let password = password.ok_or_else(|| Error::new(E_INVALIDARG, "set IronRdpPassword before connecting"))?;
+        let password = if vmconnect_current_user {
+            String::new()
+        } else {
+            password.ok_or_else(|| Error::new(E_INVALIDARG, "set IronRdpPassword before connecting"))?
+        };
 
         let enable_credssp = compatibility.enable_credssp;
+        let vmconnect = compatibility.vmconnect.clone();
+        let udp_transport = compatibility.udp_transport;
         let relative_mouse_input = compatibility.input_policy.relative_mouse_allowed;
         let compression = compatibility.compression;
         let bitmap_persistence = compatibility.bitmap_persistence;
@@ -12848,6 +12882,7 @@ impl Control {
             .client_name
             .clone()
             .unwrap_or_else(|| "IronRDP ActiveX".to_owned());
+        let plugin_dlls = compatibility.plugin_dlls.clone();
         let dvc_plugin_paths = if redirect_webauthn {
             let mut filtered = Vec::new();
             for path in &compatibility.dvc_plugin_paths {
@@ -12891,9 +12926,11 @@ impl Control {
         let public_mode = compatibility.public_mode;
         let use_multimon = compatibility.use_multimon;
         let auto_reconnect_maximum_attempts = (compatibility.enable_auto_reconnect
-            && !compatibility.extended.disable_auto_reconnect)
-            .then_some(compatibility.max_reconnect_attempts);
+            && !compatibility.extended.disable_auto_reconnect
+            && !compatibility.extended.remote_guard_mode.is_enabled())
+        .then_some(compatibility.max_reconnect_attempts);
         let extended = compatibility.extended.clone();
+        let usb_redirection = compatibility.usb_catalog.borrow().configuration();
         // An explicit device scale factor takes effect only alongside a valid desktop scale factor
         // ([MS-RDPBCGR] 2.2.1.3.2), so it implies the default of 100.
         let desktop_scale_factor = desktop_scale_factor.or_else(|| extended.device_scale_factor.map(|_| 100));
@@ -12938,6 +12975,7 @@ impl Control {
             (redirect_webauthn, RedirectedResource::WebAuthn),
             (audio_capture_enabled, RedirectedResource::AudioCapture),
             (cameras_redirected, RedirectedResource::Cameras),
+            (usb_redirection.is_some(), RedirectedResource::UsbDevices),
         ]
         .into_iter()
         .filter_map(|(enabled, resource)| enabled.then_some(resource))
@@ -13033,6 +13071,7 @@ impl Control {
                 ironrdp_agent::ipc::Response::Ok(_) => Error::from_hresult(E_FAIL),
             })?;
         let builder = ConfigBuilder::new()
+            .with_udp_transport(udp_transport)
             .with_destination(destination)
             .with_username(settings.username.clone())
             .with_domain(settings.domain.clone())
@@ -13051,7 +13090,7 @@ impl Control {
             )
             .with_client_build(client_build)
             .with_client_dir(client_dir)
-            .with_client_name(client_name)
+            .with_client_name(client_name.clone())
             .with_platform(MajorPlatformType::WINDOWS)
             .with_keyboard_type(keyboard_type)
             .with_keyboard_subtype(keyboard_subtype)
@@ -13095,10 +13134,14 @@ impl Control {
             .with_webauthn_parent_hwnd(hwnd.0 as isize)
             .with_rdpdr(rdpdr_enabled)
             .with_smartcard(redirect_smart_cards)
+            // UNTESTED: USB channel startup and driver claims require real hardware; verify backend failures
+            // and remote device access with WinUSB or TSUSB when changing this wiring.
+            .with_usb_redirection(usb_redirection)
             // SAFETY: the control creates its camera collection from `CameraRedirConfigCollection`.
             .with_cameras(
                 unsafe { AsImpl::<CameraRedirConfigCollection>::as_impl(&self.camera_collection) }.camera_config(),
             );
+        let builder = vmconnect.apply(builder, vmconnect_current_user)?;
         let builder = if let Some(topology) = &monitor_topology {
             builder
                 .with_monitor_layout(topology.client_monitor_data())
@@ -13136,11 +13179,15 @@ impl Control {
         } else {
             builder
         };
-        let builder = if let Some(kerberos_config) = self.rpc_kerberos_config.borrow_mut().take() {
-            builder.with_kerberos_config(kerberos_config)
-        } else {
-            builder
-        };
+        let builder = extended.apply_authentication(
+            builder,
+            self.rpc_kerberos_config.borrow_mut().take(),
+            &client_name,
+            match &transport {
+                ActiveXTransport::Gateway { endpoint, .. } => Some(endpoint.as_str()),
+                _ => None,
+            },
+        )?;
         let builder = if let Some(callback) = certificate_validation_callback {
             builder.with_certificate_validation_callback(callback)
         } else {
@@ -13220,6 +13267,7 @@ impl Control {
         let builder = dvc_plugin_paths
             .into_iter()
             .fold(builder, |builder, path| builder.with_dvc_plugin(path));
+        let builder = plugins::configure_plugins(builder, &plugin_dlls, redirect_webauthn);
         let builder = builder.with_static_channel_instances(move |_| {
             static_channels
                 .iter()
@@ -16379,12 +16427,24 @@ impl IMsRdpClientNonScriptable3_Impl for Control_Impl {
         )
     }
 
-    unsafe fn put_NegotiateSecurityLayer(&self, _value: i16) -> Result<()> {
-        unsupported()
+    unsafe fn put_NegotiateSecurityLayer(&self, value: i16) -> Result<()> {
+        let mut compatibility = self.compatibility.borrow_mut();
+        active_x_connection_settings_mutable(self.state.get(), &compatibility)?;
+        compatibility
+            .vmconnect
+            .set_negotiate_security_layer(value != VARIANT_FALSE.0);
+        Ok(())
     }
 
     unsafe fn get_NegotiateSecurityLayer(&self, value: *mut i16) -> Result<()> {
-        unsupported_out(value)
+        write_out(
+            value,
+            if self.compatibility.borrow().vmconnect.negotiate_security_layer() {
+                VARIANT_TRUE.0
+            } else {
+                VARIANT_FALSE.0
+            },
+        )
     }
 
     unsafe fn put_EnableCredSspSupport(&self, value: i16) -> Result<()> {
@@ -16879,10 +16939,10 @@ impl IMsRdpExtendedSettings_Impl for Control_Impl {
             if value.is_null() {
                 return Err(Error::from_hresult(E_POINTER));
             }
-            if !variant_bool(unsafe { &*value }, ptr::null_mut())? {
-                return Err(Error::from_hresult(E_NOTIMPL));
-            }
-            // IronRDP's ActiveX client exposes no UDP transport, so the only truthful value is true.
+            let enabled = !variant_bool(unsafe { &*value }, ptr::null_mut())?;
+            let mut compatibility = self.compatibility.borrow_mut();
+            active_x_connection_settings_mutable(self.state.get(), &compatibility)?;
+            compatibility.udp_transport = enabled;
             trace_host_call("IMsRdpExtendedSettings::put_DisableUdpTransport");
             return Ok(());
         }
@@ -17125,7 +17185,7 @@ impl IMsRdpExtendedSettings_Impl for Control_Impl {
         }
         if name.eq_ignore_ascii_case("DisableUdpTransport") {
             trace_host_call("IMsRdpExtendedSettings::get_DisableUdpTransport");
-            return write_out(value, variant_bool_value(true));
+            return write_out(value, variant_bool_value(!self.compatibility.borrow().udp_transport));
         }
         if name.eq_ignore_ascii_case(ACTIVEX_ENABLE_TLS_PROPERTY) {
             trace_host_call("IMsRdpExtendedSettings::get_IronRdpEnableTls");
@@ -22048,6 +22108,23 @@ mod tests {
         };
         let this = (&mut object as *mut AdvancedSettingsObject).cast::<c_void>();
 
+        // oracle: reference RDM SetRdpHyperV sets PCB and disables negotiation through AdvancedSettings.
+        let pcb = BSTR::from("01234567-89ab-cdef-0123-456789abcdef;EnhancedMode=1");
+        assert_eq!(unsafe { advanced_put_pcb(this, pcb.as_ptr()) }, S_OK);
+        assert_eq!(
+            unsafe { advanced_put_negotiate_security_layer(this, VARIANT_FALSE.0) },
+            S_OK
+        );
+        let mut negotiate = VARIANT_TRUE.0;
+        assert_eq!(
+            unsafe { advanced_get_negotiate_security_layer(this, &mut negotiate) },
+            S_OK
+        );
+        assert_eq!(negotiate, VARIANT_FALSE.0);
+        let mut returned_pcb = ptr::null();
+        assert_eq!(unsafe { advanced_get_pcb(this, &mut returned_pcb) }, S_OK);
+        assert_eq!(unsafe { BSTR::from_raw(returned_pcb) }, pcb);
+
         let mut focus_release_hotkey = i32::MAX;
         assert_eq!(
             unsafe { input_policy::advanced_put_hotkey_focus_release_left(this, 0x1234) },
@@ -22209,7 +22286,7 @@ mod tests {
         let mut redirect_devices = VARIANT_TRUE.0;
         assert_eq!(
             unsafe { advanced_get_redirect_devices(this, &mut redirect_devices) },
-            E_NOTIMPL
+            S_OK
         );
         assert_eq!(redirect_devices, VARIANT_FALSE.0);
 
@@ -22740,8 +22817,9 @@ try {
         ] {
             assert_eq!(vtable.slots[slot], accessor, "slot {slot}");
         }
-        // Bitmap cache, icon, and plugin slots stay unsupported.
-        for slot in [2, 3, 7, 8, 9, 56, 57, 58, 59, 64, 65, 122, 123, 124, 125, 154, 155] {
+        assert_eq!(vtable.slots[7], advanced_put_plugin_dlls as *const () as usize);
+        // Bitmap cache and icon slots stay unsupported.
+        for slot in [2, 3, 8, 9, 56, 57, 58, 59, 64, 65, 122, 123, 124, 125, 154, 155] {
             assert_eq!(vtable.slots[slot], stub_slots[slot], "slot {slot}");
         }
         assert_eq!(vtable.slots[0], advanced_put_compress as *const () as usize);
@@ -22891,8 +22969,9 @@ try {
 
     #[test]
     fn independently_returned_com_children_keep_the_server_loaded() {
-        let _devices: IMsRdpDeviceCollection = UnsupportedDeviceCollection::new().into();
         let settings = Rc::new(RefCell::new(CompatibilitySettings::default()));
+        let _devices: IMsRdpDeviceCollection =
+            DeviceCollection::new(Rc::clone(&settings), Rc::new(Cell::new(ConnectionState::Disconnected))).into();
         let _drives: IMsRdpDriveCollection = DriveCollection::new(
             Rc::clone(&settings.borrow().drive_catalog),
             Rc::clone(&settings),
@@ -26011,8 +26090,22 @@ try {
         unsafe {
             extended
                 .put_Property(BSTR::from("DisableUdpTransport").as_ptr(), &mut disable_udp)
-                .expect("confirm no UDP transport");
+                .expect("disable UDP transport");
         }
+        // oracle: reference mstscax DisableUdpTransport=false enables UDP transport negotiation.
+        let mut disable_udp = variant_bool_value(false);
+        unsafe {
+            extended
+                .put_Property(BSTR::from("DisableUdpTransport").as_ptr(), &mut disable_udp)
+                .expect("enable UDP transport");
+        }
+        let mut disable_udp = VARIANT::default();
+        unsafe {
+            extended
+                .get_Property(BSTR::from("DisableUdpTransport").as_ptr(), &mut disable_udp)
+                .expect("read UDP transport policy");
+        }
+        assert!(!variant_bool(&disable_udp, ptr::null_mut()).unwrap());
 
         let mut enable_tls = variant_bool_value(false);
         unsafe {
@@ -28367,7 +28460,7 @@ try {
     }
 
     #[test]
-    fn control_retains_an_empty_unsupported_device_collection() {
+    fn control_retains_its_device_collection() {
         let control: IMsRdpClient10 = Control::new().into();
         let non_scriptable = control
             .cast::<IMsRdpClientNonScriptable3>()
@@ -28381,15 +28474,6 @@ try {
         let collection = unsafe { IMsRdpDeviceCollection::from_raw(first) };
         drop(unsafe { IMsRdpDeviceCollection::from_raw(second) });
 
-        let mut count = u32::MAX;
-        unsafe { collection.get_DeviceCount(&mut count) }.expect("read empty device count");
-        assert_eq!(count, 0);
-        assert_eq!(
-            unsafe { collection.RescanDevices(VARIANT_TRUE.0) }
-                .expect_err("generic device enumeration is unsupported")
-                .code(),
-            E_NOTIMPL
-        );
         assert_eq!(
             unsafe { collection.RescanDevices(1) }
                 .expect_err("invalid VARIANT_BOOL is rejected before capability checks")
@@ -28518,5 +28602,35 @@ try {
         apply_rpc_config(&mut compatibility, &config, CertificateValidation::Strict);
 
         assert_eq!(compatibility.audio_redirection_mode, audiomode);
+    }
+
+    #[rstest::rstest]
+    #[case::negotiate(ironrdp_cfg::RemoteGuardMode::Negotiate)]
+    #[case::ntlm(ironrdp_cfg::RemoteGuardMode::Ntlm)]
+    #[case::kerberos(ironrdp_cfg::RemoteGuardMode::Kerberos)]
+    fn rpc_config_preserves_the_requested_credential_protection_mode(#[case] mode: ironrdp_cfg::RemoteGuardMode) {
+        // oracle: mutant dropping the requested Remote Guard mode when rebuilding RPC settings.
+        let builder = || {
+            ConfigBuilder::new()
+                .with_destination(Destination::new("rdp.example.test").unwrap())
+                .with_username("user")
+                .with_password("password")
+                .with_client_build(10_000)
+                .with_client_dir("C:\\")
+                .with_client_name("client")
+                .with_platform(MajorPlatformType::WINDOWS)
+                .with_certificate_validation(CertificateValidation::Strict)
+        };
+        let config = builder().with_remote_guard_mode(mode).build().unwrap();
+        let mut compatibility = CompatibilitySettings::default();
+        apply_rpc_config(&mut compatibility, &config, CertificateValidation::Strict);
+        assert!(!compatibility.enable_auto_reconnect);
+        let rebuilt = compatibility
+            .extended
+            .apply_authentication(builder(), config.kerberos_config().cloned(), "client", None)
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(rebuilt.remote_guard_mode(), mode);
     }
 }

@@ -88,7 +88,7 @@ use tracing::{debug, info, trace, warn};
 
 #[cfg(feature = "clipboard")]
 use crate::config::ClipboardType;
-#[cfg(all(windows, feature = "dvc-com-plugin"))]
+#[cfg(all(windows, feature = "webauthn"))]
 use ironrdp_dvc_com_plugin::load_dvc_plugin_listeners;
 #[cfg(feature = "dvc-pipe-proxy")]
 use ironrdp_dvc_pipe_proxy::DvcNamedPipeProxy;
@@ -2851,7 +2851,13 @@ fn build_connector(
     // Load additional DVC COM plugins (Windows + dvc-com-plugin feature).
     #[cfg(all(windows, feature = "dvc-com-plugin"))]
     {
-        for plugin_path in &config.dvc_plugins {
+        let plugins = config.dvc_plugins.iter().map(|path| (path, None)).chain(
+            config
+                .dvc_plugin_classes
+                .iter()
+                .map(|(path, class_id)| (path, Some(*class_id))),
+        );
+        for (plugin_path, class_id) in plugins {
             #[cfg(all(windows, feature = "webauthn"))]
             if config.channels.webauthn
                 && plugin_path
@@ -2867,7 +2873,7 @@ fn build_connector(
 
             info!(dll = %plugin_path.display(), "Loading DVC COM plugin");
             let sender_clone = input_sender.clone();
-            match load_dvc_plugin_listeners(plugin_path, move || {
+            match ironrdp_dvc_com_plugin::load_dvc_plugin_listeners_with_class(plugin_path, class_id, move || {
                 let sender = sender_clone.clone();
                 Box::new(move |channel_id, messages| {
                     sender
@@ -2884,6 +2890,7 @@ fn build_connector(
                 }
                 Err(e) => {
                     error!(dll = %plugin_path.display(), error = %e, "Failed to load DVC COM plugin");
+                    return Err(ironrdp_connector::general_err!("load DVC COM plugin").with_source(e));
                 }
             }
         }

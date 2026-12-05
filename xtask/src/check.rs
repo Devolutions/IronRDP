@@ -262,7 +262,12 @@ pub fn install(sh: &Shell) -> anyhow::Result<()> {
 
 pub fn tests_compile(sh: &Shell) -> anyhow::Result<()> {
     let _s = Section::new("TESTS-COMPILE");
-    cmd!(sh, "{CARGO} test --workspace --locked --no-run").run()?;
+    cmd!(
+        sh,
+        "{CARGO} test --workspace --exclude ironrdp-activex --locked --no-run"
+    )
+    .run()?;
+    cmd!(sh, "{CARGO} test -p ironrdp-activex --locked --no-run").run()?;
     cmd!(sh, "{CARGO} test --locked -p ffi --lib --no-run").run()?;
     cmd!(
         sh,
@@ -340,7 +345,9 @@ pub fn tests_compile(sh: &Shell) -> anyhow::Result<()> {
 
 pub fn tests_run(sh: &Shell) -> anyhow::Result<()> {
     let _s = Section::new("TESTS-RUN");
-    cmd!(sh, "{CARGO} test --workspace --locked").run()?;
+    // Run ActiveX separately so Cargo does not enable its Remote Guard dependency features in the feature-off testsuites.
+    cmd!(sh, "{CARGO} test --workspace --exclude ironrdp-activex --locked").run()?;
+    cmd!(sh, "{CARGO} test -p ironrdp-activex --locked").run()?;
     cmd!(sh, "{CARGO} test --locked -p ffi --lib").run()?;
     cmd!(
         sh,

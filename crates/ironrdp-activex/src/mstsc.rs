@@ -108,9 +108,18 @@ pub(crate) unsafe trait IMsRdpClientShell: IDispatch {
 #[interface("56540617-D281-488C-8738-6A8FDF64A118")]
 pub(crate) unsafe trait IMsRdpDeviceCollection: IUnknown {
     pub(crate) fn RescanDevices(&self, dynamic_redirection: i16) -> Result<()>;
-    fn get_DeviceByIndex(&self, index: u32, device: InterfaceOut) -> Result<()>;
-    fn get_DeviceById(&self, instance_id: Bstr, device: InterfaceOut) -> Result<()>;
+    pub(crate) fn get_DeviceByIndex(&self, index: u32, device: InterfaceOut) -> Result<()>;
+    pub(crate) fn get_DeviceById(&self, instance_id: Bstr, device: InterfaceOut) -> Result<()>;
     pub(crate) fn get_DeviceCount(&self, count: *mut u32) -> Result<()>;
+}
+
+#[interface("60C3B9C8-9E92-4F5E-A3E7-604A912093EA")]
+pub(crate) unsafe trait IMsRdpDevice: IUnknown {
+    pub(crate) fn get_DeviceInstanceId(&self, id: BstrOut) -> Result<()>;
+    pub(crate) fn get_FriendlyName(&self, name: BstrOut) -> Result<()>;
+    pub(crate) fn get_DeviceDescription(&self, description: BstrOut) -> Result<()>;
+    pub(crate) fn put_RedirectionState(&self, state: i16) -> Result<()>;
+    pub(crate) fn get_RedirectionState(&self, state: *mut i16) -> Result<()>;
 }
 
 #[interface("7FF17599-DA2C-4677-AD35-F60C04FE1585")]

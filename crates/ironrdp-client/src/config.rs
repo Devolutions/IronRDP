@@ -120,6 +120,8 @@ pub struct Config {
     pub(crate) vmconnect_mode: VmConnectMode,
     #[cfg(all(windows, feature = "vmconnect"))]
     pub(crate) vmconnect_current_user: bool,
+    #[cfg(all(windows, feature = "vmconnect"))]
+    pub(crate) vmconnect_framebuffer_redirection: bool,
     pub(crate) kerberos_config: Option<ironrdp_connector::credssp::KerberosConfig>,
     pub(crate) remote_guard_mode: RemoteGuardMode,
     pub(crate) restricted_admin: bool,
@@ -154,6 +156,8 @@ pub struct Config {
     /// called to obtain DVC plugin COM objects.  Example: `C:\Windows\System32\webauthn.dll`.
     #[cfg(all(windows, feature = "dvc-com-plugin"))]
     pub(crate) dvc_plugins: Vec<PathBuf>,
+    #[cfg(all(windows, feature = "dvc-com-plugin"))]
+    pub(crate) dvc_plugin_classes: Vec<(PathBuf, u128)>,
 
     /// Parent HWND for WebAuthn UI prompts (Windows only).
     #[cfg(all(windows, feature = "webauthn"))]
@@ -226,7 +230,8 @@ impl Config {
     #[cfg(all(windows, feature = "vmconnect"))]
     /// Whether this local VMConnect session accepts Hyper-V frame-buffer redirection.
     pub fn vmconnect_framebuffer_redirection(&self) -> bool {
-        self.vm_id.is_some()
+        self.vmconnect_framebuffer_redirection
+            && self.vm_id.is_some()
             && matches!(&self.transport, Transport::Direct)
             && is_loopback_host(self.destination.name())
     }
@@ -311,10 +316,16 @@ impl Config {
         &self.dvc_pipe_proxies
     }
 
-    /// DVC client plugin DLL paths (Windows only).
+    /// DVC DLL paths activated through `VirtualChannelGetInstance`.
     #[cfg(all(windows, feature = "dvc-com-plugin"))]
     pub fn dvc_plugins(&self) -> &[PathBuf] {
         &self.dvc_plugins
+    }
+
+    /// DLL paths and explicit CLSIDs activated through each DLL's class factory.
+    #[cfg(all(windows, feature = "dvc-com-plugin"))]
+    pub fn dvc_plugin_classes(&self) -> &[(PathBuf, u128)] {
+        &self.dvc_plugin_classes
     }
 
     /// Parent HWND for native WebAuthn redirection prompts (Windows only).
@@ -376,6 +387,8 @@ impl fmt::Debug for Config {
         s.field("dvc_pipe_proxies", &self.dvc_pipe_proxies);
         #[cfg(all(windows, feature = "dvc-com-plugin"))]
         s.field("dvc_plugins", &self.dvc_plugins);
+        #[cfg(all(windows, feature = "dvc-com-plugin"))]
+        s.field("dvc_plugin_classes", &self.dvc_plugin_classes);
         #[cfg(all(windows, feature = "webauthn"))]
         s.field("webauthn_parent_hwnd", &self.webauthn_parent_hwnd);
         s.field("extensions", &self.extensions);
@@ -1068,6 +1081,8 @@ pub struct ConfigBuilder {
     vmconnect_mode: VmConnectMode,
     #[cfg(all(windows, feature = "vmconnect"))]
     vmconnect_current_user: bool,
+    #[cfg(all(windows, feature = "vmconnect"))]
+    vmconnect_framebuffer_redirection: Option<bool>,
     rdcleanpath_token: Option<String>,
     #[cfg(feature = "entra-auth")]
     entra_auth: Option<Arc<crate::entra::EntraAuthSession>>,
@@ -1091,6 +1106,8 @@ pub struct ConfigBuilder {
     dvc_pipe_proxies: Vec<DvcProxyInfo>,
     #[cfg(all(windows, feature = "dvc-com-plugin"))]
     dvc_plugins: Vec<PathBuf>,
+    #[cfg(all(windows, feature = "dvc-com-plugin"))]
+    dvc_plugin_classes: Vec<(PathBuf, u128)>,
     #[cfg(all(windows, feature = "webauthn"))]
     webauthn_parent_hwnd: Option<isize>,
     properties: PropertySet,
@@ -1781,6 +1798,17 @@ impl ConfigBuilder {
         self
     }
 
+    /// Enables same-machine VMConnect shared-framebuffer redirection.
+    ///
+    /// When unset, direct loopback VMConnect connections enable it automatically.
+    /// Enabling it explicitly requires a direct loopback VMConnect connection.
+    #[cfg(all(windows, feature = "vmconnect"))]
+    #[must_use]
+    pub fn with_vmconnect_framebuffer_redirection(mut self, enabled: bool) -> Self {
+        self.vmconnect_framebuffer_redirection = Some(enabled);
+        self
+    }
+
     /// Set the RDCleanPath authentication token (only meaningful with an RDCleanPath transport).
     ///
     /// The token is a secret: like the gateway password, it is *not* mirrored into the PropertySet,
@@ -2245,6 +2273,17 @@ impl ConfigBuilder {
         self
     }
 
+    /// Add a DVC COM class exported by the selected DLL's `DllGetClassObject`.
+    ///
+    /// `class_id` is the CLSID in GUID numeric order, not a registry lookup.
+    /// Class registrations are not serialized into the path-only `.rdp` plugin property.
+    #[cfg(all(windows, feature = "dvc-com-plugin"))]
+    #[must_use]
+    pub fn with_dvc_plugin_class(mut self, path: PathBuf, class_id: u128) -> Self {
+        self.dvc_plugin_classes.push((path, class_id));
+        self
+    }
+
     /// Register a factory for a user-defined static virtual channel.
     ///
     /// `factory` is called once per connection attempt with the shared (read-only) [`PropertySet`],
@@ -2554,12 +2593,21 @@ impl ConfigBuilder {
         }
 
         #[cfg(all(windows, feature = "vmconnect"))]
-        let vmconnect_framebuffer_redirection = self.vm_id.is_some()
+        let framebuffer_redirection_available = self.vm_id.is_some()
             && matches!(&self.transport, TransportKind::Direct)
             && self
                 .destination
                 .as_ref()
                 .is_some_and(|destination| is_loopback_host(destination.name()));
+
+        #[cfg(all(windows, feature = "vmconnect"))]
+        anyhow::ensure!(
+            self.vmconnect_framebuffer_redirection != Some(true) || framebuffer_redirection_available,
+            "VMConnect framebuffer redirection requires a direct loopback connection"
+        );
+        #[cfg(all(windows, feature = "vmconnect"))]
+        let vmconnect_framebuffer_redirection =
+            framebuffer_redirection_available && self.vmconnect_framebuffer_redirection.unwrap_or(true);
 
         #[cfg(all(windows, feature = "vmconnect"))]
         if vmconnect_framebuffer_redirection && self.dig_product_id.as_deref().is_none_or(str::is_empty) {
@@ -2804,6 +2852,12 @@ impl ConfigBuilder {
             }
         }
 
+        #[cfg(all(windows, feature = "vmconnect"))]
+        anyhow::ensure!(
+            !(self.vm_id.is_some() && self.vmconnect_current_user && kerberos_config.is_some()),
+            "current-user VMConnect does not support explicit Kerberos or KDC proxy configuration"
+        );
+
         let remote_application_mode = self.remote_application_mode.unwrap_or(false);
         let rail_support_level = self
             .rail_support_level
@@ -2933,6 +2987,8 @@ impl ConfigBuilder {
             vmconnect_mode: self.vmconnect_mode,
             #[cfg(all(windows, feature = "vmconnect"))]
             vmconnect_current_user: self.vmconnect_current_user,
+            #[cfg(all(windows, feature = "vmconnect"))]
+            vmconnect_framebuffer_redirection,
             kerberos_config,
             remote_guard_mode: self.remote_guard_mode,
             restricted_admin: self.restricted_admin,
@@ -2954,6 +3010,8 @@ impl ConfigBuilder {
             dvc_pipe_proxies: self.dvc_pipe_proxies,
             #[cfg(all(windows, feature = "dvc-com-plugin"))]
             dvc_plugins: self.dvc_plugins,
+            #[cfg(all(windows, feature = "dvc-com-plugin"))]
+            dvc_plugin_classes: self.dvc_plugin_classes,
             #[cfg(all(windows, feature = "webauthn"))]
             webauthn_parent_hwnd: self.webauthn_parent_hwnd,
             properties,

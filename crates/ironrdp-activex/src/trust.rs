@@ -150,6 +150,7 @@ pub(crate) enum RedirectedResource {
     WebAuthn,
     AudioCapture,
     Cameras,
+    UsbDevices,
 }
 
 impl RedirectedResource {
@@ -163,6 +164,7 @@ impl RedirectedResource {
             Self::WebAuthn => "Security keys and Windows Hello (WebAuthn)",
             Self::AudioCapture => "Microphone",
             Self::Cameras => "Cameras",
+            Self::UsbDevices => "USB devices",
         }
     }
 }
