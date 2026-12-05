@@ -3224,7 +3224,7 @@ impl ConnectionState {
             .collect()
     }
 
-    fn handle_fastpath(&self, input: FastPathInput) -> Vec<ConnectionOutput> {
+    fn handle_fastpath(&self, input: FastPathInput<'_>) -> Vec<ConnectionOutput> {
         let core_mouse = !self.advanced_input_owns_mouse();
         let mouse_output = |event: MouseEvent| core_mouse.then_some(ConnectionOutput::Mouse(event));
         input

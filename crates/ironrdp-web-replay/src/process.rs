@@ -377,8 +377,8 @@ impl ReplayProcessor {
             return Ok(Vec::new());
         }
 
-        let input =
-            decode::<FastPathInput>(pdu).map_err(|error| ReplayError::new("replay", ReplayErrorKind::Decode(error)))?;
+        let input = decode::<FastPathInput<'_>>(pdu)
+            .map_err(|error| ReplayError::new("replay", ReplayErrorKind::Decode(error)))?;
 
         let mut results = Vec::new();
         for event in input.input_events() {
