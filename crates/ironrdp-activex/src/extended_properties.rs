@@ -306,6 +306,11 @@ fn supported_property_put(name: &str) -> Option<PropertyPut> {
             control.compatibility.borrow_mut().extended.disable_auto_reconnect = variant_bool(value, ptr::null_mut())?;
             Ok(())
         },
+        // mstscax stores the value without exposing it, and IronRDP always presents and decodes graphics in software.
+        "EnableHardwareMode" => |_, value| {
+            variant_bool(value, ptr::null_mut()).map_err(|_| Error::from_hresult(E_FAIL))?;
+            Ok(())
+        },
         // IronRDP always sets INFO_LOGONNOTIFY, so the server always reports the session ID.
         "RequestSessionId" => |_, value| {
             if variant_bool(value, ptr::null_mut())? {
@@ -444,6 +449,8 @@ pub(super) fn get_property(control: &Control, name: &str, value: *mut VARIANT) -
         "DisableTouchRemoting" => variant_bool_value(extended.disable_touch_remoting),
         "MaximumTouchContacts" => variant_u32_out(u32::from(extended.max_touch_contacts)),
         "ShowConnectionInformation" | "ManualClipboardSyncEnabled" => variant_bool_value(false),
+        // Like mstscax, the value cannot be read back.
+        "EnableHardwareMode" => return Some(Err(Error::from_hresult(E_UNEXPECTED))),
         "DisableAutoReconnectComponent" => variant_bool_value(extended.disable_auto_reconnect),
         "EnableLocationRedirection" => variant_bool_value(extended.enable_location_redirection),
         "SelectedMonitors" => variant_bstr(format_selected_monitors(&extended.selected_monitors)),
@@ -655,6 +662,23 @@ mod tests {
         assert!(put_property(&control, "RailMode", &mut value).is_none());
         assert!(put_property(&control, "EnableFrameBufferRedirection", &mut value).is_none());
         assert!(get_property(&control, "ServerSupportsEdgeActions", &mut value).is_none());
+    }
+
+    /// Oracle: mstscax 10.0.26100 accepts a `VT_BOOL` `EnableHardwareMode` even while connected.
+    /// It rejects any other type with `E_FAIL` and fails every read with `E_UNEXPECTED`.
+    #[test]
+    fn hardware_mode_is_write_only_like_mstscax() {
+        let control = Control::new();
+        put(&control, "EnableHardwareMode", variant_bool_value(true)).expect("accepted");
+        control.state.set(ConnectionState::Connected);
+        put(&control, "EnableHardwareMode", variant_bool_value(false)).expect("accepted while connected");
+        let error = put(&control, "EnableHardwareMode", variant_i32(1)).expect_err("not a Boolean");
+        assert_eq!(error.code(), E_FAIL);
+        let mut value = VARIANT::default();
+        let error = get_property(&control, "EnableHardwareMode", &mut value)
+            .expect("handled")
+            .expect_err("write-only");
+        assert_eq!(error.code(), E_UNEXPECTED);
     }
 
     #[test]
