@@ -6,13 +6,15 @@
 
 use ironrdp_pdu::input::fast_path::FastPathInputEvent;
 use ironrdp_pdu::input::mouse_rel::{MouseRelPdu, PointerRelFlags};
+use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_ADD, VK_DELETE, VK_DOWN, VK_END, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT, VK_OEM_5, VK_PRIOR, VK_RIGHT,
     VK_SUBTRACT, VK_UP,
 };
 use windows::Win32::UI::Input::{
-    GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
-    RIDEV_CAPTUREMOUSE, RIDEV_NOLEGACY, RIDEV_REMOVE, RIM_TYPEMOUSE, RegisterRawInputDevices,
+    GetRawInputData, GetRegisteredRawInputDevices, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE,
+    RAWINPUTHEADER, RID_INPUT, RIDEV_CAPTUREMOUSE, RIDEV_NOLEGACY, RIDEV_REMOVE, RIM_TYPEMOUSE,
+    RegisterRawInputDevices,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ClipCursor, RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP, RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP,
@@ -31,8 +33,8 @@ const DISPID_ON_MOUSE_INPUT_MODE_CHANGED: i32 = 26;
 /// `RNS_US_SAS_DEL_ALT_CTRL`, the only secure attention sequence the hotkey translation sends.
 pub(super) const SAS_SEQUENCE_CTRL_ALT_DEL: i32 = 0xAA03;
 
-/// mstscax clamps `SuperPanAccelerationFactor` to this value; it is also the factor's default.
 const DEFAULT_SUPER_PAN_ACCELERATION_FACTOR: u32 = 1;
+pub(super) const WM_UPDATE_INPUT_POLICY: u32 = WM_APP + 0x55;
 
 const LEFT_CONTROL: Scancode = Scancode::from_u8(false, 0x1d);
 const RIGHT_CONTROL: Scancode = Scancode::from_u8(true, 0x1d);
@@ -99,6 +101,10 @@ pub(super) struct InputPolicy {
     pub(super) relative_mouse_allowed: bool,
     /// `IgnoreClientSideMouseInput`.
     pub(super) ignore_client_mouse_input: bool,
+    pub(super) keyboard_hook_toggle_enabled: bool,
+    pub(super) keyboard_hook_toggle_key: u16,
+    pub(super) super_pan_enabled: bool,
+    pub(super) super_pan_acceleration_factor: u32,
 }
 
 impl Default for InputPolicy {
@@ -111,6 +117,10 @@ impl Default for InputPolicy {
             sas_transmission: true,
             relative_mouse_allowed: false,
             ignore_client_mouse_input: false,
+            keyboard_hook_toggle_enabled: false,
+            keyboard_hook_toggle_key: 0x20,
+            super_pan_enabled: false,
+            super_pan_acceleration_factor: DEFAULT_SUPER_PAN_ACCELERATION_FACTOR,
         }
     }
 }
@@ -298,6 +308,7 @@ pub(super) struct RelativeMouse {
 }
 
 struct RelativeMouseCapture {
+    raw_input: RawMouseRegistration,
     restore_position: Option<POINT>,
     /// Buttons the server saw go down through relative events and has not seen released.
     pressed: PointerRelFlags,
@@ -380,6 +391,205 @@ fn register_raw_mouse(window: HWND, flags: windows::Win32::UI::Input::RAWINPUTDE
     unsafe { RegisterRawInputDevices(&[device], size_of::<RAWINPUTDEVICE>() as u32) }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RawMouseDevice {
+    window: usize,
+    flags: windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS,
+}
+
+impl RawMouseDevice {
+    fn from_device(device: RAWINPUTDEVICE) -> Self {
+        Self {
+            window: device.hwndTarget.0 as usize,
+            flags: device.dwFlags,
+        }
+    }
+
+    fn to_device(self) -> RAWINPUTDEVICE {
+        RAWINPUTDEVICE {
+            usUsagePage: 0x01,
+            usUsage: 0x02,
+            dwFlags: self.flags,
+            hwndTarget: HWND(self.window as *mut _),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RawMouseOwner {
+    token: u64,
+    device: RawMouseDevice,
+}
+
+struct RawMouseRegistrationState {
+    next_token: u64,
+    original: Option<RawMouseDevice>,
+    owners: Vec<RawMouseOwner>,
+}
+
+static RAW_MOUSE_REGISTRATION_STATE: Mutex<RawMouseRegistrationState> = Mutex::new(RawMouseRegistrationState {
+    next_token: 1,
+    original: None,
+    owners: Vec::new(),
+});
+
+#[derive(Clone, Copy)]
+pub(super) struct RawMouseRegistration {
+    token: u64,
+}
+
+impl RawMouseRegistration {
+    fn acquire(window: HWND, flags: windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS) -> Result<Self> {
+        let mut state = RAW_MOUSE_REGISTRATION_STATE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let previous = registered_raw_mouse()?.map(RawMouseDevice::from_device);
+        if state.owners.last().is_some_and(|owner| Some(owner.device) != previous) {
+            state.owners.clear();
+            state.original = previous;
+        } else if state.owners.is_empty() {
+            state.original = previous;
+        }
+        let token = state.next_token;
+        state.next_token = state
+            .next_token
+            .checked_add(1)
+            .ok_or_else(|| Error::from_hresult(E_FAIL))?;
+        register_raw_mouse(window, flags)?;
+        state.owners.push(RawMouseOwner {
+            token,
+            device: RawMouseDevice {
+                window: window.0 as usize,
+                flags,
+            },
+        });
+        Ok(Self { token })
+    }
+
+    fn release(&self) -> Result<()> {
+        let mut state = RAW_MOUSE_REGISTRATION_STATE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(index) = state.owners.iter().position(|owner| owner.token == self.token) else {
+            return Ok(());
+        };
+        let Some(current_owner) = state.owners.last().copied() else {
+            return Ok(());
+        };
+        let current = registered_raw_mouse()?.map(RawMouseDevice::from_device);
+        if current != Some(current_owner.device) {
+            state.owners.clear();
+            state.original = None;
+            return Ok(());
+        }
+        if index + 1 < state.owners.len() {
+            state.owners.remove(index);
+            return Ok(());
+        }
+        let previous = index
+            .checked_sub(1)
+            .and_then(|previous_index| state.owners.get(previous_index))
+            .map(|owner| owner.device)
+            .or(state.original);
+        if let Some(previous) = previous {
+            unsafe { RegisterRawInputDevices(&[previous.to_device()], size_of::<RAWINPUTDEVICE>() as u32) }?;
+        } else {
+            register_raw_mouse(HWND::default(), RIDEV_REMOVE)?;
+        }
+        state.owners.pop();
+        if state.owners.is_empty() {
+            state.original = None;
+        }
+        Ok(())
+    }
+}
+
+fn registered_raw_mouse() -> Result<Option<RAWINPUTDEVICE>> {
+    let mut count = 0;
+    let size = size_of::<RAWINPUTDEVICE>() as u32;
+    if unsafe { GetRegisteredRawInputDevices(None, &mut count, size) } == u32::MAX {
+        let error = Error::from_thread();
+        if error.code() != HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0) {
+            return Err(error);
+        }
+    }
+    if count == 0 {
+        return Ok(None);
+    }
+    let mut devices = vec![RAWINPUTDEVICE::default(); count as usize];
+    let written = unsafe { GetRegisteredRawInputDevices(Some(devices.as_mut_ptr()), &mut count, size) };
+    if written == u32::MAX {
+        return Err(Error::from_thread());
+    }
+    Ok(devices
+        .into_iter()
+        .take(written as usize)
+        .find(|device| device.usUsagePage == 0x01 && device.usUsage == 0x02))
+}
+
+pub(super) fn super_pan_enabled(control: &Control) -> bool {
+    let compatibility = control.compatibility.borrow();
+    compatibility.input_policy.super_pan_enabled
+        && !compatibility.smart_sizing
+        && !compatibility.use_multimon
+        && !compatibility.remote_program_mode
+        && control.settings.borrow().fullscreen
+}
+
+pub(super) fn local_input_enabled(control: &Control, window: HWND) -> bool {
+    control.compatibility.borrow().allow_background_input != 0
+        || !window.0.is_null() && unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() } == window
+}
+
+pub(super) fn post_input_policy_update(window: HWND) -> Result<()> {
+    invalidate_renderer(window);
+    if !window.0.is_null() {
+        unsafe { PostMessageW(Some(window), WM_UPDATE_INPUT_POLICY, WPARAM(0), LPARAM(0)) }?;
+    }
+    Ok(())
+}
+
+pub(super) fn update_super_pan(control: &Control, window: HWND) {
+    let enabled = super_pan_enabled(control);
+    if enabled {
+        control.discard_pending_display_resize(window);
+    }
+    if control.relative_mouse.borrow().capture.is_some() {
+        return;
+    }
+    if !enabled && control.super_pan_offset.replace((0, 0)) != (0, 0) {
+        invalidate_renderer(window);
+    }
+    let register = enabled
+        && control.state.get() == ConnectionState::Connected
+        && !window.0.is_null()
+        && unsafe { IsWindowEnabled(window) }.as_bool()
+        && unsafe { IsWindowVisible(window) }.as_bool()
+        && unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() } == window;
+    if control.super_pan_raw_input.get().is_some() == register {
+        return;
+    }
+    if register {
+        // UNTESTED: check focus transfers between controls and relative-mode transitions in a live host.
+        // Raw mouse registration is process-wide, so its restoration must preserve the host's input routing.
+        match RawMouseRegistration::acquire(window, windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS(0)) {
+            Ok(registration) => control.super_pan_raw_input.set(Some(registration)),
+            Err(error) => tracing::warn!(%error, "Unable to update ActiveX SuperPan raw mouse input"),
+        }
+    } else {
+        release_super_pan(control);
+    }
+}
+
+pub(super) fn release_super_pan(control: &Control) {
+    if let Some(registration) = control.super_pan_raw_input.get() {
+        match registration.release() {
+            Ok(()) => control.super_pan_raw_input.set(None),
+            Err(error) => tracing::warn!(%error, "Unable to release ActiveX SuperPan raw mouse input"),
+        }
+    }
+}
+
 /// Runs the hotkey bound to a key press. Returns `true` when the key press was consumed.
 pub(super) fn handle_hotkey(control: &Control, window: HWND, key: HotkeyInput) -> bool {
     let policy = control.compatibility.borrow().input_policy;
@@ -430,6 +640,80 @@ pub(super) fn handle_hotkey_message(control: &Control, window: HWND, wparam: WPA
     handle_hotkey(control, window, key)
 }
 
+pub(super) fn handle_keyboard_hook_toggle(control: &Control, wparam: WPARAM) {
+    let mut compatibility = control.compatibility.borrow_mut();
+    let policy = &compatibility.input_policy;
+    if policy.keyboard_hook_toggle_enabled
+        && wparam.0 == usize::from(policy.keyboard_hook_toggle_key)
+        && unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0
+        && unsafe { GetKeyState(i32::from(VK_MENU.0)) } < 0
+    {
+        compatibility.keyboard_hook_mode = if compatibility.keyboard_hook_mode == 0 { 1 } else { 0 };
+    }
+}
+
+fn keyboard_hook_toggle_key(name: &str) -> Option<u16> {
+    let name = name.to_ascii_lowercase();
+    if name.len() == 1 && name.as_bytes()[0].is_ascii_alphanumeric() {
+        return Some(u16::from(name.as_bytes()[0].to_ascii_uppercase()));
+    }
+    if let Some(number) = name.strip_prefix('f').and_then(|value| value.parse::<u16>().ok())
+        && (1..=12).contains(&number)
+        && name == format!("f{number}")
+    {
+        return Some(0x70 + number - 1);
+    }
+    if let Some(number) = name.strip_prefix("numpad")
+        && number.len() == 1
+        && number.as_bytes()[0].is_ascii_digit()
+    {
+        return Some(0x60 + u16::from(number.as_bytes()[0] - b'0'));
+    }
+    Some(match name.as_str() {
+        "alt" => 0x12,
+        "backspace" => 0x08,
+        "capslock" => 0x14,
+        "ctrl" => 0x11,
+        "delete" => 0x2e,
+        "downarrow" => 0x28,
+        "end" => 0x23,
+        "enter" => 0x0d,
+        "escape" => 0x1b,
+        "home" => 0x24,
+        "insert" => 0x2d,
+        "leftarrow" => 0x25,
+        "numlock" => 0x90,
+        "numpad_add" => 0x6b,
+        "numpad_clear" => 0x0c,
+        "numpad_decimal" => 0x6e,
+        "numpad_divide" => 0x6f,
+        "numpad_separator" => 0x6c,
+        "numpad_subtract" => 0x6d,
+        "pagedown" => 0x22,
+        "pageup" => 0x21,
+        "pausebreak" => 0x13,
+        "rightarrow" => 0x27,
+        "scrolllock" => 0x91,
+        "shift" => 0x10,
+        "sleep" => 0x5f,
+        "space" => 0x20,
+        "tab" => 0x09,
+        "uparrow" => 0x26,
+        ";" => 0xba,
+        "=" => 0xbb,
+        "," => 0xbc,
+        "-" => 0xbd,
+        "." => 0xbe,
+        "/" => 0xbf,
+        "`" => 0xc0,
+        "[" => 0xdb,
+        "\\" => 0xdc,
+        "]" => 0xdd,
+        "'" => 0xde,
+        _ => return None,
+    })
+}
+
 /// Whether local mouse messages reach the session.
 pub(super) fn local_mouse_input_enabled(control: &Control) -> bool {
     let compatibility = control.compatibility.borrow();
@@ -462,10 +746,14 @@ fn toggle_relative_mouse(control: &Control, window: HWND) -> bool {
 
     // The pointer's absolute position stops tracking the local cursor, so drop pressed buttons first.
     control.release_input();
-    if let Err(error) = register_raw_mouse(window, RIDEV_NOLEGACY | RIDEV_CAPTUREMOUSE) {
-        tracing::debug!(?error, "Unable to capture the mouse for relative pointer input");
-        return false;
-    }
+    let raw_input = match RawMouseRegistration::acquire(window, RIDEV_NOLEGACY | RIDEV_CAPTUREMOUSE) {
+        Ok(registration) => registration,
+        Err(error) => {
+            tracing::debug!(?error, "Unable to capture the mouse for relative pointer input");
+            update_super_pan(control, window);
+            return false;
+        }
+    };
 
     let mut restore_position = POINT::default();
     let restore_position = unsafe { GetCursorPos(&mut restore_position) }
@@ -483,6 +771,7 @@ fn toggle_relative_mouse(control: &Control, window: HWND) -> bool {
     unsafe { ShowCursor(false) };
     trace_host_call("IMsTscAx::RelativeMouseCaptured");
     control.relative_mouse.borrow_mut().capture = Some(RelativeMouseCapture {
+        raw_input,
         restore_position,
         pressed: PointerRelFlags::empty(),
     });
@@ -497,10 +786,9 @@ pub(super) fn release_relative_mouse(control: &Control) {
     };
 
     send_relative_events(control, relative_releases(capture.pressed));
-    // UNTESTED: removing the registration restores legacy mouse messages for the whole host process, and
-    // releasing the clip and restoring the position give the user their cursor back where it was. Verify
-    // manually with a server that advertises relative mouse support.
-    if let Err(error) = register_raw_mouse(HWND(ptr::null_mut()), RIDEV_REMOVE) {
+    // UNTESTED: releasing the clip and restoring the position give the user their cursor back where it was.
+    // Verify manually with a server that advertises relative mouse support.
+    if let Err(error) = capture.raw_input.release() {
         tracing::debug!(?error, "Unable to release the relative pointer capture");
     }
     unsafe {
@@ -511,6 +799,7 @@ pub(super) fn release_relative_mouse(control: &Control) {
         }
     }
     trace_host_call("IMsTscAx::RelativeMouseReleased");
+    update_super_pan(control, control.compatibility.borrow().renderer_window);
     // mstscax reports mode changes of a live session, not the teardown of one.
     if control.state.get() == ConnectionState::Connected {
         control.fire_event_values(DISPID_ON_MOUSE_INPUT_MODE_CHANGED, vec![VariantValue::Bool(false)]);
@@ -518,8 +807,11 @@ pub(super) fn release_relative_mouse(control: &Control) {
 }
 
 /// Handles `WM_INPUT` while relative pointer input is active.
-pub(super) fn handle_raw_input(control: &Control, lparam: LPARAM) {
-    if control.relative_mouse.borrow().capture.is_none() || !local_mouse_input_enabled(control) {
+pub(super) fn handle_raw_input(control: &Control, window: HWND, lparam: LPARAM) {
+    update_super_pan(control, window);
+    if (control.relative_mouse.borrow().capture.is_none() && control.super_pan_raw_input.get().is_none())
+        || !local_mouse_input_enabled(control)
+    {
         return;
     }
 
@@ -538,7 +830,56 @@ pub(super) fn handle_raw_input(control: &Control, lparam: LPARAM) {
         return;
     }
 
-    let mouse = unsafe { input.data.mouse };
+    let mut client = RECT::default();
+    let mut position = POINT::default();
+    let viewport = (unsafe { GetClientRect(window, &mut client) }.is_ok()
+        && unsafe { GetCursorPos(&mut position) }.is_ok()
+        && unsafe { ScreenToClient(window, &mut position) }.as_bool())
+    .then_some((client, position));
+    handle_raw_mouse_report(control, viewport, unsafe { input.data.mouse });
+}
+
+fn handle_raw_mouse_report(
+    control: &Control,
+    viewport: Option<(RECT, POINT)>,
+    mouse: windows::Win32::UI::Input::RAWMOUSE,
+) {
+    if control.relative_mouse.borrow().capture.is_none() {
+        if super_pan_enabled(control)
+            && mouse.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0 == 0
+            && let Some((client, position)) = viewport
+            && let Some(frame) = control.frame.borrow().as_ref()
+        {
+            let (x, y, width, height) = control.frame_viewport(&client, frame.width, frame.height);
+            let factor = i64::from(
+                control
+                    .compatibility
+                    .borrow()
+                    .input_policy
+                    .super_pan_acceleration_factor,
+            );
+            let next_x = i64::from(-x) + i64::from(mouse.lLastX) * factor;
+            let next_y = i64::from(-y) + i64::from(mouse.lLastY) * factor;
+            let pan_x = (position.x == 0 && mouse.lLastX < 0 || position.x == client.right - 1 && 0 < mouse.lLastX)
+                && 0 <= next_x
+                && next_x <= i64::from(width - client.right);
+            let pan_y = (position.y == 0 && mouse.lLastY < 0 || position.y == client.bottom - 1 && 0 < mouse.lLastY)
+                && 0 <= next_y
+                && next_y <= i64::from(height - client.bottom);
+            if pan_x || pan_y {
+                control.super_pan_offset.set((
+                    if pan_x { next_x as i32 } else { (-x).max(0) },
+                    if pan_y { next_y as i32 } else { (-y).max(0) },
+                ));
+                let window = control.compatibility.borrow().renderer_window;
+                invalidate_renderer(window);
+                if let Some(position) = control.mouse_position(window, position.x, position.y) {
+                    control.apply_input([Operation::MouseMove(position)]);
+                }
+            }
+        }
+        return;
+    }
     let (button_flags, button_data) = unsafe {
         (
             u32::from(mouse.Anonymous.Anonymous.usButtonFlags),
@@ -714,37 +1055,43 @@ pub(super) unsafe extern "system" fn advanced_get_relative_mouse_mode(_this: *mu
     write_out(value, VARIANT_FALSE.0).map_or_else(|error| error.code(), |_| S_OK)
 }
 
-pub(super) unsafe extern "system" fn advanced_put_enable_super_pan(_this: *mut c_void, value: i16) -> HRESULT {
-    // The renderer scales or centers the remote desktop and never pans it.
-    if value == VARIANT_FALSE.0 {
-        S_OK
-    } else {
-        trace_host_call("E_NOTIMPL:AdvancedSettings::EnableSuperPan");
-        E_NOTIMPL
-    }
+pub(super) unsafe extern "system" fn advanced_put_enable_super_pan(this: *mut c_void, value: i16) -> HRESULT {
+    let enabled = match normalize_variant_bool(value) {
+        Ok(value) => value == VARIANT_TRUE.0,
+        Err(error) => return error.code(),
+    };
+    let object = unsafe { &*(this.cast::<AdvancedSettingsObject>()) };
+    let window = {
+        let mut settings = object.settings.borrow_mut();
+        if enabled && (settings.use_multimon || settings.remote_program_mode) {
+            return E_NOTIMPL;
+        }
+        settings.input_policy.super_pan_enabled = enabled;
+        settings.renderer_window
+    };
+    post_input_policy_update(window).map_or_else(|error| error.code(), |_| S_OK)
 }
 
-pub(super) unsafe extern "system" fn advanced_get_enable_super_pan(_this: *mut c_void, value: *mut i16) -> HRESULT {
-    write_out(value, VARIANT_FALSE.0).map_or_else(|error| error.code(), |_| S_OK)
+pub(super) unsafe extern "system" fn advanced_get_enable_super_pan(this: *mut c_void, value: *mut i16) -> HRESULT {
+    write_out(value, variant_bool_i16(input_policy(this).super_pan_enabled)).map_or_else(|error| error.code(), |_| S_OK)
 }
 
 pub(super) unsafe extern "system" fn advanced_put_super_pan_acceleration_factor(
-    _this: *mut c_void,
-    _value: u32,
+    this: *mut c_void,
+    value: u32,
 ) -> HRESULT {
-    trace_host_call("E_NOTIMPL:AdvancedSettings::SuperPanAccelerationFactor");
-    E_NOTIMPL
+    if value == 0 {
+        return E_INVALIDARG;
+    }
+    input_policy_mut(this, |policy| policy.super_pan_acceleration_factor = value.min(50));
+    S_OK
 }
 
 pub(super) unsafe extern "system" fn advanced_get_super_pan_acceleration_factor(
-    _this: *mut c_void,
+    this: *mut c_void,
     value: *mut u32,
 ) -> HRESULT {
-    if let Err(error) = write_out(value, DEFAULT_SUPER_PAN_ACCELERATION_FACTOR) {
-        return error.code();
-    }
-    trace_host_call("E_NOTIMPL:AdvancedSettings::SuperPanAccelerationFactor");
-    E_NOTIMPL
+    write_out(value, input_policy(this).super_pan_acceleration_factor).map_or_else(|error| error.code(), |_| S_OK)
 }
 
 /// The `IMsRdpExtendedSettings` properties that configure local input.
@@ -756,6 +1103,7 @@ enum InputExtendedProperty {
     DisableFullScreenHotkey,
     IgnoreClientSideMouseInput,
     IgnoreServerGeneratedMouseMoves,
+    KeyboardHookToggleShortcutEnabled,
 }
 
 impl InputExtendedProperty {
@@ -767,6 +1115,10 @@ impl InputExtendedProperty {
             ("DisableFullScreenHotkey", Self::DisableFullScreenHotkey),
             ("IgnoreClientSideMouseInput", Self::IgnoreClientSideMouseInput),
             ("IgnoreServerGeneratedMouseMoves", Self::IgnoreServerGeneratedMouseMoves),
+            (
+                "KeyboardHookToggleShortcutEnabled",
+                Self::KeyboardHookToggleShortcutEnabled,
+            ),
         ]
         .into_iter()
         .find_map(|(candidate, property)| name.eq_ignore_ascii_case(candidate).then_some(property))
@@ -781,6 +1133,7 @@ impl InputExtendedProperty {
             Self::IgnoreClientSideMouseInput => policy.ignore_client_mouse_input,
             // The control never moves the local cursor for server pointer position updates.
             Self::IgnoreServerGeneratedMouseMoves => true,
+            Self::KeyboardHookToggleShortcutEnabled => policy.keyboard_hook_toggle_enabled,
         }
     }
 
@@ -793,6 +1146,7 @@ impl InputExtendedProperty {
             Self::IgnoreClientSideMouseInput => policy.ignore_client_mouse_input = value,
             Self::IgnoreServerGeneratedMouseMoves if value => {}
             Self::IgnoreServerGeneratedMouseMoves => return Err(Error::from_hresult(E_NOTIMPL)),
+            Self::KeyboardHookToggleShortcutEnabled => policy.keyboard_hook_toggle_enabled = value,
         }
         Ok(())
     }
@@ -800,6 +1154,19 @@ impl InputExtendedProperty {
 
 /// Handles `IMsRdpExtendedSettings::put_Property` for the input properties; `None` for other names.
 pub(super) fn put_input_extended_property(control: &Control, name: &str, value: *mut VARIANT) -> Option<Result<()>> {
+    if name.eq_ignore_ascii_case("KeyboardHookToggleShortcutKey") {
+        return Some((|| {
+            if value.is_null() {
+                return Err(Error::from_hresult(E_POINTER));
+            }
+            let name = variant_string(unsafe { &*value }, ptr::null_mut())?;
+            let key = keyboard_hook_toggle_key(&name).ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
+            let mut compatibility = control.compatibility.borrow_mut();
+            compatibility.input_policy.keyboard_hook_toggle_key = key;
+            compatibility.keyboard_hook_toggle_key_name = name;
+            Ok(())
+        })());
+    }
     let property = InputExtendedProperty::from_name(name)?;
     if value.is_null() {
         return Some(Err(Error::from_hresult(E_POINTER)));
@@ -821,6 +1188,12 @@ pub(super) fn put_input_extended_property(control: &Control, name: &str, value: 
 
 /// Handles `IMsRdpExtendedSettings::get_Property` for the input properties; `None` for other names.
 pub(super) fn get_input_extended_property(control: &Control, name: &str, value: *mut VARIANT) -> Option<Result<()>> {
+    if name.eq_ignore_ascii_case("KeyboardHookToggleShortcutKey") {
+        return Some(write_out(
+            value,
+            variant_bstr(control.compatibility.borrow().keyboard_hook_toggle_key_name.clone()),
+        ));
+    }
     let property = InputExtendedProperty::from_name(name)?;
     let current = property.get(&control.compatibility.borrow().input_policy);
     trace_host_call("IMsRdpExtendedSettings::get_InputPolicy");
@@ -1250,6 +1623,739 @@ mod tests {
     }
 
     #[test]
+    fn extended_keyboard_toggle_matches_msrdpex_and_forwards_the_shortcut() {
+        // oracle: reference Devolutions/MsRdpEx@5b601f2f6d75:dll/ApiHooks.cpp and dll/RdpSettings.cpp.
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardState, SetKeyboardState};
+
+        struct KeyboardState([u8; 256]);
+        impl Drop for KeyboardState {
+            fn drop(&mut self) {
+                unsafe { SetKeyboardState(&self.0) }.expect("restore keyboard state");
+            }
+        }
+
+        let control: IMsRdpClient10 = Control::new().into();
+        let extended = control.cast::<IMsRdpExtendedSettings>().expect("extended settings");
+        let enabled = BSTR::from("KeyboardHookToggleShortcutEnabled");
+        let shortcut = BSTR::from("KeyboardHookToggleShortcutKey");
+        let mut value = VARIANT::default();
+        unsafe { extended.get_Property(enabled.as_ptr(), &mut value) }.expect("read toggle default");
+        assert!(!variant_bool(&value, ptr::null_mut()).expect("boolean default"));
+        value = VARIANT::default();
+        unsafe { extended.get_Property(shortcut.as_ptr(), &mut value) }.expect("read default shortcut");
+        assert_eq!(variant_string(&value, ptr::null_mut()).expect("key name"), "Space");
+
+        let control = unsafe { AsImpl::<Control>::as_impl(&control) };
+        control.compatibility.borrow_mut().allow_background_input = 1;
+        let mut original = KeyboardState([0; 256]);
+        unsafe { GetKeyboardState(&mut original.0) }.expect("save keyboard state");
+        let mut keys = [0; 256];
+        keys[usize::from(VK_CONTROL.0)] = 0x80;
+        keys[usize::from(VK_MENU.0)] = 0x80;
+        unsafe { SetKeyboardState(&keys) }.expect("hold Ctrl+Alt");
+        let window = HWND::default();
+        let press = |key| control.handle_activex_window_message(window, WM_KEYDOWN, WPARAM(key), LPARAM(0x0039_0001));
+
+        press(0x20);
+        assert_eq!(
+            control.compatibility.borrow().keyboard_hook_mode,
+            2,
+            "disabled by default"
+        );
+        let mut value = variant_bool_value(true);
+        unsafe { extended.put_Property(enabled.as_ptr(), &mut value) }.expect("enable toggle");
+        press(0x20);
+        assert_eq!(
+            control.compatibility.borrow().keyboard_hook_mode,
+            0,
+            "fullscreen-only mode becomes local"
+        );
+        assert!(
+            control.input_database.borrow().is_key_pressed(SPACE),
+            "the shortcut still reaches the session"
+        );
+        press(0x20);
+        assert_eq!(
+            control.compatibility.borrow().keyboard_hook_mode,
+            1,
+            "local mode becomes remote"
+        );
+        press(0x20);
+        assert_eq!(
+            control.compatibility.borrow().keyboard_hook_mode,
+            0,
+            "remote mode becomes local"
+        );
+
+        let mut value = variant_bstr("f12".to_owned());
+        unsafe { extended.put_Property(shortcut.as_ptr(), &mut value) }.expect("set case-insensitive key name");
+        press(0x20);
+        assert_eq!(
+            control.compatibility.borrow().keyboard_hook_mode,
+            0,
+            "old key no longer toggles"
+        );
+        keys[usize::from(VK_CONTROL.0)] = 0;
+        unsafe { SetKeyboardState(&keys) }.expect("release Ctrl");
+        press(0x7b);
+        assert_eq!(
+            control.compatibility.borrow().keyboard_hook_mode,
+            0,
+            "both modifiers are required"
+        );
+        keys[usize::from(VK_CONTROL.0)] = 0x80;
+        unsafe { SetKeyboardState(&keys) }.expect("hold Ctrl again");
+        press(0x7b);
+        assert_eq!(control.compatibility.borrow().keyboard_hook_mode, 1);
+    }
+
+    #[test]
+    fn background_input_controls_host_delivered_keys_without_focus() {
+        // oracle: spec Microsoft IMsTscAdvancedSettings::allowBackgroundInput, Property value.
+        let control = Control::new();
+        let mut object = advanced_settings_object(&control.compatibility);
+        let this = (&mut object as *mut AdvancedSettingsObject).cast::<c_void>();
+        let (sender, mut receiver) = RdpInputSender::channel(8);
+        *control.input_sender.borrow_mut() = Some(sender);
+        control.state.set(ConnectionState::Connected);
+        let key = Scancode::from_u8(false, 0x1e);
+        let window = HWND::default();
+        let key_data = LPARAM(0x001e_0001);
+
+        control.handle_activex_window_message(window, WM_KEYDOWN, WPARAM(0x41), key_data);
+        assert!(receiver.try_recv().is_err(), "unfocused input is disabled by default");
+        assert!(!control.input_database.borrow().is_key_pressed(key));
+
+        assert_eq!(unsafe { advanced_put_allow_background_input(this, 1) }, S_OK);
+        control.handle_activex_window_message(window, WM_KEYDOWN, WPARAM(0x41), key_data);
+        assert!(matches!(receiver.try_recv(), Ok(RdpInputEvent::FastPath(_))));
+        assert!(control.input_database.borrow().is_key_pressed(key));
+
+        control.handle_activex_window_message(window, WM_KILLFOCUS, WPARAM(0), LPARAM(0));
+        assert!(matches!(receiver.try_recv(), Ok(RdpInputEvent::FastPath(_))));
+        assert!(!control.input_database.borrow().is_key_pressed(key));
+
+        assert_eq!(unsafe { advanced_put_allow_background_input(this, 0) }, S_OK);
+        control.handle_activex_window_message(window, WM_KEYDOWN, WPARAM(0x41), key_data);
+        assert!(
+            receiver.try_recv().is_err(),
+            "disabling the property takes effect immediately"
+        );
+
+        assert_eq!(unsafe { advanced_put_allow_background_input(this, -1) }, S_OK);
+        control.handle_activex_window_message(window, WM_KEYDOWN, WPARAM(0x41), key_data);
+        assert!(matches!(receiver.try_recv(), Ok(RdpInputEvent::FastPath(_))));
+        assert_eq!(unsafe { advanced_put_allow_background_input(this, 0) }, S_OK);
+        control.handle_activex_window_message(window, WM_UPDATE_INPUT_POLICY, WPARAM(0), LPARAM(0));
+        assert!(
+            !control.input_database.borrow().is_key_pressed(key),
+            "disabling background input releases held keys"
+        );
+        assert!(matches!(receiver.try_recv(), Ok(RdpInputEvent::FastPath(_))));
+    }
+
+    #[test]
+    fn unfocused_top_edge_hover_reveals_the_connection_bar_without_forwarding_the_mouse() {
+        // oracle: spec Microsoft IMsTscAdvancedSettings::allowBackgroundInput governs remote input, not local connection bar UI.
+        let control = Control::new();
+        let (sender, mut receiver) = RdpInputSender::channel(8);
+        *control.input_sender.borrow_mut() = Some(sender);
+        control.state.set(ConnectionState::Connected);
+        let bar = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("create hidden connection bar");
+        control.connection_bar.set(bar);
+
+        control.handle_activex_window_message(HWND::default(), WM_MOUSEMOVE, WPARAM(0), LPARAM(0x0000_0010));
+        let revealed = control.connection_bar_visible.get();
+        control.connection_bar.set(HWND::default());
+        unsafe { DestroyWindow(bar) }.expect("destroy hidden connection bar");
+
+        assert!(revealed, "top-edge hover must reveal the auto-hidden connection bar");
+        assert!(receiver.try_recv().is_err(), "unfocused mouse input stays local");
+    }
+
+    #[test]
+    fn super_pan_com_setting_exposes_the_oversized_fullscreen_desktop() {
+        // oracle: spec Microsoft IMsRdpClientAdvancedSettings7::EnableSuperPan, oversized fullscreen desktop navigation.
+        let control = Control::new();
+        let mut object = advanced_settings_object(&control.compatibility);
+        let this = (&mut object as *mut AdvancedSettingsObject).cast::<c_void>();
+        let client = RECT {
+            left: 0,
+            top: 0,
+            right: 200,
+            bottom: 100,
+        };
+        assert_eq!(unsafe { advanced_put_enable_super_pan(this, VARIANT_TRUE.0) }, S_OK);
+        let mut enabled = VARIANT_FALSE.0;
+        assert_eq!(unsafe { advanced_get_enable_super_pan(this, &mut enabled) }, S_OK);
+        assert_eq!(enabled, VARIANT_TRUE.0);
+        assert_eq!(control.frame_viewport(&client, 400, 200), (-100, -50, 400, 200));
+        control.settings.borrow_mut().fullscreen = true;
+        assert_eq!(control.frame_viewport(&client, 400, 200), (0, 0, 400, 200));
+        assert_eq!(unsafe { advanced_put_enable_super_pan(this, VARIANT_FALSE.0) }, S_OK);
+        assert_eq!(control.frame_viewport(&client, 400, 200), (-100, -50, 400, 200));
+    }
+
+    #[test]
+    fn super_pan_scrolls_at_edges_without_reaching_past_the_desktop() {
+        // oracle: reference mstscax.dll 10.0.26100.8875 CUI::UISuperPan applies outward raw deltas times the factor.
+        let control = Control::new();
+        let mut object = advanced_settings_object(&control.compatibility);
+        let this = (&mut object as *mut AdvancedSettingsObject).cast::<c_void>();
+        assert_eq!(unsafe { advanced_put_enable_super_pan(this, VARIANT_TRUE.0) }, S_OK);
+        assert_eq!(unsafe { advanced_put_super_pan_acceleration_factor(this, 2) }, S_OK);
+        control.settings.borrow_mut().fullscreen = true;
+        *control.frame.borrow_mut() = Frame::new(400, 200, 1);
+        let client = RECT {
+            left: 0,
+            top: 0,
+            right: 200,
+            bottom: 100,
+        };
+        let report = |point, dx, dy| {
+            handle_raw_mouse_report(
+                &control,
+                Some((client, point)),
+                windows::Win32::UI::Input::RAWMOUSE {
+                    lLastX: dx,
+                    lLastY: dy,
+                    ..Default::default()
+                },
+            );
+        };
+        report(POINT { x: 199, y: 99 }, 10, 5);
+        assert_eq!(control.frame_viewport(&client, 400, 200), (-20, -10, 400, 200));
+        report(POINT { x: 100, y: 50 }, 10, 5);
+        assert_eq!(
+            control.frame_viewport(&client, 400, 200),
+            (-20, -10, 400, 200),
+            "interior motion does not pan"
+        );
+        report(POINT { x: 199, y: 99 }, -5, -5);
+        assert_eq!(
+            control.frame_viewport(&client, 400, 200),
+            (-20, -10, 400, 200),
+            "inward motion does not pan"
+        );
+        report(POINT { x: 199, y: 99 }, 10_000, 10_000);
+        let (_, _, width, height) = control.frame_viewport(&client, 400, 200);
+        let (x, y, _, _) = control.frame_viewport(&client, 400, 200);
+        assert!(0 <= x + width - client.right && 0 <= y + height - client.bottom);
+        report(POINT { x: 0, y: 0 }, -10, -5);
+        assert_eq!(control.frame_viewport(&client, 400, 200), (0, 0, 400, 200));
+    }
+
+    #[test]
+    fn super_pan_keeps_remote_pointer_coordinates_in_the_visible_viewport() {
+        // oracle: spec Microsoft IMsRdpClientAdvancedSettings7::EnableSuperPan; pixel coordinates are hand-derived.
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                unsafe { DestroyWindow(self.0) }.expect("destroy test renderer");
+            }
+        }
+        let window = TestWindow(
+            unsafe {
+                CreateWindowExW(
+                    Default::default(),
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP,
+                    0,
+                    0,
+                    200,
+                    100,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("create hidden renderer"),
+        );
+        let control = Control::new();
+        let (sender, mut receiver) = RdpInputSender::channel(4);
+        *control.input_sender.borrow_mut() = Some(sender);
+        *control.frame.borrow_mut() = Frame::new(400, 200, 1);
+        control.compatibility.borrow_mut().renderer_window = window.0;
+        control.compatibility.borrow_mut().input_policy.super_pan_enabled = true;
+        control.settings.borrow_mut().fullscreen = true;
+        let client = RECT {
+            left: 0,
+            top: 0,
+            right: 200,
+            bottom: 100,
+        };
+        handle_raw_mouse_report(
+            &control,
+            Some((client, POINT { x: 199, y: 99 })),
+            windows::Win32::UI::Input::RAWMOUSE {
+                lLastX: 10,
+                lLastY: 5,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            control.mouse_position(window.0, 199, 99),
+            Some(MousePosition { x: 209, y: 104 })
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(RdpInputEvent::FastPath(events))
+                if matches!(events.as_slice(), [FastPathInputEvent::MouseEvent(event)] if event.x_position == 209 && event.y_position == 104)
+        ));
+    }
+
+    #[test]
+    fn relative_capture_keeps_the_panned_viewport() {
+        let control = Control::new();
+        control.compatibility.borrow_mut().input_policy.super_pan_enabled = true;
+        control.settings.borrow_mut().fullscreen = true;
+        control.super_pan_offset.set((25, 10));
+        let client = RECT {
+            right: 200,
+            bottom: 100,
+            ..Default::default()
+        };
+        control.relative_mouse.borrow_mut().capture = Some(RelativeMouseCapture {
+            raw_input: RawMouseRegistration { token: 0 },
+            restore_position: None,
+            pressed: PointerRelFlags::empty(),
+        });
+        let viewport = control.frame_viewport(&client, 400, 200);
+        control.relative_mouse.borrow_mut().capture = None;
+        assert_eq!(viewport, (-25, -10, 400, 200));
+    }
+
+    #[test]
+    fn raw_mouse_registration_restores_live_owner_after_cross_thread_release() {
+        // oracle: RegisterRawInputDevices assigns one process-wide target for each raw input device.
+        use std::sync::mpsc;
+        use windows::Win32::UI::Input::{GetRegisteredRawInputDevices, RIDEV_INPUTSINK};
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        if std::env::var_os("IRONRDP_TEST_RAW_MOUSE_REGISTRATION_HANDOFF").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args([
+                    "--exact",
+                    "control::input_policy::tests::raw_mouse_registration_restores_live_owner_after_cross_thread_release",
+                ])
+                .env("IRONRDP_TEST_RAW_MOUSE_REGISTRATION_HANDOFF", "1")
+                .status()
+                .expect("run process-wide registration handoff test in isolation");
+            assert!(status.success());
+            return;
+        }
+
+        let host = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                -30_000,
+                -30_000,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("create host target");
+        register_raw_mouse(host, RIDEV_INPUTSINK).expect("register host input");
+
+        let (a_ready_sender, a_ready_receiver) = mpsc::channel();
+        let (a_release_command, a_release_receiver) = mpsc::channel();
+        let (a_release_acknowledged, a_acknowledged_receiver) = mpsc::channel();
+        let a = std::thread::spawn(move || {
+            let window = create_raw_input_test_window();
+            let registration =
+                RawMouseRegistration::acquire(window, Default::default()).expect("register first renderer");
+            a_ready_sender.send(window.0 as usize).expect("report first renderer");
+            a_release_receiver.recv().expect("wait for release");
+            registration.release().expect("release first renderer");
+            a_release_acknowledged.send(()).expect("report first release");
+            unsafe { DestroyWindow(window) }.expect("destroy first renderer");
+        });
+        let a_window = a_ready_receiver.recv().expect("first renderer is ready");
+
+        let (b_ready_sender, b_ready_receiver) = mpsc::channel();
+        let (b_release_command, b_release_receiver) = mpsc::channel();
+        let (b_release_acknowledged, b_acknowledged_receiver) = mpsc::channel();
+        let b = std::thread::spawn(move || {
+            let window = create_raw_input_test_window();
+            let registration =
+                RawMouseRegistration::acquire(window, Default::default()).expect("register second renderer");
+            b_ready_sender.send(window.0 as usize).expect("report second renderer");
+            b_release_receiver.recv().expect("wait for release");
+            registration.release().expect("release second renderer");
+            b_release_acknowledged.send(()).expect("report second release");
+            unsafe { DestroyWindow(window) }.expect("destroy second renderer");
+        });
+        let b_window = b_ready_receiver.recv().expect("second renderer is ready");
+        assert_ne!(a_window, b_window);
+        assert_raw_mouse_registration(HWND(b_window as *mut _), Default::default());
+
+        a_release_command.send(()).expect("release first renderer");
+        a_acknowledged_receiver.recv().expect("first renderer released");
+        assert_raw_mouse_registration(HWND(b_window as *mut _), Default::default());
+
+        b_release_command.send(()).expect("release second renderer");
+        b_acknowledged_receiver.recv().expect("second renderer released");
+        assert_raw_mouse_registration(host, RIDEV_INPUTSINK);
+
+        a.join().expect("first renderer thread");
+        b.join().expect("second renderer thread");
+        register_raw_mouse(HWND::default(), RIDEV_REMOVE).expect("remove isolated registration");
+        unsafe { DestroyWindow(host) }.expect("destroy host target");
+
+        fn create_raw_input_test_window() -> HWND {
+            unsafe {
+                CreateWindowExW(
+                    Default::default(),
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP,
+                    -30_000,
+                    -30_000,
+                    1,
+                    1,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("create renderer target")
+        }
+
+        fn assert_raw_mouse_registration(target: HWND, flags: windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS) {
+            let mut device = RAWINPUTDEVICE::default();
+            let mut count = 1;
+            assert_eq!(
+                unsafe {
+                    GetRegisteredRawInputDevices(Some(&mut device), &mut count, size_of::<RAWINPUTDEVICE>() as u32)
+                },
+                1,
+            );
+            assert_eq!(device.hwndTarget, target);
+            assert_eq!(device.dwFlags, flags);
+        }
+    }
+
+    #[test]
+    fn super_pan_registration_survives_input_cancel_and_resumes_after_reenable() {
+        // oracle: Microsoft EnableSuperPan documents edge panning; RegisterRawInputDevices documents process-wide registration ownership.
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+        use windows::Win32::UI::Input::{GetRegisteredRawInputDevices, RIDEV_INPUTSINK};
+        use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW};
+
+        if std::env::var_os("IRONRDP_TEST_SUPER_PAN_REGISTRATION").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args([
+                    "--exact",
+                    "control::input_policy::tests::super_pan_registration_survives_input_cancel_and_resumes_after_reenable",
+                ])
+                .env("IRONRDP_TEST_SUPER_PAN_REGISTRATION", "1")
+                .status()
+                .expect("run process-wide registration test in isolation");
+            assert!(status.success());
+            return;
+        }
+        let host = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                -30_000,
+                -30_000,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("create host target");
+        let renderer = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP | WS_VISIBLE,
+                -30_000,
+                -30_000,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("create renderer target");
+        unsafe { SetFocus(Some(renderer)) }.expect("focus isolated renderer");
+        register_raw_mouse(host, RIDEV_INPUTSINK).expect("register host input");
+        let control = Control::new();
+        control.compatibility.borrow_mut().renderer_window = renderer;
+        control.compatibility.borrow_mut().input_policy.super_pan_enabled = true;
+        control.settings.borrow_mut().fullscreen = true;
+        control.state.set(ConnectionState::Connected);
+
+        update_super_pan(&control, renderer);
+        assert_registration(renderer, windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS(0));
+        control.handle_activex_window_message(renderer, WM_CANCELMODE, WPARAM(0), LPARAM(0));
+        assert_registration(renderer, windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS(0));
+        control.handle_activex_window_message(renderer, WM_ENABLE, WPARAM(0), LPARAM(0));
+        assert_registration(host, RIDEV_INPUTSINK);
+        control.handle_activex_window_message(renderer, WM_ENABLE, WPARAM(1), LPARAM(0));
+        assert_registration(renderer, windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS(0));
+        // WM_SHOWWINDOW announces the hide before the visible style changes.
+        control.handle_activex_window_message(renderer, WM_SHOWWINDOW, WPARAM(0), LPARAM(0));
+        assert_registration(host, RIDEV_INPUTSINK);
+        control.handle_activex_window_message(renderer, WM_SHOWWINDOW, WPARAM(1), LPARAM(0));
+        assert_registration(host, RIDEV_INPUTSINK);
+        let mut refresh = MSG::default();
+        assert!(
+            unsafe {
+                PeekMessageW(
+                    &mut refresh,
+                    Some(renderer),
+                    WM_UPDATE_INPUT_POLICY,
+                    WM_UPDATE_INPUT_POLICY,
+                    PM_REMOVE,
+                )
+            }
+            .as_bool()
+        );
+        control.handle_activex_window_message(renderer, refresh.message, refresh.wParam, refresh.lParam);
+        assert_registration(renderer, windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS(0));
+
+        unsafe {
+            SetCapture(renderer);
+            SetFocus(None).expect("move focus away from the renderer");
+        }
+        control.handle_activex_window_message(renderer, WM_KILLFOCUS, WPARAM(0), LPARAM(0));
+        assert_ne!(unsafe { GetCapture() }, renderer);
+        assert_registration(host, RIDEV_INPUTSINK);
+        let _ = unsafe { SetFocus(Some(renderer)) };
+        assert_eq!(unsafe { GetFocus() }, renderer);
+        update_super_pan(&control, renderer);
+
+        release_super_pan(&control);
+        assert_registration(host, RIDEV_INPUTSINK);
+
+        update_super_pan(&control, renderer);
+        register_raw_mouse(host, windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS(0))
+            .expect("host takes registration back");
+        release_super_pan(&control);
+        assert_registration(host, windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS(0));
+        register_raw_mouse(HWND::default(), RIDEV_REMOVE).expect("remove isolated registration");
+        unsafe { DestroyWindow(renderer) }.expect("destroy renderer");
+        unsafe { DestroyWindow(host) }.expect("destroy host");
+        return;
+
+        fn assert_registration(target: HWND, flags: windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS) {
+            let mut device = RAWINPUTDEVICE::default();
+            let mut count = 1;
+            assert_eq!(
+                unsafe {
+                    GetRegisteredRawInputDevices(Some(&mut device), &mut count, size_of::<RAWINPUTDEVICE>() as u32)
+                },
+                1,
+            );
+            assert_eq!(device.hwndTarget, target);
+            assert_eq!(device.dwFlags, flags);
+        }
+    }
+
+    #[test]
+    fn changing_smart_sizing_posts_a_super_pan_policy_update() {
+        // oracle: spec Microsoft IMsRdpClientAdvancedSettings7::EnableSuperPan, oversized fullscreen navigation.
+        use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW};
+
+        let window = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("create hidden renderer");
+        let settings = Rc::new(RefCell::new(CompatibilitySettings::default()));
+        settings.borrow_mut().renderer_window = window;
+        settings.borrow_mut().smart_sizing = true;
+        settings.borrow_mut().input_policy.super_pan_enabled = true;
+        let mut object = advanced_settings_object(&settings);
+        let this = (&mut object as *mut AdvancedSettingsObject).cast::<c_void>();
+        assert_eq!(unsafe { advanced_put_smart_sizing(this, VARIANT_FALSE.0) }, S_OK);
+        let mut message = MSG::default();
+        assert!(
+            unsafe {
+                PeekMessageW(
+                    &mut message,
+                    Some(window),
+                    WM_UPDATE_INPUT_POLICY,
+                    WM_UPDATE_INPUT_POLICY,
+                    PM_REMOVE,
+                )
+            }
+            .as_bool(),
+            "input registration must update without another focus or geometry event"
+        );
+        unsafe { DestroyWindow(window) }.expect("destroy hidden renderer");
+    }
+
+    #[test]
+    fn super_pan_acceleration_factor_round_trips_and_caps_at_fifty() {
+        // oracle: reference mstscax.dll 10.0.26100.8875 rejects zero through COM and caps values above 50.
+        let settings = Rc::new(RefCell::new(CompatibilitySettings::default()));
+        let mut object = advanced_settings_object(&settings);
+        let this = (&mut object as *mut AdvancedSettingsObject).cast::<c_void>();
+        let mut factor = 0;
+        assert_eq!(
+            unsafe { advanced_get_super_pan_acceleration_factor(this, &mut factor) },
+            S_OK
+        );
+        assert_eq!(factor, 1);
+        assert_eq!(
+            unsafe { advanced_put_super_pan_acceleration_factor(this, 0) },
+            E_INVALIDARG
+        );
+        assert_eq!(
+            unsafe { advanced_get_super_pan_acceleration_factor(this, &mut factor) },
+            S_OK
+        );
+        assert_eq!(factor, 1);
+        for value in [1, 2, 50, 51, u32::MAX] {
+            assert_eq!(unsafe { advanced_put_super_pan_acceleration_factor(this, value) }, S_OK);
+            assert_eq!(
+                unsafe { advanced_get_super_pan_acceleration_factor(this, &mut factor) },
+                S_OK
+            );
+            assert_eq!(factor, value.min(50));
+        }
+        assert_eq!(
+            unsafe { advanced_get_super_pan_acceleration_factor(this, ptr::null_mut()) },
+            E_POINTER
+        );
+    }
+
+    #[test]
+    fn keyboard_toggle_rejects_unmapped_names_and_wrong_variant_types() {
+        // oracle: reference Devolutions/MsRdpEx@5b601f2f6d75:dll/KeyMaps.cpp defines the mapped key names.
+        let control: IMsRdpExtendedSettings = Control::new().into();
+        let key = BSTR::from("KeyboardHookToggleShortcutKey");
+        let enabled = BSTR::from("KeyboardHookToggleShortcutEnabled");
+        for name in [
+            "",
+            "None",
+            "PrintScreen",
+            "F0",
+            "F13",
+            "F01",
+            "space\0ignored",
+            "NumPad_Enter",
+            "unknown",
+        ] {
+            let mut value = variant_bstr(name.to_owned());
+            assert_eq!(
+                unsafe { control.put_Property(key.as_ptr(), &mut value) }
+                    .expect_err("unmapped shortcut")
+                    .code(),
+                E_INVALIDARG,
+                "{name:?}",
+            );
+        }
+        let mut value = variant_bool_value(true);
+        assert_eq!(
+            unsafe { control.put_Property(key.as_ptr(), &mut value) }
+                .expect_err("key must be a BSTR")
+                .code(),
+            DISP_E_TYPEMISMATCH,
+        );
+        let mut value = variant_bstr("space".to_owned());
+        assert_eq!(
+            unsafe { control.put_Property(enabled.as_ptr(), &mut value) }
+                .expect_err("enabled must be a BOOL")
+                .code(),
+            DISP_E_TYPEMISMATCH,
+        );
+        assert_eq!(
+            unsafe { control.put_Property(key.as_ptr(), ptr::null_mut()) }
+                .expect_err("null input")
+                .code(),
+            E_POINTER,
+        );
+        assert_eq!(
+            unsafe { control.get_Property(key.as_ptr(), ptr::null_mut()) }
+                .expect_err("null output")
+                .code(),
+            E_POINTER,
+        );
+        let mut value = VARIANT::default();
+        unsafe { control.get_Property(key.as_ptr(), &mut value) }.expect("failed writes preserve the key");
+        assert_eq!(variant_string(&value, ptr::null_mut()).expect("BSTR"), "Space");
+    }
+
+    #[test]
+    fn super_pan_rejects_invalid_flags_and_unsupported_session_modes() {
+        // oracle: spec Microsoft IMsRdpClientAdvancedSettings7::EnableSuperPan, VARIANT_BOOL and single-desktop limits.
+        let settings = Rc::new(RefCell::new(CompatibilitySettings::default()));
+        let mut object = advanced_settings_object(&settings);
+        let this = (&mut object as *mut AdvancedSettingsObject).cast::<c_void>();
+        assert_eq!(unsafe { advanced_put_enable_super_pan(this, 1) }, E_INVALIDARG);
+        assert_eq!(
+            unsafe { advanced_get_enable_super_pan(this, ptr::null_mut()) },
+            E_POINTER
+        );
+        settings.borrow_mut().use_multimon = true;
+        assert_eq!(
+            unsafe { advanced_put_enable_super_pan(this, VARIANT_TRUE.0) },
+            E_NOTIMPL
+        );
+        assert_eq!(unsafe { advanced_put_enable_super_pan(this, VARIANT_FALSE.0) }, S_OK);
+        settings.borrow_mut().use_multimon = false;
+        settings.borrow_mut().remote_program_mode = true;
+        assert_eq!(
+            unsafe { advanced_put_enable_super_pan(this, VARIANT_TRUE.0) },
+            E_NOTIMPL
+        );
+        let mut enabled = VARIANT_TRUE.0;
+        assert_eq!(unsafe { advanced_get_enable_super_pan(this, &mut enabled) }, S_OK);
+        assert_eq!(enabled, VARIANT_FALSE.0);
+    }
+
+    #[test]
     fn unsupported_input_settings_accept_only_the_value_ironrdp_implements() {
         let settings = Rc::new(RefCell::new(CompatibilitySettings::default()));
         let mut object = advanced_settings_object(&settings);
@@ -1269,15 +2375,6 @@ mod tests {
             unsafe { advanced_put_relative_mouse_mode(this, VARIANT_TRUE.0) },
             E_NOTIMPL
         );
-        assert_eq!(unsafe { advanced_put_enable_super_pan(this, VARIANT_FALSE.0) }, S_OK);
-        assert_eq!(
-            unsafe { advanced_put_enable_super_pan(this, VARIANT_TRUE.0) },
-            E_NOTIMPL
-        );
-        assert_eq!(
-            unsafe { advanced_put_super_pan_acceleration_factor(this, 2) },
-            E_NOTIMPL
-        );
 
         let mut value = 0;
         assert_eq!(unsafe { advanced_get_sas_sequence(this, &mut value) }, S_OK);
@@ -1289,12 +2386,6 @@ mod tests {
         let mut flag = VARIANT_TRUE.0;
         assert_eq!(unsafe { advanced_get_relative_mouse_mode(this, &mut flag) }, S_OK);
         assert_eq!(flag, VARIANT_FALSE.0);
-        let mut factor = 0;
-        assert_eq!(
-            unsafe { advanced_get_super_pan_acceleration_factor(this, &mut factor) },
-            E_NOTIMPL
-        );
-        assert_eq!(factor, DEFAULT_SUPER_PAN_ACCELERATION_FACTOR);
     }
 
     #[implement(IDispatch)]
