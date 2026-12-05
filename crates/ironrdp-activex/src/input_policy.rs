@@ -1672,6 +1672,41 @@ mod tests {
     }
 
     #[test]
+    fn unfocused_top_edge_hover_reveals_the_connection_bar_without_forwarding_the_mouse() {
+        // oracle: spec Microsoft IMsTscAdvancedSettings::allowBackgroundInput governs remote input, not local connection bar UI.
+        let control = Control::new();
+        let (sender, mut receiver) = RdpInputSender::channel(8);
+        *control.input_sender.borrow_mut() = Some(sender);
+        control.state.set(ConnectionState::Connected);
+        let bar = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("create hidden connection bar");
+        control.connection_bar.set(bar);
+
+        control.handle_activex_window_message(HWND::default(), WM_MOUSEMOVE, WPARAM(0), LPARAM(0x0000_0010));
+        let revealed = control.connection_bar_visible.get();
+        control.connection_bar.set(HWND::default());
+        unsafe { DestroyWindow(bar) }.expect("destroy hidden connection bar");
+
+        assert!(revealed, "top-edge hover must reveal the auto-hidden connection bar");
+        assert!(receiver.try_recv().is_err(), "unfocused mouse input stays local");
+    }
+
+    #[test]
     fn super_pan_com_setting_exposes_the_oversized_fullscreen_desktop() {
         // oracle: spec Microsoft IMsRdpClientAdvancedSettings7::EnableSuperPan, oversized fullscreen desktop navigation.
         let control = Control::new();
