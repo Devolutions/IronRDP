@@ -161,6 +161,8 @@ impl CompleteData {
 
     fn clear(&mut self) {
         self.total_size = None;
-        self.data.clear();
+        // Release the allocation: a rejected partial message can be tens of MiB, and
+        // keeping it would let a peer pin that memory for the rest of the session.
+        self.data = Vec::new();
     }
 }
