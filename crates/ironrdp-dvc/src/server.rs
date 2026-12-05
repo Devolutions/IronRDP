@@ -17,7 +17,9 @@ use crate::pdu::{
     CapabilitiesRequestPdu, CapsVersion, ClosePdu, CreateRequestPdu, CreationStatus, DrdynvcClientPdu,
     DrdynvcServerPdu, SoftSyncChannelList, SoftSyncRequestPdu, SoftSyncTunnelType,
 };
-use crate::{CompleteData, DvcProcessor, DynamicChannelMut, DynamicChannelRef, encode_dvc_messages};
+use crate::{
+    CompleteData, DEFAULT_MAX_MESSAGE_SIZE, DvcProcessor, DynamicChannelMut, DynamicChannelRef, encode_dvc_messages,
+};
 
 pub trait DvcServerProcessor: DvcProcessor {
     /// Invoked when the client declines a server-initiated `Create Request` PDU.
@@ -134,8 +136,9 @@ impl DynamicChannel {
         Self {
             state,
             processor,
-            // `DrdynvcServer::process_data` enforces `max_message_size` so oversized data closes only this channel.
-            complete_data: CompleteData::new(None),
+            // `DrdynvcServer::process_data` enforces the limit, with its default, so oversized data closes only this channel.
+            // A declared total over it never reaches `CompleteData`, so the reassembly buffer stays bounded by it.
+            complete_data: CompleteData::new(Some(usize::MAX)),
             channel_id,
         }
     }
@@ -189,6 +192,8 @@ impl DrdynvcServer {
     }
 
     /// Bounds the messages of each dynamic channel whose processor sets no limit of its own.
+    ///
+    /// Without this, [`DEFAULT_MAX_MESSAGE_SIZE`] applies; pass a larger value to accept bigger messages.
     ///
     /// A message larger than `max_message_size` closes its channel, as [`DvcProcessor::max_message_size`] does for one
     /// channel; a declared length over it does so before any fragment is kept.
@@ -479,7 +484,12 @@ impl DrdynvcServer {
             debug!(?channel_id, ?c.state, "Invalid channel state");
             return Err(pdu_other_err!("invalid channel state"));
         }
-        let max_message_size = c.processor.max_message_size().or(server_max_message_size);
+        let max_message_size = Some(
+            c.processor
+                .max_message_size()
+                .or(server_max_message_size)
+                .unwrap_or(DEFAULT_MAX_MESSAGE_SIZE),
+        );
         let declared_length = match &data {
             crate::pdu::DrdynvcDataPdu::DataFirst(first) => Some(first.length()),
             crate::pdu::DrdynvcDataPdu::DataFirstCompressed(first) => Some(first.length()),
