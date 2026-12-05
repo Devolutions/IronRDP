@@ -8,10 +8,11 @@ use tracing::{debug, trace};
 use windows::Win32::Foundation::{SEC_E_OK, SEC_I_COMPLETE_AND_CONTINUE, SEC_I_COMPLETE_NEEDED, SEC_I_CONTINUE_NEEDED};
 use windows::Win32::Security::Authentication::Identity::{
     AcquireCredentialsHandleW, CompleteAuthToken, DecryptMessage, DeleteSecurityContext, EncryptMessage,
-    FreeCredentialsHandle, ISC_REQ_CONFIDENTIALITY, ISC_REQ_FLAGS, ISC_REQ_INTEGRITY, ISC_REQ_MUTUAL_AUTH,
-    ISC_REQ_USE_SESSION_KEY, ISC_RET_CONFIDENTIALITY, ISC_RET_INTEGRITY, InitializeSecurityContextW,
-    QueryContextAttributesW, SECBUFFER_DATA, SECBUFFER_EMPTY, SECBUFFER_TOKEN, SECBUFFER_VERSION, SECPKG_ATTR_SIZES,
-    SECPKG_CRED_OUTBOUND, SECURITY_NATIVE_DREP, SecBuffer, SecBufferDesc, SecPkgContext_Sizes,
+    FreeContextBuffer, FreeCredentialsHandle, ISC_REQ_CONFIDENTIALITY, ISC_REQ_FLAGS, ISC_REQ_INTEGRITY,
+    ISC_REQ_MUTUAL_AUTH, ISC_REQ_USE_SESSION_KEY, ISC_RET_CONFIDENTIALITY, ISC_RET_INTEGRITY,
+    InitializeSecurityContextW, QueryContextAttributesW, SECBUFFER_DATA, SECBUFFER_EMPTY, SECBUFFER_TOKEN,
+    SECBUFFER_VERSION, SECPKG_ATTR_NEGOTIATION_INFO, SECPKG_ATTR_SIZES, SECPKG_CRED_OUTBOUND, SECURITY_NATIVE_DREP,
+    SecBuffer, SecBufferDesc, SecPkgContext_NegotiationInfoW, SecPkgContext_Sizes,
 };
 use windows::Win32::Security::Credentials::SecHandle;
 use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
@@ -39,11 +40,12 @@ impl PduHint for CredsspTsRequestHint {
     }
 }
 
+/// Returns whether the exchange authenticated with Kerberos.
 pub(super) async fn perform<S>(
     framed: &mut Framed<S>,
     server_name: ServerName,
     server_public_key: &[u8],
-) -> ConnectorResult<()>
+) -> ConnectorResult<bool>
 where
     S: FramedRead + FramedWrite,
 {
@@ -67,7 +69,7 @@ where
             .map_err(|error| custom_err!("write native CredSSP request", error))?;
 
         if sequence.is_finished() {
-            return Ok(());
+            return Ok(sequence.security.kerberos);
         }
 
         let response = framed
@@ -220,6 +222,7 @@ struct NativeSecurityContext {
     target_name: Vec<u16>,
     sizes: Option<SecPkgContext_Sizes>,
     security_trailer_length: Option<usize>,
+    kerberos: bool,
 }
 
 struct InitializeStep {
@@ -252,6 +255,7 @@ impl NativeSecurityContext {
             target_name: target_name.encode_utf16().chain(core::iter::once(0)).collect(),
             sizes: None,
             security_trailer_length: None,
+            kerberos: false,
         })
     }
 
@@ -345,6 +349,7 @@ impl NativeSecurityContext {
                 ));
             }
             self.query_sizes()?;
+            self.kerberos = self.query_kerberos()?;
         }
         trace!(continue_needed, output_length, "Advanced native Negotiate context");
         Ok(InitializeStep {
@@ -374,6 +379,37 @@ impl NativeSecurityContext {
             .map_err(|error| custom_err!("query current Windows security context sizes", error))?;
         self.sizes = Some(sizes);
         Ok(())
+    }
+
+    /// Reports whether Negotiate selected Kerberos rather than NTLM.
+    fn query_kerberos(&self) -> ConnectorResult<bool> {
+        // MS-RPCE 2.2.1.1.7: RPC_C_AUTHN_GSS_KERBEROS.
+        const RPC_C_AUTHN_GSS_KERBEROS: u16 = 16;
+
+        let context = self
+            .context
+            .as_ref()
+            .ok_or_else(|| general_err!("native Negotiate context is missing"))?;
+        let mut info = SecPkgContext_NegotiationInfoW::default();
+        // SAFETY: `info` is the correct output structure for SECPKG_ATTR_NEGOTIATION_INFO.
+        unsafe {
+            QueryContextAttributesW(
+                context,
+                SECPKG_ATTR_NEGOTIATION_INFO,
+                core::ptr::addr_of_mut!(info).cast(),
+            )
+        }
+        .map_err(|error| custom_err!("query current Windows security package", error))?;
+        if info.PackageInfo.is_null() {
+            return Err(general_err!("native Negotiate did not report its security package"));
+        }
+        // SAFETY: SSPI returned a non-null package description that stays valid until freed below.
+        let rpc_id = unsafe { (*info.PackageInfo).wRPCID };
+        // SAFETY: SSPI allocated `PackageInfo` for this query and nothing else references it.
+        if let Err(error) = unsafe { FreeContextBuffer(info.PackageInfo.cast()) } {
+            debug!(%error, "Failed to free the native Negotiate package description");
+        }
+        Ok(rpc_id == RPC_C_AUTHN_GSS_KERBEROS)
     }
 
     fn encrypt(&mut self, plaintext: &[u8], sequence: u32) -> ConnectorResult<Vec<u8>> {

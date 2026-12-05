@@ -168,6 +168,14 @@ impl TextInputArea {
 
 #[derive(Debug)]
 pub enum RdpOutputEvent {
+    /// Authentication used by this connection, sent before `Connected` or `AutoReconnected`.
+    ///
+    /// `certificate` indicates negotiated TLS-based security, not client-certificate authentication.
+    /// `kerberos` indicates a successfully completed Kerberos CredSSP exchange.
+    Authentication {
+        certificate: bool,
+        kerberos: bool,
+    },
     /// Connection negotiation and activation have completed.
     Connected,
     /// The Input Capability Set flags the server advertised for the current activation.
@@ -1730,6 +1738,17 @@ impl RdpClient {
                     break;
                 }
             };
+
+            if !self
+                .send_output_event(RdpOutputEvent::Authentication {
+                    certificate: !connection_result.selected_protocol.is_standard_rdp_security(),
+                    kerberos: connection_result.kerberos_authenticated,
+                })
+                .await
+            {
+                self.emit_user_initiated_termination();
+                break;
+            }
 
             if !send_connect_time_network_characteristics(
                 &self.output_event_sender,

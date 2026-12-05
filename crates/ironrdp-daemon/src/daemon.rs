@@ -2557,6 +2557,7 @@ async fn consume_output(
         let mut guard = live.lock().expect("session live state poisoned");
         let previous = guard.state;
         let rail_changed = match event {
+            RdpOutputEvent::Authentication { .. } => false,
             RdpOutputEvent::Connected => {
                 // A `Connected` that ends an automatic reconnect means the server rejected the cookie and logged on
                 // afresh, so the facts from before belong to a session this connection didn't return to.
