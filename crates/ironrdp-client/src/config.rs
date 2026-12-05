@@ -2501,6 +2501,7 @@ impl ConfigBuilder {
                         "gateway credential source Prompt requires an unavailable interactive credential prompt provider"
                     );
                 }
+                Some(GatewayCredentialsSource::SmartCard) if self.gateway_smart_card.is_some() => {}
                 Some(GatewayCredentialsSource::SmartCard) => {
                     anyhow::bail!(
                         "gateway credential source SmartCard requires an unavailable smart-card credential provider"

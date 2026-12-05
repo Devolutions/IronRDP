@@ -270,8 +270,12 @@ fn vmconnect_current_user_rejects_rdcleanpath() {
 
 #[test]
 fn gateway_smart_card_replaces_gateway_password() {
+    use ironrdp_cfg::GatewayCredentialsSource;
     use ironrdp_client::config::{MissingField, TransportKind};
 
+    // oracle: explicit smart-card credentials make the SmartCard source valid.
+    let mut properties = ironrdp_propertyset::PropertySet::new();
+    properties.set_gateway_credentials_source(GatewayCredentialsSource::SmartCard);
     let smart_card = ironrdp_mstsgu::GwSmartCardCredentials {
         username: "user@example.test".to_owned(),
         pin: "1234".to_owned(),
@@ -292,6 +296,8 @@ fn gateway_smart_card_replaces_gateway_password() {
             .with_platform(MajorPlatformType::WINDOWS)
             .with_client_name("client")
             .with_transport(transport)
+            .with_property_set(&properties)
+            .expect("valid smart-card gateway source")
             .with_gateway_smart_card(smart_card.clone())
     };
 

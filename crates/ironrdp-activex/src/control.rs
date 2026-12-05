@@ -11189,7 +11189,7 @@ impl Control {
                 &mut username,
                 &mut pin,
                 None,
-                CREDUI_FLAGS_REQUIRE_SMARTCARD | CREDUI_FLAGS_ALWAYS_SHOW_UI | CREDUI_FLAGS_DO_NOT_PERSIST,
+                CREDUI_FLAGS_REQUIRE_SMARTCARD | CREDUI_FLAGS_DO_NOT_PERSIST,
             )
         };
 
