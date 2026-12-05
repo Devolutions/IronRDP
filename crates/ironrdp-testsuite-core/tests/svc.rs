@@ -709,6 +709,66 @@ fn static_channel_decompresses_chunks_before_reassembly() {
 }
 
 #[test]
+fn static_channel_invokes_decompressor_for_flush_only_chunks() {
+    let mut channel = StaticVirtualChannel::new(ContextChannel::new(Some(7), None));
+    let mut calls = Vec::new();
+    let mut decompress = |chunk: &[u8], flags: ChannelControlFlags| {
+        calls.push(flags);
+        Ok(chunk.to_vec())
+    };
+
+    let reply = channel
+        .process_with_decompression(
+            &channel_chunk(
+                b"before",
+                6,
+                ChannelControlFlags::FLAG_FIRST
+                    | ChannelControlFlags::FLAG_LAST
+                    | ChannelControlFlags::PACKET_COMPRESSED,
+            ),
+            &mut decompress,
+        )
+        .expect("a compressed chunk should be accepted");
+    assert_eq!(reply.len(), 1);
+
+    let reply = channel
+        .process_with_decompression(
+            &channel_chunk(
+                b"reset",
+                5,
+                ChannelControlFlags::FLAG_FIRST | ChannelControlFlags::FLAG_LAST | ChannelControlFlags::PACKET_FLUSHED,
+            ),
+            &mut decompress,
+        )
+        .expect("a flush-only chunk should be accepted");
+    assert_eq!(reply.len(), 1);
+
+    let reply = channel
+        .process_with_decompression(
+            &channel_chunk(
+                b"after",
+                5,
+                ChannelControlFlags::FLAG_FIRST
+                    | ChannelControlFlags::FLAG_LAST
+                    | ChannelControlFlags::PACKET_COMPRESSED,
+            ),
+            &mut decompress,
+        )
+        .expect("a compressed chunk after the flush should be accepted");
+    assert_eq!(reply.len(), 1);
+
+    assert_eq!(
+        delivered(&channel),
+        &[(7, b"before".to_vec()), (7, b"reset".to_vec()), (7, b"after".to_vec())]
+    );
+    assert_eq!(calls.len(), 3, "the flush-only chunk must reach the decompressor");
+    assert!(calls[0].contains(ChannelControlFlags::PACKET_COMPRESSED));
+    assert!(calls[1].contains(ChannelControlFlags::PACKET_FLUSHED));
+    assert!(!calls[1].contains(ChannelControlFlags::PACKET_COMPRESSED));
+    assert!(calls[2].contains(ChannelControlFlags::PACKET_COMPRESSED));
+}
+
+#[test]
 fn static_channel_chunks_show_protocol_header_only_when_requested() {
     // Windows drops multi-chunk RDPDR PDUs that carry CHANNEL_FLAG_SHOW_PROTOCOL, so chunking
     // must not add it on its own.

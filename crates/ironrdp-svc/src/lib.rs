@@ -187,12 +187,12 @@ impl StaticVirtualChannel {
         self.process_inner(payload, None)
     }
 
-    /// Processes a payload, decompressing each compressed chunk with `decompress`
-    /// before reassembly.
+    /// Processes a payload, decompressing each compressed or history-resetting chunk with
+    /// `decompress` before reassembly.
     ///
     /// `decompress` receives the chunk's bytes and its Channel PDU Header flags, and
-    /// returns the uncompressed chunk. It is called only for chunks carrying
-    /// CHANNEL_PACKET_COMPRESSED.
+    /// returns the uncompressed chunk. It is called for chunks carrying
+    /// CHANNEL_PACKET_COMPRESSED or CHANNEL_PACKET_FLUSHED.
     pub fn process_with_decompression<F>(&mut self, payload: &[u8], mut decompress: F) -> PduResult<Vec<SvcMessage>>
     where
         F: FnMut(&[u8], ChannelControlFlags) -> Result<Vec<u8>, &'static str>,
@@ -461,7 +461,8 @@ impl ChunkProcessor {
         let header: ironrdp_pdu::rdp::vc::ChannelPduHeader = decode_cursor(&mut cursor)?;
         let chunk = cursor.remaining();
         let compressed = header.flags.contains(ChannelControlFlags::PACKET_COMPRESSED);
-        let decompress_applied = compressed && decompress.is_some();
+        let flush = header.flags.contains(ChannelControlFlags::PACKET_FLUSHED);
+        let decompress_applied = (compressed || flush) && decompress.is_some();
         let chunk = if decompress_applied {
             let decompress = decompress.as_mut().expect("decompressor presence checked");
             Cow::Owned(decompress(chunk, header.flags).map_err(|description| {
