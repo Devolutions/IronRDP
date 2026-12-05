@@ -4018,7 +4018,7 @@ unsafe extern "system" fn advanced_get_network_connection_type(this: *mut c_void
 }
 
 /// The HRESULT mstscax returns when a property is read through an accessor of a different type.
-const MSTSCAX_PROPERTY_TYPE_MISMATCH: HRESULT = HRESULT(0x8345_000A_u32 as i32);
+const MSTSCAX_PROPERTY_TYPE_MISMATCH: HRESULT = HRESULT(0x8345_000Au32 as i32);
 
 // IronRDP always advertises network characteristics detection and runs the full protocol, and the server
 // decodes and renders video, so these settings never change the connection.
@@ -4063,7 +4063,7 @@ unsafe extern "system" fn advanced_put_video_playback_mode(this: *mut c_void, va
     if settings.connection_settings_sealed {
         return E_FAIL;
     }
-    if !(value <= 2) {
+    if !(0..=2).contains(&value) {
         return E_INVALIDARG;
     }
     settings.video_playback_mode = value;
