@@ -303,15 +303,11 @@ impl FormatList<'_> {
             })
         } else {
             let mut buffer = vec![0u8; Self::SHORT_FORMAT_SIZE * formats.len()];
-            for (idx, format) in formats.iter().enumerate() {
-                let mut cursor = WriteCursor::new(&mut buffer[idx * Self::SHORT_FORMAT_SIZE..]);
+            for (entry, format) in buffer.chunks_exact_mut(Self::SHORT_FORMAT_SIZE).zip(formats) {
+                let mut cursor = WriteCursor::new(entry);
                 cursor.write_u32(format.id.value());
-                write_string_to_cursor(
-                    &mut cursor,
-                    format.name.as_ref().map(|name| name.value()).unwrap_or_default(),
-                    charset,
-                    true,
-                )?;
+                let name = format.name.as_ref().map(|name| name.value()).unwrap_or_default();
+                write_string_to_cursor(&mut cursor, truncate_short_format_name(name, charset), charset, true)?;
             }
 
             Ok(Self {
@@ -402,6 +398,29 @@ impl FormatList<'_> {
             Ok(formats)
         }
     }
+}
+
+/// The longest prefix of `name` that fits a short format name's 32 bytes with its null
+/// terminator, cut between characters: a name that does not fit MUST be truncated
+/// ([MS-RDPECLIP] 2.2.3.1.1.1).
+fn truncate_short_format_name(name: &str, charset: CharacterSet) -> &str {
+    const NAME_SIZE: usize = 32;
+    // Encoded sizes in bytes, starting with the terminator's.
+    let mut size = match charset {
+        CharacterSet::Ansi => 1,
+        CharacterSet::Unicode => 2,
+    };
+    for (index, c) in name.char_indices() {
+        size += match charset {
+            CharacterSet::Ansi => c.len_utf8(),
+            CharacterSet::Unicode => 2 * c.len_utf16(),
+        };
+        if size > NAME_SIZE {
+            // `char_indices` yields character boundaries, where `get` always succeeds.
+            return name.get(..index).unwrap_or_default();
+        }
+    }
+    name
 }
 
 impl<'de> Decode<'de> for FormatList<'de> {
