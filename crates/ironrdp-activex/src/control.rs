@@ -1653,6 +1653,10 @@ struct CompatibilitySettings {
     keyboard_functional_keys_count: u32,
     keyboard_layout: u32,
     network_connection_type: ConnectionType,
+    /// `ClientProtocolSpec`, stored for the host; IronRDP always runs the full protocol.
+    client_protocol_spec: i32,
+    /// `VideoPlaybackMode`, stored for the host; video is always decoded and rendered on the server.
+    video_playback_mode: u32,
     keyboard_hook_mode: i32,
     input_policy: InputPolicy,
     zoom_level: i32,
@@ -1750,7 +1754,10 @@ impl Default for CompatibilitySettings {
             keyboard_subtype: 0,
             keyboard_functional_keys_count: 12,
             keyboard_layout: 0,
-            network_connection_type: ConnectionType::Lan,
+            network_connection_type: ConnectionType::Autodetect,
+            // mstscax defaults.
+            client_protocol_spec: 0,
+            video_playback_mode: 1,
             keyboard_hook_mode: 2,
             input_policy: InputPolicy::default(),
             zoom_level: 100,
@@ -2522,35 +2529,6 @@ advanced_settings_stubs!(
     (189, advanced_settings_stub_189),
     (190, advanced_settings_stub_190),
 );
-
-macro_rules! advanced_put_not_implemented {
-    ($(($slot:literal, $name:ident, $value:ty)),+ $(,)?) => {
-        $(
-            unsafe extern "system" fn $name(_this: *mut c_void, _value: $value) -> HRESULT {
-                trace_host_call(concat!("E_NOTIMPL:AdvancedSettings::slot_", stringify!($slot)));
-                E_NOTIMPL
-            }
-        )+
-    };
-}
-
-macro_rules! advanced_get_not_implemented {
-    ($(($slot:literal, $name:ident, $value:ty)),+ $(,)?) => {
-        $(
-            unsafe extern "system" fn $name(_this: *mut c_void, value: *mut $value) -> HRESULT {
-                if let Err(error) = write_out(value, <$value>::default()) {
-                    return error.code();
-                }
-                trace_host_call(concat!("E_NOTIMPL:AdvancedSettings::slot_", stringify!($slot)));
-                E_NOTIMPL
-            }
-        )+
-    };
-}
-
-advanced_put_not_implemented!((173, advanced_put_video_playback_mode, u32),);
-
-advanced_get_not_implemented!((174, advanced_get_video_playback_mode, u32),);
 
 unsafe extern "system" fn advanced_put_pcb(this: *mut c_void, value: Bstr) -> HRESULT {
     let object = unsafe { &*(this.cast::<AdvancedSettingsObject>()) };
@@ -4019,11 +3997,15 @@ unsafe extern "system" fn advanced_get_redirect_directx(_this: *mut c_void, valu
 }
 
 unsafe extern "system" fn advanced_put_network_connection_type(this: *mut c_void, value: u32) -> HRESULT {
+    let object = unsafe { &*(this.cast::<AdvancedSettingsObject>()) };
+    let mut settings = object.settings.borrow_mut();
+    if settings.connection_settings_sealed {
+        return E_FAIL;
+    }
     let Some(connection_type) = u8::try_from(value).ok().and_then(ConnectionType::from_specified) else {
         return E_INVALIDARG;
     };
-    let object = unsafe { &*(this.cast::<AdvancedSettingsObject>()) };
-    object.settings.borrow_mut().network_connection_type = connection_type;
+    settings.network_connection_type = connection_type;
     S_OK
 }
 
@@ -4035,32 +4017,65 @@ unsafe extern "system" fn advanced_get_network_connection_type(this: *mut c_void
     write_out(value, u32::from(connection_type)).map_or_else(|error| error.code(), |_| S_OK)
 }
 
-unsafe extern "system" fn advanced_put_bandwidth_detection(_this: *mut c_void, _value: i16) -> HRESULT {
+/// The HRESULT mstscax returns when a property is read through an accessor of a different type.
+const MSTSCAX_PROPERTY_TYPE_MISMATCH: HRESULT = HRESULT(0x8345_000Au32 as i32);
+
+// IronRDP always advertises network characteristics detection and runs the full protocol, and the server
+// decodes and renders video, so these settings never change the connection.
+// mstscax stores `BandwidthDetection` as a Boolean but reads it through an unsigned accessor, so every put succeeds
+// and every get fails with `MSTSCAX_PROPERTY_TYPE_MISMATCH`.
+unsafe extern "system" fn advanced_put_bandwidth_detection(this: *mut c_void, _value: i16) -> HRESULT {
     trace_host_call("IMsRdpClientAdvancedSettings8::put_BandwidthDetection");
-    E_NOTIMPL
+    let object = unsafe { &*(this.cast::<AdvancedSettingsObject>()) };
+    if object.settings.borrow().connection_settings_sealed {
+        return E_FAIL;
+    }
+    S_OK
 }
 
-unsafe extern "system" fn advanced_get_bandwidth_detection(_this: *mut c_void, value: *mut i16) -> HRESULT {
+unsafe extern "system" fn advanced_get_bandwidth_detection(_this: *mut c_void, _value: *mut i16) -> HRESULT {
     trace_host_call("IMsRdpClientAdvancedSettings8::get_BandwidthDetection");
-    if let Err(error) = write_out(value, VARIANT_FALSE.0) {
-        return error.code();
-    }
-    E_NOTIMPL
+    MSTSCAX_PROPERTY_TYPE_MISMATCH
 }
 
-unsafe extern "system" fn advanced_put_client_protocol_spec(_this: *mut c_void, _value: i32) -> HRESULT {
+unsafe extern "system" fn advanced_put_client_protocol_spec(this: *mut c_void, value: i32) -> HRESULT {
     trace_host_call("IMsRdpClientAdvancedSettings8::put_ClientProtocolSpec");
-    E_NOTIMPL
-}
-
-unsafe extern "system" fn advanced_get_client_protocol_spec(_this: *mut c_void, value: *mut i32) -> HRESULT {
-    trace_host_call("IMsRdpClientAdvancedSettings8::get_ClientProtocolSpec");
-    if let Err(error) = write_out(value, 0) {
-        return error.code();
+    let object = unsafe { &*(this.cast::<AdvancedSettingsObject>()) };
+    let mut settings = object.settings.borrow_mut();
+    if settings.connection_settings_sealed {
+        return E_FAIL;
     }
-    E_NOTIMPL
+    settings.client_protocol_spec = value;
+    S_OK
 }
 
+unsafe extern "system" fn advanced_get_client_protocol_spec(this: *mut c_void, value: *mut i32) -> HRESULT {
+    trace_host_call("IMsRdpClientAdvancedSettings8::get_ClientProtocolSpec");
+    let object = unsafe { &*(this.cast::<AdvancedSettingsObject>()) };
+    let client_protocol_spec = object.settings.borrow().client_protocol_spec;
+    write_out(value, client_protocol_spec).map_or_else(|error| error.code(), |_| S_OK)
+}
+
+unsafe extern "system" fn advanced_put_video_playback_mode(this: *mut c_void, value: u32) -> HRESULT {
+    trace_host_call("IMsRdpClientAdvancedSettings7::put_VideoPlaybackMode");
+    let object = unsafe { &*(this.cast::<AdvancedSettingsObject>()) };
+    let mut settings = object.settings.borrow_mut();
+    if settings.connection_settings_sealed {
+        return E_FAIL;
+    }
+    if !(0..=2).contains(&value) {
+        return E_INVALIDARG;
+    }
+    settings.video_playback_mode = value;
+    S_OK
+}
+
+unsafe extern "system" fn advanced_get_video_playback_mode(this: *mut c_void, value: *mut u32) -> HRESULT {
+    trace_host_call("IMsRdpClientAdvancedSettings7::get_VideoPlaybackMode");
+    let object = unsafe { &*(this.cast::<AdvancedSettingsObject>()) };
+    let video_playback_mode = object.settings.borrow().video_playback_mode;
+    write_out(value, video_playback_mode).map_or_else(|error| error.code(), |_| S_OK)
+}
 unsafe extern "system" fn secured_get_keyboard_hook(this: *mut c_void, value: *mut i32) -> HRESULT {
     trace_host_call("IMsRdpClientSecuredSettings::get_KeyboardHookMode");
     if value.is_null() {
@@ -21960,24 +21975,6 @@ mod tests {
         );
         assert_eq!(network_connection_type, 2);
         assert_eq!(unsafe { advanced_put_network_connection_type(this, 0) }, E_INVALIDARG);
-        let mut bandwidth_detection = VARIANT_TRUE.0;
-        assert_eq!(
-            unsafe { advanced_get_bandwidth_detection(this, &mut bandwidth_detection) },
-            E_NOTIMPL
-        );
-        assert_eq!(bandwidth_detection, VARIANT_FALSE.0);
-        let mut client_protocol_spec = -1;
-        assert_eq!(
-            unsafe { advanced_get_client_protocol_spec(this, &mut client_protocol_spec) },
-            E_NOTIMPL
-        );
-        assert_eq!(client_protocol_spec, 0);
-        assert_eq!(
-            unsafe { advanced_put_bandwidth_detection(this, VARIANT_FALSE.0) },
-            E_NOTIMPL
-        );
-        assert_eq!(unsafe { advanced_put_client_protocol_spec(this, 0) }, E_NOTIMPL);
-        assert_eq!(unsafe { advanced_put_client_protocol_spec(this, 1) }, E_NOTIMPL);
 
         let vtable = advanced_vtable();
         assert_eq!(vtable.slots[0], advanced_put_compress as *const () as usize);
@@ -22357,6 +22354,105 @@ try {
                 "keep.max=2147483647",
             ]
         );
+    }
+
+    /// Oracle: the mstscax 10.0.26100 property table and its probed COM behavior.
+    /// `NetworkConnectionType` defaults to auto-detect (`7`) and accepts `1` through `7`.
+    /// `ClientProtocolSpec` defaults to `0` and accepts any value.
+    /// `VideoPlaybackMode` defaults to `1` and accepts `0` through `2`.
+    /// `BandwidthDetection` is a Boolean entry read through an unsigned getter, so every put succeeds and every get
+    /// fails with `0x8345000A`.
+    /// All four puts fail with `E_FAIL` once connection settings are sealed.
+    #[test]
+    fn network_and_media_settings_match_mstscax() {
+        let settings = Rc::new(RefCell::new(CompatibilitySettings::default()));
+        let mut object = CompatibilitySettingsObject {
+            vtable: advanced_vtable(),
+            references: AtomicU32::new(1),
+            settings: Rc::clone(&settings),
+            native_mstsc_credential_bridge: None,
+            remote_program_bridge: None,
+            server_object: false,
+        };
+        let this = (&mut object as *mut AdvancedSettingsObject).cast::<c_void>();
+
+        let mut network_connection_type = 0;
+        assert_eq!(
+            unsafe { advanced_get_network_connection_type(this, &mut network_connection_type) },
+            S_OK
+        );
+        assert_eq!(network_connection_type, 7);
+        for (value, expected) in [(1, ConnectionType::Modem), (6, ConnectionType::Lan)] {
+            assert_eq!(unsafe { advanced_put_network_connection_type(this, value) }, S_OK);
+            assert_eq!(settings.borrow().network_connection_type, expected);
+        }
+        for value in [0, 8, u32::MAX] {
+            assert_eq!(
+                unsafe { advanced_put_network_connection_type(this, value) },
+                E_INVALIDARG,
+                "{value}"
+            );
+        }
+
+        for value in [VARIANT_TRUE.0, VARIANT_FALSE.0, 1, 5] {
+            assert_eq!(
+                unsafe { advanced_put_bandwidth_detection(this, value) },
+                S_OK,
+                "{value}"
+            );
+        }
+        let mut bandwidth_detection = VARIANT_FALSE.0;
+        assert_eq!(
+            unsafe { advanced_get_bandwidth_detection(this, &mut bandwidth_detection) },
+            MSTSCAX_PROPERTY_TYPE_MISMATCH
+        );
+
+        let mut client_protocol_spec = -1;
+        assert_eq!(
+            unsafe { advanced_get_client_protocol_spec(this, &mut client_protocol_spec) },
+            S_OK
+        );
+        assert_eq!(client_protocol_spec, 0);
+        assert_eq!(unsafe { advanced_put_client_protocol_spec(this, 7) }, S_OK);
+        assert_eq!(
+            unsafe { advanced_get_client_protocol_spec(this, &mut client_protocol_spec) },
+            S_OK
+        );
+        assert_eq!(client_protocol_spec, 7);
+
+        let mut video_playback_mode = 0;
+        assert_eq!(
+            unsafe { advanced_get_video_playback_mode(this, &mut video_playback_mode) },
+            S_OK
+        );
+        assert_eq!(video_playback_mode, 1);
+        for value in [0, 2] {
+            assert_eq!(unsafe { advanced_put_video_playback_mode(this, value) }, S_OK);
+            assert_eq!(
+                unsafe { advanced_get_video_playback_mode(this, &mut video_playback_mode) },
+                S_OK
+            );
+            assert_eq!(video_playback_mode, value);
+        }
+        for value in [3, u32::MAX] {
+            assert_eq!(
+                unsafe { advanced_put_video_playback_mode(this, value) },
+                E_INVALIDARG,
+                "{value}"
+            );
+        }
+
+        settings.borrow_mut().connection_settings_sealed = true;
+        assert_eq!(unsafe { advanced_put_network_connection_type(this, 1) }, E_FAIL);
+        assert_eq!(
+            unsafe { advanced_put_bandwidth_detection(this, VARIANT_TRUE.0) },
+            E_FAIL
+        );
+        assert_eq!(unsafe { advanced_put_client_protocol_spec(this, 0) }, E_FAIL);
+        assert_eq!(unsafe { advanced_put_video_playback_mode(this, 1) }, E_FAIL);
+        assert_eq!(settings.borrow().network_connection_type, ConnectionType::Lan);
+        assert_eq!(settings.borrow().client_protocol_spec, 7);
+        assert_eq!(settings.borrow().video_playback_mode, 2);
     }
 
     #[test]
