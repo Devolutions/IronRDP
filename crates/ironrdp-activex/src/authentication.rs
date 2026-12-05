@@ -1,19 +1,21 @@
 use std::ffi::c_void;
 use std::ptr;
 
-use ironrdp_connector::SmartCardIdentity;
-use windows::Win32::Foundation::E_INVALIDARG;
+use ironrdp_connector::sspi::SmartCardType;
+use ironrdp_connector::{SmartCardIdentity, SmartCardKey};
+use windows::Win32::Foundation::{E_INVALIDARG, SCARD_E_NO_READERS_AVAILABLE};
 use windows::Win32::Security::Credentials::{
-    CERT_CREDENTIAL_INFO, CRED_MARSHAL_TYPE, CertCredential, CredFree, CredUnmarshalCredentialW,
+    CERT_CREDENTIAL_INFO, CRED_MARSHAL_TYPE, CertCredential, CredFree, CredUnmarshalCredentialW, SCARD_SCOPE_USER,
+    SCardEstablishContext, SCardListReadersW, SCardReleaseContext,
 };
 use windows::Win32::Security::Cryptography::{
-    CERT_CONTEXT, CERT_FIND_HASH, CERT_KEY_PROV_INFO_PROP_ID, CRYPT_ACQUIRE_COMPARE_KEY_FLAG,
-    CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG, CRYPT_ACQUIRE_SILENT_FLAG, CRYPT_INTEGER_BLOB, CRYPT_KEY_PROV_INFO,
+    CERT_CONTEXT, CERT_FIND_HASH, CERT_KEY_PROV_INFO_PROP_ID, CERT_KEY_SPEC, CRYPT_INTEGER_BLOB, CRYPT_KEY_PROV_INFO,
     CertCloseStore, CertFindCertificateInStore, CertFreeCertificateContext, CertGetCertificateContextProperty,
-    CertOpenSystemStoreW, CryptAcquireCertificatePrivateKey, HCRYPTPROV_OR_NCRYPT_KEY_HANDLE, NCRYPT_HANDLE,
-    NCRYPT_READER_PROPERTY, NCryptFreeObject, NCryptGetProperty, X509_ASN_ENCODING,
+    CertOpenSystemStoreW, MS_SMART_CARD_KEY_STORAGE_PROVIDER, NCRYPT_CERTIFICATE_PROPERTY, NCRYPT_HANDLE,
+    NCRYPT_KEY_HANDLE, NCRYPT_PROV_HANDLE, NCRYPT_SILENT_FLAG, NCryptFreeObject, NCryptGetProperty, NCryptOpenKey,
+    NCryptOpenStorageProvider, X509_ASN_ENCODING,
 };
-use windows::core::{BOOL, Error, PCWSTR, Result, w};
+use windows::core::{Error, HRESULT, PCWSTR, PWSTR, Result, w};
 
 /// Resolves the certificate selected by a Windows marshaled certificate credential without exporting its key.
 pub(super) fn smart_card_identity(username: &str) -> Result<SmartCardIdentity> {
@@ -100,73 +102,116 @@ fn identity_from_certificate(certificate: &CERT_CONTEXT) -> Result<SmartCardIden
             "smart-card logon requires a Microsoft smart-card CNG key",
         ));
     }
-    let mut handle = HCRYPTPROV_OR_NCRYPT_KEY_HANDLE::default();
-    let mut caller_free = BOOL::default();
-    unsafe {
-        CryptAcquireCertificatePrivateKey(
-            certificate,
-            CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG | CRYPT_ACQUIRE_COMPARE_KEY_FLAG | CRYPT_ACQUIRE_SILENT_FLAG,
-            None,
-            &mut handle,
-            None,
-            Some(&mut caller_free),
+    // SAFETY: A certificate context owns `cbCertEncoded` bytes at `pbCertEncoded`.
+    let encoded = unsafe {
+        std::slice::from_raw_parts(
+            certificate.pbCertEncoded,
+            usize::try_from(certificate.cbCertEncoded).map_err(|_| Error::from_hresult(E_INVALIDARG))?,
         )
-    }?;
-    let key = NativeKey {
-        handle: NCRYPT_HANDLE(handle.0),
-        caller_free: caller_free.as_bool(),
     };
-    let mut length = 0;
-    unsafe {
-        NCryptGetProperty(
-            key.handle,
-            NCRYPT_READER_PROPERTY,
-            None,
-            &mut length,
-            Default::default(),
-        )
-    }?;
-    let mut reader = vec![0u8; usize::try_from(length).map_err(|_| Error::from_hresult(E_INVALIDARG))?];
-    unsafe {
-        NCryptGetProperty(
-            key.handle,
-            NCRYPT_READER_PROPERTY,
-            Some(&mut reader),
-            &mut length,
-            Default::default(),
-        )
-    }?;
-    let length = usize::try_from(length).map_err(|_| Error::from_hresult(E_INVALIDARG))?;
-    let reader = reader
-        .get(..length)
-        .filter(|reader| reader.len().is_multiple_of(2) && reader.ends_with(&[0, 0]))
-        .ok_or_else(|| Error::new(E_INVALIDARG, "invalid smart-card reader name"))?;
-    let reader = reader
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-        .take_while(|character| *character != 0)
-        .collect::<Vec<_>>();
-    let reader_name =
-        String::from_utf16(&reader).map_err(|_| Error::new(E_INVALIDARG, "invalid smart-card reader name"))?;
-    if reader_name.is_empty() {
-        return Err(Error::new(E_INVALIDARG, "smart-card reader is unavailable"));
-    }
-    // UNTESTED: The Windows store/provider must resolve the selected certificate to the card's reader/container.
-    // This association must support PKINIT and delegated logon without exporting the key.
-    // Verify both logons with a physical card when changing this resolution.
+    let reader_name = reader_holding(&container_name, encoded)?;
     Ok(SmartCardIdentity {
-        certificate: unsafe {
-            std::slice::from_raw_parts(
-                certificate.pbCertEncoded,
-                usize::try_from(certificate.cbCertEncoded).map_err(|_| Error::from_hresult(E_INVALIDARG))?,
-            )
-        }
-        .to_vec(),
+        certificate: encoded.to_vec(),
         reader_name,
         container_name,
         csp_name,
-        private_key: None,
+        key: SmartCardKey::Device(SmartCardType::WindowsNative),
     })
+}
+
+/// Finds the reader whose card holds `container_name` with `certificate` stored beside its key.
+///
+/// The smart-card key storage provider exposes the reader name only as a set-only property, so the
+/// readers are probed through fully qualified `\\.\<reader>\<container>` key names instead.
+// UNTESTED: The selected certificate must resolve to the reader holding its card and container.
+// PKINIT and delegated logon both depend on this association, and the key must never be exported.
+// Verify both logons with a physical card, and with a second reader attached, when changing this resolution.
+fn reader_holding(container_name: &str, certificate: &[u8]) -> Result<String> {
+    let mut context = 0;
+    scard_result(unsafe { SCardEstablishContext(SCARD_SCOPE_USER, None, None, &mut context) })?;
+    let context = ScardContext(context);
+    let mut length = 0;
+    let status = unsafe { SCardListReadersW(context.0, PCWSTR::null(), None, &mut length) };
+    if status == SCARD_E_NO_READERS_AVAILABLE.0 {
+        return Err(reader_unavailable());
+    }
+    scard_result(status)?;
+    let mut readers = vec![0u16; usize::try_from(length).map_err(|_| Error::from_hresult(E_INVALIDARG))?];
+    scard_result(unsafe {
+        SCardListReadersW(
+            context.0,
+            PCWSTR::null(),
+            Some(PWSTR(readers.as_mut_ptr())),
+            &mut length,
+        )
+    })?;
+    readers.truncate(usize::try_from(length).map_err(|_| Error::from_hresult(E_INVALIDARG))?);
+
+    let mut provider = NCRYPT_PROV_HANDLE::default();
+    unsafe { NCryptOpenStorageProvider(&mut provider, MS_SMART_CARD_KEY_STORAGE_PROVIDER, 0) }?;
+    let provider = NcryptObject(provider.into());
+    for reader in readers.split(|unit| *unit == 0).filter(|reader| !reader.is_empty()) {
+        let reader =
+            String::from_utf16(reader).map_err(|_| Error::new(E_INVALIDARG, "invalid smart-card reader name"))?;
+        let key_name = format!(r"\\.\{reader}\{container_name}")
+            .encode_utf16()
+            .chain(Some(0))
+            .collect::<Vec<_>>();
+        let mut key = NCRYPT_KEY_HANDLE::default();
+        // A reader without this container, or without a card, is not the one holding the key.
+        if unsafe {
+            NCryptOpenKey(
+                NCRYPT_PROV_HANDLE(provider.0.0),
+                &mut key,
+                PCWSTR(key_name.as_ptr()),
+                CERT_KEY_SPEC(0),
+                NCRYPT_SILENT_FLAG,
+            )
+        }
+        .is_err()
+        {
+            continue;
+        }
+        let key = NcryptObject(key.into());
+        if key_certificate(key.0).as_deref() == Some(certificate) {
+            return Ok(reader);
+        }
+    }
+    Err(reader_unavailable())
+}
+
+fn key_certificate(key: NCRYPT_HANDLE) -> Option<Vec<u8>> {
+    let mut length = 0;
+    unsafe { NCryptGetProperty(key, NCRYPT_CERTIFICATE_PROPERTY, None, &mut length, Default::default()) }.ok()?;
+    let mut certificate = vec![0u8; usize::try_from(length).ok()?];
+    unsafe {
+        NCryptGetProperty(
+            key,
+            NCRYPT_CERTIFICATE_PROPERTY,
+            Some(&mut certificate),
+            &mut length,
+            Default::default(),
+        )
+    }
+    .ok()?;
+    certificate.truncate(usize::try_from(length).ok()?);
+    Some(certificate)
+}
+
+fn reader_unavailable() -> Error {
+    Error::new(E_INVALIDARG, "smart-card reader is unavailable")
+}
+
+fn scard_result(status: i32) -> Result<()> {
+    HRESULT(status).ok()
+}
+
+struct ScardContext(usize);
+
+impl Drop for ScardContext {
+    fn drop(&mut self) {
+        let _ = unsafe { SCardReleaseContext(self.0) };
+    }
 }
 
 struct CredentialBuffer(*mut c_void);
@@ -177,19 +222,13 @@ impl Drop for CredentialBuffer {
     }
 }
 
-struct NativeKey {
-    handle: NCRYPT_HANDLE,
-    caller_free: bool,
-}
+struct NcryptObject(NCRYPT_HANDLE);
 
-impl Drop for NativeKey {
+impl Drop for NcryptObject {
     fn drop(&mut self) {
-        if self.caller_free {
-            let _ = unsafe { NCryptFreeObject(self.handle) };
-        }
+        let _ = unsafe { NCryptFreeObject(self.0) };
     }
 }
-
 struct CertificateContext(*const CERT_CONTEXT);
 
 impl Drop for CertificateContext {

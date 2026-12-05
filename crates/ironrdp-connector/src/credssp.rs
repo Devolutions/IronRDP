@@ -323,8 +323,8 @@ impl CredsspSequence {
                 Some(config) => {
                     let cert: Certificate = picky_asn1_der::from_bytes(&config.certificate)
                         .map_err(|_e| general_err!("can't parse certificate"))?;
-                    let (private_key, scard_type) = match &config.private_key {
-                        Some(key) => (
+                    let (private_key, scard_type) = match &config.key {
+                        crate::SmartCardKey::Emulated(key) => (
                             Some(
                                 PrivateKey::from_pkcs1(key)
                                     .map_err(|_e| general_err!("can't parse private key"))?
@@ -334,14 +334,7 @@ impl CredsspSequence {
                                 scard_pin: Secret::new(pin.as_bytes().to_vec()),
                             },
                         ),
-                        #[cfg(target_os = "windows")]
-                        // UNTESTED: native PIN authentication must use the card without exporting its key.
-                        // Verify sign-in with a physical Windows card and domain KDC when changing this selection.
-                        None => (None, sspi::SmartCardType::WindowsNative),
-                        #[cfg(not(target_os = "windows"))]
-                        None => {
-                            return Err(general_err!("smart card without a private key requires Windows"));
-                        }
+                        crate::SmartCardKey::Device(backend) => (None, backend.clone()),
                     };
                     let identity = sspi::SmartCardIdentity {
                         username: extract_user_principal_name(&cert)
