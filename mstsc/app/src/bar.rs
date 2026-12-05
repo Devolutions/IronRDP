@@ -1211,4 +1211,119 @@ mod tests {
             .pulled_down(200, 40)
         );
     }
+
+    #[test]
+    fn edge_dwell_accepts_threshold_drift_without_restarting() {
+        // oracle: reference mstscax.dll 10.0.26100.8875 UISetBBarUnhideTimer uses inclusive squared drift.
+        for (case, pointer) in [("below_threshold", (963, 0)), ("at_threshold", (964, 0))] {
+            let start = Instant::now();
+            let bar = hidden_bar(start);
+            assert_eq!(bar.step(EDGE, true, false, start), Step::Stay, "{case}");
+            assert_eq!(bar.step(pointer, true, false, after(start, 249)), Step::Stay, "{case}");
+            assert_eq!(
+                bar.step(pointer, true, false, after(start, 250)),
+                Step::Reveal,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn reveal_band_includes_only_the_monitor_top_edge() {
+        // oracle: reference mstscax.dll 10.0.26100.8875 UIRecomputeBBarHotzone uses the full top five physical pixels.
+        let monitor = RECT {
+            left: -1920,
+            top: 120,
+            right: 0,
+            bottom: 1200,
+        };
+        for (case, pointer, expected) in [
+            ("before_left", (-1921, 120), Step::Stay),
+            ("at_left_outside_bar", (-1920, 120), Step::Reveal),
+            ("before_right_outside_bar", (-1, 124), Step::Reveal),
+            ("at_right", (0, 120), Step::Stay),
+            ("above_top", (-1700, 119), Step::Stay),
+            ("at_top_inside_bar", (-1700, 120), Step::Reveal),
+            ("last_hot_row_inside_bar", (-1700, 124), Step::Reveal),
+            ("below_hot_rows", (-1700, 125), Step::Stay),
+        ] {
+            let start = Instant::now();
+            let bar = Autohide::new(monitor, (-1740, 120), (320, 30), (4, 4), start);
+            assert_eq!(bar.step(pointer, true, false, start), Step::Stay, "{case}");
+            assert_eq!(bar.step(pointer, true, false, after(start, 250)), expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn visible_pointer_hold_uses_the_current_bar_rectangle() {
+        // oracle: reference mstscax.dll 10.0.26100.8875 OnAutoHideTimer keeps the bar visible inside its rectangle.
+        for (case, pointer, expected) in [
+            ("at_left", (800, 15), Step::Stay),
+            ("before_right", (1119, 15), Step::Stay),
+            ("at_top", (960, 0), Step::Stay),
+            ("before_bottom", (960, 29), Step::Stay),
+            ("before_left", (799, 15), Step::Conceal),
+            ("at_right", (1120, 15), Step::Conceal),
+            ("above_top", (960, -1), Step::Conceal),
+            ("at_bottom", (960, 30), Step::Conceal),
+        ] {
+            let start = Instant::now();
+            let bar = shown_bar(start);
+            assert_eq!(bar.step(pointer, true, false, after(start, 5000)), expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn placement_changes_bucket_above_each_dpi_threshold() {
+        // oracle: reference mstscax.dll 10.0.26100.8875 GetBBarDimensions uses inclusive DPI bucket thresholds.
+        for (case, dpi, expected) in [
+            ("at_first_threshold", 96, (665, 32)),
+            ("above_first_threshold", 97, (832, 40)),
+            ("at_second_threshold", 120, (832, 40)),
+            ("above_second_threshold", 121, (998, 48)),
+            ("at_third_threshold", 144, (998, 48)),
+            ("above_third_threshold", 145, (1331, 64)),
+        ] {
+            assert_eq!(placement(MONITOR, f64::from(dpi) / 96.0).1, expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn restored_geometry_handles_narrow_monitors_and_adjacent_saved_bounds() {
+        // oracle: reference mstscax.dll 10.0.26100.8875 GetBBarDimensions validates saved bounds before clamping.
+        let narrow = RECT {
+            left: -1000,
+            top: 120,
+            right: 0,
+            bottom: 1200,
+        };
+        for (case, monitor, saved, expected) in [
+            ("negative_width", MONITOR, Some((200, -1)), ((544, 0), (832, 40))),
+            ("at_left", MONITOR, Some((0, 900)), ((0, 0), (900, 40))),
+            ("before_right", MONITOR, Some((1019, 900)), ((1019, 0), (900, 40))),
+            ("narrow_default", narrow, None, ((-825, 120), (650, 40))),
+            ("narrow_saved", narrow, Some((-100, 1)), ((-560, 120), (560, 40))),
+        ] {
+            assert_eq!(restored_placement(monitor, 1.25, saved), expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn dragging_accepts_monitor_edges_and_rejects_adjacent_moves() {
+        // oracle: reference mstscax.dll 10.0.26100.8875 CBBar::WndProc allows same-monitor movement up to either edge.
+        let drag = Drag {
+            kind: DragKind::Move,
+            pointer: (500, 20),
+            left: 200,
+            width: 832,
+        };
+        for (case, pointer, expected) in [
+            ("at_left", 300, Some((0, 832))),
+            ("before_left", 299, None),
+            ("at_right", 1388, Some((1088, 832))),
+            ("after_right", 1389, None),
+        ] {
+            assert_eq!(drag.geometry(pointer, MONITOR, 560), expected, "{case}");
+        }
+    }
 }
