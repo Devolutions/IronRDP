@@ -15452,6 +15452,10 @@ impl Control {
             if matches!(message, WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP) {
                 self.release_mouse_capture_if_idle(window);
             }
+            // Background input policy governs remote input only, so local connection bar UI still responds.
+            if message == WM_MOUSEMOVE && i32::from((lparam.0 >> 16) as i16) <= 4 {
+                self.expose_connection_bar();
+            }
             return message != windows::Win32::UI::WindowsAndMessaging::WM_INPUT;
         }
         match message {
