@@ -675,6 +675,12 @@ impl ClientConnector {
         self.remote_guard_ntlm.clone()
     }
 
+    #[cfg(feature = "__test")]
+    #[doc(hidden)]
+    pub fn __test_kerberos_authenticated(&self) -> bool {
+        self.kerberos_authenticated
+    }
+
     #[cfg(all(feature = "__test", feature = "remote-guard"))]
     #[doc(hidden)]
     pub fn __test_remote_guard_ntlm(&self) -> Option<Option<sspi::rcg::NtlmRedirectionNames>> {
@@ -1108,7 +1114,18 @@ impl ClientConnector {
     ///
     /// Panics if state is not [ClientConnectorState::Credssp].
     pub fn mark_credssp_as_done(&mut self) {
+        self.mark_credssp_as_done_with_kerberos(false);
+    }
+
+    /// Advance past [`ClientConnectorState::Credssp`] after NLA is already done, recording whether
+    /// it authenticated with Kerberos.
+    ///
+    /// # Panics
+    ///
+    /// Panics if state is not [ClientConnectorState::Credssp].
+    pub fn mark_credssp_as_done_with_kerberos(&mut self, kerberos_authenticated: bool) {
         assert!(self.should_perform_credssp());
+        self.kerberos_authenticated = kerberos_authenticated;
         let res = self
             .step(&[], None, &mut WriteBuf::new())
             .expect("transition to next state");
