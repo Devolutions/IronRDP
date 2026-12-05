@@ -973,3 +973,293 @@ fn concatenated_24_byte_cached_pointer_and_deactivate_all_both_reach_active_stag
             .any(|output| matches!(output, ActiveStageOutput::DeactivateAll))
     );
 }
+// oracle: regression #2499
+#[test]
+fn compressed_static_channel_chunks_are_decompressed_before_delivery() {
+    use std::borrow::Cow;
+    use std::sync::{Arc, Mutex};
+
+    use ironrdp_bulk::{BulkCompressor, CompressionType as BulkCompressionType, flags as bulk_flags};
+    use ironrdp_core::encode_vec;
+    use ironrdp_pdu::gcc::ChannelName;
+    use ironrdp_pdu::mcs::SendDataIndication;
+    use ironrdp_pdu::rdp::client_info::CompressionType;
+    use ironrdp_pdu::rdp::vc::{ChannelControlFlags, ChannelPduHeader};
+    use ironrdp_pdu::x224::X224;
+    use ironrdp_pdu::{Action, PduResult};
+    use ironrdp_session::ActiveStageBuilder;
+    use ironrdp_svc::{StaticChannelSet, SvcClientProcessor, SvcMessage, SvcProcessor};
+
+    #[derive(Debug)]
+    struct RecordingChannel {
+        name: ChannelName,
+        received: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl SvcProcessor for RecordingChannel {
+        fn channel_name(&self) -> ChannelName {
+            self.name.clone()
+        }
+
+        fn process(&mut self, _payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
+            Ok(Vec::new())
+        }
+
+        fn process_with_context(&mut self, _context: u64, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
+            *self.received.lock().unwrap() = payload.to_vec();
+            Ok(Vec::new())
+        }
+    }
+
+    impl SvcClientProcessor for RecordingChannel {}
+
+    ironrdp_svc::impl_as_any!(RecordingChannel);
+
+    let first_payload = vec![b'A'; 2048];
+    let second_payload = vec![b'B'; 2048];
+    let payload = [first_payload.clone(), second_payload.clone()].concat();
+    let mut compressor = BulkCompressor::new(BulkCompressionType::Rdp5);
+    let (first_size, first_flags) = compressor
+        .compress(&first_payload)
+        .expect("first payload should compress");
+    assert_ne!(
+        first_flags & bulk_flags::PACKET_COMPRESSED,
+        0,
+        "first test payload must compress"
+    );
+    let first_compressed = compressor.compressed_data(first_size).to_vec();
+    let (second_size, second_flags) = compressor
+        .compress(&second_payload)
+        .expect("second payload should compress");
+    assert_ne!(
+        second_flags & bulk_flags::PACKET_COMPRESSED,
+        0,
+        "second test payload must compress"
+    );
+    let second_compressed = compressor.compressed_data(second_size).to_vec();
+
+    let make_chunk = |compressed: &[u8], flags: u32, first: bool, last: bool| {
+        let mut channel_flags = ChannelControlFlags::empty();
+        if first {
+            channel_flags |= ChannelControlFlags::FLAG_FIRST;
+        }
+        if last {
+            channel_flags |= ChannelControlFlags::FLAG_LAST;
+        }
+        channel_flags |= ChannelControlFlags::from_bits_retain(
+            ((flags & bulk_flags::COMPRESSION_TYPE_MASK) << 16)
+                | ChannelControlFlags::PACKET_COMPRESSED.bits()
+                | if flags & bulk_flags::PACKET_AT_FRONT != 0 {
+                    ChannelControlFlags::PACKET_AT_FRONT.bits()
+                } else {
+                    0
+                }
+                | if flags & bulk_flags::PACKET_FLUSHED != 0 {
+                    ChannelControlFlags::PACKET_FLUSHED.bits()
+                } else {
+                    0
+                },
+        );
+        let mut chunk = encode_vec(&ChannelPduHeader {
+            length: u32::try_from(payload.len()).unwrap(),
+            flags: channel_flags,
+        })
+        .expect("channel header should encode");
+        chunk.extend_from_slice(compressed);
+        chunk
+    };
+
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let mut channels = StaticChannelSet::new();
+    let key = channels
+        .insert_dynamic(RecordingChannel {
+            name: ChannelName::from_utf8("test").expect("valid channel name"),
+            received: Arc::clone(&received),
+        })
+        .expect("insert channel");
+    channels.attach_channel_id_by_key(key, 1005);
+
+    let first_frame = encode_vec(&X224(SendDataIndication {
+        initiator_id: 1002,
+        channel_id: 1005,
+        user_data: Cow::Owned(make_chunk(&first_compressed, first_flags, true, false)),
+    }))
+    .expect("first MCS frame should encode");
+    let second_frame = encode_vec(&X224(SendDataIndication {
+        initiator_id: 1002,
+        channel_id: 1005,
+        user_data: Cow::Owned(make_chunk(&second_compressed, second_flags, false, true)),
+    }))
+    .expect("second MCS frame should encode");
+
+    let mut stage = ActiveStageBuilder {
+        static_channels: channels,
+        user_channel_id: 1002,
+        io_channel_id: 1003,
+        message_channel_id: None,
+        share_id: 1,
+        compression_type: Some(CompressionType::K64),
+        enable_server_pointer: false,
+        pointer_software_rendering: false,
+    }
+    .build();
+    let mut image = DecodedImage::new(PixelFormat::RgbA32, 64, 64);
+
+    stage
+        .process(&mut image, Action::X224, &first_frame, None)
+        .expect("first compressed static channel chunk should be accepted");
+    assert!(received.lock().unwrap().is_empty());
+
+    stage
+        .process(&mut image, Action::X224, &second_frame, None)
+        .expect("compressed static channel data should be decompressed");
+
+    assert_eq!(received.lock().unwrap().as_slice(), payload.as_slice());
+}
+// oracle: regression #2499
+#[test]
+fn a_flush_only_static_channel_chunk_resets_the_decompression_history() {
+    use std::borrow::Cow;
+    use std::sync::{Arc, Mutex};
+
+    use ironrdp_bulk::{BulkCompressor, CompressionType as BulkCompressionType, flags as bulk_flags};
+    use ironrdp_core::encode_vec;
+    use ironrdp_pdu::gcc::ChannelName;
+    use ironrdp_pdu::mcs::SendDataIndication;
+    use ironrdp_pdu::rdp::client_info::CompressionType;
+    use ironrdp_pdu::rdp::vc::{ChannelControlFlags, ChannelPduHeader};
+    use ironrdp_pdu::x224::X224;
+    use ironrdp_pdu::{Action, PduResult};
+    use ironrdp_session::ActiveStageBuilder;
+    use ironrdp_svc::{StaticChannelSet, SvcClientProcessor, SvcMessage, SvcProcessor};
+
+    #[derive(Debug)]
+    struct RecordingChannel {
+        name: ChannelName,
+        received: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl SvcProcessor for RecordingChannel {
+        fn channel_name(&self) -> ChannelName {
+            self.name.clone()
+        }
+
+        fn process(&mut self, _payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
+            Ok(Vec::new())
+        }
+
+        fn process_with_context(&mut self, _context: u64, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
+            self.received.lock().unwrap().push(payload.to_vec());
+            Ok(Vec::new())
+        }
+    }
+
+    impl SvcClientProcessor for RecordingChannel {}
+
+    ironrdp_svc::impl_as_any!(RecordingChannel);
+
+    let make_chunk = |payload_len: u32, flags: ChannelControlFlags, data: &[u8]| {
+        let mut chunk = encode_vec(&ChannelPduHeader {
+            length: payload_len,
+            flags,
+        })
+        .expect("channel header should encode");
+        chunk.extend_from_slice(data);
+        chunk
+    };
+    let channel_flags = |flags: u32| {
+        ChannelControlFlags::from_bits_retain(
+            ((flags & bulk_flags::COMPRESSION_TYPE_MASK) << 16)
+                | ChannelControlFlags::PACKET_COMPRESSED.bits()
+                | if flags & bulk_flags::PACKET_AT_FRONT != 0 {
+                    ChannelControlFlags::PACKET_AT_FRONT.bits()
+                } else {
+                    0
+                }
+                | if flags & bulk_flags::PACKET_FLUSHED != 0 {
+                    ChannelControlFlags::PACKET_FLUSHED.bits()
+                } else {
+                    0
+                },
+        )
+    };
+
+    // The sender's history holds the first payload after this chunk.
+    let payload_a = vec![b'A'; 2048];
+    let mut sender_a = BulkCompressor::new(BulkCompressionType::Rdp5);
+    let (size_a, flags_a) = sender_a.compress(&payload_a).expect("payload A should compress");
+    assert_ne!(flags_a & bulk_flags::PACKET_COMPRESSED, 0);
+    let compressed_a = sender_a.compressed_data(size_a).to_vec();
+
+    // A fresh sender compresses B against its own history. The receiver must reset
+    // its history on the flush-only chunk, or B's matches resolve against A.
+    let payload_b = vec![0; 2048];
+    let mut sender_b = BulkCompressor::new(BulkCompressionType::Rdp5);
+    let (size_b, flags_b) = sender_b.compress(&payload_b).expect("payload B should compress");
+    assert_ne!(flags_b & bulk_flags::PACKET_COMPRESSED, 0);
+    let compressed_b = sender_b.compressed_data(size_b).to_vec();
+
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let mut channels = StaticChannelSet::new();
+    let key = channels
+        .insert_dynamic(RecordingChannel {
+            name: ChannelName::from_utf8("test").expect("valid channel name"),
+            received: Arc::clone(&received),
+        })
+        .expect("insert channel");
+    channels.attach_channel_id_by_key(key, 1005);
+
+    let frame = |chunk: Vec<u8>| {
+        encode_vec(&X224(SendDataIndication {
+            initiator_id: 1002,
+            channel_id: 1005,
+            user_data: Cow::Owned(chunk),
+        }))
+        .expect("MCS frame should encode")
+    };
+
+    let mut stage = ActiveStageBuilder {
+        static_channels: channels,
+        user_channel_id: 1002,
+        io_channel_id: 1003,
+        message_channel_id: None,
+        share_id: 1,
+        compression_type: Some(CompressionType::K64),
+        enable_server_pointer: false,
+        pointer_software_rendering: false,
+    }
+    .build();
+    let mut image = DecodedImage::new(PixelFormat::RgbA32, 64, 64);
+
+    let first = frame(make_chunk(
+        u32::try_from(payload_a.len()).unwrap(),
+        channel_flags(flags_a) | ChannelControlFlags::FLAG_FIRST | ChannelControlFlags::FLAG_LAST,
+        &compressed_a,
+    ));
+    let flush = frame(make_chunk(
+        0,
+        ChannelControlFlags::PACKET_FLUSHED | ChannelControlFlags::FLAG_FIRST | ChannelControlFlags::FLAG_LAST,
+        &[],
+    ));
+    let second = frame(make_chunk(
+        u32::try_from(payload_b.len()).unwrap(),
+        channel_flags(flags_b) | ChannelControlFlags::FLAG_FIRST | ChannelControlFlags::FLAG_LAST,
+        &compressed_b,
+    ));
+
+    stage
+        .process(&mut image, Action::X224, &first, None)
+        .expect("first compressed chunk should be accepted");
+    stage
+        .process(&mut image, Action::X224, &flush, None)
+        .expect("flush-only chunk should be accepted");
+    stage
+        .process(&mut image, Action::X224, &second, None)
+        .expect("compressed chunk after the history reset should decode");
+
+    assert_eq!(
+        received.lock().unwrap().as_slice(),
+        &[payload_a, Vec::new(), payload_b],
+        "the flush-only chunk must reset the receiver's history"
+    );
+}

@@ -139,6 +139,9 @@ pub enum CompressionCondition {
     Always,
 }
 
+/// Callback that decompresses one static-channel chunk.
+type ChunkDecompressor<'a> = dyn FnMut(&[u8], ChannelControlFlags) -> Result<Vec<u8>, &'static str> + 'a;
+
 /// A static virtual channel.
 #[derive(Debug)]
 pub struct StaticVirtualChannel {
@@ -181,10 +184,31 @@ impl StaticVirtualChannel {
     /// Processes a payload received on the virtual channel. Returns a vector of PDUs to be sent back
     /// to the server. If no PDUs are to be sent, an empty vector is returned.
     pub fn process(&mut self, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
+        self.process_inner(payload, None)
+    }
+
+    /// Processes a payload, decompressing each compressed or history-resetting chunk with
+    /// `decompress` before reassembly.
+    ///
+    /// `decompress` receives the chunk's bytes and its Channel PDU Header flags, and
+    /// returns the uncompressed chunk. It is called for chunks carrying
+    /// CHANNEL_PACKET_COMPRESSED or CHANNEL_PACKET_FLUSHED.
+    pub fn process_with_decompression<F>(&mut self, payload: &[u8], mut decompress: F) -> PduResult<Vec<SvcMessage>>
+    where
+        F: FnMut(&[u8], ChannelControlFlags) -> Result<Vec<u8>, &'static str>,
+    {
+        self.process_inner(payload, Some(&mut decompress))
+    }
+
+    fn process_inner(
+        &mut self,
+        payload: &[u8],
+        decompress: Option<&mut ChunkDecompressor<'_>>,
+    ) -> PduResult<Vec<SvcMessage>> {
         let context = self.channel_processor.message_context();
         if let Some((context, payload)) = self
             .chunk_processor
-            .dechunkify(context, payload)
+            .dechunkify(context, payload, decompress)
             .map_err(|e| decode_err!(e))?
         {
             return self.channel_processor.process_with_context(context, &payload);
@@ -427,10 +451,28 @@ impl ChunkProcessor {
     /// Returns `None` until complete, or when discarding an invalidated context.
     ///
     /// [3.1.5.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a542bf19-1c86-4c80-ab3e-61449653abf6
-    fn dechunkify(&mut self, context: Option<u64>, payload: &[u8]) -> DecodeResult<Option<(u64, Vec<u8>)>> {
+    fn dechunkify(
+        &mut self,
+        context: Option<u64>,
+        payload: &[u8],
+        mut decompress: Option<&mut ChunkDecompressor<'_>>,
+    ) -> DecodeResult<Option<(u64, Vec<u8>)>> {
         let mut cursor = ReadCursor::new(payload);
         let header: ironrdp_pdu::rdp::vc::ChannelPduHeader = decode_cursor(&mut cursor)?;
         let chunk = cursor.remaining();
+        let compressed = header.flags.contains(ChannelControlFlags::PACKET_COMPRESSED);
+        let flush = header.flags.contains(ChannelControlFlags::PACKET_FLUSHED);
+        let decompress_applied = (compressed || flush) && decompress.is_some();
+        let chunk = if decompress_applied {
+            let decompress = decompress.as_mut().expect("decompressor presence checked");
+            Cow::Owned(decompress(chunk, header.flags).map_err(|description| {
+                self.clear_sequence();
+                ironrdp_core::other_err!(description)
+            })?)
+        } else {
+            Cow::Borrowed(chunk)
+        };
+        let chunk = chunk.as_ref();
         let expected_length = usize::try_from(header.length)
             .map_err(|_| ironrdp_core::invalid_field_err!("length", "channel data length is too large", in: cursor))?;
         let first = header.flags.contains(ChannelControlFlags::FLAG_FIRST);
@@ -449,7 +491,7 @@ impl ChunkProcessor {
         }
 
         if !first && !last && self.expected_length.is_none() {
-            if !header.flags.contains(ChannelControlFlags::PACKET_COMPRESSED) && chunk.len() != expected_length {
+            if (!compressed || decompress_applied) && chunk.len() != expected_length {
                 return Err(ironrdp_core::invalid_field_err!(
                     "length",
                     "unfragmented channel data does not match its declared length",
@@ -526,7 +568,7 @@ impl ChunkProcessor {
             ));
         };
 
-        if !header.flags.contains(ChannelControlFlags::PACKET_COMPRESSED) && self.received_length != sequence_length {
+        if (!compressed || decompress_applied) && self.received_length != sequence_length {
             self.clear_sequence();
             return Err(ironrdp_core::invalid_field_err!(
                 "length",
