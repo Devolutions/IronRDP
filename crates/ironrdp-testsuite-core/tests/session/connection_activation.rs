@@ -8,7 +8,7 @@ use ironrdp_connector::{
 use ironrdp_core::{WriteBuf, decode, encode_vec};
 use ironrdp_pdu::gcc;
 use ironrdp_pdu::mcs::{McsMessage, SendDataIndication};
-use ironrdp_pdu::rdp::capability_sets::{CapabilitySet, MajorPlatformType};
+use ironrdp_pdu::rdp::capability_sets::{CapabilitySet, GeneralExtraFlags, MajorPlatformType};
 use ironrdp_pdu::rdp::client_info::CompressionType;
 use ironrdp_pdu::rdp::headers::{
     BasicSecurityHeader, BasicSecurityHeaderFlags, CompressionFlags, ServerDeactivateAll, ShareControlHeader,
@@ -388,6 +388,34 @@ fn demand_active_without_input_capability_yields_empty_input_flags() {
         }
         other => panic!("expected ConnectionFinalization, got: {other:?}"),
     }
+}
+
+// oracle: spec MS-RDPBCGR §4.1.13 Client Confirm Active PDU, whose MSTSC client sets AUTORECONNECT_SUPPORTED
+#[test]
+fn confirm_active_advertises_auto_reconnect_support() {
+    let mut seq = ConnectionActivationSequence::new(test_config(), IO_CHANNEL_ID, USER_CHANNEL_ID);
+    let mut output = WriteBuf::new();
+    let frame = encode_server_share_control(ShareControlPdu::ServerDemandActive(SERVER_DEMAND_ACTIVE.clone()));
+    seq.step(&frame, None, &mut output).unwrap();
+
+    let X224(McsMessage::SendDataRequest(request)) = decode(output.filled()).unwrap() else {
+        panic!("the confirm active must be written");
+    };
+    let header = decode::<ShareControlHeader>(&request.user_data).unwrap();
+    let ShareControlPdu::ClientConfirmActive(confirm) = header.share_control_pdu else {
+        panic!("expected a Client Confirm Active PDU");
+    };
+    let general = confirm
+        .pdu
+        .capability_sets
+        .iter()
+        .find_map(|capability_set| match capability_set {
+            CapabilitySet::General(general) => Some(general),
+            _ => None,
+        })
+        .expect("client confirm active should include a general capability");
+
+    assert!(general.extra_flags.contains(GeneralExtraFlags::AUTORECONNECT_SUPPORTED));
 }
 
 fn multitransport_request(request_id: u32, requested_protocol: RequestedProtocol) -> MultitransportRequestPdu {
