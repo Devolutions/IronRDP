@@ -40,6 +40,19 @@ pub fn __test_binding_hash(magic: &[u8], nonce: &[u8; 32], public_key: &[u8]) ->
     native_credssp::binding_hash(magic, nonce, public_key)
 }
 
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub async fn __test_finish_front<S>(
+    framed: &mut Framed<S>,
+    connector: &mut ClientConnector,
+    kerberos_authenticated: bool,
+) -> ConnectorResult<Upgraded>
+where
+    S: FramedRead + FramedWrite,
+{
+    finish_front(framed, connector, &mut WriteBuf::new(), kerberos_authenticated).await
+}
+
 /// TCP port a Hyper-V VM console listens on.
 pub const PORT: u16 = 2179;
 
