@@ -14421,18 +14421,28 @@ impl Control {
     }
 
     fn cancel_pending_display_resize(&self, window: HWND) {
-        let had_pending_resize = self.pending_display_resize.replace(None).is_some();
-        unsafe {
-            let _ = KillTimer(Some(window), DISPLAY_RESIZE_TIMER_ID);
-        }
+        let had_pending_resize = self.pending_display_resize.get().is_some();
+        self.discard_pending_display_resize(window);
         if had_pending_resize {
             trace_host_call("Renderer::DisplayResizeMinimized");
+        }
+    }
+
+    fn discard_pending_display_resize(&self, window: HWND) {
+        self.pending_display_resize.set(None);
+        unsafe {
+            let _ = KillTimer(Some(window), DISPLAY_RESIZE_TIMER_ID);
         }
     }
 
     fn schedule_display_resize(&self, window: HWND, size_kind: usize) {
         if size_kind == SIZE_MINIMIZED as usize {
             self.cancel_pending_display_resize(window);
+            return;
+        }
+
+        if input_policy::super_pan_enabled(self) {
+            self.discard_pending_display_resize(window);
             return;
         }
 
@@ -14469,7 +14479,7 @@ impl Control {
         let Some(layout) = self.pending_display_resize.take() else {
             return;
         };
-        if self.state.get() != ConnectionState::Connected {
+        if self.state.get() != ConnectionState::Connected || input_policy::super_pan_enabled(self) {
             return;
         }
 
@@ -24042,6 +24052,64 @@ try {
         assert_eq!((settings.desktop_width, settings.desktop_height), (1280, 720));
         assert!(control.active_monitor_topology.borrow().is_none());
         assert!(control.configured_monitor_topology.borrow().is_none());
+    }
+
+    #[test]
+    fn super_pan_suppresses_automatic_display_resizes_but_keeps_explicit_updates() {
+        // oracle: EnableSuperPan keeps the larger remote desktop available for fullscreen edge panning.
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let window = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                -30_000,
+                -30_000,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("create renderer window");
+        let control = Control::new();
+        let (sender, mut receiver) = RdpInputSender::channel(16);
+        *control.input_sender.borrow_mut() = Some(sender);
+        control.state.set(ConnectionState::Connected);
+        control.compatibility.borrow_mut().input_policy.super_pan_enabled = true;
+        control.settings.borrow_mut().fullscreen = true;
+
+        control
+            .pending_display_resize
+            .set(Some(DisplayLayout::unscaled(800, 600)));
+        input_policy::update_super_pan(&control, window);
+        assert!(control.pending_display_resize.get().is_none());
+
+        control
+            .pending_display_resize
+            .set(Some(DisplayLayout::unscaled(800, 600)));
+        control.apply_pending_display_resize(window);
+        assert!(receiver.try_recv().is_err());
+
+        control.schedule_display_resize(window, 0);
+        assert!(control.pending_display_resize.get().is_none());
+        control
+            .update_display_layout(DisplayLayout::unscaled(800, 600))
+            .expect("allow an explicit display update during SuperPan");
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(RdpInputEvent::Resize {
+                width: 800,
+                height: 600,
+                ..
+            })
+        ));
+
+        unsafe { DestroyWindow(window) }.expect("destroy renderer window");
     }
 
     fn two_monitor_topology(secondary_attributes: MonitorAttributes) -> MonitorTopology {

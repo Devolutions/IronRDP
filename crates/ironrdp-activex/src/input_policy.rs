@@ -391,34 +391,114 @@ fn register_raw_mouse(window: HWND, flags: windows::Win32::UI::Input::RAWINPUTDE
     unsafe { RegisterRawInputDevices(&[device], size_of::<RAWINPUTDEVICE>() as u32) }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RawMouseDevice {
+    window: usize,
+    flags: windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS,
+}
+
+impl RawMouseDevice {
+    fn from_device(device: RAWINPUTDEVICE) -> Self {
+        Self {
+            window: device.hwndTarget.0 as usize,
+            flags: device.dwFlags,
+        }
+    }
+
+    fn to_device(self) -> RAWINPUTDEVICE {
+        RAWINPUTDEVICE {
+            usUsagePage: 0x01,
+            usUsage: 0x02,
+            dwFlags: self.flags,
+            hwndTarget: HWND(self.window as *mut _),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RawMouseOwner {
+    token: u64,
+    device: RawMouseDevice,
+}
+
+struct RawMouseRegistrationState {
+    next_token: u64,
+    original: Option<RawMouseDevice>,
+    owners: Vec<RawMouseOwner>,
+}
+
+static RAW_MOUSE_REGISTRATION_STATE: Mutex<RawMouseRegistrationState> = Mutex::new(RawMouseRegistrationState {
+    next_token: 1,
+    original: None,
+    owners: Vec::new(),
+});
+
 #[derive(Clone, Copy)]
 pub(super) struct RawMouseRegistration {
-    window: HWND,
-    flags: windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS,
-    previous: Option<RAWINPUTDEVICE>,
+    token: u64,
 }
 
 impl RawMouseRegistration {
     fn acquire(window: HWND, flags: windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS) -> Result<Self> {
-        let previous = registered_raw_mouse()?;
+        let mut state = RAW_MOUSE_REGISTRATION_STATE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let previous = registered_raw_mouse()?.map(RawMouseDevice::from_device);
+        if state.owners.last().is_some_and(|owner| Some(owner.device) != previous) {
+            state.owners.clear();
+            state.original = previous;
+        } else if state.owners.is_empty() {
+            state.original = previous;
+        }
+        let token = state.next_token;
+        state.next_token = state
+            .next_token
+            .checked_add(1)
+            .ok_or_else(|| Error::from_hresult(E_FAIL))?;
         register_raw_mouse(window, flags)?;
-        Ok(Self {
-            window,
-            flags,
-            previous,
-        })
+        state.owners.push(RawMouseOwner {
+            token,
+            device: RawMouseDevice {
+                window: window.0 as usize,
+                flags,
+            },
+        });
+        Ok(Self { token })
     }
 
     fn release(&self) -> Result<()> {
-        if let Some(current) = registered_raw_mouse()?
-            && current.hwndTarget == self.window
-            && current.dwFlags == self.flags
-        {
-            if let Some(previous) = self.previous {
-                unsafe { RegisterRawInputDevices(&[previous], size_of::<RAWINPUTDEVICE>() as u32) }?;
-            } else {
-                register_raw_mouse(HWND::default(), RIDEV_REMOVE)?;
-            }
+        let mut state = RAW_MOUSE_REGISTRATION_STATE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(index) = state.owners.iter().position(|owner| owner.token == self.token) else {
+            return Ok(());
+        };
+        let Some(current_owner) = state.owners.last().copied() else {
+            return Ok(());
+        };
+        let current = registered_raw_mouse()?.map(RawMouseDevice::from_device);
+        if current != Some(current_owner.device) {
+            state.owners.clear();
+            state.original = None;
+            return Ok(());
+        }
+        if index + 1 < state.owners.len() {
+            state.owners.remove(index);
+            return Ok(());
+        }
+        let previous = index
+            .checked_sub(1)
+            .and_then(|previous_index| state.owners.get(previous_index))
+            .map(|owner| owner.device)
+            .or(state.original);
+        if let Some(previous) = previous {
+            unsafe { RegisterRawInputDevices(&[previous.to_device()], size_of::<RAWINPUTDEVICE>() as u32) }?;
+        } else {
+            register_raw_mouse(HWND::default(), RIDEV_REMOVE)?;
+        }
+        state.owners.pop();
+        if state.owners.is_empty() {
+            state.original = None;
         }
         Ok(())
     }
@@ -470,10 +550,13 @@ pub(super) fn post_input_policy_update(window: HWND) -> Result<()> {
 }
 
 pub(super) fn update_super_pan(control: &Control, window: HWND) {
+    let enabled = super_pan_enabled(control);
+    if enabled {
+        control.discard_pending_display_resize(window);
+    }
     if control.relative_mouse.borrow().capture.is_some() {
         return;
     }
-    let enabled = super_pan_enabled(control);
     if !enabled && control.super_pan_offset.replace((0, 0)) != (0, 0) {
         invalidate_renderer(window);
     }
@@ -1851,17 +1934,131 @@ mod tests {
             ..Default::default()
         };
         control.relative_mouse.borrow_mut().capture = Some(RelativeMouseCapture {
-            raw_input: RawMouseRegistration {
-                window: HWND::default(),
-                flags: Default::default(),
-                previous: None,
-            },
+            raw_input: RawMouseRegistration { token: 0 },
             restore_position: None,
             pressed: PointerRelFlags::empty(),
         });
         let viewport = control.frame_viewport(&client, 400, 200);
         control.relative_mouse.borrow_mut().capture = None;
         assert_eq!(viewport, (-25, -10, 400, 200));
+    }
+
+    #[test]
+    fn raw_mouse_registration_restores_live_owner_after_cross_thread_release() {
+        // oracle: RegisterRawInputDevices assigns one process-wide target for each raw input device.
+        use std::sync::mpsc;
+        use windows::Win32::UI::Input::{GetRegisteredRawInputDevices, RIDEV_INPUTSINK};
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        if std::env::var_os("IRONRDP_TEST_RAW_MOUSE_REGISTRATION_HANDOFF").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args([
+                    "--exact",
+                    "control::input_policy::tests::raw_mouse_registration_restores_live_owner_after_cross_thread_release",
+                ])
+                .env("IRONRDP_TEST_RAW_MOUSE_REGISTRATION_HANDOFF", "1")
+                .status()
+                .expect("run process-wide registration handoff test in isolation");
+            assert!(status.success());
+            return;
+        }
+
+        let host = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                -30_000,
+                -30_000,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("create host target");
+        register_raw_mouse(host, RIDEV_INPUTSINK).expect("register host input");
+
+        let (a_ready_sender, a_ready_receiver) = mpsc::channel();
+        let (a_release_command, a_release_receiver) = mpsc::channel();
+        let (a_release_acknowledged, a_acknowledged_receiver) = mpsc::channel();
+        let a = std::thread::spawn(move || {
+            let window = create_raw_input_test_window();
+            let registration =
+                RawMouseRegistration::acquire(window, Default::default()).expect("register first renderer");
+            a_ready_sender.send(window.0 as usize).expect("report first renderer");
+            a_release_receiver.recv().expect("wait for release");
+            registration.release().expect("release first renderer");
+            a_release_acknowledged.send(()).expect("report first release");
+            unsafe { DestroyWindow(window) }.expect("destroy first renderer");
+        });
+        let a_window = a_ready_receiver.recv().expect("first renderer is ready");
+
+        let (b_ready_sender, b_ready_receiver) = mpsc::channel();
+        let (b_release_command, b_release_receiver) = mpsc::channel();
+        let (b_release_acknowledged, b_acknowledged_receiver) = mpsc::channel();
+        let b = std::thread::spawn(move || {
+            let window = create_raw_input_test_window();
+            let registration =
+                RawMouseRegistration::acquire(window, Default::default()).expect("register second renderer");
+            b_ready_sender.send(window.0 as usize).expect("report second renderer");
+            b_release_receiver.recv().expect("wait for release");
+            registration.release().expect("release second renderer");
+            b_release_acknowledged.send(()).expect("report second release");
+            unsafe { DestroyWindow(window) }.expect("destroy second renderer");
+        });
+        let b_window = b_ready_receiver.recv().expect("second renderer is ready");
+        assert_ne!(a_window, b_window);
+        assert_raw_mouse_registration(HWND(b_window as *mut _), Default::default());
+
+        a_release_command.send(()).expect("release first renderer");
+        a_acknowledged_receiver.recv().expect("first renderer released");
+        assert_raw_mouse_registration(HWND(b_window as *mut _), Default::default());
+
+        b_release_command.send(()).expect("release second renderer");
+        b_acknowledged_receiver.recv().expect("second renderer released");
+        assert_raw_mouse_registration(host, RIDEV_INPUTSINK);
+
+        a.join().expect("first renderer thread");
+        b.join().expect("second renderer thread");
+        register_raw_mouse(HWND::default(), RIDEV_REMOVE).expect("remove isolated registration");
+        unsafe { DestroyWindow(host) }.expect("destroy host target");
+
+        fn create_raw_input_test_window() -> HWND {
+            unsafe {
+                CreateWindowExW(
+                    Default::default(),
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP,
+                    -30_000,
+                    -30_000,
+                    1,
+                    1,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("create renderer target")
+        }
+
+        fn assert_raw_mouse_registration(target: HWND, flags: windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS) {
+            let mut device = RAWINPUTDEVICE::default();
+            let mut count = 1;
+            assert_eq!(
+                unsafe {
+                    GetRegisteredRawInputDevices(Some(&mut device), &mut count, size_of::<RAWINPUTDEVICE>() as u32)
+                },
+                1,
+            );
+            assert_eq!(device.hwndTarget, target);
+            assert_eq!(device.dwFlags, flags);
+        }
     }
 
     #[test]
