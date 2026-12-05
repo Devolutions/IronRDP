@@ -641,9 +641,11 @@ fn create_client_confirm_active(
             major_platform_type: config.platform,
             // Windows Server 2012 sends no graphics at all to a client that leaves LONG_CREDENTIALS_SUPPORTED
             // unset, although the logon completes. The session decodes the long logon notification it selects.
+            // Windows sends the auto-reconnect cookie only to a client that sets AUTORECONNECT_SUPPORTED.
             extra_flags: GeneralExtraFlags::FASTPATH_OUTPUT_SUPPORTED
                 | GeneralExtraFlags::NO_BITMAP_COMPRESSION_HDR
-                | GeneralExtraFlags::LONG_CREDENTIALS_SUPPORTED,
+                | GeneralExtraFlags::LONG_CREDENTIALS_SUPPORTED
+                | GeneralExtraFlags::AUTORECONNECT_SUPPORTED,
             ..Default::default()
         }),
         CapabilitySet::Bitmap(Bitmap {
