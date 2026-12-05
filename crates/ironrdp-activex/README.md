@@ -749,10 +749,20 @@ after either setting changes. `RedirectDirectX` reports disabled; its setter is 
 client-protocol policy; their getter outputs are initialized before failure. Gateway settings are wired
 to IronRDP's MS-TSGU gateway transport. `GatewayUsageMethod` accepts direct,
 explicit-gateway, and detect modes; detect selects an explicitly configured gateway eagerly because
-IronRDP cannot yet retry through a gateway after a direct connection fails. Gateway credentials can
-use the RDP credentials or configured gateway user credentials. Profile, prompt, smart-card,
-logged-on-user, and system-default gateway-policy modes return `E_NOTIMPL` rather than silently
-changing authentication or routing behavior. Every remaining setting is an explicit
+IronRDP cannot yet retry through a gateway after a direct connection fails.
+`GatewayCredsSource` signs in with `TSC_PROXY_CREDS_MODE_USERPASS` (0, the default) or `TSC_PROXY_CREDS_MODE_SMARTCARD` (1).
+mstscax defaults to `TSC_PROXY_CREDS_MODE_ANY` (4) instead; IronRDP keeps password authentication as its default.
+In password mode, a non-empty `GatewayPassword` signs in with `GatewayDomain\GatewayUsername`.
+Without one, `GatewayCredSharing` (default 1) reuses the RDP credentials, and 0 shows a gateway credential prompt; cancelling it does not connect.
+`GatewayCredSharing` accepts only 0 and 1.
+Smart-card mode shows a Windows smart-card prompt, then signs in with the selected certificate's UPN and PIN through the Windows smart-card provider.
+Kerberos finds the KDC for the user's realm from `SSPI_KDC_URL_<REALM>` or `SSPI_KDC_URL`, then the Windows Kerberos domain registry, then DNS SRV records; a gateway KDC proxy is not supported.
+`GatewayCredsSource` stores every mstscax value from 0 through 6; larger values return `E_INVALIDARG`.
+`TSC_PROXY_CREDS_MODE_ANY` (4) uses explicit or shared credentials like password mode; otherwise its prompt offers every Windows credential provider, so the user can sign in with a password or a smart card.
+Sources 2, 3, 5 and 6 fail the connection with `E_NOTIMPL`; 5 needs `GatewayEncryptedAuthCookie`, which is not supported.
+`GatewayProfileUsageMethod` stores 0 and 1 like mstscax, but IronRDP reads no gateway profile and always uses the explicit gateway settings.
+`GatewayUserSelectedCredsSource`, `GatewayEncryptedAuthCookie`, its size, and the system-default gateway-policy mode return `E_NOTIMPL` rather than silently changing authentication or routing behavior.
+Every remaining setting is an explicit
 `TODO(activex)` stub and returns `E_NOTIMPL`; it must not be treated as enabled.
 `EnableMouse` now gates renderer mouse movement, buttons, and wheel forwarding while retaining
 keyboard forwarding.

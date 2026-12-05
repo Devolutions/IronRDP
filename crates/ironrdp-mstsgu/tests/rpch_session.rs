@@ -54,6 +54,10 @@ macro_rules! custom_err {
     ( $context:expr, $source:expr $(,)? ) => {{ <$crate::Error as $crate::GwErrorExt>::custom($context, $source) }};
 }
 
+#[cfg(feature = "smartcard")]
+use ironrdp_mstsgu::GwSmartCardCredentials;
+
+#[cfg(not(feature = "smartcard"))]
 #[derive(Clone)]
 struct GwSmartCardCredentials;
 

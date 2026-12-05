@@ -3631,7 +3631,7 @@ fn gateway_connect_target(config: &Config, gw: &crate::config::GatewayConfig) ->
         gw_endpoint: gw.endpoint.clone(),
         gw_user: gw.username.clone(),
         gw_pass: gw.password.clone(),
-        smart_card: None,
+        smart_card: gw.smart_card.clone(),
         server: config.destination.name().to_owned(),
     }
 }
