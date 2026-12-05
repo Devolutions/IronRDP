@@ -73,6 +73,26 @@ fn smart_card_rejects_disabled_credssp() {
     assert!(ironrdp_connector::Sequence::step_no_input(&mut connector, &mut WriteBuf::new()).is_err());
 }
 
+// oracle: regression authentication outcomes, NLA completed outside the connector keeps its Kerberos result.
+#[rstest]
+#[case::kerberos(true)]
+#[case::ntlm(false)]
+fn externally_completed_credssp_keeps_kerberos_result(#[case] kerberos: bool) {
+    use ironrdp_connector::Sequence as _;
+
+    let mut connector = smart_card_connector();
+    connector.step_no_input(&mut WriteBuf::new()).unwrap();
+    let response = ironrdp_core::encode_vec(&ironrdp_pdu::x224::X224(nego::ConnectionConfirm::Response {
+        flags: nego::ResponseFlags::empty(),
+        protocol: nego::SecurityProtocol::HYBRID,
+    }))
+    .unwrap();
+    connector.step(&response, None, &mut WriteBuf::new()).unwrap();
+    connector.mark_security_upgrade_as_done();
+    connector.mark_credssp_as_done_with_kerberos(kerberos);
+    assert_eq!(connector.__test_kerberos_authenticated(), kerberos);
+}
+
 // oracle: spec RFC 4178 §4.2.2 supportedMech and MS-RDPBCGR §2.2.10.2 authorizationResult.
 #[rstest]
 #[case::standard_authorized(KRB5_OID, [0, 0, 0, 0], true)]
