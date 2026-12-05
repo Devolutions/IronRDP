@@ -46,7 +46,7 @@ use ironrdp_pdu::codecs::rfx::progressive::{ComponentCodecQuant, ProgressiveCode
 use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
 
 use crate::dwt_extrapolate::BandInfo;
-use crate::rectangle_processing::Region;
+use crate::rectangle_processing::{RectangleRuns, Region};
 use crate::rlgr::RlgrError;
 use crate::srl::{self, SrlError};
 
@@ -1431,23 +1431,27 @@ impl ProgressiveDecoder {
             // within the same frame, including one sent under another codec context,
             // so clip them against every tile this surface has received in the frame
             // rather than only the newly decoded tiles.
+            charge_region_clipping_work(&mut region_clipping_work, clipping_region.rectangles.len())?;
+            let clipping_runs = RectangleRuns::new(&clipping_region.rectangles);
             for &(x_idx, y_idx) in frame_tiles.iter() {
-                charge_region_clipping_work(&mut region_clipping_work, clipping_region.rectangles.len().max(1))?;
                 let left = x_idx.saturating_mul(TILE_DIM);
                 let top = y_idx.saturating_mul(TILE_DIM);
                 let right = left.saturating_add(TILE_DIM).min(surface_width);
                 let bottom = top.saturating_add(TILE_DIM).min(surface_height);
                 if left >= right || top >= bottom {
+                    charge_region_clipping_work(&mut region_clipping_work, 1)?;
                     continue;
                 }
 
-                let update_rectangles = clipping_region
-                    .intersect_rectangle(&InclusiveRectangle {
-                        left,
-                        top,
-                        right: right - 1,
-                        bottom: bottom - 1,
-                    })
+                let tile_rectangle = InclusiveRectangle {
+                    left,
+                    top,
+                    right: right - 1,
+                    bottom: bottom - 1,
+                };
+                let run = clipping_runs.run(&tile_rectangle);
+                charge_region_clipping_work(&mut region_clipping_work, run.len().max(1))?;
+                let update_rectangles = Region::intersect_rectangles(&clipping_region.rectangles[run], &tile_rectangle)
                     .rectangles
                     .into_iter()
                     .map(|rectangle| ExclusiveRectangle {
@@ -2225,39 +2229,40 @@ mod tests {
         ironrdp_pdu::codecs::rfx::RfxRectangle { x, y, width, height }
     }
 
-    #[test]
-    fn decoder_bounds_region_clipping_work() {
-        use ironrdp_pdu::codecs::rfx::RfxRectangle;
+    /// A progressive stream with one REGION of the given rectangles and no tiles.
+    fn stream_with_rects(rects: Vec<ironrdp_pdu::codecs::rfx::RfxRectangle>) -> Vec<u8> {
         use ironrdp_pdu::codecs::rfx::progressive::{
             ProgressiveBlock, ProgressiveContextPdu, ProgressiveFrameBeginPdu, ProgressiveFrameEndPdu,
             ProgressiveRegion, ProgressiveSyncPdu, encode_progressive_stream,
         };
 
-        fn stream_with_rects(rects: Vec<RfxRectangle>) -> Vec<u8> {
-            encode_progressive_stream(&[
-                ProgressiveBlock::Sync(ProgressiveSyncPdu),
-                ProgressiveBlock::Context(ProgressiveContextPdu {
-                    context_id: 0,
-                    tile_size: 0x0040,
-                    flags: 0,
-                }),
-                ProgressiveBlock::FrameBegin(ProgressiveFrameBeginPdu {
-                    frame_index: 0,
-                    region_count: 1,
-                }),
-                ProgressiveBlock::Region(ProgressiveRegion {
-                    tile_size: 0x40,
-                    rects,
-                    quant_vals: vec![],
-                    quant_prog_vals: vec![],
-                    flags: 0,
-                    tiles: vec![],
-                }),
-                ProgressiveBlock::FrameEnd(ProgressiveFrameEndPdu),
-            ])
-            .unwrap()
-        }
+        encode_progressive_stream(&[
+            ProgressiveBlock::Sync(ProgressiveSyncPdu),
+            ProgressiveBlock::Context(ProgressiveContextPdu {
+                context_id: 0,
+                tile_size: 0x0040,
+                flags: 0,
+            }),
+            ProgressiveBlock::FrameBegin(ProgressiveFrameBeginPdu {
+                frame_index: 0,
+                region_count: 1,
+            }),
+            ProgressiveBlock::Region(ProgressiveRegion {
+                tile_size: 0x40,
+                rects,
+                quant_vals: vec![],
+                quant_prog_vals: vec![],
+                flags: 0,
+                tiles: vec![],
+            }),
+            ProgressiveBlock::FrameEnd(ProgressiveFrameEndPdu),
+        ])
+        .unwrap()
+    }
 
+    // oracle: mutant region building or tile clipping not charged to the budget, or the budget charged per rectangle
+    #[test]
+    fn decoder_bounds_region_clipping_work() {
         // Each disjoint rectangle grows the normalized Region by one entry.
         // 1,500 such inserts exceed the aggregate scan budget long before the
         // wire-format u16 rectangle count could drive quadratic work unchecked.
@@ -2281,7 +2286,8 @@ mod tests {
 
         // Intersecting a moderately fragmented region with an attacker-sized
         // accumulated tile set is charged to the same per-payload budget.
-        let rects = (0..100u16).map(|x| rect(x.saturating_mul(3), 0, 2, 2)).collect();
+        // The rectangles span every row, so each tile is intersected with all of them.
+        let rects = (0..100u16).map(|x| rect(x.saturating_mul(3), 0, 2, 8192)).collect();
         let frame_tiles = (0..11_000u16).map(|index| (index % 128, index / 128)).collect();
         let mut decoder = ProgressiveDecoder::new();
         decoder.begin_frame();
@@ -2291,6 +2297,27 @@ mod tests {
             Ok(_) => panic!("tile intersections must share the clipping work budget"),
         };
         assert!(error.to_string().contains("clipping work limit exceeded"));
+    }
+
+    // oracle: regression #2547
+    #[test]
+    fn decoder_clips_frame_tiles_against_the_rectangles_of_their_rows() {
+        // A REGION spread over a 4400x2600 surface, as Windows sends it while a video plays:
+        // 18 disjoint rectangles in each of the 41 tile rows.
+        let rects = (0..41u16)
+            .flat_map(|row| (0..18u16).map(move |column| rect(column * 240, row * 64, 16, 16)))
+            .collect();
+        // Tiles received from earlier payloads of the same frame.
+        let frame_tiles = (0..1542u16).map(|index| (index % 69, index / 69)).collect();
+        let mut decoder = ProgressiveDecoder::new();
+        decoder.begin_frame();
+        decoder.frame_tiles.insert(1, frame_tiles);
+
+        let result = decoder.decode_bitmap(1, 1, 4400, 2600, &stream_with_rects(rects));
+
+        if let Err(error) = result {
+            panic!("a REGION spread over the surface must be clipped within the work budget: {error}");
+        }
     }
 
     #[test]
