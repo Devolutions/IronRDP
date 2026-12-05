@@ -9,8 +9,8 @@
 # export-cef-dir reads only a .tar.bz2 under CEF's name
 # (cef_binary_<version>_<platform>_minimal.tar.bz2), as releases up to
 # v156.0.32 publish it; later releases publish cef-<version>-<target>.tar.gz
-# with CEF's name in the manifest's distrib_archive, so that archive is
-# recompressed under CEF's name first. v156.0.31 instead publishes a ready
+# (v156.0.33 and v158.0.6) or .tar.xz with CEF's name in the manifest's
+# distrib_archive, so that archive is recompressed under CEF's name first. v156.0.31 instead publishes a ready
 # CEF_PATH (cef-156.0.31-<target>.tar.gz, the manifest's package), which is
 # extracted as is.
 #
@@ -111,7 +111,8 @@ try {
                 $distrib = $manifest.distrib_archive
                 if ($distrib -cnotmatch '^cef_binary_[A-Za-z0-9._+-]+_minimal\.tar\.gz$') { throw "Invalid distrib_archive in manifest-$Target.json" }
                 $root = $distrib.Substring(0, $distrib.Length - '.tar.gz'.Length)
-                $entries = @(& tar -tzf $archive)
+                # tar detects gzip or xz itself.
+                $entries = @(& tar -tf $archive)
                 if ($LASTEXITCODE -ne 0) { throw "Cannot list $file" }
                 foreach ($entry in $entries) {
                     $parts = $entry.Split('/')
@@ -120,7 +121,7 @@ try {
                 $unpacked = Join-Path $work 'unpacked'
                 New-Item -ItemType Directory -Path $unpacked | Out-Null
                 Write-Host "Recompressing $file as $root.tar.bz2"
-                & tar -xzf $archive -C $unpacked | Out-Host
+                & tar -xf $archive -C $unpacked | Out-Host
                 if ($LASTEXITCODE -ne 0) { throw "Cannot extract $file" }
                 Remove-Item -LiteralPath $archive
                 $archive = Join-Path $work "$root.tar.bz2"
