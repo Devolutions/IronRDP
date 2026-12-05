@@ -95,7 +95,7 @@ impl fmt::Debug for DecodedFrame {
 /// recombines two such pictures, so it needs the planes rather than RGBA.
 ///
 /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
-#[derive(Clone)]
+#[derive(Clone, Default)]
 #[non_exhaustive]
 pub struct Yuv420Frame {
     /// INVARIANT: at least `luma_stride * height` bytes, and `width <= luma_stride`.
@@ -123,17 +123,7 @@ impl Yuv420Frame {
         v: Vec<u8>,
         chroma_stride: usize,
     ) -> DecoderResult<Self> {
-        let chroma_width = usize::from(width.div_ceil(2));
-        let chroma_height = usize::from(height.div_ceil(2));
-        let luma_size = luma_stride.checked_mul(usize::from(height));
-        let chroma_size = chroma_stride.checked_mul(chroma_height);
-        let fits = |plane: &[u8], size: Option<usize>| size.is_some_and(|size| size <= plane.len());
-        if !(usize::from(width) <= luma_stride && chroma_width <= chroma_stride) {
-            return Err(DecoderError::msg("YUV 4:2:0 stride narrower than its plane"));
-        }
-        if !(fits(&y, luma_size) && fits(&u, chroma_size) && fits(&v, chroma_size)) {
-            return Err(DecoderError::msg("YUV 4:2:0 plane shorter than its rows"));
-        }
+        Self::check_planes(width, height, &y, luma_stride, &u, &v, chroma_stride)?;
         Ok(Self {
             y,
             u,
@@ -143,6 +133,59 @@ impl Yuv420Frame {
             width,
             height,
         })
+    }
+
+    fn check_planes(
+        width: u16,
+        height: u16,
+        y: &[u8],
+        luma_stride: usize,
+        u: &[u8],
+        v: &[u8],
+        chroma_stride: usize,
+    ) -> DecoderResult<()> {
+        let chroma_width = usize::from(width.div_ceil(2));
+        let chroma_height = usize::from(height.div_ceil(2));
+        let luma_size = luma_stride.checked_mul(usize::from(height));
+        let chroma_size = chroma_stride.checked_mul(chroma_height);
+        let fits = |plane: &[u8], size: Option<usize>| size.is_some_and(|size| size <= plane.len());
+        if !(usize::from(width) <= luma_stride && chroma_width <= chroma_stride) {
+            return Err(DecoderError::msg("YUV 4:2:0 stride narrower than its plane"));
+        }
+        if !(fits(y, luma_size) && fits(u, chroma_size) && fits(v, chroma_size)) {
+            return Err(DecoderError::msg("YUV 4:2:0 plane shorter than its rows"));
+        }
+        Ok(())
+    }
+
+    /// Replaces the picture with the given planes like [`Yuv420Frame::new`], copying them into
+    /// the planes this picture already owns, so a same-sized picture allocates nothing.
+    ///
+    /// Fails like [`Yuv420Frame::new`], and leaves the picture unchanged when it does.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Yuv420Frame::new, which takes the same planes and strides"
+    )]
+    pub fn refill(
+        &mut self,
+        width: u16,
+        height: u16,
+        y: &[u8],
+        luma_stride: usize,
+        u: &[u8],
+        v: &[u8],
+        chroma_stride: usize,
+    ) -> DecoderResult<()> {
+        Self::check_planes(width, height, y, luma_stride, u, v, chroma_stride)?;
+        for (plane, source) in [(&mut self.y, y), (&mut self.u, u), (&mut self.v, v)] {
+            plane.clear();
+            plane.extend_from_slice(source);
+        }
+        self.luma_stride = luma_stride;
+        self.chroma_stride = chroma_stride;
+        self.width = width;
+        self.height = height;
+        Ok(())
     }
 
     /// Picture width in pixels.
@@ -444,6 +487,17 @@ pub trait H264Decoder: Send {
         Err(DecoderError::msg("this decoder does not return YUV 4:2:0 planes"))
     }
 
+    /// Decodes like [`H264Decoder::decode_yuv420`], into `out` so a decoder can reuse its planes.
+    ///
+    /// The pipeline passes the same picture for every call, so a decoder that overrides this can
+    /// decode without allocating. `out` is the picture `data` carries on success, and its
+    /// previous contents are discarded; on error it is unspecified but still valid.
+    /// The default replaces `out` with [`H264Decoder::decode_yuv420`]'s picture.
+    fn decode_yuv420_into(&mut self, data: &[u8], out: &mut Yuv420Frame) -> DecoderResult<()> {
+        *out = self.decode_yuv420(data)?;
+        Ok(())
+    }
+
     /// Whether [`H264Decoder::decode_yuv420`] is implemented.
     ///
     /// The graphics pipeline only advertises AVC444 for decoders that return `true`.
@@ -640,6 +694,12 @@ mod openh264_impl {
         }
 
         fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
+            let mut picture = Yuv420Frame::default();
+            self.decode_yuv420_into(data, &mut picture)?;
+            Ok(picture)
+        }
+
+        fn decode_yuv420_into(&mut self, data: &[u8], out: &mut Yuv420Frame) -> DecoderResult<()> {
             let yuv = self.decode_picture(data)?;
 
             let (width, height) = YUVSource::dimensions(&yuv);
@@ -650,15 +710,7 @@ mod openh264_impl {
             if u_stride != v_stride {
                 return Err(DecoderError::msg("OpenH264 chroma planes have different strides"));
             }
-            Yuv420Frame::new(
-                width,
-                height,
-                yuv.y().to_vec(),
-                y_stride,
-                yuv.u().to_vec(),
-                yuv.v().to_vec(),
-                u_stride,
-            )
+            out.refill(width, height, yuv.y(), y_stride, yuv.u(), yuv.v(), u_stride)
         }
 
         fn supports_yuv420(&self) -> bool {
