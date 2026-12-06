@@ -351,6 +351,12 @@ pub fn progressive_quantize(coefficients: &mut [i16], prog_quant: &ComponentCode
 ///
 /// Returns the number of bytes written to `output`.
 ///
+/// INVARIANT: In reduce-extrapolate mode every sample is within `-128..=128`, the level-shifted YCbCr range of
+/// MS-RDPRFX [3.1.8.1.3] Color Conversion (RGB to YCbCr) as [`rgba_to_ycbcr`] rounds it.
+/// Release builds clamp a sample outside it.
+/// The transform then stays within 9 * 128 * 16 = 18432 at the 12.4 precision it runs at, and past about 227 it would
+/// overflow an `i16`.
+///
 /// # Arguments
 /// - `coefficients`: spatial-domain coefficients (4096 i16, modified in-place)
 /// - `output`: output buffer for RLGR1-encoded data
@@ -364,6 +370,8 @@ pub fn progressive_quantize(coefficients: &mut [i16], prog_quant: &ComponentCode
 ///
 /// # Errors
 /// Returns `RlgrError` if RLGR encoding fails.
+///
+/// [3.1.8.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/b550d1b5-f7d9-4a0c-9141-b3dca9d7f525
 pub fn encode_first_pass(
     coefficients: &mut [i16],
     output: &mut [u8],
@@ -376,14 +384,29 @@ pub fn encode_first_pass(
     let mut temp = [0i16; COEFFICIENTS_PER_COMPONENT];
 
     // Step 1: Forward DWT
-    if use_reduce_extrapolate {
+    let fraction_bits = if use_reduce_extrapolate {
+        debug_assert!(
+            coefficients[..COEFFICIENTS_PER_COMPONENT]
+                .iter()
+                .all(|sample| (-128..=128).contains(sample)),
+            "reduce-extrapolate samples must be within the level-shifted YCbCr range"
+        );
+        // UNTESTED: Release builds saturate a sample outside -128..=128 instead of letting the level-1 corner wrap,
+        // which it does at 12.4 once a sample passes about 227.
+        // Test builds keep debug assertions, so the debug_assert above fires before any test can reach this clamp.
+        // Keep the clamp ahead of the shift, because the shift drops the high bits of a sample outside -2048..=2047.
+        for sample in &mut coefficients[..COEFFICIENTS_PER_COMPONENT] {
+            *sample = (*sample).clamp(-128, 128) << SAMPLE_FRACTION_BITS;
+        }
         crate::dwt_extrapolate::encode(coefficients, &mut temp);
+        SAMPLE_FRACTION_BITS
     } else {
         crate::dwt::encode(coefficients, &mut temp);
-    }
+        0
+    };
 
     // Step 2: Base quantization (scale by 2^(quant - 6))
-    quantize_component_ccq(coefficients, base_quant, use_reduce_extrapolate);
+    quantize_component_ccq(coefficients, base_quant, use_reduce_extrapolate, fraction_bits);
 
     // Step 3: Progressive quantization (right-shift by BitPos)
     progressive_quantize(coefficients, prog_quant, use_reduce_extrapolate);
@@ -395,15 +418,36 @@ pub fn encode_first_pass(
     crate::rlgr::encode(EntropyAlgorithm::Rlgr1, coefficients, output)
 }
 
+/// Fractional bits a sample carries through the reduce-extrapolate forward DWT.
+///
+/// MS-RDPRFX [3.1.8.1.3] Color Conversion (RGB to YCbCr) gives the transform real-valued samples, and every lifting
+/// step halves, so a transform which keeps whole numbers drops detail at each step.
+/// MS-RDPRFX [4.2.4.3] Inverse Quantization/DWT says Microsoft RDP 7.1 and 8.0 run the inverse DWT on 11.5 fixed-point
+/// integers and RDP 8.1 on 12.4.
+/// This is 12.4, because MS-RDPEGFX [3.2.8.1.2.2] Reduce-Extrapolate Method lets the extrapolated 65th coefficient
+/// lie outside the pixel range, and in two dimensions the level-1 corner reaches nine times the sample range, which
+/// overflows an `i16` at 11.5.
+///
+/// [3.1.8.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/b550d1b5-f7d9-4a0c-9141-b3dca9d7f525
+/// [4.2.4.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/140ad8fb-24fb-4170-a0d0-7cfab9eac8b3
+/// [3.2.8.1.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/f6cbf151-d83e-4f7a-a290-809e376f7722
+const SAMPLE_FRACTION_BITS: u8 = 4;
+
 /// Base quantization using `ComponentCodecQuant` (progressive format).
 ///
 /// Each band is divided by `2^(quant_value - 6)` and rounded. This is the
 /// scale specified by MS-RDPRFX section 3.1.8.1.5.
-fn quantize_component_ccq(coefficients: &mut [i16], quant: &ComponentCodecQuant, use_reduce_extrapolate: bool) {
+/// The coefficients carry `fraction_bits` fractional bits, which the same rounding removes.
+fn quantize_component_ccq(
+    coefficients: &mut [i16],
+    quant: &ComponentCodecQuant,
+    use_reduce_extrapolate: bool,
+    fraction_bits: u8,
+) {
     let bands = get_band_layout(use_reduce_extrapolate);
 
     for (band_idx, band) in bands.iter().enumerate() {
-        let q = quant.for_band(band_idx);
+        let q = quant.for_band(band_idx) + fraction_bits;
         let start = band.offset;
         let end = start + band.count();
 
@@ -2474,7 +2518,7 @@ mod tests {
             let mut coefficients = [0i16; COEFFICIENTS_PER_COMPONENT];
             coefficients[0] = input;
 
-            quantize_component_ccq(&mut coefficients, &quant, false);
+            quantize_component_ccq(&mut coefficients, &quant, false, 0);
             dequantize_component_ccq(&mut coefficients, &quant, false);
 
             assert_eq!(coefficients[0], input, "factor {factor}");
@@ -2704,9 +2748,9 @@ mod tests {
             crate::dwt::encode(&mut cb, &mut temp);
             crate::dwt::encode(&mut cr, &mut temp);
 
-            quantize_component_ccq(&mut y, &base_quant, false);
-            quantize_component_ccq(&mut cb, &base_quant, false);
-            quantize_component_ccq(&mut cr, &base_quant, false);
+            quantize_component_ccq(&mut y, &base_quant, false, 0);
+            quantize_component_ccq(&mut cb, &base_quant, false, 0);
+            quantize_component_ccq(&mut cr, &base_quant, false, 0);
             dequantize_component_ccq(&mut y, &base_quant, false);
             dequantize_component_ccq(&mut cb, &base_quant, false);
             dequantize_component_ccq(&mut cr, &base_quant, false);
@@ -2746,7 +2790,7 @@ mod tests {
             hh1: 0,
         };
 
-        quantize_component_ccq(&mut coefficients, &quant, false);
+        quantize_component_ccq(&mut coefficients, &quant, false, 0);
 
         // HL1: 40 / 2^(8 - 6) = 40 / 4 = 10
         assert_eq!(coefficients[0], 10);
@@ -2772,7 +2816,7 @@ mod tests {
             hh1: 0,
         };
 
-        quantize_component_ccq(&mut coefficients, &quant, false);
+        quantize_component_ccq(&mut coefficients, &quant, false, 0);
 
         // -40 / 2^(8 - 6) = -40 / 4 = -10
         assert_eq!(coefficients[0], -10);
@@ -3183,7 +3227,7 @@ mod tests {
         let mut coefficients = original;
 
         // Quantize then dequantize
-        quantize_component_ccq(&mut coefficients, &quant, false);
+        quantize_component_ccq(&mut coefficients, &quant, false, 0);
         dequantize_component_ccq(&mut coefficients, &quant, false);
 
         // Quantization is lossy, but the round-trip should be in the right ballpark.
