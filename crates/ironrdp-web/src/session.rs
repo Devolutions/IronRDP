@@ -44,6 +44,7 @@ use ironrdp::session::{ActiveStageBuilder, ActiveStageOutput, GracefulDisconnect
 use ironrdp_core::WriteBuf;
 use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
 use ironrdp_egfx::decode::H264Decoder;
+use ironrdp_egfx::pdu::CapabilitySet;
 use ironrdp_futures::bytes::BytesMut;
 use ironrdp_futures::{FramedWrite, single_sequence_step_read};
 use tap::prelude::*;
@@ -2344,6 +2345,75 @@ fn macos_major_version_from_user_agent(user_agent: &str) -> Option<u32> {
 struct NoopGraphicsPipelineHandler;
 impl GraphicsPipelineHandler for NoopGraphicsPipelineHandler {}
 
+/// The graphics pipeline's handler when the browser decodes no H.264: the capability sets the
+/// pipeline offers by default, each with AVC turned off.
+///
+/// The defaults enable AVC in every set past version 8, and the pipeline leaves out the sets it
+/// cannot honor, so a client without a decoder would offer version 8 ([MS-RDPEGFX] 2.2.3.1) alone.
+/// A version 8.1 set without `AVC420_ENABLED` (2.2.3.2) and a version 10 set with `AVC_DISABLED`
+/// (2.2.3.3 to 2.2.3.10) need no H.264.
+///
+/// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/
+struct AvcDisabledGraphicsPipelineHandler;
+
+impl GraphicsPipelineHandler for AvcDisabledGraphicsPipelineHandler {
+    fn capabilities(&self) -> Vec<CapabilitySet> {
+        NoopGraphicsPipelineHandler
+            .capabilities()
+            .into_iter()
+            .filter_map(without_avc)
+            .collect()
+    }
+}
+
+/// `capability` with AVC turned off, or none for version 10.1, which has no flags to turn it off
+/// with ([MS-RDPEGFX] 2.2.3.4).
+///
+/// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/
+fn without_avc(capability: CapabilitySet) -> Option<CapabilitySet> {
+    use ironrdp_egfx::pdu::{
+        CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags, CapabilitiesV104Flags, CapabilitiesV107Flags,
+    };
+
+    let capability = match capability {
+        CapabilitySet::V8 { flags } => CapabilitySet::V8 { flags },
+        CapabilitySet::V8_1 { flags } => CapabilitySet::V8_1 {
+            flags: flags.difference(CapabilitiesV81Flags::AVC420_ENABLED),
+        },
+        CapabilitySet::V10 { flags } => CapabilitySet::V10 {
+            flags: flags | CapabilitiesV10Flags::AVC_DISABLED,
+        },
+        CapabilitySet::V10_1 => return None,
+        CapabilitySet::V10_2 { flags } => CapabilitySet::V10_2 {
+            flags: flags | CapabilitiesV10Flags::AVC_DISABLED,
+        },
+        CapabilitySet::V10_3 { flags } => CapabilitySet::V10_3 {
+            flags: flags | CapabilitiesV103Flags::AVC_DISABLED,
+        },
+        CapabilitySet::V10_4 { flags } => CapabilitySet::V10_4 {
+            flags: flags | CapabilitiesV104Flags::AVC_DISABLED,
+        },
+        CapabilitySet::V10_5 { flags } => CapabilitySet::V10_5 {
+            flags: flags | CapabilitiesV104Flags::AVC_DISABLED,
+        },
+        CapabilitySet::V10_6 { flags } => CapabilitySet::V10_6 {
+            flags: flags | CapabilitiesV104Flags::AVC_DISABLED,
+        },
+        CapabilitySet::V10_6Err { flags } => CapabilitySet::V10_6Err {
+            flags: flags | CapabilitiesV104Flags::AVC_DISABLED,
+        },
+        CapabilitySet::V10_7 { flags } => CapabilitySet::V10_7 {
+            flags: flags | CapabilitiesV107Flags::AVC_DISABLED,
+        },
+    };
+    Some(capability)
+}
+
+/// The graphics pipeline of a session that decodes no H.264.
+fn graphics_pipeline_without_h264() -> GraphicsPipelineClient {
+    GraphicsPipelineClient::new(Box::new(AvcDisabledGraphicsPipelineHandler), None)
+}
+
 fn attach_audio_and_printer_channels(
     connector: &mut ClientConnector,
     audio_backend: Option<crate::audio::WasmAudioBackend>,
@@ -2452,9 +2522,9 @@ async fn connect(
 
     let mut dynamic_channels = DrdynvcClient::new();
     if !legacy_graphics {
-        // Without an H.264 decoder, the pipeline filters out the AVC capability sets and falls
-        // back to non-AVC V8. AVC444 needs pictures decoded synchronously, which WebCodecs does
-        // not, so it is filtered out too, leaving V8.1 with AVC420.
+        // Without an H.264 decoder every version is offered with AVC off. With one, AVC444 needs
+        // pictures decoded synchronously, which WebCodecs does not, so the pipeline filters out the
+        // sets that imply it, leaving V8.1 with AVC420.
         let gfx = match h264 {
             Some((codec, tx)) => {
                 let budget = crate::h264::SessionBudget::new();
@@ -2468,7 +2538,7 @@ async fn connect(
                 GraphicsPipelineClient::new(Box::new(NoopGraphicsPipelineHandler), Some(h264_decoder()))
                     .with_h264_decoder_factory(Box::new(move || Some(h264_decoder())))
             }
-            None => GraphicsPipelineClient::new(Box::new(NoopGraphicsPipelineHandler), None),
+            None => graphics_pipeline_without_h264(),
         };
         dynamic_channels = dynamic_channels.with_dynamic_channel(gfx);
     }
@@ -2819,6 +2889,85 @@ mod tests {
     use iron_remote_desktop::IronError as _;
 
     use super::*;
+
+    /// The capability sets a graphics pipeline advertises when its channel opens, decoded as the
+    /// server reads them.
+    fn advertised_capabilities(mut pipeline: GraphicsPipelineClient) -> Vec<CapabilitySet> {
+        use ironrdp::dvc::DvcProcessor as _;
+        use ironrdp_egfx::pdu::GfxPdu;
+
+        let messages = pipeline.start(0).expect("open the graphics channel");
+        let [message] = messages.as_slice() else {
+            panic!(
+                "expected one Capabilities Advertise PDU, got {} messages",
+                messages.len()
+            );
+        };
+        let bytes = ironrdp_core::encode_vec(message.as_ref()).expect("encode the advertisement");
+        let GfxPdu::CapabilitiesAdvertise(advertised) =
+            ironrdp_core::decode::<GfxPdu>(&bytes).expect("decode the advertisement")
+        else {
+            panic!("expected a Capabilities Advertise PDU");
+        };
+        advertised
+            .0
+            .iter()
+            .map(|capability| {
+                capability
+                    .parsed()
+                    .expect("decode a capability set")
+                    .expect("a known capability version")
+            })
+            .collect()
+    }
+
+    // oracle: spec MS-RDPEGFX §2.2.3.2 - a version 8.1 set without AVC420_ENABLED, and §2.2.3.3, §2.2.3.5 to
+    // §2.2.3.10 - a version 10 set with AVC_DISABLED, need no H.264 decoder.
+    // oracle: reference crates/ironrdp-egfx/src/client/mod.rs - the versions `GraphicsPipelineHandler::capabilities`
+    // offers by default, newest first, less 10.1.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn without_h264_every_graphics_version_is_offered_with_avc_off() {
+        use ironrdp_egfx::pdu::{
+            CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags, CapabilitiesV104Flags,
+            CapabilitiesV107Flags, CapabilityVersion,
+        };
+
+        let advertised = advertised_capabilities(graphics_pipeline_without_h264());
+
+        let versions: Vec<_> = advertised.iter().map(CapabilitySet::version).collect();
+        assert_eq!(
+            versions,
+            [
+                CapabilityVersion::V10_7,
+                CapabilityVersion::V10_6,
+                CapabilityVersion::V10_5,
+                CapabilityVersion::V10_4,
+                CapabilityVersion::V10_3,
+                CapabilityVersion::V10_2,
+                CapabilityVersion::V10,
+                CapabilityVersion::V8_1,
+                CapabilityVersion::V8,
+            ]
+        );
+        for capability in &advertised {
+            let avc_off = match capability {
+                CapabilitySet::V8 { .. } => true,
+                CapabilitySet::V8_1 { flags } => !flags.contains(CapabilitiesV81Flags::AVC420_ENABLED),
+                CapabilitySet::V10 { flags } | CapabilitySet::V10_2 { flags } => {
+                    flags.contains(CapabilitiesV10Flags::AVC_DISABLED)
+                }
+                CapabilitySet::V10_3 { flags } => flags.contains(CapabilitiesV103Flags::AVC_DISABLED),
+                CapabilitySet::V10_4 { flags }
+                | CapabilitySet::V10_5 { flags }
+                | CapabilitySet::V10_6 { flags }
+                | CapabilitySet::V10_6Err { flags } => flags.contains(CapabilitiesV104Flags::AVC_DISABLED),
+                CapabilitySet::V10_7 { flags } => flags.contains(CapabilitiesV107Flags::AVC_DISABLED),
+                CapabilitySet::V10_1 => false,
+            };
+            assert!(avc_off, "{capability:?} leaves AVC on");
+        }
+    }
 
     // Test helpers
     fn create_test_input_channel() -> (
