@@ -1,4 +1,5 @@
 use ironrdp_bulk::BulkCompressor;
+use ironrdp_bulk::flags as bulk_flags;
 use ironrdp_core::{Decode as _, MonotonicInstant, ReadCursor, WriteBuf, decode};
 use ironrdp_dvc::{DrdynvcClient, DvcClientProcessor, DynamicChannelMut, DynamicChannelRef};
 use ironrdp_pdu::gcc::{ChannelName, ChannelOptions, Monitor};
@@ -16,12 +17,13 @@ use ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu;
 use ironrdp_pdu::rdp::session_info::{
     InfoData, LogonErrorsInfo, LogonInfoVersion1, LogonInfoVersion2, SaveSessionInfoPdu, ServerAutoReconnect,
 };
+use ironrdp_pdu::rdp::vc::ChannelControlFlags;
 use ironrdp_pdu::x224::X224;
 use ironrdp_svc::{
     ChannelFlags, StaticChannelSet, StaticVirtualChannel, SvcMessage, SvcProcessor, SvcProcessorMessages,
     client_encode_svc_messages_with_max_chunk_len,
 };
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::autodetect::AutoDetectResponder;
 use crate::{SessionError, SessionErrorExt as _, SessionResult, reason_err};
@@ -276,7 +278,11 @@ impl Processor {
             self.record_bandwidth_bytes(frame.len());
             let maximum_chunk_size = self.static_channels.maximum_chunk_size();
             if let Some(svc) = self.static_channels.get_by_channel_id_mut(channel_id) {
-                let response_pdus = svc.process(data_ctx.user_data).map_err(SessionError::pdu)?;
+                let response_pdus = svc
+                    .process_with_decompression(data_ctx.user_data, |chunk, flags| {
+                        Self::decompress_static_channel_chunk(chunk, flags, bulk_decompressor)
+                    })
+                    .map_err(SessionError::pdu)?;
                 process_svc_messages(
                     response_pdus,
                     channel_id,
@@ -395,6 +401,37 @@ impl Processor {
                 Ok(vec![ProcessorOutput::ServerRedirection(Box::new(redirection))])
             }
         }
+    }
+
+    fn decompress_static_channel_chunk(
+        chunk: &[u8],
+        flags: ChannelControlFlags,
+        bulk_decompressor: &mut Option<BulkCompressor>,
+    ) -> Result<Vec<u8>, &'static str> {
+        let Some(decompressor) = bulk_decompressor.as_mut() else {
+            return Err("received compressed static channel data without a negotiated decompressor");
+        };
+
+        // The Channel PDU Header carries the compression package and the same
+        // history-control bits as the bulk compression flags.
+        let mut compression_flags = (flags.bits() & 0x000F_0000) >> 16;
+        if flags.contains(ChannelControlFlags::PACKET_COMPRESSED) {
+            compression_flags |= bulk_flags::PACKET_COMPRESSED;
+        }
+        if flags.contains(ChannelControlFlags::PACKET_AT_FRONT) {
+            compression_flags |= bulk_flags::PACKET_AT_FRONT;
+        }
+        if flags.contains(ChannelControlFlags::PACKET_FLUSHED) {
+            compression_flags |= bulk_flags::PACKET_FLUSHED;
+        }
+
+        decompressor
+            .decompress(chunk, compression_flags)
+            .map(|data| data.to_vec())
+            .map_err(|error| {
+                warn!(%error, "Static channel bulk decompression failed");
+                "static channel bulk decompression failed"
+            })
     }
 
     fn process_share_data(
