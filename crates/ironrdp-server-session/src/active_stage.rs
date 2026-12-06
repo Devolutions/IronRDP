@@ -3,14 +3,23 @@ use alloc::vec::Vec;
 use ironrdp_core::MonotonicInstant;
 use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
 use ironrdp_pdu::Action;
+use ironrdp_pdu::gcc::ChannelName;
+use ironrdp_pdu::gcc::ClientEarlyCapabilityFlags;
+use ironrdp_pdu::rdp::capability_sets::{Rail, WindowList};
+use ironrdp_pdu::rdp::headers::ShareDataPdu;
+use ironrdp_pdu::rdp::server_error_info::ErrorInfo;
+use ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu;
+use ironrdp_pdu::window::WindowingOrder;
 use ironrdp_rdpemt::TunnelSubHeader;
-use ironrdp_svc::{StaticChannelId, StaticChannelSet, SvcProcessor};
+use ironrdp_svc::{StaticChannelId, StaticChannelSet, SvcMessage, SvcProcessor, SvcProcessorMessages};
 
+use crate::heartbeat::HeartbeatConfig;
 use crate::{KeyboardEvent, MouseEvent, ServerSessionResult, autodetect, fast_path, x224};
 
 /// Protocol state of one RDP server connection once its connection sequence has completed.
 pub struct ServerActiveStage {
     x224_processor: x224::Processor,
+    fast_path_processor: fast_path::Processor,
 }
 
 /// Builder for [`ServerActiveStage`].
@@ -22,6 +31,24 @@ pub struct ServerActiveStageBuilder {
     pub user_channel_id: u16,
     pub io_channel_id: u16,
     pub message_channel_id: Option<u16>,
+    /// The client's early capability flags, from its GCC Client Core Data ([MS-RDPBCGR] 2.2.1.3.2).
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+    pub client_early_capability_flags: ClientEarlyCapabilityFlags,
+    /// The client's Remote Programs Capability Set ([MS-RDPERP] 2.2.1.1.1).
+    ///
+    /// RemoteApp counts as negotiated when both it and [`Self::window_list`] are present.
+    ///
+    /// [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/
+    pub rail: Option<Rail>,
+    /// The client's Window List Capability Set ([MS-RDPERP] 2.2.1.1.2).
+    ///
+    /// [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/
+    pub window_list: Option<WindowList>,
+    /// The client's Multifragment Update MaxRequestSize ([MS-RDPBCGR] 2.2.7.2.6).
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+    pub max_graphics_size: Option<usize>,
     /// Whether the server measures RTT and bandwidth with auto-detect ([MS-RDPBCGR] 1.3.9).
     ///
     /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
@@ -40,6 +67,10 @@ impl ServerActiveStageBuilder {
             user_channel_id,
             io_channel_id,
             message_channel_id,
+            client_early_capability_flags,
+            rail,
+            window_list,
+            max_graphics_size,
             autodetect,
             soft_sync_negotiated,
             multitransport_response_success,
@@ -51,10 +82,12 @@ impl ServerActiveStageBuilder {
                 user_channel_id,
                 io_channel_id,
                 message_channel_id,
+                client_early_capability_flags,
                 autodetect,
                 soft_sync_negotiated,
                 multitransport_response_success,
             }),
+            fast_path_processor: fast_path::Processor::new(remote_app(rail, window_list), max_graphics_size),
         }
     }
 }
@@ -120,9 +153,122 @@ impl ServerActiveStage {
     /// The static channels and MCS channel IDs stay as they are.
     ///
     /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
-    pub fn reactivate(&mut self, soft_sync_negotiated: bool, multitransport_response_success: Option<bool>) {
+    pub fn reactivate(
+        &mut self,
+        rail: Option<Rail>,
+        window_list: Option<WindowList>,
+        max_graphics_size: Option<usize>,
+        soft_sync_negotiated: bool,
+        multitransport_response_success: Option<bool>,
+    ) {
+        self.fast_path_processor
+            .reactivate(remote_app(rail, window_list), max_graphics_size);
         self.x224_processor
             .reactivate(soft_sync_negotiated, multitransport_response_success);
+    }
+
+    /// Whether the client advertised `SUPPORT_HEART_BEAT_PDU` in its GCC Client Core Data.
+    pub fn client_supports_heartbeat(&self) -> bool {
+        self.x224_processor.client_supports_heartbeat()
+    }
+
+    /// Encodes SVC messages for the channel of `C`, ready to send to the client.
+    ///
+    /// Fails when the client did not join that channel.
+    pub fn process_svc_processor_messages<C: SvcProcessor + 'static>(
+        &self,
+        messages: SvcProcessorMessages<C>,
+    ) -> ServerSessionResult<Vec<u8>> {
+        self.x224_processor.process_svc_processor_messages(messages)
+    }
+
+    /// Encodes SVC messages for a runtime-defined channel name, ready to send to the client.
+    ///
+    /// Fails when the client did not join that channel.
+    pub fn process_svc_messages_by_name(
+        &self,
+        channel_name: &ChannelName,
+        messages: Vec<SvcMessage>,
+    ) -> ServerSessionResult<Vec<u8>> {
+        self.x224_processor.process_svc_messages_by_name(channel_name, messages)
+    }
+
+    /// Routes EGFX messages over the UDP tunnel once EGFX has moved there, otherwise over TCP,
+    /// and brackets large writes with a bandwidth measurement.
+    ///
+    /// `egfx_channel_id` is the ID of the EGFX dynamic channel, or `None` while it is not open.
+    /// `now` is read from a monotonic clock.
+    pub fn encode_egfx_messages(
+        &mut self,
+        egfx_channel_id: Option<u32>,
+        messages: Vec<SvcMessage>,
+        now: MonotonicInstant,
+    ) -> ServerSessionResult<Vec<ServerActiveStageOutput>> {
+        self.x224_processor.encode_egfx_messages(egfx_channel_id, messages, now)
+    }
+
+    /// Encodes the auto-detect requests due at an RTT probe tick, in the order they are sent.
+    ///
+    /// Returns nothing with auto-detect off or without a message channel.
+    pub fn drive_autodetect(&mut self, now: MonotonicInstant) -> ServerSessionResult<Vec<Vec<u8>>> {
+        self.x224_processor.drive_autodetect(now)
+    }
+
+    /// Encodes a Server Heartbeat PDU ([MS-RDPBCGR] 2.2.16.1).
+    ///
+    /// Returns `None` when the client did not advertise heartbeat support or no message channel was negotiated.
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+    pub fn encode_heartbeat(&self, config: &HeartbeatConfig) -> ServerSessionResult<Option<Vec<u8>>> {
+        self.x224_processor.encode_heartbeat(config)
+    }
+
+    /// Encodes window orders as Fast-Path Orders updates ([MS-RDPERP] 2.2.1.3), all fragments back to back.
+    ///
+    /// `server_max_request_size` is the server's own limit on an update; the client's limit also applies.
+    /// Fails when RemoteApp, or the support level an order requires, was not negotiated, or when
+    /// the update exceeds the graphics limit.
+    ///
+    /// [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/
+    pub fn encode_windowing_orders(
+        &self,
+        server_max_request_size: u32,
+        orders: &[WindowingOrder],
+    ) -> ServerSessionResult<Vec<u8>> {
+        self.fast_path_processor
+            .encode_windowing_orders(server_max_request_size, orders)
+    }
+
+    /// Encodes a Share Data PDU on the I/O channel, such as a Save Session Info PDU.
+    pub fn encode_share_data(&self, pdu: ShareDataPdu) -> ServerSessionResult<Vec<u8>> {
+        self.x224_processor.encode_share_data(pdu)
+    }
+
+    /// Encodes a Server Set Error Info PDU ([MS-RDPBCGR] 2.2.5.1.1).
+    ///
+    /// Returns `None` for a client that did not opt into it ([MS-RDPBCGR] 3.3.5.7.1).
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+    pub fn encode_error_info(&self, error_info: ErrorInfo) -> ServerSessionResult<Option<Vec<u8>>> {
+        self.x224_processor.encode_error_info(error_info)
+    }
+
+    /// Encodes a Server Redirection PDU ([MS-RDPBCGR] 2.2.13.3.1).
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+    pub fn encode_server_redirection(&self, redirection: ServerRedirectionPdu) -> ServerSessionResult<Vec<u8>> {
+        self.x224_processor.encode_server_redirection(redirection)
+    }
+
+    /// Encodes a Server Deactivate All PDU ([MS-RDPBCGR] 2.2.3.1).
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+    pub fn encode_deactivate_all(&self) -> ServerSessionResult<Vec<u8>> {
+        self.x224_processor.encode_deactivate_all()
+    }
+
+    pub fn get_channel_id_by_name(&self, name: &ChannelName) -> Option<StaticChannelId> {
+        self.x224_processor.get_channel_id_by_name(name)
     }
 
     pub fn get_svc_processor<T: SvcProcessor + 'static>(&self) -> Option<&T> {
@@ -194,4 +340,11 @@ pub enum AutoDetectMeasurement {
         /// completed without a usable figure.
         bandwidth_kbps: Option<u32>,
     },
+}
+
+fn remote_app(rail: Option<Rail>, window_list: Option<WindowList>) -> Option<fast_path::RemoteApp> {
+    Some(fast_path::RemoteApp {
+        rail: rail?,
+        window_list: window_list?,
+    })
 }
