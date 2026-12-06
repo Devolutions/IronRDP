@@ -1151,9 +1151,11 @@ impl GraphicsPipelineClient {
     fn handle_reset_graphics(&mut self, width: u32, height: u32) -> PduResult<()> {
         let output_size = Compositor::materializable_output_size(width, height);
 
-        // Per spec, ResetGraphics implicitly destroys all surfaces
-        self.surfaces.clear();
-        // The compositor reset below recomputes its budget without them.
+        // Surfaces outlive a reset: MS-RDPEGFX 3.3.5.14 has the client resize the Graphics Output
+        // Buffer and nothing more. Windows deletes the surfaces it replaces with DeleteSurface after
+        // the reset and keeps drawing into the others, such as a RemoteApp window's, which a client
+        // that dropped them would refuse as unknown.
+        // The compositor reset below recomputes its budget without these frames.
         self.avc444_frames.clear();
         self.compositor.reset(width, height);
         self.pending_output_reset = output_size;
@@ -2955,7 +2957,7 @@ mod tests {
     }
 
     #[test]
-    fn reset_graphics_clears_surfaces_and_frame_tracking() {
+    fn reset_graphics_keeps_surfaces_and_clears_frame_tracking() {
         let mut client = GraphicsPipelineClient::new(Box::new(TestHandler), None);
 
         let _ = client.handle_pdu(GfxPdu::CreateSurface(crate::pdu::CreateSurfacePdu {
@@ -2984,7 +2986,7 @@ mod tests {
             monitors: vec![],
         }));
 
-        assert!(client.surfaces.is_empty(), "surfaces should be cleared");
+        assert_eq!(client.surfaces.len(), 1, "a surface outlives the reset");
         assert!(client.current_frame_id.is_none(), "frame_id should be reset");
     }
 
@@ -3087,8 +3089,8 @@ mod tests {
             "an output over the memory budget must be rejected before framebuffer allocation"
         );
         assert!(
-            client.get_surface(7).is_none(),
-            "ResetGraphics destroys prior surfaces even when its output extent is rejected"
+            client.get_surface(7).is_some(),
+            "a rejected ResetGraphics leaves the surfaces as they were"
         );
         assert!(
             client

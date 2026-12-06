@@ -274,13 +274,19 @@ impl Compositor {
             .then_some((width, height))
     }
 
-    /// Handle `ResetGraphics`: set the output size and drop all surfaces and pending
-    /// output. The bitmap cache is kept while it stays within the protocol's cap.
+    /// Handle `ResetGraphics`: set the output size and drop the output deltas not yet
+    /// drained. Surfaces, window deltas and the bitmap cache are kept, the cache while it
+    /// stays within the protocol's cap.
     ///
-    /// Per MS-RDPEGFX 2.2.2.14 a reset implicitly destroys every surface and
-    /// redefines the graphics output, so deltas produced before it are discarded
-    /// along with the surfaces that produced them. That includes committed ones the
-    /// consumer has not drained yet: a payload may carry `EndFrame` and
+    /// MS-RDPEGFX 3.3.5.14 has the client resize the Graphics Output Buffer and nothing
+    /// more, so surfaces outlive it. Windows deletes the surfaces it replaces with
+    /// `DeleteSurface` after the reset and keeps drawing into the others, such as a RemoteApp window's,
+    /// so a surface dropped here makes its next command fail as one for an unknown
+    /// surface. A window delta is drawn into its window rather than the output, so the
+    /// new output does not change it either.
+    ///
+    /// Output deltas produced before the reset are discarded, including committed ones
+    /// the consumer has not drained yet: a payload may carry `EndFrame` and
     /// `ResetGraphics` together, and those deltas were clipped against the previous
     /// output, so painting them into the new one repaints stale pixels and, after a
     /// shrink, addresses a region the new output no longer contains.
@@ -295,14 +301,15 @@ impl Compositor {
     pub(crate) fn reset(&mut self, width: u32, height: u32) {
         self.output_width = u16::try_from(width).unwrap_or(u16::MAX);
         self.output_height = u16::try_from(height).unwrap_or(u16::MAX);
-        self.surfaces.clear();
-        self.frame.clear();
         self.ready.clear();
-        self.ready_windows.clear();
-        // Only the cache keeps its allocations, so only its charge remains. Within the
-        // 3.3.1.4 cap the cache leaves room in the budget for the surfaces the server creates
-        // after the reset. A server that filled the cache past the cap could otherwise hold
-        // that room for the rest of the session, so such a cache is dropped with the surfaces.
+        // The charge is counted again from what the reset keeps; codec buffers reserved beside
+        // a surface are dropped by their owner on a reset.
+        let kept_bytes = self.surfaces.values().map(|surface| surface.data.len()).sum::<usize>()
+            + self.ready_windows.iter().map(|update| update.data.len()).sum::<usize>()
+            + self.frame.len() * size_of::<DirtyRegion>();
+        // Within the 3.3.1.4 cap the cache leaves room in the budget for the surfaces the server
+        // creates after the reset. A server that filled the cache past the cap could otherwise
+        // hold that room for the rest of the session, so such a cache is dropped on the reset.
         let cached_bytes: usize = self.cache.values().map(|tile| tile.data.len()).sum();
         let cap = if self.small_bitmap_cache {
             SMALL_CACHE_BYTES
@@ -315,9 +322,9 @@ impl Compositor {
                 cap, "Bitmap cache exceeds the MS-RDPEGFX cap; dropping it on reset"
             );
             self.cache.clear();
-            self.allocated_bytes = 0;
+            self.allocated_bytes = kept_bytes;
         } else {
-            self.allocated_bytes = cached_bytes;
+            self.allocated_bytes = kept_bytes + cached_bytes;
         }
     }
 
@@ -1513,15 +1520,17 @@ mod tests {
         assert_eq!((updates[0].region.right, updates[0].region.bottom), (8, 8));
     }
 
-    /// `ResetGraphics` drops surfaces so later commands targeting them are no-ops.
+    /// A surface outlives `ResetGraphics`, mapping and all: only its `DeleteSurface` removes it.
+    // oracle: spec MS-RDPEGFX §3.3.5.14 - a reset only resizes the Graphics Output Buffer
     #[test]
-    fn reset_clears_surfaces() {
+    fn a_surface_outlives_a_reset() {
         let mut c = Compositor::default();
         c.reset(64, 64);
         c.create_surface(1, 16, 16);
         c.map_surface(1, 0, 0);
-        c.reset(64, 64);
+        c.end_frame();
         let _ = c.drain_output();
+        c.reset(32, 32);
 
         c.solid_fill(
             1,
@@ -1534,7 +1543,64 @@ mod tests {
             &[rect(0, 0, 8, 8)],
         );
         c.end_frame();
-        assert!(c.drain_output().is_empty());
+        let updates = c.drain_output();
+        assert_eq!(updates.len(), 1, "the kept surface still draws into the output");
+
+        c.delete_surface(1);
+        c.solid_fill(
+            1,
+            &Color {
+                b: 1,
+                g: 2,
+                r: 3,
+                xa: 0,
+            },
+            &[rect(0, 0, 8, 8)],
+        );
+        c.end_frame();
+        assert!(c.drain_output().is_empty(), "a deleted surface draws nothing");
+    }
+
+    /// A window update committed before `ResetGraphics` is still drained after it: it is drawn into
+    /// its window, which the new output size does not change.
+    #[test]
+    fn a_reset_keeps_window_updates_not_yet_drained() {
+        let mut c = Compositor::default();
+        c.create_surface(1, 1, 1);
+        c.map_surface_to_window(1, 7, (1, 1), (1, 1));
+        c.end_frame();
+        let _ = c.drain_window_updates();
+
+        c.apply_bitmap(1, &rect(0, 0, 1, 1), &[0x10, 0x20, 0x30, 0xFF]);
+        c.end_frame();
+        c.reset(32, 32);
+
+        let updates = c.drain_window_updates();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].window_id, 7);
+        assert_eq!(
+            c.allocated_bytes, BYTES_PER_PIXEL,
+            "the drain released the update's charge"
+        );
+    }
+
+    /// The surfaces a reset keeps stay charged, so a reset cannot reopen the budget for more.
+    #[test]
+    fn a_reset_keeps_charging_the_surfaces_it_keeps() {
+        const EDGE: u16 = 4096; // 4096 * 4096 * 4 == 64 MiB
+        let per_surface = usize::from(EDGE) * usize::from(EDGE) * BYTES_PER_PIXEL;
+        let fit = u16::try_from(MAX_COMPOSITOR_BYTES / per_surface).unwrap();
+
+        let mut c = Compositor::default();
+        c.reset(1920, 1080);
+        for id in 0..fit {
+            c.create_surface(id, EDGE, EDGE);
+        }
+        c.reset(1280, 720);
+
+        assert_eq!(c.allocated_bytes, usize::from(fit) * per_surface);
+        c.create_surface(fit, EDGE, EDGE);
+        assert!(!c.has_surface(fit), "the surface crossing the budget is still refused");
     }
 
     /// A `SurfaceToSurface` source rectangle larger than the source surface is
@@ -1632,34 +1698,36 @@ mod tests {
         assert_eq!(c.surfaces.len(), 1);
     }
 
-    /// `ResetGraphics` empties the surface map, so its charge goes with it; the cache
-    /// survives the reset and so does its charge.
+    /// `ResetGraphics` keeps the surfaces and the cache, and so their charges.
     #[test]
-    fn reset_releases_the_surface_charge_and_keeps_the_cache() {
+    fn reset_keeps_the_surface_and_cache_charges() {
         const EDGE: u16 = 4096;
+        let per_surface = usize::from(EDGE) * usize::from(EDGE) * BYTES_PER_PIXEL;
         let mut c = Compositor::default();
         c.reset(1920, 1080);
         c.create_surface(1, EDGE, EDGE);
         c.create_surface(2, EDGE, EDGE);
-        assert!(c.allocated_bytes > 0);
 
         c.reset(1920, 1080);
-        assert_eq!(
-            c.allocated_bytes, 0,
-            "reset drops every surface, so it drops the charge"
-        );
+        assert_eq!(c.allocated_bytes, 2 * per_surface, "the kept surfaces stay charged");
+        c.delete_surface(1);
+        c.delete_surface(2);
+        assert_eq!(c.allocated_bytes, 0, "deleting them releases the charge");
 
         c.create_surface(1, 16, 16);
         c.map_surface(1, 0, 0);
         c.surface_to_cache(1, 7, 0, &rect(0, 0, 16, 16));
+        c.end_frame();
+        let _ = c.drain_output();
         let cached = c.cache[&7].data.len();
         assert!(cached > 0);
 
         c.reset(1920, 1080);
         assert_eq!(c.cache.len(), 1, "reset keeps the bitmap cache");
         assert_eq!(
-            c.allocated_bytes, cached,
-            "only the cache's charge remains after a reset"
+            c.allocated_bytes,
+            cached + 16 * 16 * BYTES_PER_PIXEL,
+            "the cache and the kept surface stay charged"
         );
 
         // The kept tile is still usable on a surface created after the reset.
@@ -1690,7 +1758,11 @@ mod tests {
 
         c.reset(1920, 1080);
         assert!(c.cache.is_empty(), "a cache over the cap does not survive the reset");
-        assert_eq!(c.allocated_bytes, 0);
+        assert_eq!(
+            c.allocated_bytes,
+            usize::from(EDGE) * usize::from(EDGE) * BYTES_PER_PIXEL,
+            "only the kept surface stays charged"
+        );
     }
 
     /// A server confirming a 16 MB cache drops a larger one on reset.
@@ -1713,7 +1785,11 @@ mod tests {
         c.set_small_bitmap_cache(true);
         c.reset(1920, 1080);
         assert!(c.cache.is_empty(), "a 32 MiB cache exceeds the 16 MB cap");
-        assert_eq!(c.allocated_bytes, 0);
+        assert_eq!(
+            c.allocated_bytes,
+            usize::from(EDGE) * usize::from(EDGE) * BYTES_PER_PIXEL,
+            "only the kept surface stays charged"
+        );
     }
 
     /// Cache slots are a second allocation pool keyed by `u16`. Charging them against
@@ -2023,6 +2099,10 @@ mod tests {
         // outside the new bounds entirely.
         c.reset(1920, 1080);
         assert!(c.drain_output().is_empty(), "pre-reset deltas must not be drainable");
-        assert_eq!(c.allocated_bytes, 0);
+        assert_eq!(
+            c.allocated_bytes,
+            2048 * 2048 * BYTES_PER_PIXEL,
+            "only the kept surface stays charged"
+        );
     }
 }

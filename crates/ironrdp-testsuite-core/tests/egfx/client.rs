@@ -1414,22 +1414,16 @@ fn client_deletes_surface_via_process() {
     assert!(client.get_surface(5).is_none(), "surface should be gone after delete");
 }
 
+/// A surface outlives `ResetGraphics` and takes commands after it, as Windows sends them to a
+/// RemoteApp window's surface after a desktop resize; only `DeleteSurface` removes it.
+// oracle: spec MS-RDPEGFX §3.3.5.14 - a reset only resizes the Graphics Output Buffer
 #[test]
-fn client_resets_surfaces_via_process() {
-    let mut client = setup_active_client_with_surface(None, 1, 100, 100);
+fn surfaces_outlive_reset_graphics_until_deleted() {
+    let mut client = setup_active_client_with_surface(None, 1, 4, 4);
+    client
+        .process(0, &encode_for_process(&create_surface(2, 8, 8)))
+        .expect("create 2");
 
-    // Create a second surface
-    let create2 = GfxPdu::CreateSurface(CreateSurfacePdu {
-        surface_id: 2,
-        width: 200,
-        height: 200,
-        pixel_format: PixelFormat::XRgb,
-    });
-    client.process(0, &encode_for_process(&create2)).expect("create 2");
-    assert!(client.get_surface(1).is_some());
-    assert!(client.get_surface(2).is_some());
-
-    // ResetGraphics should clear all surfaces
     let reset = GfxPdu::ResetGraphics(ResetGraphicsPdu {
         width: 1920,
         height: 1080,
@@ -1437,14 +1431,28 @@ fn client_resets_surfaces_via_process() {
     });
     client.process(0, &encode_for_process(&reset)).expect("reset");
 
-    assert!(
-        client.get_surface(1).is_none(),
-        "surface 1 should be cleared after reset"
-    );
-    assert!(
-        client.get_surface(2).is_none(),
-        "surface 2 should be cleared after reset"
-    );
+    assert!(client.get_surface(1).is_some(), "surface 1 outlives the reset");
+    assert!(client.get_surface(2).is_some(), "surface 2 outlives the reset");
+
+    let wire = GfxPdu::WireToSurface1(WireToSurface1Pdu {
+        surface_id: 1,
+        codec_id: Codec1Type::Uncompressed,
+        pixel_format: PixelFormat::XRgb,
+        destination_rectangle: ExclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: 4,
+            bottom: 4,
+        },
+        bitmap_data: vec![0u8; 4 * 4 * 4],
+    });
+    client
+        .process(0, &encode_for_process(&wire))
+        .expect("a surface kept through the reset takes commands");
+
+    let delete = GfxPdu::DeleteSurface(DeleteSurfacePdu { surface_id: 2 });
+    client.process(0, &encode_for_process(&delete)).expect("delete 2");
+    assert!(client.get_surface(2).is_none(), "DeleteSurface removes it");
 }
 
 // ============================================================================
