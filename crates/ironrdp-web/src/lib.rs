@@ -19,6 +19,7 @@ mod audio;
 mod camera;
 mod canvas;
 mod clipboard;
+mod credentials;
 mod cursor;
 mod drive;
 mod entra;

@@ -4,8 +4,8 @@
     import type { Session } from '../../models/session';
     import {
         preConnectionBlob,
+        credentialsCallback,
         displayControl,
-        kdcProxyUrl,
         vmConnect,
         init,
         type VmConnectMode,
@@ -117,11 +117,9 @@
 
         const configBuilder = userInteraction
             .configBuilder()
-            .withUsername(username)
-            .withPassword(password)
+            .withExtension(credentialsCallback(() => ({ username, password, domain, kdcProxyUrl: kdc_proxy_url })))
             .withDestination(hostname)
             .withProxyAddress(gatewayAddress)
-            .withServerDomain(domain)
             .withAuthToken(authtoken)
             .withDesktopSize(desktopSize)
             .withExtension(displayControl(true));
@@ -132,10 +130,6 @@
 
         if (vmconnectId !== '') {
             configBuilder.withExtension(vmConnect(vmconnectId, vmconnectMode));
-        }
-
-        if (kdc_proxy_url !== '') {
-            configBuilder.withExtension(kdcProxyUrl(kdc_proxy_url));
         }
 
         const config = configBuilder.build();
