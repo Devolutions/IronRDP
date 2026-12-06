@@ -19,11 +19,12 @@ use ironrdp_pdu::rdp::autodetect::{AutoDetectRequest, AutoDetectResponse};
 use ironrdp_rdpemt::{SubHeaderType, TunnelSubHeader};
 use tracing::{trace, warn};
 
+use crate::{ServerSessionError, ServerSessionErrorExt as _, ServerSessionResult};
+
 /// Number of RTT samples to retain for averaging.
 const RTT_WINDOW_SIZE: usize = 8;
 
 /// Probes older than this are discarded as unresponsive.
-#[expect(dead_code, reason = "the stage does not send RTT probes yet")]
 pub(crate) const RTT_PROBE_MAX_AGE_MS: u64 = 30_000;
 
 /// Run a bandwidth measurement once every this many RTT ticks. Bandwidth
@@ -563,4 +564,30 @@ pub fn response_from_sub_header(sub_header: &TunnelSubHeader) -> Option<AutoDete
             None
         }
     }
+}
+
+/// headerLength and headerTypeId, common to every auto-detect structure
+/// ([MS-RDPBCGR] 2.2.14.1).
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+const AUTODETECT_HEADER_SIZE: usize = 1 /* headerLength */ + 1 /* headerTypeId */;
+
+/// Carries an auto-detect request as an RDP_TUNNEL_SUBHEADER ([MS-RDPBCGR] 1.3.9, [MS-RDPEMT] 2.2.1.1.1).
+///
+/// The sub-header is the request itself, with none of the security header
+/// it is framed with on the message channel: Its SubHeaderLength and
+/// SubHeaderType are the request's headerLength and headerTypeId, so
+/// SubHeaderData starts at the sequence number.
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+/// [MS-RDPEMT]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemt/
+pub fn request_sub_header(request: &AutoDetectRequest) -> ServerSessionResult<TunnelSubHeader> {
+    let mut data = encode_vec(request).map_err(ServerSessionError::encode)?;
+    // Every auto-detect request starts with the two header bytes the
+    // sub-header supplies itself.
+    data.drain(..AUTODETECT_HEADER_SIZE);
+    Ok(TunnelSubHeader {
+        sub_header_type: SubHeaderType::AutoDetectRequest,
+        data,
+    })
 }
