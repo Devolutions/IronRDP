@@ -148,7 +148,7 @@ pub struct TextInputClient {
     server_version: Option<(u32, u32)>,
     /// The framing to send PDUs in, whatever the server's framing; see [`Self::with_framing`].
     framing: Option<Framing>,
-    /// The framing of the first message the server sent since the channels started.
+    /// The framing the server's messages last showed since the channels started.
     server_framing: Option<Framing>,
     /// Registered key targets (`TextInputHost`) and the text target on their thread.
     key_targets: BTreeMap<u32, u32>,
@@ -227,7 +227,8 @@ impl TextInputClient {
         })
     }
 
-    /// The framing of the messages the server sent since the channels started, once it sent one.
+    /// The framing the server's messages last showed since the channels started, once one did;
+    /// see [`ServerPdu::detect_framing`].
     pub fn server_framing(&self) -> Option<Framing> {
         self.server_framing
     }
@@ -730,8 +731,10 @@ impl DvcProcessor for ServerToClientChannel {
 
     fn process(&mut self, _channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
         let mut client = lock(&self.client);
-        if client.server_framing.is_none() && !payload.is_empty() {
-            let framing = Framing::detect(payload);
+        // A server that follows the client's framing switches to it once it reads the client.
+        if let Some(framing) = ServerPdu::detect_framing(payload)
+            && client.server_framing != Some(framing)
+        {
             debug!(?framing, "Text input server framing detected");
             client.server_framing = Some(framing);
         }

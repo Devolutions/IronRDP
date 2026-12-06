@@ -55,8 +55,8 @@ impl OpenChannel {
         self.channel_id
     }
 
-    /// True while this opening lasts: the channel has not closed or opened again, and no other
-    /// connection has started since.
+    /// True while this opening lasts: the channel has not closed or opened again, the client has
+    /// not turned integration off, and no other connection has started since.
     ///
     /// Reads an atomic counter, so it never waits on the [`SharedTextInputServer`] lock.
     pub fn is_current(&self) -> bool {
@@ -71,7 +71,7 @@ pub struct TextInputServer {
     client_version: Option<(u32, u32)>,
     /// The framing to send PDUs in, whatever the client's framing; see [`Self::with_framing`].
     framing: Option<Framing>,
-    /// The framing of the first message the client sent on this connection.
+    /// The framing the client's messages last showed on this connection.
     client_framing: Option<Framing>,
     /// False once the client turned remote text input integration off, until it turns it on again
     /// (`RDPTXT_REMOTE_INTEGRATION_STATUS_PDU`, [2.2.2.62]).
@@ -141,7 +141,8 @@ impl TextInputServer {
         })
     }
 
-    /// The framing of the messages the client sent on this connection, once it sent one.
+    /// The framing the client's messages last showed on this connection, once one did; see
+    /// [`ClientPdu::detect_framing`].
     pub fn client_framing(&self) -> Option<Framing> {
         self.client_framing
     }
@@ -235,9 +236,15 @@ impl TextInputServer {
             }
             ClientPdu::RemoteIntegrationStatus(status) => {
                 debug!(is_enabled = status.is_enabled, "Text input integration status received");
-                self.integration_enabled = status.is_enabled;
-                if !status.is_enabled {
+                let was_enabled = core::mem::replace(&mut self.integration_enabled, status.is_enabled);
+                if was_enabled && !status.is_enabled {
                     self.pending.clear();
+                    // Batches already taken from the queue must not reach the client either.
+                    self.openings.fetch_add(1, Ordering::AcqRel);
+                } else if !was_enabled && status.is_enabled && self.channel_id.is_some() {
+                    // The client may not know the version, which the server announces first: the
+                    // channel may have opened while integration was off, when nothing was sent.
+                    self.pending.insert(0, self.version_pdu());
                 }
             }
             _ => {}
@@ -255,19 +262,23 @@ impl TextInputServer {
             .try_for_each(|reply| self.send(reply))
     }
 
-    /// Records the framing of the first message the client sent on this connection.
+    /// Follows the framing of the client's messages, when a message tells it.
     ///
-    /// The server announced its version before it knew that framing, so it announces it again
-    /// when the client frames PDUs otherwise and so may not have read the first announcement.
+    /// The server announced its version in the framing it used until then, so it announces it
+    /// again when following the client changes that framing: the client may not have read the
+    /// first announcement.
     fn detect_client_framing(&mut self, message: &[u8]) {
-        if self.client_framing.is_some() || message.is_empty() {
+        let Some(framing) = ClientPdu::detect_framing(message) else {
+            return;
+        };
+        if self.client_framing == Some(framing) {
             return;
         }
-        let framing = Framing::detect(message);
+        let previous = self.framing();
         self.client_framing = Some(framing);
         debug!(?framing, "Text input client framing detected");
-        if self.framing.is_none()
-            && framing != Framing::default()
+        if self.framing() != previous
+            && self.integration_enabled
             && self.channel_id.is_some()
             && self.pending.len() < MAX_PENDING_PDUS
         {
@@ -375,7 +386,8 @@ impl DvcProcessor for ServerToClientChannel {
         }
         debug!(channel_id, "Text input server-to-client channel started");
         server.set_channel(Some(channel_id));
-        server.client_version = None;
+        // The client may have announced its version already, on the other channel; a new
+        // connection forgets it.
         if !server.integration_enabled {
             return Ok(Vec::new());
         }
