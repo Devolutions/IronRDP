@@ -5,6 +5,7 @@ use std::sync::Arc;
 use bytes::{Bytes, BytesMut};
 use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
 use ironrdp_graphics::diff;
+use ironrdp_pdu::geometry::{InclusiveRectangle, Rectangle as _};
 use ironrdp_pdu::pointer::PointerPositionAttribute;
 use tracing::{debug, warn};
 
@@ -181,6 +182,37 @@ impl Framebuffer {
                 bitmap.sub(x, y, width, height)
             })
             .for_each(|sub| self.update(&sub));
+    }
+
+    /// A copy of the pixels in `area`, cut to the framebuffer, or `None` when `area` lies outside it.
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
+    pub(crate) fn copy_area(&self, area: &InclusiveRectangle) -> Option<BitmapUpdate> {
+        let frame = InclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: self.width.get() - 1,
+            bottom: self.height.get() - 1,
+        };
+        let area = area.intersect(&frame)?;
+        let bpp = usize::from(self.format.bytes_per_pixel());
+        let row_len = usize::from(area.width()) * bpp;
+        let mut data = Vec::with_capacity(row_len * usize::from(area.height()));
+        // `area` lies inside the frame by now, and the frame holds `height` rows of `stride` bytes, so every row slice
+        // below is in range.
+        for y in area.top..=area.bottom {
+            let start = usize::from(y) * self.stride + usize::from(area.left) * bpp;
+            data.extend_from_slice(&self.data[start..start + row_len]);
+        }
+
+        Some(BitmapUpdate {
+            x: area.left,
+            y: area.top,
+            width: NonZeroU16::new(area.width())?,
+            height: NonZeroU16::new(area.height())?,
+            format: self.format,
+            data: data.into(),
+            stride: NonZeroUsize::new(row_len)?,
+        })
     }
 }
 
@@ -428,6 +460,21 @@ pub trait RdpServerDisplay: Send {
     /// Request a new size for the display
     fn request_layout(&mut self, layout: DisplayControlMonitorLayout) {
         debug!(?layout, "Requesting layout")
+    }
+
+    /// Request that `area` of the desktop be sent again, because the client asked and the server can't do it itself.
+    ///
+    /// The server answers a Refresh Rect PDU ([MS-RDPBCGR] 2.2.11.2) from the desktop it keeps from bitmap updates.
+    /// It calls this instead when it has none to answer from: while the graphics pipeline has a surface, before a
+    /// bitmap update has covered the whole desktop, and after pipeline output until another one does.
+    /// The display sends the area again the way it draws it, as a bitmap update or through its surfaces.
+    /// The default only logs, which leaves the request unanswered.
+    ///
+    /// `area` bounds every area the PDU lists, in desktop coordinates, and can reach past the desktop.
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+    fn request_redraw(&mut self, area: InclusiveRectangle) {
+        debug!(?area, "Requesting redraw")
     }
 
     /// The maximum number of monitors this display will honor in a client's

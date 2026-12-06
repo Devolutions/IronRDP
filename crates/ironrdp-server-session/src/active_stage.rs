@@ -5,6 +5,7 @@ use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
 use ironrdp_pdu::Action;
 use ironrdp_pdu::gcc::ChannelName;
 use ironrdp_pdu::gcc::ClientEarlyCapabilityFlags;
+use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_pdu::rdp::capability_sets::{Rail, WindowList};
 use ironrdp_pdu::rdp::headers::ShareDataPdu;
 use ironrdp_pdu::rdp::server_error_info::ErrorInfo;
@@ -298,6 +299,14 @@ pub enum ServerActiveStageOutput {
     ///
     /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
     DisplaySuppressed(bool),
+    /// The client asked for this area of the desktop again with a Refresh Rect PDU ([MS-RDPBCGR] 2.2.11.2).
+    ///
+    /// It's the rectangle bounding every area the PDU lists, so a PDU costs at most one redraw of the desktop.
+    /// [MS-RDPBCGR] 3.3.5.11.1 says that once the PDU is processed, "the server MUST send updated graphics data for
+    /// the region specified by the PDU".
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+    Redraw(InclusiveRectangle),
     /// A client auto-detect response completed a measurement ([MS-RDPBCGR] 1.3.9).
     ///
     /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
