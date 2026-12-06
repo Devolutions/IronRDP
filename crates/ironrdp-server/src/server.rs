@@ -2395,19 +2395,27 @@ impl ConnectionDriver {
     /// Records that the sideband transport is gone, so the connection continues TCP-only.
     fn udp_transport_closed(&mut self) -> ServerResult<()> {
         self.udp_transport = None;
-        self.stage.udp_transport_closed().map_err_as()
+        self.stage
+            .udp_transport_closed()
+            .map_err_kind("close the UDP transport", ServerErrorKind::Session)
     }
 
     /// Processes a frame received on the main transport, then does what the plugin channels it reached need.
     fn process(&mut self, action: Action, frame: &[u8]) -> ServerResult<Vec<ServerActiveStageOutput>> {
-        let mut outputs = self.stage.process(action, frame, monotonic_now()).map_err_as()?;
+        let mut outputs = self
+            .stage
+            .process(action, frame, monotonic_now())
+            .map_err_kind("process a client frame", ServerErrorKind::Session)?;
         outputs.extend(self.start_deferred_rdpsnd()?);
         Ok(outputs)
     }
 
     /// Processes the DRDYNVC payload of a Tunnel Data PDU, then does what the plugin channels it reached need.
     fn process_udp_payload(&mut self, payload: &[u8]) -> ServerResult<Vec<ServerActiveStageOutput>> {
-        let mut outputs = self.stage.process_udp_payload(payload).map_err_as()?;
+        let mut outputs = self
+            .stage
+            .process_udp_payload(payload)
+            .map_err_kind("process a UDP payload", ServerErrorKind::Session)?;
         outputs.extend(self.start_deferred_rdpsnd()?);
         Ok(outputs)
     }
@@ -2421,7 +2429,10 @@ impl ConnectionDriver {
         else {
             return Ok(None);
         };
-        let data = self.stage.process_svc_processor_messages(messages).map_err_as()?;
+        let data = self
+            .stage
+            .process_svc_processor_messages(messages)
+            .map_err_kind("start deferred audio output", ServerErrorKind::Session)?;
         Ok(Some(ServerActiveStageOutput::ResponseFrame(data)))
     }
 
@@ -2457,7 +2468,7 @@ impl ConnectionDriver {
         let data = self
             .stage
             .process_svc_processor_messages(SvcProcessorMessages::<CliprdrServer>::new(messages))
-            .map_err_as()?;
+            .map_err_kind("drive clipboard timeouts", ServerErrorKind::Session)?;
 
         Ok(Some(ServerActiveStageOutput::ResponseFrame(data)))
     }
@@ -3228,7 +3239,9 @@ impl RdpServer {
                 errors_info: None,
             }),
         });
-        let data = stage.encode_share_data(pdu).map_err_as()?;
+        let data = stage
+            .encode_share_data(pdu)
+            .map_err_kind("encode the auto-reconnect cookie", ServerErrorKind::Session)?;
         writer
             .write_all(&data)
             .await
@@ -3270,7 +3283,9 @@ impl RdpServer {
                 info_type,
                 info_data,
             });
-            stage.encode_share_data(pdu).map_err_as::<ServerErrorKind>()
+            stage
+                .encode_share_data(pdu)
+                .map_err_kind("encode the logon notification", ServerErrorKind::Session)
         };
 
         let logon_info = if client_info_flags.contains(rdp::client_info::ClientInfoFlags::LOGON_NOTIFY) {
@@ -4540,7 +4555,9 @@ impl RdpServer {
         if let DisplayUpdate::Resize(desktop_size) = update {
             debug!(?desktop_size, "Display resize");
             encoder.set_desktop_size(desktop_size);
-            let deactivate_all = stage.encode_deactivate_all().map_err_as()?;
+            let deactivate_all = stage
+                .encode_deactivate_all()
+                .map_err_kind("encode Deactivate All", ServerErrorKind::Session)?;
             writer
                 .write_all(&deactivate_all)
                 .await
@@ -4615,7 +4632,9 @@ impl RdpServer {
                 return Ok(());
             }
         };
-        let data = stage.process_svc_processor_messages(messages).map_err_as()?;
+        let data = stage
+            .process_svc_processor_messages(messages)
+            .map_err_kind("encode a clipboard message", ServerErrorKind::Session)?;
         let queued = match completion {
             Some(completion) => writer.queue_with_completion(data, WriteCompletion::Clipboard(completion)),
             None => writer.queue_pdu(data, None),
@@ -4712,7 +4731,9 @@ impl RdpServer {
             }
         }
         .map_err_kind("failed to send rdpsnd event", ServerErrorKind::Pdu)?;
-        let data = stage.process_svc_processor_messages(msgs).map_err_as()?;
+        let data = stage
+            .process_svc_processor_messages(msgs)
+            .map_err_kind("encode an audio output message", ServerErrorKind::Session)?;
         let queued = match permit {
             Some(permit) => writer.queue_with_completion(data, WriteCompletion::Rdpsnd(permit)),
             None => writer.queue_pdu(data, None),
@@ -4915,7 +4936,7 @@ impl RdpServer {
                     let data = conn
                         .stage
                         .process_svc_messages_by_name(&name, vec![message])
-                        .map_err_as()?;
+                        .map_err_kind("encode a static channel message", ServerErrorKind::Session)?;
                     // The writer future checks `completion` and `is_current`
                     // again right before it writes the PDU, and completes it
                     // after the write.
@@ -4944,7 +4965,7 @@ impl RdpServer {
                     let update = match conn
                         .stage
                         .encode_windowing_orders(self.opts.max_request_size, &request.orders)
-                        .map_err_as()
+                        .map_err_kind("encode window orders", ServerErrorKind::Session)
                     {
                         Ok(update) => update,
                         Err(error) => {
@@ -4989,7 +5010,10 @@ impl RdpServer {
                 }
                 ServerEvent::Redirect(redirection) => {
                     debug!(?redirection, "Got redirect event");
-                    let data = conn.stage.encode_server_redirection(*redirection).map_err_as()?;
+                    let data = conn
+                        .stage
+                        .encode_server_redirection(*redirection)
+                        .map_err_kind("encode the server redirection", ServerErrorKind::Session)?;
                     writer
                         .write_all(&data)
                         .await
@@ -5127,7 +5151,7 @@ impl RdpServer {
                     let data = conn
                         .stage
                         .process_svc_processor_messages(SvcProcessorMessages::<RdpdrServer>::new(msgs))
-                        .map_err_as()?;
+                        .map_err_kind("encode a device redirection message", ServerErrorKind::Session)?;
                     writer
                         .write_all(&data)
                         .await
@@ -5408,7 +5432,7 @@ impl RdpServer {
                         let outputs = conn
                             .stage
                             .encode_egfx_messages(egfx_channel_id, messages, monotonic_now())
-                            .map_err_as()?;
+                            .map_err_kind("encode graphics pipeline messages", ServerErrorKind::Session)?;
                         if self.execute_connection_outputs(conn, writer, outputs).await? {
                             *events = pending.collect();
                             return Ok(RunState::Disconnect);
@@ -5416,7 +5440,11 @@ impl RdpServer {
                     }
                 },
                 ServerEvent::AutoDetectRttRequest => {
-                    for data in conn.stage.drive_autodetect(monotonic_now()).map_err_as()? {
+                    for data in conn
+                        .stage
+                        .drive_autodetect(monotonic_now())
+                        .map_err_kind("encode auto-detect requests", ServerErrorKind::Session)?
+                    {
                         writer
                             .write_all(&data)
                             .await
@@ -5661,7 +5689,7 @@ impl RdpServer {
                     } else if heartbeat_gate.tick(queue.writes.get()) {
                         conn.stage
                             .encode_heartbeat(&config)
-                            .map_err_as()?
+                            .map_err_kind("encode a heartbeat", ServerErrorKind::Session)?
                             .map(ServerActiveStageOutput::ResponseFrame)
                             .into_iter()
                             .collect()
@@ -6718,7 +6746,7 @@ where
 fn encode_drdynvc(stage: &ServerActiveStage, messages: Vec<SvcMessage>) -> ServerResult<Vec<u8>> {
     stage
         .process_svc_processor_messages(SvcProcessorMessages::<dvc::DrdynvcServer>::new(messages))
-        .map_err_as()
+        .map_err_kind("encode DRDYNVC messages", ServerErrorKind::Session)
 }
 
 /// The [`ConnectionHandler`] shared between `run`'s live connection and a
