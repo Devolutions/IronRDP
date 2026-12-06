@@ -27,7 +27,7 @@ use tracing::{debug, trace, warn};
 use crate::channel::{lock, process_frames, versioned_messages};
 use crate::pdu::{
     AcknowledgeHostOperationPdu, AcknowledgeOperationPdu, AcknowledgeUndoPendingKeyEventsPdu, AcknowledgementType,
-    CandidateList, ClientOptions, ClientPdu, EditControlFocusPdu, EditControlInfo, EditControlRange,
+    CandidateList, ClientOptions, ClientPdu, EditControlFocusPdu, EditControlInfo, EditControlRange, Framing,
     NotifyClientVersionPdu, PduLayout, ReconversionCandidatesPdu, ReportClientOptionsPdu, ServerPdu, TextInputFeature,
     TextInputRect, TextString, UpdateModePdu, UpdateTextAndSelectionPdu,
 };
@@ -146,6 +146,10 @@ pub struct TextInputClient {
     config: TextInputConfig,
     observer: Option<TextInputObserver>,
     server_version: Option<(u32, u32)>,
+    /// The framing to send PDUs in, whatever the server's framing; see [`Self::with_framing`].
+    framing: Option<Framing>,
+    /// The framing of the first message the server sent since the channels started.
+    server_framing: Option<Framing>,
     /// Registered key targets (`TextInputHost`) and the text target on their thread.
     key_targets: BTreeMap<u32, u32>,
     /// Last nonzero **ordinal** seen per key target.
@@ -177,6 +181,8 @@ impl TextInputClient {
             config,
             observer: None,
             server_version: None,
+            framing: None,
+            server_framing: None,
             key_targets: BTreeMap::new(),
             host_ordinals: BTreeMap::new(),
             edit_controls: BTreeMap::new(),
@@ -197,6 +203,13 @@ impl TextInputClient {
         self
     }
 
+    /// Frames the PDUs sent to the server as `framing`, instead of following the server's framing.
+    #[must_use]
+    pub fn with_framing(mut self, framing: Framing) -> Self {
+        self.framing = Some(framing);
+        self
+    }
+
     /// Wraps the client for sharing between [`ServerToClientChannel`] and [`ClientToServerChannel`].
     pub fn into_shared(self) -> SharedTextInputClient {
         Arc::new(Mutex::new(self))
@@ -212,6 +225,17 @@ impl TextInputClient {
         self.server_version.map_or(PduLayout::BASE, |server_version| {
             PduLayout::negotiated((self.config.version_major, self.config.version_minor), server_version)
         })
+    }
+
+    /// The framing of the messages the server sent since the channels started, once it sent one.
+    pub fn server_framing(&self) -> Option<Framing> {
+        self.server_framing
+    }
+
+    /// The framing of the PDUs sent to the server: the one [`Self::with_framing`] set, otherwise
+    /// the server's once it sent a message, otherwise [`Framing::Specified`].
+    pub fn framing(&self) -> Framing {
+        self.framing.or(self.server_framing).unwrap_or_default()
     }
 
     /// The edit control holding focus on the server.
@@ -522,6 +546,7 @@ impl TextInputClient {
     /// The replies still queued answer notifications of the previous channel, so they are dropped.
     pub fn reset(&mut self) {
         self.server_version = None;
+        self.server_framing = None;
         self.forget_registrations();
         self.pending.clear();
     }
@@ -660,6 +685,8 @@ impl core::fmt::Debug for TextInputClient {
         f.debug_struct("TextInputClient")
             .field("config", &self.config)
             .field("server_version", &self.server_version)
+            .field("framing", &self.framing)
+            .field("server_framing", &self.server_framing)
             .field("focused_host", &self.focused_host)
             .field("foreground_host", &self.foreground_host)
             .field("focus", &self.focus)
@@ -702,9 +729,17 @@ impl DvcProcessor for ServerToClientChannel {
     }
 
     fn process(&mut self, _channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
+        let mut client = lock(&self.client);
+        if client.server_framing.is_none() && !payload.is_empty() {
+            let framing = Framing::detect(payload);
+            debug!(?framing, "Text input server framing detected");
+            client.server_framing = Some(framing);
+        }
+        let framing = client.server_framing.unwrap_or_default();
         process_frames(
-            &mut *lock(&self.client),
+            &mut *client,
             payload,
+            framing,
             TextInputClient::layout,
             ServerPdu::decode_body,
             TextInputClient::process,
@@ -788,5 +823,6 @@ impl DvcClientProcessor for ClientToServerChannel {}
 fn take_dvc_messages(client: &Mutex<TextInputClient>) -> Vec<DvcMessage> {
     let mut client = lock(client);
     let layout = client.layout();
-    versioned_messages(client.take_pending(), layout)
+    let framing = client.framing();
+    versioned_messages(client.take_pending(), layout, framing)
 }
