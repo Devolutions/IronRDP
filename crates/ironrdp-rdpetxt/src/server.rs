@@ -24,7 +24,7 @@ use ironrdp_svc::{ChannelFlags, SvcMessage};
 use tracing::{debug, warn};
 
 use crate::channel::{lock, process_frames, versioned_messages};
-use crate::pdu::{ClientPdu, Guid, NotifyServerVersionPdu, PduLayout, ServerPdu};
+use crate::pdu::{ClientPdu, Framing, Guid, NotifyServerVersionPdu, PduLayout, ServerPdu};
 use crate::{
     CLIENT_TO_SERVER_CHANNEL_NAME, MAX_MESSAGE_SIZE, MAX_PENDING_PDUS, QueueFull, SERVER_TO_CLIENT_CHANNEL_NAME,
 };
@@ -69,6 +69,10 @@ pub struct TextInputServer {
     version_major: u32,
     version_minor: u32,
     client_version: Option<(u32, u32)>,
+    /// The framing to send PDUs in, whatever the client's framing; see [`Self::with_framing`].
+    framing: Option<Framing>,
+    /// The framing of the first message the client sent on this connection.
+    client_framing: Option<Framing>,
     /// The connection whose processors change this state; see [`channels`].
     connection: u64,
     /// The open server-to-client channel of that connection.
@@ -89,6 +93,8 @@ impl TextInputServer {
             version_major: 1,
             version_minor: 0x0000_0002,
             client_version: None,
+            framing: None,
+            client_framing: None,
             connection: 0,
             channel_id: None,
             openings: Arc::new(AtomicU64::new(0)),
@@ -102,6 +108,13 @@ impl TextInputServer {
     pub fn with_version(mut self, major: u32, minor: u32) -> Self {
         self.version_major = major;
         self.version_minor = minor;
+        self
+    }
+
+    /// Frames the PDUs sent to the client as `framing`, instead of following the client's framing.
+    #[must_use]
+    pub fn with_framing(mut self, framing: Framing) -> Self {
+        self.framing = Some(framing);
         self
     }
 
@@ -120,6 +133,17 @@ impl TextInputServer {
         self.client_version.map_or(PduLayout::BASE, |client_version| {
             PduLayout::negotiated((self.version_major, self.version_minor), client_version)
         })
+    }
+
+    /// The framing of the messages the client sent on this connection, once it sent one.
+    pub fn client_framing(&self) -> Option<Framing> {
+        self.client_framing
+    }
+
+    /// The framing of the PDUs sent to the client: the one [`Self::with_framing`] set, otherwise
+    /// the client's once it sent a message, otherwise [`Framing::Specified`].
+    pub fn framing(&self) -> Framing {
+        self.framing.or(self.client_framing).unwrap_or_default()
     }
 
     /// Identifier of the server-to-client channel, while it is open.
@@ -190,12 +214,33 @@ impl TextInputServer {
             .try_for_each(|reply| self.send(reply))
     }
 
+    /// Records the framing of the first message the client sent on this connection.
+    ///
+    /// The server announced its version before it knew that framing, so it announces it again
+    /// when the client frames PDUs otherwise and so may not have read the first announcement.
+    fn detect_client_framing(&mut self, message: &[u8]) {
+        if self.client_framing.is_some() || message.is_empty() {
+            return;
+        }
+        let framing = Framing::detect(message);
+        self.client_framing = Some(framing);
+        debug!(?framing, "Text input client framing detected");
+        if self.framing.is_none()
+            && framing != Framing::default()
+            && self.channel_id.is_some()
+            && self.pending.len() < MAX_PENDING_PDUS
+        {
+            self.pending.insert(0, self.version_pdu());
+        }
+    }
+
     /// Starts the state of another connection: what the client of the previous one announced and
     /// the PDUs still queued for it are dropped.
     fn begin_connection(&mut self) -> u64 {
         self.connection = self.connection.wrapping_add(1);
         self.set_channel(None);
         self.client_version = None;
+        self.client_framing = None;
         self.pending.clear();
         self.connection
     }
@@ -215,6 +260,8 @@ impl core::fmt::Debug for TextInputServer {
             .field("version_major", &self.version_major)
             .field("version_minor", &self.version_minor)
             .field("client_version", &self.client_version)
+            .field("framing", &self.framing)
+            .field("client_framing", &self.client_framing)
             .field("connection", &self.connection)
             .field("channel_id", &self.channel_id)
             .field("pending", &self.pending.len())
@@ -287,7 +334,7 @@ impl DvcProcessor for ServerToClientChannel {
         server.set_channel(Some(channel_id));
         server.client_version = None;
         // The server announces its version first ([1.7] Versioning and Capability Negotiation).
-        let mut messages: Vec<DvcMessage> = vec![Box::new(server.version_pdu())];
+        let mut messages = versioned_messages(vec![server.version_pdu()], server.layout(), server.framing());
         messages.extend(take_dvc_messages(&mut server));
         Ok(messages)
     }
@@ -357,9 +404,12 @@ impl DvcProcessor for ClientToServerChannel {
             debug!(channel_id, "Ignoring text input PDUs of a previous connection");
             return Ok(Vec::new());
         }
+        server.detect_client_framing(payload);
+        let framing = server.client_framing.unwrap_or_default();
         process_frames(
             &mut *server,
             payload,
+            framing,
             TextInputServer::layout,
             ClientPdu::decode_body,
             TextInputServer::process,
@@ -372,5 +422,6 @@ impl DvcServerProcessor for ClientToServerChannel {}
 
 fn take_dvc_messages(server: &mut TextInputServer) -> Vec<DvcMessage> {
     let layout = server.layout();
-    versioned_messages(server.take_pending(), layout)
+    let framing = server.framing();
+    versioned_messages(server.take_pending(), layout, framing)
 }

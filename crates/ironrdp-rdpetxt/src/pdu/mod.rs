@@ -2,6 +2,7 @@
 //!
 //! Every PDU starts with a 6-byte header ([2.2.2] PDUs): a 4-byte **size** that counts the
 //! 2-byte **pduId** and the body, then the **pduId**.
+//! Windows precedes each PDU with its length as well; see [`Framing`].
 //! [`ServerPdu`] holds the PDUs the server sends on [`SERVER_TO_CLIENT_CHANNEL_NAME`], and
 //! [`ClientPdu`] the ones the client sends on [`CLIENT_TO_SERVER_CHANNEL_NAME`].
 //!
@@ -79,21 +80,93 @@ impl PduLayout {
     }
 }
 
-/// A PDU with the layout to encode it under.
+/// How the PDUs of a channel message are delimited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Framing {
+    /// Each PDU starts with its [2.2.2] header, as the specification describes.
+    ///
+    /// [2.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpetxt/
+    #[default]
+    Specified,
+    /// Each PDU is preceded by a 4-byte length that counts the whole PDU, header included.
+    ///
+    /// Windows' remote text input connection
+    /// (`Windows.System.RemoteDesktop.Input.RemoteTextConnection`), whose bytes msrdc relays
+    /// unchanged, frames PDUs this way, although [MS-RDPETXT] does not document the field.
+    ///
+    /// [MS-RDPETXT]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpetxt/
+    LengthPrefixed,
+}
+
+impl Framing {
+    /// Size of the length that precedes each PDU under [`Framing::LengthPrefixed`].
+    const PREFIX_SIZE: usize = 4;
+
+    /// Recognizes the framing of a message from its first PDU.
+    ///
+    /// A length-prefixed PDU starts with its length, then a **size** 4 smaller.
+    /// A PDU framed as specified reads the same only if its **pduId** and the first two bytes of
+    /// its body, read together as one number, equal its **size** minus 4, which takes a body of
+    /// at least 258 bytes.
+    pub fn detect(message: &[u8]) -> Self {
+        let mut src = ReadCursor::new(message);
+        if src.len() < Self::PREFIX_SIZE + HEADER_SIZE {
+            return Self::Specified;
+        }
+        let length = src.read_u32();
+        let size = src.read_u32();
+        let fits = usize::try_from(length).is_ok_and(|length| length <= message.len() - Self::PREFIX_SIZE);
+        if fits && size.checked_add(4) == Some(length) {
+            Self::LengthPrefixed
+        } else {
+            Self::Specified
+        }
+    }
+
+    /// Bytes this framing adds before each PDU.
+    const fn prefix_size(self) -> usize {
+        match self {
+            Self::Specified => 0,
+            Self::LengthPrefixed => Self::PREFIX_SIZE,
+        }
+    }
+}
+
+/// A PDU with the layout and framing to encode it under.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VersionedPdu<P> {
     pub pdu: P,
     pub layout: PduLayout,
+    pub framing: Framing,
 }
 
 /// Size of the PDU header.
 const HEADER_SIZE: usize = 4 /* size */ + 2 /* pduId */;
 
-/// Reads one PDU from `src` and returns its **pduId** and body.
+/// Reads one PDU framed as `framing` from `src` and returns its **pduId** and body.
 ///
 /// The body spans exactly what **size** announces, so a caller can move past PDUs it cannot
 /// decode.
-pub(crate) fn read_frame<'a>(src: &mut ReadCursor<'a>) -> DecodeResult<(u16, &'a [u8])> {
+pub(crate) fn read_frame<'a>(src: &mut ReadCursor<'a>, framing: Framing) -> DecodeResult<(u16, &'a [u8])> {
+    match framing {
+        Framing::Specified => read_pdu(src),
+        Framing::LengthPrefixed => {
+            ensure_size!(in: src, size: Framing::PREFIX_SIZE);
+            let length =
+                usize::try_from(src.read_u32()).map_err(|_| invalid_field_err!("length", "too large", in: src))?;
+            ensure_size!(in: src, size: length);
+            let mut pdu = ReadCursor::new(src.read_slice(length));
+            let frame = read_pdu(&mut pdu)?;
+            if !pdu.is_empty() {
+                return Err(invalid_field_err!("length", "longer than the PDU", in: src));
+            }
+            Ok(frame)
+        }
+    }
+}
+
+/// Reads one PDU from `src`, header first, and returns its **pduId** and body.
+fn read_pdu<'a>(src: &mut ReadCursor<'a>) -> DecodeResult<(u16, &'a [u8])> {
     ensure_size!(in: src, size: HEADER_SIZE);
     let size = usize::try_from(src.read_u32()).map_err(|_| invalid_field_err!("size", "too large", in: src))?;
     let Some(body_size) = size.checked_sub(2 /* pduId */) else {
@@ -158,7 +231,16 @@ macro_rules! pdu_enum {
 
             /// Decodes a PDU laid out as `layout`.
             pub fn decode_with(src: &mut ReadCursor<'_>, layout: PduLayout) -> DecodeResult<Self> {
-                let (pdu_id, body) = $crate::pdu::read_frame(src)?;
+                Self::decode_framed(src, layout, $crate::pdu::Framing::Specified)
+            }
+
+            /// Decodes a PDU framed as `framing` and laid out as `layout`.
+            pub fn decode_framed(
+                src: &mut ReadCursor<'_>,
+                layout: PduLayout,
+                framing: $crate::pdu::Framing,
+            ) -> DecodeResult<Self> {
+                let (pdu_id, body) = $crate::pdu::read_frame(src, framing)?;
                 Self::decode_body(pdu_id, body, layout)
             }
 
@@ -208,6 +290,10 @@ macro_rules! pdu_enum {
 
         impl ironrdp_core::Encode for VersionedPdu<$name> {
             fn encode(&self, dst: &mut ironrdp_core::WriteCursor<'_>) -> ironrdp_core::EncodeResult<()> {
+                ensure_size!(in: dst, size: self.size());
+                if self.framing == $crate::pdu::Framing::LengthPrefixed {
+                    dst.write_u32(cast_length!("length", self.pdu.size_with(self.layout))?);
+                }
                 self.pdu.encode_with(dst, self.layout)
             }
 
@@ -216,7 +302,7 @@ macro_rules! pdu_enum {
             }
 
             fn size(&self) -> usize {
-                self.pdu.size_with(self.layout)
+                self.framing.prefix_size() + self.pdu.size_with(self.layout)
             }
         }
 
