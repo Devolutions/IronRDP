@@ -1,5 +1,6 @@
 use std::sync::LazyLock;
 
+use ironrdp_core::EncodeErrorKind;
 use ironrdp_pdu::codecs::rfx::*;
 use ironrdp_pdu::{decode, encode_vec};
 use ironrdp_testsuite_core::encode_decode_test;
@@ -476,4 +477,223 @@ fn quant_validate_accepts_a_bypassed_value_in_range() {
     };
 
     quant.validate().unwrap();
+}
+
+fn progressive_region(rect_count: usize, quant_count: usize) -> progressive::ProgressiveRegion<'static> {
+    progressive::ProgressiveRegion {
+        tile_size: 0x40,
+        rects: vec![
+            RfxRectangle {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 64,
+            };
+            rect_count
+        ],
+        quant_vals: vec![progressive::ComponentCodecQuant::LOSSLESS; quant_count],
+        quant_prog_vals: Vec::new(),
+        flags: 0,
+        tiles: Vec::new(),
+    }
+}
+
+/// [MS-RDPEGFX] 2.2.4.2.1.5 limits `numQuant` to the range 0 to 7, and the decoder refuses anything above it.
+/// An encoded region with eight tables would be one that the decoder of this same crate cannot read back.
+// oracle: spec MS-RDPEGFX §2.2.4.2.1.5
+#[test]
+fn progressive_region_encode_rejects_more_than_seven_quant_tables() {
+    let accepted = encode_vec(&progressive_region(1, 7)).unwrap();
+    let decoded = decode::<progressive::ProgressiveRegion<'_>>(&accepted).unwrap();
+    assert_eq!(decoded.quant_vals.len(), 7);
+
+    let error = encode_vec(&progressive_region(1, 8)).unwrap_err();
+    assert!(
+        matches!(error.kind(), EncodeErrorKind::InvalidField { field: "numQuant", .. }),
+        "unexpected error: {error}"
+    );
+}
+
+/// [MS-RDPEGFX] 2.2.4.2.1.5 requires `numRects` to be greater than zero, and the decoder refuses a region without
+/// rectangles.
+// oracle: spec MS-RDPEGFX §2.2.4.2.1.5
+#[test]
+fn progressive_region_encode_rejects_a_region_without_rectangles() {
+    let error = encode_vec(&progressive_region(0, 1)).unwrap_err();
+    assert!(
+        matches!(error.kind(), EncodeErrorKind::InvalidField { field: "numRects", .. }),
+        "unexpected error: {error}"
+    );
+}
+
+/// Every field of RFX_COMPONENT_CODEC_QUANT is four bits wide ([MS-RDPEGFX] 2.2.4.2.1.5.2).
+/// Without the check, the upper bits of a larger value go into the neighbouring field or are lost.
+// oracle: property round-trip; spec MS-RDPEGFX §2.2.4.2.1.5.2
+#[test]
+fn progressive_component_quant_encode_rejects_a_value_that_does_not_fit_its_wire_slot() {
+    use progressive::ComponentCodecQuant;
+
+    const LOSSLESS: ComponentCodecQuant = ComponentCodecQuant::LOSSLESS;
+
+    let widest = ComponentCodecQuant {
+        ll3: 15,
+        hl3: 15,
+        lh3: 15,
+        hh3: 15,
+        hl2: 15,
+        lh2: 15,
+        hh2: 15,
+        hl1: 15,
+        lh1: 15,
+        hh1: 15,
+    };
+    let encoded = encode_vec(&widest).unwrap();
+    assert_eq!(decode::<ComponentCodecQuant>(&encoded).unwrap(), widest);
+
+    for (field, quant) in [
+        ("ll3", ComponentCodecQuant { ll3: 16, ..LOSSLESS }),
+        ("hl3", ComponentCodecQuant { hl3: 16, ..LOSSLESS }),
+        ("lh3", ComponentCodecQuant { lh3: 16, ..LOSSLESS }),
+        ("hh3", ComponentCodecQuant { hh3: 16, ..LOSSLESS }),
+        ("hl2", ComponentCodecQuant { hl2: 16, ..LOSSLESS }),
+        ("lh2", ComponentCodecQuant { lh2: 16, ..LOSSLESS }),
+        ("hh2", ComponentCodecQuant { hh2: 16, ..LOSSLESS }),
+        ("hl1", ComponentCodecQuant { hl1: 16, ..LOSSLESS }),
+        ("lh1", ComponentCodecQuant { lh1: 16, ..LOSSLESS }),
+        ("hh1", ComponentCodecQuant { hh1: 16, ..LOSSLESS }),
+    ] {
+        let error = encode_vec(&quant).unwrap_err();
+        assert!(
+            matches!(error.kind(), EncodeErrorKind::InvalidField { field: got, .. } if *got == field),
+            "unexpected error for {field}: {error}"
+        );
+    }
+}
+
+/// Inside RFX_PROGRESSIVE_CODEC_QUANT the same structure holds the values of one progressive stage, and [MS-RDPEGFX]
+/// 2.2.4.2.1.5.2 limits each of them to the range 0 to 8.
+// oracle: property round-trip; spec MS-RDPEGFX §2.2.4.2.1.5.2
+#[test]
+fn progressive_codec_quant_encode_rejects_a_value_above_eight() {
+    use progressive::{ComponentCodecQuant, ProgressiveCodecQuant};
+
+    const LOSSLESS: ComponentCodecQuant = ComponentCodecQuant::LOSSLESS;
+
+    let stage = |y_quant, cb_quant, cr_quant| ProgressiveCodecQuant {
+        quality: 50,
+        y_quant,
+        cb_quant,
+        cr_quant,
+    };
+
+    let largest = ComponentCodecQuant {
+        ll3: 8,
+        hl3: 8,
+        lh3: 8,
+        hh3: 8,
+        hl2: 8,
+        lh2: 8,
+        hh2: 8,
+        hl1: 8,
+        lh1: 8,
+        hh1: 8,
+    };
+    let accepted = stage(largest, largest, largest);
+    let encoded = encode_vec(&accepted).unwrap();
+    assert_eq!(decode::<ProgressiveCodecQuant>(&encoded).unwrap(), accepted);
+
+    let too_large = ComponentCodecQuant { hh1: 9, ..LOSSLESS };
+
+    for (field, quant) in [
+        ("yQuantValues", stage(too_large, LOSSLESS, LOSSLESS)),
+        ("cbQuantValues", stage(LOSSLESS, too_large, LOSSLESS)),
+        ("crQuantValues", stage(LOSSLESS, LOSSLESS, too_large)),
+    ] {
+        let error = encode_vec(&quant).unwrap_err();
+        assert!(
+            matches!(error.kind(), EncodeErrorKind::InvalidField { field: got, .. } if *got == field),
+            "unexpected error for {field}: {error}"
+        );
+    }
+}
+
+/// [MS-RDPEGFX] 2.2.4.2.1.5 fixes `tileSize` at 0x40, and the decoder refuses any other value.
+// oracle: spec MS-RDPEGFX §2.2.4.2.1.5
+#[test]
+fn progressive_region_encode_rejects_a_tile_size_other_than_64() {
+    let region = progressive::ProgressiveRegion {
+        tile_size: 0x20,
+        ..progressive_region(1, 1)
+    };
+
+    let error = encode_vec(&region).unwrap_err();
+    assert!(
+        matches!(error.kind(), EncodeErrorKind::InvalidField { field: "tileSize", .. }),
+        "unexpected error: {error}"
+    );
+}
+
+/// A tile names its quantization tables by index into the `quantVals` of its region ([MS-RDPEGFX] 2.2.4.2.1.5.3).
+/// The decoder refuses an index past the last table.
+// oracle: property round-trip; spec MS-RDPEGFX §2.2.4.2.1.5.3
+#[test]
+fn progressive_region_encode_rejects_a_tile_quant_index_past_the_last_table() {
+    use progressive::{ProgressiveRegion, ProgressiveTile, TileSimple};
+
+    let region_with_tile = |quant_idx_y, quant_idx_cb, quant_idx_cr| ProgressiveRegion {
+        tiles: vec![ProgressiveTile::Simple(TileSimple {
+            quant_idx_y,
+            quant_idx_cb,
+            quant_idx_cr,
+            x_idx: 0,
+            y_idx: 0,
+            flags: 0,
+            y_data: &[],
+            cb_data: &[],
+            cr_data: &[],
+            tail_data: &[],
+        })],
+        ..progressive_region(1, 2)
+    };
+
+    let accepted = region_with_tile(1, 1, 1);
+    let encoded = encode_vec(&accepted).unwrap();
+    assert_eq!(decode::<ProgressiveRegion<'_>>(&encoded).unwrap(), accepted);
+
+    for region in [
+        region_with_tile(2, 0, 0),
+        region_with_tile(0, 2, 0),
+        region_with_tile(0, 0, 2),
+    ] {
+        let error = encode_vec(&region).unwrap_err();
+        assert!(
+            matches!(error.kind(), EncodeErrorKind::InvalidField { field: "quantIdx", .. }),
+            "unexpected error: {error}"
+        );
+    }
+}
+
+/// [MS-RDPEGFX] 2.2.4.2.1.4 fixes `tileSize` at 0x0040, and the decoder refuses any other value.
+// oracle: property round-trip; spec MS-RDPEGFX §2.2.4.2.1.4
+#[test]
+fn progressive_context_encode_rejects_a_tile_size_other_than_64() {
+    use progressive::ProgressiveContextPdu;
+
+    let accepted = ProgressiveContextPdu {
+        context_id: 0,
+        tile_size: 0x0040,
+        flags: 0,
+    };
+    let encoded = encode_vec(&accepted).unwrap();
+    assert_eq!(decode::<ProgressiveContextPdu>(&encoded).unwrap(), accepted);
+
+    let error = encode_vec(&ProgressiveContextPdu {
+        tile_size: 0x0080,
+        ..accepted
+    })
+    .unwrap_err();
+    assert!(
+        matches!(error.kind(), EncodeErrorKind::InvalidField { field: "tileSize", .. }),
+        "unexpected error: {error}"
+    );
 }
