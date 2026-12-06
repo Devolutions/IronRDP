@@ -73,6 +73,11 @@ pub struct TextInputServer {
     framing: Option<Framing>,
     /// The framing of the first message the client sent on this connection.
     client_framing: Option<Framing>,
+    /// False once the client turned remote text input integration off, until it turns it on again
+    /// (`RDPTXT_REMOTE_INTEGRATION_STATUS_PDU`, [2.2.2.62]).
+    ///
+    /// [2.2.2.62]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpetxt/
+    integration_enabled: bool,
     /// The connection whose processors change this state; see [`channels`].
     connection: u64,
     /// The open server-to-client channel of that connection.
@@ -95,6 +100,7 @@ impl TextInputServer {
             client_version: None,
             framing: None,
             client_framing: None,
+            integration_enabled: true,
             connection: 0,
             channel_id: None,
             openings: Arc::new(AtomicU64::new(0)),
@@ -146,6 +152,16 @@ impl TextInputServer {
         self.framing.or(self.client_framing).unwrap_or_default()
     }
 
+    /// False while the client keeps remote text input integration off.
+    ///
+    /// The server then sends nothing, and hands the handler only the PDUs that turn integration on
+    /// or off ([2.2.2.62] RDPTXT_REMOTE_INTEGRATION_STATUS_PDU).
+    ///
+    /// [2.2.2.62]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpetxt/
+    pub fn is_integration_enabled(&self) -> bool {
+        self.integration_enabled
+    }
+
     /// Identifier of the server-to-client channel, while it is open.
     pub fn channel_id(&self) -> Option<u32> {
         self.channel_id
@@ -183,7 +199,12 @@ impl TextInputServer {
     }
 
     /// Queues `pdu` for the client, unless [`MAX_PENDING_PDUS`] PDUs are queued already.
+    ///
+    /// Discards `pdu` while the client keeps integration off; see [`Self::is_integration_enabled`].
     pub fn send(&mut self, pdu: impl Into<ServerPdu>) -> Result<(), QueueFull> {
+        if !self.integration_enabled {
+            return Ok(());
+        }
         if self.pending.len() == MAX_PENDING_PDUS {
             return Err(QueueFull);
         }
@@ -198,15 +219,35 @@ impl TextInputServer {
 
     /// Applies a client PDU and queues the handler's replies.
     ///
+    /// While the client keeps integration off, only its version is recorded, so that the layout
+    /// is right once it turns integration on again; other PDUs do not reach the handler.
+    ///
     /// Fails when a reply cannot be queued; the replies queued before it stay queued.
     pub fn process(&mut self, pdu: ClientPdu) -> Result<(), QueueFull> {
-        if let ClientPdu::NotifyClientVersion(version) = &pdu {
+        match &pdu {
+            ClientPdu::NotifyClientVersion(version) => {
+                debug!(
+                    major = version.version_major,
+                    minor = version.version_minor,
+                    "Text input client version received"
+                );
+                self.client_version = Some((version.version_major, version.version_minor));
+            }
+            ClientPdu::RemoteIntegrationStatus(status) => {
+                debug!(is_enabled = status.is_enabled, "Text input integration status received");
+                self.integration_enabled = status.is_enabled;
+                if !status.is_enabled {
+                    self.pending.clear();
+                }
+            }
+            _ => {}
+        }
+        if !self.integration_enabled && !matches!(pdu, ClientPdu::RemoteIntegrationStatus(_)) {
             debug!(
-                major = version.version_major,
-                minor = version.version_minor,
-                "Text input client version received"
+                pdu_id = pdu.pdu_id(),
+                "Ignoring a text input PDU while the client keeps integration off"
             );
-            self.client_version = Some((version.version_major, version.version_minor));
+            return Ok(());
         }
         self.handler
             .client_pdu(pdu)
@@ -241,6 +282,7 @@ impl TextInputServer {
         self.set_channel(None);
         self.client_version = None;
         self.client_framing = None;
+        self.integration_enabled = true;
         self.pending.clear();
         self.connection
     }
@@ -262,6 +304,7 @@ impl core::fmt::Debug for TextInputServer {
             .field("client_version", &self.client_version)
             .field("framing", &self.framing)
             .field("client_framing", &self.client_framing)
+            .field("integration_enabled", &self.integration_enabled)
             .field("connection", &self.connection)
             .field("channel_id", &self.channel_id)
             .field("pending", &self.pending.len())
@@ -333,6 +376,9 @@ impl DvcProcessor for ServerToClientChannel {
         debug!(channel_id, "Text input server-to-client channel started");
         server.set_channel(Some(channel_id));
         server.client_version = None;
+        if !server.integration_enabled {
+            return Ok(Vec::new());
+        }
         // The server announces its version first ([1.7] Versioning and Capability Negotiation).
         let mut messages = versioned_messages(vec![server.version_pdu()], server.layout(), server.framing());
         messages.extend(take_dvc_messages(&mut server));

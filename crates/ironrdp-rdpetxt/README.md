@@ -15,6 +15,7 @@ Both sides recognize that `Framing` from the first message the peer sends and an
 `client::TextInputClient` answers the version exchange and the acknowledgements the specification asks of a client, tracks the focused remote edit control, and inserts committed text into it.
 It hosts no input method, so it neither composes text nor undoes and replays pending key events after an update collision.
 `server::TextInputServer` announces the server version and hands client PDUs to a `TextInputServerHandler`.
+While the client keeps remote integration off, as msrdc does, the server sends nothing and hands the handler only the PDUs that turn it on or off.
 
 The crate performs no I/O.
 
