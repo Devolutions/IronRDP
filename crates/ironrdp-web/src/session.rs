@@ -9,6 +9,7 @@ use crate::clipboard;
 use crate::clipboard::{ClipboardData, FileMetadata, WasmClipboard, WasmClipboardBackend, WasmClipboardBackendMessage};
 use crate::drive::{DriveReply, DriveSpec, WasmDriveBackend, WasmDriveProxy};
 use crate::error::IronError;
+use crate::held_layout::{HeldLayout, LayoutRequest};
 use crate::image::extract_partial_image;
 use crate::input::InputTransaction;
 use crate::network_client::WasmNetworkClient;
@@ -770,6 +771,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
         }
 
         let use_display_control = self.0.borrow().use_display_control;
+        let held_layout = HeldLayout::default();
 
         // Camera redirection (RDPECAM) when a callback takes the capture requests.
         let camera_callback = self.0.borrow().camera_callback.clone();
@@ -808,6 +810,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             drive_backend,
             computer_name: client_name.clone(),
             use_display_control,
+            held_layout: held_layout.clone(),
             audio_backend: audio_playback_callback
                 .is_some()
                 .then(|| crate::audio::WasmAudioBackend::new(input_events_tx.clone())),
@@ -839,6 +842,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             camera,
             monitor_layout_callback,
             drive_request_callback,
+            held_layout,
 
             input_events_rx: RefCell::new(Some(input_events_rx)),
             rdp_reader: RefCell::new(Some((rdp_reader, leftover))),
@@ -1002,6 +1006,8 @@ pub(crate) struct Session {
     camera: Option<crate::camera::CameraSink>,
     monitor_layout_callback: Option<js_sys::Function>,
     drive_request_callback: Option<js_sys::Function>,
+    /// A resize asked for before Display Control was ready, which the channel sends once it is.
+    held_layout: HeldLayout,
 
     // Consumed when `run` is called
     input_events_rx: RefCell<Option<mpsc::UnboundedReceiver<RdpInputEvent>>>,
@@ -1338,6 +1344,11 @@ impl iron_remote_desktop::Session for Session {
                                 Vec::new()
                             } else if let Some(response_frame) = active_stage.encode_resize(width, height, scale_factor, physical_size) {
                                 vec![ActiveStageOutput::ResponseFrame(response_frame?)]
+                            } else if active_stage.display_control_ready() == Some(false) {
+                                // UNTESTED: no test sends an early resize through this loop; `HeldLayout` is tested.
+                                debug!("Resize held until the Display Control capabilities arrive");
+                                self.held_layout.hold(LayoutRequest { width, height, scale_factor, physical_size });
+                                Vec::new()
                             } else {
                                 debug!("Resize event ignored");
                                 Vec::new()
@@ -2302,6 +2313,8 @@ struct ConnectParams {
     /// `computer_name` when constructing the `Rdpdr` processor.
     computer_name: String,
     use_display_control: bool,
+    /// The layout the Display Control channel sends when the server's capabilities arrive.
+    held_layout: HeldLayout,
     audio_backend: Option<crate::audio::WasmAudioBackend>,
     camera_channels: Option<crate::camera::CameraChannels>,
     legacy_graphics: bool,
@@ -2420,6 +2433,7 @@ async fn connect(
         drive_backend,
         computer_name,
         use_display_control,
+        held_layout,
         audio_backend,
         camera_channels,
         legacy_graphics,
@@ -2473,7 +2487,8 @@ async fn connect(
         dynamic_channels = dynamic_channels.with_dynamic_channel(gfx);
     }
     if use_display_control {
-        dynamic_channels = dynamic_channels.with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
+        dynamic_channels =
+            dynamic_channels.with_dynamic_channel(DisplayControlClient::new(held_layout.on_capabilities()));
     }
     if let Some((enumeration, device)) = camera_channels {
         dynamic_channels = dynamic_channels.with_dynamic_channel(enumeration).with_listener(device);
