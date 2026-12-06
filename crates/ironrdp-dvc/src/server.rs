@@ -41,10 +41,17 @@ enum SoftSyncState {
     },
 }
 
+/// How many data PDUs a channel keeps from the client before its `Create Response`.
+const MAX_EARLY_DATA_PDUS: usize = 64;
+
 struct DynamicChannel {
     state: ChannelState,
     processor: Box<dyn DvcServerProcessor>,
     complete_data: CompleteData,
+    /// Data the client sent before answering the `Create Request`, delivered once the channel
+    /// opens: the Windows client lets a listener write as soon as it accepts the channel, ahead of
+    /// the `Create Response`.
+    early_data: Vec<crate::pdu::DrdynvcDataPdu>,
     channel_id: u32,
 }
 
@@ -136,6 +143,7 @@ impl DynamicChannel {
             processor,
             // `DrdynvcServer::process_data` enforces `max_message_size` so oversized data closes only this channel.
             complete_data: CompleteData::new(None),
+            early_data: Vec::new(),
             channel_id,
         }
     }
@@ -475,6 +483,14 @@ impl DrdynvcServer {
         }
         let server_max_message_size = self.max_message_size;
         let c = self.channel_by_id(channel_id).map_err(|e| decode_err!(e))?;
+        if c.state == ChannelState::Creation {
+            if c.early_data.len() == MAX_EARLY_DATA_PDUS {
+                return Err(pdu_other_err!("too much data before the Create Response"));
+            }
+            trace!(channel_id, "Keeping data sent before the Create Response");
+            c.early_data.push(data);
+            return Ok(Vec::new());
+        }
         if c.state != ChannelState::Opened {
             debug!(?channel_id, ?c.state, "Invalid channel state");
             return Err(pdu_other_err!("invalid channel state"));
@@ -622,12 +638,17 @@ impl SvcProcessor for DrdynvcServer {
                     // declined on every connect, not a fault.
                     debug!(channel_id = ?id, %name, ?status, "DVC channel creation declined by client");
                     c.state = ChannelState::CreationFailed(status.into());
+                    c.early_data.clear();
                     c.processor.creation_failed(id, status);
                     return Ok(resp);
                 }
                 c.state = ChannelState::Opened;
                 let msg = c.processor.start(create_resp.channel_id())?;
+                let early_data = core::mem::take(&mut c.early_data);
                 resp.extend(encode_dvc_messages(id, msg, ChannelFlags::SHOW_PROTOCOL).map_err(|e| encode_err!(e))?);
+                for data in early_data {
+                    resp.extend(self.process_data(data)?);
+                }
             }
             DrdynvcClientPdu::Close(close) => {
                 debug!("Got DVC Close PDU: {close:?}");

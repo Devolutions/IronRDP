@@ -201,6 +201,71 @@ fn close_channel_suppresses_pdu_for_pending_and_declined_channels() {
     assert!(server.close_channel(declined_id).is_none());
 }
 
+/// A recorded channel requested after the capabilities exchange, before the client answers.
+fn requested_recorded_server() -> (DrdynvcServer, u32) {
+    let mut server = DrdynvcServer::new().with_dynamic_channel(RecordedServerDvc::default());
+    server.start().expect("server should start");
+    process_client_pdu(
+        &mut server,
+        DrdynvcClientPdu::Capabilities(CapabilitiesResponsePdu::new(CapsVersion::V3)),
+    );
+    let channel_id = server
+        .get_channel_id_by_type::<RecordedServerDvc>()
+        .expect("channel should be requested");
+    (server, channel_id)
+}
+
+fn data_pdu(channel_id: u32, payload: &[u8]) -> DrdynvcClientPdu {
+    DrdynvcClientPdu::Data(DrdynvcDataPdu::Data(DataPdu::new(channel_id, payload.to_vec())))
+}
+
+// oracle: msrdc writes on TextInput_ClientToServerDVC ahead of its Create Response; mutant ending
+// the RDP connection on that data, or dropping or reordering it.
+#[test]
+fn data_sent_before_the_create_response_is_delivered_once_the_channel_opens() {
+    let (mut server, channel_id) = requested_recorded_server();
+    process_client_pdu(&mut server, data_pdu(channel_id, b"first"));
+    process_client_pdu(&mut server, data_pdu(channel_id, b"second"));
+    assert!(!server.is_channel_opened(channel_id));
+
+    process_client_pdu(
+        &mut server,
+        DrdynvcClientPdu::Create(CreateResponsePdu::new(channel_id, CreationStatus::OK)),
+    );
+    process_client_pdu(&mut server, data_pdu(channel_id, b"third"));
+
+    let channel = server.dvc_by_id::<RecordedServerDvc>(channel_id).unwrap();
+    assert_eq!(
+        channel.processor().received,
+        [b"first".to_vec(), b"second".to_vec(), b"third".to_vec()]
+    );
+}
+
+// oracle: mutant delivering early data to a channel the client then declined, or failing on it.
+#[test]
+fn data_sent_before_a_declined_creation_is_dropped() {
+    let (mut server, channel_id) = requested_recorded_server();
+    process_client_pdu(&mut server, data_pdu(channel_id, b"early"));
+    process_client_pdu(
+        &mut server,
+        DrdynvcClientPdu::Create(CreateResponsePdu::new(channel_id, CreationStatus::NO_LISTENER)),
+    );
+    assert!(!server.is_channel_opened(channel_id));
+}
+
+// oracle: mutant keeping unbounded data for a channel whose Create Response never comes.
+#[test]
+fn data_before_the_create_response_is_bounded() {
+    let (mut server, channel_id) = requested_recorded_server();
+    let early = encode_vec(&data_pdu(channel_id, b"early")).unwrap();
+    for _ in 0..64 {
+        server
+            .process(&early)
+            .expect("early data within the bound should be kept");
+    }
+    assert!(server.process(&early).is_err(), "unbounded early data was kept");
+}
+
 #[rstest]
 // oracle: mutant buffering an oversized fragmented message before the backend can reject it.
 #[case::processor_limit(DrdynvcServer::new(), Some(8))]
