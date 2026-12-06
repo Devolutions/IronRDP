@@ -166,6 +166,9 @@ async fn callback_receives_initial_changed_and_reactivated_layouts() {
         camera_callback: None,
         camera: None,
         monitor_layout_callback: Some(callback),
+        rail_windows_callback: None,
+        rail_execute_result_callback: None,
+        initial_rail_execute: RefCell::new(None),
         held_layout: HeldLayout::default(),
         input_events_rx: RefCell::new(Some(input_events_rx)),
         // The connection sequence already read the first frame, so the session must read it before the socket.

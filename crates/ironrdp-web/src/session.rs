@@ -15,6 +15,8 @@ use crate::image::extract_partial_image;
 use crate::input::InputTransaction;
 use crate::network_client::WasmNetworkClient;
 use crate::printer::{JsPrinterStreamCallbacks, WasmPrinter, WasmPrinterBackend, wasm_printer_pair};
+use crate::rail::RailCommand;
+use crate::rail::desktop::RailDesktop;
 use crate::rdpdr::WasmRdpdrBackend;
 use anyhow::Context as _;
 use base64::Engine as _;
@@ -48,6 +50,7 @@ use ironrdp_egfx::decode::H264Decoder;
 use ironrdp_egfx::pdu::CapabilitySet;
 use ironrdp_futures::bytes::BytesMut;
 use ironrdp_futures::{FramedWrite, single_sequence_step_read};
+use ironrdp_rail::client::{RailClient, RailControlEvent, RailEvent};
 use tap::prelude::*;
 use tracing::{debug, error, info, trace, warn};
 use wasm_bindgen::{JsCast as _, JsValue};
@@ -115,6 +118,11 @@ struct SessionBuilderInner {
     drive_request_callback: Option<js_sys::Function>,
 
     use_display_control: bool,
+    // Set by the `remote_app` extension: the program a RemoteApp session starts (`crate::rail`).
+    // `Err` holds the reason the extension value was rejected.
+    remote_app: Option<Result<ironrdp_rail::pdu::ExecutePdu, String>>,
+    rail_windows_callback: Option<js_sys::Function>,
+    rail_execute_result_callback: Option<js_sys::Function>,
     audio_playback_callback: Option<js_sys::Function>,
     camera_callback: Option<js_sys::Function>,
     camera_name: Option<String>,
@@ -142,6 +150,9 @@ impl Default for SessionBuilderInner {
             auth_token: None,
             pcb: None,
             vmconnect: None,
+            remote_app: None,
+            rail_windows_callback: None,
+            rail_execute_result_callback: None,
             entra_assertion_callback: None,
             credentials_callback: Ok(None),
             client_name: "ironrdp-web".to_owned(),
@@ -335,6 +346,20 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
         iron_remote_desktop::extension_match! {
             match ext;
             |pcb: String| { self.0.borrow_mut().pcb = Some(pcb) };
+            |remote_app: JsValue| {
+                let parsed = crate::rail::parse_remote_app(&remote_app).map_err(|error| {
+                    warn!(%error, "Invalid remote_app");
+                    format!("{error:#}")
+                });
+                self.0.borrow_mut().remote_app = Some(parsed);
+            };
+            |rail_windows_callback: JsValue| {
+                self.0.borrow_mut().rail_windows_callback = rail_windows_callback.dyn_into::<js_sys::Function>().ok();
+            };
+            |rail_execute_result_callback: JsValue| {
+                self.0.borrow_mut().rail_execute_result_callback =
+                    rail_execute_result_callback.dyn_into::<js_sys::Function>().ok();
+            };
             |vmconnect: String| { self.0.borrow_mut().vmconnect = Some(vmconnect) };
             |entra_assertion: JsValue| {
                 // A function signing the RDP assertion (see entra::perform_entra_auth); anything else leaves
@@ -684,6 +709,33 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             crate::display_scale::set_desktop_scale_factor(&mut config, factor);
         }
 
+        // RemoteApp: the program is launched on the RAIL channel once it is up (MS-RDPERP 2.2.2.3.1).
+        let (remote_app, rail_windows_callback, rail_execute_result_callback) = {
+            let inner = self.0.borrow();
+            (
+                inner.remote_app.clone(),
+                inner.rail_windows_callback.clone(),
+                inner.rail_execute_result_callback.clone(),
+            )
+        };
+        let initial_rail_execute = match remote_app {
+            Some(Ok(execute)) => Some(execute),
+            Some(Err(error)) => {
+                return Err(IronError::from(anyhow::anyhow!(
+                    "invalid remote_app extension: {error}"
+                )));
+            }
+            None => None,
+        };
+        let rail = initial_rail_execute.is_some().then(|| {
+            config.remote_application_mode = true;
+            crate::rail::channel(
+                config.client_build,
+                config.desktop_size.width,
+                config.desktop_size.height,
+            )
+        });
+
         let (input_events_tx, input_events_rx) = mpsc::unbounded();
 
         let clipboard = remote_clipboard_changed_callback.clone().map(|callback| {
@@ -803,7 +855,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             None
         };
 
-        let (connection_result, ws, leftover) = connect(ConnectParams {
+        let (connection_result, ws, leftover) = Box::pin(connect(ConnectParams {
             ws,
             config,
             proxy_auth_token: auth_token,
@@ -825,7 +877,8 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             camera_channels,
             legacy_graphics,
             h264: h264.map(|codec| (codec, input_events_tx.clone())),
-        })
+            rail,
+        }))
         .await?;
 
         info!("Connected!");
@@ -850,6 +903,9 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             camera,
             monitor_layout_callback,
             drive_request_callback,
+            rail_windows_callback,
+            rail_execute_result_callback,
+            initial_rail_execute: RefCell::new(initial_rail_execute),
             held_layout,
 
             input_events_rx: RefCell::new(Some(input_events_rx)),
@@ -987,6 +1043,10 @@ pub(crate) enum RdpInputEvent {
     TerminateSession,
     /// The graphics pipeline's H.264 decoder finished a picture.
     GraphicsDecoded,
+    /// A launch or a window command for the RAIL channel (`crate::rail`).
+    Rail(RailCommand),
+    /// Time to release what waited for the server's RAIL handshake.
+    RailRelease,
 }
 
 pub(crate) struct SessionTerminationInfo {
@@ -1014,6 +1074,10 @@ pub(crate) struct Session {
     camera: Option<crate::camera::CameraSink>,
     monitor_layout_callback: Option<js_sys::Function>,
     drive_request_callback: Option<js_sys::Function>,
+    rail_windows_callback: Option<js_sys::Function>,
+    rail_execute_result_callback: Option<js_sys::Function>,
+    /// The `remote_app` program, queued on the RAIL channel when `run` starts.
+    initial_rail_execute: RefCell<Option<ironrdp_rail::pdu::ExecutePdu>>,
     /// A resize asked for before Display Control was ready, which the channel sends once it is.
     held_layout: HeldLayout,
 
@@ -1090,6 +1154,86 @@ impl Session {
 
         Ok(())
     }
+
+    /// After each step of a RemoteApp session: acts on the RAIL channel's events, follows the desktop
+    /// size, paints what changed and reports the window list.
+    fn present_remote_app(
+        &self,
+        active_stage: &mut ironrdp::session::ActiveStage,
+        rail_desktop: &mut RailDesktop,
+        image: &DecodedImage,
+        (gui, draw_buffer): (&Canvas, &mut WriteBuf),
+    ) -> Result<(), IronError> {
+        let events = active_stage
+            .get_svc_processor_mut::<RailClient>()
+            .map(RailClient::take_events)
+            .unwrap_or_default();
+        for event in events {
+            match event {
+                RailEvent::Handshake { .. } => {
+                    let input_events_tx = self.input_events_tx.clone();
+                    spawn_local(async move {
+                        gloo_timers::future::TimeoutFuture::new(crate::rail::RELEASE_AFTER_HANDSHAKE_MS).await;
+                        let _ = input_events_tx.unbounded_send(RdpInputEvent::RailRelease);
+                    });
+                }
+                RailEvent::ExecuteResult(result) => {
+                    // UNTESTED: each launch's answer reaches `rail_execute_result_callback`, which is how the page
+                    // learns that a program failed to start. When changing this arm, check a launch the server
+                    // refuses (a mistyped path answers `fileNotFound`).
+                    if result.result != ironrdp_rail::pdu::ExecuteResult::Ok {
+                        warn!(program = %result.executable, result = ?result.result, code = result.raw_result, "RemoteApp launch failed");
+                    }
+                    if let Some(callback) = &self.rail_execute_result_callback
+                        && let Err(error) = callback.call1(&JsValue::NULL, &crate::rail::execute_result_to_js(&result))
+                    {
+                        warn!(?error, "RemoteApp execute result callback failed");
+                    }
+                }
+                RailEvent::Control(RailControlEvent::Cloak(cloak)) => {
+                    rail_desktop.cloak(cloak.window_id, cloak.cloaked)
+                }
+                RailEvent::Control(RailControlEvent::ZOrderSync(sync)) => {
+                    rail_desktop.set_marker_window(sync.window_id_marker)
+                }
+                other => debug!(?other, "RAIL event"),
+            }
+        }
+
+        // UNTESTED: after a reactivation at a new size, the compositor follows the desktop image and the server is
+        // told the new work area, or maximized windows keep the old size. When changing this, check a resize
+        // through Display Control in a RemoteApp session.
+        if rail_desktop.size() != (image.width(), image.height()) {
+            rail_desktop.resize(image.width(), image.height());
+            if let Some(messages) = active_stage
+                .get_svc_processor_mut::<RailClient>()
+                .map(|rail| rail.update_desktop_size(image.width(), image.height()))
+            {
+                let frame = active_stage.process_svc_processor_messages(messages)?;
+                if !frame.is_empty() {
+                    self.writer_tx
+                        .unbounded_send(frame)
+                        .context("Send frame to writer task")?;
+                }
+            }
+        }
+
+        for rect in rail_desktop.compose(image.data(), image.width()) {
+            let region = rail_desktop.extract(&rect, draw_buffer);
+            gui.draw(draw_buffer.filled_mut(), region)
+                .context("draw RemoteApp windows")?;
+            draw_buffer.clear();
+        }
+
+        if let Some(windows) = rail_desktop.take_window_list()
+            && let Some(callback) = &self.rail_windows_callback
+            && let Err(error) = callback.call1(&JsValue::NULL, &crate::rail::window_list_to_js(&windows))
+        {
+            warn!(?error, "RemoteApp window list callback failed");
+        }
+
+        Ok(())
+    }
 }
 
 impl iron_remote_desktop::Session for Session {
@@ -1156,6 +1300,7 @@ impl iron_remote_desktop::Session for Session {
         let activation_factory = connection_result.activation_factory;
 
         let mut suppress_output_support = connection_result.suppress_output_support;
+        let window_support_level = connection_result.window_support_level;
 
         let mut active_stage = ActiveStageBuilder {
             static_channels: connection_result.static_channels,
@@ -1168,6 +1313,26 @@ impl iron_remote_desktop::Session for Session {
             pointer_software_rendering: connection_result.pointer_software_rendering,
         }
         .build();
+        // As after a reactivation: without it the session drops the windowing orders of a RemoteApp session.
+        active_stage.set_window_support_level(window_support_level);
+
+        // RemoteApp: the windows composed onto the canvas, and the program queued until the RAIL handshake.
+        let mut rail_desktop = active_stage
+            .get_svc_processor::<RailClient>()
+            .is_some()
+            .then(|| RailDesktop::new(image.width(), image.height()));
+        if let Some(execute) = self.initial_rail_execute.borrow_mut().take() {
+            let rail = active_stage
+                .get_svc_processor_mut::<RailClient>()
+                .context("RemoteApp launch without a RAIL channel")?;
+            let messages = rail.queue_execute(execute).context("queue the RemoteApp launch")?;
+            let frame = active_stage.process_svc_processor_messages(messages)?;
+            if !frame.is_empty() {
+                self.writer_tx
+                    .unbounded_send(frame)
+                    .context("Send frame to writer task")?;
+            }
+        }
 
         // Timer interval for driving clipboard lock timeouts (5 second interval)
         let mut cleanup_interval = IntervalStream::new(5_000).fuse();
@@ -1438,6 +1603,37 @@ impl iron_remote_desktop::Session for Session {
                         RdpInputEvent::GraphicsDecoded => {
                             active_stage.poll_graphics_pipeline(&mut image, crate::h264::now())?
                         }
+                        RdpInputEvent::Rail(command) => {
+                            // UNTESTED: `rail_window_command` and `rail_execute` reach the RAIL channel here; their
+                            // parsing is tested, this forwarding is not. When changing it, check that restoring a
+                            // minimized window from the page brings it back.
+                            let messages = active_stage.get_svc_processor_mut::<RailClient>().map(|rail| match command {
+                                RailCommand::Execute(execute) => rail.queue_execute(execute),
+                                RailCommand::Window(event) => rail.queue_input(event),
+                            });
+                            match messages {
+                                Some(Ok(messages)) => {
+                                    vec![ActiveStageOutput::ResponseFrame(active_stage.process_svc_processor_messages(messages)?)]
+                                }
+                                Some(Err(error)) => {
+                                    warn!(%error, "RemoteApp command refused");
+                                    Vec::new()
+                                }
+                                None => {
+                                    warn!("RemoteApp command ignored: the session is not a RemoteApp session");
+                                    Vec::new()
+                                }
+                            }
+                        }
+                        RdpInputEvent::RailRelease => {
+                            match active_stage.get_svc_processor_mut::<RailClient>().map(RailClient::release_queued_after_handshake) {
+                                Some(messages) => {
+                                    let messages = messages.context("release RemoteApp launches")?;
+                                    vec![ActiveStageOutput::ResponseFrame(active_stage.process_svc_processor_messages(messages)?)]
+                                }
+                                None => Vec::new(),
+                            }
+                        }
                     }
                 }
                 _ = decode_tick => {
@@ -1481,10 +1677,18 @@ impl iron_remote_desktop::Session for Session {
                             .context("Send frame to writer task")?;
                     }
                     ActiveStageOutput::GraphicsUpdate(region) => {
-                        let region = extract_partial_image(&image, region, &mut draw_buffer);
-                        gui.draw(draw_buffer.filled_mut(), region)
-                            .context("draw updated region")?;
-                        draw_buffer.clear();
+                        if let Some(rail_desktop) = &mut rail_desktop {
+                            // RemoteApp shows the desktop image only inside windows drawn from it.
+                            // UNTESTED: without Enhanced RemoteApp, the server draws its windows into the desktop
+                            // image and they are composed from it. The compositor's handling is tested, this wiring
+                            // is not; when changing it, check that typing in a window drawn this way shows.
+                            rail_desktop.desktop_image_updated(&region);
+                        } else {
+                            let region = extract_partial_image(&image, region, &mut draw_buffer);
+                            gui.draw(draw_buffer.filled_mut(), region)
+                                .context("draw updated region")?;
+                            draw_buffer.clear();
+                        }
                     }
                     ActiveStageOutput::PointerDefault => {
                         self.set_cursor_style(CursorStyle::Default)?;
@@ -1528,8 +1732,25 @@ impl iron_remote_desktop::Session for Session {
                         debug!(monitor_count = monitors.len(), "Received remote monitor layout");
                         self.report_monitor_layout(&monitors);
                     }
-                    ActiveStageOutput::WindowingOrders(_) | ActiveStageOutput::WindowSurfaceUpdates(_) => {
-                        // RemoteApp windows are not meaningful to the protocol-agnostic web component.
+                    ActiveStageOutput::WindowingOrders(orders) => {
+                        if let Some(rail_desktop) = &mut rail_desktop {
+                            rail_desktop.apply_orders(&orders);
+                        }
+                    }
+                    ActiveStageOutput::WindowSurfaceUpdates(updates) => {
+                        // UNTESTED: with Enhanced RemoteApp a window's pixels arrive only as these surface updates.
+                        // The compositor's handling is tested, this wiring is not; when changing it, check a
+                        // session whose windows come as graphics pipeline surfaces.
+                        if let Some(rail_desktop) = &mut rail_desktop {
+                            for update in &updates {
+                                rail_desktop.apply_surface_pixels(
+                                    update.window_id,
+                                    (update.width, update.height),
+                                    &update.region,
+                                    &update.data,
+                                );
+                            }
+                        }
                     }
                     ActiveStageOutput::DeactivateAll => {
                         // Execute the Deactivation-Reactivation Sequence:
@@ -1631,6 +1852,10 @@ impl iron_remote_desktop::Session for Session {
                     }
                     ActiveStageOutput::Terminate(reason) => break 'outer reason,
                 }
+            }
+
+            if let Some(rail_desktop) = &mut rail_desktop {
+                self.present_remote_app(&mut active_stage, rail_desktop, &image, (&gui, &mut draw_buffer))?;
             }
         };
 
@@ -1778,6 +2003,22 @@ impl iron_remote_desktop::Session for Session {
                     .context("send file contents response")
                     .map_err(IronError::from)?;
 
+                return Ok(JsValue::NULL);
+            };
+            |rail_window_command: JsValue| {
+                let event = crate::rail::parse_window_command(&rail_window_command).map_err(IronError::from)?;
+                self.input_events_tx
+                    .unbounded_send(RdpInputEvent::Rail(RailCommand::Window(event)))
+                    .context("send RemoteApp window command")
+                    .map_err(IronError::from)?;
+                return Ok(JsValue::NULL);
+            };
+            |rail_execute: JsValue| {
+                let execute = crate::rail::parse_remote_app(&rail_execute).map_err(IronError::from)?;
+                self.input_events_tx
+                    .unbounded_send(RdpInputEvent::Rail(RailCommand::Execute(execute)))
+                    .context("send RemoteApp launch")
+                    .map_err(IronError::from)?;
                 return Ok(JsValue::NULL);
             };
             |display_updates: JsValue| {
@@ -2348,6 +2589,8 @@ struct ConnectParams {
     legacy_graphics: bool,
     /// The WebCodecs codec string to decode H.264 with, and where to announce finished pictures.
     h264: Option<(&'static str, mpsc::UnboundedSender<RdpInputEvent>)>,
+    /// The RAIL channel of a RemoteApp session.
+    rail: Option<RailClient>,
 }
 
 fn default_printer_driver_name() -> String {
@@ -2572,6 +2815,7 @@ async fn connect(
         camera_channels,
         legacy_graphics,
         h264,
+        rail,
     }: ConnectParams,
 ) -> Result<(connector::ConnectionResult, WebSocket, BytesMut), IronError> {
     let mut framed = ironrdp_futures::LocalFuturesFramed::new(ws);
@@ -2587,6 +2831,10 @@ async fn connect(
 
     if let Some(clipboard_backend) = clipboard_backend {
         connector.attach_static_channel(CliprdrClient::new(Box::new(clipboard_backend)));
+    }
+
+    if let Some(rail) = rail {
+        connector.attach_static_channel(rail);
     }
 
     attach_audio_and_printer_channels(
@@ -4273,3 +4521,7 @@ mod tests {
 #[cfg(test)]
 #[path = "monitor_layout_tests.rs"]
 mod monitor_layout_tests;
+
+#[cfg(test)]
+#[path = "remote_app_tests.rs"]
+mod remote_app_tests;

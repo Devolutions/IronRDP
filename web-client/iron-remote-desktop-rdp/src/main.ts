@@ -259,6 +259,56 @@ export function keyboardLayout(layoutId: number): Extension {
     return new Extension('keyboard_layout', layoutId);
 }
 
+/** A program a RemoteApp session starts (MS-RDPERP 2.2.2.3.1 Client Execute PDU). */
+export interface RemoteApp {
+    /** The program's path, or `||alias` for a program the server publishes under that alias. */
+    program: string;
+    /** Its command line arguments, which the server may refuse to pass for an unpublished program. */
+    arguments?: string;
+    /** Its working directory. */
+    workingDirectory?: string;
+}
+
+/**
+ * Starts the session in RemoteApp mode (MS-RDPERP) with `app`: the server shows only the windows of the
+ * programs it runs, composed onto the canvas at their places on the server's desktop, over black where no
+ * window is. The server refuses the session when it does not support RemoteApp. Windows hands a client
+ * the person's RemoteApp session, with every program already open in it, as it does for native clients.
+ */
+export function remoteApp(app: RemoteApp): Extension {
+    return new Extension('remote_app', { ...app });
+}
+
+/** A RemoteApp window a taskbar would show. */
+export interface RemoteAppWindow {
+    id: number;
+    title: string;
+    state: 'normal' | 'minimized' | 'maximized';
+    /** Whether the server's active window is this one. */
+    active: boolean;
+}
+
+/**
+ * Reports the RemoteApp windows a taskbar would show, whenever they change. A minimized window is not drawn
+ * and comes back only through {@link railWindowCommand}.
+ */
+export function railWindowsCallback(callback: (windows: RemoteAppWindow[]) => void): Extension {
+    return new Extension('rail_windows_callback', callback);
+}
+
+/** The server's answer to a RemoteApp launch (MS-RDPERP 2.2.2.3.2 Server Execute Result PDU). */
+export interface RemoteAppExecuteResult {
+    program: string;
+    result: 'ok' | 'hookNotLoaded' | 'decodeFailed' | 'notInAllowList' | 'fileNotFound' | 'fail' | 'sessionLocked';
+    /** The server's raw result code. */
+    code: number;
+}
+
+/** Reports the server's answer to each RemoteApp launch. */
+export function railExecuteResultCallback(callback: (result: RemoteAppExecuteResult) => void): Extension {
+    return new Extension('rail_execute_result_callback', callback);
+}
+
 // --- Session extensions (pass to `Session.invokeExtension`) ---
 
 /**
@@ -271,6 +321,22 @@ export function keyboardLayout(layoutId: number): Extension {
  */
 export function displayUpdates(allow: boolean): Extension {
     return new Extension('display_updates', allow);
+}
+
+export type RemoteAppWindowCommand = 'activate' | 'restore' | 'minimize' | 'maximize' | 'close';
+
+/**
+ * Activates a RemoteApp window, or restores, minimizes, maximizes or closes it, as a taskbar does
+ * (MS-RDPERP 2.2.2.6.1 Client Activate PDU and 2.2.2.6.3 Client System Command PDU).
+ * Ignored outside RemoteApp mode.
+ */
+export function railWindowCommand(windowId: number, command: RemoteAppWindowCommand): Extension {
+    return new Extension('rail_window_command', { windowId, command });
+}
+
+/** Starts another program in a RemoteApp session. Ignored outside RemoteApp mode. */
+export function railExecute(app: RemoteApp): Extension {
+    return new Extension('rail_execute', { ...app });
 }
 
 // --- RDCleanPath ---
