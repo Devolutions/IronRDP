@@ -783,6 +783,149 @@ fn mixed_frame_rejects_avc420_tiles_when_avc_is_disabled() {
     assert!(server.send_mixed_frame(surface_id, tiles, 42).is_some());
 }
 
+#[rstest]
+#[case::v8(CapabilitySet::V8 { flags: CapabilitiesV8Flags::THIN_CLIENT })]
+#[case::v8_1(CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::THIN_CLIENT })]
+#[case::v8_1_with_avc420(CapabilitySet::V8_1 {
+    flags: CapabilitiesV81Flags::SMALL_CACHE
+        .union(CapabilitiesV81Flags::AVC420_ENABLED)
+        .union(CapabilitiesV81Flags::THIN_CLIENT),
+})]
+fn a_thinclient_client_is_not_sent_a_progressive_frame(#[case] client_caps: CapabilitySet) {
+    let (mut server, surface_id) = mixed_frame_server(client_caps);
+
+    let sent = server.send_remotefx_progressive_frame(surface_id, 1, vec![0; 4], 0);
+
+    // oracle: spec MS-RDPEGFX §2.2.3.1 (RDPGFX_CAPS_FLAG_THINCLIENT indicates that the RemoteFX Codec MUST be used in place of the RemoteFX Progressive Codec)
+    // oracle: spec MS-RDPEGFX §2.2.3.2 (RDPGFX_CAPSET_VERSION81 takes the definition of RDPGFX_CAPS_FLAG_THINCLIENT from §2.2.3.1)
+    let pdus = decode_drained_pdus(&mut server);
+    assert!(
+        !pdus.iter().any(is_progressive_data),
+        "expected no Progressive data, got {pdus:?}"
+    );
+    // oracle: mutant reporting a frame, or tracking one, for data that isn't sent
+    assert!(sent.is_none());
+    assert_eq!(server.frames_in_flight(), 0);
+    // oracle: mutant reporting Progressive as available to a client the senders refuse it to
+    assert!(!server.supports_remotefx_progressive());
+}
+
+#[test]
+fn a_thinclient_client_is_not_sent_a_progressive_tile_in_a_mixed_frame() {
+    let (mut server, surface_id) = mixed_frame_server(CapabilitySet::V8_1 {
+        flags: CapabilitiesV81Flags::THIN_CLIENT,
+    });
+    let tiles = vec![
+        clearcodec_tile(0, 0, 16, 16),
+        MixedTilePayload::RemoteFxProgressive {
+            codec_context_id: 1,
+            progressive_data: vec![0; 4],
+        },
+    ];
+
+    let sent = server.send_mixed_frame(surface_id, tiles, 0);
+
+    // oracle: spec MS-RDPEGFX §2.2.3.1 (RDPGFX_CAPS_FLAG_THINCLIENT indicates that the RemoteFX Codec MUST be used in place of the RemoteFX Progressive Codec)
+    let pdus = decode_drained_pdus(&mut server);
+    assert!(
+        !pdus.iter().any(is_progressive_data),
+        "expected no Progressive data, got {pdus:?}"
+    );
+    // oracle: mutant queuing the frame without its Progressive tile, or tracking a frame that isn't sent
+    assert!(sent.is_none());
+    assert_eq!(server.frames_in_flight(), 0);
+
+    // oracle: mutant refusing every mixed frame for such a client, not only one with a Progressive tile
+    let tiles = vec![clearcodec_tile(0, 0, 16, 16)];
+    assert!(server.send_mixed_frame(surface_id, tiles, 0).is_some());
+}
+
+// Each case is a client that may be sent Progressive, so it catches a guard that withholds it from more clients than
+// RDPGFX_CAPS_FLAG_THINCLIENT covers.
+#[rstest]
+// oracle: mutant withholding Progressive from every 8.0 client
+#[case::v8_small_cache(
+    vec![CapabilitySet::V8 { flags: CapabilitiesV8Flags::SMALL_CACHE }],
+    CapabilitySet::V8 { flags: CapabilitiesV8Flags::SMALL_CACHE },
+)]
+// oracle: mutant withholding Progressive from every 8.1 client
+#[case::v8_1_small_cache_avc420(
+    vec![CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::SMALL_CACHE.union(CapabilitiesV81Flags::AVC420_ENABLED) }],
+    CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::SMALL_CACHE.union(CapabilitiesV81Flags::AVC420_ENABLED) },
+)]
+// oracle: mutant withholding Progressive from every 10.1 client
+#[case::v10_1(vec![CapabilitySet::V10_1], CapabilitySet::V10_1)]
+// oracle: mutant treating RDPGFX_CAPS_FLAG_AVC_THINCLIENT, a preference for AVC in YUV444 mode (MS-RDPEGFX §2.2.3.6), as THINCLIENT
+#[case::v10_3_avc_thinclient(
+    vec![CapabilitySet::V10_3 { flags: CapabilitiesV103Flags::AVC_THIN_CLIENT }],
+    CapabilitySet::V10_3 { flags: CapabilitiesV103Flags::AVC_THIN_CLIENT },
+)]
+// oracle: mutant treating RDPGFX_CAPS_FLAG_AVC_THINCLIENT, a preference for AVC in YUV444 mode (MS-RDPEGFX §2.2.3.6), as THINCLIENT
+#[case::v10_4_avc_thinclient(
+    vec![CapabilitySet::V10_4 { flags: CapabilitiesV104Flags::AVC_THIN_CLIENT }],
+    CapabilitySet::V10_4 { flags: CapabilitiesV104Flags::AVC_THIN_CLIENT },
+)]
+// oracle: mutant treating RDPGFX_CAPS_FLAG_AVC_THINCLIENT, a preference for AVC in YUV444 mode (MS-RDPEGFX §2.2.3.6), as THINCLIENT
+#[case::v10_7_avc_thinclient(
+    vec![CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::AVC_THIN_CLIENT }],
+    CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::AVC_THIN_CLIENT },
+)]
+// oracle: mutant reading THINCLIENT from a set that isn't confirmed (RDPGFX_CAPSET_VERSION10 has no such flag, MS-RDPEGFX §2.2.3.3)
+#[case::v8_1_thinclient_beside_a_confirmed_v10(
+    vec![
+        CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::THIN_CLIENT },
+        CapabilitySet::V10 { flags: CapabilitiesV10Flags::empty() },
+    ],
+    CapabilitySet::V10 { flags: CapabilitiesV10Flags::empty() },
+)]
+fn progressive_stays_available_without_thinclient_at_8_0_or_8_1(
+    #[case] client_caps: Vec<CapabilitySet>,
+    #[case] confirmed: CapabilitySet,
+) {
+    // The server offers AVC_THINCLIENT, so the confirm keeps it where the client sets it.
+    let handler = PreferredCapsHandler(vec![
+        CapabilitySet::V10_7 {
+            flags: CapabilitiesV107Flags::AVC_THIN_CLIENT,
+        },
+        CapabilitySet::V10_4 {
+            flags: CapabilitiesV104Flags::AVC_THIN_CLIENT,
+        },
+        CapabilitySet::V10_3 {
+            flags: CapabilitiesV103Flags::AVC_THIN_CLIENT,
+        },
+        CapabilitySet::V10_1,
+        CapabilitySet::V10 {
+            flags: CapabilitiesV10Flags::empty(),
+        },
+        CapabilitySet::V8_1 {
+            flags: CapabilitiesV81Flags::SMALL_CACHE | CapabilitiesV81Flags::AVC420_ENABLED,
+        },
+        CapabilitySet::V8 {
+            flags: CapabilitiesV8Flags::SMALL_CACHE,
+        },
+    ]);
+    let mut server = GraphicsPipelineServer::new(Box::new(handler));
+    let advertise = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&client_caps));
+    server
+        .process(0, &encode_pdu(&advertise))
+        .expect("process capabilities");
+    let surface_id = server.create_surface(64, 64).expect("create surface");
+
+    // oracle: spec MS-RDPEGFX §3.2.5.19 (the server confirms the highest capability set it supports from the advertisement)
+    // oracle: mutant dropping a flag both sides offer, which would leave the AVC_THINCLIENT rows unable to catch their faults
+    assert_eq!(server.negotiated_capabilities(), Some(&confirmed));
+    assert!(server.supports_remotefx_progressive());
+    assert!(
+        server
+            .send_remotefx_progressive_frame(surface_id, 1, vec![0; 4], 0)
+            .is_some()
+    );
+}
+
+fn is_progressive_data(pdu: &GfxPdu) -> bool {
+    matches!(pdu, GfxPdu::WireToSurface2(wire) if matches!(wire.codec_id, Codec2Type::RemoteFxProgressive))
+}
+
 /// MS-RDPEGFX 2.2.3.7 promises AVC420 in the same frame as other codecs only from
 /// capability version 10.4, so an earlier client gets no such frame. Each case
 /// allows AVC420, so it's refused for the reason under test and not because AVC is

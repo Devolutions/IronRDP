@@ -980,6 +980,19 @@ pub struct CodecCapabilities {
     pub small_cache: bool,
     /// Thin client mode
     pub thin_client: bool,
+    /// RemoteFX Progressive is available
+    ///
+    /// False when the negotiated capability set has `RDPGFX_CAPS_FLAG_THINCLIENT`.
+    /// MS-RDPEGFX [2.2.3.1] (`RDPGFX_CAPSET_VERSION8`) defines the flag for version 8.0, and [2.2.3.2]
+    /// (`RDPGFX_CAPSET_VERSION81`) gives it the same meaning for 8.1.
+    /// For such a client the RemoteFX Codec "MUST be used in place of the RemoteFX Progressive Codec".
+    /// `RDPGFX_CAPS_FLAG_AVC_THINCLIENT` of 10.3 and later ([2.2.3.6], `RDPGFX_CAPSET_VERSION103`) is a different flag,
+    /// a preference for AVC in YUV444 mode, and doesn't clear this.
+    ///
+    /// [2.2.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/027dd8eb-a066-42e8-ad65-2e0314c4dce5
+    /// [2.2.3.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/487e57cc-cd16-44c4-add8-60b84bf6d9e4
+    /// [2.2.3.6]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/fef125c5-60be-43af-8ad1-2158761f4b32
+    pub remotefx_progressive: bool,
 }
 
 impl CodecCapabilities {
@@ -993,6 +1006,7 @@ impl CodecCapabilities {
                 avc420_in_mixed_frames: false,
                 small_cache: flags.intersects(CapabilitiesV8Flags::SMALL_CACHE | CapabilitiesV8Flags::THIN_CLIENT),
                 thin_client: flags.contains(CapabilitiesV8Flags::THIN_CLIENT),
+                remotefx_progressive: !flags.contains(CapabilitiesV8Flags::THIN_CLIENT),
             },
             CapabilitySet::V8_1 { flags } => Self {
                 avc420: flags.contains(CapabilitiesV81Flags::AVC420_ENABLED),
@@ -1000,6 +1014,7 @@ impl CodecCapabilities {
                 avc420_in_mixed_frames: false,
                 small_cache: flags.intersects(CapabilitiesV81Flags::SMALL_CACHE | CapabilitiesV81Flags::THIN_CLIENT),
                 thin_client: flags.contains(CapabilitiesV81Flags::THIN_CLIENT),
+                remotefx_progressive: !flags.contains(CapabilitiesV81Flags::THIN_CLIENT),
             },
             CapabilitySet::V10 { flags } | CapabilitySet::V10_2 { flags } => Self {
                 avc420: !flags.contains(CapabilitiesV10Flags::AVC_DISABLED),
@@ -1007,6 +1022,7 @@ impl CodecCapabilities {
                 avc420_in_mixed_frames: false,
                 small_cache: flags.contains(CapabilitiesV10Flags::SMALL_CACHE),
                 thin_client: false,
+                remotefx_progressive: true,
             },
             CapabilitySet::V10_1 => Self {
                 avc420: true,
@@ -1014,6 +1030,7 @@ impl CodecCapabilities {
                 avc420_in_mixed_frames: false,
                 small_cache: false,
                 thin_client: false,
+                remotefx_progressive: true,
             },
             CapabilitySet::V10_3 { flags } => Self {
                 avc420: !flags.contains(CapabilitiesV103Flags::AVC_DISABLED),
@@ -1022,6 +1039,7 @@ impl CodecCapabilities {
                 // MS-RDPEGFX 3.3.1.4: version 10.3 always constrains the cache to 16 MB, and it has no flag for it.
                 small_cache: true,
                 thin_client: flags.contains(CapabilitiesV103Flags::AVC_THIN_CLIENT),
+                remotefx_progressive: true,
             },
             CapabilitySet::V10_4 { flags }
             | CapabilitySet::V10_5 { flags }
@@ -1032,6 +1050,7 @@ impl CodecCapabilities {
                 avc420_in_mixed_frames: !flags.contains(CapabilitiesV104Flags::AVC_DISABLED),
                 small_cache: flags.contains(CapabilitiesV104Flags::SMALL_CACHE),
                 thin_client: flags.contains(CapabilitiesV104Flags::AVC_THIN_CLIENT),
+                remotefx_progressive: true,
             },
             CapabilitySet::V10_7 { flags } => Self {
                 avc420: !flags.contains(CapabilitiesV107Flags::AVC_DISABLED),
@@ -1039,6 +1058,7 @@ impl CodecCapabilities {
                 avc420_in_mixed_frames: !flags.contains(CapabilitiesV107Flags::AVC_DISABLED),
                 small_cache: flags.contains(CapabilitiesV107Flags::SMALL_CACHE),
                 thin_client: flags.contains(CapabilitiesV107Flags::AVC_THIN_CLIENT),
+                remotefx_progressive: true,
             },
         }
     }
@@ -1526,6 +1546,14 @@ impl GraphicsPipelineServer {
     #[must_use]
     pub fn supports_avc444(&self) -> bool {
         self.codec_caps.avc444
+    }
+
+    /// Check if RemoteFX Progressive is available
+    ///
+    /// See [`CodecCapabilities::remotefx_progressive`].
+    #[must_use]
+    pub fn supports_remotefx_progressive(&self) -> bool {
+        self.codec_caps.remotefx_progressive
     }
 
     /// Get the graphics output buffer dimensions
@@ -2467,6 +2495,8 @@ impl GraphicsPipelineServer {
     /// `ironrdp_pdu::codecs::rfx::progressive::encode_progressive_stream()`.
     ///
     /// Returns `Some(frame_id)` if queued, `None` if not ready or backpressured.
+    /// Also returns `None`, and logs the reason at trace level, for a client that must not be sent this codec
+    /// ([`CodecCapabilities::remotefx_progressive`]).
     pub fn send_remotefx_progressive_frame(
         &mut self,
         surface_id: u16,
@@ -2475,6 +2505,13 @@ impl GraphicsPipelineServer {
         timestamp_ms: u32,
     ) -> Option<u32> {
         if !self.is_ready() {
+            return None;
+        }
+        if !self.supports_remotefx_progressive() {
+            trace!(
+                reason = "RemoteFX Progressive is not available to a client that set THINCLIENT",
+                "Progressive frame refused"
+            );
             return None;
         }
         if self.should_backpressure() {
@@ -2803,8 +2840,9 @@ impl GraphicsPipelineServer {
     /// make no such promise. [`CodecCapabilities::avc420_in_mixed_frames`]
     /// reports whether the negotiated set makes it.
     ///
-    /// Every tile is checked before the frame is queued. AVC420 tiles need
-    /// AVC420 support in the negotiated capabilities and AVC444 tiles need
+    /// Every tile is checked before the frame is queued.
+    /// Progressive tiles need [`CodecCapabilities::remotefx_progressive`].
+    /// AVC420 tiles need AVC420 support in the negotiated capabilities and AVC444 tiles need
     /// AVC444 support; an AVC444 tile's second sub-stream must be present
     /// exactly when its LC is `LUMA_AND_CHROMA`. A frame that mixes an AVC tile
     /// (AVC420, AVC444 or AVC444v2) with a tile of another codec needs
@@ -2842,6 +2880,15 @@ impl GraphicsPipelineServer {
             return None;
         }
         if tiles.is_empty() {
+            return None;
+        }
+
+        let is_progressive = |tile: &MixedTilePayload| matches!(tile, MixedTilePayload::RemoteFxProgressive { .. });
+        if tiles.iter().any(is_progressive) && !self.supports_remotefx_progressive() {
+            trace!(
+                reason = "RemoteFX Progressive is not available to a client that set THINCLIENT",
+                "Mixed frame refused"
+            );
             return None;
         }
 
