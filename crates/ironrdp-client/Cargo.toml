@@ -26,7 +26,8 @@ rustls = [
     "ironrdp-tls/rustls",
     "tokio-tungstenite/rustls-tls-native-roots",
     "ironrdp-mstsgu?/rustls",
-    "reqwest?/rustls-tls-native-roots-no-provider",
+    "reqwest?/rustls-no-provider",
+    "ironrdp-tokio/reqwest-rustls-aws-lc-rs",
 ]
 
 native-tls = [
@@ -34,6 +35,7 @@ native-tls = [
     "tokio-tungstenite/native-tls",
     "ironrdp-mstsgu?/native-tls",
     "reqwest?/native-tls",
+    "ironrdp-tokio/reqwest-native-tls",
 ]
 
 sound = [
@@ -192,7 +194,7 @@ anyhow = "1"
 smallvec = "1.15"
 url = "2" # public
 x509-cert = { version = "0.3", default-features = false, features = ["std"] }
-reqwest = { version = "0.12.28", default-features = false, features = ["system-proxy"], optional = true } # public
+reqwest = { version = "0.13", default-features = false, features = ["system-proxy"], optional = true } # public
 rustls-native-certs = { version = "0.8", optional = true }
 picky = { version = "=7.0.0-rc.27", features = ["time_conversion"], optional = true }
 base64 = { version = "0.22", optional = true }
