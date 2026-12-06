@@ -44,7 +44,7 @@ use ironrdp_rdpeai as rdpeai;
 use ironrdp_rdpsnd as rdpsnd;
 use ironrdp_server_session::heartbeat::HeartbeatGate;
 use ironrdp_server_session::{
-    AInputHandler, ServerActiveStage, ServerActiveStageBuilder, ServerActiveStageOutput,
+    AInputHandler, MAX_FASTPATH_UPDATE_SIZE, ServerActiveStage, ServerActiveStageBuilder, ServerActiveStageOutput,
     encode_disconnect_provider_ultimatum,
 };
 use ironrdp_svc::{
@@ -66,7 +66,7 @@ use crate::autodetect::AutoDetectHandles;
 use crate::clipboard::CliprdrServerFactory;
 use crate::display::{DisplayContext, DisplayUpdate, RdpServerDisplay, RdpServerDisplayUpdates};
 use crate::echo::{EchoDvcBridge, EchoServerHandle, EchoServerMessage, build_echo_request};
-use crate::encoder::{MAX_FASTPATH_UPDATE_SIZE, RemoteFxCodec, UpdateEncoder, UpdateEncoderCodecs};
+use crate::encoder::{RemoteFxCodec, UpdateEncoder, UpdateEncoderCodecs};
 use crate::error::{ServerError, ServerErrorExt as _, ServerErrorKind, ServerResult};
 #[cfg(feature = "egfx")]
 use crate::gfx::{EgfxServerMessage, GfxContext, GfxServerFactory};

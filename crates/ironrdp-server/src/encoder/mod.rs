@@ -13,11 +13,10 @@ use ironrdp_pdu::pointer::{
 };
 use ironrdp_pdu::rdp::capability_sets::{CmdFlags, EntropyBits, LargePointerSupportFlags};
 use ironrdp_pdu::surface_commands::{ExtendedBitmapDataPdu, SurfaceBitsPdu, SurfaceCommand};
+use ironrdp_server_session::UpdateFragmenter;
 use tracing::{debug, warn};
 
 use self::bitmap::BitmapEncoder;
-#[cfg_attr(feature = "__test", visibility::make(pub))]
-pub(crate) use self::fast_path::MAX_FASTPATH_UPDATE_SIZE;
 use self::rfx::RfxEncoder;
 use super::BitmapUpdate;
 use crate::error::{ServerError, ServerErrorExt as _, ServerResult, ServerResultExt as _};
@@ -25,13 +24,11 @@ use crate::macros::time_warn;
 use crate::{ColorPointer, DisplayUpdate, Framebuffer, LargePointer, RGBAPointer};
 
 mod bitmap;
-mod fast_path;
 mod pointer_mask;
 #[cfg(feature = "qoiz")]
 pub(crate) mod qoiz;
 pub(crate) mod rfx;
 
-pub(crate) use fast_path::*;
 use ironrdp_graphics::rdp6::BitmapEncodeError;
 
 #[cfg_attr(any(feature = "__test", feature = "__bench"), visibility::make(pub))]
@@ -750,7 +747,7 @@ impl EncoderIter<'_> {
             // pointer shape. Never send a fragmented update that could overflow the
             // client's negotiated reassembly buffer, even if encoding expands it.
             let update = match res {
-                Ok(update) if encoder.max_request_size < update.data.len() => update,
+                Ok(update) if encoder.max_request_size < update.data_len() => update,
                 res => return Some(res),
             };
             // A pointer update is dropped, like one over the negotiated pointer size: the
@@ -758,7 +755,7 @@ impl EncoderIter<'_> {
             // client's screen wrong, so that ends the update stream instead.
             if pointer {
                 debug!(
-                    len = update.data.len(),
+                    len = update.data_len(),
                     max_request_size = encoder.max_request_size,
                     "Dropping pointer update: encoded update exceeds negotiated maximum"
                 );
@@ -768,7 +765,7 @@ impl EncoderIter<'_> {
                 "fast-path update",
                 format!(
                     "encoded update of {} bytes exceeds negotiated maximum of {} bytes",
-                    update.data.len(),
+                    update.data_len(),
                     encoder.max_request_size
                 ),
             )));

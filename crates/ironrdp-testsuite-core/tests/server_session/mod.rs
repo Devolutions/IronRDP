@@ -4,6 +4,7 @@ mod heartbeat;
 mod input;
 mod multitransport;
 mod tunnel_autodetect;
+mod update_fragmenter;
 
 use core::any::TypeId;
 
