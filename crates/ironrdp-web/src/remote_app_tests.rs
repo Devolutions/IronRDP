@@ -15,7 +15,7 @@ use ironrdp_pdu::window::{
     DesktopOrder, MonitoredDesktop, ShowState, WindowOrder, WindowOrderBody, WindowPoint, WindowSize, WindowState,
     WindowStyle, WindowingOrder,
 };
-use ironrdp_rail::pdu::{ExecutePdu, HandshakePdu, RailPdu};
+use ironrdp_rail::pdu::{ClientStatusPdu, ExecutePdu, HandshakePdu, RailPdu};
 use ironrdp_svc::SvcMessage;
 use wasm_bindgen_test::wasm_bindgen_test;
 
@@ -287,19 +287,22 @@ async fn a_remote_app_session_lists_the_window_the_server_opens() {
     assert_eq!(property(&window, "active").as_bool(), Some(true));
 }
 
-#[wasm_bindgen_test]
-async fn the_program_is_launched_once_the_server_s_rail_handshake_arrives() {
-    // oracle: spec MS-RDPERP §1.3.2.3 - the client's launch (a Client Execute PDU, §2.2.2.3.1) waits for the
-    // server's handshake, which the client answers with its own first.
-    // oracle: reference crates/ironrdp-client/src/rdp.rs releases what waited for the handshake 250 ms after it.
-    let handshake = ironrdp_svc::server_encode_svc_messages(
+fn server_rail_handshake() -> Vec<u8> {
+    ironrdp_svc::server_encode_svc_messages(
         vec![SvcMessage::from(RailPdu::Handshake(HandshakePdu {
             build_number: 26100,
         }))],
         RAIL_CHANNEL_ID,
         USER_CHANNEL_ID,
     )
-    .expect("encode the server's handshake");
+    .expect("encode the server's handshake")
+}
+
+#[wasm_bindgen_test]
+async fn the_program_is_launched_once_the_server_s_rail_handshake_arrives() {
+    // oracle: spec MS-RDPERP §1.3.2.3 - the client's launch (a Client Execute PDU, §2.2.2.3.1) waits for the
+    // server's handshake, which the client answers with its own first.
+    // oracle: reference crates/ironrdp-client/src/rdp.rs releases what waited for the handshake 250 ms after it.
     let notepad = ExecutePdu {
         flags: 0,
         executable: "||notepad".to_owned(),
@@ -307,7 +310,7 @@ async fn the_program_is_launched_once_the_server_s_rail_handshake_arrives() {
         arguments: String::new(),
     };
 
-    let run = run_remote_app_session(vec![handshake], Some(notepad.clone()), 1_000).await;
+    let run = run_remote_app_session(vec![server_rail_handshake()], Some(notepad.clone()), 1_000).await;
 
     assert!(
         matches!(run.rail_pdus.first(), Some(RailPdu::Handshake(_))),
@@ -326,6 +329,30 @@ async fn the_program_is_launched_once_the_server_s_rail_handshake_arrives() {
     assert!(
         matches!(run.rail_pdus.last(), Some(RailPdu::Execute(_))),
         "the launch follows the initialization: {:?}",
+        run.rail_pdus
+    );
+}
+
+#[wasm_bindgen_test]
+async fn a_remote_app_session_moves_and_sizes_windows_on_the_client() {
+    // oracle: spec MS-RDPERP §1.3.2.5 - a client that supports local move/resize says so in its Client
+    // Information PDU (§2.2.2.2.2, TS_RAIL_CLIENTSTATUS_ALLOWLOCALMOVESIZE).
+    let run = run_remote_app_session(vec![server_rail_handshake()], None, 100).await;
+
+    let status = run.rail_pdus.iter().find_map(|pdu| match pdu {
+        RailPdu::ClientStatus(status) => Some(status.flags),
+        _ => None,
+    });
+    assert!(
+        status.is_some_and(|flags| flags & ClientStatusPdu::ALLOW_LOCAL_MOVE_SIZE != 0),
+        "{:?}",
+        run.rail_pdus
+    );
+    // oracle: spec MS-RDPERP §2.2.2.2.2 - TS_RAIL_CLIENTSTATUS_WINDOW_RESIZE_MARGIN_SUPPORTED asks the
+    // server for the resize margins (§2.2.1.3.1.2.1) that the Client Window Move PDU's rectangle counts.
+    assert!(
+        status.is_some_and(|flags| flags & ClientStatusPdu::WINDOW_RESIZE_MARGIN != 0),
+        "{:?}",
         run.rail_pdus
     );
 }

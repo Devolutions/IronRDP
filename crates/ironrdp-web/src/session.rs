@@ -17,6 +17,7 @@ use crate::network_client::WasmNetworkClient;
 use crate::printer::{JsPrinterStreamCallbacks, WasmPrinter, WasmPrinterBackend, wasm_printer_pair};
 use crate::rail::RailCommand;
 use crate::rail::desktop::RailDesktop;
+use crate::rail::move_size::RoutedInput;
 use crate::rdpdr::WasmRdpdrBackend;
 use anyhow::Context as _;
 use base64::Engine as _;
@@ -50,7 +51,7 @@ use ironrdp_egfx::decode::H264Decoder;
 use ironrdp_egfx::pdu::CapabilitySet;
 use ironrdp_futures::bytes::BytesMut;
 use ironrdp_futures::{FramedWrite, single_sequence_step_read};
-use ironrdp_rail::client::{RailClient, RailControlEvent, RailEvent};
+use ironrdp_rail::client::{RailClient, RailControlEvent, RailEvent, RailInputEvent};
 use tap::prelude::*;
 use tracing::{debug, error, info, trace, warn};
 use wasm_bindgen::{JsCast as _, JsValue};
@@ -1196,6 +1197,13 @@ impl Session {
                 RailEvent::Control(RailControlEvent::ZOrderSync(sync)) => {
                     rail_desktop.set_marker_window(sync.window_id_marker)
                 }
+                // UNTESTED: the server's tracking sizes and Move/Size Start and End reach the compositor, which
+                // moves or resizes the window on the client; its handling is tested, this wiring is not. When
+                // changing these arms, check a drag by a window's title bar and by its corner.
+                RailEvent::Control(RailControlEvent::MinMaxInfo(info)) => rail_desktop.set_min_max_info(&info),
+                RailEvent::Control(RailControlEvent::LocalMoveSize(move_size)) => {
+                    rail_desktop.local_move_size(&move_size)
+                }
                 other => debug!(?other, "RAIL event"),
             }
         }
@@ -1507,8 +1515,38 @@ impl iron_remote_desktop::Session for Session {
                             }
                         }
                         RdpInputEvent::FastPath(events) => {
-                            active_stage.process_fastpath_input(&mut image, &events)
-                                .context("fast path input events processing")?
+                            match rail_desktop.as_mut().map(|rail_desktop| rail_desktop.route_input(&events)) {
+                                // A window moved on the client: its place goes on the RAIL channel ahead of
+                                // the button's release, which ends the server's move.
+                                // UNTESTED: the Client Window Move PDU must reach the server before the release
+                                // that follows it, or the server ends the move where the pointer is and the window
+                                // jumps. `route_input` is tested; this ordering is not. When changing it, check that
+                                // a window dragged by its title bar stays where it is let go.
+                                Some(RoutedInput { window_move, events }) => {
+                                    let mut outputs = Vec::new();
+                                    let messages = window_move.and_then(|window_move| {
+                                        active_stage
+                                            .get_svc_processor_mut::<RailClient>()
+                                            .map(|rail| rail.queue_input(RailInputEvent::WindowMove(window_move)))
+                                    });
+                                    match messages {
+                                        Some(Ok(messages)) => outputs.push(ActiveStageOutput::ResponseFrame(
+                                            active_stage.process_svc_processor_messages(messages)?,
+                                        )),
+                                        Some(Err(error)) => warn!(%error, "RemoteApp window move refused"),
+                                        None => {}
+                                    }
+                                    outputs.extend(
+                                        active_stage
+                                            .process_fastpath_input(&mut image, &events)
+                                            .context("fast path input events processing")?,
+                                    );
+                                    outputs
+                                }
+                                None => active_stage
+                                    .process_fastpath_input(&mut image, &events)
+                                    .context("fast path input events processing")?,
+                            }
                         }
                         RdpInputEvent::Resize { width, height, scale_factor, physical_size } => {
                             debug!(width, height, scale_factor, "Resize event received");

@@ -9,10 +9,11 @@
 //! [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/
 
 pub(crate) mod desktop;
+pub(crate) mod move_size;
 
 use anyhow::Context as _;
 use ironrdp_rail::client::{RailClient, RailInputEvent};
-use ironrdp_rail::pdu::{ActivatePdu, ExecutePdu, ExecuteResultPdu, SystemCommand, SystemCommandPdu};
+use ironrdp_rail::pdu::{ActivatePdu, ClientStatusPdu, ExecutePdu, ExecuteResultPdu, SystemCommand, SystemCommandPdu};
 use wasm_bindgen::{JsCast as _, JsValue};
 
 use self::desktop::ListedWindow;
@@ -21,10 +22,23 @@ use self::desktop::ListedWindow;
 /// `ironrdp-client` does: the client does not observe desktop synchronization.
 pub(crate) const RELEASE_AFTER_HANDSHAKE_MS: u32 = 250;
 
+/// The RAIL Client Status flags a RemoteApp session reports ([MS-RDPERP] 2.2.2.2.2): the ones
+/// `RailClient` reports by default, `ALLOW_LOCAL_MOVE_SIZE`, since windows are moved and resized on
+/// the client ([`move_size`]), and `WINDOW_RESIZE_MARGIN`, since a local move or resize reports a
+/// window's rectangle with its resize margins: without it the server need not send them, and a move
+/// or resize lands short by them.
+///
+/// [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/
+const CLIENT_STATUS_FLAGS: u32 = ClientStatusPdu::ALLOW_LOCAL_MOVE_SIZE
+    | ClientStatusPdu::WINDOW_RESIZE_MARGIN
+    | ClientStatusPdu::Z_ORDER_SYNC
+    | ClientStatusPdu::POWER_DISPLAY_REQUEST
+    | ClientStatusPdu::BIDIRECTIONAL_CLOAK;
+
 /// The RAIL channel of a RemoteApp session, for a client of `client_build` with a `width` by
 /// `height` desktop.
 pub(crate) fn channel(client_build: u32, width: u16, height: u16) -> RailClient {
-    RailClient::new(client_build, width, height)
+    RailClient::new(client_build, width, height).with_client_status_flags(CLIENT_STATUS_FLAGS)
 }
 
 /// A program to start in RemoteApp mode: the `remote_app` extension's and `rail_execute`'s value,
