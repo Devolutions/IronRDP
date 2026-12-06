@@ -1691,23 +1691,18 @@ fn specified_pdus_are_recognized_as_specified(#[case] pdu: ClientPdu) {
     assert_eq!(Framing::detect(&encode_vec(&pdu).unwrap()), Framing::Specified);
 }
 
-// oracle: observed msrdc bytes; spec MS-RDPETXT §2.2.2.62, §2.2.2.65, §2.2.2.66
+// oracle: observed msrdc bytes; spec MS-RDPETXT §2.2.2.65, §2.2.2.66
 #[test]
 fn server_reads_the_pdus_windows_frames() {
     let (received, server, _server_to_client, mut client_to_server) = recording_server();
 
-    for message in [
-        WINDOWS_INTEGRATION_STATUS,
-        WINDOWS_CLIENT_OPTIONS,
-        WINDOWS_CLIENT_VERSION,
-    ] {
+    for message in [WINDOWS_CLIENT_OPTIONS, WINDOWS_CLIENT_VERSION] {
         client_to_server.process(CLIENT_TO_SERVER_ID, &bytes(message)).unwrap();
     }
 
     assert_eq!(
         *received.lock().unwrap(),
         [
-            ClientPdu::RemoteIntegrationStatus(RemoteIntegrationStatusPdu { is_enabled: false }),
             ClientPdu::ReportClientOptions(ReportClientOptionsPdu {
                 options: ClientOptions(0),
             }),
@@ -1863,5 +1858,96 @@ fn length_longer_than_its_pdu_ends_the_message() {
         received.lock().unwrap().len(),
         1,
         "only the client options PDU was read"
+    );
+}
+
+fn integration_status(is_enabled: bool) -> Vec<u8> {
+    encode_vec(&ClientPdu::RemoteIntegrationStatus(RemoteIntegrationStatusPdu {
+        is_enabled,
+    }))
+    .unwrap()
+}
+
+// oracle: spec MS-RDPETXT §2.2.2.62 (while disabled, the server sends no PDUs and ignores every
+// client PDU but this one)
+#[test]
+fn server_sends_nothing_and_ignores_the_client_while_integration_is_off() {
+    let (received, server, mut server_to_client, mut client_to_server) = recording_server();
+    let geometry = geometry_changed(7, 2, rect(0, 0, 10, 10), rect(1, 1, 2, 9));
+    server.lock().unwrap().send(geometry.clone()).unwrap();
+
+    client_to_server
+        .process(CLIENT_TO_SERVER_ID, &integration_status(false))
+        .unwrap();
+    server.lock().unwrap().send(geometry).unwrap();
+    client_to_server
+        .process(CLIENT_TO_SERVER_ID, &encode_vec(&update_text()).unwrap())
+        .unwrap();
+
+    assert!(!server.lock().unwrap().is_integration_enabled());
+    assert!(server_to_client.pending_messages().unwrap().is_empty());
+    assert_eq!(
+        *received.lock().unwrap(),
+        [ClientPdu::RemoteIntegrationStatus(RemoteIntegrationStatusPdu {
+            is_enabled: false
+        })]
+    );
+
+    client_to_server
+        .process(CLIENT_TO_SERVER_ID, &integration_status(true))
+        .unwrap();
+    client_to_server
+        .process(CLIENT_TO_SERVER_ID, &encode_vec(&update_text()).unwrap())
+        .unwrap();
+
+    let replies = server_pdus(&server_to_client.pending_messages().unwrap());
+    assert!(matches!(replies.as_slice(), [ServerPdu::AcknowledgeRemoteOperation(_)]));
+    assert_eq!(received.lock().unwrap().len(), 3);
+}
+
+// oracle: observed msrdc bytes (integration off, then the client version); mutant dropping the
+// version announced while integration is off, which sets the layout once it is on again
+#[test]
+fn server_keeps_the_client_version_announced_while_integration_is_off() {
+    let (received, server, mut server_to_client, mut client_to_server) = recording_server();
+
+    for message in [
+        WINDOWS_INTEGRATION_STATUS,
+        WINDOWS_CLIENT_OPTIONS,
+        WINDOWS_CLIENT_VERSION,
+    ] {
+        client_to_server.process(CLIENT_TO_SERVER_ID, &bytes(message)).unwrap();
+    }
+
+    let server = server.lock().unwrap();
+    assert!(!server.is_integration_enabled());
+    assert_eq!(server.client_version(), Some((1, 7)));
+    assert_eq!(
+        received.lock().unwrap().len(),
+        1,
+        "only the integration status reaches the handler"
+    );
+    drop(server);
+    assert!(
+        server_to_client.pending_messages().unwrap().is_empty(),
+        "the version announced again in the client framing is not sent either"
+    );
+}
+
+// oracle: mutant carrying the disabled state over to the next connection
+#[test]
+fn new_connection_starts_with_integration_on() {
+    let (_received, server, _server_to_client, mut client_to_server) = recording_server();
+    client_to_server
+        .process(CLIENT_TO_SERVER_ID, &integration_status(false))
+        .unwrap();
+
+    let (mut server_to_client, _client_to_server) = server::channels(&server);
+
+    assert!(server.lock().unwrap().is_integration_enabled());
+    assert_eq!(
+        server_to_client.start(SERVER_TO_CLIENT_ID).unwrap().len(),
+        1,
+        "the version"
     );
 }
