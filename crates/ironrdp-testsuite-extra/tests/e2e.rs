@@ -5815,7 +5815,7 @@ where
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async move {
-            let server = tokio::task::spawn_local(async move {
+            let mut server = tokio::task::spawn_local(async move {
                 server.run().await.unwrap();
             });
 
@@ -5832,8 +5832,24 @@ where
             // Stop the server once the client is done, also when it panicked, so a failing assertion fails the test
             // instead of leaving it waiting on the server.
             let client = client.await;
-            let _ = ev.send(ServerEvent::Quit("bye".into()));
-            server.await.expect("server task");
+
+            // A `Quit` that a live session reads ends that session only, and the server goes back to listening.
+            // That happens when the client returns without disconnecting, so `Quit` is sent again until the server
+            // task ends.
+            // The first tick completes at once.
+            let mut resend = tokio::time::interval(Duration::from_millis(50));
+            loop {
+                tokio::select! {
+                    result = &mut server => {
+                        result.expect("server task");
+                        break;
+                    }
+                    _ = resend.tick() => {
+                        let _ = ev.send(ServerEvent::Quit("bye".into()));
+                    }
+                }
+            }
+
             client.expect("client task")
         })
         .await
@@ -6367,8 +6383,8 @@ async fn an_auto_reconnect_attempt_is_refused_with_a_connection_binder(#[case] c
     let (mut server, display_tx) = auto_reconnect_server(false);
     let _bound_tx = install_test_binder(&mut server);
 
-    // A server that admits the attempt doesn't always end the run, so the run is bounded and running out of time counts
-    // as admitted.
+    // The run is bounded, and running out of time counts as admitted, so a server that admits the attempt and then
+    // doesn't stop on `Quit` still fails the test.
     let ended = tokio::time::timeout(
         Duration::from_secs(20),
         with_server(
