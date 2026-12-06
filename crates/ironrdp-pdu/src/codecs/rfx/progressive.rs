@@ -134,6 +134,10 @@ impl ComponentCodecQuant {
     /// 10 nibbles packed into 5 bytes.
     pub const SIZE: usize = 5;
     const FIXED_PART_SIZE: usize = Self::SIZE;
+    /// Largest value of a field, each being four bits wide in [2.2.4.2.1.5.2] RFX_COMPONENT_CODEC_QUANT.
+    ///
+    /// [2.2.4.2.1.5.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/6b27ae71-00cc-479f-a414-ff4d9e79a465
+    const MAX_VALUE: u8 = 15;
 
     /// All-zero quant (no extra quantization, full quality).
     pub const LOSSLESS: Self = Self {
@@ -166,11 +170,34 @@ impl ComponentCodecQuant {
             _ => 0,
         }
     }
+
+    fn fields(&self) -> [(&'static str, u8); 10] {
+        [
+            ("ll3", self.ll3),
+            ("hl3", self.hl3),
+            ("lh3", self.lh3),
+            ("hh3", self.hh3),
+            ("hl2", self.hl2),
+            ("lh2", self.lh2),
+            ("hh2", self.hh2),
+            ("hl1", self.hl1),
+            ("lh1", self.lh1),
+            ("hh1", self.hh1),
+        ]
+    }
 }
 
 impl Encode for ComponentCodecQuant {
     fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         ensure_fixed_part_size!(in: dst);
+
+        // A wider value would not survive the packing, since its upper bits go into the neighbouring field or are lost.
+        for (field, value) in self.fields() {
+            if Self::MAX_VALUE < value {
+                return Err(invalid_field_err!(field, "quantization value exceeds maximum of 15", in: dst));
+            }
+        }
+
         // Progressive nibble order: LL3|HL3, LH3|HH3, HL2|LH2, HH2|HL1, LH1|HH1
         dst.write_u8(self.ll3 | (self.hl3 << 4));
         dst.write_u8(self.lh3 | (self.hh3 << 4));
@@ -229,11 +256,27 @@ impl ProgressiveCodecQuant {
     /// 1 byte quality + 3 x 5 bytes = 16 bytes.
     pub const SIZE: usize = 16;
     const FIXED_PART_SIZE: usize = Self::SIZE;
+    /// Largest value of a field of the three component tables, as [2.2.4.2.1.5.2] RFX_COMPONENT_CODEC_QUANT limits it
+    /// inside RFX_PROGRESSIVE_CODEC_QUANT.
+    ///
+    /// [2.2.4.2.1.5.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/6b27ae71-00cc-479f-a414-ff4d9e79a465
+    const MAX_QUANT_VALUE: u8 = 8;
 }
 
 impl Encode for ProgressiveCodecQuant {
     fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         ensure_fixed_part_size!(in: dst);
+
+        for (field, quant) in [
+            ("yQuantValues", &self.y_quant),
+            ("cbQuantValues", &self.cb_quant),
+            ("crQuantValues", &self.cr_quant),
+        ] {
+            if quant.fields().iter().any(|&(_, value)| Self::MAX_QUANT_VALUE < value) {
+                return Err(invalid_field_err!(field, "progressive quantization value exceeds maximum of 8", in: dst));
+            }
+        }
+
         dst.write_u8(self.quality);
         self.y_quant.encode(dst)?;
         self.cb_quant.encode(dst)?;
@@ -431,6 +474,11 @@ impl ProgressiveContextPdu {
 impl Encode for ProgressiveContextPdu {
     fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         ensure_fixed_part_size!(in: dst);
+
+        if self.tile_size != TILE_SIZE {
+            return Err(invalid_field_err!("tileSize", "only 64x64 tiles supported", in: dst));
+        }
+
         dst.write_u8(self.context_id);
         dst.write_u16(self.tile_size);
         dst.write_u8(self.flags);
@@ -784,6 +832,14 @@ impl ProgressiveTile<'_> {
             Self::Upgrade(t) => t.y_idx,
         }
     }
+
+    fn quant_indices(&self) -> [u8; 3] {
+        match self {
+            Self::Simple(t) => [t.quant_idx_y, t.quant_idx_cb, t.quant_idx_cr],
+            Self::First(t) => [t.quant_idx_y, t.quant_idx_cb, t.quant_idx_cr],
+            Self::Upgrade(t) => [t.quant_idx_y, t.quant_idx_cb, t.quant_idx_cr],
+        }
+    }
 }
 
 /// RFX_PROGRESSIVE_REGION: the main container holding rects, quant tables, and tiles.
@@ -803,6 +859,11 @@ impl ProgressiveRegion<'_> {
     /// tileSize(1) + numRects(2) + numQuant(1) + numProgQuant(1)
     /// + flags(1) + numTiles(2) + tileDataSize(4) = 12 bytes.
     const HEADER_SIZE: usize = 12;
+    /// Largest `numQuant` of [2.2.4.2.1.5] RFX_PROGRESSIVE_REGION.
+    ///
+    /// [2.2.4.2.1.5]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/ffa9dcfc-610c-4cc5-86ba-d9435cfb37aa
+    const MAX_QUANT_COUNT: usize = 7;
+    const TILE_SIZE: u8 = 0x40;
 
     /// Whether this region uses the reduce-extrapolate DWT variant.
     pub fn uses_reduce_extrapolate(&self) -> bool {
@@ -813,6 +874,23 @@ impl ProgressiveRegion<'_> {
 impl Encode for ProgressiveRegion<'_> {
     fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         ensure_size!(in: dst, size: self.size());
+
+        // The decoder refuses each of these, so writing one would produce a region it cannot read back.
+        if self.tile_size != Self::TILE_SIZE {
+            return Err(invalid_field_err!("tileSize", "only 64x64 tiles supported", in: dst));
+        }
+        if self.rects.is_empty() {
+            return Err(invalid_field_err!("numRects", "region must contain at least one rectangle", in: dst));
+        }
+        let quant_count = self.quant_vals.len();
+        if Self::MAX_QUANT_COUNT < quant_count {
+            return Err(invalid_field_err!("numQuant", "quant count exceeds maximum of 7", in: dst));
+        }
+        for tile in &self.tiles {
+            if tile.quant_indices().iter().any(|&i| quant_count <= usize::from(i)) {
+                return Err(invalid_field_err!("quantIdx", "tile quant index out of range", in: dst));
+            }
+        }
 
         dst.write_u8(self.tile_size);
         dst.write_u16(cast_length!("numRects", self.rects.len(), in: dst)?);
@@ -895,7 +973,7 @@ impl<'de> Decode<'de> for ProgressiveRegion<'de> {
         ensure_size!(ctx: Self::NAME, in: src, size: Self::HEADER_SIZE);
 
         let tile_size = src.read_u8();
-        if tile_size != 0x40 {
+        if tile_size != Self::TILE_SIZE {
             return Err(invalid_field_err!("tileSize", "only 64x64 tiles supported", in: src));
         }
 
@@ -908,7 +986,7 @@ impl<'de> Decode<'de> for ProgressiveRegion<'de> {
             return Err(invalid_field_err!( "numRects",
                 "region must contain at least one rectangle", in: src));
         }
-        if num_quant > 7 {
+        if Self::MAX_QUANT_COUNT < num_quant {
             return Err(invalid_field_err!("numQuant", "quant count exceeds maximum of 7", in: src));
         }
         let num_tiles = usize::from(src.read_u16());
@@ -958,12 +1036,7 @@ impl<'de> Decode<'de> for ProgressiveRegion<'de> {
 
         let quant_count = quant_vals.len();
         for tile in &tiles {
-            let indices = match tile {
-                ProgressiveTile::Simple(t) => [t.quant_idx_y, t.quant_idx_cb, t.quant_idx_cr],
-                ProgressiveTile::First(t) => [t.quant_idx_y, t.quant_idx_cb, t.quant_idx_cr],
-                ProgressiveTile::Upgrade(t) => [t.quant_idx_y, t.quant_idx_cb, t.quant_idx_cr],
-            };
-            if indices.iter().any(|&i| usize::from(i) >= quant_count) {
+            if tile.quant_indices().iter().any(|&i| usize::from(i) >= quant_count) {
                 return Err(invalid_field_err!("quantIdx", "tile quant index out of range", in: src));
             }
         }
@@ -1128,8 +1201,8 @@ mod tests {
                 lh2: 6,
                 hh2: 7,
                 hl1: 8,
-                lh1: 9,
-                hh1: 10,
+                lh1: 0,
+                hh1: 1,
             },
             cb_quant: ComponentCodecQuant::LOSSLESS,
             cr_quant: ComponentCodecQuant::LOSSLESS,
@@ -1266,11 +1339,12 @@ mod tests {
             lh1: 8,
             hh1: 9,
         };
+        let stage_quant = ComponentCodecQuant { hh1: 8, ..quant };
         let prog_quant = ProgressiveCodecQuant {
             quality: 0x40,
-            y_quant: quant,
-            cb_quant: quant,
-            cr_quant: quant,
+            y_quant: stage_quant,
+            cb_quant: stage_quant,
+            cr_quant: stage_quant,
         };
 
         let region = ProgressiveRegion {
