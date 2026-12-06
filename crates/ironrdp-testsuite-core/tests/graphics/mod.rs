@@ -6,6 +6,7 @@ mod dwt;
 mod dwt_extrapolate;
 mod image_processing;
 mod progressive;
+mod progressive_upgrade;
 mod rdp6;
 mod rfx;
 mod rle;
