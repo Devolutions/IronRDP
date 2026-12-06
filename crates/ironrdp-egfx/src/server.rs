@@ -75,9 +75,10 @@ use crate::pdu::{
     Avc420BitmapStream, Avc420Region, Avc444BitmapStream, CacheImportOfferPdu, CacheImportReplyPdu, CacheToSurfacePdu,
     CapabilitiesAdvertisePdu, CapabilitiesConfirmPdu, CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags,
     CapabilitiesV103Flags, CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet, Codec1Type, Codec2Type,
-    CreateSurfacePdu, DeleteSurfacePdu, Encoding, EndFramePdu, EvictCacheEntryPdu, FrameAcknowledgePdu, GfxPdu,
-    MapSurfaceToOutputPdu, MapSurfaceToWindowPdu, PixelFormat, Point, QoeFrameAcknowledgePdu, ResetGraphicsPdu,
-    StartFramePdu, SurfaceToCachePdu, Timestamp, WireToSurface1Pdu, WireToSurface2Pdu, encode_avc420_bitmap_stream,
+    CreateSurfacePdu, DeleteEncodingContextPdu, DeleteSurfacePdu, Encoding, EndFramePdu, EvictCacheEntryPdu,
+    FrameAcknowledgePdu, GfxPdu, MapSurfaceToOutputPdu, MapSurfaceToWindowPdu, PixelFormat, Point,
+    QoeFrameAcknowledgePdu, ResetGraphicsPdu, StartFramePdu, SurfaceToCachePdu, Timestamp, WireToSurface1Pdu,
+    WireToSurface2Pdu, encode_avc420_bitmap_stream,
 };
 
 // ============================================================================
@@ -2481,6 +2482,51 @@ impl GraphicsPipelineServer {
         self.output_queue.push_back(GfxPdu::EndFrame(EndFramePdu { frame_id }));
 
         Some(frame_id)
+    }
+
+    /// Queue the deletion of a RemoteFX Progressive codec context on the client ([2.2.2.3]
+    /// RDPGFX_DELETE_ENCODING_CONTEXT_PDU).
+    ///
+    /// The client creates a codec context the first time it receives a `codec_context_id` (MS-RDPEGFX [3.3.5.2]), from
+    /// [`Self::send_remotefx_progressive_frame()`] or from a [`MixedTilePayload::RemoteFxProgressive`] tile.
+    /// Per MS-RDPEGFX [3.3.1.1], a context is no longer required once its bitmap has been fully rendered, and the
+    /// server sends this message once it determines that a context will no longer be used.
+    ///
+    /// Deleting a context does not reset what later difference tiles are added to.
+    /// [3.3.1.3] keeps a tile's sub-band diffing context for the whole connection, or until its surface is deleted.
+    ///
+    /// [3.2.5.3] requires that the surface and the codec context both exist on the client.
+    /// The server keeps no record of codec contexts, so `codec_context_id` must be one that the client received on this
+    /// surface since the surface was created, and that has not been deleted since.
+    /// Unlike [3.2.5.2] for the bitmap data, [3.2.5.3] does not require a logical frame.
+    /// The PDU is queued on its own, and it falls between frames because every sender queues a whole frame at once.
+    /// It has no frame ID, the client does not acknowledge it, and it is not refused under backpressure.
+    ///
+    /// Like [`Self::delete_surface()`] and [`Self::map_surface_to_window()`] it is not a frame.
+    /// Unlike them it also refuses before the server is ready, because a channel that starts again without a close
+    /// keeps its surfaces while it waits for capabilities.
+    ///
+    /// Returns `false`, and queues nothing, if the server is not ready or the surface is unknown.
+    ///
+    /// [2.2.2.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/0dfc9708-847a-4bf0-829a-481e7b826d6d
+    /// [3.2.5.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/1e5c319d-8e52-4b1a-80b7-1b3d7f01ac58
+    /// [3.2.5.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/68293839-e544-4a65-aacb-3493bf742b4a
+    /// [3.3.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/299cd7a7-787e-4ec7-9ede-b47a1827aaf5
+    /// [3.3.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/7d709f0b-6495-4ded-b0f7-505b7138cf6c
+    /// [3.3.5.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/9791fc34-7644-4279-844f-7728ae9959c2
+    pub fn delete_encoding_context(&mut self, surface_id: u16, codec_context_id: u32) -> bool {
+        if !self.is_ready() || !self.surfaces.contains(surface_id) {
+            return false;
+        }
+
+        self.output_queue
+            .push_back(GfxPdu::DeleteEncodingContext(DeleteEncodingContextPdu {
+                surface_id,
+                codec_context_id,
+            }));
+
+        trace!(surface_id, codec_context_id, "Deleted encoding context");
+        true
     }
 
     /// Queue a ClearCodec frame for transmission.

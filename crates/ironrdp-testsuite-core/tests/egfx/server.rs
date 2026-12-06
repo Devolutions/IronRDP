@@ -3105,3 +3105,102 @@ fn a_mapping_the_client_would_reject_is_not_sent(#[case] mapped_width: u32, #[ca
     assert!(!server.map_surface_to_window(surface_id, 1, mapped_width, mapped_height));
     assert!(server.drain_output().is_empty());
 }
+
+// oracle: spec MS-RDPEGFX §2.2.2.3 (cmdId 0x0003 and flags zero, then surfaceId and codecContextId)
+// oracle: spec MS-RDPEGFX §2.2.1.5 (pduLength includes the 8 bytes of the header)
+#[test]
+fn deleting_an_encoding_context_sends_its_surface_and_context() {
+    let (mut server, _) = server_at_10_4();
+    // A second surface, so that the surface ID on the wire isn't zero.
+    let surface_id = server.create_surface(64, 64).expect("create surface");
+    assert_eq!(surface_id, 1);
+    server.drain_output();
+
+    assert!(server.delete_encoding_context(surface_id, 0x0403_0201));
+
+    let output = server.drain_output();
+    assert_eq!(output.len(), 1);
+    let encoded = encode_vec(output[0].as_ref()).expect("encode DVC message");
+    let mut pdu = Vec::new();
+    Decompressor::new()
+        .decompress(&encoded, &mut pdu)
+        .expect("decompress DeleteEncodingContext");
+    assert_eq!(
+        pdu,
+        [
+            0x03, 0x00, // cmdId
+            0x00, 0x00, // flags
+            0x0E, 0x00, 0x00, 0x00, // pduLength
+            0x01, 0x00, // surfaceId
+            0x01, 0x02, 0x03, 0x04, // codecContextId
+        ]
+    );
+}
+
+// oracle: spec MS-RDPEGFX §3.2.5.3 (the codec context MUST exist on the client, so the deletion follows the RDPGFX_WIRE_TO_SURFACE_PDU_2 that created it, §3.3.5.2)
+// oracle: spec MS-RDPEGFX §3.2.5.12 (it is the RDPGFX_END_FRAME_PDU that adds a frame to the unacknowledged frames)
+#[test]
+fn an_encoding_context_deletion_follows_the_frame_and_is_not_a_frame() {
+    let (mut server, surface_id) = server_at_10_4();
+    server
+        .send_remotefx_progressive_frame(surface_id, 7, vec![0; 4], 0)
+        .expect("queue the Progressive frame");
+
+    assert!(server.delete_encoding_context(surface_id, 7));
+
+    let pdus = decode_drained_pdus(&mut server);
+    let [
+        GfxPdu::StartFrame(_),
+        GfxPdu::WireToSurface2(_),
+        GfxPdu::EndFrame(_),
+        GfxPdu::DeleteEncodingContext(deletion),
+    ] = pdus.as_slice()
+    else {
+        panic!("expected a whole frame and then the deletion, got {pdus:?}");
+    };
+    assert_eq!((deletion.surface_id, deletion.codec_context_id), (surface_id, 7));
+    assert_eq!(server.frames_in_flight(), 1);
+}
+
+// oracle: mutant refusing a deletion while frames are unacknowledged, so a client that is behind keeps the context
+#[test]
+fn backpressure_does_not_refuse_an_encoding_context_deletion() {
+    let (mut server, surface_id) = server_at_10_4();
+    server.set_max_frames_in_flight(1);
+    server
+        .send_remotefx_progressive_frame(surface_id, 7, vec![0; 4], 0)
+        .expect("queue the Progressive frame");
+    assert!(server.should_backpressure());
+    server.drain_output();
+
+    assert!(server.delete_encoding_context(surface_id, 7));
+    let pdus = decode_drained_pdus(&mut server);
+    assert!(
+        matches!(pdus.as_slice(), [GfxPdu::DeleteEncodingContext(_)]),
+        "expected the deletion alone, got {pdus:?}"
+    );
+}
+
+// oracle: spec MS-RDPEGFX §3.2.5.3 (the surface MUST exist on the client)
+#[test]
+fn an_encoding_context_of_a_deleted_surface_is_not_deleted() {
+    let (mut server, surface_id) = server_at_10_4();
+    assert!(server.delete_surface(surface_id));
+    server.drain_output();
+
+    assert!(!server.delete_encoding_context(surface_id, 7));
+    assert!(server.drain_output().is_empty());
+}
+
+// oracle: mutant dropping the readiness check, so a deletion is queued for a client that hasn't confirmed capabilities
+#[test]
+fn an_encoding_context_is_not_deleted_before_the_server_is_ready() {
+    let (mut server, surface_id) = server_at_10_4();
+    // A channel that starts again without a close keeps its surfaces while it waits for capabilities.
+    server.start(0).expect("start the channel again");
+    assert!(!server.is_ready());
+    assert!(server.get_surface(surface_id).is_some());
+
+    assert!(!server.delete_encoding_context(surface_id, 7));
+    assert!(server.drain_output().is_empty());
+}
