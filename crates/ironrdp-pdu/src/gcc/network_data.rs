@@ -34,15 +34,12 @@ pub struct ChannelName {
 #[cfg(feature = "arbitrary")]
 impl<'a> arbitrary::Arbitrary<'a> for ChannelName {
     fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
-        // Generate up to seven ANSI characters then enforce the null terminator,
-        // preserving both INVARIANTs on the inner array.
+        // Generate up to seven ANSI characters; `new` enforces the INVARIANTs on the inner array.
         let len = u.int_in_range::<usize>(0..=Self::SIZE - 1)?;
         let mut bytes = [0u8; Self::SIZE];
         let payload = u.bytes(len)?;
         bytes[..len].copy_from_slice(payload);
-        Ok(Self {
-            inner: Cow::Owned(bytes),
-        })
+        Ok(Self::new(bytes))
     }
 }
 
@@ -72,6 +69,8 @@ impl ChannelName {
     }
 
     /// Converts an UTF-8 string into a channel name by copying up to 7 bytes.
+    ///
+    /// The name ends at the first null character, if `value` has one.
     pub fn from_utf8(value: &str) -> Option<Self> {
         let mut inner = [0; Self::SIZE];
 
@@ -84,9 +83,7 @@ impl ChannelName {
                 c.is_ascii().then(|| *dst = c)
             })?;
 
-        Some(Self {
-            inner: Cow::Owned(inner),
-        })
+        Some(Self::new(inner))
     }
 
     /// Converts a static u8 array into a channel name without copy.

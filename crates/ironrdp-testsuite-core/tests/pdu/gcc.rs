@@ -21,6 +21,23 @@ fn channel_names_ignore_bytes_after_the_null_terminator() {
     assert_eq!(name.as_bytes(), b"rail\0\0\0\0");
 }
 
+// oracle: mutant building a channel name from a string without clearing what follows an embedded
+// null, which then changes on the wire and no longer equals itself once decoded.
+#[test]
+fn channel_name_from_a_string_with_an_embedded_null_survives_the_wire() {
+    let name = ChannelName::from_utf8("rail\0x").unwrap();
+    assert_eq!(name, ChannelName::from_static(b"rail\0\0\0\0"));
+
+    let data = ClientNetworkData {
+        channels: vec![ChannelDef {
+            name: name.clone(),
+            options: ChannelOptions::INITIALIZED,
+        }],
+    };
+    let decoded = decode::<ClientNetworkData>(&encode_vec(&data).unwrap()).unwrap();
+    assert_eq!(decoded.channels[0].name, name);
+}
+
 #[test]
 fn from_buffer_correctly_parses_client_gcc_blocks_without_optional_data_blocks() {
     let buffer = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS_BUFFER;
