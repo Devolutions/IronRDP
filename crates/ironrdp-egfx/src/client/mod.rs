@@ -1211,7 +1211,7 @@ impl GraphicsPipelineClient {
         debug!(surface_id, width, height, ?pixel_format, "Surface created");
         self.end_h264_stream(surface_id);
         self.release_avc444_frame(surface_id);
-        self.compositor.create_surface(surface_id, width, height);
+        self.compositor.create_surface(surface_id, width, height, pixel_format);
         self.handler.on_surface_created(&surface);
         self.surfaces.insert(surface_id, surface);
     }

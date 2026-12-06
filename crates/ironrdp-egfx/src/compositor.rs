@@ -23,7 +23,7 @@ use ironrdp_pdu::geometry::ExclusiveRectangle;
 use tracing::debug;
 
 use crate::cache::{CACHE_BYTES, CachedBitmap, SMALL_CACHE_BYTES};
-use crate::pdu::{Color, Point};
+use crate::pdu::{Color, PixelFormat, Point};
 
 const BYTES_PER_PIXEL: usize = 4;
 
@@ -132,11 +132,12 @@ struct Surface {
     mapping: Option<OutputMapping>,
     /// RAIL window mapping if this surface is presented in a RemoteApp window, else `None`.
     window: Option<WindowMapping>,
-    /// Whether an Alpha codec command, or a copy of pixels that had alpha, set this surface's
-    /// alpha channel.
+    /// Whether this surface's alpha channel is its own: an ARGB surface's from its creation,
+    /// starting transparent, and an XRGB surface's once an Alpha codec command, or a copy of
+    /// pixels that had alpha, set it, starting from opaque.
     ///
     /// INVARIANT: until it is set, window updates are opaque; once set, every pixel's
-    /// alpha byte holds the surface's alpha, starting from opaque.
+    /// alpha byte holds the surface's alpha.
     has_alpha: bool,
 }
 
@@ -394,7 +395,12 @@ impl Compositor {
     /// Surfaces beyond [`MAX_SURFACE_DIM`] on either edge are skipped rather than
     /// allocated; subsequent commands targeting them become no-ops (the metadata
     /// tracked by the client is unaffected).
-    pub(crate) fn create_surface(&mut self, id: u16, width: u16, height: u16) {
+    ///
+    /// An ARGB surface keeps its own alpha from the start, so a window drawn from it shows
+    /// nothing where the server has drawn nothing. Windows maps a layered window's surface,
+    /// such as the overlay it shows while a window is dragged, and draws only part of it;
+    /// the rest must not cover the windows beneath.
+    pub(crate) fn create_surface(&mut self, id: u16, width: u16, height: u16, pixel_format: PixelFormat) {
         // Release first: `BTreeMap::insert` drops any surface already under this id,
         // so re-creating one must not charge twice for the same slot.
         // A refused re-creation also drops the previous canvas, so its commands become no-ops.
@@ -419,7 +425,7 @@ impl Compositor {
                 data: vec![0; len],
                 mapping: None,
                 window: None,
-                has_alpha: false,
+                has_alpha: pixel_format == PixelFormat::ARgb,
             },
         );
     }
@@ -1247,7 +1253,7 @@ mod tests {
     #[test]
     fn window_updates_are_opaque() {
         let mut c = Compositor::default();
-        c.create_surface(1, 1, 1);
+        c.create_surface(1, 1, 1, PixelFormat::XRgb);
         c.map_surface_to_window(1, 7, (1, 1), (1, 1));
         c.end_frame();
         let _ = c.drain_window_updates();
@@ -1266,7 +1272,7 @@ mod tests {
     #[test]
     fn window_updates_carry_alpha_codec_values() {
         let mut c = Compositor::default();
-        c.create_surface(1, 2, 1);
+        c.create_surface(1, 2, 1, PixelFormat::XRgb);
         c.map_surface_to_window(1, 7, (2, 1), (2, 1));
         c.apply_bitmap(1, &rect(0, 0, 2, 1), &[0x10, 0x20, 0x30, 0xFF, 0x40, 0x50, 0x60, 0xFF]);
         // ALPHACODEC_BITMAP_STREAM: alphaSig 0x414C, compressed 0, one byte for the first pixel.
@@ -1294,7 +1300,7 @@ mod tests {
 
     /// A window surface with a translucent top-left pixel, cached in slot 3.
     fn surface_with_translucent_pixel_cached(c: &mut Compositor) {
-        c.create_surface(1, 2, 1);
+        c.create_surface(1, 2, 1, PixelFormat::XRgb);
         c.map_surface_to_window(1, 7, (2, 1), (2, 1));
         c.apply_bitmap(1, &rect(0, 0, 2, 1), &[0x10, 0x20, 0x30, 0xFF, 0x40, 0x50, 0x60, 0xFF]);
         c.apply_alpha(1, &rect(0, 0, 1, 1), &[0x4C, 0x41, 0x00, 0x00, 0x80])
@@ -1311,7 +1317,7 @@ mod tests {
     fn a_pasted_tile_keeps_its_alpha_when_the_alpha_codec_comes_later() {
         let mut c = Compositor::default();
         surface_with_translucent_pixel_cached(&mut c);
-        c.create_surface(2, 2, 1);
+        c.create_surface(2, 2, 1, PixelFormat::XRgb);
         c.map_surface_to_window(2, 7, (2, 1), (2, 1));
         c.cache_to_surface(3, 2, &[Point { x: 0, y: 0 }]);
         c.apply_bitmap(2, &rect(1, 0, 2, 1), &[0x41, 0x51, 0x61, 0xFF]);
@@ -1329,7 +1335,7 @@ mod tests {
     fn a_copy_from_a_surface_with_alpha_keeps_its_alpha() {
         let mut c = Compositor::default();
         surface_with_translucent_pixel_cached(&mut c);
-        c.create_surface(2, 2, 1);
+        c.create_surface(2, 2, 1, PixelFormat::XRgb);
         c.map_surface_to_window(2, 7, (2, 1), (2, 1));
         c.surface_to_surface(1, 2, &rect(0, 0, 1, 1), &[Point { x: 0, y: 0 }]);
         c.end_frame();
@@ -1343,7 +1349,7 @@ mod tests {
     #[test]
     fn an_imported_tile_carries_alpha_only_when_it_has_some() {
         let mut c = Compositor::default();
-        c.create_surface(2, 1, 1);
+        c.create_surface(2, 1, 1, PixelFormat::XRgb);
         c.map_surface_to_window(2, 7, (1, 1), (1, 1));
         assert!(c.import_cache_entry(4, 0, 1, 1, vec![0x10, 0x20, 0x30, 0xFF]));
         c.cache_to_surface(4, 2, &[Point { x: 0, y: 0 }]);
@@ -1357,13 +1363,51 @@ mod tests {
         assert_eq!(alpha_at_origin(&c.drain_window_updates()), Some(0x40));
     }
 
+    /// An ARGB window surface shows nothing where the server drew nothing, and a color codec
+    /// leaves its alpha alone; the Alpha codec shows the pixels it reaches. Windows draws only
+    /// a band of the overlay it maps over the desktop while a window is dragged.
+    // oracle: spec MS-RDPEGFX §3.3.5.1 (only the Alpha codec updates a window-mapped surface's alpha)
+    #[test]
+    fn an_argb_window_surface_shows_only_what_its_alpha_shows() {
+        let mut c = Compositor::default();
+        c.create_surface(1, 2, 1, PixelFormat::ARgb);
+        c.map_surface_to_window(1, 7, (2, 1), (2, 1));
+        c.end_frame();
+        let updates = c.drain_window_updates();
+        assert_eq!(updates[0].data[3], 0, "nothing drawn, nothing shown");
+        assert_eq!(updates[0].data[7], 0);
+
+        c.apply_bitmap(1, &rect(0, 0, 2, 1), &[0x10, 0x20, 0x30, 0xFF, 0x40, 0x50, 0x60, 0xFF]);
+        c.apply_alpha(1, &rect(0, 0, 1, 1), &[0x4C, 0x41, 0x00, 0x00, 0x80])
+            .unwrap();
+        c.end_frame();
+        let updates = c.drain_window_updates();
+
+        assert_eq!(
+            updates.last().expect("a window update").data,
+            [0x10, 0x20, 0x30, 0x80, 0x40, 0x50, 0x60, 0x00],
+            "the Alpha codec's pixel shows, the color-only one stays transparent"
+        );
+    }
+
+    /// An XRGB window surface stays opaque where the server drew nothing.
+    #[test]
+    fn an_xrgb_window_surface_is_opaque_where_nothing_was_drawn() {
+        let mut c = Compositor::default();
+        c.create_surface(1, 1, 1, PixelFormat::XRgb);
+        c.map_surface_to_window(1, 7, (1, 1), (1, 1));
+        c.end_frame();
+
+        assert_eq!(c.drain_window_updates()[0].data, [0, 0, 0, 0xFF]);
+    }
+
     /// A mapped surface filled with a solid color drains one output update, in
     /// output coordinates, with the expected pixels.
     #[test]
     fn solid_fill_on_mapped_surface_drains_output() {
         let mut c = Compositor::default();
         c.reset(200, 100);
-        c.create_surface(1, 64, 64);
+        c.create_surface(1, 64, 64, PixelFormat::XRgb);
         c.map_surface(1, 10, 20);
         // map made the (zeroed) surface visible; commit and discard that delta.
         c.end_frame();
@@ -1396,7 +1440,7 @@ mod tests {
     fn scaled_surface_materializes_nearest_neighbor_pixels_and_dirty_bounds() {
         let mut c = Compositor::default();
         c.reset(10, 10);
-        c.create_surface(1, 2, 2);
+        c.create_surface(1, 2, 2, PixelFormat::XRgb);
         c.apply_bitmap(
             1,
             &rect(0, 0, 2, 2),
@@ -1441,8 +1485,8 @@ mod tests {
     fn scaled_mapping_clips_without_discarding_other_output() {
         let mut c = Compositor::default();
         c.reset(8, 8);
-        c.create_surface(1, 2, 2);
-        c.create_surface(2, 1, 1);
+        c.create_surface(1, 2, 2, PixelFormat::XRgb);
+        c.create_surface(2, 1, 1, PixelFormat::XRgb);
         c.map_surface(2, 0, 0);
         c.end_frame();
         c.map_surface_scaled(1, 6, 5, 3, 3);
@@ -1458,7 +1502,7 @@ mod tests {
     fn oversized_scaled_mapping_preserves_the_wire_scale_factor() {
         let mut c = Compositor::default();
         c.reset(u32::from(u16::MAX), 1);
-        c.create_surface(1, 2, 1);
+        c.create_surface(1, 2, 1, PixelFormat::XRgb);
         c.apply_bitmap(1, &rect(0, 0, 2, 1), &[0x10, 0x11, 0x12, 0xFF, 0x20, 0x21, 0x22, 0xFF]);
         c.end_frame();
 
@@ -1479,7 +1523,7 @@ mod tests {
     fn zero_scale_mapping_produces_no_output() {
         let mut c = Compositor::default();
         c.reset(8, 8);
-        c.create_surface(1, 2, 2);
+        c.create_surface(1, 2, 2, PixelFormat::XRgb);
         c.map_surface_scaled(1, 0, 0, 0, 2);
         c.end_frame();
 
@@ -1491,7 +1535,7 @@ mod tests {
     fn frame_is_atomic() {
         let mut c = Compositor::default();
         c.reset(200, 100);
-        c.create_surface(1, 16, 16);
+        c.create_surface(1, 16, 16, PixelFormat::XRgb);
         c.map_surface(1, 0, 0);
         c.end_frame();
         let _ = c.drain_output();
@@ -1517,7 +1561,7 @@ mod tests {
     fn unmapped_surface_produces_no_output() {
         let mut c = Compositor::default();
         c.reset(200, 100);
-        c.create_surface(1, 16, 16);
+        c.create_surface(1, 16, 16, PixelFormat::XRgb);
         c.solid_fill(
             1,
             &Color {
@@ -1537,7 +1581,7 @@ mod tests {
     fn apply_bitmap_composites_and_drains() {
         let mut c = Compositor::default();
         c.reset(64, 64);
-        c.create_surface(1, 32, 32);
+        c.create_surface(1, 32, 32, PixelFormat::XRgb);
         c.map_surface(1, 0, 0);
         c.end_frame();
         let _ = c.drain_output();
@@ -1564,8 +1608,8 @@ mod tests {
     fn cache_round_trip() {
         let mut c = Compositor::default();
         c.reset(128, 128);
-        c.create_surface(1, 16, 16);
-        c.create_surface(2, 16, 16);
+        c.create_surface(1, 16, 16, PixelFormat::XRgb);
+        c.create_surface(2, 16, 16, PixelFormat::XRgb);
         c.map_surface(2, 0, 0);
         c.end_frame();
         let _ = c.drain_output();
@@ -1600,7 +1644,7 @@ mod tests {
     fn oversized_rect_is_clipped() {
         let mut c = Compositor::default();
         c.reset(64, 64);
-        c.create_surface(1, 8, 8);
+        c.create_surface(1, 8, 8, PixelFormat::XRgb);
         c.map_surface(1, 0, 0);
         c.end_frame();
         let _ = c.drain_output();
@@ -1628,7 +1672,7 @@ mod tests {
     fn a_surface_outlives_a_reset() {
         let mut c = Compositor::default();
         c.reset(64, 64);
-        c.create_surface(1, 16, 16);
+        c.create_surface(1, 16, 16, PixelFormat::XRgb);
         c.map_surface(1, 0, 0);
         c.end_frame();
         let _ = c.drain_output();
@@ -1668,7 +1712,7 @@ mod tests {
     #[test]
     fn a_reset_keeps_window_updates_not_yet_drained() {
         let mut c = Compositor::default();
-        c.create_surface(1, 1, 1);
+        c.create_surface(1, 1, 1, PixelFormat::XRgb);
         c.map_surface_to_window(1, 7, (1, 1), (1, 1));
         c.end_frame();
         let _ = c.drain_window_updates();
@@ -1696,12 +1740,12 @@ mod tests {
         let mut c = Compositor::default();
         c.reset(1920, 1080);
         for id in 0..fit {
-            c.create_surface(id, EDGE, EDGE);
+            c.create_surface(id, EDGE, EDGE, PixelFormat::XRgb);
         }
         c.reset(1280, 720);
 
         assert_eq!(c.allocated_bytes, usize::from(fit) * per_surface);
-        c.create_surface(fit, EDGE, EDGE);
+        c.create_surface(fit, EDGE, EDGE, PixelFormat::XRgb);
         assert!(!c.has_surface(fit), "the surface crossing the budget is still refused");
     }
 
@@ -1711,8 +1755,8 @@ mod tests {
     fn oversized_source_rect_is_clamped_to_source() {
         let mut c = Compositor::default();
         c.reset(128, 128);
-        c.create_surface(1, 8, 8);
-        c.create_surface(2, 64, 64);
+        c.create_surface(1, 8, 8, PixelFormat::XRgb);
+        c.create_surface(2, 64, 64, PixelFormat::XRgb);
         c.map_surface(2, 0, 0);
         c.end_frame();
         let _ = c.drain_output();
@@ -1732,7 +1776,7 @@ mod tests {
     fn a_surface_larger_than_the_budget_is_refused() {
         let mut c = Compositor::default();
         c.reset(1920, 1080);
-        c.create_surface(1, MAX_SURFACE_DIM, MAX_SURFACE_DIM);
+        c.create_surface(1, MAX_SURFACE_DIM, MAX_SURFACE_DIM, PixelFormat::XRgb);
 
         assert!(c.surfaces.is_empty(), "a 1 GiB surface must not be allocated");
         assert_eq!(c.allocated_bytes, 0);
@@ -1751,11 +1795,11 @@ mod tests {
         c.reset(1920, 1080);
 
         for id in 0..u16::try_from(fit).unwrap() {
-            c.create_surface(id, EDGE, EDGE);
+            c.create_surface(id, EDGE, EDGE, PixelFormat::XRgb);
         }
         assert_eq!(c.surfaces.len(), fit, "every surface within budget must be allocated");
 
-        c.create_surface(u16::try_from(fit).unwrap(), EDGE, EDGE);
+        c.create_surface(u16::try_from(fit).unwrap(), EDGE, EDGE, PixelFormat::XRgb);
         assert_eq!(c.surfaces.len(), fit, "the surface crossing the budget must be refused");
         assert!(c.allocated_bytes <= MAX_COMPOSITOR_BYTES);
     }
@@ -1768,7 +1812,7 @@ mod tests {
         let mut c = Compositor::default();
         c.reset(1920, 1080);
 
-        c.create_surface(1, EDGE, EDGE);
+        c.create_surface(1, EDGE, EDGE, PixelFormat::XRgb);
         let charged = c.allocated_bytes;
         assert!(charged > 0);
 
@@ -1776,7 +1820,7 @@ mod tests {
         assert_eq!(c.allocated_bytes, 0, "the charge must be released on delete");
 
         // And the freed budget is usable again.
-        c.create_surface(2, EDGE, EDGE);
+        c.create_surface(2, EDGE, EDGE, PixelFormat::XRgb);
         assert_eq!(c.allocated_bytes, charged);
     }
 
@@ -1789,11 +1833,11 @@ mod tests {
         let mut c = Compositor::default();
         c.reset(1920, 1080);
 
-        c.create_surface(1, EDGE, EDGE);
+        c.create_surface(1, EDGE, EDGE, PixelFormat::XRgb);
         let once = c.allocated_bytes;
 
         for _ in 0..8 {
-            c.create_surface(1, EDGE, EDGE);
+            c.create_surface(1, EDGE, EDGE, PixelFormat::XRgb);
         }
 
         assert_eq!(c.allocated_bytes, once, "re-creating one id must not accumulate charge");
@@ -1807,8 +1851,8 @@ mod tests {
         let per_surface = usize::from(EDGE) * usize::from(EDGE) * BYTES_PER_PIXEL;
         let mut c = Compositor::default();
         c.reset(1920, 1080);
-        c.create_surface(1, EDGE, EDGE);
-        c.create_surface(2, EDGE, EDGE);
+        c.create_surface(1, EDGE, EDGE, PixelFormat::XRgb);
+        c.create_surface(2, EDGE, EDGE, PixelFormat::XRgb);
 
         c.reset(1920, 1080);
         assert_eq!(c.allocated_bytes, 2 * per_surface, "the kept surfaces stay charged");
@@ -1816,7 +1860,7 @@ mod tests {
         c.delete_surface(2);
         assert_eq!(c.allocated_bytes, 0, "deleting them releases the charge");
 
-        c.create_surface(1, 16, 16);
+        c.create_surface(1, 16, 16, PixelFormat::XRgb);
         c.map_surface(1, 0, 0);
         c.surface_to_cache(1, 7, 0, &rect(0, 0, 16, 16));
         c.end_frame();
@@ -1833,7 +1877,7 @@ mod tests {
         );
 
         // The kept tile is still usable on a surface created after the reset.
-        c.create_surface(2, 16, 16);
+        c.create_surface(2, 16, 16, PixelFormat::XRgb);
         c.map_surface(2, 0, 0);
         c.cache_to_surface(7, 2, &[Point { x: 0, y: 0 }]);
         c.end_frame();
@@ -1851,7 +1895,7 @@ mod tests {
         const EDGE: u16 = 4096; // 64 MiB per surface, and per full-surface tile
         let mut c = Compositor::default();
         c.reset(1920, 1080);
-        c.create_surface(1, EDGE, EDGE);
+        c.create_surface(1, EDGE, EDGE, PixelFormat::XRgb);
         for slot in 0..2 {
             c.surface_to_cache(1, slot, 0, &rect(0, 0, EDGE, EDGE));
         }
@@ -1874,7 +1918,7 @@ mod tests {
         const EDGE: u16 = 2048; // 16 MiB per surface, and per full-surface tile
         let mut c = Compositor::default();
         c.reset(1920, 1080);
-        c.create_surface(1, EDGE, EDGE);
+        c.create_surface(1, EDGE, EDGE, PixelFormat::XRgb);
         for slot in 0..2 {
             c.surface_to_cache(1, slot, 0, &rect(0, 0, EDGE, EDGE));
         }
@@ -1902,7 +1946,7 @@ mod tests {
         const EDGE: u16 = 4096; // 64 MiB per surface, and per full-surface tile
         let mut c = Compositor::default();
         c.reset(1920, 1080);
-        c.create_surface(1, EDGE, EDGE);
+        c.create_surface(1, EDGE, EDGE, PixelFormat::XRgb);
 
         let after_surface = c.allocated_bytes;
         let slots_that_fit = (MAX_COMPOSITOR_BYTES - after_surface) / after_surface;
@@ -1928,7 +1972,7 @@ mod tests {
         const EDGE: u16 = 2048;
         let mut c = Compositor::default();
         c.reset(1920, 1080);
-        c.create_surface(1, EDGE, EDGE);
+        c.create_surface(1, EDGE, EDGE, PixelFormat::XRgb);
 
         c.surface_to_cache(1, 7, 0, &rect(0, 0, EDGE, EDGE));
         let once = c.allocated_bytes;
@@ -1948,7 +1992,7 @@ mod tests {
         const EDGE: u16 = 2048;
         let mut c = Compositor::default();
         c.reset(1920, 1080);
-        c.create_surface(1, EDGE, EDGE);
+        c.create_surface(1, EDGE, EDGE, PixelFormat::XRgb);
         let surface_only = c.allocated_bytes;
 
         c.surface_to_cache(1, 7, 0, &rect(0, 0, EDGE, EDGE));
@@ -1968,8 +2012,8 @@ mod tests {
     fn cache_to_surface_paints_every_destination_point() {
         let mut c = Compositor::default();
         c.reset(128, 128);
-        c.create_surface(1, 16, 16);
-        c.create_surface(2, 16, 16);
+        c.create_surface(1, 16, 16, PixelFormat::XRgb);
+        c.create_surface(2, 16, 16, PixelFormat::XRgb);
         c.map_surface(2, 0, 0);
         c.end_frame();
         let _ = c.drain_output();
@@ -2007,7 +2051,7 @@ mod tests {
     fn repeated_paints_of_one_region_queue_a_single_delta() {
         let mut c = Compositor::default();
         c.reset(1920, 1080);
-        c.create_surface(1, 512, 512);
+        c.create_surface(1, 512, 512, PixelFormat::XRgb);
         c.map_surface(1, 0, 0);
         c.end_frame();
         let _ = c.drain_output();
@@ -2033,7 +2077,7 @@ mod tests {
     fn deferred_pixels_carry_the_frames_final_state() {
         let mut c = Compositor::default();
         c.reset(1920, 1080);
-        c.create_surface(1, 16, 16);
+        c.create_surface(1, 16, 16, PixelFormat::XRgb);
         c.map_surface(1, 0, 0);
         c.end_frame();
         let _ = c.drain_output();
@@ -2066,7 +2110,7 @@ mod tests {
     fn a_surface_deleted_mid_frame_contributes_no_delta() {
         let mut c = Compositor::default();
         c.reset(1920, 1080);
-        c.create_surface(1, 16, 16);
+        c.create_surface(1, 16, 16, PixelFormat::XRgb);
         c.map_surface(1, 0, 0);
         c.end_frame();
         let _ = c.drain_output();
@@ -2094,7 +2138,7 @@ mod tests {
         const EDGE: u16 = 4096; // 4096 * 4096 * 4 == 64 MiB
         let mut c = Compositor::default();
         c.reset(u32::from(EDGE), u32::from(EDGE));
-        c.create_surface(1, EDGE, EDGE);
+        c.create_surface(1, EDGE, EDGE, PixelFormat::XRgb);
         c.map_surface(1, 0, 0);
         c.end_frame();
         let _ = c.drain_output();
@@ -2140,7 +2184,7 @@ mod tests {
         const FIT: usize = 64;
         let mut c = Compositor::default();
         c.reset(64, 64);
-        c.create_surface(1, 64, 64);
+        c.create_surface(1, 64, 64, PixelFormat::XRgb);
 
         // Spend the budget down to a known headroom rather than allocating 256 MiB
         // of surfaces to reach it, so the loop below stays short.
@@ -2170,7 +2214,7 @@ mod tests {
     fn draining_releases_the_queue_charge() {
         let mut c = Compositor::default();
         c.reset(1920, 1080);
-        c.create_surface(1, 512, 512);
+        c.create_surface(1, 512, 512, PixelFormat::XRgb);
         let surface_only = c.allocated_bytes;
 
         c.map_surface(1, 0, 0);
@@ -2192,7 +2236,7 @@ mod tests {
     fn reset_discards_deltas_committed_before_it() {
         let mut c = Compositor::default();
         c.reset(4096, 4096);
-        c.create_surface(1, 2048, 2048);
+        c.create_surface(1, 2048, 2048, PixelFormat::XRgb);
         c.map_surface(1, 2048, 2048);
         c.end_frame();
         assert!(!c.ready.is_empty(), "the mapped surface must have committed a delta");
