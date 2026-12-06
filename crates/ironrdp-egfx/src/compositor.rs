@@ -132,7 +132,8 @@ struct Surface {
     mapping: Option<OutputMapping>,
     /// RAIL window mapping if this surface is presented in a RemoteApp window, else `None`.
     window: Option<WindowMapping>,
-    /// Whether an Alpha codec command set this surface's alpha channel.
+    /// Whether an Alpha codec command, or a copy of pixels that had alpha, set this surface's
+    /// alpha channel.
     ///
     /// INVARIANT: until it is set, window updates are opaque; once set, every pixel's
     /// alpha byte holds the surface's alpha, starting from opaque.
@@ -189,6 +190,17 @@ struct OutputMapping {
 }
 
 impl Surface {
+    /// Starts holding this surface's alpha (the [`Self::has_alpha`] invariant): every pixel opaque
+    /// until the Alpha codec, or a copy of pixels that had alpha, says otherwise.
+    fn admit_alpha(&mut self) {
+        if !self.has_alpha {
+            for pixel in self.data.chunks_exact_mut(BYTES_PER_PIXEL) {
+                pixel[3] = 0xFF;
+            }
+            self.has_alpha = true;
+        }
+    }
+
     /// A mutable view of this surface's pixel buffer, for the blit/fill helpers.
     fn canvas_mut(&mut self) -> CanvasMut<'_> {
         CanvasMut {
@@ -215,6 +227,11 @@ struct CachedTile {
     height: u16,
     /// RGBA8888, `width * height * 4` bytes.
     data: Vec<u8>,
+    /// Whether the tile's alpha bytes hold alpha: it came from a surface whose alpha was set, or
+    /// from the persistent cache with a pixel that is not opaque. Windows refills a window's
+    /// surface after a graphics reset largely from cached tiles, whose alpha (its frame's
+    /// edges) the Alpha codec does not send again.
+    has_alpha: bool,
     /// Value of [`Compositor::use_clock`] when the tile was last stored or pasted, so the
     /// persistent cache can keep the most recently used tiles first.
     last_used: u64,
@@ -531,13 +548,7 @@ impl Compositor {
             alpha::decode(stream, w, h, |_, _| {})?;
             return Ok(None);
         };
-        if !surface.has_alpha {
-            // Pixels the Alpha codec has not reached yet stay opaque.
-            for pixel in surface.data.chunks_exact_mut(BYTES_PER_PIXEL) {
-                pixel[3] = 0xFF;
-            }
-            surface.has_alpha = true;
-        }
+        surface.admit_alpha();
         let mut canvas = surface.canvas_mut();
         alpha::decode(stream, w, h, |first_pixel, run| {
             write_alpha_run(&mut canvas, (x, y, w), first_pixel, run);
@@ -607,8 +618,12 @@ impl Compositor {
             .saturating_sub(src_rect.top)
             .min(src.height.saturating_sub(src_rect.top));
         let tile = copy_region(&src.data, src.width, src_rect.left, src_rect.top, w, h);
+        let tile_has_alpha = src.has_alpha;
 
         if let Some(dst) = self.surfaces.get_mut(&dst_id) {
+            if tile_has_alpha {
+                dst.admit_alpha();
+            }
             for point in dst_points {
                 blit_region(dst.canvas_mut(), point.x, point.y, w, h, &tile);
             }
@@ -669,7 +684,8 @@ impl Compositor {
         };
 
         let data = copy_region(&surface.data, surface.width, src_rect.left, src_rect.top, w, h);
-        self.fill_slot(cache_slot, cache_key, w, h, data);
+        let has_alpha = surface.has_alpha;
+        self.fill_slot(cache_slot, cache_key, (w, h), data, has_alpha);
     }
 
     /// Store a tile read back from the persistent cache into a slot the server assigned it in
@@ -690,7 +706,8 @@ impl Compositor {
         if !self.claim_slot(cache_slot, data.len()) {
             return false;
         }
-        self.fill_slot(cache_slot, cache_key, width, height, data);
+        let has_alpha = data.chunks_exact(BYTES_PER_PIXEL).any(|pixel| pixel[3] != 0xFF);
+        self.fill_slot(cache_slot, cache_key, (width, height), data, has_alpha);
         true
     }
 
@@ -705,7 +722,14 @@ impl Compositor {
     }
 
     /// Store a tile in a slot claimed with [`Self::claim_slot`], as the most recently used.
-    fn fill_slot(&mut self, cache_slot: u16, cache_key: u64, width: u16, height: u16, data: Vec<u8>) {
+    fn fill_slot(
+        &mut self,
+        cache_slot: u16,
+        cache_key: u64,
+        (width, height): (u16, u16),
+        data: Vec<u8>,
+        has_alpha: bool,
+    ) {
         let last_used = self.tick();
         self.cache.insert(
             cache_slot,
@@ -714,6 +738,7 @@ impl Compositor {
                 width,
                 height,
                 data,
+                has_alpha,
                 last_used,
             },
         );
@@ -754,6 +779,9 @@ impl Compositor {
         // Recording is what needs all of `&mut self`, so it follows in its own loop
         // once the tile borrow has ended.
         if let Some(surface) = self.surfaces.get_mut(&surface_id) {
+            if tile.has_alpha {
+                surface.admit_alpha();
+            }
             for point in dst_points {
                 blit_region(surface.canvas_mut(), point.x, point.y, w, h, &tile.data);
             }
@@ -1253,6 +1281,80 @@ mod tests {
 
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].data, [0x11, 0x21, 0x31, 0x80, 0x41, 0x51, 0x61, 0xFF]);
+    }
+
+    /// The alpha a window's last updates give its top-left pixel.
+    fn alpha_at_origin(updates: &[WindowUpdate]) -> Option<u8> {
+        updates
+            .iter()
+            .rev()
+            .find(|update| update.region.left == 0 && update.region.top == 0)
+            .map(|update| update.data[3])
+    }
+
+    /// A window surface with a translucent top-left pixel, cached in slot 3.
+    fn surface_with_translucent_pixel_cached(c: &mut Compositor) {
+        c.create_surface(1, 2, 1);
+        c.map_surface_to_window(1, 7, (2, 1), (2, 1));
+        c.apply_bitmap(1, &rect(0, 0, 2, 1), &[0x10, 0x20, 0x30, 0xFF, 0x40, 0x50, 0x60, 0xFF]);
+        c.apply_alpha(1, &rect(0, 0, 1, 1), &[0x4C, 0x41, 0x00, 0x00, 0x80])
+            .unwrap();
+        c.surface_to_cache(1, 3, 0, &rect(0, 0, 1, 1));
+    }
+
+    /// A cached tile keeps its alpha when pasted into a new surface that the Alpha codec reaches
+    /// only afterwards and elsewhere, as when Windows refills a window's surface from cached
+    /// tiles after a graphics reset.
+    // oracle: regression a dialog Windows Server 2025 redrew after a reconnect showed its translucent
+    // border opaque and dark, in exactly the tiles pasted before the first Alpha codec command
+    #[test]
+    fn a_pasted_tile_keeps_its_alpha_when_the_alpha_codec_comes_later() {
+        let mut c = Compositor::default();
+        surface_with_translucent_pixel_cached(&mut c);
+        c.create_surface(2, 2, 1);
+        c.map_surface_to_window(2, 7, (2, 1), (2, 1));
+        c.cache_to_surface(3, 2, &[Point { x: 0, y: 0 }]);
+        c.apply_bitmap(2, &rect(1, 0, 2, 1), &[0x41, 0x51, 0x61, 0xFF]);
+        c.apply_alpha(2, &rect(1, 0, 2, 1), &[0x4C, 0x41, 0x00, 0x00, 0xFF])
+            .unwrap();
+        c.end_frame();
+
+        assert_eq!(alpha_at_origin(&c.drain_window_updates()), Some(0x80));
+    }
+
+    /// A copy from a surface with alpha brings that alpha along, before any Alpha codec command
+    /// reaches the destination.
+    // oracle: mutant a copy's alpha dropped until an Alpha codec command reaches the destination
+    #[test]
+    fn a_copy_from_a_surface_with_alpha_keeps_its_alpha() {
+        let mut c = Compositor::default();
+        surface_with_translucent_pixel_cached(&mut c);
+        c.create_surface(2, 2, 1);
+        c.map_surface_to_window(2, 7, (2, 1), (2, 1));
+        c.surface_to_surface(1, 2, &rect(0, 0, 1, 1), &[Point { x: 0, y: 0 }]);
+        c.end_frame();
+
+        assert_eq!(alpha_at_origin(&c.drain_window_updates()), Some(0x80));
+    }
+
+    /// A tile from the persistent cache with a pixel that is not opaque carries alpha; one whose
+    /// every pixel is opaque leaves a window surface opaque, as before any Alpha codec command.
+    // oracle: mutant no imported tile treated as carrying alpha
+    #[test]
+    fn an_imported_tile_carries_alpha_only_when_it_has_some() {
+        let mut c = Compositor::default();
+        c.create_surface(2, 1, 1);
+        c.map_surface_to_window(2, 7, (1, 1), (1, 1));
+        assert!(c.import_cache_entry(4, 0, 1, 1, vec![0x10, 0x20, 0x30, 0xFF]));
+        c.cache_to_surface(4, 2, &[Point { x: 0, y: 0 }]);
+        c.apply_bitmap(2, &rect(0, 0, 1, 1), &[0x10, 0x20, 0x30, 0x00]);
+        c.end_frame();
+        assert_eq!(alpha_at_origin(&c.drain_window_updates()), Some(0xFF));
+
+        assert!(c.import_cache_entry(5, 0, 1, 1, vec![0x10, 0x20, 0x30, 0x40]));
+        c.cache_to_surface(5, 2, &[Point { x: 0, y: 0 }]);
+        c.end_frame();
+        assert_eq!(alpha_at_origin(&c.drain_window_updates()), Some(0x40));
     }
 
     /// A mapped surface filled with a solid color drains one output update, in
