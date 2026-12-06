@@ -67,8 +67,15 @@ pub(crate) struct RailDesktop {
     /// The server's z-order marker window ([MS-RDPERP] 2.2.2.11.1 Z-Order Sync Information PDU), which is
     /// neither drawn nor listed.
     marker_window: Option<u32>,
-    /// Total length of every window surface's pixels, held within [`MAX_RETAINED_BYTES`].
+    /// Total length of every window surface's pixels, kept ones included, held within
+    /// [`MAX_RETAINED_BYTES`].
     retained_bytes: usize,
+    /// The surfaces of windows a desktop order discarded ([`Self::clear_windows`]), adopted when the
+    /// server sends the window again, and dropped when its resend completes. The graphics pipeline
+    /// maps surfaces to window IDs apart from the windowing orders, and Windows sends a window's
+    /// pixels once: after an auto-reconnect it can map and fill a window's surface before the
+    /// desktop order that discards the windows, which would otherwise leave the resent window blank.
+    kept_surfaces: BTreeMap<u32, WindowSurface>,
     /// RGBA8888, row-major, `width * height * 4` bytes: what the canvas shows.
     frame: Vec<u8>,
     /// Rectangles of `frame` to compose again, in desktop coordinates, clipped to the desktop.
@@ -203,6 +210,7 @@ impl RailDesktop {
             active_window: None,
             marker_window: None,
             retained_bytes: 0,
+            kept_surfaces: BTreeMap::new(),
             frame: Vec::new(),
             damage: Vec::new(),
             list_changed: false,
@@ -226,13 +234,30 @@ impl RailDesktop {
         self.damage_all();
     }
 
-    /// Forgets every window, as a desktop order that resets them asks ([MS-RDPERP] 3.2.5.1.8).
-    pub(crate) fn clear_windows(&mut self) {
-        self.moves.end();
+    /// Forgets every window and its surface, as a Non-Monitored Desktop order asks ([MS-RDPERP]
+    /// 3.2.5.1.8): the server sends none of them again.
+    fn clear_windows(&mut self) {
         self.windows.clear();
+        self.kept_surfaces.clear();
+        self.retained_bytes = 0;
+        self.forget_window_state();
+    }
+
+    /// Forgets every window as the server begins resending them after an auto-reconnect ([MS-RDPERP]
+    /// 3.2.5.1.8), keeping their surfaces until it sends them again ([`Self::kept_surfaces`]).
+    fn begin_resend(&mut self) {
+        self.kept_surfaces = core::mem::take(&mut self.windows)
+            .into_iter()
+            .filter_map(|(id, window)| Some((id, window.surface?)))
+            .collect();
+        self.retained_bytes = self.kept_surfaces.values().map(|surface| surface.rgba.len()).sum();
+        self.forget_window_state();
+    }
+
+    fn forget_window_state(&mut self) {
+        self.moves.end();
         self.z_order.clear();
         self.active_window = None;
-        self.retained_bytes = 0;
         self.list_changed = true;
         self.refusing_windows = false;
         self.damage_all();
@@ -251,11 +276,17 @@ impl RailDesktop {
 
     fn apply_desktop_order(&mut self, desktop: &DesktopOrder) {
         if desktop.resets_windows() {
-            self.clear_windows();
+            match desktop {
+                DesktopOrder::NonMonitored => self.clear_windows(),
+                DesktopOrder::ActivelyMonitored(_) => self.begin_resend(),
+            }
         }
         let DesktopOrder::ActivelyMonitored(desktop) = desktop else {
             return;
         };
+        if desktop.arc_completed {
+            self.drop_kept_surfaces();
+        }
         if let Some(active) = desktop.active_window_id {
             let active = (active != MonitoredDesktop::NO_ACTIVE_WINDOW).then_some(active);
             if active != self.active_window {
@@ -284,6 +315,9 @@ impl RailDesktop {
                     self.retained_bytes -= window.surface.map_or(0, |surface| surface.rgba.len());
                     self.refusing_windows = false;
                 }
+                if let Some(surface) = self.kept_surfaces.remove(&order.window_id) {
+                    self.retained_bytes -= surface.rgba.len();
+                }
                 self.z_order.retain(|id| *id != order.window_id);
                 self.list_changed = true;
             }
@@ -305,7 +339,7 @@ impl RailDesktop {
                     );
                 }
                 self.damage_window(order.window_id);
-                let window = self.windows.entry(order.window_id).or_default();
+                let window = self.window_mut(order.window_id);
                 if let Some(offset) = state.window_offset {
                     window.x = offset.x;
                     window.y = offset.y;
@@ -484,6 +518,7 @@ impl RailDesktop {
         if !self.admits(window_id) {
             return;
         }
+        self.window_mut(window_id);
         let current = self.windows.get(&window_id).and_then(|window| window.surface.as_ref());
         if current.is_none() {
             debug!(
@@ -711,6 +746,22 @@ impl RailDesktop {
             .chain(listed.into_iter().rev())
             .filter(|id| Some(*id) != self.marker_window && self.windows[id].is_visible())
             .collect()
+    }
+
+    /// The window `window_id`, created with the surface kept for it across a desktop reset, if any.
+    fn window_mut(&mut self, window_id: u32) -> &mut RailWindow {
+        let kept = &mut self.kept_surfaces;
+        self.windows.entry(window_id).or_insert_with(|| RailWindow {
+            surface: kept.remove(&window_id),
+            ..RailWindow::default()
+        })
+    }
+
+    /// Drops the surfaces kept for windows the server did not send again.
+    fn drop_kept_surfaces(&mut self) {
+        for surface in core::mem::take(&mut self.kept_surfaces).into_values() {
+            self.retained_bytes -= surface.rgba.len();
+        }
     }
 
     /// Whether `window_id` is tracked or there is room for it. Past [`MAX_WINDOWS`] a new window is
@@ -1457,6 +1508,70 @@ mod tests {
             .map(|window| window.id)
             .collect();
         assert_eq!(listed, [2, 3]);
+    }
+
+    fn desktop_resend(arc_began: bool, arc_completed: bool) -> WindowingOrder {
+        WindowingOrder::Desktop(DesktopOrder::ActivelyMonitored(MonitoredDesktop {
+            hooked: true,
+            arc_began,
+            arc_completed,
+            ..MonitoredDesktop::default()
+        }))
+    }
+
+    // oracle: regression after a reconnect at another scale, Windows Server 2025 mapped and filled every window's new
+    // surface before the desktop order that began its resend, and the windows it then sent again drew blank.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_window_sent_again_after_a_desktop_reset_keeps_its_pixels() {
+        let mut desktop = RailDesktop::new(4, 4);
+        fill_surface(&mut desktop, 1, (2, 2), RED);
+        desktop.apply_orders(&[desktop_resend(true, false)]);
+        assert!(desktop.windows.is_empty(), "the reset discards the window");
+
+        desktop.apply_orders(&[placed_at(1, 1, 1)]);
+        compose(&mut desktop);
+
+        assert_eq!(pixel(&desktop, 1, 1), RED);
+        assert_eq!(pixel(&desktop, 2, 2), RED);
+        assert_eq!(desktop.retained_bytes, 2 * 2 * 4);
+    }
+
+    // oracle: regression the same, with the window's next update arriving before the order that sends it again.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn an_update_after_a_desktop_reset_draws_into_the_kept_surface() {
+        let mut desktop = RailDesktop::new(4, 4);
+        fill_surface(&mut desktop, 1, (2, 2), RED);
+        desktop.apply_orders(&[desktop_resend(true, false)]);
+
+        let corner = ExclusiveRectangle {
+            left: 1,
+            top: 1,
+            right: 2,
+            bottom: 2,
+        };
+        desktop.apply_surface_pixels(1, (2, 2), &corner, &BLUE);
+        desktop.apply_orders(&[placed_at(1, 0, 0)]);
+        compose(&mut desktop);
+
+        assert_eq!(pixel(&desktop, 0, 0), RED, "the pixels sent before the reset are kept");
+        assert_eq!(pixel(&desktop, 1, 1), BLUE);
+    }
+
+    // oracle: mutant kept surfaces never dropped, so a window the resend did not send again keeps its memory.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_kept_surface_goes_when_the_resend_completes() {
+        let mut desktop = RailDesktop::new(4, 4);
+        fill_surface(&mut desktop, 1, (2, 2), RED);
+        desktop.apply_orders(&[desktop_resend(true, false), desktop_resend(false, true)]);
+
+        desktop.apply_orders(&[placed_at(1, 1, 1)]);
+        compose(&mut desktop);
+
+        assert_eq!(desktop.retained_bytes, 0);
+        assert!(desktop.windows[&1].surface.is_none());
     }
 
     // oracle: mutant extract copying the wrong rows, or reporting the exclusive rectangle as the inclusive one.
