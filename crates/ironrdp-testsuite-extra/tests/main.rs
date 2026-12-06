@@ -16,6 +16,7 @@ mod dynamic_channel;
 mod e2e;
 mod gateway_detect;
 mod outbound_queue;
+mod rdpdr_completion;
 #[cfg(windows)]
 mod rdpei_native;
 mod rdpeudp_tokio;

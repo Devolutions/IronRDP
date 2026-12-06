@@ -1,0 +1,199 @@
+use core::any::TypeId;
+use core::net::Ipv4Addr;
+use std::sync::{Arc, Mutex};
+
+use ironrdp_core::{ReadCursor, decode_cursor, encode_vec};
+use ironrdp_pdu::mcs::SendDataIndication;
+use ironrdp_pdu::x224::X224;
+use ironrdp_rdpdr::pdu::RdpdrPdu;
+use ironrdp_rdpdr::pdu::efs::{
+    CapabilityMessage, ClientNameRequest, ClientNameRequestUnicodeFlag, CoreCapability, CoreCapabilityKind,
+    VERSION_MINOR_RDP51, VersionAndIdPdu, VersionAndIdPduKind,
+};
+use ironrdp_rdpdr::server::{NoopRdpdrServerBackend, RdpdrServer};
+use ironrdp_server::{RdpServer, RdpdrServerMessage, ServerEvent, drive_static_channel_events};
+use ironrdp_svc::{StaticChannelSet, SvcProcessor as _};
+use ironrdp_tokio::TokioFramed;
+use rstest::rstest;
+use tokio::io::AsyncReadExt as _;
+
+use crate::static_channel::stage;
+
+const RDPDR_CHANNEL_ID: u16 = 1004;
+
+fn server() -> RdpServer {
+    RdpServer::builder()
+        .with_addr((Ipv4Addr::LOCALHOST, 0))
+        .with_no_security()
+        .with_no_input()
+        .with_no_display()
+        .build()
+}
+
+fn announce_reply() -> Vec<u8> {
+    encode_vec(&RdpdrPdu::VersionAndIdPdu(VersionAndIdPdu {
+        version_major: 1,
+        version_minor: VERSION_MINOR_RDP51,
+        client_id: 0,
+        kind: VersionAndIdPduKind::ClientAnnounceReply,
+    }))
+    .unwrap()
+}
+
+/// A server the client has taken through the initialization sequence, so it accepts drive I/O.
+fn active_rdpdr_server() -> RdpdrServer {
+    let mut rdpdr = RdpdrServer::new(Box::new(NoopRdpdrServerBackend));
+    rdpdr.start().unwrap();
+    rdpdr.process(&announce_reply()).unwrap();
+    let name_request = encode_vec(&RdpdrPdu::ClientNameRequest(ClientNameRequest::new(
+        "test-client".to_owned(),
+        ClientNameRequestUnicodeFlag::Unicode,
+    )))
+    .unwrap();
+    rdpdr.process(&name_request).unwrap();
+    let capability_response = encode_vec(&RdpdrPdu::CoreCapability(CoreCapability {
+        capabilities: vec![CapabilityMessage::new_general(0), CapabilityMessage::new_drive()],
+        kind: CoreCapabilityKind::ClientCoreCapabilityResponse,
+    }))
+    .unwrap();
+    rdpdr.process(&capability_response).unwrap();
+    rdpdr
+}
+
+fn rdpdr_channel(rdpdr: RdpdrServer) -> StaticChannelSet {
+    let mut channels = StaticChannelSet::new();
+    assert!(channels.insert(rdpdr).is_none());
+    assert!(
+        channels
+            .attach_channel_id(TypeId::of::<RdpdrServer>(), RDPDR_CHANNEL_ID)
+            .is_none()
+    );
+    channels
+}
+
+/// A connection on which a drive request can't be sent.
+#[derive(Debug, Clone, Copy)]
+enum Unsendable {
+    NoRdpdrChannel,
+    /// The client didn't join RDPDR, so the channel has no ID and was never started.
+    NotJoined,
+    InitializationUnfinished,
+    InitializationRestarted,
+}
+
+fn unsendable_channels(case: Unsendable) -> StaticChannelSet {
+    match case {
+        Unsendable::NoRdpdrChannel => StaticChannelSet::new(),
+        Unsendable::NotJoined => {
+            let mut channels = StaticChannelSet::new();
+            assert!(
+                channels
+                    .insert(RdpdrServer::new(Box::new(NoopRdpdrServerBackend)))
+                    .is_none()
+            );
+            channels
+        }
+        Unsendable::InitializationUnfinished => {
+            let mut rdpdr = RdpdrServer::new(Box::new(NoopRdpdrServerBackend));
+            rdpdr.start().unwrap();
+            rdpdr_channel(rdpdr)
+        }
+        Unsendable::InitializationRestarted => {
+            let mut rdpdr = active_rdpdr_server();
+            // A repeated Announce Reply restarts the initialization sequence.
+            rdpdr.process(&announce_reply()).unwrap();
+            rdpdr_channel(rdpdr)
+        }
+    }
+}
+
+async fn dispatch_and_capture(channels: StaticChannelSet, mut events: Vec<ServerEvent>) -> Vec<u8> {
+    let (stream, mut peer) = tokio::io::duplex(64 * 1024);
+    let mut transport = TokioFramed::new(stream);
+    drive_static_channel_events(&mut server(), stage(channels), &mut events, &mut transport)
+        .await
+        .unwrap();
+    drop(transport);
+    let mut bytes = Vec::new();
+    peer.read_to_end(&mut bytes).await.unwrap();
+    bytes
+}
+
+/// The `CompletionId` of each drive request written on the RDPDR channel, in the order they were written.
+fn written_completion_ids(bytes: &[u8]) -> Vec<u32> {
+    let mut frames = ReadCursor::new(bytes);
+    let mut completion_ids = Vec::new();
+    while !frames.is_empty() {
+        let frame: X224<SendDataIndication<'_>> = decode_cursor(&mut frames).unwrap();
+        assert_eq!(frame.0.channel_id, RDPDR_CHANNEL_ID);
+        // oracle: spec MS-RDPBCGR §2.2.6.1.1 - the 4-byte length and 4-byte flags of the Channel PDU Header precede
+        // the channel data.
+        let request = &frame.0.user_data[8..];
+        // oracle: spec MS-RDPEFS §2.2.1.4 - CompletionId follows the 4-byte Header, DeviceId and FileId in
+        // DR_DEVICE_IOREQUEST.
+        completion_ids.push(u32::from_le_bytes(request[12..16].try_into().unwrap()));
+    }
+    completion_ids
+}
+
+fn read_at(offset: u64) -> RdpdrServerMessage {
+    RdpdrServerMessage::Read {
+        device_id: 1,
+        file_id: 7,
+        length: 4,
+        offset,
+    }
+}
+
+fn recording_event(message: RdpdrServerMessage, reported: &Arc<Mutex<Vec<u32>>>) -> ServerEvent {
+    let reported = Arc::clone(reported);
+    ServerEvent::RdpdrWithCompletionId {
+        message,
+        registered: Box::new(move |completion_id| reported.lock().unwrap().push(completion_id)),
+    }
+}
+
+// oracle: spec MS-RDPEFS §2.2.1.5 - a completion's CompletionId "MUST match the CompletionId field in the
+// DR_DEVICE_IOREQUEST header for the corresponding request", so the sender has to be given the value its request
+// carries.
+#[tokio::test]
+async fn rdpdr_with_completion_id_reports_the_completion_id_its_request_carries() {
+    let reported = Arc::new(Mutex::new(Vec::new()));
+    let events = vec![
+        recording_event(read_at(0), &reported),
+        // A request sent without asking for its id still takes one.
+        ServerEvent::Rdpdr(RdpdrServerMessage::Close {
+            device_id: 1,
+            file_id: 9,
+        }),
+        recording_event(read_at(4), &reported),
+        recording_event(read_at(8), &reported),
+    ];
+
+    let written = written_completion_ids(&dispatch_and_capture(rdpdr_channel(active_rdpdr_server()), events).await);
+
+    assert_eq!(written.len(), 4);
+    assert_eq!(*reported.lock().unwrap(), [written[0], written[2], written[3]]);
+}
+
+// oracle: mutant calling registered for a request that isn't sent, or ending the connection because it isn't.
+#[rstest]
+#[case::no_rdpdr_channel(Unsendable::NoRdpdrChannel)]
+#[case::not_joined(Unsendable::NotJoined)]
+#[case::initialization_unfinished(Unsendable::InitializationUnfinished)]
+#[case::initialization_restarted(Unsendable::InitializationRestarted)]
+#[tokio::test]
+async fn an_unsendable_drive_request_drops_registered_and_keeps_the_connection(#[case] case: Unsendable) {
+    let reported = Arc::new(Mutex::new(Vec::new()));
+    let events = vec![recording_event(read_at(0), &reported), ServerEvent::Rdpdr(read_at(4))];
+
+    let written = dispatch_and_capture(unsendable_channels(case), events).await;
+
+    assert!(written.is_empty());
+    assert!(reported.lock().unwrap().is_empty());
+    assert_eq!(
+        Arc::strong_count(&reported),
+        1,
+        "registered was kept instead of dropped"
+    );
+}

@@ -1836,7 +1836,25 @@ pub enum ServerEvent {
         /// Checked before `WAVE_KEEP` counting and during event dispatch before mutating channel state or writing.
         is_current: Box<dyn Fn() -> bool + Send>,
     },
+    /// Sends a drive I/O request without reporting its `CompletionId`; [`Self::RdpdrWithCompletionId`] reports it.
     Rdpdr(RdpdrServerMessage),
+    /// Sends a drive I/O request and passes the `CompletionId` it is registered under to `registered`.
+    ///
+    /// `registered` runs on the connection's task after the request is registered and before its PDU is queued, so it
+    /// must not block.
+    /// That task also hands the client's completions to the [`RdpdrServerBackend`](crate::RdpdrServerBackend), so
+    /// whatever `registered` records is in place before the completion that answers the request reaches the backend.
+    /// The value identifies the request until a completion carrying it is received, until the client restarts the
+    /// initialization sequence, or until the connection ends, after which the next connection gives the same values to
+    /// its own requests.
+    /// An event that sends nothing drops `registered` without calling it, for example one for a connection without an
+    /// RDPDR channel, one the channel refuses because it isn't active, as before the client finishes its initialization
+    /// sequence or while it restarts it, or one discarded between connections.
+    /// A refused request doesn't end the connection.
+    RdpdrWithCompletionId {
+        message: RdpdrServerMessage,
+        registered: Box<dyn FnOnce(u32) + Send>,
+    },
     Rdpeai(RdpeaiServerMessage),
     /// Drives an AUDIO_INPUT channel only while its originating request remains current.
     RdpeaiWithValidity {
@@ -1911,6 +1929,7 @@ impl fmt::Debug for ServerEvent {
             Self::Rdpsnd(..) => f.write_str("Rdpsnd(..)"),
             Self::RdpsndWithValidity { .. } => f.write_str("RdpsndWithValidity(..)"),
             Self::Rdpdr(..) => f.write_str("Rdpdr(..)"),
+            Self::RdpdrWithCompletionId { .. } => f.write_str("RdpdrWithCompletionId(..)"),
             Self::Rdpeai(..) => f.write_str("Rdpeai(..)"),
             Self::RdpeaiWithValidity { .. } => f.write_str("RdpeaiWithValidity(..)"),
             Self::Echo(..) => f.write_str("Echo(..)"),
@@ -4826,6 +4845,41 @@ impl RdpServer {
         queued.map_err(|e| ServerError::io("write_all", e))
     }
 
+    /// Queues the drive I/O request `message` describes.
+    /// Passes its `CompletionId` to `registered` after registering it and before queuing its PDU.
+    fn dispatch_rdpdr_event(
+        stage: &mut ServerActiveStage,
+        writer: &mut QueuedWriter<'_>,
+        message: RdpdrServerMessage,
+        registered: impl FnOnce(u32),
+    ) -> ServerResult<()> {
+        // A request for a client that never joined RDPDR is dropped before it's registered.
+        let joined = stage.get_channel_id_by_type::<RdpdrServer>().is_some();
+        let Some(rdpdr) = stage.get_svc_processor_mut::<RdpdrServer>().filter(|_| joined) else {
+            warn!("No rdpdr channel, dropping event");
+            return Ok(());
+        };
+        // The channel refuses drive I/O while it isn't active, as when the client restarts its initialization sequence
+        // after the request was queued, and that ends nothing but the request.
+        let request = match rdpdr.drive_request(message) {
+            Ok(request) => request,
+            Err(error) => {
+                warn!(%error, "Dropping a drive request the RDPDR channel refused");
+                return Ok(());
+            }
+        };
+        let data = stage
+            .process_svc_processor_messages(SvcProcessorMessages::<RdpdrServer>::new(request.messages))
+            .map_err_kind("encode a device redirection message", ServerErrorKind::Session)?;
+        // UNTESTED: The client loop processes the client's PDUs on this task, never while it dispatches server events,
+        // so whatever `registered` records is in place before the completion for this request reaches the backend.
+        // That holds only while both run on this task: Check it again if PDU processing or event dispatch moves.
+        registered(request.completion_id);
+        writer
+            .queue_pdu(data, None)
+            .map_err(|e| ServerError::io("write_all", e))
+    }
+
     async fn dispatch_rdpeai_event(
         stage: &mut ServerActiveStage,
         writer: &mut impl FramedWrite,
@@ -5143,23 +5197,11 @@ impl RdpServer {
                         && WAVE_KEEP <= remaining_current_waves(pending.as_slice());
                     Self::dispatch_rdpsnd_event(&mut conn.stage, writer, drop_stale_wave, message, permit)?;
                 }
-                ServerEvent::Rdpdr(msg) => {
-                    let Some(rdpdr) = conn.stage.get_svc_processor_mut::<RdpdrServer>() else {
-                        warn!("No rdpdr channel, dropping event");
-                        continue;
-                    };
-                    let msgs = rdpdr
-                        .drive_request(msg)
-                        .map_err_kind("failed to send rdpdr event", ServerErrorKind::Pdu)?
-                        .messages;
-                    let data = conn
-                        .stage
-                        .process_svc_processor_messages(SvcProcessorMessages::<RdpdrServer>::new(msgs))
-                        .map_err_kind("encode a device redirection message", ServerErrorKind::Session)?;
-                    writer
-                        .write_all(&data)
-                        .await
-                        .map_err(|e| ServerError::io("write_all", e))?;
+                ServerEvent::Rdpdr(message) => {
+                    Self::dispatch_rdpdr_event(&mut conn.stage, writer, message, |_| {})?;
+                }
+                ServerEvent::RdpdrWithCompletionId { message, registered } => {
+                    Self::dispatch_rdpdr_event(&mut conn.stage, writer, message, registered)?;
                 }
                 ServerEvent::Rdpeai(msg) => {
                     Self::dispatch_rdpeai_event(&mut conn.stage, writer, msg).await?;
