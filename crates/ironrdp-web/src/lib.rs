@@ -20,6 +20,7 @@ mod camera;
 mod canvas;
 mod clipboard;
 mod cursor;
+mod display_scale;
 mod drive;
 mod entra;
 mod error;
