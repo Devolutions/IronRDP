@@ -6,6 +6,47 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.3.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-cliprdr-format-v0.3.0...ironrdp-cliprdr-format-v0.3.1)] - 2026-12-06
+
+### <!-- 4 -->Bug Fixes
+
+- Decode standard CF_DIB bitfields ([#2374](https://github.com/Devolutions/IronRDP/issues/2374)) ([4134dc272f](https://github.com/Devolutions/IronRDP/commit/4134dc272f6baa2fad86cd0301bdf1a7ce895847)) 
+
+  Windows commonly supplies 32-bit `CF_DIB` clipboard images with
+  `BI_BITFIELDS` compression and standard BGR masks. Rejecting that layout
+  prevents clipboard image pastes.
+  
+  Validate and skip the three masks before decoding pixels, and include
+  them in the validated logical length. Keep non-standard masks and 24-bit
+  bitfields unsupported, and preserve RGB and DIBV5 decoding.
+
+- Skip repeated color masks in CF_DIBV5 ([#2556](https://github.com/Devolutions/IronRDP/issues/2556)) ([de06d44ed4](https://github.com/Devolutions/IronRDP/commit/de06d44ed4c792f744c89e160098ac48315d9ac5)) 
+
+  Images copied on Windows and pasted through the Linux or macOS clipboard
+  backends came out shifted three pixels to the right, with the end of
+  each row wrapped onto the next.
+  
+  When Windows synthesizes `CF_DIBV5` for a 32-bit `BI_BITFIELDS` bitmap,
+  it writes the red, green and blue masks again after the 124-byte header,
+  and the pixels follow them. The `BITMAPV5HEADER` documentation allows
+  this: it puts the masks in the header, and also says the `bmiColors`
+  member contains them. `decode_dibv5` started the pixels right after the
+  header, so it read the masks as the first three pixels and dropped the
+  last three. `validate_dibv5` came up 12 bytes short as well, which cut
+  the end off the clipboard snapshot.
+  
+  Skip the masks when they follow the header and a complete bitmap still
+  follows them. V5 bitmaps without them decode as before. This looks like
+  the `CF_DIBV5` counterpart of #2374. Pretty sure it's the same issue as
+  mentioned in #2267.
+  
+  Qt handles the same layout in its [DIB
+  reader](https://github.com/qt/qtbase/blob/[[16442559307a1f25e2c95aeaae4ce7fb95d0a34b](https://github.com/Devolutions/IronRDP/commit/16442559307a1f25e2c95aeaae4ce7fb95d0a34b)](https://github.com/Devolutions/IronRDP/commit/[16442559307a1f25e2c95aeaae4ce7fb95d0a34b](https://github.com/Devolutions/IronRDP/commit/16442559307a1f25e2c95aeaae4ce7fb95d0a34b))/src/gui/image/qbmphandler.cpp#L775-L792).
+
+- Accept spaced CF_HTML fragment markers ([#2522](https://github.com/Devolutions/IronRDP/issues/2522)) ([e0922382ee](https://github.com/Devolutions/IronRDP/commit/e0922382ee4ee641044e88befd3613fcc7ac56f9)) 
+
+
+
 ## [[0.3.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-cliprdr-format-v0.2.0...ironrdp-cliprdr-format-v0.3.0)] - 2026-10-23
 
 ### <!-- 1 -->Features
