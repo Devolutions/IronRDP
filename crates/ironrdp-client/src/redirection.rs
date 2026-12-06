@@ -153,7 +153,7 @@ pub(crate) fn apply_server_redirection(
         };
         // A smart card logon sends a PIN rather than the redirection password.
         // UNTESTED: an RDSTLS redirection is refused with smart card credentials.
-        // The client configuration cannot hold them yet; once it can, cover this and check the RDSTLS user name.
+        // Verify rejection before any credential replacement when changing redirection.
         if matches!(config.connector.credentials, Credentials::SmartCard { .. }) {
             return Err(reason_err!(
                 "Redirect",

@@ -124,10 +124,28 @@ pub struct SmartCardIdentity {
     pub container_name: String,
     /// Smart card CSP name
     pub csp_name: String,
-    /// DER-encoded RSA 2048-bit private key.
+    pub key: SmartCardKey,
+}
+
+/// Where the smart-card private key lives.
+#[derive(Clone)]
+pub enum SmartCardKey {
+    /// DER-encoded RSA 2048-bit private key, signed with by an emulated card.
     ///
-    /// INVARIANT: `Debug` output reports only `private_key.len()`, never raw bytes.
-    pub private_key: Vec<u8>,
+    /// INVARIANT: `Debug` output reports only the key length, never raw bytes.
+    Emulated(Vec<u8>),
+    /// A physical card accessed through the platform backend the caller selects, such as
+    /// `sspi::SmartCardType::WindowsNative`.
+    Device(sspi::SmartCardType),
+}
+
+impl fmt::Debug for SmartCardKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Emulated(key) => f.debug_struct("Emulated").field("len", &key.len()).finish(),
+            Self::Device(backend) => f.debug_tuple("Device").field(backend).finish(),
+        }
+    }
 }
 
 impl fmt::Debug for SmartCardIdentity {
@@ -137,7 +155,7 @@ impl fmt::Debug for SmartCardIdentity {
             .field("reader_name", &self.reader_name)
             .field("container_name", &self.container_name)
             .field("csp_name", &self.csp_name)
-            .field("private_key_len", &self.private_key.len())
+            .field("key", &self.key)
             .finish()
     }
 }

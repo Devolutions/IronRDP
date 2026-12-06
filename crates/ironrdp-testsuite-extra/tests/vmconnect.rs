@@ -125,6 +125,31 @@ fn native_credssp_binding_hash_matches_v5_v6_vector() {
     );
 }
 
+// oracle: regression authentication outcomes, VMConnect host authentication over Kerberos must be
+// reported once X.224 completes after it.
+#[tokio::test]
+async fn vmconnect_reports_kerberos_host_authentication() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let mut connector = ClientConnector::new(crate::e2e::default_client_config(), "127.0.0.1:2179".parse().unwrap());
+    let (client, mut server) = tokio::io::duplex(4096);
+    let confirm = ironrdp_core::encode_vec(&ironrdp::pdu::x224::X224(
+        ironrdp::pdu::nego::ConnectionConfirm::Response {
+            flags: ironrdp::pdu::nego::ResponseFlags::empty(),
+            protocol: ironrdp::pdu::nego::SecurityProtocol::HYBRID,
+        },
+    ))
+    .unwrap();
+    server.write_all(&confirm).await.unwrap();
+
+    let mut framed = TokioFramed::new(client);
+    ironrdp_vmconnect::__test_finish_front(&mut framed, &mut connector, true)
+        .await
+        .unwrap();
+
+    assert!(connector.__test_kerberos_authenticated());
+}
+
 // Pre-X.224 CredSSP runs ordinary NLA, which would delegate the password before either
 // mode could be negotiated, so a connector requiring one must be refused up front.
 #[test]
