@@ -2346,7 +2346,7 @@ struct NoopGraphicsPipelineHandler;
 impl GraphicsPipelineHandler for NoopGraphicsPipelineHandler {}
 
 /// The graphics pipeline's handler when the browser decodes no H.264: the capability sets the
-/// pipeline offers by default, each with AVC turned off.
+/// pipeline offers by default, each with AVC turned off, and version 10.7 without scaled maps.
 ///
 /// The defaults enable AVC in every set past version 8, and the pipeline leaves out the sets it
 /// cannot honor, so a client without a decoder would offer version 8 ([MS-RDPEGFX] 2.2.3.1) alone.
@@ -2362,7 +2362,29 @@ impl GraphicsPipelineHandler for AvcDisabledGraphicsPipelineHandler {
             .capabilities()
             .into_iter()
             .filter_map(without_avc)
+            .map(without_scaled_maps)
             .collect()
+    }
+}
+
+/// `capability`, asking for unscaled surface maps if it is version 10.7 (`SCALEDMAP_DISABLE`,
+/// [MS-RDPEGFX] 2.2.3.10).
+///
+/// Windows Server 2025 maps a RemoteApp window with a Map Surface to Scaled Window PDU (2.2.2.23)
+/// whose target is the surface's size, rounded up to a multiple of 64, rather than the window's,
+/// and the pipeline, which scales the mapped area to the target, then draws the window stretched
+/// and cut off at its edges. Asked for unscaled maps, the server maps windows with Map Surface to
+/// Window PDUs (2.2.2.20).
+///
+/// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/
+fn without_scaled_maps(capability: CapabilitySet) -> CapabilitySet {
+    use ironrdp_egfx::pdu::CapabilitiesV107Flags;
+
+    match capability {
+        CapabilitySet::V10_7 { flags } => CapabilitySet::V10_7 {
+            flags: flags | CapabilitiesV107Flags::SCALEDMAP_DISABLE,
+        },
+        other => other,
     }
 }
 
@@ -2967,6 +2989,26 @@ mod tests {
             };
             assert!(avc_off, "{capability:?} leaves AVC on");
         }
+    }
+
+    // oracle: regression Windows Server 2025 mapped RemoteApp windows with MapSurfaceToScaledWindow whose target was
+    // the surface's size, and the pipeline drew menus and dialogs stretched and cut off; spec MS-RDPEGFX §2.2.3.10 -
+    // SCALEDMAP_DISABLE asks for unscaled maps.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn without_h264_version_10_7_asks_for_unscaled_surface_maps() {
+        use ironrdp_egfx::pdu::CapabilitiesV107Flags;
+
+        let advertised = advertised_capabilities(graphics_pipeline_without_h264());
+
+        let v10_7 = advertised
+            .iter()
+            .find_map(|capability| match capability {
+                CapabilitySet::V10_7 { flags } => Some(*flags),
+                _ => None,
+            })
+            .expect("version 10.7 is offered");
+        assert!(v10_7.contains(CapabilitiesV107Flags::SCALEDMAP_DISABLE), "{v10_7:?}");
     }
 
     // Test helpers
