@@ -106,7 +106,7 @@ impl ReqwestNetworkClient {
 
     async fn send_http(&mut self, url: &Url, data: &[u8]) -> ConnectorResult<Vec<u8>> {
         #[cfg(feature = "reqwest-rustls-ring")]
-        #[expect(deprecated, reason = "ring support is kept for compatibility and will be removed")]
+        #[expect(deprecated)]
         {
             // `rustls-no-provider` bundles no crypto provider. Install ring unless the process already set a default.
             let _ = rustls::crypto::ring::default_provider().install_default();
