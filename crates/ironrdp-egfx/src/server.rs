@@ -2306,6 +2306,68 @@ impl GraphicsPipelineServer {
         Ok(frame_id)
     }
 
+    /// Queue part of a frame as RemoteFX Codec data, with a typed rejection.
+    ///
+    /// The data goes in a `WireToSurface1` with `Codec1Type::RemoteFx`, which MS-RDPEGFX [2.2.2.1]
+    /// (`RDPGFX_WIRE_TO_SURFACE_PDU_1`) names `RDPGFX_CODECID_CAVIDEO`, placed at `region`.
+    ///
+    /// `rfx_data` is sent as is and must be an encoded RemoteFX stream (MS-RDPRFX [2.2.2] Encode Messages) that decodes
+    /// on its own.
+    /// It starts with `TS_RFX_SYNC`, then `TS_RFX_CHANNELS`, `TS_RFX_CODEC_VERSIONS` and `TS_RFX_CONTEXT` in any order,
+    /// followed by a frame of `TS_RFX_FRAME_BEGIN`, one `TS_RFX_REGION`, one `TS_RFX_TILESET` and `TS_RFX_FRAME_END`
+    /// ([3.1.8.3.1] Encode Message Sequencing).
+    /// The header messages can be repeated, and MS-RDPEGFX doesn't say whether each command starts a new stream, so
+    /// send them with every command.
+    /// MS-RDPEGFX [2.2.2.1] requires every `TS_RFX_RECT` in the stream to be relative to the top-left corner of
+    /// `region`, and it gives `region` the dimensions of the bitmap, so every rectangle must also lie inside `region`.
+    /// For the same reason the stream carries one frame, and the single channel of `TS_RFX_CHANNELS` ([3.1.8.3.1]) has
+    /// the width and height of `region`, because a `TS_RFX_REGION` without rectangles covers the whole channel frame
+    /// (MS-RDPRFX 2.2.2.3.3).
+    ///
+    /// No capability flag is needed.
+    /// [2.2.3.1] (`RDPGFX_CAPSET_VERSION8`) even requires the RemoteFX Codec in place of RemoteFX Progressive for a
+    /// client that sets `RDPGFX_CAPS_FLAG_THINCLIENT` at capability version 8.0 or 8.1.
+    ///
+    /// An empty region, a region that doesn't lie inside the surface and an empty `rfx_data`, which can't be a stream,
+    /// are rejected with [`FrameSubmissionError::InvalidFrame`], as in [`Self::try_send_uncompressed_region()`].
+    ///
+    /// [2.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/fb919fce-cc97-4d2b-8cf5-a737a00ef1a6
+    /// [2.2.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/027dd8eb-a066-42e8-ad65-2e0314c4dce5
+    /// [2.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/edd6c368-4f39-420a-bf14-a0e83c654ab7
+    /// [3.1.8.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/028ed301-385c-4b17-84ec-0a158a22c1b2
+    pub fn try_send_remotefx_region(
+        &mut self,
+        surface_id: u16,
+        rfx_data: Vec<u8>,
+        region: ExclusiveRectangle,
+        timestamp_ms: u32,
+    ) -> Result<u32, FrameSubmissionError> {
+        // An empty region or payload is refused before readiness and backpressure, as in the other region senders, so
+        // the rejection doesn't depend on them and isn't counted as backpressure.
+        if !(region.left < region.right && region.top < region.bottom) || rfx_data.is_empty() {
+            return Err(FrameSubmissionError::InvalidFrame);
+        }
+        let surface = self.prepare_with(surface_id, |_| Ok(()))?;
+        if !Self::rect_fits_surface(&surface, &region) {
+            return Err(FrameSubmissionError::InvalidFrame);
+        }
+
+        let timestamp = Self::make_timestamp(timestamp_ms);
+        let frame_id = self.frames.begin_frame(timestamp);
+        self.output_queue
+            .push_back(GfxPdu::StartFrame(StartFramePdu { timestamp, frame_id }));
+        self.output_queue.push_back(GfxPdu::WireToSurface1(WireToSurface1Pdu {
+            surface_id,
+            codec_id: Codec1Type::RemoteFx,
+            pixel_format: surface.pixel_format,
+            destination_rectangle: region,
+            bitmap_data: rfx_data,
+        }));
+        self.output_queue.push_back(GfxPdu::EndFrame(EndFramePdu { frame_id }));
+
+        Ok(frame_id)
+    }
+
     /// Queue a RemoteFX Progressive frame for transmission.
     ///
     /// Progressive frames use `WireToSurface2Pdu` with a pre-encoded progressive
