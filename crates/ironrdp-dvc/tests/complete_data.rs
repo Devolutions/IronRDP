@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use ironrdp_bulk as _;
 use ironrdp_core::encode_vec;
 use ironrdp_dvc::pdu::{CreateRequestPdu, DataFirstPdu, DataPdu, DrdynvcDataPdu, DrdynvcServerPdu};
-use ironrdp_dvc::{DrdynvcClient, DvcClientProcessor, DvcMessage, DvcProcessor};
+use ironrdp_dvc::{DEFAULT_MAX_MESSAGE_SIZE, DrdynvcClient, DvcClientProcessor, DvcMessage, DvcProcessor};
 use ironrdp_pdu::PduResult;
 use ironrdp_svc::SvcProcessor as _;
 use tracing as _;
@@ -13,6 +13,7 @@ const CHANNEL_NAME: &str = "test::bounded-reassembly";
 const MAX_MESSAGE_SIZE: usize = 4;
 
 struct RecordingProcessor {
+    limit: Option<usize>,
     messages: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
@@ -22,7 +23,7 @@ impl DvcProcessor for RecordingProcessor {
     }
 
     fn max_message_size(&self) -> Option<usize> {
-        Some(MAX_MESSAGE_SIZE)
+        self.limit
     }
 
     fn start(&mut self, _channel_id: u32) -> PduResult<Vec<DvcMessage>> {
@@ -40,8 +41,13 @@ ironrdp_core::impl_as_any!(RecordingProcessor);
 impl DvcClientProcessor for RecordingProcessor {}
 
 fn client() -> (DrdynvcClient, Arc<Mutex<Vec<Vec<u8>>>>) {
+    client_with_limit(Some(MAX_MESSAGE_SIZE))
+}
+
+fn client_with_limit(limit: Option<usize>) -> (DrdynvcClient, Arc<Mutex<Vec<Vec<u8>>>>) {
     let messages = Arc::new(Mutex::new(Vec::new()));
     let processor = RecordingProcessor {
+        limit,
         messages: Arc::clone(&messages),
     };
     let mut client = DrdynvcClient::new().with_dynamic_channel(processor);
@@ -193,4 +199,66 @@ fn unfragmented_messages_are_rejected_only_when_over_cap() {
     );
 
     assert_eq!(*messages.lock().expect("test message lock"), [vec![1, 2, 3, 4]]);
+}
+
+fn declared(total: usize) -> DrdynvcDataPdu {
+    DrdynvcDataPdu::DataFirst(DataFirstPdu::new(
+        CHANNEL_ID,
+        u32::try_from(total).expect("total fits u32"),
+        vec![0; 1],
+    ))
+}
+
+#[test]
+fn default_limit_accepts_declared_total_at_the_limit() {
+    let (mut client, _) = client_with_limit(None);
+
+    assert!(send(&mut client, declared(DEFAULT_MAX_MESSAGE_SIZE)).is_ok());
+}
+
+#[test]
+fn default_limit_rejects_declared_total_one_byte_over() {
+    let (mut client, messages) = client_with_limit(None);
+
+    assert!(send(&mut client, declared(DEFAULT_MAX_MESSAGE_SIZE + 1)).is_err());
+    // nothing was retained: a fresh small message completes on its own
+    assert!(send(&mut client, DrdynvcDataPdu::Data(DataPdu::new(CHANNEL_ID, vec![9]))).is_ok());
+    assert_eq!(*messages.lock().expect("test message lock"), [vec![9]]);
+}
+
+#[test]
+fn processor_limit_raises_the_default() {
+    let (mut client, _) = client_with_limit(Some(DEFAULT_MAX_MESSAGE_SIZE + 1));
+
+    assert!(send(&mut client, declared(DEFAULT_MAX_MESSAGE_SIZE + 1)).is_ok());
+}
+
+#[test]
+fn unterminated_sequence_is_dropped_by_the_next_first_fragment() {
+    let (mut client, messages) = client();
+
+    assert!(send(&mut client, declared(MAX_MESSAGE_SIZE)).is_ok());
+    // the old message never completes; a new first fragment replaces it
+    assert!(
+        send(
+            &mut client,
+            DrdynvcDataPdu::DataFirst(DataFirstPdu::new(CHANNEL_ID, 2, vec![1])),
+        )
+        .is_ok()
+    );
+    assert!(send(&mut client, DrdynvcDataPdu::Data(DataPdu::new(CHANNEL_ID, vec![2]))).is_ok());
+
+    assert_eq!(*messages.lock().expect("test message lock"), [vec![1, 2]]);
+}
+
+#[test]
+fn rejected_total_clears_an_unterminated_sequence() {
+    let (mut client, messages) = client();
+
+    assert!(send(&mut client, declared(MAX_MESSAGE_SIZE)).is_ok());
+    assert!(send(&mut client, declared(MAX_MESSAGE_SIZE + 1)).is_err());
+    // a stray continuation must not complete the discarded sequence: it is an unfragmented message now
+    assert!(send(&mut client, DrdynvcDataPdu::Data(DataPdu::new(CHANNEL_ID, vec![5]))).is_ok());
+
+    assert_eq!(*messages.lock().expect("test message lock"), [vec![5]]);
 }

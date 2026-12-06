@@ -7,9 +7,17 @@ use tracing::error;
 
 use crate::pdu::DrdynvcDataPdu;
 
+/// Largest reassembled DVC message accepted when neither the processor nor the server sets a limit.
+///
+/// Keeps a peer from holding memory by declaring a huge total in a `DataFirst` PDU and never completing it.
+/// 64 MiB is a local resource policy, not a protocol value: the PDU length field is 32-bit and the spec
+/// sets no smaller bound. Raise it with [`DvcProcessor::max_message_size`](crate::DvcProcessor::max_message_size)
+/// or `DrdynvcServer::with_max_message_size`.
+pub const DEFAULT_MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
+
 #[derive(Debug)]
 pub(crate) struct CompleteData {
-    max_message_size: Option<usize>,
+    max_message_size: usize,
     total_size: Option<usize>,
     data: Vec<u8>,
     /// MS-RDPEDYC 3.1.5.2.5: each channel has its own decompression context, created when
@@ -23,7 +31,7 @@ pub(crate) struct CompleteData {
 impl CompleteData {
     pub(crate) fn new(max_message_size: Option<usize>) -> Self {
         Self {
-            max_message_size,
+            max_message_size: max_message_size.unwrap_or(DEFAULT_MAX_MESSAGE_SIZE),
             total_size: None,
             data: Vec::new(),
             decompressor: None,
@@ -31,7 +39,16 @@ impl CompleteData {
         }
     }
 
+    /// Drops any partial message when processing fails, so a rejected sequence retains nothing.
     pub(crate) fn process_data(&mut self, pdu: DrdynvcDataPdu) -> DecodeResult<Option<Vec<u8>>> {
+        let result = self.process_pdu(pdu);
+        if result.is_err() {
+            self.clear();
+        }
+        result
+    }
+
+    fn process_pdu(&mut self, pdu: DrdynvcDataPdu) -> DecodeResult<Option<Vec<u8>>> {
         match pdu {
             DrdynvcDataPdu::DataFirst(data_first) => {
                 let total_size = data_first.length();
@@ -75,10 +92,7 @@ impl CompleteData {
             self.clear();
         }
 
-        if self
-            .max_message_size
-            .is_some_and(|max_message_size| total_data_size > max_message_size)
-        {
+        if total_data_size > self.max_message_size {
             return Err(invalid_field_err!(
                 "DataFirstPdu::length",
                 "DVC message exceeds configured maximum size"
@@ -104,10 +118,7 @@ impl CompleteData {
     fn process_data_block(&mut self, mut data: Vec<u8>) -> DecodeResult<Option<Vec<u8>>> {
         let Some(total_size) = self.total_size else {
             // message is not fragmented
-            if self
-                .max_message_size
-                .is_some_and(|max_message_size| data.len() > max_message_size)
-            {
+            if data.len() > self.max_message_size {
                 return Err(invalid_field_err!(
                     "DataPdu::data",
                     "DVC message exceeds configured maximum size"
@@ -150,6 +161,8 @@ impl CompleteData {
 
     fn clear(&mut self) {
         self.total_size = None;
-        self.data.clear();
+        // Release the allocation: a rejected partial message can be tens of MiB, and
+        // keeping it would let a peer pin that memory for the rest of the session.
+        self.data = Vec::new();
     }
 }
