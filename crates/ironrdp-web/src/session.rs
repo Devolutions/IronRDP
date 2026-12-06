@@ -730,6 +730,9 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
         };
         let rail = initial_rail_execute.is_some().then(|| {
             config.remote_application_mode = true;
+            // UNTESTED: the Remote Programs capability set carries this level; no test reaches the Confirm Active
+            // PDU. When changing it, check that a Windows server answers the RAIL handshake with a HandshakeEx PDU.
+            config.rail_support_level = crate::rail::REMOTE_APP_SUPPORT_LEVEL;
             crate::rail::channel(
                 config.client_build,
                 config.desktop_size.width,

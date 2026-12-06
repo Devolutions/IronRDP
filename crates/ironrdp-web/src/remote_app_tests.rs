@@ -15,7 +15,7 @@ use ironrdp_pdu::window::{
     DesktopOrder, MonitoredDesktop, ShowState, WindowOrder, WindowOrderBody, WindowPoint, WindowSize, WindowState,
     WindowStyle, WindowingOrder,
 };
-use ironrdp_rail::pdu::{ClientStatusPdu, ExecutePdu, HandshakePdu, RailPdu};
+use ironrdp_rail::pdu::{ClientStatusPdu, ExecutePdu, HandshakeExPdu, HandshakePdu, RailPdu};
 use ironrdp_svc::SvcMessage;
 use wasm_bindgen_test::wasm_bindgen_test;
 
@@ -352,6 +352,40 @@ async fn a_remote_app_session_moves_and_sizes_windows_on_the_client() {
     // server for the resize margins (§2.2.1.3.1.2.1) that the Client Window Move PDU's rectangle counts.
     assert!(
         status.is_some_and(|flags| flags & ClientStatusPdu::WINDOW_RESIZE_MARGIN != 0),
+        "{:?}",
+        run.rail_pdus
+    );
+}
+
+#[wasm_bindgen_test]
+async fn the_program_is_launched_once_the_server_s_enhanced_remote_app_handshake_arrives() {
+    // oracle: spec MS-RDPERP §2.2.2.2.3 - a server that takes Enhanced RemoteApp sends a HandshakeEx PDU in place
+    // of the Handshake PDU, which the client answers as it answers a Handshake PDU.
+    let handshake_ex = ironrdp_svc::server_encode_svc_messages(
+        vec![SvcMessage::from(RailPdu::HandshakeEx(HandshakeExPdu {
+            build_number: 26100,
+            flags: HandshakeExPdu::HIDEF,
+        }))],
+        RAIL_CHANNEL_ID,
+        USER_CHANNEL_ID,
+    )
+    .expect("encode the server's HandshakeEx");
+    let notepad = ExecutePdu {
+        flags: 0,
+        executable: "||notepad".to_owned(),
+        working_directory: String::new(),
+        arguments: String::new(),
+    };
+
+    let run = run_remote_app_session(vec![handshake_ex], Some(notepad.clone()), 1_000).await;
+
+    assert!(
+        matches!(run.rail_pdus.first(), Some(RailPdu::Handshake(_))),
+        "{:?}",
+        run.rail_pdus
+    );
+    assert!(
+        matches!(run.rail_pdus.last(), Some(RailPdu::Execute(execute)) if *execute == notepad),
         "{:?}",
         run.rail_pdus
     );

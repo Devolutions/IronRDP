@@ -12,6 +12,7 @@ pub(crate) mod desktop;
 pub(crate) mod move_size;
 
 use anyhow::Context as _;
+use ironrdp::pdu::rdp::capability_sets::RailSupportLevel;
 use ironrdp_rail::client::{RailClient, RailInputEvent};
 use ironrdp_rail::pdu::{ActivatePdu, ClientStatusPdu, ExecutePdu, ExecuteResultPdu, SystemCommand, SystemCommandPdu};
 use wasm_bindgen::{JsCast as _, JsValue};
@@ -34,6 +35,15 @@ const CLIENT_STATUS_FLAGS: u32 = ClientStatusPdu::ALLOW_LOCAL_MOVE_SIZE
     | ClientStatusPdu::Z_ORDER_SYNC
     | ClientStatusPdu::POWER_DISPLAY_REQUEST
     | ClientStatusPdu::BIDIRECTIONAL_CLOAK;
+
+/// The RemoteApp support a RemoteApp session advertises in its Remote Programs capability set
+/// ([MS-RDPERP] 2.2.1.1.1). `HANDSHAKE_EX_SUPPORTED` lets the server answer with a HandshakeEx PDU
+/// (2.2.2.2.3), whose flags report Enhanced RemoteApp (`HIDEF`) and the extended system parameters
+/// the client may send. The RAIL channel answers it as it answers a Handshake PDU.
+///
+/// [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/
+pub(crate) const REMOTE_APP_SUPPORT_LEVEL: RailSupportLevel =
+    RailSupportLevel::SUPPORTED.union(RailSupportLevel::HANDSHAKE_EX_SUPPORTED);
 
 /// The RAIL channel of a RemoteApp session, for a client of `client_build` with a `width` by
 /// `height` desktop.
@@ -155,6 +165,21 @@ pub(crate) fn execute_result_to_js(result: &ExecuteResultPdu) -> JsValue {
 fn set(object: &js_sys::Object, key: &str, value: &JsValue) {
     // Setting a property on a plain object cannot fail.
     let _ = js_sys::Reflect::set(object, &JsValue::from_str(key), value);
+}
+
+#[cfg(test)]
+mod support_level_tests {
+    use super::*;
+
+    // oracle: spec MS-RDPERP §2.2.1.1.1 - TS_RAIL_LEVEL_HANDSHAKE_EX_SUPPORTED advertises the HandshakeEx PDU, and
+    // MUST be 0 when TS_RAIL_LEVEL_SUPPORTED is.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_remote_app_session_offers_the_handshake_ex_pdu() {
+        assert!(
+            REMOTE_APP_SUPPORT_LEVEL.contains(RailSupportLevel::SUPPORTED | RailSupportLevel::HANDSHAKE_EX_SUPPORTED)
+        );
+    }
 }
 
 // These tests read and write JavaScript values.
