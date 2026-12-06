@@ -177,6 +177,11 @@ impl UpdateFragmenter {
         }
     }
 
+    /// The size of the update data, without the headers of its fragments.
+    pub fn data_len(&self) -> usize {
+        self.data.len()
+    }
+
     /// The size of a buffer large enough for any fragment.
     pub fn size_hint(&self) -> usize {
         FASTPATH_HEADER_SIZE + cmp::min(self.data.len(), MAX_FASTPATH_UPDATE_SIZE)
