@@ -168,6 +168,7 @@ async fn callback_receives_initial_changed_and_reactivated_layouts() {
         camera_callback: None,
         camera: None,
         monitor_layout_callback: Some(callback),
+        held_layout: HeldLayout::default(),
         input_events_rx: RefCell::new(Some(input_events_rx)),
         // The connection sequence already read the first frame, so the session must read it before the socket.
         rdp_reader: RefCell::new(Some((reader, BytesMut::from(leftover.as_slice())))),

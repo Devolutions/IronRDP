@@ -24,6 +24,7 @@ mod drive;
 mod entra;
 mod error;
 mod h264;
+mod held_layout;
 mod image;
 mod input;
 mod network_client;
