@@ -151,18 +151,23 @@ impl IrpTracker {
         Self::default()
     }
 
+    /// The `CompletionId` the next [`Self::register`] call registers its request under.
+    fn next_free_completion_id(&self) -> u32 {
+        let mut id = self.next_completion_id;
+        // `CompletionId` space (2^32) is only exhaustible by ~4 billion simultaneously outstanding requests.
+        // This loop is defensive, not expected to iterate.
+        while self.pending.contains_key(&id) {
+            id = id.wrapping_add(1);
+        }
+        id
+    }
+
     /// Allocates a `CompletionId` and registers `irp` under it.
     fn register(&mut self, irp: PendingIrp) -> u32 {
-        loop {
-            let id = self.next_completion_id;
-            self.next_completion_id = self.next_completion_id.wrapping_add(1);
-            if let std::collections::hash_map::Entry::Vacant(entry) = self.pending.entry(id) {
-                entry.insert(irp);
-                return id;
-            }
-            // `CompletionId` space (2^32) is only exhaustible by ~4 billion simultaneously
-            // outstanding requests; this loop is defensive, not expected to iterate.
-        }
+        let id = self.next_free_completion_id();
+        self.next_completion_id = id.wrapping_add(1);
+        self.pending.insert(id, irp);
+        id
     }
 
     /// Looks up and removes the pending IRP for `completion_id`, if any.
@@ -440,6 +445,25 @@ pub enum RdpdrServerMessage {
     },
 }
 
+/// A drive I/O request that [`RdpdrServer::drive_request`] registered and encoded.
+///
+/// It stays registered until a completion carrying `completion_id` is received or the client restarts the
+/// initialization sequence, whether or not `messages` is sent.
+#[derive(Debug)]
+#[must_use = "the request is already registered, so send `messages`"]
+pub struct RegisteredDriveRequest {
+    /// The `CompletionId` of the request's [2.2.1.4] Device I/O Request (DR_DEVICE_IOREQUEST) header.
+    ///
+    /// The client returns it in the `DeviceIoResponse` of the completion that answers this request.
+    /// It identifies the request only until a completion carrying it is received, or until the client restarts the
+    /// initialization sequence, because a later request can then be given the same value.
+    ///
+    /// [2.2.1.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/a087ffa8-d0d5-4874-ac7b-0494f63e2d5d
+    pub completion_id: u32,
+    /// The encoded request to write on the RDPDR static channel.
+    pub messages: Vec<SvcMessage>,
+}
+
 /// Server-side [\[MS-RDPEFS\]] channel handler.
 ///
 /// Initiates the RDPDR handshake, tracks client-announced devices, and sends drive
@@ -695,6 +719,8 @@ impl RdpdrServer {
             return Err(pdu_other_err!("RdpdrServer", "drive I/O requires an active session"));
         }
 
+        // INVARIANT: Every `drive_*` method sends exactly one request through this function, and this `register` call
+        // is the first change any of them makes to `pending_irps`.
         let completion_id = self.pending_irps.register(pending);
         let request = build(completion_id);
 
@@ -705,6 +731,100 @@ impl RdpdrServer {
         request.encode_into(&mut dst).map_err(|e| encode_err!(e))?;
 
         Ok(vec![SvcMessage::from(bytes)])
+    }
+
+    /// Sends the drive I/O request `message` describes and reports the `CompletionId` it was registered under.
+    ///
+    /// Each [`RdpdrServerMessage`] variant sends what the `drive_*` method of the same name sends.
+    /// The returned `CompletionId` is the one the matching completion callback of [`RdpdrServerBackend`] receives in
+    /// its response's `DeviceIoResponse`, which lets a caller with several requests outstanding tell their completions
+    /// apart.
+    pub fn drive_request(&mut self, message: RdpdrServerMessage) -> PduResult<RegisteredDriveRequest> {
+        // Per the invariant in `send_device_io_request`, the `drive_*` method called below registers its request under
+        // this value.
+        let completion_id = self.pending_irps.next_free_completion_id();
+
+        let messages = match message {
+            RdpdrServerMessage::Create {
+                device_id,
+                path,
+                desired_access,
+                create_disposition,
+                create_options,
+            } => self.drive_create(device_id, path, desired_access, create_disposition, create_options),
+            RdpdrServerMessage::Read {
+                device_id,
+                file_id,
+                length,
+                offset,
+            } => self.drive_read(device_id, file_id, length, offset),
+            RdpdrServerMessage::Write {
+                device_id,
+                file_id,
+                data,
+                offset,
+            } => self.drive_write(device_id, file_id, data, offset),
+            RdpdrServerMessage::Close { device_id, file_id } => self.drive_close(device_id, file_id),
+            RdpdrServerMessage::FlushBuffers { device_id, file_id } => self.drive_flush_buffers(device_id, file_id),
+            RdpdrServerMessage::QueryInformation {
+                device_id,
+                file_id,
+                info_class,
+            } => self.drive_query_information(device_id, file_id, info_class),
+            RdpdrServerMessage::SetInformation {
+                device_id,
+                file_id,
+                set_buffer,
+            } => self.drive_set_information(device_id, file_id, set_buffer),
+            RdpdrServerMessage::QueryDirectory {
+                device_id,
+                file_id,
+                info_class,
+                path,
+                initial_query,
+            } => self.drive_query_directory(device_id, file_id, info_class, path, initial_query),
+            RdpdrServerMessage::NotifyChangeDirectory {
+                device_id,
+                file_id,
+                watch_tree,
+                completion_filter,
+            } => self.drive_notify_change_directory(device_id, file_id, watch_tree, completion_filter),
+            RdpdrServerMessage::QueryVolumeInformation {
+                device_id,
+                file_id,
+                fs_info_class,
+            } => self.drive_query_volume_information(device_id, file_id, fs_info_class),
+            RdpdrServerMessage::LockControl {
+                device_id,
+                file_id,
+                operation,
+                wait,
+                locks,
+            } => self.drive_lock_control(device_id, file_id, operation, wait, locks),
+            RdpdrServerMessage::QuerySecurity {
+                device_id,
+                file_id,
+                security_information,
+            } => self.drive_query_security(device_id, file_id, security_information),
+            RdpdrServerMessage::SetSecurity {
+                device_id,
+                file_id,
+                security_information,
+                security_descriptor,
+            } => self.drive_set_security(device_id, file_id, security_information, security_descriptor),
+            RdpdrServerMessage::DeviceControl {
+                device_id,
+                file_id,
+                io_control_code,
+                input_buffer,
+                output_buffer_length,
+            } => self.drive_device_control(device_id, file_id, io_control_code, input_buffer, output_buffer_length),
+        }?;
+
+        Ok(RegisteredDriveRequest {
+            completion_id,
+            messages,
+        })
     }
 
     /// Opens or creates a file on a client-redirected drive.

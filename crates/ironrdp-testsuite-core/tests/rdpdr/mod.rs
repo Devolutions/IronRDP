@@ -24,8 +24,9 @@ use ironrdp_rdpdr::pdu::efs::{
     SharedAccess, VERSION_MINOR_RDP51, VersionAndIdPdu, VersionAndIdPduKind,
 };
 use ironrdp_rdpdr::pdu::esc::{ReturnCode, ScardCall, ScardIoCtlCode};
-use ironrdp_rdpdr::server::{NoopRdpdrServerBackend, RdpdrServer, RdpdrServerBackend};
+use ironrdp_rdpdr::server::{NoopRdpdrServerBackend, RdpdrServer, RdpdrServerBackend, RdpdrServerMessage};
 use ironrdp_rdpdr::{NoopRdpdrBackend, Rdpdr, RdpdrBackend};
+use rstest::rstest;
 
 mod printer;
 
@@ -2225,6 +2226,7 @@ struct TrackingServerBackend {
     reinitialized: Vec<u32>,
     client_name: Option<String>,
     set_information: Vec<(DeviceIoResponse, u32)>,
+    reads: Vec<(u32, Vec<u8>)>,
     completions: Vec<&'static str>,
 }
 
@@ -2280,7 +2282,9 @@ impl RdpdrServerBackend for TrackingServerBackend {
         self.completions.push("close");
         Ok(())
     }
-    fn on_read_complete(&mut self, _response: &DeviceReadResponse) -> PduResult<()> {
+    fn on_read_complete(&mut self, response: &DeviceReadResponse) -> PduResult<()> {
+        self.reads
+            .push((response.device_io_reply.completion_id, response.read_data.clone()));
         self.completions.push("read");
         Ok(())
     }
@@ -3040,5 +3044,208 @@ fn drive_set_security_completion_round_trips() {
     assert_eq!(
         server.downcast_backend::<TrackingServerBackend>().unwrap().completions,
         vec!["set_security"]
+    );
+}
+
+#[rstest]
+#[case::create(
+    RdpdrServerMessage::Create {
+        device_id: 1,
+        path: "\\subdir\\file.txt".to_owned(),
+        desired_access: DesiredAccess::FILE_READ_DATA_OR_FILE_LIST_DIRECTORY,
+        create_disposition: CreateDisposition::FILE_OPEN,
+        create_options: CreateOptions::empty(),
+    },
+    |server: &mut RdpdrServer| server.drive_create(
+        1,
+        "\\subdir\\file.txt",
+        DesiredAccess::FILE_READ_DATA_OR_FILE_LIST_DIRECTORY,
+        CreateDisposition::FILE_OPEN,
+        CreateOptions::empty(),
+    ),
+)]
+#[case::read(
+    RdpdrServerMessage::Read { device_id: 2, file_id: 7, length: 4096, offset: 512 },
+    |server: &mut RdpdrServer| server.drive_read(2, 7, 4096, 512),
+)]
+#[case::write(
+    RdpdrServerMessage::Write { device_id: 3, file_id: 8, data: vec![1, 2, 3], offset: 64 },
+    |server: &mut RdpdrServer| server.drive_write(3, 8, vec![1, 2, 3], 64),
+)]
+#[case::close(
+    RdpdrServerMessage::Close { device_id: 4, file_id: 9 },
+    |server: &mut RdpdrServer| server.drive_close(4, 9),
+)]
+#[case::flush_buffers(
+    RdpdrServerMessage::FlushBuffers { device_id: 5, file_id: 10 },
+    |server: &mut RdpdrServer| server.drive_flush_buffers(5, 10),
+)]
+#[case::query_information(
+    RdpdrServerMessage::QueryInformation {
+        device_id: 6,
+        file_id: 11,
+        info_class: FileInformationClassLevel::FILE_BASIC_INFORMATION,
+    },
+    |server: &mut RdpdrServer| server.drive_query_information(6, 11, FileInformationClassLevel::FILE_BASIC_INFORMATION),
+)]
+#[case::set_information(
+    RdpdrServerMessage::SetInformation {
+        device_id: 7,
+        file_id: 12,
+        set_buffer: FileInformationClass::EndOfFile(FileEndOfFileInformation { end_of_file: 99 }),
+    },
+    |server: &mut RdpdrServer| server.drive_set_information(
+        7,
+        12,
+        FileInformationClass::EndOfFile(FileEndOfFileInformation { end_of_file: 99 }),
+    ),
+)]
+#[case::query_directory(
+    RdpdrServerMessage::QueryDirectory {
+        device_id: 8,
+        file_id: 13,
+        info_class: FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION,
+        path: "*".to_owned(),
+        initial_query: true,
+    },
+    |server: &mut RdpdrServer| server.drive_query_directory(
+        8,
+        13,
+        FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION,
+        "*",
+        true,
+    ),
+)]
+#[case::notify_change_directory(
+    RdpdrServerMessage::NotifyChangeDirectory { device_id: 9, file_id: 14, watch_tree: true, completion_filter: 0x1 },
+    |server: &mut RdpdrServer| server.drive_notify_change_directory(9, 14, true, 0x1),
+)]
+#[case::query_volume_information(
+    RdpdrServerMessage::QueryVolumeInformation {
+        device_id: 10,
+        file_id: 15,
+        fs_info_class: FileSystemInformationClassLevel::FILE_FS_SIZE_INFORMATION,
+    },
+    |server: &mut RdpdrServer| server.drive_query_volume_information(
+        10,
+        15,
+        FileSystemInformationClassLevel::FILE_FS_SIZE_INFORMATION,
+    ),
+)]
+#[case::lock_control(
+    RdpdrServerMessage::LockControl {
+        device_id: 11,
+        file_id: 16,
+        operation: LockOperation::Exclusive,
+        wait: true,
+        locks: vec![RdpLockInfo { length: 10, offset: 20 }],
+    },
+    |server: &mut RdpdrServer| server.drive_lock_control(
+        11,
+        16,
+        LockOperation::Exclusive,
+        true,
+        vec![RdpLockInfo { length: 10, offset: 20 }],
+    ),
+)]
+#[case::query_security(
+    RdpdrServerMessage::QuerySecurity { device_id: 12, file_id: 17, security_information: SecurityInformation::OWNER },
+    |server: &mut RdpdrServer| server.drive_query_security(12, 17, SecurityInformation::OWNER),
+)]
+#[case::set_security(
+    RdpdrServerMessage::SetSecurity {
+        device_id: 13,
+        file_id: 18,
+        security_information: SecurityInformation::DACL,
+        security_descriptor: vec![0x01, 0x02],
+    },
+    |server: &mut RdpdrServer| server.drive_set_security(13, 18, SecurityInformation::DACL, vec![0x01, 0x02]),
+)]
+#[case::device_control(
+    RdpdrServerMessage::DeviceControl {
+        device_id: 14,
+        file_id: 19,
+        io_control_code: 0x1234,
+        input_buffer: vec![4, 5, 6],
+        output_buffer_length: 32,
+    },
+    |server: &mut RdpdrServer| server.drive_device_control(14, 19, 0x1234, vec![4, 5, 6], 32),
+)]
+fn drive_request_sends_the_named_request_and_reports_its_completion_id(
+    #[case] message: RdpdrServerMessage,
+    #[case] named_method: fn(&mut RdpdrServer) -> PduResult<Vec<SvcMessage>>,
+) {
+    let mut by_message = RdpdrServer::new(Box::new(NoopRdpdrServerBackend));
+    handshake_to_active(&mut by_message);
+    let mut by_method = RdpdrServer::new(Box::new(NoopRdpdrServerBackend));
+    handshake_to_active(&mut by_method);
+
+    let request = by_message.drive_request(message).unwrap();
+    let expected = named_method(&mut by_method).unwrap();
+
+    // oracle: mutant an arm of drive_request calling another drive_* method, or passing its arguments in another order.
+    assert_eq!(
+        request
+            .messages
+            .iter()
+            .map(|message| message.encode_unframed_pdu().unwrap())
+            .collect::<Vec<_>>(),
+        expected
+            .iter()
+            .map(|message| message.encode_unframed_pdu().unwrap())
+            .collect::<Vec<_>>()
+    );
+    // oracle: spec MS-RDPEFS §2.2.1.4 - CompletionId follows the 4-byte Header, DeviceId and FileId in
+    // DR_DEVICE_IOREQUEST.
+    assert_eq!(request.completion_id, completion_id_of(&request.messages[0]));
+}
+
+// oracle: spec MS-RDPEFS §2.2.1.4 - CompletionId is "a unique ID for each request", valid until its Device I/O Response
+// is received.
+// oracle: spec MS-RDPEFS §2.2.1.5 - a response's CompletionId "MUST match the CompletionId field in the
+// DR_DEVICE_IOREQUEST header for the corresponding request".
+#[test]
+fn drive_request_completion_ids_tell_outstanding_requests_apart() {
+    let mut server = RdpdrServer::new(Box::new(TrackingServerBackend::default()));
+    handshake_to_active(&mut server);
+
+    let read_at = |server: &mut RdpdrServer, offset| {
+        server
+            .drive_request(RdpdrServerMessage::Read {
+                device_id: 1,
+                file_id: 7,
+                length: 4,
+                offset,
+            })
+            .unwrap()
+    };
+    let first = read_at(&mut server, 0);
+    // A request sent through a `drive_*` method takes a CompletionId out of the same sequence.
+    server.drive_close(1, 9).unwrap();
+    let second = read_at(&mut server, 4);
+    let third = read_at(&mut server, 8);
+
+    assert_ne!(first.completion_id, second.completion_id);
+    assert_ne!(first.completion_id, third.completion_id);
+    assert_ne!(second.completion_id, third.completion_id);
+
+    // The client answers in another order than the requests were sent, echoing the CompletionId each request carried on
+    // the wire.
+    for (request, data) in [(&third, b"cccc"), (&first, b"aaaa"), (&second, b"bbbb")] {
+        let completion = encode_vec(&RdpdrPdu::DeviceReadResponse(DeviceReadResponse {
+            device_io_reply: some_completion(1, completion_id_of(&request.messages[0])),
+            read_data: data.to_vec(),
+        }))
+        .unwrap();
+        server.process(&completion).unwrap();
+    }
+
+    assert_eq!(
+        server.downcast_backend::<TrackingServerBackend>().unwrap().reads,
+        vec![
+            (third.completion_id, b"cccc".to_vec()),
+            (first.completion_id, b"aaaa".to_vec()),
+            (second.completion_id, b"bbbb".to_vec()),
+        ]
     );
 }
