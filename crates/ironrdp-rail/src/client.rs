@@ -1,10 +1,16 @@
+//! The client side of the RAIL static virtual channel ([MS-RDPERP] 2.2.2).
+//!
+//! [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/
+
 use std::collections::VecDeque;
 
 use ironrdp_core::{AsAny, decode};
 use ironrdp_pdu::gcc::{ChannelName, ChannelOptions};
 use ironrdp_pdu::rdp::capability_sets::RailSupportLevel;
 use ironrdp_pdu::{PduError, PduErrorExt as _, PduErrorKind, PduResult, decode_err};
-use ironrdp_rail::pdu::{
+use ironrdp_svc::{ChannelFlags, SvcClientProcessor, SvcMessage, SvcProcessor, SvcProcessorMessages};
+
+use crate::pdu::{
     ActivatePdu, ClientStatusPdu, ClientSystemParameter, ClientSystemParametersPdu, CloakPdu, CompartmentInfoPdu,
     ExecutePdu, ExecuteResultPdu, GetApplicationIdRequestPdu, GetApplicationIdResponseExPdu,
     GetApplicationIdResponsePdu, HandshakeExPdu, HandshakePdu, LanguageBarInfoPdu, LanguageImeInfoPdu,
@@ -12,7 +18,6 @@ use ironrdp_rail::pdu::{
     SnapArrangePdu, SystemCommandPdu, SystemMenuPdu, SystemParameterRectangle, TaskbarInfoPdu, WindowMovePdu,
     ZOrderSyncPdu,
 };
-use ironrdp_svc::{ChannelFlags, SvcClientProcessor, SvcMessage, SvcProcessor, SvcProcessorMessages};
 
 /// Client-originated RAIL messages a host forwards to the server ([MS-RDPERP] 2.2.2).
 ///
