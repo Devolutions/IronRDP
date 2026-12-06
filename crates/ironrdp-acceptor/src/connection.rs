@@ -335,7 +335,11 @@ impl RemoteAppCapabilities {
 
 #[derive(Debug)]
 pub struct AcceptorResult {
-    pub static_channels: StaticChannelSet,
+    /// The attached static channels, with the MCS channel IDs the client joined.
+    ///
+    /// `None` after a Deactivation-Reactivation Sequence, which does not repeat the channel connection, so the
+    /// channels of the initial connection stay with the caller.
+    pub static_channels: Option<StaticChannelSet>,
     pub capabilities: Vec<CapabilitySet>,
     pub input_events: Vec<Vec<u8>>,
     pub user_channel_id: u16,
@@ -804,11 +808,7 @@ impl Acceptor {
         true
     }
 
-    pub fn new_deactivation_reactivation(
-        mut consumed: Acceptor,
-        static_channels: StaticChannelSet,
-        desktop_size: DesktopSize,
-    ) -> ConnectorResult<Self> {
+    pub fn new_deactivation_reactivation(mut consumed: Acceptor, desktop_size: DesktopSize) -> ConnectorResult<Self> {
         let AcceptorState::CapabilitiesSendServer {
             early_capability,
             channels,
@@ -856,7 +856,7 @@ impl Acceptor {
             timezone_info: consumed.timezone_info,
             remote_app_capabilities: None,
             server_capabilities: consumed.server_capabilities,
-            static_channels,
+            static_channels: StaticChannelSet::new(),
             pending_input_events: InputEventBuffer::default(),
             saved_for_reactivation,
             creds: consumed.creds,
@@ -1124,7 +1124,7 @@ impl Acceptor {
                 client_capabilities,
                 input_events,
             } => Some(AcceptorResult {
-                static_channels: mem::take(&mut self.static_channels),
+                static_channels: (!self.reactivation).then(|| mem::take(&mut self.static_channels)),
                 capabilities: client_capabilities,
                 input_events,
                 user_channel_id: self.user_channel_id,
@@ -1916,7 +1916,7 @@ impl Sequence for Acceptor {
                 };
                 match message {
                     mcs::McsMessage::SendDataRequest(data) => {
-                        if self.reactivation && self.static_channels.get_by_channel_id(data.channel_id).is_some() {
+                        if self.reactivation && channels.iter().any(|&(channel_id, _)| channel_id == data.channel_id) {
                             self.pending_input_events.push(input)?;
                             self.state = prev_state;
                             return Ok(Written::Nothing);

@@ -592,10 +592,9 @@ fn rail_reactivation_preserves_client_info_and_reconfirms_window_support() {
     let confirm = rail_confirm(capabilities, user, io);
     acceptor.step(&confirm, None, &mut WriteBuf::new()).unwrap();
     complete_finalization(&mut acceptor, user, io);
-    let result = acceptor.get_result().unwrap();
+    acceptor.get_result().unwrap();
     let mut acceptor = Acceptor::new_deactivation_reactivation(
         acceptor,
-        result.static_channels,
         DesktopSize {
             width: 1280,
             height: 720,
@@ -1244,12 +1243,9 @@ fn reactivating_dvc_acceptor() -> (Acceptor, u16, u16, Vec<u8>) {
     }
     complete_activation(&mut acceptor, user, io);
     let mut result = acceptor.get_result().unwrap();
-    let channel_id = result
-        .static_channels
-        .get_channel_id_by_type::<DrdynvcServer>()
-        .unwrap();
-    let dvc = result
-        .static_channels
+    let static_channels = result.static_channels.as_mut().unwrap();
+    let channel_id = static_channels.get_channel_id_by_type::<DrdynvcServer>().unwrap();
+    let dvc = static_channels
         .get_by_type_mut::<DrdynvcServer>()
         .unwrap()
         .channel_processor_downcast_mut::<DrdynvcServer>()
@@ -1266,7 +1262,7 @@ fn reactivating_dvc_acceptor() -> (Acceptor, u16, u16, Vec<u8>) {
         user,
     )
     .unwrap();
-    let mut acceptor = Acceptor::new_deactivation_reactivation(acceptor, result.static_channels, desktop).unwrap();
+    let mut acceptor = Acceptor::new_deactivation_reactivation(acceptor, desktop).unwrap();
     acceptor.step(&[], None, &mut WriteBuf::new()).unwrap();
     (acceptor, user, io, reply)
 }
@@ -1465,10 +1461,10 @@ fn client_info_flags_survive_reactivation() {
 
     let mut client_blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
     client_blocks.network = None;
-    let (acceptor, result, user_channel_id, io_channel_id) = accepted(client_blocks, &client_info);
+    let (acceptor, _, user_channel_id, io_channel_id) = accepted(client_blocks, &client_info);
 
-    let mut acceptor = Acceptor::new_deactivation_reactivation(acceptor, result.static_channels, DESKTOP_SIZE)
-        .expect("rebuild the acceptor for reactivation");
+    let mut acceptor =
+        Acceptor::new_deactivation_reactivation(acceptor, DESKTOP_SIZE).expect("rebuild the acceptor for reactivation");
     let result = result_after_activation(&mut acceptor, user_channel_id, io_channel_id);
 
     assert!(result.reactivation);
@@ -1489,8 +1485,8 @@ fn timezone_info_is_kept_and_survives_reactivation() {
     let (acceptor, result, user_channel_id, io_channel_id) = accepted(client_blocks, &CLIENT_INFO_PDU_BUFFER);
     assert_eq!(result.timezone_info.as_ref(), Some(&expected));
 
-    let mut acceptor = Acceptor::new_deactivation_reactivation(acceptor, result.static_channels, DESKTOP_SIZE)
-        .expect("rebuild the acceptor for reactivation");
+    let mut acceptor =
+        Acceptor::new_deactivation_reactivation(acceptor, DESKTOP_SIZE).expect("rebuild the acceptor for reactivation");
     let result = result_after_activation(&mut acceptor, user_channel_id, io_channel_id);
 
     assert!(result.reactivation);
@@ -1529,11 +1525,10 @@ fn alternate_shell_and_work_dir_are_kept_as_sent() {
 fn alternate_shell_and_work_dir_survive_reactivation() {
     let mut client_blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
     client_blocks.network = None;
-    let (acceptor, result, user_channel_id, io_channel_id) =
-        accepted(client_blocks, &client_info_with_shell_and_work_dir());
+    let (acceptor, _, user_channel_id, io_channel_id) = accepted(client_blocks, &client_info_with_shell_and_work_dir());
 
-    let mut acceptor = Acceptor::new_deactivation_reactivation(acceptor, result.static_channels, DESKTOP_SIZE)
-        .expect("rebuild the acceptor for reactivation");
+    let mut acceptor =
+        Acceptor::new_deactivation_reactivation(acceptor, DESKTOP_SIZE).expect("rebuild the acceptor for reactivation");
     let result = result_after_activation(&mut acceptor, user_channel_id, io_channel_id);
 
     assert!(result.reactivation);
@@ -1591,10 +1586,10 @@ fn scale_factors_are_reported_only_as_a_valid_pair(
 #[test]
 fn scale_factors_survive_reactivation() {
     let client_blocks = client_blocks_with_scale_factors(Some(200), Some(140));
-    let (acceptor, result, user_channel_id, io_channel_id) = accepted(client_blocks, &CLIENT_INFO_PDU_BUFFER);
+    let (acceptor, _, user_channel_id, io_channel_id) = accepted(client_blocks, &CLIENT_INFO_PDU_BUFFER);
 
-    let mut acceptor = Acceptor::new_deactivation_reactivation(acceptor, result.static_channels, DESKTOP_SIZE)
-        .expect("rebuild the acceptor for reactivation");
+    let mut acceptor =
+        Acceptor::new_deactivation_reactivation(acceptor, DESKTOP_SIZE).expect("rebuild the acceptor for reactivation");
     let result = result_after_activation(&mut acceptor, user_channel_id, io_channel_id);
 
     assert!(result.reactivation);
