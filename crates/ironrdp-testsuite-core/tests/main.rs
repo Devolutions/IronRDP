@@ -51,6 +51,7 @@ mod rdpewa;
 mod rdpsnd;
 mod server;
 mod server_name;
+mod server_session;
 mod session;
 mod str_types;
 mod svc;

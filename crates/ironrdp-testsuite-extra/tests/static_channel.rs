@@ -7,13 +7,14 @@ use std::sync::Arc;
 
 use ironrdp_async::FramedWrite as _;
 use ironrdp_core::{ReadCursor, decode_cursor, impl_as_any};
-use ironrdp_pdu::gcc::ChannelName;
+use ironrdp_pdu::gcc::{ChannelName, ClientEarlyCapabilityFlags};
 use ironrdp_pdu::mcs::SendDataIndication;
 use ironrdp_pdu::rdp::vc::{ChannelControlFlags, ChannelPduHeader};
 use ironrdp_pdu::x224::X224;
 use ironrdp_server::{
     OutboundQueue, QueuedWriter, RdpServer, ServerEvent, ServerResult, dispatch_static_channel_events,
 };
+use ironrdp_server_session::{ServerActiveStage, ServerActiveStageBuilder};
 use ironrdp_svc::{StaticChannelSet, SvcMessage, SvcProcessor, SvcServerProcessor};
 use ironrdp_tokio::TokioFramed;
 use rstest::rstest;
@@ -49,6 +50,24 @@ fn server() -> RdpServer {
         .build()
 }
 
+/// Wraps `static_channels` into an active stage joined under user channel 1002 and I/O channel 1003.
+pub(crate) fn stage(static_channels: StaticChannelSet) -> ServerActiveStage {
+    ServerActiveStageBuilder {
+        static_channels,
+        user_channel_id: 1002,
+        io_channel_id: 1003,
+        message_channel_id: None,
+        client_early_capability_flags: ClientEarlyCapabilityFlags::empty(),
+        rail: None,
+        window_list: None,
+        max_graphics_size: None,
+        autodetect: false,
+        soft_sync_negotiated: false,
+        multitransport_response_success: None,
+    }
+    .build()
+}
+
 fn channels(joined: bool) -> StaticChannelSet {
     let mut channels = StaticChannelSet::new();
     let key = channels.insert_dynamic(NamedChannel).unwrap();
@@ -79,7 +98,13 @@ async fn dispatch_and_write(
     transport: &mut TokioFramed<tokio::io::DuplexStream>,
 ) -> ServerResult<()> {
     let queue = OutboundQueue::default();
-    dispatch_static_channel_events(&mut server(), channels, &mut events, &mut QueuedWriter::new(&queue)).await?;
+    dispatch_static_channel_events(
+        &mut server(),
+        stage(channels),
+        &mut events,
+        &mut QueuedWriter::new(&queue),
+    )
+    .await?;
     queue.finish();
     queue.write_queued(transport).await
 }
@@ -157,7 +182,7 @@ async fn behind_event(event: ServerEvent, after_wait: impl FnOnce(), permits: &S
         let mut events = vec![blocker, event];
         tokio::time::timeout(
             Duration::from_secs(5),
-            dispatch_static_channel_events(&mut server, channels(true), &mut events, &mut writer),
+            dispatch_static_channel_events(&mut server, stage(channels(true)), &mut events, &mut writer),
         )
         .await
         .unwrap()
@@ -339,7 +364,7 @@ async fn completion_and_permit_wait_for_all_chunks_without_interleaving() {
     let mut competing_writer = writer.clone();
     let mut server = server();
     let mut events = vec![event, next];
-    dispatch_static_channel_events(&mut server, channels(true), &mut events, &mut writer)
+    dispatch_static_channel_events(&mut server, stage(channels(true)), &mut events, &mut writer)
         .await
         .unwrap();
     competing_writer.write_all(b"writer").await.unwrap();
@@ -387,7 +412,7 @@ async fn cancellation_after_transmission_starts_finishes_the_frame() {
     let mut writer = QueuedWriter::new(&queue);
     let mut server = server();
     let mut events = vec![event];
-    dispatch_static_channel_events(&mut server, channels(true), &mut events, &mut writer)
+    dispatch_static_channel_events(&mut server, stage(channels(true)), &mut events, &mut writer)
         .await
         .unwrap();
     queue.finish();

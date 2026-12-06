@@ -61,10 +61,6 @@ pub use rdpei::{
 #[cfg(feature = "__test")]
 pub use server::audio_redirection_wanted;
 #[cfg(feature = "__test")]
-pub use server::autodetect_response_from_sub_header;
-#[cfg(all(feature = "__test", feature = "egfx"))]
-pub use server::autodetect_sub_header;
-#[cfg(feature = "__test")]
 pub use server::captured_credssp_identity;
 pub use server::{
     AuthenticatedConnection, AutoReconnectCookieHandle, BoundConnection, ConnectionBinder, ConnectionHandler,
@@ -76,9 +72,8 @@ pub use server::{
 };
 #[cfg(feature = "__test")]
 pub use server::{
-    ConnectionOutput, ConnectionState, FINAL_FLUSH_TIMEOUT, MAX_QUEUED_REPLY_BYTES, OutboundQueue, PduContext,
-    QueuedWriter, client_max_request_size, dispatch_static_channel_events, drive_static_channel_events,
-    pick_remotefx_codec,
+    FINAL_FLUSH_TIMEOUT, MAX_QUEUED_REPLY_BYTES, OutboundQueue, QueuedWriter, client_max_request_size,
+    dispatch_static_channel_events, drive_static_channel_events, pick_remotefx_codec,
 };
 pub use sound::{RdpsndServerHandler, RdpsndServerMessage, RdpsndTransport, SoundServerFactory};
 #[cfg(feature = "text-input")]

@@ -63,6 +63,7 @@ ironrdp-rpc = { path = "../ironrdp-rpc", features = ["__test"] }
 # The EGFX-over-UDP migration in ironrdp-server is behind its `egfx` feature,
 # which nothing else in the workspace enables.
 ironrdp-server = { path = "../ironrdp-server", features = ["egfx", "usb", "__test"] }
+ironrdp-server-session.path = "../ironrdp-server-session"
 ironrdp-session.path = "../ironrdp-session"
 ironrdp-viewer = { path = "../ironrdp-viewer", features = ["__test"] }
 ironrdp-web-replay.path = "../ironrdp-web-replay"

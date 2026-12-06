@@ -18,6 +18,7 @@ use ironrdp_connector::ConnectorError;
 use ironrdp_core::{DecodeError, EncodeError};
 use ironrdp_pdu::PduError;
 use ironrdp_pdu::rdp::server_error_info::ErrorInfo;
+use ironrdp_server_session::ServerSessionErrorKind;
 
 /// Categorizes the failure modes the server crate exposes through
 /// [`ServerError`].
@@ -178,5 +179,12 @@ impl<T> ServerResultExt for ServerResult<T> {
             e.set_context(context);
             e
         })
+    }
+}
+
+impl ironrdp_error::ErrorMapping<ServerSessionErrorKind> for ServerErrorKind {
+    #[track_caller]
+    fn map_error(error: ironrdp_error::Error<ServerSessionErrorKind>) -> ServerError {
+        ServerError::new("session error", Self::Custom).with_source(error)
     }
 }
