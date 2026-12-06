@@ -102,24 +102,42 @@ impl Framing {
     /// Size of the length that precedes each PDU under [`Framing::LengthPrefixed`].
     const PREFIX_SIZE: usize = 4;
 
-    /// Recognizes the framing of a message from its first PDU.
+    /// Recognizes the framing of `message` from its first PDU, when the message tells.
     ///
-    /// A length-prefixed PDU starts with its length, then a **size** 4 smaller.
-    /// A PDU framed as specified reads the same only if its **pduId** and the first two bytes of
-    /// its body, read together as one number, equal its **size** minus 4, which takes a body of
-    /// at least 258 bytes.
-    pub fn detect(message: &[u8]) -> Self {
-        let mut src = ReadCursor::new(message);
-        if src.len() < Self::PREFIX_SIZE + HEADER_SIZE {
-            return Self::Specified;
-        }
-        let length = src.read_u32();
-        let size = src.read_u32();
-        let fits = usize::try_from(length).is_ok_and(|length| length <= message.len() - Self::PREFIX_SIZE);
-        if fits && size.checked_add(4) == Some(length) {
-            Self::LengthPrefixed
-        } else {
-            Self::Specified
+    /// Read as specified, the message starts with a **size**, then a **pduId**.
+    /// Read as length-prefixed, it starts with a length, then a **size** 4 smaller, then a
+    /// **pduId**.
+    /// A reading holds when its PDU fits in the message and its **pduId** is one `is_known`
+    /// accepts. The message tells only when exactly one reading holds: both do when the **size**
+    /// of a length-prefixed PDU happens to equal a known **pduId**.
+    pub(crate) fn detect(message: &[u8], is_known: fn(u16) -> bool) -> Option<Self> {
+        let u16_at = |offset: usize| {
+            message
+                .get(offset..offset + 2)
+                .and_then(|bytes| bytes.try_into().ok())
+                .map(u16::from_le_bytes)
+        };
+        let u32_at = |offset: usize| {
+            message
+                .get(offset..offset + 4)
+                .and_then(|bytes| bytes.try_into().ok())
+                .map(u32::from_le_bytes)
+        };
+        // Both readings count the bytes that follow the first field.
+        let fits = |count: u32| usize::try_from(count).is_ok_and(|count| count <= message.len().saturating_sub(4));
+        let specified = matches!(
+            (u32_at(0), u16_at(4)),
+            (Some(size), Some(pdu_id)) if fits(size) && is_known(pdu_id)
+        );
+        let length_prefixed = matches!(
+            (u32_at(0), u32_at(Self::PREFIX_SIZE), u16_at(Self::PREFIX_SIZE + 4)),
+            (Some(length), Some(size), Some(pdu_id))
+                if fits(length) && size.checked_add(4) == Some(length) && is_known(pdu_id)
+        );
+        match (specified, length_prefixed) {
+            (true, false) => Some(Self::Specified),
+            (false, true) => Some(Self::LengthPrefixed),
+            _ => None,
         }
     }
 
@@ -208,6 +226,17 @@ macro_rules! pdu_enum {
                 match self {
                     $(Self::$variant(_) => $id,)*
                 }
+            }
+
+            /// Whether `pdu_id` identifies one of these PDUs.
+            pub const fn is_known_pdu_id(pdu_id: u16) -> bool {
+                matches!(pdu_id, $($id)|*)
+            }
+
+            /// Recognizes the framing of a message that starts with one of these PDUs, when the
+            /// message tells: a message that reads as one of these PDUs both ways does not.
+            pub fn detect_framing(message: &[u8]) -> Option<$crate::pdu::Framing> {
+                $crate::pdu::Framing::detect(message, Self::is_known_pdu_id)
             }
 
             /// Size of this PDU under `layout`.

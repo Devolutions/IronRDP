@@ -10,7 +10,7 @@ Fields a minor version adds inside a structure, such as the **bcpTag** of `CoreI
 With the default `std` feature, `client` and `server` each provide a processor per channel around one shared state, because a reply never travels on the channel its request arrived on.
 The session sends the PDUs that state queues through `pending_messages` on the processor of the sending channel.
 Windows, as relayed by msrdc, precedes each PDU with its length, a field the specification does not document.
-Both sides recognize that `Framing` from the first message the peer sends and answer in it.
+Both sides recognize that `Framing` from the messages the peer sends and answer in it.
 
 `client::TextInputClient` answers the version exchange and the acknowledgements the specification asks of a client, tracks the focused remote edit control, and inserts committed text into it.
 It hosts no input method, so it neither composes text nor undoes and replays pending key events after an update collision.
