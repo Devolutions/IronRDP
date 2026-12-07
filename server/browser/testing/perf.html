@@ -1,0 +1,82 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>perf</title>
+<style>
+  html, body { margin: 0; font: 16px/1.5 Segoe UI, Arial, sans-serif; color: #222; background: #fff; }
+  #bar { position: fixed; top: 0; left: 0; right: 0; height: 56px; background: #f3f3f3; border-bottom: 1px solid #ccc;
+         display: flex; align-items: center; gap: 12px; padding: 0 12px; z-index: 1; }
+  #field { width: 600px; height: 32px; font-size: 18px; }
+  #small { position: fixed; top: 80px; right: 40px; width: 64px; height: 64px; display: none; }
+  #medium { position: fixed; top: 80px; right: 140px; width: 640px; height: 360px; display: none; }
+  main { padding: 72px 24px 24px; max-width: 1100px; }
+  h2 { color: #0b57d0; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <input id="field" placeholder="type here">
+  <!-- The fixture clicks these at fixed page coordinates: (750, 28) and (870, 28). -->
+  <button id="start-small" style="position: fixed; left: 700px; top: 12px; width: 100px; height: 32px">small</button>
+  <button id="start-medium" style="position: fixed; left: 820px; top: 12px; width: 100px; height: 32px">medium</button>
+  <span id="status" style="position: fixed; left: 940px; top: 16px">idle</span>
+</div>
+<canvas id="small" width="64" height="64"></canvas>
+<canvas id="medium" width="640" height="360"></canvas>
+<main id="text"></main>
+<script>
+// Long, text-heavy content to scroll through.
+const words = ("remote desktop browser session graphics pipeline encoder frame region surface codec latency " +
+  "throughput keyboard pointer scroll paragraph document network packet render composite bitmap").split(" ");
+let seed = 7;
+const rand = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+const main = document.getElementById("text");
+for (let i = 0; i < 300; i++) {
+  if (i % 6 === 0) {
+    const h = document.createElement("h2");
+    h.textContent = `Section ${i / 6 + 1}: ${words[i % words.length]} ${words[(i * 7) % words.length]}`;
+    main.appendChild(h);
+  }
+  const p = document.createElement("p");
+  let text = "";
+  for (let w = 0; w < 60; w++) text += words[Math.floor(rand() * words.length)] + " ";
+  p.textContent = text;
+  main.appendChild(p);
+}
+
+// Animations start only when the fixture clicks their button, so idle stays idle.
+function animate(id, draw) {
+  const canvas = document.getElementById(id);
+  canvas.style.display = "block";
+  const ctx = canvas.getContext("2d");
+  const step = (t) => { draw(ctx, canvas.width, canvas.height, t); requestAnimationFrame(step); };
+  requestAnimationFrame(step);
+}
+function spinner(ctx, w, h, t) {
+  ctx.clearRect(0, 0, w, h);
+  ctx.lineWidth = 6;
+  ctx.strokeStyle = "#0b57d0";
+  ctx.beginPath();
+  ctx.arc(w / 2, h / 2, w / 2 - 6, t / 150, t / 150 + 4);
+  ctx.stroke();
+}
+function video(ctx, w, h, t) {
+  // A moving gradient with shapes: changes every pixel every frame, like video.
+  const g = ctx.createLinearGradient(0, 0, w, h);
+  g.addColorStop(0, `hsl(${(t / 20) % 360}, 70%, 50%)`);
+  g.addColorStop(1, `hsl(${(t / 20 + 180) % 360}, 70%, 50%)`);
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, w, h);
+  for (let i = 0; i < 12; i++) {
+    ctx.fillStyle = `hsla(${i * 30}, 80%, 60%, 0.8)`;
+    ctx.beginPath();
+    ctx.arc((w / 2) + Math.cos(t / 400 + i) * w / 3, (h / 2) + Math.sin(t / 300 + i * 2) * h / 3, 30, 0, 7);
+    ctx.fill();
+  }
+}
+document.getElementById("start-small").onclick = () => animate("small", spinner);
+document.getElementById("start-medium").onclick = () => animate("medium", video);
+</script>
+</body>
+</html>
