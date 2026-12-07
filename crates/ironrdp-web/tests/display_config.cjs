@@ -48,8 +48,6 @@ beforeEach(() => {
 async function clientCore(t, extensions, desktopSize) {
     const builder = new SessionBuilder();
     t.after(() => builder.free());
-    builder.username('user').free();
-    builder.password('password').free();
     builder.destination('server:3389').free();
     builder.proxyAddress('wss://example.invalid').free();
     builder.authToken('test').free();

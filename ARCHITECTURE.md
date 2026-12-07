@@ -326,7 +326,7 @@ The extension system works as follows:
 - The backend (e.g., `iron-remote-desktop-rdp`) interprets it meaningfully.
 
 See [`web-client/iron-remote-desktop-rdp`](./web-client/iron-remote-desktop-rdp) for a concrete
-example: RDP-specific capabilities such as `preConnectionBlob`, `displayControl`, `kdcProxyUrl`,
+example: RDP-specific capabilities such as `preConnectionBlob`, `displayControl`, `credentialsCallback`,
 and `enableCredssp` are all delivered as backend extensions, not as base API surface.
 
 #### [`web-client/iron-remote-desktop-rdp`](./web-client/iron-remote-desktop-rdp)

@@ -22,6 +22,43 @@ Otherwise, you can run `npm install` targeting the `dist/` folder directly.
 
 Import the `iron-remote-desktop-rdp.umd.cjs` from `node_modules/` folder.
 
+## Credentials
+
+`credentialsCallback(callback)` is the only way to pass the RDP account credentials.
+The session ignores `withUsername`, `withPassword`, and `withServerDomain`.
+The callback runs once, before the connection opens, and returns `{ username, password, domain, kdcProxyUrl }` or a promise of it; `domain` and `kdcProxyUrl` are optional.
+Rejecting the promise ends the connection, for example when the user dismisses a login dialog.
+An empty `username` or `password` ends the connection as a logon failure, and an empty `domain` or `kdcProxyUrl` counts as left out.
+
+```ts
+import { ConfigBuilder } from '@devolutions/iron-remote-desktop';
+import { credentialsCallback } from '@devolutions/iron-remote-desktop-rdp';
+
+const config = new ConfigBuilder()
+  .withDestination('host.example.test:3389')
+  .withProxyAddress('wss://example.test/rdp')
+  .withAuthToken('token')
+  .withExtension(credentialsCallback(() => showLoginDialog()))
+  .build();
+```
+
+Split a `DOMAIN\user` entry into `username` and `domain` before returning it.
+Without CredSSP the session sends both as given in the Client Info PDU, so a qualified `username` would reach the server unsplit.
+
+For Kerberos through a KDC proxy, the callback also returns `kdcProxyUrl`; there is no other way to pass it.
+A proxy that authorizes a single realm can be set up in the callback, once the user has entered the domain.
+
+Which credentials the session needs depends on the security protocols it offers:
+
+| Configuration                                                                            | Credentials                                                                                     |
+| ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| CredSSP offered (the default)                                                            | `credentialsCallback` is required; without it, `connect()` fails before opening the connection. |
+| `entraAssertion`                                                                         | None; the server takes the user from the access token. Setting a callback as well is an error.  |
+| No CredSSP (`enableCredssp(false)` or `enableStandardRdpSecurity(true)`) with a callback | Sent in the Client Info PDU, and the server logs on with them.                                  |
+| No CredSSP without a callback                                                            | None; the user signs in on the Windows logon screen.                                            |
+
+The requirement depends on what the session offers, not on what the server picks: to let the user sign in on the Windows logon screen of a server without Network Level Authentication, call `enableCredssp(false)`.
+
 ## Standard RDP Security
 
 `enableStandardRdpSecurity(true)` opts into `PROTOCOL_RDP` with
