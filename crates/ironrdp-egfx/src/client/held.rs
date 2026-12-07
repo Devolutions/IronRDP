@@ -7,7 +7,7 @@ use ironrdp_core::{Encode as _, MonotonicInstant};
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 
 use crate::decode::{DecodedPicture, DecoderError, DecoderResult};
-use crate::pdu::GfxPdu;
+use crate::pdu::{Codec1Type, GfxPdu};
 
 /// Upper bound on the commands held back behind H.264 pictures still decoding.
 const MAX_HELD_COMMANDS: usize = 16384;
@@ -98,6 +98,10 @@ pub(super) struct HeldQueue {
     /// Held commands that end an H.264 stream, so AVC420 pictures arriving after one are held
     /// undecoded until it applies: their decoder resets first, and must not have pictures pending then.
     stream_ends: usize,
+    /// H.264 updates held undecoded, as they arrived behind a stream end. A later update is held
+    /// behind them too, even once the stream end applied, so no decoder takes a picture ahead of an
+    /// earlier one of its stream, such as the IDR picture a new surface starts with.
+    undecoded_updates: usize,
     /// INVARIANT: the encoded size of the held `Held::Pdu` commands, plus the size of the region
     /// rectangles of the held pictures.
     command_bytes: usize,
@@ -149,8 +153,10 @@ impl HeldQueue {
         !self.is_empty() && !self.has_pending()
     }
 
-    pub(super) fn ends_stream_ahead(&self) -> bool {
-        0 < self.stream_ends
+    /// Whether an H.264 update arriving now is held undecoded: a held command ends its stream, or
+    /// an earlier update is held undecoded.
+    pub(super) fn holds_back_h264(&self) -> bool {
+        0 < self.stream_ends || 0 < self.undecoded_updates
     }
 
     pub(super) fn clear(&mut self) {
@@ -173,6 +179,9 @@ impl HeldQueue {
         if ends_stream(&pdu) {
             self.stream_ends += 1;
         }
+        if is_h264_update(&pdu) {
+            self.undecoded_updates += 1;
+        }
         self.command_bytes += pdu.size();
         self.commands.push_back(Held::Pdu(pdu));
     }
@@ -187,6 +196,9 @@ impl HeldQueue {
             Held::Pdu(pdu) => {
                 if ends_stream(pdu) {
                     self.stream_ends -= 1;
+                }
+                if is_h264_update(pdu) {
+                    self.undecoded_updates -= 1;
                 }
                 self.command_bytes -= pdu.size();
             }
@@ -274,6 +286,14 @@ impl HeldQueue {
             || MAX_HELD_PICTURE_BYTES < self.pictures.returned_bytes
             || MAX_PENDING_PICTURES < self.pictures.pending
     }
+}
+
+fn is_h264_update(pdu: &GfxPdu) -> bool {
+    matches!(
+        pdu,
+        GfxPdu::WireToSurface1(wire)
+            if matches!(wire.codec_id, Codec1Type::Avc420 | Codec1Type::Avc444 | Codec1Type::Avc444v2)
+    )
 }
 
 fn ends_stream(pdu: &GfxPdu) -> bool {

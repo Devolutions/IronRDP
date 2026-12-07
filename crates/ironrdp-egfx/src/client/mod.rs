@@ -769,12 +769,12 @@ impl GraphicsPipelineClient {
     /// Holds `pdu` back behind the pictures still decoding.
     ///
     /// An AVC420 picture goes to its decoder right away, so the decoder works ahead, unless a held
-    /// command ends its stream first.
+    /// command ends its stream first or an earlier H.264 update is held undecoded.
     /// Every command a picture's submission depends on, such as the surface it paints, ends a
     /// stream, so a picture submitted here sees the state the server meant.
     fn hold(&mut self, pdu: GfxPdu) -> PduResult<()> {
         match pdu {
-            GfxPdu::WireToSurface1(wire) if wire.codec_id == Codec1Type::Avc420 && !self.held.ends_stream_ahead() => {
+            GfxPdu::WireToSurface1(wire) if wire.codec_id == Codec1Type::Avc420 && !self.held.holds_back_h264() => {
                 self.handle_wire_to_surface1(wire)?;
             }
             pdu => self.held.push_command(pdu),
