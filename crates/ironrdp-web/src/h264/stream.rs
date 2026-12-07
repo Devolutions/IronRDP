@@ -796,7 +796,9 @@ pub(crate) fn rgba_picture<B: CopiedBuffer + ?Sized>(
 /// I420 and NV12 are read, and I420A without its alpha plane; any other format is an error, since
 /// its samples need another conversion than the one MS-RDPEGFX specifies.
 /// With `expand_range`, limited-range samples are expanded back to full range, undoing a browser
-/// that converted a full-range stream to limited range.
+/// that converted a full-range stream to limited range, unless a luma sample lies outside limited
+/// range ([`expanded_luma`]). The second value says whether one did: the browser copied the samples
+/// as decoded, whatever range it reported.
 pub(crate) fn yuv420_planes<B: CopiedBuffer + ?Sized>(
     buffer: &B,
     format: &str,
@@ -804,17 +806,7 @@ pub(crate) fn yuv420_planes<B: CopiedBuffer + ?Sized>(
     width: u16,
     height: u16,
     expand_range: bool,
-) -> DecoderResult<Yuv420Frame> {
-    let tables = expand_range.then(|| {
-        (
-            expansion_table(LIMITED_LUMA_BLACK, LIMITED_LUMA_WHITE),
-            expansion_table(LIMITED_CHROMA_MIN, LIMITED_CHROMA_MAX),
-        )
-    });
-    let (luma_table, chroma_table) = match &tables {
-        Some((luma, chroma)) => (Some(luma), Some(chroma)),
-        None => (None, None),
-    };
+) -> DecoderResult<(Yuv420Frame, bool)> {
     let rows = usize::from(height);
     let chroma_rows = usize::from(height.div_ceil(2));
     let luma_width = usize::from(width);
@@ -824,21 +816,26 @@ pub(crate) fn yuv420_planes<B: CopiedBuffer + ?Sized>(
             let y = Plane::new(buffer, y, rows, luma_width)?;
             let u = Plane::new(buffer, u, chroma_rows, chroma_width)?;
             let v = Plane::new(buffer, v, chroma_rows, chroma_width)?;
+            let (luma, expanded) = expanded_luma(y.packed(buffer, None), expand_range);
+            let chroma_table = expanded.then(|| expansion_table(LIMITED_CHROMA_MIN, LIMITED_CHROMA_MAX));
             Yuv420Frame::new(
                 width,
                 height,
-                y.packed(buffer, luma_table),
+                luma,
                 luma_width,
-                u.packed(buffer, chroma_table),
-                v.packed(buffer, chroma_table),
+                u.packed(buffer, chroma_table.as_ref()),
+                v.packed(buffer, chroma_table.as_ref()),
                 chroma_width,
             )
+            .map(|picture| (picture, expand_range && !expanded))
         }
         ("NV12", &[y, uv]) => {
             let y = Plane::new(buffer, y, rows, luma_width)?;
             let uv = Plane::new(buffer, uv, chroma_rows, chroma_width * 2)?;
+            let (luma, expanded) = expanded_luma(y.packed(buffer, None), expand_range);
+            let chroma_table = expanded.then(|| expansion_table(LIMITED_CHROMA_MIN, LIMITED_CHROMA_MAX));
             // The interleaved samples are split in place: U moves to the front, V to its own plane.
-            let mut u = uv.packed(buffer, chroma_table);
+            let mut u = uv.packed(buffer, chroma_table.as_ref());
             let samples = chroma_width * chroma_rows;
             let mut v = Vec::with_capacity(samples);
             for index in 0..samples {
@@ -847,21 +844,33 @@ pub(crate) fn yuv420_planes<B: CopiedBuffer + ?Sized>(
             }
             u.truncate(samples);
             u.shrink_to_fit();
-            Yuv420Frame::new(
-                width,
-                height,
-                y.packed(buffer, luma_table),
-                luma_width,
-                u,
-                v,
-                chroma_width,
-            )
+            Yuv420Frame::new(width, height, luma, luma_width, u, v, chroma_width)
+                .map(|picture| (picture, expand_range && !expanded))
         }
         ("I420" | "I420A" | "NV12", _) => Err(DecoderError::msg(format!("a {format} copy with a wrong plane count"))),
         _ => Err(DecoderError::msg(format!(
             "unsupported VideoFrame format {format}: MS-RDPEGFX conversion needs 8-bit 4:2:0 planes"
         ))),
     }
+}
+
+/// The luma samples, expanded from limited to full range when `expand_range` is set and every
+/// sample lies within limited range, and whether they were.
+///
+/// A browser that converted a full-range picture to limited range left every luma sample within 16
+/// to 235. One outside shows it copied the samples as decoded, whatever color space it reported, as
+/// Chrome on Windows does, and expanding them would wash every color out. A desktop picture shows
+/// black or white almost at once, and the caller then stops expanding the stream's pictures.
+fn expanded_luma(mut luma: Vec<u8>, expand_range: bool) -> (Vec<u8>, bool) {
+    let limited = LIMITED_LUMA_BLACK..=LIMITED_LUMA_WHITE;
+    if !expand_range || !luma.iter().all(|sample| limited.contains(sample)) {
+        return (luma, false);
+    }
+    let table = expansion_table(LIMITED_LUMA_BLACK, LIMITED_LUMA_WHITE);
+    for sample in &mut luma {
+        *sample = table[usize::from(*sample)];
+    }
+    (luma, true)
 }
 
 const LIMITED_LUMA_BLACK: u8 = 16;
@@ -1460,7 +1469,8 @@ mod tests {
             20, 21, 0xEE,
             22, 23,
         ];
-        let picture = yuv420_planes(&buffer[..], "I420", &[(0, 4), (12, 3), (18, 3)], 3, 3, false).expect("planes");
+        let (picture, _) =
+            yuv420_planes(&buffer[..], "I420", &[(0, 4), (12, 3), (18, 3)], 3, 3, false).expect("planes");
 
         assert_eq!(picture.luma_row(2), Some(&[7, 8, 9][..]));
         assert_eq!(picture.u_row(1), Some(&[12, 13][..]));
@@ -1471,7 +1481,7 @@ mod tests {
     #[wasm_bindgen_test]
     fn nv12_chroma_is_deinterleaved() {
         let buffer = [1, 2, 3, 4, 10, 20, 0xEE, 0xEE];
-        let picture = yuv420_planes(&buffer[..], "NV12", &[(0, 2), (4, 4)], 2, 2, false).expect("planes");
+        let (picture, _) = yuv420_planes(&buffer[..], "NV12", &[(0, 2), (4, 4)], 2, 2, false).expect("planes");
 
         assert_eq!(picture.u_row(0), Some(&[10][..]));
         assert_eq!(picture.v_row(0), Some(&[20][..]));
@@ -1540,8 +1550,10 @@ mod range_tests {
     #[wasm_bindgen_test]
     fn limited_range_samples_expand_to_full_range() {
         let buffer = [16, 235, 126, 125, 16, 240];
-        let picture = yuv420_planes(&buffer[..], "I420", &[(0, 2), (4, 1), (5, 1)], 2, 2, true).expect("planes");
+        let (picture, as_copied) =
+            yuv420_planes(&buffer[..], "I420", &[(0, 2), (4, 1), (5, 1)], 2, 2, true).expect("planes");
 
+        assert!(!as_copied);
         assert_eq!(picture.luma_row(0), Some(&[0, 255][..]));
         assert_eq!(picture.luma_row(1), Some(&[128, 127][..]));
         assert_eq!(picture.u_row(0), Some(&[0][..]));
@@ -1552,18 +1564,37 @@ mod range_tests {
     #[wasm_bindgen_test]
     fn limited_range_nv12_chroma_expands_to_full_range() {
         let buffer = [16, 235, 126, 125, 16, 240];
-        let picture = yuv420_planes(&buffer[..], "NV12", &[(0, 2), (4, 2)], 2, 2, true).expect("planes");
+        let (picture, _) = yuv420_planes(&buffer[..], "NV12", &[(0, 2), (4, 2)], 2, 2, true).expect("planes");
 
         assert_eq!(picture.luma_row(0), Some(&[0, 255][..]));
         assert_eq!(picture.u_row(0), Some(&[0][..]));
         assert_eq!(picture.v_row(0), Some(&[255][..]));
     }
 
+    /// A browser that reports a full-range stream as limited range but copies its samples as decoded
+    /// shows luma outside limited range, so the picture is taken as copied rather than washed out.
+    // oracle: spec ITU-R BT.709 §6.10 (a limited-range picture holds 8-bit luma within 16 to 235)
+    #[wasm_bindgen_test]
+    fn a_picture_with_luma_outside_limited_range_is_taken_as_copied() {
+        let layouts: [(&str, &[(usize, usize)]); 2] =
+            [("I420", &[(0, 2), (4, 1), (5, 1)]), ("NV12", &[(0, 2), (4, 2)])];
+        for (format, layout) in layouts {
+            let buffer = [0, 255, 243, 211, 100, 200];
+            let (picture, as_copied) = yuv420_planes(&buffer[..], format, layout, 2, 2, true).expect("planes");
+
+            assert!(as_copied, "{format}");
+            assert_eq!(picture.luma_row(0), Some(&[0, 255][..]), "{format}");
+            assert_eq!(picture.luma_row(1), Some(&[243, 211][..]), "{format}");
+            assert_eq!(picture.u_row(0), Some(&[100][..]), "{format}");
+            assert_eq!(picture.v_row(0), Some(&[200][..]), "{format}");
+        }
+    }
+
     // oracle: mutant a converted picture reserved for fewer bytes than its planes or pixels hold
     #[wasm_bindgen_test]
     fn converted_bytes_match_what_the_conversion_allocates() {
         let buffer = [0u8; 64];
-        let yuv = yuv420_planes(&buffer[..], "I420", &[(0, 3), (9, 2), (13, 2)], 3, 3, false).expect("planes");
+        let (yuv, _) = yuv420_planes(&buffer[..], "I420", &[(0, 3), (9, 2), (13, 2)], 3, 3, false).expect("planes");
         let rgba = rgba_picture(&buffer[..], "BGRX", &[(0, 12)], 3, 3).expect("pixels");
 
         assert_eq!(converted_bytes("I420", 3, 3), yuv.allocated_bytes());

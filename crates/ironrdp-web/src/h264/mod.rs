@@ -263,6 +263,9 @@ struct Registered {
     warned_format: bool,
     /// Expanding limited-range frames of a full-range stream was logged.
     warned_range: bool,
+    /// A picture the browser reported as limited range held luma outside it: the browser copies
+    /// samples as decoded, so none of its pictures is expanded again.
+    samples_as_copied: bool,
 }
 
 impl Registered {
@@ -394,8 +397,13 @@ impl Registered {
     }
 
     // A browser may convert a full-range stream to limited range, as Chrome's VideoToolbox decoder
-    // does, and says so in the frame's color space; MS-RDPEGFX needs the samples sent.
+    // does, and says so in the frame's color space; MS-RDPEGFX needs the samples sent. Chrome on
+    // Windows reports limited range too but copies the samples as decoded, which the first picture
+    // with black or white shows (`stream::yuv420_planes`).
     fn expands_range(&mut self, frame: &JsVideoFrame, number: u64) -> bool {
+        if self.samples_as_copied {
+            return false;
+        }
         let space = frame.color_space();
         let field = |key: &str| {
             space
@@ -561,8 +569,17 @@ impl PlaneCopy {
                         let picture = if stream::is_rgb_format(&format) {
                             stream::rgba_picture(&buffer, &format, &layout, width, height).map(DecodedPicture::from)
                         } else {
-                            stream::yuv420_planes(&buffer, &format, &layout, width, height, expand_range)
-                                .map(DecodedPicture::from)
+                            stream::yuv420_planes(&buffer, &format, &layout, width, height, expand_range).map(
+                                |(picture, as_copied)| {
+                                    if as_copied && !registered.samples_as_copied {
+                                        registered.samples_as_copied = true;
+                                        info!(
+                                            "The H.264 pictures the browser reports as limited range hold full-range samples; taking them as copied"
+                                        );
+                                    }
+                                    DecodedPicture::from(picture)
+                                },
+                            )
                         }?;
                         Ok((picture, converted_reservation))
                     });
@@ -708,6 +725,7 @@ impl WebCodecsDecoder {
                     notify,
                     warned_format: false,
                     warned_range: false,
+                    samples_as_copied: false,
                 },
             )
         });
