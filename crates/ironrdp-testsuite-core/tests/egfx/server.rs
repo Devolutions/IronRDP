@@ -1,5 +1,5 @@
 use ironrdp_core::{Decode as _, Encode, ReadCursor, WriteCursor, encode_vec};
-use ironrdp_dvc::DvcProcessor as _;
+use ironrdp_dvc::{DvcMessage, DvcProcessor as _};
 use ironrdp_egfx::pdu::{
     Avc420Region, Avc444BitmapStream, CacheEntryMetadata, CacheImportOfferPdu, CapabilitiesAdvertisePdu,
     CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags, CapabilitiesV104Flags,
@@ -148,6 +148,168 @@ fn test_capability_negotiation_v10_avc444() {
     assert!(server.is_ready());
     assert!(server.supports_avc420());
     assert!(server.supports_avc444());
+}
+
+// ============================================================================
+// THINCLIENT in the Capabilities Confirm
+// ============================================================================
+
+struct PreferredCapsHandler(Vec<CapabilitySet>);
+
+impl GraphicsPipelineHandler for PreferredCapsHandler {
+    fn capabilities_advertise(&mut self, _pdu: &CapabilitiesAdvertisePdu) {}
+
+    fn on_ready(&mut self, _negotiated: &CapabilitySet) {}
+
+    fn preferred_capabilities(&self) -> Vec<CapabilitySet> {
+        self.0.clone()
+    }
+}
+
+/// The server after it answered `advertised`, and what it sent in answer.
+fn server_after_advertising(
+    handler: Box<dyn GraphicsPipelineHandler>,
+    advertised: CapabilitySet,
+) -> (GraphicsPipelineServer, Vec<DvcMessage>) {
+    let mut server = GraphicsPipelineServer::new(handler);
+    let advertise = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[advertised]));
+    let sent = server
+        .process(0, &encode_pdu(&advertise))
+        .expect("process capabilities");
+    (server, sent)
+}
+
+/// The capability set the CapabilitiesConfirm carries on the wire.
+fn confirm_on_the_wire(handler: Box<dyn GraphicsPipelineHandler>, advertised: CapabilitySet) -> CapabilitySet {
+    let (_server, sent) = server_after_advertising(handler, advertised);
+    let pdus = decode_pdus(&sent);
+    let [GfxPdu::CapabilitiesConfirm(confirm)] = pdus.as_slice() else {
+        panic!("expected one CapabilitiesConfirm, got {pdus:?}");
+    };
+    confirm
+        .0
+        .parsed()
+        .expect("parse the confirmed set")
+        .expect("a known capability version")
+}
+
+// oracle: reference FreeRDP/FreeRDP@2d83e7295878:server/shadow/shadow_client.c (confirms the client's own version 8 and 8.1 flags)
+// oracle: reference microsoft/WindowsProtocolTestSuites@29ddb4238a54:TestSuites/RDP/Client/src/TestSuite/RDPEGFX/RdpegfxTestSuite.cs (confirms the client's own flags)
+#[rstest]
+#[case::v8(CapabilitySet::V8 { flags: CapabilitiesV8Flags::THIN_CLIENT })]
+#[case::v8_1(CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::THIN_CLIENT })]
+// oracle: spec MS-RDPEGFX §2.2.3.2 (SMALL_CACHE | AVC420_ENABLED | THINCLIENT is a combination a version 8.1 set may hold)
+#[case::v8_1_with_avc420(CapabilitySet::V8_1 {
+    flags: CapabilitiesV81Flags::THIN_CLIENT | CapabilitiesV81Flags::SMALL_CACHE | CapabilitiesV81Flags::AVC420_ENABLED,
+})]
+fn a_thinclient_client_gets_thinclient_confirmed(#[case] advertised: CapabilitySet) {
+    assert_eq!(
+        confirm_on_the_wire(Box::new(TestHandler::new()), advertised.clone()),
+        advertised
+    );
+}
+
+// oracle: reference FreeRDP/FreeRDP@2d83e7295878:server/shadow/shadow_client.c (confirms the client's own version 8 and 8.1 flags, clearing only an AVC420_ENABLED it can't serve)
+// oracle: reference FreeRDP/FreeRDP@2d83e7295878:channels/rdpgfx/client/rdpgfx_main.c (aborts on a confirm without SMALL_CACHE when its small-cache or thin-client setting is on)
+#[rstest]
+#[case::v8(
+    CapabilitySet::V8 { flags: CapabilitiesV8Flags::SMALL_CACHE },
+    CapabilitySet::V8 { flags: CapabilitiesV8Flags::THIN_CLIENT | CapabilitiesV8Flags::SMALL_CACHE },
+    CapabilitySet::V8 { flags: CapabilitiesV8Flags::THIN_CLIENT | CapabilitiesV8Flags::SMALL_CACHE },
+)]
+#[case::v8_server_without_small_cache(
+    CapabilitySet::V8 { flags: CapabilitiesV8Flags::empty() },
+    CapabilitySet::V8 { flags: CapabilitiesV8Flags::THIN_CLIENT | CapabilitiesV8Flags::SMALL_CACHE },
+    CapabilitySet::V8 { flags: CapabilitiesV8Flags::THIN_CLIENT | CapabilitiesV8Flags::SMALL_CACHE },
+)]
+#[case::v8_1(
+    CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::SMALL_CACHE | CapabilitiesV81Flags::AVC420_ENABLED },
+    CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::THIN_CLIENT | CapabilitiesV81Flags::SMALL_CACHE },
+    CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::THIN_CLIENT | CapabilitiesV81Flags::SMALL_CACHE },
+)]
+#[case::v8_1_server_without_avc420(
+    CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::SMALL_CACHE },
+    CapabilitySet::V8_1 {
+        flags: CapabilitiesV81Flags::THIN_CLIENT | CapabilitiesV81Flags::SMALL_CACHE | CapabilitiesV81Flags::AVC420_ENABLED,
+    },
+    CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::THIN_CLIENT | CapabilitiesV81Flags::SMALL_CACHE },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.2 (SMALL_CACHE | AVC420_ENABLED | THINCLIENT is a combination a version 8.1 set may hold)
+#[case::v8_1_server_without_small_cache(
+    CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::AVC420_ENABLED },
+    CapabilitySet::V8_1 {
+        flags: CapabilitiesV81Flags::THIN_CLIENT | CapabilitiesV81Flags::SMALL_CACHE | CapabilitiesV81Flags::AVC420_ENABLED,
+    },
+    CapabilitySet::V8_1 {
+        flags: CapabilitiesV81Flags::THIN_CLIENT | CapabilitiesV81Flags::SMALL_CACHE | CapabilitiesV81Flags::AVC420_ENABLED,
+    },
+)]
+#[case::no_matching_server_set(
+    CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::SMALL_CACHE },
+    CapabilitySet::V8 { flags: CapabilitiesV8Flags::THIN_CLIENT | CapabilitiesV8Flags::SMALL_CACHE },
+    CapabilitySet::V8 { flags: CapabilitiesV8Flags::THIN_CLIENT | CapabilitiesV8Flags::SMALL_CACHE },
+)]
+fn small_cache_the_client_sent_beside_thinclient_is_confirmed(
+    #[case] offered: CapabilitySet,
+    #[case] advertised: CapabilitySet,
+    #[case] confirmed: CapabilitySet,
+) {
+    let handler = PreferredCapsHandler(vec![offered]);
+    assert_eq!(confirm_on_the_wire(Box::new(handler), advertised), confirmed);
+}
+
+// oracle: mutant keeping a client's SMALL_CACHE without THINCLIENT, which changes the confirm of a client that isn't a thin client
+#[rstest]
+#[case::v8(
+    CapabilitySet::V8 { flags: CapabilitiesV8Flags::empty() },
+    CapabilitySet::V8 { flags: CapabilitiesV8Flags::SMALL_CACHE },
+    CapabilitySet::V8 { flags: CapabilitiesV8Flags::empty() },
+)]
+#[case::v8_1(
+    CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::AVC420_ENABLED },
+    CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::SMALL_CACHE | CapabilitiesV81Flags::AVC420_ENABLED },
+    CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::AVC420_ENABLED },
+)]
+fn small_cache_without_thinclient_is_confirmed_only_from_a_server_set_that_has_it(
+    #[case] offered: CapabilitySet,
+    #[case] advertised: CapabilitySet,
+    #[case] confirmed: CapabilitySet,
+) {
+    let handler = PreferredCapsHandler(vec![offered]);
+    assert_eq!(confirm_on_the_wire(Box::new(handler), advertised), confirmed);
+}
+
+/// THINCLIENT limits the client, so a server that offers it can't confirm it to a client that didn't advertise it.
+// oracle: spec MS-RDPEGFX §2.2.2.19 (the confirm carries the set the server selected from the client's advertisement)
+// oracle: mutant keeping the server's THINCLIENT
+#[rstest]
+#[case::v8(CapabilitySet::V8 { flags: CapabilitiesV8Flags::SMALL_CACHE })]
+#[case::v8_1(CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::SMALL_CACHE | CapabilitiesV81Flags::AVC420_ENABLED })]
+fn a_client_without_thinclient_gets_neither_thinclient_nor_a_dropped_small_cache(#[case] advertised: CapabilitySet) {
+    let handler = PreferredCapsHandler(vec![
+        CapabilitySet::V8_1 {
+            flags: CapabilitiesV81Flags::THIN_CLIENT
+                | CapabilitiesV81Flags::SMALL_CACHE
+                | CapabilitiesV81Flags::AVC420_ENABLED,
+        },
+        CapabilitySet::V8 {
+            flags: CapabilitiesV8Flags::THIN_CLIENT | CapabilitiesV8Flags::SMALL_CACHE,
+        },
+    ]);
+    assert_eq!(confirm_on_the_wire(Box::new(handler), advertised.clone()), advertised);
+}
+
+// oracle: spec MS-RDPEGFX §3.3.1.4 (THINCLIENT or SMALL_CACHE in the confirm caps the bitmap cache at 16 MB)
+#[rstest]
+#[case::v8(CapabilitySet::V8 { flags: CapabilitiesV8Flags::THIN_CLIENT })]
+#[case::v8_1(CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::THIN_CLIENT })]
+#[case::v8_with_small_cache(CapabilitySet::V8 { flags: CapabilitiesV8Flags::THIN_CLIENT | CapabilitiesV8Flags::SMALL_CACHE })]
+#[case::v8_1_with_small_cache(CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::THIN_CLIENT | CapabilitiesV81Flags::SMALL_CACHE })]
+#[case::v8_small_cache_alone(CapabilitySet::V8 { flags: CapabilitiesV8Flags::SMALL_CACHE })]
+#[case::v8_1_small_cache_alone(CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::SMALL_CACHE })]
+fn a_confirmed_thinclient_or_small_cache_is_reported_as_a_small_cache(#[case] advertised: CapabilitySet) {
+    let (server, _sent) = server_after_advertising(Box::new(TestHandler::new()), advertised);
+    assert!(server.codec_capabilities().small_cache);
 }
 
 #[test]
@@ -483,9 +645,12 @@ fn mixed_frame_server(caps: CapabilitySet) -> (GraphicsPipelineServer, u16) {
 }
 
 fn decode_drained_pdus(server: &mut GraphicsPipelineServer) -> Vec<GfxPdu> {
+    decode_pdus(&server.drain_output())
+}
+
+fn decode_pdus(messages: &[DvcMessage]) -> Vec<GfxPdu> {
     let mut decompressor = Decompressor::new();
-    server
-        .drain_output()
+    messages
         .iter()
         .map(|message| {
             let encoded = encode_vec(message.as_ref()).expect("encode DVC message");

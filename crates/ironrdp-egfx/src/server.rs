@@ -972,9 +972,9 @@ pub struct CodecCapabilities {
     /// [2.2.3.9]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/8d489900-e903-4778-bb83-691c5ab719d5
     /// [2.2.3.10]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/ba94595b-04de-4fbd-8ee4-89d8ff8f5cf1
     pub avc420_in_mixed_frames: bool,
-    /// The bitmap cache is constrained to 16 MB and 4,096 slots ([MS-RDPEGFX] 3.3.1.4)
+    /// The bitmap cache is constrained to 16 MB and 4,096 slots, not 100 MB and 25,600 slots ([MS-RDPEGFX] 3.3.1.4)
     ///
-    /// Set by `SMALL_CACHE`, and by version 10.3, which constrains the cache without a flag.
+    /// Set by `SMALL_CACHE`, by `THINCLIENT` in versions 8 and 8.1, and by version 10.3, which has no flag for it.
     ///
     /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
     pub small_cache: bool,
@@ -986,18 +986,19 @@ impl CodecCapabilities {
     /// Extract codec capabilities from a capability set
     fn from_capability_set(cap: &CapabilitySet) -> Self {
         match cap {
+            // MS-RDPEGFX 3.3.1.4 caps the bitmap cache at 16 MB when the confirm holds THINCLIENT or SMALL_CACHE.
             CapabilitySet::V8 { flags } => Self {
                 avc420: false,
                 avc444: false,
                 avc420_in_mixed_frames: false,
-                small_cache: flags.contains(CapabilitiesV8Flags::SMALL_CACHE),
+                small_cache: flags.intersects(CapabilitiesV8Flags::SMALL_CACHE | CapabilitiesV8Flags::THIN_CLIENT),
                 thin_client: flags.contains(CapabilitiesV8Flags::THIN_CLIENT),
             },
             CapabilitySet::V8_1 { flags } => Self {
                 avc420: flags.contains(CapabilitiesV81Flags::AVC420_ENABLED),
                 avc444: false,
                 avc420_in_mixed_frames: false,
-                small_cache: flags.contains(CapabilitiesV81Flags::SMALL_CACHE),
+                small_cache: flags.intersects(CapabilitiesV81Flags::SMALL_CACHE | CapabilitiesV81Flags::THIN_CLIENT),
                 thin_client: flags.contains(CapabilitiesV81Flags::THIN_CLIENT),
             },
             CapabilitySet::V10 { flags } | CapabilitySet::V10_2 { flags } => Self {
@@ -1078,12 +1079,31 @@ fn negotiate_capabilities(client_caps: &[CapabilitySet], server_caps: &[Capabili
     None
 }
 
-/// Intersect positive flags while preserving the client AVC decoder constraint.
+/// Intersect positive flags while preserving the client's THINCLIENT and AVC decoder constraints.
 fn intersect_flags(client: &CapabilitySet, server: &CapabilitySet) -> CapabilitySet {
     match (client, server) {
-        (CapabilitySet::V8 { flags: cf }, CapabilitySet::V8 { flags: sf }) => CapabilitySet::V8 { flags: *cf & *sf },
+        // A client's THINCLIENT, and the SMALL_CACHE it sent beside it, are kept whatever the server's set holds.
+        // Both cap the bitmap cache at 16 MB (MS-RDPEGFX 3.3.1.4), and a client that sent both may look for SMALL_CACHE
+        // in the confirm.
+        (CapabilitySet::V8 { flags: cf }, CapabilitySet::V8 { flags: sf }) => {
+            let thin_client = if cf.contains(CapabilitiesV8Flags::THIN_CLIENT) {
+                CapabilitiesV8Flags::THIN_CLIENT | CapabilitiesV8Flags::SMALL_CACHE
+            } else {
+                CapabilitiesV8Flags::empty()
+            };
+            CapabilitySet::V8 {
+                flags: (*cf & *sf) | (*cf & thin_client),
+            }
+        }
         (CapabilitySet::V8_1 { flags: cf }, CapabilitySet::V8_1 { flags: sf }) => {
-            CapabilitySet::V8_1 { flags: *cf & *sf }
+            let thin_client = if cf.contains(CapabilitiesV81Flags::THIN_CLIENT) {
+                CapabilitiesV81Flags::THIN_CLIENT | CapabilitiesV81Flags::SMALL_CACHE
+            } else {
+                CapabilitiesV81Flags::empty()
+            };
+            CapabilitySet::V8_1 {
+                flags: (*cf & *sf) | (*cf & thin_client),
+            }
         }
         (CapabilitySet::V10 { flags: cf }, CapabilitySet::V10 { flags: sf }) => CapabilitySet::V10 {
             flags: (*cf & *sf) | (*cf & CapabilitiesV10Flags::AVC_DISABLED),
