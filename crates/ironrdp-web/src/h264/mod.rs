@@ -3,7 +3,8 @@
 //! WebCodecs returns pictures through a callback, so the decoder is asynchronous
 //! ([`H264Decoder::submit`]): the planes of each picture are copied out in the background, queued,
 //! and announced to the session loop, which then polls the graphics pipeline.
-//! The pipeline converts the planes to RGB with the transform MS-RDPEGFX specifies.
+//! The pipeline converts the planes to RGB with the transform MS-RDPEGFX specifies, and combines
+//! the two views of an AVC444 update from them.
 //!
 //! The JS objects are not `Send`, which [`H264Decoder`] must be, so they live in a thread-local
 //! registry and [`WebCodecsDecoder`] only holds its key; callbacks find their decoder there too.
@@ -62,6 +63,12 @@ extern "C" {
 
     #[wasm_bindgen(method, getter, js_class = "VideoFrame", js_name = visibleRect)]
     fn visible_rect(this: &JsVideoFrame) -> Option<Object>;
+
+    #[wasm_bindgen(method, getter, js_class = "VideoFrame", js_name = codedWidth)]
+    fn coded_width(this: &JsVideoFrame) -> u32;
+
+    #[wasm_bindgen(method, getter, js_class = "VideoFrame", js_name = codedHeight)]
+    fn coded_height(this: &JsVideoFrame) -> u32;
 
     #[wasm_bindgen(method, getter, js_class = "VideoFrame")]
     fn timestamp(this: &JsVideoFrame) -> f64;
@@ -342,7 +349,7 @@ impl Registered {
     /// budget, and allocates the buffer for its planes.
     fn prepare_copy(&mut self, frame: &JsVideoFrame, number: u64) -> DecoderResult<PlaneCopy> {
         let format = self.supported_format(frame)?;
-        let rect = visible_rect(frame)?;
+        let rect = copy_rect(frame)?;
         let options = copy_options(&rect);
         let bytes = copy_size(frame, &options, &rect)?;
         let expand_range = stream::is_yuv420_format(&format) && self.expands_range(frame, number);
@@ -414,14 +421,27 @@ impl Registered {
     }
 }
 
-struct VisibleRect {
+/// The part of a picture copied out: from the visible rectangle's top left corner to the coded
+/// picture's right and bottom edges.
+struct CopyRect {
     x: u32,
     y: u32,
     width: u16,
     height: u16,
 }
 
-fn visible_rect(frame: &JsVideoFrame) -> DecoderResult<VisibleRect> {
+/// The rectangle of `frame` to copy, past its visible rectangle to the coded picture's edges.
+///
+/// An AVC444 auxiliary view packs chroma rows in the macroblock rows the coded picture pads a
+/// surface to ([MS-RDPEGFX] 3.3.8.3.2): for a 1080-row surface, rows 1080 to 1087 carry chroma of
+/// rows 1073 to 1079. A stream whose SPS crops the picture to the surface hides them from the
+/// visible rectangle. Rows and columns past the surface paint nothing.
+///
+/// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
+// UNTESTED: that a browser copies a rectangle past the visible one; WebCodecs allows any within
+// the coded rectangle. Checked in Chrome on Windows against Windows Server 2025's AVC444 streams;
+// no native test runs WebCodecs.
+fn copy_rect(frame: &JsVideoFrame) -> DecoderResult<CopyRect> {
     let rect = frame
         .visible_rect()
         .ok_or_else(|| DecoderError::msg("a VideoFrame without a visible rectangle"))?;
@@ -433,23 +453,35 @@ fn visible_rect(frame: &JsVideoFrame) -> DecoderResult<VisibleRect> {
     ) else {
         return Err(DecoderError::msg("an unreadable VideoFrame visible rectangle"));
     };
+    // The coded picture holds the visible rectangle, so this widens it, unless a browser reports
+    // otherwise, when the visible rectangle is copied.
+    let width = frame
+        .coded_width()
+        .checked_sub(x)
+        .filter(|&coded| width <= coded)
+        .unwrap_or(width);
+    let height = frame
+        .coded_height()
+        .checked_sub(y)
+        .filter(|&coded| height <= coded)
+        .unwrap_or(height);
     let side = |pixels: u32| {
         u16::try_from(pixels)
             .ok()
             .filter(|&side| 0 < side && u32::from(side) <= MAX_PICTURE_SIDE)
     };
-    let (Some(visible_width), Some(visible_height)) = (side(width), side(height)) else {
+    let (Some(copy_width), Some(copy_height)) = (side(width), side(height)) else {
         return Err(DecoderError::msg(format!("a {width}x{height} picture")));
     };
-    Ok(VisibleRect {
+    Ok(CopyRect {
         x,
         y,
-        width: visible_width,
-        height: visible_height,
+        width: copy_width,
+        height: copy_height,
     })
 }
 
-fn copy_options(rect: &VisibleRect) -> Object {
+fn copy_options(rect: &CopyRect) -> Object {
     let copy_rect = Object::new();
     set(&copy_rect, "x", &JsValue::from(rect.x));
     set(&copy_rect, "y", &JsValue::from(rect.y));
@@ -460,7 +492,7 @@ fn copy_options(rect: &VisibleRect) -> Object {
     options
 }
 
-fn copy_size(frame: &JsVideoFrame, options: &Object, rect: &VisibleRect) -> DecoderResult<u32> {
+fn copy_size(frame: &JsVideoFrame, options: &Object, rect: &CopyRect) -> DecoderResult<u32> {
     let size = frame
         .allocation_size(options)
         .map_err(|e| DecoderError::msg(format!("VideoFrame.allocationSize: {e:?}")))?;
@@ -715,5 +747,11 @@ impl H264Decoder for WebCodecsDecoder {
     fn discard_pending(&mut self) {
         debug!("Discarding the pending pictures of the WebCodecs H.264 decoder");
         with_registered(self.id, Registered::discard_pending);
+    }
+
+    // Chrome returns I420 or NV12 planes; a browser that returns RGB pictures instead, as Firefox
+    // on macOS does, gets AVC444's main view painted as returned.
+    fn submit_returns_yuv420(&self) -> bool {
+        true
     }
 }

@@ -2600,9 +2600,8 @@ async fn connect(
 
     let mut dynamic_channels = DrdynvcClient::new();
     if !legacy_graphics {
-        // Without an H.264 decoder every version is offered with AVC off. With one, AVC444 needs
-        // pictures decoded synchronously, which WebCodecs does not, so the pipeline filters out the
-        // sets that imply it, leaving V8.1 with AVC420.
+        // Without an H.264 decoder every version is offered with AVC off. With one, every version
+        // is offered: WebCodecs pictures come back as YUV planes, which AVC444 is combined from.
         let gfx = match h264 {
             Some((codec, tx)) => {
                 let budget = crate::h264::SessionBudget::new();
