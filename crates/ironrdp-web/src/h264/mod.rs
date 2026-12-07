@@ -313,7 +313,8 @@ impl Registered {
     }
 
     fn flush(&mut self) {
-        self.drive_stream(|stream, sink| stream.flush(sink));
+        let now = now();
+        self.drive_stream(|stream, sink| stream.flush(sink, now));
     }
 
     fn reset(&mut self) {
@@ -328,7 +329,7 @@ impl Registered {
 
     /// Handles a picture the `VideoDecoder` output: starts copying its planes, or drops it.
     fn output(&mut self, frame: JsVideoFrame) {
-        self.stream.on_output();
+        self.stream.on_output(now());
         match stream::picture_number(frame.timestamp()) {
             Some(number) if self.pictures.awaits(self.pictures.generation, number) => self.start_copy(frame, number),
             _ => frame.close_frame(),

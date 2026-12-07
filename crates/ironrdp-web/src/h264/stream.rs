@@ -32,6 +32,10 @@ const MAX_OUTSTANDING_CHUNKS: u32 = 8;
 /// Upper bound on the chunks given to the `VideoDecoder` in one call, so a replay spreads over turns.
 const MAX_CHUNKS_PER_TURN: u32 = 4;
 
+/// How lately a `VideoDecoder` that output a picture counts as working through its chunks, so a
+/// flush the graphics pipeline asks for is not made ([`Stream::flush`]).
+const BUSY_DECODER: Duration = Duration::from_millis(100);
+
 /// How long a replay may make no progress while the `VideoDecoder` is full before it is given up.
 /// A replay that keeps progressing slowly is bounded by the graphics pipeline's own deadline instead.
 const REPLAY_STALL: Duration = Duration::from_secs(1);
@@ -141,6 +145,8 @@ pub(crate) struct Stream {
     requested: Option<Config>,
     /// The `VideoDecoder` failed or was flushed, so its next chunk must be a key chunk.
     key_required: bool,
+    /// When the `VideoDecoder` last output a picture.
+    last_output_at: Option<MonotonicInstant>,
     /// `None` once a bound was passed, until the next IDR picture is given.
     history: Option<History>,
     queue: VecDeque<Queued>,
@@ -170,6 +176,7 @@ impl Stream {
             open: None,
             requested: None,
             key_required: false,
+            last_output_at: None,
             history: None,
             queue: VecDeque::new(),
             outstanding: 0,
@@ -399,23 +406,38 @@ impl Stream {
         self.decoder_generation
     }
 
-    /// Records that the `VideoDecoder` output a picture, live or replayed.
-    pub(crate) fn on_output(&mut self) {
+    /// Records that the `VideoDecoder` output a picture, live or replayed, at `now`.
+    pub(crate) fn on_output(&mut self, now: MonotonicInstant) {
         self.outstanding = self.outstanding.saturating_sub(1);
         self.outputs += 1;
+        self.last_output_at = Some(now);
     }
 
     /// Asks the `VideoDecoder` to output what it holds, when it holds something.
     ///
     /// During a replay, a flush would start the replay over, so it is made once the live chunk
     /// the replay leads to is given.
+    /// After a flush WebCodecs needs a key chunk, so the stream since the last IDR picture is given
+    /// again. A flush is not made when the decoder output a picture within [`BUSY_DECODER`] of
+    /// `now`: it is working through its chunks, as when a busy page delays its callbacks, rather
+    /// than holding one back, and the replay would only add to its work. Nor is it made past the
+    /// history bound, when no replay is possible and the decoder would wait for the server's next
+    /// IDR picture, which Windows sends a minute apart or more; a picture held back is left to the
+    /// graphics pipeline's deadline instead.
     /// Returns the pictures that will never come out, on a failure.
-    pub(crate) fn flush(&mut self, sink: &mut dyn Sink) -> Vec<u64> {
+    pub(crate) fn flush(&mut self, sink: &mut dyn Sink, now: MonotonicInstant) -> Vec<u64> {
         if let Some(replay) = self.replay.as_mut() {
             replay.flush_deferred = true;
             return Vec::new();
         }
         if self.open.is_none() || self.outstanding == 0 {
+            return Vec::new();
+        }
+        let busy = self
+            .last_output_at
+            .is_some_and(|at| now.duration_since(at) < BUSY_DECODER);
+        if busy || self.history.is_none() {
+            debug!(busy, "Not flushing the H.264 decoder");
             return Vec::new();
         }
         self.flush_now(sink)
@@ -993,7 +1015,7 @@ mod tests {
             }
             per_pump.push(given);
             for _ in 0..given {
-                stream.on_output();
+                stream.on_output(at(0));
             }
         }
     }
@@ -1018,13 +1040,13 @@ mod tests {
         give_held(&mut stream, &mut sink, 10);
         sink.requests.clear();
 
-        stream.flush(&mut sink);
+        stream.flush(&mut sink, at(1000));
         stream.submit(&mut sink, &delta(), 11).expect("delta after the flush");
         let first = drain(&mut stream, &mut sink);
         let first_requests = core::mem::take(&mut sink.requests);
         give_held(&mut stream, &mut sink, 12);
         sink.requests.clear();
-        stream.flush(&mut sink);
+        stream.flush(&mut sink, at(1000));
         stream
             .submit(&mut sink, &delta(), 13)
             .expect("delta after another flush");
@@ -1061,16 +1083,16 @@ mod tests {
             .expect("delta behind a full decoder");
         stream.submit(&mut sink, &key_tagged(9), 9).expect("IDR behind it");
         for _ in 0..8 {
-            stream.on_output();
+            stream.on_output(at(0));
             stream.pump(&mut sink, at(0));
         }
         give_held(&mut stream, &mut sink, 10);
-        stream.on_output();
-        stream.on_output();
+        stream.on_output(at(0));
+        stream.on_output(at(0));
         sink.chunks.clear();
 
-        stream.flush(&mut sink);
-        stream.on_output();
+        stream.flush(&mut sink, at(1000));
+        stream.on_output(at(0));
         stream
             .submit(&mut sink, &delta_tagged(11), 11)
             .expect("delta after the flush");
@@ -1093,9 +1115,9 @@ mod tests {
         for _ in 0..3 {
             stream.pump(sink, now);
         }
-        stream.flush(sink);
+        stream.flush(sink, at(1000));
         for _ in 0..8 {
-            stream.on_output();
+            stream.on_output(at(0));
         }
         for _ in 0..3 {
             stream.pump(sink, now);
@@ -1111,10 +1133,10 @@ mod tests {
         replay_behind_a_full_decoder(&mut stream, &mut sink, 0, at(0));
         sink.requests.clear();
 
-        let lost = stream.flush(&mut sink);
+        let lost = stream.flush(&mut sink, at(1000));
         let during = sink.requests.clone();
         for _ in 0..8 {
-            stream.on_output();
+            stream.on_output(at(0));
         }
         stream.pump(&mut sink, at(150));
 
@@ -1132,9 +1154,9 @@ mod tests {
         replay_behind_a_full_decoder(&mut stream, &mut sink, 0, at(0));
         sink.requests.clear();
 
-        stream.flush(&mut sink);
+        stream.flush(&mut sink, at(1000));
         let early = [150, 999].map(|milliseconds| stream.pump(&mut sink, at(milliseconds)));
-        stream.on_output();
+        stream.on_output(at(0));
         stream.pump(&mut sink, at(1500));
 
         assert!(early.iter().all(Vec::is_empty));
@@ -1225,9 +1247,10 @@ mod tests {
         assert_eq!(given, 8);
     }
 
-    // oracle: mutant replay history kept past its bounds
+    // oracle: mutant replay history kept past its bounds, or a stream past them flushed, which leaves
+    // it waiting for the server's next IDR picture
     #[wasm_bindgen_test]
-    fn a_stream_past_the_history_bound_waits_for_an_idr_after_a_flush() {
+    fn a_stream_past_the_history_bound_is_not_flushed() {
         let mut sink = Recorder::default();
         let mut stream = Stream::new("avc1.42E01F");
         stream.submit(&mut sink, &key(), 0).expect("IDR");
@@ -1239,13 +1262,36 @@ mod tests {
         give_held(&mut stream, &mut sink, 301);
         sink.requests.clear();
 
-        stream.flush(&mut sink);
+        let flushed = stream.flush(&mut sink, at(1000));
         stream.submit(&mut sink, &delta(), 302).expect("queued");
-        let lost = stream.pump(&mut sink, at(0));
+        let lost = stream.pump(&mut sink, at(1000));
 
-        assert_eq!(lost, [302]);
-        assert_eq!(sink.requests, ["flush", "close"]);
-        assert!(stream.submit(&mut sink, &delta(), 303).is_err());
+        assert!(flushed.is_empty());
+        assert!(lost.is_empty());
+        assert_eq!(sink.requests, ["delta 302"]);
+        assert!(stream.submit(&mut sink, &delta(), 303).is_ok());
+    }
+
+    /// A decoder that output a picture lately is working through its chunks, as when a busy page
+    /// delays its callbacks, so the graphics pipeline's flush is not made; once it has been quiet
+    /// for a while, it is.
+    // oracle: mutant a busy decoder flushed, starting it over from the IDR picture each time a picture is late
+    #[wasm_bindgen_test]
+    fn a_decoder_that_output_lately_is_not_flushed() {
+        let mut sink = Recorder::default();
+        let mut stream = Stream::new("avc1.42E01F");
+        stream.submit(&mut sink, &key(), 0).expect("IDR");
+        drain(&mut stream, &mut sink);
+        give_held(&mut stream, &mut sink, 1);
+        sink.requests.clear();
+
+        let busy = stream.flush(&mut sink, at(50));
+        let while_busy = core::mem::take(&mut sink.requests);
+        stream.flush(&mut sink, at(150));
+
+        assert!(busy.is_empty());
+        assert!(while_busy.is_empty(), "{while_busy:?}");
+        assert_eq!(sink.requests, ["flush"]);
     }
 
     // oracle: mutant oversized access units accepted, the IDR one cloned first
