@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.3.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-dvc-com-plugin-v0.3.0...ironrdp-dvc-com-plugin-v0.3.1)] - 2026-12-07
+
+### <!-- 1 -->Features
+
+- Map native client capabilities ([#2615](https://github.com/Devolutions/IronRDP/issues/2615)) ([1d3503ef1e](https://github.com/Devolutions/IronRDP/commit/1d3503ef1e61dc7ff7d0a9acfb7b179eb9d8c8f7)) 
+
+  Wire mstscax settings for VMConnect, credential protection, KDC proxy,
+  UDP, USB redirection, and DVC plug-ins to existing client capabilities.
+  
+  Preserve RPC credential and UDP policies. Reject RPC VMConnect and USB
+  settings, and explicit Kerberos settings for native current-user
+  VMConnect, when those paths cannot honor them. Remote Credential Guard
+  disables automatic reconnect. Live UDP state, USB mutation, registry
+  add-in discovery, and MsRdpEx object handoff remain unsupported.
+  
+  Keep plugin DLL loading behind the existing opt-in and absolute
+  local-path policy. Prefer explicit KDC proxies over the gateway
+  fallback.
+  
+  ---------
+
+
+
 ## [[0.3.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-dvc-com-plugin-v0.2.0...ironrdp-dvc-com-plugin-v0.3.0)] - 2026-10-27
 
 ### <!-- 7 -->Build

@@ -6,6 +6,249 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.11.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-pdu-v0.11.0...ironrdp-pdu-v0.11.1)] - 2026-12-07
+
+### <!-- 0 -->Security
+
+- Withhold licensing secrets from Debug output ([#2344](https://github.com/Devolutions/IronRDP/issues/2344)) ([5c4dcfa7b1](https://github.com/Devolutions/IronRDP/commit/5c4dcfa7b1160a64ec0578f71c947b3bce5982ef)) 
+
+  The licensing PDUs derived Debug, so a log at the debug or trace level
+  printed the premaster secret, the MAC salt and license keys, the client
+  and server randoms, the encrypted HWID, the platform challenge and its
+  response, and the license itself, as the server sent it, byte by byte;
+  also the user and machine names the client announces. Such a log can't
+  be handed to anyone.
+  
+  Those fields now print as their length only (`<48 bytes withheld>`), in
+  Debug implementations of their own. The server certificate's material
+  (chain, modulus, signature) is public but prints the same way, for a
+  different reason: a derived Debug writes its kilobytes as a decimal list
+  that buries the rest of the exchange, while the lengths tell the key
+  size and the chain's shape. What tells an exchange apart stays: the
+  security and license headers (message type, flags, version, size), the
+  product and scope, the public exponent, error codes and state
+  transitions. The connector also logs the Server License Request, the
+  client's reply to it, and the error message that ends an exchange
+  without one at the debug level, as it already did the later PDUs, so
+  that a debug log shows the whole exchange.
+
+- Accept server redirections with PDU version 1 ([#2495](https://github.com/Devolutions/IronRDP/issues/2495)) ([8fa6bdea82](https://github.com/Devolutions/IronRDP/commit/8fa6bdea82f28b27dd39e86d5cd6d80a99685077)) 
+
+  MS-RDPBCGR 2.2.13.3.1 requires the PDUVersion of the Enhanced Security
+  Server Redirection PDU to be zero, and IronRDP rejected any other value.
+  FreeRDP-based servers such as gnome-remote-desktop send it with version
+  1, so IronRDP could not follow their redirections, including the
+  gnome-remote-desktop remote-login handover.
+  
+  FreeRDP writes every Share Control header through one function that sets
+  the version 1 bit (`type | 0x10`) whatever the PDU type, and its server
+  redirection goes through that same path. FreeRDP's own client keeps only
+  the type bits when reading the header, so the mismatch never shows
+  between FreeRDP peers.
+  
+  The decoder now accepts version 0 or 1 for the redirection PDU. Every
+  other Share Control PDU still requires version 1, which a new test
+  checks. IronRDP still sends version 0, as the specification requires.
+  
+  🤖 Generated with [Claude Code](https://claude.com/claude-code)
+  
+  I tested this change against gnome-remote-desktop. Together with
+  implementing redirection with RDSTLS passwords (will become a separate
+  pullrequest), I could connect to a gnome-remote-desktop server.
+
+### <!-- 1 -->Features
+
+- Add client name and keyboard layout ([#2424](https://github.com/Devolutions/IronRDP/issues/2424)) ([24abb00fbb](https://github.com/Devolutions/IronRDP/commit/24abb00fbb8406ad838e0d96a818dd45b40d6b07)) 
+
+  The web client always announced itself as `ironrdp-web` and sent
+  keyboard layout 0, so every browser session showed the same client name
+  on the server, and the server always chose its own default input locale.
+  
+  `client_name` replaces the name in the client core data and in device
+  redirection; an empty name is ignored. The client core data keeps the
+  first 15 UTF-16 code units of the name and 31 of the IME file name, and
+  its encoder now drops a high surrogate that either cut would leave
+  unpaired. `keyboard_layout` takes a Windows input locale identifier,
+  such as 0x409, and sends it in both the client core data and the client
+  Input Capability Set, which should carry the same value; 0 keeps the
+  server's default, and a value that is not a 32-bit unsigned integer is
+  logged and ignored. `iron-remote-desktop-rdp` exports `clientName` and
+  `keyboardLayout`.
+
+- Add RDP session replay web component stack ([#1216](https://github.com/Devolutions/IronRDP/issues/1216)) ([0eb2d9d6b7](https://github.com/Devolutions/IronRDP/commit/0eb2d9d6b75221a0b6ff26d5c8a34febeac766a7)) 
+
+  Add browser playback of recorded RDP sessions through a
+  protocol-agnostic Svelte player, an RDP WASM backend, and a demo with
+  local-file and HTTP range data sources. Consumers provide the
+  recordings; this does not add a recording mechanism.
+  
+  Replay requires post-decryption Fast-Path captures. The HTTP demo
+  validates its index and bounds range requests and playback fetches.
+  
+  ---------
+
+- Follow server redirections through RDSTLS ([#2498](https://github.com/Devolutions/IronRDP/issues/2498)) ([90d07834c6](https://github.com/Devolutions/IronRDP/commit/90d07834c674981cb35b50ad3e8634cf978825cb)) 
+
+  A Server Redirection PDU that sets LB_PASSWORD_IS_PK_ENCRYPTED carries a
+  password only the target server can decrypt, so it cannot authenticate
+  CredSSP, and the client ended the connection. Brokers such as
+  gnome-remote-desktop's send their redirections this way.
+  
+  The client now reconnects to the target through RDSTLS (MS-RDPBCGR
+  2.2.17). It presents the RedirectionGuid, the user name and domain of
+  the redirection, and the encrypted password. It also turns on auto-logon
+  for that connection, as FreeRDP does.
+  
+  - `ironrdp-pdu` adds the RDSTLS version 1 Capabilities, password
+  Authentication Request and Authentication Response PDUs, which also join
+  the fuzzing oracles.
+  - `ClientConnector::with_rdstls_redirection` requests PROTOCOL_RDSTLS
+  and PROTOCOL_SSL only. If the server selects RDSTLS, the connector runs
+  the exchange. If it selects TLS, the connection goes on without RDSTLS.
+  Either way, the encrypted password is also the Client Info password
+  cookie. A refused authentication is reported as
+  `ConnectorErrorKind::Rdstls` with the server's result code.
+  - The target accepts the encrypted password only once. A retry or resize
+  reconnection after an RDSTLS hop therefore starts again from the first
+  server, which redirects again with a fresh password, and carries no
+  auto-reconnect cookie from the target session.
+  - RDSTLS does not tie the password to the server key, so the target
+  certificate must match the TargetCertificate of the redirection
+  (MS-RDPBCGR 5.4.5.3.1). On a mismatch, the connection ends before the
+  password is sent, both directly and through RDCleanPath. Other
+  redirections only log a mismatch.
+  - An RDSTLS redirection is refused before the client connects to the
+  target if it has no RedirectionGuid or no TargetCertificate, or if the
+  client uses smart card credentials.
+  
+  This needs #2495 to work with gnome-remote-desktop. With these two
+  changes I can successfully connect to gnome-remote-desktop.
+  The untested parts are mostly, because there is no server part yet. I'm
+  not sure if the server part should be provided at the same time or if
+  it's ok like this.
+  
+  ---------
+
+### <!-- 4 -->Bug Fixes
+
+- Read the DWT variant from REGION flags ([#2085](https://github.com/Devolutions/IronRDP/issues/2085)) ([43d75cd48e](https://github.com/Devolutions/IronRDP/commit/43d75cd48e8f2dee6ffa6388346dc53790fc7bb8)) 
+
+  The Progressive decoder chose the DWT variant from bit 0 of the
+  RFX_PROGRESSIVE_CONTEXT flags. MS-RDPEGFX 2.2.4.2.1.4 defines that bit
+  as RFX_SUBBAND_DIFFING; the variant is bit 0 of each
+  RFX_PROGRESSIVE_REGION's flags (RFX_DWT_REDUCE_EXTRAPOLATE,
+  2.2.4.2.1.5). Tiles decoded correctly only while a server set both bits
+  to the same value.
+  
+  Each REGION now selects its own variant. The decoder kept the CONTEXT
+  value only for this choice, so its per-surface fallback and the
+  MissingBlock("CONTEXT") error are removed; CONTEXT is optional per
+  2.2.4.2.1.4. A stream without CONTEXT for an unseen codec context now
+  decodes instead of failing.
+
+- Size logon info names in UTF-16 bytes ([#2377](https://github.com/Devolutions/IronRDP/issues/2377)) ([26f7e4c0c8](https://github.com/Devolutions/IronRDP/commit/26f7e4c0c8ac7929048062f899e6ab62f1dbc82c)) 
+
+  `TS_LOGON_INFO` and `TS_LOGON_INFO_VERSION_2` declare each name's size
+  in bytes of UTF-16, including the null terminator (MS-RDPBCGR
+  2.2.10.1.1.1 and 2.2.10.1.1.2). The encoder counted UTF-8 bytes, so a
+  non-ASCII name got the wrong size. In Version 2 those sizes are how a
+  reader finds each name, so a wrong domain size also misplaced the user
+  name.
+  
+  Version 1 also cut a long name short while declaring its full size,
+  which this crate's decoder rejects. The encoder now returns an error for
+  a name that doesn't fit. Version 2 gets the same limits although the
+  spec sets none, because this crate's decoder and FreeRDP's both apply
+  them.
+  
+  Nothing in the workspace sends these structures yet.
+
+- Write EncryptedHWID as BB_DATA_BLOB ([#2386](https://github.com/Devolutions/IronRDP/issues/2386)) ([0f4f0026d2](https://github.com/Devolutions/IronRDP/commit/0f4f0026d285b9c22e5115ffb1b836d30bf9149c)) 
+
+  Client License Information carries its encrypted hardware ID in a
+  BB_DATA_BLOB: That's the type MS-RDPBCGR 2.2.1.12.1.2 lists for this
+  message, and the one in the MS-RDPELE 4.3 sample. The encoder wrote
+  BB_ENCRYPTED_DATA_BLOB, so ClientLicenseInfo::decode, which expects the
+  right type, rejected the encoder's own output.
+  
+  A client sending a stored license now writes the type the sample shows.
+  FreeRDP's server expects BB_ENCRYPTED_DATA_BLOB there, but on a mismatch
+  it only logs an error and continues.
+
+- Tolerate under-declared VRDP pointer PDU ([#1536](https://github.com/Devolutions/IronRDP/issues/1536)) ([6cdd9cc206](https://github.com/Devolutions/IronRDP/commit/6cdd9cc206e8753b8462e0d045639215cc1bfb91)) 
+
+  VirtualBox's VRDP server declares `totalLength` as 24 (the Share Control
+  Header, Share Data Header, 4-byte `TS_POINTER_PDU` prefix, and leading
+  2-byte `xorBpp` field) on complete slow-path pointer shape updates,
+  omitting the `TS_COLORPOINTERATTRIBUTE` structure and mask bytes.
+  Rejecting that mismatch in `ShareControlHeader::decode`, or splitting
+  the MCS user data at byte 24 as concatenated Share Control PDUs in
+  `x224::Processor`, drops the session on the first pointer shape update.
+  
+  Accept `totalLength = 24` on uncompressed `ShareDataPdu::Pointer` PDUs
+  when `decode_slow_path_pointer` decodes a Color or New pointer attribute
+  that consumes the entire payload (allowing the optional 1-byte trailing
+  `pad` field specified in MS-RDPBCGR 2.2.9.1.1.4.4 and 2.2.9.1.1.4.5). In
+  `x224::Processor`, gate the single-pointer check on
+  `VRDP_POINTER_DECLARED_LENGTH` across `&data[offset..]` before splitting
+  concatenated Share Control PDUs; a self-consistent 24-byte Cached
+  Pointer PDU followed by another PDU still splits normally because
+  `Cached` is not a pointer shape attribute and trailing PDU bytes fail
+  the complete-pointer check.
+
+- Accept FreeRDP's combined window support level ([#2570](https://github.com/Devolutions/IronRDP/issues/2570)) ([0da9d48ecc](https://github.com/Devolutions/IronRDP/commit/0da9d48eccb560a8cab1e27cf527ddacdcb7aabf)) 
+
+  FreeRDP servers, including the WSLg compositor, send a Window List
+  capability set whose wndSupportLevel is TS_WINDOW_LEVEL_SUPPORTED |
+  TS_WINDOW_LEVEL_SUPPORTED_EX (3). MS-RDPERP lists only 0, 1 and 2, so
+  the client failed the capability exchange, while mstsc connects.
+  
+  Decode 3 as the extended level and keep rejecting any other value.
+  
+  🤖 Generated with [Claude Code](https://claude.com/claude-code)
+  
+  ---------
+
+- Ignore channel name bytes after the null terminator ([#2643](https://github.com/Devolutions/IronRDP/issues/2643)) ([e8dc29ad3b](https://github.com/Devolutions/IronRDP/commit/e8dc29ad3bb7c109abb38ae985cdbbf68e4eab16)) 
+
+  RemoteApp sessions with msrdc never got a RAIL handshake. A static
+  channel name is null-terminated (MS-RDPBCGR 2.2.1.3.4.1), but msrdc
+  sometimes fills the rest of the 8 bytes with leftovers: it sent
+  `rail\0\02\0`. `ChannelName` compared all 8 bytes, so that channel
+  matched no processor, got no channel ID and never started.
+  
+  ## Changes
+  
+  - `ChannelName::new` clears every byte after the first null, so names
+  compare by their characters only. A new invariant on `ChannelName`
+  records this.
+  - `ChannelName::from_static` refuses, at compile time in const contexts,
+  a name with a non-null byte after its terminator. That keeps the
+  invariant for borrowed names too.
+  
+  ## Testing
+  
+  - New test in `ironrdp-testsuite-core` (pdu gcc): a client network data
+  block with the name `rail\0\02\0` decodes to a channel equal to `rail`
+  with only nulls after it.
+  - The 3262 core testsuite tests and the 423 `ironrdp-pdu` tests pass on
+  master. clippy and fmt are clean.
+  - End to end: with this change, the WSLg Rust compositor
+  (ironrdp-server) started RAIL with WSLg's msrdc.
+  
+  🤖 Generated with [Claude Code](https://claude.com/claude-code)
+  
+  ---------
+
+- Reject out-of-range Progressive encoder inputs ([#2627](https://github.com/Devolutions/IronRDP/issues/2627)) ([4a8058580e](https://github.com/Devolutions/IronRDP/commit/4a8058580e1968e0a0894ff292c39cafbbac9c26)) 
+
+  The RemoteFX Progressive wire types accept values on encode that the
+  specification forbids, most of which the decoder in the same file
+  refuses. This adds the checks on encode, as Quant::encode already has
+  them for the classic RemoteFX table.
+
+
+
 ## [[0.11.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-pdu-v0.10.0...ironrdp-pdu-v0.11.0)] - 2026-10-27
 
 ### <!-- 0 -->Security
