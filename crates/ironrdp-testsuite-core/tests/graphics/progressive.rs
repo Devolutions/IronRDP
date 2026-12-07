@@ -1,6 +1,10 @@
 use ironrdp_graphics::dwt_extrapolate::band_layout;
-use ironrdp_graphics::progressive::{decode_first_pass, encode_first_pass, rgba_to_ycbcr, samples_to_fixed_point};
+use ironrdp_graphics::progressive::{
+    TileState, decode_first_pass, encode_first_pass, rgba_to_ycbcr, samples_to_fixed_point,
+};
 use ironrdp_pdu::codecs::rfx::progressive::ComponentCodecQuant;
+
+use super::dwt::ENCODED_DWT;
 
 /// Real-valued lifting of [MS-RDPRFX] Figure 6 for one reduce-extrapolate pass.
 /// A 64-sample input first gets a 65th sample, 2 * IC64 - IC63, as [MS-RDPEGFX] [3.2.8.1.2.2] extrapolates it.
@@ -63,6 +67,74 @@ fn real_reduce_extrapolate_dwt(tile: &[i16; 4096]) -> Vec<f64> {
         );
     }
     out
+}
+
+const TILE_RGBA_LEN: usize = 64 * 64 * 4;
+
+fn le_i16_values(bytes: &[u8]) -> impl Iterator<Item = i16> + '_ {
+    bytes.chunks_exact(2).map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+}
+
+/// Real-valued inverse lifting of MS-RDPRFX Figure 14 for one reduce-extrapolate pass.
+/// The last pass first gets a zero 32nd high-pass value and drops the 65th sample it then makes, as MS-RDPEGFX
+/// 3.3.8.2.2 describes.
+fn real_unlift(low: &[f64], high: &[f64]) -> Vec<f64> {
+    let mut h = high.to_vec();
+    if low.len() > high.len() + 1 {
+        h.push(0.0);
+    }
+    let last = h.len() - 1;
+    let even: Vec<f64> = (0..low.len())
+        .map(|n| low[n] - (h[n.saturating_sub(1)] + h[n.min(last)]) / 2.0)
+        .collect();
+    let mut x = Vec::with_capacity(2 * low.len());
+    for (n, &sample) in even.iter().enumerate() {
+        x.push(sample);
+        if let Some(&next) = even.get(n + 1) {
+            x.push(2.0 * h[n] + (sample + next) / 2.0);
+        }
+    }
+    x.truncate(low.len() + high.len());
+    x
+}
+
+/// The three-level reduce-extrapolate inverse DWT in real arithmetic, from coefficients in the band order of
+/// [`band_layout`] to a 64x64 tile.
+#[expect(clippy::similar_names, reason = "hl, lh, hh and ll are the sub-band names")]
+fn real_reduce_extrapolate_idwt(coefficients: &[f64]) -> Vec<f64> {
+    let mut buffer = coefficients.to_vec();
+    let bands = band_layout();
+    for level in (0..3).rev() {
+        let hl = bands[3 * level];
+        let (low, high, start) = (hl.height, hl.width, hl.offset);
+        let size = low + high;
+        let block = &buffer[start..start + size * size];
+        let (hl_band, rest) = block.split_at(low * high);
+        let (lh_band, rest) = rest.split_at(high * low);
+        let (hh_band, ll_band) = rest.split_at(high * high);
+
+        let l_rows: Vec<Vec<f64>> = ll_band
+            .chunks_exact(low)
+            .zip(hl_band.chunks_exact(high))
+            .map(|(l, h)| real_unlift(l, h))
+            .collect();
+        let h_rows: Vec<Vec<f64>> = lh_band
+            .chunks_exact(low)
+            .zip(hh_band.chunks_exact(high))
+            .map(|(l, h)| real_unlift(l, h))
+            .collect();
+
+        let mut tile = vec![0.0; size * size];
+        for column in 0..size {
+            let l: Vec<f64> = l_rows.iter().map(|row| row[column]).collect();
+            let h: Vec<f64> = h_rows.iter().map(|row| row[column]).collect();
+            for (row, value) in real_unlift(&l, &h).into_iter().enumerate() {
+                tile[row * size + column] = value;
+            }
+        }
+        buffer.splice(start..start + size * size, tile);
+    }
+    buffer
 }
 
 const fn uniform_quant(value: u8) -> ComponentCodecQuant {
@@ -338,5 +410,179 @@ fn no_tile_in_range_can_saturate_the_finest_quantization() {
             "{name}: the largest coefficient reaches only {}",
             wire_values[worst]
         );
+    }
+}
+
+#[test]
+fn a_tile_is_reconstructed_within_a_level_of_the_sample_decoder() {
+    // oracle: spec MS-RDPRFX §4.2.4.3 (the sample tile's dequantized sub-bands, whose 11.5 dump ENCODED_DWT holds, and
+    // their 12.4 reconstruction in §4.2.4.3.3.7, the precision RDP 8.1 decodes at; with zero Cb and Cr every channel
+    // is the Y sample plus 128, §3.1.8.2.5).
+    //
+    // The sub-bands come from the 11.5 dump because the 12.4 dump of LH2 lists only 248 of its 256 values; every 12.4
+    // value the document gives is half its 11.5 one, so both carry the same whole coefficients.
+    let reconstructed = include_bytes!("../../test_data/graphics/rfx_sample/y_reconstructed_12_4.bin");
+
+    let mut tile = TileState::new();
+    for (coefficient, dumped) in tile.coefficients[0].iter_mut().zip(ENCODED_DWT) {
+        *coefficient = dumped / 32;
+    }
+
+    let mut pixels = [0u8; TILE_RGBA_LEN];
+    tile.reconstruct_to_rgba(&mut pixels);
+
+    for (index, (pixel, sample)) in pixels.chunks_exact(4).zip(le_i16_values(reconstructed)).enumerate() {
+        let expected = (i32::from(sample) + 128 * 16).clamp(0, 255 * 16);
+        for channel in &pixel[..3] {
+            let error = (i32::from(*channel) * 16 - expected).abs();
+            // Rounding to a whole level costs up to 8, and the document's inverse rounds its lifting steps differently
+            // from this decoder's, which costs one more.
+            assert!(
+                error <= 9,
+                "sample {index}: got {channel}, the document has {expected}/16"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_reduce_extrapolate_tile_keeps_the_halves_of_the_inverse_dwt() {
+    // oracle: spec MS-RDPEGFX §3.3.8.2.2 and MS-RDPRFX §3.1.8.2.4 (with every high-pass coefficient zero, Figure 14
+    // leaves each even sample at its low-pass value and puts each odd sample midway between its neighbours, so
+    // over three levels one LL3 coefficient spreads into a tent which falls to zero 8 pixels away).
+    const PEAK: i32 = 10;
+    const CENTRE: i32 = 32;
+
+    let ll3 = band_layout()[9];
+    let mut tile = TileState::new();
+    tile.use_reduce_extrapolate = true;
+    tile.coefficients[0][ll3.offset + 4 * ll3.width + 4] = i16::try_from(PEAK).unwrap();
+
+    let mut pixels = [0u8; TILE_RGBA_LEN];
+    tile.reconstruct_to_rgba(&mut pixels);
+
+    for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+        let row = i32::try_from(index / 64).unwrap();
+        let column = i32::try_from(index % 64).unwrap();
+        let weight = (8 - (row - CENTRE).abs()).max(0) * (8 - (column - CENTRE).abs()).max(0);
+        // The tent is PEAK * weight / 64 above the gray of a zero sample.
+        let expected = 128 * 64 + PEAK * weight;
+        for channel in &pixel[..3] {
+            let error = (i32::from(*channel) * 64 - expected).abs();
+            // Rounding to a whole level costs up to 32.
+            assert!(
+                error <= 32,
+                "row {row} column {column}: got {channel}, expected {expected}/64"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_full_contrast_tile_corner_survives_the_reduce_extrapolate_round_trip() {
+    // oracle: property round-trip (at a scale of 1 the coefficients and the pixels are each rounded once, which costs
+    // at most a level on these tiles).
+    //
+    // MS-RDPEGFX §3.2.8.1.2.2 lets the extrapolated 65th coefficient lie outside the pixel range.
+    // With 127 in the corner sample and the one diagonal to it and -128 in the two beside it, the level-1 corner of the
+    // transform is 4 * 127 + 2 * 128 + 2 * 128 + 127 = 1147, nine times the sample range, which an i16 carrying five
+    // fractional bits can't hold, so this guards the 12.4 precision on both sides.
+    // decode_first_pass already dequantizes and reconstruct_to_rgba dequantizes again, which changes nothing only
+    // because every factor here is 6.
+    let checkerboard: [i16; 4096] =
+        core::array::from_fn(|index| if (index / 64 + index % 64) % 2 == 0 { 127 } else { -128 });
+    let mut corner = [0i16; 4096];
+    for (index, sample) in [
+        (62 * 64 + 62, 127),
+        (62 * 64 + 63, -128),
+        (63 * 64 + 62, -128),
+        (63 * 64 + 63, 127),
+    ] {
+        corner[index] = sample;
+    }
+
+    for (name, samples) in [("checkerboard", checkerboard), ("corner", corner)] {
+        let mut work = samples;
+        let mut encoded = vec![0u8; 65536];
+        let length = encode_first_pass(
+            &mut work,
+            &mut encoded,
+            &uniform_quant(6),
+            &ComponentCodecQuant::LOSSLESS,
+            true,
+        )
+        .unwrap();
+
+        let mut tile = TileState::new();
+        tile.use_reduce_extrapolate = true;
+        let mut sign = [0i8; 4096];
+        decode_first_pass(
+            &encoded[..length],
+            &uniform_quant(6),
+            &ComponentCodecQuant::LOSSLESS,
+            true,
+            &mut tile.coefficients[0],
+            &mut sign,
+        )
+        .unwrap();
+
+        let mut pixels = [0u8; TILE_RGBA_LEN];
+        tile.reconstruct_to_rgba(&mut pixels);
+
+        for (index, (pixel, sample)) in pixels.chunks_exact(4).zip(samples).enumerate() {
+            let expected = i32::from(sample) + 128;
+            for channel in &pixel[..3] {
+                let error = (i32::from(*channel) - expected).abs();
+                assert!(error <= 1, "{name} sample {index}: got {channel}, expected {expected}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_coarsely_quantized_tile_corner_saturates_instead_of_wrapping() {
+    // oracle: reference real_reduce_extrapolate_idwt (MS-RDPRFX §3.1.8.2.4 Figure 14 in exact arithmetic on the bands
+    // of MS-RDPEGFX §3.3.8.2.2; every coefficient here dequantizes to a multiple of 512, so the exact tile is in whole
+    // levels and the decoder has to show it).
+    //
+    // These are the nine coefficients IronRDP's encoder writes for one full-contrast tile at factor 15 on every band,
+    // the largest MS-RDPEGFX §2.2.4.2.1.5.2 allows: Three in HL1's extrapolated row, two in LH1's extrapolated column,
+    // the last of HL2, LH2 and HH2, and the LL3 corner.
+    // The inverse stores 2048 levels at the level-1 corner, 32768 at 12.4 and one past an i16, so a wrapping decoder
+    // shows pixel (62, 63) at 255 and (63, 63) at 0 instead of 32 and 255.
+    let mut tile = TileState::new();
+    tile.use_reduce_extrapolate = true;
+    tile.base_quant[0] = uniform_quant(15);
+    for (index, coefficient) in [
+        (992, 1),
+        (993, 1),
+        (1000, -1),
+        (1088, -1),
+        (1187, -1),
+        (3278, -1),
+        (3550, -1),
+        (3806, 1),
+        (4095, 1),
+    ] {
+        tile.coefficients[0][index] = coefficient;
+    }
+
+    let mut pixels = [0u8; TILE_RGBA_LEN];
+    tile.reconstruct_to_rgba(&mut pixels);
+
+    let dequantized: Vec<f64> = tile.coefficients[0]
+        .iter()
+        .map(|&coefficient| f64::from(coefficient) * 512.0)
+        .collect();
+    let exact = real_reduce_extrapolate_idwt(&dequantized);
+    for (index, (pixel, sample)) in pixels.chunks_exact(4).zip(exact).enumerate() {
+        let expected = (sample + 128.0).clamp(0.0, 255.0);
+        for channel in &pixel[..3] {
+            let error = (f64::from(*channel) - expected).abs();
+            assert!(
+                error < 0.5,
+                "sample {index}: got {channel}, exact arithmetic gives {expected}"
+            );
+        }
     }
 }

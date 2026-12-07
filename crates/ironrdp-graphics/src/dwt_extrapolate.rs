@@ -100,6 +100,8 @@ pub fn band_layout() -> [BandInfo; 10] {
 ///
 /// Reconstructs the tile in-place in `buffer`. Both slices must have at least
 /// 4096 elements.
+/// Every value it stores saturates at the `i16` limits instead of wrapping: The Progressive decoder runs it on 12.4
+/// fixed-point samples, where a tile quantized with factor 15 on every band can reach past them at a band corner.
 ///
 /// # Panics
 ///
@@ -175,16 +177,17 @@ fn update(x: i16x8, h_prev: i16x8, h_next: i16x8) -> i16x8 {
     x + average(h_prev, h_next)
 }
 
-/// Inverse of [`update`]: The even sample under low-pass sample `l`.
+/// Inverse of [`update`]: The even sample under low-pass sample `l`, saturating at the `i16` limits.
 #[inline]
 fn inverse_update(l: i16x8, h_prev: i16x8, h_next: i16x8) -> i16x8 {
-    l - average(h_prev, h_next)
+    l.saturating_sub(average(h_prev, h_next))
 }
 
 /// Inverse of [`predict`]: The odd sample under high-pass sample `h`, between even samples `x0` and `x2`.
+/// Adding `h` twice saturates exactly where `average(x0, x2) + 2 * h` leaves the `i16` range.
 #[inline]
 fn inverse_predict(h: i16x8, x0: i16x8, x2: i16x8) -> i16x8 {
-    average(x0, x2) + (h << 1)
+    h.saturating_add(h.saturating_add(average(x0, x2)))
 }
 
 /// Lanes that [`samples_of_parity`] keeps to take the even samples.

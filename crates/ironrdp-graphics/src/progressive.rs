@@ -112,7 +112,7 @@ pub fn decode_first_pass(
     decode_first_pass_to_dwtq(data, prog_quant, use_reduce_extrapolate, coefficients, sign)?;
 
     // Apply base dequantization only after the progressive reconstruction.
-    dequantize_component_ccq(coefficients, base_quant, use_reduce_extrapolate);
+    dequantize_component_ccq(coefficients, base_quant, use_reduce_extrapolate, 0);
 
     Ok(())
 }
@@ -422,15 +422,19 @@ pub fn encode_first_pass(
     crate::rlgr::encode(EntropyAlgorithm::Rlgr1, coefficients, output)
 }
 
-/// Fractional bits a sample carries through the reduce-extrapolate forward DWT.
+/// Fractional bits a sample carries through the reduce-extrapolate forward DWT and through either inverse DWT.
 ///
 /// MS-RDPRFX [3.1.8.1.3] Color Conversion (RGB to YCbCr) gives the transform real-valued samples, and every lifting
 /// step halves, so a transform which keeps whole numbers drops detail at each step.
-/// MS-RDPRFX [4.2.4.3] Inverse Quantization/DWT says Microsoft RDP 7.1 and 8.0 run the inverse DWT on 11.5 fixed-point
-/// integers and RDP 8.1 on 12.4.
+/// MS-RDPRFX [4.2.4.3] Inverse Quantization/DWT says Microsoft RDP 7.1 and 8.0 run the inverse DWT and the color
+/// conversion on 11.5 fixed-point integers and RDP 8.1 on 12.4.
 /// This is 12.4, because MS-RDPEGFX [3.2.8.1.2.2] Reduce-Extrapolate Method lets the extrapolated 65th coefficient
-/// lie outside the pixel range, and in two dimensions the level-1 corner reaches nine times the sample range, which
-/// overflows an `i16` at 11.5.
+/// lie outside the pixel range, and in two dimensions the forward transform's level-1 corner reaches nine times the
+/// sample range, which overflows an `i16` at 11.5.
+/// For tiles of 8-bit samples quantized with factors up to 13 on every band, every value either inverse DWT stores
+/// fits an `i16` at 12.4 too, and the base tables of the Microsoft protocol test suite's encoder go no higher than 10.
+/// Past that, the reduce-extrapolate inverse can reach the limit at a tile corner, and it saturates there; for the
+/// original-DWT inverse no bound decides, and a search over full-contrast tiles found at most 1024 levels at factor 15.
 ///
 /// [3.1.8.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/b550d1b5-f7d9-4a0c-9141-b3dca9d7f525
 /// [4.2.4.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/140ad8fb-24fb-4170-a0d0-7cfab9eac8b3
@@ -629,11 +633,17 @@ pub fn rgba_to_ycbcr(pixels: &[u8], y_out: &mut [i16], cb_out: &mut [i16], cr_ou
 /// Each band is multiplied by `2^(quant_value - 6)` and rounded. Uses
 /// `for_band()` to map band indices to quant values, which handles the
 /// progressive nibble ordering.
-fn dequantize_component_ccq(coefficients: &mut [i16], quant: &ComponentCodecQuant, use_reduce_extrapolate: bool) {
+/// The coefficients come out with `fraction_bits` fractional bits, which the same shift adds.
+fn dequantize_component_ccq(
+    coefficients: &mut [i16],
+    quant: &ComponentCodecQuant,
+    use_reduce_extrapolate: bool,
+    fraction_bits: u8,
+) {
     let bands = get_band_layout(use_reduce_extrapolate);
 
     for (band_idx, band) in bands.iter().enumerate() {
-        let q = quant.for_band(band_idx);
+        let q = quant.for_band(band_idx) + fraction_bits;
         let start = band.offset;
         let end = start + band.count();
 
@@ -737,20 +747,26 @@ fn clamp_u8(value: i64) -> u8 {
     value.clamp(0, 255) as u8
 }
 
-/// ITU-R BT.601 YCbCr to RGB with 16-bit fixed point.
+/// ITU-R BT.601 YCbCr to RGB with 16-bit fixed-point coefficients, from samples carrying [`SAMPLE_FRACTION_BITS`]
+/// fractional bits.
+/// The descale rounds a half up, which matches the sample image of MS-RDPRFX 4.2.4.4 Inverse Color Conversion more
+/// closely than truncating does.
 ///
 /// The samples come off the wire and can reach the full i16 range, where
 /// the fixed-point products overflow i32. Widening keeps the arithmetic
 /// exact for every input a tile can hold, and `clamp_u8` still bounds the
 /// result.
 fn ycbcr_to_rgb(y: i16, cb: i16, cr: i16) -> [u8; 3] {
-    let y = i64::from(y) + 128;
+    let shift = 16 + u32::from(SAMPLE_FRACTION_BITS);
+    let half = 1i64 << (shift - 1);
+
+    let y = (i64::from(y) + (128 << SAMPLE_FRACTION_BITS)) << 16;
     let cb = i64::from(cb);
     let cr = i64::from(cr);
 
-    let r = y + ((cr * 91881 + 32768) >> 16);
-    let g = y - ((cb * 22554 + cr * 46802 + 32768) >> 16);
-    let b = y + ((cb * 116130 + 32768) >> 16);
+    let r = (y + cr * 91881 + half) >> shift;
+    let g = (y - cb * 22554 - cr * 46802 + half) >> shift;
+    let b = (y + cb * 116130 + half) >> shift;
 
     [clamp_u8(r), clamp_u8(g), clamp_u8(b)]
 }
@@ -1068,9 +1084,9 @@ impl TileState {
 
     /// Reconstruct the tile to spatial domain and write RGBA pixels.
     ///
-    /// Applies base dequantization and inverse DWT to each component, then
-    /// YCbCr-to-RGB color conversion. The pixel buffer receives 64x64 RGBA
-    /// pixels (16384 bytes).
+    /// Applies base dequantization and inverse DWT to each component, then YCbCr-to-RGB color conversion, with the
+    /// samples in 12.4 fixed point in between.
+    /// The pixel buffer receives 64x64 RGBA pixels (16384 bytes).
     ///
     /// # Panics
     ///
@@ -1086,9 +1102,9 @@ impl TileState {
         let mut temp = [0i16; COEFFICIENTS_PER_COMPONENT];
 
         // The progressive state remains in DecDwtQ form until all refinements are applied.
-        dequantize_component_ccq(&mut y_buf, &self.base_quant[0], self.use_reduce_extrapolate);
-        dequantize_component_ccq(&mut cb_buf, &self.base_quant[1], self.use_reduce_extrapolate);
-        dequantize_component_ccq(&mut cr_buf, &self.base_quant[2], self.use_reduce_extrapolate);
+        for (buffer, quant) in [&mut y_buf, &mut cb_buf, &mut cr_buf].into_iter().zip(&self.base_quant) {
+            dequantize_component_ccq(buffer, quant, self.use_reduce_extrapolate, SAMPLE_FRACTION_BITS);
+        }
 
         // Inverse DWT.
         if self.use_reduce_extrapolate {
@@ -1096,6 +1112,9 @@ impl TileState {
             crate::dwt_extrapolate::decode(&mut cb_buf, &mut temp);
             crate::dwt_extrapolate::decode(&mut cr_buf, &mut temp);
         } else {
+            // UNTESTED: This inverse wraps rather than saturates, so at 12.4 every value it stores must fit an i16.
+            // That's proven for factors up to 13 on every band, while at 14 and 15 only a search backs it (at most
+            // 1024 levels), so check it again before carrying more fractional bits or quantizing this path harder.
             let mut dwt_temp = [0i16; COEFFICIENTS_PER_COMPONENT];
             crate::dwt::decode(&mut y_buf, &mut dwt_temp);
             crate::dwt::decode(&mut cb_buf, &mut dwt_temp);
@@ -2509,7 +2528,7 @@ mod tests {
             hh1: 0,
         };
 
-        dequantize_component_ccq(&mut coefficients, &quant, false);
+        dequantize_component_ccq(&mut coefficients, &quant, false, 0);
 
         // HL1: scale 2^(8 - 6) = 4 -> 10 * 4 = 40
         assert_eq!(coefficients[0], 40);
@@ -2572,7 +2591,7 @@ mod tests {
             coefficients[0] = input;
 
             quantize_component_ccq(&mut coefficients, &quant, false);
-            dequantize_component_ccq(&mut coefficients, &quant, false);
+            dequantize_component_ccq(&mut coefficients, &quant, false, 0);
 
             assert_eq!(coefficients[0], input, "factor {factor}");
         }
@@ -2596,7 +2615,7 @@ mod tests {
         coefficients[0] = 7;
         coefficients[1] = -7;
 
-        dequantize_component_ccq(&mut coefficients, &quant, false);
+        dequantize_component_ccq(&mut coefficients, &quant, false, 0);
 
         assert_eq!(coefficients[0], 4);
         assert_eq!(coefficients[1], -3);
@@ -2743,8 +2762,13 @@ mod tests {
 
     #[test]
     fn ycbcr_to_rgb_handles_full_i16_range() {
+        // oracle: spec MS-RDPRFX §3.1.8.2.5 (Figure 15, on samples in 12.4 fixed point).
+        //
         // These products overflow i32: `cr * 91881` for |cr| > 23372,
         // `cb * 116130` for |cb| > 18492, and the `cb`/`cr` sum.
+        // A sample is 16 times its level, so green is Y / 16 + 128 - (0.343730 * Cb + 0.714401 * Cr) / 16, which is
+        // inside the range when all three samples are equal: -1920 + 2167.1, 2175.9 - 2167.0, -1122 + 1322.7 and
+        // 1378 - 1322.7.
         let cases: [(i16, i16, i16, [u8; 3]); 10] = [
             (0, 0, 0, [128, 128, 128]),
             (0, 0, i16::MAX, [255, 0, 128]),
@@ -2752,10 +2776,10 @@ mod tests {
             (0, i16::MAX, i16::MAX, [255, 0, 255]),
             (0, 0, i16::MIN, [0, 255, 128]),
             (0, i16::MIN, 0, [128, 255, 0]),
-            (i16::MIN, i16::MIN, i16::MIN, [0, 255, 0]),
-            (i16::MAX, i16::MAX, i16::MAX, [255, 0, 255]),
-            (-20000, -20000, -20000, [0, 255, 0]),
-            (20000, 20000, 20000, [255, 0, 255]),
+            (i16::MIN, i16::MIN, i16::MIN, [0, 247, 0]),
+            (i16::MAX, i16::MAX, i16::MAX, [255, 9, 255]),
+            (-20000, -20000, -20000, [0, 201, 0]),
+            (20000, 20000, 20000, [255, 55, 255]),
         ];
         for (y, cb, cr, expected) in cases {
             assert_eq!(ycbcr_to_rgb(y, cb, cr), expected, "y={y} cb={cb} cr={cr}");
@@ -2804,9 +2828,9 @@ mod tests {
             quantize_component_ccq(&mut y, &base_quant, false);
             quantize_component_ccq(&mut cb, &base_quant, false);
             quantize_component_ccq(&mut cr, &base_quant, false);
-            dequantize_component_ccq(&mut y, &base_quant, false);
-            dequantize_component_ccq(&mut cb, &base_quant, false);
-            dequantize_component_ccq(&mut cr, &base_quant, false);
+            dequantize_component_ccq(&mut y, &base_quant, false, 0);
+            dequantize_component_ccq(&mut cb, &base_quant, false, 0);
+            dequantize_component_ccq(&mut cr, &base_quant, false, 0);
 
             let mut tile = TileState::new();
             tile.coefficients = [y, cb, cr];
@@ -3281,7 +3305,7 @@ mod tests {
 
         // Quantize then dequantize
         quantize_component_ccq(&mut coefficients, &quant, false);
-        dequantize_component_ccq(&mut coefficients, &quant, false);
+        dequantize_component_ccq(&mut coefficients, &quant, false, 0);
 
         // Quantization is lossy, but the round-trip should be in the right ballpark.
         // Error bound per coefficient: at most 2^(quant_val-1) per quantization step
