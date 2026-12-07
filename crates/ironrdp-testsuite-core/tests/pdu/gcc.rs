@@ -8,6 +8,36 @@ use ironrdp_testsuite_core::network_data::*;
 use ironrdp_testsuite_core::security_data::*;
 use proptest::prelude::*;
 
+// oracle: spec MS-RDPBCGR 2.2.1.3.4.1, the name is null-terminated; msrdc was seen sending
+// `rail\0\02\0`, which then matched no static channel, so RemoteApp never started.
+#[test]
+fn channel_names_ignore_bytes_after_the_null_terminator() {
+    let mut buffer = vec![0x01, 0x00, 0x00, 0x00];
+    buffer.extend_from_slice(b"rail\0\x002\0");
+    buffer.extend_from_slice(&[0x00, 0x00, 0x80, 0xc0]);
+    let data = decode::<ClientNetworkData>(&buffer).unwrap();
+    let name = &data.channels[0].name;
+    assert_eq!(*name, ChannelName::from_static(b"rail\0\0\0\0"));
+    assert_eq!(name.as_bytes(), b"rail\0\0\0\0");
+}
+
+// oracle: mutant building a channel name from a string without clearing what follows an embedded
+// null, which then changes on the wire and no longer equals itself once decoded.
+#[test]
+fn channel_name_from_a_string_with_an_embedded_null_survives_the_wire() {
+    let name = ChannelName::from_utf8("rail\0x").unwrap();
+    assert_eq!(name, ChannelName::from_static(b"rail\0\0\0\0"));
+
+    let data = ClientNetworkData {
+        channels: vec![ChannelDef {
+            name: name.clone(),
+            options: ChannelOptions::INITIALIZED,
+        }],
+    };
+    let decoded = decode::<ClientNetworkData>(&encode_vec(&data).unwrap()).unwrap();
+    assert_eq!(decoded.channels[0].name, name);
+}
+
 #[test]
 fn from_buffer_correctly_parses_client_gcc_blocks_without_optional_data_blocks() {
     let buffer = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS_BUFFER;
