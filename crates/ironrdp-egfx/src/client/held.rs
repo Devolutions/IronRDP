@@ -67,8 +67,8 @@ pub(super) enum DecoderKey {
 
 /// A command held back behind an H.264 picture that is still decoding.
 pub(super) enum Held {
-    /// An AVC420 picture already submitted to its decoder.
-    Avc420(HeldPicture),
+    /// An H.264 update whose pictures were already submitted to its decoder.
+    Picture(HeldPicture),
     /// A command to apply once everything before it applied.
     Pdu(GfxPdu),
 }
@@ -76,17 +76,53 @@ pub(super) enum Held {
 pub(super) struct HeldPicture {
     pub(super) surface_id: u16,
     pub(super) decoder: DecoderKey,
-    pub(super) destination_rectangle: ExclusiveRectangle,
-    pub(super) region_rectangles: Vec<ExclusiveRectangle>,
-    /// `None` until the decoder returns the picture.
-    pub(super) frame: Option<DecoderResult<DecodedPicture>>,
+    pub(super) update: HeldUpdate,
+    /// What the decoder returned for each picture the update submitted, in submission order:
+    /// `None` until it returns that one.
+    /// INVARIANT: one entry for each picture `update` paints from, so at least one.
+    pub(super) frames: Vec<Option<DecoderResult<DecodedPicture>>>,
     pub(super) waiting_since: Option<MonotonicInstant>,
     pub(super) flushed: bool,
 }
 
+/// What a held H.264 update paints once its pictures are out.
+pub(super) enum HeldUpdate {
+    /// One AVC420 picture, painted within its region rectangles.
+    Avc420 {
+        destination_rectangle: ExclusiveRectangle,
+        region_rectangles: Vec<ExclusiveRectangle>,
+    },
+    /// The views of an AVC444 or AVC444v2 update, combined once both are out.
+    Avc444(Avc444Views),
+}
+
+/// The views an AVC444 or AVC444v2 update carries, each with the rectangles it updates.
+///
+/// Its pictures are the main view's, then the auxiliary view's, for those it carries.
+pub(super) struct Avc444Views {
+    pub(super) codec_id: Codec1Type,
+    pub(super) main: Option<Vec<ExclusiveRectangle>>,
+    pub(super) auxiliary: Option<Vec<ExclusiveRectangle>>,
+}
+
+impl Avc444Views {
+    fn rectangle_count(&self) -> usize {
+        self.main.iter().chain(&self.auxiliary).map(Vec::len).sum()
+    }
+}
+
 impl HeldPicture {
     fn rectangle_bytes(&self) -> usize {
-        self.region_rectangles.len() * size_of::<ExclusiveRectangle>()
+        let count = match &self.update {
+            HeldUpdate::Avc420 { region_rectangles, .. } => region_rectangles.len(),
+            HeldUpdate::Avc444(views) => views.rectangle_count(),
+        };
+        count * size_of::<ExclusiveRectangle>()
+    }
+
+    /// Whether the decoder returned every picture of the update.
+    pub(super) fn is_returned(&self) -> bool {
+        self.frames.iter().all(Option::is_some)
     }
 }
 
@@ -95,7 +131,7 @@ impl HeldPicture {
 pub(super) struct HeldQueue {
     /// INVARIANT: empty, or starts with the oldest picture not painted yet.
     pub(super) commands: VecDeque<Held>,
-    /// Held commands that end an H.264 stream, so AVC420 pictures arriving after one are held
+    /// Held commands that end an H.264 stream, so H.264 pictures arriving after one are held
     /// undecoded until it applies: their decoder resets first, and must not have pictures pending then.
     stream_ends: usize,
     /// H.264 updates held undecoded, as they arrived behind a stream end. A later update is held
@@ -118,25 +154,33 @@ struct PictureCharges {
 
 impl PictureCharges {
     fn hold(&mut self, picture: &HeldPicture) {
-        match &picture.frame {
+        picture.frames.iter().for_each(|frame| self.hold_frame(frame));
+    }
+
+    fn release(&mut self, picture: &HeldPicture) {
+        picture.frames.iter().for_each(|frame| self.release_frame(frame));
+    }
+
+    fn hold_frame(&mut self, frame: &Option<DecoderResult<DecodedPicture>>) {
+        match frame {
             None => self.pending += 1,
             Some(Ok(frame)) => self.returned_bytes += frame.allocated_bytes(),
             Some(Err(_)) => {}
         }
     }
 
-    fn release(&mut self, picture: &HeldPicture) {
-        match &picture.frame {
+    fn release_frame(&mut self, frame: &Option<DecoderResult<DecodedPicture>>) {
+        match frame {
             None => self.pending -= 1,
             Some(Ok(frame)) => self.returned_bytes -= frame.allocated_bytes(),
             Some(Err(_)) => {}
         }
     }
 
-    fn resolve(&mut self, picture: &mut HeldPicture, frame: DecoderResult<DecodedPicture>) {
-        self.release(picture);
-        picture.frame = Some(frame);
-        self.hold(picture);
+    fn resolve(&mut self, slot: &mut Option<DecoderResult<DecodedPicture>>, frame: DecoderResult<DecodedPicture>) {
+        self.release_frame(slot);
+        *slot = Some(frame);
+        self.hold_frame(slot);
     }
 }
 
@@ -166,13 +210,13 @@ impl HeldQueue {
     pub(super) fn push_picture(&mut self, picture: HeldPicture) {
         self.pictures.hold(&picture);
         self.command_bytes += picture.rectangle_bytes();
-        self.commands.push_back(Held::Avc420(picture));
+        self.commands.push_back(Held::Picture(picture));
     }
 
     pub(super) fn push_picture_front(&mut self, picture: HeldPicture) {
         self.pictures.hold(&picture);
         self.command_bytes += picture.rectangle_bytes();
-        self.commands.push_front(Held::Avc420(picture));
+        self.commands.push_front(Held::Picture(picture));
     }
 
     pub(super) fn push_command(&mut self, pdu: GfxPdu) {
@@ -189,7 +233,7 @@ impl HeldQueue {
     pub(super) fn pop_front(&mut self) -> Option<Held> {
         let command = self.commands.pop_front()?;
         match &command {
-            Held::Avc420(picture) => {
+            Held::Picture(picture) => {
                 self.pictures.release(picture);
                 self.command_bytes -= picture.rectangle_bytes();
             }
@@ -211,39 +255,42 @@ impl HeldQueue {
     pub(super) fn collect(&mut self, mut poll: impl FnMut(DecoderKey) -> Option<DecoderResult<DecodedPicture>>) {
         let mut exhausted = BTreeSet::new();
         for command in &mut self.commands {
-            let Held::Avc420(picture) = command else {
+            let Held::Picture(picture) = command else {
                 continue;
             };
-            if picture.frame.is_some() || exhausted.contains(&picture.decoder) {
+            if exhausted.contains(&picture.decoder) {
                 continue;
             }
-            match poll(picture.decoder) {
-                Some(frame) => self.pictures.resolve(picture, frame),
-                None => {
-                    exhausted.insert(picture.decoder);
+            for slot in picture.frames.iter_mut().filter(|frame| frame.is_none()) {
+                match poll(picture.decoder) {
+                    Some(frame) => self.pictures.resolve(slot, frame),
+                    None => {
+                        exhausted.insert(picture.decoder);
+                        break;
+                    }
                 }
             }
         }
     }
 
-    /// Sets the result of the oldest held picture, when it is pending.
+    /// Sets the result of the oldest pending picture of the oldest held update, when it is pending.
     pub(super) fn resolve_front(&mut self, frame: DecoderResult<DecodedPicture>) {
-        if let Some(Held::Avc420(picture)) = self.commands.front_mut()
-            && picture.frame.is_none()
+        if let Some(Held::Picture(picture)) = self.commands.front_mut()
+            && let Some(slot) = picture.frames.iter_mut().find(|frame| frame.is_none())
         {
-            self.pictures.resolve(picture, frame);
+            self.pictures.resolve(slot, frame);
         }
     }
 
     pub(super) fn front_pending_decoder(&self) -> Option<DecoderKey> {
         match self.commands.front() {
-            Some(Held::Avc420(picture)) if picture.frame.is_none() => Some(picture.decoder),
+            Some(Held::Picture(picture)) if !picture.is_returned() => Some(picture.decoder),
             _ => None,
         }
     }
 
     pub(super) fn front_wait_at_head(&mut self, now: MonotonicInstant) -> Duration {
-        let Some(Held::Avc420(picture)) = self.commands.front_mut() else {
+        let Some(Held::Picture(picture)) = self.commands.front_mut() else {
             return Duration::ZERO;
         };
         now.duration_since(*picture.waiting_since.get_or_insert(now))
@@ -251,7 +298,7 @@ impl HeldQueue {
 
     pub(super) fn mark_front_flushed(&mut self) -> bool {
         match self.commands.front_mut() {
-            Some(Held::Avc420(picture)) => !core::mem::replace(&mut picture.flushed, true),
+            Some(Held::Picture(picture)) => !core::mem::replace(&mut picture.flushed, true),
             _ => false,
         }
     }
@@ -260,7 +307,7 @@ impl HeldQueue {
         self.commands
             .iter()
             .filter_map(|command| match command {
-                Held::Avc420(picture) if picture.frame.is_none() => Some(picture.decoder),
+                Held::Picture(picture) if !picture.is_returned() => Some(picture.decoder),
                 _ => None,
             })
             .collect()
@@ -269,12 +316,14 @@ impl HeldQueue {
     /// Sets the result of the pending held pictures submitted to a decoder in `decoders`.
     pub(super) fn resolve_pending(&mut self, decoders: &BTreeSet<DecoderKey>, reason: &str) {
         for command in &mut self.commands {
-            if let Held::Avc420(picture) = command
-                && picture.frame.is_none()
-                && decoders.contains(&picture.decoder)
-            {
-                self.pictures
-                    .resolve(picture, Err(DecoderError::msg(reason.to_owned())));
+            let Held::Picture(picture) = command else {
+                continue;
+            };
+            if !decoders.contains(&picture.decoder) {
+                continue;
+            }
+            for slot in picture.frames.iter_mut().filter(|frame| frame.is_none()) {
+                self.pictures.resolve(slot, Err(DecoderError::msg(reason.to_owned())));
             }
         }
     }
