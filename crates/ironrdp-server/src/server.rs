@@ -5716,10 +5716,6 @@ impl RdpServer {
     /// Set Error Info PDU to a client that did not set it, so the two arms below
     /// that carry a disconnect reason drop the PDU (and just disconnect) when it
     /// is `false`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "private per-connection dispatch; the parameters are the connection's negotiated identifiers and transports"
-    )]
     async fn dispatch_server_events(
         &mut self,
         conn: &mut ConnectionDriver,
@@ -7241,10 +7237,6 @@ impl RdpServer {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "private per-connection dispatch; the parameters are the connection's negotiated identifiers and transports"
-    )]
     async fn handle_input_backlog(
         &mut self,
         conn: &mut ConnectionDriver,
@@ -7276,7 +7268,6 @@ impl RdpServer {
         Ok(())
     }
 
-    #[expect(clippy::too_many_arguments, reason = "adapter for activation backlog processing")]
     async fn handle_x224(
         &mut self,
         conn: &mut ConnectionDriver,
