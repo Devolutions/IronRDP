@@ -2367,6 +2367,21 @@ impl GraphicsPipelineHandler for AvcDisabledGraphicsPipelineHandler {
     }
 }
 
+/// The graphics pipeline's handler when the browser decodes H.264: the capability sets the pipeline
+/// offers by default, with version 10.7 without scaled maps, as without H.264
+/// ([`without_scaled_maps`]).
+struct H264GraphicsPipelineHandler;
+
+impl GraphicsPipelineHandler for H264GraphicsPipelineHandler {
+    fn capabilities(&self) -> Vec<CapabilitySet> {
+        NoopGraphicsPipelineHandler
+            .capabilities()
+            .into_iter()
+            .map(without_scaled_maps)
+            .collect()
+    }
+}
+
 /// `capability`, asking for unscaled surface maps if it is version 10.7 (`SCALEDMAP_DISABLE`,
 /// [MS-RDPEGFX] 2.2.3.10).
 ///
@@ -2557,7 +2572,7 @@ async fn connect(
                     });
                     Box::new(crate::h264::WebCodecsDecoder::new(codec, &budget, notify))
                 };
-                GraphicsPipelineClient::new(Box::new(NoopGraphicsPipelineHandler), Some(h264_decoder()))
+                GraphicsPipelineClient::new(Box::new(H264GraphicsPipelineHandler), Some(h264_decoder()))
                     .with_h264_decoder_factory(Box::new(move || Some(h264_decoder())))
             }
             None => graphics_pipeline_without_h264(),
@@ -3009,6 +3024,28 @@ mod tests {
             })
             .expect("version 10.7 is offered");
         assert!(v10_7.contains(CapabilitiesV107Flags::SCALEDMAP_DISABLE), "{v10_7:?}");
+    }
+
+    // oracle: spec MS-RDPEGFX §2.2.3.10 - SCALEDMAP_DISABLE asks for unscaled maps, whatever the
+    // AVC flags, so a client offering H.264 at version 10.7 needs it too
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn with_h264_version_10_7_asks_for_unscaled_surface_maps() {
+        use ironrdp_egfx::pdu::CapabilitiesV107Flags;
+
+        let capabilities = H264GraphicsPipelineHandler.capabilities();
+        let defaults = NoopGraphicsPipelineHandler.capabilities();
+
+        assert_eq!(capabilities.len(), defaults.len(), "{capabilities:?}");
+        let v10_7 = capabilities
+            .iter()
+            .find_map(|capability| match capability {
+                CapabilitySet::V10_7 { flags } => Some(*flags),
+                _ => None,
+            })
+            .expect("version 10.7 is offered");
+        assert!(v10_7.contains(CapabilitiesV107Flags::SCALEDMAP_DISABLE), "{v10_7:?}");
+        assert!(!v10_7.contains(CapabilitiesV107Flags::AVC_DISABLED), "{v10_7:?}");
     }
 
     // Test helpers
