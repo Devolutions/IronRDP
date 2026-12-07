@@ -18,14 +18,14 @@
 //! [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp
 //! [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use ironrdp::pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
 use ironrdp_core::WriteBuf;
 use ironrdp_pdu::input::fast_path::FastPathInputEvent;
 use ironrdp_pdu::window::{DesktopOrder, MonitoredDesktop, ShowState, WindowOrder, WindowOrderBody, WindowingOrder};
 use ironrdp_rail::pdu::{LocalMoveSizePdu, MinMaxInfoPdu};
-use tracing::{debug, warn};
+use tracing::{debug, trace, warn};
 
 use super::move_size::{LocalMoveSize, LocalMoves, ResizeMargins, RoutedInput, WindowRect};
 
@@ -36,6 +36,10 @@ const MAX_RETAINED_BYTES: usize = 256 * 1024 * 1024;
 /// Most windows tracked at once. A RemoteApp session reports a few dozen; past this a new window is
 /// refused, neither drawn nor listed, until others close.
 const MAX_WINDOWS: usize = 256;
+
+/// How many deleted windows the desktop remembers, to drop pixels that arrive after their Deleted
+/// order ([`RailDesktop::deleted_windows`]).
+const MAX_DELETED_WINDOWS: usize = 64;
 
 /// Most window rectangles kept for one window. A window ordered with more is drawn as their bounding
 /// box, as an unshaped window.
@@ -76,6 +80,12 @@ pub(crate) struct RailDesktop {
     /// pixels once: after an auto-reconnect it can map and fill a window's surface before the
     /// desktop order that discards the windows, which would otherwise leave the resent window blank.
     kept_surfaces: BTreeMap<u32, WindowSurface>,
+    /// The windows the server deleted last, oldest first, at most [`MAX_DELETED_WINDOWS`]. The
+    /// graphics pipeline delivers a window's pixels apart from the windowing orders, and later still
+    /// while an H.264 picture decodes, so pixels can arrive after the window's Deleted order. They
+    /// are dropped rather than bringing the window back, with no position, at the desktop's corner.
+    /// A window created again under the same ID leaves the list.
+    deleted_windows: VecDeque<u32>,
     /// RGBA8888, row-major, `width * height * 4` bytes: what the canvas shows.
     frame: Vec<u8>,
     /// Rectangles of `frame` to compose again, in desktop coordinates, clipped to the desktop.
@@ -211,6 +221,7 @@ impl RailDesktop {
             marker_window: None,
             retained_bytes: 0,
             kept_surfaces: BTreeMap::new(),
+            deleted_windows: VecDeque::new(),
             frame: Vec::new(),
             damage: Vec::new(),
             list_changed: false,
@@ -239,6 +250,7 @@ impl RailDesktop {
     fn clear_windows(&mut self) {
         self.windows.clear();
         self.kept_surfaces.clear();
+        self.deleted_windows.clear();
         self.retained_bytes = 0;
         self.forget_window_state();
     }
@@ -320,12 +332,18 @@ impl RailDesktop {
                 }
                 self.z_order.retain(|id| *id != order.window_id);
                 self.list_changed = true;
+                self.deleted_windows.retain(|id| *id != order.window_id);
+                if MAX_DELETED_WINDOWS <= self.deleted_windows.len() {
+                    self.deleted_windows.pop_front();
+                }
+                self.deleted_windows.push_back(order.window_id);
             }
             WindowOrderBody::State(state) => {
                 if !self.admits(order.window_id) {
                     return;
                 }
                 if order.is_new {
+                    self.deleted_windows.retain(|id| *id != order.window_id);
                     debug!(
                         window_id = order.window_id,
                         title = ?state.title,
@@ -515,6 +533,10 @@ impl RailDesktop {
         let Ok(window_id) = u32::try_from(window_id) else {
             return;
         };
+        if self.deleted_windows.contains(&window_id) {
+            trace!(window_id, "Pixels for a deleted RemoteApp window; dropped");
+            return;
+        }
         if !self.admits(window_id) {
             return;
         }
@@ -1282,6 +1304,46 @@ mod tests {
 
         assert_eq!(pixel(&desktop, 0, 0), BACKGROUND);
         assert_eq!(desktop.retained_bytes, 0);
+    }
+
+    /// Pixels that arrive after a window's Deleted order, as a picture still decoding when the window
+    /// closed does, neither bring the window back nor paint at the desktop's corner.
+    // oracle: mutant pixels for a deleted window creating a window with no position at the desktop origin
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn pixels_after_a_window_is_deleted_are_dropped() {
+        let mut desktop = RailDesktop::new(8, 8);
+        desktop.apply_orders(&[placed_at(1, 4, 4)]);
+        fill_surface(&mut desktop, 1, (2, 2), RED);
+        compose(&mut desktop);
+
+        desktop.apply_orders(&[deleted(1)]);
+        fill_surface(&mut desktop, 1, (2, 2), RED);
+        compose(&mut desktop);
+
+        assert_eq!(pixel(&desktop, 0, 0), BACKGROUND);
+        assert_eq!(pixel(&desktop, 4, 4), BACKGROUND);
+        assert!(!desktop.windows.contains_key(&1));
+        assert_eq!(desktop.retained_bytes, 0);
+    }
+
+    /// Windows reuses window IDs: a window created again under a deleted one's ID is drawn.
+    // oracle: mutant a deleted window's ID refusing the pixels of a window created again under it
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_window_created_again_under_a_deleted_id_is_drawn() {
+        let mut desktop = RailDesktop::new(8, 8);
+        desktop.apply_orders(&[placed_at(1, 4, 4), deleted(1)]);
+
+        let mut created = placed_at(1, 2, 2);
+        if let WindowingOrder::Window(order) = &mut created {
+            order.is_new = true;
+        }
+        desktop.apply_orders(&[created]);
+        fill_surface(&mut desktop, 1, (2, 2), RED);
+        compose(&mut desktop);
+
+        assert_eq!(pixel(&desktop, 2, 2), RED);
     }
 
     // oracle: spec MS-RDPERP §2.2.1.3.1.2.1 - WindowRects describe the window geometry in window coordinates.
