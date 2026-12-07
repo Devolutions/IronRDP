@@ -46,3 +46,78 @@ fn yuv420_planes_must_cover_the_picture() {
         "chroma planes one byte short"
     );
 }
+
+fn solid(width: u16, height: u16, luma: u8) -> Yuv420Frame {
+    let (chroma_width, chroma_height) = (usize::from(width.div_ceil(2)), usize::from(height.div_ceil(2)));
+    Yuv420Frame::new(
+        width,
+        height,
+        vec![luma; usize::from(width) * usize::from(height)],
+        usize::from(width),
+        vec![128; chroma_width * chroma_height],
+        vec![128; chroma_width * chroma_height],
+        chroma_width,
+    )
+    .expect("valid planes")
+}
+
+fn refill_with(frame: &mut Yuv420Frame, width: u16, height: u16, luma: u8) {
+    let (chroma_width, chroma_height) = (usize::from(width.div_ceil(2)), usize::from(height.div_ceil(2)));
+    frame
+        .refill(
+            width,
+            height,
+            &vec![luma; usize::from(width) * usize::from(height)],
+            usize::from(width),
+            &vec![128; chroma_width * chroma_height],
+            &vec![128; chroma_width * chroma_height],
+            chroma_width,
+        )
+        .expect("valid planes");
+}
+
+// oracle: mutant refill reallocates the planes of a same-sized picture
+#[test]
+fn refill_reuses_the_planes_of_a_same_sized_picture() {
+    let mut frame = solid(16, 8, 10);
+    let luma = frame.luma_row(0).expect("row").as_ptr();
+    let u = frame.u_row(0).expect("row").as_ptr();
+    let v = frame.v_row(0).expect("row").as_ptr();
+
+    refill_with(&mut frame, 16, 8, 99);
+
+    assert_eq!(frame.luma_row(0).expect("row").as_ptr(), luma);
+    assert_eq!(frame.u_row(0).expect("row").as_ptr(), u);
+    assert_eq!(frame.v_row(0).expect("row").as_ptr(), v);
+    assert!(frame.luma_row(7).expect("row").iter().all(|&y| y == 99));
+}
+
+// oracle: mutant refill keeps the previous dimensions or leaves stale rows
+#[test]
+fn refill_follows_a_resize_in_both_directions() {
+    let mut frame = solid(16, 8, 10);
+
+    refill_with(&mut frame, 32, 16, 20);
+    assert_eq!((frame.width(), frame.height()), (32, 16));
+    assert_eq!(frame.luma_row(15).expect("last row").len(), 32);
+    assert!(frame.luma_row(16).is_none());
+    assert_eq!(frame.u_row(7).expect("last chroma row").len(), 16);
+
+    refill_with(&mut frame, 8, 4, 30);
+    assert_eq!((frame.width(), frame.height()), (8, 4));
+    assert!(frame.luma_row(4).is_none());
+    assert!(frame.luma_row(3).expect("row").iter().all(|&y| y == 30));
+    assert!(frame.u_row(2).is_none());
+}
+
+// oracle: mutant refill writes before it validates
+#[test]
+fn refill_rejecting_planes_leaves_the_picture_unchanged() {
+    let mut frame = solid(4, 2, 10);
+
+    assert!(frame.refill(4, 2, &[0; 7], 4, &[0; 2], &[0; 2], 2).is_err());
+    assert!(frame.refill(4, 2, &[0; 8], 3, &[0; 2], &[0; 2], 2).is_err());
+
+    assert_eq!((frame.width(), frame.height()), (4, 2));
+    assert_eq!(frame.luma_row(1).expect("row"), &[10; 4]);
+}
