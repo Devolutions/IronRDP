@@ -3,6 +3,7 @@ use core::fmt;
 use core::net::{IpAddr, SocketAddr};
 #[cfg(feature = "egfx")]
 use core::num::NonZeroU32;
+use core::ops::ControlFlow;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 #[cfg(feature = "usb")]
@@ -1999,15 +2000,23 @@ fn next_probe<'a, S>(
 /// How long a redirected client has to close the connection before the server closes it.
 const REDIRECTION_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Why the client loop of an activation ended.
 #[derive(Debug, PartialEq)]
-enum RunState {
-    Continue,
+enum LoopExit {
     Disconnect,
     /// A Server Redirection PDU was sent: wait for the client to close the connection.
     Redirected,
+    /// The client is to run a Deactivation-Reactivation Sequence for a new desktop size.
     DeactivationReactivation {
         desktop_size: DesktopSize,
     },
+}
+
+/// A client that finished a Connection Finalization and was admitted, ready for its client loop.
+struct Activation {
+    result: AcceptorResult,
+    /// Whether the client logged on with a verified auto-reconnect cookie.
+    is_auto_reconnect: bool,
 }
 
 /// Which transport a connection ended up on after [`negotiate_and_authenticate`], carrying the framed stream in the
@@ -2502,18 +2511,18 @@ struct LogonNotificationRequest {
 /// What one turn of the client loop asks the driver to do: the session's outputs, in order, then the loop's own state.
 struct ConnectionIteration {
     outputs: Vec<ServerActiveStageOutput>,
-    state: RunState,
+    state: ControlFlow<LoopExit>,
 }
 
 impl ConnectionIteration {
     fn outputs(outputs: Vec<ServerActiveStageOutput>) -> Self {
         Self {
             outputs,
-            state: RunState::Continue,
+            state: ControlFlow::Continue(()),
         }
     }
 
-    fn state(state: RunState) -> Self {
+    fn state(state: ControlFlow<LoopExit>) -> Self {
         Self {
             outputs: Vec::new(),
             state,
@@ -3134,7 +3143,7 @@ impl RdpServer {
     }
 
     fn supports_auto_reconnect(&self) -> bool {
-        // A server with a connection binder refuses every auto-reconnect attempt in `client_accepted`, because the
+        // A server with a connection binder refuses every auto-reconnect attempt in `begin_activation`, because the
         // acceptor doesn't bind one, so it issues no cookie either.
         // A client that presented a cookie would be refused without being told why if it doesn't advertise error-info
         // support (MS-RDPBCGR 3.3.5.7.1), and would reconnect again at once.
@@ -3199,7 +3208,7 @@ impl RdpServer {
     /// Info PDU -- which means an EVICTED peer's cookie stays valid for one
     /// more rotation. Since `verify_auto_reconnect_cookie` accepts either
     /// slot, and a client presenting a valid ARC cookie skips
-    /// `credential_validator` (see `client_accepted`), an evicted peer could
+    /// `credential_validator` (see `begin_activation`), an evicted peer could
     /// silently resume without a real re-authorization check -- and, because
     /// re-authenticating via ARC needs no user interaction, do so reliably
     /// the moment `REPREEMPT_MAX_LOCKOUT` lifts.
@@ -4551,7 +4560,7 @@ impl RdpServer {
         writer: &mut impl FramedWrite,
         buffer: &mut Vec<u8>,
         mut encoder: UpdateEncoder,
-    ) -> ServerResult<(RunState, UpdateEncoder)> {
+    ) -> ServerResult<(ControlFlow<LoopExit>, UpdateEncoder)> {
         if let DisplayUpdate::Resize(desktop_size) = update {
             debug!(?desktop_size, "Display resize");
             encoder.set_desktop_size(desktop_size);
@@ -4562,7 +4571,10 @@ impl RdpServer {
                 .write_all(&deactivate_all)
                 .await
                 .map_err(|e| ServerError::io("write deactivate_all", e))?;
-            return Ok((RunState::DeactivationReactivation { desktop_size }, encoder));
+            return Ok((
+                ControlFlow::Break(LoopExit::DeactivationReactivation { desktop_size }),
+                encoder,
+            ));
         }
 
         let mut encoder_iter = encoder.update(update);
@@ -4584,7 +4596,7 @@ impl RdpServer {
             }
         }
 
-        Ok((RunState::Continue, encoder))
+        Ok((ControlFlow::Continue(()), encoder))
     }
 
     /// Queues the clipboard PDUs for `message`.
@@ -4817,7 +4829,7 @@ impl RdpServer {
         conn: &mut ConnectionDriver,
         events: &mut Vec<ServerEvent>,
         writer: &mut QueuedWriter<'_>,
-    ) -> ServerResult<RunState> {
+    ) -> ServerResult<ControlFlow<LoopExit>> {
         // Avoid wave messages queuing up and causing extra delay. When a
         // batch carries more than `WAVE_KEEP` waves, drop the OLDEST ones
         // and keep the most recent — playing stale audio just bakes the
@@ -4857,7 +4869,7 @@ impl RdpServer {
                 )
             {
                 *events = core::iter::once(event).chain(pending).collect();
-                return Ok(RunState::Continue);
+                return Ok(ControlFlow::Continue(()));
             }
             trace!(?event, "Dispatching");
             match event {
@@ -4981,7 +4993,7 @@ impl RdpServer {
                 ServerEvent::Quit(reason) => {
                     debug!("Got quit event: {reason}");
                     *events = pending.collect();
-                    return Ok(RunState::Disconnect);
+                    return Ok(ControlFlow::Break(LoopExit::Disconnect));
                 }
                 // Session takeover: tell the client WHY it is being
                 // disconnected before dropping it, so it does not read this as
@@ -5000,13 +5012,13 @@ impl RdpServer {
                     )
                     .await;
                     *events = pending.collect();
-                    return Ok(RunState::Disconnect);
+                    return Ok(ControlFlow::Break(LoopExit::Disconnect));
                 }
                 ServerEvent::Disconnect(error) => {
                     debug!(?error, "Got disconnect event");
                     send_reason_and_ultimatum(&conn.stage, writer, error, "disconnect reason").await;
                     *events = pending.collect();
-                    return Ok(RunState::Disconnect);
+                    return Ok(ControlFlow::Break(LoopExit::Disconnect));
                 }
                 ServerEvent::Redirect(redirection) => {
                     debug!(?redirection, "Got redirect event");
@@ -5019,7 +5031,7 @@ impl RdpServer {
                         .await
                         .map_err(|e| ServerError::io("send server redirection", e))?;
                     *events = pending.collect();
-                    return Ok(RunState::Redirected);
+                    return Ok(ControlFlow::Break(LoopExit::Redirected));
                 }
                 ServerEvent::GetLocalAddr(tx) => {
                     let _ = tx.send(self.local_addr);
@@ -5435,7 +5447,7 @@ impl RdpServer {
                             .map_err_kind("encode graphics pipeline messages", ServerErrorKind::Session)?;
                         if self.execute_connection_outputs(conn, writer, outputs).await? {
                             *events = pending.collect();
-                            return Ok(RunState::Disconnect);
+                            return Ok(ControlFlow::Break(LoopExit::Disconnect));
                         }
                     }
                 },
@@ -5454,7 +5466,7 @@ impl RdpServer {
             }
         }
 
-        Ok(RunState::Continue)
+        Ok(ControlFlow::Continue(()))
     }
 
     async fn client_loop<R, W>(
@@ -5463,7 +5475,7 @@ impl RdpServer {
         reader: &mut Framed<R>,
         writer: &mut Framed<W>,
         encoder: UpdateEncoder,
-    ) -> ServerResult<RunState>
+    ) -> ServerResult<LoopExit>
     where
         R: FramedRead,
         W: FramedWrite,
@@ -5525,7 +5537,7 @@ impl RdpServer {
         reader: &mut Framed<R>,
         queue: &OutboundQueue,
         mut encoder: UpdateEncoder,
-    ) -> ServerResult<RunState>
+    ) -> ServerResult<LoopExit>
     where
         R: FramedRead,
     {
@@ -5598,7 +5610,7 @@ impl RdpServer {
                 () = queue.wait_until(|queue| {
                     queue.queued_bytes.get() == 0
                         || (reads_paused && queue.queued_reply_bytes.get() <= MAX_QUEUED_REPLY_BYTES)
-                }), if !queue_idle && !queue.closed.get() => ConnectionIteration::state(RunState::Continue),
+                }), if !queue_idle && !queue.closed.get() => ConnectionIteration::state(ControlFlow::Continue(())),
                 frame = reader.read_pdu(), if !reads_paused => {
                     let (action, bytes) = frame.map_err(|e| ServerError::io("read pdu", e))?;
                     let pdu_len = bytes.len();
@@ -5628,10 +5640,10 @@ impl RdpServer {
                             encoder = enc;
                             state
                         }
-                        Ok(None) => RunState::Disconnect,
+                        Ok(None) => ControlFlow::Break(LoopExit::Disconnect),
                         Err(error) => {
                             warn!(error = format!("{error:#}"), "Next display update failed");
-                            RunState::Continue
+                            ControlFlow::Continue(())
                         }
                     })
                 }
@@ -5643,7 +5655,7 @@ impl RdpServer {
                 }, if queue_idle => {
                     if !has_events {
                         debug!("Server event channel closed, stopping");
-                        break Ok(RunState::Disconnect);
+                        break Ok(LoopExit::Disconnect);
                     }
                     self.staged_events.append(&mut events);
                     while let Ok(ev) = ev_receiver.try_recv() {
@@ -5670,7 +5682,7 @@ impl RdpServer {
                 _ = cookie_interval.tick() => {
                     self.rotate_auto_reconnect_cookie(conn, &mut writer)
                         .await?;
-                    ConnectionIteration::state(RunState::Continue)
+                    ConnectionIteration::state(ControlFlow::Continue(()))
                 }
                 config = async {
                     match heartbeat_timer.as_mut() {
@@ -5721,7 +5733,7 @@ impl RdpServer {
                             warn!(%error, "UDP transport accept task panicked, continuing TCP-only for the rest of the session");
                         }
                     }
-                    ConnectionIteration::state(RunState::Continue)
+                    ConnectionIteration::state(ControlFlow::Continue(()))
                 }
                 message = async move {
                     match udp_transport {
@@ -5752,11 +5764,10 @@ impl RdpServer {
                 .execute_connection_outputs(conn, output_writer, result.outputs)
                 .await?
             {
-                break Ok(RunState::Disconnect);
+                break Ok(LoopExit::Disconnect);
             }
-            match result.state {
-                RunState::Continue => {}
-                state => break Ok(state),
+            if let ControlFlow::Break(exit) = result.state {
+                break Ok(exit);
             }
         }
     }
@@ -5939,15 +5950,16 @@ impl RdpServer {
         Ok(is_auto_reconnect)
     }
 
-    /// Starts the session of a client that finished its first Connection Finalization.
+    /// Admits the client of the first Connection Finalization and starts its session.
     ///
+    /// A refused client gets no channel started.
     /// The static channels are prepared and started before the session takes them over.
     /// What they send on start goes out after the logon notification.
     async fn start_connection(
         &mut self,
         writer: &mut impl FramedWrite,
-        result: &mut AcceptorResult,
-        acceptor: &Acceptor,
+        mut result: AcceptorResult,
+        acceptor: &mut Acceptor,
         #[cfg_attr(
             not(feature = "egfx"),
             expect(
@@ -5957,7 +5969,8 @@ impl RdpServer {
         )]
         mut display: DisplayContext,
         pending_udp_accept: Option<task::JoinHandle<Option<multitransport::UdpTransportHandle>>>,
-    ) -> ServerResult<ConnectionDriver> {
+    ) -> ServerResult<(ConnectionDriver, Activation)> {
+        let is_auto_reconnect = self.begin_activation(writer, &result, acceptor, &display).await?;
         let mut static_channels = result
             .static_channels
             .take()
@@ -6074,22 +6087,48 @@ impl RdpServer {
                 .map_err(|e| ServerError::io("write svc response", e))?;
         }
 
-        Ok(conn)
+        Ok((
+            conn,
+            Activation {
+                result,
+                is_auto_reconnect,
+            },
+        ))
     }
 
-    /// Runs one activation of the session, until the client loop ends it.
-    async fn client_accepted<R, W>(
+    /// Admits the client of a reactivation's Connection Finalization and applies what it negotiated to the session.
+    async fn reactivate_connection(
+        &mut self,
+        conn: &mut ConnectionDriver,
+        writer: &mut impl FramedWrite,
+        result: AcceptorResult,
+        acceptor: &mut Acceptor,
+    ) -> ServerResult<Activation> {
+        let is_auto_reconnect = self.begin_activation(writer, &result, acceptor, &conn.display).await?;
+        conn.reactivate(&result, acceptor)?;
+        Ok(Activation {
+            result,
+            is_auto_reconnect,
+        })
+    }
+
+    /// Runs one activation of the session: sets up what the client negotiated in it, then runs the client loop until
+    /// it ends.
+    async fn run_activation<R, W>(
         &mut self,
         conn: &mut ConnectionDriver,
         reader: &mut Framed<R>,
         writer: &mut Framed<W>,
-        result: AcceptorResult,
-        is_auto_reconnect: bool,
-    ) -> ServerResult<RunState>
+        activation: Activation,
+    ) -> ServerResult<LoopExit>
     where
         R: FramedRead,
         W: FramedWrite,
     {
+        let Activation {
+            result,
+            is_auto_reconnect,
+        } = activation;
         let mut update_codecs = UpdateEncoderCodecs::new();
         let mut surface_flags = CmdFlags::empty();
         let mut pointer_cache_size: u16 = 0;
@@ -6347,7 +6386,7 @@ impl RdpServer {
             .map(|acceptor| Arc::clone(acceptor.config()));
 
         let mut pending_udp_accept = None;
-        let (framed, mut result) = self
+        let (mut framed, result) = self
             .finalize(
                 framed,
                 &mut acceptor,
@@ -6356,77 +6395,58 @@ impl RdpServer {
                 &mut pending_udp_accept,
             )
             .await?;
-        let (mut reader, mut writer) = split_tokio_framed(framed);
-        let started = async {
-            let is_auto_reconnect = self
-                .begin_activation(&mut writer, &result, &mut acceptor, &display)
-                .await?;
-            let conn = self
-                .start_connection(&mut writer, &mut result, &acceptor, display, pending_udp_accept)
-                .await?;
-            Ok((conn, is_auto_reconnect))
-        }
-        .await;
-        let (mut conn, mut is_auto_reconnect) = match started {
+        let started = self
+            .start_connection(&mut framed, result, &mut acceptor, display, pending_udp_accept)
+            .await;
+        let (mut conn, mut activation) = match started {
             Ok(started) => started,
-            Err(error) => return Err(self.close_after_error(reader, writer, error).await),
+            Err(error) => return Err(self.close_after_error(framed, error).await),
         };
         loop {
-            let state = match self
-                .client_accepted(&mut conn, &mut reader, &mut writer, result, is_auto_reconnect)
-                .await
-            {
-                Ok(state) => state,
-                Err(error) => return Err(self.close_after_error(reader, writer, error).await),
+            let (mut reader, mut writer) = split_tokio_framed(framed);
+            let exit = self
+                .run_activation(&mut conn, &mut reader, &mut writer, activation)
+                .await;
+            framed = unsplit_tokio_framed(reader, writer);
+            let exit = match exit {
+                Ok(exit) => exit,
+                Err(error) => return Err(self.close_after_error(framed, error).await),
             };
-            match state {
-                RunState::Continue => {
-                    unreachable!();
-                }
-                RunState::DeactivationReactivation { desktop_size } => {
+            match exit {
+                LoopExit::DeactivationReactivation { desktop_size } => {
                     // The static channels stay with the session: a reactivation does not repeat the channel
                     // connection, so their state carries over, which keeps the session consistent across a client
                     // resize.
                     acceptor = Acceptor::new_deactivation_reactivation(acceptor, desktop_size)
                         .map_err_kind("deactivation-reactivation acceptor", ServerErrorKind::Connector)?;
-                    let framed;
+                    let result;
                     (framed, result) = self
                         .finalize(
-                            unsplit_tokio_framed(reader, writer),
+                            framed,
                             &mut acceptor,
                             udp_bind_addr,
                             tls_config.clone(),
                             &mut conn.pending_udp_accept,
                         )
                         .await?;
-                    (reader, writer) = split_tokio_framed(framed);
-                    let reactivated = async {
-                        let is_auto_reconnect = self
-                            .begin_activation(&mut writer, &result, &mut acceptor, &conn.display)
-                            .await?;
-                        conn.reactivate(&result, &acceptor)?;
-                        Ok(is_auto_reconnect)
-                    }
-                    .await;
-                    is_auto_reconnect = match reactivated {
-                        Ok(is_auto_reconnect) => is_auto_reconnect,
-                        Err(error) => return Err(self.close_after_error(reader, writer, error).await),
+                    let reactivated = self
+                        .reactivate_connection(&mut conn, &mut framed, result, &mut acceptor)
+                        .await;
+                    activation = match reactivated {
+                        Ok(activation) => activation,
+                        Err(error) => return Err(self.close_after_error(framed, error).await),
                     };
                 }
-                RunState::Disconnect => {
-                    let final_framed = unsplit_tokio_framed(reader, writer);
-                    return Ok(final_framed);
-                }
-                RunState::Redirected => {
+                LoopExit::Disconnect => return Ok(framed),
+                LoopExit::Redirected => {
                     // The client terminates the connection once it has processed the Server Redirection PDU
                     // (MS-RDPBCGR 3.2.5.13.1). Closing it first can fail a write the client has in flight before it
                     // reads the PDU, so whatever it still sends is discarded until it disconnects.
                     let _ = Box::pin(tokio::time::timeout(REDIRECTION_CLOSE_TIMEOUT, async {
-                        while reader.read_pdu().await.is_ok() {}
+                        while framed.read_pdu().await.is_ok() {}
                     }))
                     .await;
-                    let final_framed = unsplit_tokio_framed(reader, writer);
-                    return Ok(final_framed);
+                    return Ok(framed);
                 }
             }
         }
@@ -6437,16 +6457,11 @@ impl RdpServer {
     /// The server may have sent a last PDU before the error, such as the Set Error Info PDU of a refusal or of a
     /// display error. It closes as on a normal disconnect, and waits for the client to close its side. A client that
     /// has already gone ends the wait at once.
-    async fn close_after_error<S>(
-        &self,
-        reader: TokioFramed<tokio::io::ReadHalf<S>>,
-        writer: TokioFramed<tokio::io::WriteHalf<S>>,
-        error: ServerError,
-    ) -> ServerError
+    async fn close_after_error<S>(&self, framed: TokioFramed<S>, error: ServerError) -> ServerError
     where
         S: AsyncRead + AsyncWrite + Sync + Send + Unpin,
     {
-        let (inner, _) = unsplit_tokio_framed(reader, writer).into_inner();
+        let (inner, _) = framed.into_inner();
         close_after_last_pdu(inner, self.error_close_timeout).await;
         error
     }
@@ -6469,7 +6484,7 @@ impl RdpServer {
     {
         // Bounded: see `FINALIZE_TIMEOUT`. The bound belongs on THIS call
         // and not on `accept_finalize` itself or its callers — the loop
-        // there also runs `client_accepted`, which drives the entire live
+        // there also runs `run_activation`, which drives the entire live
         // session, so a timeout hoisted any higher would cap session
         // length. Applying it per pass also gives a
         // deactivation-reactivation its own budget rather than sharing one
@@ -7105,7 +7120,7 @@ pub async fn dispatch_static_channel_events(
     writer: &mut QueuedWriter<'_>,
 ) -> ServerResult<ServerActiveStage> {
     let mut conn = ConnectionDriver::with_stage(stage);
-    server.dispatch_server_events(&mut conn, events, writer).await?;
+    let _ = server.dispatch_server_events(&mut conn, events, writer).await?;
     Ok(conn.stage)
 }
 
@@ -7127,7 +7142,7 @@ pub async fn drive_static_channel_events(
         let queue_events = async {
             while !events.is_empty() {
                 queue.wait_until(|q| q.queued_bytes.get() == 0).await;
-                server.dispatch_server_events(&mut conn, events, &mut writer).await?;
+                let _ = server.dispatch_server_events(&mut conn, events, &mut writer).await?;
             }
             Ok::<(), ServerError>(())
         };
@@ -8222,7 +8237,7 @@ mod cliprdr_error_tests {
         queue.write_queued(&mut writer).await.expect("write queued");
 
         assert!(
-            matches!(state, RunState::Continue),
+            matches!(state, ControlFlow::Continue(())),
             "the session must keep running after a refused clipboard message, got {state:?}"
         );
         assert!(writer.0.is_empty(), "a refused message has nothing to put on the wire");
