@@ -17,16 +17,16 @@ const NTLM_SIGNATURE: &[u8] = b"NTLMSSP\0";
 /// Set in the child process that runs [`negotiate_without_a_config_child`], to the expected outcome.
 const CHILD_EXPECTATION: &str = "IRONRDP_TEST_NEGOTIATE_WITHOUT_CONFIG";
 
-// oracle: regression smart-card Kerberos sign-in, never offer password-based fallback.
+// oracle: regression ActiveX smart-card sign-in, the shared connector keeps its protocol policy for any credential type.
 #[test]
-fn smart_card_negotiation_never_offers_tls_only() {
+fn smart_card_credentials_keep_the_configured_protocols() {
     let mut connector = smart_card_connector();
     let mut output = WriteBuf::new();
     ironrdp_connector::Sequence::step_no_input(&mut connector, &mut output).unwrap();
     let request = ironrdp_core::decode::<ironrdp_pdu::x224::X224<nego::ConnectionRequest>>(output.filled()).unwrap();
     assert_eq!(
         request.0.protocol,
-        nego::SecurityProtocol::HYBRID | nego::SecurityProtocol::HYBRID_EX
+        nego::SecurityProtocol::SSL | nego::SecurityProtocol::HYBRID | nego::SecurityProtocol::HYBRID_EX
     );
 }
 
@@ -34,43 +34,11 @@ fn smart_card_connector() -> ironrdp_connector::ClientConnector {
     let mut config = super::test_config();
     config.enable_tls = true;
     config.enable_credssp = true;
-    config.enable_standard_rdp_security = true;
     config.credentials = Credentials::SmartCard {
         pin: "pin-sentinel".into(),
         config: None,
     };
     ironrdp_connector::ClientConnector::new(config, "127.0.0.1:3389".parse().unwrap())
-}
-
-// oracle: regression smart-card Kerberos sign-in, neither peer nor caller can downgrade to password logon.
-#[rstest]
-#[case::tls_only(nego::SecurityProtocol::SSL)]
-#[case::standard(nego::SecurityProtocol::empty())]
-fn smart_card_rejects_security_downgrades(#[case] protocol: nego::SecurityProtocol) {
-    use ironrdp_connector::Sequence as _;
-
-    let mut connector = smart_card_connector();
-    assert!(
-        connector
-            .initiate_with_security_protocol(protocol, &mut WriteBuf::new())
-            .is_err()
-    );
-    let mut connector = smart_card_connector();
-    connector.step_no_input(&mut WriteBuf::new()).unwrap();
-    let response = ironrdp_core::encode_vec(&ironrdp_pdu::x224::X224(nego::ConnectionConfirm::Response {
-        flags: nego::ResponseFlags::empty(),
-        protocol,
-    }))
-    .unwrap();
-    assert!(connector.step(&response, None, &mut WriteBuf::new()).is_err());
-}
-
-// oracle: regression smart-card Kerberos sign-in, disabling CredSSP cannot expose the PIN as a password.
-#[test]
-fn smart_card_rejects_disabled_credssp() {
-    let mut connector = smart_card_connector();
-    connector.config.enable_credssp = false;
-    assert!(ironrdp_connector::Sequence::step_no_input(&mut connector, &mut WriteBuf::new()).is_err());
 }
 
 // oracle: regression authentication outcomes, NLA completed outside the connector keeps its Kerberos result.

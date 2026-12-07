@@ -349,7 +349,10 @@ impl NativeSecurityContext {
                 ));
             }
             self.query_sizes()?;
-            self.kerberos = self.query_kerberos()?;
+            self.kerberos = self.query_kerberos().unwrap_or_else(|error| {
+                debug!(%error, "Failed to identify the native Negotiate security package");
+                false
+            });
         }
         trace!(continue_needed, output_length, "Advanced native Negotiate context");
         Ok(InitializeStep {

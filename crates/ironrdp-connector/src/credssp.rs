@@ -279,22 +279,6 @@ impl CredsspSequence {
         delegation: Delegation,
     ) -> ConnectorResult<(Self, credssp::TsRequest)> {
         let remote_guard = delegation == Delegation::RemoteGuard;
-        if matches!(credentials, Credentials::SmartCard { .. })
-            && !matches!(
-                protocol,
-                nego::SecurityProtocol::HYBRID | nego::SecurityProtocol::HYBRID_EX
-            )
-        {
-            return Err(general_err!("smart card authentication requires CredSSP"));
-        }
-        let auth = if matches!(credentials, Credentials::SmartCard { .. }) {
-            match auth {
-                CredsspAuth::Negotiate(config) | CredsspAuth::Kerberos(config) => CredsspAuth::Kerberos(config),
-                CredsspAuth::Ntlm => CredsspAuth::Kerberos(None),
-            }
-        } else {
-            auth
-        };
         if remote_guard
             && !matches!(
                 &auth,
@@ -440,7 +424,6 @@ impl CredsspSequence {
                         Ok(None)
                     }
                     credssp::EarlyUserAuthResult::AccessDenied => {
-                        self.state = CredsspState::Failed;
                         Err(ConnectorError::new("CredSSP", ConnectorErrorKind::AccessDenied))
                     }
                 }

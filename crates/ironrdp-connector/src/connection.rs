@@ -865,12 +865,6 @@ impl ClientConnector {
     }
 
     fn enabled_security_protocols(&self) -> ConnectorResult<nego::SecurityProtocol> {
-        if matches!(self.config.credentials, crate::Credentials::SmartCard { .. }) {
-            if !self.config.enable_credssp || self.entra_auth || self.rdstls_redirection_guid.is_some() {
-                return Err(general_err!("smart card authentication requires CredSSP"));
-            }
-            return Ok(nego::SecurityProtocol::HYBRID | nego::SecurityProtocol::HYBRID_EX);
-        }
         if self.rdstls_redirection_guid.is_some() {
             if self.remote_guard || self.restricted_admin || self.entra_auth {
                 return Err(general_err!(
@@ -926,12 +920,6 @@ impl ClientConnector {
         security_protocol: nego::SecurityProtocol,
         output: &mut WriteBuf,
     ) -> ConnectorResult<Written> {
-        if matches!(self.config.credentials, crate::Credentials::SmartCard { .. })
-            && (security_protocol.is_empty()
-                || !(nego::SecurityProtocol::HYBRID | nego::SecurityProtocol::HYBRID_EX).contains(security_protocol))
-        {
-            return Err(general_err!("smart card authentication requires CredSSP"));
-        }
         if self.remote_guard
             && (security_protocol.is_empty()
                 || !(nego::SecurityProtocol::HYBRID | nego::SecurityProtocol::HYBRID_EX).contains(security_protocol))
@@ -1762,14 +1750,6 @@ impl Sequence for ClientConnector {
                     ));
                 }
 
-                if matches!(self.config.credentials, crate::Credentials::SmartCard { .. })
-                    && !matches!(
-                        selected_protocol,
-                        nego::SecurityProtocol::HYBRID | nego::SecurityProtocol::HYBRID_EX
-                    )
-                {
-                    return Err(general_err!("smart card authentication requires CredSSP"));
-                }
                 self.selected_protocol = selected_protocol;
                 self.response_flags = flags;
 

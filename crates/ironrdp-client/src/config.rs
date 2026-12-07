@@ -2898,6 +2898,14 @@ impl ConfigBuilder {
             "current-user VMConnect does not support explicit Kerberos or KDC proxy configuration"
         );
 
+        // Without a Kerberos configuration the connector runs NTLM-only CredSSP, which cannot sign in with a smart card.
+        if smart_card && kerberos_config.is_none() {
+            kerberos_config = Some(ironrdp_connector::credssp::KerberosConfig {
+                kdc_resolution: KdcResolution::KdcUrl(None),
+                hostname: client_name.clone(),
+            });
+        }
+
         let remote_application_mode = self.remote_application_mode.unwrap_or(false);
         let rail_support_level = self
             .rail_support_level

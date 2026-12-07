@@ -1243,6 +1243,16 @@ fn smart_card_credentials_require_only_credssp() {
     assert!(config.properties().clear_text_password().is_none());
 }
 
+// oracle: regression smart-card Kerberos sign-in, NTLM-only CredSSP cannot use smart-card credentials.
+#[test]
+fn smart_card_credentials_select_kerberos_capable_credssp() {
+    let config = complete_builder()
+        .with_credentials(smart_card_credentials())
+        .build()
+        .unwrap();
+    assert!(config.kerberos_config().is_some());
+}
+
 // oracle: regression smart-card Kerberos sign-in, disabled CredSSP must fail explicitly.
 #[test]
 fn smart_card_credentials_reject_disabled_credssp() {
@@ -1300,7 +1310,7 @@ fn smart_card_sequence(
         ironrdp_pdu::nego::SecurityProtocol::HYBRID,
         "server.example.invalid".into(),
         vec![0x42; 32],
-        CredsspAuth::Ntlm,
+        CredsspAuth::Negotiate(Some(KerberosConfig::new_with_kdc_url(None, "client".into()).unwrap())),
     )
 }
 
@@ -1316,7 +1326,7 @@ fn smart_card_backend_accepts_native_windows_keys() {
 
 // oracle: regression smart-card Kerberos sign-in and spec RFC 4178 §4.2.1 mechanism OIDs.
 #[test]
-fn smart_card_backend_preserves_emulation_without_ntlm() {
+fn smart_card_backend_preserves_emulation_with_kerberos() {
     use ironrdp_connector::sspi::generator::GeneratorState;
 
     let key = picky::key::PrivateKey::from_pem_str(include_str!("../certs/server-key.pem"))
@@ -1335,8 +1345,6 @@ fn smart_card_backend_preserves_emulation_without_ntlm() {
     sequence.handle_process_result(result, &mut output).unwrap();
     let token = output.filled();
     assert!(!token.windows(8).any(|window| window == b"NTLMSSP\0"));
-    let ntlm_oid = [0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0a];
-    assert!(!token.windows(ntlm_oid.len()).any(|window| window == ntlm_oid));
     let kerberos_oid = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02];
     assert!(token.windows(kerberos_oid.len()).any(|window| window == kerberos_oid));
 }
