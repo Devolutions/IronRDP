@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::any::TypeId;
 use core::fmt;
 
-use ironrdp_core::{Decode as _, DecodeResult, ReadCursor, impl_as_any, invalid_field_err};
+use ironrdp_core::{Decode as _, DecodeResult, Encode as _, ReadCursor, impl_as_any, invalid_field_err};
 use ironrdp_pdu::{self as pdu, PduError, decode_err, encode_err, pdu_other_err};
 use ironrdp_svc::{
     ChannelFlags, CompressionCondition, MAX_CHANNEL_CHUNK_LENGTH, SvcMessage, SvcProcessor, SvcServerProcessor,
@@ -41,10 +41,24 @@ enum SoftSyncState {
     },
 }
 
+/// How many data PDUs a channel keeps from the client before its `Create Response`.
+const MAX_EARLY_DATA_PDUS: usize = 64;
+
+/// How many bytes of data PDUs, as encoded, a channel keeps from the client before its
+/// `Create Response`: as many PDUs as [`MAX_EARLY_DATA_PDUS`], each filling a static channel chunk.
+/// A decoded data PDU is not otherwise bounded, since the DRDYNVC channel may have no limit.
+const MAX_EARLY_DATA_SIZE: usize = MAX_EARLY_DATA_PDUS * MAX_CHANNEL_CHUNK_LENGTH;
+
 struct DynamicChannel {
     state: ChannelState,
     processor: Box<dyn DvcServerProcessor>,
     complete_data: CompleteData,
+    /// Data the client sent before answering the `Create Request`, delivered once the channel
+    /// opens: the Windows client lets a listener write as soon as it accepts the channel, ahead of
+    /// the `Create Response`.
+    early_data: Vec<crate::pdu::DrdynvcDataPdu>,
+    /// Encoded size of `early_data`.
+    early_data_size: usize,
     channel_id: u32,
 }
 
@@ -136,6 +150,8 @@ impl DynamicChannel {
             processor,
             // `DrdynvcServer::process_data` enforces `max_message_size` so oversized data closes only this channel.
             complete_data: CompleteData::new(None),
+            early_data: Vec::new(),
+            early_data_size: 0,
             channel_id,
         }
     }
@@ -475,6 +491,16 @@ impl DrdynvcServer {
         }
         let server_max_message_size = self.max_message_size;
         let c = self.channel_by_id(channel_id).map_err(|e| decode_err!(e))?;
+        if c.state == ChannelState::Creation {
+            let size = c.early_data_size.saturating_add(data.size());
+            if c.early_data.len() == MAX_EARLY_DATA_PDUS || size > MAX_EARLY_DATA_SIZE {
+                return Err(pdu_other_err!("too much data before the Create Response"));
+            }
+            trace!(channel_id, "Keeping data sent before the Create Response");
+            c.early_data.push(data);
+            c.early_data_size = size;
+            return Ok(Vec::new());
+        }
         if c.state != ChannelState::Opened {
             debug!(?channel_id, ?c.state, "Invalid channel state");
             return Err(pdu_other_err!("invalid channel state"));
@@ -622,12 +648,19 @@ impl SvcProcessor for DrdynvcServer {
                     // declined on every connect, not a fault.
                     debug!(channel_id = ?id, %name, ?status, "DVC channel creation declined by client");
                     c.state = ChannelState::CreationFailed(status.into());
+                    c.early_data.clear();
+                    c.early_data_size = 0;
                     c.processor.creation_failed(id, status);
                     return Ok(resp);
                 }
                 c.state = ChannelState::Opened;
                 let msg = c.processor.start(create_resp.channel_id())?;
+                let early_data = core::mem::take(&mut c.early_data);
+                c.early_data_size = 0;
                 resp.extend(encode_dvc_messages(id, msg, ChannelFlags::SHOW_PROTOCOL).map_err(|e| encode_err!(e))?);
+                for data in early_data {
+                    resp.extend(self.process_data(data)?);
+                }
             }
             DrdynvcClientPdu::Close(close) => {
                 debug!("Got DVC Close PDU: {close:?}");
