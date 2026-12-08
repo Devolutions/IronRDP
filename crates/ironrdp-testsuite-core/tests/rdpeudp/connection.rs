@@ -150,6 +150,80 @@ fn full_handshake_client_server() {
     assert_eq!(event, Event::Connected);
 }
 
+/// The client's final ACK of the handshake.
+fn final_ack(sn_source_ack: u32) -> Vec<u8> {
+    encode_vec(&V1Datagram {
+        header: FecHeader {
+            sn_source_ack,
+            receive_window_size: 64,
+            flags: V1Flags::ACK,
+        },
+        ack_vector: Some(V1AckVectorHeader {
+            elements: vec![V1AckVectorElement {
+                state: VectorElementState::DatagramReceived,
+                length: 0,
+            }],
+        }),
+        ack_of_acks: None,
+        syn_data: None,
+        correlation_id: None,
+        syn_data_ex: None,
+        data: None,
+    })
+    .expect("encode ACK")
+}
+
+/// An ACK that does not acknowledge the SYN+ACK (whose sequence number is the
+/// server's initial sequence number) does not complete the handshake; the
+/// client's real final ACK still does.
+#[test]
+fn server_waits_for_a_final_ack_of_its_syn_ack() {
+    let t = now();
+    let mut client = RdpeudpConnection::connect(default_config(100), t).expect("connect");
+    let syn: V1Datagram = decode(&client.poll_transmit(t).expect("client SYN").contents).expect("decode SYN");
+    let mut server = RdpeudpConnection::accept(default_config(200), &syn, t).expect("accept");
+    let mut syn_ack = server.poll_transmit(t).expect("server SYN+ACK").contents;
+
+    for wrong in [0, 199, 201, 0xFFFF_FFFF] {
+        let mut ack = final_ack(wrong);
+        server
+            .handle_datagram(&mut ack, later(t, 10))
+            .expect("an ACK of something else is ignored, not an error");
+        assert!(!server.is_established(), "an ACK of {wrong} completed the handshake");
+        assert_eq!(server.poll_event(), None);
+        assert!(server.poll_transmit(later(t, 10)).is_none());
+    }
+
+    client
+        .handle_datagram(&mut syn_ack, later(t, 50))
+        .expect("handle SYN+ACK");
+    let mut ack = client.poll_transmit(later(t, 50)).expect("client final ACK").contents;
+    server
+        .handle_datagram(&mut ack, later(t, 100))
+        .expect("handle final ACK");
+    assert!(server.is_established());
+    assert_eq!(server.poll_event(), Some(Event::Connected));
+}
+
+/// Before the final ACK the server sends nothing but the SYN+ACK, also after
+/// an ACK of another sequence number.
+#[test]
+fn no_data_is_sent_before_the_final_ack() {
+    let t = now();
+    let syn = syn_datagram(UdpVersion::V2, None);
+    let mut server = RdpeudpConnection::accept(default_config(0x1234_5678), &syn, t).expect("accept");
+    let _syn_ack = server.poll_transmit(t).expect("server SYN+ACK");
+
+    let mut other = final_ack(0);
+    server.handle_datagram(&mut other, later(t, 10)).expect("ignored");
+
+    assert!(!server.is_established());
+    server
+        .send(vec![0u8; 1000])
+        .expect_err("no data is sent before the handshake completes");
+    assert!(server.poll_transmit(later(t, 10)).is_none());
+}
+
 /// End-to-end handshake AND data exchange for the server-accept role
 /// settling on version 2, exercising the already-merged MS-RDPEUDP (version
 /// 1/2) data path (`handle_v1_datagram` and friends) from the server-accept
