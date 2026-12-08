@@ -780,3 +780,44 @@ fn window_list_capability_from_freerdp_decodes_as_supported_ex() {
 
     assert_eq!(window_list.support_level, WindowSupportLevel::SupportedEx);
 }
+
+// The share data PDUs that IronRDP carries as raw payload buffers must encode back to the bytes
+// they were decoded from.
+// oracle: spec MS-RDPBCGR §2.2.8.1.1.1.2
+#[test]
+fn raw_buffer_share_data_pdus_round_trip() {
+    use ironrdp_pdu::rdp::client_info::CompressionType;
+    use ironrdp_pdu::rdp::headers::{
+        CompressionFlags, ShareControlHeader, ShareControlPdu, ShareDataHeader, ShareDataPdu, StreamPriority,
+    };
+
+    let pdus = [
+        // TS_PLAY_SOUND_PDU_DATA: duration 250 ms, frequency 440 Hz.
+        ShareDataPdu::PlaySound(vec![0xfa, 0x00, 0x00, 0x00, 0xb8, 0x01, 0x00, 0x00]),
+        // TS_SET_KEYBOARD_INDICATORS_PDU: unitId 0, ledFlags NUM_LOCK | CAPS_LOCK.
+        ShareDataPdu::SetKeyboardIndicators(vec![0x00, 0x00, 0x06, 0x00]),
+        // TS_SET_KEYBOARD_IME_STATUS_PDU: unitId 0, imeState open, imeConvMode 0x19.
+        ShareDataPdu::SetKeyboardImeStatus(vec![0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x19, 0x00, 0x00, 0x00]),
+        // TS_STATUS_INFO_PDU: statusCode TS_STATUS_FINDING_DESTINATION.
+        ShareDataPdu::StatusInfoPdu(vec![0x01, 0x04, 0x00, 0x00]),
+    ];
+
+    for pdu in pdus {
+        let header = ShareControlHeader {
+            share_control_pdu: ShareControlPdu::Data(ShareDataHeader {
+                share_data_pdu: pdu,
+                stream_priority: StreamPriority::Medium,
+                compression_flags: CompressionFlags::empty(),
+                compression_type: CompressionType::K8,
+            }),
+            pdu_source: 0x03ea,
+            share_id: 0x0001_03ea,
+        };
+
+        let encoded = encode_vec(&header).expect("raw-buffer share data PDUs encode");
+        assert_eq!(encoded.len(), header.size());
+
+        let decoded: ShareControlHeader = decode(&encoded).expect("the encoded PDU decodes");
+        assert_eq!(decoded, header);
+    }
+}
