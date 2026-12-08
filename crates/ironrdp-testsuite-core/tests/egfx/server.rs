@@ -713,6 +713,63 @@ fn avc420_is_not_promised_beside_other_codecs_when_the_client_disabled_avc(#[cas
     assert!(!negotiated_avc420_in_mixed_frames(caps));
 }
 
+/// A handler that prefers exactly the capability set it is given, so every flag the client advertises reaches the
+/// confirm.
+struct ExactSetHandler(CapabilitySet);
+
+impl GraphicsPipelineHandler for ExactSetHandler {
+    fn capabilities_advertise(&mut self, _pdu: &CapabilitiesAdvertisePdu) {}
+
+    fn on_ready(&mut self, _negotiated: &CapabilitySet) {}
+
+    fn preferred_capabilities(&self) -> Vec<CapabilitySet> {
+        vec![self.0.clone()]
+    }
+}
+
+/// What the server reports as a small cache, after checking that it confirmed exactly `caps`.
+fn small_cache_after_confirming(caps: CapabilitySet) -> bool {
+    let mut server = GraphicsPipelineServer::new(Box::new(ExactSetHandler(caps.clone())));
+    let advertise = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(core::slice::from_ref(&caps)));
+    server
+        .process(0, &encode_pdu(&advertise))
+        .expect("process capabilities");
+    assert_eq!(server.negotiated_capabilities(), Some(&caps));
+
+    server.codec_capabilities().small_cache
+}
+
+// oracle: spec MS-RDPEGFX §2.2.3.6 (selection of the RDPGFX_CAPSET_VERSION103 capability set implies that the bitmap cache MUST be constrained to 16MB in size)
+// oracle: spec MS-RDPEGFX §3.3.1.4 (the size of the bitmap cache is constrained to 16MB in size when the RDPGFX_CAPSET_VERSION103 structure is encapsulated in the RDPGFX_CAPS_CONFIRM_PDU message)
+#[rstest]
+#[case::no_flags(CapabilitiesV103Flags::empty())]
+#[case::avc_disabled(CapabilitiesV103Flags::AVC_DISABLED)]
+#[case::avc_thin_client(CapabilitiesV103Flags::AVC_THIN_CLIENT)]
+fn version_10_3_is_reported_as_a_small_cache_whatever_its_flags(#[case] flags: CapabilitiesV103Flags) {
+    assert!(small_cache_after_confirming(CapabilitySet::V10_3 { flags }));
+}
+
+// oracle: spec MS-RDPEGFX §2.2.3.1 (if neither the RDPGFX_CAPS_FLAG_THINCLIENT nor the RDPGFX_CAPS_FLAG_SMALL_CACHE capability flag is specified, then the bitmap cache size is assumed to be 100 MB in size, if it is used)
+// oracle: spec MS-RDPEGFX §2.2.3.2 (if neither the RDPGFX_CAPS_FLAG_THINCLIENT nor the RDPGFX_CAPS_FLAG_SMALL_CACHE capability flag is specified, the bitmap cache size is assumed to be 100 MB in size, if it is used)
+#[rstest]
+#[case::v8(CapabilitySet::V8 { flags: CapabilitiesV8Flags::empty() })]
+#[case::v8_1(CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::empty() })]
+#[case::v10(CapabilitySet::V10 { flags: CapabilitiesV10Flags::empty() })]
+#[case::v10_1(CapabilitySet::V10_1)]
+#[case::v10_2(CapabilitySet::V10_2 { flags: CapabilitiesV10Flags::empty() })]
+#[case::v10_4(CapabilitySet::V10_4 { flags: CapabilitiesV104Flags::empty() })]
+// oracle: spec MS-RDPEGFX §2.2.3.6 (RDPGFX_CAPS_FLAG_AVC_THINCLIENT indicates that the client prefers the MPEG-4 AVC/H.264 Codec in YUV444 mode, and says nothing about the bitmap cache)
+#[case::v10_4_with_avc_thin_client(CapabilitySet::V10_4 { flags: CapabilitiesV104Flags::AVC_THIN_CLIENT })]
+#[case::v10_5(CapabilitySet::V10_5 { flags: CapabilitiesV104Flags::empty() })]
+#[case::v10_6(CapabilitySet::V10_6 { flags: CapabilitiesV104Flags::empty() })]
+#[case::v10_6_err(CapabilitySet::V10_6Err { flags: CapabilitiesV104Flags::empty() })]
+#[case::v10_7(CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::empty() })]
+// oracle: spec MS-RDPEGFX §2.2.3.6 (RDPGFX_CAPS_FLAG_AVC_THINCLIENT indicates that the client prefers the MPEG-4 AVC/H.264 Codec in YUV444 mode, and says nothing about the bitmap cache)
+#[case::v10_7_with_avc_thin_client(CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::AVC_THIN_CLIENT })]
+fn the_other_versions_without_the_flag_are_not_reported_as_a_small_cache(#[case] caps: CapabilitySet) {
+    assert!(!small_cache_after_confirming(caps));
+}
+
 fn avc444_tile(
     v2: bool,
     encoding: Encoding,
