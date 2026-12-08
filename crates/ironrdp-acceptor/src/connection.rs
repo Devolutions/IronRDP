@@ -23,6 +23,7 @@ use tracing::{debug, warn};
 
 use super::channel_connection::ChannelConnectionSequence;
 use super::finalization::{FinalizationSequence, InputEventBuffer};
+use crate::NStatusCode;
 use crate::util::{self, wrap_share_data};
 
 const IO_CHANNEL_ID: u16 = 1003;
@@ -161,6 +162,7 @@ pub struct Acceptor {
     /// CredSSP fails without an entry.
     pub(crate) creds: Option<Vec<Credentials>>,
     pub(crate) credssp_backend: crate::CredsspBackend,
+    pub(crate) logon_refusal: Option<NStatusCode>,
     received_credentials: Option<ReceivedCredentials>,
     credentials_handled: bool,
     received_auto_reconnect: Option<ClientAutoReconnect>,
@@ -556,6 +558,7 @@ impl Acceptor {
             saved_for_reactivation: Default::default(),
             creds: creds.map(|creds| vec![creds]),
             credssp_backend: crate::CredsspBackend::default(),
+            logon_refusal: None,
             received_credentials: None,
             credentials_handled: false,
             received_auto_reconnect: None,
@@ -641,6 +644,18 @@ impl Acceptor {
     /// Selects the CredSSP authentication provider before negotiation begins.
     pub fn set_credssp_backend(&mut self, backend: crate::CredsspBackend) {
         self.credssp_backend = backend;
+    }
+
+    /// Refuses the CredSSP logon with `status` before any credentials are checked.
+    ///
+    /// The client's first `TSRequest` is answered with `status` in `errorCode` ([MS-CSSP] 2.2.1),
+    /// so that it can tell the user why, for example [`NStatusCode::ACCOUNT_LOCKED_OUT`].
+    /// A client whose CredSSP version cannot carry `errorCode` is disconnected without it.
+    /// Has no effect when the negotiated protocol does not use CredSSP.
+    ///
+    /// [MS-CSSP] 2.2.1: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-cssp/6aac4dea-08ef-47a6-8747-22ea7f6d8685
+    pub fn refuse_logon(&mut self, status: NStatusCode) {
+        self.logon_refusal = Some(status);
     }
 
     /// Allows ClientInfo credentials to be validated by an external logon provider.
@@ -861,6 +876,7 @@ impl Acceptor {
             saved_for_reactivation,
             creds: consumed.creds,
             credssp_backend: consumed.credssp_backend,
+            logon_refusal: consumed.logon_refusal,
             received_credentials: consumed.received_credentials,
             credentials_handled: consumed.credentials_handled,
             received_auto_reconnect: consumed.received_auto_reconnect,

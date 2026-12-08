@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use ironrdp_acceptor::{
     Acceptor, AcceptorResult, BeginResult, ConnectionSetupHandler, ConnectorError, ConnectorErrorExt as _,
-    CredentialOrigin, CredsspBackend, DesktopSize, ReceivedCredentials,
+    CredentialOrigin, CredsspBackend, DesktopSize, NStatusCode, ReceivedCredentials,
 };
 use ironrdp_async::Framed;
 use ironrdp_cliprdr::CliprdrServer;
@@ -363,6 +363,20 @@ pub trait ConnectionHandler: Send {
     fn on_accept(&mut self, peer: SocketAddr) -> bool {
         let _ = peer;
         true
+    }
+
+    /// Called for a connection that [`Self::on_accept`] accepted, before its CredSSP (NLA) logon.
+    ///
+    /// Return a status to refuse the logon with it, whatever credentials the client sends.
+    /// The client gets the status as the NTSTATUS failure code of [MS-CSSP] 2.2.1, so that it can say why.
+    /// For example, mstsc tells the user that the account is locked for
+    /// [`NStatusCode::ACCOUNT_LOCKED_OUT`], where a connection that `on_accept` rejects only fails to connect.
+    /// Called only under [`RdpServerSecurity::Hybrid`], and only for a connection with an address.
+    ///
+    /// [MS-CSSP] 2.2.1: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-cssp/6aac4dea-08ef-47a6-8747-22ea7f6d8685
+    fn logon_refusal(&mut self, peer: SocketAddr) -> Option<NStatusCode> {
+        let _ = peer;
+        None
     }
 
     /// Observes client flags from the
@@ -2810,6 +2824,7 @@ where
             ..ServerCredentialsHandler::default()
         },
     );
+    refuse_logon_if_asked(&mut pending, ctx.connection_handler.as_ref(), peer);
     pending.acceptor.set_credssp_backend(ctx.credssp_backend);
     #[cfg(feature = "egfx")]
     pending
@@ -3873,7 +3888,8 @@ impl RdpServer {
         let local_addr = stream
             .local_addr()
             .map_err(|error| ServerError::io("get local address", error))?;
-        let pending = self.prepare_pending_connection().await;
+        // The embedder accepted this stream itself, so `on_accept` never saw it.
+        let pending = self.prepare_pending_connection(None).await;
         let Some(mut connection) = pending
             .negotiate_and_authenticate(stream, TransportTls::Managed)
             .await?
@@ -3914,7 +3930,7 @@ impl RdpServer {
     where
         S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
     {
-        let pending = self.prepare_pending_connection().await;
+        let pending = self.prepare_pending_connection(self.connection_peer_addr).await;
         let Some(negotiated) = pending.negotiate_and_authenticate(stream, tls).await? else {
             return Ok(());
         };
@@ -3922,7 +3938,8 @@ impl RdpServer {
         self.finalize_negotiated(negotiated).await
     }
 
-    async fn prepare_pending_connection(&mut self) -> PendingConnection {
+    /// `peer` is the address that [`ConnectionHandler::on_accept`] accepted, if any.
+    async fn prepare_pending_connection(&mut self, peer: Option<SocketAddr>) -> PendingConnection {
         self.clear_bound_connection();
 
         // Before negotiation, so nothing the previous session left queued can
@@ -3947,6 +3964,7 @@ impl RdpServer {
             },
         );
         pending.acceptor.set_credssp_backend(self.credssp_backend);
+        refuse_logon_if_asked(&mut pending, self.connection_handler.as_ref(), peer);
         // The response that advertises the graphics pipeline goes out before any channel is attached, so only the
         // factory configured here can be known at that point, not a pipeline a `DynamicChannelFactory` adds.
         #[cfg(feature = "egfx")]
@@ -6686,6 +6704,22 @@ fn encode_drdynvc(stage: &ServerActiveStage, messages: Vec<SvcMessage>) -> Serve
 /// The [`ConnectionHandler`] shared between `run`'s live connection and a
 /// [`ConnectionPolicy::Preempt`] candidate.
 type SharedConnectionHandler = Rc<RefCell<Box<dyn ConnectionHandler>>>;
+
+/// Refuses the CredSSP logon of `pending` when the handler asks to, see
+/// [`ConnectionHandler::logon_refusal`]. The handler is asked only when CredSSP can run.
+fn refuse_logon_if_asked(
+    pending: &mut PendingConnection,
+    handler: Option<&SharedConnectionHandler>,
+    peer: Option<SocketAddr>,
+) {
+    if !matches!(pending.security, RdpServerSecurity::Hybrid(_)) {
+        return;
+    }
+    if let Some(status) = peer.and_then(|peer| with_connection_handler(handler, |h| h.logon_refusal(peer)).flatten()) {
+        debug!(?peer, ?status, "Refusing the logon as the handler asked");
+        pending.acceptor.refuse_logon(status);
+    }
+}
 
 /// Call into the shared handler, if one is installed.
 ///

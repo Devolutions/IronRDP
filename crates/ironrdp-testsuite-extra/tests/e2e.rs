@@ -10028,3 +10028,102 @@ async fn on_authenticated_reaches_an_embedder_calling_run_connection() {
     assert_eq!(outcomes.len(), 1, "{outcomes:?}");
     assert!(!outcomes[0].0);
 }
+
+/// Refuses every logon as locked out, and records the peers it was asked about.
+struct LockOut(Arc<StdMutex<Vec<SocketAddr>>>);
+
+impl server::ConnectionHandler for LockOut {
+    fn logon_refusal(&mut self, peer: SocketAddr) -> Option<server::NStatusCode> {
+        self.0.lock().unwrap().push(peer);
+        Some(server::NStatusCode::ACCOUNT_LOCKED_OUT)
+    }
+}
+
+/// Refuses every logon but the first as locked out.
+struct LockOutAfterFirst(Arc<AtomicUsize>);
+
+impl server::ConnectionHandler for LockOutAfterFirst {
+    fn logon_refusal(&mut self, _peer: SocketAddr) -> Option<server::NStatusCode> {
+        (self.0.fetch_add(1, Ordering::SeqCst) > 0).then_some(server::NStatusCode::ACCOUNT_LOCKED_OUT)
+    }
+}
+
+/// The NTSTATUS code that the server sent in the CredSSP error that ended a client's logon.
+fn credssp_status<T>(result: connector::ConnectorResult<T>) -> Option<server::NStatusCode> {
+    match result.err()?.kind() {
+        ironrdp_connector::ConnectorErrorKind::Credssp(error) => error.nstatus,
+        _ => None,
+    }
+}
+
+// oracle: spec MS-CSSP §2.2.1 (errorCode carries the NTSTATUS failure code to the client)
+// oracle: mutant not asking `logon_refusal` for a connection from the accept loop
+#[tokio::test]
+async fn logon_refusal_refuses_a_correct_password_with_its_status() {
+    let asked = Arc::new(StdMutex::new(Vec::new()));
+    let (mut server, _display_tx) = hybrid_server_with(Some(Box::new(LockOut(Arc::clone(&asked)))));
+    let handle = server.handle().clone();
+    let local = tokio::task::LocalSet::new();
+    let test = Box::pin(local.run_until(async move {
+        let server_task = tokio::task::spawn_local(async move { server.run().await });
+        let addr = handle.local_addr().await.unwrap().unwrap();
+        let result = connect_client_with(
+            addr,
+            |client_addr| connector::ClientConnector::new(hybrid_client_config(), client_addr),
+            |stream| stream,
+        )
+        .await;
+        server_task.abort();
+        assert_eq!(credssp_status(result), Some(server::NStatusCode::ACCOUNT_LOCKED_OUT));
+    }));
+    tokio::time::timeout(Duration::from_secs(15), test)
+        .await
+        .expect("test timed out");
+
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(
+        asked[0].ip().is_loopback(),
+        "asked with the client's address: {asked:?}"
+    );
+}
+
+// oracle: mutant not asking `logon_refusal` for a newcomer that would preempt the live session
+#[tokio::test]
+async fn logon_refusal_refuses_a_preempting_newcomer() {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (mut server, _display_tx) = hybrid_server_with(Some(Box::new(LockOutAfterFirst(Arc::clone(&asked)))));
+    let handle = server.handle().clone();
+    let local = tokio::task::LocalSet::new();
+    let test = Box::pin(local.run_until(async move {
+        let server_task = tokio::task::spawn_local(async move { server.run().await });
+        let addr = handle.local_addr().await.unwrap().unwrap();
+        let (mut first, _) = connect_client(addr, |client_addr| {
+            connector::ClientConnector::new(hybrid_client_config(), client_addr)
+        })
+        .await;
+        first
+            .read_pdu()
+            .await
+            .expect("the incumbent's logon notification, sent at activation");
+
+        let second = connect_client_with(
+            addr,
+            |client_addr| connector::ClientConnector::new(hybrid_client_config(), client_addr),
+            |stream| stream,
+        )
+        .await;
+        assert_eq!(credssp_status(second), Some(server::NStatusCode::ACCOUNT_LOCKED_OUT));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), first.read_pdu())
+                .await
+                .is_err(),
+            "the live session must carry on"
+        );
+        server_task.abort();
+    }));
+    tokio::time::timeout(Duration::from_secs(15), test)
+        .await
+        .expect("test timed out");
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+}
