@@ -11,7 +11,7 @@ use ironrdp_pdu::codecs::rfx::FrameAcknowledgePdu;
 use ironrdp_pdu::fast_path::{FastPathHeader, FastPathUpdate, FastPathUpdatePdu, Fragmentation, UpdateCode};
 use ironrdp_pdu::geometry::{InclusiveRectangle, Rectangle as _};
 use ironrdp_pdu::pointer::PointerUpdateData;
-use ironrdp_pdu::rdp::capability_sets::{CODEC_ID_NONE, CODEC_ID_REMOTEFX, CodecId};
+use ironrdp_pdu::rdp::capability_sets::{CODEC_ID_NONE, CODEC_ID_NSCODEC, CODEC_ID_REMOTEFX, CodecId};
 use ironrdp_pdu::rdp::headers::{CompressionFlags, ShareDataPdu};
 use ironrdp_pdu::surface_commands::{FrameAction, FrameMarkerPdu, SurfaceCommand};
 use tracing::{debug, trace, warn};
@@ -152,6 +152,7 @@ impl Processor {
     }
 
     /// Returns whether a malformed visual update requires a one-time full redraw request.
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn take_bitmap_recovery_request(&mut self) -> bool {
         core::mem::take(&mut self.bitmap_recovery_pending)
     }
@@ -803,6 +804,42 @@ impl Processor {
                                 }
                                 Err(error) => return Err(error),
                             };
+                            update_rectangle = update_rectangle
+                                .map(|rect: InclusiveRectangle| rect.union(&rectangle))
+                                .or(Some(rectangle));
+                        }
+                        CODEC_ID_NSCODEC => {
+                            let Some(destination) = destination else {
+                                ignore_empty();
+                                continue;
+                            };
+                            // The decoder allocates planes from the bitmap's size, so a bitmap that cannot land on
+                            // the desktop is dropped before decoding.
+                            if !image.rect_fits(&destination) {
+                                warn!(?destination, "Ignoring NSCodec surface bits outside the desktop");
+                                continue;
+                            }
+                            let mut pixels = match ironrdp_graphics::nscodec::decode(
+                                bits.extended_bitmap_data.data,
+                                width,
+                                height,
+                            ) {
+                                Ok(pixels) => pixels,
+                                // MS-RDPNSC 3.1.5.2 says the connection SHOULD be dropped on invalid data.
+                                // Like the other surface bits codecs, the bitmap is skipped and a redraw requested
+                                // instead, so one bad bitmap does not end the session.
+                                Err(error) => {
+                                    warn!(%error, "Ignoring malformed NSCodec surface bits");
+                                    self.request_bitmap_recovery();
+                                    continue;
+                                }
+                            };
+                            for pixel in pixels.chunks_exact_mut(4) {
+                                pixel.swap(0, 2);
+                            }
+                            // The decoder returns four bytes for each of the `width` x `height` pixels, and the
+                            // destination has that same size, so the buffer covers exactly the destination.
+                            let rectangle = image.apply_rgba32(&pixels, &destination, false)?;
                             update_rectangle = update_rectangle
                                 .map(|rect: InclusiveRectangle| rect.union(&rectangle))
                                 .or(Some(rectangle));
