@@ -564,6 +564,17 @@ pub struct Cliprdr<R: Role> {
     _marker: core::marker::PhantomData<R>,
 }
 
+/// Name of the dynamic virtual channel that carries the clipboard PDUs in place of the `cliprdr` static channel.
+///
+/// Each DVC message carries one complete clipboard PDU, so a [`Cliprdr`] processor runs on this channel unchanged,
+/// for example through `ironrdp_dvc::SvcOverDvc`.
+/// No capability announces the channel: the Windows App client omits the `cliprdr` static channel and listens on this one instead.
+/// See [`PROTOCOL.md`] for the observed client behavior.
+///
+/// [`PROTOCOL.md`]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-cliprdr/PROTOCOL.md
+// UNTESTED: that a server opens this channel when the client network data lacks `cliprdr`, without other configuration.
+pub const DVC_CHANNEL_NAME: &str = "CLIPRDR_DVC";
+
 pub type CliprdrClient = Cliprdr<Client>;
 pub type CliprdrServer = Cliprdr<Server>;
 

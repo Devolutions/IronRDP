@@ -6,4 +6,7 @@ The default `std` feature integrates encoded PDUs with `ironrdp-svc` and provide
 It performs no I/O, so native and WebAssembly clients share it.
 The `alloc` feature supports `no_std` consumers with heap allocation.
 
+The `dvc` module also covers the `Microsoft::Windows::RDS::RAIL` and `Microsoft::Windows::RDS::RAILV2` dynamic virtual channels, which [PROTOCOL.md](PROTOCOL.md) describes.
+The `dvc` feature adds client processors for them on `ironrdp-dvc`.
+
 [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/
