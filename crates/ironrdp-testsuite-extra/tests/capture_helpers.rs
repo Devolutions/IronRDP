@@ -294,8 +294,18 @@ fn playback_advertises_decodable_formats_in_server_order() {
         bits_per_sample: 16,
         data: None,
     };
+    let mp3 = AudioFormat {
+        format: WaveFormat::MPEGLAYER3,
+        n_channels: 2,
+        n_samples_per_sec: 44_100,
+        n_avg_bytes_per_sec: 16_000,
+        n_block_align: 1,
+        bits_per_sample: 0,
+        data: None,
+    };
     let server = vec![
         codec::ms_adpcm_format(2, 44_100, 2048),
+        mp3,
         gsm(),
         pcm.clone(),
         codec::ima_adpcm_format(1, 22_050, 512),
@@ -308,6 +318,7 @@ fn playback_advertises_decodable_formats_in_server_order() {
         chosen,
         vec![
             codec::ms_adpcm_format(2, 44_100, 2048),
+            gsm(),
             pcm,
             codec::ima_adpcm_format(1, 22_050, 512),
             codec::mulaw_format(2, 22_050),

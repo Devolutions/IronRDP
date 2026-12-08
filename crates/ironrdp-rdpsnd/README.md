@@ -28,6 +28,7 @@ server sends nothing on `AUDIO_PLAYBACK_LOSSY_DVC`, which Windows uses only over
 
 The crate performs no I/O. It also provides:
 
-- `codec`: decoders and encoders for PCM, G.711 A-law and µ-law, IMA ADPCM and Microsoft ADPCM;
+- `codec`: decoders and encoders for PCM, G.711 A-law and µ-law, IMA ADPCM and Microsoft ADPCM, and a
+  GSM 6.10 decoder;
 - `playout`: a jitter-buffer policy that keeps a latency target, rebuffers after underruns, absorbs
   clock drift and discards backlogs.

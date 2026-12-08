@@ -4,15 +4,16 @@
 //! 16-bit PCM, and [`AudioEncoder`] does the reverse. Both are pure computation: they hold the
 //! codec state between calls and perform no I/O.
 //!
-//! Implemented formats: 8-bit and 16-bit PCM, G.711 A-law and µ-law, IMA (DVI) ADPCM and
-//! Microsoft ADPCM. These are the codecs Windows ships for audio redirection besides AAC, GSM 6.10
-//! and G.723.1 ([MS-RDPEA] Appendix A, "Section 2.2.2.1.1").
+//! Implemented formats: 8-bit and 16-bit PCM, G.711 A-law and µ-law, IMA (DVI) ADPCM, Microsoft
+//! ADPCM and GSM 6.10 (decoding only). These are the codecs Windows ships for audio redirection
+//! besides AAC and G.723.1 ([MS-RDPEA] Appendix A, "Section 2.2.2.1.1").
 //!
 //! [MS-RDPEA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/bea2d5cf-e3b9-4419-92e5-0e074ff9bc5b
 //! [MS-RDPEAI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeai/2eb8be0c-4f17-418b-9911-edb8d2ffcde5
 
 mod adpcm;
 mod g711;
+mod gsm610;
 
 use core::fmt;
 
@@ -52,6 +53,7 @@ enum Codec {
     MuLaw,
     ImaAdpcm(adpcm::ImaAdpcm),
     MsAdpcm(adpcm::MsAdpcm),
+    Gsm610(Box<gsm610::Gsm610>),
 }
 
 impl Codec {
@@ -99,8 +101,30 @@ impl Codec {
                     coefficients,
                 )?))
             }
+            WaveFormat::GSM610 => {
+                if channels != 1 {
+                    return Err(CodecError::InvalidFormat("GSM 6.10 supports one channel"));
+                }
+                if block_align != gsm610::BLOCK_SIZE {
+                    return Err(CodecError::InvalidFormat("GSM 6.10 uses 65-byte blocks"));
+                }
+                // wBitsPerSample is zero in the Windows codec's format and carries no meaning, so
+                // it is not checked. The extra bytes, when present, start with wSamplesPerBlock.
+                if let Some(data) = format.data.as_deref() {
+                    let samples_per_block = data.first_chunk::<2>().map(|bytes| u16::from_le_bytes(*bytes));
+                    if samples_per_block.map(usize::from) != Some(gsm610::SAMPLES_PER_BLOCK) {
+                        return Err(CodecError::InvalidFormat("GSM 6.10 blocks hold 320 samples"));
+                    }
+                }
+                Ok(Self::Gsm610(Box::new(gsm610::Gsm610::new())))
+            }
             other => Err(CodecError::UnsupportedFormat(other)),
         }
+    }
+
+    /// Returns whether [`AudioEncoder`] can encode this codec.
+    fn can_encode(&self) -> bool {
+        !matches!(self, Self::Gsm610(_))
     }
 }
 
@@ -128,11 +152,14 @@ impl AudioDecoder {
     /// Decodes `data` and appends the interleaved samples to `out`.
     ///
     /// ADPCM data is split into blocks of `nBlockAlign` bytes; a shorter final block is decoded as
-    /// far as it goes. On error, `out` keeps the samples of the blocks decoded before the failure.
+    /// far as it goes. GSM 6.10 data must be a whole number of blocks. On error, `out` keeps the
+    /// samples of the blocks decoded before the failure.
     ///
-    /// Each call must start on a block boundary: no state carries over between calls, because a
-    /// wave sample is a self-contained piece of encoded audio. Windows servers encode every sample
-    /// with the ACM codec, which emits whole blocks, so wave PDUs never split a block.
+    /// Each call must start on a block boundary. ADPCM blocks carry no state between them, because
+    /// each starts from its own header. GSM 6.10 frames continue the synthesis filter state of the
+    /// previous frame, so its decoder keeps that state from one call to the next, as one stream.
+    /// Windows servers encode every sample with the ACM codec, which emits whole blocks, so wave
+    /// PDUs never split a block.
     pub fn decode(&mut self, data: &[u8], out: &mut Vec<i16>) -> Result<(), CodecError> {
         match &mut self.codec {
             Codec::Pcm8 => out.extend(data.iter().map(|sample| (i16::from(*sample) - 128) << 8)),
@@ -152,6 +179,7 @@ impl AudioDecoder {
                     codec.decode_block(block, out)?;
                 }
             }
+            Codec::Gsm610(codec) => codec.decode(data, out)?,
         }
         Ok(())
     }
@@ -159,7 +187,8 @@ impl AudioDecoder {
 
 /// Encoder from interleaved signed 16-bit PCM to wave data.
 ///
-/// Block codecs (the ADPCM variants) buffer input until a whole block is available.
+/// Block codecs (the ADPCM variants) buffer input until a whole block is available. GSM 6.10 has no
+/// encoder.
 #[derive(Debug, Clone)]
 pub struct AudioEncoder {
     codec: Codec,
@@ -170,8 +199,12 @@ pub struct AudioEncoder {
 impl AudioEncoder {
     /// Builds an encoder for `format`.
     pub fn new(format: &AudioFormat) -> Result<Self, CodecError> {
+        let codec = Codec::new(format)?;
+        if !codec.can_encode() {
+            return Err(CodecError::UnsupportedFormat(format.format));
+        }
         Ok(Self {
-            codec: Codec::new(format)?,
+            codec,
             channels: usize::from(format.n_channels),
             pending: Vec::new(),
         })
@@ -179,7 +212,7 @@ impl AudioEncoder {
 
     /// Returns whether an encoder can be built for `format`.
     pub fn supports(format: &AudioFormat) -> bool {
-        Codec::new(format).is_ok()
+        Codec::new(format).is_ok_and(|codec| codec.can_encode())
     }
 
     /// Frames consumed by one encoded block (one for sample-based codecs).
@@ -188,6 +221,7 @@ impl AudioEncoder {
             Codec::Pcm8 | Codec::Pcm16 | Codec::ALaw | Codec::MuLaw => 1,
             Codec::ImaAdpcm(codec) => codec.frames_per_block(),
             Codec::MsAdpcm(codec) => codec.frames_per_block(),
+            Codec::Gsm610(_) => gsm610::SAMPLES_PER_BLOCK,
         }
     }
 
@@ -208,6 +242,8 @@ impl AudioEncoder {
                 let block = codec.frames_per_block() * self.channels;
                 encode_blocks(&mut self.pending, pcm, block, |frames| codec.encode_block(frames, out));
             }
+            // INVARIANT: `AudioEncoder::new` rejects every codec for which `can_encode` is false.
+            Codec::Gsm610(_) => {}
         }
     }
 }
@@ -320,6 +356,24 @@ pub fn ms_adpcm_format(channels: u16, sample_rate: u32, block_align: u16) -> Aud
         n_block_align: block_align,
         bits_per_sample: 4,
         data: Some(data),
+    }
+}
+
+/// Builds a mono GSM 6.10 format as the Windows codec lays it out: 65-byte blocks of 320 samples.
+///
+/// GSM 6.10 is defined at 8 kHz (13 kbit/s); the Windows codec also accepts other sample rates.
+pub fn gsm610_format(sample_rate: u32) -> AudioFormat {
+    // Both constants are small: 65 and 320.
+    let block_align = u16::try_from(gsm610::BLOCK_SIZE).unwrap_or(u16::MAX);
+    let samples_per_block = u16::try_from(gsm610::SAMPLES_PER_BLOCK).unwrap_or(u16::MAX);
+    AudioFormat {
+        format: WaveFormat::GSM610,
+        n_channels: 1,
+        n_samples_per_sec: sample_rate,
+        n_avg_bytes_per_sec: average_bytes_per_second(sample_rate, block_align, samples_per_block),
+        n_block_align: block_align,
+        bits_per_sample: 0,
+        data: Some(samples_per_block.to_le_bytes().to_vec()),
     }
 }
 

@@ -1,0 +1,179 @@
+//! GSM 6.10 (`WAVE_FORMAT_GSM610`) decoder tests.
+//!
+//! `test_data/audio/gsm610_mono.wav` holds eight blocks encoded by FFmpeg 9.1 with libgsm
+//! (`-c:a libgsm_ms`) from an 8 kHz chirp followed by a full-scale square wave, and
+//! `gsm610_mono.decoded.s16` holds libgsm's decoding of it (FFmpeg's own `gsm_ms` decoder produces
+//! the same samples). GSM 06.10 defines the decoder bit-exactly, so the output must match.
+
+use ironrdp_rdpsnd::codec::{self, AudioDecoder, AudioEncoder, CodecError};
+use ironrdp_rdpsnd::pdu::{AudioFormat, WaveFormat};
+use rstest::rstest;
+
+use super::codec::{parse_wav, samples};
+
+const BLOCK_SIZE: usize = 65;
+const SAMPLES_PER_BLOCK: usize = 320;
+
+fn decode(data: &[u8]) -> Result<Vec<i16>, CodecError> {
+    let mut out = Vec::new();
+    AudioDecoder::new(&codec::gsm610_format(8000))
+        .unwrap()
+        .decode(data, &mut out)
+        .map(|()| out)
+}
+
+// oracle: reference libgsm 1.0 (via FFmpeg 9.1 libgsm_ms) vector in crates/ironrdp-testsuite-core/test_data/audio
+#[test]
+fn decoder_matches_libgsm() {
+    let (format, data) = parse_wav(include_bytes!("../../test_data/audio/gsm610_mono.wav"));
+    let reference = samples(include_bytes!("../../test_data/audio/gsm610_mono.decoded.s16"));
+    let mut decoder = AudioDecoder::new(&format).unwrap();
+
+    let mut pcm = Vec::new();
+    decoder.decode(data, &mut pcm).unwrap();
+
+    assert_eq!(format, codec::gsm610_format(8000));
+    assert_eq!(pcm, reference);
+}
+
+// oracle: mutant synthesis filter state dropped between wave PDUs
+#[test]
+fn decoder_carries_filter_state_across_calls() {
+    // GSM frames continue the previous frame's filters, so decoding one block per call must match
+    // decoding the whole stream at once.
+    let (format, data) = parse_wav(include_bytes!("../../test_data/audio/gsm610_mono.wav"));
+    let reference = samples(include_bytes!("../../test_data/audio/gsm610_mono.decoded.s16"));
+    let mut decoder = AudioDecoder::new(&format).unwrap();
+
+    let mut pcm = Vec::new();
+    for block in data.chunks(BLOCK_SIZE) {
+        decoder.decode(block, &mut pcm).unwrap();
+    }
+
+    assert_eq!(pcm, reference);
+}
+
+// oracle: reference libgsm 1.0 (via FFmpeg 9.1 libgsm_ms) decoding of two all-zero blocks
+#[test]
+fn all_zero_blocks_decode_like_libgsm() {
+    // An all-zero frame is not silence: LARc = 0 is the most negative log-area ratio and
+    // xMc = 0 the most negative pulse, so the decoder rings with a growing negative offset.
+    let decoded = decode(&[0u8; 2 * BLOCK_SIZE]).unwrap();
+
+    assert_eq!(decoded.len(), 2 * SAMPLES_PER_BLOCK);
+    assert_eq!(
+        decoded[..16],
+        [
+            -56, -56, -64, -120, -120, -128, -184, -184, -192, -248, -256, -264, -320, -360, -400, -480
+        ]
+    );
+    assert_eq!(
+        decoded[SAMPLES_PER_BLOCK..SAMPLES_PER_BLOCK + 8],
+        [-3240, -2936, -3288, -2968, -3256, -3000, -3320, -2944]
+    );
+    assert_eq!(decoded.iter().min(), Some(&-5472));
+    assert_eq!(decoded.iter().max(), Some(&-56));
+}
+
+// oracle: spec MS-RDPEA §2.2.2.1.1 (wave data is whole nBlockAlign-byte blocks)
+#[rstest]
+#[case::empty(0, 0)]
+#[case::one_block(BLOCK_SIZE, SAMPLES_PER_BLOCK)]
+#[case::three_blocks(3 * BLOCK_SIZE, 3 * SAMPLES_PER_BLOCK)]
+fn whole_blocks_decode_to_320_samples_each(#[case] length: usize, #[case] expected: usize) {
+    assert_eq!(decode(&vec![0x5A; length]).unwrap().len(), expected);
+}
+
+// oracle: mutant partial blocks read past the end of the data or emitted as half frames
+#[rstest]
+#[case::shorter_than_a_block(BLOCK_SIZE - 1)]
+#[case::half_a_block(33)]
+#[case::one_byte_over(BLOCK_SIZE + 1)]
+#[case::one_byte_short_of_two(2 * BLOCK_SIZE - 1)]
+fn partial_blocks_are_rejected(#[case] length: usize) {
+    let mut out = vec![7];
+
+    let result = AudioDecoder::new(&codec::gsm610_format(8000))
+        .unwrap()
+        .decode(&vec![0xA5; length], &mut out);
+
+    assert!(matches!(result, Err(CodecError::InvalidData(_))));
+    assert_eq!(out, [7]);
+}
+
+// oracle: reference FFmpeg 9.1 libgsm_ms WAVEFORMATEX (the Windows GSM 6.10 layout: 65-byte blocks, 320 samples)
+#[test]
+fn gsm610_format_matches_windows_codec() {
+    let format = codec::gsm610_format(8000);
+
+    assert_eq!(
+        format,
+        AudioFormat {
+            format: WaveFormat::GSM610,
+            n_channels: 1,
+            n_samples_per_sec: 8000,
+            n_avg_bytes_per_sec: 1625,
+            n_block_align: 65,
+            bits_per_sample: 0,
+            data: Some(vec![0x40, 0x01]),
+        }
+    );
+    assert!(AudioDecoder::supports(&format));
+}
+
+// oracle: mutant decoder built for GSM layouts it cannot decode, or an encoder advertised
+#[rstest]
+#[case::stereo(AudioFormat { n_channels: 2, ..codec::gsm610_format(8000) })]
+#[case::wrong_block_align(AudioFormat { n_block_align: 64, ..codec::gsm610_format(8000) })]
+#[case::wrong_samples_per_block(AudioFormat { data: Some(vec![0xA0, 0x00]), ..codec::gsm610_format(8000) })]
+#[case::truncated_extra_data(AudioFormat { data: Some(vec![0x40]), ..codec::gsm610_format(8000) })]
+fn unsupported_gsm610_formats_are_rejected(#[case] format: AudioFormat) {
+    assert!(!AudioDecoder::supports(&format));
+}
+
+// oracle: spec MS-RDPEA §2.2.2.1.1 (cbSize may be zero; wBitsPerSample has no meaning for GSM)
+#[rstest]
+#[case::no_extra_data(AudioFormat { data: None, ..codec::gsm610_format(8000) })]
+#[case::nonzero_bits_per_sample(AudioFormat { bits_per_sample: 16, ..codec::gsm610_format(8000) })]
+#[case::other_sample_rate(codec::gsm610_format(22050))]
+fn lenient_gsm610_formats_are_accepted(#[case] format: AudioFormat) {
+    assert!(AudioDecoder::supports(&format));
+}
+
+// oracle: mutant encoder advertised for a codec that only decodes
+#[test]
+fn gsm610_has_no_encoder() {
+    let format = codec::gsm610_format(8000);
+
+    assert!(!AudioEncoder::supports(&format));
+    assert!(matches!(
+        AudioEncoder::new(&format),
+        Err(CodecError::UnsupportedFormat(WaveFormat::GSM610))
+    ));
+}
+
+// oracle: property no overflow on arbitrary bit streams; deterministic, chunking-independent output
+#[test]
+fn arbitrary_blocks_decode_deterministically() {
+    // Arbitrary frames drive every saturating path (LARs, long-term gains, lattice filter). The
+    // decoder runs with overflow checks in tests, so a missed saturation panics here. Every output
+    // sample is 13-bit audio upscaled to 16 bits, so its three low bits are zero.
+    use proptest::prelude::*;
+
+    proptest!(|(
+        data in (1usize..8).prop_flat_map(|blocks| proptest::collection::vec(any::<u8>(), blocks * BLOCK_SIZE)),
+    )| {
+        let whole = decode(&data).unwrap();
+        let again = decode(&data).unwrap();
+        let mut decoder = AudioDecoder::new(&codec::gsm610_format(8000)).unwrap();
+        let mut block_by_block = Vec::new();
+        for block in data.chunks(BLOCK_SIZE) {
+            decoder.decode(block, &mut block_by_block).unwrap();
+        }
+
+        prop_assert_eq!(whole.len(), data.len() / BLOCK_SIZE * SAMPLES_PER_BLOCK);
+        prop_assert!(whole.iter().all(|sample| sample & 7 == 0));
+        prop_assert_eq!(&again, &whole);
+        prop_assert_eq!(block_by_block, whole);
+    });
+}
