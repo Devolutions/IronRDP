@@ -5,7 +5,6 @@
 //! efficiently encode text, UI elements, and icons.
 
 mod glyph_cache;
-mod nscodec;
 mod vbar_cache;
 
 pub use self::glyph_cache::{GLYPH_CACHE_SIZE, GlyphCache, GlyphEntry};
@@ -379,7 +378,7 @@ impl ClearCodecDecoder {
                 }
             }
             SubcodecId::NsCodec => {
-                let pixels = nscodec::decode(sub.bitmap_data, sub.width, sub.height)?;
+                let pixels = crate::nscodec::decode(sub.bitmap_data, sub.width, sub.height)?;
                 let w = usize::from(sub.width);
                 let h = usize::from(sub.height);
 
