@@ -1,9 +1,16 @@
-//! NSCodec payload decoding for ClearCodec layer-three regions.
+//! NSCodec Compressed Bitmap Stream decoding ([MS-RDPNSC] 2.2.2).
 //!
-//! ClearCodec embeds an NSCodec Compressed Bitmap Stream ([MS-RDPNSC] 2.2.2) directly inside a positioned subcodec region ([MS-RDPEGFX] 2.2.4.1.1.3.1).
-//! Unlike the classic bitmap-update transport, which wraps the stream in Extended Bitmap Data ([MS-RDPBCGR] 2.2.9.2.1.1), the containing subcodec supplies its dimensions.
+//! The stream arrives in two containers, and both supply its dimensions:
+//!
+//! - Extended Bitmap Data ([MS-RDPBCGR] 2.2.9.2.1.1) of a Set Surface Bits or Stream Surface Bits
+//!   command, when the client advertised NSCodec in its Bitmap Codecs Capability Set.
+//! - A positioned ClearCodec subcodec region ([MS-RDPEGFX] 2.2.4.1.1.3.1).
+//!
+//! [MS-RDPNSC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpnsc
+//! [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr
+//! [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx
 
-use ironrdp_core::{DecodeResult, invalid_field_err};
+use ironrdp_core::{DecodeResult, ReadCursor, invalid_field_err};
 
 const HEADER_SIZE: usize = 4 /* LumaPlaneByteCount */
     + 4 /* OrangeChromaPlaneByteCount */
@@ -14,10 +21,17 @@ const HEADER_SIZE: usize = 4 /* LumaPlaneByteCount */
     + 2 /* Reserved */;
 const RLE_END_DATA_SIZE: usize = 4;
 
-/// Decode an NSCodec compressed bitmap stream into top-down BGRA pixels.
+/// Decode an NSCodec compressed bitmap stream of `width` x `height` pixels into top-down BGRA
+/// pixels, four bytes per pixel with no row padding.
 ///
-/// The stream uses AYCoCg planes, optionally with 4:2:0 chroma subsampling.
-pub(super) fn decode(data: &[u8], width: u16, height: u16) -> DecodeResult<Vec<u8>> {
+/// The stream uses AYCoCg planes, optionally with 4:2:0 chroma subsampling. Pixels are opaque
+/// when the stream carries no alpha plane.
+///
+/// # Errors
+///
+/// Returns an error when the header is invalid, the plane lengths disagree with the stream
+/// length, or a plane does not decode to the size the dimensions require.
+pub fn decode(data: &[u8], width: u16, height: u16) -> DecodeResult<Vec<u8>> {
     #![allow(clippy::similar_names, reason = "Co and Cg are protocol-defined plane names")]
 
     if data.len() < HEADER_SIZE {
@@ -27,16 +41,16 @@ pub(super) fn decode(data: &[u8], width: u16, height: u16) -> DecodeResult<Vec<u
         ));
     }
 
-    let luma_len = usize::try_from(u32::from_le_bytes(data[0..4].try_into().expect("4-byte slice")))
-        .map_err(|_| invalid_field_err!("lumaPlaneByteCount", "length does not fit in usize"))?;
-    let co_len = usize::try_from(u32::from_le_bytes(data[4..8].try_into().expect("4-byte slice")))
-        .map_err(|_| invalid_field_err!("orangeChromaPlaneByteCount", "length does not fit in usize"))?;
-    let cg_len = usize::try_from(u32::from_le_bytes(data[8..12].try_into().expect("4-byte slice")))
-        .map_err(|_| invalid_field_err!("greenChromaPlaneByteCount", "length does not fit in usize"))?;
-    let alpha_len = usize::try_from(u32::from_le_bytes(data[12..16].try_into().expect("4-byte slice")))
-        .map_err(|_| invalid_field_err!("alphaPlaneByteCount", "length does not fit in usize"))?;
-    let color_loss_level = data[16];
-    let chroma_subsampling = data[17];
+    let mut header = ReadCursor::new(&data[..HEADER_SIZE]);
+    let mut read_len = |field: &'static str| {
+        usize::try_from(header.read_u32()).map_err(|_| invalid_field_err!(field, "length does not fit in usize"))
+    };
+    let luma_len = read_len("lumaPlaneByteCount")?;
+    let co_len = read_len("orangeChromaPlaneByteCount")?;
+    let cg_len = read_len("greenChromaPlaneByteCount")?;
+    let alpha_len = read_len("alphaPlaneByteCount")?;
+    let color_loss_level = header.read_u8();
+    let chroma_subsampling = header.read_u8();
 
     if !(1..=7).contains(&color_loss_level) {
         return Err(invalid_field_err!("colorLossLevel", "must be in the range 1-7"));
