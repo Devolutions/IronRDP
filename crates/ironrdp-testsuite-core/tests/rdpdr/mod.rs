@@ -3180,8 +3180,40 @@ fn drive_request_sends_the_named_request_and_reports_its_completion_id(
     let mut by_method = RdpdrServer::new(Box::new(NoopRdpdrServerBackend));
     handshake_to_active(&mut by_method);
 
+    // An earlier request on each server, so that the one under test has a CompletionId to follow.
+    let earlier = by_message
+        .drive_request(RdpdrServerMessage::Close {
+            device_id: 1,
+            file_id: 1,
+        })
+        .unwrap();
+    by_method.drive_close(1, 1).unwrap();
+
+    let on_wire = request_on_the_wire(&message, earlier.completion_id.wrapping_add(1));
+    let input_buffer = match &message {
+        RdpdrServerMessage::DeviceControl { input_buffer, .. } => input_buffer.clone(),
+        _ => Vec::new(),
+    };
     let request = by_message.drive_request(message).unwrap();
     let expected = named_method(&mut by_method).unwrap();
+
+    // oracle: spec MS-RDPEFS §2.2.1.4 - the request opens with RDPDR_CTYP_CORE and PAKID_CORE_DEVICE_IOREQUEST.
+    let bytes = request.messages[0].encode_unframed_pdu().unwrap();
+    assert_eq!(bytes[..4], [0x72, 0x44, 0x52, 0x49]);
+
+    // oracle: spec MS-RDPEFS §2.2.1.4 and §2.2.3.3 for the layout, and the drive_* documentation for the values the
+    // message doesn't carry.
+    let mut src = ReadCursor::new(&bytes[4..]);
+    let header = DeviceIoRequest::decode(&mut src).unwrap();
+    let decoded = ServerDriveIoRequest::decode(header, &mut src).unwrap();
+    assert_eq!(decoded, on_wire);
+    // The decoder leaves a device control request's InputBuffer, which ends the request, unread.
+    // Every other case gives an empty one.
+    assert!(bytes.ends_with(&input_buffer));
+
+    // oracle: mutant a drive_* method registering more than one request, which would skip a CompletionId.
+    assert_eq!(request.completion_id, earlier.completion_id.wrapping_add(1));
+    assert_eq!(request.messages.len(), 1);
 
     // oracle: mutant an arm of drive_request calling another drive_* method, or passing its arguments in another order.
     assert_eq!(
@@ -3198,6 +3230,167 @@ fn drive_request_sends_the_named_request_and_reports_its_completion_id(
     // oracle: spec MS-RDPEFS §2.2.1.4 - CompletionId follows the 4-byte Header, DeviceId and FileId in
     // DR_DEVICE_IOREQUEST.
     assert_eq!(request.completion_id, completion_id_of(&request.messages[0]));
+}
+
+/// The request a client should read for `message`, with the values MS-RDPEFS and the `drive_*` documentation fix for
+/// the fields the message doesn't carry.
+fn request_on_the_wire(message: &RdpdrServerMessage, completion_id: u32) -> ServerDriveIoRequest {
+    let header = |device_id, file_id, major_function, minor_function| DeviceIoRequest {
+        device_id,
+        file_id,
+        completion_id,
+        major_function,
+        minor_function,
+    };
+    // MinorFunction is meaningful only for IRP_MJ_DIRECTORY_CONTROL.
+    let none = MinorFunction::from(0);
+
+    match message {
+        RdpdrServerMessage::Create {
+            device_id,
+            path,
+            desired_access,
+            create_disposition,
+            create_options,
+        } => ServerDriveIoRequest::ServerCreateDriveRequest(DeviceCreateRequest {
+            device_io_request: header(*device_id, 0, MajorFunction::Create, none),
+            desired_access: desired_access.clone(),
+            allocation_size: 0,
+            file_attributes: FileAttributes::empty(),
+            shared_access: SharedAccess::all(),
+            create_disposition: *create_disposition,
+            create_options: create_options.clone(),
+            path: path.clone(),
+        }),
+        RdpdrServerMessage::Read {
+            device_id,
+            file_id,
+            length,
+            offset,
+        } => ServerDriveIoRequest::DeviceReadRequest(DeviceReadRequest {
+            device_io_request: header(*device_id, *file_id, MajorFunction::Read, none),
+            length: *length,
+            offset: *offset,
+        }),
+        RdpdrServerMessage::Write {
+            device_id,
+            file_id,
+            data,
+            offset,
+        } => ServerDriveIoRequest::DeviceWriteRequest(DeviceWriteRequest {
+            device_io_request: header(*device_id, *file_id, MajorFunction::Write, none),
+            offset: *offset,
+            write_data: data.clone(),
+        }),
+        RdpdrServerMessage::Close { device_id, file_id } => {
+            ServerDriveIoRequest::DeviceCloseRequest(DeviceCloseRequest {
+                device_io_request: header(*device_id, *file_id, MajorFunction::Close, none),
+            })
+        }
+        RdpdrServerMessage::FlushBuffers { device_id, file_id } => {
+            ServerDriveIoRequest::DeviceFlushBuffersRequest(DeviceFlushBuffersRequest {
+                device_io_request: header(*device_id, *file_id, MajorFunction::FlushBuffers, none),
+            })
+        }
+        RdpdrServerMessage::QueryInformation {
+            device_id,
+            file_id,
+            info_class,
+        } => ServerDriveIoRequest::ServerDriveQueryInformationRequest(ServerDriveQueryInformationRequest {
+            device_io_request: header(*device_id, *file_id, MajorFunction::QueryInformation, none),
+            file_info_class_lvl: info_class.clone(),
+        }),
+        RdpdrServerMessage::SetInformation {
+            device_id,
+            file_id,
+            set_buffer,
+        } => ServerDriveIoRequest::ServerDriveSetInformationRequest(ServerDriveSetInformationRequest {
+            device_io_request: header(*device_id, *file_id, MajorFunction::SetInformation, none),
+            set_buffer: set_buffer.clone(),
+        }),
+        RdpdrServerMessage::QueryDirectory {
+            device_id,
+            file_id,
+            info_class,
+            path,
+            initial_query,
+        } => ServerDriveIoRequest::ServerDriveQueryDirectoryRequest(ServerDriveQueryDirectoryRequest {
+            device_io_request: header(
+                *device_id,
+                *file_id,
+                MajorFunction::DirectoryControl,
+                MinorFunction::IRP_MN_QUERY_DIRECTORY,
+            ),
+            file_info_class_lvl: info_class.clone(),
+            initial_query: u8::from(*initial_query),
+            path: path.clone(),
+        }),
+        RdpdrServerMessage::NotifyChangeDirectory {
+            device_id,
+            file_id,
+            watch_tree,
+            completion_filter,
+        } => ServerDriveIoRequest::ServerDriveNotifyChangeDirectoryRequest(ServerDriveNotifyChangeDirectoryRequest {
+            device_io_request: header(
+                *device_id,
+                *file_id,
+                MajorFunction::DirectoryControl,
+                MinorFunction::IRP_MN_NOTIFY_CHANGE_DIRECTORY,
+            ),
+            watch_tree: u8::from(*watch_tree),
+            completion_filter: *completion_filter,
+        }),
+        RdpdrServerMessage::QueryVolumeInformation {
+            device_id,
+            file_id,
+            fs_info_class,
+        } => ServerDriveIoRequest::ServerDriveQueryVolumeInformationRequest(ServerDriveQueryVolumeInformationRequest {
+            device_io_request: header(*device_id, *file_id, MajorFunction::QueryVolumeInformation, none),
+            fs_info_class_lvl: fs_info_class.clone(),
+        }),
+        RdpdrServerMessage::LockControl {
+            device_id,
+            file_id,
+            operation,
+            wait,
+            locks,
+        } => ServerDriveIoRequest::ServerDriveLockControlRequest(ServerDriveLockControlRequest {
+            device_io_request: header(*device_id, *file_id, MajorFunction::LockControl, none),
+            operation: *operation,
+            wait: *wait,
+            locks: locks.clone(),
+        }),
+        RdpdrServerMessage::QuerySecurity {
+            device_id,
+            file_id,
+            security_information,
+        } => ServerDriveIoRequest::ServerDriveQuerySecurityRequest(ServerDriveQuerySecurityRequest {
+            device_io_request: header(*device_id, *file_id, MajorFunction::QuerySecurity, none),
+            security_information: *security_information,
+        }),
+        RdpdrServerMessage::SetSecurity {
+            device_id,
+            file_id,
+            security_information,
+            security_descriptor,
+        } => ServerDriveIoRequest::ServerDriveSetSecurityRequest(ServerDriveSetSecurityRequest {
+            device_io_request: header(*device_id, *file_id, MajorFunction::SetSecurity, none),
+            security_information: *security_information,
+            security_descriptor: security_descriptor.clone(),
+        }),
+        RdpdrServerMessage::DeviceControl {
+            device_id,
+            file_id,
+            io_control_code,
+            input_buffer,
+            output_buffer_length,
+        } => ServerDriveIoRequest::DeviceControlRequest(DeviceControlRequest {
+            header: header(*device_id, *file_id, MajorFunction::DeviceControl, none),
+            output_buffer_length: *output_buffer_length,
+            input_buffer_length: u32::try_from(input_buffer.len()).unwrap(),
+            io_control_code: AnyIoCtlCode(*io_control_code),
+        }),
+    }
 }
 
 // oracle: spec MS-RDPEFS §2.2.1.4 - CompletionId is "a unique ID for each request", valid until its Device I/O Response

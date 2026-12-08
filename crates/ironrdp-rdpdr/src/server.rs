@@ -144,6 +144,8 @@ impl PendingIrp {
 struct IrpTracker {
     next_completion_id: u32,
     pending: HashMap<u32, PendingIrp>,
+    /// The `CompletionId` of the latest [`Self::register`] call, until a caller takes it.
+    last_registered: Option<u32>,
 }
 
 impl IrpTracker {
@@ -151,23 +153,19 @@ impl IrpTracker {
         Self::default()
     }
 
-    /// The `CompletionId` the next [`Self::register`] call registers its request under.
-    fn next_free_completion_id(&self) -> u32 {
-        let mut id = self.next_completion_id;
-        // `CompletionId` space (2^32) is only exhaustible by ~4 billion simultaneously outstanding requests.
-        // This loop is defensive, not expected to iterate.
-        while self.pending.contains_key(&id) {
-            id = id.wrapping_add(1);
-        }
-        id
-    }
-
     /// Allocates a `CompletionId` and registers `irp` under it.
     fn register(&mut self, irp: PendingIrp) -> u32 {
-        let id = self.next_free_completion_id();
-        self.next_completion_id = id.wrapping_add(1);
-        self.pending.insert(id, irp);
-        id
+        loop {
+            let id = self.next_completion_id;
+            self.next_completion_id = self.next_completion_id.wrapping_add(1);
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.pending.entry(id) {
+                entry.insert(irp);
+                self.last_registered = Some(id);
+                return id;
+            }
+            // `CompletionId` space (2^32) is only exhaustible by ~4 billion simultaneously
+            // outstanding requests; this loop is defensive, not expected to iterate.
+        }
     }
 
     /// Looks up and removes the pending IRP for `completion_id`, if any.
@@ -719,8 +717,6 @@ impl RdpdrServer {
             return Err(pdu_other_err!("RdpdrServer", "drive I/O requires an active session"));
         }
 
-        // INVARIANT: Every `drive_*` method sends exactly one request through this function, and this `register` call
-        // is the first change any of them makes to `pending_irps`.
         let completion_id = self.pending_irps.register(pending);
         let request = build(completion_id);
 
@@ -740,9 +736,8 @@ impl RdpdrServer {
     /// its response's `DeviceIoResponse`, which lets a caller with several requests outstanding tell their completions
     /// apart.
     pub fn drive_request(&mut self, message: RdpdrServerMessage) -> PduResult<RegisteredDriveRequest> {
-        // Per the invariant in `send_device_io_request`, the `drive_*` method called below registers its request under
-        // this value.
-        let completion_id = self.pending_irps.next_free_completion_id();
+        // Cleared first, so that only a registration made by the `drive_*` call below is reported.
+        self.pending_irps.last_registered = None;
 
         let messages = match message {
             RdpdrServerMessage::Create {
@@ -820,6 +815,13 @@ impl RdpdrServer {
                 output_buffer_length,
             } => self.drive_device_control(device_id, file_id, io_control_code, input_buffer, output_buffer_length),
         }?;
+
+        // UNTESTED: Every `drive_*` method registers a request before it succeeds, so no caller reaches this error.
+        let completion_id = self
+            .pending_irps
+            .last_registered
+            .take()
+            .ok_or_else(|| pdu_other_err!("RdpdrServer", "drive request registered no CompletionId"))?;
 
         Ok(RegisteredDriveRequest {
             completion_id,
