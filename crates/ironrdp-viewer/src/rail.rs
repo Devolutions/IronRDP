@@ -150,6 +150,23 @@ impl RailWindowModel {
     pub fn window_relative(&self, x: i32, y: i32) -> (i32, i32) {
         (x.saturating_sub(self.x), y.saturating_sub(self.y))
     }
+
+    /// Where this window's top-left corner lies in the session image, given the top-left corner of the
+    /// client desktop (`desktop_origin`, from the primary monitor's).
+    ///
+    /// Window orders place windows from the primary monitor's top-left corner ([MS-RDPERP] 2.2.1.3.1.2.1), which
+    /// monitors left of or above it put inside the desktop ([MS-RDPBCGR] 2.2.1.3.6.1). The session image and pointer
+    /// input start at the desktop's top-left corner instead ([MS-RDPBCGR] 2.2.8.1.1.3.1.1.3), so a window's pixels
+    /// and the points over it are `desktop_origin` away from its window order position.
+    ///
+    /// [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr
+    pub fn session_position(&self, desktop_origin: (i32, i32)) -> (i32, i32) {
+        (
+            self.x.saturating_sub(desktop_origin.0),
+            self.y.saturating_sub(desktop_origin.1),
+        )
+    }
 }
 
 /// Translates a window-relative position by the window's screen origin, clamped to the
@@ -883,11 +900,9 @@ impl RailWindows {
     }
 
     /// A window's position on the session desktop, whose origin is the client desktop's top-left
-    /// corner, as pointer input needs it ([MS-RDPBCGR] 2.2.8.1.1.3.1.1.3: relative to the top-left
-    /// corner of the server's desktop); window orders place windows from the primary monitor's.
+    /// corner, as pointer input and the session image need it; see [`RailWindowModel::session_position`].
     pub(crate) fn session_origin(&self, window_id: u32) -> Option<(i32, i32)> {
-        let model = self.model(window_id)?;
-        Some((model.x - self.desktop_origin.0, model.y - self.desktop_origin.1))
+        Some(self.model(window_id)?.session_position(self.desktop_origin))
     }
 
     /// Tags windows created from now on for WSLg's client plug-in, with `provider` (the first
@@ -1417,10 +1432,11 @@ impl RailWindows {
         let pixels = match &window.pixels {
             Some(pixels) => pixels.crop(size.width, size.height),
             None if frame.is_empty() => return,
+            // The session frame starts at the desktop's top-left corner, not at the primary monitor's.
             None => crop_frame(
                 frame,
                 frame_size,
-                (window.model.x, window.model.y),
+                window.model.session_position(self.desktop_origin),
                 (size.width, size.height),
             ),
         };
