@@ -15,6 +15,7 @@ use ironrdp_egfx::server::{
 use ironrdp_graphics::zgfx::{CompressionMode, Decompressor};
 use ironrdp_pdu::gcc::{Monitor, MonitorFlags};
 use ironrdp_pdu::geometry::ExclusiveRectangle;
+use proptest::prelude::*;
 use rstest::rstest;
 
 // ============================================================================
@@ -261,25 +262,197 @@ fn small_cache_the_client_sent_beside_thinclient_is_confirmed(
     assert_eq!(confirm_on_the_wire(Box::new(handler), advertised), confirmed);
 }
 
-// oracle: mutant keeping a client's SMALL_CACHE without THINCLIENT, which changes the confirm of a client that isn't a thin client
+// oracle: spec MS-RDPEGFX §1.7 (only the flags sent in the confirm apply, so a constraint dropped from it no longer binds the server)
+// oracle: reference FreeRDP/FreeRDP@2d83e7295878:channels/rdpgfx/client/rdpgfx_main.c (aborts on a confirm without SMALL_CACHE or AVC_THINCLIENT when its small-cache or thin-client setting is on)
 #[rstest]
-#[case::v8(
+// oracle: spec MS-RDPEGFX §2.2.3.1 (SMALL_CACHE constrains the bitmap cache to 16 MB)
+#[case::small_cache_v8(
     CapabilitySet::V8 { flags: CapabilitiesV8Flags::empty() },
     CapabilitySet::V8 { flags: CapabilitiesV8Flags::SMALL_CACHE },
-    CapabilitySet::V8 { flags: CapabilitiesV8Flags::empty() },
+    CapabilitySet::V8 { flags: CapabilitiesV8Flags::SMALL_CACHE },
 )]
-#[case::v8_1(
+// oracle: spec MS-RDPEGFX §2.2.3.2 (SMALL_CACHE | AVC420_ENABLED is a combination a version 8.1 set may hold)
+#[case::small_cache_v8_1(
     CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::AVC420_ENABLED },
     CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::SMALL_CACHE | CapabilitiesV81Flags::AVC420_ENABLED },
-    CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::AVC420_ENABLED },
+    CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::SMALL_CACHE | CapabilitiesV81Flags::AVC420_ENABLED },
 )]
-fn small_cache_without_thinclient_is_confirmed_only_from_a_server_set_that_has_it(
+// oracle: spec MS-RDPEGFX §2.2.3.3 (SMALL_CACHE, as 2.2.3.1 defines it, constrains the bitmap cache)
+#[case::small_cache_v10(
+    CapabilitySet::V10 { flags: CapabilitiesV10Flags::empty() },
+    CapabilitySet::V10 { flags: CapabilitiesV10Flags::SMALL_CACHE },
+    CapabilitySet::V10 { flags: CapabilitiesV10Flags::SMALL_CACHE },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.5 (SMALL_CACHE, as 2.2.3.1 defines it, constrains the bitmap cache)
+#[case::small_cache_v10_2(
+    CapabilitySet::V10_2 { flags: CapabilitiesV10Flags::empty() },
+    CapabilitySet::V10_2 { flags: CapabilitiesV10Flags::SMALL_CACHE },
+    CapabilitySet::V10_2 { flags: CapabilitiesV10Flags::SMALL_CACHE },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.6 (AVC_THINCLIENT is a client preference, which binds the server to nothing)
+#[case::avc_thinclient_v10_3(
+    CapabilitySet::V10_3 { flags: CapabilitiesV103Flags::empty() },
+    CapabilitySet::V10_3 { flags: CapabilitiesV103Flags::AVC_THIN_CLIENT },
+    CapabilitySet::V10_3 { flags: CapabilitiesV103Flags::AVC_THIN_CLIENT },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.7 (defines SMALL_CACHE and AVC_THINCLIENT as 2.2.3.1 and 2.2.3.6 do)
+#[case::small_cache_and_avc_thinclient_v10_4(
+    CapabilitySet::V10_4 { flags: CapabilitiesV104Flags::empty() },
+    CapabilitySet::V10_4 { flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::AVC_THIN_CLIENT },
+    CapabilitySet::V10_4 { flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::AVC_THIN_CLIENT },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.8 (SMALL_CACHE, as 2.2.3.1 defines it, constrains the bitmap cache)
+#[case::small_cache_v10_5(
+    CapabilitySet::V10_5 { flags: CapabilitiesV104Flags::empty() },
+    CapabilitySet::V10_5 { flags: CapabilitiesV104Flags::SMALL_CACHE },
+    CapabilitySet::V10_5 { flags: CapabilitiesV104Flags::SMALL_CACHE },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.9 (SMALL_CACHE, as 2.2.3.1 defines it, constrains the bitmap cache)
+#[case::small_cache_v10_6(
+    CapabilitySet::V10_6 { flags: CapabilitiesV104Flags::empty() },
+    CapabilitySet::V10_6 { flags: CapabilitiesV104Flags::SMALL_CACHE },
+    CapabilitySet::V10_6 { flags: CapabilitiesV104Flags::SMALL_CACHE },
+)]
+// oracle: reference FreeRDP/FreeRDP@2d83e7295878:include/freerdp/channels/rdpgfx.h (RDPGFX_CAPVERSION_106_ERR is 0x000A0601)
+// oracle: spec MS-RDPEGFX §2.2.3.9 (SMALL_CACHE, as 2.2.3.1 defines it, constrains the bitmap cache)
+#[case::small_cache_v10_6_err(
+    CapabilitySet::V10_6Err { flags: CapabilitiesV104Flags::empty() },
+    CapabilitySet::V10_6Err { flags: CapabilitiesV104Flags::SMALL_CACHE },
+    CapabilitySet::V10_6Err { flags: CapabilitiesV104Flags::SMALL_CACHE },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.10 (SCALEDMAP_DISABLE rules out the scaled surface mapping PDUs)
+#[case::every_constraint_v10_7(
+    CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::empty() },
+    CapabilitySet::V10_7 {
+        flags: CapabilitiesV107Flags::SMALL_CACHE
+            | CapabilitiesV107Flags::AVC_THIN_CLIENT
+            | CapabilitiesV107Flags::SCALEDMAP_DISABLE,
+    },
+    CapabilitySet::V10_7 {
+        flags: CapabilitiesV107Flags::SMALL_CACHE
+            | CapabilitiesV107Flags::AVC_THIN_CLIENT
+            | CapabilitiesV107Flags::SCALEDMAP_DISABLE,
+    },
+)]
+fn a_matched_confirm_keeps_the_client_constraints(
     #[case] offered: CapabilitySet,
     #[case] advertised: CapabilitySet,
     #[case] confirmed: CapabilitySet,
 ) {
     let handler = PreferredCapsHandler(vec![offered]);
     assert_eq!(confirm_on_the_wire(Box::new(handler), advertised), confirmed);
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.19 (the confirm carries the set the server selected from the client's advertisement)
+// oracle: mutant confirming every flag the client sent, which keeps these flags too
+#[rstest]
+// oracle: spec MS-RDPEGFX §2.2.3.2 (AVC420_ENABLED lets the server send AVC420, and this server's set doesn't have it)
+#[case::avc420_beside_thinclient_and_small_cache_v8_1(
+    CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::empty() },
+    CapabilitySet::V8_1 {
+        flags: CapabilitiesV81Flags::THIN_CLIENT | CapabilitiesV81Flags::SMALL_CACHE | CapabilitiesV81Flags::AVC420_ENABLED,
+    },
+    CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::THIN_CLIENT | CapabilitiesV81Flags::SMALL_CACHE },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.10 (defines only SMALL_CACHE, AVC_DISABLED, AVC_THINCLIENT and SCALEDMAP_DISABLE)
+#[case::undefined_bit_beside_constraints_v10_7(
+    CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::empty() },
+    CapabilitySet::V10_7 {
+        flags: CapabilitiesV107Flags::SMALL_CACHE
+            | CapabilitiesV107Flags::SCALEDMAP_DISABLE
+            | CapabilitiesV107Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::SMALL_CACHE | CapabilitiesV107Flags::SCALEDMAP_DISABLE },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.6 (if AVC_THINCLIENT is set, AVC_DISABLED MUST NOT be set, so the confirm keeps only AVC_DISABLED)
+#[case::avc_thinclient_beside_avc_disabled_v10_4(
+    CapabilitySet::V10_4 { flags: CapabilitiesV104Flags::empty() },
+    CapabilitySet::V10_4 {
+        flags: CapabilitiesV104Flags::SMALL_CACHE
+            | CapabilitiesV104Flags::AVC_DISABLED
+            | CapabilitiesV104Flags::AVC_THIN_CLIENT,
+    },
+    CapabilitySet::V10_4 { flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::AVC_DISABLED },
+)]
+fn a_matched_confirm_keeps_no_more_than_the_client_constraints(
+    #[case] offered: CapabilitySet,
+    #[case] advertised: CapabilitySet,
+    #[case] confirmed: CapabilitySet,
+) {
+    let handler = PreferredCapsHandler(vec![offered]);
+    assert_eq!(confirm_on_the_wire(Box::new(handler), advertised), confirmed);
+}
+
+/// The server's own constraint flags limit only what it offers, so a client that didn't send them doesn't get them.
+// oracle: spec MS-RDPEGFX §2.2.2.19 (the confirm carries the set the server selected from the client's advertisement)
+// oracle: mutant keeping the server's constraint flags in place of the client's
+#[test]
+fn a_matched_confirm_takes_no_constraint_from_the_server() {
+    let handler = PreferredCapsHandler(vec![CapabilitySet::V10_7 {
+        flags: CapabilitiesV107Flags::SMALL_CACHE
+            | CapabilitiesV107Flags::AVC_THIN_CLIENT
+            | CapabilitiesV107Flags::SCALEDMAP_DISABLE,
+    }]);
+    let advertised = CapabilitySet::V10_7 {
+        flags: CapabilitiesV107Flags::empty(),
+    };
+    assert_eq!(confirm_on_the_wire(Box::new(handler), advertised.clone()), advertised);
+}
+
+// oracle: spec MS-RDPEGFX §3.3.1.4 (SMALL_CACHE in the confirm caps the cache at 16 MB, which has at most 4,096 slots)
+#[test]
+fn a_server_set_without_small_cache_still_fills_only_the_small_cache_the_client_asked_for() {
+    let handler = PreferredCapsHandler(vec![CapabilitySet::V10_7 {
+        flags: CapabilitiesV107Flags::empty(),
+    }]);
+    let advertised = CapabilitySet::V10_7 {
+        flags: CapabilitiesV107Flags::SMALL_CACHE,
+    };
+    let (mut server, _sent) = server_after_advertising(Box::new(handler), advertised);
+    let source = server.create_surface(64, 64).expect("create source surface");
+    server.drain_output();
+
+    assert!(matches!(
+        server.try_send_surface_to_cache(source, CACHED_PIXEL, 4097, 0xBEEF, 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    ));
+    server
+        .try_send_surface_to_cache(source, CACHED_PIXEL, 4096, 0xBEEF, 0)
+        .expect("store into the last slot of a small cache");
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.19 (the confirm carries the set the server selected from the client's advertisement)
+// oracle: spec MS-RDPEGFX §1.7 (only the flags in the confirm apply, so each constraint the client sent has to be there)
+// oracle: spec MS-RDPEGFX §2.2.3.10 (SMALL_CACHE, AVC_DISABLED and SCALEDMAP_DISABLE only rule out what the server may send)
+// oracle: spec MS-RDPEGFX §2.2.3.6 (AVC_THINCLIENT is a client preference, and it MUST NOT be set beside AVC_DISABLED)
+proptest! {
+    #[test]
+    fn a_matched_confirm_holds_only_client_flags_and_every_client_constraint(
+        client in any::<u32>(),
+        server in any::<u32>(),
+    ) {
+        let client = CapabilitiesV107Flags::from_bits_retain(client);
+        let handler = PreferredCapsHandler(vec![CapabilitySet::V10_7 {
+            flags: CapabilitiesV107Flags::from_bits_retain(server),
+        }]);
+        let confirmed = confirm_on_the_wire(Box::new(handler), CapabilitySet::V10_7 { flags: client });
+        let CapabilitySet::V10_7 { flags: confirmed } = confirmed else {
+            panic!("expected a version 10.7 confirm, got {confirmed:?}");
+        };
+
+        prop_assert!(client.contains(confirmed));
+        prop_assert!(confirmed.contains(
+            client
+                & (CapabilitiesV107Flags::SMALL_CACHE
+                    | CapabilitiesV107Flags::AVC_DISABLED
+                    | CapabilitiesV107Flags::SCALEDMAP_DISABLE)
+        ));
+        prop_assert_eq!(
+            confirmed.contains(CapabilitiesV107Flags::AVC_THIN_CLIENT),
+            client.contains(CapabilitiesV107Flags::AVC_THIN_CLIENT)
+                && !client.contains(CapabilitiesV107Flags::AVC_DISABLED)
+        );
+    }
 }
 
 /// THINCLIENT limits the client, so a server that offers it can't confirm it to a client that didn't advertise it.

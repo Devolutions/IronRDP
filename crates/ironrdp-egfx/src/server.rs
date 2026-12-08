@@ -1113,55 +1113,76 @@ fn negotiate_capabilities(client_caps: &[CapabilitySet], server_caps: &[Capabili
     None
 }
 
-/// Intersect positive flags while preserving the client's THINCLIENT and AVC decoder constraints.
+/// Intersect the client's flags with the server's, keeping the client's constraint flags whatever the server offered.
+///
+/// A flag that lets the server send more, such as AVC420_ENABLED, is confirmed only when both sets have it.
+/// A constraint flag (see `retain_client_constraints`) is confirmed whenever the client sent it, since only the flags
+/// in the confirm apply (MS-RDPEGFX 1.7), and dropping one would free the server from a limit the client asked for.
 fn intersect_flags(client: &CapabilitySet, server: &CapabilitySet) -> CapabilitySet {
-    match (client, server) {
-        // A client's THINCLIENT, and the SMALL_CACHE it sent beside it, are kept whatever the server's set holds.
-        // Both cap the bitmap cache at 16 MB (MS-RDPEGFX 3.3.1.4), and a client that sent both may look for SMALL_CACHE
-        // in the confirm.
-        (CapabilitySet::V8 { flags: cf }, CapabilitySet::V8 { flags: sf }) => {
-            let thin_client = if cf.contains(CapabilitiesV8Flags::THIN_CLIENT) {
-                CapabilitiesV8Flags::THIN_CLIENT | CapabilitiesV8Flags::SMALL_CACHE
-            } else {
-                CapabilitiesV8Flags::empty()
-            };
+    match (client, server, retain_client_constraints(client.clone())) {
+        (CapabilitySet::V8 { flags: cf }, CapabilitySet::V8 { flags: sf }, CapabilitySet::V8 { flags: kept }) => {
             CapabilitySet::V8 {
-                flags: (*cf & *sf) | (*cf & thin_client),
+                flags: (*cf & *sf) | kept,
             }
         }
-        (CapabilitySet::V8_1 { flags: cf }, CapabilitySet::V8_1 { flags: sf }) => {
-            let thin_client = if cf.contains(CapabilitiesV81Flags::THIN_CLIENT) {
-                CapabilitiesV81Flags::THIN_CLIENT | CapabilitiesV81Flags::SMALL_CACHE
-            } else {
-                CapabilitiesV81Flags::empty()
-            };
+        (CapabilitySet::V8_1 { flags: cf }, CapabilitySet::V8_1 { flags: sf }, CapabilitySet::V8_1 { flags: kept }) => {
             CapabilitySet::V8_1 {
-                flags: (*cf & *sf) | (*cf & thin_client),
+                flags: (*cf & *sf) | kept,
             }
         }
-        (CapabilitySet::V10 { flags: cf }, CapabilitySet::V10 { flags: sf }) => CapabilitySet::V10 {
-            flags: (*cf & *sf) | (*cf & CapabilitiesV10Flags::AVC_DISABLED),
+        (CapabilitySet::V10 { flags: cf }, CapabilitySet::V10 { flags: sf }, CapabilitySet::V10 { flags: kept }) => {
+            CapabilitySet::V10 {
+                flags: (*cf & *sf) | kept,
+            }
+        }
+        (
+            CapabilitySet::V10_2 { flags: cf },
+            CapabilitySet::V10_2 { flags: sf },
+            CapabilitySet::V10_2 { flags: kept },
+        ) => CapabilitySet::V10_2 {
+            flags: (*cf & *sf) | kept,
         },
-        (CapabilitySet::V10_2 { flags: cf }, CapabilitySet::V10_2 { flags: sf }) => CapabilitySet::V10_2 {
-            flags: (*cf & *sf) | (*cf & CapabilitiesV10Flags::AVC_DISABLED),
+        (
+            CapabilitySet::V10_3 { flags: cf },
+            CapabilitySet::V10_3 { flags: sf },
+            CapabilitySet::V10_3 { flags: kept },
+        ) => CapabilitySet::V10_3 {
+            flags: (*cf & *sf) | kept,
         },
-        (CapabilitySet::V10_3 { flags: cf }, CapabilitySet::V10_3 { flags: sf }) => CapabilitySet::V10_3 {
-            flags: (*cf & *sf) | (*cf & CapabilitiesV103Flags::AVC_DISABLED),
+        (
+            CapabilitySet::V10_4 { flags: cf },
+            CapabilitySet::V10_4 { flags: sf },
+            CapabilitySet::V10_4 { flags: kept },
+        ) => CapabilitySet::V10_4 {
+            flags: (*cf & *sf) | kept,
         },
-        (CapabilitySet::V10_4 { flags: cf }, CapabilitySet::V10_4 { flags: sf }) => CapabilitySet::V10_4 {
-            flags: (*cf & *sf) | (*cf & CapabilitiesV104Flags::AVC_DISABLED),
+        (
+            CapabilitySet::V10_5 { flags: cf },
+            CapabilitySet::V10_5 { flags: sf },
+            CapabilitySet::V10_5 { flags: kept },
+        ) => CapabilitySet::V10_5 {
+            flags: (*cf & *sf) | kept,
         },
-        (CapabilitySet::V10_5 { flags: cf }, CapabilitySet::V10_5 { flags: sf }) => CapabilitySet::V10_5 {
-            flags: (*cf & *sf) | (*cf & CapabilitiesV104Flags::AVC_DISABLED),
+        (
+            CapabilitySet::V10_6 { flags: cf },
+            CapabilitySet::V10_6 { flags: sf },
+            CapabilitySet::V10_6 { flags: kept },
+        ) => CapabilitySet::V10_6 {
+            flags: (*cf & *sf) | kept,
         },
-        (CapabilitySet::V10_6 { flags: cf }, CapabilitySet::V10_6 { flags: sf }) => CapabilitySet::V10_6 {
-            flags: (*cf & *sf) | (*cf & CapabilitiesV104Flags::AVC_DISABLED),
+        (
+            CapabilitySet::V10_6Err { flags: cf },
+            CapabilitySet::V10_6Err { flags: sf },
+            CapabilitySet::V10_6Err { flags: kept },
+        ) => CapabilitySet::V10_6Err {
+            flags: (*cf & *sf) | kept,
         },
-        (CapabilitySet::V10_6Err { flags: cf }, CapabilitySet::V10_6Err { flags: sf }) => CapabilitySet::V10_6Err {
-            flags: (*cf & *sf) | (*cf & CapabilitiesV104Flags::AVC_DISABLED),
-        },
-        (CapabilitySet::V10_7 { flags: cf }, CapabilitySet::V10_7 { flags: sf }) => CapabilitySet::V10_7 {
-            flags: (*cf & *sf) | (*cf & CapabilitiesV107Flags::AVC_DISABLED),
+        (
+            CapabilitySet::V10_7 { flags: cf },
+            CapabilitySet::V10_7 { flags: sf },
+            CapabilitySet::V10_7 { flags: kept },
+        ) => CapabilitySet::V10_7 {
+            flags: (*cf & *sf) | kept,
         },
         // V10_1 has no flags; mismatched variants return server as-is.
         _ => server.clone(),
@@ -1195,12 +1216,12 @@ fn sanitize_capabilities_for_confirm(mut capabilities: CapabilitySet) -> Capabil
     capabilities
 }
 
-/// Keep only the client's constraint flags, for a confirm of a version the server didn't offer.
+/// Keep only the client's constraint flags, which a confirm carries whether or not the server offered them.
 ///
-/// The server has no flags at that version to intersect with, so AVC420_ENABLED, which would let it send AVC420, is
-/// dropped, as is a bit [MS-RDPEGFX] 2.2.3 doesn't define.
 /// THINCLIENT, SMALL_CACHE, AVC_DISABLED and SCALEDMAP_DISABLE only limit what the server sends, so they're kept.
 /// AVC_THINCLIENT is kept too: [MS-RDPEGFX] 2.2.3.6 makes it a client preference, which binds the server to nothing.
+/// AVC420_ENABLED, which would let the server send AVC420, is dropped, as is a bit [MS-RDPEGFX] 2.2.3 doesn't define.
+/// When the server offered the version, `intersect_flags` adds the flags both sets have.
 ///
 /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/
 fn retain_client_constraints(mut capabilities: CapabilitySet) -> CapabilitySet {
