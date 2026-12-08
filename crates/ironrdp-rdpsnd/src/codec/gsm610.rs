@@ -1,13 +1,26 @@
 //! GSM 06.10 full-rate speech decoder, in the Microsoft "WAV49" packing of `WAVE_FORMAT_GSM610`.
 //!
-//! The decoder follows the fixed-point algorithm of ETSI EN 300 961 (GSM 06.10) §4.3 step by step:
-//! RPE decoding (§4.2.15 to §4.2.17), long-term synthesis filtering (§4.3.2), short-term synthesis
-//! filtering with interpolated log-area ratios (§4.2.8 to §4.2.10, §4.3.3) and de-emphasis with
-//! upscaling (§4.3.4 to §4.3.6). The standard defines the decoder bit-exactly, so its output
-//! matches every conforming implementation, including the reference library.
+//! The decoder follows [EN 300 961] (GSM 06.10) clause 5.3, "Fixed point implementation of the
+//! RPE-LTP decoder", step by step:
+//!
+//! - 5.3.1 "RPE decoding clause", which uses 5.2.15 "APCM quantization of the selected RPE
+//!   sequence" (only the exponent and mantissa of xmaxc), 5.2.16 "APCM inverse quantization" and
+//!   5.2.17 "RPE grid positioning";
+//! - 5.3.2 "Long term synthesis filtering";
+//! - 5.3.3 "Computation of the decoded reflection coefficients", which uses 5.2.8 "Decoding of the
+//!   coded Log.-Area Ratios", 5.2.9.1 "Interpolation of the LARpp[1..8] to get the LARp[1..8]" and
+//!   5.2.9.2 "Computation of the rp[1..8] from the interpolated LARp[1..8]";
+//! - 5.3.4 "Short term synthesis filtering clause";
+//! - 5.3.5 "De-emphasis filtering", 5.3.6 "Upscaling of the output signal" and 5.3.7 "Truncation
+//!   of the output variable".
+//!
+//! The standard defines the decoder bit-exactly, so its output matches every conforming
+//! implementation, including the reference library.
 //!
 //! A `WAVE_FORMAT_GSM610` block is 65 bytes holding two consecutive 260-bit frames, packed least
 //! significant bit first, for 320 samples.
+//!
+//! [EN 300 961]: https://www.etsi.org/deliver/etsi_en/300900_300999/300961/08.01.01_60/en_300961v080101p.pdf
 
 use super::CodecError;
 
@@ -27,25 +40,30 @@ const RPE_PULSES: usize = 13;
 const MAX_LAG: usize = 120;
 const MIN_LAG: usize = 40;
 
-/// Bit widths of the coded log-area ratios `LARc[1..8]` (§5.1, Table 1.1).
+/// Bit widths of the coded log-area ratios `LARc[1..8]` (EN 300 961 Table 1.1, "Encoder output
+/// parameters in order of occurrence and bit allocation within the speech frame of 260 bits/20 ms").
 const LAR_BITS: [u32; 8] = [6, 6, 5, 5, 4, 4, 3, 3];
 
-/// `B[1..8]` of the LAR decoding table (§4.2.9, Table 4.1), as Q11 offsets.
+/// `B[1..8]` (EN 300 961 Table 5.1, "Quantization of the Log.-Area Ratios").
 const LAR_B: [i16; 8] = [0, 0, 2048, -2560, 94, -1792, -341, -1144];
 
-/// `MIC[1..8]`: the smallest value each coded log-area ratio can take (§4.2.9, Table 4.1).
+/// `MIC[1..8]`: the smallest value each coded log-area ratio can take (EN 300 961 Table 5.1,
+/// "Quantization of the Log.-Area Ratios").
 const LAR_MIC: [i16; 8] = [-32, -32, -16, -16, -8, -8, -4, -4];
 
-/// `INVA[1..8]`: `32768 * 8 / A[1..8]`, the inverse of the LAR quantizer slopes (§4.2.9, Table 4.2).
+/// `INVA[1..8]`: the inverse of the LAR quantizer slopes `A[1..8]` (EN 300 961 Table 5.2,
+/// "Tabulation of 1/A[1..8]").
 const LAR_INVA: [i16; 8] = [13107, 13107, 13107, 13107, 19223, 17476, 31454, 29708];
 
-/// `QLB[0..3]`: decoded long-term predictor gains (§4.2.12, Table 4.3b).
+/// `QLB[0..3]`: decoded long-term predictor gains (EN 300 961 Table 5.3b, "Quantization levels of
+/// the LTP gain quantizer").
 const QLB: [i16; 4] = [3277, 11469, 21299, 32767];
 
-/// `FAC[0..7]`: normalized inverse mantissas of the RPE block maximum (§4.2.16, Table 4.5).
+/// `FAC[0..7]`: mantissas of the RPE block maximum (EN 300 961 Table 5.6, "Normalized direct
+/// mantissa used to compute xM/xmax").
 const FAC: [i16; 8] = [18431, 20479, 22527, 24575, 26623, 28671, 30719, 32767];
 
-/// De-emphasis filter coefficient `beta` (§4.3.5).
+/// De-emphasis filter coefficient (EN 300 961 5.3.5, "De-emphasis filtering").
 const DEEMPHASIS: i16 = 28180;
 
 /// `add` of the standard: saturating 16-bit addition.
@@ -91,7 +109,7 @@ impl<'a> BitReader<'a> {
     }
 }
 
-/// Parameters of one 40-sample subframe (§5.1, Table 1.1).
+/// Parameters of one 40-sample subframe (EN 300 961 Table 1.1).
 #[derive(Debug, Clone, Copy, Default)]
 struct Subframe {
     /// `Nc`: long-term predictor lag.
@@ -106,7 +124,7 @@ struct Subframe {
     pulses: [u8; RPE_PULSES],
 }
 
-/// Parameters of one 160-sample frame, in transmission order.
+/// Parameters of one 160-sample frame, in transmission order (EN 300 961 Table 1.1).
 #[derive(Debug, Clone, Copy, Default)]
 struct Frame {
     /// `LARc[1..8]`: coded log-area ratios.
@@ -192,7 +210,8 @@ impl Gsm610 {
         out.extend_from_slice(&samples);
     }
 
-    /// Long-term synthesis filtering (§4.3.2): adds the scaled past residual to the excitation.
+    /// Adds the scaled past residual to the excitation (EN 300 961 5.3.2, "Long term synthesis
+    /// filtering").
     fn long_term_synthesis(&mut self, subframe: &Subframe, excitation: &[i16; SUBFRAME_SIZE]) {
         let lag = usize::from(subframe.lag);
         // Out-of-range lags only occur on transmission errors; the last valid one is reused.
@@ -200,20 +219,22 @@ impl Gsm610 {
             self.last_lag = lag;
         }
         let lag = self.last_lag;
-        let gain = QLB[usize::from(subframe.gain & 3)];
+        let gain = QLB[usize::from(subframe.gain)];
 
         for (k, sample) in excitation.iter().enumerate() {
-            // `lag` is at least 40, so `drp[k - lag]` is always a past sample.
+            // Because the lag is at least 40, `drp[k - lag]` is always a past sample.
             let predicted = mult_r(gain, self.residual[MAX_LAG + k - lag]);
             self.residual[MAX_LAG + k] = add(*sample, predicted);
         }
         self.residual.copy_within(SUBFRAME_SIZE.., 0);
     }
 
-    /// Short-term synthesis filtering (§4.3.3) of a frame of residual, in place.
+    /// Filters a frame of residual in place (EN 300 961 5.3.4, "Short term synthesis filtering
+    /// clause").
     ///
     /// The reflection coefficients are interpolated between the previous and the current frame
-    /// over the first 40 samples (§4.2.9.1).
+    /// over the first 40 samples (EN 300 961 5.2.9.1, "Interpolation of the LARpp[1..8] to get the
+    /// LARp[1..8]").
     fn short_term_synthesis(&mut self, coded_lar: &[u8; 8], samples: &mut [i16; SAMPLES_PER_FRAME]) {
         let current = decode_lar(coded_lar);
         let previous = self.previous_lar;
@@ -252,7 +273,9 @@ impl Gsm610 {
         self.previous_lar = current;
     }
 
-    /// De-emphasis filtering, upscaling and truncation to 13 bits (§4.3.4 to §4.3.6), in place.
+    /// De-emphasizes, upscales and truncates a frame to 13 bits, in place (EN 300 961 5.3.5,
+    /// "De-emphasis filtering", 5.3.6, "Upscaling of the output signal" and 5.3.7, "Truncation of
+    /// the output variable").
     fn postprocess(&mut self, samples: &mut [i16; SAMPLES_PER_FRAME]) {
         for sample in samples {
             self.deemphasis = add(*sample, mult_r(self.deemphasis, DEEMPHASIS));
@@ -261,11 +284,11 @@ impl Gsm610 {
     }
 }
 
-/// RPE decoding (§4.2.15 to §4.2.17): rebuilds the 40-sample excitation of a subframe.
+/// Rebuilds the 40-sample excitation of a subframe (EN 300 961 5.3.1, "RPE decoding clause").
 fn rpe_decode(subframe: &Subframe) -> [i16; SUBFRAME_SIZE] {
-    // Split xmaxc into exponent and mantissa (§4.2.15).
+    // Split xmaxc into exponent and mantissa (EN 300 961 5.2.15).
     let block_maximum = i16::from(subframe.block_maximum);
-    let mut exponent: i16 = if block_maximum > 15 {
+    let mut exponent: i16 = if 16 <= block_maximum {
         (block_maximum >> 3) - 1
     } else {
         0
@@ -286,19 +309,19 @@ fn rpe_decode(subframe: &Subframe) -> [i16; SUBFRAME_SIZE] {
     let shift = u32::try_from(6 - exponent).unwrap_or(0);
     let rounding: i16 = if shift == 0 { 0 } else { 1 << (shift - 1) };
 
-    // APCM inverse quantization (§4.2.16) and grid positioning (§4.2.17).
+    // APCM inverse quantization (EN 300 961 5.2.16) and grid positioning (EN 300 961 5.2.17).
     let mut excitation = [0i16; SUBFRAME_SIZE];
-    let grid = usize::from(subframe.grid & 3);
+    let grid = usize::from(subframe.grid);
     for (position, pulse) in excitation[grid..].iter_mut().step_by(3).zip(subframe.pulses) {
         // Restore the sign of the 3-bit code, then scale it to Q15.
-        let code = (i16::from(pulse & 7) << 1) - 7;
+        let code = (i16::from(pulse) << 1) - 7;
         let value = mult_r(factor, code << 12);
         *position = add(value, rounding) >> shift;
     }
     excitation
 }
 
-/// Decodes the coded log-area ratios `LARc` into `LARpp` (§4.2.9).
+/// Decodes `LARc` into `LARpp` (EN 300 961 5.2.8, "Decoding of the coded Log.-Area Ratios").
 fn decode_lar(coded: &[u8; 8]) -> [i16; 8] {
     core::array::from_fn(|i| {
         // `LARc + MIC` is within -32..=31, so the Q10 shift cannot overflow.
@@ -309,7 +332,8 @@ fn decode_lar(coded: &[u8; 8]) -> [i16; 8] {
     })
 }
 
-/// Converts an interpolated log-area ratio `LARp` into a reflection coefficient `rp` (§4.2.10).
+/// Converts an interpolated log-area ratio `LARp` into a reflection coefficient `rp` (EN 300 961
+/// 5.2.9.2, "Computation of the rp[1..8] from the interpolated LARp[1..8]").
 fn lar_to_reflection(lar: i16) -> i16 {
     let magnitude = if lar == i16::MIN { i16::MAX } else { lar.abs() };
     let reflection = if magnitude < 11059 {

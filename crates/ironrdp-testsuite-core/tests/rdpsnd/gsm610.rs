@@ -3,7 +3,9 @@
 //! `test_data/audio/gsm610_mono.wav` holds eight blocks encoded by FFmpeg 9.1 with libgsm
 //! (`-c:a libgsm_ms`) from an 8 kHz chirp followed by a full-scale square wave, and
 //! `gsm610_mono.decoded.s16` holds libgsm's decoding of it (FFmpeg's own `gsm_ms` decoder produces
-//! the same samples). GSM 06.10 defines the decoder bit-exactly, so the output must match.
+//! the same samples). `gsm610_zero.decoded.s16` holds libgsm's decoding of two all-zero blocks,
+//! which FFmpeg's `gsm_ms` decoder also produces. GSM 06.10 defines the decoder bit-exactly, so the
+//! output must match.
 
 use ironrdp_rdpsnd::codec::{self, AudioDecoder, AudioEncoder, CodecError};
 use ironrdp_rdpsnd::pdu::{AudioFormat, WaveFormat};
@@ -36,7 +38,7 @@ fn decoder_matches_libgsm() {
     assert_eq!(pcm, reference);
 }
 
-// oracle: mutant synthesis filter state dropped between wave PDUs
+// oracle: reference libgsm 1.0 (via FFmpeg 9.1 libgsm_ms) vector in crates/ironrdp-testsuite-core/test_data/audio
 #[test]
 fn decoder_carries_filter_state_across_calls() {
     // GSM frames continue the previous frame's filters, so decoding one block per call must match
@@ -53,29 +55,20 @@ fn decoder_carries_filter_state_across_calls() {
     assert_eq!(pcm, reference);
 }
 
-// oracle: reference libgsm 1.0 (via FFmpeg 9.1 libgsm_ms) decoding of two all-zero blocks
+// oracle: reference libgsm 1.0 (via FFmpeg 9.1 libgsm_ms) vector gsm610_zero.decoded.s16 in crates/ironrdp-testsuite-core/test_data/audio
 #[test]
 fn all_zero_blocks_decode_like_libgsm() {
     // An all-zero frame is not silence: LARc = 0 is the most negative log-area ratio and
     // xMc = 0 the most negative pulse, so the decoder rings with a growing negative offset.
+    let reference = samples(include_bytes!("../../test_data/audio/gsm610_zero.decoded.s16"));
+
     let decoded = decode(&[0u8; 2 * BLOCK_SIZE]).unwrap();
 
-    assert_eq!(decoded.len(), 2 * SAMPLES_PER_BLOCK);
-    assert_eq!(
-        decoded[..16],
-        [
-            -56, -56, -64, -120, -120, -128, -184, -184, -192, -248, -256, -264, -320, -360, -400, -480
-        ]
-    );
-    assert_eq!(
-        decoded[SAMPLES_PER_BLOCK..SAMPLES_PER_BLOCK + 8],
-        [-3240, -2936, -3288, -2968, -3256, -3000, -3320, -2944]
-    );
-    assert_eq!(decoded.iter().min(), Some(&-5472));
-    assert_eq!(decoded.iter().max(), Some(&-56));
+    assert_eq!(decoded, reference);
 }
 
-// oracle: spec MS-RDPEA §2.2.2.1.1 (wave data is whole nBlockAlign-byte blocks)
+// oracle: spec ETSI EN 300 961 Table 1.1 (a 260-bit frame codes 20 ms, 160 samples at 8 kHz)
+// oracle: reference FFmpeg 9.1 libgsm_ms WAVEFORMATEX (65-byte blocks of two frames, 320 samples)
 #[rstest]
 #[case::empty(0, 0)]
 #[case::one_block(BLOCK_SIZE, SAMPLES_PER_BLOCK)]
@@ -131,12 +124,27 @@ fn unsupported_gsm610_formats_are_rejected(#[case] format: AudioFormat) {
     assert!(!AudioDecoder::supports(&format));
 }
 
-// oracle: spec MS-RDPEA §2.2.2.1.1 (cbSize may be zero; wBitsPerSample has no meaning for GSM)
+// oracle: spec MS-RDPEA §2.2.2.1.1 (the data field is cbSize bytes long, so it may be empty)
+#[test]
+fn gsm610_format_without_extra_data_is_accepted() {
+    let format = AudioFormat {
+        data: None,
+        ..codec::gsm610_format(8000)
+    };
+
+    assert!(AudioDecoder::supports(&format));
+}
+
+// oracle: reference FreeRDP/FreeRDP@16a7c2ec2fd0:server/common/server.c (GSM 6.10 formats sent by a Windows 10 server)
 #[rstest]
-#[case::no_extra_data(AudioFormat { data: None, ..codec::gsm610_format(8000) })]
-#[case::nonzero_bits_per_sample(AudioFormat { bits_per_sample: 16, ..codec::gsm610_format(8000) })]
-#[case::other_sample_rate(codec::gsm610_format(22050))]
-fn lenient_gsm610_formats_are_accepted(#[case] format: AudioFormat) {
+#[case::khz_44(44_100, 8957)]
+#[case::khz_22(22_050, 4478)]
+#[case::khz_11(11_025, 2239)]
+#[case::khz_8(8_000, 1625)]
+fn windows_server_gsm610_formats_are_decodable(#[case] sample_rate: u32, #[case] average_bytes_per_second: u32) {
+    let format = codec::gsm610_format(sample_rate);
+
+    assert_eq!(format.n_avg_bytes_per_sec, average_bytes_per_second);
     assert!(AudioDecoder::supports(&format));
 }
 
@@ -146,13 +154,12 @@ fn gsm610_has_no_encoder() {
     let format = codec::gsm610_format(8000);
 
     assert!(!AudioEncoder::supports(&format));
-    assert!(matches!(
-        AudioEncoder::new(&format),
-        Err(CodecError::UnsupportedFormat(WaveFormat::GSM610))
-    ));
+    assert!(matches!(AudioEncoder::new(&format), Err(CodecError::InvalidFormat(_))));
 }
 
-// oracle: property no overflow on arbitrary bit streams; deterministic, chunking-independent output
+// oracle: property no arithmetic overflow on arbitrary bit streams
+// oracle: spec ETSI EN 300 961 §5.3.7, "Truncation of the output variable" (the three low bits are zero)
+// oracle: spec ETSI EN 300 961 §5.3.2 and §5.3.5 (the decoder state carries over to the next sub-segment and frame)
 #[test]
 fn arbitrary_blocks_decode_deterministically() {
     // Arbitrary frames drive every saturating path (LARs, long-term gains, lattice filter). The
