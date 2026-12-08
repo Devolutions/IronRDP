@@ -5,6 +5,7 @@
 extern crate alloc;
 
 pub mod autodetect;
+pub mod heartbeat;
 
 mod active_stage;
 mod ainput;
@@ -17,7 +18,9 @@ use core::fmt;
 
 pub use active_stage::{AutoDetectMeasurement, ServerActiveStage, ServerActiveStageBuilder, ServerActiveStageOutput};
 pub use ainput::AInputHandler;
+pub use fast_path::{MAX_FASTPATH_UPDATE_SIZE, UpdateFragmenter};
 pub use input::{KeyboardEvent, MouseButton, MouseEvent};
+pub use x224::encode_disconnect_provider_ultimatum;
 
 pub type ServerSessionResult<T> = Result<T, ServerSessionError>;
 
