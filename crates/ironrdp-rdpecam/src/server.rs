@@ -6,11 +6,13 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::iter;
+use core::num::{NonZeroU8, NonZeroUsize};
 
 use ironrdp_core::{decode, impl_as_any};
 use ironrdp_dvc::{DvcMessage, DvcProcessor, DvcServerProcessor};
 use ironrdp_pdu::PduResult;
-use tracing::{debug, warn};
+use tracing::{debug, trace, warn};
 
 use crate::ENUMERATION_CHANNEL_NAME;
 use crate::pdu::{
@@ -145,6 +147,7 @@ pub struct DeviceServer {
     version: ProtocolVersion,
     desired: DesiredCameraFormat,
     allow_h264: bool,
+    outstanding_sample_requests: NonZeroU8,
     state: DeviceState,
     stop_requested: bool,
     stream_index: Option<u8>,
@@ -191,6 +194,7 @@ impl DeviceServer {
             version,
             desired,
             allow_h264: false,
+            outstanding_sample_requests: NonZeroU8::MIN,
             state: DeviceState::AwaitActivation,
             stop_requested: false,
             stream_index: None,
@@ -209,6 +213,23 @@ impl DeviceServer {
         self
     }
 
+    /// Keeps `count` Sample Requests ([2.2.3.13] "Sample Request") outstanding while streaming.
+    ///
+    /// The default of one allows at most one sample per round trip to the client.
+    /// Starting the stream sends `count` requests, and each answer is followed by one more.
+    /// Requests and answers carry only a stream index ([2.2.3.14] "Sample Response"), so answers are matched by stream.
+    /// A Sample Error Response still stops the stream, including one a client sends for a request it can't queue.
+    /// IronRDP's own client queues at most [`MAX_PENDING_SAMPLE_REQUESTS`] requests per stream.
+    ///
+    /// [`MAX_PENDING_SAMPLE_REQUESTS`]: crate::client::MAX_PENDING_SAMPLE_REQUESTS
+    /// [2.2.3.13]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpecam/15bf3a5b-5a99-42c3-b88f-0f83fd9be294
+    /// [2.2.3.14]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpecam/097bf896-7f47-4f4f-9881-ba077d8f87c7
+    #[must_use]
+    pub fn with_outstanding_sample_requests(mut self, count: NonZeroU8) -> Self {
+        self.outstanding_sample_requests = count;
+        self
+    }
+
     fn message(&self, pdu: DevicePdu) -> DvcMessage {
         Box::new(DeviceMessage::new(self.version, pdu))
     }
@@ -216,6 +237,7 @@ impl DeviceServer {
     /// Begins stopping this device after capture ends ([1.3.5] "Video Capture sequence").
     ///
     /// If streaming has started, returns a Stop Streams Request ([3.3.5.15] "Sending a Stop Streams Request").
+    /// Samples answering requests sent before it are then discarded.
     /// Otherwise, defers Deactivate Device Request ([3.3.5.21] "Sending a Deactivate Device Request") until any in-flight setup response arrives.
     ///
     /// [1.3.5]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpecam/d7ae9bda-0dde-455b-82ef-e7858a87e46e
@@ -362,6 +384,17 @@ impl DeviceServer {
                 warn!(stream_index, ?error, "Remote camera failed to produce a sample");
                 self.fail("camera sample failed")
             }
+            // The client answers every Sample Request, including those sent before Stop Streams.
+            (
+                DeviceState::AwaitStopStreams
+                | DeviceState::AwaitDeactivate
+                | DeviceState::AwaitFailureStopStreams
+                | DeviceState::AwaitFailureDeactivate,
+                DevicePdu::SampleResponse { stream_index, .. } | DevicePdu::SampleErrorResponse { stream_index, .. },
+            ) if self.stream_index == Some(stream_index) => {
+                trace!(stream_index, "Discarding a camera sample answered after Stop Streams");
+                None
+            }
             (_, DevicePdu::ErrorResponse(error)) => {
                 warn!(?error, "Remote camera rejected a server request");
                 self.fail("remote camera rejected a request")
@@ -431,10 +464,17 @@ impl DvcProcessor for DeviceServer {
             warn!("Ignoring invalid camera device response");
             return Ok(Vec::new());
         }
-        Ok(self
-            .handle(message.pdu)
-            .map(|pdu| vec![self.message(pdu)])
-            .unwrap_or_default())
+        let was_streaming = self.state == DeviceState::Streaming;
+        let Some(pdu) = self.handle(message.pdu) else {
+            return Ok(Vec::new());
+        };
+        // The stream opens with every Sample Request it keeps outstanding, and each answer is followed by one more.
+        let count = if !was_streaming && self.state == DeviceState::Streaming {
+            NonZeroUsize::from(self.outstanding_sample_requests).get()
+        } else {
+            1
+        };
+        Ok(iter::repeat_n(pdu, count).map(|pdu| self.message(pdu)).collect())
     }
 
     fn close(&mut self, _channel_id: u32) {
