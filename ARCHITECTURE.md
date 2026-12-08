@@ -189,6 +189,11 @@ The Windows backend lives in [`crates/ironrdp-rdpewa-native`](./crates/ironrdp-r
 Authentication-redirection dynamic channel framing, borrowed DER inner-packet codecs, portable NDR wire profiles, and an encrypted-payload backend boundary as described in MS-RDPEAR.
 The crate performs no authentication or I/O and does not enable Remote Credential Guard by itself.
 
+#### [`crates/ironrdp-encomsp`](./crates/ironrdp-encomsp)
+
+Implements the Multiparty Virtual Channel Extension (MS-RDPEMC) carried on the `encomsp` static virtual channel: codecs for every order, plus decoding of several orders packed into one channel message.
+Its client processor passes the sharing manager's application, window, participant and graphics stream notifications to a handler and sends control level requests; its server processor receives those requests and sends the sharing manager's orders.
+
 #### [`crates/ironrdp-connector`](./crates/ironrdp-connector)
 
 State machines to drive an RDP connection sequence.

@@ -467,6 +467,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironrdp-encomsp"
+version = "0.1.0"
+dependencies = [
+ "bitflags",
+ "ironrdp-core",
+ "ironrdp-pdu",
+ "ironrdp-svc",
+ "tracing",
+]
+
+[[package]]
 name = "ironrdp-error"
 version = "0.2.1"
 
@@ -493,6 +504,7 @@ dependencies = [
  "ironrdp-displaycontrol",
  "ironrdp-dvc",
  "ironrdp-egfx",
+ "ironrdp-encomsp",
  "ironrdp-gfxredir",
  "ironrdp-graphics",
  "ironrdp-pdu",

@@ -2013,3 +2013,39 @@ pub fn nscodec_decode(data: &[u8]) {
         assert_eq!(pixels.len(), usize::from(width) * usize::from(height) * 4);
     }
 }
+
+/// Multiparty channel oracle ([MS-RDPEMC]).
+///
+/// Decodes the input as a channel message of packed orders and feeds it to the client and server
+/// processors; every order decoded must encode back into bytes that decode again.
+pub fn encomsp_decode(data: &[u8]) {
+    use ironrdp_encomsp::client::{EncomspClient, EncomspClientHandler};
+    use ironrdp_encomsp::pdu::{ChangeParticipantControlLevelPdu, EncomspOrder, decode_orders};
+    use ironrdp_encomsp::server::{EncomspServer, EncomspServerHandler};
+    use ironrdp_svc::SvcProcessor as _;
+
+    if let Ok(orders) = decode_orders(data) {
+        for order in orders {
+            if let Ok(encoded) = ironrdp_core::encode_vec(&order) {
+                if let Err(error) = ironrdp_core::decode::<EncomspOrder>(&encoded) {
+                    panic!("encoded an encomsp order that failed to decode again: {error}");
+                }
+            }
+        }
+    }
+
+    let _ = EncomspClient::new(Box::new(FuzzEncomspHandler)).process(data);
+    let _ = EncomspServer::new(Box::new(FuzzEncomspHandler)).process(data);
+    return;
+
+    #[derive(Debug)]
+    struct FuzzEncomspHandler;
+
+    impl EncomspClientHandler for FuzzEncomspHandler {}
+
+    impl EncomspServerHandler for FuzzEncomspHandler {
+        fn change_participant_control_level(&mut self, _pdu: ChangeParticipantControlLevelPdu) -> Vec<EncomspOrder> {
+            Vec::new()
+        }
+    }
+}

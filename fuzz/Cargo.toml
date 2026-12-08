@@ -244,3 +244,10 @@ path = "fuzz_targets/nscodec_decode.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "encomsp_decode"
+path = "fuzz_targets/encomsp_decode.rs"
+test = false
+doc = false
+bench = false

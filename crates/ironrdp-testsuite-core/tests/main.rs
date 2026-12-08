@@ -21,6 +21,7 @@ mod displaycontrol;
 mod dvc;
 mod echo;
 mod egfx;
+mod encomsp;
 mod error;
 mod fuzz_regression;
 mod gfxredir;
