@@ -74,11 +74,11 @@ use crate::cache::{CACHE_BYTES, CACHE_SLOTS, SMALL_CACHE_BYTES, SMALL_CACHE_SLOT
 use crate::pdu::{
     Avc420BitmapStream, Avc420Region, Avc444BitmapStream, CacheImportOfferPdu, CacheImportReplyPdu, CacheToSurfacePdu,
     CapabilitiesAdvertisePdu, CapabilitiesConfirmPdu, CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags,
-    CapabilitiesV103Flags, CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet, Codec1Type, Codec2Type,
+    CapabilitiesV103Flags, CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet, Codec1Type, Codec2Type, Color,
     CreateSurfacePdu, DeleteEncodingContextPdu, DeleteSurfacePdu, Encoding, EndFramePdu, EvictCacheEntryPdu,
     FrameAcknowledgePdu, GfxPdu, MapSurfaceToOutputPdu, MapSurfaceToWindowPdu, PixelFormat, Point,
-    QoeFrameAcknowledgePdu, ResetGraphicsPdu, StartFramePdu, SurfaceToCachePdu, SurfaceToSurfacePdu, Timestamp,
-    WireToSurface1Pdu, WireToSurface2Pdu, encode_avc420_bitmap_stream,
+    QoeFrameAcknowledgePdu, ResetGraphicsPdu, SolidFillPdu, StartFramePdu, SurfaceToCachePdu, SurfaceToSurfacePdu,
+    Timestamp, WireToSurface1Pdu, WireToSurface2Pdu, encode_avc420_bitmap_stream,
 };
 
 // ============================================================================
@@ -2847,6 +2847,66 @@ impl GraphicsPipelineServer {
         self.output_queue.push_back(GfxPdu::EndFrame(EndFramePdu { frame_id }));
 
         Some(frame_id)
+    }
+
+    /// Queue a fill of rectangles of a surface with one color, with a typed rejection.
+    ///
+    /// The fill goes in an `RDPGFX_SOLIDFILL_PDU` (MS-RDPEGFX [2.2.2.4]), which is used "to instruct the client to fill
+    /// a collection of rectangles on a destination surface with a solid color", so a region of one color costs eight
+    /// bytes a rectangle instead of an encoded bitmap.
+    /// It's queued between a `StartFrame` and an `EndFrame` of its own, since [MS-RDPEGFX] 3.2.5.4 requires it to be
+    /// "part of a logical frame".
+    ///
+    /// `fill_pixel` is an `RDPGFX_COLOR32` ([2.2.1.3]) in the surface's pixel format, as [MS-RDPEGFX] 3.2.5.4 requires,
+    /// so its `xa` byte is the alpha of a [`PixelFormat::ARgb`] surface and is ignored on a [`PixelFormat::XRgb`] one.
+    /// `rectangles` use exclusive right and bottom bounds, like the wire-format `RDPGFX_RECT16`.
+    ///
+    /// No capability flag is needed, since none of the capability sets of [MS-RDPEGFX] 2.2.3 concerns this command.
+    ///
+    /// An empty list, more rectangles than the 16-bit `fillRectCount` can count, and a rectangle that is empty or
+    /// doesn't lie inside the surface are rejected with [`FrameSubmissionError::InvalidFrame`], and nothing is
+    /// queued, as in [`Self::try_send_uncompressed_region()`].
+    ///
+    /// [2.2.2.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/d696ab07-fd47-42f6-a601-c8b6fae26577
+    /// [2.2.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/8ea9699d-d511-4e16-b7d3-74d6fc0e0652
+    /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/
+    pub fn try_send_solid_fill(
+        &mut self,
+        surface_id: u16,
+        fill_pixel: Color,
+        rectangles: Vec<ExclusiveRectangle>,
+        timestamp_ms: u32,
+    ) -> Result<u32, FrameSubmissionError> {
+        // The checks that need only the arguments come first, as in the region senders, so the rejection doesn't vary
+        // with readiness or backpressure and isn't counted as backpressure.
+        if rectangles.is_empty()
+            || u16::try_from(rectangles.len()).is_err()
+            || rectangles
+                .iter()
+                .any(|rect| !(rect.left < rect.right && rect.top < rect.bottom))
+        {
+            return Err(FrameSubmissionError::InvalidFrame);
+        }
+        // INVARIANT: rectangles.len() <= u16::MAX, the most the 16-bit fillRectCount can count.
+        // A longer list would fail to encode, and drain_output() treats an encoding failure as a bug.
+        let surface = self.prepare_with(surface_id, |_| Ok(()))?;
+        // Whether a rectangle lies inside the surface needs the surface, so it follows the lookup.
+        if !rectangles.iter().all(|rect| Self::rect_fits_surface(&surface, rect)) {
+            return Err(FrameSubmissionError::InvalidFrame);
+        }
+
+        let timestamp = Self::make_timestamp(timestamp_ms);
+        let frame_id = self.frames.begin_frame(timestamp);
+        self.output_queue
+            .push_back(GfxPdu::StartFrame(StartFramePdu { timestamp, frame_id }));
+        self.output_queue.push_back(GfxPdu::SolidFill(SolidFillPdu {
+            surface_id,
+            fill_pixel,
+            rectangles,
+        }));
+        self.output_queue.push_back(GfxPdu::EndFrame(EndFramePdu { frame_id }));
+
+        Ok(frame_id)
     }
 
     // ========================================================================

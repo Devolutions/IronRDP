@@ -2192,6 +2192,249 @@ fn mixed_and_progressive_senders_count_backpressure_in_qoe() {
 }
 
 // ============================================================================
+// Solid Fill Tests
+// ============================================================================
+
+/// Distinct bytes, so a swapped or dropped component shows.
+const FILL_COLOR: ironrdp_egfx::pdu::Color = ironrdp_egfx::pdu::Color {
+    b: 0x10,
+    g: 0x20,
+    r: 0x30,
+    xa: 0xFF,
+};
+
+fn one_pixel() -> ExclusiveRectangle {
+    ExclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: 1,
+        bottom: 1,
+    }
+}
+
+fn fill_rectangles() -> Vec<ExclusiveRectangle> {
+    vec![
+        ExclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: 64,
+            bottom: 2,
+        },
+        ExclusiveRectangle {
+            left: 10,
+            top: 20,
+            right: 30,
+            bottom: 40,
+        },
+    ]
+}
+
+fn solid_fill_server() -> (GraphicsPipelineServer, u16) {
+    mixed_frame_server(CapabilitySet::V8 {
+        flags: CapabilitiesV8Flags::empty(),
+    })
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.4 (surfaceId is the destination surface, fillPixel the color and fillRects the rectangles to be filled)
+// oracle: spec MS-RDPEGFX §3.2.5.4 (an RDPGFX_SOLIDFILL_PDU MUST be part of a logical frame delineated by RDPGFX_START_FRAME_PDU and RDPGFX_END_FRAME_PDU)
+// oracle: spec MS-RDPEGFX §2.2.2.12 (the frameId of RDPGFX_END_FRAME_PDU is the ID assigned to the frame in RDPGFX_START_FRAME_PDU)
+// oracle: spec MS-RDPEGFX §2.2.3.1 (RDPGFX_CAPSET_VERSION8 has no flag that concerns a solid fill)
+#[test]
+fn a_solid_fill_is_sent_with_its_color_and_rectangles() {
+    let (mut server, surface_id) = solid_fill_server();
+
+    let frame_id = server
+        .try_send_solid_fill(surface_id, FILL_COLOR, fill_rectangles(), 42)
+        .expect("queue solid fill");
+
+    match decode_drained_pdus(&mut server).as_slice() {
+        [
+            GfxPdu::StartFrame(start),
+            GfxPdu::SolidFill(fill),
+            GfxPdu::EndFrame(end),
+        ] => {
+            assert_eq!(start.frame_id, frame_id);
+            assert_eq!(end.frame_id, start.frame_id);
+            assert_eq!(fill.surface_id, surface_id);
+            assert_eq!(fill.fill_pixel, FILL_COLOR);
+            assert_eq!(fill.rectangles, fill_rectangles());
+        }
+        pdus => panic!("expected StartFrame, SolidFill, EndFrame; got {pdus:?}"),
+    }
+}
+
+#[rstest]
+// oracle: mutant accepting an empty rectangle, so a fill that draws nothing there is sent
+#[case::empty_width(ExclusiveRectangle { left: 8, top: 0, right: 8, bottom: 4 })]
+// oracle: mutant accepting an empty rectangle, so a fill that draws nothing there is sent
+#[case::empty_height(ExclusiveRectangle { left: 0, top: 4, right: 8, bottom: 4 })]
+// oracle: reference FreeRDP/FreeRDP@cc7229b0e479:libfreerdp/gdi/gfx.c (intersect_rect fails a rectangle whose left is past its right, so gdi_SolidFill fails the command)
+#[case::inverted(ExclusiveRectangle { left: 8, top: 0, right: 4, bottom: 4 })]
+// oracle: reference FreeRDP/FreeRDP@cc7229b0e479:libfreerdp/gdi/gfx.c (intersect_rect fails a rectangle whose left is past the surface's width, so gdi_SolidFill fails the command)
+#[case::starting_past_the_right_edge(ExclusiveRectangle { left: 65, top: 0, right: 70, bottom: 4 })]
+// oracle: spec MS-RDPEGFX §2.2.2.4 (fillRects specifies rectangles on the destination surface)
+#[case::past_the_right_edge(ExclusiveRectangle { left: 60, top: 0, right: 65, bottom: 4 })]
+// oracle: spec MS-RDPEGFX §2.2.2.4 (fillRects specifies rectangles on the destination surface)
+#[case::past_the_bottom_edge(ExclusiveRectangle { left: 0, top: 60, right: 4, bottom: 65 })]
+fn a_solid_fill_with_a_rectangle_the_client_cannot_fill_is_refused(#[case] bad: ExclusiveRectangle) {
+    let (mut server, surface_id) = solid_fill_server();
+    // The bad rectangle comes last, so a check of only the first ones lets it through.
+    let mut rectangles = fill_rectangles();
+    rectangles.push(bad);
+
+    assert_eq!(
+        server.try_send_solid_fill(surface_id, FILL_COLOR, rectangles, 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+// oracle: mutant accepting an empty list, so a frame that draws nothing is sent
+#[test]
+fn a_solid_fill_of_no_rectangles_is_refused() {
+    let (mut server, surface_id) = solid_fill_server();
+
+    assert_eq!(
+        server.try_send_solid_fill(surface_id, FILL_COLOR, Vec::new(), 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.4 (fillRectCount is a 16-bit unsigned integer that specifies the number of rectangles)
+#[test]
+fn a_solid_fill_of_as_many_rectangles_as_the_count_can_hold_is_sent() {
+    let (mut server, surface_id) = solid_fill_server();
+    let pixel = one_pixel();
+
+    server
+        .try_send_solid_fill(surface_id, FILL_COLOR, vec![pixel; usize::from(u16::MAX)], 0)
+        .expect("queue solid fill");
+
+    match decode_drained_pdus(&mut server).as_slice() {
+        [_, GfxPdu::SolidFill(fill), _] => assert_eq!(fill.rectangles.len(), usize::from(u16::MAX)),
+        pdus => panic!("expected StartFrame, SolidFill, EndFrame; got {} PDUs", pdus.len()),
+    }
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.4 (fillRectCount is a 16-bit unsigned integer that specifies the number of rectangles)
+#[test]
+fn a_solid_fill_of_more_rectangles_than_the_count_can_hold_is_refused() {
+    let (mut server, surface_id) = solid_fill_server();
+    let pixel = one_pixel();
+
+    assert_eq!(
+        server.try_send_solid_fill(surface_id, FILL_COLOR, vec![pixel; usize::from(u16::MAX) + 1], 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+// oracle: spec MS-RDPEGFX §1.7 (the capability exchange takes place before any graphics messages flow on the wire)
+#[test]
+fn a_solid_fill_is_not_sent_before_the_capabilities_are_confirmed() {
+    let mut server = GraphicsPipelineServer::new(Box::new(TestHandler::new()));
+
+    assert_eq!(
+        server.try_send_solid_fill(0, FILL_COLOR, fill_rectangles(), 0),
+        Err(FrameSubmissionError::NotReady)
+    );
+    assert!(!server.has_pending_output());
+}
+
+// oracle: spec MS-RDPEGFX §3.2.5.4 (the target surface identified in the surfaceId field MUST exist on the client)
+#[test]
+fn a_solid_fill_of_an_unknown_surface_is_refused() {
+    let (mut server, surface_id) = solid_fill_server();
+
+    assert_eq!(
+        server.try_send_solid_fill(surface_id + 1, FILL_COLOR, fill_rectangles(), 0),
+        Err(FrameSubmissionError::UnknownSurface {
+            surface_id: surface_id + 1
+        })
+    );
+    assert!(!server.has_pending_output());
+}
+
+/// A server whose acknowledgement window of one frame is full.
+fn backpressured_solid_fill_server() -> (GraphicsPipelineServer, u16) {
+    let (mut server, surface_id) = solid_fill_server();
+    server.set_max_frames_in_flight(1);
+    server
+        .try_send_solid_fill(surface_id, FILL_COLOR, fill_rectangles(), 0)
+        .expect("first fill");
+    server.drain_output();
+    (server, surface_id)
+}
+
+// oracle: mutant dropping the backpressure check, so a client that is behind is sent more frames
+#[test]
+fn a_solid_fill_is_refused_under_backpressure() {
+    let (mut server, surface_id) = backpressured_solid_fill_server();
+
+    assert_eq!(
+        server.try_send_solid_fill(surface_id, FILL_COLOR, fill_rectangles(), 16),
+        Err(FrameSubmissionError::Backpressured {
+            frames_in_flight: 1,
+            max_frames_in_flight: 1
+        })
+    );
+    assert!(!server.has_pending_output());
+}
+
+// oracle: mutant a refused solid fill left out of the QoE backpressure count, or a malformed one counted in it
+#[test]
+fn a_refused_solid_fill_is_counted_as_backpressure_in_qoe() {
+    use ironrdp_egfx::pdu::QoeFrameAcknowledgePdu;
+
+    let (mut server, surface_id) = mixed_frame_server(CapabilitySet::V10_4 {
+        flags: CapabilitiesV104Flags::empty(),
+    });
+    server.set_max_frames_in_flight(1);
+    // The snapshot only exists once there is a QoE report or an RTT sample.
+    let qoe_pdu = GfxPdu::QoeFrameAcknowledge(QoeFrameAcknowledgePdu {
+        frame_id: 0,
+        timestamp: 1000,
+        time_diff_se: 50,
+        time_diff_dr: 3000,
+    });
+    server.process(0, &encode_pdu(&qoe_pdu)).expect("process QoE report");
+    server
+        .try_send_solid_fill(surface_id, FILL_COLOR, fill_rectangles(), 0)
+        .expect("queue the one frame allowed in flight");
+
+    assert!(
+        server
+            .try_send_solid_fill(surface_id, FILL_COLOR, Vec::new(), 16)
+            .is_err()
+    );
+    assert_eq!(server.qoe_snapshot().expect("QoE snapshot").backpressure_count, 0);
+
+    assert!(
+        server
+            .try_send_solid_fill(surface_id, FILL_COLOR, fill_rectangles(), 33)
+            .is_err()
+    );
+    assert_eq!(server.qoe_snapshot().expect("QoE snapshot").backpressure_count, 1);
+}
+
+// oracle: mutant moving the empty-list and empty-rectangle check after the backpressure check, so a malformed argument is reported as backpressure
+#[rstest]
+#[case::empty_list(Vec::new())]
+#[case::empty_rectangle(vec![ExclusiveRectangle { left: 8, top: 0, right: 8, bottom: 4 }])]
+fn a_malformed_solid_fill_is_refused_even_when_backpressured(#[case] rectangles: Vec<ExclusiveRectangle>) {
+    let (mut server, surface_id) = backpressured_solid_fill_server();
+
+    assert_eq!(
+        server.try_send_solid_fill(surface_id, FILL_COLOR, rectangles, 16),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+}
+
+// ============================================================================
 // Uncompressed Frame Tests
 // ============================================================================
 
