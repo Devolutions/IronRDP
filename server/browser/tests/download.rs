@@ -102,7 +102,7 @@ fn download_status_and_cancel_hit_region_are_owned_by_the_shell() {
             .set_download_status("Delivering: browser 4 B / client 0 B")
             .unwrap()
     );
-    assert_eq!(model.content_dimensions(), (640, 360));
+    assert_eq!(model.content_dimensions(), (640, 356));
     assert!(generation < model.generation());
     assert!(
         !model
@@ -110,9 +110,9 @@ fn download_status_and_cancel_hit_region_are_owned_by_the_shell() {
             .unwrap()
     );
     assert_eq!(model.content_point(639, 479), None);
-    assert_eq!(model.click(543, 479), None);
-    assert_eq!(model.click(544, 448), Some(Action::CancelDownloads));
-    assert_eq!(model.click(639, 479), Some(Action::CancelDownloads));
+    // The status text takes the bar's left, and "Cancel all" sits at its right end.
+    assert_eq!(model.click(100, 462), None);
+    assert_eq!(model.click(600, 462), Some(Action::CancelDownloads));
     assert_eq!(model.click(639, 480), None);
     assert!(model.set_download_status("").unwrap());
     assert_eq!(model.content_dimensions(), (640, 392));
@@ -129,21 +129,21 @@ fn download_status_keeps_new_and_resized_tab_surfaces_inside_the_viewport() {
     let second = model.new_tab("about:blank").unwrap();
     for tab in [first, second] {
         model
-            .paint_view(tab, model.generation(), 640, 360, &vec![17; 640 * 360 * 4])
+            .paint_view(tab, model.generation(), 640, 356, &vec![17; 640 * 356 * 4])
             .unwrap();
         model.activate(tab).unwrap();
         assert_eq!(model.compose().len(), 640 * 480 * 4);
     }
     model.resize(320, 240).unwrap();
-    assert_eq!(model.content_dimensions(), (320, 120));
+    assert_eq!(model.content_dimensions(), (320, 116));
     for tab in [first, second] {
         model
-            .paint_view(tab, model.generation(), 320, 120, &vec![53; 320 * 120 * 4])
+            .paint_view(tab, model.generation(), 320, 116, &vec![53; 320 * 116 * 4])
             .unwrap();
         model.activate(tab).unwrap();
         let frame = model.compose();
         assert_eq!(frame.len(), 320 * 240 * 4);
-        assert_eq!(&frame[320 * 207 * 4..320 * 207 * 4 + 4], &[53; 4]);
+        assert_eq!(&frame[320 * 203 * 4..320 * 203 * 4 + 4], &[53; 4]);
     }
 }
 
@@ -155,15 +155,15 @@ fn popup_pixels_cannot_overwrite_the_download_bar() {
     model.set_download_status("Delivering").unwrap();
     let tab = model.active_id();
     model
-        .paint_view(tab, model.generation(), 320, 120, &vec![73; 320 * 120 * 4])
+        .paint_view(tab, model.generation(), 320, 116, &vec![73; 320 * 116 * 4])
         .unwrap();
     let before = model.compose();
     model
-        .paint_popup(tab, model.generation(), (0, 119), 2, 2, &[1, 2, 3, 255].repeat(4))
+        .paint_popup(tab, model.generation(), (0, 115), 2, 2, &[1, 2, 3, 255].repeat(4))
         .unwrap();
     let frame = model.compose();
-    assert_eq!(&frame[320 * 207 * 4..320 * 207 * 4 + 4], &[1, 2, 3, 255]);
-    assert_eq!(&frame[320 * 208 * 4..], &before[320 * 208 * 4..]);
+    assert_eq!(&frame[320 * 203 * 4..320 * 203 * 4 + 4], &[1, 2, 3, 255]);
+    assert_eq!(&frame[320 * 204 * 4..], &before[320 * 204 * 4..]);
     model.hide_popup(tab).unwrap();
     assert_eq!(model.compose(), before);
 }

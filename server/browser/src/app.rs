@@ -27,7 +27,7 @@ use crate::pump::Pump;
 use crate::remote_devices::{RemoteAuthenticator, RemoteMedia};
 use crate::sound::AudioOutput;
 use crate::webauthn::WebAuthnInput;
-use crate::{input, native, platform, rdp};
+use crate::{input, native, rdp};
 
 #[cfg(windows)]
 static STARTUP_INTERRUPT: AtomicBool = AtomicBool::new(false);
@@ -106,7 +106,7 @@ struct Args {
         env = "IRONRDP_BROWSER_ARTIFACTS_ROOT"
     )]
     artifacts_root: Option<PathBuf>,
-    /// TrueType font for the toolbar; defaults to an installed platform font. Must be absolute on Windows.
+    /// TrueType font for the browser chrome; defaults to the system's UI font. Must be absolute on Windows.
     #[arg(long, value_name = "FILE", env = "IRONRDP_BROWSER_FONT")]
     font: Option<PathBuf>,
     #[arg(long, env = "IRONRDP_BROWSER_EXIT_AFTER_SECONDS")]
@@ -249,11 +249,10 @@ pub(crate) fn run(main_args: &cef::MainArgs, sandbox_info: *mut u8) -> anyhow::R
         (Some(cert), Some(key)) => rdp::TlsIdentity::load(cert, key)?,
         _ => rdp::TlsIdentity::generate()?,
     };
-    let font = match &args.font {
-        Some(path) => path.clone(),
-        None => platform::default_font()?,
-    };
-    model.set_font(std::fs::read(&font).with_context(|| format!("failed to read toolbar font {}", font.display()))?)?;
+    if let Some(font) = &args.font {
+        model
+            .set_font(std::fs::read(font).with_context(|| format!("failed to read chrome font {}", font.display()))?)?;
+    }
     let artifacts = match (&args.artifacts, &args.artifacts_root) {
         (Some(path), _) => {
             std::fs::create_dir_all(path)
@@ -823,7 +822,13 @@ fn run_browser(
         }
         if session_view.has_changed().unwrap_or(false) {
             let view = session_view.borrow_and_update().clone();
+            let scale = view.scale();
             engine.set_session_view(view)?;
+            if model.set_scale(scale)? {
+                resize_content(model, engine)?;
+                popup_positions.clear();
+                dirty = true;
+            }
         }
         for command in commands.try_iter().take(256) {
             match &command {
@@ -845,8 +850,7 @@ fn run_browser(
                 rdp::Command::Resize(width, height) => {
                     if model.dimensions() != (u32::from(width), u32::from(height)) {
                         model.resize(u32::from(width), u32::from(height))?;
-                        let (width, height) = model.content_dimensions();
-                        engine.resize(u16::try_from(width)?, u16::try_from(height)?, model.generation());
+                        resize_content(model, engine)?;
                         popup_positions.clear();
                     }
                     None
@@ -858,6 +862,10 @@ fn run_browser(
                     let _ = location.borrow_and_update();
                     let _ = session_view.borrow_and_update();
                     engine.reset_session_overrides()?;
+                    if model.set_scale(1.0)? {
+                        resize_content(model, engine)?;
+                        popup_positions.clear();
+                    }
                     if let Some(link) = &mut clipboard {
                         link.private.write(&Snapshot::default(), &[])?;
                     }
@@ -979,11 +987,11 @@ fn run_browser(
         });
         let previous_content = model.content_dimensions();
         dirty |= model.set_download_status(&engine.download_status())?;
-        let (width, height) = model.content_dimensions();
-        if previous_content != (width, height) {
-            engine.resize(u16::try_from(width)?, u16::try_from(height)?, model.generation());
+        if previous_content != model.content_dimensions() {
+            resize_content(model, engine)?;
             popup_positions.clear();
         }
+        dirty |= model.animate(start.elapsed());
         if dirty {
             // Composition is incremental, so every change goes out as soon as it lands: the encoder thread takes
             // whatever accumulated while it was busy with the previous frame.
@@ -1033,6 +1041,13 @@ fn install_startup_interrupt_handler() -> anyhow::Result<()> {
             0
         }
     }
+}
+
+/// Gives the browsers the model's content area, for a new layout generation.
+fn resize_content(model: &Model, engine: &mut native::Engine) -> anyhow::Result<()> {
+    let (width, height) = model.content_dimensions();
+    engine.resize(u16::try_from(width)?, u16::try_from(height)?, model.generation());
+    Ok(())
 }
 
 fn open_tab(model: &mut Model, engine: &mut native::Engine, input: &mut input::Input, url: &str) -> anyhow::Result<()> {
@@ -1148,6 +1163,11 @@ fn perform(
         Action::Reload { id } => {
             if let Some(browser) = engine.browser(id) {
                 browser.reload();
+            }
+        }
+        Action::Stop { id } => {
+            if let Some(browser) = engine.browser(id) {
+                browser.stop_load();
             }
         }
         Action::Print { id } => {

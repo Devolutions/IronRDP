@@ -6,7 +6,7 @@ use ironrdp_server::{
     TouchContactFlags, TouchEventPdu,
 };
 
-use crate::model::{Action, CHROME_HEIGHT, Key, KeyResult, Model, Modifiers};
+use crate::model::{Action, Key, KeyResult, Model, Modifiers};
 use crate::native::Engine;
 use crate::platform::Platform;
 
@@ -27,6 +27,9 @@ pub struct Input {
     buttons: BTreeMap<u8, i32>,
     touches: BTreeMap<u8, (i32, cef::TouchEvent)>,
     pens: BTreeMap<u8, (i32, cef::TouchEvent)>,
+    /// The content area's top row, where desktop coordinates become view coordinates; taken from the model with each
+    /// pointer event, as the chrome's height follows its scale.
+    content_top: i32,
 }
 
 impl Input {
@@ -219,20 +222,20 @@ impl Input {
     }
 
     fn coords(&self) -> (i32, i32) {
-        self.position
-            .unwrap_or((0, i32::try_from(crate::model::CHROME_HEIGHT).expect("chrome height")))
+        self.position.unwrap_or((0, self.content_top))
     }
 
     fn mouse_event(&self) -> cef::MouseEvent {
         let (x, y) = self.coords();
         cef::MouseEvent {
             x,
-            y: y - i32::try_from(crate::model::CHROME_HEIGHT).expect("chrome height"),
+            y: y - self.content_top,
             modifiers: self.flags(),
         }
     }
 
     pub fn mouse(&mut self, model: &mut Model, engine: &Engine, event: MouseEvent) -> Option<Action> {
+        self.content_top = content_top(model);
         match event {
             MouseEvent::Move { x, y } => self.position = Some((i32::from(x), i32::from(y))),
             MouseEvent::RelMove { x, y } => {
@@ -266,6 +269,7 @@ impl Input {
             }
         }
         let (px, py) = self.coords();
+        model.pointer_move(px, py);
         if let Some(host) = engine.browser(model.active_id()).and_then(|browser| browser.host()) {
             let leave = model.content_point(px, py).is_none();
             host.send_mouse_move_event(Some(&self.mouse_event()), i32::from(leave));
@@ -284,14 +288,19 @@ impl Input {
 
     fn button(&mut self, model: &mut Model, engine: &Engine, button: MouseButton, pressed: bool) -> Option<Action> {
         let (px, py) = self.coords();
-        if pressed && matches!(button, MouseButton::Left) {
-            let action = model.click(px, py);
-            if action.is_some() || model.content_point(px, py).is_none() {
-                self.release_content(engine);
-                if let Some(host) = engine.browser(model.active_id()).and_then(|browser| browser.host()) {
-                    host.set_focus(i32::from(!model.address_focused()));
+        if matches!(button, MouseButton::Left) {
+            if pressed {
+                // A press on content still reaches the chrome, which blurs the address field.
+                let action = model.pointer_button(px, py, true);
+                if model.chrome_pressed() {
+                    self.release_content(engine);
+                    if let Some(host) = engine.browser(model.active_id()).and_then(|browser| browser.host()) {
+                        host.set_focus(i32::from(!model.address_focused()));
+                    }
+                    return action;
                 }
-                return action;
+            } else if model.chrome_pressed() {
+                return model.pointer_button(px, py, false);
             }
         }
         let index = match button {
@@ -354,6 +363,7 @@ impl Input {
     ) -> Option<Action> {
         let flags = contact.contact_flags;
         let modifiers = self.flags();
+        self.content_top = content_top(model);
         if flags.contains(TouchContactFlags::CANCELED) {
             if let Some((tab, mut prev)) = self.touches.remove(&contact.contact_id) {
                 prev.type_ = cef::TouchEventType::CANCELLED;
@@ -367,14 +377,14 @@ impl Input {
                 emitted.push((
                     tab,
                     false,
-                    cef_touch_event(contact, cef::TouchEventType::RELEASED, modifiers),
+                    cef_touch_event(contact, cef::TouchEventType::RELEASED, modifiers, self.content_top),
                 ));
             }
             return None;
         }
         if flags.contains(TouchContactFlags::DOWN) && flags.contains(TouchContactFlags::INCONTACT) {
             if self.touches.is_empty() && model.content_point(contact.x, contact.y).is_none() {
-                return model.click(contact.x, contact.y);
+                return tap(model, contact.x, contact.y);
             }
             model.content_point(contact.x, contact.y)?;
             if let Some((old_tab, mut prev)) = self.touches.remove(&contact.contact_id) {
@@ -386,7 +396,7 @@ impl Input {
                 return None;
             }
             let tab = model.active_id();
-            let event = cef_touch_event(contact, cef::TouchEventType::PRESSED, modifiers);
+            let event = cef_touch_event(contact, cef::TouchEventType::PRESSED, modifiers, self.content_top);
             self.touches.insert(contact.contact_id, (tab, event.clone()));
             emitted.push((tab, true, event));
             return None;
@@ -395,7 +405,7 @@ impl Input {
             && flags.contains(TouchContactFlags::INCONTACT)
             && let Some((tab, prev)) = self.touches.get_mut(&contact.contact_id)
         {
-            let event = cef_touch_event(contact, cef::TouchEventType::MOVED, modifiers);
+            let event = cef_touch_event(contact, cef::TouchEventType::MOVED, modifiers, self.content_top);
             *prev = event.clone();
             emitted.push((*tab, false, event));
         }
@@ -439,6 +449,7 @@ impl Input {
     ) -> Option<Action> {
         let flags = contact.contact_flags;
         let modifiers = self.flags();
+        self.content_top = content_top(model);
         if flags.contains(PenContactFlags::CANCELED) {
             if let Some((tab, mut prev)) = self.pens.remove(&contact.device_id) {
                 prev.type_ = cef::TouchEventType::CANCELLED;
@@ -457,6 +468,7 @@ impl Input {
                         cef::TouchEventType::RELEASED,
                         modifiers,
                         Some(prev.pointer_type),
+                        self.content_top,
                     ),
                 ));
             }
@@ -464,7 +476,7 @@ impl Input {
         }
         if flags.contains(PenContactFlags::DOWN) && flags.contains(PenContactFlags::INCONTACT) {
             if self.touches.is_empty() && self.pens.is_empty() && model.content_point(contact.x, contact.y).is_none() {
-                return model.click(contact.x, contact.y);
+                return tap(model, contact.x, contact.y);
             }
             model.content_point(contact.x, contact.y)?;
             if let Some((old_tab, mut prev)) = self.pens.remove(&contact.device_id) {
@@ -477,7 +489,7 @@ impl Input {
                 return None;
             }
             let tab = model.active_id();
-            let event = cef_pen_event(contact, cef::TouchEventType::PRESSED, modifiers, None);
+            let event = cef_pen_event(contact, cef::TouchEventType::PRESSED, modifiers, None, self.content_top);
             self.pens.insert(contact.device_id, (tab, event.clone()));
             emitted.push((tab, true, event));
             return None;
@@ -486,7 +498,13 @@ impl Input {
             && flags.contains(PenContactFlags::INCONTACT)
             && let Some((tab, prev)) = self.pens.get_mut(&contact.device_id)
         {
-            let event = cef_pen_event(contact, cef::TouchEventType::MOVED, modifiers, Some(prev.pointer_type));
+            let event = cef_pen_event(
+                contact,
+                cef::TouchEventType::MOVED,
+                modifiers,
+                Some(prev.pointer_type),
+                self.content_top,
+            );
             *prev = event.clone();
             emitted.push((*tab, false, event));
         }
@@ -498,8 +516,12 @@ impl Input {
     clippy::as_conversions,
     reason = "CEF touch coordinates, radii, angles, and normalized pressure use f32"
 )]
-fn cef_touch_event(contact: &TouchContact, type_: cef::TouchEventType, modifiers: u32) -> cef::TouchEvent {
-    let chrome_y = i32::try_from(CHROME_HEIGHT).expect("chrome height");
+fn cef_touch_event(
+    contact: &TouchContact,
+    type_: cef::TouchEventType,
+    modifiers: u32,
+    chrome_y: i32,
+) -> cef::TouchEvent {
     let (radius_x, radius_y) = match (
         contact.fields.contact_rect_left,
         contact.fields.contact_rect_top,
@@ -543,8 +565,8 @@ fn cef_pen_event(
     type_: cef::TouchEventType,
     modifiers: u32,
     fallback_pointer: Option<cef::PointerType>,
+    chrome_y: i32,
 ) -> cef::TouchEvent {
-    let chrome_y = i32::try_from(CHROME_HEIGHT).expect("chrome height");
     let pointer_type = fallback_pointer.unwrap_or_else(|| match contact.fields.pen_flags {
         Some(flags) if flags.intersects(PenFlags::INVERTED | PenFlags::ERASER_PRESSED) => cef::PointerType::ERASER,
         _ => cef::PointerType::PEN,
@@ -569,6 +591,17 @@ fn cef_pen_event(
         modifiers,
         pointer_type,
     }
+}
+
+fn content_top(model: &Model) -> i32 {
+    i32::try_from(model.chrome_height()).unwrap_or(i32::MAX)
+}
+
+/// A tap on the chrome: a click that leaves no hover behind, as no pointer stays over it.
+fn tap(model: &mut Model, x: i32, y: i32) -> Option<Action> {
+    let action = model.click(x, y);
+    model.pointer_leave();
+    action
 }
 
 fn cef_button(index: u8) -> cef::MouseButtonType {
@@ -718,7 +751,7 @@ mod tests {
         assert!(*focus);
         assert_eq!(pressed.id, 3);
         assert_eq!(pressed.x, 120.0);
-        assert_eq!(pressed.y, (100 - i32::try_from(CHROME_HEIGHT).unwrap()) as f32);
+        assert_eq!(pressed.y, (100 - i32::try_from(model.chrome_height()).unwrap()) as f32);
         assert_eq!(pressed.radius_x, 4.0);
         assert_eq!(pressed.radius_y, 6.0);
         assert!((pressed.rotation_angle - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
@@ -737,7 +770,10 @@ mod tests {
         assert_eq!(emitted.len(), 1);
         assert_eq!(emitted[0].2.type_, cef::TouchEventType::MOVED);
         assert_eq!(emitted[0].2.x, 140.0);
-        assert_eq!(emitted[0].2.y, (20 - i32::try_from(CHROME_HEIGHT).unwrap()) as f32);
+        assert_eq!(
+            emitted[0].2.y,
+            (20 - i32::try_from(model.chrome_height()).unwrap()) as f32
+        );
 
         emitted.clear();
         let up = TouchContact::new(3, 140, 20, TouchContactFlags::UP);
@@ -782,8 +818,8 @@ mod tests {
         let mut emitted = Vec::new();
         let reload_tap = TouchContact::new(
             1,
-            80,
-            56,
+            95,
+            64,
             TouchContactFlags::DOWN | TouchContactFlags::INRANGE | TouchContactFlags::INCONTACT,
         );
         let action = input.apply_touch_contact(&mut model, &reload_tap, &mut emitted);

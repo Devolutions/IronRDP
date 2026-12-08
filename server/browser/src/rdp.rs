@@ -239,6 +239,7 @@ impl ConnectionHandler for Bridge {
         let _ = self.session_view.send_replace(SessionViewConfig {
             timezone: info.timezone_info.clone(),
             base_zoom: base_zoom_for_scale(info.desktop_scale_factor),
+            desktop_scale_factor: info.desktop_scale_factor,
         });
     }
 

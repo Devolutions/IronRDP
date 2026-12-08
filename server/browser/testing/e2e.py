@@ -23,6 +23,12 @@ import zlib
 
 
 CHROME_HEIGHT = 88
+# Tab strip markers: a point near the top of the first and second tabs, which are white while active and show the
+# strip's grey otherwise.
+FIRST_TAB = (120, 9)
+SECOND_TAB = (360, 9)
+ACTIVE_TAB = "ffffff"
+INACTIVE_TAB = "dfe3e8"
 TIMEOUT = 30
 # EGFX AVC420 (OpenH264) shifts flat colors by up to 5 levels per channel.
 COLOR_TOLERANCE = 8
@@ -398,7 +404,7 @@ class Runner:
         # oracle: spec Indexed Database API 3.0 §5.1, §5.2, and §5.4.
         self.content("01-initial", [(48, 48, "ff0000"), (136, 48, "0000ff"),
                                     (224, 48, "00ff00"), (256, 296, "00ffff"), (824, 48, "0088ff")],
-                     chrome=[(2, 3, "f8f9fa")])
+                     chrome=[(*FIRST_TAB, ACTIVE_TAB)])
         self.click(100, CHROME_HEIGHT + 136)
         self.content("02-click", [(256, 136, "ffff00")])
         self.click(100, CHROME_HEIGHT + 212)
@@ -446,27 +452,27 @@ class Runner:
         self.scroll_to("09-scroll-restored", 120, [(48, CHROME_HEIGHT + 48, "ff0000")])
         self.navigate("second.html")
         self.content("10-navigate", [(48, 48, "ffaa00")])
-        self.click(16, 60)
+        self.click(23, 64)
         self.content("11-back", [(48, 48, "ff0000"), (256, 296, "8844ff")])
-        self.click(48, 60)
+        self.click(59, 64)
         self.content("12-forward", [(48, 48, "ffaa00")])
-        self.click(80, 60)
+        self.click(95, 64)
         self.content("13-reload", [(168, 48, "ff4488")])
         self.shortcut(0x14)
         self.navigate("index.html")
         self.content("14-new-tab", [(48, 48, "ff0000"), (256, 296, "8844ff")],
-                     chrome=[(2, 3, "c4c6c8"), (182, 3, "f8f9fa")])
+                     chrome=[(*FIRST_TAB, INACTIVE_TAB), (*SECOND_TAB, ACTIVE_TAB)])
         self.click(40, 16)
         self.content("15-select-first-tab", [(48, 48, "ffaa00")],
-                     chrome=[(2, 3, "f8f9fa"), (182, 3, "c4c6c8")])
-        self.click(220, 16)
+                     chrome=[(*FIRST_TAB, ACTIVE_TAB), (*SECOND_TAB, INACTIVE_TAB)])
+        self.click(300, 16)
         self.content("16-select-second-tab", [(48, 48, "ff0000")])
         self.shortcut(0x11)
         self.content("17-close-tab", [(48, 48, "ffaa00")])
-        self.click(196, 16)
+        self.click(268, 18)
         self.navigate("index.html", scheme=False)
         self.content("17-mouse-new-tab", [(48, 48, "ff0000")])
-        self.click(348, 16)
+        self.click(472, 23)
         self.content("17-mouse-close-tab", [(48, 48, "ffaa00")])
         self.agent("resize", "--width", "1024", "--height", "768")
         self.size = (1024, 768)

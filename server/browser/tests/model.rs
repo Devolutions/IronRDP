@@ -203,12 +203,19 @@ fn mouse_hit_regions_and_shortcuts_route_to_the_right_tab() {
     let mut model = model();
     let first = model.active_id();
     assert_eq!(CHROME_HEIGHT, 88);
-    assert_eq!(model.click(16, 50), Some(Action::Back { id: first }));
-    assert_eq!(model.click(48, 50), Some(Action::Forward { id: first }));
-    assert_eq!(model.click(80, 50), Some(Action::Reload { id: first }));
-    assert_eq!(model.click(190, 16), Some(Action::NewTab));
-    assert_eq!(model.click(168, 16), Some(Action::CloseTab { id: first }));
-    assert_eq!(model.click(120, 60), None);
+    assert_eq!(model.chrome_height(), CHROME_HEIGHT);
+    assert_eq!(model.click(23, 64), Some(Action::Back { id: first }));
+    assert_eq!(model.click(59, 64), Some(Action::Forward { id: first }));
+    assert_eq!(model.click(95, 64), Some(Action::Reload { id: first }));
+    model.update_tab(first, None, None, Some(true), None).unwrap();
+    assert_eq!(model.click(95, 64), Some(Action::Stop { id: first }));
+    model.update_tab(first, None, None, Some(false), None).unwrap();
+    assert_eq!(model.click(268, 18), Some(Action::NewTab));
+    assert_eq!(model.click(232, 23), Some(Action::CloseTab { id: first }));
+    // Pressing a button and releasing it elsewhere clicks nothing.
+    assert_eq!(model.pointer_button(23, 64, true), None);
+    assert_eq!(model.pointer_button(23, 200, false), None);
+    assert_eq!(model.click(200, 64), None);
     assert!(model.address_focused());
     assert_eq!(model.content_point(23, 88), Some((23, 0)));
     assert_eq!(model.content_point(320, 88), None);
@@ -217,7 +224,9 @@ fn mouse_hit_regions_and_shortcuts_route_to_the_right_tab() {
     model.click(23, 88);
     assert!(!model.address_focused());
     let second = model.new_tab("about:blank").unwrap();
-    assert_eq!(model.click(16, 16), Some(Action::Activate { id: first }));
+    // Tabs activate as they are pressed.
+    assert_eq!(model.pointer_button(30, 23, true), Some(Action::Activate { id: first }));
+    assert_eq!(model.pointer_button(30, 23, false), None);
     let ctrl = Modifiers {
         ctrl: true,
         ..Modifiers::default()
@@ -305,7 +314,7 @@ fn closing_the_active_and_last_tab_keeps_a_composable_desktop() {
 fn selected_unicode_text_can_be_replaced_without_invalidating_utf8() {
     // oracle: mutant selecting or replacing only part of an emoji.
     let mut model = model();
-    model.click(120, 60);
+    model.click(200, 64);
     model.text("a😀é");
     model.key(Key::Left, Modifiers::default());
     model.key(
@@ -352,6 +361,54 @@ fn new_tab_shortcuts_respect_the_limit_and_navigation_keys_keep_the_active_id() 
     assert_eq!(model.key(Key::Left, alt), KeyResult::Action(Action::Back { id }));
     assert_eq!(model.key(Key::Right, alt), KeyResult::Action(Action::Forward { id }));
     assert_eq!(model.tabs().len(), 8);
+}
+
+#[test]
+fn address_clicks_select_everything_then_place_the_caret() {
+    // oracle: mutant losing the select-all of a focusing click, or ignoring where a later click lands.
+    let mut model = model();
+    let id = model.active_id();
+    model
+        .update_tab(id, None, Some("https://example.test/"), None, None)
+        .unwrap();
+    assert_eq!(model.click(200, 64), None);
+    model.text("x");
+    assert_eq!(model.address(), "x");
+    model.key(Key::Escape, Modifiers::default());
+    assert_eq!(model.click(200, 64), None);
+    // The text starts after the field's padding and site icon; a click at its left edge puts the caret first.
+    assert_eq!(model.click(160, 64), None);
+    model.text("x");
+    assert_eq!(model.address(), "xhttps://example.test/");
+    // Pressing content blurs the field and restores the address.
+    assert_eq!(model.pointer_button(100, 150, true), None);
+    assert!(!model.address_focused());
+    assert!(!model.chrome_pressed());
+    assert_eq!(model.address(), "https://example.test/");
+}
+
+#[test]
+fn the_desktop_scale_factor_scales_the_chrome_within_the_desktop() {
+    // oracle: mutant keeping the content area or hit regions at scale 1, or letting the chrome take the desktop.
+    let mut model = Model::new(1280, 800).unwrap();
+    let id = model.active_id();
+    let generation = model.generation();
+    assert!(model.set_scale(1.5).unwrap());
+    assert!(generation < model.generation());
+    assert_eq!(model.chrome_height(), 132);
+    assert_eq!(model.content_dimensions(), (1280, 800 - 132));
+    assert_eq!(model.content_point(0, 132), Some((0, 0)));
+    assert!(!model.set_scale(1.5).unwrap());
+    // Back, scaled from (23, 64).
+    assert_eq!(model.click(35, 96), Some(Action::Back { id }));
+    assert_eq!(model.compose().len(), 1280 * 800 * 4);
+    // A short desktop keeps at least half its height for content.
+    model.resize(640, 240).unwrap();
+    assert_eq!(model.chrome_scale(), 1.0);
+    model.resize(1280, 800).unwrap();
+    assert_eq!(model.chrome_height(), 132);
+    assert!(model.set_scale(f64::NAN).unwrap());
+    assert_eq!(model.chrome_height(), CHROME_HEIGHT);
 }
 
 #[cfg(target_os = "macos")]
@@ -425,7 +482,7 @@ fn incremental_composition_matches_a_full_composition_and_reports_only_what_chan
     model.hide_popup(first).unwrap();
     compose_checked(&mut model, &mut frame);
 
-    assert_eq!(model.click(200, 60), None);
+    assert_eq!(model.click(200, 64), None);
     assert!(model.text("example.com"));
     let changed = compose_checked(&mut model, &mut frame);
     assert!(!changed.is_empty());
@@ -436,7 +493,7 @@ fn incremental_composition_matches_a_full_composition_and_reports_only_what_chan
     assert_eq!(compose_checked(&mut model, &mut frame), [Rect::new(0, 0, 320, 240)]);
     assert!(model.set_download_status("Downloading b.bin").unwrap());
     let changed = compose_checked(&mut model, &mut frame);
-    assert!(changed.iter().all(|rect| 240 - 32 <= rect.y), "{changed:?}");
+    assert!(changed.iter().all(|rect| 240 - 36 <= rect.y), "{changed:?}");
 
     let second = model.new_tab("about:blank").unwrap();
     assert_eq!(compose_checked(&mut model, &mut frame), [Rect::new(0, 0, 320, 240)]);

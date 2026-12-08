@@ -110,7 +110,7 @@ server/browser/artifacts/bundle/ironrdp-browser \
 
 Do not add `--no-sandbox` when user namespaces or sandbox installation are unavailable; fix the native runtime configuration instead.
 The Windows and Linux runtime and packager type-check with `cef/dox`, which skips native CEF linking.
-The server chooses an installed platform font, or accepts an explicit TrueType file with `--font`.
+The browser chrome uses the system's UI font, or a TrueType file given with `--font`.
 
 ## Run
 
@@ -191,10 +191,12 @@ The desktop starts at 1280x800.
 Validated client desktop sizes and single-monitor resizes are supported from 320x240 through 3840x2160.
 Clients resize the desktop with `MS-RDPEDISP` display control (RDP 8.1 dynamic resolution); a requested layout outside that range, or spanning several monitors, is fitted into it rather than refused.
 When the client negotiates `MS-RDPEGFX`, desktop frames stream over the graphics pipeline as `AVC420` H.264 (via OpenH264; see `THIRD_PARTY_NOTICES`) or dirty-rectangle surface updates, falling back to baseline `MS-RDPBCGR` bitmaps otherwise.
-Client `TS_TIME_ZONE_INFORMATION` overrides tab timezones through DevTools emulation, and negotiated `desktopScaleFactor` values adjust the base page zoom level.
+Client `TS_TIME_ZONE_INFORMATION` overrides tab timezones through DevTools emulation, and negotiated `desktopScaleFactor` values adjust the base page zoom level and scale the browser chrome, which keeps at most half the desktop's height.
 There are at most eight tabs.
 Ctrl/Cmd+L, T, W, R, P, =/-, 0, and Tab select the address, create/close/reload tabs, export the active page to PDF, zoom in/out/reset, and cycle tabs; F5 and Alt+Left/Right navigate.
-Mouse controls and single-finger toolbar taps provide the navigation and tab actions.
+Mouse controls and single-finger toolbar taps provide the navigation and tab actions; reload becomes stop while a page loads.
+The tab strip, toolbar and download bar are an Avalonia UI tree that rustolonia's Rust core draws in memory into the desktop rows they own, reporting the rectangles that changed.
+Web content does not pass through it: CEF paints go to the tab surfaces and from there to the encoder.
 Standard CSS cursors, toolbar hover states, and custom BGRA cursors (scaled within 32x32 baseline RDP limits) update the client pointer shape.
 Multitouch and stylus/eraser pen contacts arrive over `MS-RDPEI` (with contact radii, rotation, and pressure) and cancel on channel close, tab switch, or disconnect.
 Unicode text input and US navigation, function (`F1`–`F12`), and alphanumeric scancodes are supported, not full IME, international-layout, or keypad behavior.
@@ -453,7 +455,7 @@ cargo clippy --locked --manifest-path server/browser/Cargo.toml \
 
 CEF initialization, message pumping, callbacks, and browser commands stay on the main/UI thread.
 Borrowed paint buffers are copied before callbacks return.
-Complete per-tab surfaces are composed with clipped popup surfaces and Rust chrome; the RDP thread receives only the latest complete desktop frame.
+Complete per-tab surfaces are composed with clipped popup surfaces and the in-memory chrome; the RDP thread receives only the latest complete desktop frame.
 Frames are rate-limited to 30 Hz, dimensions and callback/input queues are bounded, and queue exhaustion during normal operation is fatal rather than silently dropping key or button transitions.
 When `MS-RDPEGFX` is negotiated without `AVC420`, unchanged pixels outside the changed bounding rectangle are omitted; baseline `MS-RDPBCGR` fallback sends full frames rather than tracking CEF damage rectangles.
 

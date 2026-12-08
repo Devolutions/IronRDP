@@ -2,6 +2,7 @@
 mod audio;
 #[cfg(feature = "runtime")]
 mod camera;
+pub mod chrome;
 #[cfg(feature = "runtime")]
 pub mod clipboard;
 #[cfg(feature = "runtime")]
