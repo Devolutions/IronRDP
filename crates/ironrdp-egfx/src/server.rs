@@ -77,8 +77,8 @@ use crate::pdu::{
     CapabilitiesV103Flags, CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet, Codec1Type, Codec2Type,
     CreateSurfacePdu, DeleteEncodingContextPdu, DeleteSurfacePdu, Encoding, EndFramePdu, EvictCacheEntryPdu,
     FrameAcknowledgePdu, GfxPdu, MapSurfaceToOutputPdu, MapSurfaceToWindowPdu, PixelFormat, Point,
-    QoeFrameAcknowledgePdu, ResetGraphicsPdu, StartFramePdu, SurfaceToCachePdu, Timestamp, WireToSurface1Pdu,
-    WireToSurface2Pdu, encode_avc420_bitmap_stream,
+    QoeFrameAcknowledgePdu, ResetGraphicsPdu, StartFramePdu, SurfaceToCachePdu, SurfaceToSurfacePdu, Timestamp,
+    WireToSurface1Pdu, WireToSurface2Pdu, encode_avc420_bitmap_stream,
 };
 
 // ============================================================================
@@ -2432,6 +2432,97 @@ impl GraphicsPipelineServer {
             destination_rectangle: region,
             bitmap_data: bitmap_data.to_vec(),
         }));
+        self.output_queue.push_back(GfxPdu::EndFrame(EndFramePdu { frame_id }));
+
+        Ok(frame_id)
+    }
+
+    /// Queue a copy of a rectangle of one surface to points on the same or another surface, with a typed rejection.
+    ///
+    /// The copy goes in an `RDPGFX_SURFACE_TO_SURFACE_PDU` (MS-RDPEGFX [2.2.2.5]), which is used "to instruct the
+    /// client to copy bitmap data from a source surface to a destination surface or to replicate bitmap data within the
+    /// same surface", so a scroll or a moved window costs a few bytes instead of an encoded bitmap of the area.
+    /// The client copies the pixels of `source_rectangle` to each of `destination_points` (MS-RDPEGFX 3.3.5.5), and
+    /// `destination_surface_id` may be `source_surface_id`.
+    /// With several points on the source surface, keep each copy clear of `source_rectangle`, because clients differ:
+    /// IronRDP's client copies every point from the source as it was, and FreeRDP's copies each point from the surface
+    /// as the earlier points left it.
+    /// It's queued between a `StartFrame` and an `EndFrame` of its own, since MS-RDPEGFX 3.2.5.5 requires it to be
+    /// "part of a logical frame".
+    ///
+    /// `source_rectangle` uses exclusive right and bottom bounds, like the wire-format `RDPGFX_RECT16`.
+    /// Each point is the top-left corner of one copy on the destination surface.
+    ///
+    /// No capability flag is needed, since none of the capability sets of MS-RDPEGFX 2.2.3 concerns this command.
+    ///
+    /// An empty list, more points than the 16-bit `destPtsCount` can count, a coordinate above `i16::MAX` (which the
+    /// signed `RDPGFX_POINT16` of [2.2.1.1] can't carry), an empty source rectangle, a source rectangle that doesn't
+    /// lie inside the source surface and a point whose copy doesn't lie inside the destination surface are rejected
+    /// with [`FrameSubmissionError::InvalidFrame`], and nothing is queued, as in
+    /// [`Self::try_send_uncompressed_region()`].
+    /// An unknown source or destination surface is reported as [`FrameSubmissionError::UnknownSurface`] with its ID.
+    /// Whether the source rectangle and the copies lie inside their surfaces is checked once the surfaces are looked
+    /// up, so a channel that isn't ready and backpressure are reported ahead of it.
+    ///
+    /// [2.2.2.5]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/0b19d058-fff0-43e5-8671-8c4186d60529
+    /// [2.2.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/dd4f5693-e2d1-470e-b3d1-e760a3134876
+    pub fn try_send_surface_to_surface(
+        &mut self,
+        source_surface_id: u16,
+        source_rectangle: ExclusiveRectangle,
+        destination_surface_id: u16,
+        destination_points: Vec<Point>,
+        timestamp_ms: u32,
+    ) -> Result<u32, FrameSubmissionError> {
+        // The checks that need only the arguments come first, as in the region senders, so the rejection doesn't vary
+        // with readiness or backpressure and isn't counted as backpressure.
+        if destination_points.is_empty()
+            || u16::try_from(destination_points.len()).is_err()
+            || destination_points
+                .iter()
+                .any(|point| i16::try_from(point.x).is_err() || i16::try_from(point.y).is_err())
+            || !(source_rectangle.left < source_rectangle.right && source_rectangle.top < source_rectangle.bottom)
+        {
+            return Err(FrameSubmissionError::InvalidFrame);
+        }
+        // INVARIANT: destination_points.len() <= u16::MAX, the most the 16-bit destPtsCount can count.
+        // A longer list would fail to encode, and drain_output() treats an encoding failure as a bug.
+        let source = self.prepare_with(source_surface_id, |_| Ok(()))?;
+        let destination = self
+            .surfaces
+            .get(destination_surface_id)
+            .ok_or(FrameSubmissionError::UnknownSurface {
+                surface_id: destination_surface_id,
+            })?;
+        // Whether the rectangle and the copies lie inside their surfaces needs the surfaces, so it follows the lookups.
+        // INVARIANT: the check above established that both extents of the source rectangle are positive.
+        let width = source_rectangle.right - source_rectangle.left;
+        let height = source_rectangle.bottom - source_rectangle.top;
+        let copy_fits = |point: &Point| {
+            point
+                .x
+                .checked_add(width)
+                .is_some_and(|right| right <= destination.width)
+                && point
+                    .y
+                    .checked_add(height)
+                    .is_some_and(|bottom| bottom <= destination.height)
+        };
+        if !Self::rect_fits_surface(&source, &source_rectangle) || !destination_points.iter().all(copy_fits) {
+            return Err(FrameSubmissionError::InvalidFrame);
+        }
+
+        let timestamp = Self::make_timestamp(timestamp_ms);
+        let frame_id = self.frames.begin_frame(timestamp);
+        self.output_queue
+            .push_back(GfxPdu::StartFrame(StartFramePdu { timestamp, frame_id }));
+        self.output_queue
+            .push_back(GfxPdu::SurfaceToSurface(SurfaceToSurfacePdu {
+                source_surface_id,
+                destination_surface_id,
+                source_rectangle,
+                destination_points,
+            }));
         self.output_queue.push_back(GfxPdu::EndFrame(EndFramePdu { frame_id }));
 
         Ok(frame_id)
