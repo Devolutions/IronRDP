@@ -2639,6 +2639,11 @@ async fn consume_output(
                 record_fact(&mut guard, |info| info.logon_error = Some(logon_error));
                 false
             }
+            // The daemon has no keyboard, IME, speaker or status display to update.
+            RdpOutputEvent::KeyboardIndicators(_)
+            | RdpOutputEvent::KeyboardImeStatus(_)
+            | RdpOutputEvent::PlaySound(_)
+            | RdpOutputEvent::ServerStatus(_) => false,
             RdpOutputEvent::WindowingOrders(orders) => {
                 guard.rail_desktop.apply_orders(&orders);
                 // Moving, hiding or closing a window changes the composed desktop too.

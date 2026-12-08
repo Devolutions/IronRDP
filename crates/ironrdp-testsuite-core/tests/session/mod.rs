@@ -7,6 +7,7 @@ mod heartbeat;
 mod image;
 pub(crate) mod rfx;
 mod save_session_info;
+mod server_notifications;
 
 #[cfg(test)]
 mod tests {

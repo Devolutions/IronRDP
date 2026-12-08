@@ -13577,6 +13577,11 @@ impl Control {
                                             RdpOutputEvent::PostLogonDisplayRedraw => {
                                                 trace_host_call("RdpWorker::PostLogonDisplayRedraw");
                                             }
+                                            // The control exposes no event for these notifications.
+                                            RdpOutputEvent::KeyboardIndicators(_)
+                                            | RdpOutputEvent::KeyboardImeStatus(_)
+                                            | RdpOutputEvent::PlaySound(_)
+                                            | RdpOutputEvent::ServerStatus(_) => {}
                                             RdpOutputEvent::MalformedBitmapDisplayRedraw => {
                                                 trace_host_call("RdpWorker::MalformedBitmapDisplayRedraw");
                                             }
