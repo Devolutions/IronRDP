@@ -807,29 +807,34 @@ fn raw_buffer_share_control_header(
 const SERVER_CHANNEL_ID: u16 = 0x03ea;
 
 // The share data PDUs that IronRDP carries as raw payload buffers must encode back to the PDU they
-// were built from, at the length `size()` reports.
-// oracle: property round-trip
+// were built from, at the length `size()` reports, under their own pduType2.
+// oracle: property round-trip; pduType2 values from spec MS-RDPBCGR §2.2.8.1.1.1.2
 #[rstest::rstest]
-#[case::update(ShareDataPdu::Update(vec![0x03, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID)]
-#[case::pointer(ShareDataPdu::Pointer(vec![0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID)]
-#[case::play_sound(ShareDataPdu::PlaySound(vec![0xfa, 0x00, 0x00, 0x00, 0xb8, 0x01, 0x00, 0x00]), SERVER_CHANNEL_ID)]
-#[case::set_keyboard_indicators(ShareDataPdu::SetKeyboardIndicators(vec![0x00, 0x00, 0x06, 0x00]), SERVER_CHANNEL_ID)]
-#[case::bitmap_cache_persistent_list(ShareDataPdu::BitmapCachePersistentList(vec![0; 24]), 0x03ef)]
-#[case::bitmap_cache_error(ShareDataPdu::BitmapCacheErrorPdu(vec![0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID)]
-#[case::set_keyboard_ime_status(ShareDataPdu::SetKeyboardImeStatus(vec![0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x19, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID)]
-#[case::offscreen_cache_error(ShareDataPdu::OffscreenCacheErrorPdu(vec![0x01, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID)]
-#[case::draw_nine_grid_error(ShareDataPdu::DrawNineGridErrorPdu(vec![0x01, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID)]
-#[case::draw_gdiplus_error(ShareDataPdu::DrawGdiPusErrorPdu(vec![0x01, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID)]
-#[case::arc_status(ShareDataPdu::ArcStatusPdu(vec![0x00, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID)]
+#[case::update(ShareDataPdu::Update(vec![0x03, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID, 0x02)]
+#[case::pointer(ShareDataPdu::Pointer(vec![0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID, 0x1b)]
+#[case::play_sound(ShareDataPdu::PlaySound(vec![0xfa, 0x00, 0x00, 0x00, 0xb8, 0x01, 0x00, 0x00]), SERVER_CHANNEL_ID, 0x22)]
+#[case::set_keyboard_indicators(ShareDataPdu::SetKeyboardIndicators(vec![0x00, 0x00, 0x06, 0x00]), SERVER_CHANNEL_ID, 0x29)]
+#[case::bitmap_cache_persistent_list(ShareDataPdu::BitmapCachePersistentList(vec![0; 24]), 0x03ef, 0x2b)]
+#[case::bitmap_cache_error(ShareDataPdu::BitmapCacheErrorPdu(vec![0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID, 0x2c)]
+#[case::set_keyboard_ime_status(ShareDataPdu::SetKeyboardImeStatus(vec![0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x19, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID, 0x2d)]
+#[case::offscreen_cache_error(ShareDataPdu::OffscreenCacheErrorPdu(vec![0x01, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID, 0x2e)]
+#[case::draw_nine_grid_error(ShareDataPdu::DrawNineGridErrorPdu(vec![0x01, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID, 0x30)]
+#[case::draw_gdiplus_error(ShareDataPdu::DrawGdiPusErrorPdu(vec![0x01, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID, 0x31)]
+// MS-RDPBCGR 2.2.4.1.1 requires a zero pduSource and arcStatus for Auto-Reconnect Status.
+#[case::arc_status(ShareDataPdu::ArcStatusPdu(vec![0x00, 0x00, 0x00, 0x00]), 0, 0x32)]
 // MS-RDPBCGR 2.2.5.2 requires a zero pduSource for Status Info.
-#[case::status_info(ShareDataPdu::StatusInfoPdu(vec![0x01, 0x04, 0x00, 0x00]), 0)]
-fn raw_buffer_share_data_pdus_round_trip(#[case] pdu: ShareDataPdu, #[case] pdu_source: u16) {
+#[case::status_info(ShareDataPdu::StatusInfoPdu(vec![0x01, 0x04, 0x00, 0x00]), 0, 0x36)]
+fn raw_buffer_share_data_pdus_round_trip(#[case] pdu: ShareDataPdu, #[case] pdu_source: u16, #[case] pdu_type2: u8) {
     use ironrdp_pdu::rdp::headers::ShareControlHeader;
+
+    /// totalLength, pduType, pduSource, shareId, pad1, streamId and uncompressedLength come first.
+    const PDU_TYPE2_OFFSET: usize = 14;
 
     let header = raw_buffer_share_control_header(pdu, pdu_source);
 
     let encoded = encode_vec(&header).expect("raw-buffer share data PDUs encode");
     assert_eq!(encoded.len(), header.size());
+    assert_eq!(encoded[PDU_TYPE2_OFFSET], pdu_type2);
 
     let decoded: ShareControlHeader = decode(&encoded).expect("the encoded PDU decodes");
     assert_eq!(decoded, header);
@@ -847,7 +852,7 @@ fn raw_buffer_status_info_pdu_encodes_to_the_wire_layout() {
         0x00, 0x00, // ShareControlHeader::pduSource
         0xea, 0x03, 0x01, 0x00, // shareId
         0x00, // pad1
-        0x02, // streamId: STREAM_MED
+        0x02, // streamId: STREAM_MED (STREAM_LOW is 0x01, STREAM_HI 0x04)
         0x04, 0x00, // uncompressedLength
         0x36, // pduType2: PDUTYPE2_STATUS_INFO_PDU
         0x00, // compressedType

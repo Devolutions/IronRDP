@@ -641,7 +641,15 @@ pub enum ShareDataPdu {
     OffscreenCacheErrorPdu(Vec<u8>),
     DrawNineGridErrorPdu(Vec<u8>),
     DrawGdiPusErrorPdu(Vec<u8>),
+    /// The Share Control Header carrying it MUST have a zero `pduSource` ([MS-RDPBCGR] 2.2.4.1.1);
+    /// `ShareControlHeader` encodes whatever `pdu_source` it is given.
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/f96bf29c-bdcc-4ff1-9a37-b1d225a32c7a
     ArcStatusPdu(Vec<u8>),
+    /// The Share Control Header carrying it MUST have a zero `pduSource` ([MS-RDPBCGR] 2.2.5.2);
+    /// `ShareControlHeader` encodes whatever `pdu_source` it is given.
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/21cda270-0923-4302-898a-1b89f4c4904d
     StatusInfoPdu(Vec<u8>),
     /// A compressed Share Data PDU body that must be decompressed before decoding.
     Compressed {
