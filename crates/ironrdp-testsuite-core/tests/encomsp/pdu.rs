@@ -451,6 +451,17 @@ fn unicode_string_limit_is_enforced() {
     0x01, 0x04, // cchString = 1025
 ])]
 #[case::valid_order_then_partial_header(&[0x0A, 0x00, 0x04, 0x00, 0x0B, 0x00])]
+// MS-RDPEMC 3.2.5.2.1 requires the FriendlyName; the note that lets Windows omit a name covers only
+// Application-Created (3.2.5.1.1).
+#[case::participant_created_without_friendly_name(&[
+    0x08, 0x00, 0x0E, 0x00, // ORDER_HDR
+    0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, // ParticipantId 7, GroupId, Flags: IS_PARTICIPANT
+])]
+#[case::participant_created_without_friendly_name_then_another_order(&[
+    0x08, 0x00, 0x0E, 0x00, // ORDER_HDR
+    0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, // ParticipantId 7, GroupId, Flags: IS_PARTICIPANT
+    0x0A, 0x00, 0x04, 0x00, // Graphics Stream Paused
+])]
 fn malformed_messages_are_rejected(#[case] message: &[u8]) {
     assert!(decode_orders(message).is_err());
 }

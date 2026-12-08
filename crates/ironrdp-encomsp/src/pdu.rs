@@ -614,8 +614,6 @@ impl<'de> Decode<'de> for WindowRegionUpdatePdu {
 /// new participant is now receiving the shared desktop. It is also used to notify participants when the control
 /// level of a participant has changed.
 ///
-/// A missing `FriendlyName` decodes as an empty string, matching the Windows handling of the other names.
-///
 /// [2.2.4.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParticipantCreatedPdu {
@@ -628,6 +626,11 @@ pub struct ParticipantCreatedPdu {
 impl ParticipantCreatedPdu {
     const NAME: &'static str = "OD_PARTICIPANT_CREATED";
     const FIXED_PART_SIZE: usize = ORDER_HDR_SIZE + 4 /* ParticipantId */ + 4 /* GroupId */ + 2 /* Flags */;
+    /// Unlike the application and window names, `FriendlyName` is required ([MS-RDPEMC] 3.2.5.2.1), so the
+    /// order must hold at least its `cchString`.
+    ///
+    /// [MS-RDPEMC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/
+    const MIN_SIZE: usize = Self::FIXED_PART_SIZE + 2 /* cchString */;
 }
 
 impl Encode for ParticipantCreatedPdu {
@@ -651,11 +654,11 @@ impl Encode for ParticipantCreatedPdu {
 
 impl<'de> Decode<'de> for ParticipantCreatedPdu {
     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
-        let end = decode_order_header(src, Self::NAME, ODTYPE_PARTICIPANT_CREATED, Self::FIXED_PART_SIZE)?;
+        let end = decode_order_header(src, Self::NAME, ODTYPE_PARTICIPANT_CREATED, Self::MIN_SIZE)?;
         let participant_id = src.read_u32();
         let group_id = src.read_u32();
         let flags = ParticipantFlags::from_bits_retain(src.read_u16());
-        let friendly_name = decode_optional_name(src, end)?;
+        let friendly_name = UnicodeString::decode(src)?;
         finish_order(src, Self::NAME, end)?;
         Ok(Self {
             participant_id,

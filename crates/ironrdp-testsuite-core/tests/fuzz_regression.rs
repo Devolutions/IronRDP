@@ -113,12 +113,13 @@ fn check_nscodec_decode() {
     check!(nscodec_decode);
 }
 
-// oracle: spec crates/ironrdp-fuzzing/src/oracles/mod.rs §rdpsnd_codec_decode (no panic for any accepted format; seeds built from the FFmpeg vectors in crates/ironrdp-testsuite-core/test_data/audio)
+// oracle: spec crates/ironrdp-fuzzing/src/oracles/mod.rs §encomsp_decode (no panic; every decoded order re-encodes to bytes that decode again; hand-built coverage seed packing a Filter-Updated and an Application-Removed order, not a crash reproduction)
 #[test]
 fn check_encomsp_decode() {
     check!(encomsp_decode);
 }
 
+// oracle: spec crates/ironrdp-fuzzing/src/oracles/mod.rs §rdpsnd_codec_decode (no panic for any accepted format; seeds built from the FFmpeg vectors in crates/ironrdp-testsuite-core/test_data/audio)
 #[test]
 fn check_rdpsnd_codec_decode() {
     check!(rdpsnd_codec_decode);
