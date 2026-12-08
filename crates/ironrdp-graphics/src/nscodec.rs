@@ -1,14 +1,14 @@
-//! NSCodec Compressed Bitmap Stream decoding ([MS-RDPNSC] 2.2.2).
+//! NSCodec Compressed Bitmap Stream decoding ([\[MS-RDPNSC\] 2.2.2]).
 //!
 //! The stream arrives in two containers, and both supply its dimensions:
 //!
-//! - Extended Bitmap Data ([MS-RDPBCGR] 2.2.9.2.1.1) of a Set Surface Bits or Stream Surface Bits
+//! - Extended Bitmap Data ([\[MS-RDPBCGR\] 2.2.9.2.1.1]) of a Set Surface Bits or Stream Surface Bits
 //!   command, when the client advertised NSCodec in its Bitmap Codecs Capability Set.
-//! - A positioned ClearCodec subcodec region ([MS-RDPEGFX] 2.2.4.1.1.3.1).
+//! - A positioned ClearCodec subcodec region ([\[MS-RDPEGFX\] 2.2.4.1.1.3.1]).
 //!
-//! [MS-RDPNSC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpnsc
-//! [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr
-//! [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx
+//! [\[MS-RDPNSC\] 2.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpnsc/412416a7-6721-440d-ac4b-1d1311c85cb5
+//! [\[MS-RDPBCGR\] 2.2.9.2.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/f4ed1422-2eed-4474-bafb-42ab35ad3707
+//! [\[MS-RDPEGFX\] 2.2.4.1.1.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/4720bbf2-b369-43d5-8e50-975e4ab7e29d
 
 use ironrdp_core::{DecodeResult, ReadCursor, invalid_field_err};
 
@@ -43,7 +43,8 @@ pub fn decode(data: &[u8], width: u16, height: u16) -> DecodeResult<Vec<u8>> {
 
     let mut header = ReadCursor::new(&data[..HEADER_SIZE]);
     let mut read_len = |field: &'static str| {
-        usize::try_from(header.read_u32()).map_err(|_| invalid_field_err!(field, "length does not fit in usize"))
+        usize::try_from(header.read_u32())
+            .map_err(|_| invalid_field_err!(field, "length does not fit in usize", in: header))
     };
     let luma_len = read_len("lumaPlaneByteCount")?;
     let co_len = read_len("orangeChromaPlaneByteCount")?;
@@ -240,18 +241,23 @@ mod tests {
         data
     }
 
+    // oracle: spec MS-RDPNSC §2.2.2 (a plane whose byte count equals its size is raw)
+    // oracle: spec MS-RDPEGDI §3.1.9.1.2 (Y, Co and Cg 0 is black)
     #[test]
     fn decodes_raw_opaque_black_pixel() {
         let data = stream(&[0], &[0], &[0], &[0xFF], 3, false);
         assert_eq!(decode(&data, 1, 1).unwrap(), [0, 0, 0, 0xFF]);
     }
 
+    // oracle: spec MS-RDPNSC §2.2.2.2.1 (run length is RunLengthFactor1 + 2) and §3.1.8.1 (the last four bytes are not encoded)
     #[test]
     fn decodes_rle_plane_with_raw_end_data() {
         let plane = decode_plane(&[0x33, 0x33, 0x02, 1, 2, 3, 4], 8, "test").unwrap();
         assert_eq!(plane, [0x33, 0x33, 0x33, 0x33, 1, 2, 3, 4]);
     }
 
+    // oracle: spec MS-RDPNSC §2.2.2.2.1 (run length is RunLengthFactor1 + 2)
+    // oracle: spec MS-RDPEGDI §3.1.9.1.2 (zero chroma gives gray at the luma value)
     #[test]
     fn decodes_rle_luma_plane() {
         let data = stream(&[0x33, 0x33, 0x02, 1, 2, 3, 4], &[0; 8], &[0; 8], &[], 1, false);
@@ -263,6 +269,7 @@ mod tests {
         }
     }
 
+    // oracle: spec MS-RDPNSC §2.2.2.2.1 (RunLengthFactor1 0xFF is followed by a 32-bit RunLengthFactor2)
     #[test]
     fn decodes_long_rle_run() {
         let mut compressed = vec![0x55, 0x55, 0xFF];
@@ -273,22 +280,26 @@ mod tests {
         assert_eq!(&plane[296..], &[1, 2, 3, 4]);
     }
 
+    // oracle: spec MS-RDPNSC §2.2.2.2.1 and §3.1.8.1 (a run of 6 plus 4 end bytes overruns a 9-byte plane)
     #[test]
     fn rejects_rle_overrun() {
         assert!(decode_plane(&[0x33, 0x33, 0x04, 1, 2, 3, 4], 9, "test").is_err());
     }
 
+    // oracle: spec MS-RDPNSC §2.2.2 (the stream starts with a 20-byte header)
     #[test]
     fn rejects_invalid_header() {
         assert!(decode(&[], 1, 1).is_err());
     }
 
+    // oracle: spec MS-RDPNSC §2.2.2 (ColorLossLevel MUST be in the range 1 to 7)
     #[test]
     fn rejects_invalid_color_loss_level() {
         let data = stream(&[0], &[0], &[0], &[], 0, false);
         assert!(decode(&data, 1, 1).is_err());
     }
 
+    // oracle: spec MS-RDPNSC §2.2.2 (the planes hold the byte counts the header gives)
     #[test]
     fn rejects_truncated_payload() {
         let mut data = stream(&[0], &[0], &[0], &[], 1, false);
@@ -296,6 +307,8 @@ mod tests {
         assert!(decode(&data, 1, 1).is_err());
     }
 
+    // oracle: spec MS-RDPNSC §3.1.8.2 (padded planes)
+    // oracle: spec MS-RDPEGDI §3.1.9.1.3 (chroma subsampling)
     #[test]
     fn decodes_subsampled_padded_planes() {
         // A 3x3 image with padded 8x3 luma and 4x2 chroma planes. The decoder
@@ -306,12 +319,14 @@ mod tests {
         assert!(pixels.chunks_exact(4).all(|pixel| pixel == [100, 100, 100, 0xFF]));
     }
 
+    // oracle: spec MS-RDPEGDI §3.1.9.1.2 (Y 100, Co 10, Cg 0 give red 110, green 100, blue 90)
     #[test]
     fn decodes_no_alpha_bgra_without_channel_swap() {
         let data = stream(&[100], &[10], &[0], &[], 1, false);
         assert_eq!(decode(&data, 1, 1).unwrap(), [90, 100, 110, 0xFF]);
     }
 
+    // oracle: spec MS-RDPEGDI §3.1.9.1.4 (chroma shifts left by ColorLossLevel - 1) and §3.1.9.1.2
     #[test]
     fn restores_chroma_in_a_wrapping_signed_byte() {
         let data = stream(&[93], &[40], &[63], &[], 3, false);
