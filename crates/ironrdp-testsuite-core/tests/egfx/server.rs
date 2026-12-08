@@ -1050,6 +1050,167 @@ fn test_planar_frame_rejects_oversized_destination() {
     assert_eq!(server.frames_in_flight(), 0);
 }
 
+const PLANAR_REGION: ExclusiveRectangle = ExclusiveRectangle {
+    left: 5,
+    top: 3,
+    right: 8,
+    bottom: 5,
+};
+
+/// An `RDP6_BITMAP_STREAM` (MS-RDPEGDI 2.2.2.5.1) of a 3x2 bitmap, the size of `PLANAR_REGION`.
+fn planar_stream_3x2() -> Vec<u8> {
+    // The FormatHeader sets NA (no alpha plane), CLL 0 (ARGB) and no RLE, so three raw planes and a pad byte follow.
+    let mut stream = vec![0x20];
+    stream.extend([0x11; 6]); // Red plane
+    stream.extend([0x22; 6]); // Green plane
+    stream.extend([0x33; 6]); // Blue plane
+    stream.push(0); // Pad
+    stream
+}
+
+fn planar_server() -> (GraphicsPipelineServer, u16) {
+    mixed_frame_server(CapabilitySet::V8 {
+        flags: CapabilitiesV8Flags::empty(),
+    })
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.1 (destRect specifies the target point to copy the decoded bitmap to and the dimensions of the bitmap data)
+// oracle: spec MS-RDPEGFX §3.2.5.1 (an RDPGFX_WIRE_TO_SURFACE_PDU_1 MUST be part of a logical frame delineated by RDPGFX_START_FRAME_PDU and RDPGFX_END_FRAME_PDU)
+// oracle: spec MS-RDPEGFX §2.2.2.12 (the frameId of RDPGFX_END_FRAME_PDU is the ID assigned to the frame in RDPGFX_START_FRAME_PDU)
+#[rstest]
+// oracle: spec MS-RDPEGFX §2.2.3.1 (RDPGFX_CAPSET_VERSION8 has no flag for H.264 or Planar)
+#[case::v8(CapabilitySet::V8 { flags: CapabilitiesV8Flags::empty() })]
+// oracle: spec MS-RDPEGFX §2.2.3.1 (RDPGFX_CAPS_FLAG_THINCLIENT constrains the bitmap cache and replaces RemoteFX Progressive, not Planar)
+#[case::v8_thin_client(CapabilitySet::V8 { flags: CapabilitiesV8Flags::THIN_CLIENT })]
+// oracle: spec MS-RDPEGFX §2.2.3.3 (RDPGFX_CAPS_FLAG_AVC_DISABLED concerns only the MPEG-4 AVC/H.264 Codec)
+#[case::v10_avc_disabled(CapabilitySet::V10 { flags: CapabilitiesV10Flags::AVC_DISABLED })]
+fn a_planar_region_is_sent_at_its_rectangle(#[case] client_caps: CapabilitySet) {
+    let (mut server, surface_id) = mixed_frame_server(client_caps);
+
+    server
+        .try_send_planar_region(surface_id, planar_stream_3x2(), PLANAR_REGION, 42)
+        .expect("queue Planar region");
+
+    match decode_drained_pdus(&mut server).as_slice() {
+        [
+            GfxPdu::StartFrame(start),
+            GfxPdu::WireToSurface1(wire),
+            GfxPdu::EndFrame(end),
+        ] => {
+            assert_eq!(end.frame_id, start.frame_id);
+            assert_eq!(wire.surface_id, surface_id);
+            assert_eq!(wire.codec_id, Codec1Type::Planar);
+            assert_eq!(wire.destination_rectangle, PLANAR_REGION);
+            assert_eq!(wire.bitmap_data, planar_stream_3x2());
+        }
+        pdus => panic!("expected StartFrame, WireToSurface1, EndFrame; got {pdus:?}"),
+    }
+}
+
+#[rstest]
+// oracle: mutant accepting an empty region, so a frame that draws nothing is sent
+#[case::empty_width(ExclusiveRectangle { left: 8, top: 0, right: 8, bottom: 4 })]
+// oracle: mutant accepting an empty region, so a frame that draws nothing is sent
+#[case::empty_height(ExclusiveRectangle { left: 0, top: 4, right: 8, bottom: 4 })]
+// oracle: reference FreeRDP/FreeRDP@cc7229b0e479:libfreerdp/gdi/gfx.c (is_rect_valid fails a rectangle whose left is past its right, so gdi_SurfaceCommand_Planar returns ERROR_INVALID_DATA)
+#[case::inverted(ExclusiveRectangle { left: 8, top: 0, right: 4, bottom: 4 })]
+// oracle: reference FreeRDP/FreeRDP@cc7229b0e479:libfreerdp/gdi/gfx.c (gdi_SurfaceCommand_Planar returns ERROR_INVALID_DATA for a rectangle that isn't within the surface)
+#[case::past_the_right_edge(ExclusiveRectangle { left: 60, top: 0, right: 65, bottom: 4 })]
+// oracle: reference FreeRDP/FreeRDP@cc7229b0e479:libfreerdp/gdi/gfx.c (gdi_SurfaceCommand_Planar returns ERROR_INVALID_DATA for a rectangle that isn't within the surface)
+#[case::past_the_bottom_edge(ExclusiveRectangle { left: 0, top: 60, right: 4, bottom: 65 })]
+fn a_planar_region_the_client_cannot_place_is_refused(#[case] region: ExclusiveRectangle) {
+    let (mut server, surface_id) = planar_server();
+
+    assert_eq!(
+        server.try_send_planar_region(surface_id, planar_stream_3x2(), region, 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.5.1 (an RDP6_BITMAP_STREAM starts with a one-byte FormatHeader)
+// oracle: reference FreeRDP/FreeRDP@cc7229b0e479:libfreerdp/codec/planar.c (freerdp_bitmap_decompress_planar fails a source of less than one byte)
+#[test]
+fn an_empty_planar_stream_is_refused() {
+    let (mut server, surface_id) = planar_server();
+
+    assert_eq!(
+        server.try_send_planar_region(surface_id, Vec::new(), PLANAR_REGION, 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+// oracle: spec MS-RDPEGFX §1.7 (the capability exchange takes place before any graphics messages flow on the wire)
+#[test]
+fn a_planar_region_is_not_sent_before_the_capabilities_are_confirmed() {
+    let mut server = GraphicsPipelineServer::new(Box::new(TestHandler::new()));
+
+    assert_eq!(
+        server.try_send_planar_region(0, planar_stream_3x2(), PLANAR_REGION, 0),
+        Err(FrameSubmissionError::NotReady)
+    );
+    assert!(!server.has_pending_output());
+}
+
+// oracle: spec MS-RDPEGFX §3.2.5.1 (the target surface identified in the surfaceId field MUST exist on the client)
+#[test]
+fn a_planar_region_of_an_unknown_surface_is_refused() {
+    let (mut server, surface_id) = planar_server();
+
+    assert_eq!(
+        server.try_send_planar_region(surface_id + 1, planar_stream_3x2(), PLANAR_REGION, 0),
+        Err(FrameSubmissionError::UnknownSurface {
+            surface_id: surface_id + 1
+        })
+    );
+    assert!(!server.has_pending_output());
+}
+
+/// A server whose acknowledgement window of one frame is full.
+fn backpressured_planar_server() -> (GraphicsPipelineServer, u16) {
+    let (mut server, surface_id) = planar_server();
+    server.set_max_frames_in_flight(1);
+    server
+        .try_send_planar_region(surface_id, planar_stream_3x2(), PLANAR_REGION, 0)
+        .expect("first region");
+    server.drain_output();
+    (server, surface_id)
+}
+
+// oracle: mutant dropping the backpressure check, so a client that is behind is sent more frames
+#[test]
+fn a_planar_region_is_refused_under_backpressure() {
+    let (mut server, surface_id) = backpressured_planar_server();
+
+    assert_eq!(
+        server.try_send_planar_region(surface_id, planar_stream_3x2(), PLANAR_REGION, 16),
+        Err(FrameSubmissionError::Backpressured {
+            frames_in_flight: 1,
+            max_frames_in_flight: 1
+        })
+    );
+    assert!(!server.has_pending_output());
+}
+
+// oracle: mutant moving the empty-region and empty-stream check after the backpressure check, so a malformed argument is reported as backpressure
+#[rstest]
+#[case::empty_region(ExclusiveRectangle { left: 8, top: 0, right: 8, bottom: 4 }, planar_stream_3x2())]
+#[case::empty_stream(PLANAR_REGION, Vec::new())]
+fn a_malformed_planar_region_is_refused_even_when_backpressured(
+    #[case] region: ExclusiveRectangle,
+    #[case] planar_data: Vec<u8>,
+) {
+    let (mut server, surface_id) = backpressured_planar_server();
+
+    assert_eq!(
+        server.try_send_planar_region(surface_id, planar_data, region, 16),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+}
+
 #[test]
 fn test_surface_lifecycle() {
     let handler = Box::new(TestHandler::new());
