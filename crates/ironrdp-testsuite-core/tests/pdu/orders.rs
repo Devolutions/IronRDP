@@ -260,9 +260,9 @@ fn fast_glyph_with_glyph_data() {
         0x01, 0x70, // fields 1, 13, 14, 15
         0x03, // cacheId
         0x64, 0x00, 0xc8, 0x00, // X 100, Y 200
-        0x09, // cbData
+        0x0b, // cbData
         0x09, 0x00, 0x42, 0x08, 0x02, // cacheIndex 9, x 0, y -2, cx 8, cy 2
-        0xaa, 0x55, // aj
+        0xaa, 0x55, 0x00, 0x00, // aj, padded to four bytes
         0x41, 0x00, // optional Unicode character
     ];
     let (_, order) = primary(decode_one(&mut OrderDecoder::new(), &bytes));
@@ -282,6 +282,82 @@ fn fast_glyph_with_glyph_data() {
             bitmap: vec![0xaa, 0x55],
         })
     );
+}
+
+// oracle: spec MS-RDPEGDI §4.1.15 (annotated FastGlyph dump)
+#[test]
+fn fast_glyph_matches_spec_example() {
+    #[rustfmt::skip]
+    let bytes = [
+        0x0d, 0x18, 0xfb, 0x7e, 0x0f, 0x8b, 0x00, 0xb1, 0x00, 0x2c, 0x04, 0xbd, 0x00, 0x06, 0x00, 0x03,
+        0xff, 0xff, 0x00, 0x8b, 0x00, 0xb1, 0x00, 0x93, 0x00, 0xbe, 0x00, 0x0d, 0x00, 0xfe, 0x7f, 0x00,
+        0x80, 0x00, 0x80, 0xbb, 0x00, 0x13, 0x00, 0x01, 0x4a, 0x06, 0x0a, 0x80, 0x80, 0x80, 0xb8, 0xc4,
+        0x84, 0x84, 0x84, 0x84, 0x84, 0x00, 0x00, 0x68, 0x00,
+    ];
+    let (_, order) = primary(decode_one(&mut OrderDecoder::new(), &bytes));
+    let PrimaryOrder::FastGlyph(order) = order else {
+        panic!("expected FastGlyph")
+    };
+    assert_eq!((order.cache_id, order.fl_accel, order.ul_char_inc), (6, 0x03, 0));
+    assert_eq!((order.x, order.y), (-32768, 187));
+    let data = order.glyph.unwrap();
+    assert_eq!(data.cache_index, 0);
+    assert_eq!(
+        data.glyph,
+        Some(Glyph {
+            x: 1,
+            y: -10,
+            cx: 6,
+            cy: 10,
+            bitmap: vec![0x80, 0x80, 0x80, 0xb8, 0xc4, 0x84, 0x84, 0x84, 0x84, 0x84],
+        })
+    );
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.2.6.1 (cx and cy have no lower bound; the bitmap is then empty)
+#[test]
+fn fast_glyph_with_an_empty_bitmap() {
+    #[rustfmt::skip]
+    let bytes = [
+        0x09, 0x18, // FastGlyph
+        0x01, 0x70, // fields 1, 13, 14, 15
+        0x03, // cacheId
+        0x64, 0x00, 0xc8, 0x00, // X 100, Y 200
+        0x05, // cbData
+        0x09, 0x00, 0x00, 0x00, 0x00, // cacheIndex 9, x 0, y 0, cx 0, cy 0
+    ];
+    let (_, order) = primary(decode_one(&mut OrderDecoder::new(), &bytes));
+    let PrimaryOrder::FastGlyph(order) = order else {
+        panic!("expected FastGlyph")
+    };
+    let glyph = order.glyph.unwrap().glyph.unwrap();
+    assert_eq!((glyph.cx, glyph.cy), (0, 0));
+    assert!(glyph.bitmap.is_empty());
+}
+
+// oracle: spec MS-RDPEGDI §4.1.3 (annotated PatBlt dump, with BrushOrgX and BrushOrgY added)
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.3 (BrushOrgX and BrushOrgY are signed 8-bit integers)
+#[test]
+fn pat_blt_brush_origin_is_signed() {
+    #[rustfmt::skip]
+    let bytes = [
+        0x09, 0x01, // controlFlags: TS_STANDARD | TS_TYPE_CHANGE, orderType: PatBlt
+        0xff, 0x03, // fieldFlags: fields 1 to 10
+        0x1a, 0x00, 0xc3, 0x01, 0x0d, 0x00, 0x0d, 0x00, // left 26, top 451, width 13, height 13
+        0xf0, // bRop
+        0xff, 0xff, 0x00, // BackColor
+        0x5b, 0xef, 0x00, // ForeColor
+        0xff, // BrushOrgX: -1
+        0xf9, // BrushOrgY: -7
+        0x81, // BrushStyle: BMF_1BPP | TS_CACHED_BRUSH
+    ];
+    let (_, order) = primary(decode_one(&mut OrderDecoder::new(), &bytes));
+    let PrimaryOrder::PatBlt(order) = order else {
+        panic!("expected PatBlt")
+    };
+    assert_eq!((order.left, order.top, order.width, order.height), (26, 451, 13, 13));
+    assert_eq!((order.brush.org_x, order.brush.org_y), (-1, -7));
+    assert_eq!(order.brush.style, 0x81);
 }
 
 #[test]
@@ -513,6 +589,30 @@ fn frame_marker_and_skipped_orders() {
         )),
         AltSecOrder::Skipped { order_type: 3 }
     );
+}
+
+// oracle: spec MS-RDPEGDI §4.3.3 (annotated Create NineGrid Bitmap dump: 23 bytes after the header)
+#[test]
+fn create_nine_grid_bitmap_is_skipped_whole() {
+    #[rustfmt::skip]
+    let update = [
+        // Create NineGrid Bitmap, from the specification's example.
+        0x12, 0x20, 0x41, 0x00, 0x08, 0x00, 0xab, 0x01, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x00,
+        0x07, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00,
+        // Frame Marker: end.
+        0x34, 0x01, 0x00, 0x00, 0x00,
+    ];
+    let mut decoder = OrderDecoder::new();
+    let mut src = ReadCursor::new(&update);
+    assert_eq!(
+        altsec(decoder.decode_order(&mut src).unwrap()),
+        AltSecOrder::Skipped { order_type: 4 }
+    );
+    assert_eq!(
+        altsec(decoder.decode_order(&mut src).unwrap()),
+        AltSecOrder::FrameMarker(FrameMarkerAction::End)
+    );
+    assert!(src.eof(), "{} trailing bytes", src.len());
 }
 
 #[test]

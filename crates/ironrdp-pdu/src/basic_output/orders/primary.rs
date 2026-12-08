@@ -1004,12 +1004,9 @@ fn decode_fast_glyph_data(src: &mut ReadCursor<'_>) -> DecodeResult<FastGlyphDat
     let y = read_2byte_signed(src)?;
     let cx = read_2byte_unsigned(src)?;
     let cy = read_2byte_unsigned(src)?;
-    if cx == 0 || cy == 0 {
-        return Err(invalid_field_err!("cx", "fast glyph has an empty bitmap"));
-    }
 
-    // The bitmap is not padded to four bytes here; any trailing bytes hold an optional
-    // Unicode character.
+    // The bitmap is padded to four bytes and may be followed by a Unicode character; neither
+    // carries glyph data, so the bytes after the bitmap are not read.
     let size = usize::from(cx).div_ceil(8) * usize::from(cy);
     let bitmap = read_bytes(src, size)?.to_vec();
 

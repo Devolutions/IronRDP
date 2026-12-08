@@ -203,8 +203,8 @@ pub enum BrushStyle {
 /// Brush (TS_BRUSH, [MS-RDPEGDI] 2.2.2.2.1.1.2.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Brush {
-    pub org_x: u8,
-    pub org_y: u8,
+    pub org_x: i8,
+    pub org_y: i8,
     pub style: u8,
     pub hatch: u8,
     /// The 8x8 monochrome pattern of a BS_PATTERN brush, top row first.
@@ -228,10 +228,10 @@ impl Brush {
     /// Reads the five brush fields whose presence is given by the low five bits of `field_flags`.
     pub(super) fn read(&mut self, src: &mut ReadCursor<'_>, field_flags: u32) -> DecodeResult<()> {
         if field_flags & 0x01 != 0 {
-            self.org_x = read_u8(src)?;
+            self.org_x = i8::from_le_bytes([read_u8(src)?]);
         }
         if field_flags & 0x02 != 0 {
-            self.org_y = read_u8(src)?;
+            self.org_y = i8::from_le_bytes([read_u8(src)?]);
         }
         if field_flags & 0x04 != 0 {
             self.style = read_u8(src)?;

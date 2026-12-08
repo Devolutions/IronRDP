@@ -112,7 +112,8 @@ pub(super) fn decode(src: &mut ReadCursor<'_>) -> DecodeResult<AltSecOrder> {
             AltSecOrder::Skipped { order_type }
         }
         ORDER_TYPE_CREATE_NINEGRID_BITMAP => {
-            read_bytes(src, 19)?;
+            // BitmapBpp, BitmapId, cx and cy, then the 16-byte NINEGRID_BITMAP_INFO.
+            read_bytes(src, 1 + 2 + 2 + 2 + 16)?;
             AltSecOrder::Skipped { order_type }
         }
         ORDER_TYPE_GDIPLUS_FIRST | ORDER_TYPE_GDIPLUS_END => {
