@@ -241,7 +241,8 @@ mod tests {
         data
     }
 
-    // oracle: spec MS-RDPNSC §2.2.2 (a plane whose byte count equals its size is raw), MS-RDPEGDI §3.1.9.1.2 (Y, Co and Cg 0 is black)
+    // oracle: spec MS-RDPNSC §2.2.2 (a plane whose byte count equals its size is raw)
+    // oracle: spec MS-RDPEGDI §3.1.9.1.2 (Y, Co and Cg 0 is black)
     #[test]
     fn decodes_raw_opaque_black_pixel() {
         let data = stream(&[0], &[0], &[0], &[0xFF], 3, false);
@@ -255,7 +256,8 @@ mod tests {
         assert_eq!(plane, [0x33, 0x33, 0x33, 0x33, 1, 2, 3, 4]);
     }
 
-    // oracle: spec MS-RDPNSC §2.2.2.2.1, MS-RDPEGDI §3.1.9.1.2 (zero chroma gives gray at the luma value)
+    // oracle: spec MS-RDPNSC §2.2.2.2.1 (run length is RunLengthFactor1 + 2)
+    // oracle: spec MS-RDPEGDI §3.1.9.1.2 (zero chroma gives gray at the luma value)
     #[test]
     fn decodes_rle_luma_plane() {
         let data = stream(&[0x33, 0x33, 0x02, 1, 2, 3, 4], &[0; 8], &[0; 8], &[], 1, false);
@@ -305,7 +307,8 @@ mod tests {
         assert!(decode(&data, 1, 1).is_err());
     }
 
-    // oracle: spec MS-RDPNSC §3.1.8.2 (padded planes), MS-RDPEGDI §3.1.9.1.3 (chroma subsampling)
+    // oracle: spec MS-RDPNSC §3.1.8.2 (padded planes)
+    // oracle: spec MS-RDPEGDI §3.1.9.1.3 (chroma subsampling)
     #[test]
     fn decodes_subsampled_padded_planes() {
         // A 3x3 image with padded 8x3 luma and 4x2 chroma planes. The decoder
