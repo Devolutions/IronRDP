@@ -808,7 +808,8 @@ const SERVER_CHANNEL_ID: u16 = 0x03ea;
 
 // The share data PDUs that IronRDP carries as raw payload buffers must encode back to the PDU they
 // were built from, at the length `size()` reports, under their own pduType2.
-// oracle: property round-trip; pduType2 values from spec MS-RDPBCGR §2.2.8.1.1.1.2
+// oracle: property round-trip
+// oracle: spec MS-RDPBCGR §2.2.8.1.1.1.2 (pduType2 values)
 #[rstest::rstest]
 #[case::update(ShareDataPdu::Update(vec![0x03, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID, 0x02)]
 #[case::pointer(ShareDataPdu::Pointer(vec![0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID, 0x1b)]
@@ -820,9 +821,9 @@ const SERVER_CHANNEL_ID: u16 = 0x03ea;
 #[case::offscreen_cache_error(ShareDataPdu::OffscreenCacheErrorPdu(vec![0x01, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID, 0x2e)]
 #[case::draw_nine_grid_error(ShareDataPdu::DrawNineGridErrorPdu(vec![0x01, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID, 0x30)]
 #[case::draw_gdiplus_error(ShareDataPdu::DrawGdiPusErrorPdu(vec![0x01, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID, 0x31)]
-// MS-RDPBCGR 2.2.4.1.1 requires a zero pduSource and arcStatus for Auto-Reconnect Status.
+// oracle: spec MS-RDPBCGR §2.2.4.1.1 (pduSource and arcStatus MUST be zero)
 #[case::arc_status(ShareDataPdu::ArcStatusPdu(vec![0x00, 0x00, 0x00, 0x00]), 0, 0x32)]
-// MS-RDPBCGR 2.2.5.2 requires a zero pduSource for Status Info.
+// oracle: spec MS-RDPBCGR §2.2.5.2 (pduSource MUST be zero)
 #[case::status_info(ShareDataPdu::StatusInfoPdu(vec![0x01, 0x04, 0x00, 0x00]), 0, 0x36)]
 fn raw_buffer_share_data_pdus_round_trip(#[case] pdu: ShareDataPdu, #[case] pdu_source: u16, #[case] pdu_type2: u8) {
     use ironrdp_pdu::rdp::headers::ShareControlHeader;
@@ -838,6 +839,36 @@ fn raw_buffer_share_data_pdus_round_trip(#[case] pdu: ShareDataPdu, #[case] pdu_
 
     let decoded: ShareControlHeader = decode(&encoded).expect("the encoded PDU decodes");
     assert_eq!(decoded, header);
+}
+
+// Auto-Reconnect Status and Status Info PDUs are refused under a nonzero pduSource.
+// oracle: spec MS-RDPBCGR §2.2.4.1.1 (pduSource MUST be zero)
+// oracle: spec MS-RDPBCGR §2.2.5.2 (pduSource MUST be zero)
+#[rstest::rstest]
+#[case::arc_status(ShareDataPdu::ArcStatusPdu(vec![0x00, 0x00, 0x00, 0x00]))]
+#[case::status_info(ShareDataPdu::StatusInfoPdu(vec![0x01, 0x04, 0x00, 0x00]))]
+fn zero_pdu_source_share_data_pdus_reject_another_pdu_source(#[case] pdu: ShareDataPdu) {
+    let header = raw_buffer_share_control_header(pdu, SERVER_CHANNEL_ID);
+
+    let error = encode_vec(&header).expect_err("a nonzero pduSource is refused");
+    assert!(error.to_string().contains("pduSource"), "{error}");
+}
+
+// A compressed body is decompressed on decode; encoding one back is not supported.
+// oracle: mutant guard against encoding a compressed Share Data PDU body as if it were raw
+#[test]
+fn compressed_share_data_pdu_does_not_encode() {
+    use ironrdp_pdu::rdp::headers::ShareDataPduType;
+
+    let header = raw_buffer_share_control_header(
+        ShareDataPdu::Compressed {
+            pdu_type: ShareDataPduType::Update,
+            data: vec![0x03, 0x00, 0x00, 0x00],
+        },
+        SERVER_CHANNEL_ID,
+    );
+
+    encode_vec(&header).expect_err("compressed share data PDUs do not encode");
 }
 
 // oracle: spec MS-RDPBCGR §2.2.5.2 (pduType2 0x36, zero pduSource, statusCode), §2.2.8.1.1.1.1 and
