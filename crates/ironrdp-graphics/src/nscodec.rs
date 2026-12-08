@@ -1,14 +1,14 @@
-//! NSCodec Compressed Bitmap Stream decoding ([MS-RDPNSC] 2.2.2).
+//! NSCodec Compressed Bitmap Stream decoding ([\[MS-RDPNSC\] 2.2.2]).
 //!
 //! The stream arrives in two containers, and both supply its dimensions:
 //!
-//! - Extended Bitmap Data ([MS-RDPBCGR] 2.2.9.2.1.1) of a Set Surface Bits or Stream Surface Bits
+//! - Extended Bitmap Data ([\[MS-RDPBCGR\] 2.2.9.2.1.1]) of a Set Surface Bits or Stream Surface Bits
 //!   command, when the client advertised NSCodec in its Bitmap Codecs Capability Set.
-//! - A positioned ClearCodec subcodec region ([MS-RDPEGFX] 2.2.4.1.1.3.1).
+//! - A positioned ClearCodec subcodec region ([\[MS-RDPEGFX\] 2.2.4.1.1.3.1]).
 //!
-//! [MS-RDPNSC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpnsc
-//! [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr
-//! [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx
+//! [\[MS-RDPNSC\] 2.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpnsc/412416a7-6721-440d-ac4b-1d1311c85cb5
+//! [\[MS-RDPBCGR\] 2.2.9.2.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/f4ed1422-2eed-4474-bafb-42ab35ad3707
+//! [\[MS-RDPEGFX\] 2.2.4.1.1.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/4720bbf2-b369-43d5-8e50-975e4ab7e29d
 
 use ironrdp_core::{DecodeResult, ReadCursor, invalid_field_err};
 
