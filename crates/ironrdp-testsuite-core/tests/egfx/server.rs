@@ -1,9 +1,10 @@
 use ironrdp_core::{Decode as _, Encode, ReadCursor, WriteCursor, encode_vec};
 use ironrdp_dvc::DvcProcessor as _;
 use ironrdp_egfx::pdu::{
-    Avc420Region, Avc444BitmapStream, CapabilitiesAdvertisePdu, CapabilitiesV8Flags, CapabilitiesV10Flags,
-    CapabilitiesV81Flags, CapabilitiesV103Flags, CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet,
-    Codec1Type, Codec2Type, Encoding, FrameAcknowledgePdu, GfxPdu, PixelFormat, QueueDepth,
+    Avc420Region, Avc444BitmapStream, CacheEntryMetadata, CacheImportOfferPdu, CapabilitiesAdvertisePdu,
+    CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags, CapabilitiesV104Flags,
+    CapabilitiesV107Flags, CapabilitySet, Codec1Type, Codec2Type, Encoding, FrameAcknowledgePdu, GfxPdu, PixelFormat,
+    Point, QueueDepth,
 };
 use ironrdp_egfx::server::{
     Avc444SubStream, Avc444Tile, FrameSubmissionError, GraphicsPipelineHandler, GraphicsPipelineServer,
@@ -2070,6 +2071,907 @@ fn test_a_suspending_acknowledgement_still_acknowledges_its_frame() {
         server.qoe_snapshot().is_some(),
         "the suspending acknowledgement was not counted, so no round-trip sample exists"
     );
+}
+
+// ============================================================================
+// Bitmap Cache Tests
+// ============================================================================
+
+/// A handler that confirms exactly the capability set it is given.
+/// It assigns the slots it is given to the entries of a cache import offer.
+struct CacheHandler {
+    capabilities: CapabilitySet,
+    import_slots: Vec<u16>,
+}
+
+impl GraphicsPipelineHandler for CacheHandler {
+    fn capabilities_advertise(&mut self, _pdu: &CapabilitiesAdvertisePdu) {}
+
+    fn on_ready(&mut self, _negotiated: &CapabilitySet) {}
+
+    fn preferred_capabilities(&self) -> Vec<CapabilitySet> {
+        vec![self.capabilities.clone()]
+    }
+
+    fn on_cache_import_offer(&mut self, _offer: &CacheImportOfferPdu) -> Vec<u16> {
+        self.import_slots.clone()
+    }
+}
+
+fn cache_point(x: u16, y: u16) -> Point {
+    Point { x, y }
+}
+
+fn advertise(server: &mut GraphicsPipelineServer, capabilities: CapabilitySet) {
+    let advertise = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[capabilities]));
+    server
+        .process(0, &encode_pdu(&advertise))
+        .expect("process capabilities");
+}
+
+/// A server that confirmed `capabilities`, with a 64x64 source surface and a 32x16 destination, so a paste checked
+/// against the wrong surface shows.
+fn cache_server_with(capabilities: CapabilitySet, import_slots: Vec<u16>) -> (GraphicsPipelineServer, u16, u16) {
+    let mut server = GraphicsPipelineServer::new(Box::new(CacheHandler {
+        capabilities: capabilities.clone(),
+        import_slots,
+    }));
+    advertise(&mut server, capabilities);
+    let source = server.create_surface(64, 64).expect("create source surface");
+    let destination = server.create_surface(32, 16).expect("create destination surface");
+    server.drain_output();
+    (server, source, destination)
+}
+
+/// The capabilities that leave the bitmap cache at its full size of 100 MB and 25,600 slots.
+fn full_cache_capabilities() -> CapabilitySet {
+    CapabilitySet::V8 {
+        flags: CapabilitiesV8Flags::empty(),
+    }
+}
+
+/// The capabilities that constrain the bitmap cache to 16 MB and 4,096 slots.
+fn small_cache_capabilities() -> CapabilitySet {
+    CapabilitySet::V10 {
+        flags: CapabilitiesV10Flags::SMALL_CACHE,
+    }
+}
+
+/// The bytes of the full cache.
+const FULL_CACHE_BYTES: usize = 100 * 1024 * 1024;
+/// The bytes of the cache constrained to 16 MB.
+const SMALL_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+fn cache_server() -> (GraphicsPipelineServer, u16, u16) {
+    cache_server_with(full_cache_capabilities(), Vec::new())
+}
+
+/// A 16x4 rectangle of the source surface.
+const CACHED_RECTANGLE: ExclusiveRectangle = ExclusiveRectangle {
+    left: 8,
+    top: 8,
+    right: 24,
+    bottom: 12,
+};
+
+/// A rectangle of one pixel at the origin.
+const CACHED_PIXEL: ExclusiveRectangle = ExclusiveRectangle {
+    left: 0,
+    top: 0,
+    right: 1,
+    bottom: 1,
+};
+
+/// The origin of the destination, and the point whose paste of `CACHED_RECTANGLE` ends at its bottom-right corner.
+fn paste_points() -> Vec<Point> {
+    vec![cache_point(0, 0), cache_point(16, 12)]
+}
+
+/// Fill `slot` with `rectangle` of the source surface and acknowledge the frame, as the tests that go on to paste or
+/// evict it do, so that none of them starts with a frame in flight.
+fn fill_slot_with(server: &mut GraphicsPipelineServer, source: u16, rectangle: ExclusiveRectangle, slot: u16) {
+    let frame_id = server
+        .try_send_surface_to_cache(source, rectangle, slot, 0xFEED, 0)
+        .expect("fill slot");
+    server.drain_output();
+    server
+        .process(0, &encode_pdu(&ack_pdu(frame_id, QueueDepth::AvailableBytes(8))))
+        .expect("acknowledge the store");
+}
+
+fn fill_slot(server: &mut GraphicsPipelineServer, source: u16, slot: u16) {
+    fill_slot_with(server, source, CACHED_RECTANGLE, slot);
+}
+
+fn unknown_slot(cache_slot: u16) -> Result<(), FrameSubmissionError> {
+    Err(FrameSubmissionError::UnknownCacheSlot { cache_slot })
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.6 (surfaceId is the surface containing the source bitmap, cacheKey a key to associate with the cache entry, cacheSlot the index of the cache entry in which the bitmap data MUST be stored and rectSrc the rectangle that bounds the source bitmap)
+// oracle: spec MS-RDPEGFX §3.2.5.6 (an RDPGFX_SURFACE_TO_CACHE_PDU MUST be part of a logical frame delineated by RDPGFX_START_FRAME_PDU and RDPGFX_END_FRAME_PDU)
+// oracle: spec MS-RDPEGFX §2.2.2.12 (the frameId of RDPGFX_END_FRAME_PDU is the ID assigned to the frame in RDPGFX_START_FRAME_PDU)
+#[test]
+fn a_surface_to_cache_copy_is_sent_with_its_slot_key_and_rectangle() {
+    let (mut server, source, _) = cache_server();
+
+    let frame_id = server
+        .try_send_surface_to_cache(source, CACHED_RECTANGLE, 7, 0x0123_4567_89AB_CDEF, 42)
+        .expect("queue cache store");
+
+    match decode_drained_pdus(&mut server).as_slice() {
+        [
+            GfxPdu::StartFrame(start),
+            GfxPdu::SurfaceToCache(store),
+            GfxPdu::EndFrame(end),
+        ] => {
+            assert_eq!(start.frame_id, frame_id);
+            assert_eq!(end.frame_id, frame_id);
+            assert_eq!(store.surface_id, source);
+            assert_eq!(store.cache_key, 0x0123_4567_89AB_CDEF);
+            assert_eq!(store.cache_slot, 7);
+            assert_eq!(store.source_rectangle, CACHED_RECTANGLE);
+        }
+        pdus => panic!("expected StartFrame, SurfaceToCache, EndFrame; got {pdus:?}"),
+    }
+    assert_eq!(server.frames_in_flight(), 1);
+}
+
+// oracle: spec MS-RDPEGFX §3.3.5.6 (the pixels in the source rectangle MUST be copied to the slot identified by the cacheSlot field)
+// oracle: reference FreeRDP/FreeRDP@1845130fb53e:libfreerdp/gdi/gfx.c (gdi_SurfaceToCache evicts what the slot held before it stores the new entry)
+#[test]
+fn a_filled_slot_is_overwritten() {
+    let (mut server, source, destination) = cache_server();
+    fill_slot(&mut server, source, 3);
+
+    server
+        .try_send_surface_to_cache(source, CACHED_PIXEL, 3, 0xBEEF, 0)
+        .expect("overwrite slot");
+    server.drain_output();
+
+    // The slot now holds one pixel, so a paste that would not fit 16x4 lies inside the destination.
+    server
+        .try_send_cache_to_surface(3, destination, vec![cache_point(31, 15)], 0)
+        .expect("paste the new entry");
+}
+
+#[rstest]
+// oracle: spec MS-RDPEGFX §3.3.1.4 (the bitmap cache is "capped at 100 MB or 16 MB", with a "maximum possible number of variable-length slots" of 25,600 for a 100 MB cache and 4,096 for a 16 MB cache)
+#[case::version_8(CapabilitySet::V8 { flags: CapabilitiesV8Flags::empty() }, 25600, FULL_CACHE_BYTES)]
+// oracle: spec MS-RDPEGFX §3.3.1.4 (the cache is constrained to 16 MB by the RDPGFX_CAPS_FLAG_SMALL_CACHE flag of an RDPGFX_CAPSET_VERSION8 structure)
+#[case::version_8_small_cache(CapabilitySet::V8 { flags: CapabilitiesV8Flags::SMALL_CACHE }, 4096, SMALL_CACHE_BYTES)]
+// oracle: spec MS-RDPEGFX §3.3.1.4 (the cache is constrained to 16 MB by the RDPGFX_CAPS_FLAG_THINCLIENT flag of an RDPGFX_CAPSET_VERSION8 structure)
+#[case::version_8_thin_client(CapabilitySet::V8 { flags: CapabilitiesV8Flags::THIN_CLIENT }, 4096, SMALL_CACHE_BYTES)]
+// oracle: spec MS-RDPEGFX §3.3.1.4 (the cache is constrained to 16 MB by the RDPGFX_CAPS_FLAG_SMALL_CACHE flag of an RDPGFX_CAPSET_VERSION81 structure)
+#[case::version_8_1_small_cache(CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::SMALL_CACHE }, 4096, SMALL_CACHE_BYTES)]
+// oracle: spec MS-RDPEGFX §3.3.1.4 (the cache is constrained to 16 MB by the RDPGFX_CAPS_FLAG_THINCLIENT flag of an RDPGFX_CAPSET_VERSION81 structure)
+#[case::version_8_1_thin_client(CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::THIN_CLIENT }, 4096, SMALL_CACHE_BYTES)]
+// oracle: spec MS-RDPEGFX §3.3.1.4 (the cache is constrained to 16 MB by the RDPGFX_CAPS_FLAG_SMALL_CACHE flag of an RDPGFX_CAPSET_VERSION10 structure)
+#[case::version_10_small_cache(CapabilitySet::V10 { flags: CapabilitiesV10Flags::SMALL_CACHE }, 4096, SMALL_CACHE_BYTES)]
+// oracle: spec MS-RDPEGFX §3.3.1.4 (the cache is constrained to 16 MB by the RDPGFX_CAPS_FLAG_SMALL_CACHE flag of an RDPGFX_CAPSET_VERSION102 structure)
+#[case::version_10_2_small_cache(CapabilitySet::V10_2 { flags: CapabilitiesV10Flags::SMALL_CACHE }, 4096, SMALL_CACHE_BYTES)]
+// oracle: spec MS-RDPEGFX §3.3.1.4 (the list of capability sets that constrain the cache by flag has no RDPGFX_CAPSET_VERSION101, so its cache keeps the size "assumed" without the flags)
+#[case::version_10_1(CapabilitySet::V10_1, 25600, FULL_CACHE_BYTES)]
+// oracle: spec MS-RDPEGFX §3.3.1.4 (the size of the bitmap cache is constrained to 16MB in size when the RDPGFX_CAPSET_VERSION103 structure is encapsulated in the RDPGFX_CAPS_CONFIRM_PDU)
+#[case::version_10_3(CapabilitySet::V10_3 { flags: CapabilitiesV103Flags::empty() }, 4096, SMALL_CACHE_BYTES)]
+// oracle: spec MS-RDPEGFX §3.3.1.4 (the size of the bitmap cache is constrained to 16MB in size when the RDPGFX_CAPSET_VERSION103 structure is encapsulated in the RDPGFX_CAPS_CONFIRM_PDU)
+#[case::version_10_3_with_avc_thin_client(CapabilitySet::V10_3 { flags: CapabilitiesV103Flags::AVC_THIN_CLIENT }, 4096, SMALL_CACHE_BYTES)]
+// oracle: spec MS-RDPEGFX §3.3.1.4 (the bitmap cache is "assumed to be 100 MB in size" when neither RDPGFX_CAPS_FLAG_THINCLIENT nor RDPGFX_CAPS_FLAG_SMALL_CACHE is specified)
+// oracle: spec MS-RDPEGFX §2.2.3.7 (the flags of RDPGFX_CAPSET_VERSION104 are RDPGFX_CAPS_FLAG_SMALL_CACHE, RDPGFX_CAPS_FLAG_AVC_DISABLED and RDPGFX_CAPS_FLAG_AVC_THINCLIENT (0x00000040), with no RDPGFX_CAPS_FLAG_THINCLIENT)
+#[case::version_10_4(CapabilitySet::V10_4 { flags: CapabilitiesV104Flags::empty() }, 25600, FULL_CACHE_BYTES)]
+// oracle: spec MS-RDPEGFX §2.2.3.6 (RDPGFX_CAPS_FLAG_AVC_THINCLIENT indicates that the client prefers the MPEG-4 AVC/H.264 Codec in YUV444 mode, and says nothing about the bitmap cache)
+#[case::version_10_4_with_avc_thin_client(CapabilitySet::V10_4 { flags: CapabilitiesV104Flags::AVC_THIN_CLIENT }, 25600, FULL_CACHE_BYTES)]
+// oracle: spec MS-RDPEGFX §3.3.1.4 (the cache is constrained to 16 MB by the RDPGFX_CAPS_FLAG_SMALL_CACHE flag of an RDPGFX_CAPSET_VERSION104 structure)
+#[case::version_10_4_small_cache(CapabilitySet::V10_4 { flags: CapabilitiesV104Flags::SMALL_CACHE }, 4096, SMALL_CACHE_BYTES)]
+// oracle: spec MS-RDPEGFX §3.3.1.4 (the cache is constrained to 16 MB by the RDPGFX_CAPS_FLAG_SMALL_CACHE flag of an RDPGFX_CAPSET_VERSION105 structure)
+#[case::version_10_5_small_cache(CapabilitySet::V10_5 { flags: CapabilitiesV104Flags::SMALL_CACHE }, 4096, SMALL_CACHE_BYTES)]
+// oracle: spec MS-RDPEGFX §3.3.1.4 (the cache is constrained to 16 MB by the RDPGFX_CAPS_FLAG_SMALL_CACHE flag of an RDPGFX_CAPSET_VERSION106 structure)
+#[case::version_10_6_small_cache(CapabilitySet::V10_6 { flags: CapabilitiesV104Flags::SMALL_CACHE }, 4096, SMALL_CACHE_BYTES)]
+// oracle: spec MS-RDPEGFX §3.3.1.4 (the cache is constrained to 16 MB by the RDPGFX_CAPS_FLAG_SMALL_CACHE flag of an RDPGFX_CAPSET_VERSION106 structure)
+#[case::version_10_6_with_error_small_cache(CapabilitySet::V10_6Err { flags: CapabilitiesV104Flags::SMALL_CACHE }, 4096, SMALL_CACHE_BYTES)]
+// oracle: spec MS-RDPEGFX §3.3.1.4 (the cache is constrained to 16 MB by the RDPGFX_CAPS_FLAG_SMALL_CACHE flag of an RDPGFX_CAPSET_VERSION107 structure)
+#[case::version_10_7_small_cache(CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::SMALL_CACHE }, 4096, SMALL_CACHE_BYTES)]
+// oracle: spec MS-RDPEGFX §3.3.1.4 (without the flags the cache is "assumed to be 100 MB in size")
+#[case::version_10_7(CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::empty() }, 25600, FULL_CACHE_BYTES)]
+fn the_cache_has_the_slots_and_bytes_its_confirmed_capabilities_allow(
+    #[case] capabilities: CapabilitySet,
+    #[case] slots: u16,
+    #[case] cache_bytes: usize,
+) {
+    let side = side_of_a_full_cache(cache_bytes);
+    let (mut server, source, _) = cache_server_with(capabilities, Vec::new());
+    let big = server.create_surface(side, side).expect("create big surface");
+    server.drain_output();
+
+    server
+        .try_send_surface_to_cache(source, CACHED_PIXEL, slots, 1, 0)
+        .expect("fill the last slot");
+    server.drain_output();
+    assert_eq!(
+        server.try_send_surface_to_cache(source, CACHED_PIXEL, slots + 1, 1, 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+
+    // A bitmap that takes exactly the bytes of the cache fits in the emptied cache, and no pixel more does.
+    server.try_send_evict_cache_entry(slots).expect("empty the last slot");
+    let whole = ExclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: side,
+        bottom: side,
+    };
+    server
+        .try_send_surface_to_cache(big, whole, 1, 1, 0)
+        .expect("fill the cache");
+    server.drain_output();
+    assert_eq!(
+        server.try_send_surface_to_cache(source, CACHED_PIXEL, 2, 1, 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+}
+
+// oracle: spec MS-RDPEGFX §3.3.1.4 (each bitmap is stored in a variable-length slot "identified by a one-based slot index")
+// oracle: reference FreeRDP/FreeRDP@1845130fb53e:channels/rdpgfx/client/rdpgfx_main.c (rdpgfx_set_cache_slot_data rejects a cacheSlot of 0 with "must be between 1 and" the number of slots)
+#[test]
+fn the_first_slot_of_the_cache_is_one() {
+    let (mut server, source, _) = cache_server();
+
+    server
+        .try_send_surface_to_cache(source, CACHED_PIXEL, 1, 1, 0)
+        .expect("fill slot 1");
+    server.drain_output();
+    assert_eq!(
+        server.try_send_surface_to_cache(source, CACHED_PIXEL, 0, 1, 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+}
+
+/// The side of a square that takes the whole of a cache of `bytes` bytes at four bytes a pixel.
+fn side_of_a_full_cache(bytes: usize) -> u16 {
+    let pixels = bytes / 4;
+    (0..=u16::MAX)
+        .find(|side| usize::from(*side) * usize::from(*side) == pixels)
+        .expect("the cache holds a square number of pixels")
+}
+
+#[rstest]
+// oracle: spec MS-RDPEGFX §3.3.1.4 (the size of the bitmap data stored across all of the in-use slots MUST NOT exceed the total size of the cache, 100 MB)
+#[case::full_cache(full_cache_capabilities(), FULL_CACHE_BYTES)]
+// oracle: spec MS-RDPEGFX §3.3.1.4 (the size of the bitmap data stored across all of the in-use slots MUST NOT exceed the total size of the cache, 16 MB)
+#[case::small_cache(small_cache_capabilities(), SMALL_CACHE_BYTES)]
+fn the_bitmap_data_in_the_slots_is_held_to_the_size_of_the_cache(
+    #[case] capabilities: CapabilitySet,
+    #[case] cache_bytes: usize,
+) {
+    let side = side_of_a_full_cache(cache_bytes);
+    let (mut server, _, _) = cache_server_with(capabilities, Vec::new());
+    let big = server.create_surface(side + 1, side).expect("create big surface");
+    server.drain_output();
+    let whole = ExclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: side,
+        bottom: side,
+    };
+    let one_pixel_too_many = ExclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: side + 1,
+        bottom: side,
+    };
+
+    // The bitmap that takes exactly the cache fits, and so does the same bitmap in the slot it already fills.
+    server
+        .try_send_surface_to_cache(big, whole.clone(), 1, 1, 0)
+        .expect("fill the cache");
+    server
+        .try_send_surface_to_cache(big, whole, 1, 1, 0)
+        .expect("replace the entry that fills the cache");
+    server.drain_output();
+
+    // Nothing more does, not a pixel in another slot and not a bitmap that is wider than the cache.
+    assert_eq!(
+        server.try_send_surface_to_cache(big, CACHED_PIXEL, 2, 1, 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert_eq!(
+        server.try_send_surface_to_cache(big, one_pixel_too_many, 1, 1, 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+
+    // Evicting the entry frees its bytes.
+    server.try_send_evict_cache_entry(1).expect("evict the entry");
+    server
+        .try_send_surface_to_cache(big, CACHED_PIXEL, 2, 1, 0)
+        .expect("fill a slot of the emptied cache");
+}
+
+#[rstest]
+// oracle: mutant accepting an empty source rectangle, so a copy of no pixels is cached
+#[case::empty_source(ExclusiveRectangle { left: 8, top: 8, right: 8, bottom: 12 }, 1)]
+// oracle: reference FreeRDP/FreeRDP@1845130fb53e:libfreerdp/gdi/gfx.c (gdi_SurfaceToCache fails the command when is_rect_valid fails rectSrc, whose left is past its right)
+#[case::inverted_source(ExclusiveRectangle { left: 24, top: 8, right: 8, bottom: 12 }, 1)]
+// oracle: reference FreeRDP/FreeRDP@1845130fb53e:libfreerdp/gdi/gfx.c (gdi_SurfaceToCache fails the command when is_rect_valid fails rectSrc, which isn't within the source surface)
+#[case::source_past_the_source_surface(ExclusiveRectangle { left: 60, top: 8, right: 70, bottom: 12 }, 1)]
+// oracle: reference FreeRDP/FreeRDP@1845130fb53e:libfreerdp/gdi/gfx.c (gdi_SurfaceToCache fails the command when is_rect_valid fails rectSrc, which isn't within the source surface)
+#[case::source_below_the_source_surface(ExclusiveRectangle { left: 8, top: 60, right: 12, bottom: 70 }, 1)]
+// oracle: reference FreeRDP/FreeRDP@1845130fb53e:channels/rdpgfx/client/rdpgfx_main.c (rdpgfx_set_cache_slot_data rejects a cacheSlot of 0)
+#[case::slot_zero(CACHED_RECTANGLE, 0)]
+// oracle: spec MS-RDPEGFX §3.3.1.4 (the maximum possible number of variable-length slots is 25,600 in the case of a 100 MB cache)
+#[case::slot_past_the_cache(CACHED_RECTANGLE, 25601)]
+fn a_cache_store_the_client_cannot_make_is_refused(
+    #[case] source_rectangle: ExclusiveRectangle,
+    #[case] cache_slot: u16,
+) {
+    let (mut server, source, _) = cache_server();
+
+    assert_eq!(
+        server.try_send_surface_to_cache(source, source_rectangle, cache_slot, 1, 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+    // Nothing was recorded for the slot.
+    assert_eq!(server.try_send_evict_cache_entry(cache_slot), unknown_slot(cache_slot));
+}
+
+// oracle: spec MS-RDPEGFX §1.7 (the capability exchange takes place before any graphics messages flow on the wire)
+#[test]
+fn the_cache_commands_are_not_sent_before_the_capabilities_are_confirmed() {
+    let mut server = GraphicsPipelineServer::new(Box::new(TestHandler::new()));
+
+    assert_eq!(
+        server.try_send_surface_to_cache(0, CACHED_RECTANGLE, 1, 1, 0),
+        Err(FrameSubmissionError::NotReady)
+    );
+    assert_eq!(
+        server.try_send_cache_to_surface(1, 0, paste_points(), 0),
+        Err(FrameSubmissionError::NotReady)
+    );
+    assert_eq!(
+        server.try_send_evict_cache_entry(1),
+        Err(FrameSubmissionError::NotReady)
+    );
+    assert!(!server.has_pending_output());
+}
+
+// oracle: spec MS-RDPEGFX §3.2.5.6 (the source surface identified in the surfaceId field MUST exist on the client)
+#[test]
+fn a_cache_store_from_an_unknown_surface_is_refused() {
+    let (mut server, source, destination) = cache_server();
+    let unknown = source.max(destination) + 1;
+
+    assert_eq!(
+        server.try_send_surface_to_cache(unknown, CACHED_RECTANGLE, 1, 1, 0),
+        Err(FrameSubmissionError::UnknownSurface { surface_id: unknown })
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+/// A server whose acknowledgement window of one frame is full.
+fn backpressured_cache_server() -> (GraphicsPipelineServer, u16, u16) {
+    let (mut server, source, destination) = cache_server();
+    server.set_max_frames_in_flight(1);
+    server
+        .try_send_surface_to_cache(source, CACHED_RECTANGLE, 1, 1, 0)
+        .expect("first store");
+    server.drain_output();
+    (server, source, destination)
+}
+
+// oracle: mutant dropping the backpressure check, so a client that is behind is sent more frames
+#[test]
+fn a_cache_store_is_refused_under_backpressure() {
+    let (mut server, source, _) = backpressured_cache_server();
+
+    assert_eq!(
+        server.try_send_surface_to_cache(source, CACHED_RECTANGLE, 2, 1, 16),
+        Err(FrameSubmissionError::Backpressured {
+            frames_in_flight: 1,
+            max_frames_in_flight: 1
+        })
+    );
+    assert!(!server.has_pending_output());
+    // A refusal fills no slot.
+    assert_eq!(server.try_send_evict_cache_entry(2), unknown_slot(2));
+}
+
+// oracle: mutant moving the argument checks after the backpressure check, so a malformed argument is reported as backpressure
+#[rstest]
+#[case::empty_source(ExclusiveRectangle { left: 8, top: 8, right: 8, bottom: 12 }, 2)]
+#[case::slot_zero(CACHED_RECTANGLE, 0)]
+fn a_malformed_cache_store_is_refused_even_when_backpressured(
+    #[case] source_rectangle: ExclusiveRectangle,
+    #[case] cache_slot: u16,
+) {
+    let (mut server, source, _) = backpressured_cache_server();
+
+    assert_eq!(
+        server.try_send_surface_to_cache(source, source_rectangle, cache_slot, 1, 16),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.7 (cacheSlot is the index of the cache entry that contains the source bitmap, surfaceId the ID of the destination surface and destPts the target points on the destination surface)
+// oracle: spec MS-RDPEGFX §3.2.5.7 (an RDPGFX_CACHE_TO_SURFACE_PDU MUST be part of a logical frame delineated by RDPGFX_START_FRAME_PDU and RDPGFX_END_FRAME_PDU)
+// oracle: spec MS-RDPEGFX §2.2.2.12 (the frameId of RDPGFX_END_FRAME_PDU is the ID assigned to the frame in RDPGFX_START_FRAME_PDU)
+#[test]
+fn a_cache_paste_is_sent_with_its_slot_surface_and_points() {
+    let (mut server, source, destination) = cache_server();
+    fill_slot(&mut server, source, 7);
+
+    let frame_id = server
+        .try_send_cache_to_surface(7, destination, paste_points(), 42)
+        .expect("queue cache paste");
+
+    match decode_drained_pdus(&mut server).as_slice() {
+        [
+            GfxPdu::StartFrame(start),
+            GfxPdu::CacheToSurface(paste),
+            GfxPdu::EndFrame(end),
+        ] => {
+            assert_eq!(start.frame_id, frame_id);
+            assert_eq!(end.frame_id, frame_id);
+            assert_eq!(paste.cache_slot, 7);
+            assert_eq!(paste.surface_id, destination);
+            assert_eq!(paste.destination_points, paste_points());
+        }
+        pdus => panic!("expected StartFrame, CacheToSurface, EndFrame; got {pdus:?}"),
+    }
+    assert_eq!(server.frames_in_flight(), 1);
+}
+
+// oracle: spec MS-RDPEGFX §3.3.5.7 (the bitmap retrieved from the cache MUST be copied to the target surface at each of the points specified in the destPts field)
+#[test]
+fn a_cache_entry_is_pasted_to_the_surface_it_was_copied_from() {
+    let (mut server, source, _) = cache_server();
+    fill_slot(&mut server, source, 1);
+
+    server
+        .try_send_cache_to_surface(1, source, vec![cache_point(40, 40)], 0)
+        .expect("queue cache paste");
+}
+
+#[rstest]
+// oracle: spec MS-RDPEGFX §3.2.5.7 (the bitmap cache slot identified by the cacheSlot field MUST contain a valid bitmap entry on the client), here a slot nothing was stored in
+#[case::empty_slot(2)]
+// oracle: spec MS-RDPEGFX §3.3.1.4 (each bitmap is stored in a variable-length slot "identified by a one-based slot index", so slot 0 holds none)
+#[case::slot_zero(0)]
+// oracle: reference FreeRDP/FreeRDP@1845130fb53e:libfreerdp/gdi/gfx.c (gdi_CacheToSurface fails the command when the cache slot holds no entry)
+#[case::slot_past_the_cache(25601)]
+fn a_cache_paste_from_an_empty_slot_is_refused(#[case] cache_slot: u16) {
+    let (mut server, source, destination) = cache_server();
+    fill_slot(&mut server, source, 1);
+
+    assert_eq!(
+        server.try_send_cache_to_surface(cache_slot, destination, paste_points(), 0),
+        Err(FrameSubmissionError::UnknownCacheSlot { cache_slot })
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+// oracle: spec MS-RDPEGFX §3.2.5.8 (once the RDPGFX_EVICT_CACHE_ENTRY_PDU message has been sent, the key and slot index associated with the bitmap MUST be removed from the Bitmap Cache Map)
+#[test]
+fn a_cache_paste_from_an_evicted_slot_is_refused() {
+    let (mut server, source, destination) = cache_server();
+    fill_slot(&mut server, source, 1);
+    fill_slot(&mut server, source, 2);
+    server.try_send_evict_cache_entry(1).expect("evict slot 1");
+    server.drain_output();
+
+    assert_eq!(
+        server.try_send_cache_to_surface(1, destination, paste_points(), 0),
+        Err(FrameSubmissionError::UnknownCacheSlot { cache_slot: 1 })
+    );
+    // The other slot is still filled.
+    server
+        .try_send_cache_to_surface(2, destination, paste_points(), 0)
+        .expect("paste from slot 2");
+}
+
+// oracle: spec MS-RDPEGFX §3.2.5.7 (the target surface identified in the surfaceId field MUST exist on the client)
+#[test]
+fn a_cache_paste_to_an_unknown_surface_is_refused() {
+    let (mut server, source, destination) = cache_server();
+    fill_slot(&mut server, source, 1);
+    let unknown = source.max(destination) + 1;
+
+    assert_eq!(
+        server.try_send_cache_to_surface(1, unknown, paste_points(), 0),
+        Err(FrameSubmissionError::UnknownSurface { surface_id: unknown })
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+#[rstest]
+// oracle: reference FreeRDP/FreeRDP@1845130fb53e:libfreerdp/gdi/gfx.c (gdi_CacheToSurface fails the command when the paste at a destination point isn't within the destination surface)
+#[case::past_the_right_edge(vec![cache_point(0, 0), cache_point(17, 0)])]
+// oracle: reference FreeRDP/FreeRDP@1845130fb53e:libfreerdp/gdi/gfx.c (gdi_CacheToSurface fails the command when the paste at a destination point isn't within the destination surface)
+#[case::past_the_bottom_edge(vec![cache_point(0, 0), cache_point(0, 13)])]
+fn a_cache_paste_the_client_cannot_make_is_refused(#[case] points: Vec<Point>) {
+    let (mut server, source, destination) = cache_server();
+    fill_slot(&mut server, source, 1);
+    // A second entry of one pixel, so the check shows to use the size of the entry in the slot that is pasted.
+    fill_slot_with(&mut server, source, CACHED_PIXEL, 2);
+
+    assert_eq!(
+        server.try_send_cache_to_surface(1, destination, points.clone(), 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+    server
+        .try_send_cache_to_surface(2, destination, points, 0)
+        .expect("paste the one-pixel entry at the same points");
+}
+
+// oracle: mutant accepting an empty list, so a frame that pastes nothing is sent
+#[test]
+fn a_cache_paste_to_no_points_is_refused() {
+    let (mut server, source, destination) = cache_server();
+    fill_slot(&mut server, source, 1);
+
+    assert_eq!(
+        server.try_send_cache_to_surface(1, destination, Vec::new(), 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.7 (destPtsCount is a 16-bit unsigned integer that specifies the number of RDPGFX_POINT16 structures in the destPts field)
+#[test]
+fn a_cache_paste_to_as_many_points_as_the_count_can_hold_is_sent() {
+    let (mut server, source, destination) = cache_server();
+    fill_slot(&mut server, source, 1);
+
+    server
+        .try_send_cache_to_surface(1, destination, vec![cache_point(0, 0); usize::from(u16::MAX)], 0)
+        .expect("queue cache paste");
+
+    match decode_drained_pdus(&mut server).as_slice() {
+        [_, GfxPdu::CacheToSurface(paste), _] => assert_eq!(paste.destination_points.len(), usize::from(u16::MAX)),
+        pdus => panic!("expected StartFrame, CacheToSurface, EndFrame; got {} PDUs", pdus.len()),
+    }
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.7 (destPtsCount is a 16-bit unsigned integer that specifies the number of RDPGFX_POINT16 structures in the destPts field)
+#[test]
+fn a_cache_paste_to_more_points_than_the_count_can_hold_is_refused() {
+    let (mut server, source, destination) = cache_server();
+    fill_slot(&mut server, source, 1);
+
+    assert_eq!(
+        server.try_send_cache_to_surface(1, destination, vec![cache_point(0, 0); usize::from(u16::MAX) + 1], 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+/// A server with a 40000x40000 destination, wide and tall enough that a paste of one pixel lies inside it at any
+/// coordinate a signed 16-bit point can carry and some it can't, and a one-pixel entry in slot 1.
+fn large_paste_server() -> (GraphicsPipelineServer, u16) {
+    let (mut server, source, _) = cache_server();
+    let large = server.create_surface(40000, 40000).expect("create large surface");
+    server
+        .try_send_surface_to_cache(source, CACHED_PIXEL, 1, 1, 0)
+        .expect("fill slot 1");
+    server.drain_output();
+    (server, large)
+}
+
+// oracle: spec MS-RDPEGFX §2.2.1.1 (the x and y of an RDPGFX_POINT16 are 16-bit signed integers, so 32,767 is the largest)
+#[rstest]
+#[case::x(cache_point(32767, 0))]
+#[case::y(cache_point(0, 32767))]
+fn a_cache_paste_at_the_largest_signed_coordinate_is_sent(#[case] largest: Point) {
+    let (mut server, large) = large_paste_server();
+
+    server
+        .try_send_cache_to_surface(1, large, vec![largest.clone()], 0)
+        .expect("queue cache paste");
+
+    match decode_drained_pdus(&mut server).as_slice() {
+        [_, GfxPdu::CacheToSurface(paste), _] => assert_eq!(paste.destination_points, vec![largest]),
+        pdus => panic!("expected StartFrame, CacheToSurface, EndFrame; got {pdus:?}"),
+    }
+}
+
+// oracle: spec MS-RDPEGFX §2.2.1.1 (the x and y of an RDPGFX_POINT16 are 16-bit signed integers)
+#[rstest]
+#[case::x(cache_point(32768, 0))]
+#[case::y(cache_point(0, 32768))]
+fn a_cache_paste_at_a_coordinate_the_signed_point_cannot_carry_is_refused(#[case] beyond: Point) {
+    let (mut server, large) = large_paste_server();
+
+    assert_eq!(
+        server.try_send_cache_to_surface(1, large, vec![beyond], 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+}
+
+// oracle: mutant dropping the backpressure check, so a client that is behind is sent more frames
+#[test]
+fn a_cache_paste_is_refused_under_backpressure() {
+    let (mut server, _, destination) = backpressured_cache_server();
+
+    assert_eq!(
+        server.try_send_cache_to_surface(1, destination, paste_points(), 16),
+        Err(FrameSubmissionError::Backpressured {
+            frames_in_flight: 1,
+            max_frames_in_flight: 1
+        })
+    );
+    assert!(!server.has_pending_output());
+}
+
+// oracle: mutant moving the argument checks after the backpressure check, so a malformed argument is reported as backpressure
+#[test]
+fn a_malformed_cache_paste_is_refused_even_when_backpressured() {
+    let (mut server, _, destination) = backpressured_cache_server();
+
+    assert_eq!(
+        server.try_send_cache_to_surface(1, destination, Vec::new(), 16),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.8 (cacheSlot is the index of the bitmap cache entry to delete from the bitmap cache)
+// oracle: spec MS-RDPEGFX §3.2.5.8 (unlike §3.2.5.6 and §3.2.5.7 it does not require the RDPGFX_EVICT_CACHE_ENTRY_PDU message to be part of a logical frame)
+#[test]
+fn a_cache_eviction_is_sent_without_a_frame() {
+    let (mut server, source, _) = cache_server();
+    fill_slot(&mut server, source, 9);
+
+    server.try_send_evict_cache_entry(9).expect("queue cache eviction");
+
+    match decode_drained_pdus(&mut server).as_slice() {
+        [GfxPdu::EvictCacheEntry(evict)] => assert_eq!(evict.cache_slot, 9),
+        pdus => panic!("expected EvictCacheEntry alone; got {pdus:?}"),
+    }
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+#[rstest]
+// oracle: spec MS-RDPEGFX §3.2.5.8 (the bitmap cache slot identified by the cacheSlot field MUST contain a valid bitmap entry on the client), here a slot nothing was stored in
+#[case::empty_slot(2)]
+// oracle: spec MS-RDPEGFX §3.3.1.4 (each bitmap is stored in a variable-length slot "identified by a one-based slot index", so slot 0 holds none)
+#[case::slot_zero(0)]
+fn a_cache_eviction_of_an_empty_slot_is_refused(#[case] cache_slot: u16) {
+    let (mut server, source, _) = cache_server();
+    fill_slot(&mut server, source, 1);
+
+    assert_eq!(server.try_send_evict_cache_entry(cache_slot), unknown_slot(cache_slot));
+    assert!(!server.has_pending_output());
+}
+
+// oracle: spec MS-RDPEGFX §3.2.5.8 (once the RDPGFX_EVICT_CACHE_ENTRY_PDU message has been sent, the key and slot index associated with the bitmap MUST be removed from the Bitmap Cache Map)
+#[test]
+fn a_slot_can_be_evicted_once() {
+    let (mut server, source, _) = cache_server();
+    fill_slot(&mut server, source, 1);
+
+    server.try_send_evict_cache_entry(1).expect("first eviction");
+    server.drain_output();
+
+    assert_eq!(server.try_send_evict_cache_entry(1), unknown_slot(1));
+    assert!(!server.has_pending_output());
+}
+
+// oracle: spec MS-RDPEGFX §3.3.1.4 (a bitmap is stored in a slot of the cache, which an evicted entry has left)
+#[test]
+fn an_evicted_slot_can_be_filled_again() {
+    let (mut server, source, destination) = cache_server();
+    fill_slot(&mut server, source, 1);
+    server.try_send_evict_cache_entry(1).expect("evict slot 1");
+
+    server
+        .try_send_surface_to_cache(source, CACHED_RECTANGLE, 1, 2, 0)
+        .expect("fill slot 1 again");
+    server
+        .try_send_cache_to_surface(1, destination, paste_points(), 0)
+        .expect("paste from slot 1");
+}
+
+// oracle: mutant dropping the backpressure exemption, so a cache entry can't be evicted while the client is behind
+#[test]
+fn a_cache_eviction_is_not_refused_under_backpressure() {
+    let (mut server, _, _) = backpressured_cache_server();
+
+    server.try_send_evict_cache_entry(1).expect("evict under backpressure");
+}
+
+// oracle: spec MS-RDPEGFX §3.3.5.14 (once an RDPGFX_RESET_GRAPHICS_PDU message has been decoded, the client MUST resize the Graphics Output Buffer)
+// oracle: spec MS-RDPEGFX §3.3.5.10 (once an RDPGFX_DELETE_SURFACE_PDU message has been decoded, the surface identified by the surfaceId field MUST be deleted from the Offscreen Surface ADM element)
+// oracle: reference FreeRDP/FreeRDP@1845130fb53e:libfreerdp/gdi/gfx.c (gdi_ResetGraphics clears the surfaces and resets the codecs, and does not touch the bitmap cache)
+#[test]
+fn the_cache_outlives_the_surface_it_was_filled_from_and_a_resize() {
+    let (mut server, source, _) = cache_server();
+    fill_slot(&mut server, source, 1);
+    assert!(server.delete_surface(source));
+    server.resize(64, 64);
+    let surface = server.create_surface(64, 64).expect("create surface after the resize");
+    server.drain_output();
+
+    server
+        .try_send_cache_to_surface(1, surface, paste_points(), 0)
+        .expect("paste from the cache after the resize");
+}
+
+// oracle: spec MS-RDPEGFX §3.2.5.18 (if the RDPGFX_CAPS_ADVERTISE_PDU is received again during the session after the RDPGFX_CAPS_CONFIRM_PDU has been sent with version RDPGFX_CAPSET_VERSION103 or later, the server MUST assume that the client has disregarded all the messages sent by the server prior to RDPGFX_CAPS_CONFIRM_PDU)
+#[test]
+fn a_new_capabilities_advertise_empties_the_record_of_the_cache() {
+    let capabilities = CapabilitySet::V10_4 {
+        flags: CapabilitiesV104Flags::empty(),
+    };
+    let (mut server, source, _) = cache_server_with(capabilities.clone(), Vec::new());
+    fill_slot(&mut server, source, 1);
+
+    advertise(&mut server, capabilities);
+
+    assert_eq!(server.try_send_evict_cache_entry(1), unknown_slot(1));
+}
+
+// oracle: spec MS-RDPEGFX §3.2.5.18 (if the RDPGFX_CAPS_ADVERTISE_PDU is received again during the session after the RDPGFX_CAPS_CONFIRM_PDU has been sent with version RDPGFX_CAPSET_VERSION103 or later, the server MUST assume that the client has disregarded all the messages sent by the server prior to RDPGFX_CAPS_CONFIRM_PDU)
+#[test]
+fn a_new_capabilities_advertise_frees_the_bytes_of_the_cache() {
+    let capabilities = CapabilitySet::V10_4 {
+        flags: CapabilitiesV104Flags::empty(),
+    };
+    let side = side_of_a_full_cache(FULL_CACHE_BYTES);
+    let whole = ExclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: side,
+        bottom: side,
+    };
+    let (mut server, _, _) = cache_server_with(capabilities.clone(), Vec::new());
+    let big = server.create_surface(side, side).expect("create big surface");
+    server
+        .try_send_surface_to_cache(big, whole.clone(), 1, 1, 0)
+        .expect("fill the cache");
+
+    advertise(&mut server, capabilities);
+    let big = server.create_surface(side, side).expect("create big surface again");
+    server.drain_output();
+
+    server
+        .try_send_surface_to_cache(big, whole, 2, 1, 0)
+        .expect("fill the cache again");
+}
+
+// oracle: spec MS-RDPEGFX §1.5 (the protocol is terminated by closing the underlying virtual channel, so the bitmap cache of that protocol instance is gone and a restarted channel starts with an empty one)
+#[test]
+fn closing_the_channel_empties_the_cache() {
+    let side = side_of_a_full_cache(FULL_CACHE_BYTES);
+    let whole = ExclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: side,
+        bottom: side,
+    };
+    let (mut server, _, _) = cache_server();
+    let big = server.create_surface(side, side).expect("create big surface");
+    server
+        .try_send_surface_to_cache(big, whole.clone(), 1, 1, 0)
+        .expect("fill the cache");
+
+    server.close(0);
+    server.start(0).expect("start the channel again");
+    advertise(&mut server, full_cache_capabilities());
+    let big = server.create_surface(side, side).expect("create big surface again");
+    server.drain_output();
+
+    // The slot is empty, and the bytes it took are free.
+    assert_eq!(server.try_send_evict_cache_entry(1), unknown_slot(1));
+    server
+        .try_send_surface_to_cache(big, whole, 2, 1, 0)
+        .expect("fill the cache again");
+}
+
+/// An offer of `lengths.len()` entries, the keys counting up from 100.
+fn import_offer(lengths: &[u32]) -> GfxPdu {
+    GfxPdu::CacheImportOffer(CacheImportOfferPdu {
+        cache_entries: lengths
+            .iter()
+            .zip(100u64..)
+            .map(|(&bitmap_len, cache_key)| CacheEntryMetadata { cache_key, bitmap_len })
+            .collect(),
+    })
+}
+
+// oracle: spec MS-RDPEGFX §3.2.5.16 (the cache keys specified in the cacheEntries field and the cache slot assigned by the server to each entry SHOULD be added to the Bitmap Cache Map)
+// oracle: spec MS-RDPEGFX §2.2.2.17 (a value of N implies that the first N entries were imported into the bitmap cache, each integer of cacheSlots identifying the cache slot that an imported entry has been assigned)
+#[test]
+fn the_slots_assigned_to_imported_entries_can_be_pasted_and_evicted() {
+    // Three entries are offered, the handler assigns slots to the first two.
+    let (mut server, _, destination) = cache_server_with(full_cache_capabilities(), vec![5, 6]);
+    server
+        .process(0, &encode_pdu(&import_offer(&[4096, 8192, 4096])))
+        .expect("process import offer");
+
+    server
+        .try_send_cache_to_surface(5, destination, paste_points(), 0)
+        .expect("paste the first imported entry");
+    server
+        .try_send_evict_cache_entry(6)
+        .expect("evict the second imported entry");
+    // The third entry got no slot, and nothing was recorded for the slots nobody was assigned.
+    assert_eq!(server.try_send_evict_cache_entry(7), unknown_slot(7));
+    assert_eq!(server.try_send_evict_cache_entry(1), unknown_slot(1));
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.16.1 (an RDPGFX_CACHE_ENTRY_METADATA has a cacheKey and a bitmapLength, the size of the bitmap cache entry in bytes, and no width or height)
+#[test]
+fn a_paste_from_an_imported_entry_is_not_checked_against_the_surface() {
+    let (mut server, _, destination) = cache_server_with(full_cache_capabilities(), vec![5]);
+    server
+        .process(0, &encode_pdu(&import_offer(&[4096])))
+        .expect("process import offer");
+
+    server
+        .try_send_cache_to_surface(5, destination, vec![cache_point(30000, 30000)], 0)
+        .expect("paste the imported entry");
+}
+
+#[rstest]
+// oracle: reference FreeRDP/FreeRDP@1845130fb53e:libfreerdp/gdi/gfx.c (gdi_CacheImportReply skips a cacheSlot of 0)
+#[case::slot_zero(vec![0])]
+// oracle: spec MS-RDPEGFX §3.3.1.4 (the maximum possible number of variable-length slots is 25,600 in the case of a 100 MB cache)
+#[case::slot_past_the_cache(vec![25601])]
+fn a_slot_outside_the_cache_assigned_to_an_imported_entry_is_not_recorded(#[case] import_slots: Vec<u16>) {
+    let slot = import_slots[0];
+    let (mut server, _, destination) = cache_server_with(full_cache_capabilities(), import_slots);
+    server
+        .process(0, &encode_pdu(&import_offer(&[4096])))
+        .expect("process import offer");
+
+    assert_eq!(
+        server.try_send_cache_to_surface(slot, destination, paste_points(), 0),
+        Err(FrameSubmissionError::UnknownCacheSlot { cache_slot: slot })
+    );
+}
+
+// oracle: spec MS-RDPEGFX §3.3.1.4 (the maximum possible number of variable-length slots is 4,096 in the case of a 16 MB cache, and slots are identified by a one-based index)
+#[rstest]
+#[case::first_slot(1)]
+#[case::last_slot(4096)]
+fn the_first_and_last_slots_of_the_cache_can_be_assigned_to_an_imported_entry(#[case] slot: u16) {
+    let (mut server, _, destination) = cache_server_with(small_cache_capabilities(), vec![slot]);
+    server
+        .process(0, &encode_pdu(&import_offer(&[4096])))
+        .expect("process import offer");
+
+    server
+        .try_send_cache_to_surface(slot, destination, paste_points(), 0)
+        .expect("paste the imported entry");
+}
+
+// oracle: spec MS-RDPEGFX §3.3.1.4 (the size of the bitmap data stored across all of the in-use slots MUST NOT exceed the total size of the cache, 16 MB)
+#[test]
+fn imported_entries_count_against_the_size_of_the_cache() {
+    let (mut server, source, _) = cache_server_with(small_cache_capabilities(), vec![1]);
+    server
+        .process(0, &encode_pdu(&import_offer(&[16 * 1024 * 1024])))
+        .expect("process import offer");
+
+    assert_eq!(
+        server.try_send_surface_to_cache(source, CACHED_PIXEL, 2, 1, 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    // Evicting the imported entry frees its bytes.
+    server.try_send_evict_cache_entry(1).expect("evict the imported entry");
+    server
+        .try_send_surface_to_cache(source, CACHED_PIXEL, 2, 1, 0)
+        .expect("fill a slot of the emptied cache");
 }
 
 // oracle: mutant leaving GraphicsPipelineServer or GfxDvcBridge without a 256 KiB DVC message size bound.
