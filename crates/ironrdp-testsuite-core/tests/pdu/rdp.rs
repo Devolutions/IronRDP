@@ -1,5 +1,6 @@
 use ironrdp_core::{Encode as _, decode, encode_vec};
 use ironrdp_pdu::rdp::client_info::ClientInfo;
+use ironrdp_pdu::rdp::headers::ShareDataPdu;
 use ironrdp_testsuite_core::capsets::*;
 use ironrdp_testsuite_core::client_info::*;
 use ironrdp_testsuite_core::rdp::*;
@@ -781,56 +782,77 @@ fn window_list_capability_from_freerdp_decodes_as_supported_ex() {
     assert_eq!(window_list.support_level, WindowSupportLevel::SupportedEx);
 }
 
-// The share data PDUs that IronRDP carries as raw payload buffers must encode back to the bytes
-// they were decoded from.
-// oracle: spec MS-RDPBCGR §2.2.8.1.1.1.2
-#[test]
-fn raw_buffer_share_data_pdus_round_trip() {
+/// Shares the headers of the raw-buffer share data PDU tests below.
+fn raw_buffer_share_control_header(
+    pdu: ShareDataPdu,
+    pdu_source: u16,
+) -> ironrdp_pdu::rdp::headers::ShareControlHeader {
     use ironrdp_pdu::rdp::client_info::CompressionType;
     use ironrdp_pdu::rdp::headers::{
-        CompressionFlags, ShareControlHeader, ShareControlPdu, ShareDataHeader, ShareDataPdu, StreamPriority,
+        CompressionFlags, ShareControlHeader, ShareControlPdu, ShareDataHeader, StreamPriority,
     };
 
-    const SERVER_CHANNEL_ID: u16 = 0x03ea;
-
-    // (PDU, pduSource)
-    let pdus = [
-        // TS_PLAY_SOUND_PDU_DATA: duration 250 ms, frequency 440 Hz.
-        (
-            ShareDataPdu::PlaySound(vec![0xfa, 0x00, 0x00, 0x00, 0xb8, 0x01, 0x00, 0x00]),
-            SERVER_CHANNEL_ID,
-        ),
-        // TS_SET_KEYBOARD_INDICATORS_PDU: unitId 0, ledFlags NUM_LOCK | CAPS_LOCK.
-        (
-            ShareDataPdu::SetKeyboardIndicators(vec![0x00, 0x00, 0x06, 0x00]),
-            SERVER_CHANNEL_ID,
-        ),
-        // TS_SET_KEYBOARD_IME_STATUS_PDU: unitId 0, imeState open, imeConvMode 0x19.
-        (
-            ShareDataPdu::SetKeyboardImeStatus(vec![0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x19, 0x00, 0x00, 0x00]),
-            SERVER_CHANNEL_ID,
-        ),
-        // TS_STATUS_INFO_PDU: statusCode TS_STATUS_FINDING_DESTINATION. MS-RDPBCGR 2.2.5.2 requires
-        // a zero pduSource.
-        (ShareDataPdu::StatusInfoPdu(vec![0x01, 0x04, 0x00, 0x00]), 0),
-    ];
-
-    for (pdu, pdu_source) in pdus {
-        let header = ShareControlHeader {
-            share_control_pdu: ShareControlPdu::Data(ShareDataHeader {
-                share_data_pdu: pdu,
-                stream_priority: StreamPriority::Medium,
-                compression_flags: CompressionFlags::empty(),
-                compression_type: CompressionType::K8,
-            }),
-            pdu_source,
-            share_id: 0x0001_03ea,
-        };
-
-        let encoded = encode_vec(&header).expect("raw-buffer share data PDUs encode");
-        assert_eq!(encoded.len(), header.size());
-
-        let decoded: ShareControlHeader = decode(&encoded).expect("the encoded PDU decodes");
-        assert_eq!(decoded, header);
+    ShareControlHeader {
+        share_control_pdu: ShareControlPdu::Data(ShareDataHeader {
+            share_data_pdu: pdu,
+            stream_priority: StreamPriority::Medium,
+            compression_flags: CompressionFlags::empty(),
+            compression_type: CompressionType::K8,
+        }),
+        pdu_source,
+        share_id: 0x0001_03ea,
     }
+}
+
+const SERVER_CHANNEL_ID: u16 = 0x03ea;
+
+// The share data PDUs that IronRDP carries as raw payload buffers must encode back to the PDU they
+// were built from, at the length `size()` reports.
+// oracle: property round-trip
+#[rstest::rstest]
+#[case::update(ShareDataPdu::Update(vec![0x03, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID)]
+#[case::pointer(ShareDataPdu::Pointer(vec![0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID)]
+#[case::play_sound(ShareDataPdu::PlaySound(vec![0xfa, 0x00, 0x00, 0x00, 0xb8, 0x01, 0x00, 0x00]), SERVER_CHANNEL_ID)]
+#[case::set_keyboard_indicators(ShareDataPdu::SetKeyboardIndicators(vec![0x00, 0x00, 0x06, 0x00]), SERVER_CHANNEL_ID)]
+#[case::bitmap_cache_persistent_list(ShareDataPdu::BitmapCachePersistentList(vec![0; 24]), 0x03ef)]
+#[case::bitmap_cache_error(ShareDataPdu::BitmapCacheErrorPdu(vec![0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID)]
+#[case::set_keyboard_ime_status(ShareDataPdu::SetKeyboardImeStatus(vec![0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x19, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID)]
+#[case::offscreen_cache_error(ShareDataPdu::OffscreenCacheErrorPdu(vec![0x01, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID)]
+#[case::draw_nine_grid_error(ShareDataPdu::DrawNineGridErrorPdu(vec![0x01, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID)]
+#[case::draw_gdiplus_error(ShareDataPdu::DrawGdiPusErrorPdu(vec![0x01, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID)]
+#[case::arc_status(ShareDataPdu::ArcStatusPdu(vec![0x00, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID)]
+// MS-RDPBCGR 2.2.5.2 requires a zero pduSource for Status Info.
+#[case::status_info(ShareDataPdu::StatusInfoPdu(vec![0x01, 0x04, 0x00, 0x00]), 0)]
+fn raw_buffer_share_data_pdus_round_trip(#[case] pdu: ShareDataPdu, #[case] pdu_source: u16) {
+    use ironrdp_pdu::rdp::headers::ShareControlHeader;
+
+    let header = raw_buffer_share_control_header(pdu, pdu_source);
+
+    let encoded = encode_vec(&header).expect("raw-buffer share data PDUs encode");
+    assert_eq!(encoded.len(), header.size());
+
+    let decoded: ShareControlHeader = decode(&encoded).expect("the encoded PDU decodes");
+    assert_eq!(decoded, header);
+}
+
+// oracle: spec MS-RDPBCGR §2.2.5.2 (pduType2 0x36, zero pduSource, statusCode), §2.2.8.1.1.1.1 and
+// §2.2.8.1.1.1.2 (header layout); uncompressedLength counts the body, as in CLIENT_SYNCHRONIZE_BUFFER
+#[test]
+fn raw_buffer_status_info_pdu_encodes_to_the_wire_layout() {
+    let header = raw_buffer_share_control_header(ShareDataPdu::StatusInfoPdu(vec![0x03, 0x04, 0x00, 0x00]), 0);
+
+    let expected = [
+        0x16, 0x00, // ShareControlHeader::totalLength
+        0x17, 0x00, // ShareControlHeader::pduType: PDUTYPE_DATAPDU | TS_PROTOCOL_VERSION
+        0x00, 0x00, // ShareControlHeader::pduSource
+        0xea, 0x03, 0x01, 0x00, // shareId
+        0x00, // pad1
+        0x02, // streamId: STREAM_MED
+        0x04, 0x00, // uncompressedLength
+        0x36, // pduType2: PDUTYPE2_STATUS_INFO_PDU
+        0x00, // compressedType
+        0x00, 0x00, // compressedLength
+        0x03, 0x04, 0x00, 0x00, // statusCode: TS_STATUS_BRINGING_SESSION_ONLINE
+    ];
+    assert_eq!(encode_vec(&header).unwrap(), expected);
 }
