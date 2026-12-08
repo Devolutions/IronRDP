@@ -5075,91 +5075,10 @@ impl RdpServer {
                         warn!("No rdpdr channel, dropping event");
                         continue;
                     };
-                    let msgs = match msg {
-                        RdpdrServerMessage::Create {
-                            device_id,
-                            path,
-                            desired_access,
-                            create_disposition,
-                            create_options,
-                        } => rdpdr.drive_create(device_id, path, desired_access, create_disposition, create_options),
-                        RdpdrServerMessage::Read {
-                            device_id,
-                            file_id,
-                            length,
-                            offset,
-                        } => rdpdr.drive_read(device_id, file_id, length, offset),
-                        RdpdrServerMessage::Write {
-                            device_id,
-                            file_id,
-                            data,
-                            offset,
-                        } => rdpdr.drive_write(device_id, file_id, data, offset),
-                        RdpdrServerMessage::Close { device_id, file_id } => rdpdr.drive_close(device_id, file_id),
-                        RdpdrServerMessage::FlushBuffers { device_id, file_id } => {
-                            rdpdr.drive_flush_buffers(device_id, file_id)
-                        }
-                        RdpdrServerMessage::QueryInformation {
-                            device_id,
-                            file_id,
-                            info_class,
-                        } => rdpdr.drive_query_information(device_id, file_id, info_class),
-                        RdpdrServerMessage::SetInformation {
-                            device_id,
-                            file_id,
-                            set_buffer,
-                        } => rdpdr.drive_set_information(device_id, file_id, set_buffer),
-                        RdpdrServerMessage::QueryDirectory {
-                            device_id,
-                            file_id,
-                            info_class,
-                            path,
-                            initial_query,
-                        } => rdpdr.drive_query_directory(device_id, file_id, info_class, path, initial_query),
-                        RdpdrServerMessage::NotifyChangeDirectory {
-                            device_id,
-                            file_id,
-                            watch_tree,
-                            completion_filter,
-                        } => rdpdr.drive_notify_change_directory(device_id, file_id, watch_tree, completion_filter),
-                        RdpdrServerMessage::QueryVolumeInformation {
-                            device_id,
-                            file_id,
-                            fs_info_class,
-                        } => rdpdr.drive_query_volume_information(device_id, file_id, fs_info_class),
-                        RdpdrServerMessage::LockControl {
-                            device_id,
-                            file_id,
-                            operation,
-                            wait,
-                            locks,
-                        } => rdpdr.drive_lock_control(device_id, file_id, operation, wait, locks),
-                        RdpdrServerMessage::QuerySecurity {
-                            device_id,
-                            file_id,
-                            security_information,
-                        } => rdpdr.drive_query_security(device_id, file_id, security_information),
-                        RdpdrServerMessage::SetSecurity {
-                            device_id,
-                            file_id,
-                            security_information,
-                            security_descriptor,
-                        } => rdpdr.drive_set_security(device_id, file_id, security_information, security_descriptor),
-                        RdpdrServerMessage::DeviceControl {
-                            device_id,
-                            file_id,
-                            io_control_code,
-                            input_buffer,
-                            output_buffer_length,
-                        } => rdpdr.drive_device_control(
-                            device_id,
-                            file_id,
-                            io_control_code,
-                            input_buffer,
-                            output_buffer_length,
-                        ),
-                    }
-                    .map_err_kind("failed to send rdpdr event", ServerErrorKind::Pdu)?;
+                    let msgs = rdpdr
+                        .drive_request(msg)
+                        .map_err_kind("failed to send rdpdr event", ServerErrorKind::Pdu)?
+                        .messages;
                     let data = conn
                         .stage
                         .process_svc_processor_messages(SvcProcessorMessages::<RdpdrServer>::new(msgs))
