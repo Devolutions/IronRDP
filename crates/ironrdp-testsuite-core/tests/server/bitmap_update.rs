@@ -29,7 +29,7 @@ async fn bitmap_updates(updates: &[BitmapUpdate]) -> Vec<Vec<Vec<u8>>> {
         let mut fragmenters = encoder.update(DisplayUpdate::Bitmap(update.clone()));
         let mut pdus = Vec::new();
         while let Some(fragmenter) = fragmenters.next().await {
-            pdus.push(fragmenter.unwrap().data);
+            pdus.push(super::update_data(fragmenter.unwrap()));
         }
         sent.push(pdus);
     }

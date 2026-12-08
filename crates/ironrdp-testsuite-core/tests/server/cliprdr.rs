@@ -22,6 +22,8 @@ use ironrdp_tokio::TokioFramed;
 use tokio::io::AsyncReadExt as _;
 use tokio::sync::oneshot;
 
+use super::stage;
+
 const CLIPBOARD_CHANNEL_ID: u16 = 1004;
 
 #[derive(Debug)]
@@ -131,7 +133,7 @@ async fn invalidated_clipboard_offer_is_discarded_after_preceding_event() {
     let mut channels = {
         let mut server = server();
         let mut events = vec![blocker, event];
-        let dispatch = drive_static_channel_events(&mut server, channels, &mut events, &mut transport);
+        let dispatch = drive_static_channel_events(&mut server, stage(channels), &mut events, &mut transport);
         tokio::pin!(dispatch);
         assert_pending(dispatch.as_mut()).await;
         assert_eq!(processed.try_recv(), Err(oneshot::error::TryRecvError::Empty));
@@ -156,9 +158,7 @@ async fn invalidated_clipboard_offer_is_discarded_after_preceding_event() {
         format: ClipboardFormatId(0xC0FE),
     });
     let reply = channels
-        .get_by_type_mut::<CliprdrServer>()
-        .unwrap()
-        .channel_processor_downcast_mut::<CliprdrServer>()
+        .get_svc_processor_mut::<CliprdrServer>()
         .unwrap()
         .process(&encode_vec(&file_list_request).unwrap())
         .unwrap();

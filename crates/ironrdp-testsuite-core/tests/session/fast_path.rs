@@ -669,8 +669,8 @@ async fn encoded_surface_frames(encoder: &mut UpdateEncoder, pixel: [u8; 4], edi
     let mut updates = encoder.update(DisplayUpdate::Bitmap(bitmap));
     let mut frames = Vec::new();
     while let Some(fragmenter) = updates.next().await {
-        let fragmenter = fragmenter.expect("encode the bitmap");
-        let mut cursor = ReadCursor::new(&fragmenter.data);
+        let data = crate::server::update_data(fragmenter.expect("encode the bitmap"));
+        let mut cursor = ReadCursor::new(&data);
         let mut commands = Vec::new();
         while !cursor.is_empty() {
             let mut command = decode_cursor::<SurfaceCommand<'_>>(&mut cursor).expect("decode a surface command");

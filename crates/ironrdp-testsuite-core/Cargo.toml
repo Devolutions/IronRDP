@@ -44,6 +44,7 @@ hex = "0.4"
 ironrdp-cliprdr-format.path = "../ironrdp-cliprdr-format"
 ironrdp-cliprdr = { path = "../ironrdp-cliprdr", features = ["__test"] }
 ironrdp-acceptor.path = "../ironrdp-acceptor"
+ironrdp-ainput.path = "../ironrdp-ainput"
 ironrdp-async.path = "../ironrdp-async"
 ironrdp-tokio.path = "../ironrdp-tokio"
 ironrdp-bulk.path = "../ironrdp-bulk"
@@ -81,6 +82,7 @@ ironrdp-usb.path = "../ironrdp-usb"
 ironrdp-w365.path = "../ironrdp-w365"
 ironrdp-rdpsnd = { path = "../ironrdp-rdpsnd", features = ["__test"] }
 ironrdp-server = { path = "../ironrdp-server", features = ["qoiz", "__test", "egfx", "text-input"] }
+ironrdp-server-session.path = "../ironrdp-server-session"
 ironrdp-session = { path = "../ironrdp-session", features = ["qoi", "qoiz-zrip", "qoiz-zstd", "__test"] }
 ironrdp-cfg.path = "../ironrdp-cfg"
 ironrdp-propertyset.path = "../ironrdp-propertyset"
