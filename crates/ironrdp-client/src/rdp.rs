@@ -772,6 +772,12 @@ pub enum RdpInputEvent {
     /// A redirected camera was attached or removed.
     #[cfg(all(windows, feature = "camera"))]
     Camera(Box<crate::camera::CameraHotplug>),
+    /// The user closed a printer driver properties dialog that an Easy Print `XPSRD` channel opened.
+    #[cfg(all(windows, feature = "easy-print"))]
+    EasyPrintDialogClosed {
+        channel_id: u32,
+        outcome: ironrdp_rdpdr_native::easy_print::PropertiesDialogOutcome,
+    },
     /// Requests a RemoteApp launch over the RAIL static channel.
     RailExecute(ExecutePdu),
     /// Queues a client-originated RAIL input event.
@@ -909,6 +915,18 @@ impl RdpInputSender {
     #[cfg(feature = "entra-auth")]
     pub(crate) async fn send(&self, event: RdpInputEvent) -> bool {
         self.input_sender.send(event).await.is_ok()
+    }
+
+    /// Queues `event` from a thread outside the async runtime, waiting for room in the bounded input queue.
+    ///
+    /// Returns `false` once the session has stopped reading input.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called from an asynchronous execution context.
+    #[cfg(all(windows, feature = "easy-print"))]
+    pub(crate) fn blocking_send(&self, event: RdpInputEvent) -> bool {
+        self.input_sender.blocking_send(event).is_ok()
     }
 
     /// Queues a RemoteApp launch without allowing the ordinary input queue to grow unbounded.
@@ -2345,6 +2363,17 @@ fn build_rdpdr_channel<F: RdpdrBackendFactory + Send + ?Sized>(
     config: &crate::config::RdpdrConfig,
     policy: RdpdrDevicePolicy,
 ) -> ConnectorResult<Option<ironrdp_rdpdr::Rdpdr>> {
+    build_rdpdr_channel_with_printers(factory, config, policy, |_| {})
+}
+
+/// Builds the RDPDR channel, letting `prepare_printers` adjust the printers it announces.
+#[cfg(feature = "rdpdr")]
+fn build_rdpdr_channel_with_printers<F: RdpdrBackendFactory + Send + ?Sized>(
+    factory: Option<&F>,
+    config: &crate::config::RdpdrConfig,
+    policy: RdpdrDevicePolicy,
+    prepare_printers: impl FnOnce(&mut [RdpdrPrinter]),
+) -> ConnectorResult<Option<ironrdp_rdpdr::Rdpdr>> {
     if !config.enabled {
         return Ok(None);
     }
@@ -2368,6 +2397,7 @@ fn build_rdpdr_channel<F: RdpdrBackendFactory + Send + ?Sized>(
     {
         *only = only.clone().with_default(true);
     }
+    prepare_printers(&mut printers);
     let printer_cache_store = product.printer_cache_store().cloned();
     let ports = if policy.ports && config.ports {
         product.ports().to_vec()
@@ -2656,7 +2686,8 @@ fn build_connector(
         all(windows, feature = "webauthn"),
         all(windows, feature = "camera"),
         feature = "usb",
-        feature = "entra-auth"
+        feature = "entra-auth",
+        all(windows, feature = "easy-print")
     )))]
     let _ = input_sender;
     #[cfg(not(feature = "clipboard"))]
@@ -3009,6 +3040,20 @@ fn build_connector(
         drdynvc = crate::pnp::attach(drdynvc, pnp, input_sender);
     }
 
+    // MS-RDPEXPS Easy Print, whose channels open once per printer redirected in XPS mode.
+    #[cfg(all(windows, feature = "easy-print"))]
+    let easy_print = if config.channels.easy_print {
+        let (attached, easy_print) = crate::easy_print::EasyPrint::attach(drdynvc, input_sender);
+        drdynvc = attached;
+        Some(easy_print)
+    } else {
+        None
+    };
+    #[cfg(all(not(windows), feature = "easy-print"))]
+    if config.channels.easy_print {
+        warn!("Easy Print is not supported on this platform");
+    }
+
     // Sound turned off at runtime, or compiled out, leaves no local playback backend.
     // Redirection to the client is then disabled, while playing on the server needs no local channel and is kept.
     #[cfg(feature = "sound")]
@@ -3153,13 +3198,22 @@ fn build_connector(
     }
 
     #[cfg(feature = "rdpdr")]
-    let rdpdr_channel = build_rdpdr_channel(rdpdr_factory, &config.channels.rdpdr, rdpdr_policy)?.or_else(|| {
-        config
-            .channels
-            .rdpdr
-            .enabled
-            .then(|| ironrdp_rdpdr::Rdpdr::new(Box::new(ironrdp_rdpdr::NoopRdpdrBackend), "IronRDP".to_owned()))
-    });
+    let rdpdr_channel =
+        build_rdpdr_channel_with_printers(rdpdr_factory, &config.channels.rdpdr, rdpdr_policy, |printers| {
+            #[cfg(all(windows, feature = "easy-print"))]
+            if let Some(easy_print) = &easy_print {
+                easy_print.prepare_printers(printers);
+            }
+            #[cfg(not(all(windows, feature = "easy-print")))]
+            let _ = printers;
+        })?
+        .or_else(|| {
+            config
+                .channels
+                .rdpdr
+                .enabled
+                .then(|| ironrdp_rdpdr::Rdpdr::new(Box::new(ironrdp_rdpdr::NoopRdpdrBackend), "IronRDP".to_owned()))
+        });
     #[cfg(feature = "rdpdr")]
     input_sender.set_rdpdr_drive_hotplug_available(
         rdpdr_channel
@@ -5590,6 +5644,13 @@ async fn active_session(
                         Some(batch) => ActiveSessionIteration::dvc(batch),
                         None => ActiveSessionIteration::outputs(Vec::new()),
                     },
+                    #[cfg(all(windows, feature = "easy-print"))]
+                    RdpInputEvent::EasyPrintDialogClosed { channel_id, outcome } => {
+                        match crate::easy_print::process_dialog_closed(&mut active_stage, channel_id, outcome) {
+                            Some(batch) => ActiveSessionIteration::dvc(batch),
+                            None => ActiveSessionIteration::outputs(Vec::new()),
+                        }
+                    }
                     RdpInputEvent::RailExecute(execute) => {
                         let executable = execute.executable.clone();
                         let flags = execute.flags;

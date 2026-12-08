@@ -18,6 +18,11 @@ pub mod camera;
 #[cfg(feature = "cloud")]
 pub mod cloud;
 pub mod config;
+#[cfg(all(windows, feature = "easy-print"))]
+mod easy_print;
+// Easy Print is only wired on Windows.
+#[cfg(all(not(windows), feature = "easy-print"))]
+use ironrdp_rdpexps as _;
 pub mod egfx_cache;
 #[cfg(feature = "entra-auth")]
 pub mod entra;

@@ -17,6 +17,7 @@ use ironrdp_rdpdr::pdu::efs::{
     SharedAccess,
 };
 use ironrdp_rdpdr_native::{RedirectedDrive, WindowsRdpdrBackend, WindowsRdpdrBackendFactory};
+use ironrdp_rdpexps as _;
 use ironrdp_svc::SvcMessage;
 use tracing as _;
 use windows as _;

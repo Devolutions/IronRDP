@@ -21,6 +21,8 @@ pub use printer_cache::FileRdpdrPrinterCacheStore;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
+pub use windows::easy_print;
+#[cfg(windows)]
 pub use windows::{
     FIRST_NAMED_DRIVE_DEVICE_ID, LogicalDrive, LogicalDriveChange, LogicalDriveSelection, LogicalDriveSet,
     LogicalDriveWatcher, PortSelection, RdpdrWorkerThreadGuard, RdpdrWorkerThreadGuardResult, RdpdrWorkerThreadHooks,

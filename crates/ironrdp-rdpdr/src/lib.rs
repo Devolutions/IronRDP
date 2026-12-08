@@ -1281,6 +1281,9 @@ fn printer_announce_flags(printer: &RdpdrPrinter) -> u32 {
     if printer.network() {
         flags |= pdu::efs::RDPDR_PRINTER_ANNOUNCE_FLAG_NETWORKPRINTER;
     }
+    if printer.xps() {
+        flags |= pdu::efs::RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT;
+    }
     flags
 }
 
@@ -1304,13 +1307,23 @@ impl SvcProcessor for Rdpdr {
                 return Ok(vec![]);
             }
             PacketId::PrnUsingXps => {
-                // [MS-RDPEPC 3.2.5.1.2] Only printers announced with XPSFORMAT can be switched to
-                // XPS mode, and this client never sets that flag.
+                // [MS-RDPEPC 3.2.5.1.2] Only printers announced with XPSFORMAT can be switched to XPS mode.
                 let pdu = PrinterUsingXps::decode_body(&mut src).map_err(|e| decode_err!(e))?;
-                warn!(
-                    printer_id = pdu.printer_id,
-                    "Ignoring XPS mode request for a printer announced without XPS support"
-                );
+                let announced_with_xps = self
+                    .printers
+                    .iter()
+                    .any(|redirected| redirected.printer.device_id() == pdu.printer_id && redirected.printer.xps());
+                if !announced_with_xps {
+                    warn!(
+                        printer_id = pdu.printer_id,
+                        "Ignoring XPS mode request for a printer announced without XPS support"
+                    );
+                    return Ok(vec![]);
+                }
+                debug!(printer_id = pdu.printer_id, "Server switched the printer to XPS mode");
+                if let Some(backend) = self.backend.as_mut() {
+                    backend.handle_printer_using_xps(pdu.printer_id)?;
+                }
                 return Ok(vec![]);
             }
             _ => {}

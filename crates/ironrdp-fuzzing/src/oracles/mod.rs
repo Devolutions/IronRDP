@@ -276,6 +276,21 @@ pub fn pdu_decode(data: &[u8]) {
     let _ = decode::<ironrdp_rail::dvc::CapsConfirmPdu>(data);
     let _ = decode::<ironrdp_rail::dvc::V2CapsAdvertisePdu>(data);
     let _ = decode::<ironrdp_rail::dvc::V2CapsConfirmPdu>(data);
+    let _ = decode::<ironrdp_rdpexps::pdu::ticket::TicketRequest>(data);
+    let _ = decode::<ironrdp_rdpexps::pdu::driver::DriverRequest>(data);
+    let _ = decode::<ironrdp_rdpexps::pdu::driver::CallbackResponse>(data);
+    let _ = decode::<ironrdp_rdpexps::pdu::InterfaceRelease>(data);
+    if let Some((&function_id, data)) = data.split_first() {
+        let function_id = 0x100 + u32::from(function_id & 0x0F);
+        let _ = ironrdp_rdpexps::pdu::ticket::TicketResponse::decode_reply(
+            function_id,
+            &mut ironrdp_core::ReadCursor::new(data),
+        );
+        let _ = ironrdp_rdpexps::pdu::driver::DriverResponse::decode_reply(
+            function_id,
+            &mut ironrdp_core::ReadCursor::new(data),
+        );
+    }
     let _ = decode::<ironrdp_rdpear::AuthRedirectionPdu>(data);
     let _ = decode::<ironrdp_rdpear::RemoteGuardInnerPacket<'_>>(data);
     let _ = decode::<ironrdp_rdpear::ndr::KerberosRequest>(data);
@@ -503,6 +518,8 @@ pub fn pdu_round_trip(data: &[u8]) {
     pdu_round_trip_one!(data, ironrdp_w365::battery::BatteryPdu);
     pdu_round_trip_one!(data, ironrdp_w365::power_request::PowerRequestPdu);
     pdu_round_trip_one!(data, ironrdp_w365::screen_capture::ScreenCapturePdu);
+    pdu_round_trip_one!(data, ironrdp_rdpexps::pdu::ticket::TicketRequest);
+    pdu_round_trip_one!(data, ironrdp_rdpexps::pdu::driver::DriverRequest);
 
     // RAIL over dynamic channels
     pdu_round_trip_one!(data, ironrdp_rail::dvc::CapsAdvertisePdu);
