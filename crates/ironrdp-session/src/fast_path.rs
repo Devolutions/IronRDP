@@ -152,7 +152,7 @@ impl Processor {
     }
 
     /// Returns whether a malformed visual update requires a one-time full redraw request.
-    pub(crate) fn take_bitmap_recovery_request(&mut self) -> bool {
+    pub fn take_bitmap_recovery_request(&mut self) -> bool {
         core::mem::take(&mut self.bitmap_recovery_pending)
     }
 
@@ -814,7 +814,9 @@ impl Processor {
                             };
                             // The decoder allocates planes from the bitmap's size, so a bitmap that cannot land on
                             // the desktop is dropped before decoding.
-                            if destination.right >= image.width() || destination.bottom >= image.height() {
+                            let fits_on_desktop =
+                                destination.right < image.width() && destination.bottom < image.height();
+                            if !fits_on_desktop {
                                 warn!(?destination, "Ignoring NSCodec surface bits outside the desktop");
                                 continue;
                             }

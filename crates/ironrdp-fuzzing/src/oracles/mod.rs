@@ -1997,11 +1997,13 @@ pub fn rdpsnd_codec_decode(data: &[u8]) {
     }
 }
 
-/// NSCodec oracle ([MS-RDPNSC] 2.2.2).
+/// Panic oracle for the NSCodec decoder ([MS-RDPNSC 2.2.2]).
 ///
 /// The first two bytes give the width and height, kept below 256 so the planes the decoder
 /// allocates stay small; the rest is the compressed bitmap stream. A successful decode must
 /// yield four bytes per pixel.
+///
+/// [MS-RDPNSC 2.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpnsc/412416a7-6721-440d-ac4b-1d1311c85cb5
 pub fn nscodec_decode(data: &[u8]) {
     let [width, height, stream @ ..] = data else {
         return;

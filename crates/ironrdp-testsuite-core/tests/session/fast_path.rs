@@ -807,9 +807,13 @@ async fn a_qoiz_frame_with_no_pixels_keeps_the_stream_for_the_next_one() {
     assert_eq!(edited.data(), expected.data());
 }
 
-/// Encodes a FastPath frame with one Set Surface Bits command at `left`, `top` carrying an NSCodec stream.
-fn nscodec_surface_bits_frame(left: u16, top: u16, width: u16, height: u16, stream: &[u8]) -> Vec<u8> {
-    let command = SurfaceCommand::SetSurfaceBits(SurfaceBitsPdu {
+/// Encodes a FastPath frame with one surface bits command of `kind` at `left`, `top` carrying an NSCodec stream.
+fn nscodec_surface_bits_frame(
+    kind: SurfaceBitsKind,
+    (left, top, width, height): (u16, u16, u16, u16),
+    stream: &[u8],
+) -> Vec<u8> {
+    let bits = SurfaceBitsPdu {
         destination: ExclusiveRectangle {
             left,
             top,
@@ -824,11 +828,17 @@ fn nscodec_surface_bits_frame(left: u16, top: u16, width: u16, height: u16, stre
             header: None,
             data: stream,
         },
-    });
+    };
+    let command = match kind {
+        SurfaceBitsKind::Set => SurfaceCommand::SetSurfaceBits(bits),
+        SurfaceBitsKind::Stream => SurfaceCommand::StreamSurfaceBits(bits),
+    };
     surface_commands_frame(&encode_vec(&command).expect("encode surface command"))
 }
 
-/// An NSCodec stream ([MS-RDPNSC] 2.2.2) with raw, unsubsampled planes and color loss level 1.
+/// An NSCodec stream ([MS-RDPNSC 2.2.2]) with raw, unsubsampled planes and color loss level 1.
+///
+/// [MS-RDPNSC 2.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpnsc/412416a7-6721-440d-ac4b-1d1311c85cb5
 fn nscodec_stream(luma: &[u8], co: &[u8], cg: &[u8]) -> Vec<u8> {
     let mut stream = Vec::new();
     for plane in [luma, co, cg, &[]] {
@@ -841,42 +851,86 @@ fn nscodec_stream(luma: &[u8], co: &[u8], cg: &[u8]) -> Vec<u8> {
     stream
 }
 
-/// Y 100, Co 10 and Cg 0 give red 110, green 100 and blue 90 (MS-RDPEGDI 3.1.9.1.2).
+/// Y 100, Co 10 and Cg 0 give red 110, green 100 and blue 90 ([MS-RDPEGDI 3.1.9.1.2]).
+///
+/// [MS-RDPEGDI 3.1.9.1.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi/ef530a0a-03d8-482f-989b-57a1036797b2
 // oracle: spec MS-RDPNSC §2.2.2, MS-RDPEGDI §3.1.9.1.2
-#[test]
-fn nscodec_surface_bits_are_decoded_at_their_destination() {
+#[rstest::rstest]
+#[case::set(SurfaceBitsKind::Set)]
+#[case::stream(SurfaceBitsKind::Stream)]
+fn nscodec_surface_bits_are_decoded_at_their_destination(#[case] kind: SurfaceBitsKind) {
     let stream = nscodec_stream(&[100; 6], &[10; 6], &[0; 6]);
-    let image = render(&nscodec_surface_bits_frame(5, 3, 3, 2, &stream));
+    let image = render(&nscodec_surface_bits_frame(kind, (5, 3, 3, 2), &stream));
     assert_drawn_within(&image, (5, 3, 3, 2), [110, 100, 90], [110, 100, 90]);
 }
 
+/// Runs one NSCodec surface bits frame through a fresh processor and returns the framebuffer and the processor, so a
+/// test can also check whether the processor asks for a redraw.
+fn process_nscodec(bounds: (u16, u16, u16, u16), stream: &[u8]) -> (DecodedImage, Processor) {
+    let mut image = blank_image();
+    let mut processor = processor();
+    processor
+        .process(
+            &mut image,
+            &nscodec_surface_bits_frame(SurfaceBitsKind::Set, bounds, stream),
+            &mut WriteBuf::new(),
+            &mut None,
+        )
+        .expect("an NSCodec bitmap that cannot be drawn does not end the session");
+    (image, processor)
+}
+
+/// A stream one byte shorter than its plane byte counts declare is dropped, and the client asks for a full redraw so
+/// the region does not stay stale.
+// oracle: spec MS-RDPNSC §2.2.2 (each plane holds the byte count its header gives)
 #[test]
-fn malformed_nscodec_surface_bits_are_dropped_without_ending_the_session() {
+fn malformed_nscodec_surface_bits_are_dropped_and_request_a_redraw() {
     let mut stream = nscodec_stream(&[100; 4], &[10; 4], &[0; 4]);
     stream.pop();
-    let image = render(&nscodec_surface_bits_frame(0, 0, 2, 2, &stream));
+
+    let (image, mut processor) = process_nscodec((0, 0, 2, 2), &stream);
+
     assert_drawn_within(&image, (0, 0, 0, 0), [0, 0, 0], [0, 0, 0]);
+    assert!(processor.take_bitmap_recovery_request());
 }
 
-/// The decoder allocates from the bitmap's size, so a bitmap that does not fit on the desktop is never decoded.
-#[test]
-fn nscodec_surface_bits_outside_the_desktop_are_dropped() {
-    let stream = nscodec_stream(&[100; 16], &[10; 16], &[0; 16]);
-    let image = render(&nscodec_surface_bits_frame(IMAGE_DIM - 2, 0, 4, 4, &stream));
+/// The decoder allocates its planes from the bitmap's size, so a bitmap that does not fit on the desktop is dropped
+/// before decoding. Its stream is empty: decoding it would fail and ask for a redraw.
+// oracle: spec MS-RDPBCGR §2.2.9.2.1.1 (the bitmap's width and height place it on the desktop)
+#[rstest::rstest]
+#[case::past_the_right_edge((IMAGE_DIM - 2, 0, 4, 4))]
+#[case::past_the_bottom_edge((0, IMAGE_DIM - 2, 4, 4))]
+fn nscodec_surface_bits_outside_the_desktop_are_not_decoded(#[case] bounds: (u16, u16, u16, u16)) {
+    let (image, mut processor) = process_nscodec(bounds, &[]);
+
     assert_drawn_within(&image, (0, 0, 0, 0), [0, 0, 0], [0, 0, 0]);
+    assert!(!processor.take_bitmap_recovery_request(), "the bitmap was decoded");
 }
 
+// oracle: reference FreeRDP/FreeRDP@16a7c2ec2:include/freerdp/constants.h (RDP_CODEC_ID_NSCODEC = 0x01) and
+// libfreerdp/core/settings.c (color loss level 3, subsampling and dynamic fidelity allowed)
 #[test]
 fn nscodec_is_advertised_only_when_enabled() {
-    use ironrdp_pdu::rdp::capability_sets::{CodecProperty, client_codecs_capabilities};
+    use ironrdp_pdu::rdp::capability_sets::{CodecProperty, NsCodec, client_codecs_capabilities};
 
-    let has_nscodec =
-        |config: &[&str]| {
-            client_codecs_capabilities(config).unwrap().0.iter().any(|codec| {
-                codec.id == CODEC_ID_NSCODEC.as_u8() && matches!(codec.property, CodecProperty::NsCodec(_))
-            })
-        };
-    assert!(!has_nscodec(&[]));
-    assert!(has_nscodec(&["nscodec:on"]));
-    assert!(!has_nscodec(&["nscodec:off"]));
+    let nscodec = |config: &[&str]| {
+        client_codecs_capabilities(config)
+            .unwrap()
+            .0
+            .into_iter()
+            .find(|codec| matches!(codec.property, CodecProperty::NsCodec(_)))
+    };
+    assert!(nscodec(&[]).is_none());
+    assert!(nscodec(&["nscodec:off"]).is_none());
+
+    let codec = nscodec(&["nscodec:on"]).expect("NSCodec is advertised when enabled");
+    assert_eq!(codec.id, 1);
+    assert!(matches!(
+        codec.property,
+        CodecProperty::NsCodec(NsCodec {
+            is_dynamic_fidelity_allowed: true,
+            is_subsampling_allowed: true,
+            color_loss_level: 3,
+        })
+    ));
 }
