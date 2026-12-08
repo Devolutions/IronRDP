@@ -1,5 +1,8 @@
 //! Client processors for the RAIL dynamic virtual channels.
 
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, PoisonError};
+
 use ironrdp_core::{ReadCursor, decode, impl_as_any};
 use ironrdp_dvc::ironrdp_pdu::PduResult;
 use ironrdp_dvc::{DvcClientProcessor, DvcEncode, DvcMessage, DvcProcessor};
@@ -35,6 +38,54 @@ pub trait RailDvcHandler: Send {
 
     /// The channel closed, or the capability exchange failed.
     fn channel_closed(&mut self) {}
+}
+
+/// What the RAIL dynamic channel delivered to a [`RailDvcEvents`] queue.
+#[derive(Debug)]
+pub enum RailDvcEvent {
+    /// The server confirmed the capabilities.
+    Established,
+    /// A RAIL PDU arrived after the capability exchange.
+    Pdu(RailPdu),
+    /// The channel closed, or the capability exchange failed.
+    Closed,
+}
+
+/// A [`RailDvcHandler`] that queues what the RAIL dynamic channel received, in order, for the static channel's
+/// [`RailClient`](crate::client::RailClient) to handle.
+///
+/// Clones share one queue, so the holder of a clone still learns that the channel closed after the channel
+/// itself can no longer be looked up.
+/// It answers nothing itself: the PDUs to send come from the `RailClient` that handles the events.
+#[derive(Debug, Clone, Default)]
+pub struct RailDvcEvents(Arc<Mutex<VecDeque<RailDvcEvent>>>);
+
+impl RailDvcEvents {
+    fn push(&self, event: RailDvcEvent) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).push_back(event);
+    }
+
+    /// Removes and returns the queued events, oldest first.
+    pub fn take(&self) -> VecDeque<RailDvcEvent> {
+        core::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+impl RailDvcHandler for RailDvcEvents {
+    fn channel_established(&mut self, max_pdu_type: u16, flags: u32) -> Vec<RailPdu> {
+        debug!(max_pdu_type, flags, "RAIL dynamic channel established");
+        self.push(RailDvcEvent::Established);
+        Vec::new()
+    }
+
+    fn rail_pdu(&mut self, pdu: RailPdu) -> Vec<RailPdu> {
+        self.push(RailDvcEvent::Pdu(pdu));
+        Vec::new()
+    }
+
+    fn channel_closed(&mut self) {
+        self.push(RailDvcEvent::Closed);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

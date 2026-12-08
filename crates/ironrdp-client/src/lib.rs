@@ -36,6 +36,8 @@ pub mod output_channel;
 #[cfg(feature = "pnp")]
 pub mod pnp;
 pub use ironrdp_rail::client as rail;
+#[cfg(feature = "rail-dvc")]
+mod rail_dvc;
 pub mod rdp;
 #[cfg(feature = "telemetry")]
 pub mod telemetry;
@@ -90,6 +92,58 @@ pub fn __test_build_connector(
     rdp::__test_build_connector(config, auto_reconnect_cookie)
 }
 
+/// Builds the connector as [`__test_build_connector`] does, with `cliprdr_factory` building the clipboard backends.
+#[cfg(all(feature = "__test", feature = "clipboard"))]
+#[doc(hidden)]
+pub fn __test_build_connector_with_clipboard(
+    config: &config::Config,
+    cliprdr_factory: Box<dyn ironrdp_cliprdr::backend::CliprdrBackendFactory + Send>,
+) -> ironrdp_connector::ConnectorResult<ironrdp_connector::ClientConnector> {
+    rdp::__test_build_connector_with_clipboard(config, None, cliprdr_factory)
+}
+
+/// Sends a clipboard backend message as the active session does and returns the dynamic channel batch, if any, and the stage outputs.
+#[cfg(all(feature = "__test", feature = "clipboard"))]
+#[doc(hidden)]
+pub fn __test_process_clipboard_message(
+    active_stage: &mut ironrdp_session::ActiveStage,
+    message: ironrdp_cliprdr::backend::ClipboardMessage,
+) -> ironrdp_session::SessionResult<(
+    Option<ironrdp_dvc::DvcMessageBatch>,
+    Vec<ironrdp_session::ActiveStageOutput>,
+)> {
+    rdp::__test_process_clipboard_message(active_stage, message)
+}
+
+/// Sends a RAIL input event as the active session does and returns the dynamic channel batch, if any, and the stage outputs.
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub fn __test_process_rail_input(
+    active_stage: &mut ironrdp_session::ActiveStage,
+    event: rail::RailInputEvent,
+) -> (
+    Option<ironrdp_dvc::DvcMessageBatch>,
+    Vec<ironrdp_session::ActiveStageOutput>,
+) {
+    rdp::__test_process_rail_input(active_stage, event)
+}
+
+/// Hands what the RAIL dynamic channel received to the RAIL processor, as the active session does after each
+/// iteration, and returns the dynamic channel batch, if any, and the stage outputs.
+#[cfg(all(feature = "__test", feature = "rail-dvc"))]
+#[doc(hidden)]
+pub fn __test_pump_rail_dvc(
+    active_stage: &mut ironrdp_session::ActiveStage,
+) -> ironrdp_session::SessionResult<(
+    Option<ironrdp_dvc::DvcMessageBatch>,
+    Vec<ironrdp_session::ActiveStageOutput>,
+)> {
+    let mut outputs = Vec::new();
+    let mut dvc_batch = None;
+    rail_dvc::pump(active_stage, &mut outputs, &mut dvc_batch)?;
+    Ok((dvc_batch, outputs))
+}
+
 /// Routes input events as the active session does and returns the core input batch, if any, and the stage outputs.
 #[cfg(feature = "__test")]
 #[doc(hidden)]
@@ -141,6 +195,7 @@ pub use ironrdp_rdpeusb_native as usb;
 mod clipboard;
 mod mouse_cursor;
 mod redirection;
+mod svc_transport;
 
 #[cfg(feature = "usb")]
 mod urbdrc;

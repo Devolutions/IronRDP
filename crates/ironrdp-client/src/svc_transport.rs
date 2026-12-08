@@ -1,0 +1,213 @@
+//! Static channel protocols that a session can carry on a dynamic virtual channel instead.
+//!
+//! Windows App can move the clipboard to `CLIPRDR_DVC` and device redirection to `RDPDR`, where
+//! each DVC message carries one static channel PDU, and RAIL to `Microsoft::Windows::RDS::RAIL`.
+//! The protocol processors stay the same on either transport: [`with_processor`] finds one where
+//! it lives, and the returned [`SvcRoute`] encodes its messages for the transport it is on.
+
+#[cfg(any(feature = "clipboard", feature = "rdpdr"))]
+use std::sync::{Arc, Mutex, PoisonError};
+
+#[cfg(feature = "clipboard")]
+use ironrdp_cliprdr::backend::CliprdrBackendFactory;
+#[cfg(any(feature = "clipboard", feature = "rdpdr"))]
+use ironrdp_connector::ClientConnector;
+#[cfg(any(feature = "clipboard", feature = "rdpdr"))]
+use ironrdp_dvc::{DrdynvcClient, SvcOverDvc};
+use ironrdp_dvc::{DvcMessageBatch, DynamicChannelId, encode_dvc_messages, svc_messages_to_dvc};
+use ironrdp_pdu::gcc::ChannelName;
+#[cfg(feature = "rdpdr")]
+use ironrdp_rdpdr::backend::{RdpdrBackendFactory, RdpdrBackendFactoryResult, RdpdrBackendProduct};
+use ironrdp_session::{ActiveStage, ActiveStageOutput, SessionError, SessionErrorExt as _, SessionResult};
+#[cfg(any(feature = "clipboard", feature = "rdpdr"))]
+use ironrdp_svc::SvcClientProcessor;
+use ironrdp_svc::{ChannelFlags, SvcMessage, SvcProcessor as _};
+use tracing::warn;
+
+use crate::rail::RailClient;
+
+/// The transport carrying a static channel protocol in this session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SvcRoute {
+    /// The protocol's static virtual channel.
+    Static(ChannelName),
+    /// A dynamic virtual channel carrying one static channel PDU per message.
+    Dynamic(DynamicChannelId),
+}
+
+/// Messages encoded for their transport.
+#[derive(Debug)]
+pub(crate) enum Outgoing {
+    /// A frame for the main connection.
+    Frame(Vec<u8>),
+    /// Messages of a dynamic channel that Soft-Sync moved to a multitransport tunnel.
+    Tunneled(DvcMessageBatch),
+}
+
+impl SvcRoute {
+    /// Encodes `messages` for this route, or returns `None` when there is nothing to send.
+    pub(crate) fn encode(
+        &self,
+        active_stage: &mut ActiveStage,
+        messages: Vec<SvcMessage>,
+    ) -> SessionResult<Option<Outgoing>> {
+        if messages.is_empty() {
+            return Ok(None);
+        }
+
+        match self {
+            Self::Static(channel_name) => {
+                let frame = active_stage.process_svc_messages_by_name(channel_name, messages)?;
+                Ok((!frame.is_empty()).then_some(Outgoing::Frame(frame)))
+            }
+            Self::Dynamic(channel_id) => {
+                let channel_id = *channel_id;
+                let messages = svc_messages_to_dvc(messages)
+                    .and_then(|messages| encode_dvc_messages(channel_id, messages, ChannelFlags::empty()))
+                    .map_err(|error| {
+                        ironrdp_session::custom_err!("encode static channel PDUs for a dynamic channel", error)
+                    })?;
+                if active_stage.dvc_tunnel_for_channel(channel_id).is_some() {
+                    let batch = DvcMessageBatch::try_new(channel_id, messages).map_err(SessionError::pdu)?;
+                    Ok(Some(Outgoing::Tunneled(batch)))
+                } else {
+                    Ok(Some(Outgoing::Frame(active_stage.encode_dvc_messages(messages)?)))
+                }
+            }
+        }
+    }
+}
+
+/// Runs `f` on the session's `P` processor, on its static channel or on a dynamic channel through [`SvcOverDvc`].
+///
+/// Returns `None` when neither is present, such as before the server opens the dynamic channel.
+/// The route carries the messages `f` produced to the server.
+#[cfg(any(feature = "clipboard", feature = "rdpdr"))]
+pub(crate) fn with_processor<P, T>(active_stage: &mut ActiveStage, f: impl FnOnce(&mut P) -> T) -> Option<(T, SvcRoute)>
+where
+    P: SvcClientProcessor + 'static,
+{
+    if let Some(processor) = active_stage.get_svc_processor_mut::<P>() {
+        let route = SvcRoute::Static(processor.channel_name());
+        return Some((f(processor), route));
+    }
+
+    let mut channel = active_stage.get_dvc_mut::<SvcOverDvc<P>>()?;
+    let route = SvcRoute::Dynamic(channel.channel_id());
+    Some((f(channel.processor_mut().processor_mut()), route))
+}
+
+/// Runs `f` on the session's RAIL processor.
+///
+/// The processor always lives on the `rail` static channel, but once the server confirmed the
+/// capabilities on the `Microsoft::Windows::RDS::RAIL` dynamic channel, its messages go there.
+pub(crate) fn with_rail<T>(
+    active_stage: &mut ActiveStage,
+    f: impl FnOnce(&mut RailClient) -> T,
+) -> Option<(T, SvcRoute)> {
+    #[cfg(feature = "rail-dvc")]
+    let dynamic = crate::rail_dvc::established_channel(active_stage);
+    #[cfg(not(feature = "rail-dvc"))]
+    let dynamic = None;
+
+    let processor = active_stage.get_svc_processor_mut::<RailClient>()?;
+    let route = match dynamic {
+        Some(channel_id) => SvcRoute::Dynamic(channel_id),
+        None => SvcRoute::Static(processor.channel_name()),
+    };
+    Some((f(processor), route))
+}
+
+/// Registers `first` on the dynamic channel `channel_name`, which then carries `P` instead of its static channel.
+///
+/// The first opening of the channel gets `first`; each later opening gets a new processor from `rebuild`,
+/// so that it starts a new session.
+/// Returns `first` back when the connector has no dynamic channel client.
+#[cfg(any(feature = "clipboard", feature = "rdpdr"))]
+pub(crate) fn attach_over_dvc<P>(
+    connector: &mut ClientConnector,
+    channel_name: &'static str,
+    first: P,
+    mut rebuild: impl FnMut() -> P + Send + 'static,
+) -> Result<(), P>
+where
+    P: SvcClientProcessor + 'static,
+{
+    let Some(drdynvc) = connector.get_static_channel_processor_mut::<DrdynvcClient>() else {
+        return Err(first);
+    };
+    let mut first = Some(first);
+    drdynvc.attach_dynamic_channel_factory(channel_name, move || {
+        SvcOverDvc::new(channel_name.to_owned(), first.take().unwrap_or_else(&mut rebuild))
+    });
+    Ok(())
+}
+
+/// Adds `outgoing` to the outputs and the dynamic channel batch of one session loop iteration.
+pub(crate) fn push(
+    outgoing: Option<Outgoing>,
+    outputs: &mut Vec<ActiveStageOutput>,
+    dvc_batch: &mut Option<DvcMessageBatch>,
+) {
+    match outgoing {
+        None => {}
+        Some(Outgoing::Frame(frame)) => outputs.push(ActiveStageOutput::ResponseFrame(frame)),
+        Some(Outgoing::Tunneled(batch)) if dvc_batch.is_none() => *dvc_batch = Some(batch),
+        Some(Outgoing::Tunneled(batch)) => {
+            // UNTESTED: an iteration carries one tunneled batch, so a second one for a tunneled channel
+            // is lost; this needs a resize and a tunneled RAIL dynamic channel in the same iteration.
+            warn!(
+                channel_id = batch.channel_id(),
+                "Dropping tunneled dynamic channel messages because the iteration already carries a batch"
+            );
+        }
+    }
+}
+
+/// A clipboard backend factory that the session and the `CLIPRDR_DVC` channel share.
+///
+/// The dynamic channel builds a backend each time the server opens it again, after the connector is built.
+#[cfg(feature = "clipboard")]
+#[derive(Clone)]
+pub(crate) struct SharedCliprdrFactory(Arc<Mutex<Box<dyn CliprdrBackendFactory + Send>>>);
+
+#[cfg(feature = "clipboard")]
+impl SharedCliprdrFactory {
+    pub(crate) fn new(factory: Box<dyn CliprdrBackendFactory + Send>) -> Self {
+        Self(Arc::new(Mutex::new(factory)))
+    }
+}
+
+#[cfg(feature = "clipboard")]
+impl CliprdrBackendFactory for SharedCliprdrFactory {
+    fn build_cliprdr_backend(&self) -> Box<dyn ironrdp_cliprdr::backend::CliprdrBackend> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .build_cliprdr_backend()
+    }
+}
+
+/// A device redirection backend factory that the session and the `RDPDR` dynamic channel share.
+///
+/// The dynamic channel builds a backend each time the server opens it again, after the connector is built.
+#[cfg(feature = "rdpdr")]
+#[derive(Clone)]
+pub(crate) struct SharedRdpdrFactory(Arc<Mutex<Box<dyn RdpdrBackendFactory + Send>>>);
+
+#[cfg(feature = "rdpdr")]
+impl SharedRdpdrFactory {
+    pub(crate) fn new(factory: Box<dyn RdpdrBackendFactory + Send>) -> Self {
+        Self(Arc::new(Mutex::new(factory)))
+    }
+}
+
+#[cfg(feature = "rdpdr")]
+impl RdpdrBackendFactory for SharedRdpdrFactory {
+    fn build_rdpdr_backend(&self) -> RdpdrBackendFactoryResult<RdpdrBackendProduct> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .build_rdpdr_backend()
+    }
+}

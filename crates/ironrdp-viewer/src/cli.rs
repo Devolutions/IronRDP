@@ -194,6 +194,24 @@ struct Args {
     #[clap(long, value_name = "PATH")]
     egfx_cache: Option<PathBuf>,
 
+    /// Carry the clipboard on the CLIPRDR_DVC dynamic channel instead of the cliprdr static channel,
+    /// like Windows App's EnableClipboardDVC
+    #[clap(long)]
+    clipboard_dvc: bool,
+
+    /// Carry device redirection on the RDPDR dynamic channel instead of the rdpdr static channel,
+    /// like Windows App's EnableRdpDrDVC
+    #[clap(long)]
+    rdpdr_dvc: bool,
+
+    /// In RemoteApp sessions, also listen for the Microsoft::Windows::RDS::RAIL dynamic channel
+    #[clap(long)]
+    rail_dvc: bool,
+
+    /// In RemoteApp sessions, listen for the Microsoft::Windows::RDS::RAILV2 dynamic channel, whose PDUs are only logged
+    #[clap(long)]
+    rail_v2_dvc: bool,
+
     /// The keyboard subtype (an original equipment manufacturer-dependent value)
     #[clap(long, default_value_t = 0)]
     keyboard_subtype: u32,
@@ -1017,6 +1035,11 @@ fn apply_cli_to_builder(
             _ => UdpVersion::V3,
         });
     }
+    builder = builder
+        .with_clipboard_dvc(args.clipboard_dvc)
+        .with_rdpdr_dvc(args.rdpdr_dvc)
+        .with_rail_dvc(args.rail_dvc)
+        .with_rail_v2_dvc(args.rail_v2_dvc);
     if let Some(enabled) = args.egfx {
         builder = builder.with_graphics_pipeline(enabled);
     }

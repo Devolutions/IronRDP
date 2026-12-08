@@ -13,6 +13,7 @@ mod network_characteristics;
 mod output_channel;
 mod rdstls_redirection;
 mod remote_guard;
+mod svc_over_dvc;
 mod telemetry;
 mod text_input;
 mod viewer_rail;

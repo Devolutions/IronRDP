@@ -105,11 +105,15 @@ entra-auth = [
     "dep:zeroize",
 ]
 
+# RemoteApp over the Microsoft::Windows::RDS::RAIL and RAILV2 dynamic channels, registered only when enabled in the configuration.
+rail-dvc = ["ironrdp-rail/dvc"]
+
 # WSLg's shared-memory RemoteApp windows (graphics redirection); Windows only.
 wslg = ["dep:ironrdp-gfxredir", "dep:windows"]
 
 all = [
     "wslg",
+    "rail-dvc",
     "sound",
     "clipboard",
     "rdpdr",

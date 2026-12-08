@@ -36,7 +36,7 @@ ironrdp-async.path = "../ironrdp-async"
 ironrdp-agent.path = "../ironrdp-agent"
 ironrdp-daemon.path = "../ironrdp-daemon"
 ironrdp-bulk.path = "../ironrdp-bulk"
-ironrdp-client = { path = "../ironrdp-client", features = ["__test", "camera", "cloud", "core-input", "entra-auth", "gateway", "multipoint", "rustls", "sound", "telemetry", "text-input", "udp", "usb", "video", "wslg"] }
+ironrdp-client = { path = "../ironrdp-client", features = ["__test", "camera", "clipboard", "cloud", "core-input", "entra-auth", "gateway", "multipoint", "rail-dvc", "rdpdr", "rustls", "sound", "telemetry", "text-input", "udp", "usb", "video", "wslg"] }
 ironrdp-connector = { path = "../ironrdp-connector", features = ["__test"] }
 ironrdp-core.path = "../ironrdp-core"
 ironrdp-dvc.path = "../ironrdp-dvc"
@@ -48,6 +48,7 @@ ironrdp-input.path = "../ironrdp-input"
 ironrdp-mstsgu.path = "../ironrdp-mstsgu"
 ironrdp-pdu.path = "../ironrdp-pdu"
 ironrdp-propertyset.path = "../ironrdp-propertyset"
+ironrdp-rail.path = "../ironrdp-rail"
 ironrdp-rdpadrv.path = "../ironrdp-rdpadrv"
 ironrdp-rdpdr.path = "../ironrdp-rdpdr"
 ironrdp-rdpeai.path = "../ironrdp-rdpeai"
