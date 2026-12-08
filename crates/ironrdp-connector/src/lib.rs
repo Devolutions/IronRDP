@@ -33,6 +33,7 @@ use ironrdp_pdu::rdp::client_info::{self, PerformanceFlags, TimezoneInfo};
 use ironrdp_pdu::x224::X224;
 use ironrdp_pdu::{PduHint, gcc, x224};
 pub use sspi;
+use zeroize::Zeroize as _;
 
 pub use self::channel_connection::{ChannelConnectionSequence, ChannelConnectionState};
 pub use self::connection::{
@@ -131,6 +132,7 @@ pub struct SmartCardIdentity {
 #[derive(Clone)]
 pub enum SmartCardKey {
     /// DER-encoded RSA 2048-bit private key, signed with by an emulated card.
+    /// The buffer is zeroized on drop.
     ///
     /// INVARIANT: `Debug` output reports only the key length, never raw bytes.
     Emulated(Vec<u8>),
@@ -144,6 +146,16 @@ impl fmt::Debug for SmartCardKey {
         match self {
             Self::Emulated(key) => f.debug_struct("Emulated").field("len", &key.len()).finish(),
             Self::Device(backend) => f.debug_tuple("Device").field(backend).finish(),
+        }
+    }
+}
+
+impl Drop for SmartCardKey {
+    fn drop(&mut self) {
+        if let Self::Emulated(key) = self {
+            // UNTESTED: Keep the optimizer-resistant wipe so freed allocations do not retain key bytes.
+            // Check that every owned emulated key buffer still reaches this wipe when changing ownership.
+            key.zeroize();
         }
     }
 }
