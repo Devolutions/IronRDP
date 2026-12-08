@@ -1,0 +1,167 @@
+//! Drawing orders ([MS-RDPEGDI] 2.2.2).
+//!
+//! Primary orders are delta-encoded against the previous order of the same type, so they
+//! are decoded with an [`OrderDecoder`] that lives as long as the connection.
+//!
+//! [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
+
+mod altsec;
+mod fields;
+mod limits;
+mod primary;
+mod secondary;
+
+use ironrdp_core::{DecodeResult, ReadCursor, ensure_size, invalid_field_err};
+
+pub use self::altsec::{AltSecOrder, CreateOffscreenBitmap, FrameMarkerAction, SCREEN_BITMAP_SURFACE};
+pub use self::fields::{Brush, BrushStyle, DeltaPoint, DeltaRectangle};
+pub use self::limits::ClientCacheLimits;
+pub use self::primary::{
+    Bounds, DrawNineGrid, DstBlt, EllipseCb, EllipseSc, FastGlyph, FastGlyphData, FastIndex, Glyph, GlyphIndex, LineTo,
+    Mem3Blt, MemBlt, MultiDrawNineGrid, MultiDstBlt, MultiOpaqueRect, MultiPatBlt, MultiScrBlt, OpaqueRect, PatBlt,
+    PolygonCb, PolygonSc, Polyline, PrimaryOrder, SaveBitmap, ScrBlt,
+};
+pub use self::secondary::{
+    BITMAP_CACHE_WAITING_LIST_INDEX, BitmapDataEx, CacheBitmap, CacheBitmapV2, CacheBitmapV3, CacheBrush,
+    CacheColorTable, CacheGlyph, CachedGlyph, SecondaryOrder,
+};
+
+const TS_STANDARD: u8 = 0x01;
+const TS_SECONDARY: u8 = 0x02;
+const TS_BOUNDS: u8 = 0x04;
+const TS_TYPE_CHANGE: u8 = 0x08;
+const TS_DELTA_COORDINATES: u8 = 0x10;
+const TS_ZERO_BOUNDS_DELTAS: u8 = 0x20;
+const TS_ZERO_FIELD_BYTE_BIT0: u8 = 0x40;
+const TS_ZERO_FIELD_BYTE_BIT1: u8 = 0x80;
+
+/// One decoded drawing order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DrawingOrder {
+    /// A primary order, with the clipping bounds that apply to it (`None` means no clipping).
+    Primary {
+        bounds: Option<Bounds>,
+        order: PrimaryOrder,
+    },
+    Secondary(SecondaryOrder),
+    AltSec(AltSecOrder),
+}
+
+/// Decodes drawing orders, keeping the state primary orders are delta-encoded against.
+///
+/// Use one decoder per connection and feed it every Orders update in the order received.
+#[derive(Debug, Clone, Default)]
+pub struct OrderDecoder {
+    primary: primary::PrimaryOrderState,
+    glyph_v2: bool,
+}
+
+impl OrderDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Selects the Cache Glyph revision: revision 2 is used when the client advertised
+    /// `GLYPH_SUPPORT_ENCODE` in its Glyph Cache Capability Set.
+    #[must_use]
+    pub fn with_glyph_v2(mut self, glyph_v2: bool) -> Self {
+        self.glyph_v2 = glyph_v2;
+        self
+    }
+
+    /// Forgets all primary order state, as required after a Deactivation-Reactivation Sequence.
+    pub fn reset(&mut self) {
+        self.primary = primary::PrimaryOrderState::default();
+    }
+
+    /// Decodes one drawing order starting at its `controlFlags` byte.
+    pub fn decode_order(&mut self, src: &mut ReadCursor<'_>) -> DecodeResult<DrawingOrder> {
+        let Some(&control_flags) = src.remaining().first() else {
+            return Err(invalid_field_err!("controlFlags", "missing order header"));
+        };
+
+        if control_flags & TS_STANDARD == 0 {
+            return Ok(DrawingOrder::AltSec(altsec::decode(src)?));
+        }
+        src.advance(1);
+
+        if control_flags & TS_SECONDARY != 0 {
+            return self.decode_secondary(src).map(DrawingOrder::Secondary);
+        }
+
+        self.decode_primary(src, control_flags)
+    }
+
+    /// Decodes the body of a slow-path Orders update, after its `updateType` field
+    /// ([MS-RDPEGDI] 2.2.2.1).
+    pub fn decode_slow_path_update(&mut self, src: &mut ReadCursor<'_>) -> DecodeResult<Vec<DrawingOrder>> {
+        ensure_size!(in: src, size: 2 /* pad2OctetsA */ + 2 /* numberOrders */ + 2 /* pad2OctetsB */);
+        src.advance(2);
+        let count = usize::from(src.read_u16());
+        src.advance(2);
+        self.decode_orders(src, count)
+    }
+
+    /// Decodes the body of a fast-path Orders update ([MS-RDPEGDI] 2.2.2.2).
+    pub fn decode_fast_path_update(&mut self, src: &mut ReadCursor<'_>) -> DecodeResult<Vec<DrawingOrder>> {
+        ensure_size!(in: src, size: 2 /* numberOrders */);
+        let count = usize::from(src.read_u16());
+        self.decode_orders(src, count)
+    }
+
+    fn decode_orders(&mut self, src: &mut ReadCursor<'_>, count: usize) -> DecodeResult<Vec<DrawingOrder>> {
+        // Every order is at least one byte; do not trust the count for the allocation.
+        let mut orders = Vec::with_capacity(count.min(src.len()));
+        for _ in 0..count {
+            orders.push(self.decode_order(src)?);
+        }
+        Ok(orders)
+    }
+
+    fn decode_primary(&mut self, src: &mut ReadCursor<'_>, control_flags: u8) -> DecodeResult<DrawingOrder> {
+        if control_flags & TS_TYPE_CHANGE != 0 {
+            self.primary.order_type = fields::read_u8(src)?;
+        }
+        let order_type = self.primary.order_type;
+        let Some(mut field_bytes) = primary::field_bytes(order_type) else {
+            return Err(invalid_field_err!("orderType", "unknown primary drawing order"));
+        };
+
+        if control_flags & TS_ZERO_FIELD_BYTE_BIT0 != 0 {
+            field_bytes = field_bytes.saturating_sub(1);
+        }
+        if control_flags & TS_ZERO_FIELD_BYTE_BIT1 != 0 {
+            field_bytes = field_bytes.saturating_sub(2);
+        }
+        let mut field_flags = 0u32;
+        for (index, byte) in fields::read_bytes(src, field_bytes)?.iter().enumerate() {
+            field_flags |= u32::from(*byte) << (index * 8);
+        }
+
+        let bounds = if control_flags & TS_BOUNDS != 0 {
+            if control_flags & TS_ZERO_BOUNDS_DELTAS == 0 {
+                self.primary.bounds.read(src)?;
+            }
+            Some(self.primary.bounds)
+        } else {
+            None
+        };
+
+        let delta = control_flags & TS_DELTA_COORDINATES != 0;
+        let order = self.primary.decode_fields(src, field_flags, delta)?;
+        Ok(DrawingOrder::Primary { bounds, order })
+    }
+
+    fn decode_secondary(&mut self, src: &mut ReadCursor<'_>) -> DecodeResult<SecondaryOrder> {
+        ensure_size!(in: src, size: 2 /* orderLength */ + 2 /* extraFlags */ + 1 /* orderType */);
+        let order_length = src.read_i16();
+        let extra_flags = src.read_u16();
+        let order_type = src.read_u8();
+
+        // orderLength is the order size minus 13; six header bytes are already read.
+        let body_length = usize::try_from(i32::from(order_length) + 7)
+            .map_err(|_| invalid_field_err!("orderLength", "negative secondary order length"))?;
+        let mut body = ReadCursor::new(fields::read_bytes(src, body_length)?);
+        secondary::decode(&mut body, order_type, extra_flags, self.glyph_v2)
+    }
+}

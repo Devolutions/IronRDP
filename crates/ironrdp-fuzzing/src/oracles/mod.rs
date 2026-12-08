@@ -2013,3 +2013,27 @@ pub fn nscodec_decode(data: &[u8]) {
         assert_eq!(pixels.len(), usize::from(width) * usize::from(height) * 4);
     }
 }
+
+/// Drawing order oracle ([MS-RDPEGDI] 2.2.2).
+///
+/// The first byte picks the framing (slow-path or Fast-Path Orders update) and the glyph cache
+/// level, which changes how Cache Glyph orders decode. The rest is an orders update; one decoder
+/// then reads it a second time, so orders decode against the primary-order state the first pass
+/// left behind, as consecutive updates do.
+pub fn drawing_orders_decode(data: &[u8]) {
+    use ironrdp_core::ReadCursor;
+    use ironrdp_pdu::orders::OrderDecoder;
+
+    let Some((&selector, update)) = data.split_first() else {
+        return;
+    };
+    let mut decoder = OrderDecoder::new().with_glyph_v2(selector & 0x02 != 0);
+    for _ in 0..2 {
+        let mut src = ReadCursor::new(update);
+        let _ = if selector & 0x01 == 0 {
+            decoder.decode_slow_path_update(&mut src)
+        } else {
+            decoder.decode_fast_path_update(&mut src)
+        };
+    }
+}
