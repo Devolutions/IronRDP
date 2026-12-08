@@ -48,6 +48,7 @@ fn decode_order_header(
     ensure_size!(ctx: ctx, in: src, size: ORDER_HDR_SIZE);
     let start = src.pos();
 
+    // `unexpected_message_type_err!` carries an 8-bit type, and ORDER_HDR `Type` is 16 bits wide.
     if src.read_u16() != order_type {
         return Err(invalid_field_err!(ctx, "Type", "unexpected order type", in: src));
     }
@@ -108,20 +109,23 @@ impl core::error::Error for StringTooLongError {}
 ///
 /// The decoder keeps the characters preceding the first null, and replaces unpaired surrogates with U+FFFD.
 ///
-/// [2.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/
+/// [2.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/535f5fcf-ad94-488b-a158-91baa6bf4f7f
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct UnicodeString {
+    /// INVARIANT: `value` has at most `UnicodeString::MAX_LEN` UTF-16 code units.
     value: String,
-    /// Number of UTF-16 code units in `value`.
-    ///
-    /// INVARIANT: `usize::from(cch) <= UnicodeString::MAX_LEN`
-    cch: u16,
 }
 
 impl UnicodeString {
     const NAME: &'static str = "UNICODE_STRING";
 
     /// Largest `cchString` value, in UTF-16 code units.
+    ///
+    /// [MS-RDPEMC] section 2.2.2 says that `cchString` "MUST NOT exceed 1,024".
+    /// A received string over this limit fails to decode, and so does the whole channel message that holds it
+    /// (see [`decode_orders`]).
+    ///
+    /// [MS-RDPEMC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/535f5fcf-ad94-488b-a158-91baa6bf4f7f
     pub const MAX_LEN: usize = 1024;
 
     /// Wraps `value`, which must have at most [`Self::MAX_LEN`] UTF-16 code units.
@@ -130,8 +134,7 @@ impl UnicodeString {
         if Self::MAX_LEN < len {
             return Err(StringTooLongError { len });
         }
-        let cch = u16::try_from(len).map_err(|_| StringTooLongError { len })?;
-        Ok(Self { value, cch })
+        Ok(Self { value })
     }
 
     pub fn as_str(&self) -> &str {
@@ -142,9 +145,11 @@ impl UnicodeString {
         self.value
     }
 
-    /// Number of UTF-16 code units the string occupies on the wire.
+    /// Number of UTF-16 code units in the string, which is the `cchString` it encodes with.
+    ///
+    /// A decoded string ends before the first null character, so this can be smaller than the `cchString` received.
     pub fn len_utf16(&self) -> usize {
-        usize::from(self.cch)
+        self.value.encode_utf16().count()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -177,7 +182,8 @@ impl TryFrom<&str> for UnicodeString {
 impl Encode for UnicodeString {
     fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         ensure_size!(in: dst, size: self.size());
-        dst.write_u16(self.cch);
+        let cch: u16 = cast_length!(Self::NAME, "cchString", self.len_utf16(), in: dst)?;
+        dst.write_u16(cch);
         for unit in self.value.encode_utf16() {
             dst.write_u16(unit);
         }
@@ -189,7 +195,7 @@ impl Encode for UnicodeString {
     }
 
     fn size(&self) -> usize {
-        2 /* cchString */ + 2 * usize::from(self.cch) /* String */
+        2 /* cchString */ + 2 * self.len_utf16() /* String */
     }
 }
 
@@ -213,17 +219,17 @@ impl<'de> Decode<'de> for UnicodeString {
             .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
             .collect();
 
-        // Each replaced unpaired surrogate is one code unit, so the length never grows past `cch`.
-        let len = value.encode_utf16().count();
-        let cch =
-            u16::try_from(len).map_err(|_| invalid_field_err!(Self::NAME, "String", "string too long", in: src))?;
-
-        Ok(Self { value, cch })
+        // The string has at most `cch` code units: decoding stops at the first null, and each unpaired surrogate is
+        // replaced with one code unit.
+        Ok(Self { value })
     }
 }
 
-/// Decodes the trailing UNICODE_STRING of an order, which Windows treats as optional when no byte is left for it.
-fn decode_optional_name(src: &mut ReadCursor<'_>, end: usize) -> DecodeResult<UnicodeString> {
+/// Decodes the `Name` of an Application-Created order, which Windows lets the sharing manager omit ([MS-RDPEMC]
+/// section 3.2.5.1.1, note 10): an order with no byte left for it gets an empty name.
+///
+/// [MS-RDPEMC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/82654f59-573e-48d9-b030-9dbce4bdc95c
+fn decode_optional_application_name(src: &mut ReadCursor<'_>, end: usize) -> DecodeResult<UnicodeString> {
     if src.pos() == end {
         Ok(UnicodeString::default())
     } else {
@@ -300,7 +306,7 @@ impl DisconnectType {
 /// The Filter-Updated PDU (OD_FILTER_STATE_UPDATED) is used to inform the participants whether application
 /// filtering is enabled.
 ///
-/// [2.2.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/
+/// [2.2.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/b4cac961-e3f7-4678-9a61-3a4ac056bfba
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FilterStateUpdatedPdu {
     pub flags: FilterFlags,
@@ -344,7 +350,7 @@ impl<'de> Decode<'de> for FilterStateUpdatedPdu {
 ///
 /// A missing `Name` decodes as an empty string, as Windows does not require it.
 ///
-/// [2.2.3.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/
+/// [2.2.3.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/e2885915-d76a-4852-bccb-c9efcc90f1d6
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplicationCreatedPdu {
     pub flags: ApplicationFlags,
@@ -380,7 +386,7 @@ impl<'de> Decode<'de> for ApplicationCreatedPdu {
         let end = decode_order_header(src, Self::NAME, ODTYPE_APP_CREATED, Self::FIXED_PART_SIZE)?;
         let flags = ApplicationFlags::from_bits_retain(src.read_u16());
         let app_id = src.read_u32();
-        let name = decode_optional_name(src, end)?;
+        let name = decode_optional_application_name(src, end)?;
         finish_order(src, Self::NAME, end)?;
         Ok(Self { flags, app_id, name })
     }
@@ -391,7 +397,7 @@ impl<'de> Decode<'de> for ApplicationCreatedPdu {
 /// The Application-Removed PDU (OD_APP_REMOVED) is sent by the sharing manager to notify participants that an
 /// application MUST be removed from their application lists.
 ///
-/// [2.2.3.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/
+/// [2.2.3.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/f2fef032-c79a-4ac1-91d2-b7c89103ec25
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ApplicationRemovedPdu {
     pub app_id: u32,
@@ -433,9 +439,7 @@ impl<'de> Decode<'de> for ApplicationRemovedPdu {
 /// The Window-Created PDU (OD_WND_CREATED) is sent by the sharing manager to notify participants that a window was
 /// created or updated.
 ///
-/// A missing `Name` decodes as an empty string, as Windows does not require it.
-///
-/// [2.2.3.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/
+/// [2.2.3.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/a5c378c8-5800-42b1-a65a-7b9edee323e5
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowCreatedPdu {
     pub flags: WindowFlags,
@@ -447,6 +451,11 @@ pub struct WindowCreatedPdu {
 impl WindowCreatedPdu {
     const NAME: &'static str = "OD_WND_CREATED";
     const FIXED_PART_SIZE: usize = ORDER_HDR_SIZE + 2 /* Flags */ + 4 /* AppId */ + 4 /* WndId */;
+    /// Unlike the application name, `Name` is required ([MS-RDPEMC] section 3.2.5.1.4), so the order must hold at
+    /// least its `cchString`.
+    ///
+    /// [MS-RDPEMC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/215fd7fd-0360-4759-b197-31cd2187d68e
+    const MIN_SIZE: usize = Self::FIXED_PART_SIZE + 2 /* cchString */;
 }
 
 impl Encode for WindowCreatedPdu {
@@ -470,11 +479,11 @@ impl Encode for WindowCreatedPdu {
 
 impl<'de> Decode<'de> for WindowCreatedPdu {
     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
-        let end = decode_order_header(src, Self::NAME, ODTYPE_WND_CREATED, Self::FIXED_PART_SIZE)?;
+        let end = decode_order_header(src, Self::NAME, ODTYPE_WND_CREATED, Self::MIN_SIZE)?;
         let flags = WindowFlags::from_bits_retain(src.read_u16());
         let app_id = src.read_u32();
         let wnd_id = src.read_u32();
-        let name = decode_optional_name(src, end)?;
+        let name = UnicodeString::decode(src)?;
         finish_order(src, Self::NAME, end)?;
         Ok(Self {
             flags,
@@ -536,7 +545,7 @@ id_order! {
     /// The Window-Removed PDU (OD_WND_REMOVED) is sent by the sharing manager to notify participants that a window
     /// SHOULD be removed from their window lists.
     ///
-    /// [2.2.3.5]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/
+    /// [2.2.3.5]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/27e8da01-3bc7-446d-8552-4cef065ea339
     WindowRemovedPdu, wnd_id, ODTYPE_WND_REMOVED, "OD_WND_REMOVED"
 }
 
@@ -546,7 +555,7 @@ id_order! {
     /// The Show Window PDU (OD_WND_SHOW) is sent by a participant to request that the sharing manager display one of
     /// the shared windows.
     ///
-    /// [2.2.3.6]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/
+    /// [2.2.3.6]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/e0b5851f-1261-4812-80c4-435bc115fa93
     ShowWindowPdu, wnd_id, ODTYPE_WND_SHOW, "OD_WND_SHOW"
 }
 
@@ -557,7 +566,7 @@ id_order! {
 ///
 /// `right` and `bottom` are inclusive bounds.
 ///
-/// [2.2.3.7]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/
+/// [2.2.3.7]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/c104324a-2fc4-4344-ba7f-76d6f7fb5ec8
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowRegionUpdatePdu {
     pub left: u32,
@@ -614,7 +623,7 @@ impl<'de> Decode<'de> for WindowRegionUpdatePdu {
 /// new participant is now receiving the shared desktop. It is also used to notify participants when the control
 /// level of a participant has changed.
 ///
-/// [2.2.4.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/
+/// [2.2.4.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/3238796a-7424-4023-bcf0-36e2008bb0f4
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParticipantCreatedPdu {
     pub participant_id: u32,
@@ -626,10 +635,10 @@ pub struct ParticipantCreatedPdu {
 impl ParticipantCreatedPdu {
     const NAME: &'static str = "OD_PARTICIPANT_CREATED";
     const FIXED_PART_SIZE: usize = ORDER_HDR_SIZE + 4 /* ParticipantId */ + 4 /* GroupId */ + 2 /* Flags */;
-    /// Unlike the application and window names, `FriendlyName` is required ([MS-RDPEMC] 3.2.5.2.1), so the
-    /// order must hold at least its `cchString`.
+    /// Unlike the application name, `FriendlyName` is required ([MS-RDPEMC] section 3.2.5.2.1), so the order must
+    /// hold at least its `cchString`.
     ///
-    /// [MS-RDPEMC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/
+    /// [MS-RDPEMC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/1d6d3484-0eff-44fa-9a4e-2ad6e1391c45
     const MIN_SIZE: usize = Self::FIXED_PART_SIZE + 2 /* cchString */;
 }
 
@@ -674,7 +683,7 @@ impl<'de> Decode<'de> for ParticipantCreatedPdu {
 /// The Participant-Removed PDU (OD_PARTICIPANT_REMOVED) is used by the sharing manager to inform the participants
 /// that a participant SHOULD be removed from the participant list.
 ///
-/// [2.2.4.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/
+/// [2.2.4.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/ea5eecb5-a066-40c9-8e95-571b7a14f4d6
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParticipantRemovedPdu {
     pub participant_id: u32,
@@ -727,7 +736,7 @@ impl<'de> Decode<'de> for ParticipantRemovedPdu {
 /// The Change Participant Control Level PDU (OD_PARTICIPANT_CTRL_CHANGE) is sent by a participant to request a
 /// different control level.
 ///
-/// [2.2.4.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/
+/// [2.2.4.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/81a28a21-2d3a-44b2-90d7-77564903c079
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChangeParticipantControlLevelPdu {
     pub flags: ControlLevelFlags,
@@ -773,7 +782,7 @@ impl<'de> Decode<'de> for ChangeParticipantControlLevelPdu {
 /// manager to specify a reason for which the participant control level change request was either accepted or
 /// rejected.
 ///
-/// [2.2.4.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/
+/// [2.2.4.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/1efc510e-c32b-44b1-a20e-75d3f1381bb8
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChangeParticipantControlLevelResponsePdu {
     pub flags: ControlLevelFlags,
@@ -871,7 +880,7 @@ empty_order! {
     /// The Graphics Stream-Paused PDU (OD_GRAPHICS_STREAM_PAUSED) is used by the sharing manager to inform the
     /// participants that sharing is suspended.
     ///
-    /// [2.2.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/
+    /// [2.2.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/a7739c26-1dc5-4fa6-9866-73c52d3dfd4b
     GraphicsStreamPausedPdu, ODTYPE_GRAPHICS_STREAM_PAUSED, "OD_GRAPHICS_STREAM_PAUSED"
 }
 
@@ -881,7 +890,7 @@ empty_order! {
     /// The Graphics Stream-Resumed PDU (OD_GRAPHICS_STREAM_RESUMED) is used by the sharing manager to inform the
     /// participants that desktop sharing has resumed.
     ///
-    /// [2.2.5.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/
+    /// [2.2.5.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/24db24f9-0faf-4e1a-8363-0de71fcf44cb
     GraphicsStreamResumedPdu, ODTYPE_GRAPHICS_STREAM_RESUMED, "OD_GRAPHICS_STREAM_RESUMED"
 }
 
@@ -889,7 +898,7 @@ empty_order! {
 ///
 /// [MS-RDPEMC] section 1.7 lets either side add optional orders, and receivers ignore unknown types.
 ///
-/// [MS-RDPEMC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/
+/// [MS-RDPEMC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/fdf3a1e9-a5a2-4080-966f-1f6f2a4532b8
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnknownOrder {
     pub order_type: u16,
@@ -929,66 +938,73 @@ impl<'de> Decode<'de> for UnknownOrder {
     }
 }
 
-/// Any order of the multiparty virtual channel.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EncomspOrder {
-    FilterStateUpdated(FilterStateUpdatedPdu),
-    ApplicationCreated(ApplicationCreatedPdu),
-    ApplicationRemoved(ApplicationRemovedPdu),
-    WindowCreated(WindowCreatedPdu),
-    WindowRemoved(WindowRemovedPdu),
-    ShowWindow(ShowWindowPdu),
-    WindowRegionUpdate(WindowRegionUpdatePdu),
-    ParticipantCreated(ParticipantCreatedPdu),
-    ParticipantRemoved(ParticipantRemovedPdu),
-    ChangeParticipantControlLevel(ChangeParticipantControlLevelPdu),
-    ChangeParticipantControlLevelResponse(ChangeParticipantControlLevelResponsePdu),
-    GraphicsStreamPaused(GraphicsStreamPausedPdu),
-    GraphicsStreamResumed(GraphicsStreamResumedPdu),
-    Unknown(UnknownOrder),
+/// Declares [`EncomspOrder`] from one list of `Variant(Type) = ORDER_HDR type` entries, with its order type
+/// mapping, encoding, decoding dispatch and `From` conversions.
+macro_rules! encomsp_orders {
+    ($($variant:ident($ty:ty) = $order_type:ident),+ $(,)?) => {
+        /// Any order of the multiparty virtual channel.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub enum EncomspOrder {
+            $($variant($ty),)+
+            Unknown(UnknownOrder),
+        }
+
+        impl EncomspOrder {
+            /// The ORDER_HDR `Type` value of this order.
+            pub fn order_type(&self) -> u16 {
+                match self {
+                    $(Self::$variant(_) => $order_type,)+
+                    Self::Unknown(order) => order.order_type,
+                }
+            }
+
+            fn as_encode(&self) -> &dyn Encode {
+                match self {
+                    $(Self::$variant(pdu) => pdu,)+
+                    Self::Unknown(order) => order,
+                }
+            }
+
+            /// Decodes the order of type `order_type` that starts at `src`.
+            fn decode_as(src: &mut ReadCursor<'_>, order_type: u16) -> DecodeResult<Self> {
+                let order = match order_type {
+                    $($order_type => Self::$variant(<$ty>::decode(src)?),)+
+                    _ => Self::Unknown(UnknownOrder::decode(src)?),
+                };
+                Ok(order)
+            }
+        }
+
+        $(
+            impl From<$ty> for EncomspOrder {
+                fn from(pdu: $ty) -> Self {
+                    Self::$variant(pdu)
+                }
+            }
+
+            impl SvcEncode for $ty {}
+        )+
+    };
+}
+
+encomsp_orders! {
+    FilterStateUpdated(FilterStateUpdatedPdu) = ODTYPE_FILTER_STATE_UPDATED,
+    ApplicationCreated(ApplicationCreatedPdu) = ODTYPE_APP_CREATED,
+    ApplicationRemoved(ApplicationRemovedPdu) = ODTYPE_APP_REMOVED,
+    WindowCreated(WindowCreatedPdu) = ODTYPE_WND_CREATED,
+    WindowRemoved(WindowRemovedPdu) = ODTYPE_WND_REMOVED,
+    ShowWindow(ShowWindowPdu) = ODTYPE_WND_SHOW,
+    WindowRegionUpdate(WindowRegionUpdatePdu) = ODTYPE_WND_REGION_UPDATE,
+    ParticipantCreated(ParticipantCreatedPdu) = ODTYPE_PARTICIPANT_CREATED,
+    ParticipantRemoved(ParticipantRemovedPdu) = ODTYPE_PARTICIPANT_REMOVED,
+    ChangeParticipantControlLevel(ChangeParticipantControlLevelPdu) = ODTYPE_PARTICIPANT_CTRL_CHANGED,
+    ChangeParticipantControlLevelResponse(ChangeParticipantControlLevelResponsePdu) = ODTYPE_PARTICIPANT_CTRL_CHANGE_RESPONSE,
+    GraphicsStreamPaused(GraphicsStreamPausedPdu) = ODTYPE_GRAPHICS_STREAM_PAUSED,
+    GraphicsStreamResumed(GraphicsStreamResumedPdu) = ODTYPE_GRAPHICS_STREAM_RESUMED,
 }
 
 impl EncomspOrder {
     const NAME: &'static str = "EncomspOrder";
-
-    /// The ORDER_HDR `Type` value of this order.
-    pub fn order_type(&self) -> u16 {
-        match self {
-            Self::FilterStateUpdated(_) => ODTYPE_FILTER_STATE_UPDATED,
-            Self::ApplicationCreated(_) => ODTYPE_APP_CREATED,
-            Self::ApplicationRemoved(_) => ODTYPE_APP_REMOVED,
-            Self::WindowCreated(_) => ODTYPE_WND_CREATED,
-            Self::WindowRemoved(_) => ODTYPE_WND_REMOVED,
-            Self::ShowWindow(_) => ODTYPE_WND_SHOW,
-            Self::WindowRegionUpdate(_) => ODTYPE_WND_REGION_UPDATE,
-            Self::ParticipantCreated(_) => ODTYPE_PARTICIPANT_CREATED,
-            Self::ParticipantRemoved(_) => ODTYPE_PARTICIPANT_REMOVED,
-            Self::ChangeParticipantControlLevel(_) => ODTYPE_PARTICIPANT_CTRL_CHANGED,
-            Self::ChangeParticipantControlLevelResponse(_) => ODTYPE_PARTICIPANT_CTRL_CHANGE_RESPONSE,
-            Self::GraphicsStreamPaused(_) => ODTYPE_GRAPHICS_STREAM_PAUSED,
-            Self::GraphicsStreamResumed(_) => ODTYPE_GRAPHICS_STREAM_RESUMED,
-            Self::Unknown(order) => order.order_type,
-        }
-    }
-
-    fn as_encode(&self) -> &dyn Encode {
-        match self {
-            Self::FilterStateUpdated(pdu) => pdu,
-            Self::ApplicationCreated(pdu) => pdu,
-            Self::ApplicationRemoved(pdu) => pdu,
-            Self::WindowCreated(pdu) => pdu,
-            Self::WindowRemoved(pdu) => pdu,
-            Self::ShowWindow(pdu) => pdu,
-            Self::WindowRegionUpdate(pdu) => pdu,
-            Self::ParticipantCreated(pdu) => pdu,
-            Self::ParticipantRemoved(pdu) => pdu,
-            Self::ChangeParticipantControlLevel(pdu) => pdu,
-            Self::ChangeParticipantControlLevelResponse(pdu) => pdu,
-            Self::GraphicsStreamPaused(pdu) => pdu,
-            Self::GraphicsStreamResumed(pdu) => pdu,
-            Self::Unknown(order) => order,
-        }
-    }
 }
 
 impl Encode for EncomspOrder {
@@ -1009,60 +1025,18 @@ impl<'de> Decode<'de> for EncomspOrder {
     /// Decodes one order; an order of unknown type decodes as [`EncomspOrder::Unknown`].
     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
         ensure_size!(ctx: Self::NAME, in: src, size: ORDER_HDR_SIZE);
-        let order = match src.peek_u16() {
-            ODTYPE_FILTER_STATE_UPDATED => Self::FilterStateUpdated(FilterStateUpdatedPdu::decode(src)?),
-            ODTYPE_APP_REMOVED => Self::ApplicationRemoved(ApplicationRemovedPdu::decode(src)?),
-            ODTYPE_APP_CREATED => Self::ApplicationCreated(ApplicationCreatedPdu::decode(src)?),
-            ODTYPE_WND_REMOVED => Self::WindowRemoved(WindowRemovedPdu::decode(src)?),
-            ODTYPE_WND_CREATED => Self::WindowCreated(WindowCreatedPdu::decode(src)?),
-            ODTYPE_WND_SHOW => Self::ShowWindow(ShowWindowPdu::decode(src)?),
-            ODTYPE_PARTICIPANT_REMOVED => Self::ParticipantRemoved(ParticipantRemovedPdu::decode(src)?),
-            ODTYPE_PARTICIPANT_CREATED => Self::ParticipantCreated(ParticipantCreatedPdu::decode(src)?),
-            ODTYPE_PARTICIPANT_CTRL_CHANGED => {
-                Self::ChangeParticipantControlLevel(ChangeParticipantControlLevelPdu::decode(src)?)
-            }
-            ODTYPE_GRAPHICS_STREAM_PAUSED => Self::GraphicsStreamPaused(GraphicsStreamPausedPdu::decode(src)?),
-            ODTYPE_GRAPHICS_STREAM_RESUMED => Self::GraphicsStreamResumed(GraphicsStreamResumedPdu::decode(src)?),
-            ODTYPE_WND_REGION_UPDATE => Self::WindowRegionUpdate(WindowRegionUpdatePdu::decode(src)?),
-            ODTYPE_PARTICIPANT_CTRL_CHANGE_RESPONSE => {
-                Self::ChangeParticipantControlLevelResponse(ChangeParticipantControlLevelResponsePdu::decode(src)?)
-            }
-            _ => Self::Unknown(UnknownOrder::decode(src)?),
-        };
-        Ok(order)
+        let order_type = src.peek_u16();
+        Self::decode_as(src, order_type)
     }
 }
 
-macro_rules! impl_from_pdu {
-    ($($variant:ident($ty:ty)),+ $(,)?) => {
-        $(
-            impl From<$ty> for EncomspOrder {
-                fn from(pdu: $ty) -> Self {
-                    Self::$variant(pdu)
-                }
-            }
-
-            impl SvcEncode for $ty {}
-        )+
-    };
+impl From<UnknownOrder> for EncomspOrder {
+    fn from(order: UnknownOrder) -> Self {
+        Self::Unknown(order)
+    }
 }
 
-impl_from_pdu! {
-    FilterStateUpdated(FilterStateUpdatedPdu),
-    ApplicationCreated(ApplicationCreatedPdu),
-    ApplicationRemoved(ApplicationRemovedPdu),
-    WindowCreated(WindowCreatedPdu),
-    WindowRemoved(WindowRemovedPdu),
-    ShowWindow(ShowWindowPdu),
-    WindowRegionUpdate(WindowRegionUpdatePdu),
-    ParticipantCreated(ParticipantCreatedPdu),
-    ParticipantRemoved(ParticipantRemovedPdu),
-    ChangeParticipantControlLevel(ChangeParticipantControlLevelPdu),
-    ChangeParticipantControlLevelResponse(ChangeParticipantControlLevelResponsePdu),
-    GraphicsStreamPaused(GraphicsStreamPausedPdu),
-    GraphicsStreamResumed(GraphicsStreamResumedPdu),
-    Unknown(UnknownOrder),
-}
+impl SvcEncode for UnknownOrder {}
 
 impl SvcEncode for EncomspOrder {}
 
@@ -1070,7 +1044,7 @@ impl SvcEncode for EncomspOrder {}
 ///
 /// Decoding consumes the whole input and fails if any order is malformed.
 ///
-/// [MS-RDPEMC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/
+/// [MS-RDPEMC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/17889b24-680b-45a6-815b-5f686e80e4db
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OrderBatch {
     pub orders: Vec<EncomspOrder>,
@@ -1111,6 +1085,9 @@ impl<'de> Decode<'de> for OrderBatch {
 impl SvcEncode for OrderBatch {}
 
 /// Decodes every order of one static virtual channel message.
+///
+/// Any malformed order, such as one with a string longer than [`UnicodeString::MAX_LEN`], fails the whole message,
+/// so none of its orders is returned.
 pub fn decode_orders(payload: &[u8]) -> DecodeResult<Vec<EncomspOrder>> {
     ironrdp_core::decode::<OrderBatch>(payload).map(|batch| batch.orders)
 }

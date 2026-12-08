@@ -69,12 +69,14 @@ fn server() -> (EncomspServer, Recorder) {
     (EncomspServer::new(Box::new(recorder.clone())), recorder)
 }
 
+// oracle: spec MS-RDPEMC §2.1 (the static virtual channel is named "encomsp")
 #[test]
 fn channel_name_is_encomsp() {
     let (server, _) = server();
     assert_eq!(server.channel_name().as_str(), Some("encomsp"));
 }
 
+// oracle: spec MS-RDPEMC §4.2.1 (Request Control Level Change capture) and §3.3.5.2.3 (a granted request is answered with a Participant-Created PDU)
 #[test]
 fn control_level_request_reaches_the_handler_and_its_answer_is_sent() {
     let (mut server, recorder) = server();
@@ -83,7 +85,6 @@ fn control_level_request_reaches_the_handler_and_its_answer_is_sent() {
         participant_id: 0,
     };
 
-    // MS-RDPEMC 4.2.1.
     let responses = server
         .process(&[0x09, 0x00, 0x0A, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00])
         .expect("process control level request");
@@ -93,6 +94,7 @@ fn control_level_request_reaches_the_handler_and_its_answer_is_sent() {
     assert_eq!(decoded(&responses), [expected]);
 }
 
+// oracle: mutant guard against the answers to one message being split or reordered
 #[test]
 fn several_requests_in_one_message_are_answered_in_one_message() {
     let (mut server, recorder) = server();
@@ -132,6 +134,7 @@ fn several_requests_in_one_message_are_answered_in_one_message() {
     assert_eq!(decoded(&responses), [expected]);
 }
 
+// oracle: mutant guard against a sharing manager acting on orders only a participant receives
 #[test]
 fn sharing_manager_orders_from_the_client_are_ignored() {
     let (mut server, recorder) = server();
@@ -150,6 +153,7 @@ fn sharing_manager_orders_from_the_client_are_ignored() {
     assert!(recorder.take().is_empty());
 }
 
+// oracle: mutant guard against a default handler answering a Show Window PDU it did not act on
 #[test]
 fn default_show_window_handling_sends_nothing() {
     let mut server = EncomspServer::new(Box::new(DenyAll));
@@ -159,6 +163,7 @@ fn default_show_window_handling_sends_nothing() {
     assert!(responses.is_empty());
 }
 
+// oracle: mutant guard against requests before a malformed order being reported
 #[test]
 fn malformed_message_is_rejected_before_any_request_is_reported() {
     let (mut server, recorder) = server();
@@ -170,6 +175,7 @@ fn malformed_message_is_rejected_before_any_request_is_reported() {
     assert!(recorder.take().is_empty());
 }
 
+// oracle: property round-trip
 #[test]
 fn encode_orders_packs_orders_in_one_message() {
     assert!(Vec::from(EncomspServer::encode_orders(Vec::new())).is_empty());

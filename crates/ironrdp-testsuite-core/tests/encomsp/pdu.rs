@@ -95,6 +95,7 @@ fn all_orders() -> Vec<EncomspOrder> {
     ]
 }
 
+// oracle: property round-trip
 #[test]
 fn every_order_round_trips() {
     for order in all_orders() {
@@ -108,6 +109,7 @@ fn every_order_round_trips() {
     }
 }
 
+// oracle: property round-trip
 #[test]
 fn every_order_round_trips_in_one_message() {
     let batch = OrderBatch { orders: all_orders() };
@@ -115,9 +117,9 @@ fn every_order_round_trips_in_one_message() {
     assert_eq!(decode_orders(&bytes).expect("decode batch"), batch.orders);
 }
 
+// oracle: spec MS-RDPEMC §4.1.1 and §4.1.4 (Filter-Updated captures, enabled and disabled)
 #[test]
 fn filter_state_updated_matches_spec_capture() {
-    // MS-RDPEMC 4.1.4.
     assert_wire(
         FilterStateUpdatedPdu {
             flags: FilterFlags::ENABLED,
@@ -132,9 +134,9 @@ fn filter_state_updated_matches_spec_capture() {
     );
 }
 
+// oracle: spec MS-RDPEMC §4.1.5 (Application-Created capture)
 #[test]
 fn application_created_matches_spec_capture() {
-    // MS-RDPEMC 4.1.5.
     let mut expected = vec![
         0x03, 0x00, 0x14, 0x00, // ORDER_HDR
         0x01, 0x00, // Flags
@@ -152,18 +154,18 @@ fn application_created_matches_spec_capture() {
     );
 }
 
+// oracle: spec MS-RDPEMC §4.1.6 (Application-Removed capture)
 #[test]
 fn application_removed_matches_spec_capture() {
-    // MS-RDPEMC 4.1.6.
     assert_wire(
         ApplicationRemovedPdu { app_id: 3216 },
         &[0x02, 0x00, 0x08, 0x00, 0x90, 0x0C, 0x00, 0x00],
     );
 }
 
+// oracle: spec MS-RDPEMC §4.1.7 (Window-Created capture)
 #[test]
 fn window_created_matches_spec_capture() {
-    // MS-RDPEMC 4.1.7.
     let mut expected = vec![
         0x05, 0x00, 0x24, 0x00, // ORDER_HDR
         0x00, 0x00, // Flags
@@ -183,9 +185,9 @@ fn window_created_matches_spec_capture() {
     );
 }
 
+// oracle: spec MS-RDPEMC §4.1.8 and §4.2.2 (Window-Removed and Show Window captures)
 #[test]
 fn window_removed_and_show_window_match_spec_captures() {
-    // MS-RDPEMC 4.1.8 and 4.2.2.
     assert_wire(
         WindowRemovedPdu { wnd_id: 1_835_926 },
         &[0x04, 0x00, 0x08, 0x00, 0x96, 0x03, 0x1C, 0x00],
@@ -196,9 +198,9 @@ fn window_removed_and_show_window_match_spec_captures() {
     );
 }
 
+// oracle: spec MS-RDPEMC §4.1.10 (Window Region Update capture)
 #[test]
 fn window_region_update_matches_spec_capture() {
-    // MS-RDPEMC 4.1.10.
     assert_wire(
         WindowRegionUpdatePdu {
             left: 305,
@@ -216,9 +218,9 @@ fn window_region_update_matches_spec_capture() {
     );
 }
 
+// oracle: spec MS-RDPEMC §4.1.2 (Participant-Created capture)
 #[test]
 fn participant_created_matches_spec_capture() {
-    // MS-RDPEMC 4.1.2.
     let mut expected = vec![
         0x08, 0x00, 0x24, 0x00, // ORDER_HDR
         0x00, 0x00, 0x00, 0x00, // ParticipantId
@@ -238,26 +240,27 @@ fn participant_created_matches_spec_capture() {
     );
 }
 
+// oracle: spec MS-RDPEMC §4.1.3 (Participant-Removed capture)
 #[test]
-fn participant_removed_matches_spec_layout() {
+fn participant_removed_matches_spec_capture() {
     assert_wire(
         ParticipantRemovedPdu {
-            participant_id: 3,
+            participant_id: 0,
             disc_type: DisconnectType::HOST,
             disc_code: 0xD00A_0006,
         },
         &[
             0x07, 0x00, 0x10, 0x00, // ORDER_HDR
-            0x03, 0x00, 0x00, 0x00, // ParticipantId
+            0x00, 0x00, 0x00, 0x00, // ParticipantId
             0x00, 0x00, 0x00, 0x00, // DiscType
             0x06, 0x00, 0x0A, 0xD0, // DiscCode
         ],
     );
 }
 
+// oracle: spec MS-RDPEMC §4.2.1 (Request Control Level Change capture)
 #[test]
 fn change_participant_control_level_matches_spec_capture() {
-    // MS-RDPEMC 4.2.1.
     assert_wire(
         ChangeParticipantControlLevelPdu {
             flags: ControlLevelFlags::REQUEST_VIEW | ControlLevelFlags::REQUEST_INTERACT,
@@ -267,9 +270,10 @@ fn change_participant_control_level_matches_spec_capture() {
     );
 }
 
+// oracle: spec MS-RDPEMC §4.1.9 (Request Control Level Change Response capture)
 #[test]
 fn change_participant_control_level_response_matches_spec_capture() {
-    // MS-RDPEMC 4.1.9; the capture's ParticipantId bytes read 0x01000000 in little-endian order.
+    // The capture's ParticipantId bytes read 0x01000000 in little-endian order.
     assert_wire(
         ChangeParticipantControlLevelResponsePdu {
             flags: ControlLevelFlags::REQUEST_VIEW | ControlLevelFlags::REQUEST_INTERACT,
@@ -285,12 +289,14 @@ fn change_participant_control_level_response_matches_spec_capture() {
     );
 }
 
+// oracle: spec MS-RDPEMC §2.2.5.1 and §2.2.5.2 (both orders are an ORDER_HDR alone)
 #[test]
 fn graphics_stream_orders_match_spec_layout() {
     assert_wire(GraphicsStreamPausedPdu, &[0x0A, 0x00, 0x04, 0x00]);
     assert_wire(GraphicsStreamResumedPdu, &[0x0B, 0x00, 0x04, 0x00]);
 }
 
+// oracle: mutant guard against flag bits this crate does not name being dropped on decode
 #[test]
 fn unknown_flag_bits_are_kept() {
     let pdu: ParticipantCreatedPdu = decode(&[
@@ -305,6 +311,7 @@ fn unknown_flag_bits_are_kept() {
     assert!(pdu.flags.contains(ParticipantFlags::MAY_VIEW));
 }
 
+// oracle: spec MS-RDPEMC §3.1.5.1 (one channel payload can hold several concatenated orders)
 #[test]
 fn multi_order_message_decodes_in_order() {
     let mut message = vec![0x0A, 0x00, 0x04, 0x00]; // OD_GRAPHICS_STREAM_PAUSED
@@ -324,11 +331,13 @@ fn multi_order_message_decodes_in_order() {
     assert_eq!(decode_orders(&message).expect("decode orders"), expected);
 }
 
+// oracle: mutant guard against an empty channel payload being rejected
 #[test]
 fn empty_message_has_no_order() {
     assert!(decode_orders(&[]).expect("decode empty message").is_empty());
 }
 
+// oracle: spec MS-RDPEMC §3.1.5.1 (a PDU of unknown type SHOULD be ignored)
 #[test]
 fn unknown_order_is_kept_and_skipped() {
     let message = [
@@ -346,6 +355,7 @@ fn unknown_order_is_kept_and_skipped() {
     assert_eq!(decode_orders(&message).expect("decode orders"), expected);
 }
 
+// oracle: spec MS-RDPEMC §3.2.5.1.1 (the part of a PDU past its last field is reserved and SHOULD be ignored)
 #[test]
 fn reserved_bytes_past_the_last_field_are_ignored() {
     let message = [
@@ -359,8 +369,9 @@ fn reserved_bytes_past_the_last_field_are_ignored() {
     assert_eq!(decode_orders(&message).expect("decode orders"), expected);
 }
 
+// oracle: spec MS-RDPEMC §3.2.5.1.1, note 10 (in Windows implementations, the Application-Created Name is optional)
 #[test]
-fn missing_name_decodes_as_empty() {
+fn application_created_without_name_decodes_as_empty() {
     let pdu: ApplicationCreatedPdu = decode(&[
         0x03, 0x00, 0x0A, 0x00, // ORDER_HDR
         0x01, 0x00, // Flags
@@ -369,18 +380,9 @@ fn missing_name_decodes_as_empty() {
     .expect("decode application created without name");
     assert_eq!(pdu.app_id, 5);
     assert!(pdu.name.is_empty());
-
-    let pdu: WindowCreatedPdu = decode(&[
-        0x05, 0x00, 0x0E, 0x00, // ORDER_HDR
-        0x01, 0x00, // Flags
-        0x05, 0x00, 0x00, 0x00, // AppId
-        0x06, 0x00, 0x00, 0x00, // WndId
-    ])
-    .expect("decode window created without name");
-    assert_eq!(pdu.wnd_id, 6);
-    assert!(pdu.name.is_empty());
 }
 
+// oracle: mutant guard against one name with an embedded null or an unpaired surrogate failing its whole channel message (MS-RDPEMC §2.2.2 defines neither)
 #[test]
 fn unicode_string_stops_at_first_null() {
     let pdu: ApplicationCreatedPdu = decode(&[
@@ -394,6 +396,7 @@ fn unicode_string_stops_at_first_null() {
     assert_eq!(pdu.name.len_utf16(), 1);
 }
 
+// oracle: mutant guard against one name with an embedded null or an unpaired surrogate failing its whole channel message (MS-RDPEMC §2.2.2 defines neither)
 #[test]
 fn unicode_string_replaces_unpaired_surrogates() {
     let name: UnicodeString = decode(&[0x02, 0x00, 0x00, 0xD8, 0x78, 0x00]).expect("decode string");
@@ -401,6 +404,7 @@ fn unicode_string_replaces_unpaired_surrogates() {
     assert_eq!(name.len_utf16(), 2);
 }
 
+// oracle: spec MS-RDPEMC §2.2.2 (cchString MUST NOT exceed 1,024)
 #[test]
 fn unicode_string_limit_is_enforced() {
     let longest = "a".repeat(UnicodeString::MAX_LEN);
@@ -422,6 +426,7 @@ fn unicode_string_limit_is_enforced() {
     assert!(decode::<UnicodeString>(&oversized).is_err());
 }
 
+// oracle: spec MS-RDPEMC §3.1.5.1, §3.1.5.2 and §3.2.5 (an order too short for its fields, or longer than the data left, SHOULD end the connection)
 #[rstest]
 #[case::empty_header(&[0x01, 0x00, 0x05])]
 #[case::truncated_body(&[0x02, 0x00, 0x08, 0x00, 0x90, 0x0C, 0x00])]
@@ -451,8 +456,14 @@ fn unicode_string_limit_is_enforced() {
     0x01, 0x04, // cchString = 1025
 ])]
 #[case::valid_order_then_partial_header(&[0x0A, 0x00, 0x04, 0x00, 0x0B, 0x00])]
-// MS-RDPEMC 3.2.5.2.1 requires the FriendlyName; the note that lets Windows omit a name covers only
-// Application-Created (3.2.5.1.1).
+// MS-RDPEMC 3.2.5.1.4 and 3.2.5.2.1 require the Window-Created Name and the FriendlyName; the note that lets
+// Windows omit a name covers only Application-Created (3.2.5.1.1).
+#[case::window_created_without_name(&[
+    0x05, 0x00, 0x0E, 0x00, // ORDER_HDR
+    0x01, 0x00, // Flags
+    0x05, 0x00, 0x00, 0x00, // AppId
+    0x06, 0x00, 0x00, 0x00, // WndId
+])]
 #[case::participant_created_without_friendly_name(&[
     0x08, 0x00, 0x0E, 0x00, // ORDER_HDR
     0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, // ParticipantId 7, GroupId, Flags: IS_PARTICIPANT
@@ -466,6 +477,7 @@ fn malformed_messages_are_rejected(#[case] message: &[u8]) {
     assert!(decode_orders(message).is_err());
 }
 
+// oracle: mutant guard against a concrete decoder accepting another order type
 #[test]
 fn concrete_decoder_rejects_other_order_types() {
     assert!(decode::<GraphicsStreamPausedPdu>(&[0x0B, 0x00, 0x04, 0x00]).is_err());

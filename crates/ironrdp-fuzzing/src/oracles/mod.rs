@@ -2017,7 +2017,9 @@ pub fn nscodec_decode(data: &[u8]) {
 /// Multiparty channel oracle ([MS-RDPEMC]).
 ///
 /// Decodes the input as a channel message of packed orders and feeds it to the client and server
-/// processors; every order decoded must encode back into bytes that decode again.
+/// processors; every order decoded must encode and decode back to an equal order.
+///
+/// [MS-RDPEMC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/
 pub fn encomsp_decode(data: &[u8]) {
     use ironrdp_encomsp::client::{EncomspClient, EncomspClientHandler};
     use ironrdp_encomsp::pdu::{ChangeParticipantControlLevelPdu, EncomspOrder, decode_orders};
@@ -2026,11 +2028,10 @@ pub fn encomsp_decode(data: &[u8]) {
 
     if let Ok(orders) = decode_orders(data) {
         for order in orders {
-            if let Ok(encoded) = ironrdp_core::encode_vec(&order) {
-                if let Err(error) = ironrdp_core::decode::<EncomspOrder>(&encoded) {
-                    panic!("encoded an encomsp order that failed to decode again: {error}");
-                }
-            }
+            // A decoded order is never larger than the bytes it came from, so its ORDER_HDR Length fits.
+            let encoded = ironrdp_core::encode_vec(&order).expect("a decoded encomsp order must encode");
+            let decoded: EncomspOrder = ironrdp_core::decode(&encoded).expect("an encoded encomsp order must decode");
+            assert_eq!(decoded, order, "an encomsp order changed across encoding and decoding");
         }
     }
 

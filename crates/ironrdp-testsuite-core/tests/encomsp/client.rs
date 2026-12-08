@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use ironrdp_core::encode_vec;
-use ironrdp_encomsp::client::{EncomspClient, EncomspClientHandler};
+use ironrdp_encomsp::client::{EncomspClient, EncomspClientHandler, EncomspClientMessages};
 use ironrdp_encomsp::pdu::{
     ApplicationCreatedPdu, ApplicationFlags, ApplicationRemovedPdu, ChangeParticipantControlLevelPdu,
     ChangeParticipantControlLevelResponsePdu, ControlLevelFlags, DisconnectType, EncomspOrder, FilterFlags,
@@ -106,6 +106,7 @@ fn own_participant(participant_id: u32) -> ParticipantCreatedPdu {
     }
 }
 
+// oracle: spec MS-RDPEMC §2.1 (the static virtual channel is named "encomsp")
 #[test]
 fn channel_name_is_encomsp() {
     let (client, _) = client();
@@ -116,6 +117,7 @@ fn channel_name_is_encomsp() {
     );
 }
 
+// oracle: spec MS-RDPEMC §3.1.5.1 (each order type the sharing manager sends has its own processing rule)
 #[test]
 fn every_server_order_reaches_the_handler() {
     let (mut client, recorder) = client();
@@ -195,6 +197,8 @@ fn every_server_order_reaches_the_handler() {
     assert_eq!(client.participant_id(), None);
 }
 
+// oracle: spec MS-RDPEMC §3.1.5.1 (a PDU of unknown type SHOULD be ignored)
+// oracle: mutant guard against a participant acting on orders only a sharing manager receives
 #[test]
 fn unknown_and_participant_orders_are_ignored() {
     let (mut client, recorder) = client();
@@ -217,6 +221,7 @@ fn unknown_and_participant_orders_are_ignored() {
     assert_eq!(recorder.take(), [Event::GraphicsStreamPaused]);
 }
 
+// oracle: mutant guard against orders before a malformed one being reported
 #[test]
 fn malformed_message_reports_nothing() {
     let (mut client, recorder) = client();
@@ -227,55 +232,32 @@ fn malformed_message_reports_nothing() {
     assert!(recorder.take().is_empty());
 }
 
+// oracle: spec MS-RDPEMC §3.2.5.2.1 (IS_PARTICIPANT marks the order that describes the receiver) and §2.2.4.3
 #[test]
 fn control_requests_name_the_assigned_participant() {
+    fn assert_requested(messages: EncomspClientMessages, flags: ControlLevelFlags, participant_id: u32) {
+        let expected: Vec<EncomspOrder> = vec![ChangeParticipantControlLevelPdu { flags, participant_id }.into()];
+        assert_eq!(decoded(&Vec::from(messages)), [expected]);
+    }
+
     let (mut client, _recorder) = client();
+    let interact = ControlLevelFlags::REQUEST_VIEW | ControlLevelFlags::REQUEST_INTERACT;
 
     // Before the sharing manager assigns an ID, requests name participant 0.
-    let expected: Vec<EncomspOrder> = vec![
-        ChangeParticipantControlLevelPdu {
-            flags: ControlLevelFlags::REQUEST_VIEW | ControlLevelFlags::REQUEST_INTERACT,
-            participant_id: 0,
-        }
-        .into(),
-    ];
-    assert_eq!(decoded(&Vec::from(client.request_control())), [expected]);
+    assert_requested(client.request_control(), interact, 0);
 
     client
         .process(&message(vec![own_participant(7).into()]))
         .expect("process participant created");
     assert_eq!(client.participant_id(), Some(7));
 
-    let expected: Vec<EncomspOrder> = vec![
-        ChangeParticipantControlLevelPdu {
-            flags: ControlLevelFlags::REQUEST_VIEW | ControlLevelFlags::REQUEST_INTERACT,
-            participant_id: 7,
-        }
-        .into(),
-    ];
-    assert_eq!(decoded(&Vec::from(client.request_control())), [expected]);
-
-    let expected: Vec<EncomspOrder> = vec![
-        ChangeParticipantControlLevelPdu {
-            flags: ControlLevelFlags::REQUEST_VIEW,
-            participant_id: 7,
-        }
-        .into(),
-    ];
-    assert_eq!(decoded(&Vec::from(client.release_control())), [expected]);
-
-    let expected: Vec<EncomspOrder> = vec![
-        ChangeParticipantControlLevelPdu {
-            flags: ControlLevelFlags::REQUEST_VIEW | ControlLevelFlags::ALLOW_CONTROL_REQUESTS,
-            participant_id: 7,
-        }
-        .into(),
-    ];
-    let messages =
-        client.change_control_level(ControlLevelFlags::REQUEST_VIEW | ControlLevelFlags::ALLOW_CONTROL_REQUESTS);
-    assert_eq!(decoded(&Vec::from(messages)), [expected]);
+    assert_requested(client.request_control(), interact, 7);
+    assert_requested(client.release_control(), ControlLevelFlags::REQUEST_VIEW, 7);
+    let allow = ControlLevelFlags::REQUEST_VIEW | ControlLevelFlags::ALLOW_CONTROL_REQUESTS;
+    assert_requested(client.change_control_level(allow), allow, 7);
 }
 
+// oracle: mutant guard against requests naming a participant the sharing manager removed
 #[test]
 fn own_participant_id_is_forgotten_when_removed() {
     let (mut client, _recorder) = client();
@@ -305,6 +287,7 @@ fn own_participant_id_is_forgotten_when_removed() {
     assert_eq!(client.participant_id(), None);
 }
 
+// oracle: spec MS-RDPEMC §4.2.2 (Request Show Window capture)
 #[test]
 fn show_window_request_has_spec_layout() {
     let messages = Vec::from(EncomspClient::show_window(1_835_926));
