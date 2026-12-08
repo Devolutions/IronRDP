@@ -3668,6 +3668,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironrdp-server-session"
+version = "0.0.0"
+dependencies = [
+ "ironrdp-ainput",
+ "ironrdp-core 0.3.1",
+ "ironrdp-displaycontrol",
+ "ironrdp-dvc",
+ "ironrdp-error 0.2.1",
+ "ironrdp-pdu",
+ "ironrdp-rdpemt",
+ "ironrdp-svc",
+ "tracing",
+]
+
+[[package]]
 name = "ironrdp-session"
 version = "0.13.0"
 dependencies = [
