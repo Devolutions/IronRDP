@@ -7,13 +7,19 @@ use ironrdp_pdu::rdp::capability_sets::{CmdFlags, LargePointerSupportFlags};
 use ironrdp_server::{BitmapUpdate, DesktopSize, DisplayUpdate, PixelFormat, UpdateEncoder, UpdateEncoderCodecs};
 use proptest::prelude::*;
 
-/// Encodes `updates` in turn with one encoder, for a client without surface commands, which gets slow-path style bitmap
-/// updates, and returns every bitmap update PDU sent for each.
-async fn bitmap_updates(updates: &[BitmapUpdate]) -> Vec<Vec<Vec<u8>>> {
-    let desktop = DesktopSize {
-        width: updates.iter().map(|u| u.x + u.width.get()).max().unwrap(),
-        height: updates.iter().map(|u| u.y + u.height.get()).max().unwrap(),
-    };
+/// The desktop `encode_in_turn` encodes for, which no update here fills.
+///
+/// The encoder keeps the pixels of an update that fills the desktop, and sends only the tiles of a later update that
+/// differ from them.
+/// With no such update, each one is sent whole, whatever the updates before it held.
+const DESKTOP: DesktopSize = DesktopSize {
+    width: u16::MAX,
+    height: u16::MAX,
+};
+
+/// Encodes `updates` in turn with one encoder for `desktop`, for a client without surface commands, which gets
+/// slow-path style bitmap updates, and returns every bitmap update PDU sent for each.
+async fn bitmap_updates(desktop: DesktopSize, updates: &[BitmapUpdate]) -> Vec<Vec<Vec<u8>>> {
     let mut encoder = UpdateEncoder::new(
         desktop,
         CmdFlags::empty(),
@@ -36,9 +42,13 @@ async fn bitmap_updates(updates: &[BitmapUpdate]) -> Vec<Vec<Vec<u8>>> {
     sent
 }
 
-fn encode_in_turn(updates: &[BitmapUpdate]) -> Vec<Vec<Vec<u8>>> {
+fn encode_in_turn_on(desktop: DesktopSize, updates: &[BitmapUpdate]) -> Vec<Vec<Vec<u8>>> {
     let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
-    runtime.block_on(bitmap_updates(updates))
+    runtime.block_on(bitmap_updates(desktop, updates))
+}
+
+fn encode_in_turn(updates: &[BitmapUpdate]) -> Vec<Vec<Vec<u8>>> {
+    encode_in_turn_on(DESKTOP, updates)
 }
 
 fn encode(update: BitmapUpdate) -> Vec<Vec<u8>> {
@@ -186,6 +196,61 @@ fn bitmap_update_after_a_larger_one_is_sent_as_on_its_own() {
 }
 
 #[test]
+fn bitmap_update_repeating_pixels_of_an_earlier_one_is_sent_as_on_its_own() {
+    // The second update holds the first 51 rows of the first one, at the same place.
+    let repeated = bitmap(0, 0, 36, 51);
+    let sent = encode_in_turn(&[bitmap(0, 0, 36, 104), repeated.clone()]);
+    // oracle: mutant a bitmap encoder that keeps the pixels of an update that doesn't fill the desktop
+    assert_eq!(sent[1], encode(repeated));
+}
+
+#[test]
+fn bitmap_update_smaller_than_a_kept_frame_sends_only_the_tile_that_differs() {
+    let desktop = DesktopSize { width: 160, height: 80 };
+    let frame = bitmap(0, 0, desktop.width, desktop.height);
+    // The update sits off the 64-pixel grid and repeats the frame's pixels except in its bottom-right 8x6 tile.
+    let (x, y, width, height) = (8, 4, 136, 70);
+    let stride = usize::from(width) * 4;
+    let mut data = Vec::with_capacity(stride * usize::from(height));
+    for row in frame
+        .data
+        .chunks(frame.stride.get())
+        .skip(usize::from(y))
+        .take(usize::from(height))
+    {
+        data.extend_from_slice(&row[usize::from(x) * 4..][..stride]);
+    }
+    for row in data.chunks_mut(stride).skip(64) {
+        for byte in &mut row[128 * 4..] {
+            *byte ^= 0xFF;
+        }
+    }
+    let update = BitmapUpdate {
+        x,
+        y,
+        width: NonZeroU16::new(width).unwrap(),
+        height: NonZeroU16::new(height).unwrap(),
+        format: PixelFormat::BgrX32,
+        data: data.into(),
+        stride: NonZeroUsize::new(stride).unwrap(),
+    };
+    let changed_tile = BitmapUpdate {
+        x: x + 128,
+        y: y + 64,
+        width: NonZeroU16::new(8).unwrap(),
+        height: NonZeroU16::new(6).unwrap(),
+        format: PixelFormat::BgrX32,
+        data: update.data.slice(64 * stride + 128 * 4..),
+        stride: update.stride,
+    };
+    let sent = encode_in_turn_on(desktop, &[frame, update]);
+    // oracle: mutant a bitmap encoder that sends the whole update, or compares it with the kept frame at another place
+    // oracle: spec MS-RDPBCGR §2.2.9.1.1.3.1.2.2 (destLeft..destBottom are the inclusive bounds drawn)
+    // oracle: property round-trip (RDP 6.0 planar bitmaps without color loss decode to the pixels encoded)
+    assert_draws_exactly(&sent[1], &changed_tile);
+}
+
+#[test]
 fn bitmap_update_larger_once_encoded_than_twice_its_pixels_draws_exactly() {
     // A one-pixel update's encoding is longer than the buffer first sized for it, twice its 4 bytes of pixels.
     let update = bitmap(0, 0, 1, 1);
@@ -200,10 +265,11 @@ fn offset(max: u16) -> impl Strategy<Value = u16> {
     prop_oneof![Just(0), Just(max), 0..=max]
 }
 
-/// Updates of up to 4x4 tiles, anywhere on a 65535x65535 desktop.
+/// Updates of up to 4x4 tiles, anywhere on [`DESKTOP`].
 fn updates() -> impl Strategy<Value = BitmapUpdate> {
     (1u16..=256, 1u16..=256).prop_flat_map(|(width, height)| {
-        (offset(u16::MAX - width), offset(u16::MAX - height)).prop_map(move |(x, y)| bitmap(x, y, width, height))
+        (offset(DESKTOP.width - width), offset(DESKTOP.height - height))
+            .prop_map(move |(x, y)| bitmap(x, y, width, height))
     })
 }
 
