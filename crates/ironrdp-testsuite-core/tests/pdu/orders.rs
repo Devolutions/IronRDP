@@ -60,6 +60,7 @@ const OPAQUE_RECT: [u8; 14] = [
     0x11, 0x22, 0x33, // red, green, blue
 ];
 
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2 and §2.2.2.2.1.1.2.5 (field flags, TS_DELTA_COORDINATES and the OpaqueRect fields; absent fields keep their previous value)
 #[test]
 fn opaque_rect_absolute_then_delta() {
     let mut decoder = OrderDecoder::new();
@@ -97,6 +98,7 @@ fn opaque_rect_absolute_then_delta() {
     assert_eq!(rect.color, 0x0099_2211);
 }
 
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2 (TS_BOUNDS, TS_ZERO_BOUNDS_DELTAS and the bounds field flags)
 #[test]
 fn bounds_are_kept_between_orders() {
     let mut decoder = OrderDecoder::new();
@@ -130,6 +132,7 @@ fn bounds_are_kept_between_orders() {
     assert_eq!(bounds, None);
 }
 
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.9 (MemBlt fields; cacheId holds the color table index in its high byte)
 #[test]
 fn mem_blt() {
     #[rustfmt::skip]
@@ -159,6 +162,7 @@ fn mem_blt() {
     assert_eq!(order, PrimaryOrder::MemBlt(expected));
 }
 
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.6 and §2.2.2.2.1.1.1.5 (a zero bit keeps the previous component unchanged)
 #[test]
 fn multi_opaque_rect_delta_rectangles() {
     #[rustfmt::skip]
@@ -196,6 +200,7 @@ fn multi_opaque_rect_delta_rectangles() {
     );
 }
 
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.1.5 (at most 45 rectangles can be encoded)
 #[test]
 fn multi_opaque_rect_rejects_too_many_rectangles() {
     let bytes = [0x09, 0x12, 0x80, 0x01, 46, 0x00, 0x00];
@@ -203,6 +208,7 @@ fn multi_opaque_rect_rejects_too_many_rectangles() {
     OrderDecoder::new().decode_order(&mut src).unwrap_err();
 }
 
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.18 (seven fields: BrushCacheEntry is field 4, PenColor field 5) and §2.2.2.2.1.1.1.4
 #[test]
 fn polyline_delta_points() {
     #[rustfmt::skip]
@@ -226,6 +232,7 @@ fn polyline_delta_points() {
     assert_eq!(order.points, [DeltaPoint { x: 5, y: -3 }, DeltaPoint { x: 256, y: 0 }]);
 }
 
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.13 (BkLeft to Y are 16-bit signed integers, not Coord Fields)
 #[test]
 fn glyph_index_fields_ignore_delta_coordinates() {
     #[rustfmt::skip]
@@ -252,6 +259,7 @@ fn glyph_index_fields_ignore_delta_coordinates() {
     assert_eq!(order.data, [0x00, 0x05, 0x01]);
 }
 
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.15 and §2.2.2.2.1.2.6.1 (glyph data, aj padded to four bytes, optional Unicode character)
 #[test]
 fn fast_glyph_with_glyph_data() {
     #[rustfmt::skip]
@@ -360,12 +368,14 @@ fn pat_blt_brush_origin_is_signed() {
     assert_eq!(order.brush.style, 0x81);
 }
 
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2 (0x05 is not an orderType, and a primary order has no length to skip it by)
 #[test]
 fn unknown_primary_order_is_an_error() {
     let mut src = ReadCursor::new(&[0x09, 0x05, 0x00]);
     OrderDecoder::new().decode_order(&mut src).unwrap_err();
 }
 
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.2.4 and §2.2.2.2.1.2.4.1 (256 Color Quads of blue, green, red and a pad byte)
 #[test]
 fn cache_color_table() {
     let mut body = vec![0x02, 0x00, 0x01];
@@ -381,6 +391,7 @@ fn cache_color_table() {
     assert_eq!(table.colors[7], [0x20, 0x10, 7]);
 }
 
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.2.5 and §2.2.2.2.1.2.5.1
 #[test]
 fn cache_glyph_revision_1() {
     #[rustfmt::skip]
@@ -408,6 +419,7 @@ fn cache_glyph_revision_1() {
     );
 }
 
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.2.6 and §2.2.2.2.1.2.6.1 (cGlyphs and cacheId in extraFlags)
 #[test]
 fn cache_glyph_revision_2() {
     #[rustfmt::skip]
@@ -435,6 +447,7 @@ fn cache_glyph_revision_2() {
     );
 }
 
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.2.7 (mono rows are encoded bottom row first)
 #[test]
 fn cache_brush_monochrome_rows_are_reversed() {
     let body = [0x01, 0x01, 0x08, 0x08, 0x00, 0x08, 1, 2, 3, 4, 5, 6, 7, 8];
@@ -446,6 +459,7 @@ fn cache_brush_monochrome_rows_are_reversed() {
     assert_eq!(brush.data, [8, 7, 6, 5, 4, 3, 2, 1]);
 }
 
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.2.7 and §2.2.2.2.1.2.7.1 (iBytes 20 means a compressed 8 bpp brush)
 #[test]
 fn cache_brush_compressed_8bpp() {
     let mut body = vec![0x05, 0x03, 0x08, 0x08, 0x00, 20];
@@ -463,6 +477,7 @@ fn cache_brush_compressed_8bpp() {
     assert_eq!(brush.data[56..], [10, 20, 30, 40, 10, 20, 30, 40]);
 }
 
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.2.3, §2.2.2.2.1.2.1.2 and §2.2.2.2.1.2.1.4 (CBR2_HEIGHT_SAME_AS_WIDTH and the variable-length encodings)
 #[test]
 fn cache_bitmap_v2_uncompressed() {
     // extraFlags: cacheId 1, 16 bpp, CBR2_HEIGHT_SAME_AS_WIDTH.
@@ -493,6 +508,7 @@ fn cache_bitmap_v2_uncompressed() {
     );
 }
 
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.2.3 (with CBR2_DO_NOT_CACHE, cacheIndex is BITMAPCACHE_WAITING_LIST_INDEX)
 #[test]
 fn cache_bitmap_v2_do_not_cache() {
     // extraFlags: cacheId 0, 8 bpp, CBR2_HEIGHT_SAME_AS_WIDTH | CBR2_DO_NOT_CACHE.
@@ -508,6 +524,8 @@ fn cache_bitmap_v2_do_not_cache() {
     assert_eq!(bitmap.cache_index, BITMAP_CACHE_WAITING_LIST_INDEX);
 }
 
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.2.8
+// oracle: spec MS-RDPBCGR §2.2.9.2.1.1 (TS_BITMAP_DATA_EX)
 #[test]
 fn cache_bitmap_v3() {
     #[rustfmt::skip]
@@ -531,6 +549,7 @@ fn cache_bitmap_v3() {
     assert_eq!(bitmap.bitmap.data, [0x01, 0x02, 0x03, 0xff]);
 }
 
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.2.1.1 (orderLength is the order size minus 13)
 #[test]
 fn unknown_secondary_order_is_skipped_by_length() {
     let mut bytes = secondary_order(0x06, 0, &[0xde, 0xad, 0xbe, 0xef, 0x00, 0x00, 0x00, 0x00]);
@@ -547,6 +566,7 @@ fn unknown_secondary_order_is_skipped_by_length() {
     );
 }
 
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.2.1.1 (an orderLength of -16 puts the end of the order inside its header)
 #[test]
 fn negative_secondary_order_length_is_an_error() {
     let bytes = [0x03, 0xf0, 0xff, 0x00, 0x00, 0x00];
@@ -554,6 +574,7 @@ fn negative_secondary_order_length_is_an_error() {
     OrderDecoder::new().decode_order(&mut src).unwrap_err();
 }
 
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.3.2 and §2.2.2.2.1.3.2.1
 #[test]
 fn create_offscreen_bitmap_with_delete_list() {
     #[rustfmt::skip]
@@ -574,6 +595,7 @@ fn create_offscreen_bitmap_with_delete_list() {
     );
 }
 
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.3.7 and §2.2.2.2.1.3.5.2
 #[test]
 fn frame_marker_and_skipped_orders() {
     let mut decoder = OrderDecoder::new();
@@ -615,12 +637,58 @@ fn create_nine_grid_bitmap_is_skipped_whole() {
     assert!(src.eof(), "{} trailing bytes", src.len());
 }
 
+// oracle: spec MS-RDPEGDI §4.3.4 (annotated Stream Bitmap First dump: a 378-byte block after BitmapSize and BitmapBlockSize)
+#[test]
+fn stream_bitmap_first_is_skipped_whole() {
+    // The header bytes of the specification's example; the dump elides the compressed block.
+    let mut update = vec![
+        0x0a, 0x07, 0x20, 0x01, 0x00, 0x04, 0x00, 0x1e, 0x00, 0x7a, 0x01, 0x00, 0x00, 0x7a, 0x01,
+    ];
+    update.extend_from_slice(&[0x5a; 378]);
+    update.extend_from_slice(&[0x34, 0x01, 0x00, 0x00, 0x00]); // Frame Marker: end.
+
+    let mut decoder = OrderDecoder::new();
+    let mut src = ReadCursor::new(&update);
+    assert_eq!(
+        altsec(decoder.decode_order(&mut src).unwrap()),
+        AltSecOrder::Skipped { order_type: 2 }
+    );
+    assert_eq!(
+        altsec(decoder.decode_order(&mut src).unwrap()),
+        AltSecOrder::FrameMarker(FrameMarkerAction::End)
+    );
+    assert!(src.eof(), "{} trailing bytes", src.len());
+}
+
+// oracle: spec MS-RDPEGDI §4.3.5 (annotated Stream Bitmap Next dump: a 4,096-byte block)
+#[test]
+fn stream_bitmap_next_is_skipped_whole() {
+    // The header bytes of the specification's example; the dump elides most of the block.
+    let mut update = vec![0x0e, 0x02, 0x01, 0x00, 0x00, 0x10];
+    update.extend_from_slice(&[0xa5; 4096]);
+    update.extend_from_slice(&[0x34, 0x01, 0x00, 0x00, 0x00]); // Frame Marker: end.
+
+    let mut decoder = OrderDecoder::new();
+    let mut src = ReadCursor::new(&update);
+    assert_eq!(
+        altsec(decoder.decode_order(&mut src).unwrap()),
+        AltSecOrder::Skipped { order_type: 3 }
+    );
+    assert_eq!(
+        altsec(decoder.decode_order(&mut src).unwrap()),
+        AltSecOrder::FrameMarker(FrameMarkerAction::End)
+    );
+    assert!(src.eof(), "{} trailing bytes", src.len());
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.3.1.1 (0x0E is not an orderType, and alternate secondary orders have no length to skip them by)
 #[test]
 fn unknown_altsec_order_is_an_error() {
     let mut src = ReadCursor::new(&[0x38, 0x00]);
     OrderDecoder::new().decode_order(&mut src).unwrap_err();
 }
 
+// oracle: property round-trip
 #[test]
 fn windowing_orders_are_decoded() {
     let window = WindowingOrder::Window(WindowOrder {
@@ -635,6 +703,7 @@ fn windowing_orders_are_decoded() {
     );
 }
 
+// oracle: spec MS-RDPEGDI §2.2.2.1 and §2.2.2.2 (the two Orders update headers)
 #[test]
 fn slow_and_fast_path_updates() {
     let mut orders = OPAQUE_RECT.to_vec();
@@ -659,6 +728,7 @@ fn slow_and_fast_path_updates() {
     ));
 }
 
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2 (the initial orderType is TS_ENC_PATBLT_ORDER)
 #[test]
 fn reset_forgets_the_order_type() {
     let mut decoder = OrderDecoder::new();

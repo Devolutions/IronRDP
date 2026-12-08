@@ -4,9 +4,6 @@
 
 use ironrdp_core::{DecodeResult, ReadCursor, ensure_size, invalid_field_err};
 
-/// TS_CACHED_BRUSH flag of the `BrushStyle` field.
-pub(super) const CACHED_BRUSH: u8 = 0x80;
-
 /// Largest number of delta-encoded rectangles a multi-rectangle order may carry
 /// ([MS-RDPEGDI] 2.2.2.2.1.1.2.2, `nDeltaEntries`).
 pub(super) const MAX_DELTA_RECTANGLES: usize = 45;
@@ -128,8 +125,8 @@ pub struct DeltaPoint {
 /// Reads `count` Delta-Encoded Rectangles ([MS-RDPEGDI] 2.2.2.2.1.1.1.5) and resolves them to
 /// absolute coordinates.
 pub(super) fn read_delta_rectangles(src: &mut ReadCursor<'_>, count: usize) -> DecodeResult<Vec<DeltaRectangle>> {
-    if count > MAX_DELTA_RECTANGLES {
-        return Err(invalid_field_err!("nDeltaEntries", "too many delta rectangles"));
+    if MAX_DELTA_RECTANGLES < count {
+        return Err(invalid_field_err!("nDeltaEntries", "too many delta rectangles", in: src));
     }
 
     let zero_bits = read_bytes(src, count.div_ceil(2))?;
@@ -188,18 +185,6 @@ pub(super) fn read_delta_points(src: &mut ReadCursor<'_>, count: usize) -> Decod
     Ok(points)
 }
 
-/// Brush style of a [`Brush`] ([MS-RDPEGDI] 2.2.2.2.1.1.2.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BrushStyle {
-    Solid,
-    Null,
-    Hatched,
-    Pattern,
-    /// A brush stored with a Cache Brush order; the payload is the brush cache index.
-    Cached(u8),
-    Unknown(u8),
-}
-
 /// Brush (TS_BRUSH, [MS-RDPEGDI] 2.2.2.2.1.1.2.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Brush {
@@ -212,19 +197,6 @@ pub struct Brush {
 }
 
 impl Brush {
-    pub fn kind(&self) -> BrushStyle {
-        if self.style & CACHED_BRUSH != 0 {
-            return BrushStyle::Cached(self.hatch);
-        }
-        match self.style {
-            0 => BrushStyle::Solid,
-            1 => BrushStyle::Null,
-            2 => BrushStyle::Hatched,
-            3 => BrushStyle::Pattern,
-            other => BrushStyle::Unknown(other),
-        }
-    }
-
     /// Reads the five brush fields whose presence is given by the low five bits of `field_flags`.
     pub(super) fn read(&mut self, src: &mut ReadCursor<'_>, field_flags: u32) -> DecodeResult<()> {
         if field_flags & 0x01 != 0 {

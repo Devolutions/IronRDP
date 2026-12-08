@@ -7,15 +7,13 @@
 
 mod altsec;
 mod fields;
-mod limits;
 mod primary;
 mod secondary;
 
 use ironrdp_core::{DecodeResult, ReadCursor, ensure_size, invalid_field_err};
 
 pub use self::altsec::{AltSecOrder, CreateOffscreenBitmap, FrameMarkerAction, SCREEN_BITMAP_SURFACE};
-pub use self::fields::{Brush, BrushStyle, DeltaPoint, DeltaRectangle};
-pub use self::limits::ClientCacheLimits;
+pub use self::fields::{Brush, DeltaPoint, DeltaRectangle};
 pub use self::primary::{
     Bounds, DrawNineGrid, DstBlt, EllipseCb, EllipseSc, FastGlyph, FastGlyphData, FastIndex, Glyph, GlyphIndex, LineTo,
     Mem3Blt, MemBlt, MultiDrawNineGrid, MultiDstBlt, MultiOpaqueRect, MultiPatBlt, MultiScrBlt, OpaqueRect, PatBlt,
@@ -77,11 +75,11 @@ impl OrderDecoder {
     /// Decodes one drawing order starting at its `controlFlags` byte.
     pub fn decode_order(&mut self, src: &mut ReadCursor<'_>) -> DecodeResult<DrawingOrder> {
         let Some(&control_flags) = src.remaining().first() else {
-            return Err(invalid_field_err!("controlFlags", "missing order header"));
+            return Err(invalid_field_err!("controlFlags", "missing order header", in: src));
         };
 
         if control_flags & TS_STANDARD == 0 {
-            return Ok(DrawingOrder::AltSec(altsec::decode(src)?));
+            return Ok(DrawingOrder::AltSec(altsec::decode(src, control_flags)?));
         }
         src.advance(1);
 
@@ -95,17 +93,13 @@ impl OrderDecoder {
     /// Decodes the body of a slow-path Orders update, after its `updateType` field
     /// ([MS-RDPEGDI] 2.2.2.1).
     pub fn decode_slow_path_update(&mut self, src: &mut ReadCursor<'_>) -> DecodeResult<Vec<DrawingOrder>> {
-        ensure_size!(in: src, size: 2 /* pad2OctetsA */ + 2 /* numberOrders */ + 2 /* pad2OctetsB */);
-        src.advance(2);
-        let count = usize::from(src.read_u16());
-        src.advance(2);
+        let count = read_slow_path_order_count(src)?;
         self.decode_orders(src, count)
     }
 
     /// Decodes the body of a fast-path Orders update ([MS-RDPEGDI] 2.2.2.2).
     pub fn decode_fast_path_update(&mut self, src: &mut ReadCursor<'_>) -> DecodeResult<Vec<DrawingOrder>> {
-        ensure_size!(in: src, size: 2 /* numberOrders */);
-        let count = usize::from(src.read_u16());
+        let count = read_fast_path_order_count(src)?;
         self.decode_orders(src, count)
     }
 
@@ -124,7 +118,7 @@ impl OrderDecoder {
         }
         let order_type = self.primary.order_type;
         let Some(mut field_bytes) = primary::field_bytes(order_type) else {
-            return Err(invalid_field_err!("orderType", "unknown primary drawing order"));
+            return Err(invalid_field_err!("orderType", "unknown primary drawing order", in: src));
         };
 
         if control_flags & TS_ZERO_FIELD_BYTE_BIT0 != 0 {
@@ -160,8 +154,24 @@ impl OrderDecoder {
 
         // orderLength is the order size minus 13; six header bytes are already read.
         let body_length = usize::try_from(i32::from(order_length) + 7)
-            .map_err(|_| invalid_field_err!("orderLength", "negative secondary order length"))?;
+            .map_err(|_| invalid_field_err!("orderLength", "negative secondary order length", in: src))?;
         let mut body = ReadCursor::new(fields::read_bytes(src, body_length)?);
         secondary::decode(&mut body, order_type, extra_flags, self.glyph_v2)
     }
+}
+
+/// Reads the header of a slow-path Orders update, after its `updateType` field, and returns
+/// `numberOrders` ([MS-RDPEGDI] 2.2.2.1).
+pub(crate) fn read_slow_path_order_count(src: &mut ReadCursor<'_>) -> DecodeResult<usize> {
+    ensure_size!(in: src, size: 2 /* pad2OctetsA */ + 2 /* numberOrders */ + 2 /* pad2OctetsB */);
+    src.advance(2);
+    let count = usize::from(src.read_u16());
+    src.advance(2);
+    Ok(count)
+}
+
+/// Reads the header of a fast-path Orders update and returns `numberOrders` ([MS-RDPEGDI] 2.2.2.2).
+pub(crate) fn read_fast_path_order_count(src: &mut ReadCursor<'_>) -> DecodeResult<usize> {
+    ensure_size!(in: src, size: 2 /* numberOrders */);
+    Ok(usize::from(src.read_u16()))
 }

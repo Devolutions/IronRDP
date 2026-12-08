@@ -147,10 +147,11 @@ impl Fields {
             let cb_data = usize::from(read_u16(src)?);
             let mut data = ReadCursor::new(read_bytes(src, cb_data)?);
             *rectangles = read_delta_rectangles(&mut data, usize::from(new_count))?;
-        } else if usize::from(new_count) > rectangles.len() {
+        } else if rectangles.len() < usize::from(new_count) {
             return Err(invalid_field_err!(
                 "numRectangles",
-                "rectangle count grew without new rectangle data"
+                "rectangle count grew without new rectangle data",
+                in: src
             ));
         }
         *count = new_count;
@@ -169,15 +170,16 @@ impl Fields {
         self.byte(src, count_field, &mut new_count)?;
         if self.present(count_field + 1) {
             if new_count == 0 {
-                return Err(invalid_field_err!("numPoints", "point list without points"));
+                return Err(invalid_field_err!("numPoints", "point list without points", in: src));
             }
             let cb_data = usize::from(read_u8(src)?);
             let mut data = ReadCursor::new(read_bytes(src, cb_data)?);
             *points = read_delta_points(&mut data, usize::from(new_count))?;
-        } else if usize::from(new_count) > points.len() {
+        } else if points.len() < usize::from(new_count) {
             return Err(invalid_field_err!(
                 "numPoints",
-                "point count grew without new point data"
+                "point count grew without new point data",
+                in: src
             ));
         }
         *count = new_count;
@@ -478,8 +480,12 @@ pub struct Glyph {
 impl Glyph {
     /// Byte length of a glyph bitmap: byte-aligned rows, with the whole padded to four bytes.
     pub fn bitmap_size(cx: u16, cy: u16) -> usize {
-        let size = usize::from(cx).div_ceil(8) * usize::from(cy);
-        size.next_multiple_of(4)
+        Self::unpadded_bitmap_size(cx, cy).next_multiple_of(4)
+    }
+
+    /// Byte length of the byte-aligned rows of a glyph bitmap, without the padding to four bytes.
+    pub(super) fn unpadded_bitmap_size(cx: u16, cy: u16) -> usize {
+        usize::from(cx).div_ceil(8) * usize::from(cy)
     }
 }
 
@@ -983,7 +989,7 @@ impl PrimaryOrderState {
                 f.brush(src, 9, &mut o.brush)?;
                 PrimaryOrder::EllipseCb(o.clone())
             }
-            _ => return Err(invalid_field_err!("orderType", "unknown primary drawing order type")),
+            _ => return Err(invalid_field_err!("orderType", "unknown primary drawing order type", in: src)),
         };
 
         Ok(order)
@@ -1007,8 +1013,7 @@ fn decode_fast_glyph_data(src: &mut ReadCursor<'_>) -> DecodeResult<FastGlyphDat
 
     // The bitmap is padded to four bytes and may be followed by a Unicode character; neither
     // carries glyph data, so the bytes after the bitmap are not read.
-    let size = usize::from(cx).div_ceil(8) * usize::from(cy);
-    let bitmap = read_bytes(src, size)?.to_vec();
+    let bitmap = read_bytes(src, Glyph::unpadded_bitmap_size(cx, cy))?.to_vec();
 
     Ok(FastGlyphData {
         cache_index,

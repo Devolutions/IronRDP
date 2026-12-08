@@ -115,13 +115,14 @@ fn check_nscodec_decode() {
 
 // oracle: spec crates/ironrdp-fuzzing/src/oracles/mod.rs §rdpsnd_codec_decode (no panic for any accepted format; seeds built from the FFmpeg vectors in crates/ironrdp-testsuite-core/test_data/audio)
 #[test]
-fn check_drawing_orders_decode() {
-    check!(drawing_orders_decode);
-}
-
-#[test]
 fn check_rdpsnd_codec_decode() {
     check!(rdpsnd_codec_decode);
+}
+
+// oracle: spec crates/ironrdp-fuzzing/src/oracles/mod.rs §drawing_orders_decode (no panic when an orders update is decoded twice with one decoder; hand-built coverage seeds for an OpaqueRect and a Switch Surface update, not crash reproductions)
+#[test]
+fn check_drawing_orders_decode() {
+    check!(drawing_orders_decode);
 }
 
 #[test]

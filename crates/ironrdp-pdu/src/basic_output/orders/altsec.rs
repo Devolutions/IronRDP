@@ -66,11 +66,10 @@ pub enum AltSecOrder {
     },
 }
 
-/// Decodes one alternate secondary order. `src` starts at its `controlFlags` byte.
-pub(super) fn decode(src: &mut ReadCursor<'_>) -> DecodeResult<AltSecOrder> {
-    let Some(&control_flags) = src.remaining().first() else {
-        return Err(invalid_field_err!("controlFlags", "missing order header"));
-    };
+/// Decodes one alternate secondary order.
+///
+/// `src` starts at its `controlFlags` byte, which the caller has already peeked as `control_flags`.
+pub(super) fn decode(src: &mut ReadCursor<'_>, control_flags: u8) -> DecodeResult<AltSecOrder> {
     let order_type = control_flags >> 2;
 
     if order_type == ORDER_TYPE_WINDOW {
@@ -87,7 +86,7 @@ pub(super) fn decode(src: &mut ReadCursor<'_>) -> DecodeResult<AltSecOrder> {
             let action = match read_u32(src)? {
                 0 => FrameMarkerAction::Begin,
                 1 => FrameMarkerAction::End,
-                _ => return Err(invalid_field_err!("action", "invalid frame marker action")),
+                _ => return Err(invalid_field_err!("action", "invalid frame marker action", in: src)),
             };
             AltSecOrder::FrameMarker(action)
         }
@@ -151,7 +150,7 @@ pub(super) fn decode(src: &mut ReadCursor<'_>) -> DecodeResult<AltSecOrder> {
             skip_u16_block(src)?;
             AltSecOrder::Skipped { order_type }
         }
-        _ => return Err(invalid_field_err!("controlFlags", "unknown alternate secondary order")),
+        _ => return Err(invalid_field_err!("controlFlags", "unknown alternate secondary order", in: src)),
     };
 
     Ok(order)
@@ -170,7 +169,7 @@ fn decode_create_offscreen_bitmap(src: &mut ReadCursor<'_>) -> DecodeResult<Crea
     let cx = read_u16(src)?;
     let cy = read_u16(src)?;
     if cx == 0 || cy == 0 {
-        return Err(invalid_field_err!("cx", "offscreen bitmap has no area"));
+        return Err(invalid_field_err!("cx", "offscreen bitmap has no area", in: src));
     }
 
     let delete_list = if delete_list_present {

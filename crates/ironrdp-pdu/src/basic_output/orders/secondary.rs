@@ -154,13 +154,14 @@ pub(super) fn decode(
     Ok(order)
 }
 
-fn bpp_from_cbr2(id: u16) -> DecodeResult<u8> {
+/// Maps the `bitsPerPixelId` of a Revision 2 or 3 Cache Bitmap order to a color depth.
+fn bpp_from_cbr2(id: u16) -> Option<u8> {
     match id {
-        3 => Ok(8),
-        4 => Ok(16),
-        5 => Ok(24),
-        6 => Ok(32),
-        _ => Err(invalid_field_err!("bitsPerPixelId", "invalid bitmap color depth")),
+        3 => Some(8),
+        4 => Some(16),
+        5 => Some(24),
+        6 => Some(32),
+        _ => None,
     }
 }
 
@@ -171,7 +172,7 @@ fn decode_cache_bitmap(src: &mut ReadCursor<'_>, compressed: bool, extra_flags: 
     let height = read_u8(src)?;
     let bpp = read_u8(src)?;
     if !(1..=32).contains(&bpp) {
-        return Err(invalid_field_err!("bitmapBpp", "invalid bitmap color depth"));
+        return Err(invalid_field_err!("bitmapBpp", "invalid bitmap color depth", in: src));
     }
     let mut length = usize::from(read_u16(src)?);
     let cache_index = read_u16(src)?;
@@ -180,7 +181,7 @@ fn decode_cache_bitmap(src: &mut ReadCursor<'_>, compressed: bool, extra_flags: 
         let _compression_header = read_bytes(src, 8)?;
         length = length
             .checked_sub(8)
-            .ok_or_else(|| invalid_field_err!("bitmapLength", "shorter than the compression header"))?;
+            .ok_or_else(|| invalid_field_err!("bitmapLength", "shorter than the compression header", in: src))?;
     }
     let data = read_bytes(src, length)?.to_vec();
 
@@ -197,7 +198,8 @@ fn decode_cache_bitmap(src: &mut ReadCursor<'_>, compressed: bool, extra_flags: 
 
 fn decode_cache_bitmap_v2(src: &mut ReadCursor<'_>, compressed: bool, extra_flags: u16) -> DecodeResult<CacheBitmapV2> {
     let cache_id = (extra_flags & 0x0007).to_le_bytes()[0];
-    let bpp = bpp_from_cbr2((extra_flags & 0x0078) >> 3)?;
+    let bpp = bpp_from_cbr2((extra_flags & 0x0078) >> 3)
+        .ok_or_else(|| invalid_field_err!("bitsPerPixelId", "invalid bitmap color depth", in: src))?;
     let flags = extra_flags >> 7;
 
     let key = if flags & CBR2_PERSISTENT_KEY_PRESENT != 0 {
@@ -212,7 +214,7 @@ fn decode_cache_bitmap_v2(src: &mut ReadCursor<'_>, compressed: bool, extra_flag
         read_2byte_unsigned(src)?
     };
     let mut length = usize::try_from(read_4byte_unsigned(src)?)
-        .map_err(|_| invalid_field_err!("bitmapLength", "bitmap length out of range"))?;
+        .map_err(|_| invalid_field_err!("bitmapLength", "bitmap length out of range", in: src))?;
     let encoded_cache_index = read_2byte_unsigned(src)?;
     let cache_index = if flags & CBR2_DO_NOT_CACHE != 0 {
         BITMAP_CACHE_WAITING_LIST_INDEX
@@ -249,7 +251,7 @@ fn decode_cache_bitmap_v3(src: &mut ReadCursor<'_>, extra_flags: u16) -> DecodeR
 
     let data_bpp = read_u8(src)?;
     if !(1..=32).contains(&data_bpp) {
-        return Err(invalid_field_err!("bpp", "invalid bitmap color depth"));
+        return Err(invalid_field_err!("bpp", "invalid bitmap color depth", in: src));
     }
     // Some servers leave bitsPerPixelId at zero; the bitmap data then carries the depth.
     let bpp = bpp_from_cbr2((extra_flags & 0x0078) >> 3).unwrap_or(data_bpp);
@@ -258,8 +260,8 @@ fn decode_cache_bitmap_v3(src: &mut ReadCursor<'_>, extra_flags: u16) -> DecodeR
     let codec_id = read_u8(src)?;
     let width = read_u16(src)?;
     let height = read_u16(src)?;
-    let length =
-        usize::try_from(read_u32(src)?).map_err(|_| invalid_field_err!("length", "bitmap length out of range"))?;
+    let length = usize::try_from(read_u32(src)?)
+        .map_err(|_| invalid_field_err!("length", "bitmap length out of range", in: src))?;
     let data = read_bytes(src, length)?.to_vec();
 
     Ok(CacheBitmapV3 {
@@ -282,7 +284,7 @@ fn decode_cache_color_table(src: &mut ReadCursor<'_>) -> DecodeResult<CacheColor
     let cache_index = read_u8(src)?;
     let number_colors = read_u16(src)?;
     if number_colors != 256 {
-        return Err(invalid_field_err!("numberColors", "color tables hold 256 entries"));
+        return Err(invalid_field_err!("numberColors", "color tables hold 256 entries", in: src));
     }
     let raw = read_bytes(src, usize::from(number_colors) * 4)?;
     // TS_COLOR_QUAD stores blue, green, red and a pad byte.
@@ -291,10 +293,8 @@ fn decode_cache_color_table(src: &mut ReadCursor<'_>) -> DecodeResult<CacheColor
 }
 
 fn read_glyph_bitmap(src: &mut ReadCursor<'_>, cx: u16, cy: u16) -> DecodeResult<Vec<u8>> {
-    let padded = Glyph::bitmap_size(cx, cy);
-    let size = usize::from(cx).div_ceil(8) * usize::from(cy);
-    let bytes = read_bytes(src, padded)?;
-    Ok(bytes[..size].to_vec())
+    let bytes = read_bytes(src, Glyph::bitmap_size(cx, cy))?;
+    Ok(bytes[..Glyph::unpadded_bitmap_size(cx, cy)].to_vec())
 }
 
 fn decode_cache_glyph(src: &mut ReadCursor<'_>) -> DecodeResult<CacheGlyph> {
@@ -352,7 +352,7 @@ fn decode_cache_brush(src: &mut ReadCursor<'_>) -> DecodeResult<CacheBrush> {
         BMF_16BPP => 16,
         BMF_24BPP => 24,
         BMF_32BPP => 32,
-        _ => return Err(invalid_field_err!("iBitmapFormat", "invalid brush color depth")),
+        _ => return Err(invalid_field_err!("iBitmapFormat", "invalid brush color depth", in: src)),
     };
     let width = read_u8(src)?;
     let height = read_u8(src)?;
@@ -373,7 +373,7 @@ fn decode_cache_brush(src: &mut ReadCursor<'_>) -> DecodeResult<CacheBrush> {
 
     let data = if bpp == 1 {
         if length != 8 {
-            return Err(invalid_field_err!("iBytes", "monochrome brushes hold 8 bytes"));
+            return Err(invalid_field_err!("iBytes", "monochrome brushes hold 8 bytes", in: src));
         }
         // Rows are sent bottom row first.
         let mut rows = read_bytes(src, 8)?.to_vec();
@@ -385,6 +385,9 @@ fn decode_cache_brush(src: &mut ReadCursor<'_>) -> DecodeResult<CacheBrush> {
         if length == compressed_length {
             decompress_brush(read_bytes(src, length)?, bytes_per_pixel)
         } else {
+            // An uncompressed brush is always eight full scanlines, so iBytes is not checked:
+            // at 32 bpp the 256 bytes do not fit in its eight bits.
+            // The order length still bounds the read.
             let scanline = 8 * bytes_per_pixel;
             let raw = read_bytes(src, scanline * 8)?;
             raw.chunks_exact(scanline).rev().flatten().copied().collect()
