@@ -858,7 +858,11 @@ pub struct CodecCapabilities {
     /// [2.2.3.9]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/8d489900-e903-4778-bb83-691c5ab719d5
     /// [2.2.3.10]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/ba94595b-04de-4fbd-8ee4-89d8ff8f5cf1
     pub avc420_in_mixed_frames: bool,
-    /// Small cache mode
+    /// The bitmap cache is constrained to 16 MB and 4,096 slots ([MS-RDPEGFX] 3.3.1.4)
+    ///
+    /// Set by `SMALL_CACHE`, and by version 10.3, which constrains the cache without a flag.
+    ///
+    /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
     pub small_cache: bool,
     /// Thin client mode
     pub thin_client: bool,
@@ -897,11 +901,11 @@ impl CodecCapabilities {
                 thin_client: false,
             },
             CapabilitySet::V10_3 { flags } => Self {
-                // V10.3 lacks SMALL_CACHE flag
                 avc420: !flags.contains(CapabilitiesV103Flags::AVC_DISABLED),
                 avc444: !flags.contains(CapabilitiesV103Flags::AVC_DISABLED),
                 avc420_in_mixed_frames: false,
-                small_cache: false,
+                // MS-RDPEGFX 3.3.1.4: version 10.3 always constrains the cache to 16 MB, and it has no flag for it.
+                small_cache: true,
                 thin_client: flags.contains(CapabilitiesV103Flags::AVC_THIN_CLIENT),
             },
             CapabilitySet::V10_4 { flags }
