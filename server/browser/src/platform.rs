@@ -1,7 +1,3 @@
-use std::path::PathBuf;
-
-use anyhow::Context as _;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Platform {
     MacOs,
@@ -56,25 +52,4 @@ impl Platform {
     pub const fn is_alt_system_key(self, alt_active: bool) -> bool {
         matches!(self, Self::Windows) && alt_active
     }
-}
-
-pub fn default_font() -> anyhow::Result<PathBuf> {
-    #[cfg(target_os = "macos")]
-    let candidates = [PathBuf::from("/System/Library/Fonts/Supplemental/Arial.ttf")];
-    #[cfg(windows)]
-    let candidates = [
-        PathBuf::from(std::env::var_os("WINDIR").context("WINDIR is unset; specify --font")?)
-            .join("Fonts")
-            .join("arial.ttf"),
-    ];
-    #[cfg(target_os = "linux")]
-    let candidates = [
-        PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
-        PathBuf::from("/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf"),
-        PathBuf::from("/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf"),
-    ];
-    candidates
-        .into_iter()
-        .find(|path| path.is_file())
-        .context("no toolbar font found; install a TrueType font or specify --font")
 }

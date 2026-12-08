@@ -1,6 +1,8 @@
-use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
+use std::time::Duration;
+
 use anyhow::{bail, ensure};
 
+use crate::chrome::{self, BarState, Chrome, Command, Hit, TabState};
 use crate::damage::{Damage, Rect};
 
 pub const INITIAL_WIDTH: u32 = 1280;
@@ -9,10 +11,11 @@ pub const MIN_WIDTH: u32 = 320;
 pub const MIN_HEIGHT: u32 = 240;
 pub const MAX_WIDTH: u32 = 3840;
 pub const MAX_HEIGHT: u32 = 2160;
-pub const MAX_TABS: usize = 8;
+pub const MAX_TABS: usize = chrome::TAB_SLOTS;
+/// The tab strip and toolbar's height at scale 1; [`Model::chrome_height`] gives it at the current scale.
 pub const CHROME_HEIGHT: u32 = 88;
-pub const TAB_STRIP_HEIGHT: u32 = 32;
-const DOWNLOAD_BAR_HEIGHT: u32 = 32;
+/// How long each step of the loading indicator's turn shows.
+const SPINNER_STEP: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChromeHover {
@@ -31,6 +34,7 @@ pub enum Action {
     Back { id: i32 },
     Forward { id: i32 },
     Reload { id: i32 },
+    Stop { id: i32 },
     Print { id: i32 },
     Zoom { id: i32, delta: i8 },
     CancelDownloads,
@@ -98,17 +102,31 @@ pub struct Model {
     cursor: usize,
     anchor: usize,
     pending_surrogate: Option<u16>,
-    font: Option<FontArc>,
     download_status: String,
+    /// The tab strip, toolbar and download bar, drawn in memory.
+    chrome: Chrome,
+    /// The scale the client asked for; the chrome is drawn at it as far as the desktop has room.
+    scale: f64,
+    /// The loading indicators' step.
+    spinner: u32,
+    /// Where the primary button's last press went, which decides where its release goes.
+    press: Press,
     /// Content areas painted since the last [`Model::compose_into`], in desktop coordinates.
     damage: Damage,
     /// What the frame given to [`Model::compose_into`] was last composed for: desktop size, generation and active
     /// tab. Any change recomposes the whole frame.
     composed: Option<(u32, u32, u64, i32)>,
-    /// Scratch rows the toolbar and download bar are drawn into before they are compared with the frame.
-    overlay: Vec<u8>,
-    /// A digest of what the toolbar and download bar showed when last drawn, to skip redrawing them unchanged.
-    overlay_key: Option<u64>,
+}
+
+/// Where a press of the primary button went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Press {
+    /// Nowhere the model tracks: content, or no press.
+    Released,
+    /// The chrome, which also gets the release.
+    Chrome,
+    /// The address field, which the press focused; the release has nothing to do.
+    Focused,
 }
 
 impl Model {
@@ -126,12 +144,13 @@ impl Model {
             cursor: 0,
             anchor: 0,
             pending_surrogate: None,
-            font: None,
             download_status: String::new(),
+            chrome: Chrome::new(width, 1.0)?,
+            scale: 1.0,
+            spinner: 0,
+            press: Press::Released,
             damage: Damage::default(),
             composed: None,
-            overlay: Vec::new(),
-            overlay_key: None,
         };
         model.new_tab("about:blank")?;
         Ok(model)
@@ -142,10 +161,37 @@ impl Model {
     }
 
     pub fn content_dimensions(&self) -> (u32, u32) {
-        (
-            self.width,
-            self.height - CHROME_HEIGHT - if self.download_status.is_empty() { 0 } else { 32 },
-        )
+        (self.width, self.height - self.chrome_height() - self.download_height())
+    }
+
+    /// The tab strip and toolbar's height in desktop pixels.
+    pub fn chrome_height(&self) -> u32 {
+        self.chrome.bar_height()
+    }
+
+    /// The download bar's height in desktop pixels, 0 while it is hidden.
+    fn download_height(&self) -> u32 {
+        if self.download_status.is_empty() {
+            0
+        } else {
+            self.chrome.download_height()
+        }
+    }
+
+    /// The download bar's top row, while it shows.
+    fn download_top(&self) -> Option<u32> {
+        (!self.download_status.is_empty()).then(|| self.height - self.chrome.download_height())
+    }
+
+    /// The scale the chrome is drawn at.
+    pub fn chrome_scale(&self) -> f64 {
+        self.chrome.scale()
+    }
+
+    /// The scale the client asked for, limited so the bars take at most half the desktop's height.
+    fn fitted_scale(&self) -> f64 {
+        let room = f64::from(self.height) / 2.0 / (chrome::BAR_HEIGHT + chrome::DOWNLOAD_BAR_HEIGHT);
+        self.scale.min(room).max(1.0)
     }
 
     pub fn generation(&self) -> u64 {
@@ -178,6 +224,7 @@ impl Model {
             .checked_add(u64::from(layout_changed))
             .ok_or_else(|| anyhow::anyhow!("resize generation exhausted"))?;
         self.download_status = status.to_owned();
+        self.chrome.set_download_status(status);
         if layout_changed {
             self.generation = generation;
             self.clear_surfaces();
@@ -185,9 +232,30 @@ impl Model {
         Ok(true)
     }
 
+    /// Draws the chrome's text in the font `bytes` hold instead of the system's UI font.
     pub fn set_font(&mut self, bytes: Vec<u8>) -> anyhow::Result<()> {
-        self.font = Some(FontArc::try_from_vec(bytes).map_err(|_| anyhow::anyhow!("invalid shell font"))?);
+        let family = chrome::load_font(bytes)?;
+        self.chrome.set_font_family(&family);
         Ok(())
+    }
+
+    /// Draws the chrome at `scale`, the client's desktop scale factor, as far as the desktop has room for it.
+    ///
+    /// Returns whether the content area changed, which starts a new layout generation as a resize does.
+    pub fn set_scale(&mut self, scale: f64) -> anyhow::Result<bool> {
+        self.scale = if scale.is_finite() { scale } else { 1.0 };
+        let fitted = self.fitted_scale();
+        if fitted == self.chrome.scale() {
+            return Ok(false);
+        }
+        let generation = self
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("resize generation exhausted"))?;
+        self.chrome.resize(self.width, fitted);
+        self.generation = generation;
+        self.clear_surfaces();
+        Ok(true)
     }
 
     pub fn resize(&mut self, width: u32, height: u32) -> anyhow::Result<()> {
@@ -202,6 +270,7 @@ impl Model {
         self.width = width;
         self.height = height;
         self.generation = generation;
+        self.chrome.resize(width, self.fitted_scale());
         self.clear_surfaces();
         Ok(())
     }
@@ -339,9 +408,10 @@ impl Model {
             }
         }
         if id == self.active {
+            let top = self.chrome_height();
             for rect in rects {
                 self.damage
-                    .add(Rect::new(rect.x, rect.y + CHROME_HEIGHT, rect.width, rect.height));
+                    .add(Rect::new(rect.x, rect.y + top, rect.width, rect.height));
             }
         }
         Ok(())
@@ -356,7 +426,7 @@ impl Model {
         let bottom = (i64::from(popup.y) + i64::from(popup.height)).clamp(top, i64::from(content_height));
         // Each value lies within the desktop, so it fits in u32.
         let [left, top, right, bottom] = [left, top, right, bottom].map(|value| value as u32);
-        Rect::new(left, top + CHROME_HEIGHT, right - left, bottom - top)
+        Rect::new(left, top + self.chrome_height(), right - left, bottom - top)
     }
 
     fn damage_popup(&mut self, index: usize) {
@@ -407,80 +477,190 @@ impl Model {
     }
 
     pub fn content_point(&self, x: i32, y: i32) -> Option<(i32, i32)> {
-        let bottom = self.height - if self.download_status.is_empty() { 0 } else { 32 };
-        (0 <= x && x < self.width as i32 && CHROME_HEIGHT as i32 <= y && y < bottom as i32)
-            .then(|| (x, y - CHROME_HEIGHT as i32))
+        let top = i32::try_from(self.chrome_height()).ok()?;
+        let bottom = i32::try_from(self.height - self.download_height()).ok()?;
+        let width = i32::try_from(self.width).ok()?;
+        (0 <= x && x < width && top <= y && y < bottom).then(|| (x, y - top))
+    }
+
+    fn inside(&self, x: i32, y: i32) -> bool {
+        u32::try_from(x).is_ok_and(|x| x < self.width) && u32::try_from(y).is_ok_and(|y| y < self.height)
+    }
+
+    /// What of the chrome is at (`x`, `y`), or `None` outside it.
+    fn hit(&self, x: i32, y: i32) -> Option<Hit> {
+        if !self.inside(x, y) || self.content_point(x, y).is_some() {
+            return None;
+        }
+        Some(match self.download_top() {
+            Some(top) if i64::from(top) <= i64::from(y) => {
+                self.chrome.hit_download(f64::from(x), f64::from(y) - f64::from(top))
+            }
+            _ => self.chrome.hit_bar(f64::from(x), f64::from(y)),
+        })
     }
 
     pub fn chrome_hover(&self, x: i32, y: i32) -> ChromeHover {
-        if !(0 <= x && x < self.width as i32 && 0 <= y && y < self.height as i32) {
+        if !self.inside(x, y) {
             return ChromeHover::Arrow;
         }
-        if self.content_point(x, y).is_some() {
-            return ChromeHover::Content;
-        }
-        if !self.download_status.is_empty() && self.height as i32 - 32 <= y {
-            return if self.width as i32 - 96 <= x {
-                ChromeHover::Interactive
-            } else {
-                ChromeHover::Arrow
-            };
-        }
-        if y < TAB_STRIP_HEIGHT as i32 {
-            let width = self.tab_width();
-            let index = x as usize / width;
-            if index < self.tabs.len() || (x < (width * self.tabs.len() + 32) as i32 && self.tabs.len() < MAX_TABS) {
-                return ChromeHover::Interactive;
-            }
-            return ChromeHover::Arrow;
-        }
-        if 104 <= x && x < self.width as i32 - 8 {
-            ChromeHover::Address
-        } else if (0..96).contains(&x) && self.active != 0 {
-            ChromeHover::Interactive
-        } else {
-            ChromeHover::Arrow
+        match self.hit(x, y) {
+            None => ChromeHover::Content,
+            Some(Hit::Address) => ChromeHover::Address,
+            Some(Hit::Button) => ChromeHover::Interactive,
+            Some(Hit::Background) => ChromeHover::Arrow,
         }
     }
 
-    pub fn click(&mut self, x: i32, y: i32) -> Option<Action> {
-        if !(0 <= x && x < self.width as i32 && 0 <= y && y < self.height as i32) {
-            return None;
+    /// Moves the pointer to (`x`, `y`) on the desktop, which the chrome follows for hover and for drags that started
+    /// on it.
+    pub fn pointer_move(&mut self, x: i32, y: i32) {
+        self.sync_chrome();
+        if self.chrome.has_capture() || self.hit(x, y).is_some() {
+            self.chrome
+                .pointer_move(f64::from(x), f64::from(y), self.download_top());
+            self.sync_selection();
+        } else {
+            self.chrome.pointer_leave();
         }
-        if !self.download_status.is_empty() && self.height as i32 - 32 <= y {
-            return (self.width as i32 - 96 <= x).then_some(Action::CancelDownloads);
-        }
-        if y < TAB_STRIP_HEIGHT as i32 {
-            self.blur_address();
-            let width = self.tab_width();
-            let index = x as usize / width;
-            if let Some(tab) = self.tabs.get(index) {
-                return Some(if width - 24 <= x as usize % width {
-                    Action::CloseTab { id: tab.id }
-                } else {
-                    Action::Activate { id: tab.id }
-                });
-            }
-            return (x < (width * self.tabs.len() + 32) as i32 && self.tabs.len() < MAX_TABS).then_some(Action::NewTab);
-        }
-        if y < CHROME_HEIGHT as i32 {
-            if 104 <= x && x < self.width as i32 - 8 {
-                self.focus_address();
-                return None;
-            }
-            self.blur_address();
-            if self.active == 0 {
-                return None;
-            }
-            return match x {
-                0..32 => Some(Action::Back { id: self.active }),
-                32..64 => Some(Action::Forward { id: self.active }),
-                64..96 => Some(Action::Reload { id: self.active }),
-                _ => None,
+    }
+
+    /// The pointer left the desktop, or a touch or pen contact ended.
+    pub fn pointer_leave(&mut self) {
+        self.chrome.pointer_leave();
+    }
+
+    /// Whether the primary button went down on the chrome, which then also takes its release.
+    pub fn chrome_pressed(&self) -> bool {
+        self.press != Press::Released
+    }
+
+    /// Presses or releases the primary button at (`x`, `y`) on the desktop, and returns what that asks for.
+    ///
+    /// Tabs activate as they are pressed, other buttons when released over them. A press anywhere but the address
+    /// field blurs it; a press on it focuses it with everything selected, and once it has focus, presses and drags
+    /// place the caret and select.
+    pub fn pointer_button(&mut self, x: i32, y: i32, pressed: bool) -> Option<Action> {
+        self.sync_chrome();
+        let (px, py) = (f64::from(x), f64::from(y));
+        if !pressed {
+            return match std::mem::replace(&mut self.press, Press::Released) {
+                Press::Released => None,
+                Press::Focused => {
+                    self.pointer_move(x, y);
+                    None
+                }
+                Press::Chrome => {
+                    let commands = self.chrome.pointer_button(px, py, false, self.download_top());
+                    self.sync_selection();
+                    self.command_action(&commands)
+                }
             };
         }
-        self.blur_address();
-        None
+        let Some(hit) = self.hit(x, y) else {
+            self.blur_address();
+            self.sync_chrome();
+            self.chrome.pointer_leave();
+            return None;
+        };
+        if hit == Hit::Address && !self.focused {
+            self.focus_address();
+            self.press = Press::Focused;
+            self.pointer_move(x, y);
+            return None;
+        }
+        if hit != Hit::Address {
+            self.blur_address();
+            self.sync_chrome();
+        }
+        self.press = Press::Chrome;
+        let commands = self.chrome.pointer_button(px, py, true, self.download_top());
+        self.sync_selection();
+        self.command_action(&commands)
+    }
+
+    /// A press and release of the primary button at (`x`, `y`), as a tap gives.
+    pub fn click(&mut self, x: i32, y: i32) -> Option<Action> {
+        let pressed = self.pointer_button(x, y, true);
+        let released = self.pointer_button(x, y, false);
+        pressed.or(released)
+    }
+
+    /// Advances the loading indicators to `elapsed`, measured from any fixed start, and returns whether the chrome
+    /// changed.
+    pub fn animate(&mut self, elapsed: Duration) -> bool {
+        let step = if self.tabs.iter().any(|tab| tab.loading) {
+            let steps = u128::from(chrome::SPINNER_STEPS);
+            // The remainder is below the step count, so it fits in u32.
+            (elapsed.as_millis() / SPINNER_STEP.as_millis() % steps) as u32
+        } else {
+            0
+        };
+        let changed = step != self.spinner;
+        self.spinner = step;
+        changed
+    }
+
+    fn command_action(&self, commands: &[Command]) -> Option<Action> {
+        let id = self.active;
+        commands.iter().find_map(|command| match *command {
+            Command::Activate(index) => self.tabs.get(index).map(|tab| Action::Activate { id: tab.id }),
+            Command::Close(index) => self.tabs.get(index).map(|tab| Action::CloseTab { id: tab.id }),
+            Command::NewTab => (self.tabs.len() < MAX_TABS).then_some(Action::NewTab),
+            Command::Back => (id != 0).then_some(Action::Back { id }),
+            Command::Forward => (id != 0).then_some(Action::Forward { id }),
+            Command::Reload => (id != 0).then_some(Action::Reload { id }),
+            Command::Stop => (id != 0).then_some(Action::Stop { id }),
+            Command::CancelDownloads => Some(Action::CancelDownloads),
+        })
+    }
+
+    /// What the tab strip and toolbar show for the model.
+    fn bar_state(&self) -> BarState {
+        let active = self.tabs.iter().find(|tab| tab.id == self.active);
+        BarState {
+            tabs: self
+                .tabs
+                .iter()
+                .map(|tab| TabState {
+                    title: tab_title(tab).to_owned(),
+                    loading: tab.loading,
+                    active: tab.id == self.active,
+                })
+                .collect(),
+            can_add_tab: self.tabs.len() < MAX_TABS,
+            navigable: active.is_some(),
+            loading: active.is_some_and(|tab| tab.loading),
+            address: self.address.clone(),
+            focused: self.focused,
+            selection: (
+                self.address[..self.anchor].chars().count(),
+                self.address[..self.cursor].chars().count(),
+            ),
+            error: active.is_some_and(|tab| tab.error.is_some()),
+            secure: self.address.starts_with("https://"),
+            spinner: self.spinner,
+        }
+    }
+
+    fn sync_chrome(&mut self) {
+        let state = self.bar_state();
+        self.chrome.show(&state);
+    }
+
+    /// Takes the selection pointer input made in the address field.
+    fn sync_selection(&mut self) {
+        if !self.focused {
+            return;
+        }
+        let (anchor, caret) = self.chrome.address_selection();
+        let byte = |chars: usize| {
+            self.address
+                .char_indices()
+                .nth(chars)
+                .map_or(self.address.len(), |(index, _)| index)
+        };
+        (self.anchor, self.cursor) = (byte(anchor), byte(caret));
     }
 
     pub fn text(&mut self, text: &str) -> bool {
@@ -654,35 +834,43 @@ impl Model {
         KeyResult::Consumed
     }
 
-    pub fn compose(&self) -> Vec<u8> {
+    pub fn compose(&mut self) -> Vec<u8> {
+        self.sync_chrome();
         let mut frame = vec![255; byte_len(self.width, self.height)];
         let (width, height) = self.content_dimensions();
-        self.compose_content(&mut frame, Rect::new(0, CHROME_HEIGHT, width, height));
-        self.draw_chrome(&mut frame[..byte_len(self.width, CHROME_HEIGHT)]);
-        if !self.download_status.is_empty() {
-            let top = byte_len(self.width, self.height - DOWNLOAD_BAR_HEIGHT);
-            self.draw_download_bar(&mut frame[top..]);
+        self.compose_content(&mut frame, Rect::new(0, self.chrome_height(), width, height));
+        let stride = self.width as usize * 4;
+        self.chrome
+            .snapshot_bar(&mut frame[..byte_len(self.width, self.chrome_height())], stride);
+        if let Some(top) = self.download_top() {
+            self.chrome
+                .snapshot_download(&mut frame[byte_len(self.width, top)..], stride);
         }
         frame
     }
 
     /// Brings `frame` up to date with the model and returns the areas that changed.
     ///
-    /// `frame` must hold what the previous call left in it. Painted content is copied in where it was painted; when
-    /// anything the toolbar or download bar shows changed, they are redrawn and the rows that differ are copied in. A
-    /// change of desktop size, layout generation or active tab recomposes the whole frame.
+    /// `frame` must hold what the previous call left in it. Painted content is copied in where it was painted, and the
+    /// chrome draws what changed in it. A change of desktop size, layout generation or active tab recomposes the whole
+    /// frame.
     pub fn compose_into(&mut self, frame: &mut Vec<u8>) -> Vec<Rect> {
+        self.sync_chrome();
         let key = (self.width, self.height, self.generation, self.active);
         if frame.len() != byte_len(self.width, self.height) || self.composed != Some(key) {
-            *frame = self.compose();
+            frame.clear();
+            frame.resize(byte_len(self.width, self.height), 255);
+            let (width, height) = self.content_dimensions();
+            self.compose_content(frame, Rect::new(0, self.chrome_height(), width, height));
+            self.chrome.invalidate();
+            self.render_chrome(frame);
             self.composed = Some(key);
-            self.overlay_key = Some(self.overlay_key());
             self.damage.clear();
             return vec![Rect::new(0, 0, self.width, self.height)];
         }
         let mut changed = Damage::default();
         let (width, height) = self.content_dimensions();
-        let content = Rect::new(0, CHROME_HEIGHT, width, height);
+        let content = Rect::new(0, self.chrome_height(), width, height);
         for rect in self.damage.take() {
             let rect = rect.intersect(&content);
             if !rect.is_empty() {
@@ -690,51 +878,45 @@ impl Model {
                 changed.add(rect);
             }
         }
-        let overlay_key = self.overlay_key();
-        if self.overlay_key != Some(overlay_key) {
-            self.overlay_key = Some(overlay_key);
-            let mut scratch = std::mem::take(&mut self.overlay);
-            scratch.clear();
-            scratch.resize(byte_len(self.width, CHROME_HEIGHT), 0);
-            self.draw_chrome(&mut scratch);
-            changed.extend(copy_changed(frame, &scratch, self.width, 0));
-            if !self.download_status.is_empty() {
-                let top = self.height - DOWNLOAD_BAR_HEIGHT;
-                scratch.clear();
-                scratch.resize(byte_len(self.width, DOWNLOAD_BAR_HEIGHT), 0);
-                self.draw_download_bar(&mut scratch);
-                changed.extend(copy_changed(frame, &scratch, self.width, top));
-            }
-            self.overlay = scratch;
-        }
+        changed.extend(self.render_chrome(frame));
         changed.take()
     }
 
-    /// A digest of everything [`Self::draw_chrome`] and [`Self::draw_download_bar`] draw from.
-    fn overlay_key(&self) -> u64 {
-        use std::hash::{Hash as _, Hasher as _};
-
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (self.width, self.active, self.font.is_some()).hash(&mut hasher);
-        (&self.address, self.focused, self.cursor, self.anchor).hash(&mut hasher);
-        self.download_status.hash(&mut hasher);
-        for tab in &self.tabs {
-            (tab.id, &tab.title, &tab.url, tab.loading, tab.error.is_some()).hash(&mut hasher);
+    /// Draws what changed in the chrome into its rows of `frame`, and returns where.
+    fn render_chrome(&mut self, frame: &mut [u8]) -> Vec<Rect> {
+        let stride = self.width as usize * 4;
+        let rect = |area: chrome::PixelRect, top: u32| Rect::new(area.x, area.y + top, area.width, area.height);
+        let bar = byte_len(self.width, self.chrome_height());
+        let mut changed: Vec<Rect> = self
+            .chrome
+            .render_bar(&mut frame[..bar], stride)
+            .into_iter()
+            .map(|area| rect(area, 0))
+            .collect();
+        if let Some(top) = self.download_top() {
+            let rows = &mut frame[byte_len(self.width, top)..];
+            changed.extend(
+                self.chrome
+                    .render_download(rows, stride)
+                    .into_iter()
+                    .map(|area| rect(area, top)),
+            );
         }
-        hasher.finish()
+        changed
     }
 
     /// Composes the active tab's view and popup into `rect` of the content area of `frame`.
     fn compose_content(&self, frame: &mut [u8], rect: Rect) {
         let stride = self.width as usize * 4;
         let row_len = rect.width as usize * 4;
+        let top = self.chrome_height();
         let tab = self.tabs.iter().find(|tab| tab.id == self.active);
         for y in rect.y..rect.bottom() {
             let target = y as usize * stride + rect.x as usize * 4;
             let row = &mut frame[target..target + row_len];
             match tab {
                 Some(tab) => {
-                    let source = (y - CHROME_HEIGHT) as usize * stride + rect.x as usize * 4;
+                    let source = (y - top) as usize * stride + rect.x as usize * 4;
                     row.copy_from_slice(&tab.pixels[source..source + row_len]);
                 }
                 None => row.fill(255),
@@ -747,36 +929,12 @@ impl Model {
         let length = overlap.width as usize * 4;
         for y in overlap.y..overlap.bottom() {
             // The overlap lies inside the popup, so these offsets are within its pixels.
-            let popup_y = (i64::from(y) - i64::from(CHROME_HEIGHT) - i64::from(popup.y)) as usize;
+            let popup_y = (i64::from(y) - i64::from(top) - i64::from(popup.y)) as usize;
             let popup_x = (i64::from(overlap.x) - i64::from(popup.x)) as usize;
             let source = (popup_y * popup.width as usize + popup_x) * 4;
             let target = y as usize * stride + overlap.x as usize * 4;
             frame[target..target + length].copy_from_slice(&popup.pixels[source..source + length]);
         }
-    }
-
-    /// Draws the download bar into `bar`, the bar's rows of the frame.
-    fn draw_download_bar(&self, bar: &mut [u8]) {
-        fill_rect(
-            bar,
-            self.width,
-            0,
-            0,
-            self.width,
-            DOWNLOAD_BAR_HEIGHT,
-            [225, 225, 225, 255],
-        );
-        self.draw_text(bar, &self.download_status, 8, 8, self.width - 100, [35, 35, 35, 255]);
-        fill_rect(
-            bar,
-            self.width,
-            self.width - 96,
-            0,
-            96,
-            DOWNLOAD_BAR_HEIGHT,
-            [180, 190, 215, 255],
-        );
-        self.draw_text(bar, "Cancel all", self.width - 88, 8, self.width, [35, 35, 35, 255]);
     }
 
     fn tab_index(&self, id: i32) -> anyhow::Result<usize> {
@@ -830,130 +988,16 @@ impl Model {
             .next()
             .map_or(self.cursor, |ch| self.cursor + ch.len_utf8())
     }
+}
 
-    fn tab_width(&self) -> usize {
-        ((self.width as usize - 32) / self.tabs.len().max(1)).min(180)
-    }
-
-    fn draw_chrome(&self, frame: &mut [u8]) {
-        fill_rect(frame, self.width, 0, 0, self.width, CHROME_HEIGHT, [224, 222, 220, 255]);
-        let width = self.tab_width() as u32;
-        for (index, tab) in self.tabs.iter().enumerate() {
-            let x = index as u32 * width;
-            let color = if tab.id == self.active {
-                [250, 249, 248, 255]
-            } else {
-                [200, 198, 196, 255]
-            };
-            fill_rect(frame, self.width, x + 1, 2, width - 2, 30, color);
-            let title = if tab.title.is_empty() { &tab.url } else { &tab.title };
-            self.draw_text(frame, title, x + 6, 8, x + width - 25, [40, 40, 40, 255]);
-            self.draw_text(frame, "x", x + width - 19, 8, x + width - 3, [40, 40, 40, 255]);
-            if tab.loading {
-                fill_rect(frame, self.width, x + 2, 29, width - 4, 3, [220, 130, 30, 255]);
-            }
-        }
-        if self.tabs.len() < MAX_TABS {
-            self.draw_text(
-                frame,
-                "+",
-                width * self.tabs.len() as u32 + 10,
-                7,
-                self.width,
-                [40, 40, 40, 255],
-            );
-        }
-        for (label, x) in [("<", 12), (">", 44), ("R", 76)] {
-            self.draw_text(frame, label, x, 50, x + 20, [40, 40, 40, 255]);
-        }
-        let border = if self.focused {
-            [210, 110, 30, 255]
-        } else {
-            [170, 170, 170, 255]
-        };
-        fill_rect(frame, self.width, 103, 42, self.width - 110, 36, border);
-        fill_rect(frame, self.width, 105, 44, self.width - 114, 32, [255; 4]);
-        let text_color = if self.tabs.iter().any(|tab| tab.id == self.active && tab.error.is_some()) {
-            [45, 45, 180, 255]
-        } else {
-            [35, 35, 35, 255]
-        };
-        let end = self.width - 14;
-        let start = 112;
-        let visible_start = if self.focused {
-            self.address[..self.cursor]
-                .char_indices()
-                .rev()
-                .take(((end - start) / 9) as usize)
-                .last()
-                .map_or(self.cursor, |(index, _)| index)
-        } else {
-            0
-        };
-        let text = &self.address[visible_start..];
-        if self.focused && self.anchor != self.cursor {
-            let selection_start = self.cursor.min(self.anchor).max(visible_start);
-            let selection_end = self.cursor.max(self.anchor).max(visible_start);
-            let x = start + self.text_width(&self.address[visible_start..selection_start]);
-            let length = self.text_width(&self.address[selection_start..selection_end]);
-            if x < end {
-                fill_rect(frame, self.width, x, 47, length.min(end - x), 25, [245, 220, 190, 255]);
-            }
-        }
-        self.draw_text(frame, text, start, 51, end, text_color);
-        if self.focused {
-            let x = start + self.text_width(&self.address[visible_start..self.cursor]);
-            if x < end {
-                fill_rect(frame, self.width, x, 48, 1, 22, [30, 30, 30, 255]);
-            }
-        }
-    }
-
-    fn text_width(&self, text: &str) -> u32 {
-        self.font.as_ref().map_or(text.chars().count() as u32 * 8, |font| {
-            let scaled = font.as_scaled(PxScale::from(16.0));
-            text.chars()
-                .map(|ch| scaled.h_advance(font.glyph_id(ch)))
-                .sum::<f32>()
-                .ceil() as u32
-        })
-    }
-
-    fn draw_text(&self, frame: &mut [u8], text: &str, x: u32, y: u32, right: u32, color: [u8; 4]) {
-        let Some(font) = &self.font else { return };
-        let scaled = font.as_scaled(PxScale::from(16.0));
-        let mut position = point(x as f32, y as f32 + scaled.ascent());
-        for ch in text.chars() {
-            let mut glyph = scaled.scaled_glyph(ch);
-            let advance = scaled.h_advance(glyph.id);
-            if right as f32 <= position.x {
-                break;
-            }
-            glyph.position = position;
-            if let Some(outlined) = font.outline_glyph(glyph) {
-                let bounds = outlined.px_bounds();
-                outlined.draw(|gx, gy, coverage| {
-                    let px = bounds.min.x as i32 + gx as i32;
-                    let py = bounds.min.y as i32 + gy as i32;
-                    let offset = (py.max(0) as usize * self.width as usize + px.max(0) as usize) * 4;
-                    // `frame` may hold only the toolbar's or the download bar's rows.
-                    if x as i32 <= px
-                        && px < right.min(self.width) as i32
-                        && 0 <= py
-                        && py < self.height as i32
-                        && offset + 4 <= frame.len()
-                    {
-                        for channel in 0..3 {
-                            frame[offset + channel] = (f32::from(color[channel]) * coverage
-                                + f32::from(frame[offset + channel]) * (1.0 - coverage))
-                                .round() as u8;
-                        }
-                        frame[offset + 3] = 255;
-                    }
-                });
-            }
-            position.x += advance;
-        }
+/// What a tab's strip entry calls it: its title, else its address while that says more than a blank page.
+fn tab_title(tab: &Tab) -> &str {
+    if !tab.title.is_empty() {
+        &tab.title
+    } else if tab.url == "about:blank" {
+        ""
+    } else {
+        &tab.url
     }
 }
 
@@ -967,46 +1011,4 @@ fn validate_dimensions(width: u32, height: u32) -> anyhow::Result<()> {
 
 fn byte_len(width: u32, height: u32) -> usize {
     width as usize * height as usize * 4
-}
-
-/// Copies the rows of `scratch` that differ from `frame`'s rows starting at `top`, and returns the changed area.
-fn copy_changed(frame: &mut [u8], scratch: &[u8], width: u32, top: u32) -> Option<Rect> {
-    let stride = width as usize * 4;
-    let start = top as usize * stride;
-    let target = &mut frame[start..start + scratch.len()];
-    let mut changed: Option<Rect> = None;
-    for (y, (old, new)) in target
-        .chunks_exact_mut(stride)
-        .zip(scratch.chunks_exact(stride))
-        .enumerate()
-    {
-        if old == new {
-            continue;
-        }
-        let first = old
-            .chunks_exact(4)
-            .zip(new.chunks_exact(4))
-            .position(|(a, b)| a != b)
-            .unwrap_or(0);
-        let last = old
-            .chunks_exact(4)
-            .zip(new.chunks_exact(4))
-            .rposition(|(a, b)| a != b)
-            .unwrap_or(first);
-        old[first * 4..(last + 1) * 4].copy_from_slice(&new[first * 4..(last + 1) * 4]);
-        // Row and column indices lie within the desktop, so they fit in u32.
-        let row = Rect::new(first as u32, top + y as u32, (last - first + 1) as u32, 1);
-        changed = Some(changed.map_or(row, |area| area.union(&row)));
-    }
-    changed
-}
-
-fn fill_rect(frame: &mut [u8], stride: u32, x: u32, y: u32, width: u32, height: u32, color: [u8; 4]) {
-    for row in y..y + height {
-        let start = (row as usize * stride as usize + x as usize) * 4;
-        let end = start + width as usize * 4;
-        for pixel in frame[start..end].chunks_exact_mut(4) {
-            pixel.copy_from_slice(&color);
-        }
-    }
 }

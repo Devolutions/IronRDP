@@ -10,6 +10,18 @@ use tokio::sync::watch;
 pub(crate) struct SessionViewConfig {
     pub timezone: Option<TimezoneInfo>,
     pub base_zoom: f64,
+    /// The client's desktop scale factor in percent, as it sent it.
+    pub desktop_scale_factor: Option<u32>,
+}
+
+impl SessionViewConfig {
+    /// The scale the client asks the desktop to be drawn at: 1 without a scale factor or with one outside the range
+    /// MS-RDPBCGR allows.
+    pub(crate) fn scale(&self) -> f64 {
+        self.desktop_scale_factor
+            .filter(|scale| (100..=500).contains(scale))
+            .map_or(1.0, |scale| f64::from(scale) / 100.0)
+    }
 }
 
 #[derive(Clone)]
