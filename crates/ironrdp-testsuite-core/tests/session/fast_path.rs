@@ -827,7 +827,7 @@ fn nscodec_surface_bits_frame(
         },
         extended_bitmap_data: ExtendedBitmapDataPdu {
             bpp: 32,
-            codec_id: 1, // the ID the client advertises for NSCodec
+            codec_id: 1, // CODEC_ID_NSCODEC
             width,
             height,
             header: None,
@@ -898,7 +898,8 @@ fn malformed_nscodec_surface_bits_are_dropped_and_request_a_redraw() {
 }
 
 /// The decoder allocates its planes from the bitmap's size, so a bitmap that does not fit on the desktop is dropped
-/// before decoding. Its stream is empty: decoding it would fail and ask for a redraw.
+/// before decoding.
+/// Its stream is empty: decoding it would fail and ask for a redraw.
 // oracle: spec MS-RDPBCGR §2.2.9.2.1.1 (the bitmap's width and height place it on the desktop)
 // oracle: mutant guard against decoding a bitmap that does not fit on the desktop
 #[rstest::rstest]

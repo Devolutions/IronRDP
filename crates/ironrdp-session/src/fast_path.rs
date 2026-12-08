@@ -825,9 +825,9 @@ impl Processor {
                                 height,
                             ) {
                                 Ok(pixels) => pixels,
-                                // MS-RDPNSC 3.1.5.2 says the connection SHOULD be dropped on invalid data. Like the
-                                // other surface bits codecs, the bitmap is skipped and a redraw requested instead, so
-                                // one bad bitmap does not end the session.
+                                // MS-RDPNSC 3.1.5.2 says the connection SHOULD be dropped on invalid data.
+                                // Like the other surface bits codecs, the bitmap is skipped and a redraw requested
+                                // instead, so one bad bitmap does not end the session.
                                 Err(error) => {
                                     warn!(%error, "Ignoring malformed NSCodec surface bits");
                                     self.request_bitmap_recovery();
@@ -837,6 +837,8 @@ impl Processor {
                             for pixel in pixels.chunks_exact_mut(4) {
                                 pixel.swap(0, 2);
                             }
+                            // The decoder returns four bytes for each of the `width` x `height` pixels, and the
+                            // destination has that same size, so the buffer covers exactly the destination.
                             let rectangle = image.apply_rgba32(&pixels, &destination, false)?;
                             update_rectangle = update_rectangle
                                 .map(|rect: InclusiveRectangle| rect.union(&rectangle))
