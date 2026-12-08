@@ -709,11 +709,6 @@ impl Debug for CodecId {
 }
 
 impl CodecId {
-    /// The value carried in the `codecID` field of the Extended Bitmap Data and the Bitmap Codec.
-    pub const fn as_u8(self) -> u8 {
-        self.0
-    }
-
     pub const fn from_u8(value: u8) -> Option<Self> {
         match value {
             0 => Some(CODEC_ID_NONE),

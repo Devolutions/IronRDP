@@ -152,7 +152,8 @@ impl Processor {
     }
 
     /// Returns whether a malformed visual update requires a one-time full redraw request.
-    pub fn take_bitmap_recovery_request(&mut self) -> bool {
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
+    pub(crate) fn take_bitmap_recovery_request(&mut self) -> bool {
         core::mem::take(&mut self.bitmap_recovery_pending)
     }
 
@@ -814,9 +815,7 @@ impl Processor {
                             };
                             // The decoder allocates planes from the bitmap's size, so a bitmap that cannot land on
                             // the desktop is dropped before decoding.
-                            let fits_on_desktop =
-                                destination.right < image.width() && destination.bottom < image.height();
-                            if !fits_on_desktop {
+                            if !image.rect_fits(&destination) {
                                 warn!(?destination, "Ignoring NSCodec surface bits outside the desktop");
                                 continue;
                             }
@@ -826,6 +825,9 @@ impl Processor {
                                 height,
                             ) {
                                 Ok(pixels) => pixels,
+                                // MS-RDPNSC 3.1.5.2 says the connection SHOULD be dropped on invalid data. Like the
+                                // other surface bits codecs, the bitmap is skipped and a redraw requested instead, so
+                                // one bad bitmap does not end the session.
                                 Err(error) => {
                                     warn!(%error, "Ignoring malformed NSCodec surface bits");
                                     self.request_bitmap_recovery();

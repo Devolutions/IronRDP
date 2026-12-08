@@ -13,7 +13,7 @@ use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
 use ironrdp_pdu::pointer::{
     ColorPointerAttribute, LargePointerAttribute, Point16, PointerAttribute, PointerUpdateData,
 };
-use ironrdp_pdu::rdp::capability_sets::{CODEC_ID_NSCODEC, CmdFlags, EntropyBits, LargePointerSupportFlags};
+use ironrdp_pdu::rdp::capability_sets::{CmdFlags, EntropyBits, LargePointerSupportFlags};
 use ironrdp_pdu::rdp::client_info::CompressionType as PduCompressionType;
 use ironrdp_pdu::rdp::headers::CompressionFlags;
 use ironrdp_pdu::surface_commands::{ExtendedBitmapDataPdu, SurfaceBitsPdu, SurfaceCommand};
@@ -431,6 +431,11 @@ fn uncompressed_surface_bits_frame(
             data: &pixels,
         },
     };
+    surface_bits_command_frame(kind, bits)
+}
+
+/// Encodes a FastPath frame with `bits` sent as the surface bits command of `kind`.
+fn surface_bits_command_frame(kind: SurfaceBitsKind, bits: SurfaceBitsPdu<'_>) -> Vec<u8> {
     let command = match kind {
         SurfaceBitsKind::Set => SurfaceCommand::SetSurfaceBits(bits),
         SurfaceBitsKind::Stream => SurfaceCommand::StreamSurfaceBits(bits),
@@ -822,18 +827,14 @@ fn nscodec_surface_bits_frame(
         },
         extended_bitmap_data: ExtendedBitmapDataPdu {
             bpp: 32,
-            codec_id: CODEC_ID_NSCODEC.as_u8(),
+            codec_id: 1, // the ID the client advertises for NSCodec
             width,
             height,
             header: None,
             data: stream,
         },
     };
-    let command = match kind {
-        SurfaceBitsKind::Set => SurfaceCommand::SetSurfaceBits(bits),
-        SurfaceBitsKind::Stream => SurfaceCommand::StreamSurfaceBits(bits),
-    };
-    surface_commands_frame(&encode_vec(&command).expect("encode surface command"))
+    surface_bits_command_frame(kind, bits)
 }
 
 /// An NSCodec stream ([MS-RDPNSC 2.2.2]) with raw, unsubsampled planes and color loss level 1.
@@ -854,7 +855,8 @@ fn nscodec_stream(luma: &[u8], co: &[u8], cg: &[u8]) -> Vec<u8> {
 /// Y 100, Co 10 and Cg 0 give red 110, green 100 and blue 90 ([MS-RDPEGDI 3.1.9.1.2]).
 ///
 /// [MS-RDPEGDI 3.1.9.1.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi/ef530a0a-03d8-482f-989b-57a1036797b2
-// oracle: spec MS-RDPNSC §2.2.2, MS-RDPEGDI §3.1.9.1.2
+// oracle: spec MS-RDPNSC §2.2.2
+// oracle: spec MS-RDPEGDI §3.1.9.1.2
 #[rstest::rstest]
 #[case::set(SurfaceBitsKind::Set)]
 #[case::stream(SurfaceBitsKind::Stream)]
@@ -883,6 +885,7 @@ fn process_nscodec(bounds: (u16, u16, u16, u16), stream: &[u8]) -> (DecodedImage
 /// A stream one byte shorter than its plane byte counts declare is dropped, and the client asks for a full redraw so
 /// the region does not stay stale.
 // oracle: spec MS-RDPNSC §2.2.2 (each plane holds the byte count its header gives)
+// oracle: mutant guard against dropping the redraw request for a malformed bitmap
 #[test]
 fn malformed_nscodec_surface_bits_are_dropped_and_request_a_redraw() {
     let mut stream = nscodec_stream(&[100; 4], &[10; 4], &[0; 4]);
@@ -897,6 +900,7 @@ fn malformed_nscodec_surface_bits_are_dropped_and_request_a_redraw() {
 /// The decoder allocates its planes from the bitmap's size, so a bitmap that does not fit on the desktop is dropped
 /// before decoding. Its stream is empty: decoding it would fail and ask for a redraw.
 // oracle: spec MS-RDPBCGR §2.2.9.2.1.1 (the bitmap's width and height place it on the desktop)
+// oracle: mutant guard against decoding a bitmap that does not fit on the desktop
 #[rstest::rstest]
 #[case::past_the_right_edge((IMAGE_DIM - 2, 0, 4, 4))]
 #[case::past_the_bottom_edge((0, IMAGE_DIM - 2, 4, 4))]
@@ -907,8 +911,8 @@ fn nscodec_surface_bits_outside_the_desktop_are_not_decoded(#[case] bounds: (u16
     assert!(!processor.take_bitmap_recovery_request(), "the bitmap was decoded");
 }
 
-// oracle: reference FreeRDP/FreeRDP@16a7c2ec2:include/freerdp/constants.h (RDP_CODEC_ID_NSCODEC = 0x01) and
-// libfreerdp/core/settings.c (color loss level 3, subsampling and dynamic fidelity allowed)
+// oracle: reference FreeRDP/FreeRDP@16a7c2ec2fd0:include/freerdp/constants.h (RDP_CODEC_ID_NSCODEC = 0x01)
+// oracle: reference FreeRDP/FreeRDP@16a7c2ec2fd0:libfreerdp/core/settings.c (color loss level 3, subsampling and dynamic fidelity allowed)
 #[test]
 fn nscodec_is_advertised_only_when_enabled() {
     use ironrdp_pdu::rdp::capability_sets::{CodecProperty, NsCodec, client_codecs_capabilities};

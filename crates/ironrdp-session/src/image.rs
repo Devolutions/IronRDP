@@ -237,7 +237,7 @@ impl DecodedImage {
     }
 
     /// Returns `true` if the rectangle fits entirely within the image bounds.
-    fn rect_fits(&self, rect: &InclusiveRectangle) -> bool {
+    pub(crate) fn rect_fits(&self, rect: &InclusiveRectangle) -> bool {
         rect.left <= rect.right
             && rect.top <= rect.bottom
             && rect.left < self.width
