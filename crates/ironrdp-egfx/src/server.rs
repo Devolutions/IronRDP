@@ -70,13 +70,14 @@ use ironrdp_pdu::{PduResult, decode_err};
 use tracing::{debug, trace, warn};
 
 use crate::CHANNEL_NAME;
+use crate::cache::{CACHE_BYTES, CACHE_SLOTS, SMALL_CACHE_BYTES, SMALL_CACHE_SLOTS};
 use crate::pdu::{
-    Avc420BitmapStream, Avc420Region, Avc444BitmapStream, CacheImportOfferPdu, CacheImportReplyPdu,
+    Avc420BitmapStream, Avc420Region, Avc444BitmapStream, CacheImportOfferPdu, CacheImportReplyPdu, CacheToSurfacePdu,
     CapabilitiesAdvertisePdu, CapabilitiesConfirmPdu, CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags,
     CapabilitiesV103Flags, CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet, Codec1Type, Codec2Type,
-    CreateSurfacePdu, DeleteSurfacePdu, Encoding, EndFramePdu, FrameAcknowledgePdu, GfxPdu, MapSurfaceToOutputPdu,
-    MapSurfaceToWindowPdu, PixelFormat, QoeFrameAcknowledgePdu, ResetGraphicsPdu, StartFramePdu, Timestamp,
-    WireToSurface1Pdu, WireToSurface2Pdu, encode_avc420_bitmap_stream,
+    CreateSurfacePdu, DeleteSurfacePdu, Encoding, EndFramePdu, EvictCacheEntryPdu, FrameAcknowledgePdu, GfxPdu,
+    MapSurfaceToOutputPdu, MapSurfaceToWindowPdu, PixelFormat, Point, QoeFrameAcknowledgePdu, ResetGraphicsPdu,
+    StartFramePdu, SurfaceToCachePdu, Timestamp, WireToSurface1Pdu, WireToSurface2Pdu, encode_avc420_bitmap_stream,
 };
 
 // ============================================================================
@@ -104,6 +105,11 @@ const MAX_AVC_QUALITY: u8 = 100;
 /// Bytes a pixel takes in an uncompressed `WireToSurface1` bitmap. Both surface
 /// pixel formats, `XRGB_8888` and `ARGB_8888`, are 32 bits wide.
 const UNCOMPRESSED_BYTES_PER_PIXEL: usize = 4;
+
+/// Bytes a pixel of a bitmap cache entry takes.
+/// An entry is a copy of surface pixels, and both surface pixel formats (MS-RDPEGFX 2.2.1.4) are 32 bits wide.
+/// 3.3.1.4 doesn't say how the size of an entry is counted, so this is the size the entry has once decoded.
+const BITMAP_CACHE_BYTES_PER_PIXEL: u64 = 4;
 
 /// Pre-encoded ZGFX-wrapped bytes for DVC transmission.
 ///
@@ -251,6 +257,111 @@ impl Surfaces {
     pub fn is_empty(&self) -> bool {
         self.surfaces.is_empty()
     }
+}
+
+// ============================================================================
+// Bitmap Cache Map
+// ============================================================================
+
+/// A filled slot of the client's bitmap cache, as the server records it.
+///
+/// MS-RDPEGFX [3.2.1.1] has the server keep the keys and slot indices of the entries it put in the client's cache.
+/// The server sends no command that depends on a key, so the record keeps what the commands are checked against.
+///
+/// [3.2.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/66c6535d-3a26-4d41-a2be-5d390794242b
+#[derive(Debug, Clone, Copy)]
+struct BitmapCacheEntry {
+    /// Width and height of a bitmap that `SurfaceToCache` stored, or `None` for an entry the client imported, since a
+    /// `CacheImportOffer` gives the size of an entry in bytes only.
+    size: Option<(u16, u16)>,
+    /// Bytes the entry takes against the size of the cache.
+    bytes: u64,
+}
+
+/// The Bitmap Cache Map (MS-RDPEGFX 3.2.1.1): the filled slots of the client's bitmap cache, by one-based slot index.
+#[derive(Debug, Default)]
+struct BitmapCacheMap {
+    entries: HashMap<u16, BitmapCacheEntry>,
+    /// The bytes of all the entries, kept in step with them so a store doesn't add them up again.
+    ///
+    /// INVARIANT: equals the sum of the `bytes` of `entries`, which every method of the map keeps.
+    bytes: u64,
+}
+
+impl BitmapCacheMap {
+    fn get(&self, cache_slot: u16) -> Option<&BitmapCacheEntry> {
+        self.entries.get(&cache_slot)
+    }
+
+    /// Fill a slot, replacing the entry it held.
+    fn insert(&mut self, cache_slot: u16, entry: BitmapCacheEntry) {
+        if let Some(replaced) = self.entries.insert(cache_slot, entry) {
+            self.bytes = self.bytes.saturating_sub(replaced.bytes);
+        }
+        self.bytes = self.bytes.saturating_add(entry.bytes);
+    }
+
+    /// Empty a slot, and return whether it held an entry.
+    fn remove(&mut self, cache_slot: u16) -> bool {
+        let Some(removed) = self.entries.remove(&cache_slot) else {
+            return false;
+        };
+        self.bytes = self.bytes.saturating_sub(removed.bytes);
+        true
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+
+    /// The bytes held by the slots other than `cache_slot`, which a store into `cache_slot` replaces.
+    fn bytes_outside(&self, cache_slot: u16) -> u64 {
+        self.bytes
+            .saturating_sub(self.get(cache_slot).map_or(0, |entry| entry.bytes))
+    }
+}
+
+/// The number of slots and the number of bytes of the client's bitmap cache under the confirmed capabilities
+/// (MS-RDPEGFX [3.3.1.4]).
+///
+/// `THINCLIENT` and `SMALL_CACHE` constrain the cache to 16 MB and 4,096 slots, as does version 10.3, which has no flag
+/// for it.
+/// `THINCLIENT` is a flag of versions 8 and 8.1 only, because the 0x40 flag of the later versions is `AVC_THINCLIENT`.
+/// That flag says nothing about the cache.
+/// 3.3.1.4 names no flag for version 10.1, so it keeps the full cache, like any set without the flags.
+///
+/// The answer comes from the confirmed capability set, as 3.3.1.4 has it.
+/// It does not come from [`CodecCapabilities::small_cache`].
+///
+/// [3.3.1.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/d1c1540f-9bc7-4344-81e0-3cce6b845f86
+fn bitmap_cache_capacity(caps: &CapabilitySet) -> (u16, u64) {
+    let small = match caps {
+        CapabilitySet::V8 { flags } => {
+            flags.intersects(CapabilitiesV8Flags::SMALL_CACHE | CapabilitiesV8Flags::THIN_CLIENT)
+        }
+        CapabilitySet::V8_1 { flags } => {
+            flags.intersects(CapabilitiesV81Flags::SMALL_CACHE | CapabilitiesV81Flags::THIN_CLIENT)
+        }
+        CapabilitySet::V10 { flags } | CapabilitySet::V10_2 { flags } => {
+            flags.contains(CapabilitiesV10Flags::SMALL_CACHE)
+        }
+        CapabilitySet::V10_1 => false,
+        CapabilitySet::V10_3 { .. } => true,
+        CapabilitySet::V10_4 { flags }
+        | CapabilitySet::V10_5 { flags }
+        | CapabilitySet::V10_6 { flags }
+        | CapabilitySet::V10_6Err { flags } => flags.contains(CapabilitiesV104Flags::SMALL_CACHE),
+        CapabilitySet::V10_7 { flags } => flags.contains(CapabilitiesV107Flags::SMALL_CACHE),
+    };
+
+    let (slots, bytes) = if small {
+        (SMALL_CACHE_SLOTS, SMALL_CACHE_BYTES)
+    } else {
+        (CACHE_SLOTS, CACHE_BYTES)
+    };
+
+    (slots, u64::try_from(bytes).unwrap_or(u64::MAX))
 }
 
 // ============================================================================
@@ -811,6 +922,8 @@ pub enum FrameSubmissionError {
     UnknownSurface { surface_id: u16 },
     /// The requested frame does not satisfy the EGFX framing rules.
     InvalidFrame,
+    /// The requested bitmap cache slot holds no entry.
+    UnknownCacheSlot { cache_slot: u16 },
 }
 
 impl core::fmt::Display for FrameSubmissionError {
@@ -828,6 +941,7 @@ impl core::fmt::Display for FrameSubmissionError {
             ),
             Self::UnknownSurface { surface_id } => write!(f, "unknown EGFX surface {surface_id}"),
             Self::InvalidFrame => f.write_str("EGFX frame does not satisfy the negotiated framing rules"),
+            Self::UnknownCacheSlot { cache_slot } => write!(f, "EGFX bitmap cache slot {cache_slot} is empty"),
         }
     }
 }
@@ -1145,6 +1259,15 @@ pub trait GraphicsPipelineHandler: Send {
     /// Called when client offers to import cached bitmaps
     ///
     /// Return the list of cache slot IDs to accept.
+    /// The Nth slot is assigned to the Nth entry of the offer, and the reply tells the client that the first N entries
+    /// were imported (MS-RDPEGFX 2.2.2.17).
+    /// Each slot must lie in the cache, which is 1 to 25,600, or 1 to 4,096 under a 16 MB cache (3.3.1.4).
+    /// The server records each valid slot as filled, so [`GraphicsPipelineServer::try_send_cache_to_surface()`] and
+    /// [`GraphicsPipelineServer::try_send_evict_cache_entry()`] can refer to it.
+    /// The reply carries the list as returned, so a slot outside the cache reaches the client.
+    /// That is the handler's error.
+    /// IronRDP's client skips such a slot, and FreeRDP's client fails the reply for a slot above its slot table.
+    /// The server records nothing for it.
     /// Default rejects all (returns empty).
     fn on_cache_import_offer(&mut self, _offer: &CacheImportOfferPdu) -> Vec<u16> {
         vec![]
@@ -1184,6 +1307,7 @@ pub struct GraphicsPipelineServer {
     codec_caps: CodecCapabilities,
 
     surfaces: Surfaces,
+    bitmap_cache: BitmapCacheMap,
     frames: FrameTracker,
     qoe: QoeCollector,
 
@@ -1287,6 +1411,7 @@ impl GraphicsPipelineServer {
             negotiated_caps: None,
             codec_caps: CodecCapabilities::default(),
             surfaces: Surfaces::new(),
+            bitmap_cache: BitmapCacheMap::default(),
             frames,
             qoe: QoeCollector::new(),
             output_width: 0,
@@ -1304,6 +1429,7 @@ impl GraphicsPipelineServer {
         self.negotiated_caps = None;
         self.codec_caps = CodecCapabilities::default();
         self.surfaces = Surfaces::new();
+        self.bitmap_cache.clear();
         self.frames.clear();
         self.output_width = 0;
         self.output_height = 0;
@@ -2404,6 +2530,238 @@ impl GraphicsPipelineServer {
     }
 
     // ========================================================================
+    // Bitmap Cache
+    // ========================================================================
+
+    /// Queue a copy of a rectangle of a surface into a slot of the client's bitmap cache, with a typed rejection.
+    ///
+    /// The copy goes in an `RDPGFX_SURFACE_TO_CACHE_PDU` (MS-RDPEGFX [2.2.2.6]).
+    /// It is used "to instruct the client to copy bitmap data from a source surface to the bitmap cache".
+    /// Pasting the entry later with [`Self::try_send_cache_to_surface()`] costs a few bytes, not an encoded bitmap.
+    /// It's queued between a `StartFrame` and an `EndFrame` of its own, since MS-RDPEGFX [3.2.5.6] requires it to be
+    /// "part of a logical frame", and the frame is tracked for acknowledgement.
+    ///
+    /// The server chooses the slot (MS-RDPEGFX [3.2.1.1]).
+    /// Slots are one-based ([3.3.1.4]: "identified by a one-based slot index"), from 1 to 25,600.
+    /// They run to 4,096 when the confirmed capabilities constrain the cache to 16 MB.
+    /// `THINCLIENT` and `SMALL_CACHE` do that in versions 8 and 8.1, `SMALL_CACHE` in the later versions that have it,
+    /// and version 10.3 does it without a flag.
+    /// A slot that holds an entry is overwritten.
+    /// FreeRDP's client sizes its slot table from its own `GfxSmallCache` setting, not from the confirmed set.
+    /// A confirm without `SMALL_CACHE` can therefore leave slots 4,097 to 25,600 unusable on it.
+    /// `cache_key` is the key the client tags the entry with.
+    /// It reports the key in a `CacheImportOffer` ([2.2.2.16]) if it keeps the entry for a later connection.
+    ///
+    /// `source_rectangle` uses exclusive right and bottom bounds, like the wire-format `RDPGFX_RECT16`.
+    /// An entry takes four bytes a pixel.
+    /// [3.3.1.4] says the bitmap data in the occupied slots "MUST NOT exceed the total size of the cache".
+    /// That is 100 MB, or 16 MB when the cache is constrained.
+    /// The entries a client imported count at the size in the offer.
+    ///
+    /// Once the PDU is queued, the slot is recorded as filled.
+    /// [3.2.5.6] says the Bitmap Cache Map "MUST be updated".
+    /// That lets [`Self::try_send_cache_to_surface()`] and [`Self::try_send_evict_cache_entry()`] refer to it.
+    /// The record outlives the surface the entry was copied from and a [`Self::resize()`].
+    /// The cache isn't part of the graphics output, and [3.3.5.14] resizes only the output buffer.
+    /// The record starts again when the client advertises capabilities again mid-session.
+    /// After a confirm of version 10.3 or later, [3.2.5.18] has the server "assume that the client has disregarded all
+    /// the messages sent by the server prior to RDPGFX_CAPS_CONFIRM_PDU".
+    /// The server does the same for earlier versions.
+    /// It also starts again when the channel closes, which ends the protocol (MS-RDPEGFX [1.5]).
+    ///
+    /// An empty source rectangle and slot 0 are rejected with [`FrameSubmissionError::InvalidFrame`] first of all.
+    /// So are a source rectangle that doesn't lie inside the source surface, a slot above the number the cache has, and
+    /// an entry that would take the occupied slots past the size of the cache.
+    /// Nothing is queued by a rejection, as in [`Self::try_send_uncompressed_region()`].
+    /// An unknown surface is reported as [`FrameSubmissionError::UnknownSurface`] with its ID.
+    /// No capability flag is needed beyond the cache size, since none of the capability sets of MS-RDPEGFX 2.2.3
+    /// concerns this command otherwise.
+    ///
+    /// [2.2.2.6]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/01108b9f-a888-4e5c-b790-42d5c5985998
+    /// [2.2.2.16]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/890f0077-dedb-4b22-8b20-ea69b9cfcacd
+    /// [3.2.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/66c6535d-3a26-4d41-a2be-5d390794242b
+    /// [1.5]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/b5f1dab5-a3ab-44c8-8c53-0c553a909907
+    /// [3.2.5.6]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/dcc00e1d-2f76-4b91-b228-a9932b900ceb
+    /// [3.2.5.18]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/478c0920-22a7-4817-bb25-683dc54ee570
+    /// [3.3.1.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/d1c1540f-9bc7-4344-81e0-3cce6b845f86
+    /// [3.3.5.14]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/f39e0c2d-004e-400e-8ef2-7f52d1f62d49
+    pub fn try_send_surface_to_cache(
+        &mut self,
+        surface_id: u16,
+        source_rectangle: ExclusiveRectangle,
+        cache_slot: u16,
+        cache_key: u64,
+        timestamp_ms: u32,
+    ) -> Result<u32, FrameSubmissionError> {
+        // The checks that need only the arguments come first, as in the region senders, so the rejection doesn't vary
+        // with readiness or backpressure and isn't counted as backpressure.
+        if cache_slot == 0
+            || !(source_rectangle.left < source_rectangle.right && source_rectangle.top < source_rectangle.bottom)
+        {
+            return Err(FrameSubmissionError::InvalidFrame);
+        }
+        let surface = self.prepare_with(surface_id, |_| Ok(()))?;
+        // Whether the rectangle lies inside the surface, and what the cache can hold, need the surface and the
+        // confirmed capabilities, so they follow the lookups.
+        let caps = self.negotiated_caps.as_ref().ok_or(FrameSubmissionError::NotReady)?;
+        let (max_slots, max_bytes) = bitmap_cache_capacity(caps);
+        // INVARIANT: the check above established that both extents of the source rectangle are positive.
+        let width = source_rectangle.right - source_rectangle.left;
+        let height = source_rectangle.bottom - source_rectangle.top;
+        let bytes = u64::from(width) * u64::from(height) * BITMAP_CACHE_BYTES_PER_PIXEL;
+        // The entry this one replaces frees its bytes.
+        let bytes_in_other_slots = self.bitmap_cache.bytes_outside(cache_slot);
+        if !Self::rect_fits_surface(&surface, &source_rectangle)
+            || max_slots < cache_slot
+            || max_bytes < bytes.saturating_add(bytes_in_other_slots)
+        {
+            return Err(FrameSubmissionError::InvalidFrame);
+        }
+
+        let timestamp = Self::make_timestamp(timestamp_ms);
+        let frame_id = self.frames.begin_frame(timestamp);
+        self.output_queue
+            .push_back(GfxPdu::StartFrame(StartFramePdu { timestamp, frame_id }));
+        self.output_queue.push_back(GfxPdu::SurfaceToCache(SurfaceToCachePdu {
+            surface_id,
+            cache_key,
+            cache_slot,
+            source_rectangle,
+        }));
+        self.output_queue.push_back(GfxPdu::EndFrame(EndFramePdu { frame_id }));
+        self.bitmap_cache.insert(
+            cache_slot,
+            BitmapCacheEntry {
+                size: Some((width, height)),
+                bytes,
+            },
+        );
+
+        Ok(frame_id)
+    }
+
+    /// Queue a paste of an entry of the client's bitmap cache to points on a surface, with a typed rejection.
+    ///
+    /// The paste goes in an `RDPGFX_CACHE_TO_SURFACE_PDU` (MS-RDPEGFX [2.2.2.7]).
+    /// It is used "to instruct the client to copy bitmap data from the bitmap cache to a destination surface".
+    /// The client copies the bitmap to each of `destination_points` (MS-RDPEGFX [3.3.5.7]).
+    /// Each point is the top-left corner of one copy on the destination surface.
+    /// It's queued between a `StartFrame` and an `EndFrame` of its own, since MS-RDPEGFX [3.2.5.7] requires it to be
+    /// "part of a logical frame", and the frame is tracked for acknowledgement.
+    ///
+    /// [3.2.5.7] also requires that "the bitmap cache slot identified by the cacheSlot field MUST contain a valid
+    /// bitmap entry on the client".
+    /// The server knows which slots do.
+    /// They are the ones it filled with [`Self::try_send_surface_to_cache()`] and has not evicted, and the ones it
+    /// assigned in the reply to a `CacheImportOffer`.
+    /// Any other slot is reported as [`FrameSubmissionError::UnknownCacheSlot`] with its number.
+    ///
+    /// For an entry that [`Self::try_send_surface_to_cache()`] stored, each copy must lie inside the destination
+    /// surface, as FreeRDP's client fails the whole command otherwise.
+    /// The size of an imported entry isn't known to the server, so a paste of one isn't checked against the surface.
+    ///
+    /// An empty list, more points than the 16-bit `destPtsCount` can count and a coordinate above `i16::MAX` are
+    /// rejected with [`FrameSubmissionError::InvalidFrame`] before anything else.
+    /// The signed `RDPGFX_POINT16` of [2.2.1.1] can't carry such a coordinate.
+    /// A copy that doesn't lie inside the destination surface is rejected the same way.
+    /// Nothing is queued by a rejection, as in [`Self::try_send_uncompressed_region()`].
+    /// An unknown surface is reported as [`FrameSubmissionError::UnknownSurface`] with its ID.
+    ///
+    /// [2.2.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/dd4f5693-e2d1-470e-b3d1-e760a3134876
+    /// [2.2.2.7]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/78c00bcd-f5cb-4c33-8d6c-f4cd50facfab
+    /// [3.2.5.7]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/48a7022d-7507-4d5c-91ea-51b907b9e75d
+    /// [3.3.5.7]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/b2a60ac5-f4fe-4a31-855d-e7db2fab5729
+    pub fn try_send_cache_to_surface(
+        &mut self,
+        cache_slot: u16,
+        surface_id: u16,
+        destination_points: Vec<Point>,
+        timestamp_ms: u32,
+    ) -> Result<u32, FrameSubmissionError> {
+        // The checks that need only the arguments come first, so the rejection doesn't vary with readiness or
+        // backpressure and isn't counted as backpressure.
+        if destination_points.is_empty()
+            || u16::try_from(destination_points.len()).is_err()
+            || destination_points
+                .iter()
+                .any(|point| i16::try_from(point.x).is_err() || i16::try_from(point.y).is_err())
+        {
+            return Err(FrameSubmissionError::InvalidFrame);
+        }
+        // INVARIANT: destination_points.len() <= u16::MAX, the most the 16-bit destPtsCount can count.
+        // A longer list would fail to encode, and drain_output() treats an encoding failure as a bug.
+        let destination = self.prepare_with(surface_id, |_| Ok(()))?;
+        let entry = self
+            .bitmap_cache
+            .get(cache_slot)
+            .ok_or(FrameSubmissionError::UnknownCacheSlot { cache_slot })?;
+        let copy_fits = |point: &Point, (width, height): (u16, u16)| {
+            point
+                .x
+                .checked_add(width)
+                .is_some_and(|right| right <= destination.width)
+                && point
+                    .y
+                    .checked_add(height)
+                    .is_some_and(|bottom| bottom <= destination.height)
+        };
+        if let Some(size) = entry.size
+            && !destination_points.iter().all(|point| copy_fits(point, size))
+        {
+            return Err(FrameSubmissionError::InvalidFrame);
+        }
+
+        let timestamp = Self::make_timestamp(timestamp_ms);
+        let frame_id = self.frames.begin_frame(timestamp);
+        self.output_queue
+            .push_back(GfxPdu::StartFrame(StartFramePdu { timestamp, frame_id }));
+        self.output_queue.push_back(GfxPdu::CacheToSurface(CacheToSurfacePdu {
+            cache_slot,
+            surface_id,
+            destination_points,
+        }));
+        self.output_queue.push_back(GfxPdu::EndFrame(EndFramePdu { frame_id }));
+
+        Ok(frame_id)
+    }
+
+    /// Queue the removal of an entry from the client's bitmap cache, with a typed rejection.
+    ///
+    /// The removal goes in an `RDPGFX_EVICT_CACHE_ENTRY_PDU` (MS-RDPEGFX [2.2.2.8]).
+    /// It is used "to instruct the client to delete an entry from the bitmap cache".
+    /// [3.2.5.8] requires that "the bitmap cache slot identified by the cacheSlot field MUST contain a valid bitmap
+    /// entry on the client".
+    /// A slot the server has no entry for is reported as [`FrameSubmissionError::UnknownCacheSlot`] with its number.
+    /// Nothing is queued then.
+    /// Once the PDU is queued the slot is no longer recorded as filled.
+    /// [3.2.5.8] has the key and slot index "removed from the Bitmap Cache Map", and the slot can be filled again.
+    ///
+    /// Unlike [3.2.5.6] and [3.2.5.7] for the commands that fill and read the cache, [3.2.5.8] does not require a
+    /// logical frame.
+    /// The PDU is queued on its own, and it falls between frames because every sender queues a whole frame at once.
+    /// It has no frame ID, the client does not acknowledge it, and it is not refused under backpressure.
+    ///
+    /// Returns [`FrameSubmissionError::NotReady`] before the capabilities are confirmed.
+    ///
+    /// [2.2.2.8]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/9dd32c5c-fabc-497b-81be-776fa581a4f6
+    /// [3.2.5.6]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/dcc00e1d-2f76-4b91-b228-a9932b900ceb
+    /// [3.2.5.7]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/48a7022d-7507-4d5c-91ea-51b907b9e75d
+    /// [3.2.5.8]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/2ae028cb-47f7-425c-a205-c11b5edef982
+    pub fn try_send_evict_cache_entry(&mut self, cache_slot: u16) -> Result<(), FrameSubmissionError> {
+        if !self.is_ready() {
+            return Err(FrameSubmissionError::NotReady);
+        }
+        if !self.bitmap_cache.remove(cache_slot) {
+            return Err(FrameSubmissionError::UnknownCacheSlot { cache_slot });
+        }
+
+        self.output_queue
+            .push_back(GfxPdu::EvictCacheEntry(EvictCacheEntryPdu { cache_slot }));
+
+        Ok(())
+    }
+
+    // ========================================================================
     // Mixed-Codec Frame Support
     // ========================================================================
 
@@ -2707,8 +3065,11 @@ impl GraphicsPipelineServer {
         // violation, leading to TCP RST within milliseconds).
         //
         // Observed: macOS Windows App and mstsc on Windows 11 both initiate
-        // this sequence. MS-RDPEGFX does not document the recovery flow
-        // explicitly, but the empirical pattern is CapsAdvertise ->
+        // this sequence.
+        // MS-RDPEGFX 3.2.5.18 has a server that confirmed version 10.3 or later resend the confirm.
+        // It must also "reset the protocol to the initial state" when it receives the advertisement again.
+        // For earlier versions the spec is silent.
+        // The empirical pattern there is CapsAdvertise ->
         // CacheImportOffer -> expect server to emit CapsConfirm +
         // ResetGraphics + CreateSurface(id=0) + MapSurfaceToOutput + IDR.
         let is_readvertise = self.state == ServerState::Ready;
@@ -2718,6 +3079,7 @@ impl GraphicsPipelineServer {
                  state for re-initialization (no DeleteSurface PDU emitted, surface ID counter reset)"
             );
             self.surfaces.reset_for_reinit();
+            self.bitmap_cache.clear();
             self.frames.clear_acknowledgement_state();
             self.reset_graphics_sent = false;
         }
@@ -2836,6 +3198,25 @@ impl GraphicsPipelineServer {
 
     fn handle_cache_import_offer(&mut self, pdu: CacheImportOfferPdu) {
         let accepted = self.handler.on_cache_import_offer(&pdu);
+
+        // 3.2.5.16: the slot assigned to each imported entry goes into the Bitmap Cache Map.
+        // That lets the entry be pasted and evicted.
+        // The reply pairs the Nth slot with the Nth offered entry.
+        // A slot outside the cache is the handler's error, and the record skips it.
+        if let Some(caps) = &self.negotiated_caps {
+            let (max_slots, _) = bitmap_cache_capacity(caps);
+            for (entry, &cache_slot) in pdu.cache_entries.iter().zip(&accepted) {
+                if (1..=max_slots).contains(&cache_slot) {
+                    self.bitmap_cache.insert(
+                        cache_slot,
+                        BitmapCacheEntry {
+                            size: None,
+                            bytes: u64::from(entry.bitmap_len),
+                        },
+                    );
+                }
+            }
+        }
 
         self.output_queue
             .push_back(GfxPdu::CacheImportReply(CacheImportReplyPdu { cache_slots: accepted }));
