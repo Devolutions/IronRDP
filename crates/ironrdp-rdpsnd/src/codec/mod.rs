@@ -108,11 +108,10 @@ impl Codec {
                 if block_align != gsm610::BLOCK_SIZE {
                     return Err(CodecError::InvalidFormat("GSM 6.10 uses 65-byte blocks"));
                 }
-                // The wBitsPerSample field is zero in the Windows codec's format and carries no
-                // meaning, so it is not checked. The extra bytes, when present, start with
-                // wSamplesPerBlock. Any sample rate is accepted: the decoder only produces samples,
-                // which play at the format's rate, and Windows servers offer GSM 6.10 at 44.1, 22.05,
-                // 11.025 and 8 kHz.
+                // The wBitsPerSample field is zero in the Windows codec's format and carries no meaning, so it is not checked.
+                // The extra bytes, when present, start with wSamplesPerBlock.
+                // Any sample rate is accepted: the decoder only produces samples, which play at the format's rate,
+                // and Windows servers offer GSM 6.10 at 44.1, 22.05, 11.025 and 8 kHz.
                 if let Some(data) = format.data.as_deref() {
                     let samples_per_block = data.first_chunk::<2>().map(|bytes| u16::from_le_bytes(*bytes));
                     if samples_per_block.map(usize::from) != Some(gsm610::SAMPLES_PER_BLOCK) {
