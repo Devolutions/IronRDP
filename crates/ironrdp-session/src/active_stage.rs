@@ -131,8 +131,7 @@ pub fn encode_fastpath_input(events: &[FastPathInputEvent]) -> SessionResult<Vec
     events
         .chunks(FastPathInput::MAX_EVENTS)
         .map(|event_chunk| {
-            // PERF: unnecessary copy
-            let fastpath_input = FastPathInput::new(event_chunk.to_vec()).map_err(SessionError::decode)?;
+            let fastpath_input = FastPathInput::new(event_chunk).map_err(SessionError::decode)?;
             ironrdp_core::encode_vec(&fastpath_input).map_err(SessionError::encode)
         })
         .collect()
