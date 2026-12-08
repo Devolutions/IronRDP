@@ -13,7 +13,7 @@ use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
 use ironrdp_pdu::pointer::{
     ColorPointerAttribute, LargePointerAttribute, Point16, PointerAttribute, PointerUpdateData,
 };
-use ironrdp_pdu::rdp::capability_sets::{CmdFlags, EntropyBits, LargePointerSupportFlags};
+use ironrdp_pdu::rdp::capability_sets::{CODEC_ID_NSCODEC, CmdFlags, EntropyBits, LargePointerSupportFlags};
 use ironrdp_pdu::rdp::client_info::CompressionType as PduCompressionType;
 use ironrdp_pdu::rdp::headers::CompressionFlags;
 use ironrdp_pdu::surface_commands::{ExtendedBitmapDataPdu, SurfaceBitsPdu, SurfaceCommand};
@@ -805,4 +805,78 @@ async fn a_qoiz_frame_with_no_pixels_keeps_the_stream_for_the_next_one() {
         "the second QOIZ frame should draw something"
     );
     assert_eq!(edited.data(), expected.data());
+}
+
+/// Encodes a FastPath frame with one Set Surface Bits command at `left`, `top` carrying an NSCodec stream.
+fn nscodec_surface_bits_frame(left: u16, top: u16, width: u16, height: u16, stream: &[u8]) -> Vec<u8> {
+    let command = SurfaceCommand::SetSurfaceBits(SurfaceBitsPdu {
+        destination: ExclusiveRectangle {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        },
+        extended_bitmap_data: ExtendedBitmapDataPdu {
+            bpp: 32,
+            codec_id: CODEC_ID_NSCODEC.as_u8(),
+            width,
+            height,
+            header: None,
+            data: stream,
+        },
+    });
+    surface_commands_frame(&encode_vec(&command).expect("encode surface command"))
+}
+
+/// An NSCodec stream ([MS-RDPNSC] 2.2.2) with raw, unsubsampled planes and color loss level 1.
+fn nscodec_stream(luma: &[u8], co: &[u8], cg: &[u8]) -> Vec<u8> {
+    let mut stream = Vec::new();
+    for plane in [luma, co, cg, &[]] {
+        stream.extend_from_slice(&u32::try_from(plane.len()).unwrap().to_le_bytes());
+    }
+    stream.extend_from_slice(&[1, 0, 0, 0]);
+    for plane in [luma, co, cg] {
+        stream.extend_from_slice(plane);
+    }
+    stream
+}
+
+/// Y 100, Co 10 and Cg 0 give red 110, green 100 and blue 90 (MS-RDPEGDI 3.1.9.1.2).
+// oracle: spec MS-RDPNSC §2.2.2, MS-RDPEGDI §3.1.9.1.2
+#[test]
+fn nscodec_surface_bits_are_decoded_at_their_destination() {
+    let stream = nscodec_stream(&[100; 6], &[10; 6], &[0; 6]);
+    let image = render(&nscodec_surface_bits_frame(5, 3, 3, 2, &stream));
+    assert_drawn_within(&image, (5, 3, 3, 2), [110, 100, 90], [110, 100, 90]);
+}
+
+#[test]
+fn malformed_nscodec_surface_bits_are_dropped_without_ending_the_session() {
+    let mut stream = nscodec_stream(&[100; 4], &[10; 4], &[0; 4]);
+    stream.pop();
+    let image = render(&nscodec_surface_bits_frame(0, 0, 2, 2, &stream));
+    assert_drawn_within(&image, (0, 0, 0, 0), [0, 0, 0], [0, 0, 0]);
+}
+
+/// The decoder allocates from the bitmap's size, so a bitmap that does not fit on the desktop is never decoded.
+#[test]
+fn nscodec_surface_bits_outside_the_desktop_are_dropped() {
+    let stream = nscodec_stream(&[100; 16], &[10; 16], &[0; 16]);
+    let image = render(&nscodec_surface_bits_frame(IMAGE_DIM - 2, 0, 4, 4, &stream));
+    assert_drawn_within(&image, (0, 0, 0, 0), [0, 0, 0], [0, 0, 0]);
+}
+
+#[test]
+fn nscodec_is_advertised_only_when_enabled() {
+    use ironrdp_pdu::rdp::capability_sets::{CodecProperty, client_codecs_capabilities};
+
+    let has_nscodec =
+        |config: &[&str]| {
+            client_codecs_capabilities(config).unwrap().0.iter().any(|codec| {
+                codec.id == CODEC_ID_NSCODEC.as_u8() && matches!(codec.property, CodecProperty::NsCodec(_))
+            })
+        };
+    assert!(!has_nscodec(&[]));
+    assert!(has_nscodec(&["nscodec:on"]));
+    assert!(!has_nscodec(&["nscodec:off"]));
 }

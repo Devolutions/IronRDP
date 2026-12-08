@@ -11,7 +11,7 @@ use ironrdp_pdu::codecs::rfx::FrameAcknowledgePdu;
 use ironrdp_pdu::fast_path::{FastPathHeader, FastPathUpdate, FastPathUpdatePdu, Fragmentation, UpdateCode};
 use ironrdp_pdu::geometry::{InclusiveRectangle, Rectangle as _};
 use ironrdp_pdu::pointer::PointerUpdateData;
-use ironrdp_pdu::rdp::capability_sets::{CODEC_ID_NONE, CODEC_ID_REMOTEFX, CodecId};
+use ironrdp_pdu::rdp::capability_sets::{CODEC_ID_NONE, CODEC_ID_NSCODEC, CODEC_ID_REMOTEFX, CodecId};
 use ironrdp_pdu::rdp::headers::{CompressionFlags, ShareDataPdu};
 use ironrdp_pdu::surface_commands::{FrameAction, FrameMarkerPdu, SurfaceCommand};
 use tracing::{debug, trace, warn};
@@ -803,6 +803,37 @@ impl Processor {
                                 }
                                 Err(error) => return Err(error),
                             };
+                            update_rectangle = update_rectangle
+                                .map(|rect: InclusiveRectangle| rect.union(&rectangle))
+                                .or(Some(rectangle));
+                        }
+                        CODEC_ID_NSCODEC => {
+                            let Some(destination) = destination else {
+                                ignore_empty();
+                                continue;
+                            };
+                            // The decoder allocates planes from the bitmap's size, so a bitmap that cannot land on
+                            // the desktop is dropped before decoding.
+                            if destination.right >= image.width() || destination.bottom >= image.height() {
+                                warn!(?destination, "Ignoring NSCodec surface bits outside the desktop");
+                                continue;
+                            }
+                            let mut pixels = match ironrdp_graphics::nscodec::decode(
+                                bits.extended_bitmap_data.data,
+                                width,
+                                height,
+                            ) {
+                                Ok(pixels) => pixels,
+                                Err(error) => {
+                                    warn!(%error, "Ignoring malformed NSCodec surface bits");
+                                    self.request_bitmap_recovery();
+                                    continue;
+                                }
+                            };
+                            for pixel in pixels.chunks_exact_mut(4) {
+                                pixel.swap(0, 2);
+                            }
+                            let rectangle = image.apply_rgba32(&pixels, &destination, false)?;
                             update_rectangle = update_rectangle
                                 .map(|rect: InclusiveRectangle| rect.union(&rectangle))
                                 .or(Some(rectangle));
