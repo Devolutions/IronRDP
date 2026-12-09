@@ -119,6 +119,14 @@ fn check_rdpsnd_codec_decode() {
     check!(rdpsnd_codec_decode);
 }
 
+// The seeds are hand-built Orders updates holding an OpaqueRect and a Switch Surface order, not crash reproductions.
+// The check is that decoding an update twice with one decoder never panics.
+// oracle: spec MS-RDPEGDI §2.2.2.1 and §2.2.2.2 (the slow-path and fast-path Orders update framing the seeds use)
+#[test]
+fn check_drawing_orders_decode() {
+    check!(drawing_orders_decode);
+}
+
 #[test]
 fn rdpear_ndr_oracle_accepts_all_four_surfaces_and_bounded_mutations() {
     use ironrdp_fuzzing::oracles::rdpear_ndr_round_trip;

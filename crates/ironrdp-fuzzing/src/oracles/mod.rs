@@ -2021,3 +2021,32 @@ pub fn nscodec_decode(data: &[u8]) {
         assert_eq!(pixels.len(), usize::from(width) * usize::from(height) * 4);
     }
 }
+
+/// Drawing order oracle ([MS-RDPEGDI] 2.2.2).
+///
+/// The first byte picks the framing (slow-path or Fast-Path Orders update). The rest is an orders
+/// update; one decoder then reads it a second time, so orders decode against the primary-order
+/// state the first pass left behind, as consecutive updates do. A first pass that fails leaves the
+/// decoder failed, so the decoder is reset before the second pass in that case.
+///
+/// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
+pub fn drawing_orders_decode(data: &[u8]) {
+    use ironrdp_core::ReadCursor;
+    use ironrdp_pdu::orders::OrderDecoder;
+
+    let Some((&selector, update)) = data.split_first() else {
+        return;
+    };
+    let mut decoder = OrderDecoder::new();
+    for _ in 0..2 {
+        let mut src = ReadCursor::new(update);
+        let result = if selector & 0x01 == 0 {
+            decoder.decode_slow_path_update(&mut src)
+        } else {
+            decoder.decode_fast_path_update(&mut src)
+        };
+        if result.is_err() {
+            decoder.reset();
+        }
+    }
+}
