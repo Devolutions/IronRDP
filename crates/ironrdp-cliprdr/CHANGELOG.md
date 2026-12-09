@@ -6,6 +6,114 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.9.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-cliprdr-v0.9.0...ironrdp-cliprdr-v0.9.1)] - 2026-12-09
+
+### <!-- 4 -->Bug Fixes
+
+- Harden Windows native clipboard and file lock lifetime ([#2267](https://github.com/Devolutions/IronRDP/issues/2267)) ([3f9a1149b3](https://github.com/Devolutions/IronRDP/commit/3f9a1149b3f4d5d288106d1f8c502b5f4215276b)) 
+
+  Retain incoming locked file-list snapshots until the peer sends
+  \UnlockClipboardData\ per \[MS-RDPECLIP]\ §3.1.5.3.2 instead of expiring
+  them on upload inactivity (evicting the oldest lock and notifying
+  \on_unlock\ if \MAX_LOCKED_FILE_LISTS\ is exceeded), and reject unknown
+  or released lock IDs instead of falling back to the current unlocked
+  clipboard.
+  
+  On Windows, omit synthesized \CF_DIBV5\ when \CF_DIB\ precedes it in
+  \EnumClipboardFormats\ to avoid Windows' corrupting \BI_BITFIELDS\
+  DIB-to-DIBV5 conversion, fail displaced \FormatDataRequest\ entries when
+  retry coalescing replaces a deferred event or a newer
+  \FormatDataRequest\ arrives, initialize \window_is_active\ from the
+  foreground window process so background clipboard hosts report clipboard
+  changes without waiting for an activation message, and clear
+  \SetLastError(ERROR_SUCCESS)\ before registering delayed rendering with
+  \SetClipboardData(format, None)\.
+  
+  ---------
+
+- Keep a download's lock across local copies ([#2399](https://github.com/Devolutions/IronRDP/issues/2399)) ([6b32516dde](https://github.com/Devolutions/IronRDP/commit/6b32516dde360b2dadac74db8a7ab72d5b8ade2c)) 
+
+  Initiating a local file copy released every outgoing lock, so a download
+  still pulling files from the remote failed as soon as the user copied
+  files locally. Locks exist to keep File Stream data available after a
+  clipboard change ([MS-RDPECLIP] 2.2.4.1).
+  
+  A lock is now kept when a FileContentsRequest under it is still
+  outstanding, or when its last request or response was within the last 10
+  seconds, which covers the gap a download leaves between two sequential
+  requests. A kept lock expires without being reported through
+  `on_outgoing_locks_expired`, which is for a remote clipboard change and
+  on which backends such as the daemon abort the download. The timeout
+  sweep releases it, and reports it through `on_outgoing_locks_cleared`,
+  once nothing under it is outstanding and it has been quiet for 10
+  seconds; the transfer timeout and the maximum lock lifetime still bound
+  it. Idle locks are still unlocked before the FormatList.
+  
+  A FileContentsResponse now also counts as activity on its lock, so
+  inactivity is measured from a download's last response rather than its
+  last request.
+
+- Bound incoming clipboard format lists ([#2346](https://github.com/Devolutions/IronRDP/issues/2346)) ([1720fa1958](https://github.com/Devolutions/IronRDP/commit/1720fa1958c91f5fe57a08f8a68dcc286a57f596)) 
+
+  A remote clipboard offer can contain enough entries or long names to
+  make the receiver spend substantial time decoding formats and allocating
+  strings before the backend can select one.
+  
+  On receipt, the client and server take the first 1024 formats in wire
+  order and stop earlier if a name exceeds 1024 UTF-16 code units or ANSI
+  bytes, excluding its terminator. The receiver acknowledges the offer and
+  delivers the retained prefix to the backend, including an empty list if
+  the first name exceeds the limit. Formats beyond the cutoff are
+  unavailable for that copy. An oversized first offer follows the normal
+  successful clipboard handshake.
+  
+  The limits apply when dispatching a remote offer. Direct callers of
+  `FormatList::get_formats` retain full-list decoding, and malformed data
+  encountered within the retained prefix follows the existing decode-error
+  path.
+
+- Truncate short format names that do not fit ([#2621](https://github.com/Devolutions/IronRDP/issues/2621)) ([a17d9355a8](https://github.com/Devolutions/IronRDP/commit/a17d9355a837bc0be5ab63d7f58e3035a70b867b)) 
+
+  When the peer does not offer long format names
+  (`CB_USE_LONG_FORMAT_NAMES`), each name in a Format List PDU is a
+  32-byte null-terminated block. MS-RDPECLIP 2.2.3.1.1.1 says a name that
+  does not fit "MUST be truncated". The encoder returned an encode error
+  instead, and ironrdp-client ended the session on it:
+  
+  ```
+  Active session error: [CLIPRDR] ... initiate_copy ... encode error, caused by: [Encode string (UTF-16)] not enough bytes provided to encode at offset 4: received 32 bytes, expected 48 bytes
+  ```
+  
+  Found while running ironrdp-viewer as the WSLg client with stock Weston,
+  which offers only short names. The viewer disconnected as soon as the
+  Windows clipboard held a format whose name runs past 15 UTF-16 units,
+  and WSLGd gave up restarting it. IronRDP's own server offers long names,
+  so this never showed against it.
+  
+  ## Changes
+  
+  - Short format names are cut to 15 UTF-16 units or 31 ANSI bytes before
+  the terminator, between characters: a surrogate pair or UTF-8 sequence
+  that would cross the end is dropped whole.
+  - Each entry is written into its own 36 bytes. The cursor used to span
+  the rest of the buffer, so a long name in an earlier entry spilled into
+  the next one instead of failing.
+  
+  ## Testing
+  
+  - New tests in `ironrdp-testsuite-core` (clipboard):
+  - long names truncate in both encodings, and the entries after them keep
+  their IDs and names;
+    - truncation never splits a character.
+    - Both fail on master with the error above.
+  - All 252 clipboard tests pass. fmt and clippy are clean.
+  - End to end: ironrdp-viewer with this fix stays connected to WSLg's
+  Weston and presents its windows.
+  
+  🤖 Generated with [Claude Code](https://claude.com/claude-code)
+
+
+
 ## [[0.9.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-cliprdr-v0.8.0...ironrdp-cliprdr-v0.9.0)] - 2026-10-27
 
 ### <!-- 7 -->Build

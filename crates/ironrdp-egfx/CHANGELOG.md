@@ -5,6 +5,533 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [[0.5.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-egfx-v0.5.0...ironrdp-egfx-v0.5.1)] - 2026-12-09
+
+### <!-- 1 -->Features
+
+- Bound dynamic channel messages and report RDPSND backpressure ([#2441](https://github.com/Devolutions/IronRDP/issues/2441)) ([e05f890d0a](https://github.com/Devolutions/IronRDP/commit/e05f890d0a6db5121eda2767cb4ca812242461e8)) 
+
+  Cap inbound dynamic virtual channel message reassembly to 64 KiB on
+  `RdpeiServer` and 256 KiB on `GraphicsPipelineServer`, `GfxDvcBridge`,
+  and `RdpeaiServer`, and forward RDPEI channel teardown to
+  `RdpeiHandler::close`.
+  
+  Bound `TouchFrame`, `TouchEventPdu`, `PenFrame`, and `PenEventPdu`
+  preallocation against the remaining payload bytes so a 2-byte count
+  header cannot preallocate more items than the buffer can hold.
+  
+  Add `RdpsndServerHandler::unconfirmed_waves_changed` and invoke it on
+  wave transmission and on the first timestamp-valid `WaveConfirm` so
+  audio producers can track in-flight unconfirmed waves.
+
+- Decode EGFX H.264 with WebCodecs ([#2551](https://github.com/Devolutions/IronRDP/issues/2551)) ([5d3130bdbc](https://github.com/Devolutions/IronRDP/commit/5d3130bdbc93cbaa2ee7fb1c8576bd3154dc25ac)) 
+
+  The web client decodes no H.264, so its graphics pipeline falls back to
+  non-AVC V8 and a scrolling 1080p page costs several megabytes a second.
+  With the new `gfx_h264` extension set to true, it offers AVC420 and
+  decodes it with the browser's WebCodecs `VideoDecoder`, when
+  `VideoDecoder.isConfigSupported` accepts Constrained Baseline H.264. The
+  extension is off by default.
+  
+  **EGFX, asynchronous decoding.** `H264Decoder::submit` may return
+  `DecodeStatus::Pending` and hand the picture back later through
+  `poll_decoded`. The pipeline holds the pending AVC420 picture and every
+  command after it, then paints it and acknowledges its frame, so commands
+  keep their order and frame acknowledgements give back-pressure. The
+  caller passes the time: a late picture's decoder is flushed after 100
+  ms, and after 2 s the picture is dropped, its frame acknowledged and its
+  decoder reset. Held commands, held bytes, pictures in flight and pending
+  decoded bytes are bounded across the shared and per-surface decoders.
+  Synchronous decoders are unaffected, and the API change is additive.
+  
+  **EGFX, Annex B parsing.** `annex_b` finds IDR pictures, keeps SPS and
+  PPS by id so a decoder opened mid-stream gets the sets an IDR picture
+  refers to, and reads the size, profile, level and
+  `video_full_range_flag` from the SPS, with checked arithmetic. A new
+  `egfx_annex_b` fuzz target covers it.
+  
+  **Session.** `ActiveStage::poll_graphics_pipeline` paints returned
+  pictures and the commands behind them, and returns the acknowledgements
+  to send.
+  
+  **Web.** Each `VideoDecoder` is configured from the stream's SPS,
+  falling back on the probed codec string. Pictures that come back as
+  I420, I420A or NV12 planes, as in Chrome, go through the MS-RDPEGFX
+  §3.3.8.3.1 conversion, not the browser's. Firefox on macOS returns BGRX
+  pictures instead; RGBA, RGBX, BGRA and BGRX pictures are painted as the
+  browser converted them. AVC444 stays off, since it needs pictures
+  decoded synchronously.
+  
+  - After a flush WebCodecs needs a key chunk, so the access units since
+  the last IDR picture given are replayed first, bounded in units, bytes
+  and chunks outstanding. A flush asked for during a replay is made once
+  its live chunk is given. A replay that makes no progress for one second
+  with the decoder full is given up; a configuration that stalls twice in
+  a row falls back on the probed codec.
+  - Decoded pictures count against a 96 MiB session budget until polled.
+  - The session polls the pipeline every 25 ms while pictures are pending.
+  - A full-range stream that the browser reports as limited range, with a
+  BT.709 matrix or none, is expanded back to full range. Chrome on macOS
+  does this conversion in manual runs; no browser fixture verifies it, and
+  expansion cannot restore what limited-range quantization lost.
+  
+  Measured in Chrome on macOS against a 1080p desktop streamed by a
+  VideoToolbox encoder:
+  
+  | | Bandwidth | Frames/s | Browser CPU |
+  |---|---|---|---|
+  | Scroll, H.264 | 1.0 MB/s | 20 | 26% |
+  | Scroll, V8 bitmaps | 5.0 MB/s | | |
+  | Animation, H.264 | 0.19 MB/s | 27 | 22% |
+  
+  `iron-remote-desktop-rdp` exports `gfxH264`. #2395 also edits
+  `crates/ironrdp-web/src/session.rs`; the two touch different parts of
+  the session loop.
+
+- Present server surfaces as RemoteApp windows ([#2578](https://github.com/Devolutions/IronRDP/issues/2578)) ([5edba75d6a](https://github.com/Devolutions/IronRDP/commit/5edba75d6a7c753f67821f4c32d7e6b5243962b2)) 
+
+  An Enhanced RemoteApp server draws each window into its own graphics
+  pipeline surface. The server side of `ironrdp-egfx` could only map
+  surfaces to the output, and had no way to send a window's transparency.
+  WSLg's compositor needs both to present Linux windows to an IronRDP or
+  mstsc client.
+  
+  - `GraphicsPipelineServer::map_surface_to_window` queues an
+  RDPGFX_MAP_SURFACE_TO_WINDOW_PDU (MS-RDPEGFX 2.2.2.20). It returns
+  `false` for an unknown surface, as `map_surface_to_output` does.
+  - `GraphicsPipelineServer::try_send_alpha_region` sends the opacity of a
+  region with the Alpha codec (2.2.4.3). A client keeps the alpha that
+  other codecs carry out of a window-mapped surface (3.3.5.1), so this is
+  the only way to make such a window translucent, for example for
+  client-side shadows. Its argument checks are those of
+  `try_send_uncompressed_region`.
+  - `ironrdp_graphics::alpha::encode` writes an
+  `ALPHACODEC_BITMAP_STREAM`: run-length encoded, or raw when the runs
+  would take more bytes.
+  - `WindowUpdate::new` lets a client present window content that reaches
+  it by another path than a surface, such as a shared memory buffer,
+  through the same event as surface-mapped windows. `WindowUpdate` is
+  non-exhaustive, so it could not be built outside the crate.
+  
+  ## Tests
+
+- Let the handler decline the graphics pipeline ([#2590](https://github.com/Devolutions/IronRDP/issues/2590)) ([173761a4a1](https://github.com/Devolutions/IronRDP/commit/173761a4a137f52199b4e4c58f3e31aa20b8ed6e)) 
+
+  `GraphicsPipelineServer` always queues a CapabilitiesConfirm once a
+  client advertises; the handler can only observe the negotiation. A
+  server that can't produce anything the client decodes, for example one
+  that only encodes H.264 facing a client with `AVC_DISABLED` on every
+  capability set, ends up with a confirmed pipeline it never uses and
+  sends bitmap updates instead. Windows App for Android treats that as a
+  protocol error and disconnects about two seconds after activation.
+  
+  This adds `GraphicsPipelineHandler::accept_capabilities`, called with
+  the set about to be confirmed. Returning `false` sends no
+  CapabilitiesConfirm, skips `on_ready`, and leaves the server waiting for
+  capabilities, the state in which clients render bitmap updates.
+  MS-RDPEGFX has no decline PDU, so not confirming is how a server
+  declines. The default accepts, so existing handlers are unchanged.
+  
+  macrdp has carried the equivalent as a fork patch since July 2026.
+  Without it, Windows App for Android disconnected about 2 s in. With it,
+  the client stays connected on bitmap updates (re-verified 2026-12-03 on
+  Windows App for Android, Samsung SM-A566B). It's also checked with
+  FreeRDP: `/gfx:progressive` advertises the same `AVC_DISABLED` sets and
+  is declined, while plain FreeRDP still gets H.264.
+
+- Send bitmap cache commands ([#2668](https://github.com/Devolutions/IronRDP/issues/2668)) ([2453d0db2d](https://github.com/Devolutions/IronRDP/commit/2453d0db2d5a00dfcae8435951fd6a48dae85359)) 
+
+  GraphicsPipelineServer has no way to send RDPGFX_SURFACE_TO_CACHE_PDU,
+  RDPGFX_CACHE_TO_SURFACE_PDU or RDPGFX_EVICT_CACHE_ENTRY_PDU, which
+  MS-RDPEGFX 2.2.2.6 to 2.2.2.8 use "to instruct the client to copy bitmap
+  data from a source surface to the bitmap cache", to copy it from the
+  cache to a surface, and "to delete an entry from the bitmap cache". The
+  PDUs exist and encode, but the output queue is private, so a server
+  built on this crate can't queue them, and a tile that comes back on
+  screen has to be encoded again each time. IronRDP's client already keeps
+  the cache and runs the three commands, and so does FreeRDP's in
+  gdi_SurfaceToCache, gdi_CacheToSurface and gdi_EvictCacheEntry.
+  
+  I added GraphicsPipelineServer::try_send_surface_to_cache,
+  try_send_cache_to_surface and try_send_evict_cache_entry. The first two
+  queue StartFrame, the command and EndFrame, since 3.2.5.6 and 3.2.5.7
+  require the PDU to be "part of a logical frame", and track the frame for
+  acknowledgement. 3.2.5.8 has no such requirement, so the eviction is
+  queued alone, has no frame ID and is not refused under backpressure.
+  
+  3.2.5.7 and 3.2.5.8 require the slot to "contain a valid bitmap entry on
+  the client", so the server records which slots of the Bitmap Cache Map
+  (3.2.1.1) are filled and the size of each bitmap, but not the keys,
+  which no command depends on. A paste or an eviction of a slot with no
+  entry is refused with a new FrameSubmissionError::UnknownCacheSlot. A
+  slot is filled by try_send_surface_to_cache, or by the slot that
+  on_cache_import_offer assigns to an offered entry (3.2.5.16). An offer
+  gives the size of an entry in bytes only, so a paste from an imported
+  entry isn't checked against the destination surface, while one from a
+  stored entry must lie inside it, as FreeRDP's client fails the whole
+  command otherwise. The record survives surface deletion and
+  ResetGraphics, and is emptied when the client advertises capabilities
+  again mid-session (3.2.5.18) and when the channel closes.
+  
+  3.3.1.4 numbers the slots from one and caps them at 25,600, or at 4,096
+  when the confirmed capabilities constrain the cache to 16 MB.
+  SMALL_CACHE does that, THINCLIENT does in versions 8 and 8.1, and
+  version 10.3 does without a flag. The bitmaps, four bytes a pixel, are
+  also held to 100 MB or 16 MB, since 3.3.1.4 says they "MUST NOT exceed
+  the total size of the cache". The limits come from the confirmed
+  capability set, not from CodecCapabilities::small_cache.
+  
+  The senders follow try_send_uncompressed_region. A store with slot 0 or
+  an empty source rectangle, and a paste with no points, more than 65,535
+  points (destPtsCount is 16 bits wide) or a coordinate above 32,767
+  (RDPGFX_POINT16 of 2.2.1.1 is signed, while Point holds a u16), are
+  refused with InvalidFrame before readiness and backpressure are looked
+  at. An unknown surface or slot, a rectangle or paste that doesn't fit,
+  and a slot or size past the cache's limits are refused after them. A
+  refusal queues and records nothing. The tests in ironrdp-testsuite-core
+  cover each command, each refusal and the slot and size limits of every
+  capability version.
+  
+  The change is additive. It adds three public methods and one variant to
+  the non_exhaustive FrameSubmissionError.
+
+- Send DeleteEncodingContext ([#2628](https://github.com/Devolutions/IronRDP/issues/2628)) ([d98fda4bf6](https://github.com/Devolutions/IronRDP/commit/d98fda4bf6e767e31ed06394094c46be1fde3ac3)) 
+
+  GraphicsPipelineServer can send RemoteFX Progressive data, and the
+  client creates a codec context for every codec_context_id it receives
+  (MS-RDPEGFX 3.3.5.2), but the server has no way to delete one. A server
+  built on this crate can open contexts and can't delete them.
+  
+  1.5.2 lists RDPGFX_DELETE_ENCODING_CONTEXT_PDU among the messages a
+  server must be capable of sending, and 3.3.1.1 has the server send it
+  once it determines that a context will no longer be used.
+  
+  I added GraphicsPipelineServer::delete_encoding_context(surface_id,
+  codec_context_id). It queues the PDU (2.2.2.3), or returns false and
+  queues nothing when the server isn't ready or the surface is unknown.
+  3.2.5.3 requires that the surface and the codec context both exist on
+  the client, and the server keeps no record of contexts, so the caller
+  answers for the context ID.
+  
+  3.2.5.2 requires a logical frame for the Progressive data and 3.2.5.3
+  requires none for the deletion, so the PDU is queued on its own, between
+  frames. It gets no frame ID and isn't refused under backpressure. Like
+  delete_surface and map_surface_to_window it isn't a frame. Unlike them
+  it also refuses before the server is ready, because a channel that
+  starts again without a close keeps its surfaces while it waits for
+  capabilities.
+  
+  The tests in ironrdp-testsuite-core check the wire bytes against 2.2.1.5
+  and 2.2.2.3, the deletion's place after a Progressive frame, a deletion
+  under backpressure, and both refusals.
+  
+  The change is additive. It adds one public method.
+  
+  This is one part of the server side of the multi-codec pipeline that
+  issue #1158 describes.
+
+- Expire unacknowledged frames ([#2676](https://github.com/Devolutions/IronRDP/issues/2676)) ([11db6ed66f](https://github.com/Devolutions/IronRDP/commit/11db6ed66f3bd90677867972c0d8de4aabb86ea0)) 
+
+  GraphicsPipelineServer counts a frame as in flight until the client
+  acknowledges it. When an acknowledgement never arrives the frame stays
+  there, and once such frames fill the window the server refuses every
+  later one. Short of a resize, the only way I found to take one out is to
+  feed the server an acknowledgement the client never sent.
+  
+  This adds GraphicsPipelineServer::expire_frames(sent_before). It takes
+  the frames sent before that instant out of the window and returns them,
+  so the caller can send their content again. MS-RDPEGFX 3.2.2 defines no
+  server timers, so the library sets no time limit of its own, and nothing
+  changes for a caller that doesn't call the method.
+  
+  Expiry sends nothing to the client and leaves queued output alone. A
+  late acknowledgement of an expired frame is ignored like any other stale
+  one, except that one carrying SUSPEND_FRAME_ACKNOWLEDGEMENT still
+  suspends acknowledgements.
+  
+  This isn't a breaking change: It adds one method.
+
+- Send Planar regions ([#2664](https://github.com/Devolutions/IronRDP/issues/2664)) ([ba9d36fb60](https://github.com/Devolutions/IronRDP/commit/ba9d36fb609ae5ac087c670299756b0c97bd98ac)) 
+
+- Send SurfaceToSurface commands ([#2666](https://github.com/Devolutions/IronRDP/issues/2666)) ([04bc2feee3](https://github.com/Devolutions/IronRDP/commit/04bc2feee339750e88d4592b110fcf4a4ac49c12)) 
+
+  GraphicsPipelineServer has no way to send RDPGFX_SURFACE_TO_SURFACE_PDU,
+  which MS-RDPEGFX 2.2.2.5 uses "to instruct the client to copy bitmap
+  data from a source surface to a destination surface or to replicate
+  bitmap data within the same surface". SurfaceToSurfacePdu exists and
+  encodes, but the output queue is private, so a server built on this
+  crate can't queue one, and a scroll or a moved window has to go as
+  encoded bitmaps or through the bitmap cache instead of as one copy of a
+  few bytes. IronRDP's client already makes the copies on its composited
+  surfaces and passes the PDU to
+  GraphicsPipelineHandler::on_surface_to_surface, and FreeRDP's client
+  makes them in gdi_SurfaceToSurface.
+  
+  I added
+  GraphicsPipelineServer::try_send_surface_to_surface(source_surface_id,
+  source_rectangle, destination_surface_id, destination_points,
+  timestamp_ms). It queues StartFrame, the SurfaceToSurface and EndFrame,
+  since 3.2.5.5 requires the PDU to be "part of a logical frame delineated
+  by the RDPGFX_START_FRAME_PDU (section 2.2.2.11) and
+  RDPGFX_END_FRAME_PDU (section 2.2.2.12) messages", and tracks the frame
+  for acknowledgement (3.2.5.12). Each copy is a frame of its own. The
+  destination can be the source surface, which is how a scroll is sent.
+  With several points on that surface, clients differ on whether a later
+  copy sees what an earlier one wrote (IronRDP's client copies every point
+  from the source as it was, FreeRDP's from the surface as the earlier
+  points left it), so the documentation asks callers to keep each copy
+  clear of the source rectangle.
+  
+  It follows try_send_uncompressed_region. 3.2.5.5 also says "the source
+  and target surfaces identified in the surfaceIdSrc and surfaceIdDest
+  fields, respectively, MUST exist on the client", so an unknown one of
+  either is refused with UnknownSurface and its ID. An empty source
+  rectangle or point list, a source rectangle that isn't inside the source
+  surface and a point whose copy isn't inside the destination surface are
+  refused with InvalidFrame, and a channel that isn't ready and
+  backpressure return the same typed errors as the other senders.
+  FreeRDP's client fails the whole command for a source rectangle or a
+  copy outside its surface. More than 65,535 points are refused, since
+  destPtsCount is 16 bits wide and drain_output() expects every queued PDU
+  to encode. So is a coordinate above 32,767, because 2.2.1.1 makes the x
+  and y of RDPGFX_POINT16 signed integers while Point holds them as u16,
+  so the client would read such a coordinate as negative, and nothing
+  keeps a surface narrower or shorter than that. No capability is checked,
+  since no set in 2.2.3 has a flag that concerns this command.
+  
+  The tests in ironrdp-testsuite-core check a copy between two surfaces of
+  different sizes, a scroll within one surface, the 65,535 point limit and
+  the 32,767 coordinate limit from both sides, and each refusal.
+  
+  The change is additive. It adds one public method.
+  
+  This is one part of the server side of the multi-codec pipeline that
+  issue #1158 describes.
+
+### <!-- 4 -->Bug Fixes
+
+- Drop AVC444 updates whose views cannot combine ([#2286](https://github.com/Devolutions/IronRDP/issues/2286)) ([f01f9b5aab](https://github.com/Devolutions/IronRDP/commit/f01f9b5aabb4c102a7e45f7f86e5adaa200aff28)) 
+
+  Follow-up to #2199, carrying over two guards from #2112.
+  
+  A chroma-only AVC444 update for a surface with no picture yet created a
+  black picture and painted the chroma over it. An update whose main and
+  auxiliary views differ in size combined two pictures into one, painting
+  the wrong chroma over the main view.
+  
+  Both now return an error from `decode_avc444`, so they count as dropped
+  updates with the usual rate-limited warning, and paint nothing. A
+  mismatched update is dropped whole, main view included, rather than
+  degraded to its main view.
+  
+  Frames are only cleared where the surface itself goes away (capability
+  reset, `ResetGraphics`, create and delete surface), so a legitimate
+  chroma-only update never arrives without a picture.
+
+- Wait for new caps on a reopened channel ([#2296](https://github.com/Devolutions/IronRDP/issues/2296)) ([06cdca22f3](https://github.com/Devolutions/IronRDP/commit/06cdca22f36d0438c94d6b5b9fb5a3a327f554c4)) 
+
+  A display control channel the server closes and reopens could send a
+  monitor layout before the server's new capabilities arrived.
+  
+  Keep pre-registered channel processors available for reopening, but
+  clear DisplayControl capabilities on close so layouts wait for fresh
+  server capabilities. Custom listeners and factories retain control over
+  subsequent opens. Release EGFX graphics state when the channel closes,
+  after saving its persistent bitmap cache, and wait for pipe proxy
+  workers and pending filesystem operations to finish before starting a
+  replacement.
+  
+  ---------
+
+- Read the DWT variant from REGION flags ([#2085](https://github.com/Devolutions/IronRDP/issues/2085)) ([43d75cd48e](https://github.com/Devolutions/IronRDP/commit/43d75cd48e8f2dee6ffa6388346dc53790fc7bb8)) 
+
+  The Progressive decoder chose the DWT variant from bit 0 of the
+  RFX_PROGRESSIVE_CONTEXT flags. MS-RDPEGFX 2.2.4.2.1.4 defines that bit
+  as RFX_SUBBAND_DIFFING; the variant is bit 0 of each
+  RFX_PROGRESSIVE_REGION's flags (RFX_DWT_REDUCE_EXTRAPOLATE,
+  2.2.4.2.1.5). Tiles decoded correctly only while a server set both bits
+  to the same value.
+  
+  Each REGION now selects its own variant. The decoder kept the CONTEXT
+  value only for this choice, so its per-surface fallback and the
+  MissingBlock("CONTEXT") error are removed; CONTEXT is optional per
+  2.2.4.2.1.4. A stream without CONTEXT for an unseen codec context now
+  decodes instead of failing.
+
+- Give each surface its own H.264 decoder ([#2365](https://github.com/Devolutions/IronRDP/issues/2365)) ([e427425707](https://github.com/Devolutions/IronRDP/commit/e427425707d84c6ce83ae362a84ab65da3881eeb)) 
+
+  GraphicsPipelineClient feeds the AVC420 and AVC444 updates of every
+  surface to one H.264 decoder. A server that encodes each surface as its
+  own stream interleaves independent streams into it, and decoding fails,
+  because each stream replaces the other's parameter sets and reference
+  pictures. Two interleaved OpenH264 streams fail with native error 2 and
+  then error 18.
+  
+  This adds GraphicsPipelineClient::with_h264_decoder_factory. The decoder
+  passed to new serves the first surface that sends H.264, so a session
+  with one such surface creates nothing more. Each other surface gets a
+  decoder from the factory when its first update arrives, and that decoder
+  is freed when the surface is deleted or created again. ResetGraphics and
+  a protocol reset free the ones from the factory. An update is dropped if
+  the factory has no decoder, if the decoder can't start, or past 32
+  decoders, which bounds what a server can make the client allocate by
+  creating surfaces. A surface that can't get a decoder doesn't ask again
+  until its stream ends.
+  
+  ironrdp-client passes its H264DecoderFactory, so it gets this by
+  default. Other callers keep one shared decoder until they set a factory.
+
+- Keep ack suspension across graphics reset ([#2378](https://github.com/Devolutions/IronRDP/issues/2378)) ([2139aacfd7](https://github.com/Devolutions/IronRDP/commit/2139aacfd71fb9875b959d904d0d8b4211a63e8b)) 
+
+  After a client suspended frame acknowledgements, `resize` and
+  `resize_with_monitors` ended the suspension along with the pending
+  frames. The client sends SUSPEND_FRAME_ACKNOWLEDGEMENT once and does not
+  send it again after RDPGFX_RESET_GRAPHICS_PDU: FreeRDP sends it for the
+  first frame decoded after CapsConfirm and restarts that count only on
+  CapsConfirm and channel close. So after a resize the server counted
+  every new frame as in flight, no acknowledgement came, and once
+  `max_frames_in_flight` frames were outstanding, backpressure held all
+  further frames until the channel was reopened.
+  
+  Clearing pending frames for a graphics reset now keeps the suspension,
+  along with the frames that can still resume it. A new capability
+  exchange and a channel close still end it, because the client starts
+  over after the next CapsConfirm.
+  
+  Tests in ironrdp-testsuite-core check that frames sent after a reset are
+  not counted while the suspension holds, that an acknowledgement after
+  the reset ends it, and that a new CapabilitiesAdvertise or a channel
+  close also ends it.
+
+- Handle input while a large write is in progress ([#2312](https://github.com/Devolutions/IronRDP/issues/2312)) ([2588733a1b](https://github.com/Devolutions/IronRDP/commit/2588733a1b3dc1ab38f02b434750bc20cc9097c7)) 
+
+  The client loop now handles input and other client PDUs while it writes
+  to a slow client.
+  
+  - The client loop queues its PDUs on one `OutboundQueue`, and one writer
+  future writes them in queue order, next to the loop's `select!`. No
+  branch of the loop waits for the socket, so `read_pdu` is still polled
+  while a write waits for the link.
+  - Display updates and server events are taken only when the queue is
+  empty, so they do not produce faster than the client reads.
+  - Replies to client PDUs, also those to UDP tunnel payloads, may fill at
+  most 1 MiB of the queue. Above it, the loop reads no more client PDUs
+  until the replies are written, so a client that sends requests and does
+  not read cannot grow server memory. Other PDUs, such as a large frame,
+  do not count, so input is still read while they are written.
+  - `ServerEvent::StaticChannelWithCompletion` and
+  `ServerEvent::DynamicChannelWithCompletion` keep their contract: the PDU
+  is queued with its completion and permit, the writer checks `is_current`
+  and cancellation when the PDU's turn to be written comes, and completes
+  it after the transport write. `ServerEvent::ClipboardWithCompletion`
+  completes after its PDUs are written, or at once when there are none.
+  `ServerEvent::WindowingOrders` queues all fragments of a batch as one
+  PDU and reports `Written` after the transport write. Their docs and the
+  README no longer mention a writer lock. The `__test` exports
+  `OutboundQueue` and `QueuedWriter` replace `SharedWriter`.
+  - When the loop ends, also with an error, it writes what is still queued
+  (a Deactivate All, a disconnect reason, a reply queued before the error)
+  within 5 s, then ends the connection.
+  - A stalled write logs a warning once per client loop; later stalls log
+  at debug.
+  - The heartbeat still counts the PDUs written to the transport, not the
+  PDUs queued.
+
+- Keep no Progressive tile state for surfaces the compositor refused ([#2133](https://github.com/Devolutions/IronRDP/issues/2133)) ([85e88c2424](https://github.com/Devolutions/IronRDP/commit/85e88c2424d8c36407f81540cc1f3cf8d3436a7d)) 
+
+  The client decoded RFX Progressive into surfaces the compositor refused.
+  Nothing was painted, and their tile state grew outside the 256 MiB
+  budget.
+  
+  Those updates are now skipped without being parsed. A skipped update
+  also discards the tile state the surface had before it was refused.
+  
+  #2085 removed the per-surface CONTEXT flag, so
+  `ProgressiveDecoder::skip_bitmap` is gone and this PR no longer touches
+  `ironrdp-graphics`.
+  
+  Behavior changes:
+  - A refused surface gets no Progressive `on_bitmap_updated`.
+  Uncompressed, Planar, ClearCodec, RemoteFX and AVC420 still call it;
+  Alpha and AVC444 already did not.
+  - A malformed update to a refused surface is not detected or counted.
+  - A DIFFERENCE tile after a skipped update fails with
+  `MissingTileReference` instead of using coefficients from before the
+  refusal.
+  - Re-creating a surface at over 16384 px drops its old pixels from the
+  compositor (3880a754). On master they stayed, so the surface's updates
+  were still decoded and painted.
+  
+  ---------
+
+- Report a small cache for version 10.3 ([#2669](https://github.com/Devolutions/IronRDP/issues/2669)) ([ef83bb644f](https://github.com/Devolutions/IronRDP/commit/ef83bb644ffa62c3353699f6285ac8d2c8280579)) 
+
+- No Progressive for THINCLIENT clients ([#2659](https://github.com/Devolutions/IronRDP/issues/2659)) ([bb701fc465](https://github.com/Devolutions/IronRDP/commit/bb701fc465c3380e8b12bb866667f622685aa7a4)) 
+
+  This builds on my pull request that preserves THINCLIENT during
+  negotiation, which makes the CapabilitiesConfirm carry a version 8.0 or
+  8.1 client's THINCLIENT, and it's best read and merged after that one.
+  Until that one is merged, this branch carries its commit first.
+  
+  MS-RDPEGFX 2.2.3.1 says of RDPGFX_CAPS_FLAG_THINCLIENT in
+  RDPGFX_CAPSET_VERSION8 that the RemoteFX Codec "MUST be used in place of
+  the RemoteFX Progressive Codec", and 2.2.3.2 gives the flag the same
+  meaning in RDPGFX_CAPSET_VERSION81. GraphicsPipelineServer sends such a
+  client Progressive data anyway.
+  
+  send_remotefx_progressive_frame and send_mixed_frame with a Progressive
+  tile now return None and queue nothing when the confirmed capability set
+  has the flag, as send_mixed_frame already does for an AVC420 tile the
+  client can't take. Section 1.7 says "Only the flags of the selected
+  capability set that are sent in the RDPGFX_CAPS_CONFIRM_PDU (section
+  2.2.2.19) message apply to the connection", so the confirmed set is
+  where I read it. I added CodecCapabilities::remotefx_progressive and
+  GraphicsPipelineServer::supports_remotefx_progressive(), so a caller can
+  pick another codec first.
+
+- Keep only client constraints on fallback ([#2661](https://github.com/Devolutions/IronRDP/issues/2661)) ([d657bb9c46](https://github.com/Devolutions/IronRDP/commit/d657bb9c4625713cb0a13f6b5e2eafbdf6facdc5)) 
+
+  When none of the client's capability versions is in the server's
+  preferred list, the server falls back to the client's highest version
+  and confirms the client's flags as sent, apart from sanitizing. A client
+  that advertises only version 8.1 with AVC420_ENABLED gets AVC420
+  confirmed by a server that offered no 8.1 set, and bits MS-RDPEGFX
+  doesn't define go back to the client too.
+  
+  The fallback now drops AVC420_ENABLED, which would let the server send
+  AVC420, and the undefined bits. It keeps THINCLIENT, SMALL_CACHE,
+  AVC_DISABLED and SCALEDMAP_DISABLE, which only limit what the server
+  sends, since only the flags in the confirm apply (MS-RDPEGFX 1.7). It
+  also keeps AVC_THINCLIENT: 2.2.3.6 makes it a client preference that
+  binds the server to nothing, and a FreeRDP thin client rejects a confirm
+  that has neither SMALL_CACHE nor AVC_THINCLIENT.
+  
+  For a FreeRDP client on this fallback, only an 8.1 set with
+  AVC420_ENABLED is confirmed differently: It loses AVC420 and keeps its
+  other flags, so a thin client's 0x13 becomes 0x03, which it accepts.
+  IronRDP's default list includes 8.1, so reaching this takes a custom
+  list.
+  
+  The matched path already confirms an edited set (the intersection, the
+  client's AVC_DISABLED from #1490 and its THINCLIENT, with the
+  SMALL_CACHE sent beside it, from #2659), and the fallback now follows
+  it. #1490 sanitized the fallback but kept the client's flags; this also
+  drops the ones the server never offered. The matched path still
+  intersects SCALEDMAP_DISABLE, and SMALL_CACHE without THINCLIENT, with
+  the server's set, which this doesn't touch, and the server sends no
+  scaled mapping PDUs today.
+  
+  A follow-up, #2677, keeps the client's constraints on the matched path
+  too.
+
+### <!-- 5 -->Performance
+
+- Convert AVC444 pictures a row at a time ([#2532](https://github.com/Devolutions/IronRDP/issues/2532)) ([33902d7648](https://github.com/Devolutions/IronRDP/commit/33902d7648f604f43e46cd4d8c6d18e9c0828164)) 
+
+- Decode H.264 pictures into reused YUV planes ([#2595](https://github.com/Devolutions/IronRDP/issues/2595)) ([cd80af3f37](https://github.com/Devolutions/IronRDP/commit/cd80af3f3709bf630ed061ca3e1166a72d60e916)) 
+
+
+
 ## [[0.5.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-egfx-v0.4.0...ironrdp-egfx-v0.5.0)] - 2026-10-27
 
 ### <!-- 1 -->Features

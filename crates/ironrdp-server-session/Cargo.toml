@@ -23,7 +23,7 @@ ironrdp-error = { path = "../ironrdp-error", version = "0.2", features = ["alloc
 ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.11" } # public
 ironrdp-svc = { path = "../ironrdp-svc", version = "0.10" } # public
 ironrdp-dvc = { path = "../ironrdp-dvc", version = "0.10" } # public
-ironrdp-displaycontrol = { path = "../ironrdp-displaycontrol", version = "0.10" } # public
+ironrdp-displaycontrol = { path = "../ironrdp-displaycontrol", version = "0.11" } # public
 ironrdp-ainput = { path = "../ironrdp-ainput", version = "0.10" } # public
 ironrdp-rdpemt = { path = "../ironrdp-rdpemt", version = "0.1" } # public
 tracing = { version = "0.1", default-features = false }
