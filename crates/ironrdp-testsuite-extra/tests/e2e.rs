@@ -9090,6 +9090,7 @@ async fn rdp_client_follows_a_server_redirection_to_its_target() {
             .with_destination(Destination::from_parts("127.0.0.1", server_addr.port()))
             .with_username(HYBRID_USER)
             .with_password(HYBRID_PASSWORD)
+            .with_tls(false)
             .with_client_build(1)
             .with_client_dir("C:\\")
             .with_platform(MajorPlatformType::WINDOWS)
@@ -9103,10 +9104,19 @@ async fn rdp_client_follows_a_server_redirection_to_its_target() {
         let client_task = tokio::task::spawn_local(client.run());
 
         let mut events = Vec::new();
+        let mut authentication = None;
         let mut wait_for = async |wanted: fn(&RdpOutputEvent) -> bool| {
             tokio::time::timeout(Duration::from_secs(20), async {
                 loop {
                     let event = output_rx.recv().await.expect("the client is running");
+                    // oracle: regression authentication outcomes for TLS and NTLM, including server redirection.
+                    match &event {
+                        RdpOutputEvent::Authentication { certificate, kerberos } => {
+                            authentication = Some((*certificate, *kerberos));
+                        }
+                        RdpOutputEvent::Connected => assert_eq!(authentication.take(), Some((true, false))),
+                        _ => {}
+                    }
                     if !matches!(event, RdpOutputEvent::Image { .. } | RdpOutputEvent::DesktopUpdate(_)) {
                         events.push(format!("{event:?}"));
                     }
