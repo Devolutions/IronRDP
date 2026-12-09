@@ -10,6 +10,7 @@ use ironrdp_displaycontrol::server::DisplayControlServer;
 use ironrdp_dvc::DrdynvcServer;
 use ironrdp_dvc::pdu::{DrdynvcServerPdu, SoftSyncTunnelType};
 use ironrdp_pdu::gcc::{ChannelName, ClientEarlyCapabilityFlags};
+use ironrdp_pdu::geometry::{InclusiveRectangle, Rectangle as _};
 use ironrdp_pdu::input::InputEventPdu;
 use ironrdp_pdu::mcs::{self, SendDataIndication, SendDataRequest};
 use ironrdp_pdu::rdp;
@@ -829,11 +830,23 @@ impl Processor {
                 // also be cleared by the `SuppressOutput { Some(rect) }` that
                 // usually accompanies this; clearing here is belt-and-braces
                 // against clients that send only one of the two.)
-                ShareDataPdu::RefreshRectangle(_) => {
+                ShareDataPdu::RefreshRectangle(pdu) => {
+                    let mut outputs = Vec::new();
                     if core::mem::take(&mut self.display_suppressed) {
                         debug!("Client RefreshRectangle cleared suppress-output state");
-                        return Ok(vec![ServerActiveStageOutput::DisplaySuppressed(false)]);
+                        outputs.push(ServerActiveStageOutput::DisplaySuppressed(false));
                     }
+                    // A reversed rectangle names no region, so it's left out and the display is never handed one.
+                    let areas: Vec<InclusiveRectangle> = pdu
+                        .areas_to_refresh
+                        .iter()
+                        .filter(|area| area.left <= area.right && area.top <= area.bottom)
+                        .cloned()
+                        .collect();
+                    if !areas.is_empty() {
+                        outputs.push(ServerActiveStageOutput::Redraw(InclusiveRectangle::union_all(&areas)));
+                    }
+                    return Ok(outputs);
                 }
 
                 unexpected => {

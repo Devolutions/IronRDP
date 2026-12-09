@@ -3,6 +3,7 @@ mod graphics_bandwidth;
 mod heartbeat;
 mod input;
 mod multitransport;
+mod refresh_rect;
 mod tunnel_autodetect;
 mod update_fragmenter;
 

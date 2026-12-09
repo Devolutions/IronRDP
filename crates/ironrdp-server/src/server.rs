@@ -31,6 +31,7 @@ use ironrdp_error::ResultExt as _;
 use ironrdp_pdu::PduError;
 use ironrdp_pdu::codecs::rfx::Quant;
 use ironrdp_pdu::gcc::ChannelName;
+use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_pdu::rdp::capability_sets::{
     BitmapCodecs, CapabilitySet, CmdFlags, Codec, CodecProperty, EntropyBits, GeneralExtraFlags,
     LargePointerSupportFlags, RemoteFxContainer,
@@ -67,7 +68,7 @@ use crate::autodetect::AutoDetectHandles;
 use crate::clipboard::CliprdrServerFactory;
 use crate::display::{DisplayContext, DisplayUpdate, RdpServerDisplay, RdpServerDisplayUpdates};
 use crate::echo::{EchoDvcBridge, EchoServerHandle, EchoServerMessage, build_echo_request};
-use crate::encoder::{RemoteFxCodec, UpdateEncoder, UpdateEncoderCodecs};
+use crate::encoder::{EncoderIter, RemoteFxCodec, UpdateEncoder, UpdateEncoderCodecs};
 use crate::error::{ServerError, ServerErrorExt as _, ServerErrorKind, ServerResult};
 #[cfg(feature = "egfx")]
 use crate::gfx::{EgfxServerMessage, GfxContext, GfxServerFactory};
@@ -740,6 +741,16 @@ impl RdpServerDisplay for BoundDisplaySlot {
         } else {
             drop(bound);
             self.default.request_layout(layout);
+        }
+    }
+
+    fn request_redraw(&mut self, area: InclusiveRectangle) {
+        let mut bound = self.bound.lock().expect("bound display lock poisoned");
+        if let Some(display) = bound.display.as_mut() {
+            display.request_redraw(area);
+        } else {
+            drop(bound);
+            self.default.request_redraw(area);
         }
     }
 }
@@ -2360,6 +2371,9 @@ struct ConnectionDriver {
     /// What the logon notification needs from the client, while the client has not been sent one yet but will be
     /// once the embedder signals the logon (see [`RdpServer::set_logon_notification_on_request`]).
     pending_logon_notification: Option<LogonNotificationRequest>,
+    /// Whether graphics pipeline messages went out since the encoder was last told, which leaves the desktop it
+    /// keeps older than what the client may show.
+    pipeline_drew: bool,
 }
 
 impl ConnectionDriver {
@@ -2377,6 +2391,7 @@ impl ConnectionDriver {
             usb_man: ServerUsbManager::default(),
             auto_reconnect_issued: false,
             pending_logon_notification: None,
+            pipeline_drew: false,
         }
     }
 
@@ -4595,7 +4610,16 @@ impl RdpServer {
             ));
         }
 
-        let mut encoder_iter = encoder.update(update);
+        Self::write_encoded_updates(writer, buffer, encoder.update(update)).await?;
+
+        Ok((ControlFlow::Continue(()), encoder))
+    }
+
+    async fn write_encoded_updates(
+        writer: &mut impl FramedWrite,
+        buffer: &mut Vec<u8>,
+        mut encoder_iter: EncoderIter<'_>,
+    ) -> ServerResult<()> {
         loop {
             let Some(fragmenter) = encoder_iter.next().await else {
                 break;
@@ -4614,7 +4638,7 @@ impl RdpServer {
             }
         }
 
-        Ok((ControlFlow::Continue(()), encoder))
+        Ok(())
     }
 
     /// Queues the clipboard PDUs for `message`.
@@ -5374,6 +5398,15 @@ impl RdpServer {
                 #[cfg(feature = "egfx")]
                 ServerEvent::Egfx(msg) => match msg {
                     EgfxServerMessage::SendMessages { messages } => {
+                        // This event also carries other dynamic channels' messages, which draw nothing, so it only
+                        // counts as drawing once the graphics pipeline can draw.
+                        conn.pipeline_drew |= match conn.display.gfx_handle.as_ref() {
+                            Some(gfx_handle) => gfx_handle
+                                .lock()
+                                .map_err(|_| ServerError::reason("graphics server", "GfxServerHandle mutex poisoned"))?
+                                .is_ready(),
+                            None => false,
+                        };
                         let egfx_channel_id = conn
                             .stage
                             .get_svc_processor::<dvc::DrdynvcServer>()
@@ -5382,7 +5415,7 @@ impl RdpServer {
                             .stage
                             .encode_egfx_messages(egfx_channel_id, messages, monotonic_now())
                             .map_err_kind("encode graphics pipeline messages", ServerErrorKind::Session)?;
-                        if self.execute_connection_outputs(conn, writer, outputs).await? {
+                        if self.execute_connection_outputs(conn, writer, None, outputs).await? {
                             *events = pending.collect();
                             return Ok(ControlFlow::Break(LoopExit::Disconnect));
                         }
@@ -5566,6 +5599,10 @@ impl RdpServer {
                 update = display_updates.next_update(), if queue_idle => {
                     ConnectionIteration::state(match update {
                         Ok(Some(update)) => {
+                            // Before the update, so that a whole frame replaces the outdated desktop.
+                            if core::mem::take(&mut conn.pipeline_drew) {
+                                encoder.mark_framebuffer_outdated();
+                            }
                             let (state, enc) = Self::dispatch_display_update(
                                 &conn.stage,
                                 update,
@@ -5698,7 +5735,7 @@ impl RdpServer {
             };
             let output_writer = if replies { &mut reply_writer } else { &mut writer };
             if self
-                .execute_connection_outputs(conn, output_writer, result.outputs)
+                .execute_connection_outputs(conn, output_writer, Some(&mut encoder), result.outputs)
                 .await?
             {
                 break Ok(LoopExit::Disconnect);
@@ -6234,7 +6271,7 @@ impl RdpServer {
             match Action::from_fp_output_header(frame[0]) {
                 Ok(Action::FastPath) => {
                     let outputs = conn.process(Action::FastPath, &frame)?;
-                    self.execute_connection_outputs(conn, writer, outputs).await?;
+                    self.execute_connection_outputs(conn, writer, None, outputs).await?;
                 }
 
                 Ok(Action::X224) => {
@@ -6257,17 +6294,48 @@ impl RdpServer {
         frame: &[u8],
     ) -> ServerResult<bool> {
         let outputs = conn.process(Action::X224, frame)?;
-        self.execute_connection_outputs(conn, writer, outputs).await
+        self.execute_connection_outputs(conn, writer, None, outputs).await
     }
 
     async fn execute_connection_outputs(
         &mut self,
         conn: &mut ConnectionDriver,
         writer: &mut impl FramedWrite,
+        mut encoder: Option<&mut UpdateEncoder>,
         outputs: Vec<ServerActiveStageOutput>,
     ) -> ServerResult<bool> {
         for output in outputs {
             match output {
+                ServerActiveStageOutput::Redraw(area) => {
+                    // Once the graphics pipeline has a surface, the embedder can draw the output or a RemoteApp window
+                    // from it at any time, and the server keeps none of those pixels, so only the display can send
+                    // them again.
+                    #[cfg(feature = "egfx")]
+                    let has_surface = match conn.display.gfx_handle.as_ref() {
+                        Some(gfx_handle) => gfx_handle
+                            .lock()
+                            .map_err(|_| ServerError::reason("graphics server", "GfxServerHandle mutex poisoned"))?
+                            .surface_ids()
+                            .next()
+                            .is_some(),
+                        None => false,
+                    };
+                    #[cfg(not(feature = "egfx"))]
+                    let has_surface = false;
+                    // Only the client loop has an encoder.
+                    if let Some(encoder) = encoder.as_deref_mut() {
+                        if core::mem::take(&mut conn.pipeline_drew) {
+                            encoder.mark_framebuffer_outdated();
+                        }
+                        if !has_surface && encoder.can_redraw() {
+                            Self::write_encoded_updates(writer, &mut Vec::new(), encoder.redraw(&area)).await?;
+                            continue;
+                        }
+                        // What the display sends again mustn't be compared with the kept desktop and filtered out.
+                        encoder.discard_framebuffer();
+                    }
+                    self.display.lock().await.request_redraw(area);
+                }
                 ServerActiveStageOutput::ResponseFrame(frame) => writer
                     .write_all(&frame)
                     .await
@@ -7507,7 +7575,7 @@ mod preempt_tests {
                     .build();
                 let mut writer = cliprdr_error_tests::CapturingWriter::default();
                 server
-                    .execute_connection_outputs(&mut conn, &mut writer, outputs)
+                    .execute_connection_outputs(&mut conn, &mut writer, None, outputs)
                     .await
                     .unwrap();
                 task::yield_now().await;
