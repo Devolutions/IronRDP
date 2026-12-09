@@ -147,10 +147,6 @@ impl UnicodeString {
         &self.value
     }
 
-    pub fn into_string(self) -> String {
-        self.value
-    }
-
     /// Number of UTF-16 code units in the string, which is the `cchString` it encodes with.
     ///
     /// A decoded string ends before the first null character, so this can be smaller than the `cchString` received.
@@ -160,20 +156,6 @@ impl UnicodeString {
 
     pub fn is_empty(&self) -> bool {
         self.value.is_empty()
-    }
-}
-
-impl fmt::Display for UnicodeString {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.value)
-    }
-}
-
-impl TryFrom<String> for UnicodeString {
-    type Error = StringTooLongError;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        Self::new(value)
     }
 }
 
@@ -228,18 +210,6 @@ impl<'de> Decode<'de> for UnicodeString {
         // The string has at most `cch` code units: decoding stops at the first null, and each unpaired surrogate is
         // replaced with one code unit.
         Ok(Self { value })
-    }
-}
-
-/// Decodes the `Name` of an Application-Created order, which Windows lets the sharing manager omit ([MS-RDPEMC]
-/// section 3.2.5.1.1, note 10): an order with no byte left for it gets an empty name.
-///
-/// [MS-RDPEMC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/82654f59-573e-48d9-b030-9dbce4bdc95c
-fn decode_optional_application_name(src: &mut ReadCursor<'_>, end: usize) -> DecodeResult<UnicodeString> {
-    if src.pos() == end {
-        Ok(UnicodeString::default())
-    } else {
-        UnicodeString::decode(src)
     }
 }
 
@@ -354,9 +324,12 @@ impl<'de> Decode<'de> for FilterStateUpdatedPdu {
 /// The Application-Created PDU (OD_APP_CREATED) is sent by the sharing manager to notify participants of newly
 /// created applications or other changes in application information.
 ///
-/// A missing `Name` decodes as an empty string, as Windows does not require it.
+/// A missing `Name` decodes as an empty string, as Windows does not require it ([MS-RDPEMC] section 3.2.5.1.1,
+/// note 10).
+/// A single byte past `AppId` cannot hold a `cchString`, so it is taken as reserved and ignored.
 ///
 /// [2.2.3.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/e2885915-d76a-4852-bccb-c9efcc90f1d6
+/// [MS-RDPEMC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/82654f59-573e-48d9-b030-9dbce4bdc95c
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplicationCreatedPdu {
     pub flags: ApplicationFlags,
@@ -392,7 +365,12 @@ impl<'de> Decode<'de> for ApplicationCreatedPdu {
         let end = decode_order_header(src, Self::NAME, ODTYPE_APP_CREATED, Self::FIXED_PART_SIZE)?;
         let flags = ApplicationFlags::from_bits_retain(src.read_u16());
         let app_id = src.read_u32();
-        let name = decode_optional_application_name(src, end)?;
+        // Windows lets the sharing manager omit the Name; fewer than two bytes cannot hold its cchString.
+        let name = if src.pos() + 2 <= end {
+            UnicodeString::decode(src)?
+        } else {
+            UnicodeString::default()
+        };
         finish_order(src, Self::NAME, end)?;
         Ok(Self { flags, app_id, name })
     }
@@ -570,7 +548,7 @@ id_order! {
 /// The Window Region Update PDU (OD_WND_REGION_UPDATE) MAY be used by the sharing manager to inform the participants
 /// that the size of an application window has changed.
 ///
-/// `right` and `bottom` are inclusive bounds.
+/// The `right` and `bottom` coordinates are inclusive bounds.
 ///
 /// [2.2.3.7]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/c104324a-2fc4-4344-ba7f-76d6f7fb5ec8
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -945,7 +923,7 @@ impl<'de> Decode<'de> for UnknownOrder {
 }
 
 /// Declares [`EncomspOrder`] from one list of `Variant(Type) = ORDER_HDR type` entries, with its order type
-/// mapping, encoding, decoding dispatch and `From` conversions.
+/// mapping, encoding, decoding and `From` conversions.
 macro_rules! encomsp_orders {
     ($($variant:ident($ty:ty) = $order_type:ident),+ $(,)?) => {
         /// Any order of the multiparty virtual channel.
@@ -970,10 +948,13 @@ macro_rules! encomsp_orders {
                     Self::Unknown(order) => order,
                 }
             }
+        }
 
-            /// Decodes the order of type `order_type` that starts at `src`.
-            fn decode_as(src: &mut ReadCursor<'_>, order_type: u16) -> DecodeResult<Self> {
-                let order = match order_type {
+        impl<'de> Decode<'de> for EncomspOrder {
+            /// Decodes one order; an order of unknown type decodes as [`EncomspOrder::Unknown`].
+            fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
+                ensure_size!(ctx: Self::NAME, in: src, size: ORDER_HDR_SIZE);
+                let order = match src.peek_u16() {
                     $($order_type => Self::$variant(<$ty>::decode(src)?),)+
                     _ => Self::Unknown(UnknownOrder::decode(src)?),
                 };
@@ -1024,15 +1005,6 @@ impl Encode for EncomspOrder {
 
     fn size(&self) -> usize {
         self.as_encode().size()
-    }
-}
-
-impl<'de> Decode<'de> for EncomspOrder {
-    /// Decodes one order; an order of unknown type decodes as [`EncomspOrder::Unknown`].
-    fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
-        ensure_size!(ctx: Self::NAME, in: src, size: ORDER_HDR_SIZE);
-        let order_type = src.peek_u16();
-        Self::decode_as(src, order_type)
     }
 }
 

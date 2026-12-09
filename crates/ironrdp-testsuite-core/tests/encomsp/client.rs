@@ -13,78 +13,63 @@ use ironrdp_svc::{StaticVirtualChannel, SvcProcessor as _};
 
 use super::{decoded, unicode};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Event {
-    FilterStateUpdated(FilterStateUpdatedPdu),
-    ApplicationCreated(ApplicationCreatedPdu),
-    ApplicationRemoved(ApplicationRemovedPdu),
-    WindowCreated(WindowCreatedPdu),
-    WindowRemoved(WindowRemovedPdu),
-    WindowRegionUpdated(WindowRegionUpdatePdu),
-    ParticipantCreated(ParticipantCreatedPdu),
-    ParticipantRemoved(ParticipantRemovedPdu),
-    ControlLevelChangeResponse(ChangeParticipantControlLevelResponsePdu),
-    GraphicsStreamPaused,
-    GraphicsStreamResumed,
-}
-
 /// Handler that records every notification, shared between clones.
 #[derive(Debug, Clone, Default)]
-struct Recorder(Arc<Mutex<Vec<Event>>>);
+struct Recorder(Arc<Mutex<Vec<EncomspOrder>>>);
 
 impl Recorder {
-    fn push(&self, event: Event) {
-        self.0.lock().unwrap().push(event);
+    fn push(&self, order: impl Into<EncomspOrder>) {
+        self.0.lock().unwrap().push(order.into());
     }
 
-    fn take(&self) -> Vec<Event> {
+    fn take(&self) -> Vec<EncomspOrder> {
         core::mem::take(&mut *self.0.lock().unwrap())
     }
 }
 
 impl EncomspClientHandler for Recorder {
     fn filter_state_updated(&mut self, pdu: FilterStateUpdatedPdu) {
-        self.push(Event::FilterStateUpdated(pdu));
+        self.push(pdu);
     }
 
     fn application_created(&mut self, pdu: ApplicationCreatedPdu) {
-        self.push(Event::ApplicationCreated(pdu));
+        self.push(pdu);
     }
 
     fn application_removed(&mut self, pdu: ApplicationRemovedPdu) {
-        self.push(Event::ApplicationRemoved(pdu));
+        self.push(pdu);
     }
 
     fn window_created(&mut self, pdu: WindowCreatedPdu) {
-        self.push(Event::WindowCreated(pdu));
+        self.push(pdu);
     }
 
     fn window_removed(&mut self, pdu: WindowRemovedPdu) {
-        self.push(Event::WindowRemoved(pdu));
+        self.push(pdu);
     }
 
     fn window_region_updated(&mut self, pdu: WindowRegionUpdatePdu) {
-        self.push(Event::WindowRegionUpdated(pdu));
+        self.push(pdu);
     }
 
     fn participant_created(&mut self, pdu: ParticipantCreatedPdu) {
-        self.push(Event::ParticipantCreated(pdu));
+        self.push(pdu);
     }
 
     fn participant_removed(&mut self, pdu: ParticipantRemovedPdu) {
-        self.push(Event::ParticipantRemoved(pdu));
+        self.push(pdu);
     }
 
     fn control_level_change_response(&mut self, pdu: ChangeParticipantControlLevelResponsePdu) {
-        self.push(Event::ControlLevelChangeResponse(pdu));
+        self.push(pdu);
     }
 
     fn graphics_stream_paused(&mut self) {
-        self.push(Event::GraphicsStreamPaused);
+        self.push(GraphicsStreamPausedPdu);
     }
 
     fn graphics_stream_resumed(&mut self) {
-        self.push(Event::GraphicsStreamResumed);
+        self.push(GraphicsStreamResumedPdu);
     }
 }
 
@@ -179,19 +164,19 @@ fn every_server_order_reaches_the_handler() {
     assert_eq!(
         recorder.take(),
         [
-            Event::FilterStateUpdated(FilterStateUpdatedPdu {
+            EncomspOrder::FilterStateUpdated(FilterStateUpdatedPdu {
                 flags: FilterFlags::ENABLED
             }),
-            Event::ApplicationCreated(app_created),
-            Event::WindowCreated(window_created),
-            Event::WindowRegionUpdated(region),
-            Event::ParticipantCreated(other_participant),
-            Event::ParticipantRemoved(removed),
-            Event::ControlLevelChangeResponse(response),
-            Event::GraphicsStreamPaused,
-            Event::GraphicsStreamResumed,
-            Event::WindowRemoved(WindowRemovedPdu { wnd_id: 20 }),
-            Event::ApplicationRemoved(ApplicationRemovedPdu { app_id: 10 }),
+            EncomspOrder::ApplicationCreated(app_created),
+            EncomspOrder::WindowCreated(window_created),
+            EncomspOrder::WindowRegionUpdate(region),
+            EncomspOrder::ParticipantCreated(other_participant),
+            EncomspOrder::ParticipantRemoved(removed),
+            EncomspOrder::ChangeParticipantControlLevelResponse(response),
+            EncomspOrder::GraphicsStreamPaused(GraphicsStreamPausedPdu),
+            EncomspOrder::GraphicsStreamResumed(GraphicsStreamResumedPdu),
+            EncomspOrder::WindowRemoved(WindowRemovedPdu { wnd_id: 20 }),
+            EncomspOrder::ApplicationRemoved(ApplicationRemovedPdu { app_id: 10 }),
         ]
     );
     assert_eq!(client.participant_id(), None);
@@ -218,7 +203,10 @@ fn unknown_and_participant_orders_are_ignored() {
     ]);
 
     assert!(client.process(&payload).expect("process orders").is_empty());
-    assert_eq!(recorder.take(), [Event::GraphicsStreamPaused]);
+    assert_eq!(
+        recorder.take(),
+        [EncomspOrder::GraphicsStreamPaused(GraphicsStreamPausedPdu)]
+    );
 }
 
 // oracle: mutant guard against orders before a malformed one being reported

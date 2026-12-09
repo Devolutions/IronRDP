@@ -10,18 +10,12 @@ use ironrdp_svc::SvcProcessor as _;
 
 use super::{decoded, unicode};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Request {
-    ControlLevel(ChangeParticipantControlLevelPdu),
-    ShowWindow(ShowWindowPdu),
-}
-
 /// Handler that records every request and grants control level changes, shared between clones.
 #[derive(Debug, Clone, Default)]
-struct Recorder(Arc<Mutex<Vec<Request>>>);
+struct Recorder(Arc<Mutex<Vec<EncomspOrder>>>);
 
 impl Recorder {
-    fn take(&self) -> Vec<Request> {
+    fn take(&self) -> Vec<EncomspOrder> {
         core::mem::take(&mut *self.0.lock().unwrap())
     }
 }
@@ -44,12 +38,12 @@ fn granted(pdu: ChangeParticipantControlLevelPdu) -> ParticipantCreatedPdu {
 
 impl EncomspServerHandler for Recorder {
     fn change_participant_control_level(&mut self, pdu: ChangeParticipantControlLevelPdu) -> Vec<EncomspOrder> {
-        self.0.lock().unwrap().push(Request::ControlLevel(pdu));
+        self.0.lock().unwrap().push(pdu.into());
         vec![granted(pdu).into()]
     }
 
     fn show_window(&mut self, pdu: ShowWindowPdu) -> Vec<EncomspOrder> {
-        self.0.lock().unwrap().push(Request::ShowWindow(pdu));
+        self.0.lock().unwrap().push(pdu.into());
         Vec::new()
     }
 }
@@ -89,7 +83,7 @@ fn control_level_request_reaches_the_handler_and_its_answer_is_sent() {
         .process(&[0x09, 0x00, 0x0A, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00])
         .expect("process control level request");
 
-    assert_eq!(recorder.take(), [Request::ControlLevel(request)]);
+    assert_eq!(recorder.take(), [EncomspOrder::ChangeParticipantControlLevel(request)]);
     let expected: Vec<EncomspOrder> = vec![granted(request).into()];
     assert_eq!(decoded(&responses), [expected]);
 }
@@ -125,9 +119,9 @@ fn several_requests_in_one_message_are_answered_in_one_message() {
     assert_eq!(
         recorder.take(),
         [
-            Request::ControlLevel(first),
-            Request::ShowWindow(ShowWindowPdu { wnd_id: 9 }),
-            Request::ControlLevel(second),
+            EncomspOrder::ChangeParticipantControlLevel(first),
+            EncomspOrder::ShowWindow(ShowWindowPdu { wnd_id: 9 }),
+            EncomspOrder::ChangeParticipantControlLevel(second),
         ]
     );
     let expected: Vec<EncomspOrder> = vec![granted(first).into(), granted(second).into()];

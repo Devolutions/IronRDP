@@ -278,7 +278,8 @@ fn change_participant_control_level_matches_spec_capture() {
 // oracle: spec MS-RDPEMC §4.1.9 (Request Control Level Change Response capture)
 #[test]
 fn change_participant_control_level_response_matches_spec_capture() {
-    // The capture's ParticipantId bytes read 0x01000000 in little-endian order.
+    // The capture shows ParticipantId as the bytes 00 00 00 01 and annotates it "ParticipantId = 1".
+    // Read little-endian like every other field, those bytes are 0x01000000.
     assert_wire(
         ChangeParticipantControlLevelResponsePdu {
             flags: ControlLevelFlags::REQUEST_VIEW | ControlLevelFlags::REQUEST_INTERACT,
@@ -392,6 +393,33 @@ fn application_created_without_name_decodes_as_empty() {
     assert!(pdu.name.is_empty());
 }
 
+// oracle: spec MS-RDPEMC §3.2.5.1.1 (the part of a PDU past the end of the Name is reserved and SHOULD be ignored)
+#[test]
+fn application_created_ignores_bytes_past_its_name() {
+    let pdu: ApplicationCreatedPdu = decode(&[
+        0x03, 0x00, 0x10, 0x00, // ORDER_HDR
+        0x01, 0x00, // Flags
+        0x05, 0x00, 0x00, 0x00, // AppId
+        0x01, 0x00, 0x68, 0x00, // Name "h"
+        0xEE, 0xEE, // reserved
+    ])
+    .expect("decode application created with reserved bytes");
+    assert_eq!(pdu.name.as_str(), "h");
+}
+
+// oracle: mutant guard against one reserved byte after a nameless Application-Created order failing its whole message
+#[test]
+fn application_created_without_name_ignores_a_single_trailing_byte() {
+    let pdu: ApplicationCreatedPdu = decode(&[
+        0x03, 0x00, 0x0B, 0x00, // ORDER_HDR
+        0x01, 0x00, // Flags
+        0x05, 0x00, 0x00, 0x00, // AppId
+        0xEE, // too short for a cchString
+    ])
+    .expect("decode application created with one trailing byte");
+    assert!(pdu.name.is_empty());
+}
+
 // oracle: mutant guard against one name with an embedded null or an unpaired surrogate failing its whole channel message (MS-RDPEMC §2.2.2 defines neither)
 #[test]
 fn unicode_string_stops_at_first_null() {
@@ -465,10 +493,6 @@ fn unicode_string_limit_is_enforced() {
     0x03, 0x00, 0x10, 0x00, // ORDER_HDR
     0x00, 0x00, 0x01, 0x00, 0x00, 0x00, // Flags, AppId
     0x04, 0x00, 0x68, 0x00, 0x69, 0x00, // cchString claims 4 characters
-])]
-#[case::name_with_single_byte(&[
-    0x03, 0x00, 0x0B, 0x00, // ORDER_HDR
-    0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, // Flags, AppId, one byte of cchString
 ])]
 #[case::name_too_long(&[
     0x08, 0x00, 0x10, 0x00, // ORDER_HDR
