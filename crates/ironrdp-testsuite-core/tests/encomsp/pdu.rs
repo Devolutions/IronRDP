@@ -185,13 +185,18 @@ fn window_created_matches_spec_capture() {
     );
 }
 
-// oracle: spec MS-RDPEMC §4.1.8 and §4.2.2 (Window-Removed and Show Window captures)
+// oracle: spec MS-RDPEMC §4.1.8 (Window-Removed capture)
 #[test]
-fn window_removed_and_show_window_match_spec_captures() {
+fn window_removed_matches_spec_capture() {
     assert_wire(
         WindowRemovedPdu { wnd_id: 1_835_926 },
         &[0x04, 0x00, 0x08, 0x00, 0x96, 0x03, 0x1C, 0x00],
     );
+}
+
+// oracle: spec MS-RDPEMC §4.2.2 (Request Show Window capture)
+#[test]
+fn show_window_matches_spec_capture() {
     assert_wire(
         ShowWindowPdu { wnd_id: 1_835_926 },
         &[0x06, 0x00, 0x08, 0x00, 0x96, 0x03, 0x1C, 0x00],
@@ -289,10 +294,15 @@ fn change_participant_control_level_response_matches_spec_capture() {
     );
 }
 
-// oracle: spec MS-RDPEMC §2.2.5.1 and §2.2.5.2 (both orders are an ORDER_HDR alone)
+// oracle: spec MS-RDPEMC §2.2.5.1 (the order is an ORDER_HDR alone)
 #[test]
-fn graphics_stream_orders_match_spec_layout() {
+fn graphics_stream_paused_matches_spec_layout() {
     assert_wire(GraphicsStreamPausedPdu, &[0x0A, 0x00, 0x04, 0x00]);
+}
+
+// oracle: spec MS-RDPEMC §2.2.5.2 (the order is an ORDER_HDR alone)
+#[test]
+fn graphics_stream_resumed_matches_spec_layout() {
     assert_wire(GraphicsStreamResumedPdu, &[0x0B, 0x00, 0x04, 0x00]);
 }
 
@@ -402,6 +412,16 @@ fn unicode_string_replaces_unpaired_surrogates() {
     let name: UnicodeString = decode(&[0x02, 0x00, 0x00, 0xD8, 0x78, 0x00]).expect("decode string");
     assert_eq!(name.as_str(), "\u{FFFD}x");
     assert_eq!(name.len_utf16(), 2);
+}
+
+// oracle: mutant guard against a constructed name that a receiver decodes shorter than it was encoded
+#[test]
+fn unicode_string_new_stops_at_first_null() {
+    let name = UnicodeString::new("ab\0c".to_owned()).expect("short string");
+    assert_eq!(name.as_str(), "ab");
+    assert_eq!(name.len_utf16(), 2);
+    let round_tripped: UnicodeString = decode(&encode_vec(&name).expect("encode string")).expect("decode string");
+    assert_eq!(round_tripped, name);
 }
 
 // oracle: spec MS-RDPEMC §2.2.2 (cchString MUST NOT exceed 1,024)

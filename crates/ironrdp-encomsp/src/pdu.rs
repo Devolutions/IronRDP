@@ -129,7 +129,13 @@ impl UnicodeString {
     pub const MAX_LEN: usize = 1024;
 
     /// Wraps `value`, which must have at most [`Self::MAX_LEN`] UTF-16 code units.
-    pub fn new(value: String) -> Result<Self, StringTooLongError> {
+    ///
+    /// The string ends before its first null character, if any, as a decoded string does, so that what is encoded
+    /// is what a receiver decodes.
+    pub fn new(mut value: String) -> Result<Self, StringTooLongError> {
+        if let Some(end) = value.find('\0') {
+            value.truncate(end);
+        }
         let len = value.encode_utf16().count();
         if Self::MAX_LEN < len {
             return Err(StringTooLongError { len });

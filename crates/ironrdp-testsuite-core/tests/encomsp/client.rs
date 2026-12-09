@@ -232,19 +232,24 @@ fn malformed_message_reports_nothing() {
     assert!(recorder.take().is_empty());
 }
 
+fn assert_requested(messages: EncomspClientMessages, flags: ControlLevelFlags, participant_id: u32) {
+    let expected: Vec<EncomspOrder> = vec![ChangeParticipantControlLevelPdu { flags, participant_id }.into()];
+    assert_eq!(decoded(&Vec::from(messages)), [expected]);
+}
+
+// oracle: mutant guard against a request naming a participant the sharing manager has not assigned
+#[test]
+fn control_requests_name_participant_0_before_an_id_is_assigned() {
+    let (client, _recorder) = client();
+    let interact = ControlLevelFlags::REQUEST_VIEW | ControlLevelFlags::REQUEST_INTERACT;
+    assert_requested(client.request_control(), interact, 0);
+}
+
 // oracle: spec MS-RDPEMC §3.2.5.2.1 (IS_PARTICIPANT marks the order that describes the receiver) and §2.2.4.3
 #[test]
 fn control_requests_name_the_assigned_participant() {
-    fn assert_requested(messages: EncomspClientMessages, flags: ControlLevelFlags, participant_id: u32) {
-        let expected: Vec<EncomspOrder> = vec![ChangeParticipantControlLevelPdu { flags, participant_id }.into()];
-        assert_eq!(decoded(&Vec::from(messages)), [expected]);
-    }
-
     let (mut client, _recorder) = client();
     let interact = ControlLevelFlags::REQUEST_VIEW | ControlLevelFlags::REQUEST_INTERACT;
-
-    // Before the sharing manager assigns an ID, requests name participant 0.
-    assert_requested(client.request_control(), interact, 0);
 
     client
         .process(&message(vec![own_participant(7).into()]))

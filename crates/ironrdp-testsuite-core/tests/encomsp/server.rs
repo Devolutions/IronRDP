@@ -175,11 +175,15 @@ fn malformed_message_is_rejected_before_any_request_is_reported() {
     assert!(recorder.take().is_empty());
 }
 
+// oracle: mutant guard against an empty orders list producing an empty channel message
+#[test]
+fn encode_orders_sends_nothing_for_no_order() {
+    assert!(Vec::from(EncomspServer::encode_orders(Vec::new())).is_empty());
+}
+
 // oracle: property round-trip
 #[test]
 fn encode_orders_packs_orders_in_one_message() {
-    assert!(Vec::from(EncomspServer::encode_orders(Vec::new())).is_empty());
-
     let orders: Vec<EncomspOrder> = vec![
         FilterStateUpdatedPdu {
             flags: FilterFlags::empty(),
