@@ -166,6 +166,25 @@ Linux builds require ALSA development headers.
 The native FFI library requires `libasound` at runtime even when audio is disabled.
 Android audio is unsupported so that the Android API 21 baseline remains usable.
 
+## Native clipboard
+
+Create the clipboard backend for the current system: `WinCliprdr` on Windows, `LinuxCliprdr` on Linux or `MacCliprdr` on macOS.
+On any other system, `New()` throws an `IronRdpException` of kind `WrongOs`.
+Pass `BackendFactory()` to `Connection.Connect`, or attach `BackendFactory().BuildCliprdr()` with `ClientConnector.AttachStaticCliprdr`.
+Pass each message from `NextClipboardMessage()`, which returns null when none is waiting, to `ActiveStage.SubmitClipboardMessage` and write the returned frame.
+Dispose the backend when the session ends.
+
+`LinuxCliprdr` exchanges text and images, not files, over the Wayland data-control protocol or X11.
+`New()` throws when neither can be opened, or when the clipboard does not open within 10 seconds.
+Its messages come from a thread of its own, so read them on a short timer.
+
+`MacCliprdr` exchanges text, images and files.
+Create it, call `Poll()` and dispose it on the main thread; `New()` and `Poll()` throw on any other thread.
+Call `Poll()` every few tens of milliseconds, read the messages after each call, and call `ActiveStage.DriveClipboardTimeouts` every few seconds, writing the frame it returns.
+Disposed on another thread or left to its finalizer, it leaves the content it published on the clipboard and its staged files on disk.
+`Dispose()` waits up to five minutes for Finder to finish copying a pasted file.
+Keep one `MacCliprdr` alive at a time: Finder's file reads reach only the one created last, so files pasted from an earlier one are incomplete.
+
 ## Touch and pen input (MS-RDPEI)
 
 - Attach the channel before connecting: `connector.WithDynamicChannelRdpei(maxTouchContacts, showTouchVisuals)`.
@@ -180,7 +199,7 @@ Android audio is unsupported so that the Android API 21 baseline remains usable.
 ## Migrating from 2026.10.19
 
 - Properties replace the `GetX()` and `SetX()` methods they duplicated.
-- These types are `IDisposable`: `ActiveStage`, `ActiveStageOutput`, `ActiveStageOutputIterator`, `ClientConnectorState`, `ClipboardMessage`, `ClipboardSvcMessage`, `ConnectionResult`, `CredsspProcessGenerator`, `DecodedImage`, `DecodedPointer`, `DirectDvcEvent`, `DirectDvcEventQueue`, `FfiFileContentsResponse`, `FormatDataResponse`, `NativeAudio`, `PenFrameBuilder`, `TouchFrameBuilder`, `VecU8`, `WinCliprdr` and `WriteBuf`.
+- These types are `IDisposable`: `ActiveStage`, `ActiveStageOutput`, `ActiveStageOutputIterator`, `ClientConnectorState`, `ClipboardMessage`, `ClipboardSvcMessage`, `ConnectionResult`, `CredsspProcessGenerator`, `DecodedImage`, `DecodedPointer`, `DirectDvcEvent`, `DirectDvcEventQueue`, `FfiFileContentsResponse`, `FormatDataResponse`, `LinuxCliprdr`, `MacCliprdr`, `NativeAudio`, `PenFrameBuilder`, `TouchFrameBuilder`, `VecU8`, `WinCliprdr` and `WriteBuf`.
   Every other type is released by its finalizer, so drop `using` and `Dispose()` on it.
 - Dispose `WinCliprdr` on the thread that created it, because only that thread can remove its window subclass.
 - Dispose a `CredsspProcessGenerator` before the next call on its `CredsspSequence`.

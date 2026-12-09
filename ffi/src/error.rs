@@ -4,6 +4,10 @@ use core::fmt::Display;
 use ironrdp::cliprdr::backend::ClipboardError;
 use ironrdp::connector::ConnectorError;
 use ironrdp::session::SessionError;
+#[cfg(target_os = "linux")]
+use ironrdp_cliprdr_native::LinuxCliprdrError;
+#[cfg(target_os = "macos")]
+use ironrdp_cliprdr_native::MacCliprdrError;
 #[cfg(target_os = "windows")]
 use ironrdp_cliprdr_native::WinCliprdrError;
 use ironrdp_rdcleanpath::der;
@@ -134,6 +138,22 @@ impl From<&dyn ClipboardError> for Box<ffi::IronRdpError> {
 #[cfg(target_os = "windows")]
 impl From<WinCliprdrError> for Box<ffi::IronRdpError> {
     fn from(value: WinCliprdrError) -> Self {
+        let repr = format!("{:#}", anyhow::Error::new(value));
+        make_ffi_error(repr, IronRdpErrorKind::Clipboard)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl From<LinuxCliprdrError> for Box<ffi::IronRdpError> {
+    fn from(value: LinuxCliprdrError) -> Self {
+        let repr = format!("{:#}", anyhow::Error::new(value));
+        make_ffi_error(repr, IronRdpErrorKind::Clipboard)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl From<MacCliprdrError> for Box<ffi::IronRdpError> {
+    fn from(value: MacCliprdrError) -> Self {
         let repr = format!("{:#}", anyhow::Error::new(value));
         make_ffi_error(repr, IronRdpErrorKind::Clipboard)
     }
