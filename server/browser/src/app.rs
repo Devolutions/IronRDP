@@ -826,6 +826,13 @@ fn run_browser(
             engine.set_session_view(view)?;
         }
         for command in commands.try_iter().take(256) {
+            match &command {
+                rdp::Command::Keyboard(_) => crate::stats::input(0),
+                rdp::Command::Mouse(_) => crate::stats::input(1),
+                rdp::Command::Touch(_) => crate::stats::input(2),
+                rdp::Command::Pen(_) => crate::stats::input(3),
+                _ => {}
+            }
             let action = match command {
                 rdp::Command::Keyboard(event) => input.keyboard(model, engine, event),
                 rdp::Command::Mouse(event) => input.mouse(model, engine, event),
@@ -983,7 +990,9 @@ fn run_browser(
             let (width, height) = model.dimensions();
             let (width, height) = (u16::try_from(width)?, u16::try_from(height)?);
             let mut state = store.lock();
+            let composing = Instant::now();
             let changed = model.compose_into(&mut state.pixels);
+            crate::stats::compose(changed.iter().map(|rect| rect.area()).sum(), composing.elapsed());
             if !changed.is_empty() {
                 state.width = width;
                 state.height = height;

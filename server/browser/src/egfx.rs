@@ -5,13 +5,14 @@
 //! Large changes, such as scrolling or video, go out as AVC420, with the regions set to the damage. Areas last sent
 //! through H.264 are re-sent losslessly once the desktop settles, so text ends up sharp.
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ironrdp_dvc::{DvcMessage, DvcMessageBatch, encode_dvc_messages};
 use ironrdp_egfx::pdu::{Avc420Region, CapabilitiesAdvertisePdu, CapabilitySet};
-use ironrdp_egfx::server::{GraphicsPipelineHandler, GraphicsPipelineServer, MixedTilePayload};
+use ironrdp_egfx::server::{GraphicsPipelineHandler, GraphicsPipelineServer, MixedTilePayload, QoeMetrics};
 use ironrdp_graphics::clearcodec::ClearCodecEncoder;
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 use ironrdp_server::{GfxContext, GfxDvcBridge, GfxServerFactory, GfxServerHandle, ServerEvent, ServerEventSender};
@@ -20,6 +21,7 @@ use tokio::sync::{Notify, Semaphore, mpsc::UnboundedSender, oneshot};
 
 use crate::damage::{Damage, Rect};
 use crate::frames::{Consumer, FrameStore, extract};
+use crate::stats;
 
 /// Highest quantizer the AVC420 encoder may use, which each region also reports. Above about 20, text visibly blurs.
 const AVC420_MAX_QP: u8 = 20;
@@ -46,6 +48,20 @@ const TILE_HEIGHT: u32 = 256;
 const IDLE_WAIT: Duration = Duration::from_secs(1);
 /// How long the encoder thread waits after a frame the pipeline refused, so a lasting refusal never spins.
 const RETRY_WAIT: Duration = Duration::from_millis(20);
+/// The most frames the client may have unacknowledged, for links whose round trip spans several frames.
+const MAX_IN_FLIGHT: u32 = 3;
+/// How often CEF paints, which is the most often a frame can carry anything new.
+const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
+/// How many recent cycles [`Pacing`] judges the link by.
+const PACING_SAMPLES: usize = 16;
+/// A lone frame not acknowledged by then no longer counts as a sample.
+const PACING_HORIZON: Duration = Duration::from_secs(5);
+/// How much longer than the shortest recent cycle [`Pacing`] allows for, in percent.
+const PACING_HEADROOM: u32 = 120;
+/// How often [`Pacing`] sends a frame alone to measure the link afresh, however wide its window. Each probe lands at a
+/// random point of the client's refresh, so recovering from a slow spell takes a few: at four a second, the window
+/// narrows again within a few seconds, and holding back a frame that often costs no measurable frame rate.
+const PACING_PROBE: Duration = Duration::from_millis(250);
 
 #[derive(Clone)]
 pub(crate) struct EgfxOutput {
@@ -60,6 +76,7 @@ struct Shared {
     notify: Arc<Notify>,
     epoch: Arc<AtomicU64>,
     codec: Arc<Mutex<Codec>>,
+    pacing: Arc<Mutex<Pacing>>,
 }
 
 impl Default for Shared {
@@ -70,7 +87,73 @@ impl Default for Shared {
             notify: Arc::new(Notify::new()),
             epoch: Arc::new(AtomicU64::new(0)),
             codec: Arc::new(Mutex::new(Codec::new())),
+            pacing: Arc::new(Mutex::new(Pacing::default())),
         }
+    }
+}
+
+/// Keeps as few frames in flight as sustain the frame rate.
+///
+/// A client such as mstsc presents frames at its display's refresh and acknowledges each once presented, so every
+/// frame queued behind the one being presented adds a refresh interval of latency without adding a frame: CEF paints
+/// at most once per [`FRAME_INTERVAL`] anyway. The window is the number of frame intervals one full cycle spans,
+/// encoding included, with [`PACING_HEADROOM`] to spare. Cycles are measured on frames sent with nothing else in
+/// flight, and the shortest recent one counts: a frame can still wait behind one the client has yet to present, and
+/// queueing only ever lengthens a cycle. While the window is wider than one frame, such frames are rare under load,
+/// so at least every [`PACING_PROBE`] one frame waits until nothing else is in flight: the window keeps tracking the
+/// link instead of sticking to an old measure.
+/// Locked only under the graphics pipeline's lock, which both the encoder thread and the acknowledgement handler hold.
+#[derive(Default)]
+struct Pacing {
+    /// Lone frames awaiting acknowledgement: when each was sent and how long it took to encode.
+    lone: HashMap<u32, (Instant, Duration)>,
+    /// The most recent full cycles, newest last.
+    cycles: VecDeque<Duration>,
+    /// When a frame last went out alone.
+    last_lone: Option<Instant>,
+}
+
+impl Pacing {
+    fn sent(&mut self, frame_id: u32, alone: bool, encode: Duration) {
+        let now = Instant::now();
+        self.lone.retain(|_, (at, _)| now.duration_since(*at) < PACING_HORIZON);
+        if alone {
+            self.lone.insert(frame_id, (now, encode));
+            self.last_lone = Some(now);
+        }
+    }
+
+    fn acknowledged(&mut self, frame_id: u32) {
+        if let Some((at, encode)) = self.lone.remove(&frame_id) {
+            let cycle = at.elapsed() + encode;
+            stats::cycle(cycle);
+            self.record(cycle);
+        }
+    }
+
+    fn record(&mut self, cycle: Duration) {
+        if self.cycles.len() == PACING_SAMPLES {
+            self.cycles.pop_front();
+        }
+        self.cycles.push_back(cycle);
+    }
+
+    /// How many frames may be in flight: one when a probe is due, [`MAX_IN_FLIGHT`] until a few cycles have been
+    /// measured.
+    fn window(&self) -> u32 {
+        if self.last_lone.is_none_or(|at| at.elapsed() >= PACING_PROBE) {
+            return 1;
+        }
+        if self.cycles.len() < 4 {
+            return MAX_IN_FLIGHT;
+        }
+        let shortest = self.cycles.iter().min().copied().unwrap_or_default();
+        let intervals = (shortest * PACING_HEADROOM / 100)
+            .as_nanos()
+            .div_ceil(FRAME_INTERVAL.as_nanos());
+        u32::try_from(intervals)
+            .unwrap_or(MAX_IN_FLIGHT)
+            .clamp(1, MAX_IN_FLIGHT)
     }
 }
 
@@ -106,6 +189,7 @@ impl EgfxOutput {
                 token: Arc::clone(&shared.connection_token),
                 epoch: Arc::clone(&shared.epoch),
                 codec: Arc::clone(&shared.codec),
+                pacing: Arc::clone(&shared.pacing),
                 store: Arc::clone(&self.store),
                 stop: Arc::clone(&stop),
                 bitmaps_done: Arc::clone(&bitmaps_done),
@@ -143,6 +227,7 @@ impl GfxServerFactory for EgfxOutput {
     fn build_gfx_handler(&self, _ctx: GfxContext) -> Box<dyn GraphicsPipelineHandler> {
         let shared = self.shared.lock().expect("egfx state poisoned");
         Box::new(Handler {
+            pacing: Arc::clone(&shared.pacing),
             notify: Arc::clone(&shared.notify),
             epoch: Arc::clone(&shared.epoch),
             store: Arc::clone(&self.store),
@@ -157,6 +242,7 @@ impl GfxServerFactory for EgfxOutput {
 }
 
 struct Handler {
+    pacing: Arc<Mutex<Pacing>>,
     notify: Arc<Notify>,
     epoch: Arc<AtomicU64>,
     store: Arc<FrameStore>,
@@ -173,8 +259,14 @@ impl GraphicsPipelineHandler for Handler {
         self.store.wake();
     }
 
-    fn on_frame_ack(&mut self, _frame_id: u32, _queue_depth: u32, _total_frames_decoded: u32) {
+    fn on_frame_ack(&mut self, frame_id: u32, queue_depth: u32, _total_frames_decoded: u32) {
+        stats::ack(frame_id, queue_depth);
+        self.pacing.lock().expect("egfx pacing poisoned").acknowledged(frame_id);
         self.store.wake();
+    }
+
+    fn on_qoe_metrics(&mut self, metrics: QoeMetrics) {
+        stats::qoe(metrics.time_diff_se, metrics.time_diff_dr);
     }
 
     fn on_close(&mut self) {
@@ -288,6 +380,7 @@ struct Worker {
     token: Arc<AtomicBool>,
     epoch: Arc<AtomicU64>,
     codec: Arc<Mutex<Codec>>,
+    pacing: Arc<Mutex<Pacing>>,
     store: Arc<FrameStore>,
     stop: Arc<AtomicBool>,
     /// See [`EgfxPresenter::set_bitmaps_done`].
@@ -313,7 +406,10 @@ impl Worker {
                     // An error means the connection dropped the frame, which the next step notices.
                     let _ = written.blocking_recv();
                 }
-                Step::Wait(timeout) => self.store.wait(seen, timeout),
+                Step::Wait(timeout) => {
+                    stats::tick();
+                    self.store.wait(seen, timeout);
+                }
                 Step::Stop => return,
             }
         }
@@ -335,7 +431,13 @@ impl Worker {
                 codec.surface = None;
                 return Step::Wait(IDLE_WAIT);
             }
+            let window = self.pacing.lock().expect("egfx pacing poisoned").window();
+            stats::window(window);
+            if gfx.max_frames_in_flight() != window {
+                gfx.set_max_frames_in_flight(window);
+            }
             if gfx.should_backpressure() {
+                stats::backpressure();
                 return Step::Wait(IDLE_WAIT);
             }
             let existing = codec
@@ -390,7 +492,7 @@ impl Worker {
         let area = codec.pending.area();
         let lossless = !avc420 || area <= LOSSLESS_ALWAYS_AREA || (area <= LOSSLESS_MAX_AREA && !codec.is_natural());
         let sent = if lossless {
-            self.send_lossless(codec, surface_id, &rects)
+            self.send_lossless(codec, surface_id, &rects, stats::Codec::Clear)
         } else {
             self.send_avc420(codec, surface_id, &rects)
         };
@@ -429,7 +531,7 @@ impl Worker {
                 rest.push(Rect::new(rect.x, rect.y + rows, rect.width, rect.height - rows));
             }
         }
-        let sent = self.send_lossless(codec, surface_id, &chunk);
+        let sent = self.send_lossless(codec, surface_id, &chunk, stats::Codec::Refine);
         codec.lossy.extend(rest);
         match sent {
             Some(written) => Step::Sent(written),
@@ -440,7 +542,14 @@ impl Worker {
         }
     }
 
-    fn send_lossless(&self, codec: &mut Codec, surface_id: u16, rects: &[Rect]) -> Option<oneshot::Receiver<()>> {
+    fn send_lossless(
+        &self,
+        codec: &mut Codec,
+        surface_id: u16,
+        rects: &[Rect],
+        kind: stats::Codec,
+    ) -> Option<oneshot::Receiver<()>> {
+        let started = Instant::now();
         let width = usize::from(self.size.0);
         // ClearCodec numbers every bitmap it encodes, and the client expects every number in turn: encode only once
         // the frame is sure to be sent, under the same lock.
@@ -465,10 +574,17 @@ impl Worker {
             }
         }
         let timestamp = codec.timestamp();
-        if gfx.send_mixed_frame(surface_id, tiles, timestamp).is_none() {
+        let alone = gfx.frames_in_flight() == 0;
+        let Some(frame_id) = gfx.send_mixed_frame(surface_id, tiles, timestamp) else {
             tracing::warn!("The graphics pipeline refused a ClearCodec frame");
             return None;
-        }
+        };
+        let encode = started.elapsed();
+        self.pacing
+            .lock()
+            .expect("egfx pacing poisoned")
+            .sent(frame_id, alone, encode);
+        stats::sent(frame_id, kind, pixels, bytes, encode);
         let messages = gfx.drain_output();
         drop(gfx);
         if LOSSLESS_ALWAYS_AREA < pixels && NATURAL_BYTES_PER_PIXEL * pixels < bytes {
@@ -482,6 +598,7 @@ impl Worker {
 
     fn send_avc420(&self, codec: &mut Codec, surface_id: u16, rects: &[Rect]) -> Option<oneshot::Receiver<()>> {
         let (width, height) = self.size;
+        let started = Instant::now();
         let bitstream = match encode_avc420(&mut codec.h264, width, height, &codec.mirror, rects) {
             Ok(bitstream) if !bitstream.is_empty() => bitstream,
             Ok(_) => {
@@ -504,20 +621,33 @@ impl Worker {
             .collect();
         let timestamp = codec.timestamp();
         let mut gfx = self.handle.lock().expect("egfx handle poisoned");
-        let sent = gfx.channel_id().filter(|_| {
-            gfx.is_ready()
-                && gfx.get_surface(surface_id).is_some()
-                && gfx
-                    .send_avc420_frame(surface_id, &bitstream, &regions, timestamp)
-                    .is_some()
+        let sent = gfx.channel_id().and_then(|channel_id| {
+            if !gfx.is_ready() || gfx.get_surface(surface_id).is_none() {
+                return None;
+            }
+            let alone = gfx.frames_in_flight() == 0;
+            let frame_id = gfx.send_avc420_frame(surface_id, &bitstream, &regions, timestamp)?;
+            self.pacing
+                .lock()
+                .expect("egfx pacing poisoned")
+                .sent(frame_id, alone, started.elapsed());
+            Some((channel_id, frame_id))
         });
-        let Some(channel_id) = sent else {
+        let Some((channel_id, frame_id)) = sent else {
             // The client never sees this frame, so the next must not refer to it.
             codec.h264 = None;
             return None;
         };
         let messages = gfx.drain_output();
         drop(gfx);
+        let pixels = rects.iter().map(|rect| rect.area()).sum();
+        stats::sent(
+            frame_id,
+            stats::Codec::Avc420,
+            pixels,
+            bitstream.len() as u64,
+            started.elapsed(),
+        );
         codec.lossy.extend(rects.iter().copied());
         codec.lossy_at = Instant::now();
         self.queue(channel_id, messages)
@@ -601,9 +731,11 @@ fn encode_avc420(
     let aligned_h = h.next_multiple_of(16);
     let state = match slot {
         Some(existing) if (existing.aligned_width, existing.aligned_height) == (aligned_w, aligned_h) => {
+            let converting = Instant::now();
             for rect in rects {
                 existing.fill_bt709_full_i420(bgra, w, h, *rect);
             }
+            stats::convert(converting.elapsed());
             existing
         }
         _ => {
@@ -722,6 +854,10 @@ impl H264EncoderState {
             (rect.bottom() as usize).div_ceil(2)
         };
 
+        let x_start = rect.x as usize / 2;
+        // Blocks whose two columns both lie within the desktop take the fast path; only a last odd column and the
+        // padding repeat the edge pixel.
+        let fast_end = (width / 2).clamp(x_start, x_end.max(x_start));
         for by in rect.y as usize / 2..y_end {
             let y0 = (by * 2).min(height - 1);
             let y1 = (by * 2 + 1).min(height - 1);
@@ -731,7 +867,19 @@ impl H264EncoderState {
             let luma_row1 = (by * 2 + 1) * aligned_w;
             let chroma_row = by * half_w;
 
-            for bx in rect.x as usize / 2..x_end {
+            {
+                let (upper, lower) = self.y_plane.split_at_mut(luma_row1);
+                convert_blocks(
+                    &row0[x_start * 8..fast_end * 8],
+                    &row1[x_start * 8..fast_end * 8],
+                    &mut upper[luma_row0 + x_start * 2..luma_row0 + fast_end * 2],
+                    &mut lower[x_start * 2..fast_end * 2],
+                    &mut self.u_plane[chroma_row + x_start..chroma_row + fast_end],
+                    &mut self.v_plane[chroma_row + x_start..chroma_row + fast_end],
+                );
+            }
+
+            for bx in fast_end..x_end {
                 let x0 = (bx * 2).min(width - 1) * 4;
                 let x1 = (bx * 2 + 1).min(width - 1) * 4;
                 let pixels = [
@@ -753,6 +901,34 @@ impl H264EncoderState {
                 self.v_plane[chroma_row + bx] = v;
             }
         }
+    }
+}
+
+/// Converts a row pair of whole 2x2 blocks: `row0` and `row1` hold the blocks' BGRA pixels, two per block each.
+///
+/// The hot loop of every H.264 frame: written over exact chunks, with no clamping or indexing per pixel, so the
+/// compiler drops the bounds checks and vectorizes it.
+fn convert_blocks(row0: &[u8], row1: &[u8], luma0: &mut [u8], luma1: &mut [u8], u: &mut [u8], v: &mut [u8]) {
+    let blocks = row0
+        .chunks_exact(8)
+        .zip(row1.chunks_exact(8))
+        .zip(luma0.chunks_exact_mut(2).zip(luma1.chunks_exact_mut(2)))
+        .zip(u.iter_mut().zip(v.iter_mut()));
+    for (((top, bottom), (luma_top, luma_bottom)), (u, v)) in blocks {
+        let luma = |p: &[u8]| ((54 * u32::from(p[2]) + 183 * u32::from(p[1]) + 18 * u32::from(p[0])) >> 8) as u8;
+        luma_top[0] = luma(&top[..4]);
+        luma_top[1] = luma(&top[4..]);
+        luma_bottom[0] = luma(&bottom[..4]);
+        luma_bottom[1] = luma(&bottom[4..]);
+        let sum = |channel: usize| {
+            i32::from(top[channel])
+                + i32::from(top[4 + channel])
+                + i32::from(bottom[channel])
+                + i32::from(bottom[4 + channel])
+        };
+        let (chroma_u, chroma_v) = bt709_full_chroma_of_sum(sum(2), sum(1), sum(0));
+        *u = chroma_u;
+        *v = chroma_v;
     }
 }
 
@@ -802,6 +978,7 @@ mod tests {
         let handler = {
             let shared = output.shared.lock().unwrap();
             Handler {
+                pacing: Arc::clone(&shared.pacing),
                 notify: Arc::clone(&shared.notify),
                 epoch: Arc::clone(&shared.epoch),
                 store: Arc::clone(&store),
@@ -839,6 +1016,7 @@ mod tests {
                 token: Arc::clone(&shared.connection_token),
                 epoch: Arc::clone(&shared.epoch),
                 codec: Arc::clone(&shared.codec),
+                pacing: Arc::clone(&shared.pacing),
                 store: Arc::clone(&self.store),
                 stop: Arc::new(AtomicBool::new(false)),
                 bitmaps_done: Arc::new(AtomicBool::new(true)),
@@ -1038,6 +1216,76 @@ mod tests {
         assert_eq!(slot.as_ref().unwrap().aligned_height, 32);
     }
 
+    /// The same conversion written plainly, pixel by pixel, to check the fast path against.
+    fn reference_i420(
+        bgra: &[u8],
+        width: usize,
+        height: usize,
+        aligned: (usize, usize),
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let pixel = |x: usize, y: usize| {
+            let at = (y.min(height - 1) * width + x.min(width - 1)) * 4;
+            (i32::from(bgra[at + 2]), i32::from(bgra[at + 1]), i32::from(bgra[at]))
+        };
+        let mut luma = vec![0; aligned.0 * aligned.1];
+        let (mut u, mut v) = (vec![0; aligned.0 * aligned.1 / 4], vec![0; aligned.0 * aligned.1 / 4]);
+        for y in 0..aligned.1 {
+            for x in 0..aligned.0 {
+                let (r, g, b) = pixel(x, y);
+                luma[y * aligned.0 + x] = clamp_u8((54 * r + 183 * g + 18 * b) >> 8);
+            }
+        }
+        for by in 0..aligned.1 / 2 {
+            for bx in 0..aligned.0 / 2 {
+                let block = [
+                    pixel(bx * 2, by * 2),
+                    pixel(bx * 2 + 1, by * 2),
+                    pixel(bx * 2, by * 2 + 1),
+                    pixel(bx * 2 + 1, by * 2 + 1),
+                ];
+                let (r, g, b) = block.iter().fold((0, 0, 0), |(r, g, b), p| (r + p.0, g + p.1, b + p.2));
+                let (chroma_u, chroma_v) = bt709_full_chroma_of_sum(r, g, b);
+                u[by * aligned.0 / 2 + bx] = chroma_u;
+                v[by * aligned.0 / 2 + bx] = chroma_v;
+            }
+        }
+        (luma, u, v)
+    }
+
+    #[test]
+    fn fast_conversion_matches_the_reference_for_any_damage() {
+        let mut seed = 0x2545_f491_u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for (width, height) in [(21_usize, 19_usize), (32, 32), (33, 17), (2, 2), (1, 1), (64, 48)] {
+            let aligned = (width.next_multiple_of(16), height.next_multiple_of(16));
+            let bgra: Vec<u8> = (0..width * height * 4).map(|_| next() as u8).collect();
+            let expected = reference_i420(&bgra, width, height, aligned);
+            let mut state = H264EncoderState::new(aligned.0, aligned.1).unwrap();
+            // Damage in pieces of every parity, together covering the desktop.
+            let x_split = (next() as usize % width) as u32;
+            let y_split = (next() as usize % height) as u32;
+            let (w, h) = (width as u32, height as u32);
+            for rect in [
+                Rect::new(0, 0, x_split.max(1), y_split.max(1)),
+                Rect::new(x_split, 0, w - x_split, h),
+                Rect::new(0, y_split, w, h - y_split),
+                Rect::new(0, 0, w, h),
+            ] {
+                if rect.width > 0 && rect.height > 0 {
+                    state.fill_bt709_full_i420(&bgra, width, height, rect);
+                }
+            }
+            assert_eq!(state.y_plane, expected.0, "luma at {width}x{height}");
+            assert_eq!(state.u_plane, expected.1, "U at {width}x{height}");
+            assert_eq!(state.v_plane, expected.2, "V at {width}x{height}");
+        }
+    }
+
     #[test]
     fn tiles_cover_the_rectangle_within_the_tile_limits() {
         let rect = Rect::new(5, 7, 2100, 300);
@@ -1049,5 +1297,69 @@ mod tests {
                 .all(|tile| tile.width <= TILE_WIDTH && tile.height <= TILE_HEIGHT)
         );
         assert_eq!(tiles.iter().map(Rect::area).sum::<u64>(), rect.area());
+    }
+
+    /// A pacing that has measured `cycles_ms` and just sent a frame alone, so no probe is due.
+    fn pacing_with(cycles_ms: &[u64]) -> Pacing {
+        let mut pacing = Pacing::default();
+        for &ms in cycles_ms {
+            pacing.record(Duration::from_millis(ms));
+        }
+        pacing.last_lone = Some(Instant::now());
+        pacing
+    }
+
+    // oracle: measured with mstsc on a local link, where one frame in flight kept 60 fps and acknowledged in 6 ms
+    // while three acknowledged in 27-38 ms.
+    #[test]
+    fn pacing_keeps_one_frame_in_flight_when_a_cycle_fits_in_a_frame_interval() {
+        assert_eq!(pacing_with(&[11, 12, 10, 13, 40]).window(), 1);
+        // A cycle inflated by a frame queued at the client does not widen the window.
+        assert_eq!(pacing_with(&[28, 30, 11, 29]).window(), 1);
+    }
+
+    #[test]
+    fn pacing_widens_the_window_to_cover_the_round_trip() {
+        assert_eq!(
+            pacing_with(&[15, 16, 17, 30]).window(),
+            2,
+            "headroom covers jitter around a frame interval"
+        );
+        assert_eq!(pacing_with(&[25, 26, 24, 30]).window(), 2);
+        assert_eq!(pacing_with(&[35, 38, 36, 40]).window(), 3);
+        assert_eq!(pacing_with(&[200, 210, 190, 220]).window(), MAX_IN_FLIGHT);
+    }
+
+    #[test]
+    fn pacing_allows_the_full_window_until_it_has_measured_the_link() {
+        let mut pacing = pacing_with(&[5, 5, 5]);
+        pacing.sent(0, true, Duration::ZERO);
+        assert_eq!(pacing.window(), MAX_IN_FLIGHT);
+    }
+
+    #[test]
+    fn pacing_probes_the_link_with_a_lone_frame_when_none_went_out_lately() {
+        let mut pacing = pacing_with(&[45, 48, 44, 50]);
+        pacing.last_lone = None;
+        assert_eq!(pacing.window(), 1, "no frame has gone out alone yet");
+        pacing.sent(0, true, Duration::ZERO);
+        assert_eq!(pacing.window(), 3);
+        pacing.last_lone = Instant::now().checked_sub(PACING_PROBE);
+        assert_eq!(pacing.window(), 1, "a probe is due");
+    }
+
+    #[test]
+    fn pacing_samples_only_frames_sent_alone() {
+        let mut pacing = Pacing::default();
+        for frame_id in 0..8 {
+            pacing.sent(frame_id, frame_id % 2 == 0, Duration::from_millis(1));
+            pacing.acknowledged(frame_id);
+        }
+        assert_eq!(pacing.cycles.len(), 4);
+        // An acknowledgement for a frame never sent alone, or acknowledged twice, adds nothing.
+        pacing.acknowledged(0);
+        pacing.acknowledged(99);
+        assert_eq!(pacing.cycles.len(), 4);
+        assert_eq!(pacing.window(), 1);
     }
 }

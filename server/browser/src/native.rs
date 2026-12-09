@@ -195,6 +195,7 @@ wrap_render_handler! {
                 }
             }
             let rects = damage.take();
+            crate::stats::paint(rects.iter().map(|rect| rect.area()).sum());
             let stride = usize::from(width) * 4;
             let mut pixels = self.bridge.buffers.borrow_mut().pop().unwrap_or_default();
             pixels.clear();

@@ -39,6 +39,8 @@ mod remote_devices;
 #[cfg(feature = "runtime")]
 mod sound;
 #[cfg(feature = "runtime")]
+mod stats;
+#[cfg(feature = "runtime")]
 mod webauthn;
 
 /// Takes the logon password out of the environment so CEF's child processes do not inherit it.
