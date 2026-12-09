@@ -157,7 +157,7 @@ A few options exist mainly for containers:
 - `--exit-on-disconnect` (`IRONRDP_BROWSER_EXIT_ON_DISCONNECT`) stops the server when a logged-on client disconnects, so each container serves one session; the client cannot auto-reconnect afterwards. A refused logon does not count.
 - `--idle-timeout-seconds N` (`IRONRDP_BROWSER_IDLE_TIMEOUT_SECONDS`) stops the server once no client has been logged on for `N` seconds, counted from startup and from each disconnect.
 - `--proxy-server` (`IRONRDP_BROWSER_PROXY_SERVER`) and `--proxy-bypass-list` (`IRONRDP_BROWSER_PROXY_BYPASS_LIST`) pass Chromium's proxy switches, such as `http://proxy:3128` and `localhost;*.internal.example`; CEF ignores `HTTP_PROXY` and similar variables, and proxies that ask for credentials are not supported.
-- `--log-format json` (`IRONRDP_BROWSER_LOG_FORMAT`) writes the server's log lines on standard output as one JSON object per line; `RUST_LOG` sets the level. CEF writes its own errors to standard error and its full log to `cef.log` in the artifact directory.
+- `--log-format json` (`IRONRDP_BROWSER_LOG_FORMAT`) writes the server's log lines on standard output as one JSON object per line; `RUST_LOG` sets the level. CEF writes its own errors to standard error and its full log to `cef.log` in the artifact directory. `RUST_LOG=info,frame_stats=debug` adds one line a second while frames flow, with paint, encode and acknowledgement rates and timings, for measuring what a client experiences.
 
 `SIGTERM`, which `docker stop` sends, shuts the server down like `SIGINT` once CEF has initialized.
 

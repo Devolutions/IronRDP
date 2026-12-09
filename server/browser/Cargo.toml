@@ -122,6 +122,14 @@ helper_name = "ironrdp-browser-helper"
 [profile.dev]
 opt-level = 1
 
+# The per-frame pixel loops, this crate's colour conversion and ClearCodec's, need the loop vectorizer, which only
+# runs from opt-level 2: at 1280x800 the conversion takes 1.7 ms a frame at opt-level 1 and 0.9 ms at 3.
+[profile.dev.package.ironrdp-browser]
+opt-level = 3
+
+[profile.dev.package.ironrdp-graphics]
+opt-level = 3
+
 [profile.dev.package.openh264-sys2]
 opt-level = 3
 # Without debug info, its build script assembles without `-g`, with which NASM 3.02 crashes on several of
