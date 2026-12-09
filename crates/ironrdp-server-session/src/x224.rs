@@ -824,10 +824,7 @@ impl Processor {
                         // The client may not have kept the picture it had before the pause.
                         // [MS-RDPBCGR] 3.3.5.11.2 only has the server resume sending updates.
                         // So the server also draws the rectangle again, as for a Refresh Rect PDU.
-                        // A reversed rectangle names no region, so it's left out.
-                        let desktop = pdu
-                            .desktop_rect
-                            .filter(|desktop| desktop.left <= desktop.right && desktop.top <= desktop.bottom);
+                        let desktop = pdu.desktop_rect.filter(names_a_region);
                         outputs.extend(desktop.map(ServerActiveStageOutput::Redraw));
                         return Ok(outputs);
                     }
@@ -845,11 +842,10 @@ impl Processor {
                         debug!("Client RefreshRectangle cleared suppress-output state");
                         outputs.push(ServerActiveStageOutput::DisplaySuppressed(false));
                     }
-                    // A reversed rectangle names no region, so it's left out and the display is never handed one.
                     let areas: Vec<InclusiveRectangle> = pdu
                         .areas_to_refresh
                         .iter()
-                        .filter(|area| area.left <= area.right && area.top <= area.bottom)
+                        .filter(|area| names_a_region(area))
                         .cloned()
                         .collect();
                     if !areas.is_empty() {
@@ -894,6 +890,13 @@ impl Processor {
             })
             .collect()
     }
+}
+
+/// Whether `area` names a region to draw again.
+///
+/// A rectangle with its corners reversed names none, so it's left out and the display is never handed one.
+fn names_a_region(area: &InclusiveRectangle) -> bool {
+    area.left <= area.right && area.top <= area.bottom
 }
 
 /// Encodes an auto-detect request for the MCS message channel.
