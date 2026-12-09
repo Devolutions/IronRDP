@@ -2687,6 +2687,301 @@ fn uncompressed_region_reports_a_malformed_argument_even_when_backpressured(
     );
 }
 
+// oracle: spec MS-RDPEGFX §2.2.2.1 (RDPGFX_CODECID_CAVIDEO is 0x0003, then pixelFormat, destRect, bitmapDataLength and bitmapData)
+// oracle: spec MS-RDPEGFX §2.2.1.5 (cmdId 0x0001 for RDPGFX_WIRE_TO_SURFACE_PDU_1, flags zero, pduLength includes the 8 bytes of the header)
+// oracle: spec MS-RDPEGFX §2.2.1.2 (left, top, right and bottom, with exclusive right and bottom bounds)
+// oracle: spec MS-RDPEGFX §2.2.1.4 (PIXEL_FORMAT_XRGB_8888 is 0x20)
+// oracle: spec MS-RDPEGFX §3.2.5.1 (an RDPGFX_WIRE_TO_SURFACE_PDU_1 MUST be part of a logical frame delineated by RDPGFX_START_FRAME_PDU and RDPGFX_END_FRAME_PDU)
+#[test]
+fn a_remotefx_region_is_sent_with_the_cavideo_codec_id() {
+    let (mut server, _) = mixed_frame_server(CapabilitySet::V8 {
+        flags: CapabilitiesV8Flags::SMALL_CACHE,
+    });
+    // A second surface, so that the surface ID on the wire isn't zero.
+    let surface_id = server.create_surface(64, 64).expect("create surface");
+    server.drain_output();
+    let region = ExclusiveRectangle {
+        left: 16,
+        top: 8,
+        right: 48,
+        bottom: 40,
+    };
+
+    // The server doesn't read the RemoteFX message, so any bytes stand in for one.
+    server
+        .try_send_remotefx_region(surface_id, vec![0xA1, 0xB2, 0xC3], region, 0)
+        .expect("queue the RemoteFX region");
+
+    let output = server.drain_output();
+    assert_eq!(output.len(), 3, "StartFrame, WireToSurface1 and EndFrame");
+    let encoded = encode_vec(output[1].as_ref()).expect("encode DVC message");
+    let mut pdu = Vec::new();
+    Decompressor::new()
+        .decompress(&encoded, &mut pdu)
+        .expect("decompress WireToSurface1");
+    assert_eq!(
+        pdu,
+        [
+            0x01, 0x00, // cmdId
+            0x00, 0x00, // flags
+            0x1C, 0x00, 0x00, 0x00, // pduLength
+            0x01, 0x00, // surfaceId
+            0x03, 0x00, // codecId
+            0x20, // pixelFormat
+            0x10, 0x00, // destRect.left
+            0x08, 0x00, // destRect.top
+            0x30, 0x00, // destRect.right
+            0x28, 0x00, // destRect.bottom
+            0x03, 0x00, 0x00, 0x00, // bitmapDataLength
+            0xA1, 0xB2, 0xC3, // bitmapData
+        ]
+    );
+}
+
+// oracle: spec MS-RDPEGFX §3.2.5.1 (an RDPGFX_WIRE_TO_SURFACE_PDU_1 MUST be part of a logical frame delineated by RDPGFX_START_FRAME_PDU and RDPGFX_END_FRAME_PDU)
+// oracle: spec MS-RDPEGFX §3.2.5.12 (once the RDPGFX_END_FRAME_PDU is sent, the frame ID MUST be added to the Unacknowledged Frames)
+#[test]
+fn a_remotefx_region_is_a_frame_the_client_acknowledges() {
+    let (mut server, surface_id) = server_at_10_4();
+    let region = ExclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: 64,
+        bottom: 64,
+    };
+
+    let frame_id = server
+        .try_send_remotefx_region(surface_id, vec![0xA1], region, 0)
+        .expect("queue the RemoteFX region");
+
+    let pdus = decode_drained_pdus(&mut server);
+    let [
+        GfxPdu::StartFrame(start),
+        GfxPdu::WireToSurface1(_),
+        GfxPdu::EndFrame(end),
+    ] = pdus.as_slice()
+    else {
+        panic!("expected StartFrame, WireToSurface1 and EndFrame, got {pdus:?}");
+    };
+    assert_eq!((start.frame_id, end.frame_id), (frame_id, frame_id));
+    assert_eq!(server.frames_in_flight(), 1);
+}
+
+// oracle: spec MS-RDPEGFX §2.2.3.1 (for a client that sets RDPGFX_CAPS_FLAG_THINCLIENT the RemoteFX Codec MUST be used in place of the RemoteFX Progressive Codec)
+// oracle: spec MS-RDPEGFX §2.2.3.2 (RDPGFX_CAPSET_VERSION81 takes the definition of RDPGFX_CAPS_FLAG_THINCLIENT from §2.2.3.1)
+// oracle: spec MS-RDPEGFX §3.2.5.12 (once the RDPGFX_END_FRAME_PDU is sent, the frame ID MUST be added to the Unacknowledged Frames)
+#[rstest]
+#[case::v8(CapabilitySet::V8 { flags: CapabilitiesV8Flags::THIN_CLIENT })]
+#[case::v8_1(CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::THIN_CLIENT })]
+#[case::v8_1_with_avc420(CapabilitySet::V8_1 {
+    flags: CapabilitiesV81Flags::SMALL_CACHE
+        .union(CapabilitiesV81Flags::AVC420_ENABLED)
+        .union(CapabilitiesV81Flags::THIN_CLIENT),
+})]
+fn a_thinclient_client_is_sent_remotefx(#[case] client_caps: CapabilitySet) {
+    let (mut server, surface_id) = mixed_frame_server(client_caps);
+    let region = ExclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: 64,
+        bottom: 64,
+    };
+
+    assert!(
+        server
+            .try_send_remotefx_region(surface_id, vec![0xA1], region, 0)
+            .is_ok()
+    );
+    server.drain_output();
+    assert_eq!(server.frames_in_flight(), 1);
+}
+
+// oracle: mutant dropping the region checks, so a bitmap the client can't place on the surface is sent
+#[rstest]
+#[case::empty_width(ExclusiveRectangle { left: 8, top: 0, right: 8, bottom: 4 })]
+#[case::empty_height(ExclusiveRectangle { left: 0, top: 4, right: 8, bottom: 4 })]
+#[case::inverted(ExclusiveRectangle { left: 8, top: 0, right: 4, bottom: 4 })]
+#[case::past_the_right_edge(ExclusiveRectangle { left: 60, top: 0, right: 65, bottom: 4 })]
+#[case::past_the_bottom_edge(ExclusiveRectangle { left: 0, top: 60, right: 4, bottom: 65 })]
+fn a_remotefx_region_the_client_cannot_place_is_refused(#[case] region: ExclusiveRectangle) {
+    let (mut server, surface_id) = mixed_frame_server(CapabilitySet::V8 {
+        flags: CapabilitiesV8Flags::SMALL_CACHE,
+    });
+
+    assert_eq!(
+        server.try_send_remotefx_region(surface_id, vec![0xA1], region, 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(server.drain_output().is_empty());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+// oracle: spec MS-RDPRFX §3.1.8.3.1 (the first message in a RemoteFX stream MUST be the TS_RFX_SYNC message, so an empty payload isn't a stream)
+#[test]
+fn an_empty_remotefx_payload_is_refused() {
+    let (mut server, surface_id) = mixed_frame_server(CapabilitySet::V8 {
+        flags: CapabilitiesV8Flags::SMALL_CACHE,
+    });
+    let region = ExclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: 4,
+        bottom: 4,
+    };
+
+    assert_eq!(
+        server.try_send_remotefx_region(surface_id, Vec::new(), region, 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(server.drain_output().is_empty());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+// oracle: spec MS-RDPEGFX §1.7 (the capability exchange takes place before any graphics messages flow on the wire)
+#[test]
+fn a_remotefx_region_is_not_sent_before_the_capabilities_are_confirmed() {
+    let mut server = GraphicsPipelineServer::new(Box::new(TestHandler::new()));
+    let region = ExclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: 4,
+        bottom: 4,
+    };
+
+    assert_eq!(
+        server.try_send_remotefx_region(0, vec![0xA1], region, 0),
+        Err(FrameSubmissionError::NotReady)
+    );
+    assert!(server.drain_output().is_empty());
+}
+
+// oracle: spec MS-RDPEGFX §3.2.5.1 (the target surface identified in the surfaceId field MUST exist on the client)
+#[test]
+fn a_remotefx_region_of_an_unknown_surface_is_refused() {
+    let (mut server, surface_id) = mixed_frame_server(CapabilitySet::V8 {
+        flags: CapabilitiesV8Flags::SMALL_CACHE,
+    });
+    let region = ExclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: 4,
+        bottom: 4,
+    };
+
+    assert_eq!(
+        server.try_send_remotefx_region(surface_id + 1, vec![0xA1], region, 0),
+        Err(FrameSubmissionError::UnknownSurface {
+            surface_id: surface_id + 1
+        })
+    );
+    assert!(server.drain_output().is_empty());
+}
+
+// oracle: mutant dropping the backpressure check or its count, so a client that is behind is sent more frames unrecorded
+#[test]
+fn a_remotefx_region_is_refused_and_counted_under_backpressure() {
+    use ironrdp_egfx::pdu::QoeFrameAcknowledgePdu;
+
+    let (mut server, surface_id) = mixed_frame_server(CapabilitySet::V8 {
+        flags: CapabilitiesV8Flags::SMALL_CACHE,
+    });
+    server.set_max_frames_in_flight(1);
+    // The snapshot only exists once there is a QoE report or an RTT sample.
+    let qoe_pdu = GfxPdu::QoeFrameAcknowledge(QoeFrameAcknowledgePdu {
+        frame_id: 0,
+        timestamp: 1000,
+        time_diff_se: 50,
+        time_diff_dr: 3000,
+    });
+    server.process(0, &encode_pdu(&qoe_pdu)).expect("process QoE report");
+    let region = ExclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: 4,
+        bottom: 4,
+    };
+    server
+        .try_send_remotefx_region(surface_id, vec![0xA1], region.clone(), 0)
+        .expect("first region");
+    server.drain_output();
+    let before = server.qoe_snapshot().expect("QoE snapshot").backpressure_count;
+
+    assert_eq!(
+        server.try_send_remotefx_region(surface_id, vec![0xA1], region, 16),
+        Err(FrameSubmissionError::Backpressured {
+            frames_in_flight: 1,
+            max_frames_in_flight: 1
+        })
+    );
+    assert!(server.drain_output().is_empty());
+    assert_eq!(
+        server.qoe_snapshot().expect("QoE snapshot").backpressure_count,
+        before + 1
+    );
+}
+
+// oracle: mutant dropping the early empty-region and empty-payload check, so a malformed argument under backpressure is reported and counted as backpressure
+#[rstest]
+#[case::empty_region(ExclusiveRectangle { left: 8, top: 0, right: 8, bottom: 4 }, vec![0xA1])]
+#[case::empty_payload(ExclusiveRectangle { left: 0, top: 0, right: 4, bottom: 4 }, Vec::new())]
+fn a_malformed_remotefx_region_is_refused_even_when_backpressured(
+    #[case] region: ExclusiveRectangle,
+    #[case] rfx_data: Vec<u8>,
+) {
+    use ironrdp_egfx::pdu::QoeFrameAcknowledgePdu;
+
+    let (mut server, surface_id) = mixed_frame_server(CapabilitySet::V8 {
+        flags: CapabilitiesV8Flags::SMALL_CACHE,
+    });
+    server.set_max_frames_in_flight(1);
+    // The snapshot only exists once there is a QoE report or an RTT sample.
+    let qoe_pdu = GfxPdu::QoeFrameAcknowledge(QoeFrameAcknowledgePdu {
+        frame_id: 0,
+        timestamp: 1000,
+        time_diff_se: 50,
+        time_diff_dr: 3000,
+    });
+    server.process(0, &encode_pdu(&qoe_pdu)).expect("process QoE report");
+    let valid = ExclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: 4,
+        bottom: 4,
+    };
+    server
+        .try_send_remotefx_region(surface_id, vec![0xA1], valid, 0)
+        .expect("first region");
+    assert!(server.should_backpressure());
+    let before = server.qoe_snapshot().expect("QoE snapshot").backpressure_count;
+
+    assert_eq!(
+        server.try_send_remotefx_region(surface_id, rfx_data, region, 16),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert_eq!(
+        server.qoe_snapshot().expect("QoE snapshot").backpressure_count,
+        before,
+        "a malformed argument isn't a backpressure rejection"
+    );
+
+    // Whether a well-formed region lies inside the surface needs the surface, so backpressure is reported first for one
+    // that doesn't.
+    let outside = ExclusiveRectangle {
+        left: 60,
+        top: 0,
+        right: 65,
+        bottom: 4,
+    };
+    assert!(matches!(
+        server.try_send_remotefx_region(surface_id, vec![0xA1], outside, 16),
+        Err(FrameSubmissionError::Backpressured { .. })
+    ));
+    assert_eq!(
+        server.qoe_snapshot().expect("QoE snapshot").backpressure_count,
+        before + 1
+    );
+}
+
 #[test]
 fn test_frames_sent_while_acknowledgement_is_suspended_do_not_hold_backpressure() {
     let handler = Box::new(TestHandler::new());
