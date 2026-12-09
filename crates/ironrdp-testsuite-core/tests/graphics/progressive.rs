@@ -1,12 +1,16 @@
 use ironrdp_graphics::dwt_extrapolate::band_layout;
-use ironrdp_graphics::progressive::{decode_first_pass, encode_first_pass};
+use ironrdp_graphics::progressive::{decode_first_pass, encode_first_pass, rgba_to_ycbcr, samples_to_fixed_point};
 use ironrdp_pdu::codecs::rfx::progressive::ComponentCodecQuant;
 
-/// Real-valued lifting of MS-RDPRFX Figure 6 for one reduce-extrapolate pass.
-/// A 64-sample input first gets a 65th sample, 2 * IC64 - IC63, as MS-RDPEGFX 3.2.8.1.2.2 extrapolates it.
+/// Real-valued lifting of [MS-RDPRFX] Figure 6 for one reduce-extrapolate pass.
+/// A 64-sample input first gets a 65th sample, 2 * IC64 - IC63, as [MS-RDPEGFX] [3.2.8.1.2.2] extrapolates it.
+///
+/// [MS-RDPRFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/
+/// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/
+/// [3.2.8.1.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/f6cbf151-d83e-4f7a-a290-809e376f7722
 fn real_lift(input: &[f64], low: usize, high: usize) -> (Vec<f64>, Vec<f64>) {
     let mut x = input.to_vec();
-    if low > high + 1 {
+    if high + 1 < low {
         x.push(2.0 * input[input.len() - 1] - input[input.len() - 2]);
     }
     let h: Vec<f64> = (0..x.len() / 2)
@@ -186,6 +190,95 @@ fn a_full_contrast_tile_corner_encodes_to_the_nearest_whole_coefficients() {
         assert!(
             error < 0.5,
             "coefficient {index}: got {coefficient}, the exact transform gives {exact}"
+        );
+    }
+}
+
+// oracle: mutant shifting a sample before it is clamped, which drops the high bits of one outside -2048..=2047 and
+// wraps the level-1 corner of the transform at 12.4.
+#[test]
+fn a_sample_outside_the_level_shifted_range_saturates_before_it_is_shifted() {
+    let mut samples = [227, 2048, -300, -4096, 128, -128, 0];
+
+    samples_to_fixed_point(&mut samples);
+
+    assert_eq!(samples, [2048, 2048, -2048, -2048, 2048, -2048, 0]);
+}
+
+// oracle: spec MS-RDPRFX §3.1.8.1.3 (Color Conversion, RGB to YCbCr, level-shifted to -128..=127, which rgba_to_ycbcr's
+// rounding lets Cb and Cr exceed by one), checked over every 24-bit colour.
+// The debug_assert in encode_first_pass and the 9 * 128 * 16 bound of the 12.4 transform rest on this range.
+#[test]
+fn colour_conversion_stays_within_the_range_the_reduce_extrapolate_transform_assumes() {
+    let mut pixels = vec![255u8; 64 * 64 * 4];
+    let (mut y, mut cb, mut cr) = ([0i16; 4096], [0i16; 4096], [0i16; 4096]);
+
+    for tile in 0..4096u32 {
+        for (index, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+            let rgb = tile * 4096 + u32::try_from(index).unwrap();
+            pixel[..3].copy_from_slice(&rgb.to_be_bytes()[1..]);
+        }
+
+        rgba_to_ycbcr(&pixels, &mut y, &mut cb, &mut cr);
+
+        for (name, component) in [("Y", &y), ("Cb", &cb), ("Cr", &cr)] {
+            assert!(
+                component.iter().all(|sample| (-128..=128).contains(sample)),
+                "{name} leaves -128..=128 in tile {tile}"
+            );
+        }
+    }
+}
+
+// oracle: reference real_reduce_extrapolate_dwt, with MS-RDPEGFX §2.2.4.2.1.5.2 (a quantization value may be 0) and
+// MS-RDPRFX §3.1.8.1.5 (a value of 0 scales each coefficient by 2^6). The coefficients are the exact transform times 64
+// to within a quarter of a whole coefficient at the original scale, and none saturates.
+#[test]
+fn a_full_contrast_tile_corner_at_the_finest_quantization_doesnt_saturate() {
+    let mut corner = [0i16; 4096];
+    for (index, sample) in [
+        (62 * 64 + 62, 127),
+        (62 * 64 + 63, -128),
+        (63 * 64 + 62, -128),
+        (63 * 64 + 63, 127),
+    ] {
+        corner[index] = sample;
+    }
+
+    let mut work = corner;
+    let mut encoded = vec![0u8; 65536];
+    let length = encode_first_pass(
+        &mut work,
+        &mut encoded,
+        &uniform_quant(0),
+        &ComponentCodecQuant::LOSSLESS,
+        true,
+    )
+    .unwrap();
+
+    let mut coefficients = [0i16; 4096];
+    let mut sign = [0i8; 4096];
+    decode_first_pass(
+        &encoded[..length],
+        &uniform_quant(6),
+        &ComponentCodecQuant::LOSSLESS,
+        true,
+        &mut coefficients,
+        &mut sign,
+    )
+    .unwrap();
+
+    let reference = real_reduce_extrapolate_dwt(&corner);
+    for (index, (coefficient, exact)) in coefficients.iter().zip(&reference).enumerate() {
+        assert!(
+            *coefficient != i16::MAX && *coefficient != i16::MIN,
+            "coefficient {index} saturated"
+        );
+        let error = (f64::from(*coefficient) - exact * 64.0).abs();
+        assert!(
+            error < 16.0,
+            "coefficient {index}: got {coefficient}, the exact transform times 64 gives {}",
+            exact * 64.0
         );
     }
 }

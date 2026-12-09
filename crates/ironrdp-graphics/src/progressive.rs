@@ -356,6 +356,8 @@ pub fn progressive_quantize(coefficients: &mut [i16], prog_quant: &ComponentCode
 /// Release builds clamp a sample outside it.
 /// The transform then stays within 9 * 128 * 16 = 18432 at the 12.4 precision it runs at, and past about 227 it would
 /// overflow an `i16`.
+/// The level-1 low band's corner is the largest value it stores, at 9 times the sample range, and the low bands of
+/// levels 2 and 3 stay under 5 times the sample range.
 ///
 /// # Arguments
 /// - `coefficients`: spatial-domain coefficients (4096 i16, modified in-place)
@@ -384,29 +386,21 @@ pub fn encode_first_pass(
     let mut temp = [0i16; COEFFICIENTS_PER_COMPONENT];
 
     // Step 1: Forward DWT
-    let fraction_bits = if use_reduce_extrapolate {
+    if use_reduce_extrapolate {
         debug_assert!(
             coefficients[..COEFFICIENTS_PER_COMPONENT]
                 .iter()
                 .all(|sample| (-128..=128).contains(sample)),
             "reduce-extrapolate samples must be within the level-shifted YCbCr range"
         );
-        // UNTESTED: Release builds saturate a sample outside -128..=128 instead of letting the level-1 corner wrap,
-        // which it does at 12.4 once a sample passes about 227.
-        // Test builds keep debug assertions, so the debug_assert above fires before any test can reach this clamp.
-        // Keep the clamp ahead of the shift, because the shift drops the high bits of a sample outside -2048..=2047.
-        for sample in &mut coefficients[..COEFFICIENTS_PER_COMPONENT] {
-            *sample = (*sample).clamp(-128, 128) << SAMPLE_FRACTION_BITS;
-        }
+        samples_to_fixed_point(&mut coefficients[..COEFFICIENTS_PER_COMPONENT]);
         crate::dwt_extrapolate::encode(coefficients, &mut temp);
-        SAMPLE_FRACTION_BITS
     } else {
         crate::dwt::encode(coefficients, &mut temp);
-        0
-    };
+    }
 
     // Step 2: Base quantization (scale by 2^(quant - 6))
-    quantize_component_ccq(coefficients, base_quant, use_reduce_extrapolate, fraction_bits);
+    quantize_component_ccq(coefficients, base_quant, use_reduce_extrapolate);
 
     // Step 3: Progressive quantization (right-shift by BitPos)
     progressive_quantize(coefficients, prog_quant, use_reduce_extrapolate);
@@ -433,17 +427,31 @@ pub fn encode_first_pass(
 /// [3.2.8.1.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/f6cbf151-d83e-4f7a-a290-809e376f7722
 const SAMPLE_FRACTION_BITS: u8 = 4;
 
+/// Moves each sample to [`SAMPLE_FRACTION_BITS`] fractional bits, saturating one outside `-128..=128` first.
+///
+/// The clamp has to come ahead of the shift, because the shift drops the high bits of a sample outside -2048..=2047,
+/// and at 12.4 a sample past about 227 would send the level-1 corner of the transform past an `i16`.
+/// The `debug_assert` in [`encode_first_pass`] keeps a test build from passing such a sample in, so the tests call this
+/// directly.
+#[cfg_attr(feature = "__test", visibility::make(pub))]
+fn samples_to_fixed_point(samples: &mut [i16]) {
+    for sample in samples {
+        *sample = (*sample).clamp(-128, 128) << SAMPLE_FRACTION_BITS;
+    }
+}
+
 /// Base quantization using `ComponentCodecQuant` (progressive format).
 ///
 /// Each band is divided by `2^(quant_value - 6)` and rounded. This is the
 /// scale specified by MS-RDPRFX section 3.1.8.1.5.
-/// The coefficients carry `fraction_bits` fractional bits, which the same rounding removes.
-fn quantize_component_ccq(
-    coefficients: &mut [i16],
-    quant: &ComponentCodecQuant,
-    use_reduce_extrapolate: bool,
-    fraction_bits: u8,
-) {
+/// In reduce-extrapolate mode the coefficients carry [`SAMPLE_FRACTION_BITS`] fractional bits, which the same rounding
+/// removes.
+fn quantize_component_ccq(coefficients: &mut [i16], quant: &ComponentCodecQuant, use_reduce_extrapolate: bool) {
+    let fraction_bits = if use_reduce_extrapolate {
+        SAMPLE_FRACTION_BITS
+    } else {
+        0
+    };
     let bands = get_band_layout(use_reduce_extrapolate);
 
     for (band_idx, band) in bands.iter().enumerate() {
@@ -2518,7 +2526,7 @@ mod tests {
             let mut coefficients = [0i16; COEFFICIENTS_PER_COMPONENT];
             coefficients[0] = input;
 
-            quantize_component_ccq(&mut coefficients, &quant, false, 0);
+            quantize_component_ccq(&mut coefficients, &quant, false);
             dequantize_component_ccq(&mut coefficients, &quant, false);
 
             assert_eq!(coefficients[0], input, "factor {factor}");
@@ -2748,9 +2756,9 @@ mod tests {
             crate::dwt::encode(&mut cb, &mut temp);
             crate::dwt::encode(&mut cr, &mut temp);
 
-            quantize_component_ccq(&mut y, &base_quant, false, 0);
-            quantize_component_ccq(&mut cb, &base_quant, false, 0);
-            quantize_component_ccq(&mut cr, &base_quant, false, 0);
+            quantize_component_ccq(&mut y, &base_quant, false);
+            quantize_component_ccq(&mut cb, &base_quant, false);
+            quantize_component_ccq(&mut cr, &base_quant, false);
             dequantize_component_ccq(&mut y, &base_quant, false);
             dequantize_component_ccq(&mut cb, &base_quant, false);
             dequantize_component_ccq(&mut cr, &base_quant, false);
@@ -2790,7 +2798,7 @@ mod tests {
             hh1: 0,
         };
 
-        quantize_component_ccq(&mut coefficients, &quant, false, 0);
+        quantize_component_ccq(&mut coefficients, &quant, false);
 
         // HL1: 40 / 2^(8 - 6) = 40 / 4 = 10
         assert_eq!(coefficients[0], 10);
@@ -2816,7 +2824,7 @@ mod tests {
             hh1: 0,
         };
 
-        quantize_component_ccq(&mut coefficients, &quant, false, 0);
+        quantize_component_ccq(&mut coefficients, &quant, false);
 
         // -40 / 2^(8 - 6) = -40 / 4 = -10
         assert_eq!(coefficients[0], -10);
@@ -3227,7 +3235,7 @@ mod tests {
         let mut coefficients = original;
 
         // Quantize then dequantize
-        quantize_component_ccq(&mut coefficients, &quant, false, 0);
+        quantize_component_ccq(&mut coefficients, &quant, false);
         dequantize_component_ccq(&mut coefficients, &quant, false);
 
         // Quantization is lossy, but the round-trip should be in the right ballpark.
