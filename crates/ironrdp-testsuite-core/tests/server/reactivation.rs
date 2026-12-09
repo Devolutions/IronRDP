@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use ironrdp_async::FramedWrite as _;
@@ -10,6 +10,7 @@ use ironrdp_dvc::pdu::{
     CapabilitiesResponsePdu, CapsVersion, CreateResponsePdu, CreationStatus, DrdynvcClientPdu, DrdynvcServerPdu,
 };
 use ironrdp_echo::server::EchoServer;
+use ironrdp_pdu::Action;
 use ironrdp_pdu::gcc::ClientNetworkData;
 use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent, KeyboardFlags};
 use ironrdp_pdu::input::scan_code::KeyboardFlags as ScanCodeFlags;
@@ -41,6 +42,16 @@ impl DynamicChannelFactory for EchoFactory {
 
 struct Display {
     receiver: Option<mpsc::Receiver<DisplayUpdate>>,
+    initial_sizes: Arc<Mutex<Vec<DesktopSize>>>,
+}
+
+impl Display {
+    fn new(receiver: mpsc::Receiver<DisplayUpdate>) -> Self {
+        Self {
+            receiver: Some(receiver),
+            initial_sizes: Arc::default(),
+        }
+    }
 }
 
 struct Updates {
@@ -54,6 +65,11 @@ impl RdpServerDisplay for Display {
             width: 1280,
             height: 720,
         }
+    }
+
+    async fn request_initial_size(&mut self, client_size: DesktopSize) -> DesktopSize {
+        self.initial_sizes.lock().unwrap().push(client_size);
+        self.size().await
     }
 
     async fn updates(&mut self, _: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
@@ -112,9 +128,7 @@ async fn factory_channel_remains_registered_across_reactivation() {
         .with_addr(([127, 0, 0, 1], 0))
         .with_no_security()
         .with_no_input()
-        .with_display_handler(Display {
-            receiver: Some(receiver),
-        })
+        .with_display_handler(Display::new(receiver))
         .with_dynamic_channel_factory(Box::new(EchoFactory(Arc::clone(&echo_id))))
         .build();
     let (client, server_stream) = tokio::io::duplex(16 * 1024);
@@ -203,6 +217,109 @@ async fn factory_channel_remains_registered_across_reactivation() {
     result.unwrap();
 }
 
+// oracle: spec MS-RDPBCGR §1.3.1.3: the server chooses the desktop size of a Deactivation-Reactivation Sequence in its
+// Demand Active PDU; mstsc's Confirm Active still carries the size it connected at.
+#[tokio::test]
+async fn reactivation_keeps_the_resized_display() {
+    // mutant: the reactivation's Confirm Active asks the display for an initial size again, resizing it back.
+    let (sender, receiver) = mpsc::channel(1);
+    let display = Display::new(receiver);
+    let initial_sizes = Arc::clone(&display.initial_sizes);
+    let mut server = RdpServer::builder()
+        .with_addr(([127, 0, 0, 1], 0))
+        .with_no_security()
+        .with_no_input()
+        .with_display_handler(display)
+        .build();
+    let (client, server_stream) = tokio::io::duplex(16 * 1024);
+    let client = async move {
+        let mut client = TokioFramed::new(client);
+        super::activation::play_client_with_network(&mut client, true, &[], None, None).await;
+        sender
+            .send(DisplayUpdate::Resize(DesktopSize {
+                width: 1024,
+                height: 768,
+            }))
+            .await
+            .unwrap();
+        let deactivate = read_frame(&mut client).await;
+        let deactivate = decode::<X224<mcs::SendDataIndication<'_>>>(&deactivate).unwrap().0;
+        assert!(matches!(
+            decode::<ShareControlHeader>(&deactivate.user_data)
+                .unwrap()
+                .share_control_pdu,
+            ShareControlPdu::ServerDeactivateAll(_)
+        ));
+        let connected_at = DesktopSize {
+            width: 1280,
+            height: 720,
+        };
+        super::activation::reactivate_client_with_capabilities(&mut client, connected_at, Vec::new()).await;
+        client
+            .write_all(
+                &encode_vec(&X224(mcs::DisconnectProviderUltimatum {
+                    reason: mcs::DisconnectReason::UserRequested,
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(server.run_connection(server_stream), client);
+    result.unwrap();
+    assert_eq!(
+        initial_sizes.lock().unwrap().len(),
+        1,
+        "only the first activation asks for an initial size"
+    );
+}
+
+// oracle: spec MS-RDPEDISP §1.3: a server remoting graphics over MS-RDPEGFX restarts the pipeline to resize, without a
+// Deactivation-Reactivation Sequence.
+#[tokio::test(start_paused = true)]
+async fn graphics_resize_keeps_the_display_session() {
+    // mutant: GraphicsResize handled as Resize, which sends Deactivate All and starts a new display session.
+    let (sender, receiver) = mpsc::channel(2);
+    let mut server = RdpServer::builder()
+        .with_addr(([127, 0, 0, 1], 0))
+        .with_no_security()
+        .with_no_input()
+        .with_display_handler(Display::new(receiver))
+        .build();
+    let (client, server_stream) = tokio::io::duplex(16 * 1024);
+    let client = async move {
+        let mut client = TokioFramed::new(client);
+        super::activation::play_client_with_network(&mut client, true, &[], None, None).await;
+        let size = DesktopSize {
+            width: 1024,
+            height: 768,
+        };
+        sender.send(DisplayUpdate::GraphicsResize(size)).await.unwrap();
+        // A new display session would not see this update: `Display` hands its receiver to the first one only.
+        sender.send(DisplayUpdate::HidePointer).await.unwrap();
+        let (action, _) = tokio::time::timeout(Duration::from_secs(5), client.read_pdu())
+            .await
+            .expect("the display session must go on")
+            .unwrap();
+        assert_eq!(
+            action,
+            Action::FastPath,
+            "expected the pointer update, not Deactivate All"
+        );
+        client
+            .write_all(
+                &encode_vec(&X224(mcs::DisconnectProviderUltimatum {
+                    reason: mcs::DisconnectReason::UserRequested,
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(server.run_connection(server_stream), client);
+    result.unwrap();
+}
+
 // oracle: spec MS-RDPBCGR §3.3.5.8.1.1 and §3.3.5.8.1.2: in-flight keyboard events reach the session.
 #[tokio::test]
 async fn in_flight_keyboard_input_survives_reactivation_before_confirm() {
@@ -212,9 +329,7 @@ async fn in_flight_keyboard_input_survives_reactivation_before_confirm() {
         .with_addr(([127, 0, 0, 1], 0))
         .with_no_security()
         .with_input_handler(InputRecorder(input_tx))
-        .with_display_handler(Display {
-            receiver: Some(display_rx),
-        })
+        .with_display_handler(Display::new(display_rx))
         .build();
     let (client, server_stream) = tokio::io::duplex(16 * 1024);
     let client = async move {

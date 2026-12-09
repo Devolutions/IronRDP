@@ -305,7 +305,11 @@ struct Updates {
     store: Arc<FrameStore>,
     cursors: watch::Receiver<CursorShape>,
     egfx: EgfxPresenter,
+    /// The desktop size this session sends.
     size: (u16, u16),
+    /// The desktop size the client was last activated at, which a resize through the graphics pipeline leaves as it
+    /// is: the bitmap fallback draws on a desktop of this size.
+    activated: (u16, u16),
     /// Whether the client lacks the current cursor: set for a new display session and when the cursor changes, since
     /// waiting for the change marks it seen.
     cursor_pending: bool,
@@ -360,11 +364,22 @@ impl RdpServerDisplayUpdates for Updates {
         loop {
             let frame = *self.frames.borrow_and_update();
             if self.size != (frame.width, frame.height) {
-                // The connection reactivates at the new size and asks for a new display session.
                 self.size = (frame.width, frame.height);
+                // While the pipeline carries the desktop, it restarts at the new size instead of the connection
+                // reactivating (MS-RDPEDISP 1.3).
+                if self.egfx.resize(self.size) {
+                    return Ok(Some(DisplayUpdate::GraphicsResize(DesktopSize {
+                        width: frame.width,
+                        height: frame.height,
+                    })));
+                }
+            }
+            if self.activated != self.size && !self.egfx.is_active() {
+                // The connection reactivates at the new size and asks for a new display session. This also covers a
+                // pipeline that closes after it resized: the bitmap fallback needs the client's desktop at its size.
                 return Ok(Some(DisplayUpdate::Resize(DesktopSize {
-                    width: frame.width,
-                    height: frame.height,
+                    width: self.size.0,
+                    height: self.size.1,
                 })));
             }
             if std::mem::take(&mut self.cursor_pending) || self.cursors.has_changed().unwrap_or(false) {
@@ -439,6 +454,7 @@ impl RdpServerDisplay for Bridge {
             cursors: self.cursors.clone(),
             egfx: self.egfx.presenter(context.gfx_handle, size),
             size,
+            activated: size,
             cursor_pending: true,
             // Each display session starts from a whole desktop, whichever path sends it.
             egfx_active: true,
