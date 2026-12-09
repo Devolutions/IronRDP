@@ -216,10 +216,28 @@ class DownloadRunner(e2e.Runner):
         self.checked_device_conflicts = True
         self.report["download_checks"].append({"name": "conflicting-windows-devices", "properties": properties})
 
-    def trigger(self, case):
+    def trigger(self, case, fences=False):
+        """Opens the fixture's download `case` from the address bar.
+
+        With `fences`, the delivery is expected to fail on the client, which fences the RDP connection: the server can
+        disconnect before Enter's release is sent, so the release may only fail on a session that has ended."""
         self.shortcut(0x26)
         self.agent("type-unicode", "--text", self.base_url + "download/" + case)
-        self.key(0x1c)
+        if not fences:
+            self.key(0x1c)
+            return
+        self.agent("key-scancode", "--scancode", "0x1c", "--pressed", "true")
+        result = self.agent_result("key-scancode", "--scancode", "0x1c", "--pressed", "false")
+        if result.returncode and "state: Disconnected" not in self.agent("status").splitlines():
+            raise RuntimeError("Agent ('key-scancode', '0x1c', released) failed: " + result.stdout)
+
+    def wait_disconnected(self, name):
+        deadline = time.monotonic() + e2e.TIMEOUT
+        while time.monotonic() < deadline:
+            if "state: Disconnected" in self.agent("status").splitlines():
+                return
+            time.sleep(0.05)
+        raise AssertionError(name + ": the server did not disconnect the fenced session")
 
     def clean_staging(self):
         root = self.profile / "downloads"
@@ -353,20 +371,25 @@ class DownloadRunner(e2e.Runner):
             raise AssertionError("The download unloaded its page before the tab was closed")
         self.shortcut(0x11)
         self.content("tab-close-returned-to-other-tab", [(48, 48, "ff0000")])
-        deadline = time.monotonic() + 3
-        while (self.unload_count() == 0 or self.beforeunload_counts()[1] == 0) and time.monotonic() < deadline:
+        deadline = time.monotonic() + e2e.TIMEOUT
+        while self.beforeunload_counts()[1] == 0:
+            if time.monotonic() >= deadline:
+                raise AssertionError("The closed tab did not run its before-unload handler")
             time.sleep(0.05)
-        # oracle: mutant hiding a page whose before-unload prompt prevented its navigation.
-        if self.unload_count() == 0:
-            raise AssertionError("The closed tab did not unload its page")
-        if self.beforeunload_counts()[1] == 0:
-            raise AssertionError("The closed tab did not run its before-unload handler")
-        time.sleep(0.3)
+        # oracle: mutant hiding a page whose before-unload prompt prevented its navigation, or leaving the closed page
+        # running while its download remains active. A live page probes every 100 ms, and at least once a second while
+        # hidden, so it never stays quiet for 2.2 s; waiting for that quiet, rather than sampling once, lets probes
+        # already in flight arrive late. The page's pagehide beacon is not required: Chromium may drop it.
+        deadline = time.monotonic() + e2e.TIMEOUT
         count = self.activity_count()
-        time.sleep(2.2)
-        # oracle: mutant leaving the closed page running while its download remains active.
-        if self.activity_count() != count:
-            raise AssertionError("The closed tab continued making requests during its download")
+        while True:
+            time.sleep(2.2)
+            if self.activity_count() == count:
+                break
+            if 'download_state="completed"' in self.log()[offset:] or time.monotonic() >= deadline:
+                raise AssertionError("The closed tab continued making requests during its download")
+            count = self.activity_count()
+        self.report["download_checks"].append({"name": "tab-close-pagehide-beacons", "count": self.unload_count()})
         if 'download_state="completed"' in self.log()[offset:]:
             raise AssertionError("The download completed before the closed-tab activity check")
         # oracle: mutant closing the originating tab strands an active browser download.
@@ -379,7 +402,8 @@ class DownloadRunner(e2e.Runner):
         self.shortcut(0x14)
         self.open_download_page("tab-close-cancel-page")
         offset = len(self.log())
-        self.trigger("slow")
+        # The ten-second payload outlasts closing the tab and finding the download bar's Cancel on a loaded machine.
+        self.trigger("tab-slow")
         self.wait_log('download_state="browser"', offset)
         self.shortcut(0x11)
         self.content("tab-close-cancel-returned", [(48, 48, "ff0000")])
@@ -568,8 +592,10 @@ class DownloadRunner(e2e.Runner):
         self.agent("disconnect")
         self.connect(endpoint)
         with deny_client_writes(self.client_directory):
-            self.rejected("35-client-write-denied", lambda: self.trigger("normal"),
+            self.rejected("35-client-write-denied", lambda: self.trigger("normal", fences=True),
                           "client rejected Create", screenshot=False)
+        # oracle: README, "Delivery failures fence the RDP connection".
+        self.wait_disconnected("35-client-write-denied")
         self.restart("small-file-limit", (
             "--downloads", "--download-max-file-bytes=38", "--download-max-session-bytes=152",
         ))
