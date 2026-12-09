@@ -256,9 +256,12 @@ class Runner:
                 break
         raise AssertionError("{} did not reach its target: {}".format(name, last_error))
 
-    def navigate(self, page):
+    def navigate(self, page, scheme=True):
+        """Types the fixture page's address, leaving out `http://` when `scheme` is false so the address bar has to
+        supply it, as it does for IP addresses."""
         self.shortcut(0x26)
-        self.agent("type-unicode", "--text", self.base_url)
+        base_url = self.base_url if scheme else self.base_url.removeprefix("http://")
+        self.agent("type-unicode", "--text", base_url)
         scans = {"i": 0x17, "n": 0x31, "d": 0x20, "e": 0x12, "x": 0x2d,
                  ".": 0x34, "h": 0x23, "t": 0x14, "m": 0x32, "l": 0x26,
                  "s": 0x1f, "c": 0x2e, "o": 0x18}
@@ -461,7 +464,7 @@ class Runner:
         self.shortcut(0x11)
         self.content("17-close-tab", [(48, 48, "ffaa00")])
         self.click(196, 16)
-        self.navigate("index.html")
+        self.navigate("index.html", scheme=False)
         self.content("17-mouse-new-tab", [(48, 48, "ff0000")])
         self.click(348, 16)
         self.content("17-mouse-close-tab", [(48, 48, "ffaa00")])
