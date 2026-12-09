@@ -18,17 +18,15 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use ironrdp_core::{decode, impl_as_any};
+use ironrdp_core::impl_as_any;
 use ironrdp_pdu::PduResult;
 use ironrdp_pdu::gcc::{ChannelName, ChannelOptions};
 use ironrdp_svc::{SvcClientProcessor, SvcMessage, SvcProcessor, SvcProcessorMessages};
 use tracing::{debug, warn};
 
-use super::ctl_message;
 use super::pdu::{CtlPdu, OtherChannelPacket, RaErrorCode, RaProtocolVersion, RemdeskPdu, VersionInfo};
+use super::{CHANNEL_NAME, ctl_message, decode_packet};
 use crate::invitation::{Invitation, InvitationError, InvitationResult, build_expert_blob, hex_encode};
-
-pub(crate) const STATIC_CHANNEL_NAME: ChannelName = ChannelName::from_static(b"remdesk\0");
 
 /// What the expert presents to the novice.
 #[derive(Clone, PartialEq, Eq)]
@@ -46,11 +44,7 @@ impl RemdeskClientConfig {
     /// Builds the configuration from an invitation and its password.
     ///
     /// The protocol version follows the invitation's connection string ([`Invitation::protocol_version`]).
-    pub fn from_invitation(
-        invitation: &Invitation,
-        password: &str,
-        expert_name: impl Into<String>,
-    ) -> InvitationResult<Self> {
+    pub fn from_invitation(invitation: &Invitation, password: &str, expert_name: String) -> InvitationResult<Self> {
         let ra_connection_string = invitation
             .ra_connection_string()
             .ok_or(InvitationError::MissingAttribute("RCTICKET"))?
@@ -61,7 +55,7 @@ impl RemdeskClientConfig {
         Ok(Self {
             version: invitation.protocol_version(),
             ra_connection_string,
-            expert_name: expert_name.into(),
+            expert_name,
             encrypted_pass_stub,
         })
     }
@@ -284,7 +278,7 @@ impl_as_any!(RemdeskClient);
 
 impl SvcProcessor for RemdeskClient {
     fn channel_name(&self) -> ChannelName {
-        STATIC_CHANNEL_NAME
+        CHANNEL_NAME
     }
 
     /// The options FreeRDP's client registers the channel with.
@@ -302,12 +296,8 @@ impl SvcProcessor for RemdeskClient {
     }
 
     fn process(&mut self, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
-        let pdu: RemdeskPdu = match decode(payload) {
-            Ok(pdu) => pdu,
-            Err(error) => {
-                warn!(%error, "Ignoring malformed Remote Assistance packet");
-                return Ok(Vec::new());
-            }
+        let Some(pdu) = decode_packet(payload)? else {
+            return Ok(Vec::new());
         };
         let responses = match pdu {
             RemdeskPdu::Ctl(ctl) => self.process_ctl(ctl),

@@ -9,6 +9,25 @@ use ironrdp_assistance::remdesk::pdu::CtlPdu;
 use ironrdp_core::{decode, encode_vec};
 use ironrdp_svc::SvcMessage;
 
+/// `REMOTEDESKTOP_CHANNELBUFHEADER` and `ChannelName` of an `RC_CTL` packet whose data is `data_len` bytes.
+fn rc_ctl_header(data_len: u8) -> Vec<u8> {
+    let mut header = vec![
+        0x0E, 0x00, 0x00, 0x00, // ChannelNameLen: 14 bytes
+        data_len, 0x00, 0x00, 0x00, // DataLen
+    ];
+    // ChannelName: "RC_CTL" and its null terminator, in UTF-16LE
+    header.extend_from_slice(&[
+        0x52, 0x00, 0x43, 0x00, 0x5F, 0x00, 0x43, 0x00, 0x54, 0x00, 0x4C, 0x00, 0x00, 0x00,
+    ]);
+    header
+}
+
+fn with_header(data: &[u8]) -> Vec<u8> {
+    let mut bytes = rc_ctl_header(u8::try_from(data.len()).unwrap());
+    bytes.extend_from_slice(data);
+    bytes
+}
+
 /// Encodes a control message as the peer would send it.
 fn ctl_bytes(ctl: CtlPdu) -> Vec<u8> {
     encode_vec(&RemdeskPdu::Ctl(ctl)).expect("encode control message")

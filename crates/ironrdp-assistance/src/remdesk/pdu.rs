@@ -142,9 +142,13 @@ impl VersionInfo {
 /// Control message addressed to the `RC_CTL` channel, from [MS-RA] 2.2.1.
 ///
 /// String fields are UTF-16 on the wire.
-/// Fields the specification types as `BSTR` keep their bytes as received, since implementations disagree on their framing.
+/// [MS-RA] types the bodies of `ExpertOnVista`, `NoviceName`, `ExpertName` and `Token` as `BSTR`, which [MS-DTYP] 2.2.5
+/// prefixes with a 4-byte length.
+/// FreeRDP's expert sends these bodies without that prefix and its novice ignores them, so they keep their bytes as received,
+/// with no prefix added or removed.
 ///
 /// [MS-RA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-ra/
+/// [MS-DTYP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dtyp/
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CtlPdu {
     /// Expert to novice, version 1: asks to view the novice's desktop ([MS-RA] 2.2.1.9).
@@ -351,7 +355,7 @@ impl Encode for RemdeskPdu {
 
         let channel_name = self.channel_name();
         let channel_name_len = terminated_utf16_size(channel_name);
-        if channel_name_len > MAX_CHANNEL_NAME_LEN {
+        if MAX_CHANNEL_NAME_LEN < channel_name_len {
             return Err(invalid_field_err!(
                 Self::NAME,
                 "ChannelName",
@@ -391,7 +395,7 @@ impl<'de> Decode<'de> for RemdeskPdu {
         let channel_name_len: usize = cast_length!(Self::NAME, "ChannelNameLen", src.read_u32(), in: src)?;
         let data_len: usize = cast_length!(Self::NAME, "DataLen", src.read_u32(), in: src)?;
 
-        if channel_name_len > MAX_CHANNEL_NAME_LEN {
+        if MAX_CHANNEL_NAME_LEN < channel_name_len {
             return Err(invalid_field_err!(
                 Self::NAME,
                 "ChannelNameLen",
@@ -456,7 +460,7 @@ fn write_terminated_utf16(dst: &mut WriteCursor<'_>, field: &'static str, value:
 fn read_utf16_units(src: &mut ReadCursor<'_>, field: &'static str) -> DecodeResult<(String, bool)> {
     let mut units = Vec::new();
     let mut terminated = false;
-    while src.len() >= 2 {
+    while 2 <= src.len() {
         let unit = src.read_u16();
         if unit == 0 {
             terminated = true;

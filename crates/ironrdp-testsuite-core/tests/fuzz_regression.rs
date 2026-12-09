@@ -120,12 +120,13 @@ fn check_encomsp_decode() {
     check!(encomsp_decode);
 }
 
-// oracle: spec crates/ironrdp-fuzzing/src/oracles/mod.rs §rdpsnd_codec_decode (no panic for any accepted format; seeds built from the FFmpeg vectors in crates/ironrdp-testsuite-core/test_data/audio)
+// oracle: spec crates/ironrdp-fuzzing/src/oracles/mod.rs §remdesk_decode (no panic for any input; hand-built first-type invitation seed, not a crash reproduction)
 #[test]
 fn check_remdesk_decode() {
     check!(remdesk_decode);
 }
 
+// oracle: spec crates/ironrdp-fuzzing/src/oracles/mod.rs §rdpsnd_codec_decode (no panic for any accepted format; seeds built from the FFmpeg vectors in crates/ironrdp-testsuite-core/test_data/audio)
 #[test]
 fn check_rdpsnd_codec_decode() {
     check!(rdpsnd_codec_decode);

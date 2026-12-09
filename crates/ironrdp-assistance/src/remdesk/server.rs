@@ -14,15 +14,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use ironrdp_core::{decode, impl_as_any};
+use ironrdp_core::impl_as_any;
 use ironrdp_pdu::PduResult;
 use ironrdp_pdu::gcc::ChannelName;
 use ironrdp_svc::{SvcMessage, SvcProcessor, SvcProcessorMessages, SvcServerProcessor};
 use tracing::{debug, warn};
 
-use super::client::STATIC_CHANNEL_NAME;
-use super::ctl_message;
 use super::pdu::{CtlPdu, OtherChannelPacket, RaErrorCode, RaProtocolVersion, RemdeskPdu, VersionInfo};
+use super::{CHANNEL_NAME, ctl_message, decode_packet};
 
 /// Judges the expert's credentials and requests, and receives what the expert reports.
 ///
@@ -218,7 +217,7 @@ impl_as_any!(RemdeskServer);
 
 impl SvcProcessor for RemdeskServer {
     fn channel_name(&self) -> ChannelName {
-        STATIC_CHANNEL_NAME
+        CHANNEL_NAME
     }
 
     fn start(&mut self) -> PduResult<Vec<SvcMessage>> {
@@ -233,12 +232,8 @@ impl SvcProcessor for RemdeskServer {
     }
 
     fn process(&mut self, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
-        let pdu: RemdeskPdu = match decode(payload) {
-            Ok(pdu) => pdu,
-            Err(error) => {
-                warn!(%error, "Ignoring malformed Remote Assistance packet");
-                return Ok(Vec::new());
-            }
+        let Some(pdu) = decode_packet(payload)? else {
+            return Ok(Vec::new());
         };
         let responses = match pdu {
             RemdeskPdu::Ctl(ctl) => self.process_ctl(ctl),

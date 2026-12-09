@@ -6,7 +6,7 @@ use ironrdp_assistance::remdesk::{
 };
 use ironrdp_svc::SvcProcessor as _;
 
-use super::{ctl_bytes, decoded_ctl};
+use super::{ctl_bytes, decoded_ctl, with_header};
 use crate::assistance::{TYPE1_ENCRYPTED_PASS_STUB, TYPE1_PASSWORD, assert_show_protocol, samples};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,11 +238,18 @@ fn messages_after_establishment_reach_the_handler() {
     );
 }
 
+// oracle: spec MS-RA §2.2.1.3 (msgType values); mutant guard against malformed packets being dropped or changing state
 #[test]
-fn malformed_packet_is_ignored() {
+fn malformed_packet_fails_and_unknown_message_is_skipped() {
     let (mut client, recorder) = started(RaProtocolVersion::V2);
 
-    assert!(client.process(&[0x0E, 0x00, 0x00]).unwrap().is_empty());
+    assert!(client.process(&[0x0E, 0x00, 0x00]).is_err());
+    assert!(
+        client
+            .process(&with_header(&[0x0D, 0x00, 0x00, 0x00]))
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(client.state(), RemdeskClientState::WaitingForAnnounce);
     assert!(recorder.take().is_empty());
 }
@@ -261,7 +268,8 @@ fn disconnect_and_keep_alive_send_their_messages() {
 #[test]
 fn configuration_from_a_first_type_invitation() {
     let invitation = Invitation::parse(samples::INCIDENT_FILE_TYPE1, None).unwrap();
-    let config = RemdeskClientConfig::from_invitation(&invitation, TYPE1_PASSWORD, "Edgar Olougouna").unwrap();
+    let config =
+        RemdeskClientConfig::from_invitation(&invitation, TYPE1_PASSWORD, "Edgar Olougouna".to_owned()).unwrap();
 
     assert_eq!(config.version, RaProtocolVersion::V1);
     assert_eq!(config.ra_connection_string, invitation.rc_ticket.unwrap());
@@ -272,9 +280,16 @@ fn configuration_from_a_first_type_invitation() {
     assert_eq!(blob.pass, Some(hex_encode(&TYPE1_ENCRYPTED_PASS_STUB)));
 }
 
+// oracle: mutant guard against the connection string or the encrypted PassStub reaching Debug output
 #[test]
 fn configuration_debug_output_hides_secrets() {
-    let debug = format!("{:?}", config(RaProtocolVersion::V2));
-    assert!(!debug.contains("SESSION"));
-    assert!(!debug.contains("60"));
+    let config = config(RaProtocolVersion::V2);
+    let debug = format!("{config:?}");
+    assert!(debug.contains("version: V2"));
+    assert!(debug.contains("expert_name: \"Expert\""));
+    assert!(!debug.contains("ra_connection_string"));
+    assert!(!debug.contains(&config.ra_connection_string));
+    assert!(!debug.contains("encrypted_pass_stub"));
+    assert!(!debug.contains(&format!("{:?}", config.encrypted_pass_stub)));
+    assert!(!debug.contains(&hex_encode(&config.encrypted_pass_stub)));
 }

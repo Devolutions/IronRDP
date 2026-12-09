@@ -154,6 +154,7 @@ fn freerdp_failure_samples_are_rejected() {
     }
 }
 
+// oracle: spec MS-RAI §6 (the LHTICKET is encrypted with a key derived from the invitation password)
 #[test]
 fn second_type_invitation_needs_the_right_password() {
     assert_eq!(
@@ -184,6 +185,36 @@ fn utf16_invitation_file_is_parsed_like_its_text() {
         Invitation::parse_bytes(&[0xFF, 0xFE, 0x3C], None),
         Err(InvitationError::InvalidEncoding)
     );
+}
+
+// oracle: mutant guard against the tickets, the PassStub or the session identifier reaching Debug output
+#[test]
+fn invitation_debug_output_hides_secrets() {
+    let first = Invitation::parse(samples::INCIDENT_FILE_TYPE1, None).unwrap();
+    let second = Invitation::parse(samples::INCIDENT_FILE_TYPE2, Some(TYPE2_PASSWORD)).unwrap();
+    for invitation in [first, second] {
+        let debug = format!("{invitation:?}");
+        assert!(debug.contains("username: "));
+        for field in [
+            "rc_ticket: ",
+            "lh_ticket",
+            "pass_stub",
+            "connection_string2",
+            "ra_session_id",
+        ] {
+            assert!(!debug.contains(field), "{field} is shown");
+        }
+        let secrets = [
+            invitation.rc_ticket.as_deref(),
+            invitation.lh_ticket.as_deref(),
+            invitation.pass_stub.as_deref(),
+            invitation.connection_string2.as_deref(),
+            Some(invitation.ra_session_id.as_str()),
+        ];
+        for secret in secrets.into_iter().flatten().filter(|secret| !secret.is_empty()) {
+            assert!(!debug.contains(secret), "{secret} is shown");
+        }
+    }
 }
 
 // oracle: mutant guard against unterminated references making attribute unescaping quadratic
@@ -273,6 +304,8 @@ fn malformed_connection_string_1_is_rejected(#[case] value: &str) {
     ));
 }
 
+// oracle: FreeRDP freerdp_assistance_parse_address_list (empty entries skipped); mutant guard against splitting an IPv6
+// host at its first colon, as FreeRDP does
 #[test]
 fn connection_string_1_skips_empty_addresses_and_splits_at_the_last_colon() {
     let parsed = ConnectionString1::parse("65538,1,;fe80::1:3389;;h:1,*,I,*,*,K").unwrap();
@@ -327,6 +360,7 @@ fn expert_blob_is_built_as_freerdp_does() {
     assert_eq!(build_expert_blob("", ""), "5;NAME=5;PASS=");
 }
 
+// oracle: spec MS-RA §2.2.1.11 (each property pair is prefixed with its length in characters, including "=")
 #[rstest]
 #[case::missing_separator("9NAME=John")]
 #[case::bad_length("x;NAME=John")]
@@ -339,6 +373,7 @@ fn malformed_expert_blob_is_rejected(#[case] blob: &str) {
     ));
 }
 
+// oracle: property round-trip (hex_decode inverts hex_encode); mutant guard against odd lengths and non-hex digits
 #[test]
 fn hex_round_trips_and_rejects_bad_digits() {
     assert_eq!(hex_encode(&[0x00, 0xAB, 0x7F]), "00AB7F");

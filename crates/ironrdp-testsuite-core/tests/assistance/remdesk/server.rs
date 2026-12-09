@@ -6,7 +6,7 @@ use ironrdp_assistance::remdesk::{
 };
 use ironrdp_svc::{SvcMessage, SvcProcessor as _};
 
-use super::{ctl_bytes, decoded_ctl};
+use super::{ctl_bytes, decoded_ctl, with_header};
 use crate::assistance::{TYPE1_PASSWORD, TYPE2_PASSWORD, assert_show_protocol, samples};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,6 +266,23 @@ fn server_messages_carry_show_protocol() {
     assert_eq!(assert_show_protocol(server.disconnect().into()), 1);
 }
 
+// oracle: spec MS-RA §2.2.1.3 (msgType values); mutant guard against malformed packets being dropped or changing state
+#[test]
+fn malformed_packet_fails_and_unknown_message_is_skipped() {
+    let judge = Judge::default();
+    let mut server = started(&judge);
+
+    assert!(server.process(&[0x0E, 0x00, 0x00]).is_err());
+    assert!(
+        server
+            .process(&with_header(&[0x0D, 0x00, 0x00, 0x00]))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(server.protocol_version(), None);
+    assert!(judge.events.take().is_empty());
+}
+
 // oracle: spec MS-RA §3.4.5 (SAFERROR_INCOMPATIBLEVERSION returned to the expert)
 #[test]
 fn incompatible_version_is_refused() {
@@ -383,7 +400,7 @@ fn run_session(document: &str, password: &'static str, expert_password: &str) ->
         pass_stub: invitation.pass_stub.clone().unwrap(),
         connection_string: invitation.ra_connection_string().unwrap().to_owned(),
     }));
-    let config = RemdeskClientConfig::from_invitation(&invitation, expert_password, "Expert").unwrap();
+    let config = RemdeskClientConfig::from_invitation(&invitation, expert_password, "Expert".to_owned()).unwrap();
     let mut client = RemdeskClient::new(config, Box::new(super::Recorder::<()>::default()));
     exchange(&mut server, &mut client);
     (server, client)

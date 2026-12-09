@@ -26,6 +26,7 @@ aes = "0.9"
 cbc = { version = "0.2", features = ["alloc"] }
 md5 = { package = "md-5", version = "0.10", default-features = false }
 sha1 = { version = "0.11", default-features = false }
+rc4 = "0.2"
 
 [lints]
 workspace = true

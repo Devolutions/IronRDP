@@ -13,41 +13,15 @@ const AES_128_KEY_SIZE: usize = 16;
 const AES_BLOCK_SIZE: usize = 16;
 const CRYPT_DERIVE_KEY_PAD_SIZE: usize = 64;
 
-/// RC4 stream cipher, which the PassStub encryption uses.
-pub(crate) struct Rc4 {
-    i: u8,
-    j: u8,
-    state: [u8; 256],
-}
+/// Applies RC4 with a 16-byte key, as the PassStub encryption does.
+pub(crate) fn rc4(key: &[u8; 16], data: &[u8]) -> Vec<u8> {
+    use rc4::{KeyInit as _, StreamCipher as _};
 
-impl Rc4 {
-    pub(crate) fn new(key: &[u8]) -> Self {
-        let mut state = [0u8; 256];
-        for (slot, value) in state.iter_mut().zip(0u8..=u8::MAX) {
-            *slot = value;
-        }
-        if !key.is_empty() {
-            let mut j = 0u8;
-            for i in 0..state.len() {
-                j = j.wrapping_add(state[i]).wrapping_add(key[i % key.len()]);
-                state.swap(i, usize::from(j));
-            }
-        }
-        Self { i: 0, j: 0, state }
-    }
-
-    pub(crate) fn process(&mut self, input: &[u8]) -> Vec<u8> {
-        input
-            .iter()
-            .map(|byte| {
-                self.i = self.i.wrapping_add(1);
-                self.j = self.j.wrapping_add(self.state[usize::from(self.i)]);
-                self.state.swap(usize::from(self.i), usize::from(self.j));
-                let index = self.state[usize::from(self.i)].wrapping_add(self.state[usize::from(self.j)]);
-                byte ^ self.state[usize::from(index)]
-            })
-            .collect()
-    }
+    let mut output = data.to_vec();
+    rc4::Rc4::new_from_slice(key)
+        .expect("RC4 accepts keys of 1 to 256 bytes")
+        .apply_keystream(&mut output);
+    output
 }
 
 /// UTF-16LE bytes of `value`, without a terminator, as Windows hashes and encrypts strings.

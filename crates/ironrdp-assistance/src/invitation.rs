@@ -97,7 +97,7 @@ pub enum InvitationKind {
 }
 
 /// Parsed Remote Assistance invitation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Invitation {
     pub kind: InvitationKind,
     /// `USERNAME`: the novice's user name.
@@ -130,6 +130,24 @@ pub struct Invitation {
     pub websocket_uris: Vec<String>,
 }
 
+impl fmt::Debug for Invitation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The tickets, the PassStub and the session identifier are secrets, as for `RemdeskClientConfig`.
+        f.debug_struct("Invitation")
+            .field("kind", &self.kind)
+            .field("username", &self.username)
+            .field("rc_ticket_encrypted", &self.rc_ticket_encrypted)
+            .field("dt_start", &self.dt_start)
+            .field("dt_length", &self.dt_length)
+            .field("low_speed", &self.low_speed)
+            .field("ra_specific_params", &self.ra_specific_params)
+            .field("ra_specific_params2", &self.ra_specific_params2)
+            .field("addresses", &self.addresses)
+            .field("websocket_uris", &self.websocket_uris)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Invitation {
     /// Parses an invitation document.
     ///
@@ -145,7 +163,20 @@ impl Invitation {
         let connection_string2 = e.raw.to_owned();
         let parsed = ConnectionString2::parse(&connection_string2)?;
         Ok(Self {
-            kind: InvitationKind::ConnectionString2,
+            connection_string2: Some(connection_string2),
+            ra_session_id: parsed.session_id,
+            ra_specific_params: parsed.key_hash,
+            ra_specific_params2: parsed.key_hash2,
+            addresses: parsed.addresses,
+            websocket_uris: parsed.websocket_uris,
+            ..Self::empty(InvitationKind::ConnectionString2)
+        })
+    }
+
+    /// An invitation of `kind` whose other fields are empty, for the parsers to fill in.
+    fn empty(kind: InvitationKind) -> Self {
+        Self {
+            kind,
             username: None,
             rc_ticket: None,
             rc_ticket_encrypted: false,
@@ -154,13 +185,13 @@ impl Invitation {
             dt_start: None,
             dt_length: None,
             low_speed: false,
-            connection_string2: Some(connection_string2),
-            ra_session_id: parsed.session_id,
-            ra_specific_params: parsed.key_hash,
-            ra_specific_params2: parsed.key_hash2,
-            addresses: parsed.addresses,
-            websocket_uris: parsed.websocket_uris,
-        })
+            connection_string2: None,
+            ra_session_id: String::new(),
+            ra_specific_params: None,
+            ra_specific_params2: None,
+            addresses: Vec::new(),
+            websocket_uris: Vec::new(),
+        }
     }
 
     /// Parses an invitation file's bytes, which Windows writes as UTF-16LE with a byte order mark.
@@ -197,12 +228,12 @@ impl Invitation {
         let lh_ticket = owned("LHTICKET");
         let rc_ticket = owned("RCTICKET");
 
+        let kind = if lh_ticket.is_some() {
+            InvitationKind::Type2
+        } else {
+            InvitationKind::Type1
+        };
         let mut invitation = Self {
-            kind: if lh_ticket.is_some() {
-                InvitationKind::Type2
-            } else {
-                InvitationKind::Type1
-            },
             username: owned("USERNAME"),
             rc_ticket,
             rc_ticket_encrypted: flag("RCTICKETENCRYPTED"),
@@ -211,12 +242,7 @@ impl Invitation {
             dt_start: number("DtStart")?,
             dt_length: number("DtLength")?,
             low_speed: flag("L"),
-            connection_string2: None,
-            ra_session_id: String::new(),
-            ra_specific_params: None,
-            ra_specific_params2: None,
-            addresses: Vec::new(),
-            websocket_uris: Vec::new(),
+            ..Self::empty(kind)
         };
 
         if let Some(lh_ticket) = &invitation.lh_ticket {
@@ -419,14 +445,14 @@ pub fn encrypt_pass_stub(password: &str, pass_stub: &str) -> Vec<u8> {
     plaintext.extend_from_slice(&length.to_le_bytes());
     plaintext.extend_from_slice(&pass_stub);
 
-    crypto::Rc4::new(&crypto::md5(&crypto::utf16le_bytes(password))).process(&plaintext)
+    crypto::rc4(&crypto::md5(&crypto::utf16le_bytes(password)), &plaintext)
 }
 
 /// Decrypts an encrypted PassStub, as a novice does to check an expert's `REMOTEDESKTOP_EXPERT_ON_VISTA` or `PASS` property.
 ///
 /// Fails with [`InvitationError::DecryptionFailed`] when the embedded length does not match, which a wrong password causes.
 pub fn decrypt_pass_stub(password: &str, encrypted: &[u8]) -> InvitationResult<String> {
-    let plaintext = crypto::Rc4::new(&crypto::md5(&crypto::utf16le_bytes(password))).process(encrypted);
+    let plaintext = crypto::rc4(&crypto::md5(&crypto::utf16le_bytes(password)), encrypted);
     let (length, pass_stub) = plaintext
         .split_first_chunk::<PASS_STUB_LENGTH_SIZE>()
         .ok_or(InvitationError::DecryptionFailed)?;
@@ -532,6 +558,15 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 
 /// Decodes hexadecimal of either case.
 pub fn hex_decode(hex: &str) -> InvitationResult<Vec<u8>> {
+    let bytes = hex.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return Err(InvitationError::InvalidHex);
+    }
+    return bytes
+        .chunks_exact(2)
+        .map(|pair| Ok((digit(pair[0])? << 4) | digit(pair[1])?))
+        .collect();
+
     fn digit(byte: u8) -> InvitationResult<u8> {
         match byte {
             b'0'..=b'9' => Ok(byte - b'0'),
@@ -540,15 +575,6 @@ pub fn hex_decode(hex: &str) -> InvitationResult<Vec<u8>> {
             _ => Err(InvitationError::InvalidHex),
         }
     }
-
-    let bytes = hex.as_bytes();
-    if !bytes.len().is_multiple_of(2) {
-        return Err(InvitationError::InvalidHex);
-    }
-    bytes
-        .chunks_exact(2)
-        .map(|pair| Ok((digit(pair[0])? << 4) | digit(pair[1])?))
-        .collect()
 }
 
 fn decode_utf16(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> Option<String> {
@@ -648,7 +674,7 @@ fn find_element<'a>(input: &'a str, name: &str) -> InvitationResult<Option<Eleme
     let tag_end = tag_end.ok_or(InvitationError::MalformedXml("unterminated start tag"))?;
 
     let malformed = || InvitationError::MalformedXml("element boundary inside a character");
-    if tag_end > name_end && bytes.get(tag_end - 1) == Some(&b'/') {
+    if name_end < tag_end && bytes.get(tag_end - 1) == Some(&b'/') {
         let end = tag_end + 1;
         return Ok(Some(Element {
             raw: input.get(start..end).ok_or_else(malformed)?,

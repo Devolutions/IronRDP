@@ -4,24 +4,7 @@ use ironrdp_core::{decode, encode_vec};
 use proptest::prelude::*;
 use rstest::rstest;
 
-/// `REMOTEDESKTOP_CHANNELBUFHEADER` and `ChannelName` of an `RC_CTL` packet whose data is `data_len` bytes.
-fn rc_ctl_header(data_len: u8) -> Vec<u8> {
-    let mut header = vec![
-        0x0E, 0x00, 0x00, 0x00, // ChannelNameLen: 14 bytes
-        data_len, 0x00, 0x00, 0x00, // DataLen
-    ];
-    // ChannelName: "RC_CTL" and its null terminator, in UTF-16LE
-    header.extend_from_slice(&[
-        0x52, 0x00, 0x43, 0x00, 0x5F, 0x00, 0x43, 0x00, 0x54, 0x00, 0x4C, 0x00, 0x00, 0x00,
-    ]);
-    header
-}
-
-fn with_header(data: &[u8]) -> Vec<u8> {
-    let mut bytes = rc_ctl_header(u8::try_from(data.len()).unwrap());
-    bytes.extend_from_slice(data);
-    bytes
-}
+use super::{rc_ctl_header, with_header};
 
 // oracle: spec MS-RA §2.2.1.1, §2.2.1.2, §2.2.1.8; FreeRDP REMDESK_CHANNEL_CTL_SIZE (22) + DataLength (12)
 #[test]
@@ -162,6 +145,7 @@ fn malformed_packet_is_rejected(#[case] bytes: Vec<u8>) {
     assert!(decode::<RemdeskPdu>(&bytes).is_err());
 }
 
+// oracle: spec MS-RA §2.2.1.2 (ChannelName is null-terminated, at most 64 bytes)
 #[test]
 fn unencodable_packets_are_refused() {
     let long_name = RemdeskPdu::Other(OtherChannelPacket {
