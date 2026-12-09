@@ -356,8 +356,14 @@ pub fn progressive_quantize(coefficients: &mut [i16], prog_quant: &ComponentCode
 /// Release builds clamp a sample outside it.
 /// The transform then stays within 9 * 128 * 16 = 18432 at the 12.4 precision it runs at, and past about 227 it would
 /// overflow an `i16`.
-/// The level-1 low band's corner is the largest value it stores, at 9 times the sample range, and the low bands of
-/// levels 2 and 3 stay under 5 times the sample range.
+/// The level-1 low band's corner is the largest value the transform works on, at 9 times the sample range, but it is
+/// not stored: the coefficients that are stored stay under 3.6 times the sample range, which is 3.6 * 128 * 16 = 7373
+/// at 12.4 and 29491 at the finest quantization, where each is scaled by 4.
+///
+/// In reduce-extrapolate mode the transform runs on 12.4 samples, and `base_quant` is raised by the same four bits so
+/// that the base quantization drops them again.
+/// The coefficients an upgrade pass takes ([`encode_upgrade_pass`]) have to come out of that same conversion and base
+/// quantization.
 ///
 /// # Arguments
 /// - `coefficients`: spatial-domain coefficients (4096 i16, modified in-place)
@@ -484,7 +490,10 @@ fn quantize_component_ccq(coefficients: &mut [i16], quant: &ComponentCodecQuant,
 /// non-zero DAS positions) representing the refinement.
 ///
 /// # Arguments
-/// - `coefficients`: current full-resolution DWT coefficients for this component
+/// - `coefficients`: current full-resolution DWT coefficients for this component, base-quantized; in
+///   reduce-extrapolate mode they come out of the 12.4 conversion and the raised base quantization of
+///   [`encode_first_pass`], which this crate doesn't expose on its own yet, so no caller in the repository drives an
+///   upgrade pass in that mode
 /// - `prev_coefficients`: coefficients as reconstructed from the previous pass
 /// - `prev_prog_quant`: BitPos values from the previous pass
 /// - `curr_prog_quant`: BitPos values for this upgrade pass

@@ -82,9 +82,10 @@ const fn uniform_quant(value: u8) -> ComponentCodecQuant {
 
 #[test]
 fn the_reduce_extrapolate_forward_transform_keeps_the_halves_of_its_lifting_steps() {
-    // oracle: spec MS-RDPRFX §3.1.8.1.4, MS-RDPRFX §4.2.4.3, MS-RDPEGFX §3.2.8.1.2.2 and MS-RDPRFX §3.1.8.1.5 (Figure 6
-    // with its floors taken at 1/16, the 12.4 precision §4.2.4.3 gives RDP 8.1, the 65th sample extrapolated, and a
-    // scale of 1/2 that doubles each coefficient before it's rounded).
+    // oracle: spec MS-RDPRFX §3.1.8.1.4 (the lifting steps of Figure 6, with their floors taken at 1/16)
+    // oracle: spec MS-RDPRFX §4.2.4.3 (12.4 fixed point, the precision it gives RDP 8.1)
+    // oracle: spec MS-RDPEGFX §3.2.8.1.2.2 (the 65th sample, extrapolated)
+    // oracle: spec MS-RDPRFX §3.1.8.1.5 (a scale of 1/2 doubles each coefficient before it's rounded)
     //
     // Every value the lifting steps compute on this tile, the inner averages included, is a multiple of 1/16, so the
     // floors drop nothing and the values below are exact, as MS-RDPEGFX §3.2.8.1.2.2 derives H32 with exact weights.
@@ -251,10 +252,11 @@ fn colour_conversion_stays_within_the_range_the_reduce_extrapolate_transform_ass
     }
 }
 
-// oracle: reference real_reduce_extrapolate_dwt, with MS-RDPEGFX §2.2.4.2.1.5.2 (a quantization value may be 0) and
-// MS-RDPRFX §3.1.8.1.5 (a value of 0 scales each coefficient by 2^6). Read back at scale 1, the wire values are the
-// exact transform times 64 to within a quarter of a whole coefficient at the original scale, and none saturates.
-// Decoded with the same table, which divides the 64 back out, they are the nearest whole coefficients.
+// oracle: reference real_reduce_extrapolate_dwt (read back at scale 1, the wire values are the exact transform times 64
+// to within a quarter of a whole coefficient at the original scale, and decoded with the same table, which divides
+// the 64 back out, they are the nearest whole coefficients)
+// oracle: spec MS-RDPEGFX §2.2.4.2.1.5.2 (a quantization value may be 0)
+// oracle: spec MS-RDPRFX §3.1.8.1.5 (a value of 0 scales each coefficient by 2^6)
 #[test]
 fn a_full_contrast_tile_corner_at_the_finest_quantization_doesnt_saturate() {
     let corner = full_contrast_corner();
@@ -277,4 +279,30 @@ fn a_full_contrast_tile_corner_at_the_finest_quantization_doesnt_saturate() {
     }
 
     assert_nearest_whole(&decode_reduce_extrapolate(&encoded, &uniform_quant(0)), &reference);
+}
+
+// oracle: reference real_reduce_extrapolate_dwt (the transform is linear, so the absolute responses of the 4096 unit
+// impulses sum, for each coefficient, to the most it can reach with samples in -128..=128, at the sign pattern of its
+// responses; no other tile can go further)
+// oracle: spec MS-RDPRFX §3.1.8.1.5 (a value of 0 scales each coefficient by 2^6, where the 12.4 transform carries 2^4)
+#[test]
+fn no_tile_in_range_can_saturate_the_finest_quantization() {
+    let mut reach = vec![0.0f64; 4096];
+    for position in 0..4096 {
+        let impulse: [i16; 4096] = core::array::from_fn(|index| i16::from(index == position));
+        for (total, response) in reach.iter_mut().zip(real_reduce_extrapolate_dwt(&impulse)) {
+            *total += response.abs();
+        }
+    }
+    let largest = reach.iter().copied().fold(0.0, f64::max);
+
+    // Stored at the finest quantization a coefficient is 64 times what it is at whole precision. The production
+    // transform floors at 1/16 in its lifting steps, so it differs from the real one by a few 1/16ths, far under the
+    // headroom asked for here.
+    let stored = largest * 128.0 * 64.0;
+    assert!(largest < 3.6, "a coefficient reaches {largest} times the sample range");
+    assert!(
+        stored < f64::from(i16::MAX) - 1024.0,
+        "a coefficient reaches {stored} at the finest quantization"
+    );
 }
