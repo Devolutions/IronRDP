@@ -19,6 +19,7 @@ use ironrdp_pdu::rdp::client_info::CompressionType;
 use ironrdp_pdu::rdp::headers::ShareDataPdu;
 use ironrdp_pdu::rdp::multitransport::{MultitransportRequestPdu, MultitransportResponsePdu};
 use ironrdp_pdu::rdp::refresh_rectangle::RefreshRectanglePdu;
+use ironrdp_pdu::rdp::server_notifications::{KeyboardIndicators, PlaySoundPdu, SetKeyboardImeStatusPdu, StatusCode};
 use ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu;
 use ironrdp_pdu::rdp::session_info::{LogonErrorsInfo, ServerAutoReconnect};
 use ironrdp_pdu::rdp::suppress_output::SuppressOutputPdu;
@@ -1112,6 +1113,29 @@ pub enum ActiveStageOutput {
     /// The consumer should close the connection and reconnect to the target it describes, as for
     /// `ConnectionOutcome::Redirected` during the connection sequence.
     ServerRedirection(Box<ServerRedirectionPdu>),
+    /// The toggle keys that are on in the session, from a Set Keyboard Indicators PDU
+    /// ([\[MS-RDPBCGR\] 2.2.8.2.1.1]).
+    ///
+    /// A client that mirrors the remote lock keys can update its local keyboard LEDs or toggle
+    /// state from it.
+    ///
+    /// [\[MS-RDPBCGR\] 2.2.8.2.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/0d335d85-0bb7-4694-a58d-8ddefb447dab
+    KeyboardIndicators(KeyboardIndicators),
+    /// The state of the session's Input Method Editor, from a Set Keyboard IME Status PDU
+    /// ([\[MS-RDPBCGR\] 2.2.8.2.2.1]).
+    ///
+    /// [\[MS-RDPBCGR\] 2.2.8.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/969d80fd-7ae0-4123-89a5-b5e53204d0df
+    KeyboardImeStatus(SetKeyboardImeStatusPdu),
+    /// The server asks the client to beep, with a Play Sound PDU ([\[MS-RDPBCGR\] 2.2.9.1.1.5.1]).
+    ///
+    /// [\[MS-RDPBCGR\] 2.2.9.1.1.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/4c1683b2-3a92-4319-8f7e-2318b3546c02
+    PlaySound(PlaySoundPdu),
+    /// Progress of a broker preparing the session, from a Status Info PDU ([\[MS-RDPBCGR\] 2.2.5.2]).
+    ///
+    /// [`StatusCode::description`] gives a short text for the known codes.
+    ///
+    /// [\[MS-RDPBCGR\] 2.2.5.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/21cda270-0923-4302-898a-1b89f4c4904d
+    ServerStatus(StatusCode),
 }
 
 impl TryFrom<x224::ProcessorOutput> for ActiveStageOutput {
@@ -1142,6 +1166,10 @@ impl TryFrom<x224::ProcessorOutput> for ActiveStageOutput {
             x224::ProcessorOutput::AutoReconnectFailed => Ok(Self::AutoReconnectFailed),
             x224::ProcessorOutput::MonitorLayout(monitors) => Ok(Self::MonitorLayout(monitors)),
             x224::ProcessorOutput::ServerRedirection(redirection) => Ok(Self::ServerRedirection(redirection)),
+            x224::ProcessorOutput::KeyboardIndicators(indicators) => Ok(Self::KeyboardIndicators(indicators)),
+            x224::ProcessorOutput::KeyboardImeStatus(status) => Ok(Self::KeyboardImeStatus(status)),
+            x224::ProcessorOutput::PlaySound(sound) => Ok(Self::PlaySound(sound)),
+            x224::ProcessorOutput::ServerStatus(status) => Ok(Self::ServerStatus(status)),
             // GraphicsUpdate and PointerUpdate are consumed in ActiveStage::process()
             // before reaching this conversion.
             x224::ProcessorOutput::GraphicsUpdate(_) | x224::ProcessorOutput::PointerUpdate(_) => Err(

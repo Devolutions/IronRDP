@@ -15,6 +15,7 @@ mod rdp;
 mod rdstls;
 mod rfx;
 mod server_license;
+mod server_notifications;
 mod server_redirection;
 mod slow_path;
 mod window;
