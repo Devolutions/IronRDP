@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use ironrdp_server_session::AutoDetectMeasurement;
 pub use ironrdp_server_session::autodetect::{AutoDetectManager, AutoDetectOutcome, RttSnapshot};
+use tracing::warn;
 
 /// The latest auto-detect measurements of one connection, written by the server
 /// as they arrive.
@@ -91,6 +92,7 @@ impl AutoDetectHandles {
                     .store(bandwidth_kbps.unwrap_or(u32::MAX), Ordering::Relaxed);
                 self.bandwidth_generation.fetch_add(1, Ordering::Release);
             }
+            measurement => warn!(?measurement, "Unhandled auto-detect measurement"),
         }
     }
 }

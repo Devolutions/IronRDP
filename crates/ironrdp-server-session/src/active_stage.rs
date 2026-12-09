@@ -287,6 +287,7 @@ impl ServerActiveStage {
 
 /// What processing client data asks the caller to do.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ServerActiveStageOutput {
     Keyboard(KeyboardEvent),
     /// Mouse input from whichever input path owns the mouse.
@@ -333,6 +334,7 @@ pub enum ServerActiveStageOutput {
 
 /// A measurement completed by a client auto-detect response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AutoDetectMeasurement {
     /// An RTT Measure Response matched a pending probe.
     Rtt {

@@ -6365,6 +6365,7 @@ impl RdpServer {
                 }
                 ServerActiveStageOutput::AutoDetect(measurement) => conn.display.autodetect.publish(measurement),
                 ServerActiveStageOutput::Disconnect => return Ok(true),
+                output => warn!(?output, "Unhandled session output"),
             }
         }
         Ok(false)
