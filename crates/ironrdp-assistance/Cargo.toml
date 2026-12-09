@@ -1,0 +1,31 @@
+[package]
+name = "ironrdp-assistance"
+version = "0.1.0"
+readme = "README.md"
+description = "Remote Assistance channels and invitations as described in MS-RA, MS-RAI and MS-RDPEMC"
+edition.workspace = true
+rust-version = "1.94"
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+doctest = false
+test = false
+
+[dependencies]
+bitflags = "2.11" # public
+ironrdp-core = { version = "0.3.1", path = "../ironrdp-core", features = ["alloc"] } # public
+ironrdp-pdu = { version = "0.11.0", path = "../ironrdp-pdu", features = ["alloc"] } # public
+ironrdp-svc = { version = "0.10.0", path = "../ironrdp-svc" } # public
+tracing = { version = "0.1", default-features = false, features = ["log"] }
+aes = "0.9"
+cbc = { version = "0.2", features = ["alloc"] }
+md5 = { package = "md-5", version = "0.10", default-features = false }
+sha1 = { version = "0.11", default-features = false }
+
+[lints]
+workspace = true

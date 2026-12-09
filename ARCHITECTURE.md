@@ -189,6 +189,11 @@ The Windows backend lives in [`crates/ironrdp-rdpewa-native`](./crates/ironrdp-r
 Authentication-redirection dynamic channel framing, borrowed DER inner-packet codecs, portable NDR wire profiles, and an encrypted-payload backend boundary as described in MS-RDPEAR.
 The crate performs no authentication or I/O and does not enable Remote Credential Guard by itself.
 
+#### [`crates/ironrdp-assistance`](./crates/ironrdp-assistance)
+
+Remote Assistance building blocks: the session-initialization channel (`remdesk`, MS-RA) with its expert (client) and novice (server) processors, the multiparty channel (`encomsp`, MS-RDPEMC) with its client and server processors, and parsing of `.msrcincident` invitations with LHTICKET decryption and PassStub encryption (MS-RAI, following FreeRDP).
+The crate takes invitation text and passwords from its caller, has handlers judge credentials and report outcomes, and performs no I/O.
+
 #### [`crates/ironrdp-connector`](./crates/ironrdp-connector)
 
 State machines to drive an RDP connection sequence.
