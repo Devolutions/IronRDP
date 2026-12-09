@@ -116,6 +116,19 @@ pub struct Model {
     /// What the frame given to [`Model::compose_into`] was last composed for: desktop size, generation and active
     /// tab. Any change recomposes the whole frame.
     composed: Option<(u32, u32, u64, i32)>,
+    chrome_stats: ChromeStats,
+}
+
+/// How often the chrome was drawn into a frame since the model was made, and what that changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChromeStats {
+    /// Draws of the chrome into a frame, full or incremental.
+    pub renders: u64,
+    /// Draws that changed pixels.
+    pub damaged_renders: u64,
+    /// Rectangles those draws changed, and their area in pixels.
+    pub rects: u64,
+    pub pixels: u64,
 }
 
 /// Where a press of the primary button went.
@@ -150,6 +163,7 @@ impl Model {
             spinner: 0,
             press: Press::Released,
             damage: Damage::default(),
+            chrome_stats: ChromeStats::default(),
             composed: None,
         };
         model.new_tab("about:blank")?;
@@ -587,15 +601,14 @@ impl Model {
     }
 
     /// Advances the loading indicators to `elapsed`, measured from any fixed start, and returns whether the chrome
-    /// changed.
+    /// changed. With nothing loading, no indicator shows, so nothing changes.
     pub fn animate(&mut self, elapsed: Duration) -> bool {
-        let step = if self.tabs.iter().any(|tab| tab.loading) {
-            let steps = u128::from(chrome::SPINNER_STEPS);
-            // The remainder is below the step count, so it fits in u32.
-            (elapsed.as_millis() / SPINNER_STEP.as_millis() % steps) as u32
-        } else {
-            0
-        };
+        if !self.tabs.iter().any(|tab| tab.loading) {
+            return false;
+        }
+        let steps = u128::from(chrome::SPINNER_STEPS);
+        // The remainder is below the step count, so it fits in u32.
+        let step = (elapsed.as_millis() / SPINNER_STEP.as_millis() % steps) as u32;
         let changed = step != self.spinner;
         self.spinner = step;
         changed
@@ -902,7 +915,28 @@ impl Model {
                     .map(|area| rect(area, top)),
             );
         }
+        let stats = &mut self.chrome_stats;
+        stats.renders += 1;
+        if !changed.is_empty() {
+            stats.damaged_renders += 1;
+            stats.rects += changed.len() as u64;
+            stats.pixels += changed
+                .iter()
+                .map(|rect| u64::from(rect.width) * u64::from(rect.height))
+                .sum::<u64>();
+        }
         changed
+    }
+
+    /// How long until the chrome changes on its own, such as a blinking caret or a running transition: compose again
+    /// once it is due. `None` when nothing is scheduled, as on an idle desktop.
+    pub fn chrome_wakeup(&self) -> Option<Duration> {
+        self.chrome.next_wakeup()
+    }
+
+    /// How often the chrome was drawn, and what that changed.
+    pub fn chrome_stats(&self) -> ChromeStats {
+        self.chrome_stats
     }
 
     /// Composes the active tab's view and popup into `rect` of the content area of `frame`.

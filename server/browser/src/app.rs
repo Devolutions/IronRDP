@@ -804,6 +804,10 @@ fn run_browser(
     let mut tab_cursors: BTreeMap<i32, CursorShape> = BTreeMap::new();
     let mut dirty = true;
     let start = Instant::now();
+    // IRONRDP_BROWSER_CHROME_STATS logs what composition did every few seconds, to check that an idle desktop sends
+    // nothing.
+    let stats = std::env::var_os("IRONRDP_BROWSER_CHROME_STATS").is_some();
+    let (mut stats_at, mut composes, mut frames_sent) = (Instant::now(), 0_u64, 0_u64);
     while !stop.load(Ordering::Acquire) {
         #[cfg(windows)]
         if STARTUP_INTERRUPT.load(Ordering::Acquire) {
@@ -992,6 +996,9 @@ fn run_browser(
             popup_positions.clear();
         }
         dirty |= model.animate(start.elapsed());
+        // The chrome's own timers and animations change it without an event.
+        let wakeup = model.chrome_wakeup();
+        dirty |= wakeup == Some(Duration::ZERO);
         if dirty {
             // Composition is incremental, so every change goes out as soon as it lands: the encoder thread takes
             // whatever accumulated while it was busy with the previous frame.
@@ -1001,6 +1008,8 @@ fn run_browser(
             let composing = Instant::now();
             let changed = model.compose_into(&mut state.pixels);
             crate::stats::compose(changed.iter().map(|rect| rect.area()).sum(), composing.elapsed());
+            composes += 1;
+            frames_sent += u64::from(!changed.is_empty());
             if !changed.is_empty() {
                 state.width = width;
                 state.height = height;
@@ -1013,9 +1022,24 @@ fn run_browser(
             }
             dirty = false;
         }
+        if stats && stats_at.elapsed() >= Duration::from_secs(5) {
+            let chrome = model.chrome_stats();
+            tracing::info!(
+                composes,
+                frames_sent,
+                chrome_renders = chrome.renders,
+                chrome_damaged = chrome.damaged_renders,
+                chrome_rects = chrome.rects,
+                chrome_pixels = chrome.pixels,
+                "Composition stats"
+            );
+            stats_at = Instant::now();
+        }
         // CEF asks for its message loop to run when it has work, and the RDP side wakes the thread for each command.
         // Everything else polled here, such as clipboard and location changes, waits at most a frame at 30 Hz.
-        pump.wait(Duration::from_millis(33));
+        pump.wait(wakeup.map_or(Duration::from_millis(33), |due| {
+            due.clamp(Duration::from_millis(1), Duration::from_millis(33))
+        }));
     }
     Ok(())
 }

@@ -76,6 +76,7 @@ try {
     $policy = "server/browser/target/debug/rdpdr-policy-fixture$exe"
     $all = [ordered]@{
         'e2e' = @('e2e.py', '--server-bin', $server, '--agent', $agent)
+        'idle' = @('idle.py', '--server-bin', $server, '--agent', $agent)
         'clipboard' = @('clipboard.py', '--server-bin', $server, '--agent', $agent, '--with-downloads')
         'downloads' = @('downloads.py', '--server-bin', $server, '--agent', $agent)
         'devices-permission' = @('devices.py', '--server-bin', $server, '--agent', $agent, '--permission-only')
