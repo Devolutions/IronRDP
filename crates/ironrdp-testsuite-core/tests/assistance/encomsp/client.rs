@@ -9,9 +9,11 @@ use ironrdp_assistance::encomsp::pdu::{
     WindowRegionUpdatePdu, WindowRemovedPdu,
 };
 use ironrdp_core::encode_vec;
+use ironrdp_pdu::gcc::ChannelOptions;
 use ironrdp_svc::{StaticVirtualChannel, SvcProcessor as _};
 
 use super::{decoded, unicode};
+use crate::assistance::assert_show_protocol;
 
 /// Handler that records every notification, shared between clones.
 #[derive(Debug, Clone, Default)]
@@ -223,6 +225,20 @@ fn malformed_message_reports_nothing() {
 fn assert_requested(messages: EncomspClientMessages, flags: ControlLevelFlags, participant_id: u32) {
     let expected: Vec<EncomspOrder> = vec![ChangeParticipantControlLevelPdu { flags, participant_id }.into()];
     assert_eq!(decoded(&Vec::from(messages)), [expected]);
+}
+
+// oracle: reference FreeRDP encomsp_main.c (channel options) and spec MS-RDPBCGR §3.1.5.2.1
+#[test]
+fn client_defines_the_channel_and_marks_its_messages_as_freerdp_does() {
+    let (client, _recorder) = client();
+    assert_eq!(
+        client.channel_options(),
+        ChannelOptions::INITIALIZED
+            | ChannelOptions::ENCRYPT_RDP
+            | ChannelOptions::COMPRESS_RDP
+            | ChannelOptions::SHOW_PROTOCOL
+    );
+    assert_eq!(assert_show_protocol(client.request_control().into()), 1);
 }
 
 // oracle: mutant guard against a request naming a participant the sharing manager has not assigned

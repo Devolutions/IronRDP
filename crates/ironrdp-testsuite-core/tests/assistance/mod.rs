@@ -3,6 +3,21 @@ mod invitation;
 mod remdesk;
 mod samples;
 
+use ironrdp_core::decode;
+use ironrdp_pdu::rdp::vc::{ChannelControlFlags, ChannelPduHeader};
+use ironrdp_svc::{StaticVirtualChannel, SvcMessage};
+
+/// Chunks `messages` as a static channel sends them, asserts that every chunk carries `CHANNEL_FLAG_SHOW_PROTOCOL`, and
+/// returns the number of chunks.
+fn assert_show_protocol(messages: Vec<SvcMessage>) -> usize {
+    let chunks = StaticVirtualChannel::chunkify(messages).expect("chunk messages");
+    for chunk in &chunks {
+        let header = decode::<ChannelPduHeader>(chunk.filled()).expect("decode channel header");
+        assert!(header.flags.contains(ChannelControlFlags::FLAG_SHOW_PROTOCOL));
+    }
+    chunks.len()
+}
+
 /// FreeRDP's sample invitation password for [`samples::INCIDENT_FILE_TYPE1`].
 const TYPE1_PASSWORD: &str = "Password1";
 /// The PassStub of [`samples::INCIDENT_FILE_TYPE1`] encrypted with [`TYPE1_PASSWORD`], as FreeRDP's test expects.

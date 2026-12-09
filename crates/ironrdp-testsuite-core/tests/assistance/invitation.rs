@@ -186,6 +186,17 @@ fn utf16_invitation_file_is_parsed_like_its_text() {
     );
 }
 
+// oracle: mutant guard against unterminated references making attribute unescaping quadratic
+#[test]
+fn many_unterminated_references_are_kept_as_written() {
+    let pass_stub = format!("{}&amp;", "&".repeat(100_000));
+    let document = format!(
+        r#"<UPLOADINFO TYPE="Escalated"><UPLOADDATA RCTICKET="65538,1,host:3389,*,ID,*,*,KH" PassStub="{pass_stub}" /></UPLOADINFO>"#
+    );
+    let invitation = Invitation::parse(&document, None).unwrap();
+    assert_eq!(invitation.pass_stub, Some("&".repeat(100_001)));
+}
+
 // oracle: FreeRDP freerdp_assistance_parse_uploadinfo (PassStub "&amp;" unescaping)
 #[test]
 fn escaped_pass_stub_is_unescaped() {
@@ -270,17 +281,31 @@ fn connection_string_1_skips_empty_addresses_and_splits_at_the_last_colon() {
     assert_eq!(parsed.specific_params, "K");
 }
 
-// oracle: spec MS-RAI §2.2.2 (U attribute holds an additional address)
+// oracle: spec MS-RAI §2.2.2 (U holds the full WebSocket URI and is used instead of P; N is still included)
 #[test]
-fn connection_string_2_collects_every_address() {
+fn connection_string_2_separates_tcp_and_websocket_listeners() {
     let parsed = ConnectionString2::parse(
-        r#"<E><A ID='i' KH='k'/><C><T ID="1" SID="2"><L P="10" N="a" U="b"/></T><T ID="2" SID="2"><L P="20" N="c"/></T></C></E>"#,
+        r#"<E><A ID='i' KH='k'/><C><T ID="1" SID="2"><L P="10" N="a"/><L N="b" U="wss://b/ra"/></T><T ID="2" SID="2"><L P="20" N="c" U="wss://c/ra"/></T></C></E>"#,
     )
     .unwrap();
     assert_eq!(parsed.session_id, "i");
     assert_eq!(parsed.key_hash.as_deref(), Some("k"));
     assert_eq!(parsed.key_hash2, None);
-    assert_eq!(parsed.addresses, [address("a", 10), address("b", 10), address("c", 20)]);
+    assert_eq!(parsed.addresses, [address("a", 10)]);
+    assert_eq!(parsed.websocket_uris, ["wss://b/ra", "wss://c/ra"]);
+
+    let invitation = Invitation::parse(r#"<E><A ID='i'/><C><T><L N="b" U="wss://b/ra"/></T></C></E>"#, None).unwrap();
+    assert!(invitation.addresses.is_empty());
+    assert_eq!(invitation.websocket_uris, ["wss://b/ra"]);
+}
+
+// oracle: spec MS-RAI §2.2.2 (a TCP listener gives its port in P)
+#[test]
+fn connection_string_2_tcp_listener_needs_a_port() {
+    assert!(matches!(
+        ConnectionString2::parse(r#"<E><A ID='i'/><C><T><L N="a"/></T></C></E>"#),
+        Err(InvitationError::InvalidConnectionString2("missing port"))
+    ));
 }
 
 // oracle: spec MS-RA §2.2.1.11 (example expert blob)

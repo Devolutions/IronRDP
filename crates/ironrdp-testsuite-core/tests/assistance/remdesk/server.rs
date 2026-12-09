@@ -7,7 +7,7 @@ use ironrdp_assistance::remdesk::{
 use ironrdp_svc::{SvcMessage, SvcProcessor as _};
 
 use super::{ctl_bytes, decoded_ctl};
-use crate::assistance::{TYPE1_PASSWORD, TYPE2_PASSWORD, samples};
+use crate::assistance::{TYPE1_PASSWORD, TYPE2_PASSWORD, assert_show_protocol, samples};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Event {
@@ -166,6 +166,104 @@ fn version_1_expert_is_authenticated_then_granted_control() {
             Event::Established,
         ]
     );
+}
+
+// oracle: spec MS-RA §3.4.5 (the expert authenticates with the connection string before the novice shadows)
+#[test]
+fn control_request_before_authentication_is_refused() {
+    let judge = Judge::default();
+    let mut server = started(&judge);
+
+    let control = CtlPdu::RemoteControlDesktop {
+        ra_connection_string: "TICKET".to_owned(),
+    };
+    assert_eq!(
+        process(&mut server, control),
+        [CtlPdu::Result(RaErrorCode::INVALID_PASSWORD)]
+    );
+    assert!(!server.is_established());
+    assert!(judge.events.take().is_empty(), "the handler is not asked");
+}
+
+// oracle: spec MS-RA §3.4.5 (SAFERROR_INVALIDPASSWORD for a wrong connection string)
+#[test]
+fn control_request_after_rejected_authentication_is_refused() {
+    let judge = Judge {
+        verdict: Some(RaErrorCode::INVALID_PASSWORD),
+        ..Judge::default()
+    };
+    let mut server = started(&judge);
+
+    let authenticate = CtlPdu::Authenticate {
+        ra_connection_string: "WRONG".to_owned(),
+        expert_blob: String::new(),
+    };
+    assert_eq!(
+        process(&mut server, authenticate),
+        [CtlPdu::Result(RaErrorCode::INVALID_PASSWORD)]
+    );
+    let control = CtlPdu::RemoteControlDesktop {
+        ra_connection_string: "WRONG".to_owned(),
+    };
+    assert_eq!(
+        process(&mut server, control),
+        [CtlPdu::Result(RaErrorCode::INVALID_PASSWORD)]
+    );
+    assert!(!server.is_established());
+    assert_eq!(
+        judge.events.take(),
+        [Event::Authenticate {
+            ra_connection_string: "WRONG".to_owned(),
+            expert_blob: String::new(),
+        }]
+    );
+}
+
+// oracle: mutant guard against authentication outliving a disconnection or a restart
+#[test]
+fn authentication_ends_with_the_session() {
+    let judge = Judge::default();
+    let authenticate = || CtlPdu::Authenticate {
+        ra_connection_string: "TICKET".to_owned(),
+        expert_blob: String::new(),
+    };
+    let control = || CtlPdu::RemoteControlDesktop {
+        ra_connection_string: "TICKET".to_owned(),
+    };
+    let refused = [CtlPdu::Result(RaErrorCode::INVALID_PASSWORD)];
+
+    let mut server = started(&judge);
+    process(&mut server, authenticate());
+    assert!(process(&mut server, CtlPdu::Disconnect).is_empty());
+    assert_eq!(
+        process(&mut server, control()),
+        refused,
+        "after the expert disconnected"
+    );
+
+    process(&mut server, authenticate());
+    let _ = server.disconnect();
+    assert_eq!(
+        process(&mut server, control()),
+        refused,
+        "after the novice disconnected"
+    );
+
+    process(&mut server, authenticate());
+    server.start().unwrap();
+    assert_eq!(process(&mut server, control()), refused, "after a restart");
+}
+
+// oracle: reference FreeRDP remdesk_main.c (CHANNEL_OPTION_SHOW_PROTOCOL) and spec MS-RDPBCGR §3.1.5.2.1
+#[test]
+fn server_messages_carry_show_protocol() {
+    let mut server = RemdeskServer::new(Box::new(Judge::default()));
+    assert_eq!(assert_show_protocol(server.start().unwrap()), 2);
+    assert_eq!(
+        assert_show_protocol(server.send_result(RaErrorCode::NO_ERROR).into()),
+        1
+    );
+    assert_eq!(assert_show_protocol(server.disconnect().into()), 1);
 }
 
 // oracle: spec MS-RA §3.4.5 (SAFERROR_INCOMPATIBLEVERSION returned to the expert)

@@ -11,8 +11,8 @@ use ironrdp_pdu::{PduResult, decode_err};
 use ironrdp_svc::{SvcMessage, SvcProcessor, SvcProcessorMessages, SvcServerProcessor};
 use tracing::{debug, trace};
 
-use super::CHANNEL_NAME;
 use super::pdu::{ChangeParticipantControlLevelPdu, EncomspOrder, OrderBatch, ShowWindowPdu, decode_orders};
+use super::{CHANNEL_NAME, message};
 
 /// Messages for the participant, returned by [`EncomspServer`] functions.
 pub type EncomspServerMessages = SvcProcessorMessages<EncomspServer>;
@@ -59,7 +59,7 @@ impl EncomspServer {
         if orders.is_empty() {
             Vec::new().into()
         } else {
-            vec![SvcMessage::from(OrderBatch { orders })].into()
+            vec![message(OrderBatch { orders })].into()
         }
     }
 

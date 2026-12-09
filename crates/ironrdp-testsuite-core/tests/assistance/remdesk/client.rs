@@ -7,7 +7,7 @@ use ironrdp_assistance::remdesk::{
 use ironrdp_svc::SvcProcessor as _;
 
 use super::{ctl_bytes, decoded_ctl};
-use crate::assistance::{TYPE1_ENCRYPTED_PASS_STUB, TYPE1_PASSWORD, samples};
+use crate::assistance::{TYPE1_ENCRYPTED_PASS_STUB, TYPE1_PASSWORD, assert_show_protocol, samples};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Event {
@@ -146,6 +146,24 @@ fn version_1_expert_authenticates_then_requests_control() {
     assert!(process(&mut client, CtlPdu::Result(RaErrorCode::NO_ERROR)).is_empty());
     assert_eq!(client.state(), RemdeskClientState::Established);
     assert_eq!(recorder.take(), [Event::Established]);
+}
+
+// oracle: reference FreeRDP remdesk_main.c (CHANNEL_OPTION_SHOW_PROTOCOL) and spec MS-RDPBCGR §3.1.5.2.1
+#[test]
+fn client_messages_carry_show_protocol_in_every_chunk() {
+    let recorder = Recorder::default();
+    let mut config = config(RaProtocolVersion::V1);
+    config.expert_name = "E".repeat(2000);
+    let mut client = RemdeskClient::new(config, Box::new(recorder));
+    client.start().unwrap();
+
+    let handshake = client.process(&ctl_bytes(CtlPdu::ServerAnnounce)).unwrap();
+    assert!(
+        assert_show_protocol(handshake) > 2,
+        "the long authentication message spans several chunks"
+    );
+    assert_eq!(assert_show_protocol(client.keep_alive().into()), 1);
+    assert_eq!(assert_show_protocol(client.disconnect().into()), 1);
 }
 
 // oracle: spec MS-RA §3.3.5 (SAFERROR_INCOMPATIBLEVERSION returned to the novice)

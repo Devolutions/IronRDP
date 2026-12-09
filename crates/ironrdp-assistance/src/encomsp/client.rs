@@ -6,18 +6,18 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use ironrdp_core::impl_as_any;
-use ironrdp_pdu::gcc::ChannelName;
+use ironrdp_pdu::gcc::{ChannelName, ChannelOptions};
 use ironrdp_pdu::{PduResult, decode_err};
 use ironrdp_svc::{SvcClientProcessor, SvcMessage, SvcProcessor, SvcProcessorMessages};
 use tracing::{debug, trace};
 
-use super::CHANNEL_NAME;
 use super::pdu::{
     ApplicationCreatedPdu, ApplicationRemovedPdu, ChangeParticipantControlLevelPdu,
     ChangeParticipantControlLevelResponsePdu, ControlLevelFlags, EncomspOrder, FilterStateUpdatedPdu,
     ParticipantCreatedPdu, ParticipantFlags, ParticipantRemovedPdu, ShowWindowPdu, WindowCreatedPdu,
     WindowRegionUpdatePdu, WindowRemovedPdu, decode_orders,
 };
+use super::{CHANNEL_NAME, CHANNEL_OPTIONS, message};
 
 /// Messages for the sharing manager, returned by [`EncomspClient`] methods.
 pub type EncomspClientMessages = SvcProcessorMessages<EncomspClient>;
@@ -102,7 +102,7 @@ impl EncomspClient {
             flags,
             participant_id: self.participant_id.unwrap_or(0),
         };
-        vec![SvcMessage::from(pdu)].into()
+        vec![message(pdu)].into()
     }
 
     /// Asks to view and interact with the shared desktop.
@@ -117,7 +117,7 @@ impl EncomspClient {
 
     /// Asks the sharing manager to display the shared window `wnd_id` on the host desktop.
     pub fn show_window(wnd_id: u32) -> EncomspClientMessages {
-        vec![SvcMessage::from(ShowWindowPdu { wnd_id })].into()
+        vec![message(ShowWindowPdu { wnd_id })].into()
     }
 
     fn handle_order(&mut self, order: EncomspOrder) {
@@ -162,6 +162,10 @@ impl_as_any!(EncomspClient);
 impl SvcProcessor for EncomspClient {
     fn channel_name(&self) -> ChannelName {
         Self::NAME
+    }
+
+    fn channel_options(&self) -> ChannelOptions {
+        CHANNEL_OPTIONS
     }
 
     fn process(&mut self, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {

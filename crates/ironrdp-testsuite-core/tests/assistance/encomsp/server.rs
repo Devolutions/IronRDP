@@ -9,6 +9,7 @@ use ironrdp_core::encode_vec;
 use ironrdp_svc::SvcProcessor as _;
 
 use super::{decoded, unicode};
+use crate::assistance::assert_show_protocol;
 
 /// Handler that records every request and grants control level changes, shared between clones.
 #[derive(Debug, Clone, Default)]
@@ -68,6 +69,19 @@ fn server() -> (EncomspServer, Recorder) {
 fn channel_name_is_encomsp() {
     let (server, _) = server();
     assert_eq!(server.channel_name().as_str(), Some("encomsp"));
+}
+
+// oracle: reference FreeRDP encomsp_main.c (CHANNEL_OPTION_SHOW_PROTOCOL) and spec MS-RDPBCGR §3.1.5.2.1
+#[test]
+fn encoded_orders_carry_show_protocol_in_every_chunk() {
+    let participant = ParticipantCreatedPdu {
+        participant_id: 1,
+        group_id: 0,
+        flags: ParticipantFlags::MAY_VIEW,
+        friendly_name: unicode(&"n".repeat(1024)),
+    };
+    let messages = EncomspServer::encode_orders(vec![participant.into()]);
+    assert_eq!(assert_show_protocol(messages.into()), 2);
 }
 
 // oracle: spec MS-RDPEMC §4.2.1 (Request Control Level Change capture) and §3.3.5.2.3 (a granted request is answered with a Participant-Created PDU)

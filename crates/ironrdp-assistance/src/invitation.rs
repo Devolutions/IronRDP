@@ -126,6 +126,8 @@ pub struct Invitation {
     pub ra_specific_params2: Option<String>,
     /// Addresses of the novice's machine, in the order listed.
     pub addresses: Vec<MachineAddress>,
+    /// WebSocket listener URIs of a connection string 2, in the order listed.
+    pub websocket_uris: Vec<String>,
 }
 
 impl Invitation {
@@ -157,6 +159,7 @@ impl Invitation {
             ra_specific_params: parsed.key_hash,
             ra_specific_params2: parsed.key_hash2,
             addresses: parsed.addresses,
+            websocket_uris: parsed.websocket_uris,
         })
     }
 
@@ -213,6 +216,7 @@ impl Invitation {
             ra_specific_params: None,
             ra_specific_params2: None,
             addresses: Vec::new(),
+            websocket_uris: Vec::new(),
         };
 
         if let Some(lh_ticket) = &invitation.lh_ticket {
@@ -224,6 +228,7 @@ impl Invitation {
             invitation.ra_specific_params = parsed.key_hash;
             invitation.ra_specific_params2 = parsed.key_hash2;
             invitation.addresses = parsed.addresses;
+            invitation.websocket_uris = parsed.websocket_uris;
         } else {
             let rc_ticket = invitation
                 .rc_ticket
@@ -336,8 +341,10 @@ pub struct ConnectionString2 {
     pub key_hash: Option<String>,
     /// `KH2` of the `A` node: the second key hash, prefixed with its algorithm.
     pub key_hash2: Option<String>,
-    /// Addresses from the `N` and `U` attributes of every `L` node, in document order.
+    /// Server name (`N`) and port (`P`) of every TCP listener (`L` node without `U`), in document order.
     pub addresses: Vec<MachineAddress>,
+    /// `U` of every WebSocket listener (`L` node with `U`), in document order.
+    pub websocket_uris: Vec<String>,
 }
 
 impl ConnectionString2 {
@@ -354,6 +361,7 @@ impl ConnectionString2 {
             .to_owned();
 
         let mut addresses = Vec::new();
+        let mut websocket_uris = Vec::new();
         for c in elements(e_content, "C") {
             for t in elements(c?.content.unwrap_or_default(), "T") {
                 let t = t?;
@@ -367,15 +375,15 @@ impl ConnectionString2 {
                 }
                 for l in elements(t.content.unwrap_or_default(), "L") {
                     let l_attributes = parse_attributes(l?.attributes)?;
-                    let port = match attribute(&l_attributes, "P") {
-                        Some(port) => parse_port(port)?,
-                        None => 0,
-                    };
-                    for host in ["N", "U"]
-                        .into_iter()
-                        .filter_map(|name| attribute(&l_attributes, name))
-                        .filter(|host| !host.is_empty())
-                    {
+                    let non_empty = |name| attribute(&l_attributes, name).filter(|value| !value.is_empty());
+                    // A WebSocket listener gives its full URI in `U` instead of a port in `P` ([MS-RAI] 2.2.2).
+                    if let Some(uri) = non_empty("U") {
+                        websocket_uris.push(uri.to_owned());
+                    } else if let Some(host) = non_empty("N") {
+                        let port = match attribute(&l_attributes, "P") {
+                            Some(port) => parse_port(port)?,
+                            None => 0,
+                        };
                         if port == 0 {
                             return Err(InvitationError::InvalidConnectionString2("missing port"));
                         }
@@ -393,6 +401,7 @@ impl ConnectionString2 {
             key_hash: attribute(&a_attributes, "KH").map(str::to_owned),
             key_hash2: attribute(&a_attributes, "KH2").map(str::to_owned),
             addresses,
+            websocket_uris,
         })
     }
 }
@@ -734,25 +743,31 @@ fn unescape(value: &str) -> String {
     while let Some(ampersand) = rest.find('&') {
         let (before, reference) = rest.split_at(ampersand);
         output.push_str(before);
-        let resolved = reference.find(';').and_then(|semicolon| {
-            let entity = reference.get(1..semicolon)?;
-            let c = match entity {
-                "amp" => '&',
-                "lt" => '<',
-                "gt" => '>',
-                "quot" => '"',
-                "apos" => '\'',
-                _ => {
-                    let code = if let Some(hex) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) {
-                        u32::from_str_radix(hex, 16).ok()?
-                    } else {
-                        entity.strip_prefix('#')?.parse().ok()?
-                    };
-                    char::from_u32(code)?
-                }
-            };
-            Some((c, semicolon + 1))
-        });
+        // The reference ends at the first `;` before the next `&`, which keeps the scan linear.
+        let resolved = reference
+            .get(1..)
+            .and_then(|after| after.find(['&', ';']))
+            .map(|end| end + 1)
+            .filter(|&end| reference.as_bytes().get(end) == Some(&b';'))
+            .and_then(|semicolon| {
+                let entity = reference.get(1..semicolon)?;
+                let c = match entity {
+                    "amp" => '&',
+                    "lt" => '<',
+                    "gt" => '>',
+                    "quot" => '"',
+                    "apos" => '\'',
+                    _ => {
+                        let code = if let Some(hex) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) {
+                            u32::from_str_radix(hex, 16).ok()?
+                        } else {
+                            entity.strip_prefix('#')?.parse().ok()?
+                        };
+                        char::from_u32(code)?
+                    }
+                };
+                Some((c, semicolon + 1))
+            });
         match resolved {
             Some((c, consumed)) => {
                 output.push(c);

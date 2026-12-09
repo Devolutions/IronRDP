@@ -21,6 +21,7 @@ use ironrdp_svc::{SvcMessage, SvcProcessor, SvcProcessorMessages, SvcServerProce
 use tracing::{debug, warn};
 
 use super::client::STATIC_CHANNEL_NAME;
+use super::ctl_message;
 use super::pdu::{CtlPdu, OtherChannelPacket, RaErrorCode, RaProtocolVersion, RemdeskPdu, VersionInfo};
 
 /// Judges the expert's credentials and requests, and receives what the expert reports.
@@ -47,6 +48,8 @@ pub trait RemdeskServerHandler: Send {
 
     /// Version 1: the expert asks to view the desktop ([MS-RA] 3.4.5).
     ///
+    /// The processor calls it only once [`Self::authenticate`] accepted the expert, and refuses the request with
+    /// [`RaErrorCode::INVALID_PASSWORD`] otherwise.
     /// Return [`RaErrorCode::NO_ERROR`] once the novice's user consents, or [`RaErrorCode::HELPEE_SAID_NO`].
     /// The default accepts, as FreeRDP's server does.
     ///
@@ -79,6 +82,8 @@ pub struct RemdeskServer {
     handler: Box<dyn RemdeskServerHandler>,
     version: Option<RaProtocolVersion>,
     encrypted_password: Option<Vec<u8>>,
+    /// Whether the expert's version 1 `REMOTEDESKTOP_CTL_AUTHENTICATE` was accepted.
+    authenticated: bool,
     established: bool,
 }
 
@@ -88,6 +93,7 @@ impl RemdeskServer {
             handler,
             version: None,
             encrypted_password: None,
+            authenticated: false,
             established: false,
         }
     }
@@ -106,13 +112,14 @@ impl RemdeskServer {
     ///
     /// [MS-RA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-ra/
     pub fn disconnect(&mut self) -> SvcProcessorMessages<Self> {
+        self.authenticated = false;
         self.established = false;
-        SvcProcessorMessages::new(vec![SvcMessage::from(RemdeskPdu::Ctl(CtlPdu::Disconnect))])
+        SvcProcessorMessages::new(vec![ctl_message(CtlPdu::Disconnect)])
     }
 
     /// Sends a result outside session initialization, such as a `SAFERROR_SHADOWEND_*` code.
     pub fn send_result(&self, result: RaErrorCode) -> SvcProcessorMessages<Self> {
-        SvcProcessorMessages::new(vec![SvcMessage::from(RemdeskPdu::Ctl(CtlPdu::Result(result)))])
+        SvcProcessorMessages::new(vec![ctl_message(CtlPdu::Result(result))])
     }
 
     fn accept_if(&mut self, result: RaErrorCode) -> Vec<CtlPdu> {
@@ -150,6 +157,7 @@ impl RemdeskServer {
             } => {
                 let result = self.handler.authenticate(&ra_connection_string, &expert_blob);
                 debug!(?result, "Expert authenticated");
+                self.authenticated = result.is_success();
                 vec![CtlPdu::Result(result)]
             }
             CtlPdu::VerifyPassword { expert_blob } => {
@@ -160,6 +168,11 @@ impl RemdeskServer {
                 self.accept_if(result)
             }
             CtlPdu::RemoteControlDesktop { ra_connection_string } => {
+                // The expert must authenticate with the connection string before it can view the desktop ([MS-RA] 3.4.5).
+                if !self.authenticated {
+                    warn!("Refusing a control request from an expert that has not authenticated");
+                    return vec![CtlPdu::Result(RaErrorCode::INVALID_PASSWORD)];
+                }
                 let result = self.handler.remote_control_desktop(&ra_connection_string);
                 debug!(?result, "Expert requested control");
                 self.accept_if(result)
@@ -170,6 +183,7 @@ impl RemdeskServer {
             }
             CtlPdu::Disconnect => {
                 debug!("Expert disconnected");
+                self.authenticated = false;
                 self.established = false;
                 self.handler.disconnected();
                 Vec::new()
@@ -210,10 +224,11 @@ impl SvcProcessor for RemdeskServer {
     fn start(&mut self) -> PduResult<Vec<SvcMessage>> {
         self.version = None;
         self.encrypted_password = None;
+        self.authenticated = false;
         self.established = false;
         Ok(vec![
-            SvcMessage::from(RemdeskPdu::Ctl(CtlPdu::ServerAnnounce)),
-            SvcMessage::from(RemdeskPdu::Ctl(CtlPdu::VersionInfo(VersionInfo::SUPPORTED))),
+            ctl_message(CtlPdu::ServerAnnounce),
+            ctl_message(CtlPdu::VersionInfo(VersionInfo::SUPPORTED)),
         ])
     }
 
@@ -232,10 +247,7 @@ impl SvcProcessor for RemdeskServer {
                 Vec::new()
             }
         };
-        Ok(responses
-            .into_iter()
-            .map(|ctl| SvcMessage::from(RemdeskPdu::Ctl(ctl)))
-            .collect())
+        Ok(responses.into_iter().map(ctl_message).collect())
     }
 }
 

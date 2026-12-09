@@ -24,6 +24,7 @@ use ironrdp_pdu::gcc::{ChannelName, ChannelOptions};
 use ironrdp_svc::{SvcClientProcessor, SvcMessage, SvcProcessor, SvcProcessorMessages};
 use tracing::{debug, warn};
 
+use super::ctl_message;
 use super::pdu::{CtlPdu, OtherChannelPacket, RaErrorCode, RaProtocolVersion, RemdeskPdu, VersionInfo};
 use crate::invitation::{Invitation, InvitationError, InvitationResult, build_expert_blob, hex_encode};
 
@@ -153,14 +154,14 @@ impl RemdeskClient {
     /// [MS-RA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-ra/
     pub fn disconnect(&mut self) -> SvcProcessorMessages<Self> {
         self.state = RemdeskClientState::Disconnected;
-        SvcProcessorMessages::new(vec![SvcMessage::from(RemdeskPdu::Ctl(CtlPdu::Disconnect))])
+        SvcProcessorMessages::new(vec![ctl_message(CtlPdu::Disconnect)])
     }
 
     /// Keep-alive that a version 1 expert may send every 30 seconds over an idle connection ([MS-RA] 3.3.5).
     ///
     /// [MS-RA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-ra/
     pub fn keep_alive(&self) -> SvcProcessorMessages<Self> {
-        SvcProcessorMessages::new(vec![SvcMessage::from(RemdeskPdu::Ctl(CtlPdu::IsConnected))])
+        SvcProcessorMessages::new(vec![ctl_message(CtlPdu::IsConnected)])
     }
 
     fn handshake(&self) -> Vec<CtlPdu> {
@@ -315,10 +316,7 @@ impl SvcProcessor for RemdeskClient {
                 Vec::new()
             }
         };
-        Ok(responses
-            .into_iter()
-            .map(|ctl| SvcMessage::from(RemdeskPdu::Ctl(ctl)))
-            .collect())
+        Ok(responses.into_iter().map(ctl_message).collect())
     }
 }
 
