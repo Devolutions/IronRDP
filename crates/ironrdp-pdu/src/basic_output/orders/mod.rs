@@ -48,6 +48,12 @@ pub enum DrawingOrder {
 /// Decodes drawing orders, keeping the state primary orders are delta-encoded against.
 ///
 /// Use one decoder per connection and feed it every Orders update in the order received.
+///
+/// An error is not recoverable.
+/// Orders carry no length, so the rest of the update cannot be found, and the primary order state may be left
+/// partly updated, which would make later primary orders decode against the wrong fields.
+/// Stop decoding orders after an error; decode again only after [`OrderDecoder::reset`], once the server has reset
+/// its own state with a Deactivation-Reactivation Sequence.
 #[derive(Debug, Clone, Default)]
 pub struct OrderDecoder {
     primary: primary::PrimaryOrderState,
@@ -79,6 +85,15 @@ impl OrderDecoder {
         };
 
         if control_flags & TS_STANDARD == 0 {
+            // [MS-RDPEGDI] 2.2.2.2.1.3.1.1: the class of an alternate secondary order "MUST contain only the
+            // TS_SECONDARY (0x02) flag".
+            if control_flags & TS_SECONDARY == 0 {
+                return Err(invalid_field_err!(
+                    "controlFlags",
+                    "order class has neither TS_STANDARD nor TS_SECONDARY",
+                    in: src
+                ));
+            }
             return Ok(DrawingOrder::AltSec(altsec::decode(src, control_flags)?));
         }
         src.advance(1);

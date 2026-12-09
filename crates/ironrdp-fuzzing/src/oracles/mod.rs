@@ -2020,6 +2020,8 @@ pub fn nscodec_decode(data: &[u8]) {
 /// level, which changes how Cache Glyph orders decode. The rest is an orders update; one decoder
 /// then reads it a second time, so orders decode against the primary-order state the first pass
 /// left behind, as consecutive updates do.
+///
+/// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
 pub fn drawing_orders_decode(data: &[u8]) {
     use ironrdp_core::ReadCursor;
     use ironrdp_pdu::orders::OrderDecoder;

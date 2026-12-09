@@ -11,6 +11,7 @@ use ironrdp_pdu::orders::{
     SecondaryOrder,
 };
 use ironrdp_pdu::window::{WindowOrder, WindowOrderBody, WindowingOrder};
+use rstest::rstest;
 
 fn decode_one(decoder: &mut OrderDecoder, bytes: &[u8]) -> DrawingOrder {
     let mut src = ReadCursor::new(bytes);
@@ -206,6 +207,38 @@ fn multi_opaque_rect_rejects_too_many_rectangles() {
     let bytes = [0x09, 0x12, 0x80, 0x01, 46, 0x00, 0x00];
     let mut src = ReadCursor::new(&bytes);
     OrderDecoder::new().decode_order(&mut src).unwrap_err();
+}
+
+// oracle: reference FreeRDP/FreeRDP@16a7c2ec2fd0:libfreerdp/core/orders.c (update_read_multi_opaque_rect_order keeps a smaller numRectangles without new entries) and libfreerdp/gdi/gdi.c (gdi_multi_opaque_rect draws the first numRectangles entries)
+#[test]
+fn multi_opaque_rect_smaller_count_keeps_the_first_rectangles() {
+    let mut decoder = OrderDecoder::new();
+    #[rustfmt::skip]
+    decode_one(&mut decoder, &[
+        0x09, 0x12, // MultiOpaqueRect
+        0x80, 0x01, // fields 8 and 9
+        0x02, // numRectangles
+        0x07, 0x00, // cbData
+        0x03, // zero bits: second rectangle reuses width and height
+        0x0a, 0x14, 0x05, 0x06, // left 10, top 20, width 5, height 6
+        0x0a, 0x7f, // left +10, top -1
+    ]);
+
+    // Field 8 alone: numRectangles 1, no CodedDeltaEntries.
+    let (_, order) = primary(decode_one(&mut decoder, &[0x01, 0x80, 0x00, 0x01]));
+    let PrimaryOrder::MultiOpaqueRect(order) = order else {
+        panic!("expected MultiOpaqueRect")
+    };
+    assert_eq!(order.num_rectangles, 1);
+    assert_eq!(
+        order.rectangles,
+        [DeltaRectangle {
+            left: 10,
+            top: 20,
+            width: 5,
+            height: 6
+        }]
+    );
 }
 
 // oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.18 (seven fields: BrushCacheEntry is field 4, PenColor field 5) and §2.2.2.2.1.1.1.4
@@ -553,7 +586,7 @@ fn cache_bitmap_v3() {
 #[test]
 fn unknown_secondary_order_is_skipped_by_length() {
     let mut bytes = secondary_order(0x06, 0, &[0xde, 0xad, 0xbe, 0xef, 0x00, 0x00, 0x00, 0x00]);
-    bytes.extend_from_slice(&[0x00, 0x05, 0x00]); // SwitchSurface follows
+    bytes.extend_from_slice(&[0x02, 0x05, 0x00]); // SwitchSurface follows
     let mut decoder = OrderDecoder::new();
     let mut src = ReadCursor::new(&bytes);
     assert_eq!(
@@ -579,7 +612,7 @@ fn negative_secondary_order_length_is_an_error() {
 fn create_offscreen_bitmap_with_delete_list() {
     #[rustfmt::skip]
     let bytes = [
-        0x04, // TS_ALTSEC_CREATE_OFFSCR_BITMAP << 2
+        0x06, // TS_ALTSEC_CREATE_OFFSCR_BITMAP << 2 | TS_SECONDARY
         0x05, 0x80, // id 5, deleteList present
         0x40, 0x00, 0x20, 0x00, // cx 64, cy 32
         0x02, 0x00, 0x01, 0x00, 0x02, 0x00, // two indices
@@ -595,22 +628,24 @@ fn create_offscreen_bitmap_with_delete_list() {
     );
 }
 
-// oracle: spec MS-RDPEGDI §2.2.2.2.1.3.7 and §2.2.2.2.1.3.5.2
-#[test]
-fn frame_marker_and_skipped_orders() {
-    let mut decoder = OrderDecoder::new();
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.3.7 (action 0x00000000 is TS_FRAME_START, 0x00000001 TS_FRAME_END)
+#[rstest]
+#[case::begin(0x00, FrameMarkerAction::Begin)]
+#[case::end(0x01, FrameMarkerAction::End)]
+fn frame_marker_action(#[case] action: u8, #[case] expected: FrameMarkerAction) {
     assert_eq!(
-        altsec(decode_one(&mut decoder, &[0x34, 0x01, 0x00, 0x00, 0x00])),
-        AltSecOrder::FrameMarker(FrameMarkerAction::End)
+        altsec(decode_one(&mut OrderDecoder::new(), &[0x36, action, 0x00, 0x00, 0x00])),
+        AltSecOrder::FrameMarker(expected)
     );
-    // Stream Bitmap Next with a two-byte block.
-    assert_eq!(
-        altsec(decode_one(
-            &mut decoder,
-            &[0x0c, 0x00, 0x00, 0x00, 0x02, 0x00, 0xaa, 0xbb]
-        )),
-        AltSecOrder::Skipped { order_type: 3 }
-    );
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.3.1.1 (the class of an alternate secondary order MUST contain only TS_SECONDARY)
+#[rstest]
+#[case::switch_surface(&[0x00, 0x05, 0x00])]
+#[case::frame_marker(&[0x34, 0x01, 0x00, 0x00, 0x00])]
+fn altsec_order_without_ts_secondary_is_an_error(#[case] bytes: &[u8]) {
+    let mut src = ReadCursor::new(bytes);
+    OrderDecoder::new().decode_order(&mut src).unwrap_err();
 }
 
 // oracle: spec MS-RDPEGDI §4.3.3 (annotated Create NineGrid Bitmap dump: 23 bytes after the header)
@@ -622,7 +657,7 @@ fn create_nine_grid_bitmap_is_skipped_whole() {
         0x12, 0x20, 0x41, 0x00, 0x08, 0x00, 0xab, 0x01, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x00,
         0x07, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00,
         // Frame Marker: end.
-        0x34, 0x01, 0x00, 0x00, 0x00,
+        0x36, 0x01, 0x00, 0x00, 0x00,
     ];
     let mut decoder = OrderDecoder::new();
     let mut src = ReadCursor::new(&update);
@@ -645,7 +680,7 @@ fn stream_bitmap_first_is_skipped_whole() {
         0x0a, 0x07, 0x20, 0x01, 0x00, 0x04, 0x00, 0x1e, 0x00, 0x7a, 0x01, 0x00, 0x00, 0x7a, 0x01,
     ];
     update.extend_from_slice(&[0x5a; 378]);
-    update.extend_from_slice(&[0x34, 0x01, 0x00, 0x00, 0x00]); // Frame Marker: end.
+    update.extend_from_slice(&[0x36, 0x01, 0x00, 0x00, 0x00]); // Frame Marker: end.
 
     let mut decoder = OrderDecoder::new();
     let mut src = ReadCursor::new(&update);
@@ -666,7 +701,7 @@ fn stream_bitmap_next_is_skipped_whole() {
     // The header bytes of the specification's example; the dump elides most of the block.
     let mut update = vec![0x0e, 0x02, 0x01, 0x00, 0x00, 0x10];
     update.extend_from_slice(&[0xa5; 4096]);
-    update.extend_from_slice(&[0x34, 0x01, 0x00, 0x00, 0x00]); // Frame Marker: end.
+    update.extend_from_slice(&[0x36, 0x01, 0x00, 0x00, 0x00]); // Frame Marker: end.
 
     let mut decoder = OrderDecoder::new();
     let mut src = ReadCursor::new(&update);
@@ -684,11 +719,11 @@ fn stream_bitmap_next_is_skipped_whole() {
 // oracle: spec MS-RDPEGDI §2.2.2.2.1.3.1.1 (0x0E is not an orderType, and alternate secondary orders have no length to skip them by)
 #[test]
 fn unknown_altsec_order_is_an_error() {
-    let mut src = ReadCursor::new(&[0x38, 0x00]);
+    let mut src = ReadCursor::new(&[0x3a, 0x00]);
     OrderDecoder::new().decode_order(&mut src).unwrap_err();
 }
 
-// oracle: property round-trip
+// oracle: spec MS-RDPERP §2.2.1.3 (a windowing order is an alternate secondary order of type TS_ALTSEC_WINDOW, so its controlFlags byte is 0x2E)
 #[test]
 fn windowing_orders_are_decoded() {
     let window = WindowingOrder::Window(WindowOrder {
@@ -697,6 +732,7 @@ fn windowing_orders_are_decoded() {
         body: WindowOrderBody::Deleted,
     });
     let bytes = encode_vec(&window).unwrap();
+    assert_eq!(bytes[0], 0x2e);
     assert_eq!(
         altsec(decode_one(&mut OrderDecoder::new(), &bytes)),
         AltSecOrder::Window(window)
@@ -707,7 +743,7 @@ fn windowing_orders_are_decoded() {
 #[test]
 fn slow_and_fast_path_updates() {
     let mut orders = OPAQUE_RECT.to_vec();
-    orders.extend_from_slice(&[0x00, 0x05, 0x00]);
+    orders.extend_from_slice(&[0x02, 0x05, 0x00]);
 
     let mut slow_path = vec![0x00, 0x00, 0x02, 0x00, 0x00, 0x00];
     slow_path.extend_from_slice(&orders);

@@ -10,7 +10,7 @@ use ironrdp_core::{DecodeResult, ReadCursor, invalid_field_err};
 
 use super::fields::{
     Brush, DeltaPoint, DeltaRectangle, read_2byte_signed, read_2byte_unsigned, read_bytes, read_color, read_coord,
-    read_delta_points, read_delta_rectangles, read_i16, read_u8, read_u16, read_u32,
+    read_delta_points, read_delta_rectangles, read_i16, read_u8, read_u16, read_u32, split_u16,
 };
 
 pub(super) const ORDER_TYPE_DSTBLT: u8 = 0x00;
@@ -134,6 +134,8 @@ impl Fields {
     }
 
     /// Reads the `numRectangles`/`CodedDeltaEntries` pair of a multi-rectangle order.
+    ///
+    /// A smaller count without new entries keeps the first rectangles, as FreeRDP does.
     fn delta_rectangles(
         &self,
         src: &mut ReadCursor<'_>,
@@ -153,12 +155,16 @@ impl Fields {
                 "rectangle count grew without new rectangle data",
                 in: src
             ));
+        } else {
+            rectangles.truncate(usize::from(new_count));
         }
         *count = new_count;
         Ok(())
     }
 
     /// Reads the `numPoints`/`CodedDeltaList` pair of a polyline or polygon order.
+    ///
+    /// A smaller count without new points keeps the first points, as FreeRDP does.
     fn delta_points(
         &self,
         src: &mut ReadCursor<'_>,
@@ -181,6 +187,8 @@ impl Fields {
                 "point count grew without new point data",
                 in: src
             ));
+        } else {
+            points.truncate(usize::from(new_count));
         }
         *count = new_count;
         Ok(())
@@ -361,12 +369,12 @@ pub struct MemBlt {
 impl MemBlt {
     /// Bitmap cache identifier, or `0xFF` for the offscreen bitmap cache.
     pub fn bitmap_cache_id(&self) -> u8 {
-        self.cache_id.to_le_bytes()[0]
+        split_u16(self.cache_id).0
     }
 
     /// Color table cache index used for 8 bpp bitmaps.
     pub fn color_table_index(&self) -> u8 {
-        self.cache_id.to_le_bytes()[1]
+        split_u16(self.cache_id).1
     }
 }
 
@@ -391,12 +399,12 @@ pub struct Mem3Blt {
 impl Mem3Blt {
     /// Bitmap cache identifier, or `0xFF` for the offscreen bitmap cache.
     pub fn bitmap_cache_id(&self) -> u8 {
-        self.cache_id.to_le_bytes()[0]
+        split_u16(self.cache_id).0
     }
 
     /// Color table cache index used for 8 bpp bitmaps.
     pub fn color_table_index(&self) -> u8 {
-        self.cache_id.to_le_bytes()[1]
+        split_u16(self.cache_id).1
     }
 }
 

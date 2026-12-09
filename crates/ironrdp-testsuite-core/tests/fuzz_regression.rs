@@ -119,7 +119,9 @@ fn check_rdpsnd_codec_decode() {
     check!(rdpsnd_codec_decode);
 }
 
-// oracle: spec crates/ironrdp-fuzzing/src/oracles/mod.rs §drawing_orders_decode (no panic when an orders update is decoded twice with one decoder; hand-built coverage seeds for an OpaqueRect and a Switch Surface update, not crash reproductions)
+// The seeds are hand-built Orders updates holding an OpaqueRect and a Switch Surface order, not crash reproductions.
+// The check is that decoding an update twice with one decoder never panics.
+// oracle: spec MS-RDPEGDI §2.2.2.1 and §2.2.2.2 (the slow-path and fast-path Orders update framing the seeds use)
 #[test]
 fn check_drawing_orders_decode() {
     check!(drawing_orders_decode);

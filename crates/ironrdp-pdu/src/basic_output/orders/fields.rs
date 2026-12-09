@@ -8,6 +8,12 @@ use ironrdp_core::{DecodeResult, ReadCursor, ensure_size, invalid_field_err};
 /// ([MS-RDPEGDI] 2.2.2.2.1.1.2.2, `nDeltaEntries`).
 pub(super) const MAX_DELTA_RECTANGLES: usize = 45;
 
+/// Splits a 16-bit field into its low and high bytes.
+pub(super) fn split_u16(value: u16) -> (u8, u8) {
+    let [low, high] = value.to_le_bytes();
+    (low, high)
+}
+
 pub(super) fn read_u8(src: &mut ReadCursor<'_>) -> DecodeResult<u8> {
     ensure_size!(in: src, size: 1);
     Ok(src.read_u8())

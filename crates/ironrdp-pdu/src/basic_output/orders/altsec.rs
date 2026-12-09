@@ -58,6 +58,8 @@ pub enum AltSecOrder {
     CreateOffscreenBitmap(CreateOffscreenBitmap),
     FrameMarker(FrameMarkerAction),
     /// A Windowing Alternate Secondary Drawing Order ([MS-RDPERP] 2.2.1.3).
+    ///
+    /// [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp
     Window(WindowingOrder),
     /// An order parsed only to find where the next one starts: stream bitmaps, nine-grid
     /// bitmaps, GDI+ and desktop composition orders.
@@ -111,8 +113,10 @@ pub(super) fn decode(src: &mut ReadCursor<'_>, control_flags: u8) -> DecodeResul
             AltSecOrder::Skipped { order_type }
         }
         ORDER_TYPE_CREATE_NINEGRID_BITMAP => {
-            // BitmapBpp, BitmapId, cx and cy, then the 16-byte NINEGRID_BITMAP_INFO.
-            read_bytes(src, 1 + 2 + 2 + 2 + 16)?;
+            read_bytes(
+                src,
+                1 /* BitmapBpp */ + 2 /* BitmapId */ + 2 /* cx */ + 2 /* cy */ + 16, /* nineGridInfo */
+            )?;
             AltSecOrder::Skipped { order_type }
         }
         ORDER_TYPE_GDIPLUS_FIRST | ORDER_TYPE_GDIPLUS_END => {
@@ -174,7 +178,7 @@ fn decode_create_offscreen_bitmap(src: &mut ReadCursor<'_>) -> DecodeResult<Crea
 
     let delete_list = if delete_list_present {
         let count = usize::from(read_u16(src)?);
-        let raw = read_bytes(src, count * 2)?;
+        let raw = read_bytes(src, count * 2 /* indices */)?;
         raw.chunks_exact(2)
             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
             .collect()

@@ -6,6 +6,7 @@ use ironrdp_core::{DecodeResult, ReadCursor, invalid_field_err};
 
 use super::fields::{
     read_2byte_signed, read_2byte_unsigned, read_4byte_unsigned, read_bytes, read_i16, read_u8, read_u16, read_u32,
+    split_u16,
 };
 use super::primary::Glyph;
 
@@ -60,6 +61,8 @@ pub struct CacheBitmapV2 {
 }
 
 /// Extended Bitmap Data (TS_BITMAP_DATA_EX, [MS-RDPBCGR] 2.2.9.2.1.1).
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BitmapDataEx {
     pub bpp: u8,
@@ -197,7 +200,7 @@ fn decode_cache_bitmap(src: &mut ReadCursor<'_>, compressed: bool, extra_flags: 
 }
 
 fn decode_cache_bitmap_v2(src: &mut ReadCursor<'_>, compressed: bool, extra_flags: u16) -> DecodeResult<CacheBitmapV2> {
-    let cache_id = (extra_flags & 0x0007).to_le_bytes()[0];
+    let cache_id = split_u16(extra_flags & 0x0007).0;
     let bpp = bpp_from_cbr2((extra_flags & 0x0078) >> 3)
         .ok_or_else(|| invalid_field_err!("bitsPerPixelId", "invalid bitmap color depth", in: src))?;
     let flags = extra_flags >> 7;
@@ -244,7 +247,7 @@ fn decode_cache_bitmap_v2(src: &mut ReadCursor<'_>, compressed: bool, extra_flag
 }
 
 fn decode_cache_bitmap_v3(src: &mut ReadCursor<'_>, extra_flags: u16) -> DecodeResult<CacheBitmapV3> {
-    let cache_id = (extra_flags & 0x0007).to_le_bytes()[0];
+    let cache_id = split_u16(extra_flags & 0x0007).0;
     let flags = extra_flags >> 7;
     let cache_index = read_u16(src)?;
     let key = (read_u32(src)?, read_u32(src)?);
@@ -286,7 +289,7 @@ fn decode_cache_color_table(src: &mut ReadCursor<'_>) -> DecodeResult<CacheColor
     if number_colors != 256 {
         return Err(invalid_field_err!("numberColors", "color tables hold 256 entries", in: src));
     }
-    let raw = read_bytes(src, usize::from(number_colors) * 4)?;
+    let raw = read_bytes(src, usize::from(number_colors) * 4 /* TS_COLOR_QUAD */)?;
     // TS_COLOR_QUAD stores blue, green, red and a pad byte.
     let colors = raw.chunks_exact(4).map(|quad| [quad[2], quad[1], quad[0]]).collect();
     Ok(CacheColorTable { cache_index, colors })
@@ -359,19 +362,10 @@ fn decode_cache_brush(src: &mut ReadCursor<'_>) -> DecodeResult<CacheBrush> {
     let _style = read_u8(src)?;
     let length = usize::from(read_u8(src)?);
 
-    if width != 8 || height != 8 {
+    let data = if width != 8 || height != 8 {
         // Only 8x8 brushes exist in practice; keep the raw bytes for anything else.
-        let data = read_bytes(src, length)?.to_vec();
-        return Ok(CacheBrush {
-            cache_index,
-            bpp,
-            width,
-            height,
-            data,
-        });
-    }
-
-    let data = if bpp == 1 {
+        read_bytes(src, length)?.to_vec()
+    } else if bpp == 1 {
         if length != 8 {
             return Err(invalid_field_err!("iBytes", "monochrome brushes hold 8 bytes", in: src));
         }
@@ -383,7 +377,20 @@ fn decode_cache_brush(src: &mut ReadCursor<'_>) -> DecodeResult<CacheBrush> {
         let bytes_per_pixel = usize::from(bpp).div_ceil(8);
         let compressed_length = 16 + 4 * bytes_per_pixel;
         if length == compressed_length {
-            decompress_brush(read_bytes(src, length)?, bytes_per_pixel)
+            // A compressed color brush ([MS-RDPEGDI] 2.2.2.2.1.2.7.1) holds sixteen bytes of 2-bit palette indices,
+            // bottom row first, followed by a four-entry palette.
+            let (indices, palette) = read_bytes(src, length)?.split_at(16);
+            let mut pixels = vec![0u8; 8 * 8 * bytes_per_pixel];
+            for y in 0..8 {
+                for x in 0..8 {
+                    let byte = indices[y * 2 + x / 4];
+                    let index = usize::from((byte >> ((3 - (x % 4)) * 2)) & 0x03);
+                    let dst = ((7 - y) * 8 + x) * bytes_per_pixel;
+                    let src = index * bytes_per_pixel;
+                    pixels[dst..dst + bytes_per_pixel].copy_from_slice(&palette[src..src + bytes_per_pixel]);
+                }
+            }
+            pixels
         } else {
             // An uncompressed brush is always eight full scanlines, so iBytes is not checked:
             // at 32 bpp the 256 bytes do not fit in its eight bits.
@@ -401,21 +408,4 @@ fn decode_cache_brush(src: &mut ReadCursor<'_>) -> DecodeResult<CacheBrush> {
         height,
         data,
     })
-}
-
-/// Expands a compressed color brush ([MS-RDPEGDI] 2.2.2.2.1.2.7.1): sixteen bytes of 2-bit
-/// palette indices, bottom row first, followed by a four-entry palette.
-fn decompress_brush(raw: &[u8], bytes_per_pixel: usize) -> Vec<u8> {
-    let (indices, palette) = raw.split_at(16);
-    let mut out = vec![0u8; 8 * 8 * bytes_per_pixel];
-    for y in 0..8 {
-        for x in 0..8 {
-            let byte = indices[y * 2 + x / 4];
-            let index = usize::from((byte >> ((3 - (x % 4)) * 2)) & 0x03);
-            let dst = ((7 - y) * 8 + x) * bytes_per_pixel;
-            let src = index * bytes_per_pixel;
-            out[dst..dst + bytes_per_pixel].copy_from_slice(&palette[src..src + bytes_per_pixel]);
-        }
-    }
-    out
 }
