@@ -2675,6 +2675,323 @@ fn test_a_suspension_naming_an_expired_frame_still_suspends() {
 }
 
 // ============================================================================
+// Surface To Surface Tests
+// ============================================================================
+
+fn point(x: u16, y: u16) -> Point {
+    Point { x, y }
+}
+
+/// A server with a 64x64 source surface and a 32x16 destination, so a copy checked against the wrong surface shows.
+fn surface_copy_server() -> (GraphicsPipelineServer, u16, u16) {
+    let (mut server, source) = mixed_frame_server(CapabilitySet::V8 {
+        flags: CapabilitiesV8Flags::empty(),
+    });
+    let destination = server.create_surface(32, 16).expect("create destination surface");
+    server.drain_output();
+    (server, source, destination)
+}
+
+/// A 16x4 rectangle of the source surface.
+const COPY_SOURCE: ExclusiveRectangle = ExclusiveRectangle {
+    left: 8,
+    top: 8,
+    right: 24,
+    bottom: 12,
+};
+
+/// The origin of the destination, and the point whose copy ends at its bottom-right corner.
+fn copy_points() -> Vec<Point> {
+    vec![point(0, 0), point(16, 12)]
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.5 (surfaceIdSrc, surfaceIdDest, rectSrc bounding the source bitmap and destPts, the target points on the destination surface)
+// oracle: spec MS-RDPEGFX §3.2.5.5 (an RDPGFX_SURFACE_TO_SURFACE_PDU MUST be part of a logical frame delineated by RDPGFX_START_FRAME_PDU and RDPGFX_END_FRAME_PDU)
+// oracle: spec MS-RDPEGFX §2.2.2.12 (the frameId of RDPGFX_END_FRAME_PDU is the ID assigned to the frame in RDPGFX_START_FRAME_PDU)
+// oracle: spec MS-RDPEGFX §2.2.3.1 (RDPGFX_CAPSET_VERSION8 has no flag that concerns a surface copy)
+#[test]
+fn a_surface_copy_is_sent_with_its_rectangle_and_points() {
+    let (mut server, source, destination) = surface_copy_server();
+
+    let frame_id = server
+        .try_send_surface_to_surface(source, COPY_SOURCE, destination, copy_points(), 42)
+        .expect("queue surface copy");
+
+    match decode_drained_pdus(&mut server).as_slice() {
+        [
+            GfxPdu::StartFrame(start),
+            GfxPdu::SurfaceToSurface(copy),
+            GfxPdu::EndFrame(end),
+        ] => {
+            assert_eq!(start.frame_id, frame_id);
+            assert_eq!(end.frame_id, start.frame_id);
+            assert_eq!(copy.source_surface_id, source);
+            assert_eq!(copy.destination_surface_id, destination);
+            assert_eq!(copy.source_rectangle, COPY_SOURCE);
+            assert_eq!(copy.destination_points, copy_points());
+        }
+        pdus => panic!("expected StartFrame, SurfaceToSurface, EndFrame; got {pdus:?}"),
+    }
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.5 (the message can "replicate bitmap data within the same surface")
+#[test]
+fn a_scroll_within_one_surface_is_sent() {
+    let (mut server, source, _) = surface_copy_server();
+    let below_the_first_rows = ExclusiveRectangle {
+        left: 0,
+        top: 8,
+        right: 64,
+        bottom: 64,
+    };
+
+    server
+        .try_send_surface_to_surface(source, below_the_first_rows.clone(), source, vec![point(0, 0)], 0)
+        .expect("queue scroll");
+
+    match decode_drained_pdus(&mut server).as_slice() {
+        [_, GfxPdu::SurfaceToSurface(copy), _] => {
+            assert_eq!(copy.source_surface_id, source);
+            assert_eq!(copy.destination_surface_id, source);
+            assert_eq!(copy.source_rectangle, below_the_first_rows);
+            assert_eq!(copy.destination_points, vec![point(0, 0)]);
+        }
+        pdus => panic!("expected StartFrame, SurfaceToSurface, EndFrame; got {pdus:?}"),
+    }
+}
+
+#[rstest]
+// oracle: mutant accepting an empty source rectangle, so a copy of no pixels is sent
+#[case::empty_source(ExclusiveRectangle { left: 8, top: 8, right: 8, bottom: 12 }, copy_points())]
+// oracle: reference FreeRDP/FreeRDP@cc7229b0e479:libfreerdp/gdi/gfx.c (gdi_SurfaceToSurface fails the command when is_rect_valid fails rectSrc, whose left is past its right)
+#[case::inverted_source(ExclusiveRectangle { left: 24, top: 8, right: 8, bottom: 12 }, copy_points())]
+// oracle: reference FreeRDP/FreeRDP@cc7229b0e479:libfreerdp/gdi/gfx.c (gdi_SurfaceToSurface fails the command when is_rect_valid fails rectSrc, which isn't within the source surface)
+#[case::source_past_the_source_surface(ExclusiveRectangle { left: 60, top: 8, right: 70, bottom: 12 }, copy_points())]
+// oracle: reference FreeRDP/FreeRDP@cc7229b0e479:libfreerdp/gdi/gfx.c (gdi_SurfaceToSurface fails the command when the copy at a destination point isn't within the destination surface)
+#[case::copy_past_the_destination_right_edge(COPY_SOURCE, vec![point(0, 0), point(17, 0)])]
+// oracle: reference FreeRDP/FreeRDP@cc7229b0e479:libfreerdp/gdi/gfx.c (gdi_SurfaceToSurface fails the command when the copy at a destination point isn't within the destination surface)
+#[case::copy_past_the_destination_bottom_edge(COPY_SOURCE, vec![point(0, 0), point(0, 13)])]
+fn a_surface_copy_the_client_cannot_make_is_refused(
+    #[case] source_rectangle: ExclusiveRectangle,
+    #[case] points: Vec<Point>,
+) {
+    let (mut server, source, destination) = surface_copy_server();
+
+    assert_eq!(
+        server.try_send_surface_to_surface(source, source_rectangle, destination, points, 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+// oracle: mutant accepting an empty list, so a frame that copies nothing is sent
+#[test]
+fn a_surface_copy_to_no_points_is_refused() {
+    let (mut server, source, destination) = surface_copy_server();
+
+    assert_eq!(
+        server.try_send_surface_to_surface(source, COPY_SOURCE, destination, Vec::new(), 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.5 (destPtsCount is a 16-bit unsigned integer that specifies the number of points)
+#[test]
+fn a_surface_copy_to_as_many_points_as_the_count_can_hold_is_sent() {
+    let (mut server, source, destination) = surface_copy_server();
+
+    server
+        .try_send_surface_to_surface(
+            source,
+            COPY_SOURCE,
+            destination,
+            vec![point(0, 0); usize::from(u16::MAX)],
+            0,
+        )
+        .expect("queue surface copy");
+
+    match decode_drained_pdus(&mut server).as_slice() {
+        [_, GfxPdu::SurfaceToSurface(copy), _] => assert_eq!(copy.destination_points.len(), usize::from(u16::MAX)),
+        pdus => panic!(
+            "expected StartFrame, SurfaceToSurface, EndFrame; got {} PDUs",
+            pdus.len()
+        ),
+    }
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.5 (destPtsCount is a 16-bit unsigned integer that specifies the number of points)
+#[test]
+fn a_surface_copy_to_more_points_than_the_count_can_hold_is_refused() {
+    let (mut server, source, destination) = surface_copy_server();
+
+    assert_eq!(
+        server.try_send_surface_to_surface(
+            source,
+            COPY_SOURCE,
+            destination,
+            vec![point(0, 0); usize::from(u16::MAX) + 1],
+            0
+        ),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+/// A server with a 64x64 source surface and a 40000x40000 destination, wide and tall enough that a copy of one pixel
+/// lies inside it at any coordinate a signed 16-bit point can carry and some it can't.
+fn large_destination_server() -> (GraphicsPipelineServer, u16, u16) {
+    let (mut server, source) = mixed_frame_server(CapabilitySet::V8 {
+        flags: CapabilitiesV8Flags::empty(),
+    });
+    let large = server.create_surface(40000, 40000).expect("create large surface");
+    server.drain_output();
+    (server, source, large)
+}
+
+const ONE_PIXEL: ExclusiveRectangle = ExclusiveRectangle {
+    left: 0,
+    top: 0,
+    right: 1,
+    bottom: 1,
+};
+
+// oracle: spec MS-RDPEGFX §2.2.1.1 (the x and y of an RDPGFX_POINT16 are 16-bit signed integers, so 32,767 is the largest)
+#[rstest]
+#[case::x(point(32767, 0))]
+#[case::y(point(0, 32767))]
+fn a_point_at_the_largest_signed_coordinate_is_sent(#[case] largest: Point) {
+    let (mut server, source, large) = large_destination_server();
+
+    server
+        .try_send_surface_to_surface(source, ONE_PIXEL, large, vec![largest.clone()], 0)
+        .expect("queue surface copy");
+
+    match decode_drained_pdus(&mut server).as_slice() {
+        [_, GfxPdu::SurfaceToSurface(copy), _] => assert_eq!(copy.destination_points, vec![largest]),
+        pdus => panic!("expected StartFrame, SurfaceToSurface, EndFrame; got {pdus:?}"),
+    }
+}
+
+// oracle: spec MS-RDPEGFX §2.2.1.1 (the x and y of an RDPGFX_POINT16 are 16-bit signed integers)
+#[rstest]
+#[case::x(point(32768, 0))]
+#[case::y(point(0, 32768))]
+fn a_point_the_signed_coordinates_cannot_carry_is_refused(#[case] beyond: Point) {
+    let (mut server, source, large) = large_destination_server();
+
+    assert_eq!(
+        server.try_send_surface_to_surface(source, ONE_PIXEL, large, vec![beyond], 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+}
+
+// oracle: spec MS-RDPEGFX §1.7 (the capability exchange takes place before any graphics messages flow on the wire)
+#[test]
+fn a_surface_copy_is_not_sent_before_the_capabilities_are_confirmed() {
+    let mut server = GraphicsPipelineServer::new(Box::new(TestHandler::new()));
+
+    assert_eq!(
+        server.try_send_surface_to_surface(0, COPY_SOURCE, 1, copy_points(), 0),
+        Err(FrameSubmissionError::NotReady)
+    );
+    assert!(!server.has_pending_output());
+}
+
+// oracle: spec MS-RDPEGFX §3.2.5.5 (the source and target surfaces identified in surfaceIdSrc and surfaceIdDest MUST exist on the client)
+#[test]
+fn a_surface_copy_from_an_unknown_surface_is_refused() {
+    let (mut server, source, destination) = surface_copy_server();
+    let unknown = source.max(destination) + 1;
+
+    assert_eq!(
+        server.try_send_surface_to_surface(unknown, COPY_SOURCE, destination, copy_points(), 0),
+        Err(FrameSubmissionError::UnknownSurface { surface_id: unknown })
+    );
+    assert!(!server.has_pending_output());
+}
+
+// oracle: spec MS-RDPEGFX §3.2.5.5 (the source and target surfaces identified in surfaceIdSrc and surfaceIdDest MUST exist on the client)
+#[test]
+fn a_surface_copy_to_an_unknown_surface_is_refused() {
+    let (mut server, source, destination) = surface_copy_server();
+    let unknown = source.max(destination) + 1;
+
+    assert_eq!(
+        server.try_send_surface_to_surface(source, COPY_SOURCE, unknown, copy_points(), 0),
+        Err(FrameSubmissionError::UnknownSurface { surface_id: unknown })
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+/// A server whose acknowledgement window of one frame is full.
+fn backpressured_surface_copy_server() -> (GraphicsPipelineServer, u16, u16) {
+    let (mut server, source, destination) = surface_copy_server();
+    server.set_max_frames_in_flight(1);
+    server
+        .try_send_surface_to_surface(source, COPY_SOURCE, destination, copy_points(), 0)
+        .expect("first copy");
+    server.drain_output();
+    (server, source, destination)
+}
+
+// oracle: mutant dropping the backpressure check, so a client that is behind is sent more frames
+#[test]
+fn a_surface_copy_is_refused_under_backpressure() {
+    let (mut server, source, destination) = backpressured_surface_copy_server();
+
+    assert_eq!(
+        server.try_send_surface_to_surface(source, COPY_SOURCE, destination, copy_points(), 16),
+        Err(FrameSubmissionError::Backpressured {
+            frames_in_flight: 1,
+            max_frames_in_flight: 1
+        })
+    );
+    assert!(!server.has_pending_output());
+}
+
+// oracle: mutant moving the argument checks after the backpressure check, so a malformed argument is reported as backpressure
+#[rstest]
+#[case::no_points(COPY_SOURCE, Vec::new())]
+#[case::empty_source(ExclusiveRectangle { left: 8, top: 8, right: 8, bottom: 12 }, copy_points())]
+#[case::source_with_no_height(ExclusiveRectangle { left: 8, top: 8, right: 24, bottom: 8 }, copy_points())]
+fn a_malformed_surface_copy_is_refused_even_when_backpressured(
+    #[case] source_rectangle: ExclusiveRectangle,
+    #[case] points: Vec<Point>,
+) {
+    let (mut server, source, destination) = backpressured_surface_copy_server();
+
+    assert_eq!(
+        server.try_send_surface_to_surface(source, source_rectangle, destination, points, 16),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+}
+
+// oracle: mutant checking that a copy fits its surfaces before the backpressure check
+#[rstest]
+#[case::source_outside_its_surface(ExclusiveRectangle { left: 56, top: 8, right: 72, bottom: 12 }, copy_points())]
+#[case::copy_outside_the_destination(COPY_SOURCE, vec![Point { x: 17, y: 0 }])]
+fn a_surface_copy_that_does_not_fit_is_reported_as_backpressure_when_backpressured(
+    #[case] source_rectangle: ExclusiveRectangle,
+    #[case] points: Vec<Point>,
+) {
+    let (mut server, source, destination) = backpressured_surface_copy_server();
+
+    assert_eq!(
+        server.try_send_surface_to_surface(source, source_rectangle, destination, points, 16),
+        Err(FrameSubmissionError::Backpressured {
+            frames_in_flight: 1,
+            max_frames_in_flight: 1
+        })
+    );
+}
+
+// ============================================================================
 // Bitmap Cache Tests
 // ============================================================================
 
