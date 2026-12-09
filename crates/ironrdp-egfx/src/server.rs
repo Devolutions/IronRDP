@@ -2335,6 +2335,9 @@ impl GraphicsPipelineServer {
     /// `planar_data` must represent a bitmap with the supplied destination
     /// dimensions and use the target surface's pixel format.
     ///
+    /// Always places the bitmap at the surface origin.
+    /// To send only the part of a frame that changed, use [`Self::try_send_planar_region()`].
+    ///
     /// Returns `Some(frame_id)` if queued, `None` if the server is not ready,
     /// the surface does not exist, the destination exceeds the surface, or
     /// backpressure is active.
@@ -2382,6 +2385,58 @@ impl GraphicsPipelineServer {
         self.output_queue.push_back(GfxPdu::EndFrame(EndFramePdu { frame_id }));
 
         Some(frame_id)
+    }
+
+    /// Queue part of a frame as an RDP 6.0 Planar bitmap, with a typed rejection.
+    ///
+    /// The bitmap goes in a `WireToSurface1` with `Codec1Type::Planar`, placed at `region` instead of at the surface
+    /// origin, so a caller that knows which part of the screen changed can send only that part.
+    /// MS-RDPEGFX [2.2.2.1] (`RDPGFX_WIRE_TO_SURFACE_PDU_1`) makes the destination rectangle both the point the decoded
+    /// bitmap is copied to and the bitmap's width and height, and an `RDP6_BITMAP_STREAM` carries no dimensions of its
+    /// own (MS-RDPEGDI 2.2.2.5.1), so the client decodes `planar_data` with those of `region`.
+    ///
+    /// `planar_data` is sent as is and must be an `RDP6_BITMAP_STREAM` of a bitmap the size of `region`.
+    /// `region` uses exclusive right and bottom bounds, like the wire-format `RDPGFX_RECT16`.
+    ///
+    /// No capability flag is needed, since none of the capability sets of MS-RDPEGFX 2.2.3 has one for Planar.
+    ///
+    /// An empty region, a region that doesn't lie inside the surface and an empty `planar_data`, which can't hold the
+    /// one-byte `FormatHeader` a stream starts with, are rejected with [`FrameSubmissionError::InvalidFrame`], as in
+    /// [`Self::try_send_uncompressed_region()`].
+    ///
+    /// [2.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/fb919fce-cc97-4d2b-8cf5-a737a00ef1a6
+    pub fn try_send_planar_region(
+        &mut self,
+        surface_id: u16,
+        planar_data: Vec<u8>,
+        region: ExclusiveRectangle,
+        timestamp_ms: u32,
+    ) -> Result<u32, FrameSubmissionError> {
+        // The checks that need only the arguments come first, as in the other region senders, so the rejection doesn't
+        // vary with readiness or backpressure and isn't counted as backpressure.
+        if !(region.left < region.right && region.top < region.bottom) || planar_data.is_empty() {
+            return Err(FrameSubmissionError::InvalidFrame);
+        }
+        let surface = self.prepare_with(surface_id, |_| Ok(()))?;
+        // Whether the region lies inside the surface needs the surface, so it follows the lookup.
+        if !Self::rect_fits_surface(&surface, &region) {
+            return Err(FrameSubmissionError::InvalidFrame);
+        }
+
+        let timestamp = Self::make_timestamp(timestamp_ms);
+        let frame_id = self.frames.begin_frame(timestamp);
+        self.output_queue
+            .push_back(GfxPdu::StartFrame(StartFramePdu { timestamp, frame_id }));
+        self.output_queue.push_back(GfxPdu::WireToSurface1(WireToSurface1Pdu {
+            surface_id,
+            codec_id: Codec1Type::Planar,
+            pixel_format: surface.pixel_format,
+            destination_rectangle: region,
+            bitmap_data: planar_data,
+        }));
+        self.output_queue.push_back(GfxPdu::EndFrame(EndFramePdu { frame_id }));
+
+        Ok(frame_id)
     }
 
     /// Queue an uncompressed bitmap frame for transmission via EGFX
