@@ -9,6 +9,7 @@ use ironrdp_pdu::rdp::headers::{
 use ironrdp_pdu::rdp::refresh_rectangle::RefreshRectanglePdu;
 use ironrdp_pdu::rdp::suppress_output::SuppressOutputPdu;
 use ironrdp_server_session::{ServerActiveStage, ServerActiveStageOutput};
+use rstest::rstest;
 
 use super::{IO_CHANNEL_ID, USER_CHANNEL_ID, builder, client_frame, now};
 
@@ -117,6 +118,81 @@ fn a_refresh_rect_without_areas_asks_for_nothing() {
     let mut stage = builder(Default::default()).build();
 
     let outputs = send_share_data(&mut stage, refresh_rect(Vec::new()));
+
+    assert!(outputs.is_empty(), "{outputs:?}");
+}
+
+fn suppress_output(desktop_rect: Option<InclusiveRectangle>) -> ShareDataPdu {
+    ShareDataPdu::SuppressOutput(SuppressOutputPdu { desktop_rect })
+}
+
+// oracle: spec MS-RDPBCGR §2.2.11.3.1 (the redraw covers desktopRect; that it redraws at all is the server's choice)
+// oracle: mutant dropping the resume, dropping the redraw, redrawing on the suppression, or redrawing another rectangle
+#[test]
+fn resuming_after_suppress_output_redraws_the_desktop_rectangle() {
+    let mut stage = builder(Default::default()).build();
+
+    let outputs = send_share_data(&mut stage, suppress_output(None));
+
+    assert!(
+        matches!(outputs.as_slice(), [ServerActiveStageOutput::DisplaySuppressed(true)]),
+        "{outputs:?}"
+    );
+
+    let outputs = send_share_data(&mut stage, suppress_output(Some(area(0, 0, 1023, 767))));
+
+    assert!(
+        matches!(
+            outputs.as_slice(),
+            [
+                ServerActiveStageOutput::DisplaySuppressed(false),
+                ServerActiveStageOutput::Redraw(redraw),
+            ] if *redraw == area(0, 0, 1023, 767)
+        ),
+        "{outputs:?}"
+    );
+}
+
+// oracle: mutant redrawing for a resume that ends no suppression, which is what a client sends as it connects
+#[test]
+fn a_resume_that_ends_no_suppression_asks_for_nothing() {
+    let mut stage = builder(Default::default()).build();
+
+    let outputs = send_share_data(&mut stage, suppress_output(Some(area(0, 0, 1023, 767))));
+    assert!(outputs.is_empty(), "{outputs:?}");
+
+    send_share_data(&mut stage, suppress_output(None));
+    send_share_data(&mut stage, suppress_output(Some(area(0, 0, 1023, 767))));
+
+    let outputs = send_share_data(&mut stage, suppress_output(Some(area(0, 0, 1023, 767))));
+    assert!(outputs.is_empty(), "{outputs:?}");
+}
+
+// oracle: mutant redrawing a reversed rectangle, whichever axis is reversed, or leaving the display suppressed
+#[rstest]
+#[case::left_past_right(area(1023, 0, 0, 767))]
+#[case::top_past_bottom(area(0, 767, 1023, 0))]
+#[case::both(area(1023, 767, 0, 0))]
+fn resuming_with_a_reversed_rectangle_draws_nothing_again(#[case] reversed: InclusiveRectangle) {
+    let mut stage = builder(Default::default()).build();
+    send_share_data(&mut stage, suppress_output(None));
+
+    let outputs = send_share_data(&mut stage, suppress_output(Some(reversed)));
+
+    assert!(
+        matches!(outputs.as_slice(), [ServerActiveStageOutput::DisplaySuppressed(false)]),
+        "{outputs:?}"
+    );
+}
+
+// oracle: mutant redrawing at a resume that follows a Refresh Rect PDU which already ended the suppression
+#[test]
+fn a_resume_after_a_refresh_rect_ended_the_suppression_asks_for_nothing() {
+    let mut stage = builder(Default::default()).build();
+    send_share_data(&mut stage, suppress_output(None));
+    send_share_data(&mut stage, refresh_rect(vec![area(0, 0, 63, 63)]));
+
+    let outputs = send_share_data(&mut stage, suppress_output(Some(area(0, 0, 1023, 767))));
 
     assert!(outputs.is_empty(), "{outputs:?}");
 }
