@@ -3512,3 +3512,255 @@ fn an_encoding_context_is_not_deleted_before_the_server_is_ready() {
     assert!(!server.delete_encoding_context(surface_id, 7));
     assert!(server.drain_output().is_empty());
 }
+
+// ============================================================================
+// Capabilities Confirm Without a Matching Server Set
+// ============================================================================
+
+/// No capability set in MS-RDPEGFX 2.2.3 defines this bit.
+const UNDEFINED_CAPS_FLAG: u32 = 0x100;
+
+/// A server that offers every capability version except the one the client advertises.
+fn offering_every_version_but(advertised: &CapabilitySet) -> Box<dyn GraphicsPipelineHandler> {
+    let offered = TestHandler::new()
+        .preferred_capabilities()
+        .into_iter()
+        .filter(|offered| core::mem::discriminant(offered) != core::mem::discriminant(advertised))
+        .collect();
+    Box::new(PreferredCapsHandler(offered))
+}
+
+// oracle: spec MS-RDPEGFX §1.7 (only the flags sent in the confirm apply to the connection)
+#[rstest]
+// oracle: spec MS-RDPEGFX §2.2.3.1 (defines no flag but THINCLIENT and SMALL_CACHE)
+#[case::v8(
+    CapabilitySet::V8 {
+        flags: CapabilitiesV8Flags::SMALL_CACHE | CapabilitiesV8Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V8 { flags: CapabilitiesV8Flags::SMALL_CACHE },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.2 (AVC420_ENABLED lets the server send AVC420, and the server offered no 8.1 set)
+#[case::v8_1(
+    CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::SMALL_CACHE | CapabilitiesV81Flags::AVC420_ENABLED },
+    CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::SMALL_CACHE },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.3 (defines no flag but SMALL_CACHE and AVC_DISABLED)
+#[case::v10(
+    CapabilitySet::V10 {
+        flags: CapabilitiesV10Flags::SMALL_CACHE | CapabilitiesV10Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V10 { flags: CapabilitiesV10Flags::SMALL_CACHE },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.5 (defines no flag but SMALL_CACHE and AVC_DISABLED)
+#[case::v10_2(
+    CapabilitySet::V10_2 {
+        flags: CapabilitiesV10Flags::SMALL_CACHE | CapabilitiesV10Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V10_2 { flags: CapabilitiesV10Flags::SMALL_CACHE },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.6 (defines no flag but AVC_DISABLED and AVC_THINCLIENT)
+#[case::v10_3(
+    CapabilitySet::V10_3 { flags: CapabilitiesV103Flags::from_bits_retain(UNDEFINED_CAPS_FLAG) },
+    CapabilitySet::V10_3 { flags: CapabilitiesV103Flags::empty() },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.7 (defines no flag but SMALL_CACHE, AVC_DISABLED and AVC_THINCLIENT)
+#[case::v10_4(
+    CapabilitySet::V10_4 {
+        flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V10_4 { flags: CapabilitiesV104Flags::SMALL_CACHE },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.8 (defines no flag but SMALL_CACHE, AVC_DISABLED and AVC_THINCLIENT)
+#[case::v10_5(
+    CapabilitySet::V10_5 {
+        flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V10_5 { flags: CapabilitiesV104Flags::SMALL_CACHE },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.9 (defines no flag but SMALL_CACHE, AVC_DISABLED and AVC_THINCLIENT)
+#[case::v10_6(
+    CapabilitySet::V10_6 {
+        flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V10_6 { flags: CapabilitiesV104Flags::SMALL_CACHE },
+)]
+// oracle: reference FreeRDP/FreeRDP@2d83e7295878:include/freerdp/channels/rdpgfx.h (RDPGFX_CAPVERSION_106_ERR is 0x000A0601)
+// oracle: spec MS-RDPEGFX §2.2.3.9 (defines no flag but SMALL_CACHE, AVC_DISABLED and AVC_THINCLIENT)
+#[case::v10_6_err(
+    CapabilitySet::V10_6Err {
+        flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V10_6Err { flags: CapabilitiesV104Flags::SMALL_CACHE },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.10 (defines only SMALL_CACHE, AVC_DISABLED, AVC_THINCLIENT and SCALEDMAP_DISABLE)
+#[case::v10_7(
+    CapabilitySet::V10_7 {
+        flags: CapabilitiesV107Flags::SMALL_CACHE | CapabilitiesV107Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::SMALL_CACHE },
+)]
+fn a_fallback_confirm_drops_flags_the_server_never_offered(
+    #[case] advertised: CapabilitySet,
+    #[case] confirmed: CapabilitySet,
+) {
+    assert_eq!(
+        confirm_on_the_wire(offering_every_version_but(&advertised), advertised),
+        confirmed
+    );
+}
+
+// oracle: spec MS-RDPEGFX §1.7 (only the flags in the confirm apply, so a dropped limit no longer binds the server)
+#[rstest]
+// oracle: spec MS-RDPEGFX §2.2.3.1 (THINCLIENT limits the bitmap cache and rules out RemoteFX Progressive)
+#[case::thinclient_v8(
+    CapabilitySet::V8 {
+        flags: CapabilitiesV8Flags::THIN_CLIENT | CapabilitiesV8Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V8 { flags: CapabilitiesV8Flags::THIN_CLIENT },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.2 (THINCLIENT, as 2.2.3.1 defines it, may be a version 8.1 set's only flag)
+#[case::thinclient_v8_1(
+    CapabilitySet::V8_1 {
+        flags: CapabilitiesV81Flags::THIN_CLIENT | CapabilitiesV81Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::THIN_CLIENT },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.3 (AVC_DISABLED rules out AVC in any mode)
+#[case::avc_disabled_v10(
+    CapabilitySet::V10 {
+        flags: CapabilitiesV10Flags::AVC_DISABLED | CapabilitiesV10Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V10 { flags: CapabilitiesV10Flags::AVC_DISABLED },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.5 (AVC_DISABLED rules out AVC in any mode)
+#[case::avc_disabled_v10_2(
+    CapabilitySet::V10_2 {
+        flags: CapabilitiesV10Flags::AVC_DISABLED | CapabilitiesV10Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V10_2 { flags: CapabilitiesV10Flags::AVC_DISABLED },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.6 (AVC_DISABLED rules out AVC in any mode)
+#[case::avc_disabled_v10_3(
+    CapabilitySet::V10_3 {
+        flags: CapabilitiesV103Flags::AVC_DISABLED | CapabilitiesV103Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V10_3 { flags: CapabilitiesV103Flags::AVC_DISABLED },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.7 (SMALL_CACHE limits the bitmap cache and AVC_DISABLED rules out AVC)
+// oracle: mutant confirming the fallback as if the server offered the version with no flags, which drops this one
+#[case::small_cache_and_avc_disabled_v10_4(
+    CapabilitySet::V10_4 {
+        flags: CapabilitiesV104Flags::SMALL_CACHE
+            | CapabilitiesV104Flags::AVC_DISABLED
+            | CapabilitiesV104Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V10_4 { flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::AVC_DISABLED },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.10 (AVC_DISABLED, as 2.2.3.7 defines it, rules out AVC)
+#[case::avc_disabled_v10_7(
+    CapabilitySet::V10_7 {
+        flags: CapabilitiesV107Flags::AVC_DISABLED | CapabilitiesV107Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::AVC_DISABLED },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.10 (SCALEDMAP_DISABLE rules out the scaled surface mapping PDUs)
+// oracle: mutant confirming the fallback as if the server offered the version with no flags, which drops this one
+#[case::scaledmap_disable_v10_7(
+    CapabilitySet::V10_7 {
+        flags: CapabilitiesV107Flags::SCALEDMAP_DISABLE | CapabilitiesV107Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::SCALEDMAP_DISABLE },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.6 (AVC_THINCLIENT is a client preference, which binds the server to nothing)
+// oracle: reference FreeRDP/FreeRDP@2d83e7295878:channels/rdpgfx/client/rdpgfx_main.c (a thin client rejects a confirm without SMALL_CACHE or AVC_THINCLIENT)
+// oracle: mutant confirming the fallback as if the server offered the version with no flags, which drops this one
+#[case::avc_thinclient_v10_3(
+    CapabilitySet::V10_3 {
+        flags: CapabilitiesV103Flags::AVC_THIN_CLIENT | CapabilitiesV103Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V10_3 { flags: CapabilitiesV103Flags::AVC_THIN_CLIENT },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.9 (AVC_THINCLIENT, as 2.2.3.6 defines it, is a client preference)
+// oracle: reference FreeRDP/FreeRDP@2d83e7295878:channels/rdpgfx/client/rdpgfx_main.c (a thin client rejects a confirm without SMALL_CACHE or AVC_THINCLIENT)
+// oracle: mutant confirming the fallback as if the server offered the version with no flags, which drops this one
+#[case::avc_thinclient_v10_6_err(
+    CapabilitySet::V10_6Err {
+        flags: CapabilitiesV104Flags::AVC_THIN_CLIENT | CapabilitiesV104Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V10_6Err { flags: CapabilitiesV104Flags::AVC_THIN_CLIENT },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.10 (AVC_THINCLIENT, as 2.2.3.6 defines it, is a client preference)
+// oracle: reference FreeRDP/FreeRDP@2d83e7295878:channels/rdpgfx/client/rdpgfx_main.c (a thin client rejects a confirm without SMALL_CACHE or AVC_THINCLIENT)
+// oracle: mutant confirming the fallback as if the server offered the version with no flags, which drops this one
+#[case::avc_thinclient_v10_7(
+    CapabilitySet::V10_7 {
+        flags: CapabilitiesV107Flags::AVC_THIN_CLIENT | CapabilitiesV107Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::AVC_THIN_CLIENT },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.2 (AVC420_ENABLED lets the server send AVC420, while the other two flags limit it)
+#[case::thinclient_and_small_cache_v8_1(
+    CapabilitySet::V8_1 {
+        flags: CapabilitiesV81Flags::THIN_CLIENT
+            | CapabilitiesV81Flags::SMALL_CACHE
+            | CapabilitiesV81Flags::AVC420_ENABLED,
+    },
+    CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::THIN_CLIENT | CapabilitiesV81Flags::SMALL_CACHE },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.6 (AVC_DISABLED MUST NOT be set with AVC_THINCLIENT, and the limit is the one kept)
+#[case::avc_disabled_beside_avc_thinclient_v10_3(
+    CapabilitySet::V10_3 { flags: CapabilitiesV103Flags::AVC_DISABLED | CapabilitiesV103Flags::AVC_THIN_CLIENT },
+    CapabilitySet::V10_3 { flags: CapabilitiesV103Flags::AVC_DISABLED },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.7 (AVC_THINCLIENT, as 2.2.3.6 defines it, MUST NOT be set with AVC_DISABLED)
+#[case::avc_disabled_beside_avc_thinclient_v10_4(
+    CapabilitySet::V10_4 { flags: CapabilitiesV104Flags::AVC_DISABLED | CapabilitiesV104Flags::AVC_THIN_CLIENT },
+    CapabilitySet::V10_4 { flags: CapabilitiesV104Flags::AVC_DISABLED },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.10 (AVC_THINCLIENT, as 2.2.3.6 defines it, MUST NOT be set with AVC_DISABLED)
+#[case::avc_disabled_beside_avc_thinclient_v10_7(
+    CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::AVC_DISABLED | CapabilitiesV107Flags::AVC_THIN_CLIENT },
+    CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::AVC_DISABLED },
+)]
+fn a_fallback_confirm_keeps_the_client_constraints(
+    #[case] advertised: CapabilitySet,
+    #[case] confirmed: CapabilitySet,
+) {
+    assert_eq!(
+        confirm_on_the_wire(offering_every_version_but(&advertised), advertised),
+        confirmed
+    );
+}
+
+// oracle: spec MS-RDPEGFX §3.2.5.19 (the server confirms the highest supported capability set of the advertise)
+#[test]
+fn a_fallback_confirm_takes_the_highest_set_the_client_advertised() {
+    let lower = CapabilitySet::V8_1 {
+        flags: CapabilitiesV81Flags::SMALL_CACHE | CapabilitiesV81Flags::AVC420_ENABLED,
+    };
+    let higher = CapabilitySet::V10_7 {
+        flags: CapabilitiesV107Flags::SCALEDMAP_DISABLE | CapabilitiesV107Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    };
+    let offered = TestHandler::new()
+        .preferred_capabilities()
+        .into_iter()
+        .filter(|offered| !matches!(offered, CapabilitySet::V8_1 { .. } | CapabilitySet::V10_7 { .. }))
+        .collect();
+    let mut server = GraphicsPipelineServer::new(Box::new(PreferredCapsHandler(offered)));
+    let advertise = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[lower, higher]));
+
+    let sent = server
+        .process(0, &encode_pdu(&advertise))
+        .expect("process capabilities");
+
+    let pdus = decode_pdus(&sent);
+    let [GfxPdu::CapabilitiesConfirm(confirm)] = pdus.as_slice() else {
+        panic!("expected one CapabilitiesConfirm, got {pdus:?}");
+    };
+    assert_eq!(
+        confirm.0.parsed().expect("parse the confirmed set"),
+        Some(CapabilitySet::V10_7 {
+            flags: CapabilitiesV107Flags::SCALEDMAP_DISABLE,
+        })
+    );
+}

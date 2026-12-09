@@ -973,7 +973,7 @@ pub struct CodecCapabilities {
     /// [2.2.3.9]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/8d489900-e903-4778-bb83-691c5ab719d5
     /// [2.2.3.10]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/ba94595b-04de-4fbd-8ee4-89d8ff8f5cf1
     pub avc420_in_mixed_frames: bool,
-    /// The bitmap cache is constrained to 16 MB and 4,096 slots, not 100 MB and 25,600 slots ([MS-RDPEGFX] 3.3.1.4)
+    /// The bitmap cache is constrained to 16 MB and 4,096 slots, not 100 MB and 25,600 slots ([MS-RDPEGFX] 3.3.1.4).
     ///
     /// Set by `SMALL_CACHE`, by `THINCLIENT` in versions 8 and 8.1, and by version 10.3, which has no flag for it.
     ///
@@ -1177,6 +1177,46 @@ fn sanitize_capabilities_for_confirm(mut capabilities: CapabilitySet) -> Capabil
             }
         }
         _ => {}
+    }
+
+    capabilities
+}
+
+/// Keep only the client's constraint flags, for a confirm of a version the server didn't offer.
+///
+/// The server has no flags at that version to intersect with, so AVC420_ENABLED, which would let it send AVC420, is
+/// dropped, as is a bit [MS-RDPEGFX] 2.2.3 doesn't define.
+/// THINCLIENT, SMALL_CACHE, AVC_DISABLED and SCALEDMAP_DISABLE only limit what the server sends, so they're kept.
+/// AVC_THINCLIENT is kept too: [MS-RDPEGFX] 2.2.3.6 makes it a client preference, which binds the server to nothing.
+///
+/// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/
+fn retain_client_constraints(mut capabilities: CapabilitySet) -> CapabilitySet {
+    match &mut capabilities {
+        CapabilitySet::V8 { flags } => *flags &= CapabilitiesV8Flags::THIN_CLIENT | CapabilitiesV8Flags::SMALL_CACHE,
+        CapabilitySet::V8_1 { flags } => {
+            *flags &= CapabilitiesV81Flags::THIN_CLIENT | CapabilitiesV81Flags::SMALL_CACHE;
+        }
+        CapabilitySet::V10 { flags } | CapabilitySet::V10_2 { flags } => {
+            *flags &= CapabilitiesV10Flags::SMALL_CACHE | CapabilitiesV10Flags::AVC_DISABLED;
+        }
+        CapabilitySet::V10_1 => {}
+        CapabilitySet::V10_3 { flags } => {
+            *flags &= CapabilitiesV103Flags::AVC_DISABLED | CapabilitiesV103Flags::AVC_THIN_CLIENT;
+        }
+        CapabilitySet::V10_4 { flags }
+        | CapabilitySet::V10_5 { flags }
+        | CapabilitySet::V10_6 { flags }
+        | CapabilitySet::V10_6Err { flags } => {
+            *flags &= CapabilitiesV104Flags::SMALL_CACHE
+                | CapabilitiesV104Flags::AVC_DISABLED
+                | CapabilitiesV104Flags::AVC_THIN_CLIENT;
+        }
+        CapabilitySet::V10_7 { flags } => {
+            *flags &= CapabilitiesV107Flags::SMALL_CACHE
+                | CapabilitiesV107Flags::AVC_DISABLED
+                | CapabilitiesV107Flags::AVC_THIN_CLIENT
+                | CapabilitiesV107Flags::SCALEDMAP_DISABLE;
+        }
     }
 
     capabilities
@@ -3224,9 +3264,13 @@ impl GraphicsPipelineServer {
                 warn!("No capability match with server preferences, selecting client's highest version");
                 let mut client_sorted = client_caps.clone();
                 client_sorted.sort_by_key(|cap| core::cmp::Reverse(capability_priority(cap)));
-                client_sorted.into_iter().next().unwrap_or(CapabilitySet::V8 {
-                    flags: CapabilitiesV8Flags::empty(),
-                })
+                client_sorted
+                    .into_iter()
+                    .next()
+                    .map(retain_client_constraints)
+                    .unwrap_or(CapabilitySet::V8 {
+                        flags: CapabilitiesV8Flags::empty(),
+                    })
             }),
         );
 
