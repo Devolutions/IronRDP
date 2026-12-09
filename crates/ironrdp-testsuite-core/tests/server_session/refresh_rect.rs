@@ -185,6 +185,51 @@ fn resuming_with_a_reversed_rectangle_draws_nothing_again(#[case] reversed: Incl
     );
 }
 
+// oracle: spec MS-RDPBCGR §3.3.5.11.1 requires updated graphics data for the region the PDU specifies
+// oracle: spec MS-RDPBCGR §2.2.11.1 (right and bottom are inclusive, so equal edges name a pixel, column or row)
+// oracle: mutant treating an area with equal edges, which names the pixel or the line on them, as reversed
+#[rstest]
+#[case::one_pixel(area(5, 5, 5, 5))]
+#[case::one_column(area(5, 5, 5, 40))]
+#[case::one_row(area(5, 5, 30, 5))]
+fn a_refresh_rect_keeps_an_area_with_equal_edges(#[case] equal_edges: InclusiveRectangle) {
+    let mut stage = builder(Default::default()).build();
+
+    let outputs = send_share_data(&mut stage, refresh_rect(vec![equal_edges.clone()]));
+
+    assert!(
+        matches!(outputs.as_slice(), [ServerActiveStageOutput::Redraw(redraw)] if *redraw == equal_edges),
+        "{outputs:?}"
+    );
+}
+
+// oracle: spec MS-RDPBCGR §2.2.11.3.1 (the redraw covers desktopRect)
+// oracle: spec MS-RDPBCGR §3.3.5.11.2 (the server MUST stop or resume sending graphics updates, and the section says
+// nothing of redrawing, so that it redraws at all is the server's choice)
+// oracle: spec MS-RDPBCGR §2.2.11.1 (right and bottom are inclusive, so equal edges name a pixel, column or row)
+// oracle: mutant treating a desktop rectangle with equal edges, which names the pixel or the line on them, as reversed
+#[rstest]
+#[case::one_pixel(area(5, 5, 5, 5))]
+#[case::one_column(area(5, 5, 5, 40))]
+#[case::one_row(area(5, 5, 30, 5))]
+fn resuming_with_a_rectangle_with_equal_edges_redraws_it(#[case] equal_edges: InclusiveRectangle) {
+    let mut stage = builder(Default::default()).build();
+    send_share_data(&mut stage, suppress_output(None));
+
+    let outputs = send_share_data(&mut stage, suppress_output(Some(equal_edges.clone())));
+
+    assert!(
+        matches!(
+            outputs.as_slice(),
+            [
+                ServerActiveStageOutput::DisplaySuppressed(false),
+                ServerActiveStageOutput::Redraw(redraw),
+            ] if *redraw == equal_edges
+        ),
+        "{outputs:?}"
+    );
+}
+
 // oracle: mutant redrawing at a resume that follows a Refresh Rect PDU which already ended the suppression
 #[test]
 fn a_resume_after_a_refresh_rect_ended_the_suppression_asks_for_nothing() {

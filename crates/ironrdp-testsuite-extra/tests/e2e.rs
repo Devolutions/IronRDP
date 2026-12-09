@@ -1147,9 +1147,10 @@ async fn a_refresh_rect_over_the_graphics_pipeline_goes_to_the_display() {
 /// The display sent a single frame, so what the server sends after the resume must draw each pixel as that frame did.
 ///
 /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
-// oracle: spec MS-RDPBCGR §2.2.11.2 (product behavior note 38: one Suppress Output PDU that suppresses display updates
-// and another that resumes them force a refresh of the entire virtual desktop)
-// oracle: mutant the server resuming display updates without drawing the desktop again
+// oracle: mutant the server resuming display updates without drawing the desktop again (MS-RDPBCGR 2.2.11.2 product
+// behavior note 38 gives a Suppress Output PDU that suppresses display updates, followed by one that resumes them, as
+// the way to force a refresh of the entire virtual desktop on Microsoft RDP 8.0 and 8.1 servers, but no sentence
+// requires the redraw)
 #[tokio::test]
 async fn resuming_display_updates_has_the_desktop_drawn_again() {
     client_server(
