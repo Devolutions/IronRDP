@@ -19,6 +19,9 @@ const ORDER_TYPE_BITMAP_COMPRESSED_V2: u8 = 0x05;
 const ORDER_TYPE_CACHE_BRUSH: u8 = 0x07;
 const ORDER_TYPE_BITMAP_COMPRESSED_V3: u8 = 0x08;
 
+/// GLYPH_ORDER_REV2 (0x2) in the `flags` nibble of a Cache Glyph order's `extraFlags`.
+const GLYPH_ORDER_REV2: u16 = 0x2 << 4;
+
 /// `extraFlags` bit telling that a compressed Cache Bitmap order omits the compression header.
 const NO_BITMAP_COMPRESSION_HDR: u16 = 0x0400;
 
@@ -134,12 +137,7 @@ pub enum SecondaryOrder {
 
 /// Decodes the body of a secondary order whose header (`orderLength`, `extraFlags`, `orderType`)
 /// has been read. `src` holds exactly the order body.
-pub(super) fn decode(
-    src: &mut ReadCursor<'_>,
-    order_type: u8,
-    extra_flags: u16,
-    glyph_v2: bool,
-) -> DecodeResult<SecondaryOrder> {
+pub(super) fn decode(src: &mut ReadCursor<'_>, order_type: u8, extra_flags: u16) -> DecodeResult<SecondaryOrder> {
     let order = match order_type {
         ORDER_TYPE_BITMAP_UNCOMPRESSED | ORDER_TYPE_CACHE_BITMAP_COMPRESSED => SecondaryOrder::CacheBitmap(
             decode_cache_bitmap(src, order_type == ORDER_TYPE_CACHE_BITMAP_COMPRESSED, extra_flags)?,
@@ -149,7 +147,10 @@ pub(super) fn decode(
         ),
         ORDER_TYPE_BITMAP_COMPRESSED_V3 => SecondaryOrder::CacheBitmapV3(decode_cache_bitmap_v3(src, extra_flags)?),
         ORDER_TYPE_CACHE_COLOR_TABLE => SecondaryOrder::CacheColorTable(decode_cache_color_table(src)?),
-        ORDER_TYPE_CACHE_GLYPH if glyph_v2 => SecondaryOrder::CacheGlyph(decode_cache_glyph_v2(src, extra_flags)?),
+        // GLYPH_ORDER_REV2 in the flags nibble marks Revision 2 ([MS-RDPEGDI] 2.2.2.2.1.2.6).
+        ORDER_TYPE_CACHE_GLYPH if extra_flags & GLYPH_ORDER_REV2 != 0 => {
+            SecondaryOrder::CacheGlyph(decode_cache_glyph_v2(src, extra_flags)?)
+        }
         ORDER_TYPE_CACHE_GLYPH => SecondaryOrder::CacheGlyph(decode_cache_glyph(src)?),
         ORDER_TYPE_CACHE_BRUSH => SecondaryOrder::CacheBrush(decode_cache_brush(src)?),
         _ => SecondaryOrder::Unknown { order_type },
@@ -375,12 +376,12 @@ fn decode_cache_brush(src: &mut ReadCursor<'_>) -> DecodeResult<CacheBrush> {
         rows
     } else {
         let bytes_per_pixel = usize::from(bpp).div_ceil(8);
-        let compressed_length = 16 + 4 * bytes_per_pixel;
+        let compressed_length = 16 /* 2-bit indices */ + 4 /* palette entries */ * bytes_per_pixel;
         if length == compressed_length {
             // A compressed color brush ([MS-RDPEGDI] 2.2.2.2.1.2.7.1) holds sixteen bytes of 2-bit palette indices,
             // bottom row first, followed by a four-entry palette.
             let (indices, palette) = read_bytes(src, length)?.split_at(16);
-            let mut pixels = vec![0u8; 8 * 8 * bytes_per_pixel];
+            let mut pixels = vec![0u8; 8 /* width */ * 8 /* height */ * bytes_per_pixel];
             for y in 0..8 {
                 for x in 0..8 {
                     let byte = indices[y * 2 + x / 4];
@@ -395,8 +396,8 @@ fn decode_cache_brush(src: &mut ReadCursor<'_>) -> DecodeResult<CacheBrush> {
             // An uncompressed brush is always eight full scanlines, so iBytes is not checked:
             // at 32 bpp the 256 bytes do not fit in its eight bits.
             // The order length still bounds the read.
-            let scanline = 8 * bytes_per_pixel;
-            let raw = read_bytes(src, scanline * 8)?;
+            let scanline = 8 /* width */ * bytes_per_pixel;
+            let raw = read_bytes(src, scanline * 8 /* height */)?;
             raw.chunks_exact(scanline).rev().flatten().copied().collect()
         }
     };

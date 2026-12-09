@@ -626,10 +626,12 @@ impl Bounds {
             (&mut self.right, Self::RIGHT, Self::DELTA_RIGHT),
             (&mut self.bottom, Self::BOTTOM, Self::DELTA_BOTTOM),
         ] {
-            if flags & absolute != 0 {
-                read_coord(src, value, false)?;
-            } else if flags & delta != 0 {
+            // [MS-RDPEGDI] 2.2.2.2.1.1.2: "If both the TS_BOUND_XXX and TS_BOUND_DELTA_XXX flags are present, the
+            // TS_BOUND_XXX flag is ignored."
+            if flags & delta != 0 {
                 read_coord(src, value, true)?;
+            } else if flags & absolute != 0 {
+                read_coord(src, value, false)?;
             }
         }
         Ok(())
@@ -637,7 +639,9 @@ impl Bounds {
 }
 
 /// The last field values of every primary order type, against which new orders are decoded.
-#[derive(Debug, Clone)]
+///
+/// Build it with [`PrimaryOrderState::new`], which sets the initial order type.
+#[derive(Debug, Clone, Default)]
 pub(super) struct PrimaryOrderState {
     pub(super) order_type: u8,
     pub(super) bounds: Bounds,
@@ -665,39 +669,15 @@ pub(super) struct PrimaryOrderState {
     glyph_index: GlyphIndex,
 }
 
-impl Default for PrimaryOrderState {
-    fn default() -> Self {
+impl PrimaryOrderState {
+    pub(super) fn new() -> Self {
         Self {
-            // The order type is PatBlt until the server sends a TS_TYPE_CHANGE ([MS-RDPEGDI] 3.2.1.1).
+            // The order type is PatBlt until the server sends a TS_TYPE_CHANGE ([MS-RDPEGDI] 2.2.2.2.1.1.2).
             order_type: ORDER_TYPE_PATBLT,
-            bounds: Bounds::default(),
-            dst_blt: DstBlt::default(),
-            pat_blt: PatBlt::default(),
-            scr_blt: ScrBlt::default(),
-            draw_nine_grid: DrawNineGrid::default(),
-            multi_draw_nine_grid: MultiDrawNineGrid::default(),
-            line_to: LineTo::default(),
-            opaque_rect: OpaqueRect::default(),
-            save_bitmap: SaveBitmap::default(),
-            mem_blt: MemBlt::default(),
-            mem3_blt: Mem3Blt::default(),
-            multi_dst_blt: MultiDstBlt::default(),
-            multi_pat_blt: MultiPatBlt::default(),
-            multi_scr_blt: MultiScrBlt::default(),
-            multi_opaque_rect: MultiOpaqueRect::default(),
-            fast_index: FastIndex::default(),
-            polygon_sc: PolygonSc::default(),
-            polygon_cb: PolygonCb::default(),
-            polyline: Polyline::default(),
-            fast_glyph: FastGlyph::default(),
-            ellipse_sc: EllipseSc::default(),
-            ellipse_cb: EllipseCb::default(),
-            glyph_index: GlyphIndex::default(),
+            ..Self::default()
         }
     }
-}
 
-impl PrimaryOrderState {
     /// Decodes the fields of the current order type and returns the resulting order.
     pub(super) fn decode_fields(
         &mut self,

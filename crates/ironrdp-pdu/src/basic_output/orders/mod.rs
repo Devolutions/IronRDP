@@ -52,34 +52,51 @@ pub enum DrawingOrder {
 /// An error is not recoverable.
 /// Orders carry no length, so the rest of the update cannot be found, and the primary order state may be left
 /// partly updated, which would make later primary orders decode against the wrong fields.
-/// Stop decoding orders after an error; decode again only after [`OrderDecoder::reset`], once the server has reset
-/// its own state with a Deactivation-Reactivation Sequence.
-#[derive(Debug, Clone, Default)]
+/// After an error, every call fails until [`OrderDecoder::reset`], which belongs after the server has reset its own
+/// state with a Deactivation-Reactivation Sequence.
+#[derive(Debug, Clone)]
 pub struct OrderDecoder {
     primary: primary::PrimaryOrderState,
-    glyph_v2: bool,
+    /// Set when an order fails to decode, until [`OrderDecoder::reset`].
+    failed: bool,
+}
+
+impl Default for OrderDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl OrderDecoder {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            primary: primary::PrimaryOrderState::new(),
+            failed: false,
+        }
     }
 
-    /// Selects the Cache Glyph revision: revision 2 is used when the client advertised
-    /// `GLYPH_SUPPORT_ENCODE` in its Glyph Cache Capability Set.
-    #[must_use]
-    pub fn with_glyph_v2(mut self, glyph_v2: bool) -> Self {
-        self.glyph_v2 = glyph_v2;
-        self
-    }
-
-    /// Forgets all primary order state, as required after a Deactivation-Reactivation Sequence.
+    /// Forgets all primary order state and any earlier error, as required after a Deactivation-Reactivation
+    /// Sequence.
     pub fn reset(&mut self) {
-        self.primary = primary::PrimaryOrderState::default();
+        *self = Self::new();
     }
 
     /// Decodes one drawing order starting at its `controlFlags` byte.
     pub fn decode_order(&mut self, src: &mut ReadCursor<'_>) -> DecodeResult<DrawingOrder> {
+        if self.failed {
+            return Err(invalid_field_err!(
+                "OrderDecoder",
+                "state",
+                "an earlier order failed to decode; reset the decoder first",
+                in: src
+            ));
+        }
+        let result = self.decode_next_order(src);
+        self.failed = result.is_err();
+        result
+    }
+
+    fn decode_next_order(&mut self, src: &mut ReadCursor<'_>) -> DecodeResult<DrawingOrder> {
         let Some(&control_flags) = src.remaining().first() else {
             return Err(invalid_field_err!("controlFlags", "missing order header", in: src));
         };
@@ -99,7 +116,7 @@ impl OrderDecoder {
         src.advance(1);
 
         if control_flags & TS_SECONDARY != 0 {
-            return self.decode_secondary(src).map(DrawingOrder::Secondary);
+            return decode_secondary(src).map(DrawingOrder::Secondary);
         }
 
         self.decode_primary(src, control_flags)
@@ -160,19 +177,19 @@ impl OrderDecoder {
         let order = self.primary.decode_fields(src, field_flags, delta)?;
         Ok(DrawingOrder::Primary { bounds, order })
     }
+}
 
-    fn decode_secondary(&mut self, src: &mut ReadCursor<'_>) -> DecodeResult<SecondaryOrder> {
-        ensure_size!(in: src, size: 2 /* orderLength */ + 2 /* extraFlags */ + 1 /* orderType */);
-        let order_length = src.read_i16();
-        let extra_flags = src.read_u16();
-        let order_type = src.read_u8();
+fn decode_secondary(src: &mut ReadCursor<'_>) -> DecodeResult<SecondaryOrder> {
+    ensure_size!(in: src, size: 2 /* orderLength */ + 2 /* extraFlags */ + 1 /* orderType */);
+    let order_length = src.read_i16();
+    let extra_flags = src.read_u16();
+    let order_type = src.read_u8();
 
-        // orderLength is the order size minus 13; six header bytes are already read.
-        let body_length = usize::try_from(i32::from(order_length) + 7)
-            .map_err(|_| invalid_field_err!("orderLength", "negative secondary order length", in: src))?;
-        let mut body = ReadCursor::new(fields::read_bytes(src, body_length)?);
-        secondary::decode(&mut body, order_type, extra_flags, self.glyph_v2)
-    }
+    // orderLength is the order size minus 13; six header bytes are already read.
+    let body_length = usize::try_from(i32::from(order_length) + 7)
+        .map_err(|_| invalid_field_err!("orderLength", "negative secondary order length", in: src))?;
+    let mut body = ReadCursor::new(fields::read_bytes(src, body_length)?);
+    secondary::decode(&mut body, order_type, extra_flags)
 }
 
 /// Reads the header of a slow-path Orders update, after its `updateType` field, and returns

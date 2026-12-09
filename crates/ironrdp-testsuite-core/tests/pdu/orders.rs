@@ -61,7 +61,8 @@ const OPAQUE_RECT: [u8; 14] = [
     0x11, 0x22, 0x33, // red, green, blue
 ];
 
-// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2 and §2.2.2.2.1.1.2.5 (field flags, TS_DELTA_COORDINATES and the OpaqueRect fields; absent fields keep their previous value)
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2 (field flags and TS_DELTA_COORDINATES; absent fields keep their previous value)
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.5 (seven fields: RedOrPaletteIndex, Green and Blue are one byte each, fields 5 to 7)
 #[test]
 fn opaque_rect_absolute_then_delta() {
     let mut decoder = OrderDecoder::new();
@@ -452,7 +453,7 @@ fn cache_glyph_revision_1() {
     );
 }
 
-// oracle: spec MS-RDPEGDI §2.2.2.2.1.2.6 and §2.2.2.2.1.2.6.1 (cGlyphs and cacheId in extraFlags)
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.2.6 and §2.2.2.2.1.2.6.1 (GLYPH_ORDER_REV2, cGlyphs and cacheId in extraFlags)
 #[test]
 fn cache_glyph_revision_2() {
     #[rustfmt::skip]
@@ -460,9 +461,9 @@ fn cache_glyph_revision_2() {
         0x04, 0x43, 0x05, 0x08, 0x03, // cacheIndex 4, x -3, y 5, cx 8, cy 3
         0x01, 0x02, 0x03, 0x00, // aj, padded to four bytes
     ];
-    // extraFlags: cacheId 2, one glyph.
-    let bytes = secondary_order(0x03, 0x0102, &body);
-    let order = secondary(decode_one(&mut OrderDecoder::new().with_glyph_v2(true), &bytes));
+    // extraFlags: cacheId 2, GLYPH_ORDER_REV2, one glyph.
+    let bytes = secondary_order(0x03, 0x0122, &body);
+    let order = secondary(decode_one(&mut OrderDecoder::new(), &bytes));
     let SecondaryOrder::CacheGlyph(cache) = order else {
         panic!("expected CacheGlyph")
     };
@@ -762,6 +763,31 @@ fn slow_and_fast_path_updates() {
         decoded[1],
         DrawingOrder::AltSec(AltSecOrder::SwitchSurface { bitmap_id: 5 })
     ));
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2 (both TS_BOUND_XXX and TS_BOUND_DELTA_XXX present: the TS_BOUND_XXX flag is ignored)
+#[test]
+fn bounds_delta_flag_takes_precedence() {
+    #[rustfmt::skip]
+    let bytes = [
+        0x0d, 0x0a, // TS_STANDARD | TS_BOUNDS | TS_TYPE_CHANGE, OpaqueRect
+        0x00, // no fields
+        0x11, // TS_BOUND_LEFT | TS_BOUND_DELTA_LEFT
+        0x05, // left +5, one byte
+    ];
+    let (bounds, _) = primary(decode_one(&mut OrderDecoder::new(), &bytes));
+    assert_eq!(bounds.map(|bounds| bounds.left), Some(5));
+}
+
+// oracle: mutant guard against a decoder used after an error decoding against partly updated state
+#[test]
+fn decoder_fails_after_an_error_until_reset() {
+    let mut decoder = OrderDecoder::new();
+    decoder.decode_order(&mut ReadCursor::new(&[0x09, 0x05])).unwrap_err();
+    decoder.decode_order(&mut ReadCursor::new(&OPAQUE_RECT)).unwrap_err();
+
+    decoder.reset();
+    decode_one(&mut decoder, &OPAQUE_RECT);
 }
 
 // oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2 (the initial orderType is TS_ENC_PATBLT_ORDER)

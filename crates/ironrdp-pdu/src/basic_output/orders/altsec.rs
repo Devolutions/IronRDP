@@ -79,18 +79,23 @@ pub(super) fn decode(src: &mut ReadCursor<'_>, control_flags: u8) -> DecodeResul
     }
     src.advance(1);
 
-    let order = match order_type {
-        ORDER_TYPE_SWITCH_SURFACE => AltSecOrder::SwitchSurface {
-            bitmap_id: read_u16(src)?,
-        },
-        ORDER_TYPE_CREATE_OFFSCREEN_BITMAP => AltSecOrder::CreateOffscreenBitmap(decode_create_offscreen_bitmap(src)?),
+    // Orders this crate decodes return from their arm; the others are only read past.
+    match order_type {
+        ORDER_TYPE_SWITCH_SURFACE => {
+            return Ok(AltSecOrder::SwitchSurface {
+                bitmap_id: read_u16(src)?,
+            });
+        }
+        ORDER_TYPE_CREATE_OFFSCREEN_BITMAP => {
+            return Ok(AltSecOrder::CreateOffscreenBitmap(decode_create_offscreen_bitmap(src)?));
+        }
         ORDER_TYPE_FRAME_MARKER => {
             let action = match read_u32(src)? {
                 0 => FrameMarkerAction::Begin,
                 1 => FrameMarkerAction::End,
                 _ => return Err(invalid_field_err!("action", "invalid frame marker action", in: src)),
             };
-            AltSecOrder::FrameMarker(action)
+            return Ok(AltSecOrder::FrameMarker(action));
         }
         ORDER_TYPE_STREAM_BITMAP_FIRST => {
             let flags = read_u8(src)?;
@@ -104,20 +109,17 @@ pub(super) fn decode(src: &mut ReadCursor<'_>, control_flags: u8) -> DecodeResul
                 let _bitmap_size = read_u16(src)?;
             }
             skip_u16_block(src)?;
-            AltSecOrder::Skipped { order_type }
         }
         ORDER_TYPE_STREAM_BITMAP_NEXT => {
             let _flags = read_u8(src)?;
             let _bitmap_type = read_u16(src)?;
             skip_u16_block(src)?;
-            AltSecOrder::Skipped { order_type }
         }
         ORDER_TYPE_CREATE_NINEGRID_BITMAP => {
             read_bytes(
                 src,
                 1 /* BitmapBpp */ + 2 /* BitmapId */ + 2 /* cx */ + 2 /* cy */ + 16, /* nineGridInfo */
             )?;
-            AltSecOrder::Skipped { order_type }
         }
         ORDER_TYPE_GDIPLUS_FIRST | ORDER_TYPE_GDIPLUS_END => {
             let _pad = read_u8(src)?;
@@ -125,12 +127,10 @@ pub(super) fn decode(src: &mut ReadCursor<'_>, control_flags: u8) -> DecodeResul
             let _total_size = read_u32(src)?;
             let _total_emf_size = read_u32(src)?;
             read_bytes(src, usize::from(size))?;
-            AltSecOrder::Skipped { order_type }
         }
         ORDER_TYPE_GDIPLUS_NEXT => {
             let _pad = read_u8(src)?;
             skip_u16_block(src)?;
-            AltSecOrder::Skipped { order_type }
         }
         ORDER_TYPE_GDIPLUS_CACHE_FIRST | ORDER_TYPE_GDIPLUS_CACHE_END => {
             let _flags = read_u8(src)?;
@@ -139,25 +139,22 @@ pub(super) fn decode(src: &mut ReadCursor<'_>, control_flags: u8) -> DecodeResul
             let size = read_u16(src)?;
             let _total_size = read_u32(src)?;
             read_bytes(src, usize::from(size))?;
-            AltSecOrder::Skipped { order_type }
         }
         ORDER_TYPE_GDIPLUS_CACHE_NEXT => {
             let _flags = read_u8(src)?;
             let _cache_type = read_u16(src)?;
             let _cache_index = read_u16(src)?;
             skip_u16_block(src)?;
-            AltSecOrder::Skipped { order_type }
         }
         ORDER_TYPE_COMPDESK_FIRST => {
             // [MS-RDPEDC] 2.2.1: an operation code and the size of the data that follows.
             let _operation = read_u8(src)?;
             skip_u16_block(src)?;
-            AltSecOrder::Skipped { order_type }
         }
         _ => return Err(invalid_field_err!("controlFlags", "unknown alternate secondary order", in: src)),
-    };
+    }
 
-    Ok(order)
+    Ok(AltSecOrder::Skipped { order_type })
 }
 
 fn skip_u16_block(src: &mut ReadCursor<'_>) -> DecodeResult<()> {
