@@ -32,7 +32,6 @@ use ironrdp::connector::connection_activation::ConnectionActivationState;
 use ironrdp::connector::credssp::{KdcResolution, KerberosConfig};
 use ironrdp::connector::{self, ClientConnector};
 use ironrdp::displaycontrol::client::DisplayControlClient;
-use ironrdp::displaycontrol::pdu::DeviceScaleFactor;
 use ironrdp::dvc::DrdynvcClient;
 use ironrdp::graphics::image_processing::PixelFormat;
 use ironrdp::pdu::input::fast_path::FastPathInputEvent;
@@ -668,10 +667,6 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             config.performance_flags = performance_flags;
         }
 
-        if let Some(factor) = self.0.borrow().desktop_scale_factor {
-            config.desktop_scale_factor = factor;
-            config.device_scale_factor = Some(DeviceScaleFactor::from_desktop_scale_factor(factor).value());
-        }
         if let (Some(depth), Some(bitmap)) = (self.0.borrow().color_depth, config.bitmap.as_mut()) {
             bitmap.color_depth = depth;
         }
@@ -683,6 +678,10 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             config.monitor_layout = Some(ironrdp::pdu::gcc::ClientMonitorData {
                 monitors: layout.monitors,
             });
+        }
+        // After the monitor layout, whose desktop the physical size sent with the scale measures.
+        if let Some(factor) = self.0.borrow().desktop_scale_factor {
+            crate::display_scale::set_desktop_scale_factor(&mut config, factor);
         }
 
         let (input_events_tx, input_events_rx) = mpsc::unbounded();
@@ -1706,13 +1705,16 @@ impl iron_remote_desktop::Session for Session {
         physical_width: Option<u32>,
         physical_height: Option<u32>,
     ) {
+        let given = physical_width.and_then(|width| physical_height.map(|height| (width, height)));
+        // UNTESTED: no test calls `resize`; `display_scale::layout_physical_size` is tested.
+        let physical_size = crate::display_scale::layout_physical_size(width, height, scale_factor, given);
         if self
             .input_events_tx
             .unbounded_send(RdpInputEvent::Resize {
                 width,
                 height,
                 scale_factor,
-                physical_size: physical_width.and_then(|width| physical_height.map(|height| (width, height))),
+                physical_size,
             })
             .is_err()
         {
