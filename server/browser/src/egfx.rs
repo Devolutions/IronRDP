@@ -182,6 +182,7 @@ impl EgfxOutput {
         let shared = self.shared.lock().expect("egfx state poisoned");
         let stop = Arc::new(AtomicBool::new(false));
         let bitmaps_done = Arc::new(AtomicBool::new(false));
+        let size = Arc::new(SurfaceSize::new(size));
         if let (Some(handle), Some(events)) = (&handle, &shared.events) {
             let worker = Worker {
                 handle: Arc::clone(handle),
@@ -193,7 +194,7 @@ impl EgfxOutput {
                 store: Arc::clone(&self.store),
                 stop: Arc::clone(&stop),
                 bitmaps_done: Arc::clone(&bitmaps_done),
-                size,
+                size: Arc::clone(&size),
                 permits: Arc::new(Semaphore::new(2)),
             };
             if let Err(error) = std::thread::Builder::new()
@@ -209,6 +210,7 @@ impl EgfxOutput {
             store: Arc::clone(&self.store),
             stop,
             bitmaps_done,
+            size,
         }
     }
 
@@ -283,6 +285,7 @@ pub(crate) struct EgfxPresenter {
     store: Arc<FrameStore>,
     stop: Arc<AtomicBool>,
     bitmaps_done: Arc<AtomicBool>,
+    size: Arc<SurfaceSize>,
 }
 
 impl EgfxPresenter {
@@ -305,6 +308,20 @@ impl EgfxPresenter {
 
     pub(crate) fn is_attached(&self) -> bool {
         self.handle.is_some()
+    }
+
+    /// Moves the desktop to `size` within this display session, as MS-RDPEDISP 1.3 asks while the pipeline carries
+    /// it: the encoder thread resets the client's graphics to the new size and sends the desktop on a new surface.
+    ///
+    /// Returns `false`, changing nothing, when the pipeline is not carrying the desktop: the session then resizes by
+    /// reactivation.
+    pub(crate) fn resize(&self, size: (u16, u16)) -> bool {
+        if !self.is_active() {
+            return false;
+        }
+        self.size.set(size);
+        self.store.wake();
+        true
     }
 
     /// Resolves when the pipeline opens or closes.
@@ -385,8 +402,26 @@ struct Worker {
     stop: Arc<AtomicBool>,
     /// See [`EgfxPresenter::set_bitmaps_done`].
     bitmaps_done: Arc<AtomicBool>,
-    size: (u16, u16),
+    /// The desktop size the client's surface is to have; see [`EgfxPresenter::resize`].
+    size: Arc<SurfaceSize>,
     permits: Arc<Semaphore>,
+}
+
+/// A desktop size the display session sets and its encoder thread reads.
+struct SurfaceSize(Mutex<(u16, u16)>);
+
+impl SurfaceSize {
+    fn new(size: (u16, u16)) -> Self {
+        Self(Mutex::new(size))
+    }
+
+    fn set(&self, size: (u16, u16)) {
+        *self.0.lock().expect("egfx surface size poisoned") = size;
+    }
+
+    fn get(&self) -> (u16, u16) {
+        *self.0.lock().expect("egfx surface size poisoned")
+    }
 }
 
 impl Worker {
@@ -422,7 +457,8 @@ impl Worker {
         if !self.bitmaps_done.load(Ordering::Acquire) {
             return Step::Wait(IDLE_WAIT);
         }
-        let (width, height) = self.size;
+        let size = self.size.get();
+        let (width, height) = size;
         let full = Rect::new(0, 0, u32::from(width), u32::from(height));
         let epoch = self.epoch.load(Ordering::Acquire);
         let (surface_id, avc420) = {
@@ -442,9 +478,7 @@ impl Worker {
             }
             let existing = codec
                 .surface
-                .filter(|&(id, w, h)| {
-                    codec.surface_epoch == epoch && (w, h) == self.size && gfx.get_surface(id).is_some()
-                })
+                .filter(|&(id, w, h)| codec.surface_epoch == epoch && (w, h) == size && gfx.get_surface(id).is_some())
                 .map(|(id, _, _)| id);
             let surface_id = match existing {
                 Some(id) => id,
@@ -455,6 +489,11 @@ impl Worker {
                     };
                     gfx.map_surface_to_output(id, 0, 0);
                     codec.surface = Some((id, width, height));
+                    if codec.surface_epoch != epoch {
+                        // A new channel or a client advertising its capabilities again starts the client's ClearCodec
+                        // decoder over (MS-RDPEGFX 3.2.5.18): its sequence numbers and caches restart from zero.
+                        codec.clear = ClearCodecEncoder::new();
+                    }
                     codec.surface_epoch = epoch;
                     // The new surface is blank: everything goes out again.
                     codec.mirror.clear();
@@ -469,7 +508,7 @@ impl Worker {
 
         {
             let mut state = self.store.lock();
-            if (state.width, state.height) != self.size {
+            if (state.width, state.height) != size {
                 // The display session ends with a resize; the next one has its own encoder thread.
                 return Step::Wait(IDLE_WAIT);
             }
@@ -550,7 +589,8 @@ impl Worker {
         kind: stats::Codec,
     ) -> Option<oneshot::Receiver<()>> {
         let started = Instant::now();
-        let width = usize::from(self.size.0);
+        let (_, width, _) = codec.surface?;
+        let width = usize::from(width);
         // ClearCodec numbers every bitmap it encodes, and the client expects every number in turn: encode only once
         // the frame is sure to be sent, under the same lock.
         let mut gfx = self.handle.lock().expect("egfx handle poisoned");
@@ -597,7 +637,7 @@ impl Worker {
     }
 
     fn send_avc420(&self, codec: &mut Codec, surface_id: u16, rects: &[Rect]) -> Option<oneshot::Receiver<()>> {
-        let (width, height) = self.size;
+        let (_, width, height) = codec.surface?;
         let started = Instant::now();
         let bitstream = match encode_avc420(&mut codec.h264, width, height, &codec.mirror, rects) {
             Ok(bitstream) if !bitstream.is_empty() => bitstream,
@@ -1020,7 +1060,7 @@ mod tests {
                 store: Arc::clone(&self.store),
                 stop: Arc::new(AtomicBool::new(false)),
                 bitmaps_done: Arc::new(AtomicBool::new(true)),
-                size: (state.width, state.height),
+                size: Arc::new(SurfaceSize::new((state.width, state.height))),
                 permits: Arc::new(Semaphore::new(2)),
             }
         }
@@ -1106,7 +1146,14 @@ mod tests {
         assert!(matches!(fixture.step(&worker), Step::Wait(IDLE_WAIT)));
     }
 
-    // oracle: spec MS-RDPEGFX 3.3.5; mutant failing to fall back without AVC420 or to recreate the surface.
+    /// The sequence number the next ClearCodec bitmap stream carries (MS-RDPEGFX 2.2.4.1), which encoding a probe
+    /// tile consumes.
+    fn next_clearcodec_sequence(worker: &Worker) -> u8 {
+        worker.codec.lock().unwrap().clear.encode(&[0; 4], 1, 1)[1]
+    }
+
+    // oracle: spec MS-RDPEGFX 3.3.5 and 2.2.4.1; mutant failing to fall back without AVC420, to recreate the surface,
+    // or to restart the ClearCodec sequence numbers that a client's decoder restarts with its capabilities.
     #[test]
     fn falls_back_to_clearcodec_without_avc420_and_repaints_after_capabilities_change() {
         let mut fixture = fixture(64, 48, None);
@@ -1115,6 +1162,7 @@ mod tests {
         assert!(matches!(fixture.step(&worker), Step::Sent(_)));
         fixture.written();
         assert!(worker.codec.lock().unwrap().lossy.is_empty());
+        let after_first_desktop = next_clearcodec_sequence(&worker);
         assert!(matches!(fixture.step(&worker), Step::Wait(_)));
 
         // A client re-advertising its capabilities clears the server's surfaces, so everything goes out again.
@@ -1129,6 +1177,43 @@ mod tests {
             .unwrap();
         assert!(matches!(fixture.step(&worker), Step::Sent(_)));
         fixture.written();
+        assert_eq!(
+            next_clearcodec_sequence(&worker),
+            after_first_desktop,
+            "the repainted desktop's ClearCodec streams number from zero again"
+        );
+    }
+
+    // oracle: spec MS-RDPEDISP 1.3 and MS-RDPEGFX 2.2.2.14; mutant keeping the old surface after a resize, or
+    // encoding the new desktop at the old size.
+    #[test]
+    fn resize_resets_the_graphics_and_sends_the_desktop_on_a_new_surface() {
+        let mut fixture = fixture(64, 48, None);
+        let worker = fixture.worker();
+        assert!(matches!(fixture.step(&worker), Step::Sent(_)));
+        fixture.written();
+        let old: Vec<_> = fixture.server.lock().unwrap().surface_ids().collect();
+
+        {
+            let mut state = fixture.store.lock();
+            state.width = 48;
+            state.height = 32;
+            state.pixels = vec![0x40; 48 * 32 * 4];
+            state.publish(&[Rect::new(0, 0, 48, 32)]);
+        }
+        worker.size.set((48, 32));
+        assert!(matches!(fixture.step(&worker), Step::Sent(_)));
+        fixture.written();
+
+        let gfx = fixture.server.lock().unwrap();
+        assert_eq!(gfx.output_dimensions(), (48, 32), "Reset Graphics carries the new size");
+        let surfaces: Vec<_> = gfx.surface_ids().collect();
+        let [surface] = surfaces.as_slice() else {
+            panic!("expected one surface, got {surfaces:?}");
+        };
+        assert!(!old.contains(surface), "the old surface must go");
+        let surface = gfx.get_surface(*surface).unwrap();
+        assert_eq!((surface.width, surface.height), (48, 32));
     }
 
     // oracle: mutant failing to invalidate queued frames on disconnect.
