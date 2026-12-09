@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use ironrdp_core::{Decode as _, Encode, ReadCursor, WriteCursor, encode_vec};
 use ironrdp_dvc::{DvcMessage, DvcProcessor as _};
 use ironrdp_egfx::pdu::{
@@ -1416,6 +1418,167 @@ fn test_planar_frame_rejects_oversized_destination() {
     assert_eq!(server.frames_in_flight(), 0);
 }
 
+const PLANAR_REGION: ExclusiveRectangle = ExclusiveRectangle {
+    left: 5,
+    top: 3,
+    right: 8,
+    bottom: 5,
+};
+
+/// An `RDP6_BITMAP_STREAM` (MS-RDPEGDI 2.2.2.5.1) of a 3x2 bitmap, the size of `PLANAR_REGION`.
+fn planar_stream_3x2() -> Vec<u8> {
+    // The FormatHeader sets NA (no alpha plane), CLL 0 (ARGB) and no RLE, so three raw planes and a pad byte follow.
+    let mut stream = vec![0x20];
+    stream.extend([0x11; 6]); // Red plane
+    stream.extend([0x22; 6]); // Green plane
+    stream.extend([0x33; 6]); // Blue plane
+    stream.push(0); // Pad
+    stream
+}
+
+fn planar_server() -> (GraphicsPipelineServer, u16) {
+    mixed_frame_server(CapabilitySet::V8 {
+        flags: CapabilitiesV8Flags::empty(),
+    })
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.1 (destRect specifies the target point to copy the decoded bitmap to and the dimensions of the bitmap data)
+// oracle: spec MS-RDPEGFX §3.2.5.1 (an RDPGFX_WIRE_TO_SURFACE_PDU_1 MUST be part of a logical frame delineated by RDPGFX_START_FRAME_PDU and RDPGFX_END_FRAME_PDU)
+// oracle: spec MS-RDPEGFX §2.2.2.12 (the frameId of RDPGFX_END_FRAME_PDU is the ID assigned to the frame in RDPGFX_START_FRAME_PDU)
+#[rstest]
+// oracle: spec MS-RDPEGFX §2.2.3.1 (RDPGFX_CAPSET_VERSION8 has no flag for H.264 or Planar)
+#[case::v8(CapabilitySet::V8 { flags: CapabilitiesV8Flags::empty() })]
+// oracle: spec MS-RDPEGFX §2.2.3.1 (RDPGFX_CAPS_FLAG_THINCLIENT constrains the bitmap cache and replaces RemoteFX Progressive, not Planar)
+#[case::v8_thin_client(CapabilitySet::V8 { flags: CapabilitiesV8Flags::THIN_CLIENT })]
+// oracle: spec MS-RDPEGFX §2.2.3.3 (RDPGFX_CAPS_FLAG_AVC_DISABLED concerns only the MPEG-4 AVC/H.264 Codec)
+#[case::v10_avc_disabled(CapabilitySet::V10 { flags: CapabilitiesV10Flags::AVC_DISABLED })]
+fn a_planar_region_is_sent_at_its_rectangle(#[case] client_caps: CapabilitySet) {
+    let (mut server, surface_id) = mixed_frame_server(client_caps);
+
+    server
+        .try_send_planar_region(surface_id, planar_stream_3x2(), PLANAR_REGION, 42)
+        .expect("queue Planar region");
+
+    match decode_drained_pdus(&mut server).as_slice() {
+        [
+            GfxPdu::StartFrame(start),
+            GfxPdu::WireToSurface1(wire),
+            GfxPdu::EndFrame(end),
+        ] => {
+            assert_eq!(end.frame_id, start.frame_id);
+            assert_eq!(wire.surface_id, surface_id);
+            assert_eq!(wire.codec_id, Codec1Type::Planar);
+            assert_eq!(wire.destination_rectangle, PLANAR_REGION);
+            assert_eq!(wire.bitmap_data, planar_stream_3x2());
+        }
+        pdus => panic!("expected StartFrame, WireToSurface1, EndFrame; got {pdus:?}"),
+    }
+}
+
+#[rstest]
+// oracle: mutant accepting an empty region, so a frame that draws nothing is sent
+#[case::empty_width(ExclusiveRectangle { left: 8, top: 0, right: 8, bottom: 4 })]
+// oracle: mutant accepting an empty region, so a frame that draws nothing is sent
+#[case::empty_height(ExclusiveRectangle { left: 0, top: 4, right: 8, bottom: 4 })]
+// oracle: reference FreeRDP/FreeRDP@cc7229b0e479:libfreerdp/gdi/gfx.c (is_rect_valid fails a rectangle whose left is past its right, so gdi_SurfaceCommand_Planar returns ERROR_INVALID_DATA)
+#[case::inverted(ExclusiveRectangle { left: 8, top: 0, right: 4, bottom: 4 })]
+// oracle: reference FreeRDP/FreeRDP@cc7229b0e479:libfreerdp/gdi/gfx.c (gdi_SurfaceCommand_Planar returns ERROR_INVALID_DATA for a rectangle that isn't within the surface)
+#[case::past_the_right_edge(ExclusiveRectangle { left: 60, top: 0, right: 65, bottom: 4 })]
+// oracle: reference FreeRDP/FreeRDP@cc7229b0e479:libfreerdp/gdi/gfx.c (gdi_SurfaceCommand_Planar returns ERROR_INVALID_DATA for a rectangle that isn't within the surface)
+#[case::past_the_bottom_edge(ExclusiveRectangle { left: 0, top: 60, right: 4, bottom: 65 })]
+fn a_planar_region_the_client_cannot_place_is_refused(#[case] region: ExclusiveRectangle) {
+    let (mut server, surface_id) = planar_server();
+
+    assert_eq!(
+        server.try_send_planar_region(surface_id, planar_stream_3x2(), region, 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.5.1 (an RDP6_BITMAP_STREAM starts with a one-byte FormatHeader)
+// oracle: reference FreeRDP/FreeRDP@cc7229b0e479:libfreerdp/codec/planar.c (freerdp_bitmap_decompress_planar fails a source of less than one byte)
+#[test]
+fn an_empty_planar_stream_is_refused() {
+    let (mut server, surface_id) = planar_server();
+
+    assert_eq!(
+        server.try_send_planar_region(surface_id, Vec::new(), PLANAR_REGION, 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+// oracle: spec MS-RDPEGFX §1.7 (the capability exchange takes place before any graphics messages flow on the wire)
+#[test]
+fn a_planar_region_is_not_sent_before_the_capabilities_are_confirmed() {
+    let mut server = GraphicsPipelineServer::new(Box::new(TestHandler::new()));
+
+    assert_eq!(
+        server.try_send_planar_region(0, planar_stream_3x2(), PLANAR_REGION, 0),
+        Err(FrameSubmissionError::NotReady)
+    );
+    assert!(!server.has_pending_output());
+}
+
+// oracle: spec MS-RDPEGFX §3.2.5.1 (the target surface identified in the surfaceId field MUST exist on the client)
+#[test]
+fn a_planar_region_of_an_unknown_surface_is_refused() {
+    let (mut server, surface_id) = planar_server();
+
+    assert_eq!(
+        server.try_send_planar_region(surface_id + 1, planar_stream_3x2(), PLANAR_REGION, 0),
+        Err(FrameSubmissionError::UnknownSurface {
+            surface_id: surface_id + 1
+        })
+    );
+    assert!(!server.has_pending_output());
+}
+
+/// A server whose acknowledgement window of one frame is full.
+fn backpressured_planar_server() -> (GraphicsPipelineServer, u16) {
+    let (mut server, surface_id) = planar_server();
+    server.set_max_frames_in_flight(1);
+    server
+        .try_send_planar_region(surface_id, planar_stream_3x2(), PLANAR_REGION, 0)
+        .expect("first region");
+    server.drain_output();
+    (server, surface_id)
+}
+
+// oracle: mutant dropping the backpressure check, so a client that is behind is sent more frames
+#[test]
+fn a_planar_region_is_refused_under_backpressure() {
+    let (mut server, surface_id) = backpressured_planar_server();
+
+    assert_eq!(
+        server.try_send_planar_region(surface_id, planar_stream_3x2(), PLANAR_REGION, 16),
+        Err(FrameSubmissionError::Backpressured {
+            frames_in_flight: 1,
+            max_frames_in_flight: 1
+        })
+    );
+    assert!(!server.has_pending_output());
+}
+
+// oracle: mutant moving the empty-region and empty-stream check after the backpressure check, so a malformed argument is reported as backpressure
+#[rstest]
+#[case::empty_region(ExclusiveRectangle { left: 8, top: 0, right: 8, bottom: 4 }, planar_stream_3x2())]
+#[case::empty_stream(PLANAR_REGION, Vec::new())]
+fn a_malformed_planar_region_is_refused_even_when_backpressured(
+    #[case] region: ExclusiveRectangle,
+    #[case] planar_data: Vec<u8>,
+) {
+    let (mut server, surface_id) = backpressured_planar_server();
+
+    assert_eq!(
+        server.try_send_planar_region(surface_id, planar_data, region, 16),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+}
+
 #[test]
 fn test_surface_lifecycle() {
     let handler = Box::new(TestHandler::new());
@@ -2029,6 +2192,249 @@ fn mixed_and_progressive_senders_count_backpressure_in_qoe() {
 }
 
 // ============================================================================
+// Solid Fill Tests
+// ============================================================================
+
+/// Distinct bytes, so a swapped or dropped component shows.
+const FILL_COLOR: ironrdp_egfx::pdu::Color = ironrdp_egfx::pdu::Color {
+    b: 0x10,
+    g: 0x20,
+    r: 0x30,
+    xa: 0xFF,
+};
+
+fn one_pixel() -> ExclusiveRectangle {
+    ExclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: 1,
+        bottom: 1,
+    }
+}
+
+fn fill_rectangles() -> Vec<ExclusiveRectangle> {
+    vec![
+        ExclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: 64,
+            bottom: 2,
+        },
+        ExclusiveRectangle {
+            left: 10,
+            top: 20,
+            right: 30,
+            bottom: 40,
+        },
+    ]
+}
+
+fn solid_fill_server() -> (GraphicsPipelineServer, u16) {
+    mixed_frame_server(CapabilitySet::V8 {
+        flags: CapabilitiesV8Flags::empty(),
+    })
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.4 (surfaceId is the destination surface, fillPixel the color and fillRects the rectangles to be filled)
+// oracle: spec MS-RDPEGFX §3.2.5.4 (an RDPGFX_SOLIDFILL_PDU MUST be part of a logical frame delineated by RDPGFX_START_FRAME_PDU and RDPGFX_END_FRAME_PDU)
+// oracle: spec MS-RDPEGFX §2.2.2.12 (the frameId of RDPGFX_END_FRAME_PDU is the ID assigned to the frame in RDPGFX_START_FRAME_PDU)
+// oracle: spec MS-RDPEGFX §2.2.3.1 (RDPGFX_CAPSET_VERSION8 has no flag that concerns a solid fill)
+#[test]
+fn a_solid_fill_is_sent_with_its_color_and_rectangles() {
+    let (mut server, surface_id) = solid_fill_server();
+
+    let frame_id = server
+        .try_send_solid_fill(surface_id, FILL_COLOR, fill_rectangles(), 42)
+        .expect("queue solid fill");
+
+    match decode_drained_pdus(&mut server).as_slice() {
+        [
+            GfxPdu::StartFrame(start),
+            GfxPdu::SolidFill(fill),
+            GfxPdu::EndFrame(end),
+        ] => {
+            assert_eq!(start.frame_id, frame_id);
+            assert_eq!(end.frame_id, start.frame_id);
+            assert_eq!(fill.surface_id, surface_id);
+            assert_eq!(fill.fill_pixel, FILL_COLOR);
+            assert_eq!(fill.rectangles, fill_rectangles());
+        }
+        pdus => panic!("expected StartFrame, SolidFill, EndFrame; got {pdus:?}"),
+    }
+}
+
+#[rstest]
+// oracle: mutant accepting an empty rectangle, so a fill that draws nothing there is sent
+#[case::empty_width(ExclusiveRectangle { left: 8, top: 0, right: 8, bottom: 4 })]
+// oracle: mutant accepting an empty rectangle, so a fill that draws nothing there is sent
+#[case::empty_height(ExclusiveRectangle { left: 0, top: 4, right: 8, bottom: 4 })]
+// oracle: reference FreeRDP/FreeRDP@cc7229b0e479:libfreerdp/gdi/gfx.c (intersect_rect fails a rectangle whose left is past its right, so gdi_SolidFill fails the command)
+#[case::inverted(ExclusiveRectangle { left: 8, top: 0, right: 4, bottom: 4 })]
+// oracle: reference FreeRDP/FreeRDP@cc7229b0e479:libfreerdp/gdi/gfx.c (intersect_rect fails a rectangle whose left is past the surface's width, so gdi_SolidFill fails the command)
+#[case::starting_past_the_right_edge(ExclusiveRectangle { left: 65, top: 0, right: 70, bottom: 4 })]
+// oracle: spec MS-RDPEGFX §2.2.2.4 (fillRects specifies rectangles on the destination surface)
+#[case::past_the_right_edge(ExclusiveRectangle { left: 60, top: 0, right: 65, bottom: 4 })]
+// oracle: spec MS-RDPEGFX §2.2.2.4 (fillRects specifies rectangles on the destination surface)
+#[case::past_the_bottom_edge(ExclusiveRectangle { left: 0, top: 60, right: 4, bottom: 65 })]
+fn a_solid_fill_with_a_rectangle_the_client_cannot_fill_is_refused(#[case] bad: ExclusiveRectangle) {
+    let (mut server, surface_id) = solid_fill_server();
+    // The bad rectangle comes last, so a check of only the first ones lets it through.
+    let mut rectangles = fill_rectangles();
+    rectangles.push(bad);
+
+    assert_eq!(
+        server.try_send_solid_fill(surface_id, FILL_COLOR, rectangles, 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+// oracle: mutant accepting an empty list, so a frame that draws nothing is sent
+#[test]
+fn a_solid_fill_of_no_rectangles_is_refused() {
+    let (mut server, surface_id) = solid_fill_server();
+
+    assert_eq!(
+        server.try_send_solid_fill(surface_id, FILL_COLOR, Vec::new(), 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.4 (fillRectCount is a 16-bit unsigned integer that specifies the number of rectangles)
+#[test]
+fn a_solid_fill_of_as_many_rectangles_as_the_count_can_hold_is_sent() {
+    let (mut server, surface_id) = solid_fill_server();
+    let pixel = one_pixel();
+
+    server
+        .try_send_solid_fill(surface_id, FILL_COLOR, vec![pixel; usize::from(u16::MAX)], 0)
+        .expect("queue solid fill");
+
+    match decode_drained_pdus(&mut server).as_slice() {
+        [_, GfxPdu::SolidFill(fill), _] => assert_eq!(fill.rectangles.len(), usize::from(u16::MAX)),
+        pdus => panic!("expected StartFrame, SolidFill, EndFrame; got {} PDUs", pdus.len()),
+    }
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.4 (fillRectCount is a 16-bit unsigned integer that specifies the number of rectangles)
+#[test]
+fn a_solid_fill_of_more_rectangles_than_the_count_can_hold_is_refused() {
+    let (mut server, surface_id) = solid_fill_server();
+    let pixel = one_pixel();
+
+    assert_eq!(
+        server.try_send_solid_fill(surface_id, FILL_COLOR, vec![pixel; usize::from(u16::MAX) + 1], 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+// oracle: spec MS-RDPEGFX §1.7 (the capability exchange takes place before any graphics messages flow on the wire)
+#[test]
+fn a_solid_fill_is_not_sent_before_the_capabilities_are_confirmed() {
+    let mut server = GraphicsPipelineServer::new(Box::new(TestHandler::new()));
+
+    assert_eq!(
+        server.try_send_solid_fill(0, FILL_COLOR, fill_rectangles(), 0),
+        Err(FrameSubmissionError::NotReady)
+    );
+    assert!(!server.has_pending_output());
+}
+
+// oracle: spec MS-RDPEGFX §3.2.5.4 (the target surface identified in the surfaceId field MUST exist on the client)
+#[test]
+fn a_solid_fill_of_an_unknown_surface_is_refused() {
+    let (mut server, surface_id) = solid_fill_server();
+
+    assert_eq!(
+        server.try_send_solid_fill(surface_id + 1, FILL_COLOR, fill_rectangles(), 0),
+        Err(FrameSubmissionError::UnknownSurface {
+            surface_id: surface_id + 1
+        })
+    );
+    assert!(!server.has_pending_output());
+}
+
+/// A server whose acknowledgement window of one frame is full.
+fn backpressured_solid_fill_server() -> (GraphicsPipelineServer, u16) {
+    let (mut server, surface_id) = solid_fill_server();
+    server.set_max_frames_in_flight(1);
+    server
+        .try_send_solid_fill(surface_id, FILL_COLOR, fill_rectangles(), 0)
+        .expect("first fill");
+    server.drain_output();
+    (server, surface_id)
+}
+
+// oracle: mutant dropping the backpressure check, so a client that is behind is sent more frames
+#[test]
+fn a_solid_fill_is_refused_under_backpressure() {
+    let (mut server, surface_id) = backpressured_solid_fill_server();
+
+    assert_eq!(
+        server.try_send_solid_fill(surface_id, FILL_COLOR, fill_rectangles(), 16),
+        Err(FrameSubmissionError::Backpressured {
+            frames_in_flight: 1,
+            max_frames_in_flight: 1
+        })
+    );
+    assert!(!server.has_pending_output());
+}
+
+// oracle: mutant a refused solid fill left out of the QoE backpressure count, or a malformed one counted in it
+#[test]
+fn a_refused_solid_fill_is_counted_as_backpressure_in_qoe() {
+    use ironrdp_egfx::pdu::QoeFrameAcknowledgePdu;
+
+    let (mut server, surface_id) = mixed_frame_server(CapabilitySet::V10_4 {
+        flags: CapabilitiesV104Flags::empty(),
+    });
+    server.set_max_frames_in_flight(1);
+    // The snapshot only exists once there is a QoE report or an RTT sample.
+    let qoe_pdu = GfxPdu::QoeFrameAcknowledge(QoeFrameAcknowledgePdu {
+        frame_id: 0,
+        timestamp: 1000,
+        time_diff_se: 50,
+        time_diff_dr: 3000,
+    });
+    server.process(0, &encode_pdu(&qoe_pdu)).expect("process QoE report");
+    server
+        .try_send_solid_fill(surface_id, FILL_COLOR, fill_rectangles(), 0)
+        .expect("queue the one frame allowed in flight");
+
+    assert!(
+        server
+            .try_send_solid_fill(surface_id, FILL_COLOR, Vec::new(), 16)
+            .is_err()
+    );
+    assert_eq!(server.qoe_snapshot().expect("QoE snapshot").backpressure_count, 0);
+
+    assert!(
+        server
+            .try_send_solid_fill(surface_id, FILL_COLOR, fill_rectangles(), 33)
+            .is_err()
+    );
+    assert_eq!(server.qoe_snapshot().expect("QoE snapshot").backpressure_count, 1);
+}
+
+// oracle: mutant moving the empty-list and empty-rectangle check after the backpressure check, so a malformed argument is reported as backpressure
+#[rstest]
+#[case::empty_list(Vec::new())]
+#[case::empty_rectangle(vec![ExclusiveRectangle { left: 8, top: 0, right: 8, bottom: 4 }])]
+fn a_malformed_solid_fill_is_refused_even_when_backpressured(#[case] rectangles: Vec<ExclusiveRectangle>) {
+    let (mut server, surface_id) = backpressured_solid_fill_server();
+
+    assert_eq!(
+        server.try_send_solid_fill(surface_id, FILL_COLOR, rectangles, 16),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+}
+
+// ============================================================================
 // Uncompressed Frame Tests
 // ============================================================================
 
@@ -2435,6 +2841,396 @@ fn test_a_suspending_acknowledgement_still_acknowledges_its_frame() {
     assert!(
         server.qoe_snapshot().is_some(),
         "the suspending acknowledgement was not counted, so no round-trip sample exists"
+    );
+}
+
+// oracle: mutant keeping an expired frame in the window, or expiring a frame sent after the cutoff
+// oracle: mutant dropping queued output on expiry, or a late acknowledgement releasing a frame or setting queue depth
+#[test]
+fn test_expiring_a_frame_makes_room_for_another() {
+    let (mut server, _) = server_after_advertising(
+        Box::new(TestHandler::new()),
+        CapabilitySet::V8 {
+            flags: CapabilitiesV8Flags::SMALL_CACHE,
+        },
+    );
+    server.set_max_frames_in_flight(2);
+    let surface_id = server.create_surface(64, 64).unwrap();
+    let pixel_data = vec![0xFFu8; 64 * 64 * 4];
+
+    let first = server
+        .send_uncompressed_frame(surface_id, &pixel_data, 64, 64, 0)
+        .expect("first frame");
+    let cutoff = Instant::now();
+    server
+        .send_uncompressed_frame(surface_id, &pixel_data, 64, 64, 16)
+        .expect("second frame");
+    assert!(server.should_backpressure());
+
+    let expired: Vec<u32> = server
+        .expire_frames(cutoff)
+        .iter()
+        .map(|frame| frame.frame_id)
+        .collect();
+
+    assert_eq!(expired, [first]);
+    assert_eq!(server.frames_in_flight(), 1);
+    assert!(!server.should_backpressure());
+
+    let queued_frames = decode_drained_pdus(&mut server)
+        .iter()
+        .filter(|pdu| matches!(pdu, GfxPdu::EndFrame(_)))
+        .count();
+    assert_eq!(queued_frames, 2);
+
+    let late = ack_pdu(first, QueueDepth::AvailableBytes(4096));
+    server.process(0, &encode_pdu(&late)).expect("late ack");
+    assert_eq!(server.frames_in_flight(), 1);
+    assert_eq!(server.client_queue_depth(), 0);
+}
+
+// oracle: spec MS-RDPEGFX §3.2.5.13 (a suspended server must not wait on unacknowledged frames)
+#[test]
+fn test_a_suspension_naming_an_expired_frame_still_suspends() {
+    let (mut server, _) = server_after_advertising(
+        Box::new(TestHandler::new()),
+        CapabilitySet::V8 {
+            flags: CapabilitiesV8Flags::SMALL_CACHE,
+        },
+    );
+    server.set_max_frames_in_flight(1);
+    let surface_id = server.create_surface(64, 64).unwrap();
+    let pixel_data = vec![0xFFu8; 64 * 64 * 4];
+
+    let frame_id = server
+        .send_uncompressed_frame(surface_id, &pixel_data, 64, 64, 0)
+        .expect("first frame");
+    assert_eq!(server.expire_frames(Instant::now()).len(), 1);
+
+    let suspend = ack_pdu(frame_id, QueueDepth::Suspend);
+    server.process(0, &encode_pdu(&suspend)).expect("suspend ack");
+
+    for index in 1..=3 {
+        server
+            .send_uncompressed_frame(surface_id, &pixel_data, 64, 64, index * 16)
+            .expect("a suspended client must not throttle the encoder");
+    }
+}
+
+// ============================================================================
+// Surface To Surface Tests
+// ============================================================================
+
+fn point(x: u16, y: u16) -> Point {
+    Point { x, y }
+}
+
+/// A server with a 64x64 source surface and a 32x16 destination, so a copy checked against the wrong surface shows.
+fn surface_copy_server() -> (GraphicsPipelineServer, u16, u16) {
+    let (mut server, source) = mixed_frame_server(CapabilitySet::V8 {
+        flags: CapabilitiesV8Flags::empty(),
+    });
+    let destination = server.create_surface(32, 16).expect("create destination surface");
+    server.drain_output();
+    (server, source, destination)
+}
+
+/// A 16x4 rectangle of the source surface.
+const COPY_SOURCE: ExclusiveRectangle = ExclusiveRectangle {
+    left: 8,
+    top: 8,
+    right: 24,
+    bottom: 12,
+};
+
+/// The origin of the destination, and the point whose copy ends at its bottom-right corner.
+fn copy_points() -> Vec<Point> {
+    vec![point(0, 0), point(16, 12)]
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.5 (surfaceIdSrc, surfaceIdDest, rectSrc bounding the source bitmap and destPts, the target points on the destination surface)
+// oracle: spec MS-RDPEGFX §3.2.5.5 (an RDPGFX_SURFACE_TO_SURFACE_PDU MUST be part of a logical frame delineated by RDPGFX_START_FRAME_PDU and RDPGFX_END_FRAME_PDU)
+// oracle: spec MS-RDPEGFX §2.2.2.12 (the frameId of RDPGFX_END_FRAME_PDU is the ID assigned to the frame in RDPGFX_START_FRAME_PDU)
+// oracle: spec MS-RDPEGFX §2.2.3.1 (RDPGFX_CAPSET_VERSION8 has no flag that concerns a surface copy)
+#[test]
+fn a_surface_copy_is_sent_with_its_rectangle_and_points() {
+    let (mut server, source, destination) = surface_copy_server();
+
+    let frame_id = server
+        .try_send_surface_to_surface(source, COPY_SOURCE, destination, copy_points(), 42)
+        .expect("queue surface copy");
+
+    match decode_drained_pdus(&mut server).as_slice() {
+        [
+            GfxPdu::StartFrame(start),
+            GfxPdu::SurfaceToSurface(copy),
+            GfxPdu::EndFrame(end),
+        ] => {
+            assert_eq!(start.frame_id, frame_id);
+            assert_eq!(end.frame_id, start.frame_id);
+            assert_eq!(copy.source_surface_id, source);
+            assert_eq!(copy.destination_surface_id, destination);
+            assert_eq!(copy.source_rectangle, COPY_SOURCE);
+            assert_eq!(copy.destination_points, copy_points());
+        }
+        pdus => panic!("expected StartFrame, SurfaceToSurface, EndFrame; got {pdus:?}"),
+    }
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.5 (the message can "replicate bitmap data within the same surface")
+#[test]
+fn a_scroll_within_one_surface_is_sent() {
+    let (mut server, source, _) = surface_copy_server();
+    let below_the_first_rows = ExclusiveRectangle {
+        left: 0,
+        top: 8,
+        right: 64,
+        bottom: 64,
+    };
+
+    server
+        .try_send_surface_to_surface(source, below_the_first_rows.clone(), source, vec![point(0, 0)], 0)
+        .expect("queue scroll");
+
+    match decode_drained_pdus(&mut server).as_slice() {
+        [_, GfxPdu::SurfaceToSurface(copy), _] => {
+            assert_eq!(copy.source_surface_id, source);
+            assert_eq!(copy.destination_surface_id, source);
+            assert_eq!(copy.source_rectangle, below_the_first_rows);
+            assert_eq!(copy.destination_points, vec![point(0, 0)]);
+        }
+        pdus => panic!("expected StartFrame, SurfaceToSurface, EndFrame; got {pdus:?}"),
+    }
+}
+
+#[rstest]
+// oracle: mutant accepting an empty source rectangle, so a copy of no pixels is sent
+#[case::empty_source(ExclusiveRectangle { left: 8, top: 8, right: 8, bottom: 12 }, copy_points())]
+// oracle: reference FreeRDP/FreeRDP@cc7229b0e479:libfreerdp/gdi/gfx.c (gdi_SurfaceToSurface fails the command when is_rect_valid fails rectSrc, whose left is past its right)
+#[case::inverted_source(ExclusiveRectangle { left: 24, top: 8, right: 8, bottom: 12 }, copy_points())]
+// oracle: reference FreeRDP/FreeRDP@cc7229b0e479:libfreerdp/gdi/gfx.c (gdi_SurfaceToSurface fails the command when is_rect_valid fails rectSrc, which isn't within the source surface)
+#[case::source_past_the_source_surface(ExclusiveRectangle { left: 60, top: 8, right: 70, bottom: 12 }, copy_points())]
+// oracle: reference FreeRDP/FreeRDP@cc7229b0e479:libfreerdp/gdi/gfx.c (gdi_SurfaceToSurface fails the command when the copy at a destination point isn't within the destination surface)
+#[case::copy_past_the_destination_right_edge(COPY_SOURCE, vec![point(0, 0), point(17, 0)])]
+// oracle: reference FreeRDP/FreeRDP@cc7229b0e479:libfreerdp/gdi/gfx.c (gdi_SurfaceToSurface fails the command when the copy at a destination point isn't within the destination surface)
+#[case::copy_past_the_destination_bottom_edge(COPY_SOURCE, vec![point(0, 0), point(0, 13)])]
+fn a_surface_copy_the_client_cannot_make_is_refused(
+    #[case] source_rectangle: ExclusiveRectangle,
+    #[case] points: Vec<Point>,
+) {
+    let (mut server, source, destination) = surface_copy_server();
+
+    assert_eq!(
+        server.try_send_surface_to_surface(source, source_rectangle, destination, points, 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+// oracle: mutant accepting an empty list, so a frame that copies nothing is sent
+#[test]
+fn a_surface_copy_to_no_points_is_refused() {
+    let (mut server, source, destination) = surface_copy_server();
+
+    assert_eq!(
+        server.try_send_surface_to_surface(source, COPY_SOURCE, destination, Vec::new(), 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.5 (destPtsCount is a 16-bit unsigned integer that specifies the number of points)
+#[test]
+fn a_surface_copy_to_as_many_points_as_the_count_can_hold_is_sent() {
+    let (mut server, source, destination) = surface_copy_server();
+
+    server
+        .try_send_surface_to_surface(
+            source,
+            COPY_SOURCE,
+            destination,
+            vec![point(0, 0); usize::from(u16::MAX)],
+            0,
+        )
+        .expect("queue surface copy");
+
+    match decode_drained_pdus(&mut server).as_slice() {
+        [_, GfxPdu::SurfaceToSurface(copy), _] => assert_eq!(copy.destination_points.len(), usize::from(u16::MAX)),
+        pdus => panic!(
+            "expected StartFrame, SurfaceToSurface, EndFrame; got {} PDUs",
+            pdus.len()
+        ),
+    }
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.5 (destPtsCount is a 16-bit unsigned integer that specifies the number of points)
+#[test]
+fn a_surface_copy_to_more_points_than_the_count_can_hold_is_refused() {
+    let (mut server, source, destination) = surface_copy_server();
+
+    assert_eq!(
+        server.try_send_surface_to_surface(
+            source,
+            COPY_SOURCE,
+            destination,
+            vec![point(0, 0); usize::from(u16::MAX) + 1],
+            0
+        ),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+/// A server with a 64x64 source surface and a 40000x40000 destination, wide and tall enough that a copy of one pixel
+/// lies inside it at any coordinate a signed 16-bit point can carry and some it can't.
+fn large_destination_server() -> (GraphicsPipelineServer, u16, u16) {
+    let (mut server, source) = mixed_frame_server(CapabilitySet::V8 {
+        flags: CapabilitiesV8Flags::empty(),
+    });
+    let large = server.create_surface(40000, 40000).expect("create large surface");
+    server.drain_output();
+    (server, source, large)
+}
+
+const ONE_PIXEL: ExclusiveRectangle = ExclusiveRectangle {
+    left: 0,
+    top: 0,
+    right: 1,
+    bottom: 1,
+};
+
+// oracle: spec MS-RDPEGFX §2.2.1.1 (the x and y of an RDPGFX_POINT16 are 16-bit signed integers, so 32,767 is the largest)
+#[rstest]
+#[case::x(point(32767, 0))]
+#[case::y(point(0, 32767))]
+fn a_point_at_the_largest_signed_coordinate_is_sent(#[case] largest: Point) {
+    let (mut server, source, large) = large_destination_server();
+
+    server
+        .try_send_surface_to_surface(source, ONE_PIXEL, large, vec![largest.clone()], 0)
+        .expect("queue surface copy");
+
+    match decode_drained_pdus(&mut server).as_slice() {
+        [_, GfxPdu::SurfaceToSurface(copy), _] => assert_eq!(copy.destination_points, vec![largest]),
+        pdus => panic!("expected StartFrame, SurfaceToSurface, EndFrame; got {pdus:?}"),
+    }
+}
+
+// oracle: spec MS-RDPEGFX §2.2.1.1 (the x and y of an RDPGFX_POINT16 are 16-bit signed integers)
+#[rstest]
+#[case::x(point(32768, 0))]
+#[case::y(point(0, 32768))]
+fn a_point_the_signed_coordinates_cannot_carry_is_refused(#[case] beyond: Point) {
+    let (mut server, source, large) = large_destination_server();
+
+    assert_eq!(
+        server.try_send_surface_to_surface(source, ONE_PIXEL, large, vec![beyond], 0),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+    assert!(!server.has_pending_output());
+}
+
+// oracle: spec MS-RDPEGFX §1.7 (the capability exchange takes place before any graphics messages flow on the wire)
+#[test]
+fn a_surface_copy_is_not_sent_before_the_capabilities_are_confirmed() {
+    let mut server = GraphicsPipelineServer::new(Box::new(TestHandler::new()));
+
+    assert_eq!(
+        server.try_send_surface_to_surface(0, COPY_SOURCE, 1, copy_points(), 0),
+        Err(FrameSubmissionError::NotReady)
+    );
+    assert!(!server.has_pending_output());
+}
+
+// oracle: spec MS-RDPEGFX §3.2.5.5 (the source and target surfaces identified in surfaceIdSrc and surfaceIdDest MUST exist on the client)
+#[test]
+fn a_surface_copy_from_an_unknown_surface_is_refused() {
+    let (mut server, source, destination) = surface_copy_server();
+    let unknown = source.max(destination) + 1;
+
+    assert_eq!(
+        server.try_send_surface_to_surface(unknown, COPY_SOURCE, destination, copy_points(), 0),
+        Err(FrameSubmissionError::UnknownSurface { surface_id: unknown })
+    );
+    assert!(!server.has_pending_output());
+}
+
+// oracle: spec MS-RDPEGFX §3.2.5.5 (the source and target surfaces identified in surfaceIdSrc and surfaceIdDest MUST exist on the client)
+#[test]
+fn a_surface_copy_to_an_unknown_surface_is_refused() {
+    let (mut server, source, destination) = surface_copy_server();
+    let unknown = source.max(destination) + 1;
+
+    assert_eq!(
+        server.try_send_surface_to_surface(source, COPY_SOURCE, unknown, copy_points(), 0),
+        Err(FrameSubmissionError::UnknownSurface { surface_id: unknown })
+    );
+    assert!(!server.has_pending_output());
+    assert_eq!(server.frames_in_flight(), 0);
+}
+
+/// A server whose acknowledgement window of one frame is full.
+fn backpressured_surface_copy_server() -> (GraphicsPipelineServer, u16, u16) {
+    let (mut server, source, destination) = surface_copy_server();
+    server.set_max_frames_in_flight(1);
+    server
+        .try_send_surface_to_surface(source, COPY_SOURCE, destination, copy_points(), 0)
+        .expect("first copy");
+    server.drain_output();
+    (server, source, destination)
+}
+
+// oracle: mutant dropping the backpressure check, so a client that is behind is sent more frames
+#[test]
+fn a_surface_copy_is_refused_under_backpressure() {
+    let (mut server, source, destination) = backpressured_surface_copy_server();
+
+    assert_eq!(
+        server.try_send_surface_to_surface(source, COPY_SOURCE, destination, copy_points(), 16),
+        Err(FrameSubmissionError::Backpressured {
+            frames_in_flight: 1,
+            max_frames_in_flight: 1
+        })
+    );
+    assert!(!server.has_pending_output());
+}
+
+// oracle: mutant moving the argument checks after the backpressure check, so a malformed argument is reported as backpressure
+#[rstest]
+#[case::no_points(COPY_SOURCE, Vec::new())]
+#[case::empty_source(ExclusiveRectangle { left: 8, top: 8, right: 8, bottom: 12 }, copy_points())]
+#[case::source_with_no_height(ExclusiveRectangle { left: 8, top: 8, right: 24, bottom: 8 }, copy_points())]
+fn a_malformed_surface_copy_is_refused_even_when_backpressured(
+    #[case] source_rectangle: ExclusiveRectangle,
+    #[case] points: Vec<Point>,
+) {
+    let (mut server, source, destination) = backpressured_surface_copy_server();
+
+    assert_eq!(
+        server.try_send_surface_to_surface(source, source_rectangle, destination, points, 16),
+        Err(FrameSubmissionError::InvalidFrame)
+    );
+}
+
+// oracle: mutant checking that a copy fits its surfaces before the backpressure check
+#[rstest]
+#[case::source_outside_its_surface(ExclusiveRectangle { left: 56, top: 8, right: 72, bottom: 12 }, copy_points())]
+#[case::copy_outside_the_destination(COPY_SOURCE, vec![Point { x: 17, y: 0 }])]
+fn a_surface_copy_that_does_not_fit_is_reported_as_backpressure_when_backpressured(
+    #[case] source_rectangle: ExclusiveRectangle,
+    #[case] points: Vec<Point>,
+) {
+    let (mut server, source, destination) = backpressured_surface_copy_server();
+
+    assert_eq!(
+        server.try_send_surface_to_surface(source, source_rectangle, destination, points, 16),
+        Err(FrameSubmissionError::Backpressured {
+            frames_in_flight: 1,
+            max_frames_in_flight: 1
+        })
     );
 }
 
@@ -3511,4 +4307,256 @@ fn an_encoding_context_is_not_deleted_before_the_server_is_ready() {
 
     assert!(!server.delete_encoding_context(surface_id, 7));
     assert!(server.drain_output().is_empty());
+}
+
+// ============================================================================
+// Capabilities Confirm Without a Matching Server Set
+// ============================================================================
+
+/// No capability set in MS-RDPEGFX 2.2.3 defines this bit.
+const UNDEFINED_CAPS_FLAG: u32 = 0x100;
+
+/// A server that offers every capability version except the one the client advertises.
+fn offering_every_version_but(advertised: &CapabilitySet) -> Box<dyn GraphicsPipelineHandler> {
+    let offered = TestHandler::new()
+        .preferred_capabilities()
+        .into_iter()
+        .filter(|offered| core::mem::discriminant(offered) != core::mem::discriminant(advertised))
+        .collect();
+    Box::new(PreferredCapsHandler(offered))
+}
+
+// oracle: spec MS-RDPEGFX §1.7 (only the flags sent in the confirm apply to the connection)
+#[rstest]
+// oracle: spec MS-RDPEGFX §2.2.3.1 (defines no flag but THINCLIENT and SMALL_CACHE)
+#[case::v8(
+    CapabilitySet::V8 {
+        flags: CapabilitiesV8Flags::SMALL_CACHE | CapabilitiesV8Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V8 { flags: CapabilitiesV8Flags::SMALL_CACHE },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.2 (AVC420_ENABLED lets the server send AVC420, and the server offered no 8.1 set)
+#[case::v8_1(
+    CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::SMALL_CACHE | CapabilitiesV81Flags::AVC420_ENABLED },
+    CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::SMALL_CACHE },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.3 (defines no flag but SMALL_CACHE and AVC_DISABLED)
+#[case::v10(
+    CapabilitySet::V10 {
+        flags: CapabilitiesV10Flags::SMALL_CACHE | CapabilitiesV10Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V10 { flags: CapabilitiesV10Flags::SMALL_CACHE },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.5 (defines no flag but SMALL_CACHE and AVC_DISABLED)
+#[case::v10_2(
+    CapabilitySet::V10_2 {
+        flags: CapabilitiesV10Flags::SMALL_CACHE | CapabilitiesV10Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V10_2 { flags: CapabilitiesV10Flags::SMALL_CACHE },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.6 (defines no flag but AVC_DISABLED and AVC_THINCLIENT)
+#[case::v10_3(
+    CapabilitySet::V10_3 { flags: CapabilitiesV103Flags::from_bits_retain(UNDEFINED_CAPS_FLAG) },
+    CapabilitySet::V10_3 { flags: CapabilitiesV103Flags::empty() },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.7 (defines no flag but SMALL_CACHE, AVC_DISABLED and AVC_THINCLIENT)
+#[case::v10_4(
+    CapabilitySet::V10_4 {
+        flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V10_4 { flags: CapabilitiesV104Flags::SMALL_CACHE },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.8 (defines no flag but SMALL_CACHE, AVC_DISABLED and AVC_THINCLIENT)
+#[case::v10_5(
+    CapabilitySet::V10_5 {
+        flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V10_5 { flags: CapabilitiesV104Flags::SMALL_CACHE },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.9 (defines no flag but SMALL_CACHE, AVC_DISABLED and AVC_THINCLIENT)
+#[case::v10_6(
+    CapabilitySet::V10_6 {
+        flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V10_6 { flags: CapabilitiesV104Flags::SMALL_CACHE },
+)]
+// oracle: reference FreeRDP/FreeRDP@2d83e7295878:include/freerdp/channels/rdpgfx.h (RDPGFX_CAPVERSION_106_ERR is 0x000A0601)
+// oracle: spec MS-RDPEGFX §2.2.3.9 (defines no flag but SMALL_CACHE, AVC_DISABLED and AVC_THINCLIENT)
+#[case::v10_6_err(
+    CapabilitySet::V10_6Err {
+        flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V10_6Err { flags: CapabilitiesV104Flags::SMALL_CACHE },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.10 (defines only SMALL_CACHE, AVC_DISABLED, AVC_THINCLIENT and SCALEDMAP_DISABLE)
+#[case::v10_7(
+    CapabilitySet::V10_7 {
+        flags: CapabilitiesV107Flags::SMALL_CACHE | CapabilitiesV107Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::SMALL_CACHE },
+)]
+fn a_fallback_confirm_drops_flags_the_server_never_offered(
+    #[case] advertised: CapabilitySet,
+    #[case] confirmed: CapabilitySet,
+) {
+    assert_eq!(
+        confirm_on_the_wire(offering_every_version_but(&advertised), advertised),
+        confirmed
+    );
+}
+
+// oracle: spec MS-RDPEGFX §1.7 (only the flags in the confirm apply, so a dropped limit no longer binds the server)
+#[rstest]
+// oracle: spec MS-RDPEGFX §2.2.3.1 (THINCLIENT limits the bitmap cache and rules out RemoteFX Progressive)
+#[case::thinclient_v8(
+    CapabilitySet::V8 {
+        flags: CapabilitiesV8Flags::THIN_CLIENT | CapabilitiesV8Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V8 { flags: CapabilitiesV8Flags::THIN_CLIENT },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.2 (THINCLIENT, as 2.2.3.1 defines it, may be a version 8.1 set's only flag)
+#[case::thinclient_v8_1(
+    CapabilitySet::V8_1 {
+        flags: CapabilitiesV81Flags::THIN_CLIENT | CapabilitiesV81Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::THIN_CLIENT },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.3 (AVC_DISABLED rules out AVC in any mode)
+#[case::avc_disabled_v10(
+    CapabilitySet::V10 {
+        flags: CapabilitiesV10Flags::AVC_DISABLED | CapabilitiesV10Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V10 { flags: CapabilitiesV10Flags::AVC_DISABLED },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.5 (AVC_DISABLED rules out AVC in any mode)
+#[case::avc_disabled_v10_2(
+    CapabilitySet::V10_2 {
+        flags: CapabilitiesV10Flags::AVC_DISABLED | CapabilitiesV10Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V10_2 { flags: CapabilitiesV10Flags::AVC_DISABLED },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.6 (AVC_DISABLED rules out AVC in any mode)
+#[case::avc_disabled_v10_3(
+    CapabilitySet::V10_3 {
+        flags: CapabilitiesV103Flags::AVC_DISABLED | CapabilitiesV103Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V10_3 { flags: CapabilitiesV103Flags::AVC_DISABLED },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.7 (SMALL_CACHE limits the bitmap cache and AVC_DISABLED rules out AVC)
+// oracle: mutant confirming the fallback as if the server offered the version with no flags, which drops this one
+#[case::small_cache_and_avc_disabled_v10_4(
+    CapabilitySet::V10_4 {
+        flags: CapabilitiesV104Flags::SMALL_CACHE
+            | CapabilitiesV104Flags::AVC_DISABLED
+            | CapabilitiesV104Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V10_4 { flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::AVC_DISABLED },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.10 (AVC_DISABLED, as 2.2.3.7 defines it, rules out AVC)
+#[case::avc_disabled_v10_7(
+    CapabilitySet::V10_7 {
+        flags: CapabilitiesV107Flags::AVC_DISABLED | CapabilitiesV107Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::AVC_DISABLED },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.10 (SCALEDMAP_DISABLE rules out the scaled surface mapping PDUs)
+// oracle: mutant confirming the fallback as if the server offered the version with no flags, which drops this one
+#[case::scaledmap_disable_v10_7(
+    CapabilitySet::V10_7 {
+        flags: CapabilitiesV107Flags::SCALEDMAP_DISABLE | CapabilitiesV107Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::SCALEDMAP_DISABLE },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.6 (AVC_THINCLIENT is a client preference, which binds the server to nothing)
+// oracle: reference FreeRDP/FreeRDP@2d83e7295878:channels/rdpgfx/client/rdpgfx_main.c (a thin client rejects a confirm without SMALL_CACHE or AVC_THINCLIENT)
+// oracle: mutant confirming the fallback as if the server offered the version with no flags, which drops this one
+#[case::avc_thinclient_v10_3(
+    CapabilitySet::V10_3 {
+        flags: CapabilitiesV103Flags::AVC_THIN_CLIENT | CapabilitiesV103Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V10_3 { flags: CapabilitiesV103Flags::AVC_THIN_CLIENT },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.9 (AVC_THINCLIENT, as 2.2.3.6 defines it, is a client preference)
+// oracle: reference FreeRDP/FreeRDP@2d83e7295878:channels/rdpgfx/client/rdpgfx_main.c (a thin client rejects a confirm without SMALL_CACHE or AVC_THINCLIENT)
+// oracle: mutant confirming the fallback as if the server offered the version with no flags, which drops this one
+#[case::avc_thinclient_v10_6_err(
+    CapabilitySet::V10_6Err {
+        flags: CapabilitiesV104Flags::AVC_THIN_CLIENT | CapabilitiesV104Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V10_6Err { flags: CapabilitiesV104Flags::AVC_THIN_CLIENT },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.10 (AVC_THINCLIENT, as 2.2.3.6 defines it, is a client preference)
+// oracle: reference FreeRDP/FreeRDP@2d83e7295878:channels/rdpgfx/client/rdpgfx_main.c (a thin client rejects a confirm without SMALL_CACHE or AVC_THINCLIENT)
+// oracle: mutant confirming the fallback as if the server offered the version with no flags, which drops this one
+#[case::avc_thinclient_v10_7(
+    CapabilitySet::V10_7 {
+        flags: CapabilitiesV107Flags::AVC_THIN_CLIENT | CapabilitiesV107Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    },
+    CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::AVC_THIN_CLIENT },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.2 (AVC420_ENABLED lets the server send AVC420, while the other two flags limit it)
+#[case::thinclient_and_small_cache_v8_1(
+    CapabilitySet::V8_1 {
+        flags: CapabilitiesV81Flags::THIN_CLIENT
+            | CapabilitiesV81Flags::SMALL_CACHE
+            | CapabilitiesV81Flags::AVC420_ENABLED,
+    },
+    CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::THIN_CLIENT | CapabilitiesV81Flags::SMALL_CACHE },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.6 (AVC_DISABLED MUST NOT be set with AVC_THINCLIENT, and the limit is the one kept)
+#[case::avc_disabled_beside_avc_thinclient_v10_3(
+    CapabilitySet::V10_3 { flags: CapabilitiesV103Flags::AVC_DISABLED | CapabilitiesV103Flags::AVC_THIN_CLIENT },
+    CapabilitySet::V10_3 { flags: CapabilitiesV103Flags::AVC_DISABLED },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.7 (AVC_THINCLIENT, as 2.2.3.6 defines it, MUST NOT be set with AVC_DISABLED)
+#[case::avc_disabled_beside_avc_thinclient_v10_4(
+    CapabilitySet::V10_4 { flags: CapabilitiesV104Flags::AVC_DISABLED | CapabilitiesV104Flags::AVC_THIN_CLIENT },
+    CapabilitySet::V10_4 { flags: CapabilitiesV104Flags::AVC_DISABLED },
+)]
+// oracle: spec MS-RDPEGFX §2.2.3.10 (AVC_THINCLIENT, as 2.2.3.6 defines it, MUST NOT be set with AVC_DISABLED)
+#[case::avc_disabled_beside_avc_thinclient_v10_7(
+    CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::AVC_DISABLED | CapabilitiesV107Flags::AVC_THIN_CLIENT },
+    CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::AVC_DISABLED },
+)]
+fn a_fallback_confirm_keeps_the_client_constraints(
+    #[case] advertised: CapabilitySet,
+    #[case] confirmed: CapabilitySet,
+) {
+    assert_eq!(
+        confirm_on_the_wire(offering_every_version_but(&advertised), advertised),
+        confirmed
+    );
+}
+
+// oracle: spec MS-RDPEGFX §3.2.5.19 (the server confirms the highest supported capability set of the advertise)
+#[test]
+fn a_fallback_confirm_takes_the_highest_set_the_client_advertised() {
+    let lower = CapabilitySet::V8_1 {
+        flags: CapabilitiesV81Flags::SMALL_CACHE | CapabilitiesV81Flags::AVC420_ENABLED,
+    };
+    let higher = CapabilitySet::V10_7 {
+        flags: CapabilitiesV107Flags::SCALEDMAP_DISABLE | CapabilitiesV107Flags::from_bits_retain(UNDEFINED_CAPS_FLAG),
+    };
+    let offered = TestHandler::new()
+        .preferred_capabilities()
+        .into_iter()
+        .filter(|offered| !matches!(offered, CapabilitySet::V8_1 { .. } | CapabilitySet::V10_7 { .. }))
+        .collect();
+    let mut server = GraphicsPipelineServer::new(Box::new(PreferredCapsHandler(offered)));
+    let advertise = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[lower, higher]));
+
+    let sent = server
+        .process(0, &encode_pdu(&advertise))
+        .expect("process capabilities");
+
+    let pdus = decode_pdus(&sent);
+    let [GfxPdu::CapabilitiesConfirm(confirm)] = pdus.as_slice() else {
+        panic!("expected one CapabilitiesConfirm, got {pdus:?}");
+    };
+    assert_eq!(
+        confirm.0.parsed().expect("parse the confirmed set"),
+        Some(CapabilitySet::V10_7 {
+            flags: CapabilitiesV107Flags::SCALEDMAP_DISABLE,
+        })
+    );
 }

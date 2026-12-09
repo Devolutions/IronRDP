@@ -154,7 +154,7 @@ pub fn pdu_decode(data: &[u8]) {
     use ironrdp_pdu::nego::{ConnectionConfirm, ConnectionRequest};
     use ironrdp_pdu::rdp::{
         ClientInfoPdu, capability_sets, headers, multitransport, rdstls, server_error_info, server_license,
-        server_redirection, vc,
+        server_notifications, server_redirection, vc,
     };
     use ironrdp_pdu::x224::X224;
     use ironrdp_pdu::{bitmap, codecs, fast_path, gcc, input, pcb, surface_commands};
@@ -169,6 +169,10 @@ pub fn pdu_decode(data: &[u8]) {
     let _ = decode::<headers::ShareControlHeader>(data);
     let _ = decode::<pcb::PreconnectionBlob>(data);
     let _ = decode::<server_error_info::ServerSetErrorInfoPdu>(data);
+    let _ = decode::<server_notifications::SetKeyboardIndicatorsPdu>(data);
+    let _ = decode::<server_notifications::SetKeyboardImeStatusPdu>(data);
+    let _ = decode::<server_notifications::PlaySoundPdu>(data);
+    let _ = decode::<server_notifications::StatusInfoPdu>(data);
     let _ = decode::<server_redirection::ServerRedirectionPdu>(data);
     let _ = decode::<server_redirection::StandardSecurityServerRedirection>(data);
     let _ = decode::<rdstls::RdstlsCapabilities>(data);
@@ -379,6 +383,10 @@ pub fn pdu_round_trip(data: &[u8]) {
     pdu_round_trip_one!(data, ClientInfoPdu);
     pdu_round_trip_one!(data, pcb::PreconnectionBlob);
     pdu_round_trip_one!(data, server_error_info::ServerSetErrorInfoPdu);
+    pdu_round_trip_one!(data, rdp::server_notifications::SetKeyboardIndicatorsPdu);
+    pdu_round_trip_one!(data, rdp::server_notifications::SetKeyboardImeStatusPdu);
+    pdu_round_trip_one!(data, rdp::server_notifications::PlaySoundPdu);
+    pdu_round_trip_one!(data, rdp::server_notifications::StatusInfoPdu);
     pdu_round_trip_one!(data, server_redirection::ServerRedirectionPdu);
     pdu_round_trip_one!(data, server_redirection::StandardSecurityServerRedirection);
     pdu_round_trip_one!(data, rdstls::RdstlsCapabilities);
@@ -2047,6 +2055,35 @@ pub fn encomsp_decode(data: &[u8]) {
     impl EncomspServerHandler for FuzzEncomspHandler {
         fn change_participant_control_level(&mut self, _pdu: ChangeParticipantControlLevelPdu) -> Vec<EncomspOrder> {
             Vec::new()
+        }
+    }
+}
+
+/// Drawing order oracle ([MS-RDPEGDI] 2.2.2).
+///
+/// The first byte picks the framing (slow-path or Fast-Path Orders update). The rest is an orders
+/// update; one decoder then reads it a second time, so orders decode against the primary-order
+/// state the first pass left behind, as consecutive updates do. A first pass that fails leaves the
+/// decoder failed, so the decoder is reset before the second pass in that case.
+///
+/// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
+pub fn drawing_orders_decode(data: &[u8]) {
+    use ironrdp_core::ReadCursor;
+    use ironrdp_pdu::orders::OrderDecoder;
+
+    let Some((&selector, update)) = data.split_first() else {
+        return;
+    };
+    let mut decoder = OrderDecoder::new();
+    for _ in 0..2 {
+        let mut src = ReadCursor::new(update);
+        let result = if selector & 0x01 == 0 {
+            decoder.decode_slow_path_update(&mut src)
+        } else {
+            decoder.decode_fast_path_update(&mut src)
+        };
+        if result.is_err() {
+            decoder.reset();
         }
     }
 }

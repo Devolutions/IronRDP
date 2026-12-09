@@ -1617,6 +1617,18 @@ impl iron_remote_desktop::Session for Session {
                     ActiveStageOutput::SessionId(session_id) => {
                         debug!(session_id, "Remote session ID");
                     }
+                    ActiveStageOutput::KeyboardIndicators(indicators) => {
+                        debug!(?indicators, "Remote keyboard indicators");
+                    }
+                    ActiveStageOutput::KeyboardImeStatus(status) => {
+                        debug!(?status, "Remote IME status");
+                    }
+                    ActiveStageOutput::PlaySound(sound) => {
+                        debug!(?sound, "Server requested a beep");
+                    }
+                    ActiveStageOutput::ServerStatus(status) => {
+                        debug!(code = status.0, description = status.description(), "Server status");
+                    }
                     ActiveStageOutput::Terminate(reason) => break 'outer reason,
                 }
             }

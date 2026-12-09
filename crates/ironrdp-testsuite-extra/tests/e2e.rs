@@ -23,6 +23,7 @@ use ironrdp::pdu::rdp::client_info::{ClientInfoFlags, CompressionType as PduComp
 use ironrdp::pdu::rdp::headers::{
     CompressionFlags, ShareControlHeader, ShareControlPdu, ShareDataHeader, ShareDataPdu,
 };
+use ironrdp::pdu::rdp::refresh_rectangle::RefreshRectanglePdu;
 use ironrdp::pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
 use ironrdp::pdu::rdp::session_info::{
     InfoData, InfoType, LogonInfoVersion1, LogonInfoVersion2, SaveSessionInfoPdu, ServerAutoReconnect,
@@ -758,6 +759,592 @@ fn incompressible_frame(width: u16, height: u16) -> server::BitmapUpdate {
         format: PixelFormat::BgrA32,
         data: data.into(),
         stride: NonZeroUsize::new(usize::from(width) * 4).unwrap(),
+    }
+}
+
+const DESKTOP_AREA: InclusiveRectangle = InclusiveRectangle {
+    left: 0,
+    top: 0,
+    right: DESKTOP_WIDTH - 1,
+    bottom: DESKTOP_HEIGHT - 1,
+};
+
+/// A client that lost part of what it shows asks for it with a Refresh Rect PDU, and gets it from the last frame.
+///
+/// [MS-RDPBCGR] 2.2.11.2 gives the case: "The client can use it to repaint sections of the client window that were
+/// obscured by local applications."
+/// [MS-RDPBCGR] 3.3.5.11.1 gives the answer: "Once this PDU has been processed, the server MUST send updated graphics
+/// data for the region specified by the PDU."
+/// The display sent a single frame, so what the server sends after the PDU must draw each pixel of the areas as that
+/// frame did.
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+// oracle: spec MS-RDPBCGR §3.3.5.11.1 (the server MUST send updated graphics data for the region specified by the PDU)
+#[tokio::test]
+async fn a_refresh_rect_has_each_area_drawn_again() {
+    // One area crosses tile edges, and the other runs past the desktop's corner, so only part of it is on the desktop.
+    let areas = [
+        InclusiveRectangle {
+            left: 40,
+            top: 30,
+            right: 139,
+            bottom: 109,
+        },
+        InclusiveRectangle {
+            left: DESKTOP_WIDTH - 80,
+            top: DESKTOP_HEIGHT - 50,
+            right: DESKTOP_WIDTH + 20,
+            bottom: DESKTOP_HEIGHT + 10,
+        },
+    ];
+    let on_desktop: Vec<InclusiveRectangle> = areas.iter().filter_map(|area| area.intersect(&DESKTOP_AREA)).collect();
+    client_server(
+        default_client_config(),
+        move |mut stage, _, mut framed, display_tx| async move {
+            let mut shown = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+            display_tx
+                .send(DisplayUpdate::Bitmap(incompressible_frame(
+                    DESKTOP_WIDTH,
+                    DESKTOP_HEIGHT,
+                )))
+                .unwrap();
+            draw_until_covered(&mut stage, &mut framed, &mut shown, &[DESKTOP_AREA]).await;
+
+            write_refresh_rect(&stage, &mut framed, &areas).await;
+            let mut redrawn = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+            draw_until_covered(&mut stage, &mut framed, &mut redrawn, &on_desktop).await;
+
+            for area in &on_desktop {
+                for y in area.top..=area.bottom {
+                    let row = InclusiveRectangle {
+                        top: y,
+                        bottom: y,
+                        ..area.clone()
+                    };
+                    assert!(
+                        redrawn.data_for_rect(&row) == shown.data_for_rect(&row),
+                        "row {y} of {area:?} isn't drawn as the frame drew it"
+                    );
+                }
+            }
+            (stage, framed)
+        },
+    )
+    .await;
+}
+
+/// A Refresh Rect PDU naming the whole desktop as often as it can is answered with one redraw of the desktop.
+///
+/// The PDU counts its areas in one byte ([MS-RDPBCGR] [2.2.11.2.1]), so it can name 255.
+/// A small area in a second PDU marks where the answer to the first ends, since the server takes the PDUs in order.
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+/// [2.2.11.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/fe04a39d-dc10-489f-bea7-08dad5538547
+#[tokio::test]
+async fn a_refresh_rect_of_many_areas_has_the_desktop_drawn_once() {
+    // Off the 64 pixel tile grid, so no tile of the first answer can pass for it.
+    let marker = InclusiveRectangle {
+        left: 68,
+        top: 68,
+        right: 119,
+        bottom: 119,
+    };
+    client_server(
+        default_client_config(),
+        move |mut stage, _, mut framed, display_tx| async move {
+            let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+            display_tx
+                .send(DisplayUpdate::Bitmap(incompressible_frame(
+                    DESKTOP_WIDTH,
+                    DESKTOP_HEIGHT,
+                )))
+                .unwrap();
+            draw_until_covered(&mut stage, &mut framed, &mut image, &[DESKTOP_AREA]).await;
+
+            write_refresh_rect(&stage, &mut framed, &[DESKTOP_AREA; 255]).await;
+            write_refresh_rect(&stage, &mut framed, core::slice::from_ref(&marker)).await;
+            let mut drawn = 0;
+            'answered: loop {
+                let (action, payload) = tokio::time::timeout(Duration::from_secs(10), framed.read_pdu())
+                    .await
+                    .expect("the server answers both PDUs")
+                    .expect("read PDU");
+                for output in stage
+                    .process(&mut image, action, &payload, None)
+                    .expect("stage process")
+                {
+                    if let ActiveStageOutput::ResponseFrame(frame) = &output {
+                        framed.write_all(frame).await.expect("write response frame");
+                    }
+                    let ActiveStageOutput::GraphicsUpdate(region) = output else {
+                        continue;
+                    };
+                    if region == marker {
+                        break 'answered;
+                    }
+                    drawn += usize::from(region.width()) * usize::from(region.height());
+                }
+            }
+
+            let desktop = usize::from(DESKTOP_WIDTH) * usize::from(DESKTOP_HEIGHT);
+            // oracle: spec MS-RDPBCGR §3.3.5.11.1 (updated graphics data for the region specified by the PDU)
+            assert!(
+                desktop <= drawn,
+                "the answer drew {drawn} pixels, fewer than the desktop's {desktop}"
+            );
+            // oracle: mutant one redraw per area instead of one around them all
+            assert!(
+                drawn <= desktop,
+                "the answer drew {drawn} pixels, more than the desktop's {desktop}"
+            );
+            (stage, framed)
+        },
+    )
+    .await;
+}
+
+/// Before the display has sent a whole frame, the server has no desktop to redraw from, so it sends nothing itself and
+/// asks the display.
+// oracle: mutant the server taking a smaller update for the desktop it redraws from, or dropping the request
+#[tokio::test]
+async fn a_refresh_rect_before_any_whole_frame_goes_to_the_display() {
+    const SIDE: u16 = 128;
+    let asked = Arc::new(StdMutex::new(Vec::new()));
+    let asked_in_test = Arc::clone(&asked);
+    client_server_with_display(
+        move |rx| RedrawRecorder {
+            display: TestDisplay {
+                rx,
+                offers_display_control: true,
+            },
+            areas: asked,
+        },
+        None,
+        default_client_config(),
+        Vec::new(),
+        TestServerOptions::default(),
+        |connector| connector,
+        move |mut stage, _, mut framed, display_tx, _| async move {
+            let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+            display_tx
+                .send(DisplayUpdate::Bitmap(incompressible_frame(SIDE, SIDE)))
+                .unwrap();
+            let drawn = InclusiveRectangle {
+                left: 0,
+                top: 0,
+                right: SIDE - 1,
+                bottom: SIDE - 1,
+            };
+            draw_until_covered(&mut stage, &mut framed, &mut image, &[drawn]).await;
+
+            write_refresh_rect(&stage, &mut framed, &[DESKTOP_AREA]).await;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while asked_in_test.lock().unwrap().is_empty() {
+                assert!(Instant::now() < deadline, "the display was not asked to redraw");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                !serve_one_pdu(&mut stage, &mut framed, &mut image).await,
+                "the server answered with no whole frame to redraw from"
+            );
+            assert_eq!(*asked_in_test.lock().unwrap(), [DESKTOP_AREA]);
+            (stage, framed)
+        },
+    )
+    .await;
+}
+
+/// While graphics pipeline surfaces draw the screen, a Refresh Rect PDU goes to the display, and the server sends the
+/// whole frame it answers with, though it's the one sent before.
+/// After the surfaces are gone the server asks again, sends that frame again, and then redraws from it.
+///
+/// [MS-RDPBCGR] 3.3.5.11.1 says "the server MUST send updated graphics data for the region specified by the PDU".
+/// The server keeps none of what the surfaces show, so only the display has that data, and the server's copy of the
+/// earlier bitmap updates is out of date until a whole frame replaces it.
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+// oracle: spec MS-RDPBCGR §3.3.5.11.1 (the display, which has the surfaces' pixels, is asked for the region)
+// oracle: mutant the server answers from its copy while surfaces draw the screen, or after they are gone
+// oracle: mutant the server compares the frame sent again with its outdated copy, or leaves it marked outdated
+#[tokio::test]
+async fn a_refresh_rect_over_the_graphics_pipeline_goes_to_the_display() {
+    let cert_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/certs/server-cert.pem");
+    let key_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/certs/server-key.pem");
+    let identity = TlsIdentityCtx::init_from_paths(&cert_path, &key_path).expect("failed to init TLS identity");
+    let acceptor = identity.make_acceptor().expect("failed to build TLS acceptor");
+
+    let handles = Arc::new(StdMutex::new(Vec::new()));
+    let asked = Arc::new(StdMutex::new(Vec::new()));
+    let asked_in_test = Arc::clone(&asked);
+    let (display_tx, display_rx) = mpsc::unbounded_channel();
+    let mut server = RdpServer::builder()
+        .with_addr(([127, 0, 0, 1], 0))
+        .with_tls(acceptor)
+        .with_input_handler(TestInputHandler)
+        .with_display_handler(RedrawRecorder {
+            display: TestDisplay {
+                rx: Arc::new(Mutex::new(display_rx)),
+                offers_display_control: true,
+            },
+            areas: Arc::clone(&asked),
+        })
+        .with_gfx_factory(Some(Box::new(WindowGfxFactory {
+            handles: Arc::clone(&handles),
+        })))
+        .build();
+    server.set_credentials(Some(server::Credentials {
+        username: USERNAME.into(),
+        password: PASSWORD.into(),
+        domain: None,
+    }));
+    let ev = server.event_sender().clone();
+    let client_config = connector::Config {
+        support_dyn_vc_gfx_protocol: true,
+        ..default_client_config()
+    };
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(Box::pin(async move {
+            let server_task = tokio::task::spawn_local(async move {
+                let _ = server.run().await;
+            });
+
+            let server_addr = local_addr_of(&ev).await;
+            let (mut framed, connection_result) = connect_client(server_addr, |client_addr| {
+                connector::ClientConnector::new(client_config, client_addr)
+                    .with_static_channel(DrdynvcClient::new().with_dynamic_channel(TestEgfxClient::default()))
+            })
+            .await;
+            let mut stage = ActiveStageBuilder {
+                static_channels: connection_result.static_channels,
+                user_channel_id: connection_result.user_channel_id,
+                io_channel_id: connection_result.io_channel_id,
+                message_channel_id: connection_result.message_channel_id,
+                share_id: connection_result.share_id,
+                compression_type: connection_result.compression_type,
+                enable_server_pointer: connection_result.enable_server_pointer,
+                pointer_software_rendering: connection_result.pointer_software_rendering,
+            }
+            .build();
+            let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+
+            // The pipeline is ready once it has the capabilities the client sends when the server creates the channel.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !handles
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|pipeline| pipeline.lock().unwrap().is_ready())
+            {
+                assert!(Instant::now() < deadline, "the graphics pipeline did not get ready");
+                serve_one_pdu(&mut stage, &mut framed, &mut image).await;
+            }
+
+            display_tx
+                .send(DisplayUpdate::Bitmap(incompressible_frame(
+                    DESKTOP_WIDTH,
+                    DESKTOP_HEIGHT,
+                )))
+                .unwrap();
+            draw_until_covered(&mut stage, &mut framed, &mut image, &[DESKTOP_AREA]).await;
+            let pipeline = Arc::clone(handles.lock().unwrap().last().expect("an EGFX pipeline"));
+            let channel_id = pipeline.lock().unwrap().channel_id().expect("an EGFX channel");
+            let (surface, queued) = {
+                let mut pipeline = pipeline.lock().unwrap();
+                let surface = pipeline
+                    .create_surface(DESKTOP_WIDTH, DESKTOP_HEIGHT)
+                    .expect("create a surface");
+                assert!(pipeline.map_surface_to_output(surface, 0, 0));
+                (surface, pipeline.drain_output())
+            };
+            send_pipeline_output(&ev, channel_id, queued);
+            // The server has taken the event once its messages arrive.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !serve_one_pdu(&mut stage, &mut framed, &mut image).await {
+                assert!(Instant::now() < deadline, "the pipeline messages did not arrive");
+            }
+
+            // By the second request a whole frame has replaced the server's copy, and the display is still asked.
+            for requests in 1..=2 {
+                write_refresh_rect(&stage, &mut framed, &[DESKTOP_AREA]).await;
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while asked_in_test.lock().unwrap().len() < requests {
+                    assert!(Instant::now() < deadline, "the display was not asked to redraw");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                display_tx
+                    .send(DisplayUpdate::Bitmap(incompressible_frame(
+                        DESKTOP_WIDTH,
+                        DESKTOP_HEIGHT,
+                    )))
+                    .unwrap();
+                draw_until_covered(&mut stage, &mut framed, &mut image, &[DESKTOP_AREA]).await;
+            }
+
+            let queued = {
+                let mut pipeline = pipeline.lock().unwrap();
+                assert!(pipeline.delete_surface(surface));
+                pipeline.drain_output()
+            };
+            send_pipeline_output(&ev, channel_id, queued);
+            // The server has taken the event once its messages arrive.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !serve_one_pdu(&mut stage, &mut framed, &mut image).await {
+                assert!(Instant::now() < deadline, "the pipeline messages did not arrive");
+            }
+
+            write_refresh_rect(&stage, &mut framed, &[DESKTOP_AREA]).await;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while asked_in_test.lock().unwrap().len() < 3 {
+                assert!(Instant::now() < deadline, "the display was not asked to redraw again");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // Pipeline messages may still be queued, so only a graphics update would be an answer from the copy.
+            while let Ok(Ok((action, payload))) =
+                tokio::time::timeout(Duration::from_millis(150), framed.read_pdu()).await
+            {
+                for output in stage
+                    .process(&mut image, action, &payload, None)
+                    .expect("stage process")
+                {
+                    match output {
+                        ActiveStageOutput::ResponseFrame(frame) => {
+                            framed.write_all(&frame).await.expect("write response frame");
+                        }
+                        ActiveStageOutput::GraphicsUpdate(_) => panic!("the server answered from an outdated copy"),
+                        _ => {}
+                    }
+                }
+            }
+
+            display_tx
+                .send(DisplayUpdate::Bitmap(incompressible_frame(
+                    DESKTOP_WIDTH,
+                    DESKTOP_HEIGHT,
+                )))
+                .unwrap();
+            draw_until_covered(&mut stage, &mut framed, &mut image, &[DESKTOP_AREA]).await;
+            write_refresh_rect(&stage, &mut framed, &[DESKTOP_AREA]).await;
+            draw_until_covered(&mut stage, &mut framed, &mut image, &[DESKTOP_AREA]).await;
+
+            drop(framed);
+            server_task.abort();
+        }))
+        .await;
+
+    // Two requests came while a surface existed, and the third while the server's copy was out of date.
+    assert_eq!(*asked.lock().unwrap(), [DESKTOP_AREA, DESKTOP_AREA, DESKTOP_AREA]);
+}
+
+/// A client that stopped display updates and resumes them has the desktop sent again, from the last frame.
+///
+/// [MS-RDPBCGR] 3.3.5.11.2 says "the server MUST stop or resume sending graphics updates", and says nothing of drawing
+/// the desktop again, so that's the server's choice.
+/// The IronRDP client asks for a whole redraw by sending this pair of PDUs.
+/// Product behavior note 38 of [MS-RDPBCGR] 2.2.11.2 gives the pair as the workaround for Refresh Rect on Microsoft
+/// servers.
+/// The display sent a single frame, so what the server sends after the resume must draw each pixel as that frame did.
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+// oracle: mutant the server resuming display updates without drawing the desktop again
+#[tokio::test]
+async fn resuming_display_updates_has_the_desktop_drawn_again() {
+    client_server(
+        default_client_config(),
+        move |mut stage, _, mut framed, display_tx| async move {
+            let mut shown = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+            display_tx
+                .send(DisplayUpdate::Bitmap(incompressible_frame(
+                    DESKTOP_WIDTH,
+                    DESKTOP_HEIGHT,
+                )))
+                .unwrap();
+            draw_until_covered(&mut stage, &mut framed, &mut shown, &[DESKTOP_AREA]).await;
+
+            write_suppress_output(&stage, &mut framed, None).await;
+            write_suppress_output(&stage, &mut framed, Some((DESKTOP_WIDTH, DESKTOP_HEIGHT))).await;
+            let mut redrawn = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+            draw_until_covered(&mut stage, &mut framed, &mut redrawn, &[DESKTOP_AREA]).await;
+
+            assert!(
+                redrawn.data_for_rect(&DESKTOP_AREA) == shown.data_for_rect(&DESKTOP_AREA),
+                "the desktop isn't drawn as the frame drew it"
+            );
+            (stage, framed)
+        },
+    )
+    .await;
+}
+
+/// While graphics pipeline surfaces draw the screen, the server keeps none of their pixels, so when a client resumes
+/// display updates it asks the display for the desktop instead of drawing its copy of the earlier bitmap updates.
+// oracle: mutant the server resuming display updates without asking the display while a surface exists
+// oracle: mutant the server answering a resume from its copy while surfaces draw the screen
+#[tokio::test]
+async fn resuming_display_updates_over_the_graphics_pipeline_goes_to_the_display() {
+    let handles = Arc::new(StdMutex::new(Vec::new()));
+    let asked = Arc::new(StdMutex::new(Vec::new()));
+    let asked_in_display = Arc::clone(&asked);
+    let asked_in_client = Arc::clone(&asked);
+    let handles_in_factory = Arc::clone(&handles);
+    client_server_with_display(
+        move |rx| RedrawRecorder {
+            display: TestDisplay {
+                rx,
+                offers_display_control: true,
+            },
+            areas: asked_in_display,
+        },
+        None,
+        connector::Config {
+            support_dyn_vc_gfx_protocol: true,
+            ..default_client_config()
+        },
+        Vec::new(),
+        TestServerOptions {
+            gfx_factory: Some(Box::new(WindowGfxFactory {
+                handles: handles_in_factory,
+            })),
+            ..Default::default()
+        },
+        |connector| connector.with_static_channel(DrdynvcClient::new().with_dynamic_channel(TestEgfxClient::default())),
+        move |mut stage, _, mut framed, display_tx, _| async move {
+            let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+
+            // The pipeline is ready once it has the capabilities the client sends when the server creates the channel.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !handles
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|pipeline| pipeline.lock().unwrap().is_ready())
+            {
+                assert!(Instant::now() < deadline, "the graphics pipeline did not get ready");
+                serve_one_pdu(&mut stage, &mut framed, &mut image).await;
+            }
+
+            // The server has a whole frame to draw from, so only the surface sends it to the display.
+            display_tx
+                .send(DisplayUpdate::Bitmap(incompressible_frame(
+                    DESKTOP_WIDTH,
+                    DESKTOP_HEIGHT,
+                )))
+                .unwrap();
+            draw_until_covered(&mut stage, &mut framed, &mut image, &[DESKTOP_AREA]).await;
+            {
+                let pipeline = Arc::clone(handles.lock().unwrap().last().expect("an EGFX pipeline"));
+                let mut pipeline = pipeline.lock().unwrap();
+                let surface = pipeline
+                    .create_surface(DESKTOP_WIDTH, DESKTOP_HEIGHT)
+                    .expect("create a surface");
+                assert!(pipeline.map_surface_to_output(surface, 0, 0));
+            }
+
+            write_suppress_output(&stage, &mut framed, None).await;
+            write_suppress_output(&stage, &mut framed, Some((DESKTOP_WIDTH, DESKTOP_HEIGHT))).await;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while asked_in_client.lock().unwrap().is_empty() {
+                assert!(Instant::now() < deadline, "the display was not asked to redraw");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // Pipeline messages may still be queued, so only a graphics update would be an answer from the copy.
+            while let Ok(Ok((action, payload))) =
+                tokio::time::timeout(Duration::from_millis(150), framed.read_pdu()).await
+            {
+                for output in stage
+                    .process(&mut image, action, &payload, None)
+                    .expect("stage process")
+                {
+                    match output {
+                        ActiveStageOutput::ResponseFrame(frame) => {
+                            framed.write_all(&frame).await.expect("write response frame");
+                        }
+                        ActiveStageOutput::GraphicsUpdate(_) => panic!("the server answered from its copy"),
+                        _ => {}
+                    }
+                }
+            }
+            (stage, framed)
+        },
+    )
+    .await;
+
+    assert_eq!(*asked.lock().unwrap(), [DESKTOP_AREA]);
+}
+
+/// Sends what a graphics pipeline queued to the client, as an embedder does.
+fn send_pipeline_output(ev: &UnboundedSender<ServerEvent>, channel_id: u32, queued: Vec<DvcMessage>) {
+    let messages = ironrdp_dvc::encode_dvc_messages(channel_id, queued, ironrdp::svc::ChannelFlags::empty())
+        .expect("encode graphics pipeline messages");
+    ev.send(ServerEvent::Egfx(ironrdp_server::EgfxServerMessage::SendMessages {
+        messages,
+    }))
+    .unwrap();
+}
+
+/// Sends a Refresh Rect PDU asking for `areas`.
+async fn write_refresh_rect(
+    stage: &ActiveStage,
+    framed: &mut Framed<TokioStream<TlsStream<TcpStream>>>,
+    areas: &[InclusiveRectangle],
+) {
+    let mut frame = pdu::WriteBuf::new();
+    stage
+        .encode_static(
+            &mut frame,
+            ShareDataPdu::RefreshRectangle(RefreshRectanglePdu {
+                areas_to_refresh: areas.to_vec(),
+            }),
+        )
+        .expect("encode Refresh Rect PDU");
+    framed.write_all(frame.filled()).await.expect("write Refresh Rect PDU");
+}
+
+/// Sends a Suppress Output PDU that stops display updates, or resumes them for a desktop of `resume`'s size.
+async fn write_suppress_output(
+    stage: &ActiveStage,
+    framed: &mut Framed<TokioStream<TlsStream<TcpStream>>>,
+    resume: Option<(u16, u16)>,
+) {
+    let frame = stage
+        .encode_suppress_output(resume)
+        .expect("encode Suppress Output PDU");
+    framed.write_all(&frame).await.expect("write Suppress Output PDU");
+}
+
+/// Serves the client, decoding into `image`, until its graphics updates have drawn every pixel of `areas`.
+///
+/// Fails when no PDU comes for 10 seconds before that.
+async fn draw_until_covered(
+    stage: &mut ActiveStage,
+    framed: &mut Framed<TokioStream<TlsStream<TcpStream>>>,
+    image: &mut DecodedImage,
+    areas: &[InclusiveRectangle],
+) {
+    let mut undrawn: Vec<usize> = areas
+        .iter()
+        .map(|area| usize::from(area.width()) * usize::from(area.height()))
+        .collect();
+    while undrawn.iter().any(|pixels| *pixels != 0) {
+        let (action, payload) = tokio::time::timeout(Duration::from_secs(10), framed.read_pdu())
+            .await
+            .expect("the server draws every area")
+            .expect("read PDU");
+        for output in stage.process(image, action, &payload, None).expect("stage process") {
+            if let ActiveStageOutput::ResponseFrame(frame) = &output {
+                framed.write_all(frame).await.expect("write response frame");
+            }
+            let ActiveStageOutput::GraphicsUpdate(region) = output else {
+                continue;
+            };
+            for (area, pixels) in areas.iter().zip(&mut undrawn) {
+                let drawn = region
+                    .intersect(area)
+                    .map_or(0, |drawn| usize::from(drawn.width()) * usize::from(drawn.height()));
+                *pixels = pixels.saturating_sub(drawn);
+            }
+        }
     }
 }
 
@@ -3410,6 +3997,31 @@ impl RdpServerDisplay for TestDisplay {
 
     async fn offers_display_control(&mut self) -> bool {
         self.offers_display_control
+    }
+}
+
+/// A [`TestDisplay`] that records the areas the server asks it to redraw.
+struct RedrawRecorder {
+    display: TestDisplay,
+    areas: Arc<StdMutex<Vec<InclusiveRectangle>>>,
+}
+
+#[async_trait::async_trait]
+impl RdpServerDisplay for RedrawRecorder {
+    async fn size(&mut self) -> DesktopSize {
+        self.display.size().await
+    }
+
+    async fn updates(&mut self, ctx: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
+        self.display.updates(ctx).await
+    }
+
+    async fn offers_display_control(&mut self) -> bool {
+        self.display.offers_display_control().await
+    }
+
+    fn request_redraw(&mut self, area: InclusiveRectangle) {
+        self.areas.lock().unwrap().push(area);
     }
 }
 
@@ -9090,6 +9702,7 @@ async fn rdp_client_follows_a_server_redirection_to_its_target() {
             .with_destination(Destination::from_parts("127.0.0.1", server_addr.port()))
             .with_username(HYBRID_USER)
             .with_password(HYBRID_PASSWORD)
+            .with_tls(false)
             .with_client_build(1)
             .with_client_dir("C:\\")
             .with_platform(MajorPlatformType::WINDOWS)
@@ -9103,10 +9716,19 @@ async fn rdp_client_follows_a_server_redirection_to_its_target() {
         let client_task = tokio::task::spawn_local(client.run());
 
         let mut events = Vec::new();
+        let mut authentication = None;
         let mut wait_for = async |wanted: fn(&RdpOutputEvent) -> bool| {
             tokio::time::timeout(Duration::from_secs(20), async {
                 loop {
                     let event = output_rx.recv().await.expect("the client is running");
+                    // oracle: regression authentication outcomes for TLS and NTLM, including server redirection.
+                    match &event {
+                        RdpOutputEvent::Authentication { certificate, kerberos } => {
+                            authentication = Some((*certificate, *kerberos));
+                        }
+                        RdpOutputEvent::Connected => assert_eq!(authentication.take(), Some((true, false))),
+                        _ => {}
+                    }
                     if !matches!(event, RdpOutputEvent::Image { .. } | RdpOutputEvent::DesktopUpdate(_)) {
                         events.push(format!("{event:?}"));
                     }

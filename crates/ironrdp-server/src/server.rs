@@ -31,6 +31,7 @@ use ironrdp_error::ResultExt as _;
 use ironrdp_pdu::PduError;
 use ironrdp_pdu::codecs::rfx::Quant;
 use ironrdp_pdu::gcc::ChannelName;
+use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_pdu::rdp::capability_sets::{
     BitmapCodecs, CapabilitySet, CmdFlags, Codec, CodecProperty, EntropyBits, GeneralExtraFlags,
     LargePointerSupportFlags, RemoteFxContainer,
@@ -43,10 +44,9 @@ use ironrdp_pdu::{Action, mcs, nego, rdp};
 use ironrdp_rdpdr as rdpdr;
 use ironrdp_rdpeai as rdpeai;
 use ironrdp_rdpsnd as rdpsnd;
-use ironrdp_server_session::heartbeat::HeartbeatGate;
 use ironrdp_server_session::{
-    AInputHandler, MAX_FASTPATH_UPDATE_SIZE, ServerActiveStage, ServerActiveStageBuilder, ServerActiveStageOutput,
-    encode_disconnect_provider_ultimatum,
+    AInputHandler, MAX_FASTPATH_UPDATE_SIZE, NegotiatedActivation, ServerActiveStage, ServerActiveStageBuilder,
+    ServerActiveStageOutput, encode_disconnect_provider_ultimatum, heartbeat::HeartbeatGate,
 };
 use ironrdp_svc::{
     ChannelFlags, StaticChannelSet, SvcMessage, SvcProcessor, SvcProcessorMessages, server_encode_svc_messages,
@@ -67,7 +67,7 @@ use crate::autodetect::AutoDetectHandles;
 use crate::clipboard::CliprdrServerFactory;
 use crate::display::{DisplayContext, DisplayUpdate, RdpServerDisplay, RdpServerDisplayUpdates};
 use crate::echo::{EchoDvcBridge, EchoServerHandle, EchoServerMessage, build_echo_request};
-use crate::encoder::{RemoteFxCodec, UpdateEncoder, UpdateEncoderCodecs};
+use crate::encoder::{EncoderIter, RemoteFxCodec, UpdateEncoder, UpdateEncoderCodecs};
 use crate::error::{ServerError, ServerErrorExt as _, ServerErrorKind, ServerResult};
 #[cfg(feature = "egfx")]
 use crate::gfx::{EgfxServerMessage, GfxContext, GfxServerFactory};
@@ -740,6 +740,16 @@ impl RdpServerDisplay for BoundDisplaySlot {
         } else {
             drop(bound);
             self.default.request_layout(layout);
+        }
+    }
+
+    fn request_redraw(&mut self, area: InclusiveRectangle) {
+        let mut bound = self.bound.lock().expect("bound display lock poisoned");
+        if let Some(display) = bound.display.as_mut() {
+            display.request_redraw(area);
+        } else {
+            drop(bound);
+            self.default.request_redraw(area);
         }
     }
 }
@@ -2360,6 +2370,9 @@ struct ConnectionDriver {
     /// What the logon notification needs from the client, while the client has not been sent one yet but will be
     /// once the embedder signals the logon (see [`RdpServer::set_logon_notification_on_request`]).
     pending_logon_notification: Option<LogonNotificationRequest>,
+    /// Whether graphics pipeline messages went out since the encoder was last told, which leaves the desktop it
+    /// keeps older than what the client may show.
+    pipeline_drew: bool,
 }
 
 impl ConnectionDriver {
@@ -2377,6 +2390,7 @@ impl ConnectionDriver {
             usb_man: ServerUsbManager::default(),
             auto_reconnect_issued: false,
             pending_logon_notification: None,
+            pipeline_drew: false,
         }
     }
 
@@ -2396,16 +2410,7 @@ impl ConnectionDriver {
 
     /// Applies the results of a Deactivation-Reactivation Sequence to the session.
     fn reactivate(&mut self, result: &AcceptorResult, acceptor: &Acceptor) -> ServerResult<()> {
-        let remote_app = acceptor.remote_app_capabilities();
-        self.stage.reactivate(
-            remote_app.map(|remote_app| remote_app.rail.clone()),
-            remote_app.map(|remote_app| remote_app.window_list.clone()),
-            client_graphics_limit(&result.capabilities)?,
-            result
-                .multitransport_flags
-                .contains(ironrdp_pdu::gcc::MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP),
-            result.multitransport_response_success,
-        );
+        self.stage.reactivate(negotiated_activation(result, acceptor)?);
         Ok(())
     }
 
@@ -4595,7 +4600,16 @@ impl RdpServer {
             ));
         }
 
-        let mut encoder_iter = encoder.update(update);
+        Self::write_encoded_updates(writer, buffer, encoder.update(update)).await?;
+
+        Ok((ControlFlow::Continue(()), encoder))
+    }
+
+    async fn write_encoded_updates(
+        writer: &mut impl FramedWrite,
+        buffer: &mut Vec<u8>,
+        mut encoder_iter: EncoderIter<'_>,
+    ) -> ServerResult<()> {
         loop {
             let Some(fragmenter) = encoder_iter.next().await else {
                 break;
@@ -4614,7 +4628,7 @@ impl RdpServer {
             }
         }
 
-        Ok((ControlFlow::Continue(()), encoder))
+        Ok(())
     }
 
     /// Queues the clipboard PDUs for `message`.
@@ -5374,6 +5388,15 @@ impl RdpServer {
                 #[cfg(feature = "egfx")]
                 ServerEvent::Egfx(msg) => match msg {
                     EgfxServerMessage::SendMessages { messages } => {
+                        // This event also carries other dynamic channels' messages, which draw nothing, so it only
+                        // counts as drawing once the graphics pipeline can draw.
+                        conn.pipeline_drew |= match conn.display.gfx_handle.as_ref() {
+                            Some(gfx_handle) => gfx_handle
+                                .lock()
+                                .map_err(|_| ServerError::reason("graphics server", "GfxServerHandle mutex poisoned"))?
+                                .is_ready(),
+                            None => false,
+                        };
                         let egfx_channel_id = conn
                             .stage
                             .get_svc_processor::<dvc::DrdynvcServer>()
@@ -5382,7 +5405,7 @@ impl RdpServer {
                             .stage
                             .encode_egfx_messages(egfx_channel_id, messages, monotonic_now())
                             .map_err_kind("encode graphics pipeline messages", ServerErrorKind::Session)?;
-                        if self.execute_connection_outputs(conn, writer, outputs).await? {
+                        if self.execute_connection_outputs(conn, writer, None, outputs).await? {
                             *events = pending.collect();
                             return Ok(ControlFlow::Break(LoopExit::Disconnect));
                         }
@@ -5566,6 +5589,10 @@ impl RdpServer {
                 update = display_updates.next_update(), if queue_idle => {
                     ConnectionIteration::state(match update {
                         Ok(Some(update)) => {
+                            // Before the update, so that a whole frame replaces the outdated desktop.
+                            if core::mem::take(&mut conn.pipeline_drew) {
+                                encoder.mark_framebuffer_outdated();
+                            }
                             let (state, enc) = Self::dispatch_display_update(
                                 &conn.stage,
                                 update,
@@ -5698,7 +5725,7 @@ impl RdpServer {
             };
             let output_writer = if replies { &mut reply_writer } else { &mut writer };
             if self
-                .execute_connection_outputs(conn, output_writer, result.outputs)
+                .execute_connection_outputs(conn, output_writer, Some(&mut encoder), result.outputs)
                 .await?
             {
                 break Ok(LoopExit::Disconnect);
@@ -5975,23 +6002,12 @@ impl RdpServer {
             }
         }
 
-        let remote_app = acceptor.remote_app_capabilities();
-        let stage = ServerActiveStageBuilder {
-            static_channels,
-            user_channel_id: result.user_channel_id,
-            io_channel_id: result.io_channel_id,
-            message_channel_id: result.message_channel_id,
-            client_early_capability_flags: result.client_early_capability_flags,
-            rail: remote_app.map(|remote_app| remote_app.rail.clone()),
-            window_list: remote_app.map(|remote_app| remote_app.window_list.clone()),
-            max_graphics_size: client_graphics_limit(&result.capabilities)?,
-            autodetect: self.autodetect_enabled,
-            soft_sync_negotiated: result
-                .multitransport_flags
-                .contains(ironrdp_pdu::gcc::MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP),
-            multitransport_response_success: result.multitransport_response_success,
-        }
-        .build();
+        let mut builder = ServerActiveStageBuilder::new(static_channels, result.user_channel_id, result.io_channel_id);
+        builder.message_channel_id = result.message_channel_id;
+        builder.client_early_capability_flags = result.client_early_capability_flags;
+        builder.autodetect = self.autodetect_enabled;
+        builder.activation = negotiated_activation(&result, acceptor)?;
+        let stage = builder.build();
         let mut conn = ConnectionDriver::new(stage, display, pending_udp_accept);
 
         // The user logs on once per connection, so a reactivation does not notify the client again.
@@ -6234,7 +6250,7 @@ impl RdpServer {
             match Action::from_fp_output_header(frame[0]) {
                 Ok(Action::FastPath) => {
                     let outputs = conn.process(Action::FastPath, &frame)?;
-                    self.execute_connection_outputs(conn, writer, outputs).await?;
+                    self.execute_connection_outputs(conn, writer, None, outputs).await?;
                 }
 
                 Ok(Action::X224) => {
@@ -6257,17 +6273,48 @@ impl RdpServer {
         frame: &[u8],
     ) -> ServerResult<bool> {
         let outputs = conn.process(Action::X224, frame)?;
-        self.execute_connection_outputs(conn, writer, outputs).await
+        self.execute_connection_outputs(conn, writer, None, outputs).await
     }
 
     async fn execute_connection_outputs(
         &mut self,
         conn: &mut ConnectionDriver,
         writer: &mut impl FramedWrite,
+        mut encoder: Option<&mut UpdateEncoder>,
         outputs: Vec<ServerActiveStageOutput>,
     ) -> ServerResult<bool> {
         for output in outputs {
             match output {
+                ServerActiveStageOutput::Redraw(area) => {
+                    // Once the graphics pipeline has a surface, the embedder can draw the output or a RemoteApp window
+                    // from it at any time, and the server keeps none of those pixels, so only the display can send
+                    // them again.
+                    #[cfg(feature = "egfx")]
+                    let has_surface = match conn.display.gfx_handle.as_ref() {
+                        Some(gfx_handle) => gfx_handle
+                            .lock()
+                            .map_err(|_| ServerError::reason("graphics server", "GfxServerHandle mutex poisoned"))?
+                            .surface_ids()
+                            .next()
+                            .is_some(),
+                        None => false,
+                    };
+                    #[cfg(not(feature = "egfx"))]
+                    let has_surface = false;
+                    // Only the client loop has an encoder.
+                    if let Some(encoder) = encoder.as_deref_mut() {
+                        if core::mem::take(&mut conn.pipeline_drew) {
+                            encoder.mark_framebuffer_outdated();
+                        }
+                        if !has_surface && encoder.can_redraw() {
+                            Self::write_encoded_updates(writer, &mut Vec::new(), encoder.redraw(&area)).await?;
+                            continue;
+                        }
+                        // What the display sends again mustn't be compared with the kept desktop and filtered out.
+                        encoder.discard_framebuffer();
+                    }
+                    self.display.lock().await.request_redraw(area);
+                }
                 ServerActiveStageOutput::ResponseFrame(frame) => writer
                     .write_all(&frame)
                     .await
@@ -6297,6 +6344,7 @@ impl RdpServer {
                 }
                 ServerActiveStageOutput::AutoDetect(measurement) => conn.display.autodetect.publish(measurement),
                 ServerActiveStageOutput::Disconnect => return Ok(true),
+                output => warn!(?output, "Unhandled session output"),
             }
         }
         Ok(false)
@@ -6563,6 +6611,20 @@ async fn resolve_authenticated_credentials(
         debug!("Skipping credential validation (no credentials in AcceptorResult)");
         Ok(None)
     }
+}
+
+/// The values the activation that produced `result` negotiated, for the connection's session.
+fn negotiated_activation(result: &AcceptorResult, acceptor: &Acceptor) -> ServerResult<NegotiatedActivation> {
+    let remote_app = acceptor.remote_app_capabilities();
+    let mut activation = NegotiatedActivation::default();
+    activation.rail = remote_app.map(|remote_app| remote_app.rail.clone());
+    activation.window_list = remote_app.map(|remote_app| remote_app.window_list.clone());
+    activation.max_graphics_size = client_graphics_limit(&result.capabilities)?;
+    activation.soft_sync_negotiated = result
+        .multitransport_flags
+        .contains(ironrdp_pdu::gcc::MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP);
+    activation.multitransport_response_success = result.multitransport_response_success;
+    Ok(activation)
 }
 
 /// The client's Multifragment Update MaxRequestSize (MS-RDPBCGR 2.2.7.2.6), when it sent one.
@@ -7196,19 +7258,7 @@ impl ConnectionSetupHandler for RdpServer {
 /// A stage on the MCS channels the tests use, with `static_channels` and nothing else negotiated.
 #[cfg(test)]
 fn test_stage_builder(static_channels: StaticChannelSet) -> ServerActiveStageBuilder {
-    ServerActiveStageBuilder {
-        static_channels,
-        user_channel_id: 1002,
-        io_channel_id: 1003,
-        message_channel_id: None,
-        client_early_capability_flags: ironrdp_pdu::gcc::ClientEarlyCapabilityFlags::empty(),
-        rail: None,
-        window_list: None,
-        max_graphics_size: None,
-        autodetect: false,
-        soft_sync_negotiated: false,
-        multitransport_response_success: None,
-    }
+    ServerActiveStageBuilder::new(static_channels, 1002, 1003)
 }
 
 #[cfg(test)]
@@ -7457,13 +7507,9 @@ mod preempt_tests {
         let local = task::LocalSet::new();
         local
             .run_until(async {
-                let mut conn = ConnectionDriver::with_stage(
-                    ServerActiveStageBuilder {
-                        message_channel_id: Some(1008),
-                        ..test_stage_builder(StaticChannelSet::new())
-                    }
-                    .build(),
-                );
+                let mut builder = test_stage_builder(StaticChannelSet::new());
+                builder.message_channel_id = Some(1008);
+                let mut conn = ConnectionDriver::with_stage(builder.build());
                 let response = |pdu: &MultitransportResponsePdu| {
                     encode_vec(&X224(SendDataRequest {
                         initiator_id: 1002,
@@ -7507,7 +7553,7 @@ mod preempt_tests {
                     .build();
                 let mut writer = cliprdr_error_tests::CapturingWriter::default();
                 server
-                    .execute_connection_outputs(&mut conn, &mut writer, outputs)
+                    .execute_connection_outputs(&mut conn, &mut writer, None, outputs)
                     .await
                     .unwrap();
                 task::yield_now().await;
@@ -8161,13 +8207,9 @@ mod cliprdr_error_tests {
         let mut static_channels = StaticChannelSet::new();
         static_channels.insert(cliprdr);
         static_channels.attach_channel_id(TypeId::of::<CliprdrServer>(), 1004);
-        let mut conn = ConnectionDriver::with_stage(
-            ServerActiveStageBuilder {
-                client_early_capability_flags: ironrdp_pdu::gcc::ClientEarlyCapabilityFlags::SUPPORT_ERR_INFO_PDU,
-                ..test_stage_builder(static_channels)
-            }
-            .build(),
-        );
+        let mut builder = test_stage_builder(static_channels);
+        builder.client_early_capability_flags = ironrdp_pdu::gcc::ClientEarlyCapabilityFlags::SUPPORT_ERR_INFO_PDU;
+        let mut conn = ConnectionDriver::with_stage(builder.build());
 
         let mut events = vec![ServerEvent::Clipboard(ClipboardMessage::SendFileContentsRequest(
             FileContentsRequest {

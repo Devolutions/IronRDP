@@ -5,6 +5,7 @@ use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
 use ironrdp_pdu::Action;
 use ironrdp_pdu::gcc::ChannelName;
 use ironrdp_pdu::gcc::ClientEarlyCapabilityFlags;
+use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_pdu::rdp::capability_sets::{Rail, WindowList};
 use ironrdp_pdu::rdp::headers::ShareDataPdu;
 use ironrdp_pdu::rdp::server_error_info::ErrorInfo;
@@ -25,7 +26,7 @@ pub struct ServerActiveStage {
 /// Builder for [`ServerActiveStage`].
 ///
 /// The fields are values negotiated by the connection sequence.
-/// They are typically taken from `ironrdp-acceptor`'s `AcceptorResult` after the first activation.
+#[non_exhaustive]
 pub struct ServerActiveStageBuilder {
     pub static_channels: StaticChannelSet,
     pub user_channel_id: u16,
@@ -35,6 +36,20 @@ pub struct ServerActiveStageBuilder {
     ///
     /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
     pub client_early_capability_flags: ClientEarlyCapabilityFlags,
+    /// Whether the server measures RTT and bandwidth with auto-detect ([MS-RDPBCGR] 1.3.9).
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+    pub autodetect: bool,
+    /// The values negotiated by the first activation.
+    pub activation: NegotiatedActivation,
+}
+
+/// Values each activation negotiates, so a Deactivation-Reactivation Sequence can change them.
+///
+/// They are typically taken from `ironrdp-acceptor`'s `AcceptorResult` and `Acceptor` after the activation.
+#[derive(Default)]
+#[non_exhaustive]
+pub struct NegotiatedActivation {
     /// The client's Remote Programs Capability Set ([MS-RDPERP] 2.2.1.1.1).
     ///
     /// RemoteApp counts as negotiated when both it and [`Self::window_list`] are present.
@@ -49,10 +64,6 @@ pub struct ServerActiveStageBuilder {
     ///
     /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
     pub max_graphics_size: Option<usize>,
-    /// Whether the server measures RTT and bandwidth with auto-detect ([MS-RDPBCGR] 1.3.9).
-    ///
-    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
-    pub autodetect: bool,
     /// Whether the client set SOFT_SYNC_TCP_TO_UDP in its multitransport flags.
     pub soft_sync_negotiated: bool,
     /// Whether the client's Initiate Multitransport Response, if one came during the connection
@@ -61,6 +72,23 @@ pub struct ServerActiveStageBuilder {
 }
 
 impl ServerActiveStageBuilder {
+    /// Starts a builder for a client that joined `static_channels` under `user_channel_id`, with `io_channel_id` as
+    /// the I/O channel.
+    ///
+    /// Nothing else is negotiated yet: no message channel, no early capability flags, auto-detect off, and the
+    /// [`NegotiatedActivation::default`] activation.
+    pub fn new(static_channels: StaticChannelSet, user_channel_id: u16, io_channel_id: u16) -> Self {
+        Self {
+            static_channels,
+            user_channel_id,
+            io_channel_id,
+            message_channel_id: None,
+            client_early_capability_flags: ClientEarlyCapabilityFlags::empty(),
+            autodetect: false,
+            activation: NegotiatedActivation::default(),
+        }
+    }
+
     pub fn build(self) -> ServerActiveStage {
         let Self {
             static_channels,
@@ -68,12 +96,15 @@ impl ServerActiveStageBuilder {
             io_channel_id,
             message_channel_id,
             client_early_capability_flags,
-            rail,
-            window_list,
-            max_graphics_size,
             autodetect,
-            soft_sync_negotiated,
-            multitransport_response_success,
+            activation:
+                NegotiatedActivation {
+                    rail,
+                    window_list,
+                    max_graphics_size,
+                    soft_sync_negotiated,
+                    multitransport_response_success,
+                },
         } = self;
 
         ServerActiveStage {
@@ -151,16 +182,18 @@ impl ServerActiveStage {
     /// Applies the results of a Deactivation-Reactivation Sequence ([MS-RDPBCGR] 1.3.1.3).
     ///
     /// The static channels and MCS channel IDs stay as they are.
+    /// Soft-Sync and a successful Initiate Multitransport Response only ever allow moving dynamic channels onto the
+    /// UDP transport, so a reactivation that does not negotiate them again leaves that as it was.
     ///
     /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
-    pub fn reactivate(
-        &mut self,
-        rail: Option<Rail>,
-        window_list: Option<WindowList>,
-        max_graphics_size: Option<usize>,
-        soft_sync_negotiated: bool,
-        multitransport_response_success: Option<bool>,
-    ) {
+    pub fn reactivate(&mut self, activation: NegotiatedActivation) {
+        let NegotiatedActivation {
+            rail,
+            window_list,
+            max_graphics_size,
+            soft_sync_negotiated,
+            multitransport_response_success,
+        } = activation;
         self.fast_path_processor
             .reactivate(remote_app(rail, window_list), max_graphics_size);
         self.x224_processor
@@ -286,6 +319,7 @@ impl ServerActiveStage {
 
 /// What processing client data asks the caller to do.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ServerActiveStageOutput {
     Keyboard(KeyboardEvent),
     /// Mouse input from whichever input path owns the mouse.
@@ -298,6 +332,18 @@ pub enum ServerActiveStageOutput {
     ///
     /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
     DisplaySuppressed(bool),
+    /// The client asked for this area of the desktop again, with a Refresh Rect PDU ([MS-RDPBCGR] 2.2.11.2) or by
+    /// resuming display updates with a Suppress Output PDU ([MS-RDPBCGR] 2.2.11.3).
+    ///
+    /// For a Refresh Rect PDU, it's the rectangle bounding every area the PDU lists, so a PDU costs at most one redraw
+    /// of the desktop.
+    /// [MS-RDPBCGR] 3.3.5.11.1 says that once the PDU is processed, "the server MUST send updated graphics data for
+    /// the region specified by the PDU".
+    /// For a Suppress Output PDU, it's the desktop rectangle the PDU gives, and only when the PDU ends a suppression.
+    /// [MS-RDPBCGR] 3.3.5.11.2 only has the server resume sending updates, so the redraw is the server's choice.
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+    Redraw(InclusiveRectangle),
     /// A client auto-detect response completed a measurement ([MS-RDPBCGR] 1.3.9).
     ///
     /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
@@ -324,6 +370,7 @@ pub enum ServerActiveStageOutput {
 
 /// A measurement completed by a client auto-detect response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AutoDetectMeasurement {
     /// An RTT Measure Response matched a pending probe.
     Rtt {

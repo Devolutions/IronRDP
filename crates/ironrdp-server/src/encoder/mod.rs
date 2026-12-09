@@ -6,7 +6,7 @@ use ironrdp_graphics::diff::{Rect, find_different_rects_sub};
 use ironrdp_pdu::codecs::rfx::Quant;
 use ironrdp_pdu::encode_vec;
 use ironrdp_pdu::fast_path::UpdateCode;
-use ironrdp_pdu::geometry::ExclusiveRectangle;
+use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
 use ironrdp_pdu::pointer::{
     CachedPointerAttribute, ColorPointerAttribute, LargePointerAttribute, Point16, PointerAttribute,
     PointerPositionAttribute,
@@ -110,6 +110,8 @@ impl Default for UpdateEncoderCodecs {
 pub(crate) struct UpdateEncoder {
     desktop_size: DesktopSize,
     framebuffer: Option<Framebuffer>,
+    /// Whether the client may show something newer than `framebuffer`, drawn by another path.
+    framebuffer_outdated: bool,
     bitmap_updater: Option<BitmapUpdater>,
     /// Negotiated MultifragmentUpdate reassembly buffer size. Used to split
     /// oversized bitmaps into strips that fit within the limit when sent as
@@ -189,6 +191,7 @@ impl UpdateEncoder {
         Ok(Self {
             desktop_size,
             framebuffer: None,
+            framebuffer_outdated: false,
             bitmap_updater: Some(bitmap_updater),
             max_request_size: usize::try_from(max_request_size)
                 .map_err(|e| ServerError::custom("max_request_size", e))?,
@@ -268,6 +271,54 @@ impl UpdateEncoder {
             encoder: self,
             state: State::Start(update),
         }
+    }
+
+    /// Encodes `area` again from the desktop this encoder keeps, as the client was last sent it.
+    ///
+    /// The encoder keeps the desktop from the latest bitmap update that covers all of it, with every later update
+    /// applied.
+    /// Before such an update it holds no pixels, and the iterator yields nothing.
+    /// It also yields nothing from [`Self::mark_framebuffer_outdated`] until another such update.
+    pub(crate) fn redraw(&mut self, area: &InclusiveRectangle) -> EncoderIter<'_> {
+        let state = match self
+            .framebuffer
+            .as_ref()
+            .filter(|_| !self.framebuffer_outdated)
+            .and_then(|framebuffer| framebuffer.copy_area(area))
+        {
+            // The area comes from the kept desktop, so comparing it with that would leave nothing to send.
+            Some(bitmap) => State::BitmapDiffs {
+                diffs: self.split_diff(Rect {
+                    x: 0,
+                    y: 0,
+                    width: bitmap.width.get().into(),
+                    height: bitmap.height.get().into(),
+                }),
+                bitmap,
+                pos: 0,
+            },
+            None => State::Ended,
+        };
+        EncoderIter { encoder: self, state }
+    }
+
+    /// Records that the client may show something newer than the desktop this encoder keeps.
+    ///
+    /// Updates are still compared with that desktop.
+    pub(crate) fn mark_framebuffer_outdated(&mut self) {
+        self.framebuffer_outdated = true;
+    }
+
+    /// Whether [`Self::redraw`] has a desktop to encode from.
+    pub(crate) fn can_redraw(&self) -> bool {
+        self.framebuffer.is_some() && !self.framebuffer_outdated
+    }
+
+    /// Drops the desktop this encoder keeps.
+    ///
+    /// Until an update covers the whole desktop again, updates are sent as they are instead of compared with it.
+    pub(crate) fn discard_framebuffer(&mut self) {
+        self.framebuffer = None;
     }
 
     pub(crate) fn set_desktop_size(&mut self, size: DesktopSize) {
@@ -498,7 +549,10 @@ impl UpdateEncoder {
             && bitmap.height.get() == self.desktop_size.height
         {
             match bitmap.try_into() {
-                Ok(framebuffer) => self.framebuffer = Some(framebuffer),
+                Ok(framebuffer) => {
+                    self.framebuffer = Some(framebuffer);
+                    self.framebuffer_outdated = false;
+                }
                 Err(err) => warn!("Failed to convert bitmap to framebuffer: {}", err),
             }
         } else if let Some(fb) = self.framebuffer.as_mut() {

@@ -17,6 +17,7 @@ pub mod rdstls;
 pub mod refresh_rectangle;
 pub mod server_error_info;
 pub mod server_license;
+pub mod server_notifications;
 pub mod server_redirection;
 pub mod session_info;
 pub mod suppress_output;

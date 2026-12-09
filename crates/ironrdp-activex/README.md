@@ -61,6 +61,22 @@ uses the staged COM configuration. The client-standard `ironrdp_rdcleanpathurl` 
 `ironrdp_rdcleanpathtoken` names are not accepted by the ActiveX RPC surface.
 Certificate validation continues to use the same ActiveX `AuthenticationLevel` policy as direct and gateway sessions.
 
+## Smart-card sign-in
+
+Set `KerbCertificateLogon` and `PasswordContainsSCardPin` to true through `IMsRdpExtendedSettings::Property` while disconnected.
+Both accept `VT_BOOL`, `VT_I4`, or `VT_UI4`; mismatched flags fail at connection time instead of falling back to password authentication.
+Set `UserName` to the certificate credential returned by Windows `CredMarshalCredentialW` with `CertCredential`, and supply the PIN through the existing clear-text-password setter.
+The RSA certificate must be in the current user's `MY` store and backed by the Microsoft Smart Card Key Storage Provider.
+The private key stays on the native card; no key export or new key-supply API is used.
+
+Smart-card sign-in requires CredSSP and Kerberos, with no TLS-only or standard-security fallback.
+Missing PINs, unavailable certificates, and unsupported key providers fail explicitly.
+RD Gateway credentials must be supplied separately; the PIN is never reused as a gateway password.
+`RedirectSmartCards` controls redirection independently of initial sign-in.
+
+`AdvancedSettings.AuthenticationType` reports the successful connection's authentication: `0` for neither certificate nor Kerberos, `1` for TLS certificate authentication, `2` for Kerberos, and `3` for both.
+It resets when a connection starts, reconnects, or stops; requesting Kerberos alone does not set the result.
+
 ## Registration
 
 Register a bitness-matching build with:

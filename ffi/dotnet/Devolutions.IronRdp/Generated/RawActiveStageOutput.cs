@@ -33,6 +33,24 @@ internal partial struct ActiveStageOutput
     [DllImport(DiplomatNativeLib.Name, EntryPoint = "ActiveStageOutput_get_session_id", CallingConvention = CallingConvention.Cdecl)]
     internal static unsafe extern DiplomatResultUIntIronRdpError GetSessionId(ActiveStageOutput* handle);
 
+    [DllImport(DiplomatNativeLib.Name, EntryPoint = "ActiveStageOutput_get_keyboard_indicators", CallingConvention = CallingConvention.Cdecl)]
+    internal static unsafe extern DiplomatResultUShortIronRdpError GetKeyboardIndicators(ActiveStageOutput* handle);
+
+    [DllImport(DiplomatNativeLib.Name, EntryPoint = "ActiveStageOutput_get_ime_state", CallingConvention = CallingConvention.Cdecl)]
+    internal static unsafe extern DiplomatResultUIntIronRdpError GetImeState(ActiveStageOutput* handle);
+
+    [DllImport(DiplomatNativeLib.Name, EntryPoint = "ActiveStageOutput_get_ime_conversion_mode", CallingConvention = CallingConvention.Cdecl)]
+    internal static unsafe extern DiplomatResultUIntIronRdpError GetImeConversionMode(ActiveStageOutput* handle);
+
+    [DllImport(DiplomatNativeLib.Name, EntryPoint = "ActiveStageOutput_get_sound_duration", CallingConvention = CallingConvention.Cdecl)]
+    internal static unsafe extern DiplomatResultUIntIronRdpError GetSoundDuration(ActiveStageOutput* handle);
+
+    [DllImport(DiplomatNativeLib.Name, EntryPoint = "ActiveStageOutput_get_sound_frequency", CallingConvention = CallingConvention.Cdecl)]
+    internal static unsafe extern DiplomatResultUIntIronRdpError GetSoundFrequency(ActiveStageOutput* handle);
+
+    [DllImport(DiplomatNativeLib.Name, EntryPoint = "ActiveStageOutput_get_server_status_code", CallingConvention = CallingConvention.Cdecl)]
+    internal static unsafe extern DiplomatResultUIntIronRdpError GetServerStatusCode(ActiveStageOutput* handle);
+
     [DllImport(DiplomatNativeLib.Name, EntryPoint = "ActiveStageOutput_get_server_redirection", CallingConvention = CallingConvention.Cdecl)]
     internal static unsafe extern DiplomatResultServerRedirectionIronRdpError GetServerRedirection(ActiveStageOutput* handle);
 

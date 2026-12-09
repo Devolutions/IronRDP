@@ -251,3 +251,10 @@ path = "fuzz_targets/encomsp_decode.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "drawing_orders_decode"
+path = "fuzz_targets/drawing_orders_decode.rs"
+test = false
+doc = false
+bench = false
