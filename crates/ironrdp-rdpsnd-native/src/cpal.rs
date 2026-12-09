@@ -19,7 +19,7 @@ use std::thread::{self, JoinHandle};
 use cpal::traits::{DeviceTrait as _, StreamTrait as _};
 use cpal::{SampleFormat, StreamConfig};
 use ironrdp_rdpsnd::client::RdpsndClientHandler;
-use ironrdp_rdpsnd::codec::AudioDecoder;
+use ironrdp_rdpsnd::codec::{self, AudioDecoder};
 use ironrdp_rdpsnd::pdu::{AudioFormat, AudioFormatFlags, PitchPdu, VolumePdu, WaveFormat};
 use ironrdp_rdpsnd::playout::{self, Period, PlayoutController, stretch};
 use ringbuf::traits::{Consumer as _, Observer as _, Producer as _, Split as _};
@@ -420,6 +420,7 @@ fn fallback_formats() -> Vec<AudioFormat> {
         pcm(2, 16000),
         pcm(1, 16000),
         pcm(1, 8000),
+        codec::gsm610_format(8000),
     ]
 }
 
