@@ -469,6 +469,12 @@ impl Chrome {
         self.captured.is_some()
     }
 
+    /// How long until the chrome changes on its own (a timer or an animation), so the next render picks it up; `None`
+    /// when nothing is scheduled.
+    pub fn next_wakeup(&self) -> Option<std::time::Duration> {
+        rustolonia_core::offscreen::next_wakeup()
+    }
+
     fn surface_at(&self, y: f64, download_top: Option<u32>) -> Option<Surface> {
         if let Some(top) = download_top
             && f64::from(top) <= y
