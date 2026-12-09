@@ -1055,6 +1055,23 @@ fn open_tab(model: &mut Model, engine: &mut native::Engine, input: &mut input::I
     Ok(())
 }
 
+/// Whether a typed address names its scheme, as `https://example.com` and `about:blank` do; `example.com`,
+/// `localhost:3000` and `127.0.0.1:8080/page` name none, so the address bar completes them with `https://`.
+///
+/// A scheme starts with a letter and continues with letters, digits, `+`, `-` or `.` (RFC 3986 3.1); what follows a
+/// host's colon is its port, all digits up to the path.
+fn has_scheme(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once(':') else {
+        return false;
+    };
+    let is_scheme = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    let port = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    is_scheme && (port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()))
+}
+
 fn perform(
     model: &mut Model,
     engine: &mut native::Engine,
@@ -1079,7 +1096,7 @@ fn perform(
             }
         }
         Action::Navigate { tab, mut url } => {
-            if !url.contains(':') {
+            if !has_scheme(&url) {
                 url = format!("https://{url}");
             }
             if !native::allowed_url(&url) {
@@ -1134,6 +1151,29 @@ mod tests {
     use std::os::windows::fs::OpenOptionsExt as _;
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    fn typed_addresses_without_a_scheme_get_one() {
+        for url in [
+            "https://example.com",
+            "http://localhost:3000/",
+            "about:blank",
+            "javascript:alert(1)",
+            "file:///c:/",
+        ] {
+            assert!(super::has_scheme(url), "{url}");
+        }
+        for url in [
+            "example.com",
+            "localhost:3000",
+            "127.0.0.1:8765/anim.html",
+            "[::1]:80",
+            "host:8080?q",
+            "a.b",
+        ] {
+            assert!(!super::has_scheme(url), "{url}");
+        }
+    }
 
     #[test]
     fn profile_removal_outlasts_a_file_held_open_by_another_process() {
