@@ -299,11 +299,15 @@ pub enum ServerActiveStageOutput {
     ///
     /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
     DisplaySuppressed(bool),
-    /// The client asked for this area of the desktop again with a Refresh Rect PDU ([MS-RDPBCGR] 2.2.11.2).
+    /// The client asked for this area of the desktop again, with a Refresh Rect PDU ([MS-RDPBCGR] 2.2.11.2) or by
+    /// resuming display updates with a Suppress Output PDU ([MS-RDPBCGR] 2.2.11.3).
     ///
-    /// It's the rectangle bounding every area the PDU lists, so a PDU costs at most one redraw of the desktop.
+    /// For a Refresh Rect PDU, it's the rectangle bounding every area the PDU lists, so a PDU costs at most one redraw
+    /// of the desktop.
     /// [MS-RDPBCGR] 3.3.5.11.1 says that once the PDU is processed, "the server MUST send updated graphics data for
     /// the region specified by the PDU".
+    /// For a Suppress Output PDU, it's the desktop rectangle the PDU gives, and only when the PDU ends a suppression.
+    /// [MS-RDPBCGR] 3.3.5.11.2 only has the server resume sending updates, so the redraw is the server's choice.
     ///
     /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
     Redraw(InclusiveRectangle),

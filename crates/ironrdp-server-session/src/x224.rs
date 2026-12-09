@@ -820,7 +820,16 @@ impl Processor {
                     debug!(suppress, "Client suppress-output state changed");
                     if self.display_suppressed != suppress {
                         self.display_suppressed = suppress;
-                        return Ok(vec![ServerActiveStageOutput::DisplaySuppressed(suppress)]);
+                        let mut outputs = vec![ServerActiveStageOutput::DisplaySuppressed(suppress)];
+                        // The client may not have kept the picture it had before the pause.
+                        // [MS-RDPBCGR] 3.3.5.11.2 only has the server resume sending updates.
+                        // So the server also draws the rectangle again, as for a Refresh Rect PDU.
+                        // A reversed rectangle names no region, so it's left out.
+                        let desktop = pdu
+                            .desktop_rect
+                            .filter(|desktop| desktop.left <= desktop.right && desktop.top <= desktop.bottom);
+                        outputs.extend(desktop.map(ServerActiveStageOutput::Redraw));
+                        return Ok(outputs);
                     }
                 }
 

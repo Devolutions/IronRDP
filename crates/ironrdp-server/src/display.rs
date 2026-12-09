@@ -336,6 +336,8 @@ pub struct DisplayContext {
     ///
     /// A backend can skip frame emission while it's set, so the client doesn't
     /// accumulate a backlog of frames it can't present until refocus.
+    /// When a `SuppressOutput { Some(rect) }` clears the flag, the server also draws `rect` again, through
+    /// [`RdpServerDisplay::request_redraw`] when it has no copy to draw from.
     ///
     /// **Caveat:** some clients (notably mstsc) send
     /// `SuppressOutput { desktop_rect: None }` during their connect
@@ -465,12 +467,14 @@ pub trait RdpServerDisplay: Send {
     /// Request that `area` of the desktop be sent again, because the client asked and the server can't do it itself.
     ///
     /// The server answers a Refresh Rect PDU ([MS-RDPBCGR] 2.2.11.2) from the desktop it keeps from bitmap updates.
+    /// It does the same for a Suppress Output PDU ([MS-RDPBCGR] 2.2.11.3) that resumes display updates.
     /// It calls this instead when it has none to answer from: while the graphics pipeline has a surface, before a
     /// bitmap update has covered the whole desktop, and after pipeline output until another one does.
     /// The display sends the area again the way it draws it, as a bitmap update or through its surfaces.
     /// The default only logs, which leaves the request unanswered.
     ///
-    /// `area` bounds every area the PDU lists, in desktop coordinates, and can reach past the desktop.
+    /// `area` bounds every area a Refresh Rect PDU lists, or is the desktop rectangle a Suppress Output PDU gives.
+    /// It's in desktop coordinates and can reach past the desktop.
     ///
     /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
     fn request_redraw(&mut self, area: InclusiveRectangle) {
