@@ -236,7 +236,7 @@ fn truncated_final_block_decodes_complete_frames() {
 
 // oracle: mutant codecs built for parameters they cannot handle
 #[rstest]
-#[case::unknown_codec(AudioFormat { format: WaveFormat::G723_ADPCM, ..codec::alaw_format(1, 8000) })]
+#[case::unimplemented_codec_g723(AudioFormat { format: WaveFormat::G723_ADPCM, ..codec::alaw_format(1, 8000) })]
 #[case::pcm_24_bit(AudioFormat { format: WaveFormat::PCM, bits_per_sample: 24, ..codec::alaw_format(1, 8000) })]
 #[case::zero_channels(AudioFormat { n_channels: 0, ..codec::alaw_format(1, 8000) })]
 #[case::ima_three_channels(AudioFormat { n_channels: 3, ..codec::ima_adpcm_format(1, 8000, 256) })]

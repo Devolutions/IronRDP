@@ -5,10 +5,10 @@
 //! `gsm610_mono.decoded.s16` holds libgsm's decoding of it (FFmpeg's own `gsm_ms` decoder produces
 //! the same samples). `gsm610_zero.decoded.s16` holds libgsm's decoding of two all-zero blocks,
 //! which FFmpeg's `gsm_ms` decoder also produces.
-//! `gsm610_lar_sweep.wav` holds 32 blocks built by hand so that frame `f` codes every `LARc[i]` as `f` modulo
-//! its range: the 64 frames walk every value of every index.
-//! Its subframes likewise walk every `xmaxc`, `bc` and `Mc` value and every `Nc` value, the lags below 40 included.
-//! `gsm610_lar_sweep.decoded.s16` holds libgsm's decoding of it.
+//! `gsm610_lar_sweep.wav` holds the 32 blocks [`lar_sweep_blocks`] builds, which walk every value of every coded
+//! parameter.
+//! `gsm610_lar_sweep.decoded.s16` holds libgsm's decoding of it
+//! (`ffmpeg -c:a libgsm_ms -i gsm610_lar_sweep.wav -f s16le gsm610_lar_sweep.decoded.s16`).
 //! FFmpeg's `gsm_ms` decoder departs from libgsm from the 14th frame of this file on, so libgsm is the reference.
 //! GSM 06.10 defines the decoder bit-exactly, so the output must match.
 
@@ -60,19 +60,62 @@ fn decoder_carries_filter_state_across_calls() {
     assert_eq!(pcm, reference);
 }
 
-// oracle: reference libgsm 1.0 (via FFmpeg 9.1 libgsm_ms) vector gsm610_lar_sweep.decoded.s16 in crates/ironrdp-testsuite-core/test_data/audio
+/// Builds 32 blocks whose frames and subframes walk every value of every coded parameter (EN 300 961 Table 1.1).
+///
+/// Frame `f` codes each `LARc[i]` as `f` modulo its range, so the 64 frames take every value of every index.
+/// Subframe `g`, counted across frames, codes `Nc = g % 128` (the lags below 40 included), `bc = g % 4`,
+/// `Mc = (g / 4) % 4`, `xmaxc = g % 64` and `xMc[j] = (g + j) % 8`, so the 256 subframes take every value of each.
+/// The bits of each block are packed least significant bit first, frame after frame.
+fn lar_sweep_blocks() -> Vec<u8> {
+    const LAR_BITS: [u32; 8] = [6, 6, 5, 5, 4, 4, 3, 3];
+
+    let mut data = Vec::new();
+    let mut position = 0usize;
+    let mut put = |value: u32, width: u32| {
+        assert!(value < 1 << width);
+        for bit in 0..width {
+            if position.is_multiple_of(8) {
+                data.push(0u8);
+            }
+            if (value >> bit) & 1 == 1 {
+                *data.last_mut().unwrap() |= 1 << (position % 8);
+            }
+            position += 1;
+        }
+    };
+    for frame in 0..64u32 {
+        for width in LAR_BITS {
+            put(frame % (1 << width), width);
+        }
+        for subframe in 0..4 {
+            let g = 4 * frame + subframe;
+            put(g % 128, 7); // Nc
+            put(g % 4, 2); // bc
+            put((g / 4) % 4, 2); // Mc
+            put(g % 64, 6); // xmaxc
+            for j in 0..13 {
+                put((g + j) % 8, 3); // xMc[j]
+            }
+        }
+    }
+    data
+}
+
+// oracle: reference libgsm 1.0 (via FFmpeg 9.1 libgsm_ms) vector test_data/audio/gsm610_lar_sweep.decoded.s16
 #[test]
 fn every_coded_parameter_value_decodes_like_libgsm() {
     let (format, data) = parse_wav(include_bytes!("../../test_data/audio/gsm610_lar_sweep.wav"));
     let reference = samples(include_bytes!("../../test_data/audio/gsm610_lar_sweep.decoded.s16"));
+    let blocks = lar_sweep_blocks();
 
-    let decoded = decode(data).unwrap();
+    let decoded = decode(&blocks).unwrap();
 
     assert_eq!(format, codec::gsm610_format(8000));
+    assert_eq!(blocks, data, "the checked-in vector is the one lar_sweep_blocks builds");
     assert_eq!(decoded, reference);
 }
 
-// oracle: reference libgsm 1.0 (via FFmpeg 9.1 libgsm_ms) vector gsm610_zero.decoded.s16 in crates/ironrdp-testsuite-core/test_data/audio
+// oracle: reference libgsm 1.0 (via FFmpeg 9.1 libgsm_ms) vector test_data/audio/gsm610_zero.decoded.s16
 #[test]
 fn all_zero_blocks_decode_like_libgsm() {
     // An all-zero frame is not silence: LARc = 0 is the most negative log-area ratio and
@@ -141,7 +184,7 @@ fn unsupported_gsm610_formats_are_rejected(#[case] format: AudioFormat) {
     assert!(!AudioDecoder::supports(&format));
 }
 
-// oracle: spec MS-RDPEA §2.2.2.1.1 (the data field is cbSize bytes long, so it may be empty)
+// oracle: mutant guard against a GSM 6.10 format without extra bytes being refused, though decoding needs none of them
 #[test]
 fn gsm610_format_without_extra_data_is_accepted() {
     let format = AudioFormat {
@@ -152,17 +195,26 @@ fn gsm610_format_without_extra_data_is_accepted() {
     assert!(AudioDecoder::supports(&format));
 }
 
-// oracle: reference FreeRDP/FreeRDP@16a7c2ec2fd0:server/common/server.c (GSM 6.10 formats sent by a Windows 10 server)
+// oracle: reference FreeRDP/FreeRDP@16a7c2ec2fd0:server/common/server.c lines 66, 71, 74 and 75 (Windows 10 formats)
 #[rstest]
 #[case::khz_44(44_100, 8957)]
 #[case::khz_22(22_050, 4478)]
 #[case::khz_11(11_025, 2239)]
 #[case::khz_8(8_000, 1625)]
 fn windows_server_gsm610_formats_are_decodable(#[case] sample_rate: u32, #[case] average_bytes_per_second: u32) {
-    let format = codec::gsm610_format(sample_rate);
+    // FreeRDP's rows: { WAVE_FORMAT_GSM610, 1, rate, bytes per second, 65, 0, 2, { 0x40, 0x01 } }.
+    let windows = AudioFormat {
+        format: WaveFormat::GSM610,
+        n_channels: 1,
+        n_samples_per_sec: sample_rate,
+        n_avg_bytes_per_sec: average_bytes_per_second,
+        n_block_align: 65,
+        bits_per_sample: 0,
+        data: Some(vec![0x40, 0x01]),
+    };
 
-    assert_eq!(format.n_avg_bytes_per_sec, average_bytes_per_second);
-    assert!(AudioDecoder::supports(&format));
+    assert_eq!(codec::gsm610_format(sample_rate), windows);
+    assert!(AudioDecoder::supports(&windows));
 }
 
 // oracle: mutant encoder advertised for a codec that only decodes
@@ -171,13 +223,15 @@ fn gsm610_has_no_encoder() {
     let format = codec::gsm610_format(8000);
 
     assert!(!AudioEncoder::supports(&format));
-    assert!(matches!(AudioEncoder::new(&format), Err(CodecError::InvalidFormat(_))));
+    assert!(matches!(
+        AudioEncoder::new(&format),
+        Err(CodecError::UnsupportedFormat(WaveFormat::GSM610))
+    ));
 }
 
-// oracle: spec ETSI EN 300 961 §5.1, "Data representation and arithmetic operations" (add, sub and the other operations saturate instead of overflowing)
+// oracle: spec ETSI EN 300 961 §5.1, "Data representation and arithmetic operations" (operations saturate)
 // oracle: spec ETSI EN 300 961 Table 1.1 (each 260-bit frame codes 160 samples)
 // oracle: spec ETSI EN 300 961 §5.3.7, "Truncation of the output variable" (the three low bits are zero)
-// oracle: spec ETSI EN 300 961 §5.3.2 and §5.3.5 (the decoder state carries over to the next sub-segment and frame)
 #[test]
 fn arbitrary_blocks_decode_without_overflow() {
     // Arbitrary frames drive every saturating path (LARs, long-term gains, lattice filter).
@@ -188,15 +242,9 @@ fn arbitrary_blocks_decode_without_overflow() {
     proptest!(|(
         data in (1usize..8).prop_flat_map(|blocks| proptest::collection::vec(any::<u8>(), blocks * BLOCK_SIZE)),
     )| {
-        let whole = decode(&data).unwrap();
-        let mut decoder = AudioDecoder::new(&codec::gsm610_format(8000)).unwrap();
-        let mut block_by_block = Vec::new();
-        for block in data.chunks(BLOCK_SIZE) {
-            decoder.decode(block, &mut block_by_block).unwrap();
-        }
+        let decoded = decode(&data).unwrap();
 
-        prop_assert_eq!(whole.len(), data.len() / BLOCK_SIZE * SAMPLES_PER_BLOCK);
-        prop_assert!(whole.iter().all(|sample| sample & 7 == 0));
-        prop_assert_eq!(block_by_block, whole);
+        prop_assert_eq!(decoded.len(), data.len() / BLOCK_SIZE * SAMPLES_PER_BLOCK);
+        prop_assert!(decoded.iter().all(|sample| sample & 7 == 0));
     });
 }

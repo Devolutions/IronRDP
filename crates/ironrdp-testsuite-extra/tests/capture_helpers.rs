@@ -264,6 +264,26 @@ fn capture_refuses_an_encode_format_with_other_rate_or_channels() {
     assert_eq!(result, OpenReplyPdu::E_FAIL);
 }
 
+// oracle: mutant guard against the playback fallback list dropping GSM 6.10 or advertising a format it cannot decode
+#[test]
+fn playback_fallback_formats_are_decodable_and_include_gsm610() {
+    use ironrdp_rdpsnd::client::RdpsndClientHandler as _;
+    use ironrdp_rdpsnd::codec::{self, AudioDecoder};
+    use ironrdp_rdpsnd_native::cpal::RdpsndBackend;
+
+    let backend = RdpsndBackend::new();
+    let formats = backend.get_formats();
+
+    assert!(formats.contains(&codec::gsm610_format(8_000)));
+    // Opus, offered with the `opus` feature, goes to the native Opus decoder instead.
+    assert!(
+        formats
+            .iter()
+            .filter(|format| format.format != WaveFormat::OPUS)
+            .all(AudioDecoder::supports)
+    );
+}
+
 // oracle: mutant undecodable formats advertised or the server's order lost
 // WASAPI opens every layout, so the device does not filter the formats on Windows.
 #[cfg(windows)]

@@ -25,10 +25,10 @@
 use super::CodecError;
 
 /// Bytes in one `WAVE_FORMAT_GSM610` block.
-pub(super) const BLOCK_SIZE: usize = 65;
+pub(super) const BLOCK_SIZE: u16 = 65;
 
 /// Samples in one `WAVE_FORMAT_GSM610` block (two 160-sample frames).
-pub(super) const SAMPLES_PER_BLOCK: usize = 320;
+pub(super) const SAMPLES_PER_BLOCK: u16 = 320;
 
 const FRAMES_PER_BLOCK: usize = 2;
 const SAMPLES_PER_FRAME: usize = 160;
@@ -184,13 +184,14 @@ impl Gsm610 {
     ///
     /// The data must be a whole number of blocks; otherwise nothing is decoded.
     pub(super) fn decode(&mut self, data: &[u8], out: &mut Vec<i16>) -> Result<(), CodecError> {
-        if !data.len().is_multiple_of(BLOCK_SIZE) {
+        let block_size = usize::from(BLOCK_SIZE);
+        if !data.len().is_multiple_of(block_size) {
             return Err(CodecError::InvalidData(
                 "GSM 6.10 data is not a whole number of 65-byte blocks",
             ));
         }
-        out.reserve(data.len() / BLOCK_SIZE * SAMPLES_PER_BLOCK);
-        for block in data.chunks_exact(BLOCK_SIZE) {
+        out.reserve(data.len() / block_size * usize::from(SAMPLES_PER_BLOCK));
+        for block in data.chunks_exact(block_size) {
             let mut reader = BitReader::new(block);
             for _ in 0..FRAMES_PER_BLOCK {
                 let frame = Frame::read(&mut reader);

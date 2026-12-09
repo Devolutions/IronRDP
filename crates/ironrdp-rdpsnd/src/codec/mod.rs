@@ -105,16 +105,17 @@ impl Codec {
                 if channels != 1 {
                     return Err(CodecError::InvalidFormat("GSM 6.10 supports one channel"));
                 }
-                if block_align != gsm610::BLOCK_SIZE {
+                if format.n_block_align != gsm610::BLOCK_SIZE {
                     return Err(CodecError::InvalidFormat("GSM 6.10 uses 65-byte blocks"));
                 }
-                // The wBitsPerSample field is zero in the Windows codec's format and carries no meaning, so it is not checked.
+                // The wBitsPerSample field is zero in the Windows codec's format and carries no meaning, so it is not
+                // checked.
                 // The extra bytes, when present, start with wSamplesPerBlock.
                 // Any sample rate is accepted: the decoder only produces samples, which play at the format's rate,
                 // and Windows servers offer GSM 6.10 at 44.1, 22.05, 11.025 and 8 kHz.
                 if let Some(data) = format.data.as_deref() {
                     let samples_per_block = data.first_chunk::<2>().map(|bytes| u16::from_le_bytes(*bytes));
-                    if samples_per_block.map(usize::from) != Some(gsm610::SAMPLES_PER_BLOCK) {
+                    if samples_per_block != Some(gsm610::SAMPLES_PER_BLOCK) {
                         return Err(CodecError::InvalidFormat("GSM 6.10 blocks hold 320 samples"));
                     }
                 }
@@ -123,12 +124,29 @@ impl Codec {
             other => Err(CodecError::UnsupportedFormat(other)),
         }
     }
+}
 
-    /// Returns why [`AudioEncoder`] cannot encode this codec, if it cannot.
-    fn encode_unsupported(&self) -> Option<&'static str> {
-        match self {
-            Self::Gsm610(_) => Some("GSM 6.10 is decode-only"),
-            _ => None,
+/// The codecs [`AudioEncoder`] encodes: every [`Codec`] but GSM 6.10, which is decode-only.
+#[derive(Debug, Clone)]
+enum EncoderCodec {
+    Pcm8,
+    Pcm16,
+    ALaw,
+    MuLaw,
+    ImaAdpcm(adpcm::ImaAdpcm),
+    MsAdpcm(adpcm::MsAdpcm),
+}
+
+impl EncoderCodec {
+    fn new(format: &AudioFormat) -> Result<Self, CodecError> {
+        match Codec::new(format)? {
+            Codec::Pcm8 => Ok(Self::Pcm8),
+            Codec::Pcm16 => Ok(Self::Pcm16),
+            Codec::ALaw => Ok(Self::ALaw),
+            Codec::MuLaw => Ok(Self::MuLaw),
+            Codec::ImaAdpcm(codec) => Ok(Self::ImaAdpcm(codec)),
+            Codec::MsAdpcm(codec) => Ok(Self::MsAdpcm(codec)),
+            Codec::Gsm610(_) => Err(CodecError::UnsupportedFormat(format.format)),
         }
     }
 }
@@ -196,7 +214,7 @@ impl AudioDecoder {
 /// encoder.
 #[derive(Debug, Clone)]
 pub struct AudioEncoder {
-    codec: Codec,
+    codec: EncoderCodec,
     channels: usize,
     pending: Vec<i16>,
 }
@@ -204,10 +222,7 @@ pub struct AudioEncoder {
 impl AudioEncoder {
     /// Builds an encoder for `format`.
     pub fn new(format: &AudioFormat) -> Result<Self, CodecError> {
-        let codec = Codec::new(format)?;
-        if let Some(reason) = codec.encode_unsupported() {
-            return Err(CodecError::InvalidFormat(reason));
-        }
+        let codec = EncoderCodec::new(format)?;
         Ok(Self {
             codec,
             channels: usize::from(format.n_channels),
@@ -217,16 +232,15 @@ impl AudioEncoder {
 
     /// Returns whether an encoder can be built for `format`.
     pub fn supports(format: &AudioFormat) -> bool {
-        Codec::new(format).is_ok_and(|codec| codec.encode_unsupported().is_none())
+        EncoderCodec::new(format).is_ok()
     }
 
     /// Frames consumed by one encoded block (one for sample-based codecs).
     pub fn frames_per_block(&self) -> usize {
         match &self.codec {
-            Codec::Pcm8 | Codec::Pcm16 | Codec::ALaw | Codec::MuLaw => 1,
-            Codec::ImaAdpcm(codec) => codec.frames_per_block(),
-            Codec::MsAdpcm(codec) => codec.frames_per_block(),
-            Codec::Gsm610(_) => gsm610::SAMPLES_PER_BLOCK,
+            EncoderCodec::Pcm8 | EncoderCodec::Pcm16 | EncoderCodec::ALaw | EncoderCodec::MuLaw => 1,
+            EncoderCodec::ImaAdpcm(codec) => codec.frames_per_block(),
+            EncoderCodec::MsAdpcm(codec) => codec.frames_per_block(),
         }
     }
 
@@ -235,20 +249,18 @@ impl AudioEncoder {
     /// Samples that do not complete a block stay buffered for the next call.
     pub fn encode(&mut self, pcm: &[i16], out: &mut Vec<u8>) {
         match &mut self.codec {
-            Codec::Pcm8 => out.extend(pcm.iter().map(|sample| (sample.to_le_bytes()[1]) ^ 0x80)),
-            Codec::Pcm16 => out.extend(pcm.iter().flat_map(|sample| sample.to_le_bytes())),
-            Codec::ALaw => out.extend(pcm.iter().copied().map(linear_to_alaw)),
-            Codec::MuLaw => out.extend(pcm.iter().copied().map(linear_to_ulaw)),
-            Codec::ImaAdpcm(codec) => {
+            EncoderCodec::Pcm8 => out.extend(pcm.iter().map(|sample| (sample.to_le_bytes()[1]) ^ 0x80)),
+            EncoderCodec::Pcm16 => out.extend(pcm.iter().flat_map(|sample| sample.to_le_bytes())),
+            EncoderCodec::ALaw => out.extend(pcm.iter().copied().map(linear_to_alaw)),
+            EncoderCodec::MuLaw => out.extend(pcm.iter().copied().map(linear_to_ulaw)),
+            EncoderCodec::ImaAdpcm(codec) => {
                 let block = codec.frames_per_block() * self.channels;
                 encode_blocks(&mut self.pending, pcm, block, |frames| codec.encode_block(frames, out));
             }
-            Codec::MsAdpcm(codec) => {
+            EncoderCodec::MsAdpcm(codec) => {
                 let block = codec.frames_per_block() * self.channels;
                 encode_blocks(&mut self.pending, pcm, block, |frames| codec.encode_block(frames, out));
             }
-            // INVARIANT: `AudioEncoder::new` rejects every codec with an `encode_unsupported` reason.
-            Codec::Gsm610(_) => debug_assert!(false, "an encoder was built for a decode-only codec"),
         }
     }
 }
@@ -369,17 +381,14 @@ pub fn ms_adpcm_format(channels: u16, sample_rate: u32, block_align: u16) -> Aud
 /// GSM 6.10 is defined at 8 kHz (13 kbit/s), but Windows servers also offer it at 11.025, 22.05 and
 /// 44.1 kHz.
 pub fn gsm610_format(sample_rate: u32) -> AudioFormat {
-    // Both constants are small: 65 and 320.
-    let block_align = u16::try_from(gsm610::BLOCK_SIZE).unwrap_or(u16::MAX);
-    let samples_per_block = u16::try_from(gsm610::SAMPLES_PER_BLOCK).unwrap_or(u16::MAX);
     AudioFormat {
         format: WaveFormat::GSM610,
         n_channels: 1,
         n_samples_per_sec: sample_rate,
-        n_avg_bytes_per_sec: average_bytes_per_second(sample_rate, block_align, samples_per_block),
-        n_block_align: block_align,
+        n_avg_bytes_per_sec: average_bytes_per_second(sample_rate, gsm610::BLOCK_SIZE, gsm610::SAMPLES_PER_BLOCK),
+        n_block_align: gsm610::BLOCK_SIZE,
         bits_per_sample: 0,
-        data: Some(samples_per_block.to_le_bytes().to_vec()),
+        data: Some(gsm610::SAMPLES_PER_BLOCK.to_le_bytes().to_vec()),
     }
 }
 
