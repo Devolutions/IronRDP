@@ -142,15 +142,9 @@ fn the_reduce_extrapolate_forward_transform_keeps_the_halves_of_its_lifting_step
     assert_eq!(coefficients, expected);
 }
 
-#[test]
-fn a_full_contrast_tile_corner_encodes_to_the_nearest_whole_coefficients() {
-    // oracle: reference real_reduce_extrapolate_dwt (MS-RDPRFX §3.1.8.1.4 Figure 6 in exact arithmetic on the bands of
-    // MS-RDPEGFX §3.2.8.1.2.2, which derives H32 the same way; no coefficient of this tile falls on a half, so a scale
-    // of 1 leaves the nearest whole number).
-    //
-    // With 127 in the corner sample and the one diagonal to it and -128 in the two beside it, the level-1 corner of the
-    // transform is 4 * 127 + 2 * 128 + 2 * 128 + 127 = 1147, nine times the sample range, which an i16 carrying five
-    // fractional bits can't hold.
+/// A tile with 127 in the corner sample and the one diagonal to it and -128 in the two beside it, whose level-1 corner
+/// of the reduce-extrapolate transform is 4 * 127 + 2 * 128 + 2 * 128 + 127 = 1147, nine times the sample range.
+fn full_contrast_corner() -> [i16; 4096] {
     let mut corner = [0i16; 4096];
     for (index, sample) in [
         (62 * 64 + 62, 127),
@@ -160,38 +154,65 @@ fn a_full_contrast_tile_corner_encodes_to_the_nearest_whole_coefficients() {
     ] {
         corner[index] = sample;
     }
+    corner
+}
 
-    let mut work = corner;
+/// Encodes `tile` as a first pass in reduce-extrapolate mode with `base_quant`.
+fn encode_reduce_extrapolate(tile: &[i16; 4096], base_quant: &ComponentCodecQuant) -> Vec<u8> {
+    let mut work = *tile;
     let mut encoded = vec![0u8; 65536];
     let length = encode_first_pass(
         &mut work,
         &mut encoded,
-        &uniform_quant(6),
+        base_quant,
         &ComponentCodecQuant::LOSSLESS,
         true,
     )
     .unwrap();
+    encoded.truncate(length);
+    encoded
+}
 
+/// Decodes a first pass in reduce-extrapolate mode with `base_quant`.
+fn decode_reduce_extrapolate(encoded: &[u8], base_quant: &ComponentCodecQuant) -> [i16; 4096] {
     let mut coefficients = [0i16; 4096];
     let mut sign = [0i8; 4096];
     decode_first_pass(
-        &encoded[..length],
-        &uniform_quant(6),
+        encoded,
+        base_quant,
         &ComponentCodecQuant::LOSSLESS,
         true,
         &mut coefficients,
         &mut sign,
     )
     .unwrap();
+    coefficients
+}
 
-    let reference = real_reduce_extrapolate_dwt(&corner);
-    for (index, (coefficient, exact)) in coefficients.iter().zip(&reference).enumerate() {
+fn assert_nearest_whole(coefficients: &[i16; 4096], reference: &[f64]) {
+    for (index, (coefficient, exact)) in coefficients.iter().zip(reference).enumerate() {
         let error = (f64::from(*coefficient) - exact).abs();
         assert!(
             error < 0.5,
             "coefficient {index}: got {coefficient}, the exact transform gives {exact}"
         );
     }
+}
+
+#[test]
+fn a_full_contrast_tile_corner_encodes_to_the_nearest_whole_coefficients() {
+    // oracle: reference real_reduce_extrapolate_dwt (MS-RDPRFX §3.1.8.1.4 Figure 6 in exact arithmetic on the bands of
+    // MS-RDPEGFX §3.2.8.1.2.2, which derives H32 the same way; no coefficient of this tile falls on a half, so a scale
+    // of 1 leaves the nearest whole number).
+    //
+    // The level-1 corner of the transform is nine times the sample range, which an i16 carrying five fractional bits
+    // can't hold.
+    let corner = full_contrast_corner();
+
+    let encoded = encode_reduce_extrapolate(&corner, &uniform_quant(6));
+    let coefficients = decode_reduce_extrapolate(&encoded, &uniform_quant(6));
+
+    assert_nearest_whole(&coefficients, &real_reduce_extrapolate_dwt(&corner));
 }
 
 // oracle: mutant shifting a sample before it is clamped, which drops the high bits of one outside -2048..=2047 and
@@ -231,45 +252,18 @@ fn colour_conversion_stays_within_the_range_the_reduce_extrapolate_transform_ass
 }
 
 // oracle: reference real_reduce_extrapolate_dwt, with MS-RDPEGFX §2.2.4.2.1.5.2 (a quantization value may be 0) and
-// MS-RDPRFX §3.1.8.1.5 (a value of 0 scales each coefficient by 2^6). The coefficients are the exact transform times 64
-// to within a quarter of a whole coefficient at the original scale, and none saturates.
+// MS-RDPRFX §3.1.8.1.5 (a value of 0 scales each coefficient by 2^6). Read back at scale 1, the wire values are the
+// exact transform times 64 to within a quarter of a whole coefficient at the original scale, and none saturates.
+// Decoded with the same table, which divides the 64 back out, they are the nearest whole coefficients.
 #[test]
 fn a_full_contrast_tile_corner_at_the_finest_quantization_doesnt_saturate() {
-    let mut corner = [0i16; 4096];
-    for (index, sample) in [
-        (62 * 64 + 62, 127),
-        (62 * 64 + 63, -128),
-        (63 * 64 + 62, -128),
-        (63 * 64 + 63, 127),
-    ] {
-        corner[index] = sample;
-    }
-
-    let mut work = corner;
-    let mut encoded = vec![0u8; 65536];
-    let length = encode_first_pass(
-        &mut work,
-        &mut encoded,
-        &uniform_quant(0),
-        &ComponentCodecQuant::LOSSLESS,
-        true,
-    )
-    .unwrap();
-
-    let mut coefficients = [0i16; 4096];
-    let mut sign = [0i8; 4096];
-    decode_first_pass(
-        &encoded[..length],
-        &uniform_quant(6),
-        &ComponentCodecQuant::LOSSLESS,
-        true,
-        &mut coefficients,
-        &mut sign,
-    )
-    .unwrap();
-
+    let corner = full_contrast_corner();
     let reference = real_reduce_extrapolate_dwt(&corner);
-    for (index, (coefficient, exact)) in coefficients.iter().zip(&reference).enumerate() {
+
+    let encoded = encode_reduce_extrapolate(&corner, &uniform_quant(0));
+
+    let wire_values = decode_reduce_extrapolate(&encoded, &uniform_quant(6));
+    for (index, (coefficient, exact)) in wire_values.iter().zip(&reference).enumerate() {
         assert!(
             *coefficient != i16::MAX && *coefficient != i16::MIN,
             "coefficient {index} saturated"
@@ -281,4 +275,6 @@ fn a_full_contrast_tile_corner_at_the_finest_quantization_doesnt_saturate() {
             exact * 64.0
         );
     }
+
+    assert_nearest_whole(&decode_reduce_extrapolate(&encoded, &uniform_quant(0)), &reference);
 }
