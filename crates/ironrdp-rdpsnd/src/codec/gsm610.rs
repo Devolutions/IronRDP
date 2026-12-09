@@ -158,6 +158,8 @@ pub(super) struct Gsm610 {
     /// the subframe being decoded.
     residual: [i16; MAX_LAG + SUBFRAME_SIZE],
     /// `nrp`: the last valid long-term predictor lag.
+    ///
+    /// INVARIANT: `MIN_LAG <= last_lag <= MAX_LAG`, so `residual[MAX_LAG + k - last_lag]` is a past sample.
     last_lag: usize,
     /// `LARpp(j-1)`: decoded log-area ratios of the previous frame.
     previous_lar: [i16; 8],

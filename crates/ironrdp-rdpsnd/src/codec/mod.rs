@@ -248,7 +248,7 @@ impl AudioEncoder {
                 encode_blocks(&mut self.pending, pcm, block, |frames| codec.encode_block(frames, out));
             }
             // INVARIANT: `AudioEncoder::new` rejects every codec with an `encode_unsupported` reason.
-            Codec::Gsm610(_) => {}
+            Codec::Gsm610(_) => debug_assert!(false, "an encoder was built for a decode-only codec"),
         }
     }
 }
