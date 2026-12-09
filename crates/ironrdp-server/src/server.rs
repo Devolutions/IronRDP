@@ -44,10 +44,9 @@ use ironrdp_pdu::{Action, mcs, nego, rdp};
 use ironrdp_rdpdr as rdpdr;
 use ironrdp_rdpeai as rdpeai;
 use ironrdp_rdpsnd as rdpsnd;
-use ironrdp_server_session::heartbeat::HeartbeatGate;
 use ironrdp_server_session::{
-    AInputHandler, MAX_FASTPATH_UPDATE_SIZE, ServerActiveStage, ServerActiveStageBuilder, ServerActiveStageOutput,
-    encode_disconnect_provider_ultimatum,
+    AInputHandler, MAX_FASTPATH_UPDATE_SIZE, NegotiatedActivation, ServerActiveStage, ServerActiveStageBuilder,
+    ServerActiveStageOutput, encode_disconnect_provider_ultimatum, heartbeat::HeartbeatGate,
 };
 use ironrdp_svc::{
     ChannelFlags, StaticChannelSet, SvcMessage, SvcProcessor, SvcProcessorMessages, server_encode_svc_messages,
@@ -2411,16 +2410,7 @@ impl ConnectionDriver {
 
     /// Applies the results of a Deactivation-Reactivation Sequence to the session.
     fn reactivate(&mut self, result: &AcceptorResult, acceptor: &Acceptor) -> ServerResult<()> {
-        let remote_app = acceptor.remote_app_capabilities();
-        self.stage.reactivate(
-            remote_app.map(|remote_app| remote_app.rail.clone()),
-            remote_app.map(|remote_app| remote_app.window_list.clone()),
-            client_graphics_limit(&result.capabilities)?,
-            result
-                .multitransport_flags
-                .contains(ironrdp_pdu::gcc::MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP),
-            result.multitransport_response_success,
-        );
+        self.stage.reactivate(negotiated_activation(result, acceptor)?);
         Ok(())
     }
 
@@ -6012,23 +6002,12 @@ impl RdpServer {
             }
         }
 
-        let remote_app = acceptor.remote_app_capabilities();
-        let stage = ServerActiveStageBuilder {
-            static_channels,
-            user_channel_id: result.user_channel_id,
-            io_channel_id: result.io_channel_id,
-            message_channel_id: result.message_channel_id,
-            client_early_capability_flags: result.client_early_capability_flags,
-            rail: remote_app.map(|remote_app| remote_app.rail.clone()),
-            window_list: remote_app.map(|remote_app| remote_app.window_list.clone()),
-            max_graphics_size: client_graphics_limit(&result.capabilities)?,
-            autodetect: self.autodetect_enabled,
-            soft_sync_negotiated: result
-                .multitransport_flags
-                .contains(ironrdp_pdu::gcc::MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP),
-            multitransport_response_success: result.multitransport_response_success,
-        }
-        .build();
+        let mut builder = ServerActiveStageBuilder::new(static_channels, result.user_channel_id, result.io_channel_id);
+        builder.message_channel_id = result.message_channel_id;
+        builder.client_early_capability_flags = result.client_early_capability_flags;
+        builder.autodetect = self.autodetect_enabled;
+        builder.activation = negotiated_activation(&result, acceptor)?;
+        let stage = builder.build();
         let mut conn = ConnectionDriver::new(stage, display, pending_udp_accept);
 
         // The user logs on once per connection, so a reactivation does not notify the client again.
@@ -6365,6 +6344,7 @@ impl RdpServer {
                 }
                 ServerActiveStageOutput::AutoDetect(measurement) => conn.display.autodetect.publish(measurement),
                 ServerActiveStageOutput::Disconnect => return Ok(true),
+                output => warn!(?output, "Unhandled session output"),
             }
         }
         Ok(false)
@@ -6631,6 +6611,20 @@ async fn resolve_authenticated_credentials(
         debug!("Skipping credential validation (no credentials in AcceptorResult)");
         Ok(None)
     }
+}
+
+/// The values the activation that produced `result` negotiated, for the connection's session.
+fn negotiated_activation(result: &AcceptorResult, acceptor: &Acceptor) -> ServerResult<NegotiatedActivation> {
+    let remote_app = acceptor.remote_app_capabilities();
+    let mut activation = NegotiatedActivation::default();
+    activation.rail = remote_app.map(|remote_app| remote_app.rail.clone());
+    activation.window_list = remote_app.map(|remote_app| remote_app.window_list.clone());
+    activation.max_graphics_size = client_graphics_limit(&result.capabilities)?;
+    activation.soft_sync_negotiated = result
+        .multitransport_flags
+        .contains(ironrdp_pdu::gcc::MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP);
+    activation.multitransport_response_success = result.multitransport_response_success;
+    Ok(activation)
 }
 
 /// The client's Multifragment Update MaxRequestSize (MS-RDPBCGR 2.2.7.2.6), when it sent one.
@@ -7264,19 +7258,7 @@ impl ConnectionSetupHandler for RdpServer {
 /// A stage on the MCS channels the tests use, with `static_channels` and nothing else negotiated.
 #[cfg(test)]
 fn test_stage_builder(static_channels: StaticChannelSet) -> ServerActiveStageBuilder {
-    ServerActiveStageBuilder {
-        static_channels,
-        user_channel_id: 1002,
-        io_channel_id: 1003,
-        message_channel_id: None,
-        client_early_capability_flags: ironrdp_pdu::gcc::ClientEarlyCapabilityFlags::empty(),
-        rail: None,
-        window_list: None,
-        max_graphics_size: None,
-        autodetect: false,
-        soft_sync_negotiated: false,
-        multitransport_response_success: None,
-    }
+    ServerActiveStageBuilder::new(static_channels, 1002, 1003)
 }
 
 #[cfg(test)]
@@ -7525,13 +7507,9 @@ mod preempt_tests {
         let local = task::LocalSet::new();
         local
             .run_until(async {
-                let mut conn = ConnectionDriver::with_stage(
-                    ServerActiveStageBuilder {
-                        message_channel_id: Some(1008),
-                        ..test_stage_builder(StaticChannelSet::new())
-                    }
-                    .build(),
-                );
+                let mut builder = test_stage_builder(StaticChannelSet::new());
+                builder.message_channel_id = Some(1008);
+                let mut conn = ConnectionDriver::with_stage(builder.build());
                 let response = |pdu: &MultitransportResponsePdu| {
                     encode_vec(&X224(SendDataRequest {
                         initiator_id: 1002,
@@ -8229,13 +8207,9 @@ mod cliprdr_error_tests {
         let mut static_channels = StaticChannelSet::new();
         static_channels.insert(cliprdr);
         static_channels.attach_channel_id(TypeId::of::<CliprdrServer>(), 1004);
-        let mut conn = ConnectionDriver::with_stage(
-            ServerActiveStageBuilder {
-                client_early_capability_flags: ironrdp_pdu::gcc::ClientEarlyCapabilityFlags::SUPPORT_ERR_INFO_PDU,
-                ..test_stage_builder(static_channels)
-            }
-            .build(),
-        );
+        let mut builder = test_stage_builder(static_channels);
+        builder.client_early_capability_flags = ironrdp_pdu::gcc::ClientEarlyCapabilityFlags::SUPPORT_ERR_INFO_PDU;
+        let mut conn = ConnectionDriver::with_stage(builder.build());
 
         let mut events = vec![ServerEvent::Clipboard(ClipboardMessage::SendFileContentsRequest(
             FileContentsRequest {

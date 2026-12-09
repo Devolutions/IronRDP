@@ -16,7 +16,9 @@ mod x224;
 use alloc::string::String;
 use core::fmt;
 
-pub use active_stage::{AutoDetectMeasurement, ServerActiveStage, ServerActiveStageBuilder, ServerActiveStageOutput};
+pub use active_stage::{
+    AutoDetectMeasurement, NegotiatedActivation, ServerActiveStage, ServerActiveStageBuilder, ServerActiveStageOutput,
+};
 pub use ainput::AInputHandler;
 pub use fast_path::{MAX_FASTPATH_UPDATE_SIZE, UpdateFragmenter};
 pub use input::{KeyboardEvent, MouseButton, MouseEvent};

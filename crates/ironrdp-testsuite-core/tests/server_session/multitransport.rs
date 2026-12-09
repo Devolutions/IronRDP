@@ -6,7 +6,7 @@
 use ironrdp_core::encode_vec;
 use ironrdp_pdu::Action;
 use ironrdp_pdu::rdp::multitransport::MultitransportResponsePdu;
-use ironrdp_server_session::{ServerActiveStageBuilder, ServerActiveStageOutput};
+use ironrdp_server_session::ServerActiveStageOutput;
 use ironrdp_svc::SvcMessage;
 use rstest::rstest;
 
@@ -23,11 +23,9 @@ fn a_response_after_finalization_allows_migration_only_with_soft_sync_and_succes
     #[case] response: MultitransportResponsePdu,
     #[case] migrates: bool,
 ) {
-    let mut stage = ServerActiveStageBuilder {
-        soft_sync_negotiated,
-        ..builder(graphics_channels())
-    }
-    .build();
+    let mut builder = builder(graphics_channels());
+    builder.activation.soft_sync_negotiated = soft_sync_negotiated;
+    let mut stage = builder.build();
     let graphics_id = open_graphics(&mut stage);
     let frame = client_frame(MESSAGE_CHANNEL_ID, encode_vec(&response).expect("encode the response"));
     stage

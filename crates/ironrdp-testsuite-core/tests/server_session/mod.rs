@@ -30,19 +30,9 @@ fn now() -> MonotonicInstant {
 
 /// A stage with a message channel, `static_channels`, and nothing else negotiated.
 fn builder(static_channels: StaticChannelSet) -> ServerActiveStageBuilder {
-    ServerActiveStageBuilder {
-        static_channels,
-        user_channel_id: USER_CHANNEL_ID,
-        io_channel_id: IO_CHANNEL_ID,
-        message_channel_id: Some(MESSAGE_CHANNEL_ID),
-        client_early_capability_flags: ironrdp_pdu::gcc::ClientEarlyCapabilityFlags::empty(),
-        rail: None,
-        window_list: None,
-        max_graphics_size: None,
-        autodetect: false,
-        soft_sync_negotiated: false,
-        multitransport_response_success: None,
-    }
+    let mut builder = ServerActiveStageBuilder::new(static_channels, USER_CHANNEL_ID, IO_CHANNEL_ID);
+    builder.message_channel_id = Some(MESSAGE_CHANNEL_ID);
+    builder
 }
 
 /// The static channels of a connection whose client joined DRDYNVC, so `drdynvc` has started.
@@ -130,13 +120,11 @@ fn open_graphics(stage: &mut ServerActiveStage) -> u32 {
 
 /// A stage with auto-detect on whose graphics have moved onto the UDP transport, with the graphics channel ID.
 fn stage_with_graphics_on_udp() -> (ServerActiveStage, u32) {
-    let mut stage = ServerActiveStageBuilder {
-        autodetect: true,
-        soft_sync_negotiated: true,
-        multitransport_response_success: Some(true),
-        ..builder(graphics_channels())
-    }
-    .build();
+    let mut builder = builder(graphics_channels());
+    builder.autodetect = true;
+    builder.activation.soft_sync_negotiated = true;
+    builder.activation.multitransport_response_success = Some(true);
+    let mut stage = builder.build();
     let graphics_id = open_graphics(&mut stage);
     stage.udp_transport_opened();
 

@@ -8,7 +8,7 @@ use ironrdp_pdu::mcs::SendDataIndication;
 use ironrdp_pdu::rdp::autodetect::{AutoDetectReqPdu, AutoDetectRequest};
 use ironrdp_pdu::x224::X224;
 use ironrdp_rdpemt::{SubHeaderType, TunnelSubHeader};
-use ironrdp_server_session::{ServerActiveStageBuilder, ServerActiveStageOutput};
+use ironrdp_server_session::ServerActiveStageOutput;
 use ironrdp_svc::SvcMessage;
 
 use super::{
@@ -98,11 +98,9 @@ fn a_measured_udp_graphics_batch_is_bracketed_by_bare_tunnel_pdus() {
 // oracle: mutant moving the bandwidth Start or Stop across the graphics on TCP, or off the message channel.
 #[test]
 fn a_measured_tcp_graphics_batch_is_bracketed_on_the_message_channel() {
-    let mut stage = ServerActiveStageBuilder {
-        autodetect: true,
-        ..builder(graphics_channels())
-    }
-    .build();
+    let mut builder = builder(graphics_channels());
+    builder.autodetect = true;
+    let mut stage = builder.build();
     // Large enough to be worth measuring.
     let graphics = vec![1; BW_BRACKET_MIN_BYTES];
 
