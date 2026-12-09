@@ -8,7 +8,6 @@ use ironrdp_pdu::mcs::SendDataIndication;
 use ironrdp_pdu::rdp::headers::{ShareControlHeader, ShareControlPdu, ShareDataPdu};
 use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode, ServerSetErrorInfoPdu};
 use ironrdp_pdu::x224::X224;
-use ironrdp_server_session::ServerActiveStageBuilder;
 
 use super::{IO_CHANNEL_ID, USER_CHANNEL_ID, builder};
 
@@ -28,11 +27,9 @@ fn a_client_that_does_not_support_error_info_gets_none() {
 // oracle: spec MS-RDPBCGR §2.2.5.1.1 requires pduSource to be zero for TS_SET_ERROR_INFO_PDU, and §3.3.5.7.1
 #[test]
 fn a_client_that_supports_error_info_gets_the_code_from_pdu_source_zero() {
-    let stage = ServerActiveStageBuilder {
-        client_early_capability_flags: ClientEarlyCapabilityFlags::SUPPORT_ERR_INFO_PDU,
-        ..builder(Default::default())
-    }
-    .build();
+    let mut builder = builder(Default::default());
+    builder.client_early_capability_flags = ClientEarlyCapabilityFlags::SUPPORT_ERR_INFO_PDU;
+    let stage = builder.build();
 
     let bytes = stage
         .encode_error_info(ERROR_INFO)
