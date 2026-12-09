@@ -875,6 +875,19 @@ impl FrameTracker {
         true
     }
 
+    fn expire(&mut self, sent_before: Instant) -> Vec<FrameInfo> {
+        let mut expired = Vec::new();
+        self.unacknowledged.retain(|_, info| {
+            let waiting = sent_before <= info.sent_at;
+            if !waiting {
+                expired.push(info.clone());
+            }
+            waiting
+        });
+        self.emit_state_transitions();
+        expired
+    }
+
     /// Discard pending frames for a graphics reset without ending the DVC generation.
     /// Previously issued frames can still be named by delayed suspend ACKs.
     /// A suspension outlives the reset.
@@ -1822,6 +1835,24 @@ impl GraphicsPipelineServer {
     #[must_use]
     pub fn frames_in_flight(&self) -> u32 {
         self.frames.in_flight()
+    }
+
+    /// Stops waiting for the acknowledgement of frames sent before `sent_before` and returns them,
+    /// in no particular order.
+    ///
+    /// Each returned frame carries the ID its send method returned, which is how a caller finds the content to send
+    /// again.
+    /// A frame's time starts when it's queued, so one still in the output queue can expire and be delivered afterwards.
+    ///
+    /// A frame whose acknowledgement never arrives stays in the [Unacknowledged Frames][3.2.1.2] list,
+    /// and enough of them keep [`Self::should_backpressure`] true.
+    /// The specification sets no time limit, so the caller decides when to give up.
+    /// Nothing is sent to the client, and queued output is kept.
+    /// A later acknowledgement of an expired frame is ignored unless it suspends acknowledgements.
+    ///
+    /// [3.2.1.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/5bd8ea57-60b9-4488-a21d-b93671102bbe
+    pub fn expire_frames(&mut self, sent_before: Instant) -> Vec<FrameInfo> {
+        self.frames.expire(sent_before)
     }
 
     /// Get the last reported client queue depth

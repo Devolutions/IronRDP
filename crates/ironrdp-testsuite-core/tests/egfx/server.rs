@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use ironrdp_core::{Decode as _, Encode, ReadCursor, WriteCursor, encode_vec};
 use ironrdp_dvc::{DvcMessage, DvcProcessor as _};
 use ironrdp_egfx::pdu::{
@@ -2436,6 +2438,79 @@ fn test_a_suspending_acknowledgement_still_acknowledges_its_frame() {
         server.qoe_snapshot().is_some(),
         "the suspending acknowledgement was not counted, so no round-trip sample exists"
     );
+}
+
+// oracle: mutant keeping an expired frame in the window, or expiring a frame sent after the cutoff
+// oracle: mutant dropping queued output on expiry, or a late acknowledgement releasing a frame or setting queue depth
+#[test]
+fn test_expiring_a_frame_makes_room_for_another() {
+    let (mut server, _) = server_after_advertising(
+        Box::new(TestHandler::new()),
+        CapabilitySet::V8 {
+            flags: CapabilitiesV8Flags::SMALL_CACHE,
+        },
+    );
+    server.set_max_frames_in_flight(2);
+    let surface_id = server.create_surface(64, 64).unwrap();
+    let pixel_data = vec![0xFFu8; 64 * 64 * 4];
+
+    let first = server
+        .send_uncompressed_frame(surface_id, &pixel_data, 64, 64, 0)
+        .expect("first frame");
+    let cutoff = Instant::now();
+    server
+        .send_uncompressed_frame(surface_id, &pixel_data, 64, 64, 16)
+        .expect("second frame");
+    assert!(server.should_backpressure());
+
+    let expired: Vec<u32> = server
+        .expire_frames(cutoff)
+        .iter()
+        .map(|frame| frame.frame_id)
+        .collect();
+
+    assert_eq!(expired, [first]);
+    assert_eq!(server.frames_in_flight(), 1);
+    assert!(!server.should_backpressure());
+
+    let queued_frames = decode_drained_pdus(&mut server)
+        .iter()
+        .filter(|pdu| matches!(pdu, GfxPdu::EndFrame(_)))
+        .count();
+    assert_eq!(queued_frames, 2);
+
+    let late = ack_pdu(first, QueueDepth::AvailableBytes(4096));
+    server.process(0, &encode_pdu(&late)).expect("late ack");
+    assert_eq!(server.frames_in_flight(), 1);
+    assert_eq!(server.client_queue_depth(), 0);
+}
+
+// oracle: spec MS-RDPEGFX §3.2.5.13 (a suspended server must not wait on unacknowledged frames)
+#[test]
+fn test_a_suspension_naming_an_expired_frame_still_suspends() {
+    let (mut server, _) = server_after_advertising(
+        Box::new(TestHandler::new()),
+        CapabilitySet::V8 {
+            flags: CapabilitiesV8Flags::SMALL_CACHE,
+        },
+    );
+    server.set_max_frames_in_flight(1);
+    let surface_id = server.create_surface(64, 64).unwrap();
+    let pixel_data = vec![0xFFu8; 64 * 64 * 4];
+
+    let frame_id = server
+        .send_uncompressed_frame(surface_id, &pixel_data, 64, 64, 0)
+        .expect("first frame");
+    assert_eq!(server.expire_frames(Instant::now()).len(), 1);
+
+    let suspend = ack_pdu(frame_id, QueueDepth::Suspend);
+    server.process(0, &encode_pdu(&suspend)).expect("suspend ack");
+
+    for index in 1..=3 {
+        server
+            .send_uncompressed_frame(surface_id, &pixel_data, 64, 64, index * 16)
+            .expect("a suspended client must not throttle the encoder");
+    }
 }
 
 // ============================================================================
