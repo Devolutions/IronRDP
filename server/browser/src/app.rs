@@ -1065,7 +1065,7 @@ fn open_tab(model: &mut Model, engine: &mut native::Engine, input: &mut input::I
 }
 
 /// Whether a typed address names its scheme, as `https://example.com` and `about:blank` do; `example.com`,
-/// `localhost:3000` and `127.0.0.1:8080/page` name none, so the address bar completes them with `https://`.
+/// `localhost:3000` and `127.0.0.1:8080/page` name none, so the address bar completes them with [`default_scheme`].
 ///
 /// A scheme starts with a letter and continues with letters, digits, `+`, `-` or `.` (RFC 3986 3.1); what follows a
 /// host's colon is its port, all digits up to the path.
@@ -1079,6 +1079,21 @@ fn has_scheme(url: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
     let port = rest.split(['/', '?', '#']).next().unwrap_or_default();
     is_scheme && (port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// The scheme the address bar gives a typed address that names none: `https://`, except for hosts that cannot have a
+/// publicly trusted certificate, which are reached over `http://` as Chrome's own address bar does: IP addresses,
+/// `localhost` and other single-label names, and `.localhost` names.
+fn default_scheme(address: &str) -> &'static str {
+    let authority = address.split(['/', '?', '#']).next().unwrap_or_default();
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    if authority.starts_with('[') {
+        return "http://";
+    }
+    let host = authority.split_once(':').map_or(authority, |(host, _)| host);
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let local = !host.contains('.') || host.ends_with(".localhost") || host.parse::<std::net::Ipv4Addr>().is_ok();
+    if local { "http://" } else { "https://" }
 }
 
 fn perform(
@@ -1106,7 +1121,7 @@ fn perform(
         }
         Action::Navigate { tab, mut url } => {
             if !has_scheme(&url) {
-                url = format!("https://{url}");
+                url = format!("{}{url}", default_scheme(&url));
             }
             if !native::allowed_url(&url) {
                 model.set_error(tab, Some("only HTTP, HTTPS, and about:blank URLs are supported"))?;
@@ -1181,6 +1196,20 @@ mod tests {
             "a.b",
         ] {
             assert!(!super::has_scheme(url), "{url}");
+        }
+        for (url, scheme) in [
+            ("example.com", "https://"),
+            ("www.example.com:8443/a?b", "https://"),
+            ("user@example.com/x", "https://"),
+            ("localhost:3000", "http://"),
+            ("LOCALHOST", "http://"),
+            ("intranet/wiki", "http://"),
+            ("app.localhost:5173", "http://"),
+            ("127.0.0.1:8765/anim.html", "http://"),
+            ("10.0.0.1", "http://"),
+            ("[::1]:80", "http://"),
+        ] {
+            assert_eq!(super::default_scheme(url), scheme, "{url}");
         }
     }
 
