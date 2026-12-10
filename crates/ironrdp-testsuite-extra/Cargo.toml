@@ -29,6 +29,7 @@ harness = true
 anyhow = "1.0"
 async-trait = "0.1"
 base64 = "0.22"
+secrecy = "0.10"
 ironrdp = { path = "../ironrdp", features = ["server", "pdu", "connector", "session", "svc", "dvc", "echo", "displaycontrol", "rdpsnd", "acceptor", "cliprdr"] }
 ironrdp-cfg.path = "../ironrdp-cfg"
 ironrdp-async.path = "../ironrdp-async"
@@ -71,7 +72,7 @@ ironrdp-tokio.path = "../ironrdp-tokio"
 ironrdp-tls = { path = "../ironrdp-tls", features = ["rustls"] }
 ironrdp-usb.path = "../ironrdp-usb"
 ironrdp-vmconnect = { path = "../ironrdp-vmconnect", features = ["__test"] }
-picky = "=7.0.0-rc.27"
+picky = "=7.0.0-rc.31"
 proptest.workspace = true
 rcgen = "0.14"
 rstest.workspace = true

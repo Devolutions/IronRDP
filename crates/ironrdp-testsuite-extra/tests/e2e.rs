@@ -77,6 +77,7 @@ use ironrdp_tokio::TokioStream;
 use ironrdp_usb::BcdVersion;
 use ironrdp_usb::control::{GetDescriptorRequest, Recipient};
 use ironrdp_usb::descriptor::descriptor_type;
+use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -7309,13 +7310,12 @@ async fn pending_session_exposes_delegated_identity_before_session_start() {
     let server_handshake = async {
         let (stream, _) = listener.accept().await.unwrap();
         let pending = server.run_connection_handshake(stream).await.unwrap();
+        let identity = pending.captured_identity().expect("CredSSP identity captured");
         assert_eq!(
-            pending.captured_identity(),
-            Some(&server::CredsspAuthIdentity {
-                username: connector::sspi::Username::new("ALICE", Some("CORP")).unwrap(),
-                password: "secret".to_owned().into(),
-            })
+            identity.username,
+            connector::sspi::Username::new("ALICE", Some("CORP")).unwrap()
         );
+        assert_eq!(identity.password.expose_secret(), "secret");
         drop(pending);
     };
     let client_handshake = async {

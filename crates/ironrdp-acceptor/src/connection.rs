@@ -19,6 +19,7 @@ use pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode, ServerSetE
 use pdu::rdp::server_license::{LicensePdu, LicensingErrorMessage};
 use pdu::{gcc, mcs, nego, rdp};
 use rand::RngCore as _;
+use secrecy::ExposeSecret as _;
 use tracing::{debug, warn};
 
 use super::channel_connection::ChannelConnectionSequence;
@@ -1113,7 +1114,7 @@ impl Acceptor {
         self.received_credentials = Some(ReceivedCredentials {
             credentials: Credentials {
                 username,
-                password: identity.password.as_ref().clone(),
+                password: identity.password.expose_secret().to_owned(),
                 domain,
             },
             origin: CredentialOrigin::CredSspDelegated,
