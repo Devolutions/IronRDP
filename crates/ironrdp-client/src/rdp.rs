@@ -1814,9 +1814,19 @@ impl RdpClient {
                     (Some(input_keepalive), Some(fake_events)) => Some(input_keepalive.min(fake_events)),
                     (input_keepalive, fake_events) => input_keepalive.or(fake_events),
                 };
+            let drawing_orders = self
+                .config
+                .connector
+                .bitmap
+                .as_ref()
+                .filter(|bitmap| bitmap.drawing_orders)
+                .map(|bitmap| ironrdp_session::DrawingOrdersConfig {
+                    color_depth: bitmap.color_depth,
+                });
             let outcome = active_session(
                 framed,
                 connection_result,
+                drawing_orders,
                 udp_tunnel,
                 self.config.rail_initial_execute.clone(),
                 &self.output_event_sender,
@@ -4877,6 +4887,7 @@ fn pack_desktop_update(
 async fn active_session(
     framed: UpgradedFramed,
     connection_result: ConnectionResult,
+    drawing_orders: Option<ironrdp_session::DrawingOrdersConfig>,
     #[cfg(feature = "udp")] mut udp_tunnel: UdpTunnel,
     #[cfg(not(feature = "udp"))] _udp_tunnel: UdpTunnel,
     initial_rail_execute: Option<ExecutePdu>,
@@ -4927,6 +4938,7 @@ async fn active_session(
         trace!("Reliable UDP tunnel established; awaiting DVC Soft-Sync");
     }
     active_stage.set_window_support_level(window_support_level);
+    active_stage.set_drawing_orders(drawing_orders);
     set_rail_support_level(&mut active_stage, rail_support_level);
     if let Some(execute) = initial_rail_execute {
         let rail_client = active_stage
@@ -6144,6 +6156,7 @@ async fn active_session(
                                 return Err(ironrdp_session::general_err!("invalid static channel chunk size"));
                             }
                             active_stage.set_window_support_level(window_support_level);
+                            active_stage.set_drawing_orders(drawing_orders);
                             set_rail_support_level(&mut active_stage, rail_support_level);
                             if !send_active_output_event(
                                 output_event_sender,

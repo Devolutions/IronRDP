@@ -266,6 +266,13 @@ struct Args {
     #[clap(long = "no-webauthn", action = clap::ArgAction::SetTrue, overrides_with = "webauthn")]
     no_webauthn: bool,
 
+    /// Advertise and render MS-RDPEGDI drawing orders.
+    ///
+    /// Only servers that do not use the graphics pipeline (EGFX) send them, such as older Windows
+    /// versions and sessions with RemoteFX and EGFX turned off.
+    #[clap(long)]
+    drawing_orders: bool,
+
     /// Audio input (microphone)
     ///
     /// Enables the AUDIO_INPUT (MS-RDPEAI) dynamic virtual channel so the local microphone is
@@ -1092,6 +1099,10 @@ fn apply_cli_to_builder(
         redirect_webauthn
     };
     builder = builder.with_webauthn(webauthn);
+
+    if args.drawing_orders {
+        builder = builder.with_drawing_orders(true);
+    }
 
     if args.microphone {
         builder = builder.with_audio_capture(true);

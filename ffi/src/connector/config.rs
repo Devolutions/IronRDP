@@ -39,6 +39,7 @@ fn default_bitmap_config() -> Result<ironrdp::connector::BitmapConfig, Box<crate
         color_depth: 32,
         lossy_compression: true,
         codecs,
+        drawing_orders: false,
     })
 }
 

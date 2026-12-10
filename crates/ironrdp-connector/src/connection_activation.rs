@@ -602,11 +602,9 @@ fn create_client_confirm_active(
     window_list: Option<WindowList>,
 ) -> ConnectorResult<rdp::capability_sets::ClientConfirmActive> {
     use ironrdp_pdu::rdp::capability_sets::{
-        BITMAP_CACHE_ENTRIES_NUM, Bitmap, BitmapCache, BitmapDrawingFlags, Brush, CacheDefinition, CacheEntry,
-        ClientConfirmActive, CmdFlags, DemandActive, FrameAcknowledge, GLYPH_CACHE_NUM, General, GeneralExtraFlags,
-        GlyphCache, GlyphSupportLevel, Input, LargePointer, LargePointerSupportFlags, MultifragmentUpdate,
-        OffscreenBitmapCache, Order, OrderFlags, OrderSupportExFlags, Pointer, SERVER_CHANNEL_ID, Sound, SoundFlags,
-        SupportLevel, SurfaceCommands, VirtualChannel, VirtualChannelFlags,
+        Bitmap, BitmapDrawingFlags, ClientConfirmActive, CmdFlags, DemandActive, FrameAcknowledge, General,
+        GeneralExtraFlags, Input, LargePointer, LargePointerSupportFlags, MultifragmentUpdate, Pointer,
+        SERVER_CHANNEL_ID, Sound, SoundFlags, SurfaceCommands, VirtualChannel, VirtualChannelFlags,
     };
 
     let remote_app_rail_capability = remote_app_rail_capability(
@@ -633,6 +631,9 @@ fn create_client_confirm_active(
         BitmapDrawingFlags::ALLOW_SKIP_ALPHA
     };
 
+    let drawing_orders =
+        DrawingOrderCapabilities::new(config.bitmap.as_ref().is_some_and(|bitmap| bitmap.drawing_orders));
+
     let bitmap_codecs = config.bitmap.as_ref().map(|bitmap| bitmap.codecs.clone());
     let enable_surface_commands = bitmap_codecs.as_ref().is_some_and(|codecs| !codecs.0.is_empty());
 
@@ -654,18 +655,8 @@ fn create_client_confirm_active(
             desktop_resize_flag: true,
             drawing_flags,
         }),
-        CapabilitySet::Order(Order::new(
-            OrderFlags::NEGOTIATE_ORDER_SUPPORT | OrderFlags::ZERO_BOUNDS_DELTAS_SUPPORT,
-            OrderSupportExFlags::empty(),
-            0,
-            0,
-        )),
-        CapabilitySet::BitmapCache(BitmapCache {
-            caches: [CacheEntry {
-                entries: 0,
-                max_cell_size: 0,
-            }; BITMAP_CACHE_ENTRIES_NUM],
-        }),
+        drawing_orders.order,
+        drawing_orders.bitmap_cache,
         CapabilitySet::Input(Input {
             input_flags: InputFlags::all(),
             keyboard_layout: config.keyboard_layout,
@@ -679,25 +670,9 @@ fn create_client_confirm_active(
             color_pointer_cache_size: DEFAULT_POINTER_CACHE_SIZE,
             pointer_cache_size: DEFAULT_POINTER_CACHE_SIZE,
         }),
-        CapabilitySet::Brush(Brush {
-            support_level: SupportLevel::Default,
-        }),
-        CapabilitySet::GlyphCache(GlyphCache {
-            glyph_cache: [CacheDefinition {
-                entries: 0,
-                max_cell_size: 0,
-            }; GLYPH_CACHE_NUM],
-            frag_cache: CacheDefinition {
-                entries: 0,
-                max_cell_size: 0,
-            },
-            glyph_support_level: GlyphSupportLevel::None,
-        }),
-        CapabilitySet::OffscreenBitmapCache(OffscreenBitmapCache {
-            is_supported: false,
-            cache_size: 0,
-            cache_entries: 0,
-        }),
+        drawing_orders.brush,
+        drawing_orders.glyph_cache,
+        drawing_orders.offscreen_bitmap_cache,
         CapabilitySet::VirtualChannel(VirtualChannel {
             flags: VirtualChannelFlags::NO_COMPRESSION,
             chunk_size: Some(0), // ignored
@@ -756,6 +731,133 @@ fn create_client_confirm_active(
     })
 }
 
+/// The capability sets that describe drawing order support ([MS-RDPBCGR] 2.2.7.1.3 to 2.2.7.1.9).
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr
+struct DrawingOrderCapabilities {
+    order: CapabilitySet,
+    bitmap_cache: CapabilitySet,
+    brush: CapabilitySet,
+    glyph_cache: CapabilitySet,
+    offscreen_bitmap_cache: CapabilitySet,
+}
+
+impl DrawingOrderCapabilities {
+    fn new(enabled: bool) -> Self {
+        use ironrdp_pdu::orders::ClientCacheLimits;
+        use ironrdp_pdu::rdp::capability_sets::{
+            BITMAP_CACHE_ENTRIES_NUM, BitmapCache, BitmapCacheRev2, Brush, CacheDefinition, CacheEntry, CacheFlags,
+            CellInfo, GLYPH_CACHE_NUM, GlyphCache, GlyphSupportLevel, OffscreenBitmapCache, Order, OrderFlags,
+            OrderSupportExFlags, OrderSupportIndex, SupportLevel,
+        };
+
+        if !enabled {
+            return Self {
+                order: CapabilitySet::Order(Order::new(
+                    OrderFlags::NEGOTIATE_ORDER_SUPPORT | OrderFlags::ZERO_BOUNDS_DELTAS_SUPPORT,
+                    OrderSupportExFlags::empty(),
+                    0,
+                    0,
+                )),
+                bitmap_cache: CapabilitySet::BitmapCache(BitmapCache {
+                    caches: [CacheEntry {
+                        entries: 0,
+                        max_cell_size: 0,
+                    }; BITMAP_CACHE_ENTRIES_NUM],
+                }),
+                brush: CapabilitySet::Brush(Brush {
+                    support_level: SupportLevel::Default,
+                }),
+                glyph_cache: CapabilitySet::GlyphCache(GlyphCache {
+                    glyph_cache: [CacheDefinition {
+                        entries: 0,
+                        max_cell_size: 0,
+                    }; GLYPH_CACHE_NUM],
+                    frag_cache: CacheDefinition {
+                        entries: 0,
+                        max_cell_size: 0,
+                    },
+                    glyph_support_level: GlyphSupportLevel::None,
+                }),
+                offscreen_bitmap_cache: CapabilitySet::OffscreenBitmapCache(OffscreenBitmapCache {
+                    is_supported: false,
+                    cache_size: 0,
+                    cache_entries: 0,
+                }),
+            };
+        }
+
+        let limits = ClientCacheLimits::DEFAULT;
+
+        let mut order = Order::new(
+            OrderFlags::NEGOTIATE_ORDER_SUPPORT
+                | OrderFlags::ZERO_BOUNDS_DELTAS_SUPPORT
+                | OrderFlags::COLOR_INDEX_SUPPORT
+                | OrderFlags::ORDER_FLAGS_EXTRA_FLAGS,
+            OrderSupportExFlags::ALTSEC_FRAME_MARKER_SUPPORT,
+            0,
+            0,
+        );
+        // The orders the session renders.
+        // OpaqueRect has no index of its own: TS_NEG_PATBLT_INDEX covers it ([MS-RDPBCGR] 2.2.7.1.3).
+        for index in [
+            OrderSupportIndex::DstBlt,
+            OrderSupportIndex::PatBlt,
+            OrderSupportIndex::ScrBlt,
+            OrderSupportIndex::MemBlt,
+            OrderSupportIndex::Mem3Blt,
+            OrderSupportIndex::LineTo,
+            OrderSupportIndex::MultiDstBlt,
+            OrderSupportIndex::MultiPatBlt,
+            OrderSupportIndex::MultiScrBlt,
+            OrderSupportIndex::MultiOpaqueRect,
+            OrderSupportIndex::Fast,
+            OrderSupportIndex::Polyline,
+            OrderSupportIndex::FastGlyph,
+            OrderSupportIndex::Index,
+        ] {
+            order.set_support_flag(index, true);
+        }
+
+        let mut cache_cell_info = [CellInfo {
+            num_entries: 0,
+            is_cache_persistent: false,
+        }; 5];
+        for (cell, entries) in cache_cell_info.iter_mut().zip(limits.bitmap_cache_entries) {
+            cell.num_entries = u32::from(entries);
+        }
+
+        let glyph_cache = limits
+            .glyph_caches
+            .map(|(entries, max_cell_size)| CacheDefinition { entries, max_cell_size });
+
+        Self {
+            order: CapabilitySet::Order(order),
+            bitmap_cache: CapabilitySet::BitmapCacheRev2(BitmapCacheRev2 {
+                cache_flags: CacheFlags::ALLOW_CACHE_WAITING_LIST_FLAG,
+                num_cell_caches: 3,
+                cache_cell_info,
+            }),
+            brush: CapabilitySet::Brush(Brush {
+                support_level: SupportLevel::ColorFull,
+            }),
+            glyph_cache: CapabilitySet::GlyphCache(GlyphCache {
+                glyph_cache,
+                frag_cache: CacheDefinition {
+                    entries: limits.fragment_cache.0,
+                    max_cell_size: limits.fragment_cache.1,
+                },
+                glyph_support_level: GlyphSupportLevel::Full,
+            }),
+            offscreen_bitmap_cache: CapabilitySet::OffscreenBitmapCache(OffscreenBitmapCache {
+                is_supported: true,
+                cache_size: limits.offscreen_cache.0,
+                cache_entries: limits.offscreen_cache.1,
+            }),
+        }
+    }
+}
+
 /// Returns the color depth requested by the client configuration for the Bitmap Capability Set.
 ///
 /// [MS-RDPBCGR] requires `preferredBitsPerPixel` to match the requested Client Core Data color
@@ -798,6 +900,7 @@ mod tests {
                 color_depth: u32::from(expected_color_depth),
                 lossy_compression: false,
                 codecs: BitmapCodecs(Vec::new()),
+                drawing_orders: false,
             };
 
             assert_eq!(
@@ -941,6 +1044,7 @@ mod tests {
                 color_depth: 32,
                 lossy_compression: false,
                 codecs: BitmapCodecs(Vec::new()),
+                drawing_orders: false,
             }),
         ] {
             let confirm = create_client_confirm_active(
@@ -992,6 +1096,7 @@ mod tests {
                 color_depth: 32,
                 lossy_compression: false,
                 codecs: codecs.clone(),
+                drawing_orders: false,
             })),
             Vec::new(),
             DesktopSize {
@@ -1020,6 +1125,79 @@ mod tests {
             CapabilitySet::FrameAcknowledge(FrameAcknowledge {
                 max_unacknowledged_frame_count: 20,
             })
+        )));
+    }
+
+    // oracle: spec MS-RDPBCGR §2.2.7.1.3 (orderSupport), §2.2.7.1.4.2 (Revision 2 Bitmap Cache), §2.2.7.1.8 (glyph
+    // support level) and §2.2.7.1.9 (Offscreen Bitmap Cache); mutant guard against advertising orders the session does
+    // not render
+    #[test]
+    fn confirm_active_advertises_drawing_orders_only_when_enabled() {
+        use ironrdp_pdu::rdp::capability_sets::{GlyphSupportLevel, OrderSupportIndex};
+
+        let confirm_active = |drawing_orders: bool| {
+            create_client_confirm_active(
+                &test_config(Some(BitmapConfig {
+                    color_depth: 16,
+                    lossy_compression: false,
+                    codecs: BitmapCodecs(Vec::new()),
+                    drawing_orders,
+                })),
+                Vec::new(),
+                DesktopSize {
+                    width: 1024,
+                    height: 768,
+                },
+                None,
+            )
+            .unwrap()
+            .pdu
+            .capability_sets
+        };
+
+        let disabled = confirm_active(false);
+        let enabled = confirm_active(true);
+
+        let find_order = |sets: &[CapabilitySet]| {
+            sets.iter()
+                .find_map(|set| match set {
+                    CapabilitySet::Order(order) => Some(order.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert!(!find_order(&disabled).get_support_flag(OrderSupportIndex::MemBlt));
+        let mut order = find_order(&enabled);
+        for index in [
+            OrderSupportIndex::PatBlt,
+            OrderSupportIndex::MemBlt,
+            OrderSupportIndex::Index,
+            OrderSupportIndex::FastGlyph,
+        ] {
+            assert!(order.get_support_flag(index));
+        }
+        // Orders the session cannot render stay off.
+        assert!(!order.get_support_flag(OrderSupportIndex::EllipseSC));
+
+        assert!(disabled.iter().any(|set| matches!(set, CapabilitySet::BitmapCache(_))));
+        assert!(
+            !disabled
+                .iter()
+                .any(|set| matches!(set, CapabilitySet::BitmapCacheRev2(_)))
+        );
+        assert!(
+            enabled
+                .iter()
+                .any(|set| matches!(set, CapabilitySet::BitmapCacheRev2(rev2) if rev2.num_cell_caches == 3))
+        );
+        assert!(!enabled.iter().any(|set| matches!(set, CapabilitySet::BitmapCache(_))));
+        assert!(enabled.iter().any(|set| matches!(
+            set,
+            CapabilitySet::GlyphCache(glyphs) if glyphs.glyph_support_level == GlyphSupportLevel::Full
+        )));
+        assert!(enabled.iter().any(|set| matches!(
+            set,
+            CapabilitySet::OffscreenBitmapCache(offscreen) if offscreen.is_supported
         )));
     }
 
