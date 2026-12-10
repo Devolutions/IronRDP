@@ -664,6 +664,22 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             return Err(anyhow::Error::msg("VMConnect requires CredSSP").into());
         }
 
+        // RemoteApp: the program is launched on the RAIL channel once it is up (MS-RDPERP 2.2.2.3.1).
+        // An invalid program is refused here, before the user is asked for credentials.
+        let (initial_rail_execute, rail_windows_callback, rail_execute_result_callback) = {
+            let inner = self.0.borrow();
+            let initial_rail_execute = match &inner.remote_app {
+                Some(Ok(execute)) => Some(execute.clone()),
+                Some(Err(error)) => return Err(anyhow::anyhow!("invalid remote_app extension: {error}").into()),
+                None => None,
+            };
+            (
+                initial_rail_execute,
+                inner.rail_windows_callback.clone(),
+                inner.rail_execute_result_callback.clone(),
+            )
+        };
+
         let mut logon = Logon::resolve(
             entra_assertion_callback.is_some(),
             credentials_callback.as_ref(),
@@ -710,24 +726,6 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             crate::display_scale::set_desktop_scale_factor(&mut config, factor);
         }
 
-        // RemoteApp: the program is launched on the RAIL channel once it is up (MS-RDPERP 2.2.2.3.1).
-        let (remote_app, rail_windows_callback, rail_execute_result_callback) = {
-            let inner = self.0.borrow();
-            (
-                inner.remote_app.clone(),
-                inner.rail_windows_callback.clone(),
-                inner.rail_execute_result_callback.clone(),
-            )
-        };
-        let initial_rail_execute = match remote_app {
-            Some(Ok(execute)) => Some(execute),
-            Some(Err(error)) => {
-                return Err(IronError::from(anyhow::anyhow!(
-                    "invalid remote_app extension: {error}"
-                )));
-            }
-            None => None,
-        };
         let rail = initial_rail_execute.is_some().then(|| {
             config.remote_application_mode = true;
             // UNTESTED: the Remote Programs capability set carries this level; no test reaches the Confirm Active

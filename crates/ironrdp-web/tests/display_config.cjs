@@ -445,12 +445,20 @@ for (const [name, invalid] of [
     ['with a non-string program', { program: 7 }],
     ['that is not an object', 'notepad.exe'],
 ]) {
-    test(`a RemoteApp ${name} fails the connection before it starts`, { timeout: 5000 }, async (t) => {
+    test(`a RemoteApp ${name} fails the connection before asking for credentials`, { timeout: 5000 }, async (t) => {
         // oracle: spec MS-RDPERP §2.2.2.3.1 requires ExeOrFile; a rejected value is reported, not ignored.
+        // oracle: mutant asking the user for credentials the connection then refuses for its RemoteApp program.
+        let prompts = 0;
         const builder = new SessionBuilder();
         t.after(() => builder.free());
-        builder.username('user').free();
-        builder.password('password').free();
+        builder
+            .extension(
+                new Extension('credentials_callback', () => {
+                    prompts += 1;
+                    return { username: 'user', password: 'password' };
+                }),
+            )
+            .free();
         builder.destination('server:3389').free();
         builder.proxyAddress('wss://example.invalid').free();
         builder.authToken('test').free();
@@ -470,6 +478,7 @@ for (const [name, invalid] of [
             error.free();
             assert.match(message, /invalid remote_app extension/);
         }
+        assert.equal(prompts, 0);
         assert.equal(sent.length, 0);
     });
 }
