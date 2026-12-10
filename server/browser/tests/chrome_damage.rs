@@ -116,7 +116,7 @@ fn an_idle_chrome_changes_nothing() {
     model
         .update_tab(id, None, Some("https://example.test/"), Some(false), None)
         .unwrap();
-    assert!(model.animate(Duration::from_secs(3)) == false);
+    assert!(!model.animate(Duration::from_secs(3)));
     assert!(compose(&mut model, &mut frame).is_empty());
 }
 

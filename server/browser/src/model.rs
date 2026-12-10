@@ -13,7 +13,7 @@ pub const MAX_WIDTH: u32 = 3840;
 pub const MAX_HEIGHT: u32 = 2160;
 pub const MAX_TABS: usize = chrome::TAB_SLOTS;
 /// The tab strip and toolbar's height at scale 1; [`Model::chrome_height`] gives it at the current scale.
-pub const CHROME_HEIGHT: u32 = 88;
+pub const CHROME_HEIGHT: u32 = 80;
 /// How long each step of the loading indicator's turn shows.
 const SPINNER_STEP: Duration = Duration::from_millis(50);
 

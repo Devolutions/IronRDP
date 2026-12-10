@@ -21,7 +21,7 @@ use rustolonia_core::types::Kind;
 use rustolonia_core::value::Transform;
 
 /// The tab strip and toolbar's height, in device-independent pixels.
-pub const BAR_HEIGHT: f64 = 88.0;
+pub const BAR_HEIGHT: f64 = 80.0;
 /// The tab strip's height, in device-independent pixels.
 pub const TAB_STRIP_HEIGHT: f64 = 40.0;
 /// The download bar's height, in device-independent pixels.
@@ -298,9 +298,10 @@ impl Chrome {
                 }
                 let close = tab.active || CLOSE_BUTTON_MIN_TAB_WIDTH <= tab_width;
                 set(ui, nodes.close, p::IS_VISIBLE, Value::Bool(close));
-                // Separators part inactive neighbours, as the active tab stands out on its own.
+                // Separators part inactive tabs from their right neighbour, the new tab button included, as the
+                // active tab stands out on its own.
                 let next_active = state.tabs.get(index + 1).is_some_and(|next| next.active);
-                let separator = !tab.active && !next_active && index + 1 < count;
+                let separator = !tab.active && !next_active;
                 set(ui, nodes.separator, p::IS_VISIBLE, Value::Bool(separator));
             }
             set(ui, self.nodes.new_tab, p::IS_VISIBLE, Value::Bool(state.can_add_tab));
@@ -540,26 +541,32 @@ fn set_class(ui: &mut rustolonia_core::Ui, node: NodeId, class: &str, on: bool) 
     }
 }
 
-// Icons are strokes in a 16-unit box.
-const BACK: &str = "M13,8 H3 M7.5,3.5 L3,8 L7.5,12.5";
-const FORWARD: &str = "M3,8 H13 M8.5,3.5 L13,8 L8.5,12.5";
-const RELOAD: &str = "M13.2,8.6 A5.3,5.3 0 1 1 11.6,4.1 M12.4,1.6 V4.8 H9.2";
-const STOP: &str = "M4,4 L12,12 M12,4 L4,12";
-const PLUS: &str = "M8,3 V13 M3,8 H13";
-const CLOSE: &str = "M4,4 L10,10 M10,4 L4,10";
-const GLOBE: &str = "M8,1.75 A6.25,6.25 0 1 0 8,14.25 A6.25,6.25 0 1 0 8,1.75 M1.75,8 H14.25 M8,1.75 C5.9,4 5.9,12 8,14.25 \
-                     M8,1.75 C10.1,4 10.1,12 8,14.25";
+// Icons are strokes in a 16-unit box, after the Fluent System Icons that Microsoft Edge draws.
+const BACK: &str = "M14.5,8 H1.75 M6.75,3 L1.75,8 L6.75,13";
+const FORWARD: &str = "M1.5,8 H14.25 M9.25,3 L14.25,8 L9.25,13";
+const RELOAD: &str = "M13.5,8 A5.5,5.5 0 1 1 11.9,4.1 M12.5,1.25 V4.6 H9.15";
+const STOP: &str = "M3,3 L13,13 M13,3 L3,13";
+const PLUS: &str = "M8,1.5 V14.5 M1.5,8 H14.5";
+const CLOSE: &str = "M3.25,3.25 L10.75,10.75 M10.75,3.25 L3.25,10.75";
+const GLOBE: &str = "M8,1.5 A6.5,6.5 0 1 0 8,14.5 A6.5,6.5 0 1 0 8,1.5 M1.5,8 H14.5 M2.4,4.9 H13.6 M2.4,11.1 H13.6 \
+                     M8,1.5 C5.6,3.8 5.6,12.2 8,14.5 M8,1.5 C10.4,3.8 10.4,12.2 8,14.5";
 const SPINNER: &str = "M8,2 A6,6 0 1 1 2,8";
-const LOCK: &str = "M5,7 V5.2 A3,3 0 0 1 11,5.2 V7 M4,7 H12 V13.5 H4 Z";
-const INFO: &str = "M8,1.75 A6.25,6.25 0 1 0 8,14.25 A6.25,6.25 0 1 0 8,1.75 M8,7.2 V11.3 M8,4.8 V4.9";
-const DOWNLOAD: &str = "M8,2 V10 M4.5,6.8 L8,10.3 L11.5,6.8 M3,13.5 H13";
+const LOCK: &str = "M5.25,6.5 V4.75 A2.75,2.75 0 0 1 10.75,4.75 V6.5 M4.75,6.5 H11.25 A1.5,1.5 0 0 1 12.75,8 V12.5 \
+                    A1.5,1.5 0 0 1 11.25,14 H4.75 A1.5,1.5 0 0 1 3.25,12.5 V8 A1.5,1.5 0 0 1 4.75,6.5 Z M8,10 V10.5";
+const INFO: &str = "M8,1.5 A6.5,6.5 0 1 0 8,14.5 A6.5,6.5 0 1 0 8,1.5 M8,7.25 V11.25 M8,4.75 V4.85";
+const DOWNLOAD: &str = "M8,1.5 V10.5 M4.25,6.75 L8,10.5 L11.75,6.75 M2.5,14 H13.5";
 
+// Microsoft Edge's light theme, measured from Edge 158 on Windows 11: a grey strip, a white active tab outlined
+// like the toolbar it opens into, a white toolbar with square-rounded buttons and a pill address field with a thin
+// outline.
 const STYLES: &str = r##"
   <Window.Styles>
     <Style Selector="Button.chrome">
       <Setter Property="Background" Value="Transparent"/>
-      <Setter Property="Foreground" Value="#3C4043"/>
+      <Setter Property="Foreground" Value="#242424"/>
+      <Setter Property="BorderBrush" Value="Transparent"/>
       <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="CornerRadius" Value="4"/>
       <Setter Property="Padding" Value="0"/>
       <Setter Property="Focusable" Value="False"/>
       <Setter Property="RenderTransform" Value="none"/>
@@ -567,7 +574,8 @@ const STYLES: &str = r##"
       <Setter Property="VerticalContentAlignment" Value="Center"/>
       <Setter Property="Template">
         <ControlTemplate>
-          <Border Name="Bg" Background="{TemplateBinding Background}" CornerRadius="{TemplateBinding CornerRadius}">
+          <Border Name="Bg" Background="{TemplateBinding Background}" CornerRadius="{TemplateBinding CornerRadius}"
+                  BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}">
             <ContentPresenter Name="Presenter" Content="{TemplateBinding Content}"
                               Padding="{TemplateBinding Padding}"
                               HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
@@ -577,52 +585,54 @@ const STYLES: &str = r##"
       </Setter>
     </Style>
     <Style Selector="Button.chrome:pointerover /template/ Border#Bg">
-      <Setter Property="Background" Value="#14202124"/>
+      <Setter Property="Background" Value="#0F000000"/>
     </Style>
     <Style Selector="Button.chrome:pressed /template/ Border#Bg">
-      <Setter Property="Background" Value="#29202124"/>
+      <Setter Property="Background" Value="#1F000000"/>
     </Style>
     <Style Selector="Button.chrome:disabled">
-      <Setter Property="Opacity" Value="0.38"/>
+      <Setter Property="Opacity" Value="0.36"/>
     </Style>
-    <Style Selector="Button.round">
-      <Setter Property="Width" Value="34"/>
-      <Setter Property="Height" Value="34"/>
-      <Setter Property="CornerRadius" Value="17"/>
+    <Style Selector="Button.tool">
+      <Setter Property="Width" Value="36"/>
+      <Setter Property="Height" Value="32"/>
       <Setter Property="VerticalAlignment" Value="Center"/>
     </Style>
     <Style Selector="Button.small">
       <Setter Property="Width" Value="20"/>
       <Setter Property="Height" Value="20"/>
-      <Setter Property="CornerRadius" Value="10"/>
       <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style Selector="Button.strip:pointerover /template/ Border#Bg">
+      <Setter Property="Background" Value="#99FFFFFF"/>
+    </Style>
+    <Style Selector="Button.strip:pressed /template/ Border#Bg">
+      <Setter Property="Background" Value="#E6FFFFFF"/>
     </Style>
     <Style Selector="Button.tab">
       <Setter Property="ClickMode" Value="Press"/>
-      <Setter Property="Height" Value="34"/>
-      <Setter Property="CornerRadius" Value="9,9,0,0"/>
+      <Setter Property="Height" Value="36"/>
+      <Setter Property="CornerRadius" Value="8,8,0,0"/>
+      <Setter Property="BorderThickness" Value="1,1,1,0"/>
       <Setter Property="VerticalAlignment" Value="Bottom"/>
       <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
-      <Setter Property="Foreground" Value="#45474A"/>
     </Style>
     <Style Selector="Button.tab:pointerover /template/ Border#Bg">
-      <Setter Property="Background" Value="#EBEDF0"/>
+      <Setter Property="Background" Value="#99FFFFFF"/>
     </Style>
     <Style Selector="Button.tab:pressed /template/ Border#Bg">
-      <Setter Property="Background" Value="#E3E5E8"/>
-    </Style>
-    <Style Selector="Button.tab.active">
-      <Setter Property="Foreground" Value="#1F1F1F"/>
+      <Setter Property="Background" Value="#CCFFFFFF"/>
     </Style>
     <Style Selector="Button.tab.active /template/ Border#Bg">
       <Setter Property="Background" Value="#FFFFFF"/>
+      <Setter Property="BorderBrush" Value="#D1D1D1"/>
     </Style>
     <Style Selector="Path.icon">
       <Setter Property="Width" Value="16"/>
       <Setter Property="Height" Value="16"/>
       <Setter Property="Stretch" Value="None"/>
-      <Setter Property="Stroke" Value="#3C4043"/>
-      <Setter Property="StrokeThickness" Value="1.6"/>
+      <Setter Property="Stroke" Value="#242424"/>
+      <Setter Property="StrokeThickness" Value="1.25"/>
       <Setter Property="StrokeLineCap" Value="Round"/>
       <Setter Property="StrokeJoin" Value="Round"/>
       <Setter Property="VerticalAlignment" Value="Center"/>
@@ -631,29 +641,34 @@ const STYLES: &str = r##"
     <Style Selector="Path.tiny">
       <Setter Property="Width" Value="14"/>
       <Setter Property="Height" Value="14"/>
-      <Setter Property="StrokeThickness" Value="1.5"/>
+      <Setter Property="StrokeThickness" Value="1.1"/>
     </Style>
     <Style Selector="Path.faint">
-      <Setter Property="Stroke" Value="#5F6368"/>
+      <Setter Property="Stroke" Value="#616161"/>
     </Style>
     <Style Selector="Path.spinner">
-      <Setter Property="Stroke" Value="#1A73E8"/>
+      <Setter Property="Stroke" Value="#0F6CBD"/>
       <Setter Property="StrokeThickness" Value="2"/>
       <Setter Property="RenderTransformOrigin" Value="50%,50%"/>
     </Style>
     <Style Selector="Border.address">
-      <Setter Property="Background" Value="#F1F3F4"/>
-      <Setter Property="BorderBrush" Value="Transparent"/>
+      <Setter Property="Background" Value="#FFFFFF"/>
+      <Setter Property="BorderBrush" Value="#D1D1D1"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Padding" Value="1"/>
     </Style>
     <Style Selector="Border.address:pointerover">
-      <Setter Property="Background" Value="#E8EAED"/>
+      <Setter Property="Background" Value="#F5F5F5"/>
+      <Setter Property="BorderBrush" Value="#C7C7C7"/>
     </Style>
     <Style Selector="Border.address:focus-within">
       <Setter Property="Background" Value="#FFFFFF"/>
-      <Setter Property="BorderBrush" Value="#1A73E8"/>
+      <Setter Property="BorderBrush" Value="#0F6CBD"/>
+      <Setter Property="BorderThickness" Value="2"/>
+      <Setter Property="Padding" Value="0"/>
     </Style>
     <Style Selector="Border.address.error:not(:focus-within)">
-      <Setter Property="BorderBrush" Value="#D93025"/>
+      <Setter Property="BorderBrush" Value="#C50F1F"/>
     </Style>
     <Style Selector="TextBox.address">
       <Setter Property="Background" Value="Transparent"/>
@@ -662,10 +677,10 @@ const STYLES: &str = r##"
       <Setter Property="MinWidth" Value="0"/>
       <Setter Property="Padding" Value="0"/>
       <Setter Property="FontSize" Value="14"/>
-      <Setter Property="Foreground" Value="#202124"/>
-      <Setter Property="CaretBrush" Value="#202124"/>
-      <Setter Property="SelectionBrush" Value="#A8C7FA"/>
-      <Setter Property="SelectionForegroundBrush" Value="#202124"/>
+      <Setter Property="Foreground" Value="#242424"/>
+      <Setter Property="CaretBrush" Value="#242424"/>
+      <Setter Property="SelectionBrush" Value="#2169EB"/>
+      <Setter Property="SelectionForegroundBrush" Value="#FFFFFF"/>
       <Setter Property="CaretBlinkInterval" Value="0"/>
       <Setter Property="VerticalContentAlignment" Value="Center"/>
       <Setter Property="VerticalAlignment" Value="Center"/>
@@ -676,10 +691,10 @@ const STYLES: &str = r##"
       <Setter Property="BorderThickness" Value="0"/>
     </Style>
     <Style Selector="TextBox.address:pointerover, TextBox.address:focus">
-      <Setter Property="Foreground" Value="#202124"/>
+      <Setter Property="Foreground" Value="#242424"/>
     </Style>
     <Style Selector="Border.address.error TextBox.address">
-      <Setter Property="Foreground" Value="#B3261E"/>
+      <Setter Property="Foreground" Value="#B10E1C"/>
     </Style>
   </Window.Styles>"##;
 
@@ -687,18 +702,18 @@ fn tab_xaml(index: usize) -> String {
     format!(
         r##"
       <Button Name="Tab{index}" Classes="chrome tab" IsVisible="False">
-        <Grid ColumnDefinitions="Auto,*,Auto" Margin="12,0,6,0">
+        <Grid ColumnDefinitions="Auto,*,Auto" Margin="9,0,7,3">
           <Grid Width="16" Height="16" VerticalAlignment="Center">
-            <Path Name="TabIcon{index}" Classes="icon tiny faint" Data="{GLOBE}"/>
+            <Path Name="TabIcon{index}" Classes="icon tiny" Data="{GLOBE}"/>
             <Path Name="TabSpinner{index}" Classes="icon spinner" Data="{SPINNER}" IsVisible="False"/>
           </Grid>
           <TextBlock Name="TabTitle{index}" Grid.Column="1" Margin="8,0,4,0" VerticalAlignment="Center"
-                     FontSize="12.5" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
+                     FontSize="12" Foreground="#242424" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
           <Button Name="TabClose{index}" Grid.Column="2" Classes="chrome small">
-            <Path Classes="icon tiny" Data="{CLOSE}"/>
+            <Path Classes="icon tiny" Data="{CLOSE}" StrokeThickness="1"/>
           </Button>
-          <Border Name="TabSeparator{index}" Grid.Column="2" Width="1" Height="18" Margin="0,0,-6,0"
-                  HorizontalAlignment="Right" VerticalAlignment="Center" Background="#B5BAC1" IsVisible="False"/>
+          <Border Name="TabSeparator{index}" Grid.Column="2" Width="1" Height="20" Margin="0,0,-8,0"
+                  HorizontalAlignment="Right" VerticalAlignment="Center" Background="#9A9A9A" IsVisible="False"/>
         </Grid>
       </Button>"##
     )
@@ -708,36 +723,37 @@ fn bar_xaml() -> String {
     let tabs: String = (0..TAB_SLOTS).map(tab_xaml).collect();
     format!(
         r##"<Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Background="#DFE3E8" FontFamily="$Default">
+        Background="#E3E3E3" FontFamily="$Default">
   {STYLES}
   <Grid RowDefinitions="{TAB_STRIP_HEIGHT},*">
+    <Border Height="1" VerticalAlignment="Bottom" Background="#D1D1D1"/>
     <StackPanel Orientation="Horizontal" Margin="{LEFT_MARGIN},0,0,0">
       {tabs}
-      <Button Name="NewTab" Classes="chrome" Width="28" Height="28" CornerRadius="14" Margin="6,0,0,3"
+      <Button Name="NewTab" Classes="chrome strip" Width="28" Height="28" Margin="7,0,0,2"
               VerticalAlignment="Center">
-        <Path Classes="icon" Data="{PLUS}"/>
+        <Path Classes="icon" Data="{PLUS}" StrokeThickness="1.1"/>
       </Button>
     </StackPanel>
-    <Border Grid.Row="1" Background="#FFFFFF" BorderBrush="#DADCE0" BorderThickness="0,0,0,1">
-      <DockPanel Margin="6,0,10,0">
-        <Button Name="Back" Classes="chrome round" DockPanel.Dock="Left">
+    <Border Grid.Row="1" Background="#FFFFFF" BorderBrush="#E0E0E0" BorderThickness="0,0,0,1">
+      <DockPanel Margin="5,0,8,0">
+        <Button Name="Back" Classes="chrome tool" DockPanel.Dock="Left">
           <Path Classes="icon" Data="{BACK}"/>
         </Button>
-        <Button Name="Forward" Classes="chrome round" DockPanel.Dock="Left" Margin="2,0,0,0">
+        <Button Name="Forward" Classes="chrome tool" DockPanel.Dock="Left">
           <Path Classes="icon" Data="{FORWARD}"/>
         </Button>
-        <Button Name="Reload" Classes="chrome round" DockPanel.Dock="Left" Margin="2,0,0,0">
+        <Button Name="Reload" Classes="chrome tool" DockPanel.Dock="Left">
           <Grid>
             <Path Name="ReloadIcon" Classes="icon" Data="{RELOAD}"/>
             <Path Name="StopIcon" Classes="icon" Data="{STOP}" IsVisible="False"/>
           </Grid>
         </Button>
-        <Border Name="AddressBox" Classes="address" Height="36" CornerRadius="18" BorderThickness="2"
-                Margin="8,0,0,0" VerticalAlignment="Center" Cursor="Ibeam">
-          <DockPanel Margin="12,0,14,0">
-            <Grid DockPanel.Dock="Left" Width="16" Margin="0,0,10,0" VerticalAlignment="Center">
-              <Path Name="Lock" Classes="icon tiny faint" Data="{LOCK}"/>
-              <Path Name="Info" Classes="icon tiny faint" Data="{INFO}" IsVisible="False"/>
+        <Border Name="AddressBox" Classes="address" Height="32" CornerRadius="16"
+                Margin="6,0,0,0" VerticalAlignment="Center" Cursor="Ibeam">
+          <DockPanel Margin="10,0,14,0">
+            <Grid DockPanel.Dock="Left" Width="16" Margin="0,0,8,0" VerticalAlignment="Center">
+              <Path Name="Lock" Classes="icon faint" Data="{LOCK}" StrokeThickness="1.1"/>
+              <Path Name="Info" Classes="icon faint" Data="{INFO}" StrokeThickness="1.1" IsVisible="False"/>
             </Grid>
             <TextBox Name="Address" Classes="address"/>
           </DockPanel>
@@ -752,15 +768,15 @@ fn bar_xaml() -> String {
 fn download_xaml() -> String {
     format!(
         r##"<Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Background="#F8F9FA" FontFamily="$Default">
+        Background="#FFFFFF" FontFamily="$Default">
   {STYLES}
-  <Border BorderBrush="#DADCE0" BorderThickness="0,1,0,0">
+  <Border BorderBrush="#E0E0E0" BorderThickness="0,1,0,0">
     <DockPanel Margin="12,0,8,0">
-      <Button Name="Cancel" Classes="chrome" DockPanel.Dock="Right" Height="28" CornerRadius="14" Padding="14,0"
-              VerticalAlignment="Center" Background="#E8EAED" Foreground="#1F1F1F" FontSize="12.5"
-              Content="Cancel all"/>
+      <Button Name="Cancel" Classes="chrome" DockPanel.Dock="Right" Height="28" Padding="12,0"
+              VerticalAlignment="Center" Background="#FFFFFF" BorderBrush="#D1D1D1" BorderThickness="1"
+              FontSize="12" Content="Cancel all"/>
       <Path DockPanel.Dock="Left" Classes="icon faint" Data="{DOWNLOAD}" Margin="0,0,10,0"/>
-      <TextBlock Name="Status" VerticalAlignment="Center" FontSize="12.5" Foreground="#3C4043"
+      <TextBlock Name="Status" VerticalAlignment="Center" FontSize="12" Foreground="#424242"
                  TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
     </DockPanel>
   </Border>

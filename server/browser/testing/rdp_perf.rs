@@ -24,7 +24,7 @@ use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 const WIDTH: u16 = 1920;
 const HEIGHT: u16 = 1080;
 /// Height of the browser's own toolbar above the page.
-const CHROME: u16 = 88;
+const CHROME: u16 = 80;
 
 /// Times at which the client received a frame whose pixels differ from the previous one.
 #[derive(Default)]

@@ -15,16 +15,16 @@ fn view_paints_copy_bgra_rows_without_swapping_channels() {
     // oracle: mutant swapping BGRA channels or retaining the borrowed paint buffer.
     let mut model = model();
     let id = model.active_id();
-    let mut source = vec![0; 320 * 152 * 4];
+    let mut source = vec![0; 320 * 160 * 4];
     source[..8].copy_from_slice(&[255, 0, 0, 255, 0, 0, 255, 255]);
     source[1280..1288].copy_from_slice(&[0, 255, 0, 255, 255, 255, 255, 255]);
-    model.paint_view(id, model.generation(), 320, 152, &source).unwrap();
+    model.paint_view(id, model.generation(), 320, 160, &source).unwrap();
     source.fill(17);
     let frame = model.compose();
-    assert_eq!(pixel(&frame, 0, 88), [255, 0, 0, 255]);
-    assert_eq!(pixel(&frame, 1, 88), [0, 0, 255, 255]);
-    assert_eq!(pixel(&frame, 0, 89), [0, 255, 0, 255]);
-    assert_eq!(pixel(&frame, 1, 89), [255, 255, 255, 255]);
+    assert_eq!(pixel(&frame, 0, 80), [255, 0, 0, 255]);
+    assert_eq!(pixel(&frame, 1, 80), [0, 0, 255, 255]);
+    assert_eq!(pixel(&frame, 0, 81), [0, 255, 0, 255]);
+    assert_eq!(pixel(&frame, 1, 81), [255, 255, 255, 255]);
 }
 
 #[test]
@@ -33,17 +33,17 @@ fn popup_clips_signed_offsets_and_hiding_restores_the_base() {
     let mut model = model();
     let id = model.active_id();
     let generation = model.generation();
-    let base = vec![73; 320 * 152 * 4];
-    model.paint_view(id, generation, 320, 152, &base).unwrap();
+    let base = vec![73; 320 * 160 * 4];
+    model.paint_view(id, generation, 320, 160, &base).unwrap();
     let popup = [1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255];
     model.paint_popup(id, generation, (-1, 0), 2, 2, &popup).unwrap();
     let frame = model.compose();
-    assert_eq!(pixel(&frame, 0, 88), [4, 5, 6, 255]);
-    assert_eq!(pixel(&frame, 0, 89), [10, 11, 12, 255]);
-    assert_eq!(pixel(&frame, 1, 88), [73; 4]);
+    assert_eq!(pixel(&frame, 0, 80), [4, 5, 6, 255]);
+    assert_eq!(pixel(&frame, 0, 81), [10, 11, 12, 255]);
+    assert_eq!(pixel(&frame, 1, 80), [73; 4]);
     model.hide_popup(id).unwrap();
-    assert_eq!(pixel(&model.compose(), 0, 88), [73; 4]);
-    model.paint_popup(id, generation, (319, 151), 2, 2, &popup).unwrap();
+    assert_eq!(pixel(&model.compose(), 0, 80), [73; 4]);
+    model.paint_popup(id, generation, (319, 159), 2, 2, &popup).unwrap();
     assert_eq!(pixel(&model.compose(), 319, 239), [1, 2, 3, 255]);
     model
         .paint_popup(id, generation, (i32::MAX, i32::MIN), 2, 2, &popup)
@@ -58,19 +58,19 @@ fn tab_surfaces_are_isolated_and_closed_ids_never_reused() {
     let first = model.active_id();
     let generation = model.generation();
     model
-        .paint_view(first, generation, 320, 152, &vec![31; 320 * 152 * 4])
+        .paint_view(first, generation, 320, 160, &vec![31; 320 * 160 * 4])
         .unwrap();
     let second = model.new_tab("https://second.test").unwrap();
     model
-        .paint_view(second, generation, 320, 152, &vec![92; 320 * 152 * 4])
+        .paint_view(second, generation, 320, 160, &vec![92; 320 * 160 * 4])
         .unwrap();
-    assert_eq!(pixel(&model.compose(), 0, 88), [92; 4]);
+    assert_eq!(pixel(&model.compose(), 0, 80), [92; 4]);
     model.activate(first).unwrap();
-    assert_eq!(pixel(&model.compose(), 0, 88), [31; 4]);
+    assert_eq!(pixel(&model.compose(), 0, 80), [31; 4]);
     model.close_tab(second).unwrap();
     assert!(
         model
-            .paint_view(second, generation, 320, 152, &vec![92; 320 * 152 * 4])
+            .paint_view(second, generation, 320, 160, &vec![92; 320 * 160 * 4])
             .is_err()
     );
     assert!(model.paint_popup(second, generation, (0, 0), 1, 1, &[1; 4]).is_err());
@@ -84,10 +84,10 @@ fn resize_rejects_old_frames_even_after_returning_to_the_old_dimensions() {
     let id = model.active_id();
     let old = model.generation();
     model.resize(640, 480).unwrap();
-    assert!(model.paint_view(id, old, 320, 152, &vec![1; 320 * 152 * 4]).is_err());
+    assert!(model.paint_view(id, old, 320, 160, &vec![1; 320 * 160 * 4]).is_err());
     model.resize(320, 240).unwrap();
-    assert!(model.paint_view(id, old, 320, 152, &vec![1; 320 * 152 * 4]).is_err());
-    assert!(model.paint_view(id, model.generation(), 320, 152, &[1; 4]).is_err());
+    assert!(model.paint_view(id, old, 320, 160, &vec![1; 320 * 160 * 4]).is_err());
+    assert!(model.paint_view(id, model.generation(), 320, 160, &[1; 4]).is_err());
     assert!(
         model
             .paint_popup(id, model.generation(), (0, 0), 2, 2, &[1; 4])
@@ -202,7 +202,7 @@ fn mouse_hit_regions_and_shortcuts_route_to_the_right_tab() {
     // oracle: mutant routing shell clicks into browser content or the wrong tab.
     let mut model = model();
     let first = model.active_id();
-    assert_eq!(CHROME_HEIGHT, 88);
+    assert_eq!(CHROME_HEIGHT, 80);
     assert_eq!(model.chrome_height(), CHROME_HEIGHT);
     assert_eq!(model.click(23, 64), Some(Action::Back { id: first }));
     assert_eq!(model.click(59, 64), Some(Action::Forward { id: first }));
@@ -217,11 +217,11 @@ fn mouse_hit_regions_and_shortcuts_route_to_the_right_tab() {
     assert_eq!(model.pointer_button(23, 200, false), None);
     assert_eq!(model.click(200, 64), None);
     assert!(model.address_focused());
-    assert_eq!(model.content_point(23, 88), Some((23, 0)));
-    assert_eq!(model.content_point(320, 88), None);
-    assert_eq!(model.content_point(-1, 88), None);
+    assert_eq!(model.content_point(23, 80), Some((23, 0)));
+    assert_eq!(model.content_point(320, 80), None);
+    assert_eq!(model.content_point(-1, 80), None);
     assert_eq!(model.content_point(i32::MIN, i32::MIN), None);
-    model.click(23, 88);
+    model.click(23, 80);
     assert!(!model.address_focused());
     let second = model.new_tab("about:blank").unwrap();
     // Tabs activate as they are pressed.
@@ -248,19 +248,19 @@ fn popup_never_overwrites_chrome_and_restores_the_latest_view() {
     let mut model = model();
     let id = model.active_id();
     let generation = model.generation();
-    let chrome = model.compose()[..320 * 88 * 4].to_vec();
+    let chrome = model.compose()[..320 * 80 * 4].to_vec();
     let mut popup = [1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255];
     model.paint_popup(id, generation, (-1, -1), 2, 2, &popup).unwrap();
     popup.fill(99);
     model
-        .paint_view(id, generation, 320, 152, &vec![53; 320 * 152 * 4])
+        .paint_view(id, generation, 320, 160, &vec![53; 320 * 160 * 4])
         .unwrap();
     let frame = model.compose();
-    assert_eq!(&frame[..320 * 88 * 4], chrome);
-    assert_eq!(pixel(&frame, 0, 88), [10, 11, 12, 255]);
-    assert_eq!(pixel(&frame, 1, 88), [53; 4]);
+    assert_eq!(&frame[..320 * 80 * 4], chrome);
+    assert_eq!(pixel(&frame, 0, 80), [10, 11, 12, 255]);
+    assert_eq!(pixel(&frame, 1, 80), [53; 4]);
     model.hide_popup(id).unwrap();
-    assert_eq!(pixel(&model.compose(), 0, 88), [53; 4]);
+    assert_eq!(pixel(&model.compose(), 0, 80), [53; 4]);
 }
 
 #[test]
@@ -270,17 +270,17 @@ fn rejected_paints_preserve_the_current_view_and_popup() {
     let id = model.active_id();
     let generation = model.generation();
     model
-        .paint_view(id, generation, 320, 152, &vec![26; 320 * 152 * 4])
+        .paint_view(id, generation, 320, 160, &vec![26; 320 * 160 * 4])
         .unwrap();
     model
         .paint_popup(id, generation, (0, 0), 1, 1, &[1, 2, 3, 255])
         .unwrap();
     assert!(
         model
-            .paint_view(id, generation, 160, 304, &vec![42; 320 * 152 * 4])
+            .paint_view(id, generation, 160, 320, &vec![42; 320 * 160 * 4])
             .is_err()
     );
-    assert!(model.paint_view(id, generation, 320, 152, &[42; 4]).is_err());
+    assert!(model.paint_view(id, generation, 320, 160, &[42; 4]).is_err());
     assert!(
         model
             .paint_popup(id, generation, (0, 0), u32::MAX, u32::MAX, &[])
@@ -288,8 +288,8 @@ fn rejected_paints_preserve_the_current_view_and_popup() {
     );
     assert!(model.paint_popup(id, generation, (0, 0), 0, 0, &[]).is_err());
     let frame = model.compose();
-    assert_eq!(pixel(&frame, 0, 88), [1, 2, 3, 255]);
-    assert_eq!(pixel(&frame, 1, 88), [26; 4]);
+    assert_eq!(pixel(&frame, 0, 80), [1, 2, 3, 255]);
+    assert_eq!(pixel(&frame, 1, 80), [26; 4]);
 }
 
 #[test]
@@ -377,7 +377,7 @@ fn address_clicks_select_everything_then_place_the_caret() {
     model.key(Key::Escape, Modifiers::default());
     assert_eq!(model.click(200, 64), None);
     // The text starts after the field's padding and site icon; a click at its left edge puts the caret first.
-    assert_eq!(model.click(160, 64), None);
+    assert_eq!(model.click(156, 64), None);
     model.text("x");
     assert_eq!(model.address(), "xhttps://example.test/");
     // Pressing content blurs the field and restores the address.
@@ -395,18 +395,18 @@ fn the_desktop_scale_factor_scales_the_chrome_within_the_desktop() {
     let generation = model.generation();
     assert!(model.set_scale(1.5).unwrap());
     assert!(generation < model.generation());
-    assert_eq!(model.chrome_height(), 132);
-    assert_eq!(model.content_dimensions(), (1280, 800 - 132));
-    assert_eq!(model.content_point(0, 132), Some((0, 0)));
+    assert_eq!(model.chrome_height(), 120);
+    assert_eq!(model.content_dimensions(), (1280, 800 - 120));
+    assert_eq!(model.content_point(0, 120), Some((0, 0)));
     assert!(!model.set_scale(1.5).unwrap());
     // Back, scaled from (23, 64).
     assert_eq!(model.click(35, 96), Some(Action::Back { id }));
     assert_eq!(model.compose().len(), 1280 * 800 * 4);
     // A short desktop keeps at least half its height for content.
     model.resize(640, 240).unwrap();
-    assert_eq!(model.chrome_scale(), 1.0);
+    assert_eq!(model.chrome_scale(), 120.0 / (80.0 + 36.0));
     model.resize(1280, 800).unwrap();
-    assert_eq!(model.chrome_height(), 132);
+    assert_eq!(model.chrome_height(), 120);
     assert!(model.set_scale(f64::NAN).unwrap());
     assert_eq!(model.chrome_height(), CHROME_HEIGHT);
 }
@@ -423,8 +423,8 @@ fn runtime_system_font_draws_text_only_in_chrome() {
     let font = std::fs::read("/System/Library/Fonts/Supplemental/Arial.ttf").unwrap();
     model.set_font(font).unwrap();
     let with_font = model.compose();
-    assert_ne!(&with_font[..320 * 88 * 4], &without_font[..320 * 88 * 4]);
-    assert_eq!(&with_font[320 * 88 * 4..], &without_font[320 * 88 * 4..]);
+    assert_ne!(&with_font[..320 * 80 * 4], &without_font[..320 * 80 * 4]);
+    assert_eq!(&with_font[320 * 80 * 4..], &without_font[320 * 80 * 4..]);
     assert!(model.set_font(vec![0; 16]).is_err());
     assert_eq!(model.compose(), with_font);
 }
@@ -461,7 +461,7 @@ fn incremental_composition_matches_a_full_composition_and_reports_only_what_chan
     let generation = model.generation();
     let paint = vec![9; 30 * 5 * 4];
     model
-        .paint_view_rects(first, generation, 320, 152, &[Rect::new(10, 20, 30, 5)], &paint)
+        .paint_view_rects(first, generation, 320, 160, &[Rect::new(10, 20, 30, 5)], &paint)
         .unwrap();
     assert_eq!(
         compose_checked(&mut model, &mut frame),
@@ -469,11 +469,11 @@ fn incremental_composition_matches_a_full_composition_and_reports_only_what_chan
     );
 
     model
-        .paint_popup(first, generation, (300, 140), 40, 30, &vec![5; 40 * 30 * 4])
+        .paint_popup(first, generation, (300, 148), 40, 30, &vec![5; 40 * 30 * 4])
         .unwrap();
     assert_eq!(
         compose_checked(&mut model, &mut frame),
-        [Rect::new(300, 140 + CHROME_HEIGHT, 20, 12)]
+        [Rect::new(300, 148 + CHROME_HEIGHT, 20, 12)]
     );
     model
         .paint_popup(first, generation, (-5, 3), 10, 10, &[6; 400])
