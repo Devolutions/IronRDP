@@ -1,7 +1,7 @@
 //! Software rendering of MS-RDPEGDI drawing orders.
 //!
-//! The renderer keeps the caches the orders refer to (bitmaps, glyphs, glyph fragments, brushes
-//! and offscreen bitmaps), sized by [`ClientCacheLimits::DEFAULT`], which is what the connector
+//! The renderer keeps the caches the orders refer to (bitmaps, color tables, glyphs, glyph
+//! fragments, brushes and offscreen bitmaps), sized by [`ClientCacheLimits::DEFAULT`], which is what the connector
 //! advertises.
 //! It draws into the [`DecodedImage`] or into the current offscreen bitmap.
 //!
@@ -27,7 +27,7 @@ use ironrdp_pdu::orders::{
 use ironrdp_pdu::window::WindowingOrder;
 use tracing::{debug, trace, warn};
 
-use self::bitmap::BitmapData;
+use self::bitmap::{BitmapData, CachedBitmap};
 use self::raster::{Canvas, Pattern, Rect, Source, Surface};
 use crate::image::DecodedImage;
 use crate::{SessionError, SessionErrorExt as _, SessionResult};
@@ -51,6 +51,11 @@ pub(crate) struct OrdersOutput {
 
 /// `cacheId` value of a MemBlt or Mem3Blt order whose source is an offscreen bitmap.
 const OFFSCREEN_SOURCE: u8 = 0xFF;
+/// The number of color tables a client keeps ([MS-RDPEGDI] 3.1.1.1.3: "a color table cache with entries for six
+/// palettes is implied when palettized color is being used").
+///
+/// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
+const COLOR_TABLE_CACHE_ENTRIES: usize = 6;
 /// flAccel flags of the text orders ([MS-RDPEGDI] 2.2.2.2.1.1.2.13).
 ///
 /// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
@@ -85,9 +90,10 @@ pub(crate) struct OrderRenderer {
     decoder: OrderDecoder,
     color_depth: u32,
     planar: BitmapStreamDecoder,
-    bitmaps: [Vec<Option<Surface>>; 3],
+    bitmaps: [Vec<Option<CachedBitmap>>; 3],
     /// The last bitmap each cache received with CBR2_DO_NOT_CACHE, drawn from the waiting list index.
-    waiting_bitmaps: [Option<Surface>; 3],
+    waiting_bitmaps: [Option<CachedBitmap>; 3],
+    color_tables: [Option<Box<[[u8; 3]; 256]>>; COLOR_TABLE_CACHE_ENTRIES],
     glyphs: Vec<Vec<Option<Glyph>>>,
     fragments: Vec<Option<Vec<u8>>>,
     mono_brushes: Vec<Option<[u8; 8]>>,
@@ -110,13 +116,15 @@ impl core::fmt::Debug for OrderRenderer {
 impl OrderRenderer {
     pub(crate) fn new(config: DrawingOrdersConfig) -> Self {
         let limits = ClientCacheLimits::DEFAULT;
-        let slots = |count: u16| -> Vec<Option<Surface>> { vec![None; usize::from(count)] };
         Self {
             decoder: OrderDecoder::new(),
             color_depth: config.color_depth,
             planar: BitmapStreamDecoder::default(),
-            bitmaps: limits.bitmap_cache_entries.map(slots),
+            bitmaps: limits
+                .bitmap_cache_entries
+                .map(|count| core::iter::repeat_with(|| None).take(usize::from(count)).collect()),
             waiting_bitmaps: Default::default(),
+            color_tables: Default::default(),
             glyphs: limits
                 .glyph_caches
                 .iter()
@@ -125,7 +133,7 @@ impl OrderRenderer {
             fragments: vec![None; usize::from(limits.fragment_cache.0)],
             mono_brushes: vec![None; usize::from(limits.brush_cache_entries)],
             color_brushes: vec![None; usize::from(limits.brush_cache_entries)],
-            offscreen: slots(limits.offscreen_cache.1),
+            offscreen: vec![None; usize::from(limits.offscreen_cache.1)],
             offscreen_bytes: 0,
             target: None,
         }
@@ -265,9 +273,12 @@ impl OrderRenderer {
                 // Revision 3 is never advertised.
                 debug!("Ignoring Cache Bitmap Revision 3 order");
             }
-            SecondaryOrder::CacheColorTable(_) => {
-                // 8 bpp bitmaps are decoded with the session palette when cached.
-                trace!("Ignoring Cache Color Table order");
+            SecondaryOrder::CacheColorTable(table) => {
+                let colors = <[[u8; 3]; 256]>::try_from(table.colors.as_slice()).ok();
+                match (self.color_tables.get_mut(usize::from(table.cache_index)), colors) {
+                    (Some(slot), Some(colors)) => *slot = Some(Box::new(colors)),
+                    _ => warn!(cache_index = table.cache_index, "Invalid color table"),
+                }
             }
             SecondaryOrder::CacheGlyph(cache) => {
                 let Some(glyphs) = self.glyphs.get_mut(usize::from(cache.cache_id)) else {
@@ -520,7 +531,7 @@ impl OrderRenderer {
                     format,
                     clip,
                     dst,
-                    (o.bitmap_cache_id(), o.cache_index),
+                    (o.bitmap_cache_id(), o.color_table_index(), o.cache_index),
                     (o.src_x, o.src_y),
                     None,
                     o.rop,
@@ -536,7 +547,7 @@ impl OrderRenderer {
                     format,
                     clip,
                     dst,
-                    (o.bitmap_cache_id(), o.cache_index),
+                    (o.bitmap_cache_id(), o.color_table_index(), o.cache_index),
                     (o.src_x, o.src_y),
                     Some(&pattern),
                     o.rop,
@@ -575,6 +586,13 @@ impl OrderRenderer {
         }
     }
 
+    /// Draws a cached or offscreen bitmap.
+    ///
+    /// A cached 8 bpp bitmap takes its colors from the color table the order selects ([MS-RDPEGDI] 2.2.2.2.1.1.2.9:
+    /// "The high byte contains the index of the color table entry to use"), once a Cache Color Table order has
+    /// stored one there, and from the session palette otherwise.
+    ///
+    /// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
     #[expect(clippy::too_many_arguments, reason = "one argument per blit operand")]
     fn mem_blt(
         &self,
@@ -582,20 +600,35 @@ impl OrderRenderer {
         format: PixelFormat,
         clip: &Rect,
         dst: Rect,
-        (cache_id, cache_index): (u8, u16),
+        (cache_id, color_table, cache_index): (u8, u8, u16),
         (src_x, src_y): (i32, i32),
         pattern: Option<&Pattern>,
         rop: u8,
     ) -> SessionResult<Rect> {
+        let recolored;
         let surface = if cache_id == OFFSCREEN_SOURCE {
             self.offscreen.get(usize::from(cache_index)).and_then(Option::as_ref)
-        } else if cache_index == BITMAP_CACHE_WAITING_LIST_INDEX {
-            self.waiting_bitmaps.get(usize::from(cache_id)).and_then(Option::as_ref)
         } else {
-            self.bitmaps
-                .get(usize::from(cache_id))
-                .and_then(|cache| cache.get(usize::from(cache_index)))
-                .and_then(Option::as_ref)
+            let cached = if cache_index == BITMAP_CACHE_WAITING_LIST_INDEX {
+                self.waiting_bitmaps.get(usize::from(cache_id)).and_then(Option::as_ref)
+            } else {
+                self.bitmaps
+                    .get(usize::from(cache_id))
+                    .and_then(|cache| cache.get(usize::from(cache_index)))
+                    .and_then(Option::as_ref)
+            };
+            let table = self
+                .color_tables
+                .get(usize::from(color_table))
+                .and_then(Option::as_deref);
+            match (cached, table) {
+                (Some(bitmap), Some(table)) => {
+                    recolored = bitmap.with_color_table(format, table);
+                    Some(recolored.as_ref().unwrap_or(&bitmap.surface))
+                }
+                (cached, None) => cached.map(|bitmap| &bitmap.surface),
+                (None, Some(_)) => None,
+            }
         };
         let Some(surface) = surface else {
             if cache_id == OFFSCREEN_SOURCE && self.target == Some(cache_index) {
