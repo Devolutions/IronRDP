@@ -34,7 +34,7 @@ use ironrdp_pdu::gcc::ChannelName;
 use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_pdu::rdp::capability_sets::{
     BitmapCodecs, CapabilitySet, CmdFlags, Codec, CodecProperty, EntropyBits, GeneralExtraFlags,
-    LargePointerSupportFlags, RemoteFxContainer,
+    LargePointerSupportFlags, RemoteFxContainer, RfxICapFlags,
 };
 pub use ironrdp_pdu::rdp::client_info::Credentials;
 use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
@@ -1055,10 +1055,17 @@ pub fn pick_remotefx_entropy_coder(
 /// Picks the RemoteFX codec, its codec id and entropy coder out of the client's
 /// [2.2.7.2.10.1.1] Bitmap Codec (TS_BITMAPCODEC) list.
 ///
-/// `CODEC_GUID_REMOTEFX` wins over `CODEC_GUID_IMAGE_REMOTEFX` whatever the order of the
+/// `CODEC_GUID_IMAGE_REMOTEFX` wins over `CODEC_GUID_REMOTEFX` whatever the order of the
 /// client's list, so that the choice, and with it the surface command that carries the data,
 /// does not depend on that order. Each codec is a candidate only when the server enables it.
+/// Image mode makes every frame self-contained: Windows App's msrdc 1.2.7430, which offers both,
+/// disconnects on the second video-mode frame, and decodes image-mode frames as mstsc does.
 ///
+/// The server sends `CODEC_GUID_REMOTEFX` in video mode, so it only takes that codec's
+/// capabilities without `CODEC_MODE`: with the flag, [2.2.1.1.1.1.1] makes the codec operate in
+/// image mode, which `CODEC_GUID_IMAGE_REMOTEFX` carries instead.
+///
+/// [2.2.1.1.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/02ff8a2d-ba59-430d-917e-48ee90a6bc76
 /// [2.2.7.2.10.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/86507fed-a0ee-4242-b802-237534a8f65e
 #[cfg_attr(feature = "__test", visibility::make(pub))]
 fn pick_remotefx_codec(
@@ -1076,14 +1083,22 @@ fn pick_remotefx_codec(
                 }
                 _ => return None,
             };
-            let offered = caps.caps_data.0.0.iter().map(|icap| icap.entropy_bits);
+            let offered = caps
+                .caps_data
+                .0
+                .0
+                .iter()
+                .filter(|icap| {
+                    wanted == RemoteFxCodec::ImageRemoteFx || !icap.flags.contains(RfxICapFlags::CODEC_MODE)
+                })
+                .map(|icap| icap.entropy_bits);
             pick_remotefx_entropy_coder(preferred, offered).map(|entropy_bits| (entropy_bits, codec.id, wanted))
         })
     };
 
     [
-        (RemoteFxCodec::RemoteFx, remote_fx),
         (RemoteFxCodec::ImageRemoteFx, image_remote_fx),
+        (RemoteFxCodec::RemoteFx, remote_fx),
     ]
     .into_iter()
     .filter(|&(_, enabled)| enabled)

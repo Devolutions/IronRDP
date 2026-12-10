@@ -3,7 +3,7 @@ use core::num::NonZeroU16;
 
 use ironrdp_acceptor::DesktopSize;
 use ironrdp_graphics::diff::{Rect, find_different_rects_sub};
-use ironrdp_pdu::codecs::rfx::Quant;
+use ironrdp_pdu::codecs::rfx::{OperatingMode, Quant};
 use ironrdp_pdu::encode_vec;
 use ironrdp_pdu::fast_path::UpdateCode;
 use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
@@ -165,7 +165,14 @@ impl UpdateEncoder {
                     ..
                 } => {
                     let command = codec.surface_bits_command(surface_flags);
-                    BitmapUpdater::RemoteFx(RemoteFxHandler::new(algo, remotefx_quant, id, desktop_size, command))
+                    BitmapUpdater::RemoteFx(RemoteFxHandler::new(
+                        algo,
+                        remotefx_quant,
+                        id,
+                        desktop_size,
+                        codec.operating_mode(),
+                        command,
+                    ))
                 }
                 // NSCodec is the lowest-priority codec because it predates
                 // RemoteFX and produces larger output. It's relevant mainly
@@ -937,6 +944,21 @@ impl RemoteFxCodec {
     ///
     /// [3.1.8.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/028ed301-385c-4b17-84ec-0a158a22c1b2
     /// [2.2.7.2.9]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/aa953018-c0a8-4761-bb12-86586c2cd56a
+    /// The operational mode this codec runs in.
+    ///
+    /// [2.2.1.1.1.1.1] makes the codec operate in image mode only when the client's capability
+    /// sets `CODEC_MODE`, as every `CODEC_GUID_IMAGE_REMOTEFX` capability does, and in video mode
+    /// otherwise; `pick_remotefx_codec` only picks `CODEC_GUID_REMOTEFX` for a capability without
+    /// `CODEC_MODE`.
+    ///
+    /// [2.2.1.1.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/02ff8a2d-ba59-430d-917e-48ee90a6bc76
+    fn operating_mode(self) -> OperatingMode {
+        match self {
+            Self::RemoteFx => OperatingMode::empty(),
+            Self::ImageRemoteFx => OperatingMode::IMAGE_MODE,
+        }
+    }
+
     fn surface_bits_command(self, surface_flags: CmdFlags) -> SurfaceBitsCommand {
         match self {
             Self::RemoteFx if surface_flags.contains(CmdFlags::STREAM_SURFACE_BITS) => SurfaceBitsCommand::Stream,
@@ -964,7 +986,9 @@ enum SurfaceBitsCommand {
 struct RemoteFxHandler {
     remotefx: RfxEncoder,
     codec_id: u8,
-    desktop_size: Option<DesktopSize>,
+    desktop_size: DesktopSize,
+    /// Whether the next frame starts a stream, which the encode headers begin.
+    headers_due: bool,
     command: SurfaceBitsCommand,
     buffer: Vec<u8>,
 }
@@ -975,11 +999,13 @@ impl RemoteFxHandler {
         quant: Quant,
         codec_id: u8,
         desktop_size: DesktopSize,
+        mode: OperatingMode,
         command: SurfaceBitsCommand,
     ) -> Self {
         Self {
-            remotefx: RfxEncoder::new(algo, quant),
-            desktop_size: Some(desktop_size),
+            remotefx: RfxEncoder::new(algo, quant, mode),
+            desktop_size,
+            headers_due: true,
             codec_id,
             command,
             buffer: Vec::new(),
@@ -987,7 +1013,8 @@ impl RemoteFxHandler {
     }
 
     fn set_desktop_size(&mut self, size: DesktopSize) {
-        self.desktop_size = Some(size);
+        self.desktop_size = size;
+        self.headers_due = true;
     }
 }
 
@@ -999,7 +1026,12 @@ impl BitmapUpdateHandler for RemoteFxHandler {
         if self.buffer.len() < min_len {
             self.buffer.resize(min_len, 0);
         }
-        let desktop_size = self.desktop_size.take();
+        // [3.1.8.3.1]: image mode precedes every frame with the encode headers; video mode sends them
+        // at the start of the stream, here also after a resize changes the channel's size.
+        //
+        // [3.1.8.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/028ed301-385c-4b17-84ec-0a158a22c1b2
+        let desktop_size = (self.headers_due || self.remotefx.is_image_mode()).then_some(self.desktop_size);
+        self.headers_due = false;
         let len = loop {
             match self.remotefx.encode(bitmap, self.buffer.as_mut_slice(), desktop_size) {
                 Err(e) => match e.kind() {
