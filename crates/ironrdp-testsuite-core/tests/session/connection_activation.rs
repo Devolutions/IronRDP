@@ -316,6 +316,86 @@ fn none_error_info_during_capabilities_exchange_is_skipped() {
     );
 }
 
+/// The capability sets of the Confirm Active PDU the client answers the Demand Active PDU with.
+fn confirm_active_capabilities(drawing_orders: bool) -> Vec<CapabilitySet> {
+    use ironrdp_connector::BitmapConfig;
+    use ironrdp_pdu::mcs::SendDataRequest;
+    use ironrdp_pdu::rdp::capability_sets::BitmapCodecs;
+
+    let mut config = test_config();
+    config.bitmap = Some(BitmapConfig {
+        color_depth: 16,
+        lossy_compression: false,
+        codecs: BitmapCodecs(Vec::new()),
+        drawing_orders,
+    });
+    let mut sequence = ConnectionActivationSequence::new(config, IO_CHANNEL_ID, USER_CHANNEL_ID);
+    let mut output = WriteBuf::new();
+    let frame = encode_server_share_control(ShareControlPdu::ServerDemandActive(SERVER_DEMAND_ACTIVE.clone()));
+    sequence.step(&frame, None, &mut output).unwrap();
+
+    let request = decode::<X224<SendDataRequest<'_>>>(output.filled()).unwrap().0;
+    let header = decode::<ShareControlHeader>(&request.user_data).unwrap();
+    let ShareControlPdu::ClientConfirmActive(confirm) = header.share_control_pdu else {
+        panic!("expected a Confirm Active PDU");
+    };
+    confirm.pdu.capability_sets
+}
+
+// oracle: spec MS-RDPBCGR §2.2.7.1.3 (orderSupport), §2.2.7.1.4.2 (Revision 2 Bitmap Cache), §2.2.7.1.8 (glyph
+// support level) and §2.2.7.1.9 (Offscreen Bitmap Cache); mutant guard against advertising orders the session does
+// not render
+#[test]
+fn confirm_active_advertises_drawing_orders_only_when_enabled() {
+    use ironrdp_pdu::rdp::capability_sets::{CacheFlags, GlyphSupportLevel, OrderSupportIndex};
+
+    let disabled = confirm_active_capabilities(false);
+    let enabled = confirm_active_capabilities(true);
+
+    let find_order = |sets: &[CapabilitySet]| {
+        sets.iter()
+            .find_map(|set| match set {
+                CapabilitySet::Order(order) => Some(order.clone()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert!(!find_order(&disabled).get_support_flag(OrderSupportIndex::MemBlt));
+    let mut order = find_order(&enabled);
+    for index in [
+        OrderSupportIndex::PatBlt,
+        OrderSupportIndex::MemBlt,
+        OrderSupportIndex::Index,
+        OrderSupportIndex::FastGlyph,
+    ] {
+        assert!(order.get_support_flag(index));
+    }
+    // Orders the session cannot render stay off.
+    assert!(!order.get_support_flag(OrderSupportIndex::EllipseSC));
+
+    assert!(disabled.iter().any(|set| matches!(set, CapabilitySet::BitmapCache(_))));
+    assert!(
+        !disabled
+            .iter()
+            .any(|set| matches!(set, CapabilitySet::BitmapCacheRev2(_)))
+    );
+    // The session draws waiting list bitmaps, so the client may allow them.
+    assert!(enabled.iter().any(|set| matches!(
+        set,
+        CapabilitySet::BitmapCacheRev2(rev2)
+            if rev2.num_cell_caches == 3 && rev2.cache_flags.contains(CacheFlags::ALLOW_CACHE_WAITING_LIST_FLAG)
+    )));
+    assert!(!enabled.iter().any(|set| matches!(set, CapabilitySet::BitmapCache(_))));
+    assert!(enabled.iter().any(|set| matches!(
+        set,
+        CapabilitySet::GlyphCache(glyphs) if glyphs.glyph_support_level == GlyphSupportLevel::Full
+    )));
+    assert!(enabled.iter().any(|set| matches!(
+        set,
+        CapabilitySet::OffscreenBitmapCache(offscreen) if offscreen.is_supported
+    )));
+}
+
 #[test]
 fn demand_active_after_deactivate_all_transitions_to_connection_finalization() {
     let config = test_config();
