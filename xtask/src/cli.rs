@@ -35,6 +35,13 @@ TASKS:
   clean                   Clean workspace
   pr check-message [--event-file <PATH>]
                           Validate a pull request title and body from a GitHub event
+  release install         Install the tools release prepare needs (git-cliff, cargo-semver-checks)
+  release prepare [--pr-body <PATH>] [--no-semver-checks]
+                          Bump the versions, requirements, lockfiles and changelogs of the
+                          crates to release, optionally writing the release PR description
+  release publish [--dry-run]
+                          Publish the releasable crates whose version has no tag yet, tag
+                          them, and create their GitHub Releases
   release check-public-deps [--fix]
                           Require a breaking release for released crates whose public
                           dependencies take one, applying the bumps with --fix
@@ -125,6 +132,14 @@ pub enum Action {
     Clean,
     PrCheckMessage {
         event_file: Option<std::path::PathBuf>,
+    },
+    ReleaseInstall,
+    ReleasePrepare {
+        pr_body: Option<std::path::PathBuf>,
+        semver_checks: bool,
+    },
+    ReleasePublish {
+        dry_run: bool,
     },
     ReleaseCheckPublicDeps {
         fix: bool,
@@ -228,6 +243,14 @@ pub fn parse_args() -> anyhow::Result<Args> {
                 None => Action::ShowHelp,
             },
             Some("release") => match args.subcommand()?.as_deref() {
+                Some("install") => Action::ReleaseInstall,
+                Some("prepare") => Action::ReleasePrepare {
+                    pr_body: args.opt_value_from_str("--pr-body")?,
+                    semver_checks: !args.contains("--no-semver-checks"),
+                },
+                Some("publish") => Action::ReleasePublish {
+                    dry_run: args.contains("--dry-run"),
+                },
                 Some("check-public-deps") => Action::ReleaseCheckPublicDeps {
                     fix: args.contains("--fix"),
                 },

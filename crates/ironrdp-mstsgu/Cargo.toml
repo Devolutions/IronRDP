@@ -123,3 +123,7 @@ tokio-native-tls = "0.3"
 
 [lints]
 workspace = true
+
+[package.metadata.release]
+# ironrdp-tls, which this crate depends on without a default backend, does not compile without one.
+publish-features = ["rustls"]
