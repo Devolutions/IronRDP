@@ -7,6 +7,7 @@ description: Review and correct an IronRDP crate release PR before publishing. U
 Apply fixes as commits on top of the generated one; the daily regeneration leaves the branch alone while it carries them, and only a dispatch with `force` discards them.
 Source, README, MSRV, toolchain, and CI changes belong on the repository's default branch first; dispatch the workflow with `force` to regenerate the release PR with them.
 Resolve the PR's actual base branch rather than assuming `main` or `master`.
+To preview a release locally, run `cargo xtask release prepare --no-semver-checks`, which plans the same crates in a fraction of the time but cannot raise a version for an API break; the workflow always runs the checks.
 
 A crate is released when, since its last `<name>-v<version>` tag, a commit touching its directory has type `feat`, `docs`, `fix`, `build` or `perf` or is marked breaking, or a workspace value it inherits outside dev-dependencies changed.
 Other commit types, such as `chore`, `style`, `refactor`, `test` and `ci`, do not release a crate on their own, since they do not change what its users get.

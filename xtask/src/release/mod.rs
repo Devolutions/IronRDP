@@ -378,57 +378,17 @@ fn set_changelog_version(changelog: &str, name: &str, bump: &Bump) -> Option<Str
     changelog.contains(&old).then(|| changelog.replacen(&old, &new, 1))
 }
 
-/// Whether a dependency requirement, such as `^0.11` from `cargo metadata`, accepts `version`.
+/// Whether a dependency requirement, such as `^0.11` from `cargo metadata`, accepts `version`,
+/// by the matching Cargo applies, as described in [Specifying Dependencies].
 ///
-/// Returns `None` for a requirement other than a single caret, tilde or exact comparator, as described in [Specifying Dependencies].
+/// Returns `None` for a requirement that does not parse.
 ///
 /// [Specifying Dependencies]: https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html
 fn requirement_accepts(requirement: &str, version: Version) -> Option<bool> {
-    let requirement = requirement.trim();
-    let (operator, rest) = match requirement.chars().next()? {
-        operator @ ('^' | '~' | '=') => (operator, requirement.get(1..)?.trim_start()),
-        _ => ('^', requirement),
-    };
+    let requirement = semver::VersionReq::parse(requirement).ok()?;
+    let version = semver::Version::new(version.major, version.minor, version.patch);
 
-    let components = rest
-        .split('.')
-        .map(|component| component.parse::<u64>().ok())
-        .collect::<Option<Vec<u64>>>()?;
-
-    let (major, minor, patch) = match components.as_slice() {
-        [major] => (*major, None, None),
-        [major, minor] => (*major, Some(*minor), None),
-        [major, minor, patch] => (*major, Some(*minor), Some(*patch)),
-        _ => return None,
-    };
-
-    let lower = Version {
-        major,
-        minor: minor.unwrap_or(0),
-        patch: patch.unwrap_or(0),
-    };
-
-    let upper = match (operator, minor, patch) {
-        ('=', Some(_), Some(_)) => return Some(version == lower),
-        ('^', Some(_), Some(_)) => lower.next_breaking(),
-        ('^', Some(minor), None) if major == 0 => Version {
-            major: 0,
-            minor: minor + 1,
-            patch: 0,
-        },
-        ('~' | '=', Some(minor), _) => Version {
-            major,
-            minor: minor + 1,
-            patch: 0,
-        },
-        _ => Version {
-            major: major + 1,
-            minor: 0,
-            patch: 0,
-        },
-    };
-
-    Some(lower <= version && version < upper)
+    Some(requirement.matches(&version))
 }
 
 struct Package {
@@ -565,11 +525,7 @@ fn release_state<'a>(sh: &Shell, packages: &'a [Package]) -> anyhow::Result<Rele
         published.insert(package.name.clone(), registry::published_versions(sh, &package.name)?);
     }
 
-    let latest: BTreeMap<String, Version> = published
-        .iter()
-        .filter_map(|(name, versions)| Some((name.clone(), *versions.last()?)))
-        .collect();
-    let statuses = statuses(&order, &tags, &latest);
+    let statuses = statuses(&order, &tags, &published);
 
     Ok(ReleaseState {
         order,
@@ -578,7 +534,7 @@ fn release_state<'a>(sh: &Shell, packages: &'a [Package]) -> anyhow::Result<Rele
     })
 }
 
-/// Decides which publishable crates can be released, from their latest `<name>-v<version>` tags and their latest versions on crates.io.
+/// Decides which publishable crates can be released, from their latest `<name>-v<version>` tags and their versions on crates.io.
 ///
 /// Trusted publishing cannot create a crate, so a crate crates.io does not hold is held until it is published manually once.
 /// A published crate without a tag is held too, since its tag marks where the history of its next release starts.
@@ -586,7 +542,7 @@ fn release_state<'a>(sh: &Shell, packages: &'a [Package]) -> anyhow::Result<Rele
 fn statuses<'a>(
     order: &[&'a Package],
     tags: &BTreeMap<String, Version>,
-    published: &BTreeMap<String, Version>,
+    published: &BTreeMap<String, BTreeSet<Version>>,
 ) -> BTreeMap<&'a str, Status> {
     let mut statuses = BTreeMap::new();
 
@@ -601,7 +557,9 @@ fn statuses<'a>(
                 Some(Status::Releasable { .. }) => None,
             });
 
-        let status = match (published.get(&package.name), tags.get(&package.name), blocking_dep) {
+        let latest_published = published.get(&package.name).and_then(|versions| versions.last());
+
+        let status = match (latest_published, tags.get(&package.name), blocking_dep) {
             (None, _, _) => Status::Held {
                 reason: format!(
                     "not on crates.io: publish it manually once, then push its `{}` tag at the published commit",
@@ -1082,8 +1040,10 @@ ironrdp-svc = { path = "../ironrdp-svc", version = "0.9" } # public
     #[case::caret_major_zero("^0", "0.9.0", Some(true))]
     #[case::caret_major_zero_reaching_1_0("^0", "1.0.0", Some(false))]
     #[case::caret_0_0_two_components("^0.0", "0.1.0", Some(false))]
-    #[case::comparison(">=1", "2.0.0", None)]
-    #[case::several_comparators("^0.1, <0.1.5", "0.1.2", None)]
+    #[case::comparison(">=1", "2.0.0", Some(true))]
+    #[case::several_comparators("^0.1, <0.1.5", "0.1.2", Some(true))]
+    #[case::several_comparators_upper_bound("^0.1, <0.1.5", "0.1.5", Some(false))]
+    #[case::not_a_requirement("latest", "0.1.0", None)]
     fn requirement_acceptance(#[case] requirement: &str, #[case] version: &str, #[case] expected: Option<bool>) {
         assert_eq!(requirement_accepts(requirement, v(version)), expected);
     }
@@ -1146,6 +1106,14 @@ ironrdp-svc = { path = "../ironrdp-svc", version = "0.9" } # public
             .collect()
     }
 
+    /// crates.io holding exactly the given versions.
+    fn published(entries: &[(&str, &str)]) -> BTreeMap<String, BTreeSet<Version>> {
+        entries
+            .iter()
+            .map(|(name, version)| ((*name).to_owned(), BTreeSet::from([v(version)])))
+            .collect()
+    }
+
     // oracle: spec crates.io trusted publishing, which cannot create a crate, and Cargo Book, Publishing, which needs every dependency on crates.io
     #[test]
     fn unpublished_crates_hold_their_dependants() {
@@ -1155,9 +1123,10 @@ ironrdp-svc = { path = "../ironrdp-svc", version = "0.9" } # public
             package("ironrdp-pdu", true, &[]),
         ];
         let released = versions(&[("ironrdp-agent", "0.1.0"), ("ironrdp-pdu", "0.1.0")]);
+        let on_crates_io = published(&[("ironrdp-agent", "0.1.0"), ("ironrdp-pdu", "0.1.0")]);
 
         let order = topological_order(&packages);
-        let statuses = statuses(&order, &released, &released);
+        let statuses = statuses(&order, &released, &on_crates_io);
         let held = held(&statuses);
 
         assert_eq!(
@@ -1177,7 +1146,7 @@ ironrdp-svc = { path = "../ironrdp-svc", version = "0.9" } # public
             package("ironrdp-published", true, &[]),
         ];
         let tags = versions(&[("ironrdp-tagged", "0.1.0")]);
-        let published = versions(&[("ironrdp-published", "0.2.0")]);
+        let published = published(&[("ironrdp-published", "0.2.0")]);
 
         let order = topological_order(&packages);
         let statuses = statuses(&order, &tags, &published);
@@ -1197,9 +1166,10 @@ ironrdp-svc = { path = "../ironrdp-svc", version = "0.9" } # public
             package("ironrdp-internal", false, &[]),
         ];
         let released = versions(&[("ironrdp-a", "0.1.0")]);
+        let on_crates_io = published(&[("ironrdp-a", "0.1.0")]);
 
         let order = topological_order(&packages);
-        let statuses = statuses(&order, &released, &released);
+        let statuses = statuses(&order, &released, &on_crates_io);
         let held = held(&statuses);
 
         assert_eq!(held.keys().copied().collect::<Vec<_>>(), ["ironrdp-a"]);

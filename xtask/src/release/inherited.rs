@@ -112,7 +112,7 @@ expect-test.workspace = true
         );
     }
 
-    // oracle: spec Cargo Book, Publishing, which drops dev-dependencies that are not needed from the registry, and mutant reporting values the crate does not inherit
+    // oracle: spec Cargo Book, Specifying Dependencies §Development dependencies, which are not propagated to dependants; mutant reporting values the crate does not inherit
     #[test]
     fn dev_dependencies_and_values_not_inherited_are_ignored() {
         let then = table("[workspace.package]\nhomepage = \"a\"\n[workspace.dependencies]\nexpect-test = \"1.4\"\n");

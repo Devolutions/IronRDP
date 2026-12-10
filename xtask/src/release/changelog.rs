@@ -135,10 +135,7 @@ pub(super) fn remove_section(changelog: &str, version: Version) -> String {
         return changelog.to_owned();
     };
 
-    let end = lines[start + 1..]
-        .iter()
-        .position(|line| line.starts_with("## ["))
-        .map_or(lines.len(), |offset| start + 1 + offset);
+    let end = release_end(&lines, start);
     let mut out = [&lines[..start], &lines[end..]].concat().join("\n");
     out.push('\n');
 
@@ -148,13 +145,19 @@ pub(super) fn remove_section(changelog: &str, version: Version) -> String {
 /// Returns the body of the release section of `version`, without its header line.
 pub(super) fn section(changelog: &str, version: Version) -> Option<String> {
     let header = format!("## [[{version}]");
-    let mut lines = changelog.lines().skip_while(|line| !line.starts_with(&header));
-
-    lines.next()?;
-
-    let body: Vec<&str> = lines.take_while(|line| !line.starts_with("## [")).collect();
+    let lines: Vec<&str> = changelog.lines().collect();
+    let start = lines.iter().position(|line| line.starts_with(&header))?;
+    let body = &lines[start + 1..release_end(&lines, start)];
 
     Some(body.join("\n").trim().to_owned())
+}
+
+/// The index of the line ending the release section whose header is at `start`: the next release header, or the end.
+fn release_end(lines: &[&str], start: usize) -> usize {
+    lines[start + 1..]
+        .iter()
+        .position(|line| line.starts_with("## ["))
+        .map_or(lines.len(), |offset| start + 1 + offset)
 }
 
 #[cfg(test)]
@@ -235,7 +238,7 @@ mod tests {
         );
     }
 
-    // oracle: property, the section `insert` writes is the one `section` reads back, including next to a version it prefixes
+    // oracle: property round-trip of `insert` and `section`, including next to a version whose header prefixes the other
     #[rstest]
     #[case::new_changelog(None, "0.1.1")]
     #[case::above_a_release_it_prefixes(Some("# Changelog\n\n\n## [[0.1.10](a)] - 2026-10-23\n\n- Old\n"), "0.1.1")]

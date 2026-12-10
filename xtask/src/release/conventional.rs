@@ -100,7 +100,7 @@ mod tests {
         }
     }
 
-    // oracle: reference .github/skills/release-prep/SKILL.md release rule, which releases feat, docs, fix, build and perf and no other type
+    // oracle: reference `release_commits = "^(feat|docs|fix|build|perf)"` in release-plz.toml at 40bc310e1, the release rule this tool keeps
     #[rstest]
     #[case::feature("feat(pdu): add X", true)]
     #[case::fix("fix: reject Y", true)]

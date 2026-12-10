@@ -536,11 +536,89 @@ mod tests {
         assert_eq!(failed_checks("error: could not compile `ironrdp-tls`"), None);
     }
 
+    fn package(name: &str, deps: &[(&str, &str)]) -> Package {
+        Package {
+            name: name.to_owned(),
+            version: v("0.1.0"),
+            manifest_path: format!("crates/{name}/Cargo.toml").into(),
+            publish: true,
+            deps: deps
+                .iter()
+                .map(|(dep, requirement)| super::super::Dependency {
+                    name: (*dep).to_owned(),
+                    requirement: (*requirement).to_owned(),
+                })
+                .collect(),
+            settings: super::super::Settings::default(),
+        }
+    }
+
+    fn v(value: &str) -> Version {
+        Version::parse(value).expect("valid version")
+    }
+
+    // oracle: spec Cargo Book, Specifying Dependencies, whose requirements decide which dependants must move,
+    // and .agents/skills/public-dependency/SKILL.md, where a public dependency's breaking release breaks its consumer
+    #[test]
+    fn dependants_follow_the_releases_their_requirements_reject() {
+        let packages = [
+            package("ironrdp-pdu", &[]),
+            package("ironrdp-svc", &[("ironrdp-pdu", "^0.1")]),
+            package("ironrdp-session", &[("ironrdp-svc", "^0.1")]),
+            package("ironrdp-cliprdr", &[("ironrdp-pdu", ">=0.1")]),
+            package("ironrdp-held", &[("ironrdp-pdu", "^0.1")]),
+        ];
+        let order: Vec<&Package> = packages.iter().collect();
+        let statuses: BTreeMap<&str, Status> = packages
+            .iter()
+            .map(|package| {
+                let status = if package.name == "ironrdp-held" {
+                    Status::Held {
+                        reason: "held".to_owned(),
+                    }
+                } else {
+                    Status::Releasable { last: v("0.1.0") }
+                };
+                (package.name.as_str(), status)
+            })
+            .collect();
+        let public_deps = BTreeMap::from([("ironrdp-svc", BTreeSet::from(["ironrdp-pdu".to_owned()]))]);
+        let mut planned = BTreeMap::from([(
+            "ironrdp-pdu".to_owned(),
+            Planned {
+                last: v("0.1.0"),
+                next: v("0.2.0"),
+                reasons: Vec::new(),
+                dependency_updates: BTreeSet::new(),
+                inherited_updates: Vec::new(),
+            },
+        )]);
+
+        propagate(&order, &statuses, &public_deps, &mut planned).expect("propagation succeeds");
+
+        let next: BTreeMap<&str, String> = planned
+            .iter()
+            .map(|(name, plan)| (name.as_str(), plan.next.to_string()))
+            .collect();
+        // The public dependency's break breaks `svc`, whose new version `session` then no longer accepts;
+        // `cliprdr` accepts the new `pdu`, and a held crate is never released.
+        assert_eq!(
+            next,
+            BTreeMap::from([
+                ("ironrdp-pdu", "0.2.0".to_owned()),
+                ("ironrdp-session", "0.1.1".to_owned()),
+                ("ironrdp-svc", "0.2.0".to_owned()),
+            ])
+        );
+        assert_eq!(
+            planned["ironrdp-session"].dependency_updates,
+            BTreeSet::from(["ironrdp-svc".to_owned()])
+        );
+    }
+
     // oracle: reference crates/ironrdp-svc/CHANGELOG.md, "Update `ironrdp-pdu` public dependency to 0.11"
     #[test]
     fn dependency_requirement_is_shown_with_the_components_it_needs() {
-        let v = |value| Version::parse(value).expect("valid version");
-
         assert_eq!(requirement_display(v("0.11.0")), "0.11");
         assert_eq!(requirement_display(v("0.0.3")), "0.0.3");
         assert_eq!(requirement_display(v("1.4.2")), "1.4");
