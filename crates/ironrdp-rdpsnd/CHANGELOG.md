@@ -6,6 +6,119 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.11.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-rdpsnd-v0.11.0...ironrdp-rdpsnd-v0.11.1)] - 2026-12-10
+
+### <!-- 1 -->Features
+
+- Bound dynamic channel messages and report RDPSND backpressure ([#2441](https://github.com/Devolutions/IronRDP/issues/2441)) ([e05f890d0a](https://github.com/Devolutions/IronRDP/commit/e05f890d0a6db5121eda2767cb4ca812242461e8)) 
+
+  Cap inbound dynamic virtual channel message reassembly to 64 KiB on
+  `RdpeiServer` and 256 KiB on `GraphicsPipelineServer`, `GfxDvcBridge`,
+  and `RdpeaiServer`, and forward RDPEI channel teardown to
+  `RdpeiHandler::close`.
+  
+  Bound `TouchFrame`, `TouchEventPdu`, `PenFrame`, and `PenEventPdu`
+  preallocation against the remaining payload bytes so a 2-byte count
+  header cannot preallocate more items than the buffer can hold.
+  
+  Add `RdpsndServerHandler::unconfirmed_waves_changed` and invoke it on
+  wave transmission and on the first timestamp-valid `WaveConfirm` so
+  audio producers can track in-flight unconfirmed waves.
+
+- Serve audio output over AUDIO_PLAYBACK_DVC ([#2610](https://github.com/Devolutions/IronRDP/issues/2610)) ([fc998f1c62](https://github.com/Devolutions/IronRDP/commit/fc998f1c621d099c385479fdc2000681f98f989a)) 
+
+  The server sent audio only on the RDPSND static channel. Windows servers
+  try the AUDIO_PLAYBACK_DVC dynamic channel first and fall back to RDPSND
+  when the client cannot create it ([MS-RDPEA] 3.1.3, product behavior
+  note 11), and WSLg's FreeRDP-based server prefers the dynamic channel
+  unless `WESTON_RDP_DISABLE_AUDIO_PLAYBACK_DYNAMIC_VIRTUAL_CHANNEL` is
+  set. A server built on IronRDP could not honour that setting.
+  
+  ## Changes
+  
+  - **Shared stream.** `RdpsndServer::new_dynamic` returns the static
+  processor and a new `RdpsndDvcServer` for AUDIO_PLAYBACK_DVC. They share
+  one protocol core and one handler, since the negotiation, training and
+  Wave PDUs are the same on both channels ([MS-RDPEA] 2.1). The static
+  processor defers its start while the dynamic channel is on offer, and
+  `start_deferred` opens the exchange on RDPSND once the client declines
+  it. Each processor sends only while the negotiation runs on its own
+  channel, so a call on the other one fails instead of advancing the
+  stream's block number.
+  - **Transport choice.** `SoundServerFactory::transport` returns
+  `RdpsndTransport::Static` (the default, unchanged behavior) or
+  `RdpsndTransport::Dynamic`. With `Dynamic`, `ironrdp-server`:
+  - registers the DVC, and routes `ServerEvent::Rdpsnd` to whichever
+  channel negotiated;
+  - falls back to RDPSND when the client declines the DVC, and starts
+  RDPSND right away for a client that did not join DRDYNVC;
+  - withdraws the DVC before offering it to a client that asked for no
+  audio.
+  - **Close events.** The server drops a Close event until RDPSND has
+  negotiated, as it already did for waves and volume changes. Before, a
+  Close could precede the Server Audio Formats and Version PDU, or end the
+  connection for a client that never joined RDPSND.
+  
+  AUDIO_PLAYBACK_LOSSY_DVC is not served: Windows uses it only over a UDP
+  transport with AAC, and the server never moves dynamic channels onto a
+  lossy tunnel. A client that never answers the DVC Create Request gets no
+  audio.
+  
+  ## Tests
+  
+  - End-to-end, an `RdpServer` with a sound factory against IronRDP's
+  client: audio and its Wave Confirm over AUDIO_PLAYBACK_DVC, fallback to
+  RDPSND when the client declines the DVC, RDPSND for a client without
+  DRDYNVC, and RDPSND by default.
+  - Core: the deferred static start, the static channel staying silent
+  once the DVC opens, the handler stopped once when the DVC closes, sends
+  refused on the channel without the stream, and Close dropped before
+  negotiation.
+
+- Decode GSM 6.10 audio ([#2679](https://github.com/Devolutions/IronRDP/issues/2679)) ([d60396edc0](https://github.com/Devolutions/IronRDP/commit/d60396edc089256e4d0c5e9d3358e6bc92f08190)) 
+
+  Windows servers can send redirected audio as GSM 6.10 ([MS-RDPEA]
+  Appendix A lists it among the codecs Windows ships), but
+  `ironrdp-rdpsnd` had no decoder for it, so a client could not accept the
+  format.
+  
+  This change:
+  
+  - adds a GSM 06.10 full-rate decoder for `WAVE_FORMAT_GSM610` in the
+  Microsoft "WAV49" packing: 65-byte blocks holding two 160-sample frames.
+  It follows the fixed-point algorithm of ETSI EN 300 961. Frames continue
+  the synthesis filter state of the previous frame, so the decoder keeps
+  that state from one wave PDU to the next;
+  - accepts the format only as Windows lays it out: one channel, 65-byte
+  blocks and, when the extra bytes are present, 320 samples per block. GSM
+  6.10 is decode-only, so `AudioEncoder` refuses it;
+  - adds `codec::gsm610_format` and has the cpal playback backend offer
+  GSM 6.10 at 8 kHz;
+  - updates the two crate READMEs.
+  
+  Tests in `ironrdp-testsuite-core` decode a GSM 6.10 WAV file and compare
+  the output sample for sample with libgsm's decoding of it, checked in
+  next to it. They also cover the format checks, partial blocks, filter
+  state carried across calls, and deterministic output on arbitrary
+  blocks. The `capture_helpers` test in `ironrdp-testsuite-extra` lists
+  the new format. The existing `rdpsnd_codec_decode` fuzz oracle picks the
+  codec from the fuzzed format, so it already covers the decoder.
+
+### <!-- 4 -->Bug Fixes
+
+- Echo the server's wPackSize in the Training Confirm ([#2294](https://github.com/Devolutions/IronRDP/issues/2294)) ([f86e3c49f3](https://github.com/Devolutions/IronRDP/commit/f86e3c49f349127b7e7f3c737ca10de49cc20f8d)) 
+
+  GNOME Remote Desktop sends IronRDP no audio, because the client's
+  Training Confirm carries the wrong wPackSize.
+  
+  The Training Confirm must echo the Training PDU's wPackSize, the size of
+  the whole PDU ([MS-RDPEA] 2.2.3.2). The client sent the length of the
+  data after the fields instead, 8 bytes short. The FreeRDP server library
+  hands the value to its TrainingConfirm callback, and GNOME Remote
+  Desktop's rejects it.
+
+
+
 ## [[0.11.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-rdpsnd-v0.10.0...ironrdp-rdpsnd-v0.11.0)] - 2026-10-27
 
 ### <!-- 7 -->Build
