@@ -25,7 +25,18 @@ pub use ironrdp_graphics::image_processing::PixelFormat;
 ///
 #[derive(Debug, Clone)]
 pub enum DisplayUpdate {
+    /// Resizes the desktop with a Deactivation-Reactivation Sequence (MS-RDPBCGR 1.3.1.3), after which the server
+    /// asks [`RdpServerDisplay::updates`] for a new display session.
+    ///
+    /// Use [`Self::GraphicsResize`] instead while the graphics pipeline carries the desktop: MS-RDPEDISP 1.3 has the
+    /// server restart the pipeline with its surface management commands in that case, not reactivate the connection.
     Resize(DesktopSize),
+    /// Records that the display session has restarted the graphics pipeline at a new desktop size with its surface
+    /// management commands (MS-RDPEDISP 1.3): a Reset Graphics PDU and new surfaces (MS-RDPEGFX 2.2.2.14).
+    ///
+    /// The server only takes the new size for its own encoders; nothing goes to the client, and the display session
+    /// goes on. Send it only once the pipeline's Reset Graphics PDU is queued, and only while the pipeline is ready.
+    GraphicsResize(DesktopSize),
     Bitmap(BitmapUpdate),
     PointerPosition(PointerPositionAttribute),
     ColorPointer(ColorPointer),
@@ -434,6 +445,9 @@ pub trait RdpServerDisplay: Send {
     async fn size(&mut self) -> DesktopSize;
 
     /// Request an initial size for the display.
+    ///
+    /// The server asks once per connection, with the desktop size of the client's first Confirm Active PDU, and not
+    /// again after a [`DisplayUpdate::Resize`]: the reactivation keeps the size the display resized to.
     ///
     /// This method should return the negotiated display size.
     async fn request_initial_size(&mut self, client_size: DesktopSize) -> DesktopSize {

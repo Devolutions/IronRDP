@@ -4599,6 +4599,11 @@ impl RdpServer {
                 encoder,
             ));
         }
+        if let DisplayUpdate::GraphicsResize(desktop_size) = update {
+            debug!(?desktop_size, "Graphics pipeline resize");
+            encoder.set_desktop_size(desktop_size);
+            return Ok((ControlFlow::Continue(()), encoder));
+        }
 
         Self::write_encoded_updates(writer, buffer, encoder.update(update)).await?;
 
@@ -6091,6 +6096,7 @@ impl RdpServer {
         // base Color/New Pointer Update limit with no large-pointer flags set).
         let mut large_pointer_flags = LargePointerSupportFlags::empty();
         let max_request_size = client_max_request_size(self.opts.max_request_size, &result.capabilities);
+        let reactivation = result.reactivation;
         for c in result.capabilities {
             match c {
                 CapabilitySet::General(c) => {
@@ -6108,6 +6114,13 @@ impl RdpServer {
                         width: b.desktop_width,
                         height: b.desktop_height,
                     };
+                    if reactivation {
+                        // The server chose the desktop size of a Deactivation-Reactivation Sequence in its Demand
+                        // Active PDU, and the display already has it. A client such as mstsc confirms the size it
+                        // connected at, which must not resize the display back.
+                        debug!(?client_size, "Client confirmed reactivation");
+                        continue;
+                    }
                     let display_size = self.display.lock().await.request_initial_size(client_size).await;
 
                     // It's problematic when the client didn't resize, as we send bitmap updates that don't fit.

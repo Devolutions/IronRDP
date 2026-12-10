@@ -13,6 +13,7 @@ use ironrdp_egfx::server::{
     MixedTilePayload, QoeMetrics, Surface,
 };
 use ironrdp_graphics::zgfx::{CompressionMode, Decompressor};
+use ironrdp_pdu::gcc::{Monitor, MonitorFlags};
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 use rstest::rstest;
 
@@ -1643,6 +1644,38 @@ fn test_resize() {
 
     // Should have output PDUs
     assert!(server.has_pending_output());
+}
+
+#[test]
+fn resize_describes_one_primary_monitor_covering_the_output() {
+    let handler = Box::new(TestHandler::new());
+    let mut server = GraphicsPipelineServer::new(handler);
+    let client_caps_pdu = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[CapabilitySet::V8 {
+        flags: CapabilitiesV8Flags::SMALL_CACHE,
+    }]));
+    server
+        .process(0, &encode_pdu(&client_caps_pdu))
+        .expect("process capabilities");
+    server.create_surface(1920, 1080).expect("create surface");
+    server.drain_output();
+
+    server.resize(1024, 700);
+
+    let pdus = decode_drained_pdus(&mut server);
+    let Some(GfxPdu::ResetGraphics(reset)) = pdus.iter().find(|pdu| matches!(pdu, GfxPdu::ResetGraphics(_))) else {
+        panic!("expected ResetGraphics in {pdus:?}");
+    };
+    assert_eq!((reset.width, reset.height), (1024, 700));
+    assert_eq!(
+        reset.monitors,
+        [Monitor {
+            left: 0,
+            top: 0,
+            right: 1023,
+            bottom: 699,
+            flags: MonitorFlags::PRIMARY,
+        }]
+    );
 }
 
 #[test]
