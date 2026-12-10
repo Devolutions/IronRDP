@@ -1646,6 +1646,8 @@ fn test_resize() {
     assert!(server.has_pending_output());
 }
 
+// oracle: spec MS-RDPEGFX §2.2.2.14 (monitorDefArray is the session's monitor layout), MS-RDPBCGR §2.2.1.3.6.1 (the
+// primary monitor's upper-left corner is (0, 0), its right and bottom edges are inclusive, TS_MONITOR_PRIMARY marks it)
 #[test]
 fn resize_describes_one_primary_monitor_covering_the_output() {
     let handler = Box::new(TestHandler::new());
@@ -1676,6 +1678,66 @@ fn resize_describes_one_primary_monitor_covering_the_output() {
             flags: MonitorFlags::PRIMARY,
         }]
     );
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.14 (monitorDefArray is the session's monitor layout), MS-RDPBCGR §2.2.1.3.6.1 (the
+// primary monitor's upper-left corner is (0, 0), its right and bottom edges are inclusive, TS_MONITOR_PRIMARY marks it)
+#[test]
+fn pipeline_start_describes_one_primary_monitor_covering_the_output() {
+    // mutant: the Reset Graphics PDU that starts the pipeline, before its first surface, describes no monitor.
+    let handler = Box::new(TestHandler::new());
+    let mut server = GraphicsPipelineServer::new(handler);
+    let client_caps_pdu = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[CapabilitySet::V8 {
+        flags: CapabilitiesV8Flags::SMALL_CACHE,
+    }]));
+    server
+        .process(0, &encode_pdu(&client_caps_pdu))
+        .expect("process capabilities");
+    server.drain_output();
+
+    server.create_surface(1920, 1080).expect("create surface");
+
+    let pdus = decode_drained_pdus(&mut server);
+    let Some(GfxPdu::ResetGraphics(reset)) = pdus.iter().find(|pdu| matches!(pdu, GfxPdu::ResetGraphics(_))) else {
+        panic!("expected ResetGraphics in {pdus:?}");
+    };
+    assert_eq!((reset.width, reset.height), (1920, 1080));
+    assert_eq!(
+        reset.monitors,
+        [Monitor {
+            left: 0,
+            top: 0,
+            right: 1919,
+            bottom: 1079,
+            flags: MonitorFlags::PRIMARY,
+        }]
+    );
+}
+
+// oracle: spec MS-RDPBCGR §2.2.1.3.6.1 (a monitor's right and bottom edges are inclusive, so none covers an empty
+// output); MS-RDPEGFX §2.2.2.14 sets no minimum output size
+#[test]
+fn resize_to_an_empty_output_describes_no_monitor() {
+    // mutant: an empty output gets a monitor whose right or bottom edge is -1, before its left or top edge.
+    let handler = Box::new(TestHandler::new());
+    let mut server = GraphicsPipelineServer::new(handler);
+    let client_caps_pdu = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[CapabilitySet::V8 {
+        flags: CapabilitiesV8Flags::SMALL_CACHE,
+    }]));
+    server
+        .process(0, &encode_pdu(&client_caps_pdu))
+        .expect("process capabilities");
+    server.create_surface(1920, 1080).expect("create surface");
+    server.drain_output();
+
+    server.resize(0, 700);
+
+    let pdus = decode_drained_pdus(&mut server);
+    let Some(GfxPdu::ResetGraphics(reset)) = pdus.iter().find(|pdu| matches!(pdu, GfxPdu::ResetGraphics(_))) else {
+        panic!("expected ResetGraphics in {pdus:?}");
+    };
+    assert_eq!((reset.width, reset.height), (0, 700));
+    assert!(reset.monitors.is_empty(), "{:?}", reset.monitors);
 }
 
 #[test]

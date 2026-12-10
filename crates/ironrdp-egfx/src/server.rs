@@ -3770,8 +3770,14 @@ fn encode_avc444_bitmap_stream(stream: &Avc444BitmapStream<'_>) -> Vec<u8> {
 
 /// One primary monitor covering the whole output, the layout of a single-monitor session.
 ///
-/// The Reset Graphics PDU describes the session's monitor layout (MS-RDPEGFX 2.2.2.14). mstsc sizes its desktop from
+/// The Reset Graphics PDU describes the session's monitor layout ([MS-RDPEGFX 2.2.2.14]). mstsc sizes its desktop from
 /// these monitors: with none, it keeps its previous desktop size and scales or crops the new output into it.
+///
+/// An output with no width or height gets no monitor: a monitor's right and bottom edges are inclusive
+/// (MS-RDPBCGR 2.2.1.3.6.1), so no monitor can cover an empty output, and one ending at -1 would be inverted. The
+/// specification sets no minimum output size.
+///
+/// [MS-RDPEGFX 2.2.2.14]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/60c8841c-3288-473b-82c3-340e24f51f98
 fn primary_monitor(width: u16, height: u16) -> Vec<Monitor> {
     if width == 0 || height == 0 {
         return Vec::new();

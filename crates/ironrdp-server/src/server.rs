@@ -4579,6 +4579,7 @@ impl RdpServer {
 
     async fn dispatch_display_update(
         stage: &ServerActiveStage,
+        pipeline_ready: bool,
         update: DisplayUpdate,
         writer: &mut impl FramedWrite,
         buffer: &mut Vec<u8>,
@@ -4601,7 +4602,17 @@ impl RdpServer {
         }
         if let DisplayUpdate::GraphicsResize(desktop_size) = update {
             debug!(?desktop_size, "Graphics pipeline resize");
+            if !pipeline_ready {
+                // Only the pipeline's Reset Graphics PDU tells the client about the new size; bitmaps go on at it.
+                warn!(
+                    ?desktop_size,
+                    "Graphics pipeline resize without a ready pipeline; the client keeps its desktop size"
+                );
+            }
             encoder.set_desktop_size(desktop_size);
+            // Bitmaps the encoder kept are at the old size: comparing new ones with them would skip the pixels an
+            // enlarged desktop exposes, and Refresh Rect would answer with stale pixels.
+            encoder.discard_framebuffer();
             return Ok((ControlFlow::Continue(()), encoder));
         }
 
@@ -5598,8 +5609,22 @@ impl RdpServer {
                             if core::mem::take(&mut conn.pipeline_drew) {
                                 encoder.mark_framebuffer_outdated();
                             }
+                            #[cfg(feature = "egfx")]
+                            let pipeline_ready = matches!(update, DisplayUpdate::GraphicsResize(_))
+                                && match conn.display.gfx_handle.as_ref() {
+                                Some(gfx_handle) => gfx_handle
+                                    .lock()
+                                    .map_err(|_| {
+                                        ServerError::reason("graphics server", "GfxServerHandle mutex poisoned")
+                                    })?
+                                    .is_ready(),
+                                None => false,
+                            };
+                            #[cfg(not(feature = "egfx"))]
+                            let pipeline_ready = false;
                             let (state, enc) = Self::dispatch_display_update(
                                 &conn.stage,
+                                pipeline_ready,
                                 update,
                                 &mut writer,
                                 &mut buffer,
