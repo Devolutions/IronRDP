@@ -572,13 +572,22 @@ enum CdpReply {
 /// CEF answered none of these DevTools commands in time. A page's session holds its commands while a cross-site
 /// navigation waits for its response, until the navigation commits.
 #[derive(Debug)]
-struct DevToolsUnanswered(Vec<String>);
+struct DevToolsUnanswered {
+    /// `id@tab/session` for each unanswered command.
+    commands: Vec<String>,
+    targets: Vec<(i32, Option<String>)>,
+}
 
 impl std::fmt::Display for DevToolsUnanswered {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "CEF DevTools commands got no answer: {}", self.0.join(", "))
+        write!(f, "CEF DevTools commands got no answer: {}", self.commands.join(", "))
     }
 }
+
+/// How many overrides in a row a child target may leave unanswered before the server forgets it. A child whose
+/// renderer went away, such as a frame swapped out by a navigation, can stop answering without CEF reporting it
+/// detached.
+const MAX_UNANSWERED_STRIKES: u8 = 5;
 
 impl std::error::Error for DevToolsUnanswered {}
 
@@ -976,6 +985,10 @@ pub struct Engine {
     location_dirty: bool,
     /// When the next refresh of the tabs' overrides may run, after one went unanswered.
     overrides_retry_at: Option<Instant>,
+    /// Child targets whose configuration went unanswered, configured again once a retry is due.
+    deferred_subtargets: Vec<SubtargetEvent>,
+    /// Overrides in a row each child target left unanswered.
+    unanswered_strikes: BTreeMap<(i32, String), u8>,
     configuring_subtargets: bool,
     updating_timezone_owners: bool,
     last_timezone_check: Instant,
@@ -1071,6 +1084,8 @@ impl Engine {
             timezone_targets_dirty: false,
             location_dirty: false,
             overrides_retry_at: None,
+            deferred_subtargets: Vec::new(),
+            unanswered_strikes: BTreeMap::new(),
             configuring_subtargets: false,
             updating_timezone_owners: false,
             last_timezone_check: Instant::now(),
@@ -1336,6 +1351,52 @@ impl Engine {
         Ok(())
     }
 
+    fn retry_due(&self) -> bool {
+        self.overrides_retry_at.is_none_or(|at| at <= Instant::now())
+    }
+
+    /// Counts a strike against each child target `error` names, forgetting a child that reaches
+    /// [`MAX_UNANSWERED_STRIKES`] so that its commands resolve as gone from then on.
+    fn count_unanswered(&mut self, error: &anyhow::Error) {
+        let Some(unanswered) = error.downcast_ref::<DevToolsUnanswered>() else {
+            return;
+        };
+        for (tab, session) in &unanswered.targets {
+            let Some(sid) = session else {
+                continue;
+            };
+            let strikes = self.unanswered_strikes.entry((*tab, sid.clone())).or_default();
+            *strikes += 1;
+            if *strikes < MAX_UNANSWERED_STRIKES {
+                continue;
+            }
+            self.unanswered_strikes.remove(&(*tab, sid.clone()));
+            if let Some(entry) = self.tabs.get_mut(tab) {
+                tracing::warn!(tab, session = %sid, "Forgetting a CEF child target that stopped answering");
+                remove_session_tree(&mut entry.session_parents, &mut entry.child_sessions, sid);
+            }
+        }
+    }
+
+    /// Queues the child targets whose configuration went unanswered to be configured again, skipping those that
+    /// detached or were forgotten meanwhile.
+    fn requeue_deferred_subtargets(&mut self) {
+        let deferred = std::mem::take(&mut self.deferred_subtargets);
+        let mut mail = self.devtools_mail.borrow_mut();
+        for event in deferred {
+            if let SubtargetEvent::Attached {
+                tab, ref session_id, ..
+            } = event
+                && self
+                    .tabs
+                    .get(&tab)
+                    .is_some_and(|entry| !entry.closing.get() && entry.session_parents.contains_key(session_id))
+            {
+                mail.subtargets.push_back(event);
+            }
+        }
+    }
+
     fn retry_overrides_later(&mut self, overrides: &str) {
         tracing::warn!(
             overrides,
@@ -1468,6 +1529,7 @@ impl Engine {
         let outcomes = match self.wait_devtools_outcomes(&submitted) {
             Err(error) if error.is::<DevToolsUnanswered>() => {
                 tracing::warn!(%error, "Location override unconfirmed");
+                self.count_unanswered(&error);
                 return Ok(false);
             }
             outcomes => outcomes?,
@@ -1552,6 +1614,7 @@ impl Engine {
                     // Every owner confirmed an override when it attached, so one that is late keeps that zone.
                     Err(error) if error.is::<DevToolsUnanswered>() => {
                         tracing::warn!(%error, "Timezone override unconfirmed");
+                        self.count_unanswered(&error);
                         return Ok(TimezoneOutcome::Unanswered);
                     }
                     outcome => return outcome,
@@ -1639,6 +1702,67 @@ impl Engine {
             .is_none_or(|entry| entry.closing.get() || !entry.session_parents.contains_key(sid))
     }
 
+    /// Sets a newly attached child target's auto-attach and timezone override, then resumes it if it waits for the
+    /// debugger.
+    fn configure_subtarget(
+        &mut self,
+        tab: i32,
+        session_id: &str,
+        target_type: &str,
+        waiting_for_debugger: bool,
+    ) -> anyhow::Result<()> {
+        let supports_emulation = matches!(
+            target_type,
+            "page" | "iframe" | "webview" | "worker" | "shared_worker" | "service_worker"
+        );
+        // A paused worker, such as a page's service worker, answers commands only once it runs, so
+        // it is resumed together with its override instead of after the override's answer.
+        let paused_worker =
+            waiting_for_debugger && matches!(target_type, "worker" | "shared_worker" | "service_worker");
+        let mut resumed = false;
+        if supports_emulation {
+            self.confirm_auto_attach(tab, Some(session_id))?;
+            if !self.is_subtarget_gone(tab, Some(session_id)) {
+                let tz = self.applied_timezone_id.clone();
+                let single = [(tab, Some(session_id.to_owned()))];
+                let failed = if paused_worker {
+                    resumed = true;
+                    self.override_timezone_and_resume(tab, session_id, &tz)?
+                } else {
+                    self.submit_and_collect_failed_timezone(&single, &tz)?
+                };
+                if !failed.is_empty() && !self.is_subtarget_gone(tab, Some(session_id)) {
+                    // Ensure any existing owner across active tabs has updated to `tz`,
+                    // then retry the paused child target before failing closed.
+                    let mut all_targets = Vec::new();
+                    for (&id, entry) in &self.tabs {
+                        if !entry.closing.get() {
+                            all_targets.push((id, None));
+                            for sid in &entry.child_sessions {
+                                all_targets.push((id, Some(sid.clone())));
+                            }
+                        }
+                    }
+                    let _ = self.submit_and_collect_failed_timezone(&all_targets, &tz)?;
+                    let retry = self.submit_and_collect_failed_timezone(&single, &tz)?;
+                    anyhow::ensure!(
+                        retry.is_empty(),
+                        "CEF rejected child target Emulation.setTimezoneOverride"
+                    );
+                }
+            }
+        }
+        if waiting_for_debugger && !resumed && !self.is_subtarget_gone(tab, Some(session_id)) {
+            let resume_id = self.send_cdp_command(tab, Some(session_id), "Runtime.runIfWaitingForDebugger", "{}")?;
+            let outcomes = self.wait_devtools_outcomes(&[(resume_id, (tab, Some(session_id.to_owned())))])?;
+            anyhow::ensure!(
+                outcomes == [true],
+                "CEF failed to resume child target after override confirmation"
+            );
+        }
+        Ok(())
+    }
+
     fn process_subtarget_events(&mut self) -> anyhow::Result<()> {
         if self.configuring_subtargets || self.updating_timezone_owners {
             self.drain_detached_subtargets();
@@ -1686,57 +1810,35 @@ impl Engine {
                             // Parent session already detached before its child's attach was popped.
                             continue;
                         }
-                        entry.session_parents.insert(session_id.clone(), parent_session_id);
+                        entry
+                            .session_parents
+                            .insert(session_id.clone(), parent_session_id.clone());
                         if supports_emulation {
                             entry.child_sessions.insert(session_id.clone());
                             self.timezone_targets_dirty = true;
                         }
                     }
-                    // A paused worker, such as a page's service worker, answers commands only once it runs, so
-                    // it is resumed together with its override instead of after the override's answer.
-                    let paused_worker = waiting_for_debugger
-                        && matches!(target_type.as_str(), "worker" | "shared_worker" | "service_worker");
-                    let mut resumed = false;
-                    if supports_emulation {
-                        self.confirm_auto_attach(tab, Some(&session_id))?;
-                        if !self.is_subtarget_gone(tab, Some(&session_id)) {
-                            let tz = self.applied_timezone_id.clone();
-                            let single = [(tab, Some(session_id.clone()))];
-                            let failed = if paused_worker {
-                                resumed = true;
-                                self.override_timezone_and_resume(tab, &session_id, &tz)?
-                            } else {
-                                self.submit_and_collect_failed_timezone(&single, &tz)?
-                            };
-                            if !failed.is_empty() && !self.is_subtarget_gone(tab, Some(&session_id)) {
-                                // Ensure any existing owner across active tabs has updated to `tz`,
-                                // then retry the paused child target before failing closed.
-                                let mut all_targets = Vec::new();
-                                for (&id, entry) in &self.tabs {
-                                    if !entry.closing.get() {
-                                        all_targets.push((id, None));
-                                        for sid in &entry.child_sessions {
-                                            all_targets.push((id, Some(sid.clone())));
-                                        }
-                                    }
-                                }
-                                let _ = self.submit_and_collect_failed_timezone(&all_targets, &tz)?;
-                                let retry = self.submit_and_collect_failed_timezone(&single, &tz)?;
-                                anyhow::ensure!(
-                                    retry.is_empty(),
-                                    "CEF rejected child target Emulation.setTimezoneOverride"
-                                );
-                            }
+                    match self.configure_subtarget(tab, &session_id, &target_type, waiting_for_debugger) {
+                        Ok(()) => {
+                            self.unanswered_strikes.remove(&(tab, session_id));
                         }
-                    }
-                    if waiting_for_debugger && !resumed && !self.is_subtarget_gone(tab, Some(&session_id)) {
-                        let resume_id =
-                            self.send_cdp_command(tab, Some(&session_id), "Runtime.runIfWaitingForDebugger", "{}")?;
-                        let outcomes = self.wait_devtools_outcomes(&[(resume_id, (tab, Some(session_id)))])?;
-                        anyhow::ensure!(
-                            outcomes == [true],
-                            "CEF failed to resume child target after override confirmation"
-                        );
+                        // A paused child stays paused, so it runs nothing before its override; one already running
+                        // has the browser processes' UTC. Either way it is configured again once a retry is due.
+                        // UNTESTED: a child target that leaves its configuration unanswered keeps the session and
+                        // is configured again, or forgotten after `MAX_UNANSWERED_STRIKES`.
+                        Err(error) if error.is::<DevToolsUnanswered>() => {
+                            tracing::warn!(%error, tab, %session_id, "CEF child target configuration unconfirmed");
+                            self.count_unanswered(&error);
+                            self.deferred_subtargets.push(SubtargetEvent::Attached {
+                                tab,
+                                parent_session_id,
+                                session_id,
+                                target_type,
+                                waiting_for_debugger,
+                            });
+                            self.retry_overrides_later("child target");
+                        }
+                        Err(error) => return Err(error),
                     }
                 }
             }
@@ -1781,12 +1883,18 @@ impl Engine {
                 return Ok(pending.iter().map(|(id, _)| resolved[id]).collect());
             }
             if Instant::now() >= deadline {
-                let unanswered: Vec<String> = pending
-                    .iter()
-                    .filter(|(id, _)| !resolved.contains_key(id))
-                    .map(|(id, (tab, sid))| format!("{id}@{tab}/{}", sid.as_deref().unwrap_or("page")))
-                    .collect();
-                return Err(DevToolsUnanswered(unanswered).into());
+                let unanswered: Vec<_> = pending.iter().filter(|(id, _)| !resolved.contains_key(id)).collect();
+                let mut targets: Vec<(i32, Option<String>)> =
+                    unanswered.iter().map(|(_, target)| target.clone()).collect();
+                targets.dedup();
+                return Err(DevToolsUnanswered {
+                    commands: unanswered
+                        .iter()
+                        .map(|(id, (tab, sid))| format!("{id}@{tab}/{}", sid.as_deref().unwrap_or("page")))
+                        .collect(),
+                    targets,
+                }
+                .into());
             }
             cef::do_message_loop_work();
             std::thread::sleep(Duration::from_millis(1));
@@ -1821,6 +1929,9 @@ impl Engine {
 
     pub fn poll(&mut self) -> anyhow::Result<Vec<Event>> {
         cef::do_message_loop_work();
+        if !self.deferred_subtargets.is_empty() && self.retry_due() {
+            self.requeue_deferred_subtargets();
+        }
         self.process_subtarget_events()?;
         let cancelled = self
             .download_callbacks
@@ -1856,7 +1967,7 @@ impl Engine {
                 self.last_timezone_check = Instant::now();
                 self.desired_timezone_id() != self.applied_timezone_id
             };
-        let retry_due = self.overrides_retry_at.is_none_or(|at| at <= Instant::now());
+        let retry_due = self.retry_due();
         if retry_due && self.location_dirty {
             self.refresh_location()?;
         }

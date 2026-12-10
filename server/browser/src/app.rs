@@ -1096,8 +1096,13 @@ fn open_tab(model: &mut Model, engine: &mut native::Engine, input: &mut input::I
         u16::try_from(height)?,
         model.generation(),
     ) {
+        // The engine already closed the tab's browser before it loaded anything, so only this tab fails.
+        // UNTESTED: a tab whose overrides go unconfirmed closes and leaves the session and the previous tab running.
+        tracing::warn!(%error, "Could not open a browser tab");
         model.close_tab(id)?;
-        return Err(error);
+        model.activate(old)?;
+        model.set_error(old, Some(&error.to_string()))?;
+        return Ok(());
     }
     engine.activate(id);
     Ok(())
