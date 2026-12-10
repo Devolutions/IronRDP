@@ -143,10 +143,11 @@ fn semver_checks(
         let package = by_name[name.as_str()];
         let last = plan.last.to_string();
         let features = package.settings.publish_features.join(",");
+        // The default heuristic enables every feature, which a crate with mutually exclusive features does not build with.
         let feature_args: &[&str] = if features.is_empty() {
             &[]
         } else {
-            &["--features", &features]
+            &["--default-features", "--features", &features]
         };
 
         let output = cmd!(
@@ -164,7 +165,11 @@ fn semver_checks(
                     String::from_utf8_lossy(&output.stdout),
                     String::from_utf8_lossy(&output.stderr)
                 );
-                failed_checks(&text).ok_or_else(|| "the check did not run".to_owned())
+                failed_checks(&text).ok_or_else(|| {
+                    text.lines()
+                        .find(|line| line.trim_start().starts_with("error"))
+                        .map_or_else(|| "the check did not run".to_owned(), |line| line.trim().to_owned())
+                })
             }
             Err(error) => Err(error.to_string()),
         };
