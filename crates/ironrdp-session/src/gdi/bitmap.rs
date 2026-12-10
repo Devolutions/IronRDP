@@ -56,7 +56,7 @@ impl Layout {
 }
 
 /// Treats 16 bpp pixels as 15 bpp in a 15 bpp session, as FreeRDP does for cached bitmaps.
-fn session_bpp(bpp: u8, color_depth: u32) -> u8 {
+fn session_bpp(color_depth: u32, bpp: u8) -> u8 {
     if color_depth == 15 && bpp == 16 { 15 } else { bpp }
 }
 
@@ -73,11 +73,11 @@ pub(super) struct BitmapData<'a> {
 ///
 /// Returns `None` when the data does not decode to a `width` x `height` bitmap.
 pub(super) fn decode_cache_bitmap(
-    bitmap: &BitmapData<'_>,
-    color_depth: u32,
-    palette: &[[u8; 3]; 256],
-    planar: &mut BitmapStreamDecoder,
     format: PixelFormat,
+    palette: &[[u8; 3]; 256],
+    color_depth: u32,
+    planar: &mut BitmapStreamDecoder,
+    bitmap: &BitmapData<'_>,
 ) -> Option<Surface> {
     let &BitmapData {
         data,
@@ -86,7 +86,7 @@ pub(super) fn decode_cache_bitmap(
         bpp,
         compressed,
     } = bitmap;
-    let bpp = session_bpp(bpp, color_depth);
+    let bpp = session_bpp(color_depth, bpp);
     let width = usize::from(width);
     let height = usize::from(height);
     if width == 0 || height == 0 {
@@ -138,15 +138,15 @@ pub(super) fn decode_cache_bitmap(
     Some(surface)
 }
 
-/// Converts the pixels of a cached color brush (top row first) to `format`.
+/// Converts the pixels of a cached 8x8 color brush (top row first) to `format`.
 pub(super) fn brush_pixels(
-    data: &[u8],
-    bpp: u8,
-    color_depth: u32,
-    palette: &[[u8; 3]; 256],
     format: PixelFormat,
+    palette: &[[u8; 3]; 256],
+    color_depth: u32,
+    bpp: u8,
+    data: &[u8],
 ) -> Option<Box<[u32; 64]>> {
-    let layout = Layout::of(session_bpp(bpp, color_depth))?;
+    let layout = Layout::of(session_bpp(color_depth, bpp))?;
     let mut pixels = Box::new([0u32; 64]);
     let chunks = data.chunks_exact(layout.bytes_per_pixel());
     if chunks.len() < 64 {

@@ -1056,9 +1056,9 @@ pub enum ActiveStageOutput {
     /// and are only forwarded when window support was negotiated.
     ///
     /// Other drawing orders in the same update are rendered into the session image when
-    /// [`ActiveStage::set_drawing_orders`] enabled them. Otherwise the update is decoded only up
-    /// to the first of them, since their framing depends on drawing-order state that is then
-    /// not kept, and the update is logged as a warning.
+    /// [`ActiveStage::set_drawing_orders`] enabled them.
+    /// Otherwise the update is decoded only up to the first of them, since their framing depends
+    /// on drawing-order state that is then not kept, and the update is logged as a warning.
     ///
     /// [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp
     WindowingOrders(Vec<WindowingOrder>),

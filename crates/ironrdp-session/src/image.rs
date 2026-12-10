@@ -565,8 +565,9 @@ impl DecodedImage {
 
     /// Lets `draw` change the framebuffer within `extent`, with the software pointer erased there.
     ///
-    /// `draw` receives the pixel data, the width and the height. Returns its result and the area
-    /// the pointer was erased from and redrawn on, which also needs repainting.
+    /// `draw` receives the pixel data, the width and the height.
+    /// Returns its result and the area the pointer was erased from and redrawn on, which also
+    /// needs repainting.
     pub(crate) fn draw_with_pointer<R>(
         &mut self,
         extent: &InclusiveRectangle,

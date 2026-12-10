@@ -7,10 +7,12 @@
 /// any index outside what was advertised.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClientCacheLimits {
-    /// Entries of each Revision 2 bitmap cache ([MS-RDPBCGR] 2.2.7.1.4.2). Cache `n` holds
-    /// bitmaps of at most `256 << (2 * n)` pixels.
+    /// Entries of each Revision 2 bitmap cache ([MS-RDPBCGR] 2.2.7.1.4.2).
+    /// Cache `n` holds bitmaps of at most `256 << (2 * n)` pixels: the 16x16, 32x32 and 64x64 tile sizes of the
+    /// default layout ([MS-RDPEGDI] 3.1.1.1.1).
     ///
     /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr
+    /// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
     pub bitmap_cache_entries: [u16; 3],
     /// Entries of each of the ten glyph caches, and the largest glyph bitmap, in bytes, each holds
     /// ([MS-RDPBCGR] 2.2.7.1.8).
@@ -54,14 +56,10 @@ impl ClientCacheLimits {
         offscreen_cache: (7680, 2000),
     };
 
-    /// The largest bitmap, in pixels, Revision 2 bitmap cache `cache_id` holds.
+    /// The largest bitmap, in pixels, bitmap cache `cache_id` holds: its tile size ([MS-RDPEGDI] 3.1.1.1.1).
+    ///
+    /// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
     pub fn bitmap_cache_cell_pixels(cache_id: u8) -> usize {
         256 << (2 * usize::from(cache_id.min(4)))
-    }
-}
-
-impl Default for ClientCacheLimits {
-    fn default() -> Self {
-        Self::DEFAULT
     }
 }

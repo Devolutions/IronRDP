@@ -548,7 +548,9 @@ version = "0.0.0"
 dependencies = [
  "ironrdp-fuzzing",
  "ironrdp-graphics",
+ "ironrdp-pdu",
  "ironrdp-session",
+ "ironrdp-svc",
  "ironrdp-web-replay",
  "libfuzzer-sys",
 ]
