@@ -1,0 +1,16 @@
+<!doctype html>
+<title>swap</title>
+<body style="margin:0;background:#33cc99">
+<script>
+  // A cross-site navigation whose response is slow holds the page's DevTools session until it commits, while the
+  // workers attaching here make the server send the page its timezone override again.
+  setTimeout(() => {
+    location.href = `http://localhost:${location.port}/slow-commit`;
+    setTimeout(() => {
+      for (let i = 0; i < 3; i++) {
+        new Worker(URL.createObjectURL(new Blob(["setInterval(() => {}, 1000)"], { type: "text/javascript" })));
+      }
+    }, 300);
+  }, 500);
+</script>
+</body>

@@ -142,6 +142,19 @@ class FixtureHandler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    def do_GET(self):
+        if self.path == "/slow-commit":
+            # Holds swap.html's cross-site navigation pending past the server's DevTools deadline.
+            time.sleep(6)
+            body = b"<!doctype html><title>committed</title><body style='margin:0;background:#cc33ff'></body>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        super().do_GET()
+
     def end_headers(self):
         self.send_header("Cache-Control", "no-store")
         super().end_headers()
@@ -270,7 +283,7 @@ class Runner:
         self.agent("type-unicode", "--text", base_url)
         scans = {"i": 0x17, "n": 0x31, "d": 0x20, "e": 0x12, "x": 0x2d,
                  ".": 0x34, "h": 0x23, "t": 0x14, "m": 0x32, "l": 0x26,
-                 "s": 0x1f, "c": 0x2e, "o": 0x18}
+                 "s": 0x1f, "c": 0x2e, "o": 0x18, "w": 0x11, "a": 0x1e, "p": 0x19}
         for character in page:
             self.key(scans[character])
         self.key(0x1c)
@@ -481,6 +494,10 @@ class Runner:
         self.size = (1280, 800)
         self.connect(endpoint)
         self.content("19-reconnect", [(48, 48, "ffaa00")])
+        # oracle: mutant ending the session when a page's DevTools session, held by a pending cross-site navigation,
+        # misses the timezone refresh that its workers attaching start.
+        self.navigate("swap.html")
+        self.content("19-cross-site-navigation-commits", [(48, 48, "cc33ff")])
         self.agent("disconnect")
         self.stop_server()
         endpoint = self.start_server("second")
