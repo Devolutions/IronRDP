@@ -138,6 +138,7 @@ pub enum SmartCardKey {
     Emulated(Vec<u8>),
     /// A physical card accessed through the platform backend the caller selects, such as
     /// `sspi::SmartCardType::WindowsNative`.
+    #[cfg(feature = "scard")]
     Device(sspi::SmartCardType),
 }
 
@@ -145,6 +146,7 @@ impl fmt::Debug for SmartCardKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Emulated(key) => f.debug_struct("Emulated").field("len", &key.len()).finish(),
+            #[cfg(feature = "scard")]
             Self::Device(backend) => f.debug_tuple("Device").field(backend).finish(),
         }
     }
@@ -152,10 +154,12 @@ impl fmt::Debug for SmartCardKey {
 
 impl Drop for SmartCardKey {
     fn drop(&mut self) {
-        if let Self::Emulated(key) = self {
+        match self {
             // UNTESTED: Keep the optimizer-resistant wipe so freed allocations do not retain key bytes.
             // Check that every owned emulated key buffer still reaches this wipe when changing ownership.
-            key.zeroize();
+            Self::Emulated(key) => key.zeroize(),
+            #[cfg(feature = "scard")]
+            Self::Device(_) => {}
         }
     }
 }
