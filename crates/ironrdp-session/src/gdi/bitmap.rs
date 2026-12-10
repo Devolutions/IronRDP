@@ -22,6 +22,19 @@ enum Layout {
 }
 
 impl Layout {
+    /// The layout of uncompressed pixels of `bpp` bits.
+    fn of(bpp: u8) -> Option<Self> {
+        let layout = match bpp {
+            32 => Self::Bgrx32,
+            24 => Self::Bgr24,
+            16 => Self::Rgb16,
+            15 => Self::Rgb15,
+            8 => Self::Palette8,
+            _ => return None,
+        };
+        Some(layout)
+    }
+
     fn bytes_per_pixel(self) -> usize {
         match self {
             Self::Bgr24 | Self::Rgb24 => 3,
@@ -42,20 +55,38 @@ impl Layout {
     }
 }
 
+/// Treats 16 bpp pixels as 15 bpp in a 15 bpp session, as FreeRDP does for cached bitmaps.
+fn session_bpp(bpp: u8, color_depth: u32) -> u8 {
+    if color_depth == 15 && bpp == 16 { 15 } else { bpp }
+}
+
+/// The bitmap fields of a Cache Bitmap (Revision 1 or 2) order.
+pub(super) struct BitmapData<'a> {
+    pub(super) data: &'a [u8],
+    pub(super) width: u16,
+    pub(super) height: u16,
+    pub(super) bpp: u8,
+    pub(super) compressed: bool,
+}
+
 /// Decodes the bitmap of a Cache Bitmap (Revision 1 or 2) order into a top-down surface.
 ///
 /// Returns `None` when the data does not decode to a `width` x `height` bitmap.
-#[expect(clippy::too_many_arguments, reason = "the bitmap fields and the decoding context")]
 pub(super) fn decode_cache_bitmap(
-    data: &[u8],
-    width: u16,
-    height: u16,
-    bpp: u8,
-    compressed: bool,
+    bitmap: &BitmapData<'_>,
+    color_depth: u32,
     palette: &[[u8; 3]; 256],
     planar: &mut BitmapStreamDecoder,
     format: PixelFormat,
 ) -> Option<Surface> {
+    let &BitmapData {
+        data,
+        width,
+        height,
+        bpp,
+        compressed,
+    } = bitmap;
+    let bpp = session_bpp(bpp, color_depth);
     let width = usize::from(width);
     let height = usize::from(height);
     if width == 0 || height == 0 {
@@ -77,14 +108,7 @@ pub(super) fn decode_cache_bitmap(
         };
         (&buffer, layout, width * layout.bytes_per_pixel())
     } else {
-        let layout = match bpp {
-            32 => Layout::Bgrx32,
-            24 => Layout::Bgr24,
-            16 => Layout::Rgb16,
-            15 => Layout::Rgb15,
-            8 => Layout::Palette8,
-            _ => return None,
-        };
+        let layout = Layout::of(bpp)?;
         let row = width * layout.bytes_per_pixel();
         let padded = row.next_multiple_of(4);
         // Rows are normally padded to four bytes; accept tightly packed data as well.
@@ -122,15 +146,7 @@ pub(super) fn brush_pixels(
     palette: &[[u8; 3]; 256],
     format: PixelFormat,
 ) -> Option<Box<[u32; 64]>> {
-    let layout = match bpp {
-        8 => Layout::Palette8,
-        // A 16 bpp brush is RGB555 in a 15 bpp session.
-        16 if color_depth == 15 => Layout::Rgb15,
-        16 => Layout::Rgb16,
-        24 => Layout::Bgr24,
-        32 => Layout::Bgrx32,
-        _ => return None,
-    };
+    let layout = Layout::of(session_bpp(bpp, color_depth))?;
     let mut pixels = Box::new([0u32; 64]);
     let chunks = data.chunks_exact(layout.bytes_per_pixel());
     if chunks.len() < 64 {
