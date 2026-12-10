@@ -252,10 +252,15 @@ fn cache_glyph() -> Vec<u8> {
 /// A GlyphIndex order with white text on a blue opaque rectangle, with
 /// SO_CHAR_INC_EQUAL_BM_BASE so the glyphs carry no position deltas.
 fn glyph_index(bk_right: u16, op_right: u16, data: &[u8]) -> Vec<u8> {
-    let mut order = vec![0x09, 0x1b, 0xf7, 0x3f, 0x38]; // fields 1-3, 5-14, 20-22
-    order.extend_from_slice(&[0x00, 0x20, 0x00]); // cacheId, flAccel, ulCharInc
+    glyph_index_with(0x20, 0, [20, 20, bk_right, 21], [20, 20, op_right, 21], data)
+}
+
+/// A GlyphIndex order drawing white text at (20, 20), with a blue opaque rectangle.
+fn glyph_index_with(fl_accel: u8, f_op_redundant: u8, background: [u16; 4], opaque: [u16; 4], data: &[u8]) -> Vec<u8> {
+    let mut order = vec![0x09, 0x1b, 0xff, 0x3f, 0x38]; // fields 1-14, 20-22
+    order.extend_from_slice(&[0x00, fl_accel, 0x00, f_op_redundant]); // cacheId, flAccel, ulCharInc, fOpRedundant
     order.extend_from_slice(&[0xff, 0xff, 0xff, 0x00, 0x00, 0xff]); // BackColor, ForeColor
-    for value in [20, 20, bk_right, 21, 20, 20, op_right, 21, 20, 20] {
+    for value in background.into_iter().chain(opaque).chain([20, 20]) {
         order.extend_from_slice(&i16_bytes(value));
     }
     order.push(u8::try_from(data.len()).unwrap());
@@ -301,6 +306,51 @@ fn glyphs_are_clipped_to_the_background_rectangle() {
     assert_eq!(pixel(&image, 30, 20), BLUE);
 }
 
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.13 (fOpRedundant: the text background is transparent); reference FreeRDP
+// libfreerdp/gdi/graphics.c (gdi_Glyph_BeginDraw fills nothing when fOpRedundant is set)
+#[test]
+fn redundant_opaque_rectangle_leaves_the_background_transparent() {
+    let (mut stage, mut image) = stage(Some(32));
+    let mut orders = cache_glyph();
+    orders.extend_from_slice(&glyph_index_with(0x20, 1, [20, 20, 59, 21], [0; 4], &[5]));
+    draw(&mut stage, &mut image, 2, &orders);
+    assert_eq!(pixel(&image, 20, 20), WHITE);
+    assert_eq!(pixel(&image, 24, 20), BLACK);
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.13 (glyph distances: 0x80 and an unsigned little-endian 16-bit value)
+#[test]
+fn glyph_distances_are_unsigned() {
+    let (mut stage, mut image) = stage(Some(32));
+    let mut orders = cache_glyph();
+    // SO_HORIZONTAL: the first glyph moves 2 pixels, the second 65535 pixels, past the screen.
+    orders.extend_from_slice(&glyph_index_with(
+        0x03,
+        0,
+        [20, 20, 59, 21],
+        [0; 4],
+        &[5, 2, 5, 0x80, 0xff, 0xff],
+    ));
+    draw(&mut stage, &mut image, 2, &orders);
+    assert_eq!(pixel(&image, 22, 20), WHITE);
+    // Read as signed, the second glyph would start at x = 21.
+    assert_eq!(pixel(&image, 21, 20), BLACK);
+    assert_eq!(pixel(&image, 26, 20), BLACK);
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.13 (SO_VERTICAL: the text runs top to bottom)
+#[test]
+fn vertical_text_advances_down() {
+    let (mut stage, mut image) = stage(Some(32));
+    let mut orders = cache_glyph();
+    // SO_VERTICAL and SO_CHAR_INC_EQUAL_BM_BASE: each 8x2 glyph advances by its height.
+    orders.extend_from_slice(&glyph_index_with(0x25, 0, [20, 20, 59, 40], [0; 4], &[5, 5]));
+    draw(&mut stage, &mut image, 2, &orders);
+    assert_eq!(pixel(&image, 20, 22), WHITE);
+    assert_eq!(pixel(&image, 24, 23), WHITE);
+    assert_eq!(pixel(&image, 28, 20), BLACK);
+}
+
 // oracle: spec MS-RDPEGDI §2.2.2.2.1.3.2 (Create Offscreen Bitmap), §2.2.2.2.1.3.3 (Switch Surface) and
 // §2.2.2.2.1.1.2.9 (MemBlt from TS_BITMAPCACHE_SCREEN_ID)
 #[test]
@@ -330,6 +380,106 @@ fn offscreen_bitmap_is_drawn_then_copied_to_the_screen() {
     assert_eq!(pixel(&image, 8, 8), GREEN);
     assert_eq!(pixel(&image, 11, 11), GREEN);
     assert_eq!(pixel(&image, 12, 12), BLACK);
+}
+
+/// Draws offscreen bitmap 3 at (8, 8) on the screen.
+fn mem_blt_offscreen_to_screen(stage: &mut ActiveStage, image: &mut DecodedImage) {
+    #[rustfmt::skip]
+    let mem_blt = [
+        0x09, 0x0d, 0xff, 0x01,
+        0xff, 0x00, // cacheId: offscreen bitmap
+        8, 0, 8, 0, 4, 0, 4, 0, 0xcc, 0, 0, 0, 0,
+        0x03, 0x00, // offscreen bitmap 3
+    ];
+    draw(stage, image, 1, &mem_blt);
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.7 (ScrBlt: the source is the screen); reference FreeRDP
+// libfreerdp/gdi/gdi.c (gdi_scrblt reads gdi->primary while drawing on an offscreen bitmap)
+#[test]
+fn scr_blt_onto_an_offscreen_bitmap_reads_the_screen() {
+    let (mut stage, mut image) = stage(Some(32));
+    let mut orders = opaque_rect(0, 0, 1, 1, [0xFF, 0, 0]);
+    orders.extend_from_slice(&[
+        0x06, 0x03, 0x00, 0x04, 0x00, 0x04, 0x00, // CreateOffscreenBitmap 3, 4x4
+        0x02, 0x03, 0x00, // SwitchSurface 3
+    ]);
+    // ScrBlt (0, 0) to (0, 0), 1x1.
+    orders.extend_from_slice(&[0x09, 0x02, 0x7f, 0, 0, 0, 0, 1, 0, 1, 0, 0xcc, 0, 0, 0, 0]);
+    orders.extend_from_slice(&[0x02, 0xff, 0xff]); // SwitchSurface screen
+    draw(&mut stage, &mut image, 5, &orders);
+
+    mem_blt_offscreen_to_screen(&mut stage, &mut image);
+    assert_eq!(pixel(&image, 8, 8), RED);
+    assert_eq!(pixel(&image, 9, 8), BLACK);
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.10 (Mem3Blt combines the source with the brush), ternary operation 0xC0
+// (MERGECOPY, source AND pattern); mutant guard against dropping the brush when the source is the target itself
+#[test]
+fn mem3_blt_from_the_target_bitmap_keeps_its_brush() {
+    let (mut stage, mut image) = stage(Some(32));
+    let mut orders = vec![
+        0x06, 0x03, 0x00, 0x04, 0x00, 0x04, 0x00, // CreateOffscreenBitmap 3, 4x4
+        0x02, 0x03, 0x00, // SwitchSurface 3
+    ];
+    orders.extend_from_slice(&opaque_rect(0, 0, 1, 1, [0xFF, 0xFF, 0xFF]));
+    #[rustfmt::skip]
+    orders.extend_from_slice(&[
+        0x09, 0x0e, 0xff, 0x83, 0x00, // Mem3Blt, fields 1 to 10 and 16
+        0xff, 0x00, // cacheId: offscreen bitmap
+        1, 0, 0, 0, 1, 0, 1, 0, // left 1, top 0, 1x1
+        0xc0, 0, 0, 0, 0, // MERGECOPY, nXSrc, nYSrc
+        0x00, 0x00, 0x00, // BackColor
+        0xff, 0x00, 0x00, // ForeColor: the solid brush
+        0x03, 0x00, // offscreen bitmap 3
+    ]);
+    orders.extend_from_slice(&[0x02, 0xff, 0xff]); // SwitchSurface screen
+    draw(&mut stage, &mut image, 5, &orders);
+
+    mem_blt_offscreen_to_screen(&mut stage, &mut image);
+    assert_eq!(pixel(&image, 8, 8), WHITE);
+    assert_eq!(pixel(&image, 9, 8), RED);
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.2.3 (CBR2_DO_NOT_CACHE places the bitmap in the last cache entry) and
+// §2.2.2.2.1.1.2.9 (MemBlt cacheIndex BITMAPCACHE_WAITING_LIST_INDEX)
+#[test]
+fn waiting_list_bitmap_is_drawn_by_mem_blt() {
+    let (mut stage, mut image) = stage(Some(32));
+    // Cache Bitmap Revision 2: cache 1, 32 bpp, CBR2_HEIGHT_SAME_AS_WIDTH and CBR2_DO_NOT_CACHE.
+    let body = [0x01, 0x04, 0x00, 0x00, 0x00, 0xff, 0x00]; // width 1, bitmapLength 4, cacheIndex 0, red
+    let mut orders = secondary_order(0x04, 1 | (6 << 3) | (0x11 << 7), &body);
+    #[rustfmt::skip]
+    orders.extend_from_slice(&[
+        0x09, 0x0d, 0xff, 0x01, // MemBlt, fields 1 to 9
+        0x01, 0x00, // cacheId
+        10, 0, 10, 0, 1, 0, 1, 0, // left, top, width, height
+        0xcc, 0, 0, 0, 0, // SRCCOPY, nXSrc, nYSrc
+        0xff, 0x7f, // BITMAPCACHE_WAITING_LIST_INDEX
+    ]);
+    draw(&mut stage, &mut image, 2, &orders);
+    assert_eq!(pixel(&image, 10, 10), RED);
+}
+
+// oracle: reference FreeRDP libfreerdp/cache/bitmap.c (update_gdi_cache_bitmap_v2 decodes a 16 bpp bitmap as 15 bpp
+// in a 15 bpp session)
+#[test]
+fn sixteen_bpp_bitmap_in_a_fifteen_bpp_session_is_rgb555() {
+    let (mut stage, mut image) = stage(Some(15));
+    // Cache Bitmap Revision 2: cache 0, 16 bpp, CBR2_HEIGHT_SAME_AS_WIDTH; 0x7C00 is red in RGB555.
+    let body = [0x01, 0x02, 0x01, 0x00, 0x7c]; // width 1, bitmapLength 2, cacheIndex 1
+    let mut orders = secondary_order(0x04, (4 << 3) | (0x01 << 7), &body);
+    #[rustfmt::skip]
+    orders.extend_from_slice(&[
+        0x09, 0x0d, 0xff, 0x01,
+        0x00, 0x00,
+        10, 0, 10, 0, 1, 0, 1, 0,
+        0xcc, 0, 0, 0, 0,
+        0x01, 0x00,
+    ]);
+    draw(&mut stage, &mut image, 2, &orders);
+    assert_eq!(pixel(&image, 10, 10), RED);
 }
 
 // oracle: spec MS-RDPERP §2.2.1.3 (windowing orders share the Orders update with drawing orders)
