@@ -62,7 +62,6 @@ Read `ActiveStage.DisplayControlState` after each `Process` call: it moves from 
 Select the directories to redirect on the `ConfigBuilder` before building the configuration.
 Each selected directory is announced as a remote drive during RDPDR channel initialization.
 Drive selection changes require a new connector and connection.
-The example is for Windows; on Linux and macOS, select a single drive with `readOnly: false`.
 Replace the example paths and credentials with values for your session.
 The connector advertises a silent RDPSND channel for RDPDR compatibility; it does not play audio.
 By default, the compatibility channel does not request audio redirection.
@@ -83,6 +82,7 @@ var connector = ClientConnector.New(config, "127.0.0.1:3389");
 
 The path syntax is checked when adding the drive.
 The directory must exist and be accessible when the server requests file I/O; it is not opened during configuration.
+Drive redirection is supported only on Windows, Linux and macOS; other platforms return an error.
 
 On Windows, the root must be an absolute, normalized drive-letter path.
 Relative, parent-directory, UNC, device and verbatim paths are rejected.
@@ -93,8 +93,6 @@ Remote opens do not follow reparse points, so a root reached through a junction,
 On Linux and macOS, only one drive can be selected, its root must be an absolute path, and `readOnly: true` is rejected.
 Symbolic links on the path of the root are followed, but the server cannot follow one below the root.
 
-Drive redirection is supported only on Windows, Linux and macOS; other platforms return an error.
-
 On Windows, call `ActiveStage.PollRdpdrDeferred()` on a short timer, such as every 50 ms, even while the server sends no frames.
 Directory notifications and waiting file locks can complete asynchronously, and `Process` drains completions only after incoming frames.
 Serialize polling and `Process` with their transport writes, and write all returned response frames in order before the next operation.
@@ -102,7 +100,7 @@ Dispose each output iterator, output and response frame after use.
 
 Call `ClientConnector.WithStaticChannelRdpdr(computerName, smartCardDeviceId)` to add smartcard redirection.
 That call keeps the drives selected in the configuration.
-On Linux and macOS it fails when a drive is selected, because the drive backend leaves smartcard calls unanswered.
+On Linux and macOS it fails when a drive is selected.
 Drive IDs start at one, so choose a smartcard device ID that does not match a selected drive.
 Native audio playback can be attached before or after RDPDR without dropping its drive or smartcard configuration.
 

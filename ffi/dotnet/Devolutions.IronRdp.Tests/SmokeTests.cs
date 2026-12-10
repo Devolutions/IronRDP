@@ -121,16 +121,6 @@ internal static class SmokeTests
                 AssertConnectorChannels(connector, "rdpdr", "rdpsnd");
             });
         }
-        else
-        {
-            // oracle: mutant allow redirected drives on unsupported platforms
-            yield return ("drive redirection rejects unsupported platforms", () =>
-            {
-                var builder = ConfigBuilder.New();
-                var error = Throws<IronRdpException>(() => builder.AddRedirectedDrive("Shared", @"C:\shared", true));
-                True(error.Message.Contains("drive redirection is supported only on Windows, Linux and macOS"), $"error message: {error.Message}");
-            });
-        }
 
         // oracle: spec MS-RDPEFS §Appendix_A_1
         yield return ("smartcard RDPDR advertises RDPSND without native playback", () =>

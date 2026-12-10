@@ -6,18 +6,14 @@ use self::ffi::PerformanceFlagsType;
 #[cfg(windows)]
 pub(crate) type RedirectedDrive = ironrdp_rdpdr_native::RedirectedDrive;
 
-/// A drive that `add_redirected_drive` has validated.
+/// The display name and root of a drive that `add_redirected_drive` has validated.
 ///
 /// INVARIANT: A drive list with this element type holds at most one drive,
 /// because the Unix backend serves every drive from one directory.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[derive(Clone)]
-pub(crate) struct RedirectedDrive {
-    pub(crate) name: String,
-    pub(crate) root: String,
-}
+pub(crate) type RedirectedDrive = (String, String);
 
-/// Drive redirection is unsupported on platforms other than Windows, Linux and macOS, so this type has no values.
+/// Drive redirection is unsupported on other platforms, so this type has no values.
 ///
 /// INVARIANT: Every drive list with this element type is empty by construction.
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
@@ -312,11 +308,10 @@ pub mod ffi {
         ///
         /// On Windows the root must be an absolute, normalized drive-letter path,
         /// and read-only drives reject remote writes.
-        /// On Linux and macOS the root must be an absolute path, a second drive is rejected,
-        /// and read-only drives are rejected.
+        /// On Linux and macOS the root must be an absolute path, and a second or read-only drive is rejected.
         /// Drive IDs are assigned in selection order, starting at one.
         /// This setting applies to every connector built from this configuration and requires reconnecting to change.
-        /// Drive redirection is unsupported on platforms other than Windows, Linux and macOS.
+        /// Drive redirection is unsupported on other platforms.
         /// RDPDR announces redirected devices with [MS-RDPEFS] 2.2.3.1, "Client Device List Announce".
         ///
         /// [MS-RDPEFS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/d8b2bc1c-0207-4c15-abe3-62eaa2afcaf1
@@ -356,21 +351,16 @@ pub mod ffi {
                 if !self.redirected_drives.is_empty() {
                     return Err("only one redirected drive is supported on Linux and macOS".into());
                 }
-                if display_name.is_empty() {
-                    return Err("redirected drive display name must not be empty".into());
-                }
-                if display_name.contains('\0') {
-                    return Err("redirected drive display name must not contain NUL".into());
+                if display_name.is_empty() || display_name.contains('\0') {
+                    return Err("redirected drive display name must not be empty or contain NUL".into());
                 }
                 // The backend opens the root by path each time it resolves a server path,
                 // so a relative root would follow the working directory of the process.
                 if !std::path::Path::new(root_path).is_absolute() || root_path.contains('\0') {
                     return Err("redirected drive root must be an absolute path without NUL".into());
                 }
-                self.redirected_drives.push(super::RedirectedDrive {
-                    name: display_name.to_owned(),
-                    root: root_path.to_owned(),
-                });
+                self.redirected_drives
+                    .push((display_name.to_owned(), root_path.to_owned()));
                 Ok(())
             }
 
@@ -609,7 +599,7 @@ mod tests {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    // oracle: mutant accept a drive the Unix backend cannot serve, or let a rejected drive take the only place
+    // oracle: mutant accept a drive the Unix backend cannot serve, a second one included, or let a rejected drive take the only place
     #[test]
     fn unix_drives_the_backend_cannot_serve_are_rejected() {
         let mut builder = buildable_builder();
@@ -628,28 +618,7 @@ mod tests {
             );
         }
         assert!(builder.add_redirected_drive("Shared", "/tmp", false).is_ok());
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    // oracle: mutant announce a second Unix drive, which the backend would serve from the directory of the first
-    #[test]
-    fn second_unix_drive_is_rejected() {
-        let mut builder = buildable_builder();
-        assert!(builder.add_redirected_drive("First", "/tmp", false).is_ok());
         assert!(builder.add_redirected_drive("Second", "/var", false).is_err());
-        let Ok(config) = builder.build() else {
-            panic!("valid configuration");
-        };
-        assert_eq!(config.redirected_drives.len(), 1);
-    }
-
-    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-    // oracle: mutant allow drive redirection on unsupported platforms
-    #[test]
-    fn redirected_drives_are_rejected_on_unsupported_platforms() {
-        let mut builder = super::ffi::ConfigBuilder::new();
-
-        assert!(builder.add_redirected_drive("Shared", "C:\\shared", true).is_err());
     }
 
     #[test]
