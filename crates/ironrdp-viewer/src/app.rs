@@ -381,6 +381,12 @@ impl RpcApp {
         let Some(size) = self.last_size else {
             return;
         };
+        // A minimized window has no client area. The session keeps its size rather than shrinking
+        // to the smallest monitor the layout allows, and the window's restored size follows.
+        if size.width == 0 || size.height == 0 {
+            self.last_size = None;
+            return;
+        }
         let Some((window, _)) = self.window.as_mut() else {
             return;
         };
