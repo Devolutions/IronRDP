@@ -2,10 +2,10 @@
 //!
 //! The renderer keeps the caches the orders refer to (bitmaps, glyphs, glyph fragments, brushes
 //! and offscreen bitmaps), sized by [`ClientCacheLimits::DEFAULT`], which is what the connector
-//! advertises. It draws into the [`DecodedImage`] or into the current offscreen bitmap.
+//! advertises.
+//! It draws into the [`DecodedImage`] or into the current offscreen bitmap.
 //!
-//! UNTESTED: cached color brushes, Polyline, FastIndex and FastGlyph rendering, and drawing under a
-//! software pointer have no rendering test; their decoding is tested in `ironrdp-pdu`.
+//! UNTESTED: drawing under a software pointer has no rendering test.
 //!
 //! [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
 
@@ -32,7 +32,8 @@ use crate::{SessionError, SessionErrorExt as _, SessionResult};
 /// How the session renders drawing orders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DrawingOrdersConfig {
-    /// The session color depth: 8, 15, 16, 24 or 32. Order colors are encoded at this depth.
+    /// The session color depth: 8, 15, 16, 24 or 32.
+    /// Order colors are encoded at this depth.
     pub color_depth: u32,
 }
 
@@ -248,14 +249,6 @@ impl OrderRenderer {
                 self.cache_bitmap(format, palette, (bitmap.cache_id, bitmap.cache_index), &data);
             }
             SecondaryOrder::CacheBitmapV2(bitmap) => {
-                let pixels = usize::from(bitmap.width) * usize::from(bitmap.height);
-                if ClientCacheLimits::bitmap_cache_cell_pixels(bitmap.cache_id) < pixels {
-                    warn!(
-                        cache_id = bitmap.cache_id,
-                        "Cached bitmap is larger than its cache cell"
-                    );
-                    return;
-                }
                 let data = BitmapData {
                     data: &bitmap.data,
                     width: bitmap.width,
@@ -287,7 +280,10 @@ impl OrderRenderer {
             }
             SecondaryOrder::CacheBrush(brush) => {
                 let index = usize::from(brush.cache_index);
-                if brush.bpp == 1 {
+                if brush.width != 8 || brush.height != 8 {
+                    // The connector advertises BRUSH_COLOR_8x8.
+                    warn!(index, brush.width, brush.height, "Brush is not 8x8");
+                } else if brush.bpp == 1 {
                     let rows = <[u8; 8]>::try_from(brush.data.as_slice()).ok();
                     match (self.mono_brushes.get_mut(index), rows) {
                         (Some(slot), Some(rows)) => *slot = Some(rows),
@@ -307,6 +303,9 @@ impl OrderRenderer {
     /// Decodes and stores a cached bitmap, or the waiting list bitmap ([MS-RDPEGDI] 2.2.2.2.1.2.3: CBR2_DO_NOT_CACHE
     /// places the bitmap in the last entry of the cache).
     ///
+    /// Revision 1 and Revision 2 bitmaps larger than the tile size of their cache ([MS-RDPEGDI] 3.1.1.1.1) are
+    /// dropped, which bounds the memory the caches take.
+    ///
     /// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
     fn cache_bitmap(
         &mut self,
@@ -315,7 +314,12 @@ impl OrderRenderer {
         (cache_id, cache_index): (u8, u16),
         data: &BitmapData<'_>,
     ) {
-        let surface = bitmap::decode_cache_bitmap(data, self.color_depth, palette, &mut self.planar, format);
+        let pixels = usize::from(data.width) * usize::from(data.height);
+        if ClientCacheLimits::bitmap_cache_cell_pixels(cache_id) < pixels {
+            warn!(cache_id, cache_index, "Cached bitmap is larger than its cache cell");
+            return;
+        }
+        let surface = bitmap::decode_cache_bitmap(format, palette, self.color_depth, &mut self.planar, data);
         let Some(surface) = surface else {
             warn!(cache_id, cache_index, "Undecodable cached bitmap");
             return;
@@ -382,7 +386,7 @@ impl OrderRenderer {
                 } else {
                     let cached = self.color_brushes.get(index)?.as_ref()?;
                     Pattern::Color {
-                        pixels: bitmap::brush_pixels(&cached.data, cached.bpp, self.color_depth, palette, format)?,
+                        pixels: bitmap::brush_pixels(format, palette, self.color_depth, cached.bpp, &cached.data)?,
                         origin,
                     }
                 }
@@ -816,7 +820,8 @@ fn to_inclusive(rect: &Rect) -> Option<InclusiveRectangle> {
 }
 
 /// Runs `draw` on the target, erasing and restoring the software pointer around `extent` when
-/// the target is the screen. Returns the changed screen area, including the pointer's.
+/// the target is the screen.
+/// Returns the changed screen area, including the pointer's.
 fn with_canvas(target: Target<'_>, extent: &Rect, draw: impl FnOnce(&mut Canvas<'_>) -> Rect) -> SessionResult<Rect> {
     match target {
         Target::Offscreen(surface) => Ok(draw(&mut surface.canvas())),

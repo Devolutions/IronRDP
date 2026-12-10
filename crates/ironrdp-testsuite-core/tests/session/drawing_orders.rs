@@ -366,6 +366,190 @@ fn reversed_text_advances_left() {
     assert_eq!(pixel(&image, 12, 20), WHITE);
     assert_eq!(pixel(&image, 28, 20), BLACK);
 }
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.18 (Polyline) and §2.2.2.2.1.1.1.4 (Delta-Encoded Points: zero bits, one-byte
+// deltas); reference Win32 Polyline (the last point is not drawn)
+#[test]
+fn polyline_draws_connected_segments() {
+    let (mut stage, mut image) = stage(Some(32));
+    #[rustfmt::skip]
+    let order = [
+        0x09, 0x16, 0x77, // Polyline, fields 1, 2, 3, 5, 6, 7
+        10, 0, 40, 0, // start (10, 40)
+        0x0d, // R2_COPYPEN
+        0xff, 0x00, 0x00, // PenColor
+        2, // NumDeltaEntries
+        3, 0x60, 0x05, 0x05, // cbData, zero bits (y of the first point, x of the second), deltas (+5, 0), (0, +5)
+    ];
+    draw(&mut stage, &mut image, 1, &order);
+    assert_eq!(pixel(&image, 10, 40), RED);
+    assert_eq!(pixel(&image, 15, 40), RED);
+    assert_eq!(pixel(&image, 15, 44), RED);
+    assert_eq!(pixel(&image, 15, 45), BLACK);
+    assert_eq!(pixel(&image, 16, 40), BLACK);
+    assert_eq!(pixel(&image, 10, 41), BLACK);
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.14 (FastIndex: opBottom -32768 takes the opaque rectangle sides flagged in
+// opTop from the background rectangle; glyph indices as in GlyphIndex)
+#[test]
+fn fast_index_draws_cached_glyphs() {
+    let (mut stage, mut image) = stage(Some(32));
+    let mut orders = cache_glyph();
+    let mut order = vec![0x09, 0x13, 0xff, 0x7f, 0x00]; // FastIndex, fields 1 to 15, cacheId
+    order.extend_from_slice(&[0x00, 0x20]); // ulCharInc, SO_CHAR_INC_EQUAL_BM_BASE
+    order.extend_from_slice(&[0xff, 0xff, 0xff, 0x00, 0x00, 0xff]); // BackColor (text), ForeColor (opaque)
+    for value in [20, 20, 59, 21, 0, 0x000f, 0, 0x8000, 20, 20] {
+        order.extend_from_slice(&i16_bytes(value));
+    }
+    order.extend_from_slice(&[2, 5, 5]); // two glyphs
+    orders.extend_from_slice(&order);
+    draw(&mut stage, &mut image, 2, &orders);
+
+    assert_eq!(pixel(&image, 20, 20), WHITE);
+    assert_eq!(pixel(&image, 24, 20), BLUE);
+    assert_eq!(pixel(&image, 24, 21), WHITE);
+    assert_eq!(pixel(&image, 28, 20), WHITE);
+    assert_eq!(pixel(&image, 36, 20), BLUE);
+    assert_eq!(pixel(&image, 59, 21), BLUE);
+    assert_eq!(pixel(&image, 60, 20), BLACK);
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.15 (FastGlyph: the glyph in the data field is cached at cacheIndex, and a data
+// field of only cacheIndex draws the cached glyph)
+#[test]
+fn fast_glyph_caches_and_reuses_its_glyph() {
+    let (mut stage, mut image) = stage(Some(32));
+    let mut order = vec![0x09, 0x18, 0xff, 0x7f, 0x00]; // FastGlyph, fields 1 to 15, cacheId
+    order.extend_from_slice(&[0x00, 0x20]); // ulCharInc, SO_CHAR_INC_EQUAL_BM_BASE
+    order.extend_from_slice(&[0xff, 0xff, 0xff, 0x00, 0x00, 0xff]); // BackColor (text), ForeColor (opaque)
+    for value in [20, 20, 59, 21, 20, 20, 59, 21, 20, 20] {
+        order.extend_from_slice(&i16_bytes(value));
+    }
+    // cacheIndex 7, x 0, y 0, cx 8, cy 2, then the 8x2 bitmap.
+    order.extend_from_slice(&[7, 7, 0, 0, 8, 2, 0xf0, 0x0f]);
+    draw(&mut stage, &mut image, 1, &order);
+    assert_eq!(pixel(&image, 20, 20), WHITE);
+    assert_eq!(pixel(&image, 24, 20), BLUE);
+    assert_eq!(pixel(&image, 24, 21), WHITE);
+    assert_eq!(pixel(&image, 28, 20), BLUE);
+
+    // Only X (40) and the data change: draw glyph 7 from the cache.
+    let order = [0x01, 0x00, 0x50, 40, 0, 1, 7];
+    draw(&mut stage, &mut image, 1, &order);
+    assert_eq!(pixel(&image, 40, 20), WHITE);
+    assert_eq!(pixel(&image, 44, 20), BLUE);
+    assert_eq!(pixel(&image, 44, 21), WHITE);
+}
+
+/// A Cache Brush order storing a `width` x `height` 24 bpp brush at index 3: red and green halves on the top four rows,
+/// blue on the others.
+fn cache_color_brush(width: u8, height: u8) -> Vec<u8> {
+    let mut body = vec![0x03, 0x05, width, height, 0x00, 0x00]; // cacheIndex, BMF_24BPP, cx, cy, style, iBytes
+    // Rows are sent bottom row first, pixels as blue, green, red.
+    for y in (0..usize::from(height)).rev() {
+        for x in 0..usize::from(width) {
+            let pixel = match (y < 4, x < 4) {
+                (true, true) => [0x00, 0x00, 0xff],
+                (true, false) => [0x00, 0xff, 0x00],
+                (false, _) => [0xff, 0x00, 0x00],
+            };
+            body.extend_from_slice(&pixel);
+        }
+    }
+    body[5] = u8::try_from(body.len() - 6).unwrap_or(0);
+    secondary_order(0x07, 0, &body)
+}
+
+/// A 16x16 PatBlt at (0, 0) with cached brush 3, a color brush (BS_CACHED with BMF_24BPP).
+#[rustfmt::skip]
+const PAT_BLT_CACHED_BRUSH: [u8; 23] = [
+    0x09, 0x01, 0xff, 0x07, // PatBlt, fields 1 to 11
+    0, 0, 0, 0, 16, 0, 16, 0, 0xf0, // rectangle, PATCOPY
+    0, 0, 0, 0, 0, 0, // BackColor, ForeColor
+    0, 0, 0x85, 0x03, // origin, BS_CACHED | BMF_24BPP, cache index
+];
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.2.7 (Cache Brush: brushData rows bottom row first) and §2.2.2.2.1.1.2.3 (BS_CACHED
+// brushes take the cache index from BrushHatch); the 8x8 brush tiles the destination
+#[test]
+fn cached_color_brush_tiles_the_pat_blt() {
+    let (mut stage, mut image) = stage(Some(32));
+    let mut orders = cache_color_brush(8, 8);
+    orders.extend_from_slice(&PAT_BLT_CACHED_BRUSH);
+    draw(&mut stage, &mut image, 2, &orders);
+    assert_eq!(pixel(&image, 0, 0), RED);
+    assert_eq!(pixel(&image, 4, 3), GREEN);
+    assert_eq!(pixel(&image, 3, 4), BLUE);
+    assert_eq!(pixel(&image, 8, 0), RED);
+    assert_eq!(pixel(&image, 12, 11), GREEN);
+    assert_eq!(pixel(&image, 15, 15), BLUE);
+    assert_eq!(pixel(&image, 16, 0), BLACK);
+}
+
+// oracle: spec MS-RDPBCGR §2.2.7.1.7 (BRUSH_COLOR_8x8: brushes are limited to 8 by 8 pixels); mutant guard against
+// drawing the first 64 pixels of a larger brush as if it were 8x8
+#[test]
+fn color_brushes_larger_than_eight_by_eight_are_not_drawn() {
+    let (mut stage, mut image) = stage(Some(32));
+    let mut orders = cache_color_brush(8, 9);
+    orders.extend_from_slice(&PAT_BLT_CACHED_BRUSH);
+    draw(&mut stage, &mut image, 2, &orders);
+    assert_eq!(pixel(&image, 0, 0), BLACK);
+    assert_eq!(pixel(&image, 3, 4), BLACK);
+}
+
+/// Draws a `width` x `height` 32 bpp red bitmap at (0, 0) through a Cache Bitmap Revision 1 order and a MemBlt.
+fn draw_revision_1_bitmap(width: u8, height: u8) -> DecodedImage {
+    let (mut stage, mut image) = stage(Some(32));
+    let data = [0x00, 0x00, 0xff, 0x00].repeat(usize::from(width) * usize::from(height));
+    // cacheId, pad, width, height, bpp, bitmapLength, cacheIndex
+    let mut body = vec![0x00, 0x00, width, height, 32];
+    body.extend_from_slice(&u16::try_from(data.len()).unwrap().to_le_bytes());
+    body.extend_from_slice(&[0x01, 0x00]);
+    body.extend_from_slice(&data);
+    let mut orders = secondary_order(0x00, 0, &body);
+    #[rustfmt::skip]
+    orders.extend_from_slice(&[
+        0x09, 0x0d, 0xff, 0x01,
+        0x00, 0x00,
+        0, 0, 0, 0, width, 0, height, 0, 0xcc, 0, 0, 0, 0,
+        0x01, 0x00,
+    ]);
+    draw(&mut stage, &mut image, 2, &orders);
+    image
+}
+
+// oracle: spec MS-RDPEGDI §3.1.1.1.1 (each bitmap cache holds bitmaps of its tile size, 16x16 pixels for cache 0);
+// mutant guard against storing Revision 1 bitmaps of any size
+#[test]
+fn revision_1_bitmaps_larger_than_their_cache_cell_are_not_cached() {
+    let image = draw_revision_1_bitmap(16, 16);
+    assert_eq!(pixel(&image, 15, 15), RED);
+
+    let image = draw_revision_1_bitmap(17, 16);
+    assert_eq!(pixel(&image, 0, 0), BLACK);
+}
+
+// oracle: spec MS-RDPBCGR §2.2.9.1.1.3.1.2.4 (REGULAR_COLOR_IMAGE 0x4 and REGULAR_COLOR_RUN 0x3 orders, run length in
+// the low five bits) and §2.2.9.1.1.3.1.2.2 (the bitmap is stored bottom scanline first)
+#[test]
+fn rle_cached_bitmap_is_drawn_bottom_row_first() {
+    #[rustfmt::skip]
+    let rle = [
+        0x82, 0x00, 0x00, 0xff, 0x00, 0xff, 0x00, // REGULAR_COLOR_IMAGE of 2: red, green (bottom row)
+        0x62, 0xff, 0x00, 0x00, // REGULAR_COLOR_RUN of 2: blue (top row)
+    ];
+    let screen = draw_cached_bitmap(2, 2, 5, true, &rle);
+    let at = |x: usize, y: usize| -> [u8; 4] {
+        let at = (y * usize::from(SIZE) + x) * 4;
+        screen[at..at + 4].try_into().unwrap()
+    };
+    assert_eq!(at(0, 0), BLUE);
+    assert_eq!(at(1, 0), BLUE);
+    assert_eq!(at(0, 1), RED);
+    assert_eq!(at(1, 1), GREEN);
+    assert_eq!(at(2, 1), BLACK);
+}
 
 // oracle: spec MS-RDPEGDI §2.2.2.2.1.3.2 (Create Offscreen Bitmap), §2.2.2.2.1.3.3 (Switch Surface) and
 // §2.2.2.2.1.1.2.9 (MemBlt from TS_BITMAPCACHE_SCREEN_ID)

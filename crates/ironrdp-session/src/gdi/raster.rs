@@ -1,8 +1,8 @@
 //! Raster operations on 32-bit surfaces.
 //!
-//! Pixels stay in the framebuffer's byte order. Raster operations are bitwise, so they apply to
-//! the four bytes of a pixel at once whatever the channel order; the alpha byte is then set to
-//! opaque.
+//! Pixels stay in the framebuffer's byte order.
+//! Raster operations are bitwise, so they apply to the four bytes of a pixel at once whatever the
+//! channel order; the alpha byte is then set to opaque.
 
 use ironrdp_graphics::image_processing::PixelFormat;
 
