@@ -27,17 +27,43 @@ pub enum ChromeHover {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    Navigate { tab: i32, url: String },
+    Navigate {
+        tab: i32,
+        url: String,
+    },
     NewTab,
-    CloseTab { id: i32 },
-    Activate { id: i32 },
-    Back { id: i32 },
-    Forward { id: i32 },
-    Reload { id: i32 },
-    Stop { id: i32 },
-    Print { id: i32 },
-    Zoom { id: i32, delta: i8 },
+    CloseTab {
+        id: i32,
+    },
+    Activate {
+        id: i32,
+    },
+    Back {
+        id: i32,
+    },
+    Forward {
+        id: i32,
+    },
+    Reload {
+        id: i32,
+    },
+    Stop {
+        id: i32,
+    },
+    Print {
+        id: i32,
+    },
+    Zoom {
+        id: i32,
+        delta: i8,
+    },
     CancelDownloads,
+    /// Put this text, which the address field copied or cut, on the clipboard.
+    Copy {
+        text: String,
+    },
+    /// Paste the clipboard's text into the address field.
+    Paste,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -770,6 +796,22 @@ impl Model {
                     self.anchor = 0;
                     self.cursor = self.address.len();
                     return KeyResult::Consumed;
+                }
+                Key::Character(key @ ('c' | 'C' | 'x' | 'X')) if self.focused => {
+                    self.pending_surrogate = None;
+                    let (start, end) = (self.cursor.min(self.anchor), self.cursor.max(self.anchor));
+                    if start == end {
+                        return KeyResult::Consumed;
+                    }
+                    let text = self.address[start..end].to_owned();
+                    if key.eq_ignore_ascii_case(&'x') {
+                        self.replace_selection("");
+                    }
+                    return KeyResult::Action(Action::Copy { text });
+                }
+                Key::Character('v' | 'V') if self.focused => {
+                    self.pending_surrogate = None;
+                    return KeyResult::Action(Action::Paste);
                 }
                 _ => {}
             }

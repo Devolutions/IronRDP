@@ -95,6 +95,14 @@ impl PrivateClipboard {
         Ok(Some(snapshot))
     }
 
+    /// The text on the browser's clipboard, such as the client's after redirection.
+    pub fn text(&self) -> anyhow::Result<Option<String>> {
+        self.read_kind(TEXT)?
+            .map(String::from_utf8)
+            .transpose()
+            .context("private clipboard text is not valid UTF-8")
+    }
+
     fn read_kind(&self, kind: c_int) -> anyhow::Result<Option<Vec<u8>>> {
         // SAFETY: A null buffer with zero capacity only queries the length.
         let length = unsafe { (self.read)(kind, std::ptr::null_mut(), 0) };

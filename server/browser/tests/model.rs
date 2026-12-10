@@ -169,6 +169,47 @@ fn address_character_keys_leave_text_insertion_to_the_caller() {
 }
 
 #[test]
+fn address_copies_cuts_and_pastes_through_the_clipboard() {
+    // oracle: Chromium's omnibox: Ctrl+C copies the selection, Ctrl+X also removes it, and Ctrl+V pastes over it.
+    let mut model = model();
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Modifiers::default()
+    };
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+    // An unfocused address leaves the shortcuts to the page.
+    assert_eq!(model.key(Key::Character('c'), ctrl), KeyResult::Unhandled);
+    assert_eq!(model.key(Key::Character('v'), ctrl), KeyResult::Unhandled);
+    model.key(Key::Character('l'), ctrl);
+    model.text("https://a.test/😀");
+    // Nothing selected: nothing to copy, and the address stays.
+    assert_eq!(model.key(Key::Character('c'), ctrl), KeyResult::Consumed);
+    model.key(Key::Left, shift);
+    assert_eq!(
+        model.key(Key::Character('C'), ctrl),
+        KeyResult::Action(Action::Copy {
+            text: "😀".to_owned()
+        })
+    );
+    assert_eq!(model.address(), "https://a.test/😀");
+    assert_eq!(
+        model.key(Key::Character('x'), ctrl),
+        KeyResult::Action(Action::Copy {
+            text: "😀".to_owned()
+        })
+    );
+    assert_eq!(model.address(), "https://a.test/");
+    model.key(Key::Character('a'), ctrl);
+    assert_eq!(model.key(Key::Character('v'), ctrl), KeyResult::Action(Action::Paste));
+    // The caller pastes the clipboard's text over the selection, without its line breaks.
+    assert!(model.text("https://b.test/\r\n"));
+    assert_eq!(model.address(), "https://b.test/");
+}
+
+#[test]
 fn metadata_updates_do_not_overwrite_address_edits() {
     // oracle: mutant overwriting an address draft with a navigation update.
     let mut model = model();
