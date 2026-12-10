@@ -56,7 +56,7 @@ tokio = { version = "1", features = ["net", "macros", "sync", "rt", "time"] } # 
 tokio-rustls = { version = "0.26.2", default-features = false, features = ["logging", "tls12"] } # public
 async-trait = "0.1.67"
 ironrdp-async = { path = "../ironrdp-async", version = "0.14.0" }
-ironrdp-connector = { path = "../ironrdp-connector", version = "0.14.0" } # public
+ironrdp-connector = { path = "../ironrdp-connector", version = "0.14.0", default-features = false } # public
 ironrdp-core = { path = "../ironrdp-core", version = "0.3.1" }
 ironrdp-egfx = { path = "../ironrdp-egfx", version = "0.6.0", optional = true }
 ironrdp-error = { path = "../ironrdp-error", version = "0.2.1", features = ["std"] } # public
