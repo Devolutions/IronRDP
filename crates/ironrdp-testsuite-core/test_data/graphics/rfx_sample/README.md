@@ -7,4 +7,7 @@ The Y component of the sample tile in MS-RDPRFX 4.2.4.3 Inverse Quantization/DWT
 | `y_reconstructed_12_4.bin` | The 12.4 dump of section 4.2.4.3.3.7 in raster order, 4096 little-endian `i16` values |
 
 The tile's dequantized sub-bands are `ENCODED_DWT` in `tests/graphics/dwt.rs`, which holds their 11.5 dumps (sections 4.2.4.3.1.1 to 4.2.4.3.3.4, the 16 zeros the LH1 dump lists past its 1024 values left out).
-The 11.5 dumps are complete, while the 12.4 dump of LH2 lists only 248 of its 256 values, and every 12.4 sub-band value the document gives is half its 11.5 one.
+Every 12.4 sub-band value the document gives is half its 11.5 one.
+
+`y_reconstructed_12_4.bin` is the document's reconstruction dump verbatim: All 4096 values of section 4.2.4.3.3.7, with nothing filled in.
+The test builds its input from the 11.5 dumps, each value divided by 32, and checks its output against this file.

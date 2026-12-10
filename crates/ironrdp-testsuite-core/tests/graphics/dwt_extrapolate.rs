@@ -53,8 +53,11 @@ proptest! {
     }
 }
 
-// oracle: reference Devolutions/IronRDP@f98f51e82d73:crates/ironrdp-graphics/src/dwt_extrapolate.rs (the scalar inverse
-// transform, kept in `scalar` below with its narrowing saturating)
+// oracle: reference `scalar` below, the scalar inverse transform of
+// Devolutions/IronRDP@f98f51e82d73:crates/ironrdp-graphics/src/dwt_extrapolate.rs with its narrowing made saturating
+// oracle: mutant wrapping that narrowing again, which a_coarsely_quantized_tile_corner_saturates_instead_of_wrapping in
+// crates/ironrdp-testsuite-core/tests/graphics/progressive.rs catches (saturating is a choice of this decoder for the
+// i16 headroom at 12.4, which no spec decides)
 proptest! {
     #[test]
     fn inverse_matches_the_scalar_transform(coefficients in samples()) {
@@ -93,8 +96,12 @@ fn bright_last_row_and_column(row: usize, col: usize) -> i16 {
     }
 }
 
-// oracle: reference Devolutions/IronRDP@f98f51e82d73:crates/ironrdp-graphics/src/dwt_extrapolate.rs (the scalar forward
-// and inverse transforms, kept in `scalar` below, the inverse with its narrowing saturating)
+// oracle: reference `scalar` below, the scalar forward and inverse transforms of
+// Devolutions/IronRDP@f98f51e82d73:crates/ironrdp-graphics/src/dwt_extrapolate.rs, the inverse with its narrowing made
+// saturating
+// oracle: mutant wrapping that narrowing again, which a_coarsely_quantized_tile_corner_saturates_instead_of_wrapping in
+// crates/ironrdp-testsuite-core/tests/graphics/progressive.rs catches (saturating is a choice of this decoder for the
+// i16 headroom at 12.4, which no spec decides)
 //
 // Each pattern is a tile for the forward transform and a coefficient set for the inverse one.
 #[rstest]
@@ -124,7 +131,7 @@ fn matches_the_scalar_transform_on_extreme_input(#[case] sample: fn(usize, usize
 
 /// The scalar reduce-extrapolate transform as it stood at Devolutions/IronRDP@f98f51e82d73, one sample at a time in
 /// `i32`, kept as the reference model for the vectorized one.
-/// Its inverse narrows by saturating at the `i16` limits instead of wrapping, as the decoder now does.
+/// Its inverse narrows by saturating at the `i16` limits instead of wrapping, as the decoder does.
 mod scalar {
     pub(super) fn decode(buffer: &mut [i16], temp: &mut [i16]) {
         decode_block(&mut buffer[3807..], temp, 9, 8);

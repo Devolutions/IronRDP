@@ -434,7 +434,7 @@ pub fn encode_first_pass(
 /// For tiles of 8-bit samples quantized with factors up to 13 on every band, every value either inverse DWT stores
 /// fits an `i16` at 12.4 too, and the base tables of the Microsoft protocol test suite's encoder go no higher than 10.
 /// Past that, the reduce-extrapolate inverse can reach the limit at a tile corner, and it saturates there; for the
-/// original-DWT inverse no bound decides, and a search over full-contrast tiles found at most 1024 levels at factor 15.
+/// original-DWT inverse no bound decides, and a search over full-contrast tiles found no value that wraps at factor 15.
 ///
 /// [3.1.8.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/b550d1b5-f7d9-4a0c-9141-b3dca9d7f525
 /// [4.2.4.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/140ad8fb-24fb-4170-a0d0-7cfab9eac8b3
@@ -749,8 +749,10 @@ fn clamp_u8(value: i64) -> u8 {
 
 /// ITU-R BT.601 YCbCr to RGB with 16-bit fixed-point coefficients, from samples carrying [`SAMPLE_FRACTION_BITS`]
 /// fractional bits.
-/// The descale rounds a half up, which matches the sample image of MS-RDPRFX 4.2.4.4 Inverse Color Conversion more
+/// The descale rounds a half up, which matches the sample image of [MS-RDPRFX] 4.2.4.4 Inverse Color Conversion more
 /// closely than truncating does.
+///
+/// [MS-RDPRFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/62495a4a-a495-46ea-b459-5cde04c44549
 ///
 /// The samples come off the wire and can reach the full i16 range, where
 /// the fixed-point products overflow i32. Widening keeps the arithmetic
@@ -1112,9 +1114,13 @@ impl TileState {
             crate::dwt_extrapolate::decode(&mut cb_buf, &mut temp);
             crate::dwt_extrapolate::decode(&mut cr_buf, &mut temp);
         } else {
-            // UNTESTED: This inverse wraps rather than saturates, so at 12.4 every value it stores must fit an i16.
-            // That's proven for factors up to 13 on every band, while at 14 and 15 only a search backs it (at most
-            // 1024 levels), so check it again before carrying more fractional bits or quantizing this path harder.
+            // This inverse wraps rather than saturates, so at 12.4 every value it stores must fit an i16.
+            // That's proven for factors up to 13 on every band.
+            // At 14 and 15 a search backs it, and the test
+            // the_original_dwt_inverse_doesnt_wrap_on_the_worst_tiles_a_search_found
+            // keeps the two worst tiles it found.
+            // UNTESTED: apart from those two tiles and the sample tile, no test covers it, so check it again before
+            // carrying more fractional bits or quantizing this path harder.
             let mut dwt_temp = [0i16; COEFFICIENTS_PER_COMPONENT];
             crate::dwt::decode(&mut y_buf, &mut dwt_temp);
             crate::dwt::decode(&mut cb_buf, &mut dwt_temp);
