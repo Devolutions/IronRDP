@@ -3,8 +3,9 @@
 /// The drawing order caches a client advertises in its capability sets, and therefore the cache
 /// indices a server may use.
 ///
-/// Capability negotiation and the order renderer read the same value, so the renderer can reject
-/// any index outside what was advertised.
+/// The order renderer of `ironrdp-session` sizes its caches with [`ClientCacheLimits::DEFAULT`],
+/// so a client that renders drawing orders must advertise those values, and the renderer can then
+/// reject any index outside what was advertised.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClientCacheLimits {
     /// Entries of each Revision 2 bitmap cache ([MS-RDPBCGR] 2.2.7.1.4.2).

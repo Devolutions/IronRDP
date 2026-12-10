@@ -6,6 +6,9 @@
 //! It draws into the [`DecodedImage`] or into the current offscreen bitmap.
 //!
 //! UNTESTED: drawing under a software pointer has no rendering test.
+//! Neither has the advance of vertical text with SO_CHAR_INC_EQUAL_BM_BASE, which uses the glyph
+//! height: [MS-RDPEGDI] 2.2.2.2.1.1.2.13 does not say how far vertical glyphs advance then, and
+//! FreeRDP advances horizontally.
 //!
 //! [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
 
@@ -274,7 +277,11 @@ impl OrderRenderer {
                 for entry in cache.glyphs {
                     match glyphs.get_mut(usize::from(entry.cache_index)) {
                         Some(slot) => *slot = Some(entry.glyph),
-                        None => warn!(index = entry.cache_index, "Glyph cache index out of range"),
+                        None => warn!(
+                            cache_id = cache.cache_id,
+                            cache_index = entry.cache_index,
+                            "Glyph cache index out of range"
+                        ),
                     }
                 }
             }
@@ -282,17 +289,22 @@ impl OrderRenderer {
                 let index = usize::from(brush.cache_index);
                 if brush.width != 8 || brush.height != 8 {
                     // The connector advertises BRUSH_COLOR_8x8.
-                    warn!(index, brush.width, brush.height, "Brush is not 8x8");
+                    warn!(
+                        cache_index = brush.cache_index,
+                        width = brush.width,
+                        height = brush.height,
+                        "Brush is not 8x8"
+                    );
                 } else if brush.bpp == 1 {
                     let rows = <[u8; 8]>::try_from(brush.data.as_slice()).ok();
                     match (self.mono_brushes.get_mut(index), rows) {
                         (Some(slot), Some(rows)) => *slot = Some(rows),
-                        _ => warn!(index, "Invalid monochrome brush"),
+                        _ => warn!(cache_index = brush.cache_index, "Invalid monochrome brush"),
                     }
                 } else {
                     match self.color_brushes.get_mut(index) {
                         Some(slot) => *slot = Some(brush),
-                        None => warn!(index, "Brush cache index out of range"),
+                        None => warn!(cache_index = brush.cache_index, "Brush cache index out of range"),
                     }
                 }
             }
@@ -376,6 +388,8 @@ impl OrderRenderer {
             },
             BrushStyle::Cached(index) => {
                 let index = usize::from(index);
+                // The low nibble is the color depth of the cached brush, BMF_1BPP for a monochrome one
+                // ([MS-RDPEGDI] 2.2.2.2.1.1.2.3).
                 if brush.style & 0x0F == 1 {
                     Pattern::Mono {
                         rows: (*self.mono_brushes.get(index)?)?,
@@ -610,7 +624,11 @@ impl OrderRenderer {
                 .and_then(|cache| cache.get_mut(usize::from(data.cache_index)))
             {
                 Some(slot) => *slot = Some(glyph.clone()),
-                None => warn!(order.cache_id, data.cache_index, "FastGlyph cache index out of range"),
+                None => warn!(
+                    cache_id = order.cache_id,
+                    cache_index = data.cache_index,
+                    "FastGlyph cache index out of range"
+                ),
             }
         }
 
@@ -1018,6 +1036,9 @@ fn read_delta(data: &[u8], index: &mut usize) -> i32 {
 
 /// Resolves glyph indices and fragment operators ([MS-RDPEGDI] 2.2.2.2.1.1.2.13) into glyph
 /// positions, storing fragments as it goes.
+///
+/// Fragments do not nest: a fragment is laid out by a recursive call with `allow_fragments`
+/// off, which keeps this terminating.
 ///
 /// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
 fn lay_out_glyphs(

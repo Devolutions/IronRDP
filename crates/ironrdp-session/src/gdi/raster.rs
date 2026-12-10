@@ -133,7 +133,7 @@ impl Canvas<'_> {
     }
 
     fn offset(&self, x: i32, y: i32) -> usize {
-        // Callers clip to `bounds` first, so both coordinates are non-negative and in range.
+        // INVARIANT: callers clip to `bounds` first, so both coordinates are non-negative and in range.
         (usize::try_from(y).unwrap_or(0) * self.width + usize::try_from(x).unwrap_or(0)) * BYTES_PER_PIXEL
     }
 
