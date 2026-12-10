@@ -109,6 +109,18 @@ internal static class SmokeTests
                 AssertConnectorChannels(connector, "rdpdr", "rdpsnd", "drdynvc");
             });
         }
+        else if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+        {
+            // oracle: mutant discard the drive configured before connector creation
+            yield return ("Unix config with a redirected drive advertises rdpdr and rdpsnd", () =>
+            {
+                var builder = TlsConfigBuilder();
+                builder.AddRedirectedDrive("Shared", Path.GetTempPath(), false);
+                var connector = ClientConnector.New(builder.Build(), "127.0.0.1:33890");
+
+                AssertConnectorChannels(connector, "rdpdr", "rdpsnd");
+            });
+        }
         else
         {
             // oracle: mutant allow redirected drives on unsupported platforms
@@ -116,7 +128,7 @@ internal static class SmokeTests
             {
                 var builder = ConfigBuilder.New();
                 var error = Throws<IronRdpException>(() => builder.AddRedirectedDrive("Shared", @"C:\shared", true));
-                True(error.Message.Contains("drive redirection is supported only on Windows"), $"error message: {error.Message}");
+                True(error.Message.Contains("drive redirection is supported only on Windows, Linux and macOS"), $"error message: {error.Message}");
             });
         }
 
