@@ -34,6 +34,10 @@ crates are not forced onto a specific one:
   building the client configuration panics. Use this to plug in a custom or pure-Rust
   provider.
 
+With rustls 0.23.48 or later and the default AWS-LC provider, TLS 1.3 prefers the hybrid post-quantum group `X25519MLKEM768`.
+Classical key exchange remains available for peers that do not support the hybrid group.
+This setting applies only to Rust-managed TLS, not to .NET connections made with `SslStream`.
+
 The rationale is two-fold:
 
 - It makes deliberate the choice of the TLS backend.
