@@ -66,7 +66,7 @@ pub(super) fn add_build_entries(section: &str, entries: &[String]) -> String {
     } else {
         let position = groups
             .iter()
-            .position(|group| group_order(group) > group_order(BUILD_GROUP))
+            .position(|group| group_order(BUILD_GROUP) < group_order(group))
             .unwrap_or(groups.len());
         groups.insert(position, format!("{BUILD_GROUP}\n\n{items}\n"));
     }
@@ -140,6 +140,8 @@ pub(super) fn section(changelog: &str, version: Version) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
 
     fn v(value: &str) -> Version {
@@ -212,6 +214,24 @@ mod tests {
             insert(None, "# Changelog\n\nIntro.\n", "## [[0.3.0](a)] - 2026-12-10\n\n- New"),
             "# Changelog\n\nIntro.\n\n\n## [[0.3.0](a)] - 2026-12-10\n\n- New\n"
         );
+    }
+
+    // oracle: property, the section `insert` writes is the one `section` reads back, including next to a version it prefixes
+    #[rstest]
+    #[case::new_changelog(None, "0.1.1")]
+    #[case::above_a_release_it_prefixes(Some("# Changelog\n\n\n## [[0.1.10](a)] - 2026-10-23\n\n- Old\n"), "0.1.1")]
+    #[case::above_a_release_prefixing_it(Some("# Changelog\n\n\n## [[0.1.1](a)] - 2026-10-23\n\n- Old\n"), "0.1.10")]
+    #[case::replacing_unreleased(
+        Some("# Changelog\n\n\n## [Unreleased]\n\n## [[0.3.0](a)] - 2026-10-27\n\n- Old\n"),
+        "0.4.0"
+    )]
+    fn inserted_section_reads_back(#[case] changelog: Option<&str>, #[case] version: &str) {
+        let body = "### <!-- 7 -->Build\n\n- Update `x` dependency to 0.2";
+        let release = format!("## [[{version}](b)] - 2026-12-10\n\n{body}");
+
+        let changelog = insert(changelog, "# Changelog\n", &release);
+
+        assert_eq!(section(&changelog, v(version)).as_deref(), Some(body));
     }
 
     // oracle: reference crates/ironrdp-svc/CHANGELOG.md, whose sections end where the next release header starts

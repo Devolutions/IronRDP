@@ -8,6 +8,8 @@ Apply fixes as commits on top of the generated one; the daily regeneration leave
 Source, README, MSRV, toolchain, and CI changes belong on the repository's default branch first; dispatch the workflow with `force` to regenerate the release PR with them.
 Resolve the PR's actual base branch rather than assuming `main` or `master`.
 
+A crate is released when, since its last `<name>-v<version>` tag, a commit touching its directory has type `feat`, `docs`, `fix`, `build` or `perf` or is marked breaking, or a workspace value it inherits outside dev-dependencies changed.
+Other commit types, such as `chore`, `style`, `refactor`, `test` and `ci`, do not release a crate on their own, since they do not change what its users get.
 The PR description lists each release with its reasons, the cargo-semver-checks results, and the crates held back from publishing.
 Confirm by hand each version under "Not semver-checked", since cargo-semver-checks could not rule out a breaking change there.
 A crate missing from crates.io is held with its dependants, because trusted publishing cannot create a crate; publish it manually once, then push its `<name>-v<version>` tag at the published commit so later releases start from it.

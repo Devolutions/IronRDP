@@ -100,7 +100,7 @@ mod tests {
         }
     }
 
-    // oracle: spec cliff.toml `commit_parsers`, which give these types a changelog group and skip chore, style, refactor, test and ci
+    // oracle: reference .github/skills/release-prep/SKILL.md release rule, which releases feat, docs, fix, build and perf and no other type
     #[rstest]
     #[case::feature("feat(pdu): add X", true)]
     #[case::fix("fix: reject Y", true)]

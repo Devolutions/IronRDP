@@ -588,23 +588,18 @@ fn statuses<'a>(
     tags: &BTreeMap<String, Version>,
     published: &BTreeMap<String, Version>,
 ) -> BTreeMap<&'a str, Status> {
-    let publishable: BTreeSet<&str> = order
-        .iter()
-        .filter(|package| package.publish)
-        .map(|package| package.name.as_str())
-        .collect();
     let mut statuses = BTreeMap::new();
 
     for package in order.iter().filter(|package| package.publish) {
-        let blocking_dep = package.deps.iter().find_map(|dep| {
-            if !publishable.contains(dep.name.as_str()) {
-                Some(format!("depends on `{}`, which is not published", dep.name))
-            } else if let Some(Status::Held { .. }) = statuses.get(dep.name.as_str()) {
-                Some(format!("depends on `{}`, which is held", dep.name))
-            } else {
-                None
-            }
-        });
+        // Dependencies come first in `order`, so a dependency without a status is not publishable.
+        let blocking_dep = package
+            .deps
+            .iter()
+            .find_map(|dep| match statuses.get(dep.name.as_str()) {
+                None => Some(format!("depends on `{}`, which is not published", dep.name)),
+                Some(Status::Held { .. }) => Some(format!("depends on `{}`, which is held", dep.name)),
+                Some(Status::Releasable { .. }) => None,
+            });
 
         let status = match (published.get(&package.name), tags.get(&package.name), blocking_dep) {
             (None, _, _) => Status::Held {
@@ -1084,11 +1079,24 @@ ironrdp-svc = { path = "../ironrdp-svc", version = "0.9" } # public
     #[case::tilde("~0.10.1", "0.10.9", Some(true))]
     #[case::tilde_minor("~1.2.3", "1.3.0", Some(false))]
     #[case::exact("=0.3.1", "0.3.2", Some(false))]
-    #[case::exact_two_components("=1.2", "1.2.5", Some(true))]
-    #[case::exact_two_components_next_minor("=1.2", "1.3.0", Some(false))]
+    #[case::caret_major_zero("^0", "0.9.0", Some(true))]
+    #[case::caret_major_zero_reaching_1_0("^0", "1.0.0", Some(false))]
+    #[case::caret_0_0_two_components("^0.0", "0.1.0", Some(false))]
     #[case::comparison(">=1", "2.0.0", None)]
     #[case::several_comparators("^0.1, <0.1.5", "0.1.2", None)]
     fn requirement_acceptance(#[case] requirement: &str, #[case] version: &str, #[case] expected: Option<bool>) {
+        assert_eq!(requirement_accepts(requirement, v(version)), expected);
+    }
+
+    // oracle: reference semver crate `Op::Exact` docs, where `=I.J` means `>=I.J.0, <I.(J+1).0`, the matching Cargo applies to requirements
+    #[rstest]
+    #[case::same_minor("=1.2", "1.2.5", Some(true))]
+    #[case::next_minor("=1.2", "1.3.0", Some(false))]
+    fn exact_requirement_with_two_components(
+        #[case] requirement: &str,
+        #[case] version: &str,
+        #[case] expected: Option<bool>,
+    ) {
         assert_eq!(requirement_accepts(requirement, v(version)), expected);
     }
 
@@ -1120,11 +1128,12 @@ ironrdp-svc = { path = "../ironrdp-svc", version = "0.9" } # public
         }
     }
 
-    fn held(statuses: &BTreeMap<&str, Status>) -> Vec<String> {
+    /// The held crates with their reasons.
+    fn held<'a>(statuses: &'a BTreeMap<&str, Status>) -> BTreeMap<&'a str, &'a str> {
         statuses
             .iter()
             .filter_map(|(name, status)| match status {
-                Status::Held { reason } => Some(format!("{name}: {reason}")),
+                Status::Held { reason } => Some((*name, reason.as_str())),
                 Status::Releasable { .. } => None,
             })
             .collect()
@@ -1149,14 +1158,14 @@ ironrdp-svc = { path = "../ironrdp-svc", version = "0.9" } # public
 
         let order = topological_order(&packages);
         let statuses = statuses(&order, &released, &released);
+        let held = held(&statuses);
 
         assert_eq!(
-            held(&statuses),
-            [
-                "ironrdp-agent: depends on `ironrdp-daemon`, which is held",
-                "ironrdp-daemon: not on crates.io: publish it manually once, then push its `ironrdp-daemon-v0.1.0` tag at the published commit",
-            ]
+            held.keys().copied().collect::<Vec<_>>(),
+            ["ironrdp-agent", "ironrdp-daemon"]
         );
+        assert!(held["ironrdp-agent"].contains("`ironrdp-daemon`"));
+        assert!(held["ironrdp-daemon"].contains("not on crates.io"));
         assert!(matches!(statuses["ironrdp-pdu"], Status::Releasable { .. }));
     }
 
@@ -1171,14 +1180,13 @@ ironrdp-svc = { path = "../ironrdp-svc", version = "0.9" } # public
         let published = versions(&[("ironrdp-published", "0.2.0")]);
 
         let order = topological_order(&packages);
+        let statuses = statuses(&order, &tags, &published);
+        let held = held(&statuses);
 
-        assert_eq!(
-            held(&statuses(&order, &tags, &published)),
-            [
-                "ironrdp-published: on crates.io as 0.2.0 without a release tag: push `ironrdp-published-v0.2.0` at the commit it was published from",
-                "ironrdp-tagged: not on crates.io: publish it manually once, then push its `ironrdp-tagged-v0.1.0` tag at the published commit",
-            ]
-        );
+        assert_eq!(held.len(), 2);
+        // The tag to push is the one of the published version, where the next release's history starts.
+        assert!(held["ironrdp-published"].contains("`ironrdp-published-v0.2.0`"));
+        assert!(held["ironrdp-tagged"].contains("not on crates.io"));
     }
 
     // oracle: spec Cargo Book, Publishing §cargo publish, which rejects a dependency that is not on the registry
@@ -1191,11 +1199,11 @@ ironrdp-svc = { path = "../ironrdp-svc", version = "0.9" } # public
         let released = versions(&[("ironrdp-a", "0.1.0")]);
 
         let order = topological_order(&packages);
+        let statuses = statuses(&order, &released, &released);
+        let held = held(&statuses);
 
-        assert_eq!(
-            held(&statuses(&order, &released, &released)),
-            ["ironrdp-a: depends on `ironrdp-internal`, which is not published"]
-        );
+        assert_eq!(held.keys().copied().collect::<Vec<_>>(), ["ironrdp-a"]);
+        assert!(held["ironrdp-a"].contains("`ironrdp-internal`"));
     }
 
     // oracle: spec Cargo Book, Publishing, where a dependency must be on crates.io before its dependants
@@ -1207,12 +1215,21 @@ ironrdp-svc = { path = "../ironrdp-svc", version = "0.9" } # public
             package("ironrdp-pdu", true, &[]),
         ];
 
-        let order: Vec<&str> = topological_order(&packages)
-            .into_iter()
-            .map(|package| package.name.as_str())
-            .collect();
+        let order = topological_order(&packages);
+        let position = |name: &str| order.iter().position(|package| package.name == name);
 
-        assert_eq!(order, ["ironrdp-pdu", "ironrdp-svc", "ironrdp-session"]);
+        assert_eq!(order.len(), packages.len());
+
+        for package in &packages {
+            for dep in &package.deps {
+                assert!(
+                    position(&dep.name) < position(&package.name),
+                    "`{}` comes before its dependency `{}`",
+                    package.name,
+                    dep.name
+                );
+            }
+        }
     }
 
     fn svc_bump() -> Bump {

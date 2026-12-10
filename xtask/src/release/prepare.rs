@@ -55,13 +55,9 @@ pub fn prepare(sh: &Shell, options: &PrepareOptions) -> anyhow::Result<()> {
         .iter()
         .map(|package| (package.name.as_str(), package))
         .collect();
-    // Manifests do not change until `apply`, so their public dependencies are read once for every propagation round.
+    // Manifests do not change until `apply`, so the public dependencies of every releasable crate are read once,
+    // including crates that only a dependency's release will pull in.
     let mut public_deps = BTreeMap::new();
-
-    for package in &order {
-        let manifest = sh.read_file(&package.manifest_path)?;
-        public_deps.insert(package.name.as_str(), public_dependencies(&manifest));
-    }
 
     let mut planned: BTreeMap<String, Planned> = BTreeMap::new();
     let mut awaiting = Vec::new();
@@ -92,8 +88,9 @@ pub fn prepare(sh: &Shell, options: &PrepareOptions) -> anyhow::Result<()> {
             .read()?
             .parse()
             .with_context(|| format!("parse Cargo.toml at {tag}"))?;
-        let manifest: toml::Table = sh
-            .read_file(&package.manifest_path)?
+        let manifest_text = sh.read_file(&package.manifest_path)?;
+        public_deps.insert(package.name.as_str(), public_dependencies(&manifest_text));
+        let manifest: toml::Table = manifest_text
             .parse()
             .with_context(|| format!("parse the manifest of `{}`", package.name))?;
         let inherited_updates = inherited::changes(&root_then, &root_now, &manifest);
@@ -236,9 +233,9 @@ fn semver_checks(
         };
 
         let line = match outcome {
-            Ok((0, 0)) => format!("`{name}`: no semver update required"),
+            Ok((0, 0)) => format!("Checked `{name}`: no semver update required"),
             Ok((major, minor)) => {
-                let change = if major > 0 { Change::Breaking } else { Change::Feature };
+                let change = if 0 < major { Change::Breaking } else { Change::Feature };
                 let raised = plan.last.bumped(change).max(plan.next);
 
                 if raised != plan.next {
@@ -246,13 +243,13 @@ fn semver_checks(
                     plan.next = raised;
                 }
 
-                format!("`{name}`: {major} major and {minor} minor check(s) failed, at least {raised}")
+                format!("Checked `{name}`: {major} major and {minor} minor check(s) failed, at least {raised}")
             }
             Err(error) => {
                 if std::env::var_os("GITHUB_ACTIONS").is_some() {
-                    println!("::warning::semver-checks did not run for `{name}`: {error}");
+                    println!("::warning::Could not semver-check `{name}`: {error}");
                 } else {
-                    println!("semver-checks did not run for `{name}`: {error}");
+                    println!("Could not semver-check `{name}`: {error}");
                 }
 
                 report.unchecked.push((name.clone(), error));
@@ -369,7 +366,9 @@ fn apply(
             sh.write_file(&package.manifest_path, manifest)?;
         }
 
-        let public = &public_deps[name.as_str()];
+        let public = public_deps
+            .get(name.as_str())
+            .context("planned crate has no public dependencies recorded")?;
         let entries: Vec<String> = plan
             .dependency_updates
             .iter()

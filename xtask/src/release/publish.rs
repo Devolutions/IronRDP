@@ -61,7 +61,7 @@ pub fn publish(sh: &Shell, dry_run: bool) -> anyhow::Result<()> {
             .get(name)
             .is_some_and(|versions| versions.contains(&package.version))
         {
-            println!("`{name}` {version} is already on crates.io");
+            println!("Skip publishing `{name}` {version}, already on crates.io");
         } else {
             let features = package.settings.publish_features.join(",");
             let mut args = Vec::new();
