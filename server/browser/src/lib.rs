@@ -26,9 +26,13 @@ mod input;
 #[cfg(feature = "runtime")]
 mod location;
 #[cfg(feature = "runtime")]
+mod lottie;
+#[cfg(feature = "runtime")]
 mod native;
 #[cfg(feature = "runtime")]
 mod patched_runtime;
+#[cfg(feature = "runtime")]
+mod pointer;
 #[cfg(feature = "runtime")]
 mod private_clipboard;
 #[cfg(feature = "runtime")]
