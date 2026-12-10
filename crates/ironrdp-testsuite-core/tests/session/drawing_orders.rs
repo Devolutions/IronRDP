@@ -5,6 +5,7 @@
 
 use ironrdp_core::encode_vec;
 use ironrdp_graphics::image_processing::PixelFormat;
+use ironrdp_graphics::pointer::DecodedPointer;
 use ironrdp_pdu::Action;
 use ironrdp_pdu::fast_path::{EncryptionFlags, FastPathHeader, FastPathUpdatePdu, Fragmentation, UpdateCode};
 use ironrdp_pdu::geometry::InclusiveRectangle;
@@ -187,6 +188,31 @@ fn cached_bitmap_is_drawn_by_mem_blt() {
     assert_eq!(pixel(&image, 11, 11), GREEN);
 }
 
+// oracle: reference FreeRDP/FreeRDP@16a7c2ec2fd0 libfreerdp/gdi/gdi.c (gdi_memblt passes nYSrc unchanged as a row of
+// the top-down bitmap); MS-RDPEGDI §2.2.2.2.1.1.2.9 counts the same row from the bottom of a bottom-up bitmap
+#[test]
+fn mem_blt_source_rows_count_from_the_top() {
+    let (mut stage, mut image) = stage(Some(32));
+    // The 2x2 bitmap of cached_bitmap_is_drawn_by_mem_blt: red and white on top, blue and green below.
+    #[rustfmt::skip]
+    let body = [
+        0x02, 0x10, 0x01,
+        0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0x00, 0x00,
+        0x00, 0x00, 0xff, 0x00, 0xff, 0xff, 0xff, 0x00,
+    ];
+    let mut orders = secondary_order(0x04, (6 << 3) | (0x01 << 7), &body);
+    #[rustfmt::skip]
+    orders.extend_from_slice(&[
+        0x09, 0x0d, 0xff, 0x01, // MemBlt, fields 1 to 9
+        0x00, 0x00, // cacheId
+        10, 0, 10, 0, 1, 0, 1, 0, // left, top, width, height
+        0xcc, 1, 0, 1, 0, // SRCCOPY, nXSrc, nYSrc
+        0x01, 0x00, // cacheIndex
+    ]);
+    draw(&mut stage, &mut image, 2, &orders);
+    assert_eq!(pixel(&image, 10, 10), GREEN);
+}
+
 // oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.7 (ScrBlt copies a screen area); mutant guard against reading pixels the
 // copy already overwrote
 #[test]
@@ -296,8 +322,8 @@ fn glyph_index_draws_text_and_reuses_fragments() {
     assert_eq!(pixel(&image, 48, 20), WHITE);
 }
 
-// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.13 (GlyphIndex: glyphs are drawn within BkLeft to BkRight, the opaque
-// rectangle is filled with BackColor)
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.13 (GlyphIndex: glyphs are drawn within BkLeft to BkRight in BackColor, "The
+// text color", and the opaque rectangle is filled with ForeColor, "Color of the opaque rectangle")
 #[test]
 fn glyphs_are_clipped_to_the_background_rectangle() {
     let (mut stage, mut image) = stage(Some(32));
@@ -698,6 +724,69 @@ fn windowing_orders_are_forwarded_alongside_drawing_orders() {
         ActiveStageOutput::WindowingOrders(orders) if orders == core::slice::from_ref(&window)
     )));
     assert_eq!(pixel(&image, 0, 0), RED);
+}
+
+// oracle: mutant guard against forwarding windowing orders, or failing the update, when Window List support was not
+// negotiated, while the drawing orders beside them are still drawn
+#[test]
+fn windowing_orders_are_dropped_without_window_support() {
+    let (mut stage, mut image) = stage(Some(32));
+    let window = WindowingOrder::Window(WindowOrder {
+        window_id: 7,
+        is_new: false,
+        body: WindowOrderBody::Deleted,
+    });
+    let mut orders = opaque_rect(0, 0, 1, 1, [0xFF, 0, 0]);
+    orders.extend_from_slice(&encode_vec(&window).unwrap());
+    let outputs = draw(&mut stage, &mut image, 2, &orders);
+    assert!(
+        !outputs
+            .iter()
+            .any(|output| matches!(output, ActiveStageOutput::WindowingOrders(_)))
+    );
+    assert_eq!(pixel(&image, 0, 0), RED);
+}
+
+// oracle: mutant guard against drawing over the software pointer, or copying it: drawing erases the pointer, draws,
+// redraws the pointer on top and reports the area it covers
+#[test]
+fn orders_draw_under_the_software_pointer() {
+    let mut stage = ActiveStageBuilder {
+        static_channels: StaticChannelSet::new(),
+        user_channel_id: 1002,
+        io_channel_id: 1003,
+        message_channel_id: None,
+        share_id: 1,
+        compression_type: None,
+        enable_server_pointer: true,
+        pointer_software_rendering: true,
+    }
+    .build();
+    stage.set_drawing_orders(Some(DrawingOrdersConfig { color_depth: 32 }));
+    let mut image = DecodedImage::new(PixelFormat::RgbA32, SIZE, SIZE);
+    draw(&mut stage, &mut image, 1, &opaque_rect(0, 0, SIZE, SIZE, [0, 0, 0]));
+    // An opaque white 1x1 pointer at (10, 10).
+    image
+        .update_pointer(std::sync::Arc::new(DecodedPointer {
+            width: 1,
+            height: 1,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            bitmap_data: vec![0xff; 4],
+        }))
+        .unwrap();
+    image.move_pointer(10, 10).unwrap();
+    assert_eq!(pixel(&image, 10, 10), WHITE);
+
+    let mut orders = opaque_rect(8, 8, 4, 4, [0xFF, 0, 0]);
+    // ScrBlt, fields 1 to 7: copy (8, 8, 4, 4) to (30, 30).
+    orders.extend_from_slice(&[0x09, 0x02, 0x7f, 30, 0, 30, 0, 4, 0, 4, 0, 0xcc, 8, 0, 8, 0]);
+    let outputs = draw(&mut stage, &mut image, 2, &orders);
+    assert_eq!(pixel(&image, 10, 10), WHITE);
+    assert_eq!(pixel(&image, 11, 11), RED);
+    assert_eq!(pixel(&image, 32, 32), RED);
+    let damage = graphics_update(&outputs).unwrap();
+    assert!(damage.left <= 8 && damage.top <= 8 && 33 <= damage.right && 33 <= damage.bottom);
 }
 
 // oracle: mutant guard against ending the session, or drawing, when a MemBlt names an empty cache entry

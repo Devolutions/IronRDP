@@ -25,7 +25,7 @@ use ironrdp_pdu::orders::{
     SecondaryOrder,
 };
 use ironrdp_pdu::window::WindowingOrder;
-use tracing::{debug, trace, warn};
+use tracing::{trace, warn};
 
 use self::bitmap::{BitmapData, CachedBitmap};
 use self::raster::{Canvas, Pattern, Rect, Source, Surface};
@@ -99,6 +99,8 @@ pub(crate) struct OrderRenderer {
     mono_brushes: Vec<Option<[u8; 8]>>,
     color_brushes: Vec<Option<CacheBrush>>,
     offscreen: Vec<Option<Surface>>,
+    /// INVARIANT: the sum of the byte sizes of the surfaces in `offscreen`, which Create Offscreen Bitmap orders
+    /// keep within the advertised offscreen cache size.
     offscreen_bytes: usize,
     /// The offscreen bitmap orders draw on, or `None` for the screen.
     target: Option<u16>,
@@ -271,7 +273,7 @@ impl OrderRenderer {
             }
             SecondaryOrder::CacheBitmapV3(_) => {
                 // Revision 3 is never advertised.
-                debug!("Ignoring Cache Bitmap Revision 3 order");
+                trace!("Ignoring Cache Bitmap Revision 3 order");
             }
             SecondaryOrder::CacheColorTable(table) => {
                 let colors = <[[u8; 3]; 256]>::try_from(table.colors.as_slice()).ok();
@@ -319,7 +321,7 @@ impl OrderRenderer {
                     }
                 }
             }
-            SecondaryOrder::Unknown { order_type } => debug!(order_type, "Ignoring unknown secondary order"),
+            SecondaryOrder::Unknown { order_type } => trace!(order_type, "Ignoring unknown secondary order"),
         }
     }
 
@@ -580,7 +582,7 @@ impl OrderRenderer {
             PrimaryOrder::FastGlyph(o) => self.draw_fast_glyph(target, format, palette, clip, o),
             other => {
                 // Not advertised: nine-grid, SaveBitmap, polygon and ellipse orders.
-                debug!(order = ?core::mem::discriminant(other), "Ignoring unsupported primary drawing order");
+                trace!(order = ?core::mem::discriminant(other), "Ignoring unsupported primary drawing order");
                 Ok(empty())
             }
         }
@@ -591,6 +593,11 @@ impl OrderRenderer {
     /// A cached 8 bpp bitmap takes its colors from the color table the order selects ([MS-RDPEGDI] 2.2.2.2.1.1.2.9:
     /// "The high byte contains the index of the color table entry to use"), once a Cache Color Table order has
     /// stored one there, and from the session palette otherwise.
+    ///
+    /// `src_y` is used as a row of the top-down source, as FreeRDP's `gdi_memblt` does.
+    /// [MS-RDPEGDI] 2.2.2.2.1.1.2.9 calls nYSrc "inverted" and gives
+    /// "ActualYSrc = (SourceBitmapHeight - nHeight) - nYSrc", which is the same row counted from the bottom of a
+    /// bottom-up bitmap.
     ///
     /// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
     #[expect(clippy::too_many_arguments, reason = "one argument per blit operand")]

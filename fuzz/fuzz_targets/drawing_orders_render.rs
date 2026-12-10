@@ -14,17 +14,6 @@ use ironrdp_session::{ActiveStageBuilder, DrawingOrdersConfig};
 use ironrdp_svc::StaticChannelSet;
 use libfuzzer_sys::fuzz_target;
 
-/// Wraps update data in a fast-path PDU carrying a single, uncompressed Orders update.
-fn orders_frame(data: &[u8]) -> Vec<u8> {
-    // fpOutputHeader, two-byte length, updateHeader, size
-    let length = u16::try_from(data.len() + 6).expect("the update length is checked") | 0x8000;
-    let [high, low] = length.to_be_bytes();
-    let mut frame = vec![0x00, high, low, 0x00];
-    frame.extend_from_slice(&u16::try_from(data.len()).expect("the update length is checked").to_le_bytes());
-    frame.extend_from_slice(data);
-    frame
-}
-
 fuzz_target!(|data: &[u8]| {
     let Some((&selector, mut rest)) = data.split_first() else {
         return;
@@ -49,7 +38,17 @@ fuzz_target!(|data: &[u8]| {
         let length = usize::from(u16::from_le_bytes([*low, *high])).min(tail.len()).min(0x7FF0);
         let (update, next) = tail.split_at(length);
         rest = next;
+        // A fast-path PDU carrying a single, uncompressed Orders update: fpOutputHeader, two-byte length,
+        // updateHeader, size.
+        let frame = {
+            let size = u16::try_from(update.len()).expect("the update length is checked");
+            let [high, low] = ((size + 6) | 0x8000).to_be_bytes();
+            let mut frame = vec![0x00, high, low, 0x00];
+            frame.extend_from_slice(&size.to_le_bytes());
+            frame.extend_from_slice(update);
+            frame
+        };
         // A decode error ends the session in a client; keep going to reach more renderer states.
-        let _ = stage.process(&mut image, Action::FastPath, &orders_frame(update), None);
+        let _ = stage.process(&mut image, Action::FastPath, &frame, None);
     }
 });

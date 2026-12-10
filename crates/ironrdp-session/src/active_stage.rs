@@ -30,7 +30,7 @@ use ironrdp_pdu::window::{
 use ironrdp_pdu::{Action, mcs};
 use ironrdp_rdpei::RdpeiClient;
 use ironrdp_svc::{StaticChannelSet, SvcMessage, SvcProcessor, SvcProcessorMessages};
-use tracing::{debug, warn};
+use tracing::{debug, trace, warn};
 
 use crate::fast_path::UpdateKind;
 use crate::image::DecodedImage;
@@ -1287,7 +1287,7 @@ fn forward_windowing_orders(
     orders: Vec<WindowingOrder>,
 ) -> SessionResult<Option<Vec<WindowingOrder>>> {
     let Some(window_support_level) = window_support_level else {
-        debug!(
+        trace!(
             count = orders.len(),
             "Dropping windowing orders without negotiated Window List support"
         );
