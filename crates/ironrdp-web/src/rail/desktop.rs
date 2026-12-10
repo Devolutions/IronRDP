@@ -1,19 +1,24 @@
 //! Composes RemoteApp windows onto the one canvas.
 //!
-//! A RemoteApp server reports its windows with windowing orders ([MS-RDPERP] 2.2.1.3) and draws
-//! each one either into its own graphics pipeline surface ([MS-RDPEGFX] 2.2.2.20
-//! RDPGFX_MAP_SURFACE_TO_WINDOW_PDU) or into the session's desktop image at the window's place.
-//! The windows are composed over a plain background: placed at their window offsets, clipped to
-//! their window rectangles, stacked by the z-order of the last Desktop Information order, from their
-//! own surface when they have one and from the desktop image otherwise. Input needs no translation,
-//! since every window is drawn where it is on the server's desktop, but for one being moved on the
-//! client ([`super::move_size`]): it is drawn where the pointer took it, from the server's place in
-//! the desktop image, while the pointer's moves are kept from the server; a resize draws the new
-//! rectangle's outline over the window until the server redraws it.
+//! A RemoteApp server reports its windows with windowing orders ([MS-RDPERP] 2.2.1.3 Windowing Alternate Secondary
+//! Drawing Orders).
+//! It draws each window either into a graphics pipeline surface of its own ([MS-RDPEGFX] 2.2.2.20
+//! RDPGFX_MAP_SURFACE_TO_WINDOW_PDU), or into the session's desktop image at the window's place.
 //!
-//! The window model follows `ironrdp-daemon`'s `rail_desktop`, which composes whole frames for
-//! screenshots from window surfaces alone; this one composes only the rectangles that changed, and
-//! draws a window without a surface from the desktop image.
+//! The windows are composed over a plain background.
+//! Each one is placed at its window offset, clipped to its window rectangles, and stacked by the z-order of the last
+//! Desktop Information order.
+//! It is drawn from its own surface when it has one, and from the desktop image otherwise.
+//!
+//! Every window is drawn where the server has it, so input needs no translation.
+//! The exception is a window moved or resized on the client ([`super::move_size`]).
+//! A moved window is drawn where the pointer took it, from its old place in the desktop image, and the pointer's
+//! moves are kept from the server.
+//! A resize draws the new rectangle's outline over the window until the server redraws it.
+//!
+//! The window model follows `ironrdp-daemon`'s `rail_desktop`, which composes whole frames from window surfaces alone
+//! for screenshots.
+//! This one composes only the rectangles that changed, and draws a window without a surface from the desktop image.
 //!
 //! [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp
 //! [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx
@@ -23,38 +28,44 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use ironrdp::pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
 use ironrdp_core::WriteBuf;
 use ironrdp_pdu::input::fast_path::FastPathInputEvent;
-use ironrdp_pdu::window::{DesktopOrder, MonitoredDesktop, ShowState, WindowOrder, WindowOrderBody, WindowingOrder};
+use ironrdp_pdu::window::{
+    DesktopOrder, MonitoredDesktop, ShowState, WindowOrder, WindowOrderBody, WindowState, WindowingOrder,
+};
 use ironrdp_rail::pdu::{LocalMoveSizePdu, MinMaxInfoPdu};
 use tracing::{debug, trace, warn};
 
 use super::move_size::{LocalMoveSize, LocalMoves, ResizeMargins, RoutedInput, WindowRect};
 
-/// Most window pixel bytes retained at once, the budget of the graphics pipeline compositor the window
-/// surfaces come from, which releases what it charged once an update is drained.
+/// Most window pixel bytes retained at once.
+/// The graphics pipeline compositor that delivers the window surfaces has the same budget, but releases its charge
+/// once an update is drained.
 const MAX_RETAINED_BYTES: usize = 256 * 1024 * 1024;
 
-/// Most windows tracked at once. A RemoteApp session reports a few dozen; past this a new window is
-/// refused, neither drawn nor listed, until others close.
+/// Most windows tracked at once.
+/// A RemoteApp session reports a few dozen.
+/// Past this a new window is refused, neither drawn nor listed, until others close.
 const MAX_WINDOWS: usize = 256;
 
-/// How many deleted windows the desktop remembers, to drop pixels that arrive after their Deleted
-/// order ([`RailDesktop::deleted_windows`]).
+/// How many deleted windows [`RailDesktop::deleted_windows`] remembers.
 const MAX_DELETED_WINDOWS: usize = 64;
 
-/// Most window rectangles kept for one window. A window ordered with more is drawn as their bounding
-/// box, as an unshaped window.
+/// Most window rectangles kept for one window.
+/// A window ordered with more is drawn as their bounding box, like an unshaped window.
 const MAX_SHAPE_RECTS: usize = 1024;
 
-/// What shows where no window is, opaque black as in the daemon's composition.
+/// What shows where no window is: opaque black, as in the daemon's composition.
 const BACKGROUND: [u8; 4] = [0, 0, 0, 0xFF];
 
-/// The outline a resize draws, grey to show on both dark and light windows, and its width.
+/// The color of the outline a resize draws: grey, to show on both dark and light windows.
 const OUTLINE: [u8; 4] = [0x80, 0x80, 0x80, 0xFF];
+
+/// The width of the outline a resize draws, in pixels.
 const OUTLINE_WIDTH: i32 = 2;
 
 /// Damage covering more than this share of the desktop is composed as one full rectangle.
 const FULL_DAMAGE_DIVISOR: usize = 2;
 
+// Extended window styles, as Windows defines them.
 const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
 const WS_EX_APPWINDOW: u32 = 0x0004_0000;
 const WS_EX_LAYERED: u32 = 0x0008_0000;
@@ -68,22 +79,22 @@ pub(crate) struct RailDesktop {
     /// Window IDs from the topmost down, as the last Desktop Information order listed them.
     z_order: Vec<u32>,
     active_window: Option<u32>,
-    /// The server's z-order marker window ([MS-RDPERP] 2.2.2.11.1 Z-Order Sync Information PDU), which is
-    /// neither drawn nor listed.
+    /// The server's z-order marker window, which is neither drawn nor listed ([MS-RDPERP] 2.2.2.11.1 Z-Order Sync
+    /// Information PDU).
     marker_window: Option<u32>,
-    /// Total length of every window surface's pixels, kept ones included, held within
-    /// [`MAX_RETAINED_BYTES`].
+    /// Total length of every window surface's pixels, kept surfaces included, at most [`MAX_RETAINED_BYTES`].
     retained_bytes: usize,
-    /// The surfaces of windows a desktop order discarded ([`Self::clear_windows`]), adopted when the
-    /// server sends the window again, and dropped when its resend completes. The graphics pipeline
-    /// maps surfaces to window IDs apart from the windowing orders, and Windows sends a window's
-    /// pixels once: after an auto-reconnect it can map and fill a window's surface before the
-    /// desktop order that discards the windows, which would otherwise leave the resent window blank.
+    /// The surfaces of the windows a resend discarded ([`Self::begin_resend`]).
+    /// A window the server sends again adopts its kept surface, and the rest are dropped when the resend completes.
+    /// Windows sends a window's pixels once, and the graphics pipeline maps surfaces to windows apart from the
+    /// windowing orders.
+    /// After an auto-reconnect it can map and fill a window's surface before the desktop order that discards the
+    /// windows, which would otherwise leave the resent window blank.
     kept_surfaces: BTreeMap<u32, WindowSurface>,
-    /// The windows the server deleted last, oldest first, at most [`MAX_DELETED_WINDOWS`]. The
-    /// graphics pipeline delivers a window's pixels apart from the windowing orders, and later still
-    /// while an H.264 picture decodes, so pixels can arrive after the window's Deleted order. They
-    /// are dropped rather than bringing the window back, with no position, at the desktop's corner.
+    /// The windows the server deleted last, oldest first, at most [`MAX_DELETED_WINDOWS`].
+    /// The graphics pipeline delivers a window's pixels apart from the windowing orders, and later still while an
+    /// H.264 picture decodes, so pixels can arrive after the window's Deleted order.
+    /// They are dropped, rather than bringing the window back at the desktop's corner with no position.
     /// A window created again under the same ID leaves the list.
     deleted_windows: VecDeque<u32>,
     /// RGBA8888, row-major, `width * height * 4` bytes: what the canvas shows.
@@ -92,8 +103,7 @@ pub(crate) struct RailDesktop {
     damage: Vec<ExclusiveRectangle>,
     /// Whether the windows a taskbar would list changed since [`Self::take_window_list`].
     list_changed: bool,
-    /// Whether a window was refused since the window count last fell below [`MAX_WINDOWS`], so the
-    /// refusal is logged once.
+    /// Whether a window was refused since the window count last fell below [`MAX_WINDOWS`], to log the refusal once.
     refusing_windows: bool,
     /// The pointer, and the window being moved or resized on the client.
     moves: LocalMoves,
@@ -101,10 +111,10 @@ pub(crate) struct RailDesktop {
 
 #[derive(Default)]
 struct RailWindow {
-    /// Window offset in desktop coordinates.
+    /// The window offset, in desktop coordinates.
     x: i32,
     y: i32,
-    /// Window size from the orders, used when the window has no surface.
+    /// The window size from the orders, used when the window has no surface.
     width: u32,
     height: u32,
     show_state: Option<ShowState>,
@@ -112,12 +122,13 @@ struct RailWindow {
     owner: u32,
     title: String,
     extended_style: u32,
-    /// `None` until an order says; `Some(0)` shows the window on the taskbar.
+    /// `None` until an order says, and `Some(0)` shows the window on the taskbar.
     taskbar_button: Option<u8>,
     /// The invisible borders around the window's frame, which its offset and size leave out.
     margins: ResizeMargins,
-    /// The window rectangles of the last order that carried them, relative to the window origin and
-    /// sorted by top ([`shape_of`]), or `None` for a rectangular window.
+    /// The window rectangles of the last order that carried them, relative to the window's origin and sorted by top
+    /// ([`shape_of`]).
+    /// `None` for a rectangular window.
     shape: Option<Vec<ExclusiveRectangle>>,
     surface: Option<WindowSurface>,
 }
@@ -168,34 +179,31 @@ impl RailWindow {
         }
     }
 
-    /// The window's drawn area with its top-left at `(x, y)`, clipped to a `width` by `height` desktop.
-    fn bounds_at(&self, (x, y): (i32, i32), width: u16, height: u16) -> Option<ExclusiveRectangle> {
+    /// The window's drawn area with its top-left at `(x, y)`, clipped to the `desktop`.
+    fn bounds_at(&self, (x, y): (i32, i32), desktop: (u16, u16)) -> Option<ExclusiveRectangle> {
         let (drawn_width, drawn_height) = self.drawn_size();
         clip(
-            i64::from(x),
-            i64::from(y),
-            i64::from(x) + i64::from(drawn_width),
-            i64::from(y) + i64::from(drawn_height),
-            width,
-            height,
+            WindowRect::at(x, y, saturating_i32(drawn_width), saturating_i32(drawn_height)),
+            desktop,
         )
     }
 
-    /// The window's rectangle as the server knows it: its offset and the size the orders gave, else
-    /// the size it is drawn at.
+    /// The window's rectangle as the server knows it.
+    /// Its size is the one the orders gave, or else the size the window is drawn at.
     fn rect(&self) -> WindowRect {
         let (drawn_width, drawn_height) = self.drawn_size();
         let width = if self.width > 0 { self.width } else { drawn_width };
         let height = if self.height > 0 { self.height } else { drawn_height };
-        let to_i32 = |length: u32| i32::try_from(length).unwrap_or(i32::MAX);
-        WindowRect::at(self.x, self.y, to_i32(width), to_i32(height))
+        WindowRect::at(self.x, self.y, saturating_i32(width), saturating_i32(height))
     }
 
-    /// Whether a taskbar shows the window, by the rules of Windows' own taskbar: an app window, or an
-    /// unowned window that is neither a tool window nor one that cannot be activated, which has an
-    /// area or is minimized. The server's helper windows (zero-size, `WS_EX_NOACTIVATE | WS_EX_TOPMOST`
-    /// popups) fail the activation test. Its z-order marker window, a zero-size unowned popup, has no
-    /// area: the Z-Order Sync Information PDU that names it can come after its window orders.
+    /// Whether a taskbar shows the window, by the rules of Windows' own taskbar.
+    /// A window has a taskbar button when an order says so, or else when it is an app window, or an unowned window
+    /// that is neither a tool window nor one that cannot be activated.
+    /// A listed window also has an area or is minimized.
+    /// The server's helper windows are zero-size `WS_EX_NOACTIVATE | WS_EX_TOPMOST` popups, which cannot be activated.
+    /// Its z-order marker window is a zero-size unowned popup, left out for having no area, since the Z-Order Sync
+    /// Information PDU that names it can come after its window orders.
     fn is_listed(&self) -> bool {
         let is_app_window = self.extended_style & WS_EX_APPWINDOW != 0;
         let is_tool_window = self.extended_style & WS_EX_TOOLWINDOW != 0;
@@ -245,8 +253,8 @@ impl RailDesktop {
         self.damage_all();
     }
 
-    /// Forgets every window and its surface, as a Non-Monitored Desktop order asks ([MS-RDPERP]
-    /// 3.2.5.1.8): the server sends none of them again.
+    /// Forgets every window and its surface, as a Non-Monitored Desktop order asks ([MS-RDPERP] 3.2.5.1.8).
+    /// The server sends none of them again.
     fn clear_windows(&mut self) {
         self.windows.clear();
         self.kept_surfaces.clear();
@@ -255,8 +263,8 @@ impl RailDesktop {
         self.forget_window_state();
     }
 
-    /// Forgets every window as the server begins resending them after an auto-reconnect ([MS-RDPERP]
-    /// 3.2.5.1.8), keeping their surfaces until it sends them again ([`Self::kept_surfaces`]).
+    /// Forgets every window as the server begins resending them after an auto-reconnect ([MS-RDPERP] 3.2.5.1.8).
+    /// Their surfaces are kept until the server sends them again ([`Self::kept_surfaces`]).
     fn begin_resend(&mut self) {
         self.kept_surfaces = core::mem::take(&mut self.windows)
             .into_iter()
@@ -338,79 +346,87 @@ impl RailDesktop {
                 }
                 self.deleted_windows.push_back(order.window_id);
             }
-            WindowOrderBody::State(state) => {
-                if !self.admits(order.window_id) {
-                    return;
-                }
-                if order.is_new {
-                    self.deleted_windows.retain(|id| *id != order.window_id);
-                    debug!(
-                        window_id = order.window_id,
-                        title = ?state.title,
-                        owner = ?state.owner_window_id,
-                        style = ?state.style,
-                        show_state = ?state.show_state,
-                        offset = ?state.window_offset,
-                        size = ?state.window_size,
-                        taskbar_button = ?state.taskbar_button,
-                        "New RemoteApp window"
-                    );
-                }
-                self.damage_window(order.window_id);
-                let window = self.window_mut(order.window_id);
-                if let Some(offset) = state.window_offset {
-                    window.x = offset.x;
-                    window.y = offset.y;
-                }
-                if let Some(size) = state.window_size {
-                    window.width = size.width;
-                    window.height = size.height;
-                }
-                if let Some(rects) = &state.window_rects {
-                    window.shape = shape_of(rects);
-                }
-                let to_i32 = |margin: u32| i32::try_from(margin).unwrap_or(i32::MAX);
-                if let Some(margins) = &state.resize_margin_x {
-                    window.margins.left = to_i32(margins.start);
-                    window.margins.right = to_i32(margins.end);
-                }
-                if let Some(margins) = &state.resize_margin_y {
-                    window.margins.top = to_i32(margins.start);
-                    window.margins.bottom = to_i32(margins.end);
-                }
-                let lists = state.show_state.is_some()
-                    || state.title.is_some()
-                    || state.owner_window_id.is_some()
-                    || state.style.is_some()
-                    || state.taskbar_button.is_some();
-                if let Some(show_state) = state.show_state {
-                    window.show_state = Some(show_state);
-                }
-                if let Some(title) = &state.title {
-                    window.title.clone_from(title);
-                }
-                if let Some(owner) = state.owner_window_id {
-                    window.owner = owner;
-                }
-                if let Some(style) = state.style {
-                    window.extended_style = style.extended_style;
-                }
-                if let Some(button) = state.taskbar_button {
-                    window.taskbar_button = Some(button);
-                }
-                self.list_changed |= lists;
-                self.damage_window(order.window_id);
-                let placed = state.window_offset.is_some() || state.window_size.is_some();
-                if placed {
-                    self.placed_by_server(order.window_id);
-                }
-            }
+            WindowOrderBody::State(state) => self.apply_window_state(order.window_id, order.is_new, state),
             WindowOrderBody::Icon(_) => {}
         }
     }
 
-    /// Ends a move or resize the client finished once the server places the window, which is then
-    /// drawn where the server has it.
+    /// Takes what a New or Existing Window order says of `window_id` ([MS-RDPERP] 2.2.1.3.1.2.1).
+    fn apply_window_state(&mut self, window_id: u32, is_new: bool, state: &WindowState) {
+        if !self.admits(window_id) {
+            return;
+        }
+        if is_new {
+            self.deleted_windows.retain(|id| *id != window_id);
+            debug!(
+                window_id,
+                title = ?state.title,
+                owner = ?state.owner_window_id,
+                style = ?state.style,
+                show_state = ?state.show_state,
+                offset = ?state.window_offset,
+                size = ?state.window_size,
+                taskbar_button = ?state.taskbar_button,
+                "New RemoteApp window"
+            );
+        }
+
+        // The window is drawn again both where it was and where the order puts it.
+        self.damage_window(window_id);
+        let window = self.window_mut(window_id);
+        if let Some(offset) = state.window_offset {
+            window.x = offset.x;
+            window.y = offset.y;
+        }
+        if let Some(size) = state.window_size {
+            window.width = size.width;
+            window.height = size.height;
+        }
+        if let Some(rects) = &state.window_rects {
+            window.shape = shape_of(rects);
+        }
+        if let Some(margins) = &state.resize_margin_x {
+            window.margins.left = saturating_i32(margins.start);
+            window.margins.right = saturating_i32(margins.end);
+        }
+        if let Some(margins) = &state.resize_margin_y {
+            window.margins.top = saturating_i32(margins.start);
+            window.margins.bottom = saturating_i32(margins.end);
+        }
+        if let Some(show_state) = state.show_state {
+            window.show_state = Some(show_state);
+        }
+        if let Some(title) = &state.title {
+            window.title.clone_from(title);
+        }
+        if let Some(owner) = state.owner_window_id {
+            window.owner = owner;
+        }
+        if let Some(style) = state.style {
+            window.extended_style = style.extended_style;
+        }
+        if let Some(button) = state.taskbar_button {
+            window.taskbar_button = Some(button);
+        }
+        self.damage_window(window_id);
+
+        // The window list shows each window's title and state, and picks the windows by owner, style and taskbar
+        // button.
+        let changes_list = state.show_state.is_some()
+            || state.title.is_some()
+            || state.owner_window_id.is_some()
+            || state.style.is_some()
+            || state.taskbar_button.is_some();
+        self.list_changed |= changes_list;
+
+        let placed = state.window_offset.is_some() || state.window_size.is_some();
+        if placed {
+            self.placed_by_server(window_id);
+        }
+    }
+
+    /// Ends a move or resize the client finished, once the server places the window.
+    /// The window is then drawn where the server has it.
     fn placed_by_server(&mut self, window_id: u32) {
         let finished = self.moving(window_id).is_some_and(|moving| !moving.is_dragging());
         if finished {
@@ -425,23 +441,23 @@ impl RailDesktop {
         self.moves.active().filter(|moving| moving.window_id() == window_id)
     }
 
-    /// Where `window` is drawn: where a move took it, else at its offset.
+    /// Where `window` is drawn: where a move took it, or else at its offset.
     fn origin(&self, window_id: u32, window: &RailWindow) -> (i32, i32) {
         self.moving(window_id)
             .and_then(LocalMoveSize::drawn_at)
             .unwrap_or((window.x, window.y))
     }
 
-    /// Takes the tracking sizes for a move or resize the server is about to start
-    /// ([MS-RDPERP] 2.2.2.7.1).
+    /// Takes the tracking sizes for a move or resize the server is about to start ([MS-RDPERP] 2.2.2.7.1 Server Min
+    /// Max Info PDU).
     pub(crate) fn set_min_max_info(&mut self, pdu: &MinMaxInfoPdu) {
         self.moves.set_min_max_info(pdu);
     }
 
-    /// Starts or ends moving or resizing a window on the client ([MS-RDPERP] 2.2.2.7.2 and
-    /// 2.2.2.7.3). A start is for a known, shown window with the left button still held. After an
-    /// End the window is drawn where the server's orders place it, or where the move left it when
-    /// the End names that place, so it does not jump back before the order that moves it arrives.
+    /// Starts or ends moving or resizing a window on the client ([MS-RDPERP] 2.2.2.7.2 Server Move/Size Start PDU and
+    /// 2.2.2.7.3 Server Move/Size End PDU).
+    /// A start is for a known, shown window, with the left button still held.
+    /// After an End the window is drawn where the server's orders place it.
     pub(crate) fn local_move_size(&mut self, pdu: &LocalMoveSizePdu) {
         self.damage_move_size();
         let ended = self.moves.end();
@@ -449,6 +465,8 @@ impl RailDesktop {
             self.damage_window(ended.window_id());
         }
         if !pdu.is_start {
+            // An End that names the place the move left the window at puts the window there at once.
+            // It would otherwise jump back until the order that moves it arrives.
             let confirmed = ended
                 .as_ref()
                 .filter(|ended| ended.window_id() == pdu.window_id && !ended.is_dragging())
@@ -496,7 +514,7 @@ impl RailDesktop {
             return;
         };
         if let Some(outline) = moving.outline() {
-            let strips = outline_strips(outline, self.width, self.height);
+            let strips = outline_strips(outline, self.size());
             self.damage.extend(strips);
         } else {
             let window_id = moving.window_id();
@@ -521,8 +539,8 @@ impl RailDesktop {
         self.damage_window(window_id);
     }
 
-    /// Copies `data`, the RGBA8888 pixels of `region` of a window presented at `width` by `height`,
-    /// into that window's surface.
+    /// Copies `data`, the RGBA8888 pixels of `region` of a window presented at `width` by `height`, into that window's
+    /// surface.
     pub(crate) fn apply_surface_pixels(
         &mut self,
         window_id: u64,
@@ -540,65 +558,76 @@ impl RailDesktop {
         if !self.admits(window_id) {
             return;
         }
-        self.window_mut(window_id);
-        let current = self.windows.get(&window_id).and_then(|window| window.surface.as_ref());
-        if current.is_none() {
-            debug!(
-                window_id,
-                width, height, "RemoteApp window presented from its own surface"
-            );
-        }
-        let resized = current.is_none_or(|surface| (surface.width, surface.height) != (width, height));
+
+        let surface_size = self
+            .window_mut(window_id)
+            .surface
+            .as_ref()
+            .map(|surface| (surface.width, surface.height));
+        let resized = surface_size != Some((width, height));
         if resized {
-            self.damage_window(window_id);
-        }
-        let window = self.windows.entry(window_id).or_default();
-        if resized {
-            self.retained_bytes -= window.surface.take().map_or(0, |surface| surface.rgba.len());
-            let len = usize::from(width)
-                .checked_mul(usize::from(height))
-                .and_then(|pixels| pixels.checked_mul(4))
-                .filter(|len| self.retained_bytes.saturating_add(*len) <= MAX_RETAINED_BYTES);
-            let Some(len) = len else {
-                warn!(
+            if surface_size.is_none() {
+                debug!(
                     window_id,
-                    width,
-                    height,
-                    retained_bytes = self.retained_bytes,
-                    "RemoteApp window pixels exceed the retained budget"
+                    width, height, "RemoteApp window presented from its own surface"
                 );
-                return;
-            };
-            self.retained_bytes += len;
-            window.surface = Some(WindowSurface {
-                width,
-                height,
-                rgba: BACKGROUND.repeat(len / 4),
-            });
+            }
+            // The window is drawn again whole, over what its old size covered too.
+            self.damage_window(window_id);
+            self.replace_surface(window_id, (width, height));
         }
-        let surface = window.surface.as_mut().expect("allocated above");
+        let Some(surface) = self
+            .windows
+            .get_mut(&window_id)
+            .and_then(|window| window.surface.as_mut())
+        else {
+            // Past the retained budget the window has no surface.
+            return;
+        };
         copy_region(surface, region, data);
+
         if resized {
             self.damage_window(window_id);
         } else if let Some(window) = self.windows.get(&window_id)
             && window.is_visible()
         {
             let (x, y) = self.origin(window_id, window);
-            if let Some(rect) = clip(
-                i64::from(x) + i64::from(region.left),
-                i64::from(y) + i64::from(region.top),
-                i64::from(x) + i64::from(region.right),
-                i64::from(y) + i64::from(region.bottom),
-                self.width,
-                self.height,
-            ) {
-                self.damage.push(rect);
-            }
+            let drawn = WindowRect::from(region).moved_by(x, y);
+            self.damage.extend(clip(drawn, self.size()));
         }
     }
 
-    /// Notes that the server drew `region` of the session's desktop image, which windows without a
-    /// surface of their own are drawn from.
+    /// Gives the tracked window `window_id` a blank surface of `width` by `height` pixels in place of the one it has.
+    /// Past [`MAX_RETAINED_BYTES`] the window is left without one.
+    fn replace_surface(&mut self, window_id: u32, (width, height): (u16, u16)) {
+        let Some(window) = self.windows.get_mut(&window_id) else {
+            return;
+        };
+        self.retained_bytes -= window.surface.take().map_or(0, |surface| surface.rgba.len());
+        let len = usize::from(width)
+            .checked_mul(usize::from(height))
+            .and_then(|pixels| pixels.checked_mul(4))
+            .filter(|len| self.retained_bytes.saturating_add(*len) <= MAX_RETAINED_BYTES);
+        let Some(len) = len else {
+            warn!(
+                window_id,
+                width,
+                height,
+                retained_bytes = self.retained_bytes,
+                "RemoteApp window pixels exceed the retained budget"
+            );
+            return;
+        };
+        self.retained_bytes += len;
+        window.surface = Some(WindowSurface {
+            width,
+            height,
+            rgba: BACKGROUND.repeat(len / 4),
+        });
+    }
+
+    /// Notes that the server drew `region` of the session's desktop image.
+    /// Windows without a surface of their own are drawn from it.
     pub(crate) fn desktop_image_updated(&mut self, region: &InclusiveRectangle) {
         let draws_from_image = self
             .windows
@@ -607,23 +636,15 @@ impl RailDesktop {
         if !draws_from_image {
             return;
         }
-        // A window moved on the client is drawn from its server place elsewhere.
+        // A window moved on the client is drawn elsewhere from its place on the server, so the update shows there too.
         let shift = self.moves.active().and_then(|moving| {
             let window = self.windows.get(&moving.window_id())?;
             let (x, y) = moving.drawn_at()?;
-            Some((i64::from(x) - i64::from(window.x), i64::from(y) - i64::from(window.y)))
+            Some((x.saturating_sub(window.x), y.saturating_sub(window.y)))
         });
+        let updated = WindowRect::from(region);
         for (dx, dy) in [(0, 0)].into_iter().chain(shift) {
-            if let Some(rect) = clip(
-                i64::from(region.left) + dx,
-                i64::from(region.top) + dy,
-                i64::from(region.right) + 1 + dx,
-                i64::from(region.bottom) + 1 + dy,
-                self.width,
-                self.height,
-            ) {
-                self.damage.push(rect);
-            }
+            self.damage.extend(clip(updated.moved_by(dx, dy), self.size()));
         }
     }
 
@@ -650,51 +671,38 @@ impl RailDesktop {
         )
     }
 
-    /// Composes every damaged rectangle and returns them, for the caller to paint from
-    /// [`Self::extract`]. `image` is the session's desktop image, RGBA8888 rows of `image_width`
-    /// pixels.
+    /// Composes every damaged rectangle and returns them, for the caller to paint from [`Self::extract`].
+    /// `image` is the session's desktop image, in RGBA8888 rows of `image_width` pixels.
     pub(crate) fn compose(&mut self, image: &[u8], image_width: u16) -> Vec<ExclusiveRectangle> {
         if self.damage.is_empty() {
             return Vec::new();
         }
         let mut damage = core::mem::take(&mut self.damage);
         let damaged_pixels: usize = damage.iter().map(area).sum();
-        if damaged_pixels > usize::from(self.width) * usize::from(self.height) / FULL_DAMAGE_DIVISOR {
-            damage = clip(
-                0,
-                0,
-                i64::from(self.width),
-                i64::from(self.height),
-                self.width,
-                self.height,
-            )
-            .into_iter()
-            .collect();
+        if usize::from(self.width) * usize::from(self.height) / FULL_DAMAGE_DIVISOR < damaged_pixels {
+            damage = self.whole_desktop().into_iter().collect();
         } else {
             damage.sort_unstable_by_key(|rect| (rect.top, rect.left, rect.bottom, rect.right));
             damage.dedup();
         }
 
         let order = self.bottom_to_top();
-        let moved = self
+        let stale = self
             .moves
             .active()
-            .and_then(|moving| Some((moving.window_id(), moving.drawn_at()?)));
-        let stale = moved.and_then(|(moved_id, _)| self.stale_place(&order, moved_id));
+            .filter(|moving| moving.is_move())
+            .and_then(|moving| self.stale_place(&order, moving.window_id()));
         let outline = self
             .moves
             .active()
             .and_then(LocalMoveSize::outline)
-            .map(|outline| outline_strips(outline, self.width, self.height))
+            .map(|outline| outline_strips(outline, self.size()))
             .unwrap_or_default();
         for rect in &damage {
             fill(&mut self.frame, self.width, rect, BACKGROUND);
             for (index, id) in order.iter().enumerate() {
                 let window = &self.windows[id];
-                let origin = match moved {
-                    Some((moved_id, at)) if moved_id == *id => at,
-                    _ => (window.x, window.y),
-                };
+                let origin = self.origin(*id, window);
                 let holes = stale
                     .as_ref()
                     .map(|stale| stale.holes(window, index))
@@ -718,23 +726,23 @@ impl RailDesktop {
         damage
     }
 
-    /// Where the session's desktop image and the moved `moved_id` disagree: the image still holds it
-    /// at the place the server keeps it at until the move ends, and not where the move draws it. None
-    /// for a window drawn from its own surface, which the image does not hold.
+    /// Where the session's desktop image and the moved window `moved_id` disagree.
+    /// Until the move ends, the image holds the window at its place on the server, not where the move draws it.
+    /// None for a window drawn from its own surface, which the image does not hold.
     fn stale_place(&self, order: &[u32], moved_id: u32) -> Option<StalePlace> {
         let moved = self.windows.get(&moved_id).filter(|window| window.surface.is_none())?;
         Some(StalePlace {
-            old: moved.bounds_at((moved.x, moved.y), self.width, self.height)?,
+            old: moved.bounds_at((moved.x, moved.y), self.size())?,
             drawn: self
                 .moving(moved_id)
                 .and_then(LocalMoveSize::drawn_at)
-                .and_then(|at| moved.bounds_at(at, self.width, self.height)),
+                .and_then(|at| moved.bounds_at(at, self.size())),
             moved_index: order.iter().position(|id| *id == moved_id)?,
         })
     }
 
-    /// Copies `rect` of the composed frame into `buffer`, row by row, and returns it as the
-    /// inclusive rectangle the canvas paints.
+    /// Copies `rect` of the composed frame into `buffer`, row by row.
+    /// Returns it as the inclusive rectangle the canvas paints.
     pub(crate) fn extract(&self, rect: &ExclusiveRectangle, buffer: &mut WriteBuf) -> InclusiveRectangle {
         let stride = usize::from(self.width) * 4;
         let row_bytes = usize::from(rect.right - rect.left) * 4;
@@ -753,8 +761,8 @@ impl RailDesktop {
         }
     }
 
-    /// Visible window IDs from the bottom up: the ones the z-order does not list first (by ID), then
-    /// the listed ones, each at its topmost place in it.
+    /// The visible window IDs from the bottom up.
+    /// The windows the z-order does not list come first, by ID, then the listed ones, each at its topmost place.
     fn bottom_to_top(&self) -> Vec<u32> {
         let mut seen = BTreeSet::new();
         let listed: Vec<u32> = self
@@ -786,9 +794,9 @@ impl RailDesktop {
         }
     }
 
-    /// Whether `window_id` is tracked or there is room for it. Past [`MAX_WINDOWS`] a new window is
-    /// refused, so a server cannot make the client hold any number of them; later orders for it are
-    /// taken once others close, from the state they carry.
+    /// Whether `window_id` is tracked or there is room for it.
+    /// Past [`MAX_WINDOWS`] a new window is refused, so a server cannot make the client hold any number of them.
+    /// Later orders for it are taken once others close, from the state they carry.
     fn admits(&mut self, window_id: u32) -> bool {
         if self.windows.len() < MAX_WINDOWS || self.windows.contains_key(&window_id) {
             return true;
@@ -803,7 +811,7 @@ impl RailDesktop {
     fn damage_window(&mut self, window_id: u32) {
         if let Some(window) = self.windows.get(&window_id)
             && window.is_visible()
-            && let Some(rect) = window.bounds_at(self.origin(window_id, window), self.width, self.height)
+            && let Some(rect) = window.bounds_at(self.origin(window_id, window), self.size())
         {
             self.damage.push(rect);
         }
@@ -814,45 +822,49 @@ impl RailDesktop {
             .windows
             .iter()
             .filter(|(_, window)| window.is_visible())
-            .filter_map(|(id, window)| window.bounds_at(self.origin(*id, window), self.width, self.height))
+            .filter_map(|(id, window)| window.bounds_at(self.origin(*id, window), self.size()))
             .collect();
         self.damage.extend(rects);
     }
 
     fn damage_all(&mut self) {
-        if let Some(rect) = clip(
-            0,
-            0,
-            i64::from(self.width),
-            i64::from(self.height),
-            self.width,
-            self.height,
-        ) {
-            self.damage.push(rect);
-        }
+        let whole = self.whole_desktop();
+        self.damage.extend(whole);
+    }
+
+    /// The whole desktop, or `None` for an empty one.
+    fn whole_desktop(&self) -> Option<ExclusiveRectangle> {
+        clip(
+            WindowRect::at(0, 0, i32::from(self.width), i32::from(self.height)),
+            self.size(),
+        )
     }
 }
 
-/// The rectangle from (`left`, `top`) to (`right`, `bottom`), exclusive, clipped to a `width` by
-/// `height` desktop, or `None` when nothing of it is inside.
-fn clip(left: i64, top: i64, right: i64, bottom: i64, width: u16, height: u16) -> Option<ExclusiveRectangle> {
-    let to_u16 = |value: i64, max: u16| u16::try_from(value.clamp(0, i64::from(max))).expect("clamped to u16");
-    let rect = ExclusiveRectangle {
-        left: to_u16(left, width),
-        top: to_u16(top, height),
-        right: to_u16(right, width),
-        bottom: to_u16(bottom, height),
+/// The part of `rect` inside the `width` by `height` desktop, or `None` when nothing of it is inside.
+fn clip(rect: WindowRect, (width, height): (u16, u16)) -> Option<ExclusiveRectangle> {
+    let to_u16 = |value: i32, max: u16| u16::try_from(value.clamp(0, i32::from(max))).expect("clamped to u16");
+    let clipped = ExclusiveRectangle {
+        left: to_u16(rect.left, width),
+        top: to_u16(rect.top, height),
+        right: to_u16(rect.right, width),
+        bottom: to_u16(rect.bottom, height),
     };
-    (rect.left < rect.right && rect.top < rect.bottom).then_some(rect)
+    (clipped.left < clipped.right && clipped.top < clipped.bottom).then_some(clipped)
+}
+
+/// A length from a windowing order, saturated to the `i32` range of desktop coordinates.
+fn saturating_i32(length: u32) -> i32 {
+    i32::try_from(length).unwrap_or(i32::MAX)
 }
 
 fn area(rect: &ExclusiveRectangle) -> usize {
     usize::from(rect.right - rect.left) * usize::from(rect.bottom - rect.top)
 }
 
-/// Where a window moved on the client and the desktop image it is drawn from disagree until the
-/// server has moved it: its old place, where the image still holds it, and where the move draws it,
-/// where the image holds what the server has beneath.
+/// Where a window moved on the client and the desktop image it is drawn from disagree, until the server has moved it.
+/// The image still holds the window at its old place, and holds what the server has beneath it where the move draws
+/// it.
 struct StalePlace {
     old: ExclusiveRectangle,
     drawn: Option<ExclusiveRectangle>,
@@ -861,11 +873,12 @@ struct StalePlace {
 }
 
 impl StalePlace {
-    /// Where `window`, at `index` in the drawing order and drawn from the image, would draw a stale
-    /// picture of the move. Beneath the moved window, its image at the old place is the moved window;
-    /// a layered window's image blends in what the server has beneath it, the moved window at the old
-    /// place and not at the new one. An opaque window above holds its own pixels in both and draws
-    /// them, as does a window drawn from its own surface.
+    /// Where `window`, at `index` in the drawing order, would draw a stale picture of the move.
+    /// A window beneath the moved one and drawn from the image shows the moved window at the old place.
+    /// A layered window's image blends in what the server has beneath it: the moved window at the old place, and not
+    /// at the new one.
+    /// An opaque window above holds its own pixels in both places and draws them, as does a window drawn from its own
+    /// surface.
     fn holes(&self, window: &RailWindow, index: usize) -> Vec<&ExclusiveRectangle> {
         if window.surface.is_some() || index == self.moved_index {
             return Vec::new();
@@ -887,7 +900,7 @@ fn without(rect: &ExclusiveRectangle, holes: &[&ExclusiveRectangle]) -> Vec<Excl
     })
 }
 
-/// `rect` less `hole`: up to four rectangles, all of `rect` when they do not meet.
+/// `rect` less `hole`: up to four rectangles, or all of `rect` when they do not meet.
 fn less(rect: &ExclusiveRectangle, hole: &ExclusiveRectangle) -> Vec<ExclusiveRectangle> {
     let Some(cut) = intersect(rect, hole) else {
         return vec![rect.clone()];
@@ -921,46 +934,41 @@ fn intersect(a: &ExclusiveRectangle, b: &ExclusiveRectangle) -> Option<Exclusive
     (rect.left < rect.right && rect.top < rect.bottom).then_some(rect)
 }
 
-/// The four sides of `rect`'s outline, [`OUTLINE_WIDTH`] wide inside it, clipped to a `width` by
-/// `height` desktop.
-fn outline_strips(rect: WindowRect, width: u16, height: u16) -> Vec<ExclusiveRectangle> {
-    let side = |left: i32, top: i32, right: i32, bottom: i32| {
-        clip(
-            i64::from(left),
-            i64::from(top),
-            i64::from(right),
-            i64::from(bottom),
-            width,
-            height,
-        )
-    };
+/// The four sides of `rect`'s outline, [`OUTLINE_WIDTH`] wide inside it, clipped to the `desktop`.
+fn outline_strips(rect: WindowRect, desktop: (u16, u16)) -> Vec<ExclusiveRectangle> {
     let inner_top = rect.top.saturating_add(OUTLINE_WIDTH).min(rect.bottom);
     let inner_bottom = rect.bottom.saturating_sub(OUTLINE_WIDTH).max(inner_top);
-    [
-        side(rect.left, rect.top, rect.right, inner_top),
-        side(rect.left, inner_bottom, rect.right, rect.bottom),
-        side(
-            rect.left,
-            inner_top,
-            rect.left.saturating_add(OUTLINE_WIDTH),
-            inner_bottom,
-        ),
-        side(
-            rect.right.saturating_sub(OUTLINE_WIDTH),
-            inner_top,
-            rect.right,
-            inner_bottom,
-        ),
-    ]
-    .into_iter()
-    .flatten()
-    .collect()
+    let top = WindowRect {
+        bottom: inner_top,
+        ..rect
+    };
+    let bottom = WindowRect {
+        top: inner_bottom,
+        ..rect
+    };
+    let left = WindowRect {
+        top: inner_top,
+        right: rect.left.saturating_add(OUTLINE_WIDTH),
+        bottom: inner_bottom,
+        ..rect
+    };
+    let right = WindowRect {
+        left: rect.right.saturating_sub(OUTLINE_WIDTH),
+        top: inner_top,
+        bottom: inner_bottom,
+        ..rect
+    };
+    [top, bottom, left, right]
+        .into_iter()
+        .filter_map(|side| clip(side, desktop))
+        .collect()
 }
 
-/// A window's shape from the window rectangles an order carried: `None` for none, a rectangular
-/// window; else the rectangles that cover anything, sorted by top for [`draw_window`]. Past
-/// [`MAX_SHAPE_RECTS`] it is their bounding box alone, so a server cannot make the client hold, or
-/// scan as it composes, any number of them.
+/// A window's shape from the window rectangles an order carried.
+/// `None` for no rectangles, a rectangular window.
+/// Otherwise the rectangles that cover anything, sorted by top for [`draw_window`].
+/// Past [`MAX_SHAPE_RECTS`] it is their bounding box alone, so a server cannot make the client hold, or scan as it
+/// composes, any number of them.
 fn shape_of(rects: &[ExclusiveRectangle]) -> Option<Vec<ExclusiveRectangle>> {
     if rects.is_empty() {
         return None;
@@ -987,8 +995,8 @@ fn shape_of(rects: &[ExclusiveRectangle]) -> Option<Vec<ExclusiveRectangle>> {
     Some(covering)
 }
 
-/// The columns of `covering`, rectangles sorted by left, between `first` and `end`, as runs that
-/// neither overlap nor touch, from left to right.
+/// The columns of `covering`, rectangles sorted by left, between `first` and `end`.
+/// They are written to `spans` from left to right, as runs that neither overlap nor touch.
 fn merge_spans(covering: &[&ExclusiveRectangle], (first, end): (i64, i64), spans: &mut Vec<(i64, i64)>) {
     spans.clear();
     for rect in covering {
@@ -1036,9 +1044,10 @@ fn copy_region(surface: &mut WindowSurface, region: &ExclusiveRectangle, data: &
     }
 }
 
-/// Draws the part of `window` inside `rect` over `frame` with its top-left at `origin`, only inside
-/// its window rectangles: from its surface, alpha-blended, or else copied from the desktop `image`
-/// where the server has the window, its offset.
+/// Draws the part of `window` inside `rect` over `frame`, with its top-left at `origin`, only inside its window
+/// rectangles.
+/// A window with a surface is alpha-blended from it.
+/// Otherwise it is copied from the desktop `image`, where the server has the window: at its offset.
 fn draw_window(
     frame: &mut [u8],
     (width, height): (u16, u16),
@@ -1067,10 +1076,9 @@ fn draw_window(
         return;
     }
 
-    // The shape's rectangles that reach the rows and columns drawn, by top (the order `shape_of`
-    // keeps). Going down the rows, each rectangle joins the ones covering the row at its top and
-    // leaves after its bottom, and the row's spans are merged again only when they change, so a
-    // row costs its spans, not the shape's every rectangle.
+    // The shape's rectangles that reach the rows and columns drawn, by top, the order `shape_of` keeps.
+    // Going down the rows, each rectangle joins the ones covering the row at its top, and leaves after its bottom.
+    // The row's spans are merged again only when they change, so a row costs its spans, not every rectangle.
     let mut starting = shape
         .iter()
         .filter(|shape_rect| {
@@ -1162,7 +1170,7 @@ fn blend_span(target: &mut [u8], source: &[u8]) {
 #[cfg(test)]
 mod tests {
     use ironrdp_pdu::input::mouse::{MousePdu, PointerFlags};
-    use ironrdp_pdu::window::{WindowPoint, WindowSize, WindowState};
+    use ironrdp_pdu::window::{WindowPoint, WindowSize};
     use ironrdp_rail::pdu::{MoveSizeType, Rectangle};
 
     use super::*;

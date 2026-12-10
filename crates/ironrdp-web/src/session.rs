@@ -1157,8 +1157,8 @@ impl Session {
         Ok(())
     }
 
-    /// After each step of a RemoteApp session: acts on the RAIL channel's events, follows the desktop
-    /// size, paints what changed and reports the window list.
+    /// Runs after each step of a RemoteApp session.
+    /// It acts on the RAIL channel's events, follows the desktop size, paints what changed and reports the window list.
     fn present_remote_app(
         &self,
         active_stage: &mut ironrdp::session::ActiveStage,
@@ -1218,12 +1218,7 @@ impl Session {
                 .get_svc_processor_mut::<RailClient>()
                 .map(|rail| rail.update_desktop_size(image.width(), image.height()))
             {
-                let frame = active_stage.process_svc_processor_messages(messages)?;
-                if !frame.is_empty() {
-                    self.writer_tx
-                        .unbounded_send(frame)
-                        .context("Send frame to writer task")?;
-                }
+                self.send_rail_messages(active_stage, messages)?;
             }
         }
 
@@ -1243,6 +1238,57 @@ impl Session {
 
         Ok(())
     }
+
+    /// Sends what the RAIL channel queued.
+    fn send_rail_messages(
+        &self,
+        active_stage: &ironrdp::session::ActiveStage,
+        messages: ironrdp_rail::client::RailSvcMessages,
+    ) -> Result<(), IronError> {
+        let frame = active_stage.process_svc_processor_messages(messages)?;
+        if !frame.is_empty() {
+            self.writer_tx
+                .unbounded_send(frame)
+                .context("Send frame to writer task")?;
+        }
+        Ok(())
+    }
+}
+
+/// Processes the browser's input in a RemoteApp session.
+/// While a window is moved on the client, the pointer's moves are kept from the server.
+/// When the drag ends, the window's new place goes on the RAIL channel ahead of the button's release, which ends the
+/// server's move.
+fn process_remote_app_input(
+    active_stage: &mut ironrdp::session::ActiveStage,
+    image: &mut DecodedImage,
+    rail_desktop: &mut RailDesktop,
+    events: &[FastPathInputEvent],
+) -> Result<Vec<ActiveStageOutput>, IronError> {
+    let RoutedInput { window_move, events } = rail_desktop.route_input(events);
+    let mut outputs = Vec::new();
+    if let Some(window_move) = window_move {
+        // UNTESTED: the Client Window Move PDU must reach the server before the release that follows it, or the server
+        // ends the move where the pointer is and the window jumps.
+        // `route_input` is tested; this ordering is not.
+        // When changing it, check that a window dragged by its title bar stays where it is let go.
+        let messages = active_stage
+            .get_svc_processor_mut::<RailClient>()
+            .map(|rail| rail.queue_input(RailInputEvent::WindowMove(window_move)));
+        match messages {
+            Some(Ok(messages)) => outputs.push(ActiveStageOutput::ResponseFrame(
+                active_stage.process_svc_processor_messages(messages)?,
+            )),
+            Some(Err(error)) => warn!(%error, "RemoteApp window move refused"),
+            None => {}
+        }
+    }
+    outputs.extend(
+        active_stage
+            .process_fastpath_input(image, &events)
+            .context("fast path input events processing")?,
+    );
+    Ok(outputs)
 }
 
 impl iron_remote_desktop::Session for Session {
@@ -1335,12 +1381,7 @@ impl iron_remote_desktop::Session for Session {
                 .get_svc_processor_mut::<RailClient>()
                 .context("RemoteApp launch without a RAIL channel")?;
             let messages = rail.queue_execute(execute).context("queue the RemoteApp launch")?;
-            let frame = active_stage.process_svc_processor_messages(messages)?;
-            if !frame.is_empty() {
-                self.writer_tx
-                    .unbounded_send(frame)
-                    .context("Send frame to writer task")?;
-            }
+            self.send_rail_messages(&active_stage, messages)?;
         }
 
         // Timer interval for driving clipboard lock timeouts (5 second interval)
@@ -1515,40 +1556,14 @@ impl iron_remote_desktop::Session for Session {
                                 }
                             }
                         }
-                        RdpInputEvent::FastPath(events) => {
-                            match rail_desktop.as_mut().map(|rail_desktop| rail_desktop.route_input(&events)) {
-                                // A window moved on the client: its place goes on the RAIL channel ahead of
-                                // the button's release, which ends the server's move.
-                                // UNTESTED: the Client Window Move PDU must reach the server before the release
-                                // that follows it, or the server ends the move where the pointer is and the window
-                                // jumps. `route_input` is tested; this ordering is not. When changing it, check that
-                                // a window dragged by its title bar stays where it is let go.
-                                Some(RoutedInput { window_move, events }) => {
-                                    let mut outputs = Vec::new();
-                                    let messages = window_move.and_then(|window_move| {
-                                        active_stage
-                                            .get_svc_processor_mut::<RailClient>()
-                                            .map(|rail| rail.queue_input(RailInputEvent::WindowMove(window_move)))
-                                    });
-                                    match messages {
-                                        Some(Ok(messages)) => outputs.push(ActiveStageOutput::ResponseFrame(
-                                            active_stage.process_svc_processor_messages(messages)?,
-                                        )),
-                                        Some(Err(error)) => warn!(%error, "RemoteApp window move refused"),
-                                        None => {}
-                                    }
-                                    outputs.extend(
-                                        active_stage
-                                            .process_fastpath_input(&mut image, &events)
-                                            .context("fast path input events processing")?,
-                                    );
-                                    outputs
-                                }
-                                None => active_stage
-                                    .process_fastpath_input(&mut image, &events)
-                                    .context("fast path input events processing")?,
+                        RdpInputEvent::FastPath(events) => match rail_desktop.as_mut() {
+                            Some(rail_desktop) => {
+                                process_remote_app_input(&mut active_stage, &mut image, rail_desktop, &events)?
                             }
-                        }
+                            None => active_stage
+                                .process_fastpath_input(&mut image, &events)
+                                .context("fast path input events processing")?,
+                        },
                         RdpInputEvent::Resize { width, height, scale_factor, physical_size } => {
                             debug!(width, height, scale_factor, "Resize event received");
                             if width == 0 || height == 0 {

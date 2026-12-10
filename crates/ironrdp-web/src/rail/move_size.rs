@@ -1,17 +1,22 @@
 //! RemoteApp windows moved and resized on the client.
 //!
-//! A client that reports `TS_RAIL_CLIENTSTATUS_ALLOWLOCALMOVESIZE` ([MS-RDPERP] 2.2.2.2.2) is sent
-//! a Server Move/Size Start PDU (2.2.2.7.2) when a person starts dragging a window's title bar or
-//! border. It then moves or resizes the window itself, following the pointer without sending the
-//! pointer's moves, and when the button is let go it sends the window's new rectangle (Client Window
-//! Move PDU, 2.2.2.7.4) and then the button's release, which ends the move on the server; the server
-//! answers with a Server Move/Size End PDU (2.2.2.7.3). This is the local move/resize of [MS-RDPERP]
-//! 1.3.2.5, which native clients use: a drag follows the pointer at once rather than a round trip
-//! later. A move or resize started from the keyboard (the window menu's Move and Size) is not driven
-//! by the pointer and is left to the server.
+//! This is the local move/size of [MS-RDPERP] 1.3.2.5, which native clients use.
+//! A drag follows the pointer at once, rather than a round trip later.
+//!
+//! The client reports `TS_RAIL_CLIENTSTATUS_ALLOWLOCALMOVESIZE` ([MS-RDPERP] 2.2.2.2.2 Client Information PDU).
+//! When a person starts dragging a window's title bar or border, the server sends a Server Move/Size Start PDU
+//! (2.2.2.7.2).
+//! The client then moves or resizes the window itself, following the pointer without sending the pointer's moves.
+//! When the button is let go, it sends the window's new rectangle (2.2.2.7.4 Client Window Move PDU), then the
+//! button's release, which ends the move on the server.
+//! The server answers with a Server Move/Size End PDU (2.2.2.7.3).
+//!
+//! A move or resize started from the keyboard, with the window menu's Move or Size, does not follow the pointer.
+//! It is left to the server.
 //!
 //! [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp
 
+use ironrdp::pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
 use ironrdp_pdu::input::fast_path::FastPathInputEvent;
 use ironrdp_pdu::input::mouse::PointerFlags;
 use ironrdp_rail::pdu::{LocalMoveSizePdu, MinMaxInfoPdu, MoveSizeType, Rectangle, WindowMovePdu};
@@ -43,6 +48,16 @@ impl WindowRect {
         self.bottom - self.top
     }
 
+    /// The rectangle moved right by `dx` and down by `dy`.
+    pub(crate) fn moved_by(self, dx: i32, dy: i32) -> Self {
+        Self {
+            left: self.left.saturating_add(dx),
+            top: self.top.saturating_add(dy),
+            right: self.right.saturating_add(dx),
+            bottom: self.bottom.saturating_add(dy),
+        }
+    }
+
     /// The rectangle with `margins` added around it.
     fn grown(self, margins: ResizeMargins) -> Self {
         Self {
@@ -65,10 +80,33 @@ impl WindowRect {
     }
 }
 
-/// A window's resize margins ([MS-RDPERP] 2.2.1.3.1.2.1), the invisible borders Windows keeps around a
-/// window's frame to grab it by. A window order's offset and size leave them out, and a Client Window
-/// Move PDU includes them: FreeRDP's X11 client sends the window's rectangle grown by them, and one
-/// sent without them comes back that much smaller on each side.
+impl From<&ExclusiveRectangle> for WindowRect {
+    fn from(rect: &ExclusiveRectangle) -> Self {
+        Self {
+            left: i32::from(rect.left),
+            top: i32::from(rect.top),
+            right: i32::from(rect.right),
+            bottom: i32::from(rect.bottom),
+        }
+    }
+}
+
+impl From<&InclusiveRectangle> for WindowRect {
+    fn from(rect: &InclusiveRectangle) -> Self {
+        Self {
+            left: i32::from(rect.left),
+            top: i32::from(rect.top),
+            right: i32::from(rect.right) + 1,
+            bottom: i32::from(rect.bottom) + 1,
+        }
+    }
+}
+
+/// A window's resize margins: the invisible borders Windows keeps around a window's frame to grab it by
+/// ([MS-RDPERP] 2.2.1.3.1.2.1 New or Existing Window).
+/// A window order's offset and size leave them out, and a Client Window Move PDU includes them.
+/// FreeRDP's X11 client sends the window's rectangle grown by them.
+/// A rectangle sent without them comes back that much smaller on each side.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ResizeMargins {
     pub(crate) left: i32,
@@ -87,8 +125,9 @@ impl ResizeMargins {
     }
 }
 
-/// The smallest and largest size a window is resized to: the tracking sizes of the Server Min Max
-/// Info PDU ([MS-RDPERP] 2.2.2.7.1) the server sends before a move or resize starts.
+/// The smallest and largest size a window is resized to.
+/// These are the tracking sizes of the Server Min Max Info PDU ([MS-RDPERP] 2.2.2.7.1), which the server sends
+/// before a move or resize starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TrackSize {
     min: (i32, i32),
@@ -115,7 +154,8 @@ impl TrackSize {
         }
     }
 
-    /// `length` within the tracking sizes along one axis; a maximum below the minimum is no bound.
+    /// `length` within the tracking sizes along one axis.
+    /// A maximum below the minimum is no bound.
     fn bound(min: i32, max: i32, length: i32) -> i32 {
         let length = length.max(min);
         if max >= min { length.min(max) } else { length }
@@ -126,8 +166,8 @@ impl TrackSize {
 enum Phase {
     /// The button is down and the window follows the pointer.
     Dragging,
-    /// The button was let go and the window's new rectangle sent; the window stays drawn there until
-    /// the server places it.
+    /// The button was let go and the window's new rectangle sent.
+    /// The window stays drawn there until the server places it.
     Sent,
 }
 
@@ -138,8 +178,8 @@ pub(crate) struct LocalMoveSize {
     kind: MoveSizeType,
     /// The window's rectangle when the server started the move or resize.
     start: WindowRect,
-    /// For a move, the pointer's offset from the window's top-left; for a resize, where the pointer
-    /// was in desktop coordinates ([MS-RDPERP] 2.2.2.7.2).
+    /// For a move, the pointer's offset from the window's top-left.
+    /// For a resize, where the pointer was in desktop coordinates ([MS-RDPERP] 2.2.2.7.2).
     anchor: (i32, i32),
     track: Option<TrackSize>,
     margins: ResizeMargins,
@@ -148,8 +188,8 @@ pub(crate) struct LocalMoveSize {
 }
 
 impl LocalMoveSize {
-    /// The move or resize a Server Move/Size Start PDU begins for a window at `rect`, the pointer at
-    /// `pointer`; none for one the keyboard started, or for an End PDU.
+    /// The move or resize a Server Move/Size Start PDU begins for a window at `rect`, with the pointer at `pointer`.
+    /// None for a move or resize the keyboard started, or for an End PDU.
     pub(crate) fn start(
         pdu: &LocalMoveSizePdu,
         rect: WindowRect,
@@ -182,9 +222,10 @@ impl LocalMoveSize {
         self
     }
 
-    /// Anchors the drag where the client saw the left button pressed, `press`, rather than where the
-    /// start PDU says, whose offset for a move is from the window's corner with or without its resize
-    /// margins; then follows the pointer to `pointer`.
+    /// Anchors the drag at `press`, where the client saw the left button pressed.
+    /// Then follows the pointer to `pointer`.
+    /// The start PDU's anchor is not used: for a move it is an offset from the window's corner with or without its
+    /// resize margins.
     pub(crate) fn pressed_at(mut self, press: Option<(i32, i32)>, pointer: (i32, i32)) -> Self {
         if let Some((x, y)) = press {
             self.anchor = if self.is_move() {
@@ -209,18 +250,18 @@ impl LocalMoveSize {
         self.phase == Phase::Dragging
     }
 
-    /// Where a move draws the window's top-left; none for a resize, which leaves the window where the
-    /// server has it and draws the new rectangle's outline.
+    /// Where a move draws the window's top-left.
+    /// None for a resize, which leaves the window where the server has it and draws the new rectangle's outline.
     pub(crate) fn drawn_at(&self) -> Option<(i32, i32)> {
         self.is_move().then_some((self.current.left, self.current.top))
     }
 
-    /// The outline a resize draws; none for a move.
+    /// The outline a resize draws, or none for a move.
     pub(crate) fn outline(&self) -> Option<WindowRect> {
         (!self.is_move()).then_some(self.current)
     }
 
-    /// Follows the pointer to `pointer`; whether the window's rectangle changed.
+    /// Follows the pointer to `pointer`, and returns whether the window's rectangle changed.
     pub(crate) fn follow(&mut self, (x, y): (i32, i32)) -> bool {
         let next = if self.is_move() {
             WindowRect::at(
@@ -246,8 +287,8 @@ impl LocalMoveSize {
         }
     }
 
-    /// The start rectangle with the edges the resize drags moved by (`dx`, `dy`), its size within the
-    /// tracking sizes; the opposite edges stay put.
+    /// The start rectangle with the edges the resize drags moved by (`dx`, `dy`), within the tracking sizes.
+    /// The opposite edges stay put.
     fn resized(&self, dx: i32, dy: i32) -> WindowRect {
         let (left, top, right, bottom) = match self.kind {
             MoveSizeType::Left => (true, false, false, false),
@@ -282,8 +323,9 @@ impl LocalMoveSize {
 /// The input a local move or resize leaves for the server.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct RoutedInput {
-    /// The Client Window Move PDU that ends a drag, sent before `events`, which hold the button's
-    /// release: the server takes the window's place from it and then ends its move.
+    /// The Client Window Move PDU that ends a drag.
+    /// It is sent before `events`, which hold the button's release: the server takes the window's place from it,
+    /// then ends its move.
     pub(crate) window_move: Option<WindowMovePdu>,
     pub(crate) events: Vec<FastPathInputEvent>,
 }
@@ -306,9 +348,10 @@ impl LocalMoves {
         self.track = Some((pdu.window_id, TrackSize::from_pdu(pdu)));
     }
 
-    /// Starts the move or resize a Server Move/Size Start PDU asks for, of a window at `rect` with
-    /// `margins`; whether it started. A start that arrives after the button was let go starts nothing:
-    /// the server had the release and ends its move itself.
+    /// Starts the move or resize a Server Move/Size Start PDU asks for, of a window at `rect` with `margins`.
+    /// Returns whether it started.
+    /// A start that arrives after the button was let go starts nothing: the server had the release and ends its
+    /// move itself.
     pub(crate) fn start(&mut self, pdu: &LocalMoveSizePdu, rect: WindowRect, margins: ResizeMargins) -> bool {
         if !self.left_held {
             return false;
@@ -331,9 +374,10 @@ impl LocalMoves {
         self.active.take()
     }
 
-    /// Follows the pointer and the left button through the browser's input. While a window is
-    /// dragged, its pointer moves are kept from the server, which would otherwise move the window
-    /// again, and the left button's release ends the drag with the window's new rectangle.
+    /// Follows the pointer and the left button through the browser's input.
+    /// While a window is dragged, the pointer's moves are kept from the server, which would otherwise move the
+    /// window again.
+    /// The left button's release ends the drag with the window's new rectangle.
     pub(crate) fn route(&mut self, events: &[FastPathInputEvent]) -> RoutedInput {
         let mut routed = RoutedInput::default();
         for event in events {

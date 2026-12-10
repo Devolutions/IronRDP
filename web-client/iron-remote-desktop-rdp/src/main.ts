@@ -270,10 +270,11 @@ export interface RemoteApp {
 }
 
 /**
- * Starts the session in RemoteApp mode (MS-RDPERP) with `app`: the server shows only the windows of the
- * programs it runs, composed onto the canvas at their places on the server's desktop, over black where no
- * window is. The server refuses the session when it does not support RemoteApp. Windows hands a client
- * the person's RemoteApp session, with every program already open in it, as it does for native clients.
+ * Starts the session in RemoteApp mode (MS-RDPERP) with `app`.
+ * The canvas shows only the windows of the programs the server runs, at their places on the server's desktop,
+ * over black where no window is.
+ * The server refuses the session when it does not support RemoteApp.
+ * As with native clients, Windows reconnects a person to their RemoteApp session, with every program already open.
  */
 export function remoteApp(app: RemoteApp): Extension {
     return new Extension('remote_app', { ...app });
@@ -289,8 +290,8 @@ export interface RemoteAppWindow {
 }
 
 /**
- * Reports the RemoteApp windows a taskbar would show, whenever they change. A minimized window is not drawn
- * and comes back only through {@link railWindowCommand}.
+ * Reports the RemoteApp windows a taskbar would show, whenever they change.
+ * A minimized window is not drawn, and comes back only through {@link railWindowCommand}.
  */
 export function railWindowsCallback(callback: (windows: RemoteAppWindow[]) => void): Extension {
     return new Extension('rail_windows_callback', callback);

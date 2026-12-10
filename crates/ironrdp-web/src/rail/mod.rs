@@ -1,10 +1,11 @@
 //! RemoteApp ([MS-RDPERP]): programs that run on the server and show as their own windows.
 //!
-//! The `remote_app` extension starts a session in RemoteApp mode with a program, over the RAIL static
-//! channel ([`ironrdp_rail::client::RailClient`]). The server's windows are composed onto the
-//! session's one canvas ([`desktop::RailDesktop`]); the windows a taskbar would list go to the
-//! `rail_windows_callback`, and `rail_window_command` restores, minimizes, maximizes, closes or
-//! activates one, since a minimized window has no other way back.
+//! The `remote_app` extension starts a session in RemoteApp mode with a program, over the RAIL static channel
+//! ([`ironrdp_rail::client::RailClient`]).
+//! The server's windows are composed onto the session's one canvas ([`desktop::RailDesktop`]).
+//! The windows a taskbar would list go to the `rail_windows_callback`.
+//! `rail_window_command` restores, minimizes, maximizes, closes or activates one, since a minimized window has no
+//! other way back.
 //!
 //! [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/
 
@@ -14,20 +15,22 @@ pub(crate) mod move_size;
 use anyhow::Context as _;
 use ironrdp::pdu::rdp::capability_sets::RailSupportLevel;
 use ironrdp_rail::client::{RailClient, RailInputEvent};
-use ironrdp_rail::pdu::{ActivatePdu, ClientStatusPdu, ExecutePdu, ExecuteResultPdu, SystemCommand, SystemCommandPdu};
+use ironrdp_rail::pdu::{
+    ActivatePdu, ClientStatusPdu, ExecutePdu, ExecuteResult, ExecuteResultPdu, SystemCommand, SystemCommandPdu,
+};
 use wasm_bindgen::{JsCast as _, JsValue};
 
 use self::desktop::ListedWindow;
 
-/// How long after the server's RAIL handshake queued launches and window commands are released, as
-/// `ironrdp-client` does: the client does not observe desktop synchronization.
+/// How long after the server's RAIL handshake the queued launches and window commands are released.
+/// The client does not observe desktop synchronization, so it waits as `ironrdp-client` does.
 pub(crate) const RELEASE_AFTER_HANDSHAKE_MS: u32 = 250;
 
-/// The RAIL Client Status flags a RemoteApp session reports ([MS-RDPERP] 2.2.2.2.2): the ones
-/// `RailClient` reports by default, `ALLOW_LOCAL_MOVE_SIZE`, since windows are moved and resized on
-/// the client ([`move_size`]), and `WINDOW_RESIZE_MARGIN`, since a local move or resize reports a
-/// window's rectangle with its resize margins: without it the server need not send them, and a move
-/// or resize lands short by them.
+/// The RAIL Client Status flags a RemoteApp session reports ([MS-RDPERP] 2.2.2.2.2 Client Information PDU).
+/// They are the ones `RailClient` reports by default, and two more.
+/// `ALLOW_LOCAL_MOVE_SIZE`, since windows are moved and resized on the client ([`move_size`]).
+/// `WINDOW_RESIZE_MARGIN`, since a local move or resize reports a window's rectangle with its resize margins.
+/// Without it the server need not send them, and a move or resize lands short by them.
 ///
 /// [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/
 const CLIENT_STATUS_FLAGS: u32 = ClientStatusPdu::ALLOW_LOCAL_MOVE_SIZE
@@ -36,23 +39,22 @@ const CLIENT_STATUS_FLAGS: u32 = ClientStatusPdu::ALLOW_LOCAL_MOVE_SIZE
     | ClientStatusPdu::POWER_DISPLAY_REQUEST
     | ClientStatusPdu::BIDIRECTIONAL_CLOAK;
 
-/// The RemoteApp support a RemoteApp session advertises in its Remote Programs capability set
-/// ([MS-RDPERP] 2.2.1.1.1). `HANDSHAKE_EX_SUPPORTED` lets the server answer with a HandshakeEx PDU
-/// (2.2.2.2.3), whose flags report Enhanced RemoteApp (`HIDEF`) and the extended system parameters
-/// the client may send. The RAIL channel answers it as it answers a Handshake PDU.
+/// The RemoteApp support a RemoteApp session advertises ([MS-RDPERP] 2.2.1.1.1 Remote Programs Capability Set).
+/// `HANDSHAKE_EX_SUPPORTED` lets the server answer with a HandshakeEx PDU (2.2.2.2.3).
+/// Its flags report Enhanced RemoteApp (`HIDEF`) and the extended system parameters the client may send.
+/// The RAIL channel answers it as it answers a Handshake PDU.
 ///
 /// [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/
 pub(crate) const REMOTE_APP_SUPPORT_LEVEL: RailSupportLevel =
     RailSupportLevel::SUPPORTED.union(RailSupportLevel::HANDSHAKE_EX_SUPPORTED);
 
-/// The RAIL channel of a RemoteApp session, for a client of `client_build` with a `width` by
-/// `height` desktop.
+/// The RAIL channel of a RemoteApp session, for a client of `client_build` with a `width` by `height` desktop.
 pub(crate) fn channel(client_build: u32, width: u16, height: u16) -> RailClient {
     RailClient::new(client_build, width, height).with_client_status_flags(CLIENT_STATUS_FLAGS)
 }
 
-/// A program to start in RemoteApp mode: the `remote_app` extension's and `rail_execute`'s value,
-/// `{ program, arguments?, workingDirectory? }`.
+/// A program to start in RemoteApp mode, from the value of the `remote_app` extension or of `rail_execute`.
+/// The value is `{ program, arguments?, workingDirectory? }`.
 pub(crate) fn parse_remote_app(value: &JsValue) -> anyhow::Result<ExecutePdu> {
     let object = value
         .dyn_ref::<js_sys::Object>()
@@ -88,9 +90,9 @@ pub(crate) enum RailCommand {
     Window(RailInputEvent),
 }
 
-/// `rail_window_command`'s value, `{ windowId, command }`, where command is `activate`, `restore`,
-/// `minimize`, `maximize` or `close` (Client Activate PDU and Client System Command PDU, [MS-RDPERP]
-/// 2.2.2.6.1 and 2.2.2.6.3).
+/// A window command, from the value of `rail_window_command`, `{ windowId, command }`.
+/// The command is `activate`, `restore`, `minimize`, `maximize` or `close` ([MS-RDPERP] 2.2.2.6.1 Client Activate PDU
+/// and 2.2.2.6.3 Client System Command PDU).
 ///
 /// [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/
 pub(crate) fn parse_window_command(value: &JsValue) -> anyhow::Result<RailInputEvent> {
@@ -138,22 +140,20 @@ pub(crate) fn window_list_to_js(windows: &[ListedWindow]) -> JsValue {
     list.into()
 }
 
-/// A launch's result as the `rail_execute_result_callback` receives it: `{ program, result, code }`,
-/// where result is `ok`, `hookNotLoaded`, `decodeFailed`, `notInAllowList`, `fileNotFound`, `fail` or
-/// `sessionLocked` ([MS-RDPERP] 2.2.2.3.2) and code the server's raw result.
+/// A launch's result as the `rail_execute_result_callback` receives it, `{ program, result, code }`.
+/// The result is `ok`, `hookNotLoaded`, `decodeFailed`, `notInAllowList`, `fileNotFound`, `fail` or `sessionLocked`
+/// ([MS-RDPERP] 2.2.2.3.2 Server Execute Result PDU), and the code is the server's raw result.
 ///
 /// [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/
 pub(crate) fn execute_result_to_js(result: &ExecuteResultPdu) -> JsValue {
-    use ironrdp_rail::pdu::ExecuteResult as R;
-
     let name = match result.result {
-        R::Ok => "ok",
-        R::HookNotLoaded => "hookNotLoaded",
-        R::DecodeFailed => "decodeFailed",
-        R::NotInAllowlist => "notInAllowList",
-        R::FileNotFound => "fileNotFound",
-        R::Fail => "fail",
-        R::SessionLocked => "sessionLocked",
+        ExecuteResult::Ok => "ok",
+        ExecuteResult::HookNotLoaded => "hookNotLoaded",
+        ExecuteResult::DecodeFailed => "decodeFailed",
+        ExecuteResult::NotInAllowlist => "notInAllowList",
+        ExecuteResult::FileNotFound => "fileNotFound",
+        ExecuteResult::Fail => "fail",
+        ExecuteResult::SessionLocked => "sessionLocked",
     };
     let entry = js_sys::Object::new();
     set(&entry, "program", &JsValue::from_str(&result.executable));
@@ -186,7 +186,6 @@ mod support_level_tests {
 #[cfg(test)]
 #[cfg(target_arch = "wasm32")]
 mod tests {
-    use ironrdp_rail::pdu::ExecuteResult;
     use wasm_bindgen_test::wasm_bindgen_test;
 
     use super::*;
