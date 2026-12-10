@@ -550,6 +550,30 @@ fn draw_revision_1_bitmap(width: u8, height: u8) -> DecodedImage {
     image
 }
 
+// oracle: mutant guard against reading truncated padded rows as tightly packed ones, which would shift pad bytes into
+// pixels; MS-RDPEGDI §2.2.2.2.1.2.2 (Cache Bitmap Revision 1 carries bitmapLength bytes of bitmap data)
+#[test]
+fn truncated_padded_bitmaps_are_not_cached() {
+    let (mut stage, mut image) = stage(Some(32));
+    // A 3x3 8 bpp bitmap needs 4 + 4 + 3 bytes padded or exactly 9 tightly packed; 10 bytes is neither.
+    #[rustfmt::skip]
+    let body = [
+        0x00, 0x00, 3, 3, 8, 10, 0, 0x01, 0x00, // cacheId, pad, width, height, bpp, bitmapLength, cacheIndex
+        249, 249, 249, 0, 249, 249, 249, 0, 249, 249,
+    ];
+    let mut orders = secondary_order(0x00, 0, &body);
+    #[rustfmt::skip]
+    orders.extend_from_slice(&[
+        0x09, 0x0d, 0xff, 0x01,
+        0x00, 0x00,
+        0, 0, 0, 0, 3, 0, 3, 0, 0xcc, 0, 0, 0, 0,
+        0x01, 0x00,
+    ]);
+    draw(&mut stage, &mut image, 2, &orders);
+    assert_eq!(pixel(&image, 0, 0), BLACK);
+    assert_eq!(pixel(&image, 2, 2), BLACK);
+}
+
 // oracle: spec MS-RDPEGDI §3.1.1.1.1 (each bitmap cache holds bitmaps of its tile size, 16x16 pixels for cache 0);
 // mutant guard against storing Revision 1 bitmaps of any size
 #[test]
