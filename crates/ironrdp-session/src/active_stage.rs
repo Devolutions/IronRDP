@@ -1238,8 +1238,6 @@ fn process_slow_path_graphics(
                 .map(|updates| (updates, None))
         }
         GraphicsUpdateType::Orders => {
-            // UNTESTED: slow-path Orders updates reach the renderer through here; the tests
-            // send fast-path Orders updates.
             if let Some(updates) = fast_path_processor.process_slow_path_orders(image, &mut src)? {
                 let mut windowing_orders = None;
                 let mut other_updates = Vec::with_capacity(updates.len());

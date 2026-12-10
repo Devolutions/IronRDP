@@ -30,8 +30,11 @@ pub struct ClientCacheLimits {
 impl ClientCacheLimits {
     /// The limits IronRDP advertises.
     ///
-    /// The glyph, fragment and offscreen caches match FreeRDP's defaults. The bitmap caches stop at
-    /// three cells of at most 2048 entries, so full caches take about 35 MB at 32 bpp.
+    /// The glyph and fragment caches follow the default layout of [MS-RDPEGDI] 3.1.1.1.2, and the offscreen cache
+    /// matches FreeRDP's default.
+    /// The bitmap caches stop at three cells of at most 2048 entries, so full caches take about 35 MB at 32 bpp.
+    ///
+    /// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
     pub const DEFAULT: Self = Self {
         bitmap_cache_entries: [600, 600, 2048],
         glyph_caches: [
@@ -44,7 +47,7 @@ impl ClientCacheLimits {
             (254, 64),
             (254, 128),
             (254, 256),
-            (254, 256),
+            (64, 256),
         ],
         fragment_cache: (256, 256),
         brush_cache_entries: 64,

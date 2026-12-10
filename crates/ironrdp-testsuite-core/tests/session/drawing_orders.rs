@@ -13,6 +13,7 @@ use ironrdp_pdu::window::{WindowOrder, WindowOrderBody, WindowingOrder};
 use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput, DrawingOrdersConfig};
 use ironrdp_svc::StaticChannelSet;
+use proptest::prelude::*;
 
 const SIZE: u16 = 64;
 const BLACK: [u8; 4] = [0, 0, 0, 0xFF];
@@ -154,7 +155,7 @@ fn colors_follow_the_session_color_depth() {
     // RGB565 0xF800 is pure red.
     draw(&mut stage, &mut image, 1, &opaque_rect(0, 0, 1, 1, [0x00, 0xF8, 0x00]));
     let [r, g, b, a] = pixel(&image, 0, 0);
-    assert!(r >= 0xF8, "red {r:#x}");
+    assert!(0xF8 <= r, "red {r:#x}");
     assert_eq!((g, b, a), (0, 0, 0xFF));
 }
 
@@ -338,7 +339,9 @@ fn glyph_distances_are_unsigned() {
     assert_eq!(pixel(&image, 26, 20), BLACK);
 }
 
-// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.13 (SO_VERTICAL: the text runs top to bottom)
+// oracle: mutant guard against laying out vertical text horizontally; MS-RDPEGDI §2.2.2.2.1.1.2.13 says SO_VERTICAL
+// text runs top to bottom but not how far each glyph advances, and FreeRDP only advances horizontally, so advancing by
+// the glyph height is an interpretation
 #[test]
 fn vertical_text_advances_down() {
     let (mut stage, mut image) = stage(Some(32));
@@ -348,6 +351,19 @@ fn vertical_text_advances_down() {
     draw(&mut stage, &mut image, 2, &orders);
     assert_eq!(pixel(&image, 20, 22), WHITE);
     assert_eq!(pixel(&image, 24, 23), WHITE);
+    assert_eq!(pixel(&image, 28, 20), BLACK);
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.13 (SO_REVERSED: horizontal text runs right to left)
+#[test]
+fn reversed_text_advances_left() {
+    let (mut stage, mut image) = stage(Some(32));
+    let mut orders = cache_glyph();
+    // SO_HORIZONTAL, SO_REVERSED and SO_CHAR_INC_EQUAL_BM_BASE: the second glyph starts 8 pixels to the left.
+    orders.extend_from_slice(&glyph_index_with(0x2b, 0, [10, 20, 59, 21], [0; 4], &[5, 5]));
+    draw(&mut stage, &mut image, 2, &orders);
+    assert_eq!(pixel(&image, 20, 20), WHITE);
+    assert_eq!(pixel(&image, 12, 20), WHITE);
     assert_eq!(pixel(&image, 28, 20), BLACK);
 }
 
@@ -369,14 +385,7 @@ fn offscreen_bitmap_is_drawn_then_copied_to_the_screen() {
     );
     assert_eq!(pixel(&image, 0, 0), BLACK);
 
-    #[rustfmt::skip]
-    let mem_blt = [
-        0x09, 0x0d, 0xff, 0x01,
-        0xff, 0x00, // cacheId: offscreen bitmap
-        8, 0, 8, 0, 4, 0, 4, 0, 0xcc, 0, 0, 0, 0,
-        0x03, 0x00, // offscreen bitmap 3
-    ];
-    draw(&mut stage, &mut image, 1, &mem_blt);
+    mem_blt_offscreen_to_screen(&mut stage, &mut image);
     assert_eq!(pixel(&image, 8, 8), GREEN);
     assert_eq!(pixel(&image, 11, 11), GREEN);
     assert_eq!(pixel(&image, 12, 12), BLACK);
@@ -533,4 +542,311 @@ fn raster_operations_combine_pattern_and_destination() {
     assert_eq!(pixel(&image, 0, 0), [0x0F, 0x33, 0x55, 0xFF]);
     assert_eq!(pixel(&image, 1, 0), [0xFF, 0xC3, 0xA5, 0xFF]);
     assert_eq!(pixel(&image, 2, 0), [0xFF, 0xC3, 0xA5, 0xFF]);
+}
+
+/// Wraps orders in a slow-path Orders update (TS_UPDATE_ORDERS_PDU_DATA) frame.
+fn slow_path_orders_frame(count: u16, orders: &[u8]) -> Vec<u8> {
+    use std::borrow::Cow;
+
+    use ironrdp_pdu::mcs::SendDataIndication;
+    use ironrdp_pdu::rdp::client_info::CompressionType;
+    use ironrdp_pdu::rdp::headers::{
+        CompressionFlags, ShareControlHeader, ShareControlPdu, ShareDataHeader, ShareDataPdu, StreamPriority,
+    };
+    use ironrdp_pdu::x224::X224;
+
+    // updateType UPDATETYPE_ORDERS, pad2OctetsA, numberOrders, pad2OctetsB.
+    let mut update = vec![0x00, 0x00, 0x00, 0x00];
+    update.extend_from_slice(&count.to_le_bytes());
+    update.extend_from_slice(&[0x00, 0x00]);
+    update.extend_from_slice(orders);
+    let header = ShareControlHeader {
+        share_control_pdu: ShareControlPdu::Data(ShareDataHeader {
+            share_data_pdu: ShareDataPdu::Update(update),
+            stream_priority: StreamPriority::Medium,
+            compression_flags: CompressionFlags::empty(),
+            compression_type: CompressionType::K8,
+        }),
+        pdu_source: 1002,
+        share_id: 1,
+    };
+    encode_vec(&X224(SendDataIndication {
+        initiator_id: 1002,
+        channel_id: 1003,
+        user_data: Cow::Owned(encode_vec(&header).unwrap()),
+    }))
+    .unwrap()
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.1 (slow-path Orders update) and MS-RDPERP §2.2.1.3 (windowing orders share the Orders
+// update with drawing orders)
+#[test]
+fn slow_path_orders_are_drawn_and_forward_windowing_orders() {
+    let (mut stage, mut image) = stage(Some(32));
+    stage.set_window_support_level(Some(WindowSupportLevel::Supported));
+    let window = WindowingOrder::Window(WindowOrder {
+        window_id: 7,
+        is_new: false,
+        body: WindowOrderBody::Deleted,
+    });
+    let mut orders = opaque_rect(0, 0, 1, 1, [0xFF, 0, 0]);
+    orders.extend_from_slice(&encode_vec(&window).unwrap());
+    let outputs = stage
+        .process(&mut image, Action::X224, &slow_path_orders_frame(2, &orders), None)
+        .unwrap();
+    assert!(outputs.iter().any(|output| matches!(
+        output,
+        ActiveStageOutput::WindowingOrders(orders) if orders == core::slice::from_ref(&window)
+    )));
+    assert!(graphics_update(&outputs).is_some());
+    assert_eq!(pixel(&image, 0, 0), RED);
+}
+
+/// A Cache Bitmap Revision 2 order storing a 1x1 32 bpp `[r, g, b]` bitmap in entry 1 of cache 0.
+fn cache_one_pixel([r, g, b]: [u8; 3]) -> Vec<u8> {
+    secondary_order(0x04, (6 << 3) | (0x01 << 7), &[0x01, 0x04, 0x01, b, g, r, 0x00])
+}
+
+/// A MemBlt order copying entry 1 of bitmap cache 0, 1x1, to (10, 10).
+#[rustfmt::skip]
+const MEM_BLT_ONE_PIXEL: [u8; 21] = [
+    0x09, 0x0d, 0xff, 0x01,
+    0x00, 0x00, // cacheId
+    10, 0, 10, 0, 1, 0, 1, 0, 0xcc, 0, 0, 0, 0,
+    0x01, 0x00, // cacheIndex
+];
+
+// oracle: spec MS-RDPBCGR §1.3.1.3 (Deactivation-Reactivation Sequence: capabilities, and so the caches, are negotiated
+// again); mutant guard against keeping the renderer and its caches across reactivation
+#[test]
+fn reactivation_stops_drawing_orders_and_empties_the_caches() {
+    let (mut stage, mut image) = stage(Some(32));
+    draw(&mut stage, &mut image, 1, &cache_one_pixel([0xFF, 0, 0]));
+
+    assert!(stage.reactivate(1003, 1002, 1, false, false, 1600));
+    draw(&mut stage, &mut image, 1, &opaque_rect(0, 0, 1, 1, [0, 0xFF, 0]));
+    assert_eq!(pixel(&image, 0, 0), BLACK);
+
+    stage.set_drawing_orders(Some(DrawingOrdersConfig { color_depth: 32 }));
+    draw(&mut stage, &mut image, 1, &MEM_BLT_ONE_PIXEL);
+    assert_eq!(pixel(&image, 10, 10), BLACK);
+    draw(&mut stage, &mut image, 1, &opaque_rect(0, 0, 1, 1, [0, 0xFF, 0]));
+    assert_eq!(pixel(&image, 0, 0), GREEN);
+}
+
+/// Encodes a value as a Four-Byte Unsigned Encoding of at most two bytes ([MS-RDPEGDI] 2.2.2.2.1.2.1.4).
+fn four_byte_unsigned(value: usize) -> Vec<u8> {
+    let value = u16::try_from(value).unwrap();
+    if value < 0x40 {
+        vec![u8::try_from(value).unwrap()]
+    } else {
+        let [low, high] = value.to_le_bytes();
+        assert!(high < 0x40);
+        vec![0x40 | high, low]
+    }
+}
+
+/// Encodes a value as a Two-Byte Unsigned Encoding ([MS-RDPEGDI] 2.2.2.2.1.2.1.2).
+fn two_byte_unsigned(value: u16) -> Vec<u8> {
+    let [low, high] = value.to_le_bytes();
+    if value < 0x80 {
+        vec![low]
+    } else {
+        vec![0x80 | high, low]
+    }
+}
+
+/// Draws a `width` x `height` bitmap at (0, 0) through a Cache Bitmap Revision 2 order and a MemBlt, and returns the
+/// screen.
+fn draw_cached_bitmap(width: u8, height: u8, bpp_id: u16, compressed: bool, data: &[u8]) -> Vec<u8> {
+    let (mut stage, mut image) = stage(Some(32));
+    // CBR2_NO_BITMAP_COMPRESSION_HDR, so compressed data follows the order fields directly.
+    let flags = if compressed { 0x08 } else { 0x00 };
+    let mut body = vec![width, height];
+    body.extend_from_slice(&four_byte_unsigned(data.len()));
+    body.push(0x01); // cacheIndex
+    body.extend_from_slice(data);
+    let mut orders = secondary_order(
+        if compressed { 0x05 } else { 0x04 },
+        (bpp_id << 3) | (flags << 7),
+        &body,
+    );
+    #[rustfmt::skip]
+    orders.extend_from_slice(&[
+        0x09, 0x0d, 0xff, 0x01,
+        0x00, 0x00,
+        0, 0, 0, 0, width, 0, height, 0, 0xcc, 0, 0, 0, 0,
+        0x01, 0x00,
+    ]);
+    draw(&mut stage, &mut image, 2, &orders);
+    image.data().to_vec()
+}
+
+proptest! {
+    // oracle: property; the interleaved RLE (MS-RDPBCGR 2.2.9.1.1.3.1.2.4, REGULAR_COLOR_IMAGE runs) and RDP 6.0
+    // planar (MS-RDPEGDI 2.2.2.5.1) encodings of a bitmap draw the same pixels as its uncompressed encoding
+    #[test]
+    fn compressed_cached_bitmaps_draw_like_uncompressed_ones(
+        (width, height, pixels) in (1u8..=8, 1u8..=8).prop_flat_map(|(width, height)| {
+            let count = usize::from(width) * usize::from(height);
+            (Just(width), Just(height), proptest::collection::vec(any::<[u8; 3]>(), count))
+        }),
+        planar_rle in any::<bool>(),
+    ) {
+        use ironrdp_graphics::rdp6::{BitmapStreamEncoder, RgbChannels};
+
+        // Both encodings store the bottom row first.
+        let bgr: Vec<u8> = pixels.iter().flat_map(|&[r, g, b]| [b, g, r]).collect();
+        let mut rle = Vec::new();
+        for run in bgr.chunks(31 * 3) {
+            rle.push(0x80 | u8::try_from(run.len() / 3).unwrap()); // REGULAR_COLOR_IMAGE
+            rle.extend_from_slice(run);
+        }
+        prop_assert_eq!(
+            draw_cached_bitmap(width, height, 5, true, &rle),
+            draw_cached_bitmap(width, height, 5, false, &bgr)
+        );
+
+        let rgb: Vec<u8> = pixels.iter().flatten().copied().collect();
+        let mut planar = vec![0; rgb.len() * 2 + 64];
+        let length = BitmapStreamEncoder::new(usize::from(width), usize::from(height))
+            .encode_bitmap::<RgbChannels>(&rgb, &mut planar, planar_rle)
+            .unwrap();
+        planar.truncate(length);
+        let bgrx: Vec<u8> = pixels.iter().flat_map(|&[r, g, b]| [b, g, r, 0]).collect();
+        prop_assert_eq!(
+            draw_cached_bitmap(width, height, 6, true, &planar),
+            draw_cached_bitmap(width, height, 6, false, &bgrx)
+        );
+    }
+}
+
+/// A drawing order whose fields are all present, with arbitrary values a server controls.
+fn arbitrary_order() -> impl Strategy<Value = Vec<u8>> {
+    let small_index = prop_oneof![0u16..4, any::<u16>()];
+    let bitmap_cache_id = prop_oneof![0u8..4, Just(0xFF), any::<u8>()];
+    let primary = |header: &'static [u8], len: usize| {
+        proptest::collection::vec(any::<u8>(), len).prop_map(move |fields| [header, &fields].concat())
+    };
+    prop_oneof![
+        primary(&[0x09, 0x00, 0x1f], 9),            // DstBlt
+        primary(&[0x09, 0x01, 0xff, 0x0f], 26),     // PatBlt
+        primary(&[0x09, 0x02, 0x7f], 13),           // ScrBlt
+        primary(&[0x09, 0x09, 0xff, 0x03], 19),     // LineTo
+        primary(&[0x09, 0x0a, 0x7f], 11),           // OpaqueRect
+        primary(&[0x0d, 0x0a, 0x7f, 0x0f], 8 + 11), // OpaqueRect with absolute bounds
+        (
+            bitmap_cache_id.clone(),
+            small_index.clone(),
+            proptest::collection::vec(any::<u8>(), 13)
+        )
+            .prop_map(|(cache_id, index, fields)| {
+                // MemBlt
+                [
+                    &[0x09, 0x0d, 0xff, 0x01, cache_id, 0][..],
+                    &fields,
+                    &index.to_le_bytes(),
+                ]
+                .concat()
+            }),
+        (
+            bitmap_cache_id,
+            small_index.clone(),
+            proptest::collection::vec(any::<u8>(), 30)
+        )
+            .prop_map(|(cache_id, index, fields)| {
+                // Mem3Blt
+                [
+                    &[0x09, 0x0e, 0xff, 0xff, 0x00, cache_id, 0][..],
+                    &fields,
+                    &index.to_le_bytes(),
+                ]
+                .concat()
+            }),
+        (
+            prop_oneof![0u8..2, 0u8..12],
+            any::<u8>(),
+            proptest::collection::vec(any::<u8>(), 39),
+            proptest::collection::vec(prop_oneof![0u8..4, any::<u8>()], 0..32)
+        )
+            .prop_map(|(cache_id, fl_accel, fields, data)| {
+                // GlyphIndex, glyph data included
+                let length = u8::try_from(data.len()).unwrap();
+                [
+                    &[0x09, 0x1b, 0xff, 0xff, 0x3f, cache_id, fl_accel][..],
+                    &fields,
+                    &[length],
+                    &data,
+                ]
+                .concat()
+            }),
+        prop_oneof![Just(0xFFFF), 0u16..4, any::<u16>()].prop_map(|id| {
+            // SwitchSurface
+            [&[0x02][..], &id.to_le_bytes()].concat()
+        }),
+        (0u16..4, 0u16..=2048, 0u16..=64).prop_map(|(id, cx, cy)| {
+            // CreateOffscreenBitmap, without a delete list
+            [&[0x06][..], &id.to_le_bytes(), &cx.to_le_bytes(), &cy.to_le_bytes()].concat()
+        }),
+        (
+            prop_oneof![0u8..2, 0u8..11],
+            prop_oneof![0u16..4, 0u16..300],
+            any::<i16>(),
+            any::<i16>(),
+            0u16..=16,
+            0u16..=16
+        )
+            .prop_flat_map(|(cache_id, index, x, y, cx, cy)| {
+                let bitmap = (usize::from(cx).div_ceil(8) * usize::from(cy)).next_multiple_of(4);
+                proptest::collection::vec(any::<u8>(), bitmap).prop_map(move |bitmap| {
+                    // Cache Glyph Revision 1
+                    let mut body = vec![cache_id, 1];
+                    for value in [index, x.cast_unsigned(), y.cast_unsigned(), cx, cy] {
+                        body.extend_from_slice(&value.to_le_bytes());
+                    }
+                    body.extend_from_slice(&bitmap);
+                    secondary_order(0x03, 0, &body)
+                })
+            }),
+        (
+            0u16..4,
+            prop_oneof![Just(3u16), Just(4), Just(5), Just(6)],
+            any::<bool>(),
+            1u8..=8,
+            1u8..=8,
+            small_index,
+            proptest::collection::vec(any::<u8>(), 0..300)
+        )
+            .prop_map(|(cache_id, bpp_id, do_not_cache, width, height, index, data)| {
+                // Cache Bitmap Revision 2, uncompressed
+                let flags = if do_not_cache { 0x10 } else { 0x00 };
+                let mut body = vec![width, height];
+                body.extend_from_slice(&four_byte_unsigned(data.len()));
+                body.extend_from_slice(&two_byte_unsigned(index & 0x7FFF));
+                body.extend_from_slice(&data);
+                secondary_order(0x04, cache_id | (bpp_id << 3) | (flags << 7), &body)
+            }),
+    ]
+}
+
+proptest! {
+    // oracle: property; orders a hostile server controls, with arbitrary coordinates, cache identifiers, indices, glyph
+    // data and offscreen bitmaps, never panic the renderer, and the damage it reports stays on the screen
+    #[test]
+    fn arbitrary_orders_stay_on_the_screen(
+        color_depth in prop_oneof![Just(8u32), Just(15), Just(16), Just(24), Just(32)],
+        orders in proptest::collection::vec(arbitrary_order(), 1..24),
+    ) {
+        let (mut stage, mut image) = stage(Some(color_depth));
+        for order in &orders {
+            // Each order goes in its own update, so an order the decoder rejects does not hide the others.
+            let Ok(outputs) = stage.process(&mut image, Action::FastPath, &orders_frame(1, order), None) else {
+                continue;
+            };
+            if let Some(region) = graphics_update(&outputs) {
+                prop_assert!(region.left <= region.right && region.right < SIZE, "{region:?}");
+                prop_assert!(region.top <= region.bottom && region.bottom < SIZE, "{region:?}");
+            }
+        }
+    }
 }
