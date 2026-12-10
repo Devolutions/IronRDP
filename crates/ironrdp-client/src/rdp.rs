@@ -2475,13 +2475,18 @@ fn rdpsnd_backend_kind(audio_playback: bool, rdpdr_attached: bool) -> Option<Rdp
 /// ([MS-RDPBCGR] 2.2.1.3.5).
 ///
 /// The session ID requests the administrative session (0) or the session a redirection named.
+/// A redirection naming no session (0) requests none, as FreeRDP does, rather than the administrative session.
 /// Redirection version 6 implies multitransport support, so version 5 is advertised without UDP, as FreeRDP does.
 ///
 /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
 fn client_cluster_data(config: &Config, enable_udp: bool) -> ironrdp_pdu::gcc::ClientClusterData {
     use ironrdp_pdu::gcc::{ClientClusterData, RedirectionFlags, RedirectionVersion};
 
-    let redirected_session_id = config.redirection.as_ref().map(|hop| hop.session_id);
+    let redirected_session_id = config
+        .redirection
+        .as_ref()
+        .map(|hop| hop.session_id)
+        .filter(|&id| id != 0);
     let mut flags = RedirectionFlags::REDIRECTION_SUPPORTED;
     if config.administrative_session || redirected_session_id.is_some() {
         flags |= RedirectionFlags::REDIRECTED_SESSION_FIELD_VALID;
@@ -7012,6 +7017,58 @@ mod tests {
                     | ironrdp_pdu::gcc::MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP
             )
         );
+    }
+
+    fn cluster_data_with_redirection(session_id: u32) -> ironrdp_pdu::gcc::ClientClusterData {
+        let mut config = test_config_builder().build().expect("test configuration should build");
+        config.redirection = Some(crate::redirection::RedirectionHop {
+            session_id,
+            ..Default::default()
+        });
+        client_cluster_data(&config, false)
+    }
+
+    // oracle: reference FreeRDP/FreeRDP@23aa571c67f5:libfreerdp/core/gcc.c (gcc_write_client_cluster_data sets REDIRECTED_SESSIONID_FIELD_VALID only for a console session or a non-zero RedirectedSessionId)
+    #[test]
+    fn redirection_hop_without_a_session_does_not_request_the_administrative_session() {
+        let cluster_data = cluster_data_with_redirection(0);
+
+        assert!(
+            !cluster_data
+                .flags
+                .contains(ironrdp_pdu::gcc::RedirectionFlags::REDIRECTED_SESSION_FIELD_VALID)
+        );
+    }
+
+    // oracle: spec MS-RDPBCGR §2.2.1.3.5 (with REDIRECTED_SESSIONID_FIELD_VALID set, RedirectedSessionID is the session the client requests)
+    #[test]
+    fn redirection_hop_requests_the_session_it_names() {
+        let cluster_data = cluster_data_with_redirection(7);
+
+        assert!(
+            cluster_data
+                .flags
+                .contains(ironrdp_pdu::gcc::RedirectionFlags::REDIRECTED_SESSION_FIELD_VALID)
+        );
+        assert_eq!(cluster_data.redirected_session_id, 7);
+    }
+
+    // oracle: reference FreeRDP/FreeRDP@23aa571c67f5:libfreerdp/core/gcc.c (a console session sets REDIRECTED_SESSIONID_FIELD_VALID with RedirectedSessionId 0)
+    #[test]
+    fn administrative_session_requests_session_0() {
+        let config = test_config_builder()
+            .with_administrative_session(true)
+            .build()
+            .expect("test configuration should build");
+
+        let cluster_data = client_cluster_data(&config, false);
+
+        assert!(
+            cluster_data
+                .flags
+                .contains(ironrdp_pdu::gcc::RedirectionFlags::REDIRECTED_SESSION_FIELD_VALID)
+        );
+        assert_eq!(cluster_data.redirected_session_id, 0);
     }
 
     // oracle: regression #2202 (RPCH printer restrictions must not disable other device classes).
