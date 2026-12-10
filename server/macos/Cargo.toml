@@ -1,0 +1,46 @@
+[package]
+name = "ironrdp-macos-server"
+version = "0.0.0"
+readme = "README.md"
+description = "RemoteApp server publishing macOS applications from the logged-in desktop"
+publish = false
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version = "1.94"
+
+[[bin]]
+name = "ironrdp-macos-server"
+test = false
+doctest = false
+
+[target.'cfg(target_os = "macos")'.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+block2 = "0.6"
+ironrdp-acceptor = { path = "../../crates/ironrdp-acceptor", version = "0.12" }
+ironrdp-core = { path = "../../crates/ironrdp-core", version = "0.3" }
+ironrdp-dvc = { path = "../../crates/ironrdp-dvc", version = "0.10" }
+ironrdp-egfx = { path = "../../crates/ironrdp-egfx", version = "0.5" }
+ironrdp-pdu = { path = "../../crates/ironrdp-pdu", version = "0.11" }
+ironrdp-rail = { path = "../../crates/ironrdp-rail", version = "0.3" }
+ironrdp-server = { path = "../../crates/ironrdp-server", version = "0.14", features = ["egfx", "helper"] }
+ironrdp-svc = { path = "../../crates/ironrdp-svc", version = "0.10" }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "NSRunningApplication", "NSWorkspace"] }
+objc2-application-services = { version = "0.3", default-features = false, features = ["std", "libc", "HIServices", "AXUIElement", "AXValue", "AXError", "AXAttributeConstants", "AXActionConstants", "AXValueConstants"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFBase", "CFCGTypes", "CFData", "CFDictionary", "CFNumber", "CFString"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "libc", "CGDataProvider", "CGDirectDisplay", "CGEvent", "CGEventTypes", "CGImage", "CGRemoteOperation", "CGWindow"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSEnumerator", "NSError", "NSString", "NSURL", "NSValue"] }
+objc2-screen-capture-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-core-graphics", "SCShareableContent", "SCStream", "SCScreenshotManager"] }
+pico-args = "0.5"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[lints]
+workspace = true

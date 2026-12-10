@@ -2,6 +2,7 @@
 members = [
   "crates/*",
   "server/termsrv/crates/*",
+  "server/macos",
   "benches",
   "benches/rfx-decode-fixtures",
   "benches/rfx-decode-wasm",

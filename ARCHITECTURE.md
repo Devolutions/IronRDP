@@ -358,6 +358,11 @@ nusb backend for the MS-RDPEUSB client, handling device selection, discovery, an
 
 IronRDP-related utilities for ironrdp-propertyset.
 
+#### [`server/macos`](./server/macos)
+
+Experimental macOS RemoteApp server publishing allowlisted applications as RAIL windows over per-window graphics pipeline surfaces.
+Unpublished; it runs as the logged-in console user and uses public macOS APIs only.
+
 ### Internal Tier
 
 Crates that are only used inside the IronRDP project, not meant to be published.
