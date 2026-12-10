@@ -350,6 +350,13 @@ impl OrderRenderer {
     }
 
     /// Converts an order color (TS_COLOR) to a pixel.
+    ///
+    /// [MS-RDPEGDI] 2.2.2.2.1.1.1.8 describes TS_COLOR as a palette index at 8 bpp and as red, green and blue
+    /// bytes otherwise.
+    /// At 15 and 16 bpp the first two bytes are read as one packed RGB555 or RGB565 value instead, as FreeRDP's
+    /// `gdi_decode_color` does.
+    ///
+    /// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
     fn color(&self, format: PixelFormat, palette: &[[u8; 3]; 256], color: u32) -> u32 {
         let [b0, b1, b2, _] = color.to_le_bytes();
         let rgb = match self.color_depth {

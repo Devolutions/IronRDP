@@ -148,7 +148,8 @@ fn order_bounds_clip_drawing() {
     assert_eq!(pixel(&image, 4, 4), BLACK);
 }
 
-// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.1.8 (TS_COLOR holds an RGB565 value at 16 bpp)
+// oracle: reference FreeRDP/FreeRDP@16a7c2ec2fd0 libfreerdp/gdi/gdi.c (gdi_decode_color reads TS_COLOR as a packed
+// RGB565 value at 16 bpp); MS-RDPEGDI §2.2.2.2.1.1.1.8 describes red, green and blue bytes instead
 #[test]
 fn colors_follow_the_session_color_depth() {
     let (mut stage, mut image) = stage(Some(16));
@@ -980,9 +981,9 @@ fn draw_cached_bitmap(width: u8, height: u8, bpp_id: u16, compressed: bool, data
 }
 
 proptest! {
-    // oracle: property; the uncompressed (MS-RDPEGDI 2.2.2.2.1.2.3, bottom row first), interleaved RLE (MS-RDPBCGR
-    // 2.2.9.1.1.3.1.2.4, REGULAR_COLOR_IMAGE runs) and RDP 6.0 planar (MS-RDPEGDI 2.2.2.5.1) encodings of a bitmap all
-    // draw the generated pixels
+    // oracle: property round-trip; generated pixels encoded uncompressed (MS-RDPEGDI 2.2.2.2.1.2.3, bottom row first),
+    // as interleaved RLE (MS-RDPBCGR 2.2.9.1.1.3.1.2.4, REGULAR_COLOR_IMAGE runs) and as RDP 6.0 planar (MS-RDPEGDI
+    // 2.2.2.5.1) all decode, through the renderer, back to the generated pixels
     #[test]
     fn compressed_cached_bitmaps_draw_like_uncompressed_ones(
         (width, height, pixels) in (1u8..=8, 1u8..=8).prop_flat_map(|(width, height)| {
@@ -1131,8 +1132,9 @@ fn arbitrary_order() -> impl Strategy<Value = Vec<u8>> {
 }
 
 proptest! {
-    // oracle: property; orders a hostile server controls, with arbitrary coordinates, cache identifiers, indices, glyph
-    // data and offscreen bitmaps, never panic the renderer, and the damage it reports stays on the screen
+    // oracle: mutant guard against reporting damage outside the screen, or panicking, for orders a hostile server
+    // controls: arbitrary coordinates, cache identifiers, indices, glyph data and offscreen bitmaps; the
+    // drawing_orders_render fuzz target covers crashes more widely but does not check the damage
     #[test]
     fn arbitrary_orders_stay_on_the_screen(
         color_depth in prop_oneof![Just(8u32), Just(15), Just(16), Just(24), Just(32)],
