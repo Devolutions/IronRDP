@@ -892,9 +892,12 @@ impl Processor {
     }
 }
 
-/// Whether `area` names a region to draw again.
+/// Whether `area` names a region to draw again, in a Refresh Rect PDU ([MS-RDPBCGR] 2.2.11.2) or a Suppress Output PDU
+/// that resumes display updates ([MS-RDPBCGR] 2.2.11.3).
 ///
 /// A rectangle with its corners reversed names none, so it's left out and the display is never handed one.
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
 fn names_a_region(area: &InclusiveRectangle) -> bool {
     area.left <= area.right && area.top <= area.bottom
 }
