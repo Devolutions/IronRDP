@@ -321,6 +321,20 @@ struct Updates {
     /// Whether the pipeline sent the desktop when this last looked, so a pipeline that closes leaves the bitmap
     /// fallback a whole desktop to send.
     egfx_active: bool,
+    /// Until when the bitmap fallback waits for the pipeline of a client that advertised it.
+    pipeline_grace: tokio::time::Instant,
+}
+
+/// How long the bitmap fallback waits, at the start of a display session, for a client that advertised the graphics
+/// pipeline to open it. Windows App's msrdc keeps the bitmaps it got before the pipeline opened above the pipeline's
+/// output: after a resize, the first desktop stays on screen over the new one.
+const PIPELINE_GRACE: Duration = Duration::from_secs(2);
+
+/// Whether the bitmap fallback holds the desktop back at `now`: the client advertised the pipeline (`attached`), the
+/// pipeline does not carry the desktop yet, and the grace period runs. A pipeline that never opens leaves the desktop
+/// to the bitmaps once the grace period ends.
+fn awaits_pipeline(attached: bool, active: bool, now: tokio::time::Instant, grace: tokio::time::Instant) -> bool {
+    attached && !active && now < grace
 }
 
 impl Updates {
@@ -334,6 +348,14 @@ impl Updates {
         if egfx_active {
             self.egfx_active = true;
             let _ = state.take(Consumer::Bitmap);
+            return None;
+        }
+        if awaits_pipeline(
+            self.egfx.is_attached(),
+            egfx_active,
+            tokio::time::Instant::now(),
+            self.pipeline_grace,
+        ) {
             return None;
         }
         if std::mem::take(&mut self.egfx_active) {
@@ -403,6 +425,12 @@ impl RdpServerDisplayUpdates for Updates {
                 return Ok(Some(update));
             }
             let egfx_attached = self.egfx.is_attached();
+            let awaiting_pipeline = awaits_pipeline(
+                egfx_attached,
+                self.egfx.is_active(),
+                tokio::time::Instant::now(),
+                self.pipeline_grace,
+            );
             let next_frame = self.pointer.next_frame();
             tokio::select! {
                 changed = self.cursors.changed() => {
@@ -426,6 +454,7 @@ impl RdpServerDisplayUpdates for Updates {
                     }
                 }
                 () = self.egfx.notified(), if egfx_attached => {}
+                () = tokio::time::sleep_until(self.pipeline_grace), if awaiting_pipeline => {}
             }
         }
     }
@@ -483,6 +512,7 @@ impl RdpServerDisplay for Bridge {
             cursor_pending: true,
             // Each display session starts from a whole desktop, whichever path sends it.
             egfx_active: true,
+            pipeline_grace: tokio::time::Instant::now() + PIPELINE_GRACE,
         }))
     }
 
@@ -808,4 +838,29 @@ fn run(
         anyhow::ensure!(!failed.load(Ordering::Acquire), "RDP bridge failed; see the server log");
         result.map(|_| ())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // oracle: reference Windows App msrdc 1.2.7430 (bitmaps sent before the graphics pipeline opened stay above its output after a resize)
+    #[test]
+    fn bitmaps_wait_for_an_advertised_pipeline_only_during_the_grace_period() {
+        let now = tokio::time::Instant::now();
+        let grace = now + PIPELINE_GRACE;
+        assert!(awaits_pipeline(true, false, now, grace));
+        assert!(
+            !awaits_pipeline(true, false, grace, grace),
+            "a pipeline that never opens leaves the bitmaps"
+        );
+        assert!(
+            !awaits_pipeline(true, true, now, grace),
+            "an open pipeline carries the desktop"
+        );
+        assert!(
+            !awaits_pipeline(false, false, now, grace),
+            "a client without the pipeline gets bitmaps at once"
+        );
+    }
 }
