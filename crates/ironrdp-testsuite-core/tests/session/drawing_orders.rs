@@ -732,6 +732,115 @@ fn raster_operations_combine_pattern_and_destination() {
     assert_eq!(pixel(&image, 2, 0), [0xFF, 0xC3, 0xA5, 0xFF]);
 }
 
+/// The destination rectangle (2, 2, 11, 11) of a multi-rectangle order, followed by its other fields.
+const MULTI_DESTINATION: [u8; 8] = [2, 0, 2, 0, 11, 0, 11, 0];
+
+/// `nDeltaEntries` and the CodedDeltaList of two rectangles inside [`MULTI_DESTINATION`]: (2, 2, 3, 3), then
+/// (10, 10, 3, 3), whose left and top are deltas from the first and whose width and height repeat it.
+const TWO_DELTA_RECTANGLES: [u8; 10] = [2, 7, 0, 0x03, 2, 2, 3, 3, 8, 8];
+
+/// Checks that the two rectangles of [`TWO_DELTA_RECTANGLES`] were drawn with `first` and `second` at their top-left
+/// pixel and `inner` two pixels in, and that the rest of [`MULTI_DESTINATION`] was not drawn.
+fn assert_two_rectangles(image: &DecodedImage, [first, inner]: [[u8; 4]; 2], second: [u8; 4]) {
+    assert_eq!(pixel(image, 2, 2), first);
+    assert_eq!(pixel(image, 4, 4), inner);
+    assert_eq!(pixel(image, 10, 10), second);
+    assert_eq!(pixel(image, 5, 5), BLACK);
+    assert_eq!(pixel(image, 6, 2), BLACK);
+    assert_eq!(pixel(image, 13, 10), BLACK);
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.6 (MultiOpaqueRect: the color in three single-byte fields) and §2.2.2.2.1.1.1.5
+// (Delta-Encoded Rectangles: zero bits, deltas from the previous rectangle); reference
+// FreeRDP/FreeRDP@16a7c2ec2fd0 libfreerdp/gdi/gdi.c (gdi_multi_opaque_rect fills each delta rectangle)
+#[test]
+fn multi_opaque_rect_fills_each_delta_rectangle() {
+    let (mut stage, mut image) = stage(Some(32));
+    let mut order = vec![0x09, 0x12, 0xff, 0x01]; // MultiOpaqueRect, fields 1 to 9
+    order.extend_from_slice(&MULTI_DESTINATION);
+    order.extend_from_slice(&[0xff, 0x00, 0x00]); // RedOrPaletteIndex, Green, Blue
+    order.extend_from_slice(&TWO_DELTA_RECTANGLES);
+    draw(&mut stage, &mut image, 1, &order);
+    assert_two_rectangles(&image, [RED, RED], RED);
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.2 (MultiDstBlt: the delta rectangles bound the destination) and
+// §2.2.2.2.1.1.1.7 (WHITENESS 0xFF)
+#[test]
+fn multi_dst_blt_draws_each_delta_rectangle() {
+    let (mut stage, mut image) = stage(Some(32));
+    let mut order = vec![0x09, 0x0f, 0x7f]; // MultiDstBlt, fields 1 to 7
+    order.extend_from_slice(&MULTI_DESTINATION);
+    order.push(0xff); // WHITENESS
+    order.extend_from_slice(&TWO_DELTA_RECTANGLES);
+    draw(&mut stage, &mut image, 1, &order);
+    assert_two_rectangles(&image, [WHITE, WHITE], WHITE);
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.4 (MultiPatBlt) and §2.2.2.2.1.1.2.3 (BS_PATTERN: BrushHatch holds the bottom
+// row and BrushExtra rows 6 to 0); reference FreeRDP/FreeRDP@16a7c2ec2fd0 libfreerdp/gdi/gdi.c (BS_PATTERN brushes go
+// through freerdp_image_copy_from_monochrome, so set bits take the background color)
+#[test]
+fn multi_pat_blt_fills_each_delta_rectangle_with_a_pattern_brush() {
+    let (mut stage, mut image) = stage(Some(32));
+    let mut order = vec![0x09, 0x10, 0xff, 0x3f]; // MultiPatBlt, fields 1 to 14
+    order.extend_from_slice(&MULTI_DESTINATION);
+    order.push(0xf0); // PATCOPY
+    order.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0x00, 0x00]); // BackColor, ForeColor
+    // Origin, BS_PATTERN, then rows 7 down to 0: the left half of rows 0 to 3 is set.
+    order.extend_from_slice(&[0, 0, 0x03, 0x00, 0x00, 0x00, 0x00, 0xf0, 0xf0, 0xf0, 0xf0]);
+    order.extend_from_slice(&TWO_DELTA_RECTANGLES);
+    draw(&mut stage, &mut image, 1, &order);
+    // (2, 2) and (10, 10) are set pattern bits, (4, 4) a clear one.
+    assert_two_rectangles(&image, [WHITE, RED], WHITE);
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.8 (MultiScrBlt: nXSrc and nYSrc locate the source of the destination
+// rectangle, and the delta rectangles bound it)
+#[test]
+fn multi_scr_blt_copies_into_each_delta_rectangle() {
+    let (mut stage, mut image) = stage(Some(32));
+    let mut orders = opaque_rect(30, 30, 3, 3, [0xff, 0, 0]);
+    orders.extend_from_slice(&opaque_rect(38, 38, 3, 3, [0, 0xff, 0]));
+    // MultiScrBlt, fields 1 to 9, SRCCOPY from (30, 30).
+    orders.extend_from_slice(&[0x09, 0x11, 0xff, 0x01]);
+    orders.extend_from_slice(&MULTI_DESTINATION);
+    orders.extend_from_slice(&[0xcc, 30, 0, 30, 0]);
+    orders.extend_from_slice(&TWO_DELTA_RECTANGLES);
+    draw(&mut stage, &mut image, 3, &orders);
+    assert_two_rectangles(&image, [RED, RED], GREEN);
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.2.7 (Cache Brush: BMF_1BPP brushData holds 8 rows, bottom row first) and
+// §2.2.2.2.1.1.2.3 (TS_CACHED_BRUSH with BMF_1BPP in the low nibble); reference FreeRDP/FreeRDP@16a7c2ec2fd0
+// libfreerdp/gdi/gdi.c (cached monochrome brushes are drawn as BS_PATTERN ones: set bits take the background color)
+#[test]
+fn cached_monochrome_brush_tiles_the_pat_blt() {
+    let (mut stage, mut image) = stage(Some(32));
+    // Brush 2: the left half of rows 0 to 3 is set, sent bottom row first.
+    let mut orders = secondary_order(
+        0x07,
+        0,
+        &[
+            0x02, 0x01, 8, 8, 0x00, 8, 0x00, 0x00, 0x00, 0x00, 0xf0, 0xf0, 0xf0, 0xf0,
+        ],
+    );
+    #[rustfmt::skip]
+    orders.extend_from_slice(&[
+        0x09, 0x01, 0xff, 0x07, // PatBlt, fields 1 to 11
+        0, 0, 0, 0, 16, 0, 16, 0, 0xf0, // rectangle, PATCOPY
+        0xff, 0xff, 0xff, 0xff, 0x00, 0x00, // BackColor, ForeColor
+        0, 0, 0x81, 0x02, // origin, BS_CACHED | BMF_1BPP, cache index
+    ]);
+    draw(&mut stage, &mut image, 2, &orders);
+    assert_eq!(pixel(&image, 0, 0), WHITE);
+    assert_eq!(pixel(&image, 4, 0), RED);
+    assert_eq!(pixel(&image, 0, 4), RED);
+    assert_eq!(pixel(&image, 8, 3), WHITE);
+    assert_eq!(pixel(&image, 12, 11), RED);
+    assert_eq!(pixel(&image, 16, 0), BLACK);
+}
+
 /// Wraps orders in a slow-path Orders update (TS_UPDATE_ORDERS_PDU_DATA) frame.
 fn slow_path_orders_frame(count: u16, orders: &[u8]) -> Vec<u8> {
     use std::borrow::Cow;
