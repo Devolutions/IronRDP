@@ -82,6 +82,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{Mutex, oneshot};
+use tokio_rustls::rustls::NamedGroup;
+use tokio_rustls::rustls::crypto::{SupportedKxGroup, aws_lc_rs::kx_group};
 use tracing::debug;
 
 const DESKTOP_WIDTH: u16 = 1024;
@@ -3729,6 +3731,50 @@ async fn rdpdr_static_channel_preserves_large_read_response_lengths() {
     assert_eq!(response_lengths, &[RDPDR_READ_LENGTH, RDPDR_READ_LENGTH]);
     drop(state);
     fs::remove_dir_all(root).expect("remove redirected-drive root");
+}
+
+#[rstest::rstest]
+// oracle: reference rustls/rustls@caa8b108a545:rustls/src/crypto/aws_lc_rs/mod.rs (DEFAULT_KX_GROUPS).
+#[case::hybrid_peer(
+    &[kx_group::SECP256R1, kx_group::SECP384R1, kx_group::X25519, kx_group::X25519MLKEM768],
+    NamedGroup::X25519MLKEM768,
+)]
+// oracle: spec RFC 8446 §4.2.8 (the server selects a key exchange group the client supports).
+#[case::classical_peer(&[kx_group::X25519], NamedGroup::X25519)]
+#[tokio::test]
+async fn tls_negotiates_the_expected_key_exchange(
+    #[case] peer_groups: &[&'static dyn SupportedKxGroup],
+    #[case] expected_group: NamedGroup,
+) {
+    use tokio_rustls::rustls;
+    use tokio_rustls::rustls::pki_types::pem::PemObject as _;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+    let cert = CertificateDer::from_pem_slice(include_bytes!("certs/server-cert.pem")).expect("parse test certificate");
+    let key = PrivateKeyDer::from_pem_slice(include_bytes!("certs/server-key.pem")).expect("parse test private key");
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = peer_groups.to_vec();
+    let server = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("configure TLS 1.3")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .expect("configure the test certificate");
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+    let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+    let (client, server) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(ironrdp_tls::upgrade(client_io, "localhost"), acceptor.accept(server_io))
+    })
+    .await
+    .expect("TLS handshake completes before the deadline");
+    server.expect("complete server TLS handshake");
+    let (client, _) = client.expect("complete client TLS handshake");
+    let connection = client.get_ref().1;
+    assert_eq!(connection.protocol_version(), Some(rustls::ProtocolVersion::TLSv1_3));
+    assert_eq!(
+        connection.negotiated_key_exchange_group().map(|group| group.name()),
+        Some(expected_group)
+    );
 }
 
 #[tokio::test]
