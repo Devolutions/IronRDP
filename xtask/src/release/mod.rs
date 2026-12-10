@@ -2,8 +2,10 @@
 
 mod changelog;
 mod conventional;
+mod inherited;
 mod prepare;
 mod publish;
+mod registry;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -543,11 +545,16 @@ fn topological_order(packages: &[Package]) -> Vec<&Package> {
     }
 }
 
-/// Decides which publishable crates can be released.
+/// Decides which publishable crates can be released, from their latest `<name>-v<version>` tags and their latest versions on crates.io.
 ///
-/// Trusted publishing cannot create a crate, so a crate without a `<name>-v<version>` tag has never been published and is held until it is published manually once.
-/// A crate depending on a held or unpublishable workspace crate is held too, since crates.io would not resolve that dependency.
-fn statuses<'a>(order: &[&'a Package], tags: &BTreeMap<String, Version>) -> BTreeMap<&'a str, Status> {
+/// Trusted publishing cannot create a crate, so a crate crates.io does not hold is held until it is published manually once.
+/// A published crate without a tag is held too, since its tag marks where the history of its next release starts.
+/// A crate depending on a held or unpublishable workspace crate is held as well, since crates.io would not resolve that dependency.
+fn statuses<'a>(
+    order: &[&'a Package],
+    tags: &BTreeMap<String, Version>,
+    published: &BTreeMap<String, Version>,
+) -> BTreeMap<&'a str, Status> {
     let publishable: BTreeSet<&str> = order
         .iter()
         .filter(|package| package.publish)
@@ -566,12 +573,21 @@ fn statuses<'a>(order: &[&'a Package], tags: &BTreeMap<String, Version>) -> BTre
             }
         });
 
-        let status = match (tags.get(&package.name), blocking_dep) {
-            (None, _) => Status::Held {
-                reason: "never published: publish it to crates.io manually once".to_owned(),
+        let status = match (published.get(&package.name), tags.get(&package.name), blocking_dep) {
+            (None, _, _) => Status::Held {
+                reason: format!(
+                    "not on crates.io: publish it manually once, then push its `{}` tag at the published commit",
+                    package.tag(package.version)
+                ),
             },
-            (Some(_), Some(reason)) => Status::Held { reason },
-            (Some(&last), None) => Status::Releasable { last },
+            (Some(&version), None, _) => Status::Held {
+                reason: format!(
+                    "on crates.io as {version} without a release tag: push `{}` at the commit it was published from",
+                    package.tag(version)
+                ),
+            },
+            (Some(_), Some(_), Some(reason)) => Status::Held { reason },
+            (Some(_), Some(&last), None) => Status::Releasable { last },
         };
 
         statuses.insert(package.name.as_str(), status);
@@ -1066,30 +1082,55 @@ ironrdp-svc = { path = "../ironrdp-svc", version = "0.9" } # public
             .collect()
     }
 
+    fn versions(entries: &[(&str, &str)]) -> BTreeMap<String, Version> {
+        entries
+            .iter()
+            .map(|(name, version)| ((*name).to_owned(), v(version)))
+            .collect()
+    }
+
     // oracle: spec crates.io trusted publishing, which cannot create a crate, and Cargo Book, Publishing, which needs every dependency on crates.io
     #[test]
-    fn never_published_crates_hold_their_dependants() {
+    fn unpublished_crates_hold_their_dependants() {
         let packages = [
             package("ironrdp-agent", true, &["ironrdp-daemon"]),
             package("ironrdp-daemon", true, &["ironrdp-pdu"]),
             package("ironrdp-pdu", true, &[]),
         ];
-        let tags = BTreeMap::from([
-            ("ironrdp-agent".to_owned(), v("0.1.0")),
-            ("ironrdp-pdu".to_owned(), v("0.1.0")),
-        ]);
+        let released = versions(&[("ironrdp-agent", "0.1.0"), ("ironrdp-pdu", "0.1.0")]);
 
         let order = topological_order(&packages);
-        let statuses = statuses(&order, &tags);
+        let statuses = statuses(&order, &released, &released);
 
         assert_eq!(
             held(&statuses),
             [
                 "ironrdp-agent: depends on `ironrdp-daemon`, which is held",
-                "ironrdp-daemon: never published: publish it to crates.io manually once",
+                "ironrdp-daemon: not on crates.io: publish it manually once, then push its `ironrdp-daemon-v0.1.0` tag at the published commit",
             ]
         );
         assert!(matches!(statuses["ironrdp-pdu"], Status::Releasable { .. }));
+    }
+
+    // oracle: mutant taking a release tag as proof of publication, or releasing a published crate whose history has no starting tag
+    #[test]
+    fn tag_and_publication_are_both_required() {
+        let packages = [
+            package("ironrdp-tagged", true, &[]),
+            package("ironrdp-published", true, &[]),
+        ];
+        let tags = versions(&[("ironrdp-tagged", "0.1.0")]);
+        let published = versions(&[("ironrdp-published", "0.2.0")]);
+
+        let order = topological_order(&packages);
+
+        assert_eq!(
+            held(&statuses(&order, &tags, &published)),
+            [
+                "ironrdp-published: on crates.io as 0.2.0 without a release tag: push `ironrdp-published-v0.2.0` at the commit it was published from",
+                "ironrdp-tagged: not on crates.io: publish it manually once, then push its `ironrdp-tagged-v0.1.0` tag at the published commit",
+            ]
+        );
     }
 
     // oracle: spec Cargo Book, Publishing §cargo publish, which rejects a dependency that is not on the registry
@@ -1099,12 +1140,12 @@ ironrdp-svc = { path = "../ironrdp-svc", version = "0.9" } # public
             package("ironrdp-a", true, &["ironrdp-internal"]),
             package("ironrdp-internal", false, &[]),
         ];
-        let tags = BTreeMap::from([("ironrdp-a".to_owned(), v("0.1.0"))]);
+        let released = versions(&[("ironrdp-a", "0.1.0")]);
 
         let order = topological_order(&packages);
 
         assert_eq!(
-            held(&statuses(&order, &tags)),
+            held(&statuses(&order, &released, &released)),
             ["ironrdp-a: depends on `ironrdp-internal`, which is not published"]
         );
     }

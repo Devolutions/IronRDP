@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use super::conventional::{self, Change};
-use super::{Package, Release, Status, Version, changelog, plan, public_dependencies, requirement_accepts};
+use super::{
+    Package, Release, Status, Version, changelog, inherited, plan, public_dependencies, registry, requirement_accepts,
+};
 use crate::prelude::*;
 
 pub struct PrepareOptions {
@@ -22,6 +24,17 @@ struct Planned {
     reasons: Vec<String>,
     /// Workspace dependencies whose release this crate's requirement no longer accepts.
     dependency_updates: BTreeSet<String>,
+    /// Changelog entries for the workspace values the crate inherits that changed since its last release.
+    inherited_updates: Vec<String>,
+}
+
+/// What cargo-semver-checks found for the crates it checked.
+#[derive(Default)]
+struct SemverReport {
+    /// One line per crate checked.
+    checked: Vec<String>,
+    /// The crates whose check could not run, with the error, whose versions reviewers confirm by hand.
+    unchecked: Vec<(String, String)>,
 }
 
 impl Planned {
@@ -41,7 +54,15 @@ pub fn prepare(sh: &Shell, options: &PrepareOptions) -> anyhow::Result<()> {
     let workspace_names: BTreeSet<&str> = packages.iter().map(|package| package.name.as_str()).collect();
     let tags = super::released_versions(sh, &workspace_names)?;
     let order = super::topological_order(&packages);
-    let statuses = super::statuses(&order, &tags);
+    let publishable: Vec<&str> = order
+        .iter()
+        .filter(|package| package.publish)
+        .map(|package| package.name.as_str())
+        .collect();
+    let published = registry::latest_versions(sh, &publishable)?;
+    let statuses = super::statuses(&order, &tags, &published);
+    let root_now: toml::Table = sh.read_file("Cargo.toml")?.parse().context("parse Cargo.toml")?;
+    let mut roots_then: BTreeMap<String, toml::Table> = BTreeMap::new();
     let by_name: BTreeMap<&str, &Package> = packages
         .iter()
         .map(|package| (package.name.as_str(), package))
@@ -68,10 +89,25 @@ pub fn prepare(sh: &Shell, options: &PrepareOptions) -> anyhow::Result<()> {
             continue;
         }
 
-        let commits = conventional::log(sh, &format!("{}..HEAD", package.tag(last)), package.dir())?;
+        let tag = package.tag(last);
+        let commits = conventional::log(sh, &format!("{tag}..HEAD"), package.dir())?;
         let releasing: Vec<_> = commits.iter().filter(|commit| commit.triggers_release()).collect();
 
-        if releasing.is_empty() && last == package.version {
+        if !roots_then.contains_key(&tag) {
+            let root = cmd!(sh, "git show {tag}:Cargo.toml").read()?;
+            roots_then.insert(
+                tag.clone(),
+                root.parse().with_context(|| format!("parse Cargo.toml at {tag}"))?,
+            );
+        }
+
+        let manifest: toml::Table = sh
+            .read_file(&package.manifest_path)?
+            .parse()
+            .with_context(|| format!("parse the manifest of `{}`", package.name))?;
+        let inherited_updates = inherited::changes(&roots_then[&tag], &root_now, &manifest);
+
+        if releasing.is_empty() && inherited_updates.is_empty() && last == package.version {
             continue;
         }
 
@@ -90,6 +126,10 @@ pub fn prepare(sh: &Shell, options: &PrepareOptions) -> anyhow::Result<()> {
             reasons.push(format!("manifest already at {}", package.version));
         }
 
+        if !inherited_updates.is_empty() {
+            reasons.push("inherited workspace values changed".to_owned());
+        }
+
         planned.insert(
             package.name.clone(),
             Planned {
@@ -97,6 +137,7 @@ pub fn prepare(sh: &Shell, options: &PrepareOptions) -> anyhow::Result<()> {
                 next: last.bumped(change).max(package.version),
                 reasons,
                 dependency_updates: BTreeSet::new(),
+                inherited_updates,
             },
         );
     }
@@ -108,13 +149,31 @@ pub fn prepare(sh: &Shell, options: &PrepareOptions) -> anyhow::Result<()> {
         awaiting.join(", ")
     );
 
-    let semver_results = if options.semver_checks {
-        semver_checks(sh, &by_name, &mut planned)
-    } else {
-        Vec::new()
-    };
+    // Every non-breaking release is checked, including those that only follow a dependency, since commits that do not
+    // call for a release, such as a refactoring, can still break the API; a raised version can pull in more dependants.
+    let mut semver = SemverReport::default();
+    let mut checked = BTreeSet::new();
 
-    propagate(sh, &order, &statuses, &mut planned)?;
+    loop {
+        propagate(sh, &order, &statuses, &mut planned)?;
+
+        if !options.semver_checks {
+            break;
+        }
+
+        let to_check: Vec<String> = planned
+            .iter()
+            .filter(|(name, plan)| !plan.is_breaking() && !checked.contains(*name))
+            .map(|(name, _)| name.clone())
+            .collect();
+
+        if to_check.is_empty() {
+            break;
+        }
+
+        semver_checks(sh, &by_name, &mut planned, &to_check, &mut semver);
+        checked.extend(to_check);
+    }
 
     if planned.is_empty() {
         println!("No crate needs a release");
@@ -123,7 +182,7 @@ pub fn prepare(sh: &Shell, options: &PrepareOptions) -> anyhow::Result<()> {
     }
 
     if let Some(path) = &options.pr_body {
-        let body = pr_body(&order, &statuses, &planned, &semver_results);
+        let body = pr_body(&order, &statuses, &planned, &semver);
         sh.write_file(path, body)?;
     }
 
@@ -136,17 +195,21 @@ fn has_release_section(sh: &Shell, package: &Package, version: Version) -> anyho
     Ok(sh.path_exists(&path) && changelog::section(&sh.read_file(&path)?, version).is_some())
 }
 
-/// Raises the versions that cargo-semver-checks finds too small, returning one result line per crate checked.
+/// Raises the versions that cargo-semver-checks finds too small for the named crates.
 ///
-/// A crate whose check cannot run keeps the version its commits call for, and its result says so.
+/// A crate whose check cannot run keeps the version its commits call for and is reported as unchecked,
+/// so that reviewers confirm it before merging.
 fn semver_checks(
     sh: &Shell,
     by_name: &BTreeMap<&str, &Package>,
     planned: &mut BTreeMap<String, Planned>,
-) -> Vec<String> {
-    let mut results = Vec::new();
-
-    for (name, plan) in planned.iter_mut().filter(|(_, plan)| !plan.is_breaking()) {
+    names: &[String],
+    report: &mut SemverReport,
+) {
+    for name in names {
+        let Some(plan) = planned.get_mut(name) else {
+            continue;
+        };
         let package = by_name[name.as_str()];
         let last = plan.last.to_string();
         let features = package.settings.publish_features.join(",");
@@ -192,16 +255,23 @@ fn semver_checks(
                     plan.next = raised;
                 }
 
-                format!("`{name}`: {major} major and {minor} minor check(s) failed, releasing {raised}")
+                format!("`{name}`: {major} major and {minor} minor check(s) failed, at least {raised}")
             }
-            Err(error) => format!("`{name}`: not checked ({error})"),
+            Err(error) => {
+                if std::env::var_os("GITHUB_ACTIONS").is_some() {
+                    println!("::warning::semver-checks did not run for `{name}`: {error}");
+                } else {
+                    println!("semver-checks did not run for `{name}`: {error}");
+                }
+
+                report.unchecked.push((name.clone(), error));
+                continue;
+            }
         };
 
         println!("{line}");
-        results.push(line);
+        report.checked.push(line);
     }
-
-    results
 }
 
 /// Reads the failed major and minor check counts from the summary cargo-semver-checks prints.
@@ -256,6 +326,7 @@ fn propagate(
                         next: last.bumped(Change::Patch).max(package.version),
                         reasons: Vec::new(),
                         dependency_updates: BTreeSet::new(),
+                        inherited_updates: Vec::new(),
                     }
                 });
 
@@ -333,6 +404,7 @@ fn apply(
                     requirement_display(dep_plan.next)
                 )
             })
+            .chain(plan.inherited_updates.iter().cloned())
             .collect();
 
         let section = changelog::render(sh, package, plan.last, plan.next)?;
@@ -381,7 +453,7 @@ fn pr_body(
     order: &[&Package],
     statuses: &BTreeMap<&str, Status>,
     planned: &BTreeMap<String, Planned>,
-    semver_results: &[String],
+    semver: &SemverReport,
 ) -> String {
     let mut body = String::new();
 
@@ -405,10 +477,31 @@ fn pr_body(
         }
     }
 
-    if !semver_results.is_empty() {
+    // A crate that ends up with a breaking release needs no check.
+    let unchecked: Vec<String> = semver
+        .unchecked
+        .iter()
+        .filter_map(|(name, error)| {
+            let plan = planned.get(name).filter(|plan| !plan.is_breaking())?;
+            Some(format!("`{name}` {}: {error}", plan.next))
+        })
+        .collect();
+
+    if !unchecked.is_empty() {
+        body.push_str(
+            "\n## Not semver-checked\n\ncargo-semver-checks could not run for these crates. \
+             Confirm by hand that each version is large enough before merging, since an undetected breaking change would ship in it:\n\n",
+        );
+
+        for result in &unchecked {
+            let _ = writeln!(body, "- {result}");
+        }
+    }
+
+    if !semver.checked.is_empty() {
         body.push_str("\n## Semver checks\n\n");
 
-        for result in semver_results {
+        for result in &semver.checked {
             let _ = writeln!(body, "- {result}");
         }
     }

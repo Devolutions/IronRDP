@@ -9,7 +9,8 @@ Source, README, MSRV, toolchain, and CI changes belong on the repository's defau
 Resolve the PR's actual base branch rather than assuming `main` or `master`.
 
 The PR description lists each release with its reasons, the cargo-semver-checks results, and the crates held back from publishing.
-A crate that has never been published is held with its dependants, because trusted publishing cannot create a crate; publish it manually once to release it.
+Confirm by hand each version under "Not semver-checked", since cargo-semver-checks could not rule out a breaking change there.
+A crate missing from crates.io is held with its dependants, because trusted publishing cannot create a crate; publish it manually once, then push its `<name>-v<version>` tag at the published commit so later releases start from it.
 Use `public-dependency` to identify `# public` edges, then compare each proposed bump with the crate's own changes and the PR's release table.
 A breaking change in a public dependency requires a breaking release of its consumer: minor before 1.0, major after 1.0.
 A patch dependency release needs no consumer bump when the existing requirement already accepts it.

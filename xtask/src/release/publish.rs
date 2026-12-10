@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use super::{Package, Status, changelog};
+use super::{Package, Status, changelog, registry};
 use crate::prelude::*;
 
 /// Publishes every releasable crate whose version has no tag on `origin` yet, dependencies first.
@@ -18,7 +18,13 @@ pub fn publish(sh: &Shell, dry_run: bool) -> anyhow::Result<()> {
     let tags = super::released_versions(sh, &workspace_names)?;
     let pushed_tags = remote_tags(sh)?;
     let order = super::topological_order(&packages);
-    let statuses = super::statuses(&order, &tags);
+    let publishable: Vec<&str> = order
+        .iter()
+        .filter(|package| package.publish)
+        .map(|package| package.name.as_str())
+        .collect();
+    let published = registry::latest_versions(sh, &publishable)?;
+    let statuses = super::statuses(&order, &tags, &published);
 
     let mut to_publish: Vec<&Package> = Vec::new();
     let mut to_release: Vec<&Package> = Vec::new();
@@ -59,7 +65,7 @@ pub fn publish(sh: &Shell, dry_run: bool) -> anyhow::Result<()> {
         let version = package.version.to_string();
         let tag = package.tag(package.version);
 
-        if is_on_crates_io(sh, name, &version)? {
+        if registry::published_versions(sh, name)?.contains(&package.version) {
             println!("`{name}` {version} is already on crates.io");
         } else {
             let features = package.settings.publish_features.join(",");
@@ -140,48 +146,6 @@ fn github_release(sh: &Shell, package: &Package, tag: &str) -> anyhow::Result<()
     Ok(())
 }
 
-/// Whether crates.io lists `version` of `name`, read from its [sparse index].
-///
-/// [sparse index]: https://doc.rust-lang.org/cargo/reference/registry-index.html#index-files
-fn is_on_crates_io(sh: &Shell, name: &str, version: &str) -> anyhow::Result<bool> {
-    let url = format!("https://index.crates.io/{}", index_path(name));
-    let write_out = "%{http_code}";
-    let output = cmd!(
-        sh,
-        "curl --silent --show-error --location --write-out {write_out} {url}"
-    )
-    .ignore_status()
-    .output()?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    let (entries, status) = text.split_at(text.len().saturating_sub(3));
-
-    match status {
-        "200" => Ok(entries
-            .lines()
-            .any(|line| line.contains(&format!("\"vers\":\"{version}\"")))),
-        "404" => Ok(false),
-        _ => anyhow::bail!("crates.io index answered {status} for `{name}`"),
-    }
-}
-
-/// The path of a crate's file in a registry index, as described in [Index files].
-///
-/// [Index files]: https://doc.rust-lang.org/cargo/reference/registry-index.html#index-files
-#[expect(
-    clippy::string_slice,
-    reason = "crate names are ASCII, so every index is a character boundary"
-)]
-fn index_path(name: &str) -> String {
-    let name = name.to_ascii_lowercase();
-
-    match name.len() {
-        1 => format!("1/{name}"),
-        2 => format!("2/{name}"),
-        3 => format!("3/{}/{name}", &name[..1]),
-        _ => format!("{}/{}/{name}", &name[..2], &name[2..4]),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,15 +159,5 @@ mod tests {
             parse_remote_tags(output),
             BTreeSet::from(["ironrdp-pdu-v0.11.0".to_owned(), "ironrdp-svc-v0.10.0".to_owned()])
         );
-    }
-
-    // oracle: spec Cargo Book, Registry Index §Index files
-    #[test]
-    fn index_paths() {
-        assert_eq!(index_path("a"), "1/a");
-        assert_eq!(index_path("ab"), "2/ab");
-        assert_eq!(index_path("abc"), "3/a/abc");
-        assert_eq!(index_path("ironrdp-svc"), "ir/on/ironrdp-svc");
-        assert_eq!(index_path("Cargo"), "ca/rg/cargo");
     }
 }
