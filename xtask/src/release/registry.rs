@@ -2,7 +2,7 @@
 //!
 //! [sparse index]: https://doc.rust-lang.org/cargo/reference/registry-index.html#sparse-protocol
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use tinyjson::JsonValue;
 
@@ -29,19 +29,6 @@ pub(super) fn published_versions(sh: &Shell, name: &str) -> anyhow::Result<BTree
         "404" => Ok(BTreeSet::new()),
         status => anyhow::bail!("crates.io index answered `{status}` for `{name}`"),
     }
-}
-
-/// Returns the latest version on crates.io of each named crate that crates.io holds.
-pub(super) fn latest_versions(sh: &Shell, names: &[&str]) -> anyhow::Result<BTreeMap<String, Version>> {
-    let mut latest = BTreeMap::new();
-
-    for &name in names {
-        if let Some(version) = published_versions(sh, name)?.last() {
-            latest.insert(name.to_owned(), *version);
-        }
-    }
-
-    Ok(latest)
 }
 
 /// Parses an index file, one JSON object per published version.

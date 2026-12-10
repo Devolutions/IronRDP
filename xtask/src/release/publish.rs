@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use super::{Package, Status, changelog, registry};
+use super::{Package, Status, changelog};
 use crate::prelude::*;
 
 /// Publishes every releasable crate whose version has no tag on `origin` yet, dependencies first.
@@ -14,23 +14,14 @@ pub fn publish(sh: &Shell, dry_run: bool) -> anyhow::Result<()> {
     let _s = Section::new("RELEASE-PUBLISH");
 
     let packages = super::workspace_packages(sh)?;
-    let workspace_names: BTreeSet<&str> = packages.iter().map(|package| package.name.as_str()).collect();
-    let tags = super::released_versions(sh, &workspace_names)?;
+    let state = super::release_state(sh, &packages)?;
     let pushed_tags = remote_tags(sh)?;
-    let order = super::topological_order(&packages);
-    let publishable: Vec<&str> = order
-        .iter()
-        .filter(|package| package.publish)
-        .map(|package| package.name.as_str())
-        .collect();
-    let published = registry::latest_versions(sh, &publishable)?;
-    let statuses = super::statuses(&order, &tags, &published);
 
     let mut to_publish: Vec<&Package> = Vec::new();
     let mut to_release: Vec<&Package> = Vec::new();
 
-    for package in &order {
-        match statuses.get(package.name.as_str()) {
+    for package in &state.order {
+        match state.statuses.get(package.name.as_str()) {
             Some(Status::Releasable { last }) if *last <= package.version => {
                 if !pushed_tags.contains(&package.tag(package.version)) {
                     to_publish.push(package);
@@ -65,7 +56,11 @@ pub fn publish(sh: &Shell, dry_run: bool) -> anyhow::Result<()> {
         let version = package.version.to_string();
         let tag = package.tag(package.version);
 
-        if registry::published_versions(sh, name)?.contains(&package.version) {
+        if state
+            .published
+            .get(name)
+            .is_some_and(|versions| versions.contains(&package.version))
+        {
             println!("`{name}` {version} is already on crates.io");
         } else {
             let features = package.settings.publish_features.join(",");

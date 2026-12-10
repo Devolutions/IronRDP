@@ -545,6 +545,39 @@ fn topological_order(packages: &[Package]) -> Vec<&Package> {
     }
 }
 
+/// What decides which crates can be released, read once by `prepare` and `publish` so that both agree on it.
+struct ReleaseState<'a> {
+    /// Every workspace crate, dependencies first.
+    order: Vec<&'a Package>,
+    /// The status of every publishable crate.
+    statuses: BTreeMap<&'a str, Status>,
+    /// The versions crates.io holds of each publishable crate.
+    published: BTreeMap<String, BTreeSet<Version>>,
+}
+
+fn release_state<'a>(sh: &Shell, packages: &'a [Package]) -> anyhow::Result<ReleaseState<'a>> {
+    let workspace_names: BTreeSet<&str> = packages.iter().map(|package| package.name.as_str()).collect();
+    let tags = released_versions(sh, &workspace_names)?;
+    let order = topological_order(packages);
+    let mut published = BTreeMap::new();
+
+    for package in order.iter().filter(|package| package.publish) {
+        published.insert(package.name.clone(), registry::published_versions(sh, &package.name)?);
+    }
+
+    let latest: BTreeMap<String, Version> = published
+        .iter()
+        .filter_map(|(name, versions)| Some((name.clone(), *versions.last()?)))
+        .collect();
+    let statuses = statuses(&order, &tags, &latest);
+
+    Ok(ReleaseState {
+        order,
+        statuses,
+        published,
+    })
+}
+
 /// Decides which publishable crates can be released, from their latest `<name>-v<version>` tags and their latest versions on crates.io.
 ///
 /// Trusted publishing cannot create a crate, so a crate crates.io does not hold is held until it is published manually once.
@@ -686,20 +719,33 @@ fn apply(sh: &Shell, packages: &[Package], bumps: &[Bump]) -> anyhow::Result<()>
         }
     }
 
+    let versions: Vec<(&str, Version)> = bumps.iter().map(|bump| (bump.name.as_str(), bump.required)).collect();
+    // Only the bumped crates change, so that fixing requirements does not also update third-party dependencies.
+    set_requirements(sh, packages, &versions, &["--workspace"])
+}
+
+/// Points every requirement on the given crates at their new versions, in the workspace and fuzz manifests,
+/// then refreshes both lockfiles with `cargo update {update_args}`.
+fn set_requirements(
+    sh: &Shell,
+    packages: &[Package],
+    versions: &[(&str, Version)],
+    update_args: &[&str],
+) -> anyhow::Result<()> {
     let manifests = packages
         .iter()
         .map(|package| package.manifest_path.as_path())
         .chain(core::iter::once(Path::new("fuzz/Cargo.toml")));
 
     for path in manifests {
-        let manifest = bumps.iter().fold(sh.read_file(path)?, |manifest, bump| {
-            set_requirement(&manifest, &bump.name, bump.required)
+        let manifest = versions.iter().fold(sh.read_file(path)?, |manifest, &(name, version)| {
+            set_requirement(&manifest, name, version)
         });
         sh.write_file(path, manifest)?;
     }
 
-    cmd!(sh, "{CARGO} update --workspace").run()?;
-    cmd!(sh, "{CARGO} update --workspace --manifest-path fuzz/Cargo.toml").run()?;
+    cmd!(sh, "{CARGO} update {update_args...}").run()?;
+    cmd!(sh, "{CARGO} update {update_args...} --manifest-path fuzz/Cargo.toml").run()?;
 
     Ok(())
 }
@@ -1038,6 +1084,8 @@ ironrdp-svc = { path = "../ironrdp-svc", version = "0.9" } # public
     #[case::tilde("~0.10.1", "0.10.9", Some(true))]
     #[case::tilde_minor("~1.2.3", "1.3.0", Some(false))]
     #[case::exact("=0.3.1", "0.3.2", Some(false))]
+    #[case::exact_two_components("=1.2", "1.2.5", Some(true))]
+    #[case::exact_two_components_next_minor("=1.2", "1.3.0", Some(false))]
     #[case::comparison(">=1", "2.0.0", None)]
     #[case::several_comparators("^0.1, <0.1.5", "0.1.2", None)]
     fn requirement_acceptance(#[case] requirement: &str, #[case] version: &str, #[case] expected: Option<bool>) {

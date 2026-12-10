@@ -121,6 +121,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $body = Join-Path $Env:RUNNER_TEMP 'release-pr.md'
+          # Looked up again rather than taken from the guard: the PR can be closed or merged while the release is prepared,
+          # and editing it then would leave the new branch without an open PR.
           $pr = gh pr list --head $Env:RELEASE_BRANCH --base $Env:BASE_BRANCH --state open --json number --jq '.[0].number'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

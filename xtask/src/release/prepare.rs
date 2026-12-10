@@ -2,12 +2,10 @@
 
 use core::fmt::Write as _;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use super::conventional::{self, Change};
-use super::{
-    Package, Release, Status, Version, changelog, inherited, plan, public_dependencies, registry, requirement_accepts,
-};
+use super::{Package, Release, Status, Version, changelog, inherited, plan, public_dependencies, requirement_accepts};
 use crate::prelude::*;
 
 pub struct PrepareOptions {
@@ -51,22 +49,19 @@ pub fn prepare(sh: &Shell, options: &PrepareOptions) -> anyhow::Result<()> {
     }
 
     let packages = super::workspace_packages(sh)?;
-    let workspace_names: BTreeSet<&str> = packages.iter().map(|package| package.name.as_str()).collect();
-    let tags = super::released_versions(sh, &workspace_names)?;
-    let order = super::topological_order(&packages);
-    let publishable: Vec<&str> = order
-        .iter()
-        .filter(|package| package.publish)
-        .map(|package| package.name.as_str())
-        .collect();
-    let published = registry::latest_versions(sh, &publishable)?;
-    let statuses = super::statuses(&order, &tags, &published);
+    let super::ReleaseState { order, statuses, .. } = super::release_state(sh, &packages)?;
     let root_now: toml::Table = sh.read_file("Cargo.toml")?.parse().context("parse Cargo.toml")?;
-    let mut roots_then: BTreeMap<String, toml::Table> = BTreeMap::new();
     let by_name: BTreeMap<&str, &Package> = packages
         .iter()
         .map(|package| (package.name.as_str(), package))
         .collect();
+    // Manifests do not change until `apply`, so their public dependencies are read once for every propagation round.
+    let mut public_deps = BTreeMap::new();
+
+    for package in &order {
+        let manifest = sh.read_file(&package.manifest_path)?;
+        public_deps.insert(package.name.as_str(), public_dependencies(&manifest));
+    }
 
     let mut planned: BTreeMap<String, Planned> = BTreeMap::new();
     let mut awaiting = Vec::new();
@@ -93,19 +88,15 @@ pub fn prepare(sh: &Shell, options: &PrepareOptions) -> anyhow::Result<()> {
         let commits = conventional::log(sh, &format!("{tag}..HEAD"), package.dir())?;
         let releasing: Vec<_> = commits.iter().filter(|commit| commit.triggers_release()).collect();
 
-        if !roots_then.contains_key(&tag) {
-            let root = cmd!(sh, "git show {tag}:Cargo.toml").read()?;
-            roots_then.insert(
-                tag.clone(),
-                root.parse().with_context(|| format!("parse Cargo.toml at {tag}"))?,
-            );
-        }
-
+        let root_then: toml::Table = cmd!(sh, "git show {tag}:Cargo.toml")
+            .read()?
+            .parse()
+            .with_context(|| format!("parse Cargo.toml at {tag}"))?;
         let manifest: toml::Table = sh
             .read_file(&package.manifest_path)?
             .parse()
             .with_context(|| format!("parse the manifest of `{}`", package.name))?;
-        let inherited_updates = inherited::changes(&roots_then[&tag], &root_now, &manifest);
+        let inherited_updates = inherited::changes(&root_then, &root_now, &manifest);
 
         if releasing.is_empty() && inherited_updates.is_empty() && last == package.version {
             continue;
@@ -155,7 +146,7 @@ pub fn prepare(sh: &Shell, options: &PrepareOptions) -> anyhow::Result<()> {
     let mut checked = BTreeSet::new();
 
     loop {
-        propagate(sh, &order, &statuses, &mut planned)?;
+        propagate(&order, &statuses, &public_deps, &mut planned)?;
 
         if !options.semver_checks {
             break;
@@ -178,7 +169,7 @@ pub fn prepare(sh: &Shell, options: &PrepareOptions) -> anyhow::Result<()> {
     if planned.is_empty() {
         println!("No crate needs a release");
     } else {
-        apply(sh, &packages, &by_name, &planned)?;
+        apply(sh, &packages, &by_name, &public_deps, &planned)?;
     }
 
     if let Some(path) = &options.pr_body {
@@ -290,18 +281,11 @@ fn failed_checks(output: &str) -> Option<(u32, u32)> {
 /// Releases the crates whose requirement on a released workspace crate no longer accepts it,
 /// and gives a breaking release to crates whose public dependencies take one, until neither adds anything.
 fn propagate(
-    sh: &Shell,
     order: &[&Package],
     statuses: &BTreeMap<&str, Status>,
+    public_deps: &BTreeMap<&str, BTreeSet<String>>,
     planned: &mut BTreeMap<String, Planned>,
 ) -> anyhow::Result<()> {
-    let mut public_deps = BTreeMap::new();
-
-    for package in order {
-        let manifest = sh.read_file(&package.manifest_path)?;
-        public_deps.insert(package.name.as_str(), public_dependencies(&manifest));
-    }
-
     loop {
         let mut changed = false;
 
@@ -365,6 +349,7 @@ fn apply(
     sh: &Shell,
     packages: &[Package],
     by_name: &BTreeMap<&str, &Package>,
+    public_deps: &BTreeMap<&str, BTreeSet<String>>,
     planned: &BTreeMap<String, Planned>,
 ) -> anyhow::Result<()> {
     let cliff: toml::Table = sh.read_file("cliff.toml")?.parse().context("parse cliff.toml")?;
@@ -384,8 +369,7 @@ fn apply(
             sh.write_file(&package.manifest_path, manifest)?;
         }
 
-        let manifest = sh.read_file(&package.manifest_path)?;
-        let public = public_dependencies(&manifest);
+        let public = &public_deps[name.as_str()];
         let entries: Vec<String> = plan
             .dependency_updates
             .iter()
@@ -422,22 +406,9 @@ fn apply(
         )?;
     }
 
-    let manifests = packages
-        .iter()
-        .map(|package| package.manifest_path.as_path())
-        .chain(core::iter::once(Path::new("fuzz/Cargo.toml")));
-
-    for path in manifests {
-        let manifest = planned.iter().fold(sh.read_file(path)?, |manifest, (name, plan)| {
-            super::set_requirement(&manifest, name, plan.next)
-        });
-        sh.write_file(path, manifest)?;
-    }
-
-    cmd!(sh, "{CARGO} update").run()?;
-    cmd!(sh, "{CARGO} update --manifest-path fuzz/Cargo.toml").run()?;
-
-    Ok(())
+    let versions: Vec<(&str, Version)> = planned.iter().map(|(name, plan)| (name.as_str(), plan.next)).collect();
+    // A release also takes the latest compatible third-party dependencies.
+    super::set_requirements(sh, packages, &versions, &[])
 }
 
 /// Writes a version as a changelog names a dependency requirement: the components a caret requirement needs.
@@ -530,14 +501,24 @@ fn pr_body(
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
 
-    // oracle: reference cargo-semver-checks 0.52.0 summary line
-    #[test]
-    fn failed_check_counts_are_read_from_the_summary() {
-        let output = "     Checked [   0.010s] 208 checks: 205 pass, 3 fail, 0 warn, 71 skip\n\n     Summary semver requires new major version: 2 major and 1 minor checks failed\n";
+    // oracle: reference cargo-semver-checks 0.51.0 summary lines, the minor one from checking ironrdp-pdu against 0.11.0
+    #[rstest]
+    #[case::major(
+        "     Summary semver requires new major version: 2 major and 1 minor checks failed",
+        (2, 1)
+    )]
+    #[case::minor(
+        "     Summary semver requires new minor version: 0 major and 1 minor checks failed",
+        (0, 1)
+    )]
+    fn failed_check_counts_are_read_from_the_summary(#[case] summary: &str, #[case] expected: (u32, u32)) {
+        let output = format!("     Checked [   0.126s] 229 checks: 228 pass, 1 fail, 0 warn, 31 skip\n\n{summary}\n");
 
-        assert_eq!(failed_checks(output), Some((2, 1)));
+        assert_eq!(failed_checks(&output), Some(expected));
     }
 
     // oracle: mutant treating output without a summary, such as a build failure, as passing
