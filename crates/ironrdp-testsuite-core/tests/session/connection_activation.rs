@@ -347,7 +347,7 @@ fn confirm_active_capabilities(drawing_orders: bool) -> Vec<CapabilitySet> {
 // not render
 #[test]
 fn confirm_active_advertises_drawing_orders_only_when_enabled() {
-    use ironrdp_pdu::rdp::capability_sets::{CacheFlags, GlyphSupportLevel, OrderSupportIndex};
+    use ironrdp_pdu::rdp::capability_sets::{CacheFlags, GlyphSupportLevel, OrderSupportIndex, SupportLevel};
 
     let disabled = confirm_active_capabilities(false);
     let enabled = confirm_active_capabilities(true);
@@ -360,18 +360,48 @@ fn confirm_active_advertises_drawing_orders_only_when_enabled() {
             })
             .unwrap()
     };
-    assert!(!find_order(&disabled).get_support_flag(OrderSupportIndex::MemBlt));
+    // Every order index, and whether the session renders it.
+    let indices = [
+        (OrderSupportIndex::DstBlt, "DstBlt", true),
+        (OrderSupportIndex::PatBlt, "PatBlt", true),
+        (OrderSupportIndex::ScrBlt, "ScrBlt", true),
+        (OrderSupportIndex::MemBlt, "MemBlt", true),
+        (OrderSupportIndex::Mem3Blt, "Mem3Blt", true),
+        (OrderSupportIndex::DrawnInEGrid, "DrawnInEGrid", false),
+        (OrderSupportIndex::LineTo, "LineTo", true),
+        (OrderSupportIndex::MultiDrawnInEGrid, "MultiDrawnInEGrid", false),
+        (OrderSupportIndex::SaveBitmap, "SaveBitmap", false),
+        (OrderSupportIndex::MultiDstBlt, "MultiDstBlt", true),
+        (OrderSupportIndex::MultiPatBlt, "MultiPatBlt", true),
+        (OrderSupportIndex::MultiScrBlt, "MultiScrBlt", true),
+        (OrderSupportIndex::MultiOpaqueRect, "MultiOpaqueRect", true),
+        (OrderSupportIndex::Fast, "Fast", true),
+        (OrderSupportIndex::PolygonSC, "PolygonSC", false),
+        (OrderSupportIndex::PolygonCB, "PolygonCB", false),
+        (OrderSupportIndex::Polyline, "Polyline", true),
+        (OrderSupportIndex::FastGlyph, "FastGlyph", true),
+        (OrderSupportIndex::EllipseSC, "EllipseSC", false),
+        (OrderSupportIndex::EllipseCB, "EllipseCB", false),
+        (OrderSupportIndex::Index, "Index", true),
+    ];
+    let mut disabled_order = find_order(&disabled);
     let mut order = find_order(&enabled);
-    for index in [
-        OrderSupportIndex::PatBlt,
-        OrderSupportIndex::MemBlt,
-        OrderSupportIndex::Index,
-        OrderSupportIndex::FastGlyph,
-    ] {
-        assert!(order.get_support_flag(index));
+    for (index, name, rendered) in indices {
+        assert!(!disabled_order.get_support_flag(index), "{name}");
+        assert_eq!(order.get_support_flag(index), rendered, "{name}");
     }
-    // Orders the session cannot render stay off.
-    assert!(!order.get_support_flag(OrderSupportIndex::EllipseSC));
+
+    // The session draws 8x8 color brushes only.
+    let brush_level = |sets: &[CapabilitySet]| {
+        sets.iter()
+            .find_map(|set| match set {
+                CapabilitySet::Brush(brush) => Some(brush.support_level),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert_eq!(brush_level(&disabled), SupportLevel::Default);
+    assert_eq!(brush_level(&enabled), SupportLevel::Color8x8);
 
     assert!(disabled.iter().any(|set| matches!(set, CapabilitySet::BitmapCache(_))));
     assert!(
@@ -394,6 +424,50 @@ fn confirm_active_advertises_drawing_orders_only_when_enabled() {
         set,
         CapabilitySet::OffscreenBitmapCache(offscreen) if offscreen.is_supported
     )));
+}
+
+/// The drawing order color depth the activation sequence reports for a client that requests 16 bpp, when the server
+/// Bitmap Capability Set has `preferredBitsPerPixel` set to `server_color_depth`.
+fn drawing_orders_color_depth(drawing_orders: bool, server_color_depth: u16) -> Option<u32> {
+    use ironrdp_connector::BitmapConfig;
+    use ironrdp_pdu::rdp::capability_sets::BitmapCodecs;
+
+    let mut config = test_config();
+    config.bitmap = Some(BitmapConfig {
+        color_depth: 16,
+        lossy_compression: false,
+        codecs: BitmapCodecs(Vec::new()),
+        drawing_orders,
+    });
+    let mut demand_active = SERVER_DEMAND_ACTIVE.clone();
+    for set in &mut demand_active.pdu.capability_sets {
+        if let CapabilitySet::Bitmap(bitmap) = set {
+            bitmap.pref_bits_per_pix = server_color_depth;
+        }
+    }
+    let mut sequence = ConnectionActivationSequence::new(config, IO_CHANNEL_ID, USER_CHANNEL_ID);
+    let mut output = WriteBuf::new();
+    let frame = encode_server_share_control(ShareControlPdu::ServerDemandActive(demand_active));
+    sequence.step(&frame, None, &mut output).unwrap();
+
+    match sequence.connection_activation_state() {
+        ConnectionActivationState::ConnectionFinalization {
+            drawing_orders_color_depth,
+            ..
+        } => drawing_orders_color_depth,
+        other => panic!("expected ConnectionFinalization, got: {other:?}"),
+    }
+}
+
+// oracle: spec MS-RDPBCGR §2.2.7.1.2 (the server MUST set preferredBitsPerPixel to the color depth of the session);
+// mutant guard against rendering orders at the requested color depth, or rendering orders that were not advertised
+#[test]
+fn drawing_orders_follow_the_server_color_depth() {
+    assert_eq!(drawing_orders_color_depth(true, 24), Some(24));
+    assert_eq!(drawing_orders_color_depth(true, 8), Some(8));
+    // A color depth the session cannot use falls back to the requested one.
+    assert_eq!(drawing_orders_color_depth(true, 4), Some(16));
+    assert_eq!(drawing_orders_color_depth(false, 24), None);
 }
 
 #[test]

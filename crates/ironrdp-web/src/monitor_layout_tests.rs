@@ -176,6 +176,7 @@ async fn callback_receives_initial_changed_and_reactivated_layouts() {
             selected_protocol: ironrdp_pdu::nego::SecurityProtocol::SSL,
             kerberos_authenticated: false,
             rail_support_level: None,
+            drawing_orders_color_depth: None,
             io_channel_id: IO_CHANNEL_ID,
             user_channel_id: USER_CHANNEL_ID,
             message_channel_id: None,

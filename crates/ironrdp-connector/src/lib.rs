@@ -114,8 +114,9 @@ pub struct BitmapConfig {
     /// Advertise MS-RDPEGDI drawing orders and their caches, sized by
     /// [`ClientCacheLimits::DEFAULT`](ironrdp_pdu::orders::ClientCacheLimits::DEFAULT).
     ///
-    /// The session must then render them: see `ActiveStage::set_drawing_orders` in
-    /// `ironrdp-session`. Servers that use the graphics pipeline (EGFX) send no orders.
+    /// The session must then render them: pass `ConnectionResult::drawing_orders_color_depth`, or the field of the same
+    /// name of the finalized reactivation state, to `ActiveStage::set_drawing_orders` in `ironrdp-session`.
+    /// Servers that use the graphics pipeline (EGFX) send no orders.
     pub drawing_orders: bool,
 }
 

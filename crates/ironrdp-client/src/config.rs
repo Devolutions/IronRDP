@@ -1288,7 +1288,8 @@ impl ConfigBuilder {
     }
 
     /// Advertise and render MS-RDPEGDI drawing orders, for servers that do not use the graphics
-    /// pipeline (EGFX). Off by default.
+    /// pipeline (EGFX).
+    /// Off by default.
     #[must_use]
     pub fn with_drawing_orders(mut self, enabled: bool) -> Self {
         self.drawing_orders = Some(enabled);

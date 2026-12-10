@@ -328,6 +328,26 @@ impl Sequence for ConnectionActivationSequence {
                         height: self.config.desktop_size.height,
                     });
 
+                // The server sets preferredBitsPerPixel to the session color depth ([MS-RDPBCGR] 2.2.7.1.2), which order
+                // colors and cached bitmaps are encoded at.
+                //
+                // [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+                let drawing_orders_color_depth = self
+                    .config
+                    .bitmap
+                    .as_ref()
+                    .filter(|bitmap| bitmap.drawing_orders)
+                    .map(|bitmap| {
+                        capability_sets
+                            .iter()
+                            .find_map(|c| match c {
+                                CapabilitySet::Bitmap(b) => Some(u32::from(b.pref_bits_per_pix)),
+                                _ => None,
+                            })
+                            .filter(|color_depth| matches!(color_depth, 8 | 15 | 16 | 24 | 32))
+                            .unwrap_or(bitmap.color_depth)
+                    });
+
                 if !(1..=MAX_DESKTOP_DIM).contains(&desktop_size.width)
                     || !(1..=MAX_DESKTOP_DIM).contains(&desktop_size.height)
                 {
@@ -367,6 +387,7 @@ impl Sequence for ConnectionActivationSequence {
                         suppress_output_support,
                         window_support_level,
                         rail_support_level,
+                        drawing_orders_color_depth,
                         connection_finalization: ConnectionFinalizationSequence::new(
                             self.io_channel_id,
                             self.user_channel_id,
@@ -384,6 +405,7 @@ impl Sequence for ConnectionActivationSequence {
                 suppress_output_support,
                 window_support_level,
                 rail_support_level,
+                drawing_orders_color_depth,
                 mut connection_finalization,
             } => {
                 debug!("Connection Finalization");
@@ -400,6 +422,7 @@ impl Sequence for ConnectionActivationSequence {
                         suppress_output_support,
                         window_support_level,
                         rail_support_level,
+                        drawing_orders_color_depth,
                         connection_finalization,
                     }
                 } else {
@@ -415,6 +438,7 @@ impl Sequence for ConnectionActivationSequence {
                         suppress_output_support,
                         window_support_level,
                         rail_support_level,
+                        drawing_orders_color_depth,
                     }
                 };
 
@@ -446,6 +470,11 @@ pub enum ConnectionActivationState {
         window_support_level: Option<WindowSupportLevel>,
         /// The RemoteApp support levels both the client and the server advertise.
         rail_support_level: Option<RailSupportLevel>,
+        /// The session color depth drawing orders are encoded at, when the client advertised them
+        /// (`BitmapConfig::drawing_orders`): the server's `preferredBitsPerPixel` ([MS-RDPBCGR] 2.2.7.1.2).
+        ///
+        /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+        drawing_orders_color_depth: Option<u32>,
         connection_finalization: ConnectionFinalizationSequence,
     },
     Finalized {
@@ -474,6 +503,11 @@ pub enum ConnectionActivationState {
         ///
         /// [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/
         rail_support_level: Option<RailSupportLevel>,
+        /// The session color depth drawing orders are encoded at, when the client advertised them
+        /// (`BitmapConfig::drawing_orders`): the server's `preferredBitsPerPixel` ([MS-RDPBCGR] 2.2.7.1.2).
+        ///
+        /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+        drawing_orders_color_depth: Option<u32>,
     },
     /// The server sent a Server Redirection PDU: the client must close this connection and connect to the target it
     /// describes ([MS-RDPBCGR] 3.2.5.13.1).
@@ -838,8 +872,9 @@ impl DrawingOrderCapabilities {
                 num_cell_caches: 3,
                 cache_cell_info,
             }),
+            // The session draws 8x8 color brushes only.
             brush: CapabilitySet::Brush(Brush {
-                support_level: SupportLevel::ColorFull,
+                support_level: SupportLevel::Color8x8,
             }),
             glyph_cache: CapabilitySet::GlyphCache(GlyphCache {
                 glyph_cache,
