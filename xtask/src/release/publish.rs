@@ -5,10 +5,10 @@ use std::collections::BTreeSet;
 use super::{Package, Status, changelog};
 use crate::prelude::*;
 
-/// Publishes every releasable crate whose version has no tag yet, dependencies first.
+/// Publishes every releasable crate whose version has no tag on `origin` yet, dependencies first.
 ///
-/// Each step is skipped when already done, so a failed run can be re-run from the same commit:
-/// a version already on crates.io is only tagged, and an existing GitHub Release is kept.
+/// Publishing, tagging and the GitHub Release are each done only when missing, so a failed run can be re-run from the same commit:
+/// a version already on crates.io is only tagged, and a tagged version still gets its missing GitHub Release.
 /// `CARGO_REGISTRY_TOKEN` authenticates `cargo publish`, and `GH_TOKEN` creates the GitHub Releases.
 pub fn publish(sh: &Shell, dry_run: bool) -> anyhow::Result<()> {
     let _s = Section::new("RELEASE-PUBLISH");
@@ -16,21 +16,20 @@ pub fn publish(sh: &Shell, dry_run: bool) -> anyhow::Result<()> {
     let packages = super::workspace_packages(sh)?;
     let workspace_names: BTreeSet<&str> = packages.iter().map(|package| package.name.as_str()).collect();
     let tags = super::released_versions(sh, &workspace_names)?;
-    let existing_tags: BTreeSet<String> = cmd!(sh, "git tag --list *-v*")
-        .read()?
-        .lines()
-        .map(str::to_owned)
-        .collect();
+    let pushed_tags = remote_tags(sh)?;
     let order = super::topological_order(&packages);
     let statuses = super::statuses(&order, &tags);
 
     let mut to_publish: Vec<&Package> = Vec::new();
+    let mut to_release: Vec<&Package> = Vec::new();
 
     for package in &order {
         match statuses.get(package.name.as_str()) {
-            Some(Status::Releasable { last }) if *last < package.version => {
-                if !existing_tags.contains(&package.tag(package.version)) {
+            Some(Status::Releasable { last }) if *last <= package.version => {
+                if !pushed_tags.contains(&package.tag(package.version)) {
                     to_publish.push(package);
+                } else if package.settings.github_release {
+                    to_release.push(package);
                 }
             }
             Some(Status::Held { reason }) => println!("Hold `{}`: {reason}", package.name),
@@ -38,22 +37,20 @@ pub fn publish(sh: &Shell, dry_run: bool) -> anyhow::Result<()> {
         }
     }
 
-    if to_publish.is_empty() {
-        println!("Every releasable crate is already published");
-        return Ok(());
-    }
-
     for package in &to_publish {
         println!("Publish `{}` {}", package.name, package.version);
     }
 
     if dry_run {
-        // Packaging them together resolves their requirements on one another before any of them is on crates.io.
-        let package_args: Vec<String> = to_publish
-            .iter()
-            .flat_map(|package| ["--package".to_owned(), package.name.clone()])
-            .collect();
-        cmd!(sh, "{CARGO} package --no-verify {package_args...}").run()?;
+        if !to_publish.is_empty() {
+            // Packaging them together resolves their requirements on one another before any of them is on crates.io.
+            let package_args: Vec<String> = to_publish
+                .iter()
+                .flat_map(|package| ["--package".to_owned(), package.name.clone()])
+                .collect();
+            cmd!(sh, "{CARGO} package --no-verify {package_args...}").run()?;
+        }
+
         return Ok(());
     }
 
@@ -79,7 +76,8 @@ pub fn publish(sh: &Shell, dry_run: bool) -> anyhow::Result<()> {
             cmd!(sh, "{CARGO} publish --package {name} {args...}").run()?;
         }
 
-        cmd!(sh, "git tag {tag} HEAD").run()?;
+        // A tag left by an earlier run whose push failed is replaced.
+        cmd!(sh, "git tag --force {tag} HEAD").run()?;
         cmd!(sh, "git push origin refs/tags/{tag}").run()?;
 
         if package.settings.github_release {
@@ -87,7 +85,27 @@ pub fn publish(sh: &Shell, dry_run: bool) -> anyhow::Result<()> {
         }
     }
 
+    for package in &to_release {
+        github_release(sh, package, &package.tag(package.version))?;
+    }
+
     Ok(())
+}
+
+/// Returns the tags on `origin`, where a tag pushed by an earlier run is, whether or not this clone has it.
+fn remote_tags(sh: &Shell) -> anyhow::Result<BTreeSet<String>> {
+    let output = cmd!(sh, "git ls-remote --tags origin").read()?;
+
+    Ok(parse_remote_tags(&output))
+}
+
+/// Parses `git ls-remote --tags` output, keeping each tag name once.
+fn parse_remote_tags(output: &str) -> BTreeSet<String> {
+    output
+        .lines()
+        .filter_map(|line| line.split_once("refs/tags/"))
+        .map(|(_, tag)| tag.trim_end_matches("^{}").to_owned())
+        .collect()
 }
 
 /// Creates the GitHub Release of a tag, with the changelog section of its version as notes.
@@ -167,6 +185,17 @@ fn index_path(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // oracle: spec git-ls-remote(1), whose annotated tags also appear peeled with a `^{}` suffix
+    #[test]
+    fn remote_tags_are_listed_once() {
+        let output = "1111\trefs/tags/ironrdp-svc-v0.10.0\n2222\trefs/tags/ironrdp-pdu-v0.11.0\n3333\trefs/tags/ironrdp-pdu-v0.11.0^{}\n";
+
+        assert_eq!(
+            parse_remote_tags(output),
+            BTreeSet::from(["ironrdp-pdu-v0.11.0".to_owned(), "ironrdp-svc-v0.10.0".to_owned()])
+        );
+    }
 
     // oracle: spec Cargo Book, Registry Index §Index files
     #[test]

@@ -101,6 +101,13 @@ pub fn prepare(sh: &Shell, options: &PrepareOptions) -> anyhow::Result<()> {
         );
     }
 
+    // Releasing on top of them would plan their versions again, or move their requirements away from what crates.io may already hold.
+    anyhow::ensure!(
+        awaiting.is_empty(),
+        "merged releases are not published yet, re-run the `Release crates` job of the release merge first: {}",
+        awaiting.join(", ")
+    );
+
     let semver_results = if options.semver_checks {
         semver_checks(sh, &by_name, &mut planned)
     } else {
@@ -116,7 +123,7 @@ pub fn prepare(sh: &Shell, options: &PrepareOptions) -> anyhow::Result<()> {
     }
 
     if let Some(path) = &options.pr_body {
-        let body = pr_body(&order, &statuses, &planned, &semver_results, &awaiting);
+        let body = pr_body(&order, &statuses, &planned, &semver_results);
         sh.write_file(path, body)?;
     }
 
@@ -375,7 +382,6 @@ fn pr_body(
     statuses: &BTreeMap<&str, Status>,
     planned: &BTreeMap<String, Planned>,
     semver_results: &[String],
-    awaiting: &[String],
 ) -> String {
     let mut body = String::new();
 
@@ -404,14 +410,6 @@ fn pr_body(
 
         for result in semver_results {
             let _ = writeln!(body, "- {result}");
-        }
-    }
-
-    if !awaiting.is_empty() {
-        body.push_str("\n## Merged but not yet published\n\nRe-run the `Release crates` job of the release merge to finish publishing:\n\n");
-
-        for crate_version in awaiting {
-            let _ = writeln!(body, "- {crate_version}");
         }
     }
 

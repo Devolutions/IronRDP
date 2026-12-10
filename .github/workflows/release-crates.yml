@@ -31,8 +31,9 @@ jobs:
     if: ${{ github.event_name != 'push' }}
     environment: cratesio-publish
     runs-on: ubuntu-latest
+    # Every run writes the same release branch, whichever ref it was dispatched from.
     concurrency:
-      group: release-crates-pr-${{ github.ref }}
+      group: release-crates-pr
       cancel-in-progress: false
 
     steps:
@@ -56,6 +57,10 @@ jobs:
           FORCE: ${{ inputs.force || false }}
         shell: pwsh
         run: |
+          # The final push only replaces the branch tip seen here, so commits pushed during the run are kept.
+          $tip = git rev-parse --verify --quiet "refs/remotes/origin/$Env:RELEASE_BRANCH"
+          echo "tip=$tip" >> $Env:GITHUB_OUTPUT
+
           $pr = gh pr list --head $Env:RELEASE_BRANCH --base $Env:BASE_BRANCH --state open --json number --jq '.[0].number'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -96,6 +101,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.DEVOLUTIONSBOT_WRITE_TOKEN }}
           BASE_BRANCH: ${{ github.ref_name }}
+          BRANCH_TIP: ${{ steps.guard.outputs.tip }}
         shell: pwsh
         run: |
           if (-not (git status --porcelain)) {
@@ -111,7 +117,7 @@ jobs:
           git commit --message 'chore(release): prepare for publishing'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          git push --force origin "HEAD:refs/heads/$Env:RELEASE_BRANCH"
+          git push "--force-with-lease=refs/heads/$($Env:RELEASE_BRANCH):$Env:BRANCH_TIP" origin "HEAD:refs/heads/$Env:RELEASE_BRANCH"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $body = Join-Path $Env:RUNNER_TEMP 'release-pr.md'
@@ -133,9 +139,11 @@ jobs:
     if: ${{ github.event_name == 'push' }}
     environment: cratesio-publish
     runs-on: ubuntu-latest
+    # Queue every push: replacing a pending job would drop the release merge it was triggered by.
     concurrency:
       group: release-crates-publish
       cancel-in-progress: false
+      queue: max
     permissions:
       id-token: write
       contents: write
