@@ -46,8 +46,13 @@ pub(super) const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 pub(crate) const RENAME_DESTINATION_DIRECTORY_ACCESS: FILE_ACCESS_RIGHTS = FILE_ACCESS_RIGHTS(
     FILE_TRAVERSE.0 | FILE_ADD_FILE.0 | FILE_ADD_SUBDIRECTORY.0 | FILE_READ_ATTRIBUTES.0 | SYNCHRONIZE.0,
 );
+/// Access for a directory that is only walked through. It omits `FILE_LIST_DIRECTORY` so that a
+/// path below a traverse-only ancestor, such as `C:\Windows\Temp` for a standard user, stays reachable.
 const DIRECTORY_TRAVERSAL_ACCESS: FILE_ACCESS_RIGHTS =
     FILE_ACCESS_RIGHTS(FILE_TRAVERSE.0 | FILE_READ_ATTRIBUTES.0 | SYNCHRONIZE.0);
+/// Access for a directory that is enumerated or watched for changes.
+const DIRECTORY_LISTING_ACCESS: FILE_ACCESS_RIGHTS =
+    FILE_ACCESS_RIGHTS(FILE_READ_DATA.0 | DIRECTORY_TRAVERSAL_ACCESS.0);
 
 /// A validated native path for a redirected root directory.
 pub(crate) struct RootDirectory {
@@ -80,42 +85,40 @@ impl RootDirectory {
         &self,
         path: &RelativePath,
     ) -> Result<Option<DirectoryHandle>, OpenDirectoryError> {
-        if path.components().next().is_none() {
-            return self
-                .open_traversal_root_with_options(
-                    FILE_READ_DATA | DIRECTORY_TRAVERSAL_ACCESS | SYNCHRONIZE,
-                    ASYNCHRONOUS_DIRECTORY_CREATE_OPTIONS,
-                )
-                .map(Some);
-        }
-
         self.open_relative_directory_with_final_options(path, ASYNCHRONOUS_DIRECTORY_CREATE_OPTIONS)
     }
 
+    /// Walks `path` from the root, requesting listing access only on the directory it names.
     fn open_relative_directory_with_final_options(
         &self,
         path: &RelativePath,
         final_create_options: u32,
     ) -> Result<Option<DirectoryHandle>, OpenDirectoryError> {
-        let mut current_directory = self.open_traversal_root()?;
-        let final_component = path.components().count().saturating_sub(1);
-        for (index, component) in path.components().enumerate() {
+        let components = path.components().collect::<Vec<_>>();
+        let Some((final_component, ancestors)) = components.split_last() else {
+            return self
+                .open_traversal_root_with_options(DIRECTORY_LISTING_ACCESS, final_create_options)
+                .map(Some);
+        };
+
+        let mut current_directory = self.open_traversal_root_with_access(DIRECTORY_TRAVERSAL_ACCESS)?;
+        for component in ancestors {
             let mut component = component.encode_utf16().collect::<Vec<_>>();
-            let create_options = if index == final_component {
-                final_create_options
-            } else {
-                SYNCHRONOUS_DIRECTORY_CREATE_OPTIONS
-            };
-            let child = DirectoryHandle(open_directory_with_access_and_options(
+            current_directory = DirectoryHandle(open_directory_with_access(
                 current_directory.as_raw(),
                 &mut component,
-                FILE_READ_DATA | DIRECTORY_TRAVERSAL_ACCESS | SYNCHRONIZE,
-                create_options,
+                DIRECTORY_TRAVERSAL_ACCESS,
             )?);
-            current_directory = child;
         }
 
-        Ok(Some(current_directory))
+        let mut final_component = final_component.encode_utf16().collect::<Vec<_>>();
+        open_directory_with_access_and_options(
+            current_directory.as_raw(),
+            &mut final_component,
+            DIRECTORY_LISTING_ACCESS,
+            final_create_options,
+        )
+        .map(|handle| Some(DirectoryHandle(handle)))
     }
 
     /// Opens a non-directory entry relative to this redirected-volume root.
@@ -146,7 +149,7 @@ impl RootDirectory {
             return self.open_traversal_root_with_access(final_access);
         }
 
-        let mut current_directory = self.open_traversal_root()?;
+        let mut current_directory = self.open_traversal_root_with_access(DIRECTORY_TRAVERSAL_ACCESS)?;
         let final_component = components.len() - 1;
         for (index, component) in components.into_iter().enumerate() {
             let mut component = component.encode_utf16().collect::<Vec<_>>();
@@ -164,10 +167,6 @@ impl RootDirectory {
         }
 
         Ok(current_directory)
-    }
-
-    fn open_traversal_root(&self) -> Result<DirectoryHandle, OpenDirectoryError> {
-        self.open_traversal_root_with_access(FILE_READ_DATA | DIRECTORY_TRAVERSAL_ACCESS)
     }
 
     fn open_traversal_root_with_access(
@@ -1731,5 +1730,103 @@ mod tests {
         }
 
         std::fs::remove_dir_all(&temporary_directory).expect("remove temporary test directory");
+    }
+
+    #[test]
+    fn lists_and_watches_a_directory_below_a_traverse_only_ancestor() {
+        let sandbox = TraverseOnlySandbox::create();
+        assert_eq!(
+            std::fs::read_dir(sandbox.traverse_only())
+                .map(drop)
+                .map_err(|error| error.kind()),
+            Err(std::io::ErrorKind::PermissionDenied),
+            "the ancestor grants traversal without listing"
+        );
+        let root = RootDirectory::open(&sandbox.root).expect("open sandbox root");
+        let target = RelativePath::parse(r"\traverse-only\target").expect("valid relative path");
+
+        let listed = root
+            .open_relative_directory(&target)
+            .expect("open a listing handle below the traverse-only ancestor")
+            .expect("existing target directory")
+            .into_file_handle();
+        listed
+            .query_directory_information(FileDirectoryInformation, None, true)
+            .expect("enumerate the target directory");
+        assert!(
+            root.open_relative_directory_for_notification(&target)
+                .expect("open a notification handle below the traverse-only ancestor")
+                .is_some()
+        );
+    }
+
+    /// A `root\traverse-only\target` tree whose middle directory grants only traversal.
+    struct TraverseOnlySandbox {
+        root: PathBuf,
+    }
+
+    impl TraverseOnlySandbox {
+        fn create() -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "ironrdp-rdpdr-traverse-only-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("system time is after the Unix epoch")
+                    .as_nanos()
+            ));
+            let sandbox = Self { root };
+            std::fs::create_dir_all(sandbox.traverse_only().join("target")).expect("create sandbox tree");
+            std::fs::write(sandbox.traverse_only().join("target").join("entry.txt"), b"entry")
+                .expect("create target entry");
+            // FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, without FILE_LIST_DIRECTORY.
+            sandbox
+                .set_traverse_only_dacl("D:P(A;;0x1000a0;;;WD)")
+                .expect("restrict the sandbox ancestor to traversal");
+            sandbox
+        }
+
+        fn traverse_only(&self) -> PathBuf {
+            self.root.join("traverse-only")
+        }
+
+        /// Replaces the DACL of the traverse-only directory without propagating it to its
+        /// children, which keep the access they inherited when they were created.
+        fn set_traverse_only_dacl(&self, sddl: &str) -> windows::core::Result<()> {
+            use windows::Win32::Foundation::{HLOCAL, LocalFree};
+            use windows::Win32::Security::Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            };
+            use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SetFileSecurityW};
+            use windows::core::{HSTRING, PCWSTR};
+
+            let sddl = HSTRING::from(sddl);
+            let path = HSTRING::from(self.traverse_only().as_os_str());
+            let mut descriptor = PSECURITY_DESCRIPTOR::default();
+            // SAFETY: `sddl` is a NUL-terminated wide string that outlives the call, and
+            // `descriptor` receives a LocalAlloc-owned descriptor that is freed below.
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    PCWSTR(sddl.as_ptr()),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    None,
+                )
+            }?;
+            // SAFETY: `path` is a NUL-terminated wide string and `descriptor` is the valid
+            // self-relative descriptor returned above.
+            let applied = unsafe { SetFileSecurityW(PCWSTR(path.as_ptr()), DACL_SECURITY_INFORMATION, descriptor) };
+            // SAFETY: `descriptor` was allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW
+            // and is not used after this call.
+            let _ = unsafe { LocalFree(Some(HLOCAL(descriptor.0))) };
+            applied.ok()
+        }
+    }
+
+    impl Drop for TraverseOnlySandbox {
+        fn drop(&mut self) {
+            let _ = self.set_traverse_only_dacl("D:P(A;;FA;;;WD)");
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
     }
 }
