@@ -95,14 +95,14 @@ fn concurrency_and_configuration_are_bounded() {
 fn download_status_and_cancel_hit_region_are_owned_by_the_shell() {
     use ironrdp_browser::model::{Action, Model};
     let mut model = Model::new(640, 480).unwrap();
-    assert_eq!(model.content_point(639, 479), Some((639, 391)));
+    assert_eq!(model.content_point(639, 479), Some((639, 399)));
     let generation = model.generation();
     assert!(
         model
             .set_download_status("Delivering: browser 4 B / client 0 B")
             .unwrap()
     );
-    assert_eq!(model.content_dimensions(), (640, 356));
+    assert_eq!(model.content_dimensions(), (640, 364));
     assert!(generation < model.generation());
     assert!(
         !model
@@ -115,8 +115,8 @@ fn download_status_and_cancel_hit_region_are_owned_by_the_shell() {
     assert_eq!(model.click(600, 462), Some(Action::CancelDownloads));
     assert_eq!(model.click(639, 480), None);
     assert!(model.set_download_status("").unwrap());
-    assert_eq!(model.content_dimensions(), (640, 392));
-    assert_eq!(model.content_point(639, 479), Some((639, 391)));
+    assert_eq!(model.content_dimensions(), (640, 400));
+    assert_eq!(model.content_point(639, 479), Some((639, 399)));
 }
 
 #[test]
@@ -129,16 +129,16 @@ fn download_status_keeps_new_and_resized_tab_surfaces_inside_the_viewport() {
     let second = model.new_tab("about:blank").unwrap();
     for tab in [first, second] {
         model
-            .paint_view(tab, model.generation(), 640, 356, &vec![17; 640 * 356 * 4])
+            .paint_view(tab, model.generation(), 640, 364, &vec![17; 640 * 364 * 4])
             .unwrap();
         model.activate(tab).unwrap();
         assert_eq!(model.compose().len(), 640 * 480 * 4);
     }
     model.resize(320, 240).unwrap();
-    assert_eq!(model.content_dimensions(), (320, 116));
+    assert_eq!(model.content_dimensions(), (320, 124));
     for tab in [first, second] {
         model
-            .paint_view(tab, model.generation(), 320, 116, &vec![53; 320 * 116 * 4])
+            .paint_view(tab, model.generation(), 320, 124, &vec![53; 320 * 124 * 4])
             .unwrap();
         model.activate(tab).unwrap();
         let frame = model.compose();
@@ -155,11 +155,11 @@ fn popup_pixels_cannot_overwrite_the_download_bar() {
     model.set_download_status("Delivering").unwrap();
     let tab = model.active_id();
     model
-        .paint_view(tab, model.generation(), 320, 116, &vec![73; 320 * 116 * 4])
+        .paint_view(tab, model.generation(), 320, 124, &vec![73; 320 * 124 * 4])
         .unwrap();
     let before = model.compose();
     model
-        .paint_popup(tab, model.generation(), (0, 115), 2, 2, &[1, 2, 3, 255].repeat(4))
+        .paint_popup(tab, model.generation(), (0, 123), 2, 2, &[1, 2, 3, 255].repeat(4))
         .unwrap();
     let frame = model.compose();
     assert_eq!(&frame[320 * 203 * 4..320 * 203 * 4 + 4], &[1, 2, 3, 255]);

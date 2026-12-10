@@ -22,13 +22,13 @@ import uuid
 import zlib
 
 
-CHROME_HEIGHT = 88
+CHROME_HEIGHT = 80
 # Tab strip markers: a point near the top of the first and second tabs, which are white while active and show the
 # strip's grey otherwise.
 FIRST_TAB = (120, 9)
 SECOND_TAB = (360, 9)
 ACTIVE_TAB = "ffffff"
-INACTIVE_TAB = "dfe3e8"
+INACTIVE_TAB = "e3e3e3"
 TIMEOUT = 30
 # EGFX AVC420 (OpenH264) shifts flat colors by up to 5 levels per channel.
 COLOR_TOLERANCE = 8
