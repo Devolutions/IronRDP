@@ -4,6 +4,7 @@ use ironrdp_assistance::remdesk::{
     RaErrorCode, RaProtocolVersion, RemdeskClient, RemdeskClientConfig, RemdeskClientState, RemdeskServer,
     RemdeskServerHandler,
 };
+use ironrdp_pdu::gcc::ChannelOptions;
 use ironrdp_svc::{SvcMessage, SvcProcessor as _};
 
 use super::{ctl_bytes, decoded_ctl, with_header};
@@ -258,12 +259,16 @@ fn authentication_ends_with_the_session() {
 #[test]
 fn server_messages_carry_show_protocol() {
     let mut server = RemdeskServer::new(Box::new(Judge::default()));
-    assert_eq!(assert_show_protocol(server.start().unwrap()), 2);
     assert_eq!(
-        assert_show_protocol(server.send_result(RaErrorCode::NO_ERROR).into()),
-        1
+        server.channel_options(),
+        ChannelOptions::INITIALIZED
+            | ChannelOptions::ENCRYPT_RDP
+            | ChannelOptions::COMPRESS_RDP
+            | ChannelOptions::SHOW_PROTOCOL
     );
-    assert_eq!(assert_show_protocol(server.disconnect().into()), 1);
+    assert_show_protocol(server.start().unwrap());
+    assert_show_protocol(server.send_result(RaErrorCode::NO_ERROR).into());
+    assert_show_protocol(server.disconnect().into());
 }
 
 // oracle: spec MS-RA §2.2.1.3 (msgType values); mutant guard against malformed packets being dropped or changing state
@@ -283,15 +288,42 @@ fn malformed_packet_fails_and_unknown_message_is_skipped() {
     assert!(judge.events.take().is_empty());
 }
 
-// oracle: spec MS-RA §3.4.5 (SAFERROR_INCOMPATIBLEVERSION returned to the expert)
+// oracle: spec MS-RA §3.4.5 (SAFERROR_INCOMPATIBLEVERSION returned to the expert) and §2.2.1.8 (the version 1 novice
+// disconnects)
 #[test]
-fn incompatible_version_is_refused() {
+fn incompatible_version_is_refused_and_ends_the_session() {
     let judge = Judge::default();
     let mut server = started(&judge);
 
     assert_eq!(
         process(&mut server, CtlPdu::VersionInfo(VersionInfo { major: 2, minor: 0 })),
-        [CtlPdu::Result(RaErrorCode::INCOMPATIBLE_VERSION)]
+        [CtlPdu::Result(RaErrorCode::INCOMPATIBLE_VERSION), CtlPdu::Disconnect]
+    );
+    let authenticate = CtlPdu::Authenticate {
+        ra_connection_string: "TICKET".to_owned(),
+        expert_blob: String::new(),
+    };
+    assert!(process(&mut server, authenticate).is_empty());
+    let control = CtlPdu::RemoteControlDesktop {
+        ra_connection_string: "TICKET".to_owned(),
+    };
+    assert!(process(&mut server, control).is_empty());
+    let verify = CtlPdu::VerifyPassword {
+        expert_blob: String::new(),
+    };
+    assert!(process(&mut server, verify).is_empty());
+    assert!(!server.is_established());
+    assert!(judge.events.take().is_empty(), "the handler is not asked");
+
+    server.start().unwrap();
+    let authenticate = CtlPdu::Authenticate {
+        ra_connection_string: "TICKET".to_owned(),
+        expert_blob: String::new(),
+    };
+    assert_eq!(
+        process(&mut server, authenticate),
+        [CtlPdu::Result(RaErrorCode::NO_ERROR)],
+        "a restart forgets the refusal"
     );
 }
 

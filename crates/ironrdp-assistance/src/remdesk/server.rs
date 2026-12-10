@@ -16,12 +16,13 @@ use core::fmt;
 
 use ironrdp_core::impl_as_any;
 use ironrdp_pdu::PduResult;
-use ironrdp_pdu::gcc::ChannelName;
+use ironrdp_pdu::gcc::{ChannelName, ChannelOptions};
 use ironrdp_svc::{SvcMessage, SvcProcessor, SvcProcessorMessages, SvcServerProcessor};
 use tracing::{debug, warn};
 
 use super::pdu::{CtlPdu, OtherChannelPacket, RaErrorCode, RaProtocolVersion, RemdeskPdu, VersionInfo};
 use super::{CHANNEL_NAME, ctl_message, decode_packet};
+use crate::CHANNEL_OPTIONS;
 
 /// Judges the expert's credentials and requests, and receives what the expert reports.
 ///
@@ -83,6 +84,8 @@ pub struct RemdeskServer {
     encrypted_password: Option<Vec<u8>>,
     /// Whether the expert's version 1 `REMOTEDESKTOP_CTL_AUTHENTICATE` was accepted.
     authenticated: bool,
+    /// Whether the expert sent a version other than 1.2, after which the novice disconnected.
+    incompatible: bool,
     established: bool,
 }
 
@@ -93,6 +96,7 @@ impl RemdeskServer {
             version: None,
             encrypted_password: None,
             authenticated: false,
+            incompatible: false,
             established: false,
         }
     }
@@ -130,19 +134,32 @@ impl RemdeskServer {
     }
 
     fn process_ctl(&mut self, ctl: CtlPdu) -> Vec<CtlPdu> {
+        let credentials = matches!(
+            ctl,
+            CtlPdu::Authenticate { .. } | CtlPdu::VerifyPassword { .. } | CtlPdu::RemoteControlDesktop { .. }
+        );
+        if self.incompatible && credentials {
+            warn!("Ignoring a request from an expert whose version was refused");
+            return Vec::new();
+        }
+
         match ctl {
             CtlPdu::VersionInfo(version) => {
                 self.version.get_or_insert(RaProtocolVersion::V1);
                 if version == VersionInfo::SUPPORTED {
                     Vec::new()
                 } else {
-                    // A version 1 novice must refuse any version other than 1.2 ([MS-RA] 3.4.5).
+                    // A version 1 novice refuses any version other than 1.2 ([MS-RA] 3.4.5) and disconnects
+                    // ([MS-RA] 2.2.1.8).
                     warn!(
                         major = version.major,
                         minor = version.minor,
                         "Expert sent an incompatible version"
                     );
-                    vec![CtlPdu::Result(RaErrorCode::INCOMPATIBLE_VERSION)]
+                    self.incompatible = true;
+                    self.authenticated = false;
+                    self.established = false;
+                    vec![CtlPdu::Result(RaErrorCode::INCOMPATIBLE_VERSION), CtlPdu::Disconnect]
                 }
             }
             CtlPdu::ExpertOnVista { encrypted_password } => {
@@ -220,10 +237,15 @@ impl SvcProcessor for RemdeskServer {
         CHANNEL_NAME
     }
 
+    fn channel_options(&self) -> ChannelOptions {
+        CHANNEL_OPTIONS
+    }
+
     fn start(&mut self) -> PduResult<Vec<SvcMessage>> {
         self.version = None;
         self.encrypted_password = None;
         self.authenticated = false;
+        self.incompatible = false;
         self.established = false;
         Ok(vec![
             ctl_message(CtlPdu::ServerAnnounce),

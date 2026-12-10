@@ -26,6 +26,7 @@ use tracing::{debug, warn};
 
 use super::pdu::{CtlPdu, OtherChannelPacket, RaErrorCode, RaProtocolVersion, RemdeskPdu, VersionInfo};
 use super::{CHANNEL_NAME, ctl_message, decode_packet};
+use crate::CHANNEL_OPTIONS;
 use crate::invitation::{Invitation, InvitationError, InvitationResult, build_expert_blob, hex_encode};
 
 /// What the expert presents to the novice.
@@ -281,12 +282,8 @@ impl SvcProcessor for RemdeskClient {
         CHANNEL_NAME
     }
 
-    /// The options FreeRDP's client registers the channel with.
     fn channel_options(&self) -> ChannelOptions {
-        ChannelOptions::INITIALIZED
-            | ChannelOptions::ENCRYPT_RDP
-            | ChannelOptions::COMPRESS_RDP
-            | ChannelOptions::SHOW_PROTOCOL
+        CHANNEL_OPTIONS
     }
 
     fn start(&mut self) -> PduResult<Vec<SvcMessage>> {

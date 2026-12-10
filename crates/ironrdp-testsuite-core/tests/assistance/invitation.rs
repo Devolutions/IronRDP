@@ -164,7 +164,8 @@ fn second_type_invitation_needs_the_right_password() {
     assert!(Invitation::parse(samples::INCIDENT_FILE_TYPE2, Some("WRONGPASSWRD")).is_err());
 }
 
-// oracle: Windows writes invitation files as UTF-16LE with a byte order mark
+// oracle: spec MS-RAI §1.1 (Unicode strings are UTF-16LE) and §6 (the sample files declare encoding="Unicode");
+// mutant guard against the byte order marks, a UTF-16LE file without one, and a truncated UTF-16 file
 #[test]
 fn utf16_invitation_file_is_parsed_like_its_text() {
     let expected = Invitation::parse(samples::INCIDENT_FILE_TYPE1, None).unwrap();
@@ -410,6 +411,7 @@ fn encrypted_pass_stub_decrypts_and_verifies() {
 }
 
 proptest! {
+    // oracle: property round-trip (RC4 is its own inverse, so decryption returns the encrypted PassStub)
     #[test]
     fn pass_stub_encryption_round_trips(password in ".{0,20}", pass_stub in ".{0,20}") {
         let encrypted = encrypt_pass_stub(&password, &pass_stub);
@@ -417,6 +419,7 @@ proptest! {
         prop_assert_eq!(decrypt_pass_stub(&password, &encrypted).unwrap(), pass_stub);
     }
 
+    // oracle: property round-trip (a built expert blob parses back to its name and password)
     #[test]
     fn expert_blob_round_trips(name in "[^;]{0,20}", pass in "[0-9A-F]{0,64}") {
         let blob = ExpertBlob::parse(&build_expert_blob(&name, &pass)).unwrap();
@@ -424,6 +427,7 @@ proptest! {
         prop_assert_eq!(blob.pass, Some(pass));
     }
 
+    // oracle: property (parsing never panics; the remdesk_decode fuzz target covers the same parser)
     #[test]
     fn parsing_arbitrary_text_does_not_panic(document in ".{0,200}") {
         let _ = Invitation::parse(&document, Some("password"));

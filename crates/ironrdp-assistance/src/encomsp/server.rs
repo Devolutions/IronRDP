@@ -6,13 +6,14 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use ironrdp_core::impl_as_any;
-use ironrdp_pdu::gcc::ChannelName;
+use ironrdp_pdu::gcc::{ChannelName, ChannelOptions};
 use ironrdp_pdu::{PduResult, decode_err};
 use ironrdp_svc::{SvcMessage, SvcProcessor, SvcProcessorMessages, SvcServerProcessor};
 use tracing::{debug, trace};
 
+use super::CHANNEL_NAME;
 use super::pdu::{ChangeParticipantControlLevelPdu, EncomspOrder, OrderBatch, ShowWindowPdu, decode_orders};
-use super::{CHANNEL_NAME, message};
+use crate::{CHANNEL_OPTIONS, channel_message};
 
 /// Messages for the participant, returned by [`EncomspServer`] functions.
 pub type EncomspServerMessages = SvcProcessorMessages<EncomspServer>;
@@ -59,7 +60,7 @@ impl EncomspServer {
         if orders.is_empty() {
             Vec::new().into()
         } else {
-            vec![message(OrderBatch { orders })].into()
+            vec![channel_message(OrderBatch { orders })].into()
         }
     }
 
@@ -87,6 +88,10 @@ impl_as_any!(EncomspServer);
 impl SvcProcessor for EncomspServer {
     fn channel_name(&self) -> ChannelName {
         Self::NAME
+    }
+
+    fn channel_options(&self) -> ChannelOptions {
+        CHANNEL_OPTIONS
     }
 
     fn process(&mut self, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {

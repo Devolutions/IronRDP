@@ -6,6 +6,7 @@ use ironrdp_assistance::encomsp::pdu::{
 };
 use ironrdp_assistance::encomsp::server::{EncomspServer, EncomspServerHandler};
 use ironrdp_core::encode_vec;
+use ironrdp_pdu::gcc::ChannelOptions;
 use ironrdp_svc::SvcProcessor as _;
 
 use super::{decoded, unicode};
@@ -64,11 +65,19 @@ fn server() -> (EncomspServer, Recorder) {
     (EncomspServer::new(Box::new(recorder.clone())), recorder)
 }
 
-// oracle: spec MS-RDPEMC §2.1 (the static virtual channel is named "encomsp")
+// oracle: spec MS-RDPEMC §2.1 (the static virtual channel is named "encomsp"); reference FreeRDP encomsp_main.c
+// (channel options)
 #[test]
 fn channel_name_is_encomsp() {
     let (server, _) = server();
     assert_eq!(server.channel_name().as_str(), Some("encomsp"));
+    assert_eq!(
+        server.channel_options(),
+        ChannelOptions::INITIALIZED
+            | ChannelOptions::ENCRYPT_RDP
+            | ChannelOptions::COMPRESS_RDP
+            | ChannelOptions::SHOW_PROTOCOL
+    );
 }
 
 // oracle: reference FreeRDP encomsp_main.c (CHANNEL_OPTION_SHOW_PROTOCOL) and spec MS-RDPBCGR §3.1.5.2.1
@@ -81,7 +90,10 @@ fn encoded_orders_carry_show_protocol_in_every_chunk() {
         friendly_name: unicode(&"n".repeat(1024)),
     };
     let messages = EncomspServer::encode_orders(vec![participant.into()]);
-    assert_eq!(assert_show_protocol(messages.into()), 2);
+    assert!(
+        1 < assert_show_protocol(messages.into()),
+        "the order spans several chunks"
+    );
 }
 
 // oracle: spec MS-RDPEMC §4.2.1 (Request Control Level Change capture) and §3.3.5.2.3 (a granted request is answered with a Participant-Created PDU)

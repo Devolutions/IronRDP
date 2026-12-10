@@ -487,7 +487,7 @@ pub fn decrypt_lh_ticket(password: &str, encrypted: &[u8]) -> InvitationResult<S
 pub fn build_expert_blob(name: &str, pass: &str) -> String {
     let mut blob = String::new();
     for (property, value) in [("NAME", name), ("PASS", pass)] {
-        let length = property.len() + 1 + value.encode_utf16().count();
+        let length = property.len() + 1 /* = */ + value.encode_utf16().count();
         blob.push_str(&length.to_string());
         blob.push(';');
         blob.push_str(property);

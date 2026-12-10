@@ -199,12 +199,14 @@ fn remdesk_pdu() -> impl Strategy<Value = RemdeskPdu> {
 }
 
 proptest! {
+    // oracle: property round-trip (every encodable packet decodes back to an equal packet)
     #[test]
     fn every_packet_round_trips(pdu in remdesk_pdu()) {
         let bytes = encode_vec(&pdu).unwrap();
         prop_assert_eq!(decode::<RemdeskPdu>(&bytes).unwrap(), pdu);
     }
 
+    // oracle: property (decoding never panics; the remdesk_decode fuzz target covers the same decoder)
     #[test]
     fn decoding_arbitrary_bytes_does_not_panic(bytes in proptest::collection::vec(any::<u8>(), 0..128)) {
         let _ = decode::<RemdeskPdu>(&bytes);

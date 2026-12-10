@@ -2090,10 +2090,10 @@ pub fn drawing_orders_decode(data: &[u8]) {
 
 /// Remote Assistance oracle ([MS-RA], [MS-RAI]).
 ///
-/// Feeds the input to the invitation parser, as text and as bytes, to the PassStub decryption,
+/// Feeds the input to the invitation parser, as text and as bytes, to the expert blob parser, to the PassStub decryption,
 /// to the channel PDU decoder, and to both channel processors after their handshakes started.
 pub fn remdesk_decode(data: &[u8]) {
-    use ironrdp_assistance::invitation::{Invitation, decrypt_pass_stub};
+    use ironrdp_assistance::invitation::{ExpertBlob, Invitation, decrypt_pass_stub};
     use ironrdp_assistance::remdesk::{
         RaErrorCode, RaProtocolVersion, RemdeskClient, RemdeskClientConfig, RemdeskClientHandler, RemdeskPdu,
         RemdeskServer, RemdeskServerHandler,
@@ -2101,8 +2101,9 @@ pub fn remdesk_decode(data: &[u8]) {
     use ironrdp_svc::SvcProcessor as _;
 
     let _ = Invitation::parse_bytes(data, Some("password"));
-    if let Ok(document) = core::str::from_utf8(data) {
-        let _ = Invitation::parse(document, None);
+    if let Ok(text) = core::str::from_utf8(data) {
+        let _ = Invitation::parse(text, None);
+        let _ = ExpertBlob::parse(text);
     }
     let _ = decrypt_pass_stub("password", data);
     let _ = ironrdp_core::decode::<RemdeskPdu>(data);

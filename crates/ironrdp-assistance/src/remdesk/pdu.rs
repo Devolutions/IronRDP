@@ -343,12 +343,6 @@ impl RemdeskPdu {
     }
 }
 
-impl From<CtlPdu> for RemdeskPdu {
-    fn from(ctl: CtlPdu) -> Self {
-        Self::Ctl(ctl)
-    }
-}
-
 impl Encode for RemdeskPdu {
     fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         ensure_size!(in: dst, size: self.size());
