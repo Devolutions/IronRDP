@@ -493,7 +493,12 @@ fn quantize_component_ccq(coefficients: &mut [i16], quant: &ComponentCodecQuant,
 /// - `coefficients`: current full-resolution DWT coefficients for this component, base-quantized; in
 ///   reduce-extrapolate mode they come out of the 12.4 conversion and the raised base quantization of
 ///   [`encode_first_pass`], which this crate doesn't expose on its own yet, so no caller in the repository drives an
-///   upgrade pass in that mode
+///   upgrade pass in that mode.
+///   The public functions can't recover them from a first pass either:
+///   [`decode_first_pass`] returns coefficients dequantized by the base quantization, and the function that quantizes
+///   them again isn't public.
+///   Whole-number coefficients from the public forward transform aren't the same values, and an upgrade that uses them
+///   can miss refinement bits
 /// - `prev_coefficients`: coefficients as reconstructed from the previous pass
 /// - `prev_prog_quant`: BitPos values from the previous pass
 /// - `curr_prog_quant`: BitPos values for this upgrade pass

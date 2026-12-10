@@ -296,13 +296,47 @@ fn no_tile_in_range_can_saturate_the_finest_quantization() {
     }
     let largest = reach.iter().copied().fold(0.0, f64::max);
 
-    // Stored at the finest quantization a coefficient is 64 times what it is at whole precision. The production
-    // transform floors at 1/16 in its lifting steps, so it differs from the real one by a few 1/16ths, far under the
-    // headroom asked for here.
+    // Stored at the finest quantization a coefficient is 64 times what it is at whole precision.
     let stored = largest * 128.0 * 64.0;
     assert!(largest < 3.6, "a coefficient reaches {largest} times the sample range");
     assert!(
         stored < f64::from(i16::MAX) - 1024.0,
         "a coefficient reaches {stored} at the finest quantization"
     );
+
+    // The production transform floors at 1/16 in its lifting steps and the real one doesn't, so run the encoder itself
+    // on the tile that reaches the most, -128 where the response of the largest coefficient is negative and 128
+    // elsewhere, and on its negation, instead of arguing that the difference is small.
+    let (worst, _) = reach.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap();
+    let tile: [i16; 4096] = core::array::from_fn(|position| {
+        let impulse: [i16; 4096] = core::array::from_fn(|index| i16::from(index == position));
+        if real_reduce_extrapolate_dwt(&impulse)[worst] < 0.0 {
+            -128
+        } else {
+            128
+        }
+    });
+    for (name, samples) in [("tile", tile), ("negation", tile.map(|sample| -sample))] {
+        let encoded = encode_reduce_extrapolate(&samples, &uniform_quant(0));
+        let wire_values = decode_reduce_extrapolate(&encoded, &uniform_quant(6));
+        let exact = real_reduce_extrapolate_dwt(&samples);
+        for (index, (wire, reference)) in wire_values.iter().zip(&exact).enumerate() {
+            assert!(
+                *wire != i16::MAX && *wire != i16::MIN,
+                "{name}: coefficient {index} is clipped"
+            );
+            // The floors cost a few units of the 1/64 scale, well under this bound.
+            let error = (f64::from(*wire) - reference * 64.0).abs();
+            assert!(
+                error < 16.0,
+                "{name}: coefficient {index} is {wire}, the exact transform times 64 gives {}",
+                reference * 64.0
+            );
+        }
+        assert!(
+            stored - 16.0 < f64::from(wire_values[worst].unsigned_abs()),
+            "{name}: the largest coefficient reaches only {}",
+            wire_values[worst]
+        );
+    }
 }
