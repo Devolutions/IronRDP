@@ -3733,7 +3733,7 @@ async fn rdpdr_static_channel_preserves_large_read_response_lengths() {
 }
 
 #[rstest::rstest]
-// oracle: reference rustls/rustls#3484 (AWS-LC prefers hybrid key exchange when the peer supports it).
+// oracle: reference rustls/rustls@caa8b108a545:rustls/src/crypto/aws_lc_rs/mod.rs (DEFAULT_KX_GROUPS).
 #[case::hybrid_peer(&[kx_group::X25519, kx_group::X25519MLKEM768], NamedGroup::X25519MLKEM768)]
 // oracle: spec RFC 8446 §4.2.8 (the server selects a key exchange group the client supports).
 #[case::classical_peer(&[kx_group::X25519], NamedGroup::X25519)]

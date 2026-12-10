@@ -23,6 +23,10 @@ pin or otherwise verify the presented certificate; accepting a host blindly disa
 TLS authentication. The native and stub backends return an error when this callback
 API is requested because they cannot safely provide it.
 
+With rustls 0.23.48 or later, the default `aws-lc-rs` client provider prefers `X25519MLKEM768`, a hybrid post-quantum key exchange group for TLS 1.3.
+Classical key exchange remains available for peers that do not support the hybrid group.
+This preference does not apply to `native-tls` or .NET `SslStream`, which use their platform TLS stacks.
+
 When the rustls backend is used, its crypto provider is selectable so downstream
 crates are not forced onto a specific one:
 
@@ -33,10 +37,6 @@ crates are not forced onto a specific one:
   `CryptoProvider` as the process default before opening a connection, otherwise
   building the client configuration panics. Use this to plug in a custom or pure-Rust
   provider.
-
-With rustls 0.23.48 or later and the default AWS-LC provider, TLS 1.3 prefers the hybrid post-quantum group `X25519MLKEM768`.
-Classical key exchange remains available for peers that do not support the hybrid group.
-This setting applies only to Rust-managed TLS, not to .NET connections made with `SslStream`.
 
 The rationale is two-fold:
 
