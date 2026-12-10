@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use ironrdp_async::FramedWrite as _;
 use ironrdp_core::{WriteBuf, decode, encode_vec};
-use ironrdp_pdu::gcc::ClientNetworkData;
+use ironrdp_pdu::gcc::{ClientCoreOptionalData, ClientEarlyCapabilityFlags, ClientNetworkData};
 use ironrdp_pdu::input::MousePdu;
 use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent};
 use ironrdp_pdu::input::mouse::PointerFlags;
@@ -196,6 +196,28 @@ where
         input,
         remote_capabilities,
         client_network_data,
+        ClientEarlyCapabilityFlags::empty(),
+    )
+    .await
+}
+
+/// Like [`play_client_with_network`], for a client that sets RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL in its Client Core
+/// Data, so the server offers it the graphics pipeline (MS-RDPEGFX 1.5.1).
+pub(super) async fn play_client_with_graphics_pipeline<S>(
+    framed: &mut TokioFramed<S>,
+    client_network_data: ClientNetworkData,
+) -> ClientActivation
+where
+    S: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static,
+{
+    start_client_connection_request(framed).await;
+    play_client_after_connection_request_with_network(
+        framed,
+        true,
+        &[],
+        None,
+        Some(client_network_data),
+        ClientEarlyCapabilityFlags::SUPPORT_DYN_VC_GFX_PROTOCOL,
     )
     .await
 }
@@ -223,9 +245,16 @@ pub(super) async fn play_client_after_connection_request<S>(
 where
     S: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static,
 {
-    play_client_after_connection_request_with_network(framed, desktop_resize_flag, input, remote_capabilities, None)
-        .await
-        .capabilities
+    play_client_after_connection_request_with_network(
+        framed,
+        desktop_resize_flag,
+        input,
+        remote_capabilities,
+        None,
+        ClientEarlyCapabilityFlags::empty(),
+    )
+    .await
+    .capabilities
 }
 
 async fn play_client_after_connection_request_with_network(
@@ -234,9 +263,23 @@ async fn play_client_after_connection_request_with_network(
     input: &[u8],
     remote_capabilities: Option<Vec<CapabilitySet>>,
     client_network_data: Option<ClientNetworkData>,
+    early_capability_flags: ClientEarlyCapabilityFlags,
 ) -> ClientActivation {
     let mut blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
     blocks.network = client_network_data;
+    if !early_capability_flags.is_empty() {
+        // earlyCapabilityFlags follows the optional fields before it on the wire (MS-RDPBCGR 2.2.1.3.2).
+        let optional = &blocks.core.optional_data;
+        blocks.core.optional_data = ClientCoreOptionalData {
+            post_beta2_color_depth: optional.post_beta2_color_depth,
+            client_product_id: optional.client_product_id,
+            serial_number: optional.serial_number,
+            high_color_depth: optional.high_color_depth,
+            supported_color_depths: optional.supported_color_depths,
+            early_capability_flags: Some(early_capability_flags),
+            ..ClientCoreOptionalData::default()
+        };
+    }
     blocks.core.desktop_width = CLIENT_SIZE.width;
     blocks.core.desktop_height = CLIENT_SIZE.height;
     let mut initial = WriteBuf::new();

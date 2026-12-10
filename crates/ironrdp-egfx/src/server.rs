@@ -3774,8 +3774,8 @@ fn encode_avc444_bitmap_stream(stream: &Avc444BitmapStream<'_>) -> Vec<u8> {
 /// these monitors: with none, it keeps its previous desktop size and scales or crops the new output into it.
 ///
 /// An output with no width or height gets no monitor: a monitor's right and bottom edges are inclusive
-/// (MS-RDPBCGR 2.2.1.3.6.1), so no monitor can cover an empty output, and one ending at -1 would be inverted. The
-/// specification sets no minimum output size.
+/// (MS-RDPBCGR 2.2.1.3.6.1), so no monitor can cover an empty output, and one ending at -1 would be inverted.
+/// [MS-RDPEGFX 2.2.2.14] bounds the output's width and height only above, at 32766.
 ///
 /// [MS-RDPEGFX 2.2.2.14]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/60c8841c-3288-473b-82c3-340e24f51f98
 fn primary_monitor(width: u16, height: u16) -> Vec<Monitor> {

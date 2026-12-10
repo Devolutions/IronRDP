@@ -35,7 +35,10 @@ pub enum DisplayUpdate {
     /// management commands (MS-RDPEDISP 1.3): a Reset Graphics PDU and new surfaces (MS-RDPEGFX 2.2.2.14).
     ///
     /// The server only takes the new size for its own encoders; nothing goes to the client, and the display session
-    /// goes on. Send it only once the pipeline's Reset Graphics PDU is queued, and only while the pipeline is ready.
+    /// goes on. Send it only once the pipeline's Reset Graphics PDU is queued.
+    ///
+    /// When the pipeline isn't ready, nothing would tell the client the new size, so the server handles it as a
+    /// [`Self::Resize`] instead.
     GraphicsResize(DesktopSize),
     Bitmap(BitmapUpdate),
     PointerPosition(PointerPositionAttribute),

@@ -1052,6 +1052,25 @@ pub fn pick_remotefx_entropy_coder(
     first
 }
 
+/// Whether the connection's graphics pipeline has finished its capability exchange, so it can carry frames and Reset
+/// Graphics PDUs.
+#[cfg(feature = "egfx")]
+fn graphics_pipeline_ready(display: &DisplayContext) -> ServerResult<bool> {
+    match display.gfx_handle.as_ref() {
+        Some(gfx_handle) => Ok(gfx_handle
+            .lock()
+            .map_err(|_| ServerError::reason("graphics server", "GfxServerHandle mutex poisoned"))?
+            .is_ready()),
+        None => Ok(false),
+    }
+}
+
+/// Without the `egfx` feature, a connection has no graphics pipeline.
+#[cfg(not(feature = "egfx"))]
+fn graphics_pipeline_ready(_display: &DisplayContext) -> ServerResult<bool> {
+    Ok(false)
+}
+
 /// Picks the RemoteFX codec, its codec id and entropy coder out of the client's
 /// [2.2.7.2.10.1.1] Bitmap Codec (TS_BITMAPCODEC) list.
 ///
@@ -4580,11 +4599,22 @@ impl RdpServer {
     async fn dispatch_display_update(
         stage: &ServerActiveStage,
         pipeline_ready: bool,
-        update: DisplayUpdate,
+        mut update: DisplayUpdate,
         writer: &mut impl FramedWrite,
         buffer: &mut Vec<u8>,
         mut encoder: UpdateEncoder,
     ) -> ServerResult<(ControlFlow<LoopExit>, UpdateEncoder)> {
+        if let DisplayUpdate::GraphicsResize(desktop_size) = update
+            && !pipeline_ready
+        {
+            // Only the pipeline's Reset Graphics PDU would tell the client about the new size, so the Demand Active
+            // PDU of a reactivation tells it instead.
+            warn!(
+                ?desktop_size,
+                "Graphics pipeline resize without a ready pipeline; reactivating at the new size instead"
+            );
+            update = DisplayUpdate::Resize(desktop_size);
+        }
         if let DisplayUpdate::Resize(desktop_size) = update {
             debug!(?desktop_size, "Display resize");
             encoder.set_desktop_size(desktop_size);
@@ -4602,13 +4632,6 @@ impl RdpServer {
         }
         if let DisplayUpdate::GraphicsResize(desktop_size) = update {
             debug!(?desktop_size, "Graphics pipeline resize");
-            if !pipeline_ready {
-                // Only the pipeline's Reset Graphics PDU tells the client about the new size; bitmaps go on at it.
-                warn!(
-                    ?desktop_size,
-                    "Graphics pipeline resize without a ready pipeline; the client keeps its desktop size"
-                );
-            }
             encoder.set_desktop_size(desktop_size);
             // Bitmaps the encoder kept are at the old size: comparing new ones with them would skip the pixels an
             // enlarged desktop exposes, and Refresh Rect would answer with stale pixels.
@@ -5406,13 +5429,7 @@ impl RdpServer {
                     EgfxServerMessage::SendMessages { messages } => {
                         // This event also carries other dynamic channels' messages, which draw nothing, so it only
                         // counts as drawing once the graphics pipeline can draw.
-                        conn.pipeline_drew |= match conn.display.gfx_handle.as_ref() {
-                            Some(gfx_handle) => gfx_handle
-                                .lock()
-                                .map_err(|_| ServerError::reason("graphics server", "GfxServerHandle mutex poisoned"))?
-                                .is_ready(),
-                            None => false,
-                        };
+                        conn.pipeline_drew |= graphics_pipeline_ready(&conn.display)?;
                         let egfx_channel_id = conn
                             .stage
                             .get_svc_processor::<dvc::DrdynvcServer>()
@@ -5609,19 +5626,9 @@ impl RdpServer {
                             if core::mem::take(&mut conn.pipeline_drew) {
                                 encoder.mark_framebuffer_outdated();
                             }
-                            #[cfg(feature = "egfx")]
+                            // Only a graphics resize needs to know, so other updates don't lock the pipeline.
                             let pipeline_ready = matches!(update, DisplayUpdate::GraphicsResize(_))
-                                && match conn.display.gfx_handle.as_ref() {
-                                Some(gfx_handle) => gfx_handle
-                                    .lock()
-                                    .map_err(|_| {
-                                        ServerError::reason("graphics server", "GfxServerHandle mutex poisoned")
-                                    })?
-                                    .is_ready(),
-                                None => false,
-                            };
-                            #[cfg(not(feature = "egfx"))]
-                            let pipeline_ready = false;
+                                && graphics_pipeline_ready(&conn.display)?;
                             let (state, enc) = Self::dispatch_display_update(
                                 &conn.stage,
                                 pipeline_ready,
