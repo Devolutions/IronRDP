@@ -18,8 +18,9 @@ use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_graphics::rdp6::BitmapStreamDecoder;
 use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_pdu::orders::{
-    AltSecOrder, Bounds, Brush, CacheBrush, ClientCacheLimits, DeltaRectangle, DrawingOrder, FastGlyph, FastIndex,
-    Glyph, GlyphIndex, OrderDecoder, PrimaryOrder, SCREEN_BITMAP_SURFACE, SecondaryOrder,
+    AltSecOrder, BITMAP_CACHE_WAITING_LIST_INDEX, Bounds, Brush, CacheBrush, ClientCacheLimits, DeltaRectangle,
+    DrawingOrder, FastGlyph, FastIndex, Glyph, GlyphIndex, OrderDecoder, PrimaryOrder, SCREEN_BITMAP_SURFACE,
+    SecondaryOrder,
 };
 use ironrdp_pdu::window::WindowingOrder;
 use tracing::{debug, trace, warn};
@@ -81,6 +82,8 @@ pub(crate) struct OrderRenderer {
     limits: ClientCacheLimits,
     planar: BitmapStreamDecoder,
     bitmaps: [Vec<Option<Surface>>; 3],
+    /// The last bitmap each cache received with CBR2_DO_NOT_CACHE, drawn from the waiting list index.
+    waiting_bitmaps: [Option<Surface>; 3],
     glyphs: Vec<Vec<Option<Glyph>>>,
     fragments: Vec<Option<Vec<u8>>>,
     mono_brushes: Vec<Option<[u8; 8]>>,
@@ -110,6 +113,7 @@ impl OrderRenderer {
             limits,
             planar: BitmapStreamDecoder::default(),
             bitmaps: limits.bitmap_cache_entries.map(slots),
+            waiting_bitmaps: Default::default(),
             glyphs: limits
                 .glyph_caches
                 .iter()
@@ -195,8 +199,11 @@ impl OrderRenderer {
                 }
                 self.delete_offscreen(create.id);
 
-                let limit = usize::from(self.limits.offscreen_cache.0) * 1024 * raster::BYTES_PER_PIXEL;
-                let size = usize::from(create.cx) * usize::from(create.cy) * raster::BYTES_PER_PIXEL;
+                // Checked, since the products overflow a 32-bit usize.
+                let limit = usize::from(self.limits.offscreen_cache.0).checked_mul(1024 * raster::BYTES_PER_PIXEL);
+                let size = usize::from(create.cx)
+                    .checked_mul(usize::from(create.cy))
+                    .and_then(|pixels| pixels.checked_mul(raster::BYTES_PER_PIXEL));
                 let Some(slot) = self.offscreen.get_mut(usize::from(create.id)) else {
                     warn!(
                         id = create.id,
@@ -204,7 +211,12 @@ impl OrderRenderer {
                     );
                     return;
                 };
-                if limit < self.offscreen_bytes + size {
+                let total = size.and_then(|size| self.offscreen_bytes.checked_add(size));
+                let (Some(limit), Some(size), Some(total)) = (limit, size, total) else {
+                    warn!(id = create.id, "Offscreen bitmap size overflows");
+                    return;
+                };
+                if limit < total {
                     warn!(id = create.id, "Offscreen bitmap exceeds the advertised cache size");
                     return;
                 }
@@ -230,7 +242,7 @@ impl OrderRenderer {
                     &bitmap.data,
                     u16::from(bitmap.width),
                     u16::from(bitmap.height),
-                    bitmap.bpp,
+                    self.bitmap_bpp(bitmap.bpp),
                     bitmap.compressed,
                     palette,
                     &mut self.planar,
@@ -239,9 +251,6 @@ impl OrderRenderer {
                 self.store_bitmap(bitmap.cache_id, bitmap.cache_index, surface);
             }
             SecondaryOrder::CacheBitmapV2(bitmap) => {
-                if bitmap.cache_index == ironrdp_pdu::orders::BITMAP_CACHE_WAITING_LIST_INDEX {
-                    return;
-                }
                 let pixels = usize::from(bitmap.width) * usize::from(bitmap.height);
                 if ClientCacheLimits::bitmap_cache_cell_pixels(bitmap.cache_id) < pixels {
                     warn!(
@@ -254,7 +263,7 @@ impl OrderRenderer {
                     &bitmap.data,
                     bitmap.width,
                     bitmap.height,
-                    bitmap.bpp,
+                    self.bitmap_bpp(bitmap.bpp),
                     bitmap.compressed,
                     palette,
                     &mut self.planar,
@@ -301,16 +310,28 @@ impl OrderRenderer {
         }
     }
 
+    /// Treats a cached bitmap of 16 bpp in a 15 bpp session as 15 bpp, like FreeRDP does.
+    fn bitmap_bpp(&self, bpp: u8) -> u8 {
+        if self.color_depth == 15 && bpp == 16 { 15 } else { bpp }
+    }
+
+    /// Stores a cached bitmap, or the waiting list bitmap ([MS-RDPEGDI] 2.2.2.2.1.2.3: CBR2_DO_NOT_CACHE places the
+    /// bitmap in the last entry of the cache).
+    ///
+    /// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
     fn store_bitmap(&mut self, cache_id: u8, cache_index: u16, surface: Option<Surface>) {
         let Some(surface) = surface else {
             warn!(cache_id, cache_index, "Undecodable cached bitmap");
             return;
         };
-        match self
-            .bitmaps
-            .get_mut(usize::from(cache_id))
-            .and_then(|cache| cache.get_mut(usize::from(cache_index)))
-        {
+        let slot = if cache_index == BITMAP_CACHE_WAITING_LIST_INDEX {
+            self.waiting_bitmaps.get_mut(usize::from(cache_id))
+        } else {
+            self.bitmaps
+                .get_mut(usize::from(cache_id))
+                .and_then(|cache| cache.get_mut(usize::from(cache_index)))
+        };
+        match slot {
             Some(slot) => *slot = Some(surface),
             None => warn!(cache_id, cache_index, "Bitmap cache index out of range"),
         }
@@ -401,11 +422,10 @@ impl OrderRenderer {
             },
         };
 
-        let target = match &mut offscreen {
-            Some((_, surface)) => Target::Offscreen(surface),
-            None => Target::Screen(image),
+        let result = match &mut offscreen {
+            Some((_, surface)) => self.draw_on(Target::Offscreen(surface), Some(image), format, palette, &clip, order),
+            None => self.draw_on(Target::Screen(image), None, format, palette, &clip, order),
         };
-        let result = self.draw_on(target, format, palette, &clip, order);
 
         if let Some((id, surface)) = offscreen {
             if let Some(slot) = self.offscreen.get_mut(usize::from(id)) {
@@ -418,9 +438,11 @@ impl OrderRenderer {
         }
     }
 
+    /// Draws a primary order on `target`; `screen` is the screen when `target` is an offscreen bitmap.
     fn draw_on(
         &mut self,
         target: Target<'_>,
+        screen: Option<&mut DecodedImage>,
         format: PixelFormat,
         palette: &[[u8; 3]; 256],
         clip: &Rect,
@@ -461,14 +483,14 @@ impl OrderRenderer {
             }
             PrimaryOrder::ScrBlt(o) => {
                 let dst = Rect::from_size(o.left, o.top, o.width, o.height);
-                screen_to_screen(target, format, clip, &[(dst, o.src_x, o.src_y)], o.rop)
+                scr_blt(target, screen, format, clip, &[(dst, o.src_x, o.src_y)], o.rop)
             }
             PrimaryOrder::MultiScrBlt(o) => {
                 let blits: Vec<_> = delta_rects(&o.rectangles)
                     .into_iter()
                     .map(|rect| (rect, o.src_x + rect.left - o.left, o.src_y + rect.top - o.top))
                     .collect();
-                screen_to_screen(target, format, clip, &blits, o.rop)
+                scr_blt(target, screen, format, clip, &blits, o.rop)
             }
             PrimaryOrder::MemBlt(o) => {
                 let dst = Rect::from_size(o.left, o.top, o.width, o.height);
@@ -546,6 +568,8 @@ impl OrderRenderer {
     ) -> SessionResult<Rect> {
         let surface = if cache_id == OFFSCREEN_SOURCE {
             self.offscreen.get(usize::from(cache_index)).and_then(Option::as_ref)
+        } else if cache_index == BITMAP_CACHE_WAITING_LIST_INDEX {
+            self.waiting_bitmaps.get(usize::from(cache_id)).and_then(Option::as_ref)
         } else {
             self.bitmaps
                 .get(usize::from(cache_id))
@@ -555,7 +579,7 @@ impl OrderRenderer {
         let Some(surface) = surface else {
             if cache_id == OFFSCREEN_SOURCE && self.target == Some(cache_index) {
                 // The source is the offscreen bitmap being drawn on.
-                return screen_to_screen(target, format, clip, &[(dst, src_x, src_y)], rop);
+                return screen_to_screen(target, format, clip, &[(dst, src_x, src_y)], pattern, rop);
             }
             warn!(cache_id, cache_index, "MemBlt source bitmap is not cached");
             return Ok(empty());
@@ -697,12 +721,59 @@ fn blit_rects(
     })
 }
 
-/// Copies within the target surface (ScrBlt), through a copy of the source pixels.
+/// Applies the blits of a ScrBlt or MultiScrBlt order, whose source is the screen even when an offscreen bitmap is the
+/// target, as in FreeRDP.
+///
+/// `screen` is the screen when the target is an offscreen bitmap, and `None` when the target is the screen.
+fn scr_blt(
+    target: Target<'_>,
+    screen: Option<&mut DecodedImage>,
+    format: PixelFormat,
+    clip: &Rect,
+    blits: &[(Rect, i32, i32)],
+    rop: u8,
+) -> SessionResult<Rect> {
+    let Some(image) = screen else {
+        return screen_to_screen(target, format, clip, blits, None, rop);
+    };
+
+    let screen = Rect::of_size(usize::from(image.width()), usize::from(image.height()));
+    let mut copies = Vec::with_capacity(blits.len());
+    for &(dst, src_x, src_y) in blits {
+        let src_rect = dst.offset(src_x - dst.left, src_y - dst.top).intersect(&screen);
+        let Some(extent) = to_inclusive(&src_rect).filter(|_| !src_rect.is_empty()) else {
+            continue;
+        };
+        // Copied with the software pointer erased.
+        let (copy, _) = image.draw_with_pointer(&extent, |data, width, height| {
+            Canvas { data, width, height }.copy_out(&src_rect)
+        })?;
+        copies.push((dst, src_x - src_rect.left, src_y - src_rect.top, copy));
+    }
+
+    let extent = copies
+        .iter()
+        .fold(empty(), |extent, (dst, ..)| extent.union(dst))
+        .intersect(clip);
+    with_canvas(target, &extent, |canvas| {
+        copies.iter().fold(empty(), |changed, (dst, x, y, copy)| {
+            let source = Source {
+                surface: copy,
+                x: *x,
+                y: *y,
+            };
+            changed.union(&raster::blit(canvas, format, *dst, clip, Some(&source), None, rop))
+        })
+    })
+}
+
+/// Copies within the target surface, through a copy of the source pixels.
 fn screen_to_screen(
     target: Target<'_>,
     format: PixelFormat,
     clip: &Rect,
     blits: &[(Rect, i32, i32)],
+    pattern: Option<&Pattern>,
     rop: u8,
 ) -> SessionResult<Rect> {
     // The pointer must be erased from the source area too.
@@ -723,7 +794,7 @@ fn screen_to_screen(
                 x: src_x - src_rect.left,
                 y: src_y - src_rect.top,
             };
-            changed.union(&raster::blit(canvas, format, dst, clip, Some(&source), None, rop))
+            changed.union(&raster::blit(canvas, format, dst, clip, Some(&source), pattern, rop))
         })
     })
 }
@@ -827,8 +898,9 @@ fn text_rect(left: i32, top: i32, right: i32, bottom: i32) -> Option<Rect> {
 impl<'a> TextOrder<'a> {
     fn from_glyph_index(order: &'a GlyphIndex) -> Self {
         let background = text_rect(order.bk_left, order.bk_top, order.bk_right, order.bk_bottom);
+        // A redundant opaque rectangle means a transparent background ([MS-RDPEGDI] 2.2.2.2.1.1.2.13).
         let opaque = if order.f_op_redundant != 0 {
-            background
+            None
         } else {
             text_rect(order.op_left, order.op_top, order.op_right, order.op_bottom)
         };
@@ -920,21 +992,28 @@ impl<'a> TextOrder<'a> {
     }
 }
 
-/// Reads a glyph position delta: one signed byte, or 0x80 and a little-endian 16-bit value.
+/// Reads a glyph distance ([MS-RDPEGDI] 2.2.2.2.1.1.2.13).
+///
+/// > If the distance is greater than 127 (0x7F), then the value 0x80 MUST be used, and the following two bytes will be
+/// > set to contain the actual distance formatted as an unsigned integer in little-endian order.
+///
+/// Like FreeRDP, any byte with its high bit set introduces the two-byte form.
+///
+/// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
 fn read_delta(data: &[u8], index: &mut usize) -> i32 {
     let Some(&first) = data.get(*index) else {
         return 0;
     };
     *index += 1;
-    if first == 0x80 {
+    if first & 0x80 != 0 {
         let value = match data.get(*index..*index + 2) {
-            Some(&[low, high]) => i32::from(i16::from_le_bytes([low, high])),
+            Some(&[low, high]) => i32::from(u16::from_le_bytes([low, high])),
             _ => 0,
         };
         *index += 2;
         value
     } else {
-        i32::from(i8::from_le_bytes([first]))
+        i32::from(first)
     }
 }
 
@@ -951,8 +1030,10 @@ fn lay_out_glyphs(
     layout: &mut Vec<(i32, i32, u8)>,
     allow_fragments: bool,
 ) {
-    let apply_delta = |delta: i32, position: &mut (i32, i32)| {
-        if text.fl_accel & SO_VERTICAL != 0 {
+    let vertical = text.fl_accel & SO_VERTICAL != 0;
+    // Moves along the text axis.
+    let advance = |delta: i32, position: &mut (i32, i32)| {
+        if vertical {
             position.1 = position.1.wrapping_add(delta);
         } else {
             position.0 = position.0.wrapping_add(delta);
@@ -980,7 +1061,7 @@ fn lay_out_glyphs(
                 };
                 index += 2;
                 if text.has_deltas() {
-                    apply_delta(read_delta(data, &mut index), position);
+                    advance(read_delta(data, &mut index), position);
                 }
                 match fragments.get(usize::from(fragment)).cloned().flatten() {
                     Some(bytes) => lay_out_glyphs(text, &bytes, glyph_cache, fragments, position, layout, false),
@@ -990,15 +1071,16 @@ fn lay_out_glyphs(
             glyph => {
                 index += 1;
                 if text.has_deltas() {
-                    apply_delta(read_delta(data, &mut index), position);
+                    advance(read_delta(data, &mut index), position);
                 }
                 layout.push((position.0, position.1, glyph));
                 if text.fl_accel & SO_CHAR_INC_EQUAL_BM_BASE != 0 {
                     if let Some(Some(cached)) = glyph_cache.get(usize::from(glyph)) {
-                        position.0 = position.0.wrapping_add(i32::from(cached.cx));
+                        let size = if vertical { cached.cy } else { cached.cx };
+                        advance(i32::from(size), position);
                     }
                 } else if text.ul_char_inc != 0 {
-                    position.0 = position.0.wrapping_add(i32::from(text.ul_char_inc));
+                    advance(i32::from(text.ul_char_inc), position);
                 }
             }
         }
