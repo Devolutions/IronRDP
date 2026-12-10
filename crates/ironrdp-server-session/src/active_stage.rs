@@ -15,12 +15,14 @@ use ironrdp_rdpemt::TunnelSubHeader;
 use ironrdp_svc::{StaticChannelId, StaticChannelSet, SvcMessage, SvcProcessor, SvcProcessorMessages};
 
 use crate::heartbeat::HeartbeatConfig;
+use crate::schedule::{LinkState, Schedule, TimerConfig};
 use crate::{KeyboardEvent, MouseEvent, ServerSessionResult, autodetect, fast_path, x224};
 
 /// Protocol state of one RDP server connection once its connection sequence has completed.
 pub struct ServerActiveStage {
     x224_processor: x224::Processor,
     fast_path_processor: fast_path::Processor,
+    schedule: Schedule,
 }
 
 /// Builder for [`ServerActiveStage`].
@@ -119,6 +121,7 @@ impl ServerActiveStageBuilder {
                 multitransport_response_success,
             }),
             fast_path_processor: fast_path::Processor::new(remote_app(rail, window_list), max_graphics_size),
+            schedule: Schedule::default(),
         }
     }
 }
@@ -205,6 +208,54 @@ impl ServerActiveStage {
         self.x224_processor.client_supports_heartbeat()
     }
 
+    /// Starts the periodic work in `config` from `now`, each timer first due one period later.
+    ///
+    /// Call it when the driver's loop for the connection starts.
+    /// A second call restarts the heartbeat, whose write counter belongs to the loop.
+    /// It keeps the deadline of a cookie rotation that is already running with the same period.
+    pub fn start_timers(&mut self, now: MonotonicInstant, link: LinkState, config: TimerConfig) {
+        let heartbeat_supported = self.client_supports_heartbeat();
+        self.schedule.start(now, link, config, heartbeat_supported);
+    }
+
+    /// The next instant at which [`handle_timeout`](Self::handle_timeout) should be called, or `None` when no timer
+    /// is waiting.
+    ///
+    /// It changes only after a call to `start_timers`, `handle_timeout` or `note_queue_idle`.
+    pub fn poll_timeout(&self) -> Option<MonotonicInstant> {
+        self.schedule.poll_timeout()
+    }
+
+    /// Runs the timers that are due at `now`, which the driver calls when `poll_timeout` has passed.
+    ///
+    /// INVARIANT: Every timer it ran is due again after `now`, so the next `poll_timeout` is later than `now`.
+    /// The exception is a heartbeat that skipped its tick because a write was queued, which has no deadline until
+    /// `note_queue_idle`.
+    /// Fails when a Heartbeat PDU cannot be encoded.
+    pub fn handle_timeout(
+        &mut self,
+        now: MonotonicInstant,
+        link: LinkState,
+    ) -> ServerSessionResult<Vec<ServerActiveStageOutput>> {
+        let due = self.schedule.expire(now, link);
+        let mut outputs = Vec::new();
+        if let Some(config) = due.heartbeat
+            && let Some(frame) = self.encode_heartbeat(&config)?
+        {
+            outputs.push(ServerActiveStageOutput::ResponseFrame(frame));
+        }
+        if due.cookie {
+            outputs.push(ServerActiveStageOutput::RotateAutoReconnectCookie);
+        }
+        Ok(outputs)
+    }
+
+    /// Tells the stage the driver's write queue has drained, which a heartbeat that skipped its tick for a queued
+    /// write waits for before it starts a full idle period.
+    pub fn note_queue_idle(&mut self, now: MonotonicInstant, writes: u64) {
+        self.schedule.note_queue_idle(now, writes);
+    }
+
     /// Encodes SVC messages for the channel of `C`, ready to send to the client.
     ///
     /// Fails when the client did not join that channel.
@@ -242,8 +293,9 @@ impl ServerActiveStage {
 
     /// Encodes the auto-detect requests due at an RTT probe tick, in the order they are sent.
     ///
+    /// The outputs are [`ServerActiveStageOutput::ResponseFrame`]s, as `handle_timeout` returns them.
     /// Returns nothing with auto-detect off or without a message channel.
-    pub fn drive_autodetect(&mut self, now: MonotonicInstant) -> ServerSessionResult<Vec<Vec<u8>>> {
+    pub fn drive_autodetect(&mut self, now: MonotonicInstant) -> ServerSessionResult<Vec<ServerActiveStageOutput>> {
         self.x224_processor.drive_autodetect(now)
     }
 
@@ -365,6 +417,13 @@ pub enum ServerActiveStageOutput {
     ///
     /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
     MultitransportFailed,
+    /// The Auto-Reconnect cookie ([MS-RDPBCGR] 2.2.4.2 Server Auto-Reconnect Packet) is due for rotation, at the
+    /// period of [`TimerConfig::cookie_rotation`].
+    ///
+    /// The driver holds the cookie state, so it does the rotation.
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+    RotateAutoReconnectCookie,
     Disconnect,
 }
 

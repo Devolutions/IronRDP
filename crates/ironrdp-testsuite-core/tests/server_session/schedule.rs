@@ -1,0 +1,292 @@
+//! When the session's timers are due, driven by a virtual clock.
+
+use core::time::Duration;
+
+use ironrdp_core::MonotonicInstant;
+use ironrdp_pdu::gcc::ClientEarlyCapabilityFlags;
+use ironrdp_server_session::heartbeat::HeartbeatConfig;
+use ironrdp_server_session::{LinkState, ServerActiveStage, ServerActiveStageOutput, TimerConfig};
+use ironrdp_svc::StaticChannelSet;
+use proptest::prelude::*;
+
+use super::builder;
+
+fn at(milliseconds: u64) -> MonotonicInstant {
+    MonotonicInstant::from_millis(milliseconds)
+}
+
+fn idle(writes: u64) -> LinkState {
+    LinkState::new(writes, true)
+}
+
+fn heartbeat_every(period_secs: u8) -> HeartbeatConfig {
+    HeartbeatConfig {
+        period_secs,
+        ..HeartbeatConfig::default()
+    }
+}
+
+/// A stage whose client advertised heartbeat support, with `config` started at time 0 and no writes made.
+fn started_stage(config: TimerConfig) -> ServerActiveStage {
+    let mut builder = builder(StaticChannelSet::new());
+    builder.client_early_capability_flags = ClientEarlyCapabilityFlags::SUPPORT_HEART_BEAT_PDU;
+    let mut stage = builder.build();
+    stage.start_timers(at(0), idle(0), config);
+    stage
+}
+
+/// How many of `outputs` are the Heartbeat PDU ([MS-RDPBCGR] 2.2.16.1) the stage encodes for a period of 5 seconds.
+/// Any other response frame is not counted, so a frame another timer produces can't be mistaken for a heartbeat.
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+fn heartbeats(stage: &ServerActiveStage, outputs: &[ServerActiveStageOutput]) -> usize {
+    let heartbeat = stage
+        .encode_heartbeat(&heartbeat_every(5))
+        .expect("encode")
+        .expect("a message channel and heartbeat support");
+    outputs
+        .iter()
+        .filter(|output| matches!(output, ServerActiveStageOutput::ResponseFrame(frame) if *frame == heartbeat))
+        .count()
+}
+
+// oracle: mutant reporting a deadline, a heartbeat or a cookie rotation for a stage whose timers were never started
+#[test]
+fn a_stage_with_no_timers_waits_for_nothing() {
+    let mut stage = builder(StaticChannelSet::new()).build();
+
+    assert_eq!(stage.poll_timeout(), None);
+    assert!(stage.handle_timeout(at(1_000_000), idle(0)).expect("handle").is_empty());
+}
+
+// oracle: spec MS-RDPBCGR §1.3.10 (the server sends Heartbeat PDUs at a regular cadence when no other data is sent)
+// oracle: mutant counting a heartbeat's own write as traffic, which skips every second heartbeat
+#[test]
+fn an_idle_connection_gets_a_heartbeat_each_period() {
+    let mut stage = started_stage(TimerConfig::default().with_heartbeat(heartbeat_every(5)));
+    assert_eq!(stage.poll_timeout(), Some(at(5_000)));
+
+    let outputs = stage.handle_timeout(at(5_000), idle(0)).expect("handle");
+    assert_eq!(heartbeats(&stage, &outputs), 1);
+    assert_eq!(stage.poll_timeout(), Some(at(10_000)));
+
+    // Only the heartbeat was written since.
+    let outputs = stage.handle_timeout(at(10_000), idle(1)).expect("handle");
+    assert_eq!(heartbeats(&stage, &outputs), 1);
+    assert_eq!(stage.poll_timeout(), Some(at(15_000)));
+}
+
+// oracle: spec MS-RDPBCGR §2.2.16.1 (a Heartbeat PDU SHOULD only be sent when no other PDUs were sent in the interval)
+#[test]
+fn traffic_in_the_interval_sends_no_heartbeat() {
+    let mut stage = started_stage(TimerConfig::default().with_heartbeat(heartbeat_every(5)));
+
+    let outputs = stage.handle_timeout(at(5_000), idle(3)).expect("handle");
+
+    assert_eq!(heartbeats(&stage, &outputs), 0);
+    assert_eq!(stage.poll_timeout(), Some(at(10_000)));
+}
+
+// oracle: mutant treating a tick that falls while a write is queued as an idle interval, or restarting the period at
+// the next tick instead of when the queue drains
+#[test]
+fn a_queued_write_defers_the_heartbeat_until_the_queue_drains() {
+    let mut stage = started_stage(TimerConfig::default().with_heartbeat(heartbeat_every(5)));
+
+    let outputs = stage
+        .handle_timeout(at(5_000), LinkState::new(0, false))
+        .expect("handle");
+    assert!(outputs.is_empty());
+    assert_eq!(stage.poll_timeout(), None, "no deadline while a write spans the tick");
+
+    // The write drained at 7 s after four writes: A full idle period starts there.
+    stage.note_queue_idle(at(7_000), 4);
+    assert_eq!(stage.poll_timeout(), Some(at(12_000)));
+
+    let outputs = stage.handle_timeout(at(12_000), idle(4)).expect("handle");
+    assert_eq!(heartbeats(&stage, &outputs), 1);
+}
+
+// oracle: mutant restarting the heartbeat period each time the queue is idle, which the driver reports on every pass
+// of its loop
+#[test]
+fn a_queue_that_is_idle_again_does_not_restart_a_running_heartbeat() {
+    let mut stage = started_stage(TimerConfig::default().with_heartbeat(heartbeat_every(5)));
+
+    stage.note_queue_idle(at(2_000), 0);
+
+    assert_eq!(stage.poll_timeout(), Some(at(5_000)));
+}
+
+// oracle: spec MS-RDPBCGR §2.2.1.3.2 (RNS_UD_CS_SUPPORT_HEARTBEAT_PDU: the client supports the Heartbeat PDU)
+// oracle: spec MS-RDPBCGR §1.3.10 (the server sends Heartbeat PDUs if the client and the server both support them)
+#[test]
+fn a_client_without_heartbeat_support_gets_no_heartbeat_timer() {
+    let mut stage = builder(StaticChannelSet::new()).build();
+    stage.start_timers(
+        at(0),
+        idle(0),
+        TimerConfig::default().with_heartbeat(heartbeat_every(5)),
+    );
+
+    assert_eq!(stage.poll_timeout(), None);
+}
+
+// oracle: mutant running a missed heartbeat tick for every period it missed, as a burst after a long stall
+#[test]
+fn ticks_missed_during_a_stall_are_skipped() {
+    let mut stage = started_stage(TimerConfig::default().with_heartbeat(heartbeat_every(5)));
+
+    let outputs = stage.handle_timeout(at(23_000), idle(0)).expect("handle");
+
+    assert_eq!(heartbeats(&stage, &outputs), 1);
+    assert_eq!(stage.poll_timeout(), Some(at(25_000)));
+}
+
+// oracle: mutant a heartbeat period of zero that is due at every call, which a driver that sleeps until the deadline
+// turns into a busy loop
+// oracle: mutant advertising a period of zero in the Heartbeat PDU while the timer runs once a second
+#[test]
+fn a_period_of_zero_seconds_counts_as_one() {
+    let mut stage = started_stage(TimerConfig::default().with_heartbeat(heartbeat_every(0)));
+    assert_eq!(stage.poll_timeout(), Some(at(1_000)));
+
+    let outputs = stage.handle_timeout(at(1_000), idle(0)).expect("handle");
+
+    let [ServerActiveStageOutput::ResponseFrame(frame)] = outputs.as_slice() else {
+        panic!("expected one heartbeat frame, got {outputs:?}");
+    };
+    assert_eq!(frame[frame.len() - 3], 1, "the period field");
+}
+
+// oracle: spec MS-RDPBCGR §2.2.16.1 (the Heartbeat PDU ends with a security header whose flags hold SEC_HEARTBEAT, then
+// reserved, period, count1 and count2)
+#[test]
+fn a_heartbeat_frame_ends_with_the_flag_and_the_configured_counts() {
+    let config = HeartbeatConfig {
+        period_secs: 5,
+        warning_count: 3,
+        reconnect_count: 7,
+    };
+    let mut stage = started_stage(TimerConfig::default().with_heartbeat(config));
+
+    let outputs = stage.handle_timeout(at(5_000), idle(0)).expect("handle");
+
+    let [ServerActiveStageOutput::ResponseFrame(frame)] = outputs.as_slice() else {
+        panic!("expected one heartbeat frame, got {outputs:?}");
+    };
+    // Basic Security Header: flags 0x4000 then flagsHi 0, both little-endian, then reserved, period, count1, count2.
+    assert_eq!(&frame[frame.len() - 8..], [0x00, 0x40, 0x00, 0x00, 0x00, 5, 3, 7]);
+}
+
+// oracle: mutant rotating the cookie at the start of the loop instead of one period after it, or on every call
+#[test]
+fn the_cookie_is_due_once_each_period() {
+    let mut stage = started_stage(TimerConfig::default().with_cookie_rotation(Duration::from_secs(3_600)));
+    assert_eq!(stage.poll_timeout(), Some(at(3_600_000)));
+
+    assert!(stage.handle_timeout(at(3_599_999), idle(0)).expect("handle").is_empty());
+
+    let outputs = stage.handle_timeout(at(3_600_000), idle(0)).expect("handle");
+    assert!(matches!(
+        outputs.as_slice(),
+        [ServerActiveStageOutput::RotateAutoReconnectCookie]
+    ));
+    assert_eq!(stage.poll_timeout(), Some(at(7_200_000)));
+}
+
+// oracle: mutant restarting the cookie period whenever the timers are started again, or keeping the heartbeat's old
+// deadline
+#[test]
+fn starting_the_timers_again_keeps_the_cookie_deadline_and_restarts_the_heartbeat() {
+    let both = || {
+        TimerConfig::default()
+            .with_heartbeat(heartbeat_every(5))
+            .with_cookie_rotation(Duration::from_secs(3_600))
+    };
+    let mut stage = started_stage(both());
+
+    // A loop that begins when the connection has run for 3,000 s, with 7 writes made.
+    stage.start_timers(at(3_000_000), idle(7), both());
+
+    assert_eq!(stage.poll_timeout(), Some(at(3_005_000)));
+    let outputs = stage.handle_timeout(at(3_600_000), idle(7)).expect("handle");
+    assert!(
+        outputs
+            .iter()
+            .any(|output| matches!(output, ServerActiveStageOutput::RotateAutoReconnectCookie)),
+        "{outputs:?}"
+    );
+}
+
+// oracle: mutant keeping the running cookie deadline when the timers are started again with another period
+#[test]
+fn starting_the_timers_with_another_cookie_period_arms_a_fresh_deadline() {
+    let mut stage = started_stage(TimerConfig::default().with_cookie_rotation(Duration::from_secs(3_600)));
+
+    stage.start_timers(
+        at(1_000_000),
+        idle(0),
+        TimerConfig::default().with_cookie_rotation(Duration::from_secs(600)),
+    );
+
+    assert_eq!(stage.poll_timeout(), Some(at(1_600_000)));
+}
+
+// oracle: mutant a cookie period under a second that is due at every call, which a driver that sleeps until the
+// deadline turns into a busy loop
+#[test]
+fn a_cookie_period_under_a_second_counts_as_a_second() {
+    let stage = started_stage(TimerConfig::default().with_cookie_rotation(Duration::from_millis(10)));
+
+    assert_eq!(stage.poll_timeout(), Some(at(1_000)));
+}
+
+// oracle: mutant reporting the later of the two deadlines, or the deadline of only one timer
+#[test]
+fn the_earliest_of_the_timers_is_the_deadline() {
+    let stage = started_stage(
+        TimerConfig::default()
+            .with_heartbeat(heartbeat_every(5))
+            .with_cookie_rotation(Duration::from_secs(2)),
+    );
+
+    assert_eq!(stage.poll_timeout(), Some(at(2_000)));
+}
+
+proptest! {
+    // oracle: mutant leaving a timer due at or before `now` after it ran, which a driver that sleeps until the deadline
+    // turns into a busy loop (the check `ironrdp-fuzzing` makes of the RDPEUDP connection)
+    #[test]
+    fn a_handled_timeout_leaves_every_deadline_after_now(
+        steps in prop::collection::vec((0u64..3_000, any::<bool>(), any::<bool>()), 1..200),
+    ) {
+        let mut stage = started_stage(
+            TimerConfig::default()
+                .with_heartbeat(heartbeat_every(1))
+                .with_cookie_rotation(Duration::from_secs(1)),
+        );
+
+        let (mut now, mut writes) = (0u64, 0u64);
+        for (advance, wrote, queue_idle) in steps {
+            now += advance;
+            if wrote {
+                writes += 1;
+            }
+
+            if stage.poll_timeout().is_some_and(|deadline| deadline <= at(now)) {
+                stage
+                    .handle_timeout(at(now), LinkState::new(writes, queue_idle))
+                    .expect("handle");
+                prop_assert!(
+                    stage.poll_timeout().is_none_or(|deadline| at(now) < deadline),
+                    "a timer is still due at {now} ms"
+                );
+            }
+            if queue_idle {
+                stage.note_queue_idle(at(now), writes);
+                prop_assert!(stage.poll_timeout().is_none_or(|deadline| at(now) < deadline));
+            }
+        }
+    }
+}

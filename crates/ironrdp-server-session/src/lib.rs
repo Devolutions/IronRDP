@@ -11,6 +11,7 @@ mod active_stage;
 mod ainput;
 mod fast_path;
 mod input;
+mod schedule;
 mod x224;
 
 use alloc::string::String;
@@ -22,6 +23,7 @@ pub use active_stage::{
 pub use ainput::AInputHandler;
 pub use fast_path::{MAX_FASTPATH_UPDATE_SIZE, UpdateFragmenter};
 pub use input::{KeyboardEvent, MouseButton, MouseEvent};
+pub use schedule::{LinkState, TimerConfig};
 pub use x224::encode_disconnect_provider_ultimatum;
 
 pub type ServerSessionResult<T> = Result<T, ServerSessionError>;

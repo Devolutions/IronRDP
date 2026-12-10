@@ -5,6 +5,7 @@ mod input;
 mod input_events;
 mod multitransport;
 mod refresh_rect;
+mod schedule;
 mod tunnel_autodetect;
 mod update_fragmenter;
 
