@@ -115,7 +115,7 @@ impl Downloads {
 
     pub fn available(&self) -> anyhow::Result<()> {
         let state = self.0.lock().unwrap();
-        anyhow::ensure!(state.enabled, "downloads are disabled; enable --downloads");
+        anyhow::ensure!(state.enabled, "downloads are disabled by --downloads=false");
         anyhow::ensure!(
             state.connection.device.is_some() && !state.connection.fenced && !state.stopping,
             "approved DL redirected drive is unavailable"
