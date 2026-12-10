@@ -113,6 +113,21 @@ fn check_nscodec_decode() {
     check!(nscodec_decode);
 }
 
+// The seed is a hand-built message packing a Filter-Updated and an Application-Removed order, not a crash reproduction.
+// oracle: property round-trip (every decoded order encodes and decodes back to an equal order); property (decoding
+// never panics)
+#[test]
+fn check_encomsp_decode() {
+    check!(encomsp_decode);
+}
+
+// The seed is a hand-built first-type invitation, not a crash reproduction.
+// oracle: property (decoding, invitation parsing, expert blob parsing and PassStub decryption never panic)
+#[test]
+fn check_remdesk_decode() {
+    check!(remdesk_decode);
+}
+
 // oracle: spec crates/ironrdp-fuzzing/src/oracles/mod.rs §rdpsnd_codec_decode (no panic for any accepted format; seeds built from the FFmpeg vectors in crates/ironrdp-testsuite-core/test_data/audio)
 #[test]
 fn check_rdpsnd_codec_decode() {

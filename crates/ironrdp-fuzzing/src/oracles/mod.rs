@@ -2022,6 +2022,43 @@ pub fn nscodec_decode(data: &[u8]) {
     }
 }
 
+/// Multiparty channel oracle ([MS-RDPEMC]).
+///
+/// Decodes the input as a channel message of packed orders and feeds it to the client and server
+/// processors; every order decoded must encode and decode back to an equal order.
+///
+/// [MS-RDPEMC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/
+pub fn encomsp_decode(data: &[u8]) {
+    use ironrdp_assistance::encomsp::client::{EncomspClient, EncomspClientHandler};
+    use ironrdp_assistance::encomsp::pdu::{ChangeParticipantControlLevelPdu, EncomspOrder, decode_orders};
+    use ironrdp_assistance::encomsp::server::{EncomspServer, EncomspServerHandler};
+    use ironrdp_svc::SvcProcessor as _;
+
+    if let Ok(orders) = decode_orders(data) {
+        for order in orders {
+            // A decoded order is never larger than the bytes it came from, so its ORDER_HDR Length fits.
+            let encoded = ironrdp_core::encode_vec(&order).expect("a decoded encomsp order must encode");
+            let decoded: EncomspOrder = ironrdp_core::decode(&encoded).expect("an encoded encomsp order must decode");
+            assert_eq!(decoded, order, "an encomsp order changed across encoding and decoding");
+        }
+    }
+
+    let _ = EncomspClient::new(Box::new(FuzzEncomspHandler)).process(data);
+    let _ = EncomspServer::new(Box::new(FuzzEncomspHandler)).process(data);
+    return;
+
+    #[derive(Debug)]
+    struct FuzzEncomspHandler;
+
+    impl EncomspClientHandler for FuzzEncomspHandler {}
+
+    impl EncomspServerHandler for FuzzEncomspHandler {
+        fn change_participant_control_level(&mut self, _pdu: ChangeParticipantControlLevelPdu) -> Vec<EncomspOrder> {
+            Vec::new()
+        }
+    }
+}
+
 /// Drawing order oracle ([MS-RDPEGDI] 2.2.2).
 ///
 /// The first byte picks the framing (slow-path or Fast-Path Orders update). The rest is an orders
@@ -2047,6 +2084,58 @@ pub fn drawing_orders_decode(data: &[u8]) {
         };
         if result.is_err() {
             decoder.reset();
+        }
+    }
+}
+
+/// Remote Assistance oracle ([MS-RA], [MS-RAI]).
+///
+/// Feeds the input to the invitation parser, as text and as bytes, to the expert blob parser, to the PassStub decryption,
+/// to the channel PDU decoder, and to both channel processors after their handshakes started.
+pub fn remdesk_decode(data: &[u8]) {
+    use ironrdp_assistance::invitation::{ExpertBlob, Invitation, decrypt_pass_stub};
+    use ironrdp_assistance::remdesk::{
+        RaErrorCode, RaProtocolVersion, RemdeskClient, RemdeskClientConfig, RemdeskClientHandler, RemdeskPdu,
+        RemdeskServer, RemdeskServerHandler,
+    };
+    use ironrdp_svc::SvcProcessor as _;
+
+    let _ = Invitation::parse_bytes(data, Some("password"));
+    if let Ok(text) = core::str::from_utf8(data) {
+        let _ = Invitation::parse(text, None);
+        let _ = ExpertBlob::parse(text);
+    }
+    let _ = decrypt_pass_stub("password", data);
+    let _ = ironrdp_core::decode::<RemdeskPdu>(data);
+
+    for version in [RaProtocolVersion::V1, RaProtocolVersion::V2] {
+        let config = RemdeskClientConfig {
+            version,
+            ra_connection_string: "connection".to_owned(),
+            expert_name: "expert".to_owned(),
+            encrypted_pass_stub: vec![0; 16],
+        };
+        let mut client = RemdeskClient::new(config, Box::new(FuzzRemdeskHandler));
+        let _ = client.start();
+        let _ = client.process(data);
+    }
+
+    let mut server = RemdeskServer::new(Box::new(FuzzRemdeskHandler));
+    let _ = server.start();
+    let _ = server.process(data);
+    return;
+
+    struct FuzzRemdeskHandler;
+
+    impl RemdeskClientHandler for FuzzRemdeskHandler {}
+
+    impl RemdeskServerHandler for FuzzRemdeskHandler {
+        fn authenticate(&mut self, _ra_connection_string: &str, _expert_blob: &str) -> RaErrorCode {
+            RaErrorCode::NO_ERROR
+        }
+
+        fn verify_password(&mut self, _expert_blob: &str, _encrypted_password: Option<&[u8]>) -> RaErrorCode {
+            RaErrorCode::NO_ERROR
         }
     }
 }
