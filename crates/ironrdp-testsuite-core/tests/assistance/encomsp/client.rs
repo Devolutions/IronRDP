@@ -1,5 +1,3 @@
-use std::sync::{Arc, Mutex};
-
 use ironrdp_assistance::encomsp::client::{EncomspClient, EncomspClientHandler, EncomspClientMessages};
 use ironrdp_assistance::encomsp::pdu::{
     ApplicationCreatedPdu, ApplicationFlags, ApplicationRemovedPdu, ChangeParticipantControlLevelPdu,
@@ -15,19 +13,7 @@ use ironrdp_svc::{StaticVirtualChannel, SvcProcessor as _};
 use super::{decoded, unicode};
 use crate::assistance::assert_show_protocol;
 
-/// Handler that records every notification, shared between clones.
-#[derive(Debug, Clone, Default)]
-struct Recorder(Arc<Mutex<Vec<EncomspOrder>>>);
-
-impl Recorder {
-    fn push(&self, order: impl Into<EncomspOrder>) {
-        self.0.lock().unwrap().push(order.into());
-    }
-
-    fn take(&self) -> Vec<EncomspOrder> {
-        core::mem::take(&mut *self.0.lock().unwrap())
-    }
-}
+type Recorder = crate::assistance::Recorder<EncomspOrder>;
 
 impl EncomspClientHandler for Recorder {
     fn filter_state_updated(&mut self, pdu: FilterStateUpdatedPdu) {

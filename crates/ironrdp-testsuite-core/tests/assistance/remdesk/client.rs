@@ -20,7 +20,7 @@ enum Event {
     OtherChannel(OtherChannelPacket),
 }
 
-type Recorder = super::Recorder<Event>;
+type Recorder = crate::assistance::Recorder<Event>;
 
 impl RemdeskClientHandler for Recorder {
     fn established(&mut self) {

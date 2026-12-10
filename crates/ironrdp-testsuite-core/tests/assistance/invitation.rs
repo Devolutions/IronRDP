@@ -1,6 +1,7 @@
 use ironrdp_assistance::invitation::{
     ConnectionString1, ConnectionString2, ExpertBlob, Invitation, InvitationError, InvitationKind, MachineAddress,
-    build_expert_blob, decrypt_pass_stub, encrypt_pass_stub, hex_decode, hex_encode, verify_encrypted_pass_stub,
+    WebSocketListener, build_expert_blob, decrypt_pass_stub, encrypt_pass_stub, hex_decode, hex_encode,
+    verify_encrypted_pass_stub,
 };
 use ironrdp_assistance::remdesk::RaProtocolVersion;
 use proptest::prelude::*;
@@ -18,7 +19,7 @@ fn address(host: &str, port: u16) -> MachineAddress {
     }
 }
 
-// oracle: FreeRDP TestCommonAssistance.c test_msrsc_incident_file_type1
+// oracle: reference FreeRDP TestCommonAssistance.c test_msrsc_incident_file_type1
 #[test]
 fn first_type_invitation_is_parsed() {
     let invitation = Invitation::parse(samples::INCIDENT_FILE_TYPE1, Some(TYPE1_PASSWORD)).unwrap();
@@ -50,7 +51,7 @@ fn first_type_invitation_is_parsed() {
     assert_eq!(invitation.ra_connection_string(), invitation.rc_ticket.as_deref());
 }
 
-// oracle: FreeRDP TestCommonAssistance.c (TEST_MSRC_INCIDENT_PASSWORD_TYPE1_ENC)
+// oracle: reference FreeRDP TestCommonAssistance.c (TEST_MSRC_INCIDENT_PASSWORD_TYPE1_ENC)
 #[test]
 fn first_type_pass_stub_encrypts_as_freerdp_does() {
     let invitation = Invitation::parse(samples::INCIDENT_FILE_TYPE1, None).unwrap();
@@ -60,7 +61,7 @@ fn first_type_pass_stub_encrypts_as_freerdp_does() {
     );
 }
 
-// oracle: FreeRDP TestCommonAssistance.c test_msrsc_incident_file_type2 and its decrypted connection string 2 comment
+// oracle: reference FreeRDP TestCommonAssistance.c test_msrsc_incident_file_type2 and its decrypted connection string 2 comment
 #[test]
 fn second_type_invitation_is_decrypted_and_parsed() {
     let invitation = Invitation::parse(samples::INCIDENT_FILE_TYPE2, Some(TYPE2_PASSWORD)).unwrap();
@@ -97,7 +98,7 @@ fn second_type_invitation_is_decrypted_and_parsed() {
     );
 }
 
-// oracle: FreeRDP TestCommonAssistance.c (connectionstr3, connectionpwd3_enc)
+// oracle: reference FreeRDP TestCommonAssistance.c (connectionstr3, connectionpwd3_enc)
 #[test]
 fn long_second_type_invitation_is_decrypted() {
     let invitation = Invitation::parse(samples::INCIDENT_FILE_TYPE2_LONG, Some(TYPE2_LONG_PASSWORD)).unwrap();
@@ -117,7 +118,7 @@ fn long_second_type_invitation_is_decrypted() {
     );
 }
 
-// oracle: FreeRDP TestCommonAssistance.c test_msrsc_incident_file_type2 (connectionstr2, no PassStub)
+// oracle: reference FreeRDP TestCommonAssistance.c test_msrsc_incident_file_type2 (connectionstr2, no PassStub)
 #[test]
 fn bare_connection_string_2_is_parsed() {
     let invitation = Invitation::parse(samples::CONNECTION_STRING2, None).unwrap();
@@ -146,7 +147,7 @@ fn bare_connection_string_2_is_parsed() {
     assert_eq!(invitation.ra_connection_string(), Some(samples::CONNECTION_STRING2));
 }
 
-// oracle: FreeRDP TestCommonAssistance.c fail_tests
+// oracle: reference FreeRDP TestCommonAssistance.c fail_tests
 #[test]
 fn freerdp_failure_samples_are_rejected() {
     for sample in samples::FAIL_TESTS {
@@ -229,7 +230,7 @@ fn many_unterminated_references_are_kept_as_written() {
     assert_eq!(invitation.pass_stub, Some("&".repeat(100_001)));
 }
 
-// oracle: FreeRDP freerdp_assistance_parse_uploadinfo (PassStub "&amp;" unescaping)
+// oracle: reference FreeRDP freerdp_assistance_parse_uploadinfo (PassStub "&amp;" unescaping)
 #[test]
 fn escaped_pass_stub_is_unescaped() {
     let document = r#"<UPLOADINFO TYPE="Escalated"><UPLOADDATA RCTICKET="65538,1,host:3389,*,ID,*,*,KH" PassStub="a&amp;b&lt;c&#x41;" /></UPLOADINFO>"#;
@@ -238,6 +239,10 @@ fn escaped_pass_stub_is_unescaped() {
     assert_eq!(invitation.dt_start, None);
 }
 
+// oracle: reference FreeRDP freerdp_assistance_parse_uploadinfo (UPLOADINFO TYPE="Escalated", UPLOADDATA and RCTICKET
+// required) and spec MS-RAI §2.2.2 (connection string 2 A node and ID, 16-bit port); mutant guard against accepting
+// malformed XML, a non-numeric DtStart, an LHTICKET that is not hex or does not decrypt, and a document without either
+// root, whose error kinds no source decides
 #[rstest]
 #[case::wrong_upload_type(
     r#"<UPLOADINFO TYPE="Other"><UPLOADDATA RCTICKET="65538,1,h:1,*,I,*,*,K"/></UPLOADINFO>"#,
@@ -289,7 +294,7 @@ fn malformed_invitation_is_rejected(#[case] document: &str, #[case] error: Invit
     assert_eq!(Invitation::parse(document, Some("password")), Err(error));
 }
 
-// oracle: FreeRDP freerdp_assistance_parse_connection_string1
+// oracle: reference FreeRDP freerdp_assistance_parse_connection_string1
 #[rstest]
 #[case::too_few_fields("65538,1,h:1,*,I,*,*")]
 #[case::too_many_fields("65538,1,h:1,*,I,*,*,K,X")]
@@ -305,7 +310,7 @@ fn malformed_connection_string_1_is_rejected(#[case] value: &str) {
     ));
 }
 
-// oracle: FreeRDP freerdp_assistance_parse_address_list (empty entries skipped); mutant guard against splitting an IPv6
+// oracle: reference FreeRDP freerdp_assistance_parse_address_list (empty entries skipped); mutant guard against splitting an IPv6
 // host at its first colon, as FreeRDP does
 #[test]
 fn connection_string_1_skips_empty_addresses_and_splits_at_the_last_colon() {
@@ -326,11 +331,32 @@ fn connection_string_2_separates_tcp_and_websocket_listeners() {
     assert_eq!(parsed.key_hash.as_deref(), Some("k"));
     assert_eq!(parsed.key_hash2, None);
     assert_eq!(parsed.addresses, [address("a", 10)]);
-    assert_eq!(parsed.websocket_uris, ["wss://b/ra", "wss://c/ra"]);
+    assert_eq!(
+        parsed.websocket_listeners,
+        [
+            websocket_listener(Some("b"), "wss://b/ra"),
+            websocket_listener(Some("c"), "wss://c/ra")
+        ]
+    );
 
     let invitation = Invitation::parse(r#"<E><A ID='i'/><C><T><L N="b" U="wss://b/ra"/></T></C></E>"#, None).unwrap();
     assert!(invitation.addresses.is_empty());
-    assert_eq!(invitation.websocket_uris, ["wss://b/ra"]);
+    assert_eq!(
+        invitation.websocket_listeners,
+        [websocket_listener(Some("b"), "wss://b/ra")]
+    );
+
+    let parsed = ConnectionString2::parse(r#"<E><A ID='i'/><C><T><L U="wss://d/ra"/></T></C></E>"#).unwrap();
+    assert_eq!(parsed.websocket_listeners, [websocket_listener(None, "wss://d/ra")]);
+
+    return;
+
+    fn websocket_listener(host: Option<&str>, uri: &str) -> WebSocketListener {
+        WebSocketListener {
+            host: host.map(str::to_owned),
+            uri: uri.to_owned(),
+        }
+    }
 }
 
 // oracle: spec MS-RAI §2.2.2 (a TCP listener gives its port in P)
@@ -354,7 +380,7 @@ fn specification_expert_blob_is_parsed() {
     );
 }
 
-// oracle: FreeRDP freerdp_assistance_construct_expert_blob
+// oracle: reference FreeRDP freerdp_assistance_construct_expert_blob
 #[test]
 fn expert_blob_is_built_as_freerdp_does() {
     assert_eq!(build_expert_blob("John", "ABCD"), "9;NAME=John9;PASS=ABCD");
@@ -383,7 +409,7 @@ fn hex_round_trips_and_rejects_bad_digits() {
     assert_eq!(hex_decode("0g"), Err(InvitationError::InvalidHex));
 }
 
-// oracle: RC4 is its own inverse; FreeRDP freerdp_assistance_encrypt_pass_stub layout
+// oracle: property round-trip (RC4 is its own inverse); reference FreeRDP freerdp_assistance_encrypt_pass_stub (layout)
 #[test]
 fn encrypted_pass_stub_decrypts_and_verifies() {
     assert_eq!(

@@ -30,7 +30,7 @@ enum Event {
 /// Handler that records requests and answers them with fixed verdicts.
 #[derive(Clone, Default)]
 struct Judge {
-    events: super::Recorder<Event>,
+    events: crate::assistance::Recorder<Event>,
     verdict: Option<RaErrorCode>,
 }
 
@@ -433,12 +433,12 @@ fn run_session(document: &str, password: &'static str, expert_password: &str) ->
         connection_string: invitation.ra_connection_string().unwrap().to_owned(),
     }));
     let config = RemdeskClientConfig::from_invitation(&invitation, expert_password, "Expert".to_owned()).unwrap();
-    let mut client = RemdeskClient::new(config, Box::new(super::Recorder::<()>::default()));
+    let mut client = RemdeskClient::new(config, Box::new(crate::assistance::Recorder::<()>::default()));
     exchange(&mut server, &mut client);
     (server, client)
 }
 
-impl ironrdp_assistance::remdesk::RemdeskClientHandler for super::Recorder<()> {}
+impl ironrdp_assistance::remdesk::RemdeskClientHandler for crate::assistance::Recorder<()> {}
 
 // oracle: spec MS-RA §3.3.5, §3.4.5 driven end to end with FreeRDP's sample invitation
 #[test]

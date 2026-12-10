@@ -3,6 +3,8 @@ mod invitation;
 mod remdesk;
 mod samples;
 
+use std::sync::{Arc, Mutex};
+
 use ironrdp_core::decode;
 use ironrdp_pdu::rdp::vc::{ChannelControlFlags, ChannelPduHeader};
 use ironrdp_svc::{StaticVirtualChannel, SvcMessage};
@@ -16,6 +18,26 @@ fn assert_show_protocol(messages: Vec<SvcMessage>) -> usize {
         assert!(header.flags.contains(ChannelControlFlags::FLAG_SHOW_PROTOCOL));
     }
     chunks.len()
+}
+
+/// Handler that records every event it receives, shared between clones.
+#[derive(Debug, Clone)]
+struct Recorder<T>(Arc<Mutex<Vec<T>>>);
+
+impl<T> Default for Recorder<T> {
+    fn default() -> Self {
+        Self(Arc::default())
+    }
+}
+
+impl<T> Recorder<T> {
+    fn push(&self, value: impl Into<T>) {
+        self.0.lock().unwrap().push(value.into());
+    }
+
+    fn take(&self) -> Vec<T> {
+        core::mem::take(&mut *self.0.lock().unwrap())
+    }
 }
 
 /// FreeRDP's sample invitation password for [`samples::INCIDENT_FILE_TYPE1`].

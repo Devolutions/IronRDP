@@ -1,5 +1,3 @@
-use std::sync::{Arc, Mutex};
-
 use ironrdp_assistance::encomsp::pdu::{
     ChangeParticipantControlLevelPdu, ControlLevelFlags, EncomspOrder, FilterFlags, FilterStateUpdatedPdu,
     GraphicsStreamPausedPdu, OrderBatch, ParticipantCreatedPdu, ParticipantFlags, ShowWindowPdu, UnknownOrder,
@@ -12,15 +10,8 @@ use ironrdp_svc::SvcProcessor as _;
 use super::{decoded, unicode};
 use crate::assistance::assert_show_protocol;
 
-/// Handler that records every request and grants control level changes, shared between clones.
-#[derive(Debug, Clone, Default)]
-struct Recorder(Arc<Mutex<Vec<EncomspOrder>>>);
-
-impl Recorder {
-    fn take(&self) -> Vec<EncomspOrder> {
-        core::mem::take(&mut *self.0.lock().unwrap())
-    }
-}
+/// Handler that records every request and grants control level changes.
+type Recorder = crate::assistance::Recorder<EncomspOrder>;
 
 fn granted(pdu: ChangeParticipantControlLevelPdu) -> ParticipantCreatedPdu {
     let mut flags = ParticipantFlags::empty();
@@ -40,12 +31,12 @@ fn granted(pdu: ChangeParticipantControlLevelPdu) -> ParticipantCreatedPdu {
 
 impl EncomspServerHandler for Recorder {
     fn change_participant_control_level(&mut self, pdu: ChangeParticipantControlLevelPdu) -> Vec<EncomspOrder> {
-        self.0.lock().unwrap().push(pdu.into());
+        self.push(pdu);
         vec![granted(pdu).into()]
     }
 
     fn show_window(&mut self, pdu: ShowWindowPdu) -> Vec<EncomspOrder> {
-        self.0.lock().unwrap().push(pdu.into());
+        self.push(pdu);
         Vec::new()
     }
 }

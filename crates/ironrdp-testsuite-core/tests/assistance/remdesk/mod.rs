@@ -2,8 +2,6 @@ mod client;
 mod pdu;
 mod server;
 
-use std::sync::{Arc, Mutex};
-
 use ironrdp_assistance::remdesk::RemdeskPdu;
 use ironrdp_assistance::remdesk::pdu::CtlPdu;
 use ironrdp_core::{decode, encode_vec};
@@ -50,24 +48,4 @@ fn decoded_ctl(messages: Vec<SvcMessage>) -> Vec<CtlPdu> {
             RemdeskPdu::Other(packet) => panic!("unexpected packet for channel {}", packet.channel_name),
         })
         .collect()
-}
-
-/// Handler that records every event it receives, shared between clones.
-#[derive(Clone)]
-struct Recorder<T>(Arc<Mutex<Vec<T>>>);
-
-impl<T> Default for Recorder<T> {
-    fn default() -> Self {
-        Self(Arc::default())
-    }
-}
-
-impl<T> Recorder<T> {
-    fn push(&self, value: T) {
-        self.0.lock().unwrap().push(value);
-    }
-
-    fn take(&self) -> Vec<T> {
-        core::mem::take(&mut *self.0.lock().unwrap())
-    }
 }

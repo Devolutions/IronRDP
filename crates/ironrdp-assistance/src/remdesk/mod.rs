@@ -2,6 +2,8 @@
 //!
 //! [MS-RA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-ra/
 
+use alloc::vec::Vec;
+
 use ironrdp_core::{DecodeErrorKind, decode};
 use ironrdp_pdu::gcc::ChannelName;
 use ironrdp_pdu::{PduResult, decode_err};
@@ -46,4 +48,28 @@ fn decode_packet(payload: &[u8]) -> PduResult<Option<RemdeskPdu>> {
         }
         Err(error) => Err(decode_err!(error)),
     }
+}
+
+/// One end of the channel, as [`process_packet`] drives it.
+trait Endpoint {
+    /// Handles a control message and returns the replies to send.
+    fn on_ctl(&mut self, ctl: pdu::CtlPdu) -> Vec<pdu::CtlPdu>;
+
+    /// Hands a packet of another Remote Assistance channel to the handler.
+    fn on_other(&mut self, packet: &pdu::OtherChannelPacket);
+}
+
+/// Processes a packet the peer sent, as both ends do.
+fn process_packet(endpoint: &mut impl Endpoint, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
+    let Some(pdu) = decode_packet(payload)? else {
+        return Ok(Vec::new());
+    };
+    let responses = match pdu {
+        RemdeskPdu::Ctl(ctl) => endpoint.on_ctl(ctl),
+        RemdeskPdu::Other(packet) => {
+            endpoint.on_other(&packet);
+            Vec::new()
+        }
+    };
+    Ok(responses.into_iter().map(ctl_message).collect())
 }

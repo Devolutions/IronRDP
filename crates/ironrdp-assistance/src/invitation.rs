@@ -83,6 +83,20 @@ pub struct MachineAddress {
     pub port: u16,
 }
 
+/// WebSocket listener of the novice's machine, from a connection string 2.
+///
+/// The listener gives its full URI in `U` instead of a port in `P`, and still includes the server name `N`
+/// ([MS-RAI] 2.2.2).
+///
+/// [MS-RAI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rai/
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WebSocketListener {
+    /// Server name (`N`), when the listener gives one.
+    pub host: Option<String>,
+    /// Full URI (`U`).
+    pub uri: String,
+}
+
 /// Kind of document an [`Invitation`] was parsed from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InvitationKind {
@@ -126,8 +140,8 @@ pub struct Invitation {
     pub ra_specific_params2: Option<String>,
     /// Addresses of the novice's machine, in the order listed.
     pub addresses: Vec<MachineAddress>,
-    /// WebSocket listener URIs of a connection string 2, in the order listed.
-    pub websocket_uris: Vec<String>,
+    /// WebSocket listeners of a connection string 2, in the order listed.
+    pub websocket_listeners: Vec<WebSocketListener>,
 }
 
 impl fmt::Debug for Invitation {
@@ -143,7 +157,7 @@ impl fmt::Debug for Invitation {
             .field("ra_specific_params", &self.ra_specific_params)
             .field("ra_specific_params2", &self.ra_specific_params2)
             .field("addresses", &self.addresses)
-            .field("websocket_uris", &self.websocket_uris)
+            .field("websocket_listeners", &self.websocket_listeners)
             .finish_non_exhaustive()
     }
 }
@@ -160,17 +174,21 @@ impl Invitation {
         }
 
         let e = find_element(document, "E")?.ok_or(InvitationError::MissingElement("UPLOADINFO"))?;
-        let connection_string2 = e.raw.to_owned();
+        let mut invitation = Self::empty(InvitationKind::ConnectionString2);
+        invitation.set_connection_string2(e.raw.to_owned())?;
+        Ok(invitation)
+    }
+
+    /// Parses `connection_string2` and fills in the fields it gives.
+    fn set_connection_string2(&mut self, connection_string2: String) -> InvitationResult<()> {
         let parsed = ConnectionString2::parse(&connection_string2)?;
-        Ok(Self {
-            connection_string2: Some(connection_string2),
-            ra_session_id: parsed.session_id,
-            ra_specific_params: parsed.key_hash,
-            ra_specific_params2: parsed.key_hash2,
-            addresses: parsed.addresses,
-            websocket_uris: parsed.websocket_uris,
-            ..Self::empty(InvitationKind::ConnectionString2)
-        })
+        self.connection_string2 = Some(connection_string2);
+        self.ra_session_id = parsed.session_id;
+        self.ra_specific_params = parsed.key_hash;
+        self.ra_specific_params2 = parsed.key_hash2;
+        self.addresses = parsed.addresses;
+        self.websocket_listeners = parsed.websocket_listeners;
+        Ok(())
     }
 
     /// An invitation of `kind` whose other fields are empty, for the parsers to fill in.
@@ -190,7 +208,7 @@ impl Invitation {
             ra_specific_params: None,
             ra_specific_params2: None,
             addresses: Vec::new(),
-            websocket_uris: Vec::new(),
+            websocket_listeners: Vec::new(),
         }
     }
 
@@ -248,13 +266,7 @@ impl Invitation {
         if let Some(lh_ticket) = &invitation.lh_ticket {
             let password = password.ok_or(InvitationError::PasswordRequired)?;
             let connection_string2 = decrypt_lh_ticket(password, &hex_decode(lh_ticket)?)?;
-            let parsed = ConnectionString2::parse(&connection_string2)?;
-            invitation.connection_string2 = Some(connection_string2);
-            invitation.ra_session_id = parsed.session_id;
-            invitation.ra_specific_params = parsed.key_hash;
-            invitation.ra_specific_params2 = parsed.key_hash2;
-            invitation.addresses = parsed.addresses;
-            invitation.websocket_uris = parsed.websocket_uris;
+            invitation.set_connection_string2(connection_string2)?;
         } else {
             let rc_ticket = invitation
                 .rc_ticket
@@ -369,8 +381,8 @@ pub struct ConnectionString2 {
     pub key_hash2: Option<String>,
     /// Server name (`N`) and port (`P`) of every TCP listener (`L` node without `U`), in document order.
     pub addresses: Vec<MachineAddress>,
-    /// `U` of every WebSocket listener (`L` node with `U`), in document order.
-    pub websocket_uris: Vec<String>,
+    /// Every WebSocket listener (`L` node with `U`), in document order.
+    pub websocket_listeners: Vec<WebSocketListener>,
 }
 
 impl ConnectionString2 {
@@ -387,7 +399,7 @@ impl ConnectionString2 {
             .to_owned();
 
         let mut addresses = Vec::new();
-        let mut websocket_uris = Vec::new();
+        let mut websocket_listeners = Vec::new();
         for c in elements(e_content, "C") {
             for t in elements(c?.content.unwrap_or_default(), "T") {
                 let t = t?;
@@ -404,7 +416,10 @@ impl ConnectionString2 {
                     let non_empty = |name| attribute(&l_attributes, name).filter(|value| !value.is_empty());
                     // A WebSocket listener gives its full URI in `U` instead of a port in `P` ([MS-RAI] 2.2.2).
                     if let Some(uri) = non_empty("U") {
-                        websocket_uris.push(uri.to_owned());
+                        websocket_listeners.push(WebSocketListener {
+                            host: non_empty("N").map(str::to_owned),
+                            uri: uri.to_owned(),
+                        });
                     } else if let Some(host) = non_empty("N") {
                         let port = match attribute(&l_attributes, "P") {
                             Some(port) => parse_port(port)?,
@@ -427,7 +442,7 @@ impl ConnectionString2 {
             key_hash: attribute(&a_attributes, "KH").map(str::to_owned),
             key_hash2: attribute(&a_attributes, "KH2").map(str::to_owned),
             addresses,
-            websocket_uris,
+            websocket_listeners,
         })
     }
 }

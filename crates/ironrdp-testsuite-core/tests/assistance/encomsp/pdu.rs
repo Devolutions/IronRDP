@@ -275,11 +275,13 @@ fn change_participant_control_level_matches_spec_capture() {
     );
 }
 
-// oracle: spec MS-RDPEMC §4.1.9 (Request Control Level Change Response capture)
+// oracle: spec MS-RDPEMC §4.1.9 (Request Control Level Change Response capture bytes); reference FreeRDP
+// encomsp_main.c (ParticipantId read and written with Stream_Read_UINT32 and Stream_Write_UINT32, little-endian)
 #[test]
 fn change_participant_control_level_response_matches_spec_capture() {
     // The capture shows ParticipantId as the bytes 00 00 00 01 and annotates it "ParticipantId = 1".
-    // Read little-endian like every other field, those bytes are 0x01000000.
+    // The bytes are authoritative: every other multi-byte field of the captures (Type, Length, Flags) is little-endian,
+    // and FreeRDP reads this field little-endian, so the bytes are 0x01000000 and the annotation is wrong.
     assert_wire(
         ChangeParticipantControlLevelResponsePdu {
             flags: ControlLevelFlags::REQUEST_VIEW | ControlLevelFlags::REQUEST_INTERACT,

@@ -24,8 +24,8 @@ use ironrdp_pdu::gcc::{ChannelName, ChannelOptions};
 use ironrdp_svc::{SvcClientProcessor, SvcMessage, SvcProcessor, SvcProcessorMessages};
 use tracing::{debug, warn};
 
-use super::pdu::{CtlPdu, OtherChannelPacket, RaErrorCode, RaProtocolVersion, RemdeskPdu, VersionInfo};
-use super::{CHANNEL_NAME, ctl_message, decode_packet};
+use super::pdu::{CtlPdu, OtherChannelPacket, RaErrorCode, RaProtocolVersion, VersionInfo};
+use super::{CHANNEL_NAME, Endpoint, ctl_message, process_packet};
 use crate::CHANNEL_OPTIONS;
 use crate::invitation::{Invitation, InvitationError, InvitationResult, build_expert_blob, hex_encode};
 
@@ -293,17 +293,17 @@ impl SvcProcessor for RemdeskClient {
     }
 
     fn process(&mut self, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
-        let Some(pdu) = decode_packet(payload)? else {
-            return Ok(Vec::new());
-        };
-        let responses = match pdu {
-            RemdeskPdu::Ctl(ctl) => self.process_ctl(ctl),
-            RemdeskPdu::Other(packet) => {
-                self.handler.other_channel_packet(&packet);
-                Vec::new()
-            }
-        };
-        Ok(responses.into_iter().map(ctl_message).collect())
+        process_packet(self, payload)
+    }
+}
+
+impl Endpoint for RemdeskClient {
+    fn on_ctl(&mut self, ctl: CtlPdu) -> Vec<CtlPdu> {
+        self.process_ctl(ctl)
+    }
+
+    fn on_other(&mut self, packet: &OtherChannelPacket) {
+        self.handler.other_channel_packet(packet);
     }
 }
 
