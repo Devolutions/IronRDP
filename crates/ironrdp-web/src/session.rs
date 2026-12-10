@@ -1222,6 +1222,27 @@ impl Session {
             }
         }
 
+        // UNTESTED: the commands that grow the windows a reconnect left at 640 x 480 reach the RAIL channel here.
+        // The compositor's choice of commands is tested; this forwarding is not.
+        // When changing it, reconnect a RemoteApp session smaller than 800 x 600 with a maximized window, and check
+        // that the window fills the desktop again.
+        for (window_id, command) in rail_desktop.take_window_commands() {
+            debug!(
+                window_id,
+                ?command,
+                "Growing a RemoteApp window a reconnect left smaller"
+            );
+            let event = RailInputEvent::SystemCommand(ironrdp_rail::pdu::SystemCommandPdu { window_id, command });
+            let queued = active_stage
+                .get_svc_processor_mut::<RailClient>()
+                .map(|rail| rail.queue_input(event));
+            match queued {
+                Some(Ok(messages)) => self.send_rail_messages(active_stage, messages)?,
+                Some(Err(error)) => warn!(%error, window_id, "RemoteApp window command refused"),
+                None => {}
+            }
+        }
+
         for rect in rail_desktop.compose(image.data(), image.width()) {
             let region = rail_desktop.extract(&rect, draw_buffer);
             gui.draw(draw_buffer.filled_mut(), region)

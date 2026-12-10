@@ -31,7 +31,7 @@ use ironrdp_pdu::input::fast_path::FastPathInputEvent;
 use ironrdp_pdu::window::{
     DesktopOrder, MonitoredDesktop, ShowState, WindowOrder, WindowOrderBody, WindowState, WindowingOrder,
 };
-use ironrdp_rail::pdu::{LocalMoveSizePdu, MinMaxInfoPdu};
+use ironrdp_rail::pdu::{LocalMoveSizePdu, MinMaxInfoPdu, SystemCommand};
 use tracing::{debug, trace, warn};
 
 use super::move_size::{LocalMoveSize, LocalMoves, ResizeMargins, RoutedInput, WindowRect};
@@ -103,6 +103,11 @@ pub(crate) struct RailDesktop {
     damage: Vec<ExclusiveRectangle>,
     /// Whether the windows a taskbar would list changed since [`Self::take_window_list`].
     list_changed: bool,
+    /// The system commands that grow the windows a reconnect left short of the desktop, until
+    /// [`Self::take_window_commands`].
+    window_commands: Vec<(u32, SystemCommand)>,
+    /// The windows restored to be maximized again, until the server reports each one restored.
+    restoring: BTreeSet<u32>,
     /// Whether a window was refused since the window count last fell below [`MAX_WINDOWS`], to log the refusal once.
     refusing_windows: bool,
     /// The pointer, and the window being moved or resized on the client.
@@ -233,6 +238,8 @@ impl RailDesktop {
             frame: Vec::new(),
             damage: Vec::new(),
             list_changed: false,
+            window_commands: Vec::new(),
+            restoring: BTreeSet::new(),
             refusing_windows: false,
             moves: LocalMoves::default(),
         };
@@ -276,6 +283,8 @@ impl RailDesktop {
 
     fn forget_window_state(&mut self) {
         self.moves.end();
+        self.window_commands.clear();
+        self.restoring.clear();
         self.z_order.clear();
         self.active_window = None;
         self.list_changed = true;
@@ -306,6 +315,7 @@ impl RailDesktop {
         };
         if desktop.arc_completed {
             self.drop_kept_surfaces();
+            self.restore_maximized_windows_short_of_the_desktop();
         }
         if let Some(active) = desktop.active_window_id {
             let active = (active != MonitoredDesktop::NO_ACTIVE_WINDOW).then_some(active);
@@ -339,6 +349,7 @@ impl RailDesktop {
                     self.retained_bytes -= surface.rgba.len();
                 }
                 self.z_order.retain(|id| *id != order.window_id);
+                self.restoring.remove(&order.window_id);
                 self.list_changed = true;
                 self.deleted_windows.retain(|id| *id != order.window_id);
                 if MAX_DELETED_WINDOWS <= self.deleted_windows.len() {
@@ -409,6 +420,9 @@ impl RailDesktop {
             window.taskbar_button = Some(button);
         }
         self.damage_window(window_id);
+        if let Some(show_state) = state.show_state {
+            self.follow_restore(window_id, show_state);
+        }
 
         // The window list shows each window's title and state, and picks the windows by owner, style and taskbar
         // button.
@@ -645,6 +659,48 @@ impl RailDesktop {
         let updated = WindowRect::from(region);
         for (dx, dy) in [(0, 0)].into_iter().chain(shift) {
             self.damage.extend(clip(updated.moved_by(dx, dy), self.size()));
+        }
+    }
+
+    /// Takes the system commands to send for the maximized windows a reconnect left smaller than the desktop.
+    /// Each one is restored, then maximized once the server reports it restored.
+    /// The server ignores a maximize for a window it still has maximized.
+    ///
+    /// While no client is connected, Windows gives a session narrower than 800 or shorter than 600 pixels its
+    /// 640 x 480 disconnected display.
+    /// On reconnect the display returns to its old size, but maximized windows stay laid out for 640 x 480.
+    /// A display change to the same size does not grow them, and one sent on the RAIL channel restarts Windows'
+    /// RemoteApp shell.
+    pub(crate) fn take_window_commands(&mut self) -> Vec<(u32, SystemCommand)> {
+        core::mem::take(&mut self.window_commands)
+    }
+
+    /// Restores the maximized windows that stop short of the desktop's right or bottom edge when a resend completes.
+    fn restore_maximized_windows_short_of_the_desktop(&mut self) {
+        let (width, height) = (i32::from(self.width), i32::from(self.height));
+        let is_short_of_the_desktop = |window: &RailWindow| {
+            let rect = window.rect();
+            let has_area = 0 < rect.width() && 0 < rect.height();
+            has_area && (rect.right < width || rect.bottom < height)
+        };
+        for (window_id, window) in &self.windows {
+            let is_maximized = window.show_state == Some(ShowState::Maximized) && !window.cloaked;
+            if is_maximized && is_short_of_the_desktop(window) {
+                self.window_commands.push((*window_id, SystemCommand::Restore));
+                self.restoring.insert(*window_id);
+            }
+        }
+    }
+
+    /// Maximizes a window [`Self::restore_maximized_windows_short_of_the_desktop`] restored, once the server reports
+    /// it restored.
+    /// A window minimized or hidden meanwhile is left as it is.
+    fn follow_restore(&mut self, window_id: u32, show_state: ShowState) {
+        if show_state == ShowState::Maximized || !self.restoring.remove(&window_id) {
+            return;
+        }
+        if show_state == ShowState::Show {
+            self.window_commands.push((window_id, SystemCommand::Maximize));
         }
     }
 
@@ -1642,6 +1698,79 @@ mod tests {
 
         assert_eq!(desktop.retained_bytes, 0);
         assert!(desktop.windows[&1].surface.is_none());
+    }
+
+    fn shown(window_id: u32, show_state: ShowState, (x, y): (i32, i32), (width, height): (u32, u32)) -> WindowingOrder {
+        state(
+            window_id,
+            WindowState {
+                window_offset: Some(WindowPoint { x, y }),
+                window_size: Some(WindowSize { width, height }),
+                show_state: Some(show_state),
+                ..WindowState::default()
+            },
+        )
+    }
+
+    // oracle: regression a RemoteApp session reconnected at 980 x 552 after Windows' 640 x 480 disconnected display
+    // resent its maximized windows at 640 x 480, and they stayed in the desktop's corner.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_resend_completed_with_maximized_windows_short_of_the_desktop_restores_then_maximizes_them() {
+        let mut desktop = RailDesktop::new(980, 552);
+
+        desktop.apply_orders(&[
+            desktop_resend(true, false),
+            shown(1, ShowState::Maximized, (-8, -8), (656, 496)),
+            shown(2, ShowState::Maximized, (-8, -8), (996, 568)),
+            shown(3, ShowState::Show, (10, 10), (300, 200)),
+            shown(4, ShowState::Maximized, (-8, -8), (996, 400)),
+            desktop_resend(false, true),
+        ]);
+        let restores = desktop.take_window_commands();
+        desktop.apply_orders(&[shown(1, ShowState::Maximized, (-8, -8), (656, 496))]);
+        let while_still_maximized = desktop.take_window_commands();
+        desktop.apply_orders(&[shown(1, ShowState::Show, (140, 0), (674, 368))]);
+        let maximize = desktop.take_window_commands();
+        desktop.apply_orders(&[shown(1, ShowState::Show, (140, 0), (674, 368))]);
+        let again = desktop.take_window_commands();
+
+        assert_eq!(restores, [(1, SystemCommand::Restore), (4, SystemCommand::Restore)]);
+        assert!(while_still_maximized.is_empty(), "{while_still_maximized:?}");
+        assert_eq!(maximize, [(1, SystemCommand::Maximize)]);
+        assert!(again.is_empty(), "each window is maximized again once: {again:?}");
+    }
+
+    // oracle: mutant maximizing a restored window whatever state the server reports next.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_window_minimized_while_it_is_restored_is_not_maximized() {
+        let mut desktop = RailDesktop::new(980, 552);
+        desktop.apply_orders(&[
+            desktop_resend(true, false),
+            shown(1, ShowState::Maximized, (-8, -8), (656, 496)),
+            desktop_resend(false, true),
+        ]);
+        desktop.take_window_commands();
+
+        desktop.apply_orders(&[shown(1, ShowState::Minimized, (-8, -8), (656, 496))]);
+        desktop.apply_orders(&[shown(1, ShowState::Show, (140, 0), (674, 368))]);
+
+        assert!(desktop.take_window_commands().is_empty());
+    }
+
+    // oracle: mutant restoring a maximized window short of the desktop on any order, while Windows lays out maximized
+    // windows itself as the desktop changes size.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_maximized_window_short_of_the_desktop_outside_a_resend_is_left_alone() {
+        let mut desktop = RailDesktop::new(980, 552);
+
+        desktop.apply_orders(&[shown(1, ShowState::Maximized, (-8, -8), (656, 496))]);
+        desktop.resize(1200, 800);
+        desktop.apply_orders(&[shown(1, ShowState::Show, (140, 0), (674, 368))]);
+
+        assert!(desktop.take_window_commands().is_empty());
     }
 
     // oracle: mutant extract copying the wrong rows, or reporting the exclusive rectangle as the inclusive one.
