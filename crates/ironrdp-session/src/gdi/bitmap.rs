@@ -69,6 +69,30 @@ pub(super) struct BitmapData<'a> {
     pub(super) compressed: bool,
 }
 
+/// A bitmap from a Cache Bitmap order.
+pub(super) struct CachedBitmap {
+    /// The bitmap, with palette indices resolved through the session palette.
+    pub(super) surface: Surface,
+    /// The palette indices of an 8 bpp bitmap, top row first, which a cached color table can resolve instead.
+    pub(super) indices: Option<Vec<u8>>,
+}
+
+impl CachedBitmap {
+    /// The bitmap with its palette indices resolved through `table`, or as cached when it has none.
+    pub(super) fn with_color_table(&self, format: PixelFormat, table: &[[u8; 3]; 256]) -> Option<Surface> {
+        let indices = self.indices.as_ref()?;
+        let data = indices
+            .iter()
+            .flat_map(|&index| pixel(format, table[usize::from(index)]).to_ne_bytes())
+            .collect();
+        Some(Surface {
+            width: self.surface.width,
+            height: self.surface.height,
+            data,
+        })
+    }
+}
+
 /// Decodes the bitmap of a Cache Bitmap (Revision 1 or 2) order into a top-down surface.
 ///
 /// Returns `None` when the data does not decode to a `width` x `height` bitmap.
@@ -78,7 +102,7 @@ pub(super) fn decode_cache_bitmap(
     color_depth: u32,
     planar: &mut BitmapStreamDecoder,
     bitmap: &BitmapData<'_>,
-) -> Option<Surface> {
+) -> Option<CachedBitmap> {
     let &BitmapData {
         data,
         width,
@@ -127,15 +151,19 @@ pub(super) fn decode_cache_bitmap(
         height,
         data: Vec::with_capacity(width * height * BYTES_PER_PIXEL),
     };
+    let mut indices = matches!(layout, Layout::Palette8).then(|| Vec::with_capacity(width * height));
     for y in (0..height).rev() {
         let row = &pixels[y * stride..y * stride + row_bytes];
+        if let Some(indices) = &mut indices {
+            indices.extend_from_slice(row);
+        }
         for source in row.chunks_exact(layout.bytes_per_pixel()) {
             surface
                 .data
                 .extend_from_slice(&pixel(format, layout.rgb(source, palette)).to_ne_bytes());
         }
     }
-    Some(surface)
+    Some(CachedBitmap { surface, indices })
 }
 
 /// Converts the pixels of a cached 8x8 color brush (top row first) to `format`.

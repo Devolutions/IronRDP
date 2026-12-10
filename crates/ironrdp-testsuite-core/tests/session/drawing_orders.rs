@@ -842,6 +842,69 @@ fn cached_monochrome_brush_tiles_the_pat_blt() {
     assert_eq!(pixel(&image, 16, 0), BLACK);
 }
 
+/// A Cache Color Table order storing, at `cache_index`, a table that maps 249 to green and 252 to white.
+fn cache_color_table(cache_index: u8) -> Vec<u8> {
+    let mut body = vec![cache_index];
+    body.extend_from_slice(&256u16.to_le_bytes());
+    let mut quads = [0u8; 256 * 4];
+    // TS_COLOR_QUAD: blue, green, red, pad.
+    quads[249 * 4..249 * 4 + 3].copy_from_slice(&[0x00, 0xff, 0x00]);
+    quads[252 * 4..252 * 4 + 3].copy_from_slice(&[0xff, 0xff, 0xff]);
+    body.extend_from_slice(&quads);
+    secondary_order(0x01, 0, &body)
+}
+
+/// A Cache Bitmap Revision 2 order storing a 2x1 8 bpp bitmap of palette indices 249 and 252 at cache 0, index 1,
+/// then a MemBlt drawing it at (10, 10) with `color_table`.
+fn cached_8_bpp_bitmap_drawn_with(color_table: u8) -> Vec<u8> {
+    // cache 0, 8 bpp (BMF_8BPP 3); width 2, height 1, bitmapLength 4, cacheIndex 1; the row is padded to 4 bytes.
+    let mut orders = secondary_order(0x04, 3 << 3, &[0x02, 0x01, 0x04, 0x01, 249, 252, 0, 0]);
+    #[rustfmt::skip]
+    orders.extend_from_slice(&[
+        0x09, 0x0d, 0xff, 0x01, // MemBlt, fields 1 to 9
+        0x00, color_table, // cacheId: the bitmap cache in the low byte, the color table in the high byte
+        10, 0, 10, 0, 2, 0, 1, 0, // left, top, width, height
+        0xcc, 0, 0, 0, 0, // SRCCOPY, nXSrc, nYSrc
+        0x01, 0x00, // cacheIndex
+    ]);
+    orders
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.2.4 (Cache Color Table stores TS_COLOR_QUAD entries at cacheIndex) and
+// §2.2.2.2.1.1.2.9 (the high byte of the MemBlt cacheId selects the color table)
+#[test]
+fn mem_blt_draws_an_8_bpp_bitmap_with_the_cached_color_table() {
+    let (mut stage, mut image) = stage(Some(8));
+    let mut orders = cache_color_table(1);
+    orders.extend_from_slice(&cached_8_bpp_bitmap_drawn_with(1));
+    draw(&mut stage, &mut image, 3, &orders);
+    assert_eq!(pixel(&image, 10, 10), GREEN);
+    assert_eq!(pixel(&image, 11, 10), WHITE);
+}
+
+// oracle: mutant guard against using a color table the server never sent; the session palette starts as the
+// Windows default palette (249 is red, 252 blue), which the renderer falls back to
+#[test]
+fn mem_blt_uses_the_session_palette_without_a_cached_color_table() {
+    let (mut stage, mut image) = stage(Some(8));
+    let mut orders = cache_color_table(1);
+    orders.extend_from_slice(&cached_8_bpp_bitmap_drawn_with(2));
+    draw(&mut stage, &mut image, 3, &orders);
+    assert_eq!(pixel(&image, 10, 10), RED);
+    assert_eq!(pixel(&image, 11, 10), BLUE);
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.2.4 (cacheIndex "MUST be in the range 0 to 5"); mutant guard against storing
+// tables past the six-entry cache
+#[test]
+fn color_tables_outside_the_cache_are_ignored() {
+    let (mut stage, mut image) = stage(Some(8));
+    let mut orders = cache_color_table(6);
+    orders.extend_from_slice(&cached_8_bpp_bitmap_drawn_with(6));
+    draw(&mut stage, &mut image, 3, &orders);
+    assert_eq!(pixel(&image, 10, 10), RED);
+}
+
 /// Wraps orders in a slow-path Orders update (TS_UPDATE_ORDERS_PDU_DATA) frame.
 fn slow_path_orders_frame(count: u16, orders: &[u8]) -> Vec<u8> {
     use std::borrow::Cow;
