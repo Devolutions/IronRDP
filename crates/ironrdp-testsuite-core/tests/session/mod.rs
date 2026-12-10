@@ -1,6 +1,7 @@
 mod active_stage;
 mod autodetect;
 mod connection_activation;
+mod drawing_orders;
 mod fast_path;
 mod fastpath_input;
 mod heartbeat;
