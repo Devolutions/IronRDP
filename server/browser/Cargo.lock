@@ -3741,8 +3741,9 @@ dependencies = [
 
 [[package]]
 name = "rustolonia-core"
-version = "12.2.3"
-source = "git+https://github.com/Devolutions/rustolonia?rev=46fb2e6f5cfa7bb303ffe5728458326dc1a18e18#46fb2e6f5cfa7bb303ffe5728458326dc1a18e18"
+version = "12.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ef7803314309de2d0a21e55dc77ee1a49c8d3ee74d60d7c0b1f14747765a142"
 dependencies = [
  "accesskit",
  "base64 0.22.1",
@@ -3755,8 +3756,9 @@ dependencies = [
 
 [[package]]
 name = "rustolonia-theme"
-version = "12.2.3"
-source = "git+https://github.com/Devolutions/rustolonia?rev=46fb2e6f5cfa7bb303ffe5728458326dc1a18e18#46fb2e6f5cfa7bb303ffe5728458326dc1a18e18"
+version = "12.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0d63aa19b1754ce939952c2994d97659930a684699e27aeb52322ab3aa120995"
 dependencies = [
  "rustolonia-core",
  "windows-sys 0.59.0",
@@ -3764,8 +3766,9 @@ dependencies = [
 
 [[package]]
 name = "rustolonia-theme-fluent"
-version = "12.2.3"
-source = "git+https://github.com/Devolutions/rustolonia?rev=46fb2e6f5cfa7bb303ffe5728458326dc1a18e18#46fb2e6f5cfa7bb303ffe5728458326dc1a18e18"
+version = "12.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "509af12e2702b2c8e8f0fa696887e169356bf8c24baf214b336baebb3b937327"
 dependencies = [
  "rustolonia-core",
  "rustolonia-theme",
