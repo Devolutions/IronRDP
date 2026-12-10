@@ -260,11 +260,11 @@ fn negotiated_ntlm_does_not_report_requested_kerberos() {
     let mut server = CredSspServer::new(
         vec![0x42; 32],
         Password,
-        ServerMode::Negotiate(NegotiateConfig {
-            protocol_config: Box::new(NtlmConfig::default()),
-            package_list: Some("ntlm".into()),
-            client_computer_name: "server".into(),
-        }),
+        ServerMode::Negotiate(NegotiateConfig::new(
+            Box::new(NtlmConfig::default()),
+            Some("ntlm".into()),
+            "server".into(),
+        )),
     )
     .unwrap();
     loop {

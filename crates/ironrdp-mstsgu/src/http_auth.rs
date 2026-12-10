@@ -215,12 +215,12 @@ impl GatewayHttpAuth {
         let client_computer_name = client_computer_name();
 
         // Start as NTLM; Negotiate upgrades to Kerberos when a KDC is discoverable.
-        let config = NegotiateConfig {
-            protocol_config: Box::new(NtlmConfig::new(client_computer_name.clone())),
+        let config = NegotiateConfig::new(
+            Box::new(NtlmConfig::new(client_computer_name.clone())),
             // Prefer Kerberos when available; keep NTLM fallback; skip PKU2U for gateway HTTP.
-            package_list: Some("kerberos,ntlm".to_owned()),
+            Some("kerberos,ntlm".to_owned()),
             client_computer_name,
-        };
+        );
 
         let mut negotiate = Negotiate::new_client(config).map_err(|e| Error::custom("create negotiate package", e))?;
         let credentials_handle = negotiate
@@ -250,7 +250,7 @@ impl GatewayHttpAuth {
     ) -> Result<Self, Error> {
         use picky::key::PrivateKey;
         use picky_asn1_x509::Certificate;
-        use sspi::{KdcResolution, KerberosConfig, Secret, SmartCardIdentity, SmartCardType};
+        use sspi::{KdcResolution, KerberosConfig, SmartCardIdentity, SmartCardType};
 
         if smart_card.username.is_empty() {
             return Err(Error::new(
@@ -271,7 +271,7 @@ impl GatewayHttpAuth {
                         .into(),
                 ),
                 SmartCardType::Emulated {
-                    scard_pin: Secret::new(smart_card.pin.as_bytes().to_vec()),
+                    scard_pin: smart_card.pin.as_bytes().to_vec().into(),
                 },
             ),
             #[cfg(target_os = "windows")]
@@ -288,25 +288,26 @@ impl GatewayHttpAuth {
         let credentials = Credentials::SmartCard(Box::new(SmartCardIdentity {
             username,
             certificate,
+            ca_cert: None,
             reader_name: smart_card.reader_name.clone(),
             card_name: smart_card.card_name.clone(),
             container_name: smart_card.container_name.clone(),
             csp_name: smart_card.csp_name.clone().unwrap_or_default(),
-            pin: Secret::new(smart_card.pin.as_bytes().to_vec()),
+            pin: smart_card.pin.as_bytes().to_vec().into(),
             private_key,
             scard_type,
         }));
         let client_computer_name = client_computer_name();
         // No pinned URL: sspi discovers the KDC for the user's realm from `SSPI_KDC_URL[_<REALM>]`,
         // the Windows Kerberos domain registry, or DNS SRV records.
-        let config = NegotiateConfig {
-            protocol_config: Box::new(KerberosConfig {
-                kdc_resolution: KdcResolution::KdcUrl(None),
-                client_computer_name: client_computer_name.clone(),
-            }),
-            package_list: Some("kerberos".to_owned()),
+        let config = NegotiateConfig::new(
+            Box::new(KerberosConfig::new(
+                KdcResolution::KdcUrl(None),
+                client_computer_name.clone(),
+            )),
+            Some("kerberos".to_owned()),
             client_computer_name,
-        };
+        );
 
         let mut negotiate =
             Negotiate::new_client(config).map_err(|error| Error::custom("create negotiate package", error))?;
