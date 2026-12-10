@@ -411,6 +411,16 @@ pub(crate) enum Button {
     Middle,
 }
 
+impl Button {
+    pub(crate) const fn bit(self) -> u8 {
+        match self {
+            Self::Left => 1,
+            Self::Right => 2,
+            Self::Middle => 4,
+        }
+    }
+}
+
 /// Injected input, in global display points.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum InputEvent {
@@ -445,6 +455,10 @@ pub(crate) fn post_input(event: InputEvent, pressed_buttons: &mut u8) -> anyhow:
         Permissions::query().post_events,
         "event posting permission is not granted"
     );
+    let button_state = match event {
+        InputEvent::Button { button, pressed, .. } => Some((button.bit(), pressed)),
+        _ => None,
+    };
     let created = match event {
         InputEvent::Move { x, y } => {
             let kind = match *pressed_buttons {
@@ -456,19 +470,14 @@ pub(crate) fn post_input(event: InputEvent, pressed_buttons: &mut u8) -> anyhow:
             CGEvent::new_mouse_event(None, kind, CGPoint::new(x, y), CGMouseButton::Left)
         }
         InputEvent::Button { x, y, button, pressed } => {
-            let (kind, cg_button, bit) = match (button, pressed) {
-                (Button::Left, true) => (CGEventType::LeftMouseDown, CGMouseButton::Left, 1),
-                (Button::Left, false) => (CGEventType::LeftMouseUp, CGMouseButton::Left, 1),
-                (Button::Right, true) => (CGEventType::RightMouseDown, CGMouseButton::Right, 2),
-                (Button::Right, false) => (CGEventType::RightMouseUp, CGMouseButton::Right, 2),
-                (Button::Middle, true) => (CGEventType::OtherMouseDown, CGMouseButton::Center, 4),
-                (Button::Middle, false) => (CGEventType::OtherMouseUp, CGMouseButton::Center, 4),
+            let (kind, cg_button) = match (button, pressed) {
+                (Button::Left, true) => (CGEventType::LeftMouseDown, CGMouseButton::Left),
+                (Button::Left, false) => (CGEventType::LeftMouseUp, CGMouseButton::Left),
+                (Button::Right, true) => (CGEventType::RightMouseDown, CGMouseButton::Right),
+                (Button::Right, false) => (CGEventType::RightMouseUp, CGMouseButton::Right),
+                (Button::Middle, true) => (CGEventType::OtherMouseDown, CGMouseButton::Center),
+                (Button::Middle, false) => (CGEventType::OtherMouseUp, CGMouseButton::Center),
             };
-            if pressed {
-                *pressed_buttons |= bit;
-            } else {
-                *pressed_buttons &= !bit;
-            }
             CGEvent::new_mouse_event(None, kind, CGPoint::new(x, y), cg_button)
         }
         InputEvent::Scroll { vertical, horizontal } => {
@@ -487,6 +496,13 @@ pub(crate) fn post_input(event: InputEvent, pressed_buttons: &mut u8) -> anyhow:
         }
     };
     let event = created.ok_or_else(|| anyhow!("macOS could not create the input event"))?;
+    if let Some((bit, pressed)) = button_state {
+        if pressed {
+            *pressed_buttons |= bit;
+        } else {
+            *pressed_buttons &= !bit;
+        }
+    }
     CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
     Ok(())
 }

@@ -3,6 +3,7 @@
 //! Published applications outlive RDP connections; each connection rebuilds its window and surface state from the
 //! applications that are still running.
 
+use core::cmp::Reverse;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -91,6 +92,30 @@ struct RemoteWindow {
     announced: bool,
 }
 
+#[derive(Default)]
+struct PressedKeys(BTreeSet<u16>);
+
+impl PressedKeys {
+    fn record(&mut self, keycode: u16, pressed: bool) {
+        if pressed {
+            self.0.insert(keycode);
+        } else {
+            self.0.remove(&keycode);
+        }
+    }
+
+    fn release_events(&self) -> Vec<InputEvent> {
+        self.0
+            .iter()
+            .copied()
+            .map(|keycode| InputEvent::Key {
+                keycode,
+                pressed: false,
+            })
+            .collect()
+    }
+}
+
 pub(crate) struct Controller {
     config: Arc<Config>,
     tx: mpsc::Sender<ControllerEvent>,
@@ -112,6 +137,7 @@ pub(crate) struct Controller {
     had_window: bool,
     grace_deadline: Option<Instant>,
     pressed_buttons: u8,
+    pressed_keys: PressedKeys,
     high_surrogate: Option<u16>,
     pointer: (u16, u16),
     reported_missing_input: bool,
@@ -139,6 +165,7 @@ impl Controller {
             had_window: false,
             grace_deadline: None,
             pressed_buttons: 0,
+            pressed_keys: PressedKeys::default(),
             high_surrogate: None,
             pointer: (0, 0),
             reported_missing_input: false,
@@ -211,6 +238,12 @@ impl Controller {
     }
 
     fn reset_connection(&mut self) {
+        for release in self.pressed_keys.release_events() {
+            self.post(release);
+        }
+        for release in mouse_button_release_events(self.pressed_buttons, self.pointer) {
+            self.post(release);
+        }
         self.rail_ready = false;
         self.gfx = None;
         self.desktop_hooked = false;
@@ -218,7 +251,6 @@ impl Controller {
         self.windows.clear();
         self.z_order.clear();
         self.active_window = MonitoredDesktop::NO_ACTIVE_WINDOW;
-        self.pressed_buttons = 0;
         self.high_surrogate = None;
         self.reported_missing_input = false;
     }
@@ -548,6 +580,8 @@ impl Controller {
                 warn!(%error, "Input injection failed");
                 self.reported_missing_input = true;
             }
+        } else if let InputEvent::Key { keycode, pressed } = input {
+            self.pressed_keys.record(keycode, pressed);
         }
     }
 
@@ -604,7 +638,7 @@ impl Controller {
             self.desktop_hooked = true;
         }
 
-        let ids: Vec<u32> = current.iter().map(|window| window.id).collect();
+        let ids = topmost_first_window_ids(current);
         let removed: Vec<u32> = self.windows.keys().copied().filter(|id| !ids.contains(id)).collect();
         for id in removed {
             if let Some(window) = self.windows.remove(&id) {
@@ -882,4 +916,99 @@ fn window_state_order(native: &NativeWindow, is_new: bool, owner: Option<u32>) -
             ..WindowState::default()
         })),
     })
+}
+
+fn topmost_first_window_ids(current: &[NativeWindow]) -> Vec<u32> {
+    let mut windows: Vec<_> = current.iter().collect();
+    windows.sort_by_key(|window| Reverse(window.layer));
+    windows.into_iter().map(|window| window.id).collect()
+}
+
+fn mouse_button_release_events(pressed_buttons: u8, pointer: (u16, u16)) -> Vec<InputEvent> {
+    let (x, y) = (f64::from(pointer.0), f64::from(pointer.1));
+    [Button::Left, Button::Right, Button::Middle]
+        .into_iter()
+        .filter_map(|button| {
+            (pressed_buttons & button.bit() != 0).then_some(InputEvent::Button {
+                x,
+                y,
+                button,
+                pressed: false,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // oracle: spec Apple Developer Documentation, NSWindow.Level §Discussion
+    // oracle: spec MS-RDPERP §2.2.1.3.3.2.1 Actively Monitored Desktop
+    // oracle: reference microsoft/weston-mirror@7fbf69314f8a:libweston/backend-rdp/rdprail.c
+    #[test]
+    fn higher_level_windows_are_first_in_rail_z_order() {
+        let windows = [window(1, 0), window(2, 25)];
+
+        assert_eq!(topmost_first_window_ids(&windows), [2, 1]);
+    }
+
+    #[test]
+    // oracle: scaffold
+    fn pressed_key_state_generates_a_key_up_event() {
+        let mut pressed = PressedKeys::default();
+        pressed.record(0x38, true);
+
+        assert_eq!(
+            pressed.release_events(),
+            vec![InputEvent::Key {
+                keycode: 0x38,
+                pressed: false,
+            }]
+        );
+    }
+
+    #[test]
+    // oracle: scaffold
+    fn pressed_mouse_buttons_generate_release_events() {
+        assert_eq!(
+            mouse_button_release_events(0b111, (12, 34)),
+            vec![
+                InputEvent::Button {
+                    x: 12.0,
+                    y: 34.0,
+                    button: Button::Left,
+                    pressed: false,
+                },
+                InputEvent::Button {
+                    x: 12.0,
+                    y: 34.0,
+                    button: Button::Right,
+                    pressed: false,
+                },
+                InputEvent::Button {
+                    x: 12.0,
+                    y: 34.0,
+                    button: Button::Middle,
+                    pressed: false,
+                },
+            ]
+        );
+    }
+
+    fn window(id: u32, layer: i64) -> NativeWindow {
+        NativeWindow {
+            id,
+            pid: 1,
+            layer,
+            bounds: Bounds {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+            minimized: false,
+            title: None,
+        }
+    }
 }

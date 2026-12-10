@@ -15,7 +15,7 @@ rust-version = "1.94"
 
 [[bin]]
 name = "ironrdp-macos-server"
-test = false
+test = true
 doctest = false
 
 [target.'cfg(target_os = "macos")'.dependencies]

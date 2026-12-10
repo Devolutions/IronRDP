@@ -61,6 +61,9 @@ impl TestPattern {
 
     pub(crate) fn set_minimized(&mut self, minimized: bool) {
         self.minimized = minimized;
+        if minimized {
+            self.focused = false;
+        }
     }
 
     pub(crate) fn minimized(&self) -> bool {
@@ -76,6 +79,9 @@ impl TestPattern {
     }
 
     pub(crate) fn contains(&self, x: i32, y: i32) -> bool {
+        if self.minimized {
+            return false;
+        }
         let b = self.bounds;
         x >= b.x
             && y >= b.y
@@ -143,5 +149,21 @@ impl TestPattern {
             height,
             bgrx,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TestPattern;
+
+    // oracle: scaffold
+    #[test]
+    fn minimized_test_pattern_does_not_receive_input() {
+        let mut pattern = TestPattern::new();
+
+        pattern.set_minimized(true);
+
+        assert!(!pattern.is_focused());
+        assert!(!pattern.contains(120, 120));
     }
 }
