@@ -150,6 +150,9 @@ It is not a production authorization boundary: expose the port only to clients y
 Every option can also come from an environment variable named after it: `IRONRDP_BROWSER_` followed by the option name in upper case with underscores, such as `IRONRDP_BROWSER_BIND_ADDR` for `--bind-addr` and `IRONRDP_BROWSER_ALLOW_MEDIA` for `--allow-media`.
 A command-line option takes precedence over its variable.
 Flags such as `IRONRDP_BROWSER_CLIPBOARD` read `1`/`0`, `true`/`false`, `yes`/`no` or `on`/`off`, and lists such as `IRONRDP_BROWSER_ALLOW_MEDIA` are comma-separated; `--help` lists every variable.
+The redirections a client must also offer are on by default: clipboard, audio playback, downloads and WebAuthn.
+Turn one off with `--clipboard=false`, `--audio=false`, `--downloads=false` or `--webauthn=false`, or its variable set to `0`.
+Camera, microphone and location stay off until `--allow-media` or `--allow-location` names the websites that may use them, because a listed website gets them without a prompt.
 
 A few options exist mainly for containers:
 
@@ -215,7 +218,7 @@ These checks are separate from the deterministic suite: public website availabil
 
 The custom CEF build provides an in-memory clipboard for each browser process.
 The server installs it before browser startup, so page reads and writes never use the host clipboard.
-With `--clipboard`, the CLIPRDR bridge redirects UTF-8 text, HTML, and PNG in both directions between the browser and RDP client.
+Unless `--clipboard=false` turns it off, the CLIPRDR bridge redirects UTF-8 text, HTML, and PNG in both directions between the browser and RDP client.
 Encoded representations and queued outbound clipboard responses are each capped at 16 MiB.
 Client-copied files are fetched in bounded chunks and staged in the private browser profile for pages to paste.
 The server omits source paths and accepts at most 32 files, 16 MiB per file, and 64 MiB total per server run.
@@ -234,8 +237,8 @@ It also passes `remote-webauthn`, which sends every Web Authentication ceremony 
 The audio and video capture services run in the browser process so the embedder can feed them.
 Echo cancellation stays in the renderer, and macOS camera frames use shared memory instead of IOSurfaces.
 
-Pass `--audio` to redirect active-tab browser audio playback to the client over `RDPSND` (`48 kHz` or `44.1 kHz` 16-bit PCM, capped at 32 unconfirmed waves).
-CEF's loopback audio capturer mutes tab output in-process, and tabs stay muted when `--audio` is omitted, so pages never play through host speakers.
+Active-tab browser audio playback goes to the client over `RDPSND` (`48 kHz` or `44.1 kHz` 16-bit PCM, capped at 32 unconfirmed waves).
+CEF's loopback audio capturer mutes tab output in-process, and tabs stay muted with `--audio=false`, so pages never play through host speakers.
 No website can use the redirected microphone and camera unless `--allow-media <ORIGIN>` names its origin, such as `https://meet.example.com`; repeat it for more origins.
 A listed origin gets access without a prompt, and `--allow-media '*'` grants every website.
 RDPEAI opens an AUDIO_INPUT channel while CEF requests microphone capture, feeds client audio to CEF, and closes the channel when capture stops.
@@ -247,9 +250,9 @@ If dynamic-channel creation or camera setup fails, capture may remain unavailabl
 A declined AUDIO_INPUT open is not retried until capture restarts or the client reconnects.
 Pass `--allow-location <ORIGIN>` to redirect client geographic coordinates over `Microsoft::Windows::RDS::Location` (`MS-RDPEL`) into CEF's DevTools geolocation emulation and let that origin read them; repeat it for more origins, or pass `'*'` for every website.
 Tabs always start with an empty geolocation override (`POSITION_UNAVAILABLE`) and clear client coordinates on channel close or disconnect, keeping host location services unreachable.
-Pass `--webauthn` to redirect Web Authentication ceremonies over `WebAuthN_Channel` (`MS-RDPEWA`).
+Web Authentication ceremonies go to the client over `WebAuthN_Channel` (`MS-RDPEWA`) unless `--webauthn=false` turns them off.
 On connect, the bridge queries client platform-authenticator availability (`IUVPAA`), forwards registration, assertion, and cancellation with `clientDataJSON` and ceremony options, and clears availability and pending requests on disconnect.
-Without `--webauthn`, or when the client does not expose `WebAuthN_Channel`, Web Authentication requests fail closed without reaching host authenticators.
+With `--webauthn=false`, or when the client does not expose `WebAuthN_Channel`, Web Authentication requests fail closed without reaching host authenticators.
 A macOS ARM64 loopback test verified `MS-RDPEGFX` desktop streaming, synthetic client audio, `RDPSND` playback, camera frames (including H.264), `RDPEI` touch and pen input, `MS-RDPEL` geolocation, timezone emulation, pointer cursors, and WebAuthn ceremonies over RDP; the media suites check the same on Windows x64 and Linux x64 with a synthetic client, and physical devices remain unverified.
 Desktop capture is always denied, so pages cannot capture the host display.
 
@@ -259,7 +262,7 @@ Its credentials are not secure; never enable it in a deployment.
 
 ## Redirected downloads
 
-Enable the server with `--downloads` and start the agent daemon with `--rdpdr-download-dir /absolute/download/folder`.
+The server saves downloads unless `--downloads=false` turns them off; start the agent daemon with `--rdpdr-download-dir /absolute/download/folder`.
 For a visible client, `ironrdp-viewer --rpc --rdpdr-download-dir /absolute/download/folder` uses the same restricted device.
 On Windows, use an absolute drive-letter path without reparse points, not a UNC or verbatim path.
 The folder must already exist, and untrusted local processes must not be able to modify the folder or hard-link its files.
@@ -464,9 +467,9 @@ In a Linux ARM64 VM, compositor-bearing CEF children ran unprivileged with secco
 In a Windows 11 ARM64 VM, observed renderers had untrusted-integrity tokens and belonged to a job, but were not AppContainers.
 These observations do not enumerate every child or prove container isolation.
 GPU rendering, remote debugging, native context menus, and external-protocol launches are disabled.
-Downloads are disabled unless explicitly enabled and require the dedicated client device.
-CEF's process-private clipboard is always active; CLIPRDR redirection is opt-in.
-Browser audio output never plays on the host; `--audio` streams active-tab PCM over `RDPSND`, and microphone input can arrive through `RDPEAI`.
+Downloads require the dedicated client device, and `--downloads=false` turns them off.
+CEF's process-private clipboard is always active; `--clipboard=false` turns off CLIPRDR redirection.
+Browser audio output never plays on the host; active-tab PCM streams over `RDPSND` unless `--audio=false`, and microphone input can arrive through `RDPEAI`.
 This isolates page clipboard operations from the host pasteboard but does not virtualize the host filesystem, network, keychain, permission prompts, or file pickers.
 On macOS, Chromium can read a [host Chrome brand][chromium-brand] and send an [RLZ request][chromium-rlz] that may include a machine identifier.
 Only HTTP, HTTPS, and `about:blank` navigations are supported; allowed new-window requests become tabs.

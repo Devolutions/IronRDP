@@ -339,7 +339,7 @@ class DownloadRunner(e2e.Runner):
         self.open_download_page(name + "-ready")
 
     def rejected_device(self):
-        self.connect(self.start_server("rejected-device", []), expect_download_device=False)
+        self.connect(self.start_server("rejected-device", ["--downloads=false"]), expect_download_device=False)
         # oracle: mutant a rejected redirected drive tears down the browser session.
         self.content("rejected-device-browser", [(48, 48, "ff0000")])
         self.rejected("rejected-device-download", lambda: self.trigger("normal"), "downloads are disabled")

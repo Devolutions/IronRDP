@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use cef::{ImplBrowser as _, ImplBrowserHost as _, ImplFrame as _};
-use clap::Parser;
 use clap::builder::BoolishValueParser;
+use clap::{ArgAction, Parser};
 #[cfg(unix)]
 use nix::sys::signal::{SigSet, SigmaskHow, Signal};
 use tokio::sync::watch;
@@ -135,7 +135,9 @@ struct Args {
     /// Format of the server's log lines on standard output.
     #[arg(long, value_enum, default_value_t = LogFormat::Text, env = "IRONRDP_BROWSER_LOG_FORMAT")]
     log_format: LogFormat,
-    #[arg(long, env = "IRONRDP_BROWSER_DOWNLOADS", value_parser = BoolishValueParser::new())]
+    /// Save browser downloads to the client's restricted download drive. On by default; `--downloads=false` turns
+    /// it off. Each download still needs a client that redirects that drive.
+    #[arg(long, env = "IRONRDP_BROWSER_DOWNLOADS", value_parser = BoolishValueParser::new(), default_value_t = true, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = ArgAction::Set)]
     downloads: bool,
     #[arg(long, default_value_t = 1024 * 1024 * 1024, env = "IRONRDP_BROWSER_DOWNLOAD_MAX_FILE_BYTES")]
     download_max_file_bytes: u64,
@@ -143,11 +145,13 @@ struct Args {
     download_max_session_bytes: u64,
     #[arg(long, default_value_t = 2, env = "IRONRDP_BROWSER_DOWNLOAD_MAX_CONCURRENT")]
     download_max_concurrent: usize,
-    /// Redirect clipboard content; the private-clipboard CEF runtime is always required.
-    #[arg(long, env = "IRONRDP_BROWSER_CLIPBOARD", value_parser = BoolishValueParser::new())]
+    /// Redirect clipboard content; the private-clipboard CEF runtime is always required. On by default;
+    /// `--clipboard=false` turns it off.
+    #[arg(long, env = "IRONRDP_BROWSER_CLIPBOARD", value_parser = BoolishValueParser::new(), default_value_t = true, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = ArgAction::Set)]
     clipboard: bool,
-    /// Redirect browser audio playback to the client over RDPSND without playing on the host.
-    #[arg(long, env = "IRONRDP_BROWSER_AUDIO", value_parser = BoolishValueParser::new())]
+    /// Redirect browser audio playback to the client over RDPSND without playing on the host. On by default;
+    /// `--audio=false` turns it off.
+    #[arg(long, env = "IRONRDP_BROWSER_AUDIO", value_parser = BoolishValueParser::new(), default_value_t = true, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = ArgAction::Set)]
     audio: bool,
     /// Let this website origin (such as https://meet.example.com) use the client's camera and microphone without
     /// prompting. Repeat for more origins, or pass `*` for every website. No website gets them by default.
@@ -167,8 +171,9 @@ struct Args {
         value_delimiter = ','
     )]
     allow_location: Vec<AllowedOrigin>,
-    /// Redirect Web Authentication ceremonies to the client over RDPEWA.
-    #[arg(long, env = "IRONRDP_BROWSER_WEBAUTHN", value_parser = BoolishValueParser::new())]
+    /// Redirect Web Authentication ceremonies to the client over RDPEWA. On by default; `--webauthn=false` turns it
+    /// off.
+    #[arg(long, env = "IRONRDP_BROWSER_WEBAUTHN", value_parser = BoolishValueParser::new(), default_value_t = true, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = ArgAction::Set)]
     webauthn: bool,
     /// Feed a synthetic camera, microphone and authenticator in place of the client's devices.
     #[cfg(feature = "device-simulator")]
@@ -702,7 +707,7 @@ struct RemoteDevices {
 }
 
 /// Loads the remote devices, which are required to keep pages off host cameras, microphones and authenticators.
-// UNTESTED: without `--webauthn` or the simulator, no WebAuthn handler is installed, so requests fail rather than reaching host authenticators.
+// UNTESTED: with `--webauthn=false` and without the simulator, no WebAuthn handler is installed, so requests fail rather than reaching host authenticators.
 // Recheck with a plain bundle when changing the authenticator wiring or the WebAuthn switch.
 fn remote_devices(args: &Args) -> anyhow::Result<RemoteDevices> {
     const REQUIRED: &str = "browser startup requires the remote-device CEF runtime";
@@ -1248,6 +1253,32 @@ fn perform(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod args_tests {
+    use clap::Parser as _;
+
+    use super::Args;
+
+    fn redirections(args: &[&str]) -> [bool; 4] {
+        let args = Args::try_parse_from(std::iter::once("ironrdp-browser").chain(args.iter().copied())).unwrap();
+        [args.clipboard, args.audio, args.downloads, args.webauthn]
+    }
+
+    // oracle: the --help text of each flag (on by default, `--<flag>=false` turns it off), and the earlier bare flags still turn them on
+    #[test]
+    fn redirections_default_to_on_and_turn_off_with_false() {
+        assert_eq!(redirections(&[]), [true; 4]);
+        assert_eq!(
+            redirections(&["--clipboard", "--audio", "--downloads", "--webauthn"]),
+            [true; 4]
+        );
+        assert_eq!(
+            redirections(&["--clipboard=false", "--audio=0", "--downloads=no", "--webauthn=off"]),
+            [false; 4]
+        );
+    }
 }
 
 #[cfg(all(test, windows))]
