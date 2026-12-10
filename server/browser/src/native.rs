@@ -569,6 +569,32 @@ enum CdpReply {
     SessionNotFound,
 }
 
+/// CEF answered none of these DevTools commands in time. A page's session holds its commands while a cross-site
+/// navigation waits for its response, until the navigation commits.
+#[derive(Debug)]
+struct DevToolsUnanswered(Vec<String>);
+
+impl std::fmt::Display for DevToolsUnanswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CEF DevTools commands got no answer: {}", self.0.join(", "))
+    }
+}
+
+impl std::error::Error for DevToolsUnanswered {}
+
+/// What became of a timezone override sent to a tab's targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimezoneOutcome {
+    Confirmed,
+    /// A target rejected it, even when sent again.
+    Rejected,
+    /// A target already holding an override did not answer in time.
+    Unanswered,
+}
+
+/// How long a refresh of the tabs' overrides waits after one went unanswered before it tries again.
+const OVERRIDE_RETRY_DELAY: Duration = Duration::from_secs(2);
+
 #[derive(Default)]
 struct DevToolsMail {
     expected: BTreeSet<i32>,
@@ -946,6 +972,10 @@ pub struct Engine {
     session_view: SessionViewConfig,
     applied_timezone_id: String,
     timezone_targets_dirty: bool,
+    /// The location override has yet to be confirmed for every open tab.
+    location_dirty: bool,
+    /// When the next refresh of the tabs' overrides may run, after one went unanswered.
+    overrides_retry_at: Option<Instant>,
     configuring_subtargets: bool,
     updating_timezone_owners: bool,
     last_timezone_check: Instant,
@@ -1039,6 +1069,8 @@ impl Engine {
             session_view: SessionViewConfig::default(),
             applied_timezone_id: "UTC".to_owned(),
             timezone_targets_dirty: false,
+            location_dirty: false,
+            overrides_retry_at: None,
             configuring_subtargets: false,
             updating_timezone_owners: false,
             last_timezone_check: Instant::now(),
@@ -1241,8 +1273,7 @@ impl Engine {
             return Ok(());
         }
         self.location = location;
-        let ids = self.active_tab_ids();
-        self.confirm_location_for_tabs(&ids)
+        self.refresh_location()
     }
 
     pub fn set_session_view(&mut self, view: SessionViewConfig) -> anyhow::Result<()> {
@@ -1251,11 +1282,10 @@ impl Engine {
         if tz_changed {
             self.last_timezone_check = Instant::now();
         }
-        let ids = self.active_tab_ids();
         if tz_changed {
-            self.confirm_timezone_for_tabs(&ids)?;
+            self.refresh_timezone()?;
         }
-        for &id in &ids {
+        for id in self.active_tab_ids() {
             self.apply_tab_zoom(id);
         }
         Ok(())
@@ -1268,13 +1298,50 @@ impl Engine {
         for entry in self.tabs.values() {
             entry.geolocation_ready.set(false);
         }
-        let ids = self.active_tab_ids();
-        self.confirm_location_for_tabs(&ids)?;
-        self.confirm_timezone_for_tabs(&ids)?;
-        for &id in &ids {
+        self.refresh_location()?;
+        self.refresh_timezone()?;
+        for id in self.active_tab_ids() {
             self.apply_tab_zoom(id);
         }
         Ok(())
+    }
+
+    /// Sends the location override to every open tab again, retrying on a later poll when a tab does not answer.
+    ///
+    /// Each tab already holds a confirmed override, a fix the client sent earlier or none, and refuses location
+    /// requests until the new one is confirmed, so a tab that does not answer in time, such as one whose
+    /// cross-site navigation still waits for its response, keeps the session.
+    fn refresh_location(&mut self) -> anyhow::Result<()> {
+        let ids = self.active_tab_ids();
+        self.location_dirty = !self.confirm_location_for_tabs(&ids)?;
+        if self.location_dirty {
+            self.retry_overrides_later("location");
+        }
+        Ok(())
+    }
+
+    /// Sends the timezone override to every target of the open tabs again, retrying on a later poll when a target
+    /// does not answer.
+    ///
+    /// Each target already holds a confirmed override: a zone the client reported earlier, or UTC, never the host's,
+    /// since the browser's processes run in UTC. A target that does not answer in time, such as a page whose
+    /// cross-site navigation still waits for its response, keeps that zone until a later poll confirms the new one,
+    /// and the session goes on.
+    fn refresh_timezone(&mut self) -> anyhow::Result<()> {
+        let ids = self.active_tab_ids();
+        if !self.confirm_timezone_for_tabs(&ids)? {
+            self.timezone_targets_dirty = true;
+            self.retry_overrides_later("timezone");
+        }
+        Ok(())
+    }
+
+    fn retry_overrides_later(&mut self, overrides: &str) {
+        tracing::warn!(
+            overrides,
+            "CEF did not confirm the override for every tab in time; retrying"
+        );
+        self.overrides_retry_at = Some(Instant::now() + OVERRIDE_RETRY_DELAY);
     }
 
     pub fn adjust_zoom(&self, tab: i32, delta: i8) {
@@ -1302,8 +1369,15 @@ impl Engine {
 
     fn confirm_new_tab_overrides(&mut self, tab: i32) -> anyhow::Result<()> {
         self.confirm_auto_attach(tab, None)?;
-        self.confirm_location_for_tabs(&[tab])?;
-        self.confirm_timezone_for_tabs(&[tab])?;
+        // A new tab has no override yet, so it must answer.
+        anyhow::ensure!(
+            self.confirm_location_for_tabs(&[tab])?,
+            "CEF did not confirm the new tab's location override"
+        );
+        anyhow::ensure!(
+            self.confirm_timezone_for_tabs(&[tab])?,
+            "CEF did not confirm the new tab's timezone override"
+        );
         self.apply_tab_zoom(tab);
         Ok(())
     }
@@ -1357,7 +1431,9 @@ impl Engine {
         Ok(id)
     }
 
-    fn confirm_location_for_tabs(&mut self, tabs: &[i32]) -> anyhow::Result<()> {
+    /// Overrides the location of `tabs` and returns whether every tab confirmed it; a tab that does not answer in time
+    /// keeps refusing location requests.
+    fn confirm_location_for_tabs(&mut self, tabs: &[i32]) -> anyhow::Result<bool> {
         let mut submitted = Vec::with_capacity(tabs.len());
         for &tab in tabs {
             let Some(entry) = self.tabs.get(&tab) else {
@@ -1389,7 +1465,13 @@ impl Engine {
             let assigned = self.send_cdp_command(tab, None, "Emulation.setGeolocationOverride", &params_json)?;
             submitted.push((assigned, (tab, None)));
         }
-        let outcomes = self.wait_devtools_outcomes(&submitted)?;
+        let outcomes = match self.wait_devtools_outcomes(&submitted) {
+            Err(error) if error.is::<DevToolsUnanswered>() => {
+                tracing::warn!(%error, "Location override unconfirmed");
+                return Ok(false);
+            }
+            outcomes => outcomes?,
+        };
         anyhow::ensure!(
             outcomes.iter().all(|&ok| ok),
             "CEF rejected Emulation.setGeolocationOverride"
@@ -1401,7 +1483,7 @@ impl Engine {
                 entry.geolocation_ready.set(true);
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     fn desired_timezone_id(&self) -> String {
@@ -1413,26 +1495,28 @@ impl Engine {
             .unwrap_or_else(|| "UTC".to_owned())
     }
 
-    fn confirm_timezone_for_tabs(&mut self, tabs: &[i32]) -> anyhow::Result<()> {
+    /// Overrides the timezone of every target of `tabs` and returns whether all confirmed it; a target that does not
+    /// answer in time keeps the zone it had.
+    fn confirm_timezone_for_tabs(&mut self, tabs: &[i32]) -> anyhow::Result<bool> {
         let desired = self.desired_timezone_id();
         // Record `applied_timezone_id` up front so any child target attaching while responses are
         // in flight receives the new timezone rather than a stale value.
         self.applied_timezone_id.clone_from(&desired);
         if tabs.is_empty() {
             self.timezone_targets_dirty = false;
-            return Ok(());
+            return Ok(true);
         }
         // `desired` comes exclusively from our closed set of verified ICU zone IDs (`UTC`,
         // `GMT±HH:MM`, or invariant ICU zones), and updates directly in-place without ever
         // clearing to `""`.
-        anyhow::ensure!(
-            self.apply_timezone_in_place(tabs, &desired)?,
-            "CEF rejected timezone override {desired}"
-        );
-        Ok(())
+        match self.apply_timezone_in_place(tabs, &desired)? {
+            TimezoneOutcome::Confirmed => Ok(true),
+            TimezoneOutcome::Unanswered => Ok(false),
+            TimezoneOutcome::Rejected => anyhow::bail!("CEF rejected timezone override {desired}"),
+        }
     }
 
-    fn apply_timezone_in_place(&mut self, tabs: &[i32], timezone_id: &str) -> anyhow::Result<bool> {
+    fn apply_timezone_in_place(&mut self, tabs: &[i32], timezone_id: &str) -> anyhow::Result<TimezoneOutcome> {
         for _ in 0..8 {
             self.timezone_targets_dirty = false;
             let mut targets = Vec::new();
@@ -1452,24 +1536,30 @@ impl Engine {
                 // Update existing renderer owners BEFORE configuring newly queued paused children so
                 // a same-process worker/OOPIF never contends with a stale owner override.
                 self.updating_timezone_owners = true;
-                let owner_res = (|| -> anyhow::Result<bool> {
+                let owner_res = (|| -> anyhow::Result<TimezoneOutcome> {
                     let failed = self.submit_and_collect_failed_timezone(&targets, timezone_id)?;
                     if !failed.is_empty() {
                         let retry_failed = self.submit_and_collect_failed_timezone(&failed, timezone_id)?;
                         if !retry_failed.is_empty() {
-                            return Ok(false);
+                            return Ok(TimezoneOutcome::Rejected);
                         }
                     }
-                    Ok(true)
+                    Ok(TimezoneOutcome::Confirmed)
                 })();
                 self.updating_timezone_owners = false;
-                if !owner_res? {
-                    return Ok(false);
+                match owner_res {
+                    Ok(TimezoneOutcome::Confirmed) => {}
+                    // Every owner confirmed an override when it attached, so one that is late keeps that zone.
+                    Err(error) if error.is::<DevToolsUnanswered>() => {
+                        tracing::warn!(%error, "Timezone override unconfirmed");
+                        return Ok(TimezoneOutcome::Unanswered);
+                    }
+                    outcome => return outcome,
                 }
             }
             self.process_subtarget_events()?;
             if !self.timezone_targets_dirty && self.devtools_mail.borrow().subtargets.is_empty() {
-                return Ok(true);
+                return Ok(TimezoneOutcome::Confirmed);
             }
         }
         anyhow::bail!("CEF subtarget timezone overrides did not converge")
@@ -1696,8 +1786,7 @@ impl Engine {
                     .filter(|(id, _)| !resolved.contains_key(id))
                     .map(|(id, (tab, sid))| format!("{id}@{tab}/{}", sid.as_deref().unwrap_or("page")))
                     .collect();
-                tracing::warn!(?unanswered, "CEF DevTools commands got no answer");
-                anyhow::bail!("timed out awaiting CEF DevTools override confirmation");
+                return Err(DevToolsUnanswered(unanswered).into());
             }
             cef::do_message_loop_work();
             std::thread::sleep(Duration::from_millis(1));
@@ -1767,9 +1856,12 @@ impl Engine {
                 self.last_timezone_check = Instant::now();
                 self.desired_timezone_id() != self.applied_timezone_id
             };
-        if self.timezone_targets_dirty || dst_shifted {
-            let ids = self.active_tab_ids();
-            self.confirm_timezone_for_tabs(&ids)?;
+        let retry_due = self.overrides_retry_at.is_none_or(|at| at <= Instant::now());
+        if retry_due && self.location_dirty {
+            self.refresh_location()?;
+        }
+        if retry_due && (self.timezone_targets_dirty || dst_shifted) {
+            self.refresh_timezone()?;
         }
         Ok(events)
     }
