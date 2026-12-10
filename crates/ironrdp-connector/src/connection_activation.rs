@@ -314,14 +314,14 @@ impl Sequence for ConnectionActivationSequence {
                 //
                 // [TS_UD_CS_CORE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/00f1da4a-ee9c-421a-852f-c19f92343d73
                 // [DISPLAYCONTROL_MONITOR_LAYOUT]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedisp/ea2de591-9203-42cd-9908-be7a55237d1c
-                let desktop_size = capability_sets
-                    .iter()
-                    .find_map(|c| match c {
-                        CapabilitySet::Bitmap(b) => Some(DesktopSize {
-                            width: b.desktop_width,
-                            height: b.desktop_height,
-                        }),
-                        _ => None,
+                let server_bitmap = capability_sets.iter().find_map(|c| match c {
+                    CapabilitySet::Bitmap(b) => Some(b),
+                    _ => None,
+                });
+                let desktop_size = server_bitmap
+                    .map(|b| DesktopSize {
+                        width: b.desktop_width,
+                        height: b.desktop_height,
                     })
                     .unwrap_or(DesktopSize {
                         width: self.config.desktop_size.width,
@@ -338,12 +338,8 @@ impl Sequence for ConnectionActivationSequence {
                     .as_ref()
                     .filter(|bitmap| bitmap.drawing_orders)
                     .map(|bitmap| {
-                        capability_sets
-                            .iter()
-                            .find_map(|c| match c {
-                                CapabilitySet::Bitmap(b) => Some(u32::from(b.pref_bits_per_pix)),
-                                _ => None,
-                            })
+                        server_bitmap
+                            .map(|b| u32::from(b.pref_bits_per_pix))
                             .filter(|color_depth| matches!(color_depth, 8 | 15 | 16 | 24 | 32))
                             .unwrap_or(bitmap.color_depth)
                     });
