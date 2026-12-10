@@ -341,6 +341,14 @@ impl ActiveStage {
         processor_updates: Vec<UpdateKind>,
         stage_outputs: &mut Vec<ActiveStageOutput>,
     ) -> SessionResult<()> {
+        let rendered_windowing_orders = self.fast_path_processor.take_windowing_orders();
+        if !rendered_windowing_orders.is_empty() {
+            if let Some(windowing_orders) =
+                forward_windowing_orders(self.window_support_level, rendered_windowing_orders)?
+            {
+                stage_outputs.push(ActiveStageOutput::WindowingOrders(windowing_orders));
+            }
+        }
         for update in processor_updates {
             match update {
                 UpdateKind::None => {}
@@ -348,11 +356,6 @@ impl ActiveStage {
                     if let Some(windowing_orders) =
                         process_fast_path_windowing_orders(self.window_support_level, &data)?
                     {
-                        stage_outputs.push(ActiveStageOutput::WindowingOrders(windowing_orders));
-                    }
-                }
-                UpdateKind::WindowingOrders(orders) => {
-                    if let Some(windowing_orders) = forward_windowing_orders(self.window_support_level, orders)? {
                         stage_outputs.push(ActiveStageOutput::WindowingOrders(windowing_orders));
                     }
                 }
@@ -1238,18 +1241,9 @@ fn process_slow_path_graphics(
                 .map(|updates| (updates, None))
         }
         GraphicsUpdateType::Orders => {
+            // With drawing orders on, the windowing orders are forwarded by `push_processor_updates`.
             if let Some(updates) = fast_path_processor.process_slow_path_orders(image, &mut src)? {
-                let mut windowing_orders = None;
-                let mut other_updates = Vec::with_capacity(updates.len());
-                for update in updates {
-                    match update {
-                        UpdateKind::WindowingOrders(orders) => {
-                            windowing_orders = forward_windowing_orders(window_support_level, orders)?;
-                        }
-                        other => other_updates.push(other),
-                    }
-                }
-                return Ok((other_updates, windowing_orders));
+                return Ok((updates, None));
             }
             let Some(window_support_level) = window_support_level else {
                 return Ok((Vec::new(), None));

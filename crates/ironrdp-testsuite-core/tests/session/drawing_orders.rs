@@ -132,8 +132,8 @@ fn opaque_rect_fills_and_reports_damage() {
     assert_eq!(pixel(&image, 40, 59), BLACK);
 }
 
-// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2 (TS_BOUNDS: the bounding rectangle clips the order); reference FreeRDP
-// libfreerdp/gdi/gdi.c gdi_set_bounds (right and bottom are inclusive)
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2 (TS_BOUNDS: the bounding rectangle clips the order); reference
+// FreeRDP/FreeRDP@16a7c2ec2fd0 libfreerdp/gdi/gdi.c gdi_set_bounds (right and bottom are inclusive)
 #[test]
 fn order_bounds_clip_drawing() {
     let (mut stage, mut image) = stage(Some(32));
@@ -200,8 +200,9 @@ fn scr_blt_copies_overlapping_areas_from_the_original_pixels() {
     assert_eq!(pixel(&image, 2, 0), BLACK);
 }
 
-// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.3 (BS_HATCHED, HS_HORIZONTAL); reference FreeRDP libfreerdp/gdi/gdi.c
-// (GDI_BS_HATCHED_PATTERNS: clear bits take the foreground color)
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.3 (BS_HATCHED, HS_HORIZONTAL); reference
+// FreeRDP/FreeRDP@16a7c2ec2fd0 libfreerdp/gdi/gdi.c (GDI_BS_HATCHED_PATTERNS) and libfreerdp/codec/color.c
+// (freerdp_image_copy_from_monochrome: clear bits take the foreground color)
 #[test]
 fn hatched_pat_blt_uses_fore_color_for_clear_bits() {
     let (mut stage, mut image) = stage(Some(32));
@@ -307,8 +308,8 @@ fn glyphs_are_clipped_to_the_background_rectangle() {
     assert_eq!(pixel(&image, 30, 20), BLUE);
 }
 
-// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.13 (fOpRedundant: the text background is transparent); reference FreeRDP
-// libfreerdp/gdi/graphics.c (gdi_Glyph_BeginDraw fills nothing when fOpRedundant is set)
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.13 (fOpRedundant: the text background is transparent); reference
+// FreeRDP/FreeRDP@16a7c2ec2fd0 libfreerdp/gdi/graphics.c (gdi_Glyph_BeginDraw fills nothing when fOpRedundant is set)
 #[test]
 fn redundant_opaque_rectangle_leaves_the_background_transparent() {
     let (mut stage, mut image) = stage(Some(32));
@@ -339,19 +340,22 @@ fn glyph_distances_are_unsigned() {
     assert_eq!(pixel(&image, 26, 20), BLACK);
 }
 
-// oracle: mutant guard against laying out vertical text horizontally; MS-RDPEGDI §2.2.2.2.1.1.2.13 says SO_VERTICAL
-// text runs top to bottom but not how far each glyph advances, and FreeRDP only advances horizontally, so advancing by
-// the glyph height is an interpretation
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.13 (SO_VERTICAL text runs top to bottom, and each glyph delta is the distance
+// to the next glyph); reference FreeRDP/FreeRDP@16a7c2ec2fd0 libfreerdp/cache/glyph.c (update_glyph_offset adds the delta to y
+// for SO_VERTICAL text)
 #[test]
-fn vertical_text_advances_down() {
+fn vertical_text_deltas_move_down() {
     let (mut stage, mut image) = stage(Some(32));
     let mut orders = cache_glyph();
-    // SO_VERTICAL and SO_CHAR_INC_EQUAL_BM_BASE: each 8x2 glyph advances by its height.
-    orders.extend_from_slice(&glyph_index_with(0x25, 0, [20, 20, 59, 40], [0; 4], &[5, 5]));
+    // SO_VERTICAL: the first glyph stays at (20, 20), the second starts 3 pixels below it.
+    orders.extend_from_slice(&glyph_index_with(0x04, 0, [20, 20, 59, 40], [0; 4], &[5, 0, 5, 3]));
     draw(&mut stage, &mut image, 2, &orders);
-    assert_eq!(pixel(&image, 20, 22), WHITE);
-    assert_eq!(pixel(&image, 24, 23), WHITE);
-    assert_eq!(pixel(&image, 28, 20), BLACK);
+    assert_eq!(pixel(&image, 20, 20), WHITE);
+    assert_eq!(pixel(&image, 24, 21), WHITE);
+    assert_eq!(pixel(&image, 20, 23), WHITE);
+    assert_eq!(pixel(&image, 24, 24), WHITE);
+    // Laid out horizontally, the second glyph would cover (24, 20).
+    assert_eq!(pixel(&image, 24, 20), BLACK);
 }
 
 // oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.13 (SO_REVERSED: horizontal text runs right to left)
@@ -587,8 +591,8 @@ fn mem_blt_offscreen_to_screen(stage: &mut ActiveStage, image: &mut DecodedImage
     draw(stage, image, 1, &mem_blt);
 }
 
-// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.7 (ScrBlt: the source is the screen); reference FreeRDP
-// libfreerdp/gdi/gdi.c (gdi_scrblt reads gdi->primary while drawing on an offscreen bitmap)
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.7 (ScrBlt: the source is the screen); reference
+// FreeRDP/FreeRDP@16a7c2ec2fd0 libfreerdp/gdi/gdi.c (gdi_scrblt reads gdi->primary while drawing on an offscreen bitmap)
 #[test]
 fn scr_blt_onto_an_offscreen_bitmap_reads_the_screen() {
     let (mut stage, mut image) = stage(Some(32));
@@ -655,8 +659,8 @@ fn waiting_list_bitmap_is_drawn_by_mem_blt() {
     assert_eq!(pixel(&image, 10, 10), RED);
 }
 
-// oracle: reference FreeRDP libfreerdp/cache/bitmap.c (update_gdi_cache_bitmap_v2 decodes a 16 bpp bitmap as 15 bpp
-// in a 15 bpp session)
+// oracle: reference FreeRDP/FreeRDP@16a7c2ec2fd0 libfreerdp/cache/bitmap.c (update_gdi_cache_bitmap_v2 decodes a 16 bpp
+// bitmap as 15 bpp in a 15 bpp session)
 #[test]
 fn sixteen_bpp_bitmap_in_a_fifteen_bpp_session_is_rgb555() {
     let (mut stage, mut image) = stage(Some(15));
@@ -867,8 +871,9 @@ fn draw_cached_bitmap(width: u8, height: u8, bpp_id: u16, compressed: bool, data
 }
 
 proptest! {
-    // oracle: property; the interleaved RLE (MS-RDPBCGR 2.2.9.1.1.3.1.2.4, REGULAR_COLOR_IMAGE runs) and RDP 6.0
-    // planar (MS-RDPEGDI 2.2.2.5.1) encodings of a bitmap draw the same pixels as its uncompressed encoding
+    // oracle: property; the uncompressed (MS-RDPEGDI 2.2.2.2.1.2.3, bottom row first), interleaved RLE (MS-RDPBCGR
+    // 2.2.9.1.1.3.1.2.4, REGULAR_COLOR_IMAGE runs) and RDP 6.0 planar (MS-RDPEGDI 2.2.2.5.1) encodings of a bitmap all
+    // draw the generated pixels
     #[test]
     fn compressed_cached_bitmaps_draw_like_uncompressed_ones(
         (width, height, pixels) in (1u8..=8, 1u8..=8).prop_flat_map(|(width, height)| {
@@ -879,17 +884,21 @@ proptest! {
     ) {
         use ironrdp_graphics::rdp6::{BitmapStreamEncoder, RgbChannels};
 
-        // Both encodings store the bottom row first.
+        // Every encoding stores the bottom row first, so generated pixel i lands on row height - 1 - i / width.
         let bgr: Vec<u8> = pixels.iter().flat_map(|&[r, g, b]| [b, g, r]).collect();
+        let uncompressed = draw_cached_bitmap(width, height, 5, false, &bgr);
+        for (i, &[r, g, b]) in pixels.iter().enumerate() {
+            let x = i % usize::from(width);
+            let y = usize::from(height) - 1 - i / usize::from(width);
+            let at = (y * usize::from(SIZE) + x) * 4;
+            prop_assert_eq!(&uncompressed[at..at + 4], &[r, g, b, 0xFF][..], "pixel ({}, {})", x, y);
+        }
         let mut rle = Vec::new();
         for run in bgr.chunks(31 * 3) {
             rle.push(0x80 | u8::try_from(run.len() / 3).unwrap()); // REGULAR_COLOR_IMAGE
             rle.extend_from_slice(run);
         }
-        prop_assert_eq!(
-            draw_cached_bitmap(width, height, 5, true, &rle),
-            draw_cached_bitmap(width, height, 5, false, &bgr)
-        );
+        prop_assert_eq!(&draw_cached_bitmap(width, height, 5, true, &rle), &uncompressed);
 
         let rgb: Vec<u8> = pixels.iter().flatten().copied().collect();
         let mut planar = vec![0; rgb.len() * 2 + 64];
@@ -897,10 +906,9 @@ proptest! {
             .encode_bitmap::<RgbChannels>(&rgb, &mut planar, planar_rle)
             .unwrap();
         planar.truncate(length);
-        let bgrx: Vec<u8> = pixels.iter().flat_map(|&[r, g, b]| [b, g, r, 0]).collect();
         prop_assert_eq!(
             draw_cached_bitmap(width, height, 6, true, &planar),
-            draw_cached_bitmap(width, height, 6, false, &bgrx)
+            uncompressed
         );
     }
 }
