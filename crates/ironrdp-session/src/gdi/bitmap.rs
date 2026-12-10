@@ -70,6 +70,7 @@ pub(super) struct BitmapData<'a> {
 }
 
 /// A bitmap from a Cache Bitmap order.
+#[derive(Clone)]
 pub(super) struct CachedBitmap {
     /// The bitmap, with palette indices resolved through the session palette.
     pub(super) surface: Surface,
@@ -135,8 +136,15 @@ pub(super) fn decode_cache_bitmap(
         let layout = Layout::of(bpp)?;
         let row = width * layout.bytes_per_pixel();
         let padded = row.next_multiple_of(4);
-        // Rows are normally padded to four bytes; accept tightly packed data as well.
-        let stride = if padded * height <= data.len() { padded } else { row };
+        // Rows are normally padded to four bytes, except perhaps the last one.
+        // Tightly packed data is accepted only at its exact length, so truncated padded data is not misread as it.
+        let stride = if padded * (height - 1) + row <= data.len() {
+            padded
+        } else if row * height == data.len() {
+            row
+        } else {
+            return None;
+        };
         (data, layout, stride)
     };
 

@@ -214,8 +214,8 @@ pub(super) fn pixel(format: PixelFormat, [r, g, b]: [u8; 3]) -> u32 {
     u32::from_ne_bytes(bytes)
 }
 
-/// Evaluates a ternary raster operation ([MS-RDPEGDI] 2.2.2.2.1.1.1.7) on pattern, source and
-/// destination bits.
+/// Evaluates a ternary raster operation ([MS-RDPEGDI] 2.2.2.2.1.1.1.7 Ternary Raster Operation Index) on pattern,
+/// source and destination bits.
 ///
 /// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
 fn rop3(rop: u8, p: u32, s: u32, d: u32) -> u32 {

@@ -55,7 +55,7 @@ const OFFSCREEN_SOURCE: u8 = 0xFF;
 ///
 /// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
 const COLOR_TABLE_CACHE_ENTRIES: usize = 6;
-/// flAccel flags of the text orders ([MS-RDPEGDI] 2.2.2.2.1.1.2.13).
+/// flAccel flags of the text orders ([MS-RDPEGDI] 2.2.2.2.1.1.2.13 GlyphIndex).
 ///
 /// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
 const SO_VERTICAL: u8 = 0x04;
@@ -67,7 +67,7 @@ const FRAGMENT_ADD: u8 = 0xFF;
 /// The coordinate value that means "same as the background rectangle" in FastIndex and FastGlyph.
 const SAME_AS_BACKGROUND: i32 = -32768;
 
-/// Hatch patterns, top row first; a set bit is background ([MS-RDPEGDI] 2.2.2.2.1.1.2.3).
+/// Hatch patterns, top row first; a set bit is background ([MS-RDPEGDI] 2.2.2.2.1.1.2.3 PatBlt).
 ///
 /// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
 const HATCH_PATTERNS: [[u8; 8]; 6] = [
@@ -121,9 +121,7 @@ impl OrderRenderer {
             decoder: OrderDecoder::new(),
             color_depth: config.color_depth,
             planar: BitmapStreamDecoder::default(),
-            bitmaps: limits
-                .bitmap_cache_entries
-                .map(|count| core::iter::repeat_with(|| None).take(usize::from(count)).collect()),
+            bitmaps: limits.bitmap_cache_entries.map(|count| vec![None; usize::from(count)]),
             waiting_bitmaps: Default::default(),
             color_tables: Default::default(),
             glyphs: limits
@@ -140,7 +138,7 @@ impl OrderRenderer {
         }
     }
 
-    /// Renders a fast-path Orders update ([MS-RDPEGDI] 2.2.2.2).
+    /// Renders a fast-path Orders update ([MS-RDPEGDI] 2.2.2.2 Fast-Path Orders Update).
     ///
     /// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
     pub(crate) fn process_fast_path(
@@ -156,7 +154,7 @@ impl OrderRenderer {
         self.render(image, palette, orders)
     }
 
-    /// Renders a slow-path Orders update, read after its `updateType` field ([MS-RDPEGDI] 2.2.2.1).
+    /// Renders a slow-path Orders update, read after its `updateType` field ([MS-RDPEGDI] 2.2.2.1 Orders Update).
     ///
     /// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
     pub(crate) fn process_slow_path(
@@ -327,8 +325,8 @@ impl OrderRenderer {
     /// Decodes and stores a cached bitmap, or the waiting list bitmap ([MS-RDPEGDI] 2.2.2.2.1.2.3: CBR2_DO_NOT_CACHE
     /// places the bitmap in the last entry of the cache).
     ///
-    /// Revision 1 and Revision 2 bitmaps larger than the tile size of their cache ([MS-RDPEGDI] 3.1.1.1.1) are
-    /// dropped, which bounds the memory the caches take.
+    /// Revision 1 and Revision 2 bitmaps larger than the tile size of their cache ([MS-RDPEGDI] 3.1.1.1.1 Bitmap
+    /// Caches) are dropped, which bounds the memory the caches take.
     ///
     /// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
     fn cache_bitmap(
@@ -408,7 +406,7 @@ impl OrderRenderer {
             BrushStyle::Cached(index) => {
                 let index = usize::from(index);
                 // The low nibble is the color depth of the cached brush, BMF_1BPP for a monochrome one
-                // ([MS-RDPEGDI] 2.2.2.2.1.1.2.3).
+                // ([MS-RDPEGDI] 2.2.2.2.1.1.2.3 PatBlt).
                 if brush.style & 0x0F == 1 {
                     Pattern::Mono {
                         rows: (*self.mono_brushes.get(index)?)?,
@@ -519,9 +517,13 @@ impl OrderRenderer {
                 scr_blt(target, screen, format, clip, &[(dst, o.src_x, o.src_y)], o.rop)
             }
             PrimaryOrder::MultiScrBlt(o) => {
-                let blits: Vec<_> = delta_rects(&o.rectangles)
-                    .into_iter()
-                    .map(|rect| (rect, o.src_x + rect.left - o.left, o.src_y + rect.top - o.top))
+                let blits: Vec<_> = o
+                    .rectangles
+                    .iter()
+                    .map(|r| {
+                        let rect = Rect::from_size(r.left, r.top, r.width, r.height);
+                        (rect, o.src_x + rect.left - o.left, o.src_y + rect.top - o.top)
+                    })
                     .collect();
                 scr_blt(target, screen, format, clip, &blits, o.rop)
             }
@@ -632,8 +634,7 @@ impl OrderRenderer {
                     recolored = bitmap.with_color_table(format, table);
                     Some(recolored.as_ref().unwrap_or(&bitmap.surface))
                 }
-                (cached, None) => cached.map(|bitmap| &bitmap.surface),
-                (None, Some(_)) => None,
+                (cached, _) => cached.map(|bitmap| &bitmap.surface),
             }
         };
         let Some(surface) = surface else {
@@ -708,7 +709,7 @@ impl OrderRenderer {
             return Ok(empty());
         };
 
-        let mut layout = Vec::new();
+        let mut glyphs = Vec::new();
         let mut position = text.origin;
         lay_out_glyphs(
             text,
@@ -716,7 +717,7 @@ impl OrderRenderer {
             glyph_cache,
             &mut self.fragments,
             &mut position,
-            &mut layout,
+            &mut glyphs,
             true,
         );
 
@@ -726,19 +727,6 @@ impl OrderRenderer {
             .map(|rect| (rect, Pattern::Solid(self.color(format, palette, text.opaque_color))));
         let glyph_clip = text.background.map_or(*clip, |background| background.intersect(clip));
 
-        let glyphs: Vec<_> = layout
-            .iter()
-            .filter_map(|&(x, y, index)| {
-                let glyph = glyph_cache.get(usize::from(index))?.as_ref()?;
-                let rect = Rect::from_size(
-                    x + i32::from(glyph.x),
-                    y + i32::from(glyph.y),
-                    i32::from(glyph.cx),
-                    i32::from(glyph.cy),
-                );
-                Some((rect, glyph))
-            })
-            .collect();
         let extent = glyphs.iter().fold(
             opaque.as_ref().map_or_else(empty, |(rect, _)| rect.intersect(clip)),
             |extent, (rect, _)| extent.union(&rect.intersect(&glyph_clip)),
@@ -961,7 +949,7 @@ fn text_rect(left: i32, top: i32, right: i32, bottom: i32) -> Option<Rect> {
 impl<'a> TextOrder<'a> {
     fn from_glyph_index(order: &'a GlyphIndex) -> Self {
         let background = text_rect(order.bk_left, order.bk_top, order.bk_right, order.bk_bottom);
-        // A redundant opaque rectangle means a transparent background ([MS-RDPEGDI] 2.2.2.2.1.1.2.13).
+        // A redundant opaque rectangle means a transparent background ([MS-RDPEGDI] 2.2.2.2.1.1.2.13 GlyphIndex).
         let opaque = if order.f_op_redundant != 0 {
             None
         } else {
@@ -995,7 +983,7 @@ impl<'a> TextOrder<'a> {
         text
     }
 
-    /// Resolves the FastIndex and FastGlyph rectangle shorthands ([MS-RDPEGDI] 2.2.2.2.1.1.2.14).
+    /// Resolves the FastIndex and FastGlyph rectangle shorthands ([MS-RDPEGDI] 2.2.2.2.1.1.2.14 FastIndex).
     ///
     /// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
     #[expect(clippy::too_many_arguments, reason = "mirrors the order fields")]
@@ -1055,7 +1043,7 @@ impl<'a> TextOrder<'a> {
     }
 }
 
-/// Reads a glyph distance ([MS-RDPEGDI] 2.2.2.2.1.1.2.13).
+/// Reads a glyph distance ([MS-RDPEGDI] 2.2.2.2.1.1.2.13 GlyphIndex).
 ///
 /// > If the distance is greater than 127 (0x7F), then the value 0x80 MUST be used, and the following two bytes will be
 /// > set to contain the actual distance formatted as an unsigned integer in little-endian order.
@@ -1080,20 +1068,21 @@ fn read_delta(data: &[u8], index: &mut usize) -> i32 {
     }
 }
 
-/// Resolves glyph indices and fragment operators ([MS-RDPEGDI] 2.2.2.2.1.1.2.13) into glyph
-/// positions, storing fragments as it goes.
+/// Resolves glyph indices and fragment operators ([MS-RDPEGDI] 2.2.2.2.1.1.2.13 GlyphIndex) into the cached glyphs
+/// and the rectangles they are drawn in, storing fragments as it goes.
+/// Glyphs missing from the cache are skipped.
 ///
 /// Fragments do not nest: a fragment is laid out by a recursive call with `allow_fragments`
 /// off, which keeps this terminating.
 ///
 /// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
-fn lay_out_glyphs(
+fn lay_out_glyphs<'a>(
     text: &TextOrder<'_>,
     data: &[u8],
-    glyph_cache: &[Option<Glyph>],
+    glyph_cache: &'a [Option<Glyph>],
     fragments: &mut [Option<Vec<u8>>],
     position: &mut (i32, i32),
-    layout: &mut Vec<(i32, i32, u8)>,
+    layout: &mut Vec<(Rect, &'a Glyph)>,
     allow_fragments: bool,
 ) {
     let vertical = text.fl_accel & SO_VERTICAL != 0;
@@ -1142,9 +1131,18 @@ fn lay_out_glyphs(
                 if text.has_deltas() {
                     advance(read_delta(data, &mut index), position);
                 }
-                layout.push((position.0, position.1, glyph));
+                let cached = glyph_cache.get(usize::from(glyph)).and_then(Option::as_ref);
+                if let Some(cached) = cached {
+                    let rect = Rect::from_size(
+                        position.0 + i32::from(cached.x),
+                        position.1 + i32::from(cached.y),
+                        i32::from(cached.cx),
+                        i32::from(cached.cy),
+                    );
+                    layout.push((rect, cached));
+                }
                 if text.fl_accel & SO_CHAR_INC_EQUAL_BM_BASE != 0 {
-                    if let Some(Some(cached)) = glyph_cache.get(usize::from(glyph)) {
+                    if let Some(cached) = cached {
                         let size = if vertical { cached.cy } else { cached.cx };
                         advance(i32::from(size), position);
                     }
@@ -1156,7 +1154,7 @@ fn lay_out_glyphs(
     }
 }
 
-/// Brush style of a [`Brush`] ([MS-RDPEGDI] 2.2.2.2.1.1.2.3).
+/// Brush style of a [`Brush`] ([MS-RDPEGDI] 2.2.2.2.1.1.2.3 PatBlt).
 ///
 /// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
