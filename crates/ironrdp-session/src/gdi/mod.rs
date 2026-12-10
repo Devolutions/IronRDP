@@ -5,9 +5,8 @@
 //! advertises.
 //! It draws into the [`DecodedImage`] or into the current offscreen bitmap.
 //!
-//! UNTESTED: drawing under a software pointer has no rendering test.
-//! Neither has the advance of vertical text with SO_CHAR_INC_EQUAL_BM_BASE, which uses the glyph
-//! height: [MS-RDPEGDI] 2.2.2.2.1.1.2.13 does not say how far vertical glyphs advance then, and
+//! UNTESTED: the advance of vertical text with SO_CHAR_INC_EQUAL_BM_BASE, which uses the glyph
+//! height, has no rendering test: [MS-RDPEGDI] 2.2.2.2.1.1.2.13 does not say how far vertical glyphs advance then, and
 //! FreeRDP advances horizontally.
 //!
 //! [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
