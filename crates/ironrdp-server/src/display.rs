@@ -390,6 +390,11 @@ pub struct DisplayContext {
     /// The `cache_index` of a [`ColorPointer`] sent as a Color Pointer Update must be less than this;
     /// one promoted to a Large Pointer Update is checked against [`Self::pointer_cache_size`].
     pub color_pointer_cache_size: u16,
+
+    /// The largest pointer side, in pixels, the client accepts: 384 with `LARGE_POINTER_FLAG_384x384`, 96 with
+    /// `LARGE_POINTER_FLAG_96x96` in its Large Pointer Capability Set (MS-RDPBCGR 2.2.7.2.7), 32 otherwise. A larger
+    /// [`RGBAPointer`] is dropped.
+    pub max_pointer_size: u16,
 }
 
 impl core::fmt::Debug for DisplayContext {
@@ -398,6 +403,7 @@ impl core::fmt::Debug for DisplayContext {
             .field("display_suppressed", &self.display_suppressed)
             .field("autodetect", &self.autodetect)
             .field("pointer_cache_size", &self.pointer_cache_size)
+            .field("max_pointer_size", &self.max_pointer_size)
             .field("color_pointer_cache_size", &self.color_pointer_cache_size)
             .finish_non_exhaustive()
     }

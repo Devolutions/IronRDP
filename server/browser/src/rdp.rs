@@ -29,6 +29,7 @@ use crate::download::runtime::Downloads;
 use crate::egfx::{EgfxOutput, EgfxPresenter};
 use crate::frames::{Consumer, FrameStore};
 use crate::location::{LocationInput, SessionViewConfig, base_zoom_for_scale};
+use crate::pointer::Pointer;
 use crate::pump::Pump;
 use crate::sound::AudioOutput;
 use crate::webauthn::WebAuthnInput;
@@ -305,6 +306,9 @@ struct Updates {
     frames: watch::Receiver<Frame>,
     store: Arc<FrameStore>,
     cursors: watch::Receiver<CursorShape>,
+    /// The client's scale, at which the cursors are drawn.
+    session_view: watch::Receiver<SessionViewConfig>,
+    pointer: Pointer,
     egfx: EgfxPresenter,
     /// The desktop size this session sends.
     size: (u16, u16),
@@ -383,20 +387,38 @@ impl RdpServerDisplayUpdates for Updates {
                     height: self.size.1,
                 })));
             }
-            if std::mem::take(&mut self.cursor_pending) || self.cursors.has_changed().unwrap_or(false) {
+            if std::mem::take(&mut self.cursor_pending)
+                || self.cursors.has_changed().unwrap_or(false)
+                || self.session_view.has_changed().unwrap_or(false)
+            {
                 let cursor = self.cursors.borrow_and_update().clone();
-                return Ok(Some(cursor.to_display_update()));
+                let scale = self
+                    .session_view
+                    .borrow_and_update()
+                    .desktop_scale_factor
+                    .unwrap_or(100);
+                return Ok(Some(self.pointer.show(cursor, scale)));
             }
             if let Some(update) = self.next_bitmap() {
                 return Ok(Some(update));
             }
             let egfx_attached = self.egfx.is_attached();
+            let next_frame = self.pointer.next_frame();
             tokio::select! {
                 changed = self.cursors.changed() => {
                     if changed.is_err() {
                         return Ok(None);
                     }
                     self.cursor_pending = true;
+                }
+                changed = self.session_view.changed() => {
+                    if changed.is_err() {
+                        return Ok(None);
+                    }
+                    self.cursor_pending = true;
+                }
+                () = tokio::time::sleep_until(next_frame.unwrap_or_else(tokio::time::Instant::now)), if next_frame.is_some() => {
+                    return Ok(Some(self.pointer.advance()));
                 }
                 changed = self.frames.changed() => {
                     if changed.is_err() {
@@ -453,6 +475,8 @@ impl RdpServerDisplay for Bridge {
             frames: self.frames.clone(),
             store: Arc::clone(&self.store),
             cursors: self.cursors.clone(),
+            session_view: self.session_view.subscribe(),
+            pointer: Pointer::new(context.pointer_cache_size, context.max_pointer_size),
             egfx: self.egfx.presenter(context.gfx_handle, size),
             size,
             activated: size,
@@ -466,6 +490,22 @@ impl RdpServerDisplay for Bridge {
         // A client asks for whatever its window measures, such as a maximized window on a monitor larger than the
         // browser supports, or several monitors in one desktop. The browser shows one view, so it takes the size of
         // the whole layout, clamped to what it supports; the client scrolls or scales whatever does not fit.
+        // A client moved to a monitor of another scale sends a layout with that scale.
+        if let Some(scale) = layout
+            .monitors()
+            .iter()
+            .find(|monitor| monitor.is_primary())
+            .and_then(|monitor| monitor.desktop_scale_factor())
+        {
+            self.session_view.send_if_modified(|view| {
+                if view.desktop_scale_factor == Some(scale) {
+                    return false;
+                }
+                view.desktop_scale_factor = Some(scale);
+                view.base_zoom = base_zoom_for_scale(Some(scale));
+                true
+            });
+        }
         let (requested_width, requested_height) = layout.desktop_size();
         let width = requested_width.clamp(320, 3840);
         let height = requested_height.clamp(240, 2160);

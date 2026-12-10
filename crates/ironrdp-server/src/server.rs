@@ -2404,6 +2404,7 @@ impl ConnectionDriver {
             gfx_handle: None,
             pointer_cache_size: 0,
             color_pointer_cache_size: 0,
+            max_pointer_size: 32,
         };
         Self::new(stage, display, None)
     }
@@ -3639,6 +3640,7 @@ impl RdpServer {
             gfx_handle,
             pointer_cache_size: 0,
             color_pointer_cache_size: 0,
+            max_pointer_size: 32,
         }
     }
 
@@ -6216,6 +6218,15 @@ impl RdpServer {
         )?;
         conn.display.pointer_cache_size = pointer_cache_size;
         conn.display.color_pointer_cache_size = color_pointer_cache_size;
+        // UNTESTED: `max_pointer_size` follows the client's Large Pointer Capability Set.
+        conn.display.max_pointer_size = if large_pointer_flags.contains(LargePointerSupportFlags::UP_TO_384X384_PIXELS)
+        {
+            384
+        } else if large_pointer_flags.contains(LargePointerSupportFlags::UP_TO_96X96_PIXELS) {
+            96
+        } else {
+            32
+        };
 
         // By default every connection gets a cookie at activation. On request, only one that came
         // back with a verified cookie does.

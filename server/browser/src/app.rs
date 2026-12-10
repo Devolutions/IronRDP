@@ -16,7 +16,7 @@ use tokio::sync::watch;
 use crate::audio::AudioInput;
 use crate::camera::CameraInput;
 use crate::clipboard::{Clipboard, ClipboardItem, Snapshot};
-use crate::cursor::{BuiltinCursor, CursorShape};
+use crate::cursor::{CursorShape, NamedCursor};
 use crate::download::{Limits, runtime::Downloads};
 use crate::frames::FrameStore;
 use crate::location::{LocationInput, SessionViewConfig};
@@ -977,8 +977,8 @@ fn run_browser(
         }
         let active_cursor = match input.position().map(|(x, y)| model.chrome_hover(x, y)) {
             Some(ChromeHover::Content) => tab_cursors.get(&model.active_id()).cloned().unwrap_or_default(),
-            Some(ChromeHover::Address) => CursorShape::builtin(BuiltinCursor::IBeam),
-            Some(ChromeHover::Interactive) => CursorShape::builtin(BuiltinCursor::Hand),
+            Some(ChromeHover::Address) => CursorShape::Named(NamedCursor::IBeam),
+            Some(ChromeHover::Interactive) => CursorShape::Named(NamedCursor::Hand),
             Some(ChromeHover::Arrow) | None => CursorShape::Default,
         };
         cursors.send_if_modified(|current| {
