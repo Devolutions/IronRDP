@@ -418,6 +418,16 @@ State machines to drive an RDP connection acceptance sequence
 
 Extendable skeleton for implementing custom RDP servers.
 
+#### [`crates/ironrdp-server-session`](./crates/ironrdp-server-session) (@uchouT)
+
+State machines to drive the server side of an RDP session after the connection sequence.
+
+**Architectural Invariant**: the crate does no I/O and reads no clock or random source itself.
+
+**Architectural Invariant**: the crate holds protocol state only. The transport, the write queue,
+and state that outlives a connection belong to the driver, and so do rules that only manage them.
+The driver passes in what the protocol needs to know about them, such as when a PDU was sent.
+
 #### [`crates/ironrdp-mstsgu`](./crates/ironrdp-mstsgu) (@steffengy)
 
 Terminal Services Gateway Server Protocol implementation.
