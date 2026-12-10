@@ -394,7 +394,7 @@ pub(crate) fn run(main_args: &cef::MainArgs, sandbox_info: *mut u8) -> anyhow::R
         return cleanup;
     }
     let content = model.content_dimensions();
-    let started = private_clipboard(args.clipboard).and_then(|private| {
+    let started = private_clipboard().and_then(|private| {
         let devices = remote_devices(&args)?;
         engine.create(
             model.active_id(),
@@ -464,15 +464,16 @@ pub(crate) fn run(main_args: &cef::MainArgs, sandbox_info: *mut u8) -> anyhow::R
     let (location, location_receiver) = LocationInput::new(location_policy.is_enabled());
     let (session_view_tx, session_view_rx) = watch::channel(SessionViewConfig::default());
     let (sender, commands) = mpsc::sync_channel(256);
-    let clipboard = private.map(|private| {
-        let (bridge, incoming) = Clipboard::new();
-        let bridge = bridge.with_staging_dir(profile.path().join("clipboard"));
-        ClipboardLink {
-            private,
-            bridge,
-            incoming,
-        }
-    });
+    let clipboard = BrowserClipboard {
+        private,
+        redirect: args.clipboard.then(|| {
+            let (bridge, incoming) = Clipboard::new();
+            ClipboardLink {
+                bridge: bridge.with_staging_dir(profile.path().join("clipboard")),
+                incoming,
+            }
+        }),
+    };
     let stop = Arc::new(AtomicBool::new(false));
     let server = rdp::start(
         runtime,
@@ -496,7 +497,7 @@ pub(crate) fn run(main_args: &cef::MainArgs, sandbox_info: *mut u8) -> anyhow::R
         Arc::clone(&stop),
         rdp::Redirection {
             downloads: downloads.clone(),
-            clipboard: clipboard.as_ref().map(|link| link.bridge.clone()),
+            clipboard: clipboard.redirect.as_ref().map(|link| link.bridge.clone()),
             sound,
             audio: AudioInput::new(devices.media),
             camera: CameraInput::new(devices.media),
@@ -631,36 +632,64 @@ struct Channels<'a> {
     location: watch::Receiver<Option<ironrdp_rdpel::server::LocationFix>>,
     session_view: watch::Receiver<SessionViewConfig>,
     commands: mpsc::Receiver<rdp::Command>,
-    clipboard: Option<ClipboardLink>,
+    clipboard: BrowserClipboard,
 }
 
-/// Browser side of clipboard redirection, owned by the CEF UI thread.
-struct ClipboardLink {
+/// The browser's private clipboard, owned by the CEF UI thread, and its redirection to the client when enabled.
+struct BrowserClipboard {
     private: PrivateClipboard,
+    redirect: Option<ClipboardLink>,
+}
+
+/// Browser side of clipboard redirection.
+struct ClipboardLink {
     bridge: Clipboard,
     incoming: watch::Receiver<Option<ClipboardItem>>,
 }
 
-impl ClipboardLink {
+impl BrowserClipboard {
     fn exchange(&mut self) -> anyhow::Result<()> {
-        if self.incoming.has_changed()? {
-            let item = self.incoming.borrow_and_update().clone();
+        let Some(link) = &mut self.redirect else {
+            return Ok(());
+        };
+        if link.incoming.has_changed()? {
+            let item = link.incoming.borrow_and_update().clone();
             if let Some(item) = item {
                 let paths: Vec<_> = item.files.iter().map(std::path::PathBuf::as_path).collect();
                 self.private.write(&item.snapshot, &paths)?;
             }
         }
         if let Some(snapshot) = self.private.take_change()? {
-            self.bridge.offer(snapshot);
+            link.bridge.offer(snapshot);
+        }
+        Ok(())
+    }
+
+    /// Puts text the chrome copied on the browser's clipboard, where pages paste it, and offers it to the client.
+    fn copy_text(&mut self, text: String) -> anyhow::Result<()> {
+        let snapshot = Snapshot {
+            text: Some(text),
+            ..Snapshot::default()
+        };
+        self.private.write(&snapshot, &[])?;
+        if let Some(link) = &self.redirect {
+            link.bridge.offer(snapshot);
+        }
+        Ok(())
+    }
+
+    /// Clears what the last session left on the browser's clipboard, when that came from or went to its client.
+    fn reset(&mut self) -> anyhow::Result<()> {
+        if self.redirect.is_some() {
+            self.private.write(&Snapshot::default(), &[])?;
         }
         Ok(())
     }
 }
 
 /// Loads the private clipboard, which is required to keep pages off the host clipboard.
-fn private_clipboard(redirect: bool) -> anyhow::Result<Option<PrivateClipboard>> {
-    let private = PrivateClipboard::load().context("browser startup requires the private-clipboard CEF runtime")?;
-    Ok(redirect.then_some(private))
+fn private_clipboard() -> anyhow::Result<PrivateClipboard> {
+    PrivateClipboard::load().context("browser startup requires the private-clipboard CEF runtime")
 }
 
 /// Remote capture devices and authenticator, kept on the CEF UI thread for the browser's lifetime.
@@ -870,9 +899,7 @@ fn run_browser(
                         resize_content(model, engine)?;
                         popup_positions.clear();
                     }
-                    if let Some(link) = &mut clipboard {
-                        link.private.write(&Snapshot::default(), &[])?;
-                    }
+                    clipboard.reset()?;
                     if completion.send(()).is_err() {
                         tracing::trace!("RDP server stopped waiting for CEF reset");
                     }
@@ -880,13 +907,11 @@ fn run_browser(
                 }
             };
             if let Some(action) = action {
-                perform(model, engine, input, action)?;
+                perform(model, engine, input, &mut clipboard, action)?;
             }
             dirty = true;
         }
-        if let Some(link) = &mut clipboard {
-            link.exchange()?;
-        }
+        clipboard.exchange()?;
         for event in engine.poll()? {
             match event {
                 native::Event::Paint {
@@ -1144,11 +1169,18 @@ fn perform(
     model: &mut Model,
     engine: &mut native::Engine,
     input: &mut input::Input,
+    clipboard: &mut BrowserClipboard,
     action: Action,
 ) -> anyhow::Result<()> {
     input.release_content(engine);
     match action {
         Action::CancelDownloads => engine.cancel_downloads(),
+        Action::Copy { text } => clipboard.copy_text(text)?,
+        Action::Paste => {
+            if let Some(text) = clipboard.private.text()? {
+                model.text(&text);
+            }
+        }
         Action::NewTab => open_tab(model, engine, input, "about:blank")?,
         Action::Activate { id } => {
             model.activate(id)?;

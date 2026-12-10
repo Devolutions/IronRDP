@@ -97,6 +97,24 @@ class ClipboardRunner(e2e.Runner):
             time.sleep(0.2)
         raise AssertionError("{} did not reach the client: {!r}".format(name, last))
 
+    def address_paste_until(self, name, url, marker):
+        """Paste the client's URL into the address field and open it, until the page it names shows.
+
+        As in `paste_until`, an early paste may see the previous item, which reopens the current page.
+        """
+        self.agent("clipboard-set", "--text", url)
+        deadline = time.monotonic() + TIMEOUT
+        while time.monotonic() < deadline:
+            self.shortcut(0x26)
+            self.shortcut(0x2f)
+            self.key(0x1c)
+            try:
+                x, y, color = marker
+                return self.expect(name, [(x, y + CHROME_HEIGHT, color)], timeout=2)
+            except AssertionError:
+                self.steps[:] = [step for step in self.steps if step["name"] != name]
+        raise AssertionError(name + " never opened the pasted address")
+
     def disconnect(self):
         self.agent("disconnect")
         deadline = time.monotonic() + TIMEOUT
@@ -166,6 +184,20 @@ class ClipboardRunner(e2e.Runner):
         # oracle: spec Clipboard API and events §8.1.1 (copy of a text selection).
         self.copy_until("06-browser-text", (100, CHROME_HEIGHT + 216),
                         lambda: self.agent("clipboard-get").strip() == "browser→client ✓" or None)
+
+        # oracle: Chromium's omnibox: Ctrl+L selects the whole address and Ctrl+C copies it.
+        fixture_url = self.base_url + "clipboard.html"
+        self.agent("clipboard-set", "--text", "stale")
+        self.shortcut(0x26)
+        self.shortcut(0x2e)
+        deadline = time.monotonic() + TIMEOUT
+        while self.agent("clipboard-get").strip() != fixture_url:
+            if time.monotonic() > deadline:
+                raise AssertionError("the copied address did not reach the client")
+            time.sleep(0.2)
+        self.steps.append({"name": "06-address-copied"})
+        # oracle: Chromium's omnibox: Ctrl+V replaces the selected address with the clipboard's text.
+        self.address_paste_until("06-address-pasted", self.base_url + "second.html", (48, 48, "ffaa00"))
 
         self.disconnect()
         self.connect(endpoint, ("--prop", "redirectclipboard:i:0"))
