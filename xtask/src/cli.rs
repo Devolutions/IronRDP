@@ -40,8 +40,9 @@ TASKS:
                           Bump the versions, requirements, lockfiles and changelogs of the
                           crates to release, optionally writing the release PR description
   release publish [--dry-run]
-                          Publish the releasable crates whose version has no tag yet, tag
-                          them, and create their GitHub Releases
+                          Publish the releasable crates whose version is not on crates.io yet
+  release tag [--dry-run] Tag the published versions that have no tag on origin yet, and create
+                          their GitHub Releases
   release check-public-deps [--fix]
                           Require a breaking release for released crates whose public
                           dependencies take one, applying the bumps with --fix
@@ -139,6 +140,9 @@ pub enum Action {
         semver_checks: bool,
     },
     ReleasePublish {
+        dry_run: bool,
+    },
+    ReleaseTag {
         dry_run: bool,
     },
     ReleaseCheckPublicDeps {
@@ -249,6 +253,9 @@ pub fn parse_args() -> anyhow::Result<Args> {
                     semver_checks: !args.contains("--no-semver-checks"),
                 },
                 Some("publish") => Action::ReleasePublish {
+                    dry_run: args.contains("--dry-run"),
+                },
+                Some("tag") => Action::ReleaseTag {
                     dry_run: args.contains("--dry-run"),
                 },
                 Some("check-public-deps") => Action::ReleaseCheckPublicDeps {

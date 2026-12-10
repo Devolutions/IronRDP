@@ -122,6 +122,7 @@ fn main() -> anyhow::Result<()> {
             release::prepare(&sh, &release::PrepareOptions { pr_body, semver_checks })?
         }
         Action::ReleasePublish { dry_run } => release::publish(&sh, dry_run)?,
+        Action::ReleaseTag { dry_run } => release::tag(&sh, dry_run)?,
         Action::ReleaseCheckPublicDeps { fix } => release::check_public_deps(&sh, fix)?,
         Action::FuzzCorpusFetch => fuzz::corpus_fetch(&sh)?,
         Action::FuzzCorpusMin { target } => fuzz::corpus_minify(&sh, target)?,

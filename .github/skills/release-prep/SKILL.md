@@ -13,6 +13,7 @@ Other commit types, such as `chore`, `style`, `refactor`, `test` and `ci`, do no
 The PR description lists each release with its reasons, the cargo-semver-checks results, and the crates held back from publishing.
 Confirm by hand each version under "Not semver-checked", since cargo-semver-checks could not rule out a breaking change there.
 A crate missing from crates.io is held with its dependants, because trusted publishing cannot create a crate; publish it manually once, then push its `<name>-v<version>` tag at the published commit so later releases start from it.
+A version prepared earlier but never published, such as one bumped while the crate was held, is released again from its last tag, and its changelog section is regenerated with every change since that tag.
 Use `public-dependency` to identify `# public` edges, then compare each proposed bump with the crate's own changes and the PR's release table.
 A breaking change in a public dependency requires a breaking release of its consumer: minor before 1.0, major after 1.0.
 A patch dependency release needs no consumer bump when the existing requirement already accepts it.

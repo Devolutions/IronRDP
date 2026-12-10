@@ -1,38 +1,50 @@
-//! Publishes the crates of a merged release PR, tags each version and creates the GitHub Releases.
+//! Publishes the crates of a merged release PR, then tags each published version and creates the GitHub Releases.
+//!
+//! The two are separate commands so that the token that pushes tags and creates GitHub Releases is never in the
+//! environment of `cargo publish`, which runs the build scripts of the published crates and their dependencies.
 
 use std::collections::BTreeSet;
 
-use super::{Package, Status, changelog};
+use super::{Package, ReleaseState, Status, changelog};
 use crate::prelude::*;
 
-/// Publishes every releasable crate whose version has no tag on `origin` yet, dependencies first.
+/// The releasable crates whose current version is at or after their latest tag, dependencies first.
+fn current_releases<'a>(state: &ReleaseState<'a>) -> Vec<&'a Package> {
+    state
+        .order
+        .iter()
+        .copied()
+        .filter(|package| match state.statuses.get(package.name.as_str()) {
+            Some(Status::Releasable { last }) => *last <= package.version,
+            Some(Status::Held { reason }) => {
+                println!("Hold `{}`: {reason}", package.name);
+                false
+            }
+            None => false,
+        })
+        .collect()
+}
+
+fn is_published(state: &ReleaseState<'_>, package: &Package) -> bool {
+    state
+        .published
+        .get(&package.name)
+        .is_some_and(|versions| versions.contains(&package.version))
+}
+
+/// Publishes every releasable crate whose version is not on crates.io yet, dependencies first.
 ///
-/// Publishing, tagging and the GitHub Release are each done only when missing, so a failed run can be re-run from the same commit:
-/// a version already on crates.io is only tagged, and a tagged version still gets its missing GitHub Release.
-/// `CARGO_REGISTRY_TOKEN` authenticates `cargo publish`, and `GH_TOKEN` creates the GitHub Releases.
+/// A version already on crates.io is skipped, so a failed run can be re-run from the same commit.
+/// `CARGO_REGISTRY_TOKEN` authenticates `cargo publish`.
 pub fn publish(sh: &Shell, dry_run: bool) -> anyhow::Result<()> {
     let _s = Section::new("RELEASE-PUBLISH");
 
     let packages = super::workspace_packages(sh)?;
     let state = super::release_state(sh, &packages)?;
-    let pushed_tags = remote_tags(sh)?;
-
-    let mut to_publish: Vec<&Package> = Vec::new();
-    let mut to_release: Vec<&Package> = Vec::new();
-
-    for package in &state.order {
-        match state.statuses.get(package.name.as_str()) {
-            Some(Status::Releasable { last }) if *last <= package.version => {
-                if !pushed_tags.contains(&package.tag(package.version)) {
-                    to_publish.push(package);
-                } else if package.settings.github_release {
-                    to_release.push(package);
-                }
-            }
-            Some(Status::Held { reason }) => println!("Hold `{}`: {reason}", package.name),
-            _ => {}
-        }
-    }
+    let to_publish: Vec<&Package> = current_releases(&state)
+        .into_iter()
+        .filter(|package| !is_published(&state, package))
+        .collect();
 
     for package in &to_publish {
         println!("Publish `{}` {}", package.name, package.version);
@@ -53,41 +65,55 @@ pub fn publish(sh: &Shell, dry_run: bool) -> anyhow::Result<()> {
 
     for package in &to_publish {
         let name = &package.name;
-        let version = package.version.to_string();
-        let tag = package.tag(package.version);
+        let features = package.settings.publish_features.join(",");
+        let mut args = Vec::new();
 
-        if state
-            .published
-            .get(name)
-            .is_some_and(|versions| versions.contains(&package.version))
-        {
-            println!("Skip publishing `{name}` {version}, already on crates.io");
-        } else {
-            let features = package.settings.publish_features.join(",");
-            let mut args = Vec::new();
-
-            if !features.is_empty() {
-                args.extend(["--features".to_owned(), features]);
-            }
-
-            if package.settings.no_verify {
-                args.push("--no-verify".to_owned());
-            }
-
-            cmd!(sh, "{CARGO} publish --package {name} {args...}").run()?;
+        if !features.is_empty() {
+            args.extend(["--features".to_owned(), features]);
         }
 
-        // A tag left by an earlier run whose push failed is replaced.
-        cmd!(sh, "git tag --force {tag} HEAD").run()?;
-        cmd!(sh, "git push origin refs/tags/{tag}").run()?;
-
-        if package.settings.github_release {
-            github_release(sh, package, &tag)?;
+        if package.settings.no_verify {
+            args.push("--no-verify".to_owned());
         }
+
+        cmd!(sh, "{CARGO} publish --package {name} {args...}").run()?;
     }
 
-    for package in &to_release {
-        github_release(sh, package, &package.tag(package.version))?;
+    Ok(())
+}
+
+/// Tags at `HEAD` every releasable version that is on crates.io but has no tag on `origin`, and creates the missing GitHub Releases.
+///
+/// Each step is done only when missing, so a failed run can be re-run from the same commit.
+/// Git and `gh` authenticate with `GH_TOKEN`; the GitHub Releases it creates trigger release-binaries.yml.
+pub fn tag(sh: &Shell, dry_run: bool) -> anyhow::Result<()> {
+    let _s = Section::new("RELEASE-TAG");
+
+    let packages = super::workspace_packages(sh)?;
+    let state = super::release_state(sh, &packages)?;
+    let pushed_tags = remote_tags(sh)?;
+
+    for package in current_releases(&state) {
+        let tag = package.tag(package.version);
+
+        if !is_published(&state, package) {
+            println!("Skip `{}` {}, not on crates.io", package.name, package.version);
+            continue;
+        }
+
+        if !pushed_tags.contains(&tag) {
+            println!("Tag {tag}");
+
+            if !dry_run {
+                // A tag left by an earlier run whose push failed is replaced.
+                cmd!(sh, "git tag --force {tag} HEAD").run()?;
+                cmd!(sh, "git push origin refs/tags/{tag}").run()?;
+            }
+        }
+
+        if package.settings.github_release && !dry_run {
+            github_release(sh, package, &tag)?;
+        }
     }
 
     Ok(())

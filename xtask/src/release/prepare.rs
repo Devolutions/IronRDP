@@ -49,7 +49,11 @@ pub fn prepare(sh: &Shell, options: &PrepareOptions) -> anyhow::Result<()> {
     }
 
     let packages = super::workspace_packages(sh)?;
-    let super::ReleaseState { order, statuses, .. } = super::release_state(sh, &packages)?;
+    let super::ReleaseState {
+        order,
+        statuses,
+        published,
+    } = super::release_state(sh, &packages)?;
     let root_now: toml::Table = sh.read_file("Cargo.toml")?.parse().context("parse Cargo.toml")?;
     let by_name: BTreeMap<&str, &Package> = packages
         .iter()
@@ -74,8 +78,12 @@ pub fn prepare(sh: &Shell, options: &PrepareOptions) -> anyhow::Result<()> {
             package.version
         );
 
-        // A merged release whose publication has not completed: the publish job's re-run finishes it.
-        if last < package.version && has_release_section(sh, package, package.version)? {
+        // A version on crates.io past the latest tag was published by a release whose tagging has not completed.
+        if last < package.version
+            && published
+                .get(&package.name)
+                .is_some_and(|versions| versions.contains(&package.version))
+        {
             awaiting.push(format!("`{}` {}", package.name, package.version));
             continue;
         }
@@ -111,7 +119,8 @@ pub fn prepare(sh: &Shell, options: &PrepareOptions) -> anyhow::Result<()> {
         }
 
         if last < package.version {
-            reasons.push(format!("manifest already at {}", package.version));
+            // Such as a version prepared while the crate was held: it never shipped, so its changelog section is regenerated.
+            reasons.push(format!("unpublished {} prepared earlier", package.version));
         }
 
         if !inherited_updates.is_empty() {
@@ -130,10 +139,10 @@ pub fn prepare(sh: &Shell, options: &PrepareOptions) -> anyhow::Result<()> {
         );
     }
 
-    // Releasing on top of them would plan their versions again, or move their requirements away from what crates.io may already hold.
+    // Releasing on top of them would plan their versions again, or move their requirements away from what crates.io holds.
     anyhow::ensure!(
         awaiting.is_empty(),
-        "merged releases are not published yet, re-run the `Release crates` job of the release merge first: {}",
+        "published versions have no release tag yet, re-run the `Release crates` job of the release merge that published them: {}",
         awaiting.join(", ")
     );
 
@@ -175,12 +184,6 @@ pub fn prepare(sh: &Shell, options: &PrepareOptions) -> anyhow::Result<()> {
     }
 
     Ok(())
-}
-
-fn has_release_section(sh: &Shell, package: &Package, version: Version) -> anyhow::Result<bool> {
-    let path = package.changelog_path();
-
-    Ok(sh.path_exists(&path) && changelog::section(&sh.read_file(&path)?, version).is_some())
 }
 
 /// Raises the versions that cargo-semver-checks finds too small for the named crates.
@@ -394,7 +397,14 @@ fn apply(
         let section = changelog::add_build_entries(&section, &entries);
         let changelog_path = package.changelog_path();
         let existing = if sh.path_exists(&changelog_path) {
-            Some(sh.read_file(&changelog_path)?)
+            let changelog = sh.read_file(&changelog_path)?;
+
+            // The new section covers every change since the last release, including those of an unpublished version.
+            Some(if plan.last < package.version {
+                changelog::remove_section(&changelog, package.version)
+            } else {
+                changelog
+            })
         } else {
             None
         };

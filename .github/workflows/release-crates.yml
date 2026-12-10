@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       commit:
-        description: Commit to prepare the release PR from (defaults to the head of the selected branch)
+        description: Commit to prepare the release PR from (defaults to the head of master)
         required: false
         type: string
       force:
@@ -23,12 +23,20 @@ on:
 env:
   # The release job publishes only a merged PR from this branch of this repository.
   RELEASE_BRANCH: release/crates
+  # Git asks `gh` for credentials, which hands it the `GH_TOKEN` of the current step, so the bot token reaches only
+  # the steps that push, never a step that builds crates and runs their build scripts.
+  GIT_CONFIG_COUNT: 2
+  GIT_CONFIG_KEY_0: credential.helper
+  GIT_CONFIG_VALUE_0: ''
+  GIT_CONFIG_KEY_1: credential.helper
+  GIT_CONFIG_VALUE_1: '!gh auth git-credential'
 
 jobs:
   # Prepare the next release on the release branch and open or update its PR.
   open-pr:
     name: Open release PR
-    if: ${{ github.event_name != 'push' }}
+    # A dispatch from another branch would not see the open release PR of master and would overwrite its review commits.
+    if: ${{ github.event_name != 'push' && github.ref == 'refs/heads/master' }}
     environment: cratesio-publish
     runs-on: ubuntu-latest
     # Every run writes the same release branch, whichever ref it was dispatched from.
@@ -43,7 +51,7 @@ jobs:
           ref: ${{ inputs.commit || github.sha }}
           # The release tags and the history since each of them decide what to release.
           fetch-depth: 0
-          token: ${{ secrets.DEVOLUTIONSBOT_WRITE_TOKEN }}
+          persist-credentials: false
 
       # Reviewers push fixes to the release PR as commits on top of the generated one.
       # UNTESTED: a scheduled run must leave an open release PR alone while its branch holds more than
@@ -61,7 +69,8 @@ jobs:
           $tip = git rev-parse --verify --quiet "refs/remotes/origin/$Env:RELEASE_BRANCH"
           echo "tip=$tip" >> $Env:GITHUB_OUTPUT
 
-          $pr = gh pr list --head $Env:RELEASE_BRANCH --base $Env:BASE_BRANCH --state open --json number --jq '.[0].number'
+          # A fork's PR can use the same branch name, so only a PR from this repository counts.
+          $pr = gh pr list --head $Env:RELEASE_BRANCH --base $Env:BASE_BRANCH --state open --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].number'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           if (-not $pr) {
@@ -123,7 +132,7 @@ jobs:
           $body = Join-Path $Env:RUNNER_TEMP 'release-pr.md'
           # Looked up again rather than taken from the guard: the PR can be closed or merged while the release is prepared,
           # and editing it then would leave the new branch without an open PR.
-          $pr = gh pr list --head $Env:RELEASE_BRANCH --base $Env:BASE_BRANCH --state open --json number --jq '.[0].number'
+          $pr = gh pr list --head $Env:RELEASE_BRANCH --base $Env:BASE_BRANCH --state open --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].number'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           if ($pr) {
@@ -176,8 +185,7 @@ jobs:
           ref: refs/pull/${{ steps.release-pr.outputs.number }}/head
           # The existing tags tell which versions are already released.
           fetch-depth: 0
-          # Pushing the tags with the bot token lets the GitHub Releases created from them trigger release-binaries.yml.
-          token: ${{ secrets.DEVOLUTIONSBOT_WRITE_TOKEN }}
+          persist-credentials: false
 
       - name: Install build dependencies
         if: ${{ steps.release-pr.outputs.number }}
@@ -192,6 +200,14 @@ jobs:
         if: ${{ steps.release-pr.outputs.number }}
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-          # Ensure the published GitHub Releases trigger release-binaries.yml.
-          GH_TOKEN: ${{ secrets.DEVOLUTIONSBOT_WRITE_TOKEN }}
         run: cargo xtask release publish -v
+
+      # Runs after a failed publication too, so that the versions it did publish are tagged.
+      # UNTESTED: the tags and GitHub Releases must be pushed with the bot token through `gh auth git-credential`;
+      # after changing this step, check that the next release's GitHub Releases start release-binaries.yml.
+      - name: Tag the published versions
+        if: ${{ !cancelled() && steps.release-pr.outputs.number }}
+        env:
+          # Pushing as the bot lets the GitHub Releases trigger release-binaries.yml.
+          GH_TOKEN: ${{ secrets.DEVOLUTIONSBOT_WRITE_TOKEN }}
+        run: cargo xtask release tag -v

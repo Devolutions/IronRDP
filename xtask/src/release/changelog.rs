@@ -126,6 +126,25 @@ pub(super) fn insert(changelog: Option<&str>, header: &str, section: &str) -> St
     out
 }
 
+/// Removes the release section of `version` and everything up to the next release header.
+pub(super) fn remove_section(changelog: &str, version: Version) -> String {
+    let header = format!("## [[{version}]");
+    let lines: Vec<&str> = changelog.lines().collect();
+
+    let Some(start) = lines.iter().position(|line| line.starts_with(&header)) else {
+        return changelog.to_owned();
+    };
+
+    let end = lines[start + 1..]
+        .iter()
+        .position(|line| line.starts_with("## ["))
+        .map_or(lines.len(), |offset| start + 1 + offset);
+    let mut out = [&lines[..start], &lines[end..]].concat().join("\n");
+    out.push('\n');
+
+    out
+}
+
 /// Returns the body of the release section of `version`, without its header line.
 pub(super) fn section(changelog: &str, version: Version) -> Option<String> {
     let header = format!("## [[{version}]");
@@ -232,6 +251,23 @@ mod tests {
         let changelog = insert(changelog, "# Changelog\n", &release);
 
         assert_eq!(section(&changelog, v(version)).as_deref(), Some(body));
+    }
+
+    // oracle: reference crates/ironrdp-server/CHANGELOG.md, whose 0.14.0 section was prepared while the crate was held and never published
+    #[test]
+    fn unpublished_section_is_replaced_by_the_new_release() {
+        let changelog = "# Changelog\n\n\n## [[0.14.0](b)] - 2026-10-27\n\n- Prepared\n\n\n\n## [[0.13.0](a)] - 2026-07-10\n\n- Old\n";
+
+        let changelog = insert(
+            Some(&remove_section(changelog, v("0.14.0"))),
+            "",
+            "## [[0.15.0](c)] - 2026-12-10\n\n- Prepared\n- New",
+        );
+
+        assert_eq!(
+            changelog,
+            "# Changelog\n\n\n## [[0.15.0](c)] - 2026-12-10\n\n- Prepared\n- New\n\n\n\n## [[0.13.0](a)] - 2026-07-10\n\n- Old\n"
+        );
     }
 
     // oracle: reference crates/ironrdp-svc/CHANGELOG.md, whose sections end where the next release header starts

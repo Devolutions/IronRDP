@@ -14,7 +14,7 @@ use tinyjson::JsonValue;
 
 use self::conventional::Change;
 pub use self::prepare::{PrepareOptions, prepare};
-pub use self::publish::publish;
+pub use self::publish::{publish, tag};
 use crate::prelude::*;
 
 /// Installs the tools that `prepare` runs.
