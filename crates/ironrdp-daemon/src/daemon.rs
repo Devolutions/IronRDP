@@ -16,7 +16,7 @@ use anyhow::Context as _;
 use ironrdp_cfg::PropertySetExt as _;
 use ironrdp_client::config::{ConfigBuilder, MissingField};
 use ironrdp_client::output_channel::{OutputEventReceiver, output_channel};
-use ironrdp_client::rail::RailControlEvent;
+use ironrdp_client::rail::{RailControlEvent, RailInputEvent};
 use ironrdp_client::rdp::{
     RailExecuteFailureReason as ClientRailExecuteFailureReason, RdpClient, RdpInputEvent, RdpInputSender,
     RdpOutputEvent,
@@ -27,7 +27,9 @@ use ironrdp_cliprdr::pdu::{ClipboardFileAttributes, ClipboardGeneralCapabilityFl
 use ironrdp_input::{Database, MousePosition, Operation, Scancode, WheelRotations};
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp_propertyset::{PropertySet, Value};
-use ironrdp_rail::pdu::{ExecutePdu, RailPdu};
+use ironrdp_rail::pdu::{
+    ActivatePdu, ExecutePdu, RailPdu, Rectangle as RailRectangle, SystemCommand, SystemCommandPdu, WindowMovePdu,
+};
 use ironrdp_tls::CertificateValidation;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
@@ -46,8 +48,8 @@ use crate::ipc::{
     ClipboardFileEntry, ConnState, KeyFilter, KeyInput, MAX_CLIPBOARD_FILE_BYTES, MAX_CLIPBOARD_FILE_LIST_ENTRIES,
     MAX_KEY_BATCH_EVENTS, MAX_RAIL_RETAINED_EVENTS, MAX_UNICODE_TEXT_CHARS, NowDiagnostics, Payload, PenFrameRequest,
     PropValue, PropertyDump, PropertyEntry, RailEvent, RailEventDump, RailEventKind, RailExecuteFailureReason,
-    RailExecuteRequest, RailLaunchInfo, RailStatusInfo, Request, Response, SessionInfo, StatusInfo, TouchFrameRequest,
-    pen_event_from_request, touch_event_from_request,
+    RailExecuteRequest, RailLaunchInfo, RailStatusInfo, RailWindowAction, RailWindowControlRequest, RailWindowList,
+    Request, Response, SessionInfo, StatusInfo, TouchFrameRequest, pen_event_from_request, touch_event_from_request,
 };
 use crate::known_certificates::{
     ACCEPT_CERTIFICATE_PROPERTY, CertificateRejection, Fingerprint, KnownCertificates, normalize_endpoint,
@@ -984,6 +986,8 @@ impl Daemon {
                 timeout_ms,
             } => DaemonResponse::Single(self.rail_wait(after_sequence, timeout_ms).await),
             Request::RailExecute(request) => DaemonResponse::Single(self.rail_execute(request)),
+            Request::RailWindows => DaemonResponse::Single(self.rail_windows()),
+            Request::RailWindowControl(request) => DaemonResponse::Single(self.rail_window_control(request)),
         }
     }
 
@@ -1720,6 +1724,94 @@ impl Daemon {
         permit.send(RdpInputEvent::RailExecute(execute));
         session.rail_notify.notify_waiters();
         Response::Ok(Payload::RailLaunch(launch))
+    }
+
+    fn rail_windows(&self) -> Response {
+        let guard = self.state.lock().expect("daemon state poisoned");
+        let Some(session) = guard.as_ref() else {
+            return Response::typed_error(crate::ipc::AgentErrorCategory::Unavailable, "no active session");
+        };
+        let live = session.live.lock().expect("session live state poisoned");
+        Response::Ok(Payload::RailWindows(RailWindowList {
+            generation: live.rail.generation,
+            windows: live.rail_desktop.window_infos(),
+        }))
+    }
+
+    fn rail_window_control(&self, request: RailWindowControlRequest) -> Response {
+        let RailWindowControlRequest { window_id, action } = request;
+        let event = match action {
+            RailWindowAction::Activate => RailInputEvent::Activate(ActivatePdu {
+                window_id,
+                enabled: true,
+            }),
+            RailWindowAction::Move {
+                left,
+                top,
+                right,
+                bottom,
+            } => {
+                if right <= left || bottom <= top {
+                    return Response::typed_error(
+                        crate::ipc::AgentErrorCategory::InvalidRequest,
+                        "RAIL window rectangle is empty",
+                    );
+                }
+                RailInputEvent::WindowMove(WindowMovePdu {
+                    window_id,
+                    rectangle: RailRectangle {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    },
+                })
+            }
+            RailWindowAction::SystemCommand(raw) => match SystemCommand::try_from(raw) {
+                Ok(command) => RailInputEvent::SystemCommand(SystemCommandPdu { window_id, command }),
+                Err(_) => {
+                    return Response::typed_error(
+                        crate::ipc::AgentErrorCategory::InvalidRequest,
+                        format!("unsupported RAIL system command 0x{raw:04X}"),
+                    );
+                }
+            },
+        };
+
+        let guard = self.state.lock().expect("daemon state poisoned");
+        let Some(session) = guard.as_ref() else {
+            return Response::typed_error(crate::ipc::AgentErrorCategory::Unavailable, "no active session");
+        };
+        if !session.rail_enabled {
+            return Response::typed_error(
+                crate::ipc::AgentErrorCategory::Unavailable,
+                "RAIL is not enabled for this session",
+            );
+        }
+        let live = session.live.lock().expect("session live state poisoned");
+        if !matches!(live.state, ConnState::Connected) || !live.rail.handshake_complete {
+            return Response::typed_error(
+                crate::ipc::AgentErrorCategory::Unavailable,
+                "RAIL session is not ready for window control",
+            );
+        }
+        if !live.rail_desktop.knows_window(window_id) {
+            return Response::typed_error(
+                crate::ipc::AgentErrorCategory::InvalidRequest,
+                format!("unknown RAIL window 0x{window_id:08X}"),
+            );
+        }
+        drop(live);
+        match session.input_tx.try_reserve() {
+            Ok(permit) => {
+                permit.send(RdpInputEvent::Rail(event));
+                Response::ok()
+            }
+            Err(_) => Response::typed_error(
+                crate::ipc::AgentErrorCategory::Unavailable,
+                "session input channel is unavailable",
+            ),
+        }
     }
 
     fn screenshot(&self) -> Response {
@@ -3110,7 +3202,9 @@ mod tests {
         filetime_to_unix_secs, negotiate_until_session_ends, notify, spawn_output_consumer, system_time_to_filetime,
     };
     use crate::ipc::{AgentErrorCategory, Payload, Response};
-    use ironrdp_rpc::ipc::{RailEventKind, RailExecuteRequest, RailLaunchInfo};
+    use ironrdp_rpc::ipc::{
+        RailEventKind, RailExecuteRequest, RailLaunchInfo, RailWindowAction, RailWindowControlRequest,
+    };
     use ironrdp_tls::CertificateValidation;
 
     #[test]
@@ -4401,6 +4495,43 @@ mod tests {
 
         assert!(matches!(response, Response::Err(error) if error.message == "RAIL is not enabled for this session"));
         assert!(matches!(input_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+    }
+
+    // oracle: mutant window control that skips the known-window check or sends a different RAIL PDU
+    #[test]
+    fn rail_window_control_sends_only_for_announced_windows() {
+        use ironrdp_client::rail::RailInputEvent;
+        use ironrdp_pdu::window::{WindowOrder, WindowOrderBody, WindowingOrder};
+        use ironrdp_rail::pdu::SystemCommand;
+
+        let (daemon, mut input_rx, live, _) = active_rail_session(true);
+        {
+            let mut live = live.lock().expect("session live state poisoned");
+            live.rail.handshake_complete = true;
+            live.rail_desktop.apply_orders(&[WindowingOrder::Window(WindowOrder {
+                window_id: 5,
+                is_new: true,
+                body: WindowOrderBody::State(Box::default()),
+            })]);
+        }
+        let control = |window_id, action| daemon.rail_window_control(RailWindowControlRequest { window_id, action });
+
+        assert!(matches!(
+            control(6, RailWindowAction::Activate),
+            Response::Err(error) if error.message == "unknown RAIL window 0x00000006"
+        ));
+        assert!(matches!(
+            control(5, RailWindowAction::SystemCommand(0x1234)),
+            Response::Err(error) if error.category == AgentErrorCategory::InvalidRequest
+        ));
+        assert!(matches!(input_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+
+        assert_eq!(control(5, RailWindowAction::SystemCommand(0xF060)), Response::ok());
+        assert!(matches!(
+            input_rx.try_recv(),
+            Ok(RdpInputEvent::Rail(RailInputEvent::SystemCommand(pdu)))
+                if pdu.window_id == 5 && pdu.command == SystemCommand::Close
+        ));
     }
 
     #[test]

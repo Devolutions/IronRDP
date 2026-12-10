@@ -11,9 +11,10 @@
 
 use std::collections::BTreeMap;
 
+use crate::ipc::RailWindowInfo;
 use ironrdp_egfx::compositor::WindowUpdate;
 use ironrdp_pdu::geometry::ExclusiveRectangle;
-use ironrdp_pdu::window::{DesktopOrder, ShowState, WindowOrder, WindowOrderBody, WindowingOrder};
+use ironrdp_pdu::window::{DesktopOrder, MonitoredDesktop, ShowState, WindowOrder, WindowOrderBody, WindowingOrder};
 use tracing::warn;
 
 use crate::daemon::Frame;
@@ -32,6 +33,8 @@ pub(crate) struct RailDesktop {
     windows: BTreeMap<u32, RailWindow>,
     /// Window IDs from the topmost down, as the last Desktop Information order listed them.
     z_order: Vec<u32>,
+    /// The window the last Desktop Information order reported active.
+    active_window_id: Option<u32>,
     /// Whether any window content arrived, so that the desktop is presented from windows.
     presented: bool,
     /// Total length of every window's `rgba`, held within [`MAX_RETAINED_BYTES`].
@@ -48,6 +51,12 @@ struct RailWindow {
     shape: Option<Vec<ExclusiveRectangle>>,
     width: u16,
     height: u16,
+    /// Whether a window order announced the window, rather than only its surface.
+    announced: bool,
+    owner_window_id: Option<u32>,
+    title: Option<String>,
+    /// The window size of the last order that carried one.
+    window_size: Option<(u32, u32)>,
     /// RGBA8888, row-major, `width * height * 4` bytes.
     rgba: Vec<u8>,
 }
@@ -59,6 +68,7 @@ impl RailDesktop {
             height,
             windows: BTreeMap::new(),
             z_order: Vec::new(),
+            active_window_id: None,
             presented: false,
             retained_bytes: 0,
         }
@@ -80,6 +90,7 @@ impl RailDesktop {
     fn clear_windows(&mut self) {
         self.windows.clear();
         self.z_order.clear();
+        self.active_window_id = None;
         self.retained_bytes = 0;
     }
 
@@ -94,10 +105,13 @@ impl RailDesktop {
                     if desktop.resets_windows() {
                         self.clear_windows();
                     }
-                    if let DesktopOrder::ActivelyMonitored(desktop) = desktop
-                        && let Some(z_order) = &desktop.z_order
-                    {
-                        self.z_order.clone_from(z_order);
+                    if let DesktopOrder::ActivelyMonitored(desktop) = desktop {
+                        if let Some(z_order) = &desktop.z_order {
+                            self.z_order.clone_from(z_order);
+                        }
+                        if let Some(active) = desktop.active_window_id {
+                            self.active_window_id = (active != MonitoredDesktop::NO_ACTIVE_WINDOW).then_some(active);
+                        }
                     }
                 }
                 WindowingOrder::NotifyIcon(_) => {}
@@ -112,12 +126,25 @@ impl RailDesktop {
                     self.retained_bytes -= window.rgba.len();
                 }
                 self.z_order.retain(|id| *id != order.window_id);
+                if self.active_window_id == Some(order.window_id) {
+                    self.active_window_id = None;
+                }
             }
             WindowOrderBody::State(state) => {
                 let window = self.windows.entry(order.window_id).or_insert_with(|| RailWindow {
                     visible: true,
                     ..RailWindow::default()
                 });
+                window.announced = true;
+                if let Some(owner) = state.owner_window_id {
+                    window.owner_window_id = (owner != 0).then_some(owner);
+                }
+                if let Some(title) = &state.title {
+                    window.title = Some(title.clone());
+                }
+                if let Some(size) = state.window_size {
+                    window.window_size = Some((size.width, size.height));
+                }
                 if let Some(offset) = state.window_offset {
                     window.x = offset.x;
                     window.y = offset.y;
@@ -191,6 +218,40 @@ impl RailDesktop {
         }
         self.presented = true;
         window.copy_region(region, data)
+    }
+
+    /// The windows the server announced, by ID.
+    pub(crate) fn window_infos(&self) -> Vec<RailWindowInfo> {
+        self.windows
+            .iter()
+            .filter(|(_, window)| window.announced)
+            .map(|(&window_id, window)| {
+                let (width, height) = window
+                    .window_size
+                    .unwrap_or_else(|| (u32::from(window.width), u32::from(window.height)));
+                RailWindowInfo {
+                    window_id,
+                    owner_window_id: window.owner_window_id,
+                    title: window.title.clone(),
+                    x: window.x,
+                    y: window.y,
+                    width,
+                    height,
+                    visible: window.visible,
+                    z_index: self
+                        .z_order
+                        .iter()
+                        .position(|id| *id == window_id)
+                        .and_then(|index| u32::try_from(index).ok()),
+                    active: self.active_window_id == Some(window_id),
+                }
+            })
+            .collect()
+    }
+
+    /// Whether the server announced `window_id` and has not deleted it.
+    pub(crate) fn knows_window(&self, window_id: u32) -> bool {
+        self.windows.get(&window_id).is_some_and(|window| window.announced)
     }
 
     /// The desktop with every visible window drawn over black, or `None` before any window content
@@ -311,7 +372,7 @@ fn blend(below: u32, red: u8, green: u8, blue: u8, alpha: u8) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use ironrdp_pdu::window::{MonitoredDesktop, WindowPoint, WindowState};
+    use ironrdp_pdu::window::{WindowPoint, WindowSize, WindowState};
 
     use super::*;
 
@@ -380,6 +441,84 @@ mod tests {
         let frame = desktop.compose().expect("windows have pixels");
 
         assert_eq!(pixel(&frame, 0, 0), 0x0000_00FF);
+    }
+
+    // oracle: spec MS-RDPERP §2.2.1.3.1.2.1, §2.2.1.3.3.2.1
+    #[test]
+    fn window_infos_report_announced_windows_with_stacking_and_activity() {
+        let mut desktop = RailDesktop::new(800, 600);
+        desktop.apply_orders(&[
+            WindowingOrder::Window(WindowOrder {
+                window_id: 1,
+                is_new: true,
+                body: WindowOrderBody::State(Box::new(WindowState {
+                    owner_window_id: Some(0),
+                    title: Some("Editor".to_owned()),
+                    window_offset: Some(WindowPoint { x: 10, y: 20 }),
+                    window_size: Some(WindowSize {
+                        width: 300,
+                        height: 200,
+                    }),
+                    ..WindowState::default()
+                })),
+            }),
+            WindowingOrder::Window(WindowOrder {
+                window_id: 2,
+                is_new: true,
+                body: WindowOrderBody::State(Box::new(WindowState {
+                    owner_window_id: Some(1),
+                    show_state: Some(ShowState::Minimized),
+                    ..WindowState::default()
+                })),
+            }),
+            placed_at(3, 0, 0),
+            WindowingOrder::Window(WindowOrder {
+                window_id: 3,
+                is_new: false,
+                body: WindowOrderBody::Deleted,
+            }),
+            WindowingOrder::Desktop(DesktopOrder::ActivelyMonitored(MonitoredDesktop {
+                active_window_id: Some(1),
+                z_order: Some(vec![1]),
+                ..MonitoredDesktop::default()
+            })),
+        ]);
+        // Pixels for a window no order announced.
+        fill(&mut desktop, 9, 4, 4, RED);
+
+        let infos = desktop.window_infos();
+
+        assert_eq!(
+            infos,
+            [
+                RailWindowInfo {
+                    window_id: 1,
+                    owner_window_id: None,
+                    title: Some("Editor".to_owned()),
+                    x: 10,
+                    y: 20,
+                    width: 300,
+                    height: 200,
+                    visible: true,
+                    z_index: Some(0),
+                    active: true,
+                },
+                RailWindowInfo {
+                    window_id: 2,
+                    owner_window_id: Some(1),
+                    title: None,
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 0,
+                    visible: false,
+                    z_index: None,
+                    active: false,
+                },
+            ]
+        );
+        assert!(!desktop.knows_window(3));
+        assert!(!desktop.knows_window(9));
     }
 
     // oracle: spec MS-RDPERP §2.2.1.3.1.2.1

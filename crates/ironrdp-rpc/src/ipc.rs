@@ -551,6 +551,10 @@ pub enum Request {
     },
     /// Queue a validated RAIL Execute request.
     RailExecute(RailExecuteRequest),
+    /// List the RemoteApp windows the server announced.
+    RailWindows,
+    /// Ask the server to act on one announced RemoteApp window.
+    RailWindowControl(RailWindowControlRequest),
     /// Return the last text received from the remote clipboard, if any.
     ClipboardGet,
     /// Set the local clipboard text and advertise it to the remote (`CF_UNICODETEXT` only).
@@ -704,6 +708,8 @@ impl fmt::Debug for Request {
                 .field("timeout_ms", timeout_ms)
                 .finish(),
             Self::RailExecute(request) => f.debug_tuple("RailExecute").field(request).finish(),
+            Self::RailWindows => f.write_str("RailWindows"),
+            Self::RailWindowControl(request) => f.debug_tuple("RailWindowControl").field(request).finish(),
             Self::ClipboardGet => f.write_str("ClipboardGet"),
             // Never print clipboard contents.
             Self::ClipboardSet { text } => f.debug_struct("ClipboardSet").field("text_len", &text.len()).finish(),
@@ -801,6 +807,8 @@ pub enum Payload {
     RailEvents(RailEventDump),
     /// A locally assigned RAIL launch identifier.
     RailLaunch(RailLaunchInfo),
+    /// The RemoteApp windows the server announced.
+    RailWindows(RailWindowList),
     /// The facts the server sent about the session.
     SessionInfo(SessionInfo),
     /// The remote clipboard's last `CF_UNICODETEXT` text, or `None` if unavailable.
@@ -837,6 +845,7 @@ impl fmt::Debug for Payload {
             Self::NowDiagnostics(diagnostics) => f.debug_tuple("NowDiagnostics").field(diagnostics).finish(),
             Self::RailStatus(status) => f.debug_tuple("RailStatus").field(status).finish(),
             Self::RailEvents(events) => f.debug_tuple("RailEvents").field(events).finish(),
+            Self::RailWindows(windows) => f.debug_tuple("RailWindows").field(windows).finish(),
             Self::RailLaunch(launch) => f.debug_tuple("RailLaunch").field(launch).finish(),
             Self::SessionInfo(info) => f.debug_tuple("SessionInfo").field(info).finish(),
             // Never print clipboard contents.
@@ -870,6 +879,56 @@ pub struct RailLaunchInfo {
     pub launch_id: u64,
     pub executable: String,
     pub flags: u16,
+}
+
+/// RemoteApp windows announced by the server's windowing orders ([MS-RDPERP] 2.2.1.3.1).
+///
+/// [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RailWindowList {
+    /// RAIL ledger generation the windows belong to.
+    pub generation: u64,
+    pub windows: Vec<RailWindowInfo>,
+}
+
+/// One RemoteApp window, in server desktop coordinates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RailWindowInfo {
+    pub window_id: u32,
+    pub owner_window_id: Option<u32>,
+    pub title: Option<String>,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub visible: bool,
+    /// Position in the server's z-order, 0 being topmost, if the server listed the window.
+    pub z_index: Option<u32>,
+    pub active: bool,
+}
+
+/// An action on one RemoteApp window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RailWindowControlRequest {
+    pub window_id: u32,
+    pub action: RailWindowAction,
+}
+
+/// Client-to-server RemoteApp window actions ([MS-RDPERP] 2.2.2.6.1, 2.2.2.6.3, 2.2.2.7.4).
+///
+/// [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RailWindowAction {
+    Activate,
+    /// New window rectangle in server desktop coordinates, right and bottom exclusive.
+    Move {
+        left: i16,
+        top: i16,
+        right: i16,
+        bottom: i16,
+    },
+    /// A raw `SC_*` system command value.
+    SystemCommand(u16),
 }
 
 /// A validated RAIL Execute request.
@@ -1874,6 +1933,175 @@ impl Decode<'_> for RailExecuteRequest {
 
 impl_pdu_pod!(RailExecuteRequest);
 
+impl Encode for RailWindowInfo {
+    fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
+        ensure_size!(in: dst, size: self.size());
+        dst.write_u32(self.window_id);
+        write_opt_u32(dst, self.owner_window_id)?;
+        write_opt_string(dst, self.title.as_deref())?;
+        dst.write_i32(self.x);
+        dst.write_i32(self.y);
+        dst.write_u32(self.width);
+        dst.write_u32(self.height);
+        write_bool(dst, self.visible)?;
+        write_opt_u32(dst, self.z_index)?;
+        write_bool(dst, self.active)?;
+        Ok(())
+    }
+
+    fn name(&self) -> &'static str {
+        "ironrdp_rpc::ipc::RailWindowInfo"
+    }
+
+    fn size(&self) -> usize {
+        4 /* window_id */
+            + opt_u32_size(self.owner_window_id)
+            + opt_string_size(self.title.as_deref())
+            + 4 /* x */
+            + 4 /* y */
+            + 4 /* width */
+            + 4 /* height */
+            + 1 /* visible */
+            + opt_u32_size(self.z_index)
+            + 1 /* active */
+    }
+}
+
+impl Decode<'_> for RailWindowInfo {
+    fn decode(src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
+        ensure_size!(in: src, size: 4);
+        let window_id = src.read_u32();
+        let owner_window_id = read_opt_u32(src)?;
+        let title = read_opt_string(src)?;
+        ensure_size!(in: src, size: 16);
+        let x = src.read_i32();
+        let y = src.read_i32();
+        let width = src.read_u32();
+        let height = src.read_u32();
+        let visible = read_bool(src)?;
+        let z_index = read_opt_u32(src)?;
+        let active = read_bool(src)?;
+        Ok(Self {
+            window_id,
+            owner_window_id,
+            title,
+            x,
+            y,
+            width,
+            height,
+            visible,
+            z_index,
+            active,
+        })
+    }
+}
+
+impl_pdu_pod!(RailWindowInfo);
+
+impl Encode for RailWindowList {
+    fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
+        ensure_size!(in: dst, size: self.size());
+        dst.write_u64(self.generation);
+        let count: u32 = cast_length!("RAIL window count", self.windows.len())?;
+        dst.write_u32(count);
+        for window in &self.windows {
+            window.encode(dst)?;
+        }
+        Ok(())
+    }
+
+    fn name(&self) -> &'static str {
+        "ironrdp_rpc::ipc::RailWindowList"
+    }
+
+    fn size(&self) -> usize {
+        8 /* generation */ + 4 /* count */ + self.windows.iter().map(Encode::size).sum::<usize>()
+    }
+}
+
+impl Decode<'_> for RailWindowList {
+    fn decode(src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
+        ensure_size!(in: src, size: 12);
+        let generation = src.read_u64();
+        let count = src.read_u32();
+        let mut windows = Vec::new();
+        for _ in 0..count {
+            windows.push(RailWindowInfo::decode(src)?);
+        }
+        Ok(Self { generation, windows })
+    }
+}
+
+impl_pdu_pod!(RailWindowList);
+
+impl Encode for RailWindowControlRequest {
+    fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
+        ensure_size!(in: dst, size: self.size());
+        dst.write_u32(self.window_id);
+        match self.action {
+            RailWindowAction::Activate => dst.write_u8(0),
+            RailWindowAction::Move {
+                left,
+                top,
+                right,
+                bottom,
+            } => {
+                dst.write_u8(1);
+                dst.write_i16(left);
+                dst.write_i16(top);
+                dst.write_i16(right);
+                dst.write_i16(bottom);
+            }
+            RailWindowAction::SystemCommand(command) => {
+                dst.write_u8(2);
+                dst.write_u16(command);
+            }
+        }
+        Ok(())
+    }
+
+    fn name(&self) -> &'static str {
+        "ironrdp_rpc::ipc::RailWindowControlRequest"
+    }
+
+    fn size(&self) -> usize {
+        4 /* window_id */
+            + 1 /* action */
+            + match self.action {
+                RailWindowAction::Activate => 0,
+                RailWindowAction::Move { .. } => 8,
+                RailWindowAction::SystemCommand(_) => 2,
+            }
+    }
+}
+
+impl Decode<'_> for RailWindowControlRequest {
+    fn decode(src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
+        ensure_size!(in: src, size: 5);
+        let window_id = src.read_u32();
+        let action = match src.read_u8() {
+            0 => RailWindowAction::Activate,
+            1 => {
+                ensure_size!(in: src, size: 8);
+                RailWindowAction::Move {
+                    left: src.read_i16(),
+                    top: src.read_i16(),
+                    right: src.read_i16(),
+                    bottom: src.read_i16(),
+                }
+            }
+            2 => {
+                ensure_size!(in: src, size: 2);
+                RailWindowAction::SystemCommand(src.read_u16())
+            }
+            _ => return Err(ironrdp_core::invalid_field_err!("RAIL window action", "unknown action", in: src)),
+        };
+        Ok(Self { window_id, action })
+    }
+}
+
+impl_pdu_pod!(RailWindowControlRequest);
+
 impl Encode for RailStatusInfo {
     fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         ensure_size!(in: dst, size: self.size());
@@ -2406,6 +2634,10 @@ impl Encode for Payload {
                 dst.write_u8(18);
                 info.encode(dst)?;
             }
+            Self::RailWindows(windows) => {
+                dst.write_u8(19);
+                windows.encode(dst)?;
+            }
             Self::ClipboardText(text) => {
                 dst.write_u8(13);
                 write_opt_string(dst, text.as_deref())?;
@@ -2458,6 +2690,7 @@ impl Encode for Payload {
                 Self::RailEvents(events) => events.size(),
                 Self::RailLaunch(launch) => launch.size(),
                 Self::SessionInfo(info) => info.size(),
+                Self::RailWindows(windows) => windows.size(),
                 Self::ClipboardText(text) => opt_string_size(text.as_deref()),
                 Self::ClipboardImage(png) => opt_bytes_size(png.as_deref()),
                 Self::ClipboardHtml(html) => opt_string_size(html.as_deref()),
@@ -2512,6 +2745,7 @@ impl Decode<'_> for Payload {
             11 => Ok(Self::RailEvents(RailEventDump::decode(src)?)),
             12 => Ok(Self::RailLaunch(RailLaunchInfo::decode(src)?)),
             18 => Ok(Self::SessionInfo(SessionInfo::decode(src)?)),
+            19 => Ok(Self::RailWindows(RailWindowList::decode(src)?)),
             13 => Ok(Self::ClipboardText(read_opt_string(src)?)),
             14 => {
                 let png = read_opt_bytes(src)?;
@@ -2777,6 +3011,11 @@ impl Encode for Request {
                 dst.write_u8(24);
                 request.encode(dst)?;
             }
+            Self::RailWindows => dst.write_u8(44),
+            Self::RailWindowControl(request) => {
+                dst.write_u8(45);
+                request.encode(dst)?;
+            }
             Self::RailWait {
                 after_sequence,
                 timeout_ms,
@@ -2858,6 +3097,7 @@ impl Encode for Request {
                 | Self::NowList
                 | Self::NowDiagnostics
                 | Self::RailStatus
+                | Self::RailWindows
                 | Self::ClipboardGet
                 | Self::ClipboardGetImage
                 | Self::ClipboardGetHtml => 0,
@@ -2895,6 +3135,7 @@ impl Encode for Request {
                 Self::NowStdin { data, .. } => 8 /* operation_id */ + bytes_size(data) + 1 /* last */,
                 Self::RailEvents { after_sequence } => opt_u64_size(*after_sequence),
                 Self::RailExecute(request) => request.size(),
+                Self::RailWindowControl(request) => request.size(),
                 Self::RailWait { after_sequence, .. } => opt_u64_size(*after_sequence) + 4 /* timeout_ms */,
                 Self::WaitFrame { .. } => 8 /* after_frame */ + 4 /* timeout_ms */,
                 Self::Pen { frames, .. } => {
@@ -2941,6 +3182,8 @@ impl Decode<'_> for Request {
             38 => Ok(Self::DaemonStop),
             2 => Ok(Self::Status),
             43 => Ok(Self::SessionInfo),
+            44 => Ok(Self::RailWindows),
+            45 => Ok(Self::RailWindowControl(RailWindowControlRequest::decode(src)?)),
             3 => {
                 ensure_size!(in: src, size: 1);
                 let filter = match src.read_u8() {
@@ -3561,8 +3804,9 @@ mod tests {
     use ironrdp_core::{decode, encode_vec};
 
     use super::{
-        KeyInput, MAX_KEY_BATCH_EVENTS, MAX_RAIL_EVENT_DUMP_EVENTS, RailEvent, RailEventDump, RailEventKind,
-        RailExecuteRequest, Request,
+        KeyInput, MAX_KEY_BATCH_EVENTS, MAX_RAIL_EVENT_DUMP_EVENTS, Payload, RailEvent, RailEventDump, RailEventKind,
+        RailExecuteRequest, RailWindowAction, RailWindowControlRequest, RailWindowInfo, RailWindowList, Request,
+        Response,
     };
 
     #[test]
@@ -3600,6 +3844,69 @@ mod tests {
         let encoded = encode_vec(&request).expect("encode");
         assert_eq!(encoded[0], 42);
         assert_eq!(decode::<Request>(&encoded).expect("decode"), request);
+    }
+
+    // oracle: mutant a RAIL window request that reuses a tag, drops an action field, or confuses actions
+    #[test]
+    fn rail_window_requests_use_tags_44_and_45_and_round_trip() {
+        assert_eq!(encode_vec(&Request::RailWindows).expect("encode"), [44]);
+        assert_eq!(decode::<Request>(&[44]).expect("decode"), Request::RailWindows);
+
+        for action in [
+            RailWindowAction::Activate,
+            RailWindowAction::Move {
+                left: -10,
+                top: 20,
+                right: 300,
+                bottom: 400,
+            },
+            RailWindowAction::SystemCommand(0xF060),
+        ] {
+            let request = Request::RailWindowControl(RailWindowControlRequest {
+                window_id: 0x7F00_0001,
+                action,
+            });
+            let encoded = encode_vec(&request).expect("encode");
+            assert_eq!(encoded[0], 45);
+            assert_eq!(decode::<Request>(&encoded).expect("decode"), request);
+        }
+        assert!(decode::<Request>(&[45, 1, 0, 0, 0, 3]).is_err());
+    }
+
+    // oracle: mutant a window list codec that drops optional fields or reorders coordinates
+    #[test]
+    fn rail_window_list_round_trips_as_payload_tag_19() {
+        let response = Response::Ok(Payload::RailWindows(RailWindowList {
+            generation: 3,
+            windows: vec![
+                RailWindowInfo {
+                    window_id: 1,
+                    owner_window_id: None,
+                    title: Some("Untitled".to_owned()),
+                    x: -5,
+                    y: 7,
+                    width: 640,
+                    height: 480,
+                    visible: true,
+                    z_index: Some(0),
+                    active: true,
+                },
+                RailWindowInfo {
+                    window_id: 2,
+                    owner_window_id: Some(1),
+                    title: None,
+                    x: 10,
+                    y: 20,
+                    width: 30,
+                    height: 40,
+                    visible: false,
+                    z_index: None,
+                    active: false,
+                },
+            ],
+        }));
+        let encoded = encode_vec(&response).expect("encode");
+        assert_eq!(decode::<Response>(&encoded).expect("decode"), response);
     }
 
     // oracle: mutant a status decoder that requires the frame number, rejecting an older daemon's reply

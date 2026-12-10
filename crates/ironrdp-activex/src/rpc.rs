@@ -570,12 +570,15 @@ async fn handle_request(shared: &Arc<Shared>, dispatcher: isize, request: Reques
             AgentErrorCategory::Unavailable,
             "frame waits are unavailable through ActiveX",
         ),
-        Request::RailStatus | Request::RailEvents { .. } | Request::RailWait { .. } | Request::RailExecute(_) => {
-            Response::typed_error(
-                AgentErrorCategory::Unavailable,
-                "RAIL audit endpoints are unavailable through ActiveX",
-            )
-        }
+        Request::RailStatus
+        | Request::RailEvents { .. }
+        | Request::RailWait { .. }
+        | Request::RailExecute(_)
+        | Request::RailWindows
+        | Request::RailWindowControl(_) => Response::typed_error(
+            AgentErrorCategory::Unavailable,
+            "RAIL audit endpoints are unavailable through ActiveX",
+        ),
         Request::ClipboardGet
         | Request::ClipboardSet { .. }
         | Request::ClipboardGetImage
