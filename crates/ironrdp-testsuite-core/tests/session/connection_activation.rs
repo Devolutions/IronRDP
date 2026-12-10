@@ -459,14 +459,23 @@ fn drawing_orders_color_depth(drawing_orders: bool, server_color_depth: u16) -> 
     }
 }
 
-// oracle: spec MS-RDPBCGR §2.2.7.1.2 (the server MUST set preferredBitsPerPixel to the color depth of the session);
-// mutant guard against rendering orders at the requested color depth, or rendering orders that were not advertised
+// oracle: spec MS-RDPBCGR §2.2.7.1.2 (the server MUST set preferredBitsPerPixel to the color depth of the session)
 #[test]
 fn drawing_orders_follow_the_server_color_depth() {
     assert_eq!(drawing_orders_color_depth(true, 24), Some(24));
     assert_eq!(drawing_orders_color_depth(true, 8), Some(8));
-    // A color depth the session cannot use falls back to the requested one.
+}
+
+// oracle: mutant guard against rendering orders at a color depth the renderer cannot decode; the client then keeps
+// the color depth it requested (16 here)
+#[test]
+fn drawing_orders_fall_back_to_the_requested_color_depth() {
     assert_eq!(drawing_orders_color_depth(true, 4), Some(16));
+}
+
+// oracle: mutant guard against rendering orders the client did not advertise
+#[test]
+fn drawing_orders_have_no_color_depth_unless_enabled() {
     assert_eq!(drawing_orders_color_depth(false, 24), None);
 }
 
