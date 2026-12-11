@@ -469,6 +469,8 @@ pub struct ClientConnector {
     pub server_multitransport_flags: Option<gcc::MultiTransportFlags>,
     /// RDP version from the server's Server Core Data, once received.
     pub server_rdp_version: Option<gcc::RdpVersion>,
+    /// Whether the server's Server Core Data announced `RNS_UD_SC_DYNAMIC_DST_SUPPORTED`.
+    server_supports_dynamic_dst: bool,
     /// Auto-reconnect cookie from a previous session, when reconnecting.
     ///
     /// Set via [`ClientConnector::with_auto_reconnect_cookie`].
@@ -522,6 +524,7 @@ impl ClientConnector {
             entra_auth: false,
             server_multitransport_flags: None,
             server_rdp_version: None,
+            server_supports_dynamic_dst: false,
             auto_reconnect_cookie: None,
             redirection_password_cookie: None,
             rdstls_redirection_guid: None,
@@ -1956,6 +1959,12 @@ impl Sequence for ClientConnector {
 
                 self.server_rdp_version = Some(server_gcc_blocks.core.version);
 
+                self.server_supports_dynamic_dst = server_gcc_blocks
+                    .core
+                    .optional_data
+                    .early_capability_flags
+                    .is_some_and(|c| c.contains(gcc::ServerEarlyCapabilityFlags::DYNAMIC_DST_SUPPORTED));
+
                 let static_channel_ids = server_gcc_blocks.network.channel_ids;
                 let io_channel_id = server_gcc_blocks.network.io_channel;
 
@@ -2034,9 +2043,18 @@ impl Sequence for ClientConnector {
             } => {
                 debug!("Secure Settings Exchange");
 
+                // Microsoft clients send the Dynamic DST fields only to a server that announced support for them
+                // ([MS-RDPBCGR] 2.2.1.11.1.1.1, product behavior notes 21 and 22).
+                let dynamic_time_zone = self
+                    .config
+                    .dynamic_time_zone
+                    .as_ref()
+                    .filter(|_| self.server_supports_dynamic_dst);
+
                 let client_info = create_client_info_pdu(
                     &self.config,
                     &self.client_addr,
+                    dynamic_time_zone,
                     self.auto_reconnect_cookie.as_ref(),
                     self.redirection_password_cookie.as_ref(),
                     self.entra_auth,
@@ -2464,6 +2482,10 @@ fn create_gcc_blocks<'a>(
                         early_capability_flags |= ClientEarlyCapabilityFlags::SUPPORT_MONITOR_LAYOUT_PDU;
                     }
 
+                    if config.dynamic_time_zone.is_some() {
+                        early_capability_flags |= ClientEarlyCapabilityFlags::SUPPORT_DYNAMIC_TIME_ZONE;
+                    }
+
                     if config.support_dyn_vc_gfx_protocol {
                         early_capability_flags |= ClientEarlyCapabilityFlags::SUPPORT_DYN_VC_GFX_PROTOCOL;
                     }
@@ -2546,6 +2568,7 @@ fn monitor_extended_layout(config: &Config) -> Option<gcc::ClientMonitorExtended
 fn create_client_info_pdu(
     config: &Config,
     client_addr: &SocketAddr,
+    dynamic_time_zone: Option<&rdp::client_info::DynamicTimeZone>,
     auto_reconnect_cookie: Option<&ServerAutoReconnect>,
     password_cookie: Option<&rdp::client_info::PasswordCookie>,
     entra_auth: bool,
@@ -2650,10 +2673,13 @@ fn create_client_info_pdu(
             address: client_addr.ip().to_string(),
             dir: config.client_dir.clone(),
             optional_data: {
-                let builder = ExtendedClientOptionalInfo::builder()
+                let mut builder = ExtendedClientOptionalInfo::builder()
                     .timezone(config.timezone_info.clone())
                     .session_id(0)
                     .performance_flags(config.performance_flags);
+                if let Some(dynamic_time_zone) = dynamic_time_zone {
+                    builder = builder.dynamic_time_zone(dynamic_time_zone.clone());
+                }
 
                 // Resuming a session: prove we held the cookie the server issued
                 // for it ([MS-RDPBCGR] 2.2.4.3, derived per 5.5). Absent on a
@@ -2695,8 +2721,7 @@ mod tests {
         config.remote_application_mode = true;
         config.rail_support_level = RailSupportLevel::SUPPORTED;
 
-        let client_info =
-            create_client_info_pdu(&config, &"127.0.0.1:3389".parse().unwrap(), None, None, false, false).client_info;
+        let client_info = fresh_logon_client_info(&config);
 
         assert!(client_info.flags.contains(ClientInfoFlags::RAIL));
         assert!(client_info.alternate_shell.is_empty());
@@ -2714,15 +2739,27 @@ mod tests {
         config.audio_playback_mode = Some(AudioPlaybackMode::Client);
         config.enable_audio_capture = true;
 
-        let client_info =
-            create_client_info_pdu(&config, &"127.0.0.1:3389".parse().unwrap(), None, None, false, false).client_info;
+        let client_info = fresh_logon_client_info(&config);
         assert!(client_info.flags.contains(ClientInfoFlags::AUDIO_CAPTURE));
         assert!(!client_info.flags.contains(ClientInfoFlags::NO_AUDIO_PLAYBACK));
 
         config.enable_audio_capture = false;
-        let client_info =
-            create_client_info_pdu(&config, &"127.0.0.1:3389".parse().unwrap(), None, None, false, false).client_info;
+        let client_info = fresh_logon_client_info(&config);
         assert!(!client_info.flags.contains(ClientInfoFlags::AUDIO_CAPTURE));
+    }
+
+    /// The Client Info PDU of a fresh logon, without a key name, cookies or restricted credentials.
+    fn fresh_logon_client_info(config: &Config) -> ironrdp_pdu::rdp::client_info::ClientInfo {
+        create_client_info_pdu(
+            config,
+            &"127.0.0.1:3389".parse().unwrap(),
+            None,
+            None,
+            None,
+            false,
+            false,
+        )
+        .client_info
     }
 
     /// A plain client [`Config`] for tests to change what they look at.
@@ -2776,6 +2813,7 @@ mod tests {
             performance_flags: Default::default(),
             license_cache: None,
             timezone_info: Default::default(),
+            dynamic_time_zone: None,
             compression_type: None,
             enable_server_pointer: false,
             pointer_software_rendering: false,

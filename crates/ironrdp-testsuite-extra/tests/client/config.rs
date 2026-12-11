@@ -1391,6 +1391,58 @@ fn rdp_version_defaults_to_5_plus_and_can_be_raised() {
     assert_eq!(config.connector().rdp_version, ironrdp_pdu::gcc::RdpVersion::V10_12);
 }
 
+/// The time zone sent: one set with `with_time_zone` first, then the local one unless turned off, else UTC.
+// oracle: mutant the explicit time zone, the opt-out or the local default dropped or reordered (the local zone is the
+// host's, so a dropped local default is caught only on a host whose zone can be read, where its names tell it from UTC)
+#[test]
+fn time_zone_follows_the_explicit_zone_then_the_local_zone() {
+    use ironrdp_pdu::rdp::client_info::{DynamicTimeZone, TimezoneInfo};
+
+    let time_zone = |builder: ConfigBuilder| {
+        let config = builder.build().expect("time zone config");
+        (
+            config.connector().timezone_info.clone(),
+            config.connector().dynamic_time_zone.clone(),
+        )
+    };
+    let property = |value: i64| {
+        let mut properties = ironrdp_propertyset::PropertySet::new();
+        properties.insert("ironrdp_timezone_redirection", value);
+        complete_builder()
+            .with_property_set(&properties)
+            .expect("valid time zone redirection property")
+    };
+    let tokyo = (
+        TimezoneInfo {
+            bias: -540,
+            standard_name: "Tokyo Standard Time".to_owned(),
+            daylight_name: "Tokyo Daylight Time".to_owned(),
+            ..TimezoneInfo::default()
+        },
+        Some(DynamicTimeZone {
+            key_name: "Tokyo Standard Time".to_owned(),
+            daylight_time_disabled: false,
+        }),
+    );
+    let utc = (TimezoneInfo::default(), None);
+    let local = time_zone(complete_builder().with_local_time_zone(true));
+
+    assert_eq!(time_zone(complete_builder()), local);
+    assert_eq!(time_zone(property(1)), local);
+    assert_eq!(time_zone(complete_builder().with_local_time_zone(false)), utc);
+    assert_eq!(time_zone(property(0)), utc);
+    for builder in [
+        complete_builder(),
+        complete_builder().with_local_time_zone(false),
+        property(0),
+    ] {
+        assert_eq!(
+            time_zone(builder.with_time_zone(tokyo.0.clone(), tokyo.1.clone())),
+            tokyo
+        );
+    }
+}
+
 // oracle: mutant the graphics pipeline default ignoring the decoder or the opt-outs
 #[test]
 fn graphics_pipeline_follows_the_h264_decoder() {

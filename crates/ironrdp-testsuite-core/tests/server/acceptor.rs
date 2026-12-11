@@ -37,8 +37,8 @@ use ironrdp_pdu::nego::{self, SecurityProtocol};
 use ironrdp_pdu::rdp::ClientInfoPdu;
 use ironrdp_pdu::rdp::capability_sets::{CapabilitySet, Rail, RailSupportLevel, WindowList, WindowSupportLevel};
 use ironrdp_pdu::rdp::client_info::{
-    ClientAutoReconnect, ClientInfo, ClientInfoFlags, CompressionType, Credentials, ExtendedClientOptionalInfo,
-    PerformanceFlags,
+    ClientAutoReconnect, ClientInfo, ClientInfoFlags, CompressionType, Credentials, DynamicTimeZone,
+    ExtendedClientOptionalInfo, PerformanceFlags,
 };
 use ironrdp_pdu::rdp::finalization_messages::{ControlAction, ControlPdu, SynchronizePdu};
 use ironrdp_pdu::rdp::headers::{
@@ -1491,6 +1491,83 @@ fn timezone_info_is_kept_and_survives_reactivation() {
 
     assert!(result.reactivation);
     assert_eq!(result.timezone_info, Some(expected));
+}
+
+/// [`CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS`], without a network block, announcing `RNS_UD_CS_SUPPORT_DYNAMIC_TIME_ZONE`
+/// when `dynamic_time_zone` is set.
+fn client_blocks_with_dynamic_time_zone_support(dynamic_time_zone: bool) -> ironrdp_pdu::gcc::ClientGccBlocks {
+    let mut client_blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
+    client_blocks.network = None;
+    let early_capability_flags = client_blocks
+        .core
+        .optional_data
+        .early_capability_flags
+        .get_or_insert_with(ClientEarlyCapabilityFlags::empty);
+    early_capability_flags.set(ClientEarlyCapabilityFlags::SUPPORT_DYNAMIC_TIME_ZONE, dynamic_time_zone);
+    client_blocks
+}
+
+/// The early capability flags of the acceptor's Server Core Data in answer to `client_blocks`.
+fn server_early_capability_flags(
+    client_blocks: ironrdp_pdu::gcc::ClientGccBlocks,
+) -> Option<ironrdp_pdu::gcc::ServerEarlyCapabilityFlags> {
+    let mut acceptor = tls_acceptor();
+    let request_bytes = encode_connection_request(SecurityProtocol::SSL);
+    acceptor.step(&request_bytes, None, &mut WriteBuf::new()).unwrap();
+    acceptor.step(&[], None, &mut WriteBuf::new()).unwrap();
+    acceptor.mark_security_upgrade_as_done();
+
+    let mut initial = WriteBuf::new();
+    encode_x224_packet(&ConnectInitial::with_gcc_blocks(client_blocks).unwrap(), &mut initial).unwrap();
+    acceptor.step(initial.filled(), None, &mut WriteBuf::new()).unwrap();
+
+    let mut output = WriteBuf::new();
+    acceptor.step(&[], None, &mut output).unwrap();
+    let payload = decode::<X224<X224Data<'_>>>(output.filled()).unwrap().0;
+    let response = decode::<mcs::ConnectResponse>(payload.data.as_ref()).unwrap();
+    response
+        .conference_create_response
+        .gcc_blocks()
+        .core
+        .optional_data
+        .early_capability_flags
+}
+
+/// The acceptor takes the Dynamic DST fields from any client that announces it can send them.
+// oracle: spec MS-RDPBCGR §2.2.1.4.2 (RNS_UD_SC_DYNAMIC_DST_SUPPORTED: the server supports Dynamic DST)
+// oracle: reference FreeRDP/FreeRDP@16a7c2ec2fd0:libfreerdp/core/gcc.c (a server announces it only to a client that announces RNS_UD_CS_SUPPORT_DYNAMIC_TIME_ZONE)
+#[test]
+fn server_core_data_announces_dynamic_dst_to_a_client_that_supports_it() {
+    let flag = ironrdp_pdu::gcc::ServerEarlyCapabilityFlags::DYNAMIC_DST_SUPPORTED;
+
+    let with = server_early_capability_flags(client_blocks_with_dynamic_time_zone_support(true));
+    let without = server_early_capability_flags(client_blocks_with_dynamic_time_zone_support(false));
+
+    assert!(with.is_some_and(|flags| flags.contains(flag)));
+    assert!(!without.is_some_and(|flags| flags.contains(flag)));
+}
+
+// oracle: spec MS-RDPBCGR §2.2.1.11.1.1.1 (the client sends its Dynamic DST time zone in the Extended Info Packet)
+#[test]
+fn dynamic_time_zone_is_kept_as_sent() {
+    let sent = DynamicTimeZone {
+        key_name: "Eastern Standard Time".to_owned(),
+        daylight_time_disabled: true,
+    };
+    let mut client_info = CLIENT_INFO_UNICODE.clone();
+    client_info.extra_info.optional_data = ExtendedClientOptionalInfo::builder()
+        .timezone(Default::default())
+        .session_id(0)
+        .performance_flags(PerformanceFlags::empty())
+        .dynamic_time_zone(sent.clone())
+        .build();
+
+    let (_, result, ..) = accepted(
+        client_blocks_with_dynamic_time_zone_support(true),
+        &client_info_pdu(client_info),
+    );
+
+    assert_eq!(result.dynamic_time_zone, Some(sent));
 }
 
 /// The encoded Client Info PDU of [`CLIENT_INFO_UNICODE`] with an `AlternateShell` and a `WorkingDir`.

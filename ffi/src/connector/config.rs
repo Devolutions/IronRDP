@@ -413,6 +413,7 @@ pub mod ffi {
                 hardware_id: None,
                 license_cache: None,
                 timezone_info: self.timezone_info.clone().unwrap_or_default(),
+                dynamic_time_zone: None,
                 alternate_shell: String::new(),
                 work_dir: String::new(),
                 remote_application_mode: false,
