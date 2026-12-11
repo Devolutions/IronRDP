@@ -1,4 +1,18 @@
 //! Local time zone of the operating system, sent for time zone redirection.
+//!
+//! The Client Info PDU carries it as [2.2.1.11.1.1.1.1] "Time Zone Information (TS_TIME_ZONE_INFORMATION)", and names
+//! the Windows time zone in the `dynamicDSTTimeZoneKeyName` field of [2.2.1.11.1.1.1] "Extended Info Packet
+//! (TS_EXTENDED_INFO_PACKET)".
+//!
+//! [2.2.1.11.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/05ada9e4-a468-494b-8694-eb806a0ecc89
+//! [2.2.1.11.1.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/526ed635-d7a9-4d3c-bbe1-4e3fb17585f4
+
+// Windows reads the rules from Win32, so it converts only the transitions it reports.
+#[cfg_attr(
+    all(windows, not(feature = "__test")),
+    expect(dead_code, reason = "Windows needs only the day-in-month conversion")
+)]
+pub mod rules;
 
 use ironrdp_pdu::rdp::client_info::{DynamicTimeZone, TimezoneInfo};
 use tracing::debug;
@@ -19,13 +33,13 @@ pub(crate) fn local_time_zone() -> Option<(TimezoneInfo, Option<DynamicTimeZone>
 }
 
 #[cfg(all(windows, feature = "__test"))]
-pub(crate) use imp::convert;
+pub use imp::convert;
 #[cfg(all(unix, feature = "__test"))]
-pub(crate) use imp::time_zone_from_tz;
+pub use imp::time_zone_from_tz;
 
 #[cfg(windows)]
 mod imp {
-    use ironrdp_connector::timezone;
+    use super::rules;
     use ironrdp_pdu::rdp::client_info::{
         DayOfWeek, DayOfWeekOccurrence, DynamicTimeZone, Month, OptionalSystemTime, SystemTime, TimezoneInfo,
     };
@@ -44,8 +58,11 @@ mod imp {
         Some(convert(&info))
     }
 
-    /// Converts the time zone Windows reports into the time zone of the Client Info PDU.
-    pub(crate) fn convert(info: &DYNAMIC_TIME_ZONE_INFORMATION) -> (TimezoneInfo, Option<DynamicTimeZone>) {
+    /// Converts the time zone Windows reports into the time zone of the Client Info PDU, [2.2.1.11.1.1.1.1] "Time
+    /// Zone Information (TS_TIME_ZONE_INFORMATION)", and its key name.
+    ///
+    /// [2.2.1.11.1.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/526ed635-d7a9-4d3c-bbe1-4e3fb17585f4
+    pub fn convert(info: &DYNAMIC_TIME_ZONE_INFORMATION) -> (TimezoneInfo, Option<DynamicTimeZone>) {
         // A zone with daylight saving time needs both transitions, so it is sent without daylight saving time when
         // either one cannot be converted.
         let (standard_date, daylight_date, daylight_bias) =
@@ -78,10 +95,13 @@ mod imp {
         String::from_utf16_lossy(name.get(..length).unwrap_or_default())
     }
 
-    /// Converts a transition into day-in-month format, the only one the Client Info PDU can carry.
+    /// Converts a transition into day-in-month format, the only one the `StandardDate` and `DaylightDate` fields of
+    /// [2.2.1.11.1.1.1.1] "Time Zone Information (TS_TIME_ZONE_INFORMATION)" can carry.
     ///
     /// A transition on an absolute date, with a nonzero year, is stated as the weekday it falls on.
     /// A zone without daylight saving time has an all-zero transition, which converts to no transition.
+    ///
+    /// [2.2.1.11.1.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/526ed635-d7a9-4d3c-bbe1-4e3fb17585f4
     fn transition(time: &SYSTEMTIME) -> Option<SystemTime> {
         let (month, day_of_week, day) = if time.wYear == 0 {
             (
@@ -90,7 +110,7 @@ mod imp {
                 DayOfWeekOccurrence::try_from(time.wDay).ok()?,
             )
         } else {
-            timezone::day_in_month_date(time.wYear, time.wMonth, time.wDay)?
+            rules::day_in_month_date(time.wYear, time.wMonth, time.wDay)?
         };
 
         Some(SystemTime {
@@ -111,7 +131,7 @@ mod imp {
     use std::time::{SystemTime, UNIX_EPOCH};
     use std::{env, fs};
 
-    use ironrdp_connector::timezone;
+    use super::rules;
     use ironrdp_pdu::rdp::client_info::{DynamicTimeZone, TimezoneInfo};
 
     const LOCALTIME_PATH: &str = "/etc/localtime";
@@ -135,7 +155,7 @@ mod imp {
     /// As in the C library, an empty `TZ` selects UTC.
     /// Another value names a zoneinfo file, relative to the zoneinfo directory or absolute, optionally after a `:`.
     /// A value that names no file is a POSIX TZ string itself.
-    pub(crate) fn time_zone_from_tz(tz: Option<&str>) -> Option<(TimezoneInfo, Option<DynamicTimeZone>)> {
+    pub fn time_zone_from_tz(tz: Option<&str>) -> Option<(TimezoneInfo, Option<DynamicTimeZone>)> {
         let (iana_name, rules) = match tz {
             None => from_system()?,
             Some("") => (Some(UTC_NAME.to_owned()), ZoneRules::PosixTz(UTC_POSIX_TZ.to_owned())),
@@ -151,7 +171,7 @@ mod imp {
 
                 match fs::read(&path) {
                     Ok(tzif) => (
-                        timezone::iana_name_from_zoneinfo_path(tz).map(str::to_owned),
+                        rules::iana_name_from_zoneinfo_path(tz).map(str::to_owned),
                         ZoneRules::Tzif(tzif),
                     ),
                     Err(_) => (None, ZoneRules::PosixTz(tz.to_owned())),
@@ -160,10 +180,10 @@ mod imp {
         };
         let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs()).ok()?;
 
-        let windows_id = iana_name.as_deref().and_then(timezone::windows_zone_id);
+        let windows_id = iana_name.as_deref().and_then(rules::windows_zone_id);
         let timezone_info = match &rules {
-            ZoneRules::Tzif(tzif) => timezone::timezone_info_from_tzif(tzif, windows_id, now)?,
-            ZoneRules::PosixTz(posix_tz) => timezone::timezone_info_from_posix_tz(posix_tz, windows_id, now)?,
+            ZoneRules::Tzif(tzif) => rules::timezone_info_from_tzif(tzif, windows_id, now)?,
+            ZoneRules::PosixTz(posix_tz) => rules::timezone_info_from_posix_tz(posix_tz, windows_id, now)?,
         };
         let dynamic_time_zone = windows_id.map(|id| DynamicTimeZone {
             key_name: id.to_owned(),
@@ -181,7 +201,7 @@ mod imp {
             .ok()
             .as_deref()
             .and_then(Path::to_str)
-            .and_then(timezone::iana_name_from_zoneinfo_path)
+            .and_then(rules::iana_name_from_zoneinfo_path)
             .map(str::to_owned)
             .or_else(|| {
                 let name = fs::read_to_string(TIMEZONE_NAME_PATH).ok()?;

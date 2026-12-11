@@ -2,7 +2,7 @@
 
 #[cfg(windows)]
 mod windows_time_zone {
-    use ironrdp_client::__test_convert_time_zone as convert;
+    use ironrdp_client::timezone::convert;
     use ironrdp_pdu::rdp::client_info::{
         DayOfWeek, DayOfWeekOccurrence, DynamicTimeZone, Month, OptionalSystemTime, SystemTime, TimezoneInfo,
     };
@@ -95,33 +95,34 @@ mod windows_time_zone {
     /// Daylight saving time needs both transitions, so one that cannot be converted removes both, and the daylight
     /// bias with them.
     // oracle: spec MS-RDPBCGR §2.2.1.11.1.1.1.1 (both transitions are set for a zone with daylight saving time)
-    #[test]
-    fn zone_with_one_invalid_transition_is_sent_without_daylight_saving_time() {
-        let invalid_transitions = [
-            system_time(0, 13, 0, 1, 2),    // month 13
-            system_time(2026, 2, 0, 29, 2), // February 29 of a common year
-            system_time(0, 0, 0, 0, 0),     // no transition
-        ];
+    #[rstest::rstest]
+    #[case::standard_date_in_month_13(eastern(system_time(0, 13, 0, 1, 2), system_time(0, 3, 0, 2, 2)))]
+    #[case::daylight_date_in_month_13(eastern(system_time(0, 11, 0, 1, 2), system_time(0, 13, 0, 1, 2)))]
+    #[case::standard_date_on_february_29_of_a_common_year(eastern(
+        system_time(2026, 2, 0, 29, 2),
+        system_time(0, 3, 0, 2, 2)
+    ))]
+    #[case::daylight_date_on_february_29_of_a_common_year(eastern(
+        system_time(0, 11, 0, 1, 2),
+        system_time(2026, 2, 0, 29, 2)
+    ))]
+    #[case::no_standard_date(eastern(system_time(0, 0, 0, 0, 0), system_time(0, 3, 0, 2, 2)))]
+    #[case::no_daylight_date(eastern(system_time(0, 11, 0, 1, 2), system_time(0, 0, 0, 0, 0)))]
+    fn zone_with_one_invalid_transition_is_sent_without_daylight_saving_time(
+        #[case] info: DYNAMIC_TIME_ZONE_INFORMATION,
+    ) {
+        let (timezone_info, _) = convert(&info);
 
-        for invalid_transition in invalid_transitions {
-            for info in [
-                eastern(invalid_transition, system_time(0, 3, 0, 2, 2)),
-                eastern(system_time(0, 11, 0, 1, 2), invalid_transition),
-            ] {
-                let (timezone_info, _) = convert(&info);
-
-                assert_eq!(timezone_info.standard_date, OptionalSystemTime(None));
-                assert_eq!(timezone_info.daylight_date, OptionalSystemTime(None));
-                assert_eq!(timezone_info.daylight_bias, 0);
-                assert_eq!(timezone_info.bias, 300);
-            }
-        }
+        assert_eq!(timezone_info.standard_date, OptionalSystemTime(None));
+        assert_eq!(timezone_info.daylight_date, OptionalSystemTime(None));
+        assert_eq!(timezone_info.daylight_bias, 0);
+        assert_eq!(timezone_info.bias, 300);
     }
 }
 
 #[cfg(unix)]
 mod tz_variable {
-    use ironrdp_client::__test_time_zone_from_tz as time_zone_from_tz;
+    use ironrdp_client::timezone::time_zone_from_tz;
     use ironrdp_pdu::rdp::client_info::{DynamicTimeZone, TimezoneInfo};
 
     /// An empty `TZ` selects UTC rather than the system time zone, so the client sends the time zone its clock uses.

@@ -75,30 +75,6 @@ pub fn __test_wslg_presenter(
     Box::new(wslg::SharedMemoryPresenter::new(directory.to_owned(), output))
 }
 
-/// The time zone sent for a time zone Windows reports.
-#[cfg(all(windows, feature = "__test"))]
-#[doc(hidden)]
-pub fn __test_convert_time_zone(
-    info: &windows::Win32::System::Time::DYNAMIC_TIME_ZONE_INFORMATION,
-) -> (
-    ironrdp_pdu::rdp::client_info::TimezoneInfo,
-    Option<ironrdp_pdu::rdp::client_info::DynamicTimeZone>,
-) {
-    timezone::convert(info)
-}
-
-/// The time zone sent for a `TZ` value, or for the system time zone when it is `None`.
-#[cfg(all(unix, feature = "__test"))]
-#[doc(hidden)]
-pub fn __test_time_zone_from_tz(
-    tz: Option<&str>,
-) -> Option<(
-    ironrdp_pdu::rdp::client_info::TimezoneInfo,
-    Option<ironrdp_pdu::rdp::client_info::DynamicTimeZone>,
-)> {
-    timezone::time_zone_from_tz(tz)
-}
-
 #[cfg(feature = "__test")]
 #[doc(hidden)]
 pub fn __test_reconnect_through_broker(config: &mut config::Config) -> bool {
@@ -165,7 +141,15 @@ pub use ironrdp_rdpeusb_native as usb;
 mod clipboard;
 mod mouse_cursor;
 mod redirection;
+#[cfg(not(feature = "__test"))]
+#[expect(
+    unreachable_pub,
+    reason = "items are pub for the integration test suite under the __test feature"
+)]
 mod timezone;
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub mod timezone;
 
 #[cfg(feature = "usb")]
 mod urbdrc;

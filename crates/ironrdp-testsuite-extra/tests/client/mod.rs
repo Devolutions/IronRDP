@@ -16,6 +16,8 @@ mod remote_guard;
 mod telemetry;
 mod text_input;
 mod timezone;
+mod timezone_rules;
 mod viewer_rail;
+mod windows_zones_oracle;
 #[cfg(windows)]
 mod wslg;

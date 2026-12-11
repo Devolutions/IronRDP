@@ -1,13 +1,14 @@
 //! Client time zone from the IANA tz database.
 //!
-//! A server with time zone redirection enabled applies the time zone of the Client Info PDU to the session, so the
-//! remote clock shows the local time.
+//! A server with time zone redirection enabled applies the time zone of the Client Info PDU, [2.2.1.11.1.1.1.1] "Time
+//! Zone Information (TS_TIME_ZONE_INFORMATION)", to the session, so the remote clock shows the local time.
 //! Windows clients read that time zone from the Win32 time zone APIs.
 //! These functions build it from the IANA tz database instead, for systems that keep their time zones there.
 //! The Windows key name comes from the IANA name, through the Unicode CLDR mapping.
 //! The bias and daylight saving rules come from the transitions a TZif file of version 2 or later stores for the
 //! current year, or from the POSIX TZ string that ends the file, as [RFC 8536] sections 3.2 and 3.3 describe.
 //!
+//! [2.2.1.11.1.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/526ed635-d7a9-4d3c-bbe1-4e3fb17585f4
 //! [RFC 8536]: https://www.rfc-editor.org/rfc/rfc8536
 
 mod windows_zones;
@@ -59,11 +60,14 @@ const DEFAULT_DAYLIGHT_RULES: (Rule, Rule) = (
 /// Transition time of a POSIX rule that states none: 02:00.
 const DEFAULT_TRANSITION_TIME: i64 = 2 * SECONDS_PER_HOUR;
 
-/// Returns the Windows time zone key name for an IANA time zone name.
+/// Returns the Windows time zone key name for an IANA time zone name, as the `dynamicDSTTimeZoneKeyName` field of
+/// [2.2.1.11.1.1.1] "Extended Info Packet (TS_EXTENDED_INFO_PACKET)" names it.
 ///
 /// For example, `America/New_York` gives `Eastern Standard Time`.
 /// Both the current IANA names and the older ones CLDR still uses are recognized, such as `Asia/Kolkata` and
 /// `Asia/Calcutta`.
+///
+/// [2.2.1.11.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/05ada9e4-a468-494b-8694-eb806a0ecc89
 pub fn windows_zone_id(iana: &str) -> Option<&'static str> {
     let iana = windows_zones::ALIASES
         .iter()
@@ -185,15 +189,23 @@ pub fn timezone_info_from_tzif(tzif: &[u8], windows_id: Option<&str>, unix_time:
     }
 }
 
-/// Converts a transition on a date into the day-in-month format of the Client Info PDU.
+/// Converts a transition on a date into the day-in-month format of the `StandardDate` and `DaylightDate` fields of
+/// [2.2.1.11.1.1.1.1] "Time Zone Information (TS_TIME_ZONE_INFORMATION)".
 ///
 /// Windows reports a transition that happens on a date of one year only, rather than every year, as an absolute date,
-/// which the Client Info PDU cannot carry.
-/// The day-in-month format states it as the occurrence of its weekday in its month, which falls on the same date that
-/// year.
+/// which those fields cannot carry: their `wYear` is zero, `wMonth` is the month, and `wDay` is the occurrence of the
+/// weekday `wDayOfWeek` in that month, 5 for its last.
+/// The day-in-month format states the date as the occurrence of its weekday in its month, which falls on the same date
+/// that year.
 /// Like FreeRDP, a date in the last week of its month is stated as the last such weekday.
 ///
 /// Returns the month, the weekday and its occurrence, or `None` when the date does not exist.
+///
+/// [2.2.1.11.1.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/526ed635-d7a9-4d3c-bbe1-4e3fb17585f4
+#[cfg_attr(
+    all(unix, not(feature = "__test")),
+    expect(dead_code, reason = "only Windows reports transitions on absolute dates")
+)]
 pub fn day_in_month_date(year: u16, month: u16, day: u16) -> Option<(Month, DayOfWeek, DayOfWeekOccurrence)> {
     let (year, month, day) = (i64::from(year), i64::from(month), i64::from(day));
     if !(1..=12).contains(&month) || !(1..=days_in_month(year, month)).contains(&day) {

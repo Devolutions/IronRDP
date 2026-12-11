@@ -21,9 +21,6 @@ mod remote_guard;
 #[doc(hidden)]
 pub mod remote_guard;
 mod server_name;
-// Public for ironrdp-client and the integration test suite, without committing to it as an API.
-#[doc(hidden)]
-pub mod timezone;
 
 use core::any::Any;
 use core::fmt;

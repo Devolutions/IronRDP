@@ -716,7 +716,8 @@ impl<'de> Decode<'de> for ExtendedClientOptionalInfo {
             }
         };
         // A client without a key name, such as FreeRDP, still sends the fields, with an empty key name.
-        optional_data.dynamic_time_zone = (key_name_size != 0).then_some(DynamicTimeZone {
+        // The key name has no terminating null, but one sent anyway is dropped, as FreeRDP does.
+        optional_data.dynamic_time_zone = (!key_name.is_empty()).then_some(DynamicTimeZone {
             key_name,
             daylight_time_disabled,
         });
@@ -1188,6 +1189,13 @@ pub mod builder {
         pub fn build(self) -> ExtendedClientOptionalInfo {
             self.inner
         }
+
+        /// Sets the Dynamic DST time zone, which follows the auto-reconnect cookie on the wire whichever is set first.
+        #[must_use]
+        pub fn dynamic_time_zone(mut self, dynamic_time_zone: DynamicTimeZone) -> Self {
+            self.inner.dynamic_time_zone = Some(dynamic_time_zone);
+            self
+        }
     }
 
     impl ExtendedClientOptionalInfoBuilder<ExtendedClientOptionalInfoBuilderStateSetTimeZone> {
@@ -1253,22 +1261,6 @@ pub mod builder {
                 inner: self.inner,
                 _phantom_data: Default::default(),
             }
-        }
-
-        /// Sets the Dynamic DST time zone, which an auto-reconnect cookie set afterwards still precedes on the wire.
-        #[must_use]
-        pub fn dynamic_time_zone(mut self, dynamic_time_zone: DynamicTimeZone) -> Self {
-            self.inner.dynamic_time_zone = Some(dynamic_time_zone);
-            self
-        }
-    }
-
-    impl ExtendedClientOptionalInfoBuilder<ExtendedClientOptionalInfoBuilderStateFinal> {
-        /// Sets the Dynamic DST time zone, which follows the auto-reconnect cookie.
-        #[must_use]
-        pub fn dynamic_time_zone(mut self, dynamic_time_zone: DynamicTimeZone) -> Self {
-            self.inner.dynamic_time_zone = Some(dynamic_time_zone);
-            self
         }
     }
 }

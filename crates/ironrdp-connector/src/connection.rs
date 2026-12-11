@@ -2721,16 +2721,7 @@ mod tests {
         config.remote_application_mode = true;
         config.rail_support_level = RailSupportLevel::SUPPORTED;
 
-        let client_info = create_client_info_pdu(
-            &config,
-            &"127.0.0.1:3389".parse().unwrap(),
-            None,
-            None,
-            None,
-            false,
-            false,
-        )
-        .client_info;
+        let client_info = fresh_logon_client_info(&config);
 
         assert!(client_info.flags.contains(ClientInfoFlags::RAIL));
         assert!(client_info.alternate_shell.is_empty());
@@ -2748,22 +2739,19 @@ mod tests {
         config.audio_playback_mode = Some(AudioPlaybackMode::Client);
         config.enable_audio_capture = true;
 
-        let client_info = create_client_info_pdu(
-            &config,
-            &"127.0.0.1:3389".parse().unwrap(),
-            None,
-            None,
-            None,
-            false,
-            false,
-        )
-        .client_info;
+        let client_info = fresh_logon_client_info(&config);
         assert!(client_info.flags.contains(ClientInfoFlags::AUDIO_CAPTURE));
         assert!(!client_info.flags.contains(ClientInfoFlags::NO_AUDIO_PLAYBACK));
 
         config.enable_audio_capture = false;
-        let client_info = create_client_info_pdu(
-            &config,
+        let client_info = fresh_logon_client_info(&config);
+        assert!(!client_info.flags.contains(ClientInfoFlags::AUDIO_CAPTURE));
+    }
+
+    /// The Client Info PDU of a fresh logon, without a key name, cookies or restricted credentials.
+    fn fresh_logon_client_info(config: &Config) -> ironrdp_pdu::rdp::client_info::ClientInfo {
+        create_client_info_pdu(
+            config,
             &"127.0.0.1:3389".parse().unwrap(),
             None,
             None,
@@ -2771,8 +2759,7 @@ mod tests {
             false,
             false,
         )
-        .client_info;
-        assert!(!client_info.flags.contains(ClientInfoFlags::AUDIO_CAPTURE));
+        .client_info
     }
 
     /// A plain client [`Config`] for tests to change what they look at.

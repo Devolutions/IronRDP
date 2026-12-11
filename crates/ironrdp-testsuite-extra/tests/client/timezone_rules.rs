@@ -1,4 +1,4 @@
-use ironrdp_connector::timezone::{
+use ironrdp_client::timezone::rules::{
     day_in_month_date, iana_name_from_zoneinfo_path, posix_tz_from_tzif, timezone_info_from_posix_tz,
     timezone_info_from_tzif, windows_zone_id,
 };
@@ -488,34 +488,31 @@ fn transition_before_midnight_becomes_the_weekday_it_falls_on() {
     );
 }
 
-// oracle: reference Windows 11 26200 time zone data for "Pacific SA Standard Time" and "Egypt Standard Time" (read through .NET TimeZoneInfo)
-#[test]
-fn transition_at_midnight_ending_a_day_is_the_last_millisecond_of_that_day() {
-    let santiago = timezone_info_from_posix_tz(
-        "<-04>4<-03>,M9.1.6/24,M4.1.6/24",
-        Some("Pacific SA Standard Time"),
-        JUNE_2026,
-    )
-    .expect("a valid TZ string");
-    assert_eq!(
-        santiago.daylight_date,
-        end_of_day(Month::September, DayOfWeek::Saturday, DayOfWeekOccurrence::First)
-    );
-    assert_eq!(
-        santiago.standard_date,
-        end_of_day(Month::April, DayOfWeek::Saturday, DayOfWeekOccurrence::First)
-    );
+#[rstest]
+// oracle: reference Windows 11 26200 time zone data for "Pacific SA Standard Time" (read through .NET TimeZoneInfo)
+#[case::santiago(
+    "<-04>4<-03>,M9.1.6/24,M4.1.6/24",
+    "Pacific SA Standard Time",
+    end_of_day(Month::September, DayOfWeek::Saturday, DayOfWeekOccurrence::First),
+    end_of_day(Month::April, DayOfWeek::Saturday, DayOfWeekOccurrence::First)
+)]
+// oracle: reference Windows 11 26200 time zone data for "Egypt Standard Time" (read through .NET TimeZoneInfo)
+#[case::cairo(
+    "EET-2EEST,M4.5.5/0,M10.5.4/24",
+    "Egypt Standard Time",
+    transition(Month::April, DayOfWeek::Friday, DayOfWeekOccurrence::Last, 0),
+    end_of_day(Month::October, DayOfWeek::Thursday, DayOfWeekOccurrence::Last)
+)]
+fn transition_at_midnight_ending_a_day_is_the_last_millisecond_of_that_day(
+    #[case] posix_tz: &str,
+    #[case] windows_id: &str,
+    #[case] daylight_date: OptionalSystemTime,
+    #[case] standard_date: OptionalSystemTime,
+) {
+    let info = timezone_info_from_posix_tz(posix_tz, Some(windows_id), JUNE_2026).expect("a valid TZ string");
 
-    let cairo = timezone_info_from_posix_tz("EET-2EEST,M4.5.5/0,M10.5.4/24", Some("Egypt Standard Time"), JUNE_2026)
-        .expect("a valid TZ string");
-    assert_eq!(
-        cairo.daylight_date,
-        transition(Month::April, DayOfWeek::Friday, DayOfWeekOccurrence::Last, 0)
-    );
-    assert_eq!(
-        cairo.standard_date,
-        end_of_day(Month::October, DayOfWeek::Thursday, DayOfWeekOccurrence::Last)
-    );
+    assert_eq!(info.daylight_date, daylight_date);
+    assert_eq!(info.standard_date, standard_date);
 }
 
 // oracle: spec RFC 8536 §3.3.1 ("EST5EDT,0/0,J365/25" is daylight saving time all year)
@@ -630,7 +627,7 @@ fn posix_tz() -> impl Strategy<Value = String> {
     ]
 }
 
-// oracle: property no-panic (TZif files come from the file system, and TZ can name any file or string)
+// oracle: mutant panicking on a crafted TZif file or POSIX TZ string, or overflowing on a time outside years 1 to 9999 (TZif files come from the file system, and TZ can name any file or string)
 proptest! {
     #[test]
     fn any_tzif_is_read_without_panicking(

@@ -129,6 +129,27 @@ fn empty_key_name_carries_no_dynamic_time_zone() {
     assert!(decoded.dynamic_time_zone().is_none());
 }
 
+/// The key name has no terminating null, but a client that sends one anyway is understood.
+// oracle: reference FreeRDP/FreeRDP@16a7c2ec2fd0:libfreerdp/common/settings.c (freerdp_settings_set_string_from_utf16N stops at a null)
+#[rstest::rstest]
+#[case::name_with_terminator(&[b'U', 0x00, b'T', 0x00, b'C', 0x00, 0x00, 0x00], Some("UTC"))]
+#[case::terminator_alone(&[0x00, 0x00], None)]
+fn terminating_null_is_not_part_of_the_key_name(#[case] key_name: &[u8], #[case] expected: Option<&str>) {
+    let mut encoded = vec![0; ZERO_PREFIX_SIZE];
+    encoded.extend_from_slice(&[
+        0x00, 0x00, // cbAutoReconnectCookie
+        0x00, 0x00, // reserved1
+        0x00, 0x00, // reserved2
+    ]);
+    encoded.extend_from_slice(&u16::try_from(key_name.len()).unwrap().to_le_bytes()); // cbDynamicDSTTimeZoneKeyName
+    encoded.extend_from_slice(key_name); // dynamicDSTTimeZoneKeyName
+    encoded.extend_from_slice(&[0x00, 0x00]); // dynamicDaylightTimeDisabled: FALSE
+
+    let decoded: ExtendedClientOptionalInfo = decode(&encoded).unwrap();
+
+    assert_eq!(decoded.dynamic_time_zone().map(|zone| zone.key_name.as_str()), expected);
+}
+
 // oracle: spec MS-RDPBCGR §2.2.1.11.1.1.1 (dynamicDSTTimeZoneKeyName is at most 254 bytes)
 #[test]
 fn key_name_longer_than_254_bytes_is_not_encoded() {
