@@ -39,7 +39,7 @@ use ironrdp::dvc::DrdynvcClient;
 use ironrdp::graphics::image_processing::PixelFormat;
 use ironrdp::pdu::input::fast_path::FastPathInputEvent;
 use ironrdp::pdu::rdp::capability_sets::{BitmapCodecs, client_codecs_capabilities};
-use ironrdp::pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
+use ironrdp::pdu::rdp::client_info::{CompressionType, PerformanceFlags, TimezoneInfo};
 use ironrdp::rdpdr::pdu::efs::{DEFAULT_PRINTER_DRIVER_NAME, MICROSOFT_PRINT_TO_PDF_DRIVER_NAME};
 use ironrdp::rdpdr::{Rdpdr, RdpdrPrinter};
 use ironrdp::rdpsnd::client::{NoopRdpsndBackend, Rdpsnd};
@@ -131,6 +131,10 @@ struct SessionBuilderInner {
     enable_credssp: bool,
     enable_standard_rdp_security: bool,
     enable_server_pointer: bool,
+    /// The bulk compression requested in the [2.2.1.11.1.1] Info Packet (TS_INFO_PACKET) flags.
+    ///
+    /// [2.2.1.11.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/732394f5-e2b5-4ac5-8a0a-35345386b0d1
+    compression_type: Option<CompressionType>,
     legacy_graphics: bool,
     gfx_h264: bool,
     outbound_message_size_limit: Option<usize>,
@@ -192,6 +196,7 @@ impl Default for SessionBuilderInner {
             enable_credssp: true,
             enable_standard_rdp_security: false,
             enable_server_pointer: true,
+            compression_type: None,
             legacy_graphics: false,
             gfx_h264: false,
             outbound_message_size_limit: None,
@@ -399,6 +404,10 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
                 self.0.borrow_mut().enable_standard_rdp_security = enable_standard_rdp_security;
             };
             |enable_server_pointer: bool| { self.0.borrow_mut().enable_server_pointer = enable_server_pointer };
+            |enable_compression: bool| {
+                // MPPC 64K, the `ironrdp-client` default.
+                self.0.borrow_mut().compression_type = enable_compression.then_some(CompressionType::K64);
+            };
             |legacy_graphics: bool| { self.0.borrow_mut().legacy_graphics = legacy_graphics };
             |gfx_h264: bool| { self.0.borrow_mut().gfx_h264 = gfx_h264 };
             |outbound_message_size_limit: f64| {
@@ -737,6 +746,9 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
                 config.desktop_size.height,
             )
         });
+
+        // UNTESTED: no test observes the Client Info PDU this ends up in.
+        config.compression_type = self.0.borrow().compression_type;
 
         let (input_events_tx, input_events_rx) = mpsc::unbounded();
 
@@ -4580,6 +4592,23 @@ mod tests {
         assert_eq!(display_updates_toggle(true, true, (1024, 768)), Some(Some((1024, 768))));
         assert_eq!(display_updates_toggle(false, false, (1024, 768)), None);
         assert_eq!(display_updates_toggle(false, true, (1024, 768)), None);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn enable_compression_extension_selects_mppc_64k() {
+        // oracle: reference crates/ironrdp-client/src/config.rs - MPPC 64K is its type when compression is on.
+        // oracle: mutant the extension not dispatched by its name, compression on by default, or not turned off.
+        use iron_remote_desktop::SessionBuilder as _;
+
+        let builder = SessionBuilder::create();
+        assert_eq!(builder.0.borrow().compression_type, None);
+
+        let builder = builder.extension(Extension::create("enable_compression".to_owned(), JsValue::TRUE));
+        assert_eq!(builder.0.borrow().compression_type, Some(CompressionType::K64));
+
+        let builder = builder.extension(Extension::create("enable_compression".to_owned(), JsValue::FALSE));
+        assert_eq!(builder.0.borrow().compression_type, None);
     }
 
     #[cfg(target_arch = "wasm32")]
