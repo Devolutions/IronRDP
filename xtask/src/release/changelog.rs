@@ -92,23 +92,30 @@ fn group_order(group: &str) -> u32 {
 
 /// Inserts a release section above the previous releases of a changelog, or starts the changelog with `header`.
 ///
-/// An empty `## [Unreleased]` section is dropped, since the new release takes its place.
+/// The new release takes the place of an `Unreleased` section: entries written there belong to it,
+/// so they follow the drafted entries for the person preparing the release to sort into its groups.
 pub(super) fn insert(changelog: Option<&str>, header: &str, section: &str) -> String {
     let Some(changelog) = changelog else {
         return format!("{}\n\n\n{section}\n", header.trim_end());
     };
 
     let mut lines: Vec<&str> = changelog.lines().collect();
+    let mut section = section.trim_end().to_owned();
 
-    if let Some(unreleased) = lines.iter().position(|line| line.trim() == "## [Unreleased]") {
+    if let Some(unreleased) = lines
+        .iter()
+        .position(|line| matches!(line.trim(), "## [Unreleased]" | "## Unreleased"))
+    {
         let end = lines[unreleased + 1..]
             .iter()
             .position(|line| line.starts_with("## "))
             .map_or(lines.len(), |offset| unreleased + 1 + offset);
+        let entries = lines[unreleased + 1..end].join("\n");
 
-        if lines[unreleased + 1..end].iter().all(|line| line.trim().is_empty()) {
-            lines.drain(unreleased..end);
+        if !entries.trim().is_empty() {
+            section = format!("{section}\n\n{}", entries.trim());
         }
+        lines.drain(unreleased..end);
     }
 
     let release_position = lines.iter().position(|line| line.starts_with("## ["));
@@ -215,6 +222,35 @@ mod tests {
         assert_eq!(
             insert(Some(changelog), "", "## [[0.10.0](b)] - 2026-10-27\n\n- New"),
             "# Changelog\n\nIntro.\n\n\n## [[0.10.0](b)] - 2026-10-27\n\n- New\n\n\n\n## [[0.9.0](a)] - 2026-10-23\n\n- Old\n"
+        );
+    }
+
+    // oracle: reference crates/ironrdp-mstsgu/CHANGELOG.md, whose empty `## Unreleased` heading has no brackets
+    #[test]
+    fn unbracketed_unreleased_section_is_replaced() {
+        let changelog = "# Changelog\n\n## Unreleased\n\n## [[0.1.0](a)] - 2026-10-27\n\n- Old\n";
+
+        assert_eq!(
+            insert(Some(changelog), "", "## [[0.2.0](b)] - 2026-12-10\n\n- New"),
+            "# Changelog\n\n\n## [[0.2.0](b)] - 2026-12-10\n\n- New\n\n\n\n## [[0.1.0](a)] - 2026-10-27\n\n- Old\n"
+        );
+    }
+
+    // oracle: reference crates/ironrdp-rdpewa-native/CHANGELOG.md, whose `## [Unreleased]` section holds hand-written
+    // entries; the release they describe is the one being prepared, so they must not stay under a heading below it
+    #[test]
+    fn unreleased_entries_move_into_the_new_release() {
+        let changelog = "# Changelog\n\n## [Unreleased]\n\n### Added\n\n- Initial backend.\n\n## [[0.2.0](a)] - 2026-10-27\n\n- Old\n";
+
+        let updated = insert(Some(changelog), "", "## [[0.3.0](b)] - 2026-12-10\n\n- New");
+
+        assert_eq!(
+            updated,
+            "# Changelog\n\n\n## [[0.3.0](b)] - 2026-12-10\n\n- New\n\n### Added\n\n- Initial backend.\n\n\n\n## [[0.2.0](a)] - 2026-10-27\n\n- Old\n"
+        );
+        assert_eq!(
+            section(&updated, v("0.3.0")).as_deref(),
+            Some("- New\n\n### Added\n\n- Initial backend.")
         );
     }
 

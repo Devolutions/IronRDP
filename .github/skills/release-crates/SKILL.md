@@ -32,6 +32,7 @@ Read the PR description before going on:
 
 git-cliff drafts each entry from a commit subject, so edit the drafted sections into what the crate's users need to know.
 Move each entry left under `<!-- 99 -->Please Sort` into its group, or drop it when it has no effect on the crate's users.
+Entries a changelog held under `Unreleased` now close its new section: sort them into its groups too.
 
 For each entry, inspect the originating commit's diff for that crate.
 Describe that crate's user-visible change; use a short dependency-update note when it only adapts to another crate.

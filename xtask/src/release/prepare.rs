@@ -55,11 +55,8 @@ pub fn prepare(sh: &Shell, options: &PrepareOptions) -> anyhow::Result<()> {
     }
 
     let packages = super::workspace_packages(sh)?;
-    let super::ReleaseState {
-        order,
-        statuses,
-        published,
-    } = super::release_state(sh, &packages)?;
+    let state = super::release_state(sh, &packages)?;
+    let (order, statuses) = (&state.order, &state.statuses);
     let root_now: toml::Table = sh.read_file("Cargo.toml")?.parse().context("parse Cargo.toml")?;
     let by_name: BTreeMap<&str, &Package> = packages
         .iter()
@@ -79,7 +76,7 @@ pub fn prepare(sh: &Shell, options: &PrepareOptions) -> anyhow::Result<()> {
         );
     }
 
-    for package in &order {
+    for package in order {
         let Some(&Status::Releasable { last }) = statuses.get(package.name.as_str()) else {
             continue;
         };
@@ -92,11 +89,7 @@ pub fn prepare(sh: &Shell, options: &PrepareOptions) -> anyhow::Result<()> {
         );
 
         // A version on crates.io past the latest tag was published by a release whose tagging has not completed.
-        if last < package.version
-            && published
-                .get(&package.name)
-                .is_some_and(|versions| versions.contains(&package.version))
-        {
+        if last < package.version && state.is_published(package) {
             awaiting.push(format!("`{}` {}", package.name, package.version));
             continue;
         }
@@ -167,7 +160,7 @@ pub fn prepare(sh: &Shell, options: &PrepareOptions) -> anyhow::Result<()> {
     let mut checked = BTreeSet::new();
 
     loop {
-        propagate(&order, &statuses, &public_deps, &mut planned)?;
+        propagate(order, statuses, &public_deps, &mut planned)?;
 
         if !options.semver_checks {
             break;
@@ -194,7 +187,7 @@ pub fn prepare(sh: &Shell, options: &PrepareOptions) -> anyhow::Result<()> {
     }
 
     if let Some(path) = &options.pr_body {
-        let body = pr_body(&order, &statuses, &planned, &semver);
+        let body = pr_body(order, statuses, &planned, &semver);
         sh.write_file(path, body)?;
     }
 

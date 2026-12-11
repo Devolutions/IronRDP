@@ -521,6 +521,15 @@ struct ReleaseState<'a> {
     published: BTreeMap<String, BTreeSet<Version>>,
 }
 
+impl ReleaseState<'_> {
+    /// Whether crates.io holds the version of `package` in its manifest.
+    fn is_published(&self, package: &Package) -> bool {
+        self.published
+            .get(&package.name)
+            .is_some_and(|versions| versions.contains(&package.version))
+    }
+}
+
 fn release_state<'a>(sh: &Shell, packages: &'a [Package]) -> anyhow::Result<ReleaseState<'a>> {
     let workspace_names: BTreeSet<&str> = packages.iter().map(|package| package.name.as_str()).collect();
     let tags = released_versions(sh, &workspace_names)?;
@@ -553,7 +562,7 @@ fn statuses<'a>(
     let mut statuses = BTreeMap::new();
 
     for package in order.iter().filter(|package| package.publish) {
-        // Dependencies come first in `order`, so a dependency without a status is not publishable.
+        // INVARIANT: dependencies come first in `order`, so a dependency without a status is not publishable.
         let blocking_dep = package
             .deps
             .iter()

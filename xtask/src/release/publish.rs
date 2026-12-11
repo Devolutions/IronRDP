@@ -25,13 +25,6 @@ fn current_releases<'a>(state: &ReleaseState<'a>) -> Vec<&'a Package> {
         .collect()
 }
 
-fn is_published(state: &ReleaseState<'_>, package: &Package) -> bool {
-    state
-        .published
-        .get(&package.name)
-        .is_some_and(|versions| versions.contains(&package.version))
-}
-
 /// Fails unless `HEAD` is a release commit: a branch of `origin/master` that merges nothing back from it
 /// and changes only manifests, lockfiles and changelogs.
 ///
@@ -76,7 +69,7 @@ pub fn publish(sh: &Shell, dry_run: bool) -> anyhow::Result<()> {
     let state = super::release_state(sh, &packages)?;
     let to_publish: Vec<&Package> = current_releases(&state)
         .into_iter()
-        .filter(|package| !is_published(&state, package))
+        .filter(|package| !state.is_published(package))
         .collect();
 
     for package in &to_publish {
@@ -130,7 +123,7 @@ pub fn tag(sh: &Shell, dry_run: bool) -> anyhow::Result<()> {
     for package in current_releases(&state) {
         let tag = package.tag(package.version);
 
-        if !is_published(&state, package) {
+        if !state.is_published(package) {
             println!("Skip `{}` {}, not on crates.io", package.name, package.version);
             continue;
         }

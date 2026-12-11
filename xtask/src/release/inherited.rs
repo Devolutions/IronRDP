@@ -20,7 +20,21 @@ pub(super) fn changes(root_then: &Table, root_now: &Table, manifest: &Table) -> 
         }
     }
 
-    for table in dependency_tables(manifest) {
+    // The non-dev dependency tables, including platform-specific ones, which `cargo publish` keeps.
+    let dependency_tables = {
+        let targets = manifest
+            .get("target")
+            .and_then(Value::as_table)
+            .into_iter()
+            .flat_map(|targets| targets.values().filter_map(Value::as_table));
+
+        core::iter::once(manifest)
+            .chain(targets)
+            .flat_map(|table| ["dependencies", "build-dependencies"].map(|name| table.get(name)))
+            .filter_map(|table| table.and_then(Value::as_table))
+    };
+
+    for table in dependency_tables {
         for name in table.keys().filter(|name| inherits(table, name)) {
             if workspace_value(root_then, "dependencies", name) != workspace_value(root_now, "dependencies", name) {
                 entries.push(format!("Update the `{name}` dependency inherited from the workspace"));
@@ -45,20 +59,6 @@ fn inherits(table: &Table, key: &str) -> bool {
 
 fn workspace_value<'a>(root: &'a Table, section: &str, key: &str) -> Option<&'a Value> {
     root.get("workspace")?.get(section)?.get(key)
-}
-
-/// The non-dev dependency tables of a manifest, including platform-specific ones, which `cargo publish` keeps.
-fn dependency_tables(manifest: &Table) -> impl Iterator<Item = &Table> {
-    let targets = manifest
-        .get("target")
-        .and_then(Value::as_table)
-        .into_iter()
-        .flat_map(|targets| targets.values().filter_map(Value::as_table));
-
-    core::iter::once(manifest)
-        .chain(targets)
-        .flat_map(|table| ["dependencies", "build-dependencies"].map(|name| table.get(name)))
-        .filter_map(|table| table.and_then(Value::as_table))
 }
 
 #[cfg(test)]
