@@ -582,7 +582,8 @@ impl GraphicsPipelineClient {
     /// With a factory, the decoder passed to [`Self::new`] serves the first surface to send H.264, so a session with
     /// one such surface creates nothing more.
     /// Each other surface gets a decoder when its first update arrives and keeps it until its stream ends.
-    /// A stream ends when the surface is deleted or created again, or on `ResetGraphics` or a protocol reset.
+    /// A stream ends when the surface is deleted or created again, or on a protocol reset; it outlives a
+    /// `ResetGraphics`, as the surface does.
     /// The factory goes unused when [`Self::new`] got no decoder.
     /// Its decoders must match the one passed to [`Self::new`] in [`H264Decoder::supports_yuv420`] and
     /// [`H264Decoder::submit_returns_yuv420`], because that decoder alone decides whether AVC444 is advertised and
@@ -1194,10 +1195,8 @@ impl GraphicsPipelineClient {
     fn handle_reset_graphics(&mut self, width: u32, height: u32) -> PduResult<()> {
         let output_size = Compositor::materializable_output_size(width, height);
 
-        // Per spec, ResetGraphics implicitly destroys all surfaces
-        self.surfaces.clear();
-        // The compositor reset below recomputes its budget without them.
-        self.avc444_frames.clear();
+        // Surfaces outlive a reset, as `Compositor::reset` explains, and so does each one's H.264
+        // stream: its decoder and AVC444 picture, which the server's next update continues.
         self.compositor.reset(width, height);
         self.pending_output_reset = output_size;
 
@@ -1208,8 +1207,6 @@ impl GraphicsPipelineClient {
         // ResetGraphics, and a ResetGraphics does not re-negotiate capabilities.
         self.current_frame_id = None;
 
-        // Reset decoder state for new stream
-        self.end_h264_streams();
         // The Progressive decoder is deliberately NOT reset here either. Its context lifetime
         // is driven by DeleteEncodingContext and DeleteSurface; MS-RDPEGFX 3.3.5.14 only
         // resizes the Graphics Output Buffer. Dropping it here would discard the tile state
@@ -1252,7 +1249,7 @@ impl GraphicsPipelineClient {
         debug!(surface_id, width, height, ?pixel_format, "Surface created");
         self.end_h264_stream(surface_id);
         self.release_avc444_frame(surface_id);
-        self.compositor.create_surface(surface_id, width, height);
+        self.compositor.create_surface(surface_id, width, height, pixel_format);
         self.handler.on_surface_created(&surface);
         self.surfaces.insert(surface_id, surface);
     }
@@ -1281,7 +1278,7 @@ impl GraphicsPipelineClient {
         }
     }
 
-    /// Ends every surface's H.264 stream, for when the client has dropped all its surfaces.
+    /// Ends every surface's H.264 stream, for a protocol reset, which drops every surface.
     fn end_h264_streams(&mut self) {
         if let Some(decoder) = self.h264_decoder.as_mut() {
             decoder.reset();
@@ -1321,7 +1318,7 @@ impl GraphicsPipelineClient {
 
     fn release_avc444_frame(&mut self, surface_id: u16) {
         if let Some(frame) = self.avc444_frames.remove(&surface_id) {
-            self.compositor.release(frame.allocated_bytes());
+            self.compositor.release_reservation(frame.allocated_bytes());
         }
     }
 
@@ -3193,7 +3190,7 @@ mod tests {
     }
 
     #[test]
-    fn reset_graphics_clears_surfaces_and_frame_tracking() {
+    fn reset_graphics_keeps_surfaces_and_clears_frame_tracking() {
         let mut client = GraphicsPipelineClient::new(Box::new(TestHandler), None);
 
         let _ = client.handle_pdu(GfxPdu::CreateSurface(crate::pdu::CreateSurfacePdu {
@@ -3222,7 +3219,9 @@ mod tests {
             monitors: vec![],
         }));
 
-        assert!(client.surfaces.is_empty(), "surfaces should be cleared");
+        // oracle: spec MS-RDPEGFX §3.3.5.14 (a reset resizes only the Graphics Output Buffer)
+        // oracle: reference FreeRDP/FreeRDP@23aa571c67f5:libfreerdp/gdi/gfx.c gdi_ResetGraphics keeps every surface
+        assert_eq!(client.surfaces.len(), 1, "a surface outlives the reset");
         assert!(client.current_frame_id.is_none(), "frame_id should be reset");
     }
 
@@ -3324,9 +3323,11 @@ mod tests {
                 .is_err(),
             "an output over the memory budget must be rejected before framebuffer allocation"
         );
+        // oracle: spec MS-RDPEGFX §3.3.5.14 (a reset resizes only the Graphics Output Buffer)
+        // oracle: reference FreeRDP/FreeRDP@23aa571c67f5:libfreerdp/gdi/gfx.c gdi_ResetGraphics keeps every surface
         assert!(
-            client.get_surface(7).is_none(),
-            "ResetGraphics destroys prior surfaces even when its output extent is rejected"
+            client.get_surface(7).is_some(),
+            "a rejected ResetGraphics leaves the surfaces as they were"
         );
         assert!(
             client

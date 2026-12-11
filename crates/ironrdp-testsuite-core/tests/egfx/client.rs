@@ -1088,9 +1088,12 @@ fn a_surface_keeps_its_decoder_when_the_first_decoder_is_freed() {
     assert_eq!(log.created, 2);
 }
 
-// oracle: mutant keeping the factory decoders of surfaces ResetGraphics removed.
+/// A reset keeps the surfaces, so each one's next update continues its stream on its decoder.
+// oracle: spec MS-RDPEGFX §3.3.5.14 (a reset resizes only the Graphics Output Buffer)
+// oracle: reference FreeRDP/FreeRDP@23aa571c67f5:libfreerdp/gdi/gfx.c gdi_ResetGraphics resets its shared codecs and
+// keeps each surface's H.264 context
 #[test]
-fn reset_graphics_ends_every_h264_stream() {
+fn reset_graphics_keeps_each_surfaces_h264_stream() {
     let probe = DecoderProbe::default();
     let mut client = client_with_decoder_factory(&probe);
     send_all(
@@ -1101,34 +1104,16 @@ fn reset_graphics_ends_every_h264_stream() {
             avc420_update(1),
             avc420_update(2),
             reset_graphics(),
+            avc420_update(1),
+            avc420_update(2),
         ],
     );
 
     let log = probe.log();
-    assert_eq!(log.reset, [0]);
-    assert_eq!(log.dropped, [1]);
-}
-
-/// The server here sends no DeleteSurface and takes a new surface ID after every ResetGraphics.
-// oracle: mutant keeping decoders across ResetGraphics, which reaches the decoder limit and drops updates.
-#[test]
-fn reset_graphics_with_new_surface_ids_keeps_the_first_decoder() {
-    let probe = DecoderProbe::default();
-    let mut client = client_with_decoder_factory(&probe);
-    for surface_id in 1..=40 {
-        send_all(
-            &mut client,
-            &[
-                create_surface(surface_id, 16, 16),
-                avc420_update(surface_id),
-                reset_graphics(),
-            ],
-        );
-    }
-
-    let log = probe.log();
-    assert_eq!(log.decoded, [0; 40]);
-    assert_eq!(log.created, 1);
+    assert_eq!(log.decoded, [0, 1, 0, 1]);
+    assert_eq!(log.created, 2, "the shared decoder and one from the factory");
+    assert!(log.reset.is_empty());
+    assert!(log.dropped.is_empty());
 }
 
 // oracle: mutant keeping the factory decoders of a restarted channel.
@@ -1313,8 +1298,8 @@ proptest! {
                     surfaces.remove(&surface_id);
                 }
                 SurfaceOp::Reset => {
+                    // The surfaces outlive the reset, and each one's stream with it.
                     send_all(&mut client, &[reset_graphics()]);
-                    surfaces.clear();
                 }
                 SurfaceOp::Update(surface_id) => {
                     let Some(&stream) = surfaces.get(&surface_id) else {
@@ -1414,22 +1399,17 @@ fn client_deletes_surface_via_process() {
     assert!(client.get_surface(5).is_none(), "surface should be gone after delete");
 }
 
+/// A surface outlives `ResetGraphics` and takes commands after it, as Windows sends them to a
+/// RemoteApp window's surface after a desktop resize; only `DeleteSurface` removes it.
+// oracle: spec MS-RDPEGFX §3.3.5.14 - a reset only resizes the Graphics Output Buffer
+// oracle: reference FreeRDP/FreeRDP@23aa571c67f5:libfreerdp/gdi/gfx.c gdi_ResetGraphics keeps every surface
 #[test]
-fn client_resets_surfaces_via_process() {
-    let mut client = setup_active_client_with_surface(None, 1, 100, 100);
+fn surfaces_outlive_reset_graphics_until_deleted() {
+    let mut client = setup_active_client_with_surface(None, 1, 4, 4);
+    client
+        .process(0, &encode_for_process(&create_surface(2, 8, 8)))
+        .expect("create 2");
 
-    // Create a second surface
-    let create2 = GfxPdu::CreateSurface(CreateSurfacePdu {
-        surface_id: 2,
-        width: 200,
-        height: 200,
-        pixel_format: PixelFormat::XRgb,
-    });
-    client.process(0, &encode_for_process(&create2)).expect("create 2");
-    assert!(client.get_surface(1).is_some());
-    assert!(client.get_surface(2).is_some());
-
-    // ResetGraphics should clear all surfaces
     let reset = GfxPdu::ResetGraphics(ResetGraphicsPdu {
         width: 1920,
         height: 1080,
@@ -1437,14 +1417,28 @@ fn client_resets_surfaces_via_process() {
     });
     client.process(0, &encode_for_process(&reset)).expect("reset");
 
-    assert!(
-        client.get_surface(1).is_none(),
-        "surface 1 should be cleared after reset"
-    );
-    assert!(
-        client.get_surface(2).is_none(),
-        "surface 2 should be cleared after reset"
-    );
+    assert!(client.get_surface(1).is_some(), "surface 1 outlives the reset");
+    assert!(client.get_surface(2).is_some(), "surface 2 outlives the reset");
+
+    let wire = GfxPdu::WireToSurface1(WireToSurface1Pdu {
+        surface_id: 1,
+        codec_id: Codec1Type::Uncompressed,
+        pixel_format: PixelFormat::XRgb,
+        destination_rectangle: ExclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: 4,
+            bottom: 4,
+        },
+        bitmap_data: vec![0u8; 4 * 4 * 4],
+    });
+    client
+        .process(0, &encode_for_process(&wire))
+        .expect("a surface kept through the reset takes commands");
+
+    let delete = GfxPdu::DeleteSurface(DeleteSurfacePdu { surface_id: 2 });
+    client.process(0, &encode_for_process(&delete)).expect("delete 2");
+    assert!(client.get_surface(2).is_none(), "DeleteSurface removes it");
 }
 
 // ============================================================================

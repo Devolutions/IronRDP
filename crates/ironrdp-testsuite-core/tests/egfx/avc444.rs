@@ -13,8 +13,9 @@ use ironrdp_egfx::client::GraphicsPipelineClient;
 use ironrdp_egfx::decode::{
     DecodeStatus, DecodedFrame, DecodedPicture, DecoderError, DecoderResult, H264Decoder, Yuv420Frame,
 };
-use ironrdp_egfx::pdu::{Avc420Region, CapabilitiesAdvertisePdu, CapabilitySet, Encoding};
+use ironrdp_egfx::pdu::{Avc420Region, CapabilitiesAdvertisePdu, CapabilitySet, Encoding, GfxPdu, ResetGraphicsPdu};
 use ironrdp_egfx::server::GraphicsPipelineServer;
+use ironrdp_graphics::zgfx::wrap_uncompressed;
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 use proptest::prelude::*;
 use rstest::rstest;
@@ -717,9 +718,8 @@ fn a_main_view_keeps_luma_outside_its_rectangles(#[case] layout: Avc444Layout) {
 fn avc444_on_a_surface_the_compositor_refused_is_dropped() {
     use ironrdp_egfx::pdu::{
         Avc420BitmapStream, Avc444BitmapStream, CapabilitiesConfirmPdu, CapabilitiesV107Flags, Codec1Type,
-        CreateSurfacePdu, GfxPdu, PixelFormat, QuantQuality, WireToSurface1Pdu,
+        CreateSurfacePdu, PixelFormat, QuantQuality, WireToSurface1Pdu,
     };
-    use ironrdp_graphics::zgfx::wrap_uncompressed;
 
     struct ClientSink;
     impl ironrdp_egfx::client::GraphicsPipelineHandler for ClientSink {}
@@ -828,6 +828,34 @@ fn a_chroma_update_completes_an_earlier_luma_update() {
 
     session.send(layout, Encoding::CHROMA, (&auxiliary, &regions), None);
     assert!(max_difference(&session.canvas, &original) <= TOLERANCE);
+}
+
+/// A reset keeps the surface and its picture, so a chroma update after it completes the luma
+/// update before it.
+// oracle: spec MS-RDPEGFX §3.3.5.14 (a reset resizes only the Graphics Output Buffer) and §2.2.4.6
+#[test]
+fn a_chroma_update_after_a_reset_completes_the_luma_update_before_it() {
+    let layout = Avc444Layout::V2;
+    let mut session = Session::new();
+    let original = checkerboard(0);
+    let picture = Yuv444Frame::from_rgba(&original, WIDTH, HEIGHT).expect("picture");
+    let (main, auxiliary) = picture.split(layout).expect("views");
+    let regions = [region(0, WIDTH)];
+
+    session.send(layout, Encoding::LUMA, (&main, &regions), None);
+    let reset = GfxPdu::ResetGraphics(ResetGraphicsPdu {
+        width: u32::from(WIDTH),
+        height: u32::from(HEIGHT),
+        monitors: vec![],
+    });
+    session
+        .client
+        .process(0, &wrap_uncompressed(&encode_vec(&reset).expect("encodable PDU")))
+        .expect("client takes the reset");
+    session.send(layout, Encoding::CHROMA, (&auxiliary, &regions), None);
+
+    assert!(max_difference(&session.canvas, &original) <= TOLERANCE);
+    assert_eq!(session.client.dropped_updates(), 0);
 }
 
 // oracle: spec MS-RDPEGFX §3.3.8.3.2
@@ -945,9 +973,7 @@ fn a_decoder_without_yuv_planes_advertises_no_avc444() {
     let advertised = client.start(0).expect("client start");
     let advertised = bytes(&advertised[0]);
     let mut cursor = ironrdp_core::ReadCursor::new(&advertised);
-    let ironrdp_egfx::pdu::GfxPdu::CapabilitiesAdvertise(caps) =
-        ironrdp_core::decode_cursor(&mut cursor).expect("advertisement")
-    else {
+    let GfxPdu::CapabilitiesAdvertise(caps) = ironrdp_core::decode_cursor(&mut cursor).expect("advertisement") else {
         panic!("expected a capabilities advertisement");
     };
     let versions: Vec<_> = caps.0.iter().map(|cap| cap.version).collect();

@@ -1740,7 +1740,7 @@ pub fn egfx_rfx_decode(data: &[u8]) {
 ///
 /// - Client retains a surface after `DeleteSurface` (model removed it, client did not).
 /// - Client clobbers `is_mapped` on a surface that did not receive `MapSurfaceToOutput`.
-/// - Client fails to clear all surfaces on `ResetGraphics`.
+/// - Client drops a surface on `ResetGraphics`.
 /// - Client increments `total_frames_decoded` on a PDU other than `EndFrame`.
 ///
 /// The model encodes the implementation's current documented behavior (e.g.,
@@ -1838,9 +1838,9 @@ pub fn egfx_surface_state(data: &[u8]) {
         fn apply(&mut self, pdu: &GfxPdu) {
             match pdu {
                 GfxPdu::ResetGraphics(_) => {
-                    // Per `handle_reset_graphics`: implicitly destroys all surfaces.
-                    // `total_frames_decoded` is NOT reset (running counter survives).
-                    self.surfaces.clear();
+                    // MS-RDPEGFX 3.3.5.14: a reset resizes only the Graphics Output Buffer, so
+                    // surfaces outlive it with their mappings. `total_frames_decoded` is NOT reset
+                    // (running counter survives).
                 }
                 GfxPdu::CreateSurface(p) => {
                     // Per `handle_create_surface`: zero-dimension surfaces are silently
