@@ -206,6 +206,7 @@ async fn run_remote_app_session(frames: Vec<Vec<u8>>, launch: Option<ExecutePdu>
             refresh_rect_support: false,
             suppress_output_support: false,
             window_support_level: Some(WindowSupportLevel::SupportedEx),
+            drawing_orders_color_depth: None,
             monitor_layout: None,
             network_characteristics: None,
             activation_factory: ConnectionActivationFactory::new(config, IO_CHANNEL_ID, USER_CHANNEL_ID),
