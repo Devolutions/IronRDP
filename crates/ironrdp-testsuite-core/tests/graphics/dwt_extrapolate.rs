@@ -17,8 +17,9 @@ fn transformed(transform: fn(&mut [i16], &mut [i16]), input: &[i16]) -> Vec<i16>
     buffer
 }
 
-/// Tiles and coefficient sets drawn three ways: The whole `i16` range, the range of colour-converted samples, and only
-/// the values where a sum or difference changes sign, changes parity, or leaves the `i16` range.
+/// Tiles and coefficient sets drawn three ways: The whole `i16` range, whole numbers from -256 to 255 (a band around
+/// the range colour conversion produces), and only the values where a sum or difference changes sign, changes parity,
+/// or leaves the `i16` range.
 fn samples() -> impl Strategy<Value = Vec<i16>> {
     prop_oneof![
         proptest::collection::vec(any::<i16>(), TILE_LEN),
