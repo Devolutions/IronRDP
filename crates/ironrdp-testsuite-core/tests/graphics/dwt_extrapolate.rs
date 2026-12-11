@@ -94,7 +94,9 @@ fn bright_last_row_and_column(row: usize, col: usize) -> i16 {
 }
 
 // oracle: reference Devolutions/IronRDP@f98f51e82d73:crates/ironrdp-graphics/src/dwt_extrapolate.rs (the scalar forward
-// transform, kept in `scalar` below)
+// and inverse transforms, kept in `scalar` below)
+//
+// Each pattern is a tile for the forward transform and a coefficient set for the inverse one.
 #[rstest]
 #[case::all_min(|_, _| i16::MIN)]
 #[case::all_max(|_, _| i16::MAX)]
@@ -105,33 +107,18 @@ fn bright_last_row_and_column(row: usize, col: usize) -> i16 {
 #[case::column_stripes(column_stripes)]
 #[case::odd_negatives(odd_negatives)]
 #[case::bright_last_row_and_column(bright_last_row_and_column)]
-fn forward_matches_the_scalar_transform_on_extreme_tiles(#[case] sample: fn(usize, usize) -> i16) {
-    let tile = tile_from(sample);
+fn matches_the_scalar_transform_on_extreme_input(#[case] sample: fn(usize, usize) -> i16) {
+    let input = tile_from(sample);
 
     assert_eq!(
-        transformed(dwt_extrapolate::encode, &tile),
-        transformed(scalar::encode, &tile)
+        transformed(dwt_extrapolate::encode, &input),
+        transformed(scalar::encode, &input),
+        "forward transform"
     );
-}
-
-// oracle: reference Devolutions/IronRDP@f98f51e82d73:crates/ironrdp-graphics/src/dwt_extrapolate.rs (the scalar inverse
-// transform, kept in `scalar` below)
-#[rstest]
-#[case::all_min(|_, _| i16::MIN)]
-#[case::all_max(|_, _| i16::MAX)]
-#[case::all_minus_one(|_, _| -1)]
-#[case::checkerboard(checkerboard)]
-#[case::inverted_checkerboard(|row, col| checkerboard(row + 1, col))]
-#[case::row_stripes(row_stripes)]
-#[case::column_stripes(column_stripes)]
-#[case::odd_negatives(odd_negatives)]
-#[case::bright_last_row_and_column(bright_last_row_and_column)]
-fn inverse_matches_the_scalar_transform_on_extreme_coefficients(#[case] sample: fn(usize, usize) -> i16) {
-    let coefficients = tile_from(sample);
-
     assert_eq!(
-        transformed(dwt_extrapolate::decode, &coefficients),
-        transformed(scalar::decode, &coefficients)
+        transformed(dwt_extrapolate::decode, &input),
+        transformed(scalar::decode, &input),
+        "inverse transform"
     );
 }
 
