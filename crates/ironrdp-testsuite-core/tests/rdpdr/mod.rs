@@ -1,5 +1,8 @@
 mod port;
 
+use core::panic::AssertUnwindSafe;
+use std::sync::{Arc, Mutex};
+
 use ironrdp_core::{DecodeErrorKind, ReadCursor, WriteCursor, encode_vec, impl_as_any};
 use ironrdp_pdu::PduResult;
 use ironrdp_rdpdr::pdu::RdpdrPdu;
@@ -2228,6 +2231,23 @@ struct TrackingServerBackend {
     set_information: Vec<(DeviceIoResponse, u32)>,
     reads: Vec<(u32, Vec<u8>)>,
     completions: Vec<&'static str>,
+    /// Shared, so the calls a server makes while it is dropped can still be read.
+    channel_events: Arc<Mutex<Vec<ChannelEvent>>>,
+}
+
+/// A device or channel lifecycle call [`TrackingServerBackend`] received, in the order received.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChannelEvent {
+    Removed(Vec<u32>),
+    Reinitialized(Vec<u32>),
+    Abandoned(Vec<u32>),
+    Closed,
+}
+
+impl TrackingServerBackend {
+    fn record(&self, event: ChannelEvent) {
+        self.channel_events.lock().unwrap().push(event);
+    }
 }
 
 impl_as_any!(TrackingServerBackend);
@@ -2254,6 +2274,7 @@ impl RdpdrServerBackend for TrackingServerBackend {
 
     fn on_device_remove(&mut self, device_ids: &[u32]) {
         self.removed.extend_from_slice(device_ids);
+        self.record(ChannelEvent::Removed(device_ids.to_vec()));
     }
 
     fn try_on_device_remove(&mut self, device_ids: &[u32]) -> PduResult<()> {
@@ -2267,7 +2288,16 @@ impl RdpdrServerBackend for TrackingServerBackend {
     fn on_reinitialize(&mut self, device_ids: &[u32]) -> PduResult<()> {
         self.try_on_device_remove(device_ids)?;
         self.reinitialized.extend_from_slice(device_ids);
+        self.record(ChannelEvent::Reinitialized(device_ids.to_vec()));
         Ok(())
+    }
+
+    fn on_requests_abandoned(&mut self, completion_ids: &[u32]) {
+        self.record(ChannelEvent::Abandoned(completion_ids.to_vec()));
+    }
+
+    fn close(&mut self) {
+        self.record(ChannelEvent::Closed);
     }
 
     fn on_client_name(&mut self, computer_name: &str) {
@@ -3441,4 +3471,328 @@ fn drive_request_completion_ids_tell_outstanding_requests_apart() {
             (second.completion_id, b"bbbb".to_vec()),
         ]
     );
+}
+
+fn read_on(server: &mut RdpdrServer, device_id: u32) -> u32 {
+    completion_id_of(&server.drive_read(device_id, 7, 4, 0).unwrap()[0])
+}
+
+fn read_completion(device_id: u32, completion_id: u32, data: &[u8]) -> Vec<u8> {
+    encode_vec(&RdpdrPdu::DeviceReadResponse(DeviceReadResponse {
+        device_io_reply: some_completion(device_id, completion_id),
+        read_data: data.to_vec(),
+    }))
+    .unwrap()
+}
+
+/// An active server over `backend`, and the lifecycle calls that backend receives, readable after the drop.
+fn active_server(backend: TrackingServerBackend) -> (RdpdrServer, Arc<Mutex<Vec<ChannelEvent>>>) {
+    let channel_events = Arc::clone(&backend.channel_events);
+    let mut server = RdpdrServer::new(Box::new(backend));
+    handshake_to_active(&mut server);
+    (server, channel_events)
+}
+
+fn tracking_server() -> (RdpdrServer, Arc<Mutex<Vec<ChannelEvent>>>) {
+    active_server(TrackingServerBackend::default())
+}
+
+// oracle: spec MS-RDPEFS §3.1.5.1 - "The CompletionId and DeviceId in the response MUST match the CompletionId and
+// DeviceId of the request."
+#[test]
+fn a_completion_naming_another_device_does_not_answer_the_request() {
+    let mut server = RdpdrServer::new(Box::new(TrackingServerBackend::default()));
+    handshake_to_active(&mut server);
+    // Both devices are announced, so each id in the completion is valid and only their pairing is wrong.
+    announce_drive(&mut server, 1);
+    announce_drive(&mut server, 2);
+    let completion_id = read_on(&mut server, 1);
+
+    server.process(&read_completion(2, completion_id, b"two")).unwrap();
+    assert!(
+        server
+            .downcast_backend::<TrackingServerBackend>()
+            .unwrap()
+            .reads
+            .is_empty()
+    );
+
+    // The request is still outstanding, so its own device's completion answers it.
+    server.process(&read_completion(1, completion_id, b"one")).unwrap();
+    assert_eq!(
+        server.downcast_backend::<TrackingServerBackend>().unwrap().reads,
+        [(completion_id, b"one".to_vec())]
+    );
+}
+
+// oracle: spec MS-RDPEFS §3.2.5.2.2 - after the client removes a device, "Any requests to that device after sending
+// this message MUST be considered invalid and the request will be discarded".
+// oracle: spec MS-RDPEFS §3.3.5.2.2 - the server removes the device's file system driver, so nothing is left to use a
+// completion of a request outstanding on it.
+// oracle: mutant reporting a removed device's requests before its removal, again at drop, or after close.
+#[test]
+fn removing_a_device_reports_its_outstanding_requests_abandoned() {
+    let (mut server, channel_events) = tracking_server();
+    announce_drive(&mut server, 1);
+    announce_drive(&mut server, 2);
+    let read = read_on(&mut server, 1);
+    let other_device = read_on(&mut server, 2);
+    let close = completion_id_of(&server.drive_close(1, 7).unwrap()[0]);
+
+    let remove = encode_vec(&RdpdrPdu::ClientDeviceListRemove(ClientDeviceListRemove {
+        device_list: vec![1],
+    }))
+    .unwrap();
+    server.process(&remove).unwrap();
+    // The device that stays still has its requests answered.
+    server.process(&read_completion(2, other_device, b"two")).unwrap();
+    assert_eq!(
+        server.downcast_backend::<TrackingServerBackend>().unwrap().reads,
+        [(other_device, b"two".to_vec())]
+    );
+    let left_at_drop = read_on(&mut server, 2);
+    drop(server);
+
+    let mut abandoned_by_removal = vec![read, close];
+    abandoned_by_removal.sort_unstable();
+    let channel_events = channel_events.lock().unwrap().clone();
+    assert_eq!(
+        channel_events,
+        [
+            ChannelEvent::Removed(vec![1]),
+            ChannelEvent::Abandoned(abandoned_by_removal),
+            ChannelEvent::Abandoned(vec![left_at_drop]),
+            ChannelEvent::Closed,
+        ]
+    );
+}
+
+// oracle: mutant dispatching the completion of a request that its device's removal abandoned, or reporting that request
+// again afterwards.
+#[test]
+fn a_completion_arriving_after_its_request_was_abandoned_is_ignored() {
+    let (mut server, channel_events) = tracking_server();
+    announce_drive(&mut server, 1);
+    let read = read_on(&mut server, 1);
+    let remove = encode_vec(&RdpdrPdu::ClientDeviceListRemove(ClientDeviceListRemove {
+        device_list: vec![1],
+    }))
+    .unwrap();
+    server.process(&remove).unwrap();
+
+    server.process(&read_completion(1, read, b"late")).unwrap();
+    assert!(
+        server
+            .downcast_backend::<TrackingServerBackend>()
+            .unwrap()
+            .reads
+            .is_empty()
+    );
+    drop(server);
+
+    let channel_events = channel_events.lock().unwrap().clone();
+    assert_eq!(
+        channel_events,
+        [
+            ChannelEvent::Removed(vec![1]),
+            ChannelEvent::Abandoned(vec![read]),
+            ChannelEvent::Closed,
+        ]
+    );
+}
+
+/// An active server whose backend refuses to release devices.
+fn refusing_server() -> (RdpdrServer, Arc<Mutex<Vec<ChannelEvent>>>) {
+    active_server(TrackingServerBackend {
+        reject_removal: true,
+        ..Default::default()
+    })
+}
+
+// oracle: mutant reporting a removed device's requests although the backend refused the removal.
+#[test]
+fn a_refused_removal_leaves_its_requests_for_the_drop() {
+    let (mut server, channel_events) = refusing_server();
+    announce_drive(&mut server, 1);
+    let read = read_on(&mut server, 1);
+
+    let remove = encode_vec(&RdpdrPdu::ClientDeviceListRemove(ClientDeviceListRemove {
+        device_list: vec![1],
+    }))
+    .unwrap();
+    assert!(server.process(&remove).is_err());
+    let before_drop = channel_events.lock().unwrap().clone();
+    assert!(before_drop.is_empty());
+    drop(server);
+
+    let channel_events = channel_events.lock().unwrap().clone();
+    assert_eq!(
+        channel_events,
+        [ChannelEvent::Abandoned(vec![read]), ChannelEvent::Closed]
+    );
+}
+
+// oracle: mutant reporting the outstanding requests although the backend refused the restart.
+#[test]
+fn a_refused_restart_leaves_its_requests_for_the_drop() {
+    let (mut server, channel_events) = refusing_server();
+    announce_drive(&mut server, 1);
+    let read = read_on(&mut server, 1);
+
+    assert!(server.process(&duplicate_announce_reply()).is_err());
+    let before_drop = channel_events.lock().unwrap().clone();
+    assert!(before_drop.is_empty());
+    drop(server);
+
+    let channel_events = channel_events.lock().unwrap().clone();
+    assert_eq!(
+        channel_events,
+        [ChannelEvent::Abandoned(vec![read]), ChannelEvent::Closed]
+    );
+}
+
+// oracle: mutant reporting abandoned requests in another order than ascending CompletionId.
+#[test]
+fn abandoned_requests_are_reported_in_ascending_order() {
+    let (mut server, channel_events) = tracking_server();
+    for device_id in 1..=3 {
+        announce_drive(&mut server, device_id);
+    }
+    let sent = (0..24u32)
+        .map(|index| {
+            let device_id = index % 3 + 1;
+            (device_id, read_on(&mut server, device_id))
+        })
+        .collect::<Vec<_>>();
+    let ascending_on = |devices: &[u32]| {
+        let mut completion_ids = sent
+            .iter()
+            .filter(|(device_id, _)| devices.contains(device_id))
+            .map(|(_, completion_id)| *completion_id)
+            .collect::<Vec<_>>();
+        completion_ids.sort_unstable();
+        completion_ids
+    };
+
+    // One removal names two devices, the later one first.
+    let remove = encode_vec(&RdpdrPdu::ClientDeviceListRemove(ClientDeviceListRemove {
+        device_list: vec![2, 1],
+    }))
+    .unwrap();
+    server.process(&remove).unwrap();
+    drop(server);
+
+    let channel_events = channel_events.lock().unwrap().clone();
+    assert_eq!(
+        channel_events,
+        [
+            ChannelEvent::Removed(vec![2, 1]),
+            ChannelEvent::Abandoned(ascending_on(&[1, 2])),
+            ChannelEvent::Abandoned(ascending_on(&[3])),
+            ChannelEvent::Closed,
+        ]
+    );
+}
+
+// oracle: mutant reporting an empty set of requests on a removal or at drop.
+#[test]
+fn nothing_outstanding_means_nothing_is_reported_abandoned() {
+    let (mut server, channel_events) = tracking_server();
+    announce_drive(&mut server, 1);
+    let remove = encode_vec(&RdpdrPdu::ClientDeviceListRemove(ClientDeviceListRemove {
+        device_list: vec![1],
+    }))
+    .unwrap();
+    server.process(&remove).unwrap();
+    drop(server);
+
+    let channel_events = channel_events.lock().unwrap().clone();
+    assert_eq!(channel_events, [ChannelEvent::Removed(vec![1]), ChannelEvent::Closed]);
+}
+
+// oracle: mutant restarting the initialization sequence without telling the backend of the requests it discards.
+#[test]
+fn a_restarted_initialization_reports_every_outstanding_request_abandoned() {
+    let (mut server, channel_events) = tracking_server();
+    announce_drive(&mut server, 1);
+    let mut outstanding = vec![read_on(&mut server, 1), read_on(&mut server, 1)];
+    outstanding.sort_unstable();
+
+    server.process(&duplicate_announce_reply()).unwrap();
+    drop(server);
+
+    let channel_events = channel_events.lock().unwrap().clone();
+    assert_eq!(
+        channel_events,
+        [
+            ChannelEvent::Removed(vec![1]),
+            ChannelEvent::Reinitialized(vec![1]),
+            ChannelEvent::Abandoned(outstanding),
+            ChannelEvent::Closed,
+        ]
+    );
+}
+
+// oracle: mutant dropping a request whose completion fails to decode without reporting it, or reporting it twice.
+#[test]
+fn a_completion_that_fails_to_decode_reports_its_request_abandoned() {
+    let (mut server, channel_events) = tracking_server();
+    let completion_id = read_on(&mut server, 1);
+    // The completion's Length now exceeds the data that follows it.
+    let mut completion = read_completion(1, completion_id, b"four");
+    completion.pop();
+
+    assert!(server.process(&completion).is_err());
+    drop(server);
+
+    let channel_events = channel_events.lock().unwrap().clone();
+    assert_eq!(
+        channel_events,
+        [ChannelEvent::Abandoned(vec![completion_id]), ChannelEvent::Closed]
+    );
+}
+
+// oracle: spec MS-RDPEFS §3.1.5.1 - "In case of sudden termination of the underlying transport, all outstanding
+// requests against the file system drivers are completed on both sides."
+// oracle: mutant reporting an answered request, or reporting after close.
+#[test]
+fn dropping_the_server_reports_outstanding_requests_abandoned_and_closes_the_backend() {
+    let (mut server, channel_events) = tracking_server();
+    let answered = read_on(&mut server, 1);
+    let outstanding = read_on(&mut server, 1);
+    server.process(&read_completion(1, answered, b"one")).unwrap();
+
+    drop(server);
+
+    let channel_events = channel_events.lock().unwrap().clone();
+    assert_eq!(
+        channel_events,
+        [ChannelEvent::Abandoned(vec![outstanding]), ChannelEvent::Closed]
+    );
+}
+
+// oracle: mutant skipping the close of a channel that never started, or reporting an empty set of requests.
+#[test]
+fn dropping_a_server_that_never_started_only_closes_the_backend() {
+    let backend = TrackingServerBackend::default();
+    let channel_events = Arc::clone(&backend.channel_events);
+
+    drop(RdpdrServer::new(Box::new(backend)));
+
+    assert_eq!(*channel_events.lock().unwrap(), [ChannelEvent::Closed]);
+}
+
+// oracle: mutant calling the backend while a panic unwinds, where a second panic in a callback aborts the process.
+#[test]
+fn dropping_the_server_while_a_panic_unwinds_leaves_the_backend_alone() {
+    let (mut server, channel_events) = tracking_server();
+    read_on(&mut server, 1);
+
+    let unwound = std::panic::catch_unwind(AssertUnwindSafe(move || {
+        let _server = server;
+        panic!("the connection task panics");
+    }));
+
+    assert!(unwound.is_err());
+    assert!(channel_events.lock().unwrap().is_empty());
 }
