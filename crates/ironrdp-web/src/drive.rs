@@ -656,12 +656,16 @@ impl WasmDriveBackend {
     /// see [`Watch`].
     fn watch(&mut self, notify: ServerDriveNotifyChangeDirectoryRequest) -> Vec<SvcMessage> {
         let io = notify.device_io_request;
+        // A FileId no create returned fails with STATUS_UNSUCCESSFUL ([3.1.5.2]
+        // Processing Packet Errors).
+        //
+        // [3.1.5.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/9925f2e4-8d5a-4777-a41a-7ba6ef6e8bff
         let Some(file) = self.files.get_mut(&(io.device_id, io.file_id)) else {
             debug!(
                 completion_id = io.completion_id,
                 "Change notification on an unknown handle"
             );
-            return vec![notify_response(io, NtStatus::INVALID_HANDLE)];
+            return vec![notify_response(io, NtStatus::UNSUCCESSFUL)];
         };
         let watch = file.watch.get_or_insert_with(|| Watch {
             filter: notify.completion_filter,
@@ -850,9 +854,6 @@ impl WasmDriveBackend {
             ServerDriveIoRequest::DeviceWriteRequest(write) => {
                 let io = write.device_io_request;
                 self.touch((io.device_id, io.file_id));
-                if let Some(file) = self.files.get_mut(&(io.device_id, io.file_id)) {
-                    file.changes |= WRITTEN;
-                }
                 let op = DriveOp::Write {
                     offset: write.offset,
                     data: write.write_data,
@@ -1066,10 +1067,18 @@ impl WasmDriveBackend {
                 device_io_reply: DeviceIoResponse::new(io, status),
                 read_data: if ok { reply.data } else { Vec::new() },
             })),
-            Pending::Write(io) => SvcMessage::from(RdpdrPdu::DeviceWriteResponse(DeviceWriteResponse {
-                device_io_reply: DeviceIoResponse::new(io, status),
-                length: if ok { reply.length } else { 0 },
-            })),
+            Pending::Write(io) => {
+                // A write that succeeded is a change the handle's close reports,
+                // as file systems report a written file's new time and size when
+                // its handle is cleaned up.
+                if ok && let Some(file) = self.files.get_mut(&(io.device_id, io.file_id)) {
+                    file.changes |= WRITTEN;
+                }
+                SvcMessage::from(RdpdrPdu::DeviceWriteResponse(DeviceWriteResponse {
+                    device_io_reply: DeviceIoResponse::new(io, status),
+                    length: if ok { reply.length } else { 0 },
+                }))
+            }
             Pending::Information(io, class) => {
                 let buffer = match (ok, reply.stat) {
                     (true, Some(stat)) => {
@@ -1716,6 +1725,8 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn completions_go_out_in_the_order_the_irps_arrived() {
+        // oracle: mutant a cached answer sent before the earlier read, or a waiting change
+        // notification holding up the completions after it.
         let (mut backend, mut rx) = backend();
         open(&mut backend, &mut rx, 1);
         // A read goes to JavaScript; a later metadata query is answered from the cache.
@@ -2085,7 +2096,9 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn a_written_file_answers_the_watch_when_it_closes() {
-        // oracle: mutant a written file whose close reports no change to a watch on its size.
+        // oracle: reference microsoft/Windows-driver-samples@bc620750290b:filesys/fastfat/dirsup.c
+        // FatUpdateDirentFromFcb, at cleanup, reports FILE_NOTIFY_CHANGE_LAST_WRITE and SIZE for a
+        // handle that wrote.
         let (mut backend, mut rx) = backend();
         create_at(&mut backend, &mut rx, (1, 5), "\\docs", FILE_OPENED);
         // FILE_NOTIFY_CHANGE_SIZE ([MS-SMB2] 2.2.35)
@@ -2095,6 +2108,42 @@ mod tests {
 
         assert!(close_handle(&mut backend, 5, 6).is_empty());
         assert_eq!(answer(&mut backend, &mut rx), [(5, 0), (2, STATUS_NOTIFY_ENUM_DIR)]);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_write_that_failed_is_no_change_when_the_file_closes() {
+        // oracle: reference microsoft/Windows-driver-samples@bc620750290b:filesys/fastfat/write.c
+        // marks the file object modified only when the write succeeded.
+        let (mut backend, mut rx) = backend();
+        create_at(&mut backend, &mut rx, (1, 5), "\\docs", FILE_OPENED);
+        // FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE ([MS-SMB2] 2.2.35)
+        watch_for(&mut backend, (2, 5), false, 0x18);
+        create_at(&mut backend, &mut rx, (3, 6), "\\docs\\a.txt", FILE_OPENED);
+        backend
+            .handle(ServerDriveIoRequest::DeviceWriteRequest(
+                ironrdp::rdpdr::pdu::efs::DeviceWriteRequest {
+                    device_io_request: io(6, 4, MajorFunction::Write),
+                    offset: 0,
+                    write_data: vec![1],
+                },
+            ))
+            .unwrap();
+        let request = next_request(&mut rx);
+        let failed = backend
+            .complete(DriveReply {
+                id: request.id,
+                status: u32::from(NtStatus::DISK_FULL),
+                ..DriveReply::default()
+            })
+            .unwrap();
+        assert_eq!(
+            failed.iter().map(completed).collect::<Vec<_>>(),
+            [(4, u32::from(NtStatus::DISK_FULL))]
+        );
+
+        assert!(close_handle(&mut backend, 5, 6).is_empty());
+        assert_eq!(answer(&mut backend, &mut rx), [(5, 0)]);
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -2276,13 +2325,15 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn a_request_the_drive_cannot_hold_fails() {
-        // oracle: mutant a request on an unknown handle, or past the limit, left unanswered or held.
         let (mut backend, mut rx) = backend();
+        // oracle: spec MS-RDPEFS §3.1.5.2 a request whose FileId no create returned SHOULD complete
+        // with STATUS_UNSUCCESSFUL.
         assert_eq!(
             watch(&mut backend, 1, 9, false),
-            [(1, u32::from(NtStatus::INVALID_HANDLE))]
+            [(1, u32::from(NtStatus::UNSUCCESSFUL))]
         );
 
+        // oracle: mutant a request past the limit left held.
         create_at(&mut backend, &mut rx, (2, 5), "\\docs", FILE_OPENED);
         for completion_id in 3..11 {
             assert!(watch(&mut backend, completion_id, 5, false).is_empty());
