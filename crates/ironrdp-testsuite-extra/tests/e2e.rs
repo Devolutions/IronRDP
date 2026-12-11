@@ -109,6 +109,45 @@ async fn server_handle_quit_stops_the_listener() {
         .unwrap();
 }
 
+// oracle: mutant shutdown not queuing ServerEvent::Shutdown, or the accept loop ignoring it
+#[tokio::test]
+async fn server_handle_shutdown_stops_an_idle_listener() {
+    let mut server = server_for_handle_tests(None);
+    let handle = server.handle().clone();
+    handle.shutdown("shutdown requested").unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), server.run())
+        .await
+        .expect("shutdown must stop the listener")
+        .unwrap();
+}
+
+// oracle: mutant session handling ServerEvent::Shutdown like ServerEvent::Quit, which leaves the listener running
+#[tokio::test]
+async fn server_handle_shutdown_during_a_session_also_stops_the_listener() {
+    let (mut server, _display_tx) = hybrid_server();
+    let handle = server.handle().clone();
+
+    let local = tokio::task::LocalSet::new();
+    let test = Box::pin(local.run_until(async move {
+        let server_task = tokio::task::spawn_local(async move { server.run().await });
+        let addr = handle.local_addr().await.unwrap().unwrap();
+        let (mut client, _) = connect_client(addr, |client_addr| {
+            connector::ClientConnector::new(hybrid_client_config(), client_addr)
+        })
+        .await;
+
+        handle.shutdown("stop serving").unwrap();
+        while client.read_pdu().await.is_ok() {}
+        // A client closes its side once it has read the end of the stream, which ends the server's wait for it.
+        drop(client);
+        server_task.await.unwrap().unwrap();
+    }));
+    tokio::time::timeout(Duration::from_secs(15), test)
+        .await
+        .expect("one shutdown must disconnect the client and stop the listener");
+}
+
 // oracle: mutant local_addr discarding the event loop's address reply
 #[tokio::test]
 async fn server_handle_local_addr_reports_the_bound_listener() {

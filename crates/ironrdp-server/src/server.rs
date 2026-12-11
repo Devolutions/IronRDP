@@ -1310,6 +1310,8 @@ pub struct SessionOutcome<S> {
     /// The connection to serve next, when one replaced this session (or
     /// finished negotiating as it ended on its own).
     pub successor: Option<AuthenticatedConnection<S>>,
+    /// Whether the session ended on a [`ServerEvent::Shutdown`], so the server is to stop serving.
+    pub shutdown: bool,
 }
 
 /// Where [`RdpServer::serve`] gets its connections.
@@ -1473,6 +1475,8 @@ pub struct RdpServer {
     ev_sender: mpsc::UnboundedSender<ServerEvent>,
     ev_receiver: Arc<Mutex<mpsc::UnboundedReceiver<ServerEvent>>>,
     staged_events: Vec<ServerEvent>,
+    /// Whether the session that [`Self::serve_connection`] is serving read a [`ServerEvent::Shutdown`].
+    shutdown_requested: bool,
     creds: Option<Vec<Credentials>>,
     credssp_backend: CredsspBackend,
     credential_validator: Option<Arc<dyn CredentialValidator>>,
@@ -1688,7 +1692,15 @@ impl Drop for WindowingOrders {
 }
 
 pub enum ServerEvent {
+    /// Disconnect the active client, or stop serving when no client is connected.
+    ///
+    /// After a client it disconnected, [`RdpServer::serve`] goes on accepting connections.
     Quit(String),
+    /// Disconnect the active client, if any, and stop serving.
+    ///
+    /// Unlike [`Self::Quit`], [`RdpServer::serve`] and [`RdpServer::run`] return whatever the server was doing when
+    /// the event arrived, including when a client disconnected at the same time.
+    Shutdown(String),
     /// End this connection because an authenticated candidate is taking the
     /// session over — a preemption, not a plain quit.
     ///
@@ -1888,6 +1900,7 @@ impl fmt::Debug for ServerEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Quit(reason) => f.debug_tuple("Quit").field(reason).finish(),
+            Self::Shutdown(reason) => f.debug_tuple("Shutdown").field(reason).finish(),
             Self::EvictedByOtherConnection => f.write_str("EvictedByOtherConnection"),
             Self::Disconnect(error) => f.debug_tuple("Disconnect").field(error).finish(),
             Self::Redirect(redirection) => f.debug_tuple("Redirect").field(redirection).finish(),
@@ -1948,11 +1961,24 @@ impl RdpServerHandle {
     /// Queues [`ServerEvent::Quit`] to disconnect the active client or stop an idle server.
     ///
     /// After an active client disconnects, the listener continues unless its connection handler stops it.
+    /// A client that disconnects on its own as the request arrives can leave either outcome, so use
+    /// [`Self::shutdown`] to stop the server whatever it is doing.
     /// Success confirms queuing, not completion.
     pub fn quit(&self, reason: impl Into<String>) -> ServerResult<()> {
         self.sender
             .send(ServerEvent::Quit(reason.into()))
             .map_err(|_| ServerError::channel("send server quit event"))
+    }
+
+    /// Queues [`ServerEvent::Shutdown`] to disconnect the active client, if any, and stop the server.
+    ///
+    /// [`RdpServer::run`] and [`RdpServer::serve`] return once the active client, if any, is disconnected, whether
+    /// or not a client was connected when the request arrived.
+    /// Success confirms queuing, not completion.
+    pub fn shutdown(&self, reason: impl Into<String>) -> ServerResult<()> {
+        self.sender
+            .send(ServerEvent::Shutdown(reason.into()))
+            .map_err(|_| ServerError::channel("send server shutdown event"))
     }
 
     /// Queues credentials for subsequent incoming connections.
@@ -3001,6 +3027,7 @@ impl RdpServer {
             ev_sender,
             ev_receiver: Arc::new(Mutex::new(ev_receiver)),
             staged_events: Vec::new(),
+            shutdown_requested: false,
             creds: None,
             credssp_backend: CredsspBackend::default(),
             credential_validator: None,
@@ -3704,6 +3731,7 @@ impl RdpServer {
         let mut filter_event = |event: ServerEvent| {
             let survives = match &event {
                 ServerEvent::Quit(_)
+                | ServerEvent::Shutdown(_)
                 | ServerEvent::GetLocalAddr(_)
                 | ServerEvent::SetCredentials(_)
                 | ServerEvent::SetCredentialList(_)
@@ -4067,7 +4095,8 @@ impl RdpServer {
     }
 
     /// Bind the configured address and serve RDP connections until
-    /// [`ServerEvent::Quit`] is received or the event channel closes.
+    /// [`ServerEvent::Shutdown`] is received, [`ServerEvent::Quit`] is received
+    /// between connections, or the event channel closes.
     pub async fn run(&mut self) -> ServerResult<()> {
         // Create socket with control over options before binding.
         // Using TcpSocket instead of TcpListener::bind() allows setting
@@ -4110,8 +4139,9 @@ impl RdpServer {
         self.serve(&mut source).await
     }
 
-    /// Serve RDP connections from `source` until [`ServerEvent::Quit`] is
-    /// received or the event channel closes.
+    /// Serve RDP connections from `source` until [`ServerEvent::Shutdown`] is
+    /// received, [`ServerEvent::Quit`] is received between connections, or the
+    /// event channel closes.
     ///
     /// This is [`run`](Self::run) for an embedder that accepts connections
     /// itself: several transports, a WebSocket terminator, sockets handed over
@@ -4184,6 +4214,10 @@ impl RdpServer {
                                     debug!("Got quit event {reason}");
                                     break;
                                 }
+                                ServerEvent::Shutdown(reason) => {
+                                    debug!("Got shutdown event {reason}");
+                                    break;
+                                }
                                 ServerEvent::GetLocalAddr(tx) => {
                                     let _ = tx.send(self.local_addr);
                                 }
@@ -4245,7 +4279,11 @@ impl RdpServer {
 
             let outcome = self.serve_connection(next, source).await;
             let duration = started.elapsed();
-            let SessionOutcome { result, successor } = outcome;
+            let SessionOutcome {
+                result,
+                successor,
+                shutdown,
+            } = outcome;
             pending = successor;
 
             if let Err(ref error) = result {
@@ -4261,6 +4299,12 @@ impl RdpServer {
                     debug!(?peer, "Handler requested stop after disconnect");
                     break;
                 }
+            }
+
+            if shutdown {
+                // A connection that replaced the session is dropped with it.
+                debug!(?peer, "Shutting down after the session");
+                break;
             }
         }
 
@@ -4305,7 +4349,8 @@ impl RdpServer {
     /// The events that [`serve`](Self::serve) handles between connections
     /// ([`ServerEvent::Quit`] among them) are not read here, so the embedder's
     /// loop must read them, or stop the server by dropping this future. The live
-    /// session reads its own events as it always has.
+    /// session reads its own events as it always has, and reports a
+    /// [`ServerEvent::Shutdown`] it read in [`SessionOutcome::shutdown`].
     ///
     /// `serve` warns once when `Preempt` is selected under a security mode that
     /// does not authenticate the client before it can evict a session. This
@@ -4325,6 +4370,8 @@ impl RdpServer {
     {
         let peer = connection.peer();
         self.connection_peer_addr = peer;
+        // A shutdown read by a session served some other way is not this session's.
+        self.shutdown_requested = false;
         match &connection {
             NextConnection::Incoming(incoming) => self.connection_local_addr = incoming.local_addr,
             // The eviction event is queued on the server-global channel but
@@ -4593,7 +4640,11 @@ impl RdpServer {
         // this for embedders.
         self.connection_local_addr = None;
 
-        SessionOutcome { result, successor }
+        SessionOutcome {
+            result,
+            successor,
+            shutdown: core::mem::take(&mut self.shutdown_requested),
+        }
     }
 
     async fn dispatch_display_update(
@@ -5065,6 +5116,12 @@ impl RdpServer {
                 }
                 ServerEvent::Quit(reason) => {
                     debug!("Got quit event: {reason}");
+                    *events = pending.collect();
+                    return Ok(ControlFlow::Break(LoopExit::Disconnect));
+                }
+                ServerEvent::Shutdown(reason) => {
+                    debug!("Got shutdown event: {reason}");
+                    self.shutdown_requested = true;
                     *events = pending.collect();
                     return Ok(ControlFlow::Break(LoopExit::Disconnect));
                 }
