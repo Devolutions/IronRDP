@@ -2673,24 +2673,22 @@ fn create_client_info_pdu(
             address: client_addr.ip().to_string(),
             dir: config.client_dir.clone(),
             optional_data: {
-                let builder = ExtendedClientOptionalInfo::builder()
+                let mut builder = ExtendedClientOptionalInfo::builder()
                     .timezone(config.timezone_info.clone())
                     .session_id(0)
                     .performance_flags(config.performance_flags);
+                if let Some(dynamic_time_zone) = dynamic_time_zone {
+                    builder = builder.dynamic_time_zone(dynamic_time_zone.clone());
+                }
 
                 // Resuming a session: prove we held the cookie the server issued
                 // for it ([MS-RDPBCGR] 2.2.4.3, derived per 5.5). Absent on a
                 // fresh connection, which is an ordinary logon.
-                match (auto_reconnect_cookie, dynamic_time_zone) {
-                    (Some(cookie), Some(dynamic_time_zone)) => builder
-                        .reconnect_cookie(ClientAutoReconnect::from_server_cookie(cookie).to_bytes())
-                        .dynamic_time_zone(dynamic_time_zone.clone())
-                        .build(),
-                    (Some(cookie), None) => builder
+                match auto_reconnect_cookie {
+                    Some(cookie) => builder
                         .reconnect_cookie(ClientAutoReconnect::from_server_cookie(cookie).to_bytes())
                         .build(),
-                    (None, Some(dynamic_time_zone)) => builder.dynamic_time_zone(dynamic_time_zone.clone()).build(),
-                    (None, None) => builder.build(),
+                    None => builder.build(),
                 }
             },
         },

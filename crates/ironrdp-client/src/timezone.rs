@@ -19,16 +19,9 @@ pub(crate) fn local_time_zone() -> Option<(TimezoneInfo, Option<DynamicTimeZone>
 }
 
 #[cfg(all(windows, feature = "__test"))]
-pub(crate) fn __test_convert(
-    info: &windows::Win32::System::Time::DYNAMIC_TIME_ZONE_INFORMATION,
-) -> (TimezoneInfo, Option<DynamicTimeZone>) {
-    imp::convert(info)
-}
-
+pub(crate) use imp::convert;
 #[cfg(all(unix, feature = "__test"))]
-pub(crate) fn __test_time_zone_from_tz(tz: Option<&str>) -> Option<(TimezoneInfo, Option<DynamicTimeZone>)> {
-    imp::time_zone_from_tz(tz)
-}
+pub(crate) use imp::time_zone_from_tz;
 
 #[cfg(windows)]
 mod imp {
@@ -52,7 +45,7 @@ mod imp {
     }
 
     /// Converts the time zone Windows reports into the time zone of the Client Info PDU.
-    pub(super) fn convert(info: &DYNAMIC_TIME_ZONE_INFORMATION) -> (TimezoneInfo, Option<DynamicTimeZone>) {
+    pub(crate) fn convert(info: &DYNAMIC_TIME_ZONE_INFORMATION) -> (TimezoneInfo, Option<DynamicTimeZone>) {
         // A zone with daylight saving time needs both transitions, so it is sent without daylight saving time when
         // either one cannot be converted.
         let (standard_date, daylight_date, daylight_bias) =
@@ -140,11 +133,30 @@ mod imp {
     /// Reads the zone a `TZ` value selects, or the system zone when `TZ` is unset.
     ///
     /// As in the C library, an empty `TZ` selects UTC.
-    pub(super) fn time_zone_from_tz(tz: Option<&str>) -> Option<(TimezoneInfo, Option<DynamicTimeZone>)> {
+    /// Another value names a zoneinfo file, relative to the zoneinfo directory or absolute, optionally after a `:`.
+    /// A value that names no file is a POSIX TZ string itself.
+    pub(crate) fn time_zone_from_tz(tz: Option<&str>) -> Option<(TimezoneInfo, Option<DynamicTimeZone>)> {
         let (iana_name, rules) = match tz {
             None => from_system()?,
             Some("") => (Some(UTC_NAME.to_owned()), ZoneRules::PosixTz(UTC_POSIX_TZ.to_owned())),
-            Some(tz) => from_tz_variable(tz),
+            Some(tz) => {
+                let tz = tz.strip_prefix(':').unwrap_or(tz);
+                let path = if tz.starts_with('/') {
+                    PathBuf::from(tz)
+                } else {
+                    let zoneinfo_dir =
+                        env::var_os("TZDIR").map_or_else(|| PathBuf::from(DEFAULT_ZONEINFO_DIR), PathBuf::from);
+                    zoneinfo_dir.join(tz)
+                };
+
+                match fs::read(&path) {
+                    Ok(tzif) => (
+                        timezone::iana_name_from_zoneinfo_path(tz).map(str::to_owned),
+                        ZoneRules::Tzif(tzif),
+                    ),
+                    Err(_) => (None, ZoneRules::PosixTz(tz.to_owned())),
+                }
+            }
         };
         let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs()).ok()?;
 
@@ -159,26 +171,6 @@ mod imp {
         });
 
         Some((timezone_info, dynamic_time_zone))
-    }
-
-    /// Reads the zone a `TZ` value selects, as its IANA name, when known, and its rules.
-    ///
-    /// The value names a zoneinfo file, relative to the zoneinfo directory or absolute, optionally after a `:`.
-    /// A value that names no file is a POSIX TZ string itself.
-    fn from_tz_variable(tz: &str) -> (Option<String>, ZoneRules) {
-        let tz = tz.strip_prefix(':').unwrap_or(tz);
-        let path = if tz.starts_with('/') {
-            PathBuf::from(tz)
-        } else {
-            let zoneinfo_dir = env::var_os("TZDIR").map_or_else(|| PathBuf::from(DEFAULT_ZONEINFO_DIR), PathBuf::from);
-            zoneinfo_dir.join(tz)
-        };
-        let iana_name = timezone::iana_name_from_zoneinfo_path(tz);
-
-        match fs::read(&path) {
-            Ok(tzif) => (iana_name.map(str::to_owned), ZoneRules::Tzif(tzif)),
-            Err(_) => (None, ZoneRules::PosixTz(tz.to_owned())),
-        }
     }
 
     /// Reads the system zone from `/etc/localtime`, named by its symbolic link target or, failing that, by

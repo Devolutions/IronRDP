@@ -406,6 +406,10 @@ pub struct AcceptorResult {
     ///
     /// The acceptor announces `RNS_UD_SC_DYNAMIC_DST_SUPPORTED` to a client that announces
     /// `RNS_UD_CS_SUPPORT_DYNAMIC_TIME_ZONE`, so such a client may send it.
+    /// That flag tells the client the server supports Dynamic DST: a server that applies the client's time zone applies
+    /// the rules stored under this key name rather than the time zone of the Client Info PDU, and applies no daylight
+    /// saving time when `daylight_time_disabled` is set.
+    /// The acceptor applies no time zone itself.
     ///
     /// [2.2.1.11.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/05ada9e4-a468-494b-8694-eb806a0ecc89
     pub dynamic_time_zone: Option<rdp::client_info::DynamicTimeZone>,

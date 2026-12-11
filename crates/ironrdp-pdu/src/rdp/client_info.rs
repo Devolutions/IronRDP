@@ -1255,16 +1255,11 @@ pub mod builder {
             }
         }
 
-        /// Sets the Dynamic DST time zone without an auto-reconnect cookie.
-        pub fn dynamic_time_zone(
-            mut self,
-            dynamic_time_zone: DynamicTimeZone,
-        ) -> ExtendedClientOptionalInfoBuilder<ExtendedClientOptionalInfoBuilderStateFinal> {
+        /// Sets the Dynamic DST time zone, which an auto-reconnect cookie set afterwards still precedes on the wire.
+        #[must_use]
+        pub fn dynamic_time_zone(mut self, dynamic_time_zone: DynamicTimeZone) -> Self {
             self.inner.dynamic_time_zone = Some(dynamic_time_zone);
-            ExtendedClientOptionalInfoBuilder {
-                inner: self.inner,
-                _phantom_data: Default::default(),
-            }
+            self
         }
     }
 

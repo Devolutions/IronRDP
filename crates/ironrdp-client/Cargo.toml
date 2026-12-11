@@ -54,7 +54,7 @@ qoiz = ["qoiz-zstd"]
 qoiz-zrip = ["ironrdp-connector/qoiz", "ironrdp-session/qoiz-zrip"]
 qoiz-zstd = ["ironrdp-connector/qoiz", "ironrdp-session/qoiz-zstd"]
 dvc-pipe-proxy = ["dep:ironrdp-dvc-pipe-proxy"]
-dvc-com-plugin = ["dep:ironrdp-dvc-com-plugin"]
+dvc-com-plugin = ["dep:ironrdp-dvc-com-plugin", "windows/Win32_System_Registry"]
 # Prefer System32\webauthn.dll via the DVC COM plugin host (MSTSC parity / hash-only hosts).
 # Keep the pure-Rust RDPEWA path as a fallback when the COM plugin is unavailable.
 webauthn = ["dep:ironrdp-rdpewa", "dep:ironrdp-rdpewa-native", "dvc-com-plugin"]
@@ -102,10 +102,16 @@ entra-auth = [
     "dep:serde",
     "dep:serde_json",
     "dep:zeroize",
+    "windows/Foundation_Collections",
+    "windows/Security_Authentication_Web_Core",
+    "windows/Security_Credentials",
+    "windows/Win32_System_Console",
+    "windows/Win32_System_WinRT",
+    "windows/Win32_UI_WindowsAndMessaging",
 ]
 
 # WSLg's shared-memory RemoteApp windows (graphics redirection); Windows only.
-wslg = ["dep:ironrdp-gfxredir"]
+wslg = ["dep:ironrdp-gfxredir", "windows/Win32_System_Memory"]
 
 all = [
     "wslg",
@@ -213,18 +219,8 @@ ironrdp-rdpecam-native = { path = "../ironrdp-rdpecam-native", version = "0.2", 
 ironrdp-egfx-native = { path = "../ironrdp-egfx-native", version = "0.2" }
 socket2 = "0.6"
 uuid = "1"
-windows = { version = "0.62", features = [
-    "Foundation_Collections",
-    "Security_Authentication_Web_Core",
-    "Security_Credentials",
-    "Win32_Foundation",
-    "Win32_System_Console",
-    "Win32_System_Memory",
-    "Win32_System_Registry",
-    "Win32_System_Time",
-    "Win32_System_WinRT",
-    "Win32_UI_WindowsAndMessaging",
-] }
+# The local time zone comes from Win32; the features that need more of the API add it.
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Time"] }
 
 [dev-dependencies]
 rstest.workspace = true

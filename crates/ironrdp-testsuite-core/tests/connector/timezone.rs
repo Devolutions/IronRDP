@@ -5,7 +5,10 @@ use ironrdp_connector::timezone::{
 use ironrdp_pdu::rdp::client_info::{
     DayOfWeek, DayOfWeekOccurrence, Month, OptionalSystemTime, SystemTime, TimezoneInfo,
 };
+use proptest::prelude::*;
 use rstest::rstest;
+
+use super::windows_zones_oracle::{WINDOWS_NAMES, WINDOWS_ZONES};
 
 /// 2026-06-01T00:00:00Z, which selects 2026 for the rules that depend on the year.
 const JUNE_2026: i64 = 1_780_272_000;
@@ -62,6 +65,45 @@ fn iana_names_map_to_windows_key_names(#[case] iana: &str, #[case] windows: &str
     assert_eq!(windows_zone_id(iana), Some(windows));
 }
 
+/// Every IANA name that Windows also maps, aliases included, gets the Windows time zone Windows gives it.
+// oracle: reference .NET 10 TimeZoneInfo.TryConvertIanaIdToWindowsId (ICU CLDR data of Windows 11 26200, 472 names)
+#[test]
+fn iana_names_map_to_the_windows_time_zones_windows_gives() {
+    for (iana, windows) in WINDOWS_ZONES {
+        assert_eq!(windows_zone_id(iana), Some(*windows), "{iana}");
+    }
+}
+
+/// Names that ICU does not know, or maps from older CLDR data, follow the newer CLDR data FreeRDP carries.
+// oracle: reference FreeRDP/FreeRDP@16a7c2ec2fd0:winpr/libwinpr/timezone/WindowsZones.c
+#[rstest]
+#[case::ciudad_juarez("America/Ciudad_Juarez", "Mountain Standard Time")]
+#[case::ojinaga("America/Ojinaga", "Central Standard Time")]
+#[case::chihuahua("America/Chihuahua", "Central Standard Time (Mexico)")]
+#[case::coyhaique("America/Coyhaique", "Magallanes Standard Time")]
+#[case::almaty("Asia/Almaty", "West Asia Standard Time")]
+#[case::qostanay("Asia/Qostanay", "West Asia Standard Time")]
+#[case::vostok("Antarctica/Vostok", "Central Asia Standard Time")]
+#[case::urumqi("Asia/Urumqi", "Central Asia Standard Time")]
+fn iana_names_beyond_windows_follow_freerdp(#[case] iana: &str, #[case] windows: &str) {
+    assert_eq!(windows_zone_id(iana), Some(windows));
+}
+
+/// Every Windows time zone the table maps to is named as Windows names it.
+// oracle: reference .NET 10 TimeZoneInfo.FindSystemTimeZoneById (StandardName and DaylightName on Windows 11 26200, 139 time zones)
+#[test]
+fn windows_time_zones_are_named_as_windows_names_them() {
+    for (id, standard_name, daylight_name) in WINDOWS_NAMES {
+        let info = timezone_info_from_posix_tz("UTC0", Some(id), JUNE_2026).unwrap();
+
+        assert_eq!(
+            (info.standard_name.as_str(), info.daylight_name.as_str()),
+            (*standard_name, *daylight_name),
+            "{id}"
+        );
+    }
+}
+
 // oracle: reference .NET 10 TimeZoneInfo.TryConvertIanaIdToWindowsId (rejects names outside the tz database)
 #[test]
 fn unknown_iana_name_has_no_windows_key_name() {
@@ -90,6 +132,15 @@ fn zoneinfo_paths_name_iana_zones(#[case] path: &str, #[case] expected: Option<&
 /// designation in each data block, followed by `footer`.
 // oracle: spec RFC 8536 §3 (header, version 1 data block, version 2 header and data block, footer)
 fn tzif(version: u8, footer: &[u8]) -> Vec<u8> {
+    let mut tzif = header(version);
+    tzif.extend(data_block(4));
+    if version != 0 {
+        tzif.extend(header(version));
+        tzif.extend(data_block(8));
+        tzif.extend_from_slice(footer);
+    }
+    return tzif;
+
     fn header(version: u8) -> Vec<u8> {
         let mut header = b"TZif".to_vec();
         header.push(version);
@@ -110,15 +161,6 @@ fn tzif(version: u8, footer: &[u8]) -> Vec<u8> {
         data.extend_from_slice(&[0, 0, 0, 1]); // leap second correction
         data
     }
-
-    let mut tzif = header(version);
-    tzif.extend(data_block(4));
-    if version != 0 {
-        tzif.extend(header(version));
-        tzif.extend(data_block(8));
-        tzif.extend_from_slice(footer);
-    }
-    tzif
 }
 
 // oracle: spec RFC 8536 §3.3 (the footer is a POSIX TZ string between two newlines, after the version 2 data block)
@@ -158,16 +200,6 @@ fn malformed_tzif_has_no_posix_tz_string() {
 // oracle: spec RFC 8536 §3 (header, version 1 data block, version 2 header and data block, footer)
 // oracle: spec RFC 8536 §3.2 (transition times, transition types, local time type records)
 fn zone_tzif(local_time_types: &[(i32, bool)], transitions: &[(i64, u8)], footer: &str) -> Vec<u8> {
-    fn header(timecnt: usize, typecnt: usize) -> Vec<u8> {
-        let mut header = b"TZif2".to_vec();
-        header.extend_from_slice(&[0; 15]); // unused
-        for count in [0, 0, 0, timecnt, typecnt, 1] {
-            // isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt
-            header.extend_from_slice(&u32::try_from(count).unwrap().to_be_bytes());
-        }
-        header
-    }
-
     let mut tzif = header(0, 1);
     tzif.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // local time type: UTC, standard, designation 0
     tzif.push(0); // time zone designations
@@ -187,7 +219,17 @@ fn zone_tzif(local_time_types: &[(i32, bool)], transitions: &[(i64, u8)], footer
     tzif.push(0); // time zone designations
 
     tzif.extend_from_slice(format!("\n{footer}\n").as_bytes());
-    tzif
+    return tzif;
+
+    fn header(timecnt: usize, typecnt: usize) -> Vec<u8> {
+        let mut header = b"TZif2".to_vec();
+        header.extend_from_slice(&[0; 15]); // unused
+        for count in [0, 0, 0, timecnt, typecnt, 1] {
+            // isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt
+            header.extend_from_slice(&u32::try_from(count).unwrap().to_be_bytes());
+        }
+        header
+    }
 }
 
 /// Eastern time: EST and EDT.
@@ -491,12 +533,23 @@ fn daylight_saving_time_all_year_is_a_fixed_bias() {
     );
 }
 
+/// Without rules, daylight time follows the default rules: from the second Sunday of March to the first Sunday of
+/// November, both at 02:00.
 // oracle: reference IANA tz code localtime.c (TZDEFRULESTRING is ",M3.2.0,M11.1.0")
+// oracle: spec POSIX.1-2017 §8.3 (a rule without a time is at 02:00)
 #[test]
 fn daylight_time_without_rules_uses_the_default_rules() {
     assert_eq!(
         timezone_info_from_posix_tz("EST5EDT", None, JUNE_2026),
-        timezone_info_from_posix_tz("EST5EDT,M3.2.0,M11.1.0", None, JUNE_2026)
+        Some(TimezoneInfo {
+            bias: 300,
+            standard_name: "Client Local Time".to_owned(),
+            standard_date: transition(Month::November, DayOfWeek::Sunday, DayOfWeekOccurrence::First, 2),
+            standard_bias: 0,
+            daylight_name: String::new(),
+            daylight_date: transition(Month::March, DayOfWeek::Sunday, DayOfWeekOccurrence::Second, 2),
+            daylight_bias: -60,
+        })
     );
 }
 
@@ -561,4 +614,47 @@ fn nonexistent_date_has_no_day_in_month_date(#[case] year: u16, #[case] month: u
 #[case::trailing_text("EST5EDT,M3.2.0,M11.1.0 ")]
 fn invalid_posix_tz_strings_are_rejected(#[case] posix_tz: &str) {
     assert_eq!(timezone_info_from_posix_tz(posix_tz, None, JUNE_2026), None);
+}
+
+/// Unix times around 2026, where generated transitions fall in the year being read, or anywhere.
+fn unix_time() -> impl Strategy<Value = i64> {
+    prop_oneof![1_700_000_000i64..1_900_000_000, any::<i64>()]
+}
+
+/// POSIX TZ strings, valid or close to valid.
+fn posix_tz() -> impl Strategy<Value = String> {
+    prop_oneof![
+        Just("EST5EDT,M3.2.0,M11.1.0".to_owned()),
+        Just("<+00>0".to_owned()),
+        "[A-Z<>+0-9,.:/MJ-]{0,32}",
+    ]
+}
+
+// oracle: property no-panic (TZif files come from the file system, and TZ can name any file or string)
+proptest! {
+    #[test]
+    fn any_tzif_is_read_without_panicking(
+        local_time_types in prop::collection::vec((any::<i32>(), any::<bool>()), 1..4),
+        transitions in prop::collection::vec((unix_time(), 0u8..5), 0..8),
+        footer in posix_tz(),
+        unix_time in unix_time(),
+    ) {
+        let tzif = zone_tzif(&local_time_types, &transitions, &footer);
+
+        let _ = timezone_info_from_tzif(&tzif, Some("Eastern Standard Time"), unix_time);
+    }
+
+    #[test]
+    fn any_posix_tz_is_read_without_panicking(posix_tz in posix_tz(), unix_time in unix_time()) {
+        let _ = timezone_info_from_posix_tz(&posix_tz, None, unix_time);
+    }
+
+    #[test]
+    fn any_bytes_are_read_without_panicking(bytes in prop::collection::vec(any::<u8>(), 0..256), unix_time in unix_time()) {
+        let mut tzif = b"TZif2".to_vec();
+        tzif.extend(bytes);
+
+        let _ = posix_tz_from_tzif(&tzif);
+        let _ = timezone_info_from_tzif(&tzif, None, unix_time);
+    }
 }

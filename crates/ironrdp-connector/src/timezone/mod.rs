@@ -20,6 +20,9 @@ const SECONDS_PER_MINUTE: i64 = 60;
 const SECONDS_PER_HOUR: i64 = 3_600;
 const SECONDS_PER_DAY: i64 = 86_400;
 
+/// Times the conversions accept, from 0001-01-01T00:00:00Z to 9999-12-31T23:59:59Z, in seconds since the Unix epoch.
+const UNIX_TIME_RANGE: core::ops::RangeInclusive<i64> = -62_135_596_800..=253_402_300_799;
+
 const TZIF_MAGIC: &[u8] = b"TZif";
 const TZIF_VERSION_OFFSET: usize = 4;
 const TZIF_COUNTS_OFFSET: usize = 4 /* magic */ + 1 /* version */ + 15 /* unused */;
@@ -125,10 +128,14 @@ pub fn posix_tz_from_tzif(tzif: &[u8]) -> Option<&str> {
 /// Any other rule that is not a weekday of a month at a time of day, such as one at 26:00, is replaced by the
 /// transition that falls on the same date in the year of `unix_time`, in seconds since the Unix epoch.
 ///
-/// Returns `None` when `posix_tz` is not a valid POSIX TZ string.
+/// Returns `None` when `posix_tz` is not a valid POSIX TZ string, and for a time outside the years 1 to 9999.
 ///
 /// [RFC 8536]: https://www.rfc-editor.org/rfc/rfc8536
 pub fn timezone_info_from_posix_tz(posix_tz: &str, windows_id: Option<&str>, unix_time: i64) -> Option<TimezoneInfo> {
+    if !UNIX_TIME_RANGE.contains(&unix_time) {
+        return None;
+    }
+
     PosixTz::parse(posix_tz)?.timezone_info(ZoneNames::new(windows_id), unix_time)
 }
 
@@ -143,10 +150,15 @@ pub fn timezone_info_from_posix_tz(posix_tz: &str, windows_id: Option<&str>, uni
 /// transitions, such as Morocco's around Ramadan, is sent as the offset in effect at `unix_time`.
 /// `windows_id` names the zone as for [`timezone_info_from_posix_tz`].
 ///
-/// Returns `None` for a file before version 2, a malformed file, and a POSIX TZ string that is not valid.
+/// Returns `None` for a file before version 2, a malformed file, a POSIX TZ string that is not valid, and a time
+/// outside the years 1 to 9999.
 ///
 /// [RFC 8536]: https://www.rfc-editor.org/rfc/rfc8536
 pub fn timezone_info_from_tzif(tzif: &[u8], windows_id: Option<&str>, unix_time: i64) -> Option<TimezoneInfo> {
+    if !UNIX_TIME_RANGE.contains(&unix_time) {
+        return None;
+    }
+
     let table = TransitionTable::parse(tzif)?;
     let footer = match posix_tz_from_tzif(tzif) {
         Some(posix_tz) => Some(PosixTz::parse(posix_tz)?),

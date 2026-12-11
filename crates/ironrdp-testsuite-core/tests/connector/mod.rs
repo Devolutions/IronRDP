@@ -18,6 +18,7 @@ mod remote_guard;
 mod restricted_admin;
 mod server_core_data;
 mod timezone;
+mod windows_zones_oracle;
 
 #[expect(
     deprecated,

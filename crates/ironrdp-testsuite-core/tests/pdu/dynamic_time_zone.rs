@@ -72,8 +72,14 @@ fn dynamic_time_zone_follows_the_auto_reconnect_cookie() {
         .reconnect_cookie(reconnect_cookie())
         .dynamic_time_zone(utc_disabled())
         .build();
+    // The wire order does not depend on the order the builder is given the fields in.
+    let zone_first = base_builder()
+        .dynamic_time_zone(utc_disabled())
+        .reconnect_cookie(reconnect_cookie())
+        .build();
 
     assert_eq!(encode_vec(&optional_info).unwrap(), expected);
+    assert_eq!(encode_vec(&zone_first).unwrap(), expected);
     let decoded: ExtendedClientOptionalInfo = decode(&expected).unwrap();
     assert_eq!(decoded.reconnect_cookie(), Some(&reconnect_cookie()));
     assert_eq!(decoded.dynamic_time_zone(), Some(&utc_disabled()));
@@ -191,7 +197,8 @@ fn key_name_without_disabled_flag_is_accepted() {
 proptest! {
     #[test]
     fn dynamic_time_zone_round_trips(
-        key_name in "[A-Za-z0-9 .()+-]{1,127}",
+        // ASCII and non-ASCII characters, one of them a surrogate pair in UTF-16, so at most 252 bytes.
+        key_name in "[A-Za-z0-9 .()+\u{e9}\u{dc}\u{20ac}\u{65e5}\u{1f600}-]{1,63}",
         daylight_time_disabled in any::<bool>(),
         with_cookie in any::<bool>(),
     ) {

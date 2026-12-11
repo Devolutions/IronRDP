@@ -84,7 +84,7 @@ pub fn __test_convert_time_zone(
     ironrdp_pdu::rdp::client_info::TimezoneInfo,
     Option<ironrdp_pdu::rdp::client_info::DynamicTimeZone>,
 ) {
-    timezone::__test_convert(info)
+    timezone::convert(info)
 }
 
 /// The time zone sent for a `TZ` value, or for the system time zone when it is `None`.
@@ -96,7 +96,7 @@ pub fn __test_time_zone_from_tz(
     ironrdp_pdu::rdp::client_info::TimezoneInfo,
     Option<ironrdp_pdu::rdp::client_info::DynamicTimeZone>,
 )> {
-    timezone::__test_time_zone_from_tz(tz)
+    timezone::time_zone_from_tz(tz)
 }
 
 #[cfg(feature = "__test")]
