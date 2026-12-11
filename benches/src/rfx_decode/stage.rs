@@ -2,7 +2,7 @@ use core::hint::black_box;
 
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput};
 use ironrdp::graphics::color_conversion::{YCbCrBuffer, ycbcr_to_rgba};
-use ironrdp::graphics::{dwt, quantization, rlgr, subband_reconstruction};
+use ironrdp::graphics::{dwt, dwt_extrapolate, quantization, rlgr, subband_reconstruction};
 
 use crate::ENTROPY_ALGORITHM;
 use rfx_decode_fixtures::{LL3_OFFSET, Pattern, TILE, stage_fixture};
@@ -80,6 +80,31 @@ pub(crate) fn stage(c: &mut Criterion) {
         });
 
         let planes = sf.planes();
+
+        // The Progressive reduce-extrapolate transform works on a tile of the same size in both directions.
+        // A tile's coefficients time the inverse and its decoded plane times the forward transform, since the cost of a
+        // transform doesn't depend on the values it is given.
+        group.bench_function(BenchmarkId::new("dwt_extrapolate_decode", name), |b| {
+            b.iter_batched_ref(
+                || after_quant.clone(),
+                |buf| {
+                    dwt_extrapolate::decode(buf, &mut temp);
+                    black_box(buf);
+                },
+                BatchSize::SmallInput,
+            )
+        });
+        group.bench_function(BenchmarkId::new("dwt_extrapolate_encode", name), |b| {
+            b.iter_batched_ref(
+                || planes[0].clone(),
+                |buf| {
+                    dwt_extrapolate::encode(buf, &mut temp);
+                    black_box(buf);
+                },
+                BatchSize::SmallInput,
+            )
+        });
+
         let mut rgba = vec![0u8; TILE * TILE * 4 /* RGBA bytes per pixel */];
         group.bench_function(BenchmarkId::new("ycbcr_to_rgba", name), |b| {
             b.iter(|| {
