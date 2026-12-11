@@ -1310,7 +1310,10 @@ pub struct SessionOutcome<S> {
     /// The connection to serve next, when one replaced this session (or
     /// finished negotiating as it ended on its own).
     pub successor: Option<AuthenticatedConnection<S>>,
-    /// Whether the session ended on a [`ServerEvent::Shutdown`], so the server is to stop serving.
+    /// Whether a [`ServerEvent::Shutdown`] was queued for the session, so the server is to stop serving.
+    ///
+    /// The session may have ended for another reason before it got to that event, such as an earlier event that
+    /// failed or a client that disconnected.
     pub shutdown: bool,
 }
 
@@ -5129,14 +5132,9 @@ impl RdpServer {
                         .queue_with_completion(update, WriteCompletion::WindowingOrders(request))
                         .map_err(|error| ServerError::io("write window orders", error))?;
                 }
-                ServerEvent::Quit(reason) => {
-                    debug!("Got quit event: {reason}");
-                    *events = pending.collect();
-                    return Ok(ControlFlow::Break(LoopExit::Disconnect));
-                }
-                // The scan above has latched `shutdown_requested`.
-                ServerEvent::Shutdown(reason) => {
-                    debug!(%reason, "Got shutdown event");
+                // For a shutdown, the scan above has latched `shutdown_requested`.
+                event @ (ServerEvent::Quit(_) | ServerEvent::Shutdown(_)) => {
+                    debug!(?event, "Disconnecting the client");
                     *events = pending.collect();
                     return Ok(ControlFlow::Break(LoopExit::Disconnect));
                 }

@@ -258,7 +258,8 @@ async fn events_read_while_writes_are_stalled_are_dispatched_in_order() {
                 })))
                 .unwrap();
         }
-        // The loop reads the events while the write is stalled.
+        // The sends woke the server task, and this wait lets it read them on this single-threaded runtime.
+        // Its write cannot resume before the gate opens below, so it reads them while the write is stalled.
         tokio::time::sleep(Duration::from_millis(200)).await;
 
         paused.store(false, Ordering::Release);
