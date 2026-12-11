@@ -6,6 +6,52 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.13.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-acceptor-v0.12.0...ironrdp-acceptor-v0.13.0)] - 2026-12-11
+
+### <!-- 1 -->Features
+
+- [**breaking**] Add `CredsspBackend` and `Acceptor::set_credssp_backend`, with a Windows-only `CredsspBackend::Windows` that authenticates CredSSP through Windows Negotiate and returns the delegated credentials, and expose the client's Client Info flags, performance flags, keyboard metadata and `RemoteAppCapabilities` on `Acceptor` and `AcceptorResult`, with new `ConnectionSetupHandler::handle_client_info` and `handle_client_session_config` hooks. The default Rust backend now accepts both SPNEGO-wrapped and bare NTLM tokens and matches UPN and down-level logon names ([#2272](https://github.com/Devolutions/IronRDP/issues/2272)) ([a6ed971711](https://github.com/Devolutions/IronRDP/commit/a6ed971711d392f3446d7bae2b634e24577c2c12))
+
+- [**breaking**] Add `AcceptorResult::client_info_flags`, kept across reactivation, so a server can leave audio playback unstarted for a client that sent `INFO_NOAUDIOPLAYBACK` or `INFO_REMOTECONSOLEAUDIO` ([#2293](https://github.com/Devolutions/IronRDP/issues/2293)) ([8d1fd9f76c](https://github.com/Devolutions/IronRDP/commit/8d1fd9f76cb3e4d3c2d247bb0b26466ed30a5972))
+
+- [**breaking**] Add `AcceptorResult::desktop_scale_factor` and `device_scale_factor`, read from the client's Core Data and kept across reactivation. Out-of-range values read as `None` ([#2107](https://github.com/Devolutions/IronRDP/issues/2107)) ([335d6712ab](https://github.com/Devolutions/IronRDP/commit/335d6712ab88993ee393c1edb315aacefd29a19f))
+
+- [**breaking**] Add `AcceptorResult::timezone_info` with the client's time zone, and buffer Fast-Path and Slow-Path input that arrives during a deactivation-reactivation so it is replayed afterwards instead of being dropped or failing the reactivation ([#2439](https://github.com/Devolutions/IronRDP/issues/2439)) ([eea9abea75](https://github.com/Devolutions/IronRDP/commit/eea9abea758281bcab2e0881d52caae2ba9c311e))
+
+- [**breaking**] Add `AcceptorResult::alternate_shell` and `work_dir`, the program and working directory the client's Info Packet asks for ([#2361](https://github.com/Devolutions/IronRDP/issues/2361)) ([4b78eedbd7](https://github.com/Devolutions/IronRDP/commit/4b78eedbd765760c4616c8e232a5afd2a20ea45f))
+
+- [**breaking**] Add `AcceptorResult::client_name`, `client_version` and `client_build`, with getters on `Acceptor`, from the client's GCC Core Data ([#2604](https://github.com/Devolutions/IronRDP/issues/2604)) ([a3a8127fb1](https://github.com/Devolutions/IronRDP/commit/a3a8127fb1389c05497f29d8c6d3fb223528cd5b))
+
+- Add `Acceptor::set_credential_list` to accept several credentials: CredSSP checks the client against the entry whose user name matches, and Client Info credentials must match one of the entries ([#2356](https://github.com/Devolutions/IronRDP/issues/2356)) ([5a1b06456a](https://github.com/Devolutions/IronRDP/commit/5a1b06456a71d44ad54b0fb1e3b7228877daa99f))
+
+- Add `Acceptor::refuse_logon`, which answers the client's first CredSSP `TSRequest` with a chosen `NStatusCode` (now re-exported) without checking credentials, so the client can tell the user why, for example that the account is locked out ([#2620](https://github.com/Devolutions/IronRDP/issues/2620)) ([76f91e0ef4](https://github.com/Devolutions/IronRDP/commit/76f91e0ef462138477f52f2ab16b99385ac9399c))
+
+- Add `Acceptor::set_max_static_message_size` to bound the messages the acceptor's static channels reassemble when their processor sets no limit of its own ([#2430](https://github.com/Devolutions/IronRDP/issues/2430)) ([5baa5e1d0b](https://github.com/Devolutions/IronRDP/commit/5baa5e1d0bff162bdb52270b49ecb005c4530a21))
+
+- Add `Acceptor::set_multitransport_requested_protocol` to request lossy UDP (`UdpFecL`) instead of the default reliable UDP in the Initiate Multitransport Request ([#2606](https://github.com/Devolutions/IronRDP/issues/2606)) ([822acdc2e0](https://github.com/Devolutions/IronRDP/commit/822acdc2e0125c006deaca0616466e8bcfa0c5cd))
+
+### <!-- 2 -->Improvements
+
+- [**breaking**] `Acceptor::new_deactivation_reactivation` no longer takes the static channels, and `AcceptorResult::static_channels` is now an `Option<StaticChannelSet>` that is `None` after a reactivation ([#2632](https://github.com/Devolutions/IronRDP/issues/2632)) ([3b65a5d527](https://github.com/Devolutions/IronRDP/commit/3b65a5d52793b8cdd98f6768204ea543f45587af))
+
+### <!-- 4 -->Bug Fixes
+
+- `accept_begin` and `accept_finalize` now send the rejection PDU a failing step wrote, such as an RDP Negotiation Failure or a Set Error Info PDU, before returning its error, so the client learns why the connection ends ([#2232](https://github.com/Devolutions/IronRDP/issues/2232)) ([23c8963926](https://github.com/Devolutions/IronRDP/commit/23c8963926ab15f65d811801a8b7cef22297d344))
+
+- A connection whose auto-reconnect cookie fails to verify now continues as a normal logon decided by the credential validator instead of being refused. The new `Acceptor::take_received_credentials` returns the credentials of such an attempt ([#2465](https://github.com/Devolutions/IronRDP/issues/2465)) ([41e777e485](https://github.com/Devolutions/IronRDP/commit/41e777e485c06a97485979aaf3a920abdb9b9626))
+
+- The acceptor can now set `DYNVC_GFX_PROTOCOL_SUPPORTED` in its RDP Negotiation Response, through the new `Acceptor::set_graphics_pipeline_offer` (off by default) ([#2470](https://github.com/Devolutions/IronRDP/issues/2470)) ([9544bd4e5a](https://github.com/Devolutions/IronRDP/commit/9544bd4e5ab011f167d718f2867eda0b06a2b514))
+
+### <!-- 7 -->Build
+
+- [**breaking**] Update `sspi` to 0.24 and `picky` to 7.0.0-rc.31. The re-exported `CredsspAuthIdentity`, `UsernameParts` and `NStatusCode` are now sspi 0.24 types ([#2699](https://github.com/Devolutions/IronRDP/issues/2699)) ([64e7e5af29](https://github.com/Devolutions/IronRDP/commit/64e7e5af293e117e352512a9243f2941d90226b9))
+
+- [**breaking**] Update `ironrdp-async` public dependency to 0.13
+
+- [**breaking**] Update `ironrdp-connector` public dependency to 0.13
+
+
+
 ## [[0.12.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-acceptor-v0.11.0...ironrdp-acceptor-v0.12.0)] - 2026-10-27
 
 ### <!-- 4 -->Bug Fixes
