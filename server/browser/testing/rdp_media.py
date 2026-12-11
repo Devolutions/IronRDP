@@ -169,11 +169,12 @@ try:
         if args.restart:
             expected.update({"camera-restarted", "microphone-restarted"})
         wait_results(expected, client, server, deadline)
+        # The fixture's contacts land at desktop (60, 120), and the page starts below the 80 px chrome (CHROME_HEIGHT).
         # oracle: spec MS-RDPEI §2.2.3.3.1.1; mutant dropping touch contacts or omitting CHROME_HEIGHT translation.
-        if results["touch"] != {"touched": True, "x": 60, "y": 32}:
+        if results["touch"] != {"touched": True, "x": 60, "y": 40}:
             raise AssertionError(f"unexpected RDPEI touch result: {results['touch']!r}")
         # oracle: spec MS-RDPEI §2.2.3.7.1.1; mutant omitting pen contact delivery, pressure scaling, or CHROME_HEIGHT translation.
-        if results["pen"] != {"pointerType": "pen", "x": 60, "y": 32, "pressure": 0.5}:
+        if results["pen"] != {"pointerType": "pen", "x": 60, "y": 40, "pressure": 0.5}:
             raise AssertionError(f"unexpected RDPEI pen result: {results['pen']!r}")
         # The client logs what it received asynchronously; the page can report
         # its results (an aborted WebAuthn request, for one) before the client
