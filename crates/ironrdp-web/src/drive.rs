@@ -74,16 +74,48 @@ const BYTES_PER_SECTOR: u32 = 512;
 const SECTORS_PER_UNIT: u32 = 8;
 /// FILE_DELETE_ON_CLOSE create option.
 const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
+/// FILE_DIRECTORY_FILE create option.
+const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
 /// The create information FILE_OPENED: the create changed nothing.
 const FILE_OPENED: u8 = 1;
-/// Most change notifications one handle waits on at once; later ones are
-/// never answered, as none were before the drive answered any.
+/// The create information FILE_CREATED: the create made the file.
+const FILE_CREATED: u8 = 2;
+/// Most change notifications one handle holds waiting at once; another fails
+/// with STATUS_INSUFFICIENT_RESOURCES.
 const MAX_WATCHES_PER_HANDLE: usize = 8;
-/// STATUS_NOTIFY_CLEANUP ([MS-ERREF] 2.3.1): the watched handle closed.
+/// [2.3.1] STATUS_NOTIFY_CLEANUP: the watched handle closed.
+///
+/// [2.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-erref/596a1078-e883-4972-9bbc-49e60bebca55
 const STATUS_NOTIFY_CLEANUP: u32 = 0x0000_010B;
-/// STATUS_NOTIFY_ENUM_DIR ([MS-ERREF] 2.3.1): the directory changed, and the
-/// watcher lists it again to learn how.
+/// [2.3.1] STATUS_NOTIFY_ENUM_DIR: the directory changed, and the watcher
+/// lists it again to learn how.
+///
+/// [2.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-erref/596a1078-e883-4972-9bbc-49e60bebca55
 const STATUS_NOTIFY_ENUM_DIR: u32 = 0x0000_010C;
+/// [2.2.35] SMB2 CHANGE_NOTIFY Request, CompletionFilter
+/// FILE_NOTIFY_CHANGE_FILE_NAME: a file was added, removed or renamed.
+///
+/// [2.2.35]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/598f395a-e7a2-4cc8-afb3-ccb30dd2df7c
+const FILE_NOTIFY_CHANGE_FILE_NAME: u32 = 0x0000_0001;
+/// FILE_NOTIFY_CHANGE_DIR_NAME: a directory was added, removed or renamed.
+const FILE_NOTIFY_CHANGE_DIR_NAME: u32 = 0x0000_0002;
+/// FILE_NOTIFY_CHANGE_ATTRIBUTES.
+const FILE_NOTIFY_CHANGE_ATTRIBUTES: u32 = 0x0000_0004;
+/// FILE_NOTIFY_CHANGE_SIZE.
+const FILE_NOTIFY_CHANGE_SIZE: u32 = 0x0000_0008;
+/// FILE_NOTIFY_CHANGE_LAST_WRITE.
+const FILE_NOTIFY_CHANGE_LAST_WRITE: u32 = 0x0000_0010;
+/// FILE_NOTIFY_CHANGE_LAST_ACCESS.
+const FILE_NOTIFY_CHANGE_LAST_ACCESS: u32 = 0x0000_0020;
+/// FILE_NOTIFY_CHANGE_CREATION.
+const FILE_NOTIFY_CHANGE_CREATION: u32 = 0x0000_0040;
+/// What a write or a new size changes.
+const WRITTEN: u32 = FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
+/// What setting a file's times and attributes changes.
+const TIMES_AND_ATTRIBUTES: u32 = FILE_NOTIFY_CHANGE_ATTRIBUTES
+    | FILE_NOTIFY_CHANGE_LAST_WRITE
+    | FILE_NOTIFY_CHANGE_LAST_ACCESS
+    | FILE_NOTIFY_CHANGE_CREATION;
 
 fn ms_to_filetime(ms: f64) -> i64 {
     if !ms.is_finite() || ms <= 0.0 {
@@ -426,16 +458,21 @@ enum Pending {
     Create {
         io: DeviceIoRequest,
         delete_on_close: bool,
+        /// Whether the create asked for a directory.
+        directory: bool,
         /// The path, as [`path_names`] gives it.
         path: Vec<String>,
     },
     /// A close that changes the drive.
     Close {
         io: DeviceIoRequest,
-        /// The handle's path, as [`OpenFile::path`].
+        /// The handle's path, as [`OpenFile::path`]; a rename completed before
+        /// the close moves it too.
         path: Vec<String>,
+        /// The change the close reports, as FILE_NOTIFY_CHANGE flags.
+        change: u32,
         /// The change notifications that waited on the handle.
-        watches: Vec<DeviceIoRequest>,
+        watches: VecDeque<DeviceIoRequest>,
     },
     Read(DeviceIoRequest),
     Write(DeviceIoRequest),
@@ -493,23 +530,45 @@ struct OpenFile {
     dirty: bool,
     /// The handle's path, as [`path_names`] gives it.
     path: Vec<String>,
+    /// Whether the handle is a directory, as its create asked or answered.
+    directory: bool,
+    /// Whether closing the handle deletes its file.
+    delete_on_close: bool,
+    /// The changes made through the handle and not yet reported, as
+    /// FILE_NOTIFY_CHANGE flags; its close reports them.
+    changes: u32,
     /// The change notifications on the handle, a directory, once the server
     /// asked for one.
     watch: Option<Watch>,
 }
 
 /// The change notifications the server waits on for a directory handle
-/// ([MS-RDPEFS] 2.2.3.3.11).
+/// ([2.2.3.3.11] Server Drive NotifyChange Directory Request).
 ///
-/// A change the session makes through the drive answers every notification
-/// waiting on the directory it changed with STATUS_NOTIFY_ENUM_DIR, which asks
-/// the watcher to list the directory again, as Windows does when it cannot say
-/// what changed. The answer follows the completion of the IRP that made the
-/// change. A change made while none waits answers the next one at once, as
-/// Windows keeps changes for the next request.
+/// As in [2.1.5.11] Server Requests Change Notifications for a Directory, the
+/// first request on a handle sets what every request on it watches. A change
+/// the session makes through the drive reaches the handle as in [2.1.4.1]
+/// Algorithm for Reporting a Change Notification for a Directory or View
+/// Index: when the changed file is the handle's directory, its child, or with
+/// WatchTree any file below it, and the filter has one of the change's types.
+/// As in [2.1.5.11.1] Waiting for Change Notification to be Reported, a change
+/// answers the oldest request waiting on the handle, and one that arrives
+/// while none waits answers the next at once. The answer is
+/// STATUS_NOTIFY_ENUM_DIR with no list of changes, which Windows sends when
+/// the changes do not fit the request's buffer: the watcher lists the
+/// directory again. It goes out after the completion of the IRP that made the
+/// change.
+///
+/// [2.2.3.3.11]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/ed05e73d-e53e-4261-a1e1-365a70ba6512
+/// [2.1.5.11]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/e9e427f6-16b6-49ff-8782-6b564bef7726
+/// [2.1.4.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/7f757efa-ba81-4c0e-a4c7-d11d7beed109
+/// [2.1.5.11.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/dd20655d-5ea7-4f49-9ab5-b95c95a78df7
 #[derive(Debug, Default)]
 struct Watch {
-    waiting: Vec<DeviceIoRequest>,
+    /// The requests waiting, oldest first.
+    waiting: VecDeque<DeviceIoRequest>,
+    /// The change types to report (CompletionFilter).
+    filter: u32,
     /// Whether changes below the directory count too (WatchTree).
     tree: bool,
     /// Whether the directory changed while nothing waited.
@@ -600,60 +659,67 @@ impl WasmDriveBackend {
         let Some(file) = self.files.get_mut(&(io.device_id, io.file_id)) else {
             debug!(
                 completion_id = io.completion_id,
-                "Ignoring a change notification on an unknown handle"
+                "Change notification on an unknown handle"
             );
-            return Vec::new();
+            return vec![notify_response(io, NtStatus::INVALID_HANDLE)];
         };
-        let watch = file.watch.get_or_insert_with(Watch::default);
-        watch.tree = notify.watch_tree != 0;
+        let watch = file.watch.get_or_insert_with(|| Watch {
+            filter: notify.completion_filter,
+            tree: notify.watch_tree != 0,
+            ..Watch::default()
+        });
         if watch.missed {
             watch.missed = false;
             return vec![notify_response(io, NtStatus::from(STATUS_NOTIFY_ENUM_DIR))];
         }
-        if watch.waiting.len() >= MAX_WATCHES_PER_HANDLE {
+        if MAX_WATCHES_PER_HANDLE <= watch.waiting.len() {
             warn!(
                 completion_id = io.completion_id,
                 "Too many change notifications on one handle"
             );
-            return Vec::new();
+            return vec![notify_response(io, NtStatus::INSUFFICIENT_RESOURCES)];
         }
-        watch.waiting.push(io);
+        watch.waiting.push_back(io);
         Vec::new()
     }
 
-    /// Answers the change notifications that see a change to the file at
-    /// `path` on the drive `device_id`.
-    fn changed(&mut self, device_id: u32, path: &[String]) -> Vec<SvcMessage> {
-        let Some((_, parent)) = path.split_last() else {
-            return Vec::new();
-        };
+    /// Reports what one IRP changed on the drive `device_id`, each change the
+    /// path of a file with the change's FILE_NOTIFY_CHANGE flags, and answers
+    /// the change notifications that see it; see [`Watch`].
+    fn changed(&mut self, device_id: u32, changes: &[(&[String], u32)]) -> Vec<SvcMessage> {
         let mut out = Vec::new();
         for ((device, _), file) in self.files.iter_mut() {
+            if *device != device_id {
+                continue;
+            }
             let Some(watch) = file.watch.as_mut() else {
                 continue;
             };
-            let in_directory = file.path.as_slice() == parent;
-            let in_tree = watch.tree && parent.starts_with(&file.path);
-            let sees_change = *device == device_id && (in_directory || in_tree);
-            if !sees_change {
+            let reported = changes
+                .iter()
+                .any(|&(path, change)| watch.filter & change != 0 && sees(&file.path, watch.tree, path));
+            if !reported {
                 continue;
             }
-            watch.missed = watch.waiting.is_empty();
-            out.extend(
-                watch
-                    .waiting
-                    .drain(..)
-                    .map(|io| notify_response(io, NtStatus::from(STATUS_NOTIFY_ENUM_DIR))),
-            );
+            match watch.waiting.pop_front() {
+                Some(io) => out.push(notify_response(io, NtStatus::from(STATUS_NOTIFY_ENUM_DIR))),
+                None => watch.missed = true,
+            }
         }
-        out
-    }
+        return out;
 
-    /// Takes the next place in the completion order.
-    fn take_place(&mut self) -> u64 {
-        let place = self.next_seq;
-        self.next_seq += 1;
-        place
+        /// Whether a watch on the directory at `watched` sees a change to the
+        /// file at `path`: the directory itself, a file in it, or with
+        /// `tree` any file below it.
+        fn sees(watched: &[String], tree: bool, path: &[String]) -> bool {
+            let Some((_, parent)) = path.split_last() else {
+                return false;
+            };
+            let itself = watched == path;
+            let child = watched == parent;
+            let below = tree && parent.starts_with(watched);
+            itself || child || below
+        }
     }
 
     /// Queues `op` for JavaScript, or fails the IRP when that is impossible.
@@ -690,7 +756,8 @@ impl WasmDriveBackend {
     /// notification that waits for a change holds nothing up: its answer goes
     /// out with the completion of the IRP that made the change.
     pub(crate) fn handle(&mut self, req: ServerDriveIoRequest) -> PduResult<Vec<SvcMessage>> {
-        self.current_seq = self.take_place();
+        self.current_seq = self.next_seq;
+        self.next_seq += 1;
         self.deferred = false;
         let out = self.handle_irp(req)?;
         if !self.deferred {
@@ -714,6 +781,7 @@ impl WasmDriveBackend {
             ServerDriveIoRequest::ServerCreateDriveRequest(create) => {
                 let io = create.device_io_request;
                 let delete_on_close = create.create_options.bits() & FILE_DELETE_ON_CLOSE != 0;
+                let directory = create.create_options.bits() & FILE_DIRECTORY_FILE != 0;
                 let path = path_names(&create.path);
                 let op = DriveOp::Create {
                     path: create.path,
@@ -726,6 +794,7 @@ impl WasmDriveBackend {
                 let pending = Pending::Create {
                     io: io.clone(),
                     delete_on_close,
+                    directory,
                     path,
                 };
                 self.defer(&io, op, pending)
@@ -737,6 +806,16 @@ impl WasmDriveBackend {
                 let file = self.files.remove(&key);
                 let changed_nothing = file.as_ref().is_some_and(|file| !file.dirty);
                 let file = file.unwrap_or_default();
+                // A close reports what [2.1.5.5] Server Requests Closing an
+                // Open reports: a deleted file's name, or the changes made
+                // through the handle and not yet reported.
+                //
+                // [2.1.5.5]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/d142c93a-72bc-4b05-9d96-8e00371c3308
+                let change = if file.delete_on_close {
+                    name_change(file.directory)
+                } else {
+                    file.changes
+                };
                 let watches = file.watch.map(|watch| watch.waiting).unwrap_or_default();
                 if changed_nothing {
                     // Nothing waits on this close: JavaScript handles requests in
@@ -752,6 +831,7 @@ impl WasmDriveBackend {
                 let pending = Pending::Close {
                     io: io.clone(),
                     path: file.path,
+                    change,
                     watches,
                 };
                 self.defer(&io, DriveOp::Close, pending)
@@ -770,6 +850,9 @@ impl WasmDriveBackend {
             ServerDriveIoRequest::DeviceWriteRequest(write) => {
                 let io = write.device_io_request;
                 self.touch((io.device_id, io.file_id));
+                if let Some(file) = self.files.get_mut(&(io.device_id, io.file_id)) {
+                    file.changes |= WRITTEN;
+                }
                 let op = DriveOp::Write {
                     offset: write.offset,
                     data: write.write_data,
@@ -920,6 +1003,7 @@ impl WasmDriveBackend {
             Pending::Create {
                 io,
                 delete_on_close,
+                directory,
                 path,
             } => {
                 let device_id = io.device_id;
@@ -935,10 +1019,20 @@ impl WasmDriveBackend {
                 if !ok {
                     return Ok(vec![response]);
                 }
-                // A create that made or emptied a file changes the drive.
-                let changes = if reply.information != FILE_OPENED {
+                let directory = directory || reply.stat.as_ref().is_some_and(|stat| stat.directory);
+                // A create that made a file adds its name, and one that
+                // superseded or overwrote a file changes it ([2.1.5.1] Server
+                // Requests an Open of a File).
+                //
+                // [2.1.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/8ada5fbe-db4e-49fd-aef6-20d54b748e40
+                let change = match reply.information {
+                    FILE_OPENED => 0,
+                    FILE_CREATED => name_change(directory),
+                    _ => FILE_NOTIFY_CHANGE_ATTRIBUTES | WRITTEN,
+                };
+                let changes = if change != 0 {
                     self.forget_stats(device_id);
-                    self.changed(device_id, &path)
+                    self.changed(device_id, &[(&path, change)])
                 } else {
                     Vec::new()
                 };
@@ -948,16 +1042,24 @@ impl WasmDriveBackend {
                         stat: reply.stat,
                         dirty: delete_on_close,
                         path,
+                        directory,
+                        delete_on_close,
+                        changes: 0,
                         watch: None,
                     },
                 );
                 return Ok(core::iter::once(response).chain(changes).collect());
             }
-            Pending::Close { io, path, watches } => {
+            Pending::Close {
+                io,
+                path,
+                change,
+                watches,
+            } => {
                 let device_id = io.device_id;
                 // A close always succeeds ([MS-FSA] 2.1.5.5 defines no failure).
                 let mut out = closed(io, NtStatus::SUCCESS, watches);
-                out.extend(self.changed(device_id, &path));
+                out.extend(self.changed(device_id, &[(&path, change)]));
                 return Ok(out);
             }
             Pending::Read(io) => SvcMessage::from(RdpdrPdu::DeviceReadResponse(DeviceReadResponse {
@@ -1017,39 +1119,63 @@ impl WasmDriveBackend {
         Ok(vec![message])
     }
 
-    /// Answers the change notifications that see a set-information request
-    /// that succeeded, and follows a renamed handle to its new path. A delete
-    /// changes the drive when the handle closes.
+    /// Records what a set-information request that succeeded changed.
+    ///
+    /// A rename removes the name from one directory and adds it to another
+    /// ([2.1.5.15.12] FileRenameInformation): it answers the change
+    /// notifications that see it, and follows the renamed handles to their new
+    /// path. New times and attributes ([2.1.5.15.2] FileBasicInformation) or a
+    /// new size are changes the handle's close reports, as is a delete.
+    ///
+    /// [2.1.5.15.12]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/87f86c9b-6c2a-4803-84b7-131a74a434fa
+    /// [2.1.5.15.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/a36513b4-73c8-4888-ad29-8f3a196567e8
     fn set_changed(&mut self, set: &ServerDriveSetInformationRequest) -> Vec<SvcMessage> {
         let io = &set.device_io_request;
-        let Some(path) = self
-            .files
-            .get(&(io.device_id, io.file_id))
-            .map(|file| file.path.clone())
-        else {
+        let Some(file) = self.files.get_mut(&(io.device_id, io.file_id)) else {
             return Vec::new();
         };
+        let (path, directory) = (file.path.clone(), file.directory);
         match &set.set_buffer {
             FileInformationClass::Rename(info) => {
                 let to = path_names(&info.file_name);
                 self.moved(io.device_id, &path, &to);
-                let mut out = self.changed(io.device_id, &path);
-                out.extend(self.changed(io.device_id, &to));
-                out
+                let change = name_change(directory);
+                self.changed(io.device_id, &[(&path, change), (&to, change)])
             }
-            FileInformationClass::Disposition(_) => Vec::new(),
-            _ => self.changed(io.device_id, &path),
+            FileInformationClass::Disposition(info) => {
+                file.delete_on_close = info.delete_pending != 0;
+                Vec::new()
+            }
+            FileInformationClass::Basic(_) => {
+                file.changes |= TIMES_AND_ATTRIBUTES;
+                Vec::new()
+            }
+            FileInformationClass::EndOfFile(_) => {
+                file.changes |= WRITTEN;
+                Vec::new()
+            }
+            _ => Vec::new(),
         }
     }
 
-    /// Follows the handles at and below `from`, which a rename moved, to `to`.
+    /// Follows the handles at and below `from`, which a rename moved, to `to`,
+    /// with the closes still waiting for JavaScript.
     fn moved(&mut self, device_id: u32, from: &[String], to: &[String]) {
         if from.is_empty() {
             return;
         }
-        for ((device, _), file) in self.files.iter_mut() {
-            if *device == device_id && file.path.starts_with(from) {
-                file.path.splice(..from.len(), to.iter().cloned());
+        let open = self
+            .files
+            .iter_mut()
+            .filter(|((device, _), _)| *device == device_id)
+            .map(|(_, file)| &mut file.path);
+        let closing = self.pending.values_mut().filter_map(|(_, pending)| match pending {
+            Pending::Close { io, path, .. } if io.device_id == device_id => Some(path),
+            _ => None,
+        });
+        for path in open.chain(closing) {
+            if path.starts_with(from) {
+                path.splice(..from.len(), to.iter().cloned());
             }
         }
     }
@@ -1292,7 +1418,7 @@ fn volume_response_with_status(io: DeviceIoRequest, status: NtStatus) -> SvcMess
 
 /// Completes a close, after the change notifications that waited on the
 /// handle, as its cleanup completes them on Windows.
-fn closed(io: DeviceIoRequest, status: NtStatus, watches: Vec<DeviceIoRequest>) -> Vec<SvcMessage> {
+fn closed(io: DeviceIoRequest, status: NtStatus, watches: VecDeque<DeviceIoRequest>) -> Vec<SvcMessage> {
     let cleanups = watches
         .into_iter()
         .map(|watch| notify_response(watch, NtStatus::from(STATUS_NOTIFY_CLEANUP)));
@@ -1300,6 +1426,15 @@ fn closed(io: DeviceIoRequest, status: NtStatus, watches: Vec<DeviceIoRequest>) 
         device_io_response: DeviceIoResponse::new(io, status),
     }));
     cleanups.chain(core::iter::once(close)).collect()
+}
+
+/// The change type of a name added, removed or renamed.
+fn name_change(directory: bool) -> u32 {
+    if directory {
+        FILE_NOTIFY_CHANGE_DIR_NAME
+    } else {
+        FILE_NOTIFY_CHANGE_FILE_NAME
+    }
 }
 
 /// Answers a change notification with no list of changes.
@@ -1647,29 +1782,29 @@ mod tests {
         assert_eq!(allocation(4096), 4096);
     }
 
-    /// FILE_CREATED, the create information of a new file.
-    const FILE_CREATED: u8 = 2;
-
     /// Opens or creates `path` as the handle `file_id`, JavaScript answering with `information`,
     /// and returns the completions that went out.
     fn create_at(
         backend: &mut WasmDriveBackend,
         rx: &mut mpsc::UnboundedReceiver<RdpInputEvent>,
-        (completion_id, file_id): (u32, u32),
+        ids: (u32, u32),
         path: &str,
         information: u8,
     ) -> Vec<(u32, u32)> {
+        create_with(backend, rx, ids, path, information, CreateOptions::empty())
+    }
+
+    /// As [`create_at`], with the create options `create_options`.
+    fn create_with(
+        backend: &mut WasmDriveBackend,
+        rx: &mut mpsc::UnboundedReceiver<RdpInputEvent>,
+        (completion_id, file_id): (u32, u32),
+        path: &str,
+        information: u8,
+        create_options: CreateOptions,
+    ) -> Vec<(u32, u32)> {
         backend
-            .handle(ServerDriveIoRequest::ServerCreateDriveRequest(DeviceCreateRequest {
-                device_io_request: io(0, completion_id, MajorFunction::Create),
-                desired_access: DesiredAccess::GENERIC_READ,
-                allocation_size: 0,
-                file_attributes: FileAttributes::empty(),
-                shared_access: SharedAccess::FILE_SHARE_READ,
-                create_disposition: CreateDisposition::FILE_OPEN_IF,
-                create_options: CreateOptions::empty(),
-                path: path.to_owned(),
-            }))
+            .handle(create_request(completion_id, path, create_options))
             .unwrap();
         let request = next_request(rx);
         let out = backend
@@ -1683,26 +1818,120 @@ mod tests {
         out.iter().map(completed).collect()
     }
 
-    /// Asks for a change notification on the handle `file_id`.
+    /// A request to open or create `path`.
+    fn create_request(completion_id: u32, path: &str, create_options: CreateOptions) -> ServerDriveIoRequest {
+        ServerDriveIoRequest::ServerCreateDriveRequest(DeviceCreateRequest {
+            device_io_request: io(0, completion_id, MajorFunction::Create),
+            desired_access: DesiredAccess::GENERIC_READ,
+            allocation_size: 0,
+            file_attributes: FileAttributes::empty(),
+            shared_access: SharedAccess::FILE_SHARE_READ,
+            create_disposition: CreateDisposition::FILE_OPEN_IF,
+            create_options,
+            path: path.to_owned(),
+        })
+    }
+
+    /// Asks for a change notification on the handle `file_id`, for names added, removed or renamed.
     fn watch(backend: &mut WasmDriveBackend, completion_id: u32, file_id: u32, tree: bool) -> Vec<(u32, u32)> {
+        // FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME ([MS-SMB2] 2.2.35)
+        watch_for(backend, (completion_id, file_id), tree, 0x3)
+    }
+
+    /// Asks for a change notification on the handle `file_id`, for the changes in `filter`.
+    fn watch_for(
+        backend: &mut WasmDriveBackend,
+        (completion_id, file_id): (u32, u32),
+        tree: bool,
+        filter: u32,
+    ) -> Vec<(u32, u32)> {
         let out = backend
             .handle(ServerDriveIoRequest::ServerDriveNotifyChangeDirectoryRequest(
                 ServerDriveNotifyChangeDirectoryRequest {
                     device_io_request: io(file_id, completion_id, MajorFunction::DirectoryControl),
                     watch_tree: u8::from(tree),
-                    // FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME
-                    completion_filter: 0x3,
+                    completion_filter: filter,
                 },
             ))
             .unwrap();
         out.iter().map(completed).collect()
     }
 
-    /// The (completion ID, IoStatus) of an encoded completion.
+    /// The (completion ID, IoStatus) of an encoded completion: a DR_DEVICE_IOCOMPLETION
+    /// ([MS-RDPEFS] 2.2.1.5) is the RDPDR_HEADER (Component, PacketId) at 0, then DeviceId at 4,
+    /// CompletionId at 8 and IoStatus at 12.
     fn completed(message: &SvcMessage) -> (u32, u32) {
         let pdu = message.encode_unframed_pdu().expect("encode completion");
         let word = |at: usize| u32::from_le_bytes(pdu[at..at + 4].try_into().expect("four bytes"));
         (word(8), word(12))
+    }
+
+    /// Writes a byte to the handle `file_id` and answers the write.
+    fn write(
+        backend: &mut WasmDriveBackend,
+        rx: &mut mpsc::UnboundedReceiver<RdpInputEvent>,
+        completion_id: u32,
+        file_id: u32,
+    ) {
+        backend
+            .handle(ServerDriveIoRequest::DeviceWriteRequest(
+                ironrdp::rdpdr::pdu::efs::DeviceWriteRequest {
+                    device_io_request: io(file_id, completion_id, MajorFunction::Write),
+                    offset: 0,
+                    write_data: vec![1],
+                },
+            ))
+            .unwrap();
+        assert_eq!(answer(backend, rx), [(completion_id, 0)]);
+    }
+
+    /// Asks to close the handle `file_id`.
+    fn close_handle(backend: &mut WasmDriveBackend, completion_id: u32, file_id: u32) -> Vec<(u32, u32)> {
+        let out = backend
+            .handle(ServerDriveIoRequest::DeviceCloseRequest(DeviceCloseRequest {
+                device_io_request: io(file_id, completion_id, MajorFunction::Close),
+            }))
+            .unwrap();
+        out.iter().map(completed).collect()
+    }
+
+    /// Sets a new LastWriteTime on the handle `file_id` and answers the request.
+    fn set_times(
+        backend: &mut WasmDriveBackend,
+        rx: &mut mpsc::UnboundedReceiver<RdpInputEvent>,
+        completion_id: u32,
+        file_id: u32,
+    ) {
+        backend
+            .handle(ServerDriveIoRequest::ServerDriveSetInformationRequest(
+                ServerDriveSetInformationRequest {
+                    device_io_request: io(file_id, completion_id, MajorFunction::SetInformation),
+                    set_buffer: FileInformationClass::Basic(FileBasicInformation {
+                        creation_time: 0,
+                        last_access_time: 0,
+                        last_write_time: FILETIME_UNIX_EPOCH + 1,
+                        change_time: 0,
+                        file_attributes: FileAttributes::empty(),
+                    }),
+                },
+            ))
+            .unwrap();
+        assert_eq!(answer(backend, rx), [(completion_id, 0)]);
+    }
+
+    /// Asks to rename the handle `file_id` to `to`.
+    fn rename(backend: &mut WasmDriveBackend, completion_id: u32, file_id: u32, to: &str) {
+        backend
+            .handle(ServerDriveIoRequest::ServerDriveSetInformationRequest(
+                ServerDriveSetInformationRequest {
+                    device_io_request: io(file_id, completion_id, MajorFunction::SetInformation),
+                    set_buffer: FileInformationClass::Rename(ironrdp::rdpdr::pdu::efs::FileRenameInformation {
+                        replace_if_exists: Boolean::False,
+                        file_name: to.to_owned(),
+                    }),
+                },
+            ))
+            .unwrap();
     }
 
     /// Sends JavaScript's answer to the request it was given last.
@@ -1720,8 +1949,8 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn a_folder_the_session_creates_answers_the_watch_on_its_parent() {
-        // oracle: doc Watch, a change answers the waiting notification with STATUS_NOTIFY_ENUM_DIR
-        // after the completion of the IRP that made it.
+        // oracle: spec MS-FSA §2.1.5.1 a create that made a file reports FILE_ACTION_ADDED, and
+        // §2.1.4.1 to the watch on its immediate parent; an open reports nothing.
         let (mut backend, mut rx) = backend();
         create_at(&mut backend, &mut rx, (1, 5), "\\Docs", FILE_OPENED);
         assert!(watch(&mut backend, 2, 5, false).is_empty());
@@ -1740,11 +1969,11 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn a_change_below_a_directory_answers_only_a_watch_on_its_tree() {
-        // oracle: spec MS-RDPEFS 2.2.3.3.11 WatchTree: changes in subdirectories are reported too.
+        // oracle: spec MS-FSA §2.1.4.1 an ancestor's watch sees a change only with WatchTree.
         let (mut backend, mut rx) = backend();
         create_at(&mut backend, &mut rx, (1, 5), "\\", FILE_OPENED);
         watch(&mut backend, 2, 5, false);
-        create_at(&mut backend, &mut rx, (3, 6), "", FILE_OPENED);
+        create_at(&mut backend, &mut rx, (3, 6), "\\", FILE_OPENED);
         watch(&mut backend, 4, 6, true);
 
         assert_eq!(
@@ -1756,7 +1985,8 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn a_change_while_nothing_waits_answers_the_next_watch_at_once() {
-        // oracle: doc Watch, a change made while none waits answers the next notification at once.
+        // oracle: spec MS-FSA §2.1.5.11 a handle's first request starts keeping its changes, and
+        // §2.1.5.11.1 a request completes once a change is kept.
         let (mut backend, mut rx) = backend();
         create_at(&mut backend, &mut rx, (1, 5), "\\docs", FILE_OPENED);
         watch(&mut backend, 2, 5, false);
@@ -1773,7 +2003,7 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn a_change_waits_for_the_completions_of_earlier_irps() {
-        // oracle: doc WasmDriveBackend::handle completions leave in the order the IRPs arrived.
+        // oracle: mutant a notification answered before the completions of earlier IRPs.
         let (mut backend, mut rx) = backend();
         create_at(&mut backend, &mut rx, (1, 5), "\\", FILE_OPENED);
         watch(&mut backend, 2, 5, false);
@@ -1803,54 +2033,75 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn closing_a_watched_handle_answers_its_watches_before_the_close() {
-        // oracle: spec MS-ERREF 2.3.1 STATUS_NOTIFY_CLEANUP: the handle a notification waited on closed.
+        // oracle: spec MS-FSA §2.1.5.5 closing an Open completes its change notifications with
+        // STATUS_NOTIFY_CLEANUP.
         let (mut backend, mut rx) = backend();
         create_at(&mut backend, &mut rx, (1, 5), "\\docs", FILE_OPENED);
         watch(&mut backend, 2, 5, false);
 
-        let out = backend
-            .handle(ServerDriveIoRequest::DeviceCloseRequest(DeviceCloseRequest {
-                device_io_request: io(5, 3, MajorFunction::Close),
-            }))
+        assert_eq!(close_handle(&mut backend, 3, 5), [(2, STATUS_NOTIFY_CLEANUP), (3, 0)]);
+
+        // JavaScript is told of the close, which answers at once.
+        assert!(matches!(next_request(&mut rx).op, DriveOp::Close));
+
+        // A close that waits for JavaScript completes them first too.
+        create_at(&mut backend, &mut rx, (4, 6), "\\papers", FILE_OPENED);
+        watch(&mut backend, 5, 6, false);
+        set_times(&mut backend, &mut rx, 6, 6);
+        assert!(close_handle(&mut backend, 7, 6).is_empty());
+        assert_eq!(answer(&mut backend, &mut rx), [(5, STATUS_NOTIFY_CLEANUP), (7, 0)]);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_folder_the_reply_names_a_directory_is_renamed_as_one() {
+        // oracle: spec MS-FSA §2.1.5.15.12 renaming a directory reports FILE_NOTIFY_CHANGE_DIR_NAME.
+        let (mut backend, mut rx) = backend();
+        create_at(&mut backend, &mut rx, (1, 5), "\\docs", FILE_OPENED);
+        // FILE_NOTIFY_CHANGE_DIR_NAME ([MS-SMB2] 2.2.35)
+        watch_for(&mut backend, (2, 5), false, 0x2);
+        // An existing folder, opened without asking for a directory.
+        backend
+            .handle(create_request(3, "\\docs\\old", CreateOptions::empty()))
             .unwrap();
-        assert_eq!(
-            out.iter().map(completed).collect::<Vec<_>>(),
-            [(2, STATUS_NOTIFY_CLEANUP), (3, 0)]
-        );
+        let request = next_request(&mut rx);
+        backend
+            .complete(DriveReply {
+                id: request.id,
+                file_id: 6,
+                information: FILE_OPENED,
+                stat: Some(DriveStat {
+                    directory: true,
+                    ..DriveStat::default()
+                }),
+                ..DriveReply::default()
+            })
+            .unwrap();
+
+        rename(&mut backend, 4, 6, "\\docs\\new");
+        assert_eq!(answer(&mut backend, &mut rx), [(4, 0), (2, STATUS_NOTIFY_ENUM_DIR)]);
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn a_written_file_answers_the_watch_when_it_closes() {
-        // oracle: doc shared-folder JavaScript, a write reaches the folder when its file closes.
+        // oracle: mutant a written file whose close reports no change to a watch on its size.
         let (mut backend, mut rx) = backend();
         create_at(&mut backend, &mut rx, (1, 5), "\\docs", FILE_OPENED);
-        watch(&mut backend, 2, 5, false);
+        // FILE_NOTIFY_CHANGE_SIZE ([MS-SMB2] 2.2.35)
+        watch_for(&mut backend, (2, 5), false, 0x8);
         create_at(&mut backend, &mut rx, (3, 6), "\\docs\\a.txt", FILE_OPENED);
-        backend
-            .handle(ServerDriveIoRequest::DeviceWriteRequest(
-                ironrdp::rdpdr::pdu::efs::DeviceWriteRequest {
-                    device_io_request: io(6, 4, MajorFunction::Write),
-                    offset: 0,
-                    write_data: vec![1],
-                },
-            ))
-            .unwrap();
-        assert_eq!(answer(&mut backend, &mut rx), [(4, 0)]);
+        write(&mut backend, &mut rx, 4, 6);
 
-        backend
-            .handle(ServerDriveIoRequest::DeviceCloseRequest(DeviceCloseRequest {
-                device_io_request: io(6, 5, MajorFunction::Close),
-            }))
-            .unwrap();
+        assert!(close_handle(&mut backend, 5, 6).is_empty());
         assert_eq!(answer(&mut backend, &mut rx), [(5, 0), (2, STATUS_NOTIFY_ENUM_DIR)]);
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn a_rename_answers_both_folders_and_the_renamed_folder_keeps_its_watch() {
-        // oracle: spec MS-FSA 2.1.5.14.11 a rename removes the name from one directory and adds it
-        // to another.
+        // oracle: spec MS-FSA §2.1.5.15.12 a rename reports the name removed from one directory and
+        // added to another, and §2.1.4.1 to the watches on the file and on each directory.
         let (mut backend, mut rx) = backend();
         create_at(&mut backend, &mut rx, (1, 5), "\\a", FILE_OPENED);
         watch(&mut backend, 2, 5, false);
@@ -1860,25 +2111,185 @@ mod tests {
         watch(&mut backend, 6, 7, false);
         watch(&mut backend, 7, 5, false);
 
+        rename(&mut backend, 8, 7, "\\b\\Projects");
+        let mut out = answer(&mut backend, &mut rx);
+        out[1..].sort_unstable();
+        assert_eq!(
+            out,
+            [
+                (8, 0),
+                (4, STATUS_NOTIFY_ENUM_DIR),
+                (6, STATUS_NOTIFY_ENUM_DIR),
+                (7, STATUS_NOTIFY_ENUM_DIR)
+            ]
+        );
+
+        // oracle: spec MS-FSA §2.1.4.1 a watch belongs to the directory's File, not to its name.
+        watch(&mut backend, 9, 7, false);
+        assert_eq!(
+            create_at(&mut backend, &mut rx, (10, 8), "\\B\\projects\\c.txt", FILE_CREATED),
+            [(10, 0), (9, STATUS_NOTIFY_ENUM_DIR)]
+        );
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_close_that_waited_on_a_rename_reports_under_the_new_name() {
+        // oracle: spec MS-FSA §2.1.4.1 a watch belongs to the directory's File, so it sees a change
+        // to a file in it after the directory was renamed.
+        let (mut backend, mut rx) = backend();
+        create_at(&mut backend, &mut rx, (1, 5), "\\docs", FILE_OPENED);
+        create_at(&mut backend, &mut rx, (2, 6), "\\docs\\a.txt", FILE_OPENED);
+        write(&mut backend, &mut rx, 3, 6);
+        // FILE_NOTIFY_CHANGE_SIZE ([MS-SMB2] 2.2.35)
+        watch_for(&mut backend, (4, 5), false, 0x8);
+
+        rename(&mut backend, 5, 5, "\\papers");
+        assert!(close_handle(&mut backend, 6, 6).is_empty());
+        assert_eq!(answer(&mut backend, &mut rx), [(5, 0)]);
+        assert_eq!(answer(&mut backend, &mut rx), [(6, 0), (4, STATUS_NOTIFY_ENUM_DIR)]);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_deleted_file_answers_the_watch_when_its_handle_closes() {
+        // oracle: spec MS-FSA §2.1.5.5 closing the Open of a deleted file reports its name removed.
+        let (mut backend, mut rx) = backend();
+        create_at(&mut backend, &mut rx, (1, 5), "\\docs", FILE_OPENED);
+        create_at(&mut backend, &mut rx, (2, 6), "\\docs\\a.txt", FILE_OPENED);
+        // FILE_NOTIFY_CHANGE_FILE_NAME ([MS-SMB2] 2.2.35)
+        watch_for(&mut backend, (3, 5), false, 0x1);
         backend
             .handle(ServerDriveIoRequest::ServerDriveSetInformationRequest(
                 ServerDriveSetInformationRequest {
-                    device_io_request: io(7, 8, MajorFunction::SetInformation),
-                    set_buffer: FileInformationClass::Rename(ironrdp::rdpdr::pdu::efs::FileRenameInformation {
-                        replace_if_exists: Boolean::False,
-                        file_name: "\\b\\Projects".to_owned(),
-                    }),
+                    device_io_request: io(6, 4, MajorFunction::SetInformation),
+                    set_buffer: FileInformationClass::Disposition(
+                        ironrdp::rdpdr::pdu::efs::FileDispositionInformation { delete_pending: 1 },
+                    ),
                 },
             ))
             .unwrap();
-        let mut out = answer(&mut backend, &mut rx);
-        out[1..].sort_unstable();
-        assert_eq!(out, [(8, 0), (4, STATUS_NOTIFY_ENUM_DIR), (7, STATUS_NOTIFY_ENUM_DIR)]);
+        assert_eq!(answer(&mut backend, &mut rx), [(4, 0)]);
 
-        // The folder's own watch follows it to its new name.
+        assert!(close_handle(&mut backend, 5, 6).is_empty());
+        assert_eq!(answer(&mut backend, &mut rx), [(5, 0), (3, STATUS_NOTIFY_ENUM_DIR)]);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn times_set_on_a_file_are_reported_when_it_closes() {
+        // oracle: spec MS-FSA §2.1.5.15.2 a new LastWriteTime sets FILE_NOTIFY_CHANGE_LAST_WRITE in
+        // the file's pending notifications, and §2.1.5.5 closing the Open reports them.
+        let (mut backend, mut rx) = backend();
+        create_at(&mut backend, &mut rx, (1, 5), "\\docs", FILE_OPENED);
+        create_at(&mut backend, &mut rx, (2, 6), "\\docs\\a.txt", FILE_OPENED);
+        // FILE_NOTIFY_CHANGE_LAST_WRITE ([MS-SMB2] 2.2.35)
+        watch_for(&mut backend, (3, 5), false, 0x10);
+        set_times(&mut backend, &mut rx, 4, 6);
+
+        assert!(close_handle(&mut backend, 5, 6).is_empty());
+        assert_eq!(answer(&mut backend, &mut rx), [(5, 0), (3, STATUS_NOTIFY_ENUM_DIR)]);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn an_overwritten_file_answers_a_watch_on_its_size() {
+        // oracle: spec MS-FSA §2.1.5.1.2 a create that overwrote a file reports FILE_ACTION_MODIFIED
+        // with the attributes it changed, here the size it emptied.
+        let (mut backend, mut rx) = backend();
+        create_at(&mut backend, &mut rx, (1, 5), "\\docs", FILE_OPENED);
+        // FILE_NOTIFY_CHANGE_SIZE ([MS-SMB2] 2.2.35)
+        watch_for(&mut backend, (2, 5), false, 0x8);
+
+        // FILE_OVERWRITTEN ([MS-RDPEFS] 2.2.1.5.1)
         assert_eq!(
-            create_at(&mut backend, &mut rx, (9, 8), "\\B\\projects\\c.txt", FILE_CREATED),
-            [(9, 0), (6, STATUS_NOTIFY_ENUM_DIR)]
+            create_at(&mut backend, &mut rx, (3, 6), "\\docs\\a.txt", 3),
+            [(3, 0), (2, STATUS_NOTIFY_ENUM_DIR)]
+        );
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_change_outside_the_filter_answers_nothing() {
+        // oracle: spec MS-FSA §2.1.4.1 a change is reported only when one of its flags is in the
+        // CompletionFilter, and §2.1.5.1 a new directory's flag is FILE_NOTIFY_CHANGE_DIR_NAME.
+        let (mut backend, mut rx) = backend();
+        create_at(&mut backend, &mut rx, (1, 5), "\\docs", FILE_OPENED);
+        // FILE_NOTIFY_CHANGE_DIR_NAME ([MS-SMB2] 2.2.35)
+        watch_for(&mut backend, (2, 5), false, 0x2);
+
+        assert_eq!(
+            create_at(&mut backend, &mut rx, (3, 6), "\\docs\\a.txt", FILE_CREATED),
+            [(3, 0)]
+        );
+        assert_eq!(
+            create_with(
+                &mut backend,
+                &mut rx,
+                (4, 7),
+                "\\docs\\New folder",
+                FILE_CREATED,
+                CreateOptions::FILE_DIRECTORY_FILE
+            ),
+            [(4, 0), (2, STATUS_NOTIFY_ENUM_DIR)]
+        );
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_later_request_keeps_what_the_first_watches() {
+        // oracle: spec MS-FSA §2.1.5.11 a later request on an Open finds the ChangeNotifyEntry the
+        // first made, with its WatchTree and CompletionFilter.
+        let (mut backend, mut rx) = backend();
+        create_at(&mut backend, &mut rx, (1, 5), "\\", FILE_OPENED);
+        watch(&mut backend, 2, 5, true);
+        create_at(&mut backend, &mut rx, (3, 6), "\\docs\\a.txt", FILE_CREATED);
+
+        // FILE_NOTIFY_CHANGE_SIZE ([MS-SMB2] 2.2.35)
+        assert!(watch_for(&mut backend, (4, 5), false, 0x8).is_empty());
+        assert_eq!(
+            create_at(&mut backend, &mut rx, (5, 7), "\\docs\\b.txt", FILE_CREATED),
+            [(5, 0), (4, STATUS_NOTIFY_ENUM_DIR)]
+        );
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_change_answers_the_oldest_waiting_request() {
+        // oracle: spec MS-FSA §2.1.5.11.1 requests on the same Open complete in FIFO order, the
+        // oldest taking every change kept.
+        let (mut backend, mut rx) = backend();
+        create_at(&mut backend, &mut rx, (1, 5), "\\docs", FILE_OPENED);
+        watch(&mut backend, 2, 5, false);
+        watch(&mut backend, 3, 5, false);
+
+        assert_eq!(
+            create_at(&mut backend, &mut rx, (4, 6), "\\docs\\a.txt", FILE_CREATED),
+            [(4, 0), (2, STATUS_NOTIFY_ENUM_DIR)]
+        );
+        assert_eq!(
+            create_at(&mut backend, &mut rx, (5, 7), "\\docs\\b.txt", FILE_CREATED),
+            [(5, 0), (3, STATUS_NOTIFY_ENUM_DIR)]
+        );
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_request_the_drive_cannot_hold_fails() {
+        // oracle: mutant a request on an unknown handle, or past the limit, left unanswered or held.
+        let (mut backend, mut rx) = backend();
+        assert_eq!(
+            watch(&mut backend, 1, 9, false),
+            [(1, u32::from(NtStatus::INVALID_HANDLE))]
+        );
+
+        create_at(&mut backend, &mut rx, (2, 5), "\\docs", FILE_OPENED);
+        for completion_id in 3..11 {
+            assert!(watch(&mut backend, completion_id, 5, false).is_empty());
+        }
+        assert_eq!(
+            watch(&mut backend, 11, 5, false),
+            [(11, u32::from(NtStatus::INSUFFICIENT_RESOURCES))]
         );
     }
 }
