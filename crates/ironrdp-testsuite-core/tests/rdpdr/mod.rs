@@ -2541,6 +2541,51 @@ fn duplicate_client_announce_reply_while_active_reinitializes() {
     );
 }
 
+// oracle: mutant keeping the CompletionId of a request whose PDU could not be encoded registered, so that a completion
+// carrying it reaches the backend as if the request had been sent.
+#[test]
+fn a_drive_request_that_cannot_be_encoded_is_not_left_outstanding() {
+    let mut server = RdpdrServer::new(Box::new(TrackingServerBackend::default()));
+    handshake_to_active(&mut server);
+
+    // A Set Information request encodes only five classes, and the Standard class isn't one of them.
+    let unencodable = FileInformationClass::Standard(FileStandardInformation {
+        allocation_size: 0,
+        end_of_file: 0,
+        number_of_links: 1,
+        delete_pending: Boolean::False,
+        directory: Boolean::False,
+    });
+    server.drive_set_information(1, 7, unencodable).unwrap_err();
+    // The next request takes the next CompletionId, so the one the failed request took is the one before it.
+    let next = completion_id_of(&server.drive_close(1, 7).unwrap()[0]);
+    let failed_completion_id = next.wrapping_sub(1);
+
+    let encodable = FileInformationClass::EndOfFile(FileEndOfFileInformation { end_of_file: 0 });
+    let request = ServerDriveSetInformationRequest {
+        device_io_request: DeviceIoRequest {
+            device_id: 1,
+            file_id: 7,
+            completion_id: failed_completion_id,
+            major_function: MajorFunction::SetInformation,
+            minor_function: MinorFunction::from(0),
+        },
+        set_buffer: encodable,
+    };
+    let completion = encode_vec(&RdpdrPdu::ClientDriveSetInformationResponse(
+        ClientDriveSetInformationResponse::new(&request, NtStatus::SUCCESS).unwrap(),
+    ))
+    .unwrap();
+    assert!(server.process(&completion).unwrap().is_empty());
+    assert!(
+        server
+            .downcast_backend::<TrackingServerBackend>()
+            .unwrap()
+            .completions
+            .is_empty()
+    );
+}
+
 // oracle: mutant ignoring the backend's inbound message size limit on the static channel processor.
 #[test]
 fn server_forwards_backend_max_message_size() {

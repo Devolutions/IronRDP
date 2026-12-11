@@ -1849,8 +1849,8 @@ pub enum ServerEvent {
     /// its own requests.
     /// An event that sends nothing drops `registered` without calling it, for example one for a connection without an
     /// RDPDR channel, one the channel refuses because it isn't active, as before the client finishes its initialization
-    /// sequence or while it restarts it, or one discarded between connections.
-    /// A refused request doesn't end the connection.
+    /// sequence or while it restarts it, one whose request has no encoding, or one discarded between connections.
+    /// A request the channel refuses or can't encode doesn't end the connection.
     RdpdrWithCompletionId {
         message: RdpdrServerMessage,
         registered: Box<dyn FnOnce(u32) + Send>,
@@ -4860,11 +4860,13 @@ impl RdpServer {
             return Ok(());
         };
         // The channel refuses drive I/O while it isn't active, as when the client restarts its initialization sequence
-        // after the request was queued, and that ends nothing but the request.
+        // after the request was queued, and it can't send a request that has no encoding, such as a Set Information
+        // class the protocol doesn't carry. Neither leaves the request registered, and neither ends anything but the
+        // request.
         let request = match rdpdr.drive_request(message) {
             Ok(request) => request,
             Err(error) => {
-                warn!(%error, "Dropping a drive request the RDPDR channel refused");
+                warn!(%error, "Dropping a drive request that can't be sent");
                 return Ok(());
             }
         };

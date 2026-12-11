@@ -698,6 +698,7 @@ impl RdpdrServer {
 
     /// Sends a `PAKID_CORE_DEVICE_IOREQUEST` and registers `pending` under a freshly
     /// allocated `CompletionId`.
+    /// A request that can't be encoded isn't left registered.
     ///
     /// `RdpdrPdu::DeviceIoRequest` only carries the fixed request header (`pdu::RdpdrPdu::header`
     /// maps every completion response to one shared `PacketId` for the same structural
@@ -724,7 +725,12 @@ impl RdpdrServer {
         let mut dst = WriteCursor::new(&mut bytes);
         dst.write_u16(Component::RdpdrCtypCore.into());
         dst.write_u16(PacketId::CoreDeviceIoRequest.into());
-        request.encode_into(&mut dst).map_err(|e| encode_err!(e))?;
+        if let Err(error) = request.encode_into(&mut dst) {
+            // No request is sent, so nothing will answer this `CompletionId`: Forget it, or a completion that carries
+            // it would be taken for the answer to a request the client never received.
+            self.pending_irps.complete(completion_id);
+            return Err(encode_err!(error));
+        }
 
         Ok(vec![SvcMessage::from(bytes)])
     }
