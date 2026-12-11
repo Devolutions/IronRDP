@@ -376,6 +376,10 @@ pub fn progressive_quantize(coefficients: &mut [i16], prog_quant: &ComponentCode
 ///
 /// Panics if `coefficients` has fewer than 4096 elements.
 ///
+/// In a debug build it also panics if `use_reduce_extrapolate` is set and a sample lies outside -128..=128, the range
+/// color conversion produces.
+/// A release build saturates such a sample to the nearest end of the range instead.
+///
 /// # Errors
 /// Returns `RlgrError` if RLGR encoding fails.
 ///
@@ -498,7 +502,7 @@ fn quantize_component_ccq(coefficients: &mut [i16], quant: &ComponentCodecQuant,
 ///   [`decode_first_pass`] returns coefficients dequantized by the base quantization, and the function that quantizes
 ///   them again isn't public.
 ///   Whole-number coefficients from the public forward transform aren't the same values, and an upgrade that uses them
-///   can miss refinement bits
+///   can miss refinement bits.
 /// - `prev_coefficients`: coefficients as reconstructed from the previous pass
 /// - `prev_prog_quant`: BitPos values from the previous pass
 /// - `curr_prog_quant`: BitPos values for this upgrade pass
