@@ -1657,13 +1657,14 @@ impl<R: Role> Cliprdr<R> {
         let validated_files: Vec<FileDescriptor> = files
             .into_iter()
             .filter(|file| {
-                // Compute wire name length without allocating: the wire name is
+                // Compute the wire name length in UTF-16 code units without allocating,
+                // matching FileDescriptor::encode. The wire name is
                 // "relative_path\name" (or just "name" when there is no path).
                 let wire_len = match &file.relative_path {
                     Some(path) if !path.is_empty() => {
-                        path.chars().count() + 1 /* backslash */ + file.name.chars().count()
+                        path.encode_utf16().count() + 1 /* backslash */ + file.name.encode_utf16().count()
                     }
-                    _ => file.name.chars().count(),
+                    _ => file.name.encode_utf16().count(),
                 };
 
                 // The wire name's absolute-path prefix comes from the first
