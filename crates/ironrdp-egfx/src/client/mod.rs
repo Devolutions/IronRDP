@@ -64,7 +64,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use ironrdp_core::{Decode as _, MonotonicInstant, ReadCursor, impl_as_any};
 use ironrdp_dvc::{DvcClientProcessor, DvcMessage, DvcProcessor};
 use ironrdp_graphics::clearcodec::ClearCodecDecoder;
-use ironrdp_graphics::progressive::{ProgressiveDecoder, TILE_BYTES_PER_PIXEL, TILE_DIM};
+use ironrdp_graphics::progressive::{ProgressiveDecoder, TILE_BYTES_PER_PIXEL, TILE_DIM, TileExecutor};
 use ironrdp_graphics::rdp6::BitmapStreamDecoder;
 use ironrdp_graphics::rectangle_processing::Region;
 use ironrdp_graphics::rfx::{self, MessageDecoder as RfxMessageDecoder, TileDecoder as RfxTileDecoder};
@@ -574,6 +574,16 @@ impl GraphicsPipelineClient {
         self
     }
 
+    /// Run RemoteFX Progressive tile decoding with `executor`.
+    ///
+    /// By default, tiles in a REGION are decoded in order on the calling thread.
+    /// The executor is preserved across in-channel protocol resets.
+    #[must_use]
+    pub fn with_progressive_tile_executor(mut self, executor: Box<dyn TileExecutor>) -> Self {
+        self.progressive_decoder = ProgressiveDecoder::with_executor(executor);
+        self
+    }
+
     /// Decode each surface's H.264 with its own decoder, creating them with `factory`.
     ///
     /// A server can encode each surface as an H.264 stream of its own.
@@ -673,7 +683,7 @@ impl GraphicsPipelineClient {
         // A full channel reset restarts codec contexts, unlike the output-only ResetGraphics PDU.
         self.clearcodec_decoder = None;
         self.planar_decoder = BitmapStreamDecoder::default();
-        self.progressive_decoder = ProgressiveDecoder::new();
+        self.progressive_decoder.clear();
         self.end_h264_streams();
         self.current_frame_id = None;
         // Windows restarts its sent-frame count and rejects ACK counts greater than that value.
@@ -4490,5 +4500,84 @@ mod tests {
         assert_eq!(ack.frame_id, 7);
         assert_eq!(ack.total_frames_decoded, 4);
         assert_eq!(ack.queue_depth, QueueDepth::Unavailable);
+    }
+
+    // oracle: mutant the executor not given to the Progressive decoder, or lost when the protocol is reset
+    #[test]
+    fn progressive_tile_executor_runs_and_survives_protocol_reset() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        use ironrdp_graphics::progressive::TileJob;
+
+        use crate::pdu::{CapabilitiesConfirmPdu, Codec2Type, CreateSurfacePdu};
+
+        struct CountingExecutor(Arc<AtomicUsize>);
+
+        impl TileExecutor for CountingExecutor {
+            fn run(&self, jobs: &mut [TileJob<'_>]) {
+                self.0.fetch_add(jobs.len(), Ordering::Relaxed);
+                for job in jobs {
+                    job.run();
+                }
+            }
+        }
+
+        let runs = Arc::new(AtomicUsize::new(0));
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let mut client = GraphicsPipelineClient::new(
+            Box::new(CapturingHandler {
+                updates: Arc::clone(&updates),
+                unhandled: Arc::new(Mutex::new(0)),
+            }),
+            None,
+        )
+        .with_progressive_tile_executor(Box::new(CountingExecutor(Arc::clone(&runs))));
+
+        let process = |client: &mut GraphicsPipelineClient, pdu: &GfxPdu| {
+            let bytes = ironrdp_core::encode_vec(pdu).unwrap();
+            client.process(0, &zgfx::wrap_uncompressed(&bytes)).unwrap();
+        };
+        let confirm = GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(&CapabilitySet::V10_7 {
+            flags: CapabilitiesV107Flags::empty(),
+        }));
+        let create = GfxPdu::CreateSurface(CreateSurfacePdu {
+            surface_id: 1,
+            width: 64,
+            height: 64,
+            pixel_format: PixelFormat::XRgb,
+        });
+        let wire = |bitmap_data| {
+            GfxPdu::WireToSurface2(WireToSurface2Pdu {
+                surface_id: 1,
+                codec_id: Codec2Type::RemoteFxProgressive,
+                codec_context_id: 7,
+                pixel_format: PixelFormat::XRgb,
+                bitmap_data,
+            })
+        };
+
+        let seed = wire(progressive_tile_stream(0, 0, rect(0, 0, 64, 64), 0));
+        for pdu in [&confirm, &create, &seed] {
+            process(&mut client, pdu);
+        }
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+        assert_eq!(updates.lock().unwrap().len(), 1);
+
+        assert!(client.request_protocol_reset().is_some());
+        for pdu in [&confirm, &create] {
+            process(&mut client, pdu);
+        }
+        // The reset discards the sub-band reference of the seeded tile, so a difference tile is dropped,
+        // and the executor still runs its job.
+        process(
+            &mut client,
+            &wire(progressive_tile_stream(0, 0, rect(0, 0, 64, 64), TILE_FLAG_DIFFERENCE)),
+        );
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
+        assert_eq!(client.dropped_updates(), 1);
+
+        process(&mut client, &seed);
+        assert_eq!(runs.load(Ordering::Relaxed), 3);
+        assert_eq!(updates.lock().unwrap().len(), 2);
     }
 }
