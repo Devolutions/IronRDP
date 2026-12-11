@@ -74,8 +74,15 @@ builder.SetDesktopSize(1080, 1920);
 builder.ClientName = "IronRdp";
 builder.ClientDir = @"C:\";
 builder.PerformanceFlags = PerformanceFlags.NewDefault();
-builder.AddRedirectedDrive("Projects", @"C:\Users\me\Projects", readOnly: true);
-builder.AddRedirectedDrive("Data", @"D:\Data", readOnly: false);
+if (OperatingSystem.IsWindows())
+{
+    builder.AddRedirectedDrive("Projects", @"C:\Users\me\Projects", readOnly: true);
+    builder.AddRedirectedDrive("Data", @"D:\Data", readOnly: false);
+}
+else
+{
+    builder.AddRedirectedDrive("Shared", "/home/me/Shared", readOnly: false);
+}
 var config = builder.Build();
 var connector = ClientConnector.New(config, "127.0.0.1:3389");
 ```
