@@ -39,6 +39,10 @@ cose = "cose"
 Peristence = "Peristence"
 # Windows notification icon callback messages (`NIN_SELECT`, `NIN_BALLOONUSERCLICK`).
 NIN = "NIN"
+# Windows time zone key name "FLE Standard Time" (Helsinki, Kyiv, Riga, Sofia, Tallinn, Vilnius).
+FLE = "FLE"
+# India and Israel Standard Time abbreviation in POSIX TZ strings.
+IST = "IST"
 
 [default.extend-identifiers]
 # RA_ERROR_CODE value from MS-RA 2.2.2.
