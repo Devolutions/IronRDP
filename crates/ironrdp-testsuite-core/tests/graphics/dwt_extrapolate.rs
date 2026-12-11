@@ -72,14 +72,6 @@ fn checkerboard(row: usize, col: usize) -> i16 {
     }
 }
 
-fn inverted_checkerboard(row: usize, col: usize) -> i16 {
-    if (row + col).is_multiple_of(2) {
-        i16::MAX
-    } else {
-        i16::MIN
-    }
-}
-
 fn row_stripes(row: usize, _col: usize) -> i16 {
     if row.is_multiple_of(2) { i16::MIN } else { i16::MAX }
 }
@@ -107,7 +99,7 @@ fn bright_last_row_and_column(row: usize, col: usize) -> i16 {
 #[case::all_max(|_, _| i16::MAX)]
 #[case::all_minus_one(|_, _| -1)]
 #[case::checkerboard(checkerboard)]
-#[case::inverted_checkerboard(inverted_checkerboard)]
+#[case::inverted_checkerboard(|row, col| checkerboard(row + 1, col))]
 #[case::row_stripes(row_stripes)]
 #[case::column_stripes(column_stripes)]
 #[case::odd_negatives(odd_negatives)]
@@ -128,7 +120,7 @@ fn forward_matches_the_scalar_transform_on_extreme_tiles(#[case] sample: fn(usiz
 #[case::all_max(|_, _| i16::MAX)]
 #[case::all_minus_one(|_, _| -1)]
 #[case::checkerboard(checkerboard)]
-#[case::inverted_checkerboard(inverted_checkerboard)]
+#[case::inverted_checkerboard(|row, col| checkerboard(row + 1, col))]
 #[case::row_stripes(row_stripes)]
 #[case::column_stripes(column_stripes)]
 #[case::odd_negatives(odd_negatives)]
