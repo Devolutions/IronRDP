@@ -2777,6 +2777,8 @@ mod tests {
         // A sample is 16 times its level, so green is Y / 16 + 128 - (0.343730 * Cb + 0.714401 * Cr) / 16, which is
         // inside the range when all three samples are equal: -1920 + 2167.1, 2175.9 - 2167.0, -1122 + 1322.7 and
         // 1378 - 1322.7.
+        // Red and blue clamp to 0 or 255 in the last four rows, and no green is closer than 0.1 of a level to a
+        // rounding tie, so rounding to the nearest level gives these values whichever way a tie breaks.
         let cases: [(i16, i16, i16, [u8; 3]); 10] = [
             (0, 0, 0, [128, 128, 128]),
             (0, 0, i16::MAX, [255, 0, 128]),
