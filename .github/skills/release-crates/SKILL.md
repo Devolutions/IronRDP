@@ -18,6 +18,7 @@ cargo xtask release prepare --pr-body target/release-pr.md
 ```
 
 `prepare` releases every crate changed since its last `<name>-v<version>` tag, or whose inherited workspace values changed, with a patch release.
+A `chore(release): prepare for publishing` commit does not count as a change: tags point at the release branch, which lands on `master` as that squashed commit.
 cargo-semver-checks raises a release that breaks the API, dependants whose requirement no longer accepts a new version follow, and a crate whose `# public` dependency takes a breaking release takes one too.
 It writes the versions, requirements and lockfiles, and each changelog's new section, which git-cliff drafts from the crate's commits by `cliff.toml`, followed by its dependency updates; `target/release-pr.md` explains every release.
 In a released crate's manifest, every requirement on a crate released with it becomes that crate's full new version, such as `"0.10"` becoming `"0.10.1"`, since the crate may use what only the new version has; in a crate left out of the release, a short requirement that still accepts the new version stays as it is.
