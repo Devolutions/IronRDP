@@ -7,8 +7,8 @@ use ironrdp_pdu::mcs::SendDataIndication;
 use ironrdp_pdu::x224::X224;
 use ironrdp_rdpdr::pdu::RdpdrPdu;
 use ironrdp_rdpdr::pdu::efs::{
-    CapabilityMessage, ClientNameRequest, ClientNameRequestUnicodeFlag, CoreCapability, CoreCapabilityKind,
-    VERSION_MINOR_RDP51, VersionAndIdPdu, VersionAndIdPduKind,
+    Boolean, CapabilityMessage, ClientNameRequest, ClientNameRequestUnicodeFlag, CoreCapability, CoreCapabilityKind,
+    FileInformationClass, FileStandardInformation, VERSION_MINOR_RDP51, VersionAndIdPdu, VersionAndIdPduKind,
 };
 use ironrdp_rdpdr::server::{NoopRdpdrServerBackend, RdpdrServer};
 use ironrdp_server::{RdpServer, RdpdrServerMessage, ServerEvent, drive_static_channel_events};
@@ -191,6 +191,39 @@ async fn an_unsendable_drive_request_drops_registered_and_keeps_the_connection(#
 
     assert!(written.is_empty());
     assert!(reported.lock().unwrap().is_empty());
+    assert_eq!(
+        Arc::strong_count(&reported),
+        1,
+        "registered was kept instead of dropped"
+    );
+}
+
+// oracle: mutant calling registered for a request that has no encoding, or ending the connection because it has none.
+#[tokio::test]
+async fn an_unencodable_drive_request_drops_registered_and_keeps_the_connection() {
+    let reported = Arc::new(Mutex::new(Vec::new()));
+    // A Set Information request encodes only five classes, and the Standard class isn't one of them.
+    let unencodable = RdpdrServerMessage::SetInformation {
+        device_id: 1,
+        file_id: 7,
+        set_buffer: FileInformationClass::Standard(FileStandardInformation {
+            allocation_size: 0,
+            end_of_file: 0,
+            number_of_links: 1,
+            delete_pending: Boolean::False,
+            directory: Boolean::False,
+        }),
+    };
+    let events = vec![
+        recording_event(unencodable, &reported),
+        recording_event(read_at(0), &reported),
+    ];
+
+    let written = written_completion_ids(&dispatch_and_capture(rdpdr_channel(active_rdpdr_server()), events).await);
+
+    // The request after it is still sent, and it alone is reported.
+    assert_eq!(written.len(), 1);
+    assert_eq!(*reported.lock().unwrap(), written);
     assert_eq!(
         Arc::strong_count(&reported),
         1,
