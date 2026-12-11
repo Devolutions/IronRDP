@@ -25,6 +25,7 @@ The patches are in `server/browser/patches`:
 | `remote-devices-cef.patch` | CEF, after the clipboard patch | C API for remote camera, microphone, and WebAuthn |
 | `remote-devices-chromium.patch` | Chromium | Embedder-fed capture devices, WebAuthn authenticator, permission prompts on a headless screen, and off-UI-thread loopback worker teardown |
 | `in-process-audio-shutdown.patch` | Chromium | Stops the in-process audio service before its `AudioManager` |
+| `missing-build-deps.patch` | Chromium | Declares the generated headers CEF's views patch makes `contents_web_view` include, so cached builds cannot compile it first |
 | `disable-chromium-shutdown-signals.patch` | Chromium, POSIX only | Lets Rust own shutdown cleanup |
 
 Patched CEF builds are published as [cef-distro releases](https://github.com/Devolutions/cef-distro/releases): CEF's standard minimal binary distribution per target, with its manifest, SBOM and `SHA256SUMS`.
