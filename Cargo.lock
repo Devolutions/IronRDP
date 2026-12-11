@@ -3138,6 +3138,7 @@ dependencies = [
  "ironrdp-egfx",
  "ironrdp-gfxredir",
  "ironrdp-graphics",
+ "ironrdp-keyboard-layout",
  "ironrdp-pdu",
  "ironrdp-rdpadrv",
  "ironrdp-rdpdr",
@@ -3204,6 +3205,17 @@ dependencies = [
  "bitvec",
  "ironrdp-pdu",
  "smallvec",
+]
+
+[[package]]
+name = "ironrdp-keyboard-layout"
+version = "0.1.0"
+
+[[package]]
+name = "ironrdp-keyboard-layout-generator"
+version = "0.0.0"
+dependencies = [
+ "windows",
 ]
 
 [[package]]
@@ -3782,6 +3794,7 @@ dependencies = [
  "ironrdp-gfxredir",
  "ironrdp-graphics",
  "ironrdp-input",
+ "ironrdp-keyboard-layout",
  "ironrdp-pdu",
  "ironrdp-propertyset",
  "ironrdp-rdcleanpath",

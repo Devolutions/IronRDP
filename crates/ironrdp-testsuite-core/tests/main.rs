@@ -26,6 +26,7 @@ mod fuzz_regression;
 mod gfxredir;
 mod graphics;
 mod input;
+mod keyboard_layout;
 mod pcb;
 mod pdu;
 mod propertyset;

@@ -2022,6 +2022,51 @@ pub fn nscodec_decode(data: &[u8]) {
     }
 }
 
+/// Keyboard layout oracle.
+///
+/// The first two bytes pick a layout; each following pair is a scancode and flags: bit 0 the `E0`
+/// prefix, bit 1 the `E1` prefix, bit 2 a release, and bit 3 a Synchronize event whose lock keys are
+/// bits 4 to 7. A key that types text is never also a pending dead key, and only held keys come up.
+pub fn keyboard_layout_events(data: &[u8]) {
+    use ironrdp_keyboard_layout::{Keyboard, Layout, LockKeys, Scancode};
+
+    let [high, low, events @ ..] = data else {
+        return;
+    };
+    let count = Layout::all().count();
+    let index = usize::from(u16::from_be_bytes([*high, *low])) % count;
+    let Some(layout) = Layout::all().nth(index) else {
+        return;
+    };
+    let mut keyboard = Keyboard::new(layout);
+    let mut held = std::collections::HashSet::new();
+    for event in events.chunks_exact(2) {
+        let [code, flags] = [event[0], event[1]];
+        if flags & 0x08 != 0 {
+            keyboard.synchronize(LockKeys {
+                caps_lock: flags & 0x10 != 0,
+                num_lock: flags & 0x20 != 0,
+                scroll_lock: flags & 0x40 != 0,
+                kana_lock: flags & 0x80 != 0,
+            });
+            held.clear();
+            continue;
+        }
+        let scancode = Scancode {
+            code,
+            extended: flags & 0x01 != 0,
+            extended1: flags & 0x02 != 0,
+        };
+        if flags & 0x04 != 0 {
+            let released = keyboard.release(scancode).is_some();
+            assert_eq!(released, held.remove(&scancode));
+        } else if let Some(down) = keyboard.press(scancode) {
+            assert!(down.dead.is_none() || down.text.is_empty());
+            held.insert(scancode);
+        }
+    }
+}
+
 /// Drawing order oracle ([MS-RDPEGDI] 2.2.2).
 ///
 /// The first byte picks the framing (slow-path or Fast-Path Orders update). The rest is an orders

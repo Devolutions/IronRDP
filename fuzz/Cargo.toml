@@ -239,6 +239,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "keyboard_layout_events"
+path = "fuzz_targets/keyboard_layout_events.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "nscodec_decode"
 path = "fuzz_targets/nscodec_decode.rs"
 test = false

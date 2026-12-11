@@ -14,6 +14,7 @@ arbitrary = { version = "1", features = ["derive"] }
 ironrdp-bulk.path = "../ironrdp-bulk"
 ironrdp-core.path = "../ironrdp-core"
 ironrdp-graphics.path = "../ironrdp-graphics"
+ironrdp-keyboard-layout.path = "../ironrdp-keyboard-layout"
 ironrdp-pdu.path = "../ironrdp-pdu"
 ironrdp-cliprdr.path = "../ironrdp-cliprdr"
 ironrdp-rdpdr.path = "../ironrdp-rdpdr"
