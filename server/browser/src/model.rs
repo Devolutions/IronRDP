@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use anyhow::{bail, ensure};
 
+pub use crate::chrome::PasskeyChoice;
 use crate::chrome::{self, BarState, Chrome, Command, Hit, TabState};
 use crate::damage::{Damage, Rect};
 
@@ -58,6 +59,15 @@ pub enum Action {
         delta: i8,
     },
     CancelDownloads,
+    /// Sign in with passkey `index` of passkey offer `offer`.
+    SignIn {
+        offer: u64,
+        index: usize,
+    },
+    /// Hide passkey offer `offer`.
+    DismissPasskeys {
+        offer: u64,
+    },
     /// Put this text, which the address field copied or cut, on the clipboard.
     Copy {
         text: String,
@@ -129,7 +139,9 @@ pub struct Model {
     anchor: usize,
     pending_surrogate: Option<u16>,
     download_status: String,
-    /// The tab strip, toolbar and download bar, drawn in memory.
+    /// The passkey offer the bottom bar shows, by its identifier.
+    passkeys: Option<(u64, PasskeyChoice)>,
+    /// The tab strip, toolbar and bottom bar, drawn in memory.
     chrome: Chrome,
     /// The scale the client asked for; the chrome is drawn at it as far as the desktop has room.
     scale: f64,
@@ -184,6 +196,7 @@ impl Model {
             anchor: 0,
             pending_surrogate: None,
             download_status: String::new(),
+            passkeys: None,
             chrome: Chrome::new(width, 1.0)?,
             scale: 1.0,
             spinner: 0,
@@ -209,18 +222,24 @@ impl Model {
         self.chrome.bar_height()
     }
 
-    /// The download bar's height in desktop pixels, 0 while it is hidden.
+    /// Whether the bottom bar shows, for downloads or passkeys.
+    fn bottom_bar_shown(&self) -> bool {
+        !self.download_status.is_empty() || self.passkeys.is_some()
+    }
+
+    /// The bottom bar's height in desktop pixels, 0 while it is hidden.
     fn download_height(&self) -> u32 {
-        if self.download_status.is_empty() {
-            0
-        } else {
+        if self.bottom_bar_shown() {
             self.chrome.download_height()
+        } else {
+            0
         }
     }
 
-    /// The download bar's top row, while it shows.
+    /// The bottom bar's top row, while it shows.
     fn download_top(&self) -> Option<u32> {
-        (!self.download_status.is_empty()).then(|| self.height - self.chrome.download_height())
+        self.bottom_bar_shown()
+            .then(|| self.height - self.chrome.download_height())
     }
 
     /// The scale the chrome is drawn at.
@@ -258,18 +277,39 @@ impl Model {
         if self.download_status == status {
             return Ok(false);
         }
-        let layout_changed = self.download_status.is_empty() != status.is_empty();
+        self.change_bottom_bar(|model| {
+            model.download_status = status.to_owned();
+            model.chrome.set_download_status(status);
+        })?;
+        Ok(true)
+    }
+
+    /// Offers the passkeys of `offer`, an identifier and its choice, in the bottom bar in place of downloads, or
+    /// stops offering any.
+    pub fn set_passkey_offer(&mut self, offer: Option<(u64, PasskeyChoice)>) -> anyhow::Result<bool> {
+        if self.passkeys == offer {
+            return Ok(false);
+        }
+        self.change_bottom_bar(|model| {
+            model.chrome.set_passkeys(offer.as_ref().map(|(_, choice)| choice));
+            model.passkeys = offer;
+        })?;
+        Ok(true)
+    }
+
+    /// Applies `change` to what the bottom bar shows; showing or hiding it resizes the content.
+    fn change_bottom_bar(&mut self, change: impl FnOnce(&mut Self)) -> anyhow::Result<()> {
+        let shown = self.bottom_bar_shown();
         let generation = self
             .generation
-            .checked_add(u64::from(layout_changed))
+            .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("resize generation exhausted"))?;
-        self.download_status = status.to_owned();
-        self.chrome.set_download_status(status);
-        if layout_changed {
+        change(self);
+        if shown != self.bottom_bar_shown() {
             self.generation = generation;
             self.clear_surfaces();
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Draws the chrome's text in the font `bytes` hold instead of the system's UI font.
@@ -651,6 +691,15 @@ impl Model {
             Command::Reload => (id != 0).then_some(Action::Reload { id }),
             Command::Stop => (id != 0).then_some(Action::Stop { id }),
             Command::CancelDownloads => Some(Action::CancelDownloads),
+            Command::SignIn(index) => self
+                .passkeys
+                .as_ref()
+                .filter(|(_, choice)| index < choice.accounts.len())
+                .map(|&(offer, _)| Action::SignIn { offer, index }),
+            Command::DismissPasskeys => self
+                .passkeys
+                .as_ref()
+                .map(|&(offer, _)| Action::DismissPasskeys { offer }),
         })
     }
 

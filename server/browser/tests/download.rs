@@ -167,3 +167,41 @@ fn popup_pixels_cannot_overwrite_the_download_bar() {
     model.hide_popup(tab).unwrap();
     assert_eq!(model.compose(), before);
 }
+
+// oracle: mutant routing passkey buttons into browser content, signing in with a passkey the bar does not show, or
+// hiding downloads for good once an offer ends.
+#[test]
+fn passkey_offer_takes_the_bottom_bar_and_its_buttons_sign_in() {
+    use ironrdp_browser::model::{Action, ChromeHover, Model, PasskeyChoice};
+    let mut model = Model::new(640, 480).unwrap();
+    let choice = PasskeyChoice {
+        rp_id: "ctap.dev".to_owned(),
+        accounts: vec!["bob@example.com (Windows Hello)".to_owned()],
+    };
+    let generation = model.generation();
+    assert!(model.set_passkey_offer(Some((7, choice.clone()))).unwrap());
+    assert!(!model.set_passkey_offer(Some((7, choice.clone()))).unwrap());
+    assert!(generation < model.generation());
+    assert_eq!(model.content_dimensions(), (640, 364));
+    assert_eq!(model.content_point(639, 479), None);
+
+    // The bar holds two buttons: the passkey, then dismiss at its right end.
+    let buttons: Vec<i32> = (0..640)
+        .filter(|&x| model.chrome_hover(x, 462) == ChromeHover::Interactive)
+        .collect();
+    let first = *buttons.first().expect("a passkey button");
+    let last = *buttons.last().expect("a dismiss button");
+    assert!(first < 320 && 600 < last, "{first}..{last}");
+    assert_eq!(model.click(first + 4, 462), Some(Action::SignIn { offer: 7, index: 0 }));
+    assert_eq!(model.click(last, 462), Some(Action::DismissPasskeys { offer: 7 }));
+
+    // A download in progress keeps the bar when the offer ends, back on its status and "Cancel all".
+    model.set_download_status("Delivering").unwrap();
+    let generation = model.generation();
+    assert!(model.set_passkey_offer(None).unwrap());
+    assert_eq!(model.generation(), generation);
+    assert_eq!(model.content_dimensions(), (640, 364));
+    assert_eq!(model.click(600, 462), Some(Action::CancelDownloads));
+    model.set_download_status("").unwrap();
+    assert_eq!(model.content_dimensions(), (640, 400));
+}

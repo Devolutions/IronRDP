@@ -35,8 +35,8 @@ impl DeviceSimulator {
     /// Starts feeding media and answers authenticator requests; call on the CEF UI thread.
     pub fn start(media: RemoteMedia, authenticator: &mut RemoteAuthenticator) -> anyhow::Result<Self> {
         let responder = authenticator.responder();
-        authenticator.set_handler(move |event| {
-            if let AuthenticatorEvent::Request { id, request } = event {
+        authenticator.set_handler(move |event| match event {
+            AuthenticatorEvent::Request { id, request } => {
                 let response = respond(&request.ctap_request);
                 // Answering off the UI thread keeps the reply out of the request's dispatch.
                 std::thread::spawn(move || {
@@ -45,6 +45,13 @@ impl DeviceSimulator {
                     }
                 });
             }
+            // The simulated authenticator keeps no passkeys to offer.
+            AuthenticatorEvent::PasskeyQuery { id, .. } => {
+                if let Err(error) = responder.respond_passkeys(id, &[]) {
+                    tracing::warn!(%error, id, "Simulated passkey list failed");
+                }
+            }
+            AuthenticatorEvent::Cancel { .. } | AuthenticatorEvent::PasskeyOffer { .. } => {}
         })?;
         authenticator.set_platform_available(true)?;
         let stop = Arc::new(AtomicBool::new(false));

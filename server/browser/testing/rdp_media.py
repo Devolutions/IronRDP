@@ -181,7 +181,7 @@ try:
         # has logged the matching RDP message.
         device_lines = (
             "Synthetic RDPSND playback verified",
-            "Synthetic WebAuthn assertion checked",
+            "Synthetic WebAuthn assertion signed",
             "Synthetic WebAuthn cancelled",
         )
         log_deadline = time.monotonic() + 5
@@ -223,17 +223,19 @@ try:
                 if not 0.25 < microphone.get("rms", 0) < 0.45:
                     raise AssertionError(f"unexpected microphone level{suffix}: {microphone!r}")
             webauthn = results["webauthn"]
-            # oracle: spec MS-RDPEWA §§2.2.1, 2.2.2.1, and 4.3.1; mutant failing to bridge WebAuthn metadata, AAGUID, or abort over RDPEWA.
+            # oracle: spec MS-RDPEWA §§2.2.1, 2.2.2.1, and 4.3.1, and W3C WebAuthn §7.2 (the page verifies the assertion's
+            # signature with the registered public key); mutant failing to bridge WebAuthn metadata, AAGUID, a signed
+            # assertion, or abort over RDPEWA.
             if webauthn != {
                 "uvpaa": True,
                 "aaguid": "ironrdp-rdpewa!!",
-                "assertionOutcome": "NotAllowedError",
+                "assertionOutcome": "verified",
                 "abortError": "AbortError",
             }:
                 raise AssertionError(f"unexpected WebAuthn result: {webauthn!r}")
             log = initial_log
-            if "Synthetic WebAuthn assertion checked" not in log:
-                raise AssertionError("client did not verify GetAssertion over RDPEWA")
+            if "Synthetic WebAuthn assertion signed" not in log:
+                raise AssertionError("client did not sign GetAssertion over RDPEWA")
             if "Synthetic WebAuthn cancelled" not in log:
                 raise AssertionError("client did not receive RDPEWA CancelCurOp")
             if "Synthetic RDPSND playback verified" not in log:

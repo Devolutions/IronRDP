@@ -20,13 +20,13 @@ use crate::cursor::{CursorShape, NamedCursor};
 use crate::download::{Limits, runtime::Downloads};
 use crate::frames::FrameStore;
 use crate::location::{LocationInput, SessionViewConfig};
-use crate::model::{Action, ChromeHover, Model};
+use crate::model::{Action, ChromeHover, Model, PasskeyChoice};
 use crate::origin::{AllowedOrigin, OriginPolicy};
 use crate::private_clipboard::PrivateClipboard;
 use crate::pump::Pump;
 use crate::remote_devices::{RemoteAuthenticator, RemoteMedia};
 use crate::sound::AudioOutput;
-use crate::webauthn::WebAuthnInput;
+use crate::webauthn::{PasskeyOffer, WebAuthnInput};
 use crate::{input, native, rdp};
 
 #[cfg(windows)]
@@ -521,6 +521,7 @@ pub(crate) fn run(main_args: &cef::MainArgs, sandbox_info: *mut u8) -> anyhow::R
         session_view: session_view_rx,
         commands,
         clipboard,
+        webauthn: devices.webauthn.clone(),
     };
     let result = run_browser(&args, &mut model, &mut engine, &mut input, channels, &stop);
     drop(devices);
@@ -638,6 +639,7 @@ struct Channels<'a> {
     session_view: watch::Receiver<SessionViewConfig>,
     commands: mpsc::Receiver<rdp::Command>,
     clipboard: BrowserClipboard,
+    webauthn: WebAuthnInput,
 }
 
 /// The browser's private clipboard, owned by the CEF UI thread, and its redirection to the client when enabled.
@@ -833,6 +835,7 @@ fn run_browser(
         mut session_view,
         commands,
         mut clipboard,
+        webauthn,
     } = channels;
     let mut popup_positions = BTreeMap::new();
     let mut tab_cursors: BTreeMap<i32, CursorShape> = BTreeMap::new();
@@ -912,7 +915,7 @@ fn run_browser(
                 }
             };
             if let Some(action) = action {
-                perform(model, engine, input, &mut clipboard, action)?;
+                perform(model, engine, input, &mut clipboard, &webauthn, action)?;
             }
             dirty = true;
         }
@@ -1021,6 +1024,10 @@ fn run_browser(
         });
         let previous_content = model.content_dimensions();
         dirty |= model.set_download_status(&engine.download_status())?;
+        let offer = engine
+            .browser_id(model.active_id())
+            .and_then(|browser| webauthn.passkey_offer(browser));
+        dirty |= model.set_passkey_offer(offer.map(|offer| (offer.id, passkey_choice(&offer))))?;
         if previous_content != model.content_dimensions() {
             resize_content(model, engine)?;
             popup_positions.clear();
@@ -1170,16 +1177,45 @@ fn default_scheme(address: &str) -> &'static str {
     if local { "http://" } else { "https://" }
 }
 
+/// What the bottom bar shows for `offer`: each passkey's account and where it is stored.
+fn passkey_choice(offer: &PasskeyOffer) -> PasskeyChoice {
+    PasskeyChoice {
+        rp_id: offer.rp_id.clone(),
+        accounts: offer
+            .passkeys
+            .iter()
+            .map(|passkey| {
+                let account = [&passkey.user_name, &passkey.user_display_name]
+                    .into_iter()
+                    .find(|name| !name.is_empty())
+                    .map_or("Passkey", String::as_str);
+                if passkey.authenticator_name.is_empty() {
+                    account.to_owned()
+                } else {
+                    format!("{account} ({})", passkey.authenticator_name)
+                }
+            })
+            .collect(),
+    }
+}
+
 fn perform(
     model: &mut Model,
     engine: &mut native::Engine,
     input: &mut input::Input,
     clipboard: &mut BrowserClipboard,
+    webauthn: &WebAuthnInput,
     action: Action,
 ) -> anyhow::Result<()> {
     input.release_content(engine);
     match action {
         Action::CancelDownloads => engine.cancel_downloads(),
+        Action::SignIn { offer, index } => {
+            if let Err(error) = webauthn.sign_in(offer, index) {
+                tracing::warn!(%error, "Passkey sign-in did not start");
+            }
+        }
+        Action::DismissPasskeys { offer } => webauthn.dismiss(offer),
         Action::Copy { text } => clipboard.copy_text(text)?,
         Action::Paste => {
             if let Some(text) = clipboard.private.text()? {

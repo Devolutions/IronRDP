@@ -94,6 +94,46 @@ async function exercise(name, run) {
         await attempt(name + '-restarted', run);
     }
 }
+function sameBytes(a, b) {
+    const x = new Uint8Array(a), y = new Uint8Array(b);
+    return x.length === y.length && x.every((byte, i) => byte === y[i]);
+}
+function base64url(bytes) {
+    return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+// WebAuthn signatures are DER; WebCrypto verifies the raw 64-byte r || s form.
+function derToRawSignature(der) {
+    const raw = new Uint8Array(64);
+    let offset = 2;
+    for (const half of [0, 32]) {
+        const length = der[offset + 1];
+        const value = der.slice(offset + 2, offset + 2 + length);
+        const trimmed = value.slice(Math.max(0, value.length - 32));
+        raw.set(trimmed, half + 32 - trimmed.length);
+        offset += 2 + length;
+    }
+    return raw;
+}
+// Checks the assertion the way a relying party would.
+async function verifyAssertion(assertion, credential, publicKey, challenge) {
+    if (!sameBytes(assertion.rawId, credential.rawId)) return 'wrong credential';
+    const response = assertion.response;
+    const clientData = JSON.parse(new TextDecoder().decode(response.clientDataJSON));
+    if (clientData.type !== 'webauthn.get') return 'wrong type';
+    if (clientData.challenge !== base64url(challenge)) return 'wrong challenge';
+    if (clientData.origin !== location.origin) return 'wrong origin';
+    const authenticatorData = new Uint8Array(response.authenticatorData);
+    const rpIdHash = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('localhost')));
+    if (!sameBytes(authenticatorData.slice(0, 32), rpIdHash)) return 'wrong rpIdHash';
+    if ((authenticatorData[32] & 0x01) === 0) return 'user not present';
+    const clientDataHash = new Uint8Array(await crypto.subtle.digest('SHA-256', response.clientDataJSON));
+    const signed = new Uint8Array(authenticatorData.length + clientDataHash.length);
+    signed.set(authenticatorData);
+    signed.set(clientDataHash, authenticatorData.length);
+    const valid = await crypto.subtle.verify(
+        {name: 'ECDSA', hash: 'SHA-256'}, publicKey, derToRawSignature(new Uint8Array(response.signature)), signed);
+    return valid ? 'verified' : 'bad signature';
+}
 async function webauthn() {
     let uvpaa = false;
     for (let i = 0; i < 20; i++) {
@@ -118,15 +158,18 @@ async function webauthn() {
     });
     const authData = new Uint8Array(credential.response.getAuthenticatorData());
     const aaguid = new TextDecoder().decode(authData.slice(37, 53));
+    const publicKey = await crypto.subtle.importKey(
+        'spki', credential.response.getPublicKey(), {name: 'ECDSA', namedCurve: 'P-256'}, false, ['verify']);
+    const challenge = new Uint8Array(32).fill(8);
     const assertionOutcome = await navigator.credentials.get({
         publicKey: {
-            challenge: new Uint8Array(32).fill(8),
+            challenge,
             rpId: 'localhost',
             allowCredentials: [{type: 'public-key', id: new Uint8Array(credential.rawId)}],
             userVerification: 'preferred',
             timeout: 15000,
         },
-    }).then(() => 'resolved', error => error.name);
+    }).then(assertion => verifyAssertion(assertion, credential, publicKey, challenge), error => error.name);
     const abort = new AbortController();
     const cancelled = navigator.credentials.create({
         signal: abort.signal,

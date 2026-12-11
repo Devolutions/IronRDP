@@ -1,8 +1,8 @@
 diff --git a/BUILD.gn b/BUILD.gn
-index ec790bfc9..89d9e4bc7 100644
+index 9cf2caf65f..0b5a7d5761 100644
 --- a/BUILD.gn
 +++ b/BUILD.gn
-@@ -570,6 +570,8 @@ source_set("libcef_static") {
+@@ -600,6 +600,8 @@ source_set("libcef_static") {
      "libcef/browser/chrome/chrome_browser_main_extra_parts_cef.h",
      "libcef/browser/isolated_clipboard.cc",
      "libcef/browser/isolated_clipboard.h",
@@ -11,7 +11,7 @@ index ec790bfc9..89d9e4bc7 100644
      "libcef/browser/chrome/chrome_browser_web_contents_delegate.cc",
      "libcef/browser/chrome/chrome_browser_web_contents_delegate.h",
      "libcef/browser/chrome/chrome_content_browser_client_cef.cc",
-@@ -1009,6 +1011,7 @@ source_set("libcef_static") {
+@@ -1039,6 +1041,7 @@ source_set("libcef_static") {
      "//extensions/renderer",
      "//ipc",
      "//media",
@@ -21,10 +21,10 @@ index ec790bfc9..89d9e4bc7 100644
      "//printing/buildflags",
 diff --git a/libcef/browser/remote_devices.cc b/libcef/browser/remote_devices.cc
 new file mode 100644
-index 000000000..740733cf0
+index 0000000000..b09defbb3f
 --- /dev/null
 +++ b/libcef/browser/remote_devices.cc
-@@ -0,0 +1,239 @@
+@@ -0,0 +1,382 @@
 +// Copyright (c) 2026 The Chromium Embedded Framework Authors. All rights
 +// reserved. Use of this source code is governed by a BSD-style license that
 +// can be found in the LICENSE file.
@@ -32,6 +32,7 @@ index 000000000..740733cf0
 +#include "cef/libcef/browser/remote_devices.h"
 +
 +#include <optional>
++#include <string>
 +#include <utility>
 +#include <vector>
 +
@@ -40,8 +41,10 @@ index 000000000..740733cf0
 +#include "base/functional/bind.h"
 +#include "base/location.h"
 +#include "base/time/time.h"
++#include "cef/libcef/browser/browser_host_base.h"
 +#include "content/public/browser/browser_task_traits.h"
 +#include "content/public/browser/browser_thread.h"
++#include "content/public/browser/global_routing_id.h"
 +#include "content/public/browser/remote_webauthn.h"
 +#include "media/audio/remote_audio_source.h"
 +#include "media/base/media_switches.h"
@@ -126,6 +129,81 @@ index 000000000..740733cf0
 +                      uint64_t request_id) { cancel(context, request_id); },
 +                   cancel, context)
 +             : content::RemoteWebAuthnCancelCallback());
++}
++
++std::vector<content::RemoteWebAuthnCredential> ToCredentials(
++    const cef_remote_webauthn_credential_t* credentials,
++    size_t count) {
++  std::vector<content::RemoteWebAuthnCredential> out;
++  if (!credentials) {
++    return out;
++  }
++  // SAFETY: the caller provides `count` credentials at `credentials`.
++  const auto items = UNSAFE_BUFFERS(base::span(credentials, count));
++  const auto bytes = [](const uint8_t* data, size_t size) {
++    std::vector<uint8_t> out;
++    if (data && size > 0) {
++      // SAFETY: the caller provides `size` readable bytes at `data`.
++      const auto view = UNSAFE_BUFFERS(base::span(data, size));
++      out.assign(view.begin(), view.end());
++    }
++    return out;
++  };
++  const auto text = [](const char* value) {
++    return value ? std::string(value) : std::string();
++  };
++  for (const cef_remote_webauthn_credential_t& item : items) {
++    content::RemoteWebAuthnCredential& credential = out.emplace_back();
++    credential.credential_id =
++        bytes(item.credential_id, item.credential_id_size);
++    credential.user_id = bytes(item.user_id, item.user_id_size);
++    credential.user_name = text(item.user_name);
++    credential.user_display_name = text(item.user_display_name);
++    credential.authenticator_name = text(item.authenticator_name);
++  }
++  return out;
++}
++
++void InstallWebAuthnAutofillHandler(cef_remote_webauthn_query_fn query,
++                                    cef_remote_webauthn_offer_fn offer,
++                                    void* context) {
++  if (!query || !offer) {
++    content::SetRemoteWebAuthnAutofillHandler({}, {});
++    return;
++  }
++  content::SetRemoteWebAuthnAutofillHandler(
++      base::BindRepeating(
++          [](cef_remote_webauthn_query_fn callback, void* context,
++             uint64_t query_id, std::string rp_id) {
++            callback(context, query_id, rp_id.c_str());
++          },
++          query, context),
++      base::BindRepeating(
++          [](cef_remote_webauthn_offer_fn callback, void* context,
++             uint64_t offer_id, content::GlobalRenderFrameHostId frame_id,
++             std::string rp_id,
++             std::vector<content::RemoteWebAuthnCredential> credentials) {
++            CefRefPtr<CefBrowserHostBase> browser =
++                CefBrowserHostBase::GetBrowserForGlobalId(frame_id);
++            const int browser_id = browser ? browser->GetIdentifier() : 0;
++            std::vector<cef_remote_webauthn_credential_t> raw;
++            raw.reserve(credentials.size());
++            for (const content::RemoteWebAuthnCredential& credential :
++                 credentials) {
++              raw.push_back({
++                  credential.credential_id.data(),
++                  credential.credential_id.size(),
++                  credential.user_id.data(),
++                  credential.user_id.size(),
++                  credential.user_name.c_str(),
++                  credential.user_display_name.c_str(),
++                  credential.authenticator_name.c_str(),
++              });
++            }
++            callback(context, offer_id, browser_id, rp_id.c_str(),
++                     raw.data(), raw.size());
++          },
++          offer, context));
 +}
 +
 +}  // namespace
@@ -254,6 +332,71 @@ index 000000000..740733cf0
 +  return 0;
 +}
 +
++int cef_remote_webauthn_set_autofill_handler(
++    cef_remote_webauthn_query_fn query,
++    cef_remote_webauthn_offer_fn offer,
++    void* context) {
++  if (!content::IsRemoteWebAuthnEnabled() || !UIThreadRunning() ||
++      !content::BrowserThread::CurrentlyOn(content::BrowserThread::UI)) {
++    return CEF_REMOTE_DEVICE_DISABLED;
++  }
++  InstallWebAuthnAutofillHandler(query, offer, context);
++  return 0;
++}
++
++int cef_remote_webauthn_respond_credentials(
++    uint64_t query_id,
++    const cef_remote_webauthn_credential_t* credentials,
++    size_t count) {
++  if (!content::IsRemoteWebAuthnEnabled() || !UIThreadRunning()) {
++    return CEF_REMOTE_DEVICE_DISABLED;
++  }
++  if (!credentials && count > 0) {
++    return CEF_REMOTE_DEVICE_INVALID;
++  }
++  std::vector<content::RemoteWebAuthnCredential> list =
++      ToCredentials(credentials, count);
++  if (content::BrowserThread::CurrentlyOn(content::BrowserThread::UI)) {
++    return content::RespondToRemoteWebAuthnCredentialQuery(query_id,
++                                                           std::move(list))
++               ? 0
++               : CEF_REMOTE_DEVICE_UNKNOWN;
++  }
++  content::GetUIThreadTaskRunner({})->PostTask(
++      FROM_HERE,
++      base::BindOnce(
++          base::IgnoreResult(&content::RespondToRemoteWebAuthnCredentialQuery),
++          query_id, std::move(list)));
++  return 0;
++}
++
++int cef_remote_webauthn_select_credential(uint64_t offer_id,
++                                          const uint8_t* credential_id,
++                                          size_t size) {
++  if (!content::IsRemoteWebAuthnEnabled() || !UIThreadRunning()) {
++    return CEF_REMOTE_DEVICE_DISABLED;
++  }
++  if (!credential_id || size == 0) {
++    return CEF_REMOTE_DEVICE_INVALID;
++  }
++  // SAFETY: the caller provides `size` readable bytes at `credential_id`.
++  const auto view = UNSAFE_BUFFERS(base::span(credential_id, size));
++  std::vector<uint8_t> id(view.begin(), view.end());
++  if (content::BrowserThread::CurrentlyOn(content::BrowserThread::UI)) {
++    return content::SelectRemoteWebAuthnCredential(offer_id, id)
++               ? 0
++               : CEF_REMOTE_DEVICE_UNKNOWN;
++  }
++  content::GetUIThreadTaskRunner({})->PostTask(
++      FROM_HERE,
++      base::BindOnce(
++          [](uint64_t offer_id, std::vector<uint8_t> id) {
++            content::SelectRemoteWebAuthnCredential(offer_id, id);
++          },
++          offer_id, std::move(id)));
++  return 0;
++}
++
 +int cef_remote_webauthn_set_platform_available(int available) {
 +  if (!content::IsRemoteWebAuthnEnabled()) {
 +    return CEF_REMOTE_DEVICE_DISABLED;
@@ -266,10 +409,10 @@ index 000000000..740733cf0
 +}
 diff --git a/libcef/browser/remote_devices.h b/libcef/browser/remote_devices.h
 new file mode 100644
-index 000000000..f35d1d33f
+index 0000000000..5c188dadec
 --- /dev/null
 +++ b/libcef/browser/remote_devices.h
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,192 @@
 +// Copyright (c) 2026 The Chromium Embedded Framework Authors. All rights
 +// reserved. Use of this source code is governed by a BSD-style license that
 +// can be found in the LICENSE file.
@@ -396,6 +539,68 @@ index 000000000..f35d1d33f
 +// Sets whether pages see a user-verifying platform authenticator. Callable
 +// from any thread; returns 0 or a negative error.
 +CEF_EXPORT int cef_remote_webauthn_set_platform_available(int available);
++
++// A passkey held by the remote client's platform authenticator. Pointers are
++// valid only during the call that passes the struct; strings are UTF-8 and
++// may be empty.
++typedef struct _cef_remote_webauthn_credential_t {
++  const uint8_t* credential_id;
++  size_t credential_id_size;
++  const uint8_t* user_id;
++  size_t user_id_size;
++  const char* user_name;
++  const char* user_display_name;
++  // Where the passkey is stored, such as "Windows Hello".
++  const char* authenticator_name;
++} cef_remote_webauthn_credential_t;
++
++// Asks on the browser UI thread for the remote client's passkeys for |rp_id|,
++// for passkey autofill. Answer with cef_remote_webauthn_respond_credentials.
++typedef void (*cef_remote_webauthn_query_fn)(void* context,
++                                             uint64_t query_id,
++                                             const char* rp_id);
++// Offers |count| passkeys on the browser UI thread for a pending autofill
++// sign-in (a conditional get()) in the browser |browser_id|, or 0 when the
++// frame has no browser. Pass the one the user picks to
++// cef_remote_webauthn_select_credential. The same |offer_id| with |count| 0
++// withdraws the offer.
++typedef void (*cef_remote_webauthn_offer_fn)(
++    void* context,
++    uint64_t offer_id,
++    int browser_id,
++    const char* rp_id,
++    const cef_remote_webauthn_credential_t* credentials,
++    size_t count);
++
++// Installs passkey autofill on the browser UI thread, or removes it when
++// either callback is null. Without it, autofill sign-ins stay pending without
++// offers. PublicKeyCredential.isConditionalMediationAvailable() reports the
++// platform availability set with cef_remote_webauthn_set_platform_available.
++// |context| must stay valid until the callbacks are replaced. Returns 0 or
++// CEF_REMOTE_DEVICE_DISABLED.
++CEF_EXPORT int cef_remote_webauthn_set_autofill_handler(
++    cef_remote_webauthn_query_fn query,
++    cef_remote_webauthn_offer_fn offer,
++    void* context);
++
++// Answers |query_id| with |count| passkeys, none when the client cannot list
++// them. Callable from any thread; returns 0, or CEF_REMOTE_DEVICE_UNKNOWN when
++// called on the UI thread for an unknown query.
++CEF_EXPORT int cef_remote_webauthn_respond_credentials(
++    uint64_t query_id,
++    const cef_remote_webauthn_credential_t* credentials,
++    size_t count);
++
++// Signs in with the offered passkey |credential_id| of |offer_id|: its request
++// then arrives through the cef_remote_webauthn_set_handler callback as a
++// GetAssertion for that credential, and the offer ends without a withdrawal.
++// Callable from any thread; returns 0, or
++// CEF_REMOTE_DEVICE_UNKNOWN when called on the UI thread for a withdrawn offer
++// or a credential it does not hold.
++CEF_EXPORT int cef_remote_webauthn_select_credential(
++    uint64_t offer_id,
++    const uint8_t* credential_id,
++    size_t size);
 +
 +}  // extern "C"
 +
