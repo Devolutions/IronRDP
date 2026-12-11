@@ -6,18 +6,17 @@ use ironrdp_graphics::diff::{Rect, find_different_rects_sub};
 use ironrdp_pdu::codecs::rfx::Quant;
 use ironrdp_pdu::encode_vec;
 use ironrdp_pdu::fast_path::UpdateCode;
-use ironrdp_pdu::geometry::ExclusiveRectangle;
+use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
 use ironrdp_pdu::pointer::{
     CachedPointerAttribute, ColorPointerAttribute, LargePointerAttribute, Point16, PointerAttribute,
     PointerPositionAttribute,
 };
 use ironrdp_pdu::rdp::capability_sets::{CmdFlags, EntropyBits, LargePointerSupportFlags};
 use ironrdp_pdu::surface_commands::{ExtendedBitmapDataPdu, SurfaceBitsPdu, SurfaceCommand};
+use ironrdp_server_session::UpdateFragmenter;
 use tracing::{debug, warn};
 
 use self::bitmap::BitmapEncoder;
-#[cfg_attr(feature = "__test", visibility::make(pub))]
-pub(crate) use self::fast_path::MAX_FASTPATH_UPDATE_SIZE;
 use self::rfx::RfxEncoder;
 use super::BitmapUpdate;
 use crate::error::{ServerError, ServerErrorExt as _, ServerResult, ServerResultExt as _};
@@ -25,13 +24,11 @@ use crate::macros::time_warn;
 use crate::{ColorPointer, DisplayUpdate, Framebuffer, LargePointer, RGBAPointer};
 
 mod bitmap;
-mod fast_path;
 mod pointer_mask;
 #[cfg(feature = "qoiz")]
 pub(crate) mod qoiz;
 pub(crate) mod rfx;
 
-pub(crate) use fast_path::*;
 use ironrdp_graphics::rdp6::BitmapEncodeError;
 
 #[cfg_attr(any(feature = "__test", feature = "__bench"), visibility::make(pub))]
@@ -113,6 +110,8 @@ impl Default for UpdateEncoderCodecs {
 pub(crate) struct UpdateEncoder {
     desktop_size: DesktopSize,
     framebuffer: Option<Framebuffer>,
+    /// Whether the client may show something newer than `framebuffer`, drawn by another path.
+    framebuffer_outdated: bool,
     bitmap_updater: Option<BitmapUpdater>,
     /// Negotiated MultifragmentUpdate reassembly buffer size. Used to split
     /// oversized bitmaps into strips that fit within the limit when sent as
@@ -192,6 +191,7 @@ impl UpdateEncoder {
         Ok(Self {
             desktop_size,
             framebuffer: None,
+            framebuffer_outdated: false,
             bitmap_updater: Some(bitmap_updater),
             max_request_size: usize::try_from(max_request_size)
                 .map_err(|e| ServerError::custom("max_request_size", e))?,
@@ -271,6 +271,54 @@ impl UpdateEncoder {
             encoder: self,
             state: State::Start(update),
         }
+    }
+
+    /// Encodes `area` again from the desktop this encoder keeps, as the client was last sent it.
+    ///
+    /// The encoder keeps the desktop from the latest bitmap update that covers all of it, with every later update
+    /// applied.
+    /// Before such an update it holds no pixels, and the iterator yields nothing.
+    /// It also yields nothing from [`Self::mark_framebuffer_outdated`] until another such update.
+    pub(crate) fn redraw(&mut self, area: &InclusiveRectangle) -> EncoderIter<'_> {
+        let state = match self
+            .framebuffer
+            .as_ref()
+            .filter(|_| !self.framebuffer_outdated)
+            .and_then(|framebuffer| framebuffer.copy_area(area))
+        {
+            // The area comes from the kept desktop, so comparing it with that would leave nothing to send.
+            Some(bitmap) => State::BitmapDiffs {
+                diffs: self.split_diff(Rect {
+                    x: 0,
+                    y: 0,
+                    width: bitmap.width.get().into(),
+                    height: bitmap.height.get().into(),
+                }),
+                bitmap,
+                pos: 0,
+            },
+            None => State::Ended,
+        };
+        EncoderIter { encoder: self, state }
+    }
+
+    /// Records that the client may show something newer than the desktop this encoder keeps.
+    ///
+    /// Updates are still compared with that desktop.
+    pub(crate) fn mark_framebuffer_outdated(&mut self) {
+        self.framebuffer_outdated = true;
+    }
+
+    /// Whether [`Self::redraw`] has a desktop to encode from.
+    pub(crate) fn can_redraw(&self) -> bool {
+        self.framebuffer.is_some() && !self.framebuffer_outdated
+    }
+
+    /// Drops the desktop this encoder keeps.
+    ///
+    /// Until an update covers the whole desktop again, updates are sent as they are instead of compared with it.
+    pub(crate) fn discard_framebuffer(&mut self) {
+        self.framebuffer = None;
     }
 
     pub(crate) fn set_desktop_size(&mut self, size: DesktopSize) {
@@ -501,7 +549,10 @@ impl UpdateEncoder {
             && bitmap.height.get() == self.desktop_size.height
         {
             match bitmap.try_into() {
-                Ok(framebuffer) => self.framebuffer = Some(framebuffer),
+                Ok(framebuffer) => {
+                    self.framebuffer = Some(framebuffer);
+                    self.framebuffer_outdated = false;
+                }
                 Err(err) => warn!("Failed to convert bitmap to framebuffer: {}", err),
             }
         } else if let Some(fb) = self.framebuffer.as_mut() {
@@ -669,7 +720,7 @@ impl EncoderIter<'_> {
                         }
                         UpdateEncoder::cached_pointer(idx)
                     }
-                    DisplayUpdate::Resize(_) => return None,
+                    DisplayUpdate::Resize(_) | DisplayUpdate::GraphicsResize(_) => return None,
                 },
                 State::BitmapDiffs { diffs, bitmap, pos } => {
                     let Some(rect) = diffs.get(pos) else {
@@ -750,7 +801,7 @@ impl EncoderIter<'_> {
             // pointer shape. Never send a fragmented update that could overflow the
             // client's negotiated reassembly buffer, even if encoding expands it.
             let update = match res {
-                Ok(update) if encoder.max_request_size < update.data.len() => update,
+                Ok(update) if encoder.max_request_size < update.data_len() => update,
                 res => return Some(res),
             };
             // A pointer update is dropped, like one over the negotiated pointer size: the
@@ -758,7 +809,7 @@ impl EncoderIter<'_> {
             // client's screen wrong, so that ends the update stream instead.
             if pointer {
                 debug!(
-                    len = update.data.len(),
+                    len = update.data_len(),
                     max_request_size = encoder.max_request_size,
                     "Dropping pointer update: encoded update exceeds negotiated maximum"
                 );
@@ -768,7 +819,7 @@ impl EncoderIter<'_> {
                 "fast-path update",
                 format!(
                     "encoded update of {} bytes exceeds negotiated maximum of {} bytes",
-                    update.data.len(),
+                    update.data_len(),
                     encoder.max_request_size
                 ),
             )));

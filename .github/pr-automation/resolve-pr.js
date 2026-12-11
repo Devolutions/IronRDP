@@ -118,7 +118,7 @@ async function resolvePr({ github, context, inputs = {} }) {
   if (!pr) return noResult("pull request is stale", route);
   if (pr.state !== "open") return noResult("pull request is closed", route, pr, observedCiRun);
   if (pr.draft && !force) return noResult("pull request is draft", route, pr, observedCiRun);
-  // Dependabot owns dependency and language labels, while devolutionsbot opens release-plz PRs.
+  // Dependabot owns dependency and language labels, and devolutionsbot opens its own automated pull requests.
   // This automation must not mutate either kind of automated pull request.
   const authorLogin = pr.user?.login || "";
   const authorIsBot = pr.user?.type === "Bot" || /\[bot\]$/i.test(authorLogin) ||

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use bytes::{Bytes, BytesMut};
 use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
 use ironrdp_graphics::diff;
+use ironrdp_pdu::geometry::{InclusiveRectangle, Rectangle as _};
 use ironrdp_pdu::pointer::PointerPositionAttribute;
 use tracing::{debug, warn};
 
@@ -24,7 +25,27 @@ pub use ironrdp_graphics::image_processing::PixelFormat;
 ///
 #[derive(Debug, Clone)]
 pub enum DisplayUpdate {
+    /// Resizes the desktop with a Deactivation-Reactivation Sequence ([MS-RDPBCGR 1.3.1.3]), after which the server
+    /// asks [`RdpServerDisplay::updates`] for a new display session.
+    ///
+    /// Use [`Self::GraphicsResize`] instead while the graphics pipeline carries the desktop: [MS-RDPEDISP 1.3] has the
+    /// server restart the pipeline with its surface management commands in that case, not reactivate the connection.
+    ///
+    /// [MS-RDPBCGR 1.3.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/dfc234ce-481a-4674-9a5d-2a7bafb14432
+    /// [MS-RDPEDISP 1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedisp/bdc90b21-4b14-43bc-9c03-b7fecbfc6a1f
     Resize(DesktopSize),
+    /// Records that the display session has restarted the graphics pipeline at a new desktop size with its surface
+    /// management commands ([MS-RDPEDISP 1.3]): a Reset Graphics PDU and new surfaces ([MS-RDPEGFX 2.2.2.14]).
+    ///
+    /// The server only takes the new size for its own encoders; nothing goes to the client, and the display session
+    /// goes on. Send it only once the pipeline's Reset Graphics PDU for this size is queued.
+    ///
+    /// When the pipeline isn't ready, or its output isn't at this size, nothing would tell the client the new size, so
+    /// the server handles it as a [`Self::Resize`] instead.
+    ///
+    /// [MS-RDPEDISP 1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedisp/bdc90b21-4b14-43bc-9c03-b7fecbfc6a1f
+    /// [MS-RDPEGFX 2.2.2.14]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/60c8841c-3288-473b-82c3-340e24f51f98
+    GraphicsResize(DesktopSize),
     Bitmap(BitmapUpdate),
     PointerPosition(PointerPositionAttribute),
     ColorPointer(ColorPointer),
@@ -182,6 +203,37 @@ impl Framebuffer {
             })
             .for_each(|sub| self.update(&sub));
     }
+
+    /// A copy of the pixels in `area`, cut to the framebuffer, or `None` when `area` lies outside it.
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
+    pub(crate) fn copy_area(&self, area: &InclusiveRectangle) -> Option<BitmapUpdate> {
+        let frame = InclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: self.width.get() - 1,
+            bottom: self.height.get() - 1,
+        };
+        let area = area.intersect(&frame)?;
+        let bpp = usize::from(self.format.bytes_per_pixel());
+        let row_len = usize::from(area.width()) * bpp;
+        let mut data = Vec::with_capacity(row_len * usize::from(area.height()));
+        // `area` lies inside the frame by now, and the frame holds `height` rows of `stride` bytes, so every row slice
+        // below is in range.
+        for y in area.top..=area.bottom {
+            let start = usize::from(y) * self.stride + usize::from(area.left) * bpp;
+            data.extend_from_slice(&self.data[start..start + row_len]);
+        }
+
+        Some(BitmapUpdate {
+            x: area.left,
+            y: area.top,
+            width: NonZeroU16::new(area.width())?,
+            height: NonZeroU16::new(area.height())?,
+            format: self.format,
+            data: data.into(),
+            stride: NonZeroUsize::new(row_len)?,
+        })
+    }
 }
 
 /// Bitmap Display Update
@@ -304,6 +356,8 @@ pub struct DisplayContext {
     ///
     /// A backend can skip frame emission while it's set, so the client doesn't
     /// accumulate a backlog of frames it can't present until refocus.
+    /// When a `SuppressOutput { Some(rect) }` clears the flag, the server also draws `rect` again, through
+    /// [`RdpServerDisplay::request_redraw`] when it has no copy to draw from.
     ///
     /// **Caveat:** some clients (notably mstsc) send
     /// `SuppressOutput { desktop_rect: None }` during their connect
@@ -401,6 +455,9 @@ pub trait RdpServerDisplay: Send {
 
     /// Request an initial size for the display.
     ///
+    /// The server asks once per connection, with the desktop size of the client's first Confirm Active PDU, and not
+    /// again after a [`DisplayUpdate::Resize`]: the reactivation keeps the size the display resized to.
+    ///
     /// This method should return the negotiated display size.
     async fn request_initial_size(&mut self, client_size: DesktopSize) -> DesktopSize {
         debug!(?client_size, "Requesting initial size");
@@ -428,6 +485,23 @@ pub trait RdpServerDisplay: Send {
     /// Request a new size for the display
     fn request_layout(&mut self, layout: DisplayControlMonitorLayout) {
         debug!(?layout, "Requesting layout")
+    }
+
+    /// Request that `area` of the desktop be sent again, because the client asked and the server can't do it itself.
+    ///
+    /// The server answers a Refresh Rect PDU ([MS-RDPBCGR] 2.2.11.2) from the desktop it keeps from bitmap updates.
+    /// It does the same for a Suppress Output PDU ([MS-RDPBCGR] 2.2.11.3) that resumes display updates.
+    /// It calls this instead when it has none to answer from: while the graphics pipeline has a surface, before a
+    /// bitmap update has covered the whole desktop, and after pipeline output until another one does.
+    /// The display sends the area again the way it draws it, as a bitmap update or through its surfaces.
+    /// The default only logs, which leaves the request unanswered.
+    ///
+    /// `area` bounds every area a Refresh Rect PDU lists, or is the desktop rectangle a Suppress Output PDU gives.
+    /// It's in desktop coordinates and can reach past the desktop.
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+    fn request_redraw(&mut self, area: InclusiveRectangle) {
+        debug!(?area, "Requesting redraw")
     }
 
     /// The maximum number of monitors this display will honor in a client's

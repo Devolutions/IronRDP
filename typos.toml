@@ -41,6 +41,10 @@ Peristence = "Peristence"
 NIN = "NIN"
 
 [default.extend-identifiers]
+# RA_ERROR_CODE value from MS-RA 2.2.2.
+MISMATCH_PARMS = "MISMATCH_PARMS"
+# Field of the Remote Assistance connection string 1, from MS-RAI 2.2.1.
+protocolSpecificParms = "protocolSpecificParms"
 # COM FORMATETC target-device field.
 ptd = "ptd"
 # Retransmission timeout, the RFC 6298 term used by the RDP-UDP state machine.

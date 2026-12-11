@@ -688,6 +688,8 @@ bitflags! {
 pub struct CodecId(u8);
 
 pub const CODEC_ID_NONE: CodecId = CodecId(0);
+/// The ID FreeRDP also assigns to NSCodec.
+pub const CODEC_ID_NSCODEC: CodecId = CodecId(1);
 pub const CODEC_ID_REMOTEFX: CodecId = CodecId(3);
 pub const CODEC_ID_QOI: CodecId = CodecId(0x0A);
 pub const CODEC_ID_QOIZ: CodecId = CodecId(0x0B);
@@ -696,6 +698,7 @@ impl Debug for CodecId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = match self.0 {
             0 => "None",
+            1 => "NSCodec",
             3 => "RemoteFx",
             0x0A => "QOI",
             0x0B => "QOIZ",
@@ -709,6 +712,7 @@ impl CodecId {
     pub const fn from_u8(value: u8) -> Option<Self> {
         match value {
             0 => Some(CODEC_ID_NONE),
+            1 => Some(CODEC_ID_NSCODEC),
             3 => Some(CODEC_ID_REMOTEFX),
             0x0A => Some(CODEC_ID_QOI),
             0x0B => Some(CODEC_ID_QOIZ),
@@ -753,6 +757,7 @@ fn parse_codecs_config<'a>(codecs: &'a [&'a str]) -> Result<HashMap<&'a str, boo
 /// # List of codecs
 ///
 /// * `remotefx` (on by default)
+/// * `nscodec` (off by default)
 /// * `qoi` (on by default, when feature "qoi")
 /// * `qoiz` (on by default, when feature "qoiz")
 ///
@@ -765,6 +770,7 @@ pub fn client_codecs_capabilities(config: &[&str]) -> Result<BitmapCodecs, Strin
         return Err(r#"
 List of codecs:
 - `remotefx` (on by default)
+- `nscodec` (off by default)
 - `qoi` (on by default, when feature "qoi")
 - `qoiz` (on by default, when feature "qoiz")
 "#
@@ -784,6 +790,19 @@ List of codecs:
                     entropy_bits: EntropyBits::Rlgr3,
                 }])),
             })),
+        });
+    }
+
+    // Off by default, so enabling it does not change what a server that supports both codecs picks.
+    // The properties are FreeRDP's defaults.
+    if config.remove("nscodec").unwrap_or(false) {
+        codecs.push(Codec {
+            id: CODEC_ID_NSCODEC.0,
+            property: CodecProperty::NsCodec(NsCodec {
+                is_dynamic_fidelity_allowed: true,
+                is_subsampling_allowed: true,
+                color_loss_level: 3,
+            }),
         });
     }
 

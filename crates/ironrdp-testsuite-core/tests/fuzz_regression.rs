@@ -107,10 +107,39 @@ fn check_egfx_surface_state() {
     check!(egfx_surface_state);
 }
 
+// oracle: spec crates/ironrdp-fuzzing/src/oracles/mod.rs §nscodec_decode (no panic, four bytes per pixel on success; hand-built coverage seeds for a raw 2x2 stream and a subsampled 3x3 stream, not crash reproductions)
+#[test]
+fn check_nscodec_decode() {
+    check!(nscodec_decode);
+}
+
+// The seed is a hand-built message packing a Filter-Updated and an Application-Removed order, not a crash reproduction.
+// oracle: property round-trip (every decoded order encodes and decodes back to an equal order); property (decoding
+// never panics)
+#[test]
+fn check_encomsp_decode() {
+    check!(encomsp_decode);
+}
+
+// The seed is a hand-built first-type invitation, not a crash reproduction.
+// oracle: property (decoding, invitation parsing, expert blob parsing and PassStub decryption never panic)
+#[test]
+fn check_remdesk_decode() {
+    check!(remdesk_decode);
+}
+
 // oracle: spec crates/ironrdp-fuzzing/src/oracles/mod.rs §rdpsnd_codec_decode (no panic for any accepted format; seeds built from the FFmpeg vectors in crates/ironrdp-testsuite-core/test_data/audio)
 #[test]
 fn check_rdpsnd_codec_decode() {
     check!(rdpsnd_codec_decode);
+}
+
+// The seeds are hand-built Orders updates holding an OpaqueRect and a Switch Surface order, not crash reproductions.
+// The check is that decoding an update twice with one decoder never panics.
+// oracle: spec MS-RDPEGDI §2.2.2.1 and §2.2.2.2 (the slow-path and fast-path Orders update framing the seeds use)
+#[test]
+fn check_drawing_orders_decode() {
+    check!(drawing_orders_decode);
 }
 
 #[test]

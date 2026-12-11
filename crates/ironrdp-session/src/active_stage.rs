@@ -19,6 +19,7 @@ use ironrdp_pdu::rdp::client_info::CompressionType;
 use ironrdp_pdu::rdp::headers::ShareDataPdu;
 use ironrdp_pdu::rdp::multitransport::{MultitransportRequestPdu, MultitransportResponsePdu};
 use ironrdp_pdu::rdp::refresh_rectangle::RefreshRectanglePdu;
+use ironrdp_pdu::rdp::server_notifications::{KeyboardIndicators, PlaySoundPdu, SetKeyboardImeStatusPdu, StatusCode};
 use ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu;
 use ironrdp_pdu::rdp::session_info::{LogonErrorsInfo, ServerAutoReconnect};
 use ironrdp_pdu::rdp::suppress_output::SuppressOutputPdu;
@@ -29,7 +30,7 @@ use ironrdp_pdu::window::{
 use ironrdp_pdu::{Action, mcs};
 use ironrdp_rdpei::RdpeiClient;
 use ironrdp_svc::{StaticChannelSet, SvcMessage, SvcProcessor, SvcProcessorMessages};
-use tracing::{debug, warn};
+use tracing::{debug, trace, warn};
 
 use crate::fast_path::UpdateKind;
 use crate::image::DecodedImage;
@@ -340,6 +341,14 @@ impl ActiveStage {
         processor_updates: Vec<UpdateKind>,
         stage_outputs: &mut Vec<ActiveStageOutput>,
     ) -> SessionResult<()> {
+        let rendered_windowing_orders = self.fast_path_processor.take_windowing_orders();
+        if !rendered_windowing_orders.is_empty() {
+            if let Some(windowing_orders) =
+                forward_windowing_orders(self.window_support_level, rendered_windowing_orders)?
+            {
+                stage_outputs.push(ActiveStageOutput::WindowingOrders(windowing_orders));
+            }
+        }
         for update in processor_updates {
             match update {
                 UpdateKind::None => {}
@@ -461,9 +470,18 @@ impl ActiveStage {
         self.enable_server_pointer = enable_server_pointer;
     }
 
+    /// Starts rendering MS-RDPEGDI drawing orders into the image, or stops with `None`.
+    ///
+    /// Enable it when the connector advertised drawing orders (`BitmapConfig::drawing_orders`), and again after each
+    /// Deactivation-Reactivation Sequence: every call starts with empty caches.
+    /// Without it, Orders updates only yield their RemoteApp windowing orders.
+    pub fn set_drawing_orders(&mut self, config: Option<crate::DrawingOrdersConfig>) {
+        self.fast_path_processor.set_drawing_orders(config);
+    }
+
     /// Sets Window List support for the current activation.
     ///
-    /// `None` preserves desktop-session behavior by ignoring drawing orders.
+    /// `None` preserves desktop-session behavior by ignoring windowing orders.
     pub fn set_window_support_level(&mut self, window_support_level: Option<WindowSupportLevel>) {
         self.window_support_level = window_support_level;
     }
@@ -472,6 +490,8 @@ impl ActiveStage {
     ///
     /// The shared bulk decompression history is retained. The server signals any history reset
     /// with the PACKET_FLUSHED and PACKET_AT_FRONT compression flags, which are applied per update.
+    ///
+    /// Drawing orders stop rendering; call [`ActiveStage::set_drawing_orders`] again.
     ///
     /// Returns `false` without changing the active stage when the negotiated static virtual
     /// channel chunk size is invalid.
@@ -1038,10 +1058,10 @@ pub enum ActiveStageOutput {
     /// The orders come from one slow-path or Fast-Path Orders update, in wire order,
     /// and are only forwarded when window support was negotiated.
     ///
-    /// An update that also carries other drawing orders is decoded only up to the first
-    /// of them: their framing depends on drawing-order state this client does not keep,
-    /// and it advertises no drawing-order support that would make a server send them.
-    /// Such an update is logged as a warning.
+    /// Other drawing orders in the same update are rendered into the session image when
+    /// [`ActiveStage::set_drawing_orders`] enabled them.
+    /// Otherwise the update is decoded only up to the first of them, since their framing depends
+    /// on drawing-order state that is then not kept, and the update is logged as a warning.
     ///
     /// [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp
     WindowingOrders(Vec<WindowingOrder>),
@@ -1112,6 +1132,29 @@ pub enum ActiveStageOutput {
     /// The consumer should close the connection and reconnect to the target it describes, as for
     /// `ConnectionOutcome::Redirected` during the connection sequence.
     ServerRedirection(Box<ServerRedirectionPdu>),
+    /// The toggle keys that are on in the session, from a Set Keyboard Indicators PDU
+    /// ([\[MS-RDPBCGR\] 2.2.8.2.1.1]).
+    ///
+    /// A client that mirrors the remote lock keys can update its local keyboard LEDs or toggle
+    /// state from it.
+    ///
+    /// [\[MS-RDPBCGR\] 2.2.8.2.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/0d335d85-0bb7-4694-a58d-8ddefb447dab
+    KeyboardIndicators(KeyboardIndicators),
+    /// The state of the session's Input Method Editor, from a Set Keyboard IME Status PDU
+    /// ([\[MS-RDPBCGR\] 2.2.8.2.2.1]).
+    ///
+    /// [\[MS-RDPBCGR\] 2.2.8.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/969d80fd-7ae0-4123-89a5-b5e53204d0df
+    KeyboardImeStatus(SetKeyboardImeStatusPdu),
+    /// The server asks the client to beep, with a Play Sound PDU ([\[MS-RDPBCGR\] 2.2.9.1.1.5.1]).
+    ///
+    /// [\[MS-RDPBCGR\] 2.2.9.1.1.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/4c1683b2-3a92-4319-8f7e-2318b3546c02
+    PlaySound(PlaySoundPdu),
+    /// Progress of a broker preparing the session, from a Status Info PDU ([\[MS-RDPBCGR\] 2.2.5.2]).
+    ///
+    /// [`StatusCode::description`] gives a short text for the known codes.
+    ///
+    /// [\[MS-RDPBCGR\] 2.2.5.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/21cda270-0923-4302-898a-1b89f4c4904d
+    ServerStatus(StatusCode),
 }
 
 impl TryFrom<x224::ProcessorOutput> for ActiveStageOutput {
@@ -1142,6 +1185,10 @@ impl TryFrom<x224::ProcessorOutput> for ActiveStageOutput {
             x224::ProcessorOutput::AutoReconnectFailed => Ok(Self::AutoReconnectFailed),
             x224::ProcessorOutput::MonitorLayout(monitors) => Ok(Self::MonitorLayout(monitors)),
             x224::ProcessorOutput::ServerRedirection(redirection) => Ok(Self::ServerRedirection(redirection)),
+            x224::ProcessorOutput::KeyboardIndicators(indicators) => Ok(Self::KeyboardIndicators(indicators)),
+            x224::ProcessorOutput::KeyboardImeStatus(status) => Ok(Self::KeyboardImeStatus(status)),
+            x224::ProcessorOutput::PlaySound(sound) => Ok(Self::PlaySound(sound)),
+            x224::ProcessorOutput::ServerStatus(status) => Ok(Self::ServerStatus(status)),
             // GraphicsUpdate and PointerUpdate are consumed in ActiveStage::process()
             // before reaching this conversion.
             x224::ProcessorOutput::GraphicsUpdate(_) | x224::ProcessorOutput::PointerUpdate(_) => Err(
@@ -1194,6 +1241,10 @@ fn process_slow_path_graphics(
                 .map(|updates| (updates, None))
         }
         GraphicsUpdateType::Orders => {
+            // With drawing orders on, the windowing orders are forwarded by `push_processor_updates`.
+            if let Some(updates) = fast_path_processor.process_slow_path_orders(image, &mut src)? {
+                return Ok((updates, None));
+            }
             let Some(window_support_level) = window_support_level else {
                 return Ok((Vec::new(), None));
             };
@@ -1226,6 +1277,28 @@ fn process_fast_path_windowing_orders(
     let orders = try_decode_fast_path_windowing_orders(&mut src).map_err(SessionError::decode)?;
     validate_windowing_orders_support(&orders, window_support_level)?;
     Ok(Some(orders.orders))
+}
+
+/// Checks windowing orders decoded along with drawing orders against the negotiated support.
+///
+/// Returns `None`, dropping them, when Window List support was not negotiated.
+fn forward_windowing_orders(
+    window_support_level: Option<WindowSupportLevel>,
+    orders: Vec<WindowingOrder>,
+) -> SessionResult<Option<Vec<WindowingOrder>>> {
+    let Some(window_support_level) = window_support_level else {
+        trace!(
+            count = orders.len(),
+            "Dropping windowing orders without negotiated Window List support"
+        );
+        return Ok(None);
+    };
+    let update = WindowingOrdersUpdate {
+        orders,
+        contains_non_window_orders: false,
+    };
+    validate_windowing_orders_support(&update, window_support_level)?;
+    Ok(Some(update.orders))
 }
 
 fn validate_windowing_orders_support(

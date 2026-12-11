@@ -12,6 +12,7 @@
 //! Cargo will run all tests from a single binary in parallel, but
 //! binaries themselves are run sequentially.
 
+mod assistance;
 mod bulk;
 mod cfg;
 mod clipboard;
@@ -30,6 +31,7 @@ mod pcb;
 mod pdu;
 mod propertyset;
 mod qoiz;
+mod rail;
 mod rdcleanpath;
 mod rdpadrv;
 mod rdpdr;
@@ -51,6 +53,7 @@ mod rdpewa;
 mod rdpsnd;
 mod server;
 mod server_name;
+mod server_session;
 mod session;
 mod str_types;
 mod svc;

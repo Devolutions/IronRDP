@@ -22,6 +22,43 @@ Otherwise, you can run `npm install` targeting the `dist/` folder directly.
 
 Import the `iron-remote-desktop-rdp.umd.cjs` from `node_modules/` folder.
 
+## Credentials
+
+`credentialsCallback(callback)` is the only way to pass the RDP account credentials.
+The session ignores `withUsername`, `withPassword`, and `withServerDomain`.
+The callback runs once, before the connection opens, and returns `{ username, password, domain, kdcProxyUrl }` or a promise of it; `domain` and `kdcProxyUrl` are optional.
+Rejecting the promise ends the connection, for example when the user dismisses a login dialog.
+An empty `username` or `password` ends the connection as a logon failure, and an empty `domain` or `kdcProxyUrl` counts as left out.
+
+```ts
+import { ConfigBuilder } from '@devolutions/iron-remote-desktop';
+import { credentialsCallback } from '@devolutions/iron-remote-desktop-rdp';
+
+const config = new ConfigBuilder()
+  .withDestination('host.example.test:3389')
+  .withProxyAddress('wss://example.test/rdp')
+  .withAuthToken('token')
+  .withExtension(credentialsCallback(() => showLoginDialog()))
+  .build();
+```
+
+Split a `DOMAIN\user` entry into `username` and `domain` before returning it.
+Without CredSSP the session sends both as given in the Client Info PDU, so a qualified `username` would reach the server unsplit.
+
+For Kerberos through a KDC proxy, the callback also returns `kdcProxyUrl`; there is no other way to pass it.
+A proxy that authorizes a single realm can be set up in the callback, once the user has entered the domain.
+
+Which credentials the session needs depends on the security protocols it offers:
+
+| Configuration                                                                            | Credentials                                                                                     |
+| ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| CredSSP offered (the default)                                                            | `credentialsCallback` is required; without it, `connect()` fails before opening the connection. |
+| `entraAssertion`                                                                         | None; the server takes the user from the access token. Setting a callback as well is an error.  |
+| No CredSSP (`enableCredssp(false)` or `enableStandardRdpSecurity(true)`) with a callback | Sent in the Client Info PDU, and the server logs on with them.                                  |
+| No CredSSP without a callback                                                            | None; the user signs in on the Windows logon screen.                                            |
+
+The requirement depends on what the session offers, not on what the server picks: to let the user sign in on the Windows logon screen of a server without Network Level Authentication, call `enableCredssp(false)`.
+
 ## Standard RDP Security
 
 `enableStandardRdpSecurity(true)` opts into `PROTOCOL_RDP` with
@@ -142,6 +179,29 @@ Held frames are discarded when the stream stops or restarts, so a new stream nev
 Before encoding an H.264 frame, ask `session.invokeExtension(cameraWanted())` how many frames to encode: the pending requests no held frame answers, plus one held ready for the next request, so it goes out without an encode in the round trip.
 
 [MS-RDPECAM §2.2.3.13 Sample Request]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpecam/
+
+## RemoteApp
+
+Register `remoteApp({ program, arguments, workingDirectory })` before connecting to start the session in RemoteApp mode ([MS-RDPERP]).
+The server runs only the programs it is asked for, and the canvas shows their windows at their places on the server's desktop, over black.
+`program` is a path, or `||alias` for a program the server publishes under that alias; `arguments` and `workingDirectory` are optional.
+A server that does not support RemoteApp refuses the session, and an invalid value fails `connect`.
+
+A minimized window is not drawn and has no way back on its own.
+Register `railWindowsCallback(callback)` to receive the windows a taskbar would show whenever they change, and act on one with `session.invokeExtension(railWindowCommand(id, command))`, where `command` is `'activate'`, `'restore'`, `'minimize'`, `'maximize'` or `'close'`.
+
+| Field    | Meaning                                                  |
+| -------- | -------------------------------------------------------- |
+| `id`     | The server's window ID, which `railWindowCommand` takes. |
+| `title`  | The window's title.                                      |
+| `state`  | `'normal'`, `'minimized'` or `'maximized'`.              |
+| `active` | Whether the window is the server's active window.        |
+
+`session.invokeExtension(railExecute(app))` starts another program in the session.
+Register `railExecuteResultCallback(callback)` to receive the server's answer to each launch, `{ program, result, code }`: `result` is `'ok'`, `'hookNotLoaded'`, `'decodeFailed'`, `'notInAllowList'`, `'fileNotFound'`, `'fail'` or `'sessionLocked'` ([MS-RDPERP §2.2.2.3.2 Server Execute Result PDU]), and `code` the server's raw result.
+
+[MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/
+[MS-RDPERP §2.2.2.3.2 Server Execute Result PDU]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/
 
 ## Virtual Printer
 

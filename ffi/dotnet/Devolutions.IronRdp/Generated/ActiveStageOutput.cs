@@ -89,6 +89,84 @@ public partial class ActiveStageOutput: IDisposable
     }
 
     /// <exception cref="IronRdpException"></exception>
+    public uint ImeConversionMode
+    {
+        get
+        {
+            unsafe
+            {
+                BorrowLease<Raw.ActiveStageOutput>? selfLease = null;
+                try
+                {
+                    selfLease = _diplomatHandle.Lease(BorrowKind.Shared);
+                    var result = Raw.ActiveStageOutput.GetImeConversionMode(selfLease!.Ptr);
+                    if (!result.IsOk)
+                    {
+                        throw new IronRdpException(new IronRdpError(result.Err));
+                    }
+                    return result.Ok;
+                }
+                finally
+                {
+                    selfLease?.Release();
+                }
+            }
+        }
+    }
+
+    /// <exception cref="IronRdpException"></exception>
+    public uint ImeState
+    {
+        get
+        {
+            unsafe
+            {
+                BorrowLease<Raw.ActiveStageOutput>? selfLease = null;
+                try
+                {
+                    selfLease = _diplomatHandle.Lease(BorrowKind.Shared);
+                    var result = Raw.ActiveStageOutput.GetImeState(selfLease!.Ptr);
+                    if (!result.IsOk)
+                    {
+                        throw new IronRdpException(new IronRdpError(result.Err));
+                    }
+                    return result.Ok;
+                }
+                finally
+                {
+                    selfLease?.Release();
+                }
+            }
+        }
+    }
+
+    /// <exception cref="IronRdpException"></exception>
+    public ushort KeyboardIndicators
+    {
+        get
+        {
+            unsafe
+            {
+                BorrowLease<Raw.ActiveStageOutput>? selfLease = null;
+                try
+                {
+                    selfLease = _diplomatHandle.Lease(BorrowKind.Shared);
+                    var result = Raw.ActiveStageOutput.GetKeyboardIndicators(selfLease!.Ptr);
+                    if (!result.IsOk)
+                    {
+                        throw new IronRdpException(new IronRdpError(result.Err));
+                    }
+                    return result.Ok;
+                }
+                finally
+                {
+                    selfLease?.Release();
+                }
+            }
+        }
+    }
+
+    /// <exception cref="IronRdpException"></exception>
     /// <returns>
     /// A <c>MonitorLayoutIterator</c> allocated on Rust side.
     /// </returns>
@@ -257,6 +335,32 @@ public partial class ActiveStageOutput: IDisposable
     }
 
     /// <exception cref="IronRdpException"></exception>
+    public uint ServerStatusCode
+    {
+        get
+        {
+            unsafe
+            {
+                BorrowLease<Raw.ActiveStageOutput>? selfLease = null;
+                try
+                {
+                    selfLease = _diplomatHandle.Lease(BorrowKind.Shared);
+                    var result = Raw.ActiveStageOutput.GetServerStatusCode(selfLease!.Ptr);
+                    if (!result.IsOk)
+                    {
+                        throw new IronRdpException(new IronRdpError(result.Err));
+                    }
+                    return result.Ok;
+                }
+                finally
+                {
+                    selfLease?.Release();
+                }
+            }
+        }
+    }
+
+    /// <exception cref="IronRdpException"></exception>
     public uint SessionId
     {
         get
@@ -268,6 +372,58 @@ public partial class ActiveStageOutput: IDisposable
                 {
                     selfLease = _diplomatHandle.Lease(BorrowKind.Shared);
                     var result = Raw.ActiveStageOutput.GetSessionId(selfLease!.Ptr);
+                    if (!result.IsOk)
+                    {
+                        throw new IronRdpException(new IronRdpError(result.Err));
+                    }
+                    return result.Ok;
+                }
+                finally
+                {
+                    selfLease?.Release();
+                }
+            }
+        }
+    }
+
+    /// <exception cref="IronRdpException"></exception>
+    public uint SoundDuration
+    {
+        get
+        {
+            unsafe
+            {
+                BorrowLease<Raw.ActiveStageOutput>? selfLease = null;
+                try
+                {
+                    selfLease = _diplomatHandle.Lease(BorrowKind.Shared);
+                    var result = Raw.ActiveStageOutput.GetSoundDuration(selfLease!.Ptr);
+                    if (!result.IsOk)
+                    {
+                        throw new IronRdpException(new IronRdpError(result.Err));
+                    }
+                    return result.Ok;
+                }
+                finally
+                {
+                    selfLease?.Release();
+                }
+            }
+        }
+    }
+
+    /// <exception cref="IronRdpException"></exception>
+    public uint SoundFrequency
+    {
+        get
+        {
+            unsafe
+            {
+                BorrowLease<Raw.ActiveStageOutput>? selfLease = null;
+                try
+                {
+                    selfLease = _diplomatHandle.Lease(BorrowKind.Shared);
+                    var result = Raw.ActiveStageOutput.GetSoundFrequency(selfLease!.Ptr);
                     if (!result.IsOk)
                     {
                         throw new IronRdpException(new IronRdpError(result.Err));

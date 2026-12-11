@@ -76,3 +76,7 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gd
 
 [lints]
 workspace = true
+
+[package.metadata.release]
+# Each release gets a GitHub Release, to which release-binaries.yml attaches prebuilt binaries.
+github-release = true

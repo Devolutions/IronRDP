@@ -90,7 +90,7 @@ async fn main() -> Result<(), anyhow::Error> {
             let Some(frag) = iter.next().await else {
                 break;
             };
-            let len = u64::try_from(frag?.data.len())?;
+            let len = u64::try_from(frag?.data_len())?;
             total_enc += len;
         }
         n_updates += 1;

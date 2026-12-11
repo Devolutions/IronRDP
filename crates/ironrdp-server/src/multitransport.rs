@@ -124,7 +124,11 @@ pub(crate) async fn accept(
             request_id: request.request_id,
             security_cookie: request.security_cookie,
         },
-        connection_config: ConnectionConfig::default(),
+        connection_config: ConnectionConfig {
+            // MS-RDPEUDP 3.1.5.1.1: a random initial sequence number.
+            initial_sequence_number: rand::random(),
+            ..ConnectionConfig::default()
+        },
         accept_timeout: UDP_ACCEPT_TIMEOUT,
     };
 

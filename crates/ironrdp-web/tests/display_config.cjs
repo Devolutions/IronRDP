@@ -48,8 +48,6 @@ beforeEach(() => {
 async function clientCore(t, extensions, desktopSize) {
     const builder = new SessionBuilder();
     t.after(() => builder.free());
-    builder.username('user').free();
-    builder.password('password').free();
     builder.destination('server:3389').free();
     builder.proxyAddress('wss://example.invalid').free();
     builder.authToken('test').free();
@@ -87,11 +85,22 @@ async function clientCore(t, extensions, desktopSize) {
     const core = frame.subarray(offset, offset + length);
     assert.equal(core.length, length);
     let monitorLayout = null;
+    const channels = [];
+    let monitorAttributes = null;
     for (let position = offset; position + 4 <= frame.length; ) {
         const type = frame.readUInt16LE(position);
         if (type < 0xc001 || 0xc00a < type) break;
         const blockLength = frame.readUInt16LE(position + 2);
         assert.ok(blockLength >= 4 && position + blockLength <= frame.length);
+        if (type === 0xc003) {
+            // oracle: spec MS-RDPBCGR §2.2.1.3.4 defines channelCount and the 12-byte CHANNEL_DEF entries.
+            const block = frame.subarray(position, position + blockLength);
+            const count = block.readUInt32LE(4);
+            assert.equal(blockLength, 8 + count * 12);
+            for (let i = 0; i < count; i++) {
+                channels.push(block.subarray(8 + i * 12, 16 + i * 12).toString('latin1').split('\0')[0]);
+            }
+        }
         if (type === 0xc005) {
             const block = frame.subarray(position, position + blockLength);
             const count = block.readUInt32LE(8);
@@ -108,6 +117,18 @@ async function clientCore(t, extensions, desktopSize) {
                 );
             }
         }
+        if (type === 0xc008) {
+            const block = frame.subarray(position, position + blockLength);
+            const size = block.readUInt32LE(8);
+            const count = block.readUInt32LE(12);
+            assert.equal(size, 20);
+            assert.equal(blockLength, 16 + count * size);
+            monitorAttributes = [];
+            for (let i = 0; i < count; i++) {
+                const start = 16 + i * size;
+                monitorAttributes.push([0, 4, 8, 12, 16].map((field) => block.readUInt32LE(start + field)));
+            }
+        }
         position += blockLength;
     }
     // oracle: spec MS-RDPBCGR §2.2.1.3.2 defines these fields and the 32-bpp flag.
@@ -118,10 +139,13 @@ async function clientCore(t, extensions, desktopSize) {
         desktopHeight: core.readUInt16LE(10),
         keyboardLayout: core.readUInt32LE(16),
         clientName: core.subarray(24, 56).toString('utf16le').split('\0')[0],
+        desktopPhysicalSize: [core.readUInt32LE(216), core.readUInt32LE(220)],
         desktopScale: core.readUInt32LE(226),
         deviceScale: core.readUInt32LE(230),
         colorDepth: wants32Bpp ? 32 : highColorDepth,
         monitorLayout,
+        channels,
+        monitorAttributes,
     };
 }
 
@@ -141,6 +165,42 @@ for (const [desktopScale, deviceScale] of [
         assert.equal(core.deviceScale, deviceScale);
     });
 }
+
+for (const [desktopSize, desktopScale, physicalSize] of [
+    [[1920, 1080], 100, [508, 286]],
+    [[2400, 1350], 125, [508, 286]],
+    [[1920, 1080], 125, [406, 229]],
+    [[2560, 1440], 150, [452, 254]],
+    [[3840, 2400], 300, [339, 212]],
+]) {
+    test(`desktop scale ${desktopScale} sends the physical size of ${desktopSize.join('x')}`, { timeout: 5000 }, async (t) => {
+        // oracle: spec MS-RDPBCGR §2.2.1.3.2 ignores a physical size outside 10 to 10,000 mm.
+        // oracle: reference Windows counts 96 pixels to the inch at 100%; the sizes are hand-derived
+        // as pixels * 25.4 / (96 * scale / 100), rounded.
+        // https://learn.microsoft.com/en-us/windows/win32/learnwin32/dpi-and-device-independent-pixels
+        const core = await clientCore(t, [['desktop_scale_factor', desktopScale]], desktopSize);
+        assert.deepEqual(core.desktopPhysicalSize, physicalSize);
+        assert.equal(core.desktopScale, desktopScale);
+    });
+}
+
+test('a monitor layout with a desktop scale sends the physical size and scale of each monitor', { timeout: 5000 }, async (t) => {
+    // oracle: spec MS-RDPBCGR §2.2.1.3.10 sends one TS_MONITOR_ATTRIBUTES (§2.2.1.3.10.1) per monitor
+    // of Client Monitor Data, in its order.
+    // oracle: reference Windows counts 96 pixels to the inch at 100%; the sizes are hand-derived
+    // as pixels * 25.4 / (96 * scale / 100), rounded.
+    const layout = [0, 0, 2879, 1619, 1, 2880, 0, 4319, 2559, 0];
+    const core = await clientCore(t, [
+        ['monitor_layout', layout],
+        ['desktop_scale_factor', 150],
+    ]);
+    assert.deepEqual(core.desktopPhysicalSize, [762, 452]);
+    // physicalWidth, physicalHeight, orientation, desktopScaleFactor, deviceScaleFactor
+    assert.deepEqual(core.monitorAttributes, [
+        [508, 286, 0, 150, 140],
+        [254, 452, 90, 150, 140],
+    ]);
+});
 
 for (const [name, invalid] of [
     ['below the range', 99],
@@ -366,3 +426,59 @@ test('an empty client name leaves the previous name unchanged', { timeout: 5000 
     ]);
     assert.equal(core.clientName, 'workstation-7');
 });
+
+test('a RemoteApp session asks for the RAIL channel', { timeout: 5000 }, async (t) => {
+    // oracle: spec MS-RDPERP §3.2.5.1.1 has the client announce the static virtual channel named RAIL (§2.2.2).
+    const core = await clientCore(t, [['remote_app', { program: '||notepad' }]]);
+    assert.ok(core.channels.map((name) => name.toUpperCase()).includes('RAIL'), `channels: ${core.channels}`);
+});
+
+test('a desktop session asks for no RAIL channel', { timeout: 5000 }, async (t) => {
+    // oracle: mutant a desktop session asking for the RAIL channel.
+    const core = await clientCore(t, []);
+    assert.ok(!core.channels.map((name) => name.toUpperCase()).includes('RAIL'), `channels: ${core.channels}`);
+});
+
+for (const [name, invalid] of [
+    ['without a program', {}],
+    ['with an empty program', { program: '' }],
+    ['with a non-string program', { program: 7 }],
+    ['that is not an object', 'notepad.exe'],
+]) {
+    test(`a RemoteApp ${name} fails the connection before asking for credentials`, { timeout: 5000 }, async (t) => {
+        // oracle: spec MS-RDPERP §2.2.2.3.1 requires ExeOrFile; a rejected value is reported, not ignored.
+        // oracle: mutant asking the user for credentials the connection then refuses for its RemoteApp program.
+        let prompts = 0;
+        const builder = new SessionBuilder();
+        t.after(() => builder.free());
+        builder
+            .extension(
+                new Extension('credentials_callback', () => {
+                    prompts += 1;
+                    return { username: 'user', password: 'password' };
+                }),
+            )
+            .free();
+        builder.destination('server:3389').free();
+        builder.proxyAddress('wss://example.invalid').free();
+        builder.authToken('test').free();
+        builder.renderCanvas(new HTMLCanvasElement()).free();
+        builder.setCursorStyleCallback(() => {}).free();
+        builder.setCursorStyleCallbackContext(null).free();
+        builder.extension(new Extension('remote_app', invalid)).free();
+
+        try {
+            await builder.connect();
+            assert.fail('expected the connection to fail');
+        } catch (error) {
+            if (typeof error.backtrace !== 'function') {
+                throw error;
+            }
+            const message = error.backtrace();
+            error.free();
+            assert.match(message, /invalid remote_app extension/);
+        }
+        assert.equal(prompts, 0);
+        assert.equal(sent.length, 0);
+    });
+}

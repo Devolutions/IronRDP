@@ -16,7 +16,9 @@ debug = 1
 [dependencies]
 ironrdp-fuzzing = { path = "../crates/ironrdp-fuzzing" }
 ironrdp-graphics = { path = "../crates/ironrdp-graphics" }
+ironrdp-pdu = { path = "../crates/ironrdp-pdu" }
 ironrdp-session = { path = "../crates/ironrdp-session" }
+ironrdp-svc = { path = "../crates/ironrdp-svc" }
 ironrdp-web-replay = { path = "../crates/ironrdp-web-replay" }
 libfuzzer-sys = "0.4"
 
@@ -234,6 +236,41 @@ bench = false
 [[bin]]
 name = "rdpsnd_codec_decode"
 path = "fuzz_targets/rdpsnd_codec_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nscodec_decode"
+path = "fuzz_targets/nscodec_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "encomsp_decode"
+path = "fuzz_targets/encomsp_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "drawing_orders_decode"
+path = "fuzz_targets/drawing_orders_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "drawing_orders_render"
+path = "fuzz_targets/drawing_orders_render.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "remdesk_decode"
+path = "fuzz_targets/remdesk_decode.rs"
 test = false
 doc = false
 bench = false

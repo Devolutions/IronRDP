@@ -19,6 +19,8 @@ use ironrdp_tokio::TokioFramed;
 use tokio::io::AsyncReadExt as _;
 use tokio::sync::oneshot;
 
+use crate::static_channel::stage;
+
 const CLIPBOARD_CHANNEL_ID: u16 = 1004;
 
 #[derive(Debug)]
@@ -119,7 +121,7 @@ async fn dispatch_and_write(
     transport: &mut TokioFramed<tokio::io::DuplexStream>,
 ) -> ServerResult<()> {
     let queue = OutboundQueue::default();
-    dispatch_static_channel_events(server, channels, &mut events, &mut QueuedWriter::new(&queue)).await?;
+    dispatch_static_channel_events(server, stage(channels), &mut events, &mut QueuedWriter::new(&queue)).await?;
     queue.finish();
     queue.write_queued(transport).await
 }

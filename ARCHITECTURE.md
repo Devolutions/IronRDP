@@ -189,6 +189,11 @@ The Windows backend lives in [`crates/ironrdp-rdpewa-native`](./crates/ironrdp-r
 Authentication-redirection dynamic channel framing, borrowed DER inner-packet codecs, portable NDR wire profiles, and an encrypted-payload backend boundary as described in MS-RDPEAR.
 The crate performs no authentication or I/O and does not enable Remote Credential Guard by itself.
 
+#### [`crates/ironrdp-assistance`](./crates/ironrdp-assistance)
+
+Remote Assistance building blocks: the session-initialization channel (`remdesk`, MS-RA) with its expert (client) and novice (server) processors, the multiparty channel (`encomsp`, MS-RDPEMC) with its client and server processors, and parsing of `.msrcincident` invitations with LHTICKET decryption and PassStub encryption (MS-RAI, following FreeRDP).
+The crate takes invitation text and passwords from its caller, has handlers judge credentials and report outcomes, and performs no I/O.
+
 #### [`crates/ironrdp-connector`](./crates/ironrdp-connector)
 
 State machines to drive an RDP connection sequence.
@@ -326,7 +331,7 @@ The extension system works as follows:
 - The backend (e.g., `iron-remote-desktop-rdp`) interprets it meaningfully.
 
 See [`web-client/iron-remote-desktop-rdp`](./web-client/iron-remote-desktop-rdp) for a concrete
-example: RDP-specific capabilities such as `preConnectionBlob`, `displayControl`, `kdcProxyUrl`,
+example: RDP-specific capabilities such as `preConnectionBlob`, `displayControl`, `credentialsCallback`,
 and `enableCredssp` are all delivered as backend extensions, not as base API surface.
 
 #### [`web-client/iron-remote-desktop-rdp`](./web-client/iron-remote-desktop-rdp)
@@ -417,6 +422,16 @@ State machines to drive an RDP connection acceptance sequence
 #### [`crates/ironrdp-server`](./crates/ironrdp-server) (@mihneabuz)
 
 Extendable skeleton for implementing custom RDP servers.
+
+#### [`crates/ironrdp-server-session`](./crates/ironrdp-server-session) (@uchouT)
+
+State machines to drive the server side of an RDP session after the connection sequence.
+
+**Architectural Invariant**: the crate does no I/O and reads no clock or random source itself.
+
+**Architectural Invariant**: the crate holds protocol state only. The transport, the write queue,
+and state that outlives a connection belong to the driver, and so do rules that only manage them.
+The driver passes in what the protocol needs to know about them, such as when a PDU was sent.
 
 #### [`crates/ironrdp-mstsgu`](./crates/ironrdp-mstsgu) (@steffengy)
 

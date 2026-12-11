@@ -202,18 +202,6 @@ fn extensible_non_pcm_subtype_is_rejected() {
     assert!(!is_pcm_capture_format(&fmt));
 }
 
-fn gsm() -> AudioFormat {
-    AudioFormat {
-        format: WaveFormat::GSM610,
-        n_channels: 1,
-        n_samples_per_sec: 8_000,
-        n_avg_bytes_per_sec: 1_625,
-        n_block_align: 65,
-        bits_per_sample: 0,
-        data: Some(vec![0x40, 0x01]),
-    }
-}
-
 // oracle: mutant unencodable formats offered, or PCM offered before compressed formats
 #[test]
 fn capture_offers_encodable_formats_compressed_first() {
@@ -224,7 +212,7 @@ fn capture_offers_encodable_formats_compressed_first() {
 
     let server = vec![
         pcm_format(1, 16_000, 16),
-        gsm(),
+        codec::gsm610_format(8_000),
         codec::alaw_format(1, 8_000),
         codec::ms_adpcm_format(1, 22_050, 512),
         pcm_format(2, 44_100, 8),
@@ -234,7 +222,7 @@ fn capture_offers_encodable_formats_compressed_first() {
 
     // GSM 6.10 has no encoder; every other format is offered, compressed ones before PCM.
     assert_eq!(chosen.len(), 4);
-    assert!(!chosen.contains(&gsm()));
+    assert!(!chosen.contains(&codec::gsm610_format(8_000)));
     let first_pcm = chosen.iter().position(is_pcm_capture_format).unwrap();
     assert!(chosen[..first_pcm].iter().all(|format| !is_pcm_capture_format(format)));
     assert!(chosen[first_pcm..].iter().all(is_pcm_capture_format));
@@ -276,6 +264,26 @@ fn capture_refuses_an_encode_format_with_other_rate_or_channels() {
     assert_eq!(result, OpenReplyPdu::E_FAIL);
 }
 
+// oracle: mutant guard against the playback fallback list dropping GSM 6.10 or advertising a format it cannot decode
+#[test]
+fn playback_fallback_formats_are_decodable_and_include_gsm610() {
+    use ironrdp_rdpsnd::client::RdpsndClientHandler as _;
+    use ironrdp_rdpsnd::codec::{self, AudioDecoder};
+    use ironrdp_rdpsnd_native::cpal::RdpsndBackend;
+
+    let backend = RdpsndBackend::new();
+    let formats = backend.get_formats();
+
+    assert!(formats.contains(&codec::gsm610_format(8_000)));
+    // Opus, offered with the `opus` feature, goes to the native Opus decoder instead.
+    assert!(
+        formats
+            .iter()
+            .filter(|format| format.format != WaveFormat::OPUS)
+            .all(AudioDecoder::supports)
+    );
+}
+
 // oracle: mutant undecodable formats advertised or the server's order lost
 // WASAPI opens every layout, so the device does not filter the formats on Windows.
 #[cfg(windows)]
@@ -294,9 +302,19 @@ fn playback_advertises_decodable_formats_in_server_order() {
         bits_per_sample: 16,
         data: None,
     };
+    let mp3 = AudioFormat {
+        format: WaveFormat::MPEGLAYER3,
+        n_channels: 2,
+        n_samples_per_sec: 44_100,
+        n_avg_bytes_per_sec: 16_000,
+        n_block_align: 1,
+        bits_per_sample: 0,
+        data: None,
+    };
     let server = vec![
         codec::ms_adpcm_format(2, 44_100, 2048),
-        gsm(),
+        mp3,
+        codec::gsm610_format(8_000),
         pcm.clone(),
         codec::ima_adpcm_format(1, 22_050, 512),
         codec::mulaw_format(2, 22_050),
@@ -308,6 +326,7 @@ fn playback_advertises_decodable_formats_in_server_order() {
         chosen,
         vec![
             codec::ms_adpcm_format(2, 44_100, 2048),
+            codec::gsm610_format(8_000),
             pcm,
             codec::ima_adpcm_format(1, 22_050, 512),
             codec::mulaw_format(2, 22_050),

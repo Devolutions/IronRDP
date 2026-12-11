@@ -230,6 +230,8 @@ use ironrdp_rpc as ironrdp_agent;
 mod session_events;
 
 use self::session_events::{NetworkStatusTracker, REMOTE_APP_WINDOW_DISPLAYED, SessionNotification};
+#[path = "authentication.rs"]
+mod authentication;
 #[path = "extended_properties.rs"]
 mod extended_properties;
 #[path = "rdp_properties.rs"]
@@ -1623,6 +1625,9 @@ struct CompatibilitySettings {
     enable_credssp: Option<bool>,
     vmconnect: vmconnect::VmConnectSettings,
     udp_transport: bool,
+    kerb_certificate_logon: bool,
+    password_contains_scard_pin: bool,
+    authentication_type: u32,
     compression: Option<bool>,
     bitmap_persistence: bool,
     min_input_send_interval_ms: i32,
@@ -1724,6 +1729,9 @@ impl Default for CompatibilitySettings {
             enable_credssp: None,
             vmconnect: vmconnect::VmConnectSettings::default(),
             udp_transport: false,
+            kerb_certificate_logon: false,
+            password_contains_scard_pin: false,
+            authentication_type: 0,
             compression: None,
             // Off unless the host asks, unlike mstscax.dll, whose `BitmapPersistenceEnabled`
             // defaults to on.
@@ -2685,10 +2693,9 @@ unsafe extern "system" fn advanced_get_audio_quality_mode(this: *mut c_void, out
     write_out(out, value).map_or_else(|error| error.code(), |_| S_OK)
 }
 
-unsafe extern "system" fn advanced_get_authentication_type(_this: *mut c_void, value: *mut u32) -> HRESULT {
-    // IronRDP does not negotiate an MSTSC authentication-type UI value.
-    // Zero is the documented "none" value, so hosts can safely omit that UI.
-    match write_out(value, 0) {
+unsafe extern "system" fn advanced_get_authentication_type(this: *mut c_void, value: *mut u32) -> HRESULT {
+    let object = unsafe { &*(this.cast::<AdvancedSettingsObject>()) };
+    match write_out(value, object.settings.borrow().authentication_type) {
         Ok(()) => S_OK,
         Err(error) => error.code(),
     }
@@ -3909,6 +3916,12 @@ fn active_x_transport(
             compatibility.gateway_password.clone(),
             None,
         ),
+        (GatewayCredsMode::UserPass | GatewayCredsMode::Any, None) if compatibility.kerb_certificate_logon => {
+            return Err(Error::new(
+                E_INVALIDARG,
+                "gateway credentials must be supplied separately for smart-card logon",
+            ));
+        }
         // GatewayCredSharing: reuse the session host credentials for the gateway.
         (GatewayCredsMode::UserPass | GatewayCredsMode::Any, None) => (
             domain_qualified_username(&settings.domain, &settings.username),
@@ -4955,6 +4968,11 @@ enum WorkerEvent {
     Connected {
         generation: u64,
     },
+    Authentication {
+        generation: u64,
+        certificate: bool,
+        kerberos: bool,
+    },
     MonitorLayout {
         generation: u64,
         monitors: Vec<Monitor>,
@@ -5045,6 +5063,7 @@ impl WorkerEvent {
         match self {
             Self::CertificateWarning { generation, .. }
             | Self::Connected { generation }
+            | Self::Authentication { generation, .. }
             | Self::MonitorLayout { generation, .. }
             | Self::LoginComplete { generation }
             | Self::RemoteSessionId { generation, .. }
@@ -12164,6 +12183,12 @@ impl Control {
                     }
                     let _ = response.send(decision);
                 }
+                WorkerEvent::Authentication {
+                    certificate, kerberos, ..
+                } => {
+                    self.compatibility.borrow_mut().authentication_type =
+                        u32::from(certificate) | (u32::from(kerberos) << 1);
+                }
                 WorkerEvent::Connected { .. } => {
                     self.drive_session.drive_hotplug_enabled.set(
                         self.input_sender
@@ -12284,6 +12309,7 @@ impl Control {
                     response,
                     ..
                 } => {
+                    self.compatibility.borrow_mut().authentication_type = 0;
                     self.report_reconnect_worker_progress(attempt, maximum_attempts);
                     let disconnect_reason = i32::try_from(disconnect_reason).unwrap_or(i32::MAX);
                     let attempt = i32::try_from(attempt).unwrap_or(i32::MAX);
@@ -12368,6 +12394,7 @@ impl Control {
                     self.raise_session_notification(&notification);
                 }
                 WorkerEvent::Stopped { .. } => {
+                    self.compatibility.borrow_mut().authentication_type = 0;
                     self.clear_connection_health_window();
                     if let Err(error) = self.destroy_connection_bar() {
                         tracing::debug!(
@@ -12762,6 +12789,7 @@ impl Control {
         if self.state.get() != ConnectionState::Disconnected {
             return Err(Error::from_hresult(E_FAIL));
         }
+        self.compatibility.borrow_mut().authentication_type = 0;
         self.last_disconnect.set(DisconnectInfo::no_info());
 
         let settings = self.settings.borrow();
@@ -12777,6 +12805,23 @@ impl Control {
             .or_else(|| self.compatibility.borrow().clear_text_password.clone());
         let vmconnect_current_user =
             password.as_deref().is_none_or(str::is_empty) && self.compatibility.borrow().vmconnect.enabled();
+        {
+            let compatibility = self.compatibility.borrow();
+            if compatibility.kerb_certificate_logon != compatibility.password_contains_scard_pin {
+                return Err(Error::new(
+                    E_INVALIDARG,
+                    "KerbCertificateLogon and PasswordContainsSCardPin must be enabled together",
+                ));
+            }
+            if compatibility.kerb_certificate_logon {
+                if password.as_ref().is_none_or(String::is_empty) {
+                    return Err(Error::new(E_INVALIDARG, "smart-card PIN is required"));
+                }
+                if compatibility.enable_credssp == Some(false) {
+                    return Err(Error::new(E_INVALIDARG, "smart-card logon requires CredSSP"));
+                }
+            }
+        }
         if password.is_none() && !vmconnect_current_user {
             let prompt_for_credentials = self.compatibility.borrow().prompt_for_credentials;
             let should_prompt = should_prompt_for_credentials(&settings.server, false, prompt_for_credentials);
@@ -12786,6 +12831,11 @@ impl Control {
             }
             return Ok(());
         }
+        let smart_card_identity = if self.compatibility.borrow().kerb_certificate_logon {
+            Some(authentication::smart_card_identity(&settings.username)?)
+        } else {
+            None
+        };
         drop(settings);
         let transport_override = match self.rpc_transport.borrow_mut().take() {
             Some(transport) => Some(transport),
@@ -13100,9 +13150,7 @@ impl Control {
         let builder = ConfigBuilder::new()
             .with_udp_transport(udp_transport)
             .with_destination(destination)
-            .with_username(settings.username.clone())
             .with_domain(settings.domain.clone())
-            .with_password(password)
             .with_desktop_width(desktop_width)
             .with_desktop_height(desktop_height)
             .with_color_depth(settings.color_depth)
@@ -13168,6 +13216,14 @@ impl Control {
             .with_cameras(
                 unsafe { AsImpl::<CameraRedirConfigCollection>::as_impl(&self.camera_collection) }.camera_config(),
             );
+        let builder = if let Some(identity) = smart_card_identity {
+            builder.with_credentials(Credentials::SmartCard {
+                pin: password,
+                config: Some(identity),
+            })
+        } else {
+            builder.with_username(settings.username.clone()).with_password(password)
+        };
         let builder = vmconnect.apply(builder, vmconnect_current_user)?;
         let builder = if let Some(topology) = &monitor_topology {
             builder
@@ -13533,6 +13589,14 @@ impl Control {
                                                     break;
                                                 }
                                             }
+                                            RdpOutputEvent::Authentication { certificate, kerberos } => {
+                                                queue_worker_event(
+                                                    &worker_events,
+                                                    &worker_event_posted,
+                                                    hwnd,
+                                                    WorkerEvent::Authentication { generation, certificate, kerberos },
+                                                );
+                                            }
                                             RdpOutputEvent::Connected => {
                                                 queue_worker_event(
                                                     &worker_events,
@@ -13577,6 +13641,11 @@ impl Control {
                                             RdpOutputEvent::PostLogonDisplayRedraw => {
                                                 trace_host_call("RdpWorker::PostLogonDisplayRedraw");
                                             }
+                                            // The control exposes no event for these notifications.
+                                            RdpOutputEvent::KeyboardIndicators(_)
+                                            | RdpOutputEvent::KeyboardImeStatus(_)
+                                            | RdpOutputEvent::PlaySound(_)
+                                            | RdpOutputEvent::ServerStatus(_) => {}
                                             RdpOutputEvent::MalformedBitmapDisplayRedraw => {
                                                 trace_host_call("RdpWorker::MalformedBitmapDisplayRedraw");
                                             }
@@ -17034,6 +17103,26 @@ impl IMsRdpExtendedSettings_Impl for Control_Impl {
                 return Ok(());
             }
         }
+        if name.eq_ignore_ascii_case("KerbCertificateLogon") || name.eq_ignore_ascii_case("PasswordContainsSCardPin") {
+            if value.is_null() {
+                return Err(Error::from_hresult(E_POINTER));
+            }
+            let header = variant_header(unsafe { &*value });
+            let enabled = match header.vt {
+                VT_BOOL => unsafe { header.Anonymous.boolVal }.0 != 0,
+                VT_I4 => (unsafe { header.Anonymous.lVal }) != 0,
+                VT_UI4 => (unsafe { header.Anonymous.ulVal }) != 0,
+                _ => return Err(Error::from_hresult(DISP_E_TYPEMISMATCH)),
+            };
+            let mut compatibility = self.compatibility.borrow_mut();
+            active_x_connection_settings_mutable(self.state.get(), &compatibility)?;
+            if name.eq_ignore_ascii_case("KerbCertificateLogon") {
+                compatibility.kerb_certificate_logon = enabled;
+            } else {
+                compatibility.password_contains_scard_pin = enabled;
+            }
+            return Ok(());
+        }
         if name.eq_ignore_ascii_case(ACTIVEX_RDCLEANPATH_URL_PROPERTY) {
             if value.is_null() {
                 return Err(Error::from_hresult(E_POINTER));
@@ -17297,6 +17386,15 @@ impl IMsRdpExtendedSettings_Impl for Control_Impl {
     unsafe fn get_Property(&self, name: Bstr, value: *mut VARIANT) -> Result<()> {
         trace_host_call("IMsRdpExtendedSettings::get_Property");
         let name = string_from_bstr(name)?;
+        if name.eq_ignore_ascii_case("KerbCertificateLogon") || name.eq_ignore_ascii_case("PasswordContainsSCardPin") {
+            let compatibility = self.compatibility.borrow();
+            let enabled = if name.eq_ignore_ascii_case("KerbCertificateLogon") {
+                compatibility.kerb_certificate_logon
+            } else {
+                compatibility.password_contains_scard_pin
+            };
+            return write_out(value, variant_bool_value(enabled));
+        }
         if name.eq_ignore_ascii_case("ZoomLevel") {
             trace_host_call("IMsRdpExtendedSettings::get_ZoomLevel");
             return write_out(value, variant_i32(self.compatibility.borrow().zoom_level));
@@ -19190,6 +19288,7 @@ fn queue_worker_event(
             }
         }
         WorkerEvent::RailWindowingOrders { .. }
+        | WorkerEvent::Authentication { .. }
         | WorkerEvent::RailExecuteResult { .. }
         | WorkerEvent::RailExecuteFailed { .. }
         | WorkerEvent::RdpeiInputState { .. }
@@ -20676,6 +20775,355 @@ mod tests {
         };
         assert_eq!(error.code(), E_NOTIMPL);
         assert_eq!(variant_header(&returned_token).vt, VT_EMPTY);
+    }
+
+    #[test]
+    // oracle: property round-trip.
+    fn extended_settings_smart_card_flags_round_trip() {
+        let control: IMsRdpClient10 = Control::new().into();
+        let extended = control.cast::<IMsRdpExtendedSettings>().expect("extended settings");
+        for name in ["KerbCertificateLogon", "PasswordContainsSCardPin"] {
+            let name = BSTR::from(name);
+            let mut configured = variant_bool_value(true);
+            unsafe {
+                extended.put_Property(name.as_ptr(), &mut configured).expect("set flag");
+            }
+            let mut returned = VARIANT::default();
+            unsafe {
+                extended.get_Property(name.as_ptr(), &mut returned).expect("get flag");
+            }
+            assert!(variant_bool(&returned, ptr::null_mut()).expect("Boolean flag"));
+        }
+    }
+
+    #[test]
+    // oracle: mutant smart-card setting writes leaving an armed native credential prompt.
+    fn smart_card_flags_interrupt_native_mstsc_preflight() {
+        if !native_mstsc_credential_bridge_enabled() {
+            let output = Command::new(std::env::current_exe().expect("test executable"))
+                .args([
+                    "--exact",
+                    "control::tests::smart_card_flags_interrupt_native_mstsc_preflight",
+                    "--nocapture",
+                ])
+                .env("IRONRDP_ACTIVEX_NATIVE_MSTSC_CREDENTIAL_BRIDGE", "1")
+                .output()
+                .expect("isolated native preflight test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+
+        for name in ["KerbCertificateLogon", "PasswordContainsSCardPin"] {
+            let client: IMsRdpClient10 = Control::new().into();
+            let control = unsafe { AsImpl::<Control>::as_impl(&client) };
+            control
+                .native_mstsc_preflight
+                .set(NativeMstscPreflight::SecondEmptyProperty);
+            let extended = client.cast::<IMsRdpExtendedSettings>().expect("extended settings");
+            let mut enabled = variant_bool_value(true);
+            unsafe {
+                extended
+                    .put_Property(BSTR::from(name).as_ptr(), &mut enabled)
+                    .expect("smart-card setting");
+            }
+            assert_eq!(control.native_mstsc_preflight.get(), NativeMstscPreflight::Idle);
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::kerberos("KerbCertificateLogon")]
+    #[case::pin("PasswordContainsSCardPin")]
+    fn smart_card_flags_validate_com_arguments(#[case] name: &str) {
+        let client: IMsRdpClient10 = Control::new().into();
+        let extended = client.cast::<IMsRdpExtendedSettings>().expect("extended settings");
+        let name = BSTR::from(name);
+        unsafe {
+            assert_eq!(
+                extended
+                    .put_Property(name.as_ptr(), ptr::null_mut())
+                    .expect_err("null input")
+                    .code(),
+                E_POINTER
+            );
+            assert_eq!(
+                extended
+                    .get_Property(name.as_ptr(), ptr::null_mut())
+                    .expect_err("null output")
+                    .code(),
+                E_POINTER
+            );
+            let mut invalid = variant_bstr("not a flag".to_owned());
+            let error = extended
+                .put_Property(name.as_ptr(), &mut invalid)
+                .expect_err("string flag");
+            free_owned_bstr_variant(&mut invalid);
+            assert_eq!(error.code(), DISP_E_TYPEMISMATCH);
+            // oracle: reference Devolutions/MsRdpEx@5b601f2f6d75:dll/RdpSettings.cpp, integer flag inputs.
+            for mut integer in [variant_i32(1), variant_u32(1)] {
+                extended
+                    .put_Property(name.as_ptr(), &mut integer)
+                    .expect("integer flag");
+                let mut returned = VARIANT::default();
+                extended
+                    .get_Property(name.as_ptr(), &mut returned)
+                    .expect("get integer flag");
+                assert!(variant_bool(&returned, ptr::null_mut()).expect("Boolean flag"));
+            }
+            let mut disabled = variant_bool_value(false);
+            extended
+                .put_Property(name.as_ptr(), &mut disabled)
+                .expect("disable flag");
+            let mut returned = VARIANT::default();
+            extended
+                .get_Property(name.as_ptr(), &mut returned)
+                .expect("get disabled flag");
+            assert!(!variant_bool(&returned, ptr::null_mut()).expect("Boolean flag"));
+            let control = AsImpl::<Control>::as_impl(&client);
+            control.compatibility.borrow_mut().connection_settings_sealed = true;
+            let mut enabled = variant_bool_value(true);
+            assert_eq!(
+                extended
+                    .put_Property(name.as_ptr(), &mut enabled)
+                    .expect_err("sealed flag")
+                    .code(),
+                E_UNEXPECTED
+            );
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::kerberos_only(true, false)]
+    #[case::pin_only(false, true)]
+    // oracle: Smart-card sign-in requires paired flags with explicit rejection of mismatches.
+    fn smart_card_connect_rejects_mismatched_flags(#[case] kerberos: bool, #[case] pin: bool) {
+        let control = Control::new();
+        control.settings.borrow_mut().server = "127.0.0.1".to_owned();
+        control.compatibility.borrow_mut().kerb_certificate_logon = kerberos;
+        control.compatibility.borrow_mut().password_contains_scard_pin = pin;
+        let client: IMsRdpClient10 = control.into();
+        let control = unsafe { AsImpl::<Control>::as_impl(&client) };
+        assert_eq!(
+            control.start_connection().expect_err("mismatched flags").code(),
+            E_INVALIDARG
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::empty("")]
+    #[case::password_username("alice@example.test")]
+    #[case::embedded_nul("alice\0@example.test")]
+    // oracle: Native Windows smart-card sign-in uses a CredMarshalCredential CertCredential username.
+    fn smart_card_connect_rejects_invalid_certificate_usernames(#[case] username: &str) {
+        let control = Control::new();
+        {
+            let mut settings = control.settings.borrow_mut();
+            settings.server = "127.0.0.1".to_owned();
+            settings.username = username.to_owned();
+            settings.password = Some("test-pin".to_owned());
+        }
+        {
+            let mut compatibility = control.compatibility.borrow_mut();
+            compatibility.kerb_certificate_logon = true;
+            compatibility.password_contains_scard_pin = true;
+        }
+        let client: IMsRdpClient10 = control.into();
+        let control = unsafe { AsImpl::<Control>::as_impl(&client) };
+        assert_eq!(
+            control
+                .start_connection()
+                .expect_err("invalid certificate username")
+                .code(),
+            E_INVALIDARG
+        );
+    }
+
+    #[test]
+    // oracle: spec CertFindCertificateInStore §Return value, CRYPT_E_NOT_FOUND for an absent certificate.
+    fn smart_card_connect_rejects_missing_certificate() {
+        use windows::Win32::Foundation::CRYPT_E_NOT_FOUND;
+        use windows::Win32::Security::Credentials::{
+            CERT_CREDENTIAL_INFO, CertCredential, CredFree, CredMarshalCredentialW,
+        };
+        use windows::core::PWSTR;
+
+        let certificate = CERT_CREDENTIAL_INFO {
+            cbSize: u32::try_from(size_of::<CERT_CREDENTIAL_INFO>()).expect("certificate info size"),
+            rgbHashOfCert: [0xa7; 20],
+        };
+        let mut marshaled = PWSTR::null();
+        unsafe {
+            CredMarshalCredentialW(CertCredential, ptr::from_ref(&certificate).cast(), &mut marshaled)
+                .expect("marshal");
+        }
+        let username = unsafe { marshaled.to_string() }.expect("marshaled username");
+        unsafe { CredFree(marshaled.0.cast()) };
+        let control = Control::new();
+        {
+            let mut settings = control.settings.borrow_mut();
+            settings.server = "127.0.0.1".to_owned();
+            settings.username = username;
+            settings.password = Some("test-pin".to_owned());
+        }
+        {
+            let mut compatibility = control.compatibility.borrow_mut();
+            compatibility.kerb_certificate_logon = true;
+            compatibility.password_contains_scard_pin = true;
+        }
+        let client: IMsRdpClient10 = control.into();
+        let control = unsafe { AsImpl::<Control>::as_impl(&client) };
+        let error = control.start_connection().expect_err("missing certificate");
+        assert_eq!(error.code(), CRYPT_E_NOT_FOUND);
+    }
+
+    #[test]
+    // oracle: Smart-card PINs must not be used as gateway passwords.
+    fn smart_card_gateway_requires_separate_credentials() {
+        let settings = Settings {
+            username: "certificate-user".to_owned(),
+            password: Some("test-pin".to_owned()),
+            ..Default::default()
+        };
+        let compatibility = CompatibilitySettings {
+            kerb_certificate_logon: true,
+            password_contains_scard_pin: true,
+            gateway_usage_method: 1,
+            gateway_hostname: "gateway.example.test".to_owned(),
+            gateway_creds_source: GATEWAY_CREDS_USERPASS,
+            ..Default::default()
+        };
+        let Err(error) = active_x_transport(&settings, &compatibility, None) else {
+            panic!("PIN is not a gateway password");
+        };
+        assert_eq!(error.code(), E_INVALIDARG);
+    }
+
+    #[test]
+    // oracle: Native smart-card sign-in requires CredSSP and must not fall back to password authentication.
+    fn smart_card_connect_rejects_disabled_credssp() {
+        let control = Control::new();
+        {
+            let mut settings = control.settings.borrow_mut();
+            settings.server = "127.0.0.1".to_owned();
+            settings.password = Some("test-pin".to_owned());
+        }
+        {
+            let mut compatibility = control.compatibility.borrow_mut();
+            compatibility.kerb_certificate_logon = true;
+            compatibility.password_contains_scard_pin = true;
+            compatibility.enable_credssp = Some(false);
+        }
+        let client: IMsRdpClient10 = control.into();
+        let control = unsafe { AsImpl::<Control>::as_impl(&client) };
+        let error = control.start_connection().expect_err("CredSSP is required");
+        assert_eq!(error.code(), E_INVALIDARG);
+        assert!(error.message().contains("CredSSP"));
+    }
+
+    #[rstest::rstest]
+    #[case::none(false, false, 0)]
+    #[case::certificate(true, false, 1)]
+    #[case::kerberos(false, true, 2)]
+    #[case::both(true, true, 3)]
+    // oracle: spec IMsRdpClientAdvancedSettings6.AuthenticationType §Property value.
+    fn authentication_type_reports_session_result(
+        #[case] certificate: bool,
+        #[case] kerberos: bool,
+        #[case] expected: u32,
+    ) {
+        let client: IMsRdpClient10 = Control::new().into();
+        let control = unsafe { AsImpl::<Control>::as_impl(&client) };
+        let generation = control.connection_generation.get();
+        control
+            .events
+            .events
+            .lock()
+            .expect("events")
+            .push(WorkerEvent::Authentication {
+                generation,
+                certificate,
+                kerberos,
+            });
+        control.dispatch_pending_events();
+        let mut object = CompatibilitySettingsObject {
+            vtable: advanced_vtable(),
+            references: AtomicU32::new(1),
+            settings: Rc::clone(&control.compatibility),
+            native_mstsc_credential_bridge: None,
+            remote_program_bridge: None,
+            server_object: false,
+        };
+        let this = ptr::from_mut(&mut object).cast();
+        let mut actual = u32::MAX;
+        assert_eq!(unsafe { advanced_get_authentication_type(this, &mut actual) }, S_OK);
+        assert_eq!(actual, expected);
+        assert_eq!(
+            unsafe { advanced_get_authentication_type(this, ptr::null_mut()) },
+            E_POINTER
+        );
+    }
+
+    #[test]
+    // oracle: spec IMsRdpClientAdvancedSettings6.AuthenticationType §Property value, this connection's result.
+    fn authentication_type_ignores_stale_connection_events() {
+        let client: IMsRdpClient10 = Control::new().into();
+        let control = unsafe { AsImpl::<Control>::as_impl(&client) };
+        control.connection_generation.set(2);
+        control
+            .events
+            .events
+            .lock()
+            .expect("events")
+            .push(WorkerEvent::Authentication {
+                generation: 1,
+                certificate: true,
+                kerberos: true,
+            });
+        control.dispatch_pending_events();
+        assert_eq!(control.compatibility.borrow().authentication_type, 0);
+        control.compatibility.borrow_mut().authentication_type = 3;
+        control.start_connection().expect("idle control");
+        assert_eq!(control.compatibility.borrow().authentication_type, 0);
+    }
+
+    #[rstest::rstest]
+    #[case::missing(None)]
+    #[case::empty(Some(""))]
+    // oracle: Smart-card sign-in requires paired flags and explicit errors for missing credentials.
+    fn smart_card_connect_rejects_missing_pin(#[case] pin: Option<&str>) {
+        let control = Control::new();
+        control.settings.borrow_mut().password = pin.map(str::to_owned);
+        let control: IMsRdpClient10 = control.into();
+        let client = control.cast::<IMsTscAx>().expect("client");
+        let extended = control.cast::<IMsRdpExtendedSettings>().expect("extended settings");
+        unsafe {
+            client.put_Server(BSTR::from("127.0.0.1").as_ptr()).expect("server");
+            for name in ["KerbCertificateLogon", "PasswordContainsSCardPin"] {
+                let mut enabled = variant_bool_value(true);
+                extended
+                    .put_Property(BSTR::from(name).as_ptr(), &mut enabled)
+                    .expect("flag");
+            }
+            let dispatch = control.cast::<IDispatch>().expect("dispatch");
+            let error = dispatch
+                .Invoke(
+                    DISPID_CONNECT,
+                    &GUID::zeroed(),
+                    0,
+                    DISPATCH_METHOD,
+                    &DISPPARAMS::default(),
+                    None,
+                    None,
+                    None,
+                )
+                .expect_err("missing PIN");
+            assert_eq!(error.code(), E_INVALIDARG);
+        }
     }
 
     #[test]

@@ -46,7 +46,7 @@ use ironrdp_pdu::codecs::rfx::progressive::{ComponentCodecQuant, ProgressiveCode
 use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
 
 use crate::dwt_extrapolate::BandInfo;
-use crate::rectangle_processing::Region;
+use crate::rectangle_processing::{RectangleRuns, Region};
 use crate::rlgr::RlgrError;
 use crate::srl::{self, SrlError};
 
@@ -351,6 +351,20 @@ pub fn progressive_quantize(coefficients: &mut [i16], prog_quant: &ComponentCode
 ///
 /// Returns the number of bytes written to `output`.
 ///
+/// INVARIANT: In reduce-extrapolate mode every sample is within `-128..=128`, the level-shifted YCbCr range of
+/// MS-RDPRFX [3.1.8.1.3] Color Conversion (RGB to YCbCr) as [`rgba_to_ycbcr`] rounds it.
+/// Release builds clamp a sample outside it.
+/// The transform then stays within 9 * 128 * 16 = 18432 at the 12.4 precision it runs at, and past about 227 it would
+/// overflow an `i16`.
+/// The level-1 low band's corner is the largest value the transform works on, at 9 times the sample range, but it is
+/// not stored: the coefficients that are stored stay under 3.6 times the sample range, which is 3.6 * 128 * 16 = 7373
+/// at 12.4 and 29491 at the finest quantization, where each is scaled by 4.
+///
+/// In reduce-extrapolate mode the transform runs on 12.4 samples, and `base_quant` is raised by the same four bits so
+/// that the base quantization drops them again.
+/// The coefficients an upgrade pass takes ([`encode_upgrade_pass`]) have to come out of that same conversion and base
+/// quantization.
+///
 /// # Arguments
 /// - `coefficients`: spatial-domain coefficients (4096 i16, modified in-place)
 /// - `output`: output buffer for RLGR1-encoded data
@@ -362,8 +376,14 @@ pub fn progressive_quantize(coefficients: &mut [i16], prog_quant: &ComponentCode
 ///
 /// Panics if `coefficients` has fewer than 4096 elements.
 ///
+/// In a debug build it also panics if `use_reduce_extrapolate` is set and a sample lies outside -128..=128, the range
+/// color conversion produces.
+/// A release build saturates such a sample to the nearest end of the range instead.
+///
 /// # Errors
 /// Returns `RlgrError` if RLGR encoding fails.
+///
+/// [3.1.8.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/b550d1b5-f7d9-4a0c-9141-b3dca9d7f525
 pub fn encode_first_pass(
     coefficients: &mut [i16],
     output: &mut [u8],
@@ -377,6 +397,13 @@ pub fn encode_first_pass(
 
     // Step 1: Forward DWT
     if use_reduce_extrapolate {
+        debug_assert!(
+            coefficients[..COEFFICIENTS_PER_COMPONENT]
+                .iter()
+                .all(|sample| (-128..=128).contains(sample)),
+            "reduce-extrapolate samples must be within the level-shifted YCbCr range"
+        );
+        samples_to_fixed_point(&mut coefficients[..COEFFICIENTS_PER_COMPONENT]);
         crate::dwt_extrapolate::encode(coefficients, &mut temp);
     } else {
         crate::dwt::encode(coefficients, &mut temp);
@@ -395,15 +422,50 @@ pub fn encode_first_pass(
     crate::rlgr::encode(EntropyAlgorithm::Rlgr1, coefficients, output)
 }
 
+/// Fractional bits a sample carries through the reduce-extrapolate forward DWT.
+///
+/// MS-RDPRFX [3.1.8.1.3] Color Conversion (RGB to YCbCr) gives the transform real-valued samples, and every lifting
+/// step halves, so a transform which keeps whole numbers drops detail at each step.
+/// MS-RDPRFX [4.2.4.3] Inverse Quantization/DWT says Microsoft RDP 7.1 and 8.0 run the inverse DWT on 11.5 fixed-point
+/// integers and RDP 8.1 on 12.4.
+/// This is 12.4, because MS-RDPEGFX [3.2.8.1.2.2] Reduce-Extrapolate Method lets the extrapolated 65th coefficient
+/// lie outside the pixel range, and in two dimensions the level-1 corner reaches nine times the sample range, which
+/// overflows an `i16` at 11.5.
+///
+/// [3.1.8.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/b550d1b5-f7d9-4a0c-9141-b3dca9d7f525
+/// [4.2.4.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/140ad8fb-24fb-4170-a0d0-7cfab9eac8b3
+/// [3.2.8.1.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/f6cbf151-d83e-4f7a-a290-809e376f7722
+const SAMPLE_FRACTION_BITS: u8 = 4;
+
+/// Moves each sample to [`SAMPLE_FRACTION_BITS`] fractional bits, saturating one outside `-128..=128` first.
+///
+/// The clamp has to come ahead of the shift, because the shift drops the high bits of a sample outside -2048..=2047,
+/// and at 12.4 a sample past about 227 would send the level-1 corner of the transform past an `i16`.
+/// The `debug_assert` in [`encode_first_pass`] keeps a test build from passing such a sample in, so the tests call this
+/// directly.
+#[cfg_attr(feature = "__test", visibility::make(pub))]
+fn samples_to_fixed_point(samples: &mut [i16]) {
+    for sample in samples {
+        *sample = (*sample).clamp(-128, 128) << SAMPLE_FRACTION_BITS;
+    }
+}
+
 /// Base quantization using `ComponentCodecQuant` (progressive format).
 ///
 /// Each band is divided by `2^(quant_value - 6)` and rounded. This is the
 /// scale specified by MS-RDPRFX section 3.1.8.1.5.
+/// In reduce-extrapolate mode the coefficients carry [`SAMPLE_FRACTION_BITS`] fractional bits, which the same rounding
+/// removes.
 fn quantize_component_ccq(coefficients: &mut [i16], quant: &ComponentCodecQuant, use_reduce_extrapolate: bool) {
+    let fraction_bits = if use_reduce_extrapolate {
+        SAMPLE_FRACTION_BITS
+    } else {
+        0
+    };
     let bands = get_band_layout(use_reduce_extrapolate);
 
     for (band_idx, band) in bands.iter().enumerate() {
-        let q = quant.for_band(band_idx);
+        let q = quant.for_band(band_idx) + fraction_bits;
         let start = band.offset;
         let end = start + band.count();
 
@@ -432,7 +494,15 @@ fn quantize_component_ccq(coefficients: &mut [i16], quant: &ComponentCodecQuant,
 /// non-zero DAS positions) representing the refinement.
 ///
 /// # Arguments
-/// - `coefficients`: current full-resolution DWT coefficients for this component
+/// - `coefficients`: current full-resolution DWT coefficients for this component, base-quantized; in
+///   reduce-extrapolate mode they come out of the 12.4 conversion and the raised base quantization of
+///   [`encode_first_pass`], which this crate doesn't expose on its own yet, so no caller in the repository drives an
+///   upgrade pass in that mode.
+///   The public functions can't recover them from a first pass either:
+///   [`decode_first_pass`] returns coefficients dequantized by the base quantization, and the function that quantizes
+///   them again isn't public.
+///   Whole-number coefficients from the public forward transform aren't the same values, and an upgrade that uses them
+///   can miss refinement bits.
 /// - `prev_coefficients`: coefficients as reconstructed from the previous pass
 /// - `prev_prog_quant`: BitPos values from the previous pass
 /// - `curr_prog_quant`: BitPos values for this upgrade pass
@@ -1431,23 +1501,27 @@ impl ProgressiveDecoder {
             // within the same frame, including one sent under another codec context,
             // so clip them against every tile this surface has received in the frame
             // rather than only the newly decoded tiles.
+            charge_region_clipping_work(&mut region_clipping_work, clipping_region.rectangles.len())?;
+            let clipping_runs = RectangleRuns::new(&clipping_region.rectangles);
             for &(x_idx, y_idx) in frame_tiles.iter() {
-                charge_region_clipping_work(&mut region_clipping_work, clipping_region.rectangles.len().max(1))?;
                 let left = x_idx.saturating_mul(TILE_DIM);
                 let top = y_idx.saturating_mul(TILE_DIM);
                 let right = left.saturating_add(TILE_DIM).min(surface_width);
                 let bottom = top.saturating_add(TILE_DIM).min(surface_height);
                 if left >= right || top >= bottom {
+                    charge_region_clipping_work(&mut region_clipping_work, 1)?;
                     continue;
                 }
 
-                let update_rectangles = clipping_region
-                    .intersect_rectangle(&InclusiveRectangle {
-                        left,
-                        top,
-                        right: right - 1,
-                        bottom: bottom - 1,
-                    })
+                let tile_rectangle = InclusiveRectangle {
+                    left,
+                    top,
+                    right: right - 1,
+                    bottom: bottom - 1,
+                };
+                let run = clipping_runs.run(&tile_rectangle);
+                charge_region_clipping_work(&mut region_clipping_work, run.len().max(1))?;
+                let update_rectangles = Region::intersect_rectangles(&clipping_region.rectangles[run], &tile_rectangle)
                     .rectangles
                     .into_iter()
                     .map(|rectangle| ExclusiveRectangle {
@@ -2225,39 +2299,40 @@ mod tests {
         ironrdp_pdu::codecs::rfx::RfxRectangle { x, y, width, height }
     }
 
-    #[test]
-    fn decoder_bounds_region_clipping_work() {
-        use ironrdp_pdu::codecs::rfx::RfxRectangle;
+    /// A progressive stream with one REGION of the given rectangles and no tiles.
+    fn stream_with_rects(rects: Vec<ironrdp_pdu::codecs::rfx::RfxRectangle>) -> Vec<u8> {
         use ironrdp_pdu::codecs::rfx::progressive::{
             ProgressiveBlock, ProgressiveContextPdu, ProgressiveFrameBeginPdu, ProgressiveFrameEndPdu,
             ProgressiveRegion, ProgressiveSyncPdu, encode_progressive_stream,
         };
 
-        fn stream_with_rects(rects: Vec<RfxRectangle>) -> Vec<u8> {
-            encode_progressive_stream(&[
-                ProgressiveBlock::Sync(ProgressiveSyncPdu),
-                ProgressiveBlock::Context(ProgressiveContextPdu {
-                    context_id: 0,
-                    tile_size: 0x0040,
-                    flags: 0,
-                }),
-                ProgressiveBlock::FrameBegin(ProgressiveFrameBeginPdu {
-                    frame_index: 0,
-                    region_count: 1,
-                }),
-                ProgressiveBlock::Region(ProgressiveRegion {
-                    tile_size: 0x40,
-                    rects,
-                    quant_vals: vec![],
-                    quant_prog_vals: vec![],
-                    flags: 0,
-                    tiles: vec![],
-                }),
-                ProgressiveBlock::FrameEnd(ProgressiveFrameEndPdu),
-            ])
-            .unwrap()
-        }
+        encode_progressive_stream(&[
+            ProgressiveBlock::Sync(ProgressiveSyncPdu),
+            ProgressiveBlock::Context(ProgressiveContextPdu {
+                context_id: 0,
+                tile_size: 0x0040,
+                flags: 0,
+            }),
+            ProgressiveBlock::FrameBegin(ProgressiveFrameBeginPdu {
+                frame_index: 0,
+                region_count: 1,
+            }),
+            ProgressiveBlock::Region(ProgressiveRegion {
+                tile_size: 0x40,
+                rects,
+                quant_vals: vec![],
+                quant_prog_vals: vec![],
+                flags: 0,
+                tiles: vec![],
+            }),
+            ProgressiveBlock::FrameEnd(ProgressiveFrameEndPdu),
+        ])
+        .unwrap()
+    }
 
+    // oracle: mutant region building or tile clipping not charged to the budget, or the budget charged per rectangle
+    #[test]
+    fn decoder_bounds_region_clipping_work() {
         // Each disjoint rectangle grows the normalized Region by one entry.
         // 1,500 such inserts exceed the aggregate scan budget long before the
         // wire-format u16 rectangle count could drive quadratic work unchecked.
@@ -2281,7 +2356,8 @@ mod tests {
 
         // Intersecting a moderately fragmented region with an attacker-sized
         // accumulated tile set is charged to the same per-payload budget.
-        let rects = (0..100u16).map(|x| rect(x.saturating_mul(3), 0, 2, 2)).collect();
+        // The rectangles span every row, so each tile is intersected with all of them.
+        let rects = (0..100u16).map(|x| rect(x.saturating_mul(3), 0, 2, 8192)).collect();
         let frame_tiles = (0..11_000u16).map(|index| (index % 128, index / 128)).collect();
         let mut decoder = ProgressiveDecoder::new();
         decoder.begin_frame();
@@ -2291,6 +2367,27 @@ mod tests {
             Ok(_) => panic!("tile intersections must share the clipping work budget"),
         };
         assert!(error.to_string().contains("clipping work limit exceeded"));
+    }
+
+    // oracle: regression #2547
+    #[test]
+    fn decoder_clips_frame_tiles_against_the_rectangles_of_their_rows() {
+        // A REGION spread over a 4400x2600 surface, as Windows sends it while a video plays:
+        // 18 disjoint rectangles in each of the 41 tile rows.
+        let rects = (0..41u16)
+            .flat_map(|row| (0..18u16).map(move |column| rect(column * 240, row * 64, 16, 16)))
+            .collect();
+        // Tiles received from earlier payloads of the same frame.
+        let frame_tiles = (0..1542u16).map(|index| (index % 69, index / 69)).collect();
+        let mut decoder = ProgressiveDecoder::new();
+        decoder.begin_frame();
+        decoder.frame_tiles.insert(1, frame_tiles);
+
+        let result = decoder.decode_bitmap(1, 1, 4400, 2600, &stream_with_rects(rects));
+
+        if let Err(error) = result {
+            panic!("a REGION spread over the surface must be clipped within the work budget: {error}");
+        }
     }
 
     #[test]

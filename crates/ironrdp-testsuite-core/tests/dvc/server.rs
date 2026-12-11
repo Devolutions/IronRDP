@@ -1,3 +1,5 @@
+use std::sync::{Arc, Mutex};
+
 use ironrdp_core::{encode_vec, impl_as_any};
 use ironrdp_dvc::ironrdp_pdu::PduResult;
 use ironrdp_dvc::ironrdp_pdu::rdp::vc::ChannelControlFlags;
@@ -199,6 +201,120 @@ fn close_channel_suppresses_pdu_for_pending_and_declined_channels() {
         DrdynvcClientPdu::Create(CreateResponsePdu::new(declined_id, CreationStatus::NO_LISTENER)),
     );
     assert!(server.close_channel(declined_id).is_none());
+}
+
+/// A channel that logs each call of its processor where the test can read it, even once the
+/// server no longer exposes the channel.
+#[derive(Default)]
+struct LoggedServerDvc {
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+impl_as_any!(LoggedServerDvc);
+
+impl DvcProcessor for LoggedServerDvc {
+    fn channel_name(&self) -> &str {
+        "logged"
+    }
+
+    fn start(&mut self, _channel_id: u32) -> PduResult<Vec<DvcMessage>> {
+        self.log.lock().unwrap().push("start".to_owned());
+        Ok(Vec::new())
+    }
+
+    fn process(&mut self, _channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(String::from_utf8_lossy(payload).into_owned());
+        Ok(Vec::new())
+    }
+}
+
+impl DvcServerProcessor for LoggedServerDvc {}
+
+/// A logged channel requested after the capabilities exchange, before the client answers, with
+/// the log of its processor's calls.
+fn requested_logged_server() -> (DrdynvcServer, u32, Arc<Mutex<Vec<String>>>) {
+    let processor = LoggedServerDvc::default();
+    let log = Arc::clone(&processor.log);
+    let mut server = DrdynvcServer::new().with_dynamic_channel(processor);
+    server.start().expect("server should start");
+    process_client_pdu(
+        &mut server,
+        DrdynvcClientPdu::Capabilities(CapabilitiesResponsePdu::new(CapsVersion::V3)),
+    );
+    let channel_id = server
+        .get_channel_id_by_type::<LoggedServerDvc>()
+        .expect("channel should be requested");
+    (server, channel_id, log)
+}
+
+fn data_pdu(channel_id: u32, payload: &[u8]) -> DrdynvcClientPdu {
+    DrdynvcClientPdu::Data(DrdynvcDataPdu::Data(DataPdu::new(channel_id, payload.to_vec())))
+}
+
+// oracle: msrdc writes on TextInput_ClientToServerDVC ahead of its Create Response; mutant ending
+// the RDP connection on that data, delivering it before the channel opens or before `start`, or
+// dropping or reordering it.
+#[test]
+fn data_sent_before_the_create_response_is_delivered_once_the_channel_opens() {
+    let (mut server, channel_id, log) = requested_logged_server();
+    process_client_pdu(&mut server, data_pdu(channel_id, b"first"));
+    process_client_pdu(&mut server, data_pdu(channel_id, b"second"));
+    assert!(!server.is_channel_opened(channel_id));
+    assert!(log.lock().unwrap().is_empty(), "early data was delivered too soon");
+
+    process_client_pdu(
+        &mut server,
+        DrdynvcClientPdu::Create(CreateResponsePdu::new(channel_id, CreationStatus::OK)),
+    );
+    process_client_pdu(&mut server, data_pdu(channel_id, b"third"));
+
+    assert_eq!(*log.lock().unwrap(), ["start", "first", "second", "third"]);
+}
+
+// oracle: mutant delivering early data to a channel the client then declined, or failing on it.
+#[test]
+fn data_sent_before_a_declined_creation_is_dropped() {
+    let (mut server, channel_id, log) = requested_logged_server();
+    process_client_pdu(&mut server, data_pdu(channel_id, b"early"));
+    process_client_pdu(
+        &mut server,
+        DrdynvcClientPdu::Create(CreateResponsePdu::new(channel_id, CreationStatus::NO_LISTENER)),
+    );
+    assert!(!server.is_channel_opened(channel_id));
+    assert!(log.lock().unwrap().is_empty(), "a declined channel was started or fed");
+}
+
+// oracle: mutant keeping an unbounded number of PDUs for a channel whose Create Response never
+// comes.
+#[test]
+fn data_before_the_create_response_is_bounded() {
+    let (mut server, channel_id, _log) = requested_logged_server();
+    let early = encode_vec(&data_pdu(channel_id, b"early")).unwrap();
+    for _ in 0..64 {
+        server
+            .process(&early)
+            .expect("early data within the bound should be kept");
+    }
+    assert!(server.process(&early).is_err(), "unbounded early data was kept");
+}
+
+// oracle: mutant bounding early data by its PDU count only, which keeps PDUs of any size; a PDU
+// filling a static channel chunk is the largest a client sends when it follows the chunking rules.
+#[test]
+fn data_before_the_create_response_is_bounded_in_bytes() {
+    let (mut server, channel_id, _log) = requested_logged_server();
+    let header_size = encode_vec(&data_pdu(channel_id, b"")).unwrap().len();
+    let full_chunk = encode_vec(&data_pdu(channel_id, &vec![0; MAX_CHANNEL_CHUNK_LENGTH - header_size])).unwrap();
+    assert_eq!(full_chunk.len(), MAX_CHANNEL_CHUNK_LENGTH);
+    server
+        .process(&full_chunk)
+        .expect("a PDU filling a chunk should be kept");
+
+    let oversized = encode_vec(&data_pdu(channel_id, &vec![0; 64 * MAX_CHANNEL_CHUNK_LENGTH])).unwrap();
+    assert!(server.process(&oversized).is_err(), "an oversized early PDU was kept");
 }
 
 #[rstest]

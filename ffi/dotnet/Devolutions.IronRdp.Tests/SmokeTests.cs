@@ -1190,6 +1190,53 @@ internal static class SmokeTests
             });
         }
 
+        if (OperatingSystem.IsLinux())
+        {
+            // The Wayland client opens WAYLAND_SOCKET or else WAYLAND_DISPLAY, and the X11 client opens DISPLAY.
+            bool desktop = new[] { "DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET" }
+                .Any(name => Environment.GetEnvironmentVariable(name) is not null);
+
+            // oracle: mutant LinuxCliprdr::new aborts or returns a clipboard when neither Wayland nor X11 opens
+            if (!desktop)
+            {
+                yield return ("linux clipboard without a desktop is refused", () =>
+                    Throws<IronRdpException>(() => LinuxCliprdr.New()));
+            }
+        }
+        else
+        {
+            // oracle: mutant LinuxCliprdr::new reports another error kind off Linux
+            yield return ("linux clipboard is refused on another system", () =>
+            {
+                var error = Throws<IronRdpException>(() => LinuxCliprdr.New());
+                Equal(IronRdpErrorKind.WrongOs, error.Inner.Kind, "error kind");
+            });
+        }
+
+        if (!OperatingSystem.IsMacOS())
+        {
+            // oracle: mutant MacCliprdr::new reports another error kind off macOS
+            yield return ("macos clipboard is refused on another system", () =>
+            {
+                var error = Throws<IronRdpException>(() => MacCliprdr.New());
+                Equal(IronRdpErrorKind.WrongOs, error.Inner.Kind, "error kind");
+            });
+        }
+
+        if (OperatingSystem.IsMacOS())
+        {
+            // oracle: mutant MacCliprdr::new calls MacClipboard::new outside the main thread, which aborts the process
+            yield return ("macos clipboard is refused outside the main thread", () =>
+                Throws<IronRdpException>(() => Task.Run(() => MacCliprdr.New().Dispose()).GetAwaiter().GetResult()));
+
+            // oracle: mutant MacCliprdr::poll reaches MacClipboard::poll outside the main thread
+            yield return ("macos clipboard poll is refused outside the main thread", () =>
+            {
+                using var clipboard = MacCliprdr.New();
+                Throws<IronRdpException>(() => Task.Run(clipboard.Poll).GetAwaiter().GetResult());
+            });
+        }
+
         // oracle: spec MS-RDPEI §3.2.5.1 (the client sends CS_READY only after SC_READY) and the rustdoc of
         // ActiveStage::encode_rdpei_touch (a refused encode leaves the frames pending)
         yield return ("rdpei touch is refused before the channel is ready", () =>

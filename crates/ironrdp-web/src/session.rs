@@ -7,12 +7,17 @@ use std::rc::Rc;
 use crate::canvas::Canvas;
 use crate::clipboard;
 use crate::clipboard::{ClipboardData, FileMetadata, WasmClipboard, WasmClipboardBackend, WasmClipboardBackendMessage};
+use crate::credentials::{Logon, describe_js_value};
 use crate::drive::{DriveReply, DriveSpec, WasmDriveBackend, WasmDriveProxy};
 use crate::error::IronError;
+use crate::held_layout::{HeldLayout, LayoutRequest};
 use crate::image::extract_partial_image;
 use crate::input::InputTransaction;
 use crate::network_client::WasmNetworkClient;
 use crate::printer::{JsPrinterStreamCallbacks, WasmPrinter, WasmPrinterBackend, wasm_printer_pair};
+use crate::rail::RailCommand;
+use crate::rail::desktop::RailDesktop;
+use crate::rail::move_size::RoutedInput;
 use crate::rdpdr::WasmRdpdrBackend;
 use anyhow::Context as _;
 use base64::Engine as _;
@@ -28,9 +33,8 @@ use ironrdp::cliprdr::backend::ClipboardMessage;
 use ironrdp::cliprdr::pdu::{FileContentsFlags, FileContentsRequest, FileContentsResponse, FileDescriptor};
 use ironrdp::connector::connection_activation::ConnectionActivationState;
 use ironrdp::connector::credssp::{KdcResolution, KerberosConfig};
-use ironrdp::connector::{self, ClientConnector, Credentials};
+use ironrdp::connector::{self, ClientConnector};
 use ironrdp::displaycontrol::client::DisplayControlClient;
-use ironrdp::displaycontrol::pdu::DeviceScaleFactor;
 use ironrdp::dvc::DrdynvcClient;
 use ironrdp::graphics::image_processing::PixelFormat;
 use ironrdp::pdu::input::fast_path::FastPathInputEvent;
@@ -44,8 +48,10 @@ use ironrdp::session::{ActiveStageBuilder, ActiveStageOutput, GracefulDisconnect
 use ironrdp_core::WriteBuf;
 use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
 use ironrdp_egfx::decode::H264Decoder;
+use ironrdp_egfx::pdu::CapabilitySet;
 use ironrdp_futures::bytes::BytesMut;
 use ironrdp_futures::{FramedWrite, single_sequence_step_read};
+use ironrdp_rail::client::{RailClient, RailControlEvent, RailEvent, RailInputEvent};
 use tap::prelude::*;
 use tracing::{debug, error, info, trace, warn};
 use wasm_bindgen::{JsCast as _, JsValue};
@@ -62,21 +68,26 @@ struct SecurityConfig {
     enable_standard_rdp_security: bool,
 }
 
+impl SecurityConfig {
+    /// Whether the session offers CredSSP, which standard RDP security turns off.
+    fn credssp(self) -> bool {
+        self.enable_credssp && !self.enable_standard_rdp_security
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct SessionBuilder(Rc<RefCell<SessionBuilderInner>>);
 
 struct SessionBuilderInner {
-    username: Option<String>,
     destination: Option<String>,
-    server_domain: Option<String>,
-    password: Option<String>,
     proxy_address: Option<String>,
     websocket_protocols: Result<Option<js_sys::Array>, &'static str>,
     auth_token: Option<String>,
     pcb: Option<String>,
     vmconnect: Option<String>,
-    kdc_proxy_url: Option<String>,
     entra_assertion_callback: Option<js_sys::Function>,
+    /// An error when the extension was given something other than a function, so `connect()` reports the misuse.
+    credentials_callback: Result<Option<js_sys::Function>, &'static str>,
     client_name: String,
     desktop_size: DesktopSize,
 
@@ -108,6 +119,11 @@ struct SessionBuilderInner {
     drive_request_callback: Option<js_sys::Function>,
 
     use_display_control: bool,
+    // Set by the `remote_app` extension: the program a RemoteApp session starts (`crate::rail`).
+    // `Err` holds the reason the extension value was rejected.
+    remote_app: Option<Result<ironrdp_rail::pdu::ExecutePdu, String>>,
+    rail_windows_callback: Option<js_sys::Function>,
+    rail_execute_result_callback: Option<js_sys::Function>,
     audio_playback_callback: Option<js_sys::Function>,
     camera_callback: Option<js_sys::Function>,
     camera_name: Option<String>,
@@ -129,17 +145,17 @@ struct SessionBuilderInner {
 impl Default for SessionBuilderInner {
     fn default() -> Self {
         Self {
-            username: None,
             destination: None,
-            server_domain: None,
-            password: None,
             proxy_address: None,
             websocket_protocols: Ok(None),
             auth_token: None,
             pcb: None,
             vmconnect: None,
-            kdc_proxy_url: None,
+            remote_app: None,
+            rail_windows_callback: None,
+            rail_execute_result_callback: None,
             entra_assertion_callback: None,
+            credentials_callback: Ok(None),
             client_name: "ironrdp-web".to_owned(),
             desktop_size: DesktopSize {
                 width: DEFAULT_WIDTH,
@@ -197,9 +213,12 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
         Self(Rc::new(RefCell::new(SessionBuilderInner::default())))
     }
 
-    /// Required
+    /// Ignored: credentials come from the `credentials_callback` extension.
     fn username(&self, username: String) -> Self {
-        self.0.borrow_mut().username = Some(username);
+        // The `iron-remote-desktop` service passes an empty string for a value the application left out.
+        if !username.is_empty() {
+            warn!("Username is ignored by IronRDP; use the credentials_callback extension");
+        }
         self.clone()
     }
 
@@ -209,19 +228,21 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
         self.clone()
     }
 
-    /// Optional
+    /// Ignored: the domain comes from the `credentials_callback` extension.
     fn server_domain(&self, server_domain: String) -> Self {
-        self.0.borrow_mut().server_domain = if server_domain.is_empty() {
-            None
-        } else {
-            Some(server_domain)
-        };
+        // The `iron-remote-desktop` service passes an empty string for a value the application left out.
+        if !server_domain.is_empty() {
+            warn!("Server domain is ignored by IronRDP; use the credentials_callback extension");
+        }
         self.clone()
     }
 
-    /// Required
+    /// Ignored: credentials come from the `credentials_callback` extension.
     fn password(&self, password: String) -> Self {
-        self.0.borrow_mut().password = Some(password);
+        // The `iron-remote-desktop` service passes an empty string for a value the application left out.
+        if !password.is_empty() {
+            warn!("Password is ignored by IronRDP; use the credentials_callback extension");
+        }
         self.clone()
     }
 
@@ -326,12 +347,37 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
         iron_remote_desktop::extension_match! {
             match ext;
             |pcb: String| { self.0.borrow_mut().pcb = Some(pcb) };
+            |remote_app: JsValue| {
+                let parsed = crate::rail::parse_remote_app(&remote_app).map_err(|error| {
+                    warn!(%error, "Invalid remote_app");
+                    format!("{error:#}")
+                });
+                self.0.borrow_mut().remote_app = Some(parsed);
+            };
+            |rail_windows_callback: JsValue| {
+                self.0.borrow_mut().rail_windows_callback = rail_windows_callback.dyn_into::<js_sys::Function>().ok();
+            };
+            |rail_execute_result_callback: JsValue| {
+                self.0.borrow_mut().rail_execute_result_callback =
+                    rail_execute_result_callback.dyn_into::<js_sys::Function>().ok();
+            };
             |vmconnect: String| { self.0.borrow_mut().vmconnect = Some(vmconnect) };
-            |kdc_proxy_url: String| { self.0.borrow_mut().kdc_proxy_url = Some(kdc_proxy_url) };
             |entra_assertion: JsValue| {
                 // A function signing the RDP assertion (see entra::perform_entra_auth); anything else leaves
                 // Microsoft Entra ID sign-in off.
                 self.0.borrow_mut().entra_assertion_callback = entra_assertion.dyn_into::<js_sys::Function>().ok();
+            };
+            |credentials_callback: JsValue| {
+                // A function returning the credentials (see Logon::resolve).
+                let callback = match credentials_callback.dyn_into::<js_sys::Function>() {
+                    Ok(callback) => Ok(Some(callback)),
+                    Err(value) => {
+                        // The value may hold the credentials themselves, so only its type is logged.
+                        error!(value = %describe_js_value(&value), "Invalid credentials_callback extension");
+                        Err("credentials_callback extension must be a function")
+                    }
+                };
+                self.0.borrow_mut().credentials_callback = callback;
             };
             |display_control: bool| { self.0.borrow_mut().use_display_control = display_control };
             |audio_playback: JsValue| {
@@ -516,17 +562,14 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
 
     async fn connect(&self) -> Result<Self::Session, Self::Error> {
         let (
-            username,
             destination,
-            server_domain,
-            password,
             proxy_address,
             websocket_protocols,
             auth_token,
             pcb,
             vmconnect,
-            kdc_proxy_url,
             entra_assertion_callback,
+            credentials_callback,
             client_name,
             desktop_size,
             render_canvas,
@@ -559,25 +602,12 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
 
             websocket_protocols = inner.websocket_protocols.clone().map_err(anyhow::Error::msg)?;
             entra_assertion_callback = inner.entra_assertion_callback.clone();
-            // With Microsoft Entra ID sign-in the server takes the user from the access token.
-            let credentials_optional = entra_assertion_callback.is_some();
-            username = inner
-                .username
-                .clone()
-                .or_else(|| credentials_optional.then(String::new))
-                .context("username missing")?;
+            credentials_callback = inner.credentials_callback.clone().map_err(anyhow::Error::msg)?;
             destination = inner.destination.clone().context("destination missing")?;
-            server_domain = inner.server_domain.clone();
-            password = inner
-                .password
-                .clone()
-                .or_else(|| credentials_optional.then(String::new))
-                .context("password missing")?;
             proxy_address = inner.proxy_address.clone().context("proxy_address missing")?;
             auth_token = inner.auth_token.clone().context("auth_token missing")?;
             pcb = inner.pcb.clone();
             vmconnect = inner.vmconnect.clone();
-            kdc_proxy_url = inner.kdc_proxy_url.clone();
             client_name = inner.client_name.clone();
             desktop_size = inner.desktop_size;
 
@@ -630,17 +660,38 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             );
         }
 
+        if vmconnect.is_some() && !security.credssp() {
+            return Err(anyhow::Error::msg("VMConnect requires CredSSP").into());
+        }
+
+        // RemoteApp: the program is launched on the RAIL channel once it is up (MS-RDPERP 2.2.2.3.1).
+        // An invalid program is refused here, before the user is asked for credentials.
+        let (initial_rail_execute, rail_windows_callback, rail_execute_result_callback) = {
+            let inner = self.0.borrow();
+            let initial_rail_execute = match &inner.remote_app {
+                Some(Ok(execute)) => Some(execute.clone()),
+                Some(Err(error)) => return Err(anyhow::anyhow!("invalid remote_app extension: {error}").into()),
+                None => None,
+            };
+            (
+                initial_rail_execute,
+                inner.rail_windows_callback.clone(),
+                inner.rail_execute_result_callback.clone(),
+            )
+        };
+
+        let mut logon = Logon::resolve(
+            entra_assertion_callback.is_some(),
+            credentials_callback.as_ref(),
+            security.credssp(),
+        )
+        .await?;
+
+        let kdc_proxy_url = logon.kdc_proxy_url.take();
+
         info!("Connect to RDP host");
 
-        let mut config = build_config(
-            username,
-            password,
-            server_domain,
-            client_name.clone(),
-            desktop_size,
-            legacy_graphics,
-            security,
-        );
+        let mut config = build_config(logon, client_name.clone(), desktop_size, legacy_graphics, security);
 
         // Audio playback (RDPSND) when a callback takes the audio.
         let audio_playback_callback = self.0.borrow().audio_playback_callback.clone();
@@ -658,10 +709,6 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             config.performance_flags = performance_flags;
         }
 
-        if let Some(factor) = self.0.borrow().desktop_scale_factor {
-            config.desktop_scale_factor = factor;
-            config.device_scale_factor = Some(DeviceScaleFactor::from_desktop_scale_factor(factor).value());
-        }
         if let (Some(depth), Some(bitmap)) = (self.0.borrow().color_depth, config.bitmap.as_mut()) {
             bitmap.color_depth = depth;
         }
@@ -674,6 +721,22 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
                 monitors: layout.monitors,
             });
         }
+        // After the monitor layout, whose desktop the physical size sent with the scale measures.
+        if let Some(factor) = self.0.borrow().desktop_scale_factor {
+            crate::display_scale::set_desktop_scale_factor(&mut config, factor);
+        }
+
+        let rail = initial_rail_execute.is_some().then(|| {
+            config.remote_application_mode = true;
+            // UNTESTED: the Remote Programs capability set carries this level; no test reaches the Confirm Active
+            // PDU. When changing it, check that a Windows server answers the RAIL handshake with a HandshakeEx PDU.
+            config.rail_support_level = crate::rail::REMOTE_APP_SUPPORT_LEVEL;
+            crate::rail::channel(
+                config.client_build,
+                config.desktop_size.width,
+                config.desktop_size.height,
+            )
+        });
 
         let (input_events_tx, input_events_rx) = mpsc::unbounded();
 
@@ -770,6 +833,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
         }
 
         let use_display_control = self.0.borrow().use_display_control;
+        let held_layout = HeldLayout::default();
 
         // Camera redirection (RDPECAM) when a callback takes the capture requests.
         let camera_callback = self.0.borrow().camera_callback.clone();
@@ -793,7 +857,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             None
         };
 
-        let (connection_result, ws, leftover) = connect(ConnectParams {
+        let (connection_result, ws, leftover) = Box::pin(connect(ConnectParams {
             ws,
             config,
             proxy_auth_token: auth_token,
@@ -808,13 +872,15 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             drive_backend,
             computer_name: client_name.clone(),
             use_display_control,
+            held_layout: held_layout.clone(),
             audio_backend: audio_playback_callback
                 .is_some()
                 .then(|| crate::audio::WasmAudioBackend::new(input_events_tx.clone())),
             camera_channels,
             legacy_graphics,
             h264: h264.map(|codec| (codec, input_events_tx.clone())),
-        })
+            rail,
+        }))
         .await?;
 
         info!("Connected!");
@@ -839,6 +905,10 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             camera,
             monitor_layout_callback,
             drive_request_callback,
+            rail_windows_callback,
+            rail_execute_result_callback,
+            initial_rail_execute: RefCell::new(initial_rail_execute),
+            held_layout,
 
             input_events_rx: RefCell::new(Some(input_events_rx)),
             rdp_reader: RefCell::new(Some((rdp_reader, leftover))),
@@ -975,6 +1045,10 @@ pub(crate) enum RdpInputEvent {
     TerminateSession,
     /// The graphics pipeline's H.264 decoder finished a picture.
     GraphicsDecoded,
+    /// A launch or a window command for the RAIL channel (`crate::rail`).
+    Rail(RailCommand),
+    /// Time to release what waited for the server's RAIL handshake.
+    RailRelease,
 }
 
 pub(crate) struct SessionTerminationInfo {
@@ -1002,6 +1076,12 @@ pub(crate) struct Session {
     camera: Option<crate::camera::CameraSink>,
     monitor_layout_callback: Option<js_sys::Function>,
     drive_request_callback: Option<js_sys::Function>,
+    rail_windows_callback: Option<js_sys::Function>,
+    rail_execute_result_callback: Option<js_sys::Function>,
+    /// The `remote_app` program, queued on the RAIL channel when `run` starts.
+    initial_rail_execute: RefCell<Option<ironrdp_rail::pdu::ExecutePdu>>,
+    /// A resize asked for before Display Control was ready, which the channel sends once it is.
+    held_layout: HeldLayout,
 
     // Consumed when `run` is called
     input_events_rx: RefCell<Option<mpsc::UnboundedReceiver<RdpInputEvent>>>,
@@ -1076,6 +1156,160 @@ impl Session {
 
         Ok(())
     }
+
+    /// Runs after each step of a RemoteApp session.
+    /// It acts on the RAIL channel's events, follows the desktop size, paints what changed and reports the window list.
+    fn present_remote_app(
+        &self,
+        active_stage: &mut ironrdp::session::ActiveStage,
+        rail_desktop: &mut RailDesktop,
+        image: &DecodedImage,
+        (gui, draw_buffer): (&Canvas, &mut WriteBuf),
+    ) -> Result<(), IronError> {
+        let events = active_stage
+            .get_svc_processor_mut::<RailClient>()
+            .map(RailClient::take_events)
+            .unwrap_or_default();
+        for event in events {
+            match event {
+                RailEvent::Handshake { .. } => {
+                    let input_events_tx = self.input_events_tx.clone();
+                    spawn_local(async move {
+                        gloo_timers::future::TimeoutFuture::new(crate::rail::RELEASE_AFTER_HANDSHAKE_MS).await;
+                        let _ = input_events_tx.unbounded_send(RdpInputEvent::RailRelease);
+                    });
+                }
+                RailEvent::ExecuteResult(result) => {
+                    // UNTESTED: each launch's answer reaches `rail_execute_result_callback`, which is how the page
+                    // learns that a program failed to start. When changing this arm, check a launch the server
+                    // refuses (a mistyped path answers `fileNotFound`).
+                    if result.result != ironrdp_rail::pdu::ExecuteResult::Ok {
+                        warn!(program = %result.executable, result = ?result.result, code = result.raw_result, "RemoteApp launch failed");
+                    }
+                    if let Some(callback) = &self.rail_execute_result_callback
+                        && let Err(error) = callback.call1(&JsValue::NULL, &crate::rail::execute_result_to_js(&result))
+                    {
+                        warn!(?error, "RemoteApp execute result callback failed");
+                    }
+                }
+                RailEvent::Control(RailControlEvent::Cloak(cloak)) => {
+                    rail_desktop.cloak(cloak.window_id, cloak.cloaked)
+                }
+                RailEvent::Control(RailControlEvent::ZOrderSync(sync)) => {
+                    rail_desktop.set_marker_window(sync.window_id_marker)
+                }
+                // UNTESTED: the server's tracking sizes and Move/Size Start and End reach the compositor, which
+                // moves or resizes the window on the client; its handling is tested, this wiring is not. When
+                // changing these arms, check a drag by a window's title bar and by its corner.
+                RailEvent::Control(RailControlEvent::MinMaxInfo(info)) => rail_desktop.set_min_max_info(&info),
+                RailEvent::Control(RailControlEvent::LocalMoveSize(move_size)) => {
+                    rail_desktop.local_move_size(&move_size)
+                }
+                other => debug!(?other, "RAIL event"),
+            }
+        }
+
+        // UNTESTED: after a reactivation at a new size, the compositor follows the desktop image and the server is
+        // told the new work area, or maximized windows keep the old size. When changing this, check a resize
+        // through Display Control in a RemoteApp session.
+        if rail_desktop.size() != (image.width(), image.height()) {
+            rail_desktop.resize(image.width(), image.height());
+            if let Some(messages) = active_stage
+                .get_svc_processor_mut::<RailClient>()
+                .map(|rail| rail.update_desktop_size(image.width(), image.height()))
+            {
+                self.send_rail_messages(active_stage, messages)?;
+            }
+        }
+
+        // UNTESTED: the commands that grow the windows a reconnect left at 640 x 480 reach the RAIL channel here.
+        // The compositor's choice of commands is tested; this forwarding is not.
+        // When changing it, reconnect a RemoteApp session smaller than 800 x 600 with a maximized window, and check
+        // that the window fills the desktop again.
+        for (window_id, command) in rail_desktop.take_window_commands() {
+            debug!(
+                window_id,
+                ?command,
+                "Growing a RemoteApp window a reconnect left smaller"
+            );
+            let event = RailInputEvent::SystemCommand(ironrdp_rail::pdu::SystemCommandPdu { window_id, command });
+            let queued = active_stage
+                .get_svc_processor_mut::<RailClient>()
+                .map(|rail| rail.queue_input(event));
+            match queued {
+                Some(Ok(messages)) => self.send_rail_messages(active_stage, messages)?,
+                Some(Err(error)) => warn!(%error, window_id, "RemoteApp window command refused"),
+                None => {}
+            }
+        }
+
+        for rect in rail_desktop.compose(image.data(), image.width()) {
+            let region = rail_desktop.extract(&rect, draw_buffer);
+            gui.draw(draw_buffer.filled_mut(), region)
+                .context("draw RemoteApp windows")?;
+            draw_buffer.clear();
+        }
+
+        if let Some(windows) = rail_desktop.take_window_list()
+            && let Some(callback) = &self.rail_windows_callback
+            && let Err(error) = callback.call1(&JsValue::NULL, &crate::rail::window_list_to_js(&windows))
+        {
+            warn!(?error, "RemoteApp window list callback failed");
+        }
+
+        Ok(())
+    }
+
+    /// Sends what the RAIL channel queued.
+    fn send_rail_messages(
+        &self,
+        active_stage: &ironrdp::session::ActiveStage,
+        messages: ironrdp_rail::client::RailSvcMessages,
+    ) -> Result<(), IronError> {
+        let frame = active_stage.process_svc_processor_messages(messages)?;
+        if !frame.is_empty() {
+            self.writer_tx
+                .unbounded_send(frame)
+                .context("Send frame to writer task")?;
+        }
+        Ok(())
+    }
+}
+
+/// Processes the browser's input in a RemoteApp session.
+/// While a window is moved on the client, the pointer's moves are kept from the server.
+/// When the drag ends, the window's new place goes on the RAIL channel ahead of the button's release, which ends the
+/// server's move.
+fn process_remote_app_input(
+    active_stage: &mut ironrdp::session::ActiveStage,
+    image: &mut DecodedImage,
+    rail_desktop: &mut RailDesktop,
+    events: &[FastPathInputEvent],
+) -> Result<Vec<ActiveStageOutput>, IronError> {
+    let RoutedInput { window_move, events } = rail_desktop.route_input(events);
+    let mut outputs = Vec::new();
+    if let Some(window_move) = window_move {
+        // UNTESTED: the Client Window Move PDU must reach the server before the release that follows it, or the server
+        // ends the move where the pointer is and the window jumps.
+        // `route_input` is tested; this ordering is not.
+        // When changing it, check that a window dragged by its title bar stays where it is let go.
+        let messages = active_stage
+            .get_svc_processor_mut::<RailClient>()
+            .map(|rail| rail.queue_input(RailInputEvent::WindowMove(window_move)));
+        match messages {
+            Some(Ok(messages)) => outputs.push(ActiveStageOutput::ResponseFrame(
+                active_stage.process_svc_processor_messages(messages)?,
+            )),
+            Some(Err(error)) => warn!(%error, "RemoteApp window move refused"),
+            None => {}
+        }
+    }
+    outputs.extend(
+        active_stage
+            .process_fastpath_input(image, &events)
+            .context("fast path input events processing")?,
+    );
+    Ok(outputs)
 }
 
 impl iron_remote_desktop::Session for Session {
@@ -1142,6 +1376,7 @@ impl iron_remote_desktop::Session for Session {
         let activation_factory = connection_result.activation_factory;
 
         let mut suppress_output_support = connection_result.suppress_output_support;
+        let window_support_level = connection_result.window_support_level;
 
         let mut active_stage = ActiveStageBuilder {
             static_channels: connection_result.static_channels,
@@ -1154,6 +1389,21 @@ impl iron_remote_desktop::Session for Session {
             pointer_software_rendering: connection_result.pointer_software_rendering,
         }
         .build();
+        // As after a reactivation: without it the session drops the windowing orders of a RemoteApp session.
+        active_stage.set_window_support_level(window_support_level);
+
+        // RemoteApp: the windows composed onto the canvas, and the program queued until the RAIL handshake.
+        let mut rail_desktop = active_stage
+            .get_svc_processor::<RailClient>()
+            .is_some()
+            .then(|| RailDesktop::new(image.width(), image.height()));
+        if let Some(execute) = self.initial_rail_execute.borrow_mut().take() {
+            let rail = active_stage
+                .get_svc_processor_mut::<RailClient>()
+                .context("RemoteApp launch without a RAIL channel")?;
+            let messages = rail.queue_execute(execute).context("queue the RemoteApp launch")?;
+            self.send_rail_messages(&active_stage, messages)?;
+        }
 
         // Timer interval for driving clipboard lock timeouts (5 second interval)
         let mut cleanup_interval = IntervalStream::new(5_000).fuse();
@@ -1327,10 +1577,14 @@ impl iron_remote_desktop::Session for Session {
                                 }
                             }
                         }
-                        RdpInputEvent::FastPath(events) => {
-                            active_stage.process_fastpath_input(&mut image, &events)
-                                .context("fast path input events processing")?
-                        }
+                        RdpInputEvent::FastPath(events) => match rail_desktop.as_mut() {
+                            Some(rail_desktop) => {
+                                process_remote_app_input(&mut active_stage, &mut image, rail_desktop, &events)?
+                            }
+                            None => active_stage
+                                .process_fastpath_input(&mut image, &events)
+                                .context("fast path input events processing")?,
+                        },
                         RdpInputEvent::Resize { width, height, scale_factor, physical_size } => {
                             debug!(width, height, scale_factor, "Resize event received");
                             if width == 0 || height == 0 {
@@ -1338,6 +1592,11 @@ impl iron_remote_desktop::Session for Session {
                                 Vec::new()
                             } else if let Some(response_frame) = active_stage.encode_resize(width, height, scale_factor, physical_size) {
                                 vec![ActiveStageOutput::ResponseFrame(response_frame?)]
+                            } else if active_stage.display_control_ready() == Some(false) {
+                                // UNTESTED: no test sends an early resize through this loop; `HeldLayout` is tested.
+                                debug!("Resize held until the Display Control capabilities arrive");
+                                self.held_layout.hold(LayoutRequest { width, height, scale_factor, physical_size });
+                                Vec::new()
                             } else {
                                 debug!("Resize event ignored");
                                 Vec::new()
@@ -1419,6 +1678,37 @@ impl iron_remote_desktop::Session for Session {
                         RdpInputEvent::GraphicsDecoded => {
                             active_stage.poll_graphics_pipeline(&mut image, crate::h264::now())?
                         }
+                        RdpInputEvent::Rail(command) => {
+                            // UNTESTED: `rail_window_command` and `rail_execute` reach the RAIL channel here; their
+                            // parsing is tested, this forwarding is not. When changing it, check that restoring a
+                            // minimized window from the page brings it back.
+                            let messages = active_stage.get_svc_processor_mut::<RailClient>().map(|rail| match command {
+                                RailCommand::Execute(execute) => rail.queue_execute(execute),
+                                RailCommand::Window(event) => rail.queue_input(event),
+                            });
+                            match messages {
+                                Some(Ok(messages)) => {
+                                    vec![ActiveStageOutput::ResponseFrame(active_stage.process_svc_processor_messages(messages)?)]
+                                }
+                                Some(Err(error)) => {
+                                    warn!(%error, "RemoteApp command refused");
+                                    Vec::new()
+                                }
+                                None => {
+                                    warn!("RemoteApp command ignored: the session is not a RemoteApp session");
+                                    Vec::new()
+                                }
+                            }
+                        }
+                        RdpInputEvent::RailRelease => {
+                            match active_stage.get_svc_processor_mut::<RailClient>().map(RailClient::release_queued_after_handshake) {
+                                Some(messages) => {
+                                    let messages = messages.context("release RemoteApp launches")?;
+                                    vec![ActiveStageOutput::ResponseFrame(active_stage.process_svc_processor_messages(messages)?)]
+                                }
+                                None => Vec::new(),
+                            }
+                        }
                     }
                 }
                 _ = decode_tick => {
@@ -1462,10 +1752,18 @@ impl iron_remote_desktop::Session for Session {
                             .context("Send frame to writer task")?;
                     }
                     ActiveStageOutput::GraphicsUpdate(region) => {
-                        let region = extract_partial_image(&image, region, &mut draw_buffer);
-                        gui.draw(draw_buffer.filled_mut(), region)
-                            .context("draw updated region")?;
-                        draw_buffer.clear();
+                        if let Some(rail_desktop) = &mut rail_desktop {
+                            // RemoteApp shows the desktop image only inside windows drawn from it.
+                            // UNTESTED: without Enhanced RemoteApp, the server draws its windows into the desktop
+                            // image and they are composed from it. The compositor's handling is tested, this wiring
+                            // is not; when changing it, check that typing in a window drawn this way shows.
+                            rail_desktop.desktop_image_updated(&region);
+                        } else {
+                            let region = extract_partial_image(&image, region, &mut draw_buffer);
+                            gui.draw(draw_buffer.filled_mut(), region)
+                                .context("draw updated region")?;
+                            draw_buffer.clear();
+                        }
                     }
                     ActiveStageOutput::PointerDefault => {
                         self.set_cursor_style(CursorStyle::Default)?;
@@ -1509,8 +1807,25 @@ impl iron_remote_desktop::Session for Session {
                         debug!(monitor_count = monitors.len(), "Received remote monitor layout");
                         self.report_monitor_layout(&monitors);
                     }
-                    ActiveStageOutput::WindowingOrders(_) | ActiveStageOutput::WindowSurfaceUpdates(_) => {
-                        // RemoteApp windows are not meaningful to the protocol-agnostic web component.
+                    ActiveStageOutput::WindowingOrders(orders) => {
+                        if let Some(rail_desktop) = &mut rail_desktop {
+                            rail_desktop.apply_orders(&orders);
+                        }
+                    }
+                    ActiveStageOutput::WindowSurfaceUpdates(updates) => {
+                        // UNTESTED: with Enhanced RemoteApp a window's pixels arrive only as these surface updates.
+                        // The compositor's handling is tested, this wiring is not; when changing it, check a
+                        // session whose windows come as graphics pipeline surfaces.
+                        if let Some(rail_desktop) = &mut rail_desktop {
+                            for update in &updates {
+                                rail_desktop.apply_surface_pixels(
+                                    update.window_id,
+                                    (update.width, update.height),
+                                    &update.region,
+                                    &update.data,
+                                );
+                            }
+                        }
                     }
                     ActiveStageOutput::DeactivateAll => {
                         // Execute the Deactivation-Reactivation Sequence:
@@ -1598,8 +1913,24 @@ impl iron_remote_desktop::Session for Session {
                     ActiveStageOutput::SessionId(session_id) => {
                         debug!(session_id, "Remote session ID");
                     }
+                    ActiveStageOutput::KeyboardIndicators(indicators) => {
+                        debug!(?indicators, "Remote keyboard indicators");
+                    }
+                    ActiveStageOutput::KeyboardImeStatus(status) => {
+                        debug!(?status, "Remote IME status");
+                    }
+                    ActiveStageOutput::PlaySound(sound) => {
+                        debug!(?sound, "Server requested a beep");
+                    }
+                    ActiveStageOutput::ServerStatus(status) => {
+                        debug!(code = status.0, description = status.description(), "Server status");
+                    }
                     ActiveStageOutput::Terminate(reason) => break 'outer reason,
                 }
+            }
+
+            if let Some(rail_desktop) = &mut rail_desktop {
+                self.present_remote_app(&mut active_stage, rail_desktop, &image, (&gui, &mut draw_buffer))?;
             }
         };
 
@@ -1674,13 +2005,16 @@ impl iron_remote_desktop::Session for Session {
         physical_width: Option<u32>,
         physical_height: Option<u32>,
     ) {
+        let given = physical_width.and_then(|width| physical_height.map(|height| (width, height)));
+        // UNTESTED: no test calls `resize`; `display_scale::layout_physical_size` is tested.
+        let physical_size = crate::display_scale::layout_physical_size(width, height, scale_factor, given);
         if self
             .input_events_tx
             .unbounded_send(RdpInputEvent::Resize {
                 width,
                 height,
                 scale_factor,
-                physical_size: physical_width.and_then(|width| physical_height.map(|height| (width, height))),
+                physical_size,
             })
             .is_err()
         {
@@ -1744,6 +2078,22 @@ impl iron_remote_desktop::Session for Session {
                     .context("send file contents response")
                     .map_err(IronError::from)?;
 
+                return Ok(JsValue::NULL);
+            };
+            |rail_window_command: JsValue| {
+                let event = crate::rail::parse_window_command(&rail_window_command).map_err(IronError::from)?;
+                self.input_events_tx
+                    .unbounded_send(RdpInputEvent::Rail(RailCommand::Window(event)))
+                    .context("send RemoteApp window command")
+                    .map_err(IronError::from)?;
+                return Ok(JsValue::NULL);
+            };
+            |rail_execute: JsValue| {
+                let execute = crate::rail::parse_remote_app(&rail_execute).map_err(IronError::from)?;
+                self.input_events_tx
+                    .unbounded_send(RdpInputEvent::Rail(RailCommand::Execute(execute)))
+                    .context("send RemoteApp launch")
+                    .map_err(IronError::from)?;
                 return Ok(JsValue::NULL);
             };
             |display_updates: JsValue| {
@@ -2162,9 +2512,7 @@ fn parse_file_metadata_array(files: JsValue) -> Result<Vec<FileMetadata>, IronEr
     reason = "a `Config` literal must name every field, including the deprecated one"
 )]
 fn build_config(
-    username: String,
-    password: String,
-    domain: Option<String>,
+    logon: Logon,
     client_name: String,
     desktop_size: DesktopSize,
     legacy_graphics: bool,
@@ -2178,20 +2526,29 @@ fn build_config(
             color_depth: 32,
             lossy_compression: false,
             codecs: BitmapCodecs(Vec::new()),
+            drawing_orders: false,
         }
     } else {
         connector::BitmapConfig {
             color_depth: 16,
             lossy_compression: true,
             codecs: client_codecs_capabilities(&[]).expect("can't panic for &[]"),
+            drawing_orders: false,
         }
     };
 
+    let Logon {
+        credentials,
+        domain,
+        autologon,
+        ..
+    } = logon;
+
     connector::Config {
-        credentials: Credentials::UsernamePassword { username, password },
+        credentials,
         domain,
         enable_tls: !security.enable_standard_rdp_security,
-        enable_credssp: security.enable_credssp && !security.enable_standard_rdp_security,
+        enable_credssp: security.credssp(),
         enable_standard_rdp_security: security.enable_standard_rdp_security,
         keyboard_type: ironrdp::pdu::gcc::KeyboardType::IBM_ENHANCED,
         keyboard_subtype: 0,
@@ -2221,7 +2578,7 @@ fn build_config(
         platform: ironrdp::pdu::rdp::capability_sets::MajorPlatformType::UNSPECIFIED,
         compression_type: None,
         enable_server_pointer: true,
-        autologon: false,
+        autologon,
         enable_audio_playback: false,
         enable_audio_capture: false,
         audio_playback_mode: None,
@@ -2302,11 +2659,15 @@ struct ConnectParams {
     /// `computer_name` when constructing the `Rdpdr` processor.
     computer_name: String,
     use_display_control: bool,
+    /// The layout the Display Control channel sends when the server's capabilities arrive.
+    held_layout: HeldLayout,
     audio_backend: Option<crate::audio::WasmAudioBackend>,
     camera_channels: Option<crate::camera::CameraChannels>,
     legacy_graphics: bool,
     /// The WebCodecs codec string to decode H.264 with, and where to announce finished pictures.
     h264: Option<(&'static str, mpsc::UnboundedSender<RdpInputEvent>)>,
+    /// The RAIL channel of a RemoteApp session.
+    rail: Option<RailClient>,
 }
 
 fn default_printer_driver_name() -> String {
@@ -2343,6 +2704,112 @@ fn macos_major_version_from_user_agent(user_agent: &str) -> Option<u32> {
 
 struct NoopGraphicsPipelineHandler;
 impl GraphicsPipelineHandler for NoopGraphicsPipelineHandler {}
+
+/// The graphics pipeline's handler when the browser decodes no H.264: the capability sets the
+/// pipeline offers by default, each with AVC turned off, and version 10.7 without scaled maps.
+///
+/// The defaults enable AVC in every set past version 8, and the pipeline leaves out the sets it
+/// cannot honor, so a client without a decoder would offer version 8 ([MS-RDPEGFX] 2.2.3.1) alone.
+/// A version 8.1 set without `AVC420_ENABLED` (2.2.3.2) and a version 10 set with `AVC_DISABLED`
+/// (2.2.3.3 to 2.2.3.10) need no H.264.
+///
+/// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/
+struct AvcDisabledGraphicsPipelineHandler;
+
+impl GraphicsPipelineHandler for AvcDisabledGraphicsPipelineHandler {
+    fn capabilities(&self) -> Vec<CapabilitySet> {
+        NoopGraphicsPipelineHandler
+            .capabilities()
+            .into_iter()
+            .filter_map(without_avc)
+            .map(without_scaled_maps)
+            .collect()
+    }
+}
+
+/// The graphics pipeline's handler when the browser decodes H.264: the capability sets the pipeline
+/// offers by default, with version 10.7 without scaled maps, as without H.264
+/// ([`without_scaled_maps`]).
+struct H264GraphicsPipelineHandler;
+
+impl GraphicsPipelineHandler for H264GraphicsPipelineHandler {
+    fn capabilities(&self) -> Vec<CapabilitySet> {
+        NoopGraphicsPipelineHandler
+            .capabilities()
+            .into_iter()
+            .map(without_scaled_maps)
+            .collect()
+    }
+}
+
+/// `capability`, asking for unscaled surface maps if it is version 10.7 (`SCALEDMAP_DISABLE`,
+/// [MS-RDPEGFX] 2.2.3.10).
+///
+/// Windows Server 2025 maps a RemoteApp window with a Map Surface to Scaled Window PDU (2.2.2.23)
+/// whose target is the surface's size, rounded up to a multiple of 64, rather than the window's,
+/// and the pipeline, which scales the mapped area to the target, then draws the window stretched
+/// and cut off at its edges. Asked for unscaled maps, the server maps windows with Map Surface to
+/// Window PDUs (2.2.2.20).
+///
+/// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/
+fn without_scaled_maps(capability: CapabilitySet) -> CapabilitySet {
+    use ironrdp_egfx::pdu::CapabilitiesV107Flags;
+
+    match capability {
+        CapabilitySet::V10_7 { flags } => CapabilitySet::V10_7 {
+            flags: flags | CapabilitiesV107Flags::SCALEDMAP_DISABLE,
+        },
+        other => other,
+    }
+}
+
+/// `capability` with AVC turned off, or none for version 10.1, which has no flags to turn it off
+/// with ([MS-RDPEGFX] 2.2.3.4).
+///
+/// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/
+fn without_avc(capability: CapabilitySet) -> Option<CapabilitySet> {
+    use ironrdp_egfx::pdu::{
+        CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags, CapabilitiesV104Flags, CapabilitiesV107Flags,
+    };
+
+    let capability = match capability {
+        CapabilitySet::V8 { flags } => CapabilitySet::V8 { flags },
+        CapabilitySet::V8_1 { flags } => CapabilitySet::V8_1 {
+            flags: flags.difference(CapabilitiesV81Flags::AVC420_ENABLED),
+        },
+        CapabilitySet::V10 { flags } => CapabilitySet::V10 {
+            flags: flags | CapabilitiesV10Flags::AVC_DISABLED,
+        },
+        CapabilitySet::V10_1 => return None,
+        CapabilitySet::V10_2 { flags } => CapabilitySet::V10_2 {
+            flags: flags | CapabilitiesV10Flags::AVC_DISABLED,
+        },
+        CapabilitySet::V10_3 { flags } => CapabilitySet::V10_3 {
+            flags: flags | CapabilitiesV103Flags::AVC_DISABLED,
+        },
+        CapabilitySet::V10_4 { flags } => CapabilitySet::V10_4 {
+            flags: flags | CapabilitiesV104Flags::AVC_DISABLED,
+        },
+        CapabilitySet::V10_5 { flags } => CapabilitySet::V10_5 {
+            flags: flags | CapabilitiesV104Flags::AVC_DISABLED,
+        },
+        CapabilitySet::V10_6 { flags } => CapabilitySet::V10_6 {
+            flags: flags | CapabilitiesV104Flags::AVC_DISABLED,
+        },
+        CapabilitySet::V10_6Err { flags } => CapabilitySet::V10_6Err {
+            flags: flags | CapabilitiesV104Flags::AVC_DISABLED,
+        },
+        CapabilitySet::V10_7 { flags } => CapabilitySet::V10_7 {
+            flags: flags | CapabilitiesV107Flags::AVC_DISABLED,
+        },
+    };
+    Some(capability)
+}
+
+/// The graphics pipeline of a session that decodes no H.264.
+fn graphics_pipeline_without_h264() -> GraphicsPipelineClient {
+    GraphicsPipelineClient::new(Box::new(AvcDisabledGraphicsPipelineHandler), None)
+}
 
 fn attach_audio_and_printer_channels(
     connector: &mut ClientConnector,
@@ -2420,10 +2887,12 @@ async fn connect(
         drive_backend,
         computer_name,
         use_display_control,
+        held_layout,
         audio_backend,
         camera_channels,
         legacy_graphics,
         h264,
+        rail,
     }: ConnectParams,
 ) -> Result<(connector::ConnectionResult, WebSocket, BytesMut), IronError> {
     let mut framed = ironrdp_futures::LocalFuturesFramed::new(ws);
@@ -2441,6 +2910,10 @@ async fn connect(
         connector.attach_static_channel(CliprdrClient::new(Box::new(clipboard_backend)));
     }
 
+    if let Some(rail) = rail {
+        connector.attach_static_channel(rail);
+    }
+
     attach_audio_and_printer_channels(
         &mut connector,
         audio_backend,
@@ -2452,9 +2925,8 @@ async fn connect(
 
     let mut dynamic_channels = DrdynvcClient::new();
     if !legacy_graphics {
-        // Without an H.264 decoder, the pipeline filters out the AVC capability sets and falls
-        // back to non-AVC V8. AVC444 needs pictures decoded synchronously, which WebCodecs does
-        // not, so it is filtered out too, leaving V8.1 with AVC420.
+        // Without an H.264 decoder every version is offered with AVC off. With one, every version
+        // is offered: WebCodecs pictures come back as YUV planes, which AVC444 is combined from.
         let gfx = match h264 {
             Some((codec, tx)) => {
                 let budget = crate::h264::SessionBudget::new();
@@ -2465,15 +2937,16 @@ async fn connect(
                     });
                     Box::new(crate::h264::WebCodecsDecoder::new(codec, &budget, notify))
                 };
-                GraphicsPipelineClient::new(Box::new(NoopGraphicsPipelineHandler), Some(h264_decoder()))
+                GraphicsPipelineClient::new(Box::new(H264GraphicsPipelineHandler), Some(h264_decoder()))
                     .with_h264_decoder_factory(Box::new(move || Some(h264_decoder())))
             }
-            None => GraphicsPipelineClient::new(Box::new(NoopGraphicsPipelineHandler), None),
+            None => graphics_pipeline_without_h264(),
         };
         dynamic_channels = dynamic_channels.with_dynamic_channel(gfx);
     }
     if use_display_control {
-        dynamic_channels = dynamic_channels.with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
+        dynamic_channels =
+            dynamic_channels.with_dynamic_channel(DisplayControlClient::new(held_layout.on_capabilities()));
     }
     if let Some((enumeration, device)) = camera_channels {
         dynamic_channels = dynamic_channels.with_dynamic_channel(enumeration).with_listener(device);
@@ -2820,6 +3293,127 @@ mod tests {
 
     use super::*;
 
+    /// The capability sets a graphics pipeline advertises when its channel opens, decoded as the
+    /// server reads them.
+    fn advertised_capabilities(mut pipeline: GraphicsPipelineClient) -> Vec<CapabilitySet> {
+        use ironrdp::dvc::DvcProcessor as _;
+        use ironrdp_egfx::pdu::GfxPdu;
+
+        let messages = pipeline.start(0).expect("open the graphics channel");
+        let [message] = messages.as_slice() else {
+            panic!(
+                "expected one Capabilities Advertise PDU, got {} messages",
+                messages.len()
+            );
+        };
+        let bytes = ironrdp_core::encode_vec(message.as_ref()).expect("encode the advertisement");
+        let GfxPdu::CapabilitiesAdvertise(advertised) =
+            ironrdp_core::decode::<GfxPdu>(&bytes).expect("decode the advertisement")
+        else {
+            panic!("expected a Capabilities Advertise PDU");
+        };
+        advertised
+            .0
+            .iter()
+            .map(|capability| {
+                capability
+                    .parsed()
+                    .expect("decode a capability set")
+                    .expect("a known capability version")
+            })
+            .collect()
+    }
+
+    // oracle: spec MS-RDPEGFX §2.2.3.2 - a version 8.1 set without AVC420_ENABLED, and §2.2.3.3, §2.2.3.5 to
+    // §2.2.3.10 - a version 10 set with AVC_DISABLED, need no H.264 decoder.
+    // oracle: reference crates/ironrdp-egfx/src/client/mod.rs - the versions `GraphicsPipelineHandler::capabilities`
+    // offers by default, newest first, less 10.1.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn without_h264_every_graphics_version_is_offered_with_avc_off() {
+        use ironrdp_egfx::pdu::{
+            CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags, CapabilitiesV104Flags,
+            CapabilitiesV107Flags, CapabilityVersion,
+        };
+
+        let advertised = advertised_capabilities(graphics_pipeline_without_h264());
+
+        let versions: Vec<_> = advertised.iter().map(CapabilitySet::version).collect();
+        assert_eq!(
+            versions,
+            [
+                CapabilityVersion::V10_7,
+                CapabilityVersion::V10_6,
+                CapabilityVersion::V10_5,
+                CapabilityVersion::V10_4,
+                CapabilityVersion::V10_3,
+                CapabilityVersion::V10_2,
+                CapabilityVersion::V10,
+                CapabilityVersion::V8_1,
+                CapabilityVersion::V8,
+            ]
+        );
+        for capability in &advertised {
+            let avc_off = match capability {
+                CapabilitySet::V8 { .. } => true,
+                CapabilitySet::V8_1 { flags } => !flags.contains(CapabilitiesV81Flags::AVC420_ENABLED),
+                CapabilitySet::V10 { flags } | CapabilitySet::V10_2 { flags } => {
+                    flags.contains(CapabilitiesV10Flags::AVC_DISABLED)
+                }
+                CapabilitySet::V10_3 { flags } => flags.contains(CapabilitiesV103Flags::AVC_DISABLED),
+                CapabilitySet::V10_4 { flags }
+                | CapabilitySet::V10_5 { flags }
+                | CapabilitySet::V10_6 { flags }
+                | CapabilitySet::V10_6Err { flags } => flags.contains(CapabilitiesV104Flags::AVC_DISABLED),
+                CapabilitySet::V10_7 { flags } => flags.contains(CapabilitiesV107Flags::AVC_DISABLED),
+                CapabilitySet::V10_1 => false,
+            };
+            assert!(avc_off, "{capability:?} leaves AVC on");
+        }
+    }
+
+    // oracle: regression Windows Server 2025 mapped RemoteApp windows with MapSurfaceToScaledWindow whose target was
+    // the surface's size, and the pipeline drew menus and dialogs stretched and cut off; spec MS-RDPEGFX §2.2.3.10 -
+    // SCALEDMAP_DISABLE asks for unscaled maps.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn without_h264_version_10_7_asks_for_unscaled_surface_maps() {
+        use ironrdp_egfx::pdu::CapabilitiesV107Flags;
+
+        let advertised = advertised_capabilities(graphics_pipeline_without_h264());
+
+        let v10_7 = advertised
+            .iter()
+            .find_map(|capability| match capability {
+                CapabilitySet::V10_7 { flags } => Some(*flags),
+                _ => None,
+            })
+            .expect("version 10.7 is offered");
+        assert!(v10_7.contains(CapabilitiesV107Flags::SCALEDMAP_DISABLE), "{v10_7:?}");
+    }
+
+    // oracle: spec MS-RDPEGFX §2.2.3.10 - SCALEDMAP_DISABLE asks for unscaled maps, whatever the
+    // AVC flags, so a client offering H.264 at version 10.7 needs it too
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn with_h264_version_10_7_asks_for_unscaled_surface_maps() {
+        use ironrdp_egfx::pdu::CapabilitiesV107Flags;
+
+        let capabilities = H264GraphicsPipelineHandler.capabilities();
+        let defaults = NoopGraphicsPipelineHandler.capabilities();
+
+        assert_eq!(capabilities.len(), defaults.len(), "{capabilities:?}");
+        let v10_7 = capabilities
+            .iter()
+            .find_map(|capability| match capability {
+                CapabilitySet::V10_7 { flags } => Some(*flags),
+                _ => None,
+            })
+            .expect("version 10.7 is offered");
+        assert!(v10_7.contains(CapabilitiesV107Flags::SCALEDMAP_DISABLE), "{v10_7:?}");
+        assert!(!v10_7.contains(CapabilitiesV107Flags::AVC_DISABLED), "{v10_7:?}");
+    }
+
     // Test helpers
     fn create_test_input_channel() -> (
         mpsc::UnboundedSender<RdpInputEvent>,
@@ -2834,9 +3428,7 @@ mod tests {
 
     fn connector_config(legacy_graphics: bool, security: SecurityConfig) -> connector::Config {
         build_config(
-            String::new(),
-            String::new(),
-            None,
+            Logon::default(),
             "ironrdp-web-test".to_owned(),
             DesktopSize {
                 width: DEFAULT_WIDTH,
@@ -3392,6 +3984,39 @@ mod tests {
             assert_eq!(config.enable_tls, expected_tls, "{case}");
             assert_eq!(config.enable_credssp, expected_credssp, "{case}");
         }
+    }
+
+    #[test]
+    fn logon_reaches_the_connector_config() {
+        // oracle: input the test chose; mutant dropping the logon credentials, domain, or AUTOLOGON before the connector sees them.
+        let config = build_config(
+            Logon {
+                credentials: connector::Credentials::UsernamePassword {
+                    username: "alice".to_owned(),
+                    password: "secret".to_owned(),
+                },
+                domain: Some("CONTOSO".to_owned()),
+                autologon: true,
+                kdc_proxy_url: None,
+            },
+            "ironrdp-web-test".to_owned(),
+            DesktopSize {
+                width: DEFAULT_WIDTH,
+                height: DEFAULT_HEIGHT,
+            },
+            false,
+            SecurityConfig {
+                enable_credssp: false,
+                enable_standard_rdp_security: false,
+            },
+        );
+
+        let connector::Credentials::UsernamePassword { username, password } = &config.credentials else {
+            panic!("password credentials");
+        };
+        assert_eq!((username.as_str(), password.as_str()), ("alice", "secret"));
+        assert_eq!(config.domain.as_deref(), Some("CONTOSO"));
+        assert!(config.autologon);
     }
 
     #[test]
@@ -3972,3 +4597,7 @@ mod tests {
 #[cfg(test)]
 #[path = "monitor_layout_tests.rs"]
 mod monitor_layout_tests;
+
+#[cfg(test)]
+#[path = "remote_app_tests.rs"]
+mod remote_app_tests;

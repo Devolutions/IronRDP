@@ -840,6 +840,7 @@ impl RpcApp {
 
     fn handle_output_event(&mut self, event_loop: &ActiveEventLoop, event: RdpOutputEvent) {
         match event {
+            RdpOutputEvent::Authentication { .. } => {}
             RdpOutputEvent::Connected => {
                 self.close_requested = false;
                 info!("RDP session connected");
@@ -953,6 +954,24 @@ impl RpcApp {
             }
             RdpOutputEvent::LogonError(errors) => {
                 debug!(?errors, "Server logon error notification");
+            }
+            RdpOutputEvent::KeyboardIndicators(indicators) => {
+                debug!(?indicators, "Remote keyboard indicators");
+            }
+            RdpOutputEvent::KeyboardImeStatus(status) => debug!(?status, "Remote IME status"),
+            RdpOutputEvent::PlaySound(sound) => {
+                debug!(
+                    duration_ms = sound.duration,
+                    frequency_hz = sound.frequency,
+                    "Server requested a beep"
+                );
+            }
+            RdpOutputEvent::ServerStatus(status) => {
+                debug!(
+                    code = status.0,
+                    description = status.description().unwrap_or("unknown status"),
+                    "Server status"
+                );
             }
             RdpOutputEvent::NetworkCharacteristics {
                 base_rtt_ms,

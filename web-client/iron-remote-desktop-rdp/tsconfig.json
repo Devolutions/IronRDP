@@ -21,7 +21,10 @@
     "outDir": "dist",
     "rootDir": "src",
     "types": ["ua-parser-js"],
-    "skipLibCheck": true
+    "skipLibCheck": true,
+    "paths": {
+      "@devolutions/iron-remote-desktop": ["../iron-remote-desktop/dist/index.d.ts"]
+    }
   },
   "include": ["src/**/*.ts", "src/**/*.js"],
   "references": [

@@ -11,11 +11,13 @@ use ironrdp_pdu::codecs::rfx::FrameAcknowledgePdu;
 use ironrdp_pdu::fast_path::{FastPathHeader, FastPathUpdate, FastPathUpdatePdu, Fragmentation, UpdateCode};
 use ironrdp_pdu::geometry::{InclusiveRectangle, Rectangle as _};
 use ironrdp_pdu::pointer::PointerUpdateData;
-use ironrdp_pdu::rdp::capability_sets::{CODEC_ID_NONE, CODEC_ID_REMOTEFX, CodecId};
+use ironrdp_pdu::rdp::capability_sets::{CODEC_ID_NONE, CODEC_ID_NSCODEC, CODEC_ID_REMOTEFX, CodecId};
 use ironrdp_pdu::rdp::headers::{CompressionFlags, ShareDataPdu};
 use ironrdp_pdu::surface_commands::{FrameAction, FrameMarkerPdu, SurfaceCommand};
+use ironrdp_pdu::window::WindowingOrder;
 use tracing::{debug, trace, warn};
 
+use crate::gdi::{DrawingOrdersConfig, OrderRenderer, OrdersOutput};
 use crate::image::DecodedImage;
 use crate::palette::Palette;
 use crate::pointer::PointerCache;
@@ -144,14 +146,50 @@ pub struct Processor {
     bitmap_recovery_pending: bool,
     #[cfg(any(feature = "qoiz-zrip", feature = "qoiz-zstd"))]
     qoiz_decompressor: qoiz::Decompressor,
+    /// Renders drawing orders when they were negotiated.
+    order_renderer: Option<Box<OrderRenderer>>,
+    /// RemoteApp windowing orders found while rendering Orders updates, for the caller to forward.
+    windowing_orders: Vec<WindowingOrder>,
 }
 
 impl Processor {
+    /// Starts or stops rendering drawing orders, with fresh caches.
+    pub(crate) fn set_drawing_orders(&mut self, config: Option<DrawingOrdersConfig>) {
+        self.order_renderer = config.map(|config| Box::new(OrderRenderer::new(config)));
+    }
+
+    /// Takes the RemoteApp windowing orders found while rendering Orders updates.
+    pub(crate) fn take_windowing_orders(&mut self) -> Vec<WindowingOrder> {
+        core::mem::take(&mut self.windowing_orders)
+    }
+
+    /// Renders a slow-path Orders update read after its `updateType` field.
+    ///
+    /// Returns `None` when drawing orders are off.
+    /// Windowing orders in the update are kept for [`Processor::take_windowing_orders`].
+    pub(crate) fn process_slow_path_orders(
+        &mut self,
+        image: &mut DecodedImage,
+        src: &mut ReadCursor<'_>,
+    ) -> SessionResult<Option<Vec<UpdateKind>>> {
+        let Some(renderer) = &mut self.order_renderer else {
+            return Ok(None);
+        };
+        let output = renderer.process_slow_path(image, self.palette.colors(), src)?;
+        Ok(Some(self.orders_output_updates(output)))
+    }
+
+    fn orders_output_updates(&mut self, output: OrdersOutput) -> Vec<UpdateKind> {
+        self.windowing_orders.extend(output.windowing_orders);
+        output.region.map(UpdateKind::Region).into_iter().collect()
+    }
+
     pub fn update_mouse_pos(&mut self, x: u16, y: u16) {
         self.mouse_pos_update = Some((x, y));
     }
 
     /// Returns whether a malformed visual update requires a one-time full redraw request.
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn take_bitmap_recovery_request(&mut self) -> bool {
         core::mem::take(&mut self.bitmap_recovery_pending)
     }
@@ -253,7 +291,12 @@ impl Processor {
         match update {
             Ok(FastPathUpdate::Orders(orders)) => {
                 trace!("Received Fast-Path Orders update");
-                processor_updates.push(UpdateKind::Orders(orders.to_vec()));
+                if let Some(renderer) = &mut self.order_renderer {
+                    let output = renderer.process_fast_path(image, self.palette.colors(), orders)?;
+                    processor_updates.extend(self.orders_output_updates(output));
+                } else {
+                    processor_updates.push(UpdateKind::Orders(orders.to_vec()));
+                }
             }
             Ok(FastPathUpdate::SurfaceCommands(surface_commands)) => {
                 trace!("Received Surface Commands: {} pieces", surface_commands.len());
@@ -807,6 +850,42 @@ impl Processor {
                                 .map(|rect: InclusiveRectangle| rect.union(&rectangle))
                                 .or(Some(rectangle));
                         }
+                        CODEC_ID_NSCODEC => {
+                            let Some(destination) = destination else {
+                                ignore_empty();
+                                continue;
+                            };
+                            // The decoder allocates planes from the bitmap's size, so a bitmap that cannot land on
+                            // the desktop is dropped before decoding.
+                            if !image.rect_fits(&destination) {
+                                warn!(?destination, "Ignoring NSCodec surface bits outside the desktop");
+                                continue;
+                            }
+                            let mut pixels = match ironrdp_graphics::nscodec::decode(
+                                bits.extended_bitmap_data.data,
+                                width,
+                                height,
+                            ) {
+                                Ok(pixels) => pixels,
+                                // MS-RDPNSC 3.1.5.2 says the connection SHOULD be dropped on invalid data.
+                                // Like the other surface bits codecs, the bitmap is skipped and a redraw requested
+                                // instead, so one bad bitmap does not end the session.
+                                Err(error) => {
+                                    warn!(%error, "Ignoring malformed NSCodec surface bits");
+                                    self.request_bitmap_recovery();
+                                    continue;
+                                }
+                            };
+                            for pixel in pixels.chunks_exact_mut(4) {
+                                pixel.swap(0, 2);
+                            }
+                            // The decoder returns four bytes for each of the `width` x `height` pixels, and the
+                            // destination has that same size, so the buffer covers exactly the destination.
+                            let rectangle = image.apply_rgba32(&pixels, &destination, false)?;
+                            update_rectangle = update_rectangle
+                                .map(|rect: InclusiveRectangle| rect.union(&rectangle))
+                                .or(Some(rectangle));
+                        }
                         CODEC_ID_REMOTEFX => {
                             // The decoder places its tiles from destLeft and destTop and clips them to its channel's
                             // size (MS-RDPRFX 2.2.2.1.3), so it reads only the origin of the destination, and a frame
@@ -943,6 +1022,8 @@ impl ProcessorBuilder {
             bitmap_recovery_pending: false,
             #[cfg(any(feature = "qoiz-zrip", feature = "qoiz-zstd"))]
             qoiz_decompressor: qoiz::Decompressor::default(),
+            order_renderer: None,
+            windowing_orders: Vec::new(),
         }
     }
 }

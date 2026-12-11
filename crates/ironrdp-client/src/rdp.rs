@@ -47,6 +47,7 @@ use ironrdp_pdu::pdu_other_err;
 use ironrdp_pdu::rdp::autodetect::AutoDetectRequest;
 use ironrdp_pdu::rdp::capability_sets::InputFlags;
 use ironrdp_pdu::rdp::multitransport::MultitransportResponsePdu;
+use ironrdp_pdu::rdp::server_notifications::{KeyboardIndicators, PlaySoundPdu, SetKeyboardImeStatusPdu, StatusCode};
 use ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu;
 use ironrdp_pdu::rdp::session_info::{LogonErrorsInfo, ServerAutoReconnect};
 #[cfg(feature = "rdpdr")]
@@ -168,6 +169,14 @@ impl TextInputArea {
 
 #[derive(Debug)]
 pub enum RdpOutputEvent {
+    /// Authentication used by this connection, sent before `Connected` or `AutoReconnected`.
+    ///
+    /// `certificate` indicates negotiated TLS-based security, not client-certificate authentication.
+    /// `kerberos` indicates a successfully completed Kerberos CredSSP exchange.
+    Authentication {
+        certificate: bool,
+        kerberos: bool,
+    },
     /// Connection negotiation and activation have completed.
     Connected,
     /// The Input Capability Set flags the server advertised for the current activation.
@@ -284,6 +293,24 @@ pub enum RdpOutputEvent {
     ///
     /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/845eb789-6edf-453a-8b0e-c976823d1f72
     LogonError(LogonErrorsInfo),
+    /// The toggle keys that are on in the session ([MS-RDPBCGR] 2.2.8.2.1.1), so a front-end
+    /// can keep its local lock keys in step with the remote ones.
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/0d335d85-0bb7-4694-a58d-8ddefb447dab
+    KeyboardIndicators(KeyboardIndicators),
+    /// The state of the session's Input Method Editor ([MS-RDPBCGR] 2.2.8.2.2.1).
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/969d80fd-7ae0-4123-89a5-b5e53204d0df
+    KeyboardImeStatus(SetKeyboardImeStatusPdu),
+    /// The server asked for a beep ([MS-RDPBCGR] 2.2.9.1.1.5.1).
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/4c1683b2-3a92-4319-8f7e-2318b3546c02
+    PlaySound(PlaySoundPdu),
+    /// Progress of a broker preparing the session ([MS-RDPBCGR] 2.2.5.2);
+    /// [`StatusCode::description`] gives a short text for the known codes.
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/21cda270-0923-4302-898a-1b89f4c4904d
+    ServerStatus(StatusCode),
     /// The server reported the network characteristics it measured for the active session.
     ///
     /// See [MS-RDPBCGR] 2.2.14.1.5 "Network Characteristics Result (RDP_NETCHAR_RESULT)".
@@ -1731,6 +1758,17 @@ impl RdpClient {
                 }
             };
 
+            if !self
+                .send_output_event(RdpOutputEvent::Authentication {
+                    certificate: !connection_result.selected_protocol.is_standard_rdp_security(),
+                    kerberos: connection_result.kerberos_authenticated,
+                })
+                .await
+            {
+                self.emit_user_initiated_termination();
+                break;
+            }
+
             if !send_connect_time_network_characteristics(
                 &self.output_event_sender,
                 connection_result.network_characteristics,
@@ -2437,13 +2475,18 @@ fn rdpsnd_backend_kind(audio_playback: bool, rdpdr_attached: bool) -> Option<Rdp
 /// ([MS-RDPBCGR] 2.2.1.3.5).
 ///
 /// The session ID requests the administrative session (0) or the session a redirection named.
+/// A redirection naming no session (0) requests none, as FreeRDP does, rather than the administrative session.
 /// Redirection version 6 implies multitransport support, so version 5 is advertised without UDP, as FreeRDP does.
 ///
 /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
 fn client_cluster_data(config: &Config, enable_udp: bool) -> ironrdp_pdu::gcc::ClientClusterData {
     use ironrdp_pdu::gcc::{ClientClusterData, RedirectionFlags, RedirectionVersion};
 
-    let redirected_session_id = config.redirection.as_ref().map(|hop| hop.session_id);
+    let redirected_session_id = config
+        .redirection
+        .as_ref()
+        .map(|hop| hop.session_id)
+        .filter(|&id| id != 0);
     let mut flags = RedirectionFlags::REDIRECTION_SUPPORTED;
     if config.administrative_session || redirected_session_id.is_some() {
         flags |= RedirectionFlags::REDIRECTED_SESSION_FIELD_VALID;
@@ -4832,6 +4875,11 @@ fn pack_desktop_update(
         .ok_or_else(|| ironrdp_session::general_err!("packed desktop update is inconsistent"))
 }
 
+/// The drawing orders the session renders, from the color depth the connector negotiated for them.
+fn drawing_orders_config(color_depth: Option<u32>) -> Option<ironrdp_session::DrawingOrdersConfig> {
+    color_depth.map(|color_depth| ironrdp_session::DrawingOrdersConfig { color_depth })
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "the active loop owns independent transport, input, clipboard, and cancellation sources"
@@ -4862,6 +4910,7 @@ async fn active_session(
     let mut suppress_output_support = connection_result.suppress_output_support;
     let window_support_level = connection_result.window_support_level;
     let rail_support_level = connection_result.rail_support_level;
+    let drawing_orders_color_depth = connection_result.drawing_orders_color_depth;
     let mut image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
     let mut desktop_update_extent = None;
     // The text input area last reported to the front end, or `None` until the first report of this
@@ -4889,6 +4938,7 @@ async fn active_session(
         trace!("Reliable UDP tunnel established; awaiting DVC Soft-Sync");
     }
     active_stage.set_window_support_level(window_support_level);
+    active_stage.set_drawing_orders(drawing_orders_config(drawing_orders_color_depth));
     set_rail_support_level(&mut active_stage, rail_support_level);
     if let Some(execute) = initial_rail_execute {
         let rail_client = active_stage
@@ -6088,6 +6138,7 @@ async fn active_session(
                             suppress_output_support: reactivated_suppress_output_support,
                             window_support_level,
                             rail_support_level,
+                            drawing_orders_color_depth,
                             ..
                         } = connection_activation.connection_activation_state()
                         {
@@ -6106,6 +6157,7 @@ async fn active_session(
                                 return Err(ironrdp_session::general_err!("invalid static channel chunk size"));
                             }
                             active_stage.set_window_support_level(window_support_level);
+                            active_stage.set_drawing_orders(drawing_orders_config(drawing_orders_color_depth));
                             set_rail_support_level(&mut active_stage, rail_support_level);
                             if !send_active_output_event(
                                 output_event_sender,
@@ -6277,6 +6329,57 @@ async fn active_session(
                             close_receiver,
                         )
                         .await?
+                    {
+                        return Ok(RdpControlFlow::TerminatedGracefully(
+                            GracefulDisconnectReason::UserInitiated,
+                        ));
+                    }
+                }
+                // UNTESTED: no test drives the session loop. Each server notification below must reach
+                // the embedder unchanged as its own `RdpOutputEvent`, in the order the session reported
+                // it; check that a new `ActiveStageOutput` notification is forwarded here too.
+                ActiveStageOutput::KeyboardIndicators(indicators) => {
+                    if !send_active_output_event(
+                        output_event_sender,
+                        RdpOutputEvent::KeyboardIndicators(indicators),
+                        close_receiver,
+                    )
+                    .await?
+                    {
+                        return Ok(RdpControlFlow::TerminatedGracefully(
+                            GracefulDisconnectReason::UserInitiated,
+                        ));
+                    }
+                }
+                ActiveStageOutput::KeyboardImeStatus(status) => {
+                    if !send_active_output_event(
+                        output_event_sender,
+                        RdpOutputEvent::KeyboardImeStatus(status),
+                        close_receiver,
+                    )
+                    .await?
+                    {
+                        return Ok(RdpControlFlow::TerminatedGracefully(
+                            GracefulDisconnectReason::UserInitiated,
+                        ));
+                    }
+                }
+                ActiveStageOutput::PlaySound(sound) => {
+                    if !send_active_output_event(output_event_sender, RdpOutputEvent::PlaySound(sound), close_receiver)
+                        .await?
+                    {
+                        return Ok(RdpControlFlow::TerminatedGracefully(
+                            GracefulDisconnectReason::UserInitiated,
+                        ));
+                    }
+                }
+                ActiveStageOutput::ServerStatus(status) => {
+                    if !send_active_output_event(
+                        output_event_sender,
+                        RdpOutputEvent::ServerStatus(status),
+                        close_receiver,
+                    )
+                    .await?
                     {
                         return Ok(RdpControlFlow::TerminatedGracefully(
                             GracefulDisconnectReason::UserInitiated,
@@ -6923,6 +7026,58 @@ mod tests {
                     | ironrdp_pdu::gcc::MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP
             )
         );
+    }
+
+    fn cluster_data_with_redirection(session_id: u32) -> ironrdp_pdu::gcc::ClientClusterData {
+        let mut config = test_config_builder().build().expect("test configuration should build");
+        config.redirection = Some(crate::redirection::RedirectionHop {
+            session_id,
+            ..Default::default()
+        });
+        client_cluster_data(&config, false)
+    }
+
+    // oracle: reference FreeRDP/FreeRDP@23aa571c67f5:libfreerdp/core/gcc.c (gcc_write_client_cluster_data sets REDIRECTED_SESSIONID_FIELD_VALID only for a console session or a non-zero RedirectedSessionId)
+    #[test]
+    fn redirection_hop_without_a_session_does_not_request_the_administrative_session() {
+        let cluster_data = cluster_data_with_redirection(0);
+
+        assert!(
+            !cluster_data
+                .flags
+                .contains(ironrdp_pdu::gcc::RedirectionFlags::REDIRECTED_SESSION_FIELD_VALID)
+        );
+    }
+
+    // oracle: spec MS-RDPBCGR §2.2.1.3.5 (with REDIRECTED_SESSIONID_FIELD_VALID set, RedirectedSessionID is the session the client requests)
+    #[test]
+    fn redirection_hop_requests_the_session_it_names() {
+        let cluster_data = cluster_data_with_redirection(7);
+
+        assert!(
+            cluster_data
+                .flags
+                .contains(ironrdp_pdu::gcc::RedirectionFlags::REDIRECTED_SESSION_FIELD_VALID)
+        );
+        assert_eq!(cluster_data.redirected_session_id, 7);
+    }
+
+    // oracle: reference FreeRDP/FreeRDP@23aa571c67f5:libfreerdp/core/gcc.c (a console session sets REDIRECTED_SESSIONID_FIELD_VALID with RedirectedSessionId 0)
+    #[test]
+    fn administrative_session_requests_session_0() {
+        let config = test_config_builder()
+            .with_administrative_session(true)
+            .build()
+            .expect("test configuration should build");
+
+        let cluster_data = client_cluster_data(&config, false);
+
+        assert!(
+            cluster_data
+                .flags
+                .contains(ironrdp_pdu::gcc::RedirectionFlags::REDIRECTED_SESSION_FIELD_VALID)
+        );
+        assert_eq!(cluster_data.redirected_session_id, 0);
     }
 
     // oracle: regression #2202 (RPCH printer restrictions must not disable other device classes).

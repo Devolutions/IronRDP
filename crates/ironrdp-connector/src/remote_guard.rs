@@ -2,8 +2,9 @@ use ironrdp_core::{Encode as _, ReadCursor, encode_vec};
 use ironrdp_pdu::{PduResult, pdu_other_err};
 use ironrdp_rdpear::ndr::{self, KerberosRequest as Request, KerberosResponseCall as Response};
 use ironrdp_rdpear::{AuthRedirectionBackend, AuthRedirectionClient, RemoteGuardInnerPacket};
+use secrecy::{ExposeSecret as _, SecretSlice};
 use sspi::rcg as rg;
-use sspi::{Error, ErrorKind, Secret};
+use sspi::{Error, ErrorKind};
 use tracing::warn;
 
 use crate::{ConnectorResult, custom_err, general_err};
@@ -34,7 +35,7 @@ pub(crate) fn channel(session: rg::RemoteGuardSession, allow_kerberos: bool) -> 
 
 // Keeps protocol policy testable without manufacturing a live authenticated SSPI context.
 pub trait Context: Send {
-    fn unwrap(&mut self, token: &[u8]) -> sspi::Result<Secret<Vec<u8>>>;
+    fn unwrap(&mut self, token: &[u8]) -> sspi::Result<SecretSlice<u8>>;
     fn wrap(&mut self, plaintext: &[u8]) -> sspi::Result<Vec<u8>>;
     fn execute(&mut self, request: &Request) -> sspi::Result<Response>;
     fn ntlm_available(&self) -> bool;
@@ -77,7 +78,7 @@ impl<C: Context> Backend<C> {
         let plaintext = context
             .unwrap(encrypted_payload)
             .map_err(|_| pdu_other_err!("RCG message authentication failed"))?;
-        let inner = RemoteGuardInnerPacket::decode_with_limit(&mut ReadCursor::new(plaintext.as_ref()), limit)
+        let inner = RemoteGuardInnerPacket::decode_with_limit(&mut ReadCursor::new(plaintext.expose_secret()), limit)
             .map_err(|_| pdu_other_err!("invalid authenticated RCG inner packet"))?;
         let limits = ndr::NdrLimits {
             max_message_size: limit,
@@ -164,17 +165,17 @@ impl<C: Context> Backend<C> {
             return Err(pdu_other_err!("unauthorized RCG security package"));
         }
         .map_err(|_| pdu_other_err!("RCG response encoding failed"))?;
-        let response = Secret::new(response);
+        let response = SecretSlice::from(response);
         let inner = RemoteGuardInnerPacket {
             package_name: inner.package_name,
-            package_call: response.as_ref(),
+            package_call: response.expose_secret(),
         };
         if inner.size() > limit - WRAP_OVERHEAD {
             return Err(pdu_other_err!("RCG response exceeds the message limit"));
         }
-        let encoded = Secret::new(encode_vec(&inner).map_err(|_| pdu_other_err!("RCG inner encoding failed"))?);
+        let encoded = SecretSlice::from(encode_vec(&inner).map_err(|_| pdu_other_err!("RCG inner encoding failed"))?);
         let sealed = context
-            .wrap(encoded.as_ref())
+            .wrap(encoded.expose_secret())
             .map_err(|_| pdu_other_err!("RCG response protection failed"))?;
         if sealed.is_empty() || sealed.len() > limit {
             return Err(pdu_other_err!("RCG protected response exceeds the message limit"));
@@ -306,7 +307,7 @@ pub fn asn1_output(bytes: Vec<u8>) -> sspi::Result<ndr::Asn1Data> {
 }
 
 impl Context for rg::RemoteGuardSession {
-    fn unwrap(&mut self, token: &[u8]) -> sspi::Result<Secret<Vec<u8>>> {
+    fn unwrap(&mut self, token: &[u8]) -> sspi::Result<SecretSlice<u8>> {
         Self::unwrap(self, token)
     }
 
@@ -338,8 +339,8 @@ impl Context for rg::RemoteGuardSession {
                             value: Some(result.ntlm3_response),
                         },
                         lm3_response: ndr::Opaque(lm3_response),
-                        user_session_key: ndr::Opaque(*result.user_session_key.as_ref()),
-                        lm_session_key: ndr::Opaque(*result.lm_session_key.as_ref()),
+                        user_session_key: ndr::Opaque(*result.user_session_key.expose_secret()),
+                        lm_session_key: ndr::Opaque(*result.lm_session_key.expose_secret()),
                     },
                 ))
             }
@@ -432,7 +433,7 @@ impl Context for rg::RemoteGuardSession {
                     encrypted_reply: asn1(required(&request.encrypted_reply)?)?,
                     key: key(required(&request.key)?)?,
                 })?;
-                Ok(Response::DecryptApReply(asn1_output(result.as_ref().clone())?))
+                Ok(Response::DecryptApReply(asn1_output(result.expose_secret().to_vec())?))
             }
             Request::PackApReply(request) => {
                 let result = self.pack_ap_reply(rg::PackApReplyRequest {

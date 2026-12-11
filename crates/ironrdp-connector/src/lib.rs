@@ -33,6 +33,7 @@ use ironrdp_pdu::rdp::client_info::{self, PerformanceFlags, TimezoneInfo};
 use ironrdp_pdu::x224::X224;
 use ironrdp_pdu::{PduHint, gcc, x224};
 pub use sspi;
+use zeroize::Zeroize as _;
 
 pub use self::channel_connection::{ChannelConnectionSequence, ChannelConnectionState};
 pub use self::connection::{
@@ -110,6 +111,13 @@ pub struct BitmapConfig {
     pub lossy_compression: bool,
     pub color_depth: u32,
     pub codecs: BitmapCodecs,
+    /// Advertise MS-RDPEGDI drawing orders and their caches, sized by
+    /// [`ClientCacheLimits::DEFAULT`](ironrdp_pdu::orders::ClientCacheLimits::DEFAULT).
+    ///
+    /// The session must then render them: pass `ConnectionResult::drawing_orders_color_depth`, or the field of the same
+    /// name of the finalized reactivation state, to `ActiveStage::set_drawing_orders` in `ironrdp-session`.
+    /// Servers that use the graphics pipeline (EGFX) send no orders.
+    pub drawing_orders: bool,
 }
 
 #[derive(Clone)]
@@ -124,10 +132,39 @@ pub struct SmartCardIdentity {
     pub container_name: String,
     /// Smart card CSP name
     pub csp_name: String,
-    /// DER-encoded RSA 2048-bit private key.
+    pub key: SmartCardKey,
+}
+
+/// Where the smart-card private key lives.
+#[derive(Clone)]
+pub enum SmartCardKey {
+    /// DER-encoded RSA 2048-bit private key, signed with by an emulated card.
+    /// The buffer is zeroized on drop.
     ///
-    /// INVARIANT: `Debug` output reports only `private_key.len()`, never raw bytes.
-    pub private_key: Vec<u8>,
+    /// INVARIANT: `Debug` output reports only the key length, never raw bytes.
+    Emulated(Vec<u8>),
+    /// A physical card accessed through the platform backend the caller selects, such as
+    /// `sspi::SmartCardType::WindowsNative`.
+    Device(sspi::SmartCardType),
+}
+
+impl fmt::Debug for SmartCardKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Emulated(key) => f.debug_struct("Emulated").field("len", &key.len()).finish(),
+            Self::Device(backend) => f.debug_tuple("Device").field(backend).finish(),
+        }
+    }
+}
+
+impl Drop for SmartCardKey {
+    fn drop(&mut self) {
+        if let Self::Emulated(key) = self {
+            // UNTESTED: Keep the optimizer-resistant wipe so freed allocations do not retain key bytes.
+            // Check that every owned emulated key buffer still reaches this wipe when changing ownership.
+            key.zeroize();
+        }
+    }
 }
 
 impl fmt::Debug for SmartCardIdentity {
@@ -137,7 +174,7 @@ impl fmt::Debug for SmartCardIdentity {
             .field("reader_name", &self.reader_name)
             .field("container_name", &self.container_name)
             .field("csp_name", &self.csp_name)
-            .field("private_key_len", &self.private_key.len())
+            .field("key", &self.key)
             .finish()
     }
 }

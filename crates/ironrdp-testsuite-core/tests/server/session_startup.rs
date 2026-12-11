@@ -11,6 +11,7 @@ use ironrdp_server::{
     StaticChannelFactory, captured_credssp_identity,
 };
 use ironrdp_tokio::TokioFramed;
+use secrecy::ExposeSecret as _;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
@@ -53,12 +54,10 @@ fn credssp_delegated_credentials_are_captured() {
 
     let identity = captured_credssp_identity(Some(&received)).unwrap().unwrap();
     assert_eq!(
-        identity,
-        ironrdp_server::CredsspAuthIdentity {
-            username: ironrdp_connector::sspi::Username::new("alice", Some("CORP")).unwrap(),
-            password: "secret".to_owned().into(),
-        }
+        identity.username,
+        ironrdp_connector::sspi::Username::new("alice", Some("CORP")).unwrap()
     );
+    assert_eq!(identity.password.expose_secret(), "secret");
 }
 
 struct RecordingChannelFactory(Lifecycle);
@@ -209,7 +208,7 @@ async fn pending_session_finalizes_after_handshake_and_cancellation_closes_trans
         .expect("connection handshake completed")
         .expect("connection handshake succeeded");
     // oracle: spec MS-RDPBCGR §1.3.1.1, §2.2.1.11.1.1
-    assert_eq!(pending.captured_identity(), None);
+    assert!(pending.captured_identity().is_none());
     assert!(lifecycle.lock().unwrap().is_empty());
 
     continue_tx.send(()).unwrap();

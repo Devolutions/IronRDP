@@ -14,7 +14,8 @@
 use core::time::Duration;
 
 use ironrdp_async::{
-    Framed, FramedRead, FramedWrite, NetworkClient, Upgraded, connect_begin, mark_as_upgraded, perform_credssp,
+    Framed, FramedRead, FramedWrite, NetworkClient, Upgraded, connect_begin, mark_as_upgraded,
+    perform_credssp_with_context,
 };
 use ironrdp_connector::credssp::{CredsspAuth, CredsspSequence, KerberosConfig};
 use ironrdp_connector::{
@@ -37,6 +38,19 @@ mod native_credssp;
 #[doc(hidden)]
 pub fn __test_binding_hash(magic: &[u8], nonce: &[u8; 32], public_key: &[u8]) -> Vec<u8> {
     native_credssp::binding_hash(magic, nonce, public_key)
+}
+
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub async fn __test_finish_front<S>(
+    framed: &mut Framed<S>,
+    connector: &mut ClientConnector,
+    kerberos_authenticated: bool,
+) -> ConnectorResult<Upgraded>
+where
+    S: FramedRead + FramedWrite,
+{
+    finish_front(framed, connector, &mut WriteBuf::new(), kerberos_authenticated).await
 }
 
 /// TCP port a Hyper-V VM console listens on.
@@ -175,9 +189,9 @@ where
         server_public_key.to_owned(),
         kerberos_config.map_or(CredsspAuth::Ntlm, |config| CredsspAuth::Negotiate(Some(config))),
     )?;
-    perform_credssp(framed, network_client, &mut buf, sequence, ts_request).await?;
+    let sequence = perform_credssp_with_context(framed, network_client, &mut buf, sequence, ts_request).await?;
 
-    finish_front(framed, connector, &mut buf).await
+    finish_front(framed, connector, &mut buf, sequence.kerberos_authenticated()).await
 }
 
 /// After TLS, authenticate the Hyper-V host with the caller's current Windows logon token, then
@@ -200,16 +214,17 @@ where
     prepare_connector(connector)?;
 
     debug!("Begin native CredSSP with current Windows credentials");
-    native_credssp::perform(framed, server_name, server_public_key).await?;
+    let kerberos_authenticated = native_credssp::perform(framed, server_name, server_public_key).await?;
 
     let mut buf = WriteBuf::new();
-    finish_front(framed, connector, &mut buf).await
+    finish_front(framed, connector, &mut buf, kerberos_authenticated).await
 }
 
 async fn finish_front<S>(
     framed: &mut Framed<S>,
     connector: &mut ClientConnector,
     buf: &mut WriteBuf,
+    kerberos_authenticated: bool,
 ) -> ConnectorResult<Upgraded>
 where
     S: FramedRead + FramedWrite,
@@ -235,7 +250,7 @@ where
     ensure_selected_credssp(&connector.state)?;
 
     let upgraded = mark_as_upgraded(should_upgrade, connector);
-    connector.mark_credssp_as_done();
+    connector.mark_credssp_as_done_with_kerberos(kerberos_authenticated);
     Ok(upgraded)
 }
 

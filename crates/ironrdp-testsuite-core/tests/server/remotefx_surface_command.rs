@@ -48,7 +48,8 @@ async fn first_surface_command(surface_flags: CmdFlags, codec: RemoteFxCodec, co
         .await
         .unwrap()
         .unwrap();
-    match decode::<SurfaceCommand<'_>>(&fragmenter.data).unwrap() {
+    let data = super::update_data(fragmenter);
+    match decode::<SurfaceCommand<'_>>(&data).unwrap() {
         SurfaceCommand::SetSurfaceBits(pdu) => (Command::Set, pdu.extended_bitmap_data.codec_id),
         SurfaceCommand::StreamSurfaceBits(pdu) => (Command::Stream, pdu.extended_bitmap_data.codec_id),
         SurfaceCommand::FrameMarker(_) => panic!("expected a surface bits command, got a frame marker"),
@@ -116,7 +117,8 @@ async fn remotefx_encodes_sub_tile_and_growing_updates() {
         .await
         .unwrap()
         .unwrap();
-    let SurfaceCommand::StreamSurfaceBits(first_pdu) = decode::<SurfaceCommand<'_>>(&first.data).unwrap() else {
+    let first = super::update_data(first);
+    let SurfaceCommand::StreamSurfaceBits(first_pdu) = decode::<SurfaceCommand<'_>>(&first).unwrap() else {
         panic!("expected StreamSurfaceBits");
     };
     let mut cursor = ReadCursor::new(first_pdu.extended_bitmap_data.data);
@@ -137,7 +139,8 @@ async fn remotefx_encodes_sub_tile_and_growing_updates() {
         .await
         .unwrap()
         .unwrap();
-    let SurfaceCommand::StreamSurfaceBits(second_pdu) = decode::<SurfaceCommand<'_>>(&second.data).unwrap() else {
+    let second = super::update_data(second);
+    let SurfaceCommand::StreamSurfaceBits(second_pdu) = decode::<SurfaceCommand<'_>>(&second).unwrap() else {
         panic!("expected StreamSurfaceBits");
     };
     let mut cursor = ReadCursor::new(second_pdu.extended_bitmap_data.data);

@@ -32,6 +32,10 @@ const MAX_OUTSTANDING_CHUNKS: u32 = 8;
 /// Upper bound on the chunks given to the `VideoDecoder` in one call, so a replay spreads over turns.
 const MAX_CHUNKS_PER_TURN: u32 = 4;
 
+/// How lately a `VideoDecoder` that output a picture counts as working through its chunks, so a
+/// flush the graphics pipeline asks for is not made ([`Stream::flush`]).
+const BUSY_DECODER: Duration = Duration::from_millis(100);
+
 /// How long a replay may make no progress while the `VideoDecoder` is full before it is given up.
 /// A replay that keeps progressing slowly is bounded by the graphics pipeline's own deadline instead.
 const REPLAY_STALL: Duration = Duration::from_secs(1);
@@ -141,6 +145,8 @@ pub(crate) struct Stream {
     requested: Option<Config>,
     /// The `VideoDecoder` failed or was flushed, so its next chunk must be a key chunk.
     key_required: bool,
+    /// When the `VideoDecoder` last output a picture.
+    last_output_at: Option<MonotonicInstant>,
     /// `None` once a bound was passed, until the next IDR picture is given.
     history: Option<History>,
     queue: VecDeque<Queued>,
@@ -170,6 +176,7 @@ impl Stream {
             open: None,
             requested: None,
             key_required: false,
+            last_output_at: None,
             history: None,
             queue: VecDeque::new(),
             outstanding: 0,
@@ -399,23 +406,38 @@ impl Stream {
         self.decoder_generation
     }
 
-    /// Records that the `VideoDecoder` output a picture, live or replayed.
-    pub(crate) fn on_output(&mut self) {
+    /// Records that the `VideoDecoder` output a picture, live or replayed, at `now`.
+    pub(crate) fn on_output(&mut self, now: MonotonicInstant) {
         self.outstanding = self.outstanding.saturating_sub(1);
         self.outputs += 1;
+        self.last_output_at = Some(now);
     }
 
     /// Asks the `VideoDecoder` to output what it holds, when it holds something.
     ///
     /// During a replay, a flush would start the replay over, so it is made once the live chunk
     /// the replay leads to is given.
+    /// After a flush WebCodecs needs a key chunk, so the stream since the last IDR picture is given
+    /// again. A flush is not made when the decoder output a picture within [`BUSY_DECODER`] of
+    /// `now`: it is working through its chunks, as when a busy page delays its callbacks, rather
+    /// than holding one back, and the replay would only add to its work. Nor is it made past the
+    /// history bound, when no replay is possible and the decoder would wait for the server's next
+    /// IDR picture, which Windows sends a minute apart or more; a picture held back is left to the
+    /// graphics pipeline's deadline instead.
     /// Returns the pictures that will never come out, on a failure.
-    pub(crate) fn flush(&mut self, sink: &mut dyn Sink) -> Vec<u64> {
+    pub(crate) fn flush(&mut self, sink: &mut dyn Sink, now: MonotonicInstant) -> Vec<u64> {
         if let Some(replay) = self.replay.as_mut() {
             replay.flush_deferred = true;
             return Vec::new();
         }
         if self.open.is_none() || self.outstanding == 0 {
+            return Vec::new();
+        }
+        let busy = self
+            .last_output_at
+            .is_some_and(|at| now.duration_since(at) < BUSY_DECODER);
+        if busy || self.history.is_none() {
+            debug!(busy, "Not flushing the H.264 decoder");
             return Vec::new();
         }
         self.flush_now(sink)
@@ -796,7 +818,9 @@ pub(crate) fn rgba_picture<B: CopiedBuffer + ?Sized>(
 /// I420 and NV12 are read, and I420A without its alpha plane; any other format is an error, since
 /// its samples need another conversion than the one MS-RDPEGFX specifies.
 /// With `expand_range`, limited-range samples are expanded back to full range, undoing a browser
-/// that converted a full-range stream to limited range.
+/// that converted a full-range stream to limited range, unless a luma sample lies outside limited
+/// range ([`expanded_luma`]). The second value says whether one did: the browser copied the samples
+/// as decoded, whatever range it reported.
 pub(crate) fn yuv420_planes<B: CopiedBuffer + ?Sized>(
     buffer: &B,
     format: &str,
@@ -804,17 +828,7 @@ pub(crate) fn yuv420_planes<B: CopiedBuffer + ?Sized>(
     width: u16,
     height: u16,
     expand_range: bool,
-) -> DecoderResult<Yuv420Frame> {
-    let tables = expand_range.then(|| {
-        (
-            expansion_table(LIMITED_LUMA_BLACK, LIMITED_LUMA_WHITE),
-            expansion_table(LIMITED_CHROMA_MIN, LIMITED_CHROMA_MAX),
-        )
-    });
-    let (luma_table, chroma_table) = match &tables {
-        Some((luma, chroma)) => (Some(luma), Some(chroma)),
-        None => (None, None),
-    };
+) -> DecoderResult<(Yuv420Frame, bool)> {
     let rows = usize::from(height);
     let chroma_rows = usize::from(height.div_ceil(2));
     let luma_width = usize::from(width);
@@ -824,21 +838,26 @@ pub(crate) fn yuv420_planes<B: CopiedBuffer + ?Sized>(
             let y = Plane::new(buffer, y, rows, luma_width)?;
             let u = Plane::new(buffer, u, chroma_rows, chroma_width)?;
             let v = Plane::new(buffer, v, chroma_rows, chroma_width)?;
+            let (luma, expanded) = expanded_luma(y.packed(buffer, None), expand_range);
+            let chroma_table = expanded.then(|| expansion_table(LIMITED_CHROMA_MIN, LIMITED_CHROMA_MAX));
             Yuv420Frame::new(
                 width,
                 height,
-                y.packed(buffer, luma_table),
+                luma,
                 luma_width,
-                u.packed(buffer, chroma_table),
-                v.packed(buffer, chroma_table),
+                u.packed(buffer, chroma_table.as_ref()),
+                v.packed(buffer, chroma_table.as_ref()),
                 chroma_width,
             )
+            .map(|picture| (picture, expand_range && !expanded))
         }
         ("NV12", &[y, uv]) => {
             let y = Plane::new(buffer, y, rows, luma_width)?;
             let uv = Plane::new(buffer, uv, chroma_rows, chroma_width * 2)?;
+            let (luma, expanded) = expanded_luma(y.packed(buffer, None), expand_range);
+            let chroma_table = expanded.then(|| expansion_table(LIMITED_CHROMA_MIN, LIMITED_CHROMA_MAX));
             // The interleaved samples are split in place: U moves to the front, V to its own plane.
-            let mut u = uv.packed(buffer, chroma_table);
+            let mut u = uv.packed(buffer, chroma_table.as_ref());
             let samples = chroma_width * chroma_rows;
             let mut v = Vec::with_capacity(samples);
             for index in 0..samples {
@@ -847,21 +866,33 @@ pub(crate) fn yuv420_planes<B: CopiedBuffer + ?Sized>(
             }
             u.truncate(samples);
             u.shrink_to_fit();
-            Yuv420Frame::new(
-                width,
-                height,
-                y.packed(buffer, luma_table),
-                luma_width,
-                u,
-                v,
-                chroma_width,
-            )
+            Yuv420Frame::new(width, height, luma, luma_width, u, v, chroma_width)
+                .map(|picture| (picture, expand_range && !expanded))
         }
         ("I420" | "I420A" | "NV12", _) => Err(DecoderError::msg(format!("a {format} copy with a wrong plane count"))),
         _ => Err(DecoderError::msg(format!(
             "unsupported VideoFrame format {format}: MS-RDPEGFX conversion needs 8-bit 4:2:0 planes"
         ))),
     }
+}
+
+/// The luma samples, expanded from limited to full range when `expand_range` is set and every
+/// sample lies within limited range, and whether they were.
+///
+/// A browser that converted a full-range picture to limited range left every luma sample within 16
+/// to 235. One outside shows it copied the samples as decoded, whatever color space it reported, as
+/// Chrome on Windows does, and expanding them would wash every color out. A desktop picture shows
+/// black or white almost at once, and the caller then stops expanding the stream's pictures.
+fn expanded_luma(mut luma: Vec<u8>, expand_range: bool) -> (Vec<u8>, bool) {
+    let limited = LIMITED_LUMA_BLACK..=LIMITED_LUMA_WHITE;
+    if !expand_range || !luma.iter().all(|sample| limited.contains(sample)) {
+        return (luma, false);
+    }
+    let table = expansion_table(LIMITED_LUMA_BLACK, LIMITED_LUMA_WHITE);
+    for sample in &mut luma {
+        *sample = table[usize::from(*sample)];
+    }
+    (luma, true)
 }
 
 const LIMITED_LUMA_BLACK: u8 = 16;
@@ -984,7 +1015,7 @@ mod tests {
             }
             per_pump.push(given);
             for _ in 0..given {
-                stream.on_output();
+                stream.on_output(at(0));
             }
         }
     }
@@ -1009,13 +1040,13 @@ mod tests {
         give_held(&mut stream, &mut sink, 10);
         sink.requests.clear();
 
-        stream.flush(&mut sink);
+        stream.flush(&mut sink, at(1000));
         stream.submit(&mut sink, &delta(), 11).expect("delta after the flush");
         let first = drain(&mut stream, &mut sink);
         let first_requests = core::mem::take(&mut sink.requests);
         give_held(&mut stream, &mut sink, 12);
         sink.requests.clear();
-        stream.flush(&mut sink);
+        stream.flush(&mut sink, at(1000));
         stream
             .submit(&mut sink, &delta(), 13)
             .expect("delta after another flush");
@@ -1052,16 +1083,16 @@ mod tests {
             .expect("delta behind a full decoder");
         stream.submit(&mut sink, &key_tagged(9), 9).expect("IDR behind it");
         for _ in 0..8 {
-            stream.on_output();
+            stream.on_output(at(0));
             stream.pump(&mut sink, at(0));
         }
         give_held(&mut stream, &mut sink, 10);
-        stream.on_output();
-        stream.on_output();
+        stream.on_output(at(0));
+        stream.on_output(at(0));
         sink.chunks.clear();
 
-        stream.flush(&mut sink);
-        stream.on_output();
+        stream.flush(&mut sink, at(1000));
+        stream.on_output(at(0));
         stream
             .submit(&mut sink, &delta_tagged(11), 11)
             .expect("delta after the flush");
@@ -1084,9 +1115,9 @@ mod tests {
         for _ in 0..3 {
             stream.pump(sink, now);
         }
-        stream.flush(sink);
+        stream.flush(sink, at(1000));
         for _ in 0..8 {
-            stream.on_output();
+            stream.on_output(at(0));
         }
         for _ in 0..3 {
             stream.pump(sink, now);
@@ -1102,10 +1133,10 @@ mod tests {
         replay_behind_a_full_decoder(&mut stream, &mut sink, 0, at(0));
         sink.requests.clear();
 
-        let lost = stream.flush(&mut sink);
+        let lost = stream.flush(&mut sink, at(1000));
         let during = sink.requests.clone();
         for _ in 0..8 {
-            stream.on_output();
+            stream.on_output(at(0));
         }
         stream.pump(&mut sink, at(150));
 
@@ -1123,9 +1154,9 @@ mod tests {
         replay_behind_a_full_decoder(&mut stream, &mut sink, 0, at(0));
         sink.requests.clear();
 
-        stream.flush(&mut sink);
+        stream.flush(&mut sink, at(1000));
         let early = [150, 999].map(|milliseconds| stream.pump(&mut sink, at(milliseconds)));
-        stream.on_output();
+        stream.on_output(at(0));
         stream.pump(&mut sink, at(1500));
 
         assert!(early.iter().all(Vec::is_empty));
@@ -1216,9 +1247,10 @@ mod tests {
         assert_eq!(given, 8);
     }
 
-    // oracle: mutant replay history kept past its bounds
+    // oracle: mutant replay history kept past its bounds, or a stream past them flushed, which leaves
+    // it waiting for the server's next IDR picture
     #[wasm_bindgen_test]
-    fn a_stream_past_the_history_bound_waits_for_an_idr_after_a_flush() {
+    fn a_stream_past_the_history_bound_is_not_flushed() {
         let mut sink = Recorder::default();
         let mut stream = Stream::new("avc1.42E01F");
         stream.submit(&mut sink, &key(), 0).expect("IDR");
@@ -1230,13 +1262,36 @@ mod tests {
         give_held(&mut stream, &mut sink, 301);
         sink.requests.clear();
 
-        stream.flush(&mut sink);
+        let flushed = stream.flush(&mut sink, at(1000));
         stream.submit(&mut sink, &delta(), 302).expect("queued");
-        let lost = stream.pump(&mut sink, at(0));
+        let lost = stream.pump(&mut sink, at(1000));
 
-        assert_eq!(lost, [302]);
-        assert_eq!(sink.requests, ["flush", "close"]);
-        assert!(stream.submit(&mut sink, &delta(), 303).is_err());
+        assert!(flushed.is_empty());
+        assert!(lost.is_empty());
+        assert_eq!(sink.requests, ["delta 302"]);
+        assert!(stream.submit(&mut sink, &delta(), 303).is_ok());
+    }
+
+    /// A decoder that output a picture lately is working through its chunks, as when a busy page
+    /// delays its callbacks, so the graphics pipeline's flush is not made; once it has been quiet
+    /// for a while, it is.
+    // oracle: mutant a busy decoder flushed, starting it over from the IDR picture each time a picture is late
+    #[wasm_bindgen_test]
+    fn a_decoder_that_output_lately_is_not_flushed() {
+        let mut sink = Recorder::default();
+        let mut stream = Stream::new("avc1.42E01F");
+        stream.submit(&mut sink, &key(), 0).expect("IDR");
+        drain(&mut stream, &mut sink);
+        give_held(&mut stream, &mut sink, 1);
+        sink.requests.clear();
+
+        let busy = stream.flush(&mut sink, at(50));
+        let while_busy = core::mem::take(&mut sink.requests);
+        stream.flush(&mut sink, at(150));
+
+        assert!(busy.is_empty());
+        assert!(while_busy.is_empty(), "{while_busy:?}");
+        assert_eq!(sink.requests, ["flush"]);
     }
 
     // oracle: mutant oversized access units accepted, the IDR one cloned first
@@ -1460,7 +1515,8 @@ mod tests {
             20, 21, 0xEE,
             22, 23,
         ];
-        let picture = yuv420_planes(&buffer[..], "I420", &[(0, 4), (12, 3), (18, 3)], 3, 3, false).expect("planes");
+        let (picture, _) =
+            yuv420_planes(&buffer[..], "I420", &[(0, 4), (12, 3), (18, 3)], 3, 3, false).expect("planes");
 
         assert_eq!(picture.luma_row(2), Some(&[7, 8, 9][..]));
         assert_eq!(picture.u_row(1), Some(&[12, 13][..]));
@@ -1471,7 +1527,7 @@ mod tests {
     #[wasm_bindgen_test]
     fn nv12_chroma_is_deinterleaved() {
         let buffer = [1, 2, 3, 4, 10, 20, 0xEE, 0xEE];
-        let picture = yuv420_planes(&buffer[..], "NV12", &[(0, 2), (4, 4)], 2, 2, false).expect("planes");
+        let (picture, _) = yuv420_planes(&buffer[..], "NV12", &[(0, 2), (4, 4)], 2, 2, false).expect("planes");
 
         assert_eq!(picture.u_row(0), Some(&[10][..]));
         assert_eq!(picture.v_row(0), Some(&[20][..]));
@@ -1540,8 +1596,10 @@ mod range_tests {
     #[wasm_bindgen_test]
     fn limited_range_samples_expand_to_full_range() {
         let buffer = [16, 235, 126, 125, 16, 240];
-        let picture = yuv420_planes(&buffer[..], "I420", &[(0, 2), (4, 1), (5, 1)], 2, 2, true).expect("planes");
+        let (picture, as_copied) =
+            yuv420_planes(&buffer[..], "I420", &[(0, 2), (4, 1), (5, 1)], 2, 2, true).expect("planes");
 
+        assert!(!as_copied);
         assert_eq!(picture.luma_row(0), Some(&[0, 255][..]));
         assert_eq!(picture.luma_row(1), Some(&[128, 127][..]));
         assert_eq!(picture.u_row(0), Some(&[0][..]));
@@ -1552,18 +1610,37 @@ mod range_tests {
     #[wasm_bindgen_test]
     fn limited_range_nv12_chroma_expands_to_full_range() {
         let buffer = [16, 235, 126, 125, 16, 240];
-        let picture = yuv420_planes(&buffer[..], "NV12", &[(0, 2), (4, 2)], 2, 2, true).expect("planes");
+        let (picture, _) = yuv420_planes(&buffer[..], "NV12", &[(0, 2), (4, 2)], 2, 2, true).expect("planes");
 
         assert_eq!(picture.luma_row(0), Some(&[0, 255][..]));
         assert_eq!(picture.u_row(0), Some(&[0][..]));
         assert_eq!(picture.v_row(0), Some(&[255][..]));
     }
 
+    /// A browser that reports a full-range stream as limited range but copies its samples as decoded
+    /// shows luma outside limited range, so the picture is taken as copied rather than washed out.
+    // oracle: spec ITU-R BT.709 §6.10 (a limited-range picture holds 8-bit luma within 16 to 235)
+    #[wasm_bindgen_test]
+    fn a_picture_with_luma_outside_limited_range_is_taken_as_copied() {
+        let layouts: [(&str, &[(usize, usize)]); 2] =
+            [("I420", &[(0, 2), (4, 1), (5, 1)]), ("NV12", &[(0, 2), (4, 2)])];
+        for (format, layout) in layouts {
+            let buffer = [0, 255, 243, 211, 100, 200];
+            let (picture, as_copied) = yuv420_planes(&buffer[..], format, layout, 2, 2, true).expect("planes");
+
+            assert!(as_copied, "{format}");
+            assert_eq!(picture.luma_row(0), Some(&[0, 255][..]), "{format}");
+            assert_eq!(picture.luma_row(1), Some(&[243, 211][..]), "{format}");
+            assert_eq!(picture.u_row(0), Some(&[100][..]), "{format}");
+            assert_eq!(picture.v_row(0), Some(&[200][..]), "{format}");
+        }
+    }
+
     // oracle: mutant a converted picture reserved for fewer bytes than its planes or pixels hold
     #[wasm_bindgen_test]
     fn converted_bytes_match_what_the_conversion_allocates() {
         let buffer = [0u8; 64];
-        let yuv = yuv420_planes(&buffer[..], "I420", &[(0, 3), (9, 2), (13, 2)], 3, 3, false).expect("planes");
+        let (yuv, _) = yuv420_planes(&buffer[..], "I420", &[(0, 3), (9, 2), (13, 2)], 3, 3, false).expect("planes");
         let rgba = rgba_picture(&buffer[..], "BGRX", &[(0, 12)], 3, 3).expect("pixels");
 
         assert_eq!(converted_bytes("I420", 3, 3), yuv.allocated_bytes());

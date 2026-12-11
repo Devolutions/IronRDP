@@ -2557,6 +2557,7 @@ async fn consume_output(
         let mut guard = live.lock().expect("session live state poisoned");
         let previous = guard.state;
         let rail_changed = match event {
+            RdpOutputEvent::Authentication { .. } => false,
             RdpOutputEvent::Connected => {
                 // A `Connected` that ends an automatic reconnect means the server rejected the cookie and logged on
                 // afresh, so the facts from before belong to a session this connection didn't return to.
@@ -2639,6 +2640,11 @@ async fn consume_output(
                 record_fact(&mut guard, |info| info.logon_error = Some(logon_error));
                 false
             }
+            // The daemon has no keyboard, IME, speaker or status display to update.
+            RdpOutputEvent::KeyboardIndicators(_)
+            | RdpOutputEvent::KeyboardImeStatus(_)
+            | RdpOutputEvent::PlaySound(_)
+            | RdpOutputEvent::ServerStatus(_) => false,
             RdpOutputEvent::WindowingOrders(orders) => {
                 guard.rail_desktop.apply_orders(&orders);
                 // Moving, hiding or closing a window changes the composed desktop too.

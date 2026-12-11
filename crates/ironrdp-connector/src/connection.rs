@@ -159,6 +159,10 @@ pub struct NetworkCharacteristics {
 
 #[derive(Debug)]
 pub struct ConnectionResult {
+    /// The security protocol selected by the server.
+    pub selected_protocol: nego::SecurityProtocol,
+    /// Whether the completed CredSSP exchange authenticated with Kerberos.
+    pub kerberos_authenticated: bool,
     pub io_channel_id: u16,
     pub user_channel_id: u16,
     /// MCS channel ID of the message channel, when one was negotiated.
@@ -194,6 +198,11 @@ pub struct ConnectionResult {
     ///
     /// [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/
     pub rail_support_level: Option<rdp::capability_sets::RailSupportLevel>,
+    /// The session color depth drawing orders are encoded at, when the client advertised them
+    /// (`BitmapConfig::drawing_orders`), or `None`.
+    ///
+    /// Pass it to `ActiveStage::set_drawing_orders` in `ironrdp-session` so the session renders the orders.
+    pub drawing_orders_color_depth: Option<u32>,
     /// The monitor layout reported by the server during connection finalization.
     pub monitor_layout: Option<rdp::finalization_messages::MonitorLayoutPdu>,
     /// The latest network characteristics reported before connection activation.
@@ -483,6 +492,8 @@ pub struct ClientConnector {
     connect_time_bw_bytes: u32,
     /// Latest network characteristics reported during connection negotiation.
     network_characteristics: Option<NetworkCharacteristics>,
+    selected_protocol: nego::SecurityProtocol,
+    kerberos_authenticated: bool,
     remote_guard: bool,
     remote_guard_ready: bool,
     /// Restricted Admin Mode: authenticate with CredSSP but delegate no credentials.
@@ -517,6 +528,8 @@ impl ClientConnector {
             connect_time_bw_started_at: None,
             connect_time_bw_bytes: 0,
             network_characteristics: None,
+            selected_protocol: nego::SecurityProtocol::empty(),
+            kerberos_authenticated: false,
             remote_guard: false,
             remote_guard_ready: false,
             restricted_admin: false,
@@ -667,6 +680,12 @@ impl ClientConnector {
         self.remote_guard_ntlm.clone()
     }
 
+    #[cfg(feature = "__test")]
+    #[doc(hidden)]
+    pub fn __test_kerberos_authenticated(&self) -> bool {
+        self.kerberos_authenticated
+    }
+
     #[cfg(all(feature = "__test", feature = "remote-guard"))]
     #[doc(hidden)]
     pub fn __test_remote_guard_ntlm(&self) -> Option<Option<sspi::rcg::NtlmRedirectionNames>> {
@@ -747,6 +766,7 @@ impl ClientConnector {
         }
         #[cfg(not(feature = "remote-guard"))]
         let _ = &mut sequence;
+        self.kerberos_authenticated = sequence.kerberos_authenticated();
         self.step(&[], None, &mut WriteBuf::new())?;
         Ok(())
     }
@@ -1087,7 +1107,18 @@ impl ClientConnector {
     ///
     /// Panics if state is not [ClientConnectorState::Credssp].
     pub fn mark_credssp_as_done(&mut self) {
+        self.mark_credssp_as_done_with_kerberos(false);
+    }
+
+    /// Advance past [`ClientConnectorState::Credssp`] after NLA is already done, recording whether
+    /// it authenticated with Kerberos.
+    ///
+    /// # Panics
+    ///
+    /// Panics if state is not [ClientConnectorState::Credssp].
+    pub fn mark_credssp_as_done_with_kerberos(&mut self, kerberos_authenticated: bool) {
         assert!(self.should_perform_credssp());
+        self.kerberos_authenticated = kerberos_authenticated;
         let res = self
             .step(&[], None, &mut WriteBuf::new())
             .expect("transition to next state");
@@ -1724,6 +1755,7 @@ impl Sequence for ClientConnector {
                     ));
                 }
 
+                self.selected_protocol = selected_protocol;
                 self.response_flags = flags;
 
                 if self.remote_guard
@@ -2268,6 +2300,7 @@ impl Sequence for ClientConnector {
                             suppress_output_support,
                             window_support_level,
                             rail_support_level,
+                            drawing_orders_color_depth,
                         } => {
                             let mut static_channels = mem::take(&mut self.static_channels);
                             if !static_channels.set_maximum_chunk_size(static_channel_chunk_size) {
@@ -2280,6 +2313,8 @@ impl Sequence for ClientConnector {
 
                             ClientConnectorState::Connected {
                                 result: ConnectionResult {
+                                    selected_protocol: self.selected_protocol,
+                                    kerberos_authenticated: self.kerberos_authenticated,
                                     io_channel_id: connection_activation.io_channel_id(),
                                     user_channel_id: connection_activation.user_channel_id(),
                                     message_channel_id: self.message_channel_id,
@@ -2293,6 +2328,7 @@ impl Sequence for ClientConnector {
                                     suppress_output_support,
                                     window_support_level,
                                     rail_support_level,
+                                    drawing_orders_color_depth,
                                     monitor_layout: connection_activation.monitor_layout(),
                                     network_characteristics: self.network_characteristics.take(),
                                     activation_factory: ConnectionActivationFactory::new(

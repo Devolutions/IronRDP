@@ -61,3 +61,7 @@ tokio-native-tls = "0.3"
 
 [lints]
 workspace = true
+
+[package.metadata.release]
+# The crate does not compile without a backend, and rustls is the most common one.
+publish-features = ["rustls"]

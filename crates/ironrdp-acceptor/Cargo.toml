@@ -25,6 +25,7 @@ ironrdp-async = { path = "../ironrdp-async", version = "0.12" } # public
 rand = "0.9"
 async-trait = "0.1"
 tracing = { version = "0.1", features = ["log"] }
+secrecy = "0.10"
 
 [lints]
 workspace = true

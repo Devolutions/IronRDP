@@ -154,7 +154,7 @@ pub fn pdu_decode(data: &[u8]) {
     use ironrdp_pdu::nego::{ConnectionConfirm, ConnectionRequest};
     use ironrdp_pdu::rdp::{
         ClientInfoPdu, capability_sets, headers, multitransport, rdstls, server_error_info, server_license,
-        server_redirection, vc,
+        server_notifications, server_redirection, vc,
     };
     use ironrdp_pdu::x224::X224;
     use ironrdp_pdu::{bitmap, codecs, fast_path, gcc, input, pcb, surface_commands};
@@ -169,6 +169,10 @@ pub fn pdu_decode(data: &[u8]) {
     let _ = decode::<headers::ShareControlHeader>(data);
     let _ = decode::<pcb::PreconnectionBlob>(data);
     let _ = decode::<server_error_info::ServerSetErrorInfoPdu>(data);
+    let _ = decode::<server_notifications::SetKeyboardIndicatorsPdu>(data);
+    let _ = decode::<server_notifications::SetKeyboardImeStatusPdu>(data);
+    let _ = decode::<server_notifications::PlaySoundPdu>(data);
+    let _ = decode::<server_notifications::StatusInfoPdu>(data);
     let _ = decode::<server_redirection::ServerRedirectionPdu>(data);
     let _ = decode::<server_redirection::StandardSecurityServerRedirection>(data);
     let _ = decode::<rdstls::RdstlsCapabilities>(data);
@@ -379,6 +383,10 @@ pub fn pdu_round_trip(data: &[u8]) {
     pdu_round_trip_one!(data, ClientInfoPdu);
     pdu_round_trip_one!(data, pcb::PreconnectionBlob);
     pdu_round_trip_one!(data, server_error_info::ServerSetErrorInfoPdu);
+    pdu_round_trip_one!(data, rdp::server_notifications::SetKeyboardIndicatorsPdu);
+    pdu_round_trip_one!(data, rdp::server_notifications::SetKeyboardImeStatusPdu);
+    pdu_round_trip_one!(data, rdp::server_notifications::PlaySoundPdu);
+    pdu_round_trip_one!(data, rdp::server_notifications::StatusInfoPdu);
     pdu_round_trip_one!(data, server_redirection::ServerRedirectionPdu);
     pdu_round_trip_one!(data, server_redirection::StandardSecurityServerRedirection);
     pdu_round_trip_one!(data, rdstls::RdstlsCapabilities);
@@ -1994,5 +2002,140 @@ pub fn rdpsnd_codec_decode(data: &[u8]) {
     if let Ok(mut encoder) = AudioEncoder::new(&format) {
         let mut encoded = Vec::new();
         encoder.encode(&pcm, &mut encoded);
+    }
+}
+
+/// Panic oracle for the NSCodec decoder ([MS-RDPNSC 2.2.2]).
+///
+/// The first two bytes give the width and height, kept below 256 so the planes the decoder
+/// allocates stay small; the rest is the compressed bitmap stream.
+/// A successful decode must yield four bytes per pixel.
+///
+/// [MS-RDPNSC 2.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpnsc/412416a7-6721-440d-ac4b-1d1311c85cb5
+pub fn nscodec_decode(data: &[u8]) {
+    let [width, height, stream @ ..] = data else {
+        return;
+    };
+    let (width, height) = (u16::from(*width), u16::from(*height));
+    if let Ok(pixels) = ironrdp_graphics::nscodec::decode(stream, width, height) {
+        assert_eq!(pixels.len(), usize::from(width) * usize::from(height) * 4);
+    }
+}
+
+/// Multiparty channel oracle ([MS-RDPEMC]).
+///
+/// Decodes the input as a channel message of packed orders and feeds it to the client and server
+/// processors; every order decoded must encode and decode back to an equal order.
+///
+/// [MS-RDPEMC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/
+pub fn encomsp_decode(data: &[u8]) {
+    use ironrdp_assistance::encomsp::client::{EncomspClient, EncomspClientHandler};
+    use ironrdp_assistance::encomsp::pdu::{ChangeParticipantControlLevelPdu, EncomspOrder, decode_orders};
+    use ironrdp_assistance::encomsp::server::{EncomspServer, EncomspServerHandler};
+    use ironrdp_svc::SvcProcessor as _;
+
+    if let Ok(orders) = decode_orders(data) {
+        for order in orders {
+            // A decoded order is never larger than the bytes it came from, so its ORDER_HDR Length fits.
+            let encoded = ironrdp_core::encode_vec(&order).expect("a decoded encomsp order must encode");
+            let decoded: EncomspOrder = ironrdp_core::decode(&encoded).expect("an encoded encomsp order must decode");
+            assert_eq!(decoded, order, "an encomsp order changed across encoding and decoding");
+        }
+    }
+
+    let _ = EncomspClient::new(Box::new(FuzzEncomspHandler)).process(data);
+    let _ = EncomspServer::new(Box::new(FuzzEncomspHandler)).process(data);
+    return;
+
+    #[derive(Debug)]
+    struct FuzzEncomspHandler;
+
+    impl EncomspClientHandler for FuzzEncomspHandler {}
+
+    impl EncomspServerHandler for FuzzEncomspHandler {
+        fn change_participant_control_level(&mut self, _pdu: ChangeParticipantControlLevelPdu) -> Vec<EncomspOrder> {
+            Vec::new()
+        }
+    }
+}
+
+/// Drawing order oracle ([MS-RDPEGDI] 2.2.2).
+///
+/// The first byte picks the framing (slow-path or Fast-Path Orders update). The rest is an orders
+/// update; one decoder then reads it a second time, so orders decode against the primary-order
+/// state the first pass left behind, as consecutive updates do. A first pass that fails leaves the
+/// decoder failed, so the decoder is reset before the second pass in that case.
+///
+/// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
+pub fn drawing_orders_decode(data: &[u8]) {
+    use ironrdp_core::ReadCursor;
+    use ironrdp_pdu::orders::OrderDecoder;
+
+    let Some((&selector, update)) = data.split_first() else {
+        return;
+    };
+    let mut decoder = OrderDecoder::new();
+    for _ in 0..2 {
+        let mut src = ReadCursor::new(update);
+        let result = if selector & 0x01 == 0 {
+            decoder.decode_slow_path_update(&mut src)
+        } else {
+            decoder.decode_fast_path_update(&mut src)
+        };
+        if result.is_err() {
+            decoder.reset();
+        }
+    }
+}
+
+/// Remote Assistance oracle ([MS-RA], [MS-RAI]).
+///
+/// Feeds the input to the invitation parser, as text and as bytes, to the expert blob parser, to the PassStub decryption,
+/// to the channel PDU decoder, and to both channel processors after their handshakes started.
+pub fn remdesk_decode(data: &[u8]) {
+    use ironrdp_assistance::invitation::{ExpertBlob, Invitation, decrypt_pass_stub};
+    use ironrdp_assistance::remdesk::{
+        RaErrorCode, RaProtocolVersion, RemdeskClient, RemdeskClientConfig, RemdeskClientHandler, RemdeskPdu,
+        RemdeskServer, RemdeskServerHandler,
+    };
+    use ironrdp_svc::SvcProcessor as _;
+
+    let _ = Invitation::parse_bytes(data, Some("password"));
+    if let Ok(text) = core::str::from_utf8(data) {
+        let _ = Invitation::parse(text, None);
+        let _ = ExpertBlob::parse(text);
+    }
+    let _ = decrypt_pass_stub("password", data);
+    let _ = ironrdp_core::decode::<RemdeskPdu>(data);
+
+    for version in [RaProtocolVersion::V1, RaProtocolVersion::V2] {
+        let config = RemdeskClientConfig {
+            version,
+            ra_connection_string: "connection".to_owned(),
+            expert_name: "expert".to_owned(),
+            encrypted_pass_stub: vec![0; 16],
+        };
+        let mut client = RemdeskClient::new(config, Box::new(FuzzRemdeskHandler));
+        let _ = client.start();
+        let _ = client.process(data);
+    }
+
+    let mut server = RemdeskServer::new(Box::new(FuzzRemdeskHandler));
+    let _ = server.start();
+    let _ = server.process(data);
+    return;
+
+    struct FuzzRemdeskHandler;
+
+    impl RemdeskClientHandler for FuzzRemdeskHandler {}
+
+    impl RemdeskServerHandler for FuzzRemdeskHandler {
+        fn authenticate(&mut self, _ra_connection_string: &str, _expert_blob: &str) -> RaErrorCode {
+            RaErrorCode::NO_ERROR
+        }
+
+        fn verify_password(&mut self, _expert_blob: &str, _encrypted_password: Option<&[u8]>) -> RaErrorCode {
+            RaErrorCode::NO_ERROR
+        }
     }
 }

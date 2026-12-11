@@ -35,6 +35,7 @@ export class ConfigBuilder {
     /**
      * Optional parameter
      *
+     * @deprecated Pass credentials through the backend's credentials callback extension.
      * @param username - The username to use for authentication
      * @returns The builder instance for method chaining
      */
@@ -46,6 +47,7 @@ export class ConfigBuilder {
     /**
      * Optional parameter
      *
+     * @deprecated Pass credentials through the backend's credentials callback extension.
      * @param password - The password for authentication
      * @returns The builder instance for method chaining
      */
@@ -90,6 +92,7 @@ export class ConfigBuilder {
     /**
      * Optional parameter
      *
+     * @deprecated Pass the domain through the backend's credentials callback extension.
      * @param serverDomain - The server domain to connect to
      * @returns The builder instance for method chaining
      */

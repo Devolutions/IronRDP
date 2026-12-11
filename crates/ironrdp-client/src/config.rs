@@ -1015,6 +1015,7 @@ pub struct ConfigBuilder {
     destination: Option<Destination>,
     username: Option<String>,
     password: Option<String>,
+    credentials: Option<ironrdp_connector::Credentials>,
     client_build: Option<u32>,
     client_dir: Option<String>,
     client_name: Option<String>,
@@ -1049,6 +1050,7 @@ pub struct ConfigBuilder {
     desktop_orientation: Option<ironrdp_pdu::gcc::MonitorOrientation>,
     color_depth: Option<u32>,
     lossy_compression: Option<bool>,
+    drawing_orders: Option<bool>,
     codecs: Vec<String>,
     autologon: Option<bool>,
     enable_server_pointer: Option<bool>,
@@ -1156,6 +1158,16 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_password(mut self, password: impl Into<String>) -> Self {
         self.password = Some(password.into());
+        self
+    }
+
+    /// Overrides username and password inputs with explicit credentials.
+    ///
+    /// Smart cards require CredSSP and forbid TLS-only and standard-security fallback.
+    /// Gateway `UseServerCredentials` cannot reuse a smart-card PIN.
+    #[must_use]
+    pub fn with_credentials(mut self, credentials: ironrdp_connector::Credentials) -> Self {
+        self.credentials = Some(credentials);
         self
     }
 
@@ -1272,6 +1284,15 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_lossy_compression(mut self, enabled: bool) -> Self {
         self.lossy_compression = Some(enabled);
+        self
+    }
+
+    /// Advertise and render MS-RDPEGDI drawing orders, for servers that do not use the graphics
+    /// pipeline (EGFX).
+    /// Off by default.
+    #[must_use]
+    pub fn with_drawing_orders(mut self, enabled: bool) -> Self {
+        self.drawing_orders = Some(enabled);
         self
     }
 
@@ -2400,6 +2421,7 @@ impl ConfigBuilder {
         }
         if !uses_entra_auth
             && !credentials_optional
+            && self.credentials.is_none()
             && self.username.is_none()
             && (!uses_current_vmconnect_credentials
                 || (gateway_uses_server_credentials && self.gateway_username.is_none()))
@@ -2408,6 +2430,7 @@ impl ConfigBuilder {
         }
         if !uses_entra_auth
             && !credentials_optional
+            && self.credentials.is_none()
             && self.password.is_none()
             && (!uses_current_vmconnect_credentials
                 || (gateway_uses_server_credentials && self.gateway_password.is_none()))
@@ -2454,8 +2477,6 @@ impl ConfigBuilder {
         clippy::missing_panics_doc,
         reason = "a panic here would be a bug (secrets are guaranteed present by missing()), not documented behavior"
     )]
-    // `mut` is only required when the vmconnect default-port path mutates destination/properties.
-    #[cfg_attr(not(any(feature = "vmconnect", feature = "gateway")), expect(unused_mut))]
     #[expect(
         deprecated,
         reason = "a `Config` literal must name every field, including the deprecated one"
@@ -2464,6 +2485,25 @@ impl ConfigBuilder {
         use ironrdp_pdu::rdp::capability_sets::client_codecs_capabilities;
         use ironrdp_pdu::rdp::client_info::TimezoneInfo;
 
+        let smart_card = matches!(self.credentials, Some(ironrdp_connector::Credentials::SmartCard { .. }));
+        if let Some(ironrdp_connector::Credentials::UsernamePassword { username, password }) = &self.credentials {
+            self.username = Some(username.clone());
+            self.password = Some(password.clone());
+            self.properties.set_username(username.clone());
+        }
+        if smart_card {
+            anyhow::ensure!(
+                !matches!(
+                    self.credentials,
+                    Some(ironrdp_connector::Credentials::SmartCard { config: None, .. })
+                ),
+                "smart card configuration missing"
+            );
+            anyhow::ensure!(
+                self.enable_credssp.unwrap_or(true),
+                "smart card authentication requires CredSSP"
+            );
+        }
         if let Some(scale) = self.device_scale_factor {
             anyhow::ensure!(
                 matches!(scale, 100 | 140 | 180),
@@ -2511,6 +2551,10 @@ impl ConfigBuilder {
                 .context("invalid gateway credential source")?
             {
                 Some(GatewayCredentialsSource::UseServerCredentials) => {
+                    anyhow::ensure!(
+                        !smart_card,
+                        "gateway UseServerCredentials cannot reuse a smart-card PIN"
+                    );
                     #[cfg(feature = "entra-auth")]
                     if self.entra_auth.is_some() || self.properties.get::<bool>("enablerdsaadauth").unwrap_or(false) {
                         anyhow::bail!("gateway UseServerCredentials requires RDP username and password credentials");
@@ -2655,6 +2699,7 @@ impl ConfigBuilder {
             color_depth,
             lossy_compression: self.lossy_compression.unwrap_or(true),
             codecs,
+            drawing_orders: self.drawing_orders.unwrap_or(false),
         };
 
         // Named pipes (Windows Sandbox) and Hyper-V sockets (WSLg) are the only built-in paths that
@@ -2792,7 +2837,13 @@ impl ConfigBuilder {
             None
         };
 
-        let enable_tls = if entra_auth_enabled {
+        anyhow::ensure!(
+            !smart_card || (!entra_auth_enabled && !enable_standard_rdp_security),
+            "smart card authentication requires CredSSP over enhanced RDP security"
+        );
+        let enable_tls = if smart_card {
+            false
+        } else if entra_auth_enabled {
             true
         } else if enable_standard_rdp_security {
             false
@@ -2858,6 +2909,14 @@ impl ConfigBuilder {
             "current-user VMConnect does not support explicit Kerberos or KDC proxy configuration"
         );
 
+        // Without a Kerberos configuration the connector runs NTLM-only CredSSP, which cannot sign in with a smart card.
+        if smart_card && kerberos_config.is_none() {
+            kerberos_config = Some(ironrdp_connector::credssp::KerberosConfig {
+                kdc_resolution: KdcResolution::KdcUrl(None),
+                hostname: client_name.clone(),
+            });
+        }
+
         let remote_application_mode = self.remote_application_mode.unwrap_or(false);
         let rail_support_level = self
             .rail_support_level
@@ -2885,10 +2944,12 @@ impl ConfigBuilder {
 
         let audio_playback_mode = self.audio_playback_mode.unwrap_or_default();
         let connector = ironrdp_connector::Config {
-            credentials: ironrdp_connector::Credentials::UsernamePassword {
-                username: self.username.unwrap_or_default(),
-                password: self.password.unwrap_or_default(),
-            },
+            credentials: self
+                .credentials
+                .unwrap_or_else(|| ironrdp_connector::Credentials::UsernamePassword {
+                    username: self.username.unwrap_or_default(),
+                    password: self.password.unwrap_or_default(),
+                }),
             domain: self.domain,
             enable_tls,
             enable_credssp,

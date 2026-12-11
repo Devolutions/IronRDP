@@ -91,6 +91,9 @@ pub struct Transmit {
 #[derive(Debug, Clone)]
 pub struct ConnectionConfig {
     /// Initial sequence number from the SYN exchange.
+    ///
+    /// MS-RDPEUDP 3.1.5.1.1 asks for a random value. The default, 0, keeps
+    /// tests deterministic; ironrdp-server sets a random one.
     pub initial_sequence_number: u32,
 
     /// log2 of the receive window size (0..=15).
@@ -1324,6 +1327,19 @@ impl RdpeudpConnection {
                 "handle final ACK",
                 "expected ACK during handshake",
             ));
+        }
+
+        // The final ACK acknowledges our SYN+ACK, the datagram numbered with our
+        // initial sequence number, so that is its snSourceAck. Any other value
+        // does not answer this handshake: ignore it and keep waiting.
+        let local_isn = self.params.as_ref().map(|params| params.local_isn);
+        if local_isn != Some(datagram.header.sn_source_ack) {
+            debug!(
+                sn_source_ack = datagram.header.sn_source_ack,
+                ?local_isn,
+                "Ignoring an ACK that does not acknowledge our SYN+ACK"
+            );
+            return Ok(());
         }
 
         debug!("Received final ACK");
