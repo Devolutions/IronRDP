@@ -7,6 +7,95 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## [[0.2.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-mstsgu-v0.1.0...ironrdp-mstsgu-v0.2.0)] - 2026-12-11
+
+### <!-- 1 -->Features
+
+- Use the `KdcResolution` enum instead of KDC url ([#1987](https://github.com/Devolutions/IronRDP/issues/1987)) ([d23348621a](https://github.com/Devolutions/IronRDP/commit/d23348621a05ee4fcc82de9bffd8806df0e3d789)) 
+
+  This PR adds the `KdcResolution` enum, which specifies how Kerberos
+  should resolve the KDC, either by using IAKERB proxy or by connecting
+  directly to an external KDC specified by URL.
+
+- Support smart-card and ANY RD Gateway sign-in ([#2617](https://github.com/Devolutions/IronRDP/issues/2617)) ([b07461fd06](https://github.com/Devolutions/IronRDP/commit/b07461fd0687a0d6e3765f9ddb78ae9478e348a9)) 
+
+  Hosts such as Remote Desktop Manager configure the gateway through the
+  mstscax credential-source properties, but the control only supported
+  password sign-in and rejected other values in the setters, so hosts that
+  set the properties in sequence skipped every later setter.
+  
+  `GatewayCredsSource` now stores every value mstscax accepts (0 through
+  6). Password mode (0) uses explicit gateway credentials, shares the RDP
+  credentials when `GatewayCredSharing` is 1, or prompts when it is 0.
+  Smart-card mode (1) shows the Windows smart-card prompt and signs in
+  through the native Windows smart-card provider using the certificate's
+  UPN and PIN. ANY mode (4) behaves like password mode, but its prompt
+  offers every Windows credential provider, so the user can choose a
+  password or a smart card. Sources 2, 3, 5 and 6 fail at connect with
+  `E_NOTIMPL`. `GatewayProfileUsageMethod` stores 0 and 1 like mstscax,
+  but gateway profiles are not read.
+  
+  `ironrdp-client` passes smart-card gateway credentials to the MS-TSGU
+  transport. Gateway smart-card Kerberos no longer pins an empty KDC URL
+  when `SSPI_KDC_URL` is unset: sspi now finds the KDC from the
+  environment, the Windows Kerberos domain registry, or DNS SRV records.
+  
+  `GatewayEncryptedAuthCookie`, its size and gateway KDC proxy remain
+  unsupported.
+
+### <!-- 5 -->Performance
+
+- Disable Nagle on gateway sockets ([#2302](https://github.com/Devolutions/IronRDP/issues/2302)) ([bc3c09f6d4](https://github.com/Devolutions/IronRDP/commit/bc3c09f6d48541503ecc604bf3f9a72d42a7f809)) 
+
+  Set TCP_NODELAY before TLS and proxy negotiation on gateway sockets so
+  small writes are not held by Nagle buffering. Share the connector across
+  direct and proxied RPCH/HTTP connections, matching the existing AVD and
+  RDCleanPath socket policy.
+  
+  Propagate socket-option failures. Disabling this buffering can increase
+  the number of small TCP packets.
+  
+  Add a loopback regression for numeric and hostname endpoints, and run it
+  from the standard CI test commands.
+
+### <!-- 7 -->Build
+
+- [**breaking**] Update sspi to 0.24 and picky to rc.31 ([#2699](https://github.com/Devolutions/IronRDP/issues/2699)) ([64e7e5af29](https://github.com/Devolutions/IronRDP/commit/64e7e5af293e117e352512a9243f2941d90226b9)) 
+
+  Updates `sspi` from 0.23.1 to 0.24.0 and the dependencies it requires to
+  match: `picky` `=7.0.0-rc.31`, `picky-asn1-x509` 0.16 and (transitively)
+  `winscard` 0.5.
+  
+  sspi 0.24.0 redacts secrets from logs, validates KDC certificates during
+  smart-card logon, discovers and fails over between multiple KDCs, and
+  corrects several Kerberos details to follow RFC 4120. See the [sspi
+  0.24.0
+  changelog](https://github.com/Devolutions/sspi-rs/blob/sspi-v0.24.0/CHANGELOG.md).
+  
+  Adapting to its breaking changes:
+  
+  - Secret-bearing values use `secrecy` 0.10 instead of `sspi::Secret`:
+  RCG unwrapping and the native CredSSP decryptor now return
+  `SecretSlice<u8>`, and passwords are read through `ExposeSecret`.
+  `secrecy` is added where those values are handled (`ironrdp-acceptor`,
+  `ironrdp-connector` under `remote-guard`, `ironrdp-termsrv` and the test
+  suites).
+  - `KerberosConfig` and `NegotiateConfig` are `#[non_exhaustive]`, so
+  they are built through their constructors.
+  - `SmartCardIdentity` gains `ca_cert`. It is `None` in both the
+  connector and the gateway, so sspi checks the KDC certificate against
+  the system trust store and logs a warning instead of failing when the
+  store does not vouch for it.
+  - Credential types no longer implement `PartialEq`, so tests compare the
+  username and the exposed password separately.
+  
+  `ironrdp-connector` re-exports `sspi` publicly, so this is a breaking
+  change for its consumers.
+  
+  🤖 Generated with [Claude Code](https://claude.com/claude-code)
+
+
+
 ## [[0.1.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-mstsgu-v0.0.2...ironrdp-mstsgu-v0.1.0)] - 2026-10-27
 
 ### <!-- 7 -->Build

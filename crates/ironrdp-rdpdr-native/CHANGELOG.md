@@ -6,6 +6,107 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.9.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-rdpdr-native-v0.9.0...ironrdp-rdpdr-native-v0.9.1)] - 2026-12-11
+
+### <!-- 4 -->Bug Fixes
+
+- Announce drive names as 8-bit characters ([#2342](https://github.com/Devolutions/IronRDP/issues/2342)) ([4cd9d45060](https://github.com/Devolutions/IronRDP/commit/4cd9d45060df01c731f5d814537ecd86d425190d)) 
+
+  Windows shows a redirected drive under the first letter of its name: on
+  Windows 11 (build 26300), a drive named `trd rw` is `\\tsclient\t`, and
+  `\\tsclient\trd rw` is not found; Windows Server 2022 and 2025 do the
+  same. The client announces the drive's full name in DeviceData as a
+  null-terminated UTF-16 string, as MS-RDPEFS 2.2.3.1 asks with
+  DRIVE_CAPABILITY_VERSION_02, but Windows reads the field as 8-bit
+  characters, so the zero byte after the first letter ends the name.
+  
+  The name now goes as 8-bit characters, null-terminated. FreeRDP's client
+  writes it this way too, also with DRIVE_CAPABILITY_VERSION_02, and so
+  does rdesktop's. Characters outside ASCII become `_`, and so do a NUL,
+  which would end the name early, and the characters MS-RDPEFS 2.2.1.3
+  forbids in PreferredDosName (`<`, `>`, `"`, `/`, `\`, `|`, and a colon
+  before the end), for which Windows refuses an 8-bit name; FreeRDP
+  replaces those too. A trailing colon stays: a drive announced as `C:` is
+  `\\tsclient\C`. Names that differ only outside ASCII are announced
+  alike. A server that decodes the field as UTF-16, as the specification
+  says, would misread the name; xrdp names drives from PreferredDosName,
+  which is unchanged.
+
+- Never create a missing drive root ([#2537](https://github.com/Devolutions/IronRDP/issues/2537)) ([814816c0dd](https://github.com/Devolutions/IronRDP/commit/814816c0dd61f7dd3a1833240368ffcd057b1acb)) 
+
+  The Windows backend opened the configured drive root with the server's
+  create disposition, and accepted FILE_OPEN_IF for it without treating it
+  as a mutation. When the configured root did not exist, a server could
+  create it, even on a read-only drive.
+  
+  The root is now always opened with FILE_OPEN, on read-only and
+  read-write drives alike: creating it would add an entry to its parent
+  directory, which lies outside the redirected drive. Existing roots still
+  open as before; a missing root fails to open instead of being created.
+
+- Never unlink a file renamed onto itself ([#2525](https://github.com/Devolutions/IronRDP/issues/2525)) ([1e0313b39e](https://github.com/Devolutions/IronRDP/commit/1e0313b39e4cae4b79b1d87971106b40fee21d82)) 
+
+  On a case-insensitive filesystem, the macOS and Linux drive backend
+  could remove the directory entry of a file that has a second hard link,
+  answer the rename with `STATUS_SUCCESS`, and leave the handle naming
+  nothing. POSIX rename keeps both hard links of a file where [MS-FSA]
+  2.1.5.15.12 removes the source link, so the backend unlinks the source
+  name itself when the target is another link. It took the target for
+  another link by comparing it with the spelling the handle was opened
+  with, so for a handle opened as `\Ab.txt` and renamed to the stored name
+  `\ab.txt`, the other link was the source entry itself.
+  
+  Within one directory, the target is now another link when the two names
+  resolve to entries stored under different names. A name the directory
+  lists is the stored one. For any other spelling, macOS reports the name
+  of the entry a lookup found (`getattrlistat` with `ATTR_CMN_NAME`),
+  which counts only when it is the spelling asked for up to case and the
+  directory lists it. Linux has no such call. Where a stored name cannot
+  be told, as for another spelling in a case-insensitive directory on
+  Linux or one that differs in normalization on macOS, the rename goes
+  ahead, which at most changes the spelling of a link, and both links
+  stay.
+  
+  When the target is another link, the link that stays now takes the
+  spelling of the target name where its stored name can be told. The
+  source link is removed first, so a rename that cannot remove it changes
+  nothing, and a kept link that cannot be respelled keeps its spelling
+  while the rename succeeds. On macOS, a rename onto another spelling of
+  another link of the file now removes the source link, where both links
+  stayed before. Renaming a directory to its stored name through a handle
+  opened under another spelling, which failed with `STATUS_ACCESS_DENIED`,
+  now succeeds.
+
+- Open directory ancestors with traverse access only ([#2702](https://github.com/Devolutions/IronRDP/issues/2702)) ([ea775946bf](https://github.com/Devolutions/IronRDP/commit/ea775946bfd30df53ff15a4bdd5f9f4cdd82bbbc)) 
+
+  Opening a directory to enumerate or watch it walked every ancestor with
+  `FILE_LIST_DIRECTORY` (`RootDirectory::open_relative_directory*`). If an
+  ancestor grants traversal but not listing, the walk fails with
+  `STATUS_ACCESS_DENIED`. `C:\Windows\Temp` is such an ancestor for a
+  standard user. The directory below it can still be created and opened,
+  because opening a file or a parent already walks with traverse access.
+  But the drive cannot answer a directory query or a change notification
+  for it. Ancestors now get `FILE_TRAVERSE | FILE_READ_ATTRIBUTES |
+  SYNCHRONIZE`, including the redirected root when it is only walked
+  through. Listing access is requested only on the directory being
+  enumerated or watched.
+  
+  The capture-replay replace test checked for leftover backups by listing
+  the output's parent, which was the system temporary directory. It now
+  nests the output in a directory the test owns.
+  
+  With `TEMP=C:\Windows\Temp` as a standard user, 8 unit tests failed on
+  master: 7 in `ironrdp-rdpdr-native` and
+  `output::tests::replaces_non_empty_output_after_staging` in
+  `ironrdp-capture-replay`. CI passes them because its Windows runners use
+  a temporary directory in the user profile. The new
+  `lists_and_watches_a_directory_below_a_traverse_only_ancestor` test
+  makes its own traverse-only ancestor with an explicit DACL, so it covers
+  this wherever TEMP is. It fails with `STATUS_ACCESS_DENIED` without the
+  fix.
+
+
+
 ## [[0.9.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-rdpdr-native-v0.8.0...ironrdp-rdpdr-native-v0.9.0)] - 2026-10-27
 
 ### <!-- 4 -->Bug Fixes

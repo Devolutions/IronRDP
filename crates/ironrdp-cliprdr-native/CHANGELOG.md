@@ -6,6 +6,70 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.9.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-cliprdr-native-v0.9.0...ironrdp-cliprdr-native-v0.9.1)] - 2026-12-11
+
+### <!-- 1 -->Features
+
+- Add macOS native clipboard support ([#2408](https://github.com/Devolutions/IronRDP/issues/2408)) ([6217a99ae1](https://github.com/Devolutions/IronRDP/commit/6217a99ae1136d0037ee01c53a535bd7e52efb1e)) 
+
+### <!-- 4 -->Bug Fixes
+
+- Harden Windows native clipboard and file lock lifetime ([#2267](https://github.com/Devolutions/IronRDP/issues/2267)) ([3f9a1149b3](https://github.com/Devolutions/IronRDP/commit/3f9a1149b3f4d5d288106d1f8c502b5f4215276b)) 
+
+  Retain incoming locked file-list snapshots until the peer sends
+  \UnlockClipboardData\ per \[MS-RDPECLIP]\ §3.1.5.3.2 instead of expiring
+  them on upload inactivity (evicting the oldest lock and notifying
+  \on_unlock\ if \MAX_LOCKED_FILE_LISTS\ is exceeded), and reject unknown
+  or released lock IDs instead of falling back to the current unlocked
+  clipboard.
+  
+  On Windows, omit synthesized \CF_DIBV5\ when \CF_DIB\ precedes it in
+  \EnumClipboardFormats\ to avoid Windows' corrupting \BI_BITFIELDS\
+  DIB-to-DIBV5 conversion, fail displaced \FormatDataRequest\ entries when
+  retry coalescing replaces a deferred event or a newer
+  \FormatDataRequest\ arrives, initialize \window_is_active\ from the
+  foreground window process so background clipboard hosts report clipboard
+  changes without waiting for an activation message, and clear
+  \SetLastError(ERROR_SUCCESS)\ before registering delayed rendering with
+  \SetClipboardData(format, None)\.
+  
+  ---------
+
+- Announce local copies in RemoteApp mode ([#2596](https://github.com/Devolutions/IronRDP/issues/2596)) ([9d756d74d5](https://github.com/Devolutions/IronRDP/commit/9d756d74d52165dcf8b597dd3271d2b4f49d9a71)) 
+
+  The Windows clipboard backend ignores clipboard changes while one of its
+  process's windows is active, because it assumes they come from the
+  remote session. In RemoteApp mode the viewer's windows sit among local
+  ones and are often active while the clipboard changes somewhere else:
+  clipboard history, tools that copy in the background, or a viewer window
+  that kept focus. Those copies never reached the remote apps, so pasting
+  into a Linux app under WSLg gave stale text.
+  
+  ## Changes
+  
+  - `ironrdp-cliprdr-native`: new
+  `WinClipboard::set_announce_while_active`. When it is on, the backend
+  announces every clipboard change it did not make itself, even while one
+  of its windows is active.
+  - `ironrdp-viewer` turns it on in RemoteApp mode. Desktop sessions
+  behave as before.
+  
+  ## Tests
+  
+  No automated test. The behavior depends on the Win32 clipboard and
+  window activation. To check by hand: in a RemoteApp session (WSLg, for
+  example), give focus to a RemoteApp window, then copy text from a local
+  app with Win+V clipboard history. Pasting in the remote app should give
+  the new text.
+  
+  This is the first of six stacked PRs that bring the viewer's RemoteApp
+  support up to what WSLg needs. Each one targets the branch of the one
+  before it.
+  
+  🤖 Generated with [Claude Code](https://claude.com/claude-code)
+
+
+
 ## [[0.9.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-cliprdr-native-v0.8.0...ironrdp-cliprdr-native-v0.9.0)] - 2026-10-27
 
 ### <!-- 7 -->Build

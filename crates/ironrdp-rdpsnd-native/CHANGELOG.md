@@ -6,6 +6,73 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.9.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-rdpsnd-native-v0.8.0...ironrdp-rdpsnd-native-v0.9.0)] - 2026-12-11
+
+### <!-- 1 -->Features
+
+- Add native microphone capture ([#2481](https://github.com/Devolutions/IronRDP/issues/2481)) ([8232d12c55](https://github.com/Devolutions/IronRDP/commit/8232d12c55fc2d2db5786ea22f7e746ca24c0575)) 
+
+  Capture microphone audio through the RDPEAI dynamic channel and queue
+  outgoing packets with ordered control replies.
+  
+  Expose polling and shutdown through the native audio session, and stop
+  capture if the bounded uplink overflows.
+
+- Decode GSM 6.10 audio ([#2679](https://github.com/Devolutions/IronRDP/issues/2679)) ([d60396edc0](https://github.com/Devolutions/IronRDP/commit/d60396edc089256e4d0c5e9d3358e6bc92f08190)) 
+
+  Windows servers can send redirected audio as GSM 6.10 ([MS-RDPEA]
+  Appendix A lists it among the codecs Windows ships), but
+  `ironrdp-rdpsnd` had no decoder for it, so a client could not accept the
+  format.
+  
+  This change:
+  
+  - adds a GSM 06.10 full-rate decoder for `WAVE_FORMAT_GSM610` in the
+  Microsoft "WAV49" packing: 65-byte blocks holding two 160-sample frames.
+  It follows the fixed-point algorithm of ETSI EN 300 961. Frames continue
+  the synthesis filter state of the previous frame, so the decoder keeps
+  that state from one wave PDU to the next;
+  - accepts the format only as Windows lays it out: one channel, 65-byte
+  blocks and, when the extra bytes are present, 320 samples per block. GSM
+  6.10 is decode-only, so `AudioEncoder` refuses it;
+  - adds `codec::gsm610_format` and has the cpal playback backend offer
+  GSM 6.10 at 8 kHz;
+  - updates the two crate READMEs.
+  
+  Tests in `ironrdp-testsuite-core` decode a GSM 6.10 WAV file and compare
+  the output sample for sample with libgsm's decoding of it, checked in
+  next to it. They also cover the format checks, partial blocks, filter
+  state carried across calls, and deterministic output on arbitrary
+  blocks. The `capture_helpers` test in `ironrdp-testsuite-extra` lists
+  the new format. The existing `rdpsnd_codec_decode` fuzz oracle picks the
+  codec from the fuzzed format, so it already covers the decoder.
+
+### <!-- 4 -->Bug Fixes
+
+- Reopen audio streams after any error ([#2691](https://github.com/Devolutions/IronRDP/issues/2691)) ([f981536fe0](https://github.com/Devolutions/IronRDP/commit/f981536fe0d5c07ac008538a73b96570051e85e5)) 
+
+  A stream error other than DeviceNotAvailable or StreamInvalidated was
+  only logged, but such a stream is often dead. WASAPI ends the stream
+  after any error, so playback or capture stayed silent until the stream
+  was closed. ALSA keeps polling a broken stream and reports every failed
+  poll, so after a PipeWire restart the playback thread spun at full CPU
+  and logged millions of `snd_pcm_poll_descriptors_revents` errors without
+  ever recovering.
+  
+  Playback and capture now share one error handler: every error except an
+  underrun marks the stream lost and wakes its thread, which drops the
+  stream and reopens the device. Only the first error of a stream is
+  logged. The lost flag is cleared before each new stream is opened rather
+  than when it is noticed, so errors that a failed stream reports until it
+  is dropped no longer make the next stream reopen at once.
+  
+  A transient backend error now costs a reopen instead of a log line.
+  
+  Tested by restarting PipeWire while a Windows 11 server played audio:
+  one warning, and playback resumed within a second at normal CPU use.
+
+
+
 ## [[0.8.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-rdpsnd-native-v0.7.0...ironrdp-rdpsnd-native-v0.8.0)] - 2026-10-27
 
 ### <!-- 1 -->Features

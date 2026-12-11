@@ -6,6 +6,532 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.14.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-session-v0.13.0...ironrdp-session-v0.14.0)] - 2026-12-11
+
+### <!-- 1 -->Features
+
+- Expose display control readiness and capabilities ([#2285](https://github.com/Devolutions/IronRDP/issues/2285)) ([851747a1c7](https://github.com/Devolutions/IronRDP/commit/851747a1c72b77cff9002ca3dbfdfda5ae200833)) 
+
+  `ActiveStage.EncodedResize` returns `null` until the Display Control
+  channel has received the server's capabilities, and the .NET binding
+  gave a client no way to tell when that happens, so clients polled or
+  retried blindly.
+  
+  Add `ActiveStage.DisplayControlState` (`Unavailable`, `Pending`,
+  `Ready`) and `ActiveStage.DisplayControlCapabilities` (`MaxNumMonitors`,
+  `MaxMonitorArea`), wrapping
+  `ironrdp_session::ActiveStage::display_control_ready` and
+  `display_control_capabilities`. A client checks the state after each
+  `Process` call and sends its first resize once it becomes `Ready`.
+  
+  `display_control_ready` now takes `&self`, which Diplomat requires for a
+  getter; it never needed `&mut self`.
+
+- Encode fast-path input without the active stage ([#2288](https://github.com/Devolutions/IronRDP/issues/2288)) ([cd6c224335](https://github.com/Devolutions/IronRDP/commit/cd6c224335dd83401308d66d4de4fcac28a080c7)) 
+
+  `ActiveStage.ProcessFastpathInput` was the only way for a .NET client to
+  turn input events into wire bytes, and it takes the stage and the image,
+  so input handlers had to share the lock that the PDU decode loop holds.
+  On a busy screen the UI thread waited on frame decoding for every mouse
+  move.
+  
+  Encoding needs no session state:
+  `ironrdp_session::encode_fastpath_input` chunks the events into
+  Fast-Path Input PDUs, and `ActiveStage::process_fastpath_input` reuses
+  it, so its output is unchanged. The .NET binding exposes it as
+  `FastPathInputEventIterator.Encode()`, which returns the PDUs for one
+  `InputDatabase.Apply` as a `VecU8` ready for `Framed.Write`, without
+  touching an `ActiveStage` or `DecodedImage`. `ProcessFastpathInput`
+  stays for clients with software pointer rendering, which also redraws
+  the pointer in the image.
+  
+  The Avalonia example sends input through `Encode()` unless software
+  pointer rendering is on, and the README states which calls no longer
+  need the stage lock.
+
+- Add the MS-RDPEMSC mouse cursor dynamic channel ([#2321](https://github.com/Devolutions/IronRDP/issues/2321)) ([bbd1b879ce](https://github.com/Devolutions/IronRDP/commit/bbd1b879cead8fbb8333f94fdebe337d0c0105e5)) 
+
+  Implements [MS-RDPEMSC] (the `Microsoft::Windows::RDS::MouseCursor`
+  dynamic channel) and connects it to the client's existing pointer
+  handling.
+  
+  The channel is **off by default** because it hasn't been run against a
+  real Windows or AVD server yet. With it off, the client declines the
+  channel as before, and pointer updates stay on the fast path. To turn it
+  on, call `ConfigBuilder::with_mouse_cursor_channel(true)`:
+  
+  ```rust
+  let builder = builder.with_mouse_cursor_channel(true);
+  ```
+  
+  You can also set `ChannelConfig::mouse_cursor = true` directly.
+  
+  ## New crate: `ironrdp-rdpemsc`
+  
+  - **PDUs** (`no_std`): encode and decode for the capability advertise,
+  capability confirm and pointer update messages.
+  - TS_POINTERATTRIBUTE and TS_LARGEPOINTERATTRIBUTE have the same byte
+  layout as in MS-RDPBCGR, so the update payloads reuse the codecs in
+  `ironrdp_pdu::pointer`.
+  - `PointerUpdate::as_pointer_update_data()` converts an update into the
+  existing `PointerUpdateData`.
+  - Encoding a version 1 capability set that carries data returns an
+  error, matching what the decoder accepts.
+  - **`MouseCursorClient`**: sends the version 1 capabilities when the
+  channel starts, and becomes ready only when the server confirms version
+  1.
+  - Pointer updates are queued for the caller, up to 64 of them. Updates
+  that arrive before the confirmation are queued too.
+  - When the queue is full, it first drops updates that a later one
+  replaces: older positions, older visible-pointer changes, and older
+  shapes for the same cache slot. Applying what's left gives the same
+  position, visible pointer and pointer cache. The oldest update is
+  dropped only if the queue still holds a shape for 64 different cache
+  slots; the client advertises 32.
+    - Unexpected or malformed messages are logged and ignored.
+  - **`MouseCursorServer`**: when the client advertises version 1, it
+  replies with a version 1 confirmation and becomes ready. It is not wired
+  into `ironrdp-server` yet.
+  
+  ## Wiring
+  
+  - `ironrdp-session`: new `ActiveStage::process_pointer_update(image,
+  PointerUpdateData)`. It uses the same pointer cache, server-pointer
+  setting and software rendering as fast-path pointer updates. The
+  update-to-output loop in `process` moved into a private helper that both
+  paths share. The helper also widens the first graphics update to a full
+  refresh after a graphics reset.
+  - `ironrdp-client`:
+  - New `ChannelConfig::mouse_cursor` field, `false` by default, set with
+  `with_mouse_cursor_channel`.
+  - When it is on, `rdp.rs` registers `MouseCursorClient` on the DRDYNVC
+  client.
+  - The new `mouse_cursor::present` applies the queued updates after each
+  session loop iteration, the same way `video::present` does. When the
+  channel isn't registered, it does nothing.
+  - Also updated: fuzzing oracles (decode and round-trip), the
+  `ARCHITECTURE.md` entry, and both lockfiles.
+  
+  ## Tests (`ironrdp-testsuite-core/tests/rdpemsc`)
+  
+  - Spec examples from §4.1.1, §4.1.2, §4.2.1 and §4.2.2.
+  - Large pointer layout (§2.2.2.6), the optional pad byte, the hidden,
+  default and cached updates, and capability size and signature checks,
+  including the encode-side check.
+  - Client and server behaviour:
+  - the handshake, including that a confirmation of capabilities the
+  client didn't advertise leaves it not ready;
+    - ignoring unexpected messages, and reset on close.
+  - The queue:
+    - a cached update still finds a shape sent 64 updates earlier;
+  - the oldest update is dropped only when every queued update is a shape
+  for a different cache slot;
+  - a property test checks that the queued updates leave the same pointer
+  state as all received updates.
+  - Through `ActiveStage`: a cached pointer gives the same image as the
+  shape that filled its slot, and position updates are applied.
+  - A proptest round trip that also checks `encode` writes exactly
+  `size()` bytes.
+  
+  ## Not tested
+  
+  - I haven't run it against a real Windows or AVD server, which is why it
+  is off by default.
+  - `mouse_cursor::present` in the client has no test of its own. The
+  pieces on either side (client queueing and
+  `ActiveStage::process_pointer_update`) are tested.
+  - Locally, `cargo xtask ci` passed fmt, typos, tests, clippy, the
+  feature matrix, dependencies, captures and the WASM build. It stopped at
+  `wasm2wat`, which isn't installed. The fuzz step (needs `cargo-fuzz` on
+  nightly) and the web step (npm) didn't run. `cargo xtask check locks`
+  passes.
+  - The Soft-Sync comment in `crates/ironrdp-dvc/src/client.rs` still
+  names MouseCursor as a declined channel. I left it alone because the
+  MS-RDPECI change touches the same line.
+  
+  🤖 Generated with [Claude Code](https://claude.com/claude-code)
+  
+  ---------
+
+- Add MS-RDPECI core input dynamic channel ([#2319](https://github.com/Devolutions/IronRDP/issues/2319)) ([fbf2599863](https://github.com/Devolutions/IronRDP/commit/fbf25998630e1692dbea5479e33820cf0bd70acb)) 
+
+  Add the ironrdp-rdpeci crate with the MS-RDPECI PDUs and a client
+  processor for the Microsoft::Windows::RDS::CoreInput dynamic channel.
+  Input events reuse the fast-path input event type, since MS-RDPECI packs
+  events in the same format.
+  
+  The client can opt in with the `core-input` feature and
+  ChannelConfig::core_input. Once the server opens the channel and selects
+  version 1.0, keyboard and mouse input is sent over it; otherwise input
+  stays on fast-path.
+
+- Use zrip for QOIZ zstd compression and decompression ([#2477](https://github.com/Devolutions/IronRDP/issues/2477)) ([1e52787582](https://github.com/Devolutions/IronRDP/commit/1e52787582c0c812e66e49997ee2962d39f456db)) 
+
+  The `qoiz` feature relies on `zstd-safe`, which binds to a C library. As
+  a result, clients targeting WASM need a C compiler capable of targeting
+  WASM in addition to the Rust WASM target.
+  
+  This PR adds `zrip`, a pure Rust zstd implementation, as an alternative
+  backend for both the server compressor and session decompressor.
+  `zstd-safe` stays the default because it's faster on native targets.
+  `zrip` is slightly faster on WASM, and it removes the C toolchain
+  requirement. The wire format is unchanged, so peers using different
+  backends stay interoperable.
+  
+  The two new features were added:
+  * `qoiz-zstd` - enables QOIZ with `zstd-safe` as the backend
+  * `qoiz-zrip` - enabled QOIZ with `zrip` as the backend
+  
+  The existing `qoiz` feature now enables `qoiz-zstd`, preserving the
+  current behavior and ensuring that existing crate consumers are
+  unaffected unless they explicitly opt into the `zrip` backend.
+  
+  ---------
+
+- Add display_updates session extension ([#2366](https://github.com/Devolutions/IronRDP/issues/2366)) ([950b0b1093](https://github.com/Devolutions/IronRDP/commit/950b0b10933f2bdef7c3679a6af3f4660ad95149)) 
+
+  Let a web app stop the server's display updates while its page is
+  hidden, as desktop clients do when their window is minimized.
+  `session.invokeExtension(displayUpdates(false))` sends a Suppress Output
+  PDU ([MS-RDPBCGR] 2.2.11.3.1) without a rectangle, and
+  `displayUpdates(true)` sends one naming the whole desktop, so the server
+  repaints it.
+  
+  Every byte the server sends crosses the WebSocket and any proxy in front
+  of it, so a hidden tab otherwise keeps paying for frames nobody sees.
+  
+  The new `ActiveStage::encode_suppress_output` builds either PDU.
+  `request_full_redraw` sends the same two back to back and now uses it.
+  
+  The PDU is sent only when the server advertised Suppress Output support
+  in its General Capability Set; that support is read again after a
+  Deactivation-Reactivation Sequence. Otherwise the toggle is ignored.
+
+- Decode EGFX H.264 with WebCodecs ([#2551](https://github.com/Devolutions/IronRDP/issues/2551)) ([5d3130bdbc](https://github.com/Devolutions/IronRDP/commit/5d3130bdbc93cbaa2ee7fb1c8576bd3154dc25ac)) 
+
+  The web client decodes no H.264, so its graphics pipeline falls back to
+  non-AVC V8 and a scrolling 1080p page costs several megabytes a second.
+  With the new `gfx_h264` extension set to true, it offers AVC420 and
+  decodes it with the browser's WebCodecs `VideoDecoder`, when
+  `VideoDecoder.isConfigSupported` accepts Constrained Baseline H.264. The
+  extension is off by default.
+  
+  **EGFX, asynchronous decoding.** `H264Decoder::submit` may return
+  `DecodeStatus::Pending` and hand the picture back later through
+  `poll_decoded`. The pipeline holds the pending AVC420 picture and every
+  command after it, then paints it and acknowledges its frame, so commands
+  keep their order and frame acknowledgements give back-pressure. The
+  caller passes the time: a late picture's decoder is flushed after 100
+  ms, and after 2 s the picture is dropped, its frame acknowledged and its
+  decoder reset. Held commands, held bytes, pictures in flight and pending
+  decoded bytes are bounded across the shared and per-surface decoders.
+  Synchronous decoders are unaffected, and the API change is additive.
+  
+  **EGFX, Annex B parsing.** `annex_b` finds IDR pictures, keeps SPS and
+  PPS by id so a decoder opened mid-stream gets the sets an IDR picture
+  refers to, and reads the size, profile, level and
+  `video_full_range_flag` from the SPS, with checked arithmetic. A new
+  `egfx_annex_b` fuzz target covers it.
+  
+  **Session.** `ActiveStage::poll_graphics_pipeline` paints returned
+  pictures and the commands behind them, and returns the acknowledgements
+  to send.
+  
+  **Web.** Each `VideoDecoder` is configured from the stream's SPS,
+  falling back on the probed codec string. Pictures that come back as
+  I420, I420A or NV12 planes, as in Chrome, go through the MS-RDPEGFX
+  §3.3.8.3.1 conversion, not the browser's. Firefox on macOS returns BGRX
+  pictures instead; RGBA, RGBX, BGRA and BGRX pictures are painted as the
+  browser converted them. AVC444 stays off, since it needs pictures
+  decoded synchronously.
+  
+  - After a flush WebCodecs needs a key chunk, so the access units since
+  the last IDR picture given are replayed first, bounded in units, bytes
+  and chunks outstanding. A flush asked for during a replay is made once
+  its live chunk is given. A replay that makes no progress for one second
+  with the decoder full is given up; a configuration that stalls twice in
+  a row falls back on the probed codec.
+  - Decoded pictures count against a 96 MiB session budget until polled.
+  - The session polls the pipeline every 25 ms while pictures are pending.
+  - A full-range stream that the browser reports as limited range, with a
+  BT.709 matrix or none, is expanded back to full range. Chrome on macOS
+  does this conversion in manual runs; no browser fixture verifies it, and
+  expansion cannot restore what limited-range quantization lost.
+  
+  Measured in Chrome on macOS against a 1080p desktop streamed by a
+  VideoToolbox encoder:
+  
+  | | Bandwidth | Frames/s | Browser CPU |
+  |---|---|---|---|
+  | Scroll, H.264 | 1.0 MB/s | 20 | 26% |
+  | Scroll, V8 bitmaps | 5.0 MB/s | | |
+  | Animation, H.264 | 0.19 MB/s | 27 | 22% |
+  
+  `iron-remote-desktop-rdp` exports `gfxH264`. #2395 also edits
+  `crates/ironrdp-web/src/session.rs`; the two touch different parts of
+  the session loop.
+
+- Decode NSCodec surface bits ([#2674](https://github.com/Devolutions/IronRDP/issues/2674)) ([40d2e32cfd](https://github.com/Devolutions/IronRDP/commit/40d2e32cfd1970cf6c8a96c2b87003093baaa117)) 
+
+  Adds an `nscodec` client codec option ([MS-RDPNSC]) with codec ID 1 and
+  FreeRDP's default properties. It is off by default so that it does not
+  change the codec a server picks; turn it on with `nscodec:on`, for
+  example `--codecs nscodec:on` in the viewer.
+  
+  Set and Stream Surface Bits commands carrying NSCodec are decoded into
+  the session image. A bitmap that does not fit the desktop is dropped
+  before decoding, because the decoder allocates its planes from the
+  bitmap's size. A bitmap that fails to decode requests a refresh, like
+  the other surface bits codecs, rather than dropping the connection as
+  MS-RDPNSC 3.1.5.2 suggests (a SHOULD).
+  
+  Tests in `ironrdp-testsuite-core` decode NSCodec through both surface
+  bits commands into the image. They check that a malformed stream
+  requests a redraw, that a bitmap past the right or bottom edge is
+  dropped before decoding, and that the option advertises codec ID 1 with
+  FreeRDP's properties only when enabled. A new `nscodec_decode` fuzz
+  target, with hand-built seeds checked in `fuzz_regression.rs`, exercises
+  the decoder.
+  
+  🤖 Generated with [Claude Code](https://claude.com/claude-code)
+  
+  ---------
+
+- Surface server notification share data PDUs ([#2673](https://github.com/Devolutions/IronRDP/issues/2673)) ([db11a07872](https://github.com/Devolutions/IronRDP/commit/db11a07872d4e5bd41cef241361ce87d00e02c32)) 
+
+  Servers send Set Keyboard IME Status, Play Sound and Status Info share
+  data PDUs during normal sessions, and before this change each of them
+  ended the session with "unhandled PDU". Set Keyboard Indicators was
+  decoded nowhere and dropped.
+  
+  This change:
+  
+  - adds `ironrdp_pdu::rdp::server_notifications` with
+  `SetKeyboardIndicatorsPdu`, `SetKeyboardImeStatusPdu`, `PlaySoundPdu`
+  and `StatusInfoPdu` ([MS-RDPBCGR] 2.2.8.2.1.1, 2.2.8.2.2.1,
+  2.2.9.1.1.5.1 and 2.2.5.2), plus `KeyboardIndicators` flags and
+  `StatusCode` with its documented values;
+  - has the x224 processor decode them and report
+  `ActiveStageOutput::{KeyboardIndicators, KeyboardImeStatus, PlaySound,
+  ServerStatus}`; because they only inform the client, one that does not
+  decode is logged and skipped instead of ending the session;
+  - forwards them as `RdpOutputEvent` variants of the same names in
+  `ironrdp-client`, and exposes them in the .NET binding as
+  `ActiveStageOutputType` 19 to 22 with getters;
+  - logs and ignores the bitmap, offscreen, nine-grid and GDI+ cache error
+  PDUs and the Persistent Key List PDU instead of ending the session.
+  These are client-to-server PDUs that a server has no reason to send, and
+  FreeRDP's client also logs and skips them.
+  
+  The viewer, web client and daemon log the new events; the ActiveX
+  control ignores them.
+  
+  Tests in `ironrdp-testsuite-core` cover decoding and encoding of each
+  PDU, that the session reports each one as its output, and that a
+  truncated one is skipped. FFI tests check each .NET getter and its error
+  for other outputs. The PDUs also joined the `pdu_decode` and
+  `pdu_round_trip` fuzz oracles.
+  
+  🤖 Generated with [Claude Code](https://claude.com/claude-code)
+
+- Render drawing orders ([#2696](https://github.com/Devolutions/IronRDP/issues/2696)) ([44b9971749](https://github.com/Devolutions/IronRDP/commit/44b9971749a9f747986a450b054eadcf0c046548)) 
+
+  Adds a software renderer for the MS-RDPEGDI drawing orders that
+  `ironrdp_pdu::orders` decodes ([MS-RDPEGDI] 2.2.2), so a session can
+  draw them into its image.
+  
+  - The new `ironrdp_session::gdi` module keeps the caches the orders
+  refer to: the bitmap caches, the ten glyph caches, the glyph fragment
+  cache, the monochrome and color brush caches, and the offscreen bitmap
+  cache. Switch Surface redirects drawing to an offscreen bitmap and back
+  to the screen. Cached bitmaps larger than their cache's tile size
+  ([MS-RDPEGDI] 3.1.1.1.1) and brushes that are not 8x8 are dropped, which
+  bounds the memory the caches take.
+  - It draws DstBlt, PatBlt, ScrBlt, MemBlt, Mem3Blt, their Multi
+  variants, OpaqueRect, MultiOpaqueRect, LineTo, Polyline, GlyphIndex,
+  FastIndex and FastGlyph, with the ternary and binary raster operations
+  and the hatched, pattern and cached brushes. Colors follow the color
+  depth the embedder passes in.
+  - `ActiveStage::set_drawing_orders` turns rendering on for Fast-Path and
+  slow-path Orders updates, with fresh caches. Each update then reports
+  the region it damaged. RemoteApp windowing orders in the same update are
+  still forwarded, so a RemoteApp session can use both. A
+  Deactivation-Reactivation Sequence turns rendering off until the
+  embedder enables it again. The public `fast_path::UpdateKind` enum is
+  unchanged.
+  - `ironrdp_pdu::orders::ClientCacheLimits` holds the cache sizes. The
+  renderer sizes its caches with `ClientCacheLimits::DEFAULT` and rejects
+  cache indices beyond them, so a client that renders drawing orders must
+  advertise those values.
+  
+  Rendering is off by default and nothing enables it here: the client
+  still advertises no order support. #2697 is stacked on this PR: it
+  advertises the orders and their caches, reports the color depth the
+  server confirmed, and turns rendering on in `ironrdp-client`.
+  
+  Polygons, ellipses, SaveBitmap, nine-grid orders and Cache Bitmap
+  Revision 3 are decoded but not rendered. Cache Color Table orders fill
+  the six-entry color table cache, and MemBlt and Mem3Blt draw cached 8
+  bpp bitmaps with the table their cacheId selects, or with the session
+  palette when none was stored there (FreeRDP stores these tables but does
+  not use them). A malformed order fails the update with a session error,
+  since the decoder state it leaves cannot be trusted. The renderer has
+  not yet been run against a live server.
+  
+  Tests in `ironrdp-testsuite-core` run hand-built Orders updates through
+  an `ActiveStage` and check pixels: fills and clipping to the order
+  bounds, 16-bit and 15-bit colors, cached bitmaps (uncompressed, RLE,
+  planar, Revision 1, and the waiting list entry), ScrBlt from the screen,
+  the Multi variants of DstBlt, PatBlt, ScrBlt and OpaqueRect, hatched,
+  pattern and cached monochrome and color brushes, LineTo and Polyline,
+  GlyphIndex, FastIndex and FastGlyph text with fragments, deltas,
+  reversed and vertical layout, offscreen bitmaps, raster operations, the
+  cache limits, slow-path updates and reactivation. Two properties cover
+  compressed bitmaps against generated pixels and arbitrary hostile
+  orders, and the new `drawing_orders_render` fuzz target runs fuzzed
+  Orders updates through an `ActiveStage`.
+  
+  Drawing under a software pointer is tested. The advance of vertical text
+  with SO_CHAR_INC_EQUAL_BM_BASE, which no source defines, has no test;
+  the module docs say so.
+
+### <!-- 4 -->Bug Fixes
+
+- Stop RFX geometry from wrapping u16 ([#2096](https://github.com/Devolutions/IronRDP/issues/2096)) ([56d691e3ff](https://github.com/Devolutions/IronRDP/commit/56d691e3ff4f38b2ddd3c72b504a339f116f01d4)) 
+
+  The RemoteFX decoder computed tile rectangles (xIdx * 64) and clip
+  rectangles (x + width - 1) in u16 from values the server sends. A large
+  tile index overflowed, panicking debug builds and wrapping in release
+  builds, where the tile could land at the wrong position. A zero width or
+  height could underflow the same way and widen the clip to the whole
+  channel, or produce an inverted rectangle.
+  
+  Tile positions are now checked in u16 and clip rectangles computed in
+  u32. A tile that starts past the u16 range is skipped, which draws the
+  same as a tile outside the clip region, and a tile crossing the end of
+  the range is cut there. Clip rectangles use exclusive bounds limited to
+  the channel, so a zero-sized region rectangle or channel clips nothing,
+  and a rectangle entirely outside the channel no longer leaves a
+  one-pixel strip at its edge.
+  
+  #2095 suggested failing the frame for such a tile; skipping it keeps
+  tiles past the u16 range consistent with other off-screen tiles.
+
+- [**breaking**] Let the caller take monitor layouts ([#2401](https://github.com/Devolutions/IronRDP/issues/2401)) ([b553ed4315](https://github.com/Devolutions/IronRDP/commit/b553ed4315655d9003e37d7bcae13a029405b845)) 
+
+  DisplayControlServer handed each received monitor layout to a handler
+  callback. A callback runs inside channel processing, where the server
+  cannot reach its display, so ironrdp-server spawned a blocking task per
+  layout to lock the display from another thread.
+  
+  DisplayControlServer now keeps the layouts it receives until the caller
+  takes them with take_monitor_layouts(), and is created with the
+  capabilities it advertises. ironrdp-server takes the layouts after the
+  DRDYNVC processor handles data, over TCP or the UDP tunnel, and passes
+  them to RdpServerDisplay::request_layout() on the connection's task, in
+  the order they arrived. The zero and out-of-range monitor count fallback
+  moves to where the channel is attached.
+
+- Tolerate under-declared VRDP pointer PDU ([#1536](https://github.com/Devolutions/IronRDP/issues/1536)) ([6cdd9cc206](https://github.com/Devolutions/IronRDP/commit/6cdd9cc206e8753b8462e0d045639215cc1bfb91)) 
+
+  VirtualBox's VRDP server declares `totalLength` as 24 (the Share Control
+  Header, Share Data Header, 4-byte `TS_POINTER_PDU` prefix, and leading
+  2-byte `xorBpp` field) on complete slow-path pointer shape updates,
+  omitting the `TS_COLORPOINTERATTRIBUTE` structure and mask bytes.
+  Rejecting that mismatch in `ShareControlHeader::decode`, or splitting
+  the MCS user data at byte 24 as concatenated Share Control PDUs in
+  `x224::Processor`, drops the session on the first pointer shape update.
+  
+  Accept `totalLength = 24` on uncompressed `ShareDataPdu::Pointer` PDUs
+  when `decode_slow_path_pointer` decodes a Color or New pointer attribute
+  that consumes the entire payload (allowing the optional 1-byte trailing
+  `pad` field specified in MS-RDPBCGR 2.2.9.1.1.4.4 and 2.2.9.1.1.4.5). In
+  `x224::Processor`, gate the single-pointer check on
+  `VRDP_POINTER_DECLARED_LENGTH` across `&data[offset..]` before splitting
+  concatenated Share Control PDUs; a self-consistent 24-byte Cached
+  Pointer PDU followed by another PDU still splits normally because
+  `Cached` is not a pointer shape attribute and trailing PDU bytes fail
+  the complete-pointer check.
+
+- Place surface bits by their bitmap's size ([#2490](https://github.com/Devolutions/IronRDP/issues/2490)) ([325dcd6e80](https://github.com/Devolutions/IronRDP/commit/325dcd6e80ac8d28df3fe2700ab4e2cb85d247b0)) 
+
+  A Set Surface Bits or Stream Surface Bits command's destination was
+  turned into an inclusive rectangle by subtracting 1 from destRight and
+  destBottom without a check. A server could crash the client with a zero
+  destRight or destBottom, and with any destRight at or below destLeft
+  through the rectangle's width. The web_replay_pdu_processing fuzz target
+  from #1216 found the zero destBottom case, and until this lands its
+  five-second run in CI can fail the Fuzzing job of any pull request on
+  that input, as it did on #2479.
+  
+  MS-RDPBCGR 2.2.9.2.1.1 gives the Extended Bitmap Data's width and height
+  as the size of the decoded bitmap image, and both commands carry it. For
+  Set Surface Bits, 2.2.9.2.1 also says destRight and destBottom SHOULD be
+  ignored. Stream Surface Bits doesn't say so (2.2.9.2.2), but its bitmap
+  data has the same size either way. Uncompressed and QOI bitmaps are now
+  placed at destLeft and destTop with that size, using checked arithmetic,
+  and one with no pixels or one that would run past 65535 is skipped with
+  a warning, as an unsupported bpp already is. A destination that
+  disagrees with the bitmap no longer sets the stride an uncompressed
+  bitmap is read with: A destination wider than the bitmap made the data
+  look too short, and nothing was drawn.
+  
+  RemoteFX is decoded as before, whatever the bitmap's size says, because
+  its decoder places tiles from destLeft and destTop and clips them to its
+  channel's size (MS-RDPRFX 2.2.2.1.3). QOIZ data is decompressed before
+  an empty bitmap is skipped, so the zstd stream its frames share stays in
+  step.
+  
+  FreeRDP's shadow server, Weston, xrdp and IronRDP's own server all set
+  width and height to the destination's extent, so nothing is drawn
+  differently for them. FreeRDP's client clips to the smaller of the
+  destination and the bitmap instead. For a destination at least as large
+  as the bitmap the two give the same result. For a smaller one, such as
+  the zero destBottom the fuzzer found, FreeRDP draws nothing and this
+  draws the whole bitmap, as the spec reads.
+  
+  The tests in ironrdp-testsuite-core cover uncompressed surface bits with
+  a zero destBottom, a destination larger than the bitmap with both
+  commands and at 15, 16, 24 and 32bpp, bitmaps away from the origin, and
+  bitmaps with zero width, zero height or past the coordinate range, plus
+  RemoteFX, QOI and QOIZ frames from IronRDP's server encoder. Thirteen of
+  the eighteen cases fail on master: Six panic, six draw nothing where the
+  bitmap belongs, and one draws a QOI bitmap that claims no pixels. The
+  other five pass on master and keep what it already does: Placement away
+  from the origin, a RemoteFX frame with a zero bitmap size, and the QOIZ
+  stream across a frame with no pixels.
+
+- Decompress static channel chunks before reassembly ([#2602](https://github.com/Devolutions/IronRDP/issues/2602)) ([b327c18c7b](https://github.com/Devolutions/IronRDP/commit/b327c18c7bac00db8ab95397a067ff2608311e90)) 
+
+  Static channels that negotiate CHANNEL_OPTION_COMPRESS_RDP can have
+  their chunks compressed. ironrdp-svc reassembled those compressed bytes
+  and passed them to the channel processor, which then failed to decode
+  clipboard, drive, or DVC traffic.
+  
+  Decompress each compressed chunk before reassembly when a decompressor
+  is available, using the compression package and history flags from the
+  Channel PDU Header. Chunks carrying CHANNEL_PACKET_FLUSHED also reach
+  the decompressor, even without CHANNEL_PACKET_COMPRESSED, so the
+  receiver resets its history as the sender did. Keep the existing
+  process() behavior for callers that do not provide one.
+
+### <!-- 5 -->Performance
+
+- Copy RGBA32 updates a row at a time ([#2297](https://github.com/Devolutions/IronRDP/issues/2297)) ([c3a782ff7b](https://github.com/Devolutions/IronRDP/commit/c3a782ff7b6fbd91adee0264ee5ed1a0f8cee554)) 
+
+  A macOS client decoding 1080p AVC444 spent 37% of its busy samples
+  copying RGBA32 updates one pixel at a time.
+
+### <!-- 6 -->Documentation
+
+- Describe the crate as client-side ([#2550](https://github.com/Devolutions/IronRDP/issues/2550)) ([f633ea7a4f](https://github.com/Devolutions/IronRDP/commit/f633ea7a4f2598afc4683bfe75df2fb614ae8696)) 
+
+  The session state machine drives only the client end of a connection.
+  The crate description, README and architecture
+  entry now say so.
+
+
+
 ## [[0.13.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-session-v0.12.0...ironrdp-session-v0.13.0)] - 2026-10-27
 
 ### <!-- 1 -->Features
