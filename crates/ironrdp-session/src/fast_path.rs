@@ -14,8 +14,10 @@ use ironrdp_pdu::pointer::PointerUpdateData;
 use ironrdp_pdu::rdp::capability_sets::{CODEC_ID_NONE, CODEC_ID_NSCODEC, CODEC_ID_REMOTEFX, CodecId};
 use ironrdp_pdu::rdp::headers::{CompressionFlags, ShareDataPdu};
 use ironrdp_pdu::surface_commands::{FrameAction, FrameMarkerPdu, SurfaceCommand};
+use ironrdp_pdu::window::WindowingOrder;
 use tracing::{debug, trace, warn};
 
+use crate::gdi::{DrawingOrdersConfig, OrderRenderer, OrdersOutput};
 use crate::image::DecodedImage;
 use crate::palette::Palette;
 use crate::pointer::PointerCache;
@@ -144,9 +146,44 @@ pub struct Processor {
     bitmap_recovery_pending: bool,
     #[cfg(any(feature = "qoiz-zrip", feature = "qoiz-zstd"))]
     qoiz_decompressor: qoiz::Decompressor,
+    /// Renders drawing orders when they were negotiated.
+    order_renderer: Option<Box<OrderRenderer>>,
+    /// RemoteApp windowing orders found while rendering Orders updates, for the caller to forward.
+    windowing_orders: Vec<WindowingOrder>,
 }
 
 impl Processor {
+    /// Starts or stops rendering drawing orders, with fresh caches.
+    pub(crate) fn set_drawing_orders(&mut self, config: Option<DrawingOrdersConfig>) {
+        self.order_renderer = config.map(|config| Box::new(OrderRenderer::new(config)));
+    }
+
+    /// Takes the RemoteApp windowing orders found while rendering Orders updates.
+    pub(crate) fn take_windowing_orders(&mut self) -> Vec<WindowingOrder> {
+        core::mem::take(&mut self.windowing_orders)
+    }
+
+    /// Renders a slow-path Orders update read after its `updateType` field.
+    ///
+    /// Returns `None` when drawing orders are off.
+    /// Windowing orders in the update are kept for [`Processor::take_windowing_orders`].
+    pub(crate) fn process_slow_path_orders(
+        &mut self,
+        image: &mut DecodedImage,
+        src: &mut ReadCursor<'_>,
+    ) -> SessionResult<Option<Vec<UpdateKind>>> {
+        let Some(renderer) = &mut self.order_renderer else {
+            return Ok(None);
+        };
+        let output = renderer.process_slow_path(image, self.palette.colors(), src)?;
+        Ok(Some(self.orders_output_updates(output)))
+    }
+
+    fn orders_output_updates(&mut self, output: OrdersOutput) -> Vec<UpdateKind> {
+        self.windowing_orders.extend(output.windowing_orders);
+        output.region.map(UpdateKind::Region).into_iter().collect()
+    }
+
     pub fn update_mouse_pos(&mut self, x: u16, y: u16) {
         self.mouse_pos_update = Some((x, y));
     }
@@ -254,7 +291,12 @@ impl Processor {
         match update {
             Ok(FastPathUpdate::Orders(orders)) => {
                 trace!("Received Fast-Path Orders update");
-                processor_updates.push(UpdateKind::Orders(orders.to_vec()));
+                if let Some(renderer) = &mut self.order_renderer {
+                    let output = renderer.process_fast_path(image, self.palette.colors(), orders)?;
+                    processor_updates.extend(self.orders_output_updates(output));
+                } else {
+                    processor_updates.push(UpdateKind::Orders(orders.to_vec()));
+                }
             }
             Ok(FastPathUpdate::SurfaceCommands(surface_commands)) => {
                 trace!("Received Surface Commands: {} pieces", surface_commands.len());
@@ -980,6 +1022,8 @@ impl ProcessorBuilder {
             bitmap_recovery_pending: false,
             #[cfg(any(feature = "qoiz-zrip", feature = "qoiz-zstd"))]
             qoiz_decompressor: qoiz::Decompressor::default(),
+            order_renderer: None,
+            windowing_orders: Vec::new(),
         }
     }
 }
