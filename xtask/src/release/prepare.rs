@@ -424,8 +424,11 @@ fn apply(
     }
 
     let versions: Vec<(&str, Version)> = planned.iter().map(|(name, plan)| (name.as_str(), plan.next)).collect();
+    // A released crate may use what only the new version of a dependency released with it has,
+    // so its requirements take the full versions, which `"0.10"` would not when `0.10.1` is released.
+    let released: BTreeSet<&str> = planned.keys().map(String::as_str).collect();
     // A release also takes the latest compatible third-party dependencies.
-    super::set_requirements(sh, packages, &versions, &[])
+    super::set_requirements(sh, packages, &versions, &released, &[])
 }
 
 /// Writes a version as a changelog names a dependency requirement: the components a caret requirement needs.
@@ -511,12 +514,21 @@ fn pr_body(
     body
 }
 
-/// Counts the commits that touch `dir` since `tag`.
+/// Matches the subject of the commit a release PR lands as, which `cliff.toml` also skips.
+///
+/// A basic regular expression, as `git rev-list --grep` takes it, where parentheses match themselves.
+const RELEASE_COMMIT_PATTERN: &str = "^chore(release): prepare for";
+
+/// Counts the commits that touch `dir` since `tag`, other than release commits.
+///
+/// A release tag points at the head of its release branch, which GitHub squash-merges,
+/// so the release commit on `master` is not the tagged one and comes after the tag without being a change.
 fn commits_since(sh: &Shell, tag: &str, dir: &Path) -> anyhow::Result<usize> {
     let range = format!("{tag}..HEAD");
     // Git takes forward slashes in pathspecs on every platform.
     let dir = dir.to_string_lossy().replace('\\', "/");
-    let count = cmd!(sh, "git rev-list --count {range} -- {dir}").read()?;
+    let grep = format!("--grep={RELEASE_COMMIT_PATTERN}");
+    let count = cmd!(sh, "git rev-list --count --invert-grep {grep} {range} -- {dir}").read()?;
 
     count.trim().parse().context("count the commits of a crate")
 }
@@ -562,6 +574,7 @@ mod tests {
                     requirement: (*requirement).to_owned(),
                 })
                 .collect(),
+            dev_deps: Vec::new(),
             settings: super::super::Settings::default(),
         }
     }
@@ -627,6 +640,42 @@ mod tests {
             planned["ironrdp-session"].dependency_updates,
             BTreeSet::from(["ironrdp-svc".to_owned()])
         );
+    }
+
+    // oracle: regression Devolutions/IronRDP#2712, whose squash commit on `master` follows the tags of its release branch
+    #[test]
+    fn release_commits_are_not_counted_as_changes() {
+        let dir = std::env::temp_dir().join(format!("xtask-commits-since-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("crates/ironrdp-pdu")).expect("create the test repository");
+        let sh = Shell::new().expect("shell");
+        sh.change_dir(&dir);
+
+        let commit = |subject: &str| {
+            let file = dir.join("crates/ironrdp-pdu/lib.rs");
+            let previous = std::fs::read_to_string(&file).unwrap_or_default();
+            std::fs::write(&file, format!("{previous}// {subject}\n")).expect("write a change");
+            cmd!(sh, "git add --all").run().expect("git add");
+            cmd!(
+                sh,
+                "git -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false commit --quiet --message {subject}"
+            )
+            .run()
+            .expect("git commit");
+        };
+
+        cmd!(sh, "git init --quiet").run().expect("git init");
+        commit("feat: first");
+        cmd!(sh, "git -c tag.gpgsign=false tag ironrdp-pdu-v0.1.0")
+            .run()
+            .expect("git tag");
+        commit("chore(release): prepare for publishing (#2712)");
+        commit("fix: second");
+
+        let count = commits_since(&sh, "ironrdp-pdu-v0.1.0", Path::new("crates/ironrdp-pdu"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(count.expect("count the commits"), 1);
     }
 
     // oracle: reference crates/ironrdp-svc/CHANGELOG.md, "Update `ironrdp-pdu` public dependency to 0.11"

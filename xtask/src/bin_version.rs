@@ -6,7 +6,8 @@ use crate::bin_install::CargoPackage;
 pub const CARGO_FUZZ: CargoPackage = CargoPackage::new("cargo-fuzz", "0.13.2");
 pub const CARGO_HACK: CargoPackage = CargoPackage::new("cargo-hack", "0.6.45");
 pub const WASM_PACK: CargoPackage = CargoPackage::new("wasm-pack", "0.15.0");
-// Must match the wasm-bindgen version in Cargo.lock.
+// Matches the exact wasm-bindgen requirement of crates/ironrdp-web and the version in Cargo.lock, which a test checks:
+// the test runner rejects a wasm-bindgen library of another version.
 pub const WASM_BINDGEN_CLI: CargoPackage =
     CargoPackage::new("wasm-bindgen-cli", "0.2.129").with_binary_name("wasm-bindgen-test-runner");
 // Matches CARGO_SEMVER_CHECKS_VERSION in .github/workflows/pr-automation.yml, which a test checks, so that release preparation and PR risk labels judge API changes alike.
@@ -36,6 +37,23 @@ mod tests {
             workflow.contains(&pin),
             "pr-automation.yml does not pin cargo-semver-checks {}",
             CARGO_SEMVER_CHECKS.version
+        );
+    }
+
+    // oracle: regression Devolutions/IronRDP#2712, where `cargo update` took wasm-bindgen past the test runner's version
+    #[test]
+    fn wasm_bindgen_library_matches_the_test_runner() {
+        let version = WASM_BINDGEN_CLI.version;
+        let manifest = include_str!("../../crates/ironrdp-web/Cargo.toml");
+        let lockfile = include_str!("../../Cargo.lock").replace("\r\n", "\n");
+
+        assert!(
+            manifest.contains(&format!("wasm-bindgen = \"={version}\"")),
+            "crates/ironrdp-web/Cargo.toml does not require exactly wasm-bindgen {version}"
+        );
+        assert!(
+            lockfile.contains(&format!("name = \"wasm-bindgen\"\nversion = \"{version}\"\n")),
+            "Cargo.lock does not lock wasm-bindgen {version}"
         );
     }
 }
