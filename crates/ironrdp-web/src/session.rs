@@ -2526,12 +2526,14 @@ fn build_config(
             color_depth: 32,
             lossy_compression: false,
             codecs: BitmapCodecs(Vec::new()),
+            drawing_orders: false,
         }
     } else {
         connector::BitmapConfig {
             color_depth: 16,
             lossy_compression: true,
             codecs: client_codecs_capabilities(&[]).expect("can't panic for &[]"),
+            drawing_orders: false,
         }
     };
 

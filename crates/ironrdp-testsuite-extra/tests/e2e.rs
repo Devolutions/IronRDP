@@ -5450,6 +5450,7 @@ async fn egfx_windows(core_frame_ack_limit: Option<bool>) -> (u32, u32) {
             lossy_compression: true,
             color_depth: 32,
             codecs: pdu::rdp::capability_sets::client_codecs_capabilities(&["remotefx:on"]).expect("codecs"),
+            drawing_orders: false,
         }),
         ..default_client_config()
     };

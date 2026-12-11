@@ -1050,6 +1050,7 @@ pub struct ConfigBuilder {
     desktop_orientation: Option<ironrdp_pdu::gcc::MonitorOrientation>,
     color_depth: Option<u32>,
     lossy_compression: Option<bool>,
+    drawing_orders: Option<bool>,
     codecs: Vec<String>,
     autologon: Option<bool>,
     enable_server_pointer: Option<bool>,
@@ -1283,6 +1284,15 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_lossy_compression(mut self, enabled: bool) -> Self {
         self.lossy_compression = Some(enabled);
+        self
+    }
+
+    /// Advertise and render MS-RDPEGDI drawing orders, for servers that do not use the graphics
+    /// pipeline (EGFX).
+    /// Off by default.
+    #[must_use]
+    pub fn with_drawing_orders(mut self, enabled: bool) -> Self {
+        self.drawing_orders = Some(enabled);
         self
     }
 
@@ -2689,6 +2699,7 @@ impl ConfigBuilder {
             color_depth,
             lossy_compression: self.lossy_compression.unwrap_or(true),
             codecs,
+            drawing_orders: self.drawing_orders.unwrap_or(false),
         };
 
         // Named pipes (Windows Sandbox) and Hyper-V sockets (WSLg) are the only built-in paths that
