@@ -4,6 +4,8 @@ import { ClipboardService } from './clipboard.service';
 import type { RemoteDesktopModule } from '../interfaces/RemoteDesktopModule';
 import type { ClipboardData } from '../interfaces/ClipboardData';
 import { ConfigBuilder } from './ConfigBuilder';
+import { PublicAPI } from './PublicAPI';
+import type { UserInteraction } from '../interfaces/UserInteraction';
 
 /**
  * Clipboard monitoring and the clipboard write that waits for focus belong to each component. A page can show
@@ -34,6 +36,57 @@ async function started(): Promise<{ service: RemoteDesktopService; clipboard: Cl
     await clipboard.initClipboard();
     service.sessionStartedObservable.publish(null);
     return { service, clipboard };
+}
+
+// The API a host gets from the `ready` event, which comes once the clipboard is initialized.
+async function ready() {
+    const builderCalls: string[] = [];
+    let remoteClipboardChanged: ((data: ClipboardData) => void) | undefined;
+    const session = {
+        desktopSize: () => ({ width: 800, height: 600 }),
+        shutdown: vi.fn(),
+    };
+    const connecting = {
+        ...module,
+        SessionBuilder: class {
+            constructor() {
+                const builder: object = new Proxy(this, {
+                    get:
+                        (_target, name: string) =>
+                        (...args: unknown[]) => {
+                            if (name === 'connect') {
+                                return Promise.resolve(session);
+                            }
+                            builderCalls.push(name);
+                            if (name === 'remoteClipboardChangedCallback') {
+                                remoteClipboardChanged = args[0] as (data: ClipboardData) => void;
+                            }
+                            return builder;
+                        },
+                });
+                return builder;
+            }
+        },
+    } as unknown as RemoteDesktopModule;
+    const service = new RemoteDesktopService(connecting);
+    service.setCanvas(document.createElement('canvas'));
+    const clipboard = new ClipboardService(service, connecting);
+    await clipboard.initClipboard();
+    const ui: UserInteraction = new PublicAPI(service, clipboard).getExposedFunctions();
+    const config = new ConfigBuilder()
+        .withDestination('host:3389')
+        .withProxyAddress('ws://proxy')
+        .withAuthToken('token')
+        .build();
+
+    return {
+        ui,
+        clipboard,
+        builderCalls,
+        connect: () => ui.connect(config),
+        // What the session calls when the server's clipboard changes: the callback given to the builder.
+        remoteCopies: (text: string) => remoteClipboardChanged?.(textData(text)),
+    };
 }
 
 // What the service hands a clipboard update from the server to (the auto-mode callback ClipboardService installed).
@@ -224,5 +277,83 @@ describe('clipboard lifecycle', () => {
         await clipboard.saveRemoteClipboardData();
         expect(written).toEqual(['from-remote']);
         clipboard.dispose();
+    });
+
+    it('uses manual mode when the host turns automatic clipboard off after `ready`', async () => {
+        const host = await ready();
+        const remoteUpdates = vi.fn();
+        host.ui.onClipboardRemoteUpdateCallback(remoteUpdates);
+
+        host.ui.setEnableAutoClipboard(false);
+        await host.connect();
+        await vi.advanceTimersByTimeAsync(500);
+        expect(reads).not.toHaveBeenCalled();
+
+        host.remoteCopies('from-remote');
+        await tick();
+        expect(written).toEqual([]);
+        expect(remoteUpdates).toHaveBeenCalledTimes(1);
+
+        await host.ui.saveRemoteClipboardData();
+        expect(written).toEqual(['from-remote']);
+        host.clipboard.dispose();
+    });
+
+    it('applies the automatic clipboard setting again on each connection', async () => {
+        const host = await ready();
+        host.ui.setEnableAutoClipboard(false);
+        await host.connect();
+        host.ui.shutdown();
+
+        host.ui.setEnableAutoClipboard(true);
+        await host.connect();
+        await vi.advanceTimersByTimeAsync(500);
+        expect(reads).toHaveBeenCalled();
+        host.clipboard.dispose();
+    });
+
+    it('does not read the local clipboard when the host disables the clipboard after `ready`', async () => {
+        const host = await ready();
+
+        host.ui.setEnableClipboard(false);
+        await host.connect();
+        await vi.advanceTimersByTimeAsync(500);
+
+        expect(host.builderCalls).not.toContain('remoteClipboardChangedCallback');
+        expect(reads).not.toHaveBeenCalled();
+        host.clipboard.dispose();
+    });
+
+    it('keeps image/HTML support on WebKit when the host turns automatic clipboard off after `ready`', async () => {
+        vi.stubGlobal('navigator', {
+            ...navigator,
+            userAgent:
+                'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15',
+            permissions: {
+                query: vi.fn(async () => {
+                    throw new TypeError("'clipboard-read' is not a valid PermissionName");
+                }),
+            },
+        });
+        const host = await ready();
+
+        host.ui.setEnableAutoClipboard(false);
+        await host.connect();
+        host.remoteCopies('from-remote');
+        await host.ui.saveRemoteClipboardData();
+
+        // Written as a ClipboardItem, not through the text-only writeText().
+        expect(written).toEqual(['from-remote']);
+        host.clipboard.dispose();
+    });
+
+    it('hands clipboard initialization warnings to a warning callback registered after `ready`', async () => {
+        vi.stubGlobal('isSecureContext', false);
+        const host = await ready();
+        const warnings = vi.fn();
+
+        host.ui.onWarningCallback(warnings);
+
+        expect(warnings).toHaveBeenCalledWith('Clipboard is available only in secure contexts (HTTPS).');
     });
 });

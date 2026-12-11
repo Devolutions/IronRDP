@@ -143,8 +143,10 @@ connect(config: Config): Promise<NewSessionInfo>;
 > `resize(width: number, height: number, scale?: number)` — Resizes the remote screen.
 
 > `setEnableClipboard(enable: boolean)` — Enables or disables clipboard synchronization.
+> Takes effect from the next `connect()`.
 
 > `setEnableAutoClipboard(enable: boolean)` — Enables or disables automatic clipboard polling.
+> Takes effect from the next `connect()`.
 
 > `metaKey()`
 >
