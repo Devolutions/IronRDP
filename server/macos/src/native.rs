@@ -6,6 +6,7 @@
 
 use core::ffi::c_void;
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -29,6 +30,9 @@ use objc2_screen_capture_kit::{
     SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration, SCWindow,
 };
 use tokio::sync::oneshot;
+
+const WINDOW_ACTION_MATCH_TIMEOUT: Duration = Duration::from_secs(2);
+const WINDOW_ACTION_MATCH_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Reads a CoreGraphics window-list key constant.
 macro_rules! window_key {
@@ -264,7 +268,27 @@ pub(crate) enum WindowAction {
 ///
 /// The Accessibility window is identified by its owner, bounds, and title, because public APIs expose no mapping
 /// from a window server number to an Accessibility element; an ambiguous match is an error rather than a guess.
-pub(crate) fn window_action(window: &NativeWindow, action: WindowAction) -> anyhow::Result<()> {
+pub(crate) async fn window_action(window: &NativeWindow, action: WindowAction) -> anyhow::Result<()> {
+    let deadline = Instant::now() + WINDOW_ACTION_MATCH_TIMEOUT;
+    let window_id = window.id;
+    loop {
+        // Refresh the snapshot because bounds and title can change while Accessibility exposes the new window.
+        if let Some(current) = list_windows(&[window.pid])
+            .into_iter()
+            .find(|current| current.id == window_id)
+        {
+            if window_action_once(&current, action)? {
+                return Ok(());
+            }
+        }
+        if Instant::now() >= deadline {
+            bail!("no Accessibility window matches window {window_id}");
+        }
+        tokio::time::sleep(WINDOW_ACTION_MATCH_INTERVAL.min(deadline.saturating_duration_since(Instant::now()))).await;
+    }
+}
+
+fn window_action_once(window: &NativeWindow, action: WindowAction) -> anyhow::Result<bool> {
     ensure!(
         Permissions::query().accessibility,
         "Accessibility permission is not granted"
@@ -297,7 +321,7 @@ pub(crate) fn window_action(window: &NativeWindow, action: WindowAction) -> anyh
     }
     let element = match matches.as_slice() {
         [element] => element,
-        [] => bail!("no Accessibility window matches window {}", window.id),
+        [] => return Ok(false),
         _ => bail!("{} Accessibility windows match window {}", matches.len(), window.id),
     };
 
@@ -322,7 +346,8 @@ pub(crate) fn window_action(window: &NativeWindow, action: WindowAction) -> anyh
         WindowAction::Restore => ax_set_bool(element, "AXMinimized", false),
         WindowAction::Close => ax_press_button(element, "AXCloseButton"),
         WindowAction::Zoom => ax_press_button(element, "AXZoomButton"),
-    }
+    }?;
+    Ok(true)
 }
 
 fn ax_check(error: AXError, what: &str) -> anyhow::Result<()> {
@@ -519,6 +544,8 @@ pub(crate) struct Capture {
 ///
 /// Fails as a whole when Screen Recording permission is missing; individual windows that disappear are omitted.
 pub(crate) async fn capture_windows(targets: Vec<(u32, u32, u32)>) -> anyhow::Result<Vec<Capture>> {
+    const SHAREABLE_CONTENT_PENDING: usize = usize::MAX;
+
     ensure!(
         CGPreflightScreenCaptureAccess(),
         "Screen Recording permission is not granted"
@@ -529,7 +556,9 @@ pub(crate) async fn capture_windows(targets: Vec<(u32, u32, u32)>) -> anyhow::Re
     let (tx, rx) = oneshot::channel::<anyhow::Result<Vec<Capture>>>();
     let tx = Arc::new(Mutex::new(Some(tx)));
     let collected = Arc::new(Mutex::new(Vec::new()));
+    let remaining = Arc::new(AtomicUsize::new(SHAREABLE_CONTENT_PENDING));
 
+    let pending = Arc::clone(&remaining);
     let handler = RcBlock::new(
         move |content: *mut SCShareableContent, error: *mut objc2_foundation::NSError| {
             let finish = {
@@ -562,11 +591,11 @@ pub(crate) async fn capture_windows(targets: Vec<(u32, u32, u32)>) -> anyhow::Re
                         .map(|window| (window, width, height))
                 })
                 .collect();
+            pending.store(selected.len(), Ordering::Relaxed);
             if selected.is_empty() {
                 finish(Ok(Vec::new()));
                 return;
             }
-            let remaining = Arc::new(Mutex::new(selected.len()));
             for (window, width, height) in selected {
                 // SAFETY: `window` is a valid SCWindow from the shareable content.
                 let id = unsafe { window.windowID() };
@@ -584,7 +613,7 @@ pub(crate) async fn capture_windows(targets: Vec<(u32, u32, u32)>) -> anyhow::Re
                 // SAFETY: as above.
                 unsafe { config.setIgnoreShadowsSingleWindow(true) };
                 let collected = Arc::clone(&collected);
-                let remaining = Arc::clone(&remaining);
+                let pending = Arc::clone(&pending);
                 let finish = finish.clone();
                 let on_image = RcBlock::new(move |image: *mut CGImage, _error: *mut objc2_foundation::NSError| {
                     // SAFETY: a non-null image is valid for the duration of the callback.
@@ -595,11 +624,8 @@ pub(crate) async fn capture_windows(targets: Vec<(u32, u32, u32)>) -> anyhow::Re
                             }
                         }
                     }
-                    let done = remaining.lock().map(|mut count| {
-                        *count -= 1;
-                        *count == 0
-                    });
-                    if done.unwrap_or(true) {
+                    let done = pending.fetch_sub(1, Ordering::Relaxed) == 1;
+                    if done {
                         let captures = collected
                             .lock()
                             .map(|mut c| core::mem::take(&mut *c))
@@ -627,7 +653,11 @@ pub(crate) async fn capture_windows(targets: Vec<(u32, u32, u32)>) -> anyhow::Re
 
     tokio::time::timeout(Duration::from_secs(5), rx)
         .await
-        .context("window capture timed out")?
+        .with_context(|| match remaining.load(Ordering::Relaxed) {
+            SHAREABLE_CONTENT_PENDING => "window capture timed out during shareable-content discovery".to_owned(),
+            0 => "window capture timed out while returning the batch".to_owned(),
+            count => format!("window capture timed out with {count} image callbacks pending"),
+        })?
         .context("window capture was abandoned")?
 }
 

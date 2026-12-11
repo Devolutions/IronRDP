@@ -180,7 +180,7 @@ impl Controller {
         loop {
             tokio::select! {
                 event = rx.recv() => match event {
-                    Some(event) => self.handle(event),
+                    Some(event) => self.handle(event).await,
                     None => return,
                 },
                 _ = poll.tick() => self.poll().await,
@@ -188,13 +188,13 @@ impl Controller {
         }
     }
 
-    fn handle(&mut self, event: ControllerEvent) {
+    async fn handle(&mut self, event: ControllerEvent) {
         match event {
             ControllerEvent::ServerEvents(sender) => self.events = Some(sender),
             ControllerEvent::Rail { generation, pdu } => {
                 self.adopt(generation);
                 if generation == self.generation {
-                    self.on_rail(pdu);
+                    self.on_rail(pdu).await;
                 }
             }
             ControllerEvent::Graphics { generation, handle } => {
@@ -255,7 +255,7 @@ impl Controller {
         self.reported_missing_input = false;
     }
 
-    fn on_rail(&mut self, pdu: RailPdu) {
+    async fn on_rail(&mut self, pdu: RailPdu) {
         match pdu {
             RailPdu::Handshake(handshake) => {
                 debug!(build = handshake.build_number, "RAIL client handshake");
@@ -266,7 +266,7 @@ impl Controller {
             RailPdu::Execute(request) => self.on_execute(request),
             RailPdu::Activate(activate) => {
                 if activate.enabled {
-                    self.apply_window_action(activate.window_id, WindowAction::Raise);
+                    self.apply_window_action(activate.window_id, WindowAction::Raise).await;
                 }
             }
             RailPdu::SystemCommand(command) => {
@@ -280,7 +280,7 @@ impl Controller {
                         return;
                     }
                 };
-                self.apply_window_action(command.window_id, action);
+                self.apply_window_action(command.window_id, action).await;
             }
             RailPdu::WindowMove(window_move) => {
                 let rect = window_move.rectangle;
@@ -308,13 +308,14 @@ impl Controller {
                     width: width.min(u32::from(self.desktop_size.0)),
                     height: height.min(u32::from(self.desktop_size.1)),
                 };
-                self.apply_window_action(window_move.window_id, WindowAction::Move(bounds));
+                self.apply_window_action(window_move.window_id, WindowAction::Move(bounds))
+                    .await;
             }
             other => debug!(?other, "Ignoring RAIL PDU"),
         }
     }
 
-    fn apply_window_action(&mut self, window_id: u32, action: WindowAction) {
+    async fn apply_window_action(&mut self, window_id: u32, action: WindowAction) {
         if let Some(pattern) = self
             .test_pattern
             .as_mut()
@@ -335,11 +336,11 @@ impl Controller {
             }
             return;
         }
-        let Some(window) = self.windows.get(&window_id) else {
+        let Some(window) = self.windows.get(&window_id).map(|window| window.native.clone()) else {
             warn!(window_id, ?action, "RAIL request names an unknown window");
             return;
         };
-        if let Err(error) = native::window_action(&window.native, action) {
+        if let Err(error) = native::window_action(&window, action).await {
             warn!(window_id, ?action, %error, "Window control failed");
         }
     }
