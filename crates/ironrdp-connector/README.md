@@ -28,6 +28,12 @@ Browser prompts, AVD feed discovery, and cloud broker orchestration are not impl
 
 This crate is part of the [IronRDP] project.
 
+## Smart cards
+
+Smart-card credentials need the `scard` feature, on by default.
+It pulls in `winscard` and `cryptoki`, and `winscard` switches `flate2` to the C zlib backend for every crate in the build.
+Applications that sign in only with a password can set `default-features = false`; `Credentials::SmartCard` then fails during CredSSP.
+
 ## Experimental Remote Credential Guard
 
 The `remote-guard` feature connects CredSSP's live Kerberos context to the [MS-RDPEAR] channel.

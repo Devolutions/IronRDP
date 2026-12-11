@@ -1,7 +1,10 @@
 use ironrdp_core::{WriteBuf, other_err};
 use ironrdp_pdu::{PduHint, nego};
+#[cfg(feature = "scard")]
 use picky::key::PrivateKey;
-use picky_asn1_x509::{Certificate, ExtensionView, GeneralName, oids};
+use picky_asn1_x509::oids;
+#[cfg(feature = "scard")]
+use picky_asn1_x509::{Certificate, ExtensionView, GeneralName};
 use picky_krb::gss_api::{ApplicationTag0, GssApiNegInit, MechType, NegTokenTarg1};
 use sspi::Username;
 use sspi::credssp::{self, ClientState, CredSspClient};
@@ -300,6 +303,7 @@ impl CredsspSequence {
                 }
                 .into()
             }
+            #[cfg(feature = "scard")]
             Credentials::SmartCard { pin, config } => match config {
                 Some(config) => {
                     let cert: Certificate = picky_asn1_der::from_bytes(&config.certificate)
@@ -337,6 +341,10 @@ impl CredsspSequence {
                     return Err(general_err!("smart card configuration missing"));
                 }
             },
+            #[cfg(not(feature = "scard"))]
+            Credentials::SmartCard { .. } => {
+                return Err(general_err!("smart card support requires the `scard` feature"));
+            }
         };
 
         let server_name = server_name.into_inner();
@@ -504,10 +512,12 @@ fn is_kerberos_mechanism(mechanism: &MechType) -> bool {
     mechanism.0 == oids::krb5() || mechanism.0 == oids::ms_krb5() || mechanism.0 == oids::iakerb5()
 }
 
+#[cfg(feature = "scard")]
 fn extract_user_name(cert: &Certificate) -> Option<String> {
     cert.tbs_certificate.subject.find_common_name().map(ToString::to_string)
 }
 
+#[cfg(feature = "scard")]
 fn extract_user_principal_name(cert: &Certificate) -> Option<String> {
     cert.extensions()
         .iter()
