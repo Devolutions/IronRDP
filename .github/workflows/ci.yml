@@ -156,13 +156,13 @@ jobs:
           path: ./.cargo/local_root/bin
           key: ${{ runner.os }}-bin-${{ github.job }}-${{ hashFiles('xtask/src/bin_version.rs') }}
 
-      # Compilation is separated from execution so we know exactly the time for each step.
-
-      - name: Tests (compile)
-        run: cargo xtask check tests --no-run -v
-
       - name: Tests (run)
+        if: matrix.os != 'windows'
         run: cargo xtask check tests -v
+
+      - name: Windows base tests
+        if: matrix.os == 'windows'
+        run: cargo xtask check tests --group base -v
 
       - name: Build ActiveX host harness
         if: matrix.os == 'windows'
@@ -189,6 +189,29 @@ jobs:
 
       - name: Lock files
         run: cargo xtask check locks -v
+
+  windows-test-variants:
+    name: Windows feature-variant tests
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install build dependencies
+        uses: ./.github/actions/install-build-deps
+
+      - name: Prune Rust toolchains
+        uses: ./.github/actions/prune-rust-toolchains
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2.9.1
+        with:
+          shared-key: checks
+          save-if: false
+
+      - name: Run feature-variant tests
+        run: cargo xtask check tests --group feature-variants -v
 
   fuzz:
     name: Fuzzing
@@ -429,7 +452,7 @@ jobs:
   success:
     name: Success
     if: ${{ always() }}
-    needs: [formatting, test-settings, typos, openai-agent, checks, fuzz, web, ffi, ffi-bindings-check, ffi-windows-production, feature-matrix-setup, feature-matrix]
+    needs: [formatting, test-settings, typos, openai-agent, checks, windows-test-variants, fuzz, web, ffi, ffi-bindings-check, ffi-windows-production, feature-matrix-setup, feature-matrix]
     runs-on: ubuntu-latest
 
     steps:
