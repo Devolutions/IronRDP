@@ -4,6 +4,7 @@ mod clearcodec;
 mod color_conversion;
 mod dwt;
 mod image_processing;
+mod progressive;
 mod rdp6;
 mod rfx;
 mod rle;
