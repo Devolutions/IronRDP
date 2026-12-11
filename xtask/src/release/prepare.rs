@@ -565,6 +565,7 @@ mod tests {
                     requirement: (*requirement).to_owned(),
                 })
                 .collect(),
+            dev_deps: Vec::new(),
             settings: super::super::Settings::default(),
         }
     }

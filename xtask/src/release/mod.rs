@@ -417,6 +417,9 @@ struct Package {
     publish: bool,
     /// Workspace crates this one depends on, outside dev-dependencies, which `cargo publish` drops when they have no version.
     deps: Vec<Dependency>,
+    /// Workspace crates this one dev-depends on with a version, which `cargo publish` keeps and resolves,
+    /// so that they must be on crates.io first.
+    dev_deps: Vec<String>,
     settings: Settings,
 }
 
@@ -489,38 +492,70 @@ enum Status {
     Held { reason: String },
 }
 
-/// Returns the workspace packages ordered so that each comes after the workspace crates it depends on.
-fn topological_order(packages: &[Package]) -> Vec<&Package> {
+/// Returns the workspace packages ordered so that each comes after the workspace crates it depends on,
+/// including those it dev-depends on with a version, which `cargo publish` resolves too.
+///
+/// Fails on a cycle, which only versioned dev-dependencies can form, since no publication order satisfies it.
+fn topological_order(packages: &[Package]) -> anyhow::Result<Vec<&Package>> {
     let by_name: BTreeMap<&str, &Package> = packages
         .iter()
         .map(|package| (package.name.as_str(), package))
         .collect();
     let mut visited = BTreeSet::new();
+    let mut path = Vec::new();
     let mut order = Vec::with_capacity(packages.len());
 
     for package in packages {
-        visit(package, &by_name, &mut visited, &mut order);
+        visit(package, &by_name, &mut visited, &mut path, &mut order)?;
     }
 
-    return order;
+    return Ok(order);
 
     fn visit<'a>(
         package: &'a Package,
         by_name: &BTreeMap<&str, &'a Package>,
         visited: &mut BTreeSet<&'a str>,
+        path: &mut Vec<&'a str>,
         order: &mut Vec<&'a Package>,
-    ) {
-        if !visited.insert(package.name.as_str()) {
-            return;
+    ) -> anyhow::Result<()> {
+        let name = package.name.as_str();
+
+        if path.contains(&name) {
+            let cycle: Vec<&str> = path
+                .iter()
+                .copied()
+                .skip_while(|visiting| *visiting != name)
+                .chain([name])
+                .collect();
+            anyhow::bail!(
+                "workspace dependencies form a cycle, {}: `cargo publish` resolves versioned dev-dependencies, \
+                 so remove the `version` of a dev-dependency in the cycle, which `cargo publish` then drops",
+                cycle.join(" -> ")
+            );
         }
 
-        for dep in &package.deps {
-            if let Some(dep) = by_name.get(dep.name.as_str()) {
-                visit(dep, by_name, visited, order);
+        if !visited.insert(name) {
+            return Ok(());
+        }
+
+        path.push(name);
+
+        let deps = package
+            .deps
+            .iter()
+            .map(|dep| dep.name.as_str())
+            .chain(package.dev_deps.iter().map(String::as_str));
+
+        for dep in deps {
+            if let Some(dep) = by_name.get(dep) {
+                visit(dep, by_name, visited, path, order)?;
             }
         }
 
+        path.pop();
         order.push(package);
+
+        Ok(())
     }
 }
 
@@ -546,7 +581,7 @@ impl ReleaseState<'_> {
 fn release_state<'a>(sh: &Shell, packages: &'a [Package]) -> anyhow::Result<ReleaseState<'a>> {
     let workspace_names: BTreeSet<&str> = packages.iter().map(|package| package.name.as_str()).collect();
     let tags = released_versions(sh, &workspace_names)?;
-    let order = topological_order(packages);
+    let order = topological_order(packages)?;
     let mut published = BTreeMap::new();
 
     for package in order.iter().filter(|package| package.publish) {
@@ -766,6 +801,7 @@ fn workspace_packages(sh: &Shell) -> anyhow::Result<Vec<Package>> {
             };
 
             let mut deps: Vec<Dependency> = Vec::new();
+            let mut dev_deps: Vec<String> = Vec::new();
             let dependencies: &Vec<JsonValue> = package["dependencies"].get().context("package has no dependencies")?;
 
             for dependency in dependencies {
@@ -773,7 +809,18 @@ fn workspace_packages(sh: &Shell) -> anyhow::Result<Vec<Package>> {
                 let is_dev = dependency["kind"].get::<String>().is_some_and(|kind| kind == "dev");
                 let is_local = object_field(dependency, "path").is_some();
 
-                if is_dev || !is_local || !workspace_names.contains(dep_name.as_str()) {
+                if !is_local || !workspace_names.contains(dep_name.as_str()) {
+                    continue;
+                }
+
+                let requirement: &String = dependency["req"].get().context("dependency has no req")?;
+
+                if is_dev {
+                    // A path dev-dependency without a version is reported as `*`.
+                    if requirement != "*" && !dev_deps.contains(dep_name) {
+                        dev_deps.push(dep_name.clone());
+                    }
+
                     continue;
                 }
 
@@ -782,7 +829,6 @@ fn workspace_packages(sh: &Shell) -> anyhow::Result<Vec<Package>> {
                     continue;
                 }
 
-                let requirement: &String = dependency["req"].get().context("dependency has no req")?;
                 deps.push(Dependency {
                     name: dep_name.clone(),
                     requirement: requirement.clone(),
@@ -802,6 +848,7 @@ fn workspace_packages(sh: &Shell) -> anyhow::Result<Vec<Package>> {
                     .to_path_buf(),
                 publish,
                 deps,
+                dev_deps,
                 settings,
             })
         })
@@ -1182,6 +1229,7 @@ ironrdp-svc = { path = "../ironrdp-svc", version = "0.9" } # public
                     requirement: "^0.1".to_owned(),
                 })
                 .collect(),
+            dev_deps: Vec::new(),
             settings: Settings::default(),
         }
     }
@@ -1223,7 +1271,7 @@ ironrdp-svc = { path = "../ironrdp-svc", version = "0.9" } # public
         let released = versions(&[("ironrdp-agent", "0.1.0"), ("ironrdp-pdu", "0.1.0")]);
         let on_crates_io = published(&[("ironrdp-agent", "0.1.0"), ("ironrdp-pdu", "0.1.0")]);
 
-        let order = topological_order(&packages);
+        let order = topological_order(&packages).expect("no cycle");
         let statuses = statuses(&order, &released, &on_crates_io);
         let held = held(&statuses);
 
@@ -1246,7 +1294,7 @@ ironrdp-svc = { path = "../ironrdp-svc", version = "0.9" } # public
         let tags = versions(&[("ironrdp-tagged", "0.1.0")]);
         let published = published(&[("ironrdp-published", "0.2.0")]);
 
-        let order = topological_order(&packages);
+        let order = topological_order(&packages).expect("no cycle");
         let statuses = statuses(&order, &tags, &published);
         let held = held(&statuses);
 
@@ -1266,7 +1314,7 @@ ironrdp-svc = { path = "../ironrdp-svc", version = "0.9" } # public
         let released = versions(&[("ironrdp-a", "0.1.0")]);
         let on_crates_io = published(&[("ironrdp-a", "0.1.0")]);
 
-        let order = topological_order(&packages);
+        let order = topological_order(&packages).expect("no cycle");
         let statuses = statuses(&order, &released, &on_crates_io);
         let held = held(&statuses);
 
@@ -1283,7 +1331,7 @@ ironrdp-svc = { path = "../ironrdp-svc", version = "0.9" } # public
             package("ironrdp-pdu", true, &[]),
         ];
 
-        let order = topological_order(&packages);
+        let order = topological_order(&packages).expect("no cycle");
         let position = |name: &str| order.iter().position(|package| package.name == name);
 
         assert_eq!(order.len(), packages.len());
@@ -1298,6 +1346,39 @@ ironrdp-svc = { path = "../ironrdp-svc", version = "0.9" } # public
                 );
             }
         }
+    }
+
+    // oracle: regression review of Devolutions/IronRDP#2713, where `ironrdp` and `ironrdp-blocking` patch releases
+    // raise the versioned dev-dependency of `ironrdp` to the new `ironrdp-blocking`, which `cargo publish` resolves
+    #[test]
+    fn versioned_dev_dependencies_come_first() {
+        let mut ironrdp = package("ironrdp", true, &[]);
+        ironrdp.dev_deps = vec!["ironrdp-blocking".to_owned()];
+        let packages = [ironrdp, package("ironrdp-blocking", true, &[])];
+
+        let order: Vec<&str> = topological_order(&packages)
+            .expect("no cycle")
+            .iter()
+            .map(|package| package.name.as_str())
+            .collect();
+
+        assert_eq!(order, ["ironrdp-blocking", "ironrdp"]);
+    }
+
+    // oracle: spec Cargo Book, Publishing, where a versioned dev-dependency must be on crates.io first,
+    // which no order satisfies when it depends back on the crate
+    #[test]
+    fn dev_dependency_cycle_is_reported() {
+        let mut ironrdp_pdu = package("ironrdp-pdu", true, &[]);
+        ironrdp_pdu.dev_deps = vec!["ironrdp-svc".to_owned()];
+        let packages = [ironrdp_pdu, package("ironrdp-svc", true, &["ironrdp-pdu"])];
+
+        let error = topological_order(&packages).err().expect("the cycle is reported");
+
+        assert!(
+            error.to_string().contains("ironrdp-pdu -> ironrdp-svc -> ironrdp-pdu"),
+            "{error}"
+        );
     }
 
     fn svc_bump() -> Bump {
