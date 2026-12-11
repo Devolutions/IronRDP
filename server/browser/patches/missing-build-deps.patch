@@ -1,0 +1,16 @@
+diff --git a/chrome/browser/ui/views/frame/BUILD.gn b/chrome/browser/ui/views/frame/BUILD.gn
+index 268324dce9..bd55f73891 100644
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -1395,6 +1395,11 @@ source_set("contents_web_view") {
+     "//chrome/browser/ui/color:color_headers",
+     "//chrome/browser/ui/views:status_bubble",
+     "//chrome/browser/ui/views/animations",
++
++    # CEF's chrome_runtime_views.patch includes browser_view.h here, whose
++    # generated headers need these; browser_view_header itself would be a cycle.
++    "//chrome/browser/ui/webui/tab_search:mojo_bindings",
++    "//components/enterprise/buildflags",
+     "//components/tabs:public",
+     "//components/web_modal",
+     "//content/public/browser",
