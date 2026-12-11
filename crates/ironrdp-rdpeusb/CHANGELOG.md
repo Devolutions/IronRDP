@@ -6,7 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
-## [Unreleased]
+## [[0.2.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-rdpeusb-v0.2.0...ironrdp-rdpeusb-v0.2.1)] - 2026-12-11
+
+### <!-- 1 -->Features
+
+- Add `From<DeviceSpeed>` for `ironrdp_usb::UsbSpeed`, which maps full speed to `UsbSpeed::Full` and any other value to `UsbSpeed::High` ([#1933](https://github.com/Devolutions/IronRDP/issues/1933)) ([da016ce860](https://github.com/Devolutions/IronRDP/commit/da016ce860040c6cb37943cfc857d836735d252c))
+
+
 
 ## [[0.2.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-rdpeusb-v0.1.0...ironrdp-rdpeusb-v0.2.0)] - 2026-10-27
 

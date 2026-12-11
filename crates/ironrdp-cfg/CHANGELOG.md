@@ -6,6 +6,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.4.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-cfg-v0.3.0...ironrdp-cfg-v0.4.0)] - 2026-12-11
+
+### <!-- 0 -->Security
+
+- `is_secret_key` reports the AVD orchestration tokens `ironrdp_avd_gateway_token` and `ironrdp_avd_sso_logon_token` as secrets ([#2247](https://github.com/Devolutions/IronRDP/issues/2247)) ([c58f568711](https://github.com/Devolutions/IronRDP/commit/c58f568711ea30c719812a42607ac978c7513a45))
+
+### <!-- 1 -->Features
+
+- [**breaking**] Add the required `PropertySetExt` accessors for `ironrdp_remote_guard` (`remote_guard_mode`), typed as the new `RemoteGuardMode` with `InvalidRemoteGuardMode` for invalid values ([#2256](https://github.com/Devolutions/IronRDP/issues/2256)) ([376eb8f566](https://github.com/Devolutions/IronRDP/commit/376eb8f56634e5c92d7137886e62ddeb6bbb280f))
+
+  Implementations of `PropertySetExt` outside this crate must add the new methods.
+
+- [**breaking**] Add the required `PropertySetExt` accessors for `hvsocketenabled` and `hvsocketserviceid` (`hvsocket_enabled`, `hvsocket_service_id`), which select a Hyper-V socket transport ([#2584](https://github.com/Devolutions/IronRDP/issues/2584)) ([27b2082e3d](https://github.com/Devolutions/IronRDP/commit/27b2082e3ddfa118bc6fe16042f8ca0835763ea3))
+
+  Implementations of `PropertySetExt` outside this crate must add the new methods.
+
+- [**breaking**] Add the required `PropertySetExt` accessors for `wslgsharedmemorypath` (`wslg_shared_memory_path`) ([#2586](https://github.com/Devolutions/IronRDP/issues/2586)) ([49d466eee3](https://github.com/Devolutions/IronRDP/commit/49d466eee357628762abfb5b2863eca1d5f0e3f3))
+
+  Implementations of `PropertySetExt` outside this crate must add the new methods.
+
+- [**breaking**] Add the required `PropertySetExt` accessors for `ironrdp_restricted_admin` (`restricted_admin`), which requires Restricted Admin Mode ([#2594](https://github.com/Devolutions/IronRDP/issues/2594)) ([3b38869f57](https://github.com/Devolutions/IronRDP/commit/3b38869f57eea47266fad71dd3343729b62a347a))
+
+  Implementations of `PropertySetExt` outside this crate must add the new methods.
+
+- [**breaking**] Add the required `PropertySetExt` accessors for `ironrdp_optionaladdin` (`optional_addins`), the comma-separated names of client add-ins to load ([#2585](https://github.com/Devolutions/IronRDP/issues/2585)) ([441669d2c1](https://github.com/Devolutions/IronRDP/commit/441669d2c1472816436be9c6c489e0d151353eec))
+
+  Implementations of `PropertySetExt` outside this crate must add the new methods.
+
+- [**breaking**] Add the required `PropertySetExt` accessors for `ironrdp_localime` (`local_ime`), which lets RemoteApp windows use the local input method ([#2599](https://github.com/Devolutions/IronRDP/issues/2599)) ([3b4c78679d](https://github.com/Devolutions/IronRDP/commit/3b4c78679dbff556f0574a15492ea10448c7a1d0))
+
+  Implementations of `PropertySetExt` outside this crate must add the new methods.
+
+
+
 ## [[0.3.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-cfg-v0.2.0...ironrdp-cfg-v0.3.0)] - 2026-10-27
 
 ### <!-- 1 -->Features

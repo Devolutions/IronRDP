@@ -1,6 +1,6 @@
 [package]
 name = "ironrdp-rail"
-version = "0.3.0"
+version = "0.3.1"
 readme = "README.md"
 description = "RAIL static virtual channel wire protocol implementation"
 edition.workspace = true
@@ -19,8 +19,8 @@ alloc = ["dep:ironrdp-core", "ironrdp-core/alloc"]
 
 [dependencies]
 ironrdp-core = { path = "../ironrdp-core", version = "0.3", default-features = false, optional = true } # public
-ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.11", features = ["std"], optional = true } # public
-ironrdp-svc = { path = "../ironrdp-svc", version = "0.10", optional = true } # public
+ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.11.1", features = ["std"], optional = true } # public
+ironrdp-svc = { path = "../ironrdp-svc", version = "0.10.1", optional = true } # public
 
 [lints]
 workspace = true

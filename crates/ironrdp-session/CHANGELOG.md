@@ -6,6 +6,58 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.14.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-session-v0.13.0...ironrdp-session-v0.14.0)] - 2026-12-11
+
+### <!-- 0 -->Security
+
+- Set and Stream Surface Bits commands with an empty or inverted destination no longer crash the client: uncompressed and QOI bitmaps are placed at the destination's top-left corner with the bitmap's own size, and one with no pixels or past the 16-bit coordinate range is skipped ([#2490](https://github.com/Devolutions/IronRDP/issues/2490)) ([325dcd6e80](https://github.com/Devolutions/IronRDP/commit/325dcd6e80ac8d28df3fe2700ab4e2cb85d247b0))
+
+### <!-- 1 -->Features
+
+- [**breaking**] Add `ActiveStageOutput::KeyboardIndicators`, `KeyboardImeStatus`, `PlaySound` and `ServerStatus`, with matching `x224::ProcessorOutput` variants, for the server notification PDUs that previously ended the session or were dropped; client-to-server cache error and Persistent Key List PDUs sent by a server are now ignored ([#2673](https://github.com/Devolutions/IronRDP/issues/2673)) ([db11a07872](https://github.com/Devolutions/IronRDP/commit/db11a07872d4e5bd41cef241361ce87d00e02c32))
+
+- Add `ActiveStage::set_drawing_orders` and `DrawingOrdersConfig` to render MS-RDPEGDI drawing orders from Fast-Path and slow-path Orders updates into the session image; rendering is off by default ([#2696](https://github.com/Devolutions/IronRDP/issues/2696)) ([44b9971749](https://github.com/Devolutions/IronRDP/commit/44b9971749a9f747986a450b054eadcf0c046548))
+
+- Decode NSCodec bitmaps carried by Set and Stream Surface Bits commands into the session image ([#2674](https://github.com/Devolutions/IronRDP/issues/2674)) ([40d2e32cfd](https://github.com/Devolutions/IronRDP/commit/40d2e32cfd1970cf6c8a96c2b87003093baaa117))
+
+- Add `ActiveStage::poll_graphics_pipeline` to paint the H.264 pictures an asynchronous EGFX decoder returns later, and send the acknowledgements of the frames they complete ([#2551](https://github.com/Devolutions/IronRDP/issues/2551)) ([5d3130bdbc](https://github.com/Devolutions/IronRDP/commit/5d3130bdbc93cbaa2ee7fb1c8576bd3154dc25ac))
+
+- Add `ActiveStage::encode_suppress_output` to stop the server's display updates and resume them for the whole desktop ([#2366](https://github.com/Devolutions/IronRDP/issues/2366)) ([950b0b1093](https://github.com/Devolutions/IronRDP/commit/950b0b10933f2bdef7c3679a6af3f4660ad95149))
+
+- Add `encode_fastpath_input` to encode Fast-Path input without an `ActiveStage`, so input can be sent while another thread processes server PDUs ([#2288](https://github.com/Devolutions/IronRDP/issues/2288)) ([cd6c224335](https://github.com/Devolutions/IronRDP/commit/cd6c224335dd83401308d66d4de4fcac28a080c7))
+
+- Add `ActiveStage::process_pointer_update` to apply pointer updates received outside the Fast-Path and slow-path output, such as from the MS-RDPEMSC mouse cursor channel ([#2321](https://github.com/Devolutions/IronRDP/issues/2321)) ([bbd1b879ce](https://github.com/Devolutions/IronRDP/commit/bbd1b879cead8fbb8333f94fdebe337d0c0105e5))
+
+- Add `ActiveStage::process_input_pointer` to redraw the software pointer for input sent on another channel, such as the MS-RDPECI core input channel ([#2319](https://github.com/Devolutions/IronRDP/issues/2319)) ([fbf2599863](https://github.com/Devolutions/IronRDP/commit/fbf25998630e1692dbea5479e33820cf0bd70acb))
+
+- Add the `qoiz-zrip` feature to decompress QOIZ with the pure Rust `zrip` zstd implementation, for example on WASM; `qoiz` now enables `qoiz-zstd`, which keeps the `zstd-safe` backend ([#2477](https://github.com/Devolutions/IronRDP/issues/2477)) ([1e52787582](https://github.com/Devolutions/IronRDP/commit/1e52787582c0c812e66e49997ee2962d39f456db))
+
+### <!-- 2 -->Improvements
+
+- `ActiveStage::display_control_ready` takes `&self` instead of `&mut self` ([#2285](https://github.com/Devolutions/IronRDP/issues/2285)) ([851747a1c7](https://github.com/Devolutions/IronRDP/commit/851747a1c72b77cff9002ca3dbfdfda5ae200833))
+
+### <!-- 4 -->Bug Fixes
+
+- Compute RemoteFX tile and clip rectangles without overflowing `u16`, so a large tile index or a zero-sized rectangle no longer panics in debug builds or misplaces tiles ([#2096](https://github.com/Devolutions/IronRDP/issues/2096)) ([56d691e3ff](https://github.com/Devolutions/IronRDP/commit/56d691e3ff4f38b2ddd3c72b504a339f116f01d4))
+
+- Accept the slow-path pointer shape updates of VirtualBox's VRDP server, whose Share Control Header under-declares `totalLength`, instead of ending the session ([#1536](https://github.com/Devolutions/IronRDP/issues/1536)) ([6cdd9cc206](https://github.com/Devolutions/IronRDP/commit/6cdd9cc206e8753b8462e0d045639215cc1bfb91))
+
+- Decompress compressed static channel chunks before reassembly, so clipboard, drive and DVC traffic decodes on channels that negotiate `CHANNEL_OPTION_COMPRESS_RDP` ([#2602](https://github.com/Devolutions/IronRDP/issues/2602)) ([b327c18c7b](https://github.com/Devolutions/IronRDP/commit/b327c18c7bac00db8ab95397a067ff2608311e90))
+
+### <!-- 5 -->Performance
+
+- Copy RGBA32 updates into the image a row at a time instead of a pixel at a time ([#2297](https://github.com/Devolutions/IronRDP/issues/2297)) ([c3a782ff7b](https://github.com/Devolutions/IronRDP/commit/c3a782ff7b6fbd91adee0264ee5ed1a0f8cee554))
+
+### <!-- 6 -->Documentation
+
+- Describe the crate as client-side in its description and README ([#2550](https://github.com/Devolutions/IronRDP/issues/2550)) ([f633ea7a4f](https://github.com/Devolutions/IronRDP/commit/f633ea7a4f2598afc4683bfe75df2fb614ae8696))
+
+### <!-- 7 -->Build
+
+- [**breaking**] Update `ironrdp-displaycontrol` public dependency to 0.11
+
+
+
 ## [[0.13.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-session-v0.12.0...ironrdp-session-v0.13.0)] - 2026-10-27
 
 ### <!-- 1 -->Features
