@@ -32,6 +32,38 @@ fn is_published(state: &ReleaseState<'_>, package: &Package) -> bool {
         .is_some_and(|versions| versions.contains(&package.version))
 }
 
+/// Fails unless `HEAD` is a release commit: a branch of `origin/master` that merges nothing back from it
+/// and changes only manifests, lockfiles and changelogs.
+///
+/// Code that reaches the branch otherwise was neither semver-checked nor described in a changelog.
+fn ensure_release_commit(sh: &Shell) -> anyhow::Result<()> {
+    let base = cmd!(sh, "git merge-base HEAD origin/master").read()?;
+    let merges = cmd!(sh, "git rev-list --merges {base}..HEAD").read()?;
+
+    anyhow::ensure!(
+        merges.trim().is_empty(),
+        "the release branch merges other commits; publish from the commit `cargo xtask release prepare` wrote"
+    );
+
+    let changed = cmd!(sh, "git diff --name-only {base} HEAD").read()?;
+    let others: Vec<&str> = changed.lines().filter(|path| !is_release_file(path)).collect();
+
+    anyhow::ensure!(
+        others.is_empty(),
+        "the release branch changes more than versions and changelogs, land these on master first: {}",
+        others.join(", ")
+    );
+
+    Ok(())
+}
+
+/// Whether a release may change the file at `path`, relative to the repository root.
+fn is_release_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+
+    matches!(name, "Cargo.toml" | "Cargo.lock" | "CHANGELOG.md")
+}
+
 /// Publishes every releasable crate whose version is not on crates.io yet, dependencies first.
 ///
 /// A version already on crates.io is skipped, so a failed run can be re-run from the same commit.
@@ -39,6 +71,7 @@ fn is_published(state: &ReleaseState<'_>, package: &Package) -> bool {
 pub fn publish(sh: &Shell, dry_run: bool) -> anyhow::Result<()> {
     let _s = Section::new("RELEASE-PUBLISH");
 
+    ensure_release_commit(sh)?;
     let packages = super::workspace_packages(sh)?;
     let state = super::release_state(sh, &packages)?;
     let to_publish: Vec<&Package> = current_releases(&state)
@@ -89,6 +122,7 @@ pub fn publish(sh: &Shell, dry_run: bool) -> anyhow::Result<()> {
 pub fn tag(sh: &Shell, dry_run: bool) -> anyhow::Result<()> {
     let _s = Section::new("RELEASE-TAG");
 
+    ensure_release_commit(sh)?;
     let packages = super::workspace_packages(sh)?;
     let state = super::release_state(sh, &packages)?;
     let pushed_tags = remote_tags(sh)?;
@@ -170,6 +204,28 @@ fn github_release(sh: &Shell, package: &Package, tag: &str) -> anyhow::Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // oracle: reference .github/skills/release-crates/SKILL.md, where a release commit changes only versions, requirements, lockfiles and changelogs
+    #[test]
+    fn only_versions_and_changelogs_are_release_files() {
+        for path in [
+            "Cargo.toml",
+            "Cargo.lock",
+            "fuzz/Cargo.lock",
+            "crates/ironrdp-pdu/Cargo.toml",
+            "crates/ironrdp-pdu/CHANGELOG.md",
+        ] {
+            assert!(is_release_file(path), "{path}");
+        }
+
+        for path in [
+            "crates/ironrdp-pdu/src/lib.rs",
+            "crates/ironrdp-pdu/README.md",
+            ".github/workflows/release-crates.yml",
+        ] {
+            assert!(!is_release_file(path), "{path}");
+        }
+    }
 
     // oracle: spec git-ls-remote(1), whose annotated tags also appear peeled with a `^{}` suffix
     #[test]

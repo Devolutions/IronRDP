@@ -1,30 +1,15 @@
 name: Release crates
 
+# Publishes a release prepared with the release-crates skill: run it on the release branch, once its PR is reviewed,
+# with `gh workflow run release-crates.yml --ref <release branch>`.
+# The crates are published from that branch's head, the commit the PR's versions and changelogs describe,
+# so commits landing on master meanwhile belong to the next release; the per-crate tags keep the commit after the branch is gone.
 on:
-  # A merged release PR is published right away.
-  push:
-    branches:
-      - master
-  # The release PR is regenerated once a day, from the head of master at that time.
-  schedule:
-    - cron: '17 4 * * *' # 4:17 AM UTC every day
   workflow_dispatch:
-    inputs:
-      commit:
-        description: Commit to prepare the release PR from (defaults to the head of master)
-        required: false
-        type: string
-      force:
-        description: Regenerate the release PR even when its branch carries review commits
-        required: false
-        type: boolean
-        default: false
 
+# Git asks `gh` for credentials, which hands it the `GH_TOKEN` of the current step, so the bot token reaches only
+# the step that pushes, never a step that builds crates and runs their build scripts.
 env:
-  # The release job publishes only a merged PR from this branch of this repository.
-  RELEASE_BRANCH: release/crates
-  # Git asks `gh` for credentials, which hands it the `GH_TOKEN` of the current step, so the bot token reaches only
-  # the steps that push, never a step that builds crates and runs their build scripts.
   GIT_CONFIG_COUNT: 2
   GIT_CONFIG_KEY_0: credential.helper
   GIT_CONFIG_VALUE_0: ''
@@ -32,172 +17,36 @@ env:
   GIT_CONFIG_VALUE_1: '!gh auth git-credential'
 
 jobs:
-  # Prepare the next release on the release branch and open or update its PR.
-  open-pr:
-    name: Open release PR
-    # A dispatch from another branch would not see the open release PR of master and would overwrite its review commits.
-    if: ${{ github.event_name != 'push' && github.ref == 'refs/heads/master' }}
-    environment: cratesio-publish
-    runs-on: ubuntu-latest
-    # Every run writes the same release branch, whichever ref it was dispatched from.
-    concurrency:
-      group: release-crates-pr
-      cancel-in-progress: false
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ inputs.commit || github.sha }}
-          # The release tags and the history since each of them decide what to release.
-          fetch-depth: 0
-          persist-credentials: false
-
-      # Reviewers push fixes to the release PR as commits on top of the generated one.
-      # UNTESTED: a scheduled run must leave an open release PR alone while its branch holds more than
-      # the generated commit, and a dispatch with `force` must regenerate it; after changing this step,
-      # push a commit to the release branch and check both.
-      - name: Check for review commits
-        id: guard
-        env:
-          GH_TOKEN: ${{ secrets.DEVOLUTIONSBOT_WRITE_TOKEN }}
-          BASE_BRANCH: ${{ github.ref_name }}
-          FORCE: ${{ inputs.force || false }}
-        shell: pwsh
-        run: |
-          # The final push only replaces the branch tip seen here, so commits pushed during the run are kept.
-          $tip = git rev-parse --verify --quiet "refs/remotes/origin/$Env:RELEASE_BRANCH"
-          echo "tip=$tip" >> $Env:GITHUB_OUTPUT
-
-          # A fork's PR can use the same branch name, so only a PR from this repository counts.
-          $pr = gh pr list --head $Env:RELEASE_BRANCH --base $Env:BASE_BRANCH --state open --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].number'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          if (-not $pr) {
-            Write-Host "No open release PR"
-            exit 0
-          }
-
-          $commits = git rev-list --count "origin/$Env:BASE_BRANCH..origin/$Env:RELEASE_BRANCH"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          if ([int]$commits -gt 1 -and $Env:FORCE -ne 'true') {
-            Write-Host "::notice::Release PR #$pr carries review commits; dispatch this workflow with force to regenerate it"
-            echo "skip=true" >> $Env:GITHUB_OUTPUT
-          }
-
-      - name: Install build dependencies
-        if: ${{ steps.guard.outputs.skip != 'true' }}
-        uses: ./.github/actions/install-build-deps
-
-      - name: Binary cache
-        if: ${{ steps.guard.outputs.skip != 'true' }}
-        uses: actions/cache@v5
-        with:
-          path: ./.cargo/local_root/bin
-          key: ${{ runner.os }}-bin-${{ github.job }}-${{ hashFiles('xtask/src/bin_version.rs') }}
-
-      - name: Install release tools
-        if: ${{ steps.guard.outputs.skip != 'true' }}
-        run: cargo xtask release install -v
-
-      - name: Prepare the release
-        if: ${{ steps.guard.outputs.skip != 'true' }}
-        run: cargo xtask release prepare -v --pr-body "$RUNNER_TEMP/release-pr.md"
-
-      - name: Open or update the release PR
-        if: ${{ steps.guard.outputs.skip != 'true' }}
-        env:
-          GH_TOKEN: ${{ secrets.DEVOLUTIONSBOT_WRITE_TOKEN }}
-          BASE_BRANCH: ${{ github.ref_name }}
-          BRANCH_TIP: ${{ steps.guard.outputs.tip }}
-        shell: pwsh
-        run: |
-          if (-not (git status --porcelain)) {
-            Write-Host "Nothing to release"
-            exit 0
-          }
-
-          git config user.name 'Devolutions Bot'
-          git config user.email 'bot@devolutions.net'
-
-          git switch --force-create $Env:RELEASE_BRANCH
-          git add --all
-          git commit --message 'chore(release): prepare for publishing'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          git push "--force-with-lease=refs/heads/$($Env:RELEASE_BRANCH):$Env:BRANCH_TIP" origin "HEAD:refs/heads/$Env:RELEASE_BRANCH"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          $body = Join-Path $Env:RUNNER_TEMP 'release-pr.md'
-          # Looked up again rather than taken from the guard: the PR can be closed or merged while the release is prepared,
-          # and editing it then would leave the new branch without an open PR.
-          $pr = gh pr list --head $Env:RELEASE_BRANCH --base $Env:BASE_BRANCH --state open --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].number'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          if ($pr) {
-            gh pr edit $pr --body-file $body
-          } else {
-            gh pr create --base $Env:BASE_BRANCH --head $Env:RELEASE_BRANCH --title 'chore(release): prepare for publishing' --body-file $body
-          }
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-  # Publish the crates of a merged release PR from the PR's own head commit, the one its
-  # versions and changelogs describe. Master may already hold later changes, which belong
-  # to the next release PR.
   release:
     name: Release crates
-    if: ${{ github.event_name == 'push' }}
     environment: cratesio-publish
     runs-on: ubuntu-latest
-    # Queue every push: replacing a pending job would drop the release merge it was triggered by.
+    # One publication at a time: two runs would race to publish and tag the same versions.
     concurrency:
       group: release-crates-publish
       cancel-in-progress: false
-      queue: max
     permissions:
       id-token: write
       contents: write
 
     steps:
-      - name: Find the merged release PR
-        id: release-pr
-        env:
-          GH_TOKEN: ${{ secrets.DEVOLUTIONSBOT_WRITE_TOKEN }}
-        run: |
-          $pr = gh api 'repos/${{ github.repository }}/commits/${{ github.sha }}/pulls' --jq '[.[] | select(.merged_at != null and .head.ref == env.RELEASE_BRANCH and .head.repo.full_name == env.GITHUB_REPOSITORY)][0].number'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($pr) {
-            Write-Host "Publish release PR #$pr"
-            echo "number=$pr" >> $Env:GITHUB_OUTPUT
-          } else {
-            Write-Host "Not a release PR merge; nothing to publish"
-          }
-        shell: pwsh
-
-      # UNTESTED: the next release PR must still list the changes merged after this PR's base commit,
-      # since the tags land on the PR head, outside master's history; after changing this job, check it
-      # on the first release PR that follows.
-      - name: Checkout the release PR head
-        if: ${{ steps.release-pr.outputs.number }}
+      # UNTESTED: the next release must still list the changes merged to master after the release branch was cut,
+      # since the tags land on the release branch, outside master's history; check it on the release that follows.
+      - name: Checkout the release branch
         uses: actions/checkout@v6
         with:
-          ref: refs/pull/${{ steps.release-pr.outputs.number }}/head
-          # The existing tags tell which versions are already released.
+          # The existing tags tell which versions are already released, and master tells where the release branch starts.
           fetch-depth: 0
           persist-credentials: false
 
       - name: Install build dependencies
-        if: ${{ steps.release-pr.outputs.number }}
         uses: ./.github/actions/install-build-deps
 
       - name: Authenticate with crates.io
-        if: ${{ steps.release-pr.outputs.number }}
         id: auth
         uses: rust-lang/crates-io-auth-action@v1
 
       - name: Publish the crates
-        if: ${{ steps.release-pr.outputs.number }}
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: cargo xtask release publish -v
@@ -206,7 +55,7 @@ jobs:
       # UNTESTED: the tags and GitHub Releases must be pushed with the bot token through `gh auth git-credential`;
       # after changing this step, check that the next release's GitHub Releases start release-binaries.yml.
       - name: Tag the published versions
-        if: ${{ !cancelled() && steps.release-pr.outputs.number }}
+        if: ${{ !cancelled() }}
         env:
           # Pushing as the bot lets the GitHub Releases trigger release-binaries.yml.
           GH_TOKEN: ${{ secrets.DEVOLUTIONSBOT_WRITE_TOKEN }}

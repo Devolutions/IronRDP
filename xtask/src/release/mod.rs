@@ -1,7 +1,6 @@
 //! Crate releases: the release PR that `prepare` writes, the crates.io publication that `publish` performs, and the public-dependency rule both apply.
 
 mod changelog;
-mod conventional;
 mod inherited;
 mod prepare;
 mod publish;
@@ -12,7 +11,6 @@ use std::path::{Path, PathBuf};
 
 use tinyjson::JsonValue;
 
-use self::conventional::Change;
 pub use self::prepare::{PrepareOptions, prepare};
 pub use self::publish::{publish, tag};
 use crate::prelude::*;
@@ -21,10 +19,17 @@ use crate::prelude::*;
 pub fn install(sh: &Shell) -> anyhow::Result<()> {
     let _s = Section::new("RELEASE-INSTALL");
 
-    cargo_install(sh, &GIT_CLIFF)?;
     cargo_install(sh, &CARGO_SEMVER_CHECKS)?;
 
     Ok(())
+}
+
+/// The version change a release calls for, ordered from the smallest to the largest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Change {
+    Patch,
+    Feature,
+    Breaking,
 }
 
 /// A crate version as `major.minor.patch`, without pre-release or build metadata.
@@ -562,7 +567,7 @@ fn statuses<'a>(
         let status = match (latest_published, tags.get(&package.name), blocking_dep) {
             (None, _, _) => Status::Held {
                 reason: format!(
-                    "not on crates.io: publish it manually once, then push its `{}` tag at the published commit",
+                    "not on crates.io: publish it once by hand and push its `{}` tag, as the publish-new-crate skill describes",
                     package.tag(package.version)
                 ),
             },

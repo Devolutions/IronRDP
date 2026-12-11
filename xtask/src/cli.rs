@@ -35,10 +35,11 @@ TASKS:
   clean                   Clean workspace
   pr check-message [--event-file <PATH>]
                           Validate a pull request title and body from a GitHub event
-  release install         Install the tools release prepare needs (git-cliff, cargo-semver-checks)
-  release prepare [--pr-body <PATH>] [--no-semver-checks]
-                          Bump the versions, requirements, lockfiles and changelogs of the
-                          crates to release, optionally writing the release PR description
+  release install         Install the tool release prepare needs (cargo-semver-checks)
+  release prepare [--pr-body <PATH>] [--no-semver-checks] [--breaking <CRATE>]...
+                          Bump the versions, requirements, lockfiles and changelog headers of
+                          the crates changed since their last release, optionally writing the
+                          release PR description; --breaking forces a breaking release
   release publish [--dry-run]
                           Publish the releasable crates whose version is not on crates.io yet
   release tag [--dry-run] Tag the published versions that have no tag on origin yet, and create
@@ -138,6 +139,7 @@ pub enum Action {
     ReleasePrepare {
         pr_body: Option<std::path::PathBuf>,
         semver_checks: bool,
+        breaking: Vec<String>,
     },
     ReleasePublish {
         dry_run: bool,
@@ -251,6 +253,7 @@ pub fn parse_args() -> anyhow::Result<Args> {
                 Some("prepare") => Action::ReleasePrepare {
                     pr_body: args.opt_value_from_str("--pr-body")?,
                     semver_checks: !args.contains("--no-semver-checks"),
+                    breaking: args.values_from_str("--breaking")?,
                 },
                 Some("publish") => Action::ReleasePublish {
                     dry_run: args.contains("--dry-run"),

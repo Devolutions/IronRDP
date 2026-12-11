@@ -13,10 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 """
 
-# https://keats.github.io/tera/docs/#introduction
-# `cargo xtask release prepare` passes the compare link of the release in IRONRDP_RELEASE_LINK.
+# https://tera.netlify.app/docs/#introduction
 body = """
-{%- set release_link = get_env(name="IRONRDP_RELEASE_LINK", default="") -%}
 {% if version -%}
   ## [[{{ version | trim_start_matches(pat="v") }}]{%- if release_link -%}({{ release_link }}){% endif %}] - {{ timestamp | date(format="%Y-%m-%d") }}
 {%- else -%}

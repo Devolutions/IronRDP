@@ -1,18 +1,24 @@
-//! Prepares the release PR: chooses the crates to release and their versions, then writes manifests, lockfiles and changelogs.
+//! Prepares a release: chooses the crates to release and their versions, then writes manifests, lockfiles and changelog headers.
+//!
+//! A crate changed since its last release gets a patch release, raised by cargo-semver-checks or `--breaking`,
+//! and the commits that changed it are listed in the PR description for the changelog entries a person writes.
 
 use core::fmt::Write as _;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use super::conventional::{self, Change};
-use super::{Package, Release, Status, Version, changelog, inherited, plan, public_dependencies, requirement_accepts};
+use super::{
+    Change, Package, Release, Status, Version, changelog, inherited, plan, public_dependencies, requirement_accepts,
+};
 use crate::prelude::*;
 
 pub struct PrepareOptions {
     /// Where to write the release PR description.
     pub pr_body: Option<PathBuf>,
-    /// Whether cargo-semver-checks may raise a version that commits mark as non-breaking.
+    /// Whether cargo-semver-checks raises the versions of releases that break the API.
     pub semver_checks: bool,
+    /// Crates to give a breaking release, for a break cargo-semver-checks cannot see, such as a behavior change.
+    pub breaking: Vec<String>,
 }
 
 /// A crate in the release being prepared.
@@ -24,6 +30,8 @@ struct Planned {
     dependency_updates: BTreeSet<String>,
     /// Changelog entries for the workspace values the crate inherits that changed since its last release.
     inherited_updates: Vec<String>,
+    /// The commits that changed the crate since its last release, each with its commit link.
+    commits: Vec<String>,
 }
 
 /// What cargo-semver-checks found for the crates it checked.
@@ -44,7 +52,7 @@ impl Planned {
 pub fn prepare(sh: &Shell, options: &PrepareOptions) -> anyhow::Result<()> {
     let _s = Section::new("RELEASE-PREPARE");
 
-    if !is_installed(sh, "git-cliff") || (options.semver_checks && !is_installed(sh, "cargo-semver-checks")) {
+    if options.semver_checks && !is_installed(sh, "cargo-semver-checks") {
         anyhow::bail!("release tools are missing, run `cargo xtask release install`");
     }
 
@@ -65,6 +73,13 @@ pub fn prepare(sh: &Shell, options: &PrepareOptions) -> anyhow::Result<()> {
 
     let mut planned: BTreeMap<String, Planned> = BTreeMap::new();
     let mut awaiting = Vec::new();
+
+    for name in &options.breaking {
+        anyhow::ensure!(
+            matches!(statuses.get(name.as_str()), Some(Status::Releasable { .. })),
+            "`{name}` is not a releasable crate"
+        );
+    }
 
     for package in &order {
         let Some(&Status::Releasable { last }) = statuses.get(package.name.as_str()) else {
@@ -89,8 +104,7 @@ pub fn prepare(sh: &Shell, options: &PrepareOptions) -> anyhow::Result<()> {
         }
 
         let tag = package.tag(last);
-        let commits = conventional::log(sh, &format!("{tag}..HEAD"), package.dir())?;
-        let releasing: Vec<_> = commits.iter().filter(|commit| commit.triggers_release()).collect();
+        let commits = commits_since(sh, &tag, package.dir())?;
 
         let root_then: toml::Table = cmd!(sh, "git show {tag}:Cargo.toml")
             .read()?
@@ -103,23 +117,26 @@ pub fn prepare(sh: &Shell, options: &PrepareOptions) -> anyhow::Result<()> {
             .with_context(|| format!("parse the manifest of `{}`", package.name))?;
         let inherited_updates = inherited::changes(&root_then, &root_now, &manifest);
 
-        if releasing.is_empty() && inherited_updates.is_empty() && last == package.version {
+        let is_marked_breaking = options.breaking.contains(&package.name);
+
+        if commits.is_empty() && inherited_updates.is_empty() && last == package.version && !is_marked_breaking {
             continue;
         }
 
-        let change = releasing
-            .iter()
-            .map(|commit| commit.change())
-            .max()
-            .unwrap_or(Change::Patch);
+        let mut change = Change::Patch;
         let mut reasons = Vec::new();
 
-        if !releasing.is_empty() {
-            reasons.push(format!("{} commit(s) since {last}", releasing.len()));
+        if !commits.is_empty() {
+            reasons.push(format!("{} commit(s) since {last}", commits.len()));
+        }
+
+        if is_marked_breaking {
+            change = Change::Breaking;
+            reasons.push("marked breaking".to_owned());
         }
 
         if last < package.version {
-            // Such as a version prepared while the crate was held: it never shipped, so its changelog section is regenerated.
+            // Such as a version prepared while the crate was held: it never shipped, so the new release replaces its changelog section.
             reasons.push(format!("unpublished {} prepared earlier", package.version));
         }
 
@@ -135,6 +152,7 @@ pub fn prepare(sh: &Shell, options: &PrepareOptions) -> anyhow::Result<()> {
                 reasons,
                 dependency_updates: BTreeSet::new(),
                 inherited_updates,
+                commits,
             },
         );
     }
@@ -142,12 +160,12 @@ pub fn prepare(sh: &Shell, options: &PrepareOptions) -> anyhow::Result<()> {
     // Releasing on top of them would plan their versions again, or move their requirements away from what crates.io holds.
     anyhow::ensure!(
         awaiting.is_empty(),
-        "published versions have no release tag yet, re-run the `Release crates` job of the release merge that published them: {}",
+        "published versions have no release tag yet, re-run the `Release crates` workflow on the release branch that published them: {}",
         awaiting.join(", ")
     );
 
-    // Every non-breaking release is checked, including those that only follow a dependency, since commits that do not
-    // call for a release, such as a refactoring, can still break the API; a raised version can pull in more dependants.
+    // Every non-breaking release is checked, including those that only follow a dependency,
+    // and a raised version can pull in more dependants.
     let mut semver = SemverReport::default();
     let mut checked = BTreeSet::new();
 
@@ -311,6 +329,7 @@ fn propagate(
                         reasons: Vec::new(),
                         dependency_updates: BTreeSet::new(),
                         inherited_updates: Vec::new(),
+                        commits: Vec::new(),
                     }
                 });
 
@@ -359,6 +378,8 @@ fn apply(
         .and_then(toml::Value::as_str)
         .context("cliff.toml has no changelog header")?;
 
+    let date = changelog::today();
+
     for (name, plan) in planned {
         let package = by_name[name.as_str()];
 
@@ -393,7 +414,7 @@ fn apply(
             .chain(plan.inherited_updates.iter().cloned())
             .collect();
 
-        let section = changelog::render(sh, package, plan.last, plan.next)?;
+        let section = changelog::header(package, plan.last, plan.next, &date);
         let section = changelog::add_build_entries(&section, &entries);
         let changelog_path = package.changelog_path();
         let existing = if sh.path_exists(&changelog_path) {
@@ -500,12 +521,51 @@ fn pr_body(
         body.push('\n');
     }
 
-    body.push_str(
-        "\n---\n\nPush review fixes as commits on this branch: the daily regeneration leaves the branch alone while it carries them. \
-         Merging publishes the crates from this branch's head.\n",
-    );
+    let with_commits: Vec<(&Package, &Planned)> = order
+        .iter()
+        .filter_map(|package| Some((*package, planned.get(&package.name)?)))
+        .filter(|(_, plan)| !plan.commits.is_empty())
+        .collect();
+
+    if !with_commits.is_empty() {
+        body.push_str("\n## Commits to describe\n\nEach changelog section lists these as user-facing entries.\n");
+
+        for (package, plan) in with_commits {
+            let _ = writeln!(
+                body,
+                "\n<details><summary><code>{}</code> {}</summary>\n",
+                package.name, plan.next
+            );
+
+            for commit in &plan.commits {
+                let _ = writeln!(body, "- {commit}");
+            }
+
+            body.push_str("\n</details>\n");
+        }
+    }
 
     body
+}
+
+/// Lists the commits that touch `dir` since `tag`, newest first, each with a commit link in the changelog format.
+fn commits_since(sh: &Shell, tag: &str, dir: &Path) -> anyhow::Result<Vec<String>> {
+    let range = format!("{tag}..HEAD");
+    // Git takes forward slashes in pathspecs on every platform.
+    let dir = dir.to_string_lossy().replace('\\', "/");
+    let log = cmd!(sh, "git log --format=%s%x1f%H {range} -- {dir}").read()?;
+
+    Ok(log.lines().filter_map(commit_entry).collect())
+}
+
+/// Formats a `subject<US>hash` line of `git log` as the subject followed by its commit link.
+fn commit_entry(line: &str) -> Option<String> {
+    let (subject, hash) = line.split_once('\u{1f}')?;
+    let short = hash.get(..10)?;
+
+    Some(format!(
+        "{subject} ([{short}](https://github.com/Devolutions/IronRDP/commit/{hash}))"
+    ))
 }
 
 #[cfg(test)]
@@ -591,6 +651,7 @@ mod tests {
                 reasons: Vec::new(),
                 dependency_updates: BTreeSet::new(),
                 inherited_updates: Vec::new(),
+                commits: Vec::new(),
             },
         )]);
 
@@ -613,6 +674,20 @@ mod tests {
         assert_eq!(
             planned["ironrdp-session"].dependency_updates,
             BTreeSet::from(["ironrdp-svc".to_owned()])
+        );
+    }
+
+    // oracle: reference crates/ironrdp-svc/CHANGELOG.md 0.9.0, whose commit links show ten hash digits and link the full hash
+    #[test]
+    fn commit_is_listed_with_its_changelog_link() {
+        assert_eq!(
+            commit_entry(
+                "feat(svc): add runtime-defined static channels (#1517)\u{1f}8b4c483ba0c900a8de0b2718347754f56dd363ba"
+            )
+            .as_deref(),
+            Some(
+                "feat(svc): add runtime-defined static channels (#1517) ([8b4c483ba0](https://github.com/Devolutions/IronRDP/commit/8b4c483ba0c900a8de0b2718347754f56dd363ba))"
+            )
         );
     }
 

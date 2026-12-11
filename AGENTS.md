@@ -15,7 +15,7 @@ State rationale, not history.
 
 ## Generated changelogs
 
-Crate changelogs (`crates/*/CHANGELOG.md`) are generated exclusively in release PRs by `cargo xtask release prepare`; do not edit them during feature or fix work.
+Crate changelogs (`crates/*/CHANGELOG.md`) are written only in release PRs, following the release-crates skill; do not edit them during feature or fix work.
 
 ## Rust
 

@@ -1,0 +1,76 @@
+---
+name: release-crates
+description: Cut an IronRDP crate release, from version bumps and changelogs on a release branch to publishing on crates.io. Use when asked to release, publish or bump IronRDP crates, or to review or fix a crate release PR.
+---
+
+A release is prepared on its own branch from a fixed master commit, reviewed as a PR, published from that branch, and merged last.
+Commits landing on master meanwhile belong to the next release, so the release never has to be redone while it is reviewed.
+
+## Prepare
+
+Start from a clean tree and cut the branch from the current master:
+
+```shell
+git fetch origin
+git switch --create release/crates-<YYYY-MM-DD> origin/master
+cargo xtask release install
+cargo xtask release prepare --pr-body target/release-pr.md
+```
+
+`prepare` releases every crate changed since its last `<name>-v<version>` tag, or whose inherited workspace values changed, with a patch release.
+cargo-semver-checks raises a release that breaks the API, dependants whose requirement no longer accepts a new version follow, and a crate whose `# public` dependency takes a breaking release takes one too.
+It writes the versions, requirements, lockfiles and each changelog's new release header with its dependency updates, and `target/release-pr.md` explains every release.
+`cargo xtask release prepare --no-semver-checks` previews the plan in a fraction of the time, but only the full run raises versions for API breaks.
+
+Read the PR description before going on:
+
+- Under "Commits to describe", look for a breaking change cargo-semver-checks cannot see, such as a commit marked `!`, a `BREAKING CHANGE` footer or a behavior change; discard the changes with `git checkout -- .` and run `prepare` again with `--breaking <crate>` for each crate it breaks.
+- Confirm by hand each version under "Not semver-checked", since nothing ruled out a breaking change there.
+- A crate under "Held back" is not released: one missing from crates.io needs its first publish, as the publish-new-crate skill describes, and its dependants wait for it.
+
+## Write the changelogs
+
+Each released crate's `CHANGELOG.md` has a new release header, followed by Build entries for its dependency updates.
+Describe the crate's commits listed under "Commits to describe" as entries of that section, grouped like the existing releases, with the group headers in this order:
+`### <!-- 0 -->Security`, `### <!-- 1 -->Features`, `### <!-- 2 -->Improvements`, `### <!-- 3 -->Revert`, `### <!-- 4 -->Bug Fixes`, `### <!-- 5 -->Performance`, `### <!-- 6 -->Documentation`, `### <!-- 7 -->Build`.
+Follow the format of the existing sections: one blank line between entries and around group headers, three blank lines between releases, `[**breaking**]` before a breaking entry, then the PR and commit links, as in `([#1517](https://github.com/Devolutions/IronRDP/issues/1517)) ([8b4c483ba0](https://github.com/Devolutions/IronRDP/commit/8b4c483ba0c900a8de0b2718347754f56dd363ba))`.
+Leave out commits with no effect on the crate's users, such as tests, refactorings, CI and formatting.
+
+For each entry, inspect the originating commit's diff for that crate.
+Describe that crate's user-visible change; use a short dependency-update note when it only adapts to another crate.
+Do not copy an upstream feature or breaking-change description into a mechanically updated consumer.
+Apply `[**breaking**]` according to the consumer's public API and the public-dependency rule.
+Collapse changes that cancel or refine one unreleased behavior: remove full revert pairs, describe a feature as it ships, and fold its unreleased bug fixes and mechanical follow-ups into that entry.
+
+Use `public-dependency` to identify `# public` edges when checking a bump.
+A breaking change in a public dependency requires a breaking release of its consumer: minor before 1.0, major after 1.0.
+A patch dependency release needs no consumer bump when the existing requirement already accepts it.
+An internal dependency's breaking release needs only a patch consumer release when the consumer's public API is unchanged.
+After changing a version by hand, correct the consumer requirements and the changelog header's version and compare link with it, run `cargo check --workspace` without `--locked` to update the lockfile, and `cargo xtask release check-public-deps` to confirm the public-dependency rule.
+
+## Open the PR
+
+Commit everything as `chore(release): prepare for publishing`, push the branch, and open the PR with the prepared description:
+
+```shell
+gh pr create --base master --title "chore(release): prepare for publishing" --body-file target/release-pr.md
+```
+
+Review fixes to versions, requirements, lockfiles and changelogs go on the branch as commits.
+Never merge master into the branch and never push code changes to it: publishing refuses a branch that does, since that code was neither semver-checked nor described.
+A fix to the code lands on master first, and the release is prepared again on a new branch.
+
+## Publish
+
+Once the PR is approved, publish from the branch and approve the `cratesio-publish` deployment when GitHub asks:
+
+```shell
+gh workflow run release-crates.yml --ref release/crates-<YYYY-MM-DD>
+```
+
+The workflow publishes the crates in dependency order, tags each version as `<name>-v<version>` at the branch head, and creates the GitHub Releases of the crates whose `[package.metadata.release]` sets `github-release = true`, which build their binaries.
+Each step is done only when missing, so a failed run can be re-run.
+`cargo xtask release publish --dry-run` packages the crates locally to catch a packaging error first.
+
+Merge the PR after publishing.
+The published crates no longer depend on the branch, so resolving a conflict with master at this point, even by merging master in, changes nothing that was released.
