@@ -1585,3 +1585,27 @@ index 44cf0d2..38a0aef 100644
  
  }  // namespace switches
  }  // namespace permissions
+diff --git a/content/browser/renderer_host/media/media_devices_manager.cc b/content/browser/renderer_host/media/media_devices_manager.cc
+index da86c44..c80d450 100644
+--- a/content/browser/renderer_host/media/media_devices_manager.cc
++++ b/content/browser/renderer_host/media/media_devices_manager.cc
+@@ -131,6 +131,19 @@ std::string GetDevicesEnumeratedLogString(
+ 
+ blink::WebMediaDeviceInfoArray GetFakeAudioDevices(bool is_input) {
+   blink::WebMediaDeviceInfoArray result;
++  // With remote capture, the embedder supplies the only microphone and
++  // speakers, so each kind lists a single remote device.
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kRemoteMediaCapture)) {
++    if (is_input) {
++      result.emplace_back(media::AudioDeviceDescription::kDefaultDeviceId,
++                          "Remote microphone", "remote_group_audio_input");
++    } else {
++      result.emplace_back(media::AudioDeviceDescription::kDefaultDeviceId,
++                          "Remote speakers", "remote_group_audio_output");
++    }
++    return result;
++  }
+   if (is_input) {
+     result.emplace_back(media::AudioDeviceDescription::kDefaultDeviceId,
+                         "Fake Default Audio Input",
