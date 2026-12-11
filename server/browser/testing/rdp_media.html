@@ -267,4 +267,20 @@ const touchReady = touchAndPlayback();
 attempt('touch', () => touchReady);
 attempt('pen', penInput);
 attempt('location', () => geolocation(touchReady));
+attempt('keyboard', () => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('keyboard timeout')), 30000);
+    const down = [];
+    let typed = '';
+    const modifiers = event => (event.shiftKey ? '+s' : '') + (event.ctrlKey ? '+c' : '') +
+        (event.altKey ? '+a' : '') + (event.getModifierState('AltGraph') ? '+g' : '');
+    document.addEventListener('keydown', event => {
+        if (event.key === 'Enter') {
+            clearTimeout(timer);
+            resolve({down, typed});
+            return;
+        }
+        down.push(`${event.key}|${event.code}|${event.keyCode}${modifiers(event)}`);
+    });
+    document.addEventListener('keypress', event => { typed += event.key; });
+}));
 </script>

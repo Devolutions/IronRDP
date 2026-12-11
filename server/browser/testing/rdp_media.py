@@ -143,7 +143,7 @@ try:
                                        "RDP_MEDIA_FIXTURE_FORMAT": args.camera_format,
                                        "RDP_MEDIA_FIXTURE_RECONNECTED": "0"})
         deadline = time.monotonic() + 60
-        expected = {"camera", "microphone", "webauthn", "touch", "pen", "location"}
+        expected = {"camera", "microphone", "webauthn", "touch", "pen", "location", "keyboard"}
         if args.hotplug:
             wait_results(expected, client, server, deadline)
             client.stdin.write(b"replace\n")
@@ -173,6 +173,17 @@ try:
         # oracle: spec MS-RDPEI §2.2.3.3.1.1; mutant dropping touch contacts or omitting CHROME_HEIGHT translation.
         if results["touch"] != {"touched": True, "x": 60, "y": 40}:
             raise AssertionError(f"unexpected RDPEI touch result: {results['touch']!r}")
+        # The client names the French layout and types a, Shift+a, AltGr+à, ^ then e, and Control+a by scancode.
+        # oracle: Microsoft kbdfr.dll for the characters and virtual keys, UI Events KeyboardEvent code Values for the
+        # US-position codes; mutant ignoring the client's layout reports US keys ("q|KeyQ|81") and types "qQ".
+        keyboard = {
+            "down": ["a|KeyQ|65", "Shift|ShiftLeft|16+s", "A|KeyQ|65+s", "AltGraph|AltRight|18+c+a+g",
+                     "@|Digit0|48+c+a+g", "Dead|BracketLeft|221", "e|KeyE|69", "Control|ControlLeft|17+c",
+                     "a|KeyQ|65+c"],
+            "typed": "aA@\u00ea",
+        }
+        if results["keyboard"] != keyboard:
+            raise AssertionError(f"unexpected keyboard result: {results['keyboard']!r}")
         # oracle: spec MS-RDPEI §2.2.3.7.1.1; mutant omitting pen contact delivery, pressure scaling, or CHROME_HEIGHT translation.
         if results["pen"] != {"pointerType": "pen", "x": 60, "y": 40, "pressure": 0.5}:
             raise AssertionError(f"unexpected RDPEI pen result: {results['pen']!r}")

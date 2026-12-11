@@ -19,7 +19,7 @@ default = []
 runtime = [
     "dep:cef", "dep:async-trait", "dep:bytes", "dep:clap",
     "dep:ironrdp-server", "dep:ironrdp-displaycontrol", "dep:ironrdp-egfx", "dep:ironrdp-graphics", "dep:ironrdp-rdpdr", "dep:ironrdp-cliprdr", "dep:ironrdp-cliprdr-format", "dep:ironrdp-core", "dep:ironrdp-pdu",
-    "dep:ironrdp-rdpeai", "dep:ironrdp-rdpecam", "dep:ironrdp-rdpel", "dep:ironrdp-rdpewa", "dep:ironrdp-dvc", "dep:ironrdp-rdpsnd",
+    "dep:ironrdp-keyboard-layout", "dep:ironrdp-rdpeai", "dep:ironrdp-rdpecam", "dep:ironrdp-rdpel", "dep:ironrdp-rdpewa", "dep:ironrdp-dvc", "dep:ironrdp-rdpsnd",
     "dep:ironrdp-svc", "dep:openh264", "dep:openh264-sys2", "dep:tokio", "dep:tokio-rustls", "dep:rcgen", "dep:pem", "dep:x509-cert", "dep:nix", "dep:libc",
     "dep:tempfile", "dep:tracing", "dep:tracing-subscriber", "dep:windows-sys", "dep:serde_json", "dep:tiny-skia",
 ]
@@ -52,6 +52,7 @@ ironrdp-cliprdr = { path = "../../crates/ironrdp-cliprdr", optional = true }
 ironrdp-cliprdr-format = { path = "../../crates/ironrdp-cliprdr-format", optional = true }
 ironrdp-core = { path = "../../crates/ironrdp-core", optional = true }
 ironrdp-pdu = { path = "../../crates/ironrdp-pdu", optional = true }
+ironrdp-keyboard-layout = { path = "../../crates/ironrdp-keyboard-layout", optional = true }
 ironrdp-rdpeai = { path = "../../crates/ironrdp-rdpeai", optional = true }
 ironrdp-rdpecam = { path = "../../crates/ironrdp-rdpecam", optional = true }
 ironrdp-rdpei = { path = "../../crates/ironrdp-rdpei", optional = true }

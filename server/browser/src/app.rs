@@ -863,6 +863,8 @@ fn run_browser(
         }
         if session_view.has_changed().unwrap_or(false) {
             let view = session_view.borrow_and_update().clone();
+            let (layout, keyboard_type, keyboard_subtype) = view.keyboard;
+            input.set_keyboard_layout(layout, keyboard_type, keyboard_subtype);
             let scale = view.scale();
             engine.set_session_view(view)?;
             if model.set_scale(scale)? {
@@ -899,7 +901,7 @@ fn run_browser(
                 rdp::Command::Reset(completion) => {
                     input.release_content(engine);
                     input.clear_position();
-                    input.modifiers = Default::default();
+                    input.forget_keys();
                     let _ = location.borrow_and_update();
                     let _ = session_view.borrow_and_update();
                     engine.reset_session_overrides()?;

@@ -203,7 +203,9 @@ The tab strip, toolbar and download bar are an Avalonia UI tree that rustolonia'
 Web content does not pass through it: CEF paints go to the tab surfaces and from there to the encoder.
 Standard CSS cursors, toolbar hover states, and custom BGRA cursors (scaled within 32x32 baseline RDP limits) update the client pointer shape.
 Multitouch and stylus/eraser pen contacts arrive over `MS-RDPEI` (with contact radii, rotation, and pressure) and cancel on channel close, tab switch, or disconnect.
-Unicode text input and US navigation, function (`F1`–`F12`), and alphanumeric scancodes are supported, not full IME, international-layout, or keypad behavior.
+Scancodes follow the keyboard layout the client names, using the Windows layout tables of `ironrdp-keyboard-layout`: pages see the client's `key`, `code` and `keyCode`, AltGr and dead keys compose characters, and Caps Lock and Num Lock follow the client's Synchronize events.
+Unicode text input is supported; IME composition is not.
+Pause arrives as Control and Num Lock, because the RDP server does not report the `E1` prefix.
 The pinned macOS CEF build does not preserve the auto-repeat flag in synthetic key events.
 On Linux ARM64, a test client that sends consecutive RDP key-downs produced DOM repeat events.
 Windows repeat-flag delivery remains unverified with native CEF.
