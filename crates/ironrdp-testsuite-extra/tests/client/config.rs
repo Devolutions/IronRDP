@@ -1392,7 +1392,8 @@ fn rdp_version_defaults_to_5_plus_and_can_be_raised() {
 }
 
 /// The time zone sent: one set with `with_time_zone` first, then the local one unless turned off, else UTC.
-// oracle: mutant the explicit time zone, the opt-out or the local default dropped or reordered
+// oracle: mutant the explicit time zone, the opt-out or the local default dropped or reordered (the local zone is the
+// host's, so a dropped local default is caught only on a host whose zone can be read, where its names tell it from UTC)
 #[test]
 fn time_zone_follows_the_explicit_zone_then_the_local_zone() {
     use ironrdp_pdu::rdp::client_info::{DynamicTimeZone, TimezoneInfo};
