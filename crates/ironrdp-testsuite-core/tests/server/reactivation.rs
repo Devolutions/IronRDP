@@ -13,7 +13,7 @@ use ironrdp_dvc::pdu::{
 };
 use ironrdp_echo::server::EchoServer;
 use ironrdp_egfx::pdu::{CapabilitiesAdvertisePdu, CapabilitiesV8Flags, CapabilitySet as GfxCapabilitySet, GfxPdu};
-use ironrdp_egfx::server::GraphicsPipelineHandler;
+use ironrdp_egfx::server::{GraphicsPipelineHandler, GraphicsPipelineServer};
 use ironrdp_pdu::Action;
 use ironrdp_pdu::bitmap::BitmapUpdateData;
 use ironrdp_pdu::fast_path::{FastPathHeader, FastPathUpdatePdu, Fragmentation, UpdateCode};
@@ -26,9 +26,9 @@ use ironrdp_pdu::rdp::capability_sets::CapabilitySet;
 use ironrdp_pdu::rdp::headers::{ShareControlHeader, ShareControlPdu, ShareDataPdu};
 use ironrdp_pdu::x224::X224;
 use ironrdp_server::{
-    BitmapUpdate, DesktopSize, DisplayContext, DisplayUpdate, DynamicChannelFactory, GfxContext, GfxServerFactory,
-    KeyboardEvent, MouseEvent, PixelFormat, RdpServer, RdpServerDisplay, RdpServerDisplayUpdates,
-    RdpServerInputHandler, ServerEvent, ServerEventSender, ServerResult,
+    BitmapUpdate, DesktopSize, DisplayContext, DisplayUpdate, DynamicChannelFactory, GfxContext, GfxDvcBridge,
+    GfxServerFactory, GfxServerHandle, KeyboardEvent, MouseEvent, PixelFormat, RdpServer, RdpServerDisplay,
+    RdpServerDisplayUpdates, RdpServerInputHandler, ServerEvent, ServerEventSender, ServerResult,
 };
 use ironrdp_svc::{StaticVirtualChannel, SvcMessage, client_encode_svc_messages, make_channel_definition};
 use ironrdp_tokio::TokioFramed;
@@ -226,9 +226,10 @@ async fn factory_channel_remains_registered_across_reactivation() {
 }
 
 // oracle: spec MS-RDPBCGR §1.3.1.3 (the server chooses the desktop size of a Deactivation-Reactivation Sequence in its
-// Demand Active PDU, and the sequence re-executes only the Capability Exchange and Connection Finalization phases, so
-// the client's connection-time size request is not made again); reference mstsc (its reactivation Confirm Active still
-// carries the size it connected at, which this client replays)
+// Demand Active PDU, and the sequence re-executes only the Capability Exchange and Connection Finalization phases);
+// reference mstsc (its reactivation Confirm Active still carries the size it connected at, which this client replays);
+// design decision of this change: `RdpServerDisplay::request_initial_size` is the connection-time size request, so a
+// reactivation doesn't make it again
 #[tokio::test]
 async fn reactivation_keeps_the_resized_display() {
     // mutant: the reactivation's Confirm Active asks the display for an initial size again, resizing it back.
@@ -302,7 +303,7 @@ async fn reactivation_keeps_the_resized_display() {
 async fn graphics_resize_keeps_the_display_session() {
     // mutant: GraphicsResize handled as Resize, which sends Deactivate All and starts a new display session.
     let (sender, receiver) = mpsc::channel(2);
-    let mut server = graphics_pipeline_server(receiver);
+    let (mut server, pipeline) = graphics_pipeline_server(receiver);
     let (client, server_stream) = tokio::io::duplex(16 * 1024);
     let client = async move {
         let mut client = TokioFramed::new(client);
@@ -311,6 +312,7 @@ async fn graphics_resize_keeps_the_display_session() {
             width: 1024,
             height: 768,
         };
+        resize_pipeline(&pipeline, size);
         sender.send(DisplayUpdate::GraphicsResize(size)).await.unwrap();
         // A new display session would not see this update: `Display` hands its receiver to the first one only.
         sender.send(DisplayUpdate::HidePointer).await.unwrap();
@@ -494,7 +496,7 @@ async fn graphics_resize_sends_the_rows_an_enlarged_desktop_adds() {
     // mutant: GraphicsResize keeps the old-size framebuffer, and the bitmap filling the larger desktop is diffed
     // against it, leaving out the rows the old one did not have.
     let (sender, receiver) = mpsc::channel(4);
-    let mut server = graphics_pipeline_server(receiver);
+    let (mut server, pipeline) = graphics_pipeline_server(receiver);
     let (client, server_stream) = tokio::io::duplex(64 * 1024);
     let client = async move {
         let mut client = TokioFramed::new(client);
@@ -509,13 +511,12 @@ async fn graphics_resize_sends_the_rows_an_enlarged_desktop_adds() {
             Some(&720)
         );
 
-        sender
-            .send(DisplayUpdate::GraphicsResize(DesktopSize {
-                width: 1280,
-                height: 800,
-            }))
-            .await
-            .unwrap();
+        let enlarged = DesktopSize {
+            width: 1280,
+            height: 800,
+        };
+        resize_pipeline(&pipeline, enlarged);
+        sender.send(DisplayUpdate::GraphicsResize(enlarged)).await.unwrap();
         sender
             .send(DisplayUpdate::Bitmap(gray_desktop(1280, 800)))
             .await
@@ -540,7 +541,10 @@ async fn graphics_resize_sends_the_rows_an_enlarged_desktop_adds() {
     result.unwrap();
 }
 
-struct GfxFactory;
+/// The graphics pipeline of the connection a [`graphics_pipeline_server`] runs, once it has one.
+type Pipeline = Arc<Mutex<Option<GfxServerHandle>>>;
+
+struct GfxFactory(Pipeline);
 
 impl ServerEventSender for GfxFactory {
     fn set_sender(&mut self, _: mpsc::UnboundedSender<ServerEvent>) {}
@@ -550,6 +554,21 @@ impl GfxServerFactory for GfxFactory {
     fn build_gfx_handler(&self, _: GfxContext) -> Box<dyn GraphicsPipelineHandler> {
         Box::new(GfxHandler)
     }
+
+    fn build_server_with_handle(&self, ctx: GfxContext) -> Option<(GfxDvcBridge, GfxServerHandle)> {
+        let handle = Arc::new(Mutex::new(GraphicsPipelineServer::new(self.build_gfx_handler(ctx))));
+        *self.0.lock().unwrap() = Some(Arc::clone(&handle));
+        Some((GfxDvcBridge::new(Arc::clone(&handle)), handle))
+    }
+}
+
+/// Restarts `pipeline` at `size`, queuing its Reset Graphics PDU, as a display does before a
+/// [`DisplayUpdate::GraphicsResize`].
+fn resize_pipeline(pipeline: &Pipeline, size: DesktopSize) {
+    let handle = pipeline.lock().unwrap().clone().expect("a graphics pipeline");
+    let mut server = handle.lock().unwrap();
+    assert!(server.is_ready(), "the pipeline must be ready to resize");
+    server.resize(size.width, size.height);
 }
 
 struct GfxHandler;
@@ -560,15 +579,47 @@ impl GraphicsPipelineHandler for GfxHandler {
     fn on_ready(&mut self, _: &GfxCapabilitySet) {}
 }
 
-/// A server offering the graphics pipeline, whose display session gets the updates sent to `receiver`.
-fn graphics_pipeline_server(receiver: mpsc::Receiver<DisplayUpdate>) -> RdpServer {
-    RdpServer::builder()
+/// A server offering the graphics pipeline, whose display session gets the updates sent to `receiver`, and its
+/// connection's pipeline.
+fn graphics_pipeline_server(receiver: mpsc::Receiver<DisplayUpdate>) -> (RdpServer, Pipeline) {
+    let pipeline = Pipeline::default();
+    let server = RdpServer::builder()
         .with_addr(([127, 0, 0, 1], 0))
         .with_no_security()
         .with_no_input()
         .with_display_handler(Display::new(receiver))
-        .with_gfx_factory(Some(Box::new(GfxFactory)))
-        .build()
+        .with_gfx_factory(Some(Box::new(GfxFactory(Arc::clone(&pipeline)))))
+        .build();
+    (server, pipeline)
+}
+
+/// Reads a Deactivate All PDU, completes the reactivation, and checks that its Demand Active PDU carries `size`.
+async fn assert_reactivates_at(client: &mut TokioFramed<DuplexStream>, size: DesktopSize) {
+    let deactivate = read_frame(client).await;
+    let deactivate = decode::<X224<mcs::SendDataIndication<'_>>>(&deactivate).unwrap().0;
+    assert!(matches!(
+        decode::<ShareControlHeader>(&deactivate.user_data)
+            .unwrap()
+            .share_control_pdu,
+        ShareControlPdu::ServerDeactivateAll(_)
+    ));
+    let demand = super::activation::reactivate_client_with_capabilities(
+        client,
+        DesktopSize {
+            width: 1280,
+            height: 720,
+        },
+        Vec::new(),
+    )
+    .await;
+    let bitmap = demand
+        .iter()
+        .find_map(|capability| match capability {
+            CapabilitySet::Bitmap(bitmap) => Some(bitmap),
+            _ => None,
+        })
+        .expect("a Bitmap capability set in the Demand Active");
+    assert_eq!((bitmap.desktop_width, bitmap.desktop_height), (size.width, size.height));
 }
 
 /// Connects a client that advertises the graphics pipeline, opens the pipeline's channel and completes its capability
@@ -654,31 +705,46 @@ async fn graphics_resize_without_a_ready_pipeline_reactivates() {
             }))
             .await
             .unwrap();
-        let deactivate = read_frame(&mut client).await;
-        let deactivate = decode::<X224<mcs::SendDataIndication<'_>>>(&deactivate).unwrap().0;
-        assert!(matches!(
-            decode::<ShareControlHeader>(&deactivate.user_data)
-                .unwrap()
-                .share_control_pdu,
-            ShareControlPdu::ServerDeactivateAll(_)
-        ));
-        let demand = super::activation::reactivate_client_with_capabilities(
+        assert_reactivates_at(
             &mut client,
             DesktopSize {
-                width: 1280,
-                height: 720,
+                width: 1024,
+                height: 768,
             },
-            Vec::new(),
         )
         .await;
-        let bitmap = demand
-            .iter()
-            .find_map(|capability| match capability {
-                CapabilitySet::Bitmap(bitmap) => Some(bitmap),
-                _ => None,
-            })
-            .expect("a Bitmap capability set in the Demand Active");
-        assert_eq!((bitmap.desktop_width, bitmap.desktop_height), (1024, 768));
+        client
+            .write_all(
+                &encode_vec(&X224(mcs::DisconnectProviderUltimatum {
+                    reason: mcs::DisconnectReason::UserRequested,
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(server.run_connection(server_stream), client);
+    result.unwrap();
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.14 (a Reset Graphics PDU gives the client the pipeline's new output size) and
+// MS-RDPBCGR §1.3.1.3 (a reactivation's Demand Active PDU carries the server's desktop size); a pipeline that queued no
+// Reset Graphics PDU for the new size leaves the client only a reactivation to learn it from
+#[tokio::test(start_paused = true)]
+async fn graphics_resize_without_a_reset_graphics_of_that_size_reactivates() {
+    // mutant: GraphicsResize only checks that the pipeline is ready, and the client keeps its old desktop size.
+    let (sender, receiver) = mpsc::channel(2);
+    let (mut server, _pipeline) = graphics_pipeline_server(receiver);
+    let (client, server_stream) = tokio::io::duplex(16 * 1024);
+    let client = async move {
+        let mut client = TokioFramed::new(client);
+        start_graphics_pipeline(&mut client).await;
+        let size = DesktopSize {
+            width: 1024,
+            height: 768,
+        };
+        sender.send(DisplayUpdate::GraphicsResize(size)).await.unwrap();
+        assert_reactivates_at(&mut client, size).await;
         client
             .write_all(
                 &encode_vec(&X224(mcs::DisconnectProviderUltimatum {

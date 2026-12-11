@@ -1679,10 +1679,13 @@ fn drained_reset_graphics(server: &mut GraphicsPipelineServer) -> ResetGraphicsP
         .expect("a Reset Graphics PDU")
 }
 
-// oracle: spec MS-RDPEGFX §2.2.2.14 (monitorDefArray is the session's monitor layout), MS-RDPBCGR §2.2.1.3.6.1 (the
-// primary monitor's upper-left corner is (0, 0), its right and bottom edges are inclusive, TS_MONITOR_PRIMARY marks it)
+// oracle: reference mstsc (it sizes its desktop from the Reset Graphics PDU's monitors, so one primary monitor must
+// cover the output); spec MS-RDPEGFX §2.2.2.14 (monitorDefArray is the session's monitor layout) and MS-RDPBCGR
+// §2.2.1.3.6.1 (the primary monitor's upper-left corner is (0, 0), its right and bottom edges are inclusive,
+// TS_MONITOR_PRIMARY marks it)
 #[test]
 fn resize_describes_one_primary_monitor_covering_the_output() {
+    // mutant: a resize's Reset Graphics PDU describes no monitor, and mstsc keeps its previous desktop size.
     let mut server = ready_server_with_surface();
 
     server.resize(1024, 700);
@@ -1701,8 +1704,10 @@ fn resize_describes_one_primary_monitor_covering_the_output() {
     );
 }
 
-// oracle: spec MS-RDPEGFX §2.2.2.14 (monitorDefArray is the session's monitor layout), MS-RDPBCGR §2.2.1.3.6.1 (the
-// primary monitor's upper-left corner is (0, 0), its right and bottom edges are inclusive, TS_MONITOR_PRIMARY marks it)
+// oracle: reference mstsc (it sizes its desktop from the Reset Graphics PDU's monitors, so one primary monitor must
+// cover the output); spec MS-RDPEGFX §2.2.2.14 (monitorDefArray is the session's monitor layout) and MS-RDPBCGR
+// §2.2.1.3.6.1 (the primary monitor's upper-left corner is (0, 0), its right and bottom edges are inclusive,
+// TS_MONITOR_PRIMARY marks it)
 #[test]
 fn pipeline_start_describes_one_primary_monitor_covering_the_output() {
     // mutant: the Reset Graphics PDU that starts the pipeline, before its first surface, describes no monitor.

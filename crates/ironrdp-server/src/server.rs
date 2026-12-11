@@ -1052,23 +1052,23 @@ pub fn pick_remotefx_entropy_coder(
     first
 }
 
-/// Whether the connection's graphics pipeline has finished its capability exchange, so it can carry frames and Reset
-/// Graphics PDUs.
+/// The output size of the connection's graphics pipeline, once its capability exchange has finished so it can carry
+/// frames and Reset Graphics PDUs; `None` before that or without a pipeline.
 #[cfg(feature = "egfx")]
-fn graphics_pipeline_ready(display: &DisplayContext) -> ServerResult<bool> {
-    match display.gfx_handle.as_ref() {
-        Some(gfx_handle) => Ok(gfx_handle
-            .lock()
-            .map_err(|_| ServerError::reason("graphics server", "GfxServerHandle mutex poisoned"))?
-            .is_ready()),
-        None => Ok(false),
-    }
+fn graphics_pipeline_output(display: &DisplayContext) -> ServerResult<Option<(u16, u16)>> {
+    let Some(gfx_handle) = display.gfx_handle.as_ref() else {
+        return Ok(None);
+    };
+    let server = gfx_handle
+        .lock()
+        .map_err(|_| ServerError::reason("graphics server", "GfxServerHandle mutex poisoned"))?;
+    Ok(server.is_ready().then(|| server.output_dimensions()))
 }
 
 /// Without the `egfx` feature, a connection has no graphics pipeline.
 #[cfg(not(feature = "egfx"))]
-fn graphics_pipeline_ready(_display: &DisplayContext) -> ServerResult<bool> {
-    Ok(false)
+fn graphics_pipeline_output(_display: &DisplayContext) -> ServerResult<Option<(u16, u16)>> {
+    Ok(None)
 }
 
 /// Picks the RemoteFX codec, its codec id and entropy coder out of the client's
@@ -4598,20 +4598,22 @@ impl RdpServer {
 
     async fn dispatch_display_update(
         stage: &ServerActiveStage,
-        pipeline_ready: bool,
+        pipeline_output: Option<(u16, u16)>,
         mut update: DisplayUpdate,
         writer: &mut impl FramedWrite,
         buffer: &mut Vec<u8>,
         mut encoder: UpdateEncoder,
     ) -> ServerResult<(ControlFlow<LoopExit>, UpdateEncoder)> {
+        // The pipeline's output takes a new size only when its Reset Graphics PDU for that size is queued.
         if let DisplayUpdate::GraphicsResize(desktop_size) = update
-            && !pipeline_ready
+            && pipeline_output != Some((desktop_size.width, desktop_size.height))
         {
-            // Only the pipeline's Reset Graphics PDU would tell the client about the new size, so the Demand Active
-            // PDU of a reactivation tells it instead.
+            // Nothing on the pipeline tells the client about the new size, so the Demand Active PDU of a reactivation
+            // does.
             warn!(
                 ?desktop_size,
-                "Graphics pipeline resize without a ready pipeline; reactivating at the new size instead"
+                ?pipeline_output,
+                "Graphics pipeline resize without a ready pipeline at that size; reactivating at the new size instead"
             );
             update = DisplayUpdate::Resize(desktop_size);
         }
@@ -5429,7 +5431,7 @@ impl RdpServer {
                     EgfxServerMessage::SendMessages { messages } => {
                         // This event also carries other dynamic channels' messages, which draw nothing, so it only
                         // counts as drawing once the graphics pipeline can draw.
-                        conn.pipeline_drew |= graphics_pipeline_ready(&conn.display)?;
+                        conn.pipeline_drew |= graphics_pipeline_output(&conn.display)?.is_some();
                         let egfx_channel_id = conn
                             .stage
                             .get_svc_processor::<dvc::DrdynvcServer>()
@@ -5627,11 +5629,14 @@ impl RdpServer {
                                 encoder.mark_framebuffer_outdated();
                             }
                             // Only a graphics resize needs to know, so other updates don't lock the pipeline.
-                            let pipeline_ready = matches!(update, DisplayUpdate::GraphicsResize(_))
-                                && graphics_pipeline_ready(&conn.display)?;
+                            let pipeline_output = if matches!(update, DisplayUpdate::GraphicsResize(_)) {
+                                graphics_pipeline_output(&conn.display)?
+                            } else {
+                                None
+                            };
                             let (state, enc) = Self::dispatch_display_update(
                                 &conn.stage,
-                                pipeline_ready,
+                                pipeline_output,
                                 update,
                                 &mut writer,
                                 &mut buffer,
