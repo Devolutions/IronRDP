@@ -40,8 +40,10 @@ fn reduce_extrapolate_levels() -> [(usize, usize, usize); 3] {
     })
 }
 
-/// The same for the original transform of MS-RDPRFX 3.1.8.1, whose bands are square halves of their block: 64 samples
-/// split 32 and 32 at 0, then 32 split 16 and 16 at 3072, then 16 split 8 and 8 at 3840.
+/// The same for the original transform of MS-RDPRFX section [3.1.8.1], Encoding, whose bands are square halves of
+/// their block: 64 samples split 32 and 32 at 0, then 32 split 16 and 16 at 3072, then 16 split 8 and 8 at 3840.
+///
+/// [3.1.8.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/2e35cbc5-dba2-4105-bd80-9c931da6ef96
 const ORIGINAL_LEVELS: [(usize, usize, usize); 3] = [(32, 32, 0), (16, 16, 3072), (8, 8, 3840)];
 
 /// The three-level reduce-extrapolate forward DWT in real arithmetic, in the band order of [`band_layout`].
@@ -509,8 +511,10 @@ fn a_reduce_extrapolate_tile_keeps_the_halves_of_the_inverse_dwt() {
 
 #[test]
 fn a_full_contrast_tile_corner_survives_the_reduce_extrapolate_round_trip() {
-    // oracle: property round-trip (on these two tiles only: at a scale of 1 the coefficients and the pixels are each
-    // rounded once, which costs at most a level on them, and no bound is claimed for other tiles).
+    // oracle: spec MS-RDPRFX §3.1.8.1.5 (a quantization factor of 6 scales by 1)
+    //
+    // At a scale of 1 each coefficient and each pixel is rounded once, which costs at most a level on them.
+    // That holds on these two tiles only, and no bound is claimed for other tiles.
     //
     // MS-RDPEGFX §3.2.8.1.2.2 lets the extrapolated 65th coefficient lie outside the pixel range.
     // With 127 in the corner sample and the one diagonal to it and -128 in the two beside it, the level-1 corner of the
@@ -635,8 +639,8 @@ fn the_original_dwt_inverse_doesnt_wrap_on_the_worst_tiles_a_search_found() {
     // oracle: reference real_idwt on ORIGINAL_LEVELS (MS-RDPRFX 3.1.8.2.4 Figure 14 in exact arithmetic).
     //
     // The original DWT inverse wraps its stores, so at 12.4 it relies on every value fitting an i16.
-    // That's proven up to factor 13 on every band, and factors 14 and 15 are the largest MS-RDPEGFX 2.2.4.2.1.5.2
-    // allows.
+    // That's bounded, not tested, up to factor 13 on every band, and factors 14 and 15 are the largest MS-RDPEGFX
+    // 2.2.4.2.1.5.2 allows.
     // A hill climb over full-contrast tiles found the two tiles above as the worst for each, and this keeps what it
     // found.
     // Their reconstructed tiles reach 960 and 768 levels, where an i16 holds 2047 levels at 12.4.

@@ -1115,7 +1115,9 @@ impl TileState {
             crate::dwt_extrapolate::decode(&mut cr_buf, &mut temp);
         } else {
             // This inverse wraps rather than saturates, so at 12.4 every value it stores must fit an i16.
-            // That's proven for factors up to 13 on every band.
+            // That's bounded, not tested, for factors up to 13 on every band: Every stored value is the exact inverse
+            // of a tile of 8-bit samples plus each coefficient's quantization error times its weight, and that stays
+            // under the 2047 levels an i16 holds at 12.4.
             // At 14 and 15 a search backs it, and the test
             // the_original_dwt_inverse_doesnt_wrap_on_the_worst_tiles_a_search_found
             // keeps the two worst tiles it found.
