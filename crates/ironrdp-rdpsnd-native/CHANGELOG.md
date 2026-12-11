@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.9.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-rdpsnd-native-v0.8.0...ironrdp-rdpsnd-native-v0.9.0)] - 2026-12-11
+
+### <!-- 1 -->Features
+
+- Add `CaptureStopSignal` and `RdpeaiCaptureBackend::stop_signal`, which stop capture without blocking on the worker, and let `RdpeaiCaptureBackend` follow a server Format Change and wait up to 2 seconds for a cold capture device to start outside Linux ([#2481](https://github.com/Devolutions/IronRDP/issues/2481)) ([8232d12c55](https://github.com/Devolutions/IronRDP/commit/8232d12c55fc2d2db5786ea22f7e746ca24c0575))
+
+- `RdpsndBackend` offers GSM 6.10 at 8 kHz ([#2679](https://github.com/Devolutions/IronRDP/issues/2679)) ([d60396edc0](https://github.com/Devolutions/IronRDP/commit/d60396edc089256e4d0c5e9d3358e6bc92f08190))
+
+### <!-- 4 -->Bug Fixes
+
+- Playback and capture reopen their device after any stream error other than an underrun, instead of staying silent or, on ALSA, spinning on a broken stream ([#2691](https://github.com/Devolutions/IronRDP/issues/2691)) ([f981536fe0](https://github.com/Devolutions/IronRDP/commit/f981536fe0d5c07ac008538a73b96570051e85e5))
+
+### <!-- 7 -->Build
+
+- [**breaking**] Update `ironrdp-rdpeai` public dependency to 0.3
+
+
+
 ## [[0.8.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-rdpsnd-native-v0.7.0...ironrdp-rdpsnd-native-v0.8.0)] - 2026-10-27
 
 ### <!-- 1 -->Features

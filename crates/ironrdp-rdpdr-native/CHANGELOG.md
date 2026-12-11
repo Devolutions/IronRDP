@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.9.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-rdpdr-native-v0.9.0...ironrdp-rdpdr-native-v0.9.1)] - 2026-12-11
+
+### <!-- 0 -->Security
+
+- The Windows backend opens the configured drive root without ever creating it, so a server can no longer create a missing root in its parent directory, even on a read-only drive ([#2537](https://github.com/Devolutions/IronRDP/issues/2537)) ([814816c0dd](https://github.com/Devolutions/IronRDP/commit/814816c0dd61f7dd3a1833240368ffcd057b1acb))
+
+### <!-- 4 -->Bug Fixes
+
+- On a case-insensitive filesystem, the Unix backend no longer removes a file that has a second hard link when it is renamed to another spelling of its own name ([#2525](https://github.com/Devolutions/IronRDP/issues/2525)) ([1e0313b39e](https://github.com/Devolutions/IronRDP/commit/1e0313b39e4cae4b79b1d87971106b40fee21d82))
+
+- The Windows backend opens a directory's ancestors with traverse access only, so it can list and watch a directory below an ancestor that allows traversal but not listing, such as `C:\Windows\Temp` for a standard user ([#2702](https://github.com/Devolutions/IronRDP/issues/2702)) ([ea775946bf](https://github.com/Devolutions/IronRDP/commit/ea775946bfd30df53ff15a4bdd5f9f4cdd82bbbc))
+
+
+
 ## [[0.9.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-rdpdr-native-v0.8.0...ironrdp-rdpdr-native-v0.9.0)] - 2026-10-27
 
 ### <!-- 4 -->Bug Fixes

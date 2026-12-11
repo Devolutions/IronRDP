@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.9.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-cliprdr-native-v0.9.0...ironrdp-cliprdr-native-v0.9.1)] - 2026-12-11
+
+### <!-- 1 -->Features
+
+- Add `MacClipboard`, a macOS backend that exchanges text, images and files in both directions through `NSPasteboard` ([#2408](https://github.com/Devolutions/IronRDP/issues/2408)) ([6217a99ae1](https://github.com/Devolutions/IronRDP/commit/6217a99ae1136d0037ee01c53a535bd7e52efb1e))
+
+- Add `WinClipboard::set_announce_while_active`, which makes the Windows backend announce local clipboard changes even while one of its windows is active, as RemoteApp sessions need ([#2596](https://github.com/Devolutions/IronRDP/issues/2596)) ([9d756d74d5](https://github.com/Devolutions/IronRDP/commit/9d756d74d52165dcf8b597dd3271d2b4f49d9a71))
+
+### <!-- 4 -->Bug Fixes
+
+- The Windows backend no longer offers the `CF_DIBV5` that Windows synthesizes from a `CF_DIB`, a conversion that corrupts `BI_BITFIELDS` pixels ([#2267](https://github.com/Devolutions/IronRDP/issues/2267)) ([3f9a1149b3](https://github.com/Devolutions/IronRDP/commit/3f9a1149b3f4d5d288106d1f8c502b5f4215276b))
+
+- The Windows backend answers a deferred FormatDataRequest with an error when a newer event displaces it, instead of leaving it unanswered ([#2267](https://github.com/Devolutions/IronRDP/issues/2267)) ([3f9a1149b3](https://github.com/Devolutions/IronRDP/commit/3f9a1149b3f4d5d288106d1f8c502b5f4215276b))
+
+- The Windows backend reports clipboard changes in a background host without waiting for a window activation, and no longer takes a stale error code for a failure to register delayed rendering ([#2267](https://github.com/Devolutions/IronRDP/issues/2267)) ([3f9a1149b3](https://github.com/Devolutions/IronRDP/commit/3f9a1149b3f4d5d288106d1f8c502b5f4215276b))
+
+
+
 ## [[0.9.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-cliprdr-native-v0.8.0...ironrdp-cliprdr-native-v0.9.0)] - 2026-10-27
 
 ### <!-- 7 -->Build
