@@ -454,6 +454,10 @@ fn run_capture(
     let device_lost = Arc::new(AtomicBool::new(false));
 
     while !ended.load(Ordering::Relaxed) && !stop_requested.is_requested() {
+        // UNTESTED: the flag is cleared only while no stream exists.
+        // A failed stream reports errors until it is dropped, and each sets the flag again, which would reopen the next
+        // stream at once.
+        device_lost.store(false, Ordering::Relaxed);
         let opened = device::open_device(selector, Direction::Input)
             .ok_or_else(|| format!("audio input device {selector} not found"))
             .and_then(|device| {
@@ -519,14 +523,7 @@ fn build_input_stream(
     let capture_thread = thread::current();
     let err_fn = {
         let device_lost = Arc::clone(device_lost);
-        move |error| match error {
-            cpal::StreamError::DeviceNotAvailable | cpal::StreamError::StreamInvalidated => {
-                warn!(%error, "Audio input device lost; reopening");
-                device_lost.store(true, Ordering::Relaxed);
-                capture_thread.unpark();
-            }
-            error => error!(%error, "CPAL input stream error"),
-        }
+        move |error| device::stream_error(Direction::Input, error, &device_lost, &capture_thread)
     };
 
     // Prefer native i16; fall back to f32→i16 so CoreAudio / float WASAPI hosts still work.
