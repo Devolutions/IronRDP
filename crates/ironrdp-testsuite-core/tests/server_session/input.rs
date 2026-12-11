@@ -111,12 +111,14 @@ fn fast_path_input_becomes_input_outputs_in_wire_order() {
             [
                 ServerActiveStageOutput::Keyboard(KeyboardEvent::Pressed {
                     code: 30,
-                    extended: false
+                    extended: false,
+                    extended1: false
                 }),
                 ServerActiveStageOutput::Mouse(MouseEvent::Move { x: 12, y: 34 }),
                 ServerActiveStageOutput::Keyboard(KeyboardEvent::Released {
                     code: 30,
-                    extended: false
+                    extended: false,
+                    extended1: false
                 }),
             ]
         ),

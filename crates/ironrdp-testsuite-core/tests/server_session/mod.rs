@@ -2,6 +2,7 @@ mod error_info;
 mod graphics_bandwidth;
 mod heartbeat;
 mod input;
+mod input_events;
 mod multitransport;
 mod refresh_rect;
 mod tunnel_autodetect;
