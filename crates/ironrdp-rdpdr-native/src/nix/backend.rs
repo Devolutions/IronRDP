@@ -821,15 +821,11 @@ pub(crate) fn query_volume_information(
                                 buffer: Some(FileSystemInformationClass::FileFsVolumeInformation(
                                     FileFsVolumeInformation {
                                         volume_creation_time: transform_to_filetime(file.metadata().unwrap().ctime()),
-                                        // blocks_available() may have different integer type on different platforms.
-                                        // so we need to cast it to u32 uniformly. so if it is u32, it will emit 'useless conversion'
-                                        // warning, i choose to mute it.
-                                        #[expect(
-                                            clippy::allow_attributes,
-                                            reason = "we have to use allow as the useless_conversion isn't triggered on some platforms"
-                                        )]
-                                        #[allow(clippy::useless_conversion)]
-                                        volume_serial_number: u32::try_from(statvfs.blocks_available()).unwrap(),
+                                        // The filesystem ID is 32 or 64 bits wide depending on the platform; the serial number keeps its low 32 bits.
+                                        volume_serial_number: {
+                                            let [b0, b1, b2, b3, ..] = statvfs.filesystem_id().to_le_bytes();
+                                            u32::from_le_bytes([b0, b1, b2, b3])
+                                        },
                                         supports_objects: Boolean::False,
                                         volume_label: "IRON_RDP".to_owned(),
                                     },
