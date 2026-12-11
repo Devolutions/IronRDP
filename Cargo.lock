@@ -8700,6 +8700,7 @@ dependencies = [
  "anyhow",
  "pico-args",
  "rstest",
+ "semver",
  "tinyjson",
  "toml",
  "xshell",

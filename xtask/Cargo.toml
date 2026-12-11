@@ -10,6 +10,7 @@ name = "xtask"
 [dependencies]
 anyhow = "1"
 pico-args = "0.5"
+semver = "1"
 xshell = "0.2"
 tinyjson = "2.5"
 toml = "1"

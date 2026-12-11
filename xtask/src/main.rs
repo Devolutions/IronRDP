@@ -117,6 +117,21 @@ fn main() -> anyhow::Result<()> {
         }
         Action::Clean => clean::workspace(&sh)?,
         Action::PrCheckMessage { event_file } => pr::check_message(event_file.as_deref())?,
+        Action::ReleaseInstall => release::install(&sh)?,
+        Action::ReleasePrepare {
+            pr_body,
+            semver_checks,
+            breaking,
+        } => release::prepare(
+            &sh,
+            &release::PrepareOptions {
+                pr_body,
+                semver_checks,
+                breaking,
+            },
+        )?,
+        Action::ReleasePublish { dry_run } => release::publish(&sh, dry_run)?,
+        Action::ReleaseTag { dry_run } => release::tag(&sh, dry_run)?,
         Action::ReleaseCheckPublicDeps { fix } => release::check_public_deps(&sh, fix)?,
         Action::FuzzCorpusFetch => fuzz::corpus_fetch(&sh)?,
         Action::FuzzCorpusMin { target } => fuzz::corpus_minify(&sh, target)?,

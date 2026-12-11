@@ -1,9 +1,37 @@
-use std::collections::{BTreeMap, BTreeSet};
+//! Crate releases: the release PR that `prepare` writes, the crates.io publication that `publish` performs, and the public-dependency rule both apply.
+
+mod changelog;
+mod inherited;
+mod prepare;
+mod publish;
+mod registry;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use tinyjson::JsonValue;
 
+pub use self::prepare::{PrepareOptions, prepare};
+pub use self::publish::{publish, tag};
 use crate::prelude::*;
+
+/// Installs the tools that `prepare` runs.
+pub fn install(sh: &Shell) -> anyhow::Result<()> {
+    let _s = Section::new("RELEASE-INSTALL");
+
+    cargo_install(sh, &GIT_CLIFF)?;
+    cargo_install(sh, &CARGO_SEMVER_CHECKS)?;
+
+    Ok(())
+}
+
+/// The version change a release calls for, ordered from the smallest to the largest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Change {
+    Patch,
+    Feature,
+    Breaking,
+}
 
 /// A crate version as `major.minor.patch`, without pre-release or build metadata.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -56,6 +84,24 @@ impl Version {
                 minor: 0,
                 patch: self.patch + 1,
             }
+        }
+    }
+
+    /// The version that follows `self` for a release with the given change.
+    ///
+    /// A feature takes a minor release from 1.0 on and a patch release before, where a minor release is breaking.
+    fn bumped(self, change: Change) -> Self {
+        match change {
+            Change::Breaking => self.next_breaking(),
+            Change::Feature if self.major != 0 => Self {
+                major: self.major,
+                minor: self.minor + 1,
+                patch: 0,
+            },
+            Change::Feature | Change::Patch => Self {
+                patch: self.patch + 1,
+                ..self
+            },
         }
     }
 }
@@ -325,7 +371,7 @@ fn set_requirement(manifest: &str, name: &str, to: Version) -> String {
     out
 }
 
-/// Rewrites the release header that release-plz generates from `cliff.toml`, including its compare link.
+/// Rewrites the release header that `prepare` renders from `cliff.toml`, including its compare link.
 fn set_changelog_version(changelog: &str, name: &str, bump: &Bump) -> Option<String> {
     let (previous, current, required) = (bump.previous, bump.current, bump.required);
     let old = format!(
@@ -338,11 +384,217 @@ fn set_changelog_version(changelog: &str, name: &str, bump: &Bump) -> Option<Str
     changelog.contains(&old).then(|| changelog.replacen(&old, &new, 1))
 }
 
+/// Whether a dependency requirement, such as `^0.11` from `cargo metadata`, accepts `version`,
+/// by the matching Cargo applies, as described in [Specifying Dependencies].
+///
+/// Returns `None` for a requirement that does not parse.
+///
+/// [Specifying Dependencies]: https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html
+fn requirement_accepts(requirement: &str, version: Version) -> Option<bool> {
+    let requirement = semver::VersionReq::parse(requirement).ok()?;
+    let version = semver::Version::new(version.major, version.minor, version.patch);
+
+    Some(requirement.matches(&version))
+}
+
 struct Package {
     name: String,
     version: Version,
     manifest_path: PathBuf,
     publish: bool,
+    /// Workspace crates this one depends on, outside dev-dependencies, which `cargo publish` drops when they have no version.
+    deps: Vec<Dependency>,
+    settings: Settings,
+}
+
+impl Package {
+    fn dir(&self) -> &Path {
+        self.manifest_path.parent().unwrap_or_else(|| Path::new("."))
+    }
+
+    fn changelog_path(&self) -> PathBuf {
+        self.dir().join("CHANGELOG.md")
+    }
+
+    fn tag(&self, version: Version) -> String {
+        format!("{}-v{version}", self.name)
+    }
+}
+
+struct Dependency {
+    name: String,
+    requirement: String,
+}
+
+/// Per-crate release settings, read from `[package.metadata.release]`.
+#[derive(Default)]
+struct Settings {
+    /// Features enabled when `cargo publish` verifies the crate, for a crate that does not build without one.
+    publish_features: Vec<String>,
+    /// Skips the build `cargo publish` runs, for a crate whose platform requirements the publishing runner does not meet.
+    no_verify: bool,
+    /// Creates a GitHub Release for each published version, which `release-binaries.yml` attaches binaries to.
+    github_release: bool,
+}
+
+impl Settings {
+    fn parse(metadata: &JsonValue) -> anyhow::Result<Self> {
+        let Some(release) = object_field(metadata, "release") else {
+            return Ok(Self::default());
+        };
+
+        let publish_features = match object_field(release, "publish-features") {
+            None => Vec::new(),
+            Some(JsonValue::Array(features)) => features
+                .iter()
+                .map(|feature| feature.get::<String>().cloned().context("feature is not a string"))
+                .collect::<anyhow::Result<_>>()?,
+            Some(_) => anyhow::bail!("`publish-features` is not an array"),
+        };
+
+        let flag = |key| match object_field(release, key) {
+            None => Ok(false),
+            Some(JsonValue::Boolean(value)) => Ok(*value),
+            Some(_) => Err(anyhow::anyhow!("`{key}` is not a boolean")),
+        };
+
+        Ok(Self {
+            publish_features,
+            no_verify: flag("no-verify")?,
+            github_release: flag("github-release")?,
+        })
+    }
+}
+
+fn object_field<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
+    value.get::<HashMap<String, JsonValue>>()?.get(key)
+}
+
+/// Whether a publishable crate can be released, and from which version.
+enum Status {
+    Releasable { last: Version },
+    Held { reason: String },
+}
+
+/// Returns the workspace packages ordered so that each comes after the workspace crates it depends on.
+fn topological_order(packages: &[Package]) -> Vec<&Package> {
+    let by_name: BTreeMap<&str, &Package> = packages
+        .iter()
+        .map(|package| (package.name.as_str(), package))
+        .collect();
+    let mut visited = BTreeSet::new();
+    let mut order = Vec::with_capacity(packages.len());
+
+    for package in packages {
+        visit(package, &by_name, &mut visited, &mut order);
+    }
+
+    return order;
+
+    fn visit<'a>(
+        package: &'a Package,
+        by_name: &BTreeMap<&str, &'a Package>,
+        visited: &mut BTreeSet<&'a str>,
+        order: &mut Vec<&'a Package>,
+    ) {
+        if !visited.insert(package.name.as_str()) {
+            return;
+        }
+
+        for dep in &package.deps {
+            if let Some(dep) = by_name.get(dep.name.as_str()) {
+                visit(dep, by_name, visited, order);
+            }
+        }
+
+        order.push(package);
+    }
+}
+
+/// What decides which crates can be released, read once by `prepare` and `publish` so that both agree on it.
+struct ReleaseState<'a> {
+    /// Every workspace crate, dependencies first.
+    order: Vec<&'a Package>,
+    /// The status of every publishable crate.
+    statuses: BTreeMap<&'a str, Status>,
+    /// The versions crates.io holds of each publishable crate.
+    published: BTreeMap<String, BTreeSet<Version>>,
+}
+
+impl ReleaseState<'_> {
+    /// Whether crates.io holds the version of `package` in its manifest.
+    fn is_published(&self, package: &Package) -> bool {
+        self.published
+            .get(&package.name)
+            .is_some_and(|versions| versions.contains(&package.version))
+    }
+}
+
+fn release_state<'a>(sh: &Shell, packages: &'a [Package]) -> anyhow::Result<ReleaseState<'a>> {
+    let workspace_names: BTreeSet<&str> = packages.iter().map(|package| package.name.as_str()).collect();
+    let tags = released_versions(sh, &workspace_names)?;
+    let order = topological_order(packages);
+    let mut published = BTreeMap::new();
+
+    for package in order.iter().filter(|package| package.publish) {
+        published.insert(package.name.clone(), registry::published_versions(sh, &package.name)?);
+    }
+
+    let statuses = statuses(&order, &tags, &published);
+
+    Ok(ReleaseState {
+        order,
+        statuses,
+        published,
+    })
+}
+
+/// Decides which publishable crates can be released, from their latest `<name>-v<version>` tags and their versions on crates.io.
+///
+/// Trusted publishing cannot create a crate, so a crate crates.io does not hold is held until it is published manually once.
+/// A published crate without a tag is held too, since its tag marks where the history of its next release starts.
+/// A crate depending on a held or unpublishable workspace crate is held as well, since crates.io would not resolve that dependency.
+fn statuses<'a>(
+    order: &[&'a Package],
+    tags: &BTreeMap<String, Version>,
+    published: &BTreeMap<String, BTreeSet<Version>>,
+) -> BTreeMap<&'a str, Status> {
+    let mut statuses = BTreeMap::new();
+
+    for package in order.iter().filter(|package| package.publish) {
+        // INVARIANT: dependencies come first in `order`, so a dependency without a status is not publishable.
+        let blocking_dep = package
+            .deps
+            .iter()
+            .find_map(|dep| match statuses.get(dep.name.as_str()) {
+                None => Some(format!("depends on `{}`, which is not published", dep.name)),
+                Some(Status::Held { .. }) => Some(format!("depends on `{}`, which is held", dep.name)),
+                Some(Status::Releasable { .. }) => None,
+            });
+
+        let latest_published = published.get(&package.name).and_then(|versions| versions.last());
+
+        let status = match (latest_published, tags.get(&package.name), blocking_dep) {
+            (None, _, _) => Status::Held {
+                reason: format!(
+                    "not on crates.io: publish it once by hand and push its `{}` tag, as the publish-new-crate skill describes",
+                    package.tag(package.version)
+                ),
+            },
+            (Some(&version), None, _) => Status::Held {
+                reason: format!(
+                    "on crates.io as {version} without a release tag: push `{}` at the commit it was published from",
+                    package.tag(version)
+                ),
+            },
+            (Some(_), Some(_), Some(reason)) => Status::Held { reason },
+            (Some(_), Some(&last), None) => Status::Releasable { last },
+        };
+
+        statuses.insert(package.name.as_str(), status);
+    }
+
+    statuses
 }
 
 pub fn check_public_deps(sh: &Shell, fix: bool) -> anyhow::Result<()> {
@@ -435,20 +687,33 @@ fn apply(sh: &Shell, packages: &[Package], bumps: &[Bump]) -> anyhow::Result<()>
         }
     }
 
+    let versions: Vec<(&str, Version)> = bumps.iter().map(|bump| (bump.name.as_str(), bump.required)).collect();
+    // Only the bumped crates change, so that fixing requirements does not also update third-party dependencies.
+    set_requirements(sh, packages, &versions, &["--workspace"])
+}
+
+/// Points every requirement on the given crates at their new versions, in the workspace and fuzz manifests,
+/// then refreshes both lockfiles with `cargo update {update_args}`.
+fn set_requirements(
+    sh: &Shell,
+    packages: &[Package],
+    versions: &[(&str, Version)],
+    update_args: &[&str],
+) -> anyhow::Result<()> {
     let manifests = packages
         .iter()
         .map(|package| package.manifest_path.as_path())
         .chain(core::iter::once(Path::new("fuzz/Cargo.toml")));
 
     for path in manifests {
-        let manifest = bumps.iter().fold(sh.read_file(path)?, |manifest, bump| {
-            set_requirement(&manifest, &bump.name, bump.required)
+        let manifest = versions.iter().fold(sh.read_file(path)?, |manifest, &(name, version)| {
+            set_requirement(&manifest, name, version)
         });
         sh.write_file(path, manifest)?;
     }
 
-    cmd!(sh, "{CARGO} update --workspace").run()?;
-    cmd!(sh, "{CARGO} update --workspace --manifest-path fuzz/Cargo.toml").run()?;
+    cmd!(sh, "{CARGO} update {update_args...}").run()?;
+    cmd!(sh, "{CARGO} update {update_args...} --manifest-path fuzz/Cargo.toml").run()?;
 
     Ok(())
 }
@@ -456,6 +721,10 @@ fn apply(sh: &Shell, packages: &[Package], bumps: &[Bump]) -> anyhow::Result<()>
 fn workspace_packages(sh: &Shell) -> anyhow::Result<Vec<Package>> {
     let metadata = crate::cargo_metadata(sh)?;
     let packages: &Vec<JsonValue> = metadata["packages"].get().context("cargo metadata has no packages")?;
+    let workspace_names: BTreeSet<&str> = packages
+        .iter()
+        .filter_map(|package| package["name"].get::<String>().map(String::as_str))
+        .collect();
 
     packages
         .iter()
@@ -470,6 +739,33 @@ fn workspace_packages(sh: &Shell) -> anyhow::Result<Vec<Package>> {
                 _ => true,
             };
 
+            let mut deps: Vec<Dependency> = Vec::new();
+            let dependencies: &Vec<JsonValue> = package["dependencies"].get().context("package has no dependencies")?;
+
+            for dependency in dependencies {
+                let dep_name: &String = dependency["name"].get().context("dependency has no name")?;
+                let is_dev = dependency["kind"].get::<String>().is_some_and(|kind| kind == "dev");
+                let is_local = object_field(dependency, "path").is_some();
+
+                if is_dev || !is_local || !workspace_names.contains(dep_name.as_str()) {
+                    continue;
+                }
+
+                // A dependency listed for several targets appears once per target.
+                if deps.iter().any(|dep| dep.name == *dep_name) {
+                    continue;
+                }
+
+                let requirement: &String = dependency["req"].get().context("dependency has no req")?;
+                deps.push(Dependency {
+                    name: dep_name.clone(),
+                    requirement: requirement.clone(),
+                });
+            }
+
+            let settings = Settings::parse(&package["metadata"])
+                .with_context(|| format!("read `[package.metadata.release]` of `{name}`"))?;
+
             Ok(Package {
                 name: name.clone(),
                 version: Version::parse(version)
@@ -479,6 +775,8 @@ fn workspace_packages(sh: &Shell) -> anyhow::Result<Vec<Package>> {
                     .unwrap_or(manifest_path)
                     .to_path_buf(),
                 publish,
+                deps,
+                settings,
             })
         })
         .collect()
@@ -743,6 +1041,182 @@ ironrdp-svc = { path = "../ironrdp-svc", version = "0.9" } # public
         }
     }
 
+    // oracle: spec Cargo Book, Specifying Dependencies §Caret, §Tilde and §Comparison requirements
+    #[rstest]
+    #[case::caret_two_components_before_1_0("^0.11", "0.11.3", Some(true))]
+    #[case::caret_two_components_breaking("^0.11", "0.12.0", Some(false))]
+    #[case::bare_three_components("0.3.0", "0.3.1", Some(true))]
+    #[case::caret_after_1_0("^1.2", "1.9.0", Some(true))]
+    #[case::caret_major("^1.2", "2.0.0", Some(false))]
+    #[case::caret_0_0("^0.0.3", "0.0.4", Some(false))]
+    #[case::tilde("~0.10.1", "0.10.9", Some(true))]
+    #[case::tilde_minor("~1.2.3", "1.3.0", Some(false))]
+    #[case::exact("=0.3.1", "0.3.2", Some(false))]
+    #[case::caret_major_zero("^0", "0.9.0", Some(true))]
+    #[case::caret_major_zero_reaching_1_0("^0", "1.0.0", Some(false))]
+    #[case::caret_0_0_two_components("^0.0", "0.1.0", Some(false))]
+    #[case::comparison(">=1", "2.0.0", Some(true))]
+    #[case::several_comparators("^0.1, <0.1.5", "0.1.2", Some(true))]
+    #[case::several_comparators_upper_bound("^0.1, <0.1.5", "0.1.5", Some(false))]
+    #[case::not_a_requirement("latest", "0.1.0", None)]
+    fn requirement_acceptance(#[case] requirement: &str, #[case] version: &str, #[case] expected: Option<bool>) {
+        assert_eq!(requirement_accepts(requirement, v(version)), expected);
+    }
+
+    // oracle: reference semver crate `Op::Exact` docs, where `=I.J` means `>=I.J.0, <I.(J+1).0`, the matching Cargo applies to requirements
+    #[rstest]
+    #[case::same_minor("=1.2", "1.2.5", Some(true))]
+    #[case::next_minor("=1.2", "1.3.0", Some(false))]
+    fn exact_requirement_with_two_components(
+        #[case] requirement: &str,
+        #[case] version: &str,
+        #[case] expected: Option<bool>,
+    ) {
+        assert_eq!(requirement_accepts(requirement, v(version)), expected);
+    }
+
+    // oracle: reference crates/ironrdp-core/CHANGELOG.md 0.2.1, a feature released as a patch before 1.0; spec Cargo Book, SemVer Compatibility for the rest
+    #[rstest]
+    #[case::patch(Change::Patch, "0.10.1", "0.10.2")]
+    #[case::feature_before_1_0(Change::Feature, "0.10.1", "0.10.2")]
+    #[case::feature_after_1_0(Change::Feature, "1.2.3", "1.3.0")]
+    #[case::breaking_before_1_0(Change::Breaking, "0.10.1", "0.11.0")]
+    #[case::breaking_after_1_0(Change::Breaking, "1.2.3", "2.0.0")]
+    fn bumped_versions(#[case] change: Change, #[case] from: &str, #[case] expected: &str) {
+        assert_eq!(v(from).bumped(change), v(expected));
+    }
+
+    fn package(name: &str, publish: bool, deps: &[&str]) -> Package {
+        Package {
+            name: name.to_owned(),
+            version: v("0.1.0"),
+            manifest_path: PathBuf::from(format!("crates/{name}/Cargo.toml")),
+            publish,
+            deps: deps
+                .iter()
+                .map(|dep| Dependency {
+                    name: (*dep).to_owned(),
+                    requirement: "^0.1".to_owned(),
+                })
+                .collect(),
+            settings: Settings::default(),
+        }
+    }
+
+    /// The held crates with their reasons.
+    fn held<'a>(statuses: &'a BTreeMap<&str, Status>) -> BTreeMap<&'a str, &'a str> {
+        statuses
+            .iter()
+            .filter_map(|(name, status)| match status {
+                Status::Held { reason } => Some((*name, reason.as_str())),
+                Status::Releasable { .. } => None,
+            })
+            .collect()
+    }
+
+    fn versions(entries: &[(&str, &str)]) -> BTreeMap<String, Version> {
+        entries
+            .iter()
+            .map(|(name, version)| ((*name).to_owned(), v(version)))
+            .collect()
+    }
+
+    /// crates.io holding exactly the given versions.
+    fn published(entries: &[(&str, &str)]) -> BTreeMap<String, BTreeSet<Version>> {
+        entries
+            .iter()
+            .map(|(name, version)| ((*name).to_owned(), BTreeSet::from([v(version)])))
+            .collect()
+    }
+
+    // oracle: spec crates.io trusted publishing, which cannot create a crate, and Cargo Book, Publishing, which needs every dependency on crates.io
+    #[test]
+    fn unpublished_crates_hold_their_dependants() {
+        let packages = [
+            package("ironrdp-agent", true, &["ironrdp-daemon"]),
+            package("ironrdp-daemon", true, &["ironrdp-pdu"]),
+            package("ironrdp-pdu", true, &[]),
+        ];
+        let released = versions(&[("ironrdp-agent", "0.1.0"), ("ironrdp-pdu", "0.1.0")]);
+        let on_crates_io = published(&[("ironrdp-agent", "0.1.0"), ("ironrdp-pdu", "0.1.0")]);
+
+        let order = topological_order(&packages);
+        let statuses = statuses(&order, &released, &on_crates_io);
+        let held = held(&statuses);
+
+        assert_eq!(
+            held.keys().copied().collect::<Vec<_>>(),
+            ["ironrdp-agent", "ironrdp-daemon"]
+        );
+        assert!(held["ironrdp-agent"].contains("`ironrdp-daemon`"));
+        assert!(held["ironrdp-daemon"].contains("not on crates.io"));
+        assert!(matches!(statuses["ironrdp-pdu"], Status::Releasable { .. }));
+    }
+
+    // oracle: mutant taking a release tag as proof of publication, or releasing a published crate whose history has no starting tag
+    #[test]
+    fn tag_and_publication_are_both_required() {
+        let packages = [
+            package("ironrdp-tagged", true, &[]),
+            package("ironrdp-published", true, &[]),
+        ];
+        let tags = versions(&[("ironrdp-tagged", "0.1.0")]);
+        let published = published(&[("ironrdp-published", "0.2.0")]);
+
+        let order = topological_order(&packages);
+        let statuses = statuses(&order, &tags, &published);
+        let held = held(&statuses);
+
+        assert_eq!(held.len(), 2);
+        // The tag to push is the one of the published version, where the next release's history starts.
+        assert!(held["ironrdp-published"].contains("`ironrdp-published-v0.2.0`"));
+        assert!(held["ironrdp-tagged"].contains("not on crates.io"));
+    }
+
+    // oracle: spec Cargo Book, Publishing §cargo publish, which rejects a dependency that is not on the registry
+    #[test]
+    fn dependency_on_an_unpublishable_crate_holds_the_dependant() {
+        let packages = [
+            package("ironrdp-a", true, &["ironrdp-internal"]),
+            package("ironrdp-internal", false, &[]),
+        ];
+        let released = versions(&[("ironrdp-a", "0.1.0")]);
+        let on_crates_io = published(&[("ironrdp-a", "0.1.0")]);
+
+        let order = topological_order(&packages);
+        let statuses = statuses(&order, &released, &on_crates_io);
+        let held = held(&statuses);
+
+        assert_eq!(held.keys().copied().collect::<Vec<_>>(), ["ironrdp-a"]);
+        assert!(held["ironrdp-a"].contains("`ironrdp-internal`"));
+    }
+
+    // oracle: spec Cargo Book, Publishing, where a dependency must be on crates.io before its dependants
+    #[test]
+    fn dependencies_come_first() {
+        let packages = [
+            package("ironrdp-session", true, &["ironrdp-svc", "ironrdp-pdu"]),
+            package("ironrdp-svc", true, &["ironrdp-pdu"]),
+            package("ironrdp-pdu", true, &[]),
+        ];
+
+        let order = topological_order(&packages);
+        let position = |name: &str| order.iter().position(|package| package.name == name);
+
+        assert_eq!(order.len(), packages.len());
+
+        for package in &packages {
+            for dep in &package.deps {
+                assert!(
+                    position(&dep.name) < position(&package.name),
+                    "`{}` comes before its dependency `{}`",
+                    package.name,
+                    dep.name
+                );
+            }
+        }
+    }
+
     fn svc_bump() -> Bump {
         Bump {
             name: "ironrdp-svc".to_owned(),
@@ -753,7 +1227,7 @@ ironrdp-svc = { path = "../ironrdp-svc", version = "0.9" } # public
         }
     }
 
-    // oracle: reference crates/ironrdp-svc/CHANGELOG.md, whose release headers release-plz renders from cliff.toml
+    // oracle: reference crates/ironrdp-svc/CHANGELOG.md, whose release headers are rendered from cliff.toml
     #[test]
     fn changelog_header_and_compare_link_take_the_required_version() {
         let changelog = "## [[0.9.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-svc-v0.9.0...ironrdp-svc-v0.9.1)] - 2026-10-26\n";

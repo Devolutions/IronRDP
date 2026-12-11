@@ -71,3 +71,7 @@ rstest.workspace = true
 
 [lints]
 workspace = true
+
+[package.metadata.release]
+# Each release gets a GitHub Release, to which release-binaries.yml attaches prebuilt binaries.
+github-release = true

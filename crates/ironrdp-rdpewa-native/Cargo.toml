@@ -27,3 +27,7 @@ windows = { version = "0.62", features = [
 
 [lints]
 workspace = true
+
+[package.metadata.release]
+# The publishing runner can only build for its own platform; CI verifies every target.
+no-verify = true

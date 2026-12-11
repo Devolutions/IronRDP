@@ -36,3 +36,7 @@ windows = { version = "0.62", features = ["Wdk_Foundation", "Wdk_Storage_FileSys
 
 [target.'cfg(windows)'.dev-dependencies]
 windows = { version = "0.62", features = ["Win32_System_Pipes"] }
+
+[package.metadata.release]
+# The publishing runner can only build for its own platform; CI verifies every target.
+no-verify = true
