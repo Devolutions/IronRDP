@@ -9,31 +9,11 @@ fn tile_from(sample: fn(usize, usize) -> i16) -> Vec<i16> {
     (0..TILE_LEN).map(|i| sample(i / TILE_SIDE, i % TILE_SIDE)).collect()
 }
 
-fn forward(tile: &[i16]) -> Vec<i16> {
-    let mut buffer = tile.to_vec();
+/// Runs `transform` on a copy of `input`, with the scratch buffer it needs.
+fn transformed(transform: fn(&mut [i16], &mut [i16]), input: &[i16]) -> Vec<i16> {
+    let mut buffer = input.to_vec();
     let mut temp = vec![0; TILE_LEN];
-    dwt_extrapolate::encode(&mut buffer, &mut temp);
-    buffer
-}
-
-fn inverse(coefficients: &[i16]) -> Vec<i16> {
-    let mut buffer = coefficients.to_vec();
-    let mut temp = vec![0; TILE_LEN];
-    dwt_extrapolate::decode(&mut buffer, &mut temp);
-    buffer
-}
-
-fn scalar_forward(tile: &[i16]) -> Vec<i16> {
-    let mut buffer = tile.to_vec();
-    let mut temp = vec![0; TILE_LEN];
-    scalar::encode(&mut buffer, &mut temp);
-    buffer
-}
-
-fn scalar_inverse(coefficients: &[i16]) -> Vec<i16> {
-    let mut buffer = coefficients.to_vec();
-    let mut temp = vec![0; TILE_LEN];
-    scalar::decode(&mut buffer, &mut temp);
+    transform(&mut buffer, &mut temp);
     buffer
 }
 
@@ -65,7 +45,10 @@ fn samples() -> impl Strategy<Value = Vec<i16>> {
 proptest! {
     #[test]
     fn forward_matches_the_scalar_transform(tile in samples()) {
-        prop_assert_eq!(forward(&tile), scalar_forward(&tile));
+        prop_assert_eq!(
+            transformed(dwt_extrapolate::encode, &tile),
+            transformed(scalar::encode, &tile)
+        );
     }
 }
 
@@ -74,7 +57,10 @@ proptest! {
 proptest! {
     #[test]
     fn inverse_matches_the_scalar_transform(coefficients in samples()) {
-        prop_assert_eq!(inverse(&coefficients), scalar_inverse(&coefficients));
+        prop_assert_eq!(
+            transformed(dwt_extrapolate::decode, &coefficients),
+            transformed(scalar::decode, &coefficients)
+        );
     }
 }
 
@@ -129,7 +115,10 @@ fn bright_last_row_and_column(row: usize, col: usize) -> i16 {
 fn forward_matches_the_scalar_transform_on_extreme_tiles(#[case] sample: fn(usize, usize) -> i16) {
     let tile = tile_from(sample);
 
-    assert_eq!(forward(&tile), scalar_forward(&tile));
+    assert_eq!(
+        transformed(dwt_extrapolate::encode, &tile),
+        transformed(scalar::encode, &tile)
+    );
 }
 
 // oracle: reference Devolutions/IronRDP@f98f51e82d73:crates/ironrdp-graphics/src/dwt_extrapolate.rs (the scalar inverse
@@ -147,7 +136,10 @@ fn forward_matches_the_scalar_transform_on_extreme_tiles(#[case] sample: fn(usiz
 fn inverse_matches_the_scalar_transform_on_extreme_coefficients(#[case] sample: fn(usize, usize) -> i16) {
     let coefficients = tile_from(sample);
 
-    assert_eq!(inverse(&coefficients), scalar_inverse(&coefficients));
+    assert_eq!(
+        transformed(dwt_extrapolate::decode, &coefficients),
+        transformed(scalar::decode, &coefficients)
+    );
 }
 
 /// The scalar reduce-extrapolate transform as it stood at Devolutions/IronRDP@f98f51e82d73, one sample at a time in

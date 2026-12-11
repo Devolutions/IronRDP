@@ -4,6 +4,8 @@
 //! the DWT uses boundary extrapolation instead of symmetric extension. This
 //! produces asymmetric subbands that avoid wraparound artifacts at tile edges.
 //!
+//! The method is specified in [MS-RDPEGFX] section [3.2.8.1.2.2], Reduce-Extrapolate Method.
+//!
 //! For a 64x64 tile with 3-level decomposition:
 //!
 //!   Level 1: HL1(31x33), LH1(33x31), HH1(31x31) — LL1(33x33) feeds level 2
@@ -12,6 +14,9 @@
 //!
 //! Buffer layout (4096 coefficients total):
 //!   [HL1:1023][LH1:1023][HH1:961][HL2:272][LH2:272][HH2:256][HL3:72][LH3:72][HH3:64][LL3:81]
+//!
+//! [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/
+//! [3.2.8.1.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/f6cbf151-d83e-4f7a-a290-809e376f7722
 
 use wide::{i16x8, i32x8};
 
@@ -250,20 +255,26 @@ fn decode_block<const N_L: usize, const N_H: usize>(buffer: &mut [i16], temp: &m
     }
 }
 
+/// Checks, when a row pass is compiled for a pair of band sizes, that the 8-lane loops can handle the pair.
+///
+/// The low-pass band holds one or two samples more than the high-pass band, as in the 33 and 31, 17 and 16, and 9 and 8
+/// splits of a 64-sample tile.
+const fn check_row_layout<const N_L: usize, const N_H: usize>() {
+    assert!(
+        N_L == N_H + 1 || N_L == N_H + 2,
+        "the low-pass band holds one or two samples more than the high-pass band"
+    );
+    assert!(
+        N_H + 1 + LANES <= ROW_SCRATCH,
+        "the 8-lane loops stay inside the scratch rows"
+    );
+}
+
 /// 1D inverse DWT on a contiguous row.
 ///
 /// Reconstructs `N_L + N_H` output samples from `N_L` low-pass and `N_H` high-pass coefficients.
 fn idwt_row<const N_L: usize, const N_H: usize>(low: &[i16], high: &[i16], dst: &mut [i16]) {
-    const {
-        assert!(
-            N_L == N_H + 1 || N_L == N_H + 2,
-            "the low-pass band holds one or two samples more than the high-pass band"
-        );
-        assert!(
-            N_H + 1 + LANES <= ROW_SCRATCH,
-            "the 8-lane loops stay inside the scratch rows"
-        );
-    };
+    const { check_row_layout::<N_L, N_H>() };
     debug_assert_eq!(dst.len(), N_L + N_H);
 
     let mut low_padded = [0i16; ROW_SCRATCH];
@@ -406,16 +417,7 @@ fn encode_block<const N_L: usize, const N_H: usize>(buffer: &mut [i16], temp: &m
 
 /// 1D forward DWT on a contiguous row: Splits `input` into `low` and `high`.
 fn dwt_row<const N_L: usize, const N_H: usize>(input: &[i16], low: &mut [i16], high: &mut [i16]) {
-    const {
-        assert!(
-            N_L == N_H + 1 || N_L == N_H + 2,
-            "the low-pass band holds one or two samples more than the high-pass band"
-        );
-        assert!(
-            N_H + 1 + LANES <= ROW_SCRATCH,
-            "the 8-lane loops stay inside the scratch rows"
-        );
-    };
+    const { check_row_layout::<N_L, N_H>() };
     let n = N_L + N_H;
     let input = &input[..n];
 
