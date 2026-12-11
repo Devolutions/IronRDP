@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
 use cef::{ImplBrowser as _, ImplBrowserHost as _};
+use ironrdp_keyboard_layout::{KeyDown, KeyLocation, KeyValue, Keyboard, Layout, LockKeys, Scancode};
+use ironrdp_pdu::input::fast_path::SynchronizeFlags;
 use ironrdp_server::{
     KeyboardEvent, MouseButton, MouseEvent, PenContact, PenContactFlags, PenEventPdu, PenFlags, TouchContact,
     TouchContactFlags, TouchEventPdu,
@@ -19,11 +21,26 @@ fn cef_flag(flag: cef::sys::cef_event_flags_t) -> u32 {
     u32::from_ne_bytes(flag.0.to_ne_bytes())
 }
 
+/// The client's keyboard, US English until the client names its layout.
+struct ClientKeyboard(Keyboard);
+
+impl Default for ClientKeyboard {
+    fn default() -> Self {
+        Self(Keyboard::new(Layout::find(US_ENGLISH, IBM_ENHANCED, 0)))
+    }
+}
+
+const US_ENGLISH: u32 = 0x0409;
+const IBM_ENHANCED: u32 = 4;
+
 #[derive(Default)]
 pub struct Input {
     pub modifiers: Modifiers,
+    /// Right Alt is held as AltGr, which Windows reports as Control and Alt as well.
+    alt_graph: bool,
+    keyboard: ClientKeyboard,
     position: Option<(i32, i32)>,
-    keys: BTreeMap<u16, (i32, cef::KeyEvent)>,
+    keys: BTreeMap<u16, (i32, cef::KeyboardInputEvent)>,
     buttons: BTreeMap<u8, i32>,
     touches: BTreeMap<u8, (i32, cef::TouchEvent)>,
     pens: BTreeMap<u8, (i32, cef::TouchEvent)>,
@@ -55,6 +72,18 @@ impl Input {
         if self.modifiers.meta {
             flags |= cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_COMMAND_DOWN);
         }
+        if self.alt_graph {
+            flags |= cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_CONTROL_DOWN)
+                | cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_ALT_DOWN)
+                | cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_ALTGR_DOWN);
+        }
+        let locks = self.keyboard.0.locks();
+        if locks.caps_lock {
+            flags |= cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_CAPS_LOCK_ON);
+        }
+        if locks.num_lock {
+            flags |= cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_NUM_LOCK_ON);
+        }
         for &button in self.buttons.keys() {
             flags |= cef_flag(match button {
                 0 => cef::sys::cef_event_flags_t::EVENTFLAG_LEFT_MOUSE_BUTTON,
@@ -65,15 +94,72 @@ impl Input {
         flags
     }
 
-    pub fn release_content(&mut self, engine: &Engine) {
-        for (scan, (id, mut event)) in std::mem::take(&mut self.keys) {
+    /// Uses the keyboard layout the client named, as `TS_UD_CS_CORE` carries it.
+    pub fn set_keyboard_layout(&mut self, id: u32, keyboard_type: u32, keyboard_subtype: u32) {
+        let layout = Layout::find(id, keyboard_type, keyboard_subtype);
+        tracing::info!(
+            requested = format_args!("{id:08X}"),
+            keyboard_type,
+            keyboard_subtype,
+            layout = format_args!("{:08X}", layout.id()),
+            name = layout.name(),
+            file = layout.file(),
+            "Keyboard layout"
+        );
+        let locks = self.keyboard.0.locks();
+        self.keyboard.0 = Keyboard::new(layout);
+        self.keyboard.0.synchronize(locks);
+        self.update_modifiers();
+    }
+
+    /// Forgets the keys the client holds, as when it disconnects.
+    pub fn forget_keys(&mut self) {
+        self.keyboard.0.release_all();
+        self.update_modifiers();
+    }
+
+    fn update_modifiers(&mut self) {
+        let modifiers = self.keyboard.0.modifiers();
+        self.modifiers = Modifiers {
+            ctrl: modifiers.control,
+            shift: modifiers.shift,
+            alt: modifiers.alt,
+            meta: modifiers.meta,
+        };
+        self.alt_graph = modifiers.alt_graph;
+    }
+
+    /// The modifiers browser shortcuts see: AltGr, or Control with Alt, types characters instead.
+    fn shortcut_modifiers(&self) -> Modifiers {
+        Modifiers {
+            ctrl: self.modifiers.ctrl && !self.modifiers.alt && !self.alt_graph,
+            ..self.modifiers
+        }
+    }
+
+    /// Whether the keys pressed now type their text: not with Control or Alt alone, nor Command.
+    fn typing(&self) -> bool {
+        !self.modifiers.meta && (self.alt_graph || self.modifiers.ctrl == self.modifiers.alt)
+    }
+
+    fn system_key(&self) -> bool {
+        Platform::current().is_alt_system_key(self.modifiers.alt && !self.modifiers.ctrl && !self.alt_graph)
+    }
+
+    /// Lifts the keys web content holds.
+    fn release_keys(&mut self, engine: &Engine) {
+        for (_, (id, mut event)) in std::mem::take(&mut self.keys) {
             event.type_ = cef::KeyEventType::KEYUP;
-            event.modifiers = 0;
-            event.is_system_key = i32::from(Platform::current().is_alt_system_key(scan & 0xff == 0x38));
+            event.modifiers &= location_flags();
+            event.is_system_key = 0;
             if let Some(host) = engine.browser(id).and_then(|browser| browser.host()) {
-                host.send_key_event(Some(&event));
+                host.send_keyboard_event(Some(&event));
             }
         }
+    }
+
+    pub fn release_content(&mut self, engine: &Engine) {
+        self.release_keys(engine);
         for (button, id) in std::mem::take(&mut self.buttons) {
             if let Some(host) = engine.browser(id).and_then(|browser| browser.host()) {
                 host.send_mouse_click_event(Some(&self.mouse_event()), cef_button(button), 1, 1);
@@ -101,61 +187,62 @@ impl Input {
                 if !model.text_utf16(unit)
                     && let Some(host) = engine.browser(model.active_id()).and_then(|browser| browser.host())
                 {
-                    host.send_key_event(Some(&cef::KeyEvent {
-                        type_: cef::KeyEventType::CHAR,
-                        character: unit,
-                        unmodified_character: unit,
-                        windows_key_code: i32::from(unit),
-                        modifiers: self.flags(),
-                        ..Default::default()
-                    }));
+                    let mut event = character_event(unit, &cef::KeyboardInputEvent::default());
+                    event.windows_key_code = i32::from(unit);
+                    event.modifiers = self.flags();
+                    host.send_keyboard_event(Some(&event));
                 }
                 None
             }
-            KeyboardEvent::UnicodeReleased(_) | KeyboardEvent::Synchronize(_) => None,
-            KeyboardEvent::Pressed { code, extended } => self.scancode(model, engine, code, extended, true),
-            KeyboardEvent::Released { code, extended } => self.scancode(model, engine, code, extended, false),
+            KeyboardEvent::UnicodeReleased(_) => None,
+            KeyboardEvent::Synchronize(flags) => {
+                self.release_keys(engine);
+                self.keyboard.0.synchronize(LockKeys {
+                    caps_lock: flags.contains(SynchronizeFlags::CAPS_LOCK),
+                    num_lock: flags.contains(SynchronizeFlags::NUM_LOCK),
+                    scroll_lock: flags.contains(SynchronizeFlags::SCROLL_LOCK),
+                    kana_lock: flags.contains(SynchronizeFlags::KANA_LOCK),
+                });
+                self.update_modifiers();
+                None
+            }
+            KeyboardEvent::Pressed { code, extended } => self.key_down(model, engine, Scancode::new(code, extended)),
+            KeyboardEvent::Released { code, extended } => {
+                self.key_up(engine, Scancode::new(code, extended));
+                None
+            }
         }
     }
 
-    fn scancode(
-        &mut self,
-        model: &mut Model,
-        engine: &Engine,
-        code: u8,
-        extended: bool,
-        pressed: bool,
-    ) -> Option<Action> {
-        match code {
-            0x1d => self.modifiers.ctrl = pressed,
-            0x2a | 0x36 => self.modifiers.shift = pressed,
-            0x38 => self.modifiers.alt = pressed,
-            0x5b | 0x5c => self.modifiers.meta = pressed,
-            _ => {}
+    fn key_up(&mut self, engine: &Engine, scancode: Scancode) {
+        let up = self.keyboard.0.release(scancode);
+        self.update_modifiers();
+        let Some((tab, mut event)) = self.keys.remove(&scancode.prefixed()) else {
+            return;
+        };
+        event.type_ = cef::KeyEventType::KEYUP;
+        event.modifiers = self.flags() | (event.modifiers & location_flags());
+        // Windows reports the release of Alt itself as a system key, too, but not that of AltGr.
+        let altgr = self.keyboard.0.layout().has_altgr();
+        let alt = up.is_some_and(|up| up.virtual_key == VK_MENU && !(altgr && up.location == KeyLocation::Right));
+        event.is_system_key = i32::from(self.system_key() || Platform::current().is_alt_system_key(alt));
+        if let Some(host) = engine.browser(tab).and_then(|browser| browser.host()) {
+            host.send_keyboard_event(Some(&event));
         }
-        let scan = u16::from(code) | if extended { 0x100 } else { 0 };
-        if !pressed {
-            if let Some((tab, mut event)) = self.keys.remove(&scan) {
-                event.type_ = cef::KeyEventType::KEYUP;
-                event.modifiers = self.flags();
-                event.is_system_key =
-                    i32::from(Platform::current().is_alt_system_key(self.modifiers.alt || code == 0x38));
-                if let Some(host) = engine.browser(tab).and_then(|browser| browser.host()) {
-                    host.send_key_event(Some(&event));
-                }
-            }
-            return None;
-        }
-        let Some((virtual_key, native, character, key)) = mapping(code, self.modifiers.shift) else {
-            tracing::warn!(code, extended, "Unsupported keyboard scancode");
+    }
+
+    fn key_down(&mut self, model: &mut Model, engine: &Engine, scancode: Scancode) -> Option<Action> {
+        let Some(down) = self.keyboard.0.press(scancode) else {
+            tracing::warn!(
+                code = scancode.code,
+                extended = scancode.extended,
+                "Unsupported keyboard scancode"
+            );
             return None;
         };
-        let Some(native) = Platform::current().native_key_code(code, extended, native) else {
-            tracing::warn!(code, extended, "Unsupported platform keyboard scancode");
-            return None;
-        };
-        if let Some(key) = key {
-            match model.key(key, self.modifiers) {
+        self.update_modifiers();
+        if let Some(key) = model_key(&down) {
+            match model.key(key, self.shortcut_modifiers()) {
                 KeyResult::Action(action) => {
                     self.release_content(engine);
                     return Some(action);
@@ -171,51 +258,38 @@ impl Input {
             }
         }
         if model.address_focused() {
-            if character != 0 && !self.modifiers.ctrl && !self.modifiers.alt && !self.modifiers.meta {
-                model.text_utf16(character);
+            if self.typing() {
+                for &unit in down.text.as_slice().iter().filter(|&&unit| unit >= 0x20) {
+                    model.text_utf16(unit);
+                }
             }
             return None;
         }
         let tab = model.active_id();
-        if let Some(host) = engine.browser(tab).and_then(|browser| browser.host()) {
-            let mut modifiers = self.flags();
-            // UNTESTED: Consecutive RDP key-downs must retain CEF's repeat flag for web pages.
-            // The agent inserts a key-up between repeated presses, so check this with a raw-repeat RDP client when changing input.
-            if self.keys.contains_key(&scan) {
-                modifiers |= cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_IS_REPEAT);
-            }
-            let event = cef::KeyEvent {
-                type_: cef::KeyEventType::RAWKEYDOWN,
-                windows_key_code: virtual_key,
-                native_key_code: native,
-                character,
-                unmodified_character: character,
-                modifiers,
-                is_system_key: i32::from(Platform::current().is_alt_system_key(self.modifiers.alt)),
-                ..Default::default()
-            };
-            host.send_key_event(Some(&event));
-            self.keys.insert(scan, (tab, event.clone()));
-            // macOS Chromium binds editing commands to Command, but RDP clients send Control.
-            #[cfg(target_os = "macos")]
-            if self.modifiers.ctrl && !self.modifiers.alt && !self.modifiers.meta {
-                use cef::{ImplBrowser as _, ImplFrame as _};
+        let host = engine.browser(tab).and_then(|browser| browser.host())?;
+        // UNTESTED: Consecutive RDP key-downs must retain CEF's repeat flag for web pages.
+        // The agent inserts a key-up between repeated presses, so check this with a raw-repeat RDP client when changing input.
+        let altgr = self.keyboard.0.layout().has_altgr();
+        let events = key_events(&down, scancode, altgr, self.flags(), self.system_key(), self.typing());
+        for event in &events {
+            host.send_keyboard_event(Some(event));
+        }
+        if let Some(first) = events.into_iter().next() {
+            self.keys.insert(scancode.prefixed(), (tab, first));
+        }
+        // macOS Chromium binds editing commands to Command, but RDP clients send Control.
+        #[cfg(target_os = "macos")]
+        if self.shortcut_modifiers().ctrl && !self.modifiers.meta {
+            use cef::{ImplBrowser as _, ImplFrame as _};
 
-                if let Some(frame) = engine.browser(tab).and_then(|browser| browser.focused_frame()) {
-                    match code {
-                        0x1e => frame.select_all(),
-                        0x2d => frame.cut(),
-                        0x2e => frame.copy(),
-                        0x2f => frame.paste(),
-                        _ => {}
-                    }
+            if let Some(frame) = engine.browser(tab).and_then(|browser| browser.focused_frame()) {
+                match down.virtual_key {
+                    b'A' => frame.select_all(),
+                    b'X' => frame.cut(),
+                    b'C' => frame.copy(),
+                    b'V' => frame.paste(),
+                    _ => {}
                 }
-            }
-            if character != 0 && !self.modifiers.ctrl && !self.modifiers.alt && !self.modifiers.meta {
-                let mut event = event;
-                event.type_ = cef::KeyEventType::CHAR;
-                event.windows_key_code = Platform::current().character_key_code(event.windows_key_code, character);
-                host.send_key_event(Some(&event));
             }
         }
         None
@@ -612,122 +686,375 @@ fn cef_button(index: u8) -> cef::MouseButtonType {
     }
 }
 
-fn mapping(code: u8, shift: bool) -> Option<(i32, i32, u16, Option<Key>)> {
-    let special = match code {
-        0x01 => Some((27, 53, 27, Key::Escape)),
-        0x0e => Some((8, 51, 8, Key::Backspace)),
-        0x0f => Some((9, 48, 9, Key::Tab)),
-        0x1c => Some((13, 36, 13, Key::Enter)),
-        0x47 => Some((36, 115, 0, Key::Home)),
-        0x4f => Some((35, 119, 0, Key::End)),
-        0x4b => Some((37, 123, 0, Key::Left)),
-        0x4d => Some((39, 124, 0, Key::Right)),
-        0x53 => Some((46, 117, 0, Key::Delete)),
-        0x3f => Some((116, 96, 0, Key::F5)),
-        _ => None,
+const VK_MENU: u8 = 0x12;
+const VK_F1: u8 = 0x70;
+
+fn dom_key(key: cef::sys::cef_dom_key_t) -> u32 {
+    u32::try_from(cef::DomKey::from(key).get_raw()).unwrap_or(0)
+}
+
+fn location_flags() -> u32 {
+    cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_IS_LEFT)
+        | cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_IS_RIGHT)
+        | cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_IS_KEY_PAD)
+}
+
+/// The events a key going down sends: the key itself, then one character event per UTF-16 unit it types, as Windows
+/// posts `WM_CHAR` messages.
+///
+/// `altgr` says whether the layout's right Alt is AltGr.
+fn key_events(
+    down: &KeyDown,
+    scancode: Scancode,
+    altgr: bool,
+    flags: u32,
+    system: bool,
+    typing: bool,
+) -> Vec<cef::KeyboardInputEvent> {
+    let location = match down.location {
+        KeyLocation::Left => cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_IS_LEFT),
+        KeyLocation::Right => cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_IS_RIGHT),
+        KeyLocation::Numpad => cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_IS_KEY_PAD),
+        KeyLocation::Standard => 0,
     };
-    if let Some((vk, native, ch, key)) = special {
-        return Some((vk, native, ch, Some(key)));
-    }
-    let (vk, native) = match code {
-        0x1d => (17, 59),
-        0x2a => (16, 56),
-        0x36 => (16, 60),
-        0x38 => (18, 58),
-        0x5b | 0x5c => (91, 55),
-        0x48 => (38, 126),
-        0x50 => (40, 125),
-        0x49 => (33, 116),
-        0x51 => (34, 121),
-        0x52 => (45, 114),
-        0x3b => (112, 122),
-        0x3c => (113, 120),
-        0x3d => (114, 99),
-        0x3e => (115, 118),
-        0x40 => (117, 97),
-        0x41 => (118, 98),
-        0x42 => (119, 100),
-        0x43 => (120, 101),
-        0x44 => (121, 109),
-        0x57 => (122, 103),
-        0x58 => (123, 111),
-        _ => (0, 0),
+    let repeat = if down.repeat {
+        cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_IS_REPEAT)
+    } else {
+        0
     };
-    if vk != 0 {
-        return Some((vk, native, 0, None));
+    let mut key = cef::KeyboardInputEvent {
+        type_: cef::KeyEventType::RAWKEYDOWN,
+        modifiers: flags | location | repeat,
+        dom_code: scancode.usb_usage().unwrap_or(0),
+        dom_key: key_value(down, altgr),
+        windows_key_code: i32::from(down.virtual_key),
+        is_system_key: i32::from(system),
+        ..Default::default()
+    };
+    // Text in a key-down event is metadata pages never see; give what the key stands for, as Blink's `key` does.
+    if let KeyValue::Text(text) = down.key
+        && let [first, rest @ ..] = text.as_slice()
+        && rest.len() < 3
+    {
+        key.unmodified_text[0] = *first;
+        for (slot, unit) in key.unmodified_text.iter_mut().skip(1).zip(rest) {
+            *slot = *unit;
+        }
     }
-    let (plain, upper, native) = match code {
-        0x1e => ('a', 'A', 0),
-        0x30 => ('b', 'B', 11),
-        0x2e => ('c', 'C', 8),
-        0x20 => ('d', 'D', 2),
-        0x12 => ('e', 'E', 14),
-        0x21 => ('f', 'F', 3),
-        0x22 => ('g', 'G', 5),
-        0x23 => ('h', 'H', 4),
-        0x17 => ('i', 'I', 34),
-        0x24 => ('j', 'J', 38),
-        0x25 => ('k', 'K', 40),
-        0x26 => ('l', 'L', 37),
-        0x32 => ('m', 'M', 46),
-        0x31 => ('n', 'N', 45),
-        0x18 => ('o', 'O', 31),
-        0x19 => ('p', 'P', 35),
-        0x10 => ('q', 'Q', 12),
-        0x13 => ('r', 'R', 15),
-        0x1f => ('s', 'S', 1),
-        0x14 => ('t', 'T', 17),
-        0x16 => ('u', 'U', 32),
-        0x2f => ('v', 'V', 9),
-        0x11 => ('w', 'W', 13),
-        0x2d => ('x', 'X', 7),
-        0x15 => ('y', 'Y', 16),
-        0x2c => ('z', 'Z', 6),
-        0x02 => ('1', '!', 18),
-        0x03 => ('2', '@', 19),
-        0x04 => ('3', '#', 20),
-        0x05 => ('4', '$', 21),
-        0x06 => ('5', '%', 23),
-        0x07 => ('6', '^', 22),
-        0x08 => ('7', '&', 26),
-        0x09 => ('8', '*', 28),
-        0x0a => ('9', '(', 25),
-        0x0b => ('0', ')', 29),
-        0x39 => (' ', ' ', 49),
-        0x0c => ('-', '_', 27),
-        0x0d => ('=', '+', 24),
-        0x1a => ('[', '{', 33),
-        0x1b => (']', '}', 30),
-        0x27 => (';', ':', 41),
-        0x28 => ('\'', '"', 39),
-        0x29 => ('`', '~', 50),
-        0x2b => ('\\', '|', 42),
-        0x33 => (',', '<', 43),
-        0x34 => ('.', '>', 47),
-        0x35 => ('/', '?', 44),
+    let mut events = vec![key.clone()];
+    if typing {
+        events.extend(down.text.as_slice().iter().map(|&unit| character_event(unit, &key)));
+    }
+    events
+}
+
+/// A character event for one UTF-16 unit, carrying the key event's identity; its DOM key is the character typed, as
+/// for a Windows `WM_CHAR`, or the key's for a control character or a surrogate half.
+fn character_event(unit: u16, key: &cef::KeyboardInputEvent) -> cef::KeyboardInputEvent {
+    let character = unicode_key(u32::from(unit));
+    cef::KeyboardInputEvent {
+        type_: cef::KeyEventType::CHAR,
+        text: [unit, 0, 0, 0],
+        unmodified_text: [unit, 0, 0, 0],
+        dom_key: if character == 0 { key.dom_key } else { character },
+        ..key.clone()
+    }
+}
+
+fn unicode_key(scalar: u32) -> u32 {
+    match char::from_u32(scalar) {
+        Some(character) if !character.is_control() => {
+            dom_key(cef::sys::cef_dom_key_t::CEF_DOM_KEY_UNICODE_FLAG) | scalar
+        }
+        _ => 0,
+    }
+}
+
+/// The DOM `key` value: a named key for the keys Chromium names on Windows, else the character the key stands for.
+fn key_value(down: &KeyDown, altgr: bool) -> u32 {
+    if let Some(offset) = down.virtual_key.checked_sub(VK_F1).filter(|&offset| offset < 24) {
+        return dom_key(cef::sys::cef_dom_key_t::CEF_DOM_KEY_F1) + u32::from(offset);
+    }
+    if down.virtual_key == VK_MENU && altgr && down.location == KeyLocation::Right {
+        return dom_key(cef::sys::cef_dom_key_t::CEF_DOM_KEY_ALT_GRAPH);
+    }
+    if let Some(named) = named_key(down.virtual_key) {
+        return dom_key(named);
+    }
+    match down.key {
+        KeyValue::Dead(spacing) => dom_key(cef::sys::cef_dom_key_t::CEF_DOM_KEY_DEAD_FLAG) | u32::from(spacing),
+        KeyValue::Text(text) => {
+            let mut characters = text.chars();
+            match (characters.next(), characters.next()) {
+                (Some(character), None) => unicode_key(u32::from(character)),
+                _ => dom_key(cef::sys::cef_dom_key_t::CEF_DOM_KEY_UNIDENTIFIED),
+            }
+        }
+        KeyValue::None => dom_key(cef::sys::cef_dom_key_t::CEF_DOM_KEY_UNIDENTIFIED),
+    }
+}
+
+/// The named key of a virtual key, after Chromium's `NonPrintableKeyboardCodeToDomKey`.
+fn named_key(virtual_key: u8) -> Option<cef::sys::cef_dom_key_t> {
+    use cef::sys::cef_dom_key_t as K;
+
+    Some(match virtual_key {
+        0x03 => K::CEF_DOM_KEY_CANCEL,
+        0x08 => K::CEF_DOM_KEY_BACKSPACE,
+        0x09 => K::CEF_DOM_KEY_TAB,
+        0x0C => K::CEF_DOM_KEY_CLEAR,
+        0x0D => K::CEF_DOM_KEY_ENTER,
+        0x10 => K::CEF_DOM_KEY_SHIFT,
+        0x11 => K::CEF_DOM_KEY_CONTROL,
+        VK_MENU => K::CEF_DOM_KEY_ALT,
+        0x13 => K::CEF_DOM_KEY_PAUSE,
+        0x14 => K::CEF_DOM_KEY_CAPS_LOCK,
+        0x15 => K::CEF_DOM_KEY_KANA_MODE,
+        0x19 => K::CEF_DOM_KEY_KANJI_MODE,
+        0x1B => K::CEF_DOM_KEY_ESCAPE,
+        0x1C => K::CEF_DOM_KEY_CONVERT,
+        0x1D => K::CEF_DOM_KEY_NON_CONVERT,
+        0x21 => K::CEF_DOM_KEY_PAGE_UP,
+        0x22 => K::CEF_DOM_KEY_PAGE_DOWN,
+        0x23 => K::CEF_DOM_KEY_END,
+        0x24 => K::CEF_DOM_KEY_HOME,
+        0x25 => K::CEF_DOM_KEY_ARROW_LEFT,
+        0x26 => K::CEF_DOM_KEY_ARROW_UP,
+        0x27 => K::CEF_DOM_KEY_ARROW_RIGHT,
+        0x28 => K::CEF_DOM_KEY_ARROW_DOWN,
+        0x29 => K::CEF_DOM_KEY_SELECT,
+        0x2A => K::CEF_DOM_KEY_PRINT,
+        0x2B => K::CEF_DOM_KEY_EXECUTE,
+        0x2C => K::CEF_DOM_KEY_PRINT_SCREEN,
+        0x2D => K::CEF_DOM_KEY_INSERT,
+        0x2E => K::CEF_DOM_KEY_DEL,
+        0x2F => K::CEF_DOM_KEY_HELP,
+        0x5B | 0x5C => K::CEF_DOM_KEY_META,
+        0x5D => K::CEF_DOM_KEY_CONTEXT_MENU,
+        0x5F => K::CEF_DOM_KEY_STANDBY,
+        0x90 => K::CEF_DOM_KEY_NUM_LOCK,
+        0x91 => K::CEF_DOM_KEY_SCROLL_LOCK,
+        0xA6 => K::CEF_DOM_KEY_BROWSER_BACK,
+        0xA7 => K::CEF_DOM_KEY_BROWSER_FORWARD,
+        0xA8 => K::CEF_DOM_KEY_BROWSER_REFRESH,
+        0xA9 => K::CEF_DOM_KEY_BROWSER_STOP,
+        0xAA => K::CEF_DOM_KEY_BROWSER_SEARCH,
+        0xAB => K::CEF_DOM_KEY_BROWSER_FAVORITES,
+        0xAC => K::CEF_DOM_KEY_BROWSER_HOME,
+        0xAD => K::CEF_DOM_KEY_AUDIO_VOLUME_MUTE,
+        0xAE => K::CEF_DOM_KEY_AUDIO_VOLUME_DOWN,
+        0xAF => K::CEF_DOM_KEY_AUDIO_VOLUME_UP,
+        0xB0 => K::CEF_DOM_KEY_MEDIA_TRACK_NEXT,
+        0xB1 => K::CEF_DOM_KEY_MEDIA_TRACK_PREVIOUS,
+        0xB2 => K::CEF_DOM_KEY_MEDIA_STOP,
+        0xB3 => K::CEF_DOM_KEY_MEDIA_PLAY_PAUSE,
+        0xB4 => K::CEF_DOM_KEY_LAUNCH_MAIL,
+        0xB5 => K::CEF_DOM_KEY_LAUNCH_MEDIA_PLAYER,
+        0xB6 => K::CEF_DOM_KEY_LAUNCH_MY_COMPUTER,
+        0xB7 => K::CEF_DOM_KEY_LAUNCH_CALCULATOR,
+        0xE5 => K::CEF_DOM_KEY_PROCESS,
+        0xF0 => K::CEF_DOM_KEY_ALPHANUMERIC,
+        0xF1 => K::CEF_DOM_KEY_KATAKANA,
+        0xF2 => K::CEF_DOM_KEY_HIRAGANA,
+        0xF3 | 0xF4 => K::CEF_DOM_KEY_ZENKAKU_HANKAKU,
+        0xF5 => K::CEF_DOM_KEY_ROMAJI,
+        0xF6 => K::CEF_DOM_KEY_ATTN,
+        0xF7 => K::CEF_DOM_KEY_CR_SEL,
+        0xF8 => K::CEF_DOM_KEY_EX_SEL,
+        0xF9 => K::CEF_DOM_KEY_ERASE_EOF,
+        0xFA => K::CEF_DOM_KEY_PLAY,
+        0xFB => K::CEF_DOM_KEY_ZOOM_TOGGLE,
         _ => return None,
-    };
-    let character = if shift { upper } else { plain };
-    let virtual_key = match code {
-        0x0c => 0xbd,
-        0x0d => 0xbb,
-        0x1a => 0xdb,
-        0x1b => 0xdd,
-        0x27 => 0xba,
-        0x28 => 0xde,
-        0x29 => 0xc0,
-        0x2b => 0xdc,
-        0x33 => 0xbc,
-        0x34 => 0xbe,
-        0x35 => 0xbf,
-        _ => i32::try_from(u32::from(plain.to_ascii_uppercase())).expect("ASCII key"),
-    };
-    Some((virtual_key, native, character as u16, Some(Key::Character(plain))))
+    })
+}
+
+/// The key the browser's own shortcuts and address editing see, by virtual key so that shortcuts follow the letters
+/// printed on the client's keys, as Windows accelerators do.
+fn model_key(down: &KeyDown) -> Option<Key> {
+    Some(match down.virtual_key {
+        0x08 => Key::Backspace,
+        0x09 => Key::Tab,
+        0x0D => Key::Enter,
+        0x1B => Key::Escape,
+        0x23 => Key::End,
+        0x24 => Key::Home,
+        0x25 => Key::Left,
+        0x27 => Key::Right,
+        0x2E => Key::Delete,
+        0x74 => Key::F5,
+        vk @ (b'0'..=b'9' | b'A'..=b'Z') => Key::Character(char::from(vk.to_ascii_lowercase())),
+        0x60 => Key::Character('0'),
+        0x6B => Key::Character('+'),
+        0x6D | 0xBD => Key::Character('-'),
+        0xBB => Key::Character('='),
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const FRENCH: u32 = 0x040C;
+
+    /// Presses a key on `input`'s keyboard and returns the events web content would get.
+    fn press(input: &mut Input, code: u8, extended: bool) -> Vec<cef::KeyboardInputEvent> {
+        let scancode = Scancode::new(code, extended);
+        let down = input.keyboard.0.press(scancode).expect("a key of the layout");
+        input.update_modifiers();
+        let altgr = input.keyboard.0.layout().has_altgr();
+        key_events(
+            &down,
+            scancode,
+            altgr,
+            input.flags(),
+            input.system_key(),
+            input.typing(),
+        )
+    }
+
+    fn release(input: &mut Input, code: u8, extended: bool) {
+        input.keyboard.0.release(Scancode::new(code, extended));
+        input.update_modifiers();
+    }
+
+    fn summary(events: &[cef::KeyboardInputEvent]) -> Vec<(cef::KeyEventType, u32, u32, i32, u16)> {
+        events
+            .iter()
+            .map(|event| {
+                (
+                    event.type_,
+                    event.dom_code,
+                    event.dom_key,
+                    event.windows_key_code,
+                    event.text[0],
+                )
+            })
+            .collect()
+    }
+
+    fn character(value: char) -> u32 {
+        dom_key(cef::sys::cef_dom_key_t::CEF_DOM_KEY_UNICODE_FLAG) | u32::from(value)
+    }
+
+    #[test]
+    fn french_keys_report_azerty_codes_keys_and_text() {
+        // oracle: spec UI Events KeyboardEvent code Values §3.1.1 (code names the US position) and key Values §2,
+        // with Microsoft's kbdfr.dll layout for the characters and virtual keys.
+        let mut input = Input::default();
+        input.set_keyboard_layout(FRENCH, 4, 0);
+
+        // The key at US Q types "a": code KeyQ (USB 0x070014), key "a", keyCode VK_A.
+        let raw = cef::KeyEventType::RAWKEYDOWN;
+        let char_ = cef::KeyEventType::CHAR;
+        assert_eq!(
+            summary(&press(&mut input, 0x10, false)),
+            [
+                (raw, 0x07_0014, character('a'), 0x41, 0),
+                (char_, 0x07_0014, character('a'), 0x41, 0x61)
+            ]
+        );
+        release(&mut input, 0x10, false);
+
+        // Control+A stands for "a" and types nothing pages see.
+        press(&mut input, 0x1D, false);
+        let control_a = press(&mut input, 0x10, false);
+        assert_eq!(summary(&control_a), [(raw, 0x07_0014, character('a'), 0x41, 0)]);
+        assert_ne!(
+            control_a[0].modifiers & cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_CONTROL_DOWN),
+            0
+        );
+        assert!(input.shortcut_modifiers().ctrl);
+        release(&mut input, 0x10, false);
+        release(&mut input, 0x1D, false);
+        // mutant: typing with Control held sends a CHAR U+0001 after the key-down
+    }
+
+    #[test]
+    fn french_altgr_and_dead_keys_type_composed_characters() {
+        // oracle: Microsoft kbdfr.dll: AltGr+0 is "@" and ^ then e composes "ê"; Windows reports AltGr as Control
+        // and Alt (Chromium's kAltGrKey distinguishes it), and a dead key's DOM key is Dead with its character.
+        let mut input = Input::default();
+        input.set_keyboard_layout(FRENCH, 4, 0);
+
+        let alt_graph = press(&mut input, 0x38, true);
+        assert_eq!(
+            alt_graph[0].dom_key,
+            dom_key(cef::sys::cef_dom_key_t::CEF_DOM_KEY_ALT_GRAPH)
+        );
+        let at = press(&mut input, 0x0B, false);
+        assert_eq!(at.len(), 2);
+        assert_eq!((at[1].type_, at[1].text[0]), (cef::KeyEventType::CHAR, u16::from(b'@')));
+        let altgr_flags = cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_CONTROL_DOWN)
+            | cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_ALT_DOWN)
+            | cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_ALTGR_DOWN);
+        assert_eq!(at[1].modifiers & altgr_flags, altgr_flags);
+        // Browser shortcuts do not take AltGr for Control.
+        assert!(!input.shortcut_modifiers().ctrl);
+        assert_eq!(at[1].is_system_key, 0);
+        release(&mut input, 0x0B, false);
+        release(&mut input, 0x38, true);
+
+        let circumflex = press(&mut input, 0x1A, false);
+        assert_eq!(
+            summary(&circumflex),
+            [(
+                cef::KeyEventType::RAWKEYDOWN,
+                0x07_002F,
+                dom_key(cef::sys::cef_dom_key_t::CEF_DOM_KEY_DEAD_FLAG) | u32::from('^'),
+                0xDD,
+                0
+            )]
+        );
+        release(&mut input, 0x1A, false);
+        let e = press(&mut input, 0x12, false);
+        assert_eq!(e.last().map(|event| event.text[0]), Some(0xEA));
+        // mutant: dropping the CHAR events leaves the composed character untyped
+    }
+
+    #[test]
+    fn keypad_and_named_keys_follow_num_lock() {
+        // oracle: Chromium's NonPrintableKeyboardCodeToDomKey and Windows' keypad: Num Lock turns keypad 7 into
+        // VK_NUMPAD7 typing "7"; without it the key is Home.
+        let mut input = Input::default();
+        let home = press(&mut input, 0x47, false);
+        assert_eq!(
+            summary(&home),
+            [(
+                cef::KeyEventType::RAWKEYDOWN,
+                0x07_005F,
+                dom_key(cef::sys::cef_dom_key_t::CEF_DOM_KEY_HOME),
+                0x24,
+                0
+            )]
+        );
+        assert_ne!(
+            home[0].modifiers & cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_IS_KEY_PAD),
+            0
+        );
+        release(&mut input, 0x47, false);
+
+        input.keyboard.0.synchronize(LockKeys {
+            num_lock: true,
+            ..LockKeys::default()
+        });
+        let seven = press(&mut input, 0x47, false);
+        assert_eq!(summary(&seven)[0].2, character('7'));
+        assert_eq!(seven[0].windows_key_code, 0x67);
+        assert_ne!(
+            seven[0].modifiers & cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_NUM_LOCK_ON),
+            0
+        );
+        release(&mut input, 0x47, false);
+
+        let f5 = press(&mut input, 0x3F, false);
+        assert_eq!(f5[0].dom_key, dom_key(cef::sys::cef_dom_key_t::CEF_DOM_KEY_F1) + 4);
+        assert_eq!(
+            model_key(&input.keyboard.0.press(Scancode::new(0x3F, false)).unwrap()),
+            Some(Key::F5)
+        );
+        // mutant: an off-by-one F-key offset reports F4 or F6 here
+    }
 
     #[test]
     fn content_touch_lifecycle_maps_geometry_orientation_and_pressure() {

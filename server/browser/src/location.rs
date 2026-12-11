@@ -12,6 +12,8 @@ pub(crate) struct SessionViewConfig {
     pub base_zoom: f64,
     /// The client's desktop scale factor in percent, as it sent it.
     pub desktop_scale_factor: Option<u32>,
+    /// The client's keyboard layout, type and subtype (`TS_UD_CS_CORE`).
+    pub keyboard: (u32, u32, u32),
 }
 
 impl SessionViewConfig {

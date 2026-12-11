@@ -12,7 +12,7 @@ use ironrdp_client::output_channel::output_channel;
 use ironrdp_client::rdp::{RdpClient, RdpInputEvent, RdpInputSender, RdpOutputEvent};
 use ironrdp_core::impl_as_any;
 use ironrdp_dvc::{DvcClientProcessor, DvcMessage, DvcProcessor};
-use ironrdp_pdu::input::fast_path::FastPathInputEvent;
+use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
 use ironrdp_pdu::input::mouse::{MousePdu, PointerFlags};
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp_pdu::{PduResult, pdu_other_err};
@@ -671,6 +671,33 @@ fn build_make_credential_ctap(rp_id: &str, aaguid: &[u8; 16]) -> RdpewaResult<Ve
     Ok(out)
 }
 
+const FRENCH_LAYOUT: u32 = 0x040C;
+
+/// Scancodes typed on the French layout, with whether each is extended and pressed: a, Shift+a, AltGr+à (@), the ^
+/// dead key then e (ê), Control+a, then Enter, which ends the page's record.
+const FRENCH_KEYS: [(u8, bool, bool); 20] = [
+    (0x10, false, true),
+    (0x10, false, false),
+    (0x2A, false, true),
+    (0x10, false, true),
+    (0x10, false, false),
+    (0x2A, false, false),
+    (0x38, true, true),
+    (0x0B, false, true),
+    (0x0B, false, false),
+    (0x38, true, false),
+    (0x1A, false, true),
+    (0x1A, false, false),
+    (0x12, false, true),
+    (0x12, false, false),
+    (0x1D, false, true),
+    (0x10, false, true),
+    (0x10, false, false),
+    (0x1D, false, false),
+    (0x1C, false, true),
+    (0x1C, false, false),
+];
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -725,6 +752,8 @@ async fn main() -> anyhow::Result<()> {
         .with_client_dir("C:\\")
         .with_platform(MajorPlatformType::WINDOWS)
         .with_client_name("fixture")
+        // French (AZERTY): the page checks the keys and characters the browser derives from scancodes.
+        .with_keyboard_layout(FRENCH_LAYOUT)
         .with_certificate_validation(ironrdp_tls::CertificateValidation::Strict)
         .with_certificate_validation_callback(Arc::new(move |actual, endpoint, _| {
             endpoint == expected_endpoint && actual == certificate
@@ -826,6 +855,7 @@ async fn main() -> anyhow::Result<()> {
             let mut egfx_frame_received = false;
             let mut hover_toggle = false;
             let mut touch_attempts = 0u8;
+            let mut keys_sent = false;
             let mut interact_tick = tokio::time::interval(Duration::from_millis(250));
             interact_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut closing = false;
@@ -835,7 +865,19 @@ async fn main() -> anyhow::Result<()> {
                         input.request_close();
                         anyhow::bail!("RDP client timed out");
                     }
-                    _ = interact_tick.tick(), if connected && !closing && (!pointer_received || (rdpei_ready && touch_attempts < 8)) => {
+                    _ = interact_tick.tick(), if connected && !closing && (!pointer_received || (rdpei_ready && touch_attempts < 8) || (touch_attempts >= 8 && !keys_sent)) => {
+                        // The taps focus the page, which then gets the keys.
+                        if touch_attempts >= 8 && !keys_sent {
+                            keys_sent = true;
+                            let events = FRENCH_KEYS.iter().map(|&(code, extended, pressed)| {
+                                let mut flags = KeyboardFlags::empty();
+                                flags.set(KeyboardFlags::EXTENDED, extended);
+                                flags.set(KeyboardFlags::RELEASE, !pressed);
+                                FastPathInputEvent::KeyboardEvent(flags, code)
+                            });
+                            let _ = input.try_send(RdpInputEvent::FastPath(events.collect()));
+                            eprintln!("French keys sent");
+                        }
                         if !pointer_received {
                             hover_toggle = !hover_toggle;
                             let x_position = if hover_toggle { 60 } else { 200 };

@@ -241,6 +241,7 @@ impl ConnectionHandler for Bridge {
             timezone: info.timezone_info.clone(),
             base_zoom: base_zoom_for_scale(info.desktop_scale_factor),
             desktop_scale_factor: info.desktop_scale_factor,
+            keyboard: (info.keyboard_layout, info.keyboard_type.0, info.keyboard_subtype),
         });
     }
 

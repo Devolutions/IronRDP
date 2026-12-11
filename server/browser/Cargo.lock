@@ -1867,6 +1867,7 @@ dependencies = [
  "ironrdp-dvc",
  "ironrdp-egfx",
  "ironrdp-graphics",
+ "ironrdp-keyboard-layout",
  "ironrdp-pdu",
  "ironrdp-rdpdr",
  "ironrdp-rdpeai",
@@ -2067,6 +2068,10 @@ dependencies = [
  "wide 0.7.33",
  "yuv",
 ]
+
+[[package]]
+name = "ironrdp-keyboard-layout"
+version = "0.1.0"
 
 [[package]]
 name = "ironrdp-mstsgu"
