@@ -4,9 +4,10 @@ use ironrdp_core::encode_vec;
 use ironrdp_dvc::DvcProcessor as _;
 use ironrdp_rdpewa::pdu::decode_all;
 use ironrdp_rdpewa::{
-    Attachment, Attestation, DeviceInfo, E_ABORT, RdpewaClient, RdpewaClientHandler, RdpewaHandlerError,
-    RdpewaResponseSender, RdpewaResult, RdpewaServerRpc, RdpewaWebAuthnRequest, UserVerification, WebAuthnDispatch,
-    WebAuthnOperationRequest, WebAuthnOperationResponse, WebAuthnPara, WebAuthnRequestBody, WebAuthnSubcommand,
+    Attachment, Attestation, CredentialMetadata, DeviceInfo, E_ABORT, E_NOTIMPL, RdpewaClient, RdpewaClientHandler,
+    RdpewaHandlerError, RdpewaResponseSender, RdpewaResult, RdpewaServerRpc, RdpewaWebAuthnRequest, UserVerification,
+    WebAuthnDispatch, WebAuthnOperationRequest, WebAuthnOperationResponse, WebAuthnPara, WebAuthnRequestBody,
+    WebAuthnSubcommand,
 };
 
 struct RecordingHandler {
@@ -654,4 +655,146 @@ fn server_webauthn_rpc_propagates_client_hresult_and_rejects_invalid_responses()
     assert_eq!(truncated_outcome.lock().unwrap().as_slice(), [Err(0x8000_4005)]);
     drop(truncated_server);
     assert_eq!(truncated_outcome.lock().unwrap().as_slice(), [Err(0x8000_4005)]);
+}
+
+fn spec_bytes(hex: &str) -> Vec<u8> {
+    hex::decode(hex.trim()).expect("spec example is hex")
+}
+
+/// The credential described by the MS-RDPEWA 4.5.2 example response.
+fn spec_example_credential() -> CredentialMetadata {
+    CredentialMetadata {
+        version: 4,
+        credential_id: spec_bytes("1C337E7A9F27200C98BE1E0337A501C02CBFA7215A85EA8CD9E187A1E97EFDDD"),
+        rp_id: "ctap.dev".to_owned(),
+        rp_name: Some("WebAuthn Test Server".to_owned()),
+        user_id: b"bob@example.com".to_vec(),
+        user_name: Some("bob@example.com".to_owned()),
+        user_display_name: Some("Bob Smith".to_owned()),
+        removable: true,
+        backed_up: false,
+        authenticator_name: Some("Windows Hello".to_owned()),
+        third_party_payment: false,
+        transports: 16,
+    }
+}
+
+struct CredentialHandler {
+    credentials: Vec<CredentialMetadata>,
+    seen_rp_ids: Arc<Mutex<Vec<String>>>,
+}
+
+impl RdpewaClientHandler for CredentialHandler {
+    fn api_version(&mut self) -> RdpewaResult<u32> {
+        Ok(4)
+    }
+
+    fn is_uvpaa(&mut self) -> RdpewaResult<bool> {
+        Ok(true)
+    }
+
+    fn cancel_current_operation(&mut self, _cancellation_id: &[u8]) -> RdpewaResult<()> {
+        Ok(())
+    }
+
+    fn begin_webauthn(
+        &mut self,
+        _request: WebAuthnOperationRequest,
+        _reply: RdpewaResponseSender,
+    ) -> RdpewaResult<WebAuthnDispatch> {
+        Err(RdpewaHandlerError::new(E_ABORT, "not used"))
+    }
+
+    fn get_credentials(&mut self, rp_id: &str) -> RdpewaResult<Vec<CredentialMetadata>> {
+        self.seen_rp_ids.lock().unwrap().push(rp_id.to_owned());
+        Ok(self.credentials.clone())
+    }
+}
+
+// oracle: spec MS-RDPEWA §§2.2.1, 2.2.2.2, 4.5.1 and 4.5.2
+// mutant: dropping rpId from the request, or reading credential fields from the wrong keys.
+#[test]
+fn server_get_credentials_rpc_sends_rp_id_and_decodes_spec_example_response() {
+    let outcome = Arc::new(Mutex::new(None));
+    let recorded = Arc::clone(&outcome);
+    let mut server = RdpewaServerRpc::get_credentials(
+        "ctap.dev".to_owned(),
+        [0x5A; 16],
+        Box::new(move |result| *recorded.lock().unwrap() = Some(result)),
+    );
+
+    let outbound = server.start(3).unwrap();
+    let request = ironrdp_rdpewa::RdpewaRequest::decode(&encode_vec(outbound[0].as_ref()).unwrap()).unwrap();
+    assert_eq!(request.command, ironrdp_rdpewa::RpcCommand::GetCredentials);
+    assert_eq!(request.rp_id.as_deref(), Some("ctap.dev"));
+    assert_eq!(request.transaction_id, [0x5A; 16]);
+    // §2.2.1: the `request` field SHOULD NOT be present for GET_CREDENTIALS.
+    assert!(!request.raw.contains_key(&ironrdp_rdpewa::pdu::CborKey::text("request")));
+
+    let mut reply = 0u32.to_le_bytes().to_vec();
+    reply.extend(spec_bytes(include_str!(
+        "../test_data/pdu/rdpewa/get_credentials_response.hex"
+    )));
+    assert!(server.process(3, &reply).unwrap().is_empty());
+    assert_eq!(
+        outcome.lock().unwrap().take(),
+        Some(Ok(vec![spec_example_credential()]))
+    );
+}
+
+// oracle: spec MS-RDPEWA §2.2.2 and MS-ERREF §2.1; E_NOTIMPL (0x80004001)
+// mutant: reporting an empty credential list when the client does not support GET_CREDENTIALS.
+#[test]
+fn server_get_credentials_rpc_reports_the_client_hresult() {
+    let outcome = Arc::new(Mutex::new(None));
+    let recorded = Arc::clone(&outcome);
+    let mut server = RdpewaServerRpc::get_credentials(
+        "ctap.dev".to_owned(),
+        [0x5B; 16],
+        Box::new(move |result| *recorded.lock().unwrap() = Some(result)),
+    );
+    let _ = server.start(4).unwrap();
+    assert!(server.process(4, &E_NOTIMPL.to_le_bytes()).unwrap().is_empty());
+    assert_eq!(outcome.lock().unwrap().take(), Some(Err(E_NOTIMPL)));
+}
+
+// oracle: spec MS-RDPEWA §§4.5.1 and 4.5.2
+// mutant: answering the spec's GET_CREDENTIALS request with E_NOTIMPL, the wrong rpId, or a payload the server cannot decode.
+#[test]
+fn client_answers_the_spec_get_credentials_request() {
+    let seen_rp_ids = Arc::new(Mutex::new(Vec::new()));
+    let mut client = RdpewaClient::new(Box::new(CredentialHandler {
+        credentials: vec![spec_example_credential()],
+        seen_rp_ids: Arc::clone(&seen_rp_ids),
+    }));
+    client.start(5).unwrap();
+
+    let request = spec_bytes(include_str!("../test_data/pdu/rdpewa/get_credentials_request.hex"));
+    let reply = client.process(5, &request).unwrap();
+    let reply = ironrdp_rdpewa::RdpewaResponse::decode(&encode_vec(reply[0].as_ref()).unwrap()).unwrap();
+
+    assert_eq!(*seen_rp_ids.lock().unwrap(), ["ctap.dev"]);
+    assert_eq!(reply.hresult, ironrdp_rdpewa::S_OK);
+    assert_eq!(
+        CredentialMetadata::decode_list(&reply.payload).unwrap(),
+        [spec_example_credential()]
+    );
+}
+
+// oracle: spec MS-RDPEWA §2.2.1 note <2>; clients before Windows 11 24H2 lack GET_CREDENTIALS.
+// mutant: a handler without credential support answering anything but E_NOTIMPL.
+#[test]
+fn client_without_credential_support_answers_not_implemented() {
+    let mut client = RdpewaClient::new(Box::new(RecordingHandler {
+        uvpaa: false,
+        seen_webauthn: Arc::default(),
+        seen_cancels: Arc::default(),
+        response: Err(E_ABORT),
+    }));
+    client.start(6).unwrap();
+
+    let request = spec_bytes(include_str!("../test_data/pdu/rdpewa/get_credentials_request.hex"));
+    let reply = client.process(6, &request).unwrap();
+    let reply = ironrdp_rdpewa::RdpewaResponse::decode(&encode_vec(reply[0].as_ref()).unwrap()).unwrap();
+    assert_eq!(reply.hresult, E_NOTIMPL);
 }
