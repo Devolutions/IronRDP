@@ -10,10 +10,10 @@ use ironrdp_rdpdr::RdpdrBackend;
 use ironrdp_rdpdr::pdu::efs::{
     Boolean, CreateDisposition, CreateOptions, DesiredAccess, DeviceCloseRequest, DeviceCreateRequest, DeviceIoRequest,
     DeviceReadRequest, DeviceWriteRequest, FileAttributes, FileDispositionInformation, FileInformationClass,
-    FileInformationClassLevel, FileRenameInformation, FileStandardInformation, LockOperation, MajorFunction,
-    MinorFunction, NtStatus, RdpLockInfo, ServerDriveIoRequest, ServerDriveLockControlRequest,
-    ServerDriveQueryDirectoryRequest, ServerDriveQueryInformationRequest, ServerDriveSetInformationRequest,
-    SharedAccess,
+    FileInformationClassLevel, FileRenameInformation, FileStandardInformation, FileSystemInformationClassLevel,
+    LockOperation, MajorFunction, MinorFunction, NtStatus, RdpLockInfo, ServerDriveIoRequest,
+    ServerDriveLockControlRequest, ServerDriveQueryDirectoryRequest, ServerDriveQueryInformationRequest,
+    ServerDriveQueryVolumeInformationRequest, ServerDriveSetInformationRequest, SharedAccess,
 };
 use ironrdp_rdpdr_native::backend::NixRdpdrBackend;
 use ironrdp_svc::SvcMessage;
@@ -1856,6 +1856,32 @@ fn a_directory_cannot_be_locked() {
     assert_eq!(response_status(&response), NtStatus::INVALID_PARAMETER);
 }
 
+#[test]
+fn the_volume_serial_number_is_the_low_half_of_the_filesystem_id() {
+    let fixture = Fixture::new();
+    let mut backend = fixture.backend();
+    let root_id = create(&mut backend, r"\", CreateDisposition::FILE_OPEN);
+
+    let response = backend
+        .handle_drive_io_request(ServerDriveIoRequest::ServerDriveQueryVolumeInformationRequest(
+            ServerDriveQueryVolumeInformationRequest {
+                device_io_request: request_header(root_id, MajorFunction::QueryVolumeInformation),
+                fs_info_class_lvl: FileSystemInformationClassLevel::FILE_FS_VOLUME_INFORMATION,
+            },
+        ))
+        .expect("complete query volume information");
+
+    assert_eq!(response_status(&response), NtStatus::SUCCESS);
+    let filesystem_id = nix::sys::statvfs::statvfs(&fixture.share)
+        .expect("statvfs the share")
+        .filesystem_id();
+    let [b0, b1, b2, b3, ..] = filesystem_id.to_le_bytes();
+    assert_eq!(
+        read_u32(&response, VOLUME_SERIAL_NUMBER),
+        u32::from_le_bytes([b0, b1, b2, b3])
+    );
+}
+
 /// A share holding a 16-byte file opened through two handles.
 fn two_handles() -> (Fixture, NixRdpdrBackend, u32, u32) {
     let fixture = Fixture::new();
@@ -2097,6 +2123,9 @@ const DIRECTORY_ENTRY: usize = 20;
 // [MS-RDPEFS] 2.2.3.4.8 Client Drive Query Information Response (DR_DRIVE_QUERY_INFORMATION_RSP) continues with Length
 // and the information it describes.
 const INFORMATION_BUFFER: usize = 20;
+// [MS-RDPEFS] 2.2.3.4.6 Client Drive Query Volume Information Response (DR_DRIVE_QUERY_VOLUME_INFORMATION_RSP) continues
+// with Length and a [MS-FSCC] 2.5.9 FileFsVolumeInformation, whose VolumeSerialNumber follows the eight-byte VolumeCreationTime.
+const VOLUME_SERIAL_NUMBER: Range<usize> = 28..32;
 
 fn response_status(messages: &[SvcMessage]) -> NtStatus {
     NtStatus::from(read_u32(messages, IO_STATUS))
