@@ -85,12 +85,22 @@ async function clientCore(t, extensions, desktopSize) {
     const core = frame.subarray(offset, offset + length);
     assert.equal(core.length, length);
     let monitorLayout = null;
+    const channels = [];
     let monitorAttributes = null;
     for (let position = offset; position + 4 <= frame.length; ) {
         const type = frame.readUInt16LE(position);
         if (type < 0xc001 || 0xc00a < type) break;
         const blockLength = frame.readUInt16LE(position + 2);
         assert.ok(blockLength >= 4 && position + blockLength <= frame.length);
+        if (type === 0xc003) {
+            // oracle: spec MS-RDPBCGR §2.2.1.3.4 defines channelCount and the 12-byte CHANNEL_DEF entries.
+            const block = frame.subarray(position, position + blockLength);
+            const count = block.readUInt32LE(4);
+            assert.equal(blockLength, 8 + count * 12);
+            for (let i = 0; i < count; i++) {
+                channels.push(block.subarray(8 + i * 12, 16 + i * 12).toString('latin1').split('\0')[0]);
+            }
+        }
         if (type === 0xc005) {
             const block = frame.subarray(position, position + blockLength);
             const count = block.readUInt32LE(8);
@@ -134,6 +144,7 @@ async function clientCore(t, extensions, desktopSize) {
         deviceScale: core.readUInt32LE(230),
         colorDepth: wants32Bpp ? 32 : highColorDepth,
         monitorLayout,
+        channels,
         monitorAttributes,
     };
 }
@@ -415,3 +426,59 @@ test('an empty client name leaves the previous name unchanged', { timeout: 5000 
     ]);
     assert.equal(core.clientName, 'workstation-7');
 });
+
+test('a RemoteApp session asks for the RAIL channel', { timeout: 5000 }, async (t) => {
+    // oracle: spec MS-RDPERP §3.2.5.1.1 has the client announce the static virtual channel named RAIL (§2.2.2).
+    const core = await clientCore(t, [['remote_app', { program: '||notepad' }]]);
+    assert.ok(core.channels.map((name) => name.toUpperCase()).includes('RAIL'), `channels: ${core.channels}`);
+});
+
+test('a desktop session asks for no RAIL channel', { timeout: 5000 }, async (t) => {
+    // oracle: mutant a desktop session asking for the RAIL channel.
+    const core = await clientCore(t, []);
+    assert.ok(!core.channels.map((name) => name.toUpperCase()).includes('RAIL'), `channels: ${core.channels}`);
+});
+
+for (const [name, invalid] of [
+    ['without a program', {}],
+    ['with an empty program', { program: '' }],
+    ['with a non-string program', { program: 7 }],
+    ['that is not an object', 'notepad.exe'],
+]) {
+    test(`a RemoteApp ${name} fails the connection before asking for credentials`, { timeout: 5000 }, async (t) => {
+        // oracle: spec MS-RDPERP §2.2.2.3.1 requires ExeOrFile; a rejected value is reported, not ignored.
+        // oracle: mutant asking the user for credentials the connection then refuses for its RemoteApp program.
+        let prompts = 0;
+        const builder = new SessionBuilder();
+        t.after(() => builder.free());
+        builder
+            .extension(
+                new Extension('credentials_callback', () => {
+                    prompts += 1;
+                    return { username: 'user', password: 'password' };
+                }),
+            )
+            .free();
+        builder.destination('server:3389').free();
+        builder.proxyAddress('wss://example.invalid').free();
+        builder.authToken('test').free();
+        builder.renderCanvas(new HTMLCanvasElement()).free();
+        builder.setCursorStyleCallback(() => {}).free();
+        builder.setCursorStyleCallbackContext(null).free();
+        builder.extension(new Extension('remote_app', invalid)).free();
+
+        try {
+            await builder.connect();
+            assert.fail('expected the connection to fail');
+        } catch (error) {
+            if (typeof error.backtrace !== 'function') {
+                throw error;
+            }
+            const message = error.backtrace();
+            error.free();
+            assert.match(message, /invalid remote_app extension/);
+        }
+        assert.equal(prompts, 0);
+        assert.equal(sent.length, 0);
+    });
+}

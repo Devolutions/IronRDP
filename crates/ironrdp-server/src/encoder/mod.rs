@@ -720,7 +720,7 @@ impl EncoderIter<'_> {
                         }
                         UpdateEncoder::cached_pointer(idx)
                     }
-                    DisplayUpdate::Resize(_) => return None,
+                    DisplayUpdate::Resize(_) | DisplayUpdate::GraphicsResize(_) => return None,
                 },
                 State::BitmapDiffs { diffs, bitmap, pos } => {
                     let Some(rect) = diffs.get(pos) else {

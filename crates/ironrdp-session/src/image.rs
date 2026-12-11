@@ -563,6 +563,22 @@ impl DecodedImage {
     // To apply the buffer, we need to un-apply previously drawn cursor, and then apply it again
     // in other position.
 
+    /// Lets `draw` change the framebuffer within `extent`, with the software pointer erased there.
+    ///
+    /// `draw` receives the pixel data, the width and the height.
+    /// Returns its result and the area the pointer was erased from and redrawn on, which also
+    /// needs repainting.
+    pub(crate) fn draw_with_pointer<R>(
+        &mut self,
+        extent: &InclusiveRectangle,
+        draw: impl FnOnce(&mut [u8], usize, usize) -> R,
+    ) -> SessionResult<(R, InclusiveRectangle)> {
+        let pointer_rendering_state = self.pointer_rendering_begin(extent)?;
+        let result = draw(&mut self.data, usize::from(self.width), usize::from(self.height));
+        let redrawn = self.pointer_rendering_end(pointer_rendering_state)?;
+        Ok((result, redrawn))
+    }
+
     pub(crate) fn apply_tile(
         &mut self,
         tile_output: &[u8],

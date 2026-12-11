@@ -10,6 +10,7 @@ use ironrdp_pdu::nego;
 use ironrdp_pdu::rdp::ClientInfoPdu;
 use ironrdp_pdu::rdp::client_info::ClientInfoFlags;
 use ironrdp_pdu::x224::X224;
+use secrecy::ExposeSecret as _;
 
 fn connector() -> ClientConnector {
     let mut config = super::test_config();
@@ -204,12 +205,12 @@ fn restricted_admin_credssp_delegates_empty_credentials() {
         nego::ResponseFlags::RESTRICTED_ADMIN_MODE_SUPPORTED,
     );
     assert_eq!(identity.username, Username::new("", None).unwrap());
-    assert_eq!(identity.password.as_ref(), "");
+    assert_eq!(identity.password.expose_secret(), "");
 
     // Control: ordinary NLA through the same exchange delegates the password.
     let identity = delegated_credentials(connector(), nego::ResponseFlags::empty());
     assert_eq!(identity.username, Username::new("test", Some("example.test")).unwrap());
-    assert_eq!(identity.password.as_ref(), "secret-sentinel");
+    assert_eq!(identity.password.expose_secret(), "secret-sentinel");
 }
 
 #[test]

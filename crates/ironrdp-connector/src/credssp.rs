@@ -3,9 +3,9 @@ use ironrdp_pdu::{PduHint, nego};
 use picky::key::PrivateKey;
 use picky_asn1_x509::{Certificate, ExtensionView, GeneralName, oids};
 use picky_krb::gss_api::{ApplicationTag0, GssApiNegInit, MechType, NegTokenTarg1};
+use sspi::Username;
 use sspi::credssp::{self, ClientState, CredSspClient};
 use sspi::generator::{Generator, NetworkRequest};
-use sspi::{Secret, Username};
 use tracing::debug;
 
 use crate::{
@@ -77,10 +77,7 @@ pub enum CredsspAuth {
 
 impl From<KerberosConfig> for sspi::KerberosConfig {
     fn from(val: KerberosConfig) -> Self {
-        sspi::KerberosConfig {
-            kdc_resolution: val.kdc_resolution.into(),
-            client_computer_name: val.hostname,
-        }
+        sspi::KerberosConfig::new(val.kdc_resolution.into(), val.hostname)
     }
 }
 
@@ -315,7 +312,7 @@ impl CredsspSequence {
                                     .into(),
                             ),
                             sspi::SmartCardType::Emulated {
-                                scard_pin: Secret::new(pin.as_bytes().to_vec()),
+                                scard_pin: pin.as_bytes().to_vec().into(),
                             },
                         ),
                         crate::SmartCardKey::Device(backend) => (None, backend.clone()),
@@ -325,6 +322,7 @@ impl CredsspSequence {
                             .or_else(|| extract_user_name(&cert))
                             .unwrap_or_default(),
                         certificate: cert,
+                        ca_cert: None,
                         reader_name: config.reader_name.clone(),
                         card_name: None,
                         container_name: Some(config.container_name.clone()),
@@ -357,11 +355,11 @@ impl CredsspSequence {
                     None => Box::new(sspi::ntlm::NtlmConfig::default()),
                 };
                 debug!(?protocol_config, kerberos_only);
-                credssp::ClientMode::Negotiate(sspi::NegotiateConfig {
+                credssp::ClientMode::Negotiate(sspi::NegotiateConfig::new(
                     protocol_config,
-                    package_list: kerberos_only.then(|| "kerberos".to_owned()),
-                    client_computer_name: server_name,
-                })
+                    kerberos_only.then(|| "kerberos".to_owned()),
+                    server_name,
+                ))
             }
         };
 

@@ -448,9 +448,9 @@ pub trait H264Decoder: Send {
     /// The graphics pipeline then holds back the commands that follow the picture, and the
     /// acknowledgement of its frame, until the picture is out.
     /// The default decodes at once with [`H264Decoder::decode`].
-    /// The pipeline calls this instead of [`H264Decoder::decode`] for AVC420 when
-    /// [`H264Decoder::supports_yuv420`] is `false`.
-    /// Decoders returning YUV planes, and so AVC444, still decode synchronously.
+    /// The pipeline calls this instead of [`H264Decoder::decode`] when
+    /// [`H264Decoder::supports_yuv420`] is `false`: for AVC420, and for each view of an AVC444
+    /// update when [`H264Decoder::submit_returns_yuv420`] is `true`.
     fn submit(&mut self, data: &[u8]) -> DecoderResult<DecodeStatus> {
         self.decode(data).map(|frame| DecodeStatus::Ready(frame.into()))
     }
@@ -500,8 +500,23 @@ pub trait H264Decoder: Send {
 
     /// Whether [`H264Decoder::decode_yuv420`] is implemented.
     ///
-    /// The graphics pipeline only advertises AVC444 for decoders that return `true`.
+    /// The graphics pipeline only advertises AVC444 for decoders that return `true`, or `true`
+    /// from [`H264Decoder::submit_returns_yuv420`].
     fn supports_yuv420(&self) -> bool {
+        false
+    }
+
+    /// Whether the pictures [`H264Decoder::submit`] returns are YUV 4:2:0 planes
+    /// ([`DecodedPicture::Yuv420`]), for a decoder that may return them later.
+    ///
+    /// The graphics pipeline then advertises AVC444, submits both views of each AVC444 update in
+    /// order, and combines them once both are out, holding back the commands that follow.
+    /// It pairs each result with the view it submitted, so each submission must yield one result,
+    /// in submission order, as [`H264Decoder::poll_decoded`] requires.
+    /// A main view returned as RGBA anyway, as from a browser that converts some pictures itself,
+    /// is painted as returned, the 4:2:0 picture, and the auxiliary view's chroma is dropped.
+    /// Ignored when [`H264Decoder::supports_yuv420`] is `true`.
+    fn submit_returns_yuv420(&self) -> bool {
         false
     }
 

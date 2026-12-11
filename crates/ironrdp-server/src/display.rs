@@ -25,7 +25,27 @@ pub use ironrdp_graphics::image_processing::PixelFormat;
 ///
 #[derive(Debug, Clone)]
 pub enum DisplayUpdate {
+    /// Resizes the desktop with a Deactivation-Reactivation Sequence ([MS-RDPBCGR 1.3.1.3]), after which the server
+    /// asks [`RdpServerDisplay::updates`] for a new display session.
+    ///
+    /// Use [`Self::GraphicsResize`] instead while the graphics pipeline carries the desktop: [MS-RDPEDISP 1.3] has the
+    /// server restart the pipeline with its surface management commands in that case, not reactivate the connection.
+    ///
+    /// [MS-RDPBCGR 1.3.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/dfc234ce-481a-4674-9a5d-2a7bafb14432
+    /// [MS-RDPEDISP 1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedisp/bdc90b21-4b14-43bc-9c03-b7fecbfc6a1f
     Resize(DesktopSize),
+    /// Records that the display session has restarted the graphics pipeline at a new desktop size with its surface
+    /// management commands ([MS-RDPEDISP 1.3]): a Reset Graphics PDU and new surfaces ([MS-RDPEGFX 2.2.2.14]).
+    ///
+    /// The server only takes the new size for its own encoders; nothing goes to the client, and the display session
+    /// goes on. Send it only once the pipeline's Reset Graphics PDU for this size is queued.
+    ///
+    /// When the pipeline isn't ready, or its output isn't at this size, nothing would tell the client the new size, so
+    /// the server handles it as a [`Self::Resize`] instead.
+    ///
+    /// [MS-RDPEDISP 1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedisp/bdc90b21-4b14-43bc-9c03-b7fecbfc6a1f
+    /// [MS-RDPEGFX 2.2.2.14]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/60c8841c-3288-473b-82c3-340e24f51f98
+    GraphicsResize(DesktopSize),
     Bitmap(BitmapUpdate),
     PointerPosition(PointerPositionAttribute),
     ColorPointer(ColorPointer),
@@ -434,6 +454,9 @@ pub trait RdpServerDisplay: Send {
     async fn size(&mut self) -> DesktopSize;
 
     /// Request an initial size for the display.
+    ///
+    /// The server asks once per connection, with the desktop size of the client's first Confirm Active PDU, and not
+    /// again after a [`DisplayUpdate::Resize`]: the reactivation keeps the size the display resized to.
     ///
     /// This method should return the negotiated display size.
     async fn request_initial_size(&mut self, client_size: DesktopSize) -> DesktopSize {

@@ -64,7 +64,7 @@ use ironrdp_dvc::{DvcEncode, DvcMessage, DvcProcessor, DvcServerProcessor};
 use ironrdp_graphics::zgfx::{
     CompressionMode, Compressor, compress_and_wrap_egfx, wrap_uncompressed, wrap_uncompressed_recorded,
 };
-use ironrdp_pdu::gcc::Monitor;
+use ironrdp_pdu::gcc::{Monitor, MonitorFlags};
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 use ironrdp_pdu::{PduResult, decode_err};
 use tracing::{debug, trace, warn};
@@ -1651,7 +1651,7 @@ impl GraphicsPipelineServer {
             self.output_queue.push_back(GfxPdu::ResetGraphics(ResetGraphicsPdu {
                 width: u32::from(desktop_width),
                 height: u32::from(desktop_height),
-                monitors: Vec::new(),
+                monitors: primary_monitor(desktop_width, desktop_height),
             }));
 
             self.output_width = desktop_width;
@@ -1770,13 +1770,13 @@ impl GraphicsPipelineServer {
     /// Resize the graphics output buffer
     ///
     /// This initiates a resize sequence:
-    /// 1. Sends ResetGraphics with new dimensions
+    /// 1. Sends ResetGraphics with new dimensions and one primary monitor covering them
     /// 2. Deletes existing surfaces
     /// 3. Transitions to Ready state
     ///
     /// After calling this, create new surfaces for the new dimensions.
     pub fn resize(&mut self, width: u16, height: u16) {
-        self.resize_with_monitors(width, height, Vec::new());
+        self.resize_with_monitors(width, height, primary_monitor(width, height));
     }
 
     /// Resize with explicit monitor configuration
@@ -3766,6 +3766,29 @@ fn encode_avc444_bitmap_stream(stream: &Avc444BitmapStream<'_>) -> Vec<u8> {
         .expect("encode_avc444_bitmap_stream: encoding failed");
 
     buf
+}
+
+/// One primary monitor covering the whole output, the layout of a single-monitor session.
+///
+/// The Reset Graphics PDU describes the session's monitor layout ([MS-RDPEGFX 2.2.2.14]). mstsc sizes its desktop from
+/// these monitors: with none, it keeps its previous desktop size and scales or crops the new output into it.
+///
+/// An output with no width or height gets no monitor: a monitor's right and bottom edges are inclusive
+/// (MS-RDPBCGR 2.2.1.3.6.1), so no monitor can cover an empty output, and one ending at -1 would be inverted.
+/// [MS-RDPEGFX 2.2.2.14] bounds the output's width and height only above, at 32766.
+///
+/// [MS-RDPEGFX 2.2.2.14]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/60c8841c-3288-473b-82c3-340e24f51f98
+fn primary_monitor(width: u16, height: u16) -> Vec<Monitor> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    vec![Monitor {
+        left: 0,
+        top: 0,
+        right: i32::from(width) - 1,
+        bottom: i32::from(height) - 1,
+        flags: MonitorFlags::PRIMARY,
+    }]
 }
 
 #[cfg(test)]

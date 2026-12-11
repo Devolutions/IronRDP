@@ -35,7 +35,7 @@ use rstest as _;
 pub mod output_channel;
 #[cfg(feature = "pnp")]
 pub mod pnp;
-pub mod rail;
+pub use ironrdp_rail::client as rail;
 pub mod rdp;
 #[cfg(feature = "telemetry")]
 pub mod telemetry;

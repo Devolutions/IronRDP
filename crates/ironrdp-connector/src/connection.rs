@@ -198,6 +198,11 @@ pub struct ConnectionResult {
     ///
     /// [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/
     pub rail_support_level: Option<rdp::capability_sets::RailSupportLevel>,
+    /// The session color depth drawing orders are encoded at, when the client advertised them
+    /// (`BitmapConfig::drawing_orders`), or `None`.
+    ///
+    /// Pass it to `ActiveStage::set_drawing_orders` in `ironrdp-session` so the session renders the orders.
+    pub drawing_orders_color_depth: Option<u32>,
     /// The monitor layout reported by the server during connection finalization.
     pub monitor_layout: Option<rdp::finalization_messages::MonitorLayoutPdu>,
     /// The latest network characteristics reported before connection activation.
@@ -2295,6 +2300,7 @@ impl Sequence for ClientConnector {
                             suppress_output_support,
                             window_support_level,
                             rail_support_level,
+                            drawing_orders_color_depth,
                         } => {
                             let mut static_channels = mem::take(&mut self.static_channels);
                             if !static_channels.set_maximum_chunk_size(static_channel_chunk_size) {
@@ -2322,6 +2328,7 @@ impl Sequence for ClientConnector {
                                     suppress_output_support,
                                     window_support_level,
                                     rail_support_level,
+                                    drawing_orders_color_depth,
                                     monitor_layout: connection_activation.monitor_layout(),
                                     network_characteristics: self.network_characteristics.take(),
                                     activation_factory: ConnectionActivationFactory::new(

@@ -31,6 +31,7 @@ mod image;
 mod input;
 mod network_client;
 mod printer;
+mod rail;
 mod rdp_file;
 mod rdpdr;
 mod session;

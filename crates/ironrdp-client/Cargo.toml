@@ -196,7 +196,7 @@ url = "2" # public
 x509-cert = { version = "0.3", default-features = false, features = ["std"] }
 reqwest = { version = "0.13", default-features = false, features = ["system-proxy"], optional = true } # public
 rustls-native-certs = { version = "0.8", optional = true }
-picky = { version = "=7.0.0-rc.27", features = ["time_conversion"], optional = true }
+picky = { version = "=7.0.0-rc.31", features = ["time_conversion"], optional = true }
 base64 = { version = "0.22", optional = true }
 rand = { version = "0.9", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }

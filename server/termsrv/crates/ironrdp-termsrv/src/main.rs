@@ -60,6 +60,7 @@ mod windows_main {
     };
     use rustls_cng::signer::CngSigningKey;
     use rustls_cng::store::{CertStore, CertStoreType};
+    use secrecy::ExposeSecret as _;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::windows::named_pipe;
     use tokio::net::{TcpListener, TcpStream};
@@ -5026,7 +5027,7 @@ mod windows_main {
                     parts.netbios_domain().unwrap_or("").to_owned(),
                 ),
             };
-            let password = identity.password.as_ref().to_owned();
+            let password = identity.password.expose_secret().to_owned();
 
             info!(
                 connection_id,
