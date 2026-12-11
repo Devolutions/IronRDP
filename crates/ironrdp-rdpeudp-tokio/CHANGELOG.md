@@ -6,7 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
-## [Unreleased]
+## [[0.3.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-rdpeudp-tokio-v0.2.0...ironrdp-rdpeudp-tokio-v0.3.0)] - 2026-12-11
+
+### <!-- 4 -->Bug Fixes
+
+- The UDP tunnel now answers the RTT and bandwidth measurement auto-detect requests the server sends in tunnel PDU sub-headers, and still forwards the sub-headers to the application. Request types it cannot decode are logged and skipped instead of failing the tunnel ([#2009](https://github.com/Devolutions/IronRDP/issues/2009)) ([9f996140c8](https://github.com/Devolutions/IronRDP/commit/9f996140c81d3704107a69030681791ee2b8b8bc))
+
+### <!-- 7 -->Build
+
+- [**breaking**] Update `ironrdp-async` public dependency to 0.13
+
+
 
 ## [[0.2.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-rdpeudp-tokio-v0.1.0...ironrdp-rdpeudp-tokio-v0.2.0)] - 2026-10-27
 

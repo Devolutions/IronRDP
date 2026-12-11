@@ -16,7 +16,7 @@ categories.workspace = true
 remote-guard = ["ironrdp-client/remote-guard"]
 
 [dependencies]
-ironrdp-client = { path = "../ironrdp-client", version = "0.1", features = ["rustls", "dvc-pipe-proxy", "rdpdr", "smartcard", "vmconnect", "gateway", "entra-auth", "clipboard", "video"] } # public
+ironrdp-client = { path = "../ironrdp-client", version = "0.2", features = ["rustls", "dvc-pipe-proxy", "rdpdr", "smartcard", "vmconnect", "gateway", "entra-auth", "clipboard", "video"] } # public
 ironrdp-cfg = { path = "../ironrdp-cfg", version = "0.4" }
 ironrdp-cliprdr = { path = "../ironrdp-cliprdr", version = "0.9" }
 ironrdp-cliprdr-format = { path = "../ironrdp-cliprdr-format", version = "0.3" }
@@ -50,7 +50,7 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 # WebAuthn redirection is Windows-only (webauthn.dll / WebAuthN* APIs).
-ironrdp-client = { path = "../ironrdp-client", version = "0.1", features = ["camera", "webauthn", "wslg"] }
+ironrdp-client = { path = "../ironrdp-client", version = "0.2", features = ["camera", "webauthn", "wslg"] }
 ironrdp-rdpdr-native = { path = "../ironrdp-rdpdr-native", version = "0.9" }
 
 [lints]

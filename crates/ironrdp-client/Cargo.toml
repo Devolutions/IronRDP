@@ -1,6 +1,6 @@
 [package]
 name = "ironrdp-client"
-version = "0.1.0"
+version = "0.2.0"
 readme = "README.md"
 description = "Portable RDP client engine without GPU acceleration"
 edition.workspace = true
@@ -140,19 +140,19 @@ ironrdp-core = { path = "../ironrdp-core", version = "0.3", features = ["alloc"]
 ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.11" } # public
 ironrdp-svc = { path = "../ironrdp-svc", version = "0.10" } # public
 ironrdp-dvc = { path = "../ironrdp-dvc", version = "0.10" } # public
-ironrdp-connector = { path = "../ironrdp-connector", version = "0.12" } # public
-ironrdp-session = { path = "../ironrdp-session", version = "0.14" } # public
-ironrdp-graphics = { path = "../ironrdp-graphics", version = "0.11" } # public
+ironrdp-connector = { path = "../ironrdp-connector", version = "0.13.0" } # public
+ironrdp-session = { path = "../ironrdp-session", version = "0.14.1" } # public
+ironrdp-graphics = { path = "../ironrdp-graphics", version = "0.11.2" } # public
 ironrdp-displaycontrol = { path = "../ironrdp-displaycontrol", version = "0.11" }
 ironrdp-echo = { path = "../ironrdp-echo", version = "0.6" }
 ironrdp-egfx = { path = "../ironrdp-egfx", version = "0.5" } # public
 ironrdp-rdpei = { path = "../ironrdp-rdpei", version = "0.3" } # public
 ironrdp-rdpeudp = { path = "../ironrdp-rdpeudp", version = "0.1", optional = true }
-ironrdp-rdpeudp-tokio = { path = "../ironrdp-rdpeudp-tokio", version = "0.2", optional = true }
+ironrdp-rdpeudp-tokio = { path = "../ironrdp-rdpeudp-tokio", version = "0.3.0", optional = true }
 ironrdp-tls = { path = "../ironrdp-tls", version = "0.3" } # public
-ironrdp-tokio = { path = "../ironrdp-tokio", version = "0.12", features = ["reqwest"] }
+ironrdp-tokio = { path = "../ironrdp-tokio", version = "0.13.0", features = ["reqwest"] }
 ironrdp-rdcleanpath = { path = "../ironrdp-rdcleanpath", version = "0.3" }
-ironrdp-vmconnect = { path = "../ironrdp-vmconnect", version = "0.2", optional = true }
+ironrdp-vmconnect = { path = "../ironrdp-vmconnect", version = "0.2.0", optional = true }
 ironrdp-cfg = { path = "../ironrdp-cfg", version = "0.4" } # public
 ironrdp-propertyset = { path = "../ironrdp-propertyset", version = "0.1" } # public
 ironrdp-rail = { path = "../ironrdp-rail", version = "0.3" }
