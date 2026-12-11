@@ -1,5 +1,6 @@
 use ironrdp_connector::timezone::{
-    day_in_month_date, iana_name_from_zoneinfo_path, posix_tz_from_tzif, timezone_info_from_posix_tz, windows_zone_id,
+    day_in_month_date, iana_name_from_zoneinfo_path, posix_tz_from_tzif, timezone_info_from_posix_tz,
+    timezone_info_from_tzif, windows_zone_id,
 };
 use ironrdp_pdu::rdp::client_info::{
     DayOfWeek, DayOfWeekOccurrence, Month, OptionalSystemTime, SystemTime, TimezoneInfo,
@@ -148,6 +149,190 @@ fn malformed_tzif_has_no_posix_tz_string() {
     let mut truncated = tzif(b'2', b"\nUTC0\n");
     truncated.truncate(100);
     assert_eq!(posix_tz_from_tzif(&truncated), None);
+}
+
+/// A version 2 TZif file of a zone with `local_time_types`, as offsets in seconds east of UTC and whether each is
+/// daylight saving time, and `transitions` to them, as Unix times and indices, followed by `footer`.
+///
+/// The version 1 data block is the minimal one RFC 8536 allows a version 2 file to carry.
+// oracle: spec RFC 8536 §3 (header, version 1 data block, version 2 header and data block, footer)
+// oracle: spec RFC 8536 §3.2 (transition times, transition types, local time type records)
+fn zone_tzif(local_time_types: &[(i32, bool)], transitions: &[(i64, u8)], footer: &str) -> Vec<u8> {
+    fn header(timecnt: usize, typecnt: usize) -> Vec<u8> {
+        let mut header = b"TZif2".to_vec();
+        header.extend_from_slice(&[0; 15]); // unused
+        for count in [0, 0, 0, timecnt, typecnt, 1] {
+            // isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt
+            header.extend_from_slice(&u32::try_from(count).unwrap().to_be_bytes());
+        }
+        header
+    }
+
+    let mut tzif = header(0, 1);
+    tzif.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // local time type: UTC, standard, designation 0
+    tzif.push(0); // time zone designations
+
+    tzif.extend(header(transitions.len(), local_time_types.len()));
+    for (time, _) in transitions {
+        tzif.extend_from_slice(&time.to_be_bytes());
+    }
+    for (_, index) in transitions {
+        tzif.push(*index);
+    }
+    for (offset, is_dst) in local_time_types {
+        tzif.extend_from_slice(&offset.to_be_bytes());
+        tzif.push(u8::from(*is_dst));
+        tzif.push(0); // designation index
+    }
+    tzif.push(0); // time zone designations
+
+    tzif.extend_from_slice(format!("\n{footer}\n").as_bytes());
+    tzif
+}
+
+/// Eastern time: EST and EDT.
+const EASTERN_TYPES: &[(i32, bool)] = &[(-18_000, false), (-14_400, true)];
+
+/// America/Toronto from November 2025 to March 2027, as a TZif file that stores transitions decades ahead holds them.
+// oracle: reference zdump -v of America/Toronto, Ubuntu 24.04 tzdata (2025-11-02T06:00Z EST, 2026-03-08T07:00Z EDT, 2026-11-01T06:00Z EST, 2027-03-14T07:00Z EDT)
+const EASTERN_TRANSITIONS: &[(i64, u8)] = &[
+    (1_762_063_200, 0),
+    (1_772_953_200, 1),
+    (1_793_512_800, 0),
+    (1_805_007_600, 1),
+];
+
+fn eastern_info() -> TimezoneInfo {
+    TimezoneInfo {
+        bias: 300,
+        standard_name: "Eastern Standard Time".to_owned(),
+        standard_date: transition(Month::November, DayOfWeek::Sunday, DayOfWeekOccurrence::First, 2),
+        standard_bias: 0,
+        daylight_name: "Eastern Daylight Time".to_owned(),
+        daylight_date: transition(Month::March, DayOfWeek::Sunday, DayOfWeekOccurrence::Second, 2),
+        daylight_bias: -60,
+    }
+}
+
+/// Stored transitions that the footer's rules also give that year are sent as those rules.
+// oracle: spec RFC 8536 §3.3 (the footer states the transitions after the last stored one)
+// oracle: reference zdump -v of America/Toronto, Ubuntu 24.04 tzdata
+#[test]
+fn stored_transitions_that_follow_the_footer_are_sent_as_its_rules() {
+    let tzif = zone_tzif(EASTERN_TYPES, EASTERN_TRANSITIONS, "EST5EDT,M3.2.0,M11.1.0");
+
+    assert_eq!(
+        timezone_info_from_tzif(&tzif, Some("Eastern Standard Time"), JUNE_2026),
+        Some(eastern_info())
+    );
+}
+
+/// The footer only holds after the last stored transition, so stored transitions it does not give decide the year,
+/// stated in the local time before each one, as Windows states them.
+// oracle: spec RFC 8536 §3.3 (the footer states the transitions after the last stored one)
+// oracle: reference Windows 11 26200 time zone data for "Eastern Standard Time" and "AUS Eastern Standard Time" (read through .NET TimeZoneInfo)
+// oracle: reference zdump -v of Australia/Sydney, Ubuntu 24.04 tzdata (2025-10-04T16:00Z AEDT, 2026-04-04T16:00Z AEST, 2026-10-03T16:00Z AEDT, 2027-04-03T16:00Z AEST)
+#[test]
+fn stored_transitions_decide_a_year_the_footer_does_not_describe() {
+    let eastern = zone_tzif(EASTERN_TYPES, EASTERN_TRANSITIONS, "EST5");
+    assert_eq!(
+        timezone_info_from_tzif(&eastern, Some("Eastern Standard Time"), JUNE_2026),
+        Some(eastern_info())
+    );
+
+    let sydney = zone_tzif(
+        &[(36_000, false), (39_600, true)],
+        &[
+            (1_759_593_600, 1),
+            (1_775_318_400, 0),
+            (1_791_043_200, 1),
+            (1_806_768_000, 0),
+        ],
+        "AEST-10",
+    );
+    assert_eq!(
+        timezone_info_from_tzif(&sydney, Some("AUS Eastern Standard Time"), JUNE_2026),
+        Some(TimezoneInfo {
+            bias: -600,
+            standard_name: "AUS Eastern Standard Time".to_owned(),
+            standard_date: transition(Month::April, DayOfWeek::Sunday, DayOfWeekOccurrence::First, 3),
+            standard_bias: 0,
+            daylight_name: "AUS Eastern Daylight Time".to_owned(),
+            daylight_date: transition(Month::October, DayOfWeek::Sunday, DayOfWeekOccurrence::First, 2),
+            daylight_bias: -60,
+        })
+    );
+}
+
+/// Morocco leaves +01 for Ramadan and, in 2026, for good in September: three transitions, more than one period of
+/// daylight saving time can state, so the offset in effect is sent, rather than the footer's +00.
+// oracle: reference zdump -v of Africa/Casablanca, Ubuntu 24.04 tzdata (2025-02-23T02:00Z +00, 2025-04-06T02:00Z +01, 2026-02-15T02:00Z +00, 2026-03-22T02:00Z +01, 2026-09-20T01:00Z +00, footer <+00>0)
+// oracle: spec MS-RDPBCGR §2.2.1.11.1.1.1.1 (one StandardDate and one DaylightDate a year)
+#[rstest]
+#[case::ramadan(1_771_545_600 /* 2026-02-20 */, 0)]
+#[case::summer(JUNE_2026, -60)]
+#[case::after_september(1_791_763_200 /* 2026-10-12 */, 0)]
+fn year_with_more_transitions_than_windows_rules_hold_is_sent_as_the_offset_in_effect(
+    #[case] unix_time: i64,
+    #[case] bias: i32,
+) {
+    let tzif = zone_tzif(
+        &[(0, false), (3_600, true)],
+        &[
+            (1_740_276_000, 0),
+            (1_743_904_800, 1),
+            (1_771_120_800, 0),
+            (1_774_144_800, 1),
+            (1_789_866_000, 0),
+            (2_147_483_647, 0),
+        ],
+        "<+00>0",
+    );
+
+    assert_eq!(
+        timezone_info_from_tzif(&tzif, Some("Morocco Standard Time"), unix_time),
+        Some(without_daylight_time(
+            bias,
+            "Morocco Standard Time",
+            "Morocco Daylight Time"
+        ))
+    );
+}
+
+/// When the stored transitions end before the year does, the footer decides it, and without a footer the offset of
+/// the last transition holds.
+// oracle: spec RFC 8536 §3.3 (the footer states the transitions after the last stored one; an empty footer states none)
+#[test]
+fn year_after_the_stored_transitions_follows_the_footer() {
+    // A file that stores transitions only up to 2007, as one built with `zic -b slim` does.
+    let slim = zone_tzif(EASTERN_TYPES, &[(1_194_156_000, 0)], "EST5EDT,M3.2.0,M11.1.0");
+    assert_eq!(
+        timezone_info_from_tzif(&slim, Some("Eastern Standard Time"), JUNE_2026),
+        Some(eastern_info())
+    );
+
+    let without_footer = zone_tzif(EASTERN_TYPES, &[(1_194_156_000, 0)], "");
+    assert_eq!(
+        timezone_info_from_tzif(&without_footer, Some("Eastern Standard Time"), JUNE_2026),
+        Some(without_daylight_time(
+            300,
+            "Eastern Standard Time",
+            "Eastern Daylight Time"
+        ))
+    );
+}
+
+// oracle: spec RFC 8536 §3 (a version 1 file has no version 2 data block; a transition names an existing local time type)
+// oracle: spec POSIX.1-2017 §8.3 (a footer that is not a TZ string)
+#[test]
+fn unusable_tzif_has_no_time_zone() {
+    assert_eq!(timezone_info_from_tzif(&tzif(0, b""), None, JUNE_2026), None);
+
+    let missing_type = zone_tzif(EASTERN_TYPES, &[(1_762_063_200, 2)], "EST5EDT,M3.2.0,M11.1.0");
+    assert_eq!(timezone_info_from_tzif(&missing_type, None, JUNE_2026), None);
+
+    let invalid_footer = zone_tzif(EASTERN_TYPES, EASTERN_TRANSITIONS, "EST");
+    assert_eq!(timezone_info_from_tzif(&invalid_footer, None, JUNE_2026), None);
 }
 
 // oracle: reference Windows 11 26200 time zone data for "Eastern Standard Time" (read through .NET TimeZoneInfo)

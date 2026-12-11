@@ -18,6 +18,18 @@ pub(crate) fn local_time_zone() -> Option<(TimezoneInfo, Option<DynamicTimeZone>
     time_zone
 }
 
+#[cfg(all(windows, feature = "__test"))]
+pub(crate) fn __test_convert(
+    info: &windows::Win32::System::Time::DYNAMIC_TIME_ZONE_INFORMATION,
+) -> (TimezoneInfo, Option<DynamicTimeZone>) {
+    imp::convert(info)
+}
+
+#[cfg(all(unix, feature = "__test"))]
+pub(crate) fn __test_time_zone_from_tz(tz: Option<&str>) -> Option<(TimezoneInfo, Option<DynamicTimeZone>)> {
+    imp::time_zone_from_tz(tz)
+}
+
 #[cfg(windows)]
 mod imp {
     use ironrdp_connector::timezone;
@@ -112,16 +124,35 @@ mod imp {
     const LOCALTIME_PATH: &str = "/etc/localtime";
     const TIMEZONE_NAME_PATH: &str = "/etc/timezone";
     const DEFAULT_ZONEINFO_DIR: &str = "/usr/share/zoneinfo";
+    const UTC_NAME: &str = "Etc/UTC";
+    const UTC_POSIX_TZ: &str = "UTC0";
+
+    /// Rules of a time zone, from a TZif file or a POSIX TZ string.
+    enum ZoneRules {
+        Tzif(Vec<u8>),
+        PosixTz(String),
+    }
 
     pub(super) fn local_time_zone() -> Option<(TimezoneInfo, Option<DynamicTimeZone>)> {
-        let (iana_name, posix_tz) = match env::var("TZ") {
-            Ok(tz) if !tz.is_empty() => from_tz_variable(&tz)?,
-            _ => from_system()?,
+        time_zone_from_tz(env::var("TZ").ok().as_deref())
+    }
+
+    /// Reads the zone a `TZ` value selects, or the system zone when `TZ` is unset.
+    ///
+    /// As in the C library, an empty `TZ` selects UTC.
+    pub(super) fn time_zone_from_tz(tz: Option<&str>) -> Option<(TimezoneInfo, Option<DynamicTimeZone>)> {
+        let (iana_name, rules) = match tz {
+            None => from_system()?,
+            Some("") => (Some(UTC_NAME.to_owned()), ZoneRules::PosixTz(UTC_POSIX_TZ.to_owned())),
+            Some(tz) => from_tz_variable(tz),
         };
         let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs()).ok()?;
 
         let windows_id = iana_name.as_deref().and_then(timezone::windows_zone_id);
-        let timezone_info = timezone::timezone_info_from_posix_tz(&posix_tz, windows_id, now)?;
+        let timezone_info = match &rules {
+            ZoneRules::Tzif(tzif) => timezone::timezone_info_from_tzif(tzif, windows_id, now)?,
+            ZoneRules::PosixTz(posix_tz) => timezone::timezone_info_from_posix_tz(posix_tz, windows_id, now)?,
+        };
         let dynamic_time_zone = windows_id.map(|id| DynamicTimeZone {
             key_name: id.to_owned(),
             daylight_time_disabled: false,
@@ -130,11 +161,11 @@ mod imp {
         Some((timezone_info, dynamic_time_zone))
     }
 
-    /// Reads the zone a `TZ` value selects, as its IANA name, when known, and its POSIX TZ string.
+    /// Reads the zone a `TZ` value selects, as its IANA name, when known, and its rules.
     ///
     /// The value names a zoneinfo file, relative to the zoneinfo directory or absolute, optionally after a `:`.
     /// A value that names no file is a POSIX TZ string itself.
-    fn from_tz_variable(tz: &str) -> Option<(Option<String>, String)> {
+    fn from_tz_variable(tz: &str) -> (Option<String>, ZoneRules) {
         let tz = tz.strip_prefix(':').unwrap_or(tz);
         let path = if tz.starts_with('/') {
             PathBuf::from(tz)
@@ -145,17 +176,14 @@ mod imp {
         let iana_name = timezone::iana_name_from_zoneinfo_path(tz);
 
         match fs::read(&path) {
-            Ok(tzif) => Some((
-                iana_name.map(str::to_owned),
-                timezone::posix_tz_from_tzif(&tzif)?.to_owned(),
-            )),
-            Err(_) => Some((None, tz.to_owned())),
+            Ok(tzif) => (iana_name.map(str::to_owned), ZoneRules::Tzif(tzif)),
+            Err(_) => (None, ZoneRules::PosixTz(tz.to_owned())),
         }
     }
 
     /// Reads the system zone from `/etc/localtime`, named by its symbolic link target or, failing that, by
     /// `/etc/timezone`.
-    fn from_system() -> Option<(Option<String>, String)> {
+    fn from_system() -> Option<(Option<String>, ZoneRules)> {
         let tzif = fs::read(LOCALTIME_PATH).ok()?;
         let iana_name = fs::read_link(LOCALTIME_PATH)
             .ok()
@@ -169,7 +197,7 @@ mod imp {
                 (!name.is_empty()).then(|| name.to_owned())
             });
 
-        Some((iana_name, timezone::posix_tz_from_tzif(&tzif)?.to_owned()))
+        Some((iana_name, ZoneRules::Tzif(tzif)))
     }
 }
 
@@ -179,125 +207,5 @@ mod imp {
 
     pub(super) fn local_time_zone() -> Option<(TimezoneInfo, Option<DynamicTimeZone>)> {
         None
-    }
-}
-
-#[cfg(all(test, windows))]
-mod tests {
-    use ironrdp_pdu::rdp::client_info::{
-        DayOfWeek, DayOfWeekOccurrence, DynamicTimeZone, Month, OptionalSystemTime, SystemTime, TimezoneInfo,
-    };
-    use windows::Win32::Foundation::SYSTEMTIME;
-    use windows::Win32::System::Time::DYNAMIC_TIME_ZONE_INFORMATION;
-
-    use super::imp::convert;
-
-    fn utf16<const N: usize>(name: &str) -> [u16; N] {
-        let mut buffer = [0; N];
-        for (unit, slot) in name.encode_utf16().zip(buffer.iter_mut()) {
-            *slot = unit;
-        }
-        buffer
-    }
-
-    fn system_time(year: u16, month: u16, day_of_week: u16, day: u16, hour: u16) -> SYSTEMTIME {
-        SYSTEMTIME {
-            wYear: year,
-            wMonth: month,
-            wDayOfWeek: day_of_week,
-            wDay: day,
-            wHour: hour,
-            wMinute: 0,
-            wSecond: 0,
-            wMilliseconds: 0,
-        }
-    }
-
-    fn eastern(standard_date: SYSTEMTIME, daylight_date: SYSTEMTIME) -> DYNAMIC_TIME_ZONE_INFORMATION {
-        DYNAMIC_TIME_ZONE_INFORMATION {
-            Bias: 300,
-            StandardName: utf16("Eastern Standard Time"),
-            StandardDate: standard_date,
-            StandardBias: 0,
-            DaylightName: utf16("Eastern Daylight Time"),
-            DaylightDate: daylight_date,
-            DaylightBias: -60,
-            TimeZoneKeyName: utf16("Eastern Standard Time"),
-            DynamicDaylightTimeDisabled: false,
-        }
-    }
-
-    fn transition(month: Month, day: DayOfWeekOccurrence) -> OptionalSystemTime {
-        OptionalSystemTime(Some(SystemTime {
-            month,
-            day_of_week: DayOfWeek::Sunday,
-            day,
-            hour: 2,
-            minute: 0,
-            second: 0,
-            milliseconds: 0,
-        }))
-    }
-
-    fn expected_eastern() -> (TimezoneInfo, Option<DynamicTimeZone>) {
-        (
-            TimezoneInfo {
-                bias: 300,
-                standard_name: "Eastern Standard Time".to_owned(),
-                standard_date: transition(Month::November, DayOfWeekOccurrence::First),
-                standard_bias: 0,
-                daylight_name: "Eastern Daylight Time".to_owned(),
-                daylight_date: transition(Month::March, DayOfWeekOccurrence::Second),
-                daylight_bias: -60,
-            },
-            Some(DynamicTimeZone {
-                key_name: "Eastern Standard Time".to_owned(),
-                daylight_time_disabled: false,
-            }),
-        )
-    }
-
-    // oracle: spec MS-RDPBCGR §2.2.1.11.1.1.1.1 (StandardDate and DaylightDate in day-in-month format, wYear 0)
-    // oracle: reference Windows 11 26200 time zone data for "Eastern Standard Time" (read through .NET TimeZoneInfo)
-    #[test]
-    fn day_in_month_transitions_are_sent_as_reported() {
-        let info = eastern(system_time(0, 11, 0, 1, 2), system_time(0, 3, 0, 2, 2));
-
-        assert_eq!(convert(&info), expected_eastern());
-    }
-
-    /// The 2026 dates of the Eastern rules, stated as absolute dates, give the same rules.
-    // oracle: reference Python 3 datetime.date.strftime("%A") (2026-03-08 and 2026-11-01 are Sundays)
-    #[test]
-    fn absolute_transitions_are_sent_as_the_weekdays_they_fall_on() {
-        let info = eastern(system_time(2026, 11, 0, 1, 2), system_time(2026, 3, 0, 8, 2));
-
-        assert_eq!(convert(&info), expected_eastern());
-    }
-
-    /// Daylight saving time needs both transitions, so one that cannot be converted removes both, and the daylight
-    /// bias with them.
-    // oracle: spec MS-RDPBCGR §2.2.1.11.1.1.1.1 (both transitions are set for a zone with daylight saving time)
-    #[test]
-    fn zone_with_one_invalid_transition_is_sent_without_daylight_saving_time() {
-        let invalid_transitions = [
-            system_time(0, 13, 0, 1, 2),    // month 13
-            system_time(2026, 2, 0, 29, 2), // February 29 of a common year
-            system_time(0, 0, 0, 0, 0),     // no transition
-        ];
-
-        for invalid_transition in invalid_transitions {
-            for info in [
-                eastern(invalid_transition, system_time(0, 3, 0, 2, 2)),
-                eastern(system_time(0, 11, 0, 1, 2), invalid_transition),
-            ] {
-                let (timezone_info, _) = convert(&info);
-
-                assert_eq!(timezone_info.standard_date, OptionalSystemTime(None));
-                assert_eq!(timezone_info.daylight_date, OptionalSystemTime(None));
-                assert_eq!(timezone_info.daylight_bias, 0);
-                assert_eq!(timezone_info.bias, 300);
-            }
-        }
     }
 }

@@ -15,6 +15,7 @@ mod rdstls_redirection;
 mod remote_guard;
 mod telemetry;
 mod text_input;
+mod timezone;
 mod viewer_rail;
 #[cfg(windows)]
 mod wslg;
