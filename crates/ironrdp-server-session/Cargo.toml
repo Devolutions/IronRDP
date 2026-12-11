@@ -1,7 +1,6 @@
 [package]
 name = "ironrdp-server-session"
-version = "0.0.0"
-publish = false
+version = "0.1.0"
 readme = "README.md"
 description = "State machines to drive an RDP server session"
 edition.workspace = true
