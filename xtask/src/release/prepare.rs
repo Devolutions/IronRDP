@@ -1,7 +1,7 @@
-//! Prepares a release: chooses the crates to release and their versions, then writes manifests, lockfiles and changelog headers.
+//! Prepares a release: chooses the crates to release and their versions, then writes manifests, lockfiles and changelogs.
 //!
 //! A crate changed since its last release gets a patch release, raised by cargo-semver-checks or `--breaking`,
-//! and the commits that changed it are listed in the PR description for the changelog entries a person writes.
+//! and git-cliff drafts its changelog section from the commits that changed it.
 
 use core::fmt::Write as _;
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,8 +30,6 @@ struct Planned {
     dependency_updates: BTreeSet<String>,
     /// Changelog entries for the workspace values the crate inherits that changed since its last release.
     inherited_updates: Vec<String>,
-    /// The commits that changed the crate since its last release, each with its commit link.
-    commits: Vec<String>,
 }
 
 /// What cargo-semver-checks found for the crates it checked.
@@ -52,7 +50,7 @@ impl Planned {
 pub fn prepare(sh: &Shell, options: &PrepareOptions) -> anyhow::Result<()> {
     let _s = Section::new("RELEASE-PREPARE");
 
-    if options.semver_checks && !is_installed(sh, "cargo-semver-checks") {
+    if !is_installed(sh, "git-cliff") || (options.semver_checks && !is_installed(sh, "cargo-semver-checks")) {
         anyhow::bail!("release tools are missing, run `cargo xtask release install`");
     }
 
@@ -119,15 +117,15 @@ pub fn prepare(sh: &Shell, options: &PrepareOptions) -> anyhow::Result<()> {
 
         let is_marked_breaking = options.breaking.contains(&package.name);
 
-        if commits.is_empty() && inherited_updates.is_empty() && last == package.version && !is_marked_breaking {
+        if commits == 0 && inherited_updates.is_empty() && last == package.version && !is_marked_breaking {
             continue;
         }
 
         let mut change = Change::Patch;
         let mut reasons = Vec::new();
 
-        if !commits.is_empty() {
-            reasons.push(format!("{} commit(s) since {last}", commits.len()));
+        if commits != 0 {
+            reasons.push(format!("{commits} commit(s) since {last}"));
         }
 
         if is_marked_breaking {
@@ -152,7 +150,6 @@ pub fn prepare(sh: &Shell, options: &PrepareOptions) -> anyhow::Result<()> {
                 reasons,
                 dependency_updates: BTreeSet::new(),
                 inherited_updates,
-                commits,
             },
         );
     }
@@ -329,7 +326,6 @@ fn propagate(
                         reasons: Vec::new(),
                         dependency_updates: BTreeSet::new(),
                         inherited_updates: Vec::new(),
-                        commits: Vec::new(),
                     }
                 });
 
@@ -378,8 +374,6 @@ fn apply(
         .and_then(toml::Value::as_str)
         .context("cliff.toml has no changelog header")?;
 
-    let date = changelog::today();
-
     for (name, plan) in planned {
         let package = by_name[name.as_str()];
 
@@ -414,7 +408,7 @@ fn apply(
             .chain(plan.inherited_updates.iter().cloned())
             .collect();
 
-        let section = changelog::header(package, plan.last, plan.next, &date);
+        let section = changelog::render(sh, package, plan.last, plan.next)?;
         let section = changelog::add_build_entries(&section, &entries);
         let changelog_path = package.changelog_path();
         let existing = if sh.path_exists(&changelog_path) {
@@ -521,51 +515,17 @@ fn pr_body(
         body.push('\n');
     }
 
-    let with_commits: Vec<(&Package, &Planned)> = order
-        .iter()
-        .filter_map(|package| Some((*package, planned.get(&package.name)?)))
-        .filter(|(_, plan)| !plan.commits.is_empty())
-        .collect();
-
-    if !with_commits.is_empty() {
-        body.push_str("\n## Commits to describe\n\nEach changelog section lists these as user-facing entries.\n");
-
-        for (package, plan) in with_commits {
-            let _ = writeln!(
-                body,
-                "\n<details><summary><code>{}</code> {}</summary>\n",
-                package.name, plan.next
-            );
-
-            for commit in &plan.commits {
-                let _ = writeln!(body, "- {commit}");
-            }
-
-            body.push_str("\n</details>\n");
-        }
-    }
-
     body
 }
 
-/// Lists the commits that touch `dir` since `tag`, newest first, each with a commit link in the changelog format.
-fn commits_since(sh: &Shell, tag: &str, dir: &Path) -> anyhow::Result<Vec<String>> {
+/// Counts the commits that touch `dir` since `tag`.
+fn commits_since(sh: &Shell, tag: &str, dir: &Path) -> anyhow::Result<usize> {
     let range = format!("{tag}..HEAD");
     // Git takes forward slashes in pathspecs on every platform.
     let dir = dir.to_string_lossy().replace('\\', "/");
-    let log = cmd!(sh, "git log --format=%s%x1f%H {range} -- {dir}").read()?;
+    let count = cmd!(sh, "git rev-list --count {range} -- {dir}").read()?;
 
-    Ok(log.lines().filter_map(commit_entry).collect())
-}
-
-/// Formats a `subject<US>hash` line of `git log` as the subject followed by its commit link.
-fn commit_entry(line: &str) -> Option<String> {
-    let (subject, hash) = line.split_once('\u{1f}')?;
-    let short = hash.get(..10)?;
-
-    Some(format!(
-        "{subject} ([{short}](https://github.com/Devolutions/IronRDP/commit/{hash}))"
-    ))
+    count.trim().parse().context("count the commits of a crate")
 }
 
 #[cfg(test)]
@@ -651,7 +611,6 @@ mod tests {
                 reasons: Vec::new(),
                 dependency_updates: BTreeSet::new(),
                 inherited_updates: Vec::new(),
-                commits: Vec::new(),
             },
         )]);
 
@@ -674,20 +633,6 @@ mod tests {
         assert_eq!(
             planned["ironrdp-session"].dependency_updates,
             BTreeSet::from(["ironrdp-svc".to_owned()])
-        );
-    }
-
-    // oracle: reference crates/ironrdp-svc/CHANGELOG.md 0.9.0, whose commit links show ten hash digits and link the full hash
-    #[test]
-    fn commit_is_listed_with_its_changelog_link() {
-        assert_eq!(
-            commit_entry(
-                "feat(svc): add runtime-defined static channels (#1517)\u{1f}8b4c483ba0c900a8de0b2718347754f56dd363ba"
-            )
-            .as_deref(),
-            Some(
-                "feat(svc): add runtime-defined static channels (#1517) ([8b4c483ba0](https://github.com/Devolutions/IronRDP/commit/8b4c483ba0c900a8de0b2718347754f56dd363ba))"
-            )
         );
     }
 

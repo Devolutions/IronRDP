@@ -19,6 +19,7 @@ use crate::prelude::*;
 pub fn install(sh: &Shell) -> anyhow::Result<()> {
     let _s = Section::new("RELEASE-INSTALL");
 
+    cargo_install(sh, &GIT_CLIFF)?;
     cargo_install(sh, &CARGO_SEMVER_CHECKS)?;
 
     Ok(())

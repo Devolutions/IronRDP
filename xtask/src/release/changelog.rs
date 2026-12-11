@@ -1,49 +1,40 @@
-//! Per-crate changelog sections, in the format `cliff.toml` defines.
+//! Per-crate changelog sections, rendered by git-cliff from `cliff.toml`.
 
 use super::{Package, Version};
+use crate::prelude::*;
 
 /// The `cliff.toml` group that dependency updates go to.
 const BUILD_GROUP: &str = "### <!-- 7 -->Build";
 
-/// The header of the changelog section of a release of `package` from `last` to `next`, linking to the changes between their tags.
-pub(super) fn header(package: &Package, last: Version, next: Version, date: &str) -> String {
-    format!(
-        "## [[{next}](https://github.com/Devolutions/IronRDP/compare/{}...{})] - {date}",
+/// Renders the changelog section of a release of `package` from `last` to `next`, from the commits that touch the crate since `last`.
+///
+/// The `IRONRDP_RELEASE_LINK` environment variable gives the template the compare link, which git-cliff cannot derive:
+/// release tags sit on release branches, outside the history of the default branch.
+pub(super) fn render(sh: &Shell, package: &Package, last: Version, next: Version) -> anyhow::Result<String> {
+    let name = &package.name;
+    let include_path = format!("{}/**", package.dir().to_string_lossy().replace('\\', "/"));
+    let tag_pattern = format!("^{name}-v");
+    let range = format!("{}..HEAD", package.tag(last));
+    let next_version = next.to_string();
+    let link = format!(
+        "https://github.com/Devolutions/IronRDP/compare/{}...{}",
         package.tag(last),
         package.tag(next)
+    );
+
+    let section = cmd!(
+        sh,
+        "git-cliff --config cliff.toml --include-path {include_path} --tag-pattern {tag_pattern} --tag {next_version} --strip all {range}"
     )
-}
+    .env("IRONRDP_RELEASE_LINK", link)
+    .read()?;
 
-/// Today's date in UTC as `YYYY-MM-DD`.
-pub(super) fn today() -> String {
-    let seconds = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs());
+    anyhow::ensure!(
+        section.starts_with("## ["),
+        "git-cliff rendered no release header for `{name}`"
+    );
 
-    civil_date(seconds / 86_400)
-}
-
-/// The `YYYY-MM-DD` date of a day counted from 1970-01-01, by the proleptic Gregorian calendar.
-///
-/// Follows `civil_from_days` from [chrono-Compatible Low-Level Date Algorithms].
-///
-/// [chrono-Compatible Low-Level Date Algorithms]: https://howardhinnant.github.io/date_algorithms.html#civil_from_days
-fn civil_date(days: u64) -> String {
-    let days = days + 719_468;
-    let era = days / 146_097;
-    let day_of_era = days % 146_097;
-    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_from_march = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
-    let month = if month_from_march < 10 {
-        month_from_march + 3
-    } else {
-        month_from_march - 9
-    };
-    let year = year_of_era + era * 400 + u64::from(month <= 2);
-
-    format!("{year:04}-{month:02}-{day:02}")
+    Ok(section.trim_end().to_owned())
 }
 
 /// Appends entries to the Build group of a rendered section, adding the group in `cliff.toml` order when the section has none.
@@ -177,34 +168,6 @@ mod tests {
 
     fn v(value: &str) -> Version {
         Version::parse(value).expect("valid version")
-    }
-
-    // oracle: reference `date -u -d @<seconds>` for the epoch, a leap day, and the day after the end of a leap year
-    #[rstest]
-    #[case::epoch(0, "1970-01-01")]
-    #[case::leap_day(19_782, "2024-02-29")]
-    #[case::after_leap_year(20_089, "2025-01-01")]
-    #[case::century_not_leap(47_541, "2100-03-01")]
-    fn days_since_epoch_are_dated(#[case] days: u64, #[case] expected: &str) {
-        assert_eq!(civil_date(days), expected);
-    }
-
-    // oracle: reference crates/ironrdp-svc/CHANGELOG.md, whose release headers link the compare view between release tags
-    #[test]
-    fn header_links_the_changes_between_the_release_tags() {
-        let package = Package {
-            name: "ironrdp-svc".to_owned(),
-            version: v("0.10.0"),
-            manifest_path: "crates/ironrdp-svc/Cargo.toml".into(),
-            publish: true,
-            deps: Vec::new(),
-            settings: super::super::Settings::default(),
-        };
-
-        assert_eq!(
-            header(&package, v("0.9.0"), v("0.10.0"), "2026-10-27"),
-            "## [[0.10.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-svc-v0.9.0...ironrdp-svc-v0.10.0)] - 2026-10-27"
-        );
     }
 
     // oracle: reference crates/ironrdp-svc/CHANGELOG.md 0.9.0, where dependency updates follow the commit entries of the Build group
