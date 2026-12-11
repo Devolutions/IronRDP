@@ -296,12 +296,17 @@ impl Compositor {
     /// drained. Surfaces, window deltas and the bitmap cache are kept, the cache while it
     /// stays within the protocol's cap.
     ///
-    /// MS-RDPEGFX 3.3.5.14 has the client resize the Graphics Output Buffer and nothing
+    /// [3.3.5.14] has the client resize the Graphics Output Buffer and nothing
     /// more, so surfaces outlive it. Windows deletes the surfaces it replaces with
     /// `DeleteSurface` after the reset and keeps drawing into the others, such as a RemoteApp window's,
     /// so a surface dropped here makes its next command fail as one for an unknown
     /// surface. A window delta is drawn into its window rather than the output, so the
     /// new output does not change it either.
+    ///
+    /// What a reset keeps stays charged against [`MAX_COMPOSITOR_BYTES`] until the server deletes
+    /// it, so a server that creates a surface's replacement before deleting the surface needs room
+    /// for both. Beside a full bitmap cache that is two 4K surfaces and their replacements; a
+    /// creation past the budget is refused like any other, and the surface's commands draw nothing.
     ///
     /// Output deltas produced before the reset are discarded, including committed ones
     /// the consumer has not drained yet: a payload may carry `EndFrame` and
@@ -309,13 +314,16 @@ impl Compositor {
     /// output, so painting them into the new one repaints stale pixels and, after a
     /// shrink, addresses a region the new output no longer contains.
     ///
-    /// The bitmap cache (3.3.1.4) is not part of the graphics output and survives a
-    /// reset: MS-RDPEGFX 3.3.5.14 only resizes the Graphics Output Buffer, and cache
+    /// The bitmap cache ([3.3.1.4]) is not part of the graphics output and survives a
+    /// reset: [3.3.5.14] only resizes the Graphics Output Buffer, and cache
     /// slots are released by `EvictCacheEntry`, a cache import or the end of the
     /// channel. Windows sends a `ResetGraphics` for every desktop resize and
     /// then keeps pasting toolbars, icons and text from slots it filled before the
     /// reset, so dropping them here leaves those regions black until something
     /// forces a fresh upload.
+    ///
+    /// [3.3.1.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/d1c1540f-9bc7-4344-81e0-3cce6b845f86
+    /// [3.3.5.14]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/f39e0c2d-004e-400e-8ef2-7f52d1f62d49
     pub(crate) fn reset(&mut self, width: u32, height: u32) {
         self.output_width = u16::try_from(width).unwrap_or(u16::MAX);
         self.output_height = u16::try_from(height).unwrap_or(u16::MAX);
@@ -691,7 +699,7 @@ impl Compositor {
 
         let data = copy_region(&surface.data, surface.width, src_rect.left, src_rect.top, w, h);
         let has_alpha = surface.has_alpha;
-        self.fill_slot(cache_slot, cache_key, (w, h), data, has_alpha);
+        self.fill_slot(cache_slot, cache_key, w, h, data, has_alpha);
     }
 
     /// Store a tile read back from the persistent cache into a slot the server assigned it in
@@ -713,7 +721,7 @@ impl Compositor {
             return false;
         }
         let has_alpha = data.chunks_exact(BYTES_PER_PIXEL).any(|pixel| pixel[3] != 0xFF);
-        self.fill_slot(cache_slot, cache_key, (width, height), data, has_alpha);
+        self.fill_slot(cache_slot, cache_key, width, height, data, has_alpha);
         true
     }
 
@@ -728,14 +736,7 @@ impl Compositor {
     }
 
     /// Store a tile in a slot claimed with [`Self::claim_slot`], as the most recently used.
-    fn fill_slot(
-        &mut self,
-        cache_slot: u16,
-        cache_key: u64,
-        (width, height): (u16, u16),
-        data: Vec<u8>,
-        has_alpha: bool,
-    ) {
+    fn fill_slot(&mut self, cache_slot: u16, cache_key: u64, width: u16, height: u16, data: Vec<u8>, has_alpha: bool) {
         let last_used = self.tick();
         self.cache.insert(
             cache_slot,
@@ -1311,8 +1312,8 @@ mod tests {
     /// A cached tile keeps its alpha when pasted into a new surface that the Alpha codec reaches
     /// only afterwards and elsewhere, as when Windows refills a window's surface from cached
     /// tiles after a graphics reset.
-    // oracle: regression a dialog Windows Server 2025 redrew after a reconnect showed its translucent
-    // border opaque and dark, in exactly the tiles pasted before the first Alpha codec command
+    // oracle: spec MS-RDPEGFX §3.3.5.6 and §3.3.5.7 (SurfaceToCache and CacheToSurface copy pixels with SRCCOPY,
+    // alpha included; §3.3.5.1 ignores only a codec's alpha)
     #[test]
     fn a_pasted_tile_keeps_its_alpha_when_the_alpha_codec_comes_later() {
         let mut c = Compositor::default();
@@ -1330,7 +1331,8 @@ mod tests {
 
     /// A copy from a surface with alpha brings that alpha along, before any Alpha codec command
     /// reaches the destination.
-    // oracle: mutant a copy's alpha dropped until an Alpha codec command reaches the destination
+    // oracle: spec MS-RDPEGFX §3.3.5.5 (SurfaceToSurface copies pixels with SRCCOPY, alpha included; §3.3.5.1
+    // ignores only a codec's alpha)
     #[test]
     fn a_copy_from_a_surface_with_alpha_keeps_its_alpha() {
         let mut c = Compositor::default();
@@ -1391,6 +1393,7 @@ mod tests {
     }
 
     /// An XRGB window surface stays opaque where the server drew nothing.
+    // oracle: spec MS-RDPEGFX §2.2.1.4 (PIXEL_FORMAT_XRGB_8888 has no valid alpha)
     #[test]
     fn an_xrgb_window_surface_is_opaque_where_nothing_was_drawn() {
         let mut c = Compositor::default();
@@ -1709,6 +1712,7 @@ mod tests {
 
     /// A window update committed before `ResetGraphics` is still drained after it: it is drawn into
     /// its window, which the new output size does not change.
+    // oracle: spec MS-RDPEGFX §3.3.5.14 (a reset resizes only the Graphics Output Buffer)
     #[test]
     fn a_reset_keeps_window_updates_not_yet_drained() {
         let mut c = Compositor::default();
@@ -1724,6 +1728,7 @@ mod tests {
         let updates = c.drain_window_updates();
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].window_id, 7);
+        // oracle: mutant a drained window update left charged
         assert_eq!(
             c.allocated_bytes, BYTES_PER_PIXEL,
             "the drain released the update's charge"
@@ -1731,6 +1736,7 @@ mod tests {
     }
 
     /// The surfaces a reset keeps stay charged, so a reset cannot reopen the budget for more.
+    // oracle: mutant a reset that releases the charges of the surfaces it keeps
     #[test]
     fn a_reset_keeps_charging_the_surfaces_it_keeps() {
         const EDGE: u16 = 4096; // 4096 * 4096 * 4 == 64 MiB
@@ -1845,6 +1851,8 @@ mod tests {
     }
 
     /// `ResetGraphics` keeps the surfaces and the cache, and so their charges.
+    // oracle: spec MS-RDPEGFX §3.3.5.14 (what the reset keeps: it resizes only the Graphics Output Buffer)
+    // oracle: mutant a reset that releases the kept surfaces' or the cache's charge (the charge assertions)
     #[test]
     fn reset_keeps_the_surface_and_cache_charges() {
         const EDGE: u16 = 4096;
@@ -1890,6 +1898,7 @@ mod tests {
 
     /// A cache past the MS-RDPEGFX 3.3.1.4 cap is dropped on reset, so it cannot hold the
     /// budget the surfaces created after the reset need.
+    // oracle: spec MS-RDPEGFX §3.3.1.4
     #[test]
     fn reset_drops_a_cache_over_the_protocol_cap() {
         const EDGE: u16 = 4096; // 64 MiB per surface, and per full-surface tile
@@ -1904,6 +1913,7 @@ mod tests {
 
         c.reset(1920, 1080);
         assert!(c.cache.is_empty(), "a cache over the cap does not survive the reset");
+        // oracle: mutant the dropped cache left charged
         assert_eq!(
             c.allocated_bytes,
             usize::from(EDGE) * usize::from(EDGE) * BYTES_PER_PIXEL,

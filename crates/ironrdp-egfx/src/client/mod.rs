@@ -1151,10 +1151,7 @@ impl GraphicsPipelineClient {
     fn handle_reset_graphics(&mut self, width: u32, height: u32) -> PduResult<()> {
         let output_size = Compositor::materializable_output_size(width, height);
 
-        // Surfaces outlive a reset: MS-RDPEGFX 3.3.5.14 has the client resize the Graphics Output
-        // Buffer and nothing more. Windows deletes the surfaces it replaces with DeleteSurface after
-        // the reset and keeps drawing into the others, such as a RemoteApp window's, which a client
-        // that dropped them would refuse as unknown.
+        // Surfaces outlive a reset, as `Compositor::reset` explains.
         // The compositor reset below recomputes its budget without these frames.
         self.avc444_frames.clear();
         self.compositor.reset(width, height);
@@ -2986,6 +2983,7 @@ mod tests {
             monitors: vec![],
         }));
 
+        // oracle: spec MS-RDPEGFX §3.3.5.14 (a reset resizes only the Graphics Output Buffer)
         assert_eq!(client.surfaces.len(), 1, "a surface outlives the reset");
         assert!(client.current_frame_id.is_none(), "frame_id should be reset");
     }
@@ -3088,6 +3086,7 @@ mod tests {
                 .is_err(),
             "an output over the memory budget must be rejected before framebuffer allocation"
         );
+        // oracle: spec MS-RDPEGFX §3.3.5.14 (a reset resizes only the Graphics Output Buffer)
         assert!(
             client.get_surface(7).is_some(),
             "a rejected ResetGraphics leaves the surfaces as they were"
