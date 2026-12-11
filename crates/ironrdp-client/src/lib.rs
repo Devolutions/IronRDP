@@ -141,6 +141,7 @@ pub use ironrdp_rdpeusb_native as usb;
 mod clipboard;
 mod mouse_cursor;
 mod redirection;
+mod timezone;
 
 #[cfg(feature = "usb")]
 mod urbdrc;

@@ -21,6 +21,7 @@ mod remote_guard;
 #[doc(hidden)]
 pub mod remote_guard;
 mod server_name;
+pub mod timezone;
 
 use core::any::Any;
 use core::fmt;
@@ -29,7 +30,7 @@ use std::sync::Arc;
 use ironrdp_core::{Encode, WriteBuf, encode_buf, encode_vec};
 use ironrdp_pdu::nego::NegoRequestData;
 use ironrdp_pdu::rdp::capability_sets::{self, BitmapCodecs};
-use ironrdp_pdu::rdp::client_info::{self, PerformanceFlags, TimezoneInfo};
+use ironrdp_pdu::rdp::client_info::{self, DynamicTimeZone, PerformanceFlags, TimezoneInfo};
 use ironrdp_pdu::x224::X224;
 use ironrdp_pdu::{PduHint, gcc, x224};
 pub use sspi;
@@ -408,8 +409,21 @@ pub struct Config {
 
     pub license_cache: Option<Arc<dyn LicenseCache>>,
 
-    // For Timezone Redirection to sync the server's timezone with the client's.
+    /// Client time zone sent in the Client Info PDU, which a server with time zone redirection applies to the session.
+    ///
+    /// [`timezone`] builds it from an IANA time zone.
     pub timezone_info: TimezoneInfo,
+
+    /// Windows time zone key name of the client, for servers that support Dynamic DST.
+    ///
+    /// When set, the connector sets `RNS_UD_CS_SUPPORT_DYNAMIC_TIME_ZONE` in the Client Core Data and, if the server
+    /// answers with `RNS_UD_SC_DYNAMIC_DST_SUPPORTED`, sends the key name in the Client Info PDU, as
+    /// [\[MS-RDPBCGR\] 2.2.1.11.1.1.1] describes.
+    /// Such a server applies the rules it stores under that name rather than those in
+    /// [`timezone_info`](Self::timezone_info).
+    ///
+    /// [\[MS-RDPBCGR\] 2.2.1.11.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/05ada9e4-a468-494b-8694-eb806a0ecc89
+    pub dynamic_time_zone: Option<DynamicTimeZone>,
 
     /// Bulk compression type to negotiate with the server.
     ///

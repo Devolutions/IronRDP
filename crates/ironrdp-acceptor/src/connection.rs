@@ -152,6 +152,7 @@ pub struct Acceptor {
     work_dir: String,
     performance_flags: PerformanceFlags,
     timezone_info: Option<rdp::client_info::TimezoneInfo>,
+    dynamic_time_zone: Option<rdp::client_info::DynamicTimeZone>,
     remote_app_capabilities: Option<RemoteAppCapabilities>,
     server_capabilities: Vec<CapabilitySet>,
     static_channels: StaticChannelSet,
@@ -400,6 +401,14 @@ pub struct AcceptorResult {
     ///
     /// [2.2.1.11.1.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/526ed635-d7a9-4d3c-bbe1-4e3fb17585f4
     pub timezone_info: Option<rdp::client_info::TimezoneInfo>,
+    /// Client Dynamic DST time zone reported in Extended Client Info ([2.2.1.11.1.1.1] "Extended Info Packet
+    /// (TS_EXTENDED_INFO_PACKET)"), when present.
+    ///
+    /// The acceptor announces `RNS_UD_SC_DYNAMIC_DST_SUPPORTED` to a client that announces
+    /// `RNS_UD_CS_SUPPORT_DYNAMIC_TIME_ZONE`, so such a client may send it.
+    ///
+    /// [2.2.1.11.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/05ada9e4-a468-494b-8694-eb806a0ecc89
+    pub dynamic_time_zone: Option<rdp::client_info::DynamicTimeZone>,
     /// Desktop scale factor announced by the client in its GCC Client Core Data
     /// ([2.2.1.3.2] Client Core Data (TS_UD_CS_CORE), `desktopScaleFactor`): the scale, as a percentage,
     /// the client wants applied to the session's UI, e.g. 200 for a client on a
@@ -552,6 +561,7 @@ impl Acceptor {
             work_dir: String::new(),
             performance_flags: PerformanceFlags::empty(),
             timezone_info: None,
+            dynamic_time_zone: None,
             remote_app_capabilities: None,
             server_capabilities: capabilities,
             static_channels: StaticChannelSet::new(),
@@ -870,6 +880,7 @@ impl Acceptor {
             work_dir: consumed.work_dir,
             performance_flags: consumed.performance_flags,
             timezone_info: consumed.timezone_info,
+            dynamic_time_zone: consumed.dynamic_time_zone,
             remote_app_capabilities: None,
             server_capabilities: consumed.server_capabilities,
             static_channels: StaticChannelSet::new(),
@@ -1157,6 +1168,7 @@ impl Acceptor {
                 ime_file_name: self.ime_file_name.clone(),
                 performance_flags: self.performance_flags,
                 timezone_info: self.timezone_info.clone(),
+                dynamic_time_zone: self.dynamic_time_zone.clone(),
                 desktop_scale_factor: self.desktop_scale_factor,
                 device_scale_factor: self.device_scale_factor,
                 multitransport_flags: self
@@ -1593,6 +1605,17 @@ impl Sequence for Acceptor {
                 let skip_channel_join = early_capability
                     .is_some_and(|client| client.contains(gcc::ClientEarlyCapabilityFlags::SUPPORT_SKIP_CHANNELJOIN));
 
+                let mut server_early_capability = gcc::ServerEarlyCapabilityFlags::empty();
+                if skip_channel_join {
+                    server_early_capability |= gcc::ServerEarlyCapabilityFlags::SKIP_CHANNELJOIN_SUPPORTED;
+                }
+                // The acceptor only parses the Dynamic DST fields, so it can take them from any client that offers them.
+                if early_capability
+                    .is_some_and(|client| client.contains(gcc::ClientEarlyCapabilityFlags::SUPPORT_DYNAMIC_TIME_ZONE))
+                {
+                    server_early_capability |= gcc::ServerEarlyCapabilityFlags::DYNAMIC_DST_SUPPORTED;
+                }
+
                 self.advertised_multitransport = self
                     .message_channel_id
                     .and(self.offer_multitransport)
@@ -1602,7 +1625,7 @@ impl Sequence for Acceptor {
                     self.io_channel_id,
                     channel_ids.clone(),
                     requested_protocol,
-                    skip_channel_join,
+                    server_early_capability,
                     self.message_channel_id,
                     self.advertised_multitransport,
                 );
@@ -1694,6 +1717,12 @@ impl Sequence for Acceptor {
                     .performance_flags()
                     .unwrap_or_else(PerformanceFlags::empty);
                 self.timezone_info = client_info.client_info.extra_info.optional_data.timezone().cloned();
+                self.dynamic_time_zone = client_info
+                    .client_info
+                    .extra_info
+                    .optional_data
+                    .dynamic_time_zone()
+                    .cloned();
 
                 let auto_reconnect = client_info
                     .client_info
@@ -2117,7 +2146,7 @@ fn create_gcc_blocks(
     io_channel: u16,
     channel_ids: Vec<u16>,
     requested: SecurityProtocol,
-    skip_channel_join: bool,
+    early_capability: gcc::ServerEarlyCapabilityFlags,
     message_channel_id: Option<u16>,
     offer_multitransport: Option<gcc::MultiTransportFlags>,
 ) -> gcc::ServerGccBlocks {
@@ -2126,8 +2155,7 @@ fn create_gcc_blocks(
             version: gcc::RdpVersion::V5_PLUS,
             optional_data: gcc::ServerCoreOptionalData {
                 client_requested_protocols: Some(requested),
-                early_capability_flags: skip_channel_join
-                    .then_some(gcc::ServerEarlyCapabilityFlags::SKIP_CHANNELJOIN_SUPPORTED),
+                early_capability_flags: (!early_capability.is_empty()).then_some(early_capability),
             },
         },
         security: gcc::ServerSecurityData::no_security(),
