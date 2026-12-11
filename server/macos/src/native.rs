@@ -596,12 +596,29 @@ pub(crate) async fn capture_windows(targets: Vec<(u32, u32, u32)>) -> anyhow::Re
                 finish(Ok(Vec::new()));
                 return;
             }
+            // SAFETY: these are valid display objects from the shareable content.
+            let Some(display) = (unsafe { content.displays() })
+                .iter()
+                .find(|display| unsafe { display.displayID() } == CGMainDisplayID())
+            else {
+                finish(Err(anyhow!("main display is not available for window capture")));
+                return;
+            };
             for (window, width, height) in selected {
                 // SAFETY: `window` is a valid SCWindow from the shareable content.
                 let id = unsafe { window.windowID() };
-                // SAFETY: initializing a filter and configuration has no preconditions beyond a valid window.
-                let filter =
-                    unsafe { SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window) };
+                // SAFETY: as above.
+                let frame = unsafe { window.frame() };
+                // UNTESTED: Exclude other windows and children to keep their pixels out of this window's surface.
+                // Recheck sheets, menus, unrelated occluders, and clipped bounds on a logged-in desktop after changes.
+                // SAFETY: the display and window come from the same shareable-content snapshot.
+                let filter = unsafe {
+                    SCContentFilter::initWithDisplay_includingWindows(
+                        SCContentFilter::alloc(),
+                        &display,
+                        &NSArray::from_slice(&[window.as_ref()]),
+                    )
+                };
                 // SAFETY: creating and configuring a stream configuration has no preconditions.
                 let config = unsafe { SCStreamConfiguration::new() };
                 // SAFETY: as above.
@@ -611,7 +628,11 @@ pub(crate) async fn capture_windows(targets: Vec<(u32, u32, u32)>) -> anyhow::Re
                 // SAFETY: as above.
                 unsafe { config.setShowsCursor(false) };
                 // SAFETY: as above.
-                unsafe { config.setIgnoreShadowsSingleWindow(true) };
+                unsafe { config.setIgnoreShadowsDisplay(true) };
+                // SAFETY: as above.
+                unsafe { config.setIncludeChildWindows(false) };
+                // SAFETY: the frame is in the main display's logical coordinate system.
+                unsafe { config.setSourceRect(frame) };
                 let collected = Arc::clone(&collected);
                 let pending = Arc::clone(&pending);
                 let finish = finish.clone();

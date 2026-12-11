@@ -2,7 +2,7 @@
 
 Experimental RDP server that publishes individual macOS applications as RemoteApp windows.
 
-It runs as the logged-in console user and serves one client at a time.
+It requires macOS 14.2 or later, runs as the logged-in console user, and serves one client at a time.
 Each published window reaches the client as a RAIL window ([MS-RDPERP]) presented from its own graphics pipeline surface ([MS-RDPEGFX]); the server never sends a desktop image.
 Clients that do not negotiate both RemoteApp and the graphics pipeline are refused.
 It uses public macOS APIs only: ScreenCaptureKit for window pixels, Accessibility for window control, and Quartz events for input.
