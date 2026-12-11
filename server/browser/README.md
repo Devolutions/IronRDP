@@ -151,8 +151,8 @@ It is not a production authorization boundary: expose the port only to clients y
 Every option can also come from an environment variable named after it: `IRONRDP_BROWSER_` followed by the option name in upper case with underscores, such as `IRONRDP_BROWSER_BIND_ADDR` for `--bind-addr` and `IRONRDP_BROWSER_ALLOW_MEDIA` for `--allow-media`.
 A command-line option takes precedence over its variable.
 Flags such as `IRONRDP_BROWSER_CLIPBOARD` read `1`/`0`, `true`/`false`, `yes`/`no` or `on`/`off`, and lists such as `IRONRDP_BROWSER_ALLOW_MEDIA` are comma-separated; `--help` lists every variable.
-The redirections a client must also offer are on by default: clipboard, audio playback, downloads and WebAuthn.
-Turn one off with `--clipboard=false`, `--audio=false`, `--downloads=false` or `--webauthn=false`, or its variable set to `0`.
+The redirections a client must also offer are on by default: clipboard, audio playback, downloads, uploads and WebAuthn.
+Turn one off with `--clipboard=false`, `--audio=false`, `--downloads=false`, `--uploads=false` or `--webauthn=false`, or its variable set to `0`.
 Camera, microphone and location stay off until `--allow-media` or `--allow-location` names the websites that may use them, because a listed website gets them without a prompt.
 
 A few options exist mainly for containers:
@@ -199,7 +199,7 @@ Client `TS_TIME_ZONE_INFORMATION` overrides tab timezones through DevTools emula
 There are at most eight tabs.
 Ctrl/Cmd+L, T, W, R, P, =/-, 0, and Tab select the address, create/close/reload tabs, export the active page to PDF, zoom in/out/reset, and cycle tabs; F5 and Alt+Left/Right navigate.
 Mouse controls and single-finger toolbar taps provide the navigation and tab actions; reload becomes stop while a page loads.
-The tab strip, toolbar and download bar are an Avalonia UI tree that rustolonia's Rust core draws in memory into the desktop rows they own, reporting the rectangles that changed.
+The tab strip, toolbar, download bar and file panel are an Avalonia UI tree that rustolonia's Rust core draws in memory into the desktop rows they own, reporting the rectangles that changed.
 Web content does not pass through it: CEF paints go to the tab surfaces and from there to the encoder.
 Standard CSS cursors, toolbar hover states, and custom BGRA cursors (scaled within 32x32 baseline RDP limits) update the client pointer shape.
 Multitouch and stylus/eraser pen contacts arrive over `MS-RDPEI` (with contact radii, rotation, and pressure) and cancel on channel close, tab switch, or disconnect.
@@ -274,7 +274,7 @@ On Windows, use an absolute drive-letter path without reparse points, not a UNC 
 The folder must already exist, and untrusted local processes must not be able to modify the folder or hard-link its files.
 It is announced as the download-only RDPDR filesystem device `DL`; the browser server never receives its physical path.
 Existing files cannot be read, listed, changed, or overwritten through this device.
-Native file dialogs, native print dialogs, and browser uploads remain disabled.
+Native file dialogs and native print dialogs remain disabled; page file choosers use the client's other drives (see [Uploads from client drives](#uploads-from-client-drives)).
 Pressing Ctrl/Cmd+P renders the active tab to PDF inside the private staging directory and delivers `<title>.pdf` through the same bounded `DL` sink.
 On Windows, connections exposing this device reject other device redirection; ordinary drive redirection is not an equivalent restricted sink.
 
@@ -304,6 +304,24 @@ RDPDR reinitialization cancels downloads from the previous device epoch; an unac
 Idle reconnects, completed downloads, and disconnects during browser-side downloading do not require that fallback.
 The browser server rejects inbound RDPDR messages larger than 1 MiB before reassembly, including when downloads are disabled.
 Use the [native download policy][download-policy] for client-side limits and filesystem assumptions.
+
+## Uploads from client drives
+
+A page's file chooser (`<input type="file">`) opens a file panel at the bottom of the browser instead of a native dialog.
+The panel lists the drives the client redirects, such as mstsc's **Local Resources** > **Drives** or the agent's `--rdpdr-drive NAME=FOLDER`, and browses their folders; it never shows the host's files.
+Picking files and choosing **Upload** (or Enter) copies them over RDPDR into the private browser profile and gives the page those copies, under the client's file names.
+The panel takes mouse clicks and the keys Up, Down, Page Up, Page Down, Home, End, Space (pick), Enter, Backspace (up a folder), and Escape (cancel).
+Files that do not match the page's `accept` types show dimmed but can still be picked, as with a native chooser's "All files".
+Folder choosers (`webkitdirectory`) and save dialogs are refused.
+
+The server only opens client files and folders to read them, never creating, writing, renaming, or deleting anything on a client drive.
+Hidden and system entries are not listed, and a folder lists at most 2,000 entries.
+Copies are deleted when the client disconnects, so a page that keeps a picked file past a reconnect can no longer read it.
+Defaults are 1 GiB per file, 4 GiB per connection, and 100 files per upload.
+Configure them with `--upload-max-file-bytes`, `--upload-max-session-bytes`, and `--upload-max-files`; `--uploads=false` refuses every chooser.
+The download drive `DL` is never offered for uploads.
+Redirecting a drive lets the server read all of it; the browser only reads what the panel lists and the files picked in it, and pages see only the files picked.
+On Windows, the agent refuses other drives on a connection that exposes `DL`, so it offers either downloads or uploads; mstsc offers drives but not `DL`.
 
 ## End-to-end test
 
@@ -398,7 +416,7 @@ python3 server/browser/testing/downloads.py \
 
 This runner selects its own private client directory and enables downloads with small test limits.
 It retains the rendering checks and compares client bytes and SHA-256 hashes against independent loopback HTTP payloads.
-Coverage includes binary, empty, Unicode, duplicate, redirected, unknown-length, multi-chunk, and Ctrl/Cmd+P PDF downloads; concurrent transfers; exact file/session limits; interrupted responses; upload-dialog refusal; cancellation; missing or rejected devices; refused client writes; closing a download's tab and unloading its page; disconnects during browser downloads and RDPDR writes; and SIGINT during a browser download.
+Coverage includes binary, empty, Unicode, duplicate, redirected, unknown-length, multi-chunk, and Ctrl/Cmd+P PDF downloads; concurrent transfers; exact file/session limits; interrupted responses; a file chooser that offers no drive; cancellation; missing or rejected devices; refused client writes; closing a download's tab and unloading its page; disconnects during browser downloads and RDPDR writes; and SIGINT during a browser download.
 It checks terminal RDPDR acknowledgments, temporary-file cleanup, profile removal, persistence of completed files, and a fresh connection after interruption.
 The Windows write-denial case temporarily changes the test directory's ACL and restores it afterward.
 Status-bar-visible checks cover new tabs, desktop resizing, popup composition, and the browser's bottom-most controls.
@@ -417,6 +435,17 @@ python3 server/browser/testing/viewer_download.py \
 
 The viewer test also checks a pre-connection resize, resize after reconnecting, and a client-initiated disconnect.
 It has passed on macOS and Windows ARM64.
+
+Check uploads from a folder the agent redirects as a drive:
+
+```sh
+python3 server/browser/testing/uploads.py \
+  --server-bin server/browser/artifacts/bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
+  --agent target/debug/ironrdp-agent
+```
+
+The page opens its file chooser, the runner browses the drive in the file panel and picks two files, one larger than an RDPDR read, and the page reports their names, sizes, and SHA-256 hashes.
+It also checks cancelling, and that the staged copies are deleted when the client disconnects.
 
 Check the client download boundary through real RDPDR requests from a separate test server:
 
@@ -476,7 +505,8 @@ GPU rendering, remote debugging, native context menus, and external-protocol lau
 Downloads require the dedicated client device, and `--downloads=false` turns them off.
 CEF's process-private clipboard is always active; `--clipboard=false` turns off CLIPRDR redirection.
 Browser audio output never plays on the host; active-tab PCM streams over `RDPSND` unless `--audio=false`, and microphone input can arrive through `RDPEAI`.
-This isolates page clipboard operations from the host pasteboard but does not virtualize the host filesystem, network, keychain, permission prompts, or file pickers.
+This isolates page clipboard operations from the host pasteboard but does not virtualize the host filesystem, network, keychain, or permission prompts.
+Page file choosers never open a host file picker; they browse the client's redirected drives, and `--uploads=false` refuses them.
 On macOS, Chromium can read a [host Chrome brand][chromium-brand] and send an [RLZ request][chromium-rlz] that may include a machine identifier.
 Only HTTP, HTTPS, and `about:blank` navigations are supported; allowed new-window requests become tabs.
 Media and WebAuthn permissions are decided without prompts; other permission prompts and arbitrary websites are not covered by the fixture.

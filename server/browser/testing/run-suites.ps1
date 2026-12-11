@@ -1,7 +1,7 @@
 # Builds the CEF browser server bundle, the agent and the test fixtures
 # against $env:CEF_PATH (see server/browser/fetch-cef.ps1), and runs the browser
 # suites, which exercise what the patched CEF adds at runtime: e2e, clipboard,
-# downloads, devices, RDPDR policy, media variants and shutdown.
+# downloads, uploads, devices, RDPDR policy, media variants and shutdown.
 #
 # Run from the repository root:
 #   $env:CEF_PATH = ./server/browser/fetch-cef.ps1
@@ -79,6 +79,7 @@ try {
         'idle' = @('idle.py', '--server-bin', $server, '--agent', $agent)
         'clipboard' = @('clipboard.py', '--server-bin', $server, '--agent', $agent, '--with-downloads')
         'downloads' = @('downloads.py', '--server-bin', $server, '--agent', $agent)
+        'uploads' = @('uploads.py', '--server-bin', $server, '--agent', $agent)
         'devices-permission' = @('devices.py', '--server-bin', $server, '--agent', $agent, '--permission-only')
         'rdpdr-policy' = @('rdpdr_policy.py', '--server-bin', $policy, '--agent', $agent)
         'media' = @('rdp_media.py', '--server-bin', $server, '--client-bin', $media)
