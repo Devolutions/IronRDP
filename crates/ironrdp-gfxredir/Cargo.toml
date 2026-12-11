@@ -1,6 +1,6 @@
 [package]
 name = "ironrdp-gfxredir"
-version = "0.0.0"
+version = "0.1.0"
 readme = "README.md"
 description = "RemoteApp graphics redirection dynamic channel, which presents windows from shared memory"
 edition.workspace = true
