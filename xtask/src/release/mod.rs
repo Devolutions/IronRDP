@@ -744,9 +744,7 @@ fn apply(sh: &Shell, packages: &[Package], bumps: &[Bump]) -> anyhow::Result<()>
 /// Points every requirement on the given crates at their new versions, in the workspace and fuzz manifests,
 /// then refreshes both lockfiles with `cargo update {update_args}`.
 ///
-/// In the manifests of the `released` crates, every such requirement becomes the full new version.
-/// Elsewhere a requirement keeps its number of components, so in a crate left out of the release,
-/// a short requirement that still accepts the new version stays as it is.
+/// The precision of each manifest's requirements comes from [`requirement_manifests`].
 fn set_requirements(
     sh: &Shell,
     packages: &[Package],
@@ -754,19 +752,7 @@ fn set_requirements(
     released: &BTreeSet<&str>,
     update_args: &[&str],
 ) -> anyhow::Result<()> {
-    let manifests = packages
-        .iter()
-        .map(|package| {
-            let precision = if released.contains(package.name.as_str()) {
-                Precision::Full
-            } else {
-                Precision::Kept
-            };
-            (package.manifest_path.as_path(), precision)
-        })
-        .chain(core::iter::once((Path::new("fuzz/Cargo.toml"), Precision::Kept)));
-
-    for (path, precision) in manifests {
+    for (path, precision) in requirement_manifests(packages, released) {
         let manifest = versions.iter().fold(sh.read_file(path)?, |manifest, &(name, version)| {
             set_requirement(&manifest, name, version, precision)
         });
@@ -777,6 +763,26 @@ fn set_requirements(
     cmd!(sh, "{CARGO} update {update_args...} --manifest-path fuzz/Cargo.toml").run()?;
 
     Ok(())
+}
+
+/// Returns the manifests whose requirements on workspace crates are rewritten, with the precision each takes.
+///
+/// In the manifests of the `released` crates, a requirement becomes the full new version.
+/// Elsewhere, including the fuzz manifest, a requirement keeps its number of components, so in a crate left out
+/// of the release, a short requirement that still accepts the new version stays as it is.
+fn requirement_manifests<'a>(packages: &'a [Package], released: &BTreeSet<&str>) -> Vec<(&'a Path, Precision)> {
+    packages
+        .iter()
+        .map(|package| {
+            let precision = if released.contains(package.name.as_str()) {
+                Precision::Full
+            } else {
+                Precision::Kept
+            };
+            (package.manifest_path.as_path(), precision)
+        })
+        .chain(core::iter::once((Path::new("fuzz/Cargo.toml"), Precision::Kept)))
+        .collect()
 }
 
 fn workspace_packages(sh: &Shell) -> anyhow::Result<Vec<Package>> {
@@ -1031,6 +1037,32 @@ ironrdp-svc = { path = "../ironrdp-svc", version = "0.9" } # public
         );
     }
 
+    // oracle: regression Devolutions/IronRDP#2713, where the requirements of released crates kept their precision
+    #[test]
+    fn only_released_manifests_take_full_versions() {
+        let packages = [
+            package("ironrdp-rdpei", true, &["ironrdp-dvc"]),
+            package("ironrdp-dvc", true, &[]),
+            package("ironrdp-session", true, &["ironrdp-dvc"]),
+        ];
+        let released = BTreeSet::from(["ironrdp-rdpei", "ironrdp-dvc"]);
+
+        let manifests: Vec<(String, Precision)> = requirement_manifests(&packages, &released)
+            .into_iter()
+            .map(|(path, precision)| (path.to_string_lossy().replace('\\', "/"), precision))
+            .collect();
+
+        assert_eq!(
+            manifests,
+            [
+                ("crates/ironrdp-rdpei/Cargo.toml".to_owned(), Precision::Full),
+                ("crates/ironrdp-dvc/Cargo.toml".to_owned(), Precision::Full),
+                ("crates/ironrdp-session/Cargo.toml".to_owned(), Precision::Kept),
+                ("fuzz/Cargo.toml".to_owned(), Precision::Kept),
+            ]
+        );
+    }
+
     // oracle: mutant comparing tag versions as strings, which ranks 0.9.0 above 0.10.0
     #[test]
     fn latest_tag_is_chosen_by_version() {
@@ -1102,7 +1134,7 @@ ironrdp-svc = { path = "../ironrdp-svc", version = "0.9" } # public
         );
     }
 
-    // oracle: regression `ironrdp-rdpei` 0.3.1, which uses `DvcProcessor::max_message_size`,
+    // oracle: regression Devolutions/IronRDP#2713, where `ironrdp-rdpei` 0.3.1 uses `DvcProcessor::max_message_size`,
     // new in `ironrdp-dvc` 0.10.1, but was released requiring "0.10"
     #[test]
     fn released_crate_requires_the_full_new_version() {
