@@ -1,5 +1,84 @@
+diff --git a/components/permissions/permission_request_manager.cc b/components/permissions/permission_request_manager.cc
+index ddbb3fcf56..256c0cca5c 100644
+--- a/components/permissions/permission_request_manager.cc
++++ b/components/permissions/permission_request_manager.cc
+@@ -229,7 +229,11 @@ void PermissionRequestManager::AddRequest(
+     return;
+   }
+ 
+-  if (display::Screen::Get()->IsHeadless()) {
++  // An embedder that answers prompts itself, such as CEF rendering windowless
++  // on the headless Ozone platform, still decides with a headless screen.
++  if (display::Screen::Get()->IsHeadless() &&
++      !base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kRemotePermissionPrompts)) {
+     request->PermissionDenied();
+     return;
+   }
+diff --git a/components/permissions/switches.cc b/components/permissions/switches.cc
+index 3cc801e827..17f52fd32d 100644
+--- a/components/permissions/switches.cc
++++ b/components/permissions/switches.cc
+@@ -11,5 +11,8 @@ namespace switches {
+ // prompts.
+ const char kDenyPermissionPrompts[] = "deny-permission-prompts";
+ 
++// Shows permission prompts to the embedder even when the screen is headless.
++const char kRemotePermissionPrompts[] = "remote-permission-prompts";
++
+ }  // namespace switches
+ }  // namespace permissions
+diff --git a/components/permissions/switches.h b/components/permissions/switches.h
+index 44cf0d2f57..38a0aef8be 100644
+--- a/components/permissions/switches.h
++++ b/components/permissions/switches.h
+@@ -9,6 +9,7 @@ namespace permissions {
+ namespace switches {
+ 
+ extern const char kDenyPermissionPrompts[];
++extern const char kRemotePermissionPrompts[];
+ 
+ }  // namespace switches
+ }  // namespace permissions
+diff --git a/content/browser/BUILD.gn b/content/browser/BUILD.gn
+index 5beda3489b..d9b0de3f9f 100644
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -3427,6 +3427,8 @@ source_set("browser") {
+       "webauth/default_authenticator_request_client_delegate.h",
+       "webauth/is_uvpaa.cc",
+       "webauth/is_uvpaa.h",
++      "webauth/remote_authenticator.cc",
++      "webauth/remote_authenticator.h",
+       "webauth/virtual_authenticator.cc",
+       "webauth/virtual_authenticator.h",
+       "webauth/virtual_authenticator_manager_impl.cc",
+diff --git a/content/browser/renderer_host/media/media_devices_manager.cc b/content/browser/renderer_host/media/media_devices_manager.cc
+index da86c44a2a..c80d450545 100644
+--- a/content/browser/renderer_host/media/media_devices_manager.cc
++++ b/content/browser/renderer_host/media/media_devices_manager.cc
+@@ -131,6 +131,19 @@ std::string GetDevicesEnumeratedLogString(
+ 
+ blink::WebMediaDeviceInfoArray GetFakeAudioDevices(bool is_input) {
+   blink::WebMediaDeviceInfoArray result;
++  // With remote capture, the embedder supplies the only microphone and
++  // speakers, so each kind lists a single remote device.
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kRemoteMediaCapture)) {
++    if (is_input) {
++      result.emplace_back(media::AudioDeviceDescription::kDefaultDeviceId,
++                          "Remote microphone", "remote_group_audio_input");
++    } else {
++      result.emplace_back(media::AudioDeviceDescription::kDefaultDeviceId,
++                          "Remote speakers", "remote_group_audio_output");
++    }
++    return result;
++  }
+   if (is_input) {
+     result.emplace_back(media::AudioDeviceDescription::kDefaultDeviceId,
+                         "Fake Default Audio Input",
 diff --git a/content/browser/webauth/authenticator_common_impl.cc b/content/browser/webauth/authenticator_common_impl.cc
-index 2a61a295d8..501477292a 100644
+index 9e4649349b..921710be8c 100644
 --- a/content/browser/webauth/authenticator_common_impl.cc
 +++ b/content/browser/webauth/authenticator_common_impl.cc
 @@ -54,6 +54,7 @@
@@ -21,7 +100,7 @@ index 2a61a295d8..501477292a 100644
    auto discovery_factory = std::make_unique<device::FidoDiscoveryFactory>();
  
  #if BUILDFLAG(IS_MAC)
-@@ -900,6 +905,14 @@ std::unique_ptr<AuthenticatorRequestClientDelegate>
+@@ -900,6 +905,15 @@ std::unique_ptr<AuthenticatorRequestClientDelegate>
  AuthenticatorCommonImpl::MaybeCreateRequestDelegate() {
    RenderFrameHostImpl* const render_frame_host_impl =
        static_cast<RenderFrameHostImpl*>(GetRenderFrameHost());
@@ -29,14 +108,15 @@ index 2a61a295d8..501477292a 100644
 +      !AuthenticatorEnvironment::GetInstance()
 +           ->MaybeGetVirtualAuthenticatorManager(
 +               render_frame_host_impl->frame_tree_node())) {
-+    // The remote client shows its own prompts.
-+    DisableUI();
-+    return MakeRemoteAuthenticatorRequestDelegate();
++    // The remote client shows its own prompts; the delegate learns the UI
++    // presentation only to hold conditional requests.
++    return MakeRemoteAuthenticatorRequestDelegate(
++        render_frame_host_impl->GetGlobalId());
 +  }
    std::unique_ptr<AuthenticatorRequestClientDelegate> delegate =
        GetContentClient()->browser()->GetWebAuthenticationRequestDelegate(
            render_frame_host_impl);
-@@ -928,6 +941,59 @@ void AuthenticatorCommonImpl::StartMakeCredentialRequest(
+@@ -944,6 +958,59 @@ void AuthenticatorCommonImpl::StartMakeCredentialRequest(
        &std::get<device::CtapMakeCredentialRequest>(req_state_->ctap_request);
    auto* make_credential_options =
        &std::get<device::MakeCredentialOptions>(req_state_->request_options);
@@ -96,7 +176,7 @@ index 2a61a295d8..501477292a 100644
    bool discover_enclave = browser_passkeys_available_ &&
                            make_credential_options->authenticator_attachment !=
                                device::AuthenticatorAttachment::kCrossPlatform;
-@@ -1005,6 +1071,33 @@ void AuthenticatorCommonImpl::StartGetAssertionRequest(
+@@ -1021,6 +1088,35 @@ void AuthenticatorCommonImpl::StartGetAssertionRequest(
                UsesDiscoverableCreds(*ctap_get_assertion_request),
                is_uvpaa_override_, is_immediate_mediation),
            GetTransportsAllowedByRP(*ctap_get_assertion_request));
@@ -124,13 +204,15 @@ index 2a61a295d8..501477292a 100644
 +        metadata.user_verification = 3;
 +        break;
 +    }
++    metadata.conditional =
++        req_state_->mode == AuthenticationRequestMode::kConditional;
 +    SetRemoteDiscoveryMetadata(req_state_->discovery_factory.get(),
 +                               std::move(metadata));
 +  }
    bool discover_enclave =
        browser_passkeys_available_ &&
        transports.contains(device::FidoTransportProtocol::kInternal);
-@@ -2283,6 +2376,11 @@ void AuthenticatorCommonImpl::ContinueIsUvpaaAfterOverrideCheck(
+@@ -2300,6 +2396,11 @@ void AuthenticatorCommonImpl::ContinueIsUvpaaAfterOverrideCheck(
      return;
    }
  
@@ -142,29 +224,31 @@ index 2a61a295d8..501477292a 100644
    // Record IsUVPAA result in a UMA metric, but only if they're not the
    // WebAuthenticationDelegate override value, so that results from the testing
    // API and disabling in Guest/Off-The-Record profiles aren't counted.
-@@ -2333,7 +2431,9 @@ void AuthenticatorCommonImpl::
-     return;
-   }
-   // Conditional requests cannot be proxied, signal the feature as unavailable.
--  if (GetWebAuthnRequestProxyIfActive(caller_origin)) {
-+  // The remote authenticator cannot list credentials for autofill either.
-+  if (IsRemoteWebAuthnEnabled() ||
-+      GetWebAuthnRequestProxyIfActive(caller_origin)) {
+@@ -2354,6 +2455,11 @@ void AuthenticatorCommonImpl::
      std::move(callback).Run(false);
      return;
    }
++  // The remote client lists its platform authenticator's passkeys.
++  if (IsRemoteWebAuthnEnabled()) {
++    std::move(callback).Run(IsRemoteWebAuthnPlatformAuthenticatorAvailable());
++    return;
++  }
+   // Desktop Chrome can always show GPM passkeys through conditional mediation.
+   std::move(callback).Run(true);
+ }
 diff --git a/content/browser/webauth/remote_authenticator.cc b/content/browser/webauth/remote_authenticator.cc
 new file mode 100644
-index 0000000000..c73ae8d169
+index 0000000000..1c7e74d68b
 --- /dev/null
 +++ b/content/browser/webauth/remote_authenticator.cc
-@@ -0,0 +1,408 @@
+@@ -0,0 +1,667 @@
 +// Copyright 2026 The Chromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
 +
 +#include "content/browser/webauth/remote_authenticator.h"
 +
++#include <algorithm>
 +#include <array>
 +#include <optional>
 +#include <string>
@@ -178,6 +262,7 @@ index 0000000000..c73ae8d169
 +#include "base/location.h"
 +#include "base/memory/weak_ptr.h"
 +#include "base/no_destructor.h"
++#include "base/task/sequenced_task_runner.h"
 +#include "base/task/single_thread_task_runner.h"
 +#include "build/build_config.h"
 +#include "content/public/browser/authenticator_request_client_delegate.h"
@@ -186,6 +271,7 @@ index 0000000000..c73ae8d169
 +#include "device/fido/authenticator_supported_options.h"
 +#include "device/fido/ctap_get_assertion_request.h"
 +#include "device/fido/ctap_make_credential_request.h"
++#include "device/fido/discoverable_credential_metadata.h"
 +#include "device/fido/fido_device.h"
 +#include "device/fido/fido_device_authenticator.h"
 +#include "device/fido/fido_device_discovery.h"
@@ -193,6 +279,8 @@ index 0000000000..c73ae8d169
 +#include "device/fido/fido_request_handler_base.h"
 +#include "device/fido/public/fido_constants.h"
 +#include "device/fido/public/fido_transport_protocol.h"
++#include "device/fido/public/public_key_credential_descriptor.h"
++#include "device/fido/public/public_key_credential_user_entity.h"
 +
 +namespace content {
 +
@@ -207,6 +295,17 @@ index 0000000000..c73ae8d169
 +RemoteWebAuthnRequest& RemoteWebAuthnRequest::operator=(
 +    RemoteWebAuthnRequest&&) = default;
 +RemoteWebAuthnRequest::~RemoteWebAuthnRequest() = default;
++
++RemoteWebAuthnCredential::RemoteWebAuthnCredential() = default;
++RemoteWebAuthnCredential::RemoteWebAuthnCredential(
++    const RemoteWebAuthnCredential&) = default;
++RemoteWebAuthnCredential& RemoteWebAuthnCredential::operator=(
++    const RemoteWebAuthnCredential&) = default;
++RemoteWebAuthnCredential::RemoteWebAuthnCredential(
++    RemoteWebAuthnCredential&&) = default;
++RemoteWebAuthnCredential& RemoteWebAuthnCredential::operator=(
++    RemoteWebAuthnCredential&&) = default;
++RemoteWebAuthnCredential::~RemoteWebAuthnCredential() = default;
 +
 +namespace {
 +
@@ -233,13 +332,24 @@ index 0000000000..c73ae8d169
 +}
 +
 +class RemoteFidoDevice;
++class RemoteAuthenticatorRequestDelegate;
++
++using CredentialQueryAnswer =
++    base::OnceCallback<void(std::vector<RemoteWebAuthnCredential>)>;
 +
 +struct RemoteWebAuthnState {
 +  RemoteWebAuthnRequestCallback request_callback;
 +  RemoteWebAuthnCancelCallback cancel_callback;
++  RemoteWebAuthnCredentialQueryCallback query_callback;
++  RemoteWebAuthnOfferCallback offer_callback;
 +  bool platform_authenticator_available = false;
 +  uint64_t next_request_id = 1;
++  uint64_t next_query_id = 1;
++  uint64_t next_offer_id = 1;
 +  base::flat_map<uint64_t, base::WeakPtr<RemoteFidoDevice>> pending;
++  base::flat_map<uint64_t, CredentialQueryAnswer> queries;
++  base::flat_map<uint64_t, base::WeakPtr<RemoteAuthenticatorRequestDelegate>>
++      offers;
 +};
 +
 +RemoteWebAuthnState& GetState() {
@@ -389,8 +499,9 @@ index 0000000000..c73ae8d169
 +// credential list to report.
 +class RemoteFidoAuthenticator final : public device::FidoDeviceAuthenticator {
 + public:
-+  explicit RemoteFidoAuthenticator(std::unique_ptr<RemoteFidoDevice> device)
-+      : FidoDeviceAuthenticator(std::move(device)) {}
++  RemoteFidoAuthenticator(std::unique_ptr<RemoteFidoDevice> device,
++                          bool conditional)
++      : FidoDeviceAuthenticator(std::move(device)), conditional_(conditional) {}
 +
 +  const device::AuthenticatorSupportedOptions& Options() const override {
 +    options_ = FidoDeviceAuthenticator::Options();
@@ -415,19 +526,56 @@ index 0000000000..c73ae8d169
 +        FROM_HERE, std::move(callback));
 +  }
 +
++  // Modal requests leave credential choice to the remote client. Conditional
++  // requests ask the embedder for the client's passkeys to offer them.
 +  void GetPlatformCredentialInfoForRequest(
 +      const device::CtapGetAssertionRequest& request,
 +      const device::CtapGetAssertionOptions& options,
 +      GetPlatformCredentialInfoForRequestCallback callback) override {
-+    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
-+        FROM_HERE,
++    RemoteWebAuthnState& state = GetState();
++    if (!conditional_ || !state.query_callback) {
++      base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE,
++          base::BindOnce(
++              std::move(callback),
++              std::vector<device::DiscoverableCredentialMetadata>(),
++              device::FidoRequestHandlerBase::RecognizedCredential::kUnknown));
++      return;
++    }
++    const uint64_t query_id = state.next_query_id++;
++    state.queries.emplace(
++        query_id,
 +        base::BindOnce(
-+            std::move(callback),
-+            std::vector<device::DiscoverableCredentialMetadata>(),
-+            device::FidoRequestHandlerBase::RecognizedCredential::kUnknown));
++            [](device::AuthenticatorType source, std::string rp_id,
++               GetPlatformCredentialInfoForRequestCallback callback,
++               std::vector<RemoteWebAuthnCredential> credentials) {
++              std::vector<device::DiscoverableCredentialMetadata> found;
++              for (RemoteWebAuthnCredential& credential : credentials) {
++                std::optional<std::string> provider;
++                if (!credential.authenticator_name.empty()) {
++                  provider = std::move(credential.authenticator_name);
++                }
++                found.emplace_back(
++                    source, rp_id, std::move(credential.credential_id),
++                    device::PublicKeyCredentialUserEntity(
++                        std::move(credential.user_id),
++                        std::move(credential.user_name),
++                        std::move(credential.user_display_name)),
++                    std::move(provider));
++              }
++              const auto recognized =
++                  found.empty() ? device::FidoRequestHandlerBase::
++                                      RecognizedCredential::kNoRecognizedCredential
++                                : device::FidoRequestHandlerBase::
++                                      RecognizedCredential::kHasRecognizedCredential;
++              std::move(callback).Run(std::move(found), recognized);
++            },
++            GetType(), request.rp_id, std::move(callback)));
++    state.query_callback.Run(query_id, request.rp_id);
 +  }
 +
 + private:
++  const bool conditional_;
 +  mutable device::AuthenticatorSupportedOptions options_;
 +};
 +
@@ -440,7 +588,8 @@ index 0000000000..c73ae8d169
 + protected:
 +  void StartInternal() override {
 +    AddAuthenticator(std::make_unique<RemoteFidoAuthenticator>(
-+        std::make_unique<RemoteFidoDevice>(transport(), metadata_)));
++        std::make_unique<RemoteFidoDevice>(transport(), metadata_),
++        metadata_.conditional));
 +    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
 +        FROM_HERE, base::BindOnce(&RemoteFidoDiscovery::NotifyDiscoveryStarted,
 +                                  weak_factory_.GetWeakPtr(),
@@ -459,14 +608,17 @@ index 0000000000..c73ae8d169
 +  }
 +
 +  // Creates one discovery for the first transport the request allows, so the
-+  // client sees each request once.
++  // client sees each request once. A conditional request takes the platform
++  // transport, whose discoveries the request handler asks for passkeys.
 +  std::vector<std::unique_ptr<device::FidoDiscoveryBase>> Create(
 +      device::FidoTransportProtocol transport) override {
 +    std::vector<std::unique_ptr<device::FidoDiscoveryBase>> discoveries;
 +    if (created_ ||
 +        (transport != device::FidoTransportProtocol::kUsbHumanInterfaceDevice &&
 +         transport != device::FidoTransportProtocol::kInternal &&
-+         transport != device::FidoTransportProtocol::kHybrid)) {
++         transport != device::FidoTransportProtocol::kHybrid) ||
++        (metadata_.conditional &&
++         transport != device::FidoTransportProtocol::kInternal)) {
 +      return discoveries;
 +    }
 +    created_ = true;
@@ -495,6 +647,64 @@ index 0000000000..c73ae8d169
 +class RemoteAuthenticatorRequestDelegate final
 +    : public AuthenticatorRequestClientDelegate {
 + public:
++  explicit RemoteAuthenticatorRequestDelegate(GlobalRenderFrameHostId frame_id)
++      : frame_id_(frame_id) {}
++
++  RemoteAuthenticatorRequestDelegate(
++      const RemoteAuthenticatorRequestDelegate&) = delete;
++  RemoteAuthenticatorRequestDelegate& operator=(
++      const RemoteAuthenticatorRequestDelegate&) = delete;
++
++  ~RemoteAuthenticatorRequestDelegate() override { WithdrawOffer(); }
++
++  // Signs in with an offered credential, which ends the offer without telling
++  // the embedder, who made the choice. Returns false when it is not offered.
++  bool Select(const std::vector<uint8_t>& credential_id) {
++    auto it = std::ranges::find(offered_, credential_id,
++                                &device::DiscoverableCredentialMetadata::cred_id);
++    if (it == offered_.end() || !account_preselected_callback_ ||
++        !request_callback_) {
++      return false;
++    }
++    device::DiscoverableCredentialMetadata credential = std::move(*it);
++    offered_.clear();
++    GetState().offers.erase(offer_id_);
++    offer_id_ = 0;
++    account_preselected_callback_.Run(std::move(credential));
++    request_callback_.Run(authenticator_id_);
++    return true;
++  }
++
++  // AuthenticatorRequestClientDelegate:
++  void SetRelyingPartyId(const std::string& rp_id) override { rp_id_ = rp_id; }
++
++  void SetUIPresentation(UIPresentation ui_presentation) override {
++    ui_presentation_ = ui_presentation;
++  }
++
++  void SetCredentialIdFilter(
++      std::vector<device::PublicKeyCredentialDescriptor> credential_list)
++      override {
++    credential_id_filter_ = std::move(credential_list);
++  }
++
++  void RegisterActionCallbacks(
++      base::OnceClosure cancel_callback,
++      base::OnceClosure immediate_not_found_callback,
++      base::RepeatingClosure start_over_callback,
++      AccountPreselectedCallback account_preselected_callback,
++      PasswordSelectedCallback password_selected_callback,
++      device::FidoRequestHandlerBase::RequestCallback request_callback,
++      base::OnceClosure cancel_ui_timeout_callback,
++      base::RepeatingClosure bluetooth_adapter_power_on_callback,
++      base::RepeatingCallback<
++          void(device::FidoRequestHandlerBase::BlePermissionCallback)>
++          request_ble_permission_callback) override {
++    cancel_callback_ = std::move(cancel_callback);
++    account_preselected_callback_ = std::move(account_preselected_callback);
++    request_callback_ = std::move(request_callback);
++  }
++
 +  // The remote client performs account selection, so it normally returns a
 +  // single assertion. Without browser UI, the first one is used otherwise.
 +  void SelectAccount(
@@ -503,6 +713,95 @@ index 0000000000..c73ae8d169
 +          callback) override {
 +    std::move(callback).Run(std::move(responses.at(0)));
 +  }
++
++  // device::FidoRequestHandlerBase::Observer:
++  bool EmbedderControlsAuthenticatorDispatch(
++      const device::FidoAuthenticator& authenticator) override {
++    return ui_presentation_ == UIPresentation::kAutofill ||
++           ui_presentation_ == UIPresentation::kPasskeyUpgrade;
++  }
++
++  void FidoAuthenticatorAdded(
++      const device::FidoAuthenticator& authenticator) override {
++    authenticator_id_ = authenticator.GetId();
++  }
++
++  void OnTransportAvailabilityEnumerated(
++      device::FidoRequestHandlerBase::TransportAvailabilityInfo data) override {
++    if (ui_presentation_ == UIPresentation::kPasskeyUpgrade) {
++      // The remote client cannot create a passkey without asking the user, so
++      // the upgrade fails as it does when no password was just used. The
++      // request must not end while the request handler notifies observers.
++      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE,
++          base::BindOnce(&RemoteAuthenticatorRequestDelegate::CancelRequest,
++                         weak_factory_.GetWeakPtr()));
++      return;
++    }
++    RemoteWebAuthnState& state = GetState();
++    if (ui_presentation_ != UIPresentation::kAutofill ||
++        authenticator_id_.empty() || !state.offer_callback) {
++      return;
++    }
++    // The page's allowCredentials list, stripped from conditional requests,
++    // limits which passkeys are offered.
++    for (device::DiscoverableCredentialMetadata& credential :
++         data.recognized_credentials) {
++      if (credential_id_filter_.empty() ||
++          std::ranges::contains(credential_id_filter_, credential.cred_id,
++                                &device::PublicKeyCredentialDescriptor::id)) {
++        offered_.push_back(std::move(credential));
++      }
++    }
++    if (offered_.empty()) {
++      return;
++    }
++    std::vector<RemoteWebAuthnCredential> credentials;
++    for (const device::DiscoverableCredentialMetadata& credential : offered_) {
++      RemoteWebAuthnCredential& out = credentials.emplace_back();
++      out.credential_id = credential.cred_id;
++      out.user_id = credential.user.id;
++      out.user_name = credential.user.name.value_or(std::string());
++      out.user_display_name = credential.user.display_name.value_or(std::string());
++      out.authenticator_name = credential.provider_name.value_or(std::string());
++    }
++    offer_id_ = state.next_offer_id++;
++    state.offers.emplace(offer_id_, weak_factory_.GetWeakPtr());
++    state.offer_callback.Run(offer_id_, frame_id_, rp_id_,
++                             std::move(credentials));
++  }
++
++ private:
++  void CancelRequest() {
++    if (cancel_callback_) {
++      std::move(cancel_callback_).Run();
++    }
++  }
++
++  void WithdrawOffer() {
++    if (offer_id_ == 0) {
++      return;
++    }
++    RemoteWebAuthnState& state = GetState();
++    state.offers.erase(offer_id_);
++    const uint64_t offer_id = offer_id_;
++    offer_id_ = 0;
++    if (state.offer_callback) {
++      state.offer_callback.Run(offer_id, frame_id_, rp_id_, {});
++    }
++  }
++
++  const GlobalRenderFrameHostId frame_id_;
++  std::string rp_id_;
++  UIPresentation ui_presentation_ = UIPresentation::kModal;
++  std::vector<device::PublicKeyCredentialDescriptor> credential_id_filter_;
++  base::OnceClosure cancel_callback_;
++  AccountPreselectedCallback account_preselected_callback_;
++  device::FidoRequestHandlerBase::RequestCallback request_callback_;
++  std::string authenticator_id_;
++  std::vector<device::DiscoverableCredentialMetadata> offered_;
++  uint64_t offer_id_ = 0;
++  base::WeakPtrFactory<RemoteAuthenticatorRequestDelegate> weak_factory_{this};
 +};
 +
 +}  // namespace
@@ -545,6 +844,49 @@ index 0000000000..c73ae8d169
 +  GetState().platform_authenticator_available = available;
 +}
 +
++void SetRemoteWebAuthnAutofillHandler(
++    RemoteWebAuthnCredentialQueryCallback query_callback,
++    RemoteWebAuthnOfferCallback offer_callback) {
++  RemoteWebAuthnState& state = GetState();
++  state.query_callback = std::move(query_callback);
++  state.offer_callback = std::move(offer_callback);
++  if (state.query_callback) {
++    return;
++  }
++  // Answering a query can start more work; take them all first.
++  auto queries = std::move(state.queries);
++  state.queries.clear();
++  for (auto& [query_id, answer] : queries) {
++    std::move(answer).Run({});
++  }
++}
++
++bool RespondToRemoteWebAuthnCredentialQuery(
++    uint64_t query_id,
++    std::vector<RemoteWebAuthnCredential> credentials) {
++  RemoteWebAuthnState& state = GetState();
++  auto it = state.queries.find(query_id);
++  if (it == state.queries.end()) {
++    return false;
++  }
++  CredentialQueryAnswer answer = std::move(it->second);
++  state.queries.erase(it);
++  // The request handler must not hear back while it asks.
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, base::BindOnce(std::move(answer), std::move(credentials)));
++  return true;
++}
++
++bool SelectRemoteWebAuthnCredential(uint64_t offer_id,
++                                    const std::vector<uint8_t>& credential_id) {
++  RemoteWebAuthnState& state = GetState();
++  auto it = state.offers.find(offer_id);
++  if (it == state.offers.end() || !it->second) {
++    return false;
++  }
++  return it->second->Select(credential_id);
++}
++
 +std::unique_ptr<device::FidoDiscoveryFactory> MakeRemoteFidoDiscoveryFactory() {
 +  return std::make_unique<RemoteFidoDiscoveryFactory>();
 +}
@@ -558,8 +900,8 @@ index 0000000000..c73ae8d169
 +}
 +
 +std::unique_ptr<AuthenticatorRequestClientDelegate>
-+MakeRemoteAuthenticatorRequestDelegate() {
-+  return std::make_unique<RemoteAuthenticatorRequestDelegate>();
++MakeRemoteAuthenticatorRequestDelegate(GlobalRenderFrameHostId frame_id) {
++  return std::make_unique<RemoteAuthenticatorRequestDelegate>(frame_id);
 +}
 +
 +bool IsRemoteWebAuthnPlatformAuthenticatorAvailable() {
@@ -569,10 +911,10 @@ index 0000000000..c73ae8d169
 +}  // namespace content
 diff --git a/content/browser/webauth/remote_authenticator.h b/content/browser/webauth/remote_authenticator.h
 new file mode 100644
-index 0000000000..3d77723bbb
+index 0000000000..7b070e4ebe
 --- /dev/null
 +++ b/content/browser/webauth/remote_authenticator.h
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,42 @@
 +// Copyright 2026 The Chromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -582,6 +924,7 @@ index 0000000000..3d77723bbb
 +
 +#include <memory>
 +
++#include "content/public/browser/global_routing_id.h"
 +#include "content/public/browser/remote_webauthn.h"
 +
 +namespace device {
@@ -601,10 +944,13 @@ index 0000000000..3d77723bbb
 +void SetRemoteDiscoveryMetadata(device::FidoDiscoveryFactory* factory,
 +                                RemoteWebAuthnRequest metadata);
 +
-+// A request delegate without browser UI, which dispatches requests to the
-+// embedder authenticator as soon as it is discovered.
++// A request delegate without browser UI for `frame_id`. It dispatches modal
++// requests to the embedder authenticator as soon as it is discovered, holds
++// conditional get() requests until the user picks an offered passkey, and
++// fails conditional create() requests, which the remote client cannot fulfil
++// without asking the user.
 +std::unique_ptr<AuthenticatorRequestClientDelegate>
-+MakeRemoteAuthenticatorRequestDelegate();
++MakeRemoteAuthenticatorRequestDelegate(GlobalRenderFrameHostId frame_id);
 +
 +bool IsRemoteWebAuthnPlatformAuthenticatorAvailable();
 +
@@ -612,10 +958,10 @@ index 0000000000..3d77723bbb
 +
 +#endif  // CONTENT_BROWSER_WEBAUTH_REMOTE_AUTHENTICATOR_H_
 diff --git a/content/public/browser/BUILD.gn b/content/public/browser/BUILD.gn
-index 790d665707..09828d11e5 100644
+index 12b5c5e209..b4cd6aa934 100644
 --- a/content/public/browser/BUILD.gn
 +++ b/content/public/browser/BUILD.gn
-@@ -760,6 +760,7 @@ source_set("browser_sources") {
+@@ -759,6 +759,7 @@ source_set("browser_sources") {
        # Android provides its own native implementation of that API.
        "authenticator_request_client_delegate.cc",
        "authenticator_request_client_delegate.h",
@@ -625,10 +971,10 @@ index 790d665707..09828d11e5 100644
  
 diff --git a/content/public/browser/remote_webauthn.h b/content/public/browser/remote_webauthn.h
 new file mode 100644
-index 0000000000..8460903943
+index 0000000000..6f62cc01ea
 --- /dev/null
 +++ b/content/public/browser/remote_webauthn.h
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,152 @@
 +// Copyright 2026 The Chromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -643,6 +989,7 @@ index 0000000000..8460903943
 +
 +#include "base/functional/callback_forward.h"
 +#include "content/common/content_export.h"
++#include "content/public/browser/global_routing_id.h"
 +
 +namespace content {
 +
@@ -678,6 +1025,28 @@ index 0000000000..8460903943
 +  bool prefer_resident_key = false;
 +  // CTAP2 command byte (0x01 MakeCredential or 0x02 GetAssertion) + CBOR map.
 +  std::vector<uint8_t> ctap_request;
++  // Whether a conditional (passkey autofill) get() made the request. Such a
++  // request reaches the embedder only after the user picks a credential from
++  // an offer; see SetRemoteWebAuthnAutofillHandler().
++  bool conditional = false;
++};
++
++// A passkey the remote client's platform authenticator holds, as listed by
++// MS-RDPEWA CTAPCBOR_RPC_COMMAND_GET_CREDENTIALS.
++struct CONTENT_EXPORT RemoteWebAuthnCredential {
++  RemoteWebAuthnCredential();
++  RemoteWebAuthnCredential(const RemoteWebAuthnCredential&);
++  RemoteWebAuthnCredential& operator=(const RemoteWebAuthnCredential&);
++  RemoteWebAuthnCredential(RemoteWebAuthnCredential&&);
++  RemoteWebAuthnCredential& operator=(RemoteWebAuthnCredential&&);
++  ~RemoteWebAuthnCredential();
++
++  std::vector<uint8_t> credential_id;
++  std::vector<uint8_t> user_id;
++  std::string user_name;
++  std::string user_display_name;
++  // Where the passkey is stored, such as "Windows Hello"; may be empty.
++  std::string authenticator_name;
 +};
 +
 +// Receives a WebAuthn request and its CTAP2 payload. The embedder answers with
@@ -690,6 +1059,21 @@ index 0000000000..8460903943
 +// with CTAP2_ERR_KEEPALIVE_CANCEL, or not at all.
 +using RemoteWebAuthnCancelCallback =
 +    base::RepeatingCallback<void(uint64_t request_id)>;
++
++// Asks the embedder for the remote client's passkeys for `rp_id`. The embedder
++// answers with RespondToRemoteWebAuthnCredentialQuery() using the same
++// `query_id`, with an empty list when it cannot tell.
++using RemoteWebAuthnCredentialQueryCallback =
++    base::RepeatingCallback<void(uint64_t query_id, std::string rp_id)>;
++// Offers `credentials` for a pending conditional get() in the frame `frame_id`.
++// The embedder shows them and passes the one the user picks to
++// SelectRemoteWebAuthnCredential(). The same `offer_id` with no credentials
++// withdraws the offer, for example because the page aborted the request.
++using RemoteWebAuthnOfferCallback = base::RepeatingCallback<void(
++    uint64_t offer_id,
++    GlobalRenderFrameHostId frame_id,
++    std::string rp_id,
++    std::vector<RemoteWebAuthnCredential> credentials)>;
 +
 +// Returns whether the browser runs with kRemoteWebAuthnSwitch.
 +CONTENT_EXPORT bool IsRemoteWebAuthnEnabled();
@@ -716,11 +1100,64 @@ index 0000000000..8460903943
 +CONTENT_EXPORT void SetRemoteWebAuthnPlatformAuthenticatorAvailable(
 +    bool available);
 +
++// Installs passkey autofill. Conditional get() requests then list the remote
++// client's passkeys through `query_callback` and offer them through
++// `offer_callback`. Without it, or with null callbacks, conditional requests
++// stay pending without offers, and pending queries complete empty.
++// PublicKeyCredential.isConditionalMediationAvailable() reports the platform
++// authenticator availability set above.
++CONTENT_EXPORT void SetRemoteWebAuthnAutofillHandler(
++    RemoteWebAuthnCredentialQueryCallback query_callback,
++    RemoteWebAuthnOfferCallback offer_callback);
++
++// Completes `query_id` with the remote client's passkeys. Returns false when
++// the query is unknown or already answered.
++CONTENT_EXPORT bool RespondToRemoteWebAuthnCredentialQuery(
++    uint64_t query_id,
++    std::vector<RemoteWebAuthnCredential> credentials);
++
++// Signs in with the offered credential `credential_id`: the conditional request
++// of `offer_id` then reaches the embedder as a GetAssertion for that
++// credential. This ends the offer without a withdrawal. Returns false when the
++// offer was withdrawn or does not hold the credential.
++CONTENT_EXPORT bool SelectRemoteWebAuthnCredential(
++    uint64_t offer_id,
++    const std::vector<uint8_t>& credential_id);
++
 +}  // namespace content
 +
 +#endif  // CONTENT_PUBLIC_BROWSER_REMOTE_WEBAUTHN_H_
+diff --git a/content/renderer/renderer_main.cc b/content/renderer/renderer_main.cc
+index 3066ee6c66..b4461f9cc7 100644
+--- a/content/renderer/renderer_main.cc
++++ b/content/renderer/renderer_main.cc
+@@ -87,6 +87,11 @@
+ #include "content/child/sandboxed_process_thread_type_handler.h"
+ #endif
+ 
++#if BUILDFLAG(IS_WIN)
++#include "base/environment.h"
++#include "third_party/icu/source/i18n/unicode/timezone.h"
++#endif
++
+ #if BUILDFLAG(MOJO_RANDOM_DELAYS_ENABLED)
+ #include "mojo/public/cpp/bindings/lib/test_random_mojo_delays.h"
+ #endif
+@@ -161,6 +166,12 @@ int RendererMain(MainFunctionParams parameters) {
+   base::apple::ScopedNSAutoreleasePool* pool = parameters.autorelease_pool;
+ #endif  // BUILDFLAG(IS_MAC)
+ 
++#if BUILDFLAG(IS_WIN)
++  if (base::Environment::Create()->HasVar("CEF_ISOLATE_TIMEZONE")) {
++    icu::TimeZone::adoptDefault(icu::TimeZone::createTimeZone("UTC"));
++  }
++#endif  // BUILDFLAG(IS_WIN)
++
+ #if BUILDFLAG(IS_CHROMEOS)
+   // As the Zygote process starts up earlier than the browser process, it gets
+   // its own locale (at login time for Chrome OS). So we have to set the ICU
 diff --git a/media/audio/BUILD.gn b/media/audio/BUILD.gn
-index 6aa7e5cafa..5bf33bf488 100644
+index 8667a1ba4f..8ddfbfcba3 100644
 --- a/media/audio/BUILD.gn
 +++ b/media/audio/BUILD.gn
 @@ -120,6 +120,8 @@ source_set("audio") {
@@ -1011,10 +1448,10 @@ index 0000000000..d323801778
 +
 +#endif  // MEDIA_AUDIO_REMOTE_AUDIO_SOURCE_H_
 diff --git a/media/base/media_switches.cc b/media/base/media_switches.cc
-index 9e219d53ca..66ea24765c 100644
+index cba69f6e2c..b9afc6c411 100644
 --- a/media/base/media_switches.cc
 +++ b/media/base/media_switches.cc
-@@ -231,6 +231,11 @@ const char kUnsafelyAllowProtectedMediaIdentifierForDomain[] =
+@@ -232,6 +232,11 @@ const char kUnsafelyAllowProtectedMediaIdentifierForDomain[] =
  // FakeVideoCaptureDeviceFactory::ParseFakeDevicesConfigFromOptionsString().
  const char kUseFakeDeviceForMediaStream[] = "use-fake-device-for-media-stream";
  
@@ -1027,10 +1464,10 @@ index 9e219d53ca..66ea24765c 100644
  // example, testing of the communication to the GPU service without requiring
  // actual accelerator hardware to be present.
 diff --git a/media/base/media_switches.h b/media/base/media_switches.h
-index 5f3c3bdb47..06240614e1 100644
+index 5115f6983a..b9038f926f 100644
 --- a/media/base/media_switches.h
 +++ b/media/base/media_switches.h
-@@ -71,6 +71,7 @@ MEDIA_EXPORT extern const char kReportVp9AsAnUnsupportedMimeType[];
+@@ -72,6 +72,7 @@ MEDIA_EXPORT extern const char kReportVp9AsAnUnsupportedMimeType[];
  MEDIA_EXPORT extern const char
      kUnsafelyAllowProtectedMediaIdentifierForDomain[];
  MEDIA_EXPORT extern const char kUseFakeDeviceForMediaStream[];
@@ -1039,7 +1476,7 @@ index 5f3c3bdb47..06240614e1 100644
  MEDIA_EXPORT extern const char kUseFileForFakeAudioCapture[];
  MEDIA_EXPORT extern const char kUseFileForFakeVideoCapture[];
 diff --git a/media/capture/BUILD.gn b/media/capture/BUILD.gn
-index 31c10e8ef8..71dd0daf48 100644
+index 08002951f8..c88ecf0b4c 100644
 --- a/media/capture/BUILD.gn
 +++ b/media/capture/BUILD.gn
 @@ -83,6 +83,8 @@ source_set("capture_device_specific") {
@@ -1364,19 +1801,6 @@ index 0000000000..73cb9bff49
 +}  // namespace media
 +
 +#endif  // MEDIA_CAPTURE_VIDEO_REMOTE_VIDEO_CAPTURE_DEVICE_H_
-diff --git a/content/browser/BUILD.gn b/content/browser/BUILD.gn
-index 3162721b67..9c92ad2427 100644
---- a/content/browser/BUILD.gn
-+++ b/content/browser/BUILD.gn
-@@ -3397,6 +3397,8 @@ source_set("browser") {
-       "webauth/default_authenticator_request_client_delegate.h",
-       "webauth/is_uvpaa.cc",
-       "webauth/is_uvpaa.h",
-+      "webauth/remote_authenticator.cc",
-+      "webauth/remote_authenticator.h",
-       "webauth/virtual_authenticator.cc",
-       "webauth/virtual_authenticator.h",
-       "webauth/virtual_authenticator_manager_impl.cc",
 diff --git a/services/audio/stream_factory.cc b/services/audio/stream_factory.cc
 index 8754d85838..6f3c7da8ed 100644
 --- a/services/audio/stream_factory.cc
@@ -1471,35 +1895,6 @@ index 397b55f9ba..21cd32ea6e 100644
    std::vector<std::unique_ptr<LoopbackStream>> loopback_streams_;
    InputStreamSet input_streams_;
    OutputStreamSet output_streams_;
-diff --git a/content/renderer/renderer_main.cc b/content/renderer/renderer_main.cc
-index 3066ee6c66..b4461f9cc7 100644
---- a/content/renderer/renderer_main.cc
-+++ b/content/renderer/renderer_main.cc
-@@ -87,6 +87,11 @@
- #include "content/child/sandboxed_process_thread_type_handler.h"
- #endif
- 
-+#if BUILDFLAG(IS_WIN)
-+#include "base/environment.h"
-+#include "third_party/icu/source/i18n/unicode/timezone.h"
-+#endif
-+
- #if BUILDFLAG(MOJO_RANDOM_DELAYS_ENABLED)
- #include "mojo/public/cpp/bindings/lib/test_random_mojo_delays.h"
- #endif
-@@ -161,6 +166,12 @@ int RendererMain(MainFunctionParams parameters) {
-   base::apple::ScopedNSAutoreleasePool* pool = parameters.autorelease_pool;
- #endif  // BUILDFLAG(IS_MAC)
- 
-+#if BUILDFLAG(IS_WIN)
-+  if (base::Environment::Create()->HasVar("CEF_ISOLATE_TIMEZONE")) {
-+    icu::TimeZone::adoptDefault(icu::TimeZone::createTimeZone("UTC"));
-+  }
-+#endif  // BUILDFLAG(IS_WIN)
-+
- #if BUILDFLAG(IS_CHROMEOS)
-   // As the Zygote process starts up earlier than the browser process, it gets
-   // its own locale (at login time for Chrome OS). So we have to set the ICU
 diff --git a/services/device/time_zone_monitor/time_zone_monitor_win.cc b/services/device/time_zone_monitor/time_zone_monitor_win.cc
 index 5b6d56387d..4dd5592ae3 100644
 --- a/services/device/time_zone_monitor/time_zone_monitor_win.cc
@@ -1543,69 +1938,3 @@ index 5b6d56387d..4dd5592ae3 100644
    bool pending_update_notification_tasks_ = false;
    std::string current_platform_timezone_;
    scoped_refptr<base::SequencedTaskRunner> main_task_runner_;
-diff --git a/components/permissions/permission_request_manager.cc b/components/permissions/permission_request_manager.cc
-index ddbb3fc..256c0cc 100644
---- a/components/permissions/permission_request_manager.cc
-+++ b/components/permissions/permission_request_manager.cc
-@@ -229,7 +229,11 @@ void PermissionRequestManager::AddRequest(
-     return;
-   }
- 
--  if (display::Screen::Get()->IsHeadless()) {
-+  // An embedder that answers prompts itself, such as CEF rendering windowless
-+  // on the headless Ozone platform, still decides with a headless screen.
-+  if (display::Screen::Get()->IsHeadless() &&
-+      !base::CommandLine::ForCurrentProcess()->HasSwitch(
-+          switches::kRemotePermissionPrompts)) {
-     request->PermissionDenied();
-     return;
-   }
-diff --git a/components/permissions/switches.cc b/components/permissions/switches.cc
-index 3cc801e..17f52fd 100644
---- a/components/permissions/switches.cc
-+++ b/components/permissions/switches.cc
-@@ -11,5 +11,8 @@ namespace switches {
- // prompts.
- const char kDenyPermissionPrompts[] = "deny-permission-prompts";
- 
-+// Shows permission prompts to the embedder even when the screen is headless.
-+const char kRemotePermissionPrompts[] = "remote-permission-prompts";
-+
- }  // namespace switches
- }  // namespace permissions
-diff --git a/components/permissions/switches.h b/components/permissions/switches.h
-index 44cf0d2..38a0aef 100644
---- a/components/permissions/switches.h
-+++ b/components/permissions/switches.h
-@@ -9,6 +9,7 @@ namespace permissions {
- namespace switches {
- 
- extern const char kDenyPermissionPrompts[];
-+extern const char kRemotePermissionPrompts[];
- 
- }  // namespace switches
- }  // namespace permissions
-diff --git a/content/browser/renderer_host/media/media_devices_manager.cc b/content/browser/renderer_host/media/media_devices_manager.cc
-index da86c44..c80d450 100644
---- a/content/browser/renderer_host/media/media_devices_manager.cc
-+++ b/content/browser/renderer_host/media/media_devices_manager.cc
-@@ -131,6 +131,19 @@ std::string GetDevicesEnumeratedLogString(
- 
- blink::WebMediaDeviceInfoArray GetFakeAudioDevices(bool is_input) {
-   blink::WebMediaDeviceInfoArray result;
-+  // With remote capture, the embedder supplies the only microphone and
-+  // speakers, so each kind lists a single remote device.
-+  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
-+          switches::kRemoteMediaCapture)) {
-+    if (is_input) {
-+      result.emplace_back(media::AudioDeviceDescription::kDefaultDeviceId,
-+                          "Remote microphone", "remote_group_audio_input");
-+    } else {
-+      result.emplace_back(media::AudioDeviceDescription::kDefaultDeviceId,
-+                          "Remote speakers", "remote_group_audio_output");
-+    }
-+    return result;
-+  }
-   if (is_input) {
-     result.emplace_back(media::AudioDeviceDescription::kDefaultDeviceId,
-                         "Fake Default Audio Input",

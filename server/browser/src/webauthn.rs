@@ -1,16 +1,18 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ironrdp_rdpewa::{
-    Attachment, Attestation, RdpewaServerRpc, RdpewaWebAuthnRequest, UserVerification, WebAuthnPara,
-    WebAuthnRequestBody,
+    Attachment, Attestation, CredentialMetadata, RdpewaServerRpc, RdpewaWebAuthnRequest, UserVerification,
+    WebAuthnPara, WebAuthnRequestBody,
 };
 use ironrdp_server::{ServerEvent, ServerEventSender};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::rdp::ChannelGuard;
-use crate::remote_devices::{AuthenticatorEvent, AuthenticatorRequest, AuthenticatorResponder, RemoteAuthenticator};
+use crate::remote_devices::{
+    AuthenticatorEvent, AuthenticatorRequest, AuthenticatorResponder, Passkey, RemoteAuthenticator,
+};
 
 const DRDYNVC_READY_RETRIES: u8 = 80;
 
@@ -30,6 +32,18 @@ struct Shared {
     next_guid_counter: u64,
     iuvpaa: IuvpaaState,
     ceremonies: BTreeMap<u64, Ceremony>,
+    /// Passkey queries the browser waits on, each answered once.
+    passkey_queries: BTreeSet<u64>,
+    /// The passkeys offered to each CEF browser, by its identifier.
+    offers: BTreeMap<i32, PasskeyOffer>,
+}
+
+/// Passkeys offered for a page's pending autofill sign-in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PasskeyOffer {
+    pub id: u64,
+    pub rp_id: String,
+    pub passkeys: Vec<Passkey>,
 }
 
 #[derive(Default)]
@@ -90,7 +104,7 @@ impl WebAuthnInput {
     }
 
     pub(crate) fn disconnected(&self) {
-        let (responder, failed_ids) = {
+        let responder = {
             let mut shared = self.shared.lock().expect("webauthn state poisoned");
             if !shared.enabled {
                 return;
@@ -108,8 +122,10 @@ impl WebAuthnInput {
                 }
                 failed_ids.push(id);
             }
-            (shared.responder, failed_ids)
+            let queries = std::mem::take(&mut shared.passkey_queries);
+            (shared.responder, failed_ids, queries)
         };
+        let (responder, failed_ids, queries) = responder;
         if let Some(responder) = responder {
             if let Err(error) = responder.set_platform_available(false) {
                 tracing::warn!(%error, "Failed to clear remote WebAuthn platform availability");
@@ -117,6 +133,12 @@ impl WebAuthnInput {
             for id in failed_ids {
                 if let Err(error) = responder.respond(id, &[]) {
                     tracing::warn!(%error, id, "Failed to abort remote WebAuthn ceremony on disconnect");
+                }
+            }
+            // Offers stay: a page's autofill sign-in outlives the connection, and a later one can complete it.
+            for id in queries {
+                if let Err(error) = responder.respond_passkeys(id, &[]) {
+                    tracing::warn!(%error, id, "Failed to answer a passkey query on disconnect");
                 }
             }
         }
@@ -186,6 +208,84 @@ impl WebAuthnInput {
         match event {
             AuthenticatorEvent::Request { id, request } => self.start_ceremony(id, request),
             AuthenticatorEvent::Cancel { id } => self.cancel_ceremony(id),
+            AuthenticatorEvent::PasskeyQuery { id, rp_id } => self.query_passkeys(id, rp_id),
+            AuthenticatorEvent::PasskeyOffer {
+                id,
+                browser_id,
+                rp_id,
+                passkeys,
+            } => {
+                let mut shared = self.shared.lock().expect("webauthn state poisoned");
+                if passkeys.is_empty() {
+                    shared.offers.retain(|_, offer| offer.id != id);
+                } else {
+                    shared.offers.insert(browser_id, PasskeyOffer { id, rp_id, passkeys });
+                }
+            }
+        }
+    }
+
+    /// The passkeys offered to the CEF browser `browser_id`, if any.
+    pub(crate) fn passkey_offer(&self, browser_id: i32) -> Option<PasskeyOffer> {
+        let shared = self.shared.lock().expect("webauthn state poisoned");
+        shared.offers.get(&browser_id).cloned()
+    }
+
+    /// Signs in with passkey `index` of offer `offer`, which ends it.
+    pub(crate) fn sign_in(&self, offer: u64, index: usize) -> anyhow::Result<()> {
+        let (responder, credential_id) = {
+            let mut shared = self.shared.lock().expect("webauthn state poisoned");
+            let browser_id = shared
+                .offers
+                .iter()
+                .find_map(|(&browser_id, entry)| (entry.id == offer).then_some(browser_id))
+                .ok_or_else(|| anyhow::anyhow!("the passkey offer ended"))?;
+            let entry = shared.offers.remove(&browser_id).expect("offer found above");
+            let passkey = entry
+                .passkeys
+                .into_iter()
+                .nth(index)
+                .ok_or_else(|| anyhow::anyhow!("the passkey offer has no entry {index}"))?;
+            let responder = shared
+                .responder
+                .ok_or_else(|| anyhow::anyhow!("remote WebAuthn is off"))?;
+            (responder, passkey.credential_id)
+        };
+        // The sign-in starts a ceremony, which takes the lock, before this returns.
+        responder.select_passkey(offer, &credential_id)
+    }
+
+    /// Hides offer `offer`; the page's sign-in keeps waiting.
+    pub(crate) fn dismiss(&self, offer: u64) {
+        let mut shared = self.shared.lock().expect("webauthn state poisoned");
+        shared.offers.retain(|_, entry| entry.id != offer);
+    }
+
+    /// Lists the client's passkeys for `rp_id` over a channel of its own, answering query `id` with none when the
+    /// client is away or cannot list them.
+    fn query_passkeys(&self, id: u64, rp_id: String) {
+        let dispatch = {
+            let mut shared = self.shared.lock().expect("webauthn state poisoned");
+            match shared.events.clone() {
+                Some(events) if shared.enabled && shared.connected && !rp_id.is_empty() => {
+                    shared.passkey_queries.insert(id);
+                    Some((events, shared.generation, shared.next_guid()))
+                }
+                _ => None,
+            }
+        };
+        let Some((events, generation, transaction_id)) = dispatch else {
+            let responder = self.shared.lock().expect("webauthn state poisoned").responder;
+            if let Some(responder) = responder
+                && let Err(error) = responder.respond_passkeys(id, &[])
+            {
+                tracing::warn!(%error, id, "Failed to answer a passkey query");
+            }
+            return;
+        };
+        let event = create_credentials_event(Arc::clone(&self.shared), generation, id, rp_id, transaction_id);
+        if events.send(event).is_err() {
+            answer_passkeys(&self.shared, id, &[]);
         }
     }
 
@@ -302,6 +402,35 @@ impl WebAuthnInput {
             tracing::warn!(%error, id, "Failed to reject remote WebAuthn request");
         }
     }
+}
+
+/// Answers pending passkey query `id`, unless something already did.
+fn answer_passkeys(shared: &Mutex<Shared>, id: u64, passkeys: &[Passkey]) {
+    let responder = {
+        let mut shared = shared.lock().expect("webauthn state poisoned");
+        let pending = shared.passkey_queries.remove(&id);
+        shared.responder.filter(|_| pending)
+    };
+    if let Some(responder) = responder
+        && let Err(error) = responder.respond_passkeys(id, passkeys)
+    {
+        tracing::warn!(%error, id, "Failed to answer a passkey query");
+    }
+}
+
+/// The passkeys among `credentials` that sign in to `rp_id`.
+fn passkeys_for(rp_id: &str, credentials: Vec<CredentialMetadata>) -> Vec<Passkey> {
+    credentials
+        .into_iter()
+        .filter(|credential| credential.rp_id == rp_id && !credential.credential_id.is_empty())
+        .map(|credential| Passkey {
+            credential_id: credential.credential_id,
+            user_id: credential.user_id,
+            user_name: credential.user_name.unwrap_or_default(),
+            user_display_name: credential.user_display_name.unwrap_or_default(),
+            authenticator_name: credential.authenticator_name.unwrap_or_default(),
+        })
+        .collect()
 }
 
 impl Shared {
@@ -526,6 +655,88 @@ fn create_webauthn_event(
     }))
 }
 
+/// Answers its passkey query with none if its channel never opens.
+struct UnstartedQuery {
+    shared: Arc<Mutex<Shared>>,
+    id: u64,
+    armed: bool,
+}
+
+impl UnstartedQuery {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for UnstartedQuery {
+    fn drop(&mut self) {
+        if self.armed {
+            answer_passkeys(&self.shared, self.id, &[]);
+        }
+    }
+}
+
+fn create_credentials_event(
+    shared: Arc<Mutex<Shared>>,
+    generation: u64,
+    id: u64,
+    rp_id: String,
+    transaction_id: [u8; 16],
+) -> ServerEvent {
+    let mut unstarted = UnstartedQuery {
+        shared: Arc::clone(&shared),
+        id,
+        armed: true,
+    };
+    ServerEvent::CreateDynamicChannel(Box::new(move |channel_id| {
+        unstarted.disarm();
+        let (token, current, events) = {
+            let state = shared.lock().expect("webauthn state poisoned");
+            let token = ChannelGuard::new(&state.connection_token);
+            let current = state.connected && state.generation == generation && state.passkey_queries.contains(&id);
+            (token, current, state.events.clone())
+        };
+        if !current {
+            if let Some(events) = events {
+                let _ = events.send(token.close(channel_id));
+            }
+            answer_passkeys(&shared, id, &[]);
+            return Box::new(RdpewaServerRpc::aborted());
+        }
+        let done_shared = Arc::clone(&shared);
+        let close_token = token.clone();
+        let start_token = token;
+        let wanted = rp_id.clone();
+        Box::new(
+            RdpewaServerRpc::get_credentials(
+                rp_id,
+                transaction_id,
+                Box::new(move |result| {
+                    let events = done_shared.lock().expect("webauthn state poisoned").events.clone();
+                    if let Some(events) = events
+                        && close_token.is_current()
+                    {
+                        let _ = events.send(close_token.close(channel_id));
+                    }
+                    let passkeys = match result {
+                        Ok(credentials) => passkeys_for(&wanted, credentials),
+                        Err(hresult) => {
+                            // Clients before Windows 11 24H2 lack the command.
+                            tracing::debug!(
+                                hresult = format_args!("{hresult:#010x}"),
+                                "The client listed no passkeys"
+                            );
+                            Vec::new()
+                        }
+                    };
+                    answer_passkeys(&done_shared, id, &passkeys);
+                }),
+            )
+            .with_start_guard(Box::new(move || start_token.is_current())),
+        )
+    }))
+}
+
 fn create_cancel_event(
     shared: Arc<Mutex<Shared>>,
     generation: u64,
@@ -573,7 +784,9 @@ mod tests {
     use std::sync::Mutex;
 
     use ironrdp_core::encode_vec;
-    use ironrdp_rdpewa::{DeviceInfo, RdpewaRequest, RdpewaResponse, RpcCommand, S_OK, WebAuthnResponsePayload};
+    use ironrdp_rdpewa::{
+        DeviceInfo, E_NOTIMPL, RdpewaRequest, RdpewaResponse, RpcCommand, S_OK, WebAuthnResponsePayload,
+    };
     use tokio::sync::mpsc::unbounded_channel;
 
     use super::*;
@@ -598,9 +811,100 @@ mod tests {
         0
     }
 
+    static PASSKEY_ANSWERS: Mutex<Vec<(u64, Vec<Passkey>)>> = Mutex::new(Vec::new());
+    static SELECTIONS: Mutex<Vec<(u64, Vec<u8>)>> = Mutex::new(Vec::new());
+
+    unsafe extern "C" fn record_passkeys(
+        id: u64,
+        raw: *const crate::remote_devices::RawPasskey,
+        count: usize,
+    ) -> c_int {
+        let raw = if raw.is_null() || count == 0 {
+            &[][..]
+        } else {
+            // SAFETY: Test caller supplies `count` structs.
+            unsafe { std::slice::from_raw_parts(raw, count) }
+        };
+        let text = |ptr: *const std::ffi::c_char| {
+            // SAFETY: Test caller supplies NUL-terminated strings.
+            unsafe { std::ffi::CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+        };
+        let passkeys = raw
+            .iter()
+            .map(|raw| Passkey {
+                // SAFETY: Test caller supplies the stated lengths.
+                credential_id: unsafe { std::slice::from_raw_parts(raw.credential_id, raw.credential_id_size) }
+                    .to_vec(),
+                // SAFETY: As above.
+                user_id: unsafe { std::slice::from_raw_parts(raw.user_id, raw.user_id_size) }.to_vec(),
+                user_name: text(raw.user_name),
+                user_display_name: text(raw.user_display_name),
+                authenticator_name: text(raw.authenticator_name),
+            })
+            .collect();
+        PASSKEY_ANSWERS.lock().unwrap().push((id, passkeys));
+        0
+    }
+
+    unsafe extern "C" fn record_selection(offer: u64, credential_id: *const u8, size: usize) -> c_int {
+        // SAFETY: Test caller supplies `size` readable bytes.
+        let id = unsafe { std::slice::from_raw_parts(credential_id, size) }.to_vec();
+        SELECTIONS.lock().unwrap().push((offer, id));
+        0
+    }
+
     fn reset_records() {
         PLATFORM_VALUES.lock().unwrap().clear();
         RESPONSES.lock().unwrap().clear();
+        PASSKEY_ANSWERS.lock().unwrap().clear();
+        SELECTIONS.lock().unwrap().clear();
+    }
+
+    fn autofill_input() -> WebAuthnInput {
+        WebAuthnInput::with_responder(AuthenticatorResponder::for_test_with_autofill(
+            record_respond,
+            record_platform,
+            record_passkeys,
+            record_selection,
+        ))
+    }
+
+    fn credential(rp_id: &str, id: u8, user: &str) -> CredentialMetadata {
+        CredentialMetadata {
+            version: 4,
+            credential_id: vec![id; 16],
+            rp_id: rp_id.to_owned(),
+            user_id: vec![id, 0xEE],
+            user_name: Some(user.to_owned()),
+            user_display_name: Some(format!("{user} display")),
+            authenticator_name: Some("Windows Hello".to_owned()),
+            transports: 16,
+            ..CredentialMetadata::default()
+        }
+    }
+
+    fn passkey(id: u8, user: &str) -> Passkey {
+        Passkey {
+            credential_id: vec![id; 16],
+            user_id: vec![id, 0xEE],
+            user_name: user.to_owned(),
+            user_display_name: format!("{user} display"),
+            authenticator_name: "Windows Hello".to_owned(),
+        }
+    }
+
+    /// Opens the channel of the next queued RPC as `channel_id`, returning its processor and decoded request.
+    fn open_rpc(
+        events: &mut tokio::sync::mpsc::UnboundedReceiver<ServerEvent>,
+        channel_id: u32,
+    ) -> (Box<dyn ironrdp_dvc::DvcProcessor>, RdpewaRequest) {
+        let ServerEvent::CreateDynamicChannel(build) = events.try_recv().expect("RPC channel request") else {
+            panic!("expected dynamic channel creation");
+        };
+        let mut processor = build(channel_id);
+        let outbound = processor.start(channel_id).unwrap();
+        let decoded = RdpewaRequest::decode(&encode_vec(outbound[0].as_ref()).unwrap()).unwrap();
+        (processor, decoded)
     }
 
     fn sample_request() -> AuthenticatorRequest {
@@ -780,5 +1084,130 @@ mod tests {
         let mut reserved = reserved_build(34);
         webauthn.handle_browser_event(AuthenticatorEvent::Cancel { id: 4 });
         assert!(reserved.start(34).unwrap().is_empty());
+    }
+
+    // oracle: spec MS-RDPEWA §§2.2.2.2 and 4.5.1; mutant sending the query without rpId, offering another site's
+    // passkeys, or leaving the channel open.
+    #[test]
+    fn passkey_query_lists_the_client_passkeys_for_the_site() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_records();
+        let mut webauthn = autofill_input();
+        let (sender, mut events) = unbounded_channel();
+        webauthn.set_sender(sender);
+        webauthn.connected();
+
+        webauthn.handle_browser_event(AuthenticatorEvent::PasskeyQuery {
+            id: 7,
+            rp_id: "ctap.dev".to_owned(),
+        });
+        let (mut processor, request) = open_rpc(&mut events, 40);
+        assert_eq!(request.command, RpcCommand::GetCredentials);
+        assert_eq!(request.rp_id.as_deref(), Some("ctap.dev"));
+        assert!(request.webauthn_para.is_none());
+        assert!(PASSKEY_ANSWERS.lock().unwrap().is_empty());
+
+        let listed = CredentialMetadata::encode_list(&[
+            credential("ctap.dev", 1, "bob@example.com"),
+            credential("other.example", 2, "eve@example.com"),
+        ])
+        .unwrap();
+        processor
+            .process(40, &RdpewaResponse::with_payload(S_OK, listed).to_bytes())
+            .unwrap();
+
+        assert_eq!(
+            *PASSKEY_ANSWERS.lock().unwrap(),
+            [(7, vec![passkey(1, "bob@example.com")])]
+        );
+        let ServerEvent::CloseDynamicChannel { channel_id, .. } = events.try_recv().expect("close the query channel")
+        else {
+            panic!("expected dynamic channel close");
+        };
+        assert_eq!(channel_id, 40);
+    }
+
+    // oracle: mutant leaving a passkey query unanswered, which keeps the page's autofill from ever learning there
+    // is nothing to offer, or answering one twice.
+    #[test]
+    fn passkey_queries_get_one_empty_answer_when_the_client_cannot_list() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_records();
+        let mut webauthn = autofill_input();
+        let query = |id| AuthenticatorEvent::PasskeyQuery {
+            id,
+            rp_id: "ctap.dev".to_owned(),
+        };
+
+        // No client.
+        webauthn.handle_browser_event(query(1));
+        let (sender, mut events) = unbounded_channel();
+        webauthn.set_sender(sender);
+        webauthn.connected();
+
+        // A client before Windows 11 24H2.
+        webauthn.handle_browser_event(query(2));
+        let (mut processor, _) = open_rpc(&mut events, 41);
+        processor
+            .process(41, &RdpewaResponse::from_hresult(E_NOTIMPL).to_bytes())
+            .unwrap();
+        let _ = events.try_recv().expect("close the failed query channel");
+
+        // A channel that never opens.
+        webauthn.handle_browser_event(query(3));
+        drop(events.try_recv().expect("unopened query channel"));
+
+        // A disconnect mid-query, after which the late reply changes nothing.
+        webauthn.handle_browser_event(query(4));
+        let (mut processor, _) = open_rpc(&mut events, 42);
+        webauthn.disconnected();
+        let listed = CredentialMetadata::encode_list(&[credential("ctap.dev", 1, "bob@example.com")]).unwrap();
+        let _ = processor.process(42, &RdpewaResponse::with_payload(S_OK, listed).to_bytes());
+
+        let answers = PASSKEY_ANSWERS.lock().unwrap();
+        assert_eq!(
+            *answers,
+            [(1, Vec::new()), (2, Vec::new()), (3, Vec::new()), (4, Vec::new())]
+        );
+    }
+
+    // oracle: mutant showing an offer in another tab, keeping a withdrawn or used offer, or selecting another
+    // credential than the one picked.
+    #[test]
+    fn passkey_offers_follow_their_browser_until_used_or_withdrawn() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_records();
+        let webauthn = autofill_input();
+        let offer = |id, browser_id, passkeys| AuthenticatorEvent::PasskeyOffer {
+            id,
+            browser_id,
+            rp_id: "ctap.dev".to_owned(),
+            passkeys,
+        };
+
+        webauthn.handle_browser_event(offer(
+            3,
+            9,
+            vec![passkey(1, "bob@example.com"), passkey(2, "alice@example.com")],
+        ));
+        assert_eq!(webauthn.passkey_offer(8), None);
+        let shown = webauthn.passkey_offer(9).expect("offer for browser 9");
+        assert_eq!(shown.id, 3);
+        assert_eq!(shown.rp_id, "ctap.dev");
+        assert_eq!(shown.passkeys.len(), 2);
+
+        webauthn.sign_in(3, 1).unwrap();
+        assert_eq!(*SELECTIONS.lock().unwrap(), [(3, vec![2; 16])]);
+        assert_eq!(webauthn.passkey_offer(9), None);
+        assert!(webauthn.sign_in(3, 0).is_err());
+
+        webauthn.handle_browser_event(offer(4, 9, vec![passkey(1, "bob@example.com")]));
+        webauthn.handle_browser_event(offer(4, 9, Vec::new()));
+        assert_eq!(webauthn.passkey_offer(9), None);
+
+        webauthn.handle_browser_event(offer(5, 9, vec![passkey(1, "bob@example.com")]));
+        webauthn.dismiss(5);
+        assert_eq!(webauthn.passkey_offer(9), None);
+        assert_eq!(SELECTIONS.lock().unwrap().len(), 1);
     }
 }

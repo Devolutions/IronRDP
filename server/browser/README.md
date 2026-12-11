@@ -22,7 +22,7 @@ The patches are in `server/browser/patches`:
 | Patch | Tree | Purpose |
 | --- | --- | --- |
 | `isolated-clipboard.patch` | CEF | Process-private clipboard and its C API, including pasted files |
-| `remote-devices-cef.patch` | CEF, after the clipboard patch | C API for remote camera, microphone, and WebAuthn |
+| `remote-devices-cef.patch` | CEF, after the clipboard patch | C API for remote camera, microphone, WebAuthn, and passkey autofill |
 | `remote-devices-chromium.patch` | Chromium | Embedder-fed capture devices, WebAuthn authenticator, permission prompts on a headless screen, and off-UI-thread loopback worker teardown |
 | `in-process-audio-shutdown.patch` | Chromium | Stops the in-process audio service before its `AudioManager` |
 | `missing-build-deps.patch` | Chromium | Declares the generated headers CEF's views patch makes `contents_web_view` include, so cached builds cannot compile it first |
@@ -254,6 +254,9 @@ Tabs always start with an empty geolocation override (`POSITION_UNAVAILABLE`) an
 Web Authentication ceremonies go to the client over `WebAuthN_Channel` (`MS-RDPEWA`) unless `--webauthn=false` turns them off.
 On connect, the bridge queries client platform-authenticator availability (`IUVPAA`), forwards registration, assertion, and cancellation with `clientDataJSON` and ceremony options, and clears availability and pending requests on disconnect.
 With `--webauthn=false`, or when the client does not expose `WebAuthN_Channel`, Web Authentication requests fail closed without reaching host authenticators.
+Passkey autofill (`mediation: "conditional"`) lists the client's passkeys for the site with `GET_CREDENTIALS` and offers them in the bottom bar; picking one sends the sign-in to the client for that passkey.
+Clients before Windows 11 24H2 cannot list passkeys, so nothing is offered and the page's request keeps waiting, and conditional create (passkey upgrade) always fails, as the client cannot create a passkey without prompting.
+Autofill needs a CEF runtime with the autofill C API; older runtimes report it unavailable.
 A macOS ARM64 loopback test verified `MS-RDPEGFX` desktop streaming, synthetic client audio, `RDPSND` playback, camera frames (including H.264), `RDPEI` touch and pen input, `MS-RDPEL` geolocation, timezone emulation, pointer cursors, and WebAuthn ceremonies over RDP; the media suites check the same on Windows x64 and Linux x64 with a synthetic client, and physical devices remain unverified.
 Desktop capture is always denied, so pages cannot capture the host display.
 

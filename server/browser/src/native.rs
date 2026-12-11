@@ -1918,6 +1918,11 @@ impl Engine {
         self.downloads.status()
     }
 
+    /// The CEF identifier of tab `tab`'s browser.
+    pub fn browser_id(&self, tab: i32) -> Option<i32> {
+        self.tabs.get(&tab).map(|entry| entry.browser.identifier())
+    }
+
     /// Hands back a paint event's pixel buffer for the next paint to reuse.
     pub fn recycle(&self, buffer: Vec<u8>) {
         let mut buffers = self.buffers.borrow_mut();

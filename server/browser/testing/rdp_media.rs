@@ -29,9 +29,9 @@ use ironrdp_rdpel::client::LocationClient;
 use ironrdp_rdpel::pdu::{BaseLocation3dPdu, Location2dDeltaPdu, LocationPdu};
 use ironrdp_rdpewa::pdu::{CborKey, CborValue, decode_all, encode_to_vec};
 use ironrdp_rdpewa::{
-    DeviceInfo, E_ABORT, E_INVALIDARG, RdpewaClient, RdpewaClientHandler, RdpewaHandlerError, RdpewaResponse,
-    RdpewaResponseSender, RdpewaResult, WebAuthnDispatch, WebAuthnOperationRequest, WebAuthnOperationResponse,
-    WebAuthnSubcommand,
+    CredentialMetadata, DeviceInfo, E_ABORT, E_INVALIDARG, RdpewaClient, RdpewaClientHandler, RdpewaHandlerError,
+    RdpewaResponse, RdpewaResponseSender, RdpewaResult, WebAuthnDispatch, WebAuthnOperationRequest,
+    WebAuthnOperationResponse, WebAuthnSubcommand,
 };
 use ironrdp_rdpsnd::client::{Rdpsnd, RdpsndClientHandler};
 use ironrdp_rdpsnd::pdu::{AudioFormat, PitchPdu, VolumePdu, WaveFormat};
@@ -405,6 +405,23 @@ impl RdpewaClientHandler for WebAuthn {
         Ok(true)
     }
 
+    // UNTESTED: no suite signs in through passkey autofill yet, as the CEF runtime it needs is still to be built.
+    // Once it is, a conditional get() in rdp_media.html should list this credential in the bottom bar.
+    fn get_credentials(&mut self, rp_id: &str) -> RdpewaResult<Vec<CredentialMetadata>> {
+        eprintln!("Synthetic WebAuthn credentials listed for {rp_id}");
+        Ok(vec![CredentialMetadata {
+            version: 4,
+            credential_id: test_credential_id(rp_id),
+            rp_id: rp_id.to_owned(),
+            user_id: vec![1, 2, 3, 4],
+            user_name: Some("user@localhost".to_owned()),
+            user_display_name: Some("User".to_owned()),
+            authenticator_name: Some("Synthetic authenticator".to_owned()),
+            transports: 16,
+            ..CredentialMetadata::default()
+        }])
+    }
+
     fn cancel_current_operation(&mut self, cancellation_id: &[u8]) -> RdpewaResult<()> {
         if cancellation_id.len() != 16 {
             return Err(RdpewaHandlerError::new(E_INVALIDARG, "invalid cancellation GUID"));
@@ -495,18 +512,140 @@ impl RdpewaClientHandler for WebAuthn {
                     ));
                 }
                 eprintln!("Synthetic WebAuthn assertion checked");
+                let credential_id = test_credential_id(rp_id);
+                let allowed = match ctap.get(&CborKey::Int(3)) {
+                    None => true,
+                    Some(list) => list.as_array().is_ok_and(|descriptors| {
+                        descriptors.iter().any(|descriptor| {
+                            descriptor
+                                .as_map()
+                                .ok()
+                                .and_then(|descriptor| descriptor.get(&CborKey::text("id")))
+                                .and_then(|id| id.as_bytes().ok())
+                                == Some(credential_id.as_slice())
+                        })
+                    }),
+                };
+                if !allowed {
+                    eprintln!("Synthetic WebAuthn has no matching credential");
+                    // CTAP2_ERR_NO_CREDENTIALS
+                    return Ok(WebAuthnDispatch::Sync(WebAuthnOperationResponse {
+                        device_info: DeviceInfo::default(),
+                        status: 0x2E,
+                        response: vec![0x2E],
+                    }));
+                }
+                let response = build_get_assertion_ctap(rp_id, hash)?;
+                eprintln!("Synthetic WebAuthn assertion signed");
                 Ok(WebAuthnDispatch::Sync(WebAuthnOperationResponse {
-                    device_info: DeviceInfo::default(),
-                    status: 0x2E,
-                    response: vec![0x2E],
+                    device_info: DeviceInfo {
+                        aa_guid: self.aaguid,
+                        ..DeviceInfo::default()
+                    },
+                    status: 0,
+                    response,
                 }))
             }
         }
     }
 }
 
+/// The fixture's one credential ID for `rp_id`.
+fn test_credential_id(rp_id: &str) -> Vec<u8> {
+    Sha256::digest(rp_id.as_bytes())[..16].to_vec()
+}
+
+/// Order n of the NIST P-256 group, big-endian (FIPS 186-4 §D.1.2.3).
+const P256_N: [u8; 32] = [
+    0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xBC, 0xE6, 0xFA,
+    0xAD, 0xA7, 0x17, 0x9E, 0x84, 0xF3, 0xB9, 0xCA, 0xC2, 0xFC, 0x63, 0x25, 0x51,
+];
+
+/// Returns `(a + b) mod n` for big-endian 256-bit `a` and `b`, where `b < n`.
+fn add_mod_p256_n(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
+    let mut sum = [0u8; 33];
+    let mut carry = 0u16;
+    for i in (0..32).rev() {
+        let digit = u16::from(a[i]) + u16::from(b[i]) + carry;
+        sum[i + 1] = digit.to_le_bytes()[0];
+        carry = digit >> 8;
+    }
+    sum[0] = carry.to_le_bytes()[0];
+    let mut n = [0u8; 33];
+    n[1..].copy_from_slice(&P256_N);
+    // a < 2^256 and b < n, so a + b < 3n: at most two subtractions.
+    while sum >= n {
+        let mut borrow = 0i16;
+        for i in (0..33).rev() {
+            let mut digit = i16::from(sum[i]) - i16::from(n[i]) - borrow;
+            borrow = i16::from(digit < 0);
+            if digit < 0 {
+                digit += 256;
+            }
+            sum[i] = u8::try_from(digit).expect("digit fits a byte");
+        }
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&sum[1..]);
+    out
+}
+
+/// DER-encodes an ECDSA signature as a SEQUENCE of the INTEGERs `r` and `s` (RFC 3279 §2.2.3).
+fn der_ecdsa_signature(r: &[u8; 32], s: &[u8; 32]) -> Vec<u8> {
+    let integer = |value: &[u8; 32]| {
+        let first = value.iter().position(|byte| *byte != 0).unwrap_or(31);
+        let mut out = vec![0x02];
+        let value = &value[first..];
+        let pad = value[0] & 0x80 != 0;
+        out.push(u8::try_from(value.len() + usize::from(pad)).expect("short integer"));
+        if pad {
+            out.push(0);
+        }
+        out.extend_from_slice(value);
+        out
+    };
+    let body = [integer(r), integer(s)].concat();
+    let mut out = vec![0x30, u8::try_from(body.len()).expect("short signature")];
+    out.extend(body);
+    out
+}
+
+/// Signs `message` as the fixture's credential, whose private key is 1 (public key G).
+///
+/// With the nonce k = 1, ECDSA gives r = Gx and s = (z + r·d) / k = z + Gx (mod n), where z is SHA-256(message).
+/// Verifiers accept it, though a fixed nonce and key are never secure.
+fn sign_as_test_credential(message: &[u8]) -> Vec<u8> {
+    let z: [u8; 32] = Sha256::digest(message).into();
+    der_ecdsa_signature(&P256_X, &add_mod_p256_n(&z, &P256_X))
+}
+
+/// Builds a CTAP2 authenticatorGetAssertion response for the fixture's credential (CTAP2 §6.2).
+fn build_get_assertion_ctap(rp_id: &str, client_data_hash: &[u8]) -> RdpewaResult<Vec<u8>> {
+    let mut auth_data = Sha256::digest(rp_id.as_bytes()).to_vec();
+    // User present and verified, signature counter 1.
+    auth_data.extend_from_slice(&[0x05, 0, 0, 0, 1]);
+    let mut signed = auth_data.clone();
+    signed.extend_from_slice(client_data_hash);
+
+    let mut credential = std::collections::BTreeMap::new();
+    credential.insert(CborKey::text("id"), CborValue::Bytes(test_credential_id(rp_id)));
+    credential.insert(CborKey::text("type"), CborValue::Text("public-key".to_owned()));
+    let mut user = std::collections::BTreeMap::new();
+    user.insert(CborKey::text("id"), CborValue::Bytes(vec![1, 2, 3, 4]));
+    let mut ctap_map = std::collections::BTreeMap::new();
+    ctap_map.insert(CborKey::Int(1), CborValue::Map(credential));
+    ctap_map.insert(CborKey::Int(2), CborValue::Bytes(auth_data));
+    ctap_map.insert(CborKey::Int(3), CborValue::Bytes(sign_as_test_credential(&signed)));
+    ctap_map.insert(CborKey::Int(4), CborValue::Map(user));
+    let mut out = vec![0x00];
+    out.extend_from_slice(
+        &encode_to_vec(&CborValue::Map(ctap_map)).map_err(|_| RdpewaHandlerError::fail("encode assertion"))?,
+    );
+    Ok(out)
+}
+
 fn build_make_credential_ctap(rp_id: &str, aaguid: &[u8; 16]) -> RdpewaResult<Vec<u8>> {
-    let credential_id = &Sha256::digest(rp_id.as_bytes())[..16];
+    let credential_id = &test_credential_id(rp_id);
     let mut auth_data = Sha256::digest(rp_id.as_bytes()).to_vec();
     auth_data.extend_from_slice(&[0x45, 0, 0, 0, 0]);
     auth_data.extend_from_slice(aaguid);

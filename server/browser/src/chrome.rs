@@ -1,9 +1,10 @@
-//! The browser chrome: the tab strip, the toolbar and the download bar.
+//! The browser chrome: the tab strip, the toolbar and the bottom bar, which shows downloads or passkeys to sign in
+//! with.
 //!
 //! They are a small Avalonia UI tree drawn in memory by rustolonia's Rust core (`rustolonia_core::offscreen`),
 //! into the frame rows the chrome owns; web content never passes through here. The model pushes what the chrome
-//! shows ([`BarState`], [`Chrome::set_download_status`]) and forwards pointer input; the chrome reports what was
-//! clicked as [`Command`]s and draws only what changed, reporting those rectangles as damage.
+//! shows ([`BarState`], [`Chrome::set_download_status`], [`Chrome::set_passkeys`]) and forwards pointer input; the
+//! chrome reports what was clicked as [`Command`]s and draws only what changed, reporting those rectangles as damage.
 //!
 //! The UI tree lives in the thread's rustolonia arena, so a `Chrome` must stay on the thread that created it.
 
@@ -24,8 +25,10 @@ use rustolonia_core::value::Transform;
 pub const BAR_HEIGHT: f64 = 80.0;
 /// The tab strip's height, in device-independent pixels.
 pub const TAB_STRIP_HEIGHT: f64 = 40.0;
-/// The download bar's height, in device-independent pixels.
+/// The bottom bar's height, in device-independent pixels.
 pub const DOWNLOAD_BAR_HEIGHT: f64 = 36.0;
+/// The most passkeys the bottom bar offers at once.
+pub const PASSKEY_SLOTS: usize = 3;
 /// The most tabs the strip shows.
 pub const TAB_SLOTS: usize = 8;
 /// Steps of the loading indicator's turn.
@@ -49,6 +52,18 @@ pub enum Command {
     Reload,
     Stop,
     CancelDownloads,
+    /// Sign in with the offered passkey at this index.
+    SignIn(usize),
+    DismissPasskeys,
+}
+
+/// Passkeys a page offers for sign-in, which the bottom bar shows instead of downloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasskeyChoice {
+    /// The site the passkeys sign in to.
+    pub rp_id: String,
+    /// A label for each passkey, such as its account name; the bar shows the first [`PASSKEY_SLOTS`].
+    pub accounts: Vec<String>,
 }
 
 /// What is under a point of the chrome.
@@ -119,6 +134,13 @@ enum Surface {
     Download,
 }
 
+struct PasskeyNodes {
+    panel: NodeId,
+    download_panel: NodeId,
+    prompt: NodeId,
+    buttons: Vec<(NodeId, NodeId)>,
+}
+
 pub struct Chrome {
     scale: f64,
     width: u32,
@@ -126,6 +148,7 @@ pub struct Chrome {
     nodes: BarNodes,
     download: OffscreenView,
     download_status: NodeId,
+    passkeys: PasskeyNodes,
     commands: Rc<RefCell<Vec<Command>>>,
     /// What was last pushed to the bar, to skip unchanged updates.
     shown: Option<BarState>,
@@ -179,6 +202,20 @@ impl Chrome {
         };
         let download_status = find(&download, "Status")?;
         let download_cancel = find(&download, "Cancel")?;
+        let passkeys = PasskeyNodes {
+            panel: find(&download, "PasskeyPanel")?,
+            download_panel: find(&download, "DownloadPanel")?,
+            prompt: find(&download, "PasskeyPrompt")?,
+            buttons: (0..PASSKEY_SLOTS)
+                .map(|index| {
+                    Ok((
+                        find(&download, &format!("Passkey{index}"))?,
+                        find(&download, &format!("PasskeyLabel{index}"))?,
+                    ))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?,
+        };
+        let passkey_dismiss = find(&download, "PasskeyDismiss")?;
         let commands = Rc::new(RefCell::new(Vec::new()));
         let on = |view: &OffscreenView, node: NodeId, command: Command| {
             let commands = Rc::clone(&commands);
@@ -192,6 +229,10 @@ impl Chrome {
         on(&bar, nodes.back, Command::Back);
         on(&bar, nodes.forward, Command::Forward);
         on(&download, download_cancel, Command::CancelDownloads);
+        for (index, &(button, _)) in passkeys.buttons.iter().enumerate() {
+            on(&download, button, Command::SignIn(index));
+        }
+        on(&download, passkey_dismiss, Command::DismissPasskeys);
         // Reload and stop share a button.
         {
             let commands = Rc::clone(&commands);
@@ -210,6 +251,7 @@ impl Chrome {
             nodes,
             download,
             download_status,
+            passkeys,
             commands,
             shown: None,
             captured: None,
@@ -241,7 +283,7 @@ impl Chrome {
         self.bar.pixel_size().1
     }
 
-    /// The download bar's height in device pixels.
+    /// The bottom bar's height in device pixels.
     pub fn download_height(&self) -> u32 {
         self.download.pixel_size().1
     }
@@ -340,10 +382,30 @@ impl Chrome {
         self.bar.update();
     }
 
-    /// Shows `status` in the download bar.
+    /// Shows `status` in the bottom bar while it offers no passkeys.
     pub fn set_download_status(&mut self, status: &str) {
         let node = self.download_status;
         with_ui(|ui| set(ui, node, p::TEXT, Value::from(status)));
+        self.download.update();
+    }
+
+    /// Offers `choice` in the bottom bar in place of the download status, or goes back to it.
+    pub fn set_passkeys(&mut self, choice: Option<&PasskeyChoice>) {
+        let nodes = &self.passkeys;
+        with_ui(|ui| {
+            set(ui, nodes.panel, p::IS_VISIBLE, Value::Bool(choice.is_some()));
+            set(ui, nodes.download_panel, p::IS_VISIBLE, Value::Bool(choice.is_none()));
+            let Some(choice) = choice else { return };
+            let prompt = format!("Sign in to {} with a passkey", choice.rp_id);
+            set(ui, nodes.prompt, p::TEXT, Value::from(prompt.as_str()));
+            for (index, &(button, label)) in nodes.buttons.iter().enumerate() {
+                let account = choice.accounts.get(index);
+                set(ui, button, p::IS_VISIBLE, Value::Bool(account.is_some()));
+                if let Some(account) = account {
+                    set(ui, label, p::TEXT, Value::from(account.as_str()));
+                }
+            }
+        });
         self.download.update();
     }
 
@@ -555,6 +617,8 @@ const LOCK: &str = "M5.25,6.5 V4.75 A2.75,2.75 0 0 1 10.75,4.75 V6.5 M4.75,6.5 H
                     A1.5,1.5 0 0 1 11.25,14 H4.75 A1.5,1.5 0 0 1 3.25,12.5 V8 A1.5,1.5 0 0 1 4.75,6.5 Z M8,10 V10.5";
 const INFO: &str = "M8,1.5 A6.5,6.5 0 1 0 8,14.5 A6.5,6.5 0 1 0 8,1.5 M8,7.25 V11.25 M8,4.75 V4.85";
 const DOWNLOAD: &str = "M8,1.5 V10.5 M4.25,6.75 L8,10.5 L11.75,6.75 M2.5,14 H13.5";
+const KEY: &str = "M10.75,1.75 A3.5,3.5 0 1 1 10.75,8.75 A3.5,3.5 0 1 1 10.75,1.75 M8.3,7.7 L2,14 M3.75,12.25 L5.5,14 \
+                   M5.5,10.5 L7,12 M11.5,4.25 V4.35";
 
 // Microsoft Edge's light theme, measured from Edge 158 on Windows 11: a grey strip, a white active tab outlined
 // like the toolbar it opens into, a white toolbar with square-rounded buttons and a pill address field with a thin
@@ -765,20 +829,46 @@ fn bar_xaml() -> String {
     )
 }
 
+fn passkey_xaml(index: usize) -> String {
+    format!(
+        r##"
+          <Button Name="Passkey{index}" Classes="chrome" Height="28" Padding="12,0" Margin="0,0,6,0"
+                  VerticalAlignment="Center" Background="#FFFFFF" BorderBrush="#D1D1D1" BorderThickness="1"
+                  MaxWidth="240" IsVisible="False">
+            <TextBlock Name="PasskeyLabel{index}" FontSize="12" Foreground="#242424"
+                       TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
+          </Button>"##
+    )
+}
+
 fn download_xaml() -> String {
+    let passkeys: String = (0..PASSKEY_SLOTS).map(passkey_xaml).collect();
     format!(
         r##"<Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Background="#FFFFFF" FontFamily="$Default">
   {STYLES}
   <Border BorderBrush="#E0E0E0" BorderThickness="0,1,0,0">
-    <DockPanel Margin="12,0,8,0">
-      <Button Name="Cancel" Classes="chrome" DockPanel.Dock="Right" Height="28" Padding="12,0"
-              VerticalAlignment="Center" Background="#FFFFFF" BorderBrush="#D1D1D1" BorderThickness="1"
-              FontSize="12" Content="Cancel all"/>
-      <Path DockPanel.Dock="Left" Classes="icon faint" Data="{DOWNLOAD}" Margin="0,0,10,0"/>
-      <TextBlock Name="Status" VerticalAlignment="Center" FontSize="12" Foreground="#424242"
-                 TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
-    </DockPanel>
+    <Grid>
+      <DockPanel Name="DownloadPanel" Margin="12,0,8,0">
+        <Button Name="Cancel" Classes="chrome" DockPanel.Dock="Right" Height="28" Padding="12,0"
+                VerticalAlignment="Center" Background="#FFFFFF" BorderBrush="#D1D1D1" BorderThickness="1"
+                FontSize="12" Content="Cancel all"/>
+        <Path DockPanel.Dock="Left" Classes="icon faint" Data="{DOWNLOAD}" Margin="0,0,10,0"/>
+        <TextBlock Name="Status" VerticalAlignment="Center" FontSize="12" Foreground="#424242"
+                   TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
+      </DockPanel>
+      <DockPanel Name="PasskeyPanel" Margin="12,0,8,0" IsVisible="False">
+        <Button Name="PasskeyDismiss" Classes="chrome small" DockPanel.Dock="Right">
+          <Path Classes="icon tiny" Data="{CLOSE}" StrokeThickness="1"/>
+        </Button>
+        <Path DockPanel.Dock="Left" Classes="icon faint" Data="{KEY}" Margin="0,0,10,0"/>
+        <TextBlock Name="PasskeyPrompt" DockPanel.Dock="Left" VerticalAlignment="Center" FontSize="12"
+                   Foreground="#424242" Margin="0,0,12,0" MaxWidth="320" TextTrimming="CharacterEllipsis"
+                   TextWrapping="NoWrap"/>
+        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">{passkeys}
+        </StackPanel>
+      </DockPanel>
+    </Grid>
   </Border>
 </Window>"##
     )
