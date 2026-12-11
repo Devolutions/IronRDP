@@ -801,7 +801,8 @@ async fn main() -> anyhow::Result<()> {
                                 }
                             }
                             RdpOutputEvent::PointerBitmap(pointer) => {
-                                if !pointer_received && pointer.width == 24 && pointer.height == 24 {
+                                // The page's button shows Chromium's hand cursor, 25x25 at this client's 100% scale.
+                                if !pointer_received && pointer.width == 25 && pointer.height == 25 {
                                     pointer_received = true;
                                     eprintln!("Synthetic pointer bitmap received");
                                 }
