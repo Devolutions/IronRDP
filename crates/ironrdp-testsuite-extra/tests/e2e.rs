@@ -148,6 +148,78 @@ async fn server_handle_shutdown_during_a_session_also_stops_the_listener() {
         .expect("one shutdown must disconnect the client and stop the listener");
 }
 
+// oracle: regression from review of #2715, a shutdown held behind writes to a client that stopped reading
+#[tokio::test]
+async fn server_handle_shutdown_does_not_wait_for_a_client_that_stopped_reading() {
+    let (mut server, display_tx) = hybrid_server();
+    let handle = server.handle().clone();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let paused = Arc::new(AtomicBool::new(false));
+    let blocked = Arc::new(AtomicBool::new(false));
+    let mut source = GatedListenerSource {
+        listener,
+        paused: Arc::clone(&paused),
+        blocked: Arc::clone(&blocked),
+        unpaused: Arc::new(tokio::sync::Notify::new()),
+    };
+
+    let local = tokio::task::LocalSet::new();
+    let test = Box::pin(local.run_until(async move {
+        let server_task = tokio::task::spawn_local(async move { server.serve(&mut source).await });
+        let (client, _) = connect_client(addr, |client_addr| {
+            connector::ClientConnector::new(hybrid_client_config(), client_addr)
+        })
+        .await;
+
+        // The client stops reading, so the server's next write never completes.
+        paused.store(true, Ordering::Release);
+        display_tx
+            .send(DisplayUpdate::HidePointer)
+            .expect("send pointer update");
+        assert!(
+            poll_until(|| blocked.load(Ordering::Acquire)).await,
+            "the display update write stalled"
+        );
+
+        handle.shutdown("stop serving").unwrap();
+        server_task.await.unwrap().unwrap();
+        drop(client);
+    }));
+    // The server gives a client that does not read five seconds to take the last PDUs.
+    tokio::time::timeout(Duration::from_secs(15), test)
+        .await
+        .expect("shutdown must stop the server while a write to the client is stalled");
+}
+
+/// A [`server::ConnectionSource`] over a TCP listener whose connections stall their writes while `paused` is set.
+struct GatedListenerSource {
+    listener: TcpListener,
+    paused: Arc<AtomicBool>,
+    blocked: Arc<AtomicBool>,
+    unpaused: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl server::ConnectionSource for GatedListenerSource {
+    type Stream = WriteGate<TcpStream>;
+
+    async fn accept(&mut self) -> std::io::Result<Option<server::IncomingConnection<Self::Stream>>> {
+        let (stream, peer) = self.listener.accept().await?;
+        let gated = WriteGate {
+            inner: stream,
+            paused: Arc::clone(&self.paused),
+            blocked: Arc::clone(&self.blocked),
+            unpaused: Arc::clone(&self.unpaused),
+        };
+        Ok(Some(server::IncomingConnection::new(
+            gated,
+            server::TransportTls::Managed,
+            Some(peer),
+        )))
+    }
+}
+
 // oracle: mutant local_addr discarding the event loop's address reply
 #[tokio::test]
 async fn server_handle_local_addr_reports_the_bound_listener() {

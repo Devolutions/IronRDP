@@ -1700,6 +1700,7 @@ pub enum ServerEvent {
     ///
     /// Unlike [`Self::Quit`], [`RdpServer::serve`] and [`RdpServer::run`] return whatever the server was doing when
     /// the event arrived, including when a client disconnected at the same time.
+    /// A client that stopped reading is disconnected without waiting for the events queued before this one.
     Shutdown(String),
     /// End this connection because an authenticated candidate is taking the
     /// session over — a preemption, not a plain quit.
@@ -2068,6 +2069,14 @@ fn next_probe<'a, S>(
 
 /// How long a redirected client has to close the connection before the server closes it.
 const REDIRECTION_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Why the client loop woke for server events.
+enum EventWake {
+    /// The output queue is idle and events are staged or were received into the batch.
+    Batch,
+    /// The output queue is busy, and this event was received, or `None` once the channel closed.
+    Stalled(Option<ServerEvent>),
+}
 
 /// Why the client loop of an activation ended.
 #[derive(Debug, PartialEq)]
@@ -4979,6 +4988,10 @@ impl RdpServer {
                 })
                 .count()
         };
+        // Latched before dispatching, since an event that fails drops the rest of the batch.
+        if events.iter().any(|event| matches!(event, ServerEvent::Shutdown(_))) {
+            self.shutdown_requested = true;
+        }
         let mut pending = core::mem::take(events).into_iter();
         while let Some(event) = pending.next() {
             // Validity-guarded stateful events and audio waves wait for earlier queued writes to finish so a stale
@@ -5710,37 +5723,65 @@ impl RdpServer {
                         }
                     })
                 }
-                has_events = async {
+                // Server events are dispatched only when what was queued before is on the wire. While writes are
+                // stalled they are read one at a time into `staged_events`, so a shutdown is not held behind a client
+                // that stopped reading. The final flush timeout then bounds the close.
+                wake = async {
+                    if !queue_idle {
+                        return EventWake::Stalled(ev_receiver.recv().await);
+                    }
                     if !self.staged_events.is_empty() {
-                        return true;
+                        return EventWake::Batch;
                     }
-                    0 < ev_receiver.recv_many(&mut events, 100).await
-                }, if queue_idle => {
-                    if !has_events {
-                        debug!("Server event channel closed, stopping");
-                        break Ok(LoopExit::Disconnect);
+                    if 0 < ev_receiver.recv_many(&mut events, 100).await {
+                        EventWake::Batch
+                    } else {
+                        EventWake::Stalled(None)
                     }
-                    self.staged_events.append(&mut events);
-                    while let Ok(ev) = ev_receiver.try_recv() {
-                        self.staged_events.push(ev);
-                    }
+                } => {
+                    let event = match wake {
+                        EventWake::Batch => None,
+                        EventWake::Stalled(event) => Some(event),
+                    };
+                    match event {
+                        None => {
+                            self.staged_events.append(&mut events);
+                            while let Ok(ev) = ev_receiver.try_recv() {
+                                self.staged_events.push(ev);
+                            }
 
-                    let batch_size = self.staged_events.len();
-                    let dispatch_start = Instant::now();
-                    let mut staged = core::mem::take(&mut self.staged_events);
-                    let result = self
-                        .dispatch_server_events(conn, &mut staged, &mut writer)
-                        .await;
-                    self.staged_events = staged;
-                    let result = result?;
-                    let dispatch_ms = u64::try_from(dispatch_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            let batch_size = self.staged_events.len();
+                            let dispatch_start = Instant::now();
+                            let mut staged = core::mem::take(&mut self.staged_events);
+                            let result = self
+                                .dispatch_server_events(conn, &mut staged, &mut writer)
+                                .await;
+                            self.staged_events = staged;
+                            let result = result?;
+                            let dispatch_ms =
+                                u64::try_from(dispatch_start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-                    if 100 <= dispatch_ms {
-                        tracing::warn!(batch_size, dispatch_ms, "Server event batch stalled");
-                    } else if 1 < batch_size {
-                        tracing::trace!(batch_size, dispatch_ms, "Dispatched server event batch");
+                            if 100 <= dispatch_ms {
+                                tracing::warn!(batch_size, dispatch_ms, "Server event batch stalled");
+                            } else if 1 < batch_size {
+                                tracing::trace!(batch_size, dispatch_ms, "Dispatched server event batch");
+                            }
+                            ConnectionIteration::state(result)
+                        }
+                        Some(None) => {
+                            debug!("Server event channel closed, stopping");
+                            break Ok(LoopExit::Disconnect);
+                        }
+                        Some(Some(ServerEvent::Shutdown(reason))) => {
+                            debug!(queued_bytes, "Got shutdown event while writes are stalled: {reason}");
+                            self.shutdown_requested = true;
+                            break Ok(LoopExit::Disconnect);
+                        }
+                        Some(Some(event)) => {
+                            self.staged_events.push(event);
+                            ConnectionIteration::state(ControlFlow::Continue(()))
+                        }
                     }
-                    ConnectionIteration::state(result)
                 }
                 _ = cookie_interval.tick() => {
                     self.rotate_auto_reconnect_cookie(conn, &mut writer)
@@ -8343,6 +8384,53 @@ mod cliprdr_error_tests {
             "the session must keep running after a refused clipboard message, got {state:?}"
         );
         assert!(writer.0.is_empty(), "a refused message has nothing to put on the wire");
+    }
+
+    /// A shutdown queued behind an event that fails still stops the server, although the failure drops the rest of
+    /// the batch.
+    // oracle: regression from review of #2715, a failing event dropping a shutdown queued behind it
+    #[tokio::test]
+    async fn a_shutdown_behind_a_failing_event_is_still_reported() {
+        let mut server = RdpServer::builder()
+            .with_addr((Ipv4Addr::LOCALHOST, 0))
+            .with_no_security()
+            .with_no_input()
+            .with_no_display()
+            .build();
+
+        let cliprdr: CliprdrServer = Cliprdr::new(Box::new(SilentBackend));
+        let mut static_channels = StaticChannelSet::new();
+        static_channels.insert(cliprdr);
+        static_channels.attach_channel_id(TypeId::of::<CliprdrServer>(), 1004);
+        let mut conn = ConnectionDriver::with_stage(test_stage_builder(static_channels).build());
+
+        let (completion, _completion_rx) = oneshot::channel();
+        let permit = Arc::new(tokio::sync::Semaphore::new(1))
+            .try_acquire_owned()
+            .expect("permit");
+        let mut events = vec![
+            ServerEvent::StaticChannelWithCompletion {
+                name: ChannelName::from_static(b"cliprdr\0"),
+                payload: vec![0; 8],
+                completion,
+                permit,
+                is_current: Box::new(|| true),
+            },
+            ServerEvent::Shutdown("stop serving".to_owned()),
+        ];
+
+        // A stopped writer refuses the static channel write.
+        let queue = OutboundQueue::default();
+        queue.closed.set(true);
+        let result = server
+            .dispatch_server_events(&mut conn, &mut events, &mut QueuedWriter::new(&queue))
+            .await;
+
+        assert!(result.is_err(), "the write to a stopped writer must fail");
+        assert!(
+            server.shutdown_requested,
+            "the shutdown behind the failed event must still stop the server"
+        );
     }
 }
 
