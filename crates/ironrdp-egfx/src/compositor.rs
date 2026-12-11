@@ -195,9 +195,7 @@ impl Surface {
     /// until the Alpha codec, or a copy of pixels that had alpha, says otherwise.
     fn admit_alpha(&mut self) {
         if !self.has_alpha {
-            for pixel in self.data.chunks_exact_mut(BYTES_PER_PIXEL) {
-                pixel[3] = 0xFF;
-            }
+            make_opaque(&mut self.data);
             self.has_alpha = true;
         }
     }
@@ -229,7 +227,9 @@ struct CachedTile {
     /// RGBA8888, `width * height * 4` bytes.
     data: Vec<u8>,
     /// Whether the tile's alpha bytes hold alpha: it came from a surface whose alpha was set, or
-    /// from the persistent cache with a pixel that is not opaque. Windows refills a window's
+    /// from the persistent cache with a pixel that is not opaque. A tile from a surface without
+    /// alpha is stored opaque, so neither a paste nor a saved copy of it carries alpha its source
+    /// did not have. Windows refills a window's
     /// surface after a graphics reset largely from cached tiles, whose alpha (its frame's
     /// edges) the Alpha codec does not send again.
     has_alpha: bool,
@@ -296,7 +296,8 @@ impl Compositor {
     /// drained. Surfaces, window deltas and the bitmap cache are kept, the cache while it
     /// stays within the protocol's cap.
     ///
-    /// [3.3.5.14] has the client resize the Graphics Output Buffer and nothing
+    /// [3.3.5.14] Processing an RDPGFX_RESET_GRAPHICS_PDU message has the client resize the
+    /// Graphics Output Buffer and nothing
     /// more, so surfaces outlive it. Windows deletes the surfaces it replaces with
     /// `DeleteSurface` after the reset and keeps drawing into the others, such as a RemoteApp window's,
     /// so a surface dropped here makes its next command fail as one for an unknown
@@ -314,7 +315,7 @@ impl Compositor {
     /// output, so painting them into the new one repaints stale pixels and, after a
     /// shrink, addresses a region the new output no longer contains.
     ///
-    /// The bitmap cache ([3.3.1.4]) is not part of the graphics output and survives a
+    /// The bitmap cache ([3.3.1.4] Bitmap Cache) is not part of the graphics output and survives a
     /// reset: [3.3.5.14] only resizes the Graphics Output Buffer, and cache
     /// slots are released by `EvictCacheEntry`, a cache import or the end of the
     /// channel. Windows sends a `ResetGraphics` for every desktop resize and
@@ -336,7 +337,7 @@ impl Compositor {
         // Within the 3.3.1.4 cap the cache leaves room in the budget for the surfaces the server
         // creates after the reset. A server that filled the cache past the cap could otherwise
         // hold that room for the rest of the session, so such a cache is dropped on the reset.
-        let cached_bytes: usize = self.cache.values().map(|tile| tile.data.len()).sum();
+        let mut cached_bytes: usize = self.cache.values().map(|tile| tile.data.len()).sum();
         let cap = if self.small_bitmap_cache {
             SMALL_CACHE_BYTES
         } else {
@@ -348,10 +349,9 @@ impl Compositor {
                 cap, "Bitmap cache exceeds the MS-RDPEGFX cap; dropping it on reset"
             );
             self.cache.clear();
-            self.allocated_bytes = kept_bytes;
-        } else {
-            self.allocated_bytes = kept_bytes + cached_bytes;
+            cached_bytes = 0;
         }
+        self.allocated_bytes = kept_bytes + cached_bytes;
     }
 
     /// Apply the bitmap cache size the server confirmed (MS-RDPEGFX 3.3.1.4).
@@ -631,12 +631,15 @@ impl Compositor {
             .bottom
             .saturating_sub(src_rect.top)
             .min(src.height.saturating_sub(src_rect.top));
-        let tile = copy_region(&src.data, src.width, src_rect.left, src_rect.top, w, h);
+        let mut tile = copy_region(&src.data, src.width, src_rect.left, src_rect.top, w, h);
         let tile_has_alpha = src.has_alpha;
 
         if let Some(dst) = self.surfaces.get_mut(&dst_id) {
+            // A pixel without valid alpha (2.2.1.4) lands opaque, whatever its alpha byte holds.
             if tile_has_alpha {
                 dst.admit_alpha();
+            } else if dst.has_alpha {
+                make_opaque(&mut tile);
             }
             for point in dst_points {
                 blit_region(dst.canvas_mut(), point.x, point.y, w, h, &tile);
@@ -697,8 +700,11 @@ impl Compositor {
             return;
         };
 
-        let data = copy_region(&surface.data, surface.width, src_rect.left, src_rect.top, w, h);
+        let mut data = copy_region(&surface.data, surface.width, src_rect.left, src_rect.top, w, h);
         let has_alpha = surface.has_alpha;
+        if !has_alpha {
+            make_opaque(&mut data);
+        }
         self.fill_slot(cache_slot, cache_key, w, h, data, has_alpha);
     }
 
@@ -1071,6 +1077,13 @@ fn pixel_data_len(width: u16, height: u16) -> Option<usize> {
 /// with zeroes so the result is always `w * h * 4` bytes. Callers must bound
 /// `w`/`h` to the source surface, since the returned buffer is allocated at that
 /// size regardless of how much source actually exists.
+/// Set every pixel's alpha byte to opaque.
+fn make_opaque(pixels: &mut [u8]) {
+    for pixel in pixels.chunks_exact_mut(BYTES_PER_PIXEL) {
+        pixel[3] = 0xFF;
+    }
+}
+
 fn copy_region(src: &[u8], src_width: u16, x: u16, y: u16, w: u16, h: u16) -> Vec<u8> {
     let src_stride = usize::from(src_width) * BYTES_PER_PIXEL;
     let row_bytes = usize::from(w) * BYTES_PER_PIXEL;
@@ -1368,7 +1381,6 @@ mod tests {
     /// An ARGB window surface shows nothing where the server drew nothing, and a color codec
     /// leaves its alpha alone; the Alpha codec shows the pixels it reaches. Windows draws only
     /// a band of the overlay it maps over the desktop while a window is dragged.
-    // oracle: spec MS-RDPEGFX §3.3.5.1 (only the Alpha codec updates a window-mapped surface's alpha)
     #[test]
     fn an_argb_window_surface_shows_only_what_its_alpha_shows() {
         let mut c = Compositor::default();
@@ -1376,6 +1388,7 @@ mod tests {
         c.map_surface_to_window(1, 7, (2, 1), (2, 1));
         c.end_frame();
         let updates = c.drain_window_updates();
+        // oracle: mutant an ARGB surface that starts opaque (the spec leaves a new surface's contents open)
         assert_eq!(updates[0].data[3], 0, "nothing drawn, nothing shown");
         assert_eq!(updates[0].data[7], 0);
 
@@ -1385,6 +1398,7 @@ mod tests {
         c.end_frame();
         let updates = c.drain_window_updates();
 
+        // oracle: spec MS-RDPEGFX §3.3.5.1 (only the Alpha codec updates a window-mapped surface's alpha)
         assert_eq!(
             updates.last().expect("a window update").data,
             [0x10, 0x20, 0x30, 0x80, 0x40, 0x50, 0x60, 0x00],
@@ -1401,7 +1415,57 @@ mod tests {
         c.map_surface_to_window(1, 7, (1, 1), (1, 1));
         c.end_frame();
 
-        assert_eq!(c.drain_window_updates()[0].data, [0, 0, 0, 0xFF]);
+        assert_eq!(c.drain_window_updates()[0].data[3], 0xFF);
+    }
+
+    /// A copy from a surface without alpha, straight or through the cache, lands opaque on a
+    /// window surface with alpha, whatever the source's alpha bytes held.
+    // oracle: spec MS-RDPEGFX §2.2.1.4 (an XRGB pixel has no valid alpha, so it cannot make a pixel transparent)
+    #[test]
+    fn a_copy_without_alpha_lands_opaque() {
+        let mut c = Compositor::default();
+        c.create_surface(1, 1, 1, PixelFormat::XRgb);
+        c.create_surface(2, 2, 1, PixelFormat::ARgb);
+        c.map_surface_to_window(2, 7, (2, 1), (2, 1));
+        c.surface_to_surface(1, 2, &rect(0, 0, 1, 1), &[Point { x: 0, y: 0 }]);
+        c.surface_to_cache(1, 3, 0, &rect(0, 0, 1, 1));
+        c.cache_to_surface(3, 2, &[Point { x: 1, y: 0 }]);
+        c.end_frame();
+
+        let updates = c.drain_window_updates();
+        let pixels = &updates.last().expect("a window update").data;
+        assert_eq!((pixels[3], pixels[7]), (0xFF, 0xFF));
+    }
+
+    /// A tile cached from a surface without alpha is saved opaque, so importing it back does not
+    /// make it carry alpha.
+    // oracle: spec MS-RDPEGFX §2.2.1.4 (an XRGB pixel has no valid alpha)
+    #[test]
+    fn a_saved_tile_without_alpha_imports_without_alpha() {
+        let mut c = Compositor::default();
+        c.create_surface(1, 2, 2, PixelFormat::XRgb);
+        c.surface_to_cache(1, 3, 9, &rect(0, 0, 2, 2));
+        let saved = c.cache_entries()[0].data.to_vec();
+
+        let mut next = Compositor::default();
+        assert!(next.import_cache_entry(3, 9, 2, 2, saved));
+        assert!(!next.cache[&3].has_alpha);
+    }
+
+    /// An imported tile carries alpha exactly when one of its pixels is not opaque, for every
+    /// alpha byte in either pixel of a two-pixel tile.
+    // oracle: mutant an imported tile's alpha read from one pixel only, or from a threshold
+    #[test]
+    fn an_imported_tile_carries_alpha_for_any_pixel_that_is_not_opaque() {
+        let mut c = Compositor::default();
+        for pixel in 0..2 {
+            for alpha in 0..=u8::MAX {
+                let mut data = vec![0x10, 0x20, 0x30, 0xFF, 0x40, 0x50, 0x60, 0xFF];
+                data[pixel * BYTES_PER_PIXEL + 3] = alpha;
+                assert!(c.import_cache_entry(1, 0, 2, 1, data));
+                assert_eq!(c.cache[&1].has_alpha, alpha != 0xFF, "pixel {pixel}, alpha {alpha}");
+            }
+        }
     }
 
     /// A mapped surface filled with a solid color drains one output update, in
@@ -1941,6 +2005,7 @@ mod tests {
         c.set_small_bitmap_cache(true);
         c.reset(1920, 1080);
         assert!(c.cache.is_empty(), "a 32 MiB cache exceeds the 16 MB cap");
+        // oracle: mutant a reset that releases the kept surface's charge
         assert_eq!(
             c.allocated_bytes,
             usize::from(EDGE) * usize::from(EDGE) * BYTES_PER_PIXEL,
@@ -2255,6 +2320,7 @@ mod tests {
         // outside the new bounds entirely.
         c.reset(1920, 1080);
         assert!(c.drain_output().is_empty(), "pre-reset deltas must not be drainable");
+        // oracle: mutant a reset that releases the kept surface's charge
         assert_eq!(
             c.allocated_bytes,
             2048 * 2048 * BYTES_PER_PIXEL,

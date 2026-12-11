@@ -1830,8 +1830,9 @@ pub fn egfx_surface_state(data: &[u8]) {
         fn apply(&mut self, pdu: &GfxPdu) {
             match pdu {
                 GfxPdu::ResetGraphics(_) => {
-                    // Per `handle_reset_graphics`: surfaces outlive a reset with their
-                    // mappings. `total_frames_decoded` is NOT reset (running counter survives).
+                    // MS-RDPEGFX 3.3.5.14: a reset resizes only the Graphics Output Buffer, so
+                    // surfaces outlive it with their mappings. `total_frames_decoded` is NOT reset
+                    // (running counter survives).
                 }
                 GfxPdu::CreateSurface(p) => {
                     // Per `handle_create_surface`: zero-dimension surfaces are silently
