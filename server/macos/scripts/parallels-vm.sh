@@ -121,20 +121,78 @@ package() {
     codesign -d -r- "$app" 2>&1 | sed -n 's/^designated => /designated requirement: /p'
 }
 
-stop_server() {
-    as_guest_user <<'GUEST'
+guest_server_helpers() {
+    cat <<GUEST
 set -eu
-pids=$(pgrep -U "$(id -u)" -x ironrdp-macos-server || true)
-for pid in $pids; do
-    kill "$pid"
-done
-for _ in 1 2 3 4 5 6 7 8 9 10; do
-    pgrep -U "$(id -u)" -x ironrdp-macos-server >/dev/null || exit 0
-    sleep 0.5
-done
-echo "server did not stop" >&2
-exit 1
+dir="\$HOME/$guest_dir"
+binary="\$dir/$app_name/Contents/MacOS/ironrdp-macos-server"
 GUEST
+    cat <<'GUEST'
+owned_server_pid() {
+    local processes candidates
+    processes=$(ps -U "$(id -u)" -o pid= -o comm=) || {
+        echo "could not inspect guest processes" >&2
+        return 1
+    }
+    candidates=$(printf '%s\n' "$processes" | while read -r pid executable; do
+        if [ "$executable" = "$binary" ]; then
+            printf '%s\n' "$pid"
+        fi
+    done)
+    set -- $candidates
+    if [ "$#" -gt 1 ]; then
+        echo "multiple processes use the managed server executable; refusing to choose one" >&2
+        return 1
+    fi
+    if [ "$#" -eq 1 ]; then
+        printf '%s\n' "$1"
+    fi
+}
+
+stop_owned_server() {
+    local pid executable status
+    pid=$(owned_server_pid) || return 1
+    if [ -z "$pid" ]; then
+        rm -f "$dir/server.pid"
+        return 0
+    fi
+    executable=$(ps -p "$pid" -o comm=) || {
+        echo "could not verify server PID $pid before stopping it" >&2
+        return 1
+    }
+    [ "$executable" = "$binary" ] || {
+        echo "server PID $pid changed identity; refusing to stop it" >&2
+        return 1
+    }
+    kill "$pid"
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        if executable=$(ps -p "$pid" -o comm=); then
+            if [ "$executable" != "$binary" ]; then
+                rm -f "$dir/server.pid"
+                return 0
+            fi
+        else
+            status=$?
+            [ "$status" -eq 1 ] || {
+                echo "could not inspect server PID $pid after stopping it" >&2
+                return 1
+            }
+            rm -f "$dir/server.pid"
+            return 0
+        fi
+        sleep 0.5
+    done
+    echo "server PID $pid did not stop" >&2
+    return 1
+}
+GUEST
+}
+
+stop_server() {
+    {
+        guest_server_helpers
+        echo stop_owned_server
+    } | as_guest_user
 }
 
 deploy() {
@@ -185,22 +243,21 @@ start_server() {
         publish_args="$publish_args --publish $publication"
     done
     local script attempt
-    # Each attempt first stops any server a previous attempt started, so a retry cannot start a second one.
-    script=$(cat <<GUEST
-set -eu
-dir=\$HOME/$guest_dir
-pkill -U "\$(id -u)" -x ironrdp-macos-server || true
-for _ in \$(seq 1 20); do
-    pgrep -U "\$(id -u)" -x ironrdp-macos-server >/dev/null || break
-    sleep 0.25
-done
+    # A retry stops only the managed app bundle's process, never another installation with the same name.
+    script=$(
+        guest_server_helpers
+        cat <<GUEST
+stop_owned_server
 : > "\$dir/server.log"
 /usr/bin/open -n -g --env "IRONRDP_LOG=${IRONRDP_LOG:-info}" --stdout "\$dir/server.log" --stderr "\$dir/server.log" "\$dir/$app_name" --args \
     --bind $ip:$PORT --cert "\$dir/tls/cert.pem" --key "\$dir/tls/key.pem" --credentials-file "\$dir/credentials" \
     --publish-test-pattern $publish_args
 for _ in \$(seq 1 40); do
-    if grep -q 'Serving RemoteApp' "\$dir/server.log"; then
-        pgrep -U "\$(id -u)" -x ironrdp-macos-server >/dev/null && { echo "listening on $ip:$PORT"; exit 0; }
+    pid=\$(owned_server_pid)
+    if [ -n "\$pid" ] && grep -q 'Serving RemoteApp' "\$dir/server.log"; then
+        printf '%s\n' "\$pid" > "\$dir/server.pid"
+        echo "listening on $ip:$PORT"
+        exit 0
     fi
     if grep -qi 'error' "\$dir/server.log"; then
         cat "\$dir/server.log" >&2
@@ -225,9 +282,17 @@ GUEST
 status() {
     echo "guest console user: $(guest_user)"
     echo "guest address: $(guest_ip)"
-    as_guest_user <<GUEST
-pgrep -lU "\$(id -u)" -x ironrdp-macos-server || echo "server: not running"
+    {
+        guest_server_helpers
+        cat <<'GUEST'
+pid=$(owned_server_pid)
+if [ -n "$pid" ]; then
+    printf '%s %s\n' "$pid" "$binary"
+else
+    echo "server: not running"
+fi
 GUEST
+    } | as_guest_user
 }
 
 permissions() {

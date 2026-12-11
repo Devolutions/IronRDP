@@ -61,6 +61,8 @@ server/macos/scripts/parallels-vm.sh stop
 Files reach the guest over `prlctl exec`, so the guest needs neither shared folders nor SSH.
 The script signs each build with a stable local certificate, preserving privacy permissions across redeployments.
 Signing keys, the TLS identity, and generated credentials stay under `target/macos-server-dev`.
+Starting or stopping the server affects only the managed app bundle's process, not other installations with the same executable name.
+Multiple matching processes cause an error rather than being terminated together.
 
 Build and check the package from the repository root on macOS:
 
@@ -69,6 +71,7 @@ cargo build --locked -p ironrdp-macos-server
 cargo test -p ironrdp-macos-server
 cargo clippy -p ironrdp-macos-server --all-targets -- -D warnings
 cargo fmt --all -- --check
+python3 server/macos/scripts/test_parallels_vm.py
 ```
 
 Connect with `ironrdp-agent` through a dedicated endpoint, pinning the generated certificate by its SHA-256 fingerprint.
