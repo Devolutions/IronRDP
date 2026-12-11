@@ -1310,6 +1310,11 @@ pub struct SessionOutcome<S> {
     /// The connection to serve next, when one replaced this session (or
     /// finished negotiating as it ended on its own).
     pub successor: Option<AuthenticatedConnection<S>>,
+    /// Whether a [`ServerEvent::Shutdown`] was queued for the session, so the server is to stop serving.
+    ///
+    /// The session may have ended for another reason before it got to that event, such as an earlier event that
+    /// failed or a client that disconnected.
+    pub shutdown: bool,
 }
 
 /// Where [`RdpServer::serve`] gets its connections.
@@ -1473,6 +1478,8 @@ pub struct RdpServer {
     ev_sender: mpsc::UnboundedSender<ServerEvent>,
     ev_receiver: Arc<Mutex<mpsc::UnboundedReceiver<ServerEvent>>>,
     staged_events: Vec<ServerEvent>,
+    /// Whether the session that [`Self::serve_connection`] is serving read a [`ServerEvent::Shutdown`].
+    shutdown_requested: bool,
     creds: Option<Vec<Credentials>>,
     credssp_backend: CredsspBackend,
     credential_validator: Option<Arc<dyn CredentialValidator>>,
@@ -1688,7 +1695,18 @@ impl Drop for WindowingOrders {
 }
 
 pub enum ServerEvent {
+    /// Disconnect the active client, or stop serving when no client is connected.
+    ///
+    /// After it disconnects a client, [`RdpServer::serve`] goes on accepting connections.
     Quit(String),
+    /// Disconnect the active client, if any, and stop serving.
+    ///
+    /// Unlike [`Self::Quit`], [`RdpServer::serve`] and [`RdpServer::run`] return whatever the server was doing when
+    /// the event arrived, including when a client disconnected at the same time.
+    /// A client that stopped reading is disconnected without waiting for the events queued before this one.
+    /// A connection that took the session over as it ended is dropped without
+    /// [`ConnectionHandler::on_disconnected`], as when that handler returns [`PostConnectionAction::Stop`].
+    Shutdown(String),
     /// End this connection because an authenticated candidate is taking the
     /// session over — a preemption, not a plain quit.
     ///
@@ -1888,6 +1906,7 @@ impl fmt::Debug for ServerEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Quit(reason) => f.debug_tuple("Quit").field(reason).finish(),
+            Self::Shutdown(reason) => f.debug_tuple("Shutdown").field(reason).finish(),
             Self::EvictedByOtherConnection => f.write_str("EvictedByOtherConnection"),
             Self::Disconnect(error) => f.debug_tuple("Disconnect").field(error).finish(),
             Self::Redirect(redirection) => f.debug_tuple("Redirect").field(redirection).finish(),
@@ -1948,11 +1967,24 @@ impl RdpServerHandle {
     /// Queues [`ServerEvent::Quit`] to disconnect the active client or stop an idle server.
     ///
     /// After an active client disconnects, the listener continues unless its connection handler stops it.
+    /// A client that disconnects on its own as the request arrives can leave either outcome, so use
+    /// [`Self::shutdown`] to stop the server whatever it is doing.
     /// Success confirms queuing, not completion.
     pub fn quit(&self, reason: impl Into<String>) -> ServerResult<()> {
         self.sender
             .send(ServerEvent::Quit(reason.into()))
             .map_err(|_| ServerError::channel("send server quit event"))
+    }
+
+    /// Queues [`ServerEvent::Shutdown`] to disconnect the active client, if any, and stop the server.
+    ///
+    /// [`RdpServer::run`] and [`RdpServer::serve`] return once the active client, if any, is disconnected, whether
+    /// or not a client was connected when the request arrived.
+    /// Success confirms queuing, not completion.
+    pub fn shutdown(&self, reason: impl Into<String>) -> ServerResult<()> {
+        self.sender
+            .send(ServerEvent::Shutdown(reason.into()))
+            .map_err(|_| ServerError::channel("send server shutdown event"))
     }
 
     /// Queues credentials for subsequent incoming connections.
@@ -2042,6 +2074,18 @@ fn next_probe<'a, S>(
 
 /// How long a redirected client has to close the connection before the server closes it.
 const REDIRECTION_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Why the client loop woke for server events.
+enum EventWake {
+    /// The output queue is idle, and events are staged or were received into the batch.
+    Batch,
+    /// The output queue is busy, and this event, other than a shutdown, was received.
+    Stalled(ServerEvent),
+    /// The output queue is busy, and a [`ServerEvent::Shutdown`] was received, with its reason, or is staged.
+    Shutdown(Option<String>),
+    /// The event channel closed.
+    Closed,
+}
 
 /// Why the client loop of an activation ended.
 #[derive(Debug, PartialEq)]
@@ -3001,6 +3045,7 @@ impl RdpServer {
             ev_sender,
             ev_receiver: Arc::new(Mutex::new(ev_receiver)),
             staged_events: Vec::new(),
+            shutdown_requested: false,
             creds: None,
             credssp_backend: CredsspBackend::default(),
             credential_validator: None,
@@ -3704,6 +3749,7 @@ impl RdpServer {
         let mut filter_event = |event: ServerEvent| {
             let survives = match &event {
                 ServerEvent::Quit(_)
+                | ServerEvent::Shutdown(_)
                 | ServerEvent::GetLocalAddr(_)
                 | ServerEvent::SetCredentials(_)
                 | ServerEvent::SetCredentialList(_)
@@ -4067,7 +4113,8 @@ impl RdpServer {
     }
 
     /// Bind the configured address and serve RDP connections until
-    /// [`ServerEvent::Quit`] is received or the event channel closes.
+    /// [`ServerEvent::Shutdown`] is received, [`ServerEvent::Quit`] is received
+    /// between connections, or the event channel closes.
     pub async fn run(&mut self) -> ServerResult<()> {
         // Create socket with control over options before binding.
         // Using TcpSocket instead of TcpListener::bind() allows setting
@@ -4110,8 +4157,9 @@ impl RdpServer {
         self.serve(&mut source).await
     }
 
-    /// Serve RDP connections from `source` until [`ServerEvent::Quit`] is
-    /// received or the event channel closes.
+    /// Serve RDP connections from `source` until [`ServerEvent::Shutdown`] is
+    /// received, [`ServerEvent::Quit`] is received between connections, or the
+    /// event channel closes.
     ///
     /// This is [`run`](Self::run) for an embedder that accepts connections
     /// itself: several transports, a WebSocket terminator, sockets handed over
@@ -4180,8 +4228,8 @@ impl RdpServer {
                     let accepted = tokio::select! {
                         Some(event) = ev_receiver.recv() => {
                             match event {
-                                ServerEvent::Quit(reason) => {
-                                    debug!("Got quit event {reason}");
+                                event @ (ServerEvent::Quit(_) | ServerEvent::Shutdown(_)) => {
+                                    debug!(?event, "Stopping the server");
                                     break;
                                 }
                                 ServerEvent::GetLocalAddr(tx) => {
@@ -4245,7 +4293,11 @@ impl RdpServer {
 
             let outcome = self.serve_connection(next, source).await;
             let duration = started.elapsed();
-            let SessionOutcome { result, successor } = outcome;
+            let SessionOutcome {
+                result,
+                successor,
+                shutdown,
+            } = outcome;
             pending = successor;
 
             if let Err(ref error) = result {
@@ -4261,6 +4313,12 @@ impl RdpServer {
                     debug!(?peer, "Handler requested stop after disconnect");
                     break;
                 }
+            }
+
+            if shutdown {
+                // A connection that replaced the session is dropped with it.
+                debug!(?peer, "Shutting down after the session");
+                break;
             }
         }
 
@@ -4305,7 +4363,8 @@ impl RdpServer {
     /// The events that [`serve`](Self::serve) handles between connections
     /// ([`ServerEvent::Quit`] among them) are not read here, so the embedder's
     /// loop must read them, or stop the server by dropping this future. The live
-    /// session reads its own events as it always has.
+    /// session reads its own events as it always has, and reports a
+    /// [`ServerEvent::Shutdown`] it read in [`SessionOutcome::shutdown`].
     ///
     /// `serve` warns once when `Preempt` is selected under a security mode that
     /// does not authenticate the client before it can evict a session. This
@@ -4325,6 +4384,8 @@ impl RdpServer {
     {
         let peer = connection.peer();
         self.connection_peer_addr = peer;
+        // A shutdown read by a session served some other way is not this session's.
+        self.shutdown_requested = false;
         match &connection {
             NextConnection::Incoming(incoming) => self.connection_local_addr = incoming.local_addr,
             // The eviction event is queued on the server-global channel but
@@ -4593,7 +4654,11 @@ impl RdpServer {
         // this for embedders.
         self.connection_local_addr = None;
 
-        SessionOutcome { result, successor }
+        SessionOutcome {
+            result,
+            successor,
+            shutdown: core::mem::take(&mut self.shutdown_requested),
+        }
     }
 
     async fn dispatch_display_update(
@@ -4928,6 +4993,10 @@ impl RdpServer {
                 })
                 .count()
         };
+        // Latched before dispatching, since an event that fails drops the rest of the batch.
+        if events.iter().any(|event| matches!(event, ServerEvent::Shutdown(_))) {
+            self.shutdown_requested = true;
+        }
         let mut pending = core::mem::take(events).into_iter();
         while let Some(event) = pending.next() {
             // Validity-guarded stateful events and audio waves wait for earlier queued writes to finish so a stale
@@ -5063,8 +5132,9 @@ impl RdpServer {
                         .queue_with_completion(update, WriteCompletion::WindowingOrders(request))
                         .map_err(|error| ServerError::io("write window orders", error))?;
                 }
-                ServerEvent::Quit(reason) => {
-                    debug!("Got quit event: {reason}");
+                // For a shutdown, the scan above has latched `shutdown_requested`.
+                event @ (ServerEvent::Quit(_) | ServerEvent::Shutdown(_)) => {
+                    debug!(?event, "Disconnecting the client");
                     *events = pending.collect();
                     return Ok(ControlFlow::Break(LoopExit::Disconnect));
                 }
@@ -5653,37 +5723,68 @@ impl RdpServer {
                         }
                     })
                 }
-                has_events = async {
-                    if !self.staged_events.is_empty() {
-                        return true;
+                // Server events are dispatched only when what was queued before is on the wire. While writes are
+                // stalled they are read one at a time into `staged_events`, so a shutdown, received or staged, is not
+                // held behind a client that stopped reading. The final flush timeout then bounds the close.
+                wake = async {
+                    if !queue_idle {
+                        if self.staged_events.iter().any(|event| matches!(event, ServerEvent::Shutdown(_))) {
+                            return EventWake::Shutdown(None);
+                        }
+                        return match ev_receiver.recv().await {
+                            Some(ServerEvent::Shutdown(reason)) => EventWake::Shutdown(Some(reason)),
+                            Some(event) => EventWake::Stalled(event),
+                            None => EventWake::Closed,
+                        };
                     }
-                    0 < ev_receiver.recv_many(&mut events, 100).await
-                }, if queue_idle => {
-                    if !has_events {
-                        debug!("Server event channel closed, stopping");
-                        break Ok(LoopExit::Disconnect);
+                    if !self.staged_events.is_empty() || 0 < ev_receiver.recv_many(&mut events, 100).await {
+                        EventWake::Batch
+                    } else {
+                        EventWake::Closed
                     }
-                    self.staged_events.append(&mut events);
-                    while let Ok(ev) = ev_receiver.try_recv() {
-                        self.staged_events.push(ev);
-                    }
+                } => {
+                    match wake {
+                        EventWake::Batch => {
+                            self.staged_events.append(&mut events);
+                            while let Ok(ev) = ev_receiver.try_recv() {
+                                self.staged_events.push(ev);
+                            }
 
-                    let batch_size = self.staged_events.len();
-                    let dispatch_start = Instant::now();
-                    let mut staged = core::mem::take(&mut self.staged_events);
-                    let result = self
-                        .dispatch_server_events(conn, &mut staged, &mut writer)
-                        .await;
-                    self.staged_events = staged;
-                    let result = result?;
-                    let dispatch_ms = u64::try_from(dispatch_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            let batch_size = self.staged_events.len();
+                            let dispatch_start = Instant::now();
+                            let mut staged = core::mem::take(&mut self.staged_events);
+                            let result = self
+                                .dispatch_server_events(conn, &mut staged, &mut writer)
+                                .await;
+                            self.staged_events = staged;
+                            let result = result?;
+                            let dispatch_ms =
+                                u64::try_from(dispatch_start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-                    if 100 <= dispatch_ms {
-                        tracing::warn!(batch_size, dispatch_ms, "Server event batch stalled");
-                    } else if 1 < batch_size {
-                        tracing::trace!(batch_size, dispatch_ms, "Dispatched server event batch");
+                            if 100 <= dispatch_ms {
+                                tracing::warn!(batch_size, dispatch_ms, "Server event batch stalled");
+                            } else if 1 < batch_size {
+                                tracing::trace!(batch_size, dispatch_ms, "Dispatched server event batch");
+                            }
+                            ConnectionIteration::state(result)
+                        }
+                        EventWake::Stalled(event) => {
+                            self.staged_events.push(event);
+                            ConnectionIteration::state(ControlFlow::Continue(()))
+                        }
+                        EventWake::Shutdown(reason) => {
+                            // The shutdown is consumed, as its dispatch would have consumed it.
+                            self.staged_events
+                                .retain(|event| !matches!(event, ServerEvent::Shutdown(_)));
+                            debug!(queued_bytes, ?reason, "Got shutdown event while writes are stalled");
+                            self.shutdown_requested = true;
+                            break Ok(LoopExit::Disconnect);
+                        }
+                        EventWake::Closed => {
+                            debug!("Server event channel closed, stopping");
+                            break Ok(LoopExit::Disconnect);
+                        }
                     }
-                    ConnectionIteration::state(result)
                 }
                 _ = cookie_interval.tick() => {
                     self.rotate_auto_reconnect_cookie(conn, &mut writer)
@@ -8286,6 +8387,53 @@ mod cliprdr_error_tests {
             "the session must keep running after a refused clipboard message, got {state:?}"
         );
         assert!(writer.0.is_empty(), "a refused message has nothing to put on the wire");
+    }
+
+    /// A shutdown queued behind an event that fails still stops the server, although the failure drops the rest of
+    /// the batch.
+    // oracle: mutant shutdown latched only when its own event is dispatched, so a failing event ahead of it drops it
+    #[tokio::test]
+    async fn a_shutdown_behind_a_failing_event_is_still_reported() {
+        let mut server = RdpServer::builder()
+            .with_addr((Ipv4Addr::LOCALHOST, 0))
+            .with_no_security()
+            .with_no_input()
+            .with_no_display()
+            .build();
+
+        let cliprdr: CliprdrServer = Cliprdr::new(Box::new(SilentBackend));
+        let mut static_channels = StaticChannelSet::new();
+        static_channels.insert(cliprdr);
+        static_channels.attach_channel_id(TypeId::of::<CliprdrServer>(), 1004);
+        let mut conn = ConnectionDriver::with_stage(test_stage_builder(static_channels).build());
+
+        let (completion, _completion_rx) = oneshot::channel();
+        let permit = Arc::new(tokio::sync::Semaphore::new(1))
+            .try_acquire_owned()
+            .expect("permit");
+        let mut events = vec![
+            ServerEvent::StaticChannelWithCompletion {
+                name: ChannelName::from_static(b"cliprdr\0"),
+                payload: vec![0; 8],
+                completion,
+                permit,
+                is_current: Box::new(|| true),
+            },
+            ServerEvent::Shutdown("stop serving".to_owned()),
+        ];
+
+        // A stopped writer refuses the static channel write.
+        let queue = OutboundQueue::default();
+        queue.closed.set(true);
+        let result = server
+            .dispatch_server_events(&mut conn, &mut events, &mut QueuedWriter::new(&queue))
+            .await;
+
+        assert!(result.is_err(), "the write to a stopped writer must fail");
+        assert!(
+            server.shutdown_requested,
+            "the shutdown behind the failed event must still stop the server"
+        );
     }
 }
 
