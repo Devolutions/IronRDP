@@ -1,0 +1,29 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Client upload fixture</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #204080; }
+  #pick { position: absolute; left: 0; top: 0; width: 100%; height: 160px; opacity: 0; }
+  #state { position: absolute; left: 24px; top: 200px; width: 96px; height: 96px; background: #ff8800; }
+</style>
+<input id="pick" type="file" multiple aria-label="Upload client files">
+<div id="state"></div>
+<script>
+  const pick = document.getElementById('pick');
+  const state = document.getElementById('state');
+  const hex = buffer => Array.from(new Uint8Array(buffer), byte => byte.toString(16).padStart(2, '0')).join('');
+  pick.addEventListener('cancel', () => {
+    state.style.background = '#8800ff';
+    fetch('/cancelled', { method: 'POST' });
+  });
+  pick.addEventListener('change', async () => {
+    const files = [];
+    for (const file of pick.files) {
+      const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
+      files.push({ name: file.name, size: file.size, sha256: hex(digest) });
+    }
+    state.style.background = '#22cc88';
+    await fetch('/uploaded', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(files) });
+    pick.value = '';
+  });
+</script>

@@ -1,5 +1,5 @@
 //! The browser chrome: the tab strip, the toolbar and the bottom bar, which shows downloads or passkeys to sign in
-//! with.
+//! with, or the file panel while a page's file chooser is open.
 //!
 //! They are a small Avalonia UI tree drawn in memory by rustolonia's Rust core (`rustolonia_core::offscreen`),
 //! into the frame rows the chrome owns; web content never passes through here. The model pushes what the chrome
@@ -19,6 +19,8 @@ use rustolonia_core::props::p;
 use rustolonia_core::text;
 use rustolonia_core::tree::{NodeId, with_ui};
 use rustolonia_core::types::Kind;
+
+use crate::files::{self, RowKind, View as FileView};
 use rustolonia_core::value::Transform;
 
 /// The tab strip and toolbar's height, in device-independent pixels.
@@ -27,6 +29,10 @@ pub const BAR_HEIGHT: f64 = 80.0;
 pub const TAB_STRIP_HEIGHT: f64 = 40.0;
 /// The bottom bar's height, in device-independent pixels.
 pub const DOWNLOAD_BAR_HEIGHT: f64 = 36.0;
+/// The file panel's height above its rows, in device-independent pixels.
+pub const FILE_HEADER_HEIGHT: f64 = 82.0;
+/// A file panel row's height, in device-independent pixels.
+pub const FILE_ROW_HEIGHT: f64 = 28.0;
 /// The most passkeys the bottom bar offers at once.
 pub const PASSKEY_SLOTS: usize = 3;
 /// The most tabs the strip shows.
@@ -55,6 +61,13 @@ pub enum Command {
     /// Sign in with the offered passkey at this index.
     SignIn(usize),
     DismissPasskeys,
+    /// Open or pick the file panel row in this slot.
+    FileRow(usize),
+    FileUp,
+    FileUpload,
+    FileCancel,
+    FilePageUp,
+    FilePageDown,
 }
 
 /// Passkeys a page offers for sign-in, which the bottom bar shows instead of downloads.
@@ -134,6 +147,26 @@ enum Surface {
     Download,
 }
 
+struct FileRowNodes {
+    button: NodeId,
+    name: NodeId,
+    detail: NodeId,
+    drive: NodeId,
+    folder: NodeId,
+    file: NodeId,
+}
+
+struct FileNodes {
+    title: NodeId,
+    location: NodeId,
+    status: NodeId,
+    up: NodeId,
+    upload: NodeId,
+    page_up: NodeId,
+    page_down: NodeId,
+    rows: Vec<FileRowNodes>,
+}
+
 struct PasskeyNodes {
     panel: NodeId,
     download_panel: NodeId,
@@ -149,6 +182,13 @@ pub struct Chrome {
     download: OffscreenView,
     download_status: NodeId,
     passkeys: PasskeyNodes,
+    /// The file panel, which takes the bottom bar's place while it shows.
+    files: OffscreenView,
+    file_nodes: FileNodes,
+    /// The rows the file panel has room for.
+    file_rows: usize,
+    /// What the file panel shows, while it shows.
+    shown_files: Option<FileView>,
     commands: Rc<RefCell<Vec<Command>>>,
     /// What was last pushed to the bar, to skip unchanged updates.
     shown: Option<BarState>,
@@ -171,6 +211,8 @@ impl Chrome {
             scale,
         )
         .map_err(|error| anyhow::anyhow!("invalid download bar markup: {error}"))?;
+        let files = OffscreenView::from_xaml(&files_xaml(), width, file_panel_height(files::ROW_SLOTS, scale), scale)
+            .map_err(|error| anyhow::anyhow!("invalid file panel markup: {error}"))?;
         let find = |view: &OffscreenView, name: &str| {
             view.find(name)
                 .ok_or_else(|| anyhow::anyhow!("chrome markup lacks {name}"))
@@ -216,6 +258,28 @@ impl Chrome {
                 .collect::<anyhow::Result<Vec<_>>>()?,
         };
         let passkey_dismiss = find(&download, "PasskeyDismiss")?;
+        let file_nodes = FileNodes {
+            title: find(&files, "FileTitle")?,
+            location: find(&files, "FileLocation")?,
+            status: find(&files, "FileStatus")?,
+            up: find(&files, "FileUp")?,
+            upload: find(&files, "FileUpload")?,
+            page_up: find(&files, "FilePageUp")?,
+            page_down: find(&files, "FilePageDown")?,
+            rows: (0..files::ROW_SLOTS)
+                .map(|index| {
+                    Ok(FileRowNodes {
+                        button: find(&files, &format!("FileRow{index}"))?,
+                        name: find(&files, &format!("FileName{index}"))?,
+                        detail: find(&files, &format!("FileDetail{index}"))?,
+                        drive: find(&files, &format!("FileDriveIcon{index}"))?,
+                        folder: find(&files, &format!("FileFolderIcon{index}"))?,
+                        file: find(&files, &format!("FileIcon{index}"))?,
+                    })
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?,
+        };
+        let file_cancel = find(&files, "FileCancel")?;
         let commands = Rc::new(RefCell::new(Vec::new()));
         let on = |view: &OffscreenView, node: NodeId, command: Command| {
             let commands = Rc::clone(&commands);
@@ -233,6 +297,14 @@ impl Chrome {
             on(&download, button, Command::SignIn(index));
         }
         on(&download, passkey_dismiss, Command::DismissPasskeys);
+        for (index, row) in file_nodes.rows.iter().enumerate() {
+            on(&files, row.button, Command::FileRow(index));
+        }
+        on(&files, file_nodes.up, Command::FileUp);
+        on(&files, file_nodes.upload, Command::FileUpload);
+        on(&files, file_cancel, Command::FileCancel);
+        on(&files, file_nodes.page_up, Command::FilePageUp);
+        on(&files, file_nodes.page_down, Command::FilePageDown);
         // Reload and stop share a button.
         {
             let commands = Rc::clone(&commands);
@@ -252,6 +324,10 @@ impl Chrome {
             download,
             download_status,
             passkeys,
+            files,
+            file_nodes,
+            file_rows: files::ROW_SLOTS,
+            shown_files: None,
             commands,
             shown: None,
             captured: None,
@@ -259,6 +335,7 @@ impl Chrome {
         };
         chrome.bar.update();
         chrome.download.update();
+        chrome.files.update();
         Ok(chrome)
     }
 
@@ -268,7 +345,7 @@ impl Chrome {
 
     /// Draws text in `family`, a font family the font database holds (see [`load_font`]).
     pub fn set_font_family(&mut self, family: &str) {
-        let windows = [self.bar.window(), self.download.window()];
+        let windows = [self.bar.window(), self.download.window(), self.files.window()];
         with_ui(|ui| {
             for window in windows {
                 set(ui, window, p::FONT_FAMILY, Value::from(family));
@@ -276,6 +353,7 @@ impl Chrome {
         });
         self.bar.update();
         self.download.update();
+        self.files.update();
     }
 
     /// The tab strip and toolbar's height in device pixels.
@@ -283,9 +361,107 @@ impl Chrome {
         self.bar.pixel_size().1
     }
 
-    /// The bottom bar's height in device pixels.
+    /// The bottom bar's height in device pixels, or the file panel's while it shows.
     pub fn download_height(&self) -> u32 {
-        self.download.pixel_size().1
+        self.bottom().pixel_size().1
+    }
+
+    /// The surface at the bottom: the file panel while it shows, else the bottom bar.
+    fn bottom(&self) -> &OffscreenView {
+        if self.shown_files.is_some() {
+            &self.files
+        } else {
+            &self.download
+        }
+    }
+
+    fn bottom_mut(&mut self) -> &mut OffscreenView {
+        if self.shown_files.is_some() {
+            &mut self.files
+        } else {
+            &mut self.download
+        }
+    }
+
+    /// The rows the file panel shows.
+    pub fn file_rows(&self) -> usize {
+        self.file_rows
+    }
+
+    /// Gives the file panel room for `rows` rows.
+    pub fn set_file_rows(&mut self, rows: usize) {
+        let rows = rows.clamp(1, files::ROW_SLOTS);
+        if rows == self.file_rows {
+            return;
+        }
+        self.file_rows = rows;
+        self.files
+            .resize(self.width, file_panel_height(rows, self.scale), self.scale);
+        // The rows shown follow the room.
+        if let Some(view) = self.shown_files.take() {
+            self.show_files(Some(&view));
+        }
+    }
+
+    /// Shows `view` in the file panel in place of the bottom bar, or goes back to the bottom bar.
+    pub fn show_files(&mut self, view: Option<&FileView>) {
+        if self.shown_files.as_ref() == view {
+            return;
+        }
+        if self.shown_files.is_some() != view.is_some() {
+            // The bottom surface changes under the pointer.
+            if self.hovered == Some(Surface::Download) {
+                self.bottom_mut().pointer_leave();
+                self.hovered = None;
+            }
+            if self.captured == Some(Surface::Download) {
+                self.captured = None;
+            }
+        }
+        self.shown_files = view.cloned();
+        let Some(view) = view else {
+            return;
+        };
+        let nodes = &self.file_nodes;
+        let rows = self.file_rows;
+        with_ui(|ui| {
+            set(ui, nodes.title, p::TEXT, Value::from(view.title.as_str()));
+            set(ui, nodes.location, p::TEXT, Value::from(view.location.as_str()));
+            set(ui, nodes.status, p::TEXT, Value::from(view.status.as_str()));
+            set(ui, nodes.up, p::IS_ENABLED, Value::Bool(view.can_up));
+            set(ui, nodes.upload, p::IS_ENABLED, Value::Bool(view.can_upload));
+            set(ui, nodes.page_up, p::IS_ENABLED, Value::Bool(view.can_page_up));
+            set(ui, nodes.page_down, p::IS_ENABLED, Value::Bool(view.can_page_down));
+            for (index, row_nodes) in nodes.rows.iter().enumerate() {
+                let row = view.rows.get(index).filter(|_| index < rows);
+                set(ui, row_nodes.button, p::IS_VISIBLE, Value::Bool(row.is_some()));
+                let Some(row) = row else { continue };
+                set(ui, row_nodes.name, p::TEXT, Value::from(row.name.as_str()));
+                set(ui, row_nodes.detail, p::TEXT, Value::from(row.detail.as_str()));
+                set(
+                    ui,
+                    row_nodes.drive,
+                    p::IS_VISIBLE,
+                    Value::Bool(row.kind == RowKind::Drive),
+                );
+                set(
+                    ui,
+                    row_nodes.folder,
+                    p::IS_VISIBLE,
+                    Value::Bool(row.kind == RowKind::Folder),
+                );
+                set(
+                    ui,
+                    row_nodes.file,
+                    p::IS_VISIBLE,
+                    Value::Bool(row.kind == RowKind::File),
+                );
+                set_class(ui, row_nodes.button, "selected", row.selected);
+                set_class(ui, row_nodes.button, "focused", row.focused);
+                set_class(ui, row_nodes.button, "dimmed", row.dimmed);
+            }
+        });
+        self.files.update();
     }
 
     /// Changes the width or scale; the next render draws everything.
@@ -298,6 +474,8 @@ impl Chrome {
         self.bar.resize(width, device_length(BAR_HEIGHT, scale), scale);
         self.download
             .resize(width, device_length(DOWNLOAD_BAR_HEIGHT, scale), scale);
+        self.files
+            .resize(width, file_panel_height(self.file_rows, scale), scale);
         // Tab widths follow the width.
         self.shown = None;
     }
@@ -426,7 +604,7 @@ impl Chrome {
     /// Renders the download bar into `target`, BGRA rows of `stride` bytes from the bar's top, and returns what
     /// changed.
     pub fn render_download(&mut self, target: &mut [u8], stride: usize) -> Vec<PixelRect> {
-        self.download.render(target, stride)
+        self.bottom_mut().render(target, stride)
     }
 
     /// Draws the whole tab strip and toolbar into `target`, leaving what [`Self::render_bar`] tracks alone.
@@ -436,13 +614,14 @@ impl Chrome {
 
     /// Draws the whole download bar into `target`, leaving what [`Self::render_download`] tracks alone.
     pub fn snapshot_download(&mut self, target: &mut [u8], stride: usize) {
-        self.download.snapshot(target, stride);
+        self.bottom_mut().snapshot(target, stride);
     }
 
     /// Makes the next renders draw everything, for a frame that was recomposed.
     pub fn invalidate(&mut self) {
         self.bar.invalidate();
         self.download.invalidate();
+        self.files.invalidate();
     }
 
     /// What is at (`x`, `y`) of the tab strip and toolbar, in device pixels.
@@ -452,7 +631,7 @@ impl Chrome {
 
     /// What is at (`x`, `y`) of the download bar, in device pixels from its top.
     pub fn hit_download(&self, x: f64, y: f64) -> Hit {
-        self.classify(&self.download, x, y)
+        self.classify(self.bottom(), x, y)
     }
 
     fn classify(&self, view: &OffscreenView, x: f64, y: f64) -> Hit {
@@ -486,14 +665,14 @@ impl Chrome {
         if self.hovered != surface {
             match self.hovered {
                 Some(Surface::Bar) => self.bar.pointer_leave(),
-                Some(Surface::Download) => self.download.pointer_leave(),
+                Some(Surface::Download) => self.bottom_mut().pointer_leave(),
                 None => {}
             }
             self.hovered = surface;
         }
         match surface {
             Some(Surface::Bar) => self.bar.pointer_move(x, y),
-            Some(Surface::Download) => self.download.pointer_move(x, y - top(download_top)),
+            Some(Surface::Download) => self.bottom_mut().pointer_move(x, y - top(download_top)),
             None => {}
         }
     }
@@ -506,7 +685,7 @@ impl Chrome {
         match surface {
             Some(Surface::Bar) => self.bar.pointer_button(x, y, PointerButton::Left, pressed),
             Some(Surface::Download) => {
-                self.download
+                self.bottom_mut()
                     .pointer_button(x, y - top(download_top), PointerButton::Left, pressed);
             }
             None => {}
@@ -522,7 +701,7 @@ impl Chrome {
         }
         match self.hovered.take() {
             Some(Surface::Bar) => self.bar.pointer_leave(),
-            Some(Surface::Download) => self.download.pointer_leave(),
+            Some(Surface::Download) => self.bottom_mut().pointer_leave(),
             None => {}
         }
     }
@@ -577,6 +756,12 @@ fn char_count(index: usize) -> i64 {
     i64::try_from(index).unwrap_or(i64::MAX)
 }
 
+/// The file panel's height in device pixels with `rows` rows at `scale`.
+pub fn file_panel_height(rows: usize, scale: f64) -> u32 {
+    let rows = rows.clamp(1, files::ROW_SLOTS) as f64;
+    device_length(FILE_HEADER_HEIGHT + rows * FILE_ROW_HEIGHT, scale)
+}
+
 fn top(download_top: Option<u32>) -> f64 {
     download_top.map_or(0.0, f64::from)
 }
@@ -617,6 +802,14 @@ const LOCK: &str = "M5.25,6.5 V4.75 A2.75,2.75 0 0 1 10.75,4.75 V6.5 M4.75,6.5 H
                     A1.5,1.5 0 0 1 11.25,14 H4.75 A1.5,1.5 0 0 1 3.25,12.5 V8 A1.5,1.5 0 0 1 4.75,6.5 Z M8,10 V10.5";
 const INFO: &str = "M8,1.5 A6.5,6.5 0 1 0 8,14.5 A6.5,6.5 0 1 0 8,1.5 M8,7.25 V11.25 M8,4.75 V4.85";
 const DOWNLOAD: &str = "M8,1.5 V10.5 M4.25,6.75 L8,10.5 L11.75,6.75 M2.5,14 H13.5";
+const UP: &str = "M8,14.25 V1.75 M3,6.75 L8,1.75 L13,6.75";
+const CHEVRON_UP: &str = "M3.5,10 L8,5.5 L12.5,10";
+const CHEVRON_DOWN: &str = "M3.5,6 L8,10.5 L12.5,6";
+const UPLOAD: &str = "M8,10.5 V1.5 M4.25,5.25 L8,1.5 L11.75,5.25 M2.5,14 H13.5";
+const FOLDER: &str = "M1.75,4.25 A1,1 0 0 1 2.75,3.25 H6.25 L7.75,4.75 H13.25 A1,1 0 0 1 14.25,5.75 V12 A1,1 0 0 1 \
+                      13.25,13 H2.75 A1,1 0 0 1 1.75,12 Z";
+const DOCUMENT: &str = "M3.75,1.75 H9.5 L12.25,4.5 V14.25 H3.75 Z M9.25,1.75 V4.75 H12.25";
+const DRIVE: &str = "M1.75,6.25 H14.25 V12.25 H1.75 Z M1.75,6.25 L3.5,2.75 H12.5 L14.25,6.25 M11.25,9.25 V9.35";
 const KEY: &str = "M10.75,1.75 A3.5,3.5 0 1 1 10.75,8.75 A3.5,3.5 0 1 1 10.75,1.75 M8.3,7.7 L2,14 M3.75,12.25 L5.5,14 \
                    M5.5,10.5 L7,12 M11.5,4.25 V4.35";
 
@@ -714,6 +907,39 @@ const STYLES: &str = r##"
       <Setter Property="Stroke" Value="#0F6CBD"/>
       <Setter Property="StrokeThickness" Value="2"/>
       <Setter Property="RenderTransformOrigin" Value="50%,50%"/>
+    </Style>
+    <Style Selector="Button.row">
+      <Setter Property="Height" Value="28"/>
+      <Setter Property="HorizontalAlignment" Value="Stretch"/>
+      <Setter Property="Padding" Value="8,0"/>
+      <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+      <Setter Property="BorderThickness" Value="1"/>
+    </Style>
+    <Style Selector="Button.row.selected /template/ Border#Bg">
+      <Setter Property="Background" Value="#CFE4FA"/>
+    </Style>
+    <Style Selector="Button.row.focused">
+      <Setter Property="BorderBrush" Value="#0F6CBD"/>
+    </Style>
+    <Style Selector="Button.row.dimmed">
+      <Setter Property="Opacity" Value="0.55"/>
+    </Style>
+    <Style Selector="Button.outline">
+      <Setter Property="Height" Value="28"/>
+      <Setter Property="Padding" Value="12,0"/>
+      <Setter Property="Background" Value="#FFFFFF"/>
+      <Setter Property="BorderBrush" Value="#D1D1D1"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style Selector="Button.primary">
+      <Setter Property="Background" Value="#0F6CBD"/>
+      <Setter Property="BorderBrush" Value="#0F6CBD"/>
+      <Setter Property="Foreground" Value="#FFFFFF"/>
+    </Style>
+    <Style Selector="Button.primary:pointerover /template/ Border#Bg">
+      <Setter Property="Background" Value="#115EA3"/>
     </Style>
     <Style Selector="Border.address">
       <Setter Property="Background" Value="#FFFFFF"/>
@@ -869,6 +1095,65 @@ fn download_xaml() -> String {
         </StackPanel>
       </DockPanel>
     </Grid>
+  </Border>
+</Window>"##
+    )
+}
+
+fn file_row_xaml(index: usize) -> String {
+    format!(
+        r##"
+        <Button Name="FileRow{index}" Classes="chrome row" IsVisible="False">
+          <DockPanel>
+            <TextBlock Name="FileDetail{index}" DockPanel.Dock="Right" FontSize="12" Foreground="#616161"
+                       VerticalAlignment="Center" Margin="12,0,0,0"/>
+            <Grid DockPanel.Dock="Left" Width="16" Height="16" Margin="0,0,10,0" VerticalAlignment="Center">
+              <Path Name="FileDriveIcon{index}" Classes="icon faint" Data="{DRIVE}" IsVisible="False"/>
+              <Path Name="FileFolderIcon{index}" Classes="icon faint" Data="{FOLDER}" IsVisible="False"/>
+              <Path Name="FileIcon{index}" Classes="icon faint" Data="{DOCUMENT}" IsVisible="False"/>
+            </Grid>
+            <TextBlock Name="FileName{index}" FontSize="12" Foreground="#242424" VerticalAlignment="Center"
+                       TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
+          </DockPanel>
+        </Button>"##
+    )
+}
+
+fn files_xaml() -> String {
+    let rows: String = (0..files::ROW_SLOTS).map(file_row_xaml).collect();
+    format!(
+        r##"<Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Background="#FFFFFF" FontFamily="$Default">
+  {STYLES}
+  <Border BorderBrush="#E0E0E0" BorderThickness="0,1,0,0">
+    <DockPanel Margin="12,6,8,6">
+      <DockPanel DockPanel.Dock="Top" Height="34">
+        <Button Name="FileCancel" Classes="chrome outline" DockPanel.Dock="Right" Content="Cancel"/>
+        <Button Name="FileUpload" Classes="chrome outline primary" DockPanel.Dock="Right" Margin="0,0,6,0"
+                Content="Upload"/>
+        <Path DockPanel.Dock="Left" Classes="icon faint" Data="{UPLOAD}" Margin="0,0,10,0"/>
+        <TextBlock Name="FileTitle" VerticalAlignment="Center" FontSize="13" Foreground="#242424"
+                   TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
+      </DockPanel>
+      <DockPanel DockPanel.Dock="Top" Height="34">
+        <Button Name="FileUp" Classes="chrome small" DockPanel.Dock="Left" Width="28" Height="28" Margin="0,0,8,0">
+          <Path Classes="icon" Data="{UP}"/>
+        </Button>
+        <Button Name="FilePageDown" Classes="chrome small" DockPanel.Dock="Right" Width="28" Height="28">
+          <Path Classes="icon" Data="{CHEVRON_DOWN}"/>
+        </Button>
+        <Button Name="FilePageUp" Classes="chrome small" DockPanel.Dock="Right" Width="28" Height="28">
+          <Path Classes="icon" Data="{CHEVRON_UP}"/>
+        </Button>
+        <TextBlock Name="FileStatus" DockPanel.Dock="Right" VerticalAlignment="Center" FontSize="12"
+                   Foreground="#616161" Margin="12,0" MaxWidth="420" TextTrimming="CharacterEllipsis"
+                   TextWrapping="NoWrap"/>
+        <TextBlock Name="FileLocation" VerticalAlignment="Center" FontSize="12" Foreground="#424242"
+                   TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
+      </DockPanel>
+      <StackPanel Orientation="Vertical">{rows}
+      </StackPanel>
+    </DockPanel>
   </Border>
 </Window>"##
     )

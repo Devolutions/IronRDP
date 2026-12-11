@@ -18,6 +18,7 @@ use crate::camera::CameraInput;
 use crate::clipboard::{Clipboard, ClipboardItem, Snapshot};
 use crate::cursor::{CursorShape, NamedCursor};
 use crate::download::{Limits, runtime::Downloads};
+use crate::files::{self, Chooser};
 use crate::frames::FrameStore;
 use crate::location::{LocationInput, SessionViewConfig};
 use crate::model::{Action, ChromeHover, Model, PasskeyChoice};
@@ -26,6 +27,7 @@ use crate::private_clipboard::PrivateClipboard;
 use crate::pump::Pump;
 use crate::remote_devices::{RemoteAuthenticator, RemoteMedia};
 use crate::sound::AudioOutput;
+use crate::upload::runtime::{Outcome, Uploads};
 use crate::webauthn::{PasskeyOffer, WebAuthnInput};
 use crate::{input, native, rdp};
 
@@ -145,6 +147,17 @@ struct Args {
     download_max_session_bytes: u64,
     #[arg(long, default_value_t = 2, env = "IRONRDP_BROWSER_DOWNLOAD_MAX_CONCURRENT")]
     download_max_concurrent: usize,
+    /// Let pages' file choosers upload files from the drives the client redirects. On by default; `--uploads=false`
+    /// turns it off, and file choosers then give pages no file.
+    #[arg(long, env = "IRONRDP_BROWSER_UPLOADS", value_parser = BoolishValueParser::new(), default_value_t = true, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = ArgAction::Set)]
+    uploads: bool,
+    #[arg(long, default_value_t = 1024 * 1024 * 1024, env = "IRONRDP_BROWSER_UPLOAD_MAX_FILE_BYTES")]
+    upload_max_file_bytes: u64,
+    #[arg(long, default_value_t = 4 * 1024 * 1024 * 1024, env = "IRONRDP_BROWSER_UPLOAD_MAX_SESSION_BYTES")]
+    upload_max_session_bytes: u64,
+    /// The most files one upload takes.
+    #[arg(long, default_value_t = 100, env = "IRONRDP_BROWSER_UPLOAD_MAX_FILES")]
+    upload_max_files: usize,
     /// Redirect clipboard content; the private-clipboard CEF runtime is always required. On by default;
     /// `--clipboard=false` turns it off.
     #[arg(long, env = "IRONRDP_BROWSER_CLIPBOARD", value_parser = BoolishValueParser::new(), default_value_t = true, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = ArgAction::Set)]
@@ -212,6 +225,12 @@ pub(crate) fn run(main_args: &cef::MainArgs, sandbox_info: *mut u8) -> anyhow::R
         file_bytes: args.download_max_file_bytes,
         session_bytes: args.download_max_session_bytes,
         concurrent: args.download_max_concurrent,
+    }
+    .validate()?;
+    let upload_limits = crate::upload::Limits {
+        file_bytes: args.upload_max_file_bytes,
+        session_bytes: args.upload_max_session_bytes,
+        files: args.upload_max_files,
     }
     .validate()?;
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
@@ -336,6 +355,7 @@ pub(crate) fn run(main_args: &cef::MainArgs, sandbox_info: *mut u8) -> anyhow::R
     #[cfg(not(windows))]
     let cef_log = profile.path().join("cef.log");
     let (downloads, download_worker) = Downloads::new(profile.path(), args.downloads, download_limits)?;
+    let uploads = Uploads::new(profile.path(), args.uploads, upload_limits)?;
     let sound = AudioOutput::new(args.audio);
     #[cfg(feature = "device-simulator")]
     let media = if args.simulate_devices {
@@ -502,6 +522,7 @@ pub(crate) fn run(main_args: &cef::MainArgs, sandbox_info: *mut u8) -> anyhow::R
         Arc::clone(&stop),
         rdp::Redirection {
             downloads: downloads.clone(),
+            uploads: uploads.clone(),
             clipboard: clipboard.redirect.as_ref().map(|link| link.bridge.clone()),
             sound,
             audio: AudioInput::new(devices.media),
@@ -522,6 +543,7 @@ pub(crate) fn run(main_args: &cef::MainArgs, sandbox_info: *mut u8) -> anyhow::R
         commands,
         clipboard,
         webauthn: devices.webauthn.clone(),
+        uploads: uploads.clone(),
     };
     let result = run_browser(&args, &mut model, &mut engine, &mut input, channels, &stop);
     drop(devices);
@@ -640,6 +662,20 @@ struct Channels<'a> {
     commands: mpsc::Receiver<rdp::Command>,
     clipboard: BrowserClipboard,
     webauthn: WebAuthnInput,
+    uploads: Uploads,
+}
+
+/// Page file choosers and the uploads that answer them.
+struct FileChoosers {
+    uploads: Uploads,
+    /// Choosers pages opened since the panel was last updated.
+    opened: Vec<files::Request>,
+    /// The shown chooser was answered, so the panel closes.
+    answered: bool,
+    /// The upload job the shown chooser awaits.
+    job: Option<u64>,
+    /// The upload progress last shown.
+    progress: Option<(u64, u64)>,
 }
 
 /// The browser's private clipboard, owned by the CEF UI thread, and its redirection to the client when enabled.
@@ -836,7 +872,15 @@ fn run_browser(
         commands,
         mut clipboard,
         webauthn,
+        uploads,
     } = channels;
+    let mut choosers = FileChoosers {
+        uploads,
+        opened: Vec::new(),
+        answered: false,
+        job: None,
+        progress: None,
+    };
     let mut popup_positions = BTreeMap::new();
     let mut tab_cursors: BTreeMap<i32, CursorShape> = BTreeMap::new();
     let mut dirty = true;
@@ -917,7 +961,7 @@ fn run_browser(
                 }
             };
             if let Some(action) = action {
-                perform(model, engine, input, &mut clipboard, &webauthn, action)?;
+                perform(model, engine, input, &mut clipboard, &webauthn, &mut choosers, action)?;
             }
             dirty = true;
         }
@@ -1007,7 +1051,13 @@ fn run_browser(
                 native::Event::Closed(tab) => {
                     popup_positions.remove(&tab);
                     tab_cursors.remove(&tab);
+                    if let Some(chooser) = model.chooser().filter(|chooser| chooser.request().tab == tab) {
+                        engine.finish_file_chooser(chooser.request().id, None);
+                        choosers.uploads.cancel();
+                        choosers.answered = true;
+                    }
                 }
+                native::Event::FileChooser(request) => choosers.opened.push(request),
             }
         }
         let active_cursor = match input.position().map(|(x, y)| model.chrome_hover(x, y)) {
@@ -1030,6 +1080,7 @@ fn run_browser(
             .browser_id(model.active_id())
             .and_then(|browser| webauthn.passkey_offer(browser));
         dirty |= model.set_passkey_offer(offer.map(|offer| (offer.id, passkey_choice(&offer))))?;
+        dirty |= update_choosers(model, engine, &mut choosers)?;
         if previous_content != model.content_dimensions() {
             resize_content(model, engine)?;
             popup_positions.clear();
@@ -1201,16 +1252,102 @@ fn passkey_choice(offer: &PasskeyOffer) -> PasskeyChoice {
     }
 }
 
+/// Shows the file choosers pages opened, and what their uploads came to; returns whether the panel changed.
+///
+/// The panel opens and closes only here, as that resizes the content.
+fn update_choosers(model: &mut Model, engine: &native::Engine, choosers: &mut FileChoosers) -> anyhow::Result<bool> {
+    let mut changed = false;
+    if std::mem::take(&mut choosers.answered) {
+        model.close_chooser()?;
+        choosers.job = None;
+        choosers.progress = None;
+        changed = true;
+    }
+    for request in std::mem::take(&mut choosers.opened) {
+        if !choosers.uploads.enabled() || model.chooser().is_some() {
+            if !choosers.uploads.enabled() && model.tabs().iter().any(|tab| tab.id == request.tab) {
+                model.set_error(request.tab, Some("uploads are disabled"))?;
+            }
+            engine.finish_file_chooser(request.id, None);
+            continue;
+        }
+        let client = choosers.uploads.client_name();
+        let drives = choosers.uploads.drives();
+        tracing::info!(
+            drives = drives.len(),
+            multiple = request.multiple,
+            "Page opened a file chooser"
+        );
+        model.open_chooser(Chooser::new(request, &client, drives))?;
+        changed = true;
+    }
+    let outcomes = choosers.uploads.poll();
+    let progress = choosers.uploads.progress();
+    let Some(chooser) = model.chooser_mut() else {
+        return Ok(changed);
+    };
+    changed |= chooser.set_drives(choosers.uploads.drives());
+    if chooser.uploading()
+        && progress != choosers.progress
+        && let Some((received, total)) = progress
+    {
+        chooser.progress(received, total);
+        changed = true;
+    }
+    choosers.progress = progress;
+    let mut uploaded = None;
+    for outcome in outcomes {
+        match outcome {
+            Outcome::Listed { job, result } if Some(job) == choosers.job => {
+                match &result {
+                    Ok((entries, _)) => tracing::info!(entries = entries.len(), "Listed a client folder"),
+                    Err(error) => tracing::info!(%error, "Could not list a client folder"),
+                }
+                chooser.listed(result);
+                changed = true;
+            }
+            Outcome::Uploaded { job, result } if Some(job) == choosers.job => match result {
+                Ok(paths) => uploaded = Some((chooser.request().id, paths)),
+                Err(error) => {
+                    chooser.upload_failed(error);
+                    changed = true;
+                }
+            },
+            _ => {}
+        }
+    }
+    if let Some((id, paths)) = uploaded {
+        tracing::info!(files = paths.len(), "Uploaded client files to a page");
+        engine.finish_file_chooser(id, Some(&paths));
+        model.close_chooser()?;
+        choosers.job = None;
+        choosers.progress = None;
+        changed = true;
+    }
+    Ok(changed)
+}
+
 fn perform(
     model: &mut Model,
     engine: &mut native::Engine,
     input: &mut input::Input,
     clipboard: &mut BrowserClipboard,
     webauthn: &WebAuthnInput,
+    choosers: &mut FileChoosers,
     action: Action,
 ) -> anyhow::Result<()> {
     input.release_content(engine);
     match action {
+        Action::Browse { drive, path } => choosers.job = Some(choosers.uploads.list(drive, path)),
+        Action::Upload { picks } => choosers.job = Some(choosers.uploads.upload(picks)),
+        Action::CancelChooser => {
+            tracing::info!("File chooser cancelled");
+            choosers.uploads.cancel();
+            if let Some(chooser) = model.chooser() {
+                engine.finish_file_chooser(chooser.request().id, None);
+            }
+            choosers.answered = true;
+        }
         Action::CancelDownloads => engine.cancel_downloads(),
         Action::SignIn { offer, index } => {
             if let Err(error) = webauthn.sign_in(offer, index) {

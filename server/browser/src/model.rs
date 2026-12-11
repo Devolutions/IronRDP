@@ -5,6 +5,7 @@ use anyhow::{bail, ensure};
 pub use crate::chrome::PasskeyChoice;
 use crate::chrome::{self, BarState, Chrome, Command, Hit, TabState};
 use crate::damage::{Damage, Rect};
+use crate::files::{self, Chooser, ChooserKey, Pick, Step};
 
 pub const INITIAL_WIDTH: u32 = 1280;
 pub const INITIAL_HEIGHT: u32 = 800;
@@ -74,6 +75,17 @@ pub enum Action {
     },
     /// Paste the clipboard's text into the address field.
     Paste,
+    /// List a folder of a client drive for the file chooser; an empty path is the drive's root.
+    Browse {
+        drive: u32,
+        path: Vec<String>,
+    },
+    /// Upload these client files to the page whose chooser is open.
+    Upload {
+        picks: Vec<Pick>,
+    },
+    /// Close the file chooser without giving the page a file.
+    CancelChooser,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +104,10 @@ pub enum Key {
     Delete,
     Left,
     Right,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
     Home,
     End,
     Tab,
@@ -141,6 +157,8 @@ pub struct Model {
     download_status: String,
     /// The passkey offer the bottom bar shows, by its identifier.
     passkeys: Option<(u64, PasskeyChoice)>,
+    /// The file chooser a page opened, which the file panel shows in place of the bottom bar.
+    chooser: Option<Chooser>,
     /// The tab strip, toolbar and bottom bar, drawn in memory.
     chrome: Chrome,
     /// The scale the client asked for; the chrome is drawn at it as far as the desktop has room.
@@ -197,6 +215,7 @@ impl Model {
             pending_surrogate: None,
             download_status: String::new(),
             passkeys: None,
+            chooser: None,
             chrome: Chrome::new(width, 1.0)?,
             scale: 1.0,
             spinner: 0,
@@ -205,6 +224,7 @@ impl Model {
             chrome_stats: ChromeStats::default(),
             composed: None,
         };
+        model.fit_file_rows();
         model.new_tab("about:blank")?;
         Ok(model)
     }
@@ -222,9 +242,9 @@ impl Model {
         self.chrome.bar_height()
     }
 
-    /// Whether the bottom bar shows, for downloads or passkeys.
+    /// Whether the bottom bar shows, for downloads or passkeys, or the file panel in its place.
     fn bottom_bar_shown(&self) -> bool {
-        !self.download_status.is_empty() || self.passkeys.is_some()
+        !self.download_status.is_empty() || self.passkeys.is_some() || self.chooser.is_some()
     }
 
     /// The bottom bar's height in desktop pixels, 0 while it is hidden.
@@ -297,15 +317,56 @@ impl Model {
         Ok(true)
     }
 
-    /// Applies `change` to what the bottom bar shows; showing or hiding it resizes the content.
+    /// Shows the file panel for `chooser` in place of the bottom bar, which resizes the content.
+    pub fn open_chooser(&mut self, chooser: Chooser) -> anyhow::Result<()> {
+        self.change_bottom_bar(|model| {
+            model.chrome.show_files(Some(&chooser.view(model.chrome.file_rows())));
+            model.chooser = Some(chooser);
+        })
+    }
+
+    /// Closes the file panel and returns its chooser.
+    pub fn close_chooser(&mut self) -> anyhow::Result<Option<Chooser>> {
+        let mut chooser = None;
+        self.change_bottom_bar(|model| {
+            chooser = model.chooser.take();
+            model.chrome.show_files(None);
+        })?;
+        Ok(chooser)
+    }
+
+    /// The file chooser the file panel shows.
+    pub fn chooser(&self) -> Option<&Chooser> {
+        self.chooser.as_ref()
+    }
+
+    pub fn chooser_mut(&mut self) -> Option<&mut Chooser> {
+        self.chooser.as_mut()
+    }
+
+    /// Gives the file panel as many rows as fit in half the room below the toolbar.
+    fn fit_file_rows(&mut self) {
+        let scale = self.chrome.scale();
+        let room = f64::from(self.height.saturating_sub(self.chrome_height())) / 2.0 / scale;
+        let rows = ((room - chrome::FILE_HEADER_HEIGHT) / chrome::FILE_ROW_HEIGHT).floor();
+        // At most ROW_SLOTS, so the cast is exact.
+        let rows = if 1.0 <= rows {
+            rows.min(files::ROW_SLOTS as f64) as usize
+        } else {
+            1
+        };
+        self.chrome.set_file_rows(rows);
+    }
+
+    /// Applies `change` to what the bottom bar shows; showing, hiding or resizing it resizes the content.
     fn change_bottom_bar(&mut self, change: impl FnOnce(&mut Self)) -> anyhow::Result<()> {
-        let shown = self.bottom_bar_shown();
+        let height = self.download_height();
         let generation = self
             .generation
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("resize generation exhausted"))?;
         change(self);
-        if shown != self.bottom_bar_shown() {
+        if height != self.download_height() {
             self.generation = generation;
             self.clear_surfaces();
         }
@@ -333,6 +394,7 @@ impl Model {
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("resize generation exhausted"))?;
         self.chrome.resize(self.width, fitted);
+        self.fit_file_rows();
         self.generation = generation;
         self.clear_surfaces();
         Ok(true)
@@ -351,6 +413,7 @@ impl Model {
         self.height = height;
         self.generation = generation;
         self.chrome.resize(width, self.fitted_scale());
+        self.fit_file_rows();
         self.clear_surfaces();
         Ok(())
     }
@@ -680,9 +743,14 @@ impl Model {
         changed
     }
 
-    fn command_action(&self, commands: &[Command]) -> Option<Action> {
+    fn command_action(&mut self, commands: &[Command]) -> Option<Action> {
+        commands.iter().find_map(|&command| self.command(command))
+    }
+
+    fn command(&mut self, command: Command) -> Option<Action> {
         let id = self.active;
-        commands.iter().find_map(|command| match *command {
+        let rows = self.chrome.file_rows();
+        match command {
             Command::Activate(index) => self.tabs.get(index).map(|tab| Action::Activate { id: tab.id }),
             Command::Close(index) => self.tabs.get(index).map(|tab| Action::CloseTab { id: tab.id }),
             Command::NewTab => (self.tabs.len() < MAX_TABS).then_some(Action::NewTab),
@@ -700,7 +768,23 @@ impl Model {
                 .passkeys
                 .as_ref()
                 .map(|&(offer, _)| Action::DismissPasskeys { offer }),
-        })
+            Command::FileRow(slot) => self.chooser_step(|chooser| chooser.click(slot, rows)),
+            Command::FileUp => self.chooser_step(Chooser::up),
+            Command::FileUpload => self.chooser_step(Chooser::upload),
+            Command::FileCancel => self.chooser.is_some().then_some(Action::CancelChooser),
+            Command::FilePageUp | Command::FilePageDown => {
+                let pages = if command == Command::FilePageUp { -1 } else { 1 };
+                if let Some(chooser) = self.chooser.as_mut() {
+                    chooser.page(pages, rows);
+                }
+                None
+            }
+        }
+    }
+
+    /// Applies `step` to the file chooser and returns the action its step asks for.
+    fn chooser_step(&mut self, step: impl FnOnce(&mut Chooser) -> Option<Step>) -> Option<Action> {
+        self.chooser.as_mut().and_then(step).map(chooser_action)
     }
 
     /// What the tab strip and toolbar show for the model.
@@ -734,6 +818,10 @@ impl Model {
     fn sync_chrome(&mut self) {
         let state = self.bar_state();
         self.chrome.show(&state);
+        if let Some(chooser) = &self.chooser {
+            let view = chooser.view(self.chrome.file_rows());
+            self.chrome.show_files(Some(&view));
+        }
     }
 
     /// Takes the selection pointer input made in the address field.
@@ -874,7 +962,7 @@ impl Model {
             }
         }
         if !self.focused {
-            return KeyResult::Unhandled;
+            return self.chooser_key(key);
         }
         self.pending_surrogate = None;
         match key {
@@ -933,9 +1021,34 @@ impl Model {
                 }
             }
             Key::Character(_) => return KeyResult::Unhandled,
-            Key::F5 => {}
+            Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::F5 => {}
         }
         KeyResult::Consumed
+    }
+
+    /// Follows `key` in the file panel while it shows; it keeps every key from the page meanwhile.
+    fn chooser_key(&mut self, key: Key) -> KeyResult {
+        let rows = self.chrome.file_rows();
+        let Some(chooser) = self.chooser.as_mut() else {
+            return KeyResult::Unhandled;
+        };
+        let key = match key {
+            Key::Up => ChooserKey::Up,
+            Key::Down => ChooserKey::Down,
+            Key::PageUp => ChooserKey::PageUp,
+            Key::PageDown => ChooserKey::PageDown,
+            Key::Home => ChooserKey::Home,
+            Key::End => ChooserKey::End,
+            Key::Character(' ') => ChooserKey::Space,
+            Key::Enter => ChooserKey::Enter,
+            Key::Backspace => ChooserKey::Backspace,
+            Key::Escape => ChooserKey::Escape,
+            _ => return KeyResult::Consumed,
+        };
+        match chooser.key(key, rows).flatten() {
+            Some(step) => KeyResult::Action(chooser_action(step)),
+            None => KeyResult::Consumed,
+        }
     }
 
     pub fn compose(&mut self) -> Vec<u8> {
@@ -1123,6 +1236,15 @@ fn tab_title(tab: &Tab) -> &str {
         ""
     } else {
         &tab.url
+    }
+}
+
+/// The action a file chooser step asks for.
+fn chooser_action(step: Step) -> Action {
+    match step {
+        Step::Browse { drive, path } => Action::Browse { drive, path },
+        Step::Upload(picks) => Action::Upload { picks },
+        Step::Cancel => Action::CancelChooser,
     }
 }
 

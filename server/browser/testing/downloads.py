@@ -325,6 +325,22 @@ class DownloadRunner(e2e.Runner):
             self.capture(name)
         self.report["download_checks"].append({"name": name, "outcome": terminal})
 
+    def upload_without_drives(self, name):
+        """A file chooser opens the file panel, which offers no drive as the client redirects only the download
+        drive, and Escape closes it without a file."""
+        before = set(self.files())
+        offset = len(self.log())
+        self.click(65, e2e.CHROME_HEIGHT + 516)
+        # oracle: mutant offering the write-only download drive as an upload source.
+        self.wait_log("Page opened a file chooser drives=0", offset)
+        self.capture(name + "-panel")
+        self.key(0x01)
+        terminal = self.wait_log("File chooser cancelled", offset)
+        if set(self.files()) != before:
+            raise AssertionError("Opening a file chooser changed the client folder")
+        self.capture(name)
+        self.report["download_checks"].append({"name": name, "outcome": terminal})
+
     def restart(self, name, limits=None):
         status = self.agent("status").splitlines()
         if "state: Connected" in status:
@@ -570,9 +586,7 @@ class DownloadRunner(e2e.Runner):
                       "download exceeds the file byte limit")
         self.rejected("30-interrupted-cleanup", lambda: self.trigger("truncated"),
                       "Browser cancelled or interrupted download")
-        self.rejected("31-native-upload-denied",
-                      lambda: self.click(65, e2e.CHROME_HEIGHT + 516),
-                      "native file dialogs and uploads are disabled")
+        self.upload_without_drives("31-upload-without-drives")
         before = set(self.files())
         offset = len(self.log())
         self.trigger("slow")

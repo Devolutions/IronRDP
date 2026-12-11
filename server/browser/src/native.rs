@@ -56,6 +56,8 @@ pub enum Event {
     Error(i32, String),
     Open(String),
     Closed(i32),
+    /// A page opened a file chooser, which [`Engine::finish_file_chooser`] answers.
+    FileChooser(crate::files::Request),
 }
 
 #[derive(Clone)]
@@ -77,6 +79,14 @@ struct Bridge {
     closing: Rc<Cell<bool>>,
     permissions: Rc<Permissions>,
     sound: AudioOutput,
+    file_choosers: FileChoosers,
+}
+
+/// The file choosers pages opened and await an answer for, by identifier.
+#[derive(Clone, Default)]
+struct FileChoosers {
+    callbacks: Rc<RefCell<BTreeMap<u64, FileDialogCallback>>>,
+    next: Rc<Cell<u64>>,
 }
 
 impl Bridge {
@@ -342,12 +352,31 @@ wrap_download_handler! {
 wrap_dialog_handler! {
     struct DialogPolicy { bridge: Bridge }
     impl DialogHandler {
-        fn on_file_dialog(&self, _browser: Option<&mut Browser>, _mode: FileDialogMode,
-                          _title: Option<&CefString>, _path: Option<&CefString>,
-                          _filters: Option<&mut CefStringList>, _extensions: Option<&mut CefStringList>,
+        fn on_file_dialog(&self, _browser: Option<&mut Browser>, mode: FileDialogMode,
+                          title: Option<&CefString>, _path: Option<&CefString>,
+                          filters: Option<&mut CefStringList>, extensions: Option<&mut CefStringList>,
                           _descriptions: Option<&mut CefStringList>, callback: Option<&mut FileDialogCallback>) -> i32 {
-            if let Some(callback) = callback { callback.cancel(); }
-            self.bridge.emit(Event::Error(self.bridge.tab, "native file dialogs and uploads are disabled".to_owned()));
+            let Some(callback) = callback else { return 1 };
+            if mode != FileDialogMode::OPEN && mode != FileDialogMode::OPEN_MULTIPLE {
+                callback.cancel();
+                let error = "folder uploads and native save dialogs are disabled";
+                self.bridge.emit(Event::Error(self.bridge.tab, error.to_owned()));
+                return 1;
+            }
+            let list = |list: Option<&mut CefStringList>| -> Vec<String> {
+                list.map(|list| list.clone().into_iter().collect()).unwrap_or_default()
+            };
+            let choosers = &self.bridge.file_choosers;
+            let id = choosers.next.get().wrapping_add(1);
+            choosers.next.set(id);
+            choosers.callbacks.borrow_mut().insert(id, callback.clone());
+            self.bridge.emit(Event::FileChooser(crate::files::Request {
+                id,
+                tab: self.bridge.tab,
+                multiple: mode == FileDialogMode::OPEN_MULTIPLE,
+                title: title.map(ToString::to_string).unwrap_or_default(),
+                accept: crate::files::accept_list(&list(filters), &list(extensions)),
+            }));
             1
         }
     }
@@ -974,6 +1003,7 @@ pub struct Engine {
     fatal: Rc<RefCell<Option<String>>>,
     downloads: Downloads,
     download_callbacks: Rc<RefCell<BTreeMap<u32, DownloadItemCallback>>>,
+    file_choosers: FileChoosers,
     devtools_mail: Rc<RefCell<DevToolsMail>>,
     permissions: Rc<Permissions>,
     sound: AudioOutput,
@@ -1075,6 +1105,7 @@ impl Engine {
             fatal: Rc::new(RefCell::new(None)),
             downloads,
             download_callbacks: Rc::new(RefCell::new(BTreeMap::new())),
+            file_choosers: FileChoosers::default(),
             devtools_mail: Rc::new(RefCell::new(DevToolsMail::default())),
             permissions: Rc::new(permissions),
             sound,
@@ -1118,6 +1149,7 @@ impl Engine {
             closing: Rc::clone(&closing),
             permissions: Rc::clone(&self.permissions),
             sound: self.sound.clone(),
+            file_choosers: self.file_choosers.clone(),
         };
         let window = WindowInfo {
             windowless_rendering_enabled: 1,
@@ -1239,6 +1271,23 @@ impl Engine {
         Ok(())
     }
 
+    /// Answers file chooser `id` with `paths`, or with no file.
+    pub fn finish_file_chooser(&self, id: u64, paths: Option<&[std::path::PathBuf]>) {
+        let Some(callback) = self.file_choosers.callbacks.borrow_mut().remove(&id) else {
+            return;
+        };
+        match paths {
+            Some(paths) => {
+                let mut list = CefStringList::new();
+                for path in paths {
+                    list.append(&path.to_string_lossy());
+                }
+                callback.cont(Some(&mut list));
+            }
+            None => callback.cancel(),
+        }
+    }
+
     pub fn cancel_downloads(&self) {
         self.downloads.cancel_all();
     }
@@ -1272,6 +1321,7 @@ impl Engine {
             closing: Rc::clone(&entry.closing),
             permissions: Rc::clone(&self.permissions),
             sound: self.sound.clone(),
+            file_choosers: self.file_choosers.clone(),
         };
         let settings = PdfPrintSettings {
             print_background: 1,
