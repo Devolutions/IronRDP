@@ -424,8 +424,11 @@ fn apply(
     }
 
     let versions: Vec<(&str, Version)> = planned.iter().map(|(name, plan)| (name.as_str(), plan.next)).collect();
+    // A released crate may use what only the new version of a dependency released with it has,
+    // so its requirements take the full versions, which `"0.10"` would not when `0.10.1` is released.
+    let released: BTreeSet<&str> = planned.keys().map(String::as_str).collect();
     // A release also takes the latest compatible third-party dependencies.
-    super::set_requirements(sh, packages, &versions, &[])
+    super::set_requirements(sh, packages, &versions, &released, &[])
 }
 
 /// Writes a version as a changelog names a dependency requirement: the components a caret requirement needs.

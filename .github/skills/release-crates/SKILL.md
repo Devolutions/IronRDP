@@ -20,6 +20,7 @@ cargo xtask release prepare --pr-body target/release-pr.md
 `prepare` releases every crate changed since its last `<name>-v<version>` tag, or whose inherited workspace values changed, with a patch release.
 cargo-semver-checks raises a release that breaks the API, dependants whose requirement no longer accepts a new version follow, and a crate whose `# public` dependency takes a breaking release takes one too.
 It writes the versions, requirements and lockfiles, and each changelog's new section, which git-cliff drafts from the crate's commits by `cliff.toml`, followed by its dependency updates; `target/release-pr.md` explains every release.
+In a released crate's manifest, every requirement on a crate released with it becomes that crate's full new version, such as `"0.10"` becoming `"0.10.1"`, since the crate may use what only the new version has; in a crate left out of the release, a short requirement that still accepts the new version stays as it is.
 `cargo xtask release prepare --no-semver-checks` previews the plan in a fraction of the time, but only the full run raises versions for API breaks.
 
 Read the PR description before going on:
@@ -48,7 +49,7 @@ Use `public-dependency` to identify `# public` edges when checking a bump.
 A breaking change in a public dependency requires a breaking release of its consumer: minor before 1.0, major after 1.0.
 A patch dependency release needs no consumer bump when the existing requirement already accepts it.
 An internal dependency's breaking release needs only a patch consumer release when the consumer's public API is unchanged.
-After changing a version by hand, correct the consumer requirements and the changelog header's version and compare link with it, run `cargo check --workspace` without `--locked` to update the lockfile, and `cargo xtask release check-public-deps` to confirm the public-dependency rule.
+After changing a version by hand, correct the consumer requirements, to the full new version in released consumers, and the changelog header's version and compare link with it, run `cargo check --workspace` without `--locked` to update the lockfile, and `cargo xtask release check-public-deps` to confirm the public-dependency rule.
 
 ## Open the PR
 

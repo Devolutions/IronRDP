@@ -309,14 +309,24 @@ fn inline_table_version_start(value: &str) -> Option<usize> {
     None
 }
 
+/// How many components a rewritten requirement has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Precision {
+    /// As many as the requirement had, as in `"0.9"` becoming `"0.10"`.
+    Kept,
+    /// The whole new version, as in `"0.10"` becoming `"0.10.1"`,
+    /// for a crate released alongside its dependency, which may use what only the new version has.
+    Full,
+}
+
 /// Rewrites every requirement on `name` in a manifest's dependency tables so that it accepts `to`.
 ///
-/// The requirement keeps its operator and its number of components, as in `"0.9"` becoming `"0.10"`.
+/// The requirement keeps its operator, and its number of components unless `precision` asks for the full version.
 #[expect(
     clippy::string_slice,
     reason = "every index is that of an ASCII quote or operator found in the line, so it is a character boundary"
 )]
-fn set_requirement(manifest: &str, name: &str, to: Version) -> String {
+fn set_requirement(manifest: &str, name: &str, to: Version, precision: Precision) -> String {
     let mut section = "";
     let mut out = String::with_capacity(manifest.len());
 
@@ -355,7 +365,10 @@ fn set_requirement(manifest: &str, name: &str, to: Version) -> String {
 
         let requirement = &line[start..start + len];
         let operator_len = requirement.len() - requirement.trim_start_matches(['^', '~', '=']).len();
-        let components = requirement[operator_len..].split('.').count();
+        let components = match precision {
+            Precision::Kept => requirement[operator_len..].split('.').count(),
+            Precision::Full => 3,
+        };
         let new_requirement = [to.major, to.minor, to.patch]
             .iter()
             .take(components)
@@ -689,25 +702,38 @@ fn apply(sh: &Shell, packages: &[Package], bumps: &[Bump]) -> anyhow::Result<()>
 
     let versions: Vec<(&str, Version)> = bumps.iter().map(|bump| (bump.name.as_str(), bump.required)).collect();
     // Only the bumped crates change, so that fixing requirements does not also update third-party dependencies.
-    set_requirements(sh, packages, &versions, &["--workspace"])
+    // `prepare` already wrote full versions in the manifests of released crates, and keeping the precision keeps them full.
+    set_requirements(sh, packages, &versions, &BTreeSet::new(), &["--workspace"])
 }
 
 /// Points every requirement on the given crates at their new versions, in the workspace and fuzz manifests,
 /// then refreshes both lockfiles with `cargo update {update_args}`.
+///
+/// In the manifests of the `released` crates, every such requirement becomes the full new version.
+/// Elsewhere a requirement keeps its number of components, so in a crate left out of the release,
+/// a short requirement that still accepts the new version stays as it is.
 fn set_requirements(
     sh: &Shell,
     packages: &[Package],
     versions: &[(&str, Version)],
+    released: &BTreeSet<&str>,
     update_args: &[&str],
 ) -> anyhow::Result<()> {
     let manifests = packages
         .iter()
-        .map(|package| package.manifest_path.as_path())
-        .chain(core::iter::once(Path::new("fuzz/Cargo.toml")));
+        .map(|package| {
+            let precision = if released.contains(package.name.as_str()) {
+                Precision::Full
+            } else {
+                Precision::Kept
+            };
+            (package.manifest_path.as_path(), precision)
+        })
+        .chain(core::iter::once((Path::new("fuzz/Cargo.toml"), Precision::Kept)));
 
-    for path in manifests {
+    for (path, precision) in manifests {
         let manifest = versions.iter().fold(sh.read_file(path)?, |manifest, &(name, version)| {
-            set_requirement(&manifest, name, version)
+            set_requirement(&manifest, name, version, precision)
         });
         sh.write_file(path, manifest)?;
     }
@@ -942,7 +968,7 @@ ironrdp-svc = { path = "../ironrdp-svc", version = "0.9" } # public
         let manifest = "[dependencies]\nironrdp-pdu = { path = \"../ironrdp-pdu\", version = \"0.10\" } # public\n";
 
         assert_eq!(
-            set_requirement(manifest, "ironrdp-pdu", v("0.11.0")),
+            set_requirement(manifest, "ironrdp-pdu", v("0.11.0"), Precision::Kept),
             "[dependencies]\nironrdp-pdu = { path = \"../ironrdp-pdu\", version = \"0.11\" } # public\n"
         );
     }
@@ -953,7 +979,7 @@ ironrdp-svc = { path = "../ironrdp-svc", version = "0.9" } # public
         let manifest = "[dependencies]\nironrdp-pdu = { path = \"../a-version-b\", version = \"0.10\" }\n";
 
         assert_eq!(
-            set_requirement(manifest, "ironrdp-pdu", v("0.11.0")),
+            set_requirement(manifest, "ironrdp-pdu", v("0.11.0"), Precision::Kept),
             "[dependencies]\nironrdp-pdu = { path = \"../a-version-b\", version = \"0.11\" }\n"
         );
     }
@@ -995,7 +1021,10 @@ ironrdp-svc = { path = "../ironrdp-svc", version = "0.9" } # public
     fn requirement_on_a_crate_sharing_the_name_prefix_is_kept() {
         let manifest = "[dependencies]\nironrdp-pdu-extra = { version = \"0.1\" }\n";
 
-        assert_eq!(set_requirement(manifest, "ironrdp-pdu", v("0.11.0")), manifest);
+        assert_eq!(
+            set_requirement(manifest, "ironrdp-pdu", v("0.11.0"), Precision::Kept),
+            manifest
+        );
     }
 
     // oracle: mutant skipping a dependency table, whose requirement would then no longer resolve to the workspace crate
@@ -1007,7 +1036,7 @@ ironrdp-svc = { path = "../ironrdp-svc", version = "0.9" } # public
         let manifest = format!("[{table}]\nironrdp-pdu = \"0.10.1\"\n");
 
         assert_eq!(
-            set_requirement(&manifest, "ironrdp-pdu", v("0.11.0")),
+            set_requirement(&manifest, "ironrdp-pdu", v("0.11.0"), Precision::Kept),
             format!("[{table}]\nironrdp-pdu = \"0.11.0\"\n")
         );
     }
@@ -1021,8 +1050,62 @@ ironrdp-svc = { path = "../ironrdp-svc", version = "0.9" } # public
         let manifest = format!("[dependencies]\nironrdp-pdu = {{ version = \"{from}\" }}\n");
 
         assert_eq!(
-            set_requirement(&manifest, "ironrdp-pdu", v("0.11.0")),
+            set_requirement(&manifest, "ironrdp-pdu", v("0.11.0"), Precision::Kept),
             format!("[dependencies]\nironrdp-pdu = {{ version = \"{expected}\" }}\n")
+        );
+    }
+
+    // oracle: regression `ironrdp-rdpei` 0.3.1, which uses `DvcProcessor::max_message_size`,
+    // new in `ironrdp-dvc` 0.10.1, but was released requiring "0.10"
+    #[test]
+    fn released_crate_requires_the_full_new_version() {
+        let manifest = "[dependencies]\nironrdp-dvc = { path = \"../ironrdp-dvc\", version = \"0.10\" } # public\n";
+
+        assert_eq!(
+            set_requirement(manifest, "ironrdp-dvc", v("0.10.1"), Precision::Full),
+            "[dependencies]\nironrdp-dvc = { path = \"../ironrdp-dvc\", version = \"0.10.1\" } # public\n"
+        );
+    }
+
+    // oracle: mutant raising requirements of crates left out of the release, which then change without being released
+    #[test]
+    fn requirement_kept_at_its_precision_still_accepts_a_patch_release() {
+        let manifest = "[dependencies]\nironrdp-dvc = { path = \"../ironrdp-dvc\", version = \"0.10\" }\n";
+
+        assert_eq!(
+            set_requirement(manifest, "ironrdp-dvc", v("0.10.1"), Precision::Kept),
+            manifest
+        );
+    }
+
+    // oracle: mutant applying the full version only to `[dependencies]`, leaving a short requirement in another table
+    #[rstest]
+    #[case::dependencies("dependencies")]
+    #[case::dev_dependencies("dev-dependencies")]
+    #[case::build_dependencies("build-dependencies")]
+    #[case::target_dependencies("target.'cfg(windows)'.dependencies")]
+    #[case::target_dev_dependencies("target.'cfg(windows)'.dev-dependencies")]
+    fn full_version_is_written_in_every_dependency_table(#[case] table: &str) {
+        let manifest = format!("[{table}]\nironrdp-dvc = \"0.10\"\n");
+
+        assert_eq!(
+            set_requirement(&manifest, "ironrdp-dvc", v("0.10.1"), Precision::Full),
+            format!("[{table}]\nironrdp-dvc = \"0.10.1\"\n")
+        );
+    }
+
+    // oracle: spec Cargo Book, Specifying Dependencies, whose caret, tilde and exact operators prefix the version
+    #[rstest]
+    #[case::bare("0.10", "0.10.1")]
+    #[case::caret("^0.10", "^0.10.1")]
+    #[case::tilde("~0.10", "~0.10.1")]
+    #[case::exact("=0.10.0", "=0.10.1")]
+    fn full_version_keeps_the_operator(#[case] from: &str, #[case] expected: &str) {
+        let manifest = format!("[dependencies]\nironrdp-dvc = {{ version = \"{from}\", path = \"../ironrdp-dvc\" }}\n");
+
+        assert_eq!(
+            set_requirement(&manifest, "ironrdp-dvc", v("0.10.1"), Precision::Full),
+            format!("[dependencies]\nironrdp-dvc = {{ version = \"{expected}\", path = \"../ironrdp-dvc\" }}\n")
         );
     }
 
