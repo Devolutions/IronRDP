@@ -256,6 +256,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - [**breaking**] Update `ironrdp-acceptor` public dependency to 0.13
 
+- [**breaking**] Update `ironrdp-cliprdr` public dependency to 0.9
+
+- [**breaking**] Update `ironrdp-displaycontrol` public dependency to 0.11
+
+- [**breaking**] Update `ironrdp-dvc` public dependency to 0.10
+
+- [**breaking**] Update `ironrdp-echo` public dependency to 0.6
+
+- [**breaking**] Update `ironrdp-graphics` public dependency to 0.11
+
+- [**breaking**] Update `ironrdp-pdu` public dependency to 0.11
+
+- [**breaking**] Update `ironrdp-rdpsnd` public dependency to 0.11
+
+- [**breaking**] Update `ironrdp-svc` public dependency to 0.10
+
 - [**breaking**] Update `ironrdp-connector` public dependency to 0.13
 
 - [**breaking**] Update `ironrdp-rdpeudp-tokio` public dependency to 0.3

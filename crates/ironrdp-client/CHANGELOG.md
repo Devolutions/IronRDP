@@ -30,7 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - [**breaking**] Add WebAuthn redirection over MS-RDPEWA behind the `webauthn` feature, with `ChannelConfig::webauthn`, `ConfigBuilder::with_webauthn` and `with_webauthn_parent_hwnd`, also enabled by the `redirectwebauthn` property ([#1644](https://github.com/Devolutions/IronRDP/issues/1644)) ([66da78bc4e](https://github.com/Devolutions/IronRDP/commit/66da78bc4e6b37a7780dbf9f333234be63d96afb))
 
-- [**breaking**] Reconnect automatically after a transport loss with `ConfigBuilder::with_auto_reconnect`, reporting `RdpOutputEvent::AutoReconnecting` and `AutoReconnected` ([#1662](https://github.com/Devolutions/IronRDP/issues/1662)) ([34d7b31dc5](https://github.com/Devolutions/IronRDP/commit/34d7b31dc5039273dc5502d0ca3301f256eb6154))
+- [**breaking**] Reconnect automatically after a transport loss with `RdpClient::with_auto_reconnect`, which retries only when the server has sent an auto-reconnect cookie, reporting `RdpOutputEvent::AutoReconnecting` and `AutoReconnected` ([#1662](https://github.com/Devolutions/IronRDP/issues/1662)) ([34d7b31dc5](https://github.com/Devolutions/IronRDP/commit/34d7b31dc5039273dc5502d0ca3301f256eb6154))
 
 - [**breaking**] Negotiate the client monitor layout with `ConfigBuilder::with_monitor_layout` and report the layout the server confirms as `RdpOutputEvent::MonitorLayout` ([#1675](https://github.com/Devolutions/IronRDP/issues/1675)) ([063efcdc30](https://github.com/Devolutions/IronRDP/commit/063efcdc3088d8f44e423cc322077d40bf9aadf2))
 
@@ -42,7 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - [**breaking**] Send `RdpOutputEvent`s through the new `output_channel::OutputEventSender`, which classifies each event by `DropPolicy` so that a full queue replaces stale frame and pointer updates while lifecycle events are never dropped; `RdpClient::new` takes this sender instead of an `mpsc::Sender` ([#1815](https://github.com/Devolutions/IronRDP/issues/1815)) ([b0d5ca88a8](https://github.com/Devolutions/IronRDP/commit/b0d5ca88a8c77dc8b49dbde9392d36a989a5a990))
 
-- [**breaking**] Deliver changed regions as `RdpOutputEvent::DesktopUpdate` instead of full image snapshots when `ConfigBuilder::with_desktop_updates` is set ([#1874](https://github.com/Devolutions/IronRDP/issues/1874)) ([2b44c62bdb](https://github.com/Devolutions/IronRDP/commit/2b44c62bdbd997f4aa33bdbaf4749ac4ecc85140))
+- [**breaking**] Deliver changed regions as `RdpOutputEvent::DesktopUpdate` instead of full image snapshots when the client is built with `RdpClient::with_desktop_updates` ([#1874](https://github.com/Devolutions/IronRDP/issues/1874)) ([2b44c62bdb](https://github.com/Devolutions/IronRDP/commit/2b44c62bdbd997f4aa33bdbaf4749ac4ecc85140))
 
 - [**breaking**] Send complete multi-monitor layouts with orientation and DPI during the session through `RdpInputEvent::MonitorLayout`; `RdpOutputEvent::MonitorLayoutRejected` reports a layout that does not fit the server's Display Control capabilities ([#2182](https://github.com/Devolutions/IronRDP/issues/2182)) ([0784fceca8](https://github.com/Devolutions/IronRDP/commit/0784fceca8d1c29cdceda2c74339e13311f0b857))
 
