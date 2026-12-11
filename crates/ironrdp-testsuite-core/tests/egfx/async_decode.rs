@@ -464,11 +464,48 @@ fn pictures_of_later_frames_are_submitted_while_earlier_ones_decode() {
     assert_eq!(log.take(), ["submit 1", "submit 2"]);
 }
 
-/// A reset arriving while a picture decodes waits for it, so the decoder is not reset while the
-/// pipeline waits for one of its pictures, and the next stream's pictures go to the reset decoder.
+/// Creating a surface again while its picture decodes ends the surface's stream after the picture,
+/// so the decoder is not reset while the pipeline waits for one of its pictures, and the new
+/// stream's pictures go to the reset decoder.
 // oracle: mutant the decoder reset, or the next stream submitted, before the pending picture is out
 #[test]
-fn reset_graphics_waits_for_the_pictures_before_it() {
+fn a_surface_created_again_waits_for_its_pending_picture() {
+    let log = Log::default();
+    let decoder = AsyncDecoder::new(&log);
+    // With a factory, the decoder belongs to the stream of the surface that first sends H.264.
+    let mut client =
+        GraphicsPipelineClient::new(Box::new(LoggingHandler(log.clone())), Some(Box::new(decoder.clone())))
+            .with_h264_decoder_factory(Box::new(|| None));
+    client.start(0).expect("capabilities advertisement");
+    send(&mut client, &[confirm(), create_surface(1)]);
+    log.take();
+
+    send(
+        &mut client,
+        &[
+            start_frame(1),
+            avc420(1),
+            end_frame(1),
+            create_surface(1),
+            start_frame(2),
+            avc420(2),
+            end_frame(2),
+        ],
+    );
+    let before = log.take();
+    decoder.finish_next();
+    poll(&mut client, at(0));
+    let during = log.take();
+
+    assert_eq!(before, ["submit 1"]);
+    assert_eq!(during, ["paint 1", "end 1", "reset", "submit 2"]);
+}
+
+/// A reset arriving while a picture decodes ends no stream: the next picture reaches the decoder
+/// while the first still decodes, and the decoder is not reset.
+// oracle: spec MS-RDPEGFX §3.3.5.14 (a reset resizes only the Graphics Output Buffer)
+#[test]
+fn reset_graphics_keeps_the_stream_of_a_pending_picture() {
     let log = Log::default();
     let decoder = AsyncDecoder::new(&log);
     let mut client = active_client(&log, Box::new(decoder.clone()));
@@ -484,7 +521,6 @@ fn reset_graphics_waits_for_the_pictures_before_it() {
                 height: 16,
                 monitors: vec![],
             }),
-            create_surface(1),
             start_frame(2),
             avc420(2),
             end_frame(2),
@@ -495,8 +531,8 @@ fn reset_graphics_waits_for_the_pictures_before_it() {
     poll(&mut client, at(0));
     let during = log.take();
 
-    assert_eq!(before, ["submit 1"]);
-    assert_eq!(during, ["paint 1", "end 1", "reset", "submit 2"]);
+    assert_eq!(before, ["submit 1", "submit 2"]);
+    assert_eq!(during, ["paint 1", "end 1"]);
 }
 
 /// A surface deleted while one of its pictures decodes is deleted after the picture paints, so
