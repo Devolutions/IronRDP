@@ -6,6 +6,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.10.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-dvc-v0.10.0...ironrdp-dvc-v0.10.1)] - 2026-12-11
+
+### <!-- 1 -->Features
+
+- Add `DvcProcessor::max_message_size` and `DrdynvcClient::with_max_transport_message_size`, which bound inbound dynamic channel messages and DRDYNVC carrier reassembly before any fragment is kept; `DrdynvcServer` closes only the channel whose message goes over its processor's limit ([#2256](https://github.com/Devolutions/IronRDP/issues/2256)) ([376eb8f566](https://github.com/Devolutions/IronRDP/commit/376eb8f56634e5c92d7137886e62ddeb6bbb280f)) ([#2275](https://github.com/Devolutions/IronRDP/issues/2275)) ([a28a57e4f1](https://github.com/Devolutions/IronRDP/commit/a28a57e4f1989ac16bb3d9d9296f1a7bb85147b0))
+
+- Add `DrdynvcServer::is_ready` and `DrdynvcServer::create_channel_boxed_with`, which creates a runtime-selected processor using its reserved channel ID ([#2275](https://github.com/Devolutions/IronRDP/issues/2275)) ([a28a57e4f1](https://github.com/Devolutions/IronRDP/commit/a28a57e4f1989ac16bb3d9d9296f1a7bb85147b0))
+
+- Add `DrdynvcServer::with_max_message_size`, which bounds the messages of each dynamic channel whose processor sets no limit of its own ([#2430](https://github.com/Devolutions/IronRDP/issues/2430)) ([5baa5e1d0b](https://github.com/Devolutions/IronRDP/commit/5baa5e1d0bff162bdb52270b49ecb005c4530a21))
+
+- Add `DvcServerProcessor::creation_failed`, called when the client declines a channel the server created ([#2444](https://github.com/Devolutions/IronRDP/issues/2444)) ([e6b323657e](https://github.com/Devolutions/IronRDP/commit/e6b323657ef8da22cd74ba051e51da54cd436e82))
+
+- Add `DrdynvcClient::has_channel_name`, `DrdynvcClient::has_channel_name_of_type` and `DrdynvcClient::attach_dynamic_channel_factory` ([#2256](https://github.com/Devolutions/IronRDP/issues/2256)) ([376eb8f566](https://github.com/Devolutions/IronRDP/commit/376eb8f56634e5c92d7137886e62ddeb6bbb280f)) ([#2476](https://github.com/Devolutions/IronRDP/issues/2476)) ([2064ca1c56](https://github.com/Devolutions/IronRDP/commit/2064ca1c564a70c685287010f80fbdb928b55b57))
+
+### <!-- 4 -->Bug Fixes
+
+- `encode_dvc_messages` emits a single `DATA` PDU for an empty or 1,590-byte message instead of dropping the empty one or starting the 1,590-byte one with `DATA_FIRST` ([#2275](https://github.com/Devolutions/IronRDP/issues/2275)) ([a28a57e4f1](https://github.com/Devolutions/IronRDP/commit/a28a57e4f1989ac16bb3d9d9296f1a7bb85147b0))
+
+- `DrdynvcServer::create_channel` and `create_channel_with` return an error until the client answers DRDYNVC capability negotiation instead of sending a Create Request before it ([#2275](https://github.com/Devolutions/IronRDP/issues/2275)) ([a28a57e4f1](https://github.com/Devolutions/IronRDP/commit/a28a57e4f1989ac16bb3d9d9296f1a7bb85147b0)) ([#2305](https://github.com/Devolutions/IronRDP/issues/2305)) ([93ab7c4091](https://github.com/Devolutions/IronRDP/commit/93ab7c40912a4a6d4251fb1b7a3b47111993c799))
+
+- `DrdynvcServer` sends no Close PDU for a channel still pending or whose creation failed, and drops data and Create Responses that arrive for a channel it already closed ([#2275](https://github.com/Devolutions/IronRDP/issues/2275)) ([a28a57e4f1](https://github.com/Devolutions/IronRDP/commit/a28a57e4f1989ac16bb3d9d9296f1a7bb85147b0))
+
+- A channel registered with `DrdynvcClient::with_dynamic_channel` or `attach_dynamic_channel` that closes is kept and started again on the server's next Create Request, so its processor may see `DvcProcessor::start` after `DvcProcessor::close` ([#2296](https://github.com/Devolutions/IronRDP/issues/2296)) ([06cdca22f3](https://github.com/Devolutions/IronRDP/commit/06cdca22f36d0438c94d6b5b9fb5a3a327f554c4)) ([#2314](https://github.com/Devolutions/IronRDP/issues/2314)) ([34ea389930](https://github.com/Devolutions/IronRDP/commit/34ea3899302bb6b23474c01ad3d016241cf07969))
+
+- `DrdynvcClient` drops data the server sends on a channel the client declined instead of failing ([#2341](https://github.com/Devolutions/IronRDP/issues/2341)) ([a7ab89bd84](https://github.com/Devolutions/IronRDP/commit/a7ab89bd842baca5aa8b336c7e5d60782201485f))
+
+- `DrdynvcServer` keeps data the client sends before its Create Response and delivers it once the channel opens, up to 64 PDUs, instead of ending the connection ([#2642](https://github.com/Devolutions/IronRDP/issues/2642)) ([dad0ddf22c](https://github.com/Devolutions/IronRDP/commit/dad0ddf22c668e174ea2e87bf2af2cdce7f9f83f))
+
+
+
 ## [[0.10.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-dvc-v0.9.0...ironrdp-dvc-v0.10.0)] - 2026-10-27
 
 ### <!-- 1 -->Features

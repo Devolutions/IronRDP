@@ -6,6 +6,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.11.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-graphics-v0.11.0...ironrdp-graphics-v0.11.1)] - 2026-12-11
+
+### <!-- 1 -->Features
+
+- Add `alpha::encode`, which writes an Alpha codec bitmap stream, run-length encoded or raw, whichever is smaller ([#2578](https://github.com/Devolutions/IronRDP/issues/2578)) ([5edba75d6a](https://github.com/Devolutions/IronRDP/commit/5edba75d6a7c753f67821f4c32d7e6b5243962b2))
+
+- Add the `nscodec` module, whose `nscodec::decode` decodes an NSCodec Compressed Bitmap Stream ([#2672](https://github.com/Devolutions/IronRDP/issues/2672)) ([7345777396](https://github.com/Devolutions/IronRDP/commit/734577739696a8718efcefab85840a505c48454b))
+
+### <!-- 2 -->Improvements
+
+- `progressive::encode_first_pass` runs the reduce-extrapolate forward DWT on 12.4 fixed-point samples, as RDP 8.1 does, for higher quality at a few percent more bytes; a sample outside `-128..=128` is clamped, and panics in a debug build ([#2652](https://github.com/Devolutions/IronRDP/issues/2652)) ([7ba24e56ea](https://github.com/Devolutions/IronRDP/commit/7ba24e56ea0f83f8cdc928b04ddab152bf98e48c))
+
+### <!-- 4 -->Bug Fixes
+
+- RemoteFX quantization rounds coefficients as MS-RDPRFX specifies and the forward DWT low-pass rounds up to match the inverse, removing color speckles from encoded gradients, and `PointerBitmapTarget::Software` pointers premultiply their colors by alpha instead of squaring them ([#2263](https://github.com/Devolutions/IronRDP/issues/2263)) ([cf15d041c3](https://github.com/Devolutions/IronRDP/commit/cf15d041c3f1f252d794b3e38e787302b170efed))
+
+- The Progressive decoder reads the DWT variant from each REGION's flags instead of the CONTEXT flags, and decodes a stream without a CONTEXT block instead of failing ([#2085](https://github.com/Devolutions/IronRDP/issues/2085)) ([43d75cd48e](https://github.com/Devolutions/IronRDP/commit/43d75cd48e8f2dee6ffa6388346dc53790fc7bb8))
+
+- The ClearCodec decoder draws a V-bar cache entry it never stored as empty instead of failing the whole update ([#2433](https://github.com/Devolutions/IronRDP/issues/2433)) ([9265fde83f](https://github.com/Devolutions/IronRDP/commit/9265fde83fda05f08ad5870c2531441f62c1fcc4))
+
+- `BitmapStreamEncoder::encode_bitmap_alpha` and `encode_channels_stream_alpha` announce the alpha plane they write, so decoders no longer read it as the red plane ([#2573](https://github.com/Devolutions/IronRDP/issues/2573)) ([34cf27eb0c](https://github.com/Devolutions/IronRDP/commit/34cf27eb0c12f1dd0a94cbcba20132282b83802c))
+
+- The Progressive decoder clips each tile only against the REGION rectangles that reach its rows, so large frames no longer exceed the clipping budget and get dropped ([#2548](https://github.com/Devolutions/IronRDP/issues/2548)) ([871ce63231](https://github.com/Devolutions/IronRDP/commit/871ce63231dcb37c2643a38e6fb3db718a161871))
+
+
+
 ## [[0.11.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-graphics-v0.10.0...ironrdp-graphics-v0.11.0)] - 2026-10-27
 
 ### <!-- 4 -->Bug Fixes
