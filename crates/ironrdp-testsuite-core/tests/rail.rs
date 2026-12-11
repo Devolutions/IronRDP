@@ -1,6 +1,6 @@
-use ironrdp_client::rail::{RailClient, RailControlEvent, RailEvent, RailInputEvent};
 use ironrdp_core::{decode, encode_vec};
 use ironrdp_pdu::rdp::capability_sets::RailSupportLevel;
+use ironrdp_rail::client::{RailClient, RailControlEvent, RailEvent, RailInputEvent};
 use ironrdp_rail::pdu::{
     AccentColor, ActivatePdu, ClientStatusPdu, ClientSystemParameter, ClientSystemParametersPdu, CloakPdu, ExecutePdu,
     ExecuteResult, ExecuteResultPdu, FilterKeys, HandshakeExPdu, HandshakePdu, HighContrast, LanguageImeInfoPdu,
