@@ -3529,6 +3529,8 @@ fn a_completion_naming_another_device_does_not_answer_the_request() {
 // this message MUST be considered invalid and the request will be discarded".
 // oracle: spec MS-RDPEFS §3.3.5.2.2 - the server removes the device's file system driver, so nothing is left to use a
 // completion of a request outstanding on it.
+// oracle: spec MS-RDPEFS §3.1.5.1 - "In case of sudden termination of the underlying transport, all outstanding
+// requests against the file system drivers are completed on both sides."
 // oracle: mutant reporting a removed device's requests before its removal, again at drop, or after close.
 #[test]
 fn removing_a_device_reports_its_outstanding_requests_abandoned() {
@@ -3567,6 +3569,10 @@ fn removing_a_device_reports_its_outstanding_requests_abandoned() {
     );
 }
 
+// oracle: spec MS-RDPEFS §3.2.5.2.2 - after the client removes a device, "Any requests to that device after sending
+// this message MUST be considered invalid and the request will be discarded".
+// oracle: spec MS-RDPEFS §3.3.5.2.2 - the server removes the device's file system driver, so nothing is left to use a
+// completion of a request outstanding on it.
 // oracle: mutant dispatching the completion of a request that its device's removal abandoned, or reporting that request
 // again afterwards.
 #[test]
@@ -3609,6 +3615,8 @@ fn refusing_server() -> (RdpdrServer, Arc<Mutex<Vec<ChannelEvent>>>) {
     })
 }
 
+// oracle: spec MS-RDPEFS §3.1.5.1 - "In case of sudden termination of the underlying transport, all outstanding
+// requests against the file system drivers are completed on both sides."
 // oracle: mutant reporting a removed device's requests although the backend refused the removal.
 #[test]
 fn a_refused_removal_leaves_its_requests_for_the_drop() {
@@ -3632,6 +3640,8 @@ fn a_refused_removal_leaves_its_requests_for_the_drop() {
     );
 }
 
+// oracle: spec MS-RDPEFS §3.1.5.1 - "In case of sudden termination of the underlying transport, all outstanding
+// requests against the file system drivers are completed on both sides."
 // oracle: mutant reporting the outstanding requests although the backend refused the restart.
 #[test]
 fn a_refused_restart_leaves_its_requests_for_the_drop() {

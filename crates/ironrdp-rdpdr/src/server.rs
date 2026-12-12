@@ -698,21 +698,17 @@ impl RdpdrServer {
         };
 
         let (major_function, minor_function, info_class, volume_info_class) = pending.completion_classifiers();
-        let pdu = match RdpdrPdu::decode_io_completion(
+        // The request is no longer tracked, and the client has sent the only completion it will send for it.
+        let pdu = RdpdrPdu::decode_io_completion(
             major_function,
             minor_function,
             info_class,
             volume_info_class,
             device_io_response,
             src,
-        ) {
-            Ok(pdu) => pdu,
-            Err(error) => {
-                // The request is no longer tracked, and the client has sent the only completion it will send for it.
-                self.report_abandoned(&[completion_id]);
-                return Err(decode_err!(error));
-            }
-        };
+        )
+        .inspect_err(|_| self.report_abandoned(&[completion_id]))
+        .map_err(|e| decode_err!(e))?;
 
         self.dispatch_completion(pdu)?;
         Ok(Vec::new())
