@@ -117,40 +117,12 @@ async fn client_monitors_ex_reaches_connection_info() {
     blocks.monitor_extended = Some(ClientMonitorExtendedData {
         extended_monitors_info: monitors_ex.clone(),
     });
-    let state = Arc::new(Mutex::new(DisplayState {
-        size: CLIENT_SIZE,
-        requests: Vec::new(),
-        pointers: Vec::new(),
-    }));
     let recorded = Arc::new(Mutex::new(None));
-    let (activated_tx, activated_rx) = oneshot::channel();
-    let mut server = RdpServer::builder()
-        .with_addr(([127, 0, 0, 1], 0))
-        .with_no_security()
-        .with_input_handler(RecordingInput(Arc::clone(&state)))
-        .with_display_handler(RecordingDisplay {
-            state: Arc::clone(&state),
-            activated: Some(activated_tx),
-        })
-        .with_honor_client_desktop_size(Some(CLIENT_SIZE))
-        .with_connection_handler(Some(Box::new(MonitorsExRecorder(Arc::clone(&recorded)))))
-        .build();
-    let (client, server_side) = tokio::io::duplex(65536);
-    let client = async {
-        let mut framed = TokioFramed::new(client);
-        play_client_with_blocks(&mut framed, blocks).await;
-        activated_rx.await.expect("server entered the client loop");
-    };
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let (_result, ()) = tokio::join!(
-            Box::pin(server.run_connection_with(server_side, TransportTls::AlreadyDone)),
-            client
-        );
-    })
-    .await
-    .expect("activation completed");
+    let handler = MonitorsExRecorder(Arc::clone(&recorded));
 
-    // oracle: spec MS-RDPBCGR §2.2.1.3.9 (the Client Monitor Extended Data the client sent)
+    activate_with(Some(Box::new(handler)), blocks, true, &[]).await;
+
+    // oracle: spec MS-RDPBCGR §2.2.1.3.10 (the Client Monitor Extended Data the client sent)
     assert_eq!(*recorded.lock().unwrap(), Some(monitors_ex));
 }
 
@@ -218,6 +190,17 @@ impl RdpServerInputHandler for RecordingInput {
 }
 
 async fn activate(desktop_resize_flag: bool, input: &[u8]) -> DisplayState {
+    activate_with(None, client_blocks(None), desktop_resize_flag, input).await
+}
+
+/// Connects a client that sends `blocks` as its GCC blocks to a server with `connection_handler`, and returns the
+/// display's state once the server entered its client loop.
+async fn activate_with(
+    connection_handler: Option<Box<dyn ConnectionHandler>>,
+    blocks: ClientGccBlocks,
+    desktop_resize_flag: bool,
+    input: &[u8],
+) -> DisplayState {
     let state = Arc::new(Mutex::new(DisplayState {
         size: DesktopSize {
             width: 1920,
@@ -239,11 +222,13 @@ async fn activate(desktop_resize_flag: bool, input: &[u8]) -> DisplayState {
             width: 1920,
             height: 1080,
         }))
+        .with_connection_handler(connection_handler)
         .build();
     let (client, server_side) = tokio::io::duplex(65536);
     let client = async {
         let mut framed = TokioFramed::new(client);
-        play_client(&mut framed, desktop_resize_flag, input).await;
+        start_client_connection_request(&mut framed).await;
+        play_client_after_connection_request_with_blocks(&mut framed, desktop_resize_flag, input, None, blocks).await;
         activated_rx.await.expect("server entered the client loop");
     };
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -256,10 +241,6 @@ async fn activate(desktop_resize_flag: bool, input: &[u8]) -> DisplayState {
     .expect("activation completed");
     drop(server);
     Arc::try_unwrap(state).unwrap().into_inner().unwrap()
-}
-
-async fn play_client(framed: &mut TokioFramed<DuplexStream>, desktop_resize_flag: bool, input: &[u8]) {
-    play_client_with_capabilities(framed, desktop_resize_flag, input, None).await;
 }
 
 pub(super) struct ClientActivation {
