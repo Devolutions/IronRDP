@@ -1372,18 +1372,15 @@ mod tests {
         );
     }
 
+    // oracle: regression #2219
     #[test]
-    fn credentials_wipe_on_drop() {
+    fn credentials_and_password_cookies_wipe_on_drop() {
         fn wiped<T: zeroize::ZeroizeOnDrop>() {}
         wiped::<Credentials>();
-    }
-
-    #[test]
-    fn password_cookie_wipes_on_drop() {
-        fn wiped<T: zeroize::ZeroizeOnDrop>() {}
         wiped::<PasswordCookie>();
     }
 
+    // oracle: regression #2219
     #[test]
     fn zeroizing_credentials_empties_the_password() {
         let mut c = Credentials {
