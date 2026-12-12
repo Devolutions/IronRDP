@@ -1116,8 +1116,11 @@ fn negotiate_capabilities(client_caps: &[CapabilitySet], server_caps: &[Capabili
 /// Intersect the client's flags with the server's, keeping the client's constraint flags whatever the server offered.
 ///
 /// A flag that lets the server send more, such as AVC420_ENABLED, is confirmed only when both sets have it.
-/// A constraint flag (see `retain_client_constraints`) is confirmed whenever the client sent it, since only the flags
-/// in the confirm apply (MS-RDPEGFX 1.7), and dropping one would free the server from a limit the client asked for.
+/// A constraint flag (see `retain_client_constraints`) is confirmed whenever the client sent it, since only the flags of
+/// the selected capability set that the RDPGFX_CAPS_CONFIRM_PDU message sends apply to the connection ([1.7] Versioning
+/// and Capability Negotiation), and dropping one would free the server from a limit the client asked for.
+///
+/// [1.7]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/31c6e2b1-335b-4a75-9454-bb2309958c21
 fn intersect_flags(client: &CapabilitySet, server: &CapabilitySet) -> CapabilitySet {
     match (client, server, retain_client_constraints(client.clone())) {
         (CapabilitySet::V8 { flags: cf }, CapabilitySet::V8 { flags: sf }, CapabilitySet::V8 { flags: kept }) => {
@@ -1219,11 +1222,15 @@ fn sanitize_capabilities_for_confirm(mut capabilities: CapabilitySet) -> Capabil
 /// Keep only the client's constraint flags, which a confirm carries whether or not the server offered them.
 ///
 /// THINCLIENT, SMALL_CACHE, AVC_DISABLED and SCALEDMAP_DISABLE only limit what the server sends, so they're kept.
-/// AVC_THINCLIENT is kept too: [MS-RDPEGFX] 2.2.3.6 makes it a client preference, which binds the server to nothing.
-/// AVC420_ENABLED, which would let the server send AVC420, is dropped, as is a bit [MS-RDPEGFX] 2.2.3 doesn't define.
+/// AVC_THINCLIENT is kept too: [2.2.3.6] RDPGFX_CAPSET_VERSION103 makes it a client preference that binds the server
+/// to nothing.
+/// AVC420_ENABLED, which would let the server send AVC420, is dropped.
+/// So is a bit the version's capability set doesn't define, such as one beyond the four flags of [2.2.3.10]
+/// RDPGFX_CAPSET_VERSION107.
 /// When the server offered the version, `intersect_flags` adds the flags both sets have.
 ///
-/// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/
+/// [2.2.3.6]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/fef125c5-60be-43af-8ad1-2158761f4b32
+/// [2.2.3.10]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/ba94595b-04de-4fbd-8ee4-89d8ff8f5cf1
 fn retain_client_constraints(mut capabilities: CapabilitySet) -> CapabilitySet {
     match &mut capabilities {
         CapabilitySet::V8 { flags } => *flags &= CapabilitiesV8Flags::THIN_CLIENT | CapabilitiesV8Flags::SMALL_CACHE,

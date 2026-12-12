@@ -364,7 +364,10 @@ fn a_matched_confirm_keeps_the_client_constraints(
     },
     CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::SMALL_CACHE | CapabilitiesV107Flags::SCALEDMAP_DISABLE },
 )]
-// oracle: spec MS-RDPEGFX §2.2.3.6 (if AVC_THINCLIENT is set, AVC_DISABLED MUST NOT be set, so the confirm keeps only AVC_DISABLED)
+// The spec doesn't say which flag a client that breaks that MUST NOT gets, so the one kept is this server's choice.
+// It's the one the fallback confirm keeps: AVC_DISABLED is a limit the server has to honor, and AVC_THINCLIENT binds it to nothing.
+// oracle: spec MS-RDPEGFX §2.2.3.6 (if AVC_THINCLIENT is set, AVC_DISABLED MUST NOT be set, so a confirm carries one of the two)
+// oracle: mutant keeping AVC_THINCLIENT in place of AVC_DISABLED, which frees the server to send AVC the client ruled out
 #[case::avc_thinclient_beside_avc_disabled_v10_4(
     CapabilitySet::V10_4 { flags: CapabilitiesV104Flags::empty() },
     CapabilitySet::V10_4 {
@@ -422,16 +425,21 @@ fn a_server_set_without_small_cache_still_fills_only_the_small_cache_the_client_
 }
 
 // oracle: spec MS-RDPEGFX §2.2.2.19 (the confirm carries the set the server selected from the client's advertisement)
-// oracle: spec MS-RDPEGFX §1.7 (only the flags in the confirm apply, so each constraint the client sent has to be there)
+// oracle: spec MS-RDPEGFX §1.7 (only the flags of the selected set that the confirm sends apply, so each constraint the client sent has to be there)
 // oracle: spec MS-RDPEGFX §2.2.3.10 (SMALL_CACHE, AVC_DISABLED and SCALEDMAP_DISABLE only rule out what the server may send)
-// oracle: spec MS-RDPEGFX §2.2.3.6 (AVC_THINCLIENT is a client preference, and it MUST NOT be set beside AVC_DISABLED)
+// oracle: spec MS-RDPEGFX §2.2.3.6 (AVC_THINCLIENT is a client preference, and a client MUST NOT set it beside AVC_DISABLED)
+// The generated clients keep to that MUST NOT, since the spec doesn't decide the confirm for one that breaks it.
+// The case avc_thinclient_beside_avc_disabled_v10_4 pins the choice this server makes for such a client.
 proptest! {
     #[test]
     fn a_matched_confirm_holds_only_client_flags_and_every_client_constraint(
         client in any::<u32>(),
         server in any::<u32>(),
     ) {
-        let client = CapabilitiesV107Flags::from_bits_retain(client);
+        let mut client = CapabilitiesV107Flags::from_bits_retain(client);
+        if client.contains(CapabilitiesV107Flags::AVC_DISABLED) {
+            client.remove(CapabilitiesV107Flags::AVC_THIN_CLIENT);
+        }
         let handler = PreferredCapsHandler(vec![CapabilitySet::V10_7 {
             flags: CapabilitiesV107Flags::from_bits_retain(server),
         }]);
@@ -450,9 +458,38 @@ proptest! {
         prop_assert_eq!(
             confirmed.contains(CapabilitiesV107Flags::AVC_THIN_CLIENT),
             client.contains(CapabilitiesV107Flags::AVC_THIN_CLIENT)
-                && !client.contains(CapabilitiesV107Flags::AVC_DISABLED)
         );
     }
+}
+
+// oracle: mutant confirming only the flags both sets have, which drops a thin client flag the server's set lacks and reports the client as no thin client
+#[rstest]
+#[case::v8(
+    CapabilitySet::V8 { flags: CapabilitiesV8Flags::empty() },
+    CapabilitySet::V8 { flags: CapabilitiesV8Flags::THIN_CLIENT },
+)]
+#[case::v8_1(
+    CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::empty() },
+    CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::THIN_CLIENT },
+)]
+#[case::v10_3(
+    CapabilitySet::V10_3 { flags: CapabilitiesV103Flags::empty() },
+    CapabilitySet::V10_3 { flags: CapabilitiesV103Flags::AVC_THIN_CLIENT },
+)]
+#[case::v10_4(
+    CapabilitySet::V10_4 { flags: CapabilitiesV104Flags::empty() },
+    CapabilitySet::V10_4 { flags: CapabilitiesV104Flags::AVC_THIN_CLIENT },
+)]
+#[case::v10_7(
+    CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::empty() },
+    CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::AVC_THIN_CLIENT },
+)]
+fn a_matched_confirm_reports_the_thin_client_the_server_set_lacks(
+    #[case] offered: CapabilitySet,
+    #[case] advertised: CapabilitySet,
+) {
+    let (server, _sent) = server_after_advertising(Box::new(PreferredCapsHandler(vec![offered])), advertised);
+    assert!(server.codec_capabilities().thin_client);
 }
 
 /// THINCLIENT limits the client, so a server that offers it can't confirm it to a client that didn't advertise it.
@@ -5069,17 +5106,22 @@ fn a_fallback_confirm_drops_flags_the_server_never_offered(
     },
     CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::THIN_CLIENT | CapabilitiesV81Flags::SMALL_CACHE },
 )]
-// oracle: spec MS-RDPEGFX §2.2.3.6 (AVC_DISABLED MUST NOT be set with AVC_THINCLIENT, and the limit is the one kept)
+// The spec doesn't say which flag a client that breaks that MUST NOT gets, so the one kept is this server's choice.
+// It keeps AVC_DISABLED, a limit the server has to honor, and drops AVC_THINCLIENT, which binds it to nothing.
+// oracle: spec MS-RDPEGFX §2.2.3.6 (AVC_DISABLED MUST NOT be set with AVC_THINCLIENT, so a confirm carries one of the two)
+// oracle: mutant keeping AVC_THINCLIENT in place of AVC_DISABLED, which frees the server to send AVC the client ruled out
 #[case::avc_disabled_beside_avc_thinclient_v10_3(
     CapabilitySet::V10_3 { flags: CapabilitiesV103Flags::AVC_DISABLED | CapabilitiesV103Flags::AVC_THIN_CLIENT },
     CapabilitySet::V10_3 { flags: CapabilitiesV103Flags::AVC_DISABLED },
 )]
 // oracle: spec MS-RDPEGFX §2.2.3.7 (AVC_THINCLIENT, as 2.2.3.6 defines it, MUST NOT be set with AVC_DISABLED)
+// oracle: mutant keeping AVC_THINCLIENT in place of AVC_DISABLED, which frees the server to send AVC the client ruled out
 #[case::avc_disabled_beside_avc_thinclient_v10_4(
     CapabilitySet::V10_4 { flags: CapabilitiesV104Flags::AVC_DISABLED | CapabilitiesV104Flags::AVC_THIN_CLIENT },
     CapabilitySet::V10_4 { flags: CapabilitiesV104Flags::AVC_DISABLED },
 )]
 // oracle: spec MS-RDPEGFX §2.2.3.10 (AVC_THINCLIENT, as 2.2.3.6 defines it, MUST NOT be set with AVC_DISABLED)
+// oracle: mutant keeping AVC_THINCLIENT in place of AVC_DISABLED, which frees the server to send AVC the client ruled out
 #[case::avc_disabled_beside_avc_thinclient_v10_7(
     CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::AVC_DISABLED | CapabilitiesV107Flags::AVC_THIN_CLIENT },
     CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::AVC_DISABLED },
