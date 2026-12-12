@@ -97,13 +97,37 @@ fn a_queued_write_defers_the_heartbeat_until_the_queue_drains() {
         .handle_timeout(at(5_000), LinkState::new(0, false))
         .expect("handle");
     assert!(outputs.is_empty());
-    assert_eq!(stage.poll_timeout(), None, "no deadline while a write spans the tick");
+    assert_eq!(
+        stage.poll_timeout(),
+        Some(at(10_000)),
+        "the tick that a write spans keeps the next one armed"
+    );
 
     // The write drained at 7 s after four writes: A full idle period starts there.
     stage.note_queue_idle(at(7_000), 4);
     assert_eq!(stage.poll_timeout(), Some(at(12_000)));
 
     let outputs = stage.handle_timeout(at(12_000), idle(4)).expect("handle");
+    assert_eq!(heartbeats(&stage, &outputs), 1);
+}
+
+// oracle: mutant dropping the deadline of a heartbeat whose tick a write spanned, so that a driver which never calls
+// `note_queue_idle` and follows only `poll_timeout` has no heartbeat wakeup left
+#[test]
+fn a_driver_that_never_reports_the_queue_drained_still_gets_heartbeats() {
+    let mut stage = started_stage(TimerConfig::default().with_heartbeat(heartbeat_every(5)));
+
+    let outputs = stage
+        .handle_timeout(at(5_000), LinkState::new(4, false))
+        .expect("handle");
+    assert!(outputs.is_empty());
+
+    // The queue is idle at the next tick: A full idle period starts there, with no heartbeat for this tick.
+    let outputs = stage.handle_timeout(at(10_000), idle(4)).expect("handle");
+    assert_eq!(heartbeats(&stage, &outputs), 0);
+    assert_eq!(stage.poll_timeout(), Some(at(15_000)));
+
+    let outputs = stage.handle_timeout(at(15_000), idle(4)).expect("handle");
     assert_eq!(heartbeats(&stage, &outputs), 1);
 }
 
@@ -179,6 +203,22 @@ fn a_heartbeat_frame_ends_with_the_flag_and_the_configured_counts() {
     assert_eq!(&frame[frame.len() - 8..], [0x00, 0x40, 0x00, 0x00, 0x00, 5, 3, 7]);
 }
 
+// oracle: mutant re-arming the cookie a period after the call that ran it, which moves the hourly rotation's phase by
+// the time the driver was late, instead of the next whole period after the deadline
+#[test]
+fn a_cookie_rotation_that_is_late_keeps_its_phase() {
+    let mut stage = started_stage(TimerConfig::default().with_cookie_rotation(Duration::from_secs(3_600)));
+
+    // 2.78 hours in: The deadline at 1 h and the one at 2 h both passed.
+    let outputs = stage.handle_timeout(at(10_000_000), idle(0)).expect("handle");
+
+    assert!(matches!(
+        outputs.as_slice(),
+        [ServerActiveStageOutput::RotateAutoReconnectCookie]
+    ));
+    assert_eq!(stage.poll_timeout(), Some(at(10_800_000)));
+}
+
 // oracle: mutant rotating the cookie at the start of the loop instead of one period after it, or on every call
 #[test]
 fn the_cookie_is_due_once_each_period() {
@@ -196,7 +236,7 @@ fn the_cookie_is_due_once_each_period() {
 }
 
 // oracle: mutant restarting the cookie period whenever the timers are started again, or keeping the heartbeat's old
-// deadline
+// deadline or the write count it had before
 #[test]
 fn starting_the_timers_again_keeps_the_cookie_deadline_and_restarts_the_heartbeat() {
     let both = || {
@@ -210,6 +250,10 @@ fn starting_the_timers_again_keeps_the_cookie_deadline_and_restarts_the_heartbea
     stage.start_timers(at(3_000_000), idle(7), both());
 
     assert_eq!(stage.poll_timeout(), Some(at(3_005_000)));
+    // Nothing was written since the loop began, so the heartbeat is due: A gate that still counted from the first
+    // loop's writes would see the 7 as traffic.
+    let outputs = stage.handle_timeout(at(3_005_000), idle(7)).expect("handle");
+    assert_eq!(heartbeats(&stage, &outputs), 1);
     let outputs = stage.handle_timeout(at(3_600_000), idle(7)).expect("handle");
     assert!(
         outputs
@@ -257,6 +301,8 @@ fn the_earliest_of_the_timers_is_the_deadline() {
 proptest! {
     // oracle: mutant leaving a timer due at or before `now` after it ran, which a driver that sleeps until the deadline
     // turns into a busy loop (the check `ironrdp-fuzzing` makes of the RDPEUDP connection)
+    // oracle: mutant dropping the deadline of a heartbeat whose tick a write spanned, which a driver that follows only
+    // `poll_timeout` turns into no heartbeat at all
     #[test]
     fn a_handled_timeout_leaves_every_deadline_after_now(
         steps in prop::collection::vec((0u64..3_000, any::<bool>(), any::<bool>()), 1..200),
@@ -274,6 +320,8 @@ proptest! {
                 writes += 1;
             }
 
+            // A driver that follows only `poll_timeout` is never left without a wakeup, whatever its queue did.
+            prop_assert!(stage.poll_timeout().is_some(), "no deadline left at {now} ms");
             if stage.poll_timeout().is_some_and(|deadline| deadline <= at(now)) {
                 stage
                     .handle_timeout(at(now), LinkState::new(writes, queue_idle))

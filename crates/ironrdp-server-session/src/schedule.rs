@@ -81,9 +81,22 @@ pub(crate) struct Due {
 struct HeartbeatTimer {
     config: HeartbeatConfig,
     period: Duration,
-    /// INVARIANT: `None` while a write that spans the tick is queued, since there is no deadline until it drains.
-    due: Option<MonotonicInstant>,
+    due: MonotonicInstant,
+    /// Whether the last tick fell while a write was queued, so that it was skipped.
+    ///
+    /// The timer keeps its deadline meanwhile, so a driver that never reports the queue drained still gets its next
+    /// heartbeat.
+    stalled: bool,
     gate: HeartbeatGate,
+}
+
+impl HeartbeatTimer {
+    /// Starts a full idle period from `now`, counting only the writes made after `writes`.
+    fn restart(&mut self, now: MonotonicInstant, writes: u64) {
+        self.gate = HeartbeatGate::new(writes);
+        self.due = now.saturating_add(self.period);
+        self.stalled = false;
+    }
 }
 
 #[derive(Debug)]
@@ -124,7 +137,8 @@ impl Schedule {
             HeartbeatTimer {
                 config: heartbeat,
                 period,
-                due: Some(now.saturating_add(period)),
+                due: now.saturating_add(period),
+                stalled: false,
                 gate: HeartbeatGate::new(link.writes),
             }
         });
@@ -143,7 +157,7 @@ impl Schedule {
 
     /// The earliest instant the stage wants to be called, or `None` when no timer is waiting.
     pub(crate) fn poll_timeout(&self) -> Option<MonotonicInstant> {
-        let heartbeat = self.heartbeat.as_ref().and_then(|timer| timer.due);
+        let heartbeat = self.heartbeat.as_ref().map(|timer| timer.due);
         let cookie = self.cookie.as_ref().map(|timer| timer.due);
         heartbeat.into_iter().chain(cookie).min()
     }
@@ -155,24 +169,28 @@ impl Schedule {
         let mut due = Due::default();
 
         if let Some(timer) = self.heartbeat.as_mut()
-            && let Some(at) = timer.due
-            && at <= now
+            && timer.due <= now
         {
-            if link.queue_idle {
-                timer.due = Some(next_after(at, timer.period, now));
+            if !link.queue_idle {
+                // Skip the tick: A write that spans it is not an idle interval.
+                timer.due = next_after(now, timer.due, timer.period);
+                timer.stalled = true;
+            } else if timer.stalled {
+                // The queue drained without `note_queue_idle`, so the idle period starts at the first tick that finds
+                // it idle.
+                timer.restart(now, link.writes);
+            } else {
+                timer.due = next_after(now, timer.due, timer.period);
                 if timer.gate.tick(link.writes) {
                     due.heartbeat = Some(timer.config);
                 }
-            } else {
-                // Skip the tick and wait for `note_queue_idle`, which starts a full idle period.
-                timer.due = None;
             }
         }
 
         if let Some(timer) = self.cookie.as_mut()
             && timer.due <= now
         {
-            timer.due = next_after(timer.due, timer.period, now);
+            timer.due = next_after(now, timer.due, timer.period);
             due.cookie = true;
         }
 
@@ -182,17 +200,16 @@ impl Schedule {
     /// The driver's queue has drained: A heartbeat that was waiting for it starts a full idle period from `now`.
     pub(crate) fn note_queue_idle(&mut self, now: MonotonicInstant, writes: u64) {
         if let Some(timer) = self.heartbeat.as_mut()
-            && timer.due.is_none()
+            && timer.stalled
         {
-            timer.gate = HeartbeatGate::new(writes);
-            timer.due = Some(now.saturating_add(timer.period));
+            timer.restart(now, writes);
         }
     }
 }
 
 /// The first instant after `now` that is `at` plus a whole number of periods, so that ticks missed while the
 /// driver was busy are skipped rather than run in a burst.
-fn next_after(at: MonotonicInstant, period: Duration, now: MonotonicInstant) -> MonotonicInstant {
+fn next_after(now: MonotonicInstant, at: MonotonicInstant, period: Duration) -> MonotonicInstant {
     let period_ms = u64::try_from(period.as_millis()).unwrap_or(u64::MAX).max(1);
     let missed = now.as_millis().saturating_sub(at.as_millis()) / period_ms;
     let periods = missed.saturating_add(1);

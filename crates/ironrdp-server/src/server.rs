@@ -6395,6 +6395,12 @@ impl RdpServer {
                 }
                 ServerActiveStageOutput::AutoDetect(measurement) => conn.display.autodetect.publish(measurement),
                 ServerActiveStageOutput::RotateAutoReconnectCookie => {
+                    // UNTESTED: that the hourly deadline in the connection loop reaches this arm.
+                    // The rotation is sent only under TLS or Hybrid security, which the in-process connection tests
+                    // don't run.
+                    // Only the session's side of it, when it is due, is tested.
+                    // When changing the loop's timer arm, check with a TLS server and tokio's clock paused that a
+                    // rotation follows an hour later.
                     self.rotate_auto_reconnect_cookie(conn, writer).await?;
                 }
                 ServerActiveStageOutput::Disconnect => return Ok(true),

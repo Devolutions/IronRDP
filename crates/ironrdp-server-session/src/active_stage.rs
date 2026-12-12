@@ -229,8 +229,7 @@ impl ServerActiveStage {
     /// Runs the timers that are due at `now`, which the driver calls when `poll_timeout` has passed.
     ///
     /// INVARIANT: Every timer it ran is due again after `now`, so the next `poll_timeout` is later than `now`.
-    /// The exception is a heartbeat that skipped its tick because a write was queued, which has no deadline until
-    /// `note_queue_idle`.
+    /// A heartbeat whose tick fell while a write was queued is skipped, and is due again one period later.
     /// Fails when a Heartbeat PDU cannot be encoded.
     pub fn handle_timeout(
         &mut self,
@@ -250,8 +249,10 @@ impl ServerActiveStage {
         Ok(outputs)
     }
 
-    /// Tells the stage the driver's write queue has drained, which a heartbeat that skipped its tick for a queued
-    /// write waits for before it starts a full idle period.
+    /// Tells the stage the driver's write queue has drained, which starts a full idle period for a heartbeat that
+    /// skipped its tick for a queued write.
+    ///
+    /// A driver that doesn't call it still gets the heartbeat, from the first tick that finds the queue idle.
     pub fn note_queue_idle(&mut self, now: MonotonicInstant, writes: u64) {
         self.schedule.note_queue_idle(now, writes);
     }
