@@ -27,6 +27,9 @@ async-trait = "0.1"
 tracing = { version = "0.1", features = ["log"] }
 secrecy = "0.10"
 
+[features]
+__test = []
+
 [lints]
 workspace = true
 
