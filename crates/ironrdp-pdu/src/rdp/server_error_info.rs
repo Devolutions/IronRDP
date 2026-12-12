@@ -122,6 +122,10 @@ pub enum ProtocolIndependentCode {
     ServerCsrssCrash = 0x0000_0018,
     ServerShutdown = 0x0000_0019,
     ServerReboot = 0x0000_001A,
+    /// Not in MS-RDPBCGR; see [session lock behavior].
+    ///
+    /// [session lock behavior]: https://learn.microsoft.com/en-us/azure/virtual-desktop/configure-session-lock-behavior
+    SessionLocked = 0x0000_001C,
 }
 
 impl ProtocolIndependentCode {
@@ -167,6 +171,7 @@ impl ProtocolIndependentCode {
             Self::ServerCsrssCrash => "The CSRSS process running in the remote session terminated unexpectedly",
             Self::ServerShutdown => "The remote server is busy shutting down",
             Self::ServerReboot => "The remote server is busy rebooting",
+            Self::SessionLocked => "The session was disconnected because it was locked",
         }
     }
 
