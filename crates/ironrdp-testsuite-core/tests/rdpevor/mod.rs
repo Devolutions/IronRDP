@@ -139,6 +139,24 @@ fn specification_sample_is_decoded_with_media_foundation() {
     decoder.decode(&VIDEO_DATA_EXAMPLE[40..]).unwrap();
 }
 
+// oracle: regression Devolutions/IronRDP#2450 (the decoder transform reported that it needed more input before it had
+// finished a picture, so a decode intermittently failed with no picture).
+#[cfg(windows)]
+#[test]
+fn media_foundation_decodes_each_of_many_key_frames_on_one_stream() {
+    use ironrdp_egfx_native::{MediaFoundationH264Decoder, YuvMatrix};
+
+    // One late picture is rare, so a regression is caught by repeating the decode, not by a single one.
+    const KEY_FRAMES: u32 = 200;
+
+    let mut decoder = MediaFoundationH264Decoder::new(YuvMatrix::Bt601Limited).unwrap();
+    for number in 0..KEY_FRAMES {
+        decoder
+            .decode(&VIDEO_DATA_EXAMPLE[40..])
+            .unwrap_or_else(|error| panic!("key frame {number} got no picture: {error}"));
+    }
+}
+
 // UNTESTED: a Media Foundation decoder behind the presenter yields one update for the specification sample.
 // Windows clients rely on it to show video optimized remoting.
 // The presenter logic stays covered by the OpenH264 variant, and Media Foundation decoding by the test above;

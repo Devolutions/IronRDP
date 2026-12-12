@@ -3,6 +3,7 @@
 use core::time::Duration;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use ironrdp_egfx::decode::{DecodedFrame, DecoderError, DecoderResult, H264Decoder, Yuv420Frame};
 use ironrdp_egfx::pdu::{avc_to_annex_b_into, is_avc_format};
@@ -28,6 +29,15 @@ const DECODE_TIMEOUT: Duration = Duration::from_secs(1);
 /// The graphics pipeline creates its decoder once per connection and loses H.264 for the whole
 /// session when this expires, so it allows for that rather than for the usual start.
 const START_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest time a decode keeps asking the transform for its picture after the transform reported that it needs more
+/// input.
+///
+/// The transform can report that before it has finished the picture of the sample it was just given, and the picture
+/// then arrives a few milliseconds later.
+/// This stays well under [`DECODE_TIMEOUT`], so waiting for a slow picture doesn't make the caller abandon the decoder.
+const PICTURE_WAIT: Duration = Duration::from_millis(100);
+/// Pause between two asks for a picture that isn't there yet.
+const PICTURE_POLL: Duration = Duration::from_millis(1);
 /// Spacing of the synthetic sample times, in 100-ns units (30 frames per second).
 const SAMPLE_DURATION: i64 = 333_333;
 
@@ -283,6 +293,12 @@ impl Transform {
             Err(error) => return Err(DecoderError::new("the H.264 decoder rejected the sample", error)),
         }
         frames.extend(self.drain()?);
+        // A picture the transform is still finishing is waited for, a little while, instead of reported as missing.
+        let started = Instant::now();
+        while frames.is_empty() && started.elapsed() < PICTURE_WAIT {
+            thread::sleep(PICTURE_POLL);
+            frames.extend(self.drain()?);
+        }
         frames
             .pop()
             .ok_or_else(|| DecoderError::msg("the H.264 decoder returned no picture"))
