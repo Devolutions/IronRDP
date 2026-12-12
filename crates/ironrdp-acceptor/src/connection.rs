@@ -1224,12 +1224,17 @@ impl Acceptor {
                 parts.netbios_domain().map(str::to_owned),
             ),
         };
+        self.store_delegated_credentials(Credentials {
+            username,
+            password: identity.password.expose_secret().to_owned(),
+            domain,
+        });
+    }
+
+    /// Stores CredSSP-delegated credentials as not yet handled, so the credentials handler still runs for them.
+    fn store_delegated_credentials(&mut self, credentials: Credentials) {
         self.received_credentials = Some(ReceivedCredentials {
-            credentials: Credentials {
-                username,
-                password: identity.password.expose_secret().to_owned(),
-                domain,
-            },
+            credentials,
             origin: CredentialOrigin::CredSspDelegated,
         });
         self.credentials_handled = false;
@@ -1264,11 +1269,7 @@ impl Acceptor {
     /// Panics if state is not [AcceptorState::Credssp].
     pub fn mark_credssp_as_done_with_credentials(&mut self, credentials: Credentials) {
         self.mark_credssp_as_done();
-        self.received_credentials = Some(ReceivedCredentials {
-            credentials,
-            origin: CredentialOrigin::CredSspDelegated,
-        });
-        self.credentials_handled = false;
+        self.store_delegated_credentials(credentials);
     }
 
     pub fn get_result(&mut self) -> Option<AcceptorResult> {
