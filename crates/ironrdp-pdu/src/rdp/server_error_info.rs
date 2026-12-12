@@ -1,8 +1,6 @@
-use ironrdp_core::{
-    Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, ensure_fixed_part_size, invalid_field_err,
-};
+use ironrdp_core::{Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, ensure_fixed_part_size};
 use num_derive::FromPrimitive;
-use num_traits::FromPrimitive;
+use num_traits::FromPrimitive as _;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
@@ -36,9 +34,7 @@ impl<'de> Decode<'de> for ServerSetErrorInfoPdu {
     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
         ensure_fixed_part_size!(in: src);
 
-        let error_info = src.read_u32();
-        let error_info = ErrorInfo::from_u32(error_info)
-            .ok_or_else(|| invalid_field_err!("errorInfo", "unexpected info code", in: src))?;
+        let error_info = ErrorInfo::from(src.read_u32());
 
         Ok(Self(error_info))
     }
@@ -51,6 +47,8 @@ pub enum ErrorInfo {
     ProtocolIndependentLicensingCode(ProtocolIndependentLicensingCode),
     ProtocolIndependentConnectionBrokerCode(ProtocolIndependentConnectionBrokerCode),
     RdpSpecificCode(RdpSpecificCode),
+    /// A code that no other variant names.
+    Unknown(u32),
 }
 
 impl ErrorInfo {
@@ -66,6 +64,7 @@ impl ErrorInfo {
                 format!("[Protocol independent connection broker error] {}", c.description())
             }
             Self::RdpSpecificCode(c) => format!("[RDP specific code]: {}", c.description()),
+            Self::Unknown(code) => format!("[Unknown error info] 0x{code:08X}"),
         }
     }
 
@@ -78,32 +77,23 @@ impl ErrorInfo {
             Self::ProtocolIndependentLicensingCode(c) => c.as_u32(),
             Self::ProtocolIndependentConnectionBrokerCode(c) => c.as_u32(),
             Self::RdpSpecificCode(c) => c.as_u32(),
+            Self::Unknown(code) => code,
         }
     }
 }
 
-impl FromPrimitive for ErrorInfo {
-    fn from_i64(n: i64) -> Option<Self> {
-        if let Some(v) = ProtocolIndependentCode::from_i64(n) {
-            Some(Self::ProtocolIndependentCode(v))
-        } else if let Some(v) = ProtocolIndependentLicensingCode::from_i64(n) {
-            Some(Self::ProtocolIndependentLicensingCode(v))
-        } else if let Some(v) = ProtocolIndependentConnectionBrokerCode::from_i64(n) {
-            Some(Self::ProtocolIndependentConnectionBrokerCode(v))
+impl From<u32> for ErrorInfo {
+    fn from(code: u32) -> Self {
+        if let Some(c) = ProtocolIndependentCode::from_u32(code) {
+            Self::ProtocolIndependentCode(c)
+        } else if let Some(c) = ProtocolIndependentLicensingCode::from_u32(code) {
+            Self::ProtocolIndependentLicensingCode(c)
+        } else if let Some(c) = ProtocolIndependentConnectionBrokerCode::from_u32(code) {
+            Self::ProtocolIndependentConnectionBrokerCode(c)
+        } else if let Some(c) = RdpSpecificCode::from_u32(code) {
+            Self::RdpSpecificCode(c)
         } else {
-            RdpSpecificCode::from_i64(n).map(Self::RdpSpecificCode)
-        }
-    }
-
-    fn from_u64(n: u64) -> Option<Self> {
-        if let Some(v) = ProtocolIndependentCode::from_u64(n) {
-            Some(Self::ProtocolIndependentCode(v))
-        } else if let Some(v) = ProtocolIndependentLicensingCode::from_u64(n) {
-            Some(Self::ProtocolIndependentLicensingCode(v))
-        } else if let Some(v) = ProtocolIndependentConnectionBrokerCode::from_u64(n) {
-            Some(Self::ProtocolIndependentConnectionBrokerCode(v))
-        } else {
-            RdpSpecificCode::from_u64(n).map(Self::RdpSpecificCode)
+            Self::Unknown(code)
         }
     }
 }
