@@ -1247,6 +1247,25 @@ impl Acceptor {
         assert_eq!(res, Written::Nothing);
     }
 
+    /// Like [`Self::mark_credssp_as_done`], for a CredSSP exchange the embedder ran itself: `credentials` name the
+    /// user it authenticated and become [`Self::received_credentials`], with origin
+    /// [`CredentialOrigin::CredSspDelegated`].
+    ///
+    /// The Client Info PDU of a HYBRID or HYBRID_EX connection leaves them in place, so the credentials handler and
+    /// the result see this user.
+    ///
+    /// # Panics
+    ///
+    /// Panics if state is not [AcceptorState::Credssp].
+    pub fn mark_credssp_as_done_with_credentials(&mut self, credentials: Credentials) {
+        self.mark_credssp_as_done();
+        self.received_credentials = Some(ReceivedCredentials {
+            credentials,
+            origin: CredentialOrigin::CredSspDelegated,
+        });
+        self.credentials_handled = false;
+    }
+
     pub fn get_result(&mut self) -> Option<AcceptorResult> {
         match mem::take(&mut self.state) {
             AcceptorState::Accepted {
