@@ -1232,6 +1232,62 @@ async fn a_refresh_rect_of_many_areas_has_the_desktop_drawn_once() {
     .await;
 }
 
+/// Refresh Rect PDUs sent back to back are answered with one redraw at once and one for all the others, not one each.
+/// The answers are small, so reading never pauses, and a loaded runner may split the rest into a few redraws.
+// oracle: mutant answering each Refresh Rect PDU with its own redraw
+#[tokio::test]
+async fn refresh_rects_in_a_burst_are_joined_into_few_redraws() {
+    const BURST: usize = 20;
+    let tile = InclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: 63,
+        bottom: 63,
+    };
+    client_server(
+        default_client_config(),
+        move |mut stage, _, mut framed, display_tx| async move {
+            let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+            display_tx
+                .send(DisplayUpdate::Bitmap(incompressible_frame(
+                    DESKTOP_WIDTH,
+                    DESKTOP_HEIGHT,
+                )))
+                .unwrap();
+            draw_until_covered(&mut stage, &mut framed, &mut image, &[DESKTOP_AREA]).await;
+
+            for _ in 0..BURST {
+                write_refresh_rect(&stage, &mut framed, core::slice::from_ref(&tile)).await;
+            }
+            // The server sends nothing else meanwhile, so two quiet seconds end the answers.
+            let mut drawn = 0;
+            while let Ok(frame) = tokio::time::timeout(Duration::from_secs(2), framed.read_pdu()).await {
+                let (action, payload) = frame.expect("read PDU");
+                for output in stage
+                    .process(&mut image, action, &payload, None)
+                    .expect("stage process")
+                {
+                    if let ActiveStageOutput::ResponseFrame(frame) = &output {
+                        framed.write_all(frame).await.expect("write response frame");
+                    }
+                    if let ActiveStageOutput::GraphicsUpdate(region) = output {
+                        drawn += usize::from(region.width()) * usize::from(region.height());
+                    }
+                }
+            }
+
+            let redraws = drawn / (usize::from(tile.width()) * usize::from(tile.height()));
+            assert!(
+                (2..=BURST / 4).contains(&redraws),
+                "the burst is answered with 2 to {} redraws of the area, not {redraws}",
+                BURST / 4
+            );
+            (stage, framed)
+        },
+    )
+    .await;
+}
+
 /// Before the display has sent a whole frame, the server has no desktop to redraw from, so it sends nothing itself and
 /// asks the display.
 // oracle: mutant the server taking a smaller update for the desktop it redraws from, or dropping the request

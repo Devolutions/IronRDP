@@ -1,4 +1,4 @@
-//! The periodic work of a server connection, and when it is next due.
+//! The timed work of a server connection, and when it is next due.
 //!
 //! The stage reads no clock: The driver passes the current instant in and asks [`ServerActiveStage::poll_timeout`]
 //! when to call [`ServerActiveStage::handle_timeout`] next, as `ironrdp-rdpeudp` does for its connection.
@@ -9,6 +9,7 @@
 use core::time::Duration;
 
 use ironrdp_core::MonotonicInstant;
+use ironrdp_pdu::geometry::{InclusiveRectangle, Rectangle as _};
 
 use crate::heartbeat::{HeartbeatConfig, HeartbeatGate};
 
@@ -32,6 +33,14 @@ pub struct TimerConfig {
     ///
     /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
     pub cookie_rotation: Option<Duration>,
+    /// The least time from one redraw the client asks for to the next, as
+    /// [`ServerActiveStageOutput::Redraw`](crate::ServerActiveStageOutput::Redraw) reports them.
+    ///
+    /// A request inside it waits for its end, joined with any others into the rectangle that bounds them, and comes
+    /// from [`ServerActiveStage::handle_timeout`](crate::ServerActiveStage::handle_timeout) once the queue is idle.
+    /// A Suppress Output PDU that stops display updates drops a waiting request.
+    /// Without it, the stage reports each request at once.
+    pub redraw_interval: Option<Duration>,
 }
 
 impl TimerConfig {
@@ -46,6 +55,13 @@ impl TimerConfig {
     #[must_use]
     pub fn with_cookie_rotation(mut self, period: Duration) -> Self {
         self.cookie_rotation = Some(period);
+        self
+    }
+
+    /// Spaces the redraws the client asks for by at least `interval`.
+    #[must_use]
+    pub fn with_redraw_interval(mut self, interval: Duration) -> Self {
+        self.redraw_interval = Some(interval);
         self
     }
 }
@@ -75,6 +91,7 @@ impl LinkState {
 pub(crate) struct Due {
     pub(crate) heartbeat: Option<HeartbeatConfig>,
     pub(crate) cookie: bool,
+    pub(crate) redraw: Option<InclusiveRectangle>,
 }
 
 #[derive(Debug)]
@@ -105,19 +122,43 @@ struct CookieTimer {
     due: MonotonicInstant,
 }
 
-/// The deadlines of one connection's periodic work.
+/// Spaces the redraws the client asks for.
+#[derive(Debug)]
+struct RedrawPacer {
+    interval: Duration,
+    /// When the last redraw was reported.
+    last: Option<MonotonicInstant>,
+    /// The area that waits, and when it is next due.
+    pending: Option<(InclusiveRectangle, MonotonicInstant)>,
+    /// Whether the waiting area came due while a write was queued.
+    stalled: bool,
+}
+
+impl RedrawPacer {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last: None,
+            pending: None,
+            stalled: false,
+        }
+    }
+}
+
+/// The deadlines of one connection's timed work.
 #[derive(Debug, Default)]
 pub(crate) struct Schedule {
     heartbeat: Option<HeartbeatTimer>,
     cookie: Option<CookieTimer>,
+    redraw: Option<RedrawPacer>,
 }
 
 impl Schedule {
     /// Starts the timers in `config` from `now`, each first due one period later.
     ///
     /// Starting them again, as a driver does when its loop begins anew after a Deactivation-Reactivation Sequence,
-    /// restarts the heartbeat, whose write counter belongs to the loop, and keeps the cookie rotation's deadline, which
-    /// belongs to the connection.
+    /// restarts the heartbeat, whose write counter belongs to the loop, and keeps the cookie rotation's deadline and the
+    /// redraw pacing, which belong to the connection.
     ///
     /// `heartbeat_supported` is whether the client advertised heartbeat support.
     pub(crate) fn start(
@@ -153,13 +194,23 @@ impl Schedule {
                 },
             }
         });
+        let running = self.redraw.take();
+        self.redraw = config.redraw_interval.map(|interval| RedrawPacer {
+            interval,
+            ..running.unwrap_or_else(|| RedrawPacer::new(interval))
+        });
     }
 
     /// The earliest instant the stage wants to be called, or `None` when no timer is waiting.
     pub(crate) fn poll_timeout(&self) -> Option<MonotonicInstant> {
         let heartbeat = self.heartbeat.as_ref().map(|timer| timer.due);
         let cookie = self.cookie.as_ref().map(|timer| timer.due);
-        heartbeat.into_iter().chain(cookie).min()
+        let redraw = self
+            .redraw
+            .as_ref()
+            .and_then(|pacer| pacer.pending.as_ref())
+            .map(|(_, due)| *due);
+        heartbeat.into_iter().chain(cookie).chain(redraw).min()
     }
 
     /// Runs every timer that is due at `now` and moves each one past `now`.
@@ -194,15 +245,75 @@ impl Schedule {
             due.cookie = true;
         }
 
+        if let Some(pacer) = self.redraw.as_mut()
+            && let Some((_, at)) = pacer.pending.as_mut()
+            && *at <= now
+        {
+            if link.queue_idle {
+                pacer.stalled = false;
+                pacer.last = Some(now);
+                due.redraw = pacer.pending.take().map(|(area, _)| area);
+            } else {
+                // Wait for the queue to drain, which `note_queue_idle` reports, or try again one interval later.
+                *at = now.saturating_add(pacer.interval);
+                pacer.stalled = true;
+            }
+        }
+
         due
     }
 
-    /// The driver's queue has drained: A heartbeat that was waiting for it starts a full idle period from `now`.
+    /// The client asked for `area` again at `now`: Returns the area to redraw now, or `None` when it waits.
+    ///
+    /// Without a redraw interval, every area is redrawn at once. With one, an area asked for inside the interval waits
+    /// for its end, joined with any area already waiting, and a returned area takes a waiting one along.
+    pub(crate) fn admit_redraw(
+        &mut self,
+        area: InclusiveRectangle,
+        now: MonotonicInstant,
+    ) -> Option<InclusiveRectangle> {
+        let Some(pacer) = self.redraw.as_mut() else {
+            return Some(area);
+        };
+        let (area, due) = match pacer.pending.take() {
+            Some((waiting, due)) => (InclusiveRectangle::union_all(&[waiting, area]), Some(due)),
+            None => (area, None),
+        };
+        match pacer.last.map(|last| last.saturating_add(pacer.interval)) {
+            Some(end) if now < end => {
+                pacer.pending = Some((area, due.unwrap_or(end)));
+                None
+            }
+            _ => {
+                pacer.stalled = false;
+                pacer.last = Some(now);
+                Some(area)
+            }
+        }
+    }
+
+    /// The client stopped display updates, so a waiting redraw is no longer wanted.
+    pub(crate) fn drop_waiting_redraw(&mut self) {
+        if let Some(pacer) = self.redraw.as_mut() {
+            pacer.pending = None;
+            pacer.stalled = false;
+        }
+    }
+
+    /// The driver's queue has drained: A heartbeat that was waiting for it starts a full idle period from `now`, and a
+    /// redraw that was waiting for it is due at `now`.
     pub(crate) fn note_queue_idle(&mut self, now: MonotonicInstant, writes: u64) {
         if let Some(timer) = self.heartbeat.as_mut()
             && timer.stalled
         {
             timer.restart(now, writes);
+        }
+        if let Some(pacer) = self.redraw.as_mut()
+            && pacer.stalled
+            && let Some((_, due)) = pacer.pending.as_mut()
+        {
+            *due = now;
+            pacer.stalled = false;
         }
     }
 }
