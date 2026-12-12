@@ -636,6 +636,7 @@ dependencies = [
  "sha1",
  "tap",
  "x509-cert",
+ "zeroize",
 ]
 
 [[package]]

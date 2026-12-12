@@ -7394,8 +7394,8 @@ async fn an_unverifiable_auto_reconnect_cookie_logs_on_with_credentials_the_vali
     ))));
     let client_config = connector::Config {
         credentials: connector::Credentials::UsernamePassword {
-            username: credentials.username,
-            password: credentials.password,
+            username: credentials.username.clone(),
+            password: credentials.password.clone(),
         },
         ..default_client_config()
     };
