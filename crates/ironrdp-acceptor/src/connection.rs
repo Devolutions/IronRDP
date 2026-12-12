@@ -737,11 +737,16 @@ impl Acceptor {
         self.creds.is_some()
     }
 
-    /// Whether a Client Auto-Reconnect Packet in Client Info is taken as an auto-reconnect attempt, which defers the
-    /// credential check to the server's cookie check.
+    /// Whether a Client Auto-Reconnect Packet in Client Info (MS-RDPBCGR [2.2.4.3] Client Auto-Reconnect Packet
+    /// (ARC_CS_PRIVATE_PACKET)) is taken as an auto-reconnect attempt, which defers the credential check to the server's
+    /// cookie check.
     /// A server that holds no cookie turns this off, so such a packet is ignored and the Client Info credentials are
-    /// checked as for any login.
+    /// checked as for any login, which is what MS-RDPBCGR [3.3.5.3.11] Processing Client Info PDU asks for when logon
+    /// with the cookie fails.
     /// On by default.
+    ///
+    /// [2.2.4.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/2985e8e3-db10-4a92-9fd5-d5e742d2d0f2
+    /// [3.3.5.3.11]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/ef9db6a5-36f4-4613-84b3-97501679d210
     pub fn set_accept_auto_reconnect(&mut self, accept: bool) {
         self.accept_auto_reconnect = accept;
     }
