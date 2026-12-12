@@ -994,8 +994,8 @@ pub struct CodecCapabilities {
     pub small_cache: bool,
     /// The client's capability set has a thin client flag
     ///
-    /// That is `THINCLIENT` in versions 8 and 8.1 ([2.2.3.1], [2.2.3.2]) and `AVC_THINCLIENT` in 10.3 and later
-    /// ([2.2.3.6]).
+    /// That is `THINCLIENT` in versions 8 and 8.1 ([2.2.3.1] `RDPGFX_CAPSET_VERSION8`, [2.2.3.2]
+    /// `RDPGFX_CAPSET_VERSION81`) and `AVC_THINCLIENT` in 10.3 and later ([2.2.3.6] `RDPGFX_CAPSET_VERSION103`).
     /// Versions 10, 10.1 and 10.2 have no such flag, so this is false for them.
     /// The confirm carries the client's flag whether or not the server's own set has it, so this reports what the
     /// client sent.

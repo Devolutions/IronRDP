@@ -366,7 +366,7 @@ fn a_matched_confirm_keeps_the_client_constraints(
 )]
 // The spec doesn't say which flag a client that breaks that MUST NOT gets, so the one kept is this server's choice.
 // It's the one the fallback confirm keeps: AVC_DISABLED is a limit the server has to honor, and AVC_THINCLIENT binds it to nothing.
-// oracle: spec MS-RDPEGFX §2.2.3.6 (if AVC_THINCLIENT is set, AVC_DISABLED MUST NOT be set, so a confirm carries one of the two)
+// oracle: spec MS-RDPEGFX §2.2.3.6 (if AVC_THINCLIENT is set, AVC_DISABLED MUST NOT be set)
 // oracle: mutant keeping AVC_THINCLIENT in place of AVC_DISABLED, which frees the server to send AVC the client ruled out
 #[case::avc_thinclient_beside_avc_disabled_v10_4(
     CapabilitySet::V10_4 { flags: CapabilitiesV104Flags::empty() },
@@ -404,6 +404,7 @@ fn a_matched_confirm_takes_no_constraint_from_the_server() {
 
 // oracle: spec MS-RDPEGFX §3.3.1.4 (SMALL_CACHE in the confirm caps the cache at 16 MB, with "4,096 in the case of a 16 MB cache" as the maximum number of slots, and a bitmap is "stored in a variable-length slot (identified by a one-based slot index)", so slot 4,096 is the last one and 4,097 is past it)
 // oracle: spec MS-RDPEGFX §2.2.2.6 (the cacheSlot field of RDPGFX_SURFACE_TO_CACHE_PDU "is constrained as specified in section 3.3.1.4")
+// The spec decides that slot 4,097 is rejected, not with which error: InvalidFrame is the one the documentation of try_send_surface_to_cache gives for a slot above the number the cache has.
 #[test]
 fn a_server_set_without_small_cache_still_fills_only_the_small_cache_the_client_asked_for() {
     let handler = PreferredCapsHandler(vec![CapabilitySet::V10_7 {
@@ -5110,7 +5111,7 @@ fn a_fallback_confirm_drops_flags_the_server_never_offered(
 )]
 // The spec doesn't say which flag a client that breaks that MUST NOT gets, so the one kept is this server's choice.
 // It keeps AVC_DISABLED, a limit the server has to honor, and drops AVC_THINCLIENT, which binds it to nothing.
-// oracle: spec MS-RDPEGFX §2.2.3.6 (AVC_DISABLED MUST NOT be set with AVC_THINCLIENT, so a confirm carries one of the two)
+// oracle: spec MS-RDPEGFX §2.2.3.6 (if AVC_THINCLIENT is set, AVC_DISABLED MUST NOT be set)
 // oracle: mutant keeping AVC_THINCLIENT in place of AVC_DISABLED, which frees the server to send AVC the client ruled out
 #[case::avc_disabled_beside_avc_thinclient_v10_3(
     CapabilitySet::V10_3 { flags: CapabilitiesV103Flags::AVC_DISABLED | CapabilitiesV103Flags::AVC_THIN_CLIENT },
