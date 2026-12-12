@@ -308,8 +308,11 @@ pub struct ConnectionInfo {
     /// `RdpServerBuilder::with_honor_client_desktop_size`.
     pub client_desktop_size: DesktopSize,
     /// See [`ironrdp_acceptor::AcceptorResult::client_monitors_ex`]. Taken from
-    /// GCC Client Monitor Extended Data (MS-RDPBCGR 2.2.1.3.9), empty when the
-    /// client sent none.
+    /// the GCC [2.2.1.3.10] Client Monitor Extended Data (TS_UD_CS_MONITOR_EX),
+    /// and empty when the client sent none or its monitor count differs from
+    /// that of `client_monitors`.
+    ///
+    /// [2.2.1.3.10]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/dfaf8842-c20c-4626-bd3b-8b7d0463bc0f
     pub client_monitors_ex: Vec<ironrdp_pdu::gcc::ExtendedMonitorInfo>,
     /// See [`ironrdp_acceptor::AcceptorResult::routing_token`].
     pub routing_token: Option<String>,

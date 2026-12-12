@@ -282,6 +282,31 @@ fn validate_scale_factors(desktop: Option<u32>, device: Option<u32>) -> (Option<
     }
 }
 
+/// The entries of the client's Client Monitor Extended Data, or none when their
+/// count differs from that of `monitors`, the monitors of its Client Monitor
+/// Data. The two counts MUST be the same ([2.2.1.3.10] Client Monitor Extended
+/// Data (TS_UD_CS_MONITOR_EX)), and an entry can't be matched to its monitor
+/// when they are not.
+///
+/// [2.2.1.3.10]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/dfaf8842-c20c-4626-bd3b-8b7d0463bc0f
+fn validate_monitors_ex(
+    monitors: &[gcc::Monitor],
+    extended: Option<gcc::ClientMonitorExtendedData>,
+) -> Vec<gcc::ExtendedMonitorInfo> {
+    let Some(extended) = extended.map(|data| data.extended_monitors_info) else {
+        return Vec::new();
+    };
+    if extended.len() == monitors.len() {
+        return extended;
+    }
+    warn!(
+        monitors = monitors.len(),
+        extended_monitors = extended.len(),
+        "Ignoring Client Monitor Extended Data whose monitor count differs from Client Monitor Data"
+    );
+    Vec::new()
+}
+
 /// Writes `size` into every Bitmap capability set in `capabilities`.
 ///
 /// The server advertises its desktop size in the Bitmap capability set of the
@@ -488,12 +513,17 @@ pub struct AcceptorResult {
     ///
     /// [Client Core Data (TS_UD_CS_CORE), section 2.2.1.3.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/00f1da4a-ee9c-421a-852f-c19f92343d73
     pub client_desktop_size: DesktopSize,
-    /// The extended attributes of the client's monitors from its GCC Client
-    /// Monitor Extended Data (section 2.2.1.3.9): physical size, orientation
-    /// and scale factors, in the order it sent them, which matches
-    /// `client_monitors`.
+    /// The extended attributes of the client's monitors from its GCC
+    /// [2.2.1.3.10] Client Monitor Extended Data (TS_UD_CS_MONITOR_EX):
+    /// physical size, orientation and scale factors, one entry for each
+    /// monitor of `client_monitors`, in the same order.
     ///
-    /// Empty when the client did not send the block.
+    /// Empty when the client did not send the block, or sent it with another
+    /// monitor count than its Client Monitor Data.
+    ///
+    /// INVARIANT: `client_monitors_ex.is_empty() || client_monitors_ex.len() == client_monitors.len()`
+    ///
+    /// [2.2.1.3.10]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/dfaf8842-c20c-4626-bd3b-8b7d0463bc0f
     pub client_monitors_ex: Vec<gcc::ExtendedMonitorInfo>,
     /// Multitransport (MS-RDPEMT) capability flags announced by the client in
     /// its GCC `MultiTransportChannelData` block (section 2.2.1.3.8).
@@ -1551,9 +1581,7 @@ impl Sequence for Acceptor {
                     width: gcc_blocks.core.desktop_width,
                     height: gcc_blocks.core.desktop_height,
                 };
-                self.client_monitors_ex = gcc_blocks
-                    .monitor_extended
-                    .map_or_else(Vec::new, |data| data.extended_monitors_info);
+                self.client_monitors_ex = validate_monitors_ex(&self.client_monitors, gcc_blocks.monitor_extended);
                 self.client_cluster_data.clone_from(&gcc_blocks.cluster);
                 self.client_name.clone_from(&gcc_blocks.core.client_name);
                 self.client_version = gcc_blocks.core.version;
