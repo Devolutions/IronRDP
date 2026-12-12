@@ -4875,7 +4875,7 @@ impl RdpServer {
         stage: &mut ServerActiveStage,
         writer: &mut QueuedWriter<'_>,
         message: RdpdrServerMessage,
-        registered: impl FnOnce(u32),
+        registered: Box<dyn FnOnce(u32) + Send>,
     ) -> ServerResult<()> {
         // A request for a client that never joined RDPDR is dropped before it's registered.
         let joined = stage.get_channel_id_by_type::<RdpdrServer>().is_some();
@@ -4894,14 +4894,22 @@ impl RdpServer {
                 return Ok(());
             }
         };
+        // UNTESTED: A failure to encode the request's PDUs ends the connection.
+        // A request that `drive_request` refuses ends only the request.
+        // The channel was found above and `drive_request` has already built the PDUs.
+        // Only a request whose encoding is about 4 GiB, past what the Channel PDU Header's length can carry, still fails
+        // here, and a test can't reasonably build one.
+        // Keeping the failure fatal matters because it leaves the request registered but never sent, so a completion
+        // carrying its id would be taken for the answer to a request the client never received.
+        // When changing this, keep the failure fatal.
         let data = stage
             .process_svc_processor_messages(SvcProcessorMessages::<RdpdrServer>::new(request.messages))
             .map_err_kind("encode a device redirection message", ServerErrorKind::Session)?;
         // A test pins that `registered` has run before this request's PDU reaches the transport.
         // UNTESTED: The completion for this request reaches the backend only after `registered` has run.
         // Otherwise a completion could reach the backend before the sender has recorded the id it answers.
-        // The client loop processes the client's PDUs on this task, never while it dispatches server events, so no
-        // completion is handled between the registration above and the call below.
+        // INVARIANT: The client loop processes the client's PDUs on this task and never while it dispatches server
+        // events, so no completion is handled between the registration above and the call below.
         // A test that shares this task has no point at which to observe one.
         // That holds only while both run on this task: Check it again if PDU processing or event dispatch moves.
         registered(request.completion_id);
@@ -5228,7 +5236,7 @@ impl RdpServer {
                     Self::dispatch_rdpsnd_event(&mut conn.stage, writer, drop_stale_wave, message, permit)?;
                 }
                 ServerEvent::Rdpdr(message) => {
-                    Self::dispatch_rdpdr_event(&mut conn.stage, writer, message, |_| {})?;
+                    Self::dispatch_rdpdr_event(&mut conn.stage, writer, message, Box::new(|_| {}))?;
                 }
                 ServerEvent::RdpdrWithCompletionId { message, registered } => {
                     Self::dispatch_rdpdr_event(&mut conn.stage, writer, message, registered)?;

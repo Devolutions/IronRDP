@@ -2578,6 +2578,12 @@ fn a_drive_request_that_cannot_be_encoded_is_not_left_outstanding() {
     let mut server = RdpdrServer::new(Box::new(TrackingServerBackend::default()));
     handshake_to_active(&mut server);
 
+    // The id the failed request took is derived below from sequential allocation, so two requests that succeed pin
+    // that the server allocates consecutive CompletionIds.
+    let first = completion_id_of(&server.drive_close(1, 7).unwrap()[0]);
+    let second = completion_id_of(&server.drive_close(1, 7).unwrap()[0]);
+    assert_eq!(second, first.wrapping_add(1));
+
     // A Set Information request encodes only five classes, and the Standard class isn't one of them.
     let unencodable = FileInformationClass::Standard(FileStandardInformation {
         allocation_size: 0,
@@ -2587,9 +2593,10 @@ fn a_drive_request_that_cannot_be_encoded_is_not_left_outstanding() {
         directory: Boolean::False,
     });
     server.drive_set_information(1, 7, unencodable).unwrap_err();
-    // The next request takes the next CompletionId, so the one the failed request took is the one before it.
+    // The failed request took the id after the second, and the next request takes the one after that.
+    let failed_completion_id = second.wrapping_add(1);
     let next = completion_id_of(&server.drive_close(1, 7).unwrap()[0]);
-    let failed_completion_id = next.wrapping_sub(1);
+    assert_eq!(next, failed_completion_id.wrapping_add(1));
 
     let encodable = FileInformationClass::EndOfFile(FileEndOfFileInformation { end_of_file: 0 });
     let request = ServerDriveSetInformationRequest {
