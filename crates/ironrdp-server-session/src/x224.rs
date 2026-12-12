@@ -434,7 +434,10 @@ impl Processor {
     /// send them and there are none.
     ///
     /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
-    pub(crate) fn drive_autodetect(&mut self, now: MonotonicInstant) -> ServerSessionResult<Vec<Vec<u8>>> {
+    pub(crate) fn drive_autodetect(
+        &mut self,
+        now: MonotonicInstant,
+    ) -> ServerSessionResult<Vec<ServerActiveStageOutput>> {
         let (Some(ad), Some(message_channel_id)) = (self.autodetect.as_mut(), self.message_channel_id) else {
             return Ok(Vec::new());
         };
@@ -462,7 +465,7 @@ impl Processor {
         if let Some(pdu) = ad.build_bandwidth_measure() {
             frames.push(encode_autodetect_request(pdu, message_channel_id, user_channel_id)?);
         }
-        Ok(frames)
+        Ok(frames.into_iter().map(ServerActiveStageOutput::ResponseFrame).collect())
     }
 
     /// Routes EGFX graphics data over the sideband UDP transport when one is
