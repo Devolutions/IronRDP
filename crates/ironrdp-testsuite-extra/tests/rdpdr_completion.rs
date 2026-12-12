@@ -2,6 +2,7 @@ use core::any::TypeId;
 use core::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 
+use ironrdp_async::FramedWrite;
 use ironrdp_core::{ReadCursor, decode_cursor, encode_vec};
 use ironrdp_pdu::mcs::SendDataIndication;
 use ironrdp_pdu::x224::X224;
@@ -174,6 +175,79 @@ async fn rdpdr_with_completion_id_reports_the_completion_id_its_request_carries(
 
     assert_eq!(written.len(), 4);
     assert_eq!(*reported.lock().unwrap(), [written[0], written[2], written[3]]);
+}
+
+/// What a drive request's `registered` closure and the transport saw, in the order they saw it.
+#[derive(Debug, PartialEq)]
+enum Observed {
+    Registered(u32),
+    Written(u32),
+}
+
+/// A transport that logs the `CompletionId` of each drive request before it passes the write on.
+struct LoggedTransport<T> {
+    inner: T,
+    log: Arc<Mutex<Vec<Observed>>>,
+}
+
+impl<T: FramedWrite> FramedWrite for LoggedTransport<T> {
+    type WriteAllFut<'write>
+        = T::WriteAllFut<'write>
+    where
+        Self: 'write;
+
+    fn write_all<'a>(&'a mut self, buf: &'a [u8]) -> Self::WriteAllFut<'a> {
+        let written = written_completion_ids(buf);
+        self.log
+            .lock()
+            .unwrap()
+            .extend(written.into_iter().map(Observed::Written));
+        self.inner.write_all(buf)
+    }
+}
+
+// oracle: mutant calling registered after the request's PDU has reached the transport, or not at all.
+#[tokio::test]
+async fn rdpdr_with_completion_id_registers_each_request_before_its_pdu_reaches_the_transport() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let registering = |message| {
+        let log = Arc::clone(&log);
+        ServerEvent::RdpdrWithCompletionId {
+            message,
+            registered: Box::new(move |completion_id| log.lock().unwrap().push(Observed::Registered(completion_id))),
+        }
+    };
+    let mut events = vec![
+        registering(read_at(0)),
+        registering(read_at(4)),
+        registering(read_at(8)),
+    ];
+    // The peer stays open, so the writes succeed.
+    let (stream, _peer) = tokio::io::duplex(64 * 1024);
+    let mut transport = LoggedTransport {
+        inner: TokioFramed::new(stream),
+        log: Arc::clone(&log),
+    };
+
+    drive_static_channel_events(
+        &mut server(),
+        stage(rdpdr_channel(active_rdpdr_server())),
+        &mut events,
+        &mut transport,
+    )
+    .await
+    .unwrap();
+
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 6, "{log:?}");
+    for (position, observed) in log.iter().enumerate() {
+        if let Observed::Written(completion_id) = observed {
+            assert!(
+                log[..position].contains(&Observed::Registered(*completion_id)),
+                "request {completion_id} reached the transport before it was registered: {log:?}"
+            );
+        }
+    }
 }
 
 // oracle: mutant calling registered for a request that isn't sent, or ending the connection because it isn't.

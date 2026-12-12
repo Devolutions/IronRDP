@@ -4873,8 +4873,12 @@ impl RdpServer {
         let data = stage
             .process_svc_processor_messages(SvcProcessorMessages::<RdpdrServer>::new(request.messages))
             .map_err_kind("encode a device redirection message", ServerErrorKind::Session)?;
-        // UNTESTED: The client loop processes the client's PDUs on this task, never while it dispatches server events,
-        // so whatever `registered` records is in place before the completion for this request reaches the backend.
+        // A test pins that `registered` has run before this request's PDU reaches the transport.
+        // UNTESTED: The completion for this request reaches the backend only after `registered` has run.
+        // Otherwise a completion could reach the backend before the sender has recorded the id it answers.
+        // The client loop processes the client's PDUs on this task, never while it dispatches server events, so no
+        // completion is handled between the registration above and the call below.
+        // A test that shares this task has no point at which to observe one.
         // That holds only while both run on this task: Check it again if PDU processing or event dispatch moves.
         registered(request.completion_id);
         writer
