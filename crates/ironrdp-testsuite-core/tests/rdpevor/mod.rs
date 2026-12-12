@@ -143,21 +143,38 @@ fn specification_sample_is_decoded_with_media_foundation() {
 // finished a picture, so a decode intermittently failed with no picture).
 #[cfg(windows)]
 #[test]
-fn media_foundation_decodes_each_of_many_key_frames_on_one_stream() {
+fn media_foundation_decodes_the_first_key_frame_of_decoders_started_on_several_threads() {
+    use std::sync::Barrier;
+    use std::thread;
+
     use ironrdp_egfx_native::{MediaFoundationH264Decoder, YuvMatrix};
 
-    // One late picture is rare, so a regression is caught by repeating the decode, not by a single one.
     // The race is inside the Windows transform, so no input makes it happen on demand, and this test is a stress guard.
-    // On the unfixed code it failed in 10 of 300 runs made three at a time, and with the fix in none of them.
-    // Run on its own it can pass on the unfixed code, so it needs many runs under load to show a regression.
-    const KEY_FRAMES: u32 = 200;
+    // The picture is late on the first decode of a new decoder while other decoders start at the same time.
+    // Decoding the sample again on one decoder doesn't show it, so every decode here gets a new decoder.
+    // The threads wait for each other first so that their decoders start together.
+    // A run can still pass on the unfixed code, because the outcome depends on how the transforms interleave.
+    const THREADS: usize = 4;
+    const DECODERS_PER_THREAD: u32 = 50;
 
-    let mut decoder = MediaFoundationH264Decoder::new(YuvMatrix::Bt601Limited).unwrap();
-    for number in 0..KEY_FRAMES {
-        decoder
-            .decode(&VIDEO_DATA_EXAMPLE[40..])
-            .unwrap_or_else(|error| panic!("key frame {number} got no picture: {error}"));
-    }
+    let start = Barrier::new(THREADS);
+    let errors: Vec<String> = thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for _ in 0..THREADS {
+            workers.push(scope.spawn(|| {
+                start.wait();
+                (0..DECODERS_PER_THREAD)
+                    .filter_map(|number| {
+                        let mut decoder = MediaFoundationH264Decoder::new(YuvMatrix::Bt601Limited).unwrap();
+                        let result = decoder.decode(&VIDEO_DATA_EXAMPLE[40..]);
+                        result.err().map(|error| format!("decoder {number}: {error}"))
+                    })
+                    .collect::<Vec<_>>()
+            }));
+        }
+        workers.into_iter().flat_map(|worker| worker.join().unwrap()).collect()
+    });
+    assert!(errors.is_empty(), "{errors:#?}");
 }
 
 // UNTESTED: a Media Foundation decoder behind the presenter yields one update for the specification sample.
