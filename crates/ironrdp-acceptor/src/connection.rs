@@ -1610,15 +1610,17 @@ impl Sequence for Acceptor {
                     .is_some_and(|client| client.contains(gcc::ClientEarlyCapabilityFlags::SUPPORT_SKIP_CHANNELJOIN));
 
                 let mut server_early_capability = gcc::ServerEarlyCapabilityFlags::empty();
-                if skip_channel_join {
-                    server_early_capability |= gcc::ServerEarlyCapabilityFlags::SKIP_CHANNELJOIN_SUPPORTED;
-                }
+                server_early_capability.set(
+                    gcc::ServerEarlyCapabilityFlags::SKIP_CHANNELJOIN_SUPPORTED,
+                    skip_channel_join,
+                );
                 // The acceptor only parses the Dynamic DST fields, so it can take them from any client that offers them.
-                if early_capability
-                    .is_some_and(|client| client.contains(gcc::ClientEarlyCapabilityFlags::SUPPORT_DYNAMIC_TIME_ZONE))
-                {
-                    server_early_capability |= gcc::ServerEarlyCapabilityFlags::DYNAMIC_DST_SUPPORTED;
-                }
+                server_early_capability.set(
+                    gcc::ServerEarlyCapabilityFlags::DYNAMIC_DST_SUPPORTED,
+                    early_capability.is_some_and(|client| {
+                        client.contains(gcc::ClientEarlyCapabilityFlags::SUPPORT_DYNAMIC_TIME_ZONE)
+                    }),
+                );
 
                 self.advertised_multitransport = self
                     .message_channel_id

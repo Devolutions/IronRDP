@@ -365,16 +365,69 @@ fn year_after_the_stored_transitions_follows_the_footer() {
 }
 
 // oracle: spec RFC 8536 §3 (a version 1 file has no version 2 data block; a transition names an existing local time type)
-// oracle: spec POSIX.1-2017 §8.3 (a footer that is not a TZ string)
 #[test]
 fn unusable_tzif_has_no_time_zone() {
     assert_eq!(timezone_info_from_tzif(&tzif(0, b""), None, JUNE_2026), None);
 
     let missing_type = zone_tzif(EASTERN_TYPES, &[(1_762_063_200, 2)], "EST5EDT,M3.2.0,M11.1.0");
     assert_eq!(timezone_info_from_tzif(&missing_type, None, JUNE_2026), None);
+}
 
-    let invalid_footer = zone_tzif(EASTERN_TYPES, EASTERN_TRANSITIONS, "EST");
-    assert_eq!(timezone_info_from_tzif(&invalid_footer, None, JUNE_2026), None);
+/// A footer that is not a POSIX TZ string, such as `EST` without its offset, counts as no footer, so the stored
+/// transitions still decide the years they cover.
+// oracle: spec POSIX.1-2017 §8.3 ("EST" has no offset, so it is not a TZ string)
+// oracle: spec RFC 8536 §3.2 (the stored transitions state local time up to the last one)
+#[test]
+fn invalid_footer_counts_as_no_footer() {
+    let stored = zone_tzif(EASTERN_TYPES, EASTERN_TRANSITIONS, "EST");
+    assert_eq!(
+        timezone_info_from_tzif(&stored, Some("Eastern Standard Time"), JUNE_2026),
+        Some(eastern_info())
+    );
+
+    let slim = zone_tzif(EASTERN_TYPES, &[(1_194_156_000, 0)], "EST");
+    assert_eq!(
+        timezone_info_from_tzif(&slim, Some("Eastern Standard Time"), JUNE_2026),
+        Some(without_daylight_time(
+            300,
+            "Eastern Standard Time",
+            "Eastern Daylight Time"
+        ))
+    );
+}
+
+/// The year runs from local midnight to local midnight in the offsets in effect there, not in the offset of now, so a
+/// change of local time type 30 minutes before New Year in standard time stays in the year before, even in summer.
+// oracle: reference zdump -v of Europe/London, Ubuntu 24.04 tzdata (2025-03-30T01:00Z BST, 2025-10-26T01:00Z GMT, 2026-03-29T01:00Z BST, 2026-10-25T01:00Z GMT)
+// oracle: spec MS-RDPBCGR §2.2.1.11.1.1.1.1 (transitions in the local time in effect before them)
+#[test]
+fn transition_before_new_year_in_standard_time_stays_in_the_year_before() {
+    const JUNE_2025: i64 = 1_748_736_000;
+    let london = zone_tzif(
+        &[(0, false), (3_600, true), (0, false)],
+        &[
+            (1_717_200_000, 2), // 2024-06-01T00:00Z
+            (1_735_687_800, 0), // 2024-12-31T23:30Z, the same offset under another local time type
+            (1_743_296_400, 1),
+            (1_761_440_400, 0),
+            (1_774_746_000, 1),
+            (1_792_890_000, 0),
+        ],
+        "GMT0BST,M3.5.0/1,M10.5.0",
+    );
+
+    assert_eq!(
+        timezone_info_from_tzif(&london, None, JUNE_2025),
+        Some(TimezoneInfo {
+            bias: 0,
+            standard_name: "Client Local Time".to_owned(),
+            standard_date: transition(Month::October, DayOfWeek::Sunday, DayOfWeekOccurrence::Last, 2),
+            standard_bias: 0,
+            daylight_name: String::new(),
+            daylight_date: transition(Month::March, DayOfWeek::Sunday, DayOfWeekOccurrence::Last, 1),
+            daylight_bias: -60,
+        })
+    );
 }
 
 // oracle: reference Windows 11 26200 time zone data for "Eastern Standard Time" (read through .NET TimeZoneInfo)

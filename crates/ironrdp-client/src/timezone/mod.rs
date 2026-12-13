@@ -147,17 +147,27 @@ mod imp {
     }
 
     pub(super) fn local_time_zone() -> Option<(TimezoneInfo, Option<DynamicTimeZone>)> {
-        time_zone_from_tz(env::var("TZ").ok().as_deref())
+        time_zone_from_tz(
+            env::var("TZ").ok().as_deref(),
+            Path::new(LOCALTIME_PATH),
+            Path::new(TIMEZONE_NAME_PATH),
+        )
     }
 
     /// Reads the zone a `TZ` value selects, or the system zone when `TZ` is unset.
     ///
+    /// The system zone is the TZif file `localtime`, `/etc/localtime` on the system, named by the target of its
+    /// symbolic link or, failing that, by the file `timezone_name`, `/etc/timezone` on the system.
     /// As in the C library, an empty `TZ` selects UTC.
     /// Another value names a zoneinfo file, relative to the zoneinfo directory or absolute, optionally after a `:`.
     /// A value that names no file is a POSIX TZ string itself.
-    pub fn time_zone_from_tz(tz: Option<&str>) -> Option<(TimezoneInfo, Option<DynamicTimeZone>)> {
+    pub fn time_zone_from_tz(
+        tz: Option<&str>,
+        localtime: &Path,
+        timezone_name: &Path,
+    ) -> Option<(TimezoneInfo, Option<DynamicTimeZone>)> {
         let (iana_name, rules) = match tz {
-            None => from_system()?,
+            None => from_system(localtime, timezone_name)?,
             Some("") => (Some(UTC_NAME.to_owned()), ZoneRules::PosixTz(UTC_POSIX_TZ.to_owned())),
             Some(tz) => {
                 let tz = tz.strip_prefix(':').unwrap_or(tz);
@@ -193,18 +203,17 @@ mod imp {
         Some((timezone_info, dynamic_time_zone))
     }
 
-    /// Reads the system zone from `/etc/localtime`, named by its symbolic link target or, failing that, by
-    /// `/etc/timezone`.
-    fn from_system() -> Option<(Option<String>, ZoneRules)> {
-        let tzif = fs::read(LOCALTIME_PATH).ok()?;
-        let iana_name = fs::read_link(LOCALTIME_PATH)
+    /// Reads the system zone from `localtime`, named by its symbolic link target or, failing that, by `timezone_name`.
+    fn from_system(localtime: &Path, timezone_name: &Path) -> Option<(Option<String>, ZoneRules)> {
+        let tzif = fs::read(localtime).ok()?;
+        let iana_name = fs::read_link(localtime)
             .ok()
             .as_deref()
             .and_then(Path::to_str)
             .and_then(rules::iana_name_from_zoneinfo_path)
             .map(str::to_owned)
             .or_else(|| {
-                let name = fs::read_to_string(TIMEZONE_NAME_PATH).ok()?;
+                let name = fs::read_to_string(timezone_name).ok()?;
                 let name = name.trim();
                 (!name.is_empty()).then(|| name.to_owned())
             });

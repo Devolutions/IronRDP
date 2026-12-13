@@ -8,6 +8,16 @@
 //! The bias and daylight saving rules come from the transitions a TZif file of version 2 or later stores for the
 //! current year, or from the POSIX TZ string that ends the file, as [RFC 8536] sections 3.2 and 3.3 describe.
 //!
+//! The TZif and POSIX TZ parsing is written here rather than taken from a crate such as `jiff` or `tz-rs`.
+//! Those crates read the same files, but the client would still have to turn a year of transitions into the single
+//! period of daylight saving time, in day-in-month rules, that Windows holds, and that conversion is a large part of
+//! this module.
+//! A crate would only replace the parsing, at the cost of a new dependency of the client.
+//!
+//! `TZ` can make the parsers read any file, so they must not panic on any input.
+//! Property tests feed them arbitrary TZif files, POSIX TZ strings and times, but no fuzz target covers them: the fuzz
+//! crate does not build `ironrdp-client`.
+//!
 //! [2.2.1.11.1.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/526ed635-d7a9-4d3c-bbe1-4e3fb17585f4
 //! [RFC 8536]: https://www.rfc-editor.org/rfc/rfc8536
 
@@ -27,7 +37,8 @@ const UNIX_TIME_RANGE: core::ops::RangeInclusive<i64> = -62_135_596_800..=253_40
 const TZIF_MAGIC: &[u8] = b"TZif";
 const TZIF_VERSION_OFFSET: usize = 4;
 const TZIF_COUNTS_OFFSET: usize = 4 /* magic */ + 1 /* version */ + 15 /* unused */;
-const TZIF_HEADER_SIZE: usize = TZIF_COUNTS_OFFSET + 6 * 4 /* counts */;
+const TZIF_HEADER_SIZE: usize =
+    TZIF_COUNTS_OFFSET + 4 /* isutcnt */ + 4 /* isstdcnt */ + 4 /* leapcnt */ + 4 /* timecnt */ + 4 /* typecnt */ + 4 /* charcnt */;
 const V1_TIME_SIZE: usize = 4;
 const V2_TIME_SIZE: usize = 8;
 const TIME_TYPE_SIZE: usize = 4 /* utoff */ + 1 /* isdst */ + 1 /* desigidx */;
@@ -154,8 +165,10 @@ pub fn timezone_info_from_posix_tz(posix_tz: &str, windows_id: Option<&str>, uni
 /// transitions, such as Morocco's around Ramadan, is sent as the offset in effect at `unix_time`.
 /// `windows_id` names the zone as for [`timezone_info_from_posix_tz`].
 ///
-/// Returns `None` for a file before version 2, a malformed file, a POSIX TZ string that is not valid, and a time
-/// outside the years 1 to 9999.
+/// A POSIX TZ string that is not valid counts as none, so the year follows the stored transitions, or the offset they
+/// end with when they end before it.
+///
+/// Returns `None` for a file before version 2, a malformed file, and a time outside the years 1 to 9999.
 ///
 /// [RFC 8536]: https://www.rfc-editor.org/rfc/rfc8536
 pub fn timezone_info_from_tzif(tzif: &[u8], windows_id: Option<&str>, unix_time: i64) -> Option<TimezoneInfo> {
@@ -164,16 +177,14 @@ pub fn timezone_info_from_tzif(tzif: &[u8], windows_id: Option<&str>, unix_time:
     }
 
     let table = TransitionTable::parse(tzif)?;
-    let footer = match posix_tz_from_tzif(tzif) {
-        Some(posix_tz) => Some(PosixTz::parse(posix_tz)?),
-        None => None,
-    };
+    let footer = posix_tz_from_tzif(tzif).and_then(PosixTz::parse);
     let names = ZoneNames::new(windows_id);
 
     let offset = table.offset_at(unix_time)?;
     let year = civil_from_days((unix_time + offset).div_euclid(SECONDS_PER_DAY)).0;
-    let year_start = days_from_civil(year, 1, 1) * SECONDS_PER_DAY - offset;
-    let year_end = days_from_civil(year + 1, 1, 1) * SECONDS_PER_DAY - offset;
+    // Each end of the year is local midnight in the offset in effect there, which may not be the offset of now.
+    let year_start = midnight_utc(&table, days_from_civil(year, 1, 1), offset)?;
+    let year_end = midnight_utc(&table, days_from_civil(year + 1, 1, 1), offset)?;
 
     if table.last_transition().is_none_or(|last| last < year_end) {
         return match footer {
@@ -183,9 +194,15 @@ pub fn timezone_info_from_tzif(tzif: &[u8], windows_id: Option<&str>, unix_time:
     }
 
     let rules = table.year_rules(year_start, year_end, unix_time)?;
-    match footer {
+    return match footer {
         Some(footer) if footer.year_rules(year) == Some(rules) => footer.timezone_info(names, unix_time),
         _ => rules.timezone_info(names),
+    };
+
+    /// The time local midnight starts day `days`, from an `offset` in effect near it.
+    fn midnight_utc(table: &TransitionTable<'_>, days: i64, offset: i64) -> Option<i64> {
+        let midnight = days * SECONDS_PER_DAY;
+        Some(midnight - table.offset_at(midnight - offset)?)
     }
 }
 
