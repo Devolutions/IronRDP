@@ -2,7 +2,27 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [[0.3.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-rdpewa-v0.2.0...ironrdp-rdpewa-v0.3.0)] - 2026-12-11
+
+### <!-- 0 -->Security
+
+- Limit an inbound `RdpewaServer` message to 256 KiB ([#2444](https://github.com/Devolutions/IronRDP/issues/2444)) ([e6b323657e](https://github.com/Devolutions/IronRDP/commit/e6b323657ef8da22cd74ba051e51da54cd436e82))
+
+### <!-- 1 -->Features
+
+- Add `RdpewaServerRpc` and `RdpewaWebAuthnRequest`, which send `IUVPAA`, `WEB_AUTHN` and `CANCEL_CUR_OP` requests from the server and fail an unanswered one with `E_ABORT` when the channel closes or cannot be created, and the `CTAPCLT_UV_*` flag constants ([#2444](https://github.com/Devolutions/IronRDP/issues/2444)) ([e6b323657e](https://github.com/Devolutions/IronRDP/commit/e6b323657ef8da22cd74ba051e51da54cd436e82))
+
+### <!-- 4 -->Bug Fixes
+
+- [**breaking**] Encode `WebAuthnPara` with the `[MS-RDPEWA]` key names `requireResident` and `attestationPreference`, and read and write `preferResident` through the new `WebAuthnPara::prefer_resident_key` field ([#2444](https://github.com/Devolutions/IronRDP/issues/2444)) ([e6b323657e](https://github.com/Devolutions/IronRDP/commit/e6b323657ef8da22cd74ba051e51da54cd436e82))
+
+  A `WebAuthnPara` struct literal must set `prefer_resident_key` or end with `..Default::default()`.
+
+- Order `CborKey` canonically for CTAP2, by major type, then encoded length, then encoded bytes ([#2444](https://github.com/Devolutions/IronRDP/issues/2444)) ([e6b323657e](https://github.com/Devolutions/IronRDP/commit/e6b323657ef8da22cd74ba051e51da54cd436e82))
+
+- Read lowercase `manufacturer` and `product` keys in `DeviceInfo`, and the cancellation id of a `CancelCurOp` request from its request bytes in `RdpewaClient` ([#2444](https://github.com/Devolutions/IronRDP/issues/2444)) ([e6b323657e](https://github.com/Devolutions/IronRDP/commit/e6b323657ef8da22cd74ba051e51da54cd436e82))
+
+
 
 ## [[0.2.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-rdpewa-v0.1.0...ironrdp-rdpewa-v0.2.0)] - 2026-10-27
 

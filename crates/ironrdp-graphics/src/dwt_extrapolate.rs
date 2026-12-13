@@ -4,6 +4,8 @@
 //! the DWT uses boundary extrapolation instead of symmetric extension. This
 //! produces asymmetric subbands that avoid wraparound artifacts at tile edges.
 //!
+//! The method is specified in [MS-RDPEGFX] section [3.2.8.1.2.2], Reduce-Extrapolate Method.
+//!
 //! For a 64x64 tile with 3-level decomposition:
 //!
 //!   Level 1: HL1(31x33), LH1(33x31), HH1(31x31) — LL1(33x33) feeds level 2
@@ -12,6 +14,13 @@
 //!
 //! Buffer layout (4096 coefficients total):
 //!   [HL1:1023][LH1:1023][HH1:961][HL2:272][LH2:272][HH2:256][HL3:72][LH3:72][HH3:64][LL3:81]
+//!
+//! [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/
+//! [3.2.8.1.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/f6cbf151-d83e-4f7a-a290-809e376f7722
+
+use wide::{i16x8, i32x8};
+
+use crate::dwt::{floor_avg, vld, vst};
 
 /// Subband position and dimensions within the coefficient buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,9 +109,9 @@ pub fn decode(buffer: &mut [i16], temp: &mut [i16]) {
     assert!(temp.len() >= 4096, "temp must hold 4096 elements");
 
     // Inner-to-outer: level 3 first (smallest subbands), then 2, then 1
-    decode_block(&mut buffer[3807..], temp, 9, 8);
-    decode_block(&mut buffer[3007..], temp, 17, 16);
-    decode_block(buffer, temp, 33, 31);
+    decode_block::<9, 8>(&mut buffer[3807..], temp);
+    decode_block::<17, 16>(&mut buffer[3007..], temp);
+    decode_block::<33, 31>(buffer, temp);
 }
 
 /// Forward 3-level reduce-extrapolate DWT (64x64 tile to coefficients).
@@ -118,9 +127,94 @@ pub fn encode(buffer: &mut [i16], temp: &mut [i16]) {
     assert!(temp.len() >= 4096, "temp must hold 4096 elements");
 
     // Outer-to-inner: level 1 first (full tile), then 2, then 3
-    encode_block(buffer, temp, 33, 31);
-    encode_block(&mut buffer[3007..], temp, 17, 16);
-    encode_block(&mut buffer[3807..], temp, 9, 8);
+    encode_block::<33, 31>(buffer, temp);
+    encode_block::<17, 16>(&mut buffer[3007..], temp);
+    encode_block::<9, 8>(&mut buffer[3807..], temp);
+}
+
+// ---------------------------------------------------------------------------
+// Lifting steps
+// ---------------------------------------------------------------------------
+
+/// Lanes in one vector: The vertical passes transform this many adjacent columns at a time.
+const LANES: usize = 8;
+
+/// Length of the scratch rows of the horizontal passes.
+///
+/// A row of a 64x64 tile holds 32 samples of each parity, and its low-pass band adds the extrapolated 33rd.
+/// The 8-lane loops read up to 7 samples past the last one they need.
+const ROW_SCRATCH: usize = 40;
+
+/// `(a + b) / 2` rounded toward zero, computed without widening.
+#[inline]
+fn average(a: i16x8, b: i16x8) -> i16x8 {
+    let floor = floor_avg(a, b);
+    // Rounding toward zero is one above the floor when the sum is negative and odd.
+    floor + ((floor >> 15) & (a ^ b) & i16x8::ONE)
+}
+
+/// `(a - b) / 2` rounded toward zero, computed without widening.
+#[inline]
+fn halved_difference(a: i16x8, b: i16x8) -> i16x8 {
+    let odd = (a ^ b) & i16x8::ONE;
+    // Halving each operand first keeps the difference in range, and an odd `b` under an even `a` borrows one.
+    let floor = (a >> 1) - (b >> 1) - (odd & b);
+    // Rounding toward zero is one above the floor when the difference is negative and odd.
+    floor + ((floor >> 15) & odd)
+}
+
+/// Forward predict step: The high-pass sample at odd sample `x1`, between even samples `x0` and `x2`.
+#[inline]
+fn predict(x0: i16x8, x1: i16x8, x2: i16x8) -> i16x8 {
+    halved_difference(x1, average(x0, x2))
+}
+
+/// Forward update step: The low-pass sample at even sample `x`, between high-pass samples `h_prev` and `h_next`.
+#[inline]
+fn update(x: i16x8, h_prev: i16x8, h_next: i16x8) -> i16x8 {
+    x + average(h_prev, h_next)
+}
+
+/// Inverse of [`update`]: The even sample under low-pass sample `l`.
+#[inline]
+fn inverse_update(l: i16x8, h_prev: i16x8, h_next: i16x8) -> i16x8 {
+    l - average(h_prev, h_next)
+}
+
+/// Inverse of [`predict`]: The odd sample under high-pass sample `h`, between even samples `x0` and `x2`.
+#[inline]
+fn inverse_predict(h: i16x8, x0: i16x8, x2: i16x8) -> i16x8 {
+    average(x0, x2) + (h << 1)
+}
+
+/// Lanes that [`samples_of_parity`] keeps to take the even samples.
+const EVEN_LANES: i16x8 = i16x8::new([1, 0, 1, 0, 1, 0, 1, 0]);
+
+/// Lanes that [`samples_of_parity`] keeps to take the odd samples.
+const ODD_LANES: i16x8 = i16x8::new([0, 1, 0, 1, 0, 1, 0, 1]);
+
+/// The samples of one parity among the 16 in `first` and `second`, in order.
+///
+/// The multiply-add sums each sample of the parity with zero times its neighbour, so it's exact.
+/// The pack can't saturate because every sum is an `i16`.
+#[inline]
+fn samples_of_parity(first: i16x8, second: i16x8, parity: i16x8) -> i16x8 {
+    let (low, high) = (first.dot(parity).to_array(), second.dot(parity).to_array());
+    i16x8::from_i32x8_saturate(i32x8::new([
+        low[0], low[1], low[2], low[3], high[0], high[1], high[2], high[3],
+    ]))
+}
+
+/// First columns of the 8-column blocks that cover `width` columns.
+///
+/// A width that isn't a multiple of 8 ends with a block that overlaps the one before it.
+/// The vertical passes read one buffer and write the other, so the overlap recomputes the same values.
+fn column_blocks(width: usize) -> impl Iterator<Item = usize> {
+    debug_assert!(LANES <= width);
+
+    (0..=width - LANES)
+        .step_by(LANES)
+        .chain((!width.is_multiple_of(LANES)).then_some(width - LANES))
 }
 
 // ---------------------------------------------------------------------------
@@ -129,155 +223,162 @@ pub fn encode(buffer: &mut [i16], temp: &mut [i16]) {
 
 /// Inverse DWT for one decomposition level.
 ///
-/// `n_l` and `n_h` are the low-pass and high-pass band counts.
+/// `N_L` and `N_H` are the low-pass and high-pass band counts.
 /// Buffer contains `[HL, LH, HH, LL]` contiguously.
-#[expect(clippy::similar_names, reason = "hl/lh/hh/ll are standard DWT subband names")]
-fn decode_block(buffer: &mut [i16], temp: &mut [i16], n_l: usize, n_h: usize) {
-    let dst_w = n_l + n_h;
+fn decode_block<const N_L: usize, const N_H: usize>(buffer: &mut [i16], temp: &mut [i16]) {
+    let dst_w = N_L + N_H;
 
-    // Subband offsets within this block's buffer region
-    let hl_off = 0;
-    let lh_off = n_h * n_l;
-    let hh_off = lh_off + n_l * n_h;
-    let ll_off = hh_off + n_h * n_h;
+    {
+        let (hl, rest) = buffer.split_at(N_H * N_L);
+        let (lh, rest) = rest.split_at(N_L * N_H);
+        let (hh, ll) = rest.split_at(N_H * N_H);
 
-    // Temp: L half (n_l rows x dst_w cols) then H half (n_h rows x dst_w cols)
-    let l_off = 0;
-    let h_off = n_l * dst_w;
+        // Temp: L half (N_L rows x dst_w cols) then H half (N_H rows x dst_w cols).
+        let (l_rows, h_rows) = temp.split_at_mut(N_L * dst_w);
 
-    // Horizontal inverse: (LL + HL) -> L rows
-    for row in 0..n_l {
-        let ll_start = ll_off + row * n_l;
-        let hl_start = hl_off + row * n_h;
-        let l_start = l_off + row * dst_w;
-        idwt_row(
-            &buffer[ll_start..ll_start + n_l],
-            &buffer[hl_start..hl_start + n_h],
-            &mut temp[l_start..l_start + dst_w],
-        );
-    }
+        // Horizontal inverse: (LL + HL) -> L rows.
+        let bands = ll.chunks_exact(N_L).zip(hl.chunks_exact(N_H));
+        for ((low, high), dst) in bands.zip(l_rows.chunks_exact_mut(dst_w)) {
+            idwt_row::<N_L, N_H>(low, high, dst);
+        }
 
-    // Horizontal inverse: (LH + HH) -> H rows
-    for row in 0..n_h {
-        let lh_start = lh_off + row * n_l;
-        let hh_start = hh_off + row * n_h;
-        let h_start = h_off + row * dst_w;
-        idwt_row(
-            &buffer[lh_start..lh_start + n_l],
-            &buffer[hh_start..hh_start + n_h],
-            &mut temp[h_start..h_start + dst_w],
-        );
+        // Horizontal inverse: (LH + HH) -> H rows.
+        let bands = lh.chunks_exact(N_L).zip(hh.chunks_exact(N_H));
+        for ((low, high), dst) in bands.zip(h_rows.chunks_exact_mut(dst_w)) {
+            idwt_row::<N_L, N_H>(low, high, dst);
+        }
     }
 
     // Vertical inverse: (L + H) -> reconstructed columns in buffer
-    for col in 0..dst_w {
-        idwt_col(temp, l_off + col, h_off + col, dst_w, buffer, col, dst_w, n_l, n_h);
+    for col in column_blocks(dst_w) {
+        idwt_columns::<N_L, N_H>(temp, buffer, col);
     }
+}
+
+/// Checks, when a row pass is compiled for a pair of band sizes, that the 8-lane loops can handle the pair.
+///
+/// The low-pass band holds one or two samples more than the high-pass band, as in the 33 and 31, 17 and 16, and 9 and 8
+/// splits of a 64-sample tile.
+const fn check_row_layout<const N_L: usize, const N_H: usize>() {
+    assert!(
+        N_L == N_H + 1 || N_L == N_H + 2,
+        "the low-pass band holds one or two samples more than the high-pass band"
+    );
+    assert!(
+        N_H + 1 + LANES <= ROW_SCRATCH,
+        "the 8-lane loops stay inside the scratch rows"
+    );
 }
 
 /// 1D inverse DWT on a contiguous row.
 ///
-/// Reconstructs `n_l + n_h` output samples from `n_l` low-pass and `n_h`
-/// high-pass coefficients.
-fn idwt_row(low: &[i16], high: &[i16], dst: &mut [i16]) {
-    let n_l = low.len();
-    let n_h = high.len();
+/// Reconstructs `N_L + N_H` output samples from `N_L` low-pass and `N_H` high-pass coefficients.
+fn idwt_row<const N_L: usize, const N_H: usize>(low: &[i16], high: &[i16], dst: &mut [i16]) {
+    const { check_row_layout::<N_L, N_H>() };
+    debug_assert_eq!(dst.len(), N_L + N_H);
 
-    let mut h0 = i32::from(high[0]);
-    let mut x0 = t(i32::from(low[0]) - h0);
-    let mut x2 = x0;
+    let mut low_padded = [0i16; ROW_SCRATCH];
+    low_padded[..N_L].copy_from_slice(low);
 
-    let mut di = 0;
+    // `shifted[i + 1]` is high-pass sample `i`, so both neighbours of an even sample load contiguously.
+    let mut shifted = [0i16; ROW_SCRATCH];
+    shifted[0] = high[0];
+    shifted[1..=N_H].copy_from_slice(high);
+    // Past the end, a split with one extra low-pass sample mirrors the last high-pass sample.
+    // A split with two takes zero, which averages to half of the last one.
+    shifted[N_H + 1] = if N_L == N_H + 1 { shifted[N_H] } else { 0 };
 
-    for j in 0..n_h - 1 {
-        let h1 = i32::from(high[j + 1]);
-        let l_val = i32::from(low[j + 1]);
-        x2 = t(l_val - (h0 + h1) / 2);
-        let x1 = t((i32::from(x0) + i32::from(x2)) / 2 + 2 * h0);
-        dst[di] = x0;
-        dst[di + 1] = x1;
-        di += 2;
-        x0 = x2;
-        h0 = h1;
+    let mut even = [0i16; ROW_SCRATCH];
+    let mut i = 0;
+    while i <= N_H {
+        let x = inverse_update(vld(&low_padded, i), vld(&shifted, i), vld(&shifted, i + 1));
+        vst(&mut even, i, x);
+        i += LANES;
+    }
+    if N_L == N_H + 2 {
+        // The extrapolated low-pass sample stands in for the even sample past the end.
+        // Its high-pass sample is the zero stored above, so the last odd sample is the average of its neighbours.
+        even[N_H + 1] = low_padded[N_H + 1];
     }
 
-    if n_l <= n_h + 1 {
-        if n_l <= n_h {
-            dst[di] = x2;
-            dst[di + 1] = t(i32::from(x2) + 2 * h0);
-        } else {
-            let x_new = t(i32::from(low[n_h]) - h0);
-            dst[di] = x2;
-            dst[di + 1] = t((i32::from(x_new) + i32::from(x2)) / 2 + 2 * h0);
-            dst[di + 2] = x_new;
-        }
-    } else {
-        let x_new = t(i32::from(low[n_h]) - h0 / 2);
-        dst[di] = x2;
-        dst[di + 1] = t((i32::from(x_new) + i32::from(x2)) / 2 + 2 * h0);
-        dst[di + 2] = x_new;
-        dst[di + 3] = t((i32::from(x_new) + i32::from(low[n_h + 1])) / 2);
+    let odd_count = dst.len() / 2;
+    let mut odd = [0i16; ROW_SCRATCH];
+    let mut i = 0;
+    while i < odd_count {
+        let x = inverse_predict(vld(&shifted, i + 1), vld(&even, i), vld(&even, i + 1));
+        vst(&mut odd, i, x);
+        i += LANES;
+    }
+
+    // UNTESTED: The interleave must compile to vector unpacks, because one store per sample makes the inverse transform
+    // about 40 percent slower.
+    // It does only while the loop runs over arrays of 16 samples: Over `chunks_exact` slices, the same loop extracts
+    // one lane at a time.
+    // When changing it, check that the generated code still interleaves with unpacks (`punpcklwd` on x86).
+    #[expect(
+        clippy::incompatible_msrv,
+        reason = "slice::as_chunks is available in the pinned Rust 1.94 toolchain"
+    )]
+    let ((chunks, tail), halves) = (
+        dst.as_chunks_mut::<16>(),
+        even.as_chunks::<LANES>().0.iter().zip(odd.as_chunks::<LANES>().0),
+    );
+    for (chunk, (even_half, odd_half)) in chunks.iter_mut().zip(halves) {
+        *chunk = core::array::from_fn(|i| {
+            if i.is_multiple_of(2) {
+                even_half[i / 2]
+            } else {
+                odd_half[i / 2]
+            }
+        });
+    }
+    let done = chunks.len() * LANES;
+    let mut pairs = tail.chunks_exact_mut(2);
+    for (pair, (even_sample, odd_sample)) in pairs.by_ref().zip(even[done..].iter().zip(&odd[done..])) {
+        pair[0] = *even_sample;
+        pair[1] = *odd_sample;
+    }
+    if let [last] = pairs.into_remainder() {
+        *last = even[odd_count];
     }
 }
 
-/// 1D inverse DWT on a strided column.
+/// 1D inverse DWT on 8 adjacent columns, the first of them at `col`.
 ///
-/// Reads from `src` with stride, writes to `dst` with stride.
-#[expect(clippy::too_many_arguments)]
-fn idwt_col(
-    src: &[i16],
-    l_start: usize,
-    h_start: usize,
-    src_stride: usize,
-    dst: &mut [i16],
-    d_start: usize,
-    dst_stride: usize,
-    n_l: usize,
-    n_h: usize,
-) {
-    let l = |i: usize| i32::from(src[l_start + i * src_stride]);
-    let h = |i: usize| i32::from(src[h_start + i * src_stride]);
+/// `src` holds `N_L` low-pass rows followed by `N_H` high-pass rows, and `dst` receives the `N_L + N_H` reconstructed
+/// rows.
+fn idwt_columns<const N_L: usize, const N_H: usize>(src: &[i16], dst: &mut [i16], col: usize) {
+    let stride = N_L + N_H;
+    let src = &src[..stride * stride];
+    let dst = &mut dst[..stride * stride];
+    let low = |i: usize| vld(src, i * stride + col);
+    let high = |i: usize| vld(src, (N_L + i) * stride + col);
 
-    let mut h0 = h(0);
-    let mut x0 = t(l(0) - h0);
-    let mut x2 = x0;
+    // Past the end, a split with one extra low-pass row mirrors the last high-pass row.
+    // A split with two takes zero, which averages to half of the last one.
+    let past_last = if N_L == N_H + 1 { high(N_H - 1) } else { i16x8::ZERO };
 
-    let mut d = d_start;
+    let mut h_prev = high(0);
+    let mut even_prev = inverse_update(low(0), h_prev, h_prev);
+    vst(dst, col, even_prev);
 
-    for j in 0..n_h - 1 {
-        let h1 = h(j + 1);
-        x2 = t(l(j + 1) - (h0 + h1) / 2);
-        let x1 = t((i32::from(x0) + i32::from(x2)) / 2 + 2 * h0);
-        dst[d] = x0;
-        d += dst_stride;
-        dst[d] = x1;
-        d += dst_stride;
-        x0 = x2;
-        h0 = h1;
+    for i in 1..=N_H {
+        let h = if i < N_H { high(i) } else { past_last };
+        let even = inverse_update(low(i), h_prev, h);
+        vst(
+            dst,
+            (2 * i - 1) * stride + col,
+            inverse_predict(h_prev, even_prev, even),
+        );
+        vst(dst, 2 * i * stride + col, even);
+        h_prev = h;
+        even_prev = even;
     }
 
-    if n_l <= n_h + 1 {
-        if n_l <= n_h {
-            dst[d] = x2;
-            d += dst_stride;
-            dst[d] = t(i32::from(x2) + 2 * h0);
-        } else {
-            let x_new = t(l(n_h) - h0);
-            dst[d] = x2;
-            d += dst_stride;
-            dst[d] = t((i32::from(x_new) + i32::from(x2)) / 2 + 2 * h0);
-            d += dst_stride;
-            dst[d] = x_new;
-        }
-    } else {
-        let x_new = t(l(n_h) - h0 / 2);
-        dst[d] = x2;
-        d += dst_stride;
-        dst[d] = t((i32::from(x_new) + i32::from(x2)) / 2 + 2 * h0);
-        d += dst_stride;
-        dst[d] = x_new;
-        d += dst_stride;
-        dst[d] = t((i32::from(x_new) + l(n_h + 1)) / 2);
+    if N_L == N_H + 2 {
+        // The extrapolated low-pass row stands in for the even row past the end, and its high-pass row is zero.
+        let odd = inverse_predict(i16x8::ZERO, even_prev, low(N_H + 1));
+        vst(dst, (2 * N_H + 1) * stride + col, odd);
     }
 }
 
@@ -286,138 +387,120 @@ fn idwt_col(
 // ---------------------------------------------------------------------------
 
 /// Forward DWT for one decomposition level.
-#[expect(clippy::similar_names, reason = "hl/lh/hh/ll are standard DWT subband names")]
-fn encode_block(buffer: &mut [i16], temp: &mut [i16], n_l: usize, n_h: usize) {
-    let src_w = n_l + n_h;
+///
+/// `N_L` and `N_H` are the low-pass and high-pass band counts.
+fn encode_block<const N_L: usize, const N_H: usize>(buffer: &mut [i16], temp: &mut [i16]) {
+    let src_w = N_L + N_H;
 
-    let hl_off = 0;
-    let lh_off = n_h * n_l;
-    let hh_off = lh_off + n_l * n_h;
-    let ll_off = hh_off + n_h * n_h;
-
-    let l_off = 0;
-    let h_off = n_l * src_w;
-
-    // Forward vertical: split columns into L (n_l rows) and H (n_h rows) in temp
-    for col in 0..src_w {
-        dwt_col(buffer, col, src_w, temp, l_off + col, h_off + col, src_w, n_l, n_h);
+    // Forward vertical: Split columns into L (N_L rows) and H (N_H rows) in temp.
+    for col in column_blocks(src_w) {
+        dwt_columns::<N_L, N_H>(buffer, temp, col);
     }
 
+    let (hl, rest) = buffer.split_at_mut(N_H * N_L);
+    let (lh, rest) = rest.split_at_mut(N_L * N_H);
+    let (hh, ll) = rest.split_at_mut(N_H * N_H);
+    let (l_rows, h_rows) = temp.split_at(N_L * src_w);
+
     // Forward horizontal on L rows: produce LL and HL subbands.
-    // Read from temp (vertical output), write directly to scattered buffer locations.
-    for row in 0..n_l {
-        let l_start = l_off + row * src_w;
-        dwt_row_scattered(
-            &temp[l_start..l_start + src_w],
-            buffer,
-            ll_off + row * n_l,
-            hl_off + row * n_h,
-            n_l,
-            n_h,
-        );
+    let bands = ll.chunks_exact_mut(N_L).zip(hl.chunks_exact_mut(N_H));
+    for ((low, high), input) in bands.zip(l_rows.chunks_exact(src_w)) {
+        dwt_row::<N_L, N_H>(input, low, high);
     }
 
     // Forward horizontal on H rows: produce LH and HH subbands
-    for row in 0..n_h {
-        let h_start = h_off + row * src_w;
-        dwt_row_scattered(
-            &temp[h_start..h_start + src_w],
-            buffer,
-            lh_off + row * n_l,
-            hh_off + row * n_h,
-            n_l,
-            n_h,
-        );
+    let bands = lh.chunks_exact_mut(N_L).zip(hh.chunks_exact_mut(N_H));
+    for ((low, high), input) in bands.zip(h_rows.chunks_exact(src_w)) {
+        dwt_row::<N_L, N_H>(input, low, high);
     }
 }
 
-/// 1D forward DWT: reads from `input`, writes low-pass to `out[low_off..]` and
-/// high-pass to `out[high_off..]`. This avoids needing two separate mutable
-/// slice borrows.
-fn dwt_row_scattered(input: &[i16], out: &mut [i16], low_off: usize, high_off: usize, n_l: usize, n_h: usize) {
-    // Predict step: compute high-pass from odd samples
-    for i in 0..n_h {
-        let x0 = i32::from(input[2 * i]);
-        let x1 = i32::from(input[2 * i + 1]);
-        let x2 = i32::from(input[2 * i + 2]);
-        out[high_off + i] = t((x1 - (x0 + x2) / 2) / 2);
+/// 1D forward DWT on a contiguous row: Splits `input` into `low` and `high`.
+fn dwt_row<const N_L: usize, const N_H: usize>(input: &[i16], low: &mut [i16], high: &mut [i16]) {
+    const { check_row_layout::<N_L, N_H>() };
+    let n = N_L + N_H;
+    let input = &input[..n];
+
+    // Even and odd samples are split apart so that each lifting step loads its operands contiguously.
+    // UNTESTED: The split must stay in vector registers, because a split written sample by sample compiles to one load
+    // per sample and makes the forward transform about 20 percent slower.
+    // When changing it, check that the generated code still splits with a multiply-add and a pack (`pmaddwd` and
+    // `packssdw` on x86).
+    let mut even = [0i16; ROW_SCRATCH];
+    let mut odd = [0i16; ROW_SCRATCH];
+    for (k, chunk) in input.chunks_exact(16).enumerate() {
+        let (first, second) = (vld(chunk, 0), vld(chunk, LANES));
+        vst(&mut even, k * LANES, samples_of_parity(first, second, EVEN_LANES));
+        vst(&mut odd, k * LANES, samples_of_parity(first, second, ODD_LANES));
+    }
+    let done = n / 16 * LANES;
+    let pairs = input[2 * done..].chunks_exact(2);
+    if let [last] = pairs.remainder() {
+        even[n / 2] = *last;
+    }
+    for (pair, (even_sample, odd_sample)) in pairs.zip(even[done..].iter_mut().zip(&mut odd[done..])) {
+        *even_sample = pair[0];
+        *odd_sample = pair[1];
     }
 
-    // Update step: compute low-pass from even samples + high-pass
-    out[low_off] = t(i32::from(input[0]) + i32::from(out[high_off]));
-    for i in 1..n_h {
-        let h_prev = i32::from(out[high_off + i - 1]);
-        let h_curr = i32::from(out[high_off + i]);
-        out[low_off + i] = t(i32::from(input[2 * i]) + (h_prev + h_curr) / 2);
+    // Predict: `shifted[i + 1]` is high-pass sample `i`, so the update step loads both neighbours contiguously.
+    let mut shifted = [0i16; ROW_SCRATCH];
+    let mut i = 0;
+    while i < N_H {
+        let h = predict(vld(&even, i), vld(&odd, i), vld(&even, i + 1));
+        vst(&mut shifted, i + 1, h);
+        i += LANES;
     }
+    shifted[0] = shifted[1];
+    // Past the end, a split with one extra low-pass sample mirrors the last high-pass sample.
+    // A split with two takes zero, which averages to half of the last one.
+    shifted[N_H + 1] = if N_L == N_H + 1 { shifted[N_H] } else { 0 };
+    high.copy_from_slice(&shifted[1..=N_H]);
 
-    if n_l <= n_h + 1 {
-        let h_last = i32::from(out[high_off + n_h - 1]);
-        out[low_off + n_h] = t(i32::from(input[2 * n_h]) + h_last);
-    } else {
-        let h_last = i32::from(out[high_off + n_h - 1]);
-        out[low_off + n_h] = t(i32::from(input[2 * n_h]) + h_last / 2);
-        out[low_off + n_h + 1] = t(2 * i32::from(input[n_l + n_h - 1]) - i32::from(input[n_l + n_h - 2]));
+    // Update: The low-pass samples from the even samples and their high-pass neighbours.
+    let mut updated = [0i16; ROW_SCRATCH];
+    let mut i = 0;
+    while i <= N_H {
+        let l = update(vld(&even, i), vld(&shifted, i), vld(&shifted, i + 1));
+        vst(&mut updated, i, l);
+        i += LANES;
     }
+    if N_L == N_H + 2 {
+        // The extra low-pass sample extrapolates the row one step past its last sample.
+        updated[N_H + 1] = input[n - 1].wrapping_mul(2).wrapping_sub(input[n - 2]);
+    }
+    low.copy_from_slice(&updated[..N_L]);
 }
 
-/// 1D forward DWT on a strided column.
+/// 1D forward DWT on 8 adjacent columns, the first of them at `col`.
 ///
-/// Reads from `src` at stride `s_stride`, writes low-pass to `dst[l_start..]`
-/// and high-pass to `dst[h_start..]` at stride `d_stride`.
-#[expect(clippy::too_many_arguments)]
-fn dwt_col(
-    src: &[i16],
-    s_start: usize,
-    s_stride: usize,
-    dst: &mut [i16],
-    l_start: usize,
-    h_start: usize,
-    d_stride: usize,
-    n_l: usize,
-    n_h: usize,
-) {
-    let x = |i: usize| i32::from(src[s_start + i * s_stride]);
+/// `src` holds `N_L + N_H` rows, and `dst` receives `N_L` low-pass rows followed by `N_H` high-pass rows.
+fn dwt_columns<const N_L: usize, const N_H: usize>(src: &[i16], dst: &mut [i16], col: usize) {
+    let stride = N_L + N_H;
+    let src = &src[..stride * stride];
+    let dst = &mut dst[..stride * stride];
+    let x = |i: usize| vld(src, i * stride + col);
 
-    // Predict: compute high-pass
-    for i in 0..n_h {
-        dst[h_start + i * d_stride] = t((x(2 * i + 1) - (x(2 * i) + x(2 * i + 2)) / 2) / 2);
+    let mut h_prev = i16x8::ZERO;
+    for i in 0..N_H {
+        let h = predict(x(2 * i), x(2 * i + 1), x(2 * i + 2));
+        // The first high-pass row has no row before it and mirrors itself.
+        let h_before = if i == 0 { h } else { h_prev };
+        vst(dst, (N_L + i) * stride + col, h);
+        vst(dst, i * stride + col, update(x(2 * i), h_before, h));
+        h_prev = h;
     }
 
-    // Update: compute low-pass (reads high-pass values we just wrote)
-    dst[l_start] = t(x(0) + i32::from(dst[h_start]));
+    // Past the end, a split with one extra low-pass row mirrors the last high-pass row.
+    // A split with two takes zero, which averages to half of the last one.
+    let past_last = if N_L == N_H + 1 { h_prev } else { i16x8::ZERO };
+    vst(dst, N_H * stride + col, update(x(2 * N_H), h_prev, past_last));
 
-    for i in 1..n_h {
-        let h_prev = i32::from(dst[h_start + (i - 1) * d_stride]);
-        let h_curr = i32::from(dst[h_start + i * d_stride]);
-        dst[l_start + i * d_stride] = t(x(2 * i) + (h_prev + h_curr) / 2);
+    if N_L == N_H + 2 {
+        // The extra low-pass row extrapolates the columns one step past their last row.
+        let extrapolated = (x(stride - 1) << 1) - x(stride - 2);
+        vst(dst, (N_H + 1) * stride + col, extrapolated);
     }
-
-    if n_l <= n_h + 1 {
-        let h_last = i32::from(dst[h_start + (n_h - 1) * d_stride]);
-        dst[l_start + n_h * d_stride] = t(x(2 * n_h) + h_last);
-    } else {
-        let n = n_l + n_h;
-        let h_last = i32::from(dst[h_start + (n_h - 1) * d_stride]);
-        dst[l_start + n_h * d_stride] = t(x(2 * n_h) + h_last / 2);
-        dst[l_start + (n_h + 1) * d_stride] = t(2 * x(n - 1) - x(n - 2));
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Helper
-// ---------------------------------------------------------------------------
-
-/// Truncate i32 to i16 (matches the `i32_to_i16_possible_truncation` pattern
-/// in the existing `dwt.rs`). DWT coefficients stay within i16 range for
-/// typical image data; truncation handles rare overflow gracefully.
-#[expect(
-    clippy::as_conversions,
-    clippy::cast_possible_truncation,
-    reason = "intentional truncation matching existing DWT convention"
-)]
-fn t(value: i32) -> i16 {
-    value as i16
 }
 
 // ---------------------------------------------------------------------------
@@ -568,22 +651,23 @@ mod tests {
 
     #[test]
     fn idwt_row_even_input() {
-        // Test the 1D inverse on a small even-length case (n_l=3, n_h=1)
+        // oracle: reference Devolutions/IronRDP@f98f51e82d73:crates/ironrdp-graphics/src/dwt_extrapolate.rs (idwt_row
+        // worked by hand with two extra low-pass samples: 10 - 5, (18 + 5) / 2 + 2 * 5, 20 - 5 / 2 and (18 + 30) / 2)
         let low = [10i16, 20, 30];
         let high = [5i16];
         let mut dst = [0i16; 4];
-        idwt_row(&low, &high, &mut dst);
-        // Just verify it doesn't panic and produces 4 values
-        assert_eq!(dst.len(), 4);
+        idwt_row::<3, 1>(&low, &high, &mut dst);
+        assert_eq!(dst, [5, 21, 18, 24]);
     }
 
     #[test]
     fn idwt_row_odd_input() {
-        // Test the 1D inverse on a small odd-length case (n_l=2, n_h=1)
+        // oracle: reference Devolutions/IronRDP@f98f51e82d73:crates/ironrdp-graphics/src/dwt_extrapolate.rs (idwt_row
+        // worked by hand with one extra low-pass sample: 10 - 5, (15 + 5) / 2 + 2 * 5 and 20 - 5)
         let low = [10i16, 20];
         let high = [5i16];
         let mut dst = [0i16; 3];
-        idwt_row(&low, &high, &mut dst);
-        assert_eq!(dst.len(), 3);
+        idwt_row::<2, 1>(&low, &high, &mut dst);
+        assert_eq!(dst, [5, 20, 15]);
     }
 }

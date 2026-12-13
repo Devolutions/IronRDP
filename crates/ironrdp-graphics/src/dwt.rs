@@ -7,13 +7,13 @@ const MAX_SUBBAND_WIDTH: usize = 32;
 
 /// Loads 8 contiguous `i16` from `s[off..]` into a vector. The caller guarantees `off + 8 <= s.len()`.
 #[inline]
-fn vld(s: &[i16], off: usize) -> i16x8 {
+pub(crate) fn vld(s: &[i16], off: usize) -> i16x8 {
     i16x8::from_slice_unaligned(&s[off..][..8])
 }
 
 /// Stores a vector into `s[off..]`.
 #[inline]
-fn vst(s: &mut [i16], off: usize, v: i16x8) {
+pub(crate) fn vst(s: &mut [i16], off: usize, v: i16x8) {
     s[off..][..8].copy_from_slice(v.as_array_ref());
 }
 
@@ -25,7 +25,7 @@ fn ceil_avg(a: i16x8, b: i16x8) -> i16x8 {
 
 /// Floor average `(a + b) >> 1`, overflow-free (SWAR; arithmetic shift).
 #[inline]
-fn floor_avg(a: i16x8, b: i16x8) -> i16x8 {
+pub(crate) fn floor_avg(a: i16x8, b: i16x8) -> i16x8 {
     (a & b) + ((a ^ b) >> 1)
 }
 

@@ -75,11 +75,16 @@ fn main() -> anyhow::Result<()> {
         Action::CheckDependencies => check::dependencies(&sh)?,
         Action::CheckCaptures => check::capture_files(&sh)?,
         Action::CheckTestSettings { base, head } => check::test_settings(&sh, &base, &head)?,
-        Action::CheckTests { no_run } => {
+        Action::CheckTests { no_run, group } => {
             if no_run {
+                anyhow::ensure!(group.is_none(), "--group cannot be combined with --no-run");
                 check::tests_compile(&sh)?;
             } else {
-                check::tests_run(&sh)?;
+                match group {
+                    Some(cli::TestGroup::Base) => check::tests_run_base(&sh)?,
+                    Some(cli::TestGroup::FeatureVariants) => check::tests_run_feature_variants(&sh)?,
+                    None => check::tests_run(&sh)?,
+                }
             }
         }
         Action::CheckTypos => {
@@ -103,7 +108,6 @@ fn main() -> anyhow::Result<()> {
         Action::Ci => {
             check::fmt(&sh)?;
             check::typos(&sh)?;
-            check::tests_compile(&sh)?;
             check::tests_run(&sh)?;
             check::lints(&sh)?;
             features::run_all(&sh)?;
@@ -117,6 +121,21 @@ fn main() -> anyhow::Result<()> {
         }
         Action::Clean => clean::workspace(&sh)?,
         Action::PrCheckMessage { event_file } => pr::check_message(event_file.as_deref())?,
+        Action::ReleaseInstall => release::install(&sh)?,
+        Action::ReleasePrepare {
+            pr_body,
+            semver_checks,
+            breaking,
+        } => release::prepare(
+            &sh,
+            &release::PrepareOptions {
+                pr_body,
+                semver_checks,
+                breaking,
+            },
+        )?,
+        Action::ReleasePublish { dry_run } => release::publish(&sh, dry_run)?,
+        Action::ReleaseTag { dry_run } => release::tag(&sh, dry_run)?,
         Action::ReleaseCheckPublicDeps { fix } => release::check_public_deps(&sh, fix)?,
         Action::FuzzCorpusFetch => fuzz::corpus_fetch(&sh)?,
         Action::FuzzCorpusMin { target } => fuzz::corpus_minify(&sh, target)?,

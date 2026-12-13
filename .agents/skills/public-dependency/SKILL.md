@@ -16,5 +16,5 @@ Do not mark implementation-only, test, or example dependencies.
 The marker records that a breaking dependency change can require a breaking crate release.
 Add or remove it as API exposure changes, and preserve a short condition or type note when it clarifies non-obvious exposure.
 
-Keep third-party dependencies out of `[workspace.dependencies]`, which is for workspace-internal crates, because release-plz cannot see that a dependant needs a version bump when no commit touches its files.
+Keep third-party dependencies out of `[workspace.dependencies]`, which is for workspace-internal crates: updating a shared entry changes every crate that inherits it at once, so `cargo xtask release prepare` releases all of them together with only a generic changelog entry.
 Do not add new uses of `num-derive` or `num-traits`; they are being phased out.

@@ -24,7 +24,7 @@ use ironrdp_rdpsnd::pdu::{AudioFormat, AudioFormatFlags, PitchPdu, VolumePdu, Wa
 use ironrdp_rdpsnd::playout::{self, Period, PlayoutController, stretch};
 use ringbuf::traits::{Consumer as _, Observer as _, Producer as _, Split as _};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
-use tracing::{debug, error, info, trace, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::device::{self, DeviceSelector, Direction};
 use crate::error::{RdpsndNativeError, RdpsndNativeErrorKind, RdpsndNativeResult};
@@ -589,6 +589,10 @@ fn run_stream(
     let mut reported_failure = false;
 
     while !shared.ended.load(Ordering::Relaxed) {
+        // UNTESTED: the flag is cleared only while no stream exists.
+        // A failed stream reports errors until it is dropped, and each sets the flag again, which would reopen the next
+        // stream at once.
+        shared.device_lost.store(false, Ordering::Relaxed);
         let Some(device) = device::open_device(selector, Direction::Output) else {
             if !reported_failure {
                 warn!(device = %selector, "Audio output device not found; retrying");
@@ -719,14 +723,7 @@ fn build_stream(
                     shared.device_latency_us.store(micros, Ordering::Relaxed);
                 }
             },
-            move |error| match error {
-                cpal::StreamError::DeviceNotAvailable | cpal::StreamError::StreamInvalidated => {
-                    error_shared.device_lost.store(true, Ordering::Relaxed);
-                    stream_thread.unpark();
-                }
-                cpal::StreamError::BufferUnderrun => trace!("Audio device underrun"),
-                error => error!(%error, "Audio output stream error"),
-            },
+            move |error| device::stream_error(Direction::Output, error, &error_shared.device_lost, &stream_thread),
             None,
         )
     }

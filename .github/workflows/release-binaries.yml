@@ -257,7 +257,7 @@ jobs:
     needs: [select-package, build]
     # All-or-nothing on purpose: with `fail-fast: false`, if any one of the matrix legs fails,
     # `needs.build.result` is not 'success' and NO assets are uploaded, rather than publishing a
-    # partial set. The Release itself is already published by release-plz, so a failed build leaves
+    # partial set. The Release itself is already published by release-crates.yml, so a failed build leaves
     # it without binaries; recovery is re-running this workflow. The final `gh release upload
     # --clobber` and the notes step below are both idempotent, so re-runs are safe.
     if: ${{ always() && needs.select-package.outputs.package != '' && needs.build.result == 'success' }}

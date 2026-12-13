@@ -1052,6 +1052,25 @@ pub fn pick_remotefx_entropy_coder(
     first
 }
 
+/// The output size of the connection's graphics pipeline, once its capability exchange has finished so it can carry
+/// frames and Reset Graphics PDUs; `None` before that or without a pipeline.
+#[cfg(feature = "egfx")]
+fn graphics_pipeline_output(display: &DisplayContext) -> ServerResult<Option<(u16, u16)>> {
+    let Some(gfx_handle) = display.gfx_handle.as_ref() else {
+        return Ok(None);
+    };
+    let server = gfx_handle
+        .lock()
+        .map_err(|_| ServerError::reason("graphics server", "GfxServerHandle mutex poisoned"))?;
+    Ok(server.is_ready().then(|| server.output_dimensions()))
+}
+
+/// Without the `egfx` feature, a connection has no graphics pipeline.
+#[cfg(not(feature = "egfx"))]
+fn graphics_pipeline_output(_display: &DisplayContext) -> ServerResult<Option<(u16, u16)>> {
+    Ok(None)
+}
+
 /// Picks the RemoteFX codec, its codec id and entropy coder out of the client's
 /// [2.2.7.2.10.1.1] Bitmap Codec (TS_BITMAPCODEC) list.
 ///
@@ -4579,11 +4598,25 @@ impl RdpServer {
 
     async fn dispatch_display_update(
         stage: &ServerActiveStage,
-        update: DisplayUpdate,
+        pipeline_output: Option<(u16, u16)>,
+        mut update: DisplayUpdate,
         writer: &mut impl FramedWrite,
         buffer: &mut Vec<u8>,
         mut encoder: UpdateEncoder,
     ) -> ServerResult<(ControlFlow<LoopExit>, UpdateEncoder)> {
+        // The pipeline's output takes a new size only when its Reset Graphics PDU for that size is queued.
+        if let DisplayUpdate::GraphicsResize(desktop_size) = update
+            && pipeline_output != Some((desktop_size.width, desktop_size.height))
+        {
+            // Nothing on the pipeline tells the client about the new size, so the Demand Active PDU of a reactivation
+            // does.
+            warn!(
+                ?desktop_size,
+                ?pipeline_output,
+                "Graphics pipeline resize without a ready pipeline at that size; reactivating at the new size instead"
+            );
+            update = DisplayUpdate::Resize(desktop_size);
+        }
         if let DisplayUpdate::Resize(desktop_size) = update {
             debug!(?desktop_size, "Display resize");
             encoder.set_desktop_size(desktop_size);
@@ -4598,6 +4631,14 @@ impl RdpServer {
                 ControlFlow::Break(LoopExit::DeactivationReactivation { desktop_size }),
                 encoder,
             ));
+        }
+        if let DisplayUpdate::GraphicsResize(desktop_size) = update {
+            debug!(?desktop_size, "Graphics pipeline resize");
+            encoder.set_desktop_size(desktop_size);
+            // Bitmaps the encoder kept are at the old size: comparing new ones with them would skip the pixels an
+            // enlarged desktop exposes, and Refresh Rect would answer with stale pixels.
+            encoder.discard_framebuffer();
+            return Ok((ControlFlow::Continue(()), encoder));
         }
 
         Self::write_encoded_updates(writer, buffer, encoder.update(update)).await?;
@@ -5390,13 +5431,7 @@ impl RdpServer {
                     EgfxServerMessage::SendMessages { messages } => {
                         // This event also carries other dynamic channels' messages, which draw nothing, so it only
                         // counts as drawing once the graphics pipeline can draw.
-                        conn.pipeline_drew |= match conn.display.gfx_handle.as_ref() {
-                            Some(gfx_handle) => gfx_handle
-                                .lock()
-                                .map_err(|_| ServerError::reason("graphics server", "GfxServerHandle mutex poisoned"))?
-                                .is_ready(),
-                            None => false,
-                        };
+                        conn.pipeline_drew |= graphics_pipeline_output(&conn.display)?.is_some();
                         let egfx_channel_id = conn
                             .stage
                             .get_svc_processor::<dvc::DrdynvcServer>()
@@ -5593,8 +5628,15 @@ impl RdpServer {
                             if core::mem::take(&mut conn.pipeline_drew) {
                                 encoder.mark_framebuffer_outdated();
                             }
+                            // Only a graphics resize needs to know, so other updates don't lock the pipeline.
+                            let pipeline_output = if matches!(update, DisplayUpdate::GraphicsResize(_)) {
+                                graphics_pipeline_output(&conn.display)?
+                            } else {
+                                None
+                            };
                             let (state, enc) = Self::dispatch_display_update(
                                 &conn.stage,
+                                pipeline_output,
                                 update,
                                 &mut writer,
                                 &mut buffer,
@@ -6091,6 +6133,7 @@ impl RdpServer {
         // base Color/New Pointer Update limit with no large-pointer flags set).
         let mut large_pointer_flags = LargePointerSupportFlags::empty();
         let max_request_size = client_max_request_size(self.opts.max_request_size, &result.capabilities);
+        let reactivation = result.reactivation;
         for c in result.capabilities {
             match c {
                 CapabilitySet::General(c) => {
@@ -6108,6 +6151,13 @@ impl RdpServer {
                         width: b.desktop_width,
                         height: b.desktop_height,
                     };
+                    if reactivation {
+                        // The server chose the desktop size of a Deactivation-Reactivation Sequence in its Demand
+                        // Active PDU, and the display already has it. A client such as mstsc confirms the size it
+                        // connected at, which must not resize the display back.
+                        debug!(?client_size, "Client confirmed reactivation");
+                        continue;
+                    }
                     let display_size = self.display.lock().await.request_initial_size(client_size).await;
 
                     // It's problematic when the client didn't resize, as we send bitmap updates that don't fit.

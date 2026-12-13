@@ -387,6 +387,52 @@ fn surfaces_with_their_own_decoders_paint_in_arrival_order() {
     assert_eq!(log.take(), ["paint 1", "paint 2", "end 1"]);
 }
 
+/// A surface's picture never reaches its decoder ahead of an earlier one of the same stream still
+/// held as a command, so the stream starts with the IDR picture the server sent first. The earlier
+/// one waits as a command behind the surface's creation, and another surface's picture submitted as
+/// the queue releases stops the release before it; the later one then arrives with no stream end
+/// ahead of it.
+// oracle: spec MS-RDPEGFX §3.3.5 (the client processes the graphics commands in the order received)
+#[test]
+fn a_picture_never_overtakes_an_earlier_one_held_as_a_command() {
+    let log = Log::default();
+    let first = AsyncDecoder::named("@a", &log);
+    let second = AsyncDecoder::named("@b", &log);
+    let factory_decoder = second.clone();
+    let mut client = GraphicsPipelineClient::new(Box::new(LoggingHandler(log.clone())), Some(Box::new(first.clone())))
+        .with_h264_decoder_factory(Box::new(move || Some(Box::new(factory_decoder.clone()))));
+    client.start(0).expect("capabilities advertisement");
+    send(&mut client, &[confirm(), create_surface(1)]);
+    send(&mut client, &[start_frame(1), avc420_on(1, 1), end_frame(1)]);
+    send(
+        &mut client,
+        &[
+            create_surface(2),
+            start_frame(2),
+            avc420_on(1, 3),
+            avc420_on(2, 10),
+            end_frame(2),
+        ],
+    );
+    first.finish_next();
+    poll(&mut client, at(0));
+
+    send(&mut client, &[start_frame(3), avc420_on(2, 11), end_frame(3)]);
+    first.finish_next();
+    poll(&mut client, at(0));
+    second.finish_next();
+    poll(&mut client, at(0));
+    second.finish_next();
+    poll(&mut client, at(0));
+
+    let submitted: Vec<_> = log
+        .take()
+        .into_iter()
+        .filter(|event| event.starts_with("submit@b"))
+        .collect();
+    assert_eq!(submitted, ["submit@b 10", "submit@b 11"]);
+}
+
 /// A cache entry taken behind a pending picture holds that picture's pixels, not those it replaced.
 // oracle: spec MS-RDPEGFX §3.3.5 (the client processes the graphics commands in the order received)
 #[test]

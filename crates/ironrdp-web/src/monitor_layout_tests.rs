@@ -166,6 +166,9 @@ async fn callback_receives_initial_changed_and_reactivated_layouts() {
         camera_callback: None,
         camera: None,
         monitor_layout_callback: Some(callback),
+        rail_windows_callback: None,
+        rail_execute_result_callback: None,
+        initial_rail_execute: RefCell::new(None),
         held_layout: HeldLayout::default(),
         input_events_rx: RefCell::new(Some(input_events_rx)),
         // The connection sequence already read the first frame, so the session must read it before the socket.
@@ -176,6 +179,7 @@ async fn callback_receives_initial_changed_and_reactivated_layouts() {
             selected_protocol: ironrdp_pdu::nego::SecurityProtocol::SSL,
             kerberos_authenticated: false,
             rail_support_level: None,
+            drawing_orders_color_depth: None,
             io_channel_id: IO_CHANNEL_ID,
             user_channel_id: USER_CHANNEL_ID,
             message_channel_id: None,

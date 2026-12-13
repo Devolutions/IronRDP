@@ -1,6 +1,6 @@
 [package]
 name = "ironrdp-rdpeudp"
-version = "0.1.0"
+version = "0.1.1"
 readme = "README.md"
 description = "RDP-UDP transport ([MS-RDPEUDP] and [MS-RDPEUDP2]) implementation for IronRDP"
 edition.workspace = true

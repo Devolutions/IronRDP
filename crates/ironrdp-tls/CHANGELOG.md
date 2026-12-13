@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.3.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-tls-v0.3.0...ironrdp-tls-v0.3.1)] - 2026-12-11
+
+### <!-- 6 -->Documentation
+
+- Document that, with rustls 0.23.48 or later, the default `aws-lc-rs` provider prefers the hybrid post-quantum `X25519MLKEM768` key exchange ([#2700](https://github.com/Devolutions/IronRDP/issues/2700)) ([628c44b5f0](https://github.com/Devolutions/IronRDP/commit/628c44b5f02a4c38eebf855a387b2b3aaab3d35d))
+
+
+
 ## [[0.3.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-tls-v0.2.2...ironrdp-tls-v0.3.0)] - 2026-10-23
 
 ### <!-- 1 -->Features

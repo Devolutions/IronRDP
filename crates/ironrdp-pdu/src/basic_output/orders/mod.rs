@@ -7,6 +7,7 @@
 
 mod altsec;
 mod fields;
+mod limits;
 mod primary;
 mod secondary;
 
@@ -14,6 +15,7 @@ use ironrdp_core::{DecodeResult, ReadCursor, ensure_size, invalid_field_err};
 
 pub use self::altsec::{AltSecOrder, CreateOffscreenBitmap, FrameMarkerAction, SCREEN_BITMAP_SURFACE};
 pub use self::fields::{Brush, DeltaPoint, DeltaRectangle};
+pub use self::limits::ClientCacheLimits;
 pub use self::primary::{
     Bounds, DrawNineGrid, DstBlt, EllipseCb, EllipseSc, FastGlyph, FastGlyphData, FastIndex, Glyph, GlyphIndex, LineTo,
     Mem3Blt, MemBlt, MultiDrawNineGrid, MultiDstBlt, MultiOpaqueRect, MultiPatBlt, MultiScrBlt, OpaqueRect, PatBlt,

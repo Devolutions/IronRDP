@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.3.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-dvc-com-plugin-v0.3.0...ironrdp-dvc-com-plugin-v0.3.1)] - 2026-12-11
+
+### <!-- 1 -->Features
+
+- Add `load_dvc_plugin_listeners_with_class` to create a plugin through its DLL's `DllGetClassObject` for an explicit CLSID, never through COM registration ([#2615](https://github.com/Devolutions/IronRDP/issues/2615)) ([1d3503ef1e](https://github.com/Devolutions/IronRDP/commit/1d3503ef1e61dc7ff7d0a9acfb7b179eb9d8c8f7))
+
+### <!-- 4 -->Bug Fixes
+
+- Dropping a plugin's last channel waits for the plugin to terminate, so a reconnect cannot initialize it again before it has terminated ([#2615](https://github.com/Devolutions/IronRDP/issues/2615)) ([1d3503ef1e](https://github.com/Devolutions/IronRDP/commit/1d3503ef1e61dc7ff7d0a9acfb7b179eb9d8c8f7))
+
+
+
 ## [[0.3.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-dvc-com-plugin-v0.2.0...ironrdp-dvc-com-plugin-v0.3.0)] - 2026-10-27
 
 ### <!-- 7 -->Build

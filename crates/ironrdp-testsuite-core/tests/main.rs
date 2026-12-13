@@ -31,6 +31,7 @@ mod pcb;
 mod pdu;
 mod propertyset;
 mod qoiz;
+mod rail;
 mod rdcleanpath;
 mod rdpadrv;
 mod rdpdr;

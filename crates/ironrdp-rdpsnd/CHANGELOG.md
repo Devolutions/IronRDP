@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.11.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-rdpsnd-v0.11.0...ironrdp-rdpsnd-v0.11.1)] - 2026-12-11
+
+### <!-- 1 -->Features
+
+- Add `RdpsndServerHandler::unconfirmed_waves_changed`, called when a wave is sent and when its first Wave Confirm arrives, so audio producers can track waves still in flight ([#2441](https://github.com/Devolutions/IronRDP/issues/2441)) ([e05f890d0a](https://github.com/Devolutions/IronRDP/commit/e05f890d0a6db5121eda2767cb4ca812242461e8))
+
+- Serve audio over the AUDIO_PLAYBACK_DVC dynamic channel: `RdpsndServer::new_dynamic` also returns an `RdpsndDvcServer`, `RdpsndServer::decline_dynamic_channel` and `start_deferred` fall back to RDPSND, and `RdpsndTransport` names the choice ([#2610](https://github.com/Devolutions/IronRDP/issues/2610)) ([fc998f1c62](https://github.com/Devolutions/IronRDP/commit/fc998f1c621d099c385479fdc2000681f98f989a))
+
+- Decode GSM 6.10 audio (`WAVE_FORMAT_GSM610`) as Windows servers send it, and add `codec::gsm610_format` ([#2679](https://github.com/Devolutions/IronRDP/issues/2679)) ([d60396edc0](https://github.com/Devolutions/IronRDP/commit/d60396edc089256e4d0c5e9d3358e6bc92f08190))
+
+### <!-- 4 -->Bug Fixes
+
+- The client's Training Confirm echoes the Training PDU's wPackSize, now also returned by `TrainingPdu::pack_size`, so GNOME Remote Desktop sends audio ([#2294](https://github.com/Devolutions/IronRDP/issues/2294)) ([f86e3c49f3](https://github.com/Devolutions/IronRDP/commit/f86e3c49f349127b7e7f3c737ca10de49cc20f8d))
+
+- `RdpsndServer::close` returns an error before the exchange has started on its channel, instead of a Close PDU that would precede the Server Audio Formats and Version PDU ([#2610](https://github.com/Devolutions/IronRDP/issues/2610)) ([fc998f1c62](https://github.com/Devolutions/IronRDP/commit/fc998f1c621d099c385479fdc2000681f98f989a))
+
+
+
 ## [[0.11.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-rdpsnd-v0.10.0...ironrdp-rdpsnd-v0.11.0)] - 2026-10-27
 
 ### <!-- 7 -->Build

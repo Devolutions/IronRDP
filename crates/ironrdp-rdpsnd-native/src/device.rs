@@ -4,10 +4,10 @@ use core::fmt;
 use core::str::FromStr as _;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
-use std::thread;
+use std::thread::{self, Thread};
 
 use cpal::traits::{DeviceTrait as _, HostTrait as _};
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
 
 /// How often a stream thread checks for device changes.
 pub(crate) const DEVICE_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -138,9 +138,11 @@ pub(crate) fn open_device(selector: &DeviceSelector, direction: Direction) -> Op
     }
 }
 
-/// Parks a stream thread until its stream has to stop: when `ended` is set, when `lost` reports
-/// that the device disappeared, or, for a stream following the system default, when the default
+/// Parks a stream thread until its stream has to stop: when `ended` is set, when `lost` is set
+/// because the stream failed, or, for a stream following the system default, when the default
 /// device changes.
+///
+/// `lost` stays set; the caller clears it before opening the next stream.
 ///
 /// `on_wake` runs on every wake-up that does not end the stream, for the caller's periodic work.
 pub(crate) fn watch_device(
@@ -160,7 +162,7 @@ pub(crate) fn watch_device(
         if ended.load(Ordering::Relaxed) {
             return;
         }
-        if lost.swap(false, Ordering::Relaxed) {
+        if lost.load(Ordering::Relaxed) {
             info!(?direction, device = ?device_id, "Audio device lost; reopening");
             return;
         }
@@ -172,6 +174,23 @@ pub(crate) fn watch_device(
             }
         }
     }
+}
+
+/// Handles an error that a CPAL stream reports from its own thread.
+///
+/// Any error but an underrun sets `lost` and wakes `stream_thread`, so [`watch_device`] returns and the stream reopens.
+/// A dead stream does not always report `DeviceNotAvailable`: WASAPI stops the stream after any error, and ALSA keeps
+/// polling a broken stream, as after the sound server restarts.
+/// Only the first error is logged, because ALSA reports one on every poll until the stream is dropped.
+pub(crate) fn stream_error(direction: Direction, error: cpal::StreamError, lost: &AtomicBool, stream_thread: &Thread) {
+    if let cpal::StreamError::BufferUnderrun = error {
+        trace!(?direction, "Audio device underrun");
+        return;
+    }
+    if !lost.swap(true, Ordering::Relaxed) {
+        warn!(?direction, %error, "Audio stream failed");
+    }
+    stream_thread.unpark();
 }
 
 /// Returns the ID of the current system default device for `direction`.
@@ -236,5 +255,35 @@ mod tests {
             .recv_timeout(DEVICE_POLL_INTERVAL - Duration::from_millis(50))
             .expect("watcher exits without another poll interval");
         worker.join().expect("join worker");
+    }
+
+    // oracle: reference RustAudio/cpal@fd3b945bffca:src/host/wasapi/stream.rs any stream error ends the stream
+    #[test]
+    fn backend_specific_error_marks_the_stream_lost() {
+        let lost = AtomicBool::new(false);
+        let error = cpal::StreamError::BackendSpecific {
+            err: cpal::BackendSpecificError {
+                description: "`snd_pcm_poll_descriptors_revents` failed with -9".to_owned(),
+            },
+        };
+
+        stream_error(Direction::Output, error, &lost, &thread::current());
+
+        assert!(lost.load(Ordering::Relaxed));
+    }
+
+    // oracle: reference RustAudio/cpal@fd3b945bffca:src/host/alsa/mod.rs the stream recovers from an underrun
+    #[test]
+    fn buffer_underrun_keeps_the_stream() {
+        let lost = AtomicBool::new(false);
+
+        stream_error(
+            Direction::Output,
+            cpal::StreamError::BufferUnderrun,
+            &lost,
+            &thread::current(),
+        );
+
+        assert!(!lost.load(Ordering::Relaxed));
     }
 }

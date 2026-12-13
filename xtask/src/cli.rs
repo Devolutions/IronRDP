@@ -23,7 +23,9 @@ TASKS:
   check captures          Reject tracked packet capture files
   check test-settings --base <REV> --head <REV>
                           Prevent removal of protected Cargo test settings
-  check tests [--no-run]  Compile tests and, unless specified otherwise, run them
+  check tests [--no-run] [--group <GROUP>]
+                          Compile tests without running them, or run all tests / one group
+                          (GROUP: base | feature-variants)
   check typos             Check for typos in the codebase
   check features          Run every feature-matrix case sequentially
   check features --case <NAME>
@@ -35,6 +37,15 @@ TASKS:
   clean                   Clean workspace
   pr check-message [--event-file <PATH>]
                           Validate a pull request title and body from a GitHub event
+  release install         Install the tools release prepare needs (git-cliff, cargo-semver-checks)
+  release prepare [--pr-body <PATH>] [--no-semver-checks] [--breaking <CRATE>]...
+                          Bump the versions, requirements, lockfiles and changelogs of the
+                          crates changed since their last release, optionally writing the
+                          release PR description; --breaking forces a breaking release
+  release publish [--dry-run]
+                          Publish the releasable crates whose version is not on crates.io yet
+  release tag [--dry-run] Tag the published versions that have no tag on origin yet, and create
+                          their GitHub Releases
   release check-public-deps [--fix]
                           Require a breaking release for released crates whose public
                           dependencies take one, applying the bumps with --fix
@@ -81,6 +92,23 @@ pub enum ListFormat {
     GithubMatrix,
 }
 
+pub enum TestGroup {
+    Base,
+    FeatureVariants,
+}
+
+impl core::str::FromStr for TestGroup {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> anyhow::Result<Self> {
+        match value {
+            "base" => Ok(Self::Base),
+            "feature-variants" => Ok(Self::FeatureVariants),
+            other => anyhow::bail!("unknown test group: {other}"),
+        }
+    }
+}
+
 impl ListFormat {
     pub const DEFAULT: Self = Self::Human;
 }
@@ -113,6 +141,7 @@ pub enum Action {
     },
     CheckTests {
         no_run: bool,
+        group: Option<TestGroup>,
     },
     CheckTypos,
     CheckFeatures {
@@ -125,6 +154,18 @@ pub enum Action {
     Clean,
     PrCheckMessage {
         event_file: Option<std::path::PathBuf>,
+    },
+    ReleaseInstall,
+    ReleasePrepare {
+        pr_body: Option<std::path::PathBuf>,
+        semver_checks: bool,
+        breaking: Vec<String>,
+    },
+    ReleasePublish {
+        dry_run: bool,
+    },
+    ReleaseTag {
+        dry_run: bool,
     },
     ReleaseCheckPublicDeps {
         fix: bool,
@@ -207,6 +248,7 @@ pub fn parse_args() -> anyhow::Result<Args> {
                 },
                 Some("tests") => Action::CheckTests {
                     no_run: args.contains("--no-run"),
+                    group: args.opt_value_from_str("--group")?,
                 },
                 Some("typos") => Action::CheckTypos,
                 Some("features") => Action::CheckFeatures {
@@ -228,6 +270,18 @@ pub fn parse_args() -> anyhow::Result<Args> {
                 None => Action::ShowHelp,
             },
             Some("release") => match args.subcommand()?.as_deref() {
+                Some("install") => Action::ReleaseInstall,
+                Some("prepare") => Action::ReleasePrepare {
+                    pr_body: args.opt_value_from_str("--pr-body")?,
+                    semver_checks: !args.contains("--no-semver-checks"),
+                    breaking: args.values_from_str("--breaking")?,
+                },
+                Some("publish") => Action::ReleasePublish {
+                    dry_run: args.contains("--dry-run"),
+                },
+                Some("tag") => Action::ReleaseTag {
+                    dry_run: args.contains("--dry-run"),
+                },
                 Some("check-public-deps") => Action::ReleaseCheckPublicDeps {
                     fix: args.contains("--fix"),
                 },

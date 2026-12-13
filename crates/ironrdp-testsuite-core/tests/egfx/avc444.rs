@@ -3,13 +3,16 @@
 //! The views travel through a decoder that returns the planes it was given, so the tests check the
 //! view packing, the stream handling and the color conversion without H.264 quantization.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use ironrdp_core::encode_vec;
+use ironrdp_core::{MonotonicInstant, encode_vec};
 use ironrdp_dvc::{DvcMessage, DvcProcessor as _};
 use ironrdp_egfx::avc444::{Avc444Layout, Yuv444Frame};
 use ironrdp_egfx::client::GraphicsPipelineClient;
-use ironrdp_egfx::decode::{DecodedFrame, DecoderError, DecoderResult, H264Decoder, Yuv420Frame};
+use ironrdp_egfx::decode::{
+    DecodeStatus, DecodedFrame, DecodedPicture, DecoderError, DecoderResult, H264Decoder, Yuv420Frame,
+};
 use ironrdp_egfx::pdu::{Avc420Region, CapabilitiesAdvertisePdu, CapabilitySet, Encoding};
 use ironrdp_egfx::server::GraphicsPipelineServer;
 use ironrdp_pdu::geometry::ExclusiveRectangle;
@@ -67,6 +70,75 @@ impl H264Decoder for PlaneDecoder {
     }
 
     fn supports_yuv420(&self) -> bool {
+        true
+    }
+}
+
+/// What an [`AsyncPlaneDecoder`] holds: the views submitted and not returned yet, and those
+/// returned and not polled yet, oldest first.
+#[derive(Default)]
+struct AsyncPlaneState {
+    decoding: VecDeque<DecoderResult<Yuv420Frame>>,
+    returned: VecDeque<DecoderResult<DecodedPicture>>,
+}
+
+/// A handle on an [`AsyncPlaneDecoder`]'s pictures, which stay pending until the test returns them.
+#[derive(Clone, Default)]
+struct AsyncPlanes(Arc<Mutex<AsyncPlaneState>>);
+
+impl AsyncPlanes {
+    fn pending(&self) -> usize {
+        self.0.lock().unwrap().decoding.len()
+    }
+
+    /// Returns the oldest pending view as the planes it carries.
+    fn return_next(&self) {
+        let mut state = self.0.lock().unwrap();
+        let view = state.decoding.pop_front().expect("a pending view");
+        state.returned.push_back(view.map(DecodedPicture::from));
+    }
+
+    /// Returns the oldest pending view converted to RGBA, as a browser that converts it itself does.
+    fn return_next_as_rgba(&self) {
+        let mut state = self.0.lock().unwrap();
+        let view = state.decoding.pop_front().expect("a pending view");
+        state
+            .returned
+            .push_back(view.map(|view| DecodedPicture::from(view.to_rgba())));
+    }
+
+    fn fail_next(&self) {
+        let mut state = self.0.lock().unwrap();
+        let _view = state.decoding.pop_front().expect("a pending view");
+        state.returned.push_back(Err(DecoderError::msg("corrupt picture")));
+    }
+
+    fn return_all(&self) {
+        while 0 < self.pending() {
+            self.return_next();
+        }
+    }
+}
+
+/// A [`PlaneDecoder`] that returns its pictures later, through `poll_decoded`, as a browser's does.
+struct AsyncPlaneDecoder(AsyncPlanes);
+
+impl H264Decoder for AsyncPlaneDecoder {
+    fn decode(&mut self, _data: &[u8]) -> DecoderResult<DecodedFrame> {
+        Err(DecoderError::msg("this decoder only decodes asynchronously"))
+    }
+
+    fn submit(&mut self, data: &[u8]) -> DecoderResult<DecodeStatus> {
+        let view = PlaneDecoder.decode_yuv420(data);
+        self.0.0.lock().unwrap().decoding.push_back(view);
+        Ok(DecodeStatus::Pending)
+    }
+
+    fn poll_decoded(&mut self) -> Option<DecoderResult<DecodedPicture>> {
+        self.0.0.lock().unwrap().returned.pop_front()
+    }
+
+    fn submit_returns_yuv420(&self) -> bool {
         true
     }
 }
@@ -211,6 +283,12 @@ impl Session {
         Self::with_decoder(Box::new(PlaneDecoder))
     }
 
+    /// A session whose client decodes asynchronously, with the handle that returns its pictures.
+    fn asynchronous() -> (Self, AsyncPlanes) {
+        let planes = AsyncPlanes::default();
+        (Self::with_decoder(Box::new(AsyncPlaneDecoder(planes.clone()))), planes)
+    }
+
     fn with_decoder(decoder: Box<dyn H264Decoder>) -> Self {
         struct ServerSink;
         impl ironrdp_egfx::server::GraphicsPipelineHandler for ServerSink {
@@ -251,12 +329,30 @@ impl Session {
     fn flush(&mut self) {
         for message in self.server.drain_output() {
             let responses = self.client.process(0, &bytes(&message)).expect("client takes the PDU");
-            for response in responses {
-                self.server
-                    .process(0, &bytes(&response))
-                    .expect("server takes the response");
-            }
+            self.answer(responses);
         }
+        self.paint_output();
+    }
+
+    /// Has the client paint the pictures its decoder returned, as the session's poll does.
+    fn poll(&mut self) {
+        let responses = self
+            .client
+            .poll_decoded(MonotonicInstant::from_millis(0))
+            .expect("the held commands apply");
+        self.answer(responses);
+        self.paint_output();
+    }
+
+    fn answer(&mut self, responses: Vec<DvcMessage>) {
+        for response in responses {
+            self.server
+                .process(0, &bytes(&response))
+                .expect("server takes the response");
+        }
+    }
+
+    fn paint_output(&mut self) {
         let row_bytes = usize::from(WIDTH) * 4;
         for update in self.client.drain_output() {
             let width = usize::from(update.region.right - update.region.left) * 4;
@@ -862,6 +958,203 @@ fn a_decoder_without_yuv_planes_advertises_no_avc444() {
             ironrdp_egfx::pdu::CapabilityVersion::V8
         ]
     );
+}
+
+// ============================================================================
+// Asynchronous decoders
+// ============================================================================
+
+// oracle: mutant AVC444 sets dropped for a decoder whose submitted pictures are YUV planes
+#[test]
+fn the_client_negotiates_avc444_with_an_asynchronous_yuv_decoder() {
+    let (session, _) = Session::asynchronous();
+    assert!(
+        matches!(
+            session.client.negotiated_capabilities(),
+            Some(CapabilitySet::V10_7 { .. })
+        ),
+        "negotiated {:?}",
+        session.client.negotiated_capabilities()
+    );
+    assert!(session.client.codec_capabilities().avc444);
+    assert!(session.server.supports_avc444());
+}
+
+/// Both views go to the decoder as the update arrives; the update paints, and its frame is
+/// acknowledged, once both pictures are out.
+// oracle: spec MS-RDPEGFX §3.3.8.3.2
+// oracle: spec MS-RDPEGFX §2.2.2.13 (the client acknowledges a frame once its commands are decoded)
+#[rstest]
+#[case::avc444(Avc444Layout::V1)]
+#[case::avc444v2(Avc444Layout::V2)]
+fn views_decoded_asynchronously_recombine(#[case] layout: Avc444Layout) {
+    let (mut session, planes) = Session::asynchronous();
+    let original = checkerboard(0);
+    let picture = Yuv444Frame::from_rgba(&original, WIDTH, HEIGHT).expect("picture");
+    let (main, auxiliary) = picture.split(layout).expect("views");
+    let regions = [region(0, WIDTH)];
+    let untouched = session.canvas.clone();
+    let in_flight = session.server.frames_in_flight();
+
+    session.send(
+        layout,
+        Encoding::LUMA_AND_CHROMA,
+        (&main, &regions),
+        Some((&auxiliary, &regions)),
+    );
+    assert_eq!(planes.pending(), 2, "both views are submitted at once");
+    assert_eq!(session.canvas, untouched, "nothing paints before the pictures are out");
+    assert_eq!(session.server.frames_in_flight(), in_flight + 1);
+
+    planes.return_all();
+    session.poll();
+    let difference = max_difference(&session.canvas, &original);
+    assert!(difference <= TOLERANCE, "difference {difference}");
+    assert_eq!(session.server.frames_in_flight(), in_flight);
+}
+
+/// The main view alone does not paint: its auxiliary view completes the update first.
+// oracle: mutant painting an AVC444 update as soon as its main view is out
+#[test]
+fn an_update_waits_for_both_of_its_views() {
+    let layout = Avc444Layout::V2;
+    let (mut session, planes) = Session::asynchronous();
+    let original = checkerboard(0);
+    let (main, auxiliary) = Yuv444Frame::from_rgba(&original, WIDTH, HEIGHT)
+        .expect("picture")
+        .split(layout)
+        .expect("views");
+    let regions = [region(0, WIDTH)];
+    let untouched = session.canvas.clone();
+
+    session.send(
+        layout,
+        Encoding::LUMA_AND_CHROMA,
+        (&main, &regions),
+        Some((&auxiliary, &regions)),
+    );
+    planes.return_next();
+    session.poll();
+    assert_eq!(session.canvas, untouched);
+
+    planes.return_next();
+    session.poll();
+    assert!(max_difference(&session.canvas, &original) <= TOLERANCE);
+}
+
+/// A failed main view drops its whole update, the auxiliary view included, and the next
+/// update's views still pair with their own sub-streams.
+// oracle: mutant applying an auxiliary view whose main view failed
+// oracle: mutant pairing a later update's views with an earlier update's leftover picture
+#[rstest]
+#[case::avc444(Avc444Layout::V1)]
+#[case::avc444v2(Avc444Layout::V2)]
+fn a_failed_view_drops_its_update_and_the_next_one_paints(#[case] layout: Avc444Layout) {
+    let (mut session, planes) = Session::asynchronous();
+    let regions = [region(0, WIDTH)];
+    let untouched = session.canvas.clone();
+    let (main, auxiliary) = Yuv444Frame::from_rgba(&checkerboard(0), WIDTH, HEIGHT)
+        .expect("picture")
+        .split(layout)
+        .expect("views");
+    session.send(
+        layout,
+        Encoding::LUMA_AND_CHROMA,
+        (&main, &regions),
+        Some((&auxiliary, &regions)),
+    );
+    planes.fail_next();
+    planes.return_next();
+    session.poll();
+    assert_eq!(session.canvas, untouched);
+    assert_eq!(session.client.dropped_updates(), 1);
+
+    let second = checkerboard(1);
+    let (main, auxiliary) = Yuv444Frame::from_rgba(&second, WIDTH, HEIGHT)
+        .expect("picture")
+        .split(layout)
+        .expect("views");
+    session.send(
+        layout,
+        Encoding::LUMA_AND_CHROMA,
+        (&main, &regions),
+        Some((&auxiliary, &regions)),
+    );
+    planes.return_all();
+    session.poll();
+    assert!(max_difference(&session.canvas, &second) <= TOLERANCE);
+    assert_eq!(session.client.dropped_updates(), 1);
+}
+
+/// A browser that converts some pictures itself returns the main view as RGBA. It paints as
+/// returned, the 4:2:0 picture, and the auxiliary view's chroma is dropped, not the update.
+// oracle: mutant dropping an AVC444 update whose main view came back as RGBA
+#[test]
+fn a_main_view_returned_as_rgba_paints_as_returned() {
+    let layout = Avc444Layout::V1;
+    let (mut session, planes) = Session::asynchronous();
+    let original = checkerboard(0);
+    let (main, auxiliary) = Yuv444Frame::from_rgba(&original, WIDTH, HEIGHT)
+        .expect("picture")
+        .split(layout)
+        .expect("views");
+    let regions = [region(0, WIDTH)];
+
+    session.send(
+        layout,
+        Encoding::LUMA_AND_CHROMA,
+        (&main, &regions),
+        Some((&auxiliary, &regions)),
+    );
+    planes.return_next_as_rgba();
+    planes.return_next();
+    session.poll();
+
+    let padded = main.to_rgba();
+    let padded_row = usize::try_from(padded.width()).expect("width") * 4;
+    let row = usize::from(WIDTH) * 4;
+    let expected: Vec<u8> = padded
+        .data()
+        .chunks_exact(padded_row)
+        .take(usize::from(HEIGHT))
+        .flat_map(|pixels| pixels[..row].iter().copied())
+        .collect();
+    assert_eq!(session.canvas, expected);
+    assert!(max_difference(&session.canvas, &original) > 50, "the chroma is 4:2:0");
+    assert_eq!(session.client.dropped_updates(), 0);
+}
+
+/// A later frame waits behind an AVC444 update whose views are still decoding, so it paints
+/// over the update rather than under it.
+// oracle: mutant painting commands that follow an AVC444 update before its views are out
+#[test]
+fn a_later_frame_paints_after_the_views_before_it() {
+    let layout = Avc444Layout::V2;
+    let (mut session, planes) = Session::asynchronous();
+    let (main, auxiliary) = Yuv444Frame::from_rgba(&checkerboard(0), WIDTH, HEIGHT)
+        .expect("picture")
+        .split(layout)
+        .expect("views");
+    let regions = [region(0, WIDTH)];
+    let untouched = session.canvas.clone();
+    session.send(
+        layout,
+        Encoding::LUMA_AND_CHROMA,
+        (&main, &regions),
+        Some((&auxiliary, &regions)),
+    );
+
+    let surface_id = session.surface_id;
+    session
+        .server
+        .send_uncompressed_frame(surface_id, &gray(90), WIDTH, HEIGHT, 0)
+        .expect("the server sends the frame");
+    session.flush();
+    assert_eq!(session.canvas, untouched);
+
+    planes.return_all();
+    session.poll();
+    assert_eq!(session.canvas, gray(90));
 }
 
 // oracle: mutant the pipeline allocates a picture per decode, or hands both AVC444 views one buffer

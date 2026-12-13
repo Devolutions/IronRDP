@@ -344,10 +344,21 @@ pub fn tests_compile(sh: &Shell) -> anyhow::Result<()> {
 }
 
 pub fn tests_run(sh: &Shell) -> anyhow::Result<()> {
-    let _s = Section::new("TESTS-RUN");
+    tests_run_base(sh)?;
+    tests_run_feature_variants(sh)
+}
+
+pub fn tests_run_base(sh: &Shell) -> anyhow::Result<()> {
+    let _s = Section::new("TESTS-RUN-BASE");
     // Run ActiveX separately so Cargo does not enable its Remote Guard dependency features in the feature-off testsuites.
     cmd!(sh, "{CARGO} test --workspace --exclude ironrdp-activex --locked").run()?;
     cmd!(sh, "{CARGO} test -p ironrdp-activex --locked").run()?;
+    println!("All good!");
+    Ok(())
+}
+
+pub fn tests_run_feature_variants(sh: &Shell) -> anyhow::Result<()> {
+    let _s = Section::new("TESTS-RUN-FEATURE-VARIANTS");
     cmd!(sh, "{CARGO} test --locked -p ffi --lib").run()?;
     cmd!(
         sh,
