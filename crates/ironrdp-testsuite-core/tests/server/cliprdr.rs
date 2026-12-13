@@ -278,7 +278,7 @@ async fn a_clipboard_message_over_the_backend_limit_ends_the_session() {
 // oracle: mutant the clipboard channel bounding its messages below the limit its backend asks for, or with none asked.
 #[rstest]
 #[case::at_the_limit(Some(1024), 1024)]
-#[case::without_a_limit(None, 64 << 20)]
+#[case::without_a_limit(None, u32::MAX)]
 #[tokio::test]
 async fn a_clipboard_message_within_the_backend_limit_keeps_the_session(
     #[case] limit: Option<usize>,
