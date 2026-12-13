@@ -904,10 +904,10 @@ impl_as_any!(RdpsndServer);
 /// The largest message reassembled from a client.
 ///
 /// Its formats, confirmations and training replies are a few kilobytes in practice.
-/// The 16-bit `BodySize` of the RDPSND PDU header ([MS-RDPEA] 2.2.1) keeps each to 65,539 bytes, about a quarter of
-/// the limit.
+/// The 16-bit `BodySize` of the MS-RDPEA [2.2.1] RDPSND PDU Header (SNDPROLOG) keeps each to 65,539 bytes, about a
+/// quarter of the limit.
 ///
-/// [MS-RDPEA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/bea2d5cf-e3b9-4419-92e5-0e074ff9bc5b
+/// [2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/863d154b-dbe0-4781-979d-fa48daed721e
 const MAX_MESSAGE_SIZE: usize = 256 * 1024;
 
 impl SvcProcessor for RdpsndServer {

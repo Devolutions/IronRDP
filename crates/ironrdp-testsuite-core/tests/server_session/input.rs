@@ -282,10 +282,3 @@ fn closing_advanced_input_returns_the_mouse_to_core_input() {
 fn advanced_input_bounds_inbound_dvc_messages() {
     assert_eq!(AInputHandler::new().max_message_size(), Some(4 * 1024));
 }
-
-// oracle: mutant leaving DisplayControlServer without a 64 KiB DVC message size bound.
-#[test]
-fn display_control_bounds_inbound_dvc_messages() {
-    let server = DisplayControlServer::new(DisplayControlCapabilities::single_monitor());
-    assert_eq!(server.max_message_size(), Some(64 * 1024));
-}

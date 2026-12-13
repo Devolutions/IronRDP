@@ -478,6 +478,13 @@ fn server_hands_over_each_received_layout_once_in_order() {
     assert!(server.take_monitor_layouts().is_empty());
 }
 
+// oracle: mutant leaving DisplayControlServer without a 64 KiB DVC message size bound.
+#[test]
+fn display_control_bounds_inbound_dvc_messages() {
+    let server = DisplayControlServer::new(pdu::DisplayControlCapabilities::single_monitor());
+    assert_eq!(server.max_message_size(), Some(64 * 1024));
+}
+
 #[test]
 fn client_reopened_by_the_server_waits_for_new_caps() {
     use ironrdp_core::encode_vec;
