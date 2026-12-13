@@ -13,7 +13,8 @@ use crate::{CertificateValidation, CertificateValidationCallback};
 /// A callback augments strict platform-root and server-name validation.
 /// Combining a callback with the dangerous policy is rejected because the callback would never observe a validation failure.
 ///
-/// The crypto provider is the process-level default if one is installed, otherwise the one this crate's `rustls-aws-lc-rs` or `rustls-ring` feature names.
+/// The crypto provider is the process-level default if one is installed, otherwise the one this crate's features name:
+/// aws-lc-rs with `rustls-aws-lc-rs` (including when both provider features are on), ring with `rustls-ring` alone.
 /// That provider is passed to rustls explicitly and is not installed as the process-level default.
 /// Without either feature, rustls selects the provider from its own enabled provider features and installs it as the process-level default.
 ///
@@ -66,6 +67,8 @@ fn feature_crypto_provider() -> Arc<CryptoProvider> {
 /// Without a provider feature (`rustls-no-provider`, or `rustls-verifier` alone), rustls picks the provider from its own crate features
 /// and installs it as the process default, as `ClientConfig::builder()` always did for this crate.
 /// rustls offers no other public API for that choice: `CryptoProvider::get_default_or_install_from_crate_features` is crate-private.
+/// If a rustls release removes `ClientConfig::builder` without a public replacement, this branch must instead fail with an error asking
+/// for a provider feature or a process-level default, and `ironrdp-rdpeudp-tokio` must forward its provider features to this crate.
 #[cfg(not(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring")))]
 #[expect(
     deprecated,

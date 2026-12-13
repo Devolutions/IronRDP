@@ -710,6 +710,27 @@ mod tests {
     }
 
     // oracle: spec MS-RDPEUDP2 §3.1.3
+    /// Installs ring as the process-level default, which the client configuration takes, and returns it for the server configuration.
+    ///
+    /// Both tunnel tests call this, so the install may already have happened.
+    #[cfg(feature = "rustls-ring")]
+    fn install_ring_default() -> tokio_rustls::rustls::crypto::CryptoProvider {
+        use tokio_rustls::rustls::crypto::CryptoProvider;
+
+        #[expect(deprecated, reason = "the tunnel tests exercise the `rustls-ring` feature")]
+        let provider = tokio_rustls::rustls::crypto::ring::default_provider();
+        let _ = provider.clone().install_default();
+        assert_eq!(
+            format!(
+                "{:?}",
+                CryptoProvider::get_default().expect("process default").secure_random
+            ),
+            format!("{:?}", provider.secure_random),
+            "the process-level default is ring"
+        );
+        provider
+    }
+
     #[cfg(feature = "rustls-ring")]
     #[tokio::test]
     async fn establishes_an_rdpeudp2_tunnel_over_the_selected_ice_path() {
@@ -719,20 +740,7 @@ mod tests {
         use ironrdp_pdu::rdp::multitransport::{MultitransportRequestPdu, RequestedProtocol};
         use tokio_rustls::rustls;
 
-        #[expect(deprecated, reason = "this test exercises the `rustls-ring` feature")]
-        let provider = rustls::crypto::ring::default_provider();
-        // The client configuration takes the process default. Another test may have installed ring already.
-        let _ = provider.clone().install_default();
-        assert_eq!(
-            format!(
-                "{:?}",
-                rustls::crypto::CryptoProvider::get_default()
-                    .expect("process default")
-                    .secure_random
-            ),
-            format!("{:?}", provider.secure_random),
-            "the client configuration takes ring"
-        );
+        let provider = install_ring_default();
         let certified_key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("certificate");
         let certificate = rustls::pki_types::CertificateDer::from(certified_key.cert.der().to_vec());
         let key =
@@ -883,20 +891,7 @@ mod tests {
         .await?;
 
         let scenario = async {
-            #[expect(deprecated, reason = "this test exercises the `rustls-ring` feature")]
-            let provider = rustls::crypto::ring::default_provider();
-            // The client configuration takes the process default. Another test may have installed ring already.
-            let _ = provider.clone().install_default();
-            assert_eq!(
-                format!(
-                    "{:?}",
-                    rustls::crypto::CryptoProvider::get_default()
-                        .expect("process default")
-                        .secure_random
-                ),
-                format!("{:?}", provider.secure_random),
-                "the client configuration takes ring"
-            );
+            let provider = install_ring_default();
             let certified_key = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
             let certificate = rustls::pki_types::CertificateDer::from(certified_key.cert.der().to_vec());
             let key = rustls::pki_types::PrivateKeyDer::try_from(certified_key.signing_key.serialize_der())?;

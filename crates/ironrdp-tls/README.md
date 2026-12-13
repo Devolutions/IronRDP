@@ -32,7 +32,8 @@ crates are not forced onto a specific one:
 
 - `rustls` or `rustls-aws-lc-rs`: the aws-lc-rs provider. `rustls` is an alias for
   `rustls-aws-lc-rs`, so the default backend is unchanged.
-- `rustls-ring`: the ring provider.
+- `rustls-ring`: the ring provider. When both `rustls-aws-lc-rs` and `rustls-ring` are
+  enabled, aws-lc-rs is used.
 - `rustls-no-provider`: no provider is bundled. The downstream must install a rustls
   `CryptoProvider` as the process default before opening a connection, otherwise
   building the client configuration panics. Use this to plug in a custom or pure-Rust

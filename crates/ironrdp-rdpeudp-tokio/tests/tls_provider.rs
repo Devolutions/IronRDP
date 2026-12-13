@@ -33,6 +33,9 @@ fn client_config_takes_the_provider_rustls_features_enable() {
     #[expect(deprecated, reason = "the provider `rustls-ring` enables on rustls")]
     let ring = ring::default_provider();
     assert_eq!(random_source(config.crypto_provider()), random_source(&ring));
+    // oracle: rustls 0.23.49 source, `CryptoProvider::get_default_or_install_from_crate_features` (src/crypto/mod.rs),
+    // which `ClientConfig::builder` calls: it installs the provider it picks from rustls' crate features as the
+    // process-level default.
     assert!(
         Arc::ptr_eq(
             config.crypto_provider(),

@@ -286,6 +286,11 @@ pub fn tests_compile(sh: &Shell) -> anyhow::Result<()> {
     .run()?;
     cmd!(
         sh,
+        "{CARGO} test -p ironrdp-tls --test rustls_provider --features rustls-ring --locked --no-run"
+    )
+    .run()?;
+    cmd!(
+        sh,
         "{CARGO} test -p ironrdp-server --test tls_provider --no-default-features --features helper,rustls-ring --locked --no-run"
     )
     .run()?;
@@ -373,6 +378,11 @@ pub fn tests_run_feature_variants(sh: &Shell) -> anyhow::Result<()> {
     cmd!(
         sh,
         "{CARGO} test -p ironrdp-server --test tls_provider --features helper,rustls-ring --locked"
+    )
+    .run()?;
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-tls --test rustls_provider --features rustls-ring --locked"
     )
     .run()?;
     cmd!(
