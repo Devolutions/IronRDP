@@ -719,13 +719,18 @@ mod tests {
         use ironrdp_pdu::rdp::multitransport::{MultitransportRequestPdu, RequestedProtocol};
         use tokio_rustls::rustls;
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        #[expect(deprecated, reason = "this test exercises the `rustls-ring` feature")]
+        let provider = rustls::crypto::ring::default_provider();
+        // The client configuration takes the process default.
+        let _ = provider.clone().install_default();
         let certified_key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("certificate");
         let certificate = rustls::pki_types::CertificateDer::from(certified_key.cert.der().to_vec());
         let key =
             rustls::pki_types::PrivateKeyDer::try_from(certified_key.signing_key.serialize_der()).expect("private key");
         let tls_config = Arc::new(
-            rustls::ServerConfig::builder()
+            rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()
+                .expect("default protocol versions")
                 .with_no_client_auth()
                 .with_single_cert(vec![certificate], key)
                 .expect("server TLS config"),
@@ -868,12 +873,16 @@ mod tests {
         .await?;
 
         let scenario = async {
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            #[expect(deprecated, reason = "this test exercises the `rustls-ring` feature")]
+            let provider = rustls::crypto::ring::default_provider();
+            // The client configuration takes the process default.
+            let _ = provider.clone().install_default();
             let certified_key = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
             let certificate = rustls::pki_types::CertificateDer::from(certified_key.cert.der().to_vec());
             let key = rustls::pki_types::PrivateKeyDer::try_from(certified_key.signing_key.serialize_der())?;
             let tls_config = Arc::new(
-                rustls::ServerConfig::builder()
+                rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+                    .with_safe_default_protocol_versions()?
                     .with_no_client_auth()
                     .with_single_cert(vec![certificate], key)?,
             );

@@ -29,7 +29,10 @@ fn test_tls_server_config() -> Arc<tokio_rustls::rustls::ServerConfig> {
     let key_der = tokio_rustls::rustls::pki_types::PrivateKeyDer::try_from(cert.signing_key.serialize_der())
         .expect("serialize key");
 
-    let config = tokio_rustls::rustls::ServerConfig::builder()
+    let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+    let config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("default protocol versions")
         .with_no_client_auth()
         .with_single_cert(vec![cert_der], key_der)
         .expect("server config");
