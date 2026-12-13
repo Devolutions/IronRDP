@@ -20,8 +20,7 @@ use ironrdp_pdu::mcs::{DisconnectProviderUltimatum, DisconnectReason, SendDataIn
 use ironrdp_pdu::rdp::vc::{ChannelControlFlags, ChannelPduHeader};
 use ironrdp_pdu::x224::X224;
 use ironrdp_server::{
-    CliprdrServerFactory, RdpServer, ServerError, ServerEvent, ServerEventSender, ServerResult,
-    drive_static_channel_events,
+    CliprdrServerFactory, RdpServer, ServerEvent, ServerEventSender, ServerResult, drive_static_channel_events,
 };
 use ironrdp_svc::{StaticChannelSet, StaticVirtualChannel, SvcProcessor as _, make_channel_definition};
 use ironrdp_tokio::TokioFramed;
@@ -36,8 +35,9 @@ use crate::svc::EXCEEDS_MAX_SIZE;
 
 const CLIPBOARD_CHANNEL_ID: u16 = 1004;
 
+/// A backend that ignores every clipboard event and asks for the given message limit.
 #[derive(Debug)]
-struct SilentBackend;
+struct SilentBackend(Option<usize>);
 
 impl_as_any!(SilentBackend);
 
@@ -60,6 +60,10 @@ impl CliprdrBackend for SilentBackend {
     fn on_file_contents_response(&mut self, _: FileContentsResponse<'_>) {}
     fn on_lock(&mut self, _: LockDataId) {}
     fn on_unlock(&mut self, _: LockDataId) {}
+
+    fn max_message_size(&self) -> Option<usize> {
+        self.0
+    }
 }
 
 fn server() -> RdpServer {
@@ -110,7 +114,7 @@ fn count_frames(bytes: &[u8]) -> usize {
 // oracle: mutant writing or mutating CLIPRDR state when a guarded clipboard offer is invalidated behind an earlier event.
 #[tokio::test]
 async fn invalidated_clipboard_offer_is_discarded_after_preceding_event() {
-    let mut cliprdr = CliprdrServer::new(Box::new(SilentBackend));
+    let mut cliprdr = CliprdrServer::new(Box::new(SilentBackend(None)));
     cliprdr.start().unwrap();
     let client_caps = ClipboardPdu::Capabilities(Capabilities::new(
         ClipboardProtocolVersion::V2,
@@ -179,7 +183,7 @@ struct LimitedClipboard(Option<usize>);
 
 impl CliprdrBackendFactory for LimitedClipboard {
     fn build_cliprdr_backend(&self) -> Box<dyn CliprdrBackend> {
-        Box::new(SilentBackend)
+        Box::new(SilentBackend(self.0))
     }
 }
 
@@ -187,13 +191,9 @@ impl ServerEventSender for LimitedClipboard {
     fn set_sender(&mut self, _: mpsc::UnboundedSender<ServerEvent>) {}
 }
 
-impl CliprdrServerFactory for LimitedClipboard {
-    fn max_message_size(&self) -> Option<usize> {
-        self.0
-    }
-}
+impl CliprdrServerFactory for LimitedClipboard {}
 
-/// How a session ends on a server whose clipboard factory asks for `limit`, when the client starts a clipboard message
+/// How a session ends on a server whose clipboard backend asks for `limit`, when the client starts a clipboard message
 /// of `declared` bytes and then disconnects.
 async fn session_after_clipboard_message_start(limit: Option<usize>, declared: u32) -> ServerResult<()> {
     let mut server = RdpServer::builder()
@@ -206,7 +206,7 @@ async fn session_after_clipboard_message_start(limit: Option<usize>, declared: u
     let (client, server_stream) = tokio::io::duplex(65536);
     let client = async move {
         let mut client = TokioFramed::new(client);
-        let clipboard = StaticVirtualChannel::new(CliprdrClient::new(Box::new(SilentBackend)));
+        let clipboard = StaticVirtualChannel::new(CliprdrClient::new(Box::new(SilentBackend(None))));
         let activation = super::activation::play_client_with_network(
             &mut client,
             false,
@@ -248,42 +248,39 @@ async fn session_after_clipboard_message_start(limit: Option<usize>, declared: u
     result
 }
 
-/// The reason of the first invalid `length` field in the source chain of `error`.
-fn length_error(error: &ServerError) -> Option<&'static str> {
-    let error: &dyn core::error::Error = error;
-    let chain = core::iter::successors(Some(error), |error| error.source());
-    chain
-        .filter_map(|error| error.downcast_ref::<DecodeError>())
-        .find_map(|error| match error.kind() {
-            DecodeErrorKind::InvalidField {
-                field: "length",
-                reason,
-                ..
-            } => Some(*reason),
-            _ => None,
-        })
-}
-
-// oracle: mutant the server not giving the clipboard channel the message limit its factory asks for.
+// oracle: mutant the clipboard channel not reporting the message limit its backend asks for.
 #[tokio::test]
-async fn a_clipboard_message_over_the_factory_limit_ends_the_session() {
+async fn a_clipboard_message_over_the_backend_limit_ends_the_session() {
     let error = session_after_clipboard_message_start(Some(1024), 1025)
         .await
         .expect_err("the session went on");
 
     assert_eq!(
-        length_error(&error),
+        // The reason of the first invalid `length` field in the error's source chain.
+        {
+            let error: &dyn core::error::Error = &error;
+            core::iter::successors(Some(error), |error| error.source())
+                .filter_map(|error| error.downcast_ref::<DecodeError>())
+                .find_map(|error| match error.kind() {
+                    DecodeErrorKind::InvalidField {
+                        field: "length",
+                        reason,
+                        ..
+                    } => Some(*reason),
+                    _ => None,
+                })
+        },
         Some(EXCEEDS_MAX_SIZE),
         "the session ended for another reason: {error:?}"
     );
 }
 
-// oracle: mutant the server bounding the clipboard channel below the limit its factory asks for, or with none asked.
+// oracle: mutant the clipboard channel bounding its messages below the limit its backend asks for, or with none asked.
 #[rstest]
 #[case::at_the_limit(Some(1024), 1024)]
 #[case::without_a_limit(None, 64 << 20)]
 #[tokio::test]
-async fn a_clipboard_message_within_the_factory_limit_keeps_the_session(
+async fn a_clipboard_message_within_the_backend_limit_keeps_the_session(
     #[case] limit: Option<usize>,
     #[case] declared: u32,
 ) {

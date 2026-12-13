@@ -3546,10 +3546,7 @@ impl RdpServer {
         if let Some(cliprdr_factory) = self.cliprdr_factory.as_deref() {
             let backend = cliprdr_factory.build_cliprdr_backend();
 
-            let mut cliprdr = CliprdrServer::new(backend);
-            if let Some(limit) = cliprdr_factory.max_message_size() {
-                cliprdr = cliprdr.with_max_message_size(limit);
-            }
+            let cliprdr = CliprdrServer::new(backend);
 
             acceptor.attach_static_channel(cliprdr);
         }

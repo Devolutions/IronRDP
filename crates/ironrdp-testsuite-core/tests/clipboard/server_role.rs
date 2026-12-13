@@ -74,19 +74,3 @@ fn server_rejects_operations_before_format_list() {
     let result = server.initiate_paste(ClipboardFormatId::new(13));
     assert!(result.is_err(), "initiate_paste should fail in Initialization state");
 }
-
-// oracle: mutant `with_max_message_size` not setting the limit the static channel reads from its processor
-#[test]
-fn a_clipboard_channel_reports_the_message_limit_it_was_given() {
-    let server = CliprdrServer::new(Box::new(TestBackend)).with_max_message_size(1024);
-
-    assert_eq!(server.max_message_size(), Some(1024));
-}
-
-// oracle: mutant bounding the messages of a clipboard channel that was given no limit
-#[test]
-fn a_clipboard_channel_has_no_message_limit_by_default() {
-    let server = CliprdrServer::new(Box::new(TestBackend));
-
-    assert_eq!(server.max_message_size(), None);
-}
