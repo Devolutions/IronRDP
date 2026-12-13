@@ -1069,9 +1069,7 @@ fn multitransport_lossy_request_needs_client_support_for_lossy() {
 ///
 /// [2.2.1.3.6]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a8029f8e-01e1-4f19-af67-bcad5bdef624
 fn accept(monitors: Option<Vec<Monitor>>) -> Acceptor {
-    let mut client_blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
-    client_blocks.network = None;
-    client_blocks.monitor = monitors.map(|monitors| ClientMonitorData { monitors });
+    let client_blocks = client_blocks_with_monitors(monitors);
     let mut acceptor = multitransport_acceptor(None);
 
     let (user_channel_id, io_channel_id, ..) = drive_to_secure_settings_exchange(&mut acceptor, client_blocks);
@@ -1161,10 +1159,17 @@ fn finish_finalization(sequence: &mut impl Sequence, user_channel_id: u16, io_ch
 
 /// Returns the monitors the acceptor hands back in its result after [`accept`] with `monitors`.
 fn client_monitors_after_accepting(monitors: Option<Vec<Monitor>>) -> Vec<Monitor> {
+    accepted(client_blocks_with_monitors(monitors), &CLIENT_INFO_PDU_BUFFER)
+        .1
+        .client_monitors
+}
+
+/// The client's GCC blocks with no optional ones but `monitors` as its Client Monitor Data. `None` leaves the block out.
+fn client_blocks_with_monitors(monitors: Option<Vec<Monitor>>) -> ironrdp_pdu::gcc::ClientGccBlocks {
     let mut client_blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
     client_blocks.network = None;
     client_blocks.monitor = monitors.map(|monitors| ClientMonitorData { monitors });
-    accepted(client_blocks, &CLIENT_INFO_PDU_BUFFER).1.client_monitors
+    client_blocks
 }
 
 /// The client's monitors reach `AcceptorResult::client_monitors` as sent,
@@ -1245,11 +1250,7 @@ fn client_blocks_with_monitor_counts(
         bottom: 799,
         flags: MonitorFlags::empty(),
     };
-    let mut client_blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
-    client_blocks.network = None;
-    client_blocks.monitor = monitors.map(|count| ClientMonitorData {
-        monitors: vec![monitor; count],
-    });
+    let mut client_blocks = client_blocks_with_monitors(monitors.map(|count| vec![monitor; count]));
     client_blocks.monitor_extended = extended.map(|count| ClientMonitorExtendedData {
         extended_monitors_info: monitors_ex(count),
     });

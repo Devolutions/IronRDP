@@ -283,7 +283,8 @@ where
     let mut blocks = client_blocks(None);
     blocks.message_channel = Some(ClientMessageChannelData);
     add_early_capability_flags(&mut blocks, ClientEarlyCapabilityFlags::SUPPORT_HEART_BEAT_PDU);
-    play_client_with_blocks(framed, blocks).await
+    start_client_connection_request(framed).await;
+    play_client_after_connection_request_with_blocks(framed, true, &[], None, blocks).await
 }
 
 /// Like [`play_client_with_network`], for a client that sets RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL in its Client Core
@@ -299,20 +300,12 @@ where
 {
     let mut blocks = client_blocks(Some(client_network_data));
     add_early_capability_flags(&mut blocks, ClientEarlyCapabilityFlags::SUPPORT_DYN_VC_GFX_PROTOCOL);
-    play_client_with_blocks(framed, blocks).await
-}
-
-/// Plays a client that sends `blocks` as its GCC Conference Create Request, at [`CLIENT_SIZE`].
-pub(super) async fn play_client_with_blocks<S>(framed: &mut TokioFramed<S>, blocks: ClientGccBlocks) -> ClientActivation
-where
-    S: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static,
-{
     start_client_connection_request(framed).await;
     play_client_after_connection_request_with_blocks(framed, true, &[], None, blocks).await
 }
 
 /// The client's GCC blocks with no optional ones but `network`.
-pub(super) fn client_blocks(network: Option<ClientNetworkData>) -> ClientGccBlocks {
+fn client_blocks(network: Option<ClientNetworkData>) -> ClientGccBlocks {
     let mut blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
     blocks.network = network;
     blocks
