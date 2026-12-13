@@ -1261,9 +1261,10 @@ fn client_blocks_with_monitor_counts(
 /// is, and none when it is not.
 ///
 /// [2.2.1.3.10]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/dfaf8842-c20c-4626-bd3b-8b7d0463bc0f
-// oracle: spec MS-RDPBCGR §2.2.1.3.10
 #[rstest::rstest]
+// oracle: spec MS-RDPBCGR §2.2.1.3.10
 #[case::one_entry_per_monitor(Some(2), Some(2), 2)]
+// oracle: mutant reporting entries the client did not send, or sent with another count than its monitors
 #[case::no_extended_data(Some(2), None, 0)]
 #[case::fewer_entries_than_monitors(Some(2), Some(1), 0)]
 #[case::more_entries_than_monitors(Some(1), Some(2), 0)]
@@ -1282,7 +1283,7 @@ fn client_monitors_ex_are_reported_only_with_one_entry_per_monitor(
 /// acceptor hands back the Client Monitor Extended Data the client sent the first time.
 ///
 /// [1.3.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/dfc234ce-481a-4674-9a5d-2a7bafb14432
-// oracle: spec MS-RDPBCGR §1.3.1.3
+// oracle: mutant dropping the Client Monitor Extended Data on reactivation
 #[test]
 fn client_monitors_ex_survive_reactivation() {
     let client_blocks = client_blocks_with_monitor_counts(Some(2), Some(2));

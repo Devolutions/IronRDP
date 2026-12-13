@@ -517,6 +517,9 @@ pub struct AcceptorResult {
     /// [2.2.1.3.10] Client Monitor Extended Data (TS_UD_CS_MONITOR_EX):
     /// physical size, orientation and scale factors, one entry for each
     /// monitor of `client_monitors`, in the same order.
+    /// The entries are as the client sent them: the ranges outside which
+    /// [2.2.1.3.10.1] Monitor Attributes (TS_MONITOR_ATTRIBUTES) says a field
+    /// is ignored are for the consumer to apply.
     ///
     /// Empty when the client did not send the block, or sent it with another
     /// monitor count than its Client Monitor Data.
@@ -524,6 +527,7 @@ pub struct AcceptorResult {
     /// INVARIANT: `client_monitors_ex.is_empty() || client_monitors_ex.len() == client_monitors.len()`
     ///
     /// [2.2.1.3.10]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/dfaf8842-c20c-4626-bd3b-8b7d0463bc0f
+    /// [2.2.1.3.10.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/8fb3a83c-f3e2-4a81-8824-8173af03b6bc
     pub client_monitors_ex: Vec<gcc::ExtendedMonitorInfo>,
     /// Multitransport (MS-RDPEMT) capability flags announced by the client in
     /// its GCC `MultiTransportChannelData` block (section 2.2.1.3.8).
