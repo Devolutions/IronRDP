@@ -1374,21 +1374,24 @@ mod tests {
 
     // oracle: regression #2219
     #[test]
-    fn credentials_and_password_cookies_wipe_on_drop() {
-        fn wiped<T: zeroize::ZeroizeOnDrop>() {}
-        wiped::<Credentials>();
-        wiped::<PasswordCookie>();
-    }
+    fn credentials_and_password_cookies_zeroize() {
+        wiped_on_drop::<Credentials>();
+        wiped_on_drop::<PasswordCookie>();
 
-    // oracle: regression #2219
-    #[test]
-    fn zeroizing_credentials_empties_the_password() {
-        let mut c = Credentials {
+        let mut credentials = Credentials {
             username: "user".to_owned(),
             password: "secret".to_owned(),
             domain: Some("domain".to_owned()),
         };
-        c.zeroize();
-        assert!(c.password.is_empty());
+        credentials.zeroize();
+        assert!(credentials.password.is_empty());
+
+        let mut cookie = PasswordCookie(vec![0x5a; 16]);
+        cookie.zeroize();
+        assert!(cookie.0.is_empty());
+
+        return;
+
+        fn wiped_on_drop<T: zeroize::ZeroizeOnDrop>() {}
     }
 }
