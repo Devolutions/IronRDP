@@ -119,7 +119,9 @@ async fn silent_client_is_dropped_after_the_builders_negotiation_timeout(#[case]
     assert_dropped_at(timeout, silent_client_drop_time(server).await);
 }
 
-/// The server's private `CANDIDATE_NEGOTIATION_TIMEOUT`, which bounds a connection negotiating while a session is live.
+/// The server's private `CANDIDATE_NEGOTIATION_TIMEOUT`, which bounds a connection negotiating while a session is live;
+/// change both together. The test asserts that the candidate is dropped within one second after this, so any change to
+/// either value fails it instead of passing silently.
 const CANDIDATE_BUDGET: Duration = Duration::from_secs(10);
 
 /// Hands [`RdpServer::serve`] the streams sent to it.
@@ -135,8 +137,10 @@ impl ConnectionSource for QueuedConnections {
     }
 }
 
-/// A connection negotiating while a session is live keeps its own bound, whatever the builder's timeout is.
+/// A connection negotiating while a session is live keeps its own bound, whatever the builder's timeout is, and its
+/// drop leaves the live session untouched.
 // oracle: mutant applying the builder's timeout to a candidate (the drop lands at that timeout)
+// oracle: mutant ending the live session with the dropped candidate (`serve` returns, or its stream closes)
 #[rstest]
 #[case::shorter_than_the_candidate_budget(Duration::from_secs(5))]
 #[case::longer_than_the_candidate_budget(Duration::from_secs(90))]
@@ -177,6 +181,13 @@ async fn silent_candidate_is_dropped_after_its_own_budget(#[case] timeout: Durat
                 .expect("read on the dropped candidate");
             assert_eq!(read, 0, "a silent candidate is closed without an answer");
             assert_dropped_at(CANDIDATE_BUDGET, start.elapsed());
+
+            // Longer than the server's 750 ms handoff and eviction graces, so a session the drop ended is gone by now.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(!serving.is_finished(), "serve returned when the candidate was dropped");
+            let mut probe = [0u8; 1];
+            let read = tokio::time::timeout(Duration::ZERO, session.get_inner_mut().0.read(&mut probe)).await;
+            assert!(read.is_err(), "the live session's stream closed or answered: {read:?}");
 
             serving.abort();
         })

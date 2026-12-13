@@ -2790,6 +2790,9 @@ const FINAL_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Up to [`MAX_CONCURRENT_CANDIDATES`] candidates negotiate at once, so a
 /// candidate that stalls its handshake holds one slot for this long, not the
 /// whole server.
+///
+/// `tests/server/negotiation_timeout.rs` in `ironrdp-testsuite-core` pins this
+/// value; change both together.
 const CANDIDATE_NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How many candidates `run()`'s race negotiates at once under
