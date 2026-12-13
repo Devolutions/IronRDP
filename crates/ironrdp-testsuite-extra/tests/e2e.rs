@@ -148,6 +148,46 @@ async fn server_handle_shutdown_during_a_session_also_stops_the_listener() {
         .expect("one shutdown must disconnect the client and stop the listener");
 }
 
+// oracle: mutant serve going on to the connection that took the session over after a shutdown
+#[tokio::test]
+async fn server_handle_shutdown_drops_a_connection_that_takes_the_session_over() {
+    // Hybrid security defaults to ConnectionPolicy::Preempt.
+    let (mut server, _display_tx) = hybrid_server();
+    let handle = server.handle().clone();
+
+    let local = tokio::task::LocalSet::new();
+    let test = Box::pin(local.run_until(async move {
+        let server_task = tokio::task::spawn_local(async move { server.run().await });
+        let addr = handle.local_addr().await.unwrap().unwrap();
+        let (mut first, _) = connect_client(addr, |client_addr| {
+            connector::ClientConnector::new(hybrid_client_config(), client_addr)
+        })
+        .await;
+
+        // The session reads the shutdown and ends its side, then waits for this client to close, which it does not.
+        handle.shutdown("stop serving").unwrap();
+        while first.read_pdu().await.is_ok() {}
+
+        // A client that authenticates meanwhile takes the session over, and is dropped with it.
+        let second = connect_client_with(
+            addr,
+            |client_addr| connector::ClientConnector::new(hybrid_client_config(), client_addr),
+            |stream| stream,
+        )
+        .await;
+        assert!(
+            second.is_err(),
+            "the connection that took the session over must not get a session of its own"
+        );
+
+        server_task.await.unwrap().unwrap();
+        drop(first);
+    }));
+    tokio::time::timeout(Duration::from_secs(15), test)
+        .await
+        .expect("shutdown must stop the server and drop the connection that took the session over");
+}
+
 // oracle: mutant client loop reading no server events while writes are stalled
 #[tokio::test]
 async fn server_handle_shutdown_does_not_wait_for_a_client_that_stopped_reading() {

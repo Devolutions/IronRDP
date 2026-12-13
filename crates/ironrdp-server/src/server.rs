@@ -8131,8 +8131,9 @@ mod preempt_tests {
         // A representative per-session event that must NOT survive a
         // takeover -- it belonged to the session just replaced.
         let _ = sender.send(ServerEvent::AutoDetectRttRequest);
-        // A lifecycle event that MUST survive.
+        // Lifecycle events that MUST survive.
         let _ = sender.send(ServerEvent::Quit("keep me".to_owned()));
+        let _ = sender.send(ServerEvent::Shutdown("keep me too".to_owned()));
 
         server.discard_stale_session_events().await;
 
@@ -8147,12 +8148,17 @@ mod preempt_tests {
 
         assert_eq!(
             remaining.len(),
-            1,
-            "exactly the lifecycle event should have survived the drain: {remaining:?}"
+            2,
+            "exactly the lifecycle events should have survived the drain: {remaining:?}"
         );
         assert!(
             matches!(&remaining[0], ServerEvent::Quit(reason) if reason == "keep me"),
-            "the surviving event should be the Quit, not the discarded per-session event: {remaining:?}"
+            "the Quit should survive, not the discarded per-session event: {remaining:?}"
+        );
+        assert!(
+            matches!(&remaining[1], ServerEvent::Shutdown(reason) if reason == "keep me too"),
+            "the Shutdown should survive, so a shutdown that arrives as a session ends still stops the server: \
+             {remaining:?}"
         );
     }
 
