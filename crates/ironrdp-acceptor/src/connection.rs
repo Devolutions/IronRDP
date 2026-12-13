@@ -1259,6 +1259,8 @@ impl Acceptor {
     /// The Client Info PDU of a HYBRID or HYBRID_EX connection leaves them in place, so
     /// [`ConnectionSetupHandler::handle_credentials`](crate::ConnectionSetupHandler::handle_credentials) receives this
     /// user after that PDU.
+    /// On an auto-reconnect attempt the acceptor skips the handler, as it does for every origin, and the user stays in
+    /// [`Self::received_credentials`] for the server's cookie check.
     ///
     /// [`AcceptorResult::credentials`] holds Client Info credentials only, so it stays `None` for this user. An
     /// embedder that drives the acceptor without a handler reads [`Self::received_credentials`] before it takes the
