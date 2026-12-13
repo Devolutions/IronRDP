@@ -1256,7 +1256,7 @@ impl Acceptor {
     /// user it authenticated and become [`Self::received_credentials`], with origin
     /// [`CredentialOrigin::CredSspDelegated`].
     ///
-    /// The Client Info PDU of a HYBRID or HYBRID_EX connection leaves them in place, so
+    /// The [2.2.1.11] Client Info PDU of a HYBRID or HYBRID_EX connection leaves them in place, so
     /// [`ConnectionSetupHandler::handle_credentials`](crate::ConnectionSetupHandler::handle_credentials) receives this
     /// user after that PDU.
     /// On an auto-reconnect attempt the acceptor skips the handler, as it does for every origin, and the user stays in
@@ -1269,6 +1269,8 @@ impl Acceptor {
     /// # Panics
     ///
     /// Panics if state is not [AcceptorState::Credssp].
+    ///
+    /// [2.2.1.11]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/772d618e-b7d6-4cd0-b735-fa08af558f9d
     pub fn mark_credssp_as_done_with_credentials(&mut self, credentials: Credentials) {
         self.mark_credssp_as_done();
         self.store_delegated_credentials(credentials);
