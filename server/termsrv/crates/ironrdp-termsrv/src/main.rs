@@ -5239,7 +5239,7 @@ mod windows_main {
             certified_key: Arc::clone(&certified_key),
         };
 
-        // The process-level default provider if installed, otherwise aws-lc-rs, tokio-rustls' default.
+        // Uses the process-level default provider if one is installed, otherwise aws-lc-rs (tokio-rustls' default).
         let provider = rustls::crypto::CryptoProvider::get_default()
             .map(Arc::clone)
             .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));

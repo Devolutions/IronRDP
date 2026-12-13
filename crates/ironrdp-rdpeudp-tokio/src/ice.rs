@@ -721,8 +721,18 @@ mod tests {
 
         #[expect(deprecated, reason = "this test exercises the `rustls-ring` feature")]
         let provider = rustls::crypto::ring::default_provider();
-        // The client configuration takes the process default.
+        // The client configuration takes the process default. Another test may have installed ring already.
         let _ = provider.clone().install_default();
+        assert_eq!(
+            format!(
+                "{:?}",
+                rustls::crypto::CryptoProvider::get_default()
+                    .expect("process default")
+                    .secure_random
+            ),
+            format!("{:?}", provider.secure_random),
+            "the client configuration takes ring"
+        );
         let certified_key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("certificate");
         let certificate = rustls::pki_types::CertificateDer::from(certified_key.cert.der().to_vec());
         let key =
@@ -875,8 +885,18 @@ mod tests {
         let scenario = async {
             #[expect(deprecated, reason = "this test exercises the `rustls-ring` feature")]
             let provider = rustls::crypto::ring::default_provider();
-            // The client configuration takes the process default.
+            // The client configuration takes the process default. Another test may have installed ring already.
             let _ = provider.clone().install_default();
+            assert_eq!(
+                format!(
+                    "{:?}",
+                    rustls::crypto::CryptoProvider::get_default()
+                        .expect("process default")
+                        .secure_random
+                ),
+                format!("{:?}", provider.secure_random),
+                "the client configuration takes ring"
+            );
             let certified_key = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
             let certificate = rustls::pki_types::CertificateDer::from(certified_key.cert.der().to_vec());
             let key = rustls::pki_types::PrivateKeyDer::try_from(certified_key.signing_key.serialize_der())?;
