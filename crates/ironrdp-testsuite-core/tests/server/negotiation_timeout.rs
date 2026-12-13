@@ -72,12 +72,28 @@ async fn silent_client_is_dropped_after_the_negotiation_budget() {
     assert_dropped_at(BUDGET, silent_client_drop_time(server()).await);
 }
 
-/// The same bound applies to the split `run_connection_handshake` API.
+/// The same bound applies to the split `run_connection_handshake` API, the default or the builder's.
 // oracle: mutant removing the timeout around negotiation (the server parks on the read, and the test deadline fires)
 // oracle: mutant shortening or lengthening the budget (the drop lands outside the asserted window)
+// oracle: mutant ignoring the builder's timeout on the split API (the drop lands at the default 60 s)
+#[rstest]
+#[case::default(None, BUDGET)]
+#[case::builders(Some(Duration::from_secs(30)), Duration::from_secs(30))]
 #[tokio::test(start_paused = true)]
-async fn silent_client_is_dropped_by_run_connection_handshake() {
-    let mut server = server();
+async fn silent_client_is_dropped_by_run_connection_handshake(
+    #[case] timeout: Option<Duration>,
+    #[case] budget: Duration,
+) {
+    let mut server = match timeout {
+        Some(timeout) => RdpServer::builder()
+            .with_addr(([127, 0, 0, 1], 0))
+            .with_no_security()
+            .with_no_input()
+            .with_no_display()
+            .with_negotiation_timeout(timeout)
+            .build(),
+        None => server(),
+    };
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local addr");
     // The client stays connected, and silent, for the whole test.
@@ -95,7 +111,7 @@ async fn silent_client_is_dropped_by_run_connection_handshake() {
             let joined = outcome.expect("run_connection_handshake never gave up on a client that sent nothing");
             let result = joined.expect("handshake task panicked");
             result.expect_err("a silent client must surface as an error");
-            assert_dropped_at(BUDGET, start.elapsed());
+            assert_dropped_at(budget, start.elapsed());
         })
         .await;
 }

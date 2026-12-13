@@ -572,8 +572,10 @@ impl RdpServerBuilder<BuilderDone> {
         self
     }
 
-    /// Bounds X.224 negotiation, the TLS handshake and CredSSP of a connection, from its accept, at `timeout`
-    /// instead of 60 s; a connection still negotiating then ends with a `TimedOut` error.
+    /// Bounds X.224 negotiation, the TLS handshake and CredSSP of a connection at `timeout` instead of 60 s; a
+    /// connection still negotiating then ends with a `TimedOut` error.
+    /// The bound starts when negotiation does: at the accept under `run` and `serve`, and at the call for a stream
+    /// handed to `run_connection`, `run_connection_with` or `run_connection_handshake`.
     /// A preempting candidate keeps its own 10 s bound.
     pub fn with_negotiation_timeout(mut self, timeout: Duration) -> Self {
         self.state.negotiation_timeout = Some(timeout);
