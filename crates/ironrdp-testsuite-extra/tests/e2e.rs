@@ -7150,7 +7150,10 @@ async fn an_auto_reconnect_packet_to_a_server_without_a_cookie_has_its_credentia
                 .await
                 .is_ok()
             });
-            let (server, client) = tokio::join!(server, client);
+            let (server, client) =
+                tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(server, client) })
+                    .await
+                    .expect("the server neither refused nor admitted the client");
             server.expect("server task");
             client.expect("client task")
         })

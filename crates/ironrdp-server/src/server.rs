@@ -3316,6 +3316,9 @@ impl RdpServer {
     /// connection binder, which refuses every attempt and tells the client to stop.
     /// Otherwise the acceptor ignores the packet and checks the Client Info credentials, which [MS-RDPBCGR 3.3.5.3.11]
     /// Processing Client Info PDU says to use when logon with the cookie fails.
+    /// A held cookie also defers the check for a packet it can never match, such as one from before an eviction
+    /// replaced the cookie: the credentials are then checked at activation, after the client's Confirm Active and
+    /// before the session starts.
     ///
     /// [MS-RDPBCGR 3.3.5.3.11]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/ef9db6a5-36f4-4613-84b3-97501679d210
     fn takes_auto_reconnect_attempts(&self) -> bool {
