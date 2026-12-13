@@ -7157,8 +7157,11 @@ async fn an_auto_reconnect_packet_to_a_server_without_a_cookie_has_its_credentia
         .await;
 
     assert!(!connected, "the refused login does not connect");
+    let checks = checks.load(Ordering::SeqCst);
     // oracle: spec MS-RDPBCGR §3.3.5.3.11 (the Client Info credentials are used when logon with the cookie fails)
-    assert_eq!(checks.load(Ordering::SeqCst), 1, "the credentials were checked");
+    assert!(1 <= checks, "the credentials were checked");
+    // oracle: mutant the validator running twice on the same credentials
+    assert_eq!(checks, 1, "the credentials were checked once");
     assert!(
         !confirmed_active.load(Ordering::SeqCst),
         "the login is refused at Client Info, before the client's Confirm Active"
