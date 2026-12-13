@@ -8,7 +8,7 @@ use ironrdp_egfx::pdu::{
     Avc420BitmapStream, Avc420Region, Avc444BitmapStream, CacheToSurfacePdu, CapabilitiesAdvertisePdu,
     CapabilitiesConfirmPdu, CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags,
     CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet, CapabilityVersion, Codec1Type, Color,
-    CreateSurfacePdu, DeleteSurfacePdu, Encoding, EndFramePdu, GfxPdu, MapSurfaceToOutputPdu,
+    CreateSurfacePdu, DeleteSurfacePdu, Encoding, EndFramePdu, GfxPdu, Guid, MapSurfaceToOutputPdu,
     MapSurfaceToScaledWindowPdu, MapSurfaceToWindowPdu, PixelFormat, Point, RawCapabilitySet, ResetGraphicsPdu,
     SolidFillPdu, StartFramePdu, SurfaceToCachePdu, Timestamp, WireToSurface1Pdu, encode_avc420_bitmap_stream,
 };
@@ -615,6 +615,86 @@ fn client_advertises_avc444_with_a_yuv_decoder() {
             CapabilityVersion::V8,
         ]
     );
+}
+
+struct YuvH264Decoder;
+
+impl H264Decoder for YuvH264Decoder {
+    fn decode(&mut self, _data: &[u8]) -> DecoderResult<DecodedFrame> {
+        Ok(DecodedFrame::new(vec![0; 16 * 16 * 4], 16, 16))
+    }
+
+    fn supports_yuv420(&self) -> bool {
+        true
+    }
+}
+
+fn v12_sets() -> Vec<CapabilitySet> {
+    let context = Guid::from_fields(
+        0x1b2a_c62b,
+        0x8902,
+        0x4341,
+        [0x9f, 0x34, 0xc7, 0x2c, 0x0a, 0xb8, 0x99, 0x3e],
+    );
+    vec![
+        CapabilitySet::V12_1 {
+            global_context: context,
+            local_context: context,
+        },
+        CapabilitySet::V12_2 {
+            global_context: context,
+            local_context: context,
+        },
+    ]
+}
+
+// oracle: reference rdclientax.dll 2.0.1747.0 StartIO at 0x18071E390 (12.x sets appended after the counted ones)
+#[test]
+fn client_advertises_extended_sets_after_the_counted_ones() {
+    let mut client = GraphicsPipelineClient::new(Box::new(TestHandler::new()), Some(Box::new(YuvH264Decoder)))
+        .with_extended_capabilities(v12_sets());
+
+    let messages = client.start(0).expect("start should succeed");
+
+    let caps_pdu = decode_caps_from_message(&messages[0]);
+    assert_eq!(caps_pdu.0[0].version, CapabilityVersion::V10_7);
+    let extended: Vec<_> = caps_pdu.1.iter().map(|cap| cap.version).collect();
+    assert_eq!(extended, [CapabilityVersion::V12_1, CapabilityVersion::V12_2]);
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.18 (only counted capability sets)
+#[test]
+fn client_advertises_no_extended_set_by_default() {
+    let mut client = GraphicsPipelineClient::new(Box::new(TestHandler::new()), Some(Box::new(YuvH264Decoder)));
+
+    let messages = client.start(0).expect("start should succeed");
+
+    assert!(decode_caps_from_message(&messages[0]).1.is_empty());
+}
+
+// oracle: reference rdclientax.dll 2.0.1747.0 DecodeCapsConfirm at 0x180720230 (a 12.x confirmation turns AVC on)
+#[test]
+fn client_drops_extended_sets_without_an_avc444_decoder() {
+    let mut client = GraphicsPipelineClient::new(Box::new(TestHandler::new()), Some(Box::new(MockH264Decoder)))
+        .with_extended_capabilities(v12_sets());
+
+    let messages = client.start(0).expect("start should succeed");
+
+    assert!(decode_caps_from_message(&messages[0]).1.is_empty());
+}
+
+// oracle: reference rdclientax.dll 2.0.1747.0 DecodeCapsConfirm at 0x180720230 (a 12.x confirmation turns AVC on)
+#[test]
+fn v12_confirmation_turns_avc_on() {
+    let mut client = GraphicsPipelineClient::new(Box::new(TestHandler::new()), Some(Box::new(YuvH264Decoder)));
+    let confirm = GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(&v12_sets()[0]));
+
+    client
+        .process(0, &encode_for_process(&confirm))
+        .expect("confirm should succeed");
+
+    assert!(client.codec_capabilities().avc420);
+    assert!(client.codec_capabilities().avc444);
 }
 
 // oracle: spec MS-RDPEGFX §2.2.3.3

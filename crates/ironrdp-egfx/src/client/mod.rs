@@ -217,6 +217,14 @@ impl CodecCapabilities {
                 small_cache: flags.contains(CapabilitiesV107Flags::SMALL_CACHE),
                 thin_client: flags.contains(CapabilitiesV107Flags::AVC_THIN_CLIENT),
             },
+            // Windows App enables AVC when the server confirms one of these versions, and they carry no cache flag;
+            // see "Extended capability sets" in the crate's `PROTOCOL.md`.
+            CapabilitySet::V12_1 { .. } | CapabilitySet::V12_2 { .. } => Self {
+                avc420: true,
+                avc444: true,
+                small_cache: false,
+                thin_client: false,
+            },
         }
     }
 }
@@ -495,6 +503,8 @@ pub struct GraphicsPipelineClient {
     decompressed_buffer: Vec<u8>,
 
     state: ClientState,
+    /// Sent after the counted capability sets; see [`Self::with_extended_capabilities`].
+    extended_caps: Vec<CapabilitySet>,
     negotiated_caps: Option<CapabilitySet>,
     codec_caps: CodecCapabilities,
 
@@ -544,6 +554,7 @@ impl GraphicsPipelineClient {
             decompressor: zgfx::Decompressor::new(),
             decompressed_buffer: Vec::new(),
             state: ClientState::WaitingForConfirm,
+            extended_caps: Vec::new(),
             negotiated_caps: None,
             codec_caps: CodecCapabilities::default(),
             surfaces: BTreeMap::new(),
@@ -595,6 +606,18 @@ impl GraphicsPipelineClient {
     #[must_use]
     pub fn with_h264_decoder_factory(mut self, factory: DecoderFactory) -> Self {
         self.h264_decoder_factory = Some(factory);
+        self
+    }
+
+    /// Advertise `caps` as extended capability sets, after the ones [`GraphicsPipelineHandler::capabilities`] returns.
+    ///
+    /// Windows App sends its version 12.x sets this way ([`CapabilitySet::V12_1`], [`CapabilitySet::V12_2`]), outside
+    /// the count a server reads; see "Extended capability sets" in the crate's `PROTOCOL.md`.
+    /// The same codec filter applies as to the counted sets, so a set implying AVC is dropped without an H.264
+    /// decoder returning YUV planes.
+    #[must_use]
+    pub fn with_extended_capabilities(mut self, caps: Vec<CapabilitySet>) -> Self {
+        self.extended_caps = caps;
         self
     }
 
@@ -2558,15 +2581,12 @@ impl DvcProcessor for GraphicsPipelineClient {
         // needs one returning the YUV planes the two views are combined from.
         let avc420 = self.h264_decoder.is_some();
         let avc444 = self.decodes_avc444();
-        let mut caps: Vec<CapabilitySet> = self
-            .handler
-            .capabilities()
-            .into_iter()
-            .filter(|cap| {
-                let codecs = CodecCapabilities::from_capability_set(cap);
-                (avc420 || !codecs.avc420) && (avc444 || !codecs.avc444)
-            })
-            .collect();
+        let honored = |cap: &CapabilitySet| {
+            let codecs = CodecCapabilities::from_capability_set(cap);
+            (avc420 || !codecs.avc420) && (avc444 || !codecs.avc444)
+        };
+        let mut caps: Vec<CapabilitySet> = self.handler.capabilities().into_iter().filter(honored).collect();
+        let extended: Vec<CapabilitySet> = self.extended_caps.iter().filter(|cap| honored(cap)).cloned().collect();
         debug!(avc420, avc444, "Advertising EGFX capabilities");
         if caps.is_empty() {
             debug!(
@@ -2578,7 +2598,7 @@ impl DvcProcessor for GraphicsPipelineClient {
             });
         }
 
-        let pdu = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&caps));
+        let pdu = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&caps).with_extended(&extended));
 
         #[expect(clippy::as_conversions, reason = "Box<GfxPdu> to Box<dyn DvcEncode> coercion")]
         Ok(vec![Box::new(pdu) as DvcMessage])

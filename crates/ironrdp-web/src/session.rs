@@ -2764,7 +2764,7 @@ fn without_scaled_maps(capability: CapabilitySet) -> CapabilitySet {
 }
 
 /// `capability` with AVC turned off, or none for version 10.1, which has no flags to turn it off
-/// with ([MS-RDPEGFX] 2.2.3.4).
+/// with ([MS-RDPEGFX] 2.2.3.4), and for versions 12.1 and 12.2, which carry encoder contexts instead of flags.
 ///
 /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/
 fn without_avc(capability: CapabilitySet) -> Option<CapabilitySet> {
@@ -2780,7 +2780,7 @@ fn without_avc(capability: CapabilitySet) -> Option<CapabilitySet> {
         CapabilitySet::V10 { flags } => CapabilitySet::V10 {
             flags: flags | CapabilitiesV10Flags::AVC_DISABLED,
         },
-        CapabilitySet::V10_1 => return None,
+        CapabilitySet::V10_1 | CapabilitySet::V12_1 { .. } | CapabilitySet::V12_2 { .. } => return None,
         CapabilitySet::V10_2 { flags } => CapabilitySet::V10_2 {
             flags: flags | CapabilitiesV10Flags::AVC_DISABLED,
         },
@@ -3366,7 +3366,7 @@ mod tests {
                 | CapabilitySet::V10_6 { flags }
                 | CapabilitySet::V10_6Err { flags } => flags.contains(CapabilitiesV104Flags::AVC_DISABLED),
                 CapabilitySet::V10_7 { flags } => flags.contains(CapabilitiesV107Flags::AVC_DISABLED),
-                CapabilitySet::V10_1 => false,
+                CapabilitySet::V10_1 | CapabilitySet::V12_1 { .. } | CapabilitySet::V12_2 { .. } => false,
             };
             assert!(avc_off, "{capability:?} leaves AVC on");
         }
