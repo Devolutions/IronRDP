@@ -308,7 +308,7 @@ Use the [native download policy][download-policy] for client-side limits and fil
 ## Uploads from client drives
 
 A page's file chooser (`<input type="file">`) opens a file panel at the bottom of the browser instead of a native dialog.
-The panel lists the drives the client redirects, such as mstsc's **Local Resources** > **Drives** or the agent's `--rdpdr-drive NAME=FOLDER`, and browses their folders; it never shows the host's files.
+The panel lists the drives the client redirects, such as mstsc's **Local Resources** > **Drives** or the agent's `--rdpdr-drive NAME=VOLUME_ROOT` on Windows, and browses their folders; it never shows the host's files.
 Picking files and choosing **Upload** (or Enter) copies them over RDPDR into the private browser profile and gives the page those copies, under the client's file names.
 The panel takes mouse clicks and the keys Up, Down, Page Up, Page Down, Home, End, Space (pick), Enter, Backspace (up a folder), and Escape (cancel).
 Files that do not match the page's `accept` types show dimmed but can still be picked, as with a native chooser's "All files".
@@ -436,7 +436,7 @@ python3 server/browser/testing/viewer_download.py \
 The viewer test also checks a pre-connection resize, resize after reconnecting, and a client-initiated disconnect.
 It has passed on macOS and Windows ARM64.
 
-Check uploads from a folder the agent redirects as a drive:
+Check uploads from a folder the agent redirects as a drive (Windows only):
 
 ```sh
 python3 server/browser/testing/uploads.py \
@@ -446,6 +446,7 @@ python3 server/browser/testing/uploads.py \
 
 The page opens its file chooser, the runner browses the drive in the file panel and picks two files, one larger than an RDPDR read, and the page reports their names, sizes, and SHA-256 hashes.
 It also checks cancelling, and that the staged copies are deleted when the client disconnects.
+The agent redirects whole volumes only, and its drive backend follows no reparse point, so a `subst` letter cannot stand in: the runner redirects the volume holding its artifacts and walks the panel down to its folder with the keyboard.
 
 Check the client download boundary through real RDPDR requests from a separate test server:
 

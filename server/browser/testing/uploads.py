@@ -6,8 +6,11 @@ import hashlib
 import json
 from pathlib import Path
 import queue
+import os
 import re
+import stat
 import sys
+import unicodedata
 import time
 from urllib.parse import urlsplit
 
@@ -20,6 +23,8 @@ LARGE = bytes(range(256)) * 1024
 # The file panel's rows at 1280x800: half the room below the toolbar holds nine 28-pixel rows under its header.
 PANEL_TOP = 800 - (82 + 9 * 28)
 FIRST_ROW = PANEL_TOP + 1 + 6 + 34 + 34 + 16
+# Scancodes the panel takes.
+HOME, DOWN, SPACE, ENTER, ESCAPE = 0xE047, 0xE050, 0x39, 0x1C, 0x01
 
 
 class UploadHandler(e2e.FixtureHandler):
@@ -46,10 +51,16 @@ class UploadRunner(e2e.Runner):
         (self.client_drive / "Docs").mkdir(parents=True)
         (self.client_drive / "Docs" / "hello upload.txt").write_bytes(SMALL)
         (self.client_drive / "Docs" / "big.bin").write_bytes(LARGE)
+        # The agent redirects whole volumes, and the drive backend follows no reparse point (so no subst letter),
+        # so the client drive is the volume holding this run's folder, which the panel walks down to.
+        self.volume = Path(self.client_drive.anchor)
+        self.report["client_volume"] = str(self.volume)
 
     def agent(self, *args, **kwargs):
         if args == ("daemon", "start"):
-            args += ("--rdpdr-drive", "Up=" + str(self.client_drive))
+            if sys.platform != "win32":
+                raise RuntimeError("The agent redirects drives only on Windows")
+            args += ("--rdpdr-drive", "Up=" + str(self.volume))
         return super().agent(*args, **kwargs)
 
     def log(self):
@@ -77,6 +88,34 @@ class UploadRunner(e2e.Runner):
     def row(self, index):
         self.click(640, FIRST_ROW + 28 * index)
 
+    @staticmethod
+    def listing(directory):
+        """The panel's rows for `directory`: no hidden or system entries, folders first, then names ignoring case."""
+        rows = []
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                attributes = entry.stat(follow_symlinks=False).st_file_attributes
+                if attributes & (stat.FILE_ATTRIBUTE_HIDDEN | stat.FILE_ATTRIBUTE_SYSTEM):
+                    continue
+                name = entry.name
+                if (len(name.encode("utf-16-le")) > 510 or "/" in name or "\\" in name
+                        or any(unicodedata.category(ch) == "Cc" for ch in name)):
+                    continue
+                rows.append((not attributes & stat.FILE_ATTRIBUTE_DIRECTORY, name.lower(), name))
+        return [name for _, _, name in sorted(rows)]
+
+    def enter_folder(self, index, directory):
+        """Focus row `index`, open it, and wait for the panel to list `directory`."""
+        offset = len(self.log())
+        self.key(HOME)
+        for _ in range(index):
+            self.key(DOWN)
+        self.key(ENTER)
+        line = self.wait_log("Listed a client folder", offset)
+        expected = len(self.listing(directory))
+        if "entries={}".format(expected) not in line:
+            raise AssertionError("The panel listed {} where {} has {} entries".format(line, directory, expected))
+
     def open_chooser(self, name):
         offset = len(self.log())
         self.click(640, e2e.CHROME_HEIGHT + 80)
@@ -98,18 +137,20 @@ class UploadRunner(e2e.Runner):
         self.content("01-page", [(60, 240, "ff8800"), (640, 600, "204080")])
 
         self.open_chooser("02-panel-drives")
-        # The drive, its root's only folder, then both files in it.
+        # The drive, then each folder down to the client folder's Docs, then both files in it.
+        self.enter_folder(0, self.volume)
+        directory = self.volume
+        for name in (self.client_drive / "Docs").relative_to(self.volume).parts:
+            index = self.listing(directory).index(name)
+            directory = directory / name
+            self.enter_folder(index, directory)
+        self.key(HOME)
+        self.key(SPACE)
+        self.key(DOWN)
+        self.key(SPACE)
+        self.expect("03-picked", [(900, FIRST_ROW, "cfe4fa"), (900, FIRST_ROW + 28, "cfe4fa"), (900, FIRST_ROW + 56, "ffffff")])
         offset = len(self.log())
-        self.row(0)
-        self.wait_log("Listed a client folder entries=1", offset)
-        offset = len(self.log())
-        self.row(0)
-        self.wait_log("Listed a client folder entries=2", offset)
-        self.row(0)
-        self.row(1)
-        self.expect("03-picked", [(900, FIRST_ROW, "e5f0fc"), (900, FIRST_ROW + 28, "cfe4fa")])
-        offset = len(self.log())
-        self.key(0x1c)
+        self.key(ENTER)
         uploaded = self.result("uploaded")
         expected = [
             {"name": "big.bin", "size": len(LARGE), "sha256": hashlib.sha256(LARGE).hexdigest()},
@@ -125,7 +166,7 @@ class UploadRunner(e2e.Runner):
             raise AssertionError("Unexpected staged copies: {}".format(staged))
 
         self.open_chooser("05-panel-again")
-        self.key(0x01)
+        self.key(ESCAPE)
         self.result("cancelled")
         self.content("06-cancelled", [(60, 240, "8800ff"), (640, 600, "204080")])
 
