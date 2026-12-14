@@ -195,20 +195,20 @@ struct Args {
     egfx_cache: Option<PathBuf>,
 
     /// Carry the clipboard on the CLIPRDR_DVC dynamic channel instead of the cliprdr static channel,
-    /// like Windows App's EnableClipboardDVC
+    /// like Windows App's EnableClipboardDVC.
     #[clap(long)]
     clipboard_dvc: bool,
 
     /// Carry device redirection on the RDPDR dynamic channel instead of the rdpdr static channel,
-    /// like Windows App's EnableRdpDrDVC
+    /// like Windows App's EnableRdpDrDVC.
     #[clap(long)]
     rdpdr_dvc: bool,
 
-    /// In RemoteApp sessions, also listen for the Microsoft::Windows::RDS::RAIL dynamic channel
+    /// In RemoteApp sessions, also listen for the Microsoft::Windows::RDS::RAIL dynamic channel.
     #[clap(long)]
     rail_dvc: bool,
 
-    /// In RemoteApp sessions, listen for the Microsoft::Windows::RDS::RAILV2 dynamic channel, whose PDUs are only logged
+    /// In RemoteApp sessions, listen for the Microsoft::Windows::RDS::RAILV2 dynamic channel, whose PDUs are only logged.
     #[clap(long)]
     rail_v2_dvc: bool,
 

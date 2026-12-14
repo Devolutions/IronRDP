@@ -51,7 +51,7 @@ pub const CLIENT_STATUS_FLAGS_NOT_ADVERTISED: u32 = 0x0000_01F4;
 /// Signature that starts a capability set: the ASCII bytes `CAPS`.
 const CAPABILITY_SIGNATURE: u32 = 0x5350_4143;
 
-const HEADER_SIZE: usize = 2 /* orderType */ + 2 /* orderLength */;
+pub(crate) const HEADER_SIZE: usize = 2 /* orderType */ + 2 /* orderLength */;
 const CAPABILITY_HEADER_SIZE: usize = 4 /* signature */ + 4 /* version */ + 4 /* length */;
 const CAPABILITY_SIZE: usize = CAPABILITY_HEADER_SIZE + 2 /* maxPduType */ + 2 /* reserved */ + 4 /* flags */;
 const V1_PDU_FIXED_SIZE: usize = HEADER_SIZE + 4 /* clientStatusFlags or reserved */;

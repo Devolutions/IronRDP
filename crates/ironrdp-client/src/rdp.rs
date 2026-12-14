@@ -4682,6 +4682,8 @@ enum RdpControlFlow {
 struct ActiveSessionIteration {
     outputs: Vec<ActiveStageOutput>,
     dvc_batch: Option<DvcMessageBatch>,
+    /// Batches of tunneled dynamic channels sent after `dvc_batch`, each on its own channel's tunnel.
+    more_dvc_batches: Vec<DvcMessageBatch>,
     /// The tunnel the DVC batch answers a request from. MS-RDPEDYC responses go back on the
     /// transport their request arrived on, which the Soft-Sync routing table cannot tell for a
     /// Create Request received on the tunnel and declined: that channel is never bound.
@@ -4693,6 +4695,7 @@ impl ActiveSessionIteration {
         Self {
             outputs,
             dvc_batch: None,
+            more_dvc_batches: Vec::new(),
             reply_tunnel: None,
         }
     }
@@ -4701,6 +4704,7 @@ impl ActiveSessionIteration {
         Self {
             outputs: Vec::new(),
             dvc_batch: Some(dvc_batch),
+            more_dvc_batches: Vec::new(),
             reply_tunnel: None,
         }
     }
@@ -4709,6 +4713,7 @@ impl ActiveSessionIteration {
         Self {
             outputs,
             dvc_batch: Some(dvc_batch),
+            more_dvc_batches: Vec::new(),
             reply_tunnel: None,
         }
     }
@@ -4720,6 +4725,7 @@ impl ActiveSessionIteration {
         Self {
             outputs,
             dvc_batch: Some(dvc_batch),
+            more_dvc_batches: Vec::new(),
             reply_tunnel: Some(tunnel_type),
         }
     }
@@ -4730,7 +4736,12 @@ impl ActiveSessionIteration {
     }
 
     fn with_channel(mut self, outgoing: Option<crate::svc_transport::Outgoing>) -> Self {
-        crate::svc_transport::push(outgoing, &mut self.outputs, &mut self.dvc_batch);
+        crate::svc_transport::push(
+            outgoing,
+            &mut self.outputs,
+            &mut self.dvc_batch,
+            &mut self.more_dvc_batches,
+        );
         self
     }
 }
@@ -4831,13 +4842,18 @@ fn pnp_iteration(
     })
 }
 
+/// Applies a drive change to the session's RDPDR processor, or keeps it in `pending` while there is none,
+/// such as before the server opens the `RDPDR` dynamic channel.
 #[cfg(feature = "rdpdr")]
 fn process_rdpdr_drive_change(
     active_stage: &mut ActiveStage,
+    pending: &mut std::collections::BTreeMap<u32, Option<String>>,
     device_id: u32,
     name: Option<String>,
 ) -> SessionResult<Option<crate::svc_transport::Outgoing>> {
+    let mut name = Some(name);
     let change = crate::svc_transport::with_processor(active_stage, |rdpdr: &mut ironrdp_rdpdr::Rdpdr| {
+        let name = name.take().flatten();
         // A channel built without drive capability (smartcard-only, or drives forbidden by gateway
         // policy) must not gain it from a drive event queued before server negotiation.
         if name.is_some() && !rdpdr.drive_hotplug_available() {
@@ -4853,7 +4869,11 @@ fn process_rdpdr_drive_change(
         }
     });
     let Some((messages, route)) = change else {
-        warn!(device_id, "Ignoring dynamic drive change because RDPDR is disabled");
+        debug!(
+            device_id,
+            "Keeping the dynamic drive change until an RDPDR channel is available"
+        );
+        pending.insert(device_id, name.flatten());
         return Ok(None);
     };
     let messages = match messages {
@@ -4971,6 +4991,11 @@ async fn active_session(
     // connection, which then also clears an area the previous connection left.
     #[cfg(feature = "text-input")]
     let mut text_input_area: Option<Option<TextInputArea>> = None;
+    // Batches of tunneled dynamic channels produced after an iteration's batches were sent, sent with the next.
+    let mut pending_dvc_batches: Vec<DvcMessageBatch> = Vec::new();
+    // Drive changes made while no RDPDR channel was available, the last one per device, applied once one is.
+    #[cfg(feature = "rdpdr")]
+    let mut pending_drive_changes: std::collections::BTreeMap<u32, Option<String>> = std::collections::BTreeMap::new();
 
     // We retain the factory to drive the Deactivation-Reactivation Sequence locally.
     let activation_factory = connection_result.activation_factory;
@@ -5423,11 +5448,21 @@ async fn active_session(
                     }
                     #[cfg(feature = "rdpdr")]
                     RdpInputEvent::AddRdpdrDrive { device_id, name } => {
-                        ActiveSessionIteration::channel(process_rdpdr_drive_change(&mut active_stage, device_id, Some(name))?)
+                        ActiveSessionIteration::channel(process_rdpdr_drive_change(
+                            &mut active_stage,
+                            &mut pending_drive_changes,
+                            device_id,
+                            Some(name),
+                        )?)
                     }
                     #[cfg(feature = "rdpdr")]
                     RdpInputEvent::RemoveRdpdrDrive { device_id } => {
-                        ActiveSessionIteration::channel(process_rdpdr_drive_change(&mut active_stage, device_id, None)?)
+                        ActiveSessionIteration::channel(process_rdpdr_drive_change(
+                            &mut active_stage,
+                            &mut pending_drive_changes,
+                            device_id,
+                            None,
+                        )?)
                     }
                     #[cfg(feature = "location")]
                     RdpInputEvent::Location(request) => {
@@ -5750,9 +5785,30 @@ async fn active_session(
         crate::mouse_cursor::present(&mut active_stage, &mut image, &mut iteration.outputs)?;
 
         #[cfg(feature = "rail-dvc")]
-        if crate::rail_dvc::pump(&mut active_stage, &mut iteration.outputs, &mut iteration.dvc_batch)? {
+        if crate::rail_dvc::pump(
+            &mut active_stage,
+            &mut iteration.outputs,
+            &mut iteration.dvc_batch,
+            &mut iteration.more_dvc_batches,
+        )? {
             // RAIL answers travel on their own channel, whatever produced the iteration.
             iteration.reply_tunnel = None;
+        }
+
+        // UNTESTED: drive changes made before the server opens the RDPDR dynamic channel reach the server once it does.
+        #[cfg(feature = "rdpdr")]
+        if !pending_drive_changes.is_empty()
+            && crate::svc_transport::with_processor(&mut active_stage, |_: &mut ironrdp_rdpdr::Rdpdr| ()).is_some()
+        {
+            for (device_id, name) in core::mem::take(&mut pending_drive_changes) {
+                match process_rdpdr_drive_change(&mut active_stage, &mut pending_drive_changes, device_id, name)? {
+                    Some(crate::svc_transport::Outgoing::Frame(frame)) => {
+                        iteration.outputs.push(ActiveStageOutput::ResponseFrame(frame));
+                    }
+                    Some(crate::svc_transport::Outgoing::Tunneled(batch)) => iteration.more_dvc_batches.push(batch),
+                    None => {}
+                }
+            }
         }
 
         #[cfg(feature = "text-input")]
@@ -5781,6 +5837,8 @@ async fn active_session(
         if shutting_down {
             // Only terminating responses may be written once ShutdownRequest has been sent.
             iteration.dvc_batch = None;
+            iteration.more_dvc_batches.clear();
+            pending_dvc_batches.clear();
             let terminating = iteration
                 .outputs
                 .iter()
@@ -5791,15 +5849,29 @@ async fn active_session(
             });
         }
 
-        if let Some(batch) = iteration.dvc_batch {
+        let batches: Vec<_> = iteration
+            .dvc_batch
+            .take()
+            .map(|batch| (batch, iteration.reply_tunnel))
+            .into_iter()
+            .chain(
+                iteration
+                    .more_dvc_batches
+                    .drain(..)
+                    .chain(pending_dvc_batches.drain(..))
+                    .map(|batch| (batch, None)),
+            )
+            .collect();
+        let mut dvc_frames = 0;
+        for (batch, reply_tunnel) in batches {
             let channel_id = batch.channel_id();
             let messages = batch.into_messages();
             #[cfg(feature = "udp")]
-            let route_over_udp = iteration.reply_tunnel == Some(SoftSyncTunnelType::RELIABLE_UDP)
+            let route_over_udp = reply_tunnel == Some(SoftSyncTunnelType::RELIABLE_UDP)
                 || active_stage.dvc_tunnel_for_channel(channel_id) == Some(SoftSyncTunnelType::RELIABLE_UDP);
             #[cfg(not(feature = "udp"))]
             let route_over_udp = {
-                let _ = (channel_id, iteration.reply_tunnel);
+                let _ = (channel_id, reply_tunnel);
                 false
             };
             if route_over_udp {
@@ -5831,7 +5903,10 @@ async fn active_session(
                 let frame = active_stage.encode_dvc_messages(messages)?;
                 // Preserve DVC-before-associated-output ordering, notably Display Control
                 // resize before the corresponding RAIL desktop-size update.
-                iteration.outputs.insert(0, ActiveStageOutput::ResponseFrame(frame));
+                iteration
+                    .outputs
+                    .insert(dvc_frames, ActiveStageOutput::ResponseFrame(frame));
+                dvc_frames += 1;
             }
         }
 
@@ -6233,14 +6308,12 @@ async fn active_session(
                                     rail_client.update_desktop_size(desktop_size.width, desktop_size.height)
                                 })
                             {
-                                // UNTESTED: a RAIL dynamic channel on a Soft-Sync tunnel misses this update,
-                                // since only frames for the main connection are written here.
                                 let frame = match route.encode(&mut active_stage, messages.into())? {
                                     Some(crate::svc_transport::Outgoing::Frame(frame)) => frame,
-                                    Some(crate::svc_transport::Outgoing::Tunneled(_)) => {
-                                        warn!(
-                                            "Dropping the RAIL desktop size update for a tunneled RAIL dynamic channel"
-                                        );
+                                    // UNTESTED: the update reaches a tunneled RAIL dynamic channel with the next
+                                    // iteration's batches, which a server sends graphics to start after reactivation.
+                                    Some(crate::svc_transport::Outgoing::Tunneled(batch)) => {
+                                        pending_dvc_batches.push(batch);
                                         Vec::new()
                                     }
                                     None => Vec::new(),
@@ -6655,7 +6728,7 @@ fn process_clipboard_message(
                 ClipboardMessage::SendFileContentsRequest(request) => cliprdr_client.request_file_contents(request),
                 ClipboardMessage::SendFileContentsResponse(response) => cliprdr_client.submit_file_contents(response),
                 ClipboardMessage::Error(error) => {
-                    error!("Clipboard backend error: {error}");
+                    error!(%error, "Clipboard backend error");
                     return Ok(None);
                 }
             };
@@ -6774,6 +6847,8 @@ mod tests {
     use core::any::TypeId;
     #[cfg(feature = "rdpdr")]
     use core::sync::atomic::AtomicUsize;
+    #[cfg(feature = "rdpdr")]
+    use std::collections::BTreeMap;
 
     #[cfg(feature = "rdpdr")]
     use ironrdp_core::encode_vec;
@@ -8474,7 +8549,7 @@ mod tests {
         .build();
 
         assert!(
-            process_rdpdr_drive_change(&mut active_stage, 7, Some("E:".to_owned()))
+            process_rdpdr_drive_change(&mut active_stage, &mut BTreeMap::new(), 7, Some("E:".to_owned()))
                 .expect("a rejected dynamic drive is not an error")
                 .is_none()
         );
@@ -8485,6 +8560,33 @@ mod tests {
                 .expect("RDPDR channel")
                 .drive_hotplug_available()
         );
+    }
+
+    // oracle: mutant drive changes made before the RDPDR dynamic channel opens dropped, or kept other than the last per device
+    #[cfg(feature = "rdpdr")]
+    #[test]
+    fn drive_changes_without_an_rdpdr_channel_are_kept_last_per_device() {
+        let mut active_stage = ActiveStageBuilder {
+            static_channels: StaticChannelSet::new(),
+            user_channel_id: 1001,
+            io_channel_id: 1003,
+            message_channel_id: None,
+            share_id: 0,
+            compression_type: None,
+            enable_server_pointer: false,
+            pointer_software_rendering: false,
+        }
+        .build();
+        let mut pending = BTreeMap::new();
+
+        for (device_id, name) in [(7, Some("E:")), (8, Some("F:")), (7, None)] {
+            let outgoing =
+                process_rdpdr_drive_change(&mut active_stage, &mut pending, device_id, name.map(str::to_owned))
+                    .expect("a kept drive change is not an error");
+            assert!(outgoing.is_none());
+        }
+
+        assert_eq!(pending, BTreeMap::from([(7, None), (8, Some("F:".to_owned()))]));
     }
 
     #[cfg(feature = "rdpdr")]
@@ -8511,14 +8613,14 @@ mod tests {
         .build();
 
         assert!(
-            process_rdpdr_drive_change(&mut active_stage, 7, Some("E:".to_owned()))
+            process_rdpdr_drive_change(&mut active_stage, &mut BTreeMap::new(), 7, Some("E:".to_owned()))
                 .expect("dynamic add is accepted before post-logon announcement")
                 .is_none()
         );
         assert_eq!(dynamic_drive_count.load(Ordering::SeqCst), 1);
 
         assert!(
-            process_rdpdr_drive_change(&mut active_stage, 7, None)
+            process_rdpdr_drive_change(&mut active_stage, &mut BTreeMap::new(), 7, None)
                 .expect("dynamic removal is accepted")
                 .is_none()
         );

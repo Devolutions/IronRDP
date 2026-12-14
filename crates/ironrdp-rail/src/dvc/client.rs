@@ -188,7 +188,11 @@ impl DvcProcessor for RailDvcClient {
     }
 
     fn process(&mut self, _channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
-        let Some(order_type) = ReadCursor::new(payload).try_read_u16().ok() else {
+        // Windows App drops a message shorter than the header, so a truncated one cannot fail the negotiation.
+        let Some(order_type) = payload
+            .get(..super::HEADER_SIZE)
+            .and_then(|header| ReadCursor::new(header).try_read_u16().ok())
+        else {
             warn!("Ignoring a RAIL dynamic channel message shorter than its header");
             return Ok(Vec::new());
         };

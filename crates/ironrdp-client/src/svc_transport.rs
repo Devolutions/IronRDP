@@ -22,7 +22,6 @@ use ironrdp_session::{ActiveStage, ActiveStageOutput, SessionError, SessionError
 #[cfg(any(feature = "clipboard", feature = "rdpdr"))]
 use ironrdp_svc::SvcClientProcessor;
 use ironrdp_svc::{ChannelFlags, SvcMessage, SvcProcessor as _};
-use tracing::warn;
 
 use crate::rail::RailClient;
 
@@ -143,24 +142,20 @@ where
     Ok(())
 }
 
-/// Adds `outgoing` to the outputs and the dynamic channel batch of one session loop iteration.
+/// Adds `outgoing` to the outputs and the dynamic channel batches of one session loop iteration.
+///
+/// A tunneled batch takes `dvc_batch` when it is free, and otherwise goes to `more_dvc_batches`, sent after it.
 pub(crate) fn push(
     outgoing: Option<Outgoing>,
     outputs: &mut Vec<ActiveStageOutput>,
     dvc_batch: &mut Option<DvcMessageBatch>,
+    more_dvc_batches: &mut Vec<DvcMessageBatch>,
 ) {
     match outgoing {
         None => {}
         Some(Outgoing::Frame(frame)) => outputs.push(ActiveStageOutput::ResponseFrame(frame)),
         Some(Outgoing::Tunneled(batch)) if dvc_batch.is_none() => *dvc_batch = Some(batch),
-        Some(Outgoing::Tunneled(batch)) => {
-            // UNTESTED: an iteration carries one tunneled batch, so a second one for a tunneled channel
-            // is lost; this needs a resize and a tunneled RAIL dynamic channel in the same iteration.
-            warn!(
-                channel_id = batch.channel_id(),
-                "Dropping tunneled dynamic channel messages because the iteration already carries a batch"
-            );
-        }
+        Some(Outgoing::Tunneled(batch)) => more_dvc_batches.push(batch),
     }
 }
 

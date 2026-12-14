@@ -329,6 +329,19 @@ fn malformed_messages_are_ignored() {
     assert!(client.negotiated().is_some());
 }
 
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rail/PROTOCOL.md §RAIL, which drops messages shorter than the header
+#[test]
+fn a_truncated_confirmation_header_leaves_the_negotiation_open() {
+    let (handler, events) = handler(Vec::new(), Vec::new());
+    let mut client = RailDvcClient::new(handler, 0);
+    client.start(CHANNEL_ID).expect("start channel");
+
+    assert!(client.process(CHANNEL_ID, &[0x29, 0x00]).unwrap().is_empty());
+    assert!(client.process(CHANNEL_ID, &caps_confirm(0x29, 0)).unwrap().is_empty());
+
+    assert!(matches!(recorded(&events).as_slice(), [Event::Established { .. }]));
+}
+
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rail/PROTOCOL.md §RAIL
 #[test]
 fn closing_an_open_channel_notifies_the_handler_once() {
@@ -501,8 +514,10 @@ proptest! {
         prop_assert_eq!(bytes.len(), 24);
         prop_assert_eq!(decode::<V2CapsConfirmPdu>(&bytes).unwrap(), pdu);
     }
+}
 
-    // oracle: property the client never advertises the status flags Windows App leaves out
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rail/PROTOCOL.md §Capability advertisement
+proptest! {
     #[test]
     fn caps_advertise_never_carries_unadvertised_status_flags(flags in any::<u32>()) {
         let pdu = CapsAdvertisePdu::new(flags);

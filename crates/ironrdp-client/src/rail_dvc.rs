@@ -64,6 +64,7 @@ pub(crate) fn established_channel(active_stage: &ActiveStage) -> Option<DynamicC
 ///
 /// Returns whether `dvc_batch` now holds them, in which case they must be routed for the RAIL
 /// channel rather than for the request that produced the iteration.
+/// When `dvc_batch` is taken, tunneled answers go to `more_dvc_batches`.
 ///
 /// UNTESTED: this runs after every session loop iteration, including iterations that process data
 /// from a Soft-Sync tunnel, because the received PDUs wait until it runs.
@@ -72,6 +73,7 @@ pub(crate) fn pump(
     active_stage: &mut ActiveStage,
     outputs: &mut Vec<ActiveStageOutput>,
     dvc_batch: &mut Option<DvcMessageBatch>,
+    more_dvc_batches: &mut Vec<DvcMessageBatch>,
 ) -> SessionResult<bool> {
     let Some(events) = active_stage
         .get_svc_processor::<RailClient>()
@@ -84,13 +86,6 @@ pub(crate) fn pump(
     let channel_id = active_stage
         .get_dvc::<RailDvcClient>()
         .map(|channel| channel.channel_id());
-    // Only the batch reaches a Soft-Sync tunnel, so answers on a tunneled channel wait for an iteration without another batch.
-    if dvc_batch.is_some()
-        && channel_id.is_some_and(|channel_id| active_stage.dvc_tunnel_for_channel(channel_id).is_some())
-    {
-        return Ok(false);
-    }
-
     let received = events.take();
     if received.is_empty() {
         return Ok(false);
@@ -123,6 +118,6 @@ pub(crate) fn pump(
     };
     let outgoing = SvcRoute::Dynamic(channel_id).encode(active_stage, messages)?;
     let had_batch = dvc_batch.is_some();
-    svc_transport::push(outgoing, outputs, dvc_batch);
+    svc_transport::push(outgoing, outputs, dvc_batch, more_dvc_batches);
     Ok(!had_batch && dvc_batch.is_some())
 }
