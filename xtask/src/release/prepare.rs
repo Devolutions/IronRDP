@@ -519,7 +519,7 @@ fn pr_body(
 /// A basic regular expression, as `git rev-list --grep` takes it, where parentheses match themselves.
 const RELEASE_COMMIT_PATTERN: &str = "^chore(release): prepare for";
 
-/// Counts the commits that touch `dir` since `tag`, other than release commits.
+/// Counts the commits since `tag` that change what the crate in `dir` publishes, other than release commits.
 ///
 /// A release tag points at the head of its release branch, which GitHub squash-merges,
 /// so the release commit on `master` is not the tagged one and comes after the tag without being a change.
@@ -528,9 +528,46 @@ fn commits_since(sh: &Shell, tag: &str, dir: &Path) -> anyhow::Result<usize> {
     // Git takes forward slashes in pathspecs on every platform.
     let dir = dir.to_string_lossy().replace('\\', "/");
     let grep = format!("--grep={RELEASE_COMMIT_PATTERN}");
-    let count = cmd!(sh, "git rev-list --count --invert-grep {grep} {range} -- {dir}").read()?;
+    let commits = cmd!(sh, "git rev-list --invert-grep {grep} {range} -- {dir}").read()?;
 
-    count.trim().parse().context("count the commits of a crate")
+    let mut count = 0;
+
+    for commit in commits.lines() {
+        if changes_package(sh, commit, &dir)? {
+            count += 1;
+        }
+    }
+
+    Ok(count)
+}
+
+/// Tells whether `commit` changes a file of the crate in `dir` other than its manifest,
+/// or changes the manifest beyond comments and formatting, such as the `# public` markers only this tool reads.
+// UNTESTED: every tracked file under `dir` counts as packaged, which holds while no crate sets `include` or `exclude`.
+// A crate that does would be released for commits touching only files it leaves out of its package;
+// honor those rules here, for instance through `cargo package --list`, before adding them to a manifest.
+fn changes_package(sh: &Shell, commit: &str, dir: &str) -> anyhow::Result<bool> {
+    let parent = format!("{commit}^");
+    let manifest = format!("{dir}/Cargo.toml");
+    let files = cmd!(sh, "git diff --name-only {parent} {commit} -- {dir}")
+        .quiet()
+        .read()?;
+
+    if files.lines().any(|file| file != manifest) {
+        return Ok(true);
+    }
+
+    let read = |revision: &str| -> anyhow::Result<Option<toml::Table>> {
+        let object = format!("{revision}:{manifest}");
+        let text = cmd!(sh, "git show {object}").quiet().read()?;
+        // A manifest that does not parse cannot be compared, so its change counts.
+        Ok(text.parse().ok())
+    };
+
+    match (read(&parent)?, read(commit)?) {
+        (Some(before), Some(after)) => Ok(before != after),
+        _ => Ok(true),
+    }
 }
 
 #[cfg(test)]
@@ -642,19 +679,41 @@ mod tests {
         );
     }
 
-    // oracle: regression Devolutions/IronRDP#2712, whose squash commit on `master` follows the tags of its release branch
-    #[test]
-    fn release_commits_are_not_counted_as_changes() {
-        let dir = std::env::temp_dir().join(format!("xtask-commits-since-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("crates/ironrdp-pdu")).expect("create the test repository");
-        let sh = Shell::new().expect("shell");
-        sh.change_dir(&dir);
+    const MANIFEST: &str =
+        "[package]\nname = \"ironrdp-pdu\"\nversion = \"0.1.0\"\n\n[dependencies]\nironrdp-core = \"0.1\"\n";
 
-        let commit = |subject: &str| {
-            let file = dir.join("crates/ironrdp-pdu/lib.rs");
-            let previous = std::fs::read_to_string(&file).unwrap_or_default();
-            std::fs::write(&file, format!("{previous}// {subject}\n")).expect("write a change");
+    /// A git repository holding the crate `crates/ironrdp-pdu`, tagged `ironrdp-pdu-v0.1.0` at its first commit.
+    struct CrateRepo {
+        dir: PathBuf,
+        sh: Shell,
+    }
+
+    impl CrateRepo {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("xtask-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("crates/ironrdp-pdu/src")).expect("create the test repository");
+            let sh = Shell::new().expect("shell");
+            sh.change_dir(&dir);
+            cmd!(sh, "git init --quiet").run().expect("git init");
+
+            let repo = Self { dir, sh };
+            repo.write("Cargo.toml", MANIFEST);
+            repo.commit("src/lib.rs", "", "feat: first");
+            cmd!(repo.sh, "git -c tag.gpgsign=false tag ironrdp-pdu-v0.1.0")
+                .run()
+                .expect("git tag");
+
+            repo
+        }
+
+        fn write(&self, file: &str, contents: &str) {
+            std::fs::write(self.dir.join("crates/ironrdp-pdu").join(file), contents).expect("write a file");
+        }
+
+        fn commit(&self, file: &str, contents: &str, subject: &str) {
+            self.write(file, contents);
+            let sh = &self.sh;
             cmd!(sh, "git add --all").run().expect("git add");
             cmd!(
                 sh,
@@ -662,20 +721,52 @@ mod tests {
             )
             .run()
             .expect("git commit");
-        };
+        }
 
-        cmd!(sh, "git init --quiet").run().expect("git init");
-        commit("feat: first");
-        cmd!(sh, "git -c tag.gpgsign=false tag ironrdp-pdu-v0.1.0")
-            .run()
-            .expect("git tag");
-        commit("chore(release): prepare for publishing (#2712)");
-        commit("fix: second");
+        fn changes(&self) -> usize {
+            commits_since(&self.sh, "ironrdp-pdu-v0.1.0", Path::new("crates/ironrdp-pdu")).expect("count the commits")
+        }
+    }
 
-        let count = commits_since(&sh, "ironrdp-pdu-v0.1.0", Path::new("crates/ironrdp-pdu"));
-        let _ = std::fs::remove_dir_all(&dir);
+    impl Drop for CrateRepo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
 
-        assert_eq!(count.expect("count the commits"), 1);
+    // oracle: regression Devolutions/IronRDP#2712, whose squash commit on `master` follows the tags of its release branch
+    #[test]
+    fn release_commits_are_not_counted_as_changes() {
+        let repo = CrateRepo::new("release-commit");
+        repo.commit(
+            "src/lib.rs",
+            "// release\n",
+            "chore(release): prepare for publishing (#2712)",
+        );
+        repo.commit("src/lib.rs", "// release\n// fix\n", "fix: second");
+
+        assert_eq!(repo.changes(), 1);
+    }
+
+    // oracle: regression ironrdp-session 0.14.1, planned only for a `# public` comment added to its manifest
+    #[test]
+    fn manifest_comment_is_not_counted_as_a_change() {
+        let repo = CrateRepo::new("manifest-comment");
+        let manifest = MANIFEST.replace("ironrdp-core = \"0.1\"", "ironrdp-core = \"0.1\" # public");
+        repo.commit("Cargo.toml", &manifest, "build: mark public dependencies");
+
+        assert_eq!(repo.changes(), 0);
+    }
+
+    // oracle: spec Cargo Book, The Manifest Format and `cargo package`, which publish the crate's files and its manifest's values
+    #[rstest]
+    #[case::dependency("Cargo.toml", &MANIFEST.replace("\"0.1\"", "\"0.2\""))]
+    #[case::source_file("src/lib.rs", "pub fn f() {}\n")]
+    fn published_change_is_counted(#[case] file: &str, #[case] contents: &str) {
+        let repo = CrateRepo::new(&format!("published-change-{}", file.replace(['/', '.'], "-")));
+        repo.commit(file, contents, "feat: change");
+
+        assert_eq!(repo.changes(), 1);
     }
 
     // oracle: reference crates/ironrdp-svc/CHANGELOG.md, "Update `ironrdp-pdu` public dependency to 0.11"
