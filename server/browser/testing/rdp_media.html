@@ -134,6 +134,9 @@ async function verifyAssertion(assertion, credential, publicKey, challenge) {
         {name: 'ECDSA', hash: 'SHA-256'}, publicKey, derToRawSignature(new Uint8Array(response.signature)), signed);
     return valid ? 'verified' : 'bad signature';
 }
+// The credential webauthn() registers, which passkey() then signs in with.
+let registered;
+const registration = new Promise((resolve, reject) => { registered = {resolve, reject}; });
 async function webauthn() {
     let uvpaa = false;
     for (let i = 0; i < 20; i++) {
@@ -160,6 +163,7 @@ async function webauthn() {
     const aaguid = new TextDecoder().decode(authData.slice(37, 53));
     const publicKey = await crypto.subtle.importKey(
         'spki', credential.response.getPublicKey(), {name: 'ECDSA', namedCurve: 'P-256'}, false, ['verify']);
+    registered.resolve({credential, publicKey});
     const challenge = new Uint8Array(32).fill(8);
     const assertionOutcome = await navigator.credentials.get({
         publicKey: {
@@ -187,6 +191,16 @@ async function webauthn() {
     await Promise.race([fetch('/webauthn-pending'), cancelled]);
     abort.abort();
     return {uvpaa, aaguid, assertionOutcome, abortError: await cancelled};
+}
+// Passkey autofill: the browser offers the client's passkeys in its bottom bar, and the client picks one.
+async function passkey() {
+    const {credential, publicKey} = await registration;
+    if (!await PublicKeyCredential.isConditionalMediationAvailable()) return 'unavailable';
+    const challenge = new Uint8Array(32).fill(10);
+    return navigator.credentials.get({
+        mediation: 'conditional',
+        publicKey: {challenge, rpId: 'localhost', userVerification: 'preferred'},
+    }).then(assertion => verifyAssertion(assertion, credential, publicKey, challenge), error => error.name);
 }
 async function touchAndPlayback() {
     const target = document.getElementById('interactive');
@@ -262,7 +276,11 @@ async function geolocation(connectedGate) {
 }
 exercise('camera', camera);
 exercise('microphone', microphone);
-attempt('webauthn', webauthn);
+// One WebAuthn request at a time: the conditional get() follows the modal ones.
+attempt('webauthn', () => webauthn().catch(error => {
+    registered.reject(error);
+    throw error;
+})).then(() => attempt('passkey', passkey));
 const touchReady = touchAndPlayback();
 attempt('touch', () => touchReady);
 attempt('pen', penInput);

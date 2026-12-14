@@ -144,6 +144,8 @@ try:
                                        "RDP_MEDIA_FIXTURE_RECONNECTED": "0"})
         deadline = time.monotonic() + 60
         expected = {"camera", "microphone", "webauthn", "touch", "pen", "location", "keyboard"}
+        if PROVIDE_DEVICES:
+            expected.add("passkey")
         if args.hotplug:
             wait_results(expected, client, server, deadline)
             client.stdin.write(b"replace\n")
@@ -244,6 +246,12 @@ try:
                 "abortError": "AbortError",
             }:
                 raise AssertionError(f"unexpected WebAuthn result: {webauthn!r}")
+            # The page's conditional get() waits until the client picks the passkey the bottom bar offers.
+            # oracle: spec MS-RDPEWA §2.2.2.2 (the GET_CREDENTIALS response) and Credential Management's "conditional"
+            # mediation, the page verifying the signature; mutant not listing the client's passkeys, not offering them,
+            # or signing in with another credential.
+            if results["passkey"] != "verified":
+                raise AssertionError(f"unexpected passkey autofill result: {results['passkey']!r}")
             log = initial_log
             if "Synthetic WebAuthn assertion signed" not in log:
                 raise AssertionError("client did not sign GetAssertion over RDPEWA")

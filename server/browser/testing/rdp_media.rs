@@ -1,6 +1,6 @@
 use std::f64::consts::TAU;
 use std::io::BufRead as _;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -385,9 +385,25 @@ const P256_Y: [u8; 32] = [
     0x57, 0x6B, 0x31, 0x5E, 0xCE, 0xCB, 0xB6, 0x40, 0x68, 0x37, 0xBF, 0x51, 0xF5,
 ];
 
+/// The first passkey button of the bottom bar on this client's 1280x720 desktop.
+const PASSKEY_BUTTON: (u16, u16) = (350, 702);
+
+/// Whether the client should click the offered passkey: after its keys, so a click that lands before the offer
+/// shows cannot take the page's focus from them, and for at most ten seconds.
+fn picking_passkey(state: &WebAuthnState, keys_sent: bool, clicks: u8) -> bool {
+    keys_sent
+        && clicks < 40
+        && state.credentials_listed.load(Ordering::Acquire)
+        && state.assertions.load(Ordering::Acquire) < 2
+}
+
 #[derive(Default)]
 struct WebAuthnState {
     pending_cancel: Mutex<Option<(Vec<u8>, RdpewaResponseSender)>>,
+    /// Whether the browser asked for this client's passkeys, as passkey autofill does.
+    credentials_listed: AtomicBool,
+    /// How many assertions this client signed.
+    assertions: AtomicU32,
 }
 
 struct WebAuthn {
@@ -405,10 +421,10 @@ impl RdpewaClientHandler for WebAuthn {
         Ok(true)
     }
 
-    // UNTESTED: no suite signs in through passkey autofill yet, as the CEF runtime it needs is still to be built.
-    // Once it is, a conditional get() in rdp_media.html should list this credential in the bottom bar.
+    // The page's conditional get() lists this credential in the bottom bar, where the client then picks it.
     fn get_credentials(&mut self, rp_id: &str) -> RdpewaResult<Vec<CredentialMetadata>> {
         eprintln!("Synthetic WebAuthn credentials listed for {rp_id}");
+        self.state.credentials_listed.store(true, Ordering::Release);
         Ok(vec![CredentialMetadata {
             version: 4,
             credential_id: test_credential_id(rp_id),
@@ -536,6 +552,7 @@ impl RdpewaClientHandler for WebAuthn {
                     }));
                 }
                 let response = build_get_assertion_ctap(rp_id, hash)?;
+                self.state.assertions.fetch_add(1, Ordering::AcqRel);
                 eprintln!("Synthetic WebAuthn assertion signed");
                 Ok(WebAuthnDispatch::Sync(WebAuthnOperationResponse {
                     device_info: DeviceInfo {
@@ -730,6 +747,7 @@ async fn main() -> anyhow::Result<()> {
     let camera_sender = Arc::clone(&sender_slot);
     let webauthn_sender = Arc::clone(&sender_slot);
     let webauthn_state = Arc::new(WebAuthnState::default());
+    let passkey_state = Arc::clone(&webauthn_state);
     let session = CameraRedirectionSession::new();
     let camera = session.select_device(DeviceDescriptor::new(
         "Synthetic camera".into(),
@@ -856,6 +874,7 @@ async fn main() -> anyhow::Result<()> {
             let mut hover_toggle = false;
             let mut touch_attempts = 0u8;
             let mut keys_sent = false;
+            let mut passkey_clicks = 0u8;
             let mut interact_tick = tokio::time::interval(Duration::from_millis(250));
             interact_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut closing = false;
@@ -865,7 +884,22 @@ async fn main() -> anyhow::Result<()> {
                         input.request_close();
                         anyhow::bail!("RDP client timed out");
                     }
-                    _ = interact_tick.tick(), if connected && !closing && (!pointer_received || (rdpei_ready && touch_attempts < 8) || (touch_attempts >= 8 && !keys_sent)) => {
+                    _ = interact_tick.tick(), if connected && !closing && (!pointer_received || (rdpei_ready && touch_attempts < 8) || (touch_attempts >= 8 && !keys_sent) || picking_passkey(&passkey_state, keys_sent, passkey_clicks)) => {
+                        // Once the browser has asked for passkeys, its bottom bar offers this client's; the client
+                        // clicks the first until the page's conditional get() is signed, the second assertion.
+                        if picking_passkey(&passkey_state, keys_sent, passkey_clicks) {
+                            passkey_clicks += 1;
+                            let (x_position, y_position) = PASSKEY_BUTTON;
+                            let events = [PointerFlags::MOVE, PointerFlags::LEFT_BUTTON | PointerFlags::DOWN, PointerFlags::LEFT_BUTTON]
+                                .map(|flags| FastPathInputEvent::MouseEvent(MousePdu {
+                                    flags,
+                                    number_of_wheel_rotation_units: 0,
+                                    x_position,
+                                    y_position,
+                                }));
+                            let _ = input.try_send(RdpInputEvent::FastPath(events.into_iter().collect()));
+                            eprintln!("Synthetic passkey clicked");
+                        }
                         // The taps focus the page, which then gets the keys.
                         if touch_attempts >= 8 && !keys_sent {
                             keys_sent = true;

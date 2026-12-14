@@ -238,10 +238,10 @@ index 9e4649349b..921710be8c 100644
  }
 diff --git a/content/browser/webauth/remote_authenticator.cc b/content/browser/webauth/remote_authenticator.cc
 new file mode 100644
-index 0000000000..1c7e74d68b
+index 0000000000..38a0ef77fc
 --- /dev/null
 +++ b/content/browser/webauth/remote_authenticator.cc
-@@ -0,0 +1,667 @@
+@@ -0,0 +1,683 @@
 +// Copyright 2026 The Chromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -262,6 +262,7 @@ index 0000000000..1c7e74d68b
 +#include "base/location.h"
 +#include "base/memory/weak_ptr.h"
 +#include "base/no_destructor.h"
++#include "base/scoped_observation.h"
 +#include "base/task/sequenced_task_runner.h"
 +#include "base/task/single_thread_task_runner.h"
 +#include "build/build_config.h"
@@ -715,6 +716,18 @@ index 0000000000..1c7e74d68b
 +  }
 +
 +  // device::FidoRequestHandlerBase::Observer:
++  // The request handler consults its observer as authenticators are found, so
++  // the delegate has to observe it to hold conditional requests and offer
++  // their passkeys.
++  void StartObserving(
++      device::FidoRequestHandlerBase* request_handler) override {
++    request_handler_observation_.Observe(request_handler);
++  }
++
++  void StopObserving(device::FidoRequestHandlerBase* request_handler) override {
++    request_handler_observation_.Reset();
++  }
++
 +  bool EmbedderControlsAuthenticatorDispatch(
 +      const device::FidoAuthenticator& authenticator) override {
 +    return ui_presentation_ == UIPresentation::kAutofill ||
@@ -801,6 +814,9 @@ index 0000000000..1c7e74d68b
 +  std::string authenticator_id_;
 +  std::vector<device::DiscoverableCredentialMetadata> offered_;
 +  uint64_t offer_id_ = 0;
++  base::ScopedObservation<device::FidoRequestHandlerBase,
++                          device::FidoRequestHandlerBase::Observer>
++      request_handler_observation_{this};
 +  base::WeakPtrFactory<RemoteAuthenticatorRequestDelegate> weak_factory_{this};
 +};
 +
