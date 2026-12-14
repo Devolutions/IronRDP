@@ -56,6 +56,7 @@ impl RdpdrConfiguration {
             }
 
             let backend = ironrdp_rdpdr_native::backend::NixRdpdrBackend::new(root.clone());
+            // Per the `RedirectedDrive` invariant, this is the only drive, so it takes the first drive ID.
             return Ok(ironrdp::rdpdr::Rdpdr::new(Box::new(backend), computer_name.to_owned())
                 .with_drives(Some(vec![(1, name.clone())])));
         }
