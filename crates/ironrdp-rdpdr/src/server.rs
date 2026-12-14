@@ -787,7 +787,7 @@ impl RdpdrServer {
             // No request is sent, so nothing will answer this `CompletionId`.
             // Forget it, or a completion that carries it would be taken for the answer to a request the client never
             // received.
-            self.pending_irps.complete(completion_id);
+            self.pending_irps.complete(completion_id, device_id);
             return Err(encode_err!(error));
         }
 
