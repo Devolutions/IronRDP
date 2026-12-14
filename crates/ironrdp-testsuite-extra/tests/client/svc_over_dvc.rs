@@ -216,6 +216,30 @@ fn clipboard_messages_go_on_the_clipboard_dynamic_channel() {
     );
 }
 
+/// Which RAIL dynamic channels a RemoteApp session listens for under each option.
+// oracle: mutant an option registering no listener, the other channel's, or one it did not ask for
+#[rstest]
+#[case::neither(false, false, (false, false))]
+#[case::rail(true, false, (true, false))]
+#[case::rail_v2(false, true, (false, true))]
+#[case::both(true, true, (true, true))]
+fn rail_dvc_options_select_the_listeners(#[case] rail: bool, #[case] rail_v2: bool, #[case] expected: (bool, bool)) {
+    let config = config(|builder| {
+        builder
+            .with_remote_application_mode(true)
+            .with_rail_dvc(rail)
+            .with_rail_v2_dvc(rail_v2)
+    });
+    let mut connector = ironrdp_client::__test_build_connector(&config, None).expect("build connector");
+
+    let actual = (
+        listens_for(&mut connector, ironrdp_rail::dvc::CHANNEL_NAME),
+        listens_for(&mut connector, ironrdp_rail::dvc::V2_CHANNEL_NAME),
+    );
+
+    assert_eq!(actual, expected);
+}
+
 fn rail_stage() -> ActiveStage {
     let config = config(|builder| builder.with_remote_application_mode(true).with_rail_dvc(true));
     let connector = ironrdp_client::__test_build_connector(&config, None).expect("build connector");

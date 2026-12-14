@@ -8482,6 +8482,7 @@ mod tests {
         );
     }
 
+    // oracle: mutant deferred RDPDR messages routed off the static channel the processor lives on, or dropped
     #[cfg(feature = "rdpdr")]
     #[test]
     fn deferred_rdpdr_messages_use_the_static_channel() {
@@ -8525,6 +8526,7 @@ mod tests {
         );
     }
 
+    // oracle: mutant a dynamic drive turning on drive capability for a channel built without it
     #[cfg(feature = "rdpdr")]
     #[test]
     fn dynamic_drives_do_not_enable_drive_capability() {
@@ -8589,6 +8591,7 @@ mod tests {
         assert_eq!(pending, BTreeMap::from([(7, None), (8, Some("F:".to_owned()))]));
     }
 
+    // oracle: mutant a dynamic drive addition or removal not reaching the RDPDR processor
     #[cfg(feature = "rdpdr")]
     #[test]
     fn dynamic_drive_changes_reach_the_rdpdr_processor() {

@@ -159,7 +159,7 @@ ironrdp-rdcleanpath = { path = "../ironrdp-rdcleanpath", version = "0.3" }
 ironrdp-vmconnect = { path = "../ironrdp-vmconnect", version = "0.2", optional = true }
 ironrdp-cfg = { path = "../ironrdp-cfg", version = "0.4" } # public
 ironrdp-propertyset = { path = "../ironrdp-propertyset", version = "0.1" } # public
-ironrdp-rail = { path = "../ironrdp-rail", version = "0.3" }
+ironrdp-rail = { path = "../ironrdp-rail", version = "0.3" } # public
 ironrdp-rdpemsc = { path = "../ironrdp-rdpemsc", version = "0.1.0" }
 ironrdp-rdpeci = { path = "../ironrdp-rdpeci", version = "0.1.0", optional = true }
 
