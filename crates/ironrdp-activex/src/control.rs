@@ -131,8 +131,7 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_BINARY, REG_OPTION_NON_VOLATILE, RegCloseKey, RegCreateKeyExW,
-    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
 };
 use windows::Win32::System::Variant::{
     VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_BSTR, VT_BYREF, VT_DISPATCH, VT_EMPTY, VT_I4, VT_UI4,
@@ -5200,7 +5199,28 @@ fn wide_registry_value(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(core::iter::once(0)).collect()
 }
 
-fn certificate_exception_is_trusted(endpoint: &str, fingerprint: &[u8; 32]) -> bool {
+/// The host and account a connection records as its `UsernameHint` once the sign-in completes, never in public mode.
+fn username_hint_for(settings: &Settings, public_mode: bool) -> Option<(String, String)> {
+    if public_mode {
+        return None;
+    }
+    let host = settings.server.trim();
+    let account = crate::stock_state::hint_account(&settings.domain, &settings.username)?;
+    (!host.is_empty()).then(|| (host.to_owned(), account))
+}
+
+/// Whether the user chose to trust this certificate for the computer `endpoint` names, and whether that choice covers the failure.
+///
+/// The choice is the `CertHash` mstscax.dll shares, or an exception earlier releases of this control kept under their own key.
+fn certificate_exception_is_trusted(root: &str, endpoint: &str, fingerprint: &[u8; 32], reason: &str) -> bool {
+    crate::stock_state::exception_covers(reason)
+        && (crate::stock_state::cert_hash_matches(root, crate::stock_state::endpoint_host(endpoint), fingerprint)
+            // A private state root must not fall back to the real per-user registry.
+            || (root == crate::stock_state::TERMINAL_SERVER_CLIENT_KEY
+                && legacy_certificate_exception_is_trusted(endpoint, fingerprint)))
+}
+
+fn legacy_certificate_exception_is_trusted(endpoint: &str, fingerprint: &[u8; 32]) -> bool {
     let key_path = wide_registry_value(&certificate_exception_key(endpoint));
     let value_name = wide_registry_value("Sha256");
     let mut key = HKEY::default();
@@ -5231,43 +5251,6 @@ fn certificate_exception_is_trusted(endpoint: &str, fingerprint: &[u8; 32]) -> b
     };
     let _ = unsafe { RegCloseKey(key) };
     read.is_ok() && size == stored.len() as u32 && stored == *fingerprint
-}
-
-fn persist_certificate_exception(endpoint: &str, fingerprint: &[u8; 32]) -> Result<()> {
-    let key_path = wide_registry_value(&certificate_exception_key(endpoint));
-    let value_name = wide_registry_value("Sha256");
-    let mut key = HKEY::default();
-    let created = unsafe {
-        RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(key_path.as_ptr()),
-            None,
-            PCWSTR::null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_READ | KEY_WRITE,
-            None,
-            &mut key,
-            None,
-        )
-    };
-    if !created.is_ok() {
-        return Err(Error::from_hresult(HRESULT::from_win32(created.0)));
-    }
-    let written = unsafe {
-        RegSetValueExW(
-            key,
-            PCWSTR(value_name.as_ptr()),
-            None,
-            REG_BINARY,
-            Some(fingerprint.as_slice()),
-        )
-    };
-    let _ = unsafe { RegCloseKey(key) };
-    if written.is_ok() {
-        Ok(())
-    } else {
-        Err(Error::from_hresult(HRESULT::from_win32(written.0)))
-    }
 }
 
 type TaskDialogIndirectProcedure =
@@ -9043,6 +9026,10 @@ pub(crate) struct Control {
     clipboard_backend: RefCell<Option<WinClipboard>>,
     connection_generation: Cell<u64>,
     login_complete_fired: Cell<bool>,
+    /// The registry key holding the per-server state mstscax.dll shares, which tests point at a private key.
+    stock_state_root: Cell<&'static str>,
+    /// The host and account of the connection being made, recorded as its `UsernameHint` once the sign-in completes.
+    pending_username_hint: RefCell<Option<(String, String)>>,
     /// The session ID the server reported with the last completed logon, or zero before one.
     remote_session_id: Cell<u32>,
     remote_size: Cell<Option<(i32, i32)>>,
@@ -9505,6 +9492,8 @@ impl Control {
             clipboard_backend: RefCell::new(None),
             connection_generation: Cell::new(0),
             login_complete_fired: Cell::new(false),
+            stock_state_root: Cell::new(crate::stock_state::TERMINAL_SERVER_CLIENT_KEY),
+            pending_username_hint: RefCell::new(None),
             remote_session_id: Cell::new(0),
             remote_size: Cell::new(None),
             configured_monitor_topology: RefCell::new(None),
@@ -11758,6 +11747,7 @@ impl Control {
         endpoint: &str,
         fingerprint: &[u8; 32],
         validation_reason: &str,
+        can_remember: bool,
     ) -> CertificateDecision {
         self.fire_event(DISPID_ON_AUTHENTICATION_WARNING_DISPLAYED, &[]);
 
@@ -11772,7 +11762,14 @@ impl Control {
         ));
         let expanded_information = HSTRING::from(format!("Validation detail: {validation_reason}"));
         let continue_text = HSTRING::from("Continue");
-        let remember_text = HSTRING::from("Remember this certificate for this server");
+        // UNTESTED: The native dialog must match the Windows wording and omit the checkbox when `can_remember` is false.
+        // It shares the Windows exception store; check both cases in an isolated Windows profile when changing the dialog.
+        let remember_text = HSTRING::from("Don't ask me again for connections to this computer");
+        let remember_prompt = if can_remember {
+            PCWSTR(remember_text.as_ptr())
+        } else {
+            PCWSTR::null()
+        };
         let buttons = [TASKDIALOG_BUTTON {
             nButtonID: CERTIFICATE_WARNING_CONTINUE_BUTTON,
             pszButtonText: PCWSTR(continue_text.as_ptr()),
@@ -11795,7 +11792,7 @@ impl Control {
             cRadioButtons: 0,
             pRadioButtons: ptr::null(),
             nDefaultRadioButton: 0,
-            pszVerificationText: PCWSTR(remember_text.as_ptr()),
+            pszVerificationText: remember_prompt,
             pszExpandedInformation: PCWSTR(expanded_information.as_ptr()),
             pszExpandedControlText: PCWSTR::null(),
             pszCollapsedControlText: PCWSTR::null(),
@@ -11807,7 +11804,7 @@ impl Control {
         };
         let decision = match task_dialog_indirect(&dialog, &mut button, &mut remember) {
             Some(Ok(())) if button == CERTIFICATE_WARNING_CONTINUE_BUTTON => CertificateDecision::Accept {
-                remember: remember.as_bool(),
+                remember: can_remember && remember.as_bool(),
             },
             Some(Ok(())) => CertificateDecision::Reject,
             Some(Err(error)) => {
@@ -12253,12 +12250,22 @@ impl Control {
                     response,
                     ..
                 } => {
-                    let decision = self.prompt_for_certificate_exception(&endpoint, &fingerprint, &validation_reason);
+                    let can_remember = !public_mode && crate::stock_state::exception_covers(&validation_reason);
+                    let decision = self.prompt_for_certificate_exception(
+                        &endpoint,
+                        &fingerprint,
+                        &validation_reason,
+                        can_remember,
+                    );
                     if let CertificateDecision::Accept { remember: true } = decision
-                        && !public_mode
-                        && let Err(error) = persist_certificate_exception(&endpoint, &fingerprint)
+                        && can_remember
+                        && let Err(error) = crate::stock_state::persist_cert_hash(
+                            self.stock_state_root.get(),
+                            crate::stock_state::endpoint_host(&endpoint),
+                            &fingerprint,
+                        )
                     {
-                        tracing::warn!(?error, "Unable to persist ActiveX certificate exception");
+                        tracing::warn!(%error, "Unable to persist ActiveX certificate exception");
                     }
                     let _ = response.send(decision);
                 }
@@ -12319,6 +12326,13 @@ impl Control {
                 WorkerEvent::RemoteSessionId { session_id, .. } => self.remote_session_id.set(session_id),
                 WorkerEvent::LoginComplete { .. } => {
                     if self.state.get() == ConnectionState::Connected && !self.login_complete_fired.replace(true) {
+                        let hint = self.pending_username_hint.borrow_mut().take();
+                        if let Some((host, account)) = hint
+                            && let Err(error) =
+                                crate::stock_state::persist_username_hint(self.stock_state_root.get(), &host, &account)
+                        {
+                            tracing::warn!(%error, "Unable to record the account that signed in");
+                        }
                         self.fire_event(DISPID_ON_LOGIN_COMPLETE, &[]);
                     }
                 }
@@ -13103,6 +13117,7 @@ impl Control {
         let authentication_level = compatibility.authentication_level;
         let authentication_level_set = compatibility.authentication_level_set;
         let public_mode = compatibility.public_mode;
+        *self.pending_username_hint.borrow_mut() = username_hint_for(&settings, public_mode);
         let use_multimon = compatibility.use_multimon;
         let auto_reconnect_maximum_attempts = (compatibility.enable_auto_reconnect
             && !compatibility.extended.disable_auto_reconnect
@@ -13193,6 +13208,7 @@ impl Control {
             _ => "RdpWorker::GraphicsProfile:InvalidColorDepth",
         });
         let generation = self.connection_generation.get().wrapping_add(1);
+        let stock_state_root = self.stock_state_root.get();
         let certificate_validation_callback = if certificate_prompt_enabled {
             let certificate_events = Arc::clone(&self.events);
             let certificate_event_posted = Arc::clone(&self.event_posted);
@@ -13200,7 +13216,9 @@ impl Control {
             let callback: ironrdp_tls::CertificateValidationCallback =
                 Arc::new(move |certificate_der, endpoint, validation_reason| {
                     let fingerprint = certificate_fingerprint(certificate_der);
-                    if !public_mode && certificate_exception_is_trusted(endpoint, &fingerprint) {
+                    if !public_mode
+                        && certificate_exception_is_trusted(stock_state_root, endpoint, &fingerprint, validation_reason)
+                    {
                         trace_host_call("RdpWorker::TlsCertificateValidation:TrustedException");
                         return true;
                     }
@@ -29609,6 +29627,127 @@ try {
 
         events.close();
         assert!(!producer.join().expect("static channel producer"));
+    }
+
+    #[test]
+    fn the_first_completed_sign_in_records_the_username_hint_once() {
+        // oracle: reference mstscax.dll records the signed-in account after logon.
+        let root = crate::stock_state::tests::ScratchRoot::new();
+        let control = Control::new();
+        control.stock_state_root.set(root.path);
+        control.connection_generation.set(7);
+        control.state.set(ConnectionState::Connecting);
+        *control.pending_username_hint.borrow_mut() = Some(("rdp.example".to_owned(), "CONTOSO\\alice".to_owned()));
+
+        control
+            .events
+            .events
+            .lock()
+            .expect("event queue is available")
+            .push(WorkerEvent::LoginComplete { generation: 7 });
+        control.dispatch_pending_events();
+        // A sign-in reported before the connection is up records nothing.
+        assert_eq!(
+            crate::stock_state::tests::read_text(root.path, "rdp.example", "UsernameHint"),
+            None
+        );
+
+        control.state.set(ConnectionState::Connected);
+        control
+            .events
+            .events
+            .lock()
+            .expect("event queue is available")
+            .push(WorkerEvent::LoginComplete { generation: 7 });
+        control.dispatch_pending_events();
+        assert_eq!(
+            crate::stock_state::tests::read_text(root.path, "rdp.example", "UsernameHint").as_deref(),
+            Some("CONTOSO\\alice")
+        );
+        crate::stock_state::persist_username_hint(root.path, "rdp.example", "other")
+            .expect("the updated hint is stored");
+        control
+            .events
+            .events
+            .lock()
+            .expect("event queue is available")
+            .push(WorkerEvent::LoginComplete { generation: 7 });
+        control.dispatch_pending_events();
+        assert_eq!(
+            crate::stock_state::tests::read_text(root.path, "rdp.example", "UsernameHint").as_deref(),
+            Some("other")
+        );
+    }
+
+    #[test]
+    fn public_mode_and_a_missing_account_record_no_username_hint() {
+        // oracle: reference mstscax.dll does not persist the account in public mode.
+        let settings = Settings {
+            server: " rdp.example ".to_owned(),
+            domain: "CONTOSO".to_owned(),
+            username: "alice".to_owned(),
+            ..Settings::default()
+        };
+        assert_eq!(
+            username_hint_for(&settings, false),
+            Some(("rdp.example".to_owned(), "CONTOSO\\alice".to_owned()))
+        );
+        assert_eq!(username_hint_for(&settings, true), None);
+        let anonymous = Settings {
+            username: String::new(),
+            ..settings.clone()
+        };
+        assert_eq!(username_hint_for(&anonymous, false), None);
+        let serverless = Settings {
+            server: String::new(),
+            ..settings
+        };
+        assert_eq!(username_hint_for(&serverless, false), None);
+    }
+
+    #[test]
+    fn a_stored_cert_hash_is_honoured_only_for_the_errors_it_covers() {
+        // oracle: reference mstscax.dll remembers the exact certificate by host for issuer and name errors.
+        let root = crate::stock_state::tests::ScratchRoot::new();
+        let certificate = b"leaf certificate";
+        let fingerprint = certificate_fingerprint(certificate);
+        let unknown_issuer = "invalid peer certificate: UnknownIssuer";
+        let expired = "invalid peer certificate: certificate expired: verification time 2 (UNIX), but certificate is not valid after 1 (1 seconds ago)";
+
+        assert!(!certificate_exception_is_trusted(
+            root.path,
+            "rdp.example:3389",
+            &fingerprint,
+            unknown_issuer
+        ));
+        crate::stock_state::persist_cert_hash(root.path, "rdp.example", &fingerprint)
+            .expect("the fingerprint is stored");
+
+        // mstscax.dll keys the exception by host, so it covers every port of that host.
+        assert!(certificate_exception_is_trusted(
+            root.path,
+            "rdp.example:3389",
+            &fingerprint,
+            unknown_issuer
+        ));
+        assert!(certificate_exception_is_trusted(
+            root.path,
+            "rdp.example:3390",
+            &fingerprint,
+            unknown_issuer
+        ));
+        assert!(!certificate_exception_is_trusted(
+            root.path,
+            "rdp.example:3389",
+            &fingerprint,
+            expired
+        ));
+        assert!(!certificate_exception_is_trusted(
+            root.path,
+            "rdp.example:3389",
+            &certificate_fingerprint(b"another certificate"),
+            unknown_issuer
+        ));
     }
 
     #[test]

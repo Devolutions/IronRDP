@@ -463,11 +463,12 @@ unconfigured; an explicit non-2 value remains authoritative. `AuthenticationLeve
 to on-path attacks and is only appropriate for an isolated development or test endpoint. On an
 otherwise-invalid certificate, the control fires `OnAuthenticationWarningDisplayed` (DISPID 18),
 shows a synchronous host-owned warning, then fires `OnAuthenticationWarningDismissed` (DISPID 19).
-Continuing accepts only that exact certificate fingerprint for the connection; the optional
-**Remember** choice stores its SHA-256 fingerprint under the IronRDP-owned per-user key
-`HKCU\Software\Devolutions\IronRDP\ActiveX\TrustedCertificates`. `PublicMode` suppresses lookup of
-remembered exceptions. The control intentionally does not read or write Microsoft's `Terminal
-Server Client\Servers` registry values.
+Continuing accepts only that exact certificate fingerprint for the connection.
+For an untrusted issuer or a name mismatch, **Don't ask me again for connections to this computer** saves the leaf certificate's SHA-256 fingerprint as `CertHash` under `HKCU\Software\Microsoft\Terminal Server Client\Servers\<host>`.
+The exception is shared with Windows Remote Desktop Connection and applies to the host regardless of port.
+The control also honors matching exceptions from its older IronRDP-specific store for those same validation errors.
+After sign-in completes, the control writes the account name, not its password, as `UsernameHint` under the same per-host key.
+`PublicMode` neither looks up nor saves certificate exceptions and does not write a username hint.
 
 The warning is implemented with the operating system's `TaskDialogIndirect` UI when the host
 provides the Common Controls v6 entry point. Hosts without it reject the certificate rather than
