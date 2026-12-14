@@ -291,6 +291,10 @@ impl WindowsClipboardPump {
                         return;
                     }
                 };
+                // The hidden clipboard monitor runs on this background pump thread and never
+                // receives `WM_ACTIVATEAPP`, so announce local clipboard updates regardless of
+                // foreground state (`owns_clipboard()` still suppresses remote echoes).
+                clipboard.set_announce_while_active(true);
 
                 // Ensure the thread's Win32 message queue is instantiated before publishing `thread_id`
                 // so a prompt `PostThreadMessageW(..., WM_QUIT, ...)` from `Drop` cannot race queue creation.
