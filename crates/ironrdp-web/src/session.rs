@@ -3372,7 +3372,7 @@ mod tests {
         }
     }
 
-    // oracle: reference rdclientax.dll 2.0.1747.0 DecodeCapsConfirm at 0x180720230 (a 12.x confirmation turns AVC on)
+    // oracle: mutant version 12 sets advertised, whose confirmation turns on AVC the client cannot decode
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn without_h264_version_12_sets_are_left_out() {

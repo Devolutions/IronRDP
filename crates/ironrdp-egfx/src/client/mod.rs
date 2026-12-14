@@ -511,7 +511,8 @@ pub struct GraphicsPipelineClient {
     state: ClientState,
     /// Sent after the counted capability sets; see [`Self::with_extended_capabilities`].
     extended_caps: Vec<CapabilitySet>,
-    /// Versions of the extended sets the last advertise carried, the only ones a confirmation may name.
+    /// INVARIANT: holds the versions of the extended sets the most recent advertise carried (empty before the first
+    /// one); a confirmation of any other version 12 version is ignored.
     advertised_extended: Vec<CapabilityVersion>,
     negotiated_caps: Option<CapabilitySet>,
     codec_caps: CodecCapabilities,
@@ -624,7 +625,8 @@ impl GraphicsPipelineClient {
     /// the count a server reads; see [Extended capability sets].
     /// The same codec filter applies as to the counted sets, so a set implying AVC is dropped without an H.264
     /// decoder returning YUV planes.
-    /// As in Windows App, a confirmation of a version 12 set that was not advertised fails.
+    /// A confirmation of a version 12 set that was not advertised is ignored, as MS-RDPEGFX 3.3.5.19 has a client
+    /// ignore a set it does not know; Windows App fails it instead.
     ///
     /// [Extended capability sets]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-egfx/PROTOCOL.md#extended-capability-sets
     #[must_use]
@@ -685,6 +687,8 @@ impl GraphicsPipelineClient {
             return None;
         }
         let pdu = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(core::slice::from_ref(caps)));
+        // The reset advertises no extended set.
+        self.advertised_extended.clear();
         self.state = ClientState::Resetting;
         // The reset discards the bitmap cache; save it first, and let the confirmation offer it
         // again, so the server can paste from it without uploading the tiles anew.
@@ -1179,26 +1183,24 @@ impl GraphicsPipelineClient {
                 "server confirmed an unadvertised graphics reset version"
             ));
         }
-        // Windows App fails the confirmation of a version 12 set it did not send; see "Confirmation" in
-        // crates/ironrdp-egfx/PROTOCOL.md. Since the advertise drops sets the decoder cannot honor, this also keeps a
-        // confirmed set from turning on a codec there is no decoder for. A later version is ignored below, as
-        // MS-RDPEGFX 3.3.5.19 has a client ignore a set it does not know.
-        if VERSION_12_FAMILY.contains(&cap.version.0) && !self.advertised_extended.contains(&cap.version) {
-            return Err(pdu_other_err!(
-                "server confirmed an unadvertised extended graphics capability version"
-            ));
-        }
+        // A version 12 set the client did not advertise is ignored like an unknown version, as MS-RDPEGFX 3.3.5.19 has
+        // a client ignore a set it does not know. Since the advertise drops sets the decoder cannot honor, this also
+        // keeps a confirmed set from turning on a codec there is no decoder for. Windows App fails such a confirmation
+        // instead; see "Confirmation" in crates/ironrdp-egfx/PROTOCOL.md.
+        let unadvertised =
+            VERSION_12_FAMILY.contains(&cap.version.0) && !self.advertised_extended.contains(&cap.version);
+        let parsed = if unadvertised { Ok(None) } else { cap.parsed() };
         // Server confirms a single capability set. If we cannot interpret it
-        // (unknown version, or malformed body), we still transition to Active
+        // (unknown or unadvertised version, or malformed body), we still transition to Active
         // to avoid hanging the session, but we keep `negotiated_caps` empty
         // and skip the typed callback so consumers don't observe a confirm
         // they can't reason about.
-        let cap = match cap.parsed() {
+        let cap = match parsed {
             Ok(Some(typed)) => typed,
             Ok(None) => {
                 warn!(
                     version = cap.version.0,
-                    "Server confirmed an unknown EGFX capability version; proceeding with defaults"
+                    "Server confirmed an unknown or unadvertised EGFX capability version; proceeding with defaults"
                 );
                 self.negotiated_caps = None;
                 self.codec_caps = CodecCapabilities::default();

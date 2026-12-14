@@ -1076,8 +1076,10 @@ impl CodecCapabilities {
                 thin_client: flags.contains(CapabilitiesV107Flags::AVC_THIN_CLIENT),
                 remotefx_progressive: true,
             },
-            // What the client expects after confirming these versions is not documented, so the server assumes the
-            // least: no AVC and the small cache.
+            // Windows App turns AVC on once a server confirms one of these versions (see "Confirmation" in
+            // crates/ironrdp-egfx/PROTOCOL.md), which lets the server send AVC but does not require it, and reads no
+            // other codec or cache flag from the set. The server therefore takes the choices that ask nothing of the
+            // client: no AVC, no progressive RemoteFX, and the small cache.
             CapabilitySet::V12_1 { .. } | CapabilitySet::V12_2 { .. } => Self {
                 avc420: false,
                 avc444: false,
