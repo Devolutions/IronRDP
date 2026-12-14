@@ -10,7 +10,7 @@ use core::time::Duration;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::{Arc, LazyLock, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
 
 use ironrdp_acceptor::{
@@ -45,8 +45,8 @@ use ironrdp_rdpdr as rdpdr;
 use ironrdp_rdpeai as rdpeai;
 use ironrdp_rdpsnd as rdpsnd;
 use ironrdp_server_session::{
-    AInputHandler, MAX_FASTPATH_UPDATE_SIZE, NegotiatedActivation, ServerActiveStage, ServerActiveStageBuilder,
-    ServerActiveStageOutput, encode_disconnect_provider_ultimatum, heartbeat::HeartbeatGate,
+    AInputHandler, LinkState, MAX_FASTPATH_UPDATE_SIZE, NegotiatedActivation, ServerActiveStage,
+    ServerActiveStageBuilder, ServerActiveStageOutput, TimerConfig, encode_disconnect_provider_ultimatum,
 };
 use ironrdp_svc::{
     ChannelFlags, StaticChannelSet, SvcMessage, SvcProcessor, SvcProcessorMessages, server_encode_svc_messages,
@@ -202,12 +202,33 @@ const FINALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 /// value; change both together.
 const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The current time on a monotonic clock, for the session, which reads no clock of its own.
+/// The clock a connection loop gives the session, which reads no clock of its own.
 ///
-/// Only differences are meaningful, so the epoch is arbitrary.
-fn monotonic_now() -> MonotonicInstant {
-    static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
-    MonotonicInstant::from_millis(u64::try_from(EPOCH.elapsed().as_millis()).unwrap_or(u64::MAX))
+/// It is tokio's clock, so a test that pauses and advances tokio's time moves the session's timers with it.
+/// Its zero is the start of the connection that owns it, not a process-wide moment, so a clock that a test advanced
+/// for one connection can't leave another one waiting for a time that has already passed.
+/// Only differences are meaningful.
+#[derive(Clone, Copy)]
+struct SessionClock {
+    epoch: tokio::time::Instant,
+}
+
+impl SessionClock {
+    fn start() -> Self {
+        Self {
+            epoch: tokio::time::Instant::now(),
+        }
+    }
+
+    /// The current time on the clock.
+    fn now(self) -> MonotonicInstant {
+        MonotonicInstant::from_millis(u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX))
+    }
+
+    /// When a deadline the session reports falls on tokio's clock.
+    fn deadline(self, deadline: MonotonicInstant) -> tokio::time::Instant {
+        self.epoch + Duration::from_millis(deadline.as_millis())
+    }
 }
 
 /// Action to take after a client disconnects.
@@ -2363,6 +2384,8 @@ fn captured_credssp_identity(
 /// observed by the next one, so it needs no manual reset between connections.
 struct ConnectionDriver {
     stage: ServerActiveStage,
+    /// The clock every reading the session gets comes from, so that its timers and its probes agree.
+    clock: SessionClock,
     /// The handles this connection hands to the display backend, cloned at each activation so every call to
     /// [`RdpServerDisplay::updates`] on the same connection gets the same ones.
     display: DisplayContext,
@@ -2401,6 +2424,7 @@ impl ConnectionDriver {
         pending_udp_accept: Option<task::JoinHandle<Option<multitransport::UdpTransportHandle>>>,
     ) -> Self {
         Self {
+            clock: SessionClock::start(),
             stage,
             display,
             udp_transport: None,
@@ -2451,7 +2475,7 @@ impl ConnectionDriver {
     fn process(&mut self, action: Action, frame: &[u8]) -> ServerResult<Vec<ServerActiveStageOutput>> {
         let mut outputs = self
             .stage
-            .process(action, frame, monotonic_now())
+            .process(action, frame, self.clock.now())
             .map_err_kind("process a client frame", ServerErrorKind::Session)?;
         outputs.extend(self.start_deferred_rdpsnd()?);
         Ok(outputs)
@@ -5438,7 +5462,7 @@ impl RdpServer {
                             .and_then(crate::gfx::egfx_channel_id);
                         let outputs = conn
                             .stage
-                            .encode_egfx_messages(egfx_channel_id, messages, monotonic_now())
+                            .encode_egfx_messages(egfx_channel_id, messages, conn.clock.now())
                             .map_err_kind("encode graphics pipeline messages", ServerErrorKind::Session)?;
                         if self.execute_connection_outputs(conn, writer, None, outputs).await? {
                             *events = pending.collect();
@@ -5447,15 +5471,13 @@ impl RdpServer {
                     }
                 },
                 ServerEvent::AutoDetectRttRequest => {
-                    for data in conn
+                    let outputs = conn
                         .stage
-                        .drive_autodetect(monotonic_now())
-                        .map_err_kind("encode auto-detect requests", ServerErrorKind::Session)?
-                    {
-                        writer
-                            .write_all(&data)
-                            .await
-                            .map_err(|e| ServerError::io("write_all", e))?;
+                        .drive_autodetect(conn.clock.now())
+                        .map_err_kind("encode auto-detect requests", ServerErrorKind::Session)?;
+                    if self.execute_connection_outputs(conn, writer, None, outputs).await? {
+                        *events = pending.collect();
+                        return Ok(ControlFlow::Break(LoopExit::Disconnect));
                     }
                 }
             }
@@ -5538,7 +5560,6 @@ impl RdpServer {
     {
         let mut writer = QueuedWriter::new(queue);
         debug!("Starting client loop");
-        let heartbeat = self.heartbeat.filter(|_| conn.stage.client_supports_heartbeat());
         let display_updates = self.display.lock().await.updates(conn.display.clone()).await;
         let mut display_updates = match display_updates {
             Ok(display_updates) => display_updates,
@@ -5557,20 +5578,20 @@ impl RdpServer {
         let mut buffer = vec![0u8; 4096];
         let mut events = Vec::with_capacity(100);
 
-        let mut cookie_interval = tokio::time::interval(AUTO_RECONNECT_COOKIE_UPDATE_INTERVAL);
-        cookie_interval.tick().await;
         let mut cliprdr_interval = tokio::time::interval(CLIPRDR_DRIVE_TIMEOUTS_INTERVAL);
         cliprdr_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         cliprdr_interval.tick().await;
-        // Start after one period and skip missed ticks rather than burst after a stalled write.
-        let mut heartbeat_timer = heartbeat.map(|config| {
-            let period = Duration::from_secs(u64::from(config.period_secs.max(1)));
-            let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            (interval, config)
-        });
-        let mut heartbeat_gate = HeartbeatGate::new(queue.writes.get());
-        let mut heartbeat_tick_stalled = false;
+        // The session owns the heartbeat and cookie timers.
+        // Each skips the ticks it misses rather than bursting after a stalled write.
+        // The heartbeat starts one period from now, and a cookie rotation that is already running keeps its deadline
+        // across a Deactivation-Reactivation Sequence.
+        let mut timers = TimerConfig::default().with_cookie_rotation(AUTO_RECONNECT_COOKIE_UPDATE_INTERVAL);
+        if let Some(heartbeat) = self.heartbeat {
+            timers = timers.with_heartbeat(heartbeat);
+        }
+        let clock = conn.clock;
+        conn.stage
+            .start_timers(clock.now(), LinkState::new(queue.writes.get(), true), timers);
 
         // The pending accept task is only borrowed while waiting.
         // It belongs to the connection, not to this loop: A Deactivation-Reactivation ends the loop without repeating
@@ -5590,13 +5611,10 @@ impl RdpServer {
             // Back-pressure: display updates and server events are taken only
             // when what was queued before is on the wire.
             let queue_idle = queued_bytes == 0;
-            if heartbeat_tick_stalled && queue_idle {
-                heartbeat_tick_stalled = false;
-                heartbeat_gate = HeartbeatGate::new(queue.writes.get());
-                if let Some((interval, _)) = heartbeat_timer.as_mut() {
-                    interval.reset();
-                }
+            if queue_idle {
+                conn.stage.note_queue_idle(clock.now(), queue.writes.get());
             }
+            let timer_deadline = conn.stage.poll_timeout().map(|deadline| clock.deadline(deadline));
             let mut replies = false;
             let result = tokio::select! {
                 // Wakes the loop when the queue drains or the replies fall to
@@ -5685,35 +5703,18 @@ impl RdpServer {
                     }
                     ConnectionIteration::state(result)
                 }
-                _ = cookie_interval.tick() => {
-                    self.rotate_auto_reconnect_cookie(conn, &mut writer)
-                        .await?;
-                    ConnectionIteration::state(ControlFlow::Continue(()))
-                }
-                config = async {
-                    match heartbeat_timer.as_mut() {
-                        Some((interval, config)) => {
-                            interval.tick().await;
-                            *config
-                        }
+                () = async {
+                    match timer_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
                         None => core::future::pending().await,
                     }
                 } => {
-                    // Keep polling the interval while a write is queued so `MissedTickBehavior::Skip` drops overdue
-                    // ticks; once a tick-spanning write drains, start a full idle period from completion.
-                    let outputs = if !queue_idle {
-                        heartbeat_tick_stalled = true;
-                        Vec::new()
-                    } else if heartbeat_gate.tick(queue.writes.get()) {
-                        conn.stage
-                            .encode_heartbeat(&config)
-                            .map_err_kind("encode a heartbeat", ServerErrorKind::Session)?
-                            .map(ServerActiveStageOutput::ResponseFrame)
-                            .into_iter()
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
+                    // The session decides what is due: A heartbeat only when the connection was idle, a skipped tick
+                    // while a write is queued, and the hourly cookie rotation.
+                    let outputs = conn
+                        .stage
+                        .handle_timeout(clock.now(), LinkState::new(queue.writes.get(), queue_idle))
+                        .map_err_kind("run the connection timers", ServerErrorKind::Session)?;
                     ConnectionIteration::outputs(outputs)
                 }
                 accepted = async move {
@@ -5754,7 +5755,7 @@ impl RdpServer {
                         debug!("UDP transport closed, continuing TCP-only for the rest of the session");
                         continue;
                     };
-                    let mut outputs = conn.stage.process_tunnel_sub_headers(monotonic_now(), &message.sub_headers);
+                    let mut outputs = conn.stage.process_tunnel_sub_headers(clock.now(), &message.sub_headers);
                     if !message.data.is_empty() {
                         replies = true;
                         outputs.extend(conn.process_udp_payload(&message.data)?);
@@ -6393,6 +6394,15 @@ impl RdpServer {
                     conn.display.display_suppressed.store(suppressed, Ordering::Relaxed);
                 }
                 ServerActiveStageOutput::AutoDetect(measurement) => conn.display.autodetect.publish(measurement),
+                ServerActiveStageOutput::RotateAutoReconnectCookie => {
+                    // UNTESTED: that the hourly deadline in the connection loop reaches this arm.
+                    // The rotation is sent only under TLS or Hybrid security, which the in-process connection tests
+                    // don't run.
+                    // Only the session's side of it, when it is due, is tested.
+                    // When changing the loop's timer arm, check with a TLS server and tokio's clock paused that a
+                    // rotation follows an hour later.
+                    self.rotate_auto_reconnect_cookie(conn, writer).await?;
+                }
                 ServerActiveStageOutput::Disconnect => return Ok(true),
                 output => warn!(?output, "Unhandled session output"),
             }

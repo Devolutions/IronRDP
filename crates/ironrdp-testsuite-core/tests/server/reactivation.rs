@@ -25,6 +25,7 @@ use ironrdp_pdu::mcs;
 use ironrdp_pdu::rdp::capability_sets::CapabilitySet;
 use ironrdp_pdu::rdp::headers::{ShareControlHeader, ShareControlPdu, ShareDataPdu};
 use ironrdp_pdu::x224::X224;
+use ironrdp_server::heartbeat::HeartbeatConfig;
 use ironrdp_server::{
     BitmapUpdate, DesktopSize, DisplayContext, DisplayUpdate, DynamicChannelFactory, GfxContext, GfxDvcBridge,
     GfxServerFactory, GfxServerHandle, KeyboardEvent, MouseEvent, PixelFormat, RdpServer, RdpServerDisplay,
@@ -211,6 +212,156 @@ async fn factory_channel_remains_registered_across_reactivation() {
             panic!("small ECHO message must fit one chunk");
         };
         assert_eq!(data.into_data(), vec![0x71, 0x82]);
+        client
+            .write_all(
+                &encode_vec(&X224(mcs::DisconnectProviderUltimatum {
+                    reason: mcs::DisconnectReason::UserRequested,
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(server.run_connection(server_stream), client);
+    result.unwrap();
+}
+
+const HEARTBEAT: HeartbeatConfig = HeartbeatConfig {
+    period_secs: 10,
+    warning_count: 3,
+    reconnect_count: 7,
+};
+
+/// Reads the next frame, which a server that paused tokio's clock sends only once its timer is due.
+async fn read_after_timer(client: &mut TokioFramed<DuplexStream>) -> Vec<u8> {
+    tokio::time::timeout(Duration::from_secs(120), client.read_pdu())
+        .await
+        .expect("the server's timer must fire")
+        .unwrap()
+        .1
+        .to_vec()
+}
+
+fn assert_heartbeat(frame: &[u8], message_channel: u16) {
+    let data = decode::<X224<mcs::SendDataIndication<'_>>>(frame)
+        .expect("an MCS Send Data Indication")
+        .0;
+    assert_eq!(
+        data.channel_id, message_channel,
+        "a heartbeat goes over the message channel"
+    );
+    // oracle: spec MS-RDPBCGR §2.2.16.1 (Basic Security Header with SEC_HEARTBEAT, then reserved, period, count1 and
+    // count2)
+    assert_eq!(
+        &data.user_data[data.user_data.len() - 8..],
+        [0x00, 0x40, 0x00, 0x00, 0x00, 10, 3, 7]
+    );
+}
+
+// oracle: mutant starting the session's timers once per connection, so that the first heartbeat after a reactivation is
+// due on the first loop's schedule, which the traffic of the reactivation turns into a skipped tick
+#[tokio::test(start_paused = true)]
+async fn the_heartbeat_period_restarts_with_the_connection_loop_after_a_reactivation() {
+    let (sender, receiver) = mpsc::channel(1);
+    let mut server = RdpServer::builder()
+        .with_addr(([127, 0, 0, 1], 0))
+        .with_no_security()
+        .with_no_input()
+        .with_display_handler(Display::new(receiver))
+        .build();
+    server.enable_heartbeat(HEARTBEAT);
+    let (client, server_stream) = tokio::io::duplex(16 * 1024);
+    let client = async move {
+        let mut client = TokioFramed::new(client);
+        let activation = super::activation::play_client_with_heartbeat_support(&mut client).await;
+        let message_channel = activation.message_channel_id.expect("a message channel");
+        // Three seconds into the first loop's first period.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        sender
+            .send(DisplayUpdate::Resize(DesktopSize {
+                width: 1024,
+                height: 768,
+            }))
+            .await
+            .unwrap();
+        let deactivate = read_frame(&mut client).await;
+        let deactivate = decode::<X224<mcs::SendDataIndication<'_>>>(&deactivate).unwrap().0;
+        assert!(matches!(
+            decode::<ShareControlHeader>(&deactivate.user_data)
+                .unwrap()
+                .share_control_pdu,
+            ShareControlPdu::ServerDeactivateAll(_)
+        ));
+        super::activation::reactivate_client_with_capabilities(
+            &mut client,
+            DesktopSize {
+                width: 1280,
+                height: 720,
+            },
+            Vec::new(),
+        )
+        .await;
+        let reactivated = tokio::time::Instant::now();
+
+        let frame = read_after_timer(&mut client).await;
+
+        assert_heartbeat(&frame, message_channel);
+        let waited = reactivated.elapsed();
+        assert!(
+            Duration::from_secs(10) <= waited && waited < Duration::from_secs(11),
+            "the heartbeat is due one period after the loop began, not after {waited:?}"
+        );
+        client
+            .write_all(
+                &encode_vec(&X224(mcs::DisconnectProviderUltimatum {
+                    reason: mcs::DisconnectReason::UserRequested,
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(server.run_connection(server_stream), client);
+    result.unwrap();
+}
+
+// oracle: spec MS-RDPBCGR §2.2.16.1 (a Heartbeat PDU SHOULD only be sent when no other PDUs have been sent to the
+// client in a given heartbeat interval)
+// oracle: mutant a loop that reports the same write count at every call, so that the session sees no traffic and sends
+// a heartbeat at the end of the first period
+#[tokio::test(start_paused = true)]
+async fn traffic_in_a_heartbeat_period_holds_the_heartbeat_back_through_the_connection_loop() {
+    let (sender, receiver) = mpsc::channel(1);
+    let mut server = RdpServer::builder()
+        .with_addr(([127, 0, 0, 1], 0))
+        .with_no_security()
+        .with_no_input()
+        .with_display_handler(Display::new(receiver))
+        .build();
+    server.enable_heartbeat(HEARTBEAT);
+    let (client, server_stream) = tokio::io::duplex(16 * 1024);
+    let client = async move {
+        let mut client = TokioFramed::new(client);
+        let activation = super::activation::play_client_with_heartbeat_support(&mut client).await;
+        let message_channel = activation.message_channel_id.expect("a message channel");
+        let started = tokio::time::Instant::now();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        sender.send(DisplayUpdate::HidePointer).await.unwrap();
+        let (action, _pointer) = tokio::time::timeout(Duration::from_secs(5), client.read_pdu())
+            .await
+            .expect("the pointer update must arrive")
+            .unwrap();
+        assert_eq!(action, Action::FastPath);
+
+        let frame = read_after_timer(&mut client).await;
+
+        assert_heartbeat(&frame, message_channel);
+        let waited = started.elapsed();
+        assert!(
+            Duration::from_secs(20) <= waited && waited < Duration::from_secs(21),
+            "the pointer update at 5 s makes the tick at 10 s a busy interval, so the heartbeat comes at 20 s, not at \
+             {waited:?}"
+        );
         client
             .write_all(
                 &encode_vec(&X224(mcs::DisconnectProviderUltimatum {
