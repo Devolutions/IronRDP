@@ -561,6 +561,15 @@ fn changes_package(sh: &Shell, commit: &str, dir: &str) -> anyhow::Result<bool> 
     }
 
     let read = |revision: &str| -> anyhow::Result<Option<toml::Table>> {
+        // A commit that adds or removes the manifest leaves nothing to compare on one side, so its change counts.
+        let listed = cmd!(sh, "git ls-tree --name-only {revision} -- {manifest}")
+            .quiet()
+            .read()?;
+
+        if listed.is_empty() {
+            return Ok(None);
+        }
+
         let object = format!("{revision}:{manifest}");
         let text = cmd!(sh, "git show {object}").quiet().read()?;
         // A manifest that does not parse cannot be compared, so its change counts.
@@ -716,6 +725,15 @@ mod tests {
 
         fn commit(&self, file: &str, contents: &str, subject: &str) {
             self.write(file, contents);
+            self.commit_all(subject);
+        }
+
+        fn commit_removal(&self, file: &str, subject: &str) {
+            std::fs::remove_file(self.dir.join("crates/ironrdp-pdu").join(file)).expect("remove a file");
+            self.commit_all(subject);
+        }
+
+        fn commit_all(&self, subject: &str) {
             let sh = &self.sh;
             cmd!(sh, "git add --all").run().expect("git add");
             cmd!(
@@ -783,6 +801,16 @@ mod tests {
         repo.commit(file, contents, "feat: change");
 
         assert_eq!(repo.changes(), 1);
+    }
+
+    // oracle: spec Cargo Book, `cargo package`, which packages nothing without a manifest, so removing or restoring one changes what is published
+    #[test]
+    fn manifest_removal_and_restoration_are_counted() {
+        let repo = CrateRepo::new("manifest-removal");
+        repo.commit_removal("Cargo.toml", "build: remove the manifest");
+        repo.commit("Cargo.toml", MANIFEST, "build: restore the manifest");
+
+        assert_eq!(repo.changes(), 2);
     }
 
     // oracle: reference crates/ironrdp-svc/CHANGELOG.md, "Update `ironrdp-pdu` public dependency to 0.11"
