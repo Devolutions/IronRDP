@@ -8,6 +8,8 @@ use ironrdp::pdu::geometry::Rectangle as _;
 use ironrdp_client::rdp::{AutoReconnectDecision, RdpOutputEvent};
 use tracing::{debug, trace};
 
+#[cfg(windows)]
+use self::clipboard::WindowsClipboardPump;
 use self::clipboard::{ChannelCliprdrBackendFactory, ClipboardEvent, dispatch_clipboard_event};
 use crate::error::ffi::CallbackError;
 
@@ -221,6 +223,8 @@ pub mod ffi {
     use ironrdp_client::rdp::{RdpClient, RdpInputEvent, RdpInputSender};
     use ironrdp_propertyset::PropertySet;
 
+    #[cfg(windows)]
+    use super::WindowsClipboardPump;
     use super::{ChannelCliprdrBackendFactory, EventQueues, build_client_config, dispatch_clipboard_event};
     use super::{dispatch_output_event, scancode_from_u16_and_flag};
     use crate::error::ffi::{CallbackError, IronRdpError};
@@ -440,21 +444,40 @@ pub mod ffi {
         pub(super) queues: Arc<EventQueues>,
         pub(super) event_receiver_taken: bool,
         pub(super) worker: Option<JoinHandle<()>>,
+        #[cfg(windows)]
+        pub(super) clipboard_pump: Option<WindowsClipboardPump>,
     }
 
     impl RdpClientSession {
         /// Starts an `RdpClient` session on its own background OS thread using `properties`.
         pub fn connect(properties: &RdpPropertySet, options: RdpClientOptions) -> Result<Box<Self>, Box<IronRdpError>> {
             let config = build_client_config(&properties.0, options.certificate_validation)?;
+            #[cfg(windows)]
+            let use_native_clipboard = !options.managed_clipboard
+                && matches!(
+                    config.channels().clipboard,
+                    ironrdp_client::config::ClipboardType::Enable
+                );
             let queues = Arc::new(EventQueues::default());
             let (output_sender, mut output_receiver) = output_channel(32);
 
             let mut client = RdpClient::new(config, output_sender).with_desktop_updates();
+            let input_sender = client.input_sender();
+
+            #[cfg(windows)]
+            let mut clipboard_pump = None;
+
             if options.managed_clipboard {
                 client = client
                     .with_cliprdr_backend_factory(Box::new(ChannelCliprdrBackendFactory::new(Arc::clone(&queues))));
+            } else {
+                #[cfg(windows)]
+                if use_native_clipboard {
+                    let (factory, pump) = WindowsClipboardPump::start(input_sender.clone())?;
+                    client = client.with_cliprdr_backend_factory(factory);
+                    clipboard_pump = Some(pump);
+                }
             }
-            let input_sender = client.input_sender();
 
             let worker_queues = Arc::clone(&queues);
             let worker = std::thread::Builder::new()
@@ -488,6 +511,8 @@ pub mod ffi {
                 queues,
                 event_receiver_taken: false,
                 worker: Some(worker),
+                #[cfg(windows)]
+                clipboard_pump,
             }))
         }
 
@@ -639,9 +664,15 @@ pub mod ffi {
 impl Drop for ffi::RdpClientSession {
     fn drop(&mut self) {
         self.input_sender.request_close();
+        // Join the Tokio worker before stopping the Win32 clipboard pump so any final
+        // `WinCliprdrBackend` event sent during teardown is still drained without blocking.
         if let Some(worker) = self.worker.take() {
             debug!("Joining ironrdp-dotnet-client worker thread on drop");
             let _ = worker.join();
+        }
+        #[cfg(windows)]
+        {
+            drop(self.clipboard_pump.take());
         }
     }
 }

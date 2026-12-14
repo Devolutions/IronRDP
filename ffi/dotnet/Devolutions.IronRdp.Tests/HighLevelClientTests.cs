@@ -236,8 +236,11 @@ internal static class HighLevelClientTests
             client.UnicodeKey('A', pressed: true);
             client.ReleaseAllKeys();
 
-            // Wait until the server has observed all Fast-Path Input PDUs (Mouse + Wheel + Keys + Unicode + ReleaseAll).
-            WaitUntil(() => server.ReceivedFastPathInputs.Count >= 9, TimeSpan.FromSeconds(10), "server receives Fast-Path input PDUs");
+            // Wait until the server has observed the final ReleaseAllKeys PDU (releasing Unicode 'A').
+            WaitUntil(
+                () => server.ReceivedFastPathInputs.Any(pdu => ContainsSequence(pdu, [0x81, 0x41, 0x00])),
+                TimeSpan.FromSeconds(10),
+                "server receives all Fast-Path input PDUs through ReleaseAllKeys");
 
             var allInputBytes = server.ReceivedFastPathInputs.ToArray();
             // Verify mouse move (10, 20): Fast-Path Pointer Event (code 0x20, flags PTRFLAGS_MOVE=0x0800, x=10, y=20).
@@ -448,6 +451,64 @@ internal static class HighLevelClientTests
                 return listener.PointerPositions.Contains((3, 4));
             }, TimeSpan.FromSeconds(10), "subsequent event after callback error");
         });
+
+        if (OperatingSystem.IsWindows())
+        {
+            // Regression test: WinClipboard uses a bounded sync_channel(8) drained by WM_CLIPRDR_BACKEND_EVENT
+            // on a dedicated STA Win32 message loop. Pumping >16 events must never block the Tokio thread or Dispose().
+            yield return ("high-level RdpClient native Windows clipboard pumps >16 events without deadlocking and disposes promptly", () =>
+            {
+                using var server = new MockRdpServer(withClipboard: true);
+                using var props = BuildLoopbackProps(server.Port, clipboard: true, width: 16, height: 12);
+                var listener = new RecordingClientListener();
+
+                var client = RdpClient.Connect(
+                    props,
+                    listener,
+                    clipboardListener: null,
+                    CertificateValidationMode.DangerouslyAcceptInvalidCertificate);
+
+                try
+                {
+                    WaitUntil(() =>
+                    {
+                        client.WaitAndPollEvents(TimeSpan.FromMilliseconds(50));
+                        return listener.Connected;
+                    }, TimeSpan.FromSeconds(10), "Connected with native Windows clipboard");
+
+                    // Initialize CLIPRDR channel.
+                    server.SendCliprdrPdu(msgType: 0x0007, msgFlags: 0x0000, [
+                        0x01, 0x00, 0x00, 0x00,
+                        0x01, 0x00, 0x0c, 0x00,
+                        0x02, 0x00, 0x00, 0x00,
+                        0x02, 0x00, 0x00, 0x00,
+                    ]);
+                    server.SendCliprdrPdu(msgType: 0x0001, msgFlags: 0x0000, []);
+
+                    // Flood 18 CB_FORMAT_LIST updates (>2x WinClipboard's sync_channel(8) capacity).
+                    byte[] unicodeTextFormatList = [0x0d, 0x00, 0x00, 0x00, 0x00, 0x00];
+                    for (int i = 0; i < 18; i++)
+                    {
+                        server.SendCliprdrPdu(msgType: 0x0002, msgFlags: 0x0000, unicodeTextFormatList);
+                    }
+
+                    // Follow with a Fast-Path pointer update: only arrives if the Tokio thread did not deadlock on WinClipboard.
+                    server.SendPdu(BuildFastPathPointerPosition(42, 43));
+                    WaitUntil(() =>
+                    {
+                        client.WaitAndPollEvents(TimeSpan.FromMilliseconds(50));
+                        return listener.PointerPositions.Contains((42, 43));
+                    }, TimeSpan.FromSeconds(10), "pointer update after >16 native clipboard events");
+                }
+                finally
+                {
+                    var disposeTimer = Stopwatch.StartNew();
+                    client.Dispose();
+                    disposeTimer.Stop();
+                    True(disposeTimer.Elapsed < TimeSpan.FromSeconds(2), $"Dispose took {disposeTimer.Elapsed.TotalMilliseconds:F0} ms");
+                }
+            });
+        }
     }
 
     private static RdpPropertySet BuildLoopbackProps(int port, bool clipboard, int width = 16, int height = 12)

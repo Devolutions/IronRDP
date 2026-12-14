@@ -40,6 +40,8 @@ public partial class MainWindow : Window, IRdpClientListener
 
     private WriteableBitmap? _cursorBitmap;
     private Cursor? _customCursor;
+    private ushort _lastRequestedWidth;
+    private ushort _lastRequestedHeight;
 
     public MainWindow()
     {
@@ -461,20 +463,15 @@ public partial class MainWindow : Window, IRdpClientListener
 
     private void OnImageSizeChanged(object? sender, SizeChangedEventArgs e)
     {
-        if (_client is null || _stopping)
+        var (width, height) = ComputeDesktopSize(e.NewSize);
+        if (width == _lastRequestedWidth && height == _lastRequestedHeight)
         {
             return;
         }
 
-        var (width, height) = ComputeDesktopSize(e.NewSize);
-        try
-        {
-            _client.Resize(width, height);
-        }
-        catch (Exception ex)
-        {
-            Trace.TraceWarning($"Resize failed: {ex.Message}");
-        }
+        _lastRequestedWidth = width;
+        _lastRequestedHeight = height;
+        TrySendInput(c => c.Resize(width, height));
     }
 
     private void TrySendInput(System.Action<RdpClient> send)
