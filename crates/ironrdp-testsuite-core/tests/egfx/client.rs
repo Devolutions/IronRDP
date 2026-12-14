@@ -8,7 +8,7 @@ use ironrdp_egfx::pdu::{
     Avc420BitmapStream, Avc420Region, Avc444BitmapStream, CacheToSurfacePdu, CapabilitiesAdvertisePdu,
     CapabilitiesConfirmPdu, CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags,
     CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet, CapabilityVersion, Codec1Type, Color,
-    CreateSurfacePdu, DeleteSurfacePdu, Encoding, EndFramePdu, GfxPdu, Guid, MapSurfaceToOutputPdu,
+    CreateSurfacePdu, DeleteSurfacePdu, Encoding, EndFramePdu, GfxPdu, MapSurfaceToOutputPdu,
     MapSurfaceToScaledWindowPdu, MapSurfaceToWindowPdu, PixelFormat, Point, RawCapabilitySet, ResetGraphicsPdu,
     SolidFillPdu, StartFramePdu, SurfaceToCachePdu, Timestamp, WireToSurface1Pdu, encode_avc420_bitmap_stream,
 };
@@ -17,6 +17,8 @@ use ironrdp_graphics::zgfx::{CompressionMode, Compressor, compress_and_wrap_egfx
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 use proptest::prelude::*;
 use rstest::rstest;
+
+use super::capabilities::{GLOBAL_CONTEXT, LOCAL_CONTEXT};
 
 // ============================================================================
 // Test Handler
@@ -619,20 +621,14 @@ impl H264Decoder for YuvH264Decoder {
 }
 
 fn v12_sets() -> Vec<CapabilitySet> {
-    let context = Guid::from_fields(
-        0x1b2a_c62b,
-        0x8902,
-        0x4341,
-        [0x9f, 0x34, 0xc7, 0x2c, 0x0a, 0xb8, 0x99, 0x3e],
-    );
     vec![
         CapabilitySet::V12_1 {
-            global_context: context,
-            local_context: context,
+            global_context: GLOBAL_CONTEXT,
+            local_context: LOCAL_CONTEXT,
         },
         CapabilitySet::V12_2 {
-            global_context: context,
-            local_context: context,
+            global_context: GLOBAL_CONTEXT,
+            local_context: LOCAL_CONTEXT,
         },
     ]
 }
@@ -697,6 +693,25 @@ fn client_rejects_a_confirmed_extended_version_it_did_not_advertise() {
     let confirm = GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(&v12_sets()[0]));
 
     assert!(client.process(0, &encode_for_process(&confirm)).is_err());
+}
+
+// oracle: spec MS-RDPEGFX §3.3.5.19 (a confirmed capability set the client does not know is ignored)
+#[test]
+fn client_ignores_a_confirmed_version_past_the_version_12_family() {
+    let mut client = GraphicsPipelineClient::new(Box::new(TestHandler::new()), Some(Box::new(YuvH264Decoder)))
+        .with_extended_capabilities(v12_sets());
+    client.start(0).expect("start should succeed");
+    let confirm = GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu(RawCapabilitySet {
+        version: CapabilityVersion(0x000D_0100),
+        data: vec![0; 4],
+    }));
+
+    client
+        .process(0, &encode_for_process(&confirm))
+        .expect("an unknown version is ignored");
+
+    assert!(client.is_active());
+    assert_eq!(client.negotiated_capabilities(), None);
 }
 
 // oracle: reference rdclientax.dll 2.0.1747.0 ParseConfirm at 0x1807366C0 (only a version sent as an extended set)

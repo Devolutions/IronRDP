@@ -1455,8 +1455,7 @@ impl<'a> Decode<'a> for CacheEntryMetadata {
 ///
 /// The first field holds the capability sets that `capsSetCount` counts.
 /// The second holds the extended capability sets that Windows App sends after them, up to the end of the PDU, which
-/// `capsSetCount` does not count and [MS-RDPEGFX] does not describe; see "Extended capability sets" in the crate's
-/// `PROTOCOL.md`.
+/// `capsSetCount` does not count and [MS-RDPEGFX] does not describe; see [Extended capability sets].
 /// A server that reads only the counted sets ignores them.
 ///
 /// Decoded on its own, the PDU takes every byte after the counted sets as extended sets.
@@ -1464,6 +1463,7 @@ impl<'a> Decode<'a> for CacheEntryMetadata {
 ///
 /// [2.2.2.18]: <https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/9cc3cf56-148d-44bf-9dea-5f5e6970c00f>
 /// [MS-RDPEGFX]: <https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0>
+/// [Extended capability sets]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-egfx/PROTOCOL.md#extended-capability-sets
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilitiesAdvertisePdu(pub Vec<RawCapabilitySet>, pub Vec<RawCapabilitySet>);
@@ -1785,10 +1785,11 @@ pub enum CapabilitySet {
     },
     /// Version 12.1, which [MS-RDPEGFX] does not describe.
     ///
-    /// Windows App sends it as an extended capability set; see "Extended capability sets" in the crate's `PROTOCOL.md`.
+    /// Windows App sends it as an extended capability set; see [Extended capability sets].
     /// The data is the two encoder contexts and nothing else.
     ///
     /// [MS-RDPEGFX]: <https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0>
+    /// [Extended capability sets]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-egfx/PROTOCOL.md#extended-capability-sets
     V12_1 {
         /// The encoder global context (`EncoderGlobalContext`).
         global_context: Guid,
@@ -1930,7 +1931,9 @@ impl CapabilityVersion {
     pub const V12_2: Self = Self(0xc_0200);
     /// Version 12.3, the display protection set Windows App adds after 12.1 and 12.2.
     ///
-    /// No [`CapabilitySet`] variant decodes it; see "Extended capability sets" in the crate's `PROTOCOL.md`.
+    /// No [`CapabilitySet`] variant decodes it; see [Extended capability sets].
+    ///
+    /// [Extended capability sets]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-egfx/PROTOCOL.md#extended-capability-sets
     pub const V12_3: Self = Self(0xc_0301);
 
     /// Returns `true` if this build decodes this version into a dedicated `CapabilitySet` variant.

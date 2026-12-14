@@ -103,8 +103,8 @@ use crate::pdu::{
 /// the same bound the RemoteFX Progressive path applies.
 const MAX_RFX_CLIPPING_WORK: usize = 1 << 20;
 
-/// The lowest extended capability set version; Windows App confirms versions from here on a separate path.
-const FIRST_EXTENDED_VERSION: CapabilityVersion = CapabilityVersion(0x000C_0000);
+/// The version 12 family of extended capability sets, whose confirmation Windows App handles on a separate path.
+const VERSION_12_FAMILY: core::ops::RangeInclusive<u32> = 0x000C_0000..=0x000C_FFFF;
 
 /// Max capacity to keep for decompressed buffer when cleared.
 const MAX_DECOMPRESSED_BUFFER_CAPACITY: usize = 16384; // 16 KiB
@@ -221,7 +221,10 @@ impl CodecCapabilities {
                 thin_client: flags.contains(CapabilitiesV107Flags::AVC_THIN_CLIENT),
             },
             // Windows App enables AVC when the server confirms one of these versions, and they carry no cache flag;
-            // see "Extended capability sets" in the crate's `PROTOCOL.md`.
+            // see "Confirmation" in crates/ironrdp-egfx/PROTOCOL.md.
+            // UNTESTED: that AVC444 and the full cache are what a server expects after confirming one. Windows App has
+            // a single AVC switch, which this maps to both AVC modes, and reads no cache flag from the set; check
+            // these against a server that confirms a version 12 set before relying on them.
             CapabilitySet::V12_1 { .. } | CapabilitySet::V12_2 { .. } => Self {
                 avc420: true,
                 avc444: true,
@@ -618,10 +621,12 @@ impl GraphicsPipelineClient {
     /// Advertise `caps` as extended capability sets, after the ones [`GraphicsPipelineHandler::capabilities`] returns.
     ///
     /// Windows App sends its version 12.x sets this way ([`CapabilitySet::V12_1`], [`CapabilitySet::V12_2`]), outside
-    /// the count a server reads; see "Extended capability sets" in the crate's `PROTOCOL.md`.
+    /// the count a server reads; see [Extended capability sets].
     /// The same codec filter applies as to the counted sets, so a set implying AVC is dropped without an H.264
     /// decoder returning YUV planes.
-    /// As in Windows App, a confirmation of an extended version that was not advertised fails.
+    /// As in Windows App, a confirmation of a version 12 set that was not advertised fails.
+    ///
+    /// [Extended capability sets]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-egfx/PROTOCOL.md#extended-capability-sets
     #[must_use]
     pub fn with_extended_capabilities(mut self, caps: Vec<CapabilitySet>) -> Self {
         self.extended_caps = caps;
@@ -1174,10 +1179,11 @@ impl GraphicsPipelineClient {
                 "server confirmed an unadvertised graphics reset version"
             ));
         }
-        // Windows App fails the confirmation of an extended version it did not send; see "Confirmation" in the
-        // crate's `PROTOCOL.md`. Since the advertise drops sets the decoder cannot honor, this also keeps a
-        // confirmed set from turning on a codec there is no decoder for.
-        if cap.version.0 >= FIRST_EXTENDED_VERSION.0 && !self.advertised_extended.contains(&cap.version) {
+        // Windows App fails the confirmation of a version 12 set it did not send; see "Confirmation" in
+        // crates/ironrdp-egfx/PROTOCOL.md. Since the advertise drops sets the decoder cannot honor, this also keeps a
+        // confirmed set from turning on a codec there is no decoder for. A later version is ignored below, as
+        // MS-RDPEGFX 3.3.5.19 has a client ignore a set it does not know.
+        if VERSION_12_FAMILY.contains(&cap.version.0) && !self.advertised_extended.contains(&cap.version) {
             return Err(pdu_other_err!(
                 "server confirmed an unadvertised extended graphics capability version"
             ));

@@ -17,14 +17,14 @@ use ironrdp_egfx::pdu::{
 use proptest::{prelude::*, sample::select};
 
 /// The default encoder global context of Windows App is `{69754bc2-6052-4a43-9261-bc80310fa829}`.
-const GLOBAL_CONTEXT: Guid = Guid::from_fields(
+pub(super) const GLOBAL_CONTEXT: Guid = Guid::from_fields(
     0x6975_4bc2,
     0x6052,
     0x4a43,
     [0x92, 0x61, 0xbc, 0x80, 0x31, 0x0f, 0xa8, 0x29],
 );
 /// The DirectStream encoder local context is `{1b2ac62b-8902-4341-9f34-c72c0ab8993e}`.
-const LOCAL_CONTEXT: Guid = Guid::from_fields(
+pub(super) const LOCAL_CONTEXT: Guid = Guid::from_fields(
     0x1b2a_c62b,
     0x8902,
     0x4341,
@@ -177,6 +177,7 @@ fn graphics_pdu_takes_extended_sets_up_to_its_length() {
 }
 
 /// `encode(decode(wire)) == wire` for counted and extended sets of any version.
+// oracle: property round-trip
 #[test]
 fn advertise_with_extended_sets_roundtrips() {
     proptest!(|(
