@@ -329,9 +329,8 @@ impl WinClipboard {
 
     /// Announces local clipboard changes to the remote even while this process is active.
     ///
-    /// By default, changes made while a window of this process is active are taken to come from
-    /// the remote session and are not announced. A RemoteApp client, whose windows sit among local
-    /// ones, turns this on so that copies made outside the remote apps always reach them.
+    /// By default, all local changes are announced, including those made while this process is active.
+    /// Set this to `false` to suppress announcements while the process is active.
     pub fn set_announce_while_active(&self, announce: bool) {
         if let Some(state) = &self.state {
             state.set_announce_while_active(announce);

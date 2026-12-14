@@ -20,8 +20,8 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Ole::{OleGetClipboard, OleSetClipboard, OleUninitialize};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowThreadProcessId, KillTimer, SetTimer, WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP,
-    WM_CLIPBOARDUPDATE, WM_NCDESTROY, WM_RENDERALLFORMATS, WM_RENDERFORMAT, WM_TIMER,
+    DestroyWindow, GetForegroundWindow, GetWindowThreadProcessId, KillTimer, SetTimer, WA_INACTIVE, WM_ACTIVATE,
+    WM_ACTIVATEAPP, WM_CLIPBOARDUPDATE, WM_NCDESTROY, WM_RENDERALLFORMATS, WM_RENDERFORMAT, WM_TIMER,
 };
 use windows::core::{HRESULT, Interface as _};
 
@@ -404,10 +404,8 @@ impl WinClipboardImpl {
             }
         }
 
-        if local_format_ids.is_empty() {
-            return Ok(None);
-        }
-
+        // An offer with no usable formats still replaces the local clipboard: the remote copy
+        // superseded whatever was there, so keeping it would paste stale contents.
         // We need to be clipboard owner to be able to set clipboard data
         let mut clipboard = OwnedOsClipboard::new(self.window)?;
         // Before sending delayed-rendered data, we need to clear clipboard first.
@@ -721,13 +719,11 @@ impl ClipboardWindowState {
         let foreground_window = unsafe { GetForegroundWindow() };
         // SAFETY: The output is writable; a missing foreground window leaves the process ID at zero.
         unsafe { GetWindowThreadProcessId(foreground_window, Some(&mut foreground_process)) };
-        let window_is_active = foreground_process == std::process::id();
-
         Self {
             inner: UnsafeCell::new(inner),
             busy: Cell::new(false),
-            window_is_active: Cell::new(window_is_active),
-            announce_while_active: Cell::new(false),
+            window_is_active: Cell::new(foreground_process == std::process::id()),
+            announce_while_active: Cell::new(true),
             missed_backend_events: Cell::new(0),
             missed_clipboard_update: Cell::new(false),
             missed_retry_timer: Cell::new(false),
@@ -778,14 +774,9 @@ impl ClipboardWindowState {
     }
 
     fn on_clipboard_update(&self, ctx: &mut WinClipboardImpl) {
-        // We need to send copy message from remote only when window is NOT active, because if
-        // it is active, then user wants to perform copy from remote instead. Also, we need to
-        // check that we are not the source of the clipboard change, because if we are,
-        // then we don't need to send copy message to remote.
-        //
-        // A RemoteApp client shares the desktop with local apps, and its windows are often
-        // active while the clipboard changes elsewhere (clipboard history, background tools), so
-        // it announces every change it did not make itself.
+        // Every change this backend did not make itself is announced, as the Windows reference
+        // client does, so a local copy replaces an earlier remote copy even while this process is
+        // active. A host can opt into suppressing changes made while one of its windows is active.
         let suppressed_by_focus = self.window_is_active.get() && !self.announce_while_active.get();
         if !(suppressed_by_focus || ctx.owns_clipboard()) {
             ctx.handle_event(BackendEvent::ClipboardUpdated);
@@ -806,7 +797,7 @@ pub(crate) fn release(window: HWND, state: Rc<ClipboardWindowState>) {
     teardown(window, &state);
 }
 
-/// Takes the remote data object off the clipboard, detaches the window and uninitializes OLE.
+/// Removes the remote data object, destroys the owned window and uninitializes OLE.
 ///
 /// The caller holds a reference to `state` besides the subclass's, which this releases.
 fn teardown(window: HWND, state: &ClipboardWindowState) {
@@ -832,6 +823,12 @@ fn teardown(window: HWND, state: &ClipboardWindowState) {
         // SAFETY: The subclass held a reference from `Rc::into_raw`, and can't use it anymore. The
         // caller's reference keeps `state` alive past this.
         drop(unsafe { Rc::from_raw(core::ptr::from_ref(state)) });
+        // UNTESTED: Deferred and cross-thread release must destroy this HWND on its creating thread, as Windows requires.
+        // Exercise those message paths when changing teardown.
+        // SAFETY: The clipboard owns this window, and teardown runs on its creating thread.
+        if let Err(error) = unsafe { DestroyWindow(window) } {
+            error!(%error, "Failed to destroy clipboard window");
+        }
     } else {
         // Already removed on `WM_NCDESTROY`, with its reference.
         debug!("Clipboard window subclass already removed");
@@ -882,7 +879,7 @@ pub(crate) unsafe extern "system" fn clipboard_subproc(
             // SAFETY: `DefSubclassProc` is always safe to call in context of subclass event loop
             unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
         }
-        // We need to keep track of window state to distinguish between local and remote copy
+        // Tracks whether this process is active, for hosts that suppress announcements while it is
         WM_ACTIVATE | WM_ACTIVATEAPP => {
             state
                 .window_is_active
