@@ -5,8 +5,8 @@ use ironrdp_dvc::{DvcMessage, DvcProcessor as _};
 use ironrdp_egfx::pdu::{
     Avc420Region, Avc444BitmapStream, CacheEntryMetadata, CacheImportOfferPdu, CapabilitiesAdvertisePdu,
     CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags, CapabilitiesV104Flags,
-    CapabilitiesV107Flags, CapabilitySet, Codec1Type, Codec2Type, Encoding, FrameAcknowledgePdu, GfxPdu, PixelFormat,
-    Point, QueueDepth, ResetGraphicsPdu,
+    CapabilitiesV107Flags, CapabilitySet, Codec1Type, Codec2Type, Encoding, FrameAcknowledgePdu, GfxPdu, Guid,
+    PixelFormat, Point, QueueDepth, ResetGraphicsPdu,
 };
 use ironrdp_egfx::server::{
     Avc444SubStream, Avc444Tile, FrameSubmissionError, GraphicsPipelineHandler, GraphicsPipelineServer,
@@ -313,6 +313,60 @@ fn a_client_without_thinclient_gets_neither_thinclient_nor_a_dropped_small_cache
 fn a_confirmed_thinclient_or_small_cache_is_reported_as_a_small_cache(#[case] advertised: CapabilitySet) {
     let (server, _sent) = server_after_advertising(Box::new(TestHandler::new()), advertised);
     assert!(server.codec_capabilities().small_cache);
+}
+
+fn v12_1() -> CapabilitySet {
+    let context = Guid::from_fields(
+        0x6975_4bc2,
+        0x6052,
+        0x4a43,
+        [0x92, 0x61, 0xbc, 0x80, 0x31, 0x0f, 0xa8, 0x29],
+    );
+    CapabilitySet::V12_1 {
+        global_context: context,
+        local_context: context,
+    }
+}
+
+// oracle: mutant a version 12 set preferred over a documented version both sides share
+#[test]
+fn a_version_12_set_is_confirmed_only_when_nothing_else_matches() {
+    let handler = PreferredCapsHandler(vec![
+        v12_1(),
+        CapabilitySet::V10_7 {
+            flags: CapabilitiesV107Flags::empty(),
+        },
+    ]);
+    let mut server = GraphicsPipelineServer::new(Box::new(handler));
+    let advertise = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[
+        v12_1(),
+        CapabilitySet::V10_7 {
+            flags: CapabilitiesV107Flags::empty(),
+        },
+    ]));
+
+    server
+        .process(0, &encode_pdu(&advertise))
+        .expect("process capabilities");
+
+    assert!(matches!(
+        server.negotiated_capabilities(),
+        Some(CapabilitySet::V10_7 { .. })
+    ));
+}
+
+// oracle: mutant a confirmed version 12 set assumed to allow AVC, progressive RemoteFX, or the full cache
+#[test]
+fn a_confirmed_version_12_set_assumes_no_avc_no_progressive_and_the_small_cache() {
+    let handler = PreferredCapsHandler(vec![v12_1()]);
+
+    assert_eq!(confirm_on_the_wire(Box::new(handler), v12_1()), v12_1());
+    let (server, _sent) = server_after_advertising(Box::new(PreferredCapsHandler(vec![v12_1()])), v12_1());
+    let caps = server.codec_capabilities();
+    assert!(!caps.avc420);
+    assert!(!caps.avc444);
+    assert!(!caps.remotefx_progressive);
+    assert!(caps.small_cache);
 }
 
 #[test]

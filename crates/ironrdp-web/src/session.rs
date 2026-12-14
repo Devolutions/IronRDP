@@ -3372,6 +3372,32 @@ mod tests {
         }
     }
 
+    // oracle: reference rdclientax.dll 2.0.1747.0 DecodeCapsConfirm at 0x180720230 (a 12.x confirmation turns AVC on)
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn without_h264_version_12_sets_are_left_out() {
+        use ironrdp_egfx::pdu::Guid;
+
+        let context = Guid::from_fields(
+            0x6975_4bc2,
+            0x6052,
+            0x4a43,
+            [0x92, 0x61, 0xbc, 0x80, 0x31, 0x0f, 0xa8, 0x29],
+        );
+        for capability in [
+            CapabilitySet::V12_1 {
+                global_context: context,
+                local_context: context,
+            },
+            CapabilitySet::V12_2 {
+                global_context: context,
+                local_context: context,
+            },
+        ] {
+            assert_eq!(without_avc(capability), None);
+        }
+    }
+
     // oracle: regression Windows Server 2025 mapped RemoteApp windows with MapSurfaceToScaledWindow whose target was
     // the surface's size, and the pipeline drew menus and dialogs stretched and cut off; spec MS-RDPEGFX §2.2.3.10 -
     // SCALEDMAP_DISABLE asks for unscaled maps.

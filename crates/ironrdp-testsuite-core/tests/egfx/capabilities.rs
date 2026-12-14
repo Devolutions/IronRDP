@@ -16,14 +16,14 @@ use ironrdp_egfx::pdu::{
 };
 use proptest::{prelude::*, sample::select};
 
-/// `{69754bc2-6052-4a43-9261-bc80310fa829}`, the default encoder global context of Windows App.
+/// The default encoder global context of Windows App is `{69754bc2-6052-4a43-9261-bc80310fa829}`.
 const GLOBAL_CONTEXT: Guid = Guid::from_fields(
     0x6975_4bc2,
     0x6052,
     0x4a43,
     [0x92, 0x61, 0xbc, 0x80, 0x31, 0x0f, 0xa8, 0x29],
 );
-/// `{1b2ac62b-8902-4341-9f34-c72c0ab8993e}`, the DirectStream encoder local context.
+/// The DirectStream encoder local context is `{1b2ac62b-8902-4341-9f34-c72c0ab8993e}`.
 const LOCAL_CONTEXT: Guid = Guid::from_fields(
     0x1b2a_c62b,
     0x8902,
@@ -179,10 +179,6 @@ fn graphics_pdu_takes_extended_sets_up_to_its_length() {
 /// `encode(decode(wire)) == wire` for counted and extended sets of any version.
 #[test]
 fn advertise_with_extended_sets_roundtrips() {
-    fn set() -> impl Strategy<Value = (u32, Vec<u8>)> {
-        (version(), proptest::collection::vec(any::<u8>(), 0..40usize))
-    }
-
     proptest!(|(
         counted in proptest::collection::vec(set(), 0..4usize),
         extended in proptest::collection::vec(set(), 0..4usize),
@@ -200,4 +196,8 @@ fn advertise_with_extended_sets_roundtrips() {
         prop_assert_eq!(pdu.1.len(), extended.len());
         prop_assert_eq!(encode_vec(&pdu).expect("encode"), wire);
     });
+
+    fn set() -> impl Strategy<Value = (u32, Vec<u8>)> {
+        (version(), proptest::collection::vec(any::<u8>(), 0..40usize))
+    }
 }

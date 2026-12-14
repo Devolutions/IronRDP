@@ -585,18 +585,7 @@ fn protocol_reset_discards_clearcodec_glyphs() {
 // oracle: mutant version 10 sets missing or reordered with a YUV decoder
 #[test]
 fn client_advertises_avc444_with_a_yuv_decoder() {
-    struct YuvDecoder;
-    impl H264Decoder for YuvDecoder {
-        fn decode(&mut self, _data: &[u8]) -> DecoderResult<DecodedFrame> {
-            Ok(DecodedFrame::new(vec![0; 16 * 16 * 4], 16, 16))
-        }
-
-        fn supports_yuv420(&self) -> bool {
-            true
-        }
-    }
-
-    let mut client = GraphicsPipelineClient::new(Box::new(TestHandler::new()), Some(Box::new(YuvDecoder)));
+    let mut client = GraphicsPipelineClient::new(Box::new(TestHandler::new()), Some(Box::new(YuvH264Decoder)));
     let messages = client.start(0).expect("start should succeed");
     let caps_pdu = decode_caps_from_message(&messages[0]);
     let versions: Vec<_> = caps_pdu.0.iter().map(|cap| cap.version).collect();
@@ -662,7 +651,7 @@ fn client_advertises_extended_sets_after_the_counted_ones() {
     assert_eq!(extended, [CapabilityVersion::V12_1, CapabilityVersion::V12_2]);
 }
 
-// oracle: spec MS-RDPEGFX §2.2.2.18 (only counted capability sets)
+// oracle: mutant extended sets advertised without being asked for
 #[test]
 fn client_advertises_no_extended_set_by_default() {
     let mut client = GraphicsPipelineClient::new(Box::new(TestHandler::new()), Some(Box::new(YuvH264Decoder)));
@@ -672,9 +661,9 @@ fn client_advertises_no_extended_set_by_default() {
     assert!(decode_caps_from_message(&messages[0]).1.is_empty());
 }
 
-// oracle: reference rdclientax.dll 2.0.1747.0 DecodeCapsConfirm at 0x180720230 (a 12.x confirmation turns AVC on)
+// oracle: mutant version 12 sets advertised without a YUV decoder for the AVC their confirmation turns on
 #[test]
-fn client_drops_extended_sets_without_an_avc444_decoder() {
+fn client_drops_extended_sets_without_a_yuv_decoder() {
     let mut client = GraphicsPipelineClient::new(Box::new(TestHandler::new()), Some(Box::new(MockH264Decoder)))
         .with_extended_capabilities(v12_sets());
 
@@ -686,7 +675,9 @@ fn client_drops_extended_sets_without_an_avc444_decoder() {
 // oracle: reference rdclientax.dll 2.0.1747.0 DecodeCapsConfirm at 0x180720230 (a 12.x confirmation turns AVC on)
 #[test]
 fn v12_confirmation_turns_avc_on() {
-    let mut client = GraphicsPipelineClient::new(Box::new(TestHandler::new()), Some(Box::new(YuvH264Decoder)));
+    let mut client = GraphicsPipelineClient::new(Box::new(TestHandler::new()), Some(Box::new(YuvH264Decoder)))
+        .with_extended_capabilities(v12_sets());
+    client.start(0).expect("start should succeed");
     let confirm = GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(&v12_sets()[0]));
 
     client
@@ -694,7 +685,30 @@ fn v12_confirmation_turns_avc_on() {
         .expect("confirm should succeed");
 
     assert!(client.codec_capabilities().avc420);
+    // oracle: mutant AVC444 left off after a version 12 confirmation with a YUV decoder
     assert!(client.codec_capabilities().avc444);
+}
+
+// oracle: reference rdclientax.dll 2.0.1747.0 ParseConfirm at 0x1807366C0 (only a version sent as an extended set)
+#[test]
+fn client_rejects_a_confirmed_extended_version_it_did_not_advertise() {
+    let mut client = GraphicsPipelineClient::new(Box::new(TestHandler::new()), Some(Box::new(YuvH264Decoder)));
+    client.start(0).expect("start should succeed");
+    let confirm = GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(&v12_sets()[0]));
+
+    assert!(client.process(0, &encode_for_process(&confirm)).is_err());
+}
+
+// oracle: reference rdclientax.dll 2.0.1747.0 ParseConfirm at 0x1807366C0 (only a version sent as an extended set)
+#[test]
+fn client_rejects_a_confirmed_extended_version_the_decoder_filter_dropped() {
+    let mut client = GraphicsPipelineClient::new(Box::new(TestHandler::new()), Some(Box::new(MockH264Decoder)))
+        .with_extended_capabilities(v12_sets());
+    client.start(0).expect("start should succeed");
+    let confirm = GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(&v12_sets()[0]));
+
+    assert!(client.process(0, &encode_for_process(&confirm)).is_err());
+    assert!(!client.codec_capabilities().avc420);
 }
 
 // oracle: spec MS-RDPEGFX §2.2.3.3

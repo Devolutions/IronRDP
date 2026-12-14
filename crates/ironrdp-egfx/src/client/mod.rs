@@ -90,10 +90,10 @@ use crate::decode::{
 use crate::pdu::{
     Avc420BitmapStream, Avc444BitmapStream, CacheImportOfferPdu, CacheImportReplyPdu, CacheToSurfacePdu,
     CapabilitiesAdvertisePdu, CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags,
-    CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet, Codec1Type, DeleteEncodingContextPdu, Encoding,
-    EvictCacheEntryPdu, FrameAcknowledgePdu, GfxPdu, MapSurfaceToScaledOutputPdu, MapSurfaceToScaledWindowPdu,
-    MapSurfaceToWindowPdu, PixelFormat, QueueDepth, RawCapabilitySet, SolidFillPdu, SurfaceToCachePdu,
-    SurfaceToSurfacePdu, WireToSurface2Pdu,
+    CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet, CapabilityVersion, Codec1Type,
+    DeleteEncodingContextPdu, Encoding, EvictCacheEntryPdu, FrameAcknowledgePdu, GfxPdu, MapSurfaceToScaledOutputPdu,
+    MapSurfaceToScaledWindowPdu, MapSurfaceToWindowPdu, PixelFormat, QueueDepth, RawCapabilitySet, SolidFillPdu,
+    SurfaceToCachePdu, SurfaceToSurfacePdu, WireToSurface2Pdu,
 };
 
 /// Upper bound on the region-clipping work of one RemoteFX command: rectangles scanned while
@@ -102,6 +102,9 @@ use crate::pdu::{
 /// and repeated rectangles first, so only a region of very many disjoint rectangles reaches it,
 /// the same bound the RemoteFX Progressive path applies.
 const MAX_RFX_CLIPPING_WORK: usize = 1 << 20;
+
+/// The lowest extended capability set version; Windows App confirms versions from here on a separate path.
+const FIRST_EXTENDED_VERSION: CapabilityVersion = CapabilityVersion(0x000C_0000);
 
 /// Max capacity to keep for decompressed buffer when cleared.
 const MAX_DECOMPRESSED_BUFFER_CAPACITY: usize = 16384; // 16 KiB
@@ -505,6 +508,8 @@ pub struct GraphicsPipelineClient {
     state: ClientState,
     /// Sent after the counted capability sets; see [`Self::with_extended_capabilities`].
     extended_caps: Vec<CapabilitySet>,
+    /// Versions of the extended sets the last advertise carried, the only ones a confirmation may name.
+    advertised_extended: Vec<CapabilityVersion>,
     negotiated_caps: Option<CapabilitySet>,
     codec_caps: CodecCapabilities,
 
@@ -555,6 +560,7 @@ impl GraphicsPipelineClient {
             decompressed_buffer: Vec::new(),
             state: ClientState::WaitingForConfirm,
             extended_caps: Vec::new(),
+            advertised_extended: Vec::new(),
             negotiated_caps: None,
             codec_caps: CodecCapabilities::default(),
             surfaces: BTreeMap::new(),
@@ -615,6 +621,7 @@ impl GraphicsPipelineClient {
     /// the count a server reads; see "Extended capability sets" in the crate's `PROTOCOL.md`.
     /// The same codec filter applies as to the counted sets, so a set implying AVC is dropped without an H.264
     /// decoder returning YUV planes.
+    /// As in Windows App, a confirmation of an extended version that was not advertised fails.
     #[must_use]
     pub fn with_extended_capabilities(mut self, caps: Vec<CapabilitySet>) -> Self {
         self.extended_caps = caps;
@@ -1165,6 +1172,14 @@ impl GraphicsPipelineClient {
         {
             return Err(pdu_other_err!(
                 "server confirmed an unadvertised graphics reset version"
+            ));
+        }
+        // Windows App fails the confirmation of an extended version it did not send; see "Confirmation" in the
+        // crate's `PROTOCOL.md`. Since the advertise drops sets the decoder cannot honor, this also keeps a
+        // confirmed set from turning on a codec there is no decoder for.
+        if cap.version.0 >= FIRST_EXTENDED_VERSION.0 && !self.advertised_extended.contains(&cap.version) {
+            return Err(pdu_other_err!(
+                "server confirmed an unadvertised extended graphics capability version"
             ));
         }
         // Server confirms a single capability set. If we cannot interpret it
@@ -2587,6 +2602,7 @@ impl DvcProcessor for GraphicsPipelineClient {
         };
         let mut caps: Vec<CapabilitySet> = self.handler.capabilities().into_iter().filter(honored).collect();
         let extended: Vec<CapabilitySet> = self.extended_caps.iter().filter(|cap| honored(cap)).cloned().collect();
+        self.advertised_extended = extended.iter().map(CapabilitySet::version).collect();
         debug!(avc420, avc444, "Advertising EGFX capabilities");
         if caps.is_empty() {
             debug!(
