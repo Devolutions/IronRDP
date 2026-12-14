@@ -30,8 +30,8 @@ tracing = { version = "0.1", features = ["log"] }
 nix = { version = "0.31", features = ["poll"] }
 visibility = { version = "0.1", optional = true }
 wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client", "staging"] }
-wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-protocols = { version = "0.32.6", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3.1", features = ["client"] }
 x11rb = { version = "0.13", features = ["xfixes"] }
 ironrdp-cliprdr-format = { path = "../ironrdp-cliprdr-format", version = "0.3.1" }
 
