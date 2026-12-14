@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.13.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-tokio-v0.12.0...ironrdp-tokio-v0.13.0)] - 2026-12-11
+
+### <!-- 1 -->Features
+
+- Add the `remote-guard` feature, which enables `ironrdp-async/remote-guard` ([#2256](https://github.com/Devolutions/IronRDP/issues/2256)) ([376eb8f566](https://github.com/Devolutions/IronRDP/commit/376eb8f56634e5c92d7137886e62ddeb6bbb280f))
+
+### <!-- 7 -->Build
+
+- [**breaking**] Update `ironrdp-async` public dependency to 0.13
+
+- Update `reqwest` to 0.13 and add the `reqwest-rustls-aws-lc-rs` feature. `reqwest-rustls-ring` now verifies certificates with the platform verifier instead of the bundled webpki roots, and installs ring as the process-default rustls `CryptoProvider` when none is set ([#2637](https://github.com/Devolutions/IronRDP/issues/2637)) ([2afa8b1421](https://github.com/Devolutions/IronRDP/commit/2afa8b14219f1554fbfbdc12c7a91d54cdc4002e))
+
+- Update `ironrdp-connector` dependency to 0.13
+
+
+
 ## [[0.12.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-tokio-v0.11.0...ironrdp-tokio-v0.12.0)] - 2026-10-27
 
 ### <!-- 7 -->Build
