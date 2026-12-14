@@ -120,6 +120,17 @@ internal static class SmokeTests
 
                 AssertConnectorChannels(connector, "rdpdr", "rdpsnd");
             });
+
+            // oracle: mutant accept a second Unix drive
+            yield return ("Unix config rejects a second redirected drive", () =>
+            {
+                var builder = TlsConfigBuilder();
+                builder.AddRedirectedDrive("Shared", Path.GetTempPath(), false);
+
+                ThrowsWithMessage<IronRdpException>(
+                    () => builder.AddRedirectedDrive("Second", Path.GetTempPath(), false),
+                    "only one redirected drive is supported on Linux and macOS");
+            });
         }
 
         // oracle: spec MS-RDPEFS §Appendix_A_1
