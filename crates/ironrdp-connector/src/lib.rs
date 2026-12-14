@@ -1,6 +1,12 @@
 #![cfg_attr(doc, doc = include_str!("../README.md"))]
 #![doc(html_logo_url = "https://cdnweb.devolutions.net/images/projects/devolutions/logos/devolutions-icon-shadow.svg")]
 
+// Floors for dependencies of `sspi`, which it requires too low; see `Cargo.toml`.
+#[cfg(feature = "remote-guard")]
+use hickory_resolver as _;
+#[cfg(not(target_arch = "wasm32"))]
+use time as _;
+
 mod macros;
 
 mod channel_connection;

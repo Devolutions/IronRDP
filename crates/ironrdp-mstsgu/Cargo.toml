@@ -90,6 +90,7 @@ test-support = ["tokio/io-util"]
 smartcard = [
     "sspi/scard",
     "sspi/dns_resolver",
+    "dep:hickory-resolver",
     "dep:picky",
     "dep:picky-asn1-der",
     "dep:picky-asn1-x509",
@@ -115,6 +116,13 @@ uuid = { version = "1", features = ["v4"] } # public, exposed by RpcSyntaxIdenti
 picky = { version = "=7.0.0-rc.31", optional = true }
 picky-asn1-der = { version = "0.5.7", optional = true }
 picky-asn1-x509 = { version = "0.16", optional = true }
+# Not used directly: floors that `sspi` 0.24.0 requires too low.
+# `network_client` needs `portpicker` 0.1.1, since 0.1.0 pulls `rand` 0.6, which does not build at its minimal versions.
+portpicker = "0.1.1"
+# `dns_resolver` needs `hickory-resolver` 0.25.2 (`ResolverBuilder::with_options`).
+hickory-resolver = { version = "0.25.2", optional = true }
+# `Duration::nanoseconds_i128` is private before `time` 0.3.46.
+time = "0.3.46"
 
 [dev-dependencies]
 hyper = { version = "1.9", features = ["server", "http1"] }

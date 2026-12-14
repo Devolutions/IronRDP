@@ -21,7 +21,7 @@ default = []
 __test = []
 qoi = ["ironrdp-pdu/qoi"]
 qoiz = ["ironrdp-pdu/qoiz"]
-remote-guard = ["dep:ironrdp-dvc", "dep:ironrdp-rdpear", "dep:secrecy", "sspi/dns_resolver"]
+remote-guard = ["dep:ironrdp-dvc", "dep:ironrdp-rdpear", "dep:secrecy", "sspi/dns_resolver", "dep:hickory-resolver"]
 
 [dependencies]
 ironrdp-svc = { path = "../ironrdp-svc", version = "0.10" } # public
@@ -41,6 +41,12 @@ picky-krb = "0.13"
 picky = "=7.0.0-rc.31" # FIXME: We are pinning with = because the candidate version number counts as the minor number by Cargo, and will be automatically bumped in the Cargo.lock.
 serde_json = "1.0.50"
 zeroize = "1"
+# Not used directly: `sspi` 0.24.0 requires `hickory-resolver = "0.25"` but needs 0.25.2 (`ResolverBuilder::with_options`).
+hickory-resolver = { version = "0.25.2", optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Not used directly: `sspi` 0.24.0 requires `time = "0.3"` but needs 0.3.46 (`Duration::nanoseconds_i128`).
+time = "0.3.46"
 
 [lints]
 workspace = true
