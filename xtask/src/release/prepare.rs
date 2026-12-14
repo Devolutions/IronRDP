@@ -541,19 +541,22 @@ fn commits_since(sh: &Shell, tag: &str, dir: &Path) -> anyhow::Result<usize> {
     Ok(count)
 }
 
-/// Tells whether `commit` changes a file of the crate in `dir` other than its manifest,
+/// Tells whether `commit` changes a file of the crate in `dir` other than its manifest and changelog,
 /// or changes the manifest beyond comments and formatting, such as the `# public` markers only this tool reads.
+/// A changelog records releases rather than making them: one written after its crate was published and tagged
+/// is not a change to release.
 // UNTESTED: every tracked file under `dir` counts as packaged, which holds while no crate sets `include` or `exclude`.
 // A crate that does would be released for commits touching only files it leaves out of its package;
 // honor those rules here, for instance through `cargo package --list`, before adding them to a manifest.
 fn changes_package(sh: &Shell, commit: &str, dir: &str) -> anyhow::Result<bool> {
     let parent = format!("{commit}^");
     let manifest = format!("{dir}/Cargo.toml");
+    let changelog = format!("{dir}/CHANGELOG.md");
     let files = cmd!(sh, "git diff --name-only {parent} {commit} -- {dir}")
         .quiet()
         .read()?;
 
-    if files.lines().any(|file| file != manifest) {
+    if files.lines().any(|file| file != manifest && file != changelog) {
         return Ok(true);
     }
 
@@ -754,6 +757,19 @@ mod tests {
         let repo = CrateRepo::new("manifest-comment");
         let manifest = MANIFEST.replace("ironrdp-core = \"0.1\"", "ironrdp-core = \"0.1\" # public");
         repo.commit("Cargo.toml", &manifest, "build: mark public dependencies");
+
+        assert_eq!(repo.changes(), 0);
+    }
+
+    // oracle: regression Devolutions/IronRDP#2734, which added the 0.1.0 changelog section of `ironrdp-daemon` after its tag
+    #[test]
+    fn changelog_is_not_counted_as_a_change() {
+        let repo = CrateRepo::new("changelog");
+        repo.commit(
+            "CHANGELOG.md",
+            "# Changelog\n\n## [0.1.0] - 2026-12-14\n",
+            "chore(release): ready a crate for its first publish",
+        );
 
         assert_eq!(repo.changes(), 0);
     }
