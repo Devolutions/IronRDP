@@ -5200,11 +5200,11 @@ fn wide_registry_value(value: &str) -> Vec<u16> {
 }
 
 /// The host and account a connection records as its `UsernameHint` once the sign-in completes, never in public mode.
-fn username_hint_for(settings: &Settings, public_mode: bool) -> Option<(String, String)> {
+fn username_hint_for(destination: &Destination, settings: &Settings, public_mode: bool) -> Option<(String, String)> {
     if public_mode {
         return None;
     }
-    let host = settings.server.trim();
+    let host = destination.name().trim();
     let account = crate::stock_state::hint_account(&settings.domain, &settings.username)?;
     (!host.is_empty()).then(|| (host.to_owned(), account))
 }
@@ -13117,7 +13117,7 @@ impl Control {
         let authentication_level = compatibility.authentication_level;
         let authentication_level_set = compatibility.authentication_level_set;
         let public_mode = compatibility.public_mode;
-        *self.pending_username_hint.borrow_mut() = username_hint_for(&settings, public_mode);
+        *self.pending_username_hint.borrow_mut() = username_hint_for(&destination, &settings, public_mode);
         let use_multimon = compatibility.use_multimon;
         let auto_reconnect_maximum_attempts = (compatibility.enable_auto_reconnect
             && !compatibility.extended.disable_auto_reconnect
@@ -29631,13 +29631,20 @@ try {
 
     #[test]
     fn the_first_completed_sign_in_records_the_username_hint_once() {
-        // oracle: reference mstscax.dll records the signed-in account after logon.
+        // oracle: reference mstscax.dll records the signed-in account after logon under the computer name alone.
         let root = crate::stock_state::tests::ScratchRoot::new();
         let control = Control::new();
+        let settings = Settings {
+            server: "rdp.example:3390".to_owned(),
+            domain: "CONTOSO".to_owned(),
+            username: "alice".to_owned(),
+            ..Settings::default()
+        };
+        let destination = Destination::new(&settings.server).expect("valid destination");
         control.stock_state_root.set(root.path);
         control.connection_generation.set(7);
         control.state.set(ConnectionState::Connecting);
-        *control.pending_username_hint.borrow_mut() = Some(("rdp.example".to_owned(), "CONTOSO\\alice".to_owned()));
+        *control.pending_username_hint.borrow_mut() = username_hint_for(&destination, &settings, false);
 
         control
             .events
@@ -29688,21 +29695,19 @@ try {
             username: "alice".to_owned(),
             ..Settings::default()
         };
+        let destination = Destination::new(&settings.server).expect("valid destination");
         assert_eq!(
-            username_hint_for(&settings, false),
+            username_hint_for(&destination, &settings, false),
             Some(("rdp.example".to_owned(), "CONTOSO\\alice".to_owned()))
         );
-        assert_eq!(username_hint_for(&settings, true), None);
+        assert_eq!(username_hint_for(&destination, &settings, true), None);
         let anonymous = Settings {
             username: String::new(),
             ..settings.clone()
         };
-        assert_eq!(username_hint_for(&anonymous, false), None);
-        let serverless = Settings {
-            server: String::new(),
-            ..settings
-        };
-        assert_eq!(username_hint_for(&serverless, false), None);
+        assert_eq!(username_hint_for(&destination, &anonymous, false), None);
+        let serverless = Destination::new("").expect("empty destination is accepted");
+        assert_eq!(username_hint_for(&serverless, &settings, false), None);
     }
 
     #[test]

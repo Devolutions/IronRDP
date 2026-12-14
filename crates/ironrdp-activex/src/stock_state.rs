@@ -238,7 +238,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_remembered_certificate_covers_only_an_untrusted_issuer_or_a_name_mismatch() {
-        // oracle: reference mstscax.dll remembers issuer and name errors only; rustls 0.23.46 supplies their text.
+        // oracle: reference mstscax.dll remembers issuer and name errors only; rustls supplies their text.
         for reason in [
             "invalid peer certificate: UnknownIssuer",
             "invalid peer certificate: NotValidForName",
