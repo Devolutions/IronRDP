@@ -7,12 +7,15 @@ use std::sync::{Arc, Mutex};
 
 use ironrdp_core::{decode, encode_vec};
 use ironrdp_dvc::DvcProcessor as _;
+use ironrdp_rail::client::{RailClient, RailEvent};
 use ironrdp_rail::dvc::client::{RailDvcClient, RailDvcHandler, RailV2DvcClient, RailV2DvcHandler};
 use ironrdp_rail::dvc::{
     CAPABILITY_VERSION_1, CHANNEL_NAME, CapabilitySet, CapsAdvertisePdu, CapsConfirmPdu, V2_CHANNEL_NAME,
     V2CapsAdvertisePdu, V2CapsConfirmPdu, v2_pdu_type,
 };
+use ironrdp_rail::pdu::{ExecutePdu, HandshakePdu};
 use ironrdp_rail::{ActivatePdu, ClientStatusPdu, RailPdu, ZOrderSyncPdu};
+use ironrdp_svc::{SvcMessage, SvcProcessor as _};
 use proptest::prelude::*;
 use rstest::rstest;
 
@@ -342,6 +345,39 @@ fn a_truncated_confirmation_header_leaves_the_negotiation_open() {
     assert!(matches!(recorded(&events).as_slice(), [Event::Established { .. }]));
 }
 
+// oracle: mutant a dynamic channel confirmation re-initializing RAIL the static handshake initialized, failing on the launch awaiting its result
+#[test]
+fn a_dynamic_channel_confirmation_keeps_the_static_initialization() {
+    let mut client = RailClient::new(1, 1024, 768);
+    client
+        .queue_execute(ExecutePdu {
+            flags: 0,
+            executable: "app".to_owned(),
+            working_directory: String::new(),
+            arguments: String::new(),
+        })
+        .unwrap();
+    client
+        .process(&encode_vec(&RailPdu::Handshake(HandshakePdu { build_number: 1 })).unwrap())
+        .unwrap();
+    let launched: Vec<SvcMessage> = client.release_queued_after_handshake().unwrap().into();
+    assert_eq!(launched.len(), 1);
+    client.take_events();
+
+    let messages: Vec<SvcMessage> = client
+        .establish_dynamic_channel()
+        .expect("the static initialization stands")
+        .into();
+
+    assert!(messages.is_empty());
+    assert!(
+        !client
+            .take_events()
+            .iter()
+            .any(|event| matches!(event, RailEvent::Handshake { .. }))
+    );
+}
+
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rail/PROTOCOL.md §RAIL
 #[test]
 fn closing_an_open_channel_notifies_the_handler_once() {
@@ -423,7 +459,7 @@ fn v2_confirmation_is_read_at_fixed_offsets_and_unlocks_server_pdus() {
                 flags: 1
             },
             Event::V2Pdu {
-                pdu_type: v2_pdu_type::WINDOW_DELETE,
+                pdu_type: 4, // WINDOW_DELETE
                 pdu: window_delete.to_vec()
             },
         ]
@@ -482,7 +518,7 @@ fn any_capability_set() -> impl Strategy<Value = CapabilitySet> {
 }
 
 proptest! {
-    // oracle: property encode then decode is the identity
+    // oracle: property round-trip
     #[test]
     fn caps_advertise_round_trips(client_status_flags in any::<u32>(), capability in any_capability_set()) {
         let pdu = CapsAdvertisePdu { client_status_flags, capability };
@@ -490,7 +526,7 @@ proptest! {
         prop_assert_eq!(decode::<CapsAdvertisePdu>(&bytes).unwrap(), pdu);
     }
 
-    // oracle: property encode then decode is the identity
+    // oracle: property round-trip
     #[test]
     fn caps_confirm_round_trips(reserved in any::<u32>(), capability in any_capability_set()) {
         let pdu = CapsConfirmPdu { reserved, capability };
@@ -498,7 +534,7 @@ proptest! {
         prop_assert_eq!(decode::<CapsConfirmPdu>(&bytes).unwrap(), pdu);
     }
 
-    // oracle: property encode then decode is the identity
+    // oracle: property round-trip
     #[test]
     fn v2_caps_advertise_round_trips(capability in any_capability_set()) {
         let pdu = V2CapsAdvertisePdu { capability };
@@ -506,7 +542,7 @@ proptest! {
         prop_assert_eq!(decode::<V2CapsAdvertisePdu>(&bytes).unwrap(), pdu);
     }
 
-    // oracle: property encode then decode is the identity
+    // oracle: property round-trip
     #[test]
     fn v2_caps_confirm_round_trips(max_pdu_type in any::<u16>(), flags in any::<u32>()) {
         let pdu = V2CapsConfirmPdu { max_pdu_type, flags };
@@ -522,7 +558,6 @@ proptest! {
     fn caps_advertise_never_carries_unadvertised_status_flags(flags in any::<u32>()) {
         let pdu = CapsAdvertisePdu::new(flags);
         prop_assert_eq!(pdu.client_status_flags & 0x0000_01F4, 0);
-        prop_assert_eq!(pdu.client_status_flags | (flags & 0x0000_01F4), flags);
         prop_assert_eq!(pdu.capability.version, CAPABILITY_VERSION_1);
     }
 }

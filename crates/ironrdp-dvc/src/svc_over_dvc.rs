@@ -56,10 +56,6 @@ impl<P: SvcProcessor> SvcOverDvc<P> {
     pub fn processor_mut(&mut self) -> &mut P {
         &mut self.processor
     }
-
-    pub fn into_processor(self) -> P {
-        self.processor
-    }
 }
 
 impl<P: 'static> AsAny for SvcOverDvc<P> {

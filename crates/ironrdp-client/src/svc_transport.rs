@@ -206,3 +206,30 @@ impl RdpdrBackendFactory for SharedRdpdrFactory {
             .build_rdpdr_backend()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tunneled(channel_id: DynamicChannelId) -> Option<Outgoing> {
+        Some(Outgoing::Tunneled(
+            DvcMessageBatch::try_new(channel_id, Vec::new()).expect("empty batch"),
+        ))
+    }
+
+    // oracle: regression Devolutions/IronRDP#2731 (a second tunneled batch in one iteration was dropped)
+    #[test]
+    fn a_second_tunneled_batch_follows_the_first() {
+        let mut outputs = Vec::new();
+        let mut dvc_batch = None;
+        let mut more_dvc_batches = Vec::new();
+
+        push(tunneled(7), &mut outputs, &mut dvc_batch, &mut more_dvc_batches);
+        push(tunneled(9), &mut outputs, &mut dvc_batch, &mut more_dvc_batches);
+
+        assert!(outputs.is_empty());
+        assert_eq!(dvc_batch.map(|batch| batch.channel_id()), Some(7));
+        let more: Vec<_> = more_dvc_batches.iter().map(DvcMessageBatch::channel_id).collect();
+        assert_eq!(more, [9]);
+    }
+}

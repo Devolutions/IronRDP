@@ -150,7 +150,9 @@ impl<'de> Decode<'de> for CapabilitySet {
 
 /// Client to server on [`CHANNEL_NAME`]: the client's capabilities, sent when the channel opens.
 ///
-/// It replaces the static channel's client handshake and client status PDUs.
+/// It replaces the static channel's client handshake and client status PDUs; see [Capability advertisement].
+///
+/// [Capability advertisement]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-rail/PROTOCOL.md#capability-advertisement
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapsAdvertisePdu {
     /// [`ClientStatusPdu`](crate::ClientStatusPdu) flags.
@@ -203,7 +205,9 @@ impl<'de> Decode<'de> for CapsAdvertisePdu {
 
 /// Server to client on [`CHANNEL_NAME`]: the capabilities the server accepts.
 ///
-/// It replaces the static channel's server handshake PDU.
+/// It replaces the static channel's server handshake PDU; see [Capability confirmation].
+///
+/// [Capability confirmation]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-rail/PROTOCOL.md#capability-confirmation
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapsConfirmPdu {
     /// Windows App does not read this field; its meaning was not recovered.
@@ -247,37 +251,26 @@ impl<'de> Decode<'de> for CapsConfirmPdu {
     }
 }
 
-/// PDU types on [`V2_CHANNEL_NAME`].
+/// PDU types of the capability exchange on [`V2_CHANNEL_NAME`], the only layouts that were recovered.
 ///
-/// Only the capability exchange layouts were recovered.
-/// The other values name the server-to-client PDUs Windows App dispatches, as its traces call them.
+/// The server PDU types that follow are listed in [Server PDU types].
+///
+/// [Server PDU types]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-rail/PROTOCOL.md#server-pdu-types
 pub mod v2_pdu_type {
     pub const CAPS_ADVERTISE: u16 = 0;
     pub const CAPS_CONFIRM: u16 = 1;
-    pub const SYNC_STATE: u16 = 2;
-    pub const WINDOW_UPDATE: u16 = 3;
-    pub const WINDOW_DELETE: u16 = 4;
-    pub const WINDOW_ICON: u16 = 5;
-    pub const WINDOW_APP_INFO: u16 = 6;
-    pub const WINDOW_APPBAR_INFO: u16 = 7;
-    pub const WINDOW_TASKBAR_UPDATE: u16 = 8;
-    pub const WINDOW_RESYNC_REQUEST: u16 = 9;
-    pub const WINDOW_MOVESIZE_INTERCEPT: u16 = 10;
-    pub const NOTIFYICON_UPDATE: u16 = 11;
-    pub const NOTIFYICON_MESSAGE: u16 = 12;
-    pub const NOTIFYICON_DELETE: u16 = 13;
-    pub const EXEC_RESULT: u16 = 15;
-    pub const SETTINGS_SYNC: u16 = 16;
-    pub const WINDOW_MINMAX_INFO: u16 = 25;
 }
 
-/// Highest [`v2_pdu_type`] Windows App advertises on [`V2_CHANNEL_NAME`].
-pub const V2_MAX_PDU_TYPE: u16 = v2_pdu_type::WINDOW_MINMAX_INFO;
+/// Highest PDU type Windows App advertises on [`V2_CHANNEL_NAME`], `WINDOW_MINMAX_INFO`.
+pub const V2_MAX_PDU_TYPE: u16 = 25;
 
 /// Value Windows App writes in [`CapabilitySet::reserved`] on [`V2_CHANNEL_NAME`].
 pub const V2_CAPABILITY_RESERVED: u16 = 0x0032;
 
-/// Client to server on [`V2_CHANNEL_NAME`]: the client's capabilities, sent when the channel opens.
+/// Client to server on [`V2_CHANNEL_NAME`]: the client's capabilities, sent when the channel opens; see
+/// [Capability exchange].
+///
+/// [Capability exchange]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-rail/PROTOCOL.md#capability-exchange
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct V2CapsAdvertisePdu {
     pub capability: CapabilitySet,
@@ -322,7 +315,9 @@ impl<'de> Decode<'de> for V2CapsAdvertisePdu {
 /// Server to client on [`V2_CHANNEL_NAME`]: the capabilities the server accepts.
 ///
 /// Windows App checks only that the message is at least 24 bytes long, then reads the highest PDU type and the
-/// flags at the offsets a 20-byte capability set places them.
+/// flags at the offsets a 20-byte capability set places them; see [Capability exchange].
+///
+/// [Capability exchange]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-rail/PROTOCOL.md#capability-exchange
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct V2CapsConfirmPdu {
     pub max_pdu_type: u16,

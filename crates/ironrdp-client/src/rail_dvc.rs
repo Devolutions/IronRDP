@@ -1,40 +1,19 @@
-//! RemoteApp over the `Microsoft::Windows::RDS::RAIL` and `Microsoft::Windows::RDS::RAILV2` dynamic virtual channels.
+//! RemoteApp over the `Microsoft::Windows::RDS::RAIL` dynamic virtual channel.
 //!
 //! On the RAIL dynamic channel a capability exchange replaces the static channel's handshake, after
 //! which the channel carries the ordinary RAIL PDUs. The session's [`RailClient`] handles them as it
 //! does those of the `rail` static channel, which stays registered for servers that do not open the
-//! dynamic channel. RAILV2 PDUs are not decoded, so that channel only logs them.
+//! dynamic channel.
 
 use ironrdp_dvc::{DrdynvcClient, DvcMessageBatch, DynamicChannelId};
-use ironrdp_rail::dvc::client::{RailDvcClient, RailDvcEvent, RailDvcEvents, RailV2DvcClient, RailV2DvcHandler};
+use ironrdp_rail::dvc::client::{RailDvcClient, RailDvcEvent, RailDvcEvents};
 use ironrdp_session::{ActiveStage, ActiveStageOutput, SessionResult};
 use ironrdp_svc::SvcMessage;
-use tracing::{debug, trace};
+use tracing::debug;
 
 use crate::config::ChannelConfig;
 use crate::rail::RailClient;
 use crate::svc_transport::{self, SvcRoute};
-
-/// Logs the RAILV2 traffic, whose PDUs are not decoded.
-#[derive(Debug)]
-struct RailV2Log;
-
-impl RailV2DvcHandler for RailV2Log {
-    fn channel_established(&mut self, max_pdu_type: u16, flags: u32) {
-        debug!(
-            max_pdu_type,
-            flags, "RAIL V2 dynamic channel established; its PDUs are only logged"
-        );
-    }
-
-    fn pdu_received(&mut self, pdu_type: u16, pdu: &[u8]) {
-        trace!(pdu_type, length = pdu.len(), "Ignoring a RAIL V2 PDU");
-    }
-
-    fn channel_closed(&mut self) {
-        debug!("RAIL V2 dynamic channel closed");
-    }
-}
 
 /// Registers the RAIL dynamic channels `channels` enables, and returns `rail_client` ready to handle them.
 pub(crate) fn attach(drdynvc: &mut DrdynvcClient, mut rail_client: RailClient, channels: &ChannelConfig) -> RailClient {
@@ -46,10 +25,6 @@ pub(crate) fn attach(drdynvc: &mut DrdynvcClient, mut rail_client: RailClient, c
             rail_client.client_status_flags(),
         ));
         rail_client = rail_client.with_dvc_events(events);
-    }
-    if channels.rail_v2_dvc {
-        // UNTESTED: which capability flags a server expects; Windows App sets at most bit 0x1, of unknown meaning.
-        drdynvc.attach_dynamic_channel(RailV2DvcClient::new(Box::new(RailV2Log), 0));
     }
     rail_client
 }

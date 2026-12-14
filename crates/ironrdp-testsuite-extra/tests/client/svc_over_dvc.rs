@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use ironrdp::cliprdr::backend::ClipboardMessage;
-use ironrdp::cliprdr::pdu::{ClipboardFormat, ClipboardFormatId, ClipboardPdu};
+use ironrdp::cliprdr::pdu::{ClipboardFormat, ClipboardFormatId, ClipboardPdu, FormatListResponse};
 use ironrdp::session::image::DecodedImage;
 use ironrdp::session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
 use ironrdp_client::config::{Config, ConfigBuilder, Destination};
@@ -11,7 +11,7 @@ use ironrdp_client::rail::{RailClient, RailEvent, RailInputEvent};
 use ironrdp_connector::ClientConnector;
 use ironrdp_core::{Decode as _, ReadCursor, decode, encode_vec};
 use ironrdp_dvc::DrdynvcClient;
-use ironrdp_dvc::pdu::{CreateRequestPdu, DataPdu, DrdynvcClientPdu, DrdynvcDataPdu, DrdynvcServerPdu};
+use ironrdp_dvc::pdu::{ClosePdu, CreateRequestPdu, DataPdu, DrdynvcClientPdu, DrdynvcDataPdu, DrdynvcServerPdu};
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_pdu::Action;
 use ironrdp_pdu::gcc::ChannelName;
@@ -216,20 +216,60 @@ fn clipboard_messages_go_on_the_clipboard_dynamic_channel() {
     );
 }
 
-/// Which RAIL dynamic channels a RemoteApp session listens for under each option.
-// oracle: mutant an option registering no listener, the other channel's, or one it did not ask for
+/// The clipboard PDUs a local copy sends on `CLIPRDR_DVC`, by name.
+fn copy_on_the_clipboard_channel(stage: &mut ActiveStage) -> Vec<&'static str> {
+    let (batch, outputs) = ironrdp_client::__test_process_clipboard_message(
+        stage,
+        ClipboardMessage::SendInitiateCopy(vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)]),
+    )
+    .expect("send the copy");
+    assert!(batch.is_none());
+    sent_dvc_messages(&outputs)
+        .into_iter()
+        .map(|(channel_id, message)| {
+            assert_eq!(channel_id, DVC_ID);
+            decode::<ClipboardPdu<'_>>(&message)
+                .expect("clipboard PDU")
+                .message_name()
+        })
+        .collect()
+}
+
+/// The server accepts the client's format list on `CLIPRDR_DVC`, which completes clipboard initialization.
+fn server_accepts_the_format_list(stage: &mut ActiveStage) {
+    let response = encode_vec(&ClipboardPdu::FormatListResponse(FormatListResponse::Ok)).expect("encode response");
+    server_sends(
+        stage,
+        DrdynvcServerPdu::Data(DrdynvcDataPdu::Data(DataPdu::new(DVC_ID, response))),
+    );
+}
+
+/// Each opening of `CLIPRDR_DVC` gets a new processor, so a reopened channel initializes the clipboard again.
+// oracle: mutant a reopened dynamic channel reusing the processor of the closed one
+#[test]
+fn a_reopened_clipboard_channel_starts_a_new_clipboard_session() {
+    let mut stage = stage(clipboard_connector(true));
+    open_channel(&mut stage, ironrdp::cliprdr::DVC_CHANNEL_NAME);
+    copy_on_the_clipboard_channel(&mut stage);
+    server_accepts_the_format_list(&mut stage);
+    assert_eq!(copy_on_the_clipboard_channel(&mut stage), ["CLIPRDR_FORMAT_LIST"]);
+
+    server_sends(&mut stage, DrdynvcServerPdu::Close(ClosePdu::new(DVC_ID)));
+    open_channel(&mut stage, ironrdp::cliprdr::DVC_CHANNEL_NAME);
+
+    assert_eq!(
+        copy_on_the_clipboard_channel(&mut stage),
+        ["CLIPRDR_CAPABILITIES", "CLIPRDR_TEMP_DIRECTORY", "CLIPRDR_FORMAT_LIST"]
+    );
+}
+
+/// Which RAIL dynamic channels a RemoteApp session listens for: RAIL with the option, and never RAILV2.
+// oracle: mutant the option registering no listener, or the client registering the RAILV2 channel it cannot act on
 #[rstest]
-#[case::neither(false, false, (false, false))]
-#[case::rail(true, false, (true, false))]
-#[case::rail_v2(false, true, (false, true))]
-#[case::both(true, true, (true, true))]
-fn rail_dvc_options_select_the_listeners(#[case] rail: bool, #[case] rail_v2: bool, #[case] expected: (bool, bool)) {
-    let config = config(|builder| {
-        builder
-            .with_remote_application_mode(true)
-            .with_rail_dvc(rail)
-            .with_rail_v2_dvc(rail_v2)
-    });
+#[case::off(false, (false, false))]
+#[case::on(true, (true, false))]
+fn rail_dvc_option_selects_the_listeners(#[case] rail: bool, #[case] expected: (bool, bool)) {
+    let config = config(|builder| builder.with_remote_application_mode(true).with_rail_dvc(rail));
     let mut connector = ironrdp_client::__test_build_connector(&config, None).expect("build connector");
 
     let actual = (

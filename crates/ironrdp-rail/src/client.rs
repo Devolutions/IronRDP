@@ -160,6 +160,9 @@ pub struct RailClient {
     /// What the `Microsoft::Windows::RDS::RAIL` dynamic channel received, when the client listens for it.
     #[cfg(feature = "dvc")]
     dvc_events: Option<crate::dvc::client::RailDvcEvents>,
+    /// Whether the RAIL dynamic channel, rather than the static channel's handshake, completed initialization.
+    #[cfg(feature = "dvc")]
+    initialized_on_dynamic_channel: bool,
 }
 
 impl RailClient {
@@ -192,6 +195,8 @@ impl RailClient {
             events: VecDeque::new(),
             #[cfg(feature = "dvc")]
             dvc_events: None,
+            #[cfg(feature = "dvc")]
+            initialized_on_dynamic_channel: false,
         }
     }
 
@@ -228,16 +233,32 @@ impl RailClient {
     /// and Client Status PDUs; they carry the system parameters and any released requests, to be
     /// sent on the dynamic channel.
     /// No HandshakeEx flags exist on that channel, so only the system parameters that need none are sent.
+    /// See [Capability confirmation].
+    ///
+    /// When the static channel's handshake already completed initialization, it stands, and nothing is returned:
+    /// initializing again would reset the session's RAIL state and fail with launches awaiting their results.
+    ///
+    /// [Capability confirmation]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-rail/PROTOCOL.md#capability-confirmation
+    #[cfg(feature = "dvc")]
     pub fn establish_dynamic_channel(&mut self) -> PduResult<RailSvcMessages> {
+        if self.is_established() {
+            return Ok(Vec::new().into());
+        }
         // UNTESTED: whether a server that confirms RAIL over the dynamic channel expects the
         // extended system parameters that HandshakeEx flags unlock on the static channel.
         Ok(self.finish_initialization(None, false)?.into())
     }
 
-    /// Forgets the initialization after the RAIL dynamic channel closed, so that requests wait for the next one.
+    /// Forgets an initialization the RAIL dynamic channel completed once that channel closed, so that requests
+    /// wait for the next one.
     ///
     /// Launches still awaiting their results never get them, so they are dropped.
+    /// An initialization from the static channel's handshake stands.
+    #[cfg(feature = "dvc")]
     pub fn dynamic_channel_closed(&mut self) {
+        if !core::mem::take(&mut self.initialized_on_dynamic_channel) {
+            return;
+        }
         self.state = RailState::WaitingForHandshake;
         self.desktop_synchronized = false;
         self.pending_executes.clear();
@@ -246,6 +267,9 @@ impl RailClient {
     /// Processes a RAIL PDU received after initialization on a dynamic channel, or on the static channel.
     ///
     /// Returns the messages to send on the channel the PDU arrived on.
+    /// The dynamic channel carries the static channel's PDUs unchanged; see [RAIL PDUs].
+    ///
+    /// [RAIL PDUs]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-rail/PROTOCOL.md#rail-pdus
     pub fn process_pdu(&mut self, pdu: RailPdu) -> PduResult<RailSvcMessages> {
         Ok(self.process_rail_pdu(pdu)?.into())
     }
@@ -529,6 +553,11 @@ impl RailClient {
             self.desktop_synchronized = false;
         }
         self.state = RailState::Established;
+        // Only the static channel's initialization sends a Handshake.
+        #[cfg(feature = "dvc")]
+        {
+            self.initialized_on_dynamic_channel = !with_handshake;
+        }
         self.handshake_ex_flags = handshake_ex_flags.unwrap_or(0);
         let queued_execute_count = self.queued_execute_count();
         let mut messages = self.initialization_messages(with_handshake);

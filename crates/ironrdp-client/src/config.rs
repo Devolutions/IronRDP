@@ -467,13 +467,6 @@ pub struct ChannelConfig {
     #[cfg(feature = "rail-dvc")]
     pub rail_dvc: bool,
 
-    /// In RemoteApp sessions, listen for the `Microsoft::Windows::RDS::RAILV2` dynamic virtual channel.
-    ///
-    /// Off by default, like Windows App's `EnableRemoteAppV2Client` property.
-    /// Only the capability exchange is implemented: later PDUs are logged and otherwise ignored.
-    #[cfg(feature = "rail-dvc")]
-    pub rail_v2_dvc: bool,
-
     /// Enable QOI bitmap codec.
     ///
     /// When `false`, the QOI codec is removed from `connector.bitmap.codecs` before connecting
@@ -621,8 +614,6 @@ impl Default for ChannelConfig {
             rdpdr_dvc: false,
             #[cfg(feature = "rail-dvc")]
             rail_dvc: false,
-            #[cfg(feature = "rail-dvc")]
-            rail_v2_dvc: false,
             #[cfg(feature = "qoi")]
             qoi: true,
             #[cfg(any(feature = "qoiz-zrip", feature = "qoiz-zstd"))]
@@ -2107,16 +2098,6 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_rail_dvc(mut self, enabled: bool) -> Self {
         self.channels.rail_dvc = enabled;
-        self
-    }
-
-    /// Listen for the `Microsoft::Windows::RDS::RAILV2` dynamic channel in RemoteApp sessions.
-    ///
-    /// See [`ChannelConfig::rail_v2_dvc`].
-    #[cfg(feature = "rail-dvc")]
-    #[must_use]
-    pub fn with_rail_v2_dvc(mut self, enabled: bool) -> Self {
-        self.channels.rail_v2_dvc = enabled;
         self
     }
 

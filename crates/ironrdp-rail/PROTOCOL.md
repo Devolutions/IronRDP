@@ -126,5 +126,23 @@ Their layouts were not recovered.
 
 The client-to-server PDUs were not recovered.
 
+## Sources
+
+The rules above were read from these functions of Windows App 2.0.1747.0's `rdclientax.dll`.
+Addresses assume its preferred image base, `0x180000000`.
+
+| Address | Function | Sections |
+| --- | --- | --- |
+| `0x180779B10` | Plugin initialization in `RailVcClientDVCPlugin.cpp`: listens for both channels, gated by `EnableRemoteAppV2Client` | [RAIL](#rail), [RAIL V2](#rail-v2) |
+| `0x1802291E0` | Looks up `ConvertToInterceptWindow` in `user32.dll` | [RAIL V2](#rail-v2) |
+| `0x180473B20` | Reads a capability set: signature, `length`, and a matching advertised `version` | [Capability confirmation](#capability-confirmation) |
+| `0x18077BB90` | Builds the RAIL capability advertisement | [Capability advertisement](#capability-advertisement) |
+| `0x18077B2D0` | `OnDataReceivedInternal` on the RAIL channel: the 4-byte minimum and the rejection before confirmation | [RAIL](#rail), [RAIL PDUs](#rail-pdus) |
+| `0x18077C030` | `HandleCapsConfirmPdu`: takes `maxPduType` and `flags` from a 20-byte version 1 set | [Capability confirmation](#capability-confirmation) |
+| `0x18077C3E0` | Caps `maxPduType` at `0x0029` | [Capability confirmation](#capability-confirmation) |
+| `0x18077CF70` | Builds the RAIL V2 capability advertisement | [Capability exchange](#capability-exchange) |
+| `0x18077CC50` | Receives on the RAIL V2 channel: the 4- and 24-byte minimums and the confirmation offsets | [RAIL V2](#rail-v2), [Capability exchange](#capability-exchange) |
+| `0x1802C9AC0` | Names the RAIL V2 server PDU types in traces | [Server PDU types](#server-pdu-types) |
+
 [MS-RDPEDYC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/
 [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp/

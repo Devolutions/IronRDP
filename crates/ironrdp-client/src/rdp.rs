@@ -2340,8 +2340,8 @@ impl core::error::Error for RdpdrBackendBuildError {
 }
 
 #[cfg(feature = "rdpdr")]
-fn build_rdpdr_channel(
-    factory: Option<&(dyn RdpdrBackendFactory + Send)>,
+fn build_rdpdr_channel<F: RdpdrBackendFactory + Send + ?Sized>(
+    factory: Option<&F>,
     config: &crate::config::RdpdrConfig,
     policy: RdpdrDevicePolicy,
 ) -> ConnectorResult<Option<ironrdp_rdpdr::Rdpdr>> {
@@ -2466,7 +2466,6 @@ fn rebuild_rdpdr_channel(
     config: &crate::config::RdpdrConfig,
     policy: RdpdrDevicePolicy,
 ) -> ironrdp_rdpdr::Rdpdr {
-    let factory = factory.map(|factory| -> &(dyn RdpdrBackendFactory + Send) { factory });
     build_rdpdr_channel(factory, config, policy)
         .unwrap_or_else(|error| {
             warn!(%error, "Unable to rebuild the RDPDR channel; redirecting no devices");
@@ -3154,12 +3153,7 @@ fn build_connector(
     }
 
     #[cfg(feature = "rdpdr")]
-    let rdpdr_channel = build_rdpdr_channel(
-        rdpdr_factory.map(|factory| -> &(dyn RdpdrBackendFactory + Send) { factory }),
-        &config.channels.rdpdr,
-        rdpdr_policy,
-    )?
-    .or_else(|| {
+    let rdpdr_channel = build_rdpdr_channel(rdpdr_factory, &config.channels.rdpdr, rdpdr_policy)?.or_else(|| {
         config
             .channels
             .rdpdr
