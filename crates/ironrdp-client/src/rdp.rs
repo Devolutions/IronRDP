@@ -1819,7 +1819,7 @@ impl RdpClient {
                     (Some(input_keepalive), Some(fake_events)) => Some(input_keepalive.min(fake_events)),
                     (input_keepalive, fake_events) => input_keepalive.or(fake_events),
                 };
-            let outcome = active_session(
+            let outcome = Box::pin(active_session(
                 framed,
                 connection_result,
                 udp_tunnel,
@@ -1837,7 +1837,7 @@ impl RdpClient {
                 &self.input_event_sender.session_status,
                 #[cfg(feature = "telemetry")]
                 connection_started,
-            )
+            ))
             .await;
             // An iteration that ends the session, by terminating or failing, exits before the session loop delivers
             // the events dynamic channel handlers raised during it. A closed output channel leaves nobody to tell.

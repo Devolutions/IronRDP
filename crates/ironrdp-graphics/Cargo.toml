@@ -1,6 +1,6 @@
 [package]
 name = "ironrdp-graphics"
-version = "0.11.1"
+version = "0.11.2"
 readme = "README.md"
 description = "RDP image processing primitives"
 edition.workspace = true
@@ -31,7 +31,7 @@ byteorder = "1.5" # TODO: remove
 num-derive.workspace = true # TODO: remove
 num-traits.workspace = true # TODO: remove
 yuv = { version = "0.8", features = ["rdp"] }
-wide = "0.7" # portable SIMD for the inverse DWT (wasm/x86/ARM); `std::simd` is still nightly-only
+wide = "0.7.31" # portable SIMD for the inverse DWT (wasm/x86/ARM); `std::simd` is still nightly-only
 visibility = { version = "0.1", optional = true }
 
 [dev-dependencies]

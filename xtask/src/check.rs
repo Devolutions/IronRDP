@@ -135,6 +135,33 @@ pub fn dependencies(sh: &Shell) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Checks each published crate with its dependencies resolved to the lowest versions their requirements accept,
+/// so that a crate relying on more than its declared floor fails here rather than for a downstream user.
+///
+/// `cargo minimal-versions` leaves out unpublished crates and dev-dependencies, which never reach a downstream user,
+/// and checks each crate on its own, so that a feature enabled by another crate does not hide a missing one.
+/// Requirements on workspace crates are not exercised: a dependency with a `path` always resolves to the local crate.
+pub fn minimal_versions(sh: &Shell) -> anyhow::Result<()> {
+    let _s = Section::new("MINIMAL-VERSIONS");
+
+    cargo_install(sh, &CARGO_HACK)?;
+    cargo_install(sh, &CARGO_MINIMAL_VERSIONS)?;
+
+    // `cargo minimal-versions` rewrites `Cargo.toml` files and `Cargo.lock` while it runs and restores them when it exits,
+    // so a run killed before then leaves them modified.
+    // `rustls` gives a TLS backend to the crates that depend on `ironrdp-tls` without one, which do not compile otherwise;
+    // `--ignore-unknown-features` enables it only in the crates that define it.
+    cmd!(
+        sh,
+        "{CARGO} minimal-versions check --workspace --ignore-private --features rustls --ignore-unknown-features --keep-going"
+    )
+    .run()?;
+
+    println!("All good!");
+
+    Ok(())
+}
+
 pub fn capture_files(sh: &Shell) -> anyhow::Result<()> {
     let _s = Section::new("CAPTURE-FILES");
 
@@ -286,6 +313,16 @@ pub fn tests_compile(sh: &Shell) -> anyhow::Result<()> {
     .run()?;
     cmd!(
         sh,
+        "{CARGO} test -p ironrdp-tls --test rustls_provider --features rustls-ring --locked --no-run"
+    )
+    .run()?;
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-tls --test rustls_provider --features rustls --locked --no-run"
+    )
+    .run()?;
+    cmd!(
+        sh,
         "{CARGO} test -p ironrdp-server --test tls_provider --no-default-features --features helper,rustls-ring --locked --no-run"
     )
     .run()?;
@@ -373,6 +410,16 @@ pub fn tests_run_feature_variants(sh: &Shell) -> anyhow::Result<()> {
     cmd!(
         sh,
         "{CARGO} test -p ironrdp-server --test tls_provider --features helper,rustls-ring --locked"
+    )
+    .run()?;
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-tls --test rustls_provider --features rustls-ring --locked"
+    )
+    .run()?;
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-tls --test rustls_provider --features rustls --locked"
     )
     .run()?;
     cmd!(

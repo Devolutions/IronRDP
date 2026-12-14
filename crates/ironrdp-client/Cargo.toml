@@ -1,6 +1,6 @@
 [package]
 name = "ironrdp-client"
-version = "0.1.0"
+version = "0.2.0"
 readme = "README.md"
 description = "Portable RDP client engine without GPU acceleration"
 edition.workspace = true
@@ -54,7 +54,7 @@ qoiz = ["qoiz-zstd"]
 qoiz-zrip = ["ironrdp-connector/qoiz", "ironrdp-session/qoiz-zrip"]
 qoiz-zstd = ["ironrdp-connector/qoiz", "ironrdp-session/qoiz-zstd"]
 dvc-pipe-proxy = ["dep:ironrdp-dvc-pipe-proxy"]
-dvc-com-plugin = ["dep:ironrdp-dvc-com-plugin", "dep:windows"]
+dvc-com-plugin = ["dep:ironrdp-dvc-com-plugin", "windows/Win32_System_Registry"]
 # Prefer System32\webauthn.dll via the DVC COM plugin host (MSTSC parity / hash-only hosts).
 # Keep the pure-Rust RDPEWA path as a fallback when the COM plugin is unavailable.
 webauthn = ["dep:ironrdp-rdpewa", "dep:ironrdp-rdpewa-native", "dvc-com-plugin"]
@@ -101,15 +101,20 @@ entra-auth = [
     "dep:reqwest",
     "dep:serde",
     "dep:serde_json",
-    "dep:windows",
     "dep:zeroize",
+    "windows/Foundation_Collections",
+    "windows/Security_Authentication_Web_Core",
+    "windows/Security_Credentials",
+    "windows/Win32_System_Console",
+    "windows/Win32_System_WinRT",
+    "windows/Win32_UI_WindowsAndMessaging",
 ]
 
 # RemoteApp over the Microsoft::Windows::RDS::RAIL dynamic channel, registered only when enabled in the configuration.
 rail-dvc = ["ironrdp-rail/dvc"]
 
 # WSLg's shared-memory RemoteApp windows (graphics redirection); Windows only.
-wslg = ["dep:ironrdp-gfxredir", "dep:windows"]
+wslg = ["dep:ironrdp-gfxredir", "windows/Win32_System_Memory"]
 
 all = [
     "wslg",
@@ -144,19 +149,19 @@ ironrdp-core = { path = "../ironrdp-core", version = "0.3", features = ["alloc"]
 ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.11" } # public
 ironrdp-svc = { path = "../ironrdp-svc", version = "0.10" } # public
 ironrdp-dvc = { path = "../ironrdp-dvc", version = "0.10" } # public
-ironrdp-connector = { path = "../ironrdp-connector", version = "0.12" } # public
-ironrdp-session = { path = "../ironrdp-session", version = "0.14" } # public
-ironrdp-graphics = { path = "../ironrdp-graphics", version = "0.11" } # public
+ironrdp-connector = { path = "../ironrdp-connector", version = "0.13.0" } # public
+ironrdp-session = { path = "../ironrdp-session", version = "0.14.1" } # public
+ironrdp-graphics = { path = "../ironrdp-graphics", version = "0.11.2" } # public
 ironrdp-displaycontrol = { path = "../ironrdp-displaycontrol", version = "0.11" }
 ironrdp-echo = { path = "../ironrdp-echo", version = "0.6" }
 ironrdp-egfx = { path = "../ironrdp-egfx", version = "0.5" } # public
 ironrdp-rdpei = { path = "../ironrdp-rdpei", version = "0.3" } # public
 ironrdp-rdpeudp = { path = "../ironrdp-rdpeudp", version = "0.1", optional = true }
-ironrdp-rdpeudp-tokio = { path = "../ironrdp-rdpeudp-tokio", version = "0.2", optional = true }
+ironrdp-rdpeudp-tokio = { path = "../ironrdp-rdpeudp-tokio", version = "0.3.0", optional = true }
 ironrdp-tls = { path = "../ironrdp-tls", version = "0.3" } # public
-ironrdp-tokio = { path = "../ironrdp-tokio", version = "0.12", features = ["reqwest"] }
+ironrdp-tokio = { path = "../ironrdp-tokio", version = "0.13.0", features = ["reqwest"] }
 ironrdp-rdcleanpath = { path = "../ironrdp-rdcleanpath", version = "0.3" }
-ironrdp-vmconnect = { path = "../ironrdp-vmconnect", version = "0.2", optional = true }
+ironrdp-vmconnect = { path = "../ironrdp-vmconnect", version = "0.2.0", optional = true }
 ironrdp-cfg = { path = "../ironrdp-cfg", version = "0.4" } # public
 ironrdp-propertyset = { path = "../ironrdp-propertyset", version = "0.1" } # public
 ironrdp-rail = { path = "../ironrdp-rail", version = "0.3" } # public
@@ -204,7 +209,7 @@ picky = { version = "=7.0.0-rc.31", features = ["time_conversion"], optional = t
 base64 = { version = "0.22", optional = true }
 rand = { version = "0.9", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
-serde_json = { version = "1", optional = true } # public
+serde_json = { version = "1.0.50", optional = true } # public
 zeroize = { version = "1", optional = true }
 
 [target.'cfg(windows)'.dependencies]
@@ -218,17 +223,8 @@ ironrdp-rdpecam-native = { path = "../ironrdp-rdpecam-native", version = "0.2", 
 ironrdp-egfx-native = { path = "../ironrdp-egfx-native", version = "0.2" }
 socket2 = "0.6"
 uuid = "1"
-windows = { version = "0.62", features = [
-    "Foundation_Collections",
-    "Security_Authentication_Web_Core",
-    "Security_Credentials",
-    "Win32_Foundation",
-    "Win32_System_Console",
-    "Win32_System_Memory",
-    "Win32_System_Registry",
-    "Win32_System_WinRT",
-    "Win32_UI_WindowsAndMessaging",
-], optional = true }
+# The local time zone comes from Win32; the features that need more of the API add it.
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Time"] }
 
 [dev-dependencies]
 rstest.workspace = true

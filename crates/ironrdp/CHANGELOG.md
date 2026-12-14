@@ -6,6 +6,80 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.18.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-v0.17.0...ironrdp-v0.18.0)] - 2026-12-11
+
+### <!-- 1 -->Features
+
+- Add the `vmconnect` feature, which re-exports `ironrdp-vmconnect` as `ironrdp::vmconnect`, and `client-vmconnect`, which enables Hyper-V VMConnect connections in `ironrdp-client` ([#1503](https://github.com/Devolutions/IronRDP/issues/1503)) ([a7cc067d50](https://github.com/Devolutions/IronRDP/commit/a7cc067d5069cbbcb13bae3e0561c0611da3bcf6))
+
+- Add the `rdpei` feature, which re-exports `ironrdp-rdpei` (MS-RDPEI multi-touch input) as `ironrdp::rdpei` ([#1647](https://github.com/Devolutions/IronRDP/issues/1647)) ([a912e19bd2](https://github.com/Devolutions/IronRDP/commit/a912e19bd2bb31f403fd7c35c8efd729a5ab5f6f))
+
+- Add the `remote-guard` feature, which enables Remote Credential Guard in `ironrdp-connector` and, with `client`, in `ironrdp-client`; it also turns on `connector` and `dvc` ([#2256](https://github.com/Devolutions/IronRDP/issues/2256)) ([376eb8f566](https://github.com/Devolutions/IronRDP/commit/376eb8f56634e5c92d7137886e62ddeb6bbb280f))
+
+- Add the `client-location` feature for location redirection (MS-RDPEL) in `ironrdp-client` ([#1778](https://github.com/Devolutions/IronRDP/issues/1778)) ([1cee7a8613](https://github.com/Devolutions/IronRDP/commit/1cee7a86135a0556c01965d0406233bd7df367a9))
+
+- Add the `client-camera` feature for camera redirection (MS-RDPECAM) in `ironrdp-client`, with capture through Media Foundation on Windows ([#2184](https://github.com/Devolutions/IronRDP/issues/2184)) ([0f735b174a](https://github.com/Devolutions/IronRDP/commit/0f735b174a9f48e71c6857d80f30d6c3ca60555b))
+
+- Add the `client-video` feature for video optimized remoting (MS-RDPEVOR) with geometry tracking (MS-RDPEGT), and `client-openh264` to decode H.264 with the bundled OpenH264 instead of Media Foundation ([#2185](https://github.com/Devolutions/IronRDP/issues/2185)) ([ed65759d4a](https://github.com/Devolutions/IronRDP/commit/ed65759d4ac670f661fbacfb5e15d14ea98d9b38))
+
+- Add the `client-usb` feature for USB device redirection (MS-RDPEUSB) in `ironrdp-client` ([#2181](https://github.com/Devolutions/IronRDP/issues/2181)) ([35247071a3](https://github.com/Devolutions/IronRDP/commit/35247071a32a718094fc4df1de60e220e3730f4b))
+
+- Add the `client-entra-auth` feature for Entra ID (RDS AAD) authentication in `ironrdp-client` ([#2248](https://github.com/Devolutions/IronRDP/issues/2248)) ([c790e6d4f2](https://github.com/Devolutions/IronRDP/commit/c790e6d4f2f8bf15ae66b2c29bffeca14ec19ff1))
+
+- Add the `client-cloud` feature for Windows 365 Cloud PC and Azure Virtual Desktop feed discovery and signed .rdp file validation in `ironrdp-client` ([#2246](https://github.com/Devolutions/IronRDP/issues/2246)) ([fb86cf204e](https://github.com/Devolutions/IronRDP/commit/fb86cf204e75e339762dbd0efd4fc384784976ac))
+
+- Add the `client-w365` feature for the Windows 365 desktop switch, battery status, power request and screen capture channels in `ironrdp-client` ([#2292](https://github.com/Devolutions/IronRDP/issues/2292)) ([24ecb8ee30](https://github.com/Devolutions/IronRDP/commit/24ecb8ee30933cd1b7292c4068ec5f2cb2b6c5c6))
+
+- Add the `client-multipoint` feature for the Windows MultiPoint audio level and drive letter persistence channels (MS-RDPADRV) in `ironrdp-client` ([#2322](https://github.com/Devolutions/IronRDP/issues/2322)) ([8301ee04d3](https://github.com/Devolutions/IronRDP/commit/8301ee04d32f580f9d7582267a063de1812e1afb))
+
+- Add the `qoiz-zrip` feature, which uses the pure-Rust `zrip` zstd implementation for QOIZ so that no C toolchain is needed (for example on WASM), and `qoiz-zstd`, which uses `zstd-safe`; `qoiz` now enables `qoiz-zstd`, so its behavior is unchanged ([#2477](https://github.com/Devolutions/IronRDP/issues/2477)) ([1e52787582](https://github.com/Devolutions/IronRDP/commit/1e52787582c0c812e66e49997ee2962d39f456db))
+
+- Add `--autologon`, `--tls-enabled`, `--credssp-enabled`, `--no-graphics-timeout-seconds` and `--after-first-graphics-seconds` to the `screenshot` example, which now also validates the server certificate against the platform store instead of accepting any certificate ([#2311](https://github.com/Devolutions/IronRDP/issues/2311)) ([af6df0c82e](https://github.com/Devolutions/IronRDP/commit/af6df0c82ea296d83f7927a7fb2877dbcce9aad0))
+
+### <!-- 2 -->Improvements
+
+- [**breaking**] `ironrdp::server` no longer re-exports `tokio` and `tokio_rustls`; depend on them directly ([#1796](https://github.com/Devolutions/IronRDP/issues/1796)) ([cac7bd6f37](https://github.com/Devolutions/IronRDP/commit/cac7bd6f37120711570b0156dd87c8ce6145fad6))
+
+### <!-- 7 -->Build
+
+- [**breaking**] Update the `sspi` crate that `ironrdp::connector::sspi` re-exports to 0.24 (from 0.21), and `picky` to 7.0.0-rc.31 ([#2080](https://github.com/Devolutions/IronRDP/issues/2080)) ([62246b364a](https://github.com/Devolutions/IronRDP/commit/62246b364a0282bab85087f658a81fe4207b6b31)) ([#2699](https://github.com/Devolutions/IronRDP/issues/2699)) ([64e7e5af29](https://github.com/Devolutions/IronRDP/commit/64e7e5af293e117e352512a9243f2941d90226b9))
+
+- [**breaking**] Update `ironrdp-acceptor` public dependency to 0.13
+
+- [**breaking**] Update `ironrdp-cliprdr` public dependency to 0.9
+
+- [**breaking**] Update `ironrdp-client` public dependency to 0.2
+
+- [**breaking**] Update `ironrdp-connector` public dependency to 0.13
+
+- [**breaking**] Update `ironrdp-core` public dependency to 0.3
+
+- [**breaking**] Update `ironrdp-displaycontrol` public dependency to 0.11
+
+- [**breaking**] Update `ironrdp-dvc` public dependency to 0.10
+
+- [**breaking**] Update `ironrdp-echo` public dependency to 0.6
+
+- [**breaking**] Update `ironrdp-graphics` public dependency to 0.11
+
+- [**breaking**] Update `ironrdp-input` public dependency to 0.9
+
+- [**breaking**] Update `ironrdp-mstsgu` public dependency to 0.1
+
+- [**breaking**] Update `ironrdp-pdu` public dependency to 0.11
+
+- [**breaking**] Update `ironrdp-rdpdr` public dependency to 0.9
+
+- [**breaking**] Update `ironrdp-rdpsnd` public dependency to 0.11
+
+- [**breaking**] Update `ironrdp-server` public dependency to 0.14
+
+- [**breaking**] Update `ironrdp-session` public dependency to 0.14
+
+- [**breaking**] Update `ironrdp-svc` public dependency to 0.10
+
+
+
 ## [[0.17.0](https://github.com/Devolutions/IronRDP/compare/ironrdp-v0.16.0...ironrdp-v0.17.0)] - 2026-07-10
 
 ### <!-- 0 -->Security

@@ -74,6 +74,7 @@ fn main() -> anyhow::Result<()> {
         Action::CheckLocks => check::lock_files(&sh)?,
         Action::CheckDependencies => check::dependencies(&sh)?,
         Action::CheckCaptures => check::capture_files(&sh)?,
+        Action::CheckMinimalVersions => check::minimal_versions(&sh)?,
         Action::CheckTestSettings { base, head } => check::test_settings(&sh, &base, &head)?,
         Action::CheckTests { no_run, group } => {
             if no_run {
@@ -113,6 +114,7 @@ fn main() -> anyhow::Result<()> {
             features::run_all(&sh)?;
             check::dependencies(&sh)?;
             check::capture_files(&sh)?;
+            check::minimal_versions(&sh)?;
             wasm::check(&sh)?;
             fuzz::run(&sh, None, None)?;
             web::install(&sh)?;

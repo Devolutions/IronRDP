@@ -30,7 +30,7 @@ anyhow = "1.0"
 [target.'cfg(not(target_os = "android"))'.dependencies]
 ironrdp-rdpsnd-native = { path = "../crates/ironrdp-rdpsnd-native", features = ["capture"] }
 
-[target.'cfg(windows)'.dependencies]
+[target.'cfg(any(windows, target_os = "linux", target_os = "macos"))'.dependencies]
 ironrdp-rdpdr-native.path = "../crates/ironrdp-rdpdr-native"
 
 [target.'cfg(target_os = "macos")'.dependencies]

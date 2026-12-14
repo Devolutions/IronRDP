@@ -21,6 +21,12 @@ name = "native_tls"
 path = "tests/native_tls.rs"
 required-features = ["native-tls"]
 
+[[test]]
+name = "rustls_provider"
+path = "tests/rustls_provider.rs"
+# The test body needs `rustls-aws-lc-rs` or `rustls-ring`, which both enable this feature.
+required-features = ["rustls-no-provider"]
+
 [features]
 default = [] # No default feature, the user must choose a TLS backend by enabling the appropriate feature.
 # The rustls backend. `rustls` keeps using the aws-lc-rs crypto provider (unchanged
