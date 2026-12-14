@@ -31,7 +31,7 @@ now-client = "0.2.0" # public
 png = "0.18"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros", "io-util", "time", "signal"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3.16", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
 whoami = "2.1"
 ironrdp-rail = { version = "0.3.1", path = "../ironrdp-rail" }
