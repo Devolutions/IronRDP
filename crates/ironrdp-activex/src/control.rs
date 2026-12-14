@@ -267,6 +267,7 @@ const MAX_PENDING_RDPEI_TRANSITIONS: usize = 4 * MAX_PENDING_RDPEI_EVENTS;
 const ACTIVEX_DVC_PLUGIN_PATHS_PROPERTY: &str = "IronRdpDvcPluginPaths";
 const ACTIVEX_ENABLE_TLS_PROPERTY: &str = "IronRdpEnableTls";
 const ACTIVEX_AUTOLOGON_PROPERTY: &str = "IronRdpAutoLogon";
+const ACTIVEX_HOST_REPORTS_FAILURES_PROPERTY: &str = "IronRdpHostReportsFailures";
 const ACTIVEX_DESKTOP_SCALE_FACTOR_PROPERTY: &str = "IronRdpDesktopScaleFactor";
 const ACTIVEX_COMPRESSION_LEVEL_PROPERTY: &str = "IronRdpCompressionLevel";
 const ACTIVEX_CLIENT_BUILD_PROPERTY: &str = "IronRdpClientBuild";
@@ -722,6 +723,10 @@ const CONNECTION_BAR_DISCONNECT_BUTTON: i32 = 103;
 const CERTIFICATE_WARNING_TIMEOUT: Duration = Duration::from_secs(120);
 const LOCATION_DELIVERY_TIMEOUT: Duration = Duration::from_secs(2);
 const DISCONNECT_REASON_BY_SERVER: i32 = 3;
+const DISCONNECT_REASON_CONNECTION_TIMED_OUT: i32 = 0x108;
+const DISCONNECT_REASON_CONNECTION_FAILED: i32 = 0x204;
+const DISCONNECT_REASON_HOST_NOT_FOUND: i32 = 0x208;
+const DISCONNECT_REASON_SOCKET_CLOSED: i32 = 0x904;
 const EXTENDED_DISCONNECT_REASON_NO_INFO: i32 = 0;
 const EXTENDED_DISCONNECT_REASON_API_INITIATED_DISCONNECT: i32 = 1;
 const ACTIVEX_CODEC_CONFIGURATION: &[&str] = &["remotefx:off"];
@@ -1046,7 +1051,61 @@ impl DisconnectInfo {
         }
     }
 
+    /// Maps a failure to reach the server onto the Windows Sockets reasons the stock control reports.
+    ///
+    /// Only fixed local wording is exposed, never the text of the underlying error.
+    fn from_transport_failure(error: &ConnectorError) -> Option<Self> {
+        if !matches!(error.kind(), ConnectorErrorKind::Custom) {
+            return None;
+        }
+        Self::from_io_cause(core::error::Error::source(error)?)
+    }
+
+    /// Maps the first `io::Error` in a source chain, so that a connection lost mid-session reports like a failed connect.
+    fn from_io_cause(mut cause: &(dyn core::error::Error + 'static)) -> Option<Self> {
+        let io_error = loop {
+            if let Some(io_error) = cause.downcast_ref::<std::io::Error>() {
+                break io_error;
+            }
+            cause = core::error::Error::source(cause)?;
+        };
+        let (event_reason, description) = match io_error.kind() {
+            std::io::ErrorKind::TimedOut => (
+                DISCONNECT_REASON_CONNECTION_TIMED_OUT,
+                "The connection to the server timed out.",
+            ),
+            std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::HostUnreachable
+            | std::io::ErrorKind::NetworkUnreachable
+            | std::io::ErrorKind::NetworkDown
+            | std::io::ErrorKind::AddrNotAvailable => (
+                DISCONNECT_REASON_CONNECTION_FAILED,
+                "The connection to the server could not be established.",
+            ),
+            std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::UnexpectedEof => {
+                (DISCONNECT_REASON_SOCKET_CLOSED, "The server closed the connection.")
+            }
+            std::io::ErrorKind::NotFound => (DISCONNECT_REASON_HOST_NOT_FOUND, "The server name could not be found."),
+            // WSAHOST_NOT_FOUND, WSATRY_AGAIN and WSANO_DATA, which name resolution reports without a dedicated kind.
+            _ if matches!(io_error.raw_os_error(), Some(11001 | 11002 | 11004)) => {
+                (DISCONNECT_REASON_HOST_NOT_FOUND, "The server name could not be found.")
+            }
+            _ => return None,
+        };
+        Some(Self {
+            event_reason,
+            description,
+            ..Self::no_info()
+        })
+    }
+
     fn from_connection_failure(error: &ConnectorError) -> Self {
+        if let Some(disconnect) = Self::from_transport_failure(error) {
+            return disconnect;
+        }
         let description = match error.kind() {
             ConnectorErrorKind::Encode(_) => "The RDP client could not encode a protocol message.",
             ConnectorErrorKind::Decode(_) => "The RDP client received an invalid protocol message.",
@@ -1064,6 +1123,11 @@ impl DisconnectInfo {
     }
 
     fn from_session_failure(error: &SessionError) -> Self {
+        if matches!(error.kind(), SessionErrorKind::Custom)
+            && let Some(disconnect) = core::error::Error::source(error).and_then(Self::from_io_cause)
+        {
+            return disconnect;
+        }
         let description = match error.kind() {
             SessionErrorKind::Pdu(_) | SessionErrorKind::Decode(_) => {
                 "The RDP client received an invalid protocol message."
@@ -1700,6 +1764,8 @@ struct CompatibilitySettings {
     plugin_dlls: Vec<plugins::PluginRegistration>,
     enable_tls: Option<bool>,
     autologon: Option<bool>,
+    /// The host shows connection failures itself, so the control does not show its own failure dialog.
+    host_reports_failures: bool,
     desktop_scale_factor: Option<u32>,
     compression_level: Option<u32>,
     client_build: u32,
@@ -1804,6 +1870,7 @@ impl Default for CompatibilitySettings {
             plugin_dlls: Vec::new(),
             enable_tls: None,
             autologon: None,
+            host_reports_failures: false,
             desktop_scale_factor: None,
             compression_level: None,
             client_build: 10_000,
@@ -11921,7 +11988,16 @@ impl Control {
         self.show_information_dialog("IronRDP connection information", "Remote desktop session", &details);
     }
 
+    /// Whether the control reports a failed connection itself.
+    /// A host that sets `IronRdpHostReportsFailures` shows the failure from the disconnect events instead.
+    fn shows_connection_failure_dialog(&self) -> bool {
+        !self.compatibility.borrow().host_reports_failures
+    }
+
     fn show_connection_failure_dialog(&self) {
+        if !self.shows_connection_failure_dialog() {
+            return;
+        }
         self.show_information_dialog(
             "IronRDP connection error",
             "The remote desktop connection could not be established.",
@@ -17516,6 +17592,14 @@ impl IMsRdpExtendedSettings_Impl for Control_Impl {
             trace_host_call("IMsRdpExtendedSettings::put_IronRdpAutoLogon");
             return Ok(());
         }
+        if name.eq_ignore_ascii_case(ACTIVEX_HOST_REPORTS_FAILURES_PROPERTY) {
+            if value.is_null() {
+                return Err(Error::from_hresult(E_POINTER));
+            }
+            self.compatibility.borrow_mut().host_reports_failures = variant_bool(unsafe { &*value }, ptr::null_mut())?;
+            trace_host_call("IMsRdpExtendedSettings::put_IronRdpHostReportsFailures");
+            return Ok(());
+        }
         if name.eq_ignore_ascii_case(ACTIVEX_REMOTE_PROGRAM_MODE_PROPERTY) {
             if value.is_null() {
                 return Err(Error::from_hresult(E_POINTER));
@@ -17756,6 +17840,13 @@ impl IMsRdpExtendedSettings_Impl for Control_Impl {
             return write_out(
                 value,
                 variant_bool_value(self.compatibility.borrow().autologon.unwrap_or(false)),
+            );
+        }
+        if name.eq_ignore_ascii_case(ACTIVEX_HOST_REPORTS_FAILURES_PROPERTY) {
+            trace_host_call("IMsRdpExtendedSettings::get_IronRdpHostReportsFailures");
+            return write_out(
+                value,
+                variant_bool_value(self.compatibility.borrow().host_reports_failures),
             );
         }
         if name.eq_ignore_ascii_case(ACTIVEX_REMOTE_PROGRAM_MODE_PROPERTY) {
@@ -21456,6 +21547,44 @@ mod tests {
     }
 
     #[test]
+    fn connection_failure_dialog_is_shown_unless_the_host_reports_failures() {
+        let control = windows_core::ComObject::new(Control::new());
+        let extended: IMsRdpExtendedSettings = control.to_interface();
+        assert!(control.shows_connection_failure_dialog());
+
+        let get = || {
+            let mut value = VARIANT::default();
+            unsafe {
+                extended
+                    .get_Property(BSTR::from(ACTIVEX_HOST_REPORTS_FAILURES_PROPERTY).as_ptr(), &mut value)
+                    .expect("get the host failure reporting setting");
+            }
+            variant_bool(&value, ptr::null_mut()).expect("failure reporting boolean")
+        };
+        assert!(!get());
+
+        let mut hosted = variant_bool_value(true);
+        unsafe {
+            extended
+                .put_Property(BSTR::from(ACTIVEX_HOST_REPORTS_FAILURES_PROPERTY).as_ptr(), &mut hosted)
+                .expect("let the host report failures");
+        }
+        assert!(get());
+        assert!(!control.shows_connection_failure_dialog());
+
+        let mut default = variant_bool_value(false);
+        unsafe {
+            extended
+                .put_Property(
+                    BSTR::from(ACTIVEX_HOST_REPORTS_FAILURES_PROPERTY).as_ptr(),
+                    &mut default,
+                )
+                .expect("return failure reporting to the control");
+        }
+        assert!(control.shows_connection_failure_dialog());
+    }
+
+    #[test]
     fn extended_settings_redirect_webauthn_round_trip() {
         let control: IMsRdpClient10 = Control::new().into();
         let extended = control
@@ -24356,6 +24485,55 @@ try {
             DisconnectInfo::no_info().description
         );
         assert_ne!(disconnect.description, DisconnectInfo::no_info().description);
+    }
+
+    #[test]
+    fn failures_to_reach_the_server_report_the_stock_socket_reasons() {
+        let transport = |source: std::io::Error| {
+            let error = ConnectorError::new("TCP connect", ConnectorErrorKind::Custom).with_source(source);
+            DisconnectInfo::from_connection_failure(&error)
+        };
+        let reason = |kind: std::io::ErrorKind| transport(std::io::Error::from(kind)).event_reason;
+
+        assert_eq!(reason(std::io::ErrorKind::ConnectionRefused), 0x204);
+        assert_eq!(reason(std::io::ErrorKind::TimedOut), 0x108);
+        assert_eq!(reason(std::io::ErrorKind::ConnectionReset), 0x904);
+        assert_eq!(reason(std::io::ErrorKind::NotFound), 0x208);
+        assert_eq!(transport(std::io::Error::from_raw_os_error(11001)).event_reason, 0x208);
+
+        let refused = transport(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "peer detail must not escape",
+        ));
+        assert_eq!(
+            refused.description,
+            "The connection to the server could not be established."
+        );
+        assert_eq!(refused.extended_reason, EXTENDED_DISCONNECT_REASON_NO_INFO);
+
+        // Failures that are not about reaching the server keep the generic report.
+        assert_eq!(
+            reason(std::io::ErrorKind::InvalidData),
+            DisconnectInfo::no_info().event_reason
+        );
+        let general = ConnectorError::new("handshake", ConnectorErrorKind::General);
+        assert_eq!(
+            DisconnectInfo::from_connection_failure(&general).event_reason,
+            DisconnectInfo::no_info().event_reason
+        );
+
+        // A connection lost after the session started reports the same socket reasons.
+        let lost = SessionError::new("read frame", SessionErrorKind::Custom)
+            .with_source(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        let lost = DisconnectInfo::from_session_failure(&lost);
+        assert_eq!(lost.event_reason, 0x904);
+        assert_eq!(lost.description, "The server closed the connection.");
+        let unrelated = SessionError::new("read frame", SessionErrorKind::Custom)
+            .with_source(std::io::Error::from(std::io::ErrorKind::InvalidData));
+        assert_eq!(
+            DisconnectInfo::from_session_failure(&unrelated).event_reason,
+            DisconnectInfo::no_info().event_reason
+        );
     }
 
     #[test]
