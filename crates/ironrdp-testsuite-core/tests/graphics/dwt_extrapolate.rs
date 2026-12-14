@@ -53,8 +53,11 @@ proptest! {
     }
 }
 
-// oracle: reference Devolutions/IronRDP@f98f51e82d73:crates/ironrdp-graphics/src/dwt_extrapolate.rs (the scalar inverse
-// transform, kept in `scalar` below)
+// oracle: reference `scalar` below, the scalar inverse transform of
+// Devolutions/IronRDP@f98f51e82d73:crates/ironrdp-graphics/src/dwt_extrapolate.rs with its narrowing made saturating
+// oracle: mutant wrapping that narrowing again, which a_coarsely_quantized_tile_corner_saturates_instead_of_wrapping in
+// crates/ironrdp-testsuite-core/tests/graphics/progressive.rs catches (saturating is a choice of this decoder for the
+// i16 headroom at 12.4, which no spec decides)
 proptest! {
     #[test]
     fn inverse_matches_the_scalar_transform(coefficients in samples()) {
@@ -93,8 +96,12 @@ fn bright_last_row_and_column(row: usize, col: usize) -> i16 {
     }
 }
 
-// oracle: reference Devolutions/IronRDP@f98f51e82d73:crates/ironrdp-graphics/src/dwt_extrapolate.rs (the scalar forward
-// and inverse transforms, kept in `scalar` below)
+// oracle: reference `scalar` below, the scalar forward and inverse transforms of
+// Devolutions/IronRDP@f98f51e82d73:crates/ironrdp-graphics/src/dwt_extrapolate.rs, the inverse with its narrowing made
+// saturating
+// oracle: mutant wrapping that narrowing again, which a_coarsely_quantized_tile_corner_saturates_instead_of_wrapping in
+// crates/ironrdp-testsuite-core/tests/graphics/progressive.rs catches (saturating is a choice of this decoder for the
+// i16 headroom at 12.4, which no spec decides)
 //
 // Each pattern is a tile for the forward transform and a coefficient set for the inverse one.
 #[rstest]
@@ -124,6 +131,7 @@ fn matches_the_scalar_transform_on_extreme_input(#[case] sample: fn(usize, usize
 
 /// The scalar reduce-extrapolate transform as it stood at Devolutions/IronRDP@f98f51e82d73, one sample at a time in
 /// `i32`, kept as the reference model for the vectorized one.
+/// Its inverse narrows by saturating at the `i16` limits instead of wrapping, as the decoder does.
 mod scalar {
     pub(super) fn decode(buffer: &mut [i16], temp: &mut [i16]) {
         decode_block(&mut buffer[3807..], temp, 9, 8);
@@ -193,7 +201,7 @@ mod scalar {
         let n_h = high.len();
 
         let mut h0 = i32::from(high[0]);
-        let mut x0 = t(i32::from(low[0]) - h0);
+        let mut x0 = saturate(i32::from(low[0]) - h0);
         let mut x2 = x0;
 
         let mut di = 0;
@@ -201,8 +209,8 @@ mod scalar {
         for j in 0..n_h - 1 {
             let h1 = i32::from(high[j + 1]);
             let l_val = i32::from(low[j + 1]);
-            x2 = t(l_val - (h0 + h1) / 2);
-            let x1 = t((i32::from(x0) + i32::from(x2)) / 2 + 2 * h0);
+            x2 = saturate(l_val - (h0 + h1) / 2);
+            let x1 = saturate((i32::from(x0) + i32::from(x2)) / 2 + 2 * h0);
             dst[di] = x0;
             dst[di + 1] = x1;
             di += 2;
@@ -213,19 +221,19 @@ mod scalar {
         if n_l <= n_h + 1 {
             if n_l <= n_h {
                 dst[di] = x2;
-                dst[di + 1] = t(i32::from(x2) + 2 * h0);
+                dst[di + 1] = saturate(i32::from(x2) + 2 * h0);
             } else {
-                let x_new = t(i32::from(low[n_h]) - h0);
+                let x_new = saturate(i32::from(low[n_h]) - h0);
                 dst[di] = x2;
-                dst[di + 1] = t((i32::from(x_new) + i32::from(x2)) / 2 + 2 * h0);
+                dst[di + 1] = saturate((i32::from(x_new) + i32::from(x2)) / 2 + 2 * h0);
                 dst[di + 2] = x_new;
             }
         } else {
-            let x_new = t(i32::from(low[n_h]) - h0 / 2);
+            let x_new = saturate(i32::from(low[n_h]) - h0 / 2);
             dst[di] = x2;
-            dst[di + 1] = t((i32::from(x_new) + i32::from(x2)) / 2 + 2 * h0);
+            dst[di + 1] = saturate((i32::from(x_new) + i32::from(x2)) / 2 + 2 * h0);
             dst[di + 2] = x_new;
-            dst[di + 3] = t((i32::from(x_new) + i32::from(low[n_h + 1])) / 2);
+            dst[di + 3] = saturate((i32::from(x_new) + i32::from(low[n_h + 1])) / 2);
         }
     }
 
@@ -248,15 +256,15 @@ mod scalar {
         let h = |i: usize| i32::from(src[h_start + i * src_stride]);
 
         let mut h0 = h(0);
-        let mut x0 = t(l(0) - h0);
+        let mut x0 = saturate(l(0) - h0);
         let mut x2 = x0;
 
         let mut d = d_start;
 
         for j in 0..n_h - 1 {
             let h1 = h(j + 1);
-            x2 = t(l(j + 1) - (h0 + h1) / 2);
-            let x1 = t((i32::from(x0) + i32::from(x2)) / 2 + 2 * h0);
+            x2 = saturate(l(j + 1) - (h0 + h1) / 2);
+            let x1 = saturate((i32::from(x0) + i32::from(x2)) / 2 + 2 * h0);
             dst[d] = x0;
             d += dst_stride;
             dst[d] = x1;
@@ -269,24 +277,24 @@ mod scalar {
             if n_l <= n_h {
                 dst[d] = x2;
                 d += dst_stride;
-                dst[d] = t(i32::from(x2) + 2 * h0);
+                dst[d] = saturate(i32::from(x2) + 2 * h0);
             } else {
-                let x_new = t(l(n_h) - h0);
+                let x_new = saturate(l(n_h) - h0);
                 dst[d] = x2;
                 d += dst_stride;
-                dst[d] = t((i32::from(x_new) + i32::from(x2)) / 2 + 2 * h0);
+                dst[d] = saturate((i32::from(x_new) + i32::from(x2)) / 2 + 2 * h0);
                 d += dst_stride;
                 dst[d] = x_new;
             }
         } else {
-            let x_new = t(l(n_h) - h0 / 2);
+            let x_new = saturate(l(n_h) - h0 / 2);
             dst[d] = x2;
             d += dst_stride;
-            dst[d] = t((i32::from(x_new) + i32::from(x2)) / 2 + 2 * h0);
+            dst[d] = saturate((i32::from(x_new) + i32::from(x2)) / 2 + 2 * h0);
             d += dst_stride;
             dst[d] = x_new;
             d += dst_stride;
-            dst[d] = t((i32::from(x_new) + l(n_h + 1)) / 2);
+            dst[d] = saturate((i32::from(x_new) + l(n_h + 1)) / 2);
         }
     }
 
@@ -415,5 +423,14 @@ mod scalar {
     )]
     fn t(value: i32) -> i16 {
         value as i16
+    }
+
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        reason = "the value is clamped to the i16 range first"
+    )]
+    fn saturate(value: i32) -> i16 {
+        value.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
     }
 }
