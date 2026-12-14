@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [[0.11.2](https://github.com/Devolutions/IronRDP/compare/ironrdp-graphics-v0.11.1...ironrdp-graphics-v0.11.2)] - 2026-12-11
+
+### <!-- 5 -->Performance
+
+- `dwt_extrapolate::encode` and `dwt_extrapolate::decode`, the reduce-extrapolate DWT used by RemoteFX Progressive, run on 8-lane SIMD vectors: per 64x64 tile the forward transform is about 2.5 times faster and the inverse about 2 times faster, with bit-identical output ([#2651](https://github.com/Devolutions/IronRDP/issues/2651)) ([5098e1b387](https://github.com/Devolutions/IronRDP/commit/5098e1b387a25b70a4bc3d18634ef7f63cdc2593))
+
+
+
 ## [[0.11.1](https://github.com/Devolutions/IronRDP/compare/ironrdp-graphics-v0.11.0...ironrdp-graphics-v0.11.1)] - 2026-12-11
 
 ### <!-- 1 -->Features
