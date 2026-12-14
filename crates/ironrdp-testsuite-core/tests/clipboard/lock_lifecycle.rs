@@ -1038,3 +1038,108 @@ fn a_snapshot_is_released_with_the_lock_it_belongs_to() {
          must not keep validating requests against it"
     );
 }
+
+// -- clipDataId without negotiated locking ---------------------------
+
+/// A File Contents Request for the RANGE of file `index`, byte for byte as
+/// xrdp 0.10's chansrv sends it: a `dataLen` of 28 with `clipDataId` set to 0,
+/// followed by four zero bytes outside the declared body.
+fn xrdp_range_request(stream_id: u32, index: u32, position: u32, len: u32) -> Vec<u8> {
+    const CB_FILECONTENTS_REQUEST: u16 = 0x0008;
+    const FILECONTENTS_RANGE: u32 = 0x0000_0002;
+
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&CB_FILECONTENTS_REQUEST.to_le_bytes()); // msgType
+    bytes.extend_from_slice(&0u16.to_le_bytes()); // msgFlags
+    bytes.extend_from_slice(&28u32.to_le_bytes()); // dataLen
+    bytes.extend_from_slice(&stream_id.to_le_bytes()); // streamId
+    bytes.extend_from_slice(&index.to_le_bytes()); // lindex
+    bytes.extend_from_slice(&FILECONTENTS_RANGE.to_le_bytes()); // dwFlags
+    bytes.extend_from_slice(&position.to_le_bytes()); // nPositionLow
+    bytes.extend_from_slice(&0u32.to_le_bytes()); // nPositionHigh
+    bytes.extend_from_slice(&len.to_le_bytes()); // cbRequested
+    bytes.extend_from_slice(&0u32.to_le_bytes()); // clipDataId
+    bytes.extend_from_slice(&0u32.to_le_bytes()); // trailing padding
+    bytes
+}
+
+/// A client whose backend offers `CB_CAN_LOCK_CLIPDATA`, taken through the
+/// initialization sequence against a server advertising `server_flags`, with
+/// one local file on the clipboard.
+fn client_sharing_one_file(server_flags: ClipboardGeneralCapabilityFlags) -> CliprdrClient {
+    let backend = TimedRecordingBackend::new(Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+    let mut cliprdr = CliprdrClient::new(Box::new(backend));
+
+    let caps = ClipboardPdu::Capabilities(Capabilities::new(ClipboardProtocolVersion::V2, server_flags));
+    cliprdr.process(&ironrdp_core::encode_vec(&caps).unwrap()).unwrap();
+    cliprdr
+        .process(&ironrdp_core::encode_vec(&ClipboardPdu::MonitorReady).unwrap())
+        .unwrap();
+    cliprdr
+        .initiate_copy(&[ClipboardFormat::new(ClipboardFormatId::new(13))])
+        .unwrap();
+    let format_list_ok = ClipboardPdu::FormatListResponse(ironrdp_cliprdr::pdu::FormatListResponse::Ok);
+    cliprdr
+        .process(&ironrdp_core::encode_vec(&format_list_ok).unwrap())
+        .unwrap();
+
+    cliprdr
+        .initiate_file_copy(vec![FileDescriptor::new("alpha.txt").with_file_size(10)])
+        .unwrap();
+    cliprdr
+}
+
+/// The general flags xrdp 0.10's chansrv advertises: no `CB_CAN_LOCK_CLIPDATA`.
+const XRDP_SERVER_FLAGS: ClipboardGeneralCapabilityFlags = ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES
+    .union(ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED)
+    .union(ClipboardGeneralCapabilityFlags::FILECLIP_NO_FILE_PATHS);
+
+// oracle: spec MS-RDPECLIP §2.2.5.3 (clipDataId identifies data tagged by a prior Lock Clipboard Data PDU)
+// oracle: spec MS-RDPECLIP §2.2.2.1.1.1 (locking is supported only through CB_CAN_LOCK_CLIPDATA)
+// oracle: reference neutrinolabs/xrdp@2e444715dca4b909a16690f0d810601c8ce91c62:sesman/chansrv/clipboard_file.c
+#[test]
+fn a_clip_data_id_without_negotiated_locking_is_served_from_the_current_list() {
+    let mut cliprdr = client_sharing_one_file(XRDP_SERVER_FLAGS);
+
+    let messages = cliprdr.process(&xrdp_range_request(7, 0, 0, 10)).unwrap();
+
+    assert!(
+        messages.is_empty(),
+        "without CB_CAN_LOCK_CLIPDATA no lock can exist, so clipDataId names nothing \
+         and the request must reach the backend instead of failing"
+    );
+    let backend = cliprdr.downcast_backend::<TimedRecordingBackend>().unwrap();
+    assert_eq!(
+        backend.file_requests,
+        vec![FileContentsRequest {
+            stream_id: 7,
+            index: 0,
+            flags: FileContentsFlags::RANGE,
+            position: 0,
+            requested_size: 10,
+            data_id: None,
+        }],
+        "the backend must serve the current file list, not a lock the peer never took"
+    );
+}
+
+// oracle: spec MS-RDPECLIP §3.1.5.4.6 (a present clipDataId MUST select the locked File Stream data)
+#[test]
+fn a_clip_data_id_naming_no_lock_still_fails_when_locking_is_negotiated() {
+    let mut cliprdr = client_sharing_one_file(XRDP_SERVER_FLAGS | ClipboardGeneralCapabilityFlags::CAN_LOCK_CLIPDATA);
+
+    let messages = cliprdr.process(&xrdp_range_request(7, 0, 0, 10)).unwrap();
+
+    assert_eq!(messages.len(), 1, "the request must be answered by the channel");
+    decode_pdu!(messages[0] => bytes, pdu);
+    let ClipboardPdu::FileContentsResponse(response) = pdu else {
+        panic!("expected a File Contents Response, got {pdu:?}");
+    };
+    assert_eq!(response.stream_id(), 7);
+    assert!(
+        response.is_error(),
+        "with locking negotiated, clipDataId 0 names a lock that was never taken"
+    );
+    let backend = cliprdr.downcast_backend::<TimedRecordingBackend>().unwrap();
+    assert!(backend.file_requests.is_empty());
+}

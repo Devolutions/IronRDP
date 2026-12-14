@@ -1993,7 +1993,7 @@ impl<R: Role> SvcProcessor for Cliprdr<R> {
                     Ok(Vec::new())
                 }
             }
-            ClipboardPdu::FileContentsRequest(request) => {
+            ClipboardPdu::FileContentsRequest(mut request) => {
                 // [MS-RDPECLIP] 2.2.2.1.1.1 - CB_STREAM_FILECLIP_ENABLED must be negotiated
                 if !self
                     .capabilities
@@ -2012,6 +2012,24 @@ impl<R: Role> SvcProcessor for Cliprdr<R> {
                 // [MS-RDPECLIP] 3.1.5.4.6 - Processing a File Contents Request PDU
                 // Per MS-RDPECLIP 3.1.5.4.6: "If the clipDataId field is present, then the locked
                 // File Stream data associated with the ID MUST be used to service the request."
+
+                // [MS-RDPECLIP] 2.2.5.3 - clipDataId identifies File Stream data tagged by a prior
+                // Lock Clipboard Data PDU.
+                // Without CB_CAN_LOCK_CLIPDATA (2.2.2.1.1.1) no lock exists, so the field names nothing.
+                // xrdp sends clipDataId 0 without locking and expects the current file list to be served.
+                if request.data_id.is_some()
+                    && !self
+                        .capabilities
+                        .flags()
+                        .contains(ClipboardGeneralCapabilityFlags::CAN_LOCK_CLIPDATA)
+                {
+                    debug!(
+                        stream_id = request.stream_id,
+                        clip_data_id = ?request.data_id,
+                        "Ignoring clipDataId because CB_CAN_LOCK_CLIPDATA is not negotiated"
+                    );
+                    request.data_id = None;
+                }
 
                 // Determine which file list to use based on clipDataId presence
                 let file_list_to_use = if let Some(clip_data_id) = request.data_id {
