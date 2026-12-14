@@ -11,7 +11,8 @@ use std::sync::Arc;
 use ironrdp_tls::CertificateValidation;
 use tokio_rustls::rustls::crypto::CryptoProvider;
 
-/// Providers cannot be compared, but each has its own random source.
+/// Providers cannot be compared, but each has its own random source:
+/// rustls' ring and aws-lc-rs providers use distinct unit structs, `Ring` and `AwsLcRs`, whose `Debug` output differs.
 fn random_source(provider: &CryptoProvider) -> String {
     format!("{:?}", provider.secure_random)
 }

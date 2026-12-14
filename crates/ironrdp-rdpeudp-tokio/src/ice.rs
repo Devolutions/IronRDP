@@ -709,28 +709,27 @@ mod tests {
         right_agent.close().await;
     }
 
-    // oracle: spec MS-RDPEUDP2 §3.1.3
-    /// Installs ring as the process-level default, which the client configuration takes, and returns it for the server configuration.
+    /// Installs ring as the process-level default, which the client configuration takes,
+    /// and returns that default for the server configuration.
     ///
-    /// Both tunnel tests call this, so the install may already have happened.
+    /// Both tunnel tests call this, so ring may already be installed.
     #[cfg(feature = "rustls-ring")]
-    fn install_ring_default() -> tokio_rustls::rustls::crypto::CryptoProvider {
+    fn install_ring_default() -> Arc<tokio_rustls::rustls::crypto::CryptoProvider> {
         use tokio_rustls::rustls::crypto::CryptoProvider;
 
         #[expect(deprecated, reason = "the tunnel tests exercise the `rustls-ring` feature")]
-        let provider = tokio_rustls::rustls::crypto::ring::default_provider();
-        let _ = provider.clone().install_default();
+        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        let provider = Arc::clone(CryptoProvider::get_default().expect("process default"));
+        // rustls' ring provider is the only one whose random source is its `Ring` unit struct.
         assert_eq!(
-            format!(
-                "{:?}",
-                CryptoProvider::get_default().expect("process default").secure_random
-            ),
             format!("{:?}", provider.secure_random),
+            "Ring",
             "the process-level default is ring"
         );
         provider
     }
 
+    // oracle: spec MS-RDPEUDP2 §3.1.3
     #[cfg(feature = "rustls-ring")]
     #[tokio::test]
     async fn establishes_an_rdpeudp2_tunnel_over_the_selected_ice_path() {
@@ -746,7 +745,7 @@ mod tests {
         let key =
             rustls::pki_types::PrivateKeyDer::try_from(certified_key.signing_key.serialize_der()).expect("private key");
         let tls_config = Arc::new(
-            rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            rustls::ServerConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
                 .expect("default protocol versions")
                 .with_no_client_auth()
@@ -896,7 +895,7 @@ mod tests {
             let certificate = rustls::pki_types::CertificateDer::from(certified_key.cert.der().to_vec());
             let key = rustls::pki_types::PrivateKeyDer::try_from(certified_key.signing_key.serialize_der())?;
             let tls_config = Arc::new(
-                rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+                rustls::ServerConfig::builder_with_provider(provider)
                     .with_safe_default_protocol_versions()?
                     .with_no_client_auth()
                     .with_single_cert(vec![certificate], key)?,
