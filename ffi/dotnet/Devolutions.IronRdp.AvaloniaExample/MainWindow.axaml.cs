@@ -1,770 +1,648 @@
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
+using Avalonia.Interactivity;
+using Avalonia.Markup.Xaml;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform;
 using Avalonia.Threading;
 using System;
 using System.ComponentModel;
 using System.Diagnostics;
-using System.IO;
-using System.Net.Security;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
-using Avalonia.Markup.Xaml;
-using Avalonia.Interactivity;
 using Image = Avalonia.Controls.Image;
 
 namespace Devolutions.IronRdp.AvaloniaExample;
 
-public partial class MainWindow : Window
+public partial class MainWindow : Window, IRdpClientListener
 {
-    const int BytesPerPixel = 4;
-    static readonly TimeSpan ClipboardTimeoutsInterval = TimeSpan.FromSeconds(5);
-    static readonly TimeSpan RdpdrDeferredPollInterval = TimeSpan.FromMilliseconds(50);
+    private const int WheelUnitsPerNotch = 120;
 
-    readonly InputDatabase? _inputDatabase = InputDatabase.New();
-    ActiveStage? _activeStage;
-    DecodedImage? _decodedImage;
-    // With software pointer rendering, input also redraws the pointer in the image, which needs the stage lock.
-    bool _pointerSoftwareRendering;
-    byte[]? _frameBuffer;
-    readonly object _stageLock = new();
-    Framed<Stream>? _framed;
-    // Cancels the connection sequence and the PDU read loop when the session ends or the window closes.
-    CancellationTokenSource? _sessionCts;
-    // Set by the read loop while another PDU is already buffered: Render then copies pixels but leaves
-    // presenting to Present, so a burst of updates draws once.
-    volatile bool _deferPresent;
-    bool _presentPending;
-    WinCliprdr? _cliprdr;
-    private readonly RendererModel _renderModel;
+    private readonly RendererModel _model = new();
+    private readonly object _frameLock = new();
+
     private Image? _imageControl;
+    private RdpClient? _client;
+    private Thread? _eventThread;
+    private volatile bool _stopping;
+
+    private uint[]? _frameBuffer;
+    private int _desktopWidth;
+    private int _desktopHeight;
+    private bool _hasDirtyRect;
+    private int _dirtyLeft;
+    private int _dirtyTop;
+    private int _dirtyRight;
+    private int _dirtyBottom;
+    private bool _presentScheduled;
+
+    private WriteableBitmap? _cursorBitmap;
+    private Cursor? _customCursor;
 
     public MainWindow()
     {
         InitializeComponent();
+        DataContext = _model;
+
         Opened += OnOpened;
-
-        _renderModel = new RendererModel()
-        {
-            Width = 980,
-            Height = 780
-        };
-
-        this.DataContext = _renderModel;
-
-        Closing += (sender, e) =>
-        {
-            _sessionCts?.Cancel();
-            Environment.Exit(1);
-        };
+        Deactivated += (_, _) => TrySendInput(static c => c.ReleaseAllKeys());
+        Closing += (_, _) => StopClient();
     }
 
-    private void InitializeComponent()
-    {
-        AvaloniaXamlLoader.Load(this);
-    }
-
-    protected override void OnSizeChanged(SizeChangedEventArgs e)
-    {
-        base.OnSizeChanged(e);
-        _renderModel.Width = (int)e.NewSize.Width;
-        _renderModel.Height = (int)e.NewSize.Height - 100;
-    }
-
-    private void Resize(double updatedWidth, double updatedHeight)
-    {
-        if (_activeStage != null)
-        {
-            var output = WithStageLock(() => _activeStage.EncodedResize((uint)updatedWidth, (uint)updatedHeight));
-            if (output == null)
-            {
-                return;
-            }
-
-            Task.Run(async () => { await HandleActiveStageOutput(output); });
-        }
-    }
+    private void InitializeComponent() => AvaloniaXamlLoader.Load(this);
 
     private void OnOpened(object? sender, EventArgs e)
     {
         Log.InitWithEnv();
-
         WindowState = WindowState.Maximized;
+
+        _imageControl = this.FindControl<Image>("RdpImage")
+            ?? throw new InvalidOperationException("RdpImage control not found");
+        _imageControl.SizeChanged += OnImageSizeChanged;
 
         var username = Environment.GetEnvironmentVariable("IRONRDP_USERNAME");
         var password = Environment.GetEnvironmentVariable("IRONRDP_PASSWORD");
-        var domain = Environment.GetEnvironmentVariable("IRONRDP_DOMAIN"); // Optional
+        var domain = Environment.GetEnvironmentVariable("IRONRDP_DOMAIN");
         var server = Environment.GetEnvironmentVariable("IRONRDP_SERVER");
-        var portEnv = Environment.GetEnvironmentVariable("IRONRDP_PORT"); // Optional
+        var portEnv = Environment.GetEnvironmentVariable("IRONRDP_PORT");
+        var strictCert = Environment.GetEnvironmentVariable("IRONRDP_STRICT_CERT") == "1";
 
-        // Gateway configuration (optional)
         var gatewayUrl = Environment.GetEnvironmentVariable("IRONRDP_GATEWAY_URL");
         var gatewayToken = Environment.GetEnvironmentVariable("IRONRDP_GATEWAY_TOKEN");
         var tokengenUrl = Environment.GetEnvironmentVariable("IRONRDP_TOKENGEN_URL");
 
-        if (username == null || password == null || server == null)
+        if (string.IsNullOrEmpty(username) || password is null || string.IsNullOrEmpty(server))
         {
-            var errorMessage =
-                "Please set the IRONRDP_USERNAME, IRONRDP_PASSWORD, and IRONRDP_SERVER environment variables";
-            Trace.TraceError(errorMessage);
-            Close();
-            throw new InvalidProgramException(errorMessage);
+            var message = "Set IRONRDP_SERVER, IRONRDP_USERNAME, and IRONRDP_PASSWORD environment variables.";
+            Trace.TraceError(message);
+            _model.Status = message;
+            return;
         }
 
-        // Validate server is only domain or IP (no port allowed)
-        // i.e. "example.com" or "10.10.0.3" the port should go to the dedicated env var IRONRDP_PORT
         if (server.Contains(':'))
         {
-            var errorMessage = $"IRONRDP_SERVER must be a domain or IP address only, not '{server}'. Use IRONRDP_PORT for the port.";
-            Trace.TraceError(errorMessage);
-            Close();
-            throw new InvalidProgramException(errorMessage);
+            var message = $"IRONRDP_SERVER must be a host or IP only, not '{server}'. Use IRONRDP_PORT for the port.";
+            Trace.TraceError(message);
+            _model.Status = message;
+            return;
         }
 
-        // Parse port from environment variable or use default
         int port = 3389;
-        if (!string.IsNullOrEmpty(portEnv))
+        if (!string.IsNullOrEmpty(portEnv) && (!int.TryParse(portEnv, out port) || port <= 0 || port > 65535))
         {
-            if (!int.TryParse(portEnv, out port) || port <= 0 || port > 65535)
-            {
-                var errorMessage = $"IRONRDP_PORT must be a valid port number (1-65535), got '{portEnv}'";
-                Trace.TraceError(errorMessage);
-                Close();
-                throw new InvalidProgramException(errorMessage);
-            }
+            var message = $"IRONRDP_PORT must be a valid port (1-65535), got '{portEnv}'.";
+            Trace.TraceError(message);
+            _model.Status = message;
+            return;
         }
 
-        Trace.TraceInformation($"Target server: {server}:{port}");
+        var (initialWidth, initialHeight) = ComputeDesktopSize(_imageControl.Bounds.Size);
+        _model.Status = $"Connecting to {server}:{port}...";
 
-        var config = BuildConfig(username, password, domain, _renderModel.Width, _renderModel.Height);
-
-        CliprdrBackendFactory? factory = null;
-
-        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-        {
-            // Created on the UI thread: pasting remote files needs its single-threaded apartment.
-            _cliprdr = WinCliprdr.NewWithFileTransfer(true);
-
-            if (_cliprdr != null)
-            {
-                factory = _cliprdr.BackendFactory();
-            }
-        }
-
-        BeforeConnectSetup();
-        Task.Run(async () =>
-        {
-            try
-            {
-                ConnectionResult res;
-                _sessionCts = new CancellationTokenSource();
-
-                // Determine connection mode: Gateway or Direct
-                if (!string.IsNullOrEmpty(gatewayUrl))
-                {
-                    Trace.TraceInformation("=== GATEWAY MODE ===");
-                    Trace.TraceInformation($"Gateway URL: {gatewayUrl}");
-                    Trace.TraceInformation($"Destination: {server}:{port}");
-
-                    var tokenGen = new TokenGenerator(tokengenUrl ?? "http://localhost:8080");
-
-                    // Generate RDP token if not provided
-                    if (string.IsNullOrEmpty(gatewayToken))
-                    {
-                        Trace.TraceInformation("No RDP token provided, generating token...");
-
-                        try
-                        {
-                            gatewayToken = await tokenGen.GenerateRdpTlsToken(
-                                dstHost: server!,
-                                proxyUser: string.IsNullOrEmpty(domain) ? username : $"{username}@{domain}",
-                                proxyPassword: password!,
-                                destUser: username!,
-                                destPassword: password!
-                            );
-                            Trace.TraceInformation($"RDP token generated successfully (length: {gatewayToken.Length})");
-                        }
-                        catch (Exception ex)
-                        {
-                            Trace.TraceError($"Failed to generate RDP token: {ex.Message}");
-                            Trace.TraceInformation("Make sure tokengen server is running:");
-                            Trace.TraceInformation($"  cargo run --manifest-path tools/tokengen/Cargo.toml -- server");
-                            throw;
-                        }
-                    }
-
-                    // Connect via gateway - destination needs "hostname:port" format for RDCleanPath
-                    string destination = $"{server}:{port}";
-
-                    var (gatewayRes, gatewayFramed) = await RDCleanPathConnection.ConnectRDCleanPath(
-                        config, gatewayUrl, gatewayToken!, destination, null, factory, _sessionCts.Token);
-                    res = gatewayRes;
-                    this._framed = new Framed<Stream>(gatewayFramed.GetInner().Item1);
-
-                    Trace.TraceInformation("=== GATEWAY CONNECTION SUCCESSFUL ===");
-                }
-                else
-                {
-                    Trace.TraceInformation("=== DIRECT MODE ===");
-
-                    // Direct connection (original behavior)
-                    var (directRes, directFramed) = await Connection.Connect(config, server, factory, port, _sessionCts.Token);
-                    res = directRes;
-                    this._framed = new Framed<Stream>(directFramed.GetInner().Item1);
-
-                    Trace.TraceInformation("=== DIRECT CONNECTION SUCCESSFUL ===");
-                }
-
-                this._decodedImage = DecodedImage.New(PixelFormat.RgbA32, res.DesktopSize.Width,
-                    res.DesktopSize.Height);
-                this._pointerSoftwareRendering = res.PointerSoftwareRendering;
-                this._activeStage = ActiveStage.New(res);
-                ReadPduAndProcessActiveStage();
-
-                if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-                {
-                    HandleClipboardEvents();
-                }
-            }
-            catch (Exception ex)
-            {
-                Trace.TraceError($"Connection failed: {ex.Message}");
-                Trace.TraceError($"Stack trace: {ex.StackTrace}");
-                throw;
-            }
-        });
+        _ = ConnectAsync(
+            server,
+            port,
+            username,
+            password,
+            domain,
+            initialWidth,
+            initialHeight,
+            strictCert,
+            gatewayUrl,
+            gatewayToken,
+            tokengenUrl);
     }
 
-    private void BeforeConnectSetup()
+    private async Task ConnectAsync(
+        string server,
+        int port,
+        string username,
+        string password,
+        string? domain,
+        ushort width,
+        ushort height,
+        bool strictCert,
+        string? gatewayUrl,
+        string? gatewayToken,
+        string? tokengenUrl)
     {
-        _imageControl = this.FindControl<Image>("RdpImage");
-        if (_imageControl == null)
+        try
         {
-            Trace.TraceError("Error finding Image control");
-            throw new NullReferenceException("image control not found");
+            using var properties = RdpPropertySet.New()
+                .Set("full address", $"{server}:{port}")
+                .Set("server port", port)
+                .Set("username", username)
+                .Set("ClearTextPassword", password)
+                .Set("desktopwidth", width)
+                .Set("desktopheight", height)
+                .Set("redirectclipboard", true);
+
+            if (!string.IsNullOrEmpty(domain))
+            {
+                properties.Set("domain", domain);
+            }
+
+            if (!string.IsNullOrEmpty(gatewayUrl))
+            {
+                if (string.IsNullOrEmpty(gatewayToken))
+                {
+                    using var tokenGen = new TokenGenerator(tokengenUrl ?? "http://localhost:8080");
+                    gatewayToken = await tokenGen.GenerateRdpTlsToken(
+                        dstHost: $"{server}:{port}",
+                        proxyUser: string.IsNullOrEmpty(domain) ? username : $"{username}@{domain}",
+                        proxyPassword: password,
+                        destUser: username,
+                        destPassword: password);
+                }
+
+                properties
+                    .Set("ironrdp_rdcleanpathurl", gatewayUrl)
+                    .Set("ironrdp_rdcleanpathtoken", gatewayToken);
+            }
+
+            var certValidation = strictCert
+                ? CertificateValidationMode.Strict
+                : CertificateValidationMode.DangerouslyAcceptInvalidCertificate;
+
+            // clipboardListener: null uses ironrdp-client's native OS clipboard backend (WinClipboard on Windows).
+            var client = RdpClient.Connect(properties, this, clipboardListener: null, certValidation);
+            if (_stopping)
+            {
+                client.Dispose();
+                return;
+            }
+
+            _client = client;
+            _eventThread = new Thread(RunEventLoop)
+            {
+                Name = "ironrdp-avalonia-events",
+                IsBackground = true,
+            };
+            _eventThread.Start(client);
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceError($"Connection setup failed: {ex}");
+            _model.Status = $"Connection failed: {ex.Message}";
+        }
+    }
+
+    private void RunEventLoop(object? state)
+    {
+        var client = (RdpClient)state!;
+        try
+        {
+            while (!_stopping && client.IsRunning)
+            {
+                client.WaitAndPollEvents(TimeSpan.FromMilliseconds(50));
+            }
+            client.PollEvents();
+        }
+        catch (ObjectDisposedException) { }
+        catch (Exception ex)
+        {
+            Trace.TraceError($"Event loop error: {ex}");
+            Dispatcher.UIThread.Post(() => _model.Status = $"Event error: {ex.Message}");
+        }
+    }
+
+    private void StopClient()
+    {
+        _stopping = true;
+        var client = Interlocked.Exchange(ref _client, null);
+        if (client is not null)
+        {
+            try { client.ForceClose(); } catch { }
         }
 
-        var bitmap = new WriteableBitmap(new PixelSize(_renderModel.Width, _renderModel.Height),
-            new Vector(96, 96),
-            Avalonia.Platform.PixelFormat.Rgba8888, AlphaFormat.Opaque
-        );
-        _imageControl.Source = bitmap;
-        _imageControl.SizeChanged += (sender, e) => { Resize(e.NewSize.Width, e.NewSize.Height); };
-    }
-
-    private void Render(InclusiveRectangle damage)
-    {
-        Dispatcher.UIThread.Invoke(() =>
+        var thread = Interlocked.Exchange(ref _eventThread, null);
+        if (thread is not null && thread.IsAlive && !ReferenceEquals(thread, Thread.CurrentThread))
         {
-            try
-            {
-                if (_imageControl is not { Source: WriteableBitmap writableBitmap })
-                {
-                    return;
-                }
+            thread.Join(TimeSpan.FromSeconds(3));
+        }
 
-                PixelSize size;
-                int stride, left, top, right, bottom;
-                bool resized;
-                byte[] frameBuffer;
-                lock (_stageLock)
-                {
-                    var image = _decodedImage!;
-                    size = new PixelSize(image.Width, image.Height);
-                    stride = size.Width * BytesPerPixel;
-                    resized = writableBitmap.PixelSize != size || _frameBuffer is null;
-                    if (resized)
-                    {
-                        _frameBuffer = new byte[stride * size.Height];
-                        image.FillData(_frameBuffer);
-                        (left, top, right, bottom) = (0, 0, size.Width - 1, size.Height - 1);
-                    }
-                    else
-                    {
-                        image.CopyRectInto(damage, _frameBuffer!, (nuint)stride);
-                        (left, top, right, bottom) = (damage.Left, damage.Top, damage.Right, damage.Bottom);
-                    }
-
-                    frameBuffer = _frameBuffer!;
-                }
-
-                if (resized)
-                {
-                    writableBitmap = new WriteableBitmap(size, new Vector(96, 96),
-                        Avalonia.Platform.PixelFormat.Rgba8888, AlphaFormat.Opaque);
-                    _imageControl.Source = writableBitmap;
-                }
-
-                using (var bitmap = writableBitmap.Lock())
-                {
-                    unsafe
-                    {
-                        int rowLength = (right - left + 1) * BytesPerPixel;
-                        for (int y = top; y <= bottom; y++)
-                        {
-                            var source = new ReadOnlySpan<byte>(frameBuffer, y * stride + left * BytesPerPixel, rowLength);
-                            var destination = new Span<byte>(
-                                (byte*)bitmap.Address + y * bitmap.RowBytes + left * BytesPerPixel, rowLength);
-                            source.CopyTo(destination);
-                        }
-                    }
-                }
-
-                if (_deferPresent)
-                {
-                    _presentPending = true;
-                }
-                else
-                {
-                    _imageControl.InvalidateVisual();
-                }
-            }
-            catch (Exception e)
-            {
-                Trace.TraceError("Error rendering: " + e.Message);
-            }
-        });
+        client?.Dispose();
+        DisposeCustomCursor();
     }
 
-    private void Present()
+    // ── IRdpClientListener (invoked on _eventThread) ──────────────────────────
+
+    void IRdpClientListener.OnConnected()
+    {
+        Dispatcher.UIThread.Post(() => _model.Status = "Connected");
+    }
+
+    void IRdpClientListener.OnDesktopSize(ushort width, ushort height)
+    {
+        Dispatcher.UIThread.Post(() => _model.Status = $"Connected ({width}x{height})");
+    }
+
+    void IRdpClientListener.OnDesktopUpdate(DesktopFrameUpdate update, ReadOnlySpan<uint> pixels)
+    {
+        int width = update.DesktopWidth;
+        int height = update.DesktopHeight;
+        int regionWidth = update.RegionWidth;
+        int regionHeight = update.RegionHeight;
+        if (width <= 0 || height <= 0 || regionWidth <= 0 || regionHeight <= 0)
+        {
+            return;
+        }
+        if (update.Left + regionWidth > width || update.Top + regionHeight > height)
+        {
+            return;
+        }
+        if (pixels.Length < regionWidth * regionHeight)
+        {
+            return;
+        }
+
+        bool schedulePresent;
+        lock (_frameLock)
+        {
+            bool resized = _frameBuffer is null || _desktopWidth != width || _desktopHeight != height;
+            if (resized)
+            {
+                _desktopWidth = width;
+                _desktopHeight = height;
+                _frameBuffer = new uint[width * height];
+                _hasDirtyRect = true;
+                _dirtyLeft = 0;
+                _dirtyTop = 0;
+                _dirtyRight = width - 1;
+                _dirtyBottom = height - 1;
+            }
+
+            var buffer = _frameBuffer!;
+            for (int y = 0; y < regionHeight; y++)
+            {
+                var srcRow = pixels.Slice(y * regionWidth, regionWidth);
+                int dstOffset = (update.Top + y) * width + update.Left;
+                for (int x = 0; x < regionWidth; x++)
+                {
+                    // ironrdp-client delivers 0x00RRGGBB; set opaque alpha for Bgra8888.
+                    buffer[dstOffset + x] = srcRow[x] | 0xFF00_0000u;
+                }
+            }
+
+            if (!_hasDirtyRect)
+            {
+                _hasDirtyRect = true;
+                _dirtyLeft = update.Left;
+                _dirtyTop = update.Top;
+                _dirtyRight = update.Right;
+                _dirtyBottom = update.Bottom;
+            }
+            else
+            {
+                if (update.Left < _dirtyLeft) _dirtyLeft = update.Left;
+                if (update.Top < _dirtyTop) _dirtyTop = update.Top;
+                if (update.Right > _dirtyRight) _dirtyRight = update.Right;
+                if (update.Bottom > _dirtyBottom) _dirtyBottom = update.Bottom;
+            }
+
+            schedulePresent = !_presentScheduled;
+            _presentScheduled = true;
+        }
+
+        if (schedulePresent)
+        {
+            Dispatcher.UIThread.Post(PresentFrame, DispatcherPriority.Render);
+        }
+    }
+
+    void IRdpClientListener.OnPointerDefault()
     {
         Dispatcher.UIThread.Post(() =>
         {
-            if (_presentPending)
+            if (_imageControl is not null)
             {
-                _presentPending = false;
-                _imageControl?.InvalidateVisual();
+                _imageControl.Cursor = Cursor.Default;
             }
+            DisposeCustomCursor();
         });
     }
 
-
-    private void ReadPduAndProcessActiveStage()
+    void IRdpClientListener.OnPointerHidden()
     {
-        Task.Run(async () =>
+        Dispatcher.UIThread.Post(() =>
         {
-            var token = _sessionCts!.Token;
-            try
+            if (_imageControl is not null)
             {
-                var keepLooping = true;
-                Task<(Action Action, byte[] Payload)>? readPduTask = null;
-                (Action Action, byte[] Payload)? buffered = null;
-                while (keepLooping)
-                {
-                    (Action Action, byte[] Payload) pdu;
-                    if (buffered is { } next)
-                    {
-                        pdu = next;
-                    }
-                    else
-                    {
-                        // Start the next read only once the previous frame's outputs are handled:
-                        // reactivation reads from the same stream.
-                        readPduTask ??= _framed!.ReadPdu(token);
-
-                        // Wake up periodically to send RDPDR completions (e.g. smartcard calls) that
-                        // finished while the server sent nothing.
-                        if (readPduTask != await Task.WhenAny(readPduTask, Task.Delay(RdpdrDeferredPollInterval)))
-                        {
-                            var deferred = WithStageLock(() => _activeStage!.PollRdpdrDeferred());
-                            keepLooping = await HandleActiveStageOutput(deferred);
-                            continue;
-                        }
-
-                        pdu = await readPduTask;
-                        readPduTask = null;
-                    }
-
-                    var outputIterator = WithStageLock(() => _activeStage!.Process(_decodedImage!, pdu.Action, pdu.Payload));
-
-                    // Present only once no further PDU is already buffered, so a burst of updates draws once.
-                    buffered = _framed!.TryReadBufferedPdu(out var nextPdu) ? nextPdu : null;
-                    _deferPresent = buffered is not null;
-                    keepLooping = await HandleActiveStageOutput(outputIterator);
-                    if (buffered is null)
-                    {
-                        Present();
-                    }
-                }
-
-                Trace.TraceInformation("ReadPduAndProcessActiveStage loop ended");
+                _imageControl.Cursor = new Cursor(StandardCursorType.None);
             }
-            catch (OperationCanceledException) when (token.IsCancellationRequested)
-            {
-                Trace.TraceInformation("ReadPduAndProcessActiveStage loop cancelled");
-            }
-            catch (Exception e)
-            {
-                Trace.TraceError("Error reading PDU: " + e.Message);
-            }
-            finally
-            {
-                // The session ended: stop a read still pending instead of leaving it to fail on stream close.
-                _sessionCts.Cancel();
-            }
+            DisposeCustomCursor();
         });
     }
 
-    private void HandleClipboardEvents()
+    void IRdpClientListener.OnPointerBitmap(PointerBitmapInfo info, ReadOnlySpan<byte> rgba)
     {
-        Task.Run(async () =>
+        if (info.Width == 0 || info.Height == 0 || rgba.Length < info.Width * info.Height * 4)
         {
-            var sinceTimeouts = Stopwatch.StartNew();
+            return;
+        }
 
-            while (_cliprdr != null)
+        var copy = rgba[..(info.Width * info.Height * 4)].ToArray();
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (_imageControl is null || _stopping)
             {
-                // Wakes up at least every second, to expire clipboard locks and file transfers.
-                var message = _cliprdr.NextClipboardMessageTimeout(1000);
+                return;
+            }
 
-                if (message != null)
-                {
-                    Trace.TraceInformation("Clipboard message type: " + message.MessageType);
-                    await SubmitClipboardFrame(() => _activeStage!.SubmitClipboardMessage(message));
-                }
+            var bitmap = new WriteableBitmap(
+                new PixelSize(info.Width, info.Height),
+                new Vector(96, 96),
+                Avalonia.Platform.PixelFormat.Rgba8888,
+                AlphaFormat.Unpremul);
 
-                if (sinceTimeouts.Elapsed >= ClipboardTimeoutsInterval)
+            using (var fb = bitmap.Lock())
+            {
+                unsafe
                 {
-                    sinceTimeouts.Restart();
-                    await SubmitClipboardFrame(() => _activeStage!.DriveClipboardTimeouts());
+                    int rowBytes = info.Width * 4;
+                    for (int y = 0; y < info.Height; y++)
+                    {
+                        var src = new ReadOnlySpan<byte>(copy, y * rowBytes, rowBytes);
+                        var dst = new Span<byte>((byte*)fb.Address + y * fb.RowBytes, rowBytes);
+                        src.CopyTo(dst);
+                    }
                 }
             }
+
+            var cursor = new Cursor(bitmap, new PixelPoint(info.HotspotX, info.HotspotY));
+            _imageControl.Cursor = cursor;
+            DisposeCustomCursor();
+            _cursorBitmap = bitmap;
+            _customCursor = cursor;
         });
     }
 
-    private async Task SubmitClipboardFrame(Func<VecU8> submit)
+    void IRdpClientListener.OnConnectionFailure(string message)
     {
-        VecU8 frame;
+        Trace.TraceError($"RDP connection failure: {message}");
+        Dispatcher.UIThread.Post(() => _model.Status = $"Connection failed: {message}");
+    }
+
+    void IRdpClientListener.OnTerminated(DisconnectReasonKind kind, string message)
+    {
+        Trace.TraceInformation($"RDP session terminated ({kind}): {message}");
+        Dispatcher.UIThread.Post(() => _model.Status = $"Disconnected ({kind}): {message}");
+    }
+
+    // ── Frame presentation (UI thread) ────────────────────────────────────────
+
+    private void PresentFrame()
+    {
+        if (_imageControl is null || _stopping)
+        {
+            return;
+        }
+
+        lock (_frameLock)
+        {
+            _presentScheduled = false;
+            if (!_hasDirtyRect || _frameBuffer is null || _desktopWidth <= 0 || _desktopHeight <= 0)
+            {
+                return;
+            }
+
+            var targetSize = new PixelSize(_desktopWidth, _desktopHeight);
+            var writable = _imageControl.Source as WriteableBitmap;
+            if (writable is null || writable.PixelSize != targetSize)
+            {
+                writable = new WriteableBitmap(
+                    targetSize,
+                    new Vector(96, 96),
+                    Avalonia.Platform.PixelFormat.Bgra8888,
+                    AlphaFormat.Opaque);
+                _imageControl.Source = writable;
+                _dirtyLeft = 0;
+                _dirtyTop = 0;
+                _dirtyRight = _desktopWidth - 1;
+                _dirtyBottom = _desktopHeight - 1;
+            }
+
+            int left = Math.Clamp(_dirtyLeft, 0, _desktopWidth - 1);
+            int top = Math.Clamp(_dirtyTop, 0, _desktopHeight - 1);
+            int right = Math.Clamp(_dirtyRight, left, _desktopWidth - 1);
+            int bottom = Math.Clamp(_dirtyBottom, top, _desktopHeight - 1);
+            int rowPixels = right - left + 1;
+
+            using (var fb = writable.Lock())
+            {
+                unsafe
+                {
+                    for (int y = top; y <= bottom; y++)
+                    {
+                        var src = new ReadOnlySpan<uint>(_frameBuffer, y * _desktopWidth + left, rowPixels);
+                        var dst = new Span<uint>((byte*)fb.Address + y * fb.RowBytes + left * 4, rowPixels);
+                        src.CopyTo(dst);
+                    }
+                }
+            }
+
+            _hasDirtyRect = false;
+        }
+
+        _imageControl.InvalidateVisual();
+    }
+
+    private void DisposeCustomCursor()
+    {
+        _customCursor?.Dispose();
+        _customCursor = null;
+        _cursorBitmap?.Dispose();
+        _cursorBitmap = null;
+    }
+
+    // ── Input & Resize (UI thread) ────────────────────────────────────────────
+
+    private void OnImageSizeChanged(object? sender, SizeChangedEventArgs e)
+    {
+        if (_client is null || _stopping)
+        {
+            return;
+        }
+
+        var (width, height) = ComputeDesktopSize(e.NewSize);
         try
         {
-            frame = WithStageLock(submit);
+            _client.Resize(width, height);
         }
-        catch (IronRdpException e)
+        catch (Exception ex)
         {
-            // Only this clipboard operation failed: the session goes on.
-            Trace.TraceError("Clipboard error: " + e.Message);
-            return;
+            Trace.TraceWarning($"Resize failed: {ex.Message}");
         }
-
-        var size = (int)frame.Size;
-        if (size == 0)
-        {
-            return;
-        }
-
-        var toWriteBack = new byte[size];
-        frame.Fill(toWriteBack);
-
-        await _framed!.Write(toWriteBack);
     }
 
-    private static Config BuildConfig(string username, string password, string? domain, int width, int height)
+    private void TrySendInput(System.Action<RdpClient> send)
     {
-        ConfigBuilder configBuilder = ConfigBuilder.New();
-
-        configBuilder.WithUsernameAndPassword(username, password);
-        if (domain != null)
-        {
-            configBuilder.Domain = domain;
-        }
-
-        configBuilder.SetDesktopSize((ushort)height, (ushort)width);
-        configBuilder.ClientName = "IronRdp";
-        configBuilder.ClientDir = "C:\\";
-        configBuilder.PerformanceFlags = PerformanceFlags.NewDefault();
-
-        return configBuilder.Build();
-    }
-
-    private void OnPointerPressed(object sender, PointerPressedEventArgs e)
-    {
-        PointerUpdateKind mouseButton = e.GetCurrentPoint((Visual?)sender).Properties.PointerUpdateKind;
-
-        MouseButtonType buttonType = mouseButton switch
-        {
-            PointerUpdateKind.LeftButtonPressed => MouseButtonType.Left,
-            PointerUpdateKind.RightButtonPressed => MouseButtonType.Right,
-            PointerUpdateKind.MiddleButtonPressed => MouseButtonType.Middle,
-            PointerUpdateKind.XButton1Pressed => MouseButtonType.X1,
-            PointerUpdateKind.XButton2Pressed => MouseButtonType.X2,
-            PointerUpdateKind.LeftButtonReleased => MouseButtonType.Left,
-            PointerUpdateKind.MiddleButtonReleased => MouseButtonType.Middle,
-            PointerUpdateKind.RightButtonReleased => MouseButtonType.Right,
-            PointerUpdateKind.XButton1Released => MouseButtonType.X1,
-            PointerUpdateKind.XButton2Released => MouseButtonType.X2,
-            PointerUpdateKind.Other => throw new NotImplementedException(),
-            _ => throw new NotImplementedException(),
-        };
-
-        var buttonOperation = MouseButton.New(buttonType).AsOperationMouseButtonPressed();
-        var fastpath = _inputDatabase!.Apply(buttonOperation);
-        SendFastpath(fastpath);
-    }
-
-    private void OnPointerMoved(object sender, PointerEventArgs e)
-    {
-        if (this._activeStage == null || this._decodedImage == null)
+        var client = _client;
+        if (client is null || _stopping)
         {
             return;
         }
 
-        var position = e.GetPosition((Visual?)sender);
-        var x = (ushort)position.X;
-        var y = (ushort)position.Y;
-        var mouseMovedEvent = MousePosition.New(x, y).AsMoveOperation();
-        var fastpath = _inputDatabase!.Apply(mouseMovedEvent);
-        SendFastpath(fastpath);
-    }
-
-    private void OnPointerReleased(object sender, PointerReleasedEventArgs e)
-    {
-        PointerUpdateKind mouseButton = e.GetCurrentPoint((Visual?)sender).Properties.PointerUpdateKind;
-
-        MouseButtonType buttonType = mouseButton switch
-        {
-            PointerUpdateKind.LeftButtonPressed => MouseButtonType.Left,
-            PointerUpdateKind.RightButtonPressed => MouseButtonType.Right,
-            PointerUpdateKind.MiddleButtonPressed => MouseButtonType.Middle,
-            PointerUpdateKind.XButton1Pressed => MouseButtonType.X1,
-            PointerUpdateKind.XButton2Pressed => MouseButtonType.X2,
-            PointerUpdateKind.LeftButtonReleased => MouseButtonType.Left,
-            PointerUpdateKind.MiddleButtonReleased => MouseButtonType.Middle,
-            PointerUpdateKind.RightButtonReleased => MouseButtonType.Right,
-            PointerUpdateKind.XButton1Released => MouseButtonType.X1,
-            PointerUpdateKind.XButton2Released => MouseButtonType.X2,
-            PointerUpdateKind.Other => throw new NotImplementedException(),
-            _ => throw new NotImplementedException(),
-        };
-
-        var buttonOperation = MouseButton.New(buttonType).AsOperationMouseButtonReleased();
-        var fastpath = _inputDatabase!.Apply(buttonOperation);
-        SendFastpath(fastpath);
-    }
-
-    private void OnKeyDown(object? sender, KeyEventArgs? e)
-    {
-        if (_activeStage == null || _decodedImage == null)
-        {
-            return;
-        }
-
-        PhysicalKey physicalKey = e!.PhysicalKey;
-
-        var keycode = KeyCodeMapper.GetScancode(physicalKey);
-
-        if (keycode == null)
-        {
-            return;
-        }
-
-        var keyOperation = Scancode.FromU16(keycode.Value).AsOperationKeyPressed();
-        var fastpath = _inputDatabase!.Apply(keyOperation);
-        SendFastpath(fastpath);
-    }
-
-    private void OnKeyUp(object? sender, KeyEventArgs? e)
-    {
-        if (_activeStage == null || _decodedImage == null)
-        {
-            return;
-        }
-
-        PhysicalKey physicalKey = e!.PhysicalKey;
-
-        var keycode = KeyCodeMapper.GetScancode(physicalKey);
-
-        if (keycode == null)
-        {
-            return;
-        }
-
-        var keyOperation = Scancode.FromU16(keycode.Value).AsOperationKeyReleased();
-        var fastpath = _inputDatabase!.Apply(keyOperation);
-        SendFastpath(fastpath);
-    }
-
-    private void SendFastpath(FastPathInputEventIterator fastpath)
-    {
-        if (_activeStage == null || _decodedImage == null)
-        {
-            return;
-        }
-
-        if (_pointerSoftwareRendering)
-        {
-            var output = WithStageLock(() => _activeStage!.ProcessFastpathInput(_decodedImage!, fastpath));
-            _ = HandleActiveStageOutput(output);
-            return;
-        }
-
-        // Encoding reads neither the stage nor the image, so the PDU loop never delays input.
-        using var frame = fastpath.Encode();
-        byte[] frameBytes = new byte[frame.Size];
-        frame.Fill(frameBytes);
-        _ = WriteInput(frameBytes);
-    }
-
-    private async Task WriteInput(byte[] frameBytes)
-    {
         try
         {
-            await _framed!.Write(frameBytes);
+            send(client);
         }
-        catch (Exception e)
+        catch (ObjectDisposedException) { }
+        catch (IronRdpException ex)
         {
-            Trace.TraceError("Error sending input: " + e.Message);
-        }
-    }
-
-    private T WithStageLock<T>(Func<T> call)
-    {
-        lock (_stageLock)
-        {
-            return call();
+            Trace.TraceWarning($"Input send skipped: {ex.Message}");
         }
     }
 
-    private async Task<bool> HandleActiveStageOutput(ActiveStageOutputIterator outputIterator)
+    private void OnPointerMoved(object? sender, PointerEventArgs e)
     {
-        while (!outputIterator.IsEmpty())
+        if (_imageControl is null)
         {
-            try
+            return;
+        }
+
+        var (x, y) = MapPointerPosition(e.GetPosition(_imageControl));
+        TrySendInput(c => c.MoveMouse(x, y));
+    }
+
+    private void OnPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (_imageControl is null)
+        {
+            return;
+        }
+
+        var (x, y) = MapPointerPosition(e.GetPosition(_imageControl));
+        var button = MapMouseButton(e.GetCurrentPoint(_imageControl).Properties.PointerUpdateKind);
+        TrySendInput(c =>
+        {
+            c.MoveMouse(x, y);
+            if (button is { } b)
             {
-                using var output =
-                    outputIterator
-                        .Next()!; // outputIterator.Next() is not null since outputIterator.IsEmpty() is false
-                if (output.EnumType == ActiveStageOutputType.Terminate)
-                {
-                    return false;
-                }
-
-                if (output.EnumType == ActiveStageOutputType.ResponseFrame)
-                {
-                    // Send the response frame to the server
-                    using var responseFrame = output.ResponseFrame;
-                    byte[] responseFrameBytes = new byte[responseFrame.Size];
-                    responseFrame.Fill(responseFrameBytes);
-                    await _framed!.Write(responseFrameBytes);
-                }
-                else if (output.EnumType == ActiveStageOutputType.GraphicsUpdate)
-                {
-                    Render(output.GraphicsUpdate);
-                }
-                else if (output.EnumType == ActiveStageOutputType.DeactivateAll)
-                {
-                    var activationSequence = WithStageLock(() => _activeStage!.CreateConnectionActivation());
-                    var writeBuf = WriteBuf.New();
-                    while (true)
-                    {
-                        await Connection.SingleSequenceStep(activationSequence, writeBuf, _framed!, _sessionCts!.Token);
-
-                        if (activationSequence.State.Type != ConnectionActivationStateType.Finalized)
-                            continue;
-
-                        var finalized = activationSequence.State.Finalized;
-                        var desktopSize = finalized.DesktopSize;
-                        var ioChannelId = activationSequence.IoChannelId;
-                        var userChannelId = activationSequence.UserChannelId;
-                        var shareId = finalized.ShareId;
-                        var enableServerPointer = finalized.EnableServerPointer;
-                        var pointerSoftwareRendering = finalized.PointerSoftwareRendering;
-                        var staticChannelChunkSize = finalized.StaticChannelChunkSize;
-                        var windowSupportLevel = finalized.WindowSupportLevel;
-
-                        lock (_stageLock)
-                        {
-                            var previousImage = _decodedImage;
-                            _decodedImage = DecodedImage.New(PixelFormat.RgbA32, desktopSize.Width,
-                                desktopSize.Height);
-                            previousImage?.Dispose();
-                            // The new image starts blank, so the next render must copy all of it.
-                            _frameBuffer = null;
-
-                            _activeStage!.Reactivate(
-                                ioChannelId,
-                                userChannelId,
-                                shareId,
-                                enableServerPointer,
-                                pointerSoftwareRendering,
-                                staticChannelChunkSize,
-                                windowSupportLevel
-                            );
-
-                            _activeStage.EnableServerPointer = enableServerPointer;
-                            _pointerSoftwareRendering = pointerSoftwareRendering;
-                        }
-
-                        break;
-                    }
-                }
-                else
-                {
-                    Trace.TraceError("Unhandled ActiveStageOutputType: " + output.EnumType);
-                }
+                c.MouseDown(b);
             }
-            catch (Exception e)
-            {
-                Trace.TraceError("Error processing active stage output: " + e.Message);
-            }
-        }
-
-        return true;
+        });
     }
 
-    IntPtr? GetWindowHandle()
+    private void OnPointerReleased(object? sender, PointerReleasedEventArgs e)
     {
-        var handle = TryGetPlatformHandle();
-        if (handle == null)
+        if (_imageControl is null)
         {
-            return null;
+            return;
         }
 
-        return handle.Handle;
+        var (x, y) = MapPointerPosition(e.GetPosition(_imageControl));
+        var button = MapMouseButton(e.GetCurrentPoint(_imageControl).Properties.PointerUpdateKind);
+        TrySendInput(c =>
+        {
+            c.MoveMouse(x, y);
+            if (button is { } b)
+            {
+                c.MouseUp(b);
+            }
+        });
+    }
+
+    private void OnPointerWheelChanged(object? sender, PointerWheelEventArgs e)
+    {
+        if (e.Delta.Y != 0)
+        {
+            short units = (short)Math.Clamp((int)Math.Round(e.Delta.Y * WheelUnitsPerNotch), short.MinValue, short.MaxValue);
+            TrySendInput(c => c.ScrollVertical(units));
+        }
+
+        if (e.Delta.X != 0)
+        {
+            short units = (short)Math.Clamp((int)Math.Round(e.Delta.X * WheelUnitsPerNotch), short.MinValue, short.MaxValue);
+            TrySendInput(c => c.ScrollHorizontal(units));
+        }
+    }
+
+    private void OnKeyDown(object? sender, KeyEventArgs e)
+    {
+        var scancode = KeyCodeMapper.GetScancode(e.PhysicalKey);
+        if (scancode is { } code)
+        {
+            TrySendInput(c => c.KeyDown(code));
+            e.Handled = true;
+        }
+    }
+
+    private void OnKeyUp(object? sender, KeyEventArgs e)
+    {
+        var scancode = KeyCodeMapper.GetScancode(e.PhysicalKey);
+        if (scancode is { } code)
+        {
+            TrySendInput(c => c.KeyUp(code));
+            e.Handled = true;
+        }
     }
 
     public void OnDisconnectClick(object? sender, RoutedEventArgs e)
     {
-        var output = WithStageLock(() => this._activeStage!.GracefulShutdown());
-
-        HandleActiveStageOutput(output).ContinueWith(t =>
-        {
-            if (t.IsFaulted)
-            {
-                Trace.TraceError("Error processing active stage: " + t.Exception!.Message);
-            }
-        });
+        _model.Status = "Disconnecting...";
+        TrySendInput(static c => c.Disconnect());
     }
+
+    private (ushort X, ushort Y) MapPointerPosition(Point position)
+    {
+        int desktopWidth;
+        int desktopHeight;
+        lock (_frameLock)
+        {
+            desktopWidth = _desktopWidth;
+            desktopHeight = _desktopHeight;
+        }
+
+        var bounds = _imageControl!.Bounds;
+        if (desktopWidth <= 0 || desktopHeight <= 0 || bounds.Width <= 0 || bounds.Height <= 0)
+        {
+            return ((ushort)Math.Clamp(position.X, 0, ushort.MaxValue), (ushort)Math.Clamp(position.Y, 0, ushort.MaxValue));
+        }
+
+        double x = position.X * desktopWidth / bounds.Width;
+        double y = position.Y * desktopHeight / bounds.Height;
+        return (
+            (ushort)Math.Clamp((int)Math.Round(x), 0, desktopWidth - 1),
+            (ushort)Math.Clamp((int)Math.Round(y), 0, desktopHeight - 1));
+    }
+
+    private (ushort Width, ushort Height) ComputeDesktopSize(Size size)
+    {
+        double scale = RenderScaling > 0 ? RenderScaling : 1.0;
+        double width = size.Width >= 200 ? size.Width * scale : 1280;
+        double height = size.Height >= 200 ? size.Height * scale : 720;
+        // MS-RDPEDISP requires even widths and dimensions in [200, 8192].
+        int w = Math.Clamp((int)Math.Round(width), 200, 8192) & ~1;
+        int h = Math.Clamp((int)Math.Round(height), 200, 8192);
+        return ((ushort)w, (ushort)h);
+    }
+
+    private static MouseButtonType? MapMouseButton(PointerUpdateKind kind) => kind switch
+    {
+        PointerUpdateKind.LeftButtonPressed or PointerUpdateKind.LeftButtonReleased => MouseButtonType.Left,
+        PointerUpdateKind.RightButtonPressed or PointerUpdateKind.RightButtonReleased => MouseButtonType.Right,
+        PointerUpdateKind.MiddleButtonPressed or PointerUpdateKind.MiddleButtonReleased => MouseButtonType.Middle,
+        PointerUpdateKind.XButton1Pressed or PointerUpdateKind.XButton1Released => MouseButtonType.X1,
+        PointerUpdateKind.XButton2Pressed or PointerUpdateKind.XButton2Released => MouseButtonType.X2,
+        _ => null,
+    };
 }
 
 public sealed class RendererModel : INotifyPropertyChanged
 {
-    private int _width;
-    private int _height;
+    private string _status = "Idle";
 
-    public int Width
+    public string Status
     {
-        get => _width;
+        get => _status;
         set
         {
-            if (_width != value)
+            if (_status != value)
             {
-                _width = value;
-                OnPropertyChanged();
-            }
-        }
-    }
-
-    public int Height
-    {
-        get { return _height; }
-        set
-        {
-            if (_height != value)
-            {
-                _height = value;
+                _status = value;
                 OnPropertyChanged();
             }
         }
@@ -772,8 +650,6 @@ public sealed class RendererModel : INotifyPropertyChanged
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
-    private void OnPropertyChanged([CallerMemberName] string? propertyName = null)
-    {
+    private void OnPropertyChanged([CallerMemberName] string? propertyName = null) =>
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
-    }
 }

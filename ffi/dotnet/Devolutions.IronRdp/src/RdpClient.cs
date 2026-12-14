@@ -67,13 +67,18 @@ public interface IRdpClipboardListener
 public sealed class RdpClientClipboard
 {
     private readonly RdpClientSession _session;
+    private readonly object _sessionLock;
 
-    internal RdpClientClipboard(RdpClientSession session)
+    internal RdpClientClipboard(RdpClientSession session, object sessionLock)
     {
         _session = session;
+        _sessionLock = sessionLock;
     }
 
-    public void CopyText() => _session.ClipboardCopyUnicodeText();
+    public void CopyText()
+    {
+        lock (_sessionLock) _session.ClipboardCopyUnicodeText();
+    }
 
     public void CopyFormats(params RdpClipboardFormat[] formats) =>
         CopyFormats((IEnumerable<RdpClipboardFormat>)formats);
@@ -93,31 +98,42 @@ public sealed class RdpClientClipboard
                 list.AddNamedFormat(format.Id, format.Name);
             }
         }
-        _session.ClipboardCopyFormats(list);
+        lock (_sessionLock) _session.ClipboardCopyFormats(list);
     }
 
-    public void RequestText() => _session.ClipboardRequestFormatData(RdpClipboardFormats.UnicodeText);
+    public void RequestText()
+    {
+        lock (_sessionLock) _session.ClipboardRequestFormatData(RdpClipboardFormats.UnicodeText);
+    }
 
-    public void RequestFormatData(uint formatId) => _session.ClipboardRequestFormatData(formatId);
+    public void RequestFormatData(uint formatId)
+    {
+        lock (_sessionLock) _session.ClipboardRequestFormatData(formatId);
+    }
 
     public void SubmitText(string text)
     {
         ArgumentNullException.ThrowIfNull(text);
-        _session.ClipboardSubmitFormatData(EncodeUnicodeText(text));
+        var encoded = EncodeUnicodeText(text);
+        lock (_sessionLock) _session.ClipboardSubmitFormatData(encoded);
     }
 
     public void SubmitFormatData(ReadOnlySpan<byte> data)
     {
-        _session.ClipboardSubmitFormatData(data.ToArray());
+        var copy = data.ToArray();
+        lock (_sessionLock) _session.ClipboardSubmitFormatData(copy);
     }
 
     public void SubmitFormatData(byte[] data)
     {
         ArgumentNullException.ThrowIfNull(data);
-        _session.ClipboardSubmitFormatData(data);
+        lock (_sessionLock) _session.ClipboardSubmitFormatData(data);
     }
 
-    public void SubmitFormatDataError() => _session.ClipboardSubmitFormatDataError();
+    public void SubmitFormatDataError()
+    {
+        lock (_sessionLock) _session.ClipboardSubmitFormatDataError();
+    }
 
     /// <summary>
     /// Encodes a .NET string as null-terminated UTF-16LE bytes for <c>CF_UNICODETEXT</c>.
@@ -171,11 +187,21 @@ public sealed class RdpClient : IDisposable
     private readonly RdpClientEventReceiver _receiver;
     private readonly EventHandlerAdapter _eventAdapter;
     private readonly ClipboardHandlerAdapter? _clipboardAdapter;
-    private bool _disposed;
+    private readonly object _sessionLock = new();
+    private volatile bool _disposed;
 
     public RdpClientClipboard Clipboard { get; }
 
-    public bool IsRunning => !_disposed && _session.IsRunning;
+    public bool IsRunning
+    {
+        get
+        {
+            lock (_sessionLock)
+            {
+                return !_disposed && _session.IsRunning;
+            }
+        }
+    }
 
     private RdpClient(
         RdpClientSession session,
@@ -187,7 +213,7 @@ public sealed class RdpClient : IDisposable
         _receiver = receiver;
         _eventAdapter = new EventHandlerAdapter(listener);
         _clipboardAdapter = clipboardListener is not null ? new ClipboardHandlerAdapter(clipboardListener) : null;
-        Clipboard = new RdpClientClipboard(session);
+        Clipboard = new RdpClientClipboard(session, _sessionLock);
     }
 
     /// <summary>
@@ -225,26 +251,28 @@ public sealed class RdpClient : IDisposable
         }
     }
 
-    public void MoveMouse(ushort x, ushort y) => _session.MouseMove(x, y);
+    public void MoveMouse(ushort x, ushort y) { lock (_sessionLock) _session.MouseMove(x, y); }
 
-    public void MouseDown(MouseButtonType button) => _session.MouseDown(button);
+    public void MouseDown(MouseButtonType button) { lock (_sessionLock) _session.MouseDown(button); }
 
-    public void MouseUp(MouseButtonType button) => _session.MouseUp(button);
+    public void MouseUp(MouseButtonType button) { lock (_sessionLock) _session.MouseUp(button); }
 
-    public void ScrollVertical(short rotationUnits) => _session.ScrollVertical(rotationUnits);
+    public void ScrollVertical(short rotationUnits) { lock (_sessionLock) _session.ScrollVertical(rotationUnits); }
 
-    public void ScrollHorizontal(short rotationUnits) => _session.ScrollHorizontal(rotationUnits);
+    public void ScrollHorizontal(short rotationUnits) { lock (_sessionLock) _session.ScrollHorizontal(rotationUnits); }
 
-    public void KeyDown(ushort scancode, bool extended = false) => _session.KeyDown(scancode, extended);
+    public void KeyDown(ushort scancode, bool extended = false) { lock (_sessionLock) _session.KeyDown(scancode, extended); }
 
-    public void KeyUp(ushort scancode, bool extended = false) => _session.KeyUp(scancode, extended);
+    public void KeyUp(ushort scancode, bool extended = false) { lock (_sessionLock) _session.KeyUp(scancode, extended); }
 
-    public void UnicodeKey(char ch, bool pressed) => _session.UnicodeKey(ch, pressed);
+    public void UnicodeKey(char ch, bool pressed) { lock (_sessionLock) _session.UnicodeKey(ch, pressed); }
 
-    public void ReleaseAllKeys() => _session.ReleaseAllKeys();
+    public void ReleaseAllKeys() { lock (_sessionLock) _session.ReleaseAllKeys(); }
 
-    public void Resize(ushort width, ushort height, uint scaleFactor = 100) =>
-        _session.Resize(width, height, scaleFactor);
+    public void Resize(ushort width, ushort height, uint scaleFactor = 100)
+    {
+        lock (_sessionLock) _session.Resize(width, height, scaleFactor);
+    }
 
     /// <summary>
     /// Dispatches all currently queued session and clipboard events on the calling thread.
@@ -275,22 +303,25 @@ public sealed class RdpClient : IDisposable
     /// <summary>
     /// Requests a graceful RDP disconnect (Shutdown Request PDU).
     /// </summary>
-    public void Disconnect() => _session.RequestGracefulClose();
+    public void Disconnect() { lock (_sessionLock) _session.RequestGracefulClose(); }
 
     /// <summary>
     /// Requests immediate cancellation of the connection attempt or active session.
     /// </summary>
-    public void ForceClose() => _session.RequestClose();
+    public void ForceClose() { lock (_sessionLock) _session.RequestClose(); }
 
     public void Dispose()
     {
-        if (_disposed)
+        lock (_sessionLock)
         {
-            return;
-        }
+            if (_disposed)
+            {
+                return;
+            }
 
-        _disposed = true;
-        _session.Dispose();
+            _disposed = true;
+            _session.Dispose();
+        }
         _receiver.Dispose();
     }
 

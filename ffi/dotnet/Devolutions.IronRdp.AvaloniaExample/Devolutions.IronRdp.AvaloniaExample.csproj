@@ -7,7 +7,14 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <NativeDllPath Condition="'$(NativeDllPath)' == '' And $([MSBuild]::IsOSPlatform('Windows'))">$(MSBuildThisFileDirectory)..\..\..\dependencies\runtimes\win-x64\native\DevolutionsIronRdp.dll</NativeDllPath>
+    <NativeDllPath Condition="'$(NativeDllPath)' == '' And $([MSBuild]::IsOSPlatform('Linux'))">$(MSBuildThisFileDirectory)..\..\..\dependencies\runtimes\linux-x64\native\libDevolutionsIronRdp.so</NativeDllPath>
+    <NativeDllPath Condition="'$(NativeDllPath)' == '' And $([MSBuild]::IsOSPlatform('OSX'))">$(MSBuildThisFileDirectory)..\..\..\dependencies\runtimes\osx-x64\native\libDevolutionsIronRdp.dylib</NativeDllPath>
   </PropertyGroup>
+
+  <ItemGroup Condition="Exists('$(NativeDllPath)')">
+    <None Include="$(NativeDllPath)" Link="$([System.IO.Path]::GetFileName('$(NativeDllPath)'))" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="Avalonia" Version="11.3.7" />

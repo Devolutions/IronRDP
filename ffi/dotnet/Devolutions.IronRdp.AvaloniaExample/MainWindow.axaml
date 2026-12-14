@@ -3,37 +3,26 @@
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         xmlns:avaloniaExample="clr-namespace:Devolutions.IronRdp.AvaloniaExample"
-        mc:Ignorable="d" d:DesignWidth="1980" d:DesignHeight="1080"
+        mc:Ignorable="d" d:DesignWidth="1280" d:DesignHeight="800"
         x:Class="Devolutions.IronRdp.AvaloniaExample.MainWindow"
         Title="Devolutions.IronRdp.AvaloniaExample"
         KeyDown="OnKeyDown"
         KeyUp="OnKeyUp"
         Name="Window">
-    <DockPanel
-        x:DataType="avaloniaExample:RendererModel">
-        <!-- ToolBar at the top -->
-        <DockPanel DockPanel.Dock="Top" Height="50" Width="800" Margin="5">
-            <Button Content="Disconnect" Margin="5" Click="OnDisconnectClick" />
-        </DockPanel>
+    <DockPanel x:DataType="avaloniaExample:RendererModel">
+        <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Spacing="12" Margin="6">
+            <Button Content="Disconnect" Focusable="False" Click="OnDisconnectClick" />
+            <TextBlock VerticalAlignment="Center" Text="{Binding Status}" />
+        </StackPanel>
 
-        <Grid DockPanel.Dock="Bottom">
-            <Grid.RowDefinitions>
-                <RowDefinition Height="*" />  <!-- Responsive height -->
-            </Grid.RowDefinitions>
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" />  <!-- Responsive width -->
-            </Grid.ColumnDefinitions>
+        <Grid>
             <Image
                 x:Name="RdpImage"
-                Grid.Row="0"
-                Grid.Column="0"
-                Width="{Binding Width, Mode=TwoWay}"
-                Height="{Binding Height, Mode=TwoWay}"
-                Stretch="UniformToFill"
+                Stretch="Fill"
                 PointerMoved="OnPointerMoved"
                 PointerPressed="OnPointerPressed"
                 PointerReleased="OnPointerReleased"
-                ></Image>
+                PointerWheelChanged="OnPointerWheelChanged" />
         </Grid>
     </DockPanel>
 </Window>
