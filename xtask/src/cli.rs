@@ -21,6 +21,7 @@ TASKS:
   check locks             Check for dirty or staged lock files not yet committed
   check dependencies      Check dependency-graph invariants between crates
   check captures          Reject tracked packet capture files
+  check minimal-versions  Check published crates with dependencies at their minimal versions
   check test-settings --base <REV> --head <REV>
                           Prevent removal of protected Cargo test settings
   check tests [--no-run] [--group <GROUP>]
@@ -135,6 +136,7 @@ pub enum Action {
     CheckLocks,
     CheckDependencies,
     CheckCaptures,
+    CheckMinimalVersions,
     CheckTestSettings {
         base: String,
         head: String,
@@ -242,6 +244,7 @@ pub fn parse_args() -> anyhow::Result<Args> {
                 Some("locks") => Action::CheckLocks,
                 Some("dependencies") => Action::CheckDependencies,
                 Some("captures") => Action::CheckCaptures,
+                Some("minimal-versions") => Action::CheckMinimalVersions,
                 Some("test-settings") => Action::CheckTestSettings {
                     base: args.value_from_str("--base")?,
                     head: args.value_from_str("--head")?,
