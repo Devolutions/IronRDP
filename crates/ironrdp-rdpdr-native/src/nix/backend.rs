@@ -821,7 +821,8 @@ pub(crate) fn query_volume_information(
                                 buffer: Some(FileSystemInformationClass::FileFsVolumeInformation(
                                     FileFsVolumeInformation {
                                         volume_creation_time: transform_to_filetime(file.metadata().unwrap().ctime()),
-                                        // The filesystem ID is 32 or 64 bits wide depending on the platform; the serial number keeps its low 32 bits.
+                                        // The filesystem ID is 32 or 64 bits wide depending on the platform;
+                                        // the serial number keeps its low 32 bits.
                                         volume_serial_number: {
                                             let [b0, b1, b2, b3, ..] = statvfs.filesystem_id().to_le_bytes();
                                             u32::from_le_bytes([b0, b1, b2, b3])

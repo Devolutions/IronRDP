@@ -50,7 +50,8 @@ impl RdpdrConfiguration {
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some((name, root)) = self.drives.first() {
-            // The Unix drive backend leaves smartcard calls unanswered, which would hang the server-side WinSCard caller.
+            // The Unix drive backend leaves smartcard calls unanswered,
+            // which would hang the server-side WinSCard caller.
             if smart_card_device_id.is_some() {
                 return Err("smartcard redirection with a redirected drive is supported only on Windows".into());
             }
@@ -195,7 +196,8 @@ pub mod ffi {
                 ..Default::default()
             };
             if !rdpdr_configuration.drives.is_empty() {
-                // UNTESTED: On Windows, the drive-only shape, without smartcard or audio attachment, is not exercised through RDPDR I/O.
+                // UNTESTED: On Windows, the drive-only shape, without smartcard or audio attachment,
+                // is not exercised through RDPDR I/O.
                 // `configured_drives_survive_smartcard_then_audio` and `configured_drives_survive_audio_then_smartcard`
                 // check read-only enforcement through the same `create_rdpdr` path; extend them if this path diverges.
                 let rdpdr = rdpdr_configuration.create_rdpdr(&config.connector.client_name, None)?;
@@ -1497,7 +1499,8 @@ mod tests {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    // oracle: mutant attach a Unix drive backend that leaves smartcard calls unanswered, or drop the drive when refusing
+    // oracle: mutant attach a Unix drive backend that leaves smartcard calls unanswered,
+    // or drop the drive when refusing
     #[test]
     fn unix_smartcard_with_a_drive_is_refused_without_replacing_the_channel() -> Result<(), &'static str> {
         let mut connector = connector_with_drive(None)?;

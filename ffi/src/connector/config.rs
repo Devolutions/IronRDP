@@ -599,7 +599,8 @@ mod tests {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    // oracle: mutant accept a drive the Unix backend cannot serve, a second one included, or let a rejected drive take the only place
+    // oracle: mutant accept a drive the Unix backend cannot serve, a second one included,
+    // or let a rejected drive take the only place
     #[test]
     fn unix_drives_the_backend_cannot_serve_are_rejected() {
         let mut builder = buildable_builder();

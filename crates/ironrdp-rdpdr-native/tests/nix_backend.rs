@@ -1856,6 +1856,7 @@ fn a_directory_cannot_be_locked() {
     assert_eq!(response_status(&response), NtStatus::INVALID_PARAMETER);
 }
 
+// oracle: mutant take the serial number from the free block count, which changes with free space
 #[test]
 fn the_volume_serial_number_is_the_low_half_of_the_filesystem_id() {
     let fixture = Fixture::new();
@@ -2123,8 +2124,9 @@ const DIRECTORY_ENTRY: usize = 20;
 // [MS-RDPEFS] 2.2.3.4.8 Client Drive Query Information Response (DR_DRIVE_QUERY_INFORMATION_RSP) continues with Length
 // and the information it describes.
 const INFORMATION_BUFFER: usize = 20;
-// [MS-RDPEFS] 2.2.3.4.6 Client Drive Query Volume Information Response (DR_DRIVE_QUERY_VOLUME_INFORMATION_RSP) continues
-// with Length and a [MS-FSCC] 2.5.9 FileFsVolumeInformation, whose VolumeSerialNumber follows the eight-byte VolumeCreationTime.
+// [MS-RDPEFS] 2.2.3.4.6 Client Drive Query Volume Information Response (DR_DRIVE_QUERY_VOLUME_INFORMATION_RSP)
+// continues with Length and a [MS-FSCC] 2.5.9 FileFsVolumeInformation,
+// whose VolumeSerialNumber follows the eight-byte VolumeCreationTime.
 const VOLUME_SERIAL_NUMBER: Range<usize> = 28..32;
 
 fn response_status(messages: &[SvcMessage]) -> NtStatus {
