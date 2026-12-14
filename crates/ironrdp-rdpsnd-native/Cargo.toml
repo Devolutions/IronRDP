@@ -17,7 +17,7 @@ test = false
 
 [features]
 default = ["opus", "aac"]
-opus = ["dep:opus2"]
+opus = ["dep:opus2", "dep:cmake"]
 # AAC playback through the Windows Media Foundation decoder; no effect on other platforms.
 aac = []
 # MS-RDPEAI microphone capture backend (CPAL input + ironrdp-rdpeai handler).
@@ -39,7 +39,14 @@ windows = { version = "0.62", features = [
     "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
 ] }
+
+# Not used directly: `libopus_sys` 0.3, built by `opus2`, requires `cmake = "0.1"`, but releases before 0.1.55
+# find no generator for Visual Studio 2026.
+[target.'cfg(windows)'.build-dependencies]
+cmake = { version = "0.1.55", optional = true }
 
 [dev-dependencies]
 anyhow = "1"

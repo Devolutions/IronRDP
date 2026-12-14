@@ -5,6 +5,7 @@ use crate::bin_install::CargoPackage;
 
 pub const CARGO_FUZZ: CargoPackage = CargoPackage::new("cargo-fuzz", "0.13.2");
 pub const CARGO_HACK: CargoPackage = CargoPackage::new("cargo-hack", "0.6.45");
+pub const CARGO_MINIMAL_VERSIONS: CargoPackage = CargoPackage::new("cargo-minimal-versions", "0.1.40");
 pub const WASM_PACK: CargoPackage = CargoPackage::new("wasm-pack", "0.15.0");
 // Matches the exact wasm-bindgen requirement of crates/ironrdp-web and the version in Cargo.lock, which a test checks:
 // the test runner rejects a wasm-bindgen library of another version.
