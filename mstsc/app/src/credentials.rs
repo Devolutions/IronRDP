@@ -8,11 +8,11 @@ use core::ptr;
 use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
 use windows::Win32::Graphics::Gdi::HBITMAP;
 use windows::Win32::Security::Credentials::{
-    CRED_PACK_FLAGS, CREDUI_INFOW, CREDUIWIN_GENERIC, CredPackAuthenticationBufferW,
+    CRED_PACK_FLAGS, CREDUI_INFOW, CREDUIWIN_CHECKBOX, CREDUIWIN_GENERIC, CredPackAuthenticationBufferW,
     CredUIPromptForWindowsCredentialsW, CredUnPackAuthenticationBufferW,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows_core::{Error, HRESULT, HSTRING, PCWSTR, PWSTR, Result};
+use windows_core::{BOOL, Error, HRESULT, HSTRING, PCWSTR, PWSTR, Result};
 
 const MAX_USER_NAME: usize = 514;
 const MAX_DOMAIN: usize = 256;
@@ -39,6 +39,15 @@ impl Credentials {
     pub(crate) fn password(&self) -> &str {
         &self.password
     }
+
+    /// The account as typed: `DOMAIN\user`, or the user name alone when it has no domain.
+    pub(crate) fn account(&self) -> String {
+        if self.domain.is_empty() {
+            self.user_name.clone()
+        } else {
+            format!("{}\\{}", self.domain, self.user_name)
+        }
+    }
 }
 
 impl Drop for Credentials {
@@ -53,10 +62,18 @@ pub(crate) fn split_account(account: &str) -> (&str, &str) {
     account.split_once('\\').unwrap_or(("", account))
 }
 
+/// What the user answered in the sign-in prompt.
+pub(crate) struct Answer {
+    pub(crate) credentials: Credentials,
+    /// Whether the user checked "Remember me", which the prompt offers only when asked to.
+    pub(crate) remember: bool,
+}
+
 /// Asks for an account and a password, offering `account` as the starting point.
 ///
+/// `remember` offers the prompt's "Remember me" box, checked or not, and `None` leaves it out.
 /// Returns `None` when the user cancels.
-pub(crate) fn prompt(owner: HWND, server: &str, account: &str) -> Result<Option<Credentials>> {
+pub(crate) fn prompt(owner: HWND, server: &str, account: &str, remember: Option<bool>) -> Result<Option<Answer>> {
     let caption = HSTRING::from("Remote Desktop Connection");
     let message = HSTRING::from(format!("These credentials are used to connect to {server}."));
     let info = CREDUI_INFOW {
@@ -79,6 +96,12 @@ pub(crate) fn prompt(owner: HWND, server: &str, account: &str) -> Result<Option<
     let mut package = 0u32;
     let mut output: *mut c_void = ptr::null_mut();
     let mut output_size = 0u32;
+    let mut save = BOOL::from(remember.unwrap_or(false));
+    let flags = if remember.is_some() {
+        CREDUIWIN_GENERIC | CREDUIWIN_CHECKBOX
+    } else {
+        CREDUIWIN_GENERIC
+    };
     // SAFETY: every pointer refers to a live local, and the output receives one buffer that is freed below.
     let status = unsafe {
         CredUIPromptForWindowsCredentialsW(
@@ -89,8 +112,8 @@ pub(crate) fn prompt(owner: HWND, server: &str, account: &str) -> Result<Option<
             initial_size,
             &mut output,
             &mut output_size,
-            None,
-            CREDUIWIN_GENERIC,
+            remember.is_some().then_some(&raw mut save),
+            flags,
         )
     };
     if let Some(buffer) = initial.as_mut() {
@@ -105,7 +128,12 @@ pub(crate) fn prompt(owner: HWND, server: &str, account: &str) -> Result<Option<
 
     let credentials = unpack(output, output_size);
     release(output, output_size);
-    credentials.map(Some)
+    credentials.map(|credentials| {
+        Some(Answer {
+            credentials,
+            remember: remember.is_some() && save.as_bool(),
+        })
+    })
 }
 
 /// Packs an account and a password into the buffer format the prompt exchanges.
@@ -198,14 +226,14 @@ fn text(wide: &[u16]) -> String {
     String::from_utf16_lossy(wide.split(|unit| *unit == 0).next().unwrap_or_default())
 }
 
-fn wipe(bytes: &mut [u8]) {
+pub(crate) fn wipe(bytes: &mut [u8]) {
     for byte in bytes {
         // SAFETY: the reference is valid for writes; a volatile write keeps the compiler from dropping the wipe.
         unsafe { ptr::write_volatile(byte, 0) };
     }
 }
 
-fn wipe_wide(units: &mut [u16]) {
+pub(crate) fn wipe_wide(units: &mut [u16]) {
     for unit in units {
         // SAFETY: the reference is valid for writes; a volatile write keeps the compiler from dropping the wipe.
         unsafe { ptr::write_volatile(unit, 0) };

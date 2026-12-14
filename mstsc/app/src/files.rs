@@ -22,12 +22,31 @@ fn chosen(outcome: &PickerOutcome) -> Result<Option<PathBuf>, &'static str> {
         .ok_or("The selected file is not on a local drive.")
 }
 
-/// Writes the dialog's settings to the file they were last saved to, or asks for one.
+/// Writes the dialog's settings to the file they were last saved to, or to `Default.rdp` when they came from it, as `mstsc` does.
+///
+/// Public mode leaves `Default.rdp` alone and asks for a file instead.
 pub(crate) fn save(shell: &Rc<Shell>) {
     let known = shell.profile_path.borrow().clone();
     match known {
         Some(path) => write(shell, &path),
-        None => save_as(shell),
+        None => match shell.default_path.clone().filter(|_| !shell.public) {
+            Some(path) => write_default(shell, &path),
+            None => save_as(shell),
+        },
+    }
+}
+
+fn write_default(shell: &Rc<Shell>, path: &Path) {
+    let written = shell
+        .form
+        .to_profile()
+        .map_err(|error| format!("The computer name could not be read: {error}"))
+        .and_then(|profile| {
+            store::write_default(path, &profile)
+                .map_err(|error| format!("{} could not be saved: {error}", path.display()))
+        });
+    if let Err(message) = written {
+        dialogs::message(shell, &message);
     }
 }
 
@@ -99,6 +118,7 @@ fn load(shell: &Rc<Shell>, path: &Path) {
     };
     shell.form.load(&loaded.profile);
     *shell.profile_path.borrow_mut() = Some(path.to_path_buf());
+    shell.refresh_saved();
 
     let notes = notes(&loaded);
     if !notes.is_empty() {

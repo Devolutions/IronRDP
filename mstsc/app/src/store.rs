@@ -1,13 +1,12 @@
-//! Reading and writing `.rdp` files, the default profile, and the list of recently used computers.
+//! Reading and writing `.rdp` files, the default profile stock `mstsc` shares, and this client's own preferences.
 
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 
 use ironrdp_propertyset::PropertySet;
 
 use crate::profile::Profile;
 
-const RECENT_LIMIT: usize = 10;
 const UTF16_LE_BOM: [u8; 2] = [0xFF, 0xFE];
 const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
 
@@ -35,19 +34,37 @@ pub(crate) fn read_rdp(path: &Path) -> io::Result<Loaded> {
 
 /// Writes UTF-16 with a byte order mark and CRLF line ends, which is the encoding `mstsc` writes.
 pub(crate) fn write_rdp(path: &Path, profile: &Profile) -> io::Result<()> {
-    write_properties(path, &profile.to_properties())
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, encode(&profile.to_properties()))
 }
 
-fn write_properties(path: &Path, properties: &PropertySet) -> io::Result<()> {
+/// Writes the default profile as stock `mstsc` keeps it: a hidden file, which stays hidden when it is replaced.
+pub(crate) fn write_default(path: &Path, profile: &Profile) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // Replacing a hidden file fails unless the new attributes keep it hidden.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .attributes(FILE_ATTRIBUTE_HIDDEN.0)
+        .open(path)?
+        .write_all(&encode(&profile.to_properties()))
+}
+
+fn encode(properties: &PropertySet) -> Vec<u8> {
     let text = ironrdp_rdpfile::write(properties).replace('\n', "\r\n");
     let mut bytes = UTF16_LE_BOM.to_vec();
     for unit in text.encode_utf16() {
         bytes.extend_from_slice(&unit.to_le_bytes());
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, bytes)
+    bytes
 }
 
 fn decode(bytes: &[u8]) -> io::Result<String> {
@@ -75,23 +92,32 @@ fn config_directory() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "the APPDATA folder is not set"))
 }
 
+/// `Default.rdp` in the user's Documents folder, the default profile stock `mstsc` reads and writes.
 pub(crate) fn default_profile_path() -> io::Result<PathBuf> {
-    Ok(config_directory()?.join("Default.rdp"))
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_Documents, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+
+    // SAFETY: the folder identifier is a valid constant, and the returned string is freed below.
+    let folder = unsafe { SHGetKnownFolderPath(&FOLDERID_Documents, KF_FLAG_DEFAULT, None) }
+        .map_err(|error| io::Error::other(error.message()))?;
+    // SAFETY: the call above returned a NUL-terminated string.
+    let documents = unsafe { folder.to_string() };
+    // SAFETY: the shell allocated the string with the COM task allocator, and it is not used afterwards.
+    unsafe { CoTaskMemFree(Some(folder.as_ptr().cast_const().cast())) };
+    let documents =
+        documents.map_err(|_| io::Error::new(ErrorKind::InvalidData, "the Documents folder is not valid UTF-16"))?;
+    Ok(PathBuf::from(documents).join("Default.rdp"))
 }
 
-/// The profile the dialog opens with: the saved default if there is one, otherwise the built-in defaults.
-pub(crate) fn load_default() -> io::Result<Loaded> {
-    match read_rdp(&default_profile_path()?) {
+/// The profile the dialog opens with: the default profile at `path` if there is one, otherwise the built-in defaults.
+pub(crate) fn load_default(path: &Path) -> io::Result<Loaded> {
+    match read_rdp(path) {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(Loaded {
             profile: Profile::default(),
             skipped_lines: 0,
         }),
         other => other,
     }
-}
-
-fn recent_path() -> io::Result<PathBuf> {
-    Ok(config_directory()?.join("recent.txt"))
 }
 
 fn preferences_path() -> io::Result<PathBuf> {
@@ -167,34 +193,6 @@ pub(crate) fn set_preference_text(name: &str, value: &str) -> io::Result<()> {
     write_preferences(&with_value(&read_preferences()?, name, value))
 }
 
-/// The computers connected to before, newest first.
-pub(crate) fn load_recent() -> io::Result<Vec<String>> {
-    match std::fs::read_to_string(recent_path()?) {
-        Ok(text) => Ok(text
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(str::to_owned)
-            .collect()),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(error),
-    }
-}
-
-/// Puts `address` first in the saved list, dropping an earlier spelling of it and the oldest entries beyond the limit.
-pub(crate) fn remember(address: &str) -> io::Result<Vec<String>> {
-    let mut recent = load_recent()?;
-    recent.retain(|entry| !entry.eq_ignore_ascii_case(address));
-    recent.insert(0, address.to_owned());
-    recent.truncate(RECENT_LIMIT);
-    let path = recent_path()?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, recent.join("\n"))?;
-    Ok(recent)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,6 +217,32 @@ mod tests {
         let loaded = read_rdp(&path).expect("read");
         assert_eq!(loaded.profile, profile);
         assert_eq!(loaded.skipped_lines, 0);
+        drop(std::fs::remove_dir_all(path.parent().expect("parent")));
+    }
+
+    #[test]
+    fn the_default_profile_is_created_hidden_and_stays_hidden_when_replaced() {
+        // oracle: the article's evidence and stock `mstsc` behaviour: Documents\Default.rdp is a hidden file.
+        use std::os::windows::fs::MetadataExt as _;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+
+        let path = scratch_file("Default.rdp");
+        let hidden =
+            |path: &Path| std::fs::metadata(path).expect("metadata").file_attributes() & FILE_ATTRIBUTE_HIDDEN.0 != 0;
+        let first = Profile {
+            address: "first.example".to_owned(),
+            ..Profile::default()
+        };
+        write_default(&path, &first).expect("created");
+        assert!(hidden(&path));
+
+        let second = Profile {
+            address: "second.example".to_owned(),
+            ..Profile::default()
+        };
+        write_default(&path, &second).expect("replaced");
+        assert!(hidden(&path));
+        assert_eq!(load_default(&path).expect("read").profile, second);
         drop(std::fs::remove_dir_all(path.parent().expect("parent")));
     }
 

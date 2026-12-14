@@ -67,7 +67,15 @@ pub(crate) struct Form {
     pub(crate) auto_reconnect: Signal<bool>,
     pub(crate) authentication_index: Signal<i32>,
     pub(crate) gateway_usage: Signal<bool>,
+    /// The `gatewayusagemethod` the loaded settings use for no gateway, which saving keeps while the gateway stays off.
+    gateway_off: Cell<i32>,
     pub(crate) gateway_host: Signal<String>,
+    /// "Always ask for credentials", which the dialog offers when credentials are saved for the computer.
+    pub(crate) always_prompt: Signal<bool>,
+    /// "Allow me to save credentials", which offers to save the credentials typed for this run only and is never written to a file.
+    pub(crate) allow_saving: Signal<bool>,
+    /// The account of the credentials saved for the computer the dialog shows, if any.
+    pub(crate) saved_account: Signal<Option<String>>,
     /// The connection type whose experience preset was last applied, so that reloading a selection does not overwrite custom flags.
     pub(crate) applied_connection: Cell<i32>,
     /// Settings the dialog has no control for, kept so that saving a loaded file does not drop them.
@@ -109,7 +117,11 @@ impl Form {
             auto_reconnect: Signal::new(true),
             authentication_index: Signal::new(0),
             gateway_usage: Signal::new(false),
+            gateway_off: Cell::new(0),
             gateway_host: Signal::new(String::new()),
+            always_prompt: Signal::new(false),
+            allow_saving: Signal::new(false),
+            saved_account: Signal::new(None),
             applied_connection: Cell::new(0),
             unmodeled: RefCell::new(PropertySet::default()),
             screen,
@@ -152,7 +164,12 @@ impl Form {
             ServerAuthentication::Refuse => 2,
         });
         self.gateway_usage.set(profile.gateway_usage == GatewayUsage::Always);
+        self.gateway_off.set(match profile.gateway_usage {
+            GatewayUsage::Never(value) => value,
+            GatewayUsage::Always => 0,
+        });
         self.gateway_host.set(profile.gateway_host.clone());
+        self.always_prompt.set(profile.always_prompt);
         *self.unmodeled.borrow_mut() = profile.unmodeled.clone();
     }
 
@@ -223,7 +240,8 @@ impl Form {
         Ok(())
     }
 
-    fn current_address(&self) -> rustolonia::Result<String> {
+    /// The computer name the box shows, or the last one committed while no box is shown.
+    pub(crate) fn current_address(&self) -> rustolonia::Result<String> {
         Ok(self
             .shown_address
             .borrow()
@@ -294,9 +312,10 @@ impl Form {
             gateway_usage: if self.gateway_usage.get_untracked() {
                 GatewayUsage::Always
             } else {
-                GatewayUsage::Never
+                GatewayUsage::Never(self.gateway_off.get())
             },
             gateway_host: self.gateway_host.get_untracked().trim().to_owned(),
+            always_prompt: self.always_prompt.get_untracked(),
             unmodeled: self.unmodeled.borrow().clone(),
         })
     }
@@ -405,5 +424,19 @@ mod tests {
         assert!(matches!(form.to_profile(), Err(rustolonia::Error::NoUiContext)));
         assert!(matches!(form.commit_address(), Err(rustolonia::Error::NoUiContext)));
         assert_eq!(form.address.get_untracked(), "previous-host.local");
+    }
+
+    #[test]
+    fn saving_keeps_the_stock_default_gateway_mode_while_the_gateway_stays_off() {
+        // oracle: stock mstsc's Default.rdp holds gatewayusagemethod:i:4, which the clone now rewrites in place.
+        let mut properties = PropertySet::new();
+        properties.insert("gatewayusagemethod", 4);
+        let form = Form::new(&Profile::from_properties(&properties), (1920, 1080), false);
+        let saved = form.to_profile().expect("readable form").to_properties();
+        assert_eq!(saved.get::<i32>("gatewayusagemethod"), Some(4));
+
+        form.gateway_usage.set(true);
+        let saved = form.to_profile().expect("readable form").to_properties();
+        assert_eq!(saved.get::<i32>("gatewayusagemethod"), Some(1));
     }
 }

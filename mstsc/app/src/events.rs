@@ -199,6 +199,8 @@ impl IDispatch_Impl for EventSink_Impl {
             DISPID_ON_LOGIN_COMPLETE => Event::LoginComplete,
             DISPID_ON_DISCONNECTED => Event::Disconnected { reason: integer(0) },
             DISPID_ON_FATAL_ERROR => Event::FatalError { code: integer(0) },
+            // Winlogon reports progress and session-choice dialogs through the same event as failures.
+            DISPID_ON_LOGON_ERROR if matches!(integer(0), -5..=-2) => return Ok(()),
             DISPID_ON_LOGON_ERROR => Event::LogonError { code: integer(0) },
             DISPID_ON_REMOTE_DESKTOP_SIZE_CHANGE => Event::DesktopSizeChanged {
                 width: integer(0),
@@ -312,6 +314,35 @@ mod tests {
         let sink: IMsTscAxEvents =
             ComObject::new(EventSink::new(move |event| events.borrow_mut().push(event))).to_interface();
         sink.cast().expect("the event interface is a dispatch interface")
+    }
+
+    #[test]
+    fn logon_progress_does_not_turn_a_clean_disconnect_into_an_error() {
+        // oracle: spec IMsTscAxEvents::OnLogonError §Parameters defines -2 through -5 as Winlogon progress.
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let sink = sink(&events);
+        for code in [-2, -3, -4, -5] {
+            invoke_event(&sink, DISPID_ON_LOGON_ERROR, &mut [VARIANT::from(code)]).unwrap();
+        }
+        invoke_event(&sink, DISPID_ON_LOGIN_COMPLETE, &mut []).unwrap();
+
+        assert_eq!(*events.borrow(), [Event::LoginComplete]);
+    }
+
+    #[test]
+    fn logon_failures_keep_their_numeric_codes() {
+        // oracle: spec IMsTscAxEvents::OnLogonError §Parameters distinguishes failures from arbitration progress.
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let sink = sink(&events);
+        for code in [-7, -6, -1, 0, 1, 2, 3, -1_073_741_715] {
+            events.borrow_mut().clear();
+            invoke_event(&sink, DISPID_ON_LOGON_ERROR, &mut [VARIANT::from(code)]).unwrap();
+            assert_eq!(*events.borrow(), [Event::LogonError { code }]);
+        }
+        // oracle: mutant dropping an unrecognized code from the documented non-exhaustive list.
+        events.borrow_mut().clear();
+        invoke_event(&sink, DISPID_ON_LOGON_ERROR, &mut [VARIANT::from(-8)]).unwrap();
+        assert_eq!(*events.borrow(), [Event::LogonError { code: -8 }]);
     }
 
     #[test]

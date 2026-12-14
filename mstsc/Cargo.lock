@@ -791,7 +791,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1516,6 +1516,7 @@ dependencies = [
  "ironrdp-daemon",
  "ironrdp-displaycontrol",
  "ironrdp-egfx",
+ "ironrdp-graphics",
  "ironrdp-input",
  "ironrdp-pdu",
  "ironrdp-propertyset",
@@ -3496,8 +3497,9 @@ dependencies = [
 
 [[package]]
 name = "rustolonia"
-version = "12.2.1"
-source = "git+https://github.com/Devolutions/rustolonia?tag=v12.2.1#33c66c1fb1611f63667314af896acec832243272"
+version = "12.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0122916af059db102c670364bf2ef0ca642bc50fa579ed49346934b83f6f6e1d"
 dependencies = [
  "rustolonia-macros",
  "rustolonia-sys",
@@ -3505,13 +3507,15 @@ dependencies = [
 
 [[package]]
 name = "rustolonia-macros"
-version = "12.2.1"
-source = "git+https://github.com/Devolutions/rustolonia?tag=v12.2.1#33c66c1fb1611f63667314af896acec832243272"
+version = "12.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c72e6a950483097797d2c5db911d6d87527b8dac35711eb0f31d5884ae5377d9"
 
 [[package]]
 name = "rustolonia-sys"
-version = "12.2.1"
-source = "git+https://github.com/Devolutions/rustolonia?tag=v12.2.1#33c66c1fb1611f63667314af896acec832243272"
+version = "12.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a7905f618f14817639c17fa521b36cfad03a64a6a95e60da28996393c5149e4"
 dependencies = [
  "dirs",
  "flate2",
@@ -4893,15 +4897,6 @@ name = "windows-sys"
 version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d"
-dependencies = [
- "windows-targets 0.52.6",
-]
-
-[[package]]
-name = "windows-sys"
-version = "0.59.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e38bc4d79ed67fd075bcc251a1c39b32a1776bbe92e5bef1f0bf1f8c531853b"
 dependencies = [
  "windows-targets 0.52.6",
 ]

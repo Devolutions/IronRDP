@@ -73,6 +73,8 @@ pub(crate) struct Command {
     pub(crate) multimon: bool,
     pub(crate) hide_bar: bool,
     pub(crate) public: bool,
+    /// Whether to ask for credentials even when some are saved, for this run only.
+    pub(crate) prompt: bool,
     /// The control to host for this run, instead of the saved choice.
     pub(crate) engine: Option<Engine>,
     /// Switches that are understood but not available here.
@@ -104,8 +106,9 @@ pub(crate) const USAGE: &str = "Usage: ironrdp-mstsc [<file.rdp>] [/v:<computer>
     Giving a file or a computer connects at once, and /edit opens the file in the dialog instead.\n\
     A width without a height (or the reverse) is completed with 800 by 600, and sizes are kept between 200 and 8192.\n\
     A width and height make the window a normal window unless /f is given.\n\
-    /public turns off the saved bitmap cache and does not remember the computer.\n\
-    /prompt is accepted because the sign-in prompt always appears.\n\
+    /public remembers nothing: it neither uses nor saves credentials, user name hints, certificate exceptions, or the bitmap cache, \
+    leaves the recent computers and Default.rdp unchanged, and still lists the recent computers.\n\
+    /prompt asks for credentials even when some are saved for the computer.\n\
     /engine picks the control that draws the session for this run: the IronRDP control built into this program, or mstscax.dll from Windows.";
 
 impl Command {
@@ -166,8 +169,7 @@ impl Command {
                             .ok_or(UsageError::Value("The /engine switch accepts ironrdp or mstscax."))?,
                     );
                 }
-                // The sign-in prompt is always shown, which is all /prompt asks for.
-                "prompt" => {}
+                "prompt" => command.prompt = true,
                 other if UNSUPPORTED_FLAGS.contains(&other) => command.unsupported.push(format!("/{other}")),
                 other if UNSUPPORTED_VALUES.contains(&other) => {
                     value("An unsupported switch needs a value.")?;

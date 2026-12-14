@@ -231,20 +231,22 @@ impl ServerAuthentication {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GatewayUsage {
     /// Never use a gateway.
-    Never,
+    ///
+    /// Holds the file's `gatewayusagemethod`, which is 0 or a mode the client does not support, such as stock `Default.rdp`'s 4, so saving writes it back unchanged.
+    Never(i32),
     /// Always use the gateway named in the profile.
     Always,
 }
 
 impl GatewayUsage {
     fn from_value(value: i32) -> Self {
-        // 1 always uses the gateway; every other value, including the unsupported "default settings", uses none.
-        if value == 1 { Self::Always } else { Self::Never }
+        // 1 always uses the gateway; every other value, including the unsupported automatic modes, uses none.
+        if value == 1 { Self::Always } else { Self::Never(value) }
     }
 
     pub(crate) fn value(self) -> i32 {
         match self {
-            Self::Never => 0,
+            Self::Never(value) => value,
             Self::Always => 1,
         }
     }
@@ -278,6 +280,8 @@ pub(crate) struct Profile {
     pub(crate) server_authentication: ServerAuthentication,
     pub(crate) gateway_usage: GatewayUsage,
     pub(crate) gateway_host: String,
+    /// Whether to ask for credentials even when some are saved, which the dialog calls "Always ask for credentials".
+    pub(crate) always_prompt: bool,
     pub(crate) unmodeled: PropertySet,
 }
 
@@ -312,8 +316,9 @@ impl Default for Profile {
             persistent_cache: true,
             auto_reconnect: true,
             server_authentication: ServerAuthentication::Warn,
-            gateway_usage: GatewayUsage::Never,
+            gateway_usage: GatewayUsage::Never(0),
             gateway_host: String::new(),
+            always_prompt: false,
             unmodeled: PropertySet::new(),
         }
     }
@@ -384,6 +389,7 @@ impl Profile {
                 .unwrap_or(default.server_authentication),
             gateway_usage: number("gatewayusagemethod").map_or(default.gateway_usage, GatewayUsage::from_value),
             gateway_host: text("gatewayhostname").unwrap_or_default(),
+            always_prompt: flag("prompt for credentials", default.always_prompt),
             unmodeled,
         }
     }
@@ -421,6 +427,7 @@ impl Profile {
         properties.insert("authentication level", self.server_authentication.level());
         properties.insert("gatewayusagemethod", self.gateway_usage.value());
         properties.insert("gatewayhostname", self.gateway_host.as_str());
+        properties.insert("prompt for credentials", self.always_prompt);
         properties
     }
 
@@ -442,6 +449,20 @@ impl Profile {
     /// Applies what public mode overrides, whatever a file or the dialog asked for.
     pub(crate) fn restrict_for_public_mode(&mut self) {
         self.persistent_cache = false;
+    }
+
+    /// Whether the remote desktop follows the window size, which the `.rdp` key `dynamic resolution` turns off with 0.
+    ///
+    /// The dialog does not edit the key, so it stays among the unmodelled keys and a file keeps it.
+    pub(crate) fn dynamic_resolution(&self) -> bool {
+        self.unmodeled.get::<i32>("dynamic resolution") != Some(0)
+    }
+
+    /// Whether the remote desktop is scaled to the window, which the `.rdp` key `smart sizing` turns on with a value other than 0.
+    ///
+    /// The dialog does not edit the key, so it stays among the unmodelled keys and a file keeps it.
+    pub(crate) fn smart_sizing(&self) -> bool {
+        self.unmodeled.get::<i32>("smart sizing").is_some_and(|value| value != 0)
     }
 
     /// The desktop size to request in a window of `width` by `height` pixels, kept inside the limits the protocol allows.
@@ -547,6 +568,7 @@ const MODELED_KEYS: &[&str] = &[
     "authentication level",
     "gatewayusagemethod",
     "gatewayhostname",
+    "prompt for credentials",
 ];
 
 #[cfg(test)]
@@ -556,7 +578,6 @@ mod tests {
     fn customised() -> Profile {
         let mut unmodeled = PropertySet::new();
         unmodeled.insert("winposstr", "0,3,0,0,800,600");
-        unmodeled.insert("prompt for credentials", 1);
         Profile {
             address: "host.example:3390".to_owned(),
             user_name: "CONTOSO\\alice".to_owned(),
@@ -581,6 +602,7 @@ mod tests {
             server_authentication: ServerAuthentication::Refuse,
             gateway_usage: GatewayUsage::Always,
             gateway_host: "gw.example".to_owned(),
+            always_prompt: true,
             unmodeled,
         }
     }
@@ -638,6 +660,14 @@ mod tests {
     }
 
     #[test]
+    fn prompt_for_credentials_is_the_always_ask_box() {
+        // oracle: stock mstsc as probed: a file with "prompt for credentials:i:1" opens with "Always ask for credentials" checked.
+        let parsed = ironrdp_rdpfile::parse("full address:s:host.example\nprompt for credentials:i:1\n");
+        assert!(Profile::from_properties(&parsed.properties).always_prompt);
+        assert!(!Profile::from_properties(&PropertySet::new()).always_prompt);
+    }
+
+    #[test]
     fn network_autodetect_selects_the_detect_connection_type() {
         let mut properties = PropertySet::new();
         properties.insert("connection type", 2);
@@ -656,6 +686,32 @@ mod tests {
             0x07 | PERF_ENABLE_DESKTOP_COMPOSITION
         );
         assert_eq!(Experience::preset(ConnectionType::Lan).performance_flags(), 0x180);
+    }
+
+    #[test]
+    fn dynamic_resolution_is_on_unless_the_file_turns_it_off() {
+        // oracle: Microsoft's RDP file reference: `dynamic resolution` 1 (default) updates the session size, 0 keeps it static.
+        assert!(Profile::default().dynamic_resolution());
+        let mut properties = PropertySet::new();
+        properties.insert("dynamic resolution", 0);
+        let profile = Profile::from_properties(&properties);
+        assert!(!profile.dynamic_resolution());
+        assert_eq!(profile.to_properties().get::<i32>("dynamic resolution"), Some(0));
+        properties.insert("dynamic resolution", 1);
+        assert!(Profile::from_properties(&properties).dynamic_resolution());
+    }
+
+    #[test]
+    fn smart_sizing_is_off_unless_the_file_turns_it_on() {
+        // oracle: Microsoft's RDP file reference: `smart sizing` 0 (default) keeps the desktop unscaled, 1 scales it to the window.
+        assert!(!Profile::default().smart_sizing());
+        let mut properties = PropertySet::new();
+        properties.insert("smart sizing", 1);
+        let profile = Profile::from_properties(&properties);
+        assert!(profile.smart_sizing());
+        assert_eq!(profile.to_properties().get::<i32>("smart sizing"), Some(1));
+        properties.insert("smart sizing", 0);
+        assert!(!Profile::from_properties(&properties).smart_sizing());
     }
 
     #[test]

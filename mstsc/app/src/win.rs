@@ -22,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_MINIMIZE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_ACTIVATE,
     WM_CAPTURECHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY,
-    WM_SETICON, WM_SYSCOMMAND, WM_TIMER, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_SETFOCUS, WM_SETICON, WM_SYSCOMMAND, WM_TIMER, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows_core::{HSTRING, PCWSTR, Result};
 
@@ -34,6 +34,7 @@ const SUBCLASS_ID: usize = 1;
 const ICON_SUBCLASS_ID: usize = 2;
 const TIMER_ID: usize = 1;
 const BAR_SUBCLASS_ID: usize = 3;
+const RESIZE_TIMER_ID: usize = 2;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum BarInput {
@@ -96,7 +97,9 @@ impl Command {
 pub(crate) enum Message {
     Command(Command),
     Tick,
-    /// The window became the active window.
+    /// The window size has stayed unchanged long enough for the remote desktop to follow it.
+    ResizeSettled,
+    /// The window became active or received keyboard focus.
     Activated,
 }
 
@@ -116,7 +119,7 @@ thread_local! {
     static ICONS: RefCell<Vec<((i32, i32), HICON)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Routes the window's system menu commands and timer ticks to `handler`, which runs on the window's thread.
+/// Routes system menu commands, focus changes and timer ticks to `handler` on the window's thread.
 pub(crate) fn install(window: HWND, handler: fn(Message)) -> Result<()> {
     HANDLER.set(Some(handler));
     // SAFETY: `subclass` matches the subclass procedure signature, and the window belongs to this thread.
@@ -134,6 +137,12 @@ unsafe extern "system" fn subclass(
     let report = match message {
         WM_SYSCOMMAND => Command::from_id(wparam.0 & COMMAND_MASK).map(Message::Command),
         WM_TIMER if wparam.0 == TIMER_ID => Some(Message::Tick),
+        WM_TIMER if wparam.0 == RESIZE_TIMER_ID => {
+            // The timer is one-shot: each size change arms it again.
+            // SAFETY: the timer belongs to this live window.
+            let _ = unsafe { KillTimer(Some(window), RESIZE_TIMER_ID) };
+            Some(Message::ResizeSettled)
+        }
         _ => None,
     };
     if let Some(report) = report {
@@ -142,7 +151,7 @@ unsafe extern "system" fn subclass(
         }
         return LRESULT(0);
     }
-    if message == WM_ACTIVATE && wparam.0 & ACTIVATION_STATE_MASK != WA_INACTIVE {
+    if message == WM_SETFOCUS || (message == WM_ACTIVATE && wparam.0 & ACTIVATION_STATE_MASK != WA_INACTIVE) {
         // SAFETY: the arguments are the ones this procedure received.
         let result = unsafe { DefSubclassProc(window, message, wparam, lparam) };
         // The default handling restores the previous focus, so the application takes over only afterwards.
@@ -202,6 +211,21 @@ pub(crate) fn start_timer(window: HWND, milliseconds: u32) -> Result<()> {
 pub(crate) fn stop_timer(window: HWND) -> Result<()> {
     // SAFETY: the window is live.
     unsafe { KillTimer(Some(window), TIMER_ID) }
+}
+
+/// Starts the one-shot timer that reports [`Message::ResizeSettled`] after `milliseconds`, restarting it if it is running.
+pub(crate) fn arm_resize_timer(window: HWND, milliseconds: u32) -> Result<()> {
+    // SAFETY: the window is live and a null procedure makes the system post `WM_TIMER`; an existing timer is replaced.
+    if unsafe { SetTimer(Some(window), RESIZE_TIMER_ID, milliseconds, None) } == 0 {
+        return Err(windows_core::Error::from_thread());
+    }
+    Ok(())
+}
+
+/// Cancels the timer that [`arm_resize_timer`] started, if it is running.
+pub(crate) fn stop_resize_timer(window: HWND) {
+    // SAFETY: the window is live; a timer that is not running makes the call fail harmlessly.
+    let _ = unsafe { KillTimer(Some(window), RESIZE_TIMER_ID) };
 }
 
 /// Gives the frameless bar popup semantics rather than the minimum height of an overlapped window.
@@ -750,12 +774,17 @@ pub(crate) fn client_rect(window: HWND) -> Result<RECT> {
 
 /// How many physical pixels a device-independent pixel covers on `window`'s monitor.
 pub(crate) fn scale_of(window: HWND) -> Result<f64> {
+    dpi_of(window).map(|dpi| f64::from(dpi) / 96.0)
+}
+
+/// The dots per inch of `window`'s monitor.
+pub(crate) fn dpi_of(window: HWND) -> Result<u32> {
     // SAFETY: querying the DPI of a live window has no preconditions.
     let dpi = unsafe { GetDpiForWindow(window) };
     if dpi == 0 {
         return Err(E_INVALIDARG.into());
     }
-    Ok(f64::from(dpi) / 96.0)
+    Ok(dpi)
 }
 
 #[cfg(test)]
@@ -777,6 +806,49 @@ mod tests {
         let kind = WPARAM(usize::try_from(kind).expect("icon kinds are small"));
         // SAFETY: the window is live; asking for its icon has no other precondition.
         unsafe { SendMessageW(window, WM_GETICON, Some(kind), None) }.0
+    }
+
+    #[test]
+    fn frame_focus_requests_the_control_without_reactivation() {
+        use windows::Win32::UI::WindowsAndMessaging::{HWND_MESSAGE, WINDOW_STYLE};
+
+        // oracle: reference Windows mstscax returns typing to the session after Escape leaves its bar.
+        thread_local! {
+            static REQUESTS: Cell<u32> = const { Cell::new(0) };
+        }
+        // SAFETY: STATIC is a system class, and the message-only window is never shown or focused.
+        let window = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!("Focus test"),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("message-only test window");
+        install(window, |message| {
+            if message == Message::Activated {
+                REQUESTS.set(REQUESTS.get() + 1);
+            }
+        })
+        .expect("install the host message handler");
+
+        // SAFETY: the window belongs to this thread, and the message carries no pointers.
+        unsafe { SendMessageW(window, WM_SETFOCUS, None, None) };
+        let requests = REQUESTS.get();
+        // SAFETY: the window belongs to this thread and is not used afterwards.
+        unsafe { DestroyWindow(window) }.expect("destroy the test window");
+        HANDLER.set(None);
+
+        assert_eq!(requests, 1, "frame focus must hand keyboard input back to the control");
     }
 
     #[test]

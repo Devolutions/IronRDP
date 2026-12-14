@@ -7,7 +7,7 @@
 use core::ffi::c_void;
 use core::ptr;
 
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{E_FAIL, HWND, RECT};
 use windows::Win32::System::Com::{IConnectionPoint, IConnectionPointContainer, IDispatch};
 use windows::Win32::System::Ole::{
     IOleClientSite, IOleInPlaceActiveObject, IOleInPlaceObject, IOleObject, OLECLOSE_NOSAVE, OLEIVERB_INPLACEACTIVATE,
@@ -22,6 +22,7 @@ use crate::events::{Event, EventSink, IMsTscAxEvents};
 use crate::holder::Holder;
 use crate::profile::{ConnectionType, GatewayUsage, Profile, split_server_address};
 use crate::reasons;
+use crate::resize::Layout;
 use crate::site::Site;
 
 /// `IMsTscNonScriptable`, which takes the password through its vtable only.
@@ -32,6 +33,14 @@ const IID_NON_SCRIPTABLE5: GUID = GUID::from_u128(0x4F69_96D5_D7B1_412C_B0FF_063
 
 /// `IMsRdpExtendedSettings`, which accepts named settings.
 const IID_EXTENDED_SETTINGS: GUID = GUID::from_u128(0x302D_8188_0052_4807_806A_362B_628F_9AC5);
+
+/// `IMsRdpClient9`, whose `UpdateSessionDisplaySettings` the IronRDP control's automation name lookup resolves to the two-argument `IRemoteDesktopClient` member instead.
+const IID_CLIENT9: GUID = GUID::from_u128(0x2890_4001_04B6_436C_A55B_0AF1_A088_3DC9);
+
+/// Vtable slot of `IMsRdpClient9::UpdateSessionDisplaySettings`: `IUnknown`, `IDispatch`, and `IMsTscAx` through `IMsRdpClient8` take 67 slots, then come `get_TransportSettings4` and `SyncSessionDisplaySettings`.
+// UNTESTED: a wrong slot calls another member of both controls with seven integers, which can crash or silently do nothing.
+// Only a live session checks it; after changing it, run the private-desktop resize fixture with both controls and see the server receive the layout.
+const SLOT_UPDATE_SESSION_DISPLAY_SETTINGS: usize = 69;
 
 /// Vtable slots: `IUnknown`, then `IMsTscNonScriptable` through `IMsRdpClientNonScriptable4` (10 + 2 + 2 + 20 + 16 methods).
 const SLOT_PUT_USE_MULTIMON: usize = 53;
@@ -51,6 +60,8 @@ pub(crate) struct Ending {
     pub(crate) requested: bool,
     /// The control closed the session because the local user asked it to, without the shell being involved.
     pub(crate) local: bool,
+    /// The remote computer was never reached, so no credentials were sent to it.
+    pub(crate) unreached: bool,
     pub(crate) text: String,
 }
 
@@ -130,14 +141,16 @@ impl Control {
 
     /// Applies the profile and the credentials, which the control accepts only while disconnected.
     ///
-    /// Settings the connection cannot work without fail the call.
+    /// Settings the connection cannot work without fail the call, and so does public mode, which must hold for the control's own records.
     /// Every other setting the control refuses is returned as a note, so the shell can say what was not applied.
     pub(crate) fn configure(
         &self,
         profile: &Profile,
         credentials: &Credentials,
         desktop_size: (i32, i32),
+        scale: Option<(u32, u32)>,
         smart_sizing: bool,
+        public: bool,
     ) -> Result<Vec<String>> {
         let control = &self.automation;
         // Both controls take the port apart from the host, as `mstsc` does.
@@ -160,6 +173,14 @@ impl Control {
         }
         // The shell owns the full-screen transition: the control only asks for it.
         advanced.put("ContainerHandledFullScreen", 1i32)?;
+        if public {
+            // Both controls then neither read nor write user name hints, certificate exceptions, or saved credentials.
+            advanced.put("PublicMode", true)?;
+            let applied = advanced.get("PublicMode").and_then(|value| bool::try_from(&value))?;
+            if !applied {
+                return Err(Error::new(E_FAIL, "the control did not turn on public mode"));
+            }
+        }
 
         let mut notes = Vec::new();
         let mut note = |result: Result<()>| {
@@ -210,10 +231,15 @@ impl Control {
         }
 
         // The control shares the device location by default, which the dialog has no control for, so it is switched off here.
-        note(self.put_extended("EnableLocationRedirection", false));
+        note(self.put_extended("EnableLocationRedirection", VARIANT::from(false)));
         if self.engine.needs_failure_opt_in() {
             // The shell reports every disconnect itself, so the control must not show a second failure dialog.
-            note(self.put_extended("IronRdpHostReportsFailures", true));
+            note(self.put_extended("IronRdpHostReportsFailures", VARIANT::from(true)));
+        }
+        if let Some((desktop_scale, device_scale)) = scale {
+            // The session starts at the scale its later size changes keep.
+            note(self.put_extended("DesktopScaleFactor", VARIANT::from(desktop_scale)));
+            note(self.put_extended("DeviceScaleFactor", VARIANT::from(device_scale)));
         }
         note(self.put_multimon(profile.use_multimon));
         Ok(notes)
@@ -262,6 +288,25 @@ impl Control {
     /// Scales the remote desktop to the window (`true`) or shows it at its own size.
     pub(crate) fn set_smart_sizing(&self, enabled: bool) -> Result<()> {
         self.automation.object("AdvancedSettings")?.put("SmartSizing", enabled)
+    }
+
+    /// Asks the connected session for a desktop of `layout`, through `IMsRdpClient9::UpdateSessionDisplaySettings`, without reconnecting.
+    ///
+    /// The physical size and orientation are left unspecified, as `msrdc.exe` leaves them for a single monitor.
+    pub(crate) fn update_display(&self, layout: Layout) -> Result<()> {
+        let client = VtableInterface::new(&self.client, &IID_CLIENT9)?;
+        client.call_u32s(
+            SLOT_UPDATE_SESSION_DISPLAY_SETTINGS,
+            [
+                layout.width,
+                layout.height,
+                0, /* PhysicalWidth */
+                0, /* PhysicalHeight */
+                0, /* Orientation */
+                layout.desktop_scale,
+                layout.device_scale,
+            ],
+        )
     }
 
     /// Records that the session is full screen, which the control needs to show its connection bar.
@@ -320,12 +365,13 @@ impl Control {
         Ending {
             requested: reasons::is_requested(reason, known),
             local: reasons::is_local_close(reason, known),
+            unreached: reasons::is_unreached(reason),
             text: paragraphs.join("\n\n"),
         }
     }
 
     /// Sets a setting that the control accepts by name only.
-    fn put_extended(&self, name: &str, value: bool) -> Result<()> {
+    fn put_extended(&self, name: &str, value: VARIANT) -> Result<()> {
         let settings = VtableInterface::new(&self.client, &IID_EXTENDED_SETTINGS)?;
         settings.put_property(SLOT_FIRST_METHOD, name, value)
     }
@@ -428,14 +474,23 @@ impl VtableInterface {
         unsafe { method(self.0.as_raw(), text.as_ptr()) }.ok()
     }
 
-    fn put_property(&self, slot: usize, name: &str, value: bool) -> Result<()> {
+    fn put_property(&self, slot: usize, name: &str, value: VARIANT) -> Result<()> {
         type Method = unsafe extern "system" fn(*mut c_void, *const u16, *mut VARIANT) -> HRESULT;
         // SAFETY: the slot holds the method with this signature, as the caller's slot constants state.
         let method = unsafe { self.entry(slot).cast::<Method>().read() };
         let name = BSTR::from(name);
-        let mut value = VARIANT::from(value);
+        let mut value = value;
         // SAFETY: the object, the name and the variant are valid for the call.
         unsafe { method(self.0.as_raw(), name.as_ptr(), &mut value) }.ok()
+    }
+
+    fn call_u32s(&self, slot: usize, arguments: [u32; 7]) -> Result<()> {
+        type Method = unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32, u32, u32, u32) -> HRESULT;
+        // SAFETY: the slot holds the method with this signature, as the caller's slot constants state.
+        let method = unsafe { self.entry(slot).cast::<Method>().read() };
+        let [a, b, c, d, e, f, g] = arguments;
+        // SAFETY: the object is valid and the arguments are plain integers.
+        unsafe { method(self.0.as_raw(), a, b, c, d, e, f, g) }.ok()
     }
 }
 

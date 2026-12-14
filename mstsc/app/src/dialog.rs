@@ -5,9 +5,9 @@
 use std::rc::Rc;
 
 use rustolonia::{
-    Border, Button, Canvas, CheckBox, ComboBox, ComboBoxItem, ControlTappedEventArgs, El, FontWeight,
-    HorizontalAlignment, Show, Signal, Slider, Style, TextAlignment, TextBlock, TextBox, TextWrapping, TickPlacement,
-    VerticalAlignment, color,
+    Border, Button, Canvas, CheckBox, ComboBox, ComboBoxItem, El, FontWeight, HorizontalAlignment, Key, KeyModifiers,
+    NavigationMethod, NodeRef, Show, Signal, Slider, Style, TextAlignment, TextBlock, TextBox, TextWrapping,
+    TickPlacement, VerticalAlignment, WrapPanel, color,
 };
 
 use crate::art;
@@ -94,6 +94,10 @@ pub(crate) fn view(shell: &Rc<Shell>) -> El<Canvas> {
     ];
 
     let mut root = Canvas::el()
+        .on_loaded({
+            let shell = Rc::clone(shell);
+            move |_| shell.focus_address()
+        })
         .width(WIDTH)
         .height(height)
         .background(color!("#F0F0F0"))
@@ -169,7 +173,12 @@ pub(crate) fn banner() -> El<Canvas> {
 fn collapsed_form(shell: &Rc<Shell>) -> El<Canvas> {
     let form = &shell.form;
     let user_name = form.user_name;
+    let saved = form.saved_account;
+    let always = form.always_prompt;
     let shown_name = shell.scope.memo(move || {
+        if let Some(account) = saved.get().filter(|_| !always.get()) {
+            return account;
+        }
         let name = user_name.get();
         if name.trim().is_empty() {
             "None specified".to_owned()
@@ -190,7 +199,7 @@ fn collapsed_form(shell: &Rc<Shell>) -> El<Canvas> {
                 .canvas_left(85.0)
                 .canvas_top(110.5),
         )
-        .child(text("Credentials are requested when you connect.", 11.0, 134.0))
+        .child(credentials_notice(shell, 410.0).canvas_left(11.0).canvas_top(134.0))
 }
 
 fn address_box(shell: &Rc<Shell>, x: f64, y: f64, width: f64) -> El<ComboBox> {
@@ -205,15 +214,103 @@ fn address_box(shell: &Rc<Shell>, x: f64, y: f64, width: f64) -> El<ComboBox> {
         .min_height(22.0)
         .padding((6.0, 0.0, 0.0, 0.0))
         .canvas_left(x)
-        .canvas_top(y);
+        .canvas_top(y)
+        // The credentials section follows the computer as it is typed or picked, as in `mstsc`.
+        .on_key_up({
+            let shell = Rc::clone(shell);
+            move |_| shell.refresh_saved_later()
+        })
+        .on_selection_changed({
+            let shell = Rc::clone(shell);
+            move |_| shell.refresh_saved_later()
+        })
+        .on_drop_down_closed({
+            let shell = Rc::clone(shell);
+            move |_| shell.refresh_saved_later()
+        })
+        .on_lost_focus({
+            let shell = Rc::clone(shell);
+            move |_| shell.refresh_saved_later()
+        });
     for recent in shell.recent.get_untracked() {
         combo = combo.item(ComboBoxItem::el().content(recent));
     }
     combo
 }
 
+/// What the dialog says about the credentials for the computer it shows.
+///
+/// Saved credentials come with links that edit or delete them, as in `mstsc`.
+fn credentials_notice(shell: &Rc<Shell>, width: f64) -> El<Border> {
+    let saved = shell.form.saved_account;
+    let always = shell.form.always_prompt;
+    let using_saved = shell.scope.memo(move || saved.with(Option::is_some) && !always.get());
+    let asking = shell.scope.memo(move || {
+        if saved.with(Option::is_some) {
+            "You will be asked for credentials when you connect. To use saved credentials, clear the following check box."
+        } else {
+            "You will be asked for credentials when you connect."
+        }
+        .to_owned()
+    });
+    let links = Rc::clone(shell);
+    Show::when_else(
+        using_saved,
+        move || {
+            let mut panel = WrapPanel::el().width(width);
+            for word in "Saved credentials will be used to connect to this computer.  You can".split_whitespace() {
+                panel = panel.child(word_block(word));
+            }
+            let edit = Rc::clone(&links);
+            let delete = Rc::clone(&links);
+            panel
+                .child(link("edit", move || edit.edit_saved()))
+                .child(word_block("or"))
+                .child(link("delete", move || delete.delete_saved()))
+                .child(word_block("these"))
+                .child(word_block("credentials."))
+        },
+        move || {
+            TextBlock::el()
+                .text(asking)
+                .font_size(12.0)
+                .width(width)
+                .text_wrapping(TextWrapping::Wrap)
+        },
+    )
+}
+
+/// One word of a sentence laid out in a `WrapPanel`, followed by the width of a space.
+fn word_block(word: &str) -> El<TextBlock> {
+    TextBlock::el()
+        .text(String::from(word))
+        .font_size(12.0)
+        .margin((0.0, 0.0, 3.5, 0.0))
+}
+
+/// A link inside a sentence, which the keyboard reaches as it reaches a button.
+fn link(content: &str, action: impl Fn() + 'static) -> El<Button> {
+    Button::el()
+        .content(
+            TextBlock::el()
+                .text(String::from(content))
+                .font_size(12.0)
+                .foreground(color!("#0066CC"))
+                .text_decorations("Underline"),
+        )
+        .padding(0.0)
+        .min_width(0.0)
+        .min_height(0.0)
+        .border_thickness(0.0)
+        .background(color!("#00000000"))
+        .cursor("Hand")
+        .margin((0.0, 0.0, 3.5, 0.0))
+        .on_click(move |_| action())
+}
+
 fn tabs(shell: &Rc<Shell>) -> El<Canvas> {
     let tab = shell.form.tab;
+    let headers: [NodeRef<Button>; TABS.len()] = core::array::from_fn(|_| shell.scope.node_ref());
     let mut strip = Canvas::el().width(WIDTH).height(EXPANDED_HEIGHT);
     strip = strip.child(
         Border::el()
@@ -240,7 +337,12 @@ fn tabs(shell: &Rc<Shell>) -> El<Canvas> {
             }
         });
         strip = strip.child(
-            Border::el()
+            Button::el()
+                .node_ref(headers[usize::try_from(index).expect("tab index")])
+                .focusable(selected)
+                .padding(0.0)
+                .min_width(0.0)
+                .min_height(0.0)
                 .canvas_left(x)
                 .canvas_top(top)
                 .width(width)
@@ -248,11 +350,41 @@ fn tabs(shell: &Rc<Shell>) -> El<Canvas> {
                 .background(fill)
                 .border_brush(color!("#E5E5E5"))
                 .border_thickness((1.0, 1.0, 1.0, 0.0))
-                .on_tapped({
+                .on_click({
                     let shell = Rc::clone(shell);
                     move |_| shell.select_tab(index)
                 })
-                .child(
+                .on_key_down({
+                    let shell = Rc::clone(shell);
+                    move |args| {
+                        let count = i32::try_from(TABS.len()).expect("tab count");
+                        let next = match args.key {
+                            Key::Left => (tab.get_untracked() - 1).rem_euclid(count),
+                            Key::Right => (tab.get_untracked() + 1).rem_euclid(count),
+                            Key::Home => 0,
+                            Key::End => count - 1,
+                            _ => return Ok(()),
+                        };
+                        args.handled = true;
+                        shell.select_tab(next);
+                        shell.scope.spawn_local(async move {
+                            let header = headers[usize::try_from(next).expect("tab index")]
+                                .get()
+                                .ok_or_else(|| rustolonia::Error::InvalidValue("tab header is not ready".into()))?;
+                            if header.focus_with_navigation_method_and_key_modifiers(
+                                NavigationMethod::Directional,
+                                KeyModifiers::NONE,
+                            )? {
+                                Ok(())
+                            } else {
+                                Err(rustolonia::Error::InvalidValue(
+                                    "tab header refused keyboard focus".into(),
+                                ))
+                            }
+                        })
+                    }
+                })
+                .content(
                     TextBlock::el()
                         .text(*label)
                         .font_size(12.0)
@@ -273,10 +405,6 @@ fn tab_width(label: &str) -> f64 {
 
 fn bottom_row(shell: &Rc<Shell>, top: rustolonia::Memo<f64>) -> El<Canvas> {
     let expanded = shell.form.expanded;
-    let toggle = |shell: &Rc<Shell>| {
-        let shell = Rc::clone(shell);
-        move |_: &mut ControlTappedEventArgs| shell.toggle_options()
-    };
     let label = shell
         .scope
         .memo(move || if expanded.get() { "Hide Options" } else { "Show Options" }.to_owned());
@@ -286,16 +414,35 @@ fn bottom_row(shell: &Rc<Shell>, top: rustolonia::Memo<f64>) -> El<Canvas> {
         .canvas_top(top)
         .width(WIDTH)
         .height(31.0)
-        .child(chevron.canvas_left(8.0).canvas_top(4.0).on_tapped(toggle(shell)))
         .child(
-            TextBlock::el()
-                .text(label)
-                .font_size(12.0)
-                .canvas_left(30.0)
-                .canvas_top(4.0)
-                .on_tapped(toggle(shell)),
+            Button::el()
+                .canvas_left(4.0)
+                .canvas_top(0.0)
+                .width(124.0)
+                .height(24.0)
+                .min_height(0.0)
+                .padding(0.0)
+                .border_thickness(0.0)
+                .background(color!("#F0F0F0"))
+                .content(
+                    Canvas::el()
+                        .width(116.0)
+                        .height(22.0)
+                        .child(chevron.canvas_left(0.0).canvas_top(3.0))
+                        .child(
+                            TextBlock::el()
+                                .text(label)
+                                .font_size(12.0)
+                                .canvas_left(22.0)
+                                .canvas_top(3.0),
+                        ),
+                )
+                .on_click({
+                    let shell = Rc::clone(shell);
+                    move |_| shell.toggle_options()
+                }),
         )
-        .child(push("Connect", 257.0, 0.0, 78.0).on_click({
+        .child(push("Connect", 257.0, 0.0, 78.0).is_default(true).on_click({
             let shell = Rc::clone(shell);
             move |_| shell.connect()
         }))
@@ -307,6 +454,14 @@ fn bottom_row(shell: &Rc<Shell>, top: rustolonia::Memo<f64>) -> El<Canvas> {
 
 fn general_page(shell: &Rc<Shell>) -> El<Canvas> {
     let form = &shell.form;
+    let saved = form.saved_account;
+    let always = form.always_prompt;
+    let allow_saving = form.allow_saving;
+    let user_name = form.user_name;
+    let has_saved = shell.scope.memo(move || saved.with(Option::is_some));
+    let using_saved = shell.scope.memo(move || saved.with(Option::is_some) && !always.get());
+    let saved_name = shell.scope.memo(move || saved.get().unwrap_or_default());
+    let saving_blocked = shell.public.then_some("Public mode does not save credentials.");
     Canvas::el()
         .width(WIDTH)
         .height(EXPANDED_HEIGHT)
@@ -317,18 +472,37 @@ fn general_page(shell: &Rc<Shell>) -> El<Canvas> {
         .child(address_box(shell, 154.0, 142.0, 232.0))
         .child(text("User name:", 78.0, 178.0))
         .child(
-            TextBox::el()
-                .text(form.user_name.two_way())
-                .width(232.0)
-                .height(22.0)
-                .min_height(22.0)
-                .padding((5.0, 2.0, 5.0, 2.0))
-                .vertical_content_alignment(VerticalAlignment::Center)
-                .canvas_left(154.0)
-                .canvas_top(175.0),
+            Show::when_else(
+                using_saved,
+                // The saved credentials name the account, so it cannot be changed here.
+                move || user_box().text(saved_name).enabled(false),
+                move || user_box().text(user_name.two_way()),
+            )
+            .canvas_left(154.0)
+            .canvas_top(175.0),
         )
-        .child(text("Credentials are requested when you connect.", 78.0, 207.0))
-        .child(unsupported_check("Allow me to save credentials", 78.0, 234.0))
+        .child(credentials_notice(shell, 320.0).canvas_left(78.0).canvas_top(204.0))
+        .child(
+            Show::when_else(
+                has_saved,
+                move || {
+                    CheckBox::el()
+                        .content("Always ask for credentials")
+                        .checked(always.two_way())
+                },
+                move || {
+                    let check = CheckBox::el()
+                        .content("Allow me to save credentials")
+                        .checked(allow_saving.two_way());
+                    match saving_blocked {
+                        Some(reason) => check.enabled(false).tool_tip_tip(reason),
+                        None => check,
+                    }
+                },
+            )
+            .canvas_left(78.0)
+            .canvas_top(246.0),
+        )
         .child(frame("Connection settings", 13.0, 290.0, 400.0, 77.0))
         .child(art::folder(28.0).canvas_left(29.0).canvas_top(303.0))
         .child(wrapped(
@@ -563,6 +737,15 @@ pub(crate) fn text(content: &str, x: f64, y: f64) -> El<TextBlock> {
 
 pub(crate) fn wrapped(content: &str, x: f64, y: f64, width: f64) -> El<TextBlock> {
     text(content, x, y).width(width).text_wrapping(TextWrapping::Wrap)
+}
+
+fn user_box() -> El<TextBox> {
+    TextBox::el()
+        .width(232.0)
+        .height(22.0)
+        .min_height(22.0)
+        .padding((5.0, 2.0, 5.0, 2.0))
+        .vertical_content_alignment(VerticalAlignment::Center)
 }
 
 pub(crate) fn check(content: &str, value: Signal<bool>, x: f64, y: f64) -> El<CheckBox> {

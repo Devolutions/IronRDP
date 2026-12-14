@@ -74,6 +74,11 @@ pub(crate) fn is_local_close(reason: i32, extended: Option<i32>) -> bool {
     reason == 1 || (reason == 0 && extended == Some(1))
 }
 
+/// Whether the codes mean the remote computer was never reached, so no credentials were sent to it.
+pub(crate) fn is_unreached(reason: i32) -> bool {
+    matches!(reason, 0x104 | 0x204 | 0x208 | 0x308 | 0x508 | 0x604 | 0x804)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,6 +126,18 @@ mod tests {
         assert!(!is_requested(0x904, Some(12)));
         assert!(!is_requested(0x807, Some(12)));
         assert!(!is_requested(0x1B07, Some(12)));
+    }
+
+    #[test]
+    fn only_failures_to_reach_the_computer_leave_saved_credentials_trusted() {
+        // oracle: spec IMsTscAxEvents::OnDisconnected reason codes
+        for unreached in [0x104, 0x204, 0x208, 0x308, 0x508, 0x604, 0x804] {
+            assert!(is_unreached(unreached), "{unreached:#x}");
+        }
+        // The IronRDP control reports a rejected CredSSP sign-in without a reason.
+        for reached in [0, 3, 0x108, 0x807, 0x904, 0x2107] {
+            assert!(!is_unreached(reached), "{reached:#x}");
+        }
     }
 
     #[test]

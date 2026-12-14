@@ -1,25 +1,28 @@
 //! The Rustolonia shell: the connection dialog, the connecting panel, and the session window that hosts the control.
 
 use core::cell::{Cell, RefCell};
-use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::collections::{HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 
 use rustolonia::{
-    AppScope, Border, ComboBox, ControlKeyDownEventArgs, El, Key, KeyModifiers, NodeRef, Show, Signal, Style,
-    ThemeVariant, UiSender, Window, WindowCloseReason, WindowClosingEventArgs, WindowState, color,
+    AppScope, Border, ComboBox, ControlKeyDownEventArgs, El, Key, KeyModifiers, NavigationMethod, NodeRef, Show,
+    Signal, Style, ThemeVariant, UiSender, Window, WindowCloseReason, WindowClosingEventArgs, WindowState, color,
 };
 use windows::Win32::Foundation::{E_HANDLE, HWND, RECT};
 
 use crate::activex::Control;
 use crate::bar::{self, Bar, Step};
 use crate::cli::{self, Start};
+use crate::credentials::Credentials;
 use crate::engine::Engine;
 use crate::events::{Event, NetworkStatus};
 use crate::form::Form;
-use crate::profile::Profile;
+use crate::profile::{self, Profile};
+use crate::resize::{self, Follower, Layout};
+use crate::saved::{self, Saved, SignIn};
 use crate::win::{self, Command, MenuItem, Message};
-use crate::{credentials, dialog, dialogs, files, session, store};
+use crate::{credentials, dialog, dialogs, files, session, store, tsc};
 
 pub(crate) const TITLE: &str = "Remote Desktop Connection";
 
@@ -44,31 +47,60 @@ struct Session {
     control: Control,
     generation: u64,
     address: String,
+    /// The computer the saved credentials belong to: the address without its port.
+    host: String,
+    /// What to remember once the server accepts the sign-in, taken by the first sign-in; `None` in public mode.
+    after_login: Option<AfterLogin>,
+    /// Whether the session signs in with saved credentials rather than ones typed for it.
+    used_saved: bool,
+    /// Whether the server has accepted the sign-in.
+    signed_in: bool,
     /// The desktop size requested from the server, in physical pixels.
     desktop: (i32, i32),
+    /// The remote desktop's current size, in physical pixels, which smart sizing fits into the window.
+    remote: (i32, i32),
     /// Whether the dialog asked for the whole screen.
     full_screen: bool,
     /// Whether the dialog asked for the connection bar in full screen mode.
     show_bar: bool,
     /// Whether the remote desktop is scaled to the window.
     smart_sizing: bool,
+    /// Whether the session spans every monitor.
+    multimon: bool,
+    /// What the session last asked for while its desktop follows the window; `None` when the size stays fixed.
+    follow: Option<Follower>,
     /// Settings the control refused, reported once the session is up.
     notes: Vec<String>,
     /// Errors the control reported before the session ended, kept to qualify the final disconnect message.
     errors: Vec<String>,
 }
 
+/// What a successful sign-in records, as `mstsc` does: the computer in the recent list, and the credentials if the user chose to save them.
+struct AfterLogin {
+    address: String,
+    host: String,
+    save: Option<Credentials>,
+}
+
 /// What an event changes in the window, decided while the session is borrowed and applied after it is released.
 enum Outcome {
     Nothing,
     Status(String),
-    Entered,
+    /// The server accepted the sign-in: the window shows the session if it is not shown yet, and what the sign-in records is written.
+    SignedIn {
+        enter: bool,
+        after: Option<AfterLogin>,
+    },
     FullScreen(bool),
     Minimize,
     /// The control waits to be told whether it may close, so the shell asks as it does for its own close button.
     ConfirmClose,
     ConnectionBar,
     NetworkStatus(NetworkStatus),
+    /// The remote desktop should take the window's size again.
+    Resync,
+    /// The control's placement in the window should be worked out again.
+    Relayout,
     Reconnecting {
         attempt: i32,
         maximum: i32,
@@ -90,8 +122,16 @@ pub(crate) struct Shell {
     pub(crate) connecting_to: Signal<String>,
     pub(crate) network: Signal<Option<NetworkStatus>>,
     pub(crate) profile_path: RefCell<Option<PathBuf>>,
-    /// Whether the computer is left out of the list of recent computers.
-    public: bool,
+    /// `Default.rdp` in the user's Documents folder when the dialog started from it, which closing the window and **Save** update.
+    pub(crate) default_path: Option<PathBuf>,
+    /// The `mstsc` settings in the current user's registry: the recent computers and the user name hints.
+    tsc: tsc::Registry,
+    /// Whether nothing is remembered: no recent computers, user name hints, saved credentials, certificate exceptions, bitmap cache, or default settings.
+    pub(crate) public: bool,
+    /// Whether `/prompt` asks for credentials even when some are saved.
+    force_prompt: bool,
+    /// Computers whose saved credentials ended a connection before the sign-in completed, so the next attempt asks instead, in lowercase.
+    failed_saved: RefCell<HashSet<String>>,
     session: RefCell<Option<Session>>,
     bar: RefCell<Option<Bar>>,
     /// Whether the timer that polls the pointer for the connection bar is running.
@@ -121,7 +161,17 @@ pub(crate) fn run(command: cli::Command) -> rustolonia::Result<()> {
         let command = &command;
         // The dialog is drawn in a fixed light palette, whatever the system theme is.
         scope.set_requested_theme_variant(ThemeVariant::Light)?;
-        let mut initial = initial_profile(command);
+        let (default_path, default_error) = match store::default_profile_path() {
+            Ok(path) => (Some(path), None),
+            Err(error) => (
+                None,
+                Some(format!(
+                    "The Documents folder could not be found, so the default settings are not used: {error}"
+                )),
+            ),
+        };
+        let mut initial = initial_profile(command, default_path.as_deref());
+        let default_path = default_path.filter(|_| initial.from_default);
         command.apply(&mut initial.profile);
         // A file that cannot be read leaves nothing worth connecting with.
         let start = if initial.readable {
@@ -129,7 +179,9 @@ pub(crate) fn run(command: cli::Command) -> rustolonia::Result<()> {
         } else {
             Start::Dialog
         };
-        let (recent, recent_error) = match store::load_recent() {
+        let registry = tsc::Registry::current_user();
+        // Public mode still shows the recent computers, as `mstsc` does, but never adds to them.
+        let (recent, recent_error) = match registry.recent() {
             Ok(recent) => (recent, None),
             Err(error) => (
                 Vec::new(),
@@ -137,9 +189,9 @@ pub(crate) fn run(command: cli::Command) -> rustolonia::Result<()> {
             ),
         };
         let (engine, engine_error) = initial_engine(command);
-        let messages = initial
-            .messages
+        let messages = default_error
             .into_iter()
+            .chain(initial.messages)
             .chain(recent_error)
             .chain(engine_error)
             .collect::<Vec<_>>();
@@ -157,7 +209,11 @@ pub(crate) fn run(command: cli::Command) -> rustolonia::Result<()> {
                 connecting_to: scope.signal(String::new()),
                 network: scope.signal(None),
                 profile_path: RefCell::new(initial.path),
+                default_path,
+                tsc: registry,
                 public: command.public,
+                force_prompt: command.prompt,
+                failed_saved: RefCell::new(HashSet::new()),
                 session: RefCell::new(None),
                 bar: RefCell::new(None),
                 bar_timer: Cell::new(false),
@@ -198,6 +254,7 @@ pub(crate) fn run(command: cli::Command) -> rustolonia::Result<()> {
         scope.mount_view(window)?;
         SHELL.with_borrow_mut(|slot| *slot = Some(Rc::clone(&shell)));
         shell.install_native();
+        shell.refresh_saved();
         for text in messages {
             dialogs::message(&shell, &text);
         }
@@ -226,6 +283,8 @@ struct Initial {
     messages: Vec<String>,
     /// Whether a file that was asked for was read, or none was asked for.
     readable: bool,
+    /// Whether the settings came from `Default.rdp`, or from the built-in defaults because there is none.
+    from_default: bool,
 }
 
 /// The control to host: the one the command line names, otherwise the saved choice, otherwise the linked IronRDP control.
@@ -257,7 +316,13 @@ fn initial_engine(command: &cli::Command) -> (Engine, Option<String>) {
     }
 }
 
-fn initial_profile(command: &cli::Command) -> Initial {
+/// The computer whose saved credentials apply to `address`: the address without its port, or `None` when there is no computer.
+fn credential_host(address: &str) -> Option<String> {
+    let host = profile::split_server_address(address).0;
+    (!host.is_empty()).then_some(host)
+}
+
+fn initial_profile(command: &cli::Command, default_path: Option<&Path>) -> Initial {
     if let Some(path) = command.source() {
         return match store::read_rdp(path) {
             Ok(loaded) => Initial {
@@ -265,27 +330,41 @@ fn initial_profile(command: &cli::Command) -> Initial {
                 profile: loaded.profile,
                 path: Some(path.clone()),
                 readable: true,
+                from_default: false,
             },
             Err(error) => Initial {
                 profile: Profile::default(),
                 path: None,
                 messages: vec![format!("{} could not be opened: {error}", path.display())],
                 readable: false,
+                from_default: false,
             },
         };
     }
-    match store::load_default() {
+    let Some(default_path) = default_path else {
+        return Initial {
+            profile: Profile::default(),
+            path: None,
+            messages: Vec::new(),
+            readable: true,
+            from_default: false,
+        };
+    };
+    match store::load_default(default_path) {
         Ok(loaded) => Initial {
             profile: loaded.profile,
             path: None,
             messages: Vec::new(),
             readable: true,
+            from_default: true,
         },
+        // The file that could not be read is left as it is rather than replaced with the built-in defaults.
         Err(error) => Initial {
             profile: Profile::default(),
             path: None,
             messages: vec![format!("The saved connection settings could not be read: {error}")],
             readable: true,
+            from_default: false,
         },
     }
 }
@@ -355,6 +434,26 @@ impl Shell {
         }
         self.form.expanded.set(expanded);
         self.size_dialog_window();
+        self.check("The computer field could not be focused", self.focus_address());
+    }
+
+    pub(crate) fn focus_address(self: &Rc<Self>) -> rustolonia::Result<()> {
+        let shell = Rc::clone(self);
+        self.scope.spawn_local(async move {
+            if shell.mode.get_untracked() != Mode::Dialog
+                || (shell.form.expanded.get_untracked() && shell.form.tab.get_untracked() != 0)
+            {
+                return Ok(());
+            }
+            let field = shell
+                .address_field
+                .get()
+                .ok_or_else(|| rustolonia::Error::InvalidValue("computer field is not ready".into()))?;
+            // An editable ComboBox redirects focus to its TextBox, so focusing the ComboBox returns false.
+            field
+                .focus_with_navigation_method_and_key_modifiers(NavigationMethod::Tab, KeyModifiers::NONE)
+                .map(|_| ())
+        })
     }
 
     /// Shows the tab at `index`, keeping the computer name typed on the tab it leaves.
@@ -419,26 +518,44 @@ impl Shell {
             dialogs::message(self, "The application window is not ready yet.");
             return;
         };
-        let credentials = match credentials::prompt(parent, &profile.address, &profile.user_name) {
-            Ok(Some(credentials)) => credentials,
-            Ok(None) => return,
-            Err(error) => {
-                dialogs::message(
-                    self,
-                    &format!("The sign-in window could not be shown: {}", error.message()),
-                );
-                return;
+        let host = profile::split_server_address(&profile.address).0;
+        let request = saved::Request {
+            public: self.public,
+            must_ask: self.force_prompt
+                || profile.always_prompt
+                || self.failed_saved.borrow().contains(&host.to_lowercase()),
+            allow_saving: self.form.allow_saving.get_untracked(),
+            user_name: &profile.user_name,
+        };
+        let plan = saved::sign_in(
+            &request,
+            || {
+                saved::read(&host).unwrap_or_else(|error| {
+                    dialogs::message(
+                        self,
+                        &format!("The saved credentials could not be read: {}", error.message()),
+                    );
+                    Saved::Nothing
+                })
+            },
+            || self.tsc.username_hint(&host).ok().flatten(),
+        );
+        let (credentials, remember, used_saved) = match plan {
+            SignIn::Saved(credentials) => (credentials, false, true),
+            SignIn::Ask { account, offer_saving } => {
+                match credentials::prompt(parent, &profile.address, &account, offer_saving) {
+                    Ok(Some(answer)) => (answer.credentials, answer.remember, false),
+                    Ok(None) => return,
+                    Err(error) => {
+                        dialogs::message(
+                            self,
+                            &format!("The sign-in window could not be shown: {}", error.message()),
+                        );
+                        return;
+                    }
+                }
             }
         };
-        if !self.public {
-            match store::remember(&profile.address) {
-                Ok(recent) => self.recent.set(recent),
-                Err(error) => dialogs::message(
-                    self,
-                    &format!("The list of recent computers could not be saved: {error}"),
-                ),
-            }
-        }
 
         let wanted = if profile.full_screen {
             win::primary_screen()
@@ -446,6 +563,10 @@ impl Shell {
             (profile.desktop_width, profile.desktop_height)
         };
         let desktop = Profile::desktop_size_for(wanted.0, wanted.1);
+        // The desktop follows a single window only; a session across several monitors keeps its layout.
+        let follows = profile.dynamic_resolution() && !profile.use_multimon;
+        let connected_layout = follows.then(|| Layout::new(desktop, win::dpi_of(parent).unwrap_or(96)));
+        let smart_sizing = profile.smart_sizing();
         let generation = self.generation.get() + 1;
         self.network.set(None);
         self.generation.set(generation);
@@ -457,7 +578,8 @@ impl Shell {
             let _ = sender.send((generation, event));
         })
         .and_then(|control| {
-            let notes = control.configure(&profile, &credentials, desktop, true)?;
+            let scale = connected_layout.map(|layout| (layout.desktop_scale, layout.device_scale));
+            let notes = control.configure(&profile, &credentials, desktop, scale, smart_sizing, self.public)?;
             control.activate()?;
             control.connect()?;
             Ok((control, notes))
@@ -467,14 +589,29 @@ impl Shell {
             Ok((control, notes)) => {
                 self.connecting_to.set(profile.address.clone());
                 self.status.set("Connecting".to_owned());
+                // UNTESTED: nothing is recorded before the server accepts the sign-in, and nothing at all in public mode.
+                // An entry written earlier would outlive a cancelled or failed connection and replace valid saved credentials.
+                // Keep these writes in `record_sign_in`, reachable only through the first `LoginComplete`.
+                let after_login = (!self.public).then(|| AfterLogin {
+                    address: profile.address.clone(),
+                    host: host.clone(),
+                    save: remember.then_some(credentials),
+                });
                 *self.session.borrow_mut() = Some(Session {
                     control,
                     generation,
                     address: profile.address,
+                    host,
+                    after_login,
+                    used_saved,
+                    signed_in: false,
                     desktop,
+                    remote: desktop,
                     full_screen: profile.full_screen,
                     show_bar: profile.show_connection_bar && self.engine.get().shell_draws_connection_bar(),
-                    smart_sizing: true,
+                    smart_sizing,
+                    multimon: profile.use_multimon,
+                    follow: connected_layout.map(Follower::new),
                     notes,
                     errors: Vec::new(),
                 });
@@ -568,13 +705,145 @@ impl Shell {
         }
         self.close_bar();
         self.teardown();
+        self.save_default();
+    }
+
+    /// Writes the dialog's settings to `Default.rdp` when the program ends, as `mstsc` does when it started from that file.
+    fn save_default(self: &Rc<Self>) {
+        // UNTESTED: public mode and settings that did not come from `Default.rdp` leave it unchanged.
+        // Stock `mstsc` reads the same file, so a stray write changes what both clients start from.
+        if self.public || self.profile_path.borrow().is_some() {
+            return;
+        }
+        let Some(path) = self.default_path.as_deref() else {
+            return;
+        };
+        let written = self
+            .form
+            .to_profile()
+            .map_err(|error| error.to_string())
+            .and_then(|profile| store::write_default(path, &profile).map_err(|error| error.to_string()));
+        if let Err(error) = written {
+            dialogs::message(
+                self,
+                &format!("The default settings could not be saved to {}: {error}", path.display()),
+            );
+        }
+    }
+
+    /// Records what a successful sign-in leaves behind in `mstsc`: the computer first in the recent list, and the credentials the user chose to save.
+    fn record_sign_in(self: &Rc<Self>, after: AfterLogin) {
+        self.failed_saved.borrow_mut().remove(&after.host.to_lowercase());
+        match self.tsc.remember(&after.address) {
+            Ok(recent) => self.recent.set(recent),
+            Err(error) => dialogs::message(
+                self,
+                &format!("The list of recent computers could not be saved: {error}"),
+            ),
+        }
+        if let Some(credentials) = after.save
+            && let Err(error) = saved::save(&after.host, &credentials)
+        {
+            dialogs::message(
+                self,
+                &format!("The credentials could not be saved: {}", error.message()),
+            );
+        }
+    }
+
+    /// Shows whether credentials are saved for the computer the dialog shows; public mode never looks.
+    pub(crate) fn refresh_saved(&self) {
+        let account = if self.public {
+            None
+        } else {
+            self.form
+                .current_address()
+                .ok()
+                .and_then(|address| credential_host(&address))
+                .and_then(|host| saved::read(&host).ok())
+                .and_then(|saved| saved.account())
+        };
+        self.form.saved_account.set_if_changed(account);
+    }
+
+    /// Refreshes the saved credentials once the computer box has taken the edit that triggered it.
+    pub(crate) fn refresh_saved_later(self: &Rc<Self>) {
+        if self.public {
+            return;
+        }
+        let shell = Rc::clone(self);
+        if self.scope.spawn_local(async move { shell.refresh_saved() }).is_err() {
+            self.refresh_saved();
+        }
+    }
+
+    /// Asks for new credentials for the computer the dialog shows and saves them in place of the old ones, as the dialog's edit link does in `mstsc`.
+    pub(crate) fn edit_saved(self: &Rc<Self>) {
+        let Some(host) = self.dialog_host() else {
+            return;
+        };
+        let Some(parent) = self.window_handle() else {
+            return;
+        };
+        let account = self.form.saved_account.get_untracked().unwrap_or_default();
+        match credentials::prompt(parent, &host, &account, None) {
+            Ok(Some(answer)) => {
+                if let Err(error) = saved::save(&host, &answer.credentials) {
+                    dialogs::message(
+                        self,
+                        &format!("The credentials could not be saved: {}", error.message()),
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(error) => dialogs::message(
+                self,
+                &format!("The sign-in window could not be shown: {}", error.message()),
+            ),
+        }
+        self.refresh_saved();
+    }
+
+    /// Deletes the credentials saved for the computer the dialog shows, after asking, as the dialog's delete link does in `mstsc`.
+    pub(crate) fn delete_saved(self: &Rc<Self>) {
+        let Some(host) = self.dialog_host() else {
+            return;
+        };
+        if !dialogs::confirm(self, &format!("Delete the credentials saved for {host}?")) {
+            return;
+        }
+        if let Err(error) = saved::delete(&host) {
+            dialogs::message(
+                self,
+                &format!("The saved credentials could not be deleted: {}", error.message()),
+            );
+        }
+        self.refresh_saved();
+    }
+
+    /// The computer whose saved credentials the dialog shows, outside public mode.
+    fn dialog_host(self: &Rc<Self>) -> Option<String> {
+        if self.public {
+            return None;
+        }
+        match self.form.current_address() {
+            Ok(address) => credential_host(&address),
+            Err(error) => {
+                dialogs::message(self, &format!("The computer name could not be read: {error}"));
+                None
+            }
+        }
     }
 
     fn show_dialog_mode(self: &Rc<Self>) {
         self.close_bar();
+        if let Some(handle) = self.window_handle() {
+            win::stop_resize_timer(handle);
+        }
         self.full_screen.set(false);
         self.mode.set(Mode::Dialog);
         self.refresh_menu();
+        self.refresh_saved();
         let Some(window) = self.window.get() else {
             return;
         };
@@ -593,11 +862,81 @@ impl Shell {
     fn on_resized(self: &Rc<Self>) {
         if self.mode.get_untracked() == Mode::Session {
             self.place_control();
+            self.follow_later();
+        }
+    }
+
+    /// Restarts the wait after which the remote desktop takes the window's size, unless the size is fixed or the window is minimized.
+    fn follow_later(self: &Rc<Self>) {
+        let Some(handle) = self.window_handle() else {
+            return;
+        };
+        {
+            let mut slot = self.session.borrow_mut();
+            let Some(follow) = slot
+                .as_mut()
+                .filter(|session| session.signed_in)
+                .and_then(|session| session.follow.as_mut())
+            else {
+                return;
+            };
+            if win::is_minimized(handle) {
+                return;
+            }
+            follow.changed();
+        }
+        if let Err(error) = win::arm_resize_timer(handle, resize::SETTLE_MS) {
+            dialogs::message(
+                self,
+                &format!("The remote desktop cannot follow the window size: {}", error.message()),
+            );
+        }
+    }
+
+    /// Asks the session for a desktop the size of the window's client area once the window has settled.
+    fn follow_window(self: &Rc<Self>) {
+        let Some(handle) = self.window_handle() else {
+            return;
+        };
+        if win::is_minimized(handle) {
+            return;
+        }
+        let target = win::client_rect(handle).ok().and_then(|rect| {
+            let dpi = win::dpi_of(handle).ok()?;
+            Layout::for_window((rect.right - rect.left, rect.bottom - rect.top), dpi)
+        });
+        let retry = {
+            let mut slot = self.session.borrow_mut();
+            let Some(session) = slot.as_mut().filter(|session| session.signed_in) else {
+                return;
+            };
+            let Some(follow) = session.follow.as_mut() else {
+                return;
+            };
+            let Some(layout) = follow.due(target) else {
+                return;
+            };
+            match session.control.update_display(layout) {
+                Ok(()) => {
+                    follow.sent(layout);
+                    false
+                }
+                // The control refuses until the session can change its display, and a server without that ability keeps refusing.
+                Err(_) => follow.refused(),
+            }
+        };
+        if retry {
+            // A timer that cannot start leaves the desktop at its last size until the next size change.
+            let _ = win::arm_resize_timer(handle, resize::SETTLE_MS);
         }
     }
 
     /// Fits the control to the window's client area.
+    ///
+    /// While smart sizing a window, the control covers only the part of it that shows the remote desktop without distortion, as in `msrdc.exe`.
+    /// Full screen, a session spanning every monitor, and a session without smart sizing fill the client area.
     fn place_control(self: &Rc<Self>) {
+        let full_screen = self.full_screen.get();
         let placed = {
             let session = self.session.borrow();
             let Some(session) = session.as_ref() else {
@@ -606,6 +945,19 @@ impl Shell {
             self.window_handle()
                 .ok_or_else(|| windows_core::Error::from(E_HANDLE))
                 .and_then(win::client_rect)
+                .map(|rect| {
+                    if !resize::letterboxes(session.smart_sizing, full_screen, session.multimon) {
+                        return rect;
+                    }
+                    let (x, y, width, height) =
+                        resize::letterbox((rect.right - rect.left, rect.bottom - rect.top), session.remote);
+                    RECT {
+                        left: rect.left + x,
+                        top: rect.top + y,
+                        right: rect.left + x + width,
+                        bottom: rect.top + y + height,
+                    }
+                })
                 .and_then(|rect| session.control.resize(rect))
         };
         if let Err(error) = placed {
@@ -643,12 +995,21 @@ impl Shell {
         match self.apply_event(generation, event) {
             Outcome::Nothing => {}
             Outcome::Status(text) => self.status.set(text),
-            Outcome::Entered => self.enter_session(),
+            Outcome::SignedIn { enter, after } => {
+                if enter {
+                    self.enter_session();
+                }
+                if let Some(after) = after {
+                    self.record_sign_in(after);
+                }
+            }
             Outcome::FullScreen(on) => self.set_full_screen(on),
             Outcome::Minimize => self.minimize(),
             Outcome::ConfirmClose => self.confirm_disconnect(),
             Outcome::ConnectionBar => self.connection_bar_request(),
             Outcome::NetworkStatus(status) => self.network.set(Some(status)),
+            Outcome::Resync => self.follow_later(),
+            Outcome::Relayout => self.place_control(),
             Outcome::Reconnecting { attempt, maximum } => {
                 self.network.set(None);
                 self.status.set(format!("Reconnecting, attempt {attempt} of {maximum}"));
@@ -677,8 +1038,11 @@ impl Shell {
             Event::Connecting => Outcome::Status("Connecting".to_owned()),
             Event::Connected => Outcome::Status("Logging on".to_owned()),
             Event::LoginComplete => {
-                if self.mode.get_untracked() == Mode::Connecting {
-                    Outcome::Entered
+                session.signed_in = true;
+                let enter = self.mode.get_untracked() == Mode::Connecting;
+                let after = session.after_login.take();
+                if enter || after.is_some() {
+                    Outcome::SignedIn { enter, after }
                 } else {
                     Outcome::Nothing
                 }
@@ -696,6 +1060,10 @@ impl Shell {
             }
             Event::Disconnected { reason } => {
                 let ending = session.control.describe_disconnect(reason);
+                if session.used_saved && !session.signed_in && !ending.unreached {
+                    // Saved credentials that may no longer work are not tried again without asking.
+                    self.failed_saved.borrow_mut().insert(session.host.to_lowercase());
+                }
                 let mut text = ending.text;
                 let reported = !session.errors.is_empty();
                 // A fatal error that repeats the disconnect reason adds nothing to the numeric codes already shown.
@@ -725,7 +1093,28 @@ impl Shell {
             Event::ConnectionBarPullDown => Outcome::ConnectionBar,
             Event::NetworkStatusChanged(status) => Outcome::NetworkStatus(status),
             Event::Reconnecting { attempt, maximum } => Outcome::Reconnecting { attempt, maximum },
-            Event::Reconnected | Event::DesktopSizeChanged { .. } => Outcome::Nothing,
+            Event::Reconnected => {
+                // A reconnected session may come back at another size, so the window size is requested again.
+                match session.follow.as_mut() {
+                    Some(follow) => {
+                        follow.forget();
+                        Outcome::Resync
+                    }
+                    None => Outcome::Nothing,
+                }
+            }
+            Event::DesktopSizeChanged { width, height } => {
+                let remote = (width, height);
+                if session.remote == remote || !(0 < width && 0 < height) {
+                    return Outcome::Nothing;
+                }
+                session.remote = remote;
+                if session.smart_sizing {
+                    Outcome::Relayout
+                } else {
+                    Outcome::Nothing
+                }
+            }
         }
     }
 
@@ -876,12 +1265,13 @@ impl Shell {
     pub(crate) fn show_connection_info(self: &Rc<Self>) {
         let text = match self.session.borrow().as_ref() {
             Some(session) => format!(
-                "Connected to {}.\nControl: {}.\nRequested desktop size: {} by {} pixels.\nSmart sizing: {}.",
+                "Connected to {}.\nControl: {}.\nRequested desktop size: {} by {} pixels.\nSmart sizing: {}.\nDesktop follows the window size: {}.",
                 session.address,
                 session.control.describe(),
                 session.desktop.0,
                 session.desktop.1,
                 if session.smart_sizing { "on" } else { "off" },
+                if session.follow.is_some() { "yes" } else { "no" },
             ),
             None => return,
         };
@@ -969,6 +1359,7 @@ impl Shell {
             Message::Command(Command::Help) => dialogs::help(self),
             Message::Command(Command::UseEngine(engine)) => self.choose_engine(engine),
             Message::Tick => self.bar_tick(),
+            Message::ResizeSettled => self.follow_window(),
             Message::Activated => self.focus_control(),
         }
     }
@@ -998,10 +1389,18 @@ impl Shell {
             session
                 .control
                 .set_smart_sizing(enabled)
-                .map(|()| session.smart_sizing = enabled)
+                .map(|()| {
+                    session.smart_sizing = enabled;
+                    enabled
+                })
         };
         match applied {
-            Ok(()) => {
+            Ok(enabled) => {
+                // The choice becomes the default for the next connection, as in msrdc.exe.
+                self.form
+                    .unmodeled
+                    .borrow_mut()
+                    .insert("smart sizing", i32::from(enabled));
                 self.place_control();
                 self.refresh_menu();
             }
@@ -1170,6 +1569,8 @@ impl Shell {
             self.refresh_menu();
         }
         self.place_control();
+        // The window may not match the desktop the connection asked for, as when it is maximized to fit the screen.
+        self.follow_later();
         if !notes.is_empty() {
             dialogs::message(
                 self,
