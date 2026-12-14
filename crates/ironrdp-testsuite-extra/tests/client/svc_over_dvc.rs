@@ -334,6 +334,16 @@ fn rail_capability_confirmation_replaces_the_handshake() {
         pdus.iter().all(|pdu| matches!(pdu, RailPdu::ClientSystemParameters(_))),
         "{pdus:?}"
     );
+}
+
+/// The host learns that RAIL is initialized as it does after a static channel handshake.
+// oracle: mutant a capability confirmation that initializes RAIL without telling the host, whose session loop then never releases the queued application launch
+#[test]
+fn rail_capability_confirmation_reports_the_handshake_event() {
+    let mut stage = rail_stage();
+
+    establish_rail(&mut stage);
+
     let events = stage
         .get_svc_processor_mut::<RailClient>()
         .expect("RAIL processor")

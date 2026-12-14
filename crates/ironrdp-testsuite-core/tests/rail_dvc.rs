@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex};
 use ironrdp_core::{decode, encode_vec};
 use ironrdp_dvc::DvcProcessor as _;
 use ironrdp_rail::client::{RailClient, RailEvent};
-use ironrdp_rail::dvc::client::{RailDvcClient, RailDvcHandler, RailV2DvcClient, RailV2DvcHandler};
+use ironrdp_rail::dvc::client::{RailDvcClient, RailDvcHandler};
 use ironrdp_rail::dvc::{
-    CAPABILITY_VERSION_1, CHANNEL_NAME, CapabilitySet, CapsAdvertisePdu, CapsConfirmPdu, V2_CHANNEL_NAME,
-    V2CapsAdvertisePdu, V2CapsConfirmPdu,
+    CAPABILITY_VERSION_1, CAPABILITY_VERSION_2, CHANNEL_NAME, CapabilitySet, CapsAdvertisePdu, CapsConfirmPdu,
+    V2_CAPABILITY_RESERVED, V2_CHANNEL_NAME, V2_MAX_PDU_TYPE, V2CapsAdvertisePdu, V2CapsConfirmPdu,
 };
 use ironrdp_rail::pdu::{ExecutePdu, HandshakePdu};
 use ironrdp_rail::{ActivatePdu, ClientStatusPdu, RailPdu, ZOrderSyncPdu};
@@ -25,7 +25,6 @@ const CHANNEL_ID: u32 = 7;
 enum Event {
     Established { max_pdu_type: u16, flags: u32 },
     Pdu(RailPdu),
-    V2Pdu { pdu_type: u16, pdu: Vec<u8> },
     Closed,
 }
 
@@ -49,26 +48,6 @@ impl RailDvcHandler for RecordingHandler {
     fn rail_pdu(&mut self, pdu: RailPdu) -> Vec<RailPdu> {
         self.events.lock().unwrap().push(Event::Pdu(pdu));
         self.on_pdu.clone()
-    }
-
-    fn channel_closed(&mut self) {
-        self.events.lock().unwrap().push(Event::Closed);
-    }
-}
-
-impl RailV2DvcHandler for RecordingHandler {
-    fn channel_established(&mut self, max_pdu_type: u16, flags: u32) {
-        self.events
-            .lock()
-            .unwrap()
-            .push(Event::Established { max_pdu_type, flags });
-    }
-
-    fn pdu_received(&mut self, pdu_type: u16, pdu: &[u8]) {
-        self.events.lock().unwrap().push(Event::V2Pdu {
-            pdu_type,
-            pdu: pdu.to_vec(),
-        });
     }
 
     fn channel_closed(&mut self) {
@@ -136,9 +115,7 @@ fn channel_names() {
     assert_eq!(V2_CHANNEL_NAME, "Microsoft::Windows::RDS::RAILV2");
 
     let (rail_handler, _) = handler(Vec::new(), Vec::new());
-    let (v2_handler, _) = handler(Vec::new(), Vec::new());
     assert_eq!(RailDvcClient::new(rail_handler, 0).channel_name(), CHANNEL_NAME);
-    assert_eq!(RailV2DvcClient::new(v2_handler, 0).channel_name(), V2_CHANNEL_NAME);
 }
 
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rail/PROTOCOL.md §Capability advertisement
@@ -394,15 +371,12 @@ fn closing_an_open_channel_notifies_the_handler_once() {
 #[rstest]
 #[case::no_flags(0, 0x00)]
 #[case::flag_bit_0(1, 0x01)]
-fn opening_the_v2_channel_advertises_version_2_capabilities(#[case] flags: u32, #[case] flags_byte: u8) {
-    let (handler, events) = handler(Vec::new(), Vec::new());
-    let mut client = RailV2DvcClient::new(handler, flags);
-
-    let messages = client.start(CHANNEL_ID).expect("start channel");
+fn the_v2_advertisement_carries_version_2_capabilities(#[case] flags: u32, #[case] flags_byte: u8) {
+    let advertise = V2CapsAdvertisePdu::new(flags);
 
     assert_eq!(
-        encoded(&messages),
-        [vec![
+        encode_vec(&advertise).unwrap(),
+        [
             0x00, 0x00, // pduType: capability advertisement
             0x18, 0x00, // pduLength: 24
             0x43, 0x41, 0x50, 0x53, // CAPS
@@ -411,9 +385,8 @@ fn opening_the_v2_channel_advertises_version_2_capabilities(#[case] flags: u32, 
             0x19, 0x00, // maxPduType 25
             0x32, 0x00, // reserved
             flags_byte, 0x00, 0x00, 0x00, // flags
-        ]]
+        ]
     );
-    assert!(recorded(&events).is_empty());
 }
 
 /// A V2 capability confirmation whose signature, version, and length are garbage, which the client does not check.
@@ -433,71 +406,20 @@ fn v2_caps_confirm(max_pdu_type: u16, flags: u32) -> Vec<u8> {
 
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rail/PROTOCOL.md §RAIL V2, Capability exchange
 #[test]
-fn v2_confirmation_is_read_at_fixed_offsets_and_unlocks_server_pdus() {
-    let (handler, events) = handler(Vec::new(), Vec::new());
-    let mut client = RailV2DvcClient::new(handler, 1);
-    client.start(CHANNEL_ID).expect("start channel");
-    let window_delete = [
-        0x04, 0x00, // RAIL_PDU_SC_WINDOW_DELETE
-        0x08, 0x00, 0x11, 0x22, 0x33, 0x44,
-    ];
-
-    assert!(client.process(CHANNEL_ID, &window_delete).unwrap().is_empty());
-    assert!(
-        client
-            .process(CHANNEL_ID, &v2_caps_confirm(0x19, 1))
-            .unwrap()
-            .is_empty()
-    );
-    assert!(client.process(CHANNEL_ID, &window_delete).unwrap().is_empty());
-
+fn the_v2_confirmation_is_read_at_fixed_offsets() {
     assert_eq!(
-        recorded(&events),
-        [
-            Event::Established {
-                max_pdu_type: 0x19,
-                flags: 1
-            },
-            Event::V2Pdu {
-                pdu_type: 4, // WINDOW_DELETE
-                pdu: window_delete.to_vec()
-            },
-        ]
+        decode::<V2CapsConfirmPdu>(&v2_caps_confirm(0x19, 1)).unwrap(),
+        V2CapsConfirmPdu {
+            max_pdu_type: 0x19,
+            flags: 1
+        }
     );
 }
 
-// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rail/PROTOCOL.md §RAIL V2
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rail/PROTOCOL.md §RAIL V2, Capability exchange, which requires 24 bytes
 #[test]
-fn short_v2_messages_are_ignored() {
-    let (handler, events) = handler(Vec::new(), Vec::new());
-    let mut client = RailV2DvcClient::new(handler, 0);
-    client.start(CHANNEL_ID).expect("start channel");
-
-    assert!(
-        client
-            .process(CHANNEL_ID, &v2_caps_confirm(0x19, 0)[..23])
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        client
-            .process(CHANNEL_ID, &v2_caps_confirm(0x19, 0))
-            .unwrap()
-            .is_empty()
-    );
-    assert!(client.process(CHANNEL_ID, &[0x02, 0x00, 0x04]).unwrap().is_empty());
-    client.close(CHANNEL_ID);
-
-    assert_eq!(
-        recorded(&events),
-        [
-            Event::Established {
-                max_pdu_type: 0x19,
-                flags: 0
-            },
-            Event::Closed,
-        ]
-    );
+fn a_v2_confirmation_shorter_than_24_bytes_is_rejected() {
+    assert!(decode::<V2CapsConfirmPdu>(&v2_caps_confirm(0x19, 0)[..23]).is_err());
 }
 
 fn any_capability_set() -> impl Strategy<Value = CapabilitySet> {
@@ -547,7 +469,6 @@ proptest! {
     fn v2_caps_confirm_round_trips(max_pdu_type in any::<u16>(), flags in any::<u32>()) {
         let pdu = V2CapsConfirmPdu { max_pdu_type, flags };
         let bytes = encode_vec(&pdu).unwrap();
-        prop_assert_eq!(bytes.len(), 24);
         prop_assert_eq!(decode::<V2CapsConfirmPdu>(&bytes).unwrap(), pdu);
     }
 }
@@ -559,5 +480,17 @@ proptest! {
         let pdu = CapsAdvertisePdu::new(flags);
         prop_assert_eq!(pdu.client_status_flags & 0x0000_01F4, 0);
         prop_assert_eq!(pdu.capability.version, CAPABILITY_VERSION_1);
+    }
+}
+
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rail/PROTOCOL.md §RAIL V2, Capability exchange, where the client sets at most bit 0x00000001 in flags
+proptest! {
+    #[test]
+    fn the_v2_advertisement_carries_at_most_flag_bit_0(flags in any::<u32>()) {
+        let capability = V2CapsAdvertisePdu::new(flags).capability;
+        prop_assert_eq!(capability.flags, flags & 0x0000_0001);
+        prop_assert_eq!(capability.version, CAPABILITY_VERSION_2);
+        prop_assert_eq!(capability.max_pdu_type, V2_MAX_PDU_TYPE);
+        prop_assert_eq!(capability.reserved, V2_CAPABILITY_RESERVED);
     }
 }

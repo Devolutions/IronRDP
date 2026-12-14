@@ -5,7 +5,7 @@
 //!
 //! On [`CHANNEL_NAME`], a capability exchange takes the place of the static channel's handshake and client
 //! status PDUs, after which the channel carries the ordinary [`RailPdu`](crate::RailPdu)s.
-//! [`V2_CHANNEL_NAME`] carries a different PDU set, of which only the capability exchange is implemented here.
+//! [`V2_CHANNEL_NAME`] carries a different PDU set, of which only the capability exchange PDUs are implemented here.
 //!
 //! [`PROTOCOL.md`]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-rail/PROTOCOL.md
 
@@ -126,6 +126,8 @@ impl<'de> Decode<'de> for CapabilitySet {
         }
         let version = src.read_u32();
         let length = usize::try_from(src.read_u32()).unwrap_or(usize::MAX);
+        // The set spans `length` bytes, of which the header was read: the rest must hold the 8 known bytes,
+        // so that the reads below fit, and fit in `src`, so that the trailing bytes are there too.
         if !(CAPABILITY_SIZE <= length && length - CAPABILITY_HEADER_SIZE <= src.len()) {
             return Err(invalid_field_err!(
                 Self::NAME,
@@ -193,7 +195,13 @@ impl Encode for CapsAdvertisePdu {
 
 impl<'de> Decode<'de> for CapsAdvertisePdu {
     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
-        let mut body = decode_v1_header(src, ORDER_TYPE_CAPS_ADVERTISE, Self::NAME)?;
+        let mut body = decode_header(
+            src,
+            ORDER_TYPE_CAPS_ADVERTISE,
+            Self::NAME,
+            V1_PDU_FIXED_SIZE,
+            "orderType",
+        )?;
         let client_status_flags = body.read_u32();
         let capability = CapabilitySet::decode(&mut body)?;
         Ok(Self {
@@ -244,7 +252,7 @@ impl<'de> Decode<'de> for CapsConfirmPdu {
     ///
     /// Like Windows App, the decoder ignores `orderLength` and bytes past the first capability set.
     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
-        let mut body = decode_v1_header(src, ORDER_TYPE_CAPS_CONFIRM, Self::NAME)?;
+        let mut body = decode_header(src, ORDER_TYPE_CAPS_CONFIRM, Self::NAME, V1_PDU_FIXED_SIZE, "orderType")?;
         let reserved = body.read_u32();
         let capability = CapabilitySet::decode(&mut body)?;
         Ok(Self { reserved, capability })
@@ -267,6 +275,9 @@ pub const V2_MAX_PDU_TYPE: u16 = 25;
 /// Value Windows App writes in [`CapabilitySet::reserved`] on [`V2_CHANNEL_NAME`].
 pub const V2_CAPABILITY_RESERVED: u16 = 0x0032;
 
+/// Capability flags Windows App can advertise on [`V2_CHANNEL_NAME`]; their meaning was not recovered.
+pub const V2_CAPABILITY_FLAGS_ADVERTISED: u32 = 0x0000_0001;
+
 /// Client to server on [`V2_CHANNEL_NAME`]: the client's capabilities, sent when the channel opens; see
 /// [Capability exchange].
 ///
@@ -279,10 +290,16 @@ pub struct V2CapsAdvertisePdu {
 impl V2CapsAdvertisePdu {
     const NAME: &'static str = "RAIL_V2_CAPS_ADVERTISE";
 
-    /// Creates the PDU Windows App sends: version 2, [`V2_MAX_PDU_TYPE`], [`V2_CAPABILITY_RESERVED`], and `flags`.
+    /// Creates the PDU Windows App sends: version 2, [`V2_MAX_PDU_TYPE`], [`V2_CAPABILITY_RESERVED`], and the
+    /// `flags` within [`V2_CAPABILITY_FLAGS_ADVERTISED`].
     pub fn new(flags: u32) -> Self {
         Self {
-            capability: CapabilitySet::new(CAPABILITY_VERSION_2, V2_MAX_PDU_TYPE, V2_CAPABILITY_RESERVED, flags),
+            capability: CapabilitySet::new(
+                CAPABILITY_VERSION_2,
+                V2_MAX_PDU_TYPE,
+                V2_CAPABILITY_RESERVED,
+                flags & V2_CAPABILITY_FLAGS_ADVERTISED,
+            ),
         }
     }
 }
@@ -306,7 +323,7 @@ impl Encode for V2CapsAdvertisePdu {
 
 impl<'de> Decode<'de> for V2CapsAdvertisePdu {
     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
-        let mut body = decode_v2_header(src, v2_pdu_type::CAPS_ADVERTISE, Self::NAME)?;
+        let mut body = decode_header(src, v2_pdu_type::CAPS_ADVERTISE, Self::NAME, HEADER_SIZE, "pduType")?;
         let capability = CapabilitySet::decode(&mut body)?;
         Ok(Self { capability })
     }
@@ -329,7 +346,11 @@ impl V2CapsConfirmPdu {
 }
 
 impl Encode for V2CapsConfirmPdu {
-    /// Encodes the PDU with a version 2 capability set, mirroring [`V2CapsAdvertisePdu`].
+    /// Encodes the PDU, as a server or a test would send it.
+    ///
+    /// The bytes Windows App reads must sit where a 20-byte capability set places them, so the encoder fills
+    /// the bytes before them with such a set, as the client's [`V2CapsAdvertisePdu`] does, and a zero `reserved`.
+    /// The decoder reads none of them.
     fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         ensure_size!(ctx: Self::NAME, in: dst, size: self.size());
         // UNTESTED: the signature, version, length, and reserved values a server writes, which Windows App does not read.
@@ -362,36 +383,21 @@ impl<'de> Decode<'de> for V2CapsConfirmPdu {
     }
 }
 
-/// Reads the type of a [`V2_CHANNEL_NAME`] PDU, the low 16 bits of its first 32-bit word.
-pub fn read_v2_pdu_type(pdu: &[u8]) -> Option<u16> {
-    pdu.first_chunk::<2>().map(|bytes| u16::from_le_bytes(*bytes))
-}
-
-/// Decodes a header whose order type must be `expected`, and returns a cursor over the rest of the message.
+/// Decodes a header whose type, named `type_field`, must be `expected`, and returns a cursor over the rest of the
+/// message.
 ///
-/// The cursor holds at least the 32-bit field that follows the header.
-fn decode_v1_header<'de>(
+/// The message must be at least `min_size` bytes long, which the cursor then holds past the header.
+fn decode_header<'de>(
     src: &mut ReadCursor<'de>,
     expected: u16,
     context: &'static str,
+    min_size: usize,
+    type_field: &'static str,
 ) -> DecodeResult<ReadCursor<'de>> {
-    ensure_size!(ctx: context, in: src, size: V1_PDU_FIXED_SIZE);
+    ensure_size!(ctx: context, in: src, size: min_size);
     if src.read_u16() != expected {
-        return Err(invalid_field_err!(context, "orderType", "unexpected order type", in: src));
+        return Err(invalid_field_err!(context, type_field, "unexpected type", in: src));
     }
-    src.advance(2 /* orderLength */);
-    Ok(ReadCursor::new(src.read_slice(src.len())))
-}
-
-fn decode_v2_header<'de>(
-    src: &mut ReadCursor<'de>,
-    expected: u16,
-    context: &'static str,
-) -> DecodeResult<ReadCursor<'de>> {
-    ensure_size!(ctx: context, in: src, size: HEADER_SIZE);
-    if src.read_u16() != expected {
-        return Err(invalid_field_err!(context, "pduType", "unexpected PDU type", in: src));
-    }
-    src.advance(2 /* pduLength */);
+    src.advance(2 /* length */);
     Ok(ReadCursor::new(src.read_slice(src.len())))
 }

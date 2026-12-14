@@ -5,15 +5,15 @@
 //! does those of the `rail` static channel, which stays registered for servers that do not open the
 //! dynamic channel.
 
-use ironrdp_dvc::{DrdynvcClient, DvcMessageBatch, DynamicChannelId};
+use ironrdp_dvc::{DrdynvcClient, DynamicChannelId};
 use ironrdp_rail::dvc::client::{RailDvcClient, RailDvcEvent, RailDvcEvents};
-use ironrdp_session::{ActiveStage, ActiveStageOutput, SessionResult};
+use ironrdp_session::{ActiveStage, SessionResult};
 use ironrdp_svc::SvcMessage;
 use tracing::debug;
 
 use crate::config::ChannelConfig;
 use crate::rail::RailClient;
-use crate::svc_transport::{self, SvcRoute};
+use crate::svc_transport::{Outgoing, SvcRoute};
 
 /// Registers the RAIL dynamic channels `channels` enables, and returns `rail_client` ready to handle them.
 pub(crate) fn attach(drdynvc: &mut DrdynvcClient, mut rail_client: RailClient, channels: &ChannelConfig) -> RailClient {
@@ -35,27 +35,19 @@ pub(crate) fn established_channel(active_stage: &ActiveStage) -> Option<DynamicC
     channel.processor().negotiated().map(|_| channel.channel_id())
 }
 
-/// Hands what the RAIL dynamic channel received to the session's [`RailClient`] and sends its answers with the iteration.
-///
-/// Returns whether `dvc_batch` now holds them, in which case they must be routed for the RAIL
-/// channel rather than for the request that produced the iteration.
-/// When `dvc_batch` is taken, tunneled answers go to `more_dvc_batches`.
+/// Hands what the RAIL dynamic channel received to the session's [`RailClient`], and returns its answers encoded
+/// for the RAIL dynamic channel.
 ///
 /// UNTESTED: this runs after every session loop iteration, including iterations that process data
 /// from a Soft-Sync tunnel, because the received PDUs wait until it runs.
 /// When adding a loop path that processes server data, check that it reaches this call.
-pub(crate) fn pump(
-    active_stage: &mut ActiveStage,
-    outputs: &mut Vec<ActiveStageOutput>,
-    dvc_batch: &mut Option<DvcMessageBatch>,
-    more_dvc_batches: &mut Vec<DvcMessageBatch>,
-) -> SessionResult<bool> {
+pub(crate) fn pump(active_stage: &mut ActiveStage) -> SessionResult<Option<Outgoing>> {
     let Some(events) = active_stage
         .get_svc_processor::<RailClient>()
         .and_then(RailClient::dvc_events)
         .cloned()
     else {
-        return Ok(false);
+        return Ok(None);
     };
 
     let channel_id = active_stage
@@ -63,10 +55,10 @@ pub(crate) fn pump(
         .map(|channel| channel.channel_id());
     let received = events.take();
     if received.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(rail_client) = active_stage.get_svc_processor_mut::<RailClient>() else {
-        return Ok(false);
+        return Ok(None);
     };
     let mut messages: Vec<SvcMessage> = Vec::new();
     for event in received {
@@ -89,10 +81,7 @@ pub(crate) fn pump(
         if !messages.is_empty() {
             debug!("Dropping RAIL PDUs because the RAIL dynamic channel closed");
         }
-        return Ok(false);
+        return Ok(None);
     };
-    let outgoing = SvcRoute::Dynamic(channel_id).encode(active_stage, messages)?;
-    let had_batch = dvc_batch.is_some();
-    svc_transport::push(outgoing, outputs, dvc_batch, more_dvc_batches);
-    Ok(!had_batch && dvc_batch.is_some())
+    SvcRoute::Dynamic(channel_id).encode(active_stage, messages)
 }

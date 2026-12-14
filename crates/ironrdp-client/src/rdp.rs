@@ -5779,12 +5779,12 @@ async fn active_session(
         crate::mouse_cursor::present(&mut active_stage, &mut image, &mut iteration.outputs)?;
 
         #[cfg(feature = "rail-dvc")]
-        if crate::rail_dvc::pump(
-            &mut active_stage,
+        if crate::svc_transport::push(
+            crate::rail_dvc::pump(&mut active_stage)?,
             &mut iteration.outputs,
             &mut iteration.dvc_batch,
             &mut iteration.more_dvc_batches,
-        )? {
+        ) {
             // RAIL answers travel on their own channel, whatever produced the iteration.
             iteration.reply_tunnel = None;
         }

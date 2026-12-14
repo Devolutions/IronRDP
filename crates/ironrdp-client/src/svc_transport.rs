@@ -145,65 +145,77 @@ where
 /// Adds `outgoing` to the outputs and the dynamic channel batches of one session loop iteration.
 ///
 /// A tunneled batch takes `dvc_batch` when it is free, and otherwise goes to `more_dvc_batches`, sent after it.
+/// Returns whether it took `dvc_batch`, in which case the batch must be routed for its own channel rather than
+/// for the request that produced the iteration.
 pub(crate) fn push(
     outgoing: Option<Outgoing>,
     outputs: &mut Vec<ActiveStageOutput>,
     dvc_batch: &mut Option<DvcMessageBatch>,
     more_dvc_batches: &mut Vec<DvcMessageBatch>,
-) {
+) -> bool {
     match outgoing {
-        None => {}
-        Some(Outgoing::Frame(frame)) => outputs.push(ActiveStageOutput::ResponseFrame(frame)),
-        Some(Outgoing::Tunneled(batch)) if dvc_batch.is_none() => *dvc_batch = Some(batch),
-        Some(Outgoing::Tunneled(batch)) => more_dvc_batches.push(batch),
+        None => false,
+        Some(Outgoing::Frame(frame)) => {
+            outputs.push(ActiveStageOutput::ResponseFrame(frame));
+            false
+        }
+        Some(Outgoing::Tunneled(batch)) if dvc_batch.is_none() => {
+            *dvc_batch = Some(batch);
+            true
+        }
+        Some(Outgoing::Tunneled(batch)) => {
+            more_dvc_batches.push(batch);
+            false
+        }
     }
 }
 
-/// A clipboard backend factory that the session and the `CLIPRDR_DVC` channel share.
+/// A backend factory that the session and a dynamic channel carrying its protocol share.
 ///
-/// The dynamic channel builds a backend each time the server opens it again, after the connector is built.
-#[cfg(feature = "clipboard")]
-#[derive(Clone)]
-pub(crate) struct SharedCliprdrFactory(Arc<Mutex<Box<dyn CliprdrBackendFactory + Send>>>);
+/// The dynamic channel builds a backend each time the server opens it again, after the connector is built,
+/// from a rebuild closure that must be `Send`.
+/// The configured factories are `Send` but not `Sync`, and an `Arc` is `Send` only over a `Sync` value,
+/// so the factory sits behind a `Mutex`.
+#[cfg(any(feature = "clipboard", feature = "rdpdr"))]
+pub(crate) struct SharedFactory<F: ?Sized>(Arc<Mutex<Box<F>>>);
 
-#[cfg(feature = "clipboard")]
-impl SharedCliprdrFactory {
-    pub(crate) fn new(factory: Box<dyn CliprdrBackendFactory + Send>) -> Self {
+#[cfg(any(feature = "clipboard", feature = "rdpdr"))]
+impl<F: ?Sized> SharedFactory<F> {
+    pub(crate) fn new(factory: Box<F>) -> Self {
         Self(Arc::new(Mutex::new(factory)))
     }
+
+    fn with<T>(&self, f: impl FnOnce(&F) -> T) -> T {
+        f(&self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
 }
+
+#[cfg(any(feature = "clipboard", feature = "rdpdr"))]
+impl<F: ?Sized> Clone for SharedFactory<F> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+/// The clipboard backend factory that the session and the `CLIPRDR_DVC` channel share.
+#[cfg(feature = "clipboard")]
+pub(crate) type SharedCliprdrFactory = SharedFactory<dyn CliprdrBackendFactory + Send>;
 
 #[cfg(feature = "clipboard")]
 impl CliprdrBackendFactory for SharedCliprdrFactory {
     fn build_cliprdr_backend(&self) -> Box<dyn ironrdp_cliprdr::backend::CliprdrBackend> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .build_cliprdr_backend()
+        self.with(|factory| factory.build_cliprdr_backend())
     }
 }
 
-/// A device redirection backend factory that the session and the `RDPDR` dynamic channel share.
-///
-/// The dynamic channel builds a backend each time the server opens it again, after the connector is built.
+/// The device redirection backend factory that the session and the `RDPDR` dynamic channel share.
 #[cfg(feature = "rdpdr")]
-#[derive(Clone)]
-pub(crate) struct SharedRdpdrFactory(Arc<Mutex<Box<dyn RdpdrBackendFactory + Send>>>);
-
-#[cfg(feature = "rdpdr")]
-impl SharedRdpdrFactory {
-    pub(crate) fn new(factory: Box<dyn RdpdrBackendFactory + Send>) -> Self {
-        Self(Arc::new(Mutex::new(factory)))
-    }
-}
+pub(crate) type SharedRdpdrFactory = SharedFactory<dyn RdpdrBackendFactory + Send>;
 
 #[cfg(feature = "rdpdr")]
 impl RdpdrBackendFactory for SharedRdpdrFactory {
     fn build_rdpdr_backend(&self) -> RdpdrBackendFactoryResult<RdpdrBackendProduct> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .build_rdpdr_backend()
+        self.with(|factory| factory.build_rdpdr_backend())
     }
 }
 
@@ -224,8 +236,8 @@ mod tests {
         let mut dvc_batch = None;
         let mut more_dvc_batches = Vec::new();
 
-        push(tunneled(7), &mut outputs, &mut dvc_batch, &mut more_dvc_batches);
-        push(tunneled(9), &mut outputs, &mut dvc_batch, &mut more_dvc_batches);
+        assert!(push(tunneled(7), &mut outputs, &mut dvc_batch, &mut more_dvc_batches));
+        assert!(!push(tunneled(9), &mut outputs, &mut dvc_batch, &mut more_dvc_batches));
 
         assert!(outputs.is_empty());
         assert_eq!(dvc_batch.map(|batch| batch.channel_id()), Some(7));

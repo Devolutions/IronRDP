@@ -1,4 +1,4 @@
-//! Client processors for the RAIL dynamic virtual channels.
+//! Client processor for the RAIL dynamic virtual channel.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -10,7 +10,7 @@ use tracing::{debug, warn};
 
 use super::{
     CAPABILITY_VERSION_1, CHANNEL_NAME, CapsAdvertisePdu, CapsConfirmPdu, MAX_PDU_TYPE, ORDER_TYPE_CAPS_CONFIRM,
-    V2_CHANNEL_NAME, V2CapsAdvertisePdu, V2CapsConfirmPdu, read_v2_pdu_type, v2_pdu_type,
+    V2CapsAdvertisePdu, V2CapsConfirmPdu,
 };
 use crate::RailPdu;
 
@@ -233,100 +233,6 @@ impl DvcProcessor for RailDvcClient {
 }
 
 impl DvcClientProcessor for RailDvcClient {}
-
-/// Host behavior for [`RailV2DvcClient`].
-///
-/// The processor calls it from the session loop, so it must return promptly.
-pub trait RailV2DvcHandler: Send {
-    /// The server confirmed the capabilities.
-    fn channel_established(&mut self, max_pdu_type: u16, flags: u32);
-
-    /// A PDU other than a capability confirmation arrived after the capability exchange.
-    ///
-    /// `pdu` is the whole message, header included; see [`v2_pdu_type`] for known types.
-    fn pdu_received(&mut self, pdu_type: u16, pdu: &[u8]);
-
-    /// The channel closed.
-    fn channel_closed(&mut self) {}
-}
-
-/// Client processor for `Microsoft::Windows::RDS::RAILV2`.
-///
-/// It performs the capability exchange and hands every later PDU, undecoded, to the [`RailV2DvcHandler`].
-pub struct RailV2DvcClient {
-    handler: Box<dyn RailV2DvcHandler>,
-    flags: u32,
-    established: bool,
-}
-
-impl core::fmt::Debug for RailV2DvcClient {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("RailV2DvcClient")
-            .field("flags", &self.flags)
-            .field("established", &self.established)
-            .finish_non_exhaustive()
-    }
-}
-
-impl RailV2DvcClient {
-    /// Creates the processor, which advertises `flags` in its capability set.
-    pub fn new(handler: Box<dyn RailV2DvcHandler>, flags: u32) -> Self {
-        Self {
-            handler,
-            flags,
-            established: false,
-        }
-    }
-}
-
-impl_as_any!(RailV2DvcClient);
-
-impl DvcProcessor for RailV2DvcClient {
-    fn channel_name(&self) -> &str {
-        V2_CHANNEL_NAME
-    }
-
-    fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
-        debug!(channel_id, "RAIL V2 dynamic channel opened, advertising capabilities");
-        self.established = false;
-        Ok(vec![Box::new(V2CapsAdvertisePdu::new(self.flags))])
-    }
-
-    fn process(&mut self, _channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
-        // Windows App drops messages shorter than the 32-bit word holding the type.
-        let Some(pdu_type) = payload.get(..4).and_then(read_v2_pdu_type) else {
-            warn!("Ignoring a RAIL V2 message shorter than its header");
-            return Ok(Vec::new());
-        };
-
-        if pdu_type == v2_pdu_type::CAPS_CONFIRM {
-            match decode::<V2CapsConfirmPdu>(payload) {
-                Ok(confirm) => {
-                    debug!(confirm.max_pdu_type, confirm.flags, "RAIL V2 capabilities confirmed");
-                    self.established = true;
-                    self.handler.channel_established(confirm.max_pdu_type, confirm.flags);
-                }
-                Err(error) => warn!(%error, "Ignoring malformed RAIL V2 capability confirmation"),
-            }
-        } else if self.established {
-            self.handler.pdu_received(pdu_type, payload);
-        } else {
-            warn!(
-                pdu_type,
-                "Ignoring a RAIL V2 PDU received before the capability exchange"
-            );
-        }
-        Ok(Vec::new())
-    }
-
-    fn close(&mut self, _channel_id: u32) {
-        debug!("RAIL V2 dynamic channel closed");
-        self.established = false;
-        self.handler.channel_closed();
-    }
-}
-
-impl DvcClientProcessor for RailV2DvcClient {}
 
 fn into_dvc_messages(pdus: Vec<RailPdu>) -> Vec<DvcMessage> {
     pdus.into_iter().map(|pdu| -> DvcMessage { Box::new(pdu) }).collect()

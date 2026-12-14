@@ -141,7 +141,12 @@ pub fn __test_pump_rail_dvc(
     let mut outputs = Vec::new();
     let mut dvc_batch = None;
     // With no batch before them, tunneled answers take `dvc_batch`, so nothing goes to the second list.
-    rail_dvc::pump(active_stage, &mut outputs, &mut dvc_batch, &mut Vec::new())?;
+    svc_transport::push(
+        rail_dvc::pump(active_stage)?,
+        &mut outputs,
+        &mut dvc_batch,
+        &mut Vec::new(),
+    );
     Ok((dvc_batch, outputs))
 }
 
