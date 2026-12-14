@@ -2,7 +2,7 @@ use core::num::{NonZeroU16, NonZeroUsize};
 
 use ironrdp_core::decode;
 use ironrdp_graphics::rdp6::BitmapStreamDecoder;
-use ironrdp_pdu::bitmap::{BitmapData, BitmapUpdateData};
+use ironrdp_pdu::bitmap::{BitmapData, BitmapUpdateData, Compression};
 use ironrdp_pdu::rdp::capability_sets::{CmdFlags, LargePointerSupportFlags};
 use ironrdp_server::{BitmapUpdate, DesktopSize, DisplayUpdate, PixelFormat, UpdateEncoder, UpdateEncoderCodecs};
 use proptest::prelude::*;
@@ -19,7 +19,7 @@ const DESKTOP: DesktopSize = DesktopSize {
 
 /// Encodes `updates` in turn with one encoder for `desktop`, for a client without surface commands, which gets
 /// slow-path style bitmap updates, and returns every bitmap update PDU sent for each.
-async fn bitmap_updates(desktop: DesktopSize, updates: &[BitmapUpdate]) -> Vec<Vec<Vec<u8>>> {
+async fn bitmap_updates(desktop: DesktopSize, updates: &[BitmapUpdate], omit_header: bool) -> Vec<Vec<Vec<u8>>> {
     let mut encoder = UpdateEncoder::new(
         desktop,
         CmdFlags::empty(),
@@ -30,6 +30,9 @@ async fn bitmap_updates(desktop: DesktopSize, updates: &[BitmapUpdate]) -> Vec<V
         LargePointerSupportFlags::empty(),
     )
     .unwrap();
+    if omit_header {
+        encoder.omit_bitmap_compression_header();
+    }
     let mut sent = Vec::new();
     for update in updates {
         let mut fragmenters = encoder.update(DisplayUpdate::Bitmap(update.clone()));
@@ -44,7 +47,7 @@ async fn bitmap_updates(desktop: DesktopSize, updates: &[BitmapUpdate]) -> Vec<V
 
 fn encode_in_turn_on(desktop: DesktopSize, updates: &[BitmapUpdate]) -> Vec<Vec<Vec<u8>>> {
     let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
-    runtime.block_on(bitmap_updates(desktop, updates))
+    runtime.block_on(bitmap_updates(desktop, updates, false))
 }
 
 fn encode_in_turn(updates: &[BitmapUpdate]) -> Vec<Vec<Vec<u8>>> {
@@ -257,6 +260,26 @@ fn bitmap_update_larger_once_encoded_than_twice_its_pixels_draws_exactly() {
     let pdus = encode(update.clone());
     // oracle: spec MS-RDPBCGR §2.2.9.1.1.3.1.2.2 (destLeft..destBottom are the inclusive bounds drawn)
     // oracle: property round-trip (RDP 6.0 planar bitmaps without color loss decode to the pixels encoded)
+    assert_draws_exactly(&pdus, &update);
+}
+
+// oracle: spec MS-RDPBCGR §2.2.9.1.1.3.1.2.2 (bitmapComprHdr is absent when NO_BITMAP_COMPRESSION_HDR is set)
+// oracle: property round-trip (RDP 6.0 planar bitmaps without color loss decode to the pixels encoded)
+#[test]
+fn bitmap_update_without_the_compression_header_says_so_and_draws_exactly() {
+    let update = bitmap(8, 4, 136, 70);
+    let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let pdus = runtime
+        .block_on(bitmap_updates(DESKTOP, core::slice::from_ref(&update), true))
+        .remove(0);
+
+    for_each_tile(&pdus, |tile| {
+        assert_eq!(
+            tile.compression_flags,
+            Compression::BITMAP_COMPRESSION | Compression::NO_BITMAP_COMPRESSION_HDR
+        );
+        assert!(tile.compressed_data_header.is_none());
+    });
     assert_draws_exactly(&pdus, &update);
 }
 
