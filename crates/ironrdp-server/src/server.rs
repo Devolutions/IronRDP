@@ -270,8 +270,10 @@ pub struct ConnectionInfo {
     /// client sent none. Like the fields above, informational: a client can
     /// claim any platform.
     pub client_general_capabilities: Option<rdp::capability_sets::General>,
-    /// The client's Bitmap Capability Set (MS-RDPBCGR 2.2.7.1.2).
+    /// The client's [Bitmap Capability Set (TS_BITMAP_CAPABILITYSET), section 2.2.7.1.2].
     /// Its `desktop_resize_flag` says whether the client supports a resize by the Deactivation-Reactivation Sequence.
+    ///
+    /// [Bitmap Capability Set (TS_BITMAP_CAPABILITYSET), section 2.2.7.1.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/76670547-e35c-4b95-a242-5729a21b83f6
     pub client_bitmap_capabilities: Option<rdp::capability_sets::Bitmap>,
     /// See [`ironrdp_acceptor::AcceptorResult::keyboard_layout`].
     pub keyboard_layout: u32,

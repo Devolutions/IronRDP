@@ -449,11 +449,14 @@ pub struct AcceptorResult {
     /// server's session and still lists one monitor spanning the desktop size,
     /// whatever the server presents.
     pub client_monitors: Vec<gcc::Monitor>,
-    /// The desktop size the client asked for in its GCC Client Core Data (`desktopWidth` and `desktopHeight`,
-    /// MS-RDPBCGR section 2.2.1.3.2), as sent and neither clamped nor checked against the protocol's range.
+    /// The desktop size the client asked for in its GCC Client Core Data ([Client Core Data (TS_UD_CS_CORE),
+    /// section 2.2.1.3.2], `desktopWidth` and `desktopHeight`), as sent and neither clamped nor checked against the
+    /// protocol's range.
     ///
     /// It is a request.
     /// The session's size is the one the server announces, and some clients echo that size in their Confirm Active.
+    ///
+    /// [Client Core Data (TS_UD_CS_CORE), section 2.2.1.3.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/00f1da4a-ee9c-421a-852f-c19f92343d73
     pub client_desktop_size: DesktopSize,
     /// Multitransport (MS-RDPEMT) capability flags announced by the client in
     /// its GCC `MultiTransportChannelData` block (section 2.2.1.3.8).
