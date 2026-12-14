@@ -141,6 +141,15 @@ pub use ironrdp_rdpeusb_native as usb;
 mod clipboard;
 mod mouse_cursor;
 mod redirection;
+#[cfg(not(feature = "__test"))]
+#[expect(
+    unreachable_pub,
+    reason = "items are pub for the integration test suite under the __test feature"
+)]
+mod timezone;
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub mod timezone;
 
 #[cfg(feature = "usb")]
 mod urbdrc;

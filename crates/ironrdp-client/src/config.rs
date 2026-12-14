@@ -1056,6 +1056,11 @@ pub struct ConfigBuilder {
     enable_server_pointer: Option<bool>,
     pointer_software_rendering: Option<bool>,
     performance_flags: Option<ironrdp_pdu::rdp::client_info::PerformanceFlags>,
+    time_zone: Option<(
+        ironrdp_pdu::rdp::client_info::TimezoneInfo,
+        Option<ironrdp_pdu::rdp::client_info::DynamicTimeZone>,
+    )>,
+    local_time_zone: Option<bool>,
     audio_playback_mode: Option<ironrdp_connector::AudioPlaybackMode>,
     enable_audio_capture: Option<bool>,
     compression_type: Option<ironrdp_pdu::rdp::client_info::CompressionType>,
@@ -1606,6 +1611,32 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_performance_flags(mut self, flags: ironrdp_pdu::rdp::client_info::PerformanceFlags) -> Self {
         self.performance_flags = Some(flags);
+        self
+    }
+
+    /// Set the time zone sent in the Client Info PDU, which a server with time zone redirection enabled applies to the
+    /// session.
+    ///
+    /// `dynamic_time_zone` names the Windows time zone for servers that support Dynamic DST.
+    /// This takes precedence over [`Self::with_local_time_zone`].
+    #[must_use]
+    pub fn with_time_zone(
+        mut self,
+        timezone_info: ironrdp_pdu::rdp::client_info::TimezoneInfo,
+        dynamic_time_zone: Option<ironrdp_pdu::rdp::client_info::DynamicTimeZone>,
+    ) -> Self {
+        self.time_zone = Some((timezone_info, dynamic_time_zone));
+        self
+    }
+
+    /// Send the local time zone of the operating system in the Client Info PDU, which is the default, or UTC.
+    ///
+    /// A server with time zone redirection enabled applies that time zone to the session, so its clock shows the local
+    /// time.
+    /// The `ironrdp_timezone_redirection:i:0` `.rdp` property also sends UTC.
+    #[must_use]
+    pub fn with_local_time_zone(mut self, enabled: bool) -> Self {
+        self.local_time_zone = Some(enabled);
         self
     }
 
@@ -2483,7 +2514,6 @@ impl ConfigBuilder {
     )]
     pub fn build(mut self) -> anyhow::Result<Config> {
         use ironrdp_pdu::rdp::capability_sets::client_codecs_capabilities;
-        use ironrdp_pdu::rdp::client_info::TimezoneInfo;
 
         let smart_card = matches!(self.credentials, Some(ironrdp_connector::Credentials::SmartCard { .. }));
         if let Some(ironrdp_connector::Credentials::UsernamePassword { username, password }) = &self.credentials {
@@ -2942,6 +2972,13 @@ impl ConfigBuilder {
             None
         };
 
+        // UTC, the time zone of an empty `TimezoneInfo`, is sent when the local one is unknown or not wanted.
+        let (timezone_info, dynamic_time_zone) = match self.time_zone {
+            Some(time_zone) => time_zone,
+            None if self.local_time_zone.unwrap_or(true) => crate::timezone::local_time_zone().unwrap_or_default(),
+            None => Default::default(),
+        };
+
         let audio_playback_mode = self.audio_playback_mode.unwrap_or_default();
         let connector = ironrdp_connector::Config {
             credentials: self
@@ -2998,7 +3035,8 @@ impl ConfigBuilder {
             rdp_version: self.rdp_version.unwrap_or(ironrdp_pdu::gcc::RdpVersion::V5_PLUS),
             compression_type,
             performance_flags: self.performance_flags.unwrap_or_default(),
-            timezone_info: TimezoneInfo::default(),
+            timezone_info,
+            dynamic_time_zone,
             alternate_shell: if remote_application_mode {
                 String::new()
             } else {
@@ -3309,6 +3347,9 @@ impl ConfigBuilder {
         }
         if let Some(enabled) = ps.get::<i64>("ironrdp_egfx") {
             self.graphics_pipeline = Some(enabled != 0);
+        }
+        if let Some(enabled) = ps.get::<i64>("ironrdp_timezone_redirection") {
+            self.local_time_zone = Some(enabled != 0);
         }
         // Off unless asked for, unlike mstsc. `1` asks for the per-user cache mstsc also keeps, at
         // the default location unless a path was already chosen; `0` turns it off.
