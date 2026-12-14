@@ -11,7 +11,7 @@ use ironrdp_rail::client::{RailClient, RailEvent};
 use ironrdp_rail::dvc::client::{RailDvcClient, RailDvcHandler, RailV2DvcClient, RailV2DvcHandler};
 use ironrdp_rail::dvc::{
     CAPABILITY_VERSION_1, CHANNEL_NAME, CapabilitySet, CapsAdvertisePdu, CapsConfirmPdu, V2_CHANNEL_NAME,
-    V2CapsAdvertisePdu, V2CapsConfirmPdu, v2_pdu_type,
+    V2CapsAdvertisePdu, V2CapsConfirmPdu,
 };
 use ironrdp_rail::pdu::{ExecutePdu, HandshakePdu};
 use ironrdp_rail::{ActivatePdu, ClientStatusPdu, RailPdu, ZOrderSyncPdu};
