@@ -806,12 +806,12 @@ Missing product names return `E_NOTIMPL` rather than invented device description
 Driver claims and remote USB access require hardware validation.
 `RedirectPorts` enables serial and parallel-port redirection; smartcard redirection remains independent of drive selection.
 `IMsRdpPreferredRedirectionInfo::UseRedirectionServerName` selects the server-provided name rather than its IP address when following load-balancing redirection.
-`EnableWindowsKey` likewise controls left/right Windows-key fast-path forwarding. A key-up that
-matches a key forwarded before the setting changed is preserved so the remote modifier state cannot
-become stuck.
-`KeyboardHookMode` accepts only the public values `0` (local), `1` (remote), and `2` (remote only
-while full screen). It applies that policy to Windows-key forwarding in the renderer; invalid values
-return `E_INVALIDARG`.
+`EnableWindowsKey` controls left/right Windows-key fast-path forwarding.
+A key-up matching a key forwarded before the setting changed is preserved so the remote modifier state cannot become stuck.
+`KeyboardHookMode` accepts only the public values `0` (local), `1` (remote), and `2` (remote only while full screen); invalid values return `E_INVALIDARG`.
+A low-level hook captures these keys only while the renderer has focus in the foreground window and the policy routes them remotely.
+Losing focus removes the hook and releases held remote keys, so local dialogs retain local Windows-key shortcuts.
+A held key's typematic repeats reach the server as repeated key presses without intermediate releases.
 
 #### Keyboard hotkeys and input policy
 
@@ -833,8 +833,11 @@ press and release never reach the server:
 Ctrl+Alt+End and the Alt replacements respond only to the navigation-cluster key, not its numeric
 keypad twin. Ctrl+Alt+keypad Minus sends Alt+Print Screen and Ctrl+Alt+keypad Plus sends Print
 Screen. `Pause` also toggles full screen while `HotKeyFullScreen` keeps its `VK_CANCEL` default.
-mstscax turns the Alt replacements off while its low-level keyboard hook sends the real Alt
-combinations; IronRDP installs no such hook, so the replacements work in every `KeyboardHookMode`.
+mstscax turns the Alt replacements off while its low-level keyboard hook sends the real Alt combinations.
+IronRDP's hook captures only Windows keys, so the Alt replacements work in every `KeyboardHookMode`.
+Ctrl+Alt+Home is reserved for the connection bar and precedes the configurable hotkeys, as in mstscax.
+In full screen it focuses the built-in bar or, when `DisplayConnectionBar` is false, raises `OnConnectionBarPullDown` for a host-owned bar.
+Home's repeats and release do not reach the server, even after Ctrl or Alt is released; the next fresh Home press is forwarded normally.
 The hotkey properties and `AcceleratorPassthrough` accept any value while disconnected and return
 `E_FAIL` once a connection starts, as in mstscax.
 
