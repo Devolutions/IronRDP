@@ -435,6 +435,8 @@ mod tests {
             Rc::new(RefCell::new(CompatibilitySettings::default())),
             Rc::new(RefCell::new(None)),
             Rc::new(RefCell::new(None)),
+            Rc::default(),
+            Rc::default(),
         );
         manager.start(Some(input_sender));
         let order = |window_id, is_new, show_state| ProjectedRailWindowOrder {

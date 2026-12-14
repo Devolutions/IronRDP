@@ -35,6 +35,7 @@ use ironrdp_core::{DecodeError, DecodeErrorKind, encode_vec};
 use ironrdp_displaycontrol::pdu::{
     DeviceScaleFactor, DisplayControlMonitorLayout, MonitorLayoutEntry, MonitorOrientation,
 };
+use ironrdp_graphics::pointer::DecodedPointer;
 use ironrdp_input::{Database as InputDatabase, MouseButton, MousePosition, Operation, Scancode, WheelRotations};
 use ironrdp_mstsgu::GwSmartCardCredentials;
 use ironrdp_pdu::gcc::{
@@ -84,11 +85,11 @@ use windows::Win32::Foundation::{
     S_OK, SIZE, SysAllocStringLen, SysStringLen, VARIANT_BOOL, VARIANT_FALSE, VARIANT_TRUE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACKNESS, BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateRectRgn,
-    DEVMODEW, DIB_RGB_COLORS, DMDO_90, DMDO_180, DMDO_270, DeleteDC, DeleteObject, ENUM_CURRENT_SETTINGS,
-    ENUM_DISPLAY_SETTINGS_FLAGS, EndPaint, EnumDisplayMonitors, EnumDisplaySettingsExW, GdiFlush, GetMonitorInfoW,
-    HBITMAP, HDC, HGDIOBJ, HMONITOR, InvalidateRect, MONITORINFO, MONITORINFOEXW, PAINTSTRUCT, PatBlt, SRCCOPY,
-    ScreenToClient, SelectObject, SetWindowRgn, StretchDIBits,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACKNESS, BeginPaint, ClientToScreen, CreateCompatibleDC, CreateDIBSection,
+    CreateRectRgn, DEVMODEW, DIB_RGB_COLORS, DMDO_90, DMDO_180, DMDO_270, DeleteDC, DeleteObject,
+    ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS, EndPaint, EnumDisplayMonitors, EnumDisplaySettingsExW,
+    GdiFlush, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, InvalidateRect, MONITORINFO, MONITORINFOEXW,
+    PAINTSTRUCT, PatBlt, SRCCOPY, ScreenToClient, SelectObject, SetWindowRgn, StretchDIBits,
 };
 use windows::Win32::Media::KernelStreaming::KSCATEGORY_VIDEO_CAMERA;
 use windows::Win32::Security::Credentials::{
@@ -156,18 +157,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BS_PUSHBUTTON, CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GA_ROOT, GA_ROOTOWNER,
     GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT, GWLP_USERDATA, GetAncestor, GetClassNameW, GetClientRect, GetCursorPos,
     GetDlgItem, GetForegroundWindow, GetMessageExtraInfo, GetParent, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, HMENU, HWND_MESSAGE, HWND_TOP, IsIconic, IsWindow, IsWindowVisible, KillTimer,
-    MINMAXINFO, PT_PEN, PT_TOUCH, PostMessageW, RegisterClassW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SIZE_MINIMIZED,
-    SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, TOUCH_MASK_CONTACTAREA, TOUCH_MASK_ORIENTATION, TOUCH_MASK_PRESSURE, UnregisterClassW,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENABLE, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN,
-    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_MOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN,
-    WM_POINTERENTER, WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
-    WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+    GetWindowThreadProcessId, HMENU, HTCLIENT, HWND_MESSAGE, HWND_TOP, IDC_ARROW, IsIconic, IsWindow, IsWindowVisible,
+    KillTimer, LoadCursorW, MINMAXINFO, PT_PEN, PT_TOUCH, PostMessageW, RegisterClassW, SC_MAXIMIZE, SC_MINIMIZE,
+    SC_RESTORE, SIZE_MINIMIZED, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor, SetCursorPos,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TOUCH_MASK_CONTACTAREA,
+    TOUCH_MASK_ORIENTATION, TOUCH_MASK_PRESSURE, UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP,
+    WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENABLE,
+    WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCREATE,
+    WM_NCDESTROY, WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERLEAVE, WM_POINTERUP,
+    WM_POINTERUPDATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE,
+    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_CHILD,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_TABSTOP, WS_VISIBLE, WindowFromPoint,
 };
 use windows::core::{s, w};
 use windows_core::{
@@ -4988,6 +4990,19 @@ enum WorkerEvent {
         generation: u64,
         update: FrameUpdate,
     },
+    PointerHidden {
+        generation: u64,
+        hidden: bool,
+    },
+    PointerBitmap {
+        generation: u64,
+        pointer: Arc<DecodedPointer>,
+    },
+    PointerPosition {
+        generation: u64,
+        x: u16,
+        y: u16,
+    },
     DisplayResizeFallback {
         generation: u64,
     },
@@ -5068,6 +5083,9 @@ impl WorkerEvent {
             | Self::LoginComplete { generation }
             | Self::RemoteSessionId { generation, .. }
             | Self::Image { generation, .. }
+            | Self::PointerHidden { generation, .. }
+            | Self::PointerBitmap { generation, .. }
+            | Self::PointerPosition { generation, .. }
             | Self::DisplayResizeFallback { generation }
             | Self::MonitorLayoutRejected { generation }
             | Self::RailWindowingOrders { generation, .. }
@@ -5840,6 +5858,8 @@ struct ProjectedRailWindowContext {
     compatibility: Rc<RefCell<CompatibilitySettings>>,
     frame: Rc<RefCell<Option<Frame>>>,
     presentation_surface: Rc<RefCell<Option<PresentationSurface>>>,
+    pointer: Rc<RefCell<crate::cursor::Pointer>>,
+    pointer_warp: Rc<Cell<Option<(HWND, POINT)>>>,
     content: Rc<Cell<ProjectedRailContent>>,
     geometry: Rc<Cell<ProjectedRailGeometry>>,
     shell: RailWindowShell,
@@ -5902,6 +5922,7 @@ fn acquire_rail_window_class() -> Result<()> {
         let instance = unsafe { GetModuleHandleW(None) }?;
         let class = WNDCLASSW {
             lpfnWndProc: Some(projected_rail_window_proc),
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
             hInstance: windows::Win32::Foundation::HINSTANCE(instance.0),
             lpszClassName: RAIL_WINDOW_CLASS,
             ..Default::default()
@@ -6116,6 +6137,29 @@ fn projected_rail_mouse_position(
     })
 }
 
+fn projected_rail_pointer_position(context: &ProjectedRailWindowContext, hwnd: HWND, x: u16, y: u16) -> Option<POINT> {
+    let mut client = RECT::default();
+    unsafe { GetClientRect(hwnd, &mut client) }.ok()?;
+    let content_rect = context.content.get();
+    let frame = context.frame.borrow();
+    let frame = frame.as_ref()?;
+    if !(x < frame.width && y < frame.height) {
+        return None;
+    }
+    Some(POINT {
+        x: crate::cursor::map_coordinate(
+            i32::from(x).checked_sub(content_rect.x)?,
+            content_rect.width,
+            client.right - client.left,
+        )?,
+        y: crate::cursor::map_coordinate(
+            i32::from(y).checked_sub(content_rect.y)?,
+            content_rect.height,
+            client.bottom - client.top,
+        )?,
+    })
+}
+
 /// Paints the content area from the graphics pipeline surface mapped to the window.
 ///
 /// The surface covers the whole server window, so the server client area is found
@@ -6238,6 +6282,18 @@ fn handle_projected_rail_window_message(
     }
 
     match message {
+        WM_SETCURSOR if lparam.0 & 0xffff == HTCLIENT as isize && wparam.0 == hwnd.0 as usize => {
+            match context.pointer.borrow().handle() {
+                Ok(cursor) => {
+                    unsafe { SetCursor(cursor) };
+                    true
+                }
+                Err(error) => {
+                    tracing::warn!(?error, "Unable to select the RemoteApp pointer");
+                    false
+                }
+            }
+        }
         WM_GETMINMAXINFO => {
             let Some(min_max) = context.shell.min_max.get() else {
                 return false;
@@ -6293,6 +6349,13 @@ fn handle_projected_rail_window_message(
             true
         }
         WM_MOUSEMOVE => {
+            let point = POINT {
+                x: i32::from(lparam.0 as i32 as i16),
+                y: i32::from((lparam.0 >> 16) as i16),
+            };
+            if crate::cursor::consume_warp(&context.pointer_warp, hwnd, point) {
+                return true;
+            }
             if context.compatibility.borrow().enable_mouse
                 && let Some(position) = projected_rail_mouse_position(
                     context,
@@ -6472,7 +6535,7 @@ unsafe extern "system" fn projected_rail_window_proc(
         }
         let context = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ProjectedRailWindowContext;
         if !context.is_null() && handle_projected_rail_window_message(hwnd, &*context, message, wparam, lparam) {
-            LRESULT(0)
+            LRESULT(isize::from(message == WM_SETCURSOR))
         } else {
             DefWindowProcW(hwnd, message, wparam, lparam)
         }
@@ -6487,6 +6550,8 @@ struct RailWindowManager {
     compatibility: Rc<RefCell<CompatibilitySettings>>,
     frame: Rc<RefCell<Option<Frame>>>,
     presentation_surface: Rc<RefCell<Option<PresentationSurface>>>,
+    pointer: Rc<RefCell<crate::cursor::Pointer>>,
+    pointer_warp: Rc<Cell<Option<(HWND, POINT)>>>,
     input_sender: Option<RdpInputSender>,
     windows: BTreeMap<u32, ProjectedRailWindow>,
     /// Whether the last program display notification reported any window as visible.
@@ -6504,12 +6569,16 @@ impl RailWindowManager {
         compatibility: Rc<RefCell<CompatibilitySettings>>,
         frame: Rc<RefCell<Option<Frame>>>,
         presentation_surface: Rc<RefCell<Option<PresentationSurface>>>,
+        pointer: Rc<RefCell<crate::cursor::Pointer>>,
+        pointer_warp: Rc<Cell<Option<(HWND, POINT)>>>,
     ) -> Self {
         Self {
             input_database,
             compatibility,
             frame,
             presentation_surface,
+            pointer,
+            pointer_warp,
             input_sender: None,
             windows: BTreeMap::new(),
             program_displayed: false,
@@ -6897,6 +6966,8 @@ impl RailWindowManager {
                 compatibility: Rc::clone(&self.compatibility),
                 frame: Rc::clone(&self.frame),
                 presentation_surface: Rc::clone(&self.presentation_surface),
+                pointer: Rc::clone(&self.pointer),
+                pointer_warp: Rc::clone(&self.pointer_warp),
                 content: Rc::clone(&content_cell),
                 geometry: Rc::clone(&geometry_cell),
                 shell: RailWindowShell::default(),
@@ -9025,6 +9096,8 @@ pub(crate) struct Control {
     activex_extent: Cell<SIZE>,
     pending_display_resize: Cell<Option<DisplayLayout>>,
     native_mstsc_display_layout: Cell<Option<(i32, i32)>>,
+    pointer: Rc<RefCell<crate::cursor::Pointer>>,
+    pointer_warp: Rc<Cell<Option<(HWND, POINT)>>>,
     frame: Rc<RefCell<Option<Frame>>>,
     presentation_surface: Rc<RefCell<Option<PresentationSurface>>>,
     rail_windows: RefCell<RailWindowManager>,
@@ -9403,11 +9476,15 @@ impl Control {
         let input_database = Rc::new(RefCell::new(InputDatabase::new()));
         let frame = Rc::new(RefCell::new(None));
         let presentation_surface = Rc::new(RefCell::new(None));
+        let pointer = Rc::new(RefCell::new(crate::cursor::Pointer::Default));
+        let pointer_warp = Rc::new(Cell::new(None));
         let rail_windows = RefCell::new(RailWindowManager::new(
             Rc::clone(&input_database),
             Rc::clone(&compatibility),
             Rc::clone(&frame),
             Rc::clone(&presentation_surface),
+            Rc::clone(&pointer),
+            Rc::clone(&pointer_warp),
         ));
         Self {
             class_id,
@@ -9476,6 +9553,8 @@ impl Control {
             activex_extent: Cell::new(SIZE { cx: 27_093, cy: 20_320 }),
             pending_display_resize: Cell::new(None),
             native_mstsc_display_layout: Cell::new(None),
+            pointer,
+            pointer_warp,
             frame,
             presentation_surface,
             rail_windows,
@@ -12256,6 +12335,30 @@ impl Control {
                     }
                     self.present_frame(update);
                 }
+                WorkerEvent::PointerHidden { hidden, .. } => {
+                    self.replace_pointer(if hidden {
+                        crate::cursor::Pointer::Hidden
+                    } else {
+                        crate::cursor::Pointer::Default
+                    });
+                }
+                WorkerEvent::PointerBitmap { pointer, .. } => {
+                    let pointer = if pointer.width == 0 && pointer.height == 0 {
+                        crate::cursor::Pointer::Hidden
+                    } else {
+                        match crate::cursor::OwnedCursor::new(&pointer) {
+                            Ok(cursor) => crate::cursor::Pointer::Custom(cursor),
+                            Err(error) => {
+                                tracing::warn!(?error, "Unable to create the server's native pointer");
+                                crate::cursor::Pointer::Default
+                            }
+                        }
+                    };
+                    self.replace_pointer(pointer);
+                }
+                WorkerEvent::PointerPosition { x, y, .. } => {
+                    self.move_native_pointer(x, y);
+                }
                 WorkerEvent::DisplayResizeFallback { .. } => self.report_display_resize_fallback(),
                 WorkerEvent::MonitorLayoutRejected { .. } => self.monitor_layout_rejected(),
                 WorkerEvent::RailWindowingOrders { orders, .. } => {
@@ -12568,8 +12671,7 @@ impl Control {
                 .unwrap_or_else(|| "IronRDP ActiveX".to_owned()),
         )
         .with_platform(MajorPlatformType::WINDOWS)
-        .with_certificate_validation(certificate_validation)
-        .with_pointer_software_rendering(true);
+        .with_certificate_validation(certificate_validation);
         let missing = builder.missing();
         if !missing.is_empty() {
             return ironrdp_agent::ipc::Response::typed_error(
@@ -12584,7 +12686,7 @@ impl Control {
                 ),
             );
         }
-        let config = match builder.build() {
+        let config = match crate::cursor::configure(builder).build() {
             Ok(config) => config,
             Err(error) => {
                 return ironrdp_agent::ipc::Response::typed_error(
@@ -13189,9 +13291,6 @@ impl Control {
             .with_use_redirection_server_name(use_redirection_server_name)
             .with_certificate_validation(certificate_validation)
             .with_egfx_persistent_cache(if bitmap_persistence { default_cache_path() } else { None })
-            // The GDI presenter has no hardware-cursor overlay, so cursor updates must be
-            // composited into the decoded framebuffer before it receives image events.
-            .with_pointer_software_rendering(true)
             .with_location_redirection(extended.enable_location_redirection)
             .with_max_touch_contacts(extended.max_touch_contacts)
             .with_audio_output_device(extended_properties::audio_device_selector(
@@ -13369,7 +13468,7 @@ impl Control {
         } else {
             builder
         };
-        let config = builder
+        let config = crate::cursor::configure(builder)
             .build()
             .map_err(|error| Error::new(E_INVALIDARG, format!("invalid RDP configuration: {error}")))?;
         *self.configured_monitor_topology.borrow_mut() = monitor_topology;
@@ -13491,6 +13590,39 @@ impl Control {
                                             }
                                         };
                                         match output {
+                                            RdpOutputEvent::PointerBitmap(pointer) => {
+                                                if !queue_worker_event(
+                                                    &worker_events,
+                                                    &worker_event_posted,
+                                                    hwnd,
+                                                    WorkerEvent::PointerBitmap { generation, pointer },
+                                                ) {
+                                                    break;
+                                                }
+                                            }
+                                            RdpOutputEvent::PointerPosition { x, y } => {
+                                                if !queue_worker_event(
+                                                    &worker_events,
+                                                    &worker_event_posted,
+                                                    hwnd,
+                                                    WorkerEvent::PointerPosition { generation, x, y },
+                                                ) {
+                                                    break;
+                                                }
+                                            }
+                                            RdpOutputEvent::PointerHidden | RdpOutputEvent::PointerDefault => {
+                                                if !queue_worker_event(
+                                                    &worker_events,
+                                                    &worker_event_posted,
+                                                    hwnd,
+                                                    WorkerEvent::PointerHidden {
+                                                        generation,
+                                                        hidden: matches!(output, RdpOutputEvent::PointerHidden),
+                                                    },
+                                                ) {
+                                                    break;
+                                                }
+                                            }
                                             RdpOutputEvent::Image { buffer, width, height } => {
                                                 if let Some(update) =
                                                     FrameUpdate::full(buffer, width.get(), height.get())
@@ -14608,6 +14740,7 @@ impl Control {
         self.next_frame_sequence.set(sequence);
         let dirty_region = update.region.clone();
         *self.frame.borrow_mut() = Some(frame);
+        self.refresh_pointer();
         let layout_generation = self.presentation_layout_generation.get();
         if layout_generation != 0 && self.traced_frame_layout_generation.replace(layout_generation) != layout_generation
         {
@@ -14628,9 +14761,12 @@ impl Control {
     }
 
     fn clear_frame(&self) {
+        self.pointer_warp.set(None);
+        self.replace_pointer(crate::cursor::Pointer::Default);
         self.screen_updates_suspended.set(false);
         self.suspended_frame.borrow_mut().take();
         let had_frame = self.frame.borrow_mut().take().is_some();
+        self.refresh_pointer();
         self.presentation_surface.borrow_mut().take();
         self.presentation_backbuffer.borrow_mut().take();
         if !had_frame {
@@ -15338,6 +15474,7 @@ impl Control {
     }
 
     fn release_input(&self) {
+        self.pointer_warp.set(None);
         input_policy::release_relative_mouse(self);
         input_policy::release_super_pan(self);
         self.release_touch_contacts();
@@ -15354,6 +15491,148 @@ impl Control {
         {
             tracing::warn!("Unable to enqueue ActiveX input release for the RDP session");
         }
+    }
+
+    fn set_pointer(&self, window: HWND, mut position: POINT) -> bool {
+        if !unsafe { ScreenToClient(window, &mut position) }.as_bool() {
+            return false;
+        }
+        let cursor = if self.mouse_position(window, position.x, position.y).is_some() {
+            self.pointer.borrow().handle()
+        } else {
+            crate::cursor::Pointer::Default.handle()
+        };
+        let cursor = match cursor {
+            Ok(cursor) => cursor,
+            Err(error) => {
+                tracing::warn!(?error, "Unable to select the native pointer");
+                return false;
+            }
+        };
+        unsafe { SetCursor(cursor) };
+        true
+    }
+
+    fn replace_pointer(&self, pointer: crate::cursor::Pointer) {
+        let previous = self.pointer.replace(pointer);
+        self.refresh_pointer();
+        drop(previous);
+    }
+
+    fn refresh_pointer(&self) {
+        let mut position = POINT::default();
+        if unsafe { GetCursorPos(&mut position) }.is_err() {
+            return;
+        }
+        let window = unsafe { WindowFromPoint(position) };
+        if window.0.is_null() {
+            return;
+        }
+        if window == self.activex_window.get() {
+            self.set_pointer(window, position);
+        } else if self
+            .rail_windows
+            .borrow()
+            .windows
+            .values()
+            .any(|projected| projected.hwnd == window)
+        {
+            unsafe {
+                SendMessageW(
+                    window,
+                    WM_SETCURSOR,
+                    Some(WPARAM(window.0 as usize)),
+                    Some(LPARAM(HTCLIENT as isize)),
+                )
+            };
+        }
+    }
+
+    fn move_native_pointer(&self, x: u16, y: u16) -> bool {
+        let mut current = POINT::default();
+        // Server warps must not pull the pointer out of another application or the local chrome.
+        if self.state.get() != ConnectionState::Connected
+            || !input_policy::server_mouse_moves_enabled(self)
+            || unsafe { GetCursorPos(&mut current) }.is_err()
+        {
+            return false;
+        }
+        let window = unsafe { WindowFromPoint(current) };
+        if window.0.is_null()
+            || unsafe { GetAncestor(window, GA_ROOT) } != unsafe { GetForegroundWindow() }
+            || !unsafe { ScreenToClient(window, &mut current) }.as_bool()
+        {
+            return false;
+        }
+        let position = if window == self.activex_window.get() {
+            self.mouse_position(window, current.x, current.y)
+                .and_then(|_| self.native_pointer_position(window, x, y))
+        } else {
+            self.rail_windows
+                .borrow()
+                .windows
+                .values()
+                .find(|projected| projected.hwnd == window)
+                .and_then(|projected| {
+                    projected_rail_mouse_position(&projected.context, window, current.x, current.y)
+                        .and_then(|_| projected_rail_pointer_position(&projected.context, window, x, y))
+                })
+        };
+        let Some(client_position) = position else {
+            return false;
+        };
+        let mut position = client_position;
+        if !unsafe { ClientToScreen(window, &mut position) }.as_bool() {
+            tracing::warn!("Unable to map the server pointer to screen coordinates");
+            return false;
+        }
+        if unsafe { WindowFromPoint(position) } != window {
+            return false;
+        }
+        self.pointer_warp.set(Some((window, client_position)));
+        // UNTESTED: an active input desktop must accept this warp without drawing into the frame.
+        // The inactive-desktop fixture checks mapping and rejection, not physical pointer movement.
+        if let Err(error) = unsafe { SetCursorPos(position.x, position.y) } {
+            self.pointer_warp.set(None);
+            tracing::warn!(?error, "Unable to apply the server pointer position");
+            return false;
+        }
+        true
+    }
+
+    fn native_pointer_position(&self, window: HWND, x: u16, y: u16) -> Option<POINT> {
+        let frame = self.frame.borrow();
+        let frame = frame.as_ref()?;
+        if !(x < frame.width && y < frame.height) {
+            return None;
+        }
+        let mut client = RECT::default();
+        unsafe { GetClientRect(window, &mut client) }.ok()?;
+        let (left, top, width, height) = self.frame_viewport(&client, frame.width, frame.height);
+        let x = i64::from(left)
+            + i64::from(crate::cursor::map_coordinate(
+                i32::from(x),
+                i32::from(frame.width),
+                width,
+            )?);
+        let y = i64::from(top)
+            + i64::from(crate::cursor::map_coordinate(
+                i32::from(y),
+                i32::from(frame.height),
+                height,
+            )?);
+        // Zoom can crop the remote desktop; an offscreen position must not escape the client area.
+        if !(i64::from(client.left) <= x
+            && x < i64::from(client.right)
+            && i64::from(client.top) <= y
+            && y < i64::from(client.bottom))
+        {
+            return None;
+        }
+        Some(POINT {
+            x: i32::try_from(x).ok()?,
+            y: i32::try_from(y).ok()?,
+        })
     }
 
     fn mouse_position(&self, window: HWND, x: i32, y: i32) -> Option<MousePosition> {
@@ -15527,6 +15806,10 @@ impl Control {
             return message != windows::Win32::UI::WindowsAndMessaging::WM_INPUT;
         }
         match message {
+            WM_SETCURSOR if lparam.0 & 0xffff == HTCLIENT as isize && wparam.0 == window.0 as usize => {
+                let mut position = POINT::default();
+                unsafe { GetCursorPos(&mut position) }.is_ok() && self.set_pointer(window, position)
+            }
             input_policy::WM_UPDATE_INPUT_POLICY => {
                 if !input_policy::local_input_enabled(self, window) {
                     self.release_input();
@@ -15644,6 +15927,9 @@ impl Control {
                 }
                 let x = i32::from(lparam.0 as i32 as i16);
                 let y = i32::from((lparam.0 >> 16) as i16);
+                if crate::cursor::consume_warp(&self.pointer_warp, window, POINT { x, y }) {
+                    return true;
+                }
                 if let Some(position) = self.mouse_position(window, x, y) {
                     self.apply_input([Operation::MouseMove(position)]);
                 }
@@ -19282,6 +19568,9 @@ fn queue_worker_event(
         | WorkerEvent::RailExecuteFailed { .. }
         | WorkerEvent::RdpeiInputState { .. }
         | WorkerEvent::ServerInputFlags { .. }
+        | WorkerEvent::PointerHidden { .. }
+        | WorkerEvent::PointerBitmap { .. }
+        | WorkerEvent::PointerPosition { .. }
         | WorkerEvent::SessionNotification { .. }
         | WorkerEvent::RailControl { .. }
         | WorkerEvent::RailWindowSurfaces { .. }
@@ -19426,6 +19715,7 @@ fn acquire_connection_bar_class() -> Result<()> {
         let instance = unsafe { GetModuleHandleW(None) }?;
         let class = WNDCLASSW {
             lpfnWndProc: Some(connection_bar_window_proc),
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
             hInstance: windows::Win32::Foundation::HINSTANCE(instance.0),
             lpszClassName: w!("IronRDP.ActiveX.ConnectionBar"),
             ..Default::default()
@@ -19501,6 +19791,7 @@ fn acquire_connection_health_class() -> Result<()> {
         let instance = unsafe { GetModuleHandleW(None) }?;
         let class = WNDCLASSW {
             lpfnWndProc: Some(connection_health_window_proc),
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
             hInstance: windows::Win32::Foundation::HINSTANCE(instance.0),
             lpszClassName: w!("IronRDP.ActiveX.ConnectionHealth"),
             ..Default::default()
@@ -19764,7 +20055,7 @@ unsafe extern "system" fn renderer_window_proc(hwnd: HWND, message: u32, wparam:
                 false
             };
             if handled {
-                if matches!(message, WM_XBUTTONDOWN | WM_XBUTTONUP) {
+                if matches!(message, WM_SETCURSOR | WM_XBUTTONDOWN | WM_XBUTTONUP) {
                     LRESULT(1)
                 } else {
                     LRESULT(0)
@@ -27602,6 +27893,8 @@ try {
             Rc::new(RefCell::new(CompatibilitySettings::default())),
             Rc::new(RefCell::new(None)),
             Rc::new(RefCell::new(None)),
+            Rc::default(),
+            Rc::default(),
         );
         manager.start(Some(input_sender.clone()));
         manager.apply_window_order(ProjectedRailWindowOrder {
@@ -27677,6 +27970,8 @@ try {
             Rc::new(RefCell::new(CompatibilitySettings::default())),
             Rc::new(RefCell::new(None)),
             Rc::new(RefCell::new(None)),
+            Rc::default(),
+            Rc::default(),
         );
         manager.start(Some(input_sender));
         manager.apply_window_order(ProjectedRailWindowOrder {
@@ -27791,6 +28086,8 @@ try {
             Rc::new(RefCell::new(CompatibilitySettings::default())),
             Rc::new(RefCell::new(None)),
             Rc::new(RefCell::new(None)),
+            Rc::default(),
+            Rc::default(),
         );
         manager.start(Some(input_sender));
         manager.apply_window_order(ProjectedRailWindowOrder {
@@ -28179,6 +28476,581 @@ try {
     }
 
     #[test]
+    #[ignore = "requires an owned private desktop"]
+    fn native_pointer_shape_selects_a_cursor_without_damaging_the_desktop() {
+        // oracle: spec MS-RDPBCGR §2.2.9.1.1.4.4; Win32 ICONINFO §Members.
+        use ironrdp_graphics::image_processing::PixelFormat;
+        use ironrdp_pdu::input::fast_path::FastPathInputEvent;
+        use ironrdp_pdu::input::mouse::{MousePdu, PointerFlags};
+        use ironrdp_pdu::pointer::{
+            CachedPointerAttribute, ColorPointerAttribute, Point16, PointerPositionAttribute, PointerUpdateData,
+        };
+        use ironrdp_session::fast_path::{ProcessorBuilder, UpdateKind};
+        use ironrdp_session::image::DecodedImage;
+        use windows::Win32::Graphics::Gdi::{GetUpdateRect, ValidateRect};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetCursor, GetIconInfo, HICON, ICONINFO, IDC_ARROW, LoadCursorW,
+        };
+
+        let window = OffscreenPaintWindow::new(320, 160);
+        require_private_cursor_desktop(window.0);
+        let config = crate::cursor::configure(
+            ConfigBuilder::new()
+                .with_destination(Destination::new("127.0.0.1").unwrap())
+                .with_client_build(0)
+                .with_client_dir(String::new())
+                .with_platform(MajorPlatformType::WINDOWS)
+                .with_client_name("cursor-fixture".to_owned())
+                .with_username("cursor-fixture")
+                .with_password("synthetic-fixture-only"),
+        )
+        .build()
+        .unwrap();
+        let mut processor = ProcessorBuilder {
+            io_channel_id: 1003,
+            user_channel_id: 1001,
+            share_id: 0,
+            enable_server_pointer: true,
+            pointer_software_rendering: config.connector().pointer_software_rendering,
+        }
+        .build();
+        let mut image = DecodedImage::new(PixelFormat::RgbA32, 100, 100);
+        let decoded_before = image.data().to_vec();
+        let xor_mask = [0xe0, 0x80, 0x10].repeat(16 * 16);
+        let outputs = processor
+            .process_pointer_update(
+                &mut image,
+                PointerUpdateData::Color(ColorPointerAttribute {
+                    cache_index: 0,
+                    hot_spot: Point16 { x: 3, y: 5 },
+                    width: 16,
+                    height: 16,
+                    xor_mask: &xor_mask,
+                    and_mask: &[0; 32],
+                }),
+            )
+            .unwrap();
+        let [UpdateKind::PointerBitmap(pointer)] = outputs.as_slice() else {
+            panic!("native pointer updates must emit a shape, not framebuffer damage: {outputs:?}");
+        };
+        assert_eq!(image.data(), decoded_before);
+        let control = Control::new();
+        control.compatibility.borrow_mut().smart_sizing = true;
+        control.present_frame(full_frame_update(100, 100, 0x0012_3456));
+        let original_pixels = window.paint(&control);
+        let sequence = control.next_frame_sequence.get();
+        assert!(unsafe { ValidateRect(Some(window.0), None) }.as_bool());
+        control.events.events.lock().unwrap().push(WorkerEvent::PointerBitmap {
+            generation: 0,
+            pointer: Arc::clone(pointer),
+        });
+        control.activex_window.set(window.0);
+        control.dispatch_pending_events();
+        control.activex_window.set(HWND(ptr::null_mut()));
+        assert!(control.set_pointer(window.0, POINT { x: 160, y: 80 }));
+        let cursor = unsafe { GetCursor() };
+        let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap();
+        assert!(!cursor.is_invalid(), "a custom pointer must be visible");
+        assert_ne!(cursor, arrow, "the server shape must be a native custom cursor");
+        let mut info = ICONINFO::default();
+        unsafe { GetIconInfo(HICON(cursor.0), &mut info) }.unwrap();
+        assert!(!info.fIcon.as_bool());
+        assert_eq!((info.xHotspot, info.yHotspot), (3, 5));
+        unsafe {
+            assert!(DeleteObject(HGDIOBJ(info.hbmColor.0)).as_bool());
+            assert!(DeleteObject(HGDIOBJ(info.hbmMask.0)).as_bool());
+        }
+        assert_eq!(control.next_frame_sequence.get(), sequence);
+        assert!(!unsafe { GetUpdateRect(window.0, None, false) }.as_bool());
+        assert_eq!(window.paint(&control), original_pixels);
+
+        let movement = processor
+            .process_pointer_update(
+                &mut image,
+                PointerUpdateData::SetPosition(PointerPositionAttribute { x: 40, y: 60 }),
+            )
+            .unwrap();
+        assert!(matches!(
+            movement.as_slice(),
+            [UpdateKind::PointerPosition { x: 40, y: 60 }]
+        ));
+        let mut stage = ironrdp_session::ActiveStageBuilder {
+            static_channels: Default::default(),
+            user_channel_id: 1001,
+            io_channel_id: 1003,
+            message_channel_id: None,
+            share_id: 0,
+            compression_type: None,
+            enable_server_pointer: true,
+            pointer_software_rendering: config.connector().pointer_software_rendering,
+        }
+        .build();
+        let local_movement = FastPathInputEvent::MouseEvent(MousePdu {
+            flags: PointerFlags::MOVE,
+            x_position: 70,
+            y_position: 80,
+            number_of_wheel_rotation_units: 0,
+        });
+        assert!(
+            stage
+                .process_input_pointer(&mut image, &[local_movement])
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(image.data(), decoded_before);
+        control.activex_window.set(window.0);
+        control
+            .events
+            .events
+            .lock()
+            .unwrap()
+            .push(WorkerEvent::PointerPosition {
+                generation: 0,
+                x: 40,
+                y: 60,
+            });
+        control.dispatch_pending_events();
+        control.activex_window.set(HWND(ptr::null_mut()));
+        assert_eq!(control.next_frame_sequence.get(), sequence);
+        assert!(!unsafe { GetUpdateRect(window.0, None, false) }.as_bool());
+        assert_eq!(window.paint(&control), original_pixels);
+
+        let cached = processor
+            .process_pointer_update(
+                &mut image,
+                PointerUpdateData::Cached(CachedPointerAttribute { cache_index: 0 }),
+            )
+            .unwrap();
+        assert!(!cached.iter().any(|update| matches!(update, UpdateKind::Region(_))));
+        let Some(UpdateKind::PointerBitmap(pointer)) = cached.last() else {
+            panic!("cached pointer must produce native appearance updates: {cached:?}");
+        };
+        control.events.events.lock().unwrap().push(WorkerEvent::PointerBitmap {
+            generation: 0,
+            pointer: Arc::clone(pointer),
+        });
+        control.dispatch_pending_events();
+        assert!(
+            unsafe { GetIconInfo(HICON(cursor.0), &mut ICONINFO::default()) }.is_err(),
+            "replacement must release the previous owned cursor"
+        );
+        assert!(control.set_pointer(window.0, POINT { x: 160, y: 80 }));
+        let replacement = unsafe { GetCursor() };
+        assert!(!replacement.is_invalid());
+        control.clear_frame();
+        assert_eq!(unsafe { GetCursor() }, arrow);
+        assert!(
+            unsafe { GetIconInfo(HICON(replacement.0), &mut ICONINFO::default()) }.is_err(),
+            "disconnect must release the selected owned cursor"
+        );
+    }
+
+    fn require_private_cursor_desktop(window: HWND) {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::StationsAndDesktops::{GetThreadDesktop, GetUserObjectInformationW, UOI_NAME};
+
+        let thread = unsafe { GetWindowThreadProcessId(window, None) };
+        let desktop = unsafe { GetThreadDesktop(thread) }.unwrap();
+        let mut name = [0u16; 128];
+        unsafe {
+            GetUserObjectInformationW(
+                HANDLE(desktop.0),
+                UOI_NAME,
+                Some(name.as_mut_ptr().cast()),
+                u32::try_from(size_of_val(&name)).unwrap(),
+                None,
+            )
+        }
+        .unwrap();
+        let length = name.iter().position(|&value| value == 0).unwrap();
+        assert!(
+            String::from_utf16(&name[..length])
+                .unwrap()
+                .starts_with("ironrdp-cursor-"),
+            "cursor selection tests must never run on the shared desktop"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an owned private desktop"]
+    fn native_pointer_visibility_is_confined_to_the_remote_viewport() {
+        // oracle: spec Win32 SetCursor §Parameters; WM_SETCURSOR §Return value.
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetCursor, HTCAPTION, IDC_ARROW, LoadCursorW, SetCursor, WM_SETCURSOR,
+        };
+
+        struct RestoreCursor(windows::Win32::UI::WindowsAndMessaging::HCURSOR);
+        impl Drop for RestoreCursor {
+            fn drop(&mut self) {
+                unsafe { SetCursor(Some(self.0)) };
+            }
+        }
+
+        let window = OffscreenPaintWindow::new(320, 160);
+        require_private_cursor_desktop(window.0);
+        let _restore = RestoreCursor(unsafe { GetCursor() });
+        let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.expect("system arrow");
+        let point = POINT { x: 160, y: 80 };
+        unsafe {
+            SetWindowPos(
+                window.0,
+                None,
+                point.x - 160,
+                point.y - 80,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        }
+        .expect("position hidden window under the stationary cursor");
+        let control = Control::new();
+        control.compatibility.borrow_mut().smart_sizing = true;
+        control.present_frame(full_frame_update(100, 100, 0));
+        control.events.events.lock().unwrap().push(WorkerEvent::PointerHidden {
+            generation: 0,
+            hidden: true,
+        });
+        control.dispatch_pending_events();
+        unsafe { SetCursor(Some(arrow)) };
+
+        assert!(control.set_pointer(window.0, point));
+        assert!(
+            unsafe { GetCursor() }.0.is_null(),
+            "the server's hidden pointer must hide the native cursor"
+        );
+
+        unsafe { SetCursor(Some(arrow)) };
+        assert!(!control.handle_activex_window_message(
+            window.0,
+            WM_SETCURSOR,
+            WPARAM(window.0.0 as usize),
+            LPARAM(HTCAPTION as isize)
+        ));
+        assert_eq!(unsafe { GetCursor() }, arrow, "nonclient cursor belongs to Windows");
+
+        unsafe { SetWindowPos(window.0, None, point.x, point.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE) }
+            .expect("put the stationary pointer in the letterbox");
+        unsafe { SetCursor(None) };
+        assert!(control.set_pointer(window.0, point));
+        assert_eq!(
+            unsafe { GetCursor() },
+            arrow,
+            "letterbox must retain a visible local pointer"
+        );
+
+        unsafe {
+            SetWindowPos(
+                window.0,
+                None,
+                point.x - 160,
+                point.y - 80,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        }
+        .expect("put the stationary pointer back over the frame");
+        control.events.events.lock().unwrap().push(WorkerEvent::PointerHidden {
+            generation: 0,
+            hidden: false,
+        });
+        control.dispatch_pending_events();
+        unsafe { SetCursor(None) };
+        assert!(control.set_pointer(window.0, point));
+        assert_eq!(
+            unsafe { GetCursor() },
+            arrow,
+            "server default-pointer update must restore the arrow"
+        );
+
+        control.events.events.lock().unwrap().push(WorkerEvent::PointerBitmap {
+            generation: 0,
+            pointer: Arc::new(DecodedPointer {
+                width: 0,
+                height: 0,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                bitmap_data: Vec::new(),
+            }),
+        });
+        control.dispatch_pending_events();
+        assert!(control.set_pointer(window.0, point));
+        assert!(
+            unsafe { GetCursor() }.is_invalid(),
+            "an invisible shape must hide the cursor"
+        );
+        control.clear_frame();
+        unsafe { SetCursor(None) };
+        assert!(control.set_pointer(window.0, point));
+        assert_eq!(
+            unsafe { GetCursor() },
+            arrow,
+            "disconnect must restore the local cursor"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an owned private desktop"]
+    fn native_pointer_alpha_mask_and_orientation_survive_win32_creation() {
+        // oracle: spec Win32 "Creating an Alpha Blended Cursor"; DrawIconEx §Remarks.
+        use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx, HICON};
+
+        let window = OffscreenPaintWindow::new(4, 2);
+        require_private_cursor_desktop(window.0);
+        let cursor = crate::cursor::OwnedCursor::new(&DecodedPointer {
+            width: 2,
+            height: 2,
+            hotspot_x: 1,
+            hotspot_y: 0,
+            bitmap_data: vec![255, 0, 0, 255, 255, 0, 0, 128, 255, 255, 255, 0, 0, 255, 0, 255],
+        })
+        .unwrap();
+        let pointer = crate::cursor::Pointer::Custom(cursor);
+        let cursor = pointer.handle().unwrap().unwrap();
+        let target = PresentationBackbuffer::new(2, 2).unwrap();
+        unsafe { slice::from_raw_parts_mut(target.pixels, 4) }.fill(0x0000_00ff);
+        unsafe { DrawIconEx(target.device_context, 0, 0, HICON(cursor.0), 2, 2, 0, None, DI_NORMAL) }.unwrap();
+        assert_eq!(
+            read_paint_pixels(&target),
+            [0x00ff_0000, 0x0080_007f, 0x0000_00ff, 0x0000_ff00]
+        );
+        let pointer = crate::cursor::Pointer::Custom(
+            crate::cursor::OwnedCursor::new(&DecodedPointer {
+                width: 2,
+                height: 2,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                bitmap_data: [255, 255, 255, 0].repeat(4),
+            })
+            .unwrap(),
+        );
+        let cursor = pointer.handle().unwrap().unwrap();
+        unsafe { slice::from_raw_parts_mut(target.pixels, 4) }.fill(0x0000_00ff);
+        unsafe { DrawIconEx(target.device_context, 0, 0, HICON(cursor.0), 2, 2, 0, None, DI_NORMAL) }.unwrap();
+        assert_eq!(read_paint_pixels(&target), [0x0000_00ff; 4]);
+    }
+
+    #[test]
+    fn native_pointer_scaled_positions_round_trip_through_input_mapping() {
+        // oracle: user requirement to preserve smart-sizing and zoom coordinate mapping.
+        let window = OffscreenPaintWindow::new(320, 160);
+        let control = Control::new();
+        control.compatibility.borrow_mut().smart_sizing = true;
+        control.present_frame(full_frame_update(100, 100, 0));
+        for zoom in [100, 175, 200] {
+            control.compatibility.borrow_mut().zoom_level = zoom;
+            for coordinate in 0..100 {
+                if let Some(point) = control.native_pointer_position(window.0, coordinate, coordinate) {
+                    assert_eq!(
+                        control.mouse_position(window.0, point.x, point.y),
+                        Some(MousePosition {
+                            x: coordinate,
+                            y: coordinate
+                        }),
+                        "zoom {zoom}, remote coordinate {coordinate}"
+                    );
+                }
+            }
+            let context = cropped_rail_paint_context(&control);
+            context.content.set(ProjectedRailContent {
+                x: 20,
+                y: 30,
+                width: 50,
+                height: 50,
+            });
+            for coordinate in 0..50 {
+                let point =
+                    projected_rail_pointer_position(&context, window.0, 20 + coordinate, 30 + coordinate).unwrap();
+                assert_eq!(
+                    projected_rail_mouse_position(&context, window.0, point.x, point.y),
+                    Some(MousePosition {
+                        x: 20 + coordinate,
+                        y: 30 + coordinate
+                    }),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_pointer_warp_echo_is_not_sent_back_to_the_server() {
+        // oracle: user requirement to preserve server moves rather than feed quantized moves back as user input.
+        let window = OffscreenPaintWindow::new(50, 50);
+        let control = Control::new();
+        control.compatibility.borrow_mut().allow_background_input = 1;
+        control.compatibility.borrow_mut().smart_sizing = true;
+        control.present_frame(full_frame_update(100, 100, 0));
+        let (sender, mut receiver) = RdpInputSender::channel(4);
+        control.input_sender.replace(Some(sender));
+        control.state.set(ConnectionState::Connected);
+        let point = control.native_pointer_position(window.0, 41, 41).unwrap();
+        control.pointer_warp.set(Some((window.0, point)));
+        let position = LPARAM(((point.y << 16) | point.x) as isize);
+        assert!(control.handle_activex_window_message(window.0, WM_MOUSEMOVE, WPARAM(0), position));
+        assert!(receiver.try_recv().is_err(), "the server's warp must not echo as input");
+        assert!(control.handle_activex_window_message(window.0, WM_MOUSEMOVE, WPARAM(0), LPARAM((22 << 16) | 22),));
+        let RdpInputEvent::FastPath(events) = receiver.try_recv().unwrap() else {
+            panic!("a subsequent mouse message must still reach the server");
+        };
+        assert!(matches!(events.as_slice(), [FastPathInputEvent::MouseEvent(event)]
+                if event.x_position == 44 && event.y_position == 44));
+        assert!(control.handle_activex_window_message(window.0, WM_MOUSEMOVE, WPARAM(0), position));
+        assert!(
+            receiver.try_recv().is_ok(),
+            "only the single synthetic move is suppressed"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an owned private desktop"]
+    fn native_pointer_remoteapp_and_local_chrome_select_their_own_cursors() {
+        // oracle: user requirement to preserve window boundaries; WM_SETCURSOR and WNDCLASSW cursor behavior.
+        use windows::Win32::UI::WindowsAndMessaging::GetCursor;
+
+        let window = OffscreenPaintWindow::new(100, 100);
+        require_private_cursor_desktop(window.0);
+        let control = Control::new();
+        let context = cropped_rail_paint_context(&control);
+        control.replace_pointer(crate::cursor::Pointer::Custom(
+            crate::cursor::OwnedCursor::new(&DecodedPointer {
+                width: 2,
+                height: 2,
+                hotspot_x: 1,
+                hotspot_y: 1,
+                bitmap_data: [255; 4].repeat(4),
+            })
+            .unwrap(),
+        ));
+        assert!(handle_projected_rail_window_message(
+            window.0,
+            &context,
+            WM_SETCURSOR,
+            WPARAM(window.0.0 as usize),
+            LPARAM(HTCLIENT as isize),
+        ));
+        let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap();
+        assert!(!unsafe { GetCursor() }.is_invalid());
+        assert_ne!(unsafe { GetCursor() }, arrow);
+        control.replace_pointer(crate::cursor::Pointer::Hidden);
+        assert!(handle_projected_rail_window_message(
+            window.0,
+            &context,
+            WM_SETCURSOR,
+            WPARAM(window.0.0 as usize),
+            LPARAM(HTCLIENT as isize),
+        ));
+        assert!(unsafe { GetCursor() }.is_invalid());
+        control.clear_frame();
+        assert!(handle_projected_rail_window_message(
+            window.0,
+            &context,
+            WM_SETCURSOR,
+            WPARAM(window.0.0 as usize),
+            LPARAM(HTCLIENT as isize),
+        ));
+        assert_eq!(unsafe { GetCursor() }, arrow);
+
+        let classes = [
+            (
+                acquire_connection_bar_class as fn() -> Result<()>,
+                w!("IronRDP.ActiveX.ConnectionBar"),
+            ),
+            (acquire_connection_health_class, w!("IronRDP.ActiveX.ConnectionHealth")),
+        ];
+        for (acquire, name) in classes {
+            acquire().unwrap();
+            let callback = Rc::new(ControlWindowContext {
+                control: ptr::null(),
+                module: com::retain_module_reference().unwrap(),
+                closing: AtomicBool::new(true),
+                window_reference_released: Cell::new(false),
+                orphaned: AtomicBool::new(false),
+            });
+            let callback_raw = Rc::into_raw(Rc::clone(&callback));
+            let local = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    name,
+                    w!(""),
+                    WS_POPUP,
+                    0,
+                    0,
+                    100,
+                    100,
+                    None,
+                    None,
+                    None,
+                    Some(callback_raw.cast()),
+                )
+            }
+            .unwrap();
+            unsafe {
+                SetCursor(None);
+                SendMessageW(
+                    local,
+                    WM_SETCURSOR,
+                    Some(WPARAM(local.0 as usize)),
+                    Some(LPARAM(HTCLIENT as isize)),
+                );
+            }
+            let selected = unsafe { GetCursor() };
+            unsafe { DestroyWindow(local) }.unwrap();
+            assert!(callback.window_reference_released.get());
+            assert_eq!(
+                selected, arrow,
+                "a local popup must not inherit the hidden remote cursor"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an owned private desktop"]
+    fn native_pointer_position_respects_resize_letterboxing_and_cropping() {
+        // oracle: user requirement to preserve viewport and smart-sizing coordinate mapping.
+        let window = OffscreenPaintWindow::new(320, 160);
+        require_private_cursor_desktop(window.0);
+        let control = Control::new();
+        control.compatibility.borrow_mut().smart_sizing = true;
+        control.present_frame(full_frame_update(100, 100, 0));
+        let point = control.native_pointer_position(window.0, 50, 50).unwrap();
+        assert_eq!((point.x, point.y), (160, 80));
+        let point = control.native_pointer_position(window.0, 0, 0).unwrap();
+        assert_eq!((point.x, point.y), (80, 0));
+        assert!(control.native_pointer_position(window.0, 100, 50).is_none());
+
+        control.compatibility.borrow_mut().zoom_level = 200;
+        assert!(control.native_pointer_position(window.0, 50, 24).is_none());
+        let point = control.native_pointer_position(window.0, 50, 25).unwrap();
+        assert_eq!((point.x, point.y), (160, 0));
+        assert!(control.native_pointer_position(window.0, 50, 75).is_none());
+
+        control.compatibility.borrow_mut().zoom_level = 100;
+        unsafe { SetWindowPos(window.0, None, 0, 0, 160, 320, SWP_NOACTIVATE | SWP_NOMOVE) }.unwrap();
+        let point = control.native_pointer_position(window.0, 50, 50).unwrap();
+        assert_eq!((point.x, point.y), (80, 160));
+        control.activex_window.set(window.0);
+        control.state.set(ConnectionState::Connected);
+        assert!(
+            !control.move_native_pointer(0, 0),
+            "inactive renderer must reject server warps"
+        );
+        control
+            .events
+            .events
+            .lock()
+            .unwrap()
+            .push(WorkerEvent::PointerPosition {
+                generation: 0,
+                x: 0,
+                y: 0,
+            });
+        control.dispatch_pending_events();
+        control.activex_window.set(HWND(ptr::null_mut()));
+        control.clear_frame();
+        assert!(control.native_pointer_position(window.0, 0, 0).is_none());
+    }
+
+    #[test]
     fn gdi_desktop_downscale_preserves_color_and_letterboxing() {
         // oracle: spec Win32 SetStretchBltMode, HALFTONE approximates source-block averages.
         // Equal samples average to (127.5, 191.5, 223.5).
@@ -28325,6 +29197,8 @@ try {
             compatibility: Rc::clone(&control.compatibility),
             frame: Rc::clone(&control.frame),
             presentation_surface: Rc::clone(&control.presentation_surface),
+            pointer: Rc::clone(&control.pointer),
+            pointer_warp: Rc::clone(&control.pointer_warp),
             content: Rc::new(Cell::new(ProjectedRailContent {
                 x: 1,
                 y: 1,
