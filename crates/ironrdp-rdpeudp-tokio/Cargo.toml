@@ -15,6 +15,12 @@ categories.workspace = true
 [lib]
 doctest = false
 
+[[test]]
+name = "tls_provider"
+path = "tests/tls_provider.rs"
+# With ring as the only provider compiled into rustls, and none named by `ironrdp-tls`.
+required-features = ["rustls-ring"]
+
 [features]
 # No default: matches `ironrdp-tls`'s own stance. Consumers must select one
 # of these features or install a process-default CryptoProvider before

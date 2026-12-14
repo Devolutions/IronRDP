@@ -9934,8 +9934,12 @@ async fn rdstls_redirection_rejects_an_unreported_tls_certificate_before_authent
             tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()),
         );
         let tls = tokio_rustls::TlsAcceptor::from(Arc::new(
-            tokio_rustls::rustls::ServerConfig::builder()
-                .with_no_client_auth()
+            tokio_rustls::rustls::ServerConfig::builder_with_provider(Arc::new(
+                tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
                 .with_single_cert(vec![certified.cert.der().clone()], key)
                 .unwrap(),
         ));
