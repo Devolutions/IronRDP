@@ -1,0 +1,372 @@
+using System.Text;
+using Devolutions.IronRdp.Diplomat;
+
+namespace Devolutions.IronRdp;
+
+/// <summary>
+/// Well-known Windows / MS-RDPECLIP standard clipboard format identifiers.
+/// </summary>
+public static class RdpClipboardFormats
+{
+    public const uint Text = 1;
+    public const uint Dib = 8;
+    public const uint UnicodeText = 13;
+}
+
+/// <summary>
+/// A clipboard format advertised by either endpoint.
+/// </summary>
+public readonly record struct RdpClipboardFormat(uint Id, string? Name = null);
+
+/// <summary>
+/// High-level event callbacks delivered on the thread calling <see cref="RdpClient.PollEvents"/>
+/// or <see cref="RdpClient.WaitAndPollEvents"/>.
+/// </summary>
+/// <remarks>
+/// <para>
+/// <paramref name="pixels"/> and <paramref name="rgba"/> are zero-copy views into Rust memory
+/// and are valid only for the duration of the callback.
+/// </para>
+/// <para>
+/// Throw <see cref="CallbackException"/> with <see cref="CallbackError.Cancelled"/> or
+/// <see cref="CallbackError.Failed"/> to abort polling with a specific error code.
+/// </para>
+/// </remarks>
+public interface IRdpClientListener
+{
+    void OnConnected() { }
+    void OnDesktopSize(ushort width, ushort height) { }
+    void OnDesktopUpdate(DesktopFrameUpdate update, ReadOnlySpan<uint> pixels) { }
+    void OnPointerDefault() { }
+    void OnPointerHidden() { }
+    void OnPointerPosition(ushort x, ushort y) { }
+    void OnPointerBitmap(PointerBitmapInfo info, ReadOnlySpan<byte> rgba) { }
+    void OnServerRedirected(string target) { }
+    void OnKeyboardIndicators(ushort ledFlags) { }
+    void OnConnectionFailure(string message) { }
+    void OnTerminated(DisconnectReasonKind kind, string message) { }
+}
+
+/// <summary>
+/// High-level clipboard callbacks delivered on the thread calling <see cref="RdpClient.PollEvents"/>
+/// or <see cref="RdpClient.WaitAndPollEvents"/> when managed clipboard mode is enabled.
+/// </summary>
+public interface IRdpClipboardListener
+{
+    void OnReady() { }
+    void OnRequestFormatList() { }
+    void OnFormatListResponse(bool accepted) { }
+    void OnRemoteCopy(IReadOnlyList<RdpClipboardFormat> formats) { }
+    void OnFormatDataRequest(uint formatId) { }
+    void OnFormatDataResponse(bool isError, ReadOnlySpan<byte> data) { }
+}
+
+/// <summary>
+/// Outbound clipboard operations for an active <see cref="RdpClient"/> session.
+/// </summary>
+public sealed class RdpClientClipboard
+{
+    private readonly RdpClientSession _session;
+
+    internal RdpClientClipboard(RdpClientSession session)
+    {
+        _session = session;
+    }
+
+    public void CopyText() => _session.ClipboardCopyUnicodeText();
+
+    public void CopyFormats(params RdpClipboardFormat[] formats) =>
+        CopyFormats((IEnumerable<RdpClipboardFormat>)formats);
+
+    public void CopyFormats(IEnumerable<RdpClipboardFormat> formats)
+    {
+        ArgumentNullException.ThrowIfNull(formats);
+        using var list = ClipboardFormatList.New();
+        foreach (var format in formats)
+        {
+            if (string.IsNullOrEmpty(format.Name))
+            {
+                list.AddFormat(format.Id);
+            }
+            else
+            {
+                list.AddNamedFormat(format.Id, format.Name);
+            }
+        }
+        _session.ClipboardCopyFormats(list);
+    }
+
+    public void RequestText() => _session.ClipboardRequestFormatData(RdpClipboardFormats.UnicodeText);
+
+    public void RequestFormatData(uint formatId) => _session.ClipboardRequestFormatData(formatId);
+
+    public void SubmitText(string text)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        _session.ClipboardSubmitFormatData(EncodeUnicodeText(text));
+    }
+
+    public void SubmitFormatData(ReadOnlySpan<byte> data)
+    {
+        _session.ClipboardSubmitFormatData(data.ToArray());
+    }
+
+    public void SubmitFormatData(byte[] data)
+    {
+        ArgumentNullException.ThrowIfNull(data);
+        _session.ClipboardSubmitFormatData(data);
+    }
+
+    public void SubmitFormatDataError() => _session.ClipboardSubmitFormatDataError();
+
+    /// <summary>
+    /// Encodes a .NET string as null-terminated UTF-16LE bytes for <c>CF_UNICODETEXT</c>.
+    /// </summary>
+    public static byte[] EncodeUnicodeText(string text)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        var byteCount = Encoding.Unicode.GetByteCount(text);
+        var bytes = new byte[byteCount + 2];
+        Encoding.Unicode.GetBytes(text, bytes);
+        return bytes;
+    }
+
+    /// <summary>
+    /// Decodes a <c>CF_UNICODETEXT</c> payload (null-terminated UTF-16LE) into a .NET string.
+    /// </summary>
+    public static string DecodeUnicodeText(ReadOnlySpan<byte> data)
+    {
+        if (data.IsEmpty)
+        {
+            return string.Empty;
+        }
+
+        // Trim any trailing odd byte and stop at the first UTF-16 NUL terminator.
+        int evenLength = data.Length & ~1;
+        int end = evenLength;
+        for (int i = 0; i < evenLength; i += 2)
+        {
+            if (data[i] == 0 && data[i + 1] == 0)
+            {
+                end = i;
+                break;
+            }
+        }
+
+        return Encoding.Unicode.GetString(data[..end]);
+    }
+}
+
+/// <summary>
+/// High-level .NET RDP client backed by Rust's <c>ironrdp-client</c> engine.
+/// </summary>
+/// <remarks>
+/// Rust owns the connection lifecycle, TLS, channels, and background Tokio runtime thread.
+/// .NET configures the session via <see cref="RdpPropertySet"/>, sends mouse/keyboard/clipboard
+/// actions, and drains zero-copy frame and clipboard callbacks on its owner thread.
+/// </remarks>
+public sealed class RdpClient : IDisposable
+{
+    private readonly RdpClientSession _session;
+    private readonly RdpClientEventReceiver _receiver;
+    private readonly EventHandlerAdapter _eventAdapter;
+    private readonly ClipboardHandlerAdapter? _clipboardAdapter;
+    private bool _disposed;
+
+    public RdpClientClipboard Clipboard { get; }
+
+    public bool IsRunning => !_disposed && _session.IsRunning;
+
+    private RdpClient(
+        RdpClientSession session,
+        RdpClientEventReceiver receiver,
+        IRdpClientListener listener,
+        IRdpClipboardListener? clipboardListener)
+    {
+        _session = session;
+        _receiver = receiver;
+        _eventAdapter = new EventHandlerAdapter(listener);
+        _clipboardAdapter = clipboardListener is not null ? new ClipboardHandlerAdapter(clipboardListener) : null;
+        Clipboard = new RdpClientClipboard(session);
+    }
+
+    /// <summary>
+    /// Connects to an RDP server configured by <paramref name="properties"/>.
+    /// </summary>
+    /// <remarks>
+    /// When <paramref name="clipboardListener"/> is provided, clipboard events are routed to it
+    /// instead of the native OS clipboard backend.
+    /// </remarks>
+    public static RdpClient Connect(
+        RdpPropertySet properties,
+        IRdpClientListener listener,
+        IRdpClipboardListener? clipboardListener = null,
+        CertificateValidationMode certificateValidation = CertificateValidationMode.Strict)
+    {
+        ArgumentNullException.ThrowIfNull(properties);
+        ArgumentNullException.ThrowIfNull(listener);
+
+        var options = new RdpClientOptions
+        {
+            CertificateValidation = certificateValidation,
+            ManagedClipboard = clipboardListener is not null,
+        };
+
+        var session = RdpClientSession.Connect(properties, options);
+        try
+        {
+            var receiver = session.TakeEventReceiver();
+            return new RdpClient(session, receiver, listener, clipboardListener);
+        }
+        catch
+        {
+            session.Dispose();
+            throw;
+        }
+    }
+
+    public void MoveMouse(ushort x, ushort y) => _session.MouseMove(x, y);
+
+    public void MouseDown(MouseButtonType button) => _session.MouseDown(button);
+
+    public void MouseUp(MouseButtonType button) => _session.MouseUp(button);
+
+    public void ScrollVertical(short rotationUnits) => _session.ScrollVertical(rotationUnits);
+
+    public void ScrollHorizontal(short rotationUnits) => _session.ScrollHorizontal(rotationUnits);
+
+    public void KeyDown(ushort scancode, bool extended = false) => _session.KeyDown(scancode, extended);
+
+    public void KeyUp(ushort scancode, bool extended = false) => _session.KeyUp(scancode, extended);
+
+    public void UnicodeKey(char ch, bool pressed) => _session.UnicodeKey(ch, pressed);
+
+    public void ReleaseAllKeys() => _session.ReleaseAllKeys();
+
+    public void Resize(ushort width, ushort height, uint scaleFactor = 100) =>
+        _session.Resize(width, height, scaleFactor);
+
+    /// <summary>
+    /// Dispatches all currently queued session and clipboard events on the calling thread.
+    /// </summary>
+    public int PollEvents()
+    {
+        int count = checked((int)_receiver.PollEvents(_eventAdapter));
+        if (_clipboardAdapter is not null)
+        {
+            count += checked((int)_receiver.PollClipboardEvents(_clipboardAdapter));
+        }
+        return count;
+    }
+
+    /// <summary>
+    /// Waits up to <paramref name="timeout"/> for events to arrive, then dispatches all queued
+    /// session and clipboard events on the calling thread.
+    /// </summary>
+    public int WaitAndPollEvents(TimeSpan timeout)
+    {
+        uint timeoutMs = timeout <= TimeSpan.Zero
+            ? 0u
+            : (uint)Math.Min(timeout.TotalMilliseconds, uint.MaxValue);
+        _receiver.WaitEvents(timeoutMs);
+        return PollEvents();
+    }
+
+    /// <summary>
+    /// Requests a graceful RDP disconnect (Shutdown Request PDU).
+    /// </summary>
+    public void Disconnect() => _session.RequestGracefulClose();
+
+    /// <summary>
+    /// Requests immediate cancellation of the connection attempt or active session.
+    /// </summary>
+    public void ForceClose() => _session.RequestClose();
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        _session.Dispose();
+        _receiver.Dispose();
+    }
+
+    private sealed class EventHandlerAdapter : RdpClientEventHandler
+    {
+        private readonly IRdpClientListener _listener;
+
+        internal EventHandlerAdapter(IRdpClientListener listener)
+        {
+            _listener = listener;
+        }
+
+        public void OnConnected() => _listener.OnConnected();
+
+        public void OnDesktopSize(ushort width, ushort height) => _listener.OnDesktopSize(width, height);
+
+        public void OnDesktopUpdate(DesktopFrameUpdate update, ReadOnlySpan<uint> pixels) =>
+            _listener.OnDesktopUpdate(update, pixels);
+
+        public void OnPointerDefault() => _listener.OnPointerDefault();
+
+        public void OnPointerHidden() => _listener.OnPointerHidden();
+
+        public void OnPointerPosition(ushort x, ushort y) => _listener.OnPointerPosition(x, y);
+
+        public void OnPointerBitmap(PointerBitmapInfo info, ReadOnlySpan<byte> rgba) =>
+            _listener.OnPointerBitmap(info, rgba);
+
+        public void OnServerRedirected(DiplomatUtf8Span target) => _listener.OnServerRedirected(target.ToString());
+
+        public void OnKeyboardIndicators(ushort ledFlags) => _listener.OnKeyboardIndicators(ledFlags);
+
+        public void OnConnectionFailure(DiplomatUtf8Span message) => _listener.OnConnectionFailure(message.ToString());
+
+        public void OnTerminated(DisconnectReasonKind kind, DiplomatUtf8Span message) =>
+            _listener.OnTerminated(kind, message.ToString());
+    }
+
+    private sealed class ClipboardHandlerAdapter : RdpClipboardHandler
+    {
+        private readonly IRdpClipboardListener _listener;
+        private List<RdpClipboardFormat>? _pendingRemoteFormats;
+
+        internal ClipboardHandlerAdapter(IRdpClipboardListener listener)
+        {
+            _listener = listener;
+        }
+
+        public void OnReady() => _listener.OnReady();
+
+        public void OnRequestFormatList() => _listener.OnRequestFormatList();
+
+        public void OnFormatListResponse(bool accepted) => _listener.OnFormatListResponse(accepted);
+
+        public void OnRemoteCopyStart(uint formatCount)
+        {
+            _pendingRemoteFormats = new List<RdpClipboardFormat>(checked((int)Math.Min(formatCount, 1024u)));
+        }
+
+        public void OnRemoteFormat(uint formatId, DiplomatUtf8Span name)
+        {
+            _pendingRemoteFormats ??= new List<RdpClipboardFormat>();
+            string? formatName = name.IsEmpty ? null : name.ToString();
+            _pendingRemoteFormats.Add(new RdpClipboardFormat(formatId, formatName));
+        }
+
+        public void OnRemoteCopyEnd()
+        {
+            var formats = _pendingRemoteFormats ?? new List<RdpClipboardFormat>();
+            _pendingRemoteFormats = null;
+            _listener.OnRemoteCopy(formats);
+        }
+
+        public void OnFormatDataRequest(uint formatId) => _listener.OnFormatDataRequest(formatId);
+
+        public void OnFormatDataResponse(bool isError, ReadOnlySpan<byte> data) =>
+            _listener.OnFormatDataResponse(isError, data);
+    }
+}

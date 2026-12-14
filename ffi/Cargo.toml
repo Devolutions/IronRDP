@@ -12,9 +12,12 @@ test = false
 doctest = false
 
 [dependencies]
-diplomat = { git = "https://github.com/Devolutions/diplomat", tag = "0.17.0-devo.1" }
-diplomat-runtime = { git = "https://github.com/Devolutions/diplomat", tag = "0.17.0-devo.1" }
+diplomat = { git = "https://github.com/Devolutions/diplomat", rev = "944f988e2d070121b86bc5030e54e369fe22bea0" }
+diplomat-runtime = { git = "https://github.com/Devolutions/diplomat", rev = "944f988e2d070121b86bc5030e54e369fe22bea0" }
 ironrdp = { path = "../crates/ironrdp", features = ["session", "connector", "dvc", "svc", "rdpdr", "rdpsnd", "graphics", "input", "cliprdr", "displaycontrol", "rdpei"] }
+ironrdp-client = { path = "../crates/ironrdp-client", features = ["rustls", "clipboard"] }
+ironrdp-propertyset = { path = "../crates/ironrdp-propertyset" }
+ironrdp-tls = { path = "../crates/ironrdp-tls" }
 ironrdp-cliprdr-native.path = "../crates/ironrdp-cliprdr-native"
 ironrdp-dvc-pipe-proxy.path = "../crates/ironrdp-dvc-pipe-proxy"
 ironrdp-core = { path = "../crates/ironrdp-core", features = ["alloc"] }
@@ -25,6 +28,7 @@ sspi = { version = "0.24", features = ["network_client"] }
 thiserror = "2"
 tracing = { version = "0.1", features = ["log"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tokio = { version = "1", features = ["rt", "sync", "time"] }
 anyhow = "1.0"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]

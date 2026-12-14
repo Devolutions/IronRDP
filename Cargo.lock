@@ -1460,7 +1460,7 @@ dependencies = [
 [[package]]
 name = "diplomat"
 version = "0.17.0"
-source = "git+https://github.com/Devolutions/diplomat?tag=0.17.0-devo.1#b1d544ff8c035dea6db0d5f2a98f395b0fd3b293"
+source = "git+https://github.com/Devolutions/diplomat?rev=944f988e2d070121b86bc5030e54e369fe22bea0#944f988e2d070121b86bc5030e54e369fe22bea0"
 dependencies = [
  "diplomat_core",
  "proc-macro2",
@@ -1471,12 +1471,12 @@ dependencies = [
 [[package]]
 name = "diplomat-runtime"
 version = "0.16.1"
-source = "git+https://github.com/Devolutions/diplomat?tag=0.17.0-devo.1#b1d544ff8c035dea6db0d5f2a98f395b0fd3b293"
+source = "git+https://github.com/Devolutions/diplomat?rev=944f988e2d070121b86bc5030e54e369fe22bea0#944f988e2d070121b86bc5030e54e369fe22bea0"
 
 [[package]]
 name = "diplomat_core"
 version = "0.17.0"
-source = "git+https://github.com/Devolutions/diplomat?tag=0.17.0-devo.1#b1d544ff8c035dea6db0d5f2a98f395b0fd3b293"
+source = "git+https://github.com/Devolutions/diplomat?rev=944f988e2d070121b86bc5030e54e369fe22bea0#944f988e2d070121b86bc5030e54e369fe22bea0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1766,17 +1766,21 @@ dependencies = [
  "diplomat-runtime",
  "embed-resource",
  "ironrdp",
+ "ironrdp-client",
  "ironrdp-cliprdr-native",
  "ironrdp-core 0.3.1",
  "ironrdp-dvc-pipe-proxy",
+ "ironrdp-propertyset",
  "ironrdp-rdcleanpath",
  "ironrdp-rdpdr-native",
  "ironrdp-rdpeai",
  "ironrdp-rdpsnd-native",
+ "ironrdp-tls",
  "ironrdp-vmconnect",
  "objc2-foundation 0.2.2",
  "sspi",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "tracing-subscriber",
 ]

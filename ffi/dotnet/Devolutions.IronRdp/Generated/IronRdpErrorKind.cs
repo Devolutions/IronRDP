@@ -13,4 +13,5 @@ public enum IronRdpErrorKind : int
     IncorrectEnumType = 8,
     Clipboard = 9,
     WrongOs = 10,
+    Callback = 11,
 }

@@ -13,6 +13,7 @@
   <ItemGroup>
     <Compile Include="Program.cs" />
     <Compile Include="SmokeTests.cs" />
+    <Compile Include="HighLevelClientTests.cs" />
     <ProjectReference Include="..\Devolutions.IronRdp\Devolutions.IronRdp.csproj" />
     <None Include="$(NativeDllPath)" Link="$([System.IO.Path]::GetFileName('$(NativeDllPath)'))" CopyToOutputDirectory="Always" />
   </ItemGroup>

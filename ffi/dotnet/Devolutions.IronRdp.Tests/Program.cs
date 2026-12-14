@@ -9,7 +9,7 @@ internal static class Program
         Console.WriteLine($"Runtime: {RuntimeInformation.FrameworkDescription}, {RuntimeInformation.ProcessArchitecture}");
 
         int passed = 0, failed = 0;
-        foreach (var (name, run) in SmokeTests.Cases())
+        foreach (var (name, run) in SmokeTests.Cases().Concat(HighLevelClientTests.Cases()))
         {
             try
             {

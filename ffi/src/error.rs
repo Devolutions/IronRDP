@@ -200,6 +200,17 @@ impl From<WrongOSError> for Box<ffi::IronRdpError> {
     }
 }
 
+impl From<ffi::CallbackError> for Box<ffi::IronRdpError> {
+    fn from(value: ffi::CallbackError) -> Self {
+        let repr = match value {
+            ffi::CallbackError::Ffi => "callback failed with an unexpected FFI error",
+            ffi::CallbackError::Cancelled => "callback cancelled processing",
+            ffi::CallbackError::Failed => "callback failed",
+        };
+        make_ffi_error(repr.to_owned(), IronRdpErrorKind::Callback)
+    }
+}
+
 #[diplomat::bridge]
 pub mod ffi {
     use core::fmt::Write as _;
@@ -230,6 +241,17 @@ pub mod ffi {
         Clipboard,
         #[error("wrong platform error")]
         WrongOS,
+        #[error("Callback error")]
+        Callback,
+    }
+
+    /// Error returned by a .NET callback or trait implementation back into Rust.
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum CallbackError {
+        #[diplomat::attr(auto, ffi_error)]
+        Ffi,
+        Cancelled,
+        Failed,
     }
 
     /// Stringified Picky error along with an error kind.
@@ -240,7 +262,7 @@ pub mod ffi {
         /// Returns the error as a string.
         pub fn to_display(&self, writeable: &mut DiplomatWrite) {
             let _ = write!(writeable, "{}", self.0.repr);
-            writeable.flush();
+            writeable.internal_flush();
         }
 
         /// Returns the error kind.
