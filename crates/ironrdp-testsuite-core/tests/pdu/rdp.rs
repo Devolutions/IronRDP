@@ -12,6 +12,21 @@ fn from_buffer_correctly_parses_rdp_pdu_client_info() {
     assert_eq!(CLIENT_INFO_PDU.clone(), decode(buf.as_slice()).unwrap());
 }
 
+// oracle: spec MS-RA 2.2.7.2 "Client Info PDU" (WorkingDir is the help session ID and AlternateShell can be the
+// Remote Assistance password); mutant guard against the connector's Client Info debug log showing them
+#[test]
+fn client_info_debug_output_hides_the_alternate_shell_and_working_directory() {
+    let client_info = ClientInfo {
+        alternate_shell: "assistance-password".to_owned(),
+        work_dir: "help-session-id".to_owned(),
+        ..CLIENT_INFO_UNICODE.clone()
+    };
+
+    let debug = format!("{client_info:?}");
+    assert!(!debug.contains("assistance-password"), "{debug}");
+    assert!(!debug.contains("help-session-id"), "{debug}");
+}
+
 #[test]
 fn from_buffer_correctly_parses_rdp_pdu_server_license() {
     assert_eq!(*SERVER_LICENSE_PDU, decode(&SERVER_LICENSE_BUFFER).unwrap());

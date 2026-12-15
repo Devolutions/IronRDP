@@ -352,7 +352,18 @@ impl Config {
 impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("Config");
-        s.field("connector", &self.connector);
+        // The alternate shell and working directory carry the Remote Assistance password and the help session ID
+        // ([MS-RA] 2.2.7.2).
+        #[cfg(feature = "remote-assistance")]
+        let redacted = self.remote_assistance.is_some().then(|| {
+            let mut connector = self.connector.clone();
+            connector.alternate_shell = "<redacted>".to_owned();
+            connector.work_dir = "<redacted>".to_owned();
+            connector
+        });
+        #[cfg(not(feature = "remote-assistance"))]
+        let redacted: Option<ironrdp_connector::Config> = None;
+        s.field("connector", redacted.as_ref().unwrap_or(&self.connector));
         s.field("destination", &self.destination);
         s.field("transport", &self.transport);
         #[cfg(feature = "udp")]
@@ -1449,9 +1460,15 @@ impl ConfigBuilder {
     /// Answers a Windows Remote Assistance invitation as the expert.
     ///
     /// This sets the destination to the first address of the novice's machine (the client tries all of them), turns
-    /// CredSSP off, and sets the user name, password, alternate shell and working directory the novice expects in
-    /// the Client Info PDU, as [`crate::assistance`] describes.
+    /// CredSSP and RemoteApp mode off, and sets the user name, password, alternate shell and working directory the
+    /// novice expects in the Client Info PDU, as [`crate::assistance`] describes.
     /// Call it after any of those settings, which it overrides.
+    /// Explicit credentials are dropped, and their user name is kept only when the invitation names none.
+    ///
+    /// The alternate shell and working directory can carry the Remote Assistance password and the help session ID
+    /// ([MS-RA] 2.2.7.2), so they are left out of the [`PropertySet`], which `.rdp` exports are written from.
+    ///
+    /// [MS-RA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-ra/
     #[cfg(feature = "remote-assistance")]
     #[must_use]
     pub fn with_remote_assistance(self, assistance: crate::assistance::RemoteAssistance) -> Self {
@@ -1460,14 +1477,24 @@ impl ConfigBuilder {
         if let Some(first) = assistance.addresses().first() {
             builder = builder.with_destination(Destination::from_parts(first.host.clone(), first.port));
         }
+        // Explicit credentials take precedence over the user name and password, so the novice would receive them
+        // instead of "*".
+        let credentials_username = match builder.credentials.take() {
+            Some(ironrdp_connector::Credentials::UsernamePassword { username, .. }) => Some(username),
+            Some(ironrdp_connector::Credentials::SmartCard { .. }) | None => None,
+        };
+        // RemoteApp mode would send an empty alternate shell and working directory.
         let mut builder = builder
             .with_credssp(false)
-            .with_password("*")
-            .with_alternate_shell(assistance.alternate_shell())
-            .with_work_dir(assistance.session_id().to_owned());
-        if let Some(username) = assistance.username() {
+            .with_remote_application_mode(false)
+            .with_password("*");
+        if let Some(username) = assistance.username().or(credentials_username) {
             builder = builder.with_username(username);
         }
+        builder.properties.clear_alternate_shell();
+        builder.properties.clear_shell_working_directory();
+        builder.alternate_shell = Some(assistance.alternate_shell());
+        builder.work_dir = Some(assistance.session_id().to_owned());
         builder.remote_assistance = Some(assistance);
         builder
     }

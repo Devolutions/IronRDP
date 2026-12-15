@@ -51,7 +51,7 @@ const DYNAMIC_DST_TIME_ZONE_KEY_NAME_MAX_SIZE: usize = 254;
 /// [2.2.1.11.1.1] Info Packet (TS_INFO_PACKET)
 ///
 /// [2.2.1.11.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/732394f5-e2b5-4ac5-8a0a-35345386b0d1
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct ClientInfo {
     pub credentials: Credentials,
@@ -68,6 +68,23 @@ pub struct ClientInfo {
     pub alternate_shell: String,
     pub work_dir: String,
     pub extra_info: ExtendedClientInfo,
+}
+
+impl fmt::Debug for ClientInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // NOTE: do not show the alternate shell and working directory, which carry the Remote Assistance password and
+        // the help session ID ([MS-RA] 2.2.7.2).
+        f.debug_struct("ClientInfo")
+            .field("credentials", &self.credentials)
+            .field("password_cookie", &self.password_cookie)
+            .field("code_page", &self.code_page)
+            .field("flags", &self.flags)
+            .field("compression_type", &self.compression_type)
+            .field("alternate_shell_len", &self.alternate_shell.len())
+            .field("work_dir_len", &self.work_dir.len())
+            .field("extra_info", &self.extra_info)
+            .finish()
+    }
 }
 
 impl ClientInfo {

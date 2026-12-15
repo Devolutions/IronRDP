@@ -98,6 +98,81 @@ fn the_connection_answers_the_invitation() {
     assert_eq!(connector.work_dir, SESSION_ID);
 }
 
+// oracle: spec MS-RA 2.2.7.2 "Client Info PDU" (the Password field MUST be "*"); explicit credentials set before the
+// invitation must not reach the novice
+#[test]
+fn explicit_credentials_give_way_to_the_invitation() {
+    let config = builder()
+        .with_credentials(Credentials::UsernamePassword {
+            username: "expert".to_owned(),
+            password: "secret".to_owned(),
+        })
+        .with_remote_assistance(assistance())
+        .build()
+        .expect("supported Remote Assistance test configuration");
+
+    let Credentials::UsernamePassword { username, password } = &config.connector().credentials else {
+        panic!("Remote Assistance logs on with a user name and password");
+    };
+    assert_eq!(username, "Administrator");
+    assert_eq!(password, "*");
+}
+
+// oracle: spec MS-RA 2.2.7.2 "Client Info PDU" (UserName is the one the expert provides when the invitation names none)
+#[test]
+fn the_explicit_user_name_is_kept_when_the_invitation_names_none() {
+    let invitation = INVITATION.replace("USERNAME=\"Administrator\" ", "");
+    let assistance =
+        RemoteAssistance::from_invitation_file(invitation.as_bytes(), "password").expect("usable invitation");
+    let config = builder()
+        .with_credentials(Credentials::UsernamePassword {
+            username: "expert".to_owned(),
+            password: "secret".to_owned(),
+        })
+        .with_remote_assistance(assistance)
+        .build()
+        .expect("supported Remote Assistance test configuration");
+
+    let Credentials::UsernamePassword { username, password } = &config.connector().credentials else {
+        panic!("Remote Assistance logs on with a user name and password");
+    };
+    assert_eq!(username, "expert");
+    assert_eq!(password, "*");
+}
+
+// oracle: spec MS-RA 2.2.7.2 "Client Info PDU" (WorkingDir carries the help session ID), which RemoteApp mode would
+// leave empty
+#[test]
+fn remote_app_mode_is_turned_off() {
+    let config = builder()
+        .with_destination(Destination::from_parts("novice.invalid", 3389))
+        .with_remote_application_mode(true)
+        .with_remote_assistance(assistance())
+        .build()
+        .expect("supported Remote Assistance test configuration");
+
+    let connector = config.connector();
+    assert!(!connector.remote_application_mode);
+    assert_eq!(connector.alternate_shell, "*");
+    assert_eq!(connector.work_dir, SESSION_ID);
+}
+
+// oracle: spec MS-RA 2.2.7.2 "Client Info PDU" (WorkingDir is the help session ID and AlternateShell can be the
+// password, both secrets); mutant guard against exporting them or printing them in debug output
+#[test]
+fn the_help_session_id_stays_out_of_exports_and_debug_output() {
+    let config = config(Some(assistance()));
+
+    assert_eq!(config.connector().work_dir, SESSION_ID);
+    assert_eq!(config.properties().get::<&str>("shell working directory"), None);
+    assert_eq!(config.properties().get::<&str>("alternate shell"), None);
+    let debug = format!("{config:?}");
+    assert!(
+        !debug.contains(SESSION_ID),
+        "Config debug output shows the help session ID"
+    );
+}
+
 // oracle: spec MS-RAI 2.2.1 "Connection String 1" (every address the novice lists) and reference
 // FreeRDP/FreeRDP@16a7c2ec2fd0 libfreerdp/core/tcp.c, which connects to all of them in Remote Assistance mode.
 #[test]
