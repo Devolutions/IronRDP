@@ -3052,6 +3052,7 @@ impl Alteration {
     Alteration::PublicKeyProofCutTo15Bytes,
     sspi::ErrorKind::InvalidToken
 )]
+// oracle: reference Devolutions/sspi-rs@53467dabcd4c:src/ntlm/mod.rs (decrypt_message fails in check_signature with MessageAltered when a sealed message does not verify)
 #[case::public_key_proof_altered(
     Wrapping::Bare,
     "alice",
@@ -3059,6 +3060,7 @@ impl Alteration {
     Alteration::PublicKeyProofAltered,
     sspi::ErrorKind::MessageAltered
 )]
+// oracle: reference Devolutions/sspi-rs@53467dabcd4c:src/ntlm/mod.rs (decrypt_message fails in check_signature with MessageAltered when a sealed message does not verify)
 #[case::credentials_altered(
     Wrapping::Bare,
     "alice",
@@ -3081,6 +3083,7 @@ impl Alteration {
     Alteration::PublicKeyProofCutTo15Bytes,
     sspi::ErrorKind::InvalidToken
 )]
+// oracle: reference Devolutions/sspi-rs@53467dabcd4c:src/negotiate/mod.rs (decrypt_message goes to NTLM) and Devolutions/sspi-rs@53467dabcd4c:src/ntlm/mod.rs (decrypt_message fails in check_signature with MessageAltered when a sealed message does not verify)
 #[case::spnego_public_key_proof_altered(
     Wrapping::Spnego,
     "alice",
@@ -3088,6 +3091,7 @@ impl Alteration {
     Alteration::PublicKeyProofAltered,
     sspi::ErrorKind::MessageAltered
 )]
+// oracle: reference Devolutions/sspi-rs@53467dabcd4c:src/negotiate/mod.rs (decrypt_message goes to NTLM) and Devolutions/sspi-rs@53467dabcd4c:src/ntlm/mod.rs (decrypt_message fails in check_signature with MessageAltered when a sealed message does not verify)
 #[case::spnego_credentials_altered(
     Wrapping::Spnego,
     "alice",
