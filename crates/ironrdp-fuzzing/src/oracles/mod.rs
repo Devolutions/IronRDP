@@ -276,6 +276,9 @@ pub fn pdu_decode(data: &[u8]) {
     let _ = decode::<ironrdp_rdpaudio::enumerator::ClientDeviceEnumeratorPdu>(data);
     let _ = decode::<ironrdp_rdpaudio::input::SetCaptureDevicePdu>(data);
     let _ = decode::<ironrdp_rdpaudio::output::SetPlaybackDevicePdu>(data);
+    let _ = decode::<ironrdp_rdptwain::pdu::TwainChannelPdu>(data);
+    let _ = decode::<ironrdp_rdptwain::twain::TwainRequest>(data);
+    let _ = decode::<ironrdp_rdptwain::twain::TwainResponse>(data);
     let _ = decode::<ironrdp_rail::dvc::CapsAdvertisePdu>(data);
     let _ = decode::<ironrdp_rail::dvc::CapsConfirmPdu>(data);
     let _ = decode::<ironrdp_rail::dvc::V2CapsAdvertisePdu>(data);
@@ -530,6 +533,10 @@ pub fn pdu_round_trip(data: &[u8]) {
     pdu_round_trip_one!(data, ironrdp_rdpaudio::enumerator::ClientDeviceEnumeratorPdu);
     pdu_round_trip_one!(data, ironrdp_rdpaudio::input::SetCaptureDevicePdu);
     pdu_round_trip_one!(data, ironrdp_rdpaudio::output::SetPlaybackDevicePdu);
+    // TWAIN scanner redirection
+    pdu_round_trip_one!(data, ironrdp_rdptwain::pdu::TwainChannelPdu);
+    pdu_round_trip_one!(data, ironrdp_rdptwain::twain::TwainRequest);
+    pdu_round_trip_one!(data, ironrdp_rdptwain::twain::TwainResponse);
 
     // RAIL over dynamic channels
     pdu_round_trip_one!(data, ironrdp_rail::dvc::CapsAdvertisePdu);
