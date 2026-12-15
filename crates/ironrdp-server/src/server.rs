@@ -272,6 +272,8 @@ pub struct ConnectionInfo {
     pub client_general_capabilities: Option<rdp::capability_sets::General>,
     /// The client's [Bitmap Capability Set (TS_BITMAP_CAPABILITYSET), section 2.2.7.1.2].
     /// Its `desktop_resize_flag` says whether the client supports a resize by the Deactivation-Reactivation Sequence.
+    /// Its `desktop_width` and `desktop_height` are the session's size, which a client may take from the server.
+    /// [`Self::client_desktop_size`] is the size the client asked for.
     ///
     /// [Bitmap Capability Set (TS_BITMAP_CAPABILITYSET), section 2.2.7.1.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/76670547-e35c-4b95-a242-5729a21b83f6
     pub client_bitmap_capabilities: Option<rdp::capability_sets::Bitmap>,
