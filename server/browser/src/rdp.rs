@@ -30,6 +30,7 @@ use crate::egfx::{EgfxOutput, EgfxPresenter};
 use crate::frames::{Consumer, FrameStore};
 use crate::location::{LocationInput, SessionViewConfig, base_zoom_for_scale};
 use crate::pointer::Pointer;
+use crate::print::runtime::Printers;
 use crate::pump::Pump;
 use crate::sound::AudioOutput;
 use crate::upload::runtime::{Uploads, router};
@@ -147,6 +148,7 @@ struct Bridge {
     failed: Arc<AtomicBool>,
     downloads: Downloads,
     uploads: Uploads,
+    printers: Printers,
     clipboard: Option<Clipboard>,
     egfx: EgfxOutput,
     sound: AudioOutput,
@@ -269,6 +271,7 @@ impl ConnectionHandler for Bridge {
             }
         });
         self.uploads.disconnected();
+        self.printers.disconnected();
         let pending = self.downloads.disconnected();
         // A connection that never logged on, such as one refused by NLA, delivered no input, clipboard, location or
         // view settings to the browser, so there is no session state to clear. Skipping the reset also keeps a refused logon from stopping the server while
@@ -564,6 +567,7 @@ impl RdpServerDisplay for Bridge {
 pub struct Redirection {
     pub downloads: Downloads,
     pub uploads: Uploads,
+    pub printers: Printers,
     pub clipboard: Option<Clipboard>,
     pub sound: AudioOutput,
     pub audio: AudioInput,
@@ -711,6 +715,7 @@ fn run(
     let Redirection {
         downloads,
         uploads,
+        printers,
         clipboard,
         mut sound,
         mut audio,
@@ -748,6 +753,7 @@ fn run(
             failed: Arc::clone(&failed),
             downloads: downloads.clone(),
             uploads: uploads.clone(),
+            printers: printers.clone(),
             clipboard: clipboard.clone(),
             egfx: egfx.clone(),
             sound: sound.clone(),
@@ -773,7 +779,10 @@ fn run(
             }))
             .with_gfx_factory(Some(egfx.factory()))
             .with_dynamic_channel_factory(Box::new(location))
-            .with_rdpdr_factory(Some(router(downloads.factory(), uploads.clone())))
+            .with_rdpdr_factory(Some(crate::print::runtime::router(
+                router(downloads.factory(), uploads.clone()),
+                printers.clone(),
+            )))
             .with_cliprdr_factory(clipboard.as_ref().map(Clipboard::factory))
             .with_sound_factory(sound.factory())
             .with_rdpei_factory(Some(Box::new(TouchInput { bridge })))

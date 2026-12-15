@@ -1,9 +1,9 @@
-//! The browser chrome: the tab strip, the toolbar and the bottom bar, which shows downloads or passkeys to sign in
-//! with, or the file panel while a page's file chooser is open.
+//! The browser chrome: the tab strip, the toolbar and the bottom bar, which shows downloads, passkeys to sign in
+//! with or the client's printers to print on, or the file panel while a page's file chooser is open.
 //!
 //! They are a small Avalonia UI tree drawn in memory by rustolonia's Rust core (`rustolonia_core::offscreen`),
 //! into the frame rows the chrome owns; web content never passes through here. The model pushes what the chrome
-//! shows ([`BarState`], [`Chrome::set_download_status`], [`Chrome::set_passkeys`]) and forwards pointer input; the
+//! shows ([`BarState`], [`Chrome::set_download_status`], [`Chrome::set_passkeys`], [`Chrome::set_printers`]) and forwards pointer input; the
 //! chrome reports what was clicked as [`Command`]s and draws only what changed, reporting those rectangles as damage.
 //!
 //! The UI tree lives in the thread's rustolonia arena, so a `Chrome` must stay on the thread that created it.
@@ -35,6 +35,8 @@ pub const FILE_HEADER_HEIGHT: f64 = 82.0;
 pub const FILE_ROW_HEIGHT: f64 = 28.0;
 /// The most passkeys the bottom bar offers at once.
 pub const PASSKEY_SLOTS: usize = 3;
+/// The most printers the bottom bar offers at once.
+pub const PRINTER_SLOTS: usize = 3;
 /// The most tabs the strip shows.
 pub const TAB_SLOTS: usize = 8;
 /// Steps of the loading indicator's turn.
@@ -61,6 +63,11 @@ pub enum Command {
     /// Sign in with the offered passkey at this index.
     SignIn(usize),
     DismissPasskeys,
+    /// Print the page on the offered printer at this index.
+    PrintOn(usize),
+    /// Save the page as a PDF download instead of printing it.
+    SavePdf,
+    DismissPrint,
     /// Open or pick the file panel row in this slot.
     FileRow(usize),
     FileUp,
@@ -77,6 +84,17 @@ pub struct PasskeyChoice {
     pub rp_id: String,
     /// A label for each passkey, such as its account name; the bar shows the first [`PASSKEY_SLOTS`].
     pub accounts: Vec<String>,
+}
+
+/// The client's printers offered for printing a page, which the bottom bar shows instead of downloads or passkeys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrinterChoice {
+    /// The page's title.
+    pub title: String,
+    /// The printers' names; the bar shows the first [`PRINTER_SLOTS`].
+    pub printers: Vec<String>,
+    /// Whether the page can also be saved as a PDF download.
+    pub save_pdf: bool,
 }
 
 /// What is under a point of the chrome.
@@ -174,6 +192,13 @@ struct PasskeyNodes {
     buttons: Vec<(NodeId, NodeId)>,
 }
 
+struct PrinterNodes {
+    panel: NodeId,
+    prompt: NodeId,
+    save_pdf: NodeId,
+    buttons: Vec<(NodeId, NodeId)>,
+}
+
 pub struct Chrome {
     scale: f64,
     width: u32,
@@ -181,7 +206,14 @@ pub struct Chrome {
     nodes: BarNodes,
     download: OffscreenView,
     download_status: NodeId,
+    /// The download icon and **Cancel all**, which show only with a download status.
+    download_extras: [NodeId; 2],
+    print_status: (NodeId, NodeId),
     passkeys: PasskeyNodes,
+    printers: PrinterNodes,
+    /// Which offers the bottom bar has, the printers showing over the passkeys.
+    offering_passkeys: bool,
+    offering_printers: bool,
     /// The file panel, which takes the bottom bar's place while it shows.
     files: OffscreenView,
     file_nodes: FileNodes,
@@ -244,6 +276,8 @@ impl Chrome {
         };
         let download_status = find(&download, "Status")?;
         let download_cancel = find(&download, "Cancel")?;
+        let download_extras = [find(&download, "DownloadIcon")?, download_cancel];
+        let print_status = (find(&download, "PrintStatusPanel")?, find(&download, "PrintStatus")?);
         let passkeys = PasskeyNodes {
             panel: find(&download, "PasskeyPanel")?,
             download_panel: find(&download, "DownloadPanel")?,
@@ -258,6 +292,20 @@ impl Chrome {
                 .collect::<anyhow::Result<Vec<_>>>()?,
         };
         let passkey_dismiss = find(&download, "PasskeyDismiss")?;
+        let printers = PrinterNodes {
+            panel: find(&download, "PrintPanel")?,
+            prompt: find(&download, "PrintPrompt")?,
+            save_pdf: find(&download, "PrintSavePdf")?,
+            buttons: (0..PRINTER_SLOTS)
+                .map(|index| {
+                    Ok((
+                        find(&download, &format!("Printer{index}"))?,
+                        find(&download, &format!("PrinterLabel{index}"))?,
+                    ))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?,
+        };
+        let print_dismiss = find(&download, "PrintDismiss")?;
         let file_nodes = FileNodes {
             title: find(&files, "FileTitle")?,
             location: find(&files, "FileLocation")?,
@@ -297,6 +345,11 @@ impl Chrome {
             on(&download, button, Command::SignIn(index));
         }
         on(&download, passkey_dismiss, Command::DismissPasskeys);
+        for (index, &(button, _)) in printers.buttons.iter().enumerate() {
+            on(&download, button, Command::PrintOn(index));
+        }
+        on(&download, printers.save_pdf, Command::SavePdf);
+        on(&download, print_dismiss, Command::DismissPrint);
         for (index, row) in file_nodes.rows.iter().enumerate() {
             on(&files, row.button, Command::FileRow(index));
         }
@@ -323,7 +376,12 @@ impl Chrome {
             nodes,
             download,
             download_status,
+            download_extras,
+            print_status,
             passkeys,
+            printers,
+            offering_passkeys: false,
+            offering_printers: false,
             files,
             file_nodes,
             file_rows: files::ROW_SLOTS,
@@ -562,17 +620,47 @@ impl Chrome {
 
     /// Shows `status` in the bottom bar while it offers no passkeys.
     pub fn set_download_status(&mut self, status: &str) {
-        let node = self.download_status;
-        with_ui(|ui| set(ui, node, p::TEXT, Value::from(status)));
+        let (node, extras) = (self.download_status, self.download_extras);
+        with_ui(|ui| {
+            set(ui, node, p::TEXT, Value::from(status));
+            for extra in extras {
+                set(ui, extra, p::IS_VISIBLE, Value::Bool(!status.is_empty()));
+            }
+        });
         self.download.update();
+    }
+
+    /// Shows how printing goes beside the download status; empty hides it.
+    pub fn set_print_status(&mut self, status: &str) {
+        let (panel, node) = self.print_status;
+        with_ui(|ui| {
+            set(ui, panel, p::IS_VISIBLE, Value::Bool(!status.is_empty()));
+            set(ui, node, p::TEXT, Value::from(status));
+        });
+        self.download.update();
+    }
+
+    /// Shows the printer offer if there is one, else the passkey offer if there is one, else the download status.
+    fn show_bottom_panel(&self) {
+        let (printers, passkeys) = (
+            self.offering_printers,
+            self.offering_passkeys && !self.offering_printers,
+        );
+        let (printer_panel, passkey_panel, download_panel) =
+            (self.printers.panel, self.passkeys.panel, self.passkeys.download_panel);
+        with_ui(|ui| {
+            set(ui, printer_panel, p::IS_VISIBLE, Value::Bool(printers));
+            set(ui, passkey_panel, p::IS_VISIBLE, Value::Bool(passkeys));
+            set(ui, download_panel, p::IS_VISIBLE, Value::Bool(!printers && !passkeys));
+        });
     }
 
     /// Offers `choice` in the bottom bar in place of the download status, or goes back to it.
     pub fn set_passkeys(&mut self, choice: Option<&PasskeyChoice>) {
+        self.offering_passkeys = choice.is_some();
+        self.show_bottom_panel();
         let nodes = &self.passkeys;
         with_ui(|ui| {
-            set(ui, nodes.panel, p::IS_VISIBLE, Value::Bool(choice.is_some()));
-            set(ui, nodes.download_panel, p::IS_VISIBLE, Value::Bool(choice.is_none()));
             let Some(choice) = choice else { return };
             let prompt = format!("Sign in to {} with a passkey", choice.rp_id);
             set(ui, nodes.prompt, p::TEXT, Value::from(prompt.as_str()));
@@ -581,6 +669,27 @@ impl Chrome {
                 set(ui, button, p::IS_VISIBLE, Value::Bool(account.is_some()));
                 if let Some(account) = account {
                     set(ui, label, p::TEXT, Value::from(account.as_str()));
+                }
+            }
+        });
+        self.download.update();
+    }
+
+    /// Offers `choice` in the bottom bar in place of the download status and any passkeys, or goes back to them.
+    pub fn set_printers(&mut self, choice: Option<&PrinterChoice>) {
+        self.offering_printers = choice.is_some();
+        self.show_bottom_panel();
+        let nodes = &self.printers;
+        with_ui(|ui| {
+            let Some(choice) = choice else { return };
+            let prompt = format!("Print \u{201c}{}\u{201d} on", choice.title);
+            set(ui, nodes.prompt, p::TEXT, Value::from(prompt.as_str()));
+            set(ui, nodes.save_pdf, p::IS_VISIBLE, Value::Bool(choice.save_pdf));
+            for (index, &(button, label)) in nodes.buttons.iter().enumerate() {
+                let printer = choice.printers.get(index);
+                set(ui, button, p::IS_VISIBLE, Value::Bool(printer.is_some()));
+                if let Some(printer) = printer {
+                    set(ui, label, p::TEXT, Value::from(printer.as_str()));
                 }
             }
         });
@@ -801,6 +910,8 @@ const SPINNER: &str = "M8,2 A6,6 0 1 1 2,8";
 const LOCK: &str = "M5.25,6.5 V4.75 A2.75,2.75 0 0 1 10.75,4.75 V6.5 M4.75,6.5 H11.25 A1.5,1.5 0 0 1 12.75,8 V12.5 \
                     A1.5,1.5 0 0 1 11.25,14 H4.75 A1.5,1.5 0 0 1 3.25,12.5 V8 A1.5,1.5 0 0 1 4.75,6.5 Z M8,10 V10.5";
 const INFO: &str = "M8,1.5 A6.5,6.5 0 1 0 8,14.5 A6.5,6.5 0 1 0 8,1.5 M8,7.25 V11.25 M8,4.75 V4.85";
+const PRINTER: &str = "M4,6 V1.5 H12 V6 M4,12 H2.5 A1,1 0 0 1 1.5,11 V7 A1,1 0 0 1 2.5,6 H13.5 A1,1 0 0 1 14.5,7 \
+                       V11 A1,1 0 0 1 13.5,12 H12 M4,9.5 H12 V14.5 H4 Z";
 const DOWNLOAD: &str = "M8,1.5 V10.5 M4.25,6.75 L8,10.5 L11.75,6.75 M2.5,14 H13.5";
 const UP: &str = "M8,14.25 V1.75 M3,6.75 L8,1.75 L13,6.75";
 const CHEVRON_UP: &str = "M3.5,10 L8,5.5 L12.5,10";
@@ -1067,8 +1178,21 @@ fn passkey_xaml(index: usize) -> String {
     )
 }
 
+fn printer_xaml(index: usize) -> String {
+    format!(
+        r##"
+          <Button Name="Printer{index}" Classes="chrome" Height="28" Padding="12,0" Margin="0,0,6,0"
+                  VerticalAlignment="Center" Background="#FFFFFF" BorderBrush="#D1D1D1" BorderThickness="1"
+                  MaxWidth="240" IsVisible="False">
+            <TextBlock Name="PrinterLabel{index}" FontSize="12" Foreground="#242424"
+                       TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
+          </Button>"##
+    )
+}
+
 fn download_xaml() -> String {
     let passkeys: String = (0..PASSKEY_SLOTS).map(passkey_xaml).collect();
+    let printers: String = (0..PRINTER_SLOTS).map(printer_xaml).collect();
     format!(
         r##"<Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Background="#FFFFFF" FontFamily="$Default">
@@ -1078,8 +1202,15 @@ fn download_xaml() -> String {
       <DockPanel Name="DownloadPanel" Margin="12,0,8,0">
         <Button Name="Cancel" Classes="chrome" DockPanel.Dock="Right" Height="28" Padding="12,0"
                 VerticalAlignment="Center" Background="#FFFFFF" BorderBrush="#D1D1D1" BorderThickness="1"
-                FontSize="12" Content="Cancel all"/>
-        <Path DockPanel.Dock="Left" Classes="icon faint" Data="{DOWNLOAD}" Margin="0,0,10,0"/>
+                FontSize="12" Content="Cancel all" IsVisible="False"/>
+        <StackPanel Name="PrintStatusPanel" DockPanel.Dock="Left" Orientation="Horizontal" Margin="0,0,16,0"
+                    IsVisible="False">
+          <Path Classes="icon faint" Data="{PRINTER}" Margin="0,0,10,0" VerticalAlignment="Center"/>
+          <TextBlock Name="PrintStatus" VerticalAlignment="Center" FontSize="12" Foreground="#424242" MaxWidth="360"
+                     TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
+        </StackPanel>
+        <Path Name="DownloadIcon" DockPanel.Dock="Left" Classes="icon faint" Data="{DOWNLOAD}" Margin="0,0,10,0"
+              IsVisible="False"/>
         <TextBlock Name="Status" VerticalAlignment="Center" FontSize="12" Foreground="#424242"
                    TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
       </DockPanel>
@@ -1092,6 +1223,20 @@ fn download_xaml() -> String {
                    Foreground="#424242" Margin="0,0,12,0" MaxWidth="320" TextTrimming="CharacterEllipsis"
                    TextWrapping="NoWrap"/>
         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">{passkeys}
+        </StackPanel>
+      </DockPanel>
+      <DockPanel Name="PrintPanel" Margin="12,0,8,0" IsVisible="False">
+        <Button Name="PrintDismiss" Classes="chrome small" DockPanel.Dock="Right">
+          <Path Classes="icon tiny" Data="{CLOSE}" StrokeThickness="1"/>
+        </Button>
+        <Button Name="PrintSavePdf" Classes="chrome" DockPanel.Dock="Right" Height="28" Padding="12,0"
+                Margin="0,0,6,0" VerticalAlignment="Center" Background="#FFFFFF" BorderBrush="#D1D1D1"
+                BorderThickness="1" FontSize="12" Content="Save as PDF"/>
+        <Path DockPanel.Dock="Left" Classes="icon faint" Data="{PRINTER}" Margin="0,0,10,0"/>
+        <TextBlock Name="PrintPrompt" DockPanel.Dock="Left" VerticalAlignment="Center" FontSize="12"
+                   Foreground="#424242" Margin="0,0,12,0" MaxWidth="320" TextTrimming="CharacterEllipsis"
+                   TextWrapping="NoWrap"/>
+        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">{printers}
         </StackPanel>
       </DockPanel>
     </Grid>

@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use anyhow::{bail, ensure};
 
-pub use crate::chrome::PasskeyChoice;
 use crate::chrome::{self, BarState, Chrome, Command, Hit, TabState};
+pub use crate::chrome::{PasskeyChoice, PrinterChoice};
 use crate::damage::{Damage, Rect};
 use crate::files::{self, Chooser, ChooserKey, Pick, Step};
 
@@ -69,6 +69,17 @@ pub enum Action {
     DismissPasskeys {
         offer: u64,
     },
+    /// Print tab `tab` on printer `index` of the printer offer.
+    PrintOn {
+        tab: i32,
+        index: usize,
+    },
+    /// Save tab `tab` as a PDF download, as the printer offer allows.
+    SavePdf {
+        tab: i32,
+    },
+    /// Hide the printer offer.
+    DismissPrint,
     /// Put this text, which the address field copied or cut, on the clipboard.
     Copy {
         text: String,
@@ -155,8 +166,12 @@ pub struct Model {
     anchor: usize,
     pending_surrogate: Option<u16>,
     download_status: String,
+    /// How printing goes, which the bottom bar shows beside the download status.
+    print_status: String,
     /// The passkey offer the bottom bar shows, by its identifier.
     passkeys: Option<(u64, PasskeyChoice)>,
+    /// The printer offer the bottom bar shows, by the tab it prints.
+    printers: Option<(i32, PrinterChoice)>,
     /// The file chooser a page opened, which the file panel shows in place of the bottom bar.
     chooser: Option<Chooser>,
     /// The tab strip, toolbar and bottom bar, drawn in memory.
@@ -214,7 +229,9 @@ impl Model {
             anchor: 0,
             pending_surrogate: None,
             download_status: String::new(),
+            print_status: String::new(),
             passkeys: None,
+            printers: None,
             chooser: None,
             chrome: Chrome::new(width, 1.0)?,
             scale: 1.0,
@@ -242,9 +259,13 @@ impl Model {
         self.chrome.bar_height()
     }
 
-    /// Whether the bottom bar shows, for downloads or passkeys, or the file panel in its place.
+    /// Whether the bottom bar shows, for downloads, passkeys or printers, or the file panel in its place.
     fn bottom_bar_shown(&self) -> bool {
-        !self.download_status.is_empty() || self.passkeys.is_some() || self.chooser.is_some()
+        !self.download_status.is_empty()
+            || !self.print_status.is_empty()
+            || self.passkeys.is_some()
+            || self.printers.is_some()
+            || self.chooser.is_some()
     }
 
     /// The bottom bar's height in desktop pixels, 0 while it is hidden.
@@ -304,6 +325,18 @@ impl Model {
         Ok(true)
     }
 
+    /// Shows how printing goes in the bottom bar, beside any download status; empty hides it.
+    pub fn set_print_status(&mut self, status: &str) -> anyhow::Result<bool> {
+        if self.print_status == status {
+            return Ok(false);
+        }
+        self.change_bottom_bar(|model| {
+            model.print_status = status.to_owned();
+            model.chrome.set_print_status(status);
+        })?;
+        Ok(true)
+    }
+
     /// Offers the passkeys of `offer`, an identifier and its choice, in the bottom bar in place of downloads, or
     /// stops offering any.
     pub fn set_passkey_offer(&mut self, offer: Option<(u64, PasskeyChoice)>) -> anyhow::Result<bool> {
@@ -315,6 +348,24 @@ impl Model {
             model.passkeys = offer;
         })?;
         Ok(true)
+    }
+
+    /// Offers the printers of `offer`, the tab to print and its choice, in the bottom bar in place of downloads and
+    /// passkeys, or stops offering any.
+    pub fn set_print_offer(&mut self, offer: Option<(i32, PrinterChoice)>) -> anyhow::Result<bool> {
+        if self.printers == offer {
+            return Ok(false);
+        }
+        self.change_bottom_bar(|model| {
+            model.chrome.set_printers(offer.as_ref().map(|(_, choice)| choice));
+            model.printers = offer;
+        })?;
+        Ok(true)
+    }
+
+    /// The printer offer the bottom bar shows, by the tab it prints.
+    pub fn print_offer(&self) -> Option<&(i32, PrinterChoice)> {
+        self.printers.as_ref()
     }
 
     /// Shows the file panel for `chooser` in place of the bottom bar, which resizes the content.
@@ -758,7 +809,7 @@ impl Model {
             Command::Forward => (id != 0).then_some(Action::Forward { id }),
             Command::Reload => (id != 0).then_some(Action::Reload { id }),
             Command::Stop => (id != 0).then_some(Action::Stop { id }),
-            Command::CancelDownloads => Some(Action::CancelDownloads),
+            Command::CancelDownloads => (!self.download_status.is_empty()).then_some(Action::CancelDownloads),
             Command::SignIn(index) => self
                 .passkeys
                 .as_ref()
@@ -768,6 +819,17 @@ impl Model {
                 .passkeys
                 .as_ref()
                 .map(|&(offer, _)| Action::DismissPasskeys { offer }),
+            Command::PrintOn(index) => self
+                .printers
+                .as_ref()
+                .filter(|(_, choice)| index < choice.printers.len())
+                .map(|&(tab, _)| Action::PrintOn { tab, index }),
+            Command::SavePdf => self
+                .printers
+                .as_ref()
+                .filter(|(_, choice)| choice.save_pdf)
+                .map(|&(tab, _)| Action::SavePdf { tab }),
+            Command::DismissPrint => self.printers.is_some().then_some(Action::DismissPrint),
             Command::FileRow(slot) => self.chooser_step(|chooser| chooser.click(slot, rows)),
             Command::FileUp => self.chooser_step(Chooser::up),
             Command::FileUpload => self.chooser_step(Chooser::upload),

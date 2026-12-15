@@ -13,6 +13,7 @@ pub mod files;
 pub mod model;
 pub mod origin;
 pub mod platform;
+pub mod print;
 pub mod upload;
 
 #[cfg(feature = "runtime")]

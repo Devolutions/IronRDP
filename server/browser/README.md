@@ -151,8 +151,8 @@ It is not a production authorization boundary: expose the port only to clients y
 Every option can also come from an environment variable named after it: `IRONRDP_BROWSER_` followed by the option name in upper case with underscores, such as `IRONRDP_BROWSER_BIND_ADDR` for `--bind-addr` and `IRONRDP_BROWSER_ALLOW_MEDIA` for `--allow-media`.
 A command-line option takes precedence over its variable.
 Flags such as `IRONRDP_BROWSER_CLIPBOARD` read `1`/`0`, `true`/`false`, `yes`/`no` or `on`/`off`, and lists such as `IRONRDP_BROWSER_ALLOW_MEDIA` are comma-separated; `--help` lists every variable.
-The redirections a client must also offer are on by default: clipboard, audio playback, downloads, uploads and WebAuthn.
-Turn one off with `--clipboard=false`, `--audio=false`, `--downloads=false`, `--uploads=false` or `--webauthn=false`, or its variable set to `0`.
+The redirections a client must also offer are on by default: clipboard, audio playback, downloads, uploads, printers and WebAuthn.
+Turn one off with `--clipboard=false`, `--audio=false`, `--downloads=false`, `--uploads=false`, `--printers=false` or `--webauthn=false`, or its variable set to `0`.
 Camera, microphone and location stay off until `--allow-media` or `--allow-location` names the websites that may use them, because a listed website gets them without a prompt.
 
 A few options exist mainly for containers:
@@ -275,7 +275,7 @@ The folder must already exist, and untrusted local processes must not be able to
 It is announced as the download-only RDPDR filesystem device `DL`; the browser server never receives its physical path.
 Existing files cannot be read, listed, changed, or overwritten through this device.
 Native file dialogs and native print dialogs remain disabled; page file choosers use the client's other drives (see [Uploads from client drives](#uploads-from-client-drives)).
-Pressing Ctrl/Cmd+P renders the active tab to PDF inside the private staging directory and delivers `<title>.pdf` through the same bounded `DL` sink.
+Pressing Ctrl/Cmd+P without a client printer renders the active tab to PDF inside the private staging directory and delivers `<title>.pdf` through the same bounded `DL` sink; with one, **Save as PDF** next to the printers does the same (see [Printing on client printers](#printing-on-client-printers)).
 On Windows, connections exposing this device reject other device redirection; ordinary drive redirection is not an equivalent restricted sink.
 
 Downloads are saved automatically, with collision-safe filenames.
@@ -322,6 +322,19 @@ Configure them with `--upload-max-file-bytes`, `--upload-max-session-bytes`, and
 The download drive `DL` is never offered for uploads.
 Redirecting a drive lets the server read all of it; the browser only reads what the panel lists and the files picked in it, and pages see only the files picked.
 On Windows, the agent refuses other drives on a connection that exposes `DL`, so it offers either downloads or uploads; mstsc offers drives but not `DL`.
+
+## Printing on client printers
+
+The server advertises printer redirection (`MS-RDPEPC`), so clients announce their printers, such as mstsc's **Local Resources** > **Printers**.
+Pressing Ctrl/Cmd+P then offers the client's printers in the bottom bar, its default printer first, with **Save as PDF** while downloads are on; the bar shows at most three printers.
+Picking a printer renders the page to PDF in the private browser profile, rasterizes each page at 300 pixels per inch, and sends the pages as an XPS document over RDPDR to the client's print queue, which prints it with the printer's own driver and defaults.
+The bottom bar shows the job's progress and what it came to; the PDF is deleted once the job is built.
+
+Only printers announced as taking XPS, as mstsc's Easy Print printers are, are offered; the server refuses other printers, such as FreeRDP's, whose drivers expect their own printer language.
+Pages print in the size the page's CSS `@page` rule sets, else US Letter; the client's paper and orientation settings do not change the layout.
+Text and vector graphics print as images, so they print at 300 pixels per inch rather than at the printer's resolution, and very large pages print at less.
+Jobs go to the client one after another, each in 64 KiB writes; a client that leaves a request unanswered for 60 seconds fails the job and its printers are forgotten until it reconnects or announces them again.
+Scripted printing (`window.print()`) stays disabled; `--printers=false` refuses printers, and Ctrl/Cmd+P then saves a PDF.
 
 ## End-to-end test
 
@@ -508,6 +521,7 @@ CEF's process-private clipboard is always active; `--clipboard=false` turns off 
 Browser audio output never plays on the host; active-tab PCM streams over `RDPSND` unless `--audio=false`, and microphone input can arrive through `RDPEAI`.
 This isolates page clipboard operations from the host pasteboard but does not virtualize the host filesystem, network, keychain, or permission prompts.
 Page file choosers never open a host file picker; they browse the client's redirected drives, and `--uploads=false` refuses them.
+Printing never reaches a host printer; pages print on the client's redirected printers, and `--printers=false` refuses them.
 On macOS, Chromium can read a [host Chrome brand][chromium-brand] and send an [RLZ request][chromium-rlz] that may include a machine identifier.
 Only HTTP, HTTPS, and `about:blank` navigations are supported; allowed new-window requests become tabs.
 Media and WebAuthn permissions are decided without prompts; other permission prompts and arbitrary websites are not covered by the fixture.

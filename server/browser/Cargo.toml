@@ -22,6 +22,7 @@ runtime = [
     "dep:ironrdp-keyboard-layout", "dep:ironrdp-rdpeai", "dep:ironrdp-rdpecam", "dep:ironrdp-rdpel", "dep:ironrdp-rdpewa", "dep:ironrdp-dvc", "dep:ironrdp-rdpsnd",
     "dep:ironrdp-svc", "dep:openh264", "dep:openh264-sys2", "dep:tokio", "dep:tokio-rustls", "dep:rcgen", "dep:pem", "dep:x509-cert", "dep:nix", "dep:libc",
     "dep:tempfile", "dep:tracing", "dep:tracing-subscriber", "dep:windows-sys", "dep:serde_json", "dep:tiny-skia",
+    "dep:hayro", "dep:png",
 ]
 bundle = ["runtime", "cef/build-util"]
 # Test-only stand-ins for the client's camera, microphone and authenticator.
@@ -74,6 +75,10 @@ tempfile = { version = "3", optional = true }
 # Chromium's cursors are Lottie files, drawn at the client's scale.
 serde_json = { version = "1", optional = true }
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"], optional = true }
+# Print jobs reach the client's printers as XPS pages of Chromium's PDF, rasterized. Chromium embeds every font it
+# uses, so the rasterizer's fallback fonts and character maps stay out.
+hayro = { version = "0.10", default-features = false, optional = true }
+png = { version = "0.18", optional = true }
 tracing = { version = "0.1", optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"], optional = true }
 

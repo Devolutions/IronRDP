@@ -205,3 +205,92 @@ fn passkey_offer_takes_the_bottom_bar_and_its_buttons_sign_in() {
     model.set_download_status("").unwrap();
     assert_eq!(model.content_dimensions(), (640, 400));
 }
+
+// oracle: mutant routing printer buttons into browser content, printing on a printer the bar does not show, offering
+// "Save as PDF" when downloads are off, or leaving the passkey offer hidden once the printers go.
+#[test]
+fn printer_offer_takes_the_bottom_bar_over_passkeys_and_its_buttons_print() {
+    use ironrdp_browser::model::{Action, ChromeHover, Model, PasskeyChoice, PrinterChoice};
+    let mut model = Model::new(640, 480).unwrap();
+    let tab = model.active_id();
+    let choice = PrinterChoice {
+        title: "Report".to_owned(),
+        printers: vec!["Office".to_owned(), "Lobby".to_owned()],
+        save_pdf: true,
+    };
+    assert!(model.set_print_offer(Some((tab, choice.clone()))).unwrap());
+    assert!(!model.set_print_offer(Some((tab, choice))).unwrap());
+    assert_eq!(model.content_dimensions(), (640, 364));
+    let interactive = |model: &Model| -> Vec<i32> {
+        (0..640)
+            .filter(|&x| model.chrome_hover(x, 462) == ChromeHover::Interactive)
+            .collect()
+    };
+    // The bar holds the two printers left to right, then "Save as PDF" and dismiss at its right end.
+    let buttons = interactive(&model);
+    let first = *buttons.first().expect("a printer button");
+    let last = *buttons.last().expect("a dismiss button");
+    assert_eq!(model.click(first + 4, 462), Some(Action::PrintOn { tab, index: 0 }));
+    assert_eq!(model.click(last, 462), Some(Action::DismissPrint));
+    let actions: Vec<Action> = buttons.iter().filter_map(|&x| model.click(x, 462)).collect();
+    assert!(actions.contains(&Action::PrintOn { tab, index: 1 }));
+    assert!(actions.contains(&Action::SavePdf { tab }));
+
+    // Without downloads, the offer has no "Save as PDF".
+    let choice = PrinterChoice {
+        title: "Report".to_owned(),
+        printers: vec!["Office".to_owned()],
+        save_pdf: false,
+    };
+    assert!(model.set_print_offer(Some((tab, choice))).unwrap());
+    let actions: Vec<Action> = interactive(&model)
+        .into_iter()
+        .filter_map(|x| model.click(x, 462))
+        .collect();
+    assert!(!actions.contains(&Action::SavePdf { tab }));
+    assert!(!actions.contains(&Action::PrintOn { tab, index: 1 }));
+
+    // A passkey offer waits under the printers and shows again once they go.
+    let passkeys = PasskeyChoice {
+        rp_id: "ctap.dev".to_owned(),
+        accounts: vec!["bob@example.com".to_owned()],
+    };
+    model.set_passkey_offer(Some((7, passkeys))).unwrap();
+    let actions: Vec<Action> = interactive(&model)
+        .into_iter()
+        .filter_map(|x| model.click(x, 462))
+        .collect();
+    assert!(actions.contains(&Action::PrintOn { tab, index: 0 }));
+    assert!(!actions.iter().any(|action| matches!(action, Action::SignIn { .. })));
+    assert!(model.set_print_offer(None).unwrap());
+    let actions: Vec<Action> = interactive(&model)
+        .into_iter()
+        .filter_map(|x| model.click(x, 462))
+        .collect();
+    assert!(actions.contains(&Action::SignIn { offer: 7, index: 0 }));
+    model.set_passkey_offer(None).unwrap();
+    assert_eq!(model.content_dimensions(), (640, 400));
+}
+
+// oracle: mutant replacing the download status with the print status, or offering "Cancel all" with no download to
+// cancel.
+#[test]
+fn print_status_shares_the_bottom_bar_without_cancelling_downloads() {
+    use ironrdp_browser::model::{Action, ChromeHover, Model};
+    let mut model = Model::new(640, 480).unwrap();
+    assert!(
+        model
+            .set_print_status("Printing \u{201c}Report\u{201d} on Office (40%)")
+            .unwrap()
+    );
+    assert_eq!(model.content_dimensions(), (640, 364));
+    assert!((0..640).all(|x| model.chrome_hover(x, 462) != ChromeHover::Interactive));
+    assert_eq!(model.click(600, 462), None);
+
+    model.set_download_status("Delivering").unwrap();
+    assert_eq!(model.click(600, 462), Some(Action::CancelDownloads));
+    model.set_download_status("").unwrap();
+    assert_eq!(model.content_dimensions(), (640, 364));
+    model.set_print_status("").unwrap();
+    assert_eq!(model.content_dimensions(), (640, 400));
+}

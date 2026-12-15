@@ -58,6 +58,13 @@ pub enum Event {
     Closed(i32),
     /// A page opened a file chooser, which [`Engine::finish_file_chooser`] answers.
     FileChooser(crate::files::Request),
+    /// [`Engine::print_for_printer`] wrote the PDF of a print job for the client printer `device`, or failed to.
+    PrinterPdf {
+        device: u32,
+        title: String,
+        path: std::path::PathBuf,
+        ok: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -432,6 +439,28 @@ wrap_pdf_print_callback! {
                     "failed to render page to PDF".to_owned(),
                 ));
             }
+        }
+    }
+}
+
+wrap_pdf_print_callback! {
+    struct PrinterPdfCallback {
+        bridge: Bridge,
+        pdf_printing: Rc<Cell<bool>>,
+        device: u32,
+        title: String,
+        path: std::path::PathBuf,
+    }
+    impl PdfPrintCallback {
+        fn on_pdf_print_finished(&self, _path: Option<&CefString>, ok: i32) {
+            self.pdf_printing.set(false);
+            let written = std::fs::metadata(&self.path).is_ok_and(|meta| meta.len() > 0);
+            self.bridge.emit(Event::PrinterPdf {
+                device: self.device,
+                title: self.title.clone(),
+                path: self.path.clone(),
+                ok: ok != 0 && written,
+            });
         }
     }
 }
@@ -1306,7 +1335,37 @@ impl Engine {
         };
         entry.pdf_printing.set(true);
         entry.browser_downloads.borrow_mut().insert(download_id);
-        let bridge = Bridge {
+        let bridge = self.tab_bridge(tab, entry);
+        let cef_path: CefString = path.to_string_lossy().as_ref().into();
+        let mut callback = PdfDoneCallback::new(bridge, Rc::clone(&entry.pdf_printing), download_id, path);
+        host.print_to_pdf(Some(&cef_path), Some(&pdf_settings()), Some(&mut callback));
+        Ok(())
+    }
+
+    /// Prints tab `tab` to a PDF at `path` for a job on the client printer `device`; [`Event::PrinterPdf`] reports
+    /// when the PDF is written.
+    pub fn print_for_printer(
+        &self,
+        tab: i32,
+        path: std::path::PathBuf,
+        device: u32,
+        title: String,
+    ) -> anyhow::Result<()> {
+        let entry = self.tabs.get(&tab).context("unknown browser tab")?;
+        anyhow::ensure!(!entry.closing.get(), "browser tab is closing");
+        anyhow::ensure!(!entry.pdf_printing.get(), "the page is already being printed");
+        let host = entry.browser.host().context("browser tab has no CEF host")?;
+        entry.pdf_printing.set(true);
+        let bridge = self.tab_bridge(tab, entry);
+        let cef_path: CefString = path.to_string_lossy().as_ref().into();
+        let mut callback = PrinterPdfCallback::new(bridge, Rc::clone(&entry.pdf_printing), device, title, path);
+        host.print_to_pdf(Some(&cef_path), Some(&pdf_settings()), Some(&mut callback));
+        Ok(())
+    }
+
+    /// A bridge for callbacks of tab `tab` that outlive its handlers' calls.
+    fn tab_bridge(&self, tab: i32, entry: &Tab) -> Bridge {
+        Bridge {
             tab,
             size: Rc::clone(&entry.size),
             generation: Rc::clone(&entry.generation),
@@ -1322,15 +1381,7 @@ impl Engine {
             permissions: Rc::clone(&self.permissions),
             sound: self.sound.clone(),
             file_choosers: self.file_choosers.clone(),
-        };
-        let settings = PdfPrintSettings {
-            print_background: 1,
-            ..Default::default()
-        };
-        let cef_path: CefString = path.to_string_lossy().as_ref().into();
-        let mut callback = PdfDoneCallback::new(bridge, Rc::clone(&entry.pdf_printing), download_id, path);
-        host.print_to_pdf(Some(&cef_path), Some(&settings), Some(&mut callback));
-        Ok(())
+        }
     }
 
     pub fn set_location(&mut self, location: Option<LocationFix>) -> anyhow::Result<()> {
@@ -2081,6 +2132,15 @@ fn is_safe_timezone_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+' | b':'))
+}
+
+/// How pages print to PDF: with their backgrounds, on the page size their CSS asks for, else Chromium's default.
+fn pdf_settings() -> PdfPrintSettings {
+    PdfPrintSettings {
+        print_background: 1,
+        prefer_css_page_size: 1,
+        ..Default::default()
+    }
 }
 
 fn disable_scripted_printing() -> anyhow::Result<()> {

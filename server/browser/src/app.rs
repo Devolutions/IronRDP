@@ -21,8 +21,9 @@ use crate::download::{Limits, runtime::Downloads};
 use crate::files::{self, Chooser};
 use crate::frames::FrameStore;
 use crate::location::{LocationInput, SessionViewConfig};
-use crate::model::{Action, ChromeHover, Model, PasskeyChoice};
+use crate::model::{Action, ChromeHover, Model, PasskeyChoice, PrinterChoice};
 use crate::origin::{AllowedOrigin, OriginPolicy};
+use crate::print::runtime::Printers;
 use crate::private_clipboard::PrivateClipboard;
 use crate::pump::Pump;
 use crate::remote_devices::{RemoteAuthenticator, RemoteMedia};
@@ -158,6 +159,10 @@ struct Args {
     /// The most files one upload takes.
     #[arg(long, default_value_t = 100, env = "IRONRDP_BROWSER_UPLOAD_MAX_FILES")]
     upload_max_files: usize,
+    /// Let Ctrl+P print pages on the printers the client redirects. On by default; `--printers=false` turns it off,
+    /// and Ctrl+P then saves pages as PDF downloads.
+    #[arg(long, env = "IRONRDP_BROWSER_PRINTERS", value_parser = BoolishValueParser::new(), default_value_t = true, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = ArgAction::Set)]
+    printers: bool,
     /// Redirect clipboard content; the private-clipboard CEF runtime is always required. On by default;
     /// `--clipboard=false` turns it off.
     #[arg(long, env = "IRONRDP_BROWSER_CLIPBOARD", value_parser = BoolishValueParser::new(), default_value_t = true, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = ArgAction::Set)]
@@ -356,6 +361,9 @@ pub(crate) fn run(main_args: &cef::MainArgs, sandbox_info: *mut u8) -> anyhow::R
     let cef_log = profile.path().join("cef.log");
     let (downloads, download_worker) = Downloads::new(profile.path(), args.downloads, download_limits)?;
     let uploads = Uploads::new(profile.path(), args.uploads, upload_limits)?;
+    let printers = Printers::new(args.printers, crate::print::runtime::DPI);
+    let print_root = profile.path().join("prints");
+    std::fs::create_dir_all(&print_root)?;
     let sound = AudioOutput::new(args.audio);
     #[cfg(feature = "device-simulator")]
     let media = if args.simulate_devices {
@@ -523,6 +531,7 @@ pub(crate) fn run(main_args: &cef::MainArgs, sandbox_info: *mut u8) -> anyhow::R
         rdp::Redirection {
             downloads: downloads.clone(),
             uploads: uploads.clone(),
+            printers: printers.clone(),
             clipboard: clipboard.redirect.as_ref().map(|link| link.bridge.clone()),
             sound,
             audio: AudioInput::new(devices.media),
@@ -544,6 +553,14 @@ pub(crate) fn run(main_args: &cef::MainArgs, sandbox_info: *mut u8) -> anyhow::R
         clipboard,
         webauthn: devices.webauthn.clone(),
         uploads: uploads.clone(),
+        printing: Printing {
+            printers,
+            offered: Vec::new(),
+            root: print_root,
+            next: 1,
+            latest: None,
+            save_pdf: args.downloads,
+        },
     };
     let result = run_browser(&args, &mut model, &mut engine, &mut input, channels, &stop);
     drop(devices);
@@ -663,6 +680,44 @@ struct Channels<'a> {
     clipboard: BrowserClipboard,
     webauthn: WebAuthnInput,
     uploads: Uploads,
+    printing: Printing,
+}
+
+/// What the browser uses of the client's devices to carry out an action.
+struct Client<'a> {
+    webauthn: &'a WebAuthnInput,
+    choosers: &'a mut FileChoosers,
+    printing: &'a mut Printing,
+}
+
+/// Printing pages on the client's printers.
+struct Printing {
+    printers: Printers,
+    /// The printers the bottom bar offers, in its order.
+    offered: Vec<crate::print::Printer>,
+    /// Where the PDFs of print jobs are written until they render.
+    root: std::path::PathBuf,
+    /// Numbers the PDFs of print jobs.
+    next: u64,
+    /// What the last print job came to, and when.
+    latest: Option<(String, Instant)>,
+    /// Whether the offer may save the page as a PDF download instead.
+    save_pdf: bool,
+}
+
+impl Printing {
+    /// How long the bar shows what a print job came to.
+    const LATEST: Duration = Duration::from_secs(15);
+
+    /// What the bottom bar shows of printing, if anything.
+    fn status(&self) -> Option<String> {
+        self.printers.status().or_else(|| {
+            self.latest
+                .as_ref()
+                .filter(|(_, at)| at.elapsed() < Self::LATEST)
+                .map(|(text, _)| text.clone())
+        })
+    }
 }
 
 /// Page file choosers and the uploads that answer them.
@@ -873,6 +928,7 @@ fn run_browser(
         mut clipboard,
         webauthn,
         uploads,
+        mut printing,
     } = channels;
     let mut choosers = FileChoosers {
         uploads,
@@ -961,7 +1017,18 @@ fn run_browser(
                 }
             };
             if let Some(action) = action {
-                perform(model, engine, input, &mut clipboard, &webauthn, &mut choosers, action)?;
+                perform(
+                    model,
+                    engine,
+                    input,
+                    &mut clipboard,
+                    Client {
+                        webauthn: &webauthn,
+                        choosers: &mut choosers,
+                        printing: &mut printing,
+                    },
+                    action,
+                )?;
             }
             dirty = true;
         }
@@ -1056,8 +1123,28 @@ fn run_browser(
                         choosers.uploads.cancel();
                         choosers.answered = true;
                     }
+                    if model.print_offer().is_some_and(|(offered, _)| *offered == tab) {
+                        model.set_print_offer(None)?;
+                        dirty = true;
+                    }
                 }
                 native::Event::FileChooser(request) => choosers.opened.push(request),
+                native::Event::PrinterPdf {
+                    device,
+                    title,
+                    path,
+                    ok,
+                } => {
+                    if ok {
+                        printing.printers.print(device, title, path);
+                    } else {
+                        let _ = std::fs::remove_file(&path);
+                        tracing::warn!("Page did not print to PDF for a client printer");
+                        printing.latest =
+                            Some((format!("Failed: \u{201c}{title}\u{201d} did not print"), Instant::now()));
+                    }
+                    dirty = true;
+                }
             }
         }
         let active_cursor = match input.position().map(|(x, y)| model.chrome_hover(x, y)) {
@@ -1075,6 +1162,14 @@ fn run_browser(
             }
         });
         let previous_content = model.content_dimensions();
+        for outcome in printing.printers.poll() {
+            let text = match &outcome.result {
+                Ok(()) => format!("Printed \u{201c}{}\u{201d} on {}", outcome.title, outcome.printer),
+                Err(error) => format!("Failed: \u{201c}{}\u{201d} did not print. {error}", outcome.title),
+            };
+            printing.latest = Some((text, Instant::now()));
+        }
+        dirty |= model.set_print_status(&printing.status().unwrap_or_default())?;
         dirty |= model.set_download_status(&engine.download_status())?;
         let offer = engine
             .browser_id(model.active_id())
@@ -1332,12 +1427,44 @@ fn perform(
     engine: &mut native::Engine,
     input: &mut input::Input,
     clipboard: &mut BrowserClipboard,
-    webauthn: &WebAuthnInput,
-    choosers: &mut FileChoosers,
+    client: Client<'_>,
     action: Action,
 ) -> anyhow::Result<()> {
+    let Client {
+        webauthn,
+        choosers,
+        printing,
+    } = client;
     input.release_content(engine);
     match action {
+        Action::PrintOn { tab, index } => {
+            let printer = printing.offered.get(index).cloned();
+            printing.offered.clear();
+            model.set_print_offer(None)?;
+            let Some(printer) = printer else {
+                return Ok(());
+            };
+            let title = tab_title(model, tab);
+            let path = printing.root.join(format!("{}.pdf", printing.next));
+            printing.next += 1;
+            tracing::info!(device = printer.id, "Printing a page on a client printer");
+            match engine.print_for_printer(tab, path, printer.id, title) {
+                Ok(()) => model.set_error(tab, None)?,
+                Err(error) => model.set_error(tab, Some(&error.to_string()))?,
+            }
+        }
+        Action::SavePdf { tab } => {
+            printing.offered.clear();
+            model.set_print_offer(None)?;
+            match engine.print_to_pdf(tab, &tab_title(model, tab)) {
+                Ok(()) => model.set_error(tab, None)?,
+                Err(error) => model.set_error(tab, Some(&error.to_string()))?,
+            }
+        }
+        Action::DismissPrint => {
+            printing.offered.clear();
+            model.set_print_offer(None)?;
+        }
         Action::Browse { drive, path } => choosers.job = Some(choosers.uploads.list(drive, path)),
         Action::Upload { picks } => choosers.job = Some(choosers.uploads.upload(picks)),
         Action::CancelChooser => {
@@ -1412,15 +1539,22 @@ fn perform(
             }
         }
         Action::Print { id } => {
-            let title = model
-                .tabs()
-                .iter()
-                .find(|tab| tab.id == id)
-                .map_or("", |tab| tab.title.as_str())
-                .to_owned();
-            match engine.print_to_pdf(id, &title) {
-                Ok(()) => model.set_error(id, None)?,
-                Err(error) => model.set_error(id, Some(&error.to_string()))?,
+            let title = tab_title(model, id);
+            let mut printers = printing.printers.printers();
+            printers.truncate(crate::chrome::PRINTER_SLOTS);
+            if printers.is_empty() {
+                match engine.print_to_pdf(id, &title) {
+                    Ok(()) => model.set_error(id, None)?,
+                    Err(error) => model.set_error(id, Some(&error.to_string()))?,
+                }
+            } else {
+                let choice = PrinterChoice {
+                    title,
+                    printers: printers.iter().map(|printer| printer.name.clone()).collect(),
+                    save_pdf: printing.save_pdf,
+                };
+                printing.offered = printers;
+                model.set_print_offer(Some((id, choice)))?;
             }
         }
         Action::Zoom { id, delta } => {
@@ -1428,6 +1562,16 @@ fn perform(
         }
     }
     Ok(())
+}
+
+/// The title of tab `id`, empty if it has none.
+fn tab_title(model: &Model, id: i32) -> String {
+    model
+        .tabs()
+        .iter()
+        .find(|tab| tab.id == id)
+        .map_or("", |tab| tab.title.as_str())
+        .to_owned()
 }
 
 #[cfg(test)]
