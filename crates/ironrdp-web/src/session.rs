@@ -1110,6 +1110,15 @@ impl Session {
         }
     }
 
+    /// Queues a drive change for the session's event loop.
+    fn send_drive_change(&self, change: DriveChange) -> Result<JsValue, IronError> {
+        self.input_events_tx
+            .unbounded_send(RdpInputEvent::DriveChange(change))
+            .context("send drive change")
+            .map_err(IronError::from)?;
+        Ok(JsValue::NULL)
+    }
+
     /// The camera's frame sink, when the `camera` extension turned the camera on.
     fn camera(&self) -> Result<&crate::camera::CameraSink, IronError> {
         self.camera
@@ -1661,33 +1670,19 @@ impl iron_remote_desktop::Session for Session {
                             vec![ActiveStageOutput::ResponseFrame(active_stage.encode_dvc_messages(uplink.into_messages())?)]
                         }
                         RdpInputEvent::DriveRequest(request) => {
-                            let reset = request.op == crate::drive::DriveOp::Reset;
                             if let Some(callback) = &self.drive_request_callback {
                                 if let Err(error) = callback.call1(&JsValue::NULL, &request.to_js()) {
                                     warn!(?error, "Drive request callback failed");
                                 }
                             }
-                            // A channel reset drops every queued completion, so a withdrawn drive's removal need wait no longer.
-                            let messages = active_stage
-                                .get_svc_processor_mut::<Rdpdr>()
-                                .filter(|_| reset)
-                                .map(remove_departed_drives)
-                                .unwrap_or_default();
-                            rdpdr_frame(&active_stage, messages)?
+                            // A request follows the channel's own work, such as a reset that dropped every queued completion.
+                            on_rdpdr(&mut active_stage, remove_departed_drives)?
                         }
                         RdpInputEvent::DriveReply(reply) => {
-                            let messages = active_stage
-                                .get_svc_processor_mut::<Rdpdr>()
-                                .map(|rdpdr| complete_drive_reply(rdpdr, reply))
-                                .unwrap_or_default();
-                            rdpdr_frame(&active_stage, messages)?
+                            on_rdpdr(&mut active_stage, |rdpdr| complete_drive_reply(rdpdr, reply))?
                         }
                         RdpInputEvent::DriveChange(change) => {
-                            let messages = active_stage
-                                .get_svc_processor_mut::<Rdpdr>()
-                                .map(|rdpdr| change_drive(rdpdr, change))
-                                .unwrap_or_default();
-                            rdpdr_frame(&active_stage, messages)?
+                            on_rdpdr(&mut active_stage, |rdpdr| change_drive(rdpdr, change))?
                         }
                         RdpInputEvent::TerminateSession => {
                             active_stage.graceful_shutdown()
@@ -2161,20 +2156,12 @@ impl iron_remote_desktop::Session for Session {
             |add_drive: JsValue| {
                 self.drive_redirection()?;
                 let spec = parse_drive(add_drive).map_err(IronError::from)?;
-                self.input_events_tx
-                    .unbounded_send(RdpInputEvent::DriveChange(DriveChange::Add(spec)))
-                    .context("send drive addition")
-                    .map_err(IronError::from)?;
-                return Ok(JsValue::NULL);
+                return self.send_drive_change(DriveChange::Add(spec));
             };
             |remove_drive: JsValue| {
                 self.drive_redirection()?;
                 let device_id = parse_drive_device_id(&into_object(remove_drive)?).map_err(IronError::from)?;
-                self.input_events_tx
-                    .unbounded_send(RdpInputEvent::DriveChange(DriveChange::Remove(device_id)))
-                    .context("send drive removal")
-                    .map_err(IronError::from)?;
-                return Ok(JsValue::NULL);
+                return self.send_drive_change(DriveChange::Remove(device_id));
             };
         }
 
@@ -2395,9 +2382,11 @@ pub(crate) enum DriveChange {
 }
 
 /// Applies `change` to the RDPDR channel and returns the PDUs to send.
-/// The server's answer to an added drive reaches JavaScript as an `announced` request, as for a drive announced at connect.
+/// The server's answer to an added drive reaches JavaScript as an `announced` request, as for a
+/// drive announced at connect.
 /// A drive that could not be announced at all gets one too, rejected with STATUS_UNSUCCESSFUL.
-/// A removed drive is no longer served at once, and its removal goes out after its cancellations ([`WasmDriveBackend::withdraw`]).
+/// A removed drive is no longer served at once, and its removal goes out after its cancellations
+/// ([`WasmDriveBackend::withdraw`]).
 /// Removing a device ID that is not a drive JavaScript added does nothing.
 fn change_drive(rdpdr: &mut Rdpdr, change: DriveChange) -> Vec<ironrdp_svc::SvcMessage> {
     let mut messages = match change {
@@ -2423,10 +2412,11 @@ fn change_drive(rdpdr: &mut Rdpdr, change: DriveChange) -> Vec<ironrdp_svc::SvcM
 fn withdraw_drive(rdpdr: &mut Rdpdr, device_id: u32) -> anyhow::Result<Vec<ironrdp_svc::SvcMessage>> {
     let drive = drive_backend(rdpdr).context("no drive backend")?;
     anyhow::ensure!(drive.has_drive(device_id), "no drive has deviceId {device_id}");
-    drive.withdraw(device_id).map_err(|error| anyhow::anyhow!("{error}"))
+    Ok(drive.withdraw(device_id)?)
 }
 
-/// Completes JavaScript's reply to a drive request and returns the PDUs to send: the completions it lets go out, then the removals they let go out.
+/// Completes JavaScript's reply to a drive request and returns the PDUs to send: the completions
+/// it lets go out, then the removals they let go out.
 fn complete_drive_reply(rdpdr: &mut Rdpdr, reply: DriveReply) -> Vec<ironrdp_svc::SvcMessage> {
     let Some(drive) = drive_backend(rdpdr) else {
         return Vec::new();
@@ -2439,24 +2429,36 @@ fn complete_drive_reply(rdpdr: &mut Rdpdr, reply: DriveReply) -> Vec<ironrdp_svc
     messages
 }
 
-/// Removes from the channel each withdrawn drive whose completions have all gone out; see [`WasmDriveBackend::departed`].
+/// Asks the channel to remove each withdrawn drive whose completions have all gone out; see
+/// [`WasmDriveBackend::departing`].
+/// The channel holds a removal until the server has answered the drive's announcement, so a drive
+/// may be asked for again until then.
 fn remove_departed_drives(rdpdr: &mut Rdpdr) -> Vec<ironrdp_svc::SvcMessage> {
-    let departed = drive_backend(rdpdr).map(WasmDriveBackend::departed).unwrap_or_default();
+    let departing = drive_backend(rdpdr).map(|drive| drive.departing()).unwrap_or_default();
     let mut messages = Vec::new();
-    for device_id in departed {
+    for device_id in departing {
         match rdpdr.remove_drive(device_id) {
             Ok(removal) => messages.extend(removal),
-            Err(error) => warn!(device_id, %error, "Drive could not be removed"),
+            Err(error) => {
+                debug!(device_id, %error, "The channel no longer has the withdrawn drive");
+                if let Some(drive) = drive_backend(rdpdr) {
+                    drive.departed(device_id);
+                }
+            }
         }
     }
     messages
 }
 
-/// The frame carrying `messages` on the RDPDR channel, if there are any.
-fn rdpdr_frame(
-    active_stage: &ironrdp::session::ActiveStage,
-    messages: Vec<ironrdp_svc::SvcMessage>,
+/// Runs `step` on the RDPDR channel and returns the frame carrying the PDUs it gives, if any.
+fn on_rdpdr(
+    active_stage: &mut ironrdp::session::ActiveStage,
+    step: impl FnOnce(&mut Rdpdr) -> Vec<ironrdp_svc::SvcMessage>,
 ) -> ironrdp::session::SessionResult<Vec<ActiveStageOutput>> {
+    let messages = active_stage
+        .get_svc_processor_mut::<Rdpdr>()
+        .map(step)
+        .unwrap_or_default();
     if messages.is_empty() {
         return Ok(Vec::new());
     }
@@ -2477,7 +2479,7 @@ fn add_drive(rdpdr: &mut Rdpdr, spec: DriveSpec) -> anyhow::Result<Vec<ironrdp_s
         if let Some(drive) = drive_backend(rdpdr) {
             drive.forget(device_id);
         }
-        anyhow::anyhow!("{error}")
+        anyhow::Error::from(error)
     })
 }
 
@@ -4073,9 +4075,104 @@ mod tests {
             "the answer reaches JavaScript"
         );
 
+        // oracle: mutant a removal of a device ID no drive has sent to the channel.
+        assert!(change_drive(rdpdr, DriveChange::Remove(4242)).is_empty());
         let removed = change_drive(rdpdr, DriveChange::Remove(1000));
         assert_eq!(device_lists(&removed), [DeviceList::Remove(vec![1000])]);
         assert!(!drive_backend(rdpdr).expect("drive backend").has_drive(1000));
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_removed_drives_device_id_is_free_once_the_channel_removes_it() {
+        // oracle: mutant a drive added under a device ID whose removal the channel still holds, which the channel cancels and serves under the old name.
+        use ironrdp::rdpdr::pdu::efs::NtStatus;
+
+        let (mut connector, mut rx) = device_connector(Some(Vec::new()));
+        let rdpdr = connector
+            .get_static_channel_processor_mut::<Rdpdr>()
+            .expect("RDPDR attached");
+        log_on(rdpdr);
+        answer_announce(rdpdr, 7, NtStatus::SUCCESS);
+        change_drive(rdpdr, DriveChange::Add(thesis(1000)));
+        let notes = || DriveSpec {
+            device_id: 1000,
+            name: "Notes".to_owned(),
+        };
+
+        // The server has not answered the announcement, so the channel holds the removal.
+        assert!(change_drive(rdpdr, DriveChange::Remove(1000)).is_empty());
+        assert!(change_drive(rdpdr, DriveChange::Add(notes())).is_empty());
+        let removed = answer_announce(rdpdr, 1000, NtStatus::SUCCESS);
+        assert_eq!(device_lists(&removed), [DeviceList::Remove(vec![1000])]);
+        assert_eq!(
+            announcements(&mut rx),
+            [(1000, false, u32::from(NtStatus::UNSUCCESSFUL)), (1000, true, 0)],
+            "the addition refused, then the answer to the first announcement"
+        );
+
+        let added = change_drive(rdpdr, DriveChange::Add(notes()));
+        assert_eq!(device_lists(&added), [DeviceList::Announce(vec![1000])]);
+        let announcement = added[0].encode_unframed_pdu().expect("encode announcement");
+        assert!(announcement.ends_with(b"Notes\0"));
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_drive_withdrawn_before_a_channel_reset_is_not_announced_again() {
+        // oracle: mutant a drive JavaScript removed announced again after the server restarts the channel.
+        use ironrdp::rdpdr::pdu::RdpdrPdu;
+        use ironrdp::rdpdr::pdu::efs::{
+            DeviceIoRequest, DeviceReadRequest, MajorFunction, MinorFunction, NtStatus, ServerDriveIoRequest,
+            VERSION_MINOR_12, VersionAndIdPdu, VersionAndIdPduKind,
+        };
+
+        let (mut connector, _rx) = device_connector(Some(vec![thesis(1000), thesis(1001)]));
+        let rdpdr = connector
+            .get_static_channel_processor_mut::<Rdpdr>()
+            .expect("RDPDR attached");
+        log_on(rdpdr);
+        for device_id in [7, 1000, 1001] {
+            answer_announce(rdpdr, device_id, NtStatus::SUCCESS);
+        }
+        // A read on the other drive waits for JavaScript, so the removed drive's cancellation, and its removal, wait too.
+        let drive = drive_backend(rdpdr).expect("drive backend");
+        for (device_id, completion_id) in [(1001, 1), (1000, 2)] {
+            drive
+                .handle(ServerDriveIoRequest::DeviceReadRequest(DeviceReadRequest {
+                    device_io_request: DeviceIoRequest {
+                        device_id,
+                        file_id: 5,
+                        completion_id,
+                        major_function: MajorFunction::Read,
+                        minor_function: MinorFunction::from(0),
+                    },
+                    length: 3,
+                    offset: 0,
+                }))
+                .expect("read");
+        }
+        assert!(change_drive(rdpdr, DriveChange::Remove(1000)).is_empty());
+
+        server_pdu(
+            rdpdr,
+            &RdpdrPdu::VersionAndIdPdu(VersionAndIdPdu {
+                version_major: 1,
+                version_minor: VERSION_MINOR_12,
+                client_id: 3,
+                kind: VersionAndIdPduKind::ServerAnnounceRequest,
+            }),
+        );
+        // The reset reaches the session as a drive request, after which the removal no longer waits.
+        assert!(
+            remove_departed_drives(rdpdr).is_empty(),
+            "nothing to tell a restarted channel"
+        );
+        let Some(DeviceList::Announce(mut announced)) = device_lists(&log_on(rdpdr)).pop() else {
+            panic!("the devices are announced again");
+        };
+        announced.sort_unstable();
+        assert_eq!(announced, [7, 1001]);
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]

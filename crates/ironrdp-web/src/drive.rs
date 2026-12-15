@@ -496,23 +496,6 @@ enum Pending {
     Set(ServerDriveSetInformationRequest),
 }
 
-impl Pending {
-    /// The device the IRP is for.
-    fn device_id(&self) -> u32 {
-        match self {
-            Self::Create { io, .. }
-            | Self::Close { io, .. }
-            | Self::Flush(io)
-            | Self::Read(io)
-            | Self::Write(io)
-            | Self::Information(io, _)
-            | Self::List(io, _)
-            | Self::Volume(io, _) => io.device_id,
-            Self::Set(set) => set.device_io_request.device_id,
-        }
-    }
-}
-
 /// Sends drive requests to the session event loop.
 #[derive(Debug, Clone)]
 pub(crate) struct WasmDriveProxy {
@@ -548,7 +531,9 @@ pub(crate) struct WasmDriveBackend {
     listings: HashMap<(u32, u32), VecDeque<DriveStat>>,
     /// Open handles, by (device, file).
     files: HashMap<(u32, u32), OpenFile>,
-    /// Drives JavaScript withdrew whose removal waits for the completions queued before it; see [`Self::withdraw`].
+    /// Drives JavaScript withdrew that the channel has not released yet; see [`Self::withdraw`].
+    // INVARIANT: a drive in `departing` is not in `drives`, so the backend no longer serves it, and its device ID
+    // cannot be added again until the channel releases it.
     departing: Vec<u32>,
 }
 
@@ -643,7 +628,7 @@ impl WasmDriveBackend {
     }
 
     /// Serves `spec`, a drive added during the session, from now on.
-    /// A device ID is free again once the removal of the drive that had it has gone out.
+    /// A withdrawn drive's device ID is free again once the channel releases the drive.
     pub(crate) fn add(&mut self, spec: DriveSpec) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.has_drive(spec.device_id),
@@ -664,15 +649,34 @@ impl WasmDriveBackend {
         self.drives.retain(|drive| drive.device_id != device_id);
     }
 
-    /// Releases a drive the channel removed or the server rejected.
-    /// The drive is no longer served: its pending IRPs and change notifications complete with STATUS_CANCELLED, each in its place in the completion order (see [`Self::handle`]), and its later IRPs are cancelled at once.
+    /// Releases a drive the channel removes or the server rejected.
+    /// The drive is no longer served: its pending IRPs and change notifications complete with
+    /// STATUS_CANCELLED, each in its place in the completion order (see [`Self::handle`]), and its
+    /// later IRPs are cancelled at once.
     /// Its handles and listings are dropped, and JavaScript's late replies to its requests are ignored.
     /// Returns the completions that may go out now.
+    ///
+    /// The channel sends the drive's removal right after these completions.
+    /// A removal JavaScript asked for waits until none is queued ([`Self::withdraw`]).
+    /// A rejection does not wait: when an earlier IRP of another drive is still pending, a rejected
+    /// drive's cancellations follow its removal.
     pub(crate) fn release(&mut self, device_id: u32) -> PduResult<Vec<SvcMessage>> {
         self.forget(device_id);
-        let (cancelled, kept): (HashMap<_, _>, _) = core::mem::take(&mut self.pending)
-            .into_iter()
-            .partition(|(_, (_, pending))| pending.device_id() == device_id);
+        self.departing.retain(|departing| *departing != device_id);
+        let (cancelled, kept): (HashMap<_, _>, _) =
+            core::mem::take(&mut self.pending)
+                .into_iter()
+                .partition(|(_, (_, pending))| match pending {
+                    Pending::Create { io, .. }
+                    | Pending::Close { io, .. }
+                    | Pending::Flush(io)
+                    | Pending::Read(io)
+                    | Pending::Write(io)
+                    | Pending::Information(io, _)
+                    | Pending::List(io, _)
+                    | Pending::Volume(io, _) => io.device_id == device_id,
+                    Pending::Set(set) => set.device_io_request.device_id == device_id,
+                });
         self.pending = kept;
         for (_, (seq, pending)) in cancelled {
             self.ready.insert(seq, fail(pending, NtStatus::CANCELLED)?);
@@ -694,9 +698,12 @@ impl WasmDriveBackend {
         Ok(self.flush())
     }
 
-    /// Releases a drive JavaScript removed, as [`Self::release`] does, and holds back the drive's removal from the channel until [`Self::departed`] gives it.
-    /// The removal must follow every completion of the drive: a completion for a device the server was told is removed ends the channel ([3.1.5.2] Processing Packet Errors).
-    /// The drive's cancellations keep their places in the completion order, so they, and the removal, wait for any earlier IRP still pending.
+    /// Stops serving a drive JavaScript removed, as [`Self::release`] does, until the channel
+    /// releases it, which [`Self::departing`] says when to ask for.
+    /// The removal must follow every completion of the drive: a completion for a device the server
+    /// was told is removed ends the channel ([3.1.5.2] Processing Packet Errors).
+    /// The drive's cancellations keep their places in the completion order, so they, and the
+    /// removal, wait for any earlier IRP still pending.
     ///
     /// [3.1.5.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/9925f2e4-8d5a-4777-a41a-7ba6ef6e8bff
     pub(crate) fn withdraw(&mut self, device_id: u32) -> PduResult<Vec<SvcMessage>> {
@@ -705,13 +712,21 @@ impl WasmDriveBackend {
         Ok(out)
     }
 
-    /// Takes the withdrawn drives whose removal may go out now: every completion queued so far has gone out.
-    pub(crate) fn departed(&mut self) -> Vec<u32> {
+    /// The withdrawn drives the channel may remove now: every completion queued so far has gone out.
+    /// The channel releases each through [`Self::release`], at once or, when the server has not
+    /// answered its announcement yet, once it does.
+    pub(crate) fn departing(&self) -> Vec<u32> {
         if self.ready.is_empty() {
-            core::mem::take(&mut self.departing)
+            self.departing.clone()
         } else {
             Vec::new()
         }
+    }
+
+    /// Forgets a withdrawn drive the channel no longer knows, such as one a channel reset dropped
+    /// while its removal waited for its announcement's answer.
+    pub(crate) fn departed(&mut self, device_id: u32) {
+        self.departing.retain(|departing| *departing != device_id);
     }
 
     fn drive_name(&self, device_id: u32) -> &str {
@@ -2698,8 +2713,8 @@ mod tests {
 
         // oracle: mutant a cancellation sent ahead of an earlier request's completion.
         assert!(backend.withdraw(200).unwrap().is_empty());
-        assert!(backend.departed().is_empty(), "the removal waits for the cancellation");
-        // oracle: mutant a drive added under a device ID whose removal has not gone out.
+        assert!(backend.departing().is_empty(), "the removal waits for the cancellation");
+        // oracle: mutant a drive added under a device ID the channel has not released.
         assert!(backend.add(thesis()).is_err());
 
         let out = backend
@@ -2713,7 +2728,10 @@ mod tests {
             out.iter().map(completed).collect::<Vec<_>>(),
             [(1, 0), (2, u32::from(NtStatus::CANCELLED))]
         );
-        assert_eq!(backend.departed(), [200]);
+        assert_eq!(backend.departing(), [200]);
+        assert!(backend.add(thesis()).is_err(), "until the channel releases the drive");
+        assert!(backend.release(200).unwrap().is_empty());
+        assert!(backend.departing().is_empty());
         assert!(backend.add(thesis()).is_ok(), "the device ID is free again");
     }
 

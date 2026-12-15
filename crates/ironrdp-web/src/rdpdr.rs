@@ -71,7 +71,9 @@ impl RdpdrBackend for WasmRdpdrBackend {
         Ok(())
     }
 
-    /// The session serves a drive from the drive backend before the channel announces it ([3.2.5.1.9] Sending a Client Device List Announce Request Message), so activating it only checks that the backend has it.
+    /// The session serves a drive from the drive backend before the channel announces it
+    /// ([3.2.5.1.9] Sending a Client Device List Announce Request Message), so activating it only
+    /// checks that the backend has it.
     ///
     /// [3.2.5.1.9]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/a0e76ffb-8b85-49ff-955c-d78a767b25c2
     fn add_drive(&mut self, device_id: u32) -> PduResult<()> {
@@ -82,7 +84,8 @@ impl RdpdrBackend for WasmRdpdrBackend {
         }
     }
 
-    /// Releases the drive before the channel sends its removal ([3.2.5.2.2] Sending a Client Drive Device List Remove Message).
+    /// Releases the drive before the channel sends its removal
+    /// ([3.2.5.2.2] Sending a Client Drive Device List Remove Message).
     ///
     /// [3.2.5.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/ba83d0a6-5274-4489-94eb-c47a2e075d70
     fn remove_drive(&mut self, device_id: u32) -> PduResult<Vec<SvcMessage>> {
