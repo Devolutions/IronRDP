@@ -5,7 +5,7 @@ use core::num::{NonZeroU16, NonZeroUsize};
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use ironrdp_graphics::color_conversion::to_64x64_ycbcr_tile;
-use ironrdp_graphics::zgfx::Decompressor;
+use ironrdp_graphics::zgfx::{Decompressor, WINDOWS_GRAPHICS_PDUS};
 use ironrdp_pdu::codecs::rfx;
 use ironrdp_server::BitmapUpdate;
 use ironrdp_server::bench::encoder::rfx::{rfx_enc, rfx_enc_tile};
@@ -79,25 +79,12 @@ pub fn to_ycbcr_bench(c: &mut Criterion) {
 }
 
 pub fn zgfx_decode_bench(c: &mut Criterion) {
-    // Later PDUs reference earlier ones in this Windows graphics update.
-    macro_rules! capture {
-        ($name:literal) => {
-            include_bytes!(concat!("../../ironrdp-graphics/src/zgfx/test_assets/", $name))
-        };
-    }
-    let pdus: [(&[u8], &[u8]); 5] = [
-        (capture!("encoded.0.bin"), capture!("decoded.0.bin")),
-        (capture!("encoded.1.bin"), capture!("decoded.1.bin")),
-        (capture!("encoded.2.bin"), capture!("decoded.2.bin")),
-        (capture!("encoded.3.bin"), capture!("decoded.3.bin")),
-        (capture!("encoded.4.bin"), capture!("decoded.4.bin")),
-    ];
-
     let mut decoder = Decompressor::new();
     let mut out = Vec::new();
     let mut group = c.benchmark_group("zgfx_decode");
     let mut bytes = 0;
-    for (encoded, expected) in pdus {
+    // oracle: reference crates/ironrdp-graphics/src/zgfx/test_assets/decoded.{0..4}.bin
+    for (encoded, expected) in WINDOWS_GRAPHICS_PDUS {
         out.clear();
         decoder.decompress(encoded, &mut out).expect("valid Windows capture");
         assert_eq!(out, expected);
@@ -106,7 +93,7 @@ pub fn zgfx_decode_bench(c: &mut Criterion) {
     group.throughput(Throughput::Bytes(bytes));
     group.bench_function("windows_egfx", |b| {
         b.iter(|| {
-            for (encoded, _) in pdus {
+            for (encoded, _) in WINDOWS_GRAPHICS_PDUS {
                 out.clear();
                 decoder
                     .decompress(core::hint::black_box(encoded), &mut out)

@@ -19,7 +19,7 @@ impl FixedCircularBuffer {
         // buffer size, but reject out-of-range values here so a stray attacker-controlled
         // offset surfaces as a typed I/O error rather than an unsigned-underflow panic
         // in the position calculation below.
-        if offset == 0 || offset > self.buffer.len() {
+        if offset == 0 || self.buffer.len() < offset {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("circular buffer offset {offset} outside 1..={}", self.buffer.len()),
@@ -37,8 +37,8 @@ impl FixedCircularBuffer {
         }
 
         // Seed the output with up to one complete period, borrowing at
-        // most two spans if it wraps around the history ring. For a match
-        // overlapping itself, double the copied run on each subsequent step.
+        // most two spans if it wraps around the history ring.
+        // For an overlapping match, double the copied run on each subsequent step.
         let start = output.len();
         let period = min(offset, length);
         let first = min(self.buffer.len() - position, period);
@@ -114,7 +114,7 @@ mod tests {
 
     #[test]
     fn repeated_matches_preserve_prefix_across_history_wraps() {
-        // oracle: MS-RDPEGFX 3.1.9.1.2, copy a byte at the given distance
+        // oracle: spec MS-RDPEGFX §3.1.9.1.2, copy a byte at the given distance
         // and immediately make that byte available to the next copy.
         let mut history = FixedCircularBuffer::new(7);
         let mut stream = Vec::new();

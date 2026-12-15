@@ -1,5 +1,8 @@
-//! MSB-first reader for a compressed segment. A token prefix is at most nine
-//! bits, so two adjacent bytes always suffice, even at the last bit of a byte.
+//! MSB-first reader for a compressed segment in [MS-RDPEGFX §3.1.9.1.2].
+//! A token prefix is at most nine bits, so two adjacent bytes suffice at any bit offset.
+//!
+//! [MS-RDPEGFX §3.1.9.1.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/2681e919-443d-4689-a1c6-9af4bfcc1d5a
+
 use super::ZgfxError;
 
 pub(super) struct Reader<'a> {
@@ -22,18 +25,18 @@ impl<'a> Reader<'a> {
         self.end - self.position
     }
 
-    /// Inspect the next nine bits. The caller checks the actual length of the
-    /// selected token before consuming it. Trailing bits cannot change a
-    /// shorter prefix, as all suffixes map to the same token.
+    /// Inspect the next nine bits.
+    /// The caller checks the selected token's length before consuming it.
+    /// All suffixes of a shorter prefix map to the same token.
     pub(super) fn peek(&self) -> usize {
-        debug_assert!(self.remaining() > 0);
+        debug_assert!(0 < self.remaining());
         let byte = self.position / 8;
         let word = u16::from_be_bytes([self.bytes[byte], self.bytes.get(byte + 1).copied().unwrap_or(0)]);
         usize::from((word << (self.position % 8)) >> 7)
     }
 
     pub(super) fn skip(&mut self, count: usize) -> Result<(), ZgfxError> {
-        if count > self.remaining() {
+        if self.remaining() < count {
             return Err(ZgfxError::IncompleteBitStream {
                 needed: count,
                 remaining: self.remaining(),
@@ -44,14 +47,14 @@ impl<'a> Reader<'a> {
     }
 
     pub(super) fn read(&mut self, mut count: usize) -> Result<usize, ZgfxError> {
-        if count > self.remaining() {
+        if self.remaining() < count {
             return Err(ZgfxError::IncompleteBitStream {
                 needed: count,
                 remaining: self.remaining(),
             });
         }
         let mut value = 0;
-        while count > 0 {
+        while 0 < count {
             let take = count.min(9);
             value = (value << take) | (self.peek() >> (9 - take));
             self.position += take;
@@ -63,11 +66,11 @@ impl<'a> Reader<'a> {
     /// Count and consume the unary match-length prefix through its zero bit.
     pub(super) fn match_prefix(&mut self) -> Result<usize, ZgfxError> {
         let start = self.remaining();
-        while self.remaining() > 0 {
+        while 0 < self.remaining() {
             let word = u16::try_from(self.peek()).expect("peek returns nine bits") << 7;
             let ones = usize::try_from(word.leading_ones()).expect("at most nine ones");
             self.position += ones.min(self.remaining());
-            if ones < 9 && self.remaining() > 0 {
+            if ones < 9 && 0 < self.remaining() {
                 let count = start - self.remaining();
                 self.position += 1;
                 return Ok(count);
@@ -99,7 +102,42 @@ mod tests {
     use bitvec::field::BitField as _;
     use bitvec::prelude::{BitSlice, Msb0};
 
-    // oracle: MSB-first fields read with bitvec, the previous implementation.
+    // oracle: mutant reading padding as the missing zero in a unary prefix.
+    #[test]
+    fn unterminated_prefix_stops_at_the_segment_boundary() {
+        let mut reader = Reader::new(&[0xff, 0xc0], 10);
+        assert!(matches!(
+            reader.match_prefix(),
+            Err(ZgfxError::IncompleteBitStream {
+                needed: 11,
+                remaining: 10
+            })
+        ));
+        assert_eq!(reader.remaining(), 0);
+    }
+
+    // oracle: mutant advancing the cursor after a field crosses the declared bit count.
+    #[test]
+    fn incomplete_fields_report_the_available_bits_without_advancing() {
+        let mut reader = Reader::new(&[0x80], 3);
+        assert!(matches!(
+            reader.skip(4),
+            Err(ZgfxError::IncompleteBitStream {
+                needed: 4,
+                remaining: 3
+            })
+        ));
+        assert!(matches!(
+            reader.read(5),
+            Err(ZgfxError::IncompleteBitStream {
+                needed: 5,
+                remaining: 3
+            })
+        ));
+        assert_eq!(reader.remaining(), 3);
+    }
+
+    // oracle: reference bitvec BitSlice<u8, Msb0>::load_be and leading_ones.
     #[test]
     fn fields_and_unary_lengths_match_at_every_alignment() {
         let data = [0xce, 0xfb, 0xff, 0xff, 0xaf, 0xd1, 0x80, 0x42, 0xff, 0];

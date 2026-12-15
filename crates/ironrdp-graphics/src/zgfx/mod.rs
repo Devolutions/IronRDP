@@ -163,7 +163,7 @@ impl Decompressor {
         let mut bytes_written = 0;
         let lookup = &*TOKEN_LOOKUP;
 
-        while bits.remaining() > 0 {
+        while 0 < bits.remaining() {
             let prefix = bits.peek();
             if prefix < 256 {
                 // The common zero-prefixed byte fits in the lookahead.
@@ -718,12 +718,56 @@ impl From<io::Error> for ZgfxError {
     }
 }
 
+/// Consecutive Windows PDUs and their expected output, in history order.
+#[doc(hidden)]
+#[cfg(any(test, feature = "__test"))]
+pub const WINDOWS_GRAPHICS_PDUS: [(&[u8], &[u8]); 5] = [
+    (
+        include_bytes!("test_assets/encoded.0.bin"),
+        include_bytes!("test_assets/decoded.0.bin"),
+    ),
+    (
+        include_bytes!("test_assets/encoded.1.bin"),
+        include_bytes!("test_assets/decoded.1.bin"),
+    ),
+    (
+        include_bytes!("test_assets/encoded.2.bin"),
+        include_bytes!("test_assets/decoded.2.bin"),
+    ),
+    (
+        include_bytes!("test_assets/encoded.3.bin"),
+        include_bytes!("test_assets/decoded.3.bin"),
+    ),
+    (
+        include_bytes!("test_assets/encoded.4.bin"),
+        include_bytes!("test_assets/decoded.4.bin"),
+    ),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // oracle: compare all nine-bit words against the original MS-RDPEGFX
-    // prefix walk. A short token must decode the same way for every suffix.
+    // oracle: mutant accepting a partial literal or prefix as a complete token.
+    #[test]
+    fn truncated_tokens_distinguish_literal_payload_from_prefix() {
+        let mut decoder = Decompressor::new();
+        let mut out = Vec::new();
+        assert!(matches!(
+            decoder.decompress_segment(&[0, 3], &mut out),
+            Err(ZgfxError::IncompleteBitStream {
+                needed: 8,
+                remaining: 4
+            })
+        ));
+        assert!(matches!(
+            decoder.decompress_segment(&[0x80, 7], &mut out),
+            Err(ZgfxError::TokenBitsNotFound)
+        ));
+        assert!(out.is_empty());
+    }
+
+    // oracle: reference linear search of the MS-RDPEGFX §3.1.9.1.2 token table with bitvec starts_with.
     #[test]
     fn every_lookahead_selects_the_same_prefix_as_a_linear_search() {
         for (index, actual) in TOKEN_LOOKUP.iter().enumerate() {
@@ -734,32 +778,14 @@ mod tests {
         }
     }
 
-    const ENCODED_ZGFX_SINGLE: [&[u8]; 5] = [
-        include_bytes!("test_assets/encoded.0.bin"),
-        include_bytes!("test_assets/encoded.1.bin"),
-        include_bytes!("test_assets/encoded.2.bin"),
-        include_bytes!("test_assets/encoded.3.bin"),
-        include_bytes!("test_assets/encoded.4.bin"),
-    ];
-
-    const DECODED_ZGFX_SINGLE: [&[u8]; 5] = [
-        include_bytes!("test_assets/decoded.0.bin"),
-        include_bytes!("test_assets/decoded.1.bin"),
-        include_bytes!("test_assets/decoded.2.bin"),
-        include_bytes!("test_assets/decoded.3.bin"),
-        include_bytes!("test_assets/decoded.4.bin"),
-    ];
-
+    // oracle: reference crates/ironrdp-graphics/src/zgfx/test_assets/decoded.{0..4}.bin
     #[test]
     fn zgfx_decompresses_multiple_single_pdus() {
-        let pairs = ENCODED_ZGFX_SINGLE
-            .iter()
-            .copied()
-            .zip(DECODED_ZGFX_SINGLE.iter().copied());
+        let pairs = WINDOWS_GRAPHICS_PDUS.into_iter();
         let mut zgfx = Decompressor::new();
         let mut decompressed = Vec::with_capacity(pairs.clone().map(|(_, d)| d.len()).max().unwrap());
         for (i, (encode, decode)) in pairs.enumerate() {
-            let bytes_written = zgfx.decompress(encode.as_ref(), &mut decompressed).unwrap();
+            let bytes_written = zgfx.decompress(encode, &mut decompressed).unwrap();
             assert_eq!(decode.len(), bytes_written);
             assert_eq!(decompressed, *decode, "Failed to decompress encoded PDU #{i}");
             decompressed.clear();
