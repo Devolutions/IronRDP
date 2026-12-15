@@ -26,8 +26,9 @@ use ironrdp_dvc::DrdynvcServer;
 use ironrdp_dvc::pdu::{CreateResponsePdu, CreationStatus, DrdynvcClientPdu};
 use ironrdp_echo::server::EchoServer;
 use ironrdp_pdu::gcc::{
-    ClientCoreOptionalData, ClientEarlyCapabilityFlags, ClientMessageChannelData, ClientMonitorData, Monitor,
-    MonitorFlags, MultiTransportChannelData, MultiTransportFlags,
+    ClientCoreOptionalData, ClientEarlyCapabilityFlags, ClientMessageChannelData, ClientMonitorData,
+    ClientMonitorExtendedData, ExtendedMonitorInfo, Monitor, MonitorFlags, MonitorOrientation,
+    MultiTransportChannelData, MultiTransportFlags,
 };
 use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent, KeyboardFlags as FastPathKeyboardFlags};
 use ironrdp_pdu::input::scan_code::KeyboardFlags as ScanCodeFlags;
@@ -1068,9 +1069,7 @@ fn multitransport_lossy_request_needs_client_support_for_lossy() {
 ///
 /// [2.2.1.3.6]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a8029f8e-01e1-4f19-af67-bcad5bdef624
 fn accept(monitors: Option<Vec<Monitor>>) -> Acceptor {
-    let mut client_blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
-    client_blocks.network = None;
-    client_blocks.monitor = monitors.map(|monitors| ClientMonitorData { monitors });
+    let client_blocks = client_blocks_with_monitors(monitors);
     let mut acceptor = multitransport_acceptor(None);
 
     let (user_channel_id, io_channel_id, ..) = drive_to_secure_settings_exchange(&mut acceptor, client_blocks);
@@ -1160,10 +1159,17 @@ fn finish_finalization(sequence: &mut impl Sequence, user_channel_id: u16, io_ch
 
 /// Returns the monitors the acceptor hands back in its result after [`accept`] with `monitors`.
 fn client_monitors_after_accepting(monitors: Option<Vec<Monitor>>) -> Vec<Monitor> {
+    accepted(client_blocks_with_monitors(monitors), &CLIENT_INFO_PDU_BUFFER)
+        .1
+        .client_monitors
+}
+
+/// The client's GCC blocks with no optional ones but `monitors` as its Client Monitor Data. `None` leaves the block out.
+fn client_blocks_with_monitors(monitors: Option<Vec<Monitor>>) -> ironrdp_pdu::gcc::ClientGccBlocks {
     let mut client_blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
     client_blocks.network = None;
     client_blocks.monitor = monitors.map(|monitors| ClientMonitorData { monitors });
-    accepted(client_blocks, &CLIENT_INFO_PDU_BUFFER).1.client_monitors
+    client_blocks
 }
 
 /// The client's monitors reach `AcceptorResult::client_monitors` as sent,
@@ -1216,6 +1222,80 @@ fn the_requested_desktop_size_is_kept_beside_the_servers() {
         Acceptor::new_deactivation_reactivation(acceptor, DESKTOP_SIZE).expect("rebuild the acceptor for reactivation");
     let reactivated = result_after_activation(&mut acceptor, user_channel_id, io_channel_id);
     assert_eq!(reactivated.client_desktop_size, requested);
+}
+
+/// `count` entries of Client Monitor Extended Data, each with its own physical width.
+fn monitors_ex(count: u32) -> Vec<ExtendedMonitorInfo> {
+    (0..count)
+        .map(|index| ExtendedMonitorInfo {
+            physical_width: 300 + index,
+            physical_height: 200,
+            orientation: MonitorOrientation::Landscape,
+            desktop_scale_factor: 150,
+            device_scale_factor: 140,
+        })
+        .collect()
+}
+
+/// The client's GCC blocks with `monitors` monitors in its Client Monitor Data and `extended` entries in its Client
+/// Monitor Extended Data. `None` leaves the block out.
+fn client_blocks_with_monitor_counts(
+    monitors: Option<usize>,
+    extended: Option<u32>,
+) -> ironrdp_pdu::gcc::ClientGccBlocks {
+    let monitor = Monitor {
+        left: 0,
+        top: 0,
+        right: 1279,
+        bottom: 799,
+        flags: MonitorFlags::empty(),
+    };
+    let mut client_blocks = client_blocks_with_monitors(monitors.map(|count| vec![monitor; count]));
+    client_blocks.monitor_extended = extended.map(|count| ClientMonitorExtendedData {
+        extended_monitors_info: monitors_ex(count),
+    });
+    client_blocks
+}
+
+/// MS-RDPBCGR [2.2.1.3.10] Client Monitor Extended Data (TS_UD_CS_MONITOR_EX): `monitorCount` MUST be the same as in
+/// the Client Monitor Data, whose monitors the entries describe. The acceptor hands the entries back as sent when it
+/// is, and none when it is not.
+///
+/// [2.2.1.3.10]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/dfaf8842-c20c-4626-bd3b-8b7d0463bc0f
+#[rstest::rstest]
+// oracle: spec MS-RDPBCGR §2.2.1.3.10
+#[case::one_entry_per_monitor(Some(2), Some(2), 2)]
+// oracle: mutant reporting entries the client did not send, or sent with another count than its monitors
+#[case::no_extended_data(Some(2), None, 0)]
+#[case::fewer_entries_than_monitors(Some(2), Some(1), 0)]
+#[case::more_entries_than_monitors(Some(1), Some(2), 0)]
+#[case::no_monitor_data(None, Some(1), 0)]
+fn client_monitors_ex_are_reported_only_with_one_entry_per_monitor(
+    #[case] monitors: Option<usize>,
+    #[case] extended: Option<u32>,
+    #[case] expected: u32,
+) {
+    let client_blocks = client_blocks_with_monitor_counts(monitors, extended);
+    let (_, result, ..) = accepted(client_blocks, &CLIENT_INFO_PDU_BUFFER);
+    assert_eq!(result.client_monitors_ex, monitors_ex(expected));
+}
+
+/// An MS-RDPBCGR [1.3.1.3] Deactivation-Reactivation Sequence doesn't resend the GCC blocks, so the reactivated
+/// acceptor hands back the Client Monitor Extended Data the client sent the first time.
+///
+/// [1.3.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/dfc234ce-481a-4674-9a5d-2a7bafb14432
+// oracle: mutant dropping the Client Monitor Extended Data on reactivation
+#[test]
+fn client_monitors_ex_survive_reactivation() {
+    let client_blocks = client_blocks_with_monitor_counts(Some(2), Some(2));
+    let (acceptor, _, user_channel_id, io_channel_id) = accepted(client_blocks, &CLIENT_INFO_PDU_BUFFER);
+
+    let mut acceptor =
+        Acceptor::new_deactivation_reactivation(acceptor, DESKTOP_SIZE).expect("rebuild the acceptor for reactivation");
+    let result = result_after_activation(&mut acceptor, user_channel_id, io_channel_id);
+
+    assert!(result.reactivation);
+    assert_eq!(result.client_monitors_ex, monitors_ex(2));
 }
 
 fn complete_activation(acceptor: &mut Acceptor, user_channel_id: u16, io_channel_id: u16) {
