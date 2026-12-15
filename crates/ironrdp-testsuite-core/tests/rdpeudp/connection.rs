@@ -1791,7 +1791,7 @@ fn sustained_graphics_with_every_tenth_ack_lost_needs_no_retransmission() {
     let mut received = 0;
     let mut acks = 0;
     for round in 0..16 {
-        let start = later(t, 100 + round * 180);
+        let start = later(t, 100 + round * 230);
         while sent < PACKETS {
             let value = u8::try_from(sent % 251).unwrap();
             if server.send(vec![value; 1140]).is_err() {
@@ -1810,28 +1810,37 @@ fn sustained_graphics_with_every_tenth_ack_lost_needs_no_retransmission() {
             assert_eq!(bytes.len(), 1140);
             assert!(bytes.iter().all(|&byte| byte == value));
             received += 1;
-            let ack = client.poll_transmit(arrival).expect("acknowledgment");
-            acks += 1;
-            if acks % 10 != 0 {
-                replies.push(ack);
+            while let Some(ack) = client.poll_transmit(arrival) {
+                replies.push((arrival, ack));
             }
         }
-        for mut ack in replies {
-            server.handle_datagram(&mut ack.contents, later(start, 180)).unwrap();
+        // Also admit delayed or combined ACKs. The replay drops every tenth
+        // actual reply, irrespective of how many Source Packets it covers.
+        let flush = later(start, 140);
+        client.handle_timeout(flush);
+        while let Some(ack) = client.poll_transmit(flush) {
+            replies.push((flush, ack));
         }
-        server.handle_timeout(later(start, 180));
-        if received == PACKETS {
+        for (sent_at, mut ack) in replies {
+            acks += 1;
+            if acks % 10 != 0 {
+                server.handle_datagram(&mut ack.contents, later(sent_at, 90)).unwrap();
+            }
+        }
+        server.handle_timeout(later(start, 230));
+        if received == PACKETS && server.v1_stats().unwrap().send_pending == 0 {
             break;
         }
     }
     assert_eq!(received, PACKETS);
-    assert_eq!(acks, PACKETS);
+    assert!(10 <= acks, "the replay must lose at least one ACK");
     let stats = server.v1_stats().unwrap();
     assert_eq!(stats.send_pending, 0);
     assert_eq!(stats.retransmits, 0);
 }
 
-// oracle: MS-RDPEUDP §2.2.2.6. A reset cannot retire data that never arrived.
+// oracle: mutant advancing the receive floor over an unresolved gap.
+// Such a receiver rejects the packet that would unblock ordered delivery.
 #[test]
 fn a_reset_cannot_skip_a_gap_between_retired_and_buffered_packets() {
     let (mut client, mut server, t) = establish_v1_pair();

@@ -78,20 +78,43 @@ impl LossDetector {
         rto: Duration,
         now: MonotonicInstant,
     ) -> Vec<u64> {
+        let cutoff = highest_acked.and_then(|seq| seq.checked_sub(self.reorder_threshold));
+        Self::detect_through(send_window, cutoff, rto, now)
+    }
+
+    /// [MS-RDPEUDP 3.1.1.4.1] counts acknowledgments for three distinct
+    /// higher Source numbers. A gap of three in the local transmission
+    /// sequence does not establish that three later packets arrived.
+    ///
+    /// [MS-RDPEUDP 3.1.1.4.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeudp/b7c69b86-6ef2-41fd-946e-ab2bf5c05c04
+    pub(crate) fn detect_source_loss(
+        &self,
+        send_window: &SendWindow,
+        rto: Duration,
+        now: MonotonicInstant,
+    ) -> Vec<u64> {
+        let count = usize::try_from(self.reorder_threshold).expect("fixed packet threshold fits in usize");
+        let cutoff = send_window
+            .acknowledged_originals()
+            .nth(count - 1)
+            .and_then(|seq| seq.checked_sub(1));
+        Self::detect_through(send_window, cutoff, rto, now)
+    }
+
+    fn detect_through(send_window: &SendWindow, cutoff: Option<u64>, rto: Duration, now: MonotonicInstant) -> Vec<u64> {
         let time_thresh = Self::time_threshold(rto);
         let mut lost_seqs = Vec::new();
 
         // Collect pending entries that meet loss criteria.
         for entry in send_window.pending_entries() {
-            let reorder_lost =
-                highest_acked.is_some_and(|ha| ha >= entry.data_seq && (ha - entry.data_seq) >= self.reorder_threshold);
+            let reorder_lost = cutoff.is_some_and(|seq| entry.data_seq <= seq);
 
             let time_lost = now.duration_since(entry.sent_at) > time_thresh;
 
             if reorder_lost || time_lost {
                 trace!(
                     data_seq = entry.data_seq,
-                    reorder_lost, time_lost, highest_acked, "Packet meets loss criteria"
+                    reorder_lost, time_lost, cutoff, "Packet meets loss criteria"
                 );
                 lost_seqs.push(entry.data_seq);
             }

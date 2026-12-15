@@ -79,22 +79,22 @@ impl ReliabilityController {
         !self.queue.is_empty()
     }
 
-    /// First Source number still waiting for retransmission.
+    /// A Source Packet awaiting retransmission is still unacknowledged,
+    /// even though its old transmission has left the send window.
     pub(crate) fn lowest_pending(&self) -> Option<u64> {
         self.queue.iter().map(|entry| entry.channel_seq).min()
+    }
+
+    /// A late MS-RDPEUDP ACK can arrive between loss detection and the
+    /// retransmission. Suppress those retries before they use wire capacity.
+    pub(crate) fn cancel_acknowledged(&mut self, received: impl Fn(u64) -> bool) {
+        self.queue.retain(|entry| !received(entry.channel_seq));
     }
 
     /// Number of entries in the queue.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.queue.len()
-    }
-
-    /// Remove an entry by channel_seq if it's no longer needed
-    /// (e.g., the receiver has since acknowledged it).
-    #[cfg(test)]
-    pub(crate) fn cancel(&mut self, channel_seq: u64) {
-        self.queue.retain(|e| e.channel_seq != channel_seq);
     }
 
     /// Clear the entire queue.
@@ -113,6 +113,8 @@ impl Default for ReliabilityController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(feature = "std"))]
+    use alloc::vec;
 
     #[test]
     fn new_is_empty() {
@@ -191,7 +193,7 @@ mod tests {
         rc.enqueue(101, vec![0xBB]);
         rc.enqueue(102, vec![0xCC]);
 
-        rc.cancel(101);
+        rc.cancel_acknowledged(|source| source == 101);
 
         assert_eq!(rc.len(), 2);
         let entry = rc.dequeue().expect("entry");
@@ -205,7 +207,7 @@ mod tests {
         let mut rc = ReliabilityController::new();
         rc.enqueue(100, vec![0xAA]);
 
-        rc.cancel(999); // no-op
+        rc.cancel_acknowledged(|source| source == 999); // no-op
         assert_eq!(rc.len(), 1);
     }
 
