@@ -404,8 +404,9 @@ impl WinClipboardImpl {
             }
         }
 
-        // An offer with no usable formats still replaces the local clipboard: the remote copy
-        // superseded whatever was there, so keeping it would paste stale contents.
+        // An offer with no usable formats, empty or unmappable, still replaces the local clipboard:
+        // the remote copy superseded whatever was there (MS-RDPECLIP §3.1.5.2.2), so keeping it
+        // would paste stale contents. A busy clipboard is retried like any other offer.
         // We need to be clipboard owner to be able to set clipboard data
         let mut clipboard = OwnedOsClipboard::new(self.window)?;
         // Before sending delayed-rendered data, we need to clear clipboard first.
@@ -774,8 +775,8 @@ impl ClipboardWindowState {
     }
 
     fn on_clipboard_update(&self, ctx: &mut WinClipboardImpl) {
-        // Every change this backend did not make itself is announced, as the Windows reference
-        // client does, so a local copy replaces an earlier remote copy even while this process is
+        // Every change this backend did not make itself is announced, as MS-RDPECLIP §3.1.4.1
+        // requires, so a local copy replaces an earlier remote copy even while this process is
         // active. A host can opt into suppressing changes made while one of its windows is active.
         let suppressed_by_focus = self.window_is_active.get() && !self.announce_while_active.get();
         if !(suppressed_by_focus || ctx.owns_clipboard()) {
@@ -823,8 +824,8 @@ fn teardown(window: HWND, state: &ClipboardWindowState) {
         // SAFETY: The subclass held a reference from `Rc::into_raw`, and can't use it anymore. The
         // caller's reference keeps `state` alive past this.
         drop(unsafe { Rc::from_raw(core::ptr::from_ref(state)) });
-        // UNTESTED: Deferred and cross-thread release must destroy this HWND on its creating thread, as Windows requires.
-        // Exercise those message paths when changing teardown.
+        // UNTESTED: A release deferred until a busy handler returns must still destroy this HWND, on its creating thread
+        // as Windows requires. Exercise a drop from inside a clipboard callback when changing teardown.
         // SAFETY: The clipboard owns this window, and teardown runs on its creating thread.
         if let Err(error) = unsafe { DestroyWindow(window) } {
             error!(%error, "Failed to destroy clipboard window");
@@ -879,7 +880,7 @@ pub(crate) unsafe extern "system" fn clipboard_subproc(
             // SAFETY: `DefSubclassProc` is always safe to call in context of subclass event loop
             unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
         }
-        // Tracks whether this process is active, for hosts that suppress announcements while it is
+        // Tracks whether this process is active, for hosts that suppress announcements while it is active.
         WM_ACTIVATE | WM_ACTIVATEAPP => {
             state
                 .window_is_active
