@@ -21,4 +21,16 @@ internal partial struct DiplomatResultCertificateChainIteratorIronRdpError
     public DiplomatBool IsOk;
     public unsafe CertificateChainIterator* Ok => IsOk ? _inner.ok : throw new InvalidOperationException("Result does not contain Ok value");
     public unsafe IronRdpError* Err => !IsOk ? _inner.err : throw new InvalidOperationException("Result does not contain Err value");
+
+    internal static unsafe DiplomatResultCertificateChainIteratorIronRdpError FromOk(CertificateChainIterator* ok) => new DiplomatResultCertificateChainIteratorIronRdpError
+    {
+        _inner = new InnerUnion { ok = ok },
+        IsOk = true,
+    };
+
+    internal static unsafe DiplomatResultCertificateChainIteratorIronRdpError FromErr(IronRdpError* err) => new DiplomatResultCertificateChainIteratorIronRdpError
+    {
+        _inner = new InnerUnion { err = err },
+        IsOk = false,
+    };
 }

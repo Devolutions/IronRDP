@@ -1460,7 +1460,7 @@ dependencies = [
 [[package]]
 name = "diplomat"
 version = "0.17.0"
-source = "git+https://github.com/Devolutions/diplomat?tag=0.17.0-devo.1#b1d544ff8c035dea6db0d5f2a98f395b0fd3b293"
+source = "git+https://github.com/Devolutions/diplomat?tag=0.17.0-devo.2#83c7f03993172a17b3aeaf563593174324cbfd2e"
 dependencies = [
  "diplomat_core",
  "proc-macro2",
@@ -1471,12 +1471,12 @@ dependencies = [
 [[package]]
 name = "diplomat-runtime"
 version = "0.16.1"
-source = "git+https://github.com/Devolutions/diplomat?tag=0.17.0-devo.1#b1d544ff8c035dea6db0d5f2a98f395b0fd3b293"
+source = "git+https://github.com/Devolutions/diplomat?tag=0.17.0-devo.2#83c7f03993172a17b3aeaf563593174324cbfd2e"
 
 [[package]]
 name = "diplomat_core"
 version = "0.17.0"
-source = "git+https://github.com/Devolutions/diplomat?tag=0.17.0-devo.1#b1d544ff8c035dea6db0d5f2a98f395b0fd3b293"
+source = "git+https://github.com/Devolutions/diplomat?tag=0.17.0-devo.2#83c7f03993172a17b3aeaf563593174324cbfd2e"
 dependencies = [
  "proc-macro2",
  "quote",
