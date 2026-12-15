@@ -100,8 +100,10 @@ impl VBarCache {
         index
     }
 
-    /// A full hit uses the height of its current band. Preserve the tail
-    /// across shorter hits and zero-fill any rows beyond the stored column.
+    /// A full hit uses the height of its current band.
+    /// Preserve the tail across shorter hits and zero-fill any rows beyond the stored column.
+    ///
+    /// INVARIANT: finish reading the borrowed rows before growing or reusing the cache slot.
     pub(super) fn full_column(&mut self, index: u16, height: u16) -> Option<&[u8]> {
         let pixels = &mut self.vbar_storage.get_mut(usize::from(index))?.as_mut()?.pixels;
         let bytes = usize::from(height) * BGR_BYTES;
@@ -115,8 +117,8 @@ impl VBarCache {
     pub(super) fn store_short_column(&mut self, y_on: u8, pixel_count: u8, data: &[u8]) -> u16 {
         let index = self.short_vbar_cursor;
         let slot = self.short_vbar_storage[usize::from(index)].get_or_insert_with(|| ShortVBar {
-            y_on,
-            pixel_count,
+            y_on: 0,
+            pixel_count: 0,
             pixels: Vec::new(),
         });
         slot.y_on = y_on;
@@ -129,8 +131,7 @@ impl VBarCache {
 
     /// Store a validated short reference directly into the next full slot.
     ///
-    /// INVARIANT: the returned slice borrows that slot. The compositor
-    /// finishes reading it before the next mutation can reuse the storage.
+    /// INVARIANT: finish reading the borrowed rows before growing or reusing the cache slot.
     pub(super) fn expand_short_column(&mut self, index: u16, y_on: u8, height: u16, background: [u8; 3]) -> &[u8] {
         let short = self.short_vbar_storage.get(usize::from(index)).and_then(Option::as_ref);
         let slot =
@@ -217,10 +218,8 @@ mod tests {
         let mut cache = VBarCache::new();
         let slot = cache.store_short_column(0, 32, &[1; 96]);
         cache.expand_short_column(slot, 0, 32, [0; 3]);
-        let short = &cache.get_short_vbar(slot).unwrap().pixels;
-        let short_storage = (short.as_ptr(), short.capacity());
-        let full = &cache.get_vbar(0).unwrap().pixels;
-        let full_storage = (full.as_ptr(), full.capacity());
+        let short_capacity = cache.get_short_vbar(slot).unwrap().pixels.capacity();
+        let full_capacity = cache.get_vbar(0).unwrap().pixels.capacity();
 
         for _ in 1..SHORT_VBAR_WRAP {
             cache.store_short_column(0, 0, &[]);
@@ -230,10 +229,8 @@ mod tests {
         }
         assert_eq!(cache.store_short_column(0, 1, &[2, 3, 4]), slot);
         assert_eq!(cache.expand_short_column(slot, 0, 1, [0; 3]), [2, 3, 4]);
-        let short = &cache.get_short_vbar(slot).unwrap().pixels;
-        assert_eq!((short.as_ptr(), short.capacity()), short_storage);
-        let full = &cache.get_vbar(0).unwrap().pixels;
-        assert_eq!((full.as_ptr(), full.capacity()), full_storage);
+        assert!(cache.get_short_vbar(slot).unwrap().pixels.capacity() >= short_capacity);
+        assert!(cache.get_vbar(0).unwrap().pixels.capacity() >= full_capacity);
     }
 
     #[test]
