@@ -60,11 +60,11 @@ impl LossDetector {
         rto * TIME_THRESHOLD_NUMERATOR / TIME_THRESHOLD_DENOMINATOR
     }
 
-    /// [MS-RDPEUDP 3.1.1.4.1] counts acknowledgments for three distinct
+    /// [MS-RDPEUDP 3.1.1.4.1 Lost Datagrams] counts acknowledgments for three distinct
     /// higher Source numbers. Retransmissions preserve their Source number
     /// but get a new local DataSeqNum, so the two orders can disagree.
     ///
-    /// [MS-RDPEUDP 3.1.1.4.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeudp/b7c69b86-6ef2-41fd-946e-ab2bf5c05c04
+    /// [MS-RDPEUDP 3.1.1.4.1 Lost Datagrams]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeudp/b7c69b86-6ef2-41fd-946e-ab2bf5c05c04
     pub(crate) fn detect_source_loss(send_window: &SendWindow, rto: Duration, now: MonotonicInstant) -> Vec<u64> {
         let time_thresh = Self::time_threshold(rto);
         let mut lost = Vec::new();
@@ -159,6 +159,9 @@ impl Default for LossDetector {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(feature = "std"))]
+    use alloc::vec;
+
     use super::*;
 
     fn now() -> MonotonicInstant {

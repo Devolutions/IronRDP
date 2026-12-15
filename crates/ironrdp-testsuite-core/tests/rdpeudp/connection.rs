@@ -1836,6 +1836,7 @@ fn sustained_graphics_with_every_tenth_ack_lost_needs_no_retransmission() {
     assert!(10 <= acks, "the replay must lose at least one ACK");
     let stats = server.v1_stats().unwrap();
     assert_eq!(stats.send_pending, 0);
+    // oracle: mutant retrying a Source despite a later cumulative ACK in this 180 ms replay.
     assert_eq!(stats.retransmits, 0);
 }
 
@@ -1947,7 +1948,9 @@ fn a_truncated_standalone_ack_recovers_the_unconfirmed_prefix_when_the_gaps_clos
     let vector = decode::<V1Datagram>(&first).unwrap();
     assert_eq!(vector.header.sn_source_ack, 200 + 2048);
     let positions = ack_positions(&vector);
-    assert_eq!(positions.len(), 1118); // 1132 minus FEC, optional reset and vector length.
+    // oracle: spec MS-RDPEUDP §2.2.2.7. The 1,132-byte MTU leaves 1,120 aligned bytes
+    // after the FEC header and optional reset. Two bytes encode the vector length.
+    assert_eq!(positions.len(), 1118);
     for (i, received) in positions.into_iter().enumerate() {
         assert_eq!(received, i % 2 == 0);
     }
@@ -2002,6 +2005,7 @@ proptest::proptest! {
         }
     }
 
+    // oracle: spec MS-RDPEUDP section 3.1.1.1. Reliable transport delivers every Source in order.
     // oracle: mutant retiring a still-missing packet on a premature reset.
     // Any interleaving of valid and early resets must permit ordered delivery.
     #[test]

@@ -550,7 +550,8 @@ mod tests {
 
         let entry = w.get_by_data_seq(2).expect("should find");
         assert_eq!(entry.channel_seq, 100);
-        assert!(entry.payload.is_some());
+        // oracle: mutant counting a retransmission without retaining its bytes for the next retry.
+        assert_eq!(entry.payload.as_deref(), Some(&[0xBB; 30][..]));
         assert_eq!(entry.transmit_count, 2);
         assert_eq!(entry.sent_at, t2);
     }

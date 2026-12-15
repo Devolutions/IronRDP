@@ -2044,7 +2044,7 @@ impl RdpeudpConnection {
     ) -> Option<Transmit> {
         if self.wire_is_v1() {
             let _ = data_seq;
-            return self.build_v1_data_packet(channel_seq, data, now);
+            return self.build_v1_data_packet(channel_seq, data);
         }
 
         let log_window_size = self.params.as_ref()?.log_window_size;
@@ -2116,7 +2116,7 @@ impl RdpeudpConnection {
     /// Build a standalone ACK (no data).
     fn build_standalone_ack(&mut self, now: MonotonicInstant) -> Option<Transmit> {
         if self.wire_is_v1() {
-            return self.build_v1_standalone_ack(now);
+            return self.build_v1_standalone_ack();
         }
 
         let log_window_size = self.params.as_ref()?.log_window_size;
@@ -2554,7 +2554,15 @@ impl RdpeudpConnection {
         let source_seq = seq::reconstruct_seq32(data.header.sn_source_start, reference);
         trace!(source_seq, len = data.payload.len(), "Received v1 data packet");
 
-        if recv_window.receive(source_seq, source_seq, data.payload) {
+        let received = recv_window.receive(source_seq, source_seq, data.payload);
+        if !received && (reference < source_seq || source_seq < self.v1_ack_floor) {
+            // Outside the receive window or already confirmed by the peer.
+            return;
+        }
+
+        // A new Source changes the vector. A duplicate may mean the last ACK was lost.
+        self.v1_repeated_full_ack = false;
+        if received {
             self.v1_stats.data_in += 1;
             for chunk in recv_window.drain_ordered() {
                 self.pending_events.push_back(Event::DataReceived(chunk));
@@ -2571,7 +2579,6 @@ impl RdpeudpConnection {
                 self.v1_gap_until = None;
             } else if let Some(until) = self.v1_gap_until {
                 if now < until && !self.ack_pending {
-                    self.v1_repeated_full_ack = false;
                     self.timers.set(Timer::AckDelay, until);
                     self.ack_delay_started_at.get_or_insert(now);
                     self.v1_ack_delayed = true;
@@ -2582,14 +2589,8 @@ impl RdpeudpConnection {
                 let delay = (rtt / 2).clamp(Duration::from_millis(4), Duration::from_millis(20));
                 self.v1_gap_until = Some(now + delay);
             }
-        } else if reference < source_seq || source_seq < self.v1_ack_floor {
-            // Outside the receive window or already confirmed by the peer.
-            return;
         }
 
-        // Our last ACK may have been lost. Answer a retransmission even
-        // when we already delivered the payload.
-        self.v1_repeated_full_ack = false;
         self.ack_pending = true;
         self.arm_ack_delay(now);
     }
@@ -2690,7 +2691,7 @@ impl RdpeudpConnection {
     }
 
     /// MS-RDPEUDP 3.1.5.1.4: an ACK datagram carrying one Source Packet.
-    fn build_v1_data_packet(&mut self, channel_seq: u64, data: Vec<u8>, now: MonotonicInstant) -> Option<Transmit> {
+    fn build_v1_data_packet(&mut self, channel_seq: u64, data: Vec<u8>) -> Option<Transmit> {
         let mut flags = V1Flags::DATA;
         if self.v1_cwr_pending {
             flags |= V1Flags::CWR;
@@ -2744,7 +2745,7 @@ impl RdpeudpConnection {
             // This Source datagram also carries an ACK. Only the standalone
             // datagram commits the full vector and clears the pending state.
             self.v1_stats.acks_sent += 1;
-            if let Some(ack) = self.build_v1_standalone_ack(now) {
+            if let Some(ack) = self.build_v1_standalone_ack() {
                 self.v1_repeated_full_ack = true;
                 self.pending_transmits.push_back(ack);
             }
@@ -2755,8 +2756,7 @@ impl RdpeudpConnection {
     }
 
     /// MS-RDPEUDP 3.1.5.1.2: a standalone ACK datagram; also our keepalive (3.1.1.9).
-    fn build_v1_standalone_ack(&mut self, now: MonotonicInstant) -> Option<Transmit> {
-        let _ = now;
+    fn build_v1_standalone_ack(&mut self) -> Option<Transmit> {
         let (header, ack_vector) = self.build_v1_ack_parts(V1Flags::empty())?;
         let ack_of_acks = self.take_v1_ack_of_acks();
 
@@ -3130,7 +3130,9 @@ mod v1_tests {
         assert!(ack.ack_vector.unwrap().elements.len() < 41);
     }
 
-    // oracle: mutant resetting the vector to the first unresolved gap.
+    // oracle: spec MS-RDPEUDP §3.1.1.4. Acknowledgments are cumulative.
+    // oracle: mutant dropping an unconfirmed prefix that still fits in one datagram.
+    // The number of Sources acknowledged at once is implementation-specific.
     #[test]
     fn a_standalone_ack_covers_the_prefix_beyond_40_alternating_positions() {
         let mut conn = fragmented_window();

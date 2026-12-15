@@ -185,6 +185,7 @@ mod tests {
         assert_eq!(rc.len(), 1);
     }
 
+    // oracle: mutant removing the neighbors of the acknowledged Source.
     #[test]
     fn cancel() {
         let mut rc = ReliabilityController::new();
@@ -202,6 +203,7 @@ mod tests {
         assert_eq!(entry.channel_seq, 102);
     }
 
+    // oracle: mutant discarding a retry when no queued Source matches.
     #[test]
     fn cancel_nonexistent() {
         let mut rc = ReliabilityController::new();
