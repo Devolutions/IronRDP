@@ -3320,8 +3320,8 @@ pub(crate) type UpgradedFramed = ironrdp_tokio::TokioFramed<Box<dyn AsyncReadWri
 // mstsc's input handler reads this threshold from the `EventsAtOnce` property, whose default is 10.
 const INPUT_BATCH_EVENT_LIMIT: usize = 10;
 
-/// Decoding another ready graphics PDU can take longer than a display
-/// refresh. Give queued input a few chances to catch up after a slow decode.
+/// Decoding another ready graphics PDU can take longer than a display refresh.
+/// Give queued input a few chances to catch up after a slow decode.
 /// Periodically re-enable both readers even under continuous input.
 #[derive(Default)]
 struct InputPriority {
@@ -5260,9 +5260,9 @@ async fn active_session(
                     "reliable UDP tunnel closed"
                 )));
             }
-            // UNTESTED: keep close signals, timers, audio and channel responses eligible while reads
-            // are deferred. Blocking them delays shutdown and protocol work. When changing the select,
-            // check that each can still win against pending input on the very turn that gates reads.
+            // UNTESTED: keep close signals, timers, audio and channel responses eligible during a read deferral.
+            // Blocking them delays shutdown and protocol work.
+            // Check that each can still win against pending input on the turn that gates reads.
             // An idle select has already checked its guards when new input arrives.
             let defer_read = !graceful_shutdown_sent && input_priority.defer_read(input_event_receiver);
             tokio::select! {

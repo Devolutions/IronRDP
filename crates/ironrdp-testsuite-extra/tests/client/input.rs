@@ -30,7 +30,7 @@ fn an_input_reservation_cannot_block_idle_transports() {
 }
 
 // oracle: mutant re-enabling reads after each individual input or never re-enabling them.
-// The eight-turn limit is a scheduling choice. It is independent of the RDP wire format.
+// The client chooses the eight-turn limit independently of the RDP wire format.
 #[test]
 fn queued_input_can_catch_up_without_starving_transport_reads() {
     let (sender, mut receiver) = RdpInputSender::channel(1);
@@ -181,7 +181,8 @@ async fn after_queued_input(
         close,
     ));
     let mut cx = Context::from_waker(Waker::noop());
-    // An idle select already checked its guards. Start a timed mouse write first.
+    // An idle select already checked its guards.
+    // Start a timed mouse write first.
     assert!(session.as_mut().poll(&mut cx).is_pending());
     sender
         .try_send(RdpInputEvent::FastPath([motion].into_iter().collect()))
@@ -215,7 +216,8 @@ async fn after_queued_input(
         "TCP ran ahead of input"
     );
 
-    // Let the next input write complete. Both reads must be eligible again.
+    // Let the next input write complete.
+    // Both reads must be eligible again.
     read(&mut peer, &mut received[5..10]);
     assert!(session.as_mut().poll(&mut cx).is_pending());
     read(&mut peer, &mut received[10..]);
