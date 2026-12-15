@@ -436,6 +436,9 @@ pub struct RdpeudpConnection {
     /// A truncated piggyback may need to repeat a previously sent full ACK.
     /// Limit that fallback to once per receive update during a send burst.
     v1_repeated_full_ack: bool,
+    /// Deadline for combining further v1 gap reports. Later arrivals
+    /// cannot extend this deadline while a gap remains open.
+    v1_gap_until: Option<MonotonicInstant>,
     /// Datagrams sent since the last `RDPUDP_ACK_OF_ACKVECTOR_HEADER` (MS-RDPEUDP 2.2.2.6).
     v1_since_ack_of_acks: u32,
     /// A Congestion Notification was seen; the next Source Packet must carry CWR (MS-RDPEUDP 3.1.1.8).
@@ -665,6 +668,7 @@ impl RdpeudpConnection {
             v1_next_coded: 0,
             v1_ack_floor: 0,
             v1_repeated_full_ack: false,
+            v1_gap_until: None,
             v1_since_ack_of_acks: 0,
             v1_cwr_pending: false,
             v1_last_cn_reaction: None,
@@ -2553,6 +2557,26 @@ impl RdpeudpConnection {
             for chunk in recv_window.drain_ordered() {
                 self.pending_events.push_back(Event::DataReceived(chunk));
             }
+
+            // Report the first gap promptly. Coalesce further ACKs briefly
+            // so short bursts of reordering do not cause a fast retransmit
+            // and congestion backoff. Never hold up ordered delivery, a
+            // pending ACK, or the ACK that closes the last gap.
+            if recv_window.reorder_buf_len() == 0 {
+                self.v1_gap_until = None;
+            } else if let Some(until) = self.v1_gap_until {
+                if now < until && !self.ack_pending {
+                    self.v1_repeated_full_ack = false;
+                    self.timers.set(Timer::AckDelay, until);
+                    self.ack_delay_started_at.get_or_insert(now);
+                    self.v1_ack_delayed = true;
+                    return;
+                }
+            } else {
+                let rtt = self.rtt.srtt().unwrap_or_default();
+                let delay = (rtt / 2).clamp(Duration::from_millis(4), Duration::from_millis(20));
+                self.v1_gap_until = Some(now + delay);
+            }
         } else if reference < source_seq || source_seq < self.v1_ack_floor {
             // Outside the receive window or already confirmed by the peer.
             return;
@@ -3487,6 +3511,89 @@ mod v1_tests {
         assert_eq!(elements.len(), 1);
         assert!(elements[0].state.is_received());
         assert_eq!(elements[0].length, 1, "two datagrams, encoded as count - 1");
+    }
+
+    fn receive_source(conn: &mut RdpeudpConnection, offset: u32, payload: &[u8], ms: u64) {
+        let mut wire = server_datagram(LOCAL_ISN, &[(true, 1)], Some((REMOTE_ISN + offset, payload)));
+        conn.handle_datagram(&mut wire, at(ms)).unwrap();
+    }
+
+    // oracle: mutant sending three gap reports before a briefly reordered packet arrives.
+    #[test]
+    fn short_reordering_only_reports_the_first_gap_and_its_closure() {
+        let mut conn = established(2);
+        receive_source(&mut conn, 2, b"b", 30);
+        let first = conn.poll_transmit(at(30)).expect("first gap");
+        let first: V1Datagram = decode(&first.contents).unwrap();
+        assert_eq!(first.header.sn_source_ack, REMOTE_ISN + 2);
+        assert!(!first.header.flags.contains(V1Flags::ACKDELAYED));
+        for (offset, payload) in [(3, b"c"), (4, b"d")] {
+            receive_source(&mut conn, offset, payload, 31);
+            assert!(conn.poll_transmit(at(31)).is_none());
+            assert_eq!(conn.poll_event(), None);
+        }
+        receive_source(&mut conn, 1, b"a", 32);
+        for payload in [b"a", b"b", b"c", b"d"] {
+            assert_eq!(conn.poll_event(), Some(Event::DataReceived(payload.to_vec())));
+        }
+        let closed = conn.poll_transmit(at(32)).expect("gap closed");
+        let closed: V1Datagram = decode(&closed.contents).unwrap();
+        assert_eq!(closed.header.sn_source_ack, REMOTE_ISN + 4);
+        let elements = closed.ack_vector.unwrap().elements;
+        assert_eq!(elements.len(), 1);
+        assert!(elements[0].state.is_received());
+        assert_eq!(elements[0].length, 3);
+        conn.handle_timeout(at(50));
+        assert!(conn.poll_transmit(at(50)).is_none());
+    }
+
+    // oracle: mutant rearming the coalescing deadline on every arrival or partial gap fill.
+    #[test]
+    fn overlapping_gaps_do_not_postpone_feedback_or_ordered_delivery() {
+        let mut conn = established(2);
+        receive_source(&mut conn, 2, b"b", 30);
+        conn.poll_transmit(at(30)).expect("first gap");
+        receive_source(&mut conn, 4, b"d", 31);
+        assert!(conn.poll_transmit(at(31)).is_none());
+        // The handshake took 20 ms. Feedback is due at the first gap + half that RTT.
+        assert_eq!(conn.poll_timeout(), Some(at(40)));
+        receive_source(&mut conn, 1, b"a", 38);
+        for payload in [b"a", b"b"] {
+            assert_eq!(conn.poll_event(), Some(Event::DataReceived(payload.to_vec())));
+        }
+        assert_eq!(conn.poll_event(), None);
+        receive_source(&mut conn, 5, b"e", 39);
+        assert!(conn.poll_transmit(at(39)).is_none());
+        assert_eq!(conn.poll_timeout(), Some(at(40)));
+        conn.handle_timeout(at(40));
+        let ack = conn.poll_transmit(at(40)).expect("feedback on time");
+        let ack: V1Datagram = decode(&ack.contents).unwrap();
+        assert!(ack.header.flags.contains(V1Flags::ACKDELAYED));
+        assert_eq!(ack.header.sn_source_ack, REMOTE_ISN + 5);
+        let elements = ack.ack_vector.unwrap().elements;
+        assert_eq!(elements.len(), 3);
+        assert!(elements[0].state.is_received());
+        assert_eq!(elements[0].length, 1);
+        assert!(!elements[1].state.is_received());
+        assert_eq!(elements[1].length, 0);
+        assert!(elements[2].state.is_received());
+        assert_eq!(elements[2].length, 1);
+    }
+
+    // oracle: mutant delaying an ACK for a duplicate or for an in-order packet.
+    #[test]
+    fn gap_coalescing_never_holds_duplicates_or_in_order_traffic() {
+        let mut conn = established(1);
+        receive_source(&mut conn, 1, b"a", 30);
+        conn.poll_transmit(at(30)).expect("in order");
+        receive_source(&mut conn, 3, b"c", 31);
+        conn.poll_transmit(at(31)).expect("first gap");
+        receive_source(&mut conn, 4, b"d", 32);
+        assert!(conn.poll_transmit(at(32)).is_none());
+        receive_source(&mut conn, 3, b"c", 33);
+        conn.poll_transmit(at(33)).expect("duplicate");
+        assert_eq!(conn.poll_event(), Some(Event::DataReceived(b"a".to_vec())));
+        assert_eq!(conn.poll_event(), None);
     }
 
     #[test]
