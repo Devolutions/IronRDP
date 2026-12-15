@@ -9,6 +9,8 @@
 
 #[cfg(all(windows, feature = "dvc-com-plugin"))]
 pub mod addins;
+#[cfg(feature = "remote-assistance")]
+pub mod assistance;
 #[cfg(feature = "sound")]
 pub mod audio;
 #[cfg(all(feature = "gateway", feature = "entra-auth"))]
@@ -150,6 +152,36 @@ pub fn __test_pump_rail_dvc(
         &mut Vec::new(),
     );
     Ok((dvc_batch, outputs))
+}
+
+/// An input channel whose queue of ordered protocol events, which Remote Assistance control requests use, stays open.
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub fn __test_ordered_input_channel() -> (
+    rdp::RdpInputSender,
+    tokio::sync::mpsc::UnboundedReceiver<rdp::RdpInputEvent>,
+) {
+    rdp::__test_ordered_input_channel()
+}
+
+/// Opens the TCP connection to a Remote Assistance novice as the client does, racing `addresses`.
+#[cfg(all(feature = "__test", feature = "remote-assistance"))]
+#[doc(hidden)]
+pub async fn __test_connect_remote_assistance(
+    addresses: &[assistance::MachineAddress],
+    attempt_timeout: Option<core::time::Duration>,
+) -> ironrdp_connector::ConnectorResult<tokio::net::TcpStream> {
+    rdp::__test_connect_remote_assistance(addresses, attempt_timeout).await
+}
+
+/// Sends a Remote Assistance control request as the active session does and returns the stage outputs.
+#[cfg(all(feature = "__test", feature = "remote-assistance"))]
+#[doc(hidden)]
+pub fn __test_remote_assistance_control(
+    active_stage: &mut ironrdp_session::ActiveStage,
+    interact: bool,
+) -> ironrdp_session::SessionResult<Vec<ironrdp_session::ActiveStageOutput>> {
+    rdp::__test_remote_assistance_control(active_stage, interact)
 }
 
 /// Routes input events as the active session does and returns the core input batch, if any, and the stage outputs.

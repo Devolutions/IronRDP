@@ -66,6 +66,8 @@ telemetry = ["dep:ironrdp-rdpet"]
 text-input = ["dep:ironrdp-rdpetxt"]
 # Windows MultiPoint audio level and drive letter persistence channels (MS-RDPADRV).
 multipoint = ["dep:ironrdp-rdpadrv"]
+# Windows Remote Assistance as the expert: invitations, the remdesk channel and the encomsp channel.
+remote-assistance = ["dep:ironrdp-assistance"]
 core-input = ["dep:ironrdp-rdpeci"]
 # Windows 365 battery status, power request, screen capture redirection, and virtual desktop control channels.
 w365 = ["dep:ironrdp-w365"]
@@ -134,6 +136,7 @@ all = [
     "telemetry",
     "text-input",
     "multipoint",
+    "remote-assistance",
     "core-input",
     "w365",
     "camera",
@@ -180,6 +183,7 @@ ironrdp-rdpel = { path = "../ironrdp-rdpel", version = "0.0.3", optional = true 
 ironrdp-rdpet = { path = "../ironrdp-rdpet", version = "0.1", optional = true } # public
 ironrdp-rdpetxt = { path = "../ironrdp-rdpetxt", version = "0.1.0", optional = true }
 ironrdp-rdpadrv = { path = "../ironrdp-rdpadrv", version = "0.1.0", optional = true } # public
+ironrdp-assistance = { path = "../ironrdp-assistance", version = "0.1.0", optional = true } # public
 ironrdp-w365 = { path = "../ironrdp-w365", version = "0.1", optional = true } # public
 ironrdp-rdpegt = { path = "../ironrdp-rdpegt", version = "0.2", optional = true }
 ironrdp-rdpevor = { path = "../ironrdp-rdpevor", version = "0.2", optional = true }

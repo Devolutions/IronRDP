@@ -287,6 +287,25 @@ struct Args {
     #[clap(long)]
     drawing_orders: bool,
 
+    /// Answer a Windows Remote Assistance invitation (`.msrcincident` file) as the expert.
+    ///
+    /// The client connects to the novice's machine the invitation names, so no destination is needed.
+    #[clap(long, value_name = "FILE")]
+    assistance: Option<PathBuf>,
+
+    /// Password of the Remote Assistance invitation; prompted for when missing.
+    #[clap(
+        long,
+        env = "RDP_ASSISTANCE_PASSWORD",
+        hide_env_values = true,
+        requires = "assistance"
+    )]
+    assistance_password: Option<String>,
+
+    /// Ask the novice for control of the shared desktop as soon as the novice lets the expert view it.
+    #[clap(long, requires = "assistance")]
+    assistance_request_control: bool,
+
     /// Audio input (microphone)
     ///
     /// Enables the AUDIO_INPUT (MS-RDPEAI) dynamic virtual channel so the local microphone is
@@ -802,6 +821,12 @@ impl ViewerConfig {
         }
         let cli_drives = args.all_drives || args.dynamic_drives || !named_drives.is_empty();
 
+        let remote_assistance = args
+            .assistance
+            .take()
+            .map(|path| load_remote_assistance(&path, args.assistance_password.take(), args.assistance_request_control))
+            .transpose()?;
+
         if let Some(program) = args.remote_app.take() {
             properties.set_remote_application_mode(true);
             properties.set_remote_application_program(program);
@@ -897,6 +922,10 @@ impl ViewerConfig {
         if ports.is_enabled() {
             builder = builder.with_rdpdr(true).with_ports(true);
         }
+        // Remote Assistance sets the destination and the logon fields the novice expects, so it comes last.
+        if let Some(assistance) = remote_assistance {
+            builder = builder.with_remote_assistance(assistance);
+        }
 
         Ok(Self {
             builder,
@@ -969,6 +998,26 @@ impl ViewerConfig {
     pub fn rpc_endpoint(&self) -> Option<&str> {
         self.rpc_endpoint.as_deref()
     }
+}
+
+/// Reads a Remote Assistance invitation file and prepares the expert's answer to it.
+fn load_remote_assistance(
+    path: &std::path::Path,
+    password: Option<String>,
+    request_control: bool,
+) -> anyhow::Result<ironrdp::client::assistance::RemoteAssistance> {
+    let document = std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let password = match password {
+        Some(password) => password,
+        None => inquire::Password::new("Remote Assistance password:")
+            .without_confirmation()
+            .prompt()
+            .context("Remote Assistance password prompt")?,
+    };
+    Ok(
+        ironrdp::client::assistance::RemoteAssistance::from_invitation_file(&document, password)?
+            .with_request_control(request_control),
+    )
 }
 
 /// Print the local USB devices, with the values `--usb` rules match against.

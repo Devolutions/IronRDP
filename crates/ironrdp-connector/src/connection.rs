@@ -2061,7 +2061,12 @@ impl Sequence for ClientConnector {
                     self.remote_guard || self.restricted_admin,
                 );
 
-                debug!(message = ?client_info, "Send");
+                // NOTE: the working directory can carry the help session ID of a Remote Assistance invitation
+                // ([MS-RA] 2.2.7.2), a secret this log cannot tell apart from an ordinary working directory, so the
+                // log shows only its length.
+                let mut logged = client_info.clone();
+                let work_dir_len = mem::take(&mut logged.client_info.work_dir).len();
+                debug!(message = ?logged, work_dir_len, "Send");
 
                 let written = encode_send_data_request(user_channel_id, io_channel_id, &client_info, output)?;
 
@@ -2242,6 +2247,23 @@ impl Sequence for ClientConnector {
                             ConnectionActivationState::Redirected { redirection } => {
                                 ClientConnectorState::Redirected { redirection }
                             }
+                            // The sequence skipped a PDU that may precede the Demand Active PDU: a Server Status Info
+                            // PDU ([MS-RDPBCGR] 2.2.5.2), a Deactivate All PDU ([MS-RDPBCGR] 1.3.1.3) or an
+                            // ERRINFO_NONE Set Error Info PDU ([MS-RDPBCGR] 2.2.5.1.1), so the Demand Active PDU is still
+                            // to come.
+                            // Bootstrapping goes on, so that a multitransport request sent after it is still
+                            // answered and still counts towards the cap.
+                            ConnectionActivationState::CapabilitiesExchange => {
+                                ClientConnectorState::MultitransportBootstrapping {
+                                    io_channel_id,
+                                    user_channel_id,
+                                    message_channel_id,
+                                    requests_seen,
+                                }
+                            }
+                            // The first step of a fresh sequence ends in one of the states above or fails.
+                            // This arm only keeps the sequence going if that ever changes; the public
+                            // CapabilitiesExchange state stays for embedders that match on it.
                             _ => ClientConnectorState::CapabilitiesExchange { connection_activation },
                         },
                     )
@@ -2471,9 +2493,8 @@ fn create_gcc_blocks<'a>(
                         | ClientEarlyCapabilityFlags::SUPPORT_ERR_INFO_PDU
                         | ClientEarlyCapabilityFlags::STRONG_ASYMMETRIC_KEYS
                         | ClientEarlyCapabilityFlags::SUPPORT_NET_CHAR_AUTODETECT
-                        | ClientEarlyCapabilityFlags::SUPPORT_SKIP_CHANNELJOIN;
-
-                    // TODO(#136): support for ClientEarlyCapabilityFlags::SUPPORT_STATUS_INFO_PDU
+                        | ClientEarlyCapabilityFlags::SUPPORT_SKIP_CHANNELJOIN
+                        | ClientEarlyCapabilityFlags::SUPPORT_STATUS_INFO_PDU;
 
                     if max_color_depth == 32 {
                         early_capability_flags |= ClientEarlyCapabilityFlags::WANT_32_BPP_SESSION;

@@ -1304,13 +1304,59 @@ fn arbitrary_order() -> impl Strategy<Value = Vec<u8>> {
                 body.extend_from_slice(&data);
                 secondary_order(0x04, cache_id | (bpp_id << 3) | (flags << 7), &body)
             }),
+        (
+            any::<(u16, u16)>(),
+            any::<u8>(),
+            prop_oneof![1u8..=2, any::<u8>()],
+            any::<[u8; 3]>(),
+            proptest::collection::vec(any::<(i8, i8)>().prop_map(|(x, y)| (x / 2, y / 2)), 1..12)
+        )
+            .prop_map(|(start, rop2, fill_mode, color, deltas)| {
+                // PolygonSC
+                polygon_sc(start, rop2, fill_mode, color, &deltas)
+            }),
+        (
+            any::<[u8; 4]>(),
+            any::<[u8; 19]>(),
+            proptest::collection::vec(any::<(i8, i8)>().prop_map(|(x, y)| (x / 2, y / 2)), 1..12)
+        )
+            .prop_map(|(start, fields, deltas)| {
+                // PolygonCB
+                let count = u8::try_from(deltas.len()).unwrap();
+                [
+                    &[0x09, 0x15, 0xff, 0x1f][..],
+                    &start,
+                    &fields,
+                    &[count],
+                    &coded_delta_list(&deltas),
+                ]
+                .concat()
+            }),
+        (any::<[u8; 8]>(), any::<u8>(), 0u8..=3, any::<[u8; 3]>()).prop_map(|(bounds, rop2, fill_mode, color)| {
+            // EllipseSC
+            [&[0x09, 0x19, 0x7f][..], &bounds, &[rop2, fill_mode], &color].concat()
+        }),
+        primary(&[0x09, 0x1a, 0xff, 0x1f], 27), // EllipseCB
+        (
+            prop_oneof![0u32..20_000, any::<u32>()],
+            any::<[u16; 4]>(),
+            prop_oneof![0u8..=1, any::<u8>()]
+        )
+            .prop_map(|(position, bounds, operation)| save_bitmap(position, bounds, operation)),
+        (
+            prop_oneof![Just(0u8), Just(1), Just(3)],
+            prop_oneof![Just(8u8), Just(16), Just(24), Just(32)],
+            (1u16..=8, 1u16..=8),
+            proptest::collection::vec(any::<u8>(), 0..300)
+        )
+            .prop_map(|(codec_id, bpp, size, data)| cache_bitmap_v3(codec_id, bpp, size, &[], &data)),
     ]
 }
 
 proptest! {
     // oracle: mutant guard against reporting damage outside the screen, or panicking, for orders a hostile server
-    // controls: arbitrary coordinates, cache identifiers, indices, glyph data and offscreen bitmaps; the
-    // drawing_orders_render fuzz target covers crashes more widely but does not check the damage
+    // controls: arbitrary coordinates, cache identifiers, indices, glyph data, shapes, saved bitmaps and offscreen
+    // bitmaps; the drawing_orders_render fuzz target covers crashes more widely but does not check the damage
     #[test]
     fn arbitrary_orders_stay_on_the_screen(
         color_depth in prop_oneof![Just(8u32), Just(15), Just(16), Just(24), Just(32)],
@@ -1328,4 +1374,674 @@ proptest! {
             }
         }
     }
+}
+
+/// Encodes points as a CodedDeltaList ([MS-RDPEGDI] 2.2.2.2.1.1.1.4 Delta-Encoded Points): the cbData byte, the zero
+/// bits, then a one-byte delta for each nonzero coordinate.
+fn coded_delta_list(deltas: &[(i8, i8)]) -> Vec<u8> {
+    let mut zero_bits = vec![0u8; deltas.len().div_ceil(4)];
+    let mut values = Vec::new();
+    for (index, &(x, y)) in deltas.iter().enumerate() {
+        for (bit, value) in [(0x80u8, x), (0x40, y)] {
+            assert!((-64..64).contains(&value), "one-byte deltas hold 7 bits");
+            if value == 0 {
+                zero_bits[index / 4] |= bit >> (2 * (index % 4));
+            } else {
+                values.push(value.cast_unsigned() & 0x7F);
+            }
+        }
+    }
+    let mut list = vec![u8::try_from(zero_bits.len() + values.len()).unwrap()];
+    list.extend_from_slice(&zero_bits);
+    list.extend_from_slice(&values);
+    list
+}
+
+/// A PolygonSC order with every field present and a type change.
+fn polygon_sc(start: (u16, u16), rop2: u8, fill_mode: u8, [r, g, b]: [u8; 3], deltas: &[(i8, i8)]) -> Vec<u8> {
+    let mut order = vec![0x09, 0x14, 0x7f];
+    order.extend_from_slice(&i16_bytes(start.0));
+    order.extend_from_slice(&i16_bytes(start.1));
+    order.extend_from_slice(&[rop2, fill_mode, r, g, b, u8::try_from(deltas.len()).unwrap()]);
+    order.extend_from_slice(&coded_delta_list(deltas));
+    order
+}
+
+/// Adds absolute TS_BOUNDS to a primary order whose field flags take `field_bytes` bytes.
+fn with_bounds(mut order: Vec<u8>, field_bytes: usize, [left, top, right, bottom]: [u16; 4]) -> Vec<u8> {
+    order[0] |= 0x04;
+    let mut bounds = vec![0x0f];
+    for value in [left, top, right, bottom] {
+        bounds.extend_from_slice(&i16_bytes(value));
+    }
+    order.splice(2 + field_bytes..2 + field_bytes, bounds);
+    order
+}
+
+const R2_COPYPEN: u8 = 0x0d;
+const ALTERNATE: u8 = 0x01;
+const WINDING: u8 = 0x02;
+
+/// The triangle (10, 10), (18, 10), (10, 18).
+const TRIANGLE: [(i8, i8); 2] = [(8, 0), (-8, 8)];
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.16 (PolygonSC: a polygon from xStart, yStart through the delta-encoded points,
+// filled with BrushColor); reference Win32 GDI filled shapes (a pixel is filled when its center is inside, so the
+// right and bottom edges are left out); the expected pixels are hand-derived: the hypotenuse crosses row y at
+// x = 27.5 - y, so the row's last pixel is 26 - y
+#[test]
+fn polygon_sc_fills_the_pixels_whose_centers_are_inside() {
+    let (mut stage, mut image) = stage(Some(32));
+    draw(
+        &mut stage,
+        &mut image,
+        1,
+        &polygon_sc((10, 10), R2_COPYPEN, ALTERNATE, [0xFF, 0, 0], &TRIANGLE),
+    );
+    assert_eq!(pixel(&image, 10, 10), RED);
+    assert_eq!(pixel(&image, 16, 10), RED);
+    assert_eq!(pixel(&image, 17, 10), BLACK);
+    assert_eq!(pixel(&image, 13, 13), RED);
+    assert_eq!(pixel(&image, 14, 13), BLACK);
+    assert_eq!(pixel(&image, 10, 16), RED);
+    assert_eq!(pixel(&image, 10, 17), BLACK);
+    assert_eq!(pixel(&image, 9, 10), BLACK);
+    assert_eq!(pixel(&image, 10, 9), BLACK);
+}
+
+/// A 12x12 square from (20, 20) and, inside it, a 6x6 square wound the same way, as one closed path.
+const NESTED_SQUARES: [(i8, i8); 9] = [
+    (12, 0),
+    (0, 12),
+    (-12, 0),
+    (0, -12),
+    (3, 3),
+    (6, 0),
+    (0, 6),
+    (-6, 0),
+    (0, -6),
+];
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.1.9 (ALTERNATE: a point is inside when a ray from it crosses the outline an odd
+// number of times; the inner square is crossed twice)
+#[test]
+fn alternate_fill_leaves_doubly_wound_areas_empty() {
+    let (mut stage, mut image) = stage(Some(32));
+    draw(
+        &mut stage,
+        &mut image,
+        1,
+        &polygon_sc((20, 20), R2_COPYPEN, ALTERNATE, [0xFF, 0, 0], &NESTED_SQUARES),
+    );
+    assert_eq!(pixel(&image, 21, 26), RED);
+    assert_eq!(pixel(&image, 26, 26), BLACK);
+    assert_eq!(pixel(&image, 30, 30), RED);
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.1.9 (WINDING: a point is inside when the windings of the outline a ray from it
+// crosses do not cancel out; both squares wind the same way)
+#[test]
+fn winding_fill_fills_doubly_wound_areas() {
+    let (mut stage, mut image) = stage(Some(32));
+    draw(
+        &mut stage,
+        &mut image,
+        1,
+        &polygon_sc((20, 20), R2_COPYPEN, WINDING, [0xFF, 0, 0], &NESTED_SQUARES),
+    );
+    assert_eq!(pixel(&image, 21, 26), RED);
+    assert_eq!(pixel(&image, 26, 26), RED);
+    assert_eq!(pixel(&image, 30, 30), RED);
+    assert_eq!(pixel(&image, 32, 26), BLACK);
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.1.6 (R2_XORPEN 0x07 is DPx: red XOR yellow is green, and the pixels the polygon
+// does not cover keep their color)
+#[test]
+fn polygon_combines_its_color_with_the_destination_through_its_rop2() {
+    let (mut stage, mut image) = stage(Some(32));
+    let mut orders = opaque_rect(10, 10, 20, 20, [0xFF, 0, 0]);
+    orders.extend_from_slice(&polygon_sc((10, 10), 0x07, ALTERNATE, [0xFF, 0xFF, 0], &TRIANGLE));
+    draw(&mut stage, &mut image, 2, &orders);
+    assert_eq!(pixel(&image, 10, 10), GREEN);
+    assert_eq!(pixel(&image, 13, 13), GREEN);
+    assert_eq!(pixel(&image, 14, 13), RED);
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2 (TS_BOUNDS: the bounding rectangle, right and bottom inclusive, clips the
+// order)
+#[test]
+fn polygon_is_clipped_by_the_order_bounds() {
+    let (mut stage, mut image) = stage(Some(32));
+    let order = with_bounds(
+        polygon_sc((10, 10), R2_COPYPEN, ALTERNATE, [0xFF, 0, 0], &TRIANGLE),
+        1,
+        [12, 11, 13, 12],
+    );
+    let outputs = draw(&mut stage, &mut image, 1, &order);
+    assert_eq!(
+        graphics_update(&outputs),
+        Some(&InclusiveRectangle {
+            left: 12,
+            top: 11,
+            right: 13,
+            bottom: 12,
+        })
+    );
+    assert_eq!(pixel(&image, 12, 11), RED);
+    assert_eq!(pixel(&image, 13, 12), RED);
+    assert_eq!(pixel(&image, 11, 11), BLACK);
+    assert_eq!(pixel(&image, 14, 11), BLACK);
+    assert_eq!(pixel(&image, 12, 10), BLACK);
+    assert_eq!(pixel(&image, 12, 13), BLACK);
+}
+
+/// A PolygonCB order with every field present and a BS_HATCHED HS_HORIZONTAL brush whose origin is (0, 0): row 3 of
+/// every 8 takes the foreground color, red, and the others the background color, white.
+fn polygon_cb_hatched(start: (u16, u16), rop2: u8, deltas: &[(i8, i8)]) -> Vec<u8> {
+    let mut order = vec![0x09, 0x15, 0xff, 0x1f];
+    order.extend_from_slice(&i16_bytes(start.0));
+    order.extend_from_slice(&i16_bytes(start.1));
+    order.extend_from_slice(&[rop2, ALTERNATE]);
+    order.extend_from_slice(&[0xff, 0xff, 0xff]); // BackColor
+    order.extend_from_slice(&[0xff, 0x00, 0x00]); // ForeColor
+    order.extend_from_slice(&[0, 0, 0x02, 0x00]); // BrushOrgX, BrushOrgY, BS_HATCHED, HS_HORIZONTAL
+    order.extend_from_slice(&[0; 7]); // BrushExtra
+    order.push(u8::try_from(deltas.len()).unwrap());
+    order.extend_from_slice(&coded_delta_list(deltas));
+    order
+}
+
+/// An 8x8 square.
+const SQUARE: [(i8, i8); 3] = [(8, 0), (0, 8), (-8, 0)];
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.17 (PolygonCB: the brush fills the polygon, and the high bit of bRop2 selects
+// the background mode of hatched brushes); reference FreeRDP/FreeRDP@16a7c2ec2fd0 libfreerdp/core/orders.c
+// (update_read_polygon_cb_order: a set high bit is BACKMODE_TRANSPARENT)
+#[test]
+fn polygon_cb_background_mode_follows_the_high_bit_of_its_rop2() {
+    let (mut stage, mut image) = stage(Some(32));
+    let mut orders = polygon_cb_hatched((0, 0), R2_COPYPEN, &SQUARE);
+    orders.extend_from_slice(&polygon_cb_hatched((16, 0), 0x80 | R2_COPYPEN, &SQUARE));
+    draw(&mut stage, &mut image, 2, &orders);
+    // Opaque: the background rows take the background color.
+    assert_eq!(pixel(&image, 0, 3), RED);
+    assert_eq!(pixel(&image, 7, 3), RED);
+    assert_eq!(pixel(&image, 0, 0), WHITE);
+    assert_eq!(pixel(&image, 7, 7), WHITE);
+    assert_eq!(pixel(&image, 8, 3), BLACK);
+    // Transparent: the background rows are left as they were.
+    assert_eq!(pixel(&image, 16, 3), RED);
+    assert_eq!(pixel(&image, 23, 3), RED);
+    assert_eq!(pixel(&image, 16, 0), BLACK);
+    assert_eq!(pixel(&image, 23, 7), BLACK);
+}
+
+const NO_FILL: u8 = 0x00;
+
+/// An EllipseSC order with every field present and a type change, R2_COPYPEN.
+fn ellipse_sc(bounds: [u16; 4], fill_mode: u8, color: [u8; 3]) -> Vec<u8> {
+    ellipse_sc_with_rop2(bounds, R2_COPYPEN, fill_mode, color)
+}
+
+/// An EllipseSC order with every field present and a type change.
+fn ellipse_sc_with_rop2([left, top, right, bottom]: [u16; 4], rop2: u8, fill_mode: u8, [r, g, b]: [u8; 3]) -> Vec<u8> {
+    let mut order = vec![0x09, 0x19, 0x7f];
+    for value in [left, top, right, bottom] {
+        order.extend_from_slice(&i16_bytes(value));
+    }
+    order.extend_from_slice(&[rop2, fill_mode, r, g, b]);
+    order
+}
+
+const R2_XORPEN: u8 = 0x07;
+
+/// The inclusive rectangle of an ellipse 11 pixels wide and 7 high, centered on (15, 13).
+const ELLIPSE_BOUNDS: [u16; 4] = [10, 10, 20, 16];
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.19 (EllipseSC: the ellipse is inscribed in the inclusive rectangle, and NOFILL
+// draws only its outline); the ellipse touches each side of its rectangle at the side's middle pixel
+#[test]
+fn ellipse_outline_touches_its_rectangle_and_leaves_the_inside() {
+    let (mut stage, mut image) = stage(Some(32));
+    let outputs = draw(
+        &mut stage,
+        &mut image,
+        1,
+        &ellipse_sc(ELLIPSE_BOUNDS, NO_FILL, [0xFF, 0, 0]),
+    );
+    assert_eq!(
+        graphics_update(&outputs),
+        Some(&InclusiveRectangle {
+            left: 10,
+            top: 10,
+            right: 20,
+            bottom: 16,
+        })
+    );
+    for (x, y) in [(10, 13), (20, 13), (15, 10), (15, 16)] {
+        assert_eq!(pixel(&image, x, y), RED, "({x}, {y})");
+    }
+    for (x, y) in [(15, 13), (11, 13), (15, 11), (10, 10), (20, 16)] {
+        assert_eq!(pixel(&image, x, y), BLACK, "({x}, {y})");
+    }
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.19 (EllipseSC: NOFILL draws the outline through bRop2) and MS-RDPEGDI
+// §2.2.2.2.1.1.1.6 (R2_XORPEN); on black, XOR leaves the same pixels as a copy only if no pixel is painted twice
+#[test]
+fn ellipse_outline_paints_each_pixel_once() {
+    let mut images = [R2_COPYPEN, R2_XORPEN].map(|rop2| {
+        let (mut stage, mut image) = stage(Some(32));
+        draw(
+            &mut stage,
+            &mut image,
+            1,
+            &ellipse_sc_with_rop2(ELLIPSE_BOUNDS, rop2, NO_FILL, [0xFF, 0, 0]),
+        );
+        image
+    });
+    let [copy, xor] = &mut images;
+    assert_eq!(pixel(copy, 10, 13), RED);
+    assert!(copy.data() == xor.data(), "XOR painted some outline pixel twice");
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.19 (EllipseSC: ALTERNATE fills the ellipse inscribed in the inclusive
+// rectangle); the corners of the rectangle are outside the ellipse
+#[test]
+fn filled_ellipse_covers_its_inside() {
+    let (mut stage, mut image) = stage(Some(32));
+    draw(
+        &mut stage,
+        &mut image,
+        1,
+        &ellipse_sc(ELLIPSE_BOUNDS, ALTERNATE, [0xFF, 0, 0]),
+    );
+    for (x, y) in [(10, 13), (20, 13), (15, 10), (15, 16), (15, 13), (11, 13), (15, 11)] {
+        assert_eq!(pixel(&image, x, y), RED, "({x}, {y})");
+    }
+    for (x, y) in [
+        (10, 10),
+        (20, 10),
+        (10, 16),
+        (20, 16),
+        (9, 13),
+        (21, 13),
+        (15, 9),
+        (15, 17),
+    ] {
+        assert_eq!(pixel(&image, x, y), BLACK, "({x}, {y})");
+    }
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.19 (EllipseSC) and §2.2.2.2.1.1.2 (TS_BOUNDS clips the order): the rows of a
+// filled ellipse above the bounds are left as they were
+#[test]
+fn filled_ellipse_is_clipped_by_the_top_of_its_bounds() {
+    let (mut stage, mut image) = stage(Some(32));
+    let order = with_bounds(ellipse_sc(ELLIPSE_BOUNDS, ALTERNATE, [0xFF, 0, 0]), 1, [0, 13, 63, 63]);
+    draw(&mut stage, &mut image, 1, &order);
+    for (x, y) in [(10, 13), (15, 13), (20, 13), (15, 16)] {
+        assert_eq!(pixel(&image, x, y), RED, "({x}, {y})");
+    }
+    for (x, y) in [(15, 10), (15, 11), (15, 12)] {
+        assert_eq!(pixel(&image, x, y), BLACK, "({x}, {y})");
+    }
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.20 (EllipseCB: a BS_SOLID brush fills with ForeColor, as for PatBlt) and
+// §2.2.2.2.1.1.2 (TS_BOUNDS clips the order)
+#[test]
+fn ellipse_cb_fills_with_its_brush_within_the_bounds() {
+    let (mut stage, mut image) = stage(Some(32));
+    let mut order = vec![0x09, 0x1a, 0xff, 0x1f];
+    for value in ELLIPSE_BOUNDS {
+        order.extend_from_slice(&i16_bytes(value));
+    }
+    order.extend_from_slice(&[R2_COPYPEN, WINDING]);
+    order.extend_from_slice(&[0xff, 0x00, 0x00]); // BackColor
+    order.extend_from_slice(&[0x00, 0xff, 0x00]); // ForeColor
+    order.extend_from_slice(&[0, 0, 0x00, 0x00]); // BrushOrgX, BrushOrgY, BS_SOLID, BrushHatch
+    order.extend_from_slice(&[0; 7]); // BrushExtra
+    let order = with_bounds(order, 2, [0, 0, 15, 63]);
+    draw(&mut stage, &mut image, 1, &order);
+    assert_eq!(pixel(&image, 10, 13), GREEN);
+    assert_eq!(pixel(&image, 15, 13), GREEN);
+    assert_eq!(pixel(&image, 16, 13), BLACK);
+    assert_eq!(pixel(&image, 20, 13), BLACK);
+}
+
+/// An EllipseCB order with every field present and the brush of [`polygon_cb_hatched`]: row 3 of every 8 takes the
+/// foreground color, red, and the others the background color, white.
+fn ellipse_cb_hatched([left, top, right, bottom]: [u16; 4], rop2: u8) -> Vec<u8> {
+    let mut order = vec![0x09, 0x1a, 0xff, 0x1f];
+    for value in [left, top, right, bottom] {
+        order.extend_from_slice(&i16_bytes(value));
+    }
+    order.extend_from_slice(&[rop2, ALTERNATE]);
+    order.extend_from_slice(&[0xff, 0xff, 0xff]); // BackColor
+    order.extend_from_slice(&[0xff, 0x00, 0x00]); // ForeColor
+    order.extend_from_slice(&[0, 0, 0x02, 0x00]); // BrushOrgX, BrushOrgY, BS_HATCHED, HS_HORIZONTAL
+    order.extend_from_slice(&[0; 7]); // BrushExtra
+    order
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.20 (EllipseCB: the high bit of bRop2 selects the TRANSPARENT or OPAQUE
+// background mode, and the low 5 bits the ROP2 operation)
+#[test]
+fn ellipse_cb_background_mode_follows_the_high_bit_of_its_rop2() {
+    let (mut stage, mut image) = stage(Some(32));
+    let mut orders = ellipse_cb_hatched([0, 0, 15, 15], R2_COPYPEN);
+    orders.extend_from_slice(&ellipse_cb_hatched([16, 0, 31, 15], 0x80 | R2_COPYPEN));
+    draw(&mut stage, &mut image, 2, &orders);
+    // Opaque: the background rows take the background color.
+    assert_eq!(pixel(&image, 8, 3), RED);
+    assert_eq!(pixel(&image, 8, 7), WHITE);
+    // Transparent: the background rows are left as they were.
+    assert_eq!(pixel(&image, 24, 3), RED);
+    assert_eq!(pixel(&image, 24, 7), BLACK);
+}
+
+/// A SaveBitmap order with every field present and a type change.
+fn save_bitmap(position: u32, [left, top, right, bottom]: [u16; 4], operation: u8) -> Vec<u8> {
+    let mut order = vec![0x09, 0x0b, 0x3f];
+    order.extend_from_slice(&position.to_le_bytes());
+    for value in [left, top, right, bottom] {
+        order.extend_from_slice(&i16_bytes(value));
+    }
+    order.push(operation);
+    order
+}
+
+const SV_SAVEBITS: u8 = 0x00;
+const SV_RESTOREBITS: u8 = 0x01;
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.12 (SaveBitmap: SV_SAVEBITS stores the inclusive rectangle at
+// SavedBitmapPosition, and SV_RESTOREBITS draws back what was stored there)
+#[test]
+fn save_bitmap_restores_what_it_saved() {
+    let (mut stage, mut image) = stage(Some(32));
+    let mut orders = opaque_rect(4, 4, 1, 3, [0xFF, 0, 0]);
+    orders.extend_from_slice(&opaque_rect(5, 4, 2, 3, [0, 0xFF, 0]));
+    orders.extend_from_slice(&save_bitmap(0, [4, 4, 6, 6], SV_SAVEBITS));
+    orders.extend_from_slice(&opaque_rect(0, 0, 16, 16, [0, 0, 0xFF]));
+    draw(&mut stage, &mut image, 4, &orders);
+    assert_eq!(pixel(&image, 4, 4), BLUE);
+
+    let outputs = draw(&mut stage, &mut image, 1, &save_bitmap(0, [4, 4, 6, 6], SV_RESTOREBITS));
+    assert_eq!(
+        graphics_update(&outputs),
+        Some(&InclusiveRectangle {
+            left: 4,
+            top: 4,
+            right: 6,
+            bottom: 6,
+        })
+    );
+    assert_eq!(pixel(&image, 4, 4), RED);
+    assert_eq!(pixel(&image, 4, 6), RED);
+    assert_eq!(pixel(&image, 5, 4), GREEN);
+    assert_eq!(pixel(&image, 6, 6), GREEN);
+    assert_eq!(pixel(&image, 7, 4), BLUE);
+    assert_eq!(pixel(&image, 4, 7), BLUE);
+}
+
+/// Saves a 3x40 rectangle at (0, 0) whose top 20 rows are red and bottom 20 rows green, at `position`, then covers the
+/// screen in blue.
+fn save_two_strips(stage: &mut ActiveStage, image: &mut DecodedImage, position: u32) {
+    let mut orders = opaque_rect(0, 0, 3, 20, [0xFF, 0, 0]);
+    orders.extend_from_slice(&opaque_rect(0, 20, 3, 20, [0, 0xFF, 0]));
+    orders.extend_from_slice(&save_bitmap(position, [0, 0, 2, 39], SV_SAVEBITS));
+    orders.extend_from_slice(&opaque_rect(0, 0, SIZE, SIZE, [0, 0, 0xFF]));
+    draw(stage, image, 4, &orders);
+}
+
+// oracle: spec MS-RDPEGDI §4.5 (Save Bitmap Example: the rectangle is cut into strips of desktopSaveYGranularity rows,
+// 20 as advertised, stored side by side from the position)
+#[test]
+fn save_bitmap_stores_strips_side_by_side() {
+    let (mut stage, mut image) = stage(Some(32));
+    save_two_strips(&mut stage, &mut image, 0);
+    // A 6x20 rectangle at the same position covers both strips.
+    draw(
+        &mut stage,
+        &mut image,
+        1,
+        &save_bitmap(0, [10, 0, 15, 19], SV_RESTOREBITS),
+    );
+    assert_eq!(pixel(&image, 10, 0), RED);
+    assert_eq!(pixel(&image, 12, 19), RED);
+    assert_eq!(pixel(&image, 13, 0), GREEN);
+    assert_eq!(pixel(&image, 15, 19), GREEN);
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.12 (Y = [SavedBitmapPosition / (480 * YGranularity)] * YGranularity, and
+// X = [SavedBitmapPosition - (Y * 480)] / YGranularity) and §4.5 (a strip that does not fit in the 480 pixels of a band
+// continues at the start of the next band)
+#[test]
+fn save_bitmap_continues_strips_on_the_next_band() {
+    let (mut stage, mut image) = stage(Some(32));
+    // X = 477 in the first band: the first strip fills its last 3 columns, and the second starts the next band.
+    save_two_strips(&mut stage, &mut image, 477 * 20);
+    // Y = 20, X = 0.
+    draw(
+        &mut stage,
+        &mut image,
+        1,
+        &save_bitmap(480 * 20, [10, 0, 12, 19], SV_RESTOREBITS),
+    );
+    assert_eq!(pixel(&image, 10, 0), GREEN);
+    assert_eq!(pixel(&image, 12, 19), GREEN);
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2 (TS_BOUNDS clips the order); mutant guard against restoring outside the bounds
+#[test]
+fn save_bitmap_restores_within_the_order_bounds() {
+    let (mut stage, mut image) = stage(Some(32));
+    save_two_strips(&mut stage, &mut image, 0);
+    let order = with_bounds(save_bitmap(0, [0, 0, 2, 39], SV_RESTOREBITS), 1, [0, 0, 1, 63]);
+    draw(&mut stage, &mut image, 1, &order);
+    assert_eq!(pixel(&image, 1, 0), RED);
+    assert_eq!(pixel(&image, 1, 39), GREEN);
+    assert_eq!(pixel(&image, 2, 0), BLUE);
+}
+
+// oracle: mutant guard against clipping a save to the order bounds, which MS-RDPEGDI §2.2.2.2.1.1.2 applies to what an
+// order renders: a save renders nothing, so the whole rectangle is saved
+#[test]
+fn save_bitmap_saves_the_whole_rectangle_whatever_the_bounds() {
+    let (mut stage, mut image) = stage(Some(32));
+    let mut orders = opaque_rect(0, 0, 3, 3, [0xFF, 0, 0]);
+    orders.extend_from_slice(&with_bounds(save_bitmap(0, [0, 0, 2, 2], SV_SAVEBITS), 1, [0, 0, 0, 0]));
+    orders.extend_from_slice(&opaque_rect(0, 0, 16, 16, [0, 0, 0xFF]));
+    orders.extend_from_slice(&save_bitmap(0, [0, 0, 2, 2], SV_RESTOREBITS));
+    draw(&mut stage, &mut image, 4, &orders);
+    assert_eq!(pixel(&image, 0, 0), RED);
+    assert_eq!(pixel(&image, 2, 2), RED);
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.12 (SaveBitmap saves and restores "a rectangle of the screen image")
+#[test]
+fn save_bitmap_works_on_the_screen_while_an_offscreen_bitmap_is_the_target() {
+    let (mut stage, mut image) = stage(Some(32));
+    let mut orders = opaque_rect(0, 0, 1, 1, [0xFF, 0, 0]);
+    orders.extend_from_slice(&[
+        0x06, 0x03, 0x00, 0x04, 0x00, 0x04, 0x00, // CreateOffscreenBitmap 3, 4x4
+        0x02, 0x03, 0x00, // SwitchSurface 3
+    ]);
+    orders.extend_from_slice(&save_bitmap(0, [0, 0, 0, 0], SV_SAVEBITS));
+    orders.extend_from_slice(&opaque_rect(0, 0, 4, 4, [0, 0xFF, 0]));
+    orders.extend_from_slice(&[0x02, 0xff, 0xff]); // SwitchSurface screen
+    orders.extend_from_slice(&opaque_rect(0, 0, 1, 1, [0, 0, 0xFF]));
+    orders.extend_from_slice(&[0x02, 0x03, 0x00]); // SwitchSurface 3
+    orders.extend_from_slice(&save_bitmap(0, [0, 0, 0, 0], SV_RESTOREBITS));
+    orders.extend_from_slice(&[0x02, 0xff, 0xff]); // SwitchSurface screen
+    draw(&mut stage, &mut image, 10, &orders);
+    assert_eq!(pixel(&image, 0, 0), RED, "the screen pixel was saved and restored");
+
+    mem_blt_offscreen_to_screen(&mut stage, &mut image);
+    assert_eq!(pixel(&image, 8, 8), GREEN, "the offscreen bitmap was left alone");
+}
+
+// The marker sits outside `proptest!`, where clippy rejects non-ASCII text.
+// oracle: property round-trip (MS-RDPEGDI §2.2.2.2.1.1.2.12: SV_RESTOREBITS draws back what SV_SAVEBITS stored at the
+// same SavedBitmapPosition), for rectangles of one to three strips anywhere in the first 20 bands
+proptest! {
+    #[test]
+    fn save_bitmap_round_trips_any_rectangle(
+        (left, width) in (0u16..SIZE).prop_flat_map(|left| (Just(left), 1..=(SIZE - left).min(24))),
+        (top, height) in (0u16..SIZE).prop_flat_map(|top| (Just(top), 1..=(SIZE - top).min(60))),
+        band in 0u32..20,
+        column in 0u32..480,
+        inner in (0u16..SIZE, 0u16..SIZE),
+    ) {
+        let (mut stage, mut image) = stage(Some(32));
+        // A green square in a red rectangle, so a shifted or flipped restore does not match.
+        let mut orders = opaque_rect(left, top, width, height, [0xFF, 0, 0]);
+        orders.extend_from_slice(&opaque_rect(inner.0, inner.1, 4, 4, [0, 0xFF, 0]));
+        let position = band * 20 * 480 + column * 20;
+        let rect = [left, top, left + width - 1, top + height - 1];
+        orders.extend_from_slice(&save_bitmap(position, rect, SV_SAVEBITS));
+        orders.extend_from_slice(&opaque_rect(0, 0, SIZE, SIZE, [0, 0, 0xFF]));
+        orders.extend_from_slice(&save_bitmap(position, rect, SV_RESTOREBITS));
+        draw(&mut stage, &mut image, 5, &orders);
+        for y in top..top + height {
+            for x in left..left + width {
+                let green = (inner.0..inner.0 + 4).contains(&x) && (inner.1..inner.1 + 4).contains(&y);
+                let expected = if green { GREEN } else { RED };
+                prop_assert_eq!(pixel(&image, usize::from(x), usize::from(y)), expected, "({}, {})", x, y);
+            }
+        }
+    }
+}
+
+// oracle: mutant guard against ending the session, or drawing, when a SaveBitmap restores before anything was saved
+#[test]
+fn save_bitmap_restore_without_a_save_draws_nothing() {
+    let (mut stage, mut image) = stage(Some(32));
+    let outputs = draw(&mut stage, &mut image, 1, &save_bitmap(0, [0, 0, 3, 3], SV_RESTOREBITS));
+    assert!(graphics_update(&outputs).is_none());
+    assert_eq!(pixel(&image, 0, 0), BLACK);
+}
+
+/// A Cache Bitmap Revision 3 order storing a `width` x `height` bitmap in entry 1 of cache 0, with `header` as its
+/// exBitmapDataHeader unless it is empty.
+fn cache_bitmap_v3(codec_id: u8, bpp: u8, size: (u16, u16), header: &[u8], data: &[u8]) -> Vec<u8> {
+    cache_bitmap_v3_with_flags(0, codec_id, bpp, size, header, data)
+}
+
+/// [`cache_bitmap_v3`] with `flags` in the high bits of extraFlags, such as CBR3_DO_NOT_CACHE.
+fn cache_bitmap_v3_with_flags(
+    flags: u16,
+    codec_id: u8,
+    bpp: u8,
+    (width, height): (u16, u16),
+    header: &[u8],
+    data: &[u8],
+) -> Vec<u8> {
+    let mut body = vec![0x01, 0x00]; // cacheIndex
+    body.extend_from_slice(&[0; 8]); // key1, key2
+    body.extend_from_slice(&[bpp, u8::from(!header.is_empty()), 0x00, codec_id]);
+    body.extend_from_slice(&width.to_le_bytes());
+    body.extend_from_slice(&height.to_le_bytes());
+    body.extend_from_slice(&u32::try_from(data.len()).unwrap().to_le_bytes());
+    body.extend_from_slice(header);
+    body.extend_from_slice(data);
+    // extraFlags: cache 0, CBR23_32BPP.
+    secondary_order(0x08, (6 << 3) | (flags << 7), &body)
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.2.8 (CBR3_DO_NOT_CACHE: the bitmap goes to the last cache entry) and
+// §2.2.2.2.1.1.2.9 (MemBlt cacheIndex BITMAPCACHE_WAITING_LIST_INDEX)
+#[test]
+fn waiting_list_revision_3_bitmap_is_drawn_by_mem_blt() {
+    let (mut stage, mut image) = stage(Some(32));
+    let mut orders = cache_bitmap_v3_with_flags(0x10, 0, 32, (1, 1), &[], &[0x00, 0x00, 0xff, 0x00]);
+    #[rustfmt::skip]
+    orders.extend_from_slice(&[
+        0x09, 0x0d, 0xff, 0x01, // MemBlt, fields 1 to 9
+        0x00, 0x00, // cacheId
+        10, 0, 10, 0, 1, 0, 1, 0, // left, top, width, height
+        0xcc, 0, 0, 0, 0, // SRCCOPY, nXSrc, nYSrc
+        0xff, 0x7f, // BITMAPCACHE_WAITING_LIST_INDEX
+    ]);
+    draw(&mut stage, &mut image, 2, &orders);
+    assert_eq!(pixel(&image, 10, 10), RED);
+}
+
+/// A MemBlt order copying entry 1 of bitmap cache 0, 1x2, to (10, 10).
+#[rustfmt::skip]
+const MEM_BLT_ONE_BY_TWO: [u8; 21] = [
+    0x09, 0x0d, 0xff, 0x01,
+    0x00, 0x00, // cacheId
+    10, 0, 10, 0, 1, 0, 2, 0, 0xcc, 0, 0, 0, 0,
+    0x01, 0x00, // cacheIndex
+];
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.2.8 (Cache Bitmap Revision 3) and MS-RDPBCGR §2.2.9.2.1.1 (codecID 0: the bitmap
+// data is not encoded); reference FreeRDP/FreeRDP@16a7c2ec2fd0 libfreerdp/gdi/graphics.c (gdi_Bitmap_Decompress
+// copies an uncompressed bitmap with FREERDP_FLIP_VERTICAL: bottom row first)
+#[test]
+fn uncompressed_revision_3_bitmap_is_drawn_by_mem_blt() {
+    let (mut stage, mut image) = stage(Some(32));
+    // BGRX, bottom row first: green, then red.
+    let mut orders = cache_bitmap_v3(0, 32, (1, 2), &[], &[0x00, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0x00]);
+    orders.extend_from_slice(&MEM_BLT_ONE_BY_TWO);
+    draw(&mut stage, &mut image, 2, &orders);
+    assert_eq!(pixel(&image, 10, 10), RED);
+    assert_eq!(pixel(&image, 10, 11), GREEN);
+}
+
+// oracle: spec MS-RDPBCGR §2.2.9.2.1.1 (EX_COMPRESSED_BITMAP_HEADER_PRESENT: the 24-byte exBitmapDataHeader precedes
+// bitmapData, whose length bitmapDataLength gives)
+#[test]
+fn revision_3_bitmap_after_an_extended_header_is_drawn() {
+    let (mut stage, mut image) = stage(Some(32));
+    let header = [0xAA; 24];
+    let mut orders = cache_bitmap_v3(
+        0,
+        32,
+        (1, 2),
+        &header,
+        &[0x00, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0x00],
+    );
+    orders.extend_from_slice(&MEM_BLT_ONE_BY_TWO);
+    draw(&mut stage, &mut image, 2, &orders);
+    assert_eq!(pixel(&image, 10, 10), RED);
+    assert_eq!(pixel(&image, 10, 11), GREEN);
+}
+
+// oracle: spec MS-RDPNSC §2.2.2 (raw planes, color loss level 1) and MS-RDPEGDI §3.1.9.1.2 (Y 100, Co 10, Cg 0 is red
+// 110, green 100, blue 90; Y 50, Co 0, Cg 0 is gray 50); reference FreeRDP/FreeRDP@16a7c2ec2fd0
+// libfreerdp/gdi/graphics.c gdi_Bitmap_Decompress (an NSCodec cache bitmap is decoded with FREERDP_FLIP_VERTICAL, so
+// its planes hold the bottom row first)
+#[test]
+fn nscodec_revision_3_bitmap_is_drawn_by_mem_blt() {
+    let (mut stage, mut image) = stage(Some(32));
+    let mut stream = Vec::new();
+    // Bottom row first: gray, then red.
+    let planes: [&[u8]; 3] = [&[50, 100], &[0, 10], &[0, 0]];
+    for plane in [planes[0], planes[1], planes[2], &[]] {
+        stream.extend_from_slice(&u32::try_from(plane.len()).unwrap().to_le_bytes());
+    }
+    stream.extend_from_slice(&[1, 0, 0, 0]); // ColorLossLevel 1, no chroma subsampling
+    for plane in planes {
+        stream.extend_from_slice(plane);
+    }
+    let mut orders = cache_bitmap_v3(1, 32, (1, 2), &[], &stream);
+    orders.extend_from_slice(&MEM_BLT_ONE_BY_TWO);
+    draw(&mut stage, &mut image, 2, &orders);
+    assert_eq!(pixel(&image, 10, 10), [110, 100, 90, 0xFF]);
+    assert_eq!(pixel(&image, 10, 11), [50, 50, 50, 0xFF]);
+}
+
+// oracle: mutant guard against caching a Revision 3 bitmap encoded with a codec the session does not decode, such as
+// RemoteFX (3), as if it were uncompressed
+#[test]
+fn revision_3_bitmap_with_an_unsupported_codec_is_not_cached() {
+    let (mut stage, mut image) = stage(Some(32));
+    let mut orders = cache_bitmap_v3(3, 32, (1, 2), &[], &[0x00, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0x00]);
+    orders.extend_from_slice(&MEM_BLT_ONE_BY_TWO);
+    draw(&mut stage, &mut image, 2, &orders);
+    assert_eq!(pixel(&image, 10, 10), BLACK);
 }

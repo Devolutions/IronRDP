@@ -1,5 +1,6 @@
 #[cfg(windows)]
 mod addins;
+mod assistance;
 mod audio_playback;
 mod avd;
 mod cloud;
