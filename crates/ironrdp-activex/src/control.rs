@@ -24649,13 +24649,20 @@ try {
             .with_source(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
         assert_eq!(DisconnectInfo::from_connection_failure(&general).event_reason, 0);
 
-        // A local failure that happens to carry an `io::Error` is not a failure to reach the server.
+        // oracle: README, failures other than reaching the server report reason 0;
+        // a local error type carrying an `io::Error` is such a failure.
         let local = connector_transport_failure(LocalFailure(std::io::Error::from(std::io::ErrorKind::NotFound)));
         assert_eq!(local.event_reason, 0);
+
+        // oracle: README, failures other than reaching the server report reason 0;
+        // wrapping the local error in an `io::Error` does not make it a transport failure.
         let wrapped_local = connector_transport_failure(std::io::Error::other(LocalFailure(std::io::Error::from(
             std::io::ErrorKind::TimedOut,
         ))));
         assert_eq!(wrapped_local.event_reason, 0);
+
+        // oracle: README, failures other than reaching the server report reason 0;
+        // an `io::Error` nested directly in another is local, unlike a gateway wrapper.
         let nested_io = connector_transport_failure(std::io::Error::other(std::io::Error::from(
             std::io::ErrorKind::ConnectionRefused,
         )));
