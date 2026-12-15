@@ -391,8 +391,10 @@ impl Compositor {
     pub(crate) fn reset(&mut self, width: u32, height: u32) {
         self.output_width = u16::try_from(width).unwrap_or(u16::MAX);
         self.output_height = u16::try_from(height).unwrap_or(u16::MAX);
-        self.ready.clear();
-        self.committed.clear();
+        // Retire only committed desktop deltas clipped to the previous output.
+        // Pending draws belong to their surfaces and window updates have independent bounds.
+        self.ready = Vec::new();
+        self.committed = Vec::new();
         self.snapshot_bytes = 0;
         // The charge is counted again from what the reset keeps.
         let kept_bytes = self.surfaces.values().map(|surface| surface.data.len()).sum::<usize>()
@@ -966,6 +968,15 @@ impl Compositor {
         if descriptors > snapshot && (!borrow_only || !self.charge(descriptors - snapshot)) {
             self.materialize_desktop(frame, snapshot);
             return;
+        }
+        // Clipping can remove most or all of a frame without reducing the allocation.
+        // Keep spare slots only when the snapshot reservation already covers them.
+        if frame.is_empty() {
+            return;
+        }
+        let paid_slots = descriptors.max(snapshot) / size_of::<DirtyRegion>();
+        if paid_slots < frame.capacity() {
+            frame.shrink_to_fit();
         }
         self.snapshot_bytes = snapshot;
         self.committed = frame;
@@ -3100,6 +3111,88 @@ mod tests {
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].window_id, 7);
         assert_eq!(updates[0].data, [4, 5, 6, 255]);
+    }
+
+    fn partially_visible_desktop(visible: bool) -> Compositor {
+        let mut c = Compositor::default();
+        c.reset(8, 4);
+        c.create_surface(1, 2, 1, PixelFormat::XRgb);
+        c.create_surface(2, 3, 2, PixelFormat::XRgb);
+        c.map_surface(1, 8, 0);
+        c.end_frame();
+        drop(c.drain_output_views());
+        for _ in 0..16 {
+            c.record_dirty(1, 0, 0, 1, 1);
+            c.record_dirty(1, 1, 0, 1, 1);
+        }
+        if visible {
+            c.map_surface(2, 2, 1);
+        }
+        c
+    }
+
+    // oracle: mutant keeping the descriptor allocation after every region was clipped.
+    #[test]
+    fn end_frame_releases_storage_for_a_fully_clipped_frame() {
+        let mut c = partially_visible_desktop(false);
+        assert_eq!(c.frame.len(), 32);
+        c.end_frame();
+        assert_eq!(c.committed.capacity(), 0);
+        assert_eq!(c.allocated_bytes, 32);
+        assert!(c.drain_output_views().next().is_none());
+    }
+
+    // oracle: mutant freeing only a completely empty descriptor list.
+    #[test]
+    fn end_frame_keeps_only_paid_storage_for_a_partly_clipped_frame() {
+        let mut c = partially_visible_desktop(true);
+        assert_eq!(c.frame.len(), 33);
+        c.end_frame();
+        assert_eq!(c.allocated_bytes, 32 + 24);
+        assert!(c.committed.capacity() * size_of::<DirtyRegion>() <= 24);
+        {
+            let mut views = c.drain_output_views();
+            let visible = views.next().unwrap();
+            assert_eq!(visible.region, rect(2, 1, 5, 3));
+            assert!(matches!(visible.data, Cow::Borrowed(_)));
+            assert!(views.next().is_none());
+        }
+        assert_eq!(c.allocated_bytes, 32);
+    }
+
+    // oracle: mutant keep committed desktop rows or throw away the dirty regions in an unfinished frame.
+    #[test]
+    fn reset_keeps_pending_surface_drawing_and_releases_committed_desktop_storage() {
+        let mut c = partially_visible_desktop(true);
+        let pending = c.allocated_bytes;
+        c.reset(5, 4);
+        assert_eq!(c.allocated_bytes, pending);
+        c.end_frame();
+        assert_eq!(c.committed.len(), 1);
+        c.reset(4, 4);
+        assert_eq!(c.committed.capacity(), 0);
+        assert_eq!(c.snapshot_bytes, 0);
+        // Only the two surfaces (2 by 1 and 3 by 2) remain.
+        assert_eq!(c.allocated_bytes, 32);
+    }
+
+    // oracle: mutant keep owned desktop snapshots beyond reset or release a queued RemoteApp update.
+    #[test]
+    fn reset_discards_the_desktop_snapshot_but_keeps_the_window() {
+        let mut c = partially_visible_desktop(true);
+        c.end_frame();
+        c.map_surface_to_window(2, 7, (3, 2), (3, 2));
+        c.end_frame();
+        assert_eq!(c.ready.len(), 1);
+        assert_eq!(c.ready_windows.len(), 1);
+        c.reset(5, 4);
+        assert_eq!(c.ready.capacity(), 0);
+        assert_eq!(c.allocated_bytes, 32 + 24);
+        let windows = c.drain_window_updates();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].window_id, 7);
+        assert_eq!(windows[0].data.len(), 24);
+        assert_eq!(c.allocated_bytes, 32);
     }
 
     // oracle: mutant releasing a discarded frame's descriptors or snapshots from surviving cache bytes.
