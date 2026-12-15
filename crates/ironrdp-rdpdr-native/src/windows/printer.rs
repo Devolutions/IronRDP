@@ -506,20 +506,35 @@ impl Drop for Win32PrintJob {
 type SpoolerResult = Result<(), Box<dyn core::error::Error + Send>>;
 
 trait PrintSpooler: Send + 'static {
-    fn create(&mut self, file_id: u32, printer: &RdpdrPrinter) -> SpoolerResult;
+    /// Starts a job; `xps` says it carries an XPS document rather than data in the printer's language.
+    fn create(&mut self, file_id: u32, printer: &RdpdrPrinter, xps: bool) -> SpoolerResult;
     fn write(&mut self, file_id: u32, data: &[u8]) -> SpoolerResult;
     fn close(&mut self, file_id: u32) -> SpoolerResult;
     fn abort(&mut self, file_id: u32);
     fn reset(&mut self);
 }
 
+/// A print job in the printer's language, or an XPS document for a printer in XPS mode.
+enum SpoolJob {
+    Raw(Win32PrintJob),
+    Xps(super::xps_print::XpsPrintJob),
+}
+
 #[derive(Default)]
 struct Win32PrintSpooler {
-    jobs: HashMap<u32, Win32PrintJob>,
+    jobs: HashMap<u32, SpoolJob>,
 }
 
 impl PrintSpooler for Win32PrintSpooler {
-    fn create(&mut self, file_id: u32, printer: &RdpdrPrinter) -> SpoolerResult {
+    fn create(&mut self, file_id: u32, printer: &RdpdrPrinter, xps: bool) -> SpoolerResult {
+        if xps {
+            // In XPS mode the server sends an XPS document ([MS-RDPEPC 3.2.5.1.2]). The XPS print API
+            // prints it on XPSDrv and v4 queues directly and converts it for GDI drivers, as mstsc does.
+            let job = super::xps_print::XpsPrintJob::start(printer.name(), "Remote Desktop Document")
+                .map_err(|error| Box::new(error) as Box<dyn core::error::Error + Send>)?;
+            self.jobs.insert(file_id, SpoolJob::Xps(job));
+            return Ok(());
+        }
         let queue_name = wide_nul(printer.name());
         let handle =
             PrinterHandle::open(&queue_name).map_err(|error| Box::new(error) as Box<dyn core::error::Error + Send>)?;
@@ -528,8 +543,7 @@ impl PrintSpooler for Win32PrintSpooler {
         // result as a PRN file ([MS-RDPEPC 3.2.5.1.2]), which is already in the printer's language.
         // RAW makes the print processor pass it to the port unchanged. The queue's default datatype
         // can be `NT EMF 1.008` or `XPS_PASS`, which would make the print processor try to replay
-        // device-ready bytes as EMF or XPS. XPS mode would need `XPS_PASS`, but this client never
-        // announces XPSFORMAT.
+        // device-ready bytes as EMF or XPS.
         let mut data_type = wide_nul("RAW");
         let document = DOC_INFO_1W {
             pDocName: PWSTR(document_name.as_mut_ptr()),
@@ -542,15 +556,21 @@ impl PrintSpooler for Win32PrintSpooler {
             return Err(Box::new(last_error()));
         }
 
-        self.jobs.insert(file_id, Win32PrintJob { handle, active: true });
+        self.jobs
+            .insert(file_id, SpoolJob::Raw(Win32PrintJob { handle, active: true }));
         Ok(())
     }
 
     fn write(&mut self, file_id: u32, data: &[u8]) -> SpoolerResult {
-        let job = self
-            .jobs
-            .get(&file_id)
-            .ok_or_else(|| Box::new(InvalidPrintHandle) as Box<dyn core::error::Error + Send>)?;
+        let job = match self.jobs.get_mut(&file_id) {
+            Some(SpoolJob::Raw(job)) => job,
+            Some(SpoolJob::Xps(job)) => {
+                return job
+                    .write(data)
+                    .map_err(|error| Box::new(error) as Box<dyn core::error::Error + Send>);
+            }
+            None => return Err(Box::new(InvalidPrintHandle)),
+        };
         let length = u32::try_from(data.len())
             .map_err(|_| Box::new(PrintChunkTooLarge) as Box<dyn core::error::Error + Send>)?;
         let mut written = 0u32;
@@ -568,10 +588,15 @@ impl PrintSpooler for Win32PrintSpooler {
     }
 
     fn close(&mut self, file_id: u32) -> SpoolerResult {
-        let mut job = self
-            .jobs
-            .remove(&file_id)
-            .ok_or_else(|| Box::new(InvalidPrintHandle) as Box<dyn core::error::Error + Send>)?;
+        let mut job = match self.jobs.remove(&file_id) {
+            Some(SpoolJob::Raw(job)) => job,
+            Some(SpoolJob::Xps(job)) => {
+                return job
+                    .finish()
+                    .map_err(|error| Box::new(error) as Box<dyn core::error::Error + Send>);
+            }
+            None => return Err(Box::new(InvalidPrintHandle)),
+        };
         // SAFETY: The job handle owns an active StartDocPrinter job.
         if !unsafe { EndDocPrinter(job.handle.raw()) }.as_bool() {
             return Err(Box::new(last_error()));
@@ -630,7 +655,14 @@ impl fmt::Display for ShortPrinterWrite {
 impl core::error::Error for ShortPrinterWrite {}
 
 enum PrinterCommand {
-    Create { request: DeviceCreateRequest, file_id: u32 },
+    Create {
+        request: DeviceCreateRequest,
+        file_id: u32,
+    },
+    /// The server switched the printer to XPS mode; later jobs on it carry XPS documents.
+    UseXps {
+        device_id: u32,
+    },
     Write(DeviceWriteRequest),
     Close(ironrdp_rdpdr::pdu::efs::DeviceCloseRequest),
 }
@@ -747,12 +779,26 @@ impl PrinterWorker {
                 match &command {
                     PrinterCommand::Write(request) => self.poison(&request.device_io_request),
                     PrinterCommand::Close(request) => self.poison(&request.device_io_request),
-                    PrinterCommand::Create { .. } => {}
+                    PrinterCommand::Create { .. } | PrinterCommand::UseXps { .. } => {}
                 }
-                Ok(vec![failed_command_response(command, NtStatus::UNSUCCESSFUL)])
+                Ok(failed_command_response(command, NtStatus::UNSUCCESSFUL)
+                    .into_iter()
+                    .collect())
             }
             Err(TrySendError::Disconnected(_)) => Err(pdu_other_err!("Windows printer worker stopped unexpectedly")),
         }
+    }
+
+    /// Prints later jobs on `device_id` as XPS documents.
+    pub(super) fn use_xps(&mut self, device_id: u32) -> PduResult<()> {
+        let commands = self
+            .commands
+            .as_ref()
+            .ok_or_else(|| pdu_other_err!("Windows printer worker is shutting down"))?;
+        // The server switches the mode before it opens a job, so a full queue means the worker is stuck.
+        commands
+            .try_send(PrinterCommand::UseXps { device_id })
+            .map_err(|_| pdu_other_err!("Windows printer worker cannot take the XPS mode switch"))
     }
 
     pub(super) fn poll(&mut self) -> PduResult<Vec<SvcMessage>> {
@@ -858,6 +904,8 @@ fn worker_loop(
 ) {
     // File ID -> (device ID, bytes written). File IDs are unique across this worker's printers.
     let mut jobs = HashMap::<u32, (u32, usize)>::new();
+    // Printers the server switched to XPS mode.
+    let mut xps_devices = HashSet::<u32>::new();
     while let Ok(command) = commands.recv() {
         if cancelled.load(std::sync::atomic::Ordering::Acquire) {
             break;
@@ -878,6 +926,13 @@ fn worker_loop(
             }
         }
         let response = match command {
+            PrinterCommand::UseXps { device_id } => {
+                if printers.iter().any(|printer| printer.device_id() == device_id) {
+                    debug!(device_id, "Printing later jobs as XPS documents");
+                    xps_devices.insert(device_id);
+                }
+                continue;
+            }
             PrinterCommand::Create { request, file_id } => {
                 let device_id = request.device_io_request.device_id;
                 let printer = printers.iter().find(|printer| printer.device_id() == device_id);
@@ -886,7 +941,9 @@ fn worker_loop(
                     Some(_) if jobs.len() >= MAX_OPEN_PRINT_JOBS => {
                         Err("maximum open print-job count reached".to_owned())
                     }
-                    Some(printer) => spooler.create(file_id, printer).map_err(|error| error.to_string()),
+                    Some(printer) => spooler
+                        .create(file_id, printer, xps_devices.contains(&device_id))
+                        .map_err(|error| error.to_string()),
                 };
                 let status = match result {
                     Ok(()) => {
@@ -996,11 +1053,12 @@ fn worker_loop(
         .clear();
 }
 
-fn failed_command_response(command: PrinterCommand, status: NtStatus) -> SvcMessage {
+fn failed_command_response(command: PrinterCommand, status: NtStatus) -> Option<SvcMessage> {
     match command {
-        PrinterCommand::Create { request, .. } => create_response(request, 0, status),
-        PrinterCommand::Write(request) => write_response(request, 0, status),
-        PrinterCommand::Close(request) => close_response(request, status),
+        PrinterCommand::Create { request, .. } => Some(create_response(request, 0, status)),
+        PrinterCommand::Write(request) => Some(write_response(request, 0, status)),
+        PrinterCommand::Close(request) => Some(close_response(request, status)),
+        PrinterCommand::UseXps { .. } => None,
     }
 }
 
@@ -1049,7 +1107,12 @@ mod tests {
     struct FakeSpooler(Arc<Mutex<FakeState>>);
 
     impl PrintSpooler for FakeSpooler {
-        fn create(&mut self, file_id: u32, _printer: &RdpdrPrinter) -> Result<(), Box<dyn core::error::Error + Send>> {
+        fn create(
+            &mut self,
+            file_id: u32,
+            _printer: &RdpdrPrinter,
+            _xps: bool,
+        ) -> Result<(), Box<dyn core::error::Error + Send>> {
             self.0.lock().unwrap().events.push(format!("create:{file_id}"));
             Ok(())
         }
@@ -1256,37 +1319,72 @@ mod tests {
         assert!(worker.poll().is_err());
     }
 
-    #[test]
-    fn worker_routes_jobs_to_the_printer_of_the_create_request() {
-        #[derive(Default)]
-        struct QueueRecorder(Arc<Mutex<Vec<String>>>);
+    /// The queue each job started on, and whether it carries an XPS document.
+    type StartedJobs = Arc<Mutex<Vec<(String, bool)>>>;
 
-        impl PrintSpooler for QueueRecorder {
-            fn create(&mut self, _file_id: u32, printer: &RdpdrPrinter) -> SpoolerResult {
-                self.0.lock().unwrap().push(printer.name().to_owned());
-                Ok(())
-            }
+    /// A spooler that records the jobs it starts.
+    struct QueueRecorder(StartedJobs);
 
-            fn write(&mut self, _file_id: u32, _data: &[u8]) -> SpoolerResult {
-                Ok(())
-            }
-
-            fn close(&mut self, _file_id: u32) -> SpoolerResult {
-                Ok(())
-            }
-
-            fn abort(&mut self, _file_id: u32) {}
-
-            fn reset(&mut self) {}
+    impl PrintSpooler for QueueRecorder {
+        fn create(&mut self, _file_id: u32, printer: &RdpdrPrinter, xps: bool) -> SpoolerResult {
+            self.0.lock().unwrap().push((printer.name().to_owned(), xps));
+            Ok(())
         }
 
+        fn write(&mut self, _file_id: u32, _data: &[u8]) -> SpoolerResult {
+            Ok(())
+        }
+
+        fn close(&mut self, _file_id: u32) -> SpoolerResult {
+            Ok(())
+        }
+
+        fn abort(&mut self, _file_id: u32) {}
+
+        fn reset(&mut self) {}
+    }
+
+    fn two_printer_worker() -> (PrinterWorker, StartedJobs) {
         let queues = Arc::new(Mutex::new(Vec::new()));
         let printers = vec![
             RdpdrPrinter::new(7, "First".to_owned(), "Driver".to_owned()),
             RdpdrPrinter::new(8, "Second".to_owned(), "Driver".to_owned()),
         ];
-        let mut worker =
-            PrinterWorker::with_spooler(printers, Box::new(QueueRecorder(Arc::clone(&queues))), None).unwrap();
+        let worker = PrinterWorker::with_spooler(printers, Box::new(QueueRecorder(Arc::clone(&queues))), None).unwrap();
+        (worker, queues)
+    }
+
+    fn create_job(worker: &mut PrinterWorker, device_id: u32) {
+        let mut create = create_request("");
+        create.device_io_request.device_id = device_id;
+        worker.handle(PrinterIoRequest::Create(create)).unwrap();
+        assert_eq!(status(&wait_for_completion(worker)), NtStatus::SUCCESS);
+    }
+
+    // oracle: spec MS-RDPEPC §3.2.5.1.2 (the printer named by the Set XPS Mode message prints XPS files, and the others PRN files)
+    #[test]
+    fn only_the_printer_switched_to_xps_mode_starts_xps_jobs() {
+        let (mut worker, queues) = two_printer_worker();
+
+        create_job(&mut worker, 8);
+        worker.use_xps(8).unwrap();
+        worker.use_xps(9).unwrap();
+        create_job(&mut worker, 8);
+        create_job(&mut worker, 7);
+
+        assert_eq!(
+            *queues.lock().unwrap(),
+            [
+                ("Second".to_owned(), false),
+                ("Second".to_owned(), true),
+                ("First".to_owned(), false)
+            ]
+        );
+    }
+
+    #[test]
+    fn worker_routes_jobs_to_the_printer_of_the_create_request() {
+        let (mut worker, queues) = two_printer_worker();
 
         let mut create = create_request("");
         create.device_io_request.device_id = 8;
@@ -1315,7 +1413,7 @@ mod tests {
         close.device_io_request.device_id = 8;
         worker.handle(PrinterIoRequest::Close(close)).unwrap();
         assert_eq!(status(&wait_for_completion(&mut worker)), NtStatus::SUCCESS);
-        assert_eq!(*queues.lock().unwrap(), ["Second"]);
+        assert_eq!(*queues.lock().unwrap(), [("Second".to_owned(), false)]);
     }
 
     #[test]

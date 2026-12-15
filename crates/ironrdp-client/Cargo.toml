@@ -86,6 +86,8 @@ pnp = ["dep:ironrdp-rdpepnp"]
 # Audio endpoint redirection (RDPAUDIO_DEVICE_ENUMERATOR, RDPAUDIO_OUTPUT_DATA, RDPAUDIO_INPUT_DATA): playback and
 # capture on several local devices, registered only when enabled in the configuration.
 audio-endpoints = ["sound", "dep:ironrdp-rdpaudio", "ironrdp-rdpsnd-native/endpoints"]
+# MS-RDPEXPS Easy Print: redirected printers print XPS through the local drivers. Windows only.
+easy-print = ["rdpdr", "dep:ironrdp-rdpexps", "dep:ironrdp-rdpdr-native"]
 cloud = [
     "dep:base64",
     "dep:picky",
@@ -146,6 +148,7 @@ all = [
     "usb",
     "pnp",
     "audio-endpoints",
+    "easy-print",
     "cloud",
     "entra-auth",
 ]
@@ -230,6 +233,8 @@ ironrdp-rdpewa-native = { path = "../ironrdp-rdpewa-native", version = "0.3", op
 ironrdp-rdpecam = { path = "../ironrdp-rdpecam", version = "0.2", optional = true }
 ironrdp-rdpecam-native = { path = "../ironrdp-rdpecam-native", version = "0.2", optional = true }
 ironrdp-egfx-native = { path = "../ironrdp-egfx-native", version = "0.2" }
+ironrdp-rdpdr-native = { path = "../ironrdp-rdpdr-native", version = "0.9", optional = true }
+ironrdp-rdpexps = { path = "../ironrdp-rdpexps", version = "0.1.0", optional = true }
 socket2 = "0.6"
 uuid = "1"
 # The local time zone comes from Win32; the features that need more of the API add it.

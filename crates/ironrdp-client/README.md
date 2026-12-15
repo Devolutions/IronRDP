@@ -96,6 +96,10 @@ The optional `audio-endpoints` feature registers the audio endpoint redirection 
 It is off by default; `ConfigBuilder::with_audio_endpoint_redirection` or the `ironrdp_redirectmultipleaudiodevices:i:1` `.rdp` property enables it, and `with_sync_server_default_audio_device` or `ironrdp_syncserverdefaultaudiodevice:i:1` remembers the default device the server picks.
 Each data channel gets its own playback or capture backend from [`ironrdp-rdpsnd-native`](../ironrdp-rdpsnd-native), which switches to the device the server selects.
 
+The optional `easy-print` feature prints on the redirected printers with Easy Print (MS-RDPEXPS), turned on with `ConfigBuilder::with_easy_print`.
+The printers are announced in XPS mode, and each one gets a `TSVCTKT` and an `XPSRD` channel answered by the local driver through the handlers of [`ironrdp-rdpdr-native`](../ironrdp-rdpdr-native).
+It works only on Windows, with the printers and RDPDR backend of `WindowsRdpdrBackendFactory`, which prints the XPS jobs.
+
 For the end-user RDP client binary, see [`ironrdp-viewer`](../ironrdp-viewer).
 
 ## Cloud discovery and browser handoff

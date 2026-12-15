@@ -82,6 +82,7 @@ ironrdp-rdpetxt.path = "../ironrdp-rdpetxt"
 ironrdp-rdpeudp = { path = "../ironrdp-rdpeudp", features = ["std"] }
 ironrdp-rdpeusb.path = "../ironrdp-rdpeusb"
 ironrdp-rdpewa.path = "../ironrdp-rdpewa"
+ironrdp-rdpexps.path = "../ironrdp-rdpexps"
 ironrdp-usb.path = "../ironrdp-usb"
 ironrdp-w365.path = "../ironrdp-w365"
 ironrdp-rdpsnd = { path = "../ironrdp-rdpsnd", features = ["__test"] }

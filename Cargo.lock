@@ -2891,6 +2891,7 @@ dependencies = [
  "ironrdp-rdpadrv",
  "ironrdp-rdpaudio",
  "ironrdp-rdpdr",
+ "ironrdp-rdpdr-native",
  "ironrdp-rdpeai",
  "ironrdp-rdpecam",
  "ironrdp-rdpecam-native",
@@ -2909,6 +2910,7 @@ dependencies = [
  "ironrdp-rdpevor",
  "ironrdp-rdpewa",
  "ironrdp-rdpewa-native",
+ "ironrdp-rdpexps",
  "ironrdp-rdpsnd",
  "ironrdp-rdpsnd-native",
  "ironrdp-session",
@@ -3182,6 +3184,7 @@ dependencies = [
  "ironrdp-rdpetxt",
  "ironrdp-rdpeudp",
  "ironrdp-rdpeusb",
+ "ironrdp-rdpexps",
  "ironrdp-rdpsnd",
  "ironrdp-svc",
  "ironrdp-w365",
@@ -3365,8 +3368,10 @@ dependencies = [
  "ironrdp-core 0.3.1",
  "ironrdp-pdu",
  "ironrdp-rdpdr",
+ "ironrdp-rdpexps",
  "ironrdp-svc",
  "nix 0.31.4",
+ "proptest",
  "rstest",
  "tracing",
  "windows",
@@ -3621,6 +3626,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironrdp-rdpexps"
+version = "0.1.0"
+dependencies = [
+ "ironrdp-core 0.3.1",
+ "ironrdp-dvc",
+ "ironrdp-pdu",
+ "ironrdp-svc",
+ "tracing",
+]
+
+[[package]]
 name = "ironrdp-rdpfile"
 version = "0.1.1"
 dependencies = [
@@ -3858,6 +3874,7 @@ dependencies = [
  "ironrdp-rdpeusb",
  "ironrdp-rdpevor",
  "ironrdp-rdpewa",
+ "ironrdp-rdpexps",
  "ironrdp-rdpfile",
  "ironrdp-rdpsnd",
  "ironrdp-server",

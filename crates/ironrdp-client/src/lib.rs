@@ -22,6 +22,8 @@ pub mod camera;
 #[cfg(feature = "cloud")]
 pub mod cloud;
 pub mod config;
+#[cfg(all(windows, feature = "easy-print"))]
+mod easy_print;
 pub mod egfx_cache;
 #[cfg(feature = "entra-auth")]
 pub mod entra;

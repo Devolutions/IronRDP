@@ -52,6 +52,7 @@ mod rdpeudp;
 mod rdpeusb;
 mod rdpevor;
 mod rdpewa;
+mod rdpexps;
 mod rdpsnd;
 mod server;
 mod server_name;

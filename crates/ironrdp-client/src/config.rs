@@ -597,6 +597,19 @@ pub struct ChannelConfig {
     #[cfg(feature = "pnp")]
     pub pnp: Option<crate::pnp::PnpConfig>,
 
+    /// Redirect printers with Easy Print ([MS-RDPEXPS]): the server prints XPS through its Easy Print driver, which
+    /// asks the local driver for print tickets, capabilities and properties dialogs over the `TSVCTKT` and `XPSRD`
+    /// channels, and the local driver prints the XPS jobs.
+    ///
+    /// Off by default. Windows App ties Easy Print to `redirectprinters` and has no property of its own. Only on
+    /// Windows, and only for an RDPDR backend that prints XPS jobs (`RdpdrBackend::prints_xps`), such as the one of
+    /// `ironrdp_rdpdr_native::WindowsRdpdrBackendFactory`; with another backend the printers are redirected without
+    /// Easy Print.
+    ///
+    /// [MS-RDPEXPS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
+    #[cfg(feature = "easy-print")]
+    pub easy_print: bool,
+
     /// H.264 decoder for the graphics pipeline and video optimized remoting.
     ///
     /// Defaults to [`crate::h264::H264DecoderFactory::platform_default`]: Media Foundation's on
@@ -671,6 +684,8 @@ impl Default for ChannelConfig {
             usb: None,
             #[cfg(feature = "pnp")]
             pnp: None,
+            #[cfg(feature = "easy-print")]
+            easy_print: false,
             h264_decoder: crate::h264::H264DecoderFactory::platform_default(),
             egfx_persistent_cache: None,
         }
@@ -2228,6 +2243,14 @@ impl ConfigBuilder {
     pub fn with_printers(mut self, enabled: bool) -> Self {
         self.channels.rdpdr.printers = enabled;
         self.properties.set_redirect_printers(enabled);
+        self
+    }
+
+    /// Enable or disable Easy Print (MS-RDPEXPS) for the redirected printers.
+    #[cfg(feature = "easy-print")]
+    #[must_use]
+    pub fn with_easy_print(mut self, enabled: bool) -> Self {
+        self.channels.easy_print = enabled;
         self
     }
 
