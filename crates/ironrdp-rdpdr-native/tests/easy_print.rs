@@ -14,6 +14,7 @@ use ironrdp_rdpdr_native::easy_print::{
 use ironrdp_rdpexps::driver::PrinterDriverHandler as _;
 use ironrdp_rdpexps::ticket::PrintTicketHandler as _;
 use ironrdp_svc as _;
+use proptest::prelude::*;
 use tracing as _;
 use windows as _;
 
@@ -79,4 +80,17 @@ fn printer_the_client_did_not_announce_is_refused() {
 
     assert_ne!(ticket.bind_printer(8, 1).result & HRESULT_FAILURE, 0);
     assert_ne!(driver.initialize_printer(8) & HRESULT_FAILURE, 0);
+}
+
+// The DEVMODE and print capabilities parsers build only on Windows, where the fuzz targets do not run, so a property
+// over arbitrary bytes stands in for a fuzz target.
+// oracle: mutant a parser that panics on malformed bytes, or accepts a DEVMODE longer than the bytes it was given
+proptest! {
+    #[test]
+    fn malformed_devmodes_and_capabilities_are_refused_without_panicking(bytes in proptest::collection::vec(any::<u8>(), 0..512)) {
+        if let Some(len) = devmode_len(&bytes) {
+            prop_assert!(len <= bytes.len());
+        }
+        let _ = device_namespace(&bytes);
+    }
 }

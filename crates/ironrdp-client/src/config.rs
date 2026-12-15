@@ -583,8 +583,9 @@ pub struct ChannelConfig {
     /// channels, and the local driver prints the XPS jobs.
     ///
     /// Off by default. Windows App ties Easy Print to `redirectprinters` and has no property of its own. Only on
-    /// Windows, with the printers and backend of `ironrdp_rdpdr_native::WindowsRdpdrBackendFactory`: another RDPDR
-    /// backend would receive XPS jobs it cannot print.
+    /// Windows, and only for an RDPDR backend that prints XPS jobs (`RdpdrBackend::prints_xps`), such as the one of
+    /// `ironrdp_rdpdr_native::WindowsRdpdrBackendFactory`; with another backend the printers are redirected without
+    /// Easy Print.
     ///
     /// [MS-RDPEXPS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
     #[cfg(feature = "easy-print")]

@@ -2365,13 +2365,13 @@ impl core::error::Error for RdpdrBackendBuildError {
     }
 }
 
-/// Builds the RDPDR channel, letting `prepare_printers` adjust the printers it announces.
+/// Builds the RDPDR channel, letting `prepare_printers` adjust the printers it announces for the backend that serves them.
 #[cfg(feature = "rdpdr")]
 fn build_rdpdr_channel_with_printers<F: RdpdrBackendFactory + Send + ?Sized>(
     factory: Option<&F>,
     config: &crate::config::RdpdrConfig,
     policy: RdpdrDevicePolicy,
-    prepare_printers: &dyn Fn(&mut [RdpdrPrinter]),
+    prepare_printers: &dyn Fn(&dyn ironrdp_rdpdr::RdpdrBackend, &mut [RdpdrPrinter]),
 ) -> ConnectorResult<Option<ironrdp_rdpdr::Rdpdr>> {
     if !config.enabled {
         return Ok(None);
@@ -2396,7 +2396,6 @@ fn build_rdpdr_channel_with_printers<F: RdpdrBackendFactory + Send + ?Sized>(
     {
         *only = only.clone().with_default(true);
     }
-    prepare_printers(&mut printers);
     let printer_cache_store = product.printer_cache_store().cloned();
     let ports = if policy.ports && config.ports {
         product.ports().to_vec()
@@ -2404,6 +2403,7 @@ fn build_rdpdr_channel_with_printers<F: RdpdrBackendFactory + Send + ?Sized>(
         Vec::new()
     };
     let (backend, initial_drives) = product.into_parts();
+    prepare_printers(backend.as_ref(), &mut printers);
     // Gateway drive and printer restrictions do not apply to smartcard redirection, which shares RDPDR.
     let initial_drives = if policy.drives { initial_drives } else { Vec::new() };
 
@@ -2494,7 +2494,7 @@ fn rebuild_rdpdr_channel(
     factory: Option<&crate::svc_transport::SharedRdpdrFactory>,
     config: &crate::config::RdpdrConfig,
     policy: RdpdrDevicePolicy,
-    prepare_printers: &dyn Fn(&mut [RdpdrPrinter]),
+    prepare_printers: &dyn Fn(&dyn ironrdp_rdpdr::RdpdrBackend, &mut [RdpdrPrinter]),
 ) -> ironrdp_rdpdr::Rdpdr {
     build_rdpdr_channel_with_printers(factory, config, policy, prepare_printers)
         .unwrap_or_else(|error| {
@@ -3200,13 +3200,13 @@ fn build_connector(
     // Every RDPDR processor announces the printers as Easy Print expects, including one rebuilt for a reopened
     // `RDPDR` dynamic channel.
     #[cfg(feature = "rdpdr")]
-    let prepare_printers = move |printers: &mut [RdpdrPrinter]| {
+    let prepare_printers = move |backend: &dyn ironrdp_rdpdr::RdpdrBackend, printers: &mut [RdpdrPrinter]| {
         #[cfg(all(windows, feature = "easy-print"))]
         if let Some(easy_print) = &easy_print {
-            easy_print.prepare_printers(printers);
+            easy_print.prepare_printers(backend, printers);
         }
         #[cfg(not(all(windows, feature = "easy-print")))]
-        let _ = printers;
+        let _ = (backend, printers);
     };
     #[cfg(feature = "rdpdr")]
     let rdpdr_channel =
@@ -6970,7 +6970,7 @@ mod tests {
         config: &crate::config::RdpdrConfig,
         policy: RdpdrDevicePolicy,
     ) -> ConnectorResult<Option<ironrdp_rdpdr::Rdpdr>> {
-        build_rdpdr_channel_with_printers(factory, config, policy, &|_| {})
+        build_rdpdr_channel_with_printers(factory, config, policy, &|_, _| {})
     }
 
     fn mouse_move(x: u16, y: u16) -> FastPathInputEvent {

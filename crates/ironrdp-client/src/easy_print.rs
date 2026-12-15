@@ -22,6 +22,7 @@ use ironrdp_core::impl_as_any;
 use ironrdp_dvc::pdu::SoftSyncTunnelType;
 use ironrdp_dvc::{DrdynvcClient, DvcClientProcessor, DvcMessage, DvcMessageBatch, DvcProcessor, encode_dvc_messages};
 use ironrdp_pdu::PduResult;
+use ironrdp_rdpdr::RdpdrBackend;
 use ironrdp_rdpdr::backend::RdpdrPrinter;
 use ironrdp_rdpdr_native::easy_print::{
     EasyPrintPrinters, PropertiesDialogCompletion, PropertiesDialogOutcome, WindowsPrintTicketHandler,
@@ -102,10 +103,20 @@ impl EasyPrint {
         (drdynvc, Self { printers })
     }
 
-    /// Announces `printers` in XPS mode and records their local queues for the Easy Print channels.
-    pub(crate) fn prepare_printers(&self, printers: &mut [RdpdrPrinter]) {
+    /// Announces `printers` in XPS mode and records their local queues for the Easy Print channels, provided `backend`
+    /// prints the XPS jobs the server then sends.
+    pub(crate) fn prepare_printers(&self, backend: &dyn RdpdrBackend, printers: &mut [RdpdrPrinter]) {
+        if !backend.prints_xps() {
+            if !printers.is_empty() {
+                warn!(
+                    "The device redirection backend does not print XPS jobs; printers are redirected without Easy Print"
+                );
+            }
+            self.printers.set(core::iter::empty());
+            return;
+        }
         for printer in printers.iter_mut() {
-            *printer = printer.clone().with_xps(true);
+            printer.set_xps(true);
         }
         self.printers.set(
             printers
@@ -207,16 +218,26 @@ impl Shared {
         }
     }
 
-    /// Marks the channel failed, returning the request to close it unless it failed already.
-    fn fail(&self, channel_id: u32, reason: &'static str) -> Option<RdpInputEvent> {
+    /// Marks the channel failed and asks the session once, through `deliver`, to close it.
+    ///
+    /// A request `deliver` cannot hand over, such as one meeting a full input queue, leaves the channel unmarked, so
+    /// the next failure asks again.
+    fn request_close(&self, channel_id: u32, reason: &'static str, deliver: impl FnOnce(RdpInputEvent) -> bool) {
         if self.failed.swap(true, Ordering::AcqRel) {
-            return None;
+            return;
         }
         warn!(channel_id, reason, "Closing an Easy Print channel");
-        Some(RdpInputEvent::EasyPrintChannelFailed {
+        let event = RdpInputEvent::EasyPrintChannelFailed {
             channel_id,
             token: self.token,
-        })
+        };
+        if !deliver(event) {
+            warn!(
+                channel_id,
+                "Unable to ask the session to close a failed Easy Print channel"
+            );
+            self.failed.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -263,7 +284,7 @@ impl EasyPrintChannel {
         let worker_commands = commands.clone();
         let spawned = std::thread::Builder::new()
             .name("ironrdp-easy-print".to_owned())
-            .spawn(move || worker.run(build(worker_commands), &receiver));
+            .spawn(move || worker.run(&mut build(worker_commands), &receiver));
         if let Err(error) = spawned {
             // The commands then fail to send, which closes the channel at its first message.
             warn!(%error, channel_name, "Failed to start an Easy Print channel worker");
@@ -278,12 +299,9 @@ impl EasyPrintChannel {
 
     /// Asks the session to close the channel, once.
     fn fail(&self, channel_id: u32, reason: &'static str) {
-        let Some(event) = self.shared.fail(channel_id, reason) else {
-            return;
-        };
-        if let Err(error) = self.input_sender.try_send(event) {
-            warn!(channel_id, %error, "Unable to close a failed Easy Print channel");
-        }
+        // The session thread must not wait on its own queue.
+        self.shared
+            .request_close(channel_id, reason, |event| self.input_sender.try_send(event).is_ok());
     }
 }
 
@@ -352,7 +370,7 @@ struct Worker {
 }
 
 impl Worker {
-    fn run<P: EasyPrintProcessor>(mut self, mut processor: P, commands: &Receiver<Command>) {
+    fn run(mut self, processor: &mut dyn EasyPrintProcessor, commands: &Receiver<Command>) {
         loop {
             let command = match self.callback_deadlines.front() {
                 Some(&(deadline, channel_id)) => {
@@ -463,15 +481,8 @@ impl Worker {
     }
 
     fn fail(&self, channel_id: u32, reason: &'static str) {
-        let Some(event) = self.shared.fail(channel_id, reason) else {
-            return;
-        };
-        if !self.input_sender.blocking_send(event) {
-            debug!(
-                channel_id,
-                "Dropping an Easy Print channel failure after the session ended"
-            );
-        }
+        self.shared
+            .request_close(channel_id, reason, |event| self.input_sender.blocking_send(event));
     }
 }
 
@@ -543,6 +554,8 @@ mod tests {
     use ironrdp_core::{Encode, EncodeResult, WriteCursor, encode_vec};
     use ironrdp_dvc::DvcEncode;
     use ironrdp_dvc::pdu::{ClosePdu, CreateRequestPdu, DrdynvcServerPdu};
+    use ironrdp_rdpdr::pdu::efs::{DeviceControlRequest, ServerDeviceAnnounceResponse, ServerDriveIoRequest};
+    use ironrdp_rdpdr::pdu::esc::{ScardCall, ScardIoCtlCode};
     use ironrdp_svc::SvcProcessor as _;
 
     use super::*;
@@ -851,5 +864,73 @@ mod tests {
         assert!(close_failed_processor_channel(&mut drdynvc, CHANNEL_ID, closed).is_none());
         assert!(accept_channel_messages(&drdynvc, CHANNEL_ID, reopened, reply_batch()).is_some());
         assert!(close_failed_processor_channel(&mut drdynvc, CHANNEL_ID, reopened).is_some());
+    }
+
+    /// A device redirection backend that prints XPS jobs.
+    #[derive(Debug)]
+    struct XpsBackend;
+
+    impl_as_any!(XpsBackend);
+
+    impl RdpdrBackend for XpsBackend {
+        fn handle_server_device_announce_response(&mut self, _pdu: ServerDeviceAnnounceResponse) -> PduResult<()> {
+            Ok(())
+        }
+
+        fn handle_scard_call(
+            &mut self,
+            _req: DeviceControlRequest<ScardIoCtlCode>,
+            _call: ScardCall,
+        ) -> PduResult<Vec<SvcMessage>> {
+            Ok(Vec::new())
+        }
+
+        fn handle_drive_io_request(&mut self, _req: ServerDriveIoRequest) -> PduResult<Vec<SvcMessage>> {
+            Ok(Vec::new())
+        }
+
+        fn prints_xps(&self) -> bool {
+            true
+        }
+    }
+
+    fn office_printer() -> Vec<RdpdrPrinter> {
+        vec![RdpdrPrinter::new(5, "Office".to_owned(), "Driver".to_owned())]
+    }
+
+    // oracle: spec MS-RDPEPC §2.2.2.1 and §3.2.5.1.2 (a printer announced with RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT gets XPS jobs, which the backend must print)
+    #[test]
+    fn printers_are_announced_for_easy_print_only_with_a_backend_that_prints_xps() {
+        let easy_print = EasyPrint {
+            printers: EasyPrintPrinters::new(),
+        };
+
+        let mut printers = office_printer();
+        easy_print.prepare_printers(&XpsBackend, &mut printers);
+        assert!(printers[0].xps());
+        assert_eq!(easy_print.printers.queue_name(5).as_deref(), Some("Office"));
+
+        let mut printers = office_printer();
+        easy_print.prepare_printers(&ironrdp_rdpdr::NoopRdpdrBackend, &mut printers);
+        assert!(!printers[0].xps());
+        assert_eq!(easy_print.printers.queue_name(5), None);
+    }
+
+    // oracle: mutant a close request lost on a full input queue and never made again
+    #[test]
+    fn a_close_request_that_meets_a_full_queue_is_made_again() {
+        let (input_sender, mut events) = RdpInputSender::channel(1);
+        let channel = EasyPrintChannel::spawn("ECHO", input_sender.clone(), |_| EchoProcessor::default());
+        let filler = RdpInputEvent::EasyPrintChannelFailed {
+            channel_id: CHANNEL_ID,
+            token: 0,
+        };
+        input_sender.try_send(filler).expect("fill the input queue");
+
+        channel.fail(CHANNEL_ID, "the printer driver stopped answering");
+        assert_channel_failed(events.blocking_recv().expect("filler"), 0);
+        channel.fail(CHANNEL_ID, "the printer driver stopped answering");
+
+        assert_channel_failed(events.blocking_recv().expect("failure"), token(&channel));
     }
 }

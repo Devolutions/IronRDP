@@ -19,6 +19,7 @@ use ironrdp_rdpdr::pdu::efs::{
 use ironrdp_rdpdr_native::{RedirectedDrive, WindowsRdpdrBackend, WindowsRdpdrBackendFactory};
 use ironrdp_rdpexps as _;
 use ironrdp_svc::SvcMessage;
+use proptest as _;
 use tracing as _;
 use windows as _;
 

@@ -156,6 +156,13 @@ pub trait RdpdrBackend: AsAny + fmt::Debug + Send {
         Ok(())
     }
 
+    /// Returns whether [`Self::handle_printer_using_xps`] switches printers to XPS mode and prints their XPS jobs.
+    ///
+    /// Only then may the client announce printers with [`RdpdrPrinter::with_xps`]. The default is `false`.
+    fn prints_xps(&self) -> bool {
+        false
+    }
+
     /// Rejects an oversized printer write before its server-controlled payload is allocated.
     ///
     /// Stateful printer implementations should also poison or abort the target file handle so a
@@ -260,13 +267,18 @@ impl RdpdrPrinter {
     ///
     /// The server then switches the printer to XPS mode with `PAKID_PRN_USING_XPS`, which reaches
     /// [`RdpdrBackend::handle_printer_using_xps`], and sends XPS documents as print jobs
-    /// ([MS-RDPEPC 3.2.5.1.2]). Set it only when the backend prints XPS documents.
+    /// ([MS-RDPEPC 3.2.5.1.2]). Set it only when [`RdpdrBackend::prints_xps`] holds for the backend.
     ///
     /// [MS-RDPEPC 3.2.5.1.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpepc/
     #[must_use]
     pub fn with_xps(mut self, xps: bool) -> Self {
-        self.xps = xps;
+        self.set_xps(xps);
         self
+    }
+
+    /// Sets whether the printer is announced as accepting XPS documents, as [`Self::with_xps`] does.
+    pub fn set_xps(&mut self, xps: bool) {
+        self.xps = xps;
     }
 
     /// Returns whether the printer is announced as accepting XPS documents.

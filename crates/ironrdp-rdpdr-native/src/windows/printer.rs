@@ -514,10 +514,15 @@ trait PrintSpooler: Send + 'static {
     fn reset(&mut self);
 }
 
+/// A print job in the printer's language, or an XPS document for a printer in XPS mode.
+enum SpoolJob {
+    Raw(Win32PrintJob),
+    Xps(super::xps_print::XpsPrintJob),
+}
+
 #[derive(Default)]
 struct Win32PrintSpooler {
-    jobs: HashMap<u32, Win32PrintJob>,
-    xps_jobs: HashMap<u32, super::xps_print::XpsPrintJob>,
+    jobs: HashMap<u32, SpoolJob>,
 }
 
 impl PrintSpooler for Win32PrintSpooler {
@@ -527,7 +532,7 @@ impl PrintSpooler for Win32PrintSpooler {
             // prints it on XPSDrv and v4 queues directly and converts it for GDI drivers, as mstsc does.
             let job = super::xps_print::XpsPrintJob::start(printer.name(), "Remote Desktop Document")
                 .map_err(|error| Box::new(error) as Box<dyn core::error::Error + Send>)?;
-            self.xps_jobs.insert(file_id, job);
+            self.jobs.insert(file_id, SpoolJob::Xps(job));
             return Ok(());
         }
         let queue_name = wide_nul(printer.name());
@@ -551,20 +556,21 @@ impl PrintSpooler for Win32PrintSpooler {
             return Err(Box::new(last_error()));
         }
 
-        self.jobs.insert(file_id, Win32PrintJob { handle, active: true });
+        self.jobs
+            .insert(file_id, SpoolJob::Raw(Win32PrintJob { handle, active: true }));
         Ok(())
     }
 
     fn write(&mut self, file_id: u32, data: &[u8]) -> SpoolerResult {
-        if let Some(job) = self.xps_jobs.get_mut(&file_id) {
-            return job
-                .write(data)
-                .map_err(|error| Box::new(error) as Box<dyn core::error::Error + Send>);
-        }
-        let job = self
-            .jobs
-            .get(&file_id)
-            .ok_or_else(|| Box::new(InvalidPrintHandle) as Box<dyn core::error::Error + Send>)?;
+        let job = match self.jobs.get_mut(&file_id) {
+            Some(SpoolJob::Raw(job)) => job,
+            Some(SpoolJob::Xps(job)) => {
+                return job
+                    .write(data)
+                    .map_err(|error| Box::new(error) as Box<dyn core::error::Error + Send>);
+            }
+            None => return Err(Box::new(InvalidPrintHandle)),
+        };
         let length = u32::try_from(data.len())
             .map_err(|_| Box::new(PrintChunkTooLarge) as Box<dyn core::error::Error + Send>)?;
         let mut written = 0u32;
@@ -582,15 +588,15 @@ impl PrintSpooler for Win32PrintSpooler {
     }
 
     fn close(&mut self, file_id: u32) -> SpoolerResult {
-        if let Some(job) = self.xps_jobs.remove(&file_id) {
-            return job
-                .finish()
-                .map_err(|error| Box::new(error) as Box<dyn core::error::Error + Send>);
-        }
-        let mut job = self
-            .jobs
-            .remove(&file_id)
-            .ok_or_else(|| Box::new(InvalidPrintHandle) as Box<dyn core::error::Error + Send>)?;
+        let mut job = match self.jobs.remove(&file_id) {
+            Some(SpoolJob::Raw(job)) => job,
+            Some(SpoolJob::Xps(job)) => {
+                return job
+                    .finish()
+                    .map_err(|error| Box::new(error) as Box<dyn core::error::Error + Send>);
+            }
+            None => return Err(Box::new(InvalidPrintHandle)),
+        };
         // SAFETY: The job handle owns an active StartDocPrinter job.
         if !unsafe { EndDocPrinter(job.handle.raw()) }.as_bool() {
             return Err(Box::new(last_error()));
@@ -601,12 +607,10 @@ impl PrintSpooler for Win32PrintSpooler {
 
     fn abort(&mut self, file_id: u32) {
         self.jobs.remove(&file_id);
-        self.xps_jobs.remove(&file_id);
     }
 
     fn reset(&mut self) {
         self.jobs.clear();
-        self.xps_jobs.clear();
     }
 }
 
