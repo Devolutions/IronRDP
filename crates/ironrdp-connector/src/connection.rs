@@ -508,6 +508,8 @@ pub struct ClientConnector {
     remote_guard_kerberos: bool,
     /// Set via [`ClientConnector::with_license_rng`].
     license_rng: Arc<dyn LicenseRng>,
+    /// Body of the last Initiate Multitransport Request, after its security header.
+    multitransport_request_data: Vec<u8>,
 }
 
 impl ClientConnector {
@@ -541,6 +543,7 @@ impl ClientConnector {
             #[cfg(feature = "remote-guard")]
             remote_guard_kerberos: false,
             license_rng: Arc::new(DefaultLicenseRng),
+            multitransport_request_data: Vec::new(),
         }
     }
 
@@ -1160,6 +1163,16 @@ impl ClientConnector {
             ClientConnectorState::MultitransportPending { request, .. } => Some(request),
             _ => None,
         }
+    }
+
+    /// Returns the body of the pending multitransport request as it arrived, after its security header.
+    ///
+    /// Unlike [`multitransport_request()`](Self::multitransport_request), it keeps the `reserved` field and any data
+    /// after the security cookie, where a session host may put its ICE description.
+    /// `None` unless [`should_perform_multitransport()`](Self::should_perform_multitransport) returns `true`.
+    pub fn multitransport_request_data(&self) -> Option<&[u8]> {
+        self.should_perform_multitransport()
+            .then_some(self.multitransport_request_data.as_slice())
     }
 
     /// Returns whether both peers advertised Soft-Sync for the pending request.
@@ -2198,6 +2211,11 @@ impl Sequence for ClientConnector {
 
                     let pdu = decode::<rdp::multitransport::MultitransportRequestPdu>(ctx.user_data)
                         .map_err(ConnectorError::decode)?;
+                    let request_data = ctx
+                        .user_data
+                        .get(rdp::headers::BasicSecurityHeader::FIXED_PART_SIZE..)
+                        .unwrap_or_default()
+                        .to_vec();
 
                     if requests_seen >= MAX_MULTITRANSPORT_REQUESTS {
                         return Err(reason_err!(
@@ -2219,6 +2237,7 @@ impl Sequence for ClientConnector {
                     // freezing it here keeps the response paths from depending on
                     // connector fields that could move in between.
                     let soft_sync = self.soft_sync_negotiated();
+                    self.multitransport_request_data = request_data;
 
                     (
                         Written::Nothing,
