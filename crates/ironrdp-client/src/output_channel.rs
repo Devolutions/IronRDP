@@ -249,6 +249,7 @@ impl OutputEventSender {
         feature = "w365",
         feature = "multipoint",
         feature = "remote-assistance",
+        feature = "rdsredir",
         all(windows, feature = "wslg")
     ))]
     pub(crate) fn defer(&self, event: RdpOutputEvent) {

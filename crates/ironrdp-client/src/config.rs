@@ -649,6 +649,35 @@ pub struct ChannelConfig {
     #[cfg(feature = "easy-print")]
     pub easy_print: bool,
 
+    /// ShellExecute redirection, through which the session host opens URIs on the client within an allow-list.
+    ///
+    /// Off by default, like in Windows App. Requests arrive as
+    /// [`RdpOutputEvent::UriRedirectionRequested`](crate::rdp::RdpOutputEvent::UriRedirectionRequested).
+    #[cfg(feature = "rdsredir")]
+    pub uri_redirection: crate::rdsredir::UriRedirectionConfig,
+
+    /// Enable RemoteApp auxiliary redirection in RemoteApp sessions, through which the session host raises the
+    /// priority of desktop composition.
+    ///
+    /// Changes arrive as
+    /// [`RdpOutputEvent::PresentationPriorityChanged`](crate::rdp::RdpOutputEvent::PresentationPriorityChanged).
+    #[cfg(feature = "rdsredir")]
+    pub remoteapp_aux_redirection: bool,
+
+    /// Enable the UI Automation notify channel.
+    ///
+    /// Send the notification with [`RdpInputEvent::UiAutomationNotify`](crate::rdp::RdpInputEvent::UiAutomationNotify).
+    #[cfg(feature = "rdsext")]
+    pub uia_notify: bool,
+
+    /// Local pipes to share with the session over named pipe redirection; none leaves the channel unregistered.
+    #[cfg(feature = "rdsext")]
+    pub named_pipes: Vec<crate::rdsext::SharedPipe>,
+
+    /// The monitor configuration channel, which describes the client's monitors next to display control.
+    #[cfg(feature = "rdsext")]
+    pub monitor_configuration: crate::rdsext::MonitorConfigurationConfig,
+
     /// H.264 decoder for the graphics pipeline and video optimized remoting.
     ///
     /// Defaults to [`crate::h264::H264DecoderFactory::platform_default`]: Media Foundation's on
@@ -731,6 +760,16 @@ impl Default for ChannelConfig {
             twain: None,
             #[cfg(feature = "easy-print")]
             easy_print: false,
+            #[cfg(feature = "rdsredir")]
+            uri_redirection: crate::rdsredir::UriRedirectionConfig::default(),
+            #[cfg(feature = "rdsredir")]
+            remoteapp_aux_redirection: false,
+            #[cfg(feature = "rdsext")]
+            uia_notify: false,
+            #[cfg(feature = "rdsext")]
+            named_pipes: Vec::new(),
+            #[cfg(feature = "rdsext")]
+            monitor_configuration: crate::rdsext::MonitorConfigurationConfig::default(),
             h264_decoder: crate::h264::H264DecoderFactory::platform_default(),
             egfx_persistent_cache: None,
         }
@@ -2458,6 +2497,46 @@ impl ConfigBuilder {
         self
     }
 
+    /// Set the ShellExecute redirection settings.
+    #[cfg(feature = "rdsredir")]
+    #[must_use]
+    pub fn with_uri_redirection(mut self, config: crate::rdsredir::UriRedirectionConfig) -> Self {
+        self.channels.uri_redirection = config;
+        self
+    }
+
+    /// Enable or disable RemoteApp auxiliary redirection in RemoteApp sessions.
+    #[cfg(feature = "rdsredir")]
+    #[must_use]
+    pub fn with_remoteapp_aux_redirection(mut self, enabled: bool) -> Self {
+        self.channels.remoteapp_aux_redirection = enabled;
+        self
+    }
+
+    /// Enable or disable the UI Automation notify channel.
+    #[cfg(feature = "rdsext")]
+    #[must_use]
+    pub fn with_uia_notify(mut self, enabled: bool) -> Self {
+        self.channels.uia_notify = enabled;
+        self
+    }
+
+    /// Share local pipes with the session over named pipe redirection; none disables the channel.
+    #[cfg(feature = "rdsext")]
+    #[must_use]
+    pub fn with_named_pipes(mut self, pipes: Vec<crate::rdsext::SharedPipe>) -> Self {
+        self.channels.named_pipes = pipes;
+        self
+    }
+
+    /// Enable or disable the monitor configuration channel, keeping its options.
+    #[cfg(feature = "rdsext")]
+    #[must_use]
+    pub fn with_monitor_configuration(mut self, enabled: bool) -> Self {
+        self.channels.monitor_configuration.enabled = enabled;
+        self
+    }
+
     /// Enable the `Microsoft::Windows::RDS::InteractiveEntraAuth` dynamic virtual channel.
     ///
     /// See [`ChannelConfig::interactive_entra_auth`].
@@ -3776,6 +3855,10 @@ impl ConfigBuilder {
         if let Some(redirect) = ps.get::<bool>("redirectlocation") {
             self.channels.location = redirect;
         }
+        #[cfg(feature = "rdsredir")]
+        crate::rdsredir::apply_properties(&mut self.channels.uri_redirection, ps);
+        #[cfg(feature = "rdsext")]
+        crate::rdsext::apply_properties(&mut self.channels.monitor_configuration, ps);
 
         #[cfg(feature = "rdpdr")]
         if let Some(enabled) = ps.enable_rdpdr() {

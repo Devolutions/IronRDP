@@ -13,6 +13,7 @@ mod input;
 mod multipoint;
 mod network_characteristics;
 mod output_channel;
+mod rds;
 mod rdstls_redirection;
 mod remote_guard;
 mod svc_over_dvc;

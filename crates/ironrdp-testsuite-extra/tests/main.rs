@@ -23,6 +23,7 @@ mod rdpdr_completion;
 mod rdpei_native;
 mod rdpeudp_tokio;
 mod rdptwain_native;
+mod rdsext_native;
 mod static_channel;
 mod vmconnect;
 mod volume;
