@@ -25,6 +25,10 @@ pub const TSMF_PROPERTY: &str = "ironrdp_tsmf";
 const RETRY_INTERVAL: Duration = Duration::from_millis(1);
 
 /// Messages waiting for a dynamic channel batch of their own, in runs of messages for the same channel.
+///
+/// UNTESTED: messages leave in the order they were queued, a batch never mixes channels, and [`Self::install`] never
+/// replaces a batch the iteration already holds. No client test drives the session loop; check these when changing
+/// the queue.
 #[derive(Debug, Default)]
 struct Outgoing {
     runs: VecDeque<ChannelMessages>,
@@ -124,6 +128,7 @@ mod tsmf {
         let engine = MediaEngine::new(backend, NativeAudioOutput::factory());
         // Without sound redirection the remote computer's sound is left on it, or off, so redirected media is silent
         // too: the server is told there is no audio device, and audio streams are refused.
+        // UNTESTED: the capabilities sent without sound; only the engine's refusal of audio streams is tested.
         let (engine, audio_support) = if sound {
             (engine, AudioSupport::SUPPORTED)
         } else {
