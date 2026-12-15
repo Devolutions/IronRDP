@@ -650,9 +650,11 @@ scaling and an optional complete physical size. Rotation and separate device sca
 than the standard `100` remain explicitly unsupported (`E_NOTIMPL`). `CipherStrength`,
 `FullScreen`, `RequestClose`, and status text provide compatible defaults. The control records only
 disconnect facts it owns: an explicit client disconnect uses the published
-`exDiscReasonAPIInitiatedDisconnect` extended reason, while safe connector-failure categories and
-server/session termination retain `exDiscReasonNoInfo` with a bounded, non-secret description from
-`GetErrorDescription`. It never forwards untrusted remote error text. BSTR outputs are allocated for
+`exDiscReasonAPIInitiatedDisconnect` extended reason.
+A server termination carrying an MS-RDPBCGR errorInfo code reports the remote-disconnect reason (`3`) and preserves the wire code as the extended reason, even when `ExtendedDisconnectReasonCode` does not name it.
+Safe connector-failure categories and unclassified server or session terminations retain `exDiscReasonNoInfo`.
+`GetErrorDescription` returns a bounded, non-secret description only for the last recorded reason pair, and the generic no-information text for any other pair.
+It never forwards untrusted remote error text. BSTR outputs are allocated for
 the caller and unsupported output members are cleared before returning `E_NOTIMPL`.
 
 `IOleInPlaceObject::SetObjectRects` applies both the local child window position and its OLE clip
@@ -1039,6 +1041,16 @@ connection setup begins: `IronRdpEnableTls`, `IronRdpAutoLogon`, `IronRdpDesktop
 1,440 minutes. Enabling legacy TLS is explicitly opt-in because CredSSP/NLA remains the preferred
 security path. These properties are not persisted and do not expose credentials or certificate
 exceptions.
+
+Set `IronRdpHostReportsFailures=true` when the host shows connection failures itself, such as from `OnDisconnected` and `GetErrorDescription`.
+The control then skips its own failure dialog.
+The setting is off by default and takes effect at any time.
+
+A connection that does not reach the server reports the stock Windows Sockets reason in `OnDisconnected`: 516 for a refused or unreachable server, 264 for a timeout, 520 for a name that does not resolve, and 2308 for a connection closed by the server.
+A session cut off by the network reports the same reasons.
+These reasons have extended reason 0 and use fixed descriptions that omit the underlying error text.
+`OnFatalError` reports 0 for these failures, since its codes differ from disconnect reasons.
+Other connection and session errors report reason 0 with extended reason 0.
 
 Set `IronRdpRemoteProgramMode=true` and a nonempty `IronRdpRemoteApplicationProgram` while disconnected to launch one RemoteApp program.
 `IronRdpRemoteApplicationArgs` supplies optional arguments.

@@ -243,9 +243,9 @@ fn capture_negotiation_preserves_high_rate_and_multichannel_pcm() {
     assert_eq!(RdpeaiCaptureBackend::new().choose_formats(&server), server);
 }
 
-// oracle: mutant capture opened with an encoder for another rate
+// oracle: mutant accepting a capture format with no encoder.
 #[test]
-fn capture_refuses_an_encode_format_with_other_rate_or_channels() {
+fn capture_refuses_a_format_without_an_encoder_before_opening_the_microphone() {
     use ironrdp_rdpeai::client::RdpeaiCaptureHandler as _;
     use ironrdp_rdpeai::pdu::{OpenReplyPdu, pcm_format};
     use ironrdp_rdpsnd::codec;
@@ -256,7 +256,7 @@ fn capture_refuses_an_encode_format_with_other_rate_or_channels() {
     // Refused before any device is opened.
     let result = backend.open(
         &pcm_format(1, 16_000, 16),
-        &codec::alaw_format(1, 8_000),
+        &codec::gsm610_format(8_000),
         640,
         Box::new(|_| {}),
     );

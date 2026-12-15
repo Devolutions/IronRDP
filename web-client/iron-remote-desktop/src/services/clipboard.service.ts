@@ -18,7 +18,15 @@ export class ClipboardService {
     private remoteDesktopService: RemoteDesktopService;
     private module: RemoteDesktopModule;
 
+    // What the browser supports, found once by `initClipboard()`.
     private ClipboardApiSupported: ClipboardApiSupported = ClipboardApiSupported.None;
+    // What the next or current session uses: `configureSession()` derives it from the host's settings.
+    private sessionClipboardApi: ClipboardApiSupported = ClipboardApiSupported.None;
+    // WebKit shows a native "Paste" confirmation menu on every `navigator.clipboard.read()` call.
+    private readShowsPastePrompt: boolean = false;
+    // Set when a read was refused for lack of permission: the next session falls back to manual mode for remote copies.
+    private clipboardReadBlocked: boolean = false;
+    private monitorSession: boolean = false;
 
     private lastClientClipboardItems: Record<string, string | Uint8Array> = {};
     private lastReceivedClipboardData: Record<string, string | Uint8Array> = {};
@@ -144,11 +152,8 @@ export class ClipboardService {
                     // WebKit does not support the "clipboard-read" PermissionName and shows a native
                     // floating "Paste" confirmation menu whenever navigator.clipboard.read() is called,
                     // so it must not be probed during initialization or polled in the background.
-                    // When autoClipboard is disabled, keep Full mode so manual saveRemoteClipboardData()
-                    // and sendClipboardData() retain image/HTML ClipboardItem support.
-                    if (this.remoteDesktopService.autoClipboard) {
-                        this.ClipboardApiSupported = ClipboardApiSupported.TextOnly;
-                    }
+                    // `configureSession()` decides between Full and TextOnly from the host's settings.
+                    this.readShowsPastePrompt = true;
                 } else {
                     try {
                         // Try to read clipboard to check if the asyncClipboard pref is enabled
@@ -177,29 +182,54 @@ export class ClipboardService {
         this.remoteDesktopService.sessionEndedObservable.subscribe(() => this.stopMonitoring());
         this.remoteDesktopService.setOnForceClipboardUpdate(this.onForceClipboardUpdate.bind(this));
 
-        if (this.ClipboardApiSupported === ClipboardApiSupported.Full) {
-            if (this.remoteDesktopService.autoClipboard) {
-                this.remoteDesktopService.setOnRemoteClipboardChanged(this.onRemoteClipboardChangedAutoMode.bind(this));
-
-                // Start the clipboard monitoring loop after session has been started
-                this.remoteDesktopService.sessionStartedObservable.subscribe((_) => {
-                    this.monitoringActive = !this.disposed;
-                    this.scheduleOnMonitorClipboardUpdate();
-                });
-            } else {
-                this.remoteDesktopService.setOnRemoteClipboardChanged(
-                    this.onRemoteClipboardChangedManualMode.bind(this),
-                );
+        // Start the clipboard monitoring loop after session has been started
+        this.remoteDesktopService.sessionStartedObservable.subscribe((_) => {
+            if (this.monitorSession) {
+                this.monitoringActive = !this.disposed;
+                this.scheduleOnMonitorClipboardUpdate();
             }
-        } else {
-            this.remoteDesktopService.setOnRemoteClipboardChanged(this.ffOnRemoteClipboardChanged.bind(this));
+        });
+
+        this.configureSession();
+    }
+
+    /**
+     * Applies the host's clipboard settings (`setEnableClipboard`, `setEnableAutoClipboard`) to the next session.
+     *
+     * Hosts get the API to change these settings from the `ready` event, which comes after `initClipboard()`.
+     * So this runs again right before each connection: the settings take effect from the next `connect()`.
+     */
+    configureSession(): void {
+        if (this.ClipboardApiSupported === ClipboardApiSupported.None || this.disposed) {
+            return;
         }
+
+        const autoClipboard = this.remoteDesktopService.autoClipboard;
+
+        // Polling would show WebKit's "Paste" menu on every read, so automatic mode there is text only. Manual mode
+        // keeps Full, so saveRemoteClipboardData() and sendClipboardData() retain image/HTML ClipboardItem support.
+        this.sessionClipboardApi =
+            this.readShowsPastePrompt && autoClipboard ? ClipboardApiSupported.TextOnly : this.ClipboardApiSupported;
+
+        if (this.sessionClipboardApi !== ClipboardApiSupported.Full) {
+            this.remoteDesktopService.setOnRemoteClipboardChanged(this.ffOnRemoteClipboardChanged.bind(this));
+        } else if (autoClipboard && !this.clipboardReadBlocked) {
+            this.remoteDesktopService.setOnRemoteClipboardChanged(this.onRemoteClipboardChangedAutoMode.bind(this));
+        } else {
+            this.remoteDesktopService.setOnRemoteClipboardChanged(this.onRemoteClipboardChangedManualMode.bind(this));
+        }
+
+        // Without a clipboard channel, polling would read the local clipboard for nothing.
+        this.monitorSession =
+            this.sessionClipboardApi === ClipboardApiSupported.Full &&
+            autoClipboard &&
+            this.remoteDesktopService.clipboardEnabled;
     }
 
     // Copies clipboard content received from the server to the local clipboard.
     // Returns the result of the operation. On failure, it additionally raises an error session event.
     async saveRemoteClipboardData(): Promise<void> {
-        if (this.ClipboardApiSupported !== ClipboardApiSupported.Full) {
+        if (this.sessionClipboardApi !== ClipboardApiSupported.Full) {
             return await this.ffSaveRemoteClipboardData();
         }
 
@@ -221,7 +251,7 @@ export class ClipboardService {
     // Sends local clipboard's content to the server.
     // Returns the result of the operation. On failure, it additionally raises an error session event.
     async sendClipboardData(): Promise<void> {
-        if (this.ClipboardApiSupported !== ClipboardApiSupported.Full) {
+        if (this.sessionClipboardApi !== ClipboardApiSupported.Full) {
             return await this.ffSendClipboardData();
         }
 
@@ -467,11 +497,9 @@ export class ClipboardService {
 
                 if (permission?.state !== 'granted') {
                     // Reads need a permission or user activation this loop doesn't have: stop until it's granted.
-                    // The remote clipboard callback only takes effect on the next connection.
+                    // The fallback to manual mode for remote copies only takes effect on the next connection.
                     console.warn(`Clipboard monitoring disabled: ${err.message}`);
-                    this.remoteDesktopService.setOnRemoteClipboardChanged(
-                        this.onRemoteClipboardChangedManualMode.bind(this),
-                    );
+                    this.clipboardReadBlocked = true;
                     if (permission != null) {
                         this.resumeMonitoringOnceGranted(permission);
                     }
@@ -518,7 +546,7 @@ export class ClipboardService {
                     return;
                 }
                 resumeOnGrant.abort();
-                this.remoteDesktopService.setOnRemoteClipboardChanged(this.onRemoteClipboardChangedAutoMode.bind(this));
+                this.clipboardReadBlocked = false;
                 this.scheduleOnMonitorClipboardUpdate();
             },
             { signal: resumeOnGrant.signal },
@@ -578,7 +606,7 @@ export class ClipboardService {
     // Sends local clipboard's content to the server.
     // Returns the result of the operation. On failure, it additionally raises an error session event.
     private async ffSendClipboardData(): Promise<void> {
-        if (this.ClipboardApiSupported !== ClipboardApiSupported.TextOnly) {
+        if (this.sessionClipboardApi !== ClipboardApiSupported.TextOnly) {
             throwIronError('The browser does not support clipboard read.');
         }
 

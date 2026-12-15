@@ -13,7 +13,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::time::Duration;
 use std::borrow::Cow;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
 use cpal::traits::{DeviceTrait as _, StreamTrait as _};
@@ -220,6 +220,8 @@ impl Decoder {
 #[derive(Debug, Default)]
 struct StreamShared {
     ended: AtomicBool,
+    /// Only the worker can tell which device actually started playing.
+    opened_device: OnceLock<DeviceSelector>,
     /// Set once the server has sent a volume; until then the session level is left alone.
     volume_received: AtomicBool,
     volume_changed: AtomicBool,
@@ -231,6 +233,33 @@ struct StreamShared {
     session_volume: AtomicBool,
     /// Delay between the device callback and the moment its samples reach the speaker.
     device_latency_us: AtomicU64,
+}
+
+/// A successful thread spawn says nothing about device support.
+/// Keep the previous output available until a stream has started, then follow that output across rebuilds.
+///
+/// One playback worker owns the calls to this helper.
+/// The backend reads the confirmed selector when switching devices or closing the stream.
+#[doc(hidden)]
+pub fn open_playback_device<'a, T>(
+    opened_device: &'a OnceLock<DeviceSelector>,
+    selected: &DeviceSelector,
+    previous: Option<&DeviceSelector>,
+    mut open: impl FnMut(&DeviceSelector) -> RdpsndNativeResult<T>,
+) -> RdpsndNativeResult<(&'a DeviceSelector, T)> {
+    if let Some(active) = opened_device.get() {
+        return Ok((active, open(active)?));
+    }
+    let (active, stream) = match (open(selected), previous) {
+        (Ok(stream), _) => (selected, stream),
+        (Err(error), Some(previous)) => {
+            let stream = open(previous)?;
+            warn!(error = %error.report(), device = %previous, "Returning to the previous playback device");
+            (previous, stream)
+        }
+        (Err(error), None) => return Err(error),
+    };
+    Ok((opened_device.get_or_init(|| active.clone()), stream))
 }
 
 /// Device callback state, kept across stream rebuilds.
@@ -343,36 +372,21 @@ impl RdpsndBackend {
     /// When the new device cannot open, for instance because it cannot play the negotiated format, playback goes
     /// back to the previous device, and selecting the new device again retries it.
     pub fn select_device(&mut self, device: DeviceSelector) {
-        if self.config.device == device {
+        if self.current_device() == &device {
             return;
         }
         debug!(%device, "Switching the audio output device");
+        self.close();
         let previous = core::mem::replace(&mut self.config.device, device);
         // A device that never opened since the last switch is not one to go back to.
-        if self.previous_device.is_none() {
-            self.previous_device = Some(previous);
-        }
-        self.close();
+        self.previous_device.get_or_insert(previous);
     }
 
-    /// Opens the stream on the selected device, or on the previous one when a switch made the selected one fail.
-    // UNTESTED: the fallback; it needs a playback device that opens and one that fails to.
-    fn open_or_fall_back(&mut self, format: &AudioFormat) -> RdpsndNativeResult<()> {
-        let result = self.open(format);
-        let Err(error) = result else {
-            self.previous_device = None;
-            return Ok(());
-        };
-        let Some(previous) = self.previous_device.take() else {
-            return Err(error);
-        };
-        warn!(
-            error = %error.report(),
-            device = %previous,
-            "Failed to open the selected playback device; going back to the previous one"
-        );
-        self.config.device = previous;
-        self.open(format)
+    fn current_device(&self) -> &DeviceSelector {
+        self.stream
+            .as_ref()
+            .and_then(|stream| stream.shared.opened_device.get())
+            .unwrap_or(&self.config.device)
     }
 
     fn open(&mut self, format: &AudioFormat) -> RdpsndNativeResult<()> {
@@ -408,6 +422,7 @@ impl RdpsndBackend {
             let shared = Arc::clone(&shared);
             let volume = Arc::clone(&self.volume);
             let selector = self.config.device.clone();
+            let previous = self.previous_device.clone();
             let config = StreamConfig {
                 channels: format.n_channels,
                 sample_rate,
@@ -415,14 +430,14 @@ impl RdpsndBackend {
             };
             thread::Builder::new()
                 .name("rdpsnd-playback".to_owned())
-                .spawn(move || run_stream(&selector, &config, playout, &shared, &volume))
+                .spawn(move || run_stream(&selector, previous.as_ref(), &config, playout, &shared, &volume))
                 .map_err(|e| {
                     RdpsndNativeError::new("spawning the playback thread", RdpsndNativeErrorKind::StreamBuild)
                         .with_source(e)
                 })?
         };
 
-        debug!(?format, latency = ?self.config.latency, "Opened playback stream");
+        debug!(?format, latency = ?self.config.latency, "Queued playback stream");
         self.stream = Some(ActiveStream {
             format: format.clone(),
             decoder,
@@ -524,7 +539,7 @@ impl RdpsndClientHandler for RdpsndBackend {
         // Windows lists its formats from most to least preferred and then picks among the client's
         // according to the quality mode and the measured bandwidth, so every format the device can
         // play is advertised, in the server's order.
-        let configs = device_configs(&self.config.device);
+        let configs = device_configs(self.current_device());
         let decodable: Vec<AudioFormat> = server_formats
             .iter()
             .filter(|format| Decoder::supports(format))
@@ -560,7 +575,7 @@ impl RdpsndClientHandler for RdpsndBackend {
         }
 
         if self.stream.is_none() {
-            if let Err(e) = self.open_or_fall_back(format) {
+            if let Err(e) = self.open(format) {
                 // Soft-fail: the next wave block retries.
                 error!(error = %e.report().with_locations(), "Failed to open the playback stream");
                 return;
@@ -615,6 +630,10 @@ impl RdpsndClientHandler for RdpsndBackend {
             if let Err(error) = stream.thread.join() {
                 error!(?error, "Failed to join the playback thread");
             }
+            if let Some(opened) = stream.shared.opened_device.get() {
+                self.config.device = opened.clone();
+                self.previous_device = None;
+            }
         }
     }
 }
@@ -622,6 +641,7 @@ impl RdpsndClientHandler for RdpsndBackend {
 /// Body of the stream thread: keeps a CPAL stream open on the selected device until `ended`.
 fn run_stream(
     selector: &DeviceSelector,
+    previous: Option<&DeviceSelector>,
     config: &StreamConfig,
     playout: Playout,
     shared: &Arc<StreamShared>,
@@ -635,18 +655,15 @@ fn run_stream(
         // A failed stream reports errors until it is dropped, and each sets the flag again, which would reopen the next
         // stream at once.
         shared.device_lost.store(false, Ordering::Relaxed);
-        let Some(device) = device::open_device(selector, Direction::Output) else {
-            if !reported_failure {
-                warn!(device = %selector, "Audio output device not found; retrying");
-                reported_failure = true;
-            }
-            thread::park_timeout(device::DEVICE_RETRY_INTERVAL);
-            continue;
-        };
-        let device_id = device::device_id(&device);
-
-        let stream = match build_stream(&device, config, &playout, shared, volume) {
-            Ok(stream) => stream,
+        let opened = open_playback_device(&shared.opened_device, selector, previous, |target| {
+            let device = device::open_device(target, Direction::Output).ok_or_else(|| {
+                RdpsndNativeError::new("audio output device not found", RdpsndNativeErrorKind::AudioDevice)
+            })?;
+            let stream = build_stream(&device, config, &playout, shared, volume)?;
+            Ok((device, stream))
+        });
+        let (active, (device, stream)) = match opened {
+            Ok(opened) => opened,
             Err(e) => {
                 if !reported_failure {
                     warn!(error = %e.report().with_locations(), "Failed to open the audio output device; retrying");
@@ -657,6 +674,7 @@ fn run_stream(
             }
         };
         reported_failure = false;
+        let device_id = device::device_id(&device);
         info!(device = ?device_id, "Playing audio");
 
         #[cfg(windows)]
@@ -691,7 +709,7 @@ fn run_stream(
 
         let (mut skipped_frames, mut underruns) = (0, 0);
         device::watch_device(
-            selector,
+            active,
             Direction::Output,
             device_id.as_deref(),
             &shared.ended,
