@@ -214,6 +214,18 @@ impl Sequence for ConnectionActivationSequence {
                     return Ok(Written::Nothing);
                 }
 
+                // A server can report progress with a Server Status Info PDU before it sends the Demand Active PDU,
+                // for example while it starts the virtual machine that will host the session.
+                if let rdp::headers::ShareControlPdu::Data(rdp::headers::ShareDataHeader {
+                    share_data_pdu: rdp::headers::ShareDataPdu::StatusInfoPdu(data),
+                    ..
+                }) = &share_control_ctx.pdu
+                {
+                    crate::connection_finalization::log_server_status(data);
+                    self.state = ConnectionActivationState::CapabilitiesExchange;
+                    return Ok(Written::Nothing);
+                }
+
                 let capability_sets = if let rdp::headers::ShareControlPdu::ServerDemandActive(server_demand_active) =
                     share_control_ctx.pdu
                 {

@@ -2,8 +2,8 @@ use std::borrow::Cow;
 
 use ironrdp_connector::connection_activation::{ConnectionActivationSequence, ConnectionActivationState};
 use ironrdp_connector::{
-    ClientConnector, ClientConnectorState, ConnectionOutcome, Credentials, DesktopSize, MultitransportResult,
-    Sequence as _, Written,
+    ClientConnector, ClientConnectorState, ConnectionFinalizationSequence, ConnectionFinalizationState,
+    ConnectionOutcome, Credentials, DesktopSize, MultitransportResult, Sequence as _, Written,
 };
 use ironrdp_core::{WriteBuf, decode, encode_vec};
 use ironrdp_pdu::gcc;
@@ -91,9 +91,14 @@ fn test_config() -> ironrdp_connector::Config {
 
 /// Encode a ShareControlPdu as a server-to-client SendDataIndication frame.
 fn encode_server_share_control(pdu: ShareControlPdu) -> Vec<u8> {
+    encode_server_share_control_from(pdu, USER_CHANNEL_ID)
+}
+
+/// Encode a ShareControlPdu as a server-to-client SendDataIndication frame with the given pduSource.
+fn encode_server_share_control_from(pdu: ShareControlPdu, pdu_source: u16) -> Vec<u8> {
     let share_control_header = ShareControlHeader {
         share_control_pdu: pdu,
-        pdu_source: USER_CHANNEL_ID,
+        pdu_source,
         share_id: SHARE_ID,
     };
 
@@ -284,6 +289,67 @@ fn set_error_info_during_capabilities_exchange_surfaces_the_disconnect_reason() 
         !message.contains("unexpected Share Control PDU"),
         "the disconnect reason must not be masked by the generic unexpected-PDU error, got: {message}"
     );
+}
+
+/// A Server Status Info PDU frame, whose pduSource the server sets to zero ([MS-RDPBCGR] 2.2.5.2).
+fn status_info_frame(data: Vec<u8>) -> Vec<u8> {
+    let pdu = ShareControlPdu::Data(ShareDataHeader {
+        share_data_pdu: ShareDataPdu::StatusInfoPdu(data),
+        stream_priority: StreamPriority::Medium,
+        compression_flags: CompressionFlags::empty(),
+        compression_type: CompressionType::K8,
+    });
+    encode_server_share_control_from(pdu, 0)
+}
+
+// oracle: spec MS-RDPBCGR 2.2.5.2 "Server Status Info PDU" (sent to clients that set RNS_UD_CS_SUPPORT_STATUSINFO_PDU)
+// and reference FreeRDP/FreeRDP@16a7c2ec2fd0 libfreerdp/core/connection.c rdp_client_connect_demand_active, which
+// handles a data PDU received before the Demand Active PDU and keeps waiting for it.
+#[rstest]
+#[case::vm_starting(0x0503u32.to_le_bytes().to_vec())]
+#[case::unknown_code(0xDEAD_BEEFu32.to_le_bytes().to_vec())]
+#[case::truncated(vec![0x03, 0x05])]
+fn status_info_during_capabilities_exchange_is_skipped(#[case] data: Vec<u8>) {
+    let config = test_config();
+    let mut seq = ConnectionActivationSequence::new(config, IO_CHANNEL_ID, USER_CHANNEL_ID);
+    let mut output = WriteBuf::new();
+
+    let written = seq.step(&status_info_frame(data), None, &mut output).unwrap();
+    assert_eq!(written, Written::Nothing);
+    assert!(matches!(
+        seq.connection_activation_state(),
+        ConnectionActivationState::CapabilitiesExchange
+    ));
+
+    let demand_active_frame =
+        encode_server_share_control(ShareControlPdu::ServerDemandActive(SERVER_DEMAND_ACTIVE.clone()));
+    let written = seq.step(&demand_active_frame, None, &mut output).unwrap();
+    assert!(
+        written != Written::Nothing,
+        "the client answers the Demand Active PDU that follows"
+    );
+    assert!(matches!(
+        seq.connection_activation_state(),
+        ConnectionActivationState::ConnectionFinalization { .. }
+    ));
+}
+
+// oracle: spec MS-RDPBCGR 2.2.5.2 "Server Status Info PDU" and reference FreeRDP/FreeRDP@16a7c2ec2fd0
+// libfreerdp/core/rdp.c rdp_recv_data_pdu, which accepts the PDU while the client waits for the Font Map PDU.
+#[test]
+fn status_info_during_connection_finalization_is_skipped() {
+    let mut finalization = ConnectionFinalizationSequence::new(IO_CHANNEL_ID, USER_CHANNEL_ID, SHARE_ID);
+    finalization.state = ConnectionFinalizationState::WaitForResponse;
+    let mut output = WriteBuf::new();
+
+    let frame = status_info_frame(0x0403u32.to_le_bytes().to_vec());
+    let written = finalization.step(&frame, None, &mut output).unwrap();
+
+    assert_eq!(written, Written::Nothing);
+    assert!(matches!(
+        finalization.state,
+        ConnectionFinalizationState::WaitForResponse
+    ));
 }
 
 #[test]
