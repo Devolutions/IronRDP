@@ -212,12 +212,6 @@ impl Config {
         self.certificate_validation_callback.as_ref()
     }
 
-    /// The Remote Assistance invitation this connection answers as the expert, if any.
-    #[cfg(feature = "remote-assistance")]
-    pub fn remote_assistance(&self) -> Option<&crate::assistance::RemoteAssistance> {
-        self.remote_assistance.as_ref()
-    }
-
     #[cfg(feature = "vmconnect")]
     /// Hyper-V VM ID for a vmconnect session, if any.
     pub fn vm_id(&self) -> Option<&str> {
@@ -352,12 +346,10 @@ impl Config {
 impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("Config");
-        // The alternate shell and working directory carry the Remote Assistance password and the help session ID
-        // ([MS-RA] 2.2.7.2).
+        // The working directory carries the help session ID of a Remote Assistance invitation ([MS-RA] 2.2.7.2).
         #[cfg(feature = "remote-assistance")]
         let redacted = self.remote_assistance.is_some().then(|| {
             let mut connector = self.connector.clone();
-            connector.alternate_shell = "<redacted>".to_owned();
             connector.work_dir = "<redacted>".to_owned();
             connector
         });
@@ -1465,8 +1457,8 @@ impl ConfigBuilder {
     /// Call it after any of those settings, which it overrides.
     /// Explicit credentials are dropped, and their user name is kept only when the invitation names none.
     ///
-    /// The alternate shell and working directory can carry the Remote Assistance password and the help session ID
-    /// ([MS-RA] 2.2.7.2), so they are left out of the [`PropertySet`], which `.rdp` exports are written from.
+    /// The working directory carries the help session ID ([MS-RA] 2.2.7.2), so it is left out of the
+    /// [`PropertySet`], which `.rdp` exports are written from.
     ///
     /// [MS-RA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-ra/
     #[cfg(feature = "remote-assistance")]
@@ -1491,9 +1483,8 @@ impl ConfigBuilder {
         if let Some(username) = assistance.username().or(credentials_username) {
             builder = builder.with_username(username);
         }
-        builder.properties.clear_alternate_shell();
+        let mut builder = builder.with_alternate_shell(crate::assistance::RemoteAssistance::ALTERNATE_SHELL);
         builder.properties.clear_shell_working_directory();
-        builder.alternate_shell = Some(assistance.alternate_shell());
         builder.work_dir = Some(assistance.session_id().to_owned());
         builder.remote_assistance = Some(assistance);
         builder

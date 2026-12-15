@@ -162,6 +162,16 @@ pub fn __test_ordered_input_channel() -> (
     rdp::__test_ordered_input_channel()
 }
 
+/// Opens the TCP connection to a Remote Assistance novice as the client does, racing `addresses`.
+#[cfg(all(feature = "__test", feature = "remote-assistance"))]
+#[doc(hidden)]
+pub async fn __test_connect_remote_assistance(
+    addresses: &[assistance::MachineAddress],
+    attempt_timeout: Option<core::time::Duration>,
+) -> ironrdp_connector::ConnectorResult<tokio::net::TcpStream> {
+    rdp::__test_connect_remote_assistance(addresses, attempt_timeout).await
+}
+
 /// Sends a Remote Assistance control request as the active session does and returns the stage outputs.
 #[cfg(all(feature = "__test", feature = "remote-assistance"))]
 #[doc(hidden)]

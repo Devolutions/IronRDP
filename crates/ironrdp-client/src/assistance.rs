@@ -3,10 +3,10 @@
 //! A [`RemoteAssistance`] built from the novice's invitation ([MS-RAI]) changes how the client connects, as FreeRDP's
 //! `/assistance` option does:
 //!
-//! - the client tries the novice's addresses from the invitation in the order listed;
+//! - the client tries all of the novice's addresses from the invitation at once and keeps the first connection;
 //! - it uses TLS without CredSSP, since the novice's listener accepts no network logon;
-//! - the Client Info PDU carries the novice's user name, `*` as the password, `*` as the alternate shell when the
-//!   invitation has a PassStub (the password otherwise), and the help session ID as the working directory;
+//! - the Client Info PDU carries the novice's user name, `*` as the password and the alternate shell, and the help
+//!   session ID as the working directory;
 //! - the `remdesk` channel proves to the novice that the expert holds the invitation ([MS-RA]);
 //! - the `encomsp` channel reports what the novice shares and carries control requests ([MS-RDPEMC]).
 //!
@@ -40,8 +40,7 @@ const DEFAULT_EXPERT_NAME: &str = "Expert";
 #[derive(Clone)]
 pub struct RemoteAssistance {
     invitation: Invitation,
-    password: String,
-    expert_name: String,
+    remdesk: RemdeskClientConfig,
     request_control: bool,
 }
 
@@ -55,13 +54,11 @@ impl RemoteAssistance {
             !invitation.addresses.is_empty(),
             "the Remote Assistance invitation lists no address of the novice's machine"
         );
-        // Fail now rather than when the remdesk channel is built.
-        RemdeskClientConfig::from_invitation(&invitation, &password, DEFAULT_EXPERT_NAME.to_owned())
+        let remdesk = RemdeskClientConfig::from_invitation(&invitation, &password, DEFAULT_EXPERT_NAME.to_owned())
             .map_err(|error| anyhow::anyhow!("unusable Remote Assistance invitation: {error}"))?;
         Ok(Self {
             invitation,
-            password,
-            expert_name: DEFAULT_EXPERT_NAME.to_owned(),
+            remdesk,
             request_control: false,
         })
     }
@@ -76,13 +73,6 @@ impl RemoteAssistance {
         Self::new(invitation, password)
     }
 
-    /// Sets the name shown to the novice, `Expert` by default.
-    #[must_use]
-    pub fn with_expert_name(mut self, name: impl Into<String>) -> Self {
-        self.expert_name = name.into();
-        self
-    }
-
     /// Asks for control of the shared desktop as soon as the novice lets this expert view it.
     ///
     /// Like FreeRDP's `/remote-assist-request-control`, the request is made once per connection.
@@ -92,19 +82,7 @@ impl RemoteAssistance {
         self
     }
 
-    pub fn invitation(&self) -> &Invitation {
-        &self.invitation
-    }
-
-    pub fn expert_name(&self) -> &str {
-        &self.expert_name
-    }
-
-    pub fn request_control(&self) -> bool {
-        self.request_control
-    }
-
-    /// The addresses of the novice's machine, in the order the client tries them.
+    /// The addresses of the novice's machine, which the client tries all at once.
     pub fn addresses(&self) -> &[MachineAddress] {
         &self.invitation.addresses
     }
@@ -116,24 +94,17 @@ impl RemoteAssistance {
 
     /// The alternate shell the Client Info PDU carries.
     ///
-    /// FreeRDP sends `*` when the invitation has a PassStub, which the remdesk channel then proves knowledge of, and
-    /// the invitation password otherwise.
-    pub(crate) fn alternate_shell(&self) -> String {
-        if self.invitation.pass_stub.is_some() {
-            "*".to_owned()
-        } else {
-            self.password.clone()
-        }
-    }
+    /// [MS-RA] 2.2.7.2 puts the password there for a password-protected invitation, but FreeRDP's
+    /// `rdp_write_info_packet` sends `*` whenever the invitation has a PassStub, and the remdesk channel proves
+    /// knowledge of the password instead.
+    /// [`RemoteAssistance::new`] accepts only invitations with a PassStub, so the client always sends `*`.
+    ///
+    /// [MS-RA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-ra/
+    pub(crate) const ALTERNATE_SHELL: &str = "*";
 
     /// The working directory the Client Info PDU carries: the help session ID.
     pub(crate) fn session_id(&self) -> &str {
         &self.invitation.ra_session_id
-    }
-
-    fn remdesk_config(&self) -> RemdeskClientConfig {
-        RemdeskClientConfig::from_invitation(&self.invitation, &self.password, self.expert_name.clone())
-            .expect("INVARIANT: `RemoteAssistance::new` checked that the invitation builds a remdesk configuration")
     }
 
     #[cfg(feature = "__test")]
@@ -153,7 +124,7 @@ impl RemoteAssistance {
         input_sender: &RdpInputSender,
     ) -> (RemdeskClient, EncomspClient) {
         let remdesk = RemdeskClient::new(
-            self.remdesk_config(),
+            self.remdesk.clone(),
             Box::new(RemdeskEvents {
                 output_event_sender: output_event_sender.clone(),
             }),
@@ -169,10 +140,10 @@ impl RemoteAssistance {
 
 impl fmt::Debug for RemoteAssistance {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // The password is a secret, and `Invitation`'s own `Debug` already hides the tickets and the PassStub.
+        // The remdesk configuration carries the encrypted PassStub, and `Invitation`'s own `Debug` already hides the
+        // tickets and the PassStub.
         f.debug_struct("RemoteAssistance")
             .field("invitation", &self.invitation)
-            .field("expert_name", &self.expert_name)
             .field("request_control", &self.request_control)
             .finish_non_exhaustive()
     }

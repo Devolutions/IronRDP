@@ -3572,12 +3572,7 @@ async fn tcp_connect_destination(config: &Config) -> ConnectorResult<TcpStream> 
 
     let mut last_error = None;
     for host in hosts {
-        // Bracket IPv6 literals so the host and port stay separable.
-        let address = if host.contains(':') && !host.starts_with('[') {
-            format!("[{host}]:{port}")
-        } else {
-            format!("{host}:{port}")
-        };
+        let address = socket_address(host, port);
         match connect_tcp(&address, config.tcp_connect_attempt_timeout).await {
             Ok(stream) => {
                 debug!(%host, port, "Connected to the redirection target");
@@ -3593,6 +3588,15 @@ async fn tcp_connect_destination(config: &Config) -> ConnectorResult<TcpStream> 
     Err(ironrdp_connector::custom_err!("TCP connect", error))
 }
 
+/// Joins `host` and `port`, bracketing an IPv6 literal so the host and port stay separable.
+fn socket_address(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 /// Opens the TCP connection to a Remote Assistance novice.
 ///
 /// An invitation lists every address of the novice's machine, many of which the expert cannot reach, such as
@@ -3605,12 +3609,7 @@ async fn connect_remote_assistance(
 ) -> ConnectorResult<TcpStream> {
     let mut attempts = tokio::task::JoinSet::new();
     for address in addresses {
-        // Bracket IPv6 literals so the host and port stay separable.
-        let target = if address.host.contains(':') && !address.host.starts_with('[') {
-            format!("[{}]:{}", address.host, address.port)
-        } else {
-            format!("{}:{}", address.host, address.port)
-        };
+        let target = socket_address(&address.host, address.port);
         attempts.spawn(async move {
             let result = connect_tcp(&target, attempt_timeout).await;
             (target, result)
@@ -6961,6 +6960,14 @@ fn test_build_connector(
 pub(crate) fn __test_ordered_input_channel() -> (RdpInputSender, mpsc::UnboundedReceiver<RdpInputEvent>) {
     let (sender, _, ordered, _, _) = RdpInputSender::channel_with_close_signal(1);
     (sender, ordered)
+}
+
+#[cfg(all(feature = "__test", feature = "remote-assistance"))]
+pub(crate) async fn __test_connect_remote_assistance(
+    addresses: &[crate::assistance::MachineAddress],
+    attempt_timeout: Option<Duration>,
+) -> ConnectorResult<TcpStream> {
+    connect_remote_assistance(addresses, attempt_timeout).await
 }
 
 #[cfg(all(feature = "__test", feature = "remote-assistance"))]

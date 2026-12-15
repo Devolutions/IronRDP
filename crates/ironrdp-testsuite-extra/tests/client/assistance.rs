@@ -1,5 +1,7 @@
 //! Windows Remote Assistance with the client as the expert.
 
+use core::time::Duration;
+
 use ironrdp::session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
 use ironrdp_assistance::encomsp::client::EncomspClient;
 use ironrdp_assistance::encomsp::pdu::{
@@ -7,11 +9,14 @@ use ironrdp_assistance::encomsp::pdu::{
     OrderBatch, ParticipantCreatedPdu, ParticipantFlags, UnicodeString,
 };
 use ironrdp_assistance::remdesk::RemdeskClient;
-use ironrdp_client::assistance::{RemoteAssistance, RemoteAssistanceEvent};
+use ironrdp_client::assistance::{MachineAddress, RemoteAssistance, RemoteAssistanceEvent};
 use ironrdp_client::config::{Config, ConfigBuilder, Destination};
 use ironrdp_client::output_channel::{OutputEventReceiver, OutputEventSender, output_channel};
 use ironrdp_client::rdp::{RdpInputEvent, RdpOutputEvent};
-use ironrdp_client::{__test_build_connector, __test_ordered_input_channel, __test_remote_assistance_control};
+use ironrdp_client::{
+    __test_build_connector, __test_connect_remote_assistance, __test_ordered_input_channel,
+    __test_remote_assistance_control,
+};
 use ironrdp_connector::Credentials;
 use ironrdp_core::encode_vec;
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
@@ -77,10 +82,11 @@ fn participant_orders(flags: ParticipantFlags) -> Vec<u8> {
     encode_vec(&OrderBatch { orders: vec![order] }).expect("encode orders")
 }
 
-// oracle: reference FreeRDP/FreeRDP@16a7c2ec2fd0 libfreerdp/common/assistance.c
-// freerdp_assistance_populate_settings_from_assistance_file (the first address and port, the novice's user name),
-// client/common/cmdline.c (NLA off in Remote Assistance mode) and libfreerdp/core/info.c rdp_write_info_packet
-// (password "*", alternate shell "*" when the invitation has a PassStub, the help session ID as working directory).
+// oracle: reference FreeRDP/FreeRDP@16a7c2ec2fd0:libfreerdp/common/assistance.c
+// (freerdp_assistance_populate_settings_from_assistance_file: the first address and port, the novice's user name)
+// oracle: reference FreeRDP/FreeRDP@16a7c2ec2fd0:client/common/cmdline.c (NLA off in Remote Assistance mode)
+// oracle: reference FreeRDP/FreeRDP@16a7c2ec2fd0:libfreerdp/core/info.c (rdp_write_info_packet: password "*",
+// alternate shell "*" when the invitation has a PassStub, the help session ID as working directory)
 #[test]
 fn the_connection_answers_the_invitation() {
     let config = config(Some(assistance()));
@@ -98,8 +104,8 @@ fn the_connection_answers_the_invitation() {
     assert_eq!(connector.work_dir, SESSION_ID);
 }
 
-// oracle: spec MS-RA 2.2.7.2 "Client Info PDU" (the Password field MUST be "*"); explicit credentials set before the
-// invitation must not reach the novice
+// oracle: spec MS-RA §2.2.7.2 (the Password field of the Client Info PDU MUST be "*", so explicit credentials set
+// before the invitation must not reach the novice)
 #[test]
 fn explicit_credentials_give_way_to_the_invitation() {
     let config = builder()
@@ -118,7 +124,7 @@ fn explicit_credentials_give_way_to_the_invitation() {
     assert_eq!(password, "*");
 }
 
-// oracle: spec MS-RA 2.2.7.2 "Client Info PDU" (UserName is the one the expert provides when the invitation names none)
+// oracle: spec MS-RA §2.2.7.2 (UserName is the one the expert provides when the invitation names none)
 #[test]
 fn the_explicit_user_name_is_kept_when_the_invitation_names_none() {
     let invitation = INVITATION.replace("USERNAME=\"Administrator\" ", "");
@@ -140,8 +146,7 @@ fn the_explicit_user_name_is_kept_when_the_invitation_names_none() {
     assert_eq!(password, "*");
 }
 
-// oracle: spec MS-RA 2.2.7.2 "Client Info PDU" (WorkingDir carries the help session ID), which RemoteApp mode would
-// leave empty
+// oracle: spec MS-RA §2.2.7.2 (WorkingDir carries the help session ID, which RemoteApp mode would leave empty)
 #[test]
 fn remote_app_mode_is_turned_off() {
     let config = builder()
@@ -157,15 +162,14 @@ fn remote_app_mode_is_turned_off() {
     assert_eq!(connector.work_dir, SESSION_ID);
 }
 
-// oracle: spec MS-RA 2.2.7.2 "Client Info PDU" (WorkingDir is the help session ID and AlternateShell can be the
-// password, both secrets); mutant guard against exporting them or printing them in debug output
+// oracle: mutant guard against exporting the help session ID, which MS-RA §2.2.7.2 puts in WorkingDir, or printing it
+// in debug output
 #[test]
 fn the_help_session_id_stays_out_of_exports_and_debug_output() {
     let config = config(Some(assistance()));
 
     assert_eq!(config.connector().work_dir, SESSION_ID);
     assert_eq!(config.properties().get::<&str>("shell working directory"), None);
-    assert_eq!(config.properties().get::<&str>("alternate shell"), None);
     let debug = format!("{config:?}");
     assert!(
         !debug.contains(SESSION_ID),
@@ -173,8 +177,9 @@ fn the_help_session_id_stays_out_of_exports_and_debug_output() {
     );
 }
 
-// oracle: spec MS-RAI 2.2.1 "Connection String 1" (every address the novice lists) and reference
-// FreeRDP/FreeRDP@16a7c2ec2fd0 libfreerdp/core/tcp.c, which connects to all of them in Remote Assistance mode.
+// oracle: spec MS-RAI §2.2.1 (Remote Assistance Connection String 1 lists every address of the novice)
+// oracle: reference FreeRDP/FreeRDP@16a7c2ec2fd0:libfreerdp/core/tcp.c (freerdp_tcp_connect_multi connects to all of
+// them in Remote Assistance mode)
 #[test]
 fn every_address_of_the_invitation_is_kept() {
     let assistance = assistance();
@@ -187,8 +192,8 @@ fn every_address_of_the_invitation_is_kept() {
     assert_eq!(addresses, [("10.0.3.105", 3389), ("winxpsp3.contoso3.com", 3389)]);
 }
 
-// oracle: spec MS-RA 2.1 "Transport" (the remdesk static virtual channel) and MS-RDPEMC 2.1 "Transport" (the encomsp
-// static virtual channel), registered only for a Remote Assistance connection.
+// oracle: spec MS-RA §2.1 (the remdesk static virtual channel), registered only for a Remote Assistance connection
+// oracle: spec MS-RDPEMC §2.1 (the encomsp static virtual channel)
 #[rstest]
 #[case::remote_assistance(Some(assistance()), true)]
 #[case::other_connection(None, false)]
@@ -208,9 +213,9 @@ fn connector_registers_the_assistance_channels_only_for_remote_assistance(
     );
 }
 
-// oracle: spec MS-RDPEMC 3.1.5.2.1 "OD_PARTICIPANT_CREATED" (the order describing this participant carries its
-// permissions) and reference FreeRDP/FreeRDP@16a7c2ec2fd0 client/common/client.c
-// client_encomsp_participant_created, which requests control once when the expert may view but not interact.
+// oracle: spec MS-RDPEMC §3.2.5.2.1 (the Participant-Created PDU describing this participant carries its permissions)
+// oracle: reference FreeRDP/FreeRDP@16a7c2ec2fd0:client/common/client.c (client_encomsp_participant_created requests
+// control once when the expert may view but not interact)
 #[tokio::test]
 async fn control_is_requested_once_when_the_novice_lets_the_expert_view() {
     let (output_sender, mut output_receiver) = output_channel(4);
@@ -259,8 +264,8 @@ async fn control_is_not_requested_unless_needed(#[case] request_control: bool, #
     assert!(ordered_events.try_recv().is_err());
 }
 
-// oracle: spec MS-RDPEMC 3.1.5.2.3 "OD_PARTICIPANT_CTRL_CHANGE_RESPONSE" (the sharing manager answers a control
-// level change request).
+// oracle: spec MS-RDPEMC §3.2.5.2.3 (the sharing manager answers a control level change request with
+// OD_PARTICIPANT_CTRL_CHANGE_RESPONSE)
 #[tokio::test]
 async fn the_answer_to_a_control_request_is_reported() {
     let (output_sender, mut output_receiver) = output_channel(4);
@@ -287,6 +292,45 @@ async fn the_answer_to_a_control_request_is_reported() {
 }
 
 /// The next deferred output event, when it is a Remote Assistance event.
+/// A port on the loopback interface that nothing listens on.
+fn closed_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+    listener.local_addr().expect("bound address").port()
+}
+
+fn loopback(port: u16) -> MachineAddress {
+    MachineAddress {
+        host: "127.0.0.1".to_owned(),
+        port,
+    }
+}
+
+// oracle: reference FreeRDP/FreeRDP@16a7c2ec2fd0:libfreerdp/core/tcp.c (freerdp_tcp_connect_multi connects to every
+// address at once in Remote Assistance mode and keeps the first connection that succeeds)
+#[tokio::test]
+async fn the_reachable_address_is_connected_whatever_its_place() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a loopback port");
+    let open = listener.local_addr().expect("bound address").port();
+    let addresses = [loopback(closed_port()), loopback(open), loopback(closed_port())];
+
+    let stream = __test_connect_remote_assistance(&addresses, Some(Duration::from_secs(10)))
+        .await
+        .expect("one address is reachable");
+    let (_accepted, peer) = listener.accept().await.expect("the client connected");
+    assert_eq!(stream.local_addr().expect("connected stream"), peer);
+}
+
+// oracle: mutant guard against reporting a connection when no address of the invitation is reachable
+#[tokio::test]
+async fn no_reachable_address_fails_the_connection() {
+    let addresses = [loopback(closed_port()), loopback(closed_port())];
+
+    let result = __test_connect_remote_assistance(&addresses, Some(Duration::from_secs(10))).await;
+    assert!(result.is_err());
+}
+
 async fn next_event(sender: &OutputEventSender, receiver: &mut OutputEventReceiver) -> Option<RemoteAssistanceEvent> {
     match next_deferred_event(sender, receiver).await {
         Some(RdpOutputEvent::RemoteAssistance(event)) => Some(event),
@@ -314,8 +358,8 @@ fn stage_with_encomsp() -> ActiveStage {
     .build()
 }
 
-// oracle: spec MS-RDPEMC 2.2.4.1 "OD_PARTICIPANT_CTRL_CHANGE" (REQUEST_VIEW and REQUEST_INTERACT to take control,
-// REQUEST_VIEW alone to give it back).
+// oracle: spec MS-RDPEMC §2.2.4.3 (OD_PARTICIPANT_CTRL_CHANGE: REQUEST_VIEW and REQUEST_INTERACT to take control,
+// REQUEST_VIEW alone to give it back)
 // The participant ID is 0 because the sharing manager has not assigned one yet.
 #[rstest]
 #[case::take_control(true, ControlLevelFlags::REQUEST_VIEW.union(ControlLevelFlags::REQUEST_INTERACT))]

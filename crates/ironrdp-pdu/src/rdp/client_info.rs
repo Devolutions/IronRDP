@@ -72,15 +72,15 @@ pub struct ClientInfo {
 
 impl fmt::Debug for ClientInfo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // NOTE: do not show the alternate shell and working directory, which carry the Remote Assistance password and
-        // the help session ID ([MS-RA] 2.2.7.2).
+        // NOTE: do not show the working directory, which carries the help session ID of a Remote Assistance connection
+        // ([MS-RA] 2.2.7.2), a secret this PDU cannot tell apart from an ordinary working directory.
         f.debug_struct("ClientInfo")
             .field("credentials", &self.credentials)
             .field("password_cookie", &self.password_cookie)
             .field("code_page", &self.code_page)
             .field("flags", &self.flags)
             .field("compression_type", &self.compression_type)
-            .field("alternate_shell_len", &self.alternate_shell.len())
+            .field("alternate_shell", &self.alternate_shell)
             .field("work_dir_len", &self.work_dir.len())
             .field("extra_info", &self.extra_info)
             .finish()
