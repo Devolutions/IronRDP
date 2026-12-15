@@ -290,8 +290,8 @@ fn composite_graphics_pipeline_follows_a_reset_then_paints_the_frame() {
     use ironrdp_dvc::DvcProcessor as _;
     use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
     use ironrdp_egfx::pdu::{
-        Color, CreateSurfacePdu, EndFramePdu, GfxPdu, MapSurfaceToOutputPdu, PixelFormat as GfxPixelFormat,
-        ResetGraphicsPdu, SolidFillPdu, StartFramePdu, Timestamp,
+        Codec1Type, Color, CreateSurfacePdu, EndFramePdu, GfxPdu, MapSurfaceToOutputPdu, PixelFormat as GfxPixelFormat,
+        ResetGraphicsPdu, SolidFillPdu, StartFramePdu, Timestamp, WireToSurface1Pdu,
     };
     use ironrdp_graphics::zgfx::wrap_uncompressed;
     use ironrdp_session::composite_graphics_pipeline;
@@ -362,13 +362,13 @@ fn composite_graphics_pipeline_follows_a_reset_then_paints_the_frame() {
     let again = composite_graphics_pipeline(&mut gfx, &mut image).expect("composite again");
     assert!(!again.reset && again.region.is_none(), "drained output came back");
 
-    // oracle: reference redraw a three-by-three square by hand in the previous image.
-    // Mapping the surface dirtied the whole first frame. This frame has
-    // padding between rows and no padding after the final pixel.
+    // oracle: reference paint red, green and blue rows at the bottom right.
+    // Mapping the surface dirtied the whole first frame.
+    // The second frame has padding between rows and none after the last pixel.
     let mut expected = image.data().to_vec();
-    for y in 29..32 {
+    for (y, color) in [(29, [255, 0, 0, 255]), (30, [0, 255, 0, 255]), (31, [0, 0, 255, 255])] {
         let start = (y * 64 + 61) * 4;
-        expected[start..start + 12].copy_from_slice(&[0xa1, 0xb2, 0xc3, 0xff].repeat(3));
+        expected[start..start + 12].copy_from_slice(&color.repeat(3));
     }
     for pdu in [
         GfxPdu::StartFrame(StartFramePdu {
@@ -380,20 +380,23 @@ fn composite_graphics_pipeline_follows_a_reset_then_paints_the_frame() {
             },
             frame_id: 2,
         }),
-        GfxPdu::SolidFill(SolidFillPdu {
+        GfxPdu::WireToSurface1(WireToSurface1Pdu {
             surface_id: 1,
-            fill_pixel: Color {
-                b: 0xc3,
-                g: 0xb2,
-                r: 0xa1,
-                xa: 0xff,
-            },
-            rectangles: vec![ExclusiveRectangle {
+            codec_id: Codec1Type::Uncompressed,
+            pixel_format: GfxPixelFormat::XRgb,
+            destination_rectangle: ExclusiveRectangle {
                 left: 61,
                 top: 29,
                 right: 64,
                 bottom: 32,
-            }],
+            },
+            // The wire carries each pixel in BGRX order.
+            bitmap_data: [
+                [0, 0, 255, 0].repeat(3),
+                [0, 255, 0, 0].repeat(3),
+                [255, 0, 0, 0].repeat(3),
+            ]
+            .concat(),
         }),
         GfxPdu::EndFrame(EndFramePdu { frame_id: 2 }),
     ] {
