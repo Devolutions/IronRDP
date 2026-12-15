@@ -2513,6 +2513,10 @@ mod tests {
         c.apply_bitmap(1, &rect(0, 0, 64, 32), &[0x42; 64 * 32 * 4]);
         c.end_frame();
         assert_eq!(c.allocated_bytes, MAX_COMPOSITOR_BYTES);
+        // A 64-byte cache store still cannot fit after giving up the descriptor.
+        // Refusing the store must leave the borrowed repaint intact.
+        c.surface_to_cache(1, 7, 123, &rect(0, 0, 4, 4));
+        assert!(c.cache.is_empty());
         let pixels = c.surfaces[&1].data.as_ptr();
         {
             let mut views = c.drain_output_views();
@@ -2711,6 +2715,23 @@ mod tests {
         });
         check(|c| c.map_surface_to_window(1, 7, (1, 1), (1, 1)));
         check(|c| c.create_surface(1, 1, 1, PixelFormat::XRgb));
+    }
+
+    // oracle: mutant accepting damage from a deleted surface when the replacement has none.
+    #[test]
+    fn a_refused_mapping_cannot_inherit_damage_from_the_deleted_surface() {
+        let mut c = Compositor::default();
+        c.reset(4, 2);
+        c.create_surface(1, 4, 1, PixelFormat::XRgb);
+        c.map_surface(1, 0, 0);
+        c.delete_surface(1);
+        c.create_surface(1, 2, 2, PixelFormat::XRgb);
+        // The pending 4x1 row is the only descriptor that fits.
+        assert!(c.reserve_for_surface(1, MAX_COMPOSITOR_BYTES - c.allocated_bytes));
+        c.map_surface(1, 0, 0);
+        c.end_frame();
+        assert!(c.drain_output_views().next().is_none());
+        assert_eq!(c.allocated_bytes, MAX_COMPOSITOR_BYTES - size_of::<DirtyRegion>());
     }
 
     // oracle: mutant projecting an old 16-byte row through the new eight-byte stride.
