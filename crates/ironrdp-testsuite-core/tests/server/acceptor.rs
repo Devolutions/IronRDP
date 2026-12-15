@@ -2970,11 +2970,16 @@ fn edit_ts_request(message: &mut Vec<u8>, edit: impl FnOnce(&mut TsRequest)) {
 /// Start of a bare NTLM NEGOTIATE: its Signature and a MessageType of 1 (MS-NLMP 2.2.1.1).
 const NTLM_NEGOTIATE_HEADER: &[u8] = b"NTLMSSP\0\x01\0\0\0";
 
+/// Start of an NTLM AUTHENTICATE: its Signature and a MessageType of 3 (MS-NLMP 2.2.1.3).
+const NTLM_AUTHENTICATE_HEADER: &[u8] = b"NTLMSSP\0\x03\0\0\0";
+
 /// A change to the client's messages, made before the server reads them.
 #[derive(Clone, Copy, Debug)]
 enum Alteration {
     None,
     NegotiateCutTo12Bytes,
+    /// Sets the MessageType of the NTLM AUTHENTICATE, bare or inside SPNEGO, to that of a NEGOTIATE.
+    AuthenticateRetypedAsNegotiate,
     PublicKeyProofEmpty,
     PublicKeyProofCutTo15Bytes,
     PublicKeyProofAltered,
@@ -2994,6 +2999,15 @@ impl Alteration {
                     .filter(|token| token.starts_with(NTLM_NEGOTIATE_HEADER))
                 {
                     token.truncate(12);
+                }
+            }
+            Self::AuthenticateRetypedAsNegotiate => {
+                if let Some(token) = request.nego_tokens.as_mut()
+                    && let Some(start) = token
+                        .windows(NTLM_AUTHENTICATE_HEADER.len())
+                        .position(|header| header == NTLM_AUTHENTICATE_HEADER)
+                {
+                    token[start + 8] = 1;
                 }
             }
             Self::PublicKeyProofEmpty => request.pub_key_auth.iter_mut().for_each(Vec::clear),
@@ -3104,18 +3118,35 @@ fn credssp_answers_every_failure_after_the_authenticate_alike(
 }
 
 /// A failure before the client's NTLM AUTHENTICATE keeps the answer it had before.
-#[test]
-fn credssp_answers_a_failure_before_the_authenticate_as_before() {
-    let Exchange::Refused { reply, error } =
-        hand_driven_credssp(Wrapping::Bare, "alice", "secret", Alteration::NegotiateCutTo12Bytes)
-    else {
+/// A token whose MessageType is not AUTHENTICATE is no AUTHENTICATE, bare or as the responseToken of a NegTokenResp.
+#[rstest::rstest]
+// oracle: reference Devolutions/sspi-rs@53467dabcd4c:src/ntlm/messages/server/negotiate.rs (read_header reads NegotiateFlags past the 12 bytes) and Devolutions/sspi-rs@53467dabcd4c:src/lib.rs (From<io::Error> gives InternalError)
+#[case::negotiate_cut_to_12_bytes(Wrapping::Bare, Alteration::NegotiateCutTo12Bytes, sspi::ErrorKind::InternalError)]
+// oracle: reference Devolutions/sspi-rs@53467dabcd4c:src/ntlm/messages/mod.rs (read_ntlm_header refuses an unexpected MessageType with InvalidToken)
+#[case::authenticate_retyped_as_negotiate(
+    Wrapping::Bare,
+    Alteration::AuthenticateRetypedAsNegotiate,
+    sspi::ErrorKind::InvalidToken
+)]
+// oracle: reference Devolutions/sspi-rs@53467dabcd4c:src/negotiate/server.rs (the responseToken goes to NTLM) and Devolutions/sspi-rs@53467dabcd4c:src/ntlm/messages/mod.rs (read_ntlm_header refuses an unexpected MessageType with InvalidToken)
+#[case::spnego_authenticate_retyped_as_negotiate(
+    Wrapping::Spnego,
+    Alteration::AuthenticateRetypedAsNegotiate,
+    sspi::ErrorKind::InvalidToken
+)]
+fn credssp_answers_a_failure_before_the_authenticate_as_before(
+    #[case] wrapping: Wrapping,
+    #[case] alteration: Alteration,
+    #[case] reason: sspi::ErrorKind,
+) {
+    let Exchange::Refused { reply, error } = hand_driven_credssp(wrapping, "alice", "secret", alteration) else {
         panic!("the logon should fail");
     };
 
-    // oracle: mutant a first message taken for the AUTHENTICATE.
+    // oracle: mutant a message other than the AUTHENTICATE taken for it.
     assert_ne!(reply, logon_failure_answer());
     // oracle: mutant a failure that loses the server's reason.
-    assert_eq!(sspi_error_kind(&error), Some(sspi::ErrorKind::InternalError));
+    assert_eq!(sspi_error_kind(&error), Some(reason));
 }
 
 /// The right password over either framing still logs on.
