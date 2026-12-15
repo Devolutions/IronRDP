@@ -119,7 +119,7 @@ class UploadRunner(e2e.Runner):
     def open_chooser(self, name):
         offset = len(self.log())
         self.click(640, e2e.CHROME_HEIGHT + 80)
-        self.wait_log("Page opened a file chooser drives=1 multiple=true", offset)
+        self.wait_log("File panel opened drives=1 mode=OpenMultiple", offset)
         self.expect(name, [(640, 790, "ffffff")])
 
     def run(self):
@@ -159,7 +159,7 @@ class UploadRunner(e2e.Runner):
         # oracle: the page reads the client's bytes under the client's names.
         if uploaded != expected:
             raise AssertionError("The page got {} instead of {}".format(uploaded, expected))
-        self.wait_log("Uploaded client files to a page files=2", offset)
+        self.wait_log("Uploaded what a page's chooser picked paths=2", offset)
         self.content("04-uploaded", [(60, 240, "22cc88"), (640, 600, "204080")])
         staged = sorted(path.name for path in (self.profile / "uploads").rglob("*") if path.is_file())
         if staged != ["big.bin", "hello upload.txt"]:

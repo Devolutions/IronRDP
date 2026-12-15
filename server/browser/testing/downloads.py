@@ -332,7 +332,7 @@ class DownloadRunner(e2e.Runner):
         offset = len(self.log())
         self.click(65, e2e.CHROME_HEIGHT + 516)
         # oracle: mutant offering the write-only download drive as an upload source.
-        self.wait_log("Page opened a file chooser drives=0", offset)
+        self.wait_log("File panel opened drives=0", offset)
         self.capture(name + "-panel")
         self.key(0x01)
         terminal = self.wait_log("File chooser cancelled", offset)
