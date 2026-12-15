@@ -6978,13 +6978,6 @@ pub async fn __test_active_session(
 }
 
 #[cfg(feature = "__test")]
-#[doc(hidden)]
-pub fn __test_input_priority() -> impl FnMut(&mpsc::Receiver<RdpInputEvent>) -> bool {
-    let mut priority = InputPriority::default();
-    move |input| priority.defer_read(input)
-}
-
-#[cfg(feature = "__test")]
 pub(crate) fn __test_check_target_certificate(config: &Config, certificate: &[u8]) -> ConnectorResult<()> {
     check_target_certificate(config, || Ok(certificate.to_vec()))
 }
