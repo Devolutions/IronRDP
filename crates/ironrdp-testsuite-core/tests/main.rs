@@ -35,6 +35,7 @@ mod rail;
 mod rail_dvc;
 mod rdcleanpath;
 mod rdpadrv;
+mod rdpaudio;
 mod rdpdr;
 mod rdpeai;
 mod rdpecam;

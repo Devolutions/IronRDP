@@ -100,6 +100,26 @@ impl RdpeaiCaptureBackend {
         self.stop_requested.clone()
     }
 
+    /// Captures from `device` from now on.
+    ///
+    /// Running capture restarts on the new device with the same format and keeps sending to the same sink.
+    pub fn select_device(&mut self, device: DeviceSelector) {
+        if self.config.device == device {
+            return;
+        }
+        debug!(%device, "Switching the audio input device");
+        self.config.device = device;
+        let Some(format) = self.open_capture_format.clone() else {
+            return;
+        };
+        if self.stream_handle.is_none() {
+            return;
+        }
+        if let Err(error) = self.start_stream(&format) {
+            warn!(%error, "Failed to restart capture on the selected device");
+        }
+    }
+
     /// Stop the worker thread without clearing an already-installed sink.
     fn stop_worker(&mut self) {
         if let Some(handle) = self.stream_handle.take() {

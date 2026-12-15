@@ -13,6 +13,8 @@ pub mod addins;
 pub mod assistance;
 #[cfg(feature = "sound")]
 pub mod audio;
+#[cfg(feature = "audio-endpoints")]
+pub mod audio_endpoints;
 #[cfg(all(feature = "gateway", feature = "entra-auth"))]
 pub mod avd;
 #[cfg(feature = "camera")]

@@ -333,6 +333,19 @@ impl RdpsndBackend {
         }
     }
 
+    /// Plays on `device` from now on.
+    ///
+    /// An open stream is closed and the next wave block reopens it on the new device, dropping the audio buffered for
+    /// the old one; the volume the server set carries over.
+    pub fn select_device(&mut self, device: DeviceSelector) {
+        if self.config.device == device {
+            return;
+        }
+        debug!(%device, "Switching the audio output device");
+        self.config.device = device;
+        self.close();
+    }
+
     fn open(&mut self, format: &AudioFormat) -> RdpsndNativeResult<()> {
         let decoder = Decoder::new(format)?;
         let channels = usize::from(format.n_channels);
