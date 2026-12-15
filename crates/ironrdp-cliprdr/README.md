@@ -10,6 +10,8 @@ This library includes:
 
 For concrete native clipboard backend implementations, see `ironrdp-cliprdr-native` crate.
 
+The same processor also runs on the `CLIPRDR_DVC` dynamic virtual channel through `ironrdp_dvc::SvcOverDvc`; [PROTOCOL.md](PROTOCOL.md) describes that channel.
+
 This crate is part of the [IronRDP] project.
 
 [IronRDP]: https://github.com/Devolutions/IronRDP

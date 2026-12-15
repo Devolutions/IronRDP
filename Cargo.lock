@@ -3165,6 +3165,7 @@ dependencies = [
  "ironrdp-gfxredir",
  "ironrdp-graphics",
  "ironrdp-pdu",
+ "ironrdp-rail",
  "ironrdp-rdpadrv",
  "ironrdp-rdpdr",
  "ironrdp-rdpear",
@@ -3305,8 +3306,10 @@ name = "ironrdp-rail"
 version = "0.3.1"
 dependencies = [
  "ironrdp-core 0.3.1",
+ "ironrdp-dvc",
  "ironrdp-pdu",
  "ironrdp-svc",
+ "tracing",
 ]
 
 [[package]]
@@ -3887,6 +3890,7 @@ dependencies = [
  "ironrdp-mstsgu",
  "ironrdp-pdu",
  "ironrdp-propertyset",
+ "ironrdp-rail",
  "ironrdp-rdpadrv",
  "ironrdp-rdpdr",
  "ironrdp-rdpdr-native",

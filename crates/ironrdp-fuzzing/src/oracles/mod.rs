@@ -272,6 +272,10 @@ pub fn pdu_decode(data: &[u8]) {
     let _ = decode::<ironrdp_w365::battery::BatteryPdu>(data);
     let _ = decode::<ironrdp_w365::power_request::PowerRequestPdu>(data);
     let _ = decode::<ironrdp_w365::screen_capture::ScreenCapturePdu>(data);
+    let _ = decode::<ironrdp_rail::dvc::CapsAdvertisePdu>(data);
+    let _ = decode::<ironrdp_rail::dvc::CapsConfirmPdu>(data);
+    let _ = decode::<ironrdp_rail::dvc::V2CapsAdvertisePdu>(data);
+    let _ = decode::<ironrdp_rail::dvc::V2CapsConfirmPdu>(data);
     let _ = decode::<ironrdp_rdpear::AuthRedirectionPdu>(data);
     let _ = decode::<ironrdp_rdpear::RemoteGuardInnerPacket<'_>>(data);
     let _ = decode::<ironrdp_rdpear::ndr::KerberosRequest>(data);
@@ -499,6 +503,12 @@ pub fn pdu_round_trip(data: &[u8]) {
     pdu_round_trip_one!(data, ironrdp_w365::battery::BatteryPdu);
     pdu_round_trip_one!(data, ironrdp_w365::power_request::PowerRequestPdu);
     pdu_round_trip_one!(data, ironrdp_w365::screen_capture::ScreenCapturePdu);
+
+    // RAIL over dynamic channels
+    pdu_round_trip_one!(data, ironrdp_rail::dvc::CapsAdvertisePdu);
+    pdu_round_trip_one!(data, ironrdp_rail::dvc::CapsConfirmPdu);
+    pdu_round_trip_one!(data, ironrdp_rail::dvc::V2CapsAdvertisePdu);
+    pdu_round_trip_one!(data, ironrdp_rail::dvc::V2CapsConfirmPdu);
 
     // RDPSND
     pdu_round_trip_one!(data, ironrdp_rdpsnd::pdu::ServerAudioOutputPdu<'_>);

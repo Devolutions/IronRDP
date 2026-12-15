@@ -157,6 +157,12 @@ pub struct RailClient {
     queued_pdus: VecDeque<QueuedRailPdu>,
     pending_executes: VecDeque<PendingExecute>,
     events: VecDeque<RailEvent>,
+    /// What the `Microsoft::Windows::RDS::RAIL` dynamic channel received, when the client listens for it.
+    #[cfg(feature = "dvc")]
+    dvc_events: Option<crate::dvc::client::RailDvcEvents>,
+    /// Whether the RAIL dynamic channel, rather than the static channel's handshake, completed initialization.
+    #[cfg(feature = "dvc")]
+    initialized_on_dynamic_channel: bool,
 }
 
 impl RailClient {
@@ -187,6 +193,10 @@ impl RailClient {
             queued_pdus: VecDeque::new(),
             pending_executes: VecDeque::new(),
             events: VecDeque::new(),
+            #[cfg(feature = "dvc")]
+            dvc_events: None,
+            #[cfg(feature = "dvc")]
+            initialized_on_dynamic_channel: false,
         }
     }
 
@@ -195,6 +205,73 @@ impl RailClient {
     pub fn with_client_status_flags(mut self, flags: u32) -> Self {
         self.client_status_flags = flags;
         self
+    }
+
+    /// Returns the RAIL Client Status flags advertised during initialization.
+    pub fn client_status_flags(&self) -> u32 {
+        self.client_status_flags
+    }
+
+    /// Receives what the `Microsoft::Windows::RDS::RAIL` dynamic channel delivers through `dvc_events`.
+    #[cfg(feature = "dvc")]
+    #[must_use]
+    pub fn with_dvc_events(mut self, dvc_events: crate::dvc::client::RailDvcEvents) -> Self {
+        self.dvc_events = Some(dvc_events);
+        self
+    }
+
+    /// Returns the queue that [`Self::with_dvc_events`] attached.
+    #[cfg(feature = "dvc")]
+    pub fn dvc_events(&self) -> Option<&crate::dvc::client::RailDvcEvents> {
+        self.dvc_events.as_ref()
+    }
+
+    /// Completes initialization on a RAIL dynamic channel whose server confirmed the capabilities.
+    ///
+    /// The confirmation takes the place of the server handshake, and the capability advertisement
+    /// already carried the client status flags, so the returned messages leave out the Handshake
+    /// and Client Status PDUs; they carry the system parameters and any released requests, to be
+    /// sent on the dynamic channel.
+    /// No HandshakeEx flags exist on that channel, so only the system parameters that need none are sent.
+    /// See [Capability confirmation].
+    ///
+    /// When the static channel's handshake already completed initialization, it stands, and nothing is returned:
+    /// initializing again would reset the session's RAIL state and fail with launches awaiting their results.
+    ///
+    /// [Capability confirmation]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-rail/PROTOCOL.md#capability-confirmation
+    #[cfg(feature = "dvc")]
+    pub fn establish_dynamic_channel(&mut self) -> PduResult<RailSvcMessages> {
+        if self.is_established() {
+            return Ok(Vec::new().into());
+        }
+        // UNTESTED: whether a server that confirms RAIL over the dynamic channel expects the
+        // extended system parameters that HandshakeEx flags unlock on the static channel.
+        Ok(self.finish_initialization(None, false)?.into())
+    }
+
+    /// Forgets an initialization the RAIL dynamic channel completed once that channel closed, so that requests
+    /// wait for the next one.
+    ///
+    /// Launches still awaiting their results never get them, so they are dropped.
+    /// An initialization from the static channel's handshake stands.
+    #[cfg(feature = "dvc")]
+    pub fn dynamic_channel_closed(&mut self) {
+        if !core::mem::take(&mut self.initialized_on_dynamic_channel) {
+            return;
+        }
+        self.state = RailState::WaitingForHandshake;
+        self.desktop_synchronized = false;
+        self.pending_executes.clear();
+    }
+
+    /// Processes a RAIL PDU received after initialization on a dynamic channel, or on the static channel.
+    ///
+    /// Returns the messages to send on the channel the PDU arrived on.
+    /// The dynamic channel carries the static channel's PDUs unchanged; see [RAIL PDUs].
+    ///
+    /// [RAIL PDUs]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-rail/PROTOCOL.md#rail-pdus
+    pub fn process_pdu(&mut self, pdu: RailPdu) -> PduResult<RailSvcMessages> {
+        Ok(self.process_rail_pdu(pdu)?.into())
     }
 
     /// Replaces the system parameters sent during initialization with the host's own.
@@ -337,15 +414,16 @@ impl RailClient {
         Ok(self.send_pdu(pdu)?.into())
     }
 
-    fn initialization_messages(&self) -> Vec<SvcMessage> {
-        let mut messages = vec![
-            Self::service_message(RailPdu::Handshake(HandshakePdu {
+    fn initialization_messages(&self, with_handshake: bool) -> Vec<SvcMessage> {
+        let mut messages = Vec::new();
+        if with_handshake {
+            messages.push(Self::service_message(RailPdu::Handshake(HandshakePdu {
                 build_number: self.build_number,
-            })),
-            Self::service_message(RailPdu::ClientStatus(ClientStatusPdu {
+            })));
+            messages.push(Self::service_message(RailPdu::ClientStatus(ClientStatusPdu {
                 flags: self.client_status_flags,
-            })),
-        ];
+            })));
+        }
         // Core RDP establishes the initial size; DisplayChange would restart Windows' desktop hook.
         messages.extend(self.desktop_system_parameter_messages(false));
         messages.extend(
@@ -457,7 +535,11 @@ impl RailClient {
             .count()
     }
 
-    fn finish_handshake(&mut self, handshake_ex_flags: Option<u32>) -> PduResult<Vec<SvcMessage>> {
+    fn finish_initialization(
+        &mut self,
+        handshake_ex_flags: Option<u32>,
+        with_handshake: bool,
+    ) -> PduResult<Vec<SvcMessage>> {
         if self.is_established() {
             if !self.pending_executes.is_empty() {
                 // RAIL has no request IDs, so a restart makes outstanding launch results ambiguous.
@@ -471,9 +553,14 @@ impl RailClient {
             self.desktop_synchronized = false;
         }
         self.state = RailState::Established;
+        // Only the static channel's initialization sends a Handshake.
+        #[cfg(feature = "dvc")]
+        {
+            self.initialized_on_dynamic_channel = !with_handshake;
+        }
         self.handshake_ex_flags = handshake_ex_flags.unwrap_or(0);
         let queued_execute_count = self.queued_execute_count();
-        let mut messages = self.initialization_messages();
+        let mut messages = self.initialization_messages(with_handshake);
         self.push_event(RailEvent::Handshake {
             handshake_ex_flags,
             initialization_message_count: messages.len(),
@@ -552,31 +639,8 @@ impl RailClient {
     fn resource_limit_error(description: &'static str) -> PduError {
         PduError::new("RAIL", PduErrorKind::Other { description })
     }
-}
 
-impl SvcClientProcessor for RailClient {}
-
-impl AsAny for RailClient {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
-        self
-    }
-}
-
-impl SvcProcessor for RailClient {
-    fn channel_name(&self) -> ChannelName {
-        Self::CHANNEL_NAME
-    }
-
-    fn channel_options(&self) -> ChannelOptions {
-        ChannelOptions::INITIALIZED | ChannelOptions::SHOW_PROTOCOL
-    }
-
-    fn process(&mut self, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
-        let pdu = decode::<RailPdu>(payload).map_err(|error| decode_err!(error))?;
+    fn process_rail_pdu(&mut self, pdu: RailPdu) -> PduResult<Vec<SvcMessage>> {
         if self.is_established() && !pdu.is_server_to_client() {
             return Err(PduError::new(
                 "RAIL",
@@ -587,8 +651,8 @@ impl SvcProcessor for RailClient {
         }
 
         match (self.state, pdu) {
-            (_, RailPdu::Handshake(HandshakePdu { .. })) => self.finish_handshake(None),
-            (_, RailPdu::HandshakeEx(HandshakeExPdu { flags, .. })) => self.finish_handshake(Some(flags)),
+            (_, RailPdu::Handshake(HandshakePdu { .. })) => self.finish_initialization(None, true),
+            (_, RailPdu::HandshakeEx(HandshakeExPdu { flags, .. })) => self.finish_initialization(Some(flags), true),
             (RailState::WaitingForHandshake, _) => Err(PduError::new(
                 "RAIL",
                 PduErrorKind::Other {
@@ -682,5 +746,32 @@ impl SvcProcessor for RailClient {
             }
             (RailState::Established, _) => Ok(Vec::new()),
         }
+    }
+}
+
+impl SvcClientProcessor for RailClient {}
+
+impl AsAny for RailClient {
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+        self
+    }
+}
+
+impl SvcProcessor for RailClient {
+    fn channel_name(&self) -> ChannelName {
+        Self::CHANNEL_NAME
+    }
+
+    fn channel_options(&self) -> ChannelOptions {
+        ChannelOptions::INITIALIZED | ChannelOptions::SHOW_PROTOCOL
+    }
+
+    fn process(&mut self, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
+        let pdu = decode::<RailPdu>(payload).map_err(|error| decode_err!(error))?;
+        self.process_rail_pdu(pdu)
     }
 }

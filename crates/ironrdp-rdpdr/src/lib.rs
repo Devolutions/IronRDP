@@ -105,6 +105,17 @@ impl_as_any!(Rdpdr);
 impl Rdpdr {
     pub const NAME: ChannelName = ChannelName::from_static(b"rdpdr\0\0\0");
 
+    /// Name of the dynamic virtual channel that carries the device redirection PDUs in place of the `rdpdr` static channel.
+    ///
+    /// Each DVC message carries one complete PDU, starting with its `RDPDR_HEADER`, so this processor runs on the channel
+    /// unchanged, for example through `ironrdp_dvc::SvcOverDvc`.
+    /// No capability announces the channel: the Windows App client omits the `rdpdr` static channel and listens on this one instead.
+    /// See [`PROTOCOL.md`] for the observed client behavior.
+    ///
+    /// [`PROTOCOL.md`]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-rdpdr/PROTOCOL.md
+    // UNTESTED: that a server opens this channel when the client network data lacks `rdpdr`, without other configuration.
+    pub const DVC_CHANNEL_NAME: &str = "RDPDR";
+
     /// Creates a new [`Rdpdr`].
     pub fn new(backend: Box<dyn RdpdrBackend>, computer_name: String) -> Self {
         Self {

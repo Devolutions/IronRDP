@@ -441,9 +441,31 @@ pub struct ChannelConfig {
     #[cfg(feature = "clipboard")]
     pub clipboard: ClipboardType,
 
+    /// Carry the clipboard on the `CLIPRDR_DVC` dynamic virtual channel instead of the `cliprdr` static channel.
+    ///
+    /// Off by default, like Windows App's `EnableClipboardDVC` property: when on, `cliprdr` is left out of the
+    /// client network data and the clipboard waits for the server to open the dynamic channel.
+    #[cfg(feature = "clipboard")]
+    pub clipboard_dvc: bool,
+
     /// Device-redirection (RDPDR) configuration.
     #[cfg(feature = "rdpdr")]
     pub rdpdr: RdpdrConfig,
+
+    /// Carry device redirection on the `RDPDR` dynamic virtual channel instead of the `rdpdr` static channel.
+    ///
+    /// Off by default, like Windows App's `EnableRdpDrDVC` property: when on, `rdpdr` is left out of the client
+    /// network data, and every opening of the dynamic channel starts a new device redirection session.
+    #[cfg(feature = "rdpdr")]
+    pub rdpdr_dvc: bool,
+
+    /// In RemoteApp sessions, also listen for the `Microsoft::Windows::RDS::RAIL` dynamic virtual channel, which
+    /// carries RAIL once the server opens it.
+    ///
+    /// Off by default. The `rail` static channel stays in the client network data, so a server that does not
+    /// open the dynamic channel keeps using it.
+    #[cfg(feature = "rail-dvc")]
+    pub rail_dvc: bool,
 
     /// Enable QOI bitmap codec.
     ///
@@ -584,8 +606,14 @@ impl Default for ChannelConfig {
             audio: crate::audio::AudioConfig::default(),
             #[cfg(feature = "clipboard")]
             clipboard: ClipboardType::Enable,
+            #[cfg(feature = "clipboard")]
+            clipboard_dvc: false,
             #[cfg(feature = "rdpdr")]
             rdpdr: RdpdrConfig::default(),
+            #[cfg(feature = "rdpdr")]
+            rdpdr_dvc: false,
+            #[cfg(feature = "rail-dvc")]
+            rail_dvc: false,
             #[cfg(feature = "qoi")]
             qoi: true,
             #[cfg(any(feature = "qoiz-zrip", feature = "qoiz-zstd"))]
@@ -2071,6 +2099,36 @@ impl ConfigBuilder {
     pub fn with_rdpdr(mut self, enabled: bool) -> Self {
         self.channels.rdpdr.enabled = enabled;
         self.properties.set_enable_rdpdr(enabled);
+        self
+    }
+
+    /// Carry the clipboard on the `CLIPRDR_DVC` dynamic channel instead of the `cliprdr` static channel.
+    ///
+    /// See [`ChannelConfig::clipboard_dvc`].
+    #[cfg(feature = "clipboard")]
+    #[must_use]
+    pub fn with_clipboard_dvc(mut self, enabled: bool) -> Self {
+        self.channels.clipboard_dvc = enabled;
+        self
+    }
+
+    /// Carry device redirection on the `RDPDR` dynamic channel instead of the `rdpdr` static channel.
+    ///
+    /// See [`ChannelConfig::rdpdr_dvc`].
+    #[cfg(feature = "rdpdr")]
+    #[must_use]
+    pub fn with_rdpdr_dvc(mut self, enabled: bool) -> Self {
+        self.channels.rdpdr_dvc = enabled;
+        self
+    }
+
+    /// Listen for the `Microsoft::Windows::RDS::RAIL` dynamic channel in RemoteApp sessions.
+    ///
+    /// See [`ChannelConfig::rail_dvc`].
+    #[cfg(feature = "rail-dvc")]
+    #[must_use]
+    pub fn with_rail_dvc(mut self, enabled: bool) -> Self {
+        self.channels.rail_dvc = enabled;
         self
     }
 

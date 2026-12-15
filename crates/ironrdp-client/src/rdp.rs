@@ -1449,13 +1449,18 @@ impl RdpClient {
         // Resolve the per-connection cliprdr factory reference once.  `Option<&dyn …>` is `Copy`,
         // so it can be threaded into every connect attempt across reconnects.
         #[cfg(feature = "clipboard")]
-        let cliprdr_factory: CliprdrFactoryRef<'_> = cliprdr_factory.as_deref();
+        let cliprdr_factory = cliprdr_factory.map(crate::svc_transport::SharedCliprdrFactory::new);
+        #[cfg(feature = "clipboard")]
+        let cliprdr_factory: CliprdrFactoryRef<'_> = cliprdr_factory.as_ref();
         #[cfg(not(feature = "clipboard"))]
         let cliprdr_factory: CliprdrFactoryRef<'_> = core::marker::PhantomData;
         #[cfg(feature = "rdpdr")]
-        let rdpdr_factory = self.rdpdr_backend_factory.take();
+        let rdpdr_factory = self
+            .rdpdr_backend_factory
+            .take()
+            .map(crate::svc_transport::SharedRdpdrFactory::new);
         #[cfg(feature = "rdpdr")]
-        let rdpdr_factory: RdpdrFactoryRef<'_> = rdpdr_factory.as_deref();
+        let rdpdr_factory: RdpdrFactoryRef<'_> = rdpdr_factory.as_ref();
         #[cfg(not(feature = "rdpdr"))]
         let rdpdr_factory: RdpdrFactoryRef<'_> = core::marker::PhantomData;
 
@@ -1814,7 +1819,7 @@ impl RdpClient {
                     (Some(input_keepalive), Some(fake_events)) => Some(input_keepalive.min(fake_events)),
                     (input_keepalive, fake_events) => input_keepalive.or(fake_events),
                 };
-            let outcome = active_session(
+            let outcome = Box::pin(active_session(
                 framed,
                 connection_result,
                 udp_tunnel,
@@ -1832,7 +1837,7 @@ impl RdpClient {
                 &self.input_event_sender.session_status,
                 #[cfg(feature = "telemetry")]
                 connection_started,
-            )
+            ))
             .await;
             // An iteration that ends the session, by terminating or failing, exits before the session loop delivers
             // the events dynamic channel handlers raised during it. A closed output channel leaves nobody to tell.
@@ -2178,11 +2183,11 @@ pub(crate) async fn __test_send_connect_time_network_characteristics(
 /// Collapses to a zero-sized placeholder when the `clipboard` feature is disabled, so the
 /// connect-helper signatures don't need `#[cfg]` on this parameter.
 #[cfg(feature = "clipboard")]
-pub(crate) type CliprdrFactoryRef<'a> = Option<&'a (dyn CliprdrBackendFactory + Send)>;
+pub(crate) type CliprdrFactoryRef<'a> = Option<&'a crate::svc_transport::SharedCliprdrFactory>;
 #[cfg(not(feature = "clipboard"))]
 pub(crate) type CliprdrFactoryRef<'a> = core::marker::PhantomData<&'a ()>;
 #[cfg(feature = "rdpdr")]
-pub(crate) type RdpdrFactoryRef<'a> = Option<&'a (dyn RdpdrBackendFactory + Send)>;
+pub(crate) type RdpdrFactoryRef<'a> = Option<&'a crate::svc_transport::SharedRdpdrFactory>;
 #[cfg(not(feature = "rdpdr"))]
 pub(crate) type RdpdrFactoryRef<'a> = core::marker::PhantomData<&'a ()>;
 
@@ -2335,8 +2340,8 @@ impl core::error::Error for RdpdrBackendBuildError {
 }
 
 #[cfg(feature = "rdpdr")]
-fn build_rdpdr_channel(
-    factory: RdpdrFactoryRef<'_>,
+fn build_rdpdr_channel<F: RdpdrBackendFactory + Send + ?Sized>(
+    factory: Option<&F>,
     config: &crate::config::RdpdrConfig,
     policy: RdpdrDevicePolicy,
 ) -> ConnectorResult<Option<ironrdp_rdpdr::Rdpdr>> {
@@ -2449,6 +2454,24 @@ fn build_rdpdr_channel(
     };
 
     Ok(Some(rdpdr_channel))
+}
+
+/// Builds the RDPDR processor for a later opening of the `RDPDR` dynamic channel, which starts a new session.
+///
+/// The connector built the first one and failed on any error, so an error here, such as a device
+/// that disappeared, leaves a processor without devices.
+#[cfg(feature = "rdpdr")]
+fn rebuild_rdpdr_channel(
+    factory: Option<&crate::svc_transport::SharedRdpdrFactory>,
+    config: &crate::config::RdpdrConfig,
+    policy: RdpdrDevicePolicy,
+) -> ironrdp_rdpdr::Rdpdr {
+    build_rdpdr_channel(factory, config, policy)
+        .unwrap_or_else(|error| {
+            warn!(%error, "Unable to rebuild the RDPDR channel; redirecting no devices");
+            None
+        })
+        .unwrap_or_else(|| ironrdp_rdpdr::Rdpdr::new(Box::new(ironrdp_rdpdr::NoopRdpdrBackend), "IronRDP".to_owned()))
 }
 
 #[cfg(any(feature = "sound", feature = "rdpdr"))]
@@ -3060,6 +3083,8 @@ fn build_connector(
                 .with_system_parameters(parameters)
                 .map_err(|error| ironrdp_connector::custom_err!("RAIL system parameters", error))?;
         }
+        #[cfg(feature = "rail-dvc")]
+        let rail_client = crate::rail_dvc::attach(&mut drdynvc, rail_client, &config.channels);
         Some(rail_client)
     } else {
         None
@@ -3165,14 +3190,43 @@ fn build_connector(
 
     #[cfg(feature = "rdpdr")]
     if let Some(rdpdr_channel) = rdpdr_channel {
-        connector = connector.with_static_channel(rdpdr_channel);
+        let rdpdr_channel = if config.channels.rdpdr_dvc {
+            let factory = rdpdr_factory.cloned();
+            let rdpdr_config = config.channels.rdpdr.clone();
+            crate::svc_transport::attach_over_dvc(
+                &mut connector,
+                ironrdp_rdpdr::Rdpdr::DVC_CHANNEL_NAME,
+                rdpdr_channel,
+                move || rebuild_rdpdr_channel(factory.as_ref(), &rdpdr_config, rdpdr_policy),
+            )
+            .err()
+        } else {
+            Some(rdpdr_channel)
+        };
+        if let Some(rdpdr_channel) = rdpdr_channel {
+            connector = connector.with_static_channel(rdpdr_channel);
+        }
     }
 
     // Attach CLIPRDR (clipboard redirection). The backend is built fresh per connection.
     #[cfg(feature = "clipboard")]
     if let Some(factory) = cliprdr_factory {
-        let backend = factory.build_cliprdr_backend();
-        connector.attach_static_channel(ironrdp_cliprdr::Cliprdr::new(backend));
+        let cliprdr = ironrdp_cliprdr::Cliprdr::new(factory.build_cliprdr_backend());
+        let cliprdr = if config.channels.clipboard_dvc {
+            let factory = factory.clone();
+            crate::svc_transport::attach_over_dvc(
+                &mut connector,
+                ironrdp_cliprdr::DVC_CHANNEL_NAME,
+                cliprdr,
+                move || ironrdp_cliprdr::Cliprdr::new(factory.build_cliprdr_backend()),
+            )
+            .err()
+        } else {
+            Some(cliprdr)
+        };
+        if let Some(cliprdr) = cliprdr {
+            connector.attach_static_channel(cliprdr);
+        }
     }
 
     // Attach user-defined static channels from the extension registry.
@@ -4622,6 +4676,8 @@ enum RdpControlFlow {
 struct ActiveSessionIteration {
     outputs: Vec<ActiveStageOutput>,
     dvc_batch: Option<DvcMessageBatch>,
+    /// Batches of tunneled dynamic channels sent after `dvc_batch`, each on its own channel's tunnel.
+    more_dvc_batches: Vec<DvcMessageBatch>,
     /// The tunnel the DVC batch answers a request from. MS-RDPEDYC responses go back on the
     /// transport their request arrived on, which the Soft-Sync routing table cannot tell for a
     /// Create Request received on the tunnel and declined: that channel is never bound.
@@ -4633,6 +4689,7 @@ impl ActiveSessionIteration {
         Self {
             outputs,
             dvc_batch: None,
+            more_dvc_batches: Vec::new(),
             reply_tunnel: None,
         }
     }
@@ -4641,6 +4698,7 @@ impl ActiveSessionIteration {
         Self {
             outputs: Vec::new(),
             dvc_batch: Some(dvc_batch),
+            more_dvc_batches: Vec::new(),
             reply_tunnel: None,
         }
     }
@@ -4649,6 +4707,7 @@ impl ActiveSessionIteration {
         Self {
             outputs,
             dvc_batch: Some(dvc_batch),
+            more_dvc_batches: Vec::new(),
             reply_tunnel: None,
         }
     }
@@ -4660,8 +4719,24 @@ impl ActiveSessionIteration {
         Self {
             outputs,
             dvc_batch: Some(dvc_batch),
+            more_dvc_batches: Vec::new(),
             reply_tunnel: Some(tunnel_type),
         }
+    }
+
+    /// An iteration sending a static channel protocol's messages on the transport carrying it.
+    fn channel(outgoing: Option<crate::svc_transport::Outgoing>) -> Self {
+        Self::outputs(Vec::new()).with_channel(outgoing)
+    }
+
+    fn with_channel(mut self, outgoing: Option<crate::svc_transport::Outgoing>) -> Self {
+        crate::svc_transport::push(
+            outgoing,
+            &mut self.outputs,
+            &mut self.dvc_batch,
+            &mut self.more_dvc_batches,
+        );
+        self
     }
 }
 
@@ -4697,52 +4772,43 @@ async fn sleep_until_deadline(deadline: Option<tokio::time::Instant>) {
     }
 }
 
-/// Runs a request against the RAIL channel processor and turns its messages into session outputs.
+/// Runs a request against the RAIL channel processor and sends its messages on the channel carrying RAIL.
 ///
 /// Failures and a session without RAIL are logged with `request` and produce no output.
-fn rail_request_outputs(
+fn rail_request(
     active_stage: &mut ActiveStage,
     request: &'static str,
     send: impl FnOnce(&mut RailClient) -> ironrdp_pdu::PduResult<RailSvcMessages>,
-) -> Vec<ActiveStageOutput> {
-    let Some(rail_client) = active_stage.get_svc_processor_mut::<RailClient>() else {
+) -> ActiveSessionIteration {
+    let Some((messages, route)) = crate::svc_transport::with_rail(active_stage, send) else {
         warn!(request, "Unable to send RAIL request because RAIL is disabled");
-        return Vec::new();
+        return ActiveSessionIteration::outputs(Vec::new());
     };
-    let messages = match send(rail_client) {
+    let messages = match messages {
         Ok(messages) => messages,
         Err(error) => {
             warn!(%error, request, "Unable to queue RAIL request");
-            return Vec::new();
+            return ActiveSessionIteration::outputs(Vec::new());
         }
     };
-    match active_stage.process_svc_processor_messages(messages) {
-        Ok(frame) => (!frame.is_empty())
-            .then_some(ActiveStageOutput::ResponseFrame(frame))
-            .into_iter()
-            .collect(),
+    match route.encode(active_stage, messages.into()) {
+        Ok(outgoing) => ActiveSessionIteration::channel(outgoing),
         Err(error) => {
             warn!(%error, request, "Unable to process RAIL request");
-            Vec::new()
+            ActiveSessionIteration::outputs(Vec::new())
         }
     }
 }
 
 #[cfg(feature = "rdpdr")]
-fn poll_deferred_rdpdr_output(active_stage: &mut ActiveStage) -> SessionResult<Option<ActiveStageOutput>> {
-    let messages = match active_stage.get_svc_processor_mut::<ironrdp_rdpdr::Rdpdr>() {
-        Some(rdpdr) => rdpdr
-            .poll_deferred_messages()
-            .map_err(|error| ironrdp_session::custom_err!("poll deferred RDPDR messages", error))?,
-        None => Vec::new(),
+fn poll_deferred_rdpdr_output(active_stage: &mut ActiveStage) -> SessionResult<Option<crate::svc_transport::Outgoing>> {
+    let Some((messages, route)) =
+        crate::svc_transport::with_processor(active_stage, ironrdp_rdpdr::Rdpdr::poll_deferred_messages)
+    else {
+        return Ok(None);
     };
-    if messages.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(ActiveStageOutput::ResponseFrame(
-            active_stage.process_svc_messages_by_name(&ironrdp_rdpdr::Rdpdr::NAME, messages)?,
-        )))
-    }
+    let messages = messages.map_err(|error| ironrdp_session::custom_err!("poll deferred RDPDR messages", error))?;
+    route.encode(active_stage, messages)
 }
 
 #[cfg(feature = "usb")]
@@ -4770,46 +4836,48 @@ fn pnp_iteration(
     })
 }
 
+/// Applies a drive change to the session's RDPDR processor, or keeps it in `pending` while there is none,
+/// such as before the server opens the `RDPDR` dynamic channel.
 #[cfg(feature = "rdpdr")]
 fn process_rdpdr_drive_change(
     active_stage: &mut ActiveStage,
+    pending: &mut std::collections::BTreeMap<u32, Option<String>>,
     device_id: u32,
     name: Option<String>,
-) -> SessionResult<Vec<ActiveStageOutput>> {
-    let Some(rdpdr) = active_stage.get_svc_processor_mut::<ironrdp_rdpdr::Rdpdr>() else {
-        warn!(device_id, "Ignoring dynamic drive change because RDPDR is disabled");
-        return Ok(Vec::new());
-    };
-    // A channel built without drive capability (smartcard-only, or drives forbidden by gateway
-    // policy) must not gain it from a drive event queued before server negotiation.
-    if name.is_some() && !rdpdr.drive_hotplug_available() {
-        warn!(
+) -> SessionResult<Option<crate::svc_transport::Outgoing>> {
+    let mut name = Some(name);
+    let change = crate::svc_transport::with_processor(active_stage, |rdpdr: &mut ironrdp_rdpdr::Rdpdr| {
+        let name = name.take().flatten();
+        // A channel built without drive capability (smartcard-only, or drives forbidden by gateway
+        // policy) must not gain it from a drive event queued before server negotiation.
+        if name.is_some() && !rdpdr.drive_hotplug_available() {
+            warn!(
+                device_id,
+                "Ignoring dynamic drive because drive redirection is unavailable"
+            );
+            return Ok(Vec::new());
+        }
+        match name {
+            Some(name) => rdpdr.add_dynamic_drive(device_id, name),
+            None => rdpdr.remove_drive(device_id),
+        }
+    });
+    let Some((messages, route)) = change else {
+        debug!(
             device_id,
-            "Ignoring dynamic drive because drive redirection is unavailable"
+            "Keeping the dynamic drive change until an RDPDR channel is available"
         );
-        return Ok(Vec::new());
-    }
-    let messages = match name {
-        Some(name) => rdpdr.add_dynamic_drive(device_id, name),
-        None => rdpdr.remove_drive(device_id),
+        pending.insert(device_id, name.flatten());
+        return Ok(None);
     };
     let messages = match messages {
         Ok(messages) => messages,
         Err(error) => {
             warn!(device_id, %error, "Unable to apply dynamic RDPDR drive change");
-            return Ok(Vec::new());
+            return Ok(None);
         }
     };
-    if messages.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let frame = active_stage.process_svc_messages_by_name(&ironrdp_rdpdr::Rdpdr::NAME, messages)?;
-    if frame.is_empty() {
-        Ok(Vec::new())
-    } else {
-        Ok(vec![ActiveStageOutput::ResponseFrame(frame)])
-    }
+    route.encode(active_stage, messages)
 }
 
 fn pack_desktop_update(
@@ -4917,6 +4985,11 @@ async fn active_session(
     // connection, which then also clears an area the previous connection left.
     #[cfg(feature = "text-input")]
     let mut text_input_area: Option<Option<TextInputArea>> = None;
+    // Batches of tunneled dynamic channels produced after an iteration's batches were sent, sent with the next.
+    let mut pending_dvc_batches: Vec<DvcMessageBatch> = Vec::new();
+    // Drive changes made while no RDPDR channel was available, the last one per device, applied once one is.
+    #[cfg(feature = "rdpdr")]
+    let mut pending_drive_changes: std::collections::BTreeMap<u32, Option<String>> = std::collections::BTreeMap::new();
 
     // We retain the factory to drive the Deactivation-Reactivation Sequence locally.
     let activation_factory = connection_result.activation_factory;
@@ -5070,9 +5143,9 @@ async fn active_session(
                     let mut outputs =
                         active_stage.process(&mut image, action, &payload, reader.last_read_at())?;
                     #[cfg(feature = "rdpdr")]
-                    if let Some(output) = poll_deferred_rdpdr_output(&mut active_stage)? {
-                        outputs.push(output);
-                    }
+                    let rdpdr_deferred = poll_deferred_rdpdr_output(&mut active_stage)?;
+                    #[cfg(not(feature = "rdpdr"))]
+                    let rdpdr_deferred = None;
                     if outputs.iter().any(|output| matches!(output, ActiveStageOutput::AutoReconnectFailed)) {
                         *auto_reconnect_cookie = None;
                         session_status.set_auto_reconnect_cookie_available(false);
@@ -5129,7 +5202,7 @@ async fn active_session(
                         malformed_bitmap_redraw_queued = !redraw_frames.is_empty();
                         outputs.extend(redraw_frames.into_iter().map(ActiveStageOutput::ResponseFrame));
                     }
-                    ActiveSessionIteration::outputs(outputs)
+                    ActiveSessionIteration::outputs(outputs).with_channel(rdpdr_deferred)
                 }
                 udp_payload = async {
                     #[cfg(feature = "udp")]
@@ -5191,7 +5264,7 @@ async fn active_session(
                         match clipboard_event {
                             #[cfg(feature = "clipboard")]
                             Some(RdpInputEvent::Clipboard(event)) => {
-                                ActiveSessionIteration::outputs(process_clipboard_message(&mut active_stage, event)?)
+                                ActiveSessionIteration::channel(process_clipboard_message(&mut active_stage, event)?)
                             }
                             #[cfg(feature = "usb")]
                             Some(RdpInputEvent::Urbdrc(event)) => urbdrc_iteration(&mut active_stage, event)?,
@@ -5262,17 +5335,15 @@ async fn active_session(
                                 dvc_batch => {
                                     let (width, height) = (request.width, request.height);
                                     resize_queue.mark_in_flight(request);
-                                    let mut outputs = Vec::new();
-                                    if let Some(messages) = active_stage
-                                        .get_svc_processor_mut::<RailClient>()
-                                        .map(|rail_client| rail_client.update_desktop_size(width, height))
-                                    {
-                                        let frame = active_stage.process_svc_processor_messages(messages)?;
-                                        if !frame.is_empty() {
-                                            outputs.push(ActiveStageOutput::ResponseFrame(frame));
+                                    let iteration = ActiveSessionIteration::with_outputs(dvc_batch?, Vec::new());
+                                    match crate::svc_transport::with_rail(&mut active_stage, |rail_client| {
+                                        rail_client.update_desktop_size(width, height)
+                                    }) {
+                                        Some((messages, route)) => {
+                                            iteration.with_channel(route.encode(&mut active_stage, messages.into())?)
                                         }
+                                        None => iteration,
                                     }
-                                    ActiveSessionIteration::with_outputs(dvc_batch?, outputs)
                                 }
                             }
                         } else {
@@ -5349,7 +5420,7 @@ async fn active_session(
                     }
                     #[cfg(feature = "clipboard")]
                     RdpInputEvent::Clipboard(event) => {
-                        ActiveSessionIteration::outputs(process_clipboard_message(&mut active_stage, event)?)
+                        ActiveSessionIteration::channel(process_clipboard_message(&mut active_stage, event)?)
                     }
                     RdpInputEvent::SendDvcMessages { channel_id, messages } => {
                         trace!(channel_id, ?messages, "Send DVC messages");
@@ -5371,11 +5442,21 @@ async fn active_session(
                     }
                     #[cfg(feature = "rdpdr")]
                     RdpInputEvent::AddRdpdrDrive { device_id, name } => {
-                        ActiveSessionIteration::outputs(process_rdpdr_drive_change(&mut active_stage, device_id, Some(name))?)
+                        ActiveSessionIteration::channel(process_rdpdr_drive_change(
+                            &mut active_stage,
+                            &mut pending_drive_changes,
+                            device_id,
+                            Some(name),
+                        )?)
                     }
                     #[cfg(feature = "rdpdr")]
                     RdpInputEvent::RemoveRdpdrDrive { device_id } => {
-                        ActiveSessionIteration::outputs(process_rdpdr_drive_change(&mut active_stage, device_id, None)?)
+                        ActiveSessionIteration::channel(process_rdpdr_drive_change(
+                            &mut active_stage,
+                            &mut pending_drive_changes,
+                            device_id,
+                            None,
+                        )?)
                     }
                     #[cfg(feature = "location")]
                     RdpInputEvent::Location(request) => {
@@ -5512,25 +5593,23 @@ async fn active_session(
                     RdpInputEvent::RailExecute(execute) => {
                         let executable = execute.executable.clone();
                         let flags = execute.flags;
-                        let (messages, failure_reason) = match active_stage.get_svc_processor_mut::<RailClient>() {
-                            Some(rail_client) => match rail_client.queue_execute(execute) {
-                                Ok(messages) => (Some(messages), None),
-                                Err(error) => {
+                        let (messages, failure_reason) =
+                            match crate::svc_transport::with_rail(&mut active_stage, |rail_client| {
+                                rail_client.queue_execute(execute)
+                            }) {
+                                Some((Ok(messages), route)) => (Some((messages, route)), None),
+                                Some((Err(error), _)) => {
                                     warn!(%error, "Unable to queue RAIL Execute request");
                                     (None, Some(RailExecuteFailureReason::QueueRejected))
                                 }
-                            },
-                            None => {
-                                warn!("Unable to queue RAIL Execute request because RAIL is disabled");
-                                (None, Some(RailExecuteFailureReason::RailUnavailable))
-                            }
-                        };
-                        let outputs = match messages {
-                            Some(messages) => match active_stage.process_svc_processor_messages(messages) {
-                                Ok(frame) => (!frame.is_empty())
-                                    .then_some(ActiveStageOutput::ResponseFrame(frame))
-                                    .into_iter()
-                                    .collect(),
+                                None => {
+                                    warn!("Unable to queue RAIL Execute request because RAIL is disabled");
+                                    (None, Some(RailExecuteFailureReason::RailUnavailable))
+                                }
+                            };
+                        match messages {
+                            Some((messages, route)) => match route.encode(&mut active_stage, messages.into()) {
+                                Ok(outgoing) => ActiveSessionIteration::channel(outgoing),
                                 Err(error) => {
                                     warn!(%error, "Unable to process RAIL Execute request");
                                     if !send_active_output_event(
@@ -5548,7 +5627,7 @@ async fn active_session(
                                             GracefulDisconnectReason::UserInitiated,
                                         ));
                                     }
-                                    Vec::new()
+                                    ActiveSessionIteration::outputs(Vec::new())
                                 }
                             },
                             None => {
@@ -5568,23 +5647,20 @@ async fn active_session(
                                         GracefulDisconnectReason::UserInitiated,
                                     ));
                                 }
-                                Vec::new()
+                                ActiveSessionIteration::outputs(Vec::new())
                             }
-                        };
-                        ActiveSessionIteration::outputs(outputs)
+                        }
                     }
-                    RdpInputEvent::RailSystemParameters(parameters) => {
-                        ActiveSessionIteration::outputs(rail_request_outputs(
-                            &mut active_stage,
-                            "RAIL system parameters",
-                            |rail_client| rail_client.update_system_parameters(parameters),
-                        ))
-                    }
-                    RdpInputEvent::Rail(event) => ActiveSessionIteration::outputs(rail_request_outputs(
+                    RdpInputEvent::RailSystemParameters(parameters) => rail_request(
+                        &mut active_stage,
+                        "RAIL system parameters",
+                        |rail_client| rail_client.update_system_parameters(parameters),
+                    ),
+                    RdpInputEvent::Rail(event) => rail_request(
                         &mut active_stage,
                         "RAIL input",
                         |rail_client| rail_client.queue_input(event),
-                    )),
+                    ),
                     #[cfg(feature = "usb")]
                     RdpInputEvent::Urbdrc(event) => urbdrc_iteration(&mut active_stage, event)?,
                     }
@@ -5592,36 +5668,27 @@ async fn active_session(
                 _ = cleanup_interval.tick() => {
                 // Drive clipboard lock timeout cleanup.
                 #[cfg(feature = "clipboard")]
-                let outputs = if let Some(cliprdr_client) = active_stage.get_svc_processor_mut::<ironrdp_cliprdr::CliprdrClient>() {
-                    match cliprdr_client.drive_timeouts() {
-                        Ok(svc_messages) => {
-                            let frame = active_stage.process_svc_processor_messages(svc_messages)?;
-                            if !frame.is_empty() {
-                                vec![ActiveStageOutput::ResponseFrame(frame)]
-                            } else {
-                                Vec::new()
-                            }
-                        }
-                        Err(e) => {
-                            warn!(error = %e, "Clipboard timeout cleanup failed");
-                            Vec::new()
-                        }
+                let outgoing = match crate::svc_transport::with_processor(
+                    &mut active_stage,
+                    ironrdp_cliprdr::CliprdrClient::drive_timeouts,
+                ) {
+                    Some((Ok(svc_messages), route)) => route.encode(&mut active_stage, svc_messages.into())?,
+                    Some((Err(e), _)) => {
+                        warn!(error = %e, "Clipboard timeout cleanup failed");
+                        None
                     }
-                } else {
-                    Vec::new()
+                    None => None,
                 };
                 #[cfg(not(feature = "clipboard"))]
-                let outputs = Vec::new();
-                ActiveSessionIteration::outputs(outputs)
+                let outgoing = None;
+                ActiveSessionIteration::channel(outgoing)
                 }
                 _ = rdpdr_deferred => {
                     #[cfg(feature = "rdpdr")]
-                    let outputs = {
-                        poll_deferred_rdpdr_output(&mut active_stage)?.into_iter().collect()
-                    };
+                    let outgoing = poll_deferred_rdpdr_output(&mut active_stage)?;
                     #[cfg(not(feature = "rdpdr"))]
-                    let outputs = Vec::new();
-                    ActiveSessionIteration::outputs(outputs)
+                    let outgoing = None;
+                    ActiveSessionIteration::channel(outgoing)
                 }
                 _ = async {
                 match resize_deadline {
@@ -5641,22 +5708,13 @@ async fn active_session(
                     }
                 } => {
                     rail_queue_release_deadline = None;
-                    let messages = active_stage
-                        .get_svc_processor_mut::<RailClient>()
-                        .map(RailClient::release_queued_after_handshake)
-                        .transpose()
-                        .map_err(|error| ironrdp_session::custom_err!("RAIL", error))?;
-                    let outputs = match messages {
-                        Some(messages) => {
-                            let frame = active_stage.process_svc_processor_messages(messages)?;
-                            (!frame.is_empty())
-                                .then_some(ActiveStageOutput::ResponseFrame(frame))
-                                .into_iter()
-                                .collect()
+                    match crate::svc_transport::with_rail(&mut active_stage, RailClient::release_queued_after_handshake) {
+                        Some((messages, route)) => {
+                            let messages = messages.map_err(|error| ironrdp_session::custom_err!("RAIL", error))?;
+                            ActiveSessionIteration::channel(route.encode(&mut active_stage, messages.into())?)
                         }
-                        None => Vec::new(),
-                    };
-                    ActiveSessionIteration::outputs(outputs)
+                        None => ActiveSessionIteration::outputs(Vec::new()),
+                    }
                 }
                 _ = sleep_until_deadline(video_deadline) => {
                     // Due video pictures are composited below.
@@ -5720,6 +5778,33 @@ async fn active_session(
 
         crate::mouse_cursor::present(&mut active_stage, &mut image, &mut iteration.outputs)?;
 
+        #[cfg(feature = "rail-dvc")]
+        if crate::svc_transport::push(
+            crate::rail_dvc::pump(&mut active_stage)?,
+            &mut iteration.outputs,
+            &mut iteration.dvc_batch,
+            &mut iteration.more_dvc_batches,
+        ) {
+            // RAIL answers travel on their own channel, whatever produced the iteration.
+            iteration.reply_tunnel = None;
+        }
+
+        // UNTESTED: drive changes made before the server opens the RDPDR dynamic channel reach the server once it does.
+        #[cfg(feature = "rdpdr")]
+        if !pending_drive_changes.is_empty()
+            && crate::svc_transport::with_processor(&mut active_stage, |_: &mut ironrdp_rdpdr::Rdpdr| ()).is_some()
+        {
+            for (device_id, name) in core::mem::take(&mut pending_drive_changes) {
+                match process_rdpdr_drive_change(&mut active_stage, &mut pending_drive_changes, device_id, name)? {
+                    Some(crate::svc_transport::Outgoing::Frame(frame)) => {
+                        iteration.outputs.push(ActiveStageOutput::ResponseFrame(frame));
+                    }
+                    Some(crate::svc_transport::Outgoing::Tunneled(batch)) => iteration.more_dvc_batches.push(batch),
+                    None => {}
+                }
+            }
+        }
+
         #[cfg(feature = "text-input")]
         if crate::text_input::flush(&mut active_stage, &mut iteration.outputs, &mut iteration.dvc_batch)? {
             // Text input replies travel on their own channel, whatever produced the iteration.
@@ -5746,6 +5831,8 @@ async fn active_session(
         if shutting_down {
             // Only terminating responses may be written once ShutdownRequest has been sent.
             iteration.dvc_batch = None;
+            iteration.more_dvc_batches.clear();
+            pending_dvc_batches.clear();
             let terminating = iteration
                 .outputs
                 .iter()
@@ -5756,15 +5843,29 @@ async fn active_session(
             });
         }
 
-        if let Some(batch) = iteration.dvc_batch {
+        let batches: Vec<_> = iteration
+            .dvc_batch
+            .take()
+            .map(|batch| (batch, iteration.reply_tunnel))
+            .into_iter()
+            .chain(
+                iteration
+                    .more_dvc_batches
+                    .drain(..)
+                    .chain(pending_dvc_batches.drain(..))
+                    .map(|batch| (batch, None)),
+            )
+            .collect();
+        let mut dvc_frames = 0;
+        for (batch, reply_tunnel) in batches {
             let channel_id = batch.channel_id();
             let messages = batch.into_messages();
             #[cfg(feature = "udp")]
-            let route_over_udp = iteration.reply_tunnel == Some(SoftSyncTunnelType::RELIABLE_UDP)
+            let route_over_udp = reply_tunnel == Some(SoftSyncTunnelType::RELIABLE_UDP)
                 || active_stage.dvc_tunnel_for_channel(channel_id) == Some(SoftSyncTunnelType::RELIABLE_UDP);
             #[cfg(not(feature = "udp"))]
             let route_over_udp = {
-                let _ = (channel_id, iteration.reply_tunnel);
+                let _ = (channel_id, reply_tunnel);
                 false
             };
             if route_over_udp {
@@ -5796,7 +5897,10 @@ async fn active_session(
                 let frame = active_stage.encode_dvc_messages(messages)?;
                 // Preserve DVC-before-associated-output ordering, notably Display Control
                 // resize before the corresponding RAIL desktop-size update.
-                iteration.outputs.insert(0, ActiveStageOutput::ResponseFrame(frame));
+                iteration
+                    .outputs
+                    .insert(dvc_frames, ActiveStageOutput::ResponseFrame(frame));
+                dvc_frames += 1;
             }
         }
 
@@ -6193,12 +6297,21 @@ async fn active_session(
                                     GracefulDisconnectReason::UserInitiated,
                                 ));
                             }
-                            if let Some(messages) =
-                                active_stage.get_svc_processor_mut::<RailClient>().map(|rail_client| {
+                            if let Some((messages, route)) =
+                                crate::svc_transport::with_rail(&mut active_stage, |rail_client| {
                                     rail_client.update_desktop_size(desktop_size.width, desktop_size.height)
                                 })
                             {
-                                let frame = active_stage.process_svc_processor_messages(messages)?;
+                                let frame = match route.encode(&mut active_stage, messages.into())? {
+                                    Some(crate::svc_transport::Outgoing::Frame(frame)) => frame,
+                                    // UNTESTED: the update reaches a tunneled RAIL dynamic channel with the next
+                                    // iteration's batches, which a server sends graphics to start after reactivation.
+                                    Some(crate::svc_transport::Outgoing::Tunneled(batch)) => {
+                                        pending_dvc_batches.push(batch);
+                                        Vec::new()
+                                    }
+                                    None => Vec::new(),
+                                };
                                 if !frame.is_empty() {
                                     let Some(result) =
                                         cancelable_operation(writer.write_all(&frame), close_receiver).await
@@ -6583,69 +6696,50 @@ async fn active_session(
 fn process_clipboard_message(
     active_stage: &mut ActiveStage,
     event: ClipboardMessage,
-) -> SessionResult<Vec<ActiveStageOutput>> {
-    let Some(cliprdr_client) = active_stage.get_svc_processor_mut::<ironrdp_cliprdr::CliprdrClient>() else {
-        warn!("Clipboard event received, but Cliprdr is not available");
-        return Ok(Vec::new());
-    };
+) -> SessionResult<Option<crate::svc_transport::Outgoing>> {
+    let processed = crate::svc_transport::with_processor(
+        active_stage,
+        |cliprdr_client: &mut ironrdp_cliprdr::CliprdrClient| -> SessionResult<Option<Vec<SvcMessage>>> {
+            // Messages the backend queued for the previous channel can reach a new one before it is ready
+            // (the input queue outlives reconnections): they are dropped rather than ending the session.
+            let needs_ready = matches!(
+                event,
+                ClipboardMessage::SendInitiateFileCopy(_)
+                    | ClipboardMessage::SendFormatData(_)
+                    | ClipboardMessage::SendInitiatePaste(_)
+                    | ClipboardMessage::SendFileContentsResponse(_)
+            );
+            if needs_ready && !cliprdr_client.is_ready() {
+                warn!("Dropping a clipboard message sent before the channel is ready");
+                return Ok(None);
+            }
 
-    // Messages the backend queued for the previous channel can reach a new one before it is ready
-    // (the input queue outlives reconnections): they are dropped rather than ending the session.
-    let needs_ready = matches!(
-        event,
-        ClipboardMessage::SendInitiateFileCopy(_)
-            | ClipboardMessage::SendFormatData(_)
-            | ClipboardMessage::SendInitiatePaste(_)
-            | ClipboardMessage::SendFileContentsResponse(_)
+            let svc_messages = match event {
+                ClipboardMessage::SendInitiateCopy(formats) => cliprdr_client.initiate_copy(&formats),
+                ClipboardMessage::SendInitiateFileCopy(files) => cliprdr_client.initiate_file_copy(files),
+                ClipboardMessage::SendFormatData(response) => cliprdr_client.submit_format_data(response),
+                ClipboardMessage::SendInitiatePaste(format) => cliprdr_client.initiate_paste(format),
+                ClipboardMessage::SendFileContentsRequest(request) => cliprdr_client.request_file_contents(request),
+                ClipboardMessage::SendFileContentsResponse(response) => cliprdr_client.submit_file_contents(response),
+                ClipboardMessage::Error(error) => {
+                    error!(%error, "Clipboard backend error");
+                    return Ok(None);
+                }
+            };
+            svc_messages
+                .map(|messages| Some(messages.into()))
+                .map_err(|e| ironrdp_session::custom_err!("CLIPRDR", e))
+        },
     );
-    if needs_ready && !cliprdr_client.is_ready() {
-        warn!("Dropping a clipboard message sent before the channel is ready");
-        return Ok(Vec::new());
+    let Some((svc_messages, route)) = processed else {
+        warn!("Clipboard event received, but Cliprdr is not available");
+        return Ok(None);
+    };
+
+    match svc_messages? {
+        Some(svc_messages) => route.encode(active_stage, svc_messages),
+        None => Ok(None),
     }
-
-    let svc_messages = match event {
-        ClipboardMessage::SendInitiateCopy(formats) => Some(
-            cliprdr_client
-                .initiate_copy(&formats)
-                .map_err(|e| ironrdp_session::custom_err!("CLIPRDR", e))?,
-        ),
-        ClipboardMessage::SendInitiateFileCopy(files) => Some(
-            cliprdr_client
-                .initiate_file_copy(files)
-                .map_err(|e| ironrdp_session::custom_err!("CLIPRDR", e))?,
-        ),
-        ClipboardMessage::SendFormatData(response) => Some(
-            cliprdr_client
-                .submit_format_data(response)
-                .map_err(|e| ironrdp_session::custom_err!("CLIPRDR", e))?,
-        ),
-        ClipboardMessage::SendInitiatePaste(format) => Some(
-            cliprdr_client
-                .initiate_paste(format)
-                .map_err(|e| ironrdp_session::custom_err!("CLIPRDR", e))?,
-        ),
-        ClipboardMessage::SendFileContentsRequest(request) => Some(
-            cliprdr_client
-                .request_file_contents(request)
-                .map_err(|e| ironrdp_session::custom_err!("CLIPRDR", e))?,
-        ),
-        ClipboardMessage::SendFileContentsResponse(response) => Some(
-            cliprdr_client
-                .submit_file_contents(response)
-                .map_err(|e| ironrdp_session::custom_err!("CLIPRDR", e))?,
-        ),
-        ClipboardMessage::Error(error) => {
-            error!("Clipboard backend error: {error}");
-            None
-        }
-    };
-
-    let Some(svc_messages) = svc_messages else {
-        return Ok(Vec::new());
-    };
-
-    let frame = active_stage.process_svc_processor_messages(svc_messages)?;
-    Ok(vec![ActiveStageOutput::ResponseFrame(frame)])
 }
 
 #[cfg(feature = "__test")]
@@ -6662,7 +6756,26 @@ pub(crate) fn __test_build_connector(
     let cliprdr_factory: CliprdrFactoryRef<'static> = None;
     #[cfg(not(feature = "clipboard"))]
     let cliprdr_factory: CliprdrFactoryRef<'static> = core::marker::PhantomData;
+    test_build_connector(config, auto_reconnect_cookie, cliprdr_factory)
+}
 
+/// Builds the connector as [`__test_build_connector`] does, with `cliprdr_factory` building the clipboard backends.
+#[cfg(all(feature = "__test", feature = "clipboard"))]
+pub(crate) fn __test_build_connector_with_clipboard(
+    config: &Config,
+    auto_reconnect_cookie: Option<&ServerAutoReconnect>,
+    cliprdr_factory: Box<dyn CliprdrBackendFactory + Send>,
+) -> ConnectorResult<ironrdp_connector::ClientConnector> {
+    let cliprdr_factory = crate::svc_transport::SharedCliprdrFactory::new(cliprdr_factory);
+    test_build_connector(config, auto_reconnect_cookie, Some(&cliprdr_factory))
+}
+
+#[cfg(feature = "__test")]
+fn test_build_connector(
+    config: &Config,
+    auto_reconnect_cookie: Option<&ServerAutoReconnect>,
+    cliprdr_factory: CliprdrFactoryRef<'_>,
+) -> ConnectorResult<ironrdp_connector::ClientConnector> {
     #[cfg(feature = "rdpdr")]
     let rdpdr_factory: RdpdrFactoryRef<'static> = None;
     #[cfg(not(feature = "rdpdr"))]
@@ -6693,6 +6806,24 @@ pub(crate) fn __test_process_input(
     Ok((iteration.dvc_batch, iteration.outputs))
 }
 
+#[cfg(all(feature = "__test", feature = "clipboard"))]
+pub(crate) fn __test_process_clipboard_message(
+    active_stage: &mut ActiveStage,
+    event: ClipboardMessage,
+) -> SessionResult<(Option<DvcMessageBatch>, Vec<ActiveStageOutput>)> {
+    let iteration = ActiveSessionIteration::channel(process_clipboard_message(active_stage, event)?);
+    Ok((iteration.dvc_batch, iteration.outputs))
+}
+
+#[cfg(feature = "__test")]
+pub(crate) fn __test_process_rail_input(
+    active_stage: &mut ActiveStage,
+    event: RailInputEvent,
+) -> (Option<DvcMessageBatch>, Vec<ActiveStageOutput>) {
+    let iteration = rail_request(active_stage, "RAIL input", |rail_client| rail_client.queue_input(event));
+    (iteration.dvc_batch, iteration.outputs)
+}
+
 /// Hands the RemoteApp support levels both endpoints advertised to the RAIL channel, which sends
 /// optional PDUs only when both support them.
 fn set_rail_support_level(
@@ -6710,6 +6841,8 @@ mod tests {
     use core::any::TypeId;
     #[cfg(feature = "rdpdr")]
     use core::sync::atomic::AtomicUsize;
+    #[cfg(feature = "rdpdr")]
+    use std::collections::BTreeMap;
 
     #[cfg(feature = "rdpdr")]
     use ironrdp_core::encode_vec;
@@ -8295,7 +8428,7 @@ mod tests {
             SocketAddr::from(([127, 0, 0, 1], 0)),
             (&input_sender, &output_event_sender),
             no_cliprdr_factory(),
-            Some(&factory),
+            Some(&crate::svc_transport::SharedRdpdrFactory::new(Box::new(factory))),
             RdpdrDevicePolicy::ALLOW_ALL,
             true,
             false,
@@ -8343,6 +8476,7 @@ mod tests {
         );
     }
 
+    // oracle: mutant deferred RDPDR messages routed off the static channel the processor lives on, or dropped
     #[cfg(feature = "rdpdr")]
     #[test]
     fn deferred_rdpdr_messages_use_the_static_channel() {
@@ -8375,7 +8509,7 @@ mod tests {
         let output = poll_deferred_rdpdr_output(&mut active_stage)
             .expect("deferred RDPDR messages should encode")
             .expect("deferred RDPDR message should produce a static-channel frame");
-        let ActiveStageOutput::ResponseFrame(frame) = output else {
+        let crate::svc_transport::Outgoing::Frame(frame) = output else {
             panic!("expected a static-channel response frame");
         };
         assert!(!frame.is_empty());
@@ -8386,6 +8520,7 @@ mod tests {
         );
     }
 
+    // oracle: mutant a dynamic drive turning on drive capability for a channel built without it
     #[cfg(feature = "rdpdr")]
     #[test]
     fn dynamic_drives_do_not_enable_drive_capability() {
@@ -8410,9 +8545,9 @@ mod tests {
         .build();
 
         assert!(
-            process_rdpdr_drive_change(&mut active_stage, 7, Some("E:".to_owned()))
+            process_rdpdr_drive_change(&mut active_stage, &mut BTreeMap::new(), 7, Some("E:".to_owned()))
                 .expect("a rejected dynamic drive is not an error")
-                .is_empty()
+                .is_none()
         );
         assert_eq!(dynamic_drive_count.load(Ordering::SeqCst), 0);
         assert!(
@@ -8423,6 +8558,34 @@ mod tests {
         );
     }
 
+    // oracle: mutant drive changes made before the RDPDR dynamic channel opens dropped, or kept other than the last per device
+    #[cfg(feature = "rdpdr")]
+    #[test]
+    fn drive_changes_without_an_rdpdr_channel_are_kept_last_per_device() {
+        let mut active_stage = ActiveStageBuilder {
+            static_channels: StaticChannelSet::new(),
+            user_channel_id: 1001,
+            io_channel_id: 1003,
+            message_channel_id: None,
+            share_id: 0,
+            compression_type: None,
+            enable_server_pointer: false,
+            pointer_software_rendering: false,
+        }
+        .build();
+        let mut pending = BTreeMap::new();
+
+        for (device_id, name) in [(7, Some("E:")), (8, Some("F:")), (7, None)] {
+            let outgoing =
+                process_rdpdr_drive_change(&mut active_stage, &mut pending, device_id, name.map(str::to_owned))
+                    .expect("a kept drive change is not an error");
+            assert!(outgoing.is_none());
+        }
+
+        assert_eq!(pending, BTreeMap::from([(7, None), (8, Some("F:".to_owned()))]));
+    }
+
+    // oracle: mutant a dynamic drive addition or removal not reaching the RDPDR processor
     #[cfg(feature = "rdpdr")]
     #[test]
     fn dynamic_drive_changes_reach_the_rdpdr_processor() {
@@ -8447,16 +8610,16 @@ mod tests {
         .build();
 
         assert!(
-            process_rdpdr_drive_change(&mut active_stage, 7, Some("E:".to_owned()))
+            process_rdpdr_drive_change(&mut active_stage, &mut BTreeMap::new(), 7, Some("E:".to_owned()))
                 .expect("dynamic add is accepted before post-logon announcement")
-                .is_empty()
+                .is_none()
         );
         assert_eq!(dynamic_drive_count.load(Ordering::SeqCst), 1);
 
         assert!(
-            process_rdpdr_drive_change(&mut active_stage, 7, None)
+            process_rdpdr_drive_change(&mut active_stage, &mut BTreeMap::new(), 7, None)
                 .expect("dynamic removal is accepted")
-                .is_empty()
+                .is_none()
         );
         assert_eq!(dynamic_drive_count.load(Ordering::SeqCst), 0);
     }

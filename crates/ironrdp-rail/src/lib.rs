@@ -17,4 +17,7 @@ pub mod client;
 pub mod pdu;
 
 #[cfg(feature = "alloc")]
+pub mod dvc;
+
+#[cfg(feature = "alloc")]
 pub use pdu::*;
