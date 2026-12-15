@@ -1099,6 +1099,7 @@ impl RpcApp {
             }
             // Only produced when the MultiPoint persistence channels are configured, which the viewer does not do.
             RdpOutputEvent::MultipointSettingsChanged => debug!("MultiPoint session settings changed"),
+            RdpOutputEvent::RemoteAssistance(event) => debug!(?event, "Remote Assistance event"),
             RdpOutputEvent::TextInputArea(area) => {
                 trace!(?area, "Text input area changed");
                 self.text_input_area = area;

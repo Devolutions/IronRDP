@@ -2061,7 +2061,12 @@ impl Sequence for ClientConnector {
                     self.remote_guard || self.restricted_admin,
                 );
 
-                debug!(message = ?client_info, "Send");
+                // NOTE: the working directory can carry the help session ID of a Remote Assistance invitation
+                // ([MS-RA] 2.2.7.2), a secret this log cannot tell apart from an ordinary working directory, so the
+                // log shows only its length.
+                let mut logged = client_info.clone();
+                let work_dir_len = mem::take(&mut logged.client_info.work_dir).len();
+                debug!(message = ?logged, work_dir_len, "Send");
 
                 let written = encode_send_data_request(user_channel_id, io_channel_id, &client_info, output)?;
 
