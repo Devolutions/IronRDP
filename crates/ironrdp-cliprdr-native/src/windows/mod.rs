@@ -330,11 +330,12 @@ impl WinClipboard {
     /// Announces local clipboard changes to the remote even while this process is active.
     ///
     /// By default, all local changes are announced, including those made while this process is active, as
-    /// [MS-RDPECLIP] §3.1.4.1 requires.
+    /// [3.1.4.1] Local Clipboard Update requires: "When the local system clipboard is updated, the client or the
+    /// server associated with the clipboard MUST send the Format List PDU".
     /// Set this to `false` to suppress announcements while the process is active, which treats changes made then as
     /// coming from the remote session; a full-desktop viewer whose own window holds the remote clipboard may want this.
     ///
-    /// [MS-RDPECLIP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeclip/
+    /// [3.1.4.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeclip/5025ebbb-b4dd-4524-a6c1-2d01967382ae
     pub fn set_announce_while_active(&self, announce: bool) {
         if let Some(state) = &self.state {
             state.set_announce_while_active(announce);

@@ -12,7 +12,7 @@
 //!
 //! They need `powershell.exe` (Windows PowerShell), which they use to set the clipboard and paste.
 //!
-//! The monitor-lifetime tests below only create and destroy hidden windows, without clipboard contents or a message pump.
+//! The monitor-lifetime tests below only create and destroy hidden windows, without reading or writing clipboard contents.
 //! They use the same isolation gate but fail explicitly when selected without the opt-in.
 
 use core::ffi::c_void;
@@ -1368,18 +1368,16 @@ fn local_text_replaces_remote_copy_while_application_is_active() {
         "clipboard setter did not publish the replacement text"
     );
 
-    let event = harness
-        .events
-        .recv_timeout(TIMEOUT)
-        .expect("active client did not announce the new local clipboard");
-    let ServerEvent::RemoteCopy(formats) = event else {
-        panic!("expected a replacement format list, got {event:?}");
-    };
-    assert!(
-        formats
-            .iter()
-            .any(|format| format.id() == ClipboardFormatId::CF_UNICODETEXT)
-    );
+    harness.expect_event(|event| match event {
+        ServerEvent::RemoteCopy(formats)
+            if formats
+                .iter()
+                .any(|format| format.id() == ClipboardFormatId::CF_UNICODETEXT) =>
+        {
+            Some(())
+        }
+        _ => None,
+    });
     harness.command(LoopbackCommand::Paste(ClipboardFormatId::CF_UNICODETEXT));
     let response = harness.expect_format_data_response();
     assert_eq!(
@@ -1389,7 +1387,9 @@ fn local_text_replaces_remote_copy_while_application_is_active() {
     harness.assert_no_errors();
 }
 
-// oracle: spec MS-RDPECLIP §3.1.5.2.2
+// oracle: mutant keeping the previous local text after a remote offer whose formats are all empty or unrenderable.
+// MS-RDPECLIP 3.1.5.2.2 places received formats on the local clipboard but does not say what happens to the previous
+// contents when none can be placed, so no spec section decides this.
 #[rstest::rstest]
 #[case::empty(Vec::new())]
 #[case::unrenderable(vec![
@@ -1426,10 +1426,11 @@ fn remote_offer_without_usable_formats_removes_local_text(#[case] formats: Vec<C
 }
 
 // oracle: mutant announcing local changes while active after the host opted out.
-// The announcement after deactivation is decided by spec MS-RDPECLIP §3.1.4.1, and shows the suppressed change was observed.
 #[test]
 #[ignore = "replaces the Windows clipboard contents, set IRONRDP_WIN_CLIPBOARD_LIVE=1 to run"]
 fn opting_out_suppresses_local_changes_while_active() {
+    const SETTLE: Duration = Duration::from_secs(2);
+
     if !enabled() {
         return;
     }
@@ -1444,17 +1445,17 @@ fn opting_out_suppresses_local_changes_while_active() {
         "Add-Type -AssemblyName System.Windows.Forms; \
          [System.Windows.Forms.Clipboard]::SetText('ironrdp-suppressed-copy')",
     );
-    // The first round processes the clipboard update; the second delivers whatever it sent.
-    harness.synchronize();
-    harness.synchronize();
-    let announced = harness
+    // Nothing else announces a copy here, so any format list within the settle window is the suppressed change.
+    let deadline = Instant::now() + SETTLE;
+    while let Ok(event) = harness
         .events
-        .try_iter()
-        .find(|event| matches!(event, ServerEvent::RemoteCopy(_)));
-    assert!(
-        announced.is_none(),
-        "a change made while active was announced after opting out: {announced:?}"
-    );
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        assert!(
+            !matches!(event, ServerEvent::RemoteCopy(_)),
+            "a change made while active was announced after opting out: {event:?}"
+        );
+    }
 
     harness.deactivate();
     harness.synchronize();
@@ -1462,6 +1463,8 @@ fn opting_out_suppresses_local_changes_while_active() {
         "Add-Type -AssemblyName System.Windows.Forms; \
          [System.Windows.Forms.Clipboard]::SetText('ironrdp-announced-copy')",
     );
+    // oracle: spec MS-RDPECLIP §3.1.4.1
+    // Announcing the next change once inactive shows the monitor observed the suppressed one.
     harness.expect_event(|event| match event {
         ServerEvent::RemoteCopy(formats)
             if formats
@@ -1740,8 +1743,6 @@ unsafe impl Send for DropElsewhere {}
 #[test]
 #[ignore = "creates a hidden clipboard monitor, set IRONRDP_WIN_CLIPBOARD_LIVE=1 in an isolated process"]
 fn dropping_clipboard_on_another_thread_destroys_its_monitor_window() {
-    use windows::Win32::UI::WindowsAndMessaging::{PM_REMOVE, PeekMessageW};
-
     assert!(
         enabled(),
         "set IRONRDP_WIN_CLIPBOARD_LIVE=1 in an isolated test process"
@@ -1768,14 +1769,20 @@ fn dropping_clipboard_on_another_thread_destroys_its_monitor_window() {
         "clipboard monitor was destroyed off its creating thread"
     );
 
+    pump_until_destroyed(monitor.0, "clipboard monitor survived a cross-thread drop");
+    assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+}
+
+/// Dispatches this thread's messages until `window` is destroyed, failing after [`TIMEOUT`].
+#[track_caller]
+fn pump_until_destroyed(window: HWND, failure: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{PM_REMOVE, PeekMessageW};
+
     let deadline = Instant::now() + TIMEOUT;
     let mut message = MSG::default();
-    // SAFETY: The monitor handle belongs to this test's creating thread.
-    while unsafe { IsWindow(Some(monitor.0)) }.as_bool() {
-        assert!(
-            Instant::now() < deadline,
-            "clipboard monitor survived a cross-thread drop"
-        );
+    // SAFETY: The window belongs to this thread; IsWindow accepts a destroyed handle.
+    while unsafe { IsWindow(Some(window)) }.as_bool() {
+        assert!(Instant::now() < deadline, "{failure}");
         // SAFETY: The message buffer is writable and only this thread's messages are removed.
         if unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
             // SAFETY: The message came from this thread's queue.
@@ -1784,5 +1791,64 @@ fn dropping_clipboard_on_another_thread_destroys_its_monitor_window() {
             thread::sleep(Duration::from_millis(10));
         }
     }
-    assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+}
+
+std::thread_local! {
+    static PARKED_FOR_CALLBACK_DROP: core::cell::RefCell<Option<(WinClipboard, HWND)>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+/// Drops the clipboard parked in [`PARKED_FOR_CALLBACK_DROP`] from inside its first callback, while a handler is busy,
+/// and reports whether the monitor window still existed right after.
+#[derive(Debug)]
+struct DropFromCallback(mpsc::Sender<bool>);
+
+impl ClipboardMessageProxy for DropFromCallback {
+    fn send_clipboard_message(&self, _: ClipboardMessage) {
+        let Some((clipboard, monitor)) = PARKED_FOR_CALLBACK_DROP.with(|parked| parked.borrow_mut().take()) else {
+            return;
+        };
+        drop(clipboard);
+        // SAFETY: The callback runs on the monitor's creating thread; IsWindow accepts a destroyed handle.
+        let monitor_exists = unsafe { IsWindow(Some(monitor)) }.as_bool();
+        let _ = self.0.send(monitor_exists);
+    }
+}
+
+// oracle: mutant tearing down inside a busy handler, or never destroying the monitor window after a deferred release.
+#[test]
+#[ignore = "creates a hidden clipboard monitor, set IRONRDP_WIN_CLIPBOARD_LIVE=1 in an isolated process"]
+fn dropping_clipboard_from_its_own_callback_destroys_its_monitor_window_afterwards() {
+    assert!(
+        enabled(),
+        "set IRONRDP_WIN_CLIPBOARD_LIVE=1 in an isolated test process"
+    );
+    let (sender, receiver) = mpsc::channel();
+    let clipboard = WinClipboard::new(DropFromCallback(sender)).expect("failed to create clipboard monitor");
+    let monitor = MonitorCleanup(current_thread_clipboard_monitor());
+    let mut backend = clipboard.backend_factory().build_cliprdr_backend();
+    PARKED_FOR_CALLBACK_DROP.with(|parked| *parked.borrow_mut() = Some((clipboard, monitor.0)));
+
+    // With no local files, this is answered through the proxy without reading or writing the clipboard.
+    backend.on_file_contents_request(FileContentsRequest {
+        stream_id: 1,
+        index: 0,
+        flags: FileContentsFlags::SIZE,
+        position: 0,
+        requested_size: 8,
+        data_id: None,
+    });
+
+    pump_until_destroyed(
+        monitor.0,
+        "clipboard monitor survived a release deferred by a busy handler",
+    );
+    let survived_inside_handler = receiver
+        .try_recv()
+        .expect("the clipboard was not dropped from inside its callback");
+    assert!(
+        survived_inside_handler,
+        "clipboard monitor was destroyed while its handler was running"
+    );
+    drop(backend);
 }

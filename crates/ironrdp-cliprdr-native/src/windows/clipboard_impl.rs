@@ -404,9 +404,10 @@ impl WinClipboardImpl {
             }
         }
 
-        // An offer with no usable formats, empty or unmappable, still replaces the local clipboard:
-        // the remote copy superseded whatever was there (MS-RDPECLIP §3.1.5.2.2), so keeping it
-        // would paste stale contents. A busy clipboard is retried like any other offer.
+        // An offer with no usable formats, empty or unmappable, still replaces the local clipboard. A Format List
+        // announces what the remote clipboard now holds, which the protocol keeps in sync ([MS-RDPECLIP] 3.1.4.1), so
+        // keeping the previous local contents would paste data the remote copy has replaced. A busy clipboard is
+        // retried like any other offer.
         // We need to be clipboard owner to be able to set clipboard data
         let mut clipboard = OwnedOsClipboard::new(self.window)?;
         // Before sending delayed-rendered data, we need to clear clipboard first.
@@ -775,9 +776,9 @@ impl ClipboardWindowState {
     }
 
     fn on_clipboard_update(&self, ctx: &mut WinClipboardImpl) {
-        // Every change this backend did not make itself is announced, as MS-RDPECLIP §3.1.4.1
-        // requires, so a local copy replaces an earlier remote copy even while this process is
-        // active. A host can opt into suppressing changes made while one of its windows is active.
+        // Every change this backend did not make itself is announced, as [MS-RDPECLIP] 3.1.4.1 requires for every
+        // local clipboard update, so a local copy replaces an earlier remote copy even while this process is active.
+        // A host can opt into suppressing changes made while one of its windows is active.
         let suppressed_by_focus = self.window_is_active.get() && !self.announce_while_active.get();
         if !(suppressed_by_focus || ctx.owns_clipboard()) {
             ctx.handle_event(BackendEvent::ClipboardUpdated);
@@ -824,8 +825,6 @@ fn teardown(window: HWND, state: &ClipboardWindowState) {
         // SAFETY: The subclass held a reference from `Rc::into_raw`, and can't use it anymore. The
         // caller's reference keeps `state` alive past this.
         drop(unsafe { Rc::from_raw(core::ptr::from_ref(state)) });
-        // UNTESTED: A release deferred until a busy handler returns must still destroy this HWND, on its creating thread
-        // as Windows requires. Exercise a drop from inside a clipboard callback when changing teardown.
         // SAFETY: The clipboard owns this window, and teardown runs on its creating thread.
         if let Err(error) = unsafe { DestroyWindow(window) } {
             error!(%error, "Failed to destroy clipboard window");
