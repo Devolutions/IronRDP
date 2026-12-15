@@ -36,6 +36,7 @@ fn redirecting_builder() -> ConfigBuilder {
         .with_client_name("client")
         .with_clipboard(ClipboardType::Enable)
         .with_printers(true)
+        .with_easy_print(true)
         .with_drive_redirection(DriveRedirection::all())
         .with_ports(true)
         .with_audio_capture(true)
@@ -126,6 +127,7 @@ fn a_switch_launch_drops_forbidden_redirections() {
 
     assert_eq!(channels.clipboard, ClipboardType::Disable);
     assert!(!channels.rdpdr.printers);
+    assert!(!channels.easy_print);
     assert!(channels.rdpdr.drives.is_empty());
     assert!(!channels.rdpdr.ports);
     assert!(!channels.audio_capture);
@@ -153,6 +155,7 @@ fn launches_other_than_switch_ignore_the_policy(
 
     assert_eq!(channels.clipboard, ClipboardType::Enable);
     assert!(channels.rdpdr.printers);
+    assert!(channels.easy_print);
     assert!(!channels.rdpdr.drives.is_empty());
     assert!(channels.rdpdr.ports);
     assert!(channels.audio_capture);
@@ -174,6 +177,7 @@ fn an_allowing_policy_keeps_the_requested_redirections() {
 
     assert_eq!(channels.clipboard, ClipboardType::Enable);
     assert!(channels.rdpdr.printers);
+    assert!(channels.easy_print);
     assert!(!channels.rdpdr.drives.is_empty());
     assert!(channels.audio_capture);
     assert!(channels.usb.is_some());

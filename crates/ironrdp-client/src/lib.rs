@@ -22,6 +22,8 @@ pub mod cloud;
 #[cfg(feature = "w365")]
 pub mod cloud_pc_policy;
 pub mod config;
+#[cfg(all(windows, feature = "easy-print"))]
+mod easy_print;
 pub mod egfx_cache;
 #[cfg(feature = "entra-auth")]
 pub mod entra;

@@ -59,16 +59,19 @@ The queue's default datatype is not used: it can be `NT EMF 1.008` or `XPS_PASS`
 
 ### Easy Print (XPS)
 
-The backend does not set `RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT`.
-Advertising it would require:
+A printer announced with `RdpdrPrinter::with_xps` carries `RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT`, so the server may print to it through its Easy Print driver.
+Easy Print needs three pieces, which this crate provides on Windows:
 
-1. Two dynamic virtual channels from MS-RDPEXPS: `TSVCTKT` for the print ticket interface and `XPSRD` for the printer driver interface, about 40 messages in all.
-   The Easy Print driver on the server calls them synchronously while applications print, to read capabilities and convert settings.
-2. A client implementation of those calls on top of the local driver: `PTGetPrintCapabilities`, `PTConvertDevModeToPrintTicket`, `PTConvertPrintTicketToDevMode`, and `PTMergeAndValidatePrintTicket` from `prntvpt.dll`, plus `DeviceCapabilitiesW` and `DocumentPropertiesW`.
-   The asynchronous printer and document properties messages would also need a local driver UI owned by the viewer window.
-3. Handling `PAKID_PRN_USING_XPS` by switching the printer to XPS mode, so later writes are an XPS document instead of a PRN file.
-4. Printing that XPS document locally: `XPS_PASS` jobs for XPSDrv and v4 queues, or `StartXpsPrintJob` / the XPS rasterization service for GDI drivers, which is how mstsc prints on queues without an XPS pipeline.
+1. The `easy_print` module implements the `ironrdp-rdpexps` handler traits for the `TSVCTKT` and `XPSRD` channels on the local driver.
+   `WindowsPrintTicketHandler` uses the print ticket provider of `prntvpt.dll` (`PTConvertDevModeToPrintTicket`, `PTConvertPrintTicketToDevMode`, `PTMergeAndValidatePrintTicket`, `PTGetPrintCapabilities`) on a worker thread, because a provider belongs to the thread that opened it.
+   `WindowsPrinterDriverHandler` answers with `DocumentPropertiesW` and `DeviceCapabilitiesW`, and opens the asynchronous printer and document properties dialogs on their own threads, reporting each closed dialog through a callback.
+   Both resolve the server's `ClientPrinterId` through an `EasyPrintPrinters` table that the client fills with the printers it announces.
+2. `PAKID_PRN_USING_XPS` switches the printer to XPS mode in the backend.
+3. In XPS mode the printer worker prints each job with the XPS print API (`StartXpsPrintJob`), which passes the document to XPSDrv and v4 queues and converts it for GDI drivers, as mstsc does.
 
-Item 1 belongs in a new portable crate next to `ironrdp-rdpdr`, item 2 and item 4 in this crate behind the Windows target, and item 3 in `ironrdp-rdpdr` and the printer worker.
-The flag can only be advertised once all four are in place, because the server sends XPS data as soon as it accepts it.
+Gaps against Windows App:
 
+- A synchronous DOC_PROPERTIES_REQ never prompts, and the synchronous printer properties call (FunctionId 0x108) answers `E_NOTIMPL`, because a modal dialog would hold the session loop; the server uses the asynchronous requests for its dialogs.
+- GET_ALL_DEV_CAPS_REQ and MXDC_GETPDEV_ADJUSTMENT_REQ answer `E_NOTIMPL`: which capabilities the former lists, and in which order, is not documented.
+- CONVERT_DEVMODE_REQ is answered with the driver's current DEVMODE from `DocumentPropertiesW`, since an application cannot call the driver's `DrvConvertDevMode`; as the specification requires, DevmodeIn is ignored.
+- BIND_PRINTER_RSP reports the fields of the driver's default DEVMODE as its DEVMODE flags, because `PTOpenProviderEx` does not expose the provider's own.

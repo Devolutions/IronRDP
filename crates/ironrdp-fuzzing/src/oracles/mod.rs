@@ -276,6 +276,21 @@ pub fn pdu_decode(data: &[u8]) {
     let _ = decode::<ironrdp_rail::dvc::CapsConfirmPdu>(data);
     let _ = decode::<ironrdp_rail::dvc::V2CapsAdvertisePdu>(data);
     let _ = decode::<ironrdp_rail::dvc::V2CapsConfirmPdu>(data);
+    let _ = decode::<ironrdp_rdpexps::pdu::ticket::TicketRequest>(data);
+    let _ = decode::<ironrdp_rdpexps::pdu::driver::DriverRequest>(data);
+    let _ = decode::<ironrdp_rdpexps::pdu::driver::CallbackResponse>(data);
+    let _ = decode::<ironrdp_rdpexps::pdu::InterfaceRelease>(data);
+    if let Some((&function_id, data)) = data.split_first() {
+        let function_id = 0x100 + u32::from(function_id & 0x0F);
+        let _ = ironrdp_rdpexps::pdu::ticket::TicketResponse::decode_reply(
+            function_id,
+            &mut ironrdp_core::ReadCursor::new(data),
+        );
+        let _ = ironrdp_rdpexps::pdu::driver::DriverResponse::decode_reply(
+            function_id,
+            &mut ironrdp_core::ReadCursor::new(data),
+        );
+    }
     let _ = decode::<ironrdp_rdpear::AuthRedirectionPdu>(data);
     let _ = decode::<ironrdp_rdpear::RemoteGuardInnerPacket<'_>>(data);
     let _ = decode::<ironrdp_rdpear::ndr::KerberosRequest>(data);
@@ -503,6 +518,8 @@ pub fn pdu_round_trip(data: &[u8]) {
     pdu_round_trip_one!(data, ironrdp_w365::battery::BatteryPdu);
     pdu_round_trip_one!(data, ironrdp_w365::power_request::PowerRequestPdu);
     pdu_round_trip_one!(data, ironrdp_w365::screen_capture::ScreenCapturePdu);
+    pdu_round_trip_one!(data, ironrdp_rdpexps::pdu::ticket::TicketRequest);
+    pdu_round_trip_one!(data, ironrdp_rdpexps::pdu::driver::DriverRequest);
 
     // RAIL over dynamic channels
     pdu_round_trip_one!(data, ironrdp_rail::dvc::CapsAdvertisePdu);
@@ -867,6 +884,61 @@ fn dvc_server_process(input: &[u8]) {
     }
 
     impl DvcServerProcessor for NoopServerDvc {}
+}
+
+/// Drives the Easy Print ([MS-RDPEXPS]) processors, whose interface and dialog bookkeeping parses what the server
+/// sends, with the messages `input` carries.
+///
+/// The input is a sequence of messages, each a 16-bit little-endian length then that many bytes, so a run reaches
+/// state one message cannot: an initialized printer, an open dialog, and the callback reporting it.
+///
+/// [MS-RDPEXPS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
+pub fn rdpexps_channel_process(input: &[u8]) {
+    use ironrdp_dvc::DvcProcessor as _;
+    use ironrdp_rdpexps::driver::{PrinterDriverClient, PrinterDriverHandler};
+    use ironrdp_rdpexps::pdu::driver::DocumentPropertiesRequest;
+    use ironrdp_rdpexps::ticket::{PrintTicketClient, PrintTicketHandler};
+
+    const CHANNEL_ID: u32 = 1;
+
+    /// Accepts the printer and opens every dialog, so the requests reach the dialog bookkeeping.
+    struct AcceptingDriver;
+
+    impl PrinterDriverHandler for AcceptingDriver {
+        fn initialize_printer(&mut self, _client_printer_id: u32) -> u32 {
+            0
+        }
+
+        fn start_document_properties(&mut self, _channel_id: u32, _request: DocumentPropertiesRequest) -> u32 {
+            0
+        }
+
+        fn start_printer_properties(&mut self, _channel_id: u32, _flags: u32, _server_window: u64) -> u32 {
+            0
+        }
+    }
+
+    struct DefaultTicketHandler;
+
+    impl PrintTicketHandler for DefaultTicketHandler {}
+
+    let mut ticket = PrintTicketClient::new(Box::new(DefaultTicketHandler));
+    let mut driver = PrinterDriverClient::new(Box::new(AcceptingDriver));
+    let _ = ticket.start(CHANNEL_ID);
+    let _ = driver.start(CHANNEL_ID);
+    let mut rest = input;
+    while let [low, high, tail @ ..] = rest {
+        let len = usize::from(u16::from_le_bytes([*low, *high])).min(tail.len());
+        let (message, after) = tail.split_at(len);
+        let _ = ticket.process(CHANNEL_ID, message);
+        let _ = driver.process(CHANNEL_ID, message);
+        // Any dialog the message opened closes, and the server is told.
+        let _ = driver.complete_printer_properties(1, 0);
+        let _ = driver.complete_document_properties(1, 0, message.to_vec());
+        rest = after;
+    }
+    ticket.close(CHANNEL_ID);
+    driver.close(CHANNEL_ID);
 }
 
 pub fn cliprdr_channel_process(input: &[u8]) {

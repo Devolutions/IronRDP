@@ -79,6 +79,21 @@ Background daemon logs are written to `%LOCALAPPDATA%\ironrdp-agent\daemon.log` 
 The operational log is truncated as it reaches 2 MiB, including while the daemon is running.
 Passwords supplied to `connect` travel through IPC rather than child process arguments; the background daemon does not inherit the standard RDP and RD Gateway password environment variables.
 
+## Personal Microsoft accounts
+
+To sign in to a Windows PC with a personal Microsoft account, pass `MicrosoftAccount` as the domain and the full email address as the username.
+With `RDP_PASSWORD` set for the client process, run
+
+```sh
+ironrdp-agent connect --server pc.example.test --domain MicrosoftAccount --username person@example.com
+```
+
+Without an explicit domain, the client interprets the email address as a user principal name (UPN).
+The prebuilt `ironrdp-agent-v0.1.0` binaries reject the example above with `invalid username` before Windows checks the password.
+Use a build with `sspi` 0.22 or later, which [accepts `@` in down-level account names][sspi-microsoft-account].
+
+[sspi-microsoft-account]: https://github.com/Devolutions/sspi-rs/pull/719
+
 ## Experimental Remote Credential Guard
 
 Build with `--features remote-guard`.

@@ -83,6 +83,8 @@ camera = ["dep:ironrdp-rdpecam", "dep:ironrdp-rdpecam-native"]
 usb = ["dep:ironrdp-rdpeusb", "dep:ironrdp-rdpeusb-native"]
 # MS-RDPEPNP Plug and Play device redirection through an embedder-supplied backend.
 pnp = ["dep:ironrdp-rdpepnp"]
+# MS-RDPEXPS Easy Print: redirected printers print XPS through the local drivers. Windows only.
+easy-print = ["rdpdr", "dep:ironrdp-rdpexps", "dep:ironrdp-rdpdr-native"]
 cloud = [
     "dep:base64",
     "dep:picky",
@@ -142,6 +144,7 @@ all = [
     "udp",
     "usb",
     "pnp",
+    "easy-print",
     "cloud",
     "entra-auth",
 ]
@@ -225,6 +228,8 @@ ironrdp-rdpewa-native = { path = "../ironrdp-rdpewa-native", version = "0.3", op
 ironrdp-rdpecam = { path = "../ironrdp-rdpecam", version = "0.2", optional = true }
 ironrdp-rdpecam-native = { path = "../ironrdp-rdpecam-native", version = "0.2", optional = true }
 ironrdp-egfx-native = { path = "../ironrdp-egfx-native", version = "0.2" }
+ironrdp-rdpdr-native = { path = "../ironrdp-rdpdr-native", version = "0.9", optional = true }
+ironrdp-rdpexps = { path = "../ironrdp-rdpexps", version = "0.1.0", optional = true }
 socket2 = "0.6"
 uuid = "1"
 # The local time zone comes from Win32; the features that need more of the API add it.

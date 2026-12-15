@@ -1,6 +1,7 @@
 mod backend;
 mod control;
 mod directory;
+pub mod easy_print;
 mod factory;
 mod file;
 mod file_table;
@@ -15,6 +16,7 @@ mod scard;
 mod security;
 mod status;
 mod volume;
+mod xps_print;
 
 pub use backend::WindowsRdpdrBackend;
 pub use factory::{RedirectedDrive, RedirectedDriveError, RedirectedDriveFactoryError, WindowsRdpdrBackendFactory};

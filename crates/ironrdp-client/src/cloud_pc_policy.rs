@@ -63,7 +63,7 @@ pub const REGISTRY_KEY: &str = r"Software\Microsoft\Windows NT\CurrentVersion\Cl
 pub struct CloudPcRedirectionPolicy {
     /// `AllowClipboardRedirection`: the clipboard.
     pub clipboard: bool,
-    /// `AllowPrinterRedirection`: printers.
+    /// `AllowPrinterRedirection`: printers, including Easy Print.
     pub printers: bool,
     /// `AllowLocalHardDriveRedirection`: local drives.
     pub drives: bool,
@@ -144,6 +144,11 @@ impl CloudPcRedirectionPolicy {
         {
             if !self.printers {
                 channels.rdpdr.printers = false;
+                // Easy Print opens its own channel for the printers it redirects.
+                #[cfg(feature = "easy-print")]
+                {
+                    channels.easy_print = false;
+                }
             }
             // An embedder's RDPDR backend factory can supply drives without this selection; `allows_drives` covers
             // those when the connection is built.
