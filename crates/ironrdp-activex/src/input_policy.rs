@@ -19,8 +19,8 @@ use windows::Win32::UI::Input::{
 use windows::Win32::UI::WindowsAndMessaging::{
     ClipCursor, RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP, RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP,
     RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_MIDDLE_BUTTON_DOWN,
-    RI_MOUSE_MIDDLE_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP, RI_MOUSE_WHEEL, SetCursorPos,
-    ShowCursor, WM_SYSCHAR,
+    RI_MOUSE_MIDDLE_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP, RI_MOUSE_WHEEL, ShowCursor,
+    WM_SYSCHAR,
 };
 
 use super::*;
@@ -101,6 +101,7 @@ pub(super) struct InputPolicy {
     pub(super) relative_mouse_allowed: bool,
     /// `IgnoreClientSideMouseInput`.
     pub(super) ignore_client_mouse_input: bool,
+    pub(super) ignore_server_mouse_moves: bool,
     pub(super) keyboard_hook_toggle_enabled: bool,
     pub(super) keyboard_hook_toggle_key: u16,
     pub(super) super_pan_enabled: bool,
@@ -117,6 +118,7 @@ impl Default for InputPolicy {
             sas_transmission: true,
             relative_mouse_allowed: false,
             ignore_client_mouse_input: false,
+            ignore_server_mouse_moves: false,
             keyboard_hook_toggle_enabled: false,
             keyboard_hook_toggle_key: 0x20,
             super_pan_enabled: false,
@@ -720,6 +722,11 @@ pub(super) fn local_mouse_input_enabled(control: &Control) -> bool {
     compatibility.enable_mouse && !compatibility.input_policy.ignore_client_mouse_input
 }
 
+pub(super) fn server_mouse_moves_enabled(control: &Control) -> bool {
+    !control.compatibility.borrow().input_policy.ignore_server_mouse_moves
+        && control.relative_mouse.borrow().capture.is_none()
+}
+
 /// Records the server's Input Capability Set flags for the current activation.
 pub(super) fn set_server_input_flags(control: &Control, flags: InputFlags) {
     let supported = flags.contains(InputFlags::MOUSE_RELATIVE);
@@ -1131,24 +1138,21 @@ impl InputExtendedProperty {
             Self::AllowSasSequenceTransmission => policy.sas_transmission,
             Self::DisableFullScreenHotkey => policy.full_screen_hotkey_disabled,
             Self::IgnoreClientSideMouseInput => policy.ignore_client_mouse_input,
-            // The control never moves the local cursor for server pointer position updates.
-            Self::IgnoreServerGeneratedMouseMoves => true,
+            Self::IgnoreServerGeneratedMouseMoves => policy.ignore_server_mouse_moves,
             Self::KeyboardHookToggleShortcutEnabled => policy.keyboard_hook_toggle_enabled,
         }
     }
 
-    fn put(self, policy: &mut InputPolicy, value: bool) -> Result<()> {
+    fn put(self, policy: &mut InputPolicy, value: bool) {
         match self {
             Self::AllowAxToContainerEvents => policy.focus_release_events = value,
             Self::AllowRelativeMouseMode => policy.relative_mouse_allowed = value,
             Self::AllowSasSequenceTransmission => policy.sas_transmission = value,
             Self::DisableFullScreenHotkey => policy.full_screen_hotkey_disabled = value,
             Self::IgnoreClientSideMouseInput => policy.ignore_client_mouse_input = value,
-            Self::IgnoreServerGeneratedMouseMoves if value => {}
-            Self::IgnoreServerGeneratedMouseMoves => return Err(Error::from_hresult(E_NOTIMPL)),
+            Self::IgnoreServerGeneratedMouseMoves => policy.ignore_server_mouse_moves = value,
             Self::KeyboardHookToggleShortcutEnabled => policy.keyboard_hook_toggle_enabled = value,
         }
-        Ok(())
     }
 }
 
@@ -1171,12 +1175,11 @@ pub(super) fn put_input_extended_property(control: &Control, name: &str, value: 
     if value.is_null() {
         return Some(Err(Error::from_hresult(E_POINTER)));
     }
-    let result = variant_bool(unsafe { &*value }, ptr::null_mut()).and_then(|value| {
-        property.put(&mut control.compatibility.borrow_mut().input_policy, value)?;
+    let result = variant_bool(unsafe { &*value }, ptr::null_mut()).map(|value| {
+        property.put(&mut control.compatibility.borrow_mut().input_policy, value);
         if property == InputExtendedProperty::AllowRelativeMouseMode && !value {
             release_relative_mouse(control);
         }
-        Ok(())
     });
     trace_host_call(if result.is_ok() {
         "IMsRdpExtendedSettings::put_InputPolicy"
@@ -1475,6 +1478,30 @@ mod tests {
     }
 
     #[test]
+    fn server_mouse_moves_obey_the_extended_property_and_relative_capture() {
+        // oracle: user requirement to preserve server pointer positioning; MS-RDPBCGR relative pointer input.
+        let control = Control::new();
+        assert!(server_mouse_moves_enabled(&control));
+        let mut value = variant_bool_value(true);
+        put_input_extended_property(&control, "IgnoreServerGeneratedMouseMoves", &mut value)
+            .unwrap()
+            .unwrap();
+        assert!(!server_mouse_moves_enabled(&control));
+        let mut value = variant_bool_value(false);
+        put_input_extended_property(&control, "IgnoreServerGeneratedMouseMoves", &mut value)
+            .unwrap()
+            .unwrap();
+        assert!(server_mouse_moves_enabled(&control));
+        control.relative_mouse.borrow_mut().capture = Some(RelativeMouseCapture {
+            raw_input: RawMouseRegistration { token: 0 },
+            restore_position: None,
+            pressed: PointerRelFlags::empty(),
+        });
+        assert!(!server_mouse_moves_enabled(&control));
+        control.relative_mouse.borrow_mut().capture.take();
+    }
+
+    #[test]
     fn extended_input_properties_round_trip() {
         let control = Control::new();
         for name in [
@@ -1483,6 +1510,7 @@ mod tests {
             "AllowSasSequenceTransmission",
             "DisableFullScreenHotkey",
             "IgnoreClientSideMouseInput",
+            "IgnoreServerGeneratedMouseMoves",
         ] {
             for expected in [true, false] {
                 let mut value = variant_bool_value(expected);
@@ -1501,11 +1529,6 @@ mod tests {
             }
         }
 
-        let mut value = variant_bool_value(false);
-        let error = put_input_extended_property(&control, "IgnoreServerGeneratedMouseMoves", &mut value)
-            .expect("input property")
-            .expect_err("server pointer moves are never applied");
-        assert_eq!(error.code(), E_NOTIMPL);
         let mut value = variant_i32(1);
         let error = put_input_extended_property(&control, "allowrelativemousemode", &mut value)
             .expect("names are case-insensitive")

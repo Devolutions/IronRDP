@@ -882,8 +882,10 @@ instead of the container's accelerators. Setting it to false offers them to the 
   ordinary wheel events. Ctrl+Alt+\ again, focus loss, a reactivation without server support, or
   clearing the property ends it, releases buttons held through relative input, and restores the
   cursor where it was.
-- `IgnoreServerGeneratedMouseMoves` reads true because the control never moves the local cursor for
-  server pointer-position updates; setting it to false returns `E_NOTIMPL`.
+- `IgnoreServerGeneratedMouseMoves` (default false) suppresses server pointer-position updates when true.
+  Otherwise, updates move the Windows pointer only while the session is foreground and the pointer is over its visible remote viewport.
+  Positions outside that viewport, including zoom-cropped areas, are ignored.
+  Relative mouse capture also suppresses these absolute moves.
 
 Settings without an IronRDP effect accept only the value that matches IronRDP's behavior and return
 `E_NOTIMPL` otherwise:
@@ -1197,6 +1199,8 @@ The RDP worker sends tightly packed dirty regions; fully covered pending unions 
 The STA copies each region into the retained DIB by row and maps it through smart sizing and zoom to the GDI invalidation rectangle.
 The first update after activation, `ResetGraphics`, or an extent change covers the full framebuffer so resize and reactivation never depend on stale surface contents.
 Each paint composes the black letterbox areas and scaled frame into a retained client-size memory backbuffer, then copies the clipped result to the visible window so the intermediate clear is not exposed.
+Desktop and RemoteApp paints use GDI `HALFTONE` filtering when either axis shrinks, with the required brush-origin reset, rather than the default color-destructive `BLACKONWHITE` mode.
+Filtering costs more than point sampling; 1:1 and enlarged paints explicitly select `COLORONCOLOR`, even after a reduction on the same DC.
 Consumers that do not opt into dirty-region delivery keep receiving complete `RdpOutputEvent::Image` snapshots.
 
 Every connection advertises the graphics pipeline and registers the `Microsoft::Windows::RDS::Graphics` dynamic virtual channel.
@@ -1223,10 +1227,18 @@ encodings are discarded before composition and do not produce a repaint or termi
 session. The bounded truncated-Fast-Path case queues one capability-gated full-desktop recovery
 request per activation, replacing retained stale regions when the server supports Refresh Rect or
 Suppress Output.
-Remote pointer shape, visibility, and position updates are composited into that framebuffer,
-because the GDI presenter intentionally has no separate hardware-cursor overlay. This preserves
-the remote cursor through smart sizing and zoom without transferring cursor-handle ownership across
-the ActiveX host boundary.
+Remote pointers use UI-thread-owned Windows cursors, not pixels composited into the desktop framebuffer.
+Shape changes, cached shapes and pointer movement do not damage or repaint the desktop.
+The native cursor retains the server's bitmap dimensions and hotspot; smart sizing and zoom transform positions, not the cursor raster.
+The control selects the default arrow outside the remote viewport and on disconnect, honors hidden/default pointer updates, and destroys custom cursor handles when replaced or disconnected.
+Projected RemoteApp windows share that native pointer state; the connection bar and connection-health popup retain the local arrow.
+Server positions map through the desktop viewport or RemoteApp content rectangle, and the resulting local mouse message is not echoed to the server.
+Downscaled positions are limited to the available client pixels.
+Windows chooses how to display the cursor; a native handle does not guarantee a hardware cursor plane.
+
+Color, monochrome transparency and partial alpha pass through the existing pointer decoder.
+That decoder replaces legacy destination-inverting AND/XOR pixels with a checkerboard in accelerated mode, so the native cursor cannot reproduce their background-dependent inversion.
+This is a decoder limitation, not a Windows cursor limitation; the host never falls back to software cursor composition.
 
 New connections enable IronRDP's Windows-native CLIPRDR backend, which synchronizes the system
 clipboard with the remote session. Its window-bound listener stays on the ActiveX STA for the whole

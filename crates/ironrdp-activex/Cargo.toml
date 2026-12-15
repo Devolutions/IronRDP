@@ -31,6 +31,7 @@ ironrdp-core = { path = "../ironrdp-core", version = "0.3" }
 ironrdp-daemon = { path = "../ironrdp-daemon", version = "0.1" }
 ironrdp-displaycontrol = { path = "../ironrdp-displaycontrol", version = "0.11" }
 ironrdp-egfx = { path = "../ironrdp-egfx", version = "0.5" }
+ironrdp-graphics = { path = "../ironrdp-graphics", version = "0.11" }
 ironrdp-input = { path = "../ironrdp-input", version = "0.9" }
 ironrdp-mstsgu = { path = "../ironrdp-mstsgu", version = "0.1" }
 ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.11" }
@@ -80,6 +81,7 @@ windows-core = "0.62"
 [target.'cfg(windows)'.dev-dependencies]
 proptest.workspace = true
 rstest.workspace = true
+windows = { version = "0.62", features = ["Win32_System_StationsAndDesktops"] }
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0"
