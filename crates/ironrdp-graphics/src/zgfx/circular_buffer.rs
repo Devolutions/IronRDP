@@ -26,15 +26,11 @@ impl FixedCircularBuffer {
             ));
         }
 
-        let position = if self.position >= offset {
+        let position = if offset <= self.position {
             self.position - offset
         } else {
             self.position + (self.buffer.len() - offset)
         };
-        if length <= offset && length <= self.buffer.len() - position {
-            output.extend_from_slice(&self.buffer[position..position + length]);
-            return Ok(());
-        }
 
         // Seed the output with up to one complete period, borrowing at
         // most two spans if it wraps around the history ring.

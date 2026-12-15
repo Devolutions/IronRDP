@@ -1,5 +1,7 @@
 //! MSB-first reader for a compressed segment in [MS-RDPEGFX §3.1.9.1.2].
 //! A token prefix is at most nine bits, so two adjacent bytes suffice at any bit offset.
+//! Unlike the RLGR bit reader, ZGFX needs a bit-precise end inside the last byte,
+//! a non-consuming prefix lookup, wide match fields and borrowed byte-aligned runs.
 //!
 //! [MS-RDPEGFX §3.1.9.1.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/2681e919-443d-4689-a1c6-9af4bfcc1d5a
 

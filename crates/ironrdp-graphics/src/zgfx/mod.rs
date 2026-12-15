@@ -193,8 +193,12 @@ impl Decompressor {
                         distance_value_size,
                         distance_base,
                     } => {
-                        // The running count is checked after every token.
-                        let remaining = MAX_DECOMPRESSED_PER_SEGMENT - bytes_written;
+                        let remaining = MAX_DECOMPRESSED_PER_SEGMENT.checked_sub(bytes_written).ok_or(
+                            ZgfxError::SegmentDecompressedSizeExceedsLimit {
+                                decompressed: bytes_written,
+                                limit: MAX_DECOMPRESSED_PER_SEGMENT,
+                            },
+                        )?;
                         bytes_written += handle_match(
                             &mut bits,
                             distance_value_size,
@@ -374,9 +378,18 @@ enum TokenType {
 static TOKEN_LOOKUP: LazyLock<[Option<&'static Token>; 512]> = LazyLock::new(|| {
     let mut table = [None; 512];
     for token in TOKEN_TABLE.iter() {
+        // INVARIANT: codes are prefix-free, fit in the lookahead and
+        // reserve the single zero bit for the inline literal path.
+        debug_assert!((1..=9).contains(&token.prefix.len()));
+        debug_assert!(match token.ty {
+            TokenType::NullLiteral => token.prefix.len() == 1 && !token.prefix[0],
+            _ => token.prefix[0],
+        });
         let width = 9 - token.prefix.len();
         let first = token.prefix.load_be::<usize>() << width;
-        table[first..first + (1 << width)].fill(Some(token));
+        let slots = &mut table[first..first + (1 << width)];
+        debug_assert!(slots.iter().all(Option::is_none));
+        slots.fill(Some(token));
     }
     table
 });
@@ -720,7 +733,7 @@ impl From<io::Error> for ZgfxError {
 
 /// Consecutive Windows PDUs and their expected output, in history order.
 #[doc(hidden)]
-#[cfg(any(test, feature = "__test"))]
+#[cfg(any(test, feature = "__bench"))]
 pub const WINDOWS_GRAPHICS_PDUS: [(&[u8], &[u8]); 5] = [
     (
         include_bytes!("test_assets/encoded.0.bin"),
