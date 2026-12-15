@@ -1304,8 +1304,7 @@ const DISPLAY_CONTROL_READY_TIMEOUT: Duration = Duration::from_secs(8);
 // fallback. Without it, a fallback reconnect can immediately follow the initial
 // CapabilitiesTimedOut reconnect (itself already a full CredSSP handshake), and some
 // RDP hosts reject the third rapid-fire logon attempt with STATUS_LOGON_FAILURE even
-// though credentials are correct. Mirrors the delay already used by
-// `confirm_auto_reconnect` for transport-failure retries.
+// though credentials are correct. Uses a similar bounded cooldown to `confirm_auto_reconnect`.
 const RESIZE_FALLBACK_RECONNECT_COOLDOWN: Duration = Duration::from_secs(2);
 
 /// The largest virtual desktop width or height the GCC Client Monitor Data block may describe.
@@ -5400,7 +5399,7 @@ fn drawing_orders_config(color_depth: Option<u32>) -> Option<ironrdp_session::Dr
 /// even though the credentials are correct.
 async fn notify_shutdown_before_reconnect(
     writer: &mut ironrdp_tokio::TokioFramed<tokio::io::WriteHalf<Box<dyn AsyncReadWrite + Unpin + Send + Sync>>>,
-    active_stage: &ironrdp_session::ActiveStage,
+    active_stage: &ActiveStage,
 ) {
     let Ok(outputs) = active_stage.graceful_shutdown() else {
         return;
