@@ -809,9 +809,10 @@ Driver claims and remote USB access require hardware validation.
 `EnableWindowsKey` controls left/right Windows-key fast-path forwarding.
 A key-up matching a key forwarded before the setting changed is preserved so the remote modifier state cannot become stuck.
 `KeyboardHookMode` accepts only the public values `0` (local), `1` (remote), and `2` (remote only while full screen); invalid values return `E_INVALIDARG`.
-A low-level hook captures these keys only while the renderer has focus in the foreground window and the policy routes them remotely.
+The low-level hook stays installed while the renderer has focus so routing changes take effect without waiting for a focus change.
+It forwards new Windows-key presses only from a focused renderer in the foreground window when the policy routes them remotely.
 Losing focus removes the hook and releases held remote keys, so local dialogs retain local Windows-key shortcuts.
-A held key's typematic repeats, including repeats Windows coalesces into one message, reach the server as repeated key presses without intermediate releases.
+In the desktop renderer, typematic repeats, including repeats Windows coalesces into one message, reach the server as key presses without intermediate releases.
 
 #### Keyboard hotkeys and input policy
 

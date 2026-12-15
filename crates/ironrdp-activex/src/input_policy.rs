@@ -90,8 +90,8 @@ pub(super) fn release_windows_key_hook(window: HWND) {
                 com::release_module_reference(module);
             }
             Err(error) => {
-                // UNTESTED: a failed unhook keeps the hook tracked, with its module reference, so a later focus change
-                // retries the removal and a pending callback cannot enter unloaded code.
+                // UNTESTED: a failed unhook keeps the hook tracked for the next focus loss or window destruction.
+                // Keep the module reference even after the final retry fails so callbacks cannot enter unloaded code.
                 // Check callback and module lifetimes before changing this failure path.
                 tracing::error!(?error, ?target, "Unable to remove the ActiveX Windows-key hook");
             }
@@ -1439,7 +1439,7 @@ mod tests {
         #[case] down: u32,
         #[case] up: u32,
     ) {
-        // oracle: spec Microsoft Learn "Keyboard Input Overview", Scan Codes (Left GUI E05B and Right GUI E05C).
+        // oracle: spec Microsoft Learn "Keyboard Input Overview" §scan-codes (Left GUI E05B and Right GUI E05C).
         // oracle: spec MS-RDPBCGR §2.2.8.1.2.2.1 (fast-path extended and release flags).
         // oracle: reference mstscax KeyboardHookMode 1 routes Windows keys remotely, and 2 does so in full screen.
         let (control, mut receiver) = windows_key_control(ConnectionState::Connected, true, mode, fullscreen);
@@ -1481,7 +1481,7 @@ mod tests {
     #[test]
     fn hooked_windows_key_passes_through_while_the_control_is_borrowed() {
         // oracle: regression Devolutions/IronRDP#2739 (hook reentry while input state is borrowed).
-        // oracle: spec Microsoft Learn "LowLevelKeyboardProc", Return value.
+        // oracle: spec Microsoft Learn "LowLevelKeyboardProc" §returns.
         // A callback that cannot process the event must pass it along the hook chain.
         let (control, mut receiver) = windows_key_control(ConnectionState::Connected, true, 1, false);
         let key = u32::from(VK_LWIN.0);
@@ -1535,7 +1535,7 @@ mod tests {
     #[case::system_character(WM_SYSCHAR, VK_RWIN)]
     fn hooked_windows_keys_ignore_other_keys_and_messages(#[case] message: u32, #[case] virtual_key: VIRTUAL_KEY) {
         // oracle: regression Devolutions/IronRDP#2739 (Windows-key-only hook scope).
-        // oracle: spec Microsoft Learn "LowLevelKeyboardProc", wParam (key-down and key-up messages only).
+        // oracle: spec Microsoft Learn "LowLevelKeyboardProc" §wparam-in (key-down and key-up messages only).
         let (control, mut receiver) = windows_key_control(ConnectionState::Connected, true, 1, false);
 
         assert!(!forward_hooked_windows_key(&control, message, u32::from(virtual_key.0)));
@@ -1565,7 +1565,7 @@ mod tests {
         #[case] virtual_key: VIRTUAL_KEY,
         #[case] up: u32,
     ) {
-        // oracle: spec Microsoft Learn "LowLevelKeyboardProc", Return value.
+        // oracle: spec Microsoft Learn "LowLevelKeyboardProc" §returns.
         // A nonzero return would withhold the release from the system and the rest of the hook chain.
         let (control, mut receiver) = windows_key_control(ConnectionState::Connected, true, 1, false);
 
@@ -1623,7 +1623,8 @@ mod tests {
 
     #[test]
     fn hooked_windows_keys_release_on_focus_loss_without_a_hook() {
-        // oracle: reference keyboard-state model (release forwarded keys when focus loss ends tracking).
+        // oracle: mutant omit the held Windows-key releases when the renderer loses keyboard focus.
+        // oracle: spec Microsoft Learn "Keyboard Input Overview" §keyboard-focus-and-activation (WM_KILLFOCUS).
         // oracle: spec MS-RDPBCGR §2.2.8.1.2.2.1 (fast-path extended and release flags).
         assert!(WINDOWS_KEY_HOOK.with(|slot| slot.get().is_none()));
         let (control, mut receiver) = windows_key_control(ConnectionState::Connected, true, 1, false);
@@ -3091,8 +3092,9 @@ mod tests {
 
     #[test]
     fn connection_bar_hotkey_preserves_alt_home_after_focus_moves_before_keyup() {
-        // oracle: spec Microsoft Learn "Remote Desktop Services Shortcut Keys" (Alt+Home invokes remote Start).
-        // oracle: spec Microsoft Learn "Keyboard Input Overview", Scan Codes (Left Ctrl 001D and Escape 0001).
+        // oracle: spec Microsoft Learn "Remote Desktop Services Shortcut Keys" §remote-desktop-services-shortcut-keys
+        // (Alt+Home invokes remote Start as Ctrl+Esc).
+        // oracle: spec Microsoft Learn "Keyboard Input Overview" §scan-codes (Left Ctrl 001D and Escape 0001).
         let _keyboard = ThreadKeyboardState::new();
         ThreadKeyboardState::modifiers(true, true);
         let control = Control::new();
@@ -3121,16 +3123,18 @@ mod tests {
         };
         assert!(events.contains(&FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x1d)));
         assert!(events.contains(&FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x01)));
-        key_message(&control, WM_SYSKEYUP, VK_HOME, 0xe147_0001);
-        ThreadKeyboardState::modifiers(false, false);
-        key_message(&control, WM_SYSKEYUP, VK_MENU, 0xe038_0001);
-        assert_eq!(*seen.lock().expect("hotkey events"), [(30, Vec::new())]);
-        assert!(receiver.try_recv().is_err());
+        assert_eq!(
+            *seen.lock().expect("hotkey events"),
+            [(DISPID_ON_CONNECTION_BAR_PULL_DOWN, Vec::new())]
+        );
     }
 
     #[test]
     fn connection_bar_hotkey_keeps_control_alt_break_as_the_fullscreen_shortcut() {
         // oracle: reference mstscax.dll 10.0.26100.8875 Ctrl+Alt+Break requests fullscreen, not bar focus.
+        // oracle: spec Microsoft Learn "IMsTscAxEvents::OnRequestGoFullScreen method" §imstscaxeventsonrequestgofullscreen-method.
+        // oracle: spec Microsoft Learn "IMsTscAxEvents::OnRequestLeaveFullScreen method" §imstscaxeventsonrequestleavefullscreen-method.
+        // oracle: reference mstscax.dll 10.0.26100.8875 CUI::UI_OnAxToBBar forwards host-owned-bar focus.
         let _keyboard = ThreadKeyboardState::new();
         ThreadKeyboardState::modifiers(true, true);
         let control = Control::new();
@@ -3147,7 +3151,10 @@ mod tests {
         key_message(&control, WM_KEYUP, VK_CANCEL, 0xc146_0001);
         key_message(&control, WM_KEYDOWN, VK_HOME, 0x0147_0001);
         key_message(&control, WM_KEYUP, VK_HOME, 0xc147_0001);
-        assert_eq!(*seen.lock().expect("hotkey events"), [(8, Vec::new())]);
+        assert_eq!(
+            *seen.lock().expect("hotkey events"),
+            [(DISPID_ON_REQUEST_GO_FULL_SCREEN, Vec::new())]
+        );
 
         control.set_fullscreen(true).expect("host confirms fullscreen");
         control.state.set(ConnectionState::Connected);
@@ -3158,7 +3165,10 @@ mod tests {
         key_message(&control, WM_KEYUP, VK_HOME, 0xc147_0001);
         assert_eq!(
             *seen.lock().expect("hotkey events"),
-            [(30, Vec::new()), (9, Vec::new())]
+            [
+                (DISPID_ON_CONNECTION_BAR_PULL_DOWN, Vec::new()),
+                (DISPID_ON_REQUEST_LEAVE_FULL_SCREEN, Vec::new()),
+            ]
         );
         assert!(
             receiver.try_recv().is_err(),

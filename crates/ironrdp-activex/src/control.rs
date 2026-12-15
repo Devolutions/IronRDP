@@ -10511,15 +10511,12 @@ impl Control {
     }
 
     fn focus_connection_bar(&self) {
-        if self.state.get() != ConnectionState::Connected {
+        if self.state.get() != ConnectionState::Connected || !self.settings.borrow().fullscreen {
             return;
         }
         let native_shell_presentation = self.native_connection_bar_actions_enabled();
         let (built_in_bar, host_owned_bar) = {
             let settings = self.settings.borrow();
-            if !settings.fullscreen {
-                return;
-            }
             let compatibility = self.compatibility.borrow();
             (
                 connection_bar_is_eligible(
@@ -24464,7 +24461,7 @@ try {
         *control.input_sender.borrow_mut() = Some(sender);
         control.state.set(ConnectionState::Connected);
 
-        // oracle: spec Microsoft Learn "WM_KEYDOWN message", lParam (previous key state, extended flag, repeat count).
+        // oracle: spec Microsoft Learn "WM_KEYDOWN message" §parameters (lParam bits 30, 24, and 0-15).
         // oracle: reference Windows mstscax forwards a held key as make, a make per repeat, then break.
         let extended_bit = if extended { 0x0100_0000 } else { 0 };
         let key_data = extended_bit | (u32::from(code) << 16);
@@ -24501,7 +24498,7 @@ try {
     #[test]
     fn renderer_key_repeat_splits_an_oversized_fast_path_batch() {
         // oracle: spec MS-RDPBCGR §2.2.8.1.2 (client fast-path numEvents is limited to 255).
-        // oracle: spec Microsoft Learn "WM_KEYDOWN message", lParam (repeat count).
+        // oracle: spec Microsoft Learn "WM_KEYDOWN message" §parameters (lParam bits 0-15).
         let control = Control::new();
         control.compatibility.borrow_mut().allow_background_input = 1;
         let (sender, mut receiver) = RdpInputSender::channel(4);
