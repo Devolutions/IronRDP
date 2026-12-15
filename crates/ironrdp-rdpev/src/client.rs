@@ -237,7 +237,7 @@ impl TsmfSession {
         stream_id: u32,
         data_duration: u64,
         cb_data: u64,
-    ) -> PduResult<Vec<SvcMessage>> {
+    ) -> PduResult<ChannelMessages> {
         const CONTEXT: &str = "TsmfSession::playback_ack";
 
         let channel_id = self
@@ -250,7 +250,9 @@ impl TsmfSession {
             data_duration,
             cb_data,
         };
-        encode_dvc_messages(channel_id, vec![Box::new(ack)], ChannelFlags::empty()).map_err(|error| encode_err!(error))
+        let messages = encode_dvc_messages(channel_id, vec![Box::new(ack)], ChannelFlags::empty())
+            .map_err(|error| encode_err!(error))?;
+        Ok(ChannelMessages { channel_id, messages })
     }
 
     /// Encodes a client event notification on the stream's channel, or on the presentation's control channel when no
@@ -261,7 +263,7 @@ impl TsmfSession {
         stream_id: u32,
         event_id: ClientEventId,
         data: Vec<u8>,
-    ) -> PduResult<Vec<SvcMessage>> {
+    ) -> PduResult<ChannelMessages> {
         const CONTEXT: &str = "TsmfSession::client_event";
 
         let channel_id = {
@@ -277,13 +279,22 @@ impl TsmfSession {
             event_id,
             data,
         };
-        encode_dvc_messages(channel_id, vec![Box::new(notification)], ChannelFlags::empty())
-            .map_err(|error| encode_err!(error))
+        let messages = encode_dvc_messages(channel_id, vec![Box::new(notification)], ChannelFlags::empty())
+            .map_err(|error| encode_err!(error))?;
+        Ok(ChannelMessages { channel_id, messages })
     }
 
     fn lock(&self) -> MutexGuard<'_, SessionState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Encoded messages for one dynamic channel, which the session's caller sends outside the channel's processor.
+#[derive(Debug)]
+pub struct ChannelMessages {
+    /// The dynamic channel the messages are addressed to.
+    pub channel_id: u32,
+    pub messages: Vec<SvcMessage>,
 }
 
 struct Presentation {

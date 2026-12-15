@@ -86,18 +86,17 @@ impl TsmfPlayer {
         let events = poll
             .events
             .into_iter()
-            .filter_map(|event| match event {
-                EngineEvent::Ack { key, stream, ack } => Some(TsmfEvent::Ack {
+            .map(|event| match event {
+                EngineEvent::Ack { key, stream, ack } => TsmfEvent::Ack {
                     presentation_id: key,
                     stream_id: stream,
                     throttle_duration: ack.throttle_duration,
                     data_len: ack.data_len,
-                }),
-                EngineEvent::StreamEnded { key, stream } => Some(TsmfEvent::EndOfStream {
+                },
+                EngineEvent::StreamEnded { key, stream } => TsmfEvent::EndOfStream {
                     presentation_id: key,
                     stream_id: stream,
-                }),
-                EngineEvent::NaturalSize { .. } | EngineEvent::DecoderFailed { .. } => None,
+                },
             })
             .collect();
         TsmfPoll {

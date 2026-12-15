@@ -72,14 +72,6 @@ impl MediaClock {
         self.anchor = None;
     }
 
-    /// Moves a paused or running clock to `position` without changing whether it runs.
-    pub fn seek(&mut self, position: MediaTime, now: Instant) {
-        self.position = position;
-        if self.anchor.is_some() {
-            self.anchor = Some(now);
-        }
-    }
-
     /// Changes the playback rate from `now` on; a rate that is not positive pauses the clock.
     pub fn set_rate(&mut self, rate: f64, now: Instant) {
         if rate.is_nan() || rate <= 0.0 {
@@ -91,18 +83,5 @@ impl MediaClock {
             self.anchor = Some(now);
         }
         self.rate = rate;
-    }
-
-    /// Returns when the clock reaches `target`, or `None` when it is paused or past it.
-    pub fn instant_of(&self, target: MediaTime, now: Instant) -> Option<Instant> {
-        self.anchor?;
-        let ahead = target.saturating_sub(self.time(now));
-        if ahead <= 0 {
-            return Some(now);
-        }
-        #[expect(clippy::as_conversions, reason = "an i64 tick count fits a f64 closely enough")]
-        #[expect(clippy::cast_precision_loss, reason = "sub-tick precision is not needed")]
-        let seconds = ahead as f64 / TICKS_PER_SECOND as f64 / self.rate;
-        now.checked_add(core::time::Duration::try_from_secs_f64(seconds).ok()?)
     }
 }

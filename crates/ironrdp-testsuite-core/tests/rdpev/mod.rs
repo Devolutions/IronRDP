@@ -3,6 +3,7 @@
 //! `crates/ironrdp-rdpev/PROTOCOL.md` records it.
 
 mod client;
+mod h264;
 mod pdu;
 
 use ironrdp_dvc::pdu::{DrdynvcClientPdu, DrdynvcDataPdu};

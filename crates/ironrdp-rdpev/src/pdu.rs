@@ -276,12 +276,6 @@ impl TsmmCapability {
             data: value.to_le_bytes().to_vec(),
         }
     }
-
-    /// Returns the data as a 32-bit value when it is exactly four bytes long.
-    pub fn u32_value(&self) -> Option<u32> {
-        let bytes: [u8; 4] = self.data.as_slice().try_into().ok()?;
-        Some(u32::from_le_bytes(bytes))
-    }
 }
 
 impl Encode for TsmmCapability {
@@ -1433,7 +1427,7 @@ client_message! {
         message_id: u32,
         result: u32,
     }
-    size: |_s| 4 /* Results */,
+    size: |_s| 4 /* Result */,
     encode: |s, dst| {
         dst.write_u32(s.result);
     },

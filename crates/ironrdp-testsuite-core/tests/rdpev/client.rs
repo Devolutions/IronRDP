@@ -692,36 +692,44 @@ fn presentation_messages_reach_the_handler() {
     );
 }
 
-// oracle: spec MS-RDPEV §3.3.5.3.2.10, which ignores the source rectangle at version 2 or below
-#[rstest]
-#[case::version_3(3, true)]
-#[case::version_2(2, false)]
-fn source_rectangle_depends_on_the_advertised_version(#[case] version: u32, #[case] honored: bool) {
+const SOURCE_RECT: NormalizedRect = NormalizedRect {
+    left: 0.25,
+    top: 0.0,
+    right: 0.75,
+    bottom: 1.0,
+};
+
+/// Sends a Set Source Video Rect to a client that advertised capability `version`, and returns the events it raised.
+fn events_of_a_source_rectangle_at_version(version: u32) -> Vec<Event> {
     let mut capabilities = ClientCapabilities::new(PlatformCapability::MF, AudioSupport::SUPPORTED);
     capabilities.version = version;
     let mut harness = Harness::with(capabilities, Vec::new(), true, true).set_up();
     harness.take_events();
-    let rect = NormalizedRect {
-        left: 0.25,
-        top: 0.0,
-        right: 0.75,
-        bottom: 1.0,
-    };
 
     harness.send_control(
         0,
         ServerDataMessage::SetSourceVideoRect {
             presentation_id: presentation(),
-            rect,
+            rect: SOURCE_RECT,
         },
     );
 
-    let expected = if honored {
-        vec![Event::SourceRect(presentation(), rect)]
-    } else {
-        Vec::new()
-    };
-    assert_eq!(harness.take_events(), expected);
+    harness.take_events()
+}
+
+// oracle: spec MS-RDPEV §3.3.5.3.2.10 (the client sets the source rectangle when it advertised a version above 2)
+#[test]
+fn source_rectangle_is_honored_at_version_3() {
+    assert_eq!(
+        events_of_a_source_rectangle_at_version(3),
+        [Event::SourceRect(presentation(), SOURCE_RECT)]
+    );
+}
+
+// oracle: spec MS-RDPEV §3.3.5.3.2.10 (the client ignores the source rectangle at version 2 or below)
+#[test]
+fn source_rectangle_is_ignored_at_version_2() {
+    assert!(events_of_a_source_rectangle_at_version(2).is_empty());
 }
 
 // oracle: spec MS-RDPEV §3.3.5.2.2 (a notification once a start or stop command is processed) and the §4.2 Client Event Notification dump (stream ID 0)
@@ -767,14 +775,31 @@ fn playback_acknowledgment_goes_on_the_stream_channel() {
         .playback_ack(presentation(), STREAM, 0x5_1615, 0x7e2)
         .expect("encode acknowledgment");
 
+    assert_eq!(messages.channel_id, STREAM_CHANNEL);
     assert_eq!(
-        dvc_payloads(&messages),
+        dvc_payloads(&messages.messages),
         [(
             STREAM_CHANNEL,
             bytes("01000040 00000000 00010000 01000000 15160500 00000000 e2070000 00000000")
         )]
     );
-    assert!(harness.session.playback_ack(presentation(), 5, 0, 0).is_err());
+}
+
+// oracle: mutant a notification encoded for a channel the server no longer has open, or for no channel at all
+#[test]
+fn notifications_without_a_channel_are_refused() {
+    let mut harness = Harness::new().set_up();
+
+    let unbound_ack = harness.session.playback_ack(presentation(), 5, 0, 0);
+    harness.stream.close(STREAM_CHANNEL);
+    harness.control.close(CONTROL_CHANNEL);
+    let event_after_shutdown =
+        harness
+            .session
+            .client_event(presentation(), 0, ClientEventId::STOP_COMPLETED, Vec::new());
+
+    assert!(unbound_ack.is_err());
+    assert!(event_after_shutdown.is_err());
 }
 
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdpev/PROTOCOL.md §Client notifications
@@ -793,7 +818,8 @@ fn client_events_go_on_the_stream_or_control_channel(#[case] stream_id: u32, #[c
     let mut expected = bytes("01000040 00000000 01010000");
     expected.extend_from_slice(&stream_id.to_le_bytes());
     expected.extend_from_slice(&bytes("c9000000 00000000"));
-    assert_eq!(dvc_payloads(&messages), [(channel_id, expected)]);
+    assert_eq!(messages.channel_id, channel_id);
+    assert_eq!(dvc_payloads(&messages.messages), [(channel_id, expected)]);
 }
 
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdpev/PROTOCOL.md §Presentation lifecycle
@@ -807,10 +833,4 @@ fn closing_the_control_channel_shuts_the_presentation_down() {
     harness.control.close(CONTROL_CHANNEL);
 
     assert_eq!(harness.take_events(), [Event::Shutdown(presentation())]);
-    assert!(
-        harness
-            .session
-            .client_event(presentation(), 0, ClientEventId::STOP_COMPLETED, Vec::new())
-            .is_err()
-    );
 }

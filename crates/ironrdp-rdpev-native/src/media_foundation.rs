@@ -8,29 +8,23 @@ use ironrdp_rdpev::pdu::{Guid, TsAmMediaType};
 use tracing::{debug, trace, warn};
 use windows::Win32::Media::MediaFoundation::{
     AM_MEDIA_TYPE, FORMAT_MFVideoFormat, IMFActivate, IMFMediaType, IMFSample, IMFTransform, MF_E_NOTACCEPTING,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_BITS_PER_SAMPLE,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AUDIO_BITS_PER_SAMPLE,
     MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
-    MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_SUBTYPE, MF_MT_USER_DATA, MF_VERSION,
-    MFAudioFormat_AAC, MFAudioFormat_ALAC, MFAudioFormat_Dolby_AC3, MFAudioFormat_Dolby_DDPlus, MFAudioFormat_FLAC,
-    MFAudioFormat_Float, MFAudioFormat_MP3, MFAudioFormat_Opus, MFAudioFormat_PCM, MFAudioFormat_Vorbis,
+    MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_VERSION, MFAudioFormat_Float, MFAudioFormat_PCM,
     MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFInitMediaTypeFromAMMediaType,
-    MFInitMediaTypeFromMFVideoFormat, MFMediaType_Audio, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup,
+    MFInitMediaTypeFromMFVideoFormat, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup,
     MFT_CATEGORY_AUDIO_DECODER, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER,
     MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVIDEOFORMAT, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC,
-    MFVideoFormat_I420, MFVideoFormat_IYUV, MFVideoFormat_MP4V, MFVideoFormat_MPEG2, MFVideoFormat_NV12,
-    MFVideoFormat_RGB32, MFVideoFormat_VP80, MFVideoFormat_VP90, MFVideoFormat_WVC1, MFVideoFormat_YUY2,
-    MFVideoFormat_YV12,
+    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVIDEOFORMAT, MFVideoFormat_H264, MFVideoFormat_I420, MFVideoFormat_IYUV,
+    MFVideoFormat_NV12, MFVideoFormat_RGB32, MFVideoFormat_YUY2, MFVideoFormat_YV12,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
 use windows::core::GUID;
 
-use crate::engine::{
-    AudioCodec, Decoded, Decoder, DecoderBackend, Packet, PcmBlock, TrackFormat, TrackKind, VideoCodec,
-};
-use crate::h264::{AvcConfig, parse_avcc, parse_mpeg2_video_info, to_annex_b};
+use crate::engine::{Decoded, Decoder, DecoderBackend, Packet, PcmBlock, TrackFormat, TrackKind};
 use crate::picture::{Picture, PixelLayout, RawPicture};
+use ironrdp_rdpev::h264::{AvcConfig, parse_mpeg2_video_info, to_annex_b};
 
 /// `FORMAT_MPEG2Video`, the DirectShow format block of `avc1` streams.
 const FORMAT_MPEG2_VIDEO: GUID = GUID::from_u128(0xe06d80e3_db46_11cf_b4d1_00805f6cbbea);
@@ -511,54 +505,6 @@ fn input_type(format: &TrackFormat) -> windows::core::Result<Option<InputType>> 
                 init_from_am_media_type(&media_type, am)?;
             }
         }
-        TrackFormat::Video(video) => {
-            let subtype = match video.codec {
-                VideoCodec::H264 => MFVideoFormat_H264,
-                VideoCodec::Hevc => MFVideoFormat_HEVC,
-                VideoCodec::Vp8 => MFVideoFormat_VP80,
-                VideoCodec::Vp9 => MFVideoFormat_VP90,
-                VideoCodec::Av1 => MFVideoFormat_AV1,
-                VideoCodec::Mpeg2 => MFVideoFormat_MPEG2,
-                VideoCodec::Mpeg4 => MFVideoFormat_MP4V,
-                VideoCodec::Vc1 => MFVideoFormat_WVC1,
-            };
-            set_video(&media_type, subtype, Some((video.width, video.height)))?;
-            if video.codec == VideoCodec::H264 && !video.extra_data.is_empty() {
-                avc = parse_avcc(&video.extra_data);
-            } else if !video.extra_data.is_empty() {
-                // SAFETY: valid media type and static key.
-                unsafe { media_type.SetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &video.extra_data) }?;
-            }
-        }
-        TrackFormat::Audio(audio) => {
-            let subtype = match audio.codec {
-                AudioCodec::Aac => MFAudioFormat_AAC,
-                AudioCodec::Mp3 => MFAudioFormat_MP3,
-                AudioCodec::Opus => MFAudioFormat_Opus,
-                AudioCodec::Flac => MFAudioFormat_FLAC,
-                AudioCodec::Vorbis => MFAudioFormat_Vorbis,
-                AudioCodec::Ac3 => MFAudioFormat_Dolby_AC3,
-                AudioCodec::Eac3 => MFAudioFormat_Dolby_DDPlus,
-                AudioCodec::Alac => MFAudioFormat_ALAC,
-                AudioCodec::PcmS16 => return Ok(None),
-            };
-            set_guid(&media_type, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
-            set_guid(&media_type, &MF_MT_SUBTYPE, &subtype)?;
-            set_u32(&media_type, &MF_MT_AUDIO_SAMPLES_PER_SECOND, audio.sample_rate)?;
-            set_u32(&media_type, &MF_MT_AUDIO_NUM_CHANNELS, u32::from(audio.channels))?;
-            if audio.codec == AudioCodec::Aac {
-                // HEAACWAVEINFO after WAVEFORMATEX: raw AAC payload, profile level not given, then the
-                // AudioSpecificConfig.
-                let mut user_data = vec![0, 0, 0xFE, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-                user_data.extend_from_slice(&audio.extra_data);
-                set_u32(&media_type, &MF_MT_AAC_PAYLOAD_TYPE, 0)?;
-                // SAFETY: valid media type and static key.
-                unsafe { media_type.SetBlob(&MF_MT_USER_DATA, &user_data) }?;
-            } else if !audio.extra_data.is_empty() {
-                // SAFETY: valid media type and static key.
-                unsafe { media_type.SetBlob(&MF_MT_USER_DATA, &audio.extra_data) }?;
-            }
-        }
     }
     // SAFETY: valid media type and static keys.
     let major = unsafe { media_type.GetGUID(&MF_MT_MAJOR_TYPE) }?;
@@ -586,11 +532,6 @@ fn set_video(media_type: &IMFMediaType, subtype: GUID, size: Option<(u32, u32)>)
 fn set_guid(media_type: &IMFMediaType, key: &GUID, value: &GUID) -> windows::core::Result<()> {
     // SAFETY: valid media type, key and value.
     unsafe { media_type.SetGUID(key, value) }
-}
-
-fn set_u32(media_type: &IMFMediaType, key: &GUID, value: u32) -> windows::core::Result<()> {
-    // SAFETY: valid media type and key.
-    unsafe { media_type.SetUINT32(key, value) }
 }
 
 /// Reads the picture size from the `BITMAPINFOHEADER` of a `VIDEOINFOHEADER2` format block.

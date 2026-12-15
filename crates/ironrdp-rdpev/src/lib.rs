@@ -7,6 +7,7 @@
 pub const CHANNEL_NAME: &str = "TSMF";
 
 pub mod client;
+pub mod h264;
 pub mod pdu;
 
-pub use client::{AllocatorProperties, ClientCapabilities, MediaHandler, TsmfClient, TsmfSession};
+pub use client::{AllocatorProperties, ChannelMessages, ClientCapabilities, MediaHandler, TsmfClient, TsmfSession};

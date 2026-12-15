@@ -684,6 +684,23 @@ pub fn egfx_avc420_decode(data: &[u8]) {
     }
 }
 
+/// Reads arbitrary bytes as the `avc1` format block of a TSMF media type and as a length-prefixed sample, as the
+/// TSMF player does with server data before decoding it.
+pub fn rdpev_h264(data: &[u8]) {
+    use ironrdp_rdpev::h264::{parse_mpeg2_video_info, to_annex_b};
+
+    if let Some(config) = parse_mpeg2_video_info(data) {
+        assert!(matches!(config.nal_length_size, 1 | 2 | 4));
+    }
+    for nal_length_size in [1, 2, 4] {
+        let mut out = Vec::new();
+        if to_annex_b(data, nal_length_size, &mut out) && nal_length_size == 4 {
+            // A 4-byte length becomes a 4-byte start code.
+            assert_eq!(out.len(), data.len());
+        }
+    }
+}
+
 /// Reads arbitrary bytes as H.264 Annex B access units and NAL units, as the web client's
 /// WebCodecs backend does with server data before configuring a decoder.
 pub fn egfx_annex_b(data: &[u8]) {

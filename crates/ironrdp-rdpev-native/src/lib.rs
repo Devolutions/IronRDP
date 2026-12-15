@@ -6,7 +6,6 @@ use std::sync::Arc;
 mod audio_output;
 pub mod clock;
 pub mod engine;
-pub mod h264;
 #[cfg(windows)]
 mod media_foundation;
 pub mod picture;

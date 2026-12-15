@@ -1,4 +1,9 @@
-//! Conversion of length-prefixed H.264 (`avc1`) to the Annex B byte stream Media Foundation decodes.
+//! The H.264 format block of a DirectShow `avc1` media type, and the conversion of its length-prefixed samples to
+//! the Annex B byte stream decoders take.
+//!
+//! `ironrdp-egfx` has an AVC to Annex B converter for graphics pipeline frames, but it reads 4-byte prefixes only,
+//! while TSMF samples use the 1, 2 or 4 bytes the format block gives; depending on it would also bring the
+//! graphics pipeline into TSMF.
 
 const START_CODE: [u8; 4] = [0, 0, 0, 1];
 
@@ -9,37 +14,6 @@ pub struct AvcConfig {
     pub nal_length_size: usize,
     /// The sequence and picture parameter sets as Annex B NAL units.
     pub parameter_sets: Vec<u8>,
-}
-
-/// Parses an `AVCDecoderConfigurationRecord` (ISO/IEC 14496-15 5.3.3.1, the `avcC` box), as browsers send it.
-pub fn parse_avcc(record: &[u8]) -> Option<AvcConfig> {
-    let [
-        version,
-        _profile,
-        _compatibility,
-        _level,
-        length_size,
-        sps_count,
-        rest @ ..,
-    ] = record
-    else {
-        return None;
-    };
-    if *version != 1 {
-        return None;
-    }
-    let nal_length_size = usize::from(length_size & 0b11) + 1;
-    if nal_length_size == 3 {
-        return None;
-    }
-    let mut parameter_sets = Vec::new();
-    let rest = copy_parameter_sets(rest, usize::from(sps_count & 0b1_1111), &mut parameter_sets)?;
-    let (pps_count, rest) = rest.split_first()?;
-    copy_parameter_sets(rest, usize::from(*pps_count), &mut parameter_sets)?;
-    Some(AvcConfig {
-        nal_length_size,
-        parameter_sets,
-    })
 }
 
 /// Parses the `MPEG2VIDEOINFO` format block of a DirectShow `avc1` media type.
@@ -111,18 +85,4 @@ pub fn to_annex_b(sample: &[u8], nal_length_size: usize, out: &mut Vec<u8>) -> b
         rest = &rest[nal_length_size + length..];
     }
     true
-}
-
-/// Copies `count` parameter sets, each preceded by its 16-bit big-endian length, as Annex B units.
-fn copy_parameter_sets<'a>(mut data: &'a [u8], count: usize, out: &mut Vec<u8>) -> Option<&'a [u8]> {
-    for _ in 0..count {
-        let [high, low, rest @ ..] = data else {
-            return None;
-        };
-        let length = usize::from(u16::from_be_bytes([*high, *low]));
-        out.extend_from_slice(&START_CODE);
-        out.extend_from_slice(rest.get(..length)?);
-        data = &rest[length..];
-    }
-    Some(data)
 }

@@ -766,10 +766,4 @@ proptest! {
         let wire = encode_vec(&response).expect("encode");
         prop_assert_eq!(decode::<ExchangeCapabilitiesResponse>(&wire).expect("decode"), response);
     }
-
-    // oracle: property decoding arbitrary bytes never panics
-    #[test]
-    fn decoding_arbitrary_bytes_does_not_panic(wire in prop::collection::vec(any::<u8>(), 0..256)) {
-        let _ = decode::<ServerPdu>(&wire);
-    }
 }

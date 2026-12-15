@@ -6,62 +6,13 @@ use std::thread;
 use std::time::Instant;
 
 use ironrdp_pdu::geometry::ExclusiveRectangle;
-use ironrdp_rdpev::pdu::{GeometryInfo, SampleExtensions, TsMmDataSample, TsRect, WindowFlags};
+use ironrdp_rdpev::pdu::{GeometryInfo, Guid, SampleExtensions, TsAmMediaType, TsMmDataSample, TsRect, WindowFlags};
 use ironrdp_rdpev_native::clock::{MediaClock, TICKS_PER_SECOND};
 use ironrdp_rdpev_native::engine::{
-    AudioCodec, AudioFormat, AudioOutput, AudioOutputFactory, Decoded, Decoder, DecoderBackend, EngineEvent,
-    MAX_QUEUED_PACKET_BYTES, MediaEngine, Packet, PcmBlock, SampleAck, TrackFormat, VideoCodec, VideoFormat,
+    AudioOutput, AudioOutputFactory, Decoded, Decoder, DecoderBackend, EngineEvent, MAX_QUEUED_PACKET_BYTES,
+    MEDIATYPE_AUDIO, MEDIATYPE_VIDEO, MediaEngine, Packet, PcmBlock, SampleAck, TrackFormat, TrackKind,
 };
-use ironrdp_rdpev_native::h264::{parse_avcc, to_annex_b};
 use ironrdp_rdpev_native::picture::{Picture, PixelLayout, Placement, RawPicture, Rect, SourceRect, compose};
-
-// oracle: spec ITU-T H.264 §B.1.1 (start code prefix 0x000001 before each NAL unit)
-#[test]
-fn length_prefixed_nal_units_become_annex_b() {
-    let sample = [
-        0, 0, 0, 2, 0x65, 0xAA, // 2-byte IDR slice
-        0, 0, 0, 1, 0x06, // 1-byte SEI
-    ];
-    let mut out = Vec::new();
-    assert!(to_annex_b(&sample, 4, &mut out));
-    assert_eq!(out, [0, 0, 0, 1, 0x65, 0xAA, 0, 0, 0, 1, 0x06]);
-}
-
-// oracle: spec ITU-T H.264 §B.1.1 (start code prefix 0x000001 before each NAL unit)
-#[test]
-fn a_nal_length_past_the_sample_is_rejected() {
-    let mut out = Vec::new();
-    assert!(!to_annex_b(&[0, 0, 0, 5, 0x65], 4, &mut out));
-}
-
-// oracle: spec ISO/IEC 14496-15 §5.3.3.1 (AVCDecoderConfigurationRecord)
-#[test]
-fn an_avcc_record_gives_the_length_size_and_parameter_sets() {
-    let record = [
-        1,    // configurationVersion
-        0x64, // AVCProfileIndication (High)
-        0x00, // profile_compatibility
-        0x1F, // AVCLevelIndication
-        0xFD, // reserved (6 bits) | lengthSizeMinusOne = 1
-        0xE1, // reserved (3 bits) | numOfSequenceParameterSets = 1
-        0, 3, 0x67, 0x64, 0x1F, // sequenceParameterSetLength = 3, SPS
-        1,    // numOfPictureParameterSets
-        0, 2, 0x68, 0xEE, // pictureParameterSetLength = 2, PPS
-    ];
-    let config = parse_avcc(&record).expect("valid record");
-    assert_eq!(config.nal_length_size, 2);
-    assert_eq!(
-        config.parameter_sets,
-        [0, 0, 0, 1, 0x67, 0x64, 0x1F, 0, 0, 0, 1, 0x68, 0xEE]
-    );
-}
-
-// oracle: spec ISO/IEC 14496-15 §5.3.3.1 (lengthSizeMinusOne is 0, 1 or 3)
-#[test]
-fn an_avcc_record_with_three_byte_lengths_is_rejected() {
-    let record = [1, 0x64, 0x00, 0x1F, 0xFE, 0xE0, 0];
-    assert_eq!(parse_avcc(&record), None);
-}
 
 // oracle: spec ITU-R BT.601 (limited range: Y 16 is black and Y 235 white, with neutral chroma at 128)
 #[test]
@@ -141,6 +92,24 @@ fn a_picture_is_scaled_to_fill_its_window() {
         [BLUE, BLUE, WHITE, WHITE].concat(),
     ];
     assert_eq!(updates, [(rect(10, 20, 14, 24), rows.concat())]);
+}
+
+// oracle: mutant a picture whose buffer is shorter than its size read past the buffer
+#[test]
+fn a_picture_shorter_than_its_size_shows_nothing() {
+    let mut picture = quadrants(0);
+    picture.rgba.truncate(picture.rgba.len() - 4);
+    let placement = Placement {
+        window: Rect {
+            left: 0,
+            top: 0,
+            right: 4,
+            bottom: 4,
+        },
+        visible: None,
+    };
+
+    assert!(compose(&picture, SourceRect::FULL, &placement, 100, 100).is_empty());
 }
 
 // oracle: spec MS-RDPEV §2.2.5.5.2 (only the visible rectangles of the video window are drawn)
@@ -298,16 +267,61 @@ impl Decoder for SolidDecoder {
     fn flush(&mut self) {}
 }
 
+/// Plays a sample's bytes as interleaved signed 16-bit little-endian mono samples at 48 kHz.
+struct PcmDecoder;
+
+impl Decoder for PcmDecoder {
+    fn decode(&mut self, packet: &Packet, out: &mut Vec<Decoded>) {
+        out.push(Decoded::Audio(PcmBlock {
+            time: packet.time,
+            sample_rate: 48_000,
+            channels: 1,
+            samples: packet
+                .data
+                .chunks_exact(2)
+                .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+                .collect(),
+        }));
+    }
+
+    fn flush(&mut self) {}
+}
+
+/// Decodes video samples into solid pictures and audio samples as PCM.
 struct SolidBackend;
 
 impl DecoderBackend for SolidBackend {
     fn supports(&self, format: &TrackFormat) -> bool {
-        matches!(format, TrackFormat::Video(_))
+        format.kind().is_some()
     }
 
-    fn create(&self, _format: &TrackFormat) -> Option<Box<dyn Decoder>> {
-        Some(Box::new(SolidDecoder))
+    fn create(&self, format: &TrackFormat) -> Option<Box<dyn Decoder>> {
+        match format.kind()? {
+            TrackKind::Video => Some(Box::new(SolidDecoder)),
+            TrackKind::Audio => Some(Box::new(PcmDecoder)),
+        }
     }
+}
+
+/// A DirectShow media type of the major type `major`, with no format block.
+fn media_type(major: Guid) -> TrackFormat {
+    TrackFormat::DirectShow(TsAmMediaType {
+        major_type: major,
+        sub_type: Guid([0; 16]),
+        fixed_size_samples: 0,
+        temporal_compression: 0,
+        sample_size: 0,
+        format_type: Guid([0; 16]),
+        format: Vec::new(),
+    })
+}
+
+fn video_format() -> TrackFormat {
+    media_type(MEDIATYPE_VIDEO)
+}
+
+fn audio_format() -> TrackFormat {
+    media_type(MEDIATYPE_AUDIO)
 }
 
 struct SilentOutput;
@@ -327,13 +341,7 @@ fn video_engine() -> MediaEngine<u32> {
     let audio: AudioOutputFactory = Arc::new(|| -> Box<dyn AudioOutput> { Box::new(SilentOutput) });
     let mut engine = MediaEngine::new(Arc::new(SolidBackend), audio).with_inline_decoding();
     engine.open(PRESENTATION);
-    let format = TrackFormat::Video(VideoFormat {
-        codec: VideoCodec::H264,
-        width: 2,
-        height: 2,
-        extra_data: Vec::new(),
-    });
-    assert!(engine.add_stream(PRESENTATION, VIDEO, format));
+    assert!(engine.add_stream(PRESENTATION, VIDEO, video_format()));
     engine.set_placement(
         PRESENTATION,
         Some(Placement {
@@ -437,15 +445,6 @@ fn the_end_of_a_stream_is_reported_once_its_last_sample_played() {
 /// How long a test waits for a media worker thread.
 const WORKER_WAIT: Duration = Duration::from_secs(10);
 
-fn video_format() -> TrackFormat {
-    TrackFormat::Video(VideoFormat {
-        codec: VideoCodec::H264,
-        width: 2,
-        height: 2,
-        extra_data: Vec::new(),
-    })
-}
-
 fn full_window() -> Option<Placement> {
     Some(Placement {
         window: Rect {
@@ -506,7 +505,7 @@ struct GatedBackend {
 
 impl DecoderBackend for GatedBackend {
     fn supports(&self, format: &TrackFormat) -> bool {
-        matches!(format, TrackFormat::Video(_))
+        format.kind() == Some(TrackKind::Video)
     }
 
     fn create(&self, _format: &TrackFormat) -> Option<Box<dyn Decoder>> {
@@ -686,13 +685,7 @@ fn audio_plays_only_at_the_normal_rate(#[case] rate: f64, #[case] blocks: usize)
         Arc::new(move || -> Box<dyn AudioOutput> { Box::new(RecordingOutput(Arc::clone(&recorded))) });
     let mut engine = MediaEngine::new(Arc::new(SolidBackend), audio).with_inline_decoding();
     engine.open(PRESENTATION);
-    let format = TrackFormat::Audio(AudioFormat {
-        codec: AudioCodec::PcmS16,
-        sample_rate: 48_000,
-        channels: 1,
-        extra_data: Vec::new(),
-    });
-    assert!(engine.add_stream(PRESENTATION, AUDIO, format));
+    assert!(engine.add_stream(PRESENTATION, AUDIO, audio_format()));
     engine.start(PRESENTATION, Some(0), start);
     engine.set_rate(PRESENTATION, rate, start);
 
@@ -714,14 +707,8 @@ fn an_engine_without_audio_refuses_audio_streams() {
     let audio: AudioOutputFactory = Arc::new(|| -> Box<dyn AudioOutput> { Box::new(SilentOutput) });
     let mut engine: MediaEngine<u32> = MediaEngine::new(Arc::new(SolidBackend), audio).without_audio();
     engine.open(PRESENTATION);
-    let pcm = TrackFormat::Audio(AudioFormat {
-        codec: AudioCodec::PcmS16,
-        sample_rate: 48_000,
-        channels: 1,
-        extra_data: Vec::new(),
-    });
 
-    assert!(!engine.supports(&pcm));
-    assert!(!engine.add_stream(PRESENTATION, 3, pcm));
+    assert!(!engine.supports(&audio_format()));
+    assert!(!engine.add_stream(PRESENTATION, 3, audio_format()));
     assert!(engine.add_stream(PRESENTATION, VIDEO, video_format()));
 }

@@ -11,7 +11,10 @@ pub struct Picture {
     pub time: MediaTime,
     pub width: u32,
     pub height: u32,
-    /// `width * height * 4` bytes.
+    /// RGBA rows, tightly packed.
+    ///
+    /// INVARIANT: `rgba.len() == width * height * 4`. [`compose`] indexes it by row and column, and shows nothing for a
+    /// picture that breaks it.
     pub rgba: Vec<u8>,
 }
 

@@ -12,14 +12,11 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
-use ironrdp_dvc::pdu::DrdynvcClientPdu;
 use ironrdp_dvc::{DrdynvcClient, DvcMessageBatch};
-use ironrdp_rdpev_native::NativeAudioOutput;
-use ironrdp_rdpev_native::engine::{AudioOutputFactory, DecoderBackend};
+use ironrdp_rdpev::ChannelMessages;
 use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStage, ActiveStageOutput, SessionResult};
-use ironrdp_svc::SvcMessage;
-use tracing::{debug, warn};
+use tracing::warn;
 
 /// `.rdp` property enabling TSMF video redirection (IronRDP extension).
 pub const TSMF_PROPERTY: &str = "ironrdp_tsmf";
@@ -27,86 +24,40 @@ pub const TSMF_PROPERTY: &str = "ironrdp_tsmf";
 /// How often the loop comes back while messages wait for a free dynamic channel batch.
 const RETRY_INTERVAL: Duration = Duration::from_millis(1);
 
-fn decoder_backend() -> Option<Arc<dyn DecoderBackend>> {
-    let backend = ironrdp_rdpev_native::platform_backend();
-    if backend.is_none() {
-        debug!("No media decoder backend on this platform");
-    }
-    backend
-}
-
-fn audio_output() -> AudioOutputFactory {
-    NativeAudioOutput::factory()
-}
-
-/// Messages waiting for a dynamic channel batch of their own.
+/// Messages waiting for a dynamic channel batch of their own, in runs of messages for the same channel.
 #[derive(Debug, Default)]
 struct Outgoing {
-    batches: VecDeque<DvcMessageBatch>,
+    runs: VecDeque<ChannelMessages>,
 }
 
 impl Outgoing {
-    /// Queues `messages`, split into one batch per run of messages for the same channel.
-    fn push(&mut self, messages: Vec<SvcMessage>) {
-        let mut run: Option<(u32, Vec<SvcMessage>)> = None;
-        for message in messages {
-            let Some(channel_id) = channel_of(&message) else {
-                warn!("Dropping a media message that is not dynamic channel data");
-                continue;
-            };
-            match &mut run {
-                Some((run_channel, run_messages)) if *run_channel == channel_id => run_messages.push(message),
-                _ => {
-                    if let Some((run_channel, run_messages)) = run.replace((channel_id, vec![message])) {
-                        self.push_batch(run_channel, run_messages);
-                    }
-                }
-            }
-        }
-        if let Some((channel_id, messages)) = run {
-            self.push_batch(channel_id, messages);
+    /// Queues `messages`, appending them to the last run when it is for the same channel.
+    fn push(&mut self, messages: ChannelMessages) {
+        match self.runs.back_mut() {
+            Some(run) if run.channel_id == messages.channel_id => run.messages.extend(messages.messages),
+            _ => self.runs.push_back(messages),
         }
     }
 
-    fn push_batch(&mut self, channel_id: u32, messages: Vec<SvcMessage>) {
-        match DvcMessageBatch::try_new(channel_id, messages) {
-            Ok(batch) => self.batches.push_back(batch),
-            Err(error) => warn!(%error, "Unable to queue media messages"),
-        }
-    }
-
-    /// Moves the next batch into `dvc_batch` when the iteration has no other one; returns whether it did.
+    /// Moves the next run into `dvc_batch` when the iteration has no other batch; returns whether it did.
     fn install(&mut self, dvc_batch: &mut Option<DvcMessageBatch>) -> bool {
         if dvc_batch.as_ref().is_some_and(|batch| !batch.messages().is_empty()) {
             return false;
         }
-        match self.batches.pop_front() {
-            Some(batch) => {
-                *dvc_batch = Some(batch);
-                true
+        while let Some(run) = self.runs.pop_front() {
+            match DvcMessageBatch::try_new(run.channel_id, run.messages) {
+                Ok(batch) => {
+                    *dvc_batch = Some(batch);
+                    return true;
+                }
+                Err(error) => warn!(%error, "Unable to queue media messages"),
             }
-            None => false,
         }
+        false
     }
 
     fn is_empty(&self) -> bool {
-        self.batches.is_empty()
-    }
-}
-
-/// Returns the dynamic channel an encoded message is addressed to.
-fn channel_of(message: &SvcMessage) -> Option<u32> {
-    let encoded = message.encode_unframed_pdu().ok()?;
-    match ironrdp_core::decode::<DrdynvcClientPdu>(&encoded).ok()? {
-        DrdynvcClientPdu::Data(data) => Some(data.channel_id()),
-        _ => None,
-    }
-}
-
-fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
+        self.runs.is_empty()
     }
 }
 
@@ -118,12 +69,12 @@ mod tsmf {
     use ironrdp_pdu::PduResult;
     use ironrdp_rdpev::pdu::{AudioSupport, ClientEventId, PlatformCapability};
     use ironrdp_rdpev::{ClientCapabilities, TsmfClient, TsmfSession};
+    use ironrdp_rdpev_native::NativeAudioOutput;
     use ironrdp_rdpev_native::engine::{MediaEngine, NoDecoders};
     use ironrdp_rdpev_native::tsmf::{TsmfEvent, TsmfPlayer, tsmf_handler};
-    use ironrdp_svc::SvcMessage;
     use tracing::debug;
 
-    use super::{Outgoing, audio_output, decoder_backend};
+    use super::Outgoing;
 
     /// State shared by the processors of every `TSMF` channel.
     #[derive(Debug)]
@@ -166,8 +117,11 @@ mod tsmf {
     impl DvcClientProcessor for TsmfChannel {}
 
     pub(super) fn attach(drdynvc: DrdynvcClient, sound: bool) -> DrdynvcClient {
-        let backend = decoder_backend().unwrap_or_else(|| Arc::new(NoDecoders));
-        let engine = MediaEngine::new(backend, audio_output());
+        let backend = ironrdp_rdpev_native::platform_backend().unwrap_or_else(|| {
+            debug!("No media decoder backend on this platform");
+            Arc::new(NoDecoders)
+        });
+        let engine = MediaEngine::new(backend, NativeAudioOutput::factory());
         // Without sound redirection the remote computer's sound is left on it, or off, so redirected media is silent
         // too: the server is told there is no audio device, and audio streams are refused.
         let (engine, audio_support) = if sound {
@@ -192,10 +146,10 @@ mod tsmf {
         })
     }
 
-    /// Encodes the acknowledgments and notifications of a poll.
-    pub(super) fn encode(session: &TsmfSession, events: Vec<TsmfEvent>) -> Vec<SvcMessage> {
-        let mut messages = Vec::new();
+    /// Queues the acknowledgments and notifications of a poll.
+    pub(super) fn queue(shared: &mut Shared, events: Vec<TsmfEvent>) {
         for event in events {
+            let session = &shared.session;
             let encoded = match event {
                 TsmfEvent::Ack {
                     presentation_id,
@@ -209,12 +163,11 @@ mod tsmf {
                 } => session.client_event(presentation_id, stream_id, ClientEventId::END_OF_STREAM, Vec::new()),
             };
             match encoded {
-                Ok(encoded) => messages.extend(encoded),
+                Ok(encoded) => shared.outgoing.push(encoded),
                 // The stream's channel closed in the meantime; the server no longer waits for it.
                 Err(error) => debug!(%error, "Dropping a TSMF notification"),
             }
         }
-        messages
     }
 }
 
@@ -251,7 +204,11 @@ pub(crate) fn deadline(media: &mut MediaRedirection, active_stage: &ActiveStage)
     let shared = media.shared(active_stage)?;
     let shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
     let retry = (!shared.outgoing.is_empty()).then(|| now + RETRY_INTERVAL);
-    let wait = earliest(retry, shared.player.next_deadline(now))?.saturating_duration_since(now);
+    let next = match (retry, shared.player.next_deadline(now)) {
+        (Some(retry), Some(poll)) => retry.min(poll),
+        (retry, poll) => retry.or(poll)?,
+    };
+    let wait = next.saturating_duration_since(now);
     Some(tokio::time::Instant::now() + wait)
 }
 
@@ -273,8 +230,7 @@ pub(crate) fn present(
     let (updates, installed) = {
         let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
         let poll = shared.player.poll(Instant::now(), image.width(), image.height());
-        let messages = tsmf::encode(&shared.session, poll.events);
-        shared.outgoing.push(messages);
+        tsmf::queue(&mut shared, poll.events);
         (poll.updates, shared.outgoing.install(dvc_batch))
     };
 
