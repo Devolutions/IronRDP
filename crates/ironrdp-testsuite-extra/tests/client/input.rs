@@ -65,8 +65,8 @@ enum Reader {
     Udp,
 }
 
-// oracle: mutants carrying a partial count across idle, opening either reader
-// early, or resetting the priority counter on every session-loop iteration.
+// oracle: mutant carrying a partial count across idle or opening a reader before the ninth input.
+// Resetting the counter on every turn would prevent either reader from running.
 #[rstest::rstest]
 #[case::tcp(Reader::Tcp)]
 #[case::udp(Reader::Udp)]
@@ -209,7 +209,7 @@ enum SignalAt {
     Drained,
 }
 
-// oracle: a non-cancelable mouse write would stay pending until the peer reads again.
+// oracle: mutant leaving a mouse write blocked after close until the peer reads again.
 #[tokio::test(start_paused = true)]
 async fn user_close_cancels_a_blocked_write_with_input_queued() {
     let (_channels, channel) = mpsc::unbounded_channel();
@@ -218,8 +218,7 @@ async fn user_close_cancels_a_blocked_write_with_input_queued() {
     assert!(matches!(result, Poll::Ready(Ok(true))));
 }
 
-// oracle: gating clipboard events with the transport readers would let input
-// win every time.
+// oracle: mutant gating clipboard events with the transport readers lets input win every time.
 // Each keyboard write then blocks until the peer reads again.
 #[tokio::test(start_paused = true)]
 async fn clipboard_channel_loss_can_interrupt_queued_input() {
