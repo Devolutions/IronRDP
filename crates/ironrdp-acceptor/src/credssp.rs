@@ -77,8 +77,11 @@ fn logon_failure() -> TsRequest {
     }
 }
 
-/// Whether a client's negoToken is the NTLM AUTHENTICATE message ([MS-NLMP] 2.2.1.3), bare or as the
-/// responseToken of an SPNEGO NegTokenResp ([RFC 4178] 4.2.2).
+/// Whether a client's negoToken is the NTLM AUTHENTICATE message ([\[MS-NLMP\] 2.2.1.3] AUTHENTICATE_MESSAGE), bare
+/// or as the responseToken of an SPNEGO NegTokenResp ([RFC 4178] section 4.2.2, "negTokenResp").
+///
+/// [\[MS-NLMP\] 2.2.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-nlmp/033d32cc-88f9-4483-9bf2-b273055038ce
+/// [RFC 4178]: https://datatracker.ietf.org/doc/html/rfc4178#section-4.2.2
 fn is_ntlm_authenticate(nego_token: &[u8]) -> bool {
     let has_authenticate_type = |message: &[u8]| message.get(8..12) == Some(&[3, 0, 0, 0]);
     if nego_token.starts_with(NTLM_SIGNATURE) {
