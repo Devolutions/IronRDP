@@ -1,9 +1,10 @@
-//! Per-server state shared with mstscax.dll under `HKCU\Software\Microsoft\Terminal Server Client`.
+//! Per-server state under `HKCU\Software\Microsoft\Terminal Server Client`.
 //!
 //! Each remote computer has a `Servers\<host>` key, named by the host without its port.
-//! It holds `UsernameHint`, the account that last signed in, and `CertHash`, the SHA-256 of a leaf certificate the user chose to trust.
-//! This control shares only `CertHash` and leaves `UsernameHint` unchanged, because `ironrdp-session` reports login completion without the account that signed in.
-//! Public mode neither reads nor writes `CertHash`, as in mstscax.dll.
+//! The `CertHash` value stores the SHA-256 of a leaf certificate the user chose to trust.
+//! Static analysis of mstscax.dll suggests that `CertHash` is shared with the Windows client; live interoperability has not been verified.
+//! This control leaves `UsernameHint` unchanged, because `ironrdp-session` reports login completion without the account that signed in.
+//! Public mode neither reads nor writes `CertHash`.
 
 use sha2::{Digest as _, Sha256};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR};
@@ -53,6 +54,10 @@ impl StateStore {
 }
 
 /// The host of `endpoint`, which is `host:port` or `[address]:port`, without its port or brackets.
+///
+/// Bracketed IP literals follow [RFC 3986 § 3.2.2, "Host"].
+///
+/// [RFC 3986 § 3.2.2, "Host"]: https://www.rfc-editor.org/rfc/rfc3986#section-3.2.2
 pub(crate) fn endpoint_host(endpoint: &str) -> &str {
     let endpoint = endpoint.trim();
     if let Some(rest) = endpoint.strip_prefix('[') {
@@ -96,14 +101,21 @@ fn cert_hash_matches(root: &str, host: &str, fingerprint: &[u8; 32]) -> bool {
 /// The key an earlier release of this control kept the exception for `endpoint` under, named by the SHA-256 of the lowercase endpoint.
 pub(crate) fn legacy_exception_key(legacy_root: &str, endpoint: &str) -> String {
     let identifier = Sha256::digest(endpoint.trim().to_ascii_lowercase().as_bytes());
-    let identifier = identifier.iter().map(|byte| format!("{byte:02X}")).collect::<String>();
-    format!("{legacy_root}\\{identifier}")
+    let mut key = String::with_capacity(legacy_root.len() + 1 + identifier.len() * 2);
+    key.push_str(legacy_root);
+    key.push('\\');
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for byte in identifier {
+        key.push(char::from(HEX[usize::from(byte >> 4)]));
+        key.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    key
 }
 
 fn fingerprint_matches(key: &str, name: &str, fingerprint: &[u8; 32]) -> bool {
     let mut stored = [0u8; 32];
     match read_binary(key, name, &mut stored) {
-        Ok(Some(size)) => size == stored.len() && stored == *fingerprint,
+        Ok(Some(size)) => size == 32 && stored == *fingerprint,
         Ok(None) => false,
         Err(error) => {
             tracing::warn!(%error, "Unable to read the trusted certificate of a remote computer");
@@ -131,10 +143,10 @@ fn server_key(root: &str, host: &str) -> Option<String> {
 }
 
 /// Reads a binary value into `buffer`, returning its size, or `None` when the key or the value does not exist.
-fn read_binary(key: &str, name: &str, buffer: &mut [u8]) -> Result<Option<usize>> {
+fn read_binary(key: &str, name: &str, buffer: &mut [u8; 32]) -> Result<Option<u32>> {
     let key = HSTRING::from(key);
     let name = HSTRING::from(name);
-    let mut size = u32::try_from(buffer.len()).map_err(|_| Error::from_hresult(HRESULT::from_win32(87)))?;
+    let mut size = 32;
     // SAFETY: both names are NUL-terminated, and `buffer` holds `size` bytes.
     let status = unsafe {
         RegGetValueW(
@@ -151,7 +163,7 @@ fn read_binary(key: &str, name: &str, buffer: &mut [u8]) -> Result<Option<usize>
         return Ok(None);
     }
     check(status)?;
-    Ok(Some(usize::try_from(size).unwrap_or(usize::MAX)))
+    Ok(Some(size))
 }
 
 fn write_value(key: &str, name: &str, kind: REG_VALUE_TYPE, data: &[u8]) -> Result<()> {
@@ -370,11 +382,11 @@ pub(crate) mod tests {
         let key = format!("{}\\Servers\\rdp.example", root.path);
         assert_eq!(
             read_binary(&key, "CertHash", &mut stored).expect("the fingerprint is readable"),
-            Some(trusted.len())
+            Some(32)
         );
         assert_eq!(stored, trusted);
         assert!(cert_hash_matches(root.path, "rdp.example", &trusted));
-        // oracle: spec Microsoft Learn "Structure of the Registry", key names are not case sensitive.
+        // oracle: spec Microsoft Learn "Structure of the Registry", paragraph 2, key names are not case sensitive.
         assert!(cert_hash_matches(root.path, "RDP.EXAMPLE", &trusted));
         assert!(!cert_hash_matches(root.path, "rdp.example", &other));
         assert!(!cert_hash_matches(root.path, "other.example", &trusted));
@@ -388,7 +400,11 @@ pub(crate) mod tests {
         let fingerprint = [0x5a; 32];
         assert!(!store.trusts("rdp.example:3389", &fingerprint, UNKNOWN_ISSUER));
 
-        persist_cert_hash(root.path, "rdp.example", &fingerprint).expect("the fingerprint is stored");
+        persist_cert_hash(root.path, "rdp.example:3389", &fingerprint).expect("the fingerprint is stored");
+        let mut stored = [0; 32];
+        let key = format!("{}\\Servers\\rdp.example", root.path);
+        assert_eq!(read_binary(&key, "CertHash", &mut stored).unwrap(), Some(32));
+        assert_eq!(stored, fingerprint);
         assert!(store.trusts("rdp.example:3389", &fingerprint, UNKNOWN_ISSUER));
         assert!(store.trusts("rdp.example:3390", &fingerprint, UNKNOWN_ISSUER));
         assert!(!store.trusts("rdp.example:3389", &fingerprint, EXPIRED));
@@ -429,7 +445,7 @@ pub(crate) mod tests {
     #[case::upper_case("SERVER.EXAMPLE.TEST:3389")]
     #[case::surrounding_blanks(" server.example.test:3389 ")]
     fn the_legacy_key_is_the_digest_of_the_trimmed_lowercase_endpoint(#[case] endpoint: &str) {
-        // oracle: reference IronRDP 1b70ae726 crates/ironrdp-activex/src/control.rs `certificate_exception_key` keys an exception by the SHA-256 of the trimmed lowercase endpoint, port included; the digest of "server.example.test:3389" was computed independently with .NET SHA256.
+        // oracle: reference Devolutions/IronRDP@1b70ae72678ef913d451441e009a53c108b88839:crates/ironrdp-activex/src/control.rs `certificate_exception_key` keys an exception by the SHA-256 of the trimmed lowercase endpoint, port included; the digest of "server.example.test:3389" was computed independently with .NET SHA256.
         assert_eq!(
             legacy_exception_key("Legacy", endpoint),
             "Legacy\\4242C11930F7310778CCA240F75920890E8B233FAAC3DD6796A79193BD6DDC19"
@@ -438,7 +454,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_legacy_key_differs_by_port() {
-        // oracle: reference IronRDP 1b70ae726 crates/ironrdp-activex/src/control.rs `certificate_exception_key` hashes the port with the host.
+        // oracle: reference Devolutions/IronRDP@1b70ae72678ef913d451441e009a53c108b88839:crates/ironrdp-activex/src/control.rs `certificate_exception_key` hashes the port with the host.
         assert_ne!(
             legacy_exception_key("Legacy", "server.example.test:3389"),
             legacy_exception_key("Legacy", "server.example.test:3390")
@@ -448,7 +464,7 @@ pub(crate) mod tests {
     proptest::proptest! {
         #[test]
         fn a_server_key_never_leaves_the_servers_subtree(host in "\\PC{0,300}|[\\[\\]:\\\\\\x00a-z]{0,8}") {
-            // oracle: spec Microsoft Learn "Structure of the Registry", a key name has one or more characters, at most 255, and cannot include a backslash.
+            // oracle: spec Microsoft Learn "Structure of the Registry", paragraph 2, and "Registry element size limits", table row "Key name".
             if let Some(key) = server_key("Root", &host) {
                 let name = key.strip_prefix("Root\\Servers\\").expect("the key is under Servers");
                 proptest::prop_assert_eq!(name, host.as_str());
@@ -461,7 +477,7 @@ pub(crate) mod tests {
     }
 
     #[rstest]
-    // oracle: spec Microsoft Learn "Structure of the Registry", a key name has one or more characters and cannot include a backslash.
+    // oracle: spec Microsoft Learn "Structure of the Registry", paragraph 2, a key name has one or more characters and cannot include a backslash.
     #[case::empty("")]
     #[case::backslash("bad\\host")]
     // oracle: mutant accepts a NUL, which Win32 key names end at.

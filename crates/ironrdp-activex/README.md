@@ -465,7 +465,8 @@ otherwise-invalid certificate, the control fires `OnAuthenticationWarningDisplay
 shows a synchronous host-owned warning, then fires `OnAuthenticationWarningDismissed` (DISPID 19).
 Continuing accepts only that exact certificate fingerprint for the connection.
 For an untrusted issuer or a name mismatch, **Don't ask me again for connections to this computer** saves the leaf certificate's SHA-256 fingerprint as `CertHash` under `HKCU\Software\Microsoft\Terminal Server Client\Servers\<host>`.
-The exception is shared with Windows Remote Desktop Connection and applies to the host regardless of port.
+The exception applies to the host regardless of port.
+Static analysis suggests it is shared with Windows Remote Desktop Connection, but live interoperability has not been verified.
 The control also honors matching exceptions from its older IronRDP-specific store for those same validation errors.
 The control leaves `UsernameHint` under the same per-host key unchanged, because `ironrdp-session` reports login completion without the account that signed in.
 `PublicMode` neither looks up nor saves certificate exceptions.

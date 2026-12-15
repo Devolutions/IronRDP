@@ -29538,16 +29538,7 @@ try {
         assert!(!producer.join().expect("static channel producer"));
     }
 
-    #[rstest::rstest]
-    // oracle: mutant overwrites the stored hint with the requested credential, which the login-complete event cannot confirm signed in.
-    #[case::existing_hint(Some("OTHER\\bob"))]
-    // oracle: mutant creates a hint from the requested credential when none was stored.
-    #[case::no_hint(None)]
-    fn a_completed_sign_in_keeps_the_stored_username_hint(#[case] stored: Option<&str>) {
-        let root = crate::stock_state::tests::ScratchRoot::new();
-        if let Some(account) = stored {
-            root.persist_text("rdp.example", "UsernameHint", account);
-        }
+    fn report_login_complete_with_requested_credential(root: &crate::stock_state::tests::ScratchRoot) {
         let control = Control::new();
         *control.settings.borrow_mut() = Settings {
             server: "rdp.example:3390".to_owned(),
@@ -29567,9 +29558,28 @@ try {
         control.dispatch_pending_events();
 
         assert!(control.login_complete_fired.get());
+    }
+
+    #[test]
+    fn a_completed_sign_in_preserves_an_existing_username_hint() {
+        // oracle: mutant overwrites the stored hint with the requested credential, which login completion cannot confirm.
+        let root = crate::stock_state::tests::ScratchRoot::new();
+        root.persist_text("rdp.example", "UsernameHint", "OTHER\\bob");
+        report_login_complete_with_requested_credential(&root);
         assert_eq!(
             crate::stock_state::tests::read_text(root.path, "rdp.example", "UsernameHint").as_deref(),
-            stored
+            Some("OTHER\\bob")
+        );
+    }
+
+    #[test]
+    fn a_completed_sign_in_does_not_create_a_username_hint() {
+        // oracle: mutant creates a hint from the requested credential when none was stored.
+        let root = crate::stock_state::tests::ScratchRoot::new();
+        report_login_complete_with_requested_credential(&root);
+        assert_eq!(
+            crate::stock_state::tests::read_text(root.path, "rdp.example", "UsernameHint"),
+            None
         );
     }
 
