@@ -235,30 +235,31 @@ struct StreamShared {
     device_latency_us: AtomicU64,
 }
 
-impl StreamShared {
-    /// A successful thread spawn says nothing about device support.
-    /// Keep the previous output available until a stream has started, then follow that output across rebuilds.
-    fn open_device<T>(
-        &self,
-        selected: &DeviceSelector,
-        previous: Option<&DeviceSelector>,
-        mut open: impl FnMut(&DeviceSelector) -> RdpsndNativeResult<T>,
-    ) -> RdpsndNativeResult<T> {
-        if let Some(active) = self.opened_device.get() {
-            return open(active);
-        }
-        let (active, stream) = match (open(selected), previous) {
-            (Ok(stream), _) => (selected, stream),
-            (Err(error), Some(previous)) => {
-                let stream = open(previous)?;
-                warn!(error = %error.report(), device = %previous, "Returning to the previous playback device");
-                (previous, stream)
-            }
-            (Err(error), None) => return Err(error),
-        };
-        self.opened_device.get_or_init(|| active.clone());
-        Ok(stream)
+/// A successful thread spawn says nothing about device support.
+/// Keep the previous output available until a stream has started, then follow that output across rebuilds.
+///
+/// One playback worker owns the calls to this helper.
+/// The backend reads the confirmed selector when switching devices or closing the stream.
+#[doc(hidden)]
+pub fn open_playback_device<'a, T>(
+    opened_device: &'a OnceLock<DeviceSelector>,
+    selected: &DeviceSelector,
+    previous: Option<&DeviceSelector>,
+    mut open: impl FnMut(&DeviceSelector) -> RdpsndNativeResult<T>,
+) -> RdpsndNativeResult<(&'a DeviceSelector, T)> {
+    if let Some(active) = opened_device.get() {
+        return Ok((active, open(active)?));
     }
+    let (active, stream) = match (open(selected), previous) {
+        (Ok(stream), _) => (selected, stream),
+        (Err(error), Some(previous)) => {
+            let stream = open(previous)?;
+            warn!(error = %error.report(), device = %previous, "Returning to the previous playback device");
+            (previous, stream)
+        }
+        (Err(error), None) => return Err(error),
+    };
+    Ok((opened_device.get_or_init(|| active.clone()), stream))
 }
 
 /// Device callback state, kept across stream rebuilds.
@@ -654,14 +655,14 @@ fn run_stream(
         // A failed stream reports errors until it is dropped, and each sets the flag again, which would reopen the next
         // stream at once.
         shared.device_lost.store(false, Ordering::Relaxed);
-        let opened = shared.open_device(selector, previous, |target| {
+        let opened = open_playback_device(&shared.opened_device, selector, previous, |target| {
             let device = device::open_device(target, Direction::Output).ok_or_else(|| {
                 RdpsndNativeError::new("audio output device not found", RdpsndNativeErrorKind::AudioDevice)
             })?;
             let stream = build_stream(&device, config, &playout, shared, volume)?;
             Ok((device, stream))
         });
-        let (device, stream) = match opened {
+        let (active, (device, stream)) = match opened {
             Ok(opened) => opened,
             Err(e) => {
                 if !reported_failure {
@@ -708,7 +709,7 @@ fn run_stream(
 
         let (mut skipped_frames, mut underruns) = (0, 0);
         device::watch_device(
-            shared.opened_device.get().expect("device opened above"),
+            active,
             Direction::Output,
             device_id.as_deref(),
             &shared.ended,
@@ -796,81 +797,4 @@ fn build_stream(
     })?;
 
     Ok(stream)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn unavailable() -> RdpsndNativeError {
-        RdpsndNativeError::new("test device unavailable", RdpsndNativeErrorKind::AudioDevice)
-    }
-
-    // oracle: mutant discard the previous device when spawning the worker, before starting playback.
-    #[test]
-    fn a_failed_switch_reopens_and_tracks_the_previous_device() {
-        let old = DeviceSelector::Default;
-        let new = DeviceSelector::Name("headset".to_owned());
-        let shared = StreamShared::default();
-        let mut tried = Vec::new();
-        let result = shared.open_device(&new, Some(&old), |device| {
-            tried.push(device.clone());
-            if device == &new {
-                return Err(unavailable());
-            }
-            Ok(42)
-        });
-        assert_eq!(result.unwrap(), 42);
-        assert_eq!(tried, [new.clone(), old.clone()]);
-        assert_eq!(shared.opened_device.get(), Some(&old));
-        shared
-            .open_device(&new, Some(&old), |device| {
-                assert_eq!(device, &old);
-                Ok(())
-            })
-            .unwrap();
-    }
-
-    // oracle: mutant keep using the fallback after the selected output has successfully started.
-    #[test]
-    fn a_later_device_loss_does_not_move_playback_to_an_old_output() {
-        let old = DeviceSelector::Default;
-        let new = DeviceSelector::Name("headset".to_owned());
-        let shared = StreamShared::default();
-        shared
-            .open_device(&new, Some(&old), |device| {
-                assert_eq!(device, &new);
-                Ok(())
-            })
-            .unwrap();
-        let result = shared.open_device(&new, Some(&old), |device| {
-            assert_eq!(device, &new);
-            Err::<(), _>(unavailable())
-        });
-        assert!(result.is_err());
-        assert_eq!(shared.opened_device.get(), Some(&new));
-    }
-
-    // oracle: mutant mark an output active after both devices fail, suppressing the next attempt.
-    #[test]
-    fn both_devices_can_fail_before_the_selected_one_recovers() {
-        let old = DeviceSelector::Default;
-        let new = DeviceSelector::Name("headset".to_owned());
-        let shared = StreamShared::default();
-        let mut tried = Vec::new();
-        let result = shared.open_device(&new, Some(&old), |device| {
-            tried.push(device.clone());
-            Err::<(), _>(unavailable())
-        });
-        assert!(result.is_err());
-        assert_eq!(tried, [new.clone(), old.clone()]);
-        assert!(shared.opened_device.get().is_none());
-        shared
-            .open_device(&new, Some(&old), |device| {
-                assert_eq!(device, &new);
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(shared.opened_device.get(), Some(&new));
-    }
 }
