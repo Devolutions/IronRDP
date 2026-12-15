@@ -60,13 +60,26 @@ fn session_bpp(color_depth: u32, bpp: u8) -> u8 {
     if color_depth == 15 && bpp == 16 { 15 } else { bpp }
 }
 
-/// The bitmap fields of a Cache Bitmap (Revision 1 or 2) order.
+/// How the data of a cached bitmap is encoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Encoding {
+    /// Uncompressed rows, bottom row first.
+    Raw,
+    /// Interleaved RLE, or RDP 6.0 planar at 32 bpp, bottom row first.
+    Compressed,
+    /// NSCodec ([MS-RDPNSC]), top row first.
+    ///
+    /// [MS-RDPNSC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpnsc
+    NsCodec,
+}
+
+/// The bitmap fields of a Cache Bitmap order.
 pub(super) struct BitmapData<'a> {
     pub(super) data: &'a [u8],
     pub(super) width: u16,
     pub(super) height: u16,
     pub(super) bpp: u8,
-    pub(super) compressed: bool,
+    pub(super) encoding: Encoding,
 }
 
 /// A bitmap from a Cache Bitmap order.
@@ -94,7 +107,7 @@ impl CachedBitmap {
     }
 }
 
-/// Decodes the bitmap of a Cache Bitmap (Revision 1 or 2) order into a top-down surface.
+/// Decodes the bitmap of a Cache Bitmap order into a top-down surface.
 ///
 /// Returns `None` when the data does not decode to a `width` x `height` bitmap.
 pub(super) fn decode_cache_bitmap(
@@ -109,9 +122,27 @@ pub(super) fn decode_cache_bitmap(
         width,
         height,
         bpp,
-        compressed,
+        encoding,
     } = bitmap;
     let bpp = session_bpp(color_depth, bpp);
+    if encoding == Encoding::NsCodec {
+        // The decoder returns top-down BGRA pixels.
+        let pixels = ironrdp_graphics::nscodec::decode(data, width, height).ok()?;
+        if pixels.len() != usize::from(width) * usize::from(height) * 4 || pixels.is_empty() {
+            return None;
+        }
+        let data = pixels
+            .chunks_exact(4)
+            .flat_map(|bgra| pixel(format, [bgra[2], bgra[1], bgra[0]]).to_ne_bytes())
+            .collect();
+        let surface = Surface {
+            width: usize::from(width),
+            height: usize::from(height),
+            data,
+        };
+        return Some(CachedBitmap { surface, indices: None });
+    }
+    let compressed = encoding == Encoding::Compressed;
     let width = usize::from(width);
     let height = usize::from(height);
     if width == 0 || height == 0 {

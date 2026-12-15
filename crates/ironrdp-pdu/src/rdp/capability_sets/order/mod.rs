@@ -4,10 +4,11 @@ mod tests;
 use bitflags::bitflags;
 use ironrdp_core::{Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, ensure_fixed_part_size};
 
+use crate::orders::ClientCacheLimits;
+
 const ORDER_LENGTH: usize = 84;
 const ORD_LEVEL_1_ORDERS: u16 = 1;
 const SUPPORT_ARRAY_LEN: usize = 32;
-const DESKTOP_SAVE_Y_GRAN_VAL: u16 = 20;
 
 #[repr(u8)]
 #[derive(Copy, Clone)]
@@ -108,6 +109,16 @@ impl Order {
     pub fn get_support_flag(&mut self, flag: OrderSupportIndex) -> bool {
         self.order_support[usize::from(flag.as_u8())] == 1
     }
+
+    /// The `orderSupportExFlags` field.
+    pub fn order_support_ex_flags(&self) -> OrderSupportExFlags {
+        self.order_support_ex_flags
+    }
+
+    /// The `desktopSaveSize` field.
+    pub fn desktop_save_size(&self) -> u32 {
+        self.desktop_save_size
+    }
 }
 
 impl Encode for Order {
@@ -117,8 +128,8 @@ impl Encode for Order {
         dst.write_u128(0);
 
         dst.write_u32(0); // padding
-        dst.write_u16(1); // desktopSaveXGranularity
-        dst.write_u16(DESKTOP_SAVE_Y_GRAN_VAL);
+        dst.write_u16(ClientCacheLimits::SAVE_BITMAP_X_GRANULARITY); // desktopSaveXGranularity
+        dst.write_u16(ClientCacheLimits::SAVE_BITMAP_Y_GRANULARITY); // desktopSaveYGranularity
         dst.write_u16(0); // padding
         dst.write_u16(ORD_LEVEL_1_ORDERS); // maximumOrderLevel
         dst.write_u16(0); // numberFonts

@@ -583,6 +583,30 @@ fn cache_bitmap_v3() {
     assert_eq!(bitmap.bitmap.data, [0x01, 0x02, 0x03, 0xff]);
 }
 
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.2.8 and MS-RDPBCGR §2.2.9.2.1.1 (EX_COMPRESSED_BITMAP_HEADER_PRESENT: the 24-byte
+// exBitmapDataHeader precedes bitmapData, whose size bitmapDataLength gives)
+#[test]
+fn cache_bitmap_v3_skips_the_extended_bitmap_header() {
+    #[rustfmt::skip]
+    let body = [
+        0x07, 0x00, // cacheIndex
+        0x11, 0x11, 0x11, 0x11, 0x22, 0x22, 0x22, 0x22, // key1, key2
+        0x20, 0x01, 0x00, 0x00, // bpp 32, EX_COMPRESSED_BITMAP_HEADER_PRESENT, reserved, codecID none
+        0x01, 0x00, 0x01, 0x00, // width, height
+        0x04, 0x00, 0x00, 0x00, // bitmapDataLength
+        0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, // highUniqueId, lowUniqueId
+        0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, // tmMilliseconds
+        0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, // tmSeconds
+        0x01, 0x02, 0x03, 0xff,
+    ];
+    let bytes = secondary_order(0x08, 0x0002 | (6 << 3), &body);
+    let order = secondary(decode_one(&mut OrderDecoder::new(), &bytes));
+    let SecondaryOrder::CacheBitmapV3(bitmap) = order else {
+        panic!("expected CacheBitmapV3")
+    };
+    assert_eq!(bitmap.bitmap.data, [0x01, 0x02, 0x03, 0xff]);
+}
+
 // oracle: spec MS-RDPEGDI §2.2.2.2.1.2.1.1 (orderLength is the order size minus 13)
 #[test]
 fn unknown_secondary_order_is_skipped_by_length() {

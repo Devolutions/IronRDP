@@ -19,15 +19,16 @@ use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_graphics::rdp6::BitmapStreamDecoder;
 use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_pdu::orders::{
-    AltSecOrder, BITMAP_CACHE_WAITING_LIST_INDEX, Bounds, Brush, CacheBrush, ClientCacheLimits, DeltaRectangle,
-    DrawingOrder, FastGlyph, FastIndex, Glyph, GlyphIndex, OrderDecoder, PrimaryOrder, SCREEN_BITMAP_SURFACE,
-    SecondaryOrder,
+    AltSecOrder, BITMAP_CACHE_WAITING_LIST_INDEX, Bounds, Brush, CacheBrush, ClientCacheLimits, DeltaPoint,
+    DeltaRectangle, DrawingOrder, FastGlyph, FastIndex, Glyph, GlyphIndex, OrderDecoder, PrimaryOrder,
+    SCREEN_BITMAP_SURFACE, SaveBitmap, SecondaryOrder,
 };
+use ironrdp_pdu::rdp::capability_sets::{CODEC_ID_NONE, CODEC_ID_NSCODEC, CodecId};
 use ironrdp_pdu::window::WindowingOrder;
 use tracing::{trace, warn};
 
-use self::bitmap::{BitmapData, CachedBitmap};
-use self::raster::{Canvas, Pattern, Rect, Source, Surface};
+use self::bitmap::{BitmapData, CachedBitmap, Encoding};
+use self::raster::{Canvas, FillMode, Paint, Pattern, Rect, Source, Surface};
 use crate::image::DecodedImage;
 use crate::{SessionError, SessionErrorExt as _, SessionResult};
 
@@ -66,6 +67,23 @@ const FRAGMENT_USE: u8 = 0xFE;
 const FRAGMENT_ADD: u8 = 0xFF;
 /// The coordinate value that means "same as the background rectangle" in FastIndex and FastGlyph.
 const SAME_AS_BACKGROUND: i32 = -32768;
+/// SaveBitmap operations ([MS-RDPEGDI] 2.2.2.2.1.1.2.12 SaveBitmap).
+///
+/// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
+const SV_SAVEBITS: u8 = 0x00;
+const SV_RESTOREBITS: u8 = 0x01;
+/// The two fields of the `bRop2` field of PolygonCB and EllipseCB ([MS-RDPEGDI] 2.2.2.2.1.1.2.17 PolygonCB): the ROP2,
+/// and the background mode, TRANSPARENT when set as in FreeRDP's `update_read_polygon_cb_order`.
+///
+/// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
+const ROP2_MASK: u8 = 0x1F;
+const TRANSPARENT_BACKGROUND: u8 = 0x80;
+/// Fill modes ([MS-RDPEGDI] 2.2.2.2.1.1.2.19 EllipseSC and 2.2.2.2.1.1.1.9 Fill Mode (FILL_MODE)).
+///
+/// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
+const NO_FILL: u8 = 0x00;
+const ALTERNATE: u8 = 0x01;
+const WINDING: u8 = 0x02;
 
 /// Hatch patterns, top row first; a set bit is background ([MS-RDPEGDI] 2.2.2.2.1.1.2.3 PatBlt).
 ///
@@ -103,6 +121,8 @@ pub(crate) struct OrderRenderer {
     offscreen_bytes: usize,
     /// The offscreen bitmap orders draw on, or `None` for the screen.
     target: Option<u16>,
+    /// The Save Bitmap of SaveBitmap orders, created by the first one that saves.
+    save_bitmap: Option<Surface>,
 }
 
 impl core::fmt::Debug for OrderRenderer {
@@ -135,6 +155,7 @@ impl OrderRenderer {
             offscreen: vec![None; usize::from(limits.offscreen_cache.1)],
             offscreen_bytes: 0,
             target: None,
+            save_bitmap: None,
         }
     }
 
@@ -254,7 +275,11 @@ impl OrderRenderer {
                     width: u16::from(bitmap.width),
                     height: u16::from(bitmap.height),
                     bpp: bitmap.bpp,
-                    compressed: bitmap.compressed,
+                    encoding: if bitmap.compressed {
+                        Encoding::Compressed
+                    } else {
+                        Encoding::Raw
+                    },
                 };
                 self.cache_bitmap(format, palette, (bitmap.cache_id, bitmap.cache_index), &data);
             }
@@ -264,13 +289,38 @@ impl OrderRenderer {
                     width: bitmap.width,
                     height: bitmap.height,
                     bpp: bitmap.bpp,
-                    compressed: bitmap.compressed,
+                    encoding: if bitmap.compressed {
+                        Encoding::Compressed
+                    } else {
+                        Encoding::Raw
+                    },
                 };
                 self.cache_bitmap(format, palette, (bitmap.cache_id, bitmap.cache_index), &data);
             }
-            SecondaryOrder::CacheBitmapV3(_) => {
-                // Revision 3 is never advertised.
-                trace!("Ignoring Cache Bitmap Revision 3 order");
+            SecondaryOrder::CacheBitmapV3(bitmap) => {
+                // The connector advertises Revision 3 only when these are the codecs a server may use
+                // ([MS-RDPEGDI] 2.2.2.2.1.2.8), and NSCodec always has the ID 1 ([MS-RDPBCGR] 2.2.7.2.10.1.1).
+                let encoding = match CodecId::from_u8(bitmap.bitmap.codec_id) {
+                    Some(CODEC_ID_NONE) => Encoding::Raw,
+                    Some(CODEC_ID_NSCODEC) => Encoding::NsCodec,
+                    _ => {
+                        warn!(codec_id = bitmap.bitmap.codec_id, "Unsupported cached bitmap codec");
+                        return;
+                    }
+                };
+                let data = BitmapData {
+                    data: &bitmap.bitmap.data,
+                    width: bitmap.bitmap.width,
+                    height: bitmap.bitmap.height,
+                    bpp: bitmap.bitmap.bpp,
+                    encoding,
+                };
+                let cache_index = if bitmap.do_not_cache {
+                    BITMAP_CACHE_WAITING_LIST_INDEX
+                } else {
+                    bitmap.cache_index
+                };
+                self.cache_bitmap(format, palette, (bitmap.cache_id, cache_index), &data);
             }
             SecondaryOrder::CacheColorTable(table) => {
                 let colors = <[[u8; 3]; 256]>::try_from(table.colors.as_slice()).ok();
@@ -325,8 +375,8 @@ impl OrderRenderer {
     /// Decodes and stores a cached bitmap, or the waiting list bitmap ([MS-RDPEGDI] 2.2.2.2.1.2.3: CBR2_DO_NOT_CACHE
     /// places the bitmap in the last entry of the cache).
     ///
-    /// Revision 1 and Revision 2 bitmaps larger than the tile size of their cache ([MS-RDPEGDI] 3.1.1.1.1 Bitmap
-    /// Caches) are dropped, which bounds the memory the caches take.
+    /// Bitmaps larger than the tile size of their cache ([MS-RDPEGDI] 3.1.1.1.1 Bitmap Caches) are dropped.
+    /// This bounds the memory the caches take.
     ///
     /// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
     fn cache_bitmap(
@@ -581,9 +631,101 @@ impl OrderRenderer {
                 self.draw_text(target, format, palette, clip, &text)
             }
             PrimaryOrder::FastGlyph(o) => self.draw_fast_glyph(target, format, palette, clip, o),
-            other => {
-                // Not advertised: nine-grid, SaveBitmap, polygon and ellipse orders.
-                trace!(order = ?core::mem::discriminant(other), "Ignoring unsupported primary drawing order");
+            PrimaryOrder::SaveBitmap(o) => self.save_bitmap(target, format, clip, o),
+            PrimaryOrder::PolygonSc(o) => {
+                let pattern = Pattern::Solid(self.color(format, palette, o.brush_color));
+                let paint = Paint {
+                    pattern: &pattern,
+                    rop: raster::rop2_to_rop3(o.rop2),
+                    transparent: false,
+                };
+                let points = (o.start_x, o.start_y, o.num_points, o.points.as_slice());
+                fill_polygon(target, format, clip, points, o.fill_mode, &paint)
+            }
+            PrimaryOrder::PolygonCb(o) => {
+                let Some(pattern) = self.pattern(format, palette, &o.brush, o.fore_color, o.back_color) else {
+                    return Ok(empty());
+                };
+                let paint = Paint {
+                    pattern: &pattern,
+                    rop: raster::rop2_to_rop3(o.rop2 & ROP2_MASK),
+                    transparent: o.rop2 & TRANSPARENT_BACKGROUND != 0,
+                };
+                let points = (o.start_x, o.start_y, o.num_points, o.points.as_slice());
+                fill_polygon(target, format, clip, points, o.fill_mode, &paint)
+            }
+            PrimaryOrder::EllipseSc(o) => {
+                let pattern = Pattern::Solid(self.color(format, palette, o.color));
+                let paint = Paint {
+                    pattern: &pattern,
+                    rop: raster::rop2_to_rop3(o.rop2),
+                    transparent: false,
+                };
+                let bounds = [o.left, o.top, o.right, o.bottom];
+                draw_ellipse(target, format, clip, bounds, o.fill_mode, &paint)
+            }
+            PrimaryOrder::EllipseCb(o) => {
+                let Some(pattern) = self.pattern(format, palette, &o.brush, o.fore_color, o.back_color) else {
+                    return Ok(empty());
+                };
+                let paint = Paint {
+                    pattern: &pattern,
+                    rop: raster::rop2_to_rop3(o.rop2 & ROP2_MASK),
+                    transparent: o.rop2 & TRANSPARENT_BACKGROUND != 0,
+                };
+                let bounds = [o.left, o.top, o.right, o.bottom];
+                draw_ellipse(target, format, clip, bounds, o.fill_mode, &paint)
+            }
+            PrimaryOrder::DrawNineGrid(_) | PrimaryOrder::MultiDrawNineGrid(_) => {
+                // Not advertised: they draw from the NineGrid Bitmap Cache, which the session does not keep.
+                trace!("Ignoring nine-grid drawing order");
+                Ok(empty())
+            }
+        }
+    }
+
+    /// Saves a rectangle of the target to the Save Bitmap, or draws it back ([MS-RDPEGDI] 2.2.2.2.1.1.2.12
+    /// SaveBitmap).
+    ///
+    /// The order works on the current drawing surface, like the other primary orders.
+    /// Saving reads the whole rectangle, while restoring draws within the order bounds.
+    ///
+    /// UNTESTED: a SaveBitmap order sent while an offscreen bitmap is the target works on that bitmap.
+    /// The specification speaks only of the screen, and a server sends the order for screen saves, so a test would
+    /// pin a choice no source makes; check the Switch Surface handling if this changes.
+    ///
+    /// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
+    fn save_bitmap(
+        &mut self,
+        target: Target<'_>,
+        format: PixelFormat,
+        clip: &Rect,
+        order: &SaveBitmap,
+    ) -> SessionResult<Rect> {
+        let rect = Rect::from_inclusive(order.left, order.top, order.right, order.bottom);
+        let position = order.saved_bitmap_position;
+        match order.operation {
+            SV_SAVEBITS => {
+                let save = self.save_bitmap.get_or_insert_with(|| {
+                    let size = usize::from(ClientCacheLimits::SAVE_BITMAP_SIZE);
+                    Surface::new(size, size, format)
+                });
+                with_canvas(target, &rect, |canvas| {
+                    raster::save_bits(canvas, save, &rect, position);
+                    empty()
+                })
+            }
+            SV_RESTOREBITS => {
+                let Some(save) = &self.save_bitmap else {
+                    warn!("SaveBitmap restores before any save");
+                    return Ok(empty());
+                };
+                with_canvas(target, &rect.intersect(clip), |canvas| {
+                    raster::restore_bits(canvas, save, &rect, position, clip)
+                })
+            }
+            operation => {
+                trace!(operation, "Ignoring unknown SaveBitmap operation");
                 Ok(empty())
             }
         }
@@ -923,6 +1065,71 @@ fn draw_lines(
         segments.iter().fold(empty(), |changed, &(start, end)| {
             changed.union(&raster::line(canvas, format, start, end, clip, color, rop2))
         })
+    })
+}
+
+/// Fills a PolygonSC or PolygonCB polygon: the start point and `count` of the `deltas` that follow it, each relative to
+/// the previous point ([MS-RDPEGDI] 2.2.2.2.1.1.2.16 PolygonSC).
+///
+/// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
+fn fill_polygon(
+    target: Target<'_>,
+    format: PixelFormat,
+    clip: &Rect,
+    (start_x, start_y, count, deltas): (i32, i32, u8, &[DeltaPoint]),
+    fill_mode: u8,
+    paint: &Paint<'_>,
+) -> SessionResult<Rect> {
+    let fill_mode = match fill_mode {
+        ALTERNATE => FillMode::Alternate,
+        WINDING => FillMode::Winding,
+        fill_mode => {
+            trace!(fill_mode, "Ignoring polygon with an unknown fill mode");
+            return Ok(empty());
+        }
+    };
+    let mut points = Vec::with_capacity(usize::from(count) + 1);
+    let mut vertex = (start_x, start_y);
+    points.push(vertex);
+    for delta in deltas.iter().take(usize::from(count)) {
+        vertex = (vertex.0.wrapping_add(delta.x), vertex.1.wrapping_add(delta.y));
+        points.push(vertex);
+    }
+    let extent = points
+        .iter()
+        .fold(empty(), |extent, &(x, y)| extent.union(&Rect::from_size(x, y, 1, 1)))
+        .intersect(clip);
+    with_canvas(target, &extent, |canvas| {
+        raster::fill_polygon(canvas, format, &points, fill_mode, clip, paint)
+    })
+}
+
+/// Draws an EllipseSC or EllipseCB ellipse, inscribed in the inclusive rectangle `[left, top, right, bottom]`
+/// ([MS-RDPEGDI] 2.2.2.2.1.1.2.19 EllipseSC).
+///
+/// NOFILL draws the outline, and ALTERNATE and WINDING, which agree on a convex shape, fill it.
+///
+/// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
+fn draw_ellipse(
+    target: Target<'_>,
+    format: PixelFormat,
+    clip: &Rect,
+    [left, top, right, bottom]: [i32; 4],
+    fill_mode: u8,
+    paint: &Paint<'_>,
+) -> SessionResult<Rect> {
+    let filled = match fill_mode {
+        NO_FILL => false,
+        ALTERNATE | WINDING => true,
+        fill_mode => {
+            trace!(fill_mode, "Ignoring ellipse with an unknown fill mode");
+            return Ok(empty());
+        }
+    };
+    let extent =
+        Rect::from_inclusive(left.min(right), top.min(bottom), left.max(right), top.max(bottom)).intersect(clip);
+    with_canvas(target, &extent, |canvas| {
+        raster::ellipse(canvas, format, (left, top), (right, bottom), filled, clip, paint)
     })
 }
 
