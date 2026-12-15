@@ -154,10 +154,11 @@ impl RailWindowModel {
     /// Where this window's top-left corner lies in the session image, given the top-left corner of the
     /// client desktop (`desktop_origin`, from the primary monitor's).
     ///
-    /// Window orders place windows from the primary monitor's top-left corner ([MS-RDPERP] 2.2.1.3.1.2.1), which
-    /// monitors left of or above it put inside the desktop ([MS-RDPBCGR] 2.2.1.3.6.1). The session image and pointer
-    /// input start at the desktop's top-left corner instead ([MS-RDPBCGR] 2.2.8.1.1.3.1.1.3), so a window's pixels
-    /// and the points over it are `desktop_origin` away from its window order position.
+    /// Window orders place windows from the primary monitor's top-left corner ([MS-RDPERP] 2.2.1.3.1.2.1 New or Existing
+    /// Window), which monitors left of or above it put inside the desktop ([MS-RDPBCGR] 2.2.1.3.6.1 Monitor Definition
+    /// (TS_MONITOR_DEF)). The session image and pointer input start at the desktop's top-left corner instead
+    /// ([MS-RDPBCGR] 2.2.8.1.1.3.1.1.3 Mouse Event (TS_POINTER_EVENT)), so a window's pixels and the points over it are
+    /// `desktop_origin` away from its window order position.
     ///
     /// [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp
     /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr
@@ -174,9 +175,9 @@ impl RailWindowModel {
     /// Pixels outside `frame` are black.
     pub fn session_pixels(
         &self,
+        desktop_origin: (i32, i32),
         frame: &[u32],
         frame_size: (u16, u16),
-        desktop_origin: (i32, i32),
         (width, height): (u32, u32),
     ) -> Vec<u32> {
         crop_frame(
@@ -920,6 +921,8 @@ impl RailWindows {
 
     /// A window's position on the session desktop, whose origin is the client desktop's top-left
     /// corner, as pointer input and the session image need it; see [`RailWindowModel::session_position`].
+    // UNTESTED: pointer input over a RemoteApp window uses the desktop origin `set_desktop_origin` was given; reaching
+    // this needs a viewer with live windows, which the test suites cannot open.
     pub(crate) fn session_origin(&self, window_id: u32) -> Option<(i32, i32)> {
         Some(self.model(window_id)?.session_position(self.desktop_origin))
     }
@@ -1451,9 +1454,11 @@ impl RailWindows {
         let pixels = match &window.pixels {
             Some(pixels) => pixels.crop(size.width, size.height),
             None if frame.is_empty() => return,
+            // UNTESTED: painting passes the desktop origin `set_desktop_origin` was given; reaching this needs a viewer
+            // with live windows, which the test suites cannot open.
             None => window
                 .model
-                .session_pixels(frame, frame_size, self.desktop_origin, (size.width, size.height)),
+                .session_pixels(self.desktop_origin, frame, frame_size, (size.width, size.height)),
         };
         // Content with transparency, such as client-side shadows, shows through to the windows
         // below instead of as black; the session frame has no alpha.

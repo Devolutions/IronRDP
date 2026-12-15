@@ -294,7 +294,7 @@ fn window_at(x: i32, y: i32, width: u32, height: u32) -> RailWindowModel {
 
 /// The pixels a window shows from the session image, as the viewer paints a window without graphics pipeline content.
 fn shown_pixels(model: &RailWindowModel, origin: (i32, i32), image: &[u32], image_size: (u16, u16)) -> Vec<u32> {
-    model.session_pixels(image, image_size, origin, (model.width, model.height))
+    model.session_pixels(origin, image, image_size, (model.width, model.height))
 }
 
 // oracle: spec MS-RDPERP §2.2.1.3.1.2.1 (WindowOffset is from the primary monitor's top-left corner) and
@@ -330,12 +330,14 @@ fn windows_show_and_take_clicks_at_their_place_with_a_monitor_left_of_and_above_
 }
 
 // oracle: spec MS-RDPERP §2.2.1.3.1.2.1 and MS-RDPBCGR §2.2.1.3.6.1 (with no monitor left of or above the primary,
-// the desktop starts at the primary monitor's top-left corner, so window positions are session positions)
+// the desktop starts at the primary monitor's top-left corner, so window positions are session positions), and the
+// session_pixels contract (pixels outside the session image are black)
 #[test]
 fn windows_show_and_take_clicks_at_their_place_with_the_primary_monitor_top_left() {
     let origin = (0, 0);
     let image = session_image(origin, (4, 3));
-    let model = window_at(2, 1, 2, 2);
+    // A 3x2 window reaching one pixel past the desktop's right edge.
+    let model = window_at(2, 1, 3, 2);
 
     assert_eq!(model.session_position(origin), (2, 1));
     assert_eq!(
@@ -343,8 +345,10 @@ fn windows_show_and_take_clicks_at_their_place_with_the_primary_monitor_top_left
         [
             desktop_pixel(2, 1),
             desktop_pixel(3, 1),
+            0,
             desktop_pixel(2, 2),
             desktop_pixel(3, 2),
+            0,
         ]
     );
     assert_eq!(
@@ -362,9 +366,10 @@ fn session_positions_saturate_at_the_coordinate_range() {
     );
 }
 
+// oracle: spec MS-RDPERP §2.2.1.3.1.2.1 and MS-RDPBCGR §2.2.1.3.6.1, §2.2.8.1.1.3.1.1.3: every pixel a window shows
+// is the one the server drew at that place on its screen, and a click on it lands on that session pixel (the marker
+// sits outside `proptest!`, whose tokens `clippy::non_ascii_literal` checks)
 proptest! {
-    // oracle: spec MS-RDPERP 2.2.1.3.1.2.1 and MS-RDPBCGR 2.2.1.3.6.1, 2.2.8.1.1.3.1.1.3: every pixel a window
-    // shows is the one the server drew at that place on its screen, and a click on it lands on that session pixel
     #[test]
     fn windows_show_their_screen_pixels_and_take_clicks_on_them(
         origin_x in -8i32..=0,
