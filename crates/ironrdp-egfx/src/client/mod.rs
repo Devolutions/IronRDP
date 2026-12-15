@@ -3147,15 +3147,43 @@ mod tests {
         }
     }
 
+    // oracle: spec MS-RDPEGDI §2.2.2.5.1 for the raw A, R, G, B planes and padding.
+    // oracle: spec MS-RDPEGFX §2.2.1.4 for XRGB, where X carries no transparency.
     #[test]
-    fn planar_pixels_are_opaque_even_with_an_alpha_plane() {
-        // oracle: raw RDP6 ARGB with non-opaque alpha, followed by one pad byte.
-        let stream = [0, 0, 1, 0x10, 0x40, 0x20, 0x50, 0x30, 0x60, 0];
-        let mut rgba = Vec::new();
-        BitmapStreamDecoder::default()
-            .decode_bitmap_stream_to_rgba32(&stream, &mut rgba, 2, 1)
+    fn planar_xrgb_ignores_an_encoded_alpha_plane() {
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let mut client = GraphicsPipelineClient::new(
+            Box::new(CapturingHandler {
+                updates: Arc::clone(&updates),
+                unhandled: Arc::default(),
+            }),
+            None,
+        );
+        client
+            .handle_pdu(GfxPdu::CreateSurface(crate::pdu::CreateSurfacePdu {
+                surface_id: 1,
+                width: 2,
+                height: 1,
+                pixel_format: PixelFormat::XRgb,
+            }))
             .unwrap();
-        assert_eq!(rgba, [0x10, 0x20, 0x30, 0xFF, 0x40, 0x50, 0x60, 0xFF]);
+        client
+            .handle_pdu(GfxPdu::WireToSurface1(crate::pdu::WireToSurface1Pdu {
+                surface_id: 1,
+                codec_id: Codec1Type::Planar,
+                pixel_format: PixelFormat::XRgb,
+                destination_rectangle: ExclusiveRectangle {
+                    left: 0,
+                    top: 0,
+                    right: 2,
+                    bottom: 1,
+                },
+                bitmap_data: vec![0, 0, 1, 0x10, 0x40, 0x20, 0x50, 0x30, 0x60, 0],
+            }))
+            .unwrap();
+        // oracle: mutant leaking the input alpha bytes 0 and 1 into the opaque RGBA update.
+        let updates = updates.lock().unwrap();
+        assert_eq!(updates[0].3, [0x10, 0x20, 0x30, 0xFF, 0x40, 0x50, 0x60, 0xFF]);
     }
 
     #[test]

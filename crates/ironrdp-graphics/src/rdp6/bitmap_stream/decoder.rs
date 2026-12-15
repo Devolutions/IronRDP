@@ -238,8 +238,8 @@ impl<'a> BitmapStreamDecoderImpl<'a> {
 
             let Rgb { r, g, b } = ycocg_with_cll_to_rgb(params.color_loss_level, y, co, cg);
 
-            // As described in 3.1.9.1.2 [MS-RDPEGDI], R and B channels are swapped for
-            // AYCoCg when 24-bit image is used (no alpha). We swap them back here
+            // MS-RDPEGDI §3.1.9.1.2 describes a swap in the 24 bpp source.
+            // The wire format decides the correction for both RGB and RGBA destinations.
             let rgb = if params.alpha { [r, g, b] } else { [b, g, r] };
             pixel[..3].copy_from_slice(&rgb);
             if CHANNELS == 4 {
@@ -334,7 +334,8 @@ impl BitmapStreamDecoder {
     /// Append top-down RGBA pixels in one pass over the color planes.
     ///
     /// Like the RGB24 path, this consumes but discards any encoded alpha plane.
-    /// Each output pixel is opaque. EGFX supplies opacity in separate Alpha commands.
+    /// Each output pixel is opaque.
+    /// EGFX can supply opacity in separate Alpha commands.
     pub fn decode_bitmap_stream_to_rgba32(
         &mut self,
         bitmap_data: &[u8],
@@ -342,6 +343,9 @@ impl BitmapStreamDecoder {
         image_width: usize,
         image_height: usize,
     ) -> Result<(), BitmapDecodeError> {
+        // UNTESTED: Write directly into dst without allocating a full RGB24 copy.
+        // When changing this path, profile a raw 1920 × 1080 decode with dst
+        // preallocated and check for an extra 6,220,800-byte allocation.
         let bitmap = decode::<BitmapStreamPdu<'_>>(bitmap_data)?;
         let decoder = BitmapStreamDecoderImpl::init(bitmap, image_width, image_height)?;
         decoder.decode::<4>(dst, &mut self.planes_buffer)
