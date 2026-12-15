@@ -1396,8 +1396,10 @@ pub fn composite_graphics_pipeline(
     if let Some((width, height)) = output_reset {
         image.reset_preserving_pointer(width, height)?;
     }
-    let (region, regions) =
-        composite_graphics_updates(image, gfx.drain_output().into_iter().map(|u| (u.region, u.data)))?;
+    let (region, regions) = composite_graphics_rows(
+        image,
+        gfx.drain_output_views().map(|u| (u.region, u.data, Some(u.stride))),
+    )?;
     Ok(CompositedGraphics {
         reset: output_reset.is_some(),
         region,
@@ -1416,9 +1418,16 @@ fn composite_graphics_updates(
     image: &mut DecodedImage,
     updates: impl IntoIterator<Item = (ExclusiveRectangle, Vec<u8>)>,
 ) -> SessionResult<(Option<InclusiveRectangle>, Vec<InclusiveRectangle>)> {
+    composite_graphics_rows(image, updates.into_iter().map(|(region, data)| (region, data, None)))
+}
+
+fn composite_graphics_rows<D: AsRef<[u8]>>(
+    image: &mut DecodedImage,
+    updates: impl IntoIterator<Item = (ExclusiveRectangle, D, Option<usize>)>,
+) -> SessionResult<(Option<InclusiveRectangle>, Vec<InclusiveRectangle>)> {
     let mut dirty: Option<InclusiveRectangle> = None;
     let mut regions = Vec::new();
-    for (region, data) in updates {
+    for (region, data, stride) in updates {
         // egfx maps regions with exclusive right/bottom; the session's InclusiveRectangle
         // is one-past-inclusive. Compositor updates are always non-empty, so the
         // saturating decrements never underflow a real region.
@@ -1450,7 +1459,10 @@ fn composite_graphics_updates(
             continue;
         }
 
-        let applied = image.apply_rgba32(&data, &region, false)?;
+        let applied = match stride {
+            Some(stride) => image.apply_rgba32_strided(data.as_ref(), &region, stride)?,
+            None => image.apply_rgba32(data.as_ref(), &region, false)?,
+        };
         regions.push(applied.clone());
         dirty = Some(match dirty {
             Some(acc) => acc.union(&applied),

@@ -16,6 +16,7 @@
 //! [`BitmapUpdate`](crate::client::BitmapUpdate) and the session's decoded image,
 //! so a drained region is ready to blit without conversion.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use ironrdp_graphics::alpha::{self, AlphaDecodeError, AlphaRun};
@@ -65,6 +66,22 @@ pub struct OutputUpdate {
     pub data: Vec<u8>,
 }
 
+/// A completed RGBA8888 output region, borrowing an unscaled surface when possible.
+///
+/// Rows are top-down. The first pixel is at offset zero and the last row ends
+/// after its last pixel. The intervening rows can have padding, so copy only
+/// `(region.right - region.left) * 4` bytes at each multiple of `stride`.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct OutputView<'a> {
+    /// Changed output region, with exclusive right and bottom edges.
+    pub region: ExclusiveRectangle,
+    /// Byte distance between adjacent row starts.
+    pub stride: usize,
+    /// RGBA8888 pixels, borrowed from a surface or owned by a snapshot.
+    pub data: Cow<'a, [u8]>,
+}
+
 /// A rectangular region of a RemoteApp window whose pixels changed within a frame.
 ///
 /// Produced for surfaces the server mapped to a RAIL window with
@@ -111,8 +128,8 @@ impl WindowUpdate {
 ///
 /// Regions rather than pixels: one PDU may carry 65,535 rectangles or destination
 /// points, so copying eagerly at each command lets a small wire payload amplify
-/// into an unbounded queue of full-surface buffers. Reading the pixels once at
-/// `EndFrame` also means the consumer receives the frame's final state instead of
+/// into an unbounded queue of full-surface buffers. Committing the pixels at
+/// `EndFrame` means the consumer receives the frame's final state instead of
 /// intermediate states it would immediately paint over.
 #[derive(Debug, Clone)]
 struct DirtyRegion {
@@ -124,6 +141,11 @@ struct DirtyRegion {
 /// A persistent client surface: a pixel canvas and its optional output mapping.
 #[derive(Debug)]
 struct Surface {
+    /// First pending descriptor for this canvas. Earlier ones under the same
+    /// ID refer to a deleted canvas. None until the first successful append,
+    /// then zero after its first frame. This keeps deletion independent of
+    /// the number of pending regions and the descriptors compact.
+    first_dirty: Option<usize>,
     width: u16,
     height: u16,
     /// RGBA8888, `width * height * 4` bytes.
@@ -189,6 +211,44 @@ struct OutputMapping {
 }
 
 impl Surface {
+    /// Project one clipped surface rectangle into the output. Both drains
+    /// and the reservation at EndFrame must agree on the exact pixel count.
+    fn project(
+        &self,
+        rect: &ExclusiveRectangle,
+        width: u16,
+        height: u16,
+    ) -> Option<(OutputMapping, ExclusiveRectangle, usize)> {
+        let mapping = self.mapping?;
+        let edge = |at, source, target, origin: u32, limit: u16| {
+            let mapped = if u32::from(source) == target {
+                u32::from(at)
+            } else {
+                scaled_edge(at, source, target)
+            };
+            u16::try_from(origin.saturating_add(mapped))
+                .unwrap_or(u16::MAX)
+                .min(limit)
+        };
+        let x = |v| edge(v, self.width, mapping.target_width, mapping.origin.0, width);
+        let y = |v| edge(v, self.height, mapping.target_height, mapping.origin.1, height);
+        let region = ExclusiveRectangle {
+            left: x(rect.left),
+            top: y(rect.top),
+            right: x(rect.right),
+            bottom: y(rect.bottom),
+        };
+        if !(region.left < region.right && region.top < region.bottom) {
+            return None;
+        }
+        let len = pixel_data_len(region.right - region.left, region.bottom - region.top)?;
+        Some((mapping, region, len))
+    }
+
+    fn unscaled(&self, mapping: OutputMapping) -> bool {
+        mapping.target_width == u32::from(self.width) && mapping.target_height == u32::from(self.height)
+    }
+
     /// A mutable view of this surface's pixel buffer, for the blit/fill helpers.
     fn canvas_mut(&mut self) -> CanvasMut<'_> {
         CanvasMut {
@@ -232,17 +292,21 @@ pub(crate) struct Compositor {
     cache: BTreeMap<u16, CachedTile>,
     /// Advances on every cache store or paste; orders cache tiles by recency.
     use_clock: u64,
-    /// Pixel bytes currently held across `surfaces`, `cache` and `ready`, charged
-    /// against [`MAX_COMPOSITOR_BYTES`]. Kept as a running total rather than
+    /// Pixel bytes and dirty descriptors charged against [`MAX_COMPOSITOR_BYTES`].
+    /// Kept as a running total rather than
     /// recomputed so the check before an allocation stays O(1).
     allocated_bytes: usize,
     output_width: u16,
     output_height: u16,
-    /// Regions dirtied by the frame currently being built (between
-    /// `StartFrame`/`EndFrame`), materialized into `ready` at commit.
+    /// Regions dirtied since the last `EndFrame`, invisible until commit.
     frame: Vec<DirtyRegion>,
     /// Deltas from completed frames, awaiting drain.
     ready: Vec<OutputUpdate>,
+    /// Desktop regions in paint order, valid until the next write.
+    committed: Vec<DirtyRegion>,
+    /// Bytes admitted for an owned desktop snapshot at EndFrame.
+    /// The charge covers the larger of this sum and the live descriptors.
+    snapshot_bytes: usize,
     /// Whether the confirmed capabilities constrain the bitmap cache to 16 MB.
     small_bitmap_cache: bool,
     /// Window deltas from completed frames, awaiting drain.
@@ -296,9 +360,12 @@ impl Compositor {
         self.output_width = u16::try_from(width).unwrap_or(u16::MAX);
         self.output_height = u16::try_from(height).unwrap_or(u16::MAX);
         self.surfaces.clear();
-        self.frame.clear();
-        self.ready.clear();
-        self.ready_windows.clear();
+        // A resize retires the old output queues and their backing allocations.
+        self.frame = Vec::new();
+        self.ready = Vec::new();
+        self.committed = Vec::new();
+        self.snapshot_bytes = 0;
+        self.ready_windows = Vec::new();
         // Only the cache keeps its allocations, so only its charge remains. Within the
         // 3.3.1.4 cap the cache leaves room in the budget for the surfaces the server creates
         // after the reset. A server that filled the cache past the cap could otherwise hold
@@ -332,6 +399,15 @@ impl Compositor {
     /// the compositor declines: the surface or slot simply does not exist, and
     /// commands targeting it become no-ops.
     fn charge(&mut self, len: usize) -> bool {
+        let free = MAX_COMPOSITOR_BYTES - self.allocated_bytes;
+        if len > free && !self.committed.is_empty() {
+            // Optional views may cost more than the admitted pixel copies.
+            // Give up those views only if doing so saves this allocation.
+            let descriptors = self.committed.len() * size_of::<DirtyRegion>();
+            if len - free <= descriptors.saturating_sub(self.snapshot_bytes) {
+                self.snapshot_committed();
+            }
+        }
         match self.allocated_bytes.checked_add(len) {
             Some(total) if total <= MAX_COMPOSITOR_BYTES => {
                 self.allocated_bytes = total;
@@ -371,6 +447,7 @@ impl Compositor {
     /// allocated; subsequent commands targeting them become no-ops (the metadata
     /// tracked by the client is unaffected).
     pub(crate) fn create_surface(&mut self, id: u16, width: u16, height: u16) {
+        self.snapshot_committed();
         // Release first: `BTreeMap::insert` drops any surface already under this id,
         // so re-creating one must not charge twice for the same slot.
         // A refused re-creation also drops the previous canvas, so its commands become no-ops.
@@ -390,6 +467,7 @@ impl Compositor {
         self.surfaces.insert(
             id,
             Surface {
+                first_dirty: None,
                 width,
                 height,
                 data: vec![0; len],
@@ -407,6 +485,7 @@ impl Compositor {
 
     /// Handle `DeleteSurface`.
     pub(crate) fn delete_surface(&mut self, id: u16) {
+        self.snapshot_committed();
         if let Some(surface) = self.surfaces.remove(&id) {
             self.release(surface.data.len());
         }
@@ -432,6 +511,7 @@ impl Compositor {
         target_width: u32,
         target_height: u32,
     ) {
+        self.snapshot_committed();
         let mapping = OutputMapping {
             origin: (origin_x, origin_y),
             target_width,
@@ -458,6 +538,7 @@ impl Compositor {
     /// the earlier association, as FreeRDP's client does when it refuses an oversized
     /// mapping, leaves the surface visible until the server maps it again.
     pub(crate) fn map_surface_to_window(&mut self, id: u16, window_id: u64, mapped: (u32, u32), target: (u32, u32)) {
+        self.snapshot_committed();
         let Some(surface) = self.surfaces.get_mut(&id) else {
             return;
         };
@@ -483,6 +564,7 @@ impl Compositor {
     /// `rgba` is expected to be `dest.width() * dest.height() * 4` bytes; short or
     /// long buffers are handled defensively by the row-wise blit.
     pub(crate) fn apply_bitmap(&mut self, surface_id: u16, dest: &ExclusiveRectangle, rgba: &[u8]) {
+        self.snapshot_committed();
         let x = dest.left;
         let y = dest.top;
         let w = dest.right.saturating_sub(dest.left);
@@ -514,6 +596,7 @@ impl Compositor {
         dest: &ExclusiveRectangle,
         stream: &[u8],
     ) -> Result<Option<(ExclusiveRectangle, Vec<u8>)>, AlphaDecodeError> {
+        self.snapshot_committed();
         let x = dest.left;
         let y = dest.top;
         let w = dest.right.saturating_sub(dest.left);
@@ -557,6 +640,7 @@ impl Compositor {
 
     /// Fill each rectangle of a surface with a solid, opaque color (`SolidFill`).
     pub(crate) fn solid_fill(&mut self, surface_id: u16, color: &Color, rects: &[ExclusiveRectangle]) {
+        self.snapshot_committed();
         let px = [color.r, color.g, color.b, 0xFF];
         for rect in rects {
             let x = rect.left;
@@ -581,6 +665,7 @@ impl Compositor {
         src_rect: &ExclusiveRectangle,
         dst_points: &[Point],
     ) {
+        self.snapshot_committed();
         // Read the source region into an owned tile first, so a scroll within one
         // surface (src_id == dst_id) reads pre-move pixels and never aliases.
         let Some(src) = self.surfaces.get(&src_id) else {
@@ -735,6 +820,7 @@ impl Compositor {
     /// Render a cached tile onto a surface at each destination point
     /// (`CacheToSurface`).
     pub(crate) fn cache_to_surface(&mut self, cache_slot: u16, surface_id: u16, dst_points: &[Point]) {
+        self.snapshot_committed();
         let now = self.tick();
         let Some(tile) = self.cache.get_mut(&cache_slot) else {
             return;
@@ -765,25 +851,148 @@ impl Compositor {
 
     /// Commit the current frame's deltas (`EndFrame`), making them drainable.
     ///
-    /// The pixels are read here rather than when each command ran, so a surface
-    /// deleted or remapped mid-frame contributes nothing: its output region is
-    /// repainted by whatever maps there next.
+    /// Only the final surface state matters. Preserve it until the consumer
+    /// drains it, or snapshot it before a later command can change it.
     pub(crate) fn end_frame(&mut self) {
-        let frame = core::mem::take(&mut self.frame);
-        // Released before materializing so the pixel copies can spend the budget the
-        // metadata was holding.
-        self.release(frame.len() * size_of::<DirtyRegion>());
-        for dirty in frame {
-            self.materialize(&dirty);
+        if self.frame.is_empty() {
+            return;
         }
+        self.snapshot_committed();
+        let mut frame = core::mem::take(&mut self.frame);
+        // Retire all descriptors before admitting snapshots, just as the
+        // eager drain did. Desktop and RemoteApp share one budget even
+        // though the consumer drains them separately.
+        self.release(frame.len() * size_of::<DirtyRegion>());
+        let mut snapshot = 0;
+        let mut borrow_only = false;
+        let mut next_index = 0;
+        frame.retain(|dirty| {
+            let index = next_index;
+            next_index += 1;
+            let Some(surface) = self.surfaces.get_mut(&dirty.surface_id) else {
+                return false;
+            };
+            // INVARIANT: the rectangle was clipped against this very canvas.
+            // A recycled ID can otherwise pair an old row with a narrower stride.
+            if surface.first_dirty.is_none_or(|first| index < first) {
+                return false;
+            }
+            surface.first_dirty = Some(0);
+            if let Some(window) = surface.window {
+                self.materialize_window(dirty, window);
+                return false;
+            }
+            let Some((mapping, _, len)) = surface.project(&dirty.rect, self.output_width, self.output_height) else {
+                return false;
+            };
+            if len <= MAX_COMPOSITOR_BYTES - self.allocated_bytes {
+                self.allocated_bytes += len;
+                snapshot += len;
+            } else if surface.unscaled(mapping) {
+                // A direct row view can still present this region without a copy.
+                borrow_only = true;
+            } else {
+                return false;
+            }
+            true
+        });
+
+        // Prefer the cheaper representation for tiny updates. If borrowed
+        // rows can recover an otherwise skipped repaint, keep their descriptors
+        // only when the extra charge fits alongside the admitted snapshots.
+        let descriptors = frame.len() * size_of::<DirtyRegion>();
+        if descriptors > snapshot && (!borrow_only || !self.charge(descriptors - snapshot)) {
+            self.materialize_desktop(frame, snapshot);
+            return;
+        }
+        // Clipping can remove most or all of a frame without reducing the allocation.
+        // Keep spare slots only when the snapshot reservation already covers them.
+        if frame.is_empty() {
+            return;
+        }
+        let paid_slots = descriptors.max(snapshot) / size_of::<DirtyRegion>();
+        if paid_slots < frame.capacity() {
+            frame.shrink_to_fit();
+        }
+        self.snapshot_bytes = snapshot;
+        self.committed = frame;
+    }
+
+    /// Release any excess descriptor charge. The caller owns the reservation
+    /// for copying pixels and must spend or release it.
+    fn take_committed(&mut self) -> (Vec<DirtyRegion>, usize) {
+        let frame = core::mem::take(&mut self.committed);
+        let snapshot = core::mem::take(&mut self.snapshot_bytes);
+        self.release((frame.len() * size_of::<DirtyRegion>()).saturating_sub(snapshot));
+        (frame, snapshot)
+    }
+
+    /// Two frames can share one DVC message. Once another command writes
+    /// or remaps a surface, earlier output must no longer borrow its pixels.
+    fn snapshot_committed(&mut self) {
+        if self.committed.is_empty() {
+            return;
+        }
+        let (frame, snapshot) = self.take_committed();
+        self.materialize_desktop(frame, snapshot);
     }
 
     /// Take all committed output updates, leaving the pending set empty.
     pub(crate) fn drain_output(&mut self) -> Vec<OutputUpdate> {
+        self.snapshot_committed();
         let drained = core::mem::take(&mut self.ready);
         let released = drained.iter().map(|update| update.data.len()).sum();
         self.release(released);
         drained
+    }
+
+    /// Borrow unscaled rows from a completed frame without a second
+    /// full-desktop allocation. Older snapshots are yielded in paint order.
+    pub(crate) fn drain_output_views(&mut self) -> impl Iterator<Item = OutputView<'_>> {
+        let snapshots = core::mem::take(&mut self.ready);
+        let (frame, mut reserved) = self.take_committed();
+        let bytes = snapshots.iter().map(|update| update.data.len()).sum::<usize>();
+        self.release(bytes + reserved);
+        // Optional views may only use spare work. Even overlapping requests
+        // must leave room for all the repaints admitted in wire order.
+        let mut spare = MAX_COMPOSITOR_BYTES.saturating_sub(bytes + reserved);
+        let owned = snapshots.into_iter().map(|update| OutputView {
+            stride: usize::from(update.region.right - update.region.left) * BYTES_PER_PIXEL,
+            region: update.region,
+            data: Cow::Owned(update.data),
+        });
+        let surfaces = &self.surfaces;
+        let (width, height) = (self.output_width, self.output_height);
+        owned.chain(frame.into_iter().filter_map(move |dirty| {
+            let surface = surfaces.get(&dirty.surface_id)?;
+            let (mapping, region, len) = surface.project(&dirty.rect, width, height)?;
+            let unscaled = surface.unscaled(mapping);
+            if len <= reserved {
+                reserved -= len;
+            } else if unscaled {
+                spare = spare.checked_sub(len)?;
+            } else {
+                return None;
+            }
+            let w = usize::from(region.right - region.left);
+            let h = usize::from(region.bottom - region.top);
+            let (stride, data) = if unscaled {
+                let stride = usize::from(surface.width) * BYTES_PER_PIXEL;
+                let start = usize::from(dirty.rect.top) * stride + usize::from(dirty.rect.left) * BYTES_PER_PIXEL;
+                let end = start + (h - 1) * stride + w * BYTES_PER_PIXEL;
+                (stride, Cow::Borrowed(surface.data.get(start..end)?))
+            } else {
+                let pixels = copy_scaled_region(
+                    &surface.data,
+                    surface.width,
+                    (surface.width, surface.height),
+                    mapping,
+                    &region,
+                );
+                (w * BYTES_PER_PIXEL, Cow::Owned(pixels))
+            };
+            Some(OutputView { region, stride, data })
+        }))
     }
 
     /// Take all committed window updates, leaving the pending set empty.
@@ -794,95 +1003,43 @@ impl Compositor {
         drained
     }
 
-    /// Copy the pixels for one dirty region into the drainable queue.
-    ///
-    /// The region arrives clipped to its surface and is mapped against the output
-    /// mapping in force now rather than the one active when it was drawn.
-    fn materialize(&mut self, dirty: &DirtyRegion) {
-        if let Some(window) = self.surfaces.get(&dirty.surface_id).and_then(|surface| surface.window) {
-            self.materialize_window(dirty, window);
-            return;
-        }
-        let Some((mapping, source_width, source_height)) = self
-            .surfaces
-            .get(&dirty.surface_id)
-            .and_then(|surface| surface.mapping.map(|mapping| (mapping, surface.width, surface.height)))
-        else {
-            return;
-        };
-        if mapping.target_width == 0 || mapping.target_height == 0 {
-            return;
-        }
-
-        let mapped_left = scaled_edge(dirty.rect.left, source_width, mapping.target_width);
-        let mapped_top = scaled_edge(dirty.rect.top, source_height, mapping.target_height);
-        let mapped_right = scaled_edge(dirty.rect.right, source_width, mapping.target_width);
-        let mapped_bottom = scaled_edge(dirty.rect.bottom, source_height, mapping.target_height);
-
-        // Saturating adds and output clipping bound the output rectangle before
-        // allocating its RGBA8888 pixels.
-        let left = mapping
-            .origin
-            .0
-            .saturating_add(mapped_left)
-            .min(u32::from(self.output_width));
-        let top = mapping
-            .origin
-            .1
-            .saturating_add(mapped_top)
-            .min(u32::from(self.output_height));
-        let right = mapping
-            .origin
-            .0
-            .saturating_add(mapped_right)
-            .min(u32::from(self.output_width));
-        let bottom = mapping
-            .origin
-            .1
-            .saturating_add(mapped_bottom)
-            .min(u32::from(self.output_height));
-        if !(left < right && top < bottom) {
-            return;
-        }
-
-        let left = u16::try_from(left).unwrap_or(u16::MAX);
-        let top = u16::try_from(top).unwrap_or(u16::MAX);
-        let right = u16::try_from(right).unwrap_or(u16::MAX);
-        let bottom = u16::try_from(bottom).unwrap_or(u16::MAX);
-        let w = right - left;
-        let h = bottom - top;
-        let Some(len) = pixel_data_len(w, h) else {
-            return;
-        };
-        if !self.charge(len) {
-            return;
-        }
-        let Some(surface) = self.surfaces.get(&dirty.surface_id) else {
-            self.release(len);
-            return;
-        };
-        let output_rect = ExclusiveRectangle {
-            left,
-            top,
-            right,
-            bottom,
-        };
-        let data =
-            if mapping.target_width == u32::from(source_width) && mapping.target_height == u32::from(source_height) {
-                copy_region(&surface.data, source_width, dirty.rect.left, dirty.rect.top, w, h)
+    /// Spend only the bytes admitted at EndFrame. An earlier region skipped
+    /// then was larger than all remaining admitted regions together. It must
+    /// stay skipped even if a cache eviction has since made more space.
+    fn materialize_desktop(&mut self, frame: Vec<DirtyRegion>, mut reserved: usize) {
+        for dirty in frame {
+            let Some(surface) = self.surfaces.get(&dirty.surface_id) else {
+                continue;
+            };
+            let Some((mapping, region, len)) = surface.project(&dirty.rect, self.output_width, self.output_height)
+            else {
+                continue;
+            };
+            if len > reserved {
+                continue;
+            }
+            reserved -= len;
+            let data = if surface.unscaled(mapping) {
+                copy_region(
+                    &surface.data,
+                    surface.width,
+                    dirty.rect.left,
+                    dirty.rect.top,
+                    region.right - region.left,
+                    region.bottom - region.top,
+                )
             } else {
                 copy_scaled_region(
                     &surface.data,
-                    source_width,
-                    (source_width, source_height),
+                    surface.width,
+                    (surface.width, surface.height),
                     mapping,
-                    &output_rect,
+                    &region,
                 )
             };
-        self.ready.push(OutputUpdate {
-            region: output_rect,
-            data,
-        });
+            self.ready.push(OutputUpdate { region, data });
+        }
+        self.release(reserved);
     }
 
     /// Copy the pixels for one dirty region of a window-mapped surface into the
@@ -962,6 +1119,7 @@ impl Compositor {
         let Some(surface) = self.surfaces.get(&surface_id) else {
             return;
         };
+        let first_dirty = surface.first_dirty;
         let left = sx.min(surface.width);
         let top = sy.min(surface.height);
         let right = sx.saturating_add(sw).min(surface.width);
@@ -981,7 +1139,7 @@ impl Compositor {
         // to a single entry. Comparing against only the previous entry keeps this
         // O(1); it is a repeat filter, not region coalescing.
         if let Some(last) = self.frame.last() {
-            if last.surface_id == surface_id && covers(&last.rect, &rect) {
+            if first_dirty.is_some() && last.surface_id == surface_id && covers(&last.rect, &rect) {
                 return;
             }
         }
@@ -994,6 +1152,10 @@ impl Compositor {
         // its own bandwidth for 2.5 times as much of the client's memory.
         if !self.charge(size_of::<DirtyRegion>()) {
             return;
+        }
+        if first_dirty.is_none() {
+            let surface = self.surfaces.get_mut(&surface_id).expect("surface still present");
+            surface.first_dirty = Some(self.frame.len());
         }
         self.frame.push(DirtyRegion { surface_id, rect });
     }
@@ -1848,7 +2010,7 @@ mod tests {
         assert_eq!(updates.len(), 1, "identical rectangles must collapse to one delta");
     }
 
-    /// Pixels are read at `EndFrame`, so a region painted twice within a frame
+    /// Pixels are committed at `EndFrame`, so a region painted twice within a frame
     /// yields one delta carrying the second color rather than two the consumer
     /// would paint over each other.
     #[test]
@@ -1986,6 +2148,963 @@ mod tests {
         assert_eq!(c.allocated_bytes, MAX_COMPOSITOR_BYTES);
     }
 
+    // oracle: mutant requiring another surface allocation to present a completed frame.
+    #[test]
+    fn a_full_repaint_borrows_pixels_even_when_only_the_descriptor_fits() {
+        let mut c = Compositor::default();
+        c.reset(64, 32);
+        c.create_surface(1, 64, 32);
+        let reserve = MAX_COMPOSITOR_BYTES - c.allocated_bytes - size_of::<DirtyRegion>();
+        assert!(c.reserve_for_surface(1, reserve));
+        c.map_surface(1, 0, 0);
+        c.apply_bitmap(1, &rect(0, 0, 64, 32), &[0x42; 64 * 32 * 4]);
+        c.end_frame();
+        assert_eq!(c.allocated_bytes, MAX_COMPOSITOR_BYTES);
+        // A 64-byte cache store still cannot fit after giving up the descriptor.
+        // Refusing the store must leave the borrowed repaint intact.
+        c.surface_to_cache(1, 7, 123, &rect(0, 0, 4, 4));
+        assert!(c.cache.is_empty());
+        let pixels = c.surfaces[&1].data.as_ptr();
+        {
+            let mut views = c.drain_output_views();
+            let update = views.next().unwrap();
+            assert_eq!(update.region, rect(0, 0, 64, 32));
+            assert_eq!(update.stride, 64 * 4);
+            assert!(matches!(update.data, Cow::Borrowed(_)));
+            assert_eq!(update.data.as_ptr(), pixels);
+            assert_eq!(update.data.len(), 64 * 32 * 4);
+            assert!(update.data.iter().all(|&v| v == 0x42));
+            assert!(views.next().is_none());
+        }
+        assert_eq!(c.allocated_bytes, MAX_COMPOSITOR_BYTES - size_of::<DirtyRegion>());
+        assert!(c.drain_output().is_empty());
+    }
+
+    // oracle: reference source columns 1 and 2 on rows 1 and 2 after output clipping.
+    #[test]
+    fn a_clipped_subrectangle_keeps_the_surface_stride_but_no_final_padding() {
+        let mut c = Compositor::default();
+        c.reset(5, 4);
+        c.create_surface(1, 5, 4);
+        c.map_surface(1, 2, 1);
+        c.end_frame();
+        let _ = c.drain_output();
+        let data: Vec<_> = (1..=12).flat_map(|pixel| [pixel; 4]).collect();
+        c.apply_bitmap(1, &rect(1, 1, 5, 4), &data);
+        assert!(c.drain_output_views().next().is_none());
+        c.end_frame();
+        let update = c.drain_output_views().next().unwrap();
+        assert_eq!(update.region, rect(3, 2, 5, 4));
+        assert_eq!(update.stride, 20);
+        assert_eq!(update.data.len(), 28);
+        assert_eq!(&update.data[..8], &data[..8]);
+        assert_eq!(&update.data[20..], &data[16..24]);
+    }
+
+    // oracle: mutant using the translated right edge or the surface width as the packed row length.
+    #[test]
+    fn a_translated_snapshot_packs_adjacent_rows_before_the_next_write() {
+        let mut c = Compositor::default();
+        c.reset(10, 6);
+        c.create_surface(1, 7, 5);
+        c.map_surface(1, 1, 2);
+        c.end_frame();
+        let _ = c.drain_output();
+
+        let data = [[1; 4], [2; 4], [3; 4], [4; 4], [5; 4], [6; 4]];
+        let region = rect(1, 1, 4, 3);
+        c.apply_bitmap(1, &region, data.as_flattened());
+        c.end_frame();
+        c.apply_bitmap(1, &region, &[9; 24]);
+
+        let mut views = c.drain_output_views();
+        let snapshot = views.next().unwrap();
+        assert_eq!(snapshot.region, rect(2, 3, 5, 5));
+        assert_eq!(snapshot.stride, 12);
+        assert!(matches!(snapshot.data, Cow::Owned(_)));
+        assert_eq!(snapshot.data.as_ref(), data.as_flattened());
+        assert!(views.next().is_none());
+    }
+
+    // oracle: mutant reading frame one from frame two's modified or remapped canvas.
+    #[test]
+    fn an_unfinished_frame_cannot_change_committed_pixels_or_their_mapping() {
+        let mut c = Compositor::default();
+        c.reset(8, 4);
+        c.create_surface(1, 4, 4);
+        c.map_surface(1, 0, 0);
+        c.apply_bitmap(1, &rect(0, 0, 4, 4), &[1; 64]);
+        c.end_frame();
+        c.apply_bitmap(1, &rect(0, 0, 4, 4), &[2; 64]);
+        c.end_frame();
+        c.map_surface(1, 4, 0);
+        c.apply_bitmap(1, &rect(0, 0, 4, 4), &[3; 64]);
+        {
+            let mut views = c.drain_output_views();
+            for expected in [1, 2] {
+                let view = views.next().unwrap();
+                assert_eq!(view.region, rect(0, 0, 4, 4));
+                assert_eq!(view.data.as_ref(), [expected; 64]);
+            }
+            assert!(views.next().is_none());
+        }
+        c.end_frame();
+        c.delete_surface(1);
+        let third = c.drain_output().pop().unwrap();
+        assert_eq!(third.region, rect(4, 0, 8, 4));
+        assert_eq!(third.data, [3; 64]);
+        assert_eq!(c.allocated_bytes, 0);
+    }
+
+    fn one_pixel_output_with_a_hidden_surface() -> Compositor {
+        let mut c = Compositor::default();
+        c.reset(1, 1);
+        c.create_surface(1, 1, 1);
+        c.create_surface(2, 1, 1);
+        c.map_surface(2, 0, 0);
+        c
+    }
+
+    fn check_cached_paint(mut c: Compositor) {
+        c.end_frame();
+        drop(c.drain_output_views());
+        let reserve = MAX_COMPOSITOR_BYTES - c.allocated_bytes - size_of::<DirtyRegion>();
+        assert!(c.reserve_for_surface(1, reserve));
+        c.apply_bitmap(1, &rect(0, 0, 1, 1), &[1, 2, 3, 255]);
+        c.end_frame();
+        c.surface_to_cache(1, 7, 0, &rect(0, 0, 1, 1));
+        c.release(reserve);
+        c.cache_to_surface(7, 2, &[Point { x: 0, y: 0 }]);
+        c.end_frame();
+        let updates = c.drain_output();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].data, [1, 2, 3, 255]);
+        assert_eq!(c.allocated_bytes, 12);
+    }
+
+    // oracle: mutant retaining unmapped regions until the next drain.
+    #[test]
+    fn unmapped_regions_do_not_displace_a_later_cached_paint() {
+        check_cached_paint(one_pixel_output_with_a_hidden_surface());
+    }
+
+    // oracle: mutant charging a mapped but entirely clipped region after EndFrame.
+    #[test]
+    fn offscreen_regions_do_not_displace_a_later_cached_paint() {
+        let mut c = one_pixel_output_with_a_hidden_surface();
+        c.map_surface(1, 1, 0);
+        check_cached_paint(c);
+    }
+
+    // oracle: mutant keeping two ten-byte descriptors when the previous drain needed only eight pixel bytes.
+    #[test]
+    fn tiny_visible_changes_leave_room_for_a_later_cached_paint() {
+        let mut c = Compositor::default();
+        c.reset(2, 1);
+        c.create_surface(1, 2, 1);
+        c.map_surface(1, 0, 0);
+        c.end_frame();
+        drop(c.drain_output_views());
+
+        let reserve = MAX_COMPOSITOR_BYTES - c.allocated_bytes - 2 * size_of::<DirtyRegion>();
+        assert!(c.reserve_for_surface(1, reserve));
+        c.apply_bitmap(1, &rect(0, 0, 1, 1), &[1, 2, 3, 255]);
+        c.apply_bitmap(1, &rect(1, 0, 2, 1), &[4, 5, 6, 255]);
+        c.end_frame();
+        c.surface_to_cache(1, 7, 0, &rect(0, 0, 1, 1));
+        c.release(reserve);
+        c.cache_to_surface(7, 1, &[Point { x: 1, y: 0 }]);
+        c.end_frame();
+
+        let updates = c.drain_output();
+        assert_eq!(updates.len(), 3);
+        assert_eq!(updates[0].data, [1, 2, 3, 255]);
+        assert_eq!(updates[1].data, [4, 5, 6, 255]);
+        assert_eq!(updates[2].region, rect(1, 0, 2, 1));
+        assert_eq!(updates[2].data, [1, 2, 3, 255]);
+        assert_eq!(c.allocated_bytes, 12);
+    }
+
+    // oracle: reference a 2x nearest-neighbor expansion clipped to its top-left 3x3 pixels.
+    #[test]
+    fn scaled_views_sample_the_translated_surface_before_clipping() {
+        let mut c = Compositor::default();
+        c.reset(5, 4);
+        c.create_surface(1, 2, 2);
+        let [a, b, c1, d] = [[1, 2, 3, 255], [4, 5, 6, 255], [7, 8, 9, 255], [10, 11, 12, 255]];
+        c.apply_bitmap(1, &rect(0, 0, 2, 2), [a, b, c1, d].as_flattened());
+        c.end_frame();
+        c.map_surface_scaled(1, 2, 1, 4, 4);
+        c.end_frame();
+
+        let mut views = c.drain_output_views();
+        let view = views.next().unwrap();
+        assert_eq!(view.region, rect(2, 1, 5, 4));
+        assert_eq!(view.stride, 12);
+        assert_eq!(view.data.as_ref(), [a, a, b, a, a, b, c1, c1, d].as_flattened());
+        assert!(views.next().is_none());
+    }
+
+    // oracle: mutant omitting any one snapshot before a subsequent write,
+    // remap or replacement. Each operation must preserve the earlier pixel
+    // even when the consumer drains before the next EndFrame.
+    #[test]
+    fn an_unfinished_fill_copy_or_remap_cannot_replace_a_completed_frame() {
+        let check = |mutate: fn(&mut Compositor)| {
+            let mut c = Compositor::default();
+            c.reset(3, 1);
+            c.create_surface(1, 3, 1);
+            c.create_surface(2, 1, 1);
+            c.surface_to_cache(2, 7, 0, &rect(0, 0, 1, 1));
+            c.map_surface(1, 0, 0);
+            c.apply_bitmap(1, &rect(0, 0, 3, 1), &[1, 2, 3, 255].repeat(3));
+            c.end_frame();
+            assert!(!c.committed.is_empty());
+            mutate(&mut c);
+            let mut views = c.drain_output_views();
+            let view = views.next().unwrap();
+            assert_eq!(view.region, rect(0, 0, 3, 1));
+            assert_eq!(view.data.as_ref(), [1, 2, 3, 255].repeat(3));
+            assert!(views.next().is_none());
+        };
+
+        check(|c| {
+            c.solid_fill(
+                1,
+                &Color {
+                    b: 9,
+                    g: 8,
+                    r: 7,
+                    xa: 0,
+                },
+                &[rect(0, 0, 1, 1)],
+            )
+        });
+        check(|c| c.surface_to_surface(2, 1, &rect(0, 0, 1, 1), &[Point { x: 0, y: 0 }]));
+        check(|c| c.cache_to_surface(7, 1, &[Point { x: 0, y: 0 }]));
+        check(|c| {
+            c.apply_alpha(1, &rect(0, 0, 1, 1), &[0x4C, 0x41, 0, 0, 128]).unwrap();
+        });
+        check(|c| c.map_surface_to_window(1, 7, (1, 1), (1, 1)));
+        check(|c| c.create_surface(1, 1, 1));
+    }
+
+    // oracle: mutant accepting damage from a deleted surface when the replacement has none.
+    #[test]
+    fn a_refused_mapping_cannot_inherit_damage_from_the_deleted_surface() {
+        let mut c = Compositor::default();
+        c.reset(4, 2);
+        c.create_surface(1, 4, 1);
+        c.map_surface(1, 0, 0);
+        c.delete_surface(1);
+        c.create_surface(1, 2, 2);
+        // The pending 4x1 row is the only descriptor that fits.
+        assert!(c.reserve_for_surface(1, MAX_COMPOSITOR_BYTES - c.allocated_bytes));
+        c.map_surface(1, 0, 0);
+        c.end_frame();
+        assert!(c.drain_output_views().next().is_none());
+        assert_eq!(c.allocated_bytes, MAX_COMPOSITOR_BYTES - size_of::<DirtyRegion>());
+    }
+
+    // oracle: mutant projecting an old 16-byte row through the new eight-byte stride.
+    #[test]
+    fn recycled_surface_id_does_not_reuse_a_wider_pending_row() {
+        let mut c = Compositor::default();
+        c.reset(4, 2);
+        c.create_surface(1, 4, 1);
+        c.map_surface(1, 0, 0);
+        c.delete_surface(1);
+        c.create_surface(1, 2, 2);
+        c.map_surface(1, 0, 0);
+        c.apply_bitmap(1, &rect(0, 0, 2, 2), &[7; 16]);
+        c.end_frame();
+        {
+            let mut views = c.drain_output_views();
+            let update = views.next().unwrap();
+            assert_eq!(update.region, rect(0, 0, 2, 2));
+            assert_eq!(update.stride, 8);
+            assert_eq!(update.data.as_ref(), &[7; 16]);
+            assert!(views.next().is_none());
+        }
+        assert_eq!(c.allocated_bytes, 16);
+    }
+
+    // oracle: mutant treating a covering rectangle from a deleted surface as a duplicate.
+    #[test]
+    fn a_covering_row_on_the_deleted_canvas_cannot_hide_the_next_mapping() {
+        let mut c = Compositor::default();
+        c.reset(4, 1);
+        c.create_surface(1, 4, 1);
+        c.map_surface(1, 0, 0);
+        c.create_surface(1, 1, 1);
+        c.map_surface(1, 2, 0);
+        c.end_frame();
+        let first = c.drain_output();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].region, rect(2, 0, 3, 1));
+
+        // The next frame starts at index zero even though this surface
+        // had to ignore an earlier row in the first one.
+        c.apply_bitmap(1, &rect(0, 0, 1, 1), &[9; 4]);
+        c.end_frame();
+        let next = c.drain_output();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].data, [9; 4]);
+        assert_eq!(c.allocated_bytes, 4);
+    }
+
+    // oracle: mutant retaining an old paint or discarding its neighbor when the ID is replaced.
+    #[test]
+    fn replacing_a_surface_keeps_sibling_paints_in_order() {
+        let mut c = Compositor::default();
+        c.reset(4, 2);
+        c.create_surface(1, 4, 2);
+        c.map_surface(1, 0, 0);
+        c.create_surface(2, 1, 1);
+        c.map_surface(2, 3, 1);
+        c.create_surface(1, 2, 1);
+        c.map_surface(1, 1, 0);
+        c.end_frame();
+        let updates = c.drain_output();
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0].region, rect(3, 1, 4, 2));
+        assert_eq!(updates[1].region, rect(1, 0, 3, 1));
+        assert_eq!(c.allocated_bytes, 12);
+    }
+
+    // oracle: mutant retaining an optional unpaid descriptor beside a committed window.
+    #[test]
+    fn a_window_snapshot_can_leave_too_little_space_for_a_desktop_view() {
+        let mut c = Compositor::default();
+        c.reset(6, 1);
+        c.create_surface(1, 6, 1);
+        c.create_surface(2, 2, 2);
+        let resident = MAX_COMPOSITOR_BYTES - 2 * size_of::<DirtyRegion>();
+        assert!(c.reserve_for_surface(1, resident - c.allocated_bytes));
+        c.map_surface(1, 0, 0);
+        c.map_surface_to_window(2, 7, (2, 2), (2, 2));
+        c.end_frame();
+        assert!(c.drain_output_views().next().is_none());
+        assert_eq!(c.allocated_bytes, resident + 16);
+        assert_eq!(c.drain_window_updates().len(), 1);
+        assert_eq!(c.allocated_bytes, resident);
+    }
+
+    // oracle: mutant allowing a post-commit cache allocation to displace an owned repaint.
+    #[test]
+    fn later_cache_writes_cannot_displace_a_committed_frame() {
+        let mut c = Compositor::default();
+        c.reset(8, 8);
+        c.create_surface(1, 8, 8);
+        // Enough room for the snapshot and a later one-pixel change, but not a 4x4 tile.
+        let reserve = MAX_COMPOSITOR_BYTES - c.allocated_bytes - 8 * 8 * 4 - size_of::<DirtyRegion>();
+        assert!(c.reserve_for_surface(1, reserve));
+        c.map_surface(1, 0, 0);
+        c.apply_bitmap(1, &rect(0, 0, 8, 8), &[1; 8 * 8 * 4]);
+        c.end_frame();
+        c.surface_to_cache(1, 7, 123, &rect(0, 0, 4, 4));
+        c.apply_bitmap(1, &rect(0, 0, 1, 1), &[2; 4]);
+        c.end_frame();
+        let updates = c.drain_output();
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0].data, [1; 8 * 8 * 4]);
+        assert_eq!(updates[1].data, [2; 4]);
+        assert!(c.cache.is_empty());
+        assert_eq!(c.allocated_bytes, reserve + 8 * 8 * 4);
+    }
+
+    const MIXED_RESIDENT: usize = MAX_COMPOSITOR_BYTES - 28;
+
+    fn mixed_snapshot(map: impl FnOnce(&mut Compositor)) -> Compositor {
+        let mut c = Compositor::default();
+        c.reset(2, 2);
+        c.create_surface(1, 1, 1);
+        c.create_surface(2, 2, 2);
+        // Either sixteen-byte snapshot fits after retiring both descriptors.
+        assert!(c.reserve_for_surface(1, MIXED_RESIDENT - c.allocated_bytes));
+        map(&mut c);
+        c.end_frame();
+        c
+    }
+
+    fn desktop_first() -> Compositor {
+        mixed_snapshot(|c| {
+            c.map_surface_scaled(1, 0, 0, 2, 2);
+            c.map_surface_to_window(2, 7, (2, 2), (2, 2));
+        })
+    }
+
+    fn window_first() -> Compositor {
+        mixed_snapshot(|c| {
+            c.map_surface_to_window(2, 7, (2, 2), (2, 2));
+            c.map_surface_scaled(1, 0, 0, 2, 2);
+        })
+    }
+
+    // oracle: mutant admitting every window before considering scaled desktop views.
+    #[test]
+    fn desktop_view_reserves_space_before_a_later_window() {
+        let mut c = desktop_first();
+        assert_eq!(
+            c.drain_output_views().map(|view| view.data.len()).collect::<Vec<_>>(),
+            [16]
+        );
+        assert!(c.drain_window_updates().is_empty());
+        assert_eq!(c.allocated_bytes, MIXED_RESIDENT);
+    }
+
+    // oracle: mutant admitting every window before considering owned desktop updates.
+    #[test]
+    fn owned_desktop_reserves_space_before_a_later_window() {
+        let mut c = desktop_first();
+        let updates = c.drain_output();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].data.len(), 16);
+        assert!(c.drain_window_updates().is_empty());
+        assert_eq!(c.allocated_bytes, MIXED_RESIDENT);
+    }
+
+    // oracle: mutant preferring scaled desktop views to an earlier window.
+    #[test]
+    fn earlier_window_leaves_no_room_for_a_desktop_view() {
+        let mut c = window_first();
+        assert!(c.drain_output_views().next().is_none());
+        assert_eq!(c.drain_window_updates().len(), 1);
+        assert_eq!(c.allocated_bytes, MIXED_RESIDENT);
+    }
+
+    // oracle: mutant preferring owned desktop updates to an earlier window.
+    #[test]
+    fn earlier_window_leaves_no_room_for_an_owned_desktop_update() {
+        let mut c = window_first();
+        assert!(c.drain_output().is_empty());
+        assert_eq!(c.drain_window_updates().len(), 1);
+        assert_eq!(c.allocated_bytes, MIXED_RESIDENT);
+    }
+
+    // oracle: mutant reserving only the descriptors when the full repaint does not fit.
+    #[test]
+    fn partial_snapshot_admission_survives_a_cache_store_and_a_write() {
+        let mut c = Compositor::default();
+        c.reset(16, 1);
+        c.create_surface(1, 16, 1);
+        c.map_surface(1, 0, 0);
+        c.end_frame();
+        drop(c.drain_output_views());
+        // Admit 32 bytes, skip 20. A 16-byte tile would fit alongside
+        // two descriptors but must not displace the first 32-byte strip.
+        let resident = MAX_COMPOSITOR_BYTES - 44;
+        assert!(c.reserve_for_surface(1, resident - c.allocated_bytes));
+        c.apply_bitmap(1, &rect(0, 0, 8, 1), &[1; 32]);
+        c.apply_bitmap(1, &rect(10, 0, 15, 1), &[2; 20]);
+        c.end_frame();
+        c.surface_to_cache(1, 7, 123, &rect(0, 0, 4, 1));
+        c.apply_bitmap(1, &rect(0, 0, 1, 1), &[3; 4]);
+        c.end_frame();
+
+        let updates = c.drain_output();
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0].region, rect(0, 0, 8, 1));
+        assert_eq!(updates[0].data, [1; 32]);
+        assert_eq!(updates[1].data, [3; 4]);
+        assert!(c.cache.is_empty());
+        assert_eq!(c.allocated_bytes, resident);
+    }
+
+    // oracle: mutant reconsidering an earlier rejected strip at the expense of an admitted one.
+    #[test]
+    fn partial_snapshot_admission_cannot_change_after_cache_eviction() {
+        let mut c = Compositor::default();
+        c.reset(24, 1);
+        c.create_surface(1, 24, 1);
+        c.map_surface(1, 0, 0);
+        c.end_frame();
+        drop(c.drain_output_views());
+        c.surface_to_cache(1, 7, 123, &rect(0, 0, 4, 1));
+        // With 44 bytes free, skip 48 and admit 32. Evicting the tile
+        // makes 60 available, enough to reverse those decisions.
+        let resident = MAX_COMPOSITOR_BYTES - 44;
+        assert!(c.reserve_for_surface(1, resident - c.allocated_bytes));
+        c.apply_bitmap(1, &rect(0, 0, 12, 1), &[1; 48]);
+        c.apply_bitmap(1, &rect(14, 0, 22, 1), &[2; 32]);
+        c.end_frame();
+        c.evict_cache_entry(7);
+
+        let updates = c.drain_output();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].region, rect(14, 0, 22, 1));
+        assert_eq!(updates[0].data, [2; 32]);
+        assert_eq!(c.allocated_bytes, resident - 16);
+    }
+
+    // oracle: mutant letting borrowed rows exhaust the work limit before an admitted final pixel.
+    #[test]
+    fn extra_row_views_leave_work_for_a_later_admitted_repaint() {
+        let mut c = Compositor::default();
+        c.reset(513, 512);
+        c.create_surface(1, 513, 512);
+        c.map_surface(1, 0, 0);
+        c.end_frame();
+        drop(c.drain_output_views());
+        let resident = MAX_COMPOSITOR_BYTES - 4096;
+        assert!(c.reserve_for_surface(1, resident - c.allocated_bytes));
+        // A complete set of overlapping 1 MiB views would use the entire
+        // work allowance. Only the final pixel fits as a snapshot.
+        for _ in 0..128 {
+            c.record_dirty(1, 0, 0, 512, 512);
+            c.record_dirty(1, 1, 0, 512, 512);
+        }
+        c.record_dirty(1, 0, 0, 1, 1);
+        c.end_frame();
+        {
+            let mut views = c.drain_output_views();
+            for _ in 0..255 {
+                assert_eq!(views.next().unwrap().region.bottom, 512);
+            }
+            assert_eq!(views.next().unwrap().region, rect(0, 0, 1, 1));
+            assert!(views.next().is_none());
+        }
+        assert_eq!(c.allocated_bytes, resident);
+    }
+
+    // oracle: mutant snapshotting when len == free discards both completed repaints.
+    #[test]
+    fn a_cache_tile_that_exactly_fits_keeps_completed_rows() {
+        let mut c = Compositor::default();
+        c.reset(16, 1);
+        c.create_surface(1, 16, 1);
+        c.map_surface(1, 0, 0);
+        c.end_frame();
+        drop(c.drain_output_views());
+        // Leave room for two descriptors and a one-pixel tile, but neither 28-byte copy.
+        let resident = MAX_COMPOSITOR_BYTES - 2 * size_of::<DirtyRegion>() - 4;
+        assert!(c.reserve_for_surface(1, resident - c.allocated_bytes));
+        let left = rect(0, 0, 7, 1);
+        let right = rect(9, 0, 16, 1);
+        c.apply_bitmap(1, &left, &[5; 28]);
+        c.apply_bitmap(1, &right, &[6; 28]);
+        c.end_frame();
+        c.surface_to_cache(1, 7, 123, &rect(0, 0, 1, 1));
+
+        assert_eq!(c.cache_entries().first().unwrap().data, [5; 4]);
+        let updates: Vec<_> = c.drain_output_views().collect();
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0].region, left);
+        assert_eq!(updates[0].data.as_ref(), [5; 28]);
+        assert_eq!(updates[1].region, right);
+        assert_eq!(updates[1].data.as_ref(), [6; 28]);
+        assert_eq!(c.allocated_bytes, resident + 4);
+    }
+
+    // Both views fit in 28 bytes, but only the last pixel can be copied.
+    fn frame_with_only_the_last_pixel_admitted_for_copy() -> Compositor {
+        let mut c = Compositor::default();
+        c.reset(16, 1);
+        c.create_surface(1, 16, 1);
+        c.map_surface(1, 0, 0);
+        c.end_frame();
+        drop(c.drain_output_views());
+        let resident = MAX_COMPOSITOR_BYTES - 28;
+        assert!(c.reserve_for_surface(1, resident - c.allocated_bytes));
+        c.apply_bitmap(1, &rect(0, 0, 12, 1), &[5; 48]);
+        c.apply_bitmap(1, &rect(15, 0, 16, 1), &[6; 4]);
+        c.end_frame();
+        c
+    }
+
+    // oracle: mutant refusing a cache store to keep an optional unscaled descriptor.
+    #[test]
+    fn extra_row_views_yield_to_a_cache_store_that_previously_fit() {
+        let mut c = frame_with_only_the_last_pixel_admitted_for_copy();
+        // The 16-byte tile fits beside the admitted four-byte snapshot,
+        // but cannot coexist with two ten-byte descriptors.
+        c.surface_to_cache(1, 7, 123, &rect(0, 0, 4, 1));
+        let updates = c.drain_output();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].data, [6; 4]);
+        assert_eq!(c.cache_entries().first().unwrap().data, [5; 16]);
+        assert_eq!(c.allocated_bytes, MAX_COMPOSITOR_BYTES - 28 + 16);
+    }
+
+    // oracle: mutant reclaiming descriptors only if the copy leaves spare bytes.
+    #[test]
+    fn a_cache_tile_can_use_the_last_byte_recovered_by_copying() {
+        let mut c = frame_with_only_the_last_pixel_admitted_for_copy();
+        // The four-byte copy and this 24-byte tile fit exactly.
+        c.surface_to_cache(1, 7, 123, &rect(0, 0, 6, 1));
+        assert_eq!(c.cache_entries().first().unwrap().data, [5; 24]);
+        assert_eq!(c.allocated_bytes, MAX_COMPOSITOR_BYTES);
+        let updates = c.drain_output();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].region, rect(15, 0, 16, 1));
+        assert_eq!(updates[0].data, [6; 4]);
+        assert_eq!(c.allocated_bytes, MAX_COMPOSITOR_BYTES - 4);
+    }
+
+    // oracle: mutant discarding a view even when doing so cannot save the cache store.
+    #[test]
+    fn an_unaffordable_cache_tile_keeps_both_completed_repaints() {
+        let mut c = frame_with_only_the_last_pixel_admitted_for_copy();
+        c.surface_to_cache(1, 7, 123, &rect(0, 0, 7, 1));
+        assert!(c.cache_entries().is_empty());
+        let updates: Vec<_> = c.drain_output_views().collect();
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0].data.as_ref(), [5; 48]);
+        assert_eq!(updates[1].data.as_ref(), [6; 4]);
+        assert_eq!(c.allocated_bytes, MAX_COMPOSITOR_BYTES - 28);
+    }
+
+    // The second surface starts after another surface's first descriptor.
+    fn two_surfaces_with_the_first_mapped() -> Compositor {
+        let mut c = Compositor::default();
+        c.reset(2, 1);
+        c.create_surface(1, 1, 1);
+        c.create_surface(2, 1, 1);
+        c.map_surface(1, 0, 0);
+        c
+    }
+
+    // oracle: mutant keeping an unmapped paint's old index when it becomes visible in a new frame.
+    #[test]
+    fn a_previously_unmapped_surface_can_lead_the_next_desktop_frame() {
+        let mut c = two_surfaces_with_the_first_mapped();
+        c.apply_bitmap(2, &rect(0, 0, 1, 1), &[1, 2, 3, 255]);
+        c.end_frame();
+        drop(c.drain_output_views());
+
+        c.map_surface(2, 1, 0);
+        c.end_frame();
+        let updates: Vec<_> = c.drain_output_views().collect();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].region, rect(1, 0, 2, 1));
+        assert_eq!(updates[0].data.as_ref(), [1, 2, 3, 255]);
+    }
+
+    // oracle: mutant retaining a clipped surface's index until its first successful projection.
+    #[test]
+    fn a_previously_clipped_surface_can_lead_the_next_desktop_frame() {
+        let mut c = two_surfaces_with_the_first_mapped();
+        c.map_surface(2, 2, 0);
+        c.end_frame();
+        drop(c.drain_output_views());
+
+        c.map_surface(2, 1, 0);
+        c.end_frame();
+        let updates = c.drain_output();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].region, rect(1, 0, 2, 1));
+    }
+
+    // oracle: mutant updating the first descriptor index only for desktop mappings.
+    #[test]
+    fn a_remoteapp_window_can_lead_the_next_frame_after_a_desktop_paint() {
+        let mut c = two_surfaces_with_the_first_mapped();
+        c.map_surface_to_window(2, 7, (1, 1), (1, 1));
+        c.end_frame();
+        drop(c.drain_output_views());
+        assert_eq!(c.drain_window_updates().len(), 1);
+
+        c.apply_bitmap(2, &rect(0, 0, 1, 1), &[4, 5, 6, 255]);
+        c.end_frame();
+        let updates = c.drain_window_updates();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].window_id, 7);
+        assert_eq!(updates[0].data, [4, 5, 6, 255]);
+    }
+
+    fn partially_visible_desktop(visible: bool) -> Compositor {
+        let mut c = Compositor::default();
+        c.reset(8, 4);
+        c.create_surface(1, 2, 1);
+        c.create_surface(2, 3, 2);
+        c.map_surface(1, 8, 0);
+        c.end_frame();
+        drop(c.drain_output_views());
+        for _ in 0..16 {
+            c.record_dirty(1, 0, 0, 1, 1);
+            c.record_dirty(1, 1, 0, 1, 1);
+        }
+        if visible {
+            c.map_surface(2, 2, 1);
+        }
+        c
+    }
+
+    // oracle: mutant keeping the descriptor allocation after every region was clipped.
+    #[test]
+    fn end_frame_releases_storage_for_a_fully_clipped_frame() {
+        let mut c = partially_visible_desktop(false);
+        assert_eq!(c.frame.len(), 32);
+        c.end_frame();
+        assert_eq!(c.committed.capacity(), 0);
+        assert_eq!(c.allocated_bytes, 32);
+        assert!(c.drain_output_views().next().is_none());
+    }
+
+    // oracle: mutant freeing only a completely empty descriptor list.
+    #[test]
+    fn end_frame_keeps_only_paid_storage_for_a_partly_clipped_frame() {
+        let mut c = partially_visible_desktop(true);
+        assert_eq!(c.frame.len(), 33);
+        c.end_frame();
+        assert_eq!(c.allocated_bytes, 32 + 24);
+        assert!(c.committed.capacity() * size_of::<DirtyRegion>() <= 24);
+        {
+            let mut views = c.drain_output_views();
+            let visible = views.next().unwrap();
+            assert_eq!(visible.region, rect(2, 1, 5, 3));
+            assert!(matches!(visible.data, Cow::Borrowed(_)));
+            assert!(views.next().is_none());
+        }
+        assert_eq!(c.allocated_bytes, 32);
+    }
+
+    // oracle: mutant counting the descriptor and snapshot reservations twice.
+    #[test]
+    fn descriptor_and_snapshot_bytes_share_one_reservation() {
+        let mut c = Compositor::default();
+        c.reset(7, 1);
+        c.create_surface(1, 7, 1);
+        c.map_surface(1, 0, 0);
+        c.end_frame();
+        drop(c.drain_output_views());
+
+        // Two disjoint three-pixel strips reserve 24 bytes in total. The
+        // descriptors live in that same space until the next mutation.
+        c.frame.reserve_exact(4);
+        c.apply_bitmap(1, &rect(0, 0, 3, 1), &[1; 12]);
+        c.apply_bitmap(1, &rect(4, 0, 7, 1), &[2; 12]);
+        assert!(c.frame.capacity() * size_of::<DirtyRegion>() > 24);
+        c.end_frame();
+        assert_eq!(c.allocated_bytes, 28 + 24);
+        assert_eq!(c.committed.len(), 2);
+        assert!(c.committed.capacity() * size_of::<DirtyRegion>() <= 24);
+        {
+            let mut updates = c.drain_output_views();
+            for color in [1, 2] {
+                let update = updates.next().unwrap();
+                assert!(matches!(update.data, Cow::Borrowed(_)));
+                assert_eq!(update.data.as_ref(), [color; 12]);
+            }
+            assert!(updates.next().is_none());
+        }
+        assert_eq!(c.allocated_bytes, 28);
+    }
+
+    // oracle: mutant clearing the length of a discarded frame without releasing its allocation.
+    #[test]
+    fn reset_releases_pending_and_completed_descriptor_storage() {
+        let mut c = partially_visible_desktop(true);
+        c.reset(5, 4);
+        assert_eq!(c.frame.capacity(), 0);
+        assert_eq!(c.allocated_bytes, 0);
+
+        let mut c = partially_visible_desktop(true);
+        c.end_frame();
+        assert_eq!(c.committed.len(), 1);
+        c.reset(5, 4);
+        assert_eq!(c.committed.capacity(), 0);
+        assert_eq!(c.allocated_bytes, 0);
+    }
+
+    // oracle: mutant retaining the allocations for desktop or window snapshots after a resize.
+    #[test]
+    fn reset_releases_both_owned_output_queues() {
+        let mut c = partially_visible_desktop(true);
+        c.end_frame();
+        c.map_surface_to_window(2, 7, (3, 2), (3, 2));
+        c.end_frame();
+        assert_eq!(c.ready.len(), 1);
+        assert_eq!(c.ready_windows.len(), 1);
+        c.reset(5, 4);
+        assert_eq!(c.ready.capacity(), 0);
+        assert_eq!(c.ready_windows.capacity(), 0);
+        assert_eq!(c.allocated_bytes, 0);
+    }
+
+    // oracle: mutant releasing a discarded frame's descriptors or snapshots from surviving cache bytes.
+    #[test]
+    fn draining_after_a_reset_preserves_the_retained_cache_charge() {
+        let mut c = Compositor::default();
+        c.reset(4, 4);
+        c.create_surface(1, 4, 4);
+        c.map_surface(1, 0, 0);
+        c.surface_to_cache(1, 7, 123, &rect(0, 0, 4, 4));
+        c.end_frame();
+
+        c.reset(2, 2);
+        assert_eq!(c.drain_output_views().count(), 0);
+        assert_eq!(c.cache[&7].data.len(), 64);
+        assert_eq!(c.allocated_bytes, 64);
+        c.evict_cache_entry(7);
+        assert_eq!(c.allocated_bytes, 0);
+    }
+
+    // oracle: mutant snapshotting a borrow-only repaint on an empty EndFrame.
+    #[test]
+    fn an_empty_frame_preserves_a_repaint_that_only_fits_as_borrowed_rows() {
+        let mut c = Compositor::default();
+        c.reset(4, 4);
+        c.create_surface(1, 4, 4);
+        c.map_surface(1, 0, 0);
+        c.end_frame();
+        drop(c.drain_output_views());
+        // Leave room for a descriptor but no copy of the 64-byte surface.
+        let resident = MAX_COMPOSITOR_BYTES - size_of::<DirtyRegion>();
+        assert!(c.reserve_for_surface(1, resident - c.allocated_bytes));
+        c.apply_bitmap(1, &rect(0, 0, 4, 4), &[7; 64]);
+        c.end_frame();
+        c.end_frame();
+
+        {
+            let mut views = c.drain_output_views();
+            let view = views.next().unwrap();
+            assert_eq!(view.region, rect(0, 0, 4, 4));
+            assert!(matches!(view.data, Cow::Borrowed(_)));
+            assert_eq!(view.data.as_ref(), [7; 64]);
+            assert!(views.next().is_none());
+        }
+        assert_eq!(c.allocated_bytes, resident);
+    }
+
+    // oracle: mutant forcing a desktop copy because a sibling needs scaling or a window drain.
+    #[test]
+    fn a_mixed_frame_borrows_only_the_unscaled_output_in_paint_order() {
+        let mut c = Compositor::default();
+        c.reset(8, 8);
+        c.create_surface(1, 8, 8);
+        c.create_surface(2, 1, 1);
+        c.create_surface(3, 1, 1);
+        c.map_surface(1, 0, 0);
+        c.map_surface_scaled(2, 1, 1, 2, 2);
+        c.map_surface_to_window(3, 42, (1, 1), (1, 1));
+        c.apply_bitmap(1, &rect(3, 3, 4, 4), &[7; 4]);
+        let held = c.allocated_bytes;
+        assert!(c.reserve_for_surface(1, MAX_COMPOSITOR_BYTES - held - 20));
+        c.end_frame();
+        {
+            let mut views = c.drain_output_views();
+            let desktop = views.next().unwrap();
+            assert_eq!(desktop.region, rect(0, 0, 8, 8));
+            assert!(matches!(desktop.data, Cow::Borrowed(_)));
+            let scaled = views.next().unwrap();
+            assert_eq!(scaled.region, rect(1, 1, 3, 3));
+            assert!(matches!(scaled.data, Cow::Owned(_)));
+            assert_eq!(scaled.stride, 8);
+            assert_eq!(scaled.data.len(), 16);
+            let last = views.next().unwrap();
+            assert_eq!(last.region, rect(3, 3, 4, 4));
+            assert_eq!(last.data.as_ref(), [7; 4]);
+            assert!(matches!(last.data, Cow::Borrowed(_)));
+            assert!(views.next().is_none());
+        }
+        let windows = c.drain_window_updates();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].window_id, 42);
+    }
+
+    // oracle: mutant releasing only one descriptor before each window snapshot.
+    #[test]
+    fn retiring_window_descriptors_can_pay_for_the_first_snapshot() {
+        let mut c = Compositor::default();
+        c.create_surface(1, 8, 9);
+        c.map_surface_to_window(1, 7, (8, 9), (8, 9));
+        c.end_frame();
+        drop(c.drain_window_updates());
+
+        c.record_dirty(1, 0, 0, 8, 8);
+        for index in 0..63 {
+            c.record_dirty(1, (index % 2) * 7, 8, 1, 1);
+        }
+        assert_eq!(c.frame.len(), 64);
+        // Together the retiring descriptors cover 256 + 63 * 4 bytes.
+        assert!(c.reserve_for_surface(1, MAX_COMPOSITOR_BYTES - c.allocated_bytes));
+        let resident = MAX_COMPOSITOR_BYTES - 64 * size_of::<DirtyRegion>();
+        c.end_frame();
+        let windows = c.drain_window_updates();
+        assert_eq!(windows.len(), 64);
+        assert_eq!(windows[0].data.len(), 256);
+        assert_eq!(c.allocated_bytes, resident);
+    }
+
+    // oracle: mutant using the whole memory budget for each scaled view or
+    // returning an earlier snapshot's charge before computing available space.
+    #[test]
+    fn scaled_views_share_the_allocation_budget_with_live_snapshots() {
+        let mut c = Compositor::default();
+        c.reset(6, 4);
+        c.create_surface(1, 3, 2);
+        c.map_surface_scaled(1, 0, 0, 6, 4);
+        c.end_frame();
+        c.snapshot_committed();
+        // Leave exactly one scaled column (2 x 4 pixels) alongside the
+        // full 6 x 4 snapshot. Both dirty descriptors fit in that space.
+        assert!(c.reserve_for_surface(1, MAX_COMPOSITOR_BYTES - c.allocated_bytes - 32));
+        c.record_dirty(1, 0, 0, 1, 2);
+        c.record_dirty(1, 2, 0, 1, 2);
+        assert_eq!(c.frame.len(), 2);
+        c.end_frame();
+        {
+            let views: Vec<_> = c.drain_output_views().collect();
+            assert_eq!(views.len(), 2);
+            assert_eq!(views[0].region, rect(0, 0, 6, 4));
+            assert_eq!(views[1].region, rect(0, 0, 2, 4));
+            assert_eq!(views[0].data.len() + views[1].data.len(), 96 + 32);
+        }
+        assert_eq!(c.allocated_bytes, MAX_COMPOSITOR_BYTES - 96 - 32);
+    }
+
+    // oracle: mutant failing to debit the earlier snapshot or each overlapping view.
+    #[test]
+    fn overlapping_views_and_snapshots_share_one_output_work_limit() {
+        let mut c = Compositor::default();
+        // Each region covers one MiB. Alternate columns to avoid containment.
+        c.reset(513, 512);
+        c.create_surface(1, 513, 512);
+        c.map_surface(1, 0, 0);
+        c.end_frame();
+        drop(c.drain_output_views());
+        c.record_dirty(1, 0, 0, 512, 512);
+        c.end_frame();
+        c.snapshot_committed();
+        for _ in 0..130 {
+            c.record_dirty(1, 0, 0, 512, 512);
+            c.record_dirty(1, 1, 0, 512, 512);
+        }
+        c.end_frame();
+        let mut views = c.drain_output_views();
+        assert!(matches!(views.next().unwrap().data, Cow::Owned(_)));
+        assert_eq!(views.count(), 255);
+    }
+
+    // oracle: mutant discarding the earlier snapshot or retaining a partially drained frame.
+    #[test]
+    fn mixed_snapshots_and_views_drain_once_in_wire_order() {
+        let mut c = Compositor::default();
+        c.reset(8, 4);
+        c.create_surface(1, 4, 4);
+        c.map_surface_scaled(1, 0, 0, 8, 4);
+        c.end_frame();
+        c.map_surface(1, 2, 0);
+        c.end_frame();
+        {
+            let mut views = c.drain_output_views();
+            let first = views.next().unwrap();
+            assert_eq!(first.region, rect(0, 0, 8, 4));
+            assert_eq!(first.stride, 32);
+            assert!(matches!(first.data, Cow::Owned(_)));
+            let second = views.next().unwrap();
+            assert_eq!(second.region, rect(2, 0, 6, 4));
+            assert!(matches!(second.data, Cow::Borrowed(_)));
+            assert!(views.next().is_none());
+        }
+        c.map_surface(1, 0, 0);
+        c.end_frame();
+        drop(c.drain_output_views());
+        assert!(c.drain_output_views().next().is_none());
+        assert_eq!(c.allocated_bytes, 4 * 4 * 4);
+    }
+
     /// Draining hands the pixels to the consumer, so the queue's charge returns to
     /// the budget rather than ratcheting it upward frame after frame.
     #[test]
@@ -2017,7 +3136,10 @@ mod tests {
         c.create_surface(1, 2048, 2048);
         c.map_surface(1, 2048, 2048);
         c.end_frame();
-        assert!(!c.ready.is_empty(), "the mapped surface must have committed a delta");
+        assert!(
+            !c.committed.is_empty(),
+            "the mapped surface must have committed a delta"
+        );
 
         // Shrinking the output is the case that matters: the queued region sits
         // outside the new bounds entirely.
