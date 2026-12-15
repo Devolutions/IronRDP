@@ -2242,8 +2242,10 @@ impl Sequence for ClientConnector {
                             ConnectionActivationState::Redirected { redirection } => {
                                 ClientConnectorState::Redirected { redirection }
                             }
-                            // The sequence skipped a PDU that may precede the Demand Active PDU, such as a Server
-                            // Status Info PDU ([MS-RDPBCGR] 2.2.5.2), so the Demand Active PDU is still to come.
+                            // The sequence skipped a PDU that may precede the Demand Active PDU: a Server Status Info
+                            // PDU ([MS-RDPBCGR] 2.2.5.2), a Deactivate All PDU ([MS-RDPBCGR] 1.3.1.3) or an
+                            // ERRINFO_NONE Set Error Info PDU ([MS-RDPBCGR] 2.2.5.1.1), so the Demand Active PDU is still
+                            // to come.
                             // Bootstrapping goes on, so that a multitransport request sent after it is still
                             // answered and still counts towards the cap.
                             ConnectionActivationState::CapabilitiesExchange => {

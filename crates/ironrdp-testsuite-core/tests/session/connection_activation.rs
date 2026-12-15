@@ -302,9 +302,9 @@ fn status_info_frame(data: Vec<u8>) -> Vec<u8> {
     encode_server_share_control_from(pdu, 0)
 }
 
-// oracle: spec MS-RDPBCGR 2.2.5.2 "Server Status Info PDU" (sent to clients that set RNS_UD_CS_SUPPORT_STATUSINFO_PDU)
-// and reference FreeRDP/FreeRDP@16a7c2ec2fd0 libfreerdp/core/connection.c rdp_client_connect_demand_active, which
-// handles a data PDU received before the Demand Active PDU and keeps waiting for it.
+// oracle: spec MS-RDPBCGR §2.2.5.2 (Server Status Info PDU, sent to clients that set RNS_UD_CS_SUPPORT_STATUSINFO_PDU)
+// oracle: reference FreeRDP/FreeRDP@16a7c2ec2fd0:libfreerdp/core/connection.c (rdp_client_connect_demand_active
+// handles a data PDU received before the Demand Active PDU and keeps waiting for it)
 #[rstest]
 #[case::vm_starting(0x0503u32.to_le_bytes().to_vec())]
 #[case::unknown_code(0xDEAD_BEEFu32.to_le_bytes().to_vec())]
@@ -334,8 +334,9 @@ fn status_info_during_capabilities_exchange_is_skipped(#[case] data: Vec<u8>) {
     ));
 }
 
-// oracle: spec MS-RDPBCGR 2.2.5.2 "Server Status Info PDU" and reference FreeRDP/FreeRDP@16a7c2ec2fd0
-// libfreerdp/core/rdp.c rdp_recv_data_pdu, which accepts the PDU while the client waits for the Font Map PDU.
+// oracle: spec MS-RDPBCGR §2.2.5.2 (Server Status Info PDU)
+// oracle: reference FreeRDP/FreeRDP@16a7c2ec2fd0:libfreerdp/core/rdp.c (rdp_recv_data_pdu accepts the PDU while the
+// client waits for the Font Map PDU)
 #[test]
 fn status_info_during_connection_finalization_is_skipped() {
     let mut finalization = ConnectionFinalizationSequence::new(IO_CHANNEL_ID, USER_CHANNEL_ID, SHARE_ID);
@@ -791,10 +792,27 @@ fn demand_active_on_the_io_channel_ends_bootstrapping() {
     assert!(!connector.should_perform_multitransport());
 }
 
-// oracle: spec MS-RDPBCGR 2.2.5.2 "Server Status Info PDU" (sent before the session is active) and
-// MS-RDPBCGR 1.3.1.1 "Connection Sequence" (multitransport requests precede the Demand Active PDU).
-#[test]
-fn status_info_during_bootstrapping_keeps_multitransport_requests_answered() {
+/// An ERRINFO_NONE Set Error Info PDU, which clears an error rather than reporting one ([MS-RDPBCGR] 2.2.5.1.1).
+fn none_error_info_frame() -> Vec<u8> {
+    encode_server_share_control(ShareControlPdu::Data(ShareDataHeader {
+        share_data_pdu: ShareDataPdu::ServerSetErrorInfo(ServerSetErrorInfoPdu(ErrorInfo::ProtocolIndependentCode(
+            ProtocolIndependentCode::None,
+        ))),
+        stream_priority: StreamPriority::Medium,
+        compression_flags: CompressionFlags::empty(),
+        compression_type: CompressionType::K8,
+    }))
+}
+
+// oracle: spec MS-RDPBCGR §1.3.1.1 (multitransport requests precede the Demand Active PDU)
+// oracle: spec MS-RDPBCGR §2.2.5.2 (a Server Status Info PDU can come before the session is active)
+// oracle: spec MS-RDPBCGR §1.3.1.3 (a Deactivate All PDU can precede the Demand Active PDU)
+// oracle: spec MS-RDPBCGR §2.2.5.1.1 (ERRINFO_NONE reports no error)
+#[rstest]
+#[case::status_info(status_info_frame(0x0503u32.to_le_bytes().to_vec()))]
+#[case::deactivate_all(encode_server_share_control(ShareControlPdu::ServerDeactivateAll(ServerDeactivateAll)))]
+#[case::none_error_info(none_error_info_frame())]
+fn pdu_skipped_during_bootstrapping_keeps_multitransport_requests_answered(#[case] skipped: Vec<u8>) {
     let mut connector = multitransport_bootstrapping_connector();
     let mut output = WriteBuf::new();
 
@@ -810,22 +828,20 @@ fn status_info_during_bootstrapping_keeps_multitransport_requests_answered() {
         .complete_multitransport(MultitransportResult::Success, &mut output)
         .unwrap();
 
-    let written = connector
-        .step(&status_info_frame(0x0503u32.to_le_bytes().to_vec()), None, &mut output)
-        .unwrap();
+    let written = connector.step(&skipped, None, &mut output).unwrap();
     assert_eq!(written, Written::Nothing);
     assert!(
         matches!(
             connector.state,
             ClientConnectorState::MultitransportBootstrapping { requests_seen: 1, .. }
         ),
-        "a Status Info PDU must leave the connector bootstrapping, with the requests seen so far kept"
+        "a skipped PDU must leave the connector bootstrapping, with the requests seen so far kept"
     );
 
     connector.step(&request(2), None, &mut output).unwrap();
     assert!(
         connector.should_perform_multitransport(),
-        "a multitransport request after the Status Info PDU must still be surfaced"
+        "a multitransport request after the skipped PDU must still be surfaced"
     );
     assert_eq!(connector.multitransport_request().unwrap().request_id, 2);
     connector

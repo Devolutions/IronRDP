@@ -42,8 +42,8 @@ fn dyn_vc_gfx_protocol_flag_matches_config() {
     assert_eq!(with, without | flag);
 }
 
-// oracle: spec MS-RDPBCGR 2.2.1.3.2 "Client Core Data (TS_UD_CS_CORE)" (RNS_UD_CS_SUPPORT_STATUSINFO_PDU) and 2.2.5.2
-// "Server Status Info PDU", which the server sends only to clients that set the flag.
+// oracle: spec MS-RDPBCGR §2.2.1.3.2 (RNS_UD_CS_SUPPORT_STATUSINFO_PDU in Client Core Data)
+// oracle: spec MS-RDPBCGR §2.2.5.2 (the server sends a Server Status Info PDU only to clients that set the flag)
 // The connector and the session both accept the PDU, so the client always sets it.
 #[test]
 fn status_info_pdu_support_is_announced() {
