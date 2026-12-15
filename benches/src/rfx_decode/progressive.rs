@@ -1,9 +1,6 @@
 use core::hint::black_box;
-use core::ptr::NonNull;
-use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread;
 
 use criterion::{BenchmarkId, Criterion, Throughput};
 use ironrdp::graphics::progressive::{
@@ -11,8 +8,9 @@ use ironrdp::graphics::progressive::{
 };
 use ironrdp::pdu::codecs::rfx::RfxRectangle;
 use ironrdp::pdu::codecs::rfx::progressive::{
-    ComponentCodecQuant, ProgressiveBlock, ProgressiveCodecQuant, ProgressiveFrameBeginPdu, ProgressiveFrameEndPdu,
-    ProgressiveRegion, ProgressiveSyncPdu, ProgressiveTile, TileFirst, encode_progressive_stream,
+    ComponentCodecQuant, FLAG_DWT_REDUCE_EXTRAPOLATE, ProgressiveBlock, ProgressiveCodecQuant,
+    ProgressiveFrameBeginPdu, ProgressiveFrameEndPdu, ProgressiveRegion, ProgressiveSyncPdu, ProgressiveTile,
+    TileFirst, encode_progressive_stream,
 };
 use rfx_decode_fixtures::{Pattern, render};
 
@@ -21,165 +19,38 @@ const HEIGHT: u16 = 2636;
 const PARTIAL_TILES: usize = 857;
 const FULL_TILES: usize = 2688;
 
-struct SendJobPtr(NonNull<TileJob<'static>>);
-
-// SAFETY: `ThreadPoolExecutor::run` blocks until every worker finishes touching
-// the slice before returning, and each worker claims distinct tile indices.
-unsafe impl Send for SendJobPtr {}
-// SAFETY: `TileJob` indices are handed out disjointly via `next.fetch_add`.
-unsafe impl Sync for SendJobPtr {}
-
-struct Batch {
-    ptr: SendJobPtr,
-    len: usize,
-    next: AtomicUsize,
-    remaining: AtomicUsize,
-    done: Arc<(Mutex<bool>, Condvar)>,
+struct ScopedChunkExecutor {
+    threads: usize,
 }
 
-struct PoolState {
-    epoch: usize,
-    shutdown: bool,
-    batch: Option<Arc<Batch>>,
-}
-
-struct ThreadPoolExecutor {
-    shared: Arc<(Mutex<PoolState>, Condvar)>,
-    workers: Vec<JoinHandle<()>>,
-}
-
-impl ThreadPoolExecutor {
-    fn new(threads: usize) -> Self {
-        let worker_count = threads.saturating_sub(1);
-        let shared = Arc::new((
-            Mutex::new(PoolState {
-                epoch: 0,
-                shutdown: false,
-                batch: None,
-            }),
-            Condvar::new(),
-        ));
-        let mut workers = Vec::with_capacity(worker_count);
-        for idx in 0..worker_count {
-            let shared = Arc::clone(&shared);
-            let handle = thread::Builder::new()
-                .name(format!("prog-bench-{idx}"))
-                .spawn(move || worker_loop(&shared))
-                .expect("spawn progressive bench worker");
-            workers.push(handle);
-        }
-        Self { shared, workers }
-    }
-}
-
-impl Drop for ThreadPoolExecutor {
-    fn drop(&mut self) {
-        {
-            let (lock, cv) = &*self.shared;
-            let mut state = lock.lock().expect("pool lock");
-            state.shutdown = true;
-            state.batch = None;
-            cv.notify_all();
-        }
-        for handle in self.workers.drain(..) {
-            let _ = handle.join();
-        }
-    }
-}
-
-fn worker_loop(shared: &(Mutex<PoolState>, Condvar)) {
-    let (lock, cv) = shared;
-    let mut seen_epoch = 0usize;
-    loop {
-        let batch = {
-            let mut state = lock.lock().expect("pool lock");
-            while state.epoch == seen_epoch && !state.shutdown {
-                state = cv.wait(state).expect("pool wait");
-            }
-            if state.shutdown {
-                return;
-            }
-            seen_epoch = state.epoch;
-            state.batch.as_ref().map(Arc::clone)
-        };
-        if let Some(batch) = batch {
-            run_batch(&batch);
-        }
-    }
-}
-
-fn run_batch(batch: &Batch) {
-    let mut processed = 0usize;
-    loop {
-        let idx = batch.next.fetch_add(1, Ordering::Relaxed);
-        if idx >= batch.len {
-            break;
-        }
-        // SAFETY: `idx < batch.len`, so `add(idx)` points within the `jobs` slice.
-        let slot = unsafe { batch.ptr.0.as_ptr().add(idx) };
-        // SAFETY: `fetch_add` assigns each index to at most one thread, so the mutable
-        // reference is unique and outlived by `ThreadPoolExecutor::run`.
-        let job = unsafe { &mut *slot };
-        job.run();
-        processed += 1;
-    }
-    if processed > 0 && batch.remaining.fetch_sub(processed, Ordering::AcqRel) == processed {
-        let (done_lock, done_cv) = &*batch.done;
-        let mut done = done_lock.lock().expect("done lock");
-        *done = true;
-        done_cv.notify_one();
-    }
-}
-
-impl TileExecutor for ThreadPoolExecutor {
+impl TileExecutor for ScopedChunkExecutor {
     fn run(&self, jobs: &mut [TileJob<'_>]) {
-        let len = jobs.len();
-        if len == 0 {
-            return;
-        }
-        if self.workers.is_empty() || len == 1 {
+        if jobs.len() <= 1 || self.threads <= 1 {
             for job in jobs {
                 job.run();
             }
             return;
         }
 
-        let ptr = NonNull::from(&mut jobs[0]).cast::<TileJob<'static>>();
-        let done = Arc::new((Mutex::new(false), Condvar::new()));
-        let batch = Arc::new(Batch {
-            ptr: SendJobPtr(ptr),
-            len,
-            next: AtomicUsize::new(0),
-            remaining: AtomicUsize::new(len),
-            done: Arc::clone(&done),
-        });
-
-        {
-            let (lock, cv) = &*self.shared;
-            let mut state = lock.lock().expect("pool lock");
-            state.epoch = state.epoch.wrapping_add(1);
-            state.batch = Some(Arc::clone(&batch));
-            cv.notify_all();
-        }
-
-        run_batch(&batch);
-
-        {
-            let (done_lock, done_cv) = &*done;
-            let mut is_done = done_lock.lock().expect("done lock");
-            while !*is_done {
-                is_done = done_cv.wait(is_done).expect("done wait");
+        let chunk_size = jobs.len().div_ceil(self.threads);
+        let (local, remote) = jobs.split_at_mut(chunk_size.min(jobs.len()));
+        thread::scope(|scope| {
+            for chunk in remote.chunks_mut(chunk_size) {
+                scope.spawn(move || {
+                    for job in chunk {
+                        job.run();
+                    }
+                });
             }
-        }
-
-        let (lock, _) = &*self.shared;
-        let mut state = lock.lock().expect("pool lock");
-        state.batch = None;
+            for job in local {
+                job.run();
+            }
+        });
     }
 }
 
 #[expect(clippy::similar_names, reason = "cb and cr are the YCbCr component names")]
-fn encode_progressive_frame(pattern: Pattern, tile_count: usize, use_reduce_extrapolate: bool) -> Vec<u8> {
+fn encode_progressive_frame(pattern: Pattern, tile_count: usize) -> Vec<u8> {
     let w = usize::from(WIDTH);
     let h = usize::from(HEIGHT);
     let image = render(pattern, w, h);
@@ -225,30 +96,9 @@ fn encode_progressive_frame(pattern: Pattern, tile_count: usize, use_reduce_extr
         let mut y_buf = vec![0u8; 8192];
         let mut cb_buf = vec![0u8; 8192];
         let mut cr_buf = vec![0u8; 8192];
-        let y_len = encode_first_pass(
-            &mut y_comp,
-            &mut y_buf,
-            &base_quant,
-            &prog_quant,
-            use_reduce_extrapolate,
-        )
-        .expect("encode Y");
-        let cb_len = encode_first_pass(
-            &mut cb_comp,
-            &mut cb_buf,
-            &base_quant,
-            &prog_quant,
-            use_reduce_extrapolate,
-        )
-        .expect("encode Cb");
-        let cr_len = encode_first_pass(
-            &mut cr_comp,
-            &mut cr_buf,
-            &base_quant,
-            &prog_quant,
-            use_reduce_extrapolate,
-        )
-        .expect("encode Cr");
+        let y_len = encode_first_pass(&mut y_comp, &mut y_buf, &base_quant, &prog_quant, true).expect("encode Y");
+        let cb_len = encode_first_pass(&mut cb_comp, &mut cb_buf, &base_quant, &prog_quant, true).expect("encode Cb");
+        let cr_len = encode_first_pass(&mut cr_comp, &mut cr_buf, &base_quant, &prog_quant, true).expect("encode Cr");
         y_buf.truncate(y_len);
         cb_buf.truncate(cb_len);
         cr_buf.truncate(cr_len);
@@ -302,7 +152,7 @@ fn encode_progressive_frame(pattern: Pattern, tile_count: usize, use_reduce_extr
                 cb_quant: prog_quant,
                 cr_quant: prog_quant,
             }],
-            flags: u8::from(use_reduce_extrapolate),
+            flags: FLAG_DWT_REDUCE_EXTRAPOLATE,
             tiles,
         }),
         ProgressiveBlock::FrameEnd(ProgressiveFrameEndPdu),
@@ -323,7 +173,7 @@ pub(crate) fn progressive(c: &mut Criterion) {
         group.throughput(Throughput::Elements(pixels));
 
         for pattern in [Pattern::Gradient, Pattern::Desktop, Pattern::Text] {
-            let stream = encode_progressive_frame(pattern, tile_count, true);
+            let stream = encode_progressive_frame(pattern, tile_count);
             let name = format!("{label}/{}", pattern.name());
 
             let mut seq_decoder = ironrdp::graphics::progressive::ProgressiveDecoder::new();
@@ -337,9 +187,10 @@ pub(crate) fn progressive(c: &mut Criterion) {
             });
 
             for threads in [2usize, 4, 8] {
-                let mut par_decoder = ironrdp::graphics::progressive::ProgressiveDecoder::with_executor(Box::new(
-                    ThreadPoolExecutor::new(threads),
-                ));
+                let mut par_decoder =
+                    ironrdp::graphics::progressive::ProgressiveDecoder::with_executor(Box::new(ScopedChunkExecutor {
+                        threads,
+                    }));
                 group.bench_function(BenchmarkId::new(&name, format!("{threads}_threads")), |b| {
                     b.iter(|| {
                         let tiles = par_decoder
