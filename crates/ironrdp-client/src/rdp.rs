@@ -5390,23 +5390,76 @@ fn drawing_orders_config(color_depth: Option<u32>) -> Option<ironrdp_session::Dr
     color_depth.map(|color_depth| ironrdp_session::DrawingOrdersConfig { color_depth })
 }
 
-/// Best-effort notice to the server that this session is being abandoned before the
-/// client opens a brand new one (resize fallback). Without this, the client just drops
-/// the TCP connection and the server has no RDP-level signal that the session ended.
-/// If a fresh NLA/CredSSP logon for the same account arrives moments later while the
-/// server still considers the old session live, some hosts stall for many seconds
-/// resolving the conflict and then reject the new logon outright (STATUS_LOGON_FAILURE)
-/// even though the credentials are correct.
+/// Best-effort shutdown exchange before a resize fallback reconnect.
 async fn notify_shutdown_before_reconnect(
+    reader: &mut ironrdp_tokio::TokioFramed<tokio::io::ReadHalf<Box<dyn AsyncReadWrite + Unpin + Send + Sync>>>,
     writer: &mut ironrdp_tokio::TokioFramed<tokio::io::WriteHalf<Box<dyn AsyncReadWrite + Unpin + Send + Sync>>>,
-    active_stage: &ActiveStage,
+    active_stage: &mut ActiveStage,
+    image: &mut DecodedImage,
 ) {
-    let Ok(outputs) = active_stage.graceful_shutdown() else {
-        return;
+    let outputs = match active_stage.graceful_shutdown() {
+        Ok(outputs) => outputs,
+        Err(error) => {
+            warn!(%error, "Unable to encode shutdown request before resize fallback");
+            return;
+        }
     };
     for output in outputs {
         if let ActiveStageOutput::ResponseFrame(frame) = output {
-            let _ = tokio::time::timeout(Duration::from_millis(500), writer.write_all(&frame)).await;
+            match tokio::time::timeout(Duration::from_millis(500), writer.write_all(&frame)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    warn!(%error, "Unable to send shutdown request before resize fallback");
+                    return;
+                }
+                Err(_) => {
+                    warn!("Timed out sending shutdown request before resize fallback");
+                    return;
+                }
+            }
+        }
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    loop {
+        let (action, payload) = match tokio::time::timeout_at(deadline, reader.read_pdu()).await {
+            Ok(Ok(frame)) => frame,
+            Ok(Err(error)) => {
+                debug!(%error, "Unable to read shutdown response before resize fallback");
+                return;
+            }
+            Err(_) => {
+                debug!("Timed out waiting for shutdown response before resize fallback");
+                return;
+            }
+        };
+        let outputs = match active_stage.process(image, action, &payload, reader.last_read_at()) {
+            Ok(outputs) => outputs,
+            Err(error) => {
+                warn!(%error, "Unable to process shutdown response before resize fallback");
+                return;
+            }
+        };
+        if outputs
+            .iter()
+            .any(|output| matches!(output, ActiveStageOutput::Terminate(_)))
+        {
+            for output in outputs {
+                if let ActiveStageOutput::ResponseFrame(frame) = output {
+                    match tokio::time::timeout(Duration::from_millis(500), writer.write_all(&frame)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            warn!(%error, "Unable to send shutdown response before resize fallback");
+                            return;
+                        }
+                        Err(_) => {
+                            warn!("Timed out sending shutdown response before resize fallback");
+                            return;
+                        }
+                    }
+                }
+            }
+            return;
         }
     }
 }
@@ -5863,7 +5916,8 @@ async fn active_session(
                             }
                         } else {
                             // TODO(#271): use the "auto-reconnect cookie": https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/15b0d1c9-2891-4adb-a45e-deb4aeeeab7c
-                            notify_shutdown_before_reconnect(&mut writer, &active_stage).await;
+                            notify_shutdown_before_reconnect(&mut reader, &mut writer, &mut active_stage, &mut image)
+                                .await;
                             debug!("Reconnecting with new size");
                             return Ok(request.reconnect_with_new_size(DisplayResizeFallbackReason::DisplayControlUnavailable))
                         }
@@ -6277,7 +6331,7 @@ async fn active_session(
                 let (request, reason) = resize_queue
                     .timed_out_request(tokio::time::Instant::now())
                     .expect("resize deadline must correspond to a queued request");
-                notify_shutdown_before_reconnect(&mut writer, &active_stage).await;
+                notify_shutdown_before_reconnect(&mut reader, &mut writer, &mut active_stage, &mut image).await;
                 return Ok(request.reconnect_with_new_size(reason));
                 }
                 _ = async {
@@ -6812,7 +6866,13 @@ async fn active_session(
                                         .pending
                                         .as_ref()
                                         .map_or(&in_flight.request, |pending| &pending.request);
-                                    notify_shutdown_before_reconnect(&mut writer, &active_stage).await;
+                                    notify_shutdown_before_reconnect(
+                                        &mut reader,
+                                        &mut writer,
+                                        &mut active_stage,
+                                        &mut image,
+                                    )
+                                    .await;
                                     return Ok(request
                                         .reconnect_with_new_size(DisplayResizeFallbackReason::ReactivationTimedOut));
                                 }
@@ -7316,7 +7376,7 @@ async fn active_session(
                 }
                 None => {
                     debug!("Reconnecting because Display Control is unavailable");
-                    notify_shutdown_before_reconnect(&mut writer, &active_stage).await;
+                    notify_shutdown_before_reconnect(&mut reader, &mut writer, &mut active_stage, &mut image).await;
                     return Ok(request.reconnect_with_new_size(DisplayResizeFallbackReason::DisplayControlUnavailable));
                 }
                 Some(false) => {}
