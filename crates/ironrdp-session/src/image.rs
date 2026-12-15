@@ -1001,6 +1001,7 @@ impl DecodedImage {
 
     /// Copy a rectangle borrowed from a larger top-down surface.
     /// The last row ends at the last pixel, without trailing padding.
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn apply_rgba32_strided(
         &mut self,
         data: &[u8],
