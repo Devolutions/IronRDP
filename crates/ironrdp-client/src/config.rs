@@ -1455,7 +1455,7 @@ impl ConfigBuilder {
     /// This sets the destination to the first address of the novice's machine (the client tries all of them), turns
     /// CredSSP and RemoteApp mode off, and sets the user name, password, alternate shell and working directory the
     /// novice expects in the Client Info PDU, as [`crate::assistance`] describes.
-    /// Call it after any of those settings, which it overrides.
+    /// Call it after any of those settings, which it overrides; a destination set before is logged and ignored.
     /// Explicit credentials are dropped, with a warning for smart card credentials, and the user name of a user name and
     /// password is kept only when the invitation names none.
     ///
@@ -1467,7 +1467,10 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_remote_assistance(self, assistance: crate::assistance::RemoteAssistance) -> Self {
         let mut builder = self;
-        // INVARIANT: `RemoteAssistance::new` rejects an invitation without addresses.
+        if builder.destination.is_some() {
+            tracing::warn!("Remote Assistance connects to the novice's addresses; ignoring the destination");
+        }
+        // The invitation has at least one address, which `RemoteAssistance::new` enforces.
         if let Some(first) = assistance.addresses().first() {
             builder = builder.with_destination(Destination::from_parts(first.host.clone(), first.port));
         }

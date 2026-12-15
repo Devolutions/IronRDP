@@ -195,7 +195,7 @@ impl RemdeskClientHandler for RemdeskEvents {
     }
 
     fn rejected(&mut self, result: RaErrorCode) {
-        warn!(result = result.0, "The novice refused the Remote Assistance expert");
+        warn!(error = result.0, "The novice refused the Remote Assistance expert");
         report(&self.output_event_sender, RemoteAssistanceEvent::Rejected(result));
     }
 

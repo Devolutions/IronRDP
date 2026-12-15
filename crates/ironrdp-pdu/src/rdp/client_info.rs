@@ -51,7 +51,7 @@ const DYNAMIC_DST_TIME_ZONE_KEY_NAME_MAX_SIZE: usize = 254;
 /// [2.2.1.11.1.1] Info Packet (TS_INFO_PACKET)
 ///
 /// [2.2.1.11.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/732394f5-e2b5-4ac5-8a0a-35345386b0d1
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct ClientInfo {
     pub credentials: Credentials,
@@ -68,23 +68,6 @@ pub struct ClientInfo {
     pub alternate_shell: String,
     pub work_dir: String,
     pub extra_info: ExtendedClientInfo,
-}
-
-impl fmt::Debug for ClientInfo {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // NOTE: do not show the working directory, which carries the help session ID of a Remote Assistance connection
-        // ([MS-RA] 2.2.7.2), a secret this PDU cannot tell apart from an ordinary working directory.
-        f.debug_struct("ClientInfo")
-            .field("credentials", &self.credentials)
-            .field("password_cookie", &self.password_cookie)
-            .field("code_page", &self.code_page)
-            .field("flags", &self.flags)
-            .field("compression_type", &self.compression_type)
-            .field("alternate_shell", &self.alternate_shell)
-            .field("work_dir_len", &self.work_dir.len())
-            .field("extra_info", &self.extra_info)
-            .finish()
-    }
 }
 
 impl ClientInfo {

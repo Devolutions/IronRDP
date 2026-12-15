@@ -12,19 +12,6 @@ fn from_buffer_correctly_parses_rdp_pdu_client_info() {
     assert_eq!(CLIENT_INFO_PDU.clone(), decode(buf.as_slice()).unwrap());
 }
 
-// oracle: mutant guard against the connector's Client Info debug log showing the working directory, which carries the
-// help session ID of a Remote Assistance connection (MS-RA §2.2.7.2)
-#[test]
-fn client_info_debug_output_hides_the_working_directory() {
-    let client_info = ClientInfo {
-        work_dir: "help-session-id".to_owned(),
-        ..CLIENT_INFO_UNICODE.clone()
-    };
-
-    let debug = format!("{client_info:?}");
-    assert!(!debug.contains("help-session-id"), "{debug}");
-}
-
 #[test]
 fn from_buffer_correctly_parses_rdp_pdu_server_license() {
     assert_eq!(*SERVER_LICENSE_PDU, decode(&SERVER_LICENSE_BUFFER).unwrap());

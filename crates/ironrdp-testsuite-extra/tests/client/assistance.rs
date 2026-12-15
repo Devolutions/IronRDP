@@ -6,10 +6,12 @@ use ironrdp::session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
 use ironrdp_assistance::encomsp::client::EncomspClient;
 use ironrdp_assistance::encomsp::pdu::{
     ChangeParticipantControlLevelPdu, ChangeParticipantControlLevelResponsePdu, ControlLevelFlags, EncomspOrder,
-    OrderBatch, ParticipantCreatedPdu, ParticipantFlags, UnicodeString,
+    GraphicsStreamPausedPdu, GraphicsStreamResumedPdu, OrderBatch, ParticipantCreatedPdu, ParticipantFlags,
+    UnicodeString,
 };
-use ironrdp_assistance::remdesk::RemdeskClient;
-use ironrdp_client::assistance::{MachineAddress, RemoteAssistance, RemoteAssistanceEvent};
+use ironrdp_assistance::remdesk::pdu::CtlPdu;
+use ironrdp_assistance::remdesk::{RemdeskClient, RemdeskPdu};
+use ironrdp_client::assistance::{Invitation, MachineAddress, RaErrorCode, RemoteAssistance, RemoteAssistanceEvent};
 use ironrdp_client::config::{Config, ConfigBuilder, Destination};
 use ironrdp_client::output_channel::{OutputEventReceiver, OutputEventSender, output_channel};
 use ironrdp_client::rdp::{RdpInputEvent, RdpOutputEvent};
@@ -17,9 +19,12 @@ use ironrdp_client::{
     __test_build_connector, __test_connect_remote_assistance, __test_ordered_input_channel,
     __test_remote_assistance_control,
 };
-use ironrdp_connector::Credentials;
-use ironrdp_core::encode_vec;
+use ironrdp_connector::{ClientConnectorState, Credentials, Sequence as _};
+use ironrdp_core::{WriteBuf, decode, encode_vec};
+use ironrdp_pdu::mcs::SendDataRequest;
+use ironrdp_pdu::rdp::ClientInfoPdu;
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
+use ironrdp_pdu::x224::X224;
 use ironrdp_svc::{StaticChannelSet, SvcProcessor as _};
 use rstest::rstest;
 use tokio::sync::watch;
@@ -79,7 +84,71 @@ fn participant_orders(flags: ParticipantFlags) -> Vec<u8> {
         flags: flags | ParticipantFlags::IS_PARTICIPANT,
         friendly_name: UnicodeString::new("expert".to_owned()).expect("short name"),
     });
-    encode_vec(&OrderBatch { orders: vec![order] }).expect("encode orders")
+    orders(vec![order])
+}
+
+fn orders(orders: Vec<EncomspOrder>) -> Vec<u8> {
+    encode_vec(&OrderBatch { orders }).expect("encode orders")
+}
+
+fn remdesk_message(ctl: CtlPdu) -> Vec<u8> {
+    encode_vec(&RemdeskPdu::Ctl(ctl)).expect("encode remdesk message")
+}
+
+// oracle: mutant guard against an invitation without addresses, for which `with_remote_assistance` would keep the
+// previous destination
+#[test]
+fn an_invitation_without_addresses_is_refused() {
+    let mut invitation = Invitation::parse_bytes(INVITATION.as_bytes(), Some("password")).expect("valid invitation");
+    invitation.addresses.clear();
+
+    assert!(RemoteAssistance::new(invitation, "password").is_err());
+}
+
+// oracle: mutant guard against the connector's debug log showing the help session ID, which MS-RA §2.2.7.2 puts in
+// the WorkingDir field of the Client Info PDU
+#[test]
+fn the_client_info_log_leaves_out_the_help_session_id() {
+    use std::sync::{Arc, Mutex};
+
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<String>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Logs {
+        fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+            struct Fields(String);
+            impl tracing::field::Visit for Fields {
+                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn core::fmt::Debug) {
+                    self.0.push_str(&format!("{}={value:?} ", field.name()));
+                }
+            }
+            let mut fields = Fields(String::new());
+            event.record(&mut fields);
+            self.0.lock().expect("log lock").push_str(&fields.0);
+        }
+    }
+
+    let mut connector = __test_build_connector(&config(Some(assistance())), None).expect("build connector");
+    connector.state = ClientConnectorState::SecureSettingsExchange {
+        io_channel_id: 1003,
+        user_channel_id: 1002,
+    };
+    let logs = Logs::default();
+    let mut output = WriteBuf::new();
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(logs.clone()), || {
+        connector.step_no_input(&mut output).expect("send the Client Info PDU");
+    });
+
+    let data = decode::<X224<SendDataRequest<'_>>>(output.filled())
+        .expect("send data request")
+        .0;
+    let pdu = decode::<ClientInfoPdu>(data.user_data.as_ref()).expect("Client Info PDU");
+    assert_eq!(pdu.client_info.work_dir, SESSION_ID);
+    let logs = logs.0.lock().expect("log lock");
+    assert!(logs.contains("work_dir_len"), "the Client Info PDU is logged: {logs}");
+    assert!(!logs.contains(SESSION_ID), "{logs}");
 }
 
 // oracle: reference FreeRDP/FreeRDP@16a7c2ec2fd0:libfreerdp/common/assistance.c
@@ -319,7 +388,33 @@ async fn the_reachable_address_is_connected_whatever_its_place() {
     let stream = __test_connect_remote_assistance(&addresses, Some(Duration::from_secs(10)))
         .await
         .expect("one address is reachable");
-    let (_accepted, peer) = listener.accept().await.expect("the client connected");
+    // A refused port that another test rebinds would take the connection instead: fail rather than wait.
+    let (_accepted, peer) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+        .await
+        .expect("the client connected to this listener")
+        .expect("accept the connection");
+    assert_eq!(stream.local_addr().expect("connected stream"), peer);
+}
+
+// oracle: mutant guard against joining an IPv6 literal and its port without brackets, which leaves them inseparable
+#[tokio::test]
+async fn an_ipv6_address_is_connected() {
+    let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await else {
+        // UNTESTED: hosts without IPv6 loopback.
+        return;
+    };
+    let address = MachineAddress {
+        host: "::1".to_owned(),
+        port: listener.local_addr().expect("bound address").port(),
+    };
+
+    let stream = __test_connect_remote_assistance(&[address], Some(Duration::from_secs(10)))
+        .await
+        .expect("the IPv6 loopback address is reachable");
+    let (_accepted, peer) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+        .await
+        .expect("the client connected to this listener")
+        .expect("accept the connection");
     assert_eq!(stream.local_addr().expect("connected stream"), peer);
 }
 
@@ -333,11 +428,109 @@ async fn no_reachable_address_fails_the_connection() {
 }
 
 /// The next deferred output event, when it is a Remote Assistance event.
+#[expect(clippy::panic, reason = "a test helper names the unexpected event")]
 async fn next_event(sender: &OutputEventSender, receiver: &mut OutputEventReceiver) -> Option<RemoteAssistanceEvent> {
     match next_deferred_event(sender, receiver).await {
         Some(RdpOutputEvent::RemoteAssistance(event)) => Some(event),
-        _ => None,
+        Some(other) => panic!("expected a Remote Assistance event, got {other:?}"),
+        None => None,
     }
+}
+
+// oracle: spec MS-RA §3.3.5 (a version 1 novice accepts the authentication, then the remote control request, each with a
+// NO_ERROR result) and MS-RA §2.2.1.10 and §2.2.1.5 (later results and the disconnect message)
+#[tokio::test]
+async fn the_novices_answers_are_reported() {
+    let (output_sender, mut output_receiver) = output_channel(8);
+    let (input_sender, _) = __test_ordered_input_channel();
+    let (mut remdesk, _) = assistance().__test_processors(&output_sender, &input_sender);
+    remdesk.start().expect("start the remdesk channel");
+
+    for message in [
+        CtlPdu::ServerAnnounce,
+        CtlPdu::Result(RaErrorCode::NO_ERROR),
+        CtlPdu::Result(RaErrorCode::NO_ERROR),
+        CtlPdu::Result(RaErrorCode::SHADOW_END_UNKNOWN),
+        CtlPdu::Disconnect,
+    ] {
+        remdesk.process(&remdesk_message(message)).expect("process message");
+    }
+
+    for expected in [
+        RemoteAssistanceEvent::Established,
+        RemoteAssistanceEvent::Result(RaErrorCode::SHADOW_END_UNKNOWN),
+        RemoteAssistanceEvent::Disconnected,
+    ] {
+        assert_eq!(next_event(&output_sender, &mut output_receiver).await, Some(expected));
+    }
+}
+
+// oracle: spec MS-RA §3.5.5 (SAFERROR_HELPEESAIDNO: the novice refused the expert)
+#[tokio::test]
+async fn a_refusal_is_reported() {
+    let (output_sender, mut output_receiver) = output_channel(4);
+    let (input_sender, _) = __test_ordered_input_channel();
+    let (mut remdesk, _) = assistance().__test_processors(&output_sender, &input_sender);
+    remdesk.start().expect("start the remdesk channel");
+
+    remdesk
+        .process(&remdesk_message(CtlPdu::ServerAnnounce))
+        .expect("process announcement");
+    remdesk
+        .process(&remdesk_message(CtlPdu::Result(RaErrorCode::HELPEE_SAID_NO)))
+        .expect("process result");
+
+    assert_eq!(
+        next_event(&output_sender, &mut output_receiver).await,
+        Some(RemoteAssistanceEvent::Rejected(RaErrorCode::HELPEE_SAID_NO))
+    );
+}
+
+// oracle: spec MS-RDPEMC §3.2.5.3.1 and §3.2.5.3.2 (the sharing manager pauses and resumes the graphics stream) and
+// MS-RDPEMC §3.2.5.2.1 (a Participant-Created PDU without IS_PARTICIPANT is about another participant)
+#[tokio::test]
+async fn sharing_pauses_and_resumes_are_reported() {
+    let (output_sender, mut output_receiver) = output_channel(4);
+    let (input_sender, _) = __test_ordered_input_channel();
+    let (_, mut encomsp) = assistance().__test_processors(&output_sender, &input_sender);
+    let other_participant = EncomspOrder::ParticipantCreated(ParticipantCreatedPdu {
+        participant_id: 8,
+        group_id: 0,
+        flags: ParticipantFlags::MAY_VIEW,
+        friendly_name: UnicodeString::new("novice".to_owned()).expect("short name"),
+    });
+
+    encomsp
+        .process(&orders(vec![
+            other_participant,
+            EncomspOrder::GraphicsStreamPaused(GraphicsStreamPausedPdu),
+            EncomspOrder::GraphicsStreamResumed(GraphicsStreamResumedPdu),
+        ]))
+        .expect("process orders");
+
+    // The order about another participant reports no permissions.
+    for expected in [
+        RemoteAssistanceEvent::SharingPaused,
+        RemoteAssistanceEvent::SharingResumed,
+    ] {
+        assert_eq!(next_event(&output_sender, &mut output_receiver).await, Some(expected));
+    }
+}
+
+// oracle: mutant guard against `RdpInputSender::remote_assistance_control` queuing anything but the control request
+// the session turns into an encomsp frame
+#[test]
+fn the_input_sender_queues_the_control_request() {
+    let (sender, mut ordered) = __test_ordered_input_channel();
+
+    sender.remote_assistance_control(false).expect("queue the request");
+
+    let Ok(RdpInputEvent::RemoteAssistanceControl { interact }) = ordered.try_recv() else {
+        unreachable!("the request is queued on the ordered channel");
+    };
+    let mut stage = stage_with_encomsp(&[]);
+    let outputs = __test_remote_assistance_control(&mut stage, interact).expect("control request");
+    assert_control_request(&outputs, ControlLevelFlags::REQUEST_VIEW, 0);
 }
 
 fn stage(static_channels: StaticChannelSet) -> ActiveStage {
@@ -379,7 +572,7 @@ fn assert_control_request(outputs: &[ActiveStageOutput], flags: ControlLevelFlag
 
 // oracle: spec MS-RDPEMC §2.2.4.3 (OD_PARTICIPANT_CTRL_CHANGE: REQUEST_VIEW and REQUEST_INTERACT to take control,
 // REQUEST_VIEW alone to give it back)
-// The participant ID is 0 because the sharing manager has not assigned one yet.
+// The participant ID 0 documents the client's default before the sharing manager assigns one, which no source decides.
 #[rstest]
 #[case::take_control(true, ControlLevelFlags::REQUEST_VIEW.union(ControlLevelFlags::REQUEST_INTERACT))]
 #[case::give_control_back(false, ControlLevelFlags::REQUEST_VIEW)]
