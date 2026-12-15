@@ -204,6 +204,31 @@ mod tests {
         assert_eq!(retrieved.pixels, vec![0xFF, 0x00, 0x00]);
     }
 
+    // oracle: mutant discarding a ring slot's allocation before storing a shorter column.
+    #[test]
+    fn wrapped_slots_reuse_the_space_reserved_for_taller_columns() {
+        let mut cache = VBarCache::new();
+        let slot = cache.store_short_column(0, 32, &[1; 96]);
+        cache.expand_short_column(slot, 0, 32, [0; 3]);
+        let short = &cache.get_short_vbar(slot).unwrap().pixels;
+        let short_storage = (short.as_ptr(), short.capacity());
+        let full = &cache.get_vbar(0).unwrap().pixels;
+        let full_storage = (full.as_ptr(), full.capacity());
+
+        for _ in 1..SHORT_VBAR_WRAP {
+            cache.store_short_column(0, 0, &[]);
+        }
+        for _ in 1..VBAR_WRAP {
+            cache.expand_short_column(1, 0, 1, [0; 3]);
+        }
+        assert_eq!(cache.store_short_column(0, 1, &[2, 3, 4]), slot);
+        assert_eq!(cache.expand_short_column(slot, 0, 1, [0; 3]), [2, 3, 4]);
+        let short = &cache.get_short_vbar(slot).unwrap().pixels;
+        assert_eq!((short.as_ptr(), short.capacity()), short_storage);
+        let full = &cache.get_vbar(0).unwrap().pixels;
+        assert_eq!((full.as_ptr(), full.capacity()), full_storage);
+    }
+
     #[test]
     fn cursor_wraps() {
         let mut cache = VBarCache::new();

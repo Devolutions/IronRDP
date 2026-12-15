@@ -629,7 +629,7 @@ fn large_but_reasonable_dimensions_accepted() {
     assert_eq!(&result[..4], &[0x42, 0x42, 0x42, 0xFF]);
 }
 
-// oracle: MS-RDPEGFX 2.2.4.1.1.2.1.1.3. The miss inserts a short
+// oracle: spec MS-RDPEGFX §2.2.4.1.1.2.1.1.3. The miss inserts a short
 // and a full V-bar. Clipping its destination does not remove the miss.
 #[test]
 fn clipped_column_can_be_reused_from_both_caches() {
@@ -650,7 +650,7 @@ fn clipped_column_can_be_reused_from_both_caches() {
     assert_eq!(bgr_at(&pixels, 2, 1, 2), [4, 5, 6]);
 }
 
-// oracle: MS-RDPEGFX 2.2.4.1.1.2.1. The band ends at yEnd, inclusive.
+// oracle: spec MS-RDPEGFX §2.2.4.1.1.2.1. The band ends at yEnd, inclusive.
 // Pixels below it must retain the residual color.
 #[test]
 fn full_column_hit_stops_at_the_current_band_bottom() {
@@ -662,9 +662,15 @@ fn full_column_hit_stops_at_the_current_band_bottom() {
     let pixels = decoder.decode(&hit, 2, 4).unwrap();
     assert_eq!(bgr_at(&pixels, 2, 1, 1), [1, 2, 3]);
     assert_eq!(bgr_at(&pixels, 2, 1, 2), [7, 8, 9]);
+
+    // oracle: mutant truncating the cache entry when a shorter band hits it.
+    let full_height = make_one_band_stream(&residual, [0; 3], &[0, 0x80]);
+    let pixels = decoder.decode(&full_height, 2, 4).unwrap();
+    assert_eq!(bgr_at(&pixels, 2, 1, 2), [1, 2, 3]);
+    assert_eq!(bgr_at(&pixels, 2, 1, 3), [1, 2, 3]);
 }
 
-// oracle: FreeRDP/FreeRDP@65bcca1913a2 libfreerdp/codec/clear.c,
+// oracle: reference FreeRDP/FreeRDP@65bcca1913a2:libfreerdp/codec/clear.c,
 // resize_vbar_entry zero-fills rows when a full V-bar grows.
 #[test]
 fn full_column_in_a_taller_band_paints_the_extra_rows_black() {
