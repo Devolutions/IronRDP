@@ -80,20 +80,14 @@ fn logon_failure() -> TsRequest {
 /// Whether a client's negoToken is the NTLM AUTHENTICATE message ([MS-NLMP] 2.2.1.3), bare or as the
 /// responseToken of an SPNEGO NegTokenResp ([RFC 4178] 4.2.2).
 fn is_ntlm_authenticate(nego_token: &[u8]) -> bool {
-    let response_token;
-    let message = if nego_token.starts_with(NTLM_SIGNATURE) {
-        nego_token
-    } else {
-        let Some(token) = picky_asn1_der::from_bytes::<NegTokenTarg1>(nego_token)
-            .ok()
-            .and_then(|response| response.0.response_token.0)
-        else {
-            return false;
-        };
-        response_token = token.0.0;
-        &response_token
-    };
-    message.starts_with(NTLM_SIGNATURE) && message.get(8..12) == Some(&[3, 0, 0, 0])
+    let has_authenticate_type = |message: &[u8]| message.get(8..12) == Some(&[3, 0, 0, 0]);
+    if nego_token.starts_with(NTLM_SIGNATURE) {
+        return has_authenticate_type(nego_token);
+    }
+    picky_asn1_der::from_bytes::<NegTokenTarg1>(nego_token)
+        .ok()
+        .and_then(|response| response.0.response_token.0)
+        .is_some_and(|token| token.0.0.starts_with(NTLM_SIGNATURE) && has_authenticate_type(&token.0.0))
 }
 
 pub type CredsspProcessGenerator<'a> =
