@@ -267,6 +267,7 @@ const MAX_PENDING_RDPEI_TRANSITIONS: usize = 4 * MAX_PENDING_RDPEI_EVENTS;
 const ACTIVEX_DVC_PLUGIN_PATHS_PROPERTY: &str = "IronRdpDvcPluginPaths";
 const ACTIVEX_ENABLE_TLS_PROPERTY: &str = "IronRdpEnableTls";
 const ACTIVEX_AUTOLOGON_PROPERTY: &str = "IronRdpAutoLogon";
+const ACTIVEX_HOST_REPORTS_FAILURES_PROPERTY: &str = "IronRdpHostReportsFailures";
 const ACTIVEX_DESKTOP_SCALE_FACTOR_PROPERTY: &str = "IronRdpDesktopScaleFactor";
 const ACTIVEX_COMPRESSION_LEVEL_PROPERTY: &str = "IronRdpCompressionLevel";
 const ACTIVEX_CLIENT_BUILD_PROPERTY: &str = "IronRdpClientBuild";
@@ -722,6 +723,27 @@ const CONNECTION_BAR_DISCONNECT_BUTTON: i32 = 103;
 const CERTIFICATE_WARNING_TIMEOUT: Duration = Duration::from_secs(120);
 const LOCATION_DELIVERY_TIMEOUT: Duration = Duration::from_secs(2);
 const DISCONNECT_REASON_BY_SERVER: i32 = 3;
+/// `disconnectReasonConnectionTimedOut` from [`IMsTscAxEvents::OnDisconnected`][on-disconnected].
+///
+/// [on-disconnected]: https://learn.microsoft.com/windows/win32/termserv/imstscaxevents-ondisconnected
+const DISCONNECT_REASON_CONNECTION_TIMED_OUT: i32 = 0x108;
+/// `disconnectReasonSocketConnectFailed` from [`IMsTscAxEvents::OnDisconnected`][on-disconnected].
+///
+/// [on-disconnected]: https://learn.microsoft.com/windows/win32/termserv/imstscaxevents-ondisconnected
+const DISCONNECT_REASON_CONNECTION_FAILED: i32 = 0x204;
+/// `disconnectReasonHostNotFound` from [`IMsTscAxEvents::OnDisconnected`][on-disconnected].
+///
+/// [on-disconnected]: https://learn.microsoft.com/windows/win32/termserv/imstscaxevents-ondisconnected
+const DISCONNECT_REASON_HOST_NOT_FOUND: i32 = 0x208;
+/// `disconnectReasonAtClientWinsockFDCLOSE` from [`IMsTscAxEvents::OnDisconnected`][on-disconnected].
+///
+/// [on-disconnected]: https://learn.microsoft.com/windows/win32/termserv/imstscaxevents-ondisconnected
+const DISCONNECT_REASON_SOCKET_CLOSED: i32 = 0x904;
+/// The unknown-error code of [`IMsTscAxEvents::OnFatalError`][on-fatal-error],
+/// whose codes differ from disconnect reasons.
+///
+/// [on-fatal-error]: https://learn.microsoft.com/windows/win32/termserv/imstscaxevents-onfatalerror
+const FATAL_ERROR_UNKNOWN: i32 = 0;
 const EXTENDED_DISCONNECT_REASON_NO_INFO: i32 = 0;
 const EXTENDED_DISCONNECT_REASON_API_INITIATED_DISCONNECT: i32 = 1;
 const ACTIVEX_CODEC_CONFIGURATION: &[&str] = &["remotefx:off"];
@@ -1046,7 +1068,89 @@ impl DisconnectInfo {
         }
     }
 
+    /// Maps a transport failure onto the Windows Sockets reasons the stock control reports in
+    /// [`IMsTscAxEvents::OnDisconnected`][on-disconnected].
+    ///
+    /// The walk passes only through connector, session and gateway `Custom` wrappers.
+    /// An unmapped `io::Error` is followed only into such a wrapper, as when a gateway stream reports a worker failure.
+    /// `Custom` does not identify a transport failure on its own; a recognized I/O error is also required.
+    /// A local failure that carries an `io::Error` behind any other error, or directly inside another `io::Error`,
+    /// keeps the generic report.
+    /// A transport error behind a wrapper not listed here also keeps the generic report, so the list grows with
+    /// the transports that wrap their errors.
+    /// Only fixed local wording is exposed, never the text of the underlying error.
+    ///
+    /// [on-disconnected]: https://learn.microsoft.com/windows/win32/termserv/imstscaxevents-ondisconnected
+    fn from_transport_failure(mut cause: &(dyn core::error::Error + 'static)) -> Option<Self> {
+        // INVARIANT: every error before `cause` is a recognized wrapper or an unmapped `io::Error` carrying one.
+        let mut in_io_payload = false;
+        loop {
+            if let Some(io_error) = cause.downcast_ref::<std::io::Error>() {
+                if in_io_payload {
+                    return None;
+                }
+                if let Some(disconnect) = Self::from_io_error(io_error) {
+                    return Some(disconnect);
+                }
+                cause = io_error.get_ref()?;
+                in_io_payload = true;
+                continue;
+            }
+            in_io_payload = false;
+            let is_known_wrapper = cause
+                .downcast_ref::<ConnectorError>()
+                .is_some_and(|error| matches!(error.kind(), ConnectorErrorKind::Custom))
+                || cause
+                    .downcast_ref::<SessionError>()
+                    .is_some_and(|error| matches!(error.kind(), SessionErrorKind::Custom))
+                || cause
+                    .downcast_ref::<ironrdp_error::Error<ironrdp_mstsgu::GwErrorKind>>()
+                    .is_some_and(|error| matches!(error.kind(), ironrdp_mstsgu::GwErrorKind::Custom));
+            if !is_known_wrapper {
+                return None;
+            }
+            cause = cause.source()?;
+        }
+    }
+
+    fn from_io_error(io_error: &std::io::Error) -> Option<Self> {
+        let (event_reason, description) = match io_error.kind() {
+            std::io::ErrorKind::TimedOut => (
+                DISCONNECT_REASON_CONNECTION_TIMED_OUT,
+                "The connection to the server timed out.",
+            ),
+            std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::HostUnreachable
+            | std::io::ErrorKind::NetworkUnreachable
+            | std::io::ErrorKind::NetworkDown
+            | std::io::ErrorKind::AddrNotAvailable => (
+                DISCONNECT_REASON_CONNECTION_FAILED,
+                "The connection to the server could not be established.",
+            ),
+            std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::UnexpectedEof => {
+                (DISCONNECT_REASON_SOCKET_CLOSED, "The server closed the connection.")
+            }
+            // WSAHOST_NOT_FOUND, WSATRY_AGAIN, WSANO_RECOVERY and WSANO_DATA,
+            // which name resolution reports without a dedicated kind.
+            kind if kind == std::io::ErrorKind::NotFound || matches!(io_error.raw_os_error(), Some(11001..=11004)) => {
+                (DISCONNECT_REASON_HOST_NOT_FOUND, "The server name could not be found.")
+            }
+            _ => return None,
+        };
+        Some(Self {
+            event_reason,
+            description,
+            ..Self::no_info()
+        })
+    }
+
     fn from_connection_failure(error: &ConnectorError) -> Self {
+        if let Some(disconnect) = Self::from_transport_failure(error) {
+            return disconnect;
+        }
         let description = match error.kind() {
             ConnectorErrorKind::Encode(_) => "The RDP client could not encode a protocol message.",
             ConnectorErrorKind::Decode(_) => "The RDP client received an invalid protocol message.",
@@ -1064,6 +1168,9 @@ impl DisconnectInfo {
     }
 
     fn from_session_failure(error: &SessionError) -> Self {
+        if let Some(disconnect) = Self::from_transport_failure(error) {
+            return disconnect;
+        }
         let description = match error.kind() {
             SessionErrorKind::Pdu(_) | SessionErrorKind::Decode(_) => {
                 "The RDP client received an invalid protocol message."
@@ -1700,6 +1807,8 @@ struct CompatibilitySettings {
     plugin_dlls: Vec<plugins::PluginRegistration>,
     enable_tls: Option<bool>,
     autologon: Option<bool>,
+    /// The host shows connection failures itself, so the control does not show its own failure dialog.
+    host_reports_failures: bool,
     desktop_scale_factor: Option<u32>,
     compression_level: Option<u32>,
     client_build: u32,
@@ -1804,6 +1913,7 @@ impl Default for CompatibilitySettings {
             plugin_dlls: Vec::new(),
             enable_tls: None,
             autologon: None,
+            host_reports_failures: false,
             desktop_scale_factor: None,
             compression_level: None,
             client_build: 10_000,
@@ -11922,6 +12032,12 @@ impl Control {
     }
 
     fn show_connection_failure_dialog(&self) {
+        // UNTESTED: a host that sets `IronRdpHostReportsFailures` shows the failure from the disconnect events,
+        // so the control must not show a second dialog. The dialog is modal, so no unit test can observe it;
+        // when changing this guard, check that a failed connection with the setting on shows no dialog.
+        if self.compatibility.borrow().host_reports_failures {
+            return;
+        }
         self.show_information_dialog(
             "IronRDP connection error",
             "The remote desktop connection could not be established.",
@@ -12488,7 +12604,7 @@ impl Control {
                     self.active_monitor_topology.borrow_mut().take();
                     self.clear_frame();
                     self.rail_windows.borrow_mut().stop();
-                    self.fire_event(DISPID_ON_FATAL_ERROR, &[disconnect.event_reason]);
+                    self.fire_event(DISPID_ON_FATAL_ERROR, &[FATAL_ERROR_UNKNOWN]);
                     self.fire_event(DISPID_ON_DISCONNECTED, &[disconnect.event_reason]);
                     self.show_connection_failure_dialog();
                 }
@@ -17516,6 +17632,14 @@ impl IMsRdpExtendedSettings_Impl for Control_Impl {
             trace_host_call("IMsRdpExtendedSettings::put_IronRdpAutoLogon");
             return Ok(());
         }
+        if name.eq_ignore_ascii_case(ACTIVEX_HOST_REPORTS_FAILURES_PROPERTY) {
+            if value.is_null() {
+                return Err(Error::from_hresult(E_POINTER));
+            }
+            self.compatibility.borrow_mut().host_reports_failures = variant_bool(unsafe { &*value }, ptr::null_mut())?;
+            trace_host_call("IMsRdpExtendedSettings::put_IronRdpHostReportsFailures");
+            return Ok(());
+        }
         if name.eq_ignore_ascii_case(ACTIVEX_REMOTE_PROGRAM_MODE_PROPERTY) {
             if value.is_null() {
                 return Err(Error::from_hresult(E_POINTER));
@@ -17756,6 +17880,13 @@ impl IMsRdpExtendedSettings_Impl for Control_Impl {
             return write_out(
                 value,
                 variant_bool_value(self.compatibility.borrow().autologon.unwrap_or(false)),
+            );
+        }
+        if name.eq_ignore_ascii_case(ACTIVEX_HOST_REPORTS_FAILURES_PROPERTY) {
+            trace_host_call("IMsRdpExtendedSettings::get_IronRdpHostReportsFailures");
+            return write_out(
+                value,
+                variant_bool_value(self.compatibility.borrow().host_reports_failures),
             );
         }
         if name.eq_ignore_ascii_case(ACTIVEX_REMOTE_PROGRAM_MODE_PROPERTY) {
@@ -21456,6 +21587,43 @@ mod tests {
     }
 
     #[test]
+    // oracle: property round-trip, off by default as the README states.
+    fn host_reports_failures_setting_round_trips() {
+        let control = windows_core::ComObject::new(Control::new());
+        let extended: IMsRdpExtendedSettings = control.to_interface();
+
+        let get = || {
+            let mut value = VARIANT::default();
+            unsafe {
+                extended
+                    .get_Property(BSTR::from(ACTIVEX_HOST_REPORTS_FAILURES_PROPERTY).as_ptr(), &mut value)
+                    .expect("get the host failure reporting setting");
+            }
+            variant_bool(&value, ptr::null_mut()).expect("failure reporting boolean")
+        };
+        assert!(!get());
+
+        let mut hosted = variant_bool_value(true);
+        unsafe {
+            extended
+                .put_Property(BSTR::from(ACTIVEX_HOST_REPORTS_FAILURES_PROPERTY).as_ptr(), &mut hosted)
+                .expect("let the host report failures");
+        }
+        assert!(get());
+
+        let mut default = variant_bool_value(false);
+        unsafe {
+            extended
+                .put_Property(
+                    BSTR::from(ACTIVEX_HOST_REPORTS_FAILURES_PROPERTY).as_ptr(),
+                    &mut default,
+                )
+                .expect("return failure reporting to the control");
+        }
+        assert!(!get());
+    }
+
+    #[test]
     fn extended_settings_redirect_webauthn_round_trip() {
         let control: IMsRdpClient10 = Control::new().into();
         let extended = control
@@ -21743,6 +21911,57 @@ mod tests {
             let params = unsafe { params.as_ref() }.ok_or_else(|| Error::from_hresult(E_POINTER))?;
             assert_eq!(params.cArgs, 0);
             self.seen.lock().expect("lifecycle events are available").push(dispid);
+            Ok(())
+        }
+    }
+
+    #[implement(IDispatch)]
+    struct FailureEventSink {
+        seen: Arc<Mutex<Vec<(i32, i32)>>>,
+    }
+
+    impl IDispatch_Impl for FailureEventSink_Impl {
+        fn GetTypeInfoCount(&self) -> Result<u32> {
+            Ok(0)
+        }
+
+        fn GetTypeInfo(&self, _itinfo: u32, _lcid: u32) -> Result<ITypeInfo> {
+            Err(Error::from_hresult(E_NOTIMPL))
+        }
+
+        fn GetIDsOfNames(
+            &self,
+            _riid: *const GUID,
+            _names: *const PCWSTR,
+            _count: u32,
+            _lcid: u32,
+            _dispids: *mut i32,
+        ) -> Result<()> {
+            Err(Error::from_hresult(DISP_E_UNKNOWNNAME))
+        }
+
+        fn Invoke(
+            &self,
+            dispid: i32,
+            _riid: *const GUID,
+            _lcid: u32,
+            _flags: DISPATCH_FLAGS,
+            params: *const DISPPARAMS,
+            _result: *mut VARIANT,
+            _exception: *mut EXCEPINFO,
+            _argument_error: *mut u32,
+        ) -> Result<()> {
+            if !matches!(dispid, DISPID_ON_FATAL_ERROR | DISPID_ON_DISCONNECTED) {
+                return Ok(());
+            }
+            let params = unsafe { params.as_ref() }.ok_or_else(|| Error::from_hresult(E_POINTER))?;
+            assert_eq!(params.cArgs, 1);
+            let argument = unsafe { params.rgvarg.as_ref() }.ok_or_else(|| Error::from_hresult(E_POINTER))?;
+            let code = unsafe { variant_header(argument).Anonymous.lVal };
+            self.seen
+                .lock()
+                .expect("failure events are available")
+                .push((dispid, code));
             Ok(())
         }
     }
@@ -24356,6 +24575,162 @@ try {
             DisconnectInfo::no_info().description
         );
         assert_ne!(disconnect.description, DisconnectInfo::no_info().description);
+    }
+
+    fn connector_transport_failure(source: impl core::error::Error + Send + Sync + 'static) -> DisconnectInfo {
+        let error = ConnectorError::new("TCP connect", ConnectorErrorKind::Custom).with_source(source);
+        DisconnectInfo::from_connection_failure(&error)
+    }
+
+    #[derive(Debug)]
+    struct LocalFailure(std::io::Error);
+
+    impl core::fmt::Display for LocalFailure {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("local failure")
+        }
+    }
+
+    impl core::error::Error for LocalFailure {
+        fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::timed_out(|| std::io::ErrorKind::TimedOut.into(), 0x108)]
+    #[case::refused(|| std::io::ErrorKind::ConnectionRefused.into(), 0x204)]
+    #[case::host_unreachable(|| std::io::ErrorKind::HostUnreachable.into(), 0x204)]
+    #[case::network_unreachable(|| std::io::ErrorKind::NetworkUnreachable.into(), 0x204)]
+    #[case::network_down(|| std::io::ErrorKind::NetworkDown.into(), 0x204)]
+    #[case::address_unavailable(|| std::io::ErrorKind::AddrNotAvailable.into(), 0x204)]
+    #[case::reset(|| std::io::ErrorKind::ConnectionReset.into(), 0x904)]
+    #[case::aborted(|| std::io::ErrorKind::ConnectionAborted.into(), 0x904)]
+    #[case::broken_pipe(|| std::io::ErrorKind::BrokenPipe.into(), 0x904)]
+    #[case::unexpected_eof(|| std::io::ErrorKind::UnexpectedEof.into(), 0x904)]
+    #[case::not_found(|| std::io::ErrorKind::NotFound.into(), 0x208)]
+    // oracle: Windows Sockets error codes WSAHOST_NOT_FOUND through WSANO_DATA denote name-resolution failures
+    // (learn.microsoft.com/windows/win32/winsock/windows-sockets-error-codes-2).
+    #[case::host_not_found(|| std::io::Error::from_raw_os_error(11001), 0x208)]
+    #[case::try_again(|| std::io::Error::from_raw_os_error(11002), 0x208)]
+    #[case::no_recovery(|| std::io::Error::from_raw_os_error(11003), 0x208)]
+    #[case::no_data(|| std::io::Error::from_raw_os_error(11004), 0x208)]
+    // oracle: README, other failures report reason 0.
+    #[case::invalid_data(|| std::io::ErrorKind::InvalidData.into(), 0)]
+    // oracle: README, other failures report reason 0; image copy and color conversion use InvalidInput.
+    #[case::invalid_input(|| std::io::ErrorKind::InvalidInput.into(), 0)]
+    // oracle: spec IMsTscAxEvents::OnDisconnected discReason codes
+    // (learn.microsoft.com/windows/win32/termserv/imstscaxevents-ondisconnected).
+    fn transport_failures_report_the_stock_socket_reasons(
+        #[case] make_error: fn() -> std::io::Error,
+        #[case] expected: i32,
+    ) {
+        let connect = connector_transport_failure(make_error());
+        assert_eq!(connect.event_reason, expected);
+
+        let session = SessionError::new("read frame", SessionErrorKind::Custom).with_source(make_error());
+        let session = DisconnectInfo::from_session_failure(&session);
+        assert_eq!(session.event_reason, expected);
+        // oracle: README, these reports carry no extended disconnect reason.
+        assert_eq!((connect.extended_reason, session.extended_reason), (0, 0));
+    }
+
+    #[test]
+    // oracle: README, the description is fixed local text that never carries the error text.
+    fn socket_description_omits_underlying_error_text() {
+        let refused = connector_transport_failure(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "peer detail must not escape",
+        ));
+        assert!(!refused.description.contains("peer detail"));
+    }
+
+    #[test]
+    // oracle: README, failures other than reaching the server report reason 0.
+    fn general_connector_error_does_not_report_socket_reason() {
+        let general = ConnectorError::new("handshake", ConnectorErrorKind::General)
+            .with_source(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        assert_eq!(DisconnectInfo::from_connection_failure(&general).event_reason, 0);
+    }
+
+    #[test]
+    // oracle: README, a local failure reports reason 0 even when it carries an I/O cause.
+    fn local_error_with_io_cause_does_not_report_socket_reason() {
+        let source = LocalFailure(std::io::ErrorKind::NotFound.into());
+        assert_eq!(connector_transport_failure(source).event_reason, 0);
+    }
+
+    #[test]
+    // oracle: README, wrapping a local failure as an I/O error does not make it a transport failure.
+    fn io_wrapper_around_local_error_does_not_report_socket_reason() {
+        let source = std::io::Error::other(LocalFailure(std::io::ErrorKind::TimedOut.into()));
+        assert_eq!(connector_transport_failure(source).event_reason, 0);
+    }
+
+    #[test]
+    // oracle: mutant that treats an arbitrary nested I/O error as a known transport wrapper.
+    fn directly_nested_io_error_does_not_report_socket_reason() {
+        let source = std::io::Error::other(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        assert_eq!(connector_transport_failure(source).event_reason, 0);
+    }
+
+    #[test]
+    // oracle: spec IMsTscAxEvents::OnDisconnected socket-closed code for a gateway transport reset.
+    fn gateway_read_wrapper_preserves_socket_reset_reason() {
+        let gateway = ironrdp_error::Error::new("gateway read", ironrdp_mstsgu::GwErrorKind::Custom)
+            .with_source(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        let session =
+            SessionError::new("read frame", SessionErrorKind::Custom).with_source(std::io::Error::other(gateway));
+        assert_eq!(DisconnectInfo::from_session_failure(&session).event_reason, 0x904);
+    }
+
+    #[test]
+    // oracle: README, gateway decode failures are not socket closures and report reason 0.
+    fn gateway_decode_wrapper_does_not_report_socket_reason() {
+        let decode = ironrdp_error::Error::new("decode gateway packet", ironrdp_mstsgu::GwErrorKind::Decode)
+            .with_source(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        let session =
+            SessionError::new("read frame", SessionErrorKind::Custom).with_source(std::io::Error::other(decode));
+        assert_eq!(DisconnectInfo::from_session_failure(&session).event_reason, 0);
+    }
+
+    #[test]
+    // oracle: spec IMsTscAxEvents::OnDisconnected socket-closed code for a transport reset during activation.
+    fn activation_wrapper_preserves_socket_reset_reason() {
+        let nested = SessionError::new("read activation", SessionErrorKind::Custom).with_source(
+            ConnectorError::new("read frame", ConnectorErrorKind::Custom)
+                .with_source(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+        );
+        assert_eq!(DisconnectInfo::from_session_failure(&nested).event_reason, 0x904);
+    }
+
+    #[test]
+    // oracle: spec IMsTscAxEvents::OnFatalError accepts 0 for an unknown error;
+    // OnDisconnected carries the socket reason.
+    fn fatal_transport_failure_keeps_socket_reasons_out_of_on_fatal_error() {
+        let client: IMsRdpClient10 = Control::new().into();
+        let control = unsafe { AsImpl::<Control>::as_impl(&client) };
+        control.compatibility.borrow_mut().host_reports_failures = true;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let dispatch: IDispatch = FailureEventSink {
+            seen: Arc::clone(&seen),
+        }
+        .into();
+        control.sinks.borrow_mut().insert(1, EventSink { cookie: 1, dispatch });
+
+        let generation = control.connection_generation.get();
+        let disconnect = connector_transport_failure(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        control
+            .events
+            .events
+            .lock()
+            .expect("events")
+            .push(WorkerEvent::FatalError { generation, disconnect });
+        control.dispatch_pending_events();
+
+        let mut seen = seen.lock().expect("failure events");
+        seen.sort_unstable();
+        assert_eq!(*seen, [(DISPID_ON_DISCONNECTED, 0x204), (DISPID_ON_FATAL_ERROR, 0)]);
     }
 
     #[test]

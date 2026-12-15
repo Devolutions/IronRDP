@@ -2710,6 +2710,7 @@ dependencies = [
  "ironrdp-daemon",
  "ironrdp-displaycontrol",
  "ironrdp-egfx",
+ "ironrdp-error 0.2.1",
  "ironrdp-graphics",
  "ironrdp-input",
  "ironrdp-mstsgu",
