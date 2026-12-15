@@ -192,15 +192,21 @@ impl CloudPcRedirectionPolicy {
     }
 }
 
+/// Whether `channels` describe a launch the redirection policy applies to: a Windows 365 Switch launch.
+fn is_switch_launch(channels: &ChannelConfig) -> bool {
+    channels
+        .cloud_pc_launch_mode
+        .is_some_and(CloudPcLaunchMode::applies_redirection_policy)
+}
+
 /// Applies the policy to a Windows 365 Switch launch, which `channels.cloud_pc_launch_mode` marks.
 ///
 /// `channels.cloud_pc_policy` supplies the policy; without one, it is read from the registry on Windows, and kept in
 /// `channels.cloud_pc_policy` for [`allows_drives`], and every redirection is allowed elsewhere.
+/// Any other launch applies no policy, so `channels.cloud_pc_policy` is cleared.
 pub(crate) fn enforce(channels: &mut ChannelConfig) -> io::Result<()> {
-    if !channels
-        .cloud_pc_launch_mode
-        .is_some_and(CloudPcLaunchMode::applies_redirection_policy)
-    {
+    if !is_switch_launch(channels) {
+        channels.cloud_pc_policy = None;
         return Ok(());
     }
     let policy = match channels.cloud_pc_policy {
@@ -222,17 +228,13 @@ pub(crate) fn enforce(channels: &mut ChannelConfig) -> io::Result<()> {
 /// Reads the policy [`enforce`] resolved; before that, a launch without a policy allows drives.
 #[cfg(feature = "rdpdr")]
 pub(crate) fn allows_drives(channels: &ChannelConfig) -> bool {
-    !channels
-        .cloud_pc_launch_mode
-        .is_some_and(CloudPcLaunchMode::applies_redirection_policy)
-        || channels.cloud_pc_policy.is_none_or(|policy| policy.drives)
+    !is_switch_launch(channels) || channels.cloud_pc_policy.is_none_or(|policy| policy.drives)
 }
 
-// UNTESTED: reading the values from the registry; the tests supply the values, since writing the current user's
-// CloudPCSettings key would change the machine that runs them.
+// UNTESTED: the `RegGetValueW` call; the tests supply the values, since writing the current user's CloudPCSettings
+// key would change the machine that runs them. `dword_from_status` maps its result.
 #[cfg(windows)]
 fn read_dword(name: &str) -> io::Result<Option<u32>> {
-    use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
     use windows::core::HSTRING;
 
@@ -252,6 +254,18 @@ fn read_dword(name: &str) -> io::Result<Option<u32>> {
             Some(&mut size),
         )
     };
+    dword_from_status(status, data, name)
+}
+
+/// Maps the result of reading the `REG_DWORD` value `name`: a missing value or key allows, and any other error fails.
+#[cfg(windows)]
+fn dword_from_status(
+    status: windows::Win32::Foundation::WIN32_ERROR,
+    data: u32,
+    name: &str,
+) -> io::Result<Option<u32>> {
+    use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+
     // A missing key reports ERROR_FILE_NOT_FOUND as well.
     if status == ERROR_FILE_NOT_FOUND {
         return Ok(None);
@@ -260,4 +274,15 @@ fn read_dword(name: &str) -> io::Result<Option<u32>> {
         .ok()
         .map_err(|e| io::Error::other(format!("failed to read {REGISTRY_KEY}\\{name}: {e}")))?;
     Ok(Some(data))
+}
+
+/// Maps a registry status and value as reading a policy value does, for the test suite.
+#[cfg(all(windows, feature = "__test"))]
+#[doc(hidden)]
+pub fn __test_dword_from_status(status: u32, data: u32) -> io::Result<Option<u32>> {
+    dword_from_status(
+        windows::Win32::Foundation::WIN32_ERROR(status),
+        data,
+        "AllowClipboardRedirection",
+    )
 }

@@ -30,6 +30,7 @@ fn redirecting_builder() -> ConfigBuilder {
         .with_easy_print(true)
         .with_drive_redirection(DriveRedirection::all())
         .with_ports(true)
+        .with_smartcard(true)
         .with_audio_capture(true)
         .with_location_redirection(true)
         .with_cameras(CameraConfig {
@@ -60,17 +61,6 @@ fn each_zero_value_forbids_only_its_redirection() {
             .expect("no lookup error")
     };
 
-    assert!(
-        allowed.clipboard
-            && allowed.printers
-            && allowed.drives
-            && allowed.microphone
-            && allowed.location
-            && allowed.camera
-            && allowed.smart_card
-            && allowed.usb
-            && allowed.com_ports
-    );
     assert_eq!(allowed, CloudPcRedirectionPolicy::default());
     let rows: [Row; 9] = [
         ("AllowClipboardRedirection", |p| p.clipboard),
@@ -197,7 +187,7 @@ fn only_switch_applies_the_redirection_policy() {
 /// Whether a built configuration keeps each redirection, labelled with the policy value that governs it.
 ///
 /// Smart cards are compiled out of this suite, so `AllowSmartCardRedirection` governs nothing here.
-fn kept(config: &Config) -> [(&'static str, bool); 9] {
+fn kept(config: &Config) -> [(&'static str, bool); 10] {
     let channels = config.channels();
     [
         (
@@ -210,6 +200,7 @@ fn kept(config: &Config) -> [(&'static str, bool); 9] {
         ("AllowMicrophoneRedirection", channels.audio_capture),
         ("AllowLocationRedirection", channels.location),
         ("AllowCameraRedirection", channels.cameras.redirect_all),
+        ("AllowSmartCardRedirection", channels.rdpdr.smartcard),
         ("AllowUSBPortsRedirection", channels.usb.is_some()),
         ("AllowCOMPortsRedirection", channels.rdpdr.ports),
     ]
@@ -288,8 +279,7 @@ fn drives_forbidden() -> CloudPcRedirectionPolicy {
     }
 }
 
-// oracle: regression #2768 review, a backend factory's drives, and the drives it connects later, survived the drive
-// denial of a Switch launch
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-w365/PROTOCOL.md §Boot and Switch redirection policy (AllowLocalHardDriveRedirection = 0 turns drive redirection off, whatever the connection file asks)
 #[test]
 fn a_switch_drive_denial_drops_the_drives_of_a_backend_factory() {
     assert!(!redirects_factory_drives(
@@ -298,7 +288,7 @@ fn a_switch_drive_denial_drops_the_drives_of_a_backend_factory() {
     ));
 }
 
-// oracle: mutant the factory's drives dropped whatever the policy
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-w365/PROTOCOL.md §Boot and Switch redirection policy (any value other than 0 leaves drive redirection as the connection file sets it)
 #[test]
 fn a_switch_launch_that_allows_drives_keeps_the_drives_of_a_backend_factory() {
     assert!(redirects_factory_drives(
@@ -314,4 +304,61 @@ fn a_boot_launch_keeps_the_drives_of_a_backend_factory() {
         CloudPcLaunchMode::BootToCloud,
         drives_forbidden()
     ));
+}
+
+// oracle: mutant a supplied policy kept on the built configuration of a launch that applied none
+#[rstest::rstest]
+#[case::ordinary(None)]
+#[case::boot(Some(CloudPcLaunchMode::BootToCloud))]
+fn a_launch_outside_switch_mode_holds_no_policy(#[case] mode: Option<CloudPcLaunchMode>) {
+    let config = redirecting_builder()
+        .with_virtual_desktop_switch(Some("ms-cloudpc:boot".to_owned()))
+        .with_cloud_pc_launch_mode(mode)
+        .with_cloud_pc_policy(drives_forbidden())
+        .build()
+        .expect("valid configuration");
+
+    assert_eq!(config.channels().cloud_pc_policy, None);
+    assert!(kept(&config).iter().all(|&(_, kept)| kept));
+}
+
+// oracle: mutant the policy skipped for a Switch launch without a launch URI
+#[test]
+fn a_switch_launch_without_a_launch_uri_still_applies_the_policy() {
+    let config = redirecting_builder()
+        .with_cloud_pc_launch_mode(Some(CloudPcLaunchMode::FastSwitch))
+        .with_cloud_pc_policy(drives_forbidden())
+        .build()
+        .expect("valid configuration");
+
+    for (value, kept) in kept(&config) {
+        assert_eq!(kept, value != "AllowLocalHardDriveRedirection", "{value}");
+    }
+}
+
+// oracle: mutant a Switch launch without a supplied policy restricted where no registry holds one
+#[cfg(not(windows))]
+#[test]
+fn a_switch_launch_without_a_policy_keeps_every_redirection_off_windows() {
+    let config = redirecting_builder()
+        .with_virtual_desktop_switch(Some("ms-cloudpc:switch".to_owned()))
+        .with_cloud_pc_launch_mode(Some(CloudPcLaunchMode::FastSwitch))
+        .build()
+        .expect("valid configuration");
+
+    assert_eq!(config.channels().cloud_pc_policy, None);
+    assert!(kept(&config).iter().all(|&(_, kept)| kept));
+}
+
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-w365/PROTOCOL.md §Boot and Switch redirection policy (a missing value or key, ERROR_FILE_NOT_FOUND, leaves the redirection on; any other error fails the launch)
+#[cfg(windows)]
+#[rstest::rstest]
+#[case::read(0 /* ERROR_SUCCESS */, Some(Some(7)))]
+#[case::missing(2 /* ERROR_FILE_NOT_FOUND */, Some(None))]
+#[case::access_denied(5 /* ERROR_ACCESS_DENIED */, None)]
+#[case::other_type(1630 /* ERROR_UNSUPPORTED_TYPE */, None)]
+fn a_registry_read_allows_only_a_missing_value(#[case] status: u32, #[case] expected: Option<Option<u32>>) {
+    let result = ironrdp_client::cloud_pc_policy::__test_dword_from_status(status, 7);
+
+    assert_eq!(result.ok(), expected);
 }

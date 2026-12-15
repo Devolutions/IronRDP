@@ -335,6 +335,7 @@ Any other error reading a value, such as a value of another type, fails the laun
 `ironrdp-client` applies the policy to the configuration it builds, with two additions for devices a connection file does not list.
 `AllowLocalHardDriveRedirection` set to 0 also drops the drives an embedder's RDPDR backend factory supplies, and the drives it would connect later.
 `AllowPrinterRedirection` set to 0 also turns off Easy Print.
+The policy applies to every launch the configuration marks as Switch, whether or not it carries a launch URI, while Windows App treats a launch as Switch only with a nonempty `LaunchUri` ([Selecting the mode](#selecting-the-mode)).
 
 ## Not verified
 
