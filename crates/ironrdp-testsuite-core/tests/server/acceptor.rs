@@ -3149,6 +3149,17 @@ fn credssp_answers_a_failure_before_the_authenticate_as_before(
     assert_eq!(sspi_error_kind(&error), Some(reason));
 }
 
+/// A negoToken that panics the parser counts as the AUTHENTICATE, so the failure it leads to gets the uniform answer.
+// The parser has no known panicking input, so the test hands the guard one that panics.
+#[test]
+fn credssp_takes_a_token_that_panics_the_parser_for_the_authenticate() {
+    // oracle: mutant a panicking parser taken for a message before the AUTHENTICATE, whose failure then tells the client more.
+    assert!(ironrdp_acceptor::credssp::__test_counts_as_authenticate(
+        Some(b"NTLMSSP\0"),
+        |_| panic!("the parser panics")
+    ));
+}
+
 /// The right password over either framing still logs on.
 #[rstest::rstest]
 fn credssp_accepts_the_right_password_by_hand(#[values(Wrapping::Bare, Wrapping::Spnego)] wrapping: Wrapping) {

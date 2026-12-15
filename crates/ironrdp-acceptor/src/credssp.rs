@@ -93,6 +93,21 @@ fn is_ntlm_authenticate(nego_token: &[u8]) -> bool {
         .is_some_and(|token| token.0.0.starts_with(NTLM_SIGNATURE) && has_authenticate_type(&token.0.0))
 }
 
+/// Whether `nego_token` counts as the NTLM AUTHENTICATE, as `is_authenticate` recognises it.
+///
+/// Like sspi's own parsing, which runs inside the generator, a panic here must not end the process.
+/// A token that panics the parser counts as the AUTHENTICATE: the failure it leads to then gets the answer that
+/// tells the client the least.
+fn counts_as_authenticate(nego_token: Option<&[u8]>, is_authenticate: fn(&[u8]) -> bool) -> bool {
+    std::panic::catch_unwind(|| nego_token.is_some_and(is_authenticate)).unwrap_or(true)
+}
+
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub fn __test_counts_as_authenticate(nego_token: Option<&[u8]>, is_authenticate: fn(&[u8]) -> bool) -> bool {
+    counts_as_authenticate(nego_token, is_authenticate)
+}
+
 pub type CredsspProcessGenerator<'a> =
     Generator<'a, NetworkRequest, sspi::Result<Vec<u8>>, Result<ServerState, ServerError>>;
 
@@ -350,11 +365,7 @@ impl<'a> CredsspSequence<'a> {
             self.server = *bare_ntlm_server;
         }
 
-        // Like sspi's own parsing, which runs inside the generator, a panic here must not end the process.
-        // A token that panics the parser counts as the AUTHENTICATE: the failure it leads to then gets the answer
-        // that tells the client the least.
-        if std::panic::catch_unwind(|| request.nego_tokens.as_deref().is_some_and(is_ntlm_authenticate)).unwrap_or(true)
-        {
+        if counts_as_authenticate(request.nego_tokens.as_deref(), is_ntlm_authenticate) {
             self.authenticate_received = true;
         }
 
