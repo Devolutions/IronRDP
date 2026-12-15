@@ -811,7 +811,7 @@ A key-up matching a key forwarded before the setting changed is preserved so the
 `KeyboardHookMode` accepts only the public values `0` (local), `1` (remote), and `2` (remote only while full screen); invalid values return `E_INVALIDARG`.
 A low-level hook captures these keys only while the renderer has focus in the foreground window and the policy routes them remotely.
 Losing focus removes the hook and releases held remote keys, so local dialogs retain local Windows-key shortcuts.
-A held key's typematic repeats reach the server as repeated key presses without intermediate releases.
+A held key's typematic repeats, including repeats Windows coalesces into one message, reach the server as repeated key presses without intermediate releases.
 
 #### Keyboard hotkeys and input policy
 
@@ -836,7 +836,7 @@ Screen. `Pause` also toggles full screen while `HotKeyFullScreen` keeps its `VK_
 mstscax turns the Alt replacements off while its low-level keyboard hook sends the real Alt combinations.
 IronRDP's hook captures only Windows keys, so the Alt replacements work in every `KeyboardHookMode`.
 Ctrl+Alt+Home is reserved for the connection bar and precedes the configurable hotkeys, as in mstscax.
-In full screen it focuses the built-in bar or, when `DisplayConnectionBar` is false, raises `OnConnectionBarPullDown` for a host-owned bar.
+In a connected full-screen session it focuses the built-in bar, which stays visible while it has keyboard focus, or, when `DisplayConnectionBar` is false, raises `OnConnectionBarPullDown` for a host-owned bar.
 Home's repeats and release do not reach the server, even after Ctrl or Alt is released; the next fresh Home press is forwarded normally.
 The hotkey properties and `AcceleratorPassthrough` accept any value while disconnected and return
 `E_FAIL` once a connection starts, as in mstscax.

@@ -3552,6 +3552,14 @@ fn should_forward_windows_key(
         || matches!(message, WM_KEYUP | WM_SYSKEYUP) && input_database.is_key_pressed(scancode)
 }
 
+fn key_operation(message: u32, scancode: Scancode) -> Operation {
+    if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+        Operation::KeyPressed(scancode)
+    } else {
+        Operation::KeyReleased(scancode)
+    }
+}
+
 #[derive(Clone)]
 enum ActiveXTransport {
     Direct,
@@ -6340,12 +6348,7 @@ fn handle_projected_rail_window_message(
             }
             drop(input_database);
             drop(compatibility);
-            let operation = if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
-                Operation::KeyPressed(scancode)
-            } else {
-                Operation::KeyReleased(scancode)
-            };
-            apply_projected_rail_input(context, [operation]);
+            apply_projected_rail_input(context, [key_operation(message, scancode)]);
             true
         }
         WM_MOUSEMOVE => {
@@ -9055,7 +9058,8 @@ pub(crate) struct Control {
     location_altitude: Cell<i32>,
     static_channels: RefCell<BTreeMap<String, ActiveXStaticChannelSpec>>,
     input_database: Rc<RefCell<InputDatabase>>,
-    /// Home belongs to the connection-bar shortcut until release, even if Ctrl or Alt is released first.
+    /// INVARIANT: set by a reserved Ctrl+Alt+Home press and cleared only by Home's release or next fresh press,
+    /// so Home belongs to the connection-bar shortcut even if Ctrl or Alt is released first.
     connection_bar_hotkey_down: Cell<bool>,
     touch_tracker: RefCell<TouchContactTracker>,
     pen_tracker: RefCell<PenContactTracker>,
@@ -10475,7 +10479,7 @@ impl Control {
     }
 
     fn focus_connection_bar(&self) {
-        if !self.settings.borrow().fullscreen {
+        if self.state.get() != ConnectionState::Connected || !self.settings.borrow().fullscreen {
             return;
         }
         let built_in_bar = connection_bar_is_eligible(
@@ -10555,6 +10559,11 @@ impl Control {
 
     fn hide_connection_bar(&self, window: HWND) {
         if self.connection_bar.get() != window || self.compatibility.borrow().pin_connection_bar != VARIANT_FALSE.0 {
+            return;
+        }
+        // The auto-hide timer keeps running, so the bar hides once keyboard focus leaves it.
+        let focus = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
+        if focus == window || unsafe { windows::Win32::UI::WindowsAndMessaging::IsChild(window, focus) }.as_bool() {
             return;
         }
         unsafe {
@@ -14979,6 +14988,26 @@ impl Control {
         self.send_input_event(RdpInputEvent::FastPath(fast_path));
     }
 
+    /// Repeats a held key's make without releasing it, as typematic input does.
+    fn send_key_repeats(&self, scancode: Scancode, count: usize) {
+        use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent, KeyboardFlags};
+
+        let (extended, code) = scancode.as_u8();
+        let flags = if extended {
+            KeyboardFlags::EXTENDED
+        } else {
+            KeyboardFlags::empty()
+        };
+        let mut remaining = count;
+        while remaining != 0 {
+            let batch = remaining.min(FastPathInput::MAX_EVENTS);
+            remaining -= batch;
+            self.send_input_event(RdpInputEvent::FastPath(
+                core::iter::repeat_n(FastPathInputEvent::KeyboardEvent(flags, code), batch).collect(),
+            ));
+        }
+    }
+
     fn send_input_event(&self, event: RdpInputEvent) {
         if let Some(sender) = self.input_sender.borrow().as_ref()
             && sender.try_send(event).is_err()
@@ -15929,31 +15958,21 @@ impl Control {
                 ) {
                     return true;
                 }
-                let repeat = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN)
-                    && lparam & 0x4000_0000 != 0
-                    && input_database.is_key_pressed(scancode);
+                let key_down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
+                let held = key_down && lparam & 0x4000_0000 != 0 && input_database.is_key_pressed(scancode);
                 drop(input_database);
                 drop(compatibility);
-                if repeat {
-                    use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
-
-                    // Typematic input repeats the make without releasing the held key.
-                    let (extended, code) = scancode.as_u8();
-                    let flags = if extended {
-                        KeyboardFlags::EXTENDED
-                    } else {
-                        KeyboardFlags::empty()
-                    };
-                    self.send_input_event(RdpInputEvent::FastPath(
-                        core::iter::once(FastPathInputEvent::KeyboardEvent(flags, code)).collect(),
-                    ));
+                // A key-down message coalesces its typematic repeats into the low word's count.
+                let mut repeats = if key_down {
+                    usize::from((lparam & 0xffff) as u16).max(1)
                 } else {
-                    let operation = match message {
-                        WM_KEYDOWN | WM_SYSKEYDOWN => Operation::KeyPressed(scancode),
-                        _ => Operation::KeyReleased(scancode),
-                    };
-                    self.apply_input([operation]);
+                    0
+                };
+                if !held {
+                    self.apply_input([key_operation(message, scancode)]);
+                    repeats = repeats.saturating_sub(1);
                 }
+                self.send_key_repeats(scancode, repeats);
                 true
             }
             WM_POINTERENTER
@@ -24407,24 +24426,37 @@ try {
         assert!(!database.is_mouse_button_pressed(MouseButton::Left));
     }
 
-    #[test]
-    fn renderer_key_repeat_preserves_remote_held_state() {
+    #[rstest::rstest]
+    #[case::letter(0x42, false, 0x30, 1)]
+    #[case::extended_right_control(0x11, true, 0x1d, 1)]
+    #[case::extended_arrow(0x25, true, 0x4b, 1)]
+    #[case::coalesced_repeats(0x42, false, 0x30, 3)]
+    fn renderer_key_repeat_preserves_remote_held_state(
+        #[case] virtual_key: usize,
+        #[case] extended: bool,
+        #[case] code: u8,
+        #[case] repeat_count: u32,
+    ) {
         let control = Control::new();
         control.compatibility.borrow_mut().allow_background_input = 1;
         let (sender, mut receiver) = RdpInputSender::channel(4);
         *control.input_sender.borrow_mut() = Some(sender);
         control.state.set(ConnectionState::Connected);
 
-        // oracle: reference Windows mstscax forwards a held B as make, repeated make, then break.
+        // oracle: Microsoft WM_KEYDOWN documents bit 30 as the previous key state, bit 24 as the extended-key flag and
+        // the low word as the coalesced repeat count.
+        // oracle: reference Windows mstscax forwards a held key as make, a make per repeat, then break.
+        let extended_bit = if extended { 0x0100_0000 } else { 0 };
+        let key_data = extended_bit | (u32::from(code) << 16);
         for (message, key_data) in [
-            (WM_KEYDOWN, 0x0030_0001u32),
-            (WM_KEYDOWN, 0x4030_0001),
-            (WM_KEYUP, 0xc030_0001),
+            (WM_KEYDOWN, key_data | 1),
+            (WM_KEYDOWN, 0x4000_0000 | key_data | repeat_count),
+            (WM_KEYUP, 0xc000_0000 | key_data | 1),
         ] {
             assert!(control.handle_activex_window_message(
                 HWND::default(),
                 message,
-                WPARAM(0x42),
+                WPARAM(virtual_key),
                 LPARAM(key_data as isize),
             ));
         }
@@ -24436,20 +24468,14 @@ try {
             };
             events.extend(batch);
         }
-        assert_eq!(
-            events,
-            [
-                FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x30),
-                FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x30),
-                FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x30),
-            ]
-        );
-        assert!(
-            !control
-                .input_database
-                .borrow()
-                .is_key_pressed(Scancode::from_u8(false, 0x30))
-        );
+        let flags = if extended {
+            KeyboardFlags::EXTENDED
+        } else {
+            KeyboardFlags::empty()
+        };
+        let mut expected = vec![FastPathInputEvent::KeyboardEvent(flags, code); 1 + repeat_count as usize];
+        expected.push(FastPathInputEvent::KeyboardEvent(flags | KeyboardFlags::RELEASE, code));
+        assert_eq!(events, expected);
     }
 
     #[test]

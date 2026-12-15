@@ -84,11 +84,14 @@ pub(super) fn release_windows_key_hook(window: HWND) {
         let Some((hook, target, module)) = slot.get().filter(|(_, target, _)| *target == window) else {
             return;
         };
-        slot.set(None);
         match unsafe { UnhookWindowsHookEx(hook) } {
-            Ok(()) => com::release_module_reference(module),
+            Ok(()) => {
+                slot.set(None);
+                com::release_module_reference(module);
+            }
             Err(error) => {
-                // UNTESTED: failed unhooking retains the module so a pending callback cannot enter unloaded code.
+                // UNTESTED: a failed unhook keeps the hook tracked, with its module reference, so a later focus change
+                // retries the removal and a pending callback cannot enter unloaded code.
                 // Check callback and module lifetimes before changing this failure path.
                 tracing::error!(?error, ?target, "Unable to remove the ActiveX Windows-key hook");
             }
@@ -96,6 +99,9 @@ pub(super) fn release_windows_key_hook(window: HWND) {
     });
 }
 
+// UNTESTED: the hook acts only for its focused renderer in the foreground window, and WM_SETFOCUS, WM_KILLFOCUS and
+// WM_NCDESTROY install and remove it. Tests cannot install a system-wide low-level hook without a message pump, so
+// check focus changes, foreground switches and renderer destruction on Windows when changing this gate.
 unsafe extern "system" fn windows_key_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if 0 <= code && lparam.0 != 0 {
         let target = WINDOWS_KEY_HOOK.with(|slot| slot.get().map(|(_, window, _)| window));
@@ -134,12 +140,12 @@ fn forward_hooked_windows_key(control: &Control, message: u32, virtual_key: u32)
     {
         return false;
     }
-    let operation = if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
-        Operation::KeyPressed(scancode)
-    } else {
-        Operation::KeyReleased(scancode)
-    };
-    control.apply_input([operation]);
+    let key_down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
+    // A release without a forwarded press belongs to the local system and the other hooks.
+    if !key_down && !control.input_database.borrow().is_key_pressed(scancode) {
+        return false;
+    }
+    control.apply_input([key_operation(message, scancode)]);
     true
 }
 
@@ -1379,7 +1385,25 @@ mod tests {
         ));
     }
 
-    // oracle: mutant losing Windows-key make/break events or their extended scancodes at the hook boundary.
+    fn windows_key_control(
+        state: ConnectionState,
+        enabled: bool,
+        mode: i32,
+        fullscreen: bool,
+    ) -> (Control, mpsc::Receiver<RdpInputEvent>) {
+        let control = Control::new();
+        control.state.set(state);
+        control.settings.borrow_mut().fullscreen = fullscreen;
+        {
+            let mut compatibility = control.compatibility.borrow_mut();
+            compatibility.enable_windows_key = enabled;
+            compatibility.keyboard_hook_mode = mode;
+        }
+        let (sender, receiver) = RdpInputSender::channel(8);
+        *control.input_sender.borrow_mut() = Some(sender);
+        (control, receiver)
+    }
+
     #[rstest::rstest]
     #[case::left_windowed(1, false, VK_LWIN, 0x5b, WM_KEYDOWN, WM_KEYUP)]
     #[case::right_windowed(1, false, VK_RWIN, 0x5c, WM_KEYDOWN, WM_KEYUP)]
@@ -1393,16 +1417,9 @@ mod tests {
         #[case] down: u32,
         #[case] up: u32,
     ) {
-        let control = Control::new();
-        control.state.set(ConnectionState::Connected);
-        control.settings.borrow_mut().fullscreen = fullscreen;
-        {
-            let mut compatibility = control.compatibility.borrow_mut();
-            compatibility.enable_windows_key = true;
-            compatibility.keyboard_hook_mode = mode;
-        }
-        let (sender, mut receiver) = RdpInputSender::channel(8);
-        *control.input_sender.borrow_mut() = Some(sender);
+        // oracle: spec MS-RDPBCGR 2.2.8.1.2.2.1 fast-path keyboard flags; the Windows keys are extended scancodes 0x5B and 0x5C.
+        // oracle: reference mstscax KeyboardHookMode 1 routes Windows keys remotely, and 2 does so in full screen.
+        let (control, mut receiver) = windows_key_control(ConnectionState::Connected, true, mode, fullscreen);
 
         for (message, flags) in [
             (down, KeyboardFlags::EXTENDED),
@@ -1418,7 +1435,6 @@ mod tests {
         assert!(receiver.try_recv().is_err());
     }
 
-    // oracle: mutant consuming Windows keys despite a local-routing or disabled policy.
     #[rstest::rstest]
     #[case::local_windowed(true, 0, false)]
     #[case::local_fullscreen(true, 0, true)]
@@ -1431,16 +1447,8 @@ mod tests {
         #[case] mode: i32,
         #[case] fullscreen: bool,
     ) {
-        let control = Control::new();
-        control.state.set(ConnectionState::Connected);
-        control.settings.borrow_mut().fullscreen = fullscreen;
-        {
-            let mut compatibility = control.compatibility.borrow_mut();
-            compatibility.enable_windows_key = enabled;
-            compatibility.keyboard_hook_mode = mode;
-        }
-        let (sender, mut receiver) = RdpInputSender::channel(8);
-        *control.input_sender.borrow_mut() = Some(sender);
+        // oracle: reference mstscax EnableWindowsKey and KeyboardHookMode keep Windows keys local unless both route them remotely.
+        let (control, mut receiver) = windows_key_control(ConnectionState::Connected, enabled, mode, fullscreen);
 
         for virtual_key in [VK_LWIN, VK_RWIN] {
             for message in [WM_KEYDOWN, WM_SYSKEYDOWN, WM_KEYUP, WM_SYSKEYUP] {
@@ -1450,42 +1458,26 @@ mod tests {
         assert!(receiver.try_recv().is_err());
     }
 
-    // oracle: mutant consuming non-Windows keys or character messages in the Windows-key hook.
     #[rstest::rstest]
     #[case::control_key(WM_KEYDOWN, VK_CONTROL)]
     #[case::alt_home(WM_SYSKEYDOWN, VK_HOME)]
     #[case::character(WM_CHAR, VK_LWIN)]
     #[case::system_character(WM_SYSCHAR, VK_RWIN)]
     fn hooked_windows_keys_ignore_other_keys_and_messages(#[case] message: u32, #[case] virtual_key: VIRTUAL_KEY) {
-        let control = Control::new();
-        control.state.set(ConnectionState::Connected);
-        {
-            let mut compatibility = control.compatibility.borrow_mut();
-            compatibility.enable_windows_key = true;
-            compatibility.keyboard_hook_mode = 1;
-        }
-        let (sender, mut receiver) = RdpInputSender::channel(8);
-        *control.input_sender.borrow_mut() = Some(sender);
+        // oracle: reference mstscax KeyboardHookMode applies to the Windows keys only, as the README documents.
+        let (control, mut receiver) = windows_key_control(ConnectionState::Connected, true, 1, false);
 
         assert!(!forward_hooked_windows_key(&control, message, u32::from(virtual_key.0)));
         assert!(receiver.try_recv().is_err());
     }
 
-    // oracle: mutant forwarding Windows keys before connection or after teardown starts.
     #[rstest::rstest]
     #[case::disconnected(ConnectionState::Disconnected)]
     #[case::connecting(ConnectionState::Connecting)]
     #[case::stopping(ConnectionState::Stopping)]
     fn hooked_windows_keys_require_connected_session(#[case] state: ConnectionState) {
-        let control = Control::new();
-        control.state.set(state);
-        {
-            let mut compatibility = control.compatibility.borrow_mut();
-            compatibility.enable_windows_key = true;
-            compatibility.keyboard_hook_mode = 1;
-        }
-        let (sender, mut receiver) = RdpInputSender::channel(8);
-        *control.input_sender.borrow_mut() = Some(sender);
+        // oracle: spec MS-RDPBCGR 1.3.1.1 input PDUs are exchanged only after connection finalization.
+        let (control, mut receiver) = windows_key_control(state, true, 1, false);
 
         for virtual_key in [VK_LWIN, VK_RWIN] {
             for message in [WM_KEYDOWN, WM_SYSKEYDOWN, WM_KEYUP, WM_SYSKEYUP] {
@@ -1495,7 +1487,21 @@ mod tests {
         assert!(receiver.try_recv().is_err());
     }
 
-    // oracle: mutant losing or duplicating a forwarded Windows-key release after a policy change.
+    #[rstest::rstest]
+    #[case::left(VK_LWIN, WM_KEYUP)]
+    #[case::right(VK_RWIN, WM_SYSKEYUP)]
+    fn hooked_windows_keys_pass_through_releases_without_a_forwarded_press(
+        #[case] virtual_key: VIRTUAL_KEY,
+        #[case] up: u32,
+    ) {
+        // oracle: Microsoft LowLevelKeyboardProc documents that a nonzero return withholds the event from the system
+        // and the rest of the hook chain, which would leave a local press without its release.
+        let (control, mut receiver) = windows_key_control(ConnectionState::Connected, true, 1, false);
+
+        assert!(!forward_hooked_windows_key(&control, up, u32::from(virtual_key.0)));
+        assert!(receiver.try_recv().is_err());
+    }
+
     #[rstest::rstest]
     #[case::disable_left(VK_LWIN, 0x5b, false, 2, true, WM_KEYUP)]
     #[case::disable_right(VK_RWIN, 0x5c, false, 2, true, WM_SYSKEYUP)]
@@ -1511,16 +1517,8 @@ mod tests {
         #[case] fullscreen: bool,
         #[case] up: u32,
     ) {
-        let control = Control::new();
-        control.state.set(ConnectionState::Connected);
-        control.settings.borrow_mut().fullscreen = true;
-        {
-            let mut compatibility = control.compatibility.borrow_mut();
-            compatibility.enable_windows_key = true;
-            compatibility.keyboard_hook_mode = 2;
-        }
-        let (sender, mut receiver) = RdpInputSender::channel(8);
-        *control.input_sender.borrow_mut() = Some(sender);
+        // oracle: spec MS-RDPBCGR 2.2.8.1.2.2.1 a forwarded make needs its break, or the server keeps the key down.
+        let (control, mut receiver) = windows_key_control(ConnectionState::Connected, true, 2, true);
 
         assert!(forward_hooked_windows_key(
             &control,
@@ -1551,19 +1549,11 @@ mod tests {
         assert!(receiver.try_recv().is_err());
     }
 
-    // oracle: mutant leaving hooked Windows keys pressed when the renderer loses focus.
     #[test]
     fn hooked_windows_keys_release_on_focus_loss_without_a_hook() {
+        // oracle: spec MS-RDPBCGR 2.2.8.1.2.2.1 held makes need breaks once the client stops tracking the keyboard.
         assert!(WINDOWS_KEY_HOOK.with(|slot| slot.get().is_none()));
-        let control = Control::new();
-        control.state.set(ConnectionState::Connected);
-        {
-            let mut compatibility = control.compatibility.borrow_mut();
-            compatibility.enable_windows_key = true;
-            compatibility.keyboard_hook_mode = 1;
-        }
-        let (sender, mut receiver) = RdpInputSender::channel(8);
-        *control.input_sender.borrow_mut() = Some(sender);
+        let (control, mut receiver) = windows_key_control(ConnectionState::Connected, true, 1, false);
 
         for (virtual_key, code) in [(VK_LWIN, 0x5b), (VK_RWIN, 0x5c)] {
             assert!(forward_hooked_windows_key(
@@ -2848,6 +2838,7 @@ mod tests {
         ThreadKeyboardState::modifiers(true, true);
         let control = Control::new();
         control.set_fullscreen(true).expect("enter fullscreen");
+        control.state.set(ConnectionState::Connected);
         control.compatibility.borrow_mut().display_connection_bar = VARIANT_FALSE.0;
         control.compatibility.borrow_mut().allow_background_input = 1;
         let seen = record_hotkey_events(&control);
@@ -2875,6 +2866,7 @@ mod tests {
         let _keyboard = ThreadKeyboardState::new();
         let control = Control::new();
         control.set_fullscreen(true).expect("enter fullscreen");
+        control.state.set(ConnectionState::Connected);
         control.compatibility.borrow_mut().display_connection_bar = VARIANT_FALSE.0;
         let seen = record_hotkey_events(&control);
         let (sender, mut receiver) = RdpInputSender::channel(8);
@@ -2969,12 +2961,32 @@ mod tests {
     }
 
     #[test]
+    fn connection_bar_hotkey_raises_no_host_event_without_a_connection() {
+        // oracle: reference mstscax.dll 10.0.26100.8875 shows the connection bar only for a connected full-screen session.
+        let _keyboard = ThreadKeyboardState::new();
+        ThreadKeyboardState::modifiers(true, true);
+        let control = Control::new();
+        control.set_fullscreen(true).expect("enter fullscreen");
+        control.compatibility.borrow_mut().display_connection_bar = VARIANT_FALSE.0;
+        let seen = record_hotkey_events(&control);
+        let (sender, mut receiver) = RdpInputSender::channel(8);
+        *control.input_sender.borrow_mut() = Some(sender);
+
+        key_message(&control, WM_KEYDOWN, VK_HOME, 0x0147_0001);
+        key_message(&control, WM_KEYUP, VK_HOME, 0xc147_0001);
+
+        assert!(seen.lock().expect("hotkey events").is_empty());
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
     fn connection_bar_hotkey_precedes_configured_shortcuts_without_the_extended_key_flag() {
         // oracle: reference mstscax.dll 10.0.26100.8875 CTSInput reserves VK_HOME before configurable hotkeys.
         let _keyboard = ThreadKeyboardState::new();
         ThreadKeyboardState::modifiers(true, true);
         let control = Control::new();
         control.set_fullscreen(true).expect("enter fullscreen");
+        control.state.set(ConnectionState::Connected);
         {
             let mut compatibility = control.compatibility.borrow_mut();
             compatibility.display_connection_bar = VARIANT_FALSE.0;
@@ -3011,6 +3023,7 @@ mod tests {
         ThreadKeyboardState::modifiers(true, true);
         let control = Control::new();
         control.set_fullscreen(true).expect("enter fullscreen");
+        control.state.set(ConnectionState::Connected);
         control.compatibility.borrow_mut().display_connection_bar = VARIANT_FALSE.0;
         let seen = record_hotkey_events(&control);
         let (sender, mut receiver) = RdpInputSender::channel(8);
@@ -3069,6 +3082,7 @@ mod tests {
         assert_eq!(*seen.lock().expect("hotkey events"), [(8, Vec::new())]);
 
         control.set_fullscreen(true).expect("host confirms fullscreen");
+        control.state.set(ConnectionState::Connected);
         seen.lock().expect("hotkey events").clear();
         key_message(&control, WM_KEYDOWN, VK_HOME, 0x0147_0001);
         key_message(&control, WM_KEYDOWN, VK_CANCEL, 0x0146_0001);
