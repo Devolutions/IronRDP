@@ -159,6 +159,7 @@ pub struct Acceptor {
     multitransport_flags: Option<gcc::MultiTransportFlags>,
     early_capability_flags: gcc::ClientEarlyCapabilityFlags,
     client_monitors: Vec<gcc::Monitor>,
+    client_desktop_size: DesktopSize,
     routing_token: Option<String>,
     client_cluster_data: Option<gcc::ClientClusterData>,
     password_cookie: Option<PasswordCookie>,
@@ -477,6 +478,15 @@ pub struct AcceptorResult {
     /// server's session and still lists one monitor spanning the desktop size,
     /// whatever the server presents.
     pub client_monitors: Vec<gcc::Monitor>,
+    /// The desktop size the client asked for in its GCC Client Core Data ([Client Core Data (TS_UD_CS_CORE),
+    /// section 2.2.1.3.2], `desktopWidth` and `desktopHeight`), as sent and neither clamped nor checked against the
+    /// protocol's range.
+    ///
+    /// It is a request.
+    /// The session's size is the one the server announces, and some clients echo that size in their Confirm Active.
+    ///
+    /// [Client Core Data (TS_UD_CS_CORE), section 2.2.1.3.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/00f1da4a-ee9c-421a-852f-c19f92343d73
+    pub client_desktop_size: DesktopSize,
     /// Multitransport (MS-RDPEMT) capability flags announced by the client in
     /// its GCC `MultiTransportChannelData` block (section 2.2.1.3.8).
     ///
@@ -573,6 +583,7 @@ impl Acceptor {
             multitransport_flags: None,
             early_capability_flags: gcc::ClientEarlyCapabilityFlags::empty(),
             client_monitors: Vec::new(),
+            client_desktop_size: DesktopSize { width: 0, height: 0 },
             routing_token: None,
             client_cluster_data: None,
             password_cookie: None,
@@ -901,6 +912,7 @@ impl Acceptor {
             multitransport_flags: consumed.multitransport_flags,
             early_capability_flags: consumed.early_capability_flags,
             client_monitors: consumed.client_monitors,
+            client_desktop_size: consumed.client_desktop_size,
             routing_token: consumed.routing_token,
             client_cluster_data: consumed.client_cluster_data,
             password_cookie: consumed.password_cookie,
@@ -1206,6 +1218,7 @@ impl Acceptor {
                 multitransport_response_success: self.received_multitransport_response,
                 client_early_capability_flags: self.early_capability_flags,
                 client_monitors: self.client_monitors.clone(),
+                client_desktop_size: self.client_desktop_size,
                 reactivation: self.reactivation,
                 credentials: self.credentials_for_result(),
                 auto_reconnect: self.received_auto_reconnect.take(),
@@ -1523,6 +1536,10 @@ impl Sequence for Acceptor {
                 self.early_capability_flags = early_capability.unwrap_or(gcc::ClientEarlyCapabilityFlags::empty());
                 let client_wants_message_channel = gcc_blocks.message_channel.is_some();
                 self.client_monitors = gcc_blocks.monitor.map_or_else(Vec::new, |data| data.monitors);
+                self.client_desktop_size = DesktopSize {
+                    width: gcc_blocks.core.desktop_width,
+                    height: gcc_blocks.core.desktop_height,
+                };
                 self.client_cluster_data.clone_from(&gcc_blocks.cluster);
                 self.client_name.clone_from(&gcc_blocks.core.client_name);
                 self.client_version = gcc_blocks.core.version;

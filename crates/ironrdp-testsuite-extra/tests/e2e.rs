@@ -9357,6 +9357,32 @@ async fn connection_info_reports_the_client_alternate_shell_and_work_dir() {
     assert_eq!(info.work_dir, "/Users/shared");
 }
 
+// oracle: spec MS-RDPBCGR §2.2.1.3.2 (desktopWidth, desktopHeight) and §2.2.7.1.2 (preferredBitsPerPixel)
+// oracle: mutant RdpServer reporting its own desktop size or Bitmap Capability Set as the client's
+#[tokio::test]
+async fn connection_info_reports_the_desktop_size_the_client_asked_for() {
+    // Never the size the server serves.
+    let asked = (DESKTOP_WIDTH + 576, DESKTOP_HEIGHT + 132);
+    let info = Box::pin(connection_info_reported_for(move |config| {
+        config.desktop_size.width = asked.0;
+        config.desktop_size.height = asked.1;
+        // The server's own Bitmap Capability Set says 32.
+        config.bitmap = Some(connector::BitmapConfig {
+            lossy_compression: false,
+            color_depth: 16,
+            codecs: pdu::rdp::capability_sets::client_codecs_capabilities(&[]).expect("codecs"),
+            drawing_orders: false,
+        });
+    }))
+    .await;
+
+    assert_eq!((info.client_desktop_size.width, info.client_desktop_size.height), asked);
+    let bitmap = info
+        .client_bitmap_capabilities
+        .expect("the client sends a Bitmap Capability Set");
+    assert_eq!(bitmap.pref_bits_per_pix, 16);
+}
+
 // oracle: spec MS-RDPBCGR §2.2.1.3.2 (a desktopScaleFactor in 100..=500 with a deviceScaleFactor of 100/140/180 is reported)
 #[tokio::test]
 async fn connection_info_reports_the_client_scale_factors() {
@@ -9388,6 +9414,11 @@ fn connection_info_new_defaults_client_session_fields() {
     assert_eq!(info.client_version, gcc::RdpVersion(0));
     assert_eq!(info.client_build, 0);
     assert!(info.client_general_capabilities.is_none());
+    assert!(info.client_bitmap_capabilities.is_none());
+    assert_eq!(
+        (info.client_desktop_size.width, info.client_desktop_size.height),
+        (0, 0)
+    );
     assert_eq!(info.keyboard_subtype, 0);
     assert_eq!(info.keyboard_functional_keys_count, 0);
     assert_eq!(info.performance_flags, PerformanceFlags::empty());

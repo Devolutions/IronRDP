@@ -1195,6 +1195,29 @@ fn a_client_without_monitor_data_announces_no_monitors() {
     assert!(client_monitors_after_accepting(None).is_empty());
 }
 
+/// The size the client asked for in its Client Core Data reaches the result as sent, although the acceptor announces
+/// its own, and a reactivation keeps it.
+// oracle: spec MS-RDPBCGR §2.2.1.3.2 (desktopWidth, desktopHeight)
+#[test]
+fn the_requested_desktop_size_is_kept_beside_the_servers() {
+    let requested = DesktopSize {
+        width: 1170,
+        height: 2532,
+    };
+    let mut client_blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
+    client_blocks.network = None;
+    client_blocks.core.desktop_width = requested.width;
+    client_blocks.core.desktop_height = requested.height;
+
+    let (acceptor, result, user_channel_id, io_channel_id) = accepted(client_blocks, &CLIENT_INFO_PDU_BUFFER);
+    assert_eq!(result.client_desktop_size, requested);
+
+    let mut acceptor =
+        Acceptor::new_deactivation_reactivation(acceptor, DESKTOP_SIZE).expect("rebuild the acceptor for reactivation");
+    let reactivated = result_after_activation(&mut acceptor, user_channel_id, io_channel_id);
+    assert_eq!(reactivated.client_desktop_size, requested);
+}
+
 fn complete_activation(acceptor: &mut Acceptor, user_channel_id: u16, io_channel_id: u16) {
     let confirm = encode_send_data_request(user_channel_id, io_channel_id, &CLIENT_DEMAND_ACTIVE_PDU_BUFFER);
     acceptor.step(&confirm, None, &mut WriteBuf::new()).unwrap();

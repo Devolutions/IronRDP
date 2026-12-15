@@ -270,6 +270,13 @@ pub struct ConnectionInfo {
     /// client sent none. Like the fields above, informational: a client can
     /// claim any platform.
     pub client_general_capabilities: Option<rdp::capability_sets::General>,
+    /// The client's [Bitmap Capability Set (TS_BITMAP_CAPABILITYSET), section 2.2.7.1.2].
+    /// Its `desktop_resize_flag` says whether the client supports a resize by the Deactivation-Reactivation Sequence.
+    /// Its `desktop_width` and `desktop_height` are the session's size, which a client may take from the server.
+    /// [`Self::client_desktop_size`] is the size the client asked for.
+    ///
+    /// [Bitmap Capability Set (TS_BITMAP_CAPABILITYSET), section 2.2.7.1.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/76670547-e35c-4b95-a242-5729a21b83f6
+    pub client_bitmap_capabilities: Option<rdp::capability_sets::Bitmap>,
     /// See [`ironrdp_acceptor::AcceptorResult::keyboard_layout`].
     pub keyboard_layout: u32,
     /// See [`ironrdp_acceptor::AcceptorResult::keyboard_type`].
@@ -296,6 +303,10 @@ pub struct ConnectionInfo {
     /// empty when the client sent none. It doesn't change the Monitor Layout PDU
     /// the acceptor sends, which still describes one monitor.
     pub client_monitors: Vec<ironrdp_pdu::gcc::Monitor>,
+    /// See [`ironrdp_acceptor::AcceptorResult::client_desktop_size`].
+    /// It doesn't size the session, which [`RdpServerDisplay`] does, along with
+    /// `RdpServerBuilder::with_honor_client_desktop_size`.
+    pub client_desktop_size: DesktopSize,
     /// See [`ironrdp_acceptor::AcceptorResult::routing_token`].
     pub routing_token: Option<String>,
     /// The session the client asked to reconnect to in its GCC Client Cluster Data (MS-RDPBCGR 2.2.1.3.5), as a
@@ -335,6 +346,7 @@ impl ConnectionInfo {
             client_version: ironrdp_pdu::gcc::RdpVersion(0),
             client_build: 0,
             client_general_capabilities: None,
+            client_bitmap_capabilities: None,
             keyboard_layout,
             keyboard_type,
             keyboard_subtype: 0,
@@ -346,6 +358,7 @@ impl ConnectionInfo {
             timezone_info: None,
             auto_reconnect: false,
             client_monitors: Vec::new(),
+            client_desktop_size: DesktopSize { width: 0, height: 0 },
             routing_token: None,
             redirected_session_id: None,
             password_cookie: None,
@@ -6065,12 +6078,17 @@ impl RdpServer {
                 CapabilitySet::General(general) => Some(general.clone()),
                 _ => None,
             });
+            let client_bitmap_capabilities = result.capabilities.iter().find_map(|cap| match cap {
+                CapabilitySet::Bitmap(bitmap) => Some(bitmap.clone()),
+                _ => None,
+            });
             with_connection_handler(self.connection_handler.as_ref(), |h| {
                 h.on_connection_info(&ConnectionInfo {
                     client_name: result.client_name.clone(),
                     client_version: result.client_version,
                     client_build: result.client_build,
                     client_general_capabilities,
+                    client_bitmap_capabilities,
                     keyboard_layout: result.keyboard_layout,
                     keyboard_type: result.keyboard_type,
                     keyboard_subtype: result.keyboard_subtype,
@@ -6082,6 +6100,7 @@ impl RdpServer {
                     timezone_info: result.timezone_info.clone(),
                     auto_reconnect: is_auto_reconnect,
                     client_monitors: result.client_monitors.clone(),
+                    client_desktop_size: result.client_desktop_size,
                     routing_token: result.routing_token.clone(),
                     redirected_session_id: result
                         .client_cluster_data
