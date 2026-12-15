@@ -2554,6 +2554,31 @@ mod tests {
         assert_eq!(&update.data[20..], &data[16..24]);
     }
 
+    // oracle: mutant using the translated right edge or the surface width as the packed row length.
+    #[test]
+    fn a_translated_snapshot_packs_adjacent_rows_before_the_next_write() {
+        let mut c = Compositor::default();
+        c.reset(10, 6);
+        c.create_surface(1, 7, 5, PixelFormat::XRgb);
+        c.map_surface(1, 1, 2);
+        c.end_frame();
+        let _ = c.drain_output();
+
+        let data = [[1; 4], [2; 4], [3; 4], [4; 4], [5; 4], [6; 4]];
+        let region = rect(1, 1, 4, 3);
+        c.apply_bitmap(1, &region, data.as_flattened());
+        c.end_frame();
+        c.apply_bitmap(1, &region, &[9; 24]);
+
+        let mut views = c.drain_output_views();
+        let snapshot = views.next().unwrap();
+        assert_eq!(snapshot.region, rect(2, 3, 5, 5));
+        assert_eq!(snapshot.stride, 12);
+        assert!(matches!(snapshot.data, Cow::Owned(_)));
+        assert_eq!(snapshot.data.as_ref(), data.as_flattened());
+        assert!(views.next().is_none());
+    }
+
     // oracle: mutant reading frame one from frame two's modified or remapped canvas.
     #[test]
     fn an_unfinished_frame_cannot_change_committed_pixels_or_their_mapping() {
