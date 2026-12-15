@@ -15,9 +15,12 @@ const GLYPH_CACHE_WRAP: u16 = 4_000;
 
 use ironrdp_core::{DecodeResult, ReadCursor, invalid_field_err};
 use ironrdp_pdu::codecs::clearcodec::{
-    ClearCodecBitmapStream, CompositePayload, FLAG_GLYPH_INDEX, RgbRunSegment, SubcodecId, VBar, decode_bands_layer,
-    decode_residual_layer, decode_subcodec_layer, encode_residual_layer,
+    ClearCodecBitmapStream, CompositePayload, FLAG_GLYPH_INDEX, MAX_BAND_HEIGHT, RgbRunSegment, SubcodecId, VBar,
+    decode_bands_layer, decode_residual_layer, decode_subcodec_layer, encode_residual_layer,
 };
+
+const BGR_BYTES: usize = 3;
+const BGRA_BYTES: usize = 4;
 
 /// ClearCodec decoder maintaining persistent cache state across frames.
 pub struct ClearCodecDecoder {
@@ -41,9 +44,9 @@ impl ClearCodecDecoder {
     ///
     /// **Alpha contract:** ClearCodec is lossless on the three color channels
     /// (B, G, R) per MS-RDPEGFX 2.2.4.1. The wire format does not transmit
-    /// alpha; this decoder fills the alpha byte of every output pixel with
-    /// `0xFF` unconditionally. Callers that need to preserve alpha across the
-    /// network must transport it separately.
+    /// alpha. Every painted pixel is opaque. Pixels untouched by all layers
+    /// remain zero-initialized. Callers that need to preserve alpha across
+    /// the network must transport it separately.
     pub fn decode(&mut self, data: &[u8], width: u16, height: u16) -> DecodeResult<Vec<u8>> {
         let mut src = ReadCursor::new(data);
         let stream = ClearCodecBitmapStream::decode(&mut src)?;
@@ -149,7 +152,7 @@ impl ClearCodecDecoder {
         composite: &CompositePayload<'_>,
         output: &mut [u8],
         width: u16,
-        _height: u16,
+        height: u16,
     ) -> DecodeResult<()> {
         let w = usize::from(width);
 
@@ -182,33 +185,27 @@ impl ClearCodecDecoder {
             }
         }
 
-        // Layer 2: Bands (V-bar cached columns) - composite on top
-        if !composite.bands_data.is_empty() {
-            let bands = decode_bands_layer(composite.bands_data)?;
-            for band in &bands {
-                let band_height = band.y_end - band.y_start + 1;
-                for (col_offset, vbar) in band.vbars.iter().enumerate() {
-                    let x = usize::from(band.x_start) + col_offset;
-                    if x >= w {
-                        continue;
-                    }
+        // Layer 2: Bands (V-bar cached columns) - composite on top.
+        for band in decode_bands_layer(composite.bands_data)? {
+            let band_height = band.y_end - band.y_start + 1;
+            let background = [band.blue_bkg, band.green_bkg, band.red_bkg];
+            let rows = usize::from(band_height.min(height.saturating_sub(band.y_start)));
+            for (col_offset, vbar) in band.vbars.iter().enumerate() {
+                // Cache cursors track the wire sequence, including clipped columns.
+                let column = self.resolve_vbar(vbar, band_height, background)?;
+                let x = usize::from(band.x_start) + col_offset;
+                if w <= x || rows == 0 {
+                    continue;
+                }
 
-                    let full_vbar =
-                        self.resolve_vbar(vbar, band_height, band.blue_bkg, band.green_bkg, band.red_bkg)?;
-
-                    // Blit the full V-bar column into the output
-                    let pixel_rows = full_vbar.pixels.len() / 3;
-                    for row in 0..pixel_rows {
-                        let y = usize::from(band.y_start) + row;
-                        let dst_offset = (y * w + x) * 4;
-                        let src_offset = row * 3;
-                        if dst_offset + 3 < output.len() && src_offset + 2 < full_vbar.pixels.len() {
-                            output[dst_offset] = full_vbar.pixels[src_offset];
-                            output[dst_offset + 1] = full_vbar.pixels[src_offset + 1];
-                            output[dst_offset + 2] = full_vbar.pixels[src_offset + 2];
-                            output[dst_offset + 3] = 0xFF;
-                        }
-                    }
+                let first = usize::from(band.y_start) * w + x;
+                for (dst, bgr) in output[first * BGRA_BYTES..]
+                    .chunks_exact_mut(BGRA_BYTES)
+                    .step_by(w)
+                    .take(rows)
+                    .zip(column.chunks_exact(BGR_BYTES))
+                {
+                    dst.copy_from_slice(&[bgr[0], bgr[1], bgr[2], 0xFF]);
                 }
             }
         }
@@ -224,58 +221,34 @@ impl ClearCodecDecoder {
         Ok(())
     }
 
-    fn resolve_vbar(
-        &mut self,
-        vbar: &VBar<'_>,
-        band_height: u16,
-        bg_blue: u8,
-        bg_green: u8,
-        bg_red: u8,
-    ) -> DecodeResult<FullVBar> {
-        // A server can refer to a cache entry this decoder never stored, and FreeRDP's clear.c keeps decoding.
-        // It reads an empty full V-bar entry as a zero-filled column of the band height.
-        // It reads an empty short V-bar entry as zero pixels, so the rebuilt column is the band background.
-        match vbar {
-            VBar::CacheHit { index } => Ok(self.vbar_cache.get_vbar(*index).cloned().unwrap_or_else(|| FullVBar {
-                pixels: vec![0; usize::from(band_height) * 3],
-            })),
-            VBar::ShortCacheHit { index, y_on } => {
-                let (pixel_count, pixels) = match self.vbar_cache.get_short_vbar(*index) {
-                    Some(cached_short) => (cached_short.pixel_count, cached_short.pixels.clone()),
-                    None => (0, Vec::new()),
-                };
-                // MS-RDPEGFX 2.2.4.1.1.2.1.1.2: the short V-bar must fit in the band below yOn.
-                if usize::from(band_height) < usize::from(*y_on) + usize::from(pixel_count) {
-                    return Err(invalid_field_err!(
-                        "shortVBarYOn",
-                        "y_on + pixel_count exceeds band height"
-                    ));
-                }
-                // Create a modified short vbar with the y_on from this reference
-                let modified = ShortVBar {
-                    y_on: *y_on,
-                    pixel_count,
-                    pixels,
-                };
-                let full = VBarCache::reconstruct_full_vbar(&modified, band_height, bg_blue, bg_green, bg_red);
-                // Store reconstructed full V-bar in cache
-                self.vbar_cache.store_vbar(full.clone());
-                Ok(full)
+    fn resolve_vbar(&mut self, vbar: &VBar<'_>, band_height: u16, background: [u8; 3]) -> DecodeResult<&[u8]> {
+        let (index, y_on) = match vbar {
+            VBar::CacheHit { index } => {
+                // Match FreeRDP's zero-filled column for an empty full cache slot.
+                #[expect(clippy::as_conversions, reason = "u16 fits in usize and From is not const")]
+                const BLACK: &[u8] = &[0; MAX_BAND_HEIGHT as usize * BGR_BYTES];
+                return Ok(self.vbar_cache.full_column(*index, band_height).unwrap_or(BLACK));
             }
+            VBar::ShortCacheHit { index, y_on } => (*index, *y_on),
             VBar::ShortCacheMiss(miss) => {
-                let short = ShortVBar {
-                    y_on: miss.y_on,
-                    pixel_count: miss.y_off_delta,
-                    pixels: miss.pixel_data.to_vec(),
-                };
-                // Store in short V-bar cache
-                self.vbar_cache.store_short_vbar(short.clone());
-                // Reconstruct and store full V-bar
-                let full = VBarCache::reconstruct_full_vbar(&short, band_height, bg_blue, bg_green, bg_red);
-                self.vbar_cache.store_vbar(full.clone());
-                Ok(full)
+                let index = self
+                    .vbar_cache
+                    .store_short_column(miss.y_on, miss.y_off_delta, miss.pixel_data);
+                (index, miss.y_on)
             }
+        };
+        // An empty short slot is a background-only column. The reference
+        // supplies a fresh yOn, independent of the position used on insertion.
+        let len = self.vbar_cache.get_short_vbar(index).map_or(0, |bar| bar.pixel_count);
+        if band_height < u16::from(y_on) + u16::from(len) {
+            return Err(invalid_field_err!(
+                "shortVBarYOn",
+                "y_on + pixel_count exceeds band height"
+            ));
         }
+        Ok(self
+            .vbar_cache
+            .expand_short_column(index, y_on, band_height, background))
     }
 
     fn decode_subcodec_region(
