@@ -26,7 +26,8 @@ TASKS:
                           Prevent removal of protected Cargo test settings
   check tests [--no-run] [--group <GROUP>]
                           Compile tests without running them, or run all tests / one group
-                          (GROUP: base | feature-variants | package-variants | testsuite-variants)
+                          (GROUP: base | workspace | activex | feature-variants | package-variants | testsuite-variants)
+                          base runs the workspace without ActiveX, then ActiveX separately
                           feature-variants runs both package-variants and testsuite-variants
   check typos             Check for typos in the codebase
   check features          Run every feature-matrix case sequentially
@@ -96,6 +97,8 @@ pub enum ListFormat {
 
 pub enum TestGroup {
     Base,
+    Workspace,
+    ActiveX,
     FeatureVariants,
     PackageVariants,
     TestsuiteVariants,
@@ -107,6 +110,8 @@ impl core::str::FromStr for TestGroup {
     fn from_str(value: &str) -> anyhow::Result<Self> {
         match value {
             "base" => Ok(Self::Base),
+            "workspace" => Ok(Self::Workspace),
+            "activex" => Ok(Self::ActiveX),
             "feature-variants" => Ok(Self::FeatureVariants),
             "package-variants" => Ok(Self::PackageVariants),
             "testsuite-variants" => Ok(Self::TestsuiteVariants),

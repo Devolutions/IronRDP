@@ -134,7 +134,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Set up .NET
-        if: matrix.os == 'windows'
+        if: matrix.os == 'windows' && github.ref == 'refs/heads/master'
         uses: actions/setup-dotnet@v5
         with:
           global-json-file: global.json
@@ -164,11 +164,11 @@ jobs:
         run: cargo xtask check tests -v
 
       - name: Base tests
-        if: matrix.os != 'linux' && github.ref != 'refs/heads/master'
+        if: matrix.os == 'macos' && github.ref != 'refs/heads/master'
         run: cargo xtask check tests --group base -v
 
       - name: Build ActiveX host harness
-        if: matrix.os == 'windows'
+        if: matrix.os == 'windows' && github.ref == 'refs/heads/master'
         run: dotnet build .\crates\ironrdp-activex\tests\ironrdp-axhost\IronRdpAxHost.csproj --configuration Release
 
       - name: Lints
@@ -193,7 +193,7 @@ jobs:
       - name: Lock files
         run: cargo xtask check locks -v
 
-  test-variants:
+  test-groups:
     name: Tests [${{ matrix.os }}, ${{ matrix.group }}]
     if: github.ref != 'refs/heads/master'
     runs-on: ${{ matrix.runner }}
@@ -201,6 +201,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - os: windows
+            runner: windows-latest
+            group: workspace
+          - os: windows
+            runner: windows-latest
+            group: activex
           - os: windows
             runner: windows-latest
             group: package-variants
@@ -215,6 +221,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
+      - name: Set up .NET
+        if: matrix.group == 'activex'
+        uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+
       - name: Install build dependencies
         uses: ./.github/actions/install-build-deps
 
@@ -227,8 +239,12 @@ jobs:
           shared-key: ${{ matrix.os == 'windows' && 'checks-with-variants' || 'checks' }}
           save-if: false
 
-      - name: Run feature-variant tests
+      - name: Run test group
         run: cargo xtask check tests --group ${{ matrix.group }} -v
+
+      - name: Build ActiveX host harness
+        if: matrix.group == 'activex'
+        run: dotnet build .\crates\ironrdp-activex\tests\ironrdp-axhost\IronRdpAxHost.csproj --configuration Release
 
       - name: Lock files
         run: cargo xtask check locks -v
@@ -260,6 +276,8 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2.9.1
         with:
+          # Reserve cache space for the shared checks builds rather than older dependency versions.
+          cache-targets: false
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Binary cache
@@ -461,11 +479,6 @@ jobs:
       - name: Prune Rust toolchains
         uses: ./.github/actions/prune-rust-toolchains
 
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2.9.1
-        with:
-          save-if: ${{ github.ref == 'refs/heads/master' }}
-
       - name: Setup matrix
         id: setup-matrix
         run: |
@@ -513,7 +526,7 @@ jobs:
   success:
     name: Success
     if: ${{ always() }}
-    needs: [formatting, test-settings, typos, openai-agent, checks, test-variants, minimal-versions, fuzz, web, ffi, ffi-bindings-check, ffi-windows-production, feature-matrix-setup, feature-matrix]
+    needs: [formatting, test-settings, typos, openai-agent, checks, test-groups, minimal-versions, fuzz, web, ffi, ffi-bindings-check, ffi-windows-production, feature-matrix-setup, feature-matrix]
     runs-on: ubuntu-latest
 
     steps:
@@ -523,7 +536,7 @@ jobs:
         run: |
           $jobs = $env:JOBS | ConvertFrom-Json -AsHashtable
           foreach ($job in $jobs.Keys) {
-            $expected = if ($env:GITHUB_REF -eq 'refs/heads/master' -and $job -eq 'test-variants') { 'skipped' } else { 'success' }
+            $expected = if ($env:GITHUB_REF -eq 'refs/heads/master' -and $job -eq 'test-groups') { 'skipped' } else { 'success' }
             if ($jobs[$job].result -ne $expected) {
               throw "$job ended with $($jobs[$job].result), expected $expected"
             }

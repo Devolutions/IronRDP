@@ -704,6 +704,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
         let enable_server_pointer = self.0.borrow().enable_server_pointer;
         config.enable_server_pointer = enable_server_pointer;
         config.keyboard_layout = self.0.borrow().keyboard_layout;
+        config.timezone_info = crate::timezone::browser_timezone_info();
 
         if let Some(performance_flags) = self.0.borrow().performance_flags {
             config.performance_flags = performance_flags;
@@ -2719,6 +2720,7 @@ fn build_config(
         relative_mouse_input: false,
         hardware_id: None,
         license_cache: None,
+        // The session sets the browser's at connect (crate::timezone).
         timezone_info: TimezoneInfo::default(),
         dynamic_time_zone: None,
         alternate_shell: String::new(),

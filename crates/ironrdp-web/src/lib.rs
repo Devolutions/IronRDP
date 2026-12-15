@@ -35,6 +35,7 @@ mod rail;
 mod rdp_file;
 mod rdpdr;
 mod session;
+mod timezone;
 
 mod wasm_bridge {
     use tracing::debug;

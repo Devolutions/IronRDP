@@ -129,7 +129,8 @@ export function printers(list: RedirectedPrinter[]): Extension {
 // host goes to `driveRequestCallback`; answer each one that has a nonzero
 // `id` with `Session.invokeExtension(driveReply({...}))`. Requests may be
 // answered in any order but must be carried out in the order they arrive: a
-// `close` with `id` 0 (a handle that changed nothing) takes no reply. Directory
+// `close` with `id` 0 (a handle that changed nothing) takes no reply, and only
+// a handle that changed something is flushed (`flush`). Directory
 // listings are fetched whole (`list`) and enumerated from memory, and the `stat`
 // of a `create` reply answers metadata queries until the drive changes. Times are Unix milliseconds; statuses are NTSTATUS
 // values (0 is success).
@@ -170,7 +171,7 @@ export type DriveRequest = { id: number; deviceId: number; fileId: number } & (
           attributes: number;
           shareAccess: number;
       }
-    | { op: 'close' | 'stat' | 'volume' | 'reset' }
+    | { op: 'close' | 'flush' | 'stat' | 'volume' | 'reset' }
     | { op: 'read'; offset: number; length: number }
     | { op: 'write'; offset: number; data: Uint8Array }
     /** `path` is `\dir\pattern`, where the pattern may hold `*` and `?`. */

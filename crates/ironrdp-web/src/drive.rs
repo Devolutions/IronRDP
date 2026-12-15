@@ -7,8 +7,8 @@
 //! * [`WasmDriveBackend`] lives inside the RDPDR SVC processor (`Send`). It
 //!   decodes the IRP into a [`DriveRequest`], queues it to the session event
 //!   loop and remembers how to encode the completion. IRPs that need no local
-//!   state (flush, locks, device control, volume attributes) are answered at
-//!   once.
+//!   state (locks, device control, volume attributes, and a flush of a handle
+//!   that changed nothing) are answered at once.
 //! * The event loop calls the JavaScript `drive_request_callback` with each
 //!   request (see [`DriveRequest::to_js`]). JavaScript answers through
 //!   `Session.invokeExtension(driveReply({...}))`; the reply goes back to the
@@ -80,10 +80,14 @@ const SECTORS_PER_UNIT: u32 = 8;
 const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
 /// FILE_DIRECTORY_FILE create option.
 const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+/// The create information FILE_SUPERSEDED: the create replaced the file.
+const FILE_SUPERSEDED: u8 = 0;
 /// The create information FILE_OPENED: the create changed nothing.
 const FILE_OPENED: u8 = 1;
 /// The create information FILE_CREATED: the create made the file.
 const FILE_CREATED: u8 = 2;
+/// The create information FILE_OVERWRITTEN: the create emptied the file.
+const FILE_OVERWRITTEN: u8 = 3;
 /// Most change notifications one handle holds waiting at once; another fails
 /// with STATUS_INSUFFICIENT_RESOURCES.
 const MAX_WATCHES_PER_HANDLE: usize = 8;
@@ -166,6 +170,9 @@ pub(crate) enum DriveOp {
         share_access: u32,
     },
     Close,
+    /// Saves what the handle wrote, which JavaScript may hold until the file closes.
+    /// The reply's status answers whether it was saved.
+    Flush,
     Read {
         offset: u64,
         length: u32,
@@ -215,6 +222,7 @@ impl DriveOp {
         match self {
             Self::Create { .. } => "create",
             Self::Close => "close",
+            Self::Flush => "flush",
             Self::Read { .. } => "read",
             Self::Write { .. } => "write",
             Self::Stat => "stat",
@@ -304,7 +312,7 @@ impl DriveRequest {
                 set("accepted", (*accepted).into());
                 set("resultCode", (*result_code).into());
             }
-            DriveOp::Close | DriveOp::Stat | DriveOp::Volume | DriveOp::Reset => {}
+            DriveOp::Close | DriveOp::Flush | DriveOp::Stat | DriveOp::Volume | DriveOp::Reset => {}
         }
         obj.into()
     }
@@ -479,6 +487,7 @@ enum Pending {
         /// The change notifications that waited on the handle.
         watches: VecDeque<DeviceIoRequest>,
     },
+    Flush(DeviceIoRequest),
     Read(DeviceIoRequest),
     Write(DeviceIoRequest),
     Information(DeviceIoRequest, FileInformationClassLevel),
@@ -493,6 +502,7 @@ impl Pending {
         match self {
             Self::Create { io, .. }
             | Self::Close { io, .. }
+            | Self::Flush(io)
             | Self::Read(io)
             | Self::Write(io)
             | Self::Information(io, _)
@@ -546,8 +556,8 @@ struct OpenFile {
     /// Metadata answering information queries without a round trip. Every
     /// change on the drive drops the metadata of all its handles.
     stat: Option<DriveStat>,
-    /// Whether the handle changed anything (or deletes on close), so its
-    /// close must wait for JavaScript; other closes complete at once.
+    /// Whether the handle changed anything, emptied its file or deletes on close, so its close and flushes wait for JavaScript.
+    /// Other closes and flushes complete at once.
     dirty: bool,
     /// The handle's path, as [`path_names`] gives it.
     path: Vec<String>,
@@ -1046,12 +1056,19 @@ impl WasmDriveBackend {
                 self.touch((io.device_id, io.file_id));
                 self.defer(&io, op, Pending::Set(set))
             }
-            // Writes reach the file directly, so there is nothing to flush.
-            ServerDriveIoRequest::DeviceFlushBuffersRequest(flush) => Ok(vec![SvcMessage::from(
-                RdpdrPdu::DeviceFlushBuffersResponse(DeviceFlushBuffersResponse {
-                    device_io_response: DeviceIoResponse::new(flush.device_io_request, NtStatus::SUCCESS),
-                }),
-            )]),
+            ServerDriveIoRequest::DeviceFlushBuffersRequest(flush) => {
+                let io = flush.device_io_request;
+                let dirty = self
+                    .files
+                    .get(&(io.device_id, io.file_id))
+                    .is_some_and(|file| file.dirty);
+                if dirty {
+                    self.defer(&io, DriveOp::Flush, Pending::Flush(io.clone()))
+                } else {
+                    // A handle that changed nothing has nothing to save.
+                    Ok(vec![flush_response(io, NtStatus::SUCCESS)])
+                }
+            }
             // Byte-range locks are granted without enforcement, like FreeRDP does.
             ServerDriveIoRequest::ServerDriveLockControlRequest(lock) => {
                 Ok(vec![SvcMessage::from(RdpdrPdu::ClientDriveLockControlResponse(
@@ -1141,7 +1158,8 @@ impl WasmDriveBackend {
                     (device_id, reply.file_id),
                     OpenFile {
                         stat: reply.stat,
-                        dirty: delete_on_close,
+                        // An emptied file is saved when its handle closes, as a written one is.
+                        dirty: delete_on_close || matches!(reply.information, FILE_SUPERSEDED | FILE_OVERWRITTEN),
                         path,
                         directory,
                         delete_on_close,
@@ -1164,6 +1182,7 @@ impl WasmDriveBackend {
                 out.extend(self.changed(device_id, &[(&path, change)]));
                 return Ok(out);
             }
+            Pending::Flush(io) => flush_response(io, status),
             Pending::Read(io) => SvcMessage::from(RdpdrPdu::DeviceReadResponse(DeviceReadResponse {
                 device_io_reply: DeviceIoResponse::new(io, status),
                 read_data: if ok { reply.data } else { Vec::new() },
@@ -1510,6 +1529,7 @@ fn fail(pending: Pending, status: NtStatus) -> PduResult<Vec<SvcMessage>> {
             information: Information::empty(),
         })),
         Pending::Close { io, watches, .. } => return Ok(closed(io, status, watches)),
+        Pending::Flush(io) => flush_response(io, status),
         Pending::Read(io) => SvcMessage::from(RdpdrPdu::DeviceReadResponse(DeviceReadResponse {
             device_io_reply: DeviceIoResponse::new(io, status),
             read_data: Vec::new(),
@@ -1550,6 +1570,12 @@ fn closed(io: DeviceIoRequest, status: NtStatus, watches: VecDeque<DeviceIoReque
         device_io_response: DeviceIoResponse::new(io, status),
     }));
     cleanups.chain(core::iter::once(close)).collect()
+}
+
+fn flush_response(io: DeviceIoRequest, status: NtStatus) -> SvcMessage {
+    SvcMessage::from(RdpdrPdu::DeviceFlushBuffersResponse(DeviceFlushBuffersResponse {
+        device_io_response: DeviceIoResponse::new(io, status),
+    }))
 }
 
 /// The change type of a name added, removed or renamed.
@@ -2697,5 +2723,62 @@ mod tests {
                 result_code: u32::from(NtStatus::UNSUCCESSFUL),
             }
         );
+    }
+
+    fn flush(backend: &mut WasmDriveBackend, file_id: u32, completion_id: u32) -> Vec<(u32, u32)> {
+        let out = backend
+            .handle(ServerDriveIoRequest::DeviceFlushBuffersRequest(
+                ironrdp::rdpdr::pdu::efs::DeviceFlushBuffersRequest {
+                    device_io_request: io(file_id, completion_id, MajorFunction::FlushBuffers),
+                },
+            ))
+            .unwrap();
+        out.iter().map(completed).collect()
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_flush_after_a_write_waits_for_javascript_and_answers_its_status() {
+        // oracle: reference Win32 FlushFileBuffers (it returns once the file's buffered data is written, and fails when it cannot be).
+        let (mut backend, mut rx) = backend();
+        create_at(&mut backend, &mut rx, (1, 5), "\\a.txt", FILE_OPENED);
+        write(&mut backend, &mut rx, 2, 5);
+
+        assert!(flush(&mut backend, 5, 3).is_empty());
+        let request = next_request(&mut rx);
+        assert_eq!(request.op, DriveOp::Flush);
+        let disk_full = 0xC000_007F;
+        let out = backend
+            .complete(DriveReply {
+                id: request.id,
+                status: disk_full,
+                ..DriveReply::default()
+            })
+            .unwrap();
+        assert_eq!(out.iter().map(completed).collect::<Vec<_>>(), [(3, disk_full)]);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_flush_of_a_handle_that_changed_nothing_is_answered_at_once() {
+        // oracle: mutant a flush with nothing to save sent to JavaScript, or answered with an error.
+        let (mut backend, mut rx) = backend();
+        create_at(&mut backend, &mut rx, (1, 5), "\\a.txt", FILE_OPENED);
+
+        assert_eq!(flush(&mut backend, 5, 2), [(2, 0)]);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn the_close_of_a_file_a_create_emptied_waits_for_javascript() {
+        // oracle: mutant an emptied file's close completed before JavaScript saves it.
+        let (mut backend, mut rx) = backend();
+        create_at(&mut backend, &mut rx, (1, 5), "\\a.txt", FILE_OVERWRITTEN);
+
+        assert!(close_handle(&mut backend, 2, 5).is_empty());
+        let request = next_request(&mut rx);
+        assert_eq!(request.op, DriveOp::Close);
+        assert_ne!(request.id, 0, "a request JavaScript answers, not a notification");
     }
 }
