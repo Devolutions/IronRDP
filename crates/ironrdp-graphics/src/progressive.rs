@@ -1141,7 +1141,8 @@ pub struct SurfaceTiles {
     pub tiles_wide: u16,
     /// Height of the surface in tiles.
     pub tiles_high: u16,
-    /// DWT variant given to tiles that [`Self::get_or_create`] allocates; a first pass sets each tile's own.
+    /// Default DWT variant for tiles created through [`Self::get_or_create`].
+    /// [`ProgressiveDecoder`] initializes each tile from its REGION flags instead.
     pub use_reduce_extrapolate: bool,
     /// Tile storage, indexed by `y_idx * tiles_wide + x_idx`.
     /// `None` entries haven't received any progressive data yet.
@@ -1179,8 +1180,9 @@ impl SurfaceTiles {
         })
     }
 
-    /// Get or create the tile at the given grid position.
+    /// Get or create the tile at the given grid position using [`Self::use_reduce_extrapolate`].
     ///
+    /// [`ProgressiveDecoder`] manages tile slots directly using per-REGION flags; this method is for direct [`SurfaceTiles`] callers.
     /// Returns `None` if the coordinates are out of bounds.
     pub fn get_or_create(&mut self, x_idx: u16, y_idx: u16) -> Option<&mut TileState> {
         let idx = self.tile_index(x_idx, y_idx)?;
@@ -1360,8 +1362,8 @@ pub struct ProgressiveDecoder {
     references: BTreeMap<SubBandDiffingTileKey, Box<DecDwtQ>>,
     frame_tiles: BTreeMap<u16, BTreeSet<(u16, u16)>>,
     frame_active: bool,
-    /// The wrapper keeps the decoder unwind safe, as it is without an executor.
-    /// The jobs own the tile state they write to, so a panic in an executor leaves no decoder state half-written.
+    /// Keeps the decoder `UnwindSafe` and `RefUnwindSafe`, matching the no-executor decoder.
+    /// An unwinding executor drops the current REGION's checked-out tile state and references rather than leaving them half-written.
     executor: Option<AssertUnwindSafe<Box<dyn TileExecutor>>>,
 }
 
@@ -1729,10 +1731,8 @@ impl ProgressiveDecoder {
 
     /// Discard all surface tile state and sub-band references while preserving the executor.
     pub fn clear(&mut self) {
-        self.surfaces.clear();
+        self.reset();
         self.references.clear();
-        self.frame_tiles.clear();
-        self.frame_active = false;
     }
 }
 
@@ -1786,6 +1786,8 @@ pub trait TileExecutor: Send + Sync {
     ///
     /// Each job owns the state of a distinct tile, so the jobs may run in any order and at the same time.
     /// The decoder runs on the calling thread any job left unrun, so skipping a job costs time and nothing else.
+    /// Implementations must not panic.
+    /// If `run` unwinds, the tile state and sub-band references checked out for the current REGION are dropped, so a caller that catches the panic must call [`ProgressiveDecoder::clear`] or discard the decoder.
     fn run(&self, jobs: &mut [TileJob<'_>]);
 }
 
@@ -1795,7 +1797,7 @@ type TilePass<'a> = (usize, &'a ironrdp_pdu::codecs::rfx::progressive::Progressi
 /// One tile's decode and RGBA reconstruction work within a progressive REGION.
 ///
 /// A job owns the tile's retained [`TileState`] and sub-band reference while [`TileExecutor::run`] runs.
-/// No two jobs given to one [`TileExecutor::run`] call name the same tile.
+/// INVARIANT: no two jobs given to one [`TileExecutor::run`] call name the same tile.
 pub struct TileJob<'a> {
     x_idx: u16,
     y_idx: u16,
@@ -1886,96 +1888,23 @@ fn decode_tile_block(
 ) -> Result<bool, ProgressiveDecodeError> {
     use ironrdp_pdu::codecs::rfx::progressive::ProgressiveTile;
 
-    match tile_block {
-        ProgressiveTile::Simple(tile) => {
-            let x_idx = tile.x_idx;
-            let y_idx = tile.y_idx;
-            let is_difference = tile.flags & TILE_FLAG_DIFFERENCE != 0;
-
-            let reference = if is_difference {
-                Some(
-                    reference_slot
-                        .as_deref()
-                        .ok_or(ProgressiveDecodeError::MissingTileReference { x_idx, y_idx })?,
-                )
-            } else {
-                None
-            };
-            let tile_state = tile_state_slot.get_or_insert_with(|| TileState::boxed(use_reduce_extrapolate));
-
-            let q_y = usize::from(tile.quant_idx_y);
-            let q_cb = usize::from(tile.quant_idx_cb);
-            let q_cr = usize::from(tile.quant_idx_cr);
-
-            if q_y >= quant_vals.len() || q_cb >= quant_vals.len() || q_cr >= quant_vals.len() {
-                return Err(ProgressiveDecodeError::InvalidQuantIndex {
-                    index: q_y.max(q_cb).max(q_cr),
-                    table_len: quant_vals.len(),
-                });
-            }
-
-            // TILE_SIMPLE uses lossless progressive quant (no progressive refinement)
-            let prog = ComponentCodecQuant::LOSSLESS;
-
-            tile_state.decode_first_with_difference(
-                [tile.y_data, tile.cb_data, tile.cr_data],
-                [&quant_vals[q_y], &quant_vals[q_cb], &quant_vals[q_cr]],
-                [prog, prog, prog],
-                reference,
-                FirstPassOptions {
-                    quant_idx: [tile.quant_idx_y, tile.quant_idx_cb, tile.quant_idx_cr],
-                    quality: 0xFF, // full quality
-                    use_reduce_extrapolate,
-                },
-            )?;
-            update_reference(reference_slot, &tile_state.coefficients);
-            Ok(true)
-        }
-
-        ProgressiveTile::First(tile) => {
-            let x_idx = tile.x_idx;
-            let y_idx = tile.y_idx;
-            let is_difference = tile.flags & TILE_FLAG_DIFFERENCE != 0;
-
-            let reference = if is_difference {
-                Some(
-                    reference_slot
-                        .as_deref()
-                        .ok_or(ProgressiveDecodeError::MissingTileReference { x_idx, y_idx })?,
-                )
-            } else {
-                None
-            };
-            let tile_state = tile_state_slot.get_or_insert_with(|| TileState::boxed(use_reduce_extrapolate));
-
-            let q_y = usize::from(tile.quant_idx_y);
-            let q_cb = usize::from(tile.quant_idx_cb);
-            let q_cr = usize::from(tile.quant_idx_cr);
-
-            if q_y >= quant_vals.len() || q_cb >= quant_vals.len() || q_cr >= quant_vals.len() {
-                return Err(ProgressiveDecodeError::InvalidQuantIndex {
-                    index: q_y.max(q_cb).max(q_cr),
-                    table_len: quant_vals.len(),
-                });
-            }
-
-            let pq = progressive_quant_for(tile.quality, prog_quant_vals)?;
-
-            tile_state.decode_first_with_difference(
-                [tile.y_data, tile.cb_data, tile.cr_data],
-                [&quant_vals[q_y], &quant_vals[q_cb], &quant_vals[q_cr]],
-                [pq.y_quant, pq.cb_quant, pq.cr_quant],
-                reference,
-                FirstPassOptions {
-                    quant_idx: [tile.quant_idx_y, tile.quant_idx_cb, tile.quant_idx_cr],
-                    quality: tile.quality,
-                    use_reduce_extrapolate,
-                },
-            )?;
-            update_reference(reference_slot, &tile_state.coefficients);
-            Ok(true)
-        }
-
+    let (x_idx, y_idx, flags, quant_idx, data, quality) = match tile_block {
+        ProgressiveTile::Simple(tile) => (
+            tile.x_idx,
+            tile.y_idx,
+            tile.flags,
+            [tile.quant_idx_y, tile.quant_idx_cb, tile.quant_idx_cr],
+            [tile.y_data, tile.cb_data, tile.cr_data],
+            None,
+        ),
+        ProgressiveTile::First(tile) => (
+            tile.x_idx,
+            tile.y_idx,
+            tile.flags,
+            [tile.quant_idx_y, tile.quant_idx_cb, tile.quant_idx_cr],
+            [tile.y_data, tile.cb_data, tile.cr_data],
+            Some(tile.quality),
+        ),
         ProgressiveTile::Upgrade(tile) => {
             let tile_state = tile_state_slot.get_or_insert_with(|| TileState::boxed(use_reduce_extrapolate));
 
@@ -1993,9 +1922,52 @@ fn decode_tile_block(
                 tile.quality,
             )?;
             update_reference(reference_slot, &tile_state.coefficients);
-            Ok(true)
+            return Ok(true);
         }
+    };
+
+    let is_difference = flags & TILE_FLAG_DIFFERENCE != 0;
+    let reference = if is_difference {
+        Some(
+            reference_slot
+                .as_deref()
+                .ok_or(ProgressiveDecodeError::MissingTileReference { x_idx, y_idx })?,
+        )
+    } else {
+        None
+    };
+    let tile_state = tile_state_slot.get_or_insert_with(|| TileState::boxed(use_reduce_extrapolate));
+
+    let [q_y, q_cb, q_cr] = quant_idx.map(usize::from);
+    if !(q_y < quant_vals.len() && q_cb < quant_vals.len() && q_cr < quant_vals.len()) {
+        return Err(ProgressiveDecodeError::InvalidQuantIndex {
+            index: q_y.max(q_cb).max(q_cr),
+            table_len: quant_vals.len(),
+        });
     }
+
+    let (prog_quants, effective_quality) = match quality {
+        // TILE_SIMPLE uses lossless progressive quant (no progressive refinement).
+        None => ([ComponentCodecQuant::LOSSLESS; 3], 0xFF),
+        Some(q) => {
+            let pq = progressive_quant_for(q, prog_quant_vals)?;
+            ([pq.y_quant, pq.cb_quant, pq.cr_quant], q)
+        }
+    };
+
+    tile_state.decode_first_with_difference(
+        data,
+        [&quant_vals[q_y], &quant_vals[q_cb], &quant_vals[q_cr]],
+        prog_quants,
+        reference,
+        FirstPassOptions {
+            quant_idx,
+            quality: effective_quality,
+            use_reduce_extrapolate,
+        },
+    )?;
+    update_reference(reference_slot, &tile_state.coefficients);
+    Ok(true)
 }
 
 impl Default for ProgressiveDecoder {
@@ -2443,6 +2415,7 @@ mod tests {
         decoder.delete_context(1, 42);
     }
 
+    // oracle: regression #1698
     #[test]
     fn decoder_reset_clears_tile_state_but_preserves_sub_band_references() {
         let mut decoder = ProgressiveDecoder::new();
@@ -3870,6 +3843,7 @@ mod tests {
         );
     }
 
+    // oracle: regression #1698
     #[test]
     fn difference_tile_uses_the_reference_updated_by_an_upgrade() {
         let base_quant = ComponentCodecQuant {
@@ -3989,6 +3963,7 @@ mod tests {
         }
     }
 
+    // oracle: spec MS-RDPEGFX §3.3.1.2 (a progressive tile context belongs to a surface tile and is shared across codec contexts)
     #[test]
     fn upgrade_under_a_new_codec_context_refines_the_surface_tile() {
         let base_quant = ComponentCodecQuant {
@@ -4078,6 +4053,7 @@ mod tests {
         assert_eq!(pixels, same_context_pixels);
     }
 
+    // oracle: regression #1698
     #[test]
     fn difference_tile_reference_survives_codec_context_deletion() {
         let original_components = [64, -16, 24];
@@ -4140,6 +4116,7 @@ mod tests {
         ));
     }
 
+    // oracle: regression #1698
     #[test]
     fn resizing_a_surface_preserves_sub_band_references() {
         let mut decoder = ProgressiveDecoder::new();
@@ -4798,5 +4775,260 @@ mod tests {
             .decode_bitmap(1, 0, 64, 64, &stream)
             .expect("tile should decode");
         assert_eq!(jobs_given.load(Ordering::Relaxed), 3);
+    }
+
+    // oracle: mutant executor/serial decode divergence, wire-order error mismatch, or order-dependent
+    // post-failure state across generated progressive streams
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(64))]
+
+        #[test]
+        fn generated_progressive_streams_match_between_serial_and_executors(
+            frames in proptest::collection::vec(
+                (
+                    proptest::bool::ANY,
+                    proptest::collection::vec(
+                        (
+                            0u8..8u8,
+                            0u16..4u16,
+                            0u16..2u16,
+                            proptest::bool::ANY,
+                            proptest::bool::ANY,
+                        ),
+                        1..=10,
+                    ),
+                ),
+                1..=3,
+            )
+        ) {
+            use ironrdp_pdu::codecs::rfx::RfxRectangle;
+            use ironrdp_pdu::codecs::rfx::progressive::{
+                FLAG_DWT_REDUCE_EXTRAPOLATE, ProgressiveBlock, ProgressiveFrameBeginPdu, ProgressiveFrameEndPdu,
+                ProgressiveRegion, ProgressiveSyncPdu, ProgressiveTile, TileFirst, TileSimple, TileUpgrade,
+                encode_progressive_stream,
+            };
+
+            let base_quant = ComponentCodecQuant {
+                ll3: 6,
+                hl3: 6,
+                lh3: 6,
+                hh3: 6,
+                hl2: 6,
+                lh2: 6,
+                hh2: 6,
+                hl1: 6,
+                lh1: 6,
+                hh1: 6,
+            };
+            let mut prog_q = ComponentCodecQuant::LOSSLESS;
+            prog_q.ll3 = 1;
+
+            let comp_a = encode_full_quality_component(24);
+            let comp_b = encode_full_quality_component(-18);
+            let delta_c = encode_full_quality_component(5);
+            let mut first_coeffs = [0i16; COEFFICIENTS_PER_COMPONENT];
+            first_coeffs[4032] = 25;
+            let mut first_encoded = vec![0u8; 8192];
+            let first_len = crate::rlgr::encode(EntropyAlgorithm::Rlgr1, &first_coeffs, &mut first_encoded)
+                .expect("encode first-pass coeffs");
+            first_encoded.truncate(first_len);
+            let raw_upgrade = [0xFFu8; 8];
+
+            let streams: Vec<Vec<u8>> = frames
+                .into_iter()
+                .map(|(use_reduce_extrapolate, blocks)| {
+                    let tiles: Vec<ProgressiveTile<'_>> = blocks
+                        .into_iter()
+                        .map(|(kind, x_idx, y_idx, is_diff, alt_comp)| {
+                            let flags = if is_diff { TILE_FLAG_DIFFERENCE } else { 0 };
+                            let comp = if alt_comp { &comp_b } else { &comp_a };
+                            match kind {
+                                // Simple (valid)
+                                0 | 1 => ProgressiveTile::Simple(TileSimple {
+                                    quant_idx_y: 0,
+                                    quant_idx_cb: 0,
+                                    quant_idx_cr: 0,
+                                    x_idx,
+                                    y_idx,
+                                    flags,
+                                    y_data: if is_diff { &delta_c } else { comp },
+                                    cb_data: if is_diff { &delta_c } else { comp },
+                                    cr_data: if is_diff { &delta_c } else { comp },
+                                    tail_data: &[],
+                                }),
+                                // First (valid, table quality or full quality 0xFF)
+                                2 | 3 => ProgressiveTile::First(TileFirst {
+                                    quant_idx_y: 0,
+                                    quant_idx_cb: 0,
+                                    quant_idx_cr: 0,
+                                    x_idx,
+                                    y_idx,
+                                    flags,
+                                    quality: if alt_comp { 0xFF } else { 0 },
+                                    y_data: &first_encoded,
+                                    cb_data: &first_encoded,
+                                    cr_data: &first_encoded,
+                                    tail_data: &[],
+                                }),
+                                // Upgrade
+                                4 => ProgressiveTile::Upgrade(TileUpgrade {
+                                    quant_idx_y: 0,
+                                    quant_idx_cb: 0,
+                                    quant_idx_cr: 0,
+                                    x_idx,
+                                    y_idx,
+                                    quality: 1,
+                                    y_srl_data: &[],
+                                    y_raw_data: &raw_upgrade,
+                                    cb_srl_data: &[],
+                                    cb_raw_data: &raw_upgrade,
+                                    cr_srl_data: &[],
+                                    cr_raw_data: &raw_upgrade,
+                                }),
+                                // Upgrade with invalid progressive quality index
+                                5 => ProgressiveTile::Upgrade(TileUpgrade {
+                                    quant_idx_y: 0,
+                                    quant_idx_cb: 0,
+                                    quant_idx_cr: 0,
+                                    x_idx,
+                                    y_idx,
+                                    quality: 5,
+                                    y_srl_data: &[],
+                                    y_raw_data: &raw_upgrade,
+                                    cb_srl_data: &[],
+                                    cb_raw_data: &raw_upgrade,
+                                    cr_srl_data: &[],
+                                    cr_raw_data: &raw_upgrade,
+                                }),
+                                // Invalid progressive quality index
+                                6 => ProgressiveTile::First(TileFirst {
+                                    quant_idx_y: 0,
+                                    quant_idx_cb: 0,
+                                    quant_idx_cr: 0,
+                                    x_idx,
+                                    y_idx,
+                                    flags: 0,
+                                    quality: 5,
+                                    y_data: comp,
+                                    cb_data: comp,
+                                    cr_data: comp,
+                                    tail_data: &[],
+                                }),
+                                // Invalid RLGR stream or out-of-bounds tile
+                                _ => ProgressiveTile::Simple(TileSimple {
+                                    quant_idx_y: 0,
+                                    quant_idx_cb: 0,
+                                    quant_idx_cr: 0,
+                                    x_idx: if alt_comp { 4 } else { x_idx },
+                                    y_idx: if is_diff { 2 } else { y_idx },
+                                    flags: 0,
+                                    y_data: &[],
+                                    cb_data: comp,
+                                    cr_data: comp,
+                                    tail_data: &[],
+                                }),
+                            }
+                        })
+                        .collect();
+
+                    encode_progressive_stream(&[
+                        ProgressiveBlock::Sync(ProgressiveSyncPdu),
+                        ProgressiveBlock::FrameBegin(ProgressiveFrameBeginPdu {
+                            frame_index: 0,
+                            region_count: 1,
+                        }),
+                        ProgressiveBlock::Region(ProgressiveRegion {
+                            tile_size: 0x40,
+                            rects: vec![RfxRectangle {
+                                x: 0,
+                                y: 0,
+                                width: 256,
+                                height: 128,
+                            }],
+                            quant_vals: vec![base_quant],
+                            quant_prog_vals: vec![
+                                ProgressiveCodecQuant {
+                                    quality: 0,
+                                    y_quant: prog_q,
+                                    cb_quant: prog_q,
+                                    cr_quant: prog_q,
+                                },
+                                ProgressiveCodecQuant {
+                                    quality: 1,
+                                    y_quant: ComponentCodecQuant::LOSSLESS,
+                                    cb_quant: ComponentCodecQuant::LOSSLESS,
+                                    cr_quant: ComponentCodecQuant::LOSSLESS,
+                                },
+                            ],
+                            flags: if use_reduce_extrapolate {
+                                FLAG_DWT_REDUCE_EXTRAPOLATE
+                            } else {
+                                0
+                            },
+                            tiles,
+                        }),
+                        ProgressiveBlock::FrameEnd(ProgressiveFrameEndPdu),
+                    ])
+                    .expect("encode generated progressive stream")
+                })
+                .collect();
+
+            let mut serial = ProgressiveDecoder::new();
+            let mut executors = tile_executor_decoders();
+            let mut serial_failed = false;
+
+            for stream in &streams {
+                let mut results: Vec<(&str, Result<Vec<DecodedTile>, String>)> = Vec::with_capacity(executors.len());
+                for (case, decoder) in &mut executors {
+                    let res = decoder
+                        .decode_bitmap(1, 0, 256, 128, stream)
+                        .map_err(|e| alloc::format!("{e}"));
+                    results.push((*case, res));
+                }
+
+                if !serial_failed {
+                    match serial.decode_bitmap(1, 0, 256, 128, stream) {
+                        Ok(expected) => {
+                            for (case, res) in &results {
+                                let actual = res
+                                    .as_ref()
+                                    .unwrap_or_else(|e| panic!("{case}: expected Ok, got Err({e})"));
+                                assert_decoded_tiles_equal(case, &expected, actual);
+                            }
+                            for (case, decoder) in &executors {
+                                assert_decoders_equal(case, &serial, decoder);
+                            }
+                        }
+                        Err(expected_err) => {
+                            serial_failed = true;
+                            let expected_msg = alloc::format!("{expected_err}");
+                            for (case, res) in &results {
+                                let actual_msg = res
+                                    .as_ref()
+                                    .err()
+                                    .unwrap_or_else(|| panic!("{case}: expected Err({expected_msg}), got Ok"));
+                                proptest::prop_assert_eq!(actual_msg, &expected_msg, "{}", case);
+                            }
+                        }
+                    }
+                } else if let Some(((_, first_res), rest_res)) = results.split_first() {
+                    for (case, res) in rest_res {
+                        match (first_res, res) {
+                            (Ok(expected), Ok(actual)) => assert_decoded_tiles_equal(case, expected, actual),
+                            (Err(expected_msg), Err(actual_msg)) => {
+                                proptest::prop_assert_eq!(actual_msg, expected_msg, "{}", case);
+                            }
+                            _ => panic!("{case}: executor outcomes diverged after earlier failure"),
+                        }
+                    }
+                }
+
+                if serial_failed && let Some(((_, first), rest)) = executors.split_first() {
+                    for (case, other) in rest {
+                        assert_decoders_equal(case, first, other);
+                    }
+                }
+            }
+        }
     }
 }
