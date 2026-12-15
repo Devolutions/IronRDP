@@ -75,11 +75,11 @@ impl LossDetector {
         for entry in send_window.newest_first() {
             let source = entry.channel_seq;
             if entry.payload.is_none() {
-                if source > highest[0] && !highest.contains(&source) {
+                if highest[0] < source && !highest.contains(&source) {
                     highest[0] = source;
                     highest.sort_unstable();
                 }
-            } else if source < highest[0] || now.duration_since(entry.sent_at) > time_thresh {
+            } else if source < highest[0] || time_thresh < now.duration_since(entry.sent_at) {
                 lost.push(entry.data_seq);
             }
         }

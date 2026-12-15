@@ -1735,7 +1735,7 @@ fn the_payload_limit_follows_the_negotiated_mtu() {
     );
 }
 
-// oracle: MS-RDPEUDP §3.1.1.4 requires a cumulative acknowledgment for received Source Packets.
+// oracle: spec MS-RDPEUDP §3.1.1.4 requires a cumulative acknowledgment for received Source Packets.
 #[test]
 fn the_next_ack_recovers_a_lost_ack_on_the_reliable_tunnel() {
     let (mut client, mut server, t) = establish_v1_pair();
@@ -1754,7 +1754,7 @@ fn the_next_ack_recovers_a_lost_ack_on_the_reliable_tunnel() {
     assert_eq!(data_packets_sent_unacknowledged(&mut server, later(t, 1200)), 0);
 }
 
-// oracle: MS-RDPEUDP §3.1.1.4. A retransmission still needs an ACK even when its payload has been delivered.
+// oracle: spec MS-RDPEUDP §3.1.1.4. A retransmission still needs an ACK even when its payload has been delivered.
 #[test]
 fn a_repeated_final_source_packet_is_acknowledged_but_delivered_only_once() {
     let (mut client, mut server, t) = establish_v1_pair();
@@ -1773,7 +1773,7 @@ fn a_repeated_final_source_packet_is_acknowledged_but_delivered_only_once() {
     assert_eq!(server.v1_stats().unwrap().send_pending, 0);
 }
 
-// oracle: MS-RDPEUDP §3.1.1.4. A lost ACK must not strand a clean data stream,
+// oracle: spec MS-RDPEUDP §3.1.1.4. A lost ACK must not strand a clean data stream,
 // even across sequence number wrap and multiple receive windows.
 #[test]
 fn sustained_graphics_with_every_tenth_ack_lost_needs_no_retransmission() {
@@ -1882,7 +1882,7 @@ fn a_reset_cannot_skip_a_gap_between_retired_and_buffered_packets() {
     assert_eq!(elements[0].length, 0, "only sequence 203 remains");
 }
 
-// oracle: MS-RDPEUDP §3.1.1.7. An out-of-window packet has not been received.
+// oracle: spec MS-RDPEUDP §3.1.1.7. An out-of-window packet has not been received.
 #[test]
 fn a_packet_beyond_the_receive_window_is_not_acknowledged() {
     let (mut client, mut server, t) = establish_v1_pair();
@@ -1896,4 +1896,141 @@ fn a_packet_beyond_the_receive_window_is_not_acknowledged() {
     assert!(client.poll_transmit(at).is_none());
     let stats = client.v1_stats().unwrap();
     assert_eq!(stats.recv_highest, 200);
+}
+
+// Expand the wire encoding independently of the transport's range matcher.
+fn ack_positions(packet: &V1Datagram) -> Vec<bool> {
+    packet
+        .ack_vector
+        .as_ref()
+        .unwrap()
+        .elements
+        .iter()
+        .flat_map(|run| core::iter::repeat_n(run.state.is_received(), usize::from(run.length) + 1))
+        .collect()
+}
+
+fn v1_window(log_window_size: u8, mtu: u16) -> (RdpeudpConnection, RdpeudpConnection, MonotonicInstant) {
+    let mut config = default_config(100);
+    config.offer_version = UdpVersion::V2;
+    config.cookie_hash = None;
+    config.log_window_size = log_window_size;
+    config.downstream_mtu = mtu;
+    let (mut client, mut server, t) = handshake(config, 200);
+    while client.poll_event().is_some() {}
+    while server.poll_event().is_some() {}
+    (client, server, later(t, 150))
+}
+
+// oracle: spec MS-RDPEUDP §3.1.1.4 and §3.1.5.1.2. A vector must start
+// with the newest Source. Closing all holes restores cumulative coverage.
+#[test]
+fn a_truncated_standalone_ack_recovers_the_unconfirmed_prefix_when_the_gaps_close() {
+    let (mut client, mut server, at) = v1_window(11, MTU_MIN);
+    // Lose the ACKs for 512 delivered packets. Then delay every other
+    // packet to force more single-position runs than one MTU can hold.
+    let mut delayed = Vec::new();
+    for i in 0u16..2048 {
+        server.send(i.to_le_bytes().to_vec()).unwrap();
+        let mut data = server.poll_transmit(at).unwrap().contents;
+        if 512 <= i && i % 2 == 0 {
+            delayed.push(data);
+        } else {
+            client.handle_datagram(&mut data, at).unwrap();
+            if i < 512 {
+                let _lost = client.poll_transmit(at).unwrap();
+            }
+        }
+    }
+    let mut first = client.poll_transmit(at).unwrap().contents;
+    assert!(first.len() <= usize::from(MTU_MIN));
+    let vector = decode::<V1Datagram>(&first).unwrap();
+    assert_eq!(vector.header.sn_source_ack, 200 + 2048);
+    let positions = ack_positions(&vector);
+    assert_eq!(positions.len(), 1118); // 1132 minus FEC, optional reset and vector length.
+    for (i, received) in positions.into_iter().enumerate() {
+        assert_eq!(received, i % 2 == 0);
+    }
+    server.handle_datagram(&mut first, at).unwrap();
+    for mut bytes in delayed {
+        client.handle_datagram(&mut bytes, at).unwrap();
+    }
+    for i in 0u16..2048 {
+        assert_eq!(client.poll_event(), Some(Event::DataReceived(i.to_le_bytes().to_vec())));
+    }
+    assert_eq!(client.poll_event(), None);
+    let mut complete = client.poll_transmit(at).unwrap().contents;
+    assert_eq!(ack_positions(&decode(&complete).unwrap()), vec![true; 2048]);
+    server.handle_datagram(&mut complete, at).unwrap();
+    assert_eq!(server.v1_stats().unwrap().send_pending, 0);
+    assert!(server.poll_transmit(at).is_none());
+}
+
+proptest::proptest! {
+    // oracle: spec MS-RDPEUDP section 3.1.5.1.2 and section 2.2.2.7.1. Compare each reported
+    // position to an independent bitmap of the Sources that actually arrived.
+    #[test]
+    fn piggyback_truncation_preserves_every_reported_position(
+        mut arrivals in proptest::collection::vec(proptest::bool::ANY, 96..256),
+        mtu in MTU_MIN..=MTU_MAX,
+        spare in 0usize..96,
+    ) {
+        let (mut client, mut server, at) = v1_window(9, mtu);
+        arrivals.push(true);
+        for &received in &arrivals {
+            server.send(vec![1]).unwrap();
+            let mut packet = server.poll_transmit(at).unwrap().contents;
+            if received {
+                client.handle_datagram(&mut packet, at).unwrap();
+            }
+        }
+        client.send(vec![2; client.max_payload() - spare]).unwrap();
+        let data = client.poll_transmit(at).unwrap().contents;
+        proptest::prop_assert!(data.len() <= usize::from(mtu));
+        let packet: V1Datagram = decode(&data).unwrap();
+        proptest::prop_assert!(packet.data.is_some());
+        let highest = 200 + u32::try_from(arrivals.len()).unwrap();
+        proptest::prop_assert_eq!(packet.header.sn_source_ack, highest);
+        arrivals.reverse();
+        let positions = ack_positions(&packet);
+        proptest::prop_assert!(!positions.is_empty() && arrivals.starts_with(&positions));
+        if positions.len() < arrivals.len() {
+            let follow_up = client.poll_transmit(at).unwrap().contents;
+            let full: V1Datagram = decode(&follow_up).unwrap();
+            proptest::prop_assert_eq!(full.header.sn_source_ack, highest);
+            proptest::prop_assert_eq!(ack_positions(&full), arrivals);
+        }
+    }
+
+    // oracle: mutant retiring a still-missing packet on a premature reset.
+    // Any interleaving of valid and early resets must permit ordered delivery.
+    #[test]
+    fn resets_never_advance_past_an_undelivered_source(
+        actions in proptest::collection::vec((0u8..3, 0u8..24), 1..96),
+    ) {
+        let (mut client, mut server, at) = v1_window(6, MTU_MIN);
+        let mut packets: Vec<_> = (0u8..24).map(|n| {
+            server.send(vec![n]).unwrap();
+            server.poll_transmit(at).unwrap().contents
+        }).collect();
+        let mut reset: V1Datagram = decode(&packets[0]).unwrap();
+        reset.data = None;
+        for (action, index) in actions {
+            match action {
+                0 => client.handle_datagram(&mut packets[usize::from(index)].clone(), at).unwrap(),
+                1 => {
+                    reset.ack_of_acks = Some(V1AckOfAcksHeader { reset_seq_num: 201 + u32::from(index) });
+                    client.handle_datagram(&mut encode_vec(&reset).unwrap(), at).unwrap();
+                }
+                _ => { let _lost = client.poll_transmit(at); }
+            }
+        }
+        for packet in &mut packets {
+            client.handle_datagram(packet, at).unwrap();
+        }
+        for i in 0u8..24 {
+            proptest::prop_assert_eq!(client.poll_event(), Some(Event::DataReceived(vec![i])));
+        }
+        proptest::prop_assert_eq!(client.poll_event(), None);
+    }
 }
