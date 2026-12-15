@@ -1753,31 +1753,44 @@ pub fn egfx_progressive_decode(data: &[u8]) {
     let mut partial = ProgressiveDecoder::with_executor(Box::new(PartialDoubleExecutor));
 
     let expected = serial.decode_bitmap(1, 0, width, height, stream);
-    let reverse_res = reverse.decode_bitmap(1, 0, width, height, stream);
-    let partial_res = partial.decode_bitmap(1, 0, width, height, stream);
+    let results = [
+        ("reverse", reverse.decode_bitmap(1, 0, width, height, stream)),
+        ("partial_double", partial.decode_bitmap(1, 0, width, height, stream)),
+    ];
 
     // oracle: mutant executor/serial decode divergence or wire-order error mismatch on untrusted input
-    match expected {
-        Ok(expected_tiles) => {
-            for (name, res) in [("reverse", reverse_res), ("partial_double", partial_res)] {
-                let actual_tiles = res.expect("executor decoder must succeed when serial decoder succeeds");
+    for (name, res) in results {
+        match (&expected, res) {
+            (Ok(expected_tiles), Ok(actual_tiles)) => {
                 assert_eq!(actual_tiles.len(), expected_tiles.len(), "{name}: tile count mismatch");
                 for (a, b) in actual_tiles.iter().zip(expected_tiles.iter()) {
-                    assert_eq!(a.x_idx, b.x_idx, "{name}: tile x_idx mismatch");
-                    assert_eq!(a.y_idx, b.y_idx, "{name}: tile y_idx mismatch");
                     assert_eq!(
-                        a.update_rectangles, b.update_rectangles,
-                        "{name}: update_rectangles mismatch"
+                        (a.x_idx, a.y_idx, &a.update_rectangles, &a.pixels),
+                        (b.x_idx, b.y_idx, &b.update_rectangles, &b.pixels),
+                        "{name}: decoded tile mismatch"
                     );
-                    assert_eq!(a.pixels, b.pixels, "{name}: tile pixels mismatch");
                 }
             }
-        }
-        Err(expected_err) => {
-            let expected_msg = expected_err.to_string();
-            for (name, res) in [("reverse", reverse_res), ("partial_double", partial_res)] {
-                let actual_err = res.err().expect("executor decoder must fail when serial decoder fails");
-                assert_eq!(actual_err.to_string(), expected_msg, "{name}: error mismatch");
+            (Err(expected_err), Err(actual_err)) => {
+                assert_eq!(
+                    actual_err.to_string(),
+                    expected_err.to_string(),
+                    "{name}: error mismatch"
+                );
+            }
+            (Ok(_), Err(actual_err)) => {
+                assert_eq!(
+                    actual_err.to_string(),
+                    "",
+                    "{name}: executor failed where serial succeeded"
+                );
+            }
+            (Err(expected_err), Ok(_)) => {
+                assert_eq!(
+                    "",
+                    expected_err.to_string(),
+                    "{name}: executor succeeded where serial failed"
+                );
             }
         }
     }

@@ -4,7 +4,7 @@ use std::thread;
 
 use criterion::{BenchmarkId, Criterion, Throughput};
 use ironrdp::graphics::progressive::{
-    COEFFICIENTS_PER_COMPONENT, TILE_DIM, TileExecutor, TileJob, encode_first_pass, rgba_to_ycbcr,
+    COEFFICIENTS_PER_COMPONENT, TILE_BYTES_PER_PIXEL, TILE_DIM, TileExecutor, TileJob, encode_first_pass, rgba_to_ycbcr,
 };
 use ironrdp::pdu::codecs::rfx::RfxRectangle;
 use ironrdp::pdu::codecs::rfx::progressive::{
@@ -25,25 +25,17 @@ struct ScopedChunkExecutor {
 
 impl TileExecutor for ScopedChunkExecutor {
     fn run(&self, jobs: &mut [TileJob<'_>]) {
-        if jobs.len() <= 1 || self.threads <= 1 {
-            for job in jobs {
-                job.run();
-            }
+        let chunk_size = jobs.len().div_ceil(self.threads.max(1));
+        if chunk_size == 0 {
             return;
         }
-
-        let chunk_size = jobs.len().div_ceil(self.threads);
-        let (local, remote) = jobs.split_at_mut(chunk_size.min(jobs.len()));
         thread::scope(|scope| {
-            for chunk in remote.chunks_mut(chunk_size) {
+            for chunk in jobs.chunks_mut(chunk_size) {
                 scope.spawn(move || {
                     for job in chunk {
                         job.run();
                     }
                 });
-            }
-            for job in local {
-                job.run();
             }
         });
     }
@@ -54,8 +46,9 @@ fn encode_progressive_frame(pattern: Pattern, tile_count: usize) -> Vec<u8> {
     let w = usize::from(WIDTH);
     let h = usize::from(HEIGHT);
     let image = render(pattern, w, h);
-    let stride = w * 4;
-    let tiles_x = w.div_ceil(usize::from(TILE_DIM));
+    let stride = w * TILE_BYTES_PER_PIXEL;
+    let tile_dim = usize::from(TILE_DIM);
+    let tiles_x = w.div_ceil(tile_dim);
 
     let base_quant = ComponentCodecQuant {
         ll3: 6,
@@ -74,41 +67,39 @@ fn encode_progressive_frame(pattern: Pattern, tile_count: usize) -> Vec<u8> {
     let mut y_comp = [0i16; COEFFICIENTS_PER_COMPONENT];
     let mut cb_comp = [0i16; COEFFICIENTS_PER_COMPONENT];
     let mut cr_comp = [0i16; COEFFICIENTS_PER_COMPONENT];
-    let mut tile_rgba = [0u8; 64 * 64 * 4];
+    let mut tile_rgba = vec![0u8; tile_dim * tile_dim * TILE_BYTES_PER_PIXEL];
+    let mut y_buf = vec![0u8; COEFFICIENTS_PER_COMPONENT * 2];
+    let mut cb_buf = vec![0u8; COEFFICIENTS_PER_COMPONENT * 2];
+    let mut cr_buf = vec![0u8; COEFFICIENTS_PER_COMPONENT * 2];
 
     let mut encoded_components = Vec::with_capacity(tile_count);
     for idx in 0..tile_count {
         let tx = idx % tiles_x;
         let ty = idx / tiles_x;
-        let x0 = tx * 64;
-        let y0 = ty * 64;
-        let copy_w = (w - x0).min(64);
-        let copy_h = (h - y0).min(64);
+        let x0 = tx * tile_dim;
+        let y0 = ty * tile_dim;
+        let copy_w = (w - x0).min(tile_dim);
+        let copy_h = (h - y0).min(tile_dim);
+        let row_bytes = copy_w * TILE_BYTES_PER_PIXEL;
 
         tile_rgba.fill(0);
         for row in 0..copy_h {
-            let src_off = (y0 + row) * stride + x0 * 4;
-            let dst_off = row * 64 * 4;
-            tile_rgba[dst_off..dst_off + copy_w * 4].copy_from_slice(&image[src_off..src_off + copy_w * 4]);
+            let src_off = (y0 + row) * stride + x0 * TILE_BYTES_PER_PIXEL;
+            let dst_off = row * tile_dim * TILE_BYTES_PER_PIXEL;
+            tile_rgba[dst_off..dst_off + row_bytes].copy_from_slice(&image[src_off..src_off + row_bytes]);
         }
         rgba_to_ycbcr(&tile_rgba, &mut y_comp, &mut cb_comp, &mut cr_comp);
 
-        let mut y_buf = vec![0u8; 8192];
-        let mut cb_buf = vec![0u8; 8192];
-        let mut cr_buf = vec![0u8; 8192];
         let y_len = encode_first_pass(&mut y_comp, &mut y_buf, &base_quant, &prog_quant, true).expect("encode Y");
         let cb_len = encode_first_pass(&mut cb_comp, &mut cb_buf, &base_quant, &prog_quant, true).expect("encode Cb");
         let cr_len = encode_first_pass(&mut cr_comp, &mut cr_buf, &base_quant, &prog_quant, true).expect("encode Cr");
-        y_buf.truncate(y_len);
-        cb_buf.truncate(cb_len);
-        cr_buf.truncate(cr_len);
 
         encoded_components.push((
             u16::try_from(tx).expect("tx fits u16"),
             u16::try_from(ty).expect("ty fits u16"),
-            y_buf,
-            cb_buf,
-            cr_buf,
+            y_buf[..y_len].to_vec(),
+            cb_buf[..cb_len].to_vec(),
+            cr_buf[..cr_len].to_vec(),
         ));
     }
 
@@ -138,7 +129,7 @@ fn encode_progressive_frame(pattern: Pattern, tile_count: usize) -> Vec<u8> {
             region_count: 1,
         }),
         ProgressiveBlock::Region(ProgressiveRegion {
-            tile_size: 0x40,
+            tile_size: u8::try_from(TILE_DIM).expect("TILE_DIM fits u8"),
             rects: vec![RfxRectangle {
                 x: 0,
                 y: 0,
@@ -169,7 +160,8 @@ pub(crate) fn progressive(c: &mut Criterion) {
         .measurement_time(Duration::from_secs(2));
 
     for (label, tile_count) in [("857_tiles", PARTIAL_TILES), ("2688_tiles", FULL_TILES)] {
-        let pixels = u64::try_from(tile_count).expect("tile count fits u64") * 64 * 64;
+        let pixels =
+            u64::try_from(tile_count).expect("tile count fits u64") * u64::from(TILE_DIM) * u64::from(TILE_DIM);
         group.throughput(Throughput::Elements(pixels));
 
         for pattern in [Pattern::Gradient, Pattern::Desktop, Pattern::Text] {

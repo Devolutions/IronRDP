@@ -4574,7 +4574,7 @@ mod tests {
             &wire(progressive_tile_stream(0, 0, rect(0, 0, 64, 64), TILE_FLAG_DIFFERENCE)),
         );
         assert_eq!(runs.load(Ordering::Relaxed), 2);
-        // oracle: spec MS-RDPEGFX §3.3.5.19 resets the codec and tile contexts in §3.3.1.1-3.3.1.2
+        // oracle: spec MS-RDPEGFX §3.3.5.19 (reset clears codec/tile contexts in §3.3.1.1-3.3.1.2, so the difference tile fails decode and is counted as dropped)
         assert_eq!(client.dropped_updates(), 1);
 
         process(&mut client, &seed);
