@@ -167,6 +167,9 @@ struct Dialog {
 /// ([MS-RDPEXPS 3.1.5.1], [MS-RDPEXPS 3.2.5.3.1]).
 /// A processor cannot close its own channel, so it stops answering and reports [`Self::failed`];
 /// the embedder closes the channel with `DrdynvcClient::close_channel`.
+///
+/// [MS-RDPEXPS 3.1.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
+/// [MS-RDPEXPS 3.2.5.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
 // UNTESTED: registration through `DrdynvcClient::with_dynamic_channel_factory`, with one processor per printer channel.
 pub struct PrinterDriverClient {
     handler: Box<dyn PrinterDriverHandler>,
@@ -220,6 +223,20 @@ impl PrinterDriverClient {
     /// Returns whether an asynchronous document properties dialog has not been reported yet.
     pub fn document_properties_pending(&self) -> bool {
         self.document_dialog.is_some_and(|dialog| !dialog.reported)
+    }
+
+    /// Returns how many callback requests the server has not answered yet.
+    ///
+    /// The specification has the client fail a request unanswered after 60 seconds and close the channel
+    /// ([MS-RDPEXPS 3.1.2]); this crate has no clock, so the embedder runs that timer.
+    ///
+    /// [MS-RDPEXPS 3.1.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
+    pub fn callbacks_awaited(&self) -> usize {
+        [self.printer_dialog, self.document_dialog]
+            .into_iter()
+            .flatten()
+            .filter(|dialog| dialog.reported)
+            .count()
     }
 
     /// Reports the closed printer properties dialog to the server (PRINTER_PROPS_CALLBACK_REQ).

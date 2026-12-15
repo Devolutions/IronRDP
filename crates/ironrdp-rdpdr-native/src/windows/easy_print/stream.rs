@@ -2,7 +2,7 @@
 
 use core::ffi::c_void;
 
-use windows::Win32::Foundation::{E_FAIL, E_OUTOFMEMORY, HGLOBAL};
+use windows::Win32::Foundation::{E_OUTOFMEMORY, HGLOBAL};
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
 use windows::Win32::System::Com::{IStream, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET};
 use windows::core::{Error, Result};
@@ -19,17 +19,7 @@ pub(super) fn empty() -> Result<IStream> {
 /// Creates a memory stream holding `bytes`, positioned at its start.
 pub(super) fn from_bytes(bytes: &[u8]) -> Result<IStream> {
     let stream = empty()?;
-    let mut rest = bytes;
-    while !rest.is_empty() {
-        let chunk = u32::try_from(rest.len()).unwrap_or(u32::MAX);
-        let mut written = 0u32;
-        // SAFETY: `rest` is readable for `chunk` bytes and `written` is writable.
-        unsafe { stream.Write(rest.as_ptr().cast::<c_void>(), chunk, Some(&mut written)) }.ok()?;
-        if written == 0 {
-            return Err(Error::from_hresult(E_FAIL));
-        }
-        rest = &rest[usize::try_from(written).unwrap_or(rest.len()).min(rest.len())..];
-    }
+    super::super::xps_print::write_all(&stream, bytes)?;
     // SAFETY: Seeking a valid stream.
     unsafe { stream.Seek(0, STREAM_SEEK_SET, None) }?;
     Ok(stream)

@@ -2365,22 +2365,13 @@ impl core::error::Error for RdpdrBackendBuildError {
     }
 }
 
-#[cfg(all(test, feature = "rdpdr"))]
-fn build_rdpdr_channel<F: RdpdrBackendFactory + Send + ?Sized>(
-    factory: Option<&F>,
-    config: &crate::config::RdpdrConfig,
-    policy: RdpdrDevicePolicy,
-) -> ConnectorResult<Option<ironrdp_rdpdr::Rdpdr>> {
-    build_rdpdr_channel_with_printers(factory, config, policy, |_| {})
-}
-
 /// Builds the RDPDR channel, letting `prepare_printers` adjust the printers it announces.
 #[cfg(feature = "rdpdr")]
 fn build_rdpdr_channel_with_printers<F: RdpdrBackendFactory + Send + ?Sized>(
     factory: Option<&F>,
     config: &crate::config::RdpdrConfig,
     policy: RdpdrDevicePolicy,
-    prepare_printers: impl FnOnce(&mut [RdpdrPrinter]),
+    prepare_printers: impl Fn(&mut [RdpdrPrinter]),
 ) -> ConnectorResult<Option<ironrdp_rdpdr::Rdpdr>> {
     if !config.enabled {
         return Ok(None);
@@ -2503,7 +2494,7 @@ fn rebuild_rdpdr_channel(
     factory: Option<&crate::svc_transport::SharedRdpdrFactory>,
     config: &crate::config::RdpdrConfig,
     policy: RdpdrDevicePolicy,
-    prepare_printers: impl FnOnce(&mut [RdpdrPrinter]),
+    prepare_printers: impl Fn(&mut [RdpdrPrinter]),
 ) -> ironrdp_rdpdr::Rdpdr {
     build_rdpdr_channel_with_printers(factory, config, policy, prepare_printers)
         .unwrap_or_else(|error| {
@@ -3218,21 +3209,15 @@ fn build_connector(
         let _ = printers;
     };
     #[cfg(feature = "rdpdr")]
-    let rdpdr_channel = build_rdpdr_channel_with_printers(
-        rdpdr_factory,
-        &config.channels.rdpdr,
-        rdpdr_policy,
-        |printers: &mut [RdpdrPrinter]| {
-            prepare_printers(printers);
-        },
-    )?
-    .or_else(|| {
-        config
-            .channels
-            .rdpdr
-            .enabled
-            .then(|| ironrdp_rdpdr::Rdpdr::new(Box::new(ironrdp_rdpdr::NoopRdpdrBackend), "IronRDP".to_owned()))
-    });
+    let rdpdr_channel =
+        build_rdpdr_channel_with_printers(rdpdr_factory, &config.channels.rdpdr, rdpdr_policy, &prepare_printers)?
+            .or_else(|| {
+                config
+                    .channels
+                    .rdpdr
+                    .enabled
+                    .then(|| ironrdp_rdpdr::Rdpdr::new(Box::new(ironrdp_rdpdr::NoopRdpdrBackend), "IronRDP".to_owned()))
+            });
     #[cfg(feature = "rdpdr")]
     input_sender.set_rdpdr_drive_hotplug_available(
         rdpdr_channel
@@ -3270,11 +3255,7 @@ fn build_connector(
                 &mut connector,
                 ironrdp_rdpdr::Rdpdr::DVC_CHANNEL_NAME,
                 rdpdr_channel,
-                move || {
-                    rebuild_rdpdr_channel(factory.as_ref(), &rdpdr_config, rdpdr_policy, |printers| {
-                        prepare_printers(printers);
-                    })
-                },
+                move || rebuild_rdpdr_channel(factory.as_ref(), &rdpdr_config, rdpdr_policy, &prepare_printers),
             )
             .err()
         } else {
@@ -6981,6 +6962,16 @@ mod tests {
     use ironrdp_svc::{StaticChannelSet, SvcProcessor as _};
 
     use super::*;
+
+    /// Builds the RDPDR channel with the printers the factory lists, as announced without Easy Print.
+    #[cfg(feature = "rdpdr")]
+    fn build_rdpdr_channel<F: RdpdrBackendFactory + Send + ?Sized>(
+        factory: Option<&F>,
+        config: &crate::config::RdpdrConfig,
+        policy: RdpdrDevicePolicy,
+    ) -> ConnectorResult<Option<ironrdp_rdpdr::Rdpdr>> {
+        build_rdpdr_channel_with_printers(factory, config, policy, |_| {})
+    }
 
     fn mouse_move(x: u16, y: u16) -> FastPathInputEvent {
         FastPathInputEvent::MouseEvent(MousePdu {

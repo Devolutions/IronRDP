@@ -2,6 +2,8 @@
 //!
 //! Print tickets and print capabilities are XML documents and DEVMODEs are driver-defined binary structures;
 //! the protocol carries both as opaque bytes.
+//!
+//! [MS-RDPEXPS 2.2.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -43,24 +45,44 @@ pub struct TicketRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TicketCall {
     /// IFACE_RELEASE ([MS-RDPEXPS 2.2.2.2]); it has no response.
+    ///
+    /// [MS-RDPEXPS 2.2.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
     Release,
     /// QI_REQ ([MS-RDPEXPS 2.2.2.1.1]).
+    ///
+    /// [MS-RDPEXPS 2.2.2.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
     QueryInterface { interface_guid: [u8; 16] },
     /// GET_SUPPORTED_VERSIONS_REQ ([MS-RDPEXPS 2.2.3.1.1]).
+    ///
+    /// [MS-RDPEXPS 2.2.3.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
     GetSupportedVersions { client_printer_id: u32 },
     /// BIND_PRINTER_REQ ([MS-RDPEXPS 2.2.3.1.3]).
+    ///
+    /// [MS-RDPEXPS 2.2.3.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
     BindPrinter { client_printer_id: u32, version: u32 },
     /// QUERY_DEV_NS_REQ ([MS-RDPEXPS 2.2.3.2.1]).
+    ///
+    /// [MS-RDPEXPS 2.2.3.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
     QueryDeviceNamespace,
     /// PRINT_TKT_TO_DEVMODE_REQ ([MS-RDPEXPS 2.2.3.2.3]).
+    ///
+    /// [MS-RDPEXPS 2.2.3.2.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
     PrintTicketToDevmode { print_ticket: Vec<u8>, devmode: Vec<u8> },
     /// DEVMODE_TO_PRINT_TKT_REQ ([MS-RDPEXPS 2.2.3.2.5]).
+    ///
+    /// [MS-RDPEXPS 2.2.3.2.5]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
     DevmodeToPrintTicket { devmode: Vec<u8>, print_ticket: Vec<u8> },
     /// PRINT_CAPS_REQ ([MS-RDPEXPS 2.2.3.2.7]).
+    ///
+    /// [MS-RDPEXPS 2.2.3.2.7]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
     PrintCapabilities,
     /// PRINT_CAPS_FROM_PRINT_TKT_REQ ([MS-RDPEXPS 2.2.3.2.9]).
+    ///
+    /// [MS-RDPEXPS 2.2.3.2.9]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
     PrintCapabilitiesFromPrintTicket { print_ticket: Vec<u8> },
     /// VALIDATE_PRINT_TKT_REQ ([MS-RDPEXPS 2.2.3.2.11]).
+    ///
+    /// [MS-RDPEXPS 2.2.3.2.11]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
     ValidatePrintTicket { print_ticket: Vec<u8> },
     /// A FunctionId this interface does not define; its payload is ignored.
     Unsupported { function_id: u32 },
@@ -189,6 +211,8 @@ impl<'de> Decode<'de> for TicketRequest {
 impl ironrdp_dvc::DvcEncode for TicketRequest {}
 
 /// Client Get Supported Versions Response (GET_SUPPORTED_VERSIONS_RSP, [MS-RDPEXPS 2.2.3.1.2]).
+///
+/// [MS-RDPEXPS 2.2.3.1.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SupportedVersionsReply {
     pub versions: Vec<u32>,
@@ -196,6 +220,8 @@ pub struct SupportedVersionsReply {
 }
 
 /// Client Bind Printer Response (BIND_PRINTER_RSP, [MS-RDPEXPS 2.2.3.1.4]).
+///
+/// [MS-RDPEXPS 2.2.3.1.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BindPrinterReply {
     pub options: u32,
@@ -205,6 +231,8 @@ pub struct BindPrinterReply {
 }
 
 /// Client Query Device Namespace Response (QUERY_DEV_NS_RSP, [MS-RDPEXPS 2.2.3.2.2]).
+///
+/// [MS-RDPEXPS 2.2.3.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceNamespaceReply {
     pub default_namespace: Option<String>,
@@ -212,6 +240,8 @@ pub struct DeviceNamespaceReply {
 }
 
 /// Client Print Ticket to Devmode Response (PRINT_TKT_TO_DEVMODE_RSP, [MS-RDPEXPS 2.2.3.2.4]).
+///
+/// [MS-RDPEXPS 2.2.3.2.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DevmodeReply {
     pub devmode: Vec<u8>,
@@ -236,6 +266,8 @@ pub struct TicketResponse {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TicketReply {
     /// The failure response to a FunctionId the client does not support ([MS-RDPEXPS 3.1.5.1]): no payload.
+    ///
+    /// [MS-RDPEXPS 3.1.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
     NotSupported,
     QueryInterface(QueryInterfaceReply),
     GetSupportedVersions(SupportedVersionsReply),

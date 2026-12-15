@@ -3,6 +3,8 @@
 //! The server opens one `TSVCTKT` channel per redirected printer and binds it with BIND_PRINTER_REQ,
 //! so later requests on the channel refer to that printer ([MS-RDPEXPS 3.2.5.2.1.3]).
 //! Register the processor with a factory that creates one handler per channel.
+//!
+//! [MS-RDPEXPS 3.2.5.2.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
 
 use alloc::boxed::Box;
 use alloc::vec;
@@ -97,6 +99,8 @@ fn not_implemented() -> XmlReply {
 /// specification has the client drop the channel ([MS-RDPEXPS 3.1.5.1]).
 /// A processor cannot close its own channel, so it stops answering and reports [`Self::failed`];
 /// the embedder closes the channel with `DrdynvcClient::close_channel`.
+///
+/// [MS-RDPEXPS 3.1.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
 // UNTESTED: registration through `DrdynvcClient::with_dynamic_channel_factory`, with one processor per printer channel.
 pub struct PrintTicketClient {
     handler: Box<dyn PrintTicketHandler>,

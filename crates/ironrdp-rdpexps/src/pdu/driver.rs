@@ -3,12 +3,12 @@
 //! DEVMODEs, device capability buffers, and printer property values are driver-defined and carried as opaque bytes.
 //! The asynchronous printer and document properties requests hand the client a server callback interface,
 //! which the client calls with [`CallbackRequest`] once the dialog closes.
+//!
+//! [MS-RDPEXPS 2.2.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
 
 use alloc::vec::Vec;
 
-use ironrdp_core::{
-    Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, cast_length, ensure_size, invalid_field_err,
-};
+use ironrdp_core::{Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, cast_length, ensure_size};
 
 use super::{
     DeviceCapability, MessageHeader, PrinterProperty, QueryInterfaceReply, REQUEST_HEADER_SIZE, RESPONSE_HEADER_SIZE,
@@ -55,6 +55,8 @@ pub const PROPS_CALLBACK_REQ: u32 = 0x0000_0100;
 pub const XPSREDIR_PRINTER_PROPERTIES_FLAGS_NO_PERMISSION: u32 = 0x0000_0001;
 
 /// Server Convert Devmode Request (CONVERT_DEVMODE_REQ, [MS-RDPEXPS 2.2.4.2.3]).
+///
+/// [MS-RDPEXPS 2.2.4.2.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConvertDevmodeRequest {
     /// The `fMode` of `DrvConvertDevMode`, such as `CDM_DRIVER_DEFAULT` (4).
@@ -66,6 +68,8 @@ pub struct ConvertDevmodeRequest {
 }
 
 /// Server Get Device Capability Request (GET_DEVICE_CAP_REQ, [MS-RDPEXPS 2.2.4.2.5]).
+///
+/// [MS-RDPEXPS 2.2.4.2.5]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceCapabilityRequest {
     pub devmode: Vec<u8>,
@@ -76,6 +80,8 @@ pub struct DeviceCapabilityRequest {
 }
 
 /// Server Document Properties Request (DOC_PROPERTIES_REQ, [MS-RDPEXPS 2.2.4.2.7]), also the start of ASYNC_DOC_PROPS_REQ.
+///
+/// [MS-RDPEXPS 2.2.4.2.7]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DocumentPropertiesRequest {
     /// The `fMode` of `DocumentProperties`, such as `DM_OUT_BUFFER` (2) or `DM_IN_PROMPT` (4).
@@ -111,6 +117,8 @@ impl DocumentPropertiesRequest {
 }
 
 /// Server Get Device Adjustment Request (MXDC_GETPDEV_ADJUSTMENT_REQ, [MS-RDPEXPS 2.2.4.2.9]).
+///
+/// [MS-RDPEXPS 2.2.4.2.9]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PdevAdjustmentRequest {
     pub devmode: Vec<u8>,
@@ -129,24 +137,40 @@ pub struct DriverRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DriverCall {
     /// IFACE_RELEASE ([MS-RDPEXPS 2.2.2.2]); it has no response.
+    ///
+    /// [MS-RDPEXPS 2.2.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
     Release,
     /// QI_REQ ([MS-RDPEXPS 2.2.2.1.1]).
+    ///
+    /// [MS-RDPEXPS 2.2.2.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
     QueryInterface { interface_guid: [u8; 16] },
     /// INIT_PRINTER_REQ ([MS-RDPEXPS 2.2.4.1.1]).
+    ///
+    /// [MS-RDPEXPS 2.2.4.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
     InitializePrinter { client_printer_id: u32 },
     /// GET_ALL_DEV_CAPS_REQ ([MS-RDPEXPS 2.2.4.2.1]).
+    ///
+    /// [MS-RDPEXPS 2.2.4.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
     GetAllDeviceCapabilities,
     /// CONVERT_DEVMODE_REQ ([MS-RDPEXPS 2.2.4.2.3]).
+    ///
+    /// [MS-RDPEXPS 2.2.4.2.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
     ConvertDevmode(ConvertDevmodeRequest),
     /// FunctionId 0x103, which carries no payload.
     Undocumented0x103,
     /// GET_DEVICE_CAP_REQ ([MS-RDPEXPS 2.2.4.2.5]).
+    ///
+    /// [MS-RDPEXPS 2.2.4.2.5]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
     GetDeviceCapability(DeviceCapabilityRequest),
     /// DOC_PROPERTIES_REQ ([MS-RDPEXPS 2.2.4.2.7]).
+    ///
+    /// [MS-RDPEXPS 2.2.4.2.7]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
     DocumentProperties(DocumentPropertiesRequest),
     /// ASYNC_DOC_PROPS_REQ ([MS-RDPEXPS 2.2.4.3.2.1]).
     ///
     /// `callback` is the server interface for DOC_PROPS_CALLBACK_REQ; the field the specification calls Reserved is the interface count.
+    ///
+    /// [MS-RDPEXPS 2.2.4.3.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
     AsyncDocumentProperties {
         request: DocumentPropertiesRequest,
         callback: Option<u32>,
@@ -154,6 +178,8 @@ pub enum DriverCall {
     /// ASYNC_PRINTER_PROPS_REQ ([MS-RDPEXPS 2.2.4.3.1.1]).
     ///
     /// `callback` is the server interface for PRINTER_PROPS_CALLBACK_REQ; the field the specification calls Reserved is the interface count.
+    ///
+    /// [MS-RDPEXPS 2.2.4.3.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
     AsyncPrinterProperties {
         flags: u32,
         server_window: u64,
@@ -162,12 +188,20 @@ pub enum DriverCall {
     /// FunctionId 0x108: show the printer properties and answer when the dialog closes.
     PrinterProperties { flags: u32, server_window: u64 },
     /// CANCEL_ASYNC_DOC_PROPS_REQ ([MS-RDPEXPS 2.2.4.3.2.5]).
+    ///
+    /// [MS-RDPEXPS 2.2.4.3.2.5]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
     CancelAsyncDocumentProperties,
     /// CANCEL_ASYNC_PRINTER_PROPS_REQ ([MS-RDPEXPS 2.2.4.3.1.5]).
+    ///
+    /// [MS-RDPEXPS 2.2.4.3.1.5]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
     CancelAsyncPrinterProperties,
     /// MOVE_DOC_PROPERTIES_REQ ([MS-RDPEXPS 2.2.4.3.2.7]): an offset relative to the window the dialog belongs to.
+    ///
+    /// [MS-RDPEXPS 2.2.4.3.2.7]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
     MoveDocumentProperties { x: u32, y: u32 },
     /// MXDC_GETPDEV_ADJUSTMENT_REQ ([MS-RDPEXPS 2.2.4.2.9]).
+    ///
+    /// [MS-RDPEXPS 2.2.4.2.9]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
     GetPdevAdjustment(PdevAdjustmentRequest),
     /// A FunctionId this interface does not define; its payload is ignored.
     Unsupported { function_id: u32 },
@@ -365,6 +399,8 @@ impl<'de> Decode<'de> for DriverRequest {
 impl ironrdp_dvc::DvcEncode for DriverRequest {}
 
 /// Client Get All Dev Caps Response (GET_ALL_DEV_CAPS_RSP, [MS-RDPEXPS 2.2.4.2.2]).
+///
+/// [MS-RDPEXPS 2.2.4.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AllDeviceCapabilitiesReply {
     pub capabilities: Vec<DeviceCapability>,
@@ -372,6 +408,8 @@ pub struct AllDeviceCapabilitiesReply {
 }
 
 /// Client Convert Devmode Response (CONVERT_DEVMODE_RSP, [MS-RDPEXPS 2.2.4.2.4]).
+///
+/// [MS-RDPEXPS 2.2.4.2.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConvertDevmodeReply {
     pub output: Vec<u8>,
@@ -391,6 +429,8 @@ pub struct Undocumented0x103Reply {
 }
 
 /// Client Get Device Capability Response (GET_DEVICE_CAP_RSP, [MS-RDPEXPS 2.2.4.2.6]).
+///
+/// [MS-RDPEXPS 2.2.4.2.6]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceCapabilityReply {
     pub return_value: u32,
@@ -399,6 +439,8 @@ pub struct DeviceCapabilityReply {
 }
 
 /// Client Document Properties Response (DOC_PROPERTIES_RSP, [MS-RDPEXPS 2.2.4.2.8]).
+///
+/// [MS-RDPEXPS 2.2.4.2.8]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DocumentPropertiesReply {
     pub return_value: u32,
@@ -416,6 +458,8 @@ pub struct PrinterPropertiesReply {
 }
 
 /// Client Get Device Adjustment Reply (MXDC_GETPDEV_ADJUSTMENT_RSP, [MS-RDPEXPS 2.2.4.2.10]).
+///
+/// [MS-RDPEXPS 2.2.4.2.10]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PdevAdjustmentReply {
     pub properties: Vec<PrinterProperty>,
@@ -433,6 +477,8 @@ pub struct DriverResponse {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DriverReply {
     /// The failure response to a FunctionId the client does not support ([MS-RDPEXPS 3.1.5.1]): no payload.
+    ///
+    /// [MS-RDPEXPS 3.1.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
     NotSupported,
     QueryInterface(QueryInterfaceReply),
     /// A response that carries only an HRESULT: INIT_PRINTER_RSP, ASYNC_DOC_PROPS_RSP, ASYNC_PRINTER_PROPS_RSP,
@@ -615,21 +661,16 @@ impl Encode for DriverResponse {
 
 impl ironrdp_dvc::DvcEncode for DriverResponse {}
 
-/// Which server callback interface a [`CallbackRequest`] calls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CallbackKind {
-    /// The callback of ASYNC_PRINTER_PROPS_REQ.
-    PrinterProperties,
-    /// The callback of ASYNC_DOC_PROPS_REQ.
-    DocumentProperties,
-}
-
 /// The client's call on a server callback interface once a properties dialog closes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallbackCall {
     /// PRINTER_PROPS_CALLBACK_REQ ([MS-RDPEXPS 2.2.4.3.1.3]).
+    ///
+    /// [MS-RDPEXPS 2.2.4.3.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
     PrinterProperties { return_value: u32, error_code: u32 },
     /// DOC_PROPS_CALLBACK_REQ ([MS-RDPEXPS 2.2.4.3.2.3]).
+    ///
+    /// [MS-RDPEXPS 2.2.4.3.2.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
     DocumentProperties {
         return_value: u32,
         error_code: u32,
@@ -647,28 +688,6 @@ pub struct CallbackRequest {
 
 impl CallbackRequest {
     const NAME: &'static str = "CallbackRequest";
-
-    /// Decodes a callback request, whose kind follows from the interface it targets.
-    pub fn decode_for(kind: CallbackKind, src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
-        let header = MessageHeader::decode(src)?;
-        if read_u32(src, "FunctionId")? != PROPS_CALLBACK_REQ {
-            return Err(invalid_field_err!(Self::NAME, "FunctionId", "not a properties callback", in: src));
-        }
-        let return_value = read_u32(src, "ReturnValue")?;
-        let error_code = read_u32(src, "ErrorCode")?;
-        let call = match kind {
-            CallbackKind::PrinterProperties => CallbackCall::PrinterProperties {
-                return_value,
-                error_code,
-            },
-            CallbackKind::DocumentProperties => CallbackCall::DocumentProperties {
-                return_value,
-                error_code,
-                devmode: read_blob(src, "cbDevmode")?,
-            },
-        };
-        Ok(Self { header, call })
-    }
 }
 
 impl Encode for CallbackRequest {

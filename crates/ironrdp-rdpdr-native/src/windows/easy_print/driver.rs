@@ -316,6 +316,14 @@ impl PrinterDriverHandler for WindowsPrinterDriverHandler {
             && let Some(element_size) = element_size
         {
             let size = usize::try_from(count).unwrap_or(0) * element_size;
+            if usize::try_from(request.output_size).unwrap_or(usize::MAX) < size {
+                // Too small a buffer gets the -1 of a failed `DeviceCapabilitiesW`, rather than part of the array as all of it.
+                return DeviceCapabilityReply {
+                    return_value: u32::MAX,
+                    output: Vec::new(),
+                    result: S_OK,
+                };
+            }
             let mut buffer = vec![0u64; size.div_ceil(8)];
             // SAFETY: The buffer holds `count` elements of the size this capability writes.
             return_value = unsafe {
@@ -331,8 +339,7 @@ impl PrinterDriverHandler for WindowsPrinterDriverHandler {
                 let written = usize::try_from(return_value)
                     .unwrap_or(0)
                     .min(usize::try_from(count).unwrap_or(0));
-                let len = (written * element_size).min(usize::try_from(request.output_size).unwrap_or(usize::MAX));
-                output = aligned_bytes(&buffer, len);
+                output = aligned_bytes(&buffer, written * element_size);
             }
         }
         DeviceCapabilityReply {
@@ -396,7 +403,7 @@ impl PrinterDriverHandler for WindowsPrinterDriverHandler {
             let input = (request.mode & DM_IN_BUFFER != 0).then_some(request.devmode.as_slice());
             let (result, devmode) = printer.document_properties(owner, input, request.mode);
             let error_code = if result < 0 { last_error() } else { 0 };
-            if result >= 0 && usize::try_from(request.output_size).unwrap_or(usize::MAX) < devmode.len() {
+            if 0 <= result && usize::try_from(request.output_size).unwrap_or(usize::MAX) < devmode.len() {
                 // As the synchronous request does, rather than reporting success without the settings.
                 return failure(ERROR_INSUFFICIENT_BUFFER);
             }

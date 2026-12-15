@@ -16,10 +16,16 @@ pub mod driver;
 pub mod ticket;
 
 /// [MS-RDPEXPS 2.2.1] FunctionId that releases an interface.
+///
+/// [MS-RDPEXPS 2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
 pub const RIMCALL_RELEASE: u32 = 0x0000_0001;
 /// [MS-RDPEXPS 2.2.1] FunctionId that queries for a new interface.
+///
+/// [MS-RDPEXPS 2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
 pub const RIMCALL_QUERYINTERFACE: u32 = 0x0000_0002;
 /// [MS-RDPEXPS 3.1.1] InterfaceId of the interface a channel is opened for.
+///
+/// [MS-RDPEXPS 3.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
 pub const DEFAULT_INTERFACE_ID: u32 = 0x0000_0000;
 
 pub(crate) const RESPONSE_HEADER_SIZE: usize = 4 /* InterfaceId */ + 4 /* MessageId */;
@@ -30,6 +36,8 @@ const LENGTH_SIZE: usize = 4 /* cb */;
 const GUID_SIZE: usize = 16 /* InterfaceGUID */;
 
 /// The InterfaceId and MessageId that pair a request with its response ([MS-RDPEXPS 2.2.1] Shared Message Header).
+///
+/// [MS-RDPEXPS 2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MessageHeader {
     pub interface_id: u32,
@@ -67,6 +75,8 @@ impl MessageHeader {
 /// Client Interface Release (IFACE_RELEASE, [MS-RDPEXPS 2.2.2.2]): ends the lifetime of an interface.
 ///
 /// The client sends it for a server callback interface once it no longer calls it.
+///
+/// [MS-RDPEXPS 2.2.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InterfaceRelease {
     pub header: MessageHeader,
@@ -109,6 +119,8 @@ impl ironrdp_dvc::DvcEncode for InterfaceRelease {}
 ///
 /// Windows App marshals the new interface as a 32-bit interface count followed by that many InterfaceIds, then the HRESULT of the query.
 /// A refused query has a count of zero and no InterfaceId.
+///
+/// [MS-RDPEXPS 2.2.2.1.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueryInterfaceReply {
     pub new_interface_id: Option<u32>,
@@ -144,6 +156,8 @@ impl QueryInterfaceReply {
 }
 
 /// Device Capabilities (TSDEVICE_CAPABILITIES, [MS-RDPEXPS 2.2.6]): the outcome of one device capability query.
+///
+/// [MS-RDPEXPS 2.2.6]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceCapability {
     pub return_value: u32,
@@ -189,6 +203,8 @@ impl DeviceCapability {
 }
 
 /// Printer Property (TSPRINTER_PROPERTY, [MS-RDPEXPS 2.2.7]).
+///
+/// [MS-RDPEXPS 2.2.7]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrinterProperty {
     /// Kind of value: 0x2 for 32 bits, 0x3 for 64 bits, 0x4 for 8 bits, 0xA for a byte buffer.
@@ -292,6 +308,8 @@ pub(crate) fn blob_size(data: &[u8]) -> usize {
 /// Reads an is_null_flag followed, when it is zero, by an XML_DOCUMENT ([MS-RDPEXPS 2.2.5]).
 ///
 /// Like Windows App, any nonzero flag means the document is absent.
+///
+/// [MS-RDPEXPS 2.2.5]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
 pub(crate) fn read_nullable_blob(src: &mut ReadCursor<'_>, field: &'static str) -> DecodeResult<Option<Vec<u8>>> {
     if read_u8(src, "is_null_flag")? != 0 {
         return Ok(None);

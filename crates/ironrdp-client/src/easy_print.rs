@@ -13,8 +13,9 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
+use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::Instant;
 
 use ironrdp_core::impl_as_any;
@@ -35,16 +36,25 @@ use tracing::{debug, warn};
 
 use crate::rdp::{RdpInputEvent, RdpInputSender};
 
-/// How many server messages may wait for a channel's processor before the channel is closed.
+/// How many bytes of server messages may wait for a channel's processor before the channel is closed: two messages of
+/// the largest size.
 ///
-/// A driver that stops answering holds every later request of its channel; past this many, the channel is closed
-/// rather than kept growing.
-const MAX_QUEUED_MESSAGES: usize = 64;
+/// A driver that stops answering holds every later request of its channel; past this, the channel is closed rather
+/// than kept growing.
+const MAX_QUEUED_BYTES: usize = 2 * queue_cost(MAX_MESSAGE_SIZE);
 
-/// How long the server waits for a reply ([MS-RDPEXPS 3.1.2]); a later reply is dropped, as the server gave up on it.
+/// How long a request waits for its reply ([MS-RDPEXPS 3.1.2]).
+///
+/// The server gives up on a reply later than this, so the client drops it. A callback request of the client left
+/// unanswered this long fails, and its channel is closed.
 ///
 /// [MS-RDPEXPS 3.1.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
 const REPLY_DEADLINE: Duration = Duration::from_secs(60);
+
+/// The bytes a server message of `len` bytes holds while it waits for the processor.
+const fn queue_cost(len: usize) -> usize {
+    len + size_of::<Command>()
+}
 
 /// The Easy Print channels of one connection and the printers they serve.
 #[derive(Debug, Clone)]
@@ -55,9 +65,8 @@ pub(crate) struct EasyPrint {
 impl EasyPrint {
     /// Registers the `TSVCTKT` and `XPSRD` channels, which open once per redirected printer.
     // UNTESTED: a server opens one pair of channels per printer, each served by its own processor, a closed properties
-    // dialog is reported on the `XPSRD` channel that opened it, and the session sends a processor's replies only while
-    // that processor serves the channel ID and closes a channel whose processor failed; no test runs a session with
-    // the channels.
+    // dialog is reported on the `XPSRD` channel that opened it, and the session finds the DVC client to check a
+    // processor's replies and failure against; no test runs a session with the channels.
     pub(crate) fn attach(drdynvc: DrdynvcClient, input_sender: &RdpInputSender) -> (DrdynvcClient, Self) {
         let printers = EasyPrintPrinters::new();
         let ticket_printers = printers.clone();
@@ -83,7 +92,7 @@ impl EasyPrint {
                 EasyPrintChannel::spawn(DRIVER_CHANNEL_NAME, driver_sender.clone(), move |commands| {
                     // Dialogs close on their own threads; the outcome goes to the processor that opened the dialog.
                     let completion: PropertiesDialogCompletion = Arc::new(move |channel_id, outcome| {
-                        if commands.send(Command::DialogClosed(outcome)).is_err() {
+                        if commands.send(Command::DialogClosed { channel_id, outcome }).is_err() {
                             debug!(channel_id, "Dropping a properties dialog result for a closed channel");
                         }
                     });
@@ -121,6 +130,11 @@ pub(crate) trait EasyPrintProcessor: DvcProcessor {
         let _ = outcome;
         Ok(Vec::new())
     }
+
+    /// Returns how many requests the processor sent that the server has not answered yet.
+    fn callbacks_awaited(&self) -> usize {
+        0
+    }
 }
 
 impl EasyPrintProcessor for PrintTicketClient {
@@ -147,6 +161,10 @@ impl EasyPrintProcessor for PrinterDriverClient {
             } => self.complete_document_properties(return_value, error_code, devmode),
         }
     }
+
+    fn callbacks_awaited(&self) -> usize {
+        PrinterDriverClient::callbacks_awaited(self)
+    }
 }
 
 /// What a channel worker is asked to do, in the order the channel saw it.
@@ -157,7 +175,10 @@ pub(crate) enum Command {
         payload: Vec<u8>,
         received: Instant,
     },
-    DialogClosed(PropertiesDialogOutcome),
+    DialogClosed {
+        channel_id: u32,
+        outcome: PropertiesDialogOutcome,
+    },
     Close(u32),
     /// The session dropped the channel's processor.
     Shutdown,
@@ -168,18 +189,34 @@ pub(crate) enum Command {
 static NEXT_PROCESSOR_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 /// State a channel shares with its worker.
-#[derive(Default)]
 struct Shared {
-    /// Server messages handed to the worker and not processed yet.
+    /// Tells the channel's processor apart from those that served the channel ID before or after it.
+    token: u64,
+    /// The [`queue_cost`] of the server messages handed to the worker and not processed yet.
     queued: AtomicUsize,
     /// Whether the channel failed and its closing was requested.
     failed: AtomicBool,
 }
 
 impl Shared {
-    /// Marks the channel failed, returning whether it was not already.
-    fn fail(&self) -> bool {
-        !self.failed.swap(true, Ordering::AcqRel)
+    fn new() -> Self {
+        Self {
+            token: NEXT_PROCESSOR_TOKEN.fetch_add(1, Ordering::Relaxed),
+            queued: AtomicUsize::new(0),
+            failed: AtomicBool::new(false),
+        }
+    }
+
+    /// Marks the channel failed, returning the request to close it unless it failed already.
+    fn fail(&self, channel_id: u32, reason: &'static str) -> Option<RdpInputEvent> {
+        if self.failed.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        warn!(channel_id, reason, "Closing an Easy Print channel");
+        Some(RdpInputEvent::EasyPrintChannelFailed {
+            channel_id,
+            token: self.token,
+        })
     }
 }
 
@@ -190,7 +227,6 @@ impl Shared {
 /// the token of the processor that produced them.
 pub(crate) struct EasyPrintChannel {
     channel_name: &'static str,
-    token: u64,
     commands: Sender<Command>,
     shared: Arc<Shared>,
     input_sender: RdpInputSender,
@@ -203,14 +239,26 @@ impl EasyPrintChannel {
         P: EasyPrintProcessor + 'static,
         B: FnOnce(Sender<Command>) -> P + Send + 'static,
     {
-        let token = NEXT_PROCESSOR_TOKEN.fetch_add(1, Ordering::Relaxed);
+        Self::spawn_with_deadline(channel_name, input_sender, REPLY_DEADLINE, build)
+    }
+
+    fn spawn_with_deadline<P, B>(
+        channel_name: &'static str,
+        input_sender: RdpInputSender,
+        reply_deadline: Duration,
+        build: B,
+    ) -> Self
+    where
+        P: EasyPrintProcessor + 'static,
+        B: FnOnce(Sender<Command>) -> P + Send + 'static,
+    {
         let (commands, receiver) = std::sync::mpsc::channel();
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared::new());
         let worker = Worker {
-            token,
             shared: Arc::clone(&shared),
             input_sender: input_sender.clone(),
-            channel_id: None,
+            reply_deadline,
+            callback_deadlines: VecDeque::new(),
         };
         let worker_commands = commands.clone();
         let spawned = std::thread::Builder::new()
@@ -222,7 +270,6 @@ impl EasyPrintChannel {
         }
         Self {
             channel_name,
-            token,
             commands,
             shared,
             input_sender,
@@ -231,13 +278,8 @@ impl EasyPrintChannel {
 
     /// Asks the session to close the channel, once.
     fn fail(&self, channel_id: u32, reason: &'static str) {
-        if !self.shared.fail() {
+        let Some(event) = self.shared.fail(channel_id, reason) else {
             return;
-        }
-        warn!(channel_id, reason, "Closing an Easy Print channel");
-        let event = RdpInputEvent::EasyPrintChannelFailed {
-            channel_id,
-            token: self.token,
         };
         if let Err(error) = self.input_sender.try_send(event) {
             warn!(channel_id, %error, "Unable to close a failed Easy Print channel");
@@ -275,8 +317,9 @@ impl DvcProcessor for EasyPrintChannel {
             debug!(channel_id, "Ignoring a message on a failed Easy Print channel");
             return Ok(Vec::new());
         }
-        if self.shared.queued.fetch_add(1, Ordering::AcqRel) >= MAX_QUEUED_MESSAGES {
-            self.shared.queued.fetch_sub(1, Ordering::AcqRel);
+        let cost = queue_cost(payload.len());
+        if MAX_QUEUED_BYTES < self.shared.queued.fetch_add(cost, Ordering::AcqRel) + cost {
+            self.shared.queued.fetch_sub(cost, Ordering::AcqRel);
             self.fail(channel_id, "the printer driver stopped answering");
             return Ok(Vec::new());
         }
@@ -300,18 +343,36 @@ impl DvcClientProcessor for EasyPrintChannel {}
 
 /// The thread that runs an Easy Print processor.
 struct Worker {
-    token: u64,
     shared: Arc<Shared>,
     input_sender: RdpInputSender,
-    channel_id: Option<u32>,
+    /// [`REPLY_DEADLINE`], shorter in tests.
+    reply_deadline: Duration,
+    /// When each callback request the server has not answered expires, oldest first, with its channel.
+    callback_deadlines: VecDeque<(Instant, u32)>,
 }
 
 impl Worker {
     fn run<P: EasyPrintProcessor>(mut self, mut processor: P, commands: &Receiver<Command>) {
-        while let Ok(command) = commands.recv() {
+        loop {
+            let command = match self.callback_deadlines.front() {
+                Some(&(deadline, channel_id)) => {
+                    match commands.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                        Ok(command) => command,
+                        Err(RecvTimeoutError::Timeout) => {
+                            self.callback_deadlines.clear();
+                            self.fail(channel_id, "the server did not answer a callback request in time");
+                            continue;
+                        }
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                None => match commands.recv() {
+                    Ok(command) => command,
+                    Err(_) => break,
+                },
+            };
             match command {
                 Command::Start(channel_id) => {
-                    self.channel_id = Some(channel_id);
                     let messages = processor.start(channel_id);
                     self.send(channel_id, messages, None);
                 }
@@ -321,29 +382,43 @@ impl Worker {
                     received,
                 } => {
                     let messages = processor.process(channel_id, &payload);
-                    self.shared.queued.fetch_sub(1, Ordering::AcqRel);
+                    self.shared
+                        .queued
+                        .fetch_sub(queue_cost(payload.len()), Ordering::AcqRel);
                     let errored = messages.is_err();
                     self.send(channel_id, messages, Some(received));
                     if errored || processor.failed() {
-                        self.fail(channel_id);
+                        self.fail(channel_id, "the server violated the protocol");
                     }
+                    self.time_callbacks(channel_id, processor.callbacks_awaited());
                 }
-                Command::DialogClosed(outcome) => {
-                    let Some(channel_id) = self.channel_id else {
-                        debug!("Dropping a properties dialog result for a closed channel");
-                        continue;
-                    };
+                Command::DialogClosed { channel_id, outcome } => {
                     match processor.dialog_closed(outcome) {
                         Ok(messages) => self.deliver(channel_id, messages, None),
-                        Err(error) => warn!(channel_id, %error, "Failed to report a properties dialog result"),
+                        Err(error) => debug!(channel_id, %error, "Dropping a properties dialog result"),
                     }
+                    self.time_callbacks(channel_id, processor.callbacks_awaited());
                 }
                 Command::Close(channel_id) => {
                     processor.close(channel_id);
-                    self.channel_id = None;
+                    self.callback_deadlines.clear();
                 }
                 Command::Shutdown => break,
             }
+        }
+    }
+
+    /// Starts the timer of each callback request sent on `channel_id` since the last command, and stops those of the
+    /// requests answered since, so `awaited` timers run.
+    fn time_callbacks(&mut self, channel_id: u32, awaited: usize) {
+        // A response stops the oldest timer, which is the one it answers unless both dialogs' requests are out at once;
+        // the other request then keeps the later deadline.
+        while awaited < self.callback_deadlines.len() {
+            self.callback_deadlines.pop_front();
+        }
+        while self.callback_deadlines.len() < awaited {
+            self.callback_deadlines
+                .push_back((Instant::now() + self.reply_deadline, channel_id));
         }
     }
 
@@ -363,7 +438,7 @@ impl Worker {
         if messages.is_empty() {
             return;
         }
-        if received.is_some_and(|received| received.elapsed() > REPLY_DEADLINE) {
+        if received.is_some_and(|received| self.reply_deadline < received.elapsed()) {
             warn!(
                 channel_id,
                 "Dropping an Easy Print reply the server no longer waits for"
@@ -379,7 +454,7 @@ impl Worker {
         };
         let event = RdpInputEvent::EasyPrintMessages {
             channel_id,
-            token: self.token,
+            token: self.shared.token,
             batch,
         };
         if !self.input_sender.blocking_send(event) {
@@ -387,13 +462,9 @@ impl Worker {
         }
     }
 
-    fn fail(&self, channel_id: u32) {
-        if !self.shared.fail() {
+    fn fail(&self, channel_id: u32, reason: &'static str) {
+        let Some(event) = self.shared.fail(channel_id, reason) else {
             return;
-        }
-        let event = RdpInputEvent::EasyPrintChannelFailed {
-            channel_id,
-            token: self.token,
         };
         if !self.input_sender.blocking_send(event) {
             debug!(
@@ -405,11 +476,10 @@ impl Worker {
 }
 
 /// Returns whether the channel `channel_id` is still served by the processor of `token`.
-fn serves(active_stage: &mut ActiveStage, channel_id: u32, token: u64) -> bool {
-    active_stage
-        .get_svc_processor::<DrdynvcClient>()
-        .and_then(|drdynvc| drdynvc.get_dvc_by_channel_id::<EasyPrintChannel>(channel_id))
-        .is_some_and(|channel| channel.processor().token == token)
+fn serves(drdynvc: &DrdynvcClient, channel_id: u32, token: u64) -> bool {
+    drdynvc
+        .get_dvc_by_channel_id::<EasyPrintChannel>(channel_id)
+        .is_some_and(|channel| channel.processor().shared.token == token)
 }
 
 /// Returns the replies of the processor of `token` to send, unless another processor now serves the channel.
@@ -419,7 +489,21 @@ pub(crate) fn accept_messages(
     token: u64,
     batch: DvcMessageBatch,
 ) -> Option<DvcMessageBatch> {
-    if serves(active_stage, channel_id, token) {
+    accept_channel_messages(
+        active_stage.get_svc_processor::<DrdynvcClient>()?,
+        channel_id,
+        token,
+        batch,
+    )
+}
+
+fn accept_channel_messages(
+    drdynvc: &DrdynvcClient,
+    channel_id: u32,
+    token: u64,
+    batch: DvcMessageBatch,
+) -> Option<DvcMessageBatch> {
+    if serves(drdynvc, channel_id, token) {
         Some(batch)
     } else {
         debug!(channel_id, "Dropping an Easy Print reply for a closed channel");
@@ -433,25 +517,43 @@ pub(crate) fn close_failed_channel(
     channel_id: u32,
     token: u64,
 ) -> Option<(DvcMessageBatch, Option<SoftSyncTunnelType>)> {
+    close_failed_processor_channel(
+        active_stage.get_svc_processor_mut::<DrdynvcClient>()?,
+        channel_id,
+        token,
+    )
+}
+
+fn close_failed_processor_channel(
+    drdynvc: &mut DrdynvcClient,
+    channel_id: u32,
+    token: u64,
+) -> Option<(DvcMessageBatch, Option<SoftSyncTunnelType>)> {
     // The channel may have closed, and its ID gone to another channel, since the failure was reported.
-    if !serves(active_stage, channel_id, token) {
+    if !serves(drdynvc, channel_id, token) {
         return None;
     }
-    active_stage
-        .get_svc_processor_mut::<DrdynvcClient>()?
-        .close_channel_batch(channel_id)
+    drdynvc.close_channel_batch(channel_id)
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
 
-    use ironrdp_core::{Encode, EncodeResult, WriteCursor};
+    use ironrdp_core::{Encode, EncodeResult, WriteCursor, encode_vec};
     use ironrdp_dvc::DvcEncode;
+    use ironrdp_dvc::pdu::{ClosePdu, CreateRequestPdu, DrdynvcServerPdu};
+    use ironrdp_svc::SvcProcessor as _;
 
     use super::*;
 
     const CHANNEL_ID: u32 = 7;
+
+    /// The first byte of the server's response to the echo processor's callback request.
+    const CALLBACK_RESPONSE: u8 = 0xCB;
+
+    /// A reply deadline short enough for the tests to outlast.
+    const SHORT_DEADLINE: Duration = Duration::from_millis(100);
 
     /// A reply carrying one byte.
     struct Reply(u8);
@@ -475,9 +577,13 @@ mod tests {
 
     /// A processor that answers each message with its first byte, fails on an empty one, and waits on `gate` before
     /// each answer.
+    ///
+    /// A closed dialog sends a callback request, answered by a message starting with [`CALLBACK_RESPONSE`].
+    #[derive(Default)]
     struct EchoProcessor {
         gate: Arc<Mutex<()>>,
         failed: bool,
+        callbacks_awaited: usize,
     }
 
     impl_as_any!(EchoProcessor);
@@ -494,6 +600,10 @@ mod tests {
         fn process(&mut self, _channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
             let _gate = self.gate.lock().expect("gate");
             match payload.first() {
+                Some(&CALLBACK_RESPONSE) => {
+                    self.callbacks_awaited -= 1;
+                    Ok(Vec::new())
+                }
                 Some(&byte) => Ok(vec![Box::new(Reply(byte))]),
                 None => {
                     self.failed = true;
@@ -509,8 +619,13 @@ mod tests {
         }
 
         fn dialog_closed(&mut self, _outcome: PropertiesDialogOutcome) -> PduResult<Vec<SvcMessage>> {
+            self.callbacks_awaited += 1;
             encode_dvc_messages(CHANNEL_ID, vec![Box::new(Reply(0xD1))], ChannelFlags::empty())
                 .map_err(|error| ironrdp_pdu::encode_err!(error))
+        }
+
+        fn callbacks_awaited(&self) -> usize {
+            self.callbacks_awaited
         }
     }
 
@@ -520,20 +635,46 @@ mod tests {
         Arc<Mutex<()>>,
         Sender<Command>,
     ) {
-        let (input_sender, events) = RdpInputSender::channel(MAX_QUEUED_MESSAGES * 2);
+        echo_channel_with_deadline(REPLY_DEADLINE)
+    }
+
+    fn echo_channel_with_deadline(
+        reply_deadline: Duration,
+    ) -> (
+        EasyPrintChannel,
+        tokio::sync::mpsc::Receiver<RdpInputEvent>,
+        Arc<Mutex<()>>,
+        Sender<Command>,
+    ) {
+        let (input_sender, events) = RdpInputSender::channel(16);
         let gate = Arc::new(Mutex::new(()));
         let worker_gate = Arc::clone(&gate);
         let (commands_tx, commands_rx) = std::sync::mpsc::channel();
-        let mut channel = EasyPrintChannel::spawn("ECHO", input_sender, move |commands| {
-            commands_tx.send(commands).expect("hand over the command sender");
-            EchoProcessor {
-                gate: worker_gate,
-                failed: false,
-            }
-        });
+        let mut channel =
+            EasyPrintChannel::spawn_with_deadline("ECHO", input_sender, reply_deadline, move |commands| {
+                commands_tx.send(commands).expect("hand over the command sender");
+                EchoProcessor {
+                    gate: worker_gate,
+                    ..EchoProcessor::default()
+                }
+            });
         let commands = commands_rx.recv().expect("command sender");
         assert!(channel.start(CHANNEL_ID).expect("start").is_empty());
         (channel, events, gate, commands)
+    }
+
+    fn token(channel: &EasyPrintChannel) -> u64 {
+        channel.shared.token
+    }
+
+    fn dialog_closed() -> Command {
+        Command::DialogClosed {
+            channel_id: CHANNEL_ID,
+            outcome: PropertiesDialogOutcome::Printer {
+                return_value: 1,
+                error_code: 0,
+            },
+        }
     }
 
     /// The bytes of the one message of a reply event, after the DVC data header.
@@ -553,7 +694,14 @@ mod tests {
         encoded[2..].to_vec()
     }
 
-    // oracle: intent the session loop never waits for a printer driver (review of Devolutions/IronRDP#2754)
+    fn assert_channel_failed(event: RdpInputEvent, token: u64) {
+        assert!(
+            matches!(event, RdpInputEvent::EasyPrintChannelFailed { channel_id: CHANNEL_ID, token: event_token } if event_token == token),
+            "{event:?}"
+        );
+    }
+
+    // oracle: mutant a channel that runs its processor on the session thread, or reorders its replies
     #[test]
     fn replies_come_back_through_the_input_queue_in_order() {
         let (mut channel, mut events, gate, _) = echo_channel();
@@ -565,11 +713,11 @@ mod tests {
         drop(held);
 
         assert_eq!(
-            reply_payload(events.blocking_recv().expect("reply"), channel.token),
+            reply_payload(events.blocking_recv().expect("reply"), token(&channel)),
             [1]
         );
         assert_eq!(
-            reply_payload(events.blocking_recv().expect("reply"), channel.token),
+            reply_payload(events.blocking_recv().expect("reply"), token(&channel)),
             [2]
         );
     }
@@ -579,11 +727,7 @@ mod tests {
     fn a_failed_processor_asks_once_for_its_channel_to_close() {
         let (mut channel, mut events, _, _) = echo_channel();
         channel.process(CHANNEL_ID, &[]).expect("process");
-        let event = events.blocking_recv().expect("failure");
-        assert!(
-            matches!(event, RdpInputEvent::EasyPrintChannelFailed { channel_id: CHANNEL_ID, token } if token == channel.token),
-            "{event:?}"
-        );
+        assert_channel_failed(events.blocking_recv().expect("failure"), token(&channel));
         // Later messages are ignored, and the failure is not reported again.
         channel.process(CHANNEL_ID, &[3]).expect("process");
         channel.process(CHANNEL_ID, &[]).expect("process");
@@ -591,37 +735,76 @@ mod tests {
         assert!(events.blocking_recv().is_none());
     }
 
-    // oracle: intent a driver that stops answering closes its channel rather than queueing without bound
+    // oracle: mutant a channel that queues without bound, or bounds the number of queued messages rather than their size
     #[test]
     fn a_stalled_driver_closes_the_channel_past_the_queue_limit() {
         let (mut channel, mut events, gate, _) = echo_channel();
         let held = gate.lock().expect("gate");
-        // The worker may already hold one message, waiting on the gate.
-        for _ in 0..=MAX_QUEUED_MESSAGES {
-            channel.process(CHANNEL_ID, &[1]).expect("process");
-        }
-        let event = events.blocking_recv().expect("failure");
-        assert!(
-            matches!(event, RdpInputEvent::EasyPrintChannelFailed { channel_id: CHANNEL_ID, token } if token == channel.token),
-            "{event:?}"
-        );
+        let largest = vec![1; MAX_MESSAGE_SIZE];
+        // Two messages of the largest size fit, whether or not the worker holds the first one.
+        channel.process(CHANNEL_ID, &largest).expect("process");
+        channel.process(CHANNEL_ID, &largest).expect("process");
+        assert!(events.try_recv().is_err());
+
+        channel.process(CHANNEL_ID, &largest).expect("process");
+        assert_channel_failed(events.blocking_recv().expect("failure"), token(&channel));
         drop(held);
     }
 
-    // oracle: intent a properties dialog result reaches the processor whose request opened the dialog
+    // oracle: mutant a channel that sends a reply later than the server waits for it
+    #[test]
+    fn a_reply_past_the_deadline_is_dropped() {
+        let (mut channel, mut events, gate, _) = echo_channel_with_deadline(SHORT_DEADLINE);
+        let held = gate.lock().expect("gate");
+        channel.process(CHANNEL_ID, &[1]).expect("process");
+        std::thread::sleep(2 * SHORT_DEADLINE);
+        drop(held);
+        channel.process(CHANNEL_ID, &[2]).expect("process");
+
+        assert_eq!(
+            reply_payload(events.blocking_recv().expect("reply"), token(&channel)),
+            [2]
+        );
+    }
+
+    // oracle: mutant a dialog result the worker drops or reports on another channel
     #[test]
     fn a_dialog_result_is_reported_by_the_channel_worker() {
         let (channel, mut events, _, commands) = echo_channel();
-        commands
-            .send(Command::DialogClosed(PropertiesDialogOutcome::Printer {
-                return_value: 1,
-                error_code: 0,
-            }))
-            .expect("send the dialog result");
+        commands.send(dialog_closed()).expect("send the dialog result");
         assert_eq!(
-            reply_payload(events.blocking_recv().expect("reply"), channel.token),
+            reply_payload(events.blocking_recv().expect("reply"), token(&channel)),
             [0xD1]
         );
+    }
+
+    // oracle: spec MS-RDPEXPS §3.1.2 (a request whose reply does not arrive in time disconnects its channel)
+    #[test]
+    fn an_unanswered_callback_request_closes_the_channel() {
+        let (channel, mut events, _, commands) = echo_channel_with_deadline(SHORT_DEADLINE);
+        commands.send(dialog_closed()).expect("send the dialog result");
+        assert_eq!(
+            reply_payload(events.blocking_recv().expect("reply"), token(&channel)),
+            [0xD1]
+        );
+
+        assert_channel_failed(events.blocking_recv().expect("failure"), token(&channel));
+    }
+
+    // oracle: spec MS-RDPEXPS §3.1.2 (the timer of a request whose reply arrives does not expire)
+    #[test]
+    fn an_answered_callback_request_keeps_the_channel_open() {
+        let (mut channel, mut events, _, commands) = echo_channel_with_deadline(SHORT_DEADLINE);
+        commands.send(dialog_closed()).expect("send the dialog result");
+        channel.process(CHANNEL_ID, &[CALLBACK_RESPONSE]).expect("process");
+        assert_eq!(
+            reply_payload(events.blocking_recv().expect("reply"), token(&channel)),
+            [0xD1]
+        );
+
+        std::thread::sleep(3 * SHORT_DEADLINE);
+        drop(channel);
+        assert!(events.blocking_recv().is_none());
     }
 
     // oracle: mutant two processors sharing a token, so a reused channel ID takes the replies of the closed one
@@ -629,6 +812,44 @@ mod tests {
     fn every_channel_processor_has_its_own_token() {
         let (first, ..) = echo_channel();
         let (second, ..) = echo_channel();
-        assert_ne!(first.token, second.token);
+        assert_ne!(token(&first), token(&second));
+    }
+
+    /// Opens the `ECHO` channel, returning the token of the processor that serves it.
+    fn open_echo_channel(drdynvc: &mut DrdynvcClient) -> u64 {
+        let create = DrdynvcServerPdu::Create(CreateRequestPdu::new(CHANNEL_ID, "ECHO".to_owned()));
+        drdynvc
+            .process(&encode_vec(&create).expect("encode Create Request"))
+            .expect("open the channel");
+        let channel = drdynvc
+            .get_dvc_by_channel_id::<EasyPrintChannel>(CHANNEL_ID)
+            .expect("an Easy Print channel");
+        token(channel.processor())
+    }
+
+    fn reply_batch() -> DvcMessageBatch {
+        let messages =
+            encode_dvc_messages(CHANNEL_ID, vec![Box::new(Reply(1))], ChannelFlags::empty()).expect("encode");
+        DvcMessageBatch::try_new(CHANNEL_ID, messages).expect("batch")
+    }
+
+    // oracle: mutant a session that sends a closed processor's replies, or closes the channel for its failure, after the server reopened the channel ID
+    #[test]
+    fn a_reopened_channel_ignores_the_previous_processor() {
+        let (input_sender, _events) = RdpInputSender::channel(16);
+        let mut drdynvc = DrdynvcClient::new().with_dynamic_channel_factory("ECHO", move || {
+            EasyPrintChannel::spawn("ECHO", input_sender.clone(), |_| EchoProcessor::default())
+        });
+        let closed = open_echo_channel(&mut drdynvc);
+        let close = DrdynvcServerPdu::Close(ClosePdu::new(CHANNEL_ID));
+        drdynvc
+            .process(&encode_vec(&close).expect("encode Close"))
+            .expect("close the channel");
+        let reopened = open_echo_channel(&mut drdynvc);
+
+        assert!(accept_channel_messages(&drdynvc, CHANNEL_ID, closed, reply_batch()).is_none());
+        assert!(close_failed_processor_channel(&mut drdynvc, CHANNEL_ID, closed).is_none());
+        assert!(accept_channel_messages(&drdynvc, CHANNEL_ID, reopened, reply_batch()).is_some());
+        assert!(close_failed_processor_channel(&mut drdynvc, CHANNEL_ID, reopened).is_some());
     }
 }

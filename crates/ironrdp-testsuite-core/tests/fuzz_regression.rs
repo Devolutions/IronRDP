@@ -63,6 +63,11 @@ fn check_channel_process() {
 }
 
 #[test]
+fn check_rdpexps_channel_process() {
+    check!(rdpexps_channel_process);
+}
+
+#[test]
 fn check_egfx_round_trip() {
     check!(egfx_round_trip);
 }

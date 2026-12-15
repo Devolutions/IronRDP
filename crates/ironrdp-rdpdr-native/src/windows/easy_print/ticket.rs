@@ -62,9 +62,13 @@ impl Drop for TicketState {
 
 /// Answers `TSVCTKT` requests with the print ticket provider of the local queue behind the bound printer.
 ///
-/// A print ticket provider belongs to the thread that opened it, so every call runs on a worker thread owned by the
-/// handler. Each call blocks the caller until the driver answers, for at most 30 seconds; a call the driver has not
-/// answered by then fails with `E_FAIL`, and the calls after it wait their turn behind it.
+/// A print ticket provider belongs to the thread that opened it, while the handler can be called from any thread, so
+/// every call runs on a worker thread owned by the handler. Each call blocks the caller until the driver answers, for
+/// at most 30 seconds: a call the driver has not answered by then fails with `E_FAIL`, which reaches the server before
+/// its 60-second timer would fail the request and disconnect the channel ([MS-RDPEXPS 3.1.2]). The calls after it wait
+/// their turn behind it.
+///
+/// [MS-RDPEXPS 3.1.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
 pub struct WindowsPrintTicketHandler {
     jobs: Sender<Job>,
 }

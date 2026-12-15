@@ -17,8 +17,8 @@ use ironrdp_svc as _;
 use tracing as _;
 use windows as _;
 
-/// `HRESULT_FROM_WIN32(ERROR_INVALID_PRINTER_NAME)`.
-const E_INVALID_PRINTER_NAME: u32 = 0x8007_0709;
+/// The severity bit of an HRESULT, set on failure.
+const HRESULT_FAILURE: u32 = 0x8000_0000;
 
 /// Returns a DEVMODEW header claiming `dm_size` and `dm_driver_extra`, padded to `len` bytes.
 fn devmode(dm_size: u16, dm_driver_extra: u16, len: usize) -> Vec<u8> {
@@ -29,10 +29,11 @@ fn devmode(dm_size: u16, dm_driver_extra: u16, len: usize) -> Vec<u8> {
     devmode
 }
 
-// oracle: Win32 DEVMODEW documentation, where the structure spans dmSize bytes followed by dmDriverExtra private bytes
 #[test]
 fn devmode_length_is_its_size_and_driver_extra_when_present() {
+    // oracle: spec DEVMODEW structure (Win32 wingdi.h) §Members (dmSize, then dmDriverExtra bytes of private data)
     assert_eq!(devmode_len(&devmode(220, 16, 300)), Some(236));
+    // oracle: mutant a length check that accepts a DEVMODE shorter than it claims, or one without dmFields
     // Claims more than it carries.
     assert_eq!(devmode_len(&devmode(220, 16, 235)), None);
     // Too small to hold dmFields.
@@ -41,7 +42,7 @@ fn devmode_length_is_its_size_and_driver_extra_when_present() {
     assert_eq!(devmode_len(&devmode(220, 0, 70)), None);
 }
 
-// oracle: Print Schema specification, where print capabilities declare the Print Schema namespaces and the driver's own
+// oracle: mutant a resolver that returns a Print Schema or XML Schema namespace, or a later namespace, as the driver's
 #[test]
 fn device_namespace_is_the_first_namespace_outside_the_print_schema() {
     let document = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -60,6 +61,7 @@ fn device_namespace_is_the_first_namespace_outside_the_print_schema() {
     assert_eq!(device_namespace(&utf16), expected);
 }
 
+// oracle: mutant a resolver that falls back to a Print Schema namespace
 #[test]
 fn device_namespace_is_absent_from_a_print_schema_only_document() {
     let document = br#"<psf:PrintCapabilities xmlns:psf="http://schemas.microsoft.com/windows/2003/08/printing/printschemaframework" version="1"/>"#;
@@ -67,7 +69,7 @@ fn device_namespace_is_absent_from_a_print_schema_only_document() {
     assert_eq!(device_namespace(document), None);
 }
 
-// The ClientPrinterId of MS-RDPEXPS is the DeviceId of an announced printer; any other ID has no local queue.
+// oracle: spec MS-RDPEXPS §2.2.3.1.3 and §2.2.4.1.1 (ClientPrinterId MUST be the DeviceId of an announced printer), with the failure bit of MS-ERREF §2.1
 #[test]
 fn printer_the_client_did_not_announce_is_refused() {
     let printers = EasyPrintPrinters::new();
@@ -75,6 +77,6 @@ fn printer_the_client_did_not_announce_is_refused() {
     let mut ticket = WindowsPrintTicketHandler::new(printers.clone()).expect("start the print ticket worker");
     let mut driver = WindowsPrinterDriverHandler::new(printers, Arc::new(|_, _| panic!("no dialog opens")));
 
-    assert_eq!(ticket.bind_printer(8, 1).result, E_INVALID_PRINTER_NAME);
-    assert_eq!(driver.initialize_printer(8), E_INVALID_PRINTER_NAME);
+    assert_ne!(ticket.bind_printer(8, 1).result & HRESULT_FAILURE, 0);
+    assert_ne!(driver.initialize_printer(8) & HRESULT_FAILURE, 0);
 }

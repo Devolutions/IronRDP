@@ -19,7 +19,8 @@ Known limitations:
 
 - The specification has the client drop a channel on a malformed message or a protocol violation, but a `DvcProcessor` cannot close its own channel.
   The processor instead ignores every later message and reports `failed()`, so the client can close the channel with `DrdynvcClient::close_channel`.
-- The crate has no clock, so it does not enforce the 60-second reply timer of [MS-RDPEXPS 3.1.2].
+- The crate has no clock, so it does not run the 60-second reply timer of [MS-RDPEXPS 3.1.2].
+  `PrinterDriverClient::callbacks_awaited` counts the client's requests the server has not answered, for the client to time them.
 
 [MS-RDPEXPS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
 [MS-RDPEFS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/

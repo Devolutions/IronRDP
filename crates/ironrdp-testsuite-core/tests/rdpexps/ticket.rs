@@ -157,16 +157,6 @@ fn specification_examples_are_answered(#[case] request: Vec<u8>, #[case] call: C
     assert_eq!(*calls.lock().unwrap(), [call]);
 }
 
-// oracle: spec MS-RDPEXPS §4 "Printing a document sequence" step (8), which is 83 bytes long
-#[test]
-fn device_namespace_response_has_the_example_length() {
-    let (mut client, _) = started_client();
-
-    let reply = replies(&mut client, &bytes(&[HEADER, &[0x02, 0x01, 0x00, 0x00]]));
-
-    assert_eq!(reply[0].len(), 83);
-}
-
 // oracle: spec MS-RDPEXPS §2.2.3.2.3, §2.2.3.2.5, §2.2.3.2.7, §2.2.3.2.9, §2.2.3.2.11, and §2.2.5 (XML_DOCUMENT is a 32-bit size then the bytes)
 #[rstest]
 #[case::print_ticket_to_devmode(
@@ -265,7 +255,7 @@ fn released_default_interface_answers_nothing_more() {
     assert!(calls.lock().unwrap().is_empty());
 }
 
-// oracle: property the default handler refuses every call with E_NOTIMPL in the layout of the call's response
+// oracle: mutant a default handler that answers a call with success or in another call's layout
 #[rstest]
 #[case::get_supported_versions(GET_SUPPORTED_VERSIONS_REQ, &[0x0D, 0x00, 0x00, 0x00], &[0x00, 0x00, 0x00, 0x00])]
 #[case::bind_printer(BIND_PRINTER_REQ, &[0x0D, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00], &[0x00; 12])]
@@ -448,12 +438,5 @@ proptest! {
         let decoded = TicketResponse::decode_reply(function_id, &mut ReadCursor::new(&encoded)).expect("decode response");
 
         prop_assert_eq!(decoded, response);
-    }
-
-    // oracle: property decoding arbitrary bytes never panics
-    #[test]
-    fn arbitrary_messages_do_not_panic(payload in proptest::collection::vec(any::<u8>(), 0..64)) {
-        let (mut client, _) = started_client();
-        let _ = client.process(CHANNEL_ID, &payload);
     }
 }

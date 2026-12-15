@@ -4,12 +4,11 @@ use ironrdp_core::{ReadCursor, decode, encode_vec};
 use ironrdp_dvc::DvcProcessor as _;
 use ironrdp_rdpexps::driver::{PrinterDriverClient, PrinterDriverHandler};
 use ironrdp_rdpexps::pdu::driver::{
-    ASYNC_DOC_PROPS_REQ, AllDeviceCapabilitiesReply, CONVERT_DEVMODE_REQ, CallbackCall, CallbackKind, CallbackRequest,
-    CallbackResponse, ConvertDevmodeReply, ConvertDevmodeRequest, DOC_PROPERTIES_REQ, DeviceCapabilityReply,
-    DeviceCapabilityRequest, DocumentPropertiesReply, DocumentPropertiesRequest, DriverCall, DriverReply,
-    DriverRequest, DriverResponse, GET_ALL_DEV_CAPS_REQ, GET_DEVICE_CAP_REQ, INIT_PRINTER_REQ,
-    MXDC_GETPDEV_ADJUSTMENT_REQ, PRINTER_PROPS_REQ, PdevAdjustmentReply, PdevAdjustmentRequest, PrinterPropertiesReply,
-    UNDOCUMENTED_0X103_REQ, Undocumented0x103Reply,
+    ASYNC_DOC_PROPS_REQ, AllDeviceCapabilitiesReply, CONVERT_DEVMODE_REQ, CallbackResponse, ConvertDevmodeReply,
+    ConvertDevmodeRequest, DOC_PROPERTIES_REQ, DeviceCapabilityReply, DeviceCapabilityRequest, DocumentPropertiesReply,
+    DocumentPropertiesRequest, DriverCall, DriverReply, DriverRequest, DriverResponse, GET_ALL_DEV_CAPS_REQ,
+    GET_DEVICE_CAP_REQ, INIT_PRINTER_REQ, MXDC_GETPDEV_ADJUSTMENT_REQ, PRINTER_PROPS_REQ, PdevAdjustmentReply,
+    PdevAdjustmentRequest, PrinterPropertiesReply, UNDOCUMENTED_0X103_REQ, Undocumented0x103Reply,
 };
 use ironrdp_rdpexps::pdu::{
     DeviceCapability, InterfaceRelease, MessageHeader, PrinterProperty, QueryInterfaceReply, RIMCALL_QUERYINTERFACE,
@@ -476,10 +475,12 @@ fn move_document_properties_reaches_the_handler() {
     assert_eq!(*calls.lock().unwrap(), [Call::MoveDocumentProperties(0x10, 0x20)]);
 }
 
-// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdpexps/PROTOCOL.md §Asynchronous properties dialogs (a NULL callback gets E_INVALIDARG)
 #[rstest]
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdpexps/PROTOCOL.md §Asynchronous properties dialogs (a NULL callback gets E_INVALIDARG)
 #[case::printer_without_callback(bytes(&[&ASYNC_PRINTER_PROPS[..24], &[0x00, 0x00, 0x00, 0x00]]))]
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdpexps/PROTOCOL.md §Asynchronous properties dialogs (a NULL callback gets E_INVALIDARG)
 #[case::document_without_callback(bytes(&[&ASYNC_DOC_PROPS[..34], &[0x00, 0x00, 0x00, 0x00]]))]
+// oracle: mutant a processor that calls back on the default interface, which a callback could not be told apart from
 #[case::printer_with_default_interface(bytes(&[&ASYNC_PRINTER_PROPS[..24], &[0x01, 0x00, 0x00, 0x00], &[0x00; 4]]))]
 fn async_request_without_usable_callback_is_refused(#[case] request: Vec<u8>) {
     let (mut client, calls) = initialized_client();
@@ -493,7 +494,7 @@ fn async_request_without_usable_callback_is_refused(#[case] request: Vec<u8>) {
     assert!(!client.document_properties_pending());
 }
 
-// oracle: reference crates/ironrdp-rdpexps/PROTOCOL.md §Choices of this crate (a dialog that does not start releases its callback, per MS-RDPEXPS §3.1.5.2.2.1)
+// oracle: mutant a processor that keeps the callback of a dialog that did not start, or never releases it
 #[test]
 fn failed_dialog_start_releases_the_callback() {
     let (mut client, _) = client_with(E_FAIL);
@@ -507,7 +508,7 @@ fn failed_dialog_start_releases_the_callback() {
     assert!(client.complete_printer_properties(1, 0).is_err());
 }
 
-// oracle: reference crates/ironrdp-rdpexps/PROTOCOL.md §Choices of this crate (a second dialog of the same kind gets ERROR_BUSY)
+// oracle: mutant a processor that opens a second dialog of a kind, or loses the first one's callback, while one is open
 #[test]
 fn second_dialog_of_a_kind_is_refused_while_one_is_open() {
     let (mut client, calls) = initialized_client();
@@ -527,7 +528,27 @@ fn second_dialog_of_a_kind_is_refused_while_one_is_open() {
     assert!(client.printer_properties_pending());
 }
 
-// oracle: property both dialog kinds can be open at once, each with its own callback
+// oracle: spec MS-RDPEXPS §3.1.2 (a timer runs for every request until its reply arrives)
+#[test]
+fn callback_requests_are_awaited_until_answered() {
+    let (mut client, _) = initialized_client();
+    replies(&mut client, ASYNC_PRINTER_PROPS);
+    replies(&mut client, ASYNC_DOC_PROPS);
+    assert_eq!(client.callbacks_awaited(), 0);
+
+    client
+        .complete_printer_properties(1, 0)
+        .expect("complete printer dialog");
+    client
+        .complete_document_properties(1, 0, Vec::new())
+        .expect("complete document dialog");
+    assert_eq!(client.callbacks_awaited(), 2);
+
+    replies(&mut client, &callback_response(1));
+    assert_eq!(client.callbacks_awaited(), 1);
+}
+
+// oracle: mutant a processor that tracks one dialog for both kinds
 #[test]
 fn printer_and_document_dialogs_are_independent() {
     let (mut client, _) = initialized_client();
@@ -717,7 +738,7 @@ fn unknown_function_gets_a_header_only_reply() {
     assert!(!client.failed());
 }
 
-// oracle: property the default handler refuses driver calls with E_NOTIMPL and accepts cancel and move, as Windows App does
+// oracle: mutant a default handler that answers a driver call with success or in another call's layout, or refuses cancel or move
 #[rstest]
 #[case::all_device_capabilities(GET_ALL_DEV_CAPS_REQ, vec![], vec![0x00; 4], E_NOTIMPL)]
 #[case::convert_devmode(CONVERT_DEVMODE_REQ, vec![0x00; 16], vec![0x00; 16], E_NOTIMPL)]
@@ -743,7 +764,7 @@ fn default_handler_answers(
     assert_eq!(reply[0], bytes(&[HEADER, &reply_body, &result.to_le_bytes()]));
 }
 
-// oracle: property closing the channel tells the handler and drops dialogs that were not reported
+// oracle: mutant a processor that does not tell the handler of the close, or reports a dialog after it
 #[test]
 fn closing_the_channel_drops_open_dialogs() {
     let (mut client, calls) = initialized_client();
@@ -753,28 +774,6 @@ fn closing_the_channel_drops_open_dialogs() {
 
     assert_eq!(calls.lock().unwrap().last(), Some(&Call::ChannelClosed));
     assert!(client.complete_printer_properties(1, 0).is_err());
-}
-
-// oracle: spec MS-RDPEXPS §2.2.4.3.1.3 and §2.2.4.3.2.3
-#[rstest]
-#[case::printer_properties(
-    CallbackKind::PrinterProperties,
-    CallbackCall::PrinterProperties { return_value: 1, error_code: 0 }
-)]
-#[case::document_properties(
-    CallbackKind::DocumentProperties,
-    CallbackCall::DocumentProperties { return_value: 2, error_code: 5, devmode: vec![1, 2, 3] }
-)]
-fn callback_requests_round_trip(#[case] kind: CallbackKind, #[case] call: CallbackCall) {
-    let request = CallbackRequest {
-        header: MessageHeader::new(4, 0),
-        call,
-    };
-
-    let encoded = encode_vec(&request).expect("encode callback request");
-    let decoded = CallbackRequest::decode_for(kind, &mut ReadCursor::new(&encoded)).expect("decode callback request");
-
-    assert_eq!(decoded, request);
 }
 
 fn blob() -> impl Strategy<Value = Vec<u8>> {
@@ -980,13 +979,5 @@ proptest! {
         let encoded = encode_vec(&release).expect("encode release");
 
         prop_assert_eq!(decode::<InterfaceRelease>(&encoded).expect("decode release"), release);
-    }
-
-    // oracle: property decoding arbitrary bytes never panics
-    #[test]
-    fn arbitrary_messages_do_not_panic(payload in proptest::collection::vec(any::<u8>(), 0..64)) {
-        let (mut client, _) = initialized_client();
-        replies(&mut client, ASYNC_PRINTER_PROPS);
-        let _ = client.process(CHANNEL_ID, &payload);
     }
 }

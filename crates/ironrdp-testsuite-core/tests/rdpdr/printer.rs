@@ -540,8 +540,7 @@ impl ironrdp_rdpdr::RdpdrBackend for XpsTrackingBackend {
     }
 }
 
-// MS-RDPEPC 2.2.2.1: RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT tells the server the client prints XPS, and MS-RDPEPC
-// 2.2.2.2 has the server answer with DR_PRN_USING_XPS for the printers it switches to XPS.
+// oracle: spec MS-RDPEPC §2.2.2.1 (RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT marks a printer that supports XPS) and §2.2.2.2 (DR_PRN_USING_XPS is received only for such printers, which the client then marks in XPS mode)
 #[test]
 fn xps_printer_announces_the_xps_flag_and_hands_the_xps_switch_to_the_backend() {
     let backend = XpsTrackingBackend::default();

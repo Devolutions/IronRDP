@@ -7,18 +7,34 @@
 
 use core::ffi::c_void;
 use core::time::Duration;
+use std::sync::mpsc::sync_channel;
 
 use tracing::{debug, warn};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, E_FAIL, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Storage::Xps::Printing::{
     IXpsPrintJob, IXpsPrintJobStream, StartXpsPrintJob, XPS_JOB_COMPLETED, XPS_JOB_STATUS,
 };
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize, ISequentialStream};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{Error, HSTRING};
 
-/// How long closing a job waits for the XPS print API to finish spooling it.
+/// How long a finished job is watched for the XPS print API to spool it.
 const SPOOL_WAIT: Duration = Duration::from_secs(120);
+
+/// Writes all of `data` to `stream`.
+pub(super) fn write_all(stream: &ISequentialStream, mut data: &[u8]) -> windows::core::Result<()> {
+    while !data.is_empty() {
+        let chunk = u32::try_from(data.len()).unwrap_or(u32::MAX);
+        let mut written = 0u32;
+        // SAFETY: `data` is readable for `chunk` bytes and `written` is writable.
+        unsafe { stream.Write(data.as_ptr().cast::<c_void>(), chunk, Some(&mut written)) }.ok()?;
+        if written == 0 {
+            return Err(Error::from_hresult(E_FAIL));
+        }
+        data = &data[usize::try_from(written).unwrap_or(data.len()).min(data.len())..];
+    }
+    Ok(())
+}
 
 /// Initializes COM on the current thread for the lifetime of the guard.
 struct ComGuard;
@@ -56,7 +72,8 @@ pub(super) struct XpsPrintJob {
     // Field order matters: the COM objects are released before COM is uninitialized.
     job: IXpsPrintJob,
     document: Option<IXpsPrintJobStream>,
-    completion: OwnedEvent,
+    /// Signaled once the job is spooled; `None` once `finish` handed it to the thread that watches the job.
+    completion: Option<OwnedEvent>,
     finished: bool,
     _com: ComGuard,
 }
@@ -92,32 +109,26 @@ impl XpsPrintJob {
         Ok(Self {
             job,
             document,
-            completion,
+            completion: Some(completion),
             finished: false,
             _com: com,
         })
     }
 
     /// Appends document bytes.
-    pub(super) fn write(&mut self, mut data: &[u8]) -> windows::core::Result<()> {
+    pub(super) fn write(&mut self, data: &[u8]) -> windows::core::Result<()> {
         let document = self
             .document
             .as_ref()
             .ok_or_else(|| Error::from_hresult(windows::Win32::Foundation::E_UNEXPECTED))?;
-        while !data.is_empty() {
-            let chunk = u32::try_from(data.len()).unwrap_or(u32::MAX);
-            let mut written = 0u32;
-            // SAFETY: `data` is readable for `chunk` bytes and `written` is writable.
-            unsafe { document.Write(data.as_ptr().cast::<c_void>(), chunk, Some(&mut written)) }.ok()?;
-            if written == 0 {
-                return Err(Error::from_hresult(windows::Win32::Foundation::E_FAIL));
-            }
-            data = &data[usize::try_from(written).unwrap_or(data.len()).min(data.len())..];
-        }
-        Ok(())
+        write_all(document, data)
     }
 
-    /// Closes the document and waits for the job to be spooled.
+    /// Closes the document and leaves the job to spool, watched by a thread of its own that logs how it ends.
+    ///
+    /// The printer worker serves every redirected printer, and spooling a large document takes long, so it does not
+    /// wait; a job that fails to spool is not reported to the server.
+    // UNTESTED: the printer worker takes the next request while the job spools; no test prints through a real queue.
     pub(super) fn finish(mut self) -> windows::core::Result<()> {
         if let Some(document) = self.document.take() {
             // SAFETY: The stream is open; closing it ends the document.
@@ -125,6 +136,52 @@ impl XpsPrintJob {
         }
         // The document is complete, so the job is no longer cancelled on drop.
         self.finished = true;
+        let Some(completion) = self.completion.take() else {
+            return Ok(());
+        };
+        let spooling = Spooling {
+            job: self.job.clone(),
+            completion,
+        };
+        let (joined, joined_rx) = sync_channel(1);
+        let spawned = std::thread::Builder::new()
+            .name("ironrdp-xps-spool".to_owned())
+            .spawn(move || {
+                let com = ComGuard::new();
+                // The printer worker leaves COM once this thread is in it, which keeps the job alive.
+                let _ = joined.send(());
+                match com {
+                    Ok(_com) => spooling.wait(),
+                    Err(error) => {
+                        warn!(%error, "Failed to watch an XPS print job");
+                        // Releasing the job needs COM; leaking it lets the job spool.
+                        core::mem::forget(spooling);
+                    }
+                }
+            });
+        match spawned {
+            Ok(_) => {
+                let _ = joined_rx.recv();
+            }
+            Err(error) => warn!(%error, "Failed to watch an XPS print job"),
+        }
+        Ok(())
+    }
+}
+
+/// A closed XPS print job still spooling, and the event signaled once it is done.
+struct Spooling {
+    job: IXpsPrintJob,
+    completion: OwnedEvent,
+}
+
+// SAFETY: The job belongs to the multithreaded apartment, whose objects any thread in it may use; the thread it moves
+// to joins the apartment before using it.
+unsafe impl Send for Spooling {}
+
+impl Spooling {
+    /// Waits for the job to be spooled and logs how it ended.
+    fn wait(self) {
         // SAFETY: The event handle is valid for the lifetime of `self`.
         let wait = unsafe {
             WaitForSingleObject(
@@ -133,22 +190,18 @@ impl XpsPrintJob {
             )
         };
         if wait != WAIT_OBJECT_0 {
-            // The job keeps spooling in the background; the client cannot do more than report it.
             warn!("XPS print job did not finish spooling in time");
-            return Ok(());
+            return;
         }
         let mut status = XPS_JOB_STATUS::default();
         // SAFETY: `status` is writable.
-        unsafe { self.job.GetJobStatus(&mut status) }?;
-        if status.completion != XPS_JOB_COMPLETED {
-            return Err(Error::from_hresult(if status.jobStatus.is_err() {
-                status.jobStatus
-            } else {
-                windows::Win32::Foundation::E_FAIL
-            }));
+        if let Err(error) = unsafe { self.job.GetJobStatus(&mut status) } {
+            warn!(%error, "Failed to read the status of an XPS print job");
+        } else if status.completion != XPS_JOB_COMPLETED {
+            warn!(error = %Error::from_hresult(status.jobStatus), "XPS print job failed to spool");
+        } else {
+            debug!(job_id = status.jobId, "XPS print job spooled");
         }
-        debug!(job_id = status.jobId, "XPS print job spooled");
-        Ok(())
     }
 }
 
