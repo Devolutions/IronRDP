@@ -846,7 +846,10 @@ impl DrawingOrderCapabilities {
             ClientCacheLimits::DESKTOP_SAVE_SIZE,
             0,
         );
-        // The orders the session renders.
+        // The client advertises exactly the primary orders that the session's GDI (`draw_primary`) renders: the server
+        // may send any order whose orderSupport entry is set ([MS-RDPBCGR] 2.2.7.1.3), and an order it cannot render
+        // would leave the screen wrong.
+        // An index joins this list together with its renderer and drawing tests.
         // OpaqueRect has no index of its own: TS_NEG_PATBLT_INDEX covers it ([MS-RDPBCGR] 2.2.7.1.3).
         // The nine-grid orders draw from the NineGrid Bitmap Cache, which needs the Create NineGrid Bitmap order and
         // the DrawNineGrid Cache Capability Set ([MS-RDPEGDI] 2.2.2.2.1.1.2.21), neither of which the session has.

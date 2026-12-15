@@ -1711,6 +1711,37 @@ fn ellipse_cb_fills_with_its_brush_within_the_bounds() {
     assert_eq!(pixel(&image, 20, 13), BLACK);
 }
 
+/// An EllipseCB order with every field present and the brush of [`polygon_cb_hatched`]: row 3 of every 8 takes the
+/// foreground color, red, and the others the background color, white.
+fn ellipse_cb_hatched([left, top, right, bottom]: [u16; 4], rop2: u8) -> Vec<u8> {
+    let mut order = vec![0x09, 0x1a, 0xff, 0x1f];
+    for value in [left, top, right, bottom] {
+        order.extend_from_slice(&i16_bytes(value));
+    }
+    order.extend_from_slice(&[rop2, ALTERNATE]);
+    order.extend_from_slice(&[0xff, 0xff, 0xff]); // BackColor
+    order.extend_from_slice(&[0xff, 0x00, 0x00]); // ForeColor
+    order.extend_from_slice(&[0, 0, 0x02, 0x00]); // BrushOrgX, BrushOrgY, BS_HATCHED, HS_HORIZONTAL
+    order.extend_from_slice(&[0; 7]); // BrushExtra
+    order
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.20 (EllipseCB: the high bit of bRop2 selects the TRANSPARENT or OPAQUE
+// background mode, and the low 5 bits the ROP2 operation)
+#[test]
+fn ellipse_cb_background_mode_follows_the_high_bit_of_its_rop2() {
+    let (mut stage, mut image) = stage(Some(32));
+    let mut orders = ellipse_cb_hatched([0, 0, 15, 15], R2_COPYPEN);
+    orders.extend_from_slice(&ellipse_cb_hatched([16, 0, 31, 15], 0x80 | R2_COPYPEN));
+    draw(&mut stage, &mut image, 2, &orders);
+    // Opaque: the background rows take the background color.
+    assert_eq!(pixel(&image, 8, 3), RED);
+    assert_eq!(pixel(&image, 8, 7), WHITE);
+    // Transparent: the background rows are left as they were.
+    assert_eq!(pixel(&image, 24, 3), RED);
+    assert_eq!(pixel(&image, 24, 7), BLACK);
+}
+
 /// A SaveBitmap order with every field present and a type change.
 fn save_bitmap(position: u32, [left, top, right, bottom]: [u16; 4], operation: u8) -> Vec<u8> {
     let mut order = vec![0x09, 0x0b, 0x3f];

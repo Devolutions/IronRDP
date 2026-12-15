@@ -367,9 +367,10 @@ fn confirm_active_advertises_drawing_orders_only_when_enabled() {
             })
             .unwrap()
     };
-    // oracle: spec MS-RDPBCGR §2.2.7.1.3 (orderSupport flags the primary orders the client supports): an order is
-    // advertised when tests/session/drawing_orders.rs shows the session drawing it, as for SaveBitmap, PolygonSC,
-    // PolygonCB, EllipseSC and EllipseCB
+    // oracle: spec MS-RDPBCGR §2.2.7.1.3 (orderSupport flags the primary orders the client supports), with the rule
+    // stated where the connector builds the list: it advertises exactly the orders the session renders.
+    // tests/session/drawing_orders.rs shows the session drawing SaveBitmap, PolygonSC, PolygonCB, EllipseSC and
+    // EllipseCB.
     let indices = [
         (OrderSupportIndex::DstBlt, "DstBlt", true),
         (OrderSupportIndex::PatBlt, "PatBlt", true),

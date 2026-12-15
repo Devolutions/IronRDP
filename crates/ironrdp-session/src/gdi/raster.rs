@@ -735,19 +735,23 @@ fn for_each_saved_pixel(rect: &Rect, area: &Rect, position: u32, mut copy: impl 
         return;
     };
     let area = rect.intersect(area);
-    for y in area.top..area.bottom {
-        let row = usize::try_from(i64::from(y) - i64::from(rect.top)).unwrap_or(usize::MAX);
+    // INVARIANT: the area lies within `rect`, so its offsets from the top-left corner of `rect` are not negative.
+    let (Ok(first_row), Ok(first_offset)) = (
+        usize::try_from(i64::from(area.top) - i64::from(rect.top)),
+        usize::try_from(i64::from(area.left) - i64::from(rect.left)),
+    ) else {
+        return;
+    };
+    for (row, y) in (first_row..).zip(area.top..area.bottom) {
         let Some(first) = (row / strip_height)
             .checked_mul(width)
             .and_then(|offset| offset.checked_add(start))
         else {
             return;
         };
-        for x in area.left..area.right {
-            let column = usize::try_from(i64::from(x) - i64::from(rect.left))
-                .ok()
-                .and_then(|offset| offset.checked_add(first))
-                .filter(|&column| column < columns);
+        for (offset, x) in (first_offset..).zip(area.left..area.right) {
+            // The width and position come from the server, so the column can lie past the Save Bitmap.
+            let column = offset.checked_add(first).filter(|&column| column < columns);
             let Some(column) = column else {
                 // The later pixels of this row are further on.
                 break;
