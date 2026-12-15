@@ -238,5 +238,6 @@ fn a_slow_provider_does_not_hold_up_device_selection() {
     assert!(selected_meanwhile, "device selection waited for the provider");
     assert_eq!(selector.join().unwrap().expect("process PDU"), 0);
     assert_eq!(notifier.join().unwrap().expect("process PDU"), 0);
+    // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdpaudio/PROTOCOL.md §Set playback device (the client switches to the listed playback endpoint `deviceId` names; device 2 is the headphones in the provider's list)
     assert_eq!(*selected.lock().unwrap(), [headphones().endpoint_id]);
 }

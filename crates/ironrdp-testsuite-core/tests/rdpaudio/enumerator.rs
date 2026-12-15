@@ -278,9 +278,10 @@ fn malformed_pdus_are_ignored(#[case] pdu: &[u8]) {
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdpaudio/PROTOCOL.md §Device list (a name of at most 259 code units)
 #[test]
 fn a_device_name_longer_than_windows_sends_is_not_encoded() {
-    let pdu = device_list_pdu("n".repeat(MAX_NAME_CHARS + 1), "{1}".to_owned());
+    let entry = |name_chars: usize| device_list_pdu("n".repeat(name_chars), "{1}".to_owned());
 
-    assert!(encode_vec(&pdu).is_err());
+    assert!(encode_vec(&entry(259)).is_ok());
+    assert!(encode_vec(&entry(260)).is_err());
 }
 
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdpaudio/PROTOCOL.md §Device list (a persistent ID of at most 255 code units)
