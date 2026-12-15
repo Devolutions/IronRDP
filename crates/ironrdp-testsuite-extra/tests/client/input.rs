@@ -59,7 +59,7 @@ async fn an_input_reservation_cannot_block_idle_transports() {
 // TS_FP_UPDATE_PTR_DEFAULT
 const POINTER: [u8; 5] = [0, 5, 6, 0, 0];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Reader {
     Tcp,
     Udp,
@@ -67,18 +67,19 @@ enum Reader {
 
 // oracle: mutants carrying a partial count across idle, opening either reader
 // early, or resetting the priority counter on every session-loop iteration.
+#[rstest::rstest]
+#[case::tcp(Reader::Tcp)]
+#[case::udp(Reader::Udp)]
 #[tokio::test(start_paused = true)]
-async fn a_fresh_input_burst_defers_each_reader_for_eight_turns() {
-    for reader in [Reader::Tcp, Reader::Udp] {
-        // A ready read competes with the ninth input. Either can win.
-        // Repeat with just one ready reader so neither hides the other.
-        let mut progressed = false;
-        for _ in 0..32 {
-            tokio::task::yield_now().await;
-            progressed |= read_during_burst(reader).await;
-        }
-        assert!(progressed, "a ready transport never ran with input still queued");
+async fn a_fresh_input_burst_defers_each_reader_for_eight_turns(#[case] reader: Reader) {
+    // A ready read competes with the ninth input.
+    // Repeat with just one ready reader so neither hides the other.
+    let mut progressed = false;
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+        progressed |= read_during_burst(reader).await;
     }
+    assert!(progressed, "a ready transport never ran with input still queued");
 }
 
 async fn read_during_burst(reader: Reader) -> bool {
@@ -112,7 +113,8 @@ async fn read_during_burst(reader: Reader) -> bool {
         close,
     ));
     let mut cx = Context::from_waker(Waker::noop());
-    // Fill the stream, then go idle for a turn. The next write blocks,
+    // Fill the stream, then go idle for a turn.
+    // The next write blocks,
     // letting us queue the entire second burst before the next select.
     for _ in 0..5 {
         send();
@@ -128,7 +130,8 @@ async fn read_during_burst(reader: Reader) -> bool {
         Reader::Udp => datagram.try_send(Vec::new().into()).unwrap(),
     }
 
-    // Free one key pair at a time. The peer cannot accept another update
+    // Free one key pair at a time.
+    // The peer cannot accept another update
     // until the corresponding read actually runs.
     for turn in 1..=9 {
         let mut pair = [0; 6];
@@ -200,13 +203,49 @@ fn connection() -> ironrdp_connector::ConnectionResult {
     }
 }
 
+enum SignalAt {
+    BlockedWrite,
+    Queued,
+    Drained,
+}
+
+// oracle: a non-cancelable mouse write would stay pending until the peer reads again.
+#[tokio::test(start_paused = true)]
+async fn user_close_cancels_a_blocked_write_with_input_queued() {
+    let (_channels, channel) = mpsc::unbounded_channel();
+    let (stop, close) = watch::channel(false);
+    let result = with_queued_input(channel, close, SignalAt::BlockedWrite, || stop.send(true).unwrap()).await;
+    assert!(matches!(result, Poll::Ready(Ok(true))));
+}
+
+// oracle: gating clipboard events with the transport readers would let input
+// win every time.
+// Each keyboard write then blocks until the peer reads again.
+#[tokio::test(start_paused = true)]
+async fn clipboard_channel_loss_can_interrupt_queued_input() {
+    // Tokio may choose either ready branch.
+    // Check that the channel can win.
+    let mut interrupted = false;
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+        let (channels, channel) = mpsc::unbounded_channel();
+        let (_stop, close) = watch::channel(false);
+        if let Poll::Ready(result) = with_queued_input(channel, close, SignalAt::Queued, || drop(channels)).await {
+            assert!(result.is_err(), "channel loss was reported as a user close");
+            interrupted = true;
+            break;
+        }
+    }
+    assert!(interrupted, "queued input blocked every clipboard signal");
+}
+
 // oracle: mutant suppressing user shutdown after an input burst.
 #[tokio::test(start_paused = true)]
 async fn user_close_after_queued_input_ends_the_session_cleanly() {
     for _ in 0..16 {
         let (_channels, channel) = mpsc::unbounded_channel();
         let (stop, close) = watch::channel(false);
-        let result = after_queued_input(channel, close, || stop.send(true).unwrap()).await;
+        let result = with_queued_input(channel, close, SignalAt::Drained, || stop.send(true).unwrap()).await;
         assert!(matches!(result, Poll::Ready(Ok(true))));
     }
 }
@@ -217,7 +256,7 @@ async fn clipboard_channel_loss_after_queued_input_reports_an_error() {
     for _ in 0..16 {
         let (channels, channel) = mpsc::unbounded_channel();
         let (_stop, close) = watch::channel(false);
-        let result = after_queued_input(channel, close, || drop(channels)).await;
+        let result = with_queued_input(channel, close, SignalAt::Drained, || drop(channels)).await;
         assert!(matches!(
             result,
             Poll::Ready(Err(err)) if err.to_string().contains("clipboard event channel closed")
@@ -227,9 +266,10 @@ async fn clipboard_channel_loss_after_queued_input_reports_an_error() {
 
 // oracle: mutant omitting either read guard lets that transport take bytes before the input write.
 // Each test repeats the race because Tokio varies the polling order of ready branches.
-async fn after_queued_input(
+async fn with_queued_input(
     channel: mpsc::UnboundedReceiver<RdpInputEvent>,
     close: watch::Receiver<bool>,
+    when: SignalAt,
     finish: impl FnOnce(),
 ) -> Poll<ironrdp_session::SessionResult<bool>> {
     use core::pin::Pin;
@@ -279,6 +319,13 @@ async fn after_queued_input(
     tokio::time::advance(core::time::Duration::from_millis(10)).await;
     assert!(session.as_mut().poll(&mut cx).is_pending());
 
+    sender.try_send(RdpInputEvent::FastPath(keys.into())).unwrap();
+    if matches!(when, SignalAt::BlockedWrite) {
+        // The peer has read nothing, so only cancellation can finish this write.
+        finish();
+        return session.as_mut().poll(&mut cx);
+    }
+
     // Both transports and the keyboard are ready before the next select begins.
     let read = |peer: &mut tokio::io::DuplexStream, buffer: &mut [u8]| {
         let mut cx = Context::from_waker(Waker::noop());
@@ -290,7 +337,11 @@ async fn after_queued_input(
     read(&mut peer, &mut received[..5]);
     peer.write_all(&POINTER).await.unwrap();
     datagram.try_send(vec![1].into()).unwrap();
-    sender.try_send(RdpInputEvent::FastPath(keys.into())).unwrap();
+    if matches!(when, SignalAt::Queued) {
+        // If input wins, its write cannot finish until the peer reads again.
+        finish();
+        return session.as_mut().poll(&mut cx);
+    }
     assert!(session.as_mut().poll(&mut cx).is_pending());
     assert_eq!(datagram.capacity(), 0, "UDP ran ahead of input");
     assert!(

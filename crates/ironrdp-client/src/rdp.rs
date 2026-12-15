@@ -5260,9 +5260,10 @@ async fn active_session(
                     "reliable UDP tunnel closed"
                 )));
             }
-            // UNTESTED: keep close signals, timers, audio and channel responses eligible during a read deferral.
+            // UNTESTED: close signals, timers and audio stay eligible on a deferred turn.
             // Blocking them delays shutdown and protocol work.
-            // Check that each can still win against pending input on the turn that gates reads.
+            // Check each against pending input as the test does for clipboard channel loss.
+            // Writes can also be canceled directly.
             // An idle select has already checked its guards when new input arrives.
             let defer_read = !graceful_shutdown_sent && input_priority.defer_read(input_event_receiver);
             tokio::select! {
