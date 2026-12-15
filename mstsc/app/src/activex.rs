@@ -224,10 +224,12 @@ impl Control {
         );
 
         if profile.gateway_usage == GatewayUsage::Always {
-            note(control.object("TransportSettings4").and_then(|gateway| {
+            // UNTESTED: A refused gateway setting must stop the connection to avoid direct routing.
+            // Exercise a control that rejects it.
+            control.object("TransportSettings4").and_then(|gateway| {
                 gateway.put("GatewayHostname", profile.gateway_host.trim())?;
                 gateway.put("GatewayUsageMethod", 1u32)
-            }));
+            })?;
         }
 
         // The control shares the device location by default, which the dialog has no control for, so it is switched off here.

@@ -105,7 +105,7 @@ The client remembers what stock `mstsc` remembers, in the same places, so both c
 | --- | --- | --- |
 | Recent computers | `...\Default`, `MRU0` to `MRU9` | When the server accepts the sign-in: the address as typed goes first, an earlier spelling that differs only in case is dropped, and ten are kept. |
 | Default settings | Hidden `Default.rdp` in Documents | When the client closes, unless the settings came from another file, and by **Save**. The dialog starts from it unless a file is given. |
-| User name hint | `...\Servers\<computer>\UsernameHint` | By the control when the sign-in completes. It fills in the credential prompt when neither the dialog nor saved credentials name an account. |
+| User name hint | `...\Servers\<computer>\UsernameHint` | Read when neither the dialog nor saved credentials name an account. The IronRDP control leaves it unchanged; the Windows control manages its own hint. |
 | Saved credentials | Credential Manager, `TERMSRV/<computer>` | When the server accepts a sign-in for which **Allow me to save credentials** or the prompt's **Remember me** was checked. |
 | Certificate exception | `...\Servers\<computer>\CertHash` | By the control when **Don't ask me again for connections to this computer** is ticked in its certificate warning. It covers only an untrusted issuer or a name mismatch for that exact certificate. |
 

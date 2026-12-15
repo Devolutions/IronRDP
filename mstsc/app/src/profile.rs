@@ -443,6 +443,9 @@ impl Profile {
         if self.audio_playback == AudioPlayback::Remote {
             found.push("playing audio on the remote computer");
         }
+        if matches!(self.gateway_usage, GatewayUsage::Never(2 | 3)) {
+            found.push("automatic or default RD Gateway selection");
+        }
         found
     }
 
@@ -462,7 +465,9 @@ impl Profile {
     ///
     /// The dialog does not edit the key, so it stays among the unmodelled keys and a file keeps it.
     pub(crate) fn smart_sizing(&self) -> bool {
-        self.unmodeled.get::<i32>("smart sizing").is_some_and(|value| value != 0)
+        self.unmodeled
+            .get::<i32>("smart sizing")
+            .is_some_and(|value| value != 0)
     }
 
     /// The desktop size to request in a window of `width` by `height` pixels, kept inside the limits the protocol allows.
@@ -737,6 +742,26 @@ mod tests {
         assert_eq!(
             profile.unsupported_requests(),
             ["restricted administration mode", "playing audio on the remote computer"]
+        );
+    }
+
+    #[test]
+    fn unsupported_gateway_modes_are_reported_when_loading_a_profile() {
+        // oracle: gatewayusagemethod 2 detects a gateway and 3 uses system defaults; neither is direct-only.
+        let mut properties = PropertySet::new();
+        for mode in [2, 3] {
+            properties.insert("gatewayusagemethod", mode);
+            assert!(
+                Profile::from_properties(&properties)
+                    .unsupported_requests()
+                    .contains(&"automatic or default RD Gateway selection")
+            );
+        }
+        properties.insert("gatewayusagemethod", 4);
+        assert!(
+            !Profile::from_properties(&properties)
+                .unsupported_requests()
+                .contains(&"automatic or default RD Gateway selection")
         );
     }
 

@@ -1,7 +1,7 @@
 //! The state stock `mstsc` keeps under `HKCU\Software\Microsoft\Terminal Server Client`, shared so both clients list the same computers.
 //!
 //! `Default\MRU0` to `MRU9` list the recent computers as typed, newest first.
-//! `Servers\<host>\UsernameHint` holds the account that last signed in to a host; the hosted control writes it once a sign-in completes.
+//! `Servers\<host>\UsernameHint` holds an account hint written by Windows Remote Desktop.
 
 use std::io;
 

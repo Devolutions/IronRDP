@@ -144,12 +144,7 @@ pub(crate) fn letterbox(client: (i32, i32), desktop: (i32, i32)) -> (i32, i32, i
     // Both values are at most the client's, which fits in i32.
     let width = i32::try_from(width).unwrap_or(client_width).max(1);
     let height = i32::try_from(height).unwrap_or(client_height).max(1);
-    (
-        (client_width - width) / 2,
-        (client_height - height) / 2,
-        width,
-        height,
-    )
+    ((client_width - width) / 2, (client_height - height) / 2, width, height)
 }
 
 #[cfg(test)]

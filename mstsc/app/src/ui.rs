@@ -1386,13 +1386,10 @@ impl Shell {
                 return;
             };
             let enabled = !session.smart_sizing;
-            session
-                .control
-                .set_smart_sizing(enabled)
-                .map(|()| {
-                    session.smart_sizing = enabled;
-                    enabled
-                })
+            session.control.set_smart_sizing(enabled).map(|()| {
+                session.smart_sizing = enabled;
+                enabled
+            })
         };
         match applied {
             Ok(enabled) => {
