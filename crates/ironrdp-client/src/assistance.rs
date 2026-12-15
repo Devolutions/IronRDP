@@ -10,15 +10,23 @@
 //! - the `remdesk` channel proves to the novice that the expert holds the invitation ([MS-RA]);
 //! - the `encomsp` channel reports what the novice shares and carries control requests ([MS-RDPEMC]).
 //!
+//! The novice's TLS certificate goes through the configured certificate validation.
+//! The `KH` and `KH2` key hashes of a second-type invitation are not checked: they hash the server certificate of
+//! the Server Security Data ([MS-RAI] 2.2.2), which a TLS connection does not carry ([MS-RDPBCGR] 2.2.1.4.3), and
+//! FreeRDP does not check them either.
+//!
 //! The session reports progress as [`RdpOutputEvent::RemoteAssistance`] events, and
 //! [`RdpInputSender::remote_assistance_control`](crate::rdp::RdpInputSender::remote_assistance_control) asks the novice
 //! for control of the shared desktop or gives it back.
 //!
 //! [MS-RA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-ra/
 //! [MS-RAI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rai/
+//! [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
 //! [MS-RDPEMC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemc/
 
 use core::fmt;
+
+use anyhow::Context as _;
 
 use ironrdp_assistance::encomsp::client::{EncomspClient, EncomspClientHandler};
 use ironrdp_assistance::encomsp::pdu::{
@@ -55,7 +63,7 @@ impl RemoteAssistance {
             "the Remote Assistance invitation lists no address of the novice's machine"
         );
         let remdesk = RemdeskClientConfig::from_invitation(&invitation, &password, DEFAULT_EXPERT_NAME.to_owned())
-            .map_err(|error| anyhow::anyhow!("unusable Remote Assistance invitation: {error}"))?;
+            .context("unusable Remote Assistance invitation")?;
         Ok(Self {
             invitation,
             remdesk,
@@ -68,8 +76,8 @@ impl RemoteAssistance {
     /// `password` also decrypts the ticket of a second-type invitation.
     pub fn from_invitation_file(document: &[u8], password: impl Into<String>) -> anyhow::Result<Self> {
         let password = password.into();
-        let invitation = Invitation::parse_bytes(document, Some(&password))
-            .map_err(|error| anyhow::anyhow!("invalid Remote Assistance invitation: {error}"))?;
+        let invitation =
+            Invitation::parse_bytes(document, Some(&password)).context("invalid Remote Assistance invitation")?;
         Self::new(invitation, password)
     }
 
@@ -181,28 +189,22 @@ struct RemdeskEvents {
     output_event_sender: OutputEventSender,
 }
 
-impl RemdeskEvents {
-    fn report(&self, event: RemoteAssistanceEvent) {
-        self.output_event_sender.defer(RdpOutputEvent::RemoteAssistance(event));
-    }
-}
-
 impl RemdeskClientHandler for RemdeskEvents {
     fn established(&mut self) {
-        self.report(RemoteAssistanceEvent::Established);
+        report(&self.output_event_sender, RemoteAssistanceEvent::Established);
     }
 
     fn rejected(&mut self, result: RaErrorCode) {
         warn!(result = result.0, "The novice refused the Remote Assistance expert");
-        self.report(RemoteAssistanceEvent::Rejected(result));
+        report(&self.output_event_sender, RemoteAssistanceEvent::Rejected(result));
     }
 
     fn result(&mut self, result: RaErrorCode) {
-        self.report(RemoteAssistanceEvent::Result(result));
+        report(&self.output_event_sender, RemoteAssistanceEvent::Result(result));
     }
 
     fn disconnected(&mut self) {
-        self.report(RemoteAssistanceEvent::Disconnected);
+        report(&self.output_event_sender, RemoteAssistanceEvent::Disconnected);
     }
 }
 
@@ -222,10 +224,9 @@ impl fmt::Debug for EncomspEvents {
     }
 }
 
-impl EncomspEvents {
-    fn report(&self, event: RemoteAssistanceEvent) {
-        self.output_event_sender.defer(RdpOutputEvent::RemoteAssistance(event));
-    }
+/// Hands a Remote Assistance event to the embedder once the current batch of outputs is processed.
+fn report(output_event_sender: &OutputEventSender, event: RemoteAssistanceEvent) {
+    output_event_sender.defer(RdpOutputEvent::RemoteAssistance(event));
 }
 
 impl EncomspClientHandler for EncomspEvents {
@@ -235,7 +236,10 @@ impl EncomspClientHandler for EncomspEvents {
         }
         let may_view = pdu.flags.contains(ParticipantFlags::MAY_VIEW);
         let may_interact = pdu.flags.contains(ParticipantFlags::MAY_INTERACT);
-        self.report(RemoteAssistanceEvent::Permissions { may_view, may_interact });
+        report(
+            &self.output_event_sender,
+            RemoteAssistanceEvent::Permissions { may_view, may_interact },
+        );
 
         // FreeRDP asks once, when the novice first lets the expert view without interacting; asking again each time
         // the novice takes control back would override the novice's choice.
@@ -257,18 +261,21 @@ impl EncomspClientHandler for EncomspEvents {
     }
 
     fn control_level_change_response(&mut self, pdu: ChangeParticipantControlLevelResponsePdu) {
-        self.report(RemoteAssistanceEvent::ControlRequestAnswered {
-            view: pdu.flags.contains(ControlLevelFlags::REQUEST_VIEW),
-            interact: pdu.flags.contains(ControlLevelFlags::REQUEST_INTERACT),
-            reason_code: pdu.reason_code,
-        });
+        report(
+            &self.output_event_sender,
+            RemoteAssistanceEvent::ControlRequestAnswered {
+                view: pdu.flags.contains(ControlLevelFlags::REQUEST_VIEW),
+                interact: pdu.flags.contains(ControlLevelFlags::REQUEST_INTERACT),
+                reason_code: pdu.reason_code,
+            },
+        );
     }
 
     fn graphics_stream_paused(&mut self) {
-        self.report(RemoteAssistanceEvent::SharingPaused);
+        report(&self.output_event_sender, RemoteAssistanceEvent::SharingPaused);
     }
 
     fn graphics_stream_resumed(&mut self) {
-        self.report(RemoteAssistanceEvent::SharingResumed);
+        report(&self.output_event_sender, RemoteAssistanceEvent::SharingResumed);
     }
 }

@@ -104,8 +104,8 @@ fn the_connection_answers_the_invitation() {
     assert_eq!(connector.work_dir, SESSION_ID);
 }
 
-// oracle: spec MS-RA §2.2.7.2 (the Password field of the Client Info PDU MUST be "*", so explicit credentials set
-// before the invitation must not reach the novice)
+// oracle: spec MS-RA §2.2.7.2 ("Password (Variable): This field MUST be filled with "*"", so the password of explicit
+// credentials set before the invitation must not reach the novice)
 #[test]
 fn explicit_credentials_give_way_to_the_invitation() {
     let config = builder()
@@ -146,7 +146,8 @@ fn the_explicit_user_name_is_kept_when_the_invitation_names_none() {
     assert_eq!(password, "*");
 }
 
-// oracle: spec MS-RA §2.2.7.2 (WorkingDir carries the help session ID, which RemoteApp mode would leave empty)
+// oracle: spec MS-RA §2.2.7.2 (WorkingDir is the ID string of the Auth String Node)
+// oracle: mutant guard against keeping RemoteApp mode, in which the client sends an empty working directory
 #[test]
 fn remote_app_mode_is_turned_off() {
     let config = builder()
@@ -291,7 +292,6 @@ async fn the_answer_to_a_control_request_is_reported() {
     );
 }
 
-/// The next deferred output event, when it is a Remote Assistance event.
 /// A port on the loopback interface that nothing listens on.
 fn closed_port() -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
@@ -305,8 +305,9 @@ fn loopback(port: u16) -> MachineAddress {
     }
 }
 
-// oracle: reference FreeRDP/FreeRDP@16a7c2ec2fd0:libfreerdp/core/tcp.c (freerdp_tcp_connect_multi connects to every
-// address at once in Remote Assistance mode and keeps the first connection that succeeds)
+// oracle: reference FreeRDP/FreeRDP@16a7c2ec2fd0:libfreerdp/core/tcp.c (freerdp_tcp_connect_multi tries every
+// address of the invitation, not only the first)
+// The refused addresses fail at once, so this does not tell trying them all at once from trying them in turn.
 #[tokio::test]
 async fn the_reachable_address_is_connected_whatever_its_place() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -331,6 +332,7 @@ async fn no_reachable_address_fails_the_connection() {
     assert!(result.is_err());
 }
 
+/// The next deferred output event, when it is a Remote Assistance event.
 async fn next_event(sender: &OutputEventSender, receiver: &mut OutputEventReceiver) -> Option<RemoteAssistanceEvent> {
     match next_deferred_event(sender, receiver).await {
         Some(RdpOutputEvent::RemoteAssistance(event)) => Some(event),
@@ -338,15 +340,9 @@ async fn next_event(sender: &OutputEventSender, receiver: &mut OutputEventReceiv
     }
 }
 
-fn stage_with_encomsp() -> ActiveStage {
-    let (output_sender, _) = output_channel(1);
-    let (input_sender, _) = __test_ordered_input_channel();
-    let (_, encomsp) = assistance().__test_processors(&output_sender, &input_sender);
-    let mut channels = StaticChannelSet::new();
-    channels.insert(encomsp);
-    channels.attach_channel_id(core::any::TypeId::of::<EncomspClient>(), 1005);
+fn stage(static_channels: StaticChannelSet) -> ActiveStage {
     ActiveStageBuilder {
-        static_channels: channels,
+        static_channels,
         user_channel_id: 1002,
         io_channel_id: 1003,
         message_channel_id: None,
@@ -358,6 +354,29 @@ fn stage_with_encomsp() -> ActiveStage {
     .build()
 }
 
+/// An active stage whose encomsp channel has processed `orders`.
+fn stage_with_encomsp(orders: &[u8]) -> ActiveStage {
+    let (output_sender, _) = output_channel(4);
+    let (input_sender, _) = __test_ordered_input_channel();
+    let (_, mut encomsp) = assistance().__test_processors(&output_sender, &input_sender);
+    if !orders.is_empty() {
+        encomsp.process(orders).expect("process orders");
+    }
+    let mut channels = StaticChannelSet::new();
+    channels.insert(encomsp);
+    channels.attach_channel_id(core::any::TypeId::of::<EncomspClient>(), 1005);
+    stage(channels)
+}
+
+/// Asserts that `outputs` is a single response frame ending with the control level change request.
+fn assert_control_request(outputs: &[ActiveStageOutput], flags: ControlLevelFlags, participant_id: u32) {
+    let expected = encode_vec(&ChangeParticipantControlLevelPdu { flags, participant_id }).expect("encode request");
+    assert!(
+        matches!(outputs, [ActiveStageOutput::ResponseFrame(frame)] if frame.ends_with(&expected)),
+        "expected one response frame ending with the encoded control level change request, got {outputs:?}"
+    );
+}
+
 // oracle: spec MS-RDPEMC §2.2.4.3 (OD_PARTICIPANT_CTRL_CHANGE: REQUEST_VIEW and REQUEST_INTERACT to take control,
 // REQUEST_VIEW alone to give it back)
 // The participant ID is 0 because the sharing manager has not assigned one yet.
@@ -365,38 +384,32 @@ fn stage_with_encomsp() -> ActiveStage {
 #[case::take_control(true, ControlLevelFlags::REQUEST_VIEW.union(ControlLevelFlags::REQUEST_INTERACT))]
 #[case::give_control_back(false, ControlLevelFlags::REQUEST_VIEW)]
 fn a_control_request_is_sent_on_the_encomsp_channel(#[case] interact: bool, #[case] flags: ControlLevelFlags) {
-    let mut stage = stage_with_encomsp();
-    let expected = encode_vec(&ChangeParticipantControlLevelPdu {
-        flags,
-        participant_id: 0,
-    })
-    .expect("encode request");
+    let mut stage = stage_with_encomsp(&[]);
 
     let outputs = __test_remote_assistance_control(&mut stage, interact).expect("control request");
 
-    let [ActiveStageOutput::ResponseFrame(frame)] = outputs.as_slice() else {
-        panic!("expected one response frame, got {outputs:?}");
-    };
-    assert!(
-        frame.ends_with(&expected),
-        "the frame ends with the encoded control level change request"
+    assert_control_request(&outputs, flags, 0);
+}
+
+// oracle: spec MS-RDPEMC §3.2.5.2.1 (a Participant-Created PDU with IS_PARTICIPANT refers to the participant itself)
+// oracle: spec MS-RDPEMC §2.2.4.3 (ParticipantId identifies the participant whose control level changes)
+#[test]
+fn a_control_request_carries_the_assigned_participant_id() {
+    let mut stage = stage_with_encomsp(&participant_orders(ParticipantFlags::MAY_VIEW));
+
+    let outputs = __test_remote_assistance_control(&mut stage, true).expect("control request");
+
+    assert_control_request(
+        &outputs,
+        ControlLevelFlags::REQUEST_VIEW.union(ControlLevelFlags::REQUEST_INTERACT),
+        7,
     );
 }
 
 // oracle: mutant guard against failing a session that has no encomsp channel when the embedder asks for control.
 #[test]
 fn a_control_request_without_the_encomsp_channel_is_ignored() {
-    let mut stage = ActiveStageBuilder {
-        static_channels: StaticChannelSet::new(),
-        user_channel_id: 1002,
-        io_channel_id: 1003,
-        message_channel_id: None,
-        share_id: 1,
-        compression_type: None,
-        enable_server_pointer: false,
-        pointer_software_rendering: false,
-    }
-    .build();
+    let mut stage = stage(StaticChannelSet::new());
 
     let outputs = __test_remote_assistance_control(&mut stage, true).expect("control request");
 

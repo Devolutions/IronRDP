@@ -346,16 +346,17 @@ impl Config {
 impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("Config");
+        #[cfg_attr(
+            not(feature = "remote-assistance"),
+            expect(unused_mut, reason = "redacted for Remote Assistance only")
+        )]
+        let mut connector = self.connector.clone();
         // The working directory carries the help session ID of a Remote Assistance invitation ([MS-RA] 2.2.7.2).
         #[cfg(feature = "remote-assistance")]
-        let redacted = self.remote_assistance.is_some().then(|| {
-            let mut connector = self.connector.clone();
+        if self.remote_assistance.is_some() {
             connector.work_dir = "<redacted>".to_owned();
-            connector
-        });
-        #[cfg(not(feature = "remote-assistance"))]
-        let redacted: Option<ironrdp_connector::Config> = None;
-        s.field("connector", redacted.as_ref().unwrap_or(&self.connector));
+        }
+        s.field("connector", &connector);
         s.field("destination", &self.destination);
         s.field("transport", &self.transport);
         #[cfg(feature = "udp")]
@@ -1455,7 +1456,8 @@ impl ConfigBuilder {
     /// CredSSP and RemoteApp mode off, and sets the user name, password, alternate shell and working directory the
     /// novice expects in the Client Info PDU, as [`crate::assistance`] describes.
     /// Call it after any of those settings, which it overrides.
-    /// Explicit credentials are dropped, and their user name is kept only when the invitation names none.
+    /// Explicit credentials are dropped, with a warning for smart card credentials, and the user name of a user name and
+    /// password is kept only when the invitation names none.
     ///
     /// The working directory carries the help session ID ([MS-RA] 2.2.7.2), so it is left out of the
     /// [`PropertySet`], which `.rdp` exports are written from.
@@ -1473,7 +1475,11 @@ impl ConfigBuilder {
         // instead of "*".
         let credentials_username = match builder.credentials.take() {
             Some(ironrdp_connector::Credentials::UsernamePassword { username, .. }) => Some(username),
-            Some(ironrdp_connector::Credentials::SmartCard { .. }) | None => None,
+            Some(ironrdp_connector::Credentials::SmartCard { .. }) => {
+                tracing::warn!("Remote Assistance logs on without a smart card; ignoring the smart card credentials");
+                None
+            }
+            None => None,
         };
         // RemoteApp mode would send an empty alternate shell and working directory.
         let mut builder = builder
