@@ -2955,7 +2955,7 @@ fn build_connector(
 
     #[cfg(feature = "rdsext")]
     {
-        drdynvc = crate::rdsext::attach(drdynvc, &config.channels, &config.connector, input_sender);
+        drdynvc = crate::rdsext::attach(drdynvc, &config.channels, &config.connector, input_sender)?;
     }
 
     #[cfg(feature = "entra-auth")]

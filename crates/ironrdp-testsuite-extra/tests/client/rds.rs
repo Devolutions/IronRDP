@@ -142,6 +142,20 @@ async fn shared_pipes_register_the_named_pipe_channel() {
     assert_eq!(registered_channels(&config), [ironrdp_rdsext::named_pipe::CHANNEL_NAME]);
 }
 
+// oracle: mutant skipping the named pipe channel without a tokio runtime instead of failing the connection
+#[test]
+fn shared_pipes_outside_a_tokio_runtime_fail_the_connection() {
+    let config = complete_builder()
+        .with_named_pipes(vec![SharedPipe {
+            name: "pipe".to_owned(),
+            target_process_id: 0,
+        }])
+        .build()
+        .unwrap();
+
+    assert!(__test_build_connector(&config, None).is_err());
+}
+
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdsext/PROTOCOL.md §Allow-list (`UriAllowListState` 2 reads `shellExecuteRedirectionClientSettings.uriAllowList`, skipping elements that are not strings)
 #[test]
 fn a_broker_allow_list_keeps_only_its_strings() {

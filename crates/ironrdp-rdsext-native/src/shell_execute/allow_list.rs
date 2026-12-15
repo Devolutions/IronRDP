@@ -219,13 +219,35 @@ fn default_port(scheme: &str) -> Option<u16> {
     }
 }
 
-fn parse_rule(rule: &str) -> Option<Pattern> {
-    let (scheme, rest) = split_scheme(rule)?;
-    let (authority, path) = match rest.strip_prefix("//") {
+/// Splits a rule or a URI into its scheme, authority and path, which both are read alike: the scheme and host
+/// lowercased, the host without a trailing dot, and the path without the query and fragment.
+fn split(value: &str) -> Option<UriParts<'_>> {
+    let (scheme, rest) = split_scheme(value)?;
+    let (authority, rest) = match rest.strip_prefix("//") {
         Some(rest) => {
-            let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+            let (authority, rest) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
             let (host, port) = split_host_port(strip_user_info(authority))?;
             let host = host.trim_end_matches('.').to_lowercase();
+            (Some(UriAuthority { host, port }), rest)
+        }
+        None => (None, rest),
+    };
+    let path = rest.split(['?', '#']).next().unwrap_or_default();
+    Some(UriParts {
+        scheme,
+        authority,
+        path,
+    })
+}
+
+fn parse_rule(rule: &str) -> Option<Pattern> {
+    let UriParts {
+        scheme,
+        authority,
+        path,
+    } = split(rule)?;
+    let authority = match authority {
+        Some(UriAuthority { host, port }) => {
             let host_labels: Vec<String> = host.split('.').map(str::to_owned).collect();
             if host_labels.iter().any(String::is_empty) {
                 return None;
@@ -235,11 +257,10 @@ fn parse_rule(rule: &str) -> Option<Pattern> {
                 Some("*") => PortPattern::Any,
                 Some(port) => PortPattern::Exact(port.parse().ok()?),
             };
-            (Some(AuthorityPattern { host_labels, port }), path)
+            Some(AuthorityPattern { host_labels, port })
         }
-        None => (None, rest),
+        None => None,
     };
-    let path = path.split(['?', '#']).next().unwrap_or_default();
     let path = if path.is_empty() {
         PathPattern::Any
     } else if let Some(prefix) = path.strip_suffix('*') {
@@ -258,28 +279,16 @@ fn parse_uri(uri: &str) -> Option<UriParts<'_>> {
     if uri.chars().any(|c| c <= ' ' || c == '\u{7F}' || c == '\\') {
         return None;
     }
-    let (scheme, rest) = split_scheme(uri)?;
-    let (authority, rest) = match rest.strip_prefix("//") {
-        Some(rest) => {
-            let (authority, rest) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
-            let (host, port) = split_host_port(strip_user_info(authority))?;
-            let host = host.trim_end_matches('.').to_lowercase();
-            if host.is_empty() || host.contains(['*', '%']) {
-                return None;
-            }
-            (Some(UriAuthority { host, port }), rest)
-        }
-        None => (None, rest),
-    };
-    let path = rest.split(['?', '#']).next().unwrap_or_default();
-    if has_dot_segment(path) {
+    let parts = split(uri)?;
+    if parts
+        .authority
+        .as_ref()
+        .is_some_and(|authority| authority.host.is_empty() || authority.host.contains(['*', '%']))
+        || has_dot_segment(parts.path)
+    {
         return None;
     }
-    Some(UriParts {
-        scheme,
-        authority,
-        path,
-    })
+    Some(parts)
 }
 
 /// Returns whether `path` has a `.` or `..` segment, written as is or with `%2E` for a dot.

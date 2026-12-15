@@ -241,6 +241,23 @@ fn update_without_monitors_sends_nothing() {
     assert!(replies.is_empty());
 }
 
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdsext/PROTOCOL.md §Monitor configuration, Client behavior (no PDU without records) and Set monitor configuration (`sequenceNumber` counts the PDUs sent)
+#[test]
+fn incremental_update_without_changes_sends_nothing_and_keeps_the_sequence() {
+    let (mut client, _) = started_client(vec![physical_size_monitor()], INCREMENTAL);
+    process(&mut client, &caps_confirm(0x0001_0100));
+
+    let nothing = client.send_changes(Vec::new()).expect("send no changes");
+    let next = client
+        .send_changes(vec![MonitorRecord::removed(KEY)])
+        .expect("send changes");
+
+    assert!(nothing.is_empty());
+    let payloads = dvc_payloads(&next);
+    assert_eq!(payloads.len(), 1);
+    assert_eq!(payloads[0][8..12], [0x02, 0x00, 0x00, 0x00], "sequenceNumber");
+}
+
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdsext/PROTOCOL.md §Monitor configuration, Client behavior, which sends incremental updates under version 0x00010100 with the option on
 #[test]
 fn changes_are_incremental_under_the_extended_version() {

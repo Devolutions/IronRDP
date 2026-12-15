@@ -1147,7 +1147,8 @@ impl RpcApp {
                 self.text_input_area = area;
                 self.place_ime_area();
             }
-            // The viewer has no prompt, so a URI that waits for confirmation is declined when the request drops.
+            // The viewer leaves `UriRedirectionConfig::confirm` off: like Windows App, it opens a URI the `.rdp` file's
+            // allow-list covers without asking, so the request only reports the launch.
             RdpOutputEvent::UriRedirectionRequested(request) => {
                 debug!(request_id = request.request_id(), state = ?request.state(), "Session host asked to open a URI");
             }

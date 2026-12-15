@@ -163,14 +163,16 @@ fn describe_layout(layout: &LayoutMonitor, index: u32) -> MonitorDescription {
 
 /// Records for a full update: every monitor, added with all its properties.
 pub fn full_update(monitors: &[MonitorDescription]) -> Vec<MonitorRecord> {
-    monitors
-        .iter()
-        .map(|monitor| MonitorRecord {
-            kind: MonitorRecordKind::ADDED,
-            key: monitor.key,
-            properties: monitor.properties.clone(),
-        })
-        .collect()
+    monitors.iter().map(added).collect()
+}
+
+/// The record that adds `monitor` with all its properties.
+fn added(monitor: &MonitorDescription) -> MonitorRecord {
+    MonitorRecord {
+        kind: MonitorRecordKind::ADDED,
+        key: monitor.key,
+        properties: monitor.properties.clone(),
+    }
 }
 
 /// Records for an incremental update from `previous` to `current`, or `None` when only a full update can describe
@@ -184,11 +186,7 @@ pub fn changes(previous: &[MonitorDescription], current: &[MonitorDescription]) 
     let mut records = Vec::new();
     for monitor in current {
         let Some(before) = previous.iter().find(|before| before.key == monitor.key) else {
-            records.push(MonitorRecord {
-                kind: MonitorRecordKind::ADDED,
-                key: monitor.key,
-                properties: monitor.properties.clone(),
-            });
+            records.push(added(monitor));
             continue;
         };
         if before

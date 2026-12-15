@@ -14,8 +14,21 @@ use ironrdp_core::{
 };
 use ironrdp_dvc::DvcEncode;
 
-/// Size of the common header: a 16-bit type and a 32-bit length that counts the whole PDU.
-pub(crate) const HEADER_SIZE: usize = 2 /* PduType */ + 4 /* PduLength */;
+/// Size of the common header: a 16-bit type and a 32-bit length that counts the whole PDU (`PROTOCOL.md`, section
+/// "Named pipe redirection", Header).
+pub(crate) const HEADER_SIZE: usize = PDU_LENGTH_OFFSET + 4 /* pduLength */;
+
+/// Offset of `pduLength`, after the 16-bit `pduType`.
+const PDU_LENGTH_OFFSET: usize = 2 /* pduType */;
+
+/// Returns the `pduLength` a PDU declares, or `None` for a buffer shorter than the header.
+///
+/// The decoder accepts a PDU followed by more data; Windows App also requires the length to match the received
+/// buffer exactly, which the client checks with this.
+pub(crate) fn declared_length(payload: &[u8]) -> Option<u32> {
+    let field = payload.get(PDU_LENGTH_OFFSET..HEADER_SIZE)?;
+    Some(u32::from_le_bytes(field.try_into().ok()?))
+}
 
 const PDU_TYPE_SERVER_READY: u16 = 0x0001;
 const PDU_TYPE_CLIENT_READY: u16 = 0x0002;
@@ -40,7 +53,9 @@ const MESSAGE_MIN_PDU_LENGTH: usize = HEADER_SIZE + MESSAGE_FIXED_SIZE + 1;
 /// Largest message payload, bounded by the 16-bit size field.
 pub const MAX_MESSAGE_SIZE: usize = 0xFFFF;
 
-/// Largest pipe name in UTF-16 code units: Windows App copies the name into a 257-unit buffer with its terminator.
+/// Largest pipe name, in UTF-16 code units without a terminator.
+///
+/// Windows App copies the name into a 257-unit buffer, so 256 units are left once it adds the terminator.
 pub const MAX_PIPE_NAME_LENGTH: usize = 256;
 
 /// Value Windows App always sends in the first 16 bytes of the initialize PDU.

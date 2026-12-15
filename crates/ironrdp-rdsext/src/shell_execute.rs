@@ -29,10 +29,12 @@ pub const PROTOCOL_VERSION_1: u32 = 0x0001_0000;
 /// Largest URI, in bytes, a URI request can carry.
 pub const MAX_URI_SIZE: usize = 0xFFFE;
 
-const HEADER_SIZE: usize = 2 /* PduType */ + 2 /* Reserved */ + 4 /* PduLength */;
-const READY_SIZE: usize = 4 /* ProtocolVersion */ + 4 /* ProtocolFlags */;
-const URI_REQUEST_FIXED_SIZE: usize = 4 /* RequestId */ + 4 /* cbUri */;
-const URI_RESPONSE_SIZE: usize = 4 /* RequestId */ + 2 /* Status */ + 2 /* Reason */;
+// The sizes follow the header and PDU tables of `PROTOCOL.md`, section "ShellExecute redirection", with their field
+// names.
+const HEADER_SIZE: usize = 2 /* pduType */ + 2 /* written as 0 */ + 4 /* pduLength */;
+const READY_SIZE: usize = 4 /* protocolVersion */ + 4 /* protocolFlags */;
+const URI_REQUEST_FIXED_SIZE: usize = 4 /* requestId */ + 4 /* cbUri */;
+const URI_RESPONSE_SIZE: usize = 4 /* requestId */ + 2 /* status */ + 2 /* reason */;
 
 const PDU_TYPE_SERVER_READY: u16 = 0x0001;
 const PDU_TYPE_CLIENT_READY: u16 = 0x0002;

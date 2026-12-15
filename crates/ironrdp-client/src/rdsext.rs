@@ -56,37 +56,38 @@ pub(crate) fn apply_properties(config: &mut MonitorConfigurationConfig, properti
 }
 
 /// Registers the notify, named pipe and monitor configuration channels, as configured.
+///
+/// Named pipe redirection moves the bytes on the tokio runtime the call runs in, so configuring shared pipes without
+/// one fails.
 pub(crate) fn attach(
     mut drdynvc: DrdynvcClient,
     channels: &crate::config::ChannelConfig,
     connector: &ironrdp_connector::Config,
     input_sender: &RdpInputSender,
-) -> DrdynvcClient {
+) -> ironrdp_connector::ConnectorResult<DrdynvcClient> {
     if channels.uia_notify {
         drdynvc = drdynvc.with_dynamic_channel(NotifyClient::new());
     }
 
     if !channels.named_pipes.is_empty() {
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => {
-                let (events, mut received) = mpsc::channel(64);
-                let (bridge, handle) = PipeBridge::new(channels.named_pipes.clone(), events, runtime.clone());
-                let input_sender = input_sender.clone();
-                // The forwarder ends when the session stops reading input or the channel's processor is dropped.
-                runtime.spawn(async move {
-                    while let Some(event) = received.recv().await {
-                        if !input_sender.send(RdpInputEvent::NamedPipe(event)).await {
-                            break;
-                        }
-                    }
-                });
-                drdynvc = drdynvc.with_dynamic_channel(NamedPipeChannel {
-                    client: NamedPipeClient::new(Box::new(bridge)),
-                    bridge: handle,
-                });
+        let runtime = tokio::runtime::Handle::try_current().map_err(|error| {
+            ironrdp_connector::general_err!("named pipe redirection needs a tokio runtime").with_source(error)
+        })?;
+        let (events, mut received) = mpsc::channel(64);
+        let (bridge, handle) = PipeBridge::new(channels.named_pipes.clone(), events, runtime.clone());
+        let input_sender = input_sender.clone();
+        // The forwarder ends when the session stops reading input or the channel's processor is dropped.
+        runtime.spawn(async move {
+            while let Some(event) = received.recv().await {
+                if !input_sender.send(RdpInputEvent::NamedPipe(event)).await {
+                    break;
+                }
             }
-            Err(error) => warn!(%error, "Not registering named pipe redirection outside a tokio runtime"),
-        }
+        });
+        drdynvc = drdynvc.with_dynamic_channel(NamedPipeChannel {
+            client: NamedPipeClient::new(Box::new(bridge)),
+            bridge: handle,
+        });
     }
 
     let monitor_configuration = channels.monitor_configuration;
@@ -113,7 +114,7 @@ pub(crate) fn attach(
         });
     }
 
-    drdynvc
+    Ok(drdynvc)
 }
 
 /// Sends the UI Automation notification, or nothing when the channel is closed.
@@ -224,6 +225,8 @@ pub(crate) fn flush(
     pending: &mut PendingLayout,
 ) -> SessionResult<bool> {
     pending.apply(active_stage);
+    // The channel is looked up twice: the tunnel check below borrows the active stage, which a mutable handle to the
+    // channel would still hold.
     let Some(channel_id) = active_stage
         .get_dvc::<MonitorConfigChannel>()
         .filter(|dvc| dvc.processor().layout_changed)

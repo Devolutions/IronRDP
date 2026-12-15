@@ -13,7 +13,7 @@ use tracing::{debug, warn};
 
 use super::CHANNEL_NAME;
 use super::pdu::{
-    HEADER_SIZE, INITIALIZE_FIXED_FIELD, MAX_MESSAGE_SIZE, NamedPipePdu, PROTOCOL_VERSION_1, PipeId, PipeName,
+    INITIALIZE_FIXED_FIELD, MAX_MESSAGE_SIZE, NamedPipePdu, PROTOCOL_VERSION_1, PipeId, PipeName, declared_length,
 };
 
 /// Host side of the shared pipes: the processor reports server events here, and the host moves the bytes between
@@ -101,6 +101,10 @@ impl NamedPipeClient {
     }
 
     /// Returns the identifier of a shared pipe by name.
+    ///
+    /// For a front end that drives the client itself and keeps pipes by name, for example to close the pipe whose
+    /// local server went away; `ironrdp-client` keeps the identifiers [`share_pipe`](Self::share_pipe) returns
+    /// instead.
     pub fn pipe_id(&self, name: &str) -> Option<PipeId> {
         self.pipes
             .iter()
@@ -199,6 +203,9 @@ impl NamedPipeClient {
     ///
     /// Windows App generates `machine_id` once per connection with `CoCreateGuid` and sends it in that GUID's
     /// in-memory byte order.
+    ///
+    /// For a front end that carries cross-machine UI Automation over the channel, as Windows App does;
+    /// `ironrdp-client` does not, so it never sends this PDU.
     pub fn initialize_uia(&self, machine_id: [u8; 16]) -> PduResult<Vec<SvcMessage>> {
         let channel_id = self.ready_channel_id("NamedPipeClient::initialize_uia")?;
 
@@ -279,9 +286,8 @@ impl DvcProcessor for NamedPipeClient {
     }
 
     fn process(&mut self, _channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
-        // Windows App requires the length field to match the received buffer exactly.
-        if let Some(length) = payload.get(2..HEADER_SIZE) {
-            let length = u32::from_le_bytes([length[0], length[1], length[2], length[3]]);
+        // Windows App requires the length field to match the received buffer exactly; the decoder checks the rest.
+        if let Some(length) = declared_length(payload) {
             if usize::try_from(length).ok() != Some(payload.len()) {
                 warn!(
                     length,

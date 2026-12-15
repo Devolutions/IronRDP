@@ -153,6 +153,32 @@ fn uri_request_reaches_the_handler() {
     assert_eq!(*requests.lock().unwrap(), [(42, "http:".to_owned())]);
 }
 
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdsext/PROTOCOL.md §ShellExecute redirection, URI request (`cbUri` up to 0xFFFE)
+#[test]
+fn largest_uri_reaches_the_handler() {
+    let (mut client, requests) = ready_client(UriDecision::Launch);
+    let uri = [u16::from(b'a'); 0x7FFF];
+
+    client.process(CHANNEL_ID, &uri_request(6, &uri)).expect("process PDU");
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].0, 6);
+    assert_eq!(requests[0].1.len(), 0x7FFF);
+}
+
+// oracle: mutant decoding the URI lossily instead of refusing an unpaired surrogate
+#[test]
+fn uri_with_an_unpaired_surrogate_is_refused_as_invalid() {
+    let (mut client, requests) = ready_client(UriDecision::Launch);
+    let request = uri_request(6, &[u16::from(b'a'), 0xD800, u16::from(b'b')]);
+
+    let replies = encoded(&client.process(CHANNEL_ID, &request).expect("process PDU"));
+
+    assert_eq!(replies, [uri_response(6, 1, 3)]);
+    assert!(requests.lock().unwrap().is_empty());
+}
+
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdsext/PROTOCOL.md §ShellExecute redirection, URI response
 #[rstest]
 #[case::launched(UriDecision::Launch, 0, 0)]
@@ -190,6 +216,7 @@ fn handler_decision_sets_the_response(#[case] decision: UriDecision, #[case] sta
     pdu
 }, 6)]
 #[case::shorter_than_request_id(vec![0x03, 0x00, 0x00, 0x00, 0x0C, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00], 0)]
+#[case::uri_size_past_0xfffe(uri_request(6, &[u16::from(b'a'); 0x8000]), 6)]
 fn malformed_uri_request_is_refused_as_invalid(#[case] request: Vec<u8>, #[case] echoed_request_id: u32) {
     let (mut client, requests) = ready_client(UriDecision::Launch);
 
