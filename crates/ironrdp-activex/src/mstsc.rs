@@ -373,7 +373,12 @@ pub(crate) unsafe trait IMsRdpClient4: IMsRdpClient3 {
 pub(crate) unsafe trait IMsRdpClient5: IMsRdpClient4 {
     fn get_TransportSettings(&self, settings: InterfaceOut) -> Result<()>;
     fn get_AdvancedSettings6(&self, settings: InterfaceOut) -> Result<()>;
-    fn GetErrorDescription(&self, disconnect_reason: u32, extended_reason: u32, message: BstrOut) -> Result<()>;
+    pub(crate) fn GetErrorDescription(
+        &self,
+        disconnect_reason: u32,
+        extended_reason: u32,
+        message: BstrOut,
+    ) -> Result<()>;
     pub(crate) fn get_RemoteProgram(&self, program: InterfaceOut) -> Result<()>;
     pub(crate) fn get_MsRdpClientShell(&self, shell: InterfaceOut) -> Result<()>;
 }
