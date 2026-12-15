@@ -141,6 +141,11 @@ struct DirtyRegion {
 /// A persistent client surface: a pixel canvas and its optional output mapping.
 #[derive(Debug)]
 struct Surface {
+    /// First pending descriptor for this canvas. Earlier ones under the same
+    /// ID refer to a deleted canvas. None until the first successful append,
+    /// then zero after its first frame. This keeps deletion independent of
+    /// the number of pending regions and the descriptors compact.
+    first_dirty: Option<usize>,
     width: u16,
     height: u16,
     /// RGBA8888, `width * height * 4` bytes.
@@ -514,6 +519,7 @@ impl Compositor {
         self.surfaces.insert(
             id,
             Surface {
+                first_dirty: None,
                 width,
                 height,
                 data: vec![0; len],
@@ -921,10 +927,19 @@ impl Compositor {
         self.release(frame.len() * size_of::<DirtyRegion>());
         let mut snapshot = 0;
         let mut borrow_only = false;
+        let mut next_index = 0;
         frame.retain(|dirty| {
-            let Some(surface) = self.surfaces.get(&dirty.surface_id) else {
+            let index = next_index;
+            next_index += 1;
+            let Some(surface) = self.surfaces.get_mut(&dirty.surface_id) else {
                 return false;
             };
+            // INVARIANT: the rectangle was clipped against this very canvas.
+            // A recycled ID can otherwise pair an old row with a narrower stride.
+            if surface.first_dirty.is_none_or(|first| index < first) {
+                return false;
+            }
+            surface.first_dirty = Some(0);
             if let Some(window) = surface.window {
                 self.materialize_window(dirty, window);
                 return false;
@@ -1157,6 +1172,7 @@ impl Compositor {
         let Some(surface) = self.surfaces.get(&surface_id) else {
             return;
         };
+        let first_dirty = surface.first_dirty;
         let left = sx.min(surface.width);
         let top = sy.min(surface.height);
         let right = sx.saturating_add(sw).min(surface.width);
@@ -1176,7 +1192,7 @@ impl Compositor {
         // to a single entry. Comparing against only the previous entry keeps this
         // O(1); it is a repeat filter, not region coalescing.
         if let Some(last) = self.frame.last() {
-            if last.surface_id == surface_id && covers(&last.rect, &rect) {
+            if first_dirty.is_some() && last.surface_id == surface_id && covers(&last.rect, &rect) {
                 return;
             }
         }
@@ -1189,6 +1205,10 @@ impl Compositor {
         // its own bandwidth for 2.5 times as much of the client's memory.
         if !self.charge(size_of::<DirtyRegion>()) {
             return;
+        }
+        if first_dirty.is_none() {
+            let surface = self.surfaces.get_mut(&surface_id).expect("surface still present");
+            surface.first_dirty = Some(self.frame.len());
         }
         self.frame.push(DirtyRegion { surface_id, rect });
     }
@@ -2691,6 +2711,90 @@ mod tests {
         });
         check(|c| c.map_surface_to_window(1, 7, (1, 1), (1, 1)));
         check(|c| c.create_surface(1, 1, 1, PixelFormat::XRgb));
+    }
+
+    // oracle: mutant projecting an old 16-byte row through the new eight-byte stride.
+    #[test]
+    fn recycled_surface_id_does_not_reuse_a_wider_pending_row() {
+        let mut c = Compositor::default();
+        c.reset(4, 2);
+        c.create_surface(1, 4, 1, PixelFormat::XRgb);
+        c.map_surface(1, 0, 0);
+        c.delete_surface(1);
+        c.create_surface(1, 2, 2, PixelFormat::XRgb);
+        c.map_surface(1, 0, 0);
+        c.apply_bitmap(1, &rect(0, 0, 2, 2), &[7; 16]);
+        c.end_frame();
+        {
+            let mut views = c.drain_output_views();
+            let update = views.next().unwrap();
+            assert_eq!(update.region, rect(0, 0, 2, 2));
+            assert_eq!(update.stride, 8);
+            assert_eq!(update.data.as_ref(), &[7; 16]);
+            assert!(views.next().is_none());
+        }
+        assert_eq!(c.allocated_bytes, 16);
+    }
+
+    // oracle: mutant treating a covering rectangle from a deleted surface as a duplicate.
+    #[test]
+    fn a_covering_row_on_the_deleted_canvas_cannot_hide_the_next_mapping() {
+        let mut c = Compositor::default();
+        c.reset(4, 1);
+        c.create_surface(1, 4, 1, PixelFormat::XRgb);
+        c.map_surface(1, 0, 0);
+        c.create_surface(1, 1, 1, PixelFormat::XRgb);
+        c.map_surface(1, 2, 0);
+        c.end_frame();
+        let first = c.drain_output();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].region, rect(2, 0, 3, 1));
+
+        // The next frame starts at index zero even though this surface
+        // had to ignore an earlier row in the first one.
+        c.apply_bitmap(1, &rect(0, 0, 1, 1), &[9; 4]);
+        c.end_frame();
+        let next = c.drain_output();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].data, [9; 4]);
+        assert_eq!(c.allocated_bytes, 4);
+    }
+
+    // oracle: mutant retaining an old paint or discarding its neighbor when the ID is replaced.
+    #[test]
+    fn replacing_a_surface_keeps_sibling_paints_in_order() {
+        let mut c = Compositor::default();
+        c.reset(4, 2);
+        c.create_surface(1, 4, 2, PixelFormat::XRgb);
+        c.map_surface(1, 0, 0);
+        c.create_surface(2, 1, 1, PixelFormat::XRgb);
+        c.map_surface(2, 3, 1);
+        c.create_surface(1, 2, 1, PixelFormat::XRgb);
+        c.map_surface(1, 1, 0);
+        c.end_frame();
+        let updates = c.drain_output();
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0].region, rect(3, 1, 4, 2));
+        assert_eq!(updates[1].region, rect(1, 0, 3, 1));
+        assert_eq!(c.allocated_bytes, 12);
+    }
+
+    // oracle: mutant retaining an optional unpaid descriptor beside a committed window.
+    #[test]
+    fn a_window_snapshot_can_leave_too_little_space_for_a_desktop_view() {
+        let mut c = Compositor::default();
+        c.reset(6, 1);
+        c.create_surface(1, 6, 1, PixelFormat::XRgb);
+        c.create_surface(2, 2, 2, PixelFormat::XRgb);
+        let resident = MAX_COMPOSITOR_BYTES - 2 * size_of::<DirtyRegion>();
+        assert!(c.reserve_for_surface(1, resident - c.allocated_bytes));
+        c.map_surface(1, 0, 0);
+        c.map_surface_to_window(2, 7, (2, 2), (2, 2));
+        c.end_frame();
+        assert!(c.drain_output_views().next().is_none());
+        assert_eq!(c.allocated_bytes, resident + 16);
+        assert_eq!(c.drain_window_updates().len(), 1);
+        assert_eq!(c.allocated_bytes, resident);
     }
 
     // oracle: mutant allowing a post-commit cache allocation to displace an owned repaint.
