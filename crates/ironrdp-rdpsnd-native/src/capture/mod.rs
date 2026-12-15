@@ -466,6 +466,10 @@ fn run_capture(
             .ok_or_else(|| format!("audio input device {selector} not found"))
             .and_then(|device| {
                 let stream = build_input_stream(&device, config, sink_state, &device_lost, stop_requested)?;
+                // UNTESTED: opening a real device can outlast cancellation or the
+                // startup deadline. A late open must never activate the microphone.
+                // Hold the device open in a test backend, cancel or time out,
+                // then let it return and verify that play() is never called.
                 if stop_requested.is_requested() || ended.load(Ordering::Acquire) {
                     return Err("audio input was closed during startup".to_owned());
                 }

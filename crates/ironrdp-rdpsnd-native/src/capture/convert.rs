@@ -114,6 +114,26 @@ mod tests {
         }
     }
 
+    // oracle: mutant widening the device rate range or rejecting an endpoint.
+    #[test]
+    fn device_rate_limits_bound_callback_work() {
+        let wire = config(1, 16_000);
+        assert!(Converter::new(&config(2, 3_999), &wire).is_none());
+        assert!(Converter::new(&config(2, 4_000), &wire).is_some());
+        assert!(Converter::new(&config(2, 192_000), &wire).is_some());
+        assert!(Converter::new(&config(2, 192_001), &wire).is_none());
+    }
+
+    // oracle: mutant checking only the input device when bounding the conversion ratio.
+    #[test]
+    fn wire_rate_limits_bound_callback_work() {
+        let device = config(2, 48_000);
+        assert!(Converter::new(&device, &config(1, 3_999)).is_none());
+        assert!(Converter::new(&device, &config(1, 4_000)).is_some());
+        assert!(Converter::new(&device, &config(1, 192_000)).is_some());
+        assert!(Converter::new(&device, &config(1, 192_001)).is_none());
+    }
+
     // oracle: reference the arithmetic mean of six samples per output at a 3:1 rate and 2:1 channel ratio.
     #[test]
     fn downmix_and_downsample_across_an_odd_callback_boundary() {
