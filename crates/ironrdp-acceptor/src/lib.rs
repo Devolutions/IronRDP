@@ -6,6 +6,7 @@ use ironrdp_connector::sspi::credssp::{EarlyUserAuthResult, TsRequest};
 use ironrdp_connector::sspi::{AuthIdentity, KerberosServerConfig, Username};
 use ironrdp_connector::{ServerName, custom_err, general_err, reason_err};
 use ironrdp_core::WriteBuf;
+use secrecy::ExposeSecret as _;
 use tracing::{debug, instrument, trace};
 
 mod channel_connection;
@@ -507,6 +508,9 @@ where
         S: FramedRead + FramedWrite,
         N: NetworkClient,
     {
+        // Taken first, so that the list is dropped whichever way CredSSP ends.
+        let accepted = acceptor.creds.take();
+
         if let Some(status) = acceptor.logon_refusal {
             return refuse_logon(framed, status).await;
         }
@@ -521,7 +525,7 @@ where
             }
         }
 
-        let accepted = acceptor.creds.as_deref().unwrap_or_default();
+        let accepted = accepted.as_deref().unwrap_or_default();
         if accepted.is_empty() {
             return Err(general_err!("no credentials while doing credssp"));
         }
@@ -543,7 +547,7 @@ where
                 })?;
                 Ok(AuthIdentity {
                     username,
-                    password: creds.password.clone().into(),
+                    password: creds.password.expose_secret().clone().into(),
                 })
             })
             .collect::<ConnectorResult<Vec<_>>>()?;

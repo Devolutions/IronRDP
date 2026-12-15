@@ -2462,6 +2462,16 @@ async fn credssp_logon(
 ) -> (ConnectorResult<()>, SetupHandler) {
     let mut acceptor = negotiated_acceptor_expecting(protocol, None);
     acceptor.set_credential_list(accounts);
+    credssp_logon_on(&mut acceptor, protocol, username, password).await
+}
+
+/// Like [`credssp_logon`], against an acceptor the caller set up and keeps.
+async fn credssp_logon_on(
+    acceptor: &mut Acceptor,
+    protocol: SecurityProtocol,
+    username: &str,
+    password: &str,
+) -> (ConnectorResult<()>, SetupHandler) {
     let public_key = vec![0x42; 32];
     let (mut client, request) = CredsspSequence::init(
         ironrdp_connector::Credentials::UsernamePassword {
@@ -2484,7 +2494,7 @@ async fn credssp_logon(
     let mut handler = SetupHandler::default();
     let result = accept_credssp_with(
         &mut framed,
-        &mut acceptor,
+        acceptor,
         &mut NoNetwork,
         "client.example.com".to_owned().into(),
         public_key,
@@ -2567,6 +2577,16 @@ fn client_info_logon_with(
     unverified: bool,
     credentials: Credentials,
 ) -> ConnectorResult<()> {
+    let mut acceptor = Acceptor::new(SecurityProtocol::SSL, DESKTOP_SIZE, Vec::new(), None);
+    if let Some(accounts) = accounts {
+        acceptor.set_credential_list(accounts);
+    }
+    acceptor.set_allow_unverified_credentials(unverified);
+    client_info_logon_on(&mut acceptor, credentials)
+}
+
+/// Steps a TLS `acceptor` the caller set up through its Client Info PDU, sent with `credentials`.
+fn client_info_logon_on(acceptor: &mut Acceptor, credentials: Credentials) -> ConnectorResult<()> {
     let mut client_info = CLIENT_INFO_UNICODE.clone();
     client_info.credentials = credentials;
     let client_info = encode_vec(&ClientInfoPdu {
@@ -2579,12 +2599,7 @@ fn client_info_logon_with(
     let mut client_blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
     client_blocks.network = None;
 
-    let mut acceptor = Acceptor::new(SecurityProtocol::SSL, DESKTOP_SIZE, Vec::new(), None);
-    if let Some(accounts) = accounts {
-        acceptor.set_credential_list(accounts);
-    }
-    acceptor.set_allow_unverified_credentials(unverified);
-    let (user_channel_id, io_channel_id, ..) = drive_to_client_info(&mut acceptor, client_blocks);
+    let (user_channel_id, io_channel_id, ..) = drive_to_client_info(acceptor, client_blocks);
     let client_info = encode_send_data_request(user_channel_id, io_channel_id, &client_info);
     acceptor.step(&client_info, None, &mut WriteBuf::new()).map(|_| ())
 }
@@ -2703,6 +2718,52 @@ async fn an_empty_credential_list_leaves_client_info_credentials_to_the_validato
     let received = &handler.received[0];
     assert_eq!(received.origin, ironrdp_acceptor::CredentialOrigin::ClientInfo);
     assert_eq!(received.credentials, CLIENT_INFO_UNICODE.credentials);
+}
+
+/// The acceptor drops the credential list, and the passwords with it, once CredSSP ends, whether the logon succeeds or
+/// fails.
+// oracle: mutant keeping the list for the acceptor's lifetime, or dropping it only after a successful logon
+#[rstest::rstest]
+#[case::accepted("bob", "hunter2", true)]
+#[case::refused("bob", "secret", false)]
+#[tokio::test]
+async fn credssp_drops_the_credential_list_when_it_ends(
+    #[case] username: &str,
+    #[case] password: &str,
+    #[case] accepted: bool,
+    #[values(SecurityProtocol::HYBRID, SecurityProtocol::HYBRID_EX)] protocol: SecurityProtocol,
+) {
+    let mut acceptor = negotiated_acceptor_expecting(protocol, None);
+    acceptor.set_credential_list(two_accounts());
+    assert!(acceptor.__test_holds_credential_list());
+
+    let (result, _) = credssp_logon_on(&mut acceptor, protocol, username, password).await;
+
+    assert_eq!(result.is_ok(), accepted, "{result:?}");
+    assert!(!acceptor.__test_holds_credential_list());
+}
+
+/// Without CredSSP, the acceptor drops the credential list once it has checked the Client Info credentials.
+// oracle: mutant keeping the list for the acceptor's lifetime, or dropping it only after a successful logon
+#[rstest::rstest]
+#[case::accepted("bob", "hunter2", true)]
+#[case::refused("bob", "secret", false)]
+fn client_info_check_drops_the_credential_list(#[case] username: &str, #[case] password: &str, #[case] accepted: bool) {
+    let mut acceptor = Acceptor::new(SecurityProtocol::SSL, DESKTOP_SIZE, Vec::new(), None);
+    acceptor.set_credential_list(two_accounts());
+    assert!(acceptor.__test_holds_credential_list());
+
+    let result = client_info_logon_on(
+        &mut acceptor,
+        Credentials {
+            username: username.to_owned(),
+            password: password.to_owned(),
+            domain: None,
+        },
+    );
+
+    assert_eq!(result.is_ok(), accepted, "{result:?}");
+    assert!(!acceptor.__test_holds_credential_list());
 }
 
 /// The server Demand Active carries `RDP` as its source descriptor, as the FreeRDP

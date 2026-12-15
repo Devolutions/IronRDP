@@ -19,7 +19,7 @@ use pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode, ServerSetE
 use pdu::rdp::server_license::{LicensePdu, LicensingErrorMessage};
 use pdu::{gcc, mcs, nego, rdp};
 use rand::RngCore as _;
-use secrecy::ExposeSecret as _;
+use secrecy::{ExposeSecret as _, SecretBox};
 use tracing::{debug, warn};
 
 use super::channel_connection::ChannelConnectionSequence;
@@ -56,22 +56,19 @@ fn split_upn(s: &str) -> Option<(&str, &str)> {
     Some((username, domain))
 }
 
-fn credential_identities(creds: &Credentials) -> [Option<CredentialIdentity<'_>>; 3] {
+fn credential_identities<'a>(username: &'a str, domain: Option<&'a str>) -> [Option<CredentialIdentity<'a>>; 3] {
     let mut out = [None, None, None];
-    out[0] = Some(CredentialIdentity {
-        username: creds.username.as_str(),
-        domain: creds.domain.as_deref(),
-    });
+    out[0] = Some(CredentialIdentity { username, domain });
 
-    if creds.domain.is_none() {
-        if let Some((username, domain)) = split_down_level_logon_name(&creds.username) {
+    if domain.is_none() {
+        if let Some((username, domain)) = split_down_level_logon_name(username) {
             out[1] = Some(CredentialIdentity {
                 username,
                 domain: Some(domain),
             });
         }
 
-        if let Some((username, domain)) = split_upn(&creds.username) {
+        if let Some((username, domain)) = split_upn(username) {
             out[2] = Some(CredentialIdentity {
                 username,
                 domain: Some(domain),
@@ -94,13 +91,13 @@ fn credential_identity_equal(a: CredentialIdentity<'_>, b: CredentialIdentity<'_
     }
 }
 
-fn credentials_match(expected: &Credentials, actual: &Credentials) -> bool {
-    if expected.password != actual.password {
+fn credentials_match(expected: &AcceptedCredentials, actual: &Credentials) -> bool {
+    if *expected.password.expose_secret() != actual.password {
         return false;
     }
 
-    let expected_ids = credential_identities(expected);
-    let actual_ids = credential_identities(actual);
+    let expected_ids = credential_identities(&expected.username, expected.domain.as_deref());
+    let actual_ids = credential_identities(&actual.username, actual.domain.as_deref());
 
     for expected_id in expected_ids.into_iter().flatten() {
         for actual_id in actual_ids.into_iter().flatten() {
@@ -111,6 +108,24 @@ fn credentials_match(expected: &Credentials, actual: &Credentials) -> bool {
     }
 
     false
+}
+
+/// An entry of the accepted credentials, with the password in a [`SecretBox`] that wipes it when the entry drops.
+pub(crate) struct AcceptedCredentials {
+    pub(crate) username: String,
+    pub(crate) domain: Option<String>,
+    pub(crate) password: SecretBox<String>,
+}
+
+impl From<Credentials> for AcceptedCredentials {
+    fn from(mut creds: Credentials) -> Self {
+        // Moving the password's buffer, rather than copying it, leaves no copy behind.
+        Self {
+            username: mem::take(&mut creds.username),
+            domain: creds.domain.take(),
+            password: SecretBox::new(Box::new(mem::take(&mut creds.password))),
+        }
+    }
 }
 
 /// Server side of the [1.3.1.1] Connection Sequence.
@@ -162,7 +177,8 @@ pub struct Acceptor {
     /// `None` (nothing configured) leaves ClientInfo credentials unchecked; a list, even an empty one, requires a
     /// match.
     /// CredSSP fails without an entry.
-    pub(crate) creds: Option<Vec<Credentials>>,
+    /// Taken when CredSSP starts or the ClientInfo credentials are checked, so it is dropped once used.
+    pub(crate) creds: Option<Vec<AcceptedCredentials>>,
     pub(crate) credssp_backend: crate::CredsspBackend,
     pub(crate) logon_refusal: Option<NStatusCode>,
     received_credentials: Option<ReceivedCredentials>,
@@ -571,7 +587,7 @@ impl Acceptor {
             static_channels: StaticChannelSet::new(),
             pending_input_events: InputEventBuffer::default(),
             saved_for_reactivation: Default::default(),
-            creds: creds.map(|creds| vec![creds]),
+            creds: creds.map(|creds| vec![creds.into()]),
             credssp_backend: crate::CredsspBackend::default(),
             logon_refusal: None,
             received_credentials: None,
@@ -652,8 +668,17 @@ impl Acceptor {
     ///
     /// With `CredsspBackend::Windows`, the operating system checks CredSSP logons and the list applies to
     /// ClientInfo logons only.
+    ///
+    /// The acceptor wipes the passwords from memory when it drops the list: when CredSSP ends, whether it succeeds or
+    /// fails, or once it has checked the ClientInfo credentials.
     pub fn set_credential_list(&mut self, creds: Vec<Credentials>) {
-        self.creds = Some(creds);
+        self.creds = Some(creds.into_iter().map(AcceptedCredentials::from).collect());
+    }
+
+    #[cfg(feature = "__test")]
+    #[doc(hidden)]
+    pub fn __test_holds_credential_list(&self) -> bool {
+        self.creds.is_some()
     }
 
     /// Selects the CredSSP authentication provider before negotiation begins.
@@ -1746,9 +1771,10 @@ impl Sequence for Acceptor {
 
                 if !protocol.intersects(SecurityProtocol::HYBRID | SecurityProtocol::HYBRID_EX) {
                     let creds = client_info.client_info.credentials;
+                    let accepted = self.creds.take();
 
                     if !self.allow_unverified_credentials
-                        && let Some(accepted) = &self.creds
+                        && let Some(accepted) = &accepted
                         && !accepted.iter().any(|expected| credentials_match(expected, &creds))
                     {
                         self.encode_access_denied(output)?;

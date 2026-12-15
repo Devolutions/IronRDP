@@ -44,7 +44,7 @@ hex = "0.4"
 secrecy = "0.10"
 ironrdp-cliprdr-format.path = "../ironrdp-cliprdr-format"
 ironrdp-cliprdr = { path = "../ironrdp-cliprdr", features = ["__test"] }
-ironrdp-acceptor.path = "../ironrdp-acceptor"
+ironrdp-acceptor = { path = "../ironrdp-acceptor", features = ["__test"] }
 ironrdp-ainput.path = "../ironrdp-ainput"
 ironrdp-assistance.path = "../ironrdp-assistance"
 ironrdp-async.path = "../ironrdp-async"
