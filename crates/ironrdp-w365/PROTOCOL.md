@@ -328,7 +328,7 @@ Any other error reading a value, such as a value of another type, fails the laun
 | `AllowCameraRedirection` | The `camerastoredirect` list |
 | `AllowSmartCardRedirection` | Smart cards |
 | `AllowUSBPortsRedirection` | USB devices, and the `usbdevicestoredirect` list |
-| `AllowCOMPortsRedirection` | Serial ports |
+| `AllowCOMPortsRedirection` | Serial and parallel ports (`RedirectCOMPorts`, which `rdclientax.dll` checks before enumerating both `COM` and `LPT` ports) |
 
 ### IronRDP in Switch mode
 

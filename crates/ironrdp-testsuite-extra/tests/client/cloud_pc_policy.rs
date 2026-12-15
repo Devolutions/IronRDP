@@ -108,13 +108,28 @@ fn a_switch_launch_drops_forbidden_redirections() {
 
     assert_eq!(channels.clipboard, ClipboardType::Disable);
     assert!(!channels.rdpdr.printers);
-    assert!(!channels.easy_print);
     assert!(channels.rdpdr.drives.is_empty());
     assert!(!channels.rdpdr.ports);
     assert!(!channels.audio_capture);
     assert!(!channels.location);
     assert_eq!(channels.cameras, CameraConfig::default());
     assert_eq!(channels.usb, None);
+}
+
+// oracle: mutant Easy Print left on when the policy forbids printers, though it redirects them over a channel of its own
+#[test]
+fn a_switch_printer_denial_also_turns_off_easy_print() {
+    let policy = CloudPcRedirectionPolicy {
+        printers: false,
+        ..CloudPcRedirectionPolicy::default()
+    };
+    let config = redirecting_builder()
+        .with_cloud_pc_launch_mode(Some(CloudPcLaunchMode::FastSwitch))
+        .with_cloud_pc_policy(policy)
+        .build()
+        .expect("valid configuration");
+
+    assert!(!config.channels().easy_print);
 }
 
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-w365/PROTOCOL.md §Boot and Switch launch modes (msrdc applies the policy only when its fast switch predicate holds)
@@ -184,10 +199,9 @@ fn only_switch_applies_the_redirection_policy() {
     assert!(!CloudPcLaunchMode::BootToCloud.applies_redirection_policy());
 }
 
-/// Whether a built configuration keeps each redirection, labelled with the policy value that governs it.
-///
-/// Smart cards are compiled out of this suite, so `AllowSmartCardRedirection` governs nothing here.
-fn kept(config: &Config) -> [(&'static str, bool); 10] {
+/// Whether a built configuration keeps each redirection Windows App applies the policy to, labelled with the policy
+/// value that governs it.
+fn kept(config: &Config) -> [(&'static str, bool); 9] {
     let channels = config.channels();
     [
         (
@@ -195,7 +209,6 @@ fn kept(config: &Config) -> [(&'static str, bool); 10] {
             channels.clipboard != ClipboardType::Disable,
         ),
         ("AllowPrinterRedirection", channels.rdpdr.printers),
-        ("AllowPrinterRedirection", channels.easy_print),
         ("AllowLocalHardDriveRedirection", !channels.rdpdr.drives.is_empty()),
         ("AllowMicrophoneRedirection", channels.audio_capture),
         ("AllowLocationRedirection", channels.location),
@@ -279,7 +292,7 @@ fn drives_forbidden() -> CloudPcRedirectionPolicy {
     }
 }
 
-// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-w365/PROTOCOL.md §Boot and Switch redirection policy (AllowLocalHardDriveRedirection = 0 turns drive redirection off, whatever the connection file asks)
+// oracle: mutant the drive denial skipped for the drives an RDPDR backend factory supplies, which no connection file lists
 #[test]
 fn a_switch_drive_denial_drops_the_drives_of_a_backend_factory() {
     assert!(!redirects_factory_drives(
@@ -288,7 +301,7 @@ fn a_switch_drive_denial_drops_the_drives_of_a_backend_factory() {
     ));
 }
 
-// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-w365/PROTOCOL.md §Boot and Switch redirection policy (any value other than 0 leaves drive redirection as the connection file sets it)
+// oracle: mutant the drives of an RDPDR backend factory dropped whenever a Switch launch applies a policy
 #[test]
 fn a_switch_launch_that_allows_drives_keeps_the_drives_of_a_backend_factory() {
     assert!(redirects_factory_drives(
@@ -297,7 +310,7 @@ fn a_switch_launch_that_allows_drives_keeps_the_drives_of_a_backend_factory() {
     ));
 }
 
-// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-w365/PROTOCOL.md §Boot and Switch redirection policy (applied in Switch mode, and not in Boot mode)
+// oracle: mutant the drive denial applied to the drives an RDPDR backend factory supplies to a Boot launch
 #[test]
 fn a_boot_launch_keeps_the_drives_of_a_backend_factory() {
     assert!(redirects_factory_drives(
@@ -306,11 +319,11 @@ fn a_boot_launch_keeps_the_drives_of_a_backend_factory() {
     ));
 }
 
-// oracle: mutant a supplied policy kept on the built configuration of a launch that applied none
+// oracle: mutant a supplied policy reported as applied on a launch that applied none
 #[rstest::rstest]
 #[case::ordinary(None)]
 #[case::boot(Some(CloudPcLaunchMode::BootToCloud))]
-fn a_launch_outside_switch_mode_holds_no_policy(#[case] mode: Option<CloudPcLaunchMode>) {
+fn a_launch_outside_switch_mode_applies_no_policy(#[case] mode: Option<CloudPcLaunchMode>) {
     let config = redirecting_builder()
         .with_virtual_desktop_switch(Some("ms-cloudpc:boot".to_owned()))
         .with_cloud_pc_launch_mode(mode)
@@ -318,8 +331,21 @@ fn a_launch_outside_switch_mode_holds_no_policy(#[case] mode: Option<CloudPcLaun
         .build()
         .expect("valid configuration");
 
-    assert_eq!(config.channels().cloud_pc_policy, None);
+    assert_eq!(config.applied_cloud_pc_policy(), None);
     assert!(kept(&config).iter().all(|&(_, kept)| kept));
+}
+
+// oracle: mutant the supplied policy replaced by the applied one, or the applied one not recorded
+#[test]
+fn building_keeps_the_supplied_policy_and_reports_the_applied_one() {
+    let config = redirecting_builder()
+        .with_cloud_pc_launch_mode(Some(CloudPcLaunchMode::FastSwitch))
+        .with_cloud_pc_policy(drives_forbidden())
+        .build()
+        .expect("valid configuration");
+
+    assert_eq!(config.channels().cloud_pc_policy, Some(drives_forbidden()));
+    assert_eq!(config.applied_cloud_pc_policy(), Some(drives_forbidden()));
 }
 
 // oracle: mutant the policy skipped for a Switch launch without a launch URI
@@ -346,7 +372,7 @@ fn a_switch_launch_without_a_policy_keeps_every_redirection_off_windows() {
         .build()
         .expect("valid configuration");
 
-    assert_eq!(config.channels().cloud_pc_policy, None);
+    assert_eq!(config.applied_cloud_pc_policy(), None);
     assert!(kept(&config).iter().all(|&(_, kept)| kept));
 }
 

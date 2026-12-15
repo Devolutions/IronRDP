@@ -2338,9 +2338,9 @@ impl RdpdrDevicePolicy {
     /// Narrows the policy by the drive denial of a Windows 365 Switch launch, which the RDPDR configuration cannot
     /// express for the drives the backend factory supplies or connects later.
     #[cfg(all(feature = "rdpdr", feature = "w365"))]
-    fn restricted_by(self, channels: &crate::config::ChannelConfig) -> Self {
+    fn restricted_by(self, config: &Config) -> Self {
         Self {
-            drives: self.drives && crate::cloud_pc_policy::allows_drives(channels),
+            drives: self.drives && crate::cloud_pc_policy::allows_drives(config.applied_cloud_pc_policy),
             ..self
         }
     }
@@ -3338,7 +3338,7 @@ fn build_connector(
     }
 
     #[cfg(all(feature = "rdpdr", feature = "w365"))]
-    let rdpdr_policy = rdpdr_policy.restricted_by(&config.channels);
+    let rdpdr_policy = rdpdr_policy.restricted_by(config);
     // Every RDPDR processor announces the printers as Easy Print expects, including one rebuilt for a reopened
     // `RDPDR` dynamic channel.
     #[cfg(feature = "rdpdr")]

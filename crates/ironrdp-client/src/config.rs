@@ -131,6 +131,9 @@ pub struct Config {
     #[cfg(feature = "remote-assistance")]
     pub(crate) remote_assistance: Option<crate::assistance::RemoteAssistance>,
     pub(crate) restricted_admin: bool,
+    /// The Windows 365 redirection policy building applied.
+    #[cfg(feature = "w365")]
+    pub(crate) applied_cloud_pc_policy: Option<crate::cloud_pc_policy::CloudPcRedirectionPolicy>,
     pub(crate) input_send_interval: Option<Duration>,
     pub(crate) input_keepalive_interval: Option<Duration>,
     pub(crate) fake_events_interval: Option<Duration>,
@@ -292,6 +295,16 @@ impl Config {
     /// Channel/codec runtime toggles.
     pub fn channels(&self) -> &ChannelConfig {
         &self.channels
+    }
+
+    /// The local redirection policy building applied to a Windows 365 Switch launch: the one
+    /// [`ChannelConfig::cloud_pc_policy`] supplied, or else the one read from the registry.
+    ///
+    /// `None` for a launch outside Switch mode, and for a Switch launch without a supplied policy outside Windows,
+    /// which allows every redirection.
+    #[cfg(feature = "w365")]
+    pub fn applied_cloud_pc_policy(&self) -> Option<crate::cloud_pc_policy::CloudPcRedirectionPolicy> {
+        self.applied_cloud_pc_policy
     }
 
     /// Whether GCC requests the server's administrative session.
@@ -538,12 +551,12 @@ pub struct ChannelConfig {
     #[cfg(feature = "w365")]
     pub cloud_pc_launch_mode: Option<crate::cloud_pc_policy::CloudPcLaunchMode>,
 
-    /// The local redirection policy applied to a Windows 365 Switch launch, which
+    /// The local redirection policy to apply to a Windows 365 Switch launch, which
     /// [`cloud_pc_launch_mode`](Self::cloud_pc_launch_mode) marks.
     ///
     /// `None` reads it from the registry when the configuration is built, as Windows App does, on Windows only;
-    /// elsewhere it allows every redirection. A built configuration holds the policy it applied, and `None` for a
-    /// launch outside Switch mode, which applies none.
+    /// elsewhere it allows every redirection. Building leaves this field as supplied, and ignores it outside Switch
+    /// mode; [`Config::applied_cloud_pc_policy`] gives the policy the build applied.
     #[cfg(feature = "w365")]
     pub cloud_pc_policy: Option<crate::cloud_pc_policy::CloudPcRedirectionPolicy>,
 
@@ -3299,7 +3312,8 @@ impl ConfigBuilder {
         });
 
         #[cfg(feature = "w365")]
-        crate::cloud_pc_policy::enforce(&mut self.channels).context("Windows 365 redirection policy")?;
+        let applied_cloud_pc_policy =
+            crate::cloud_pc_policy::enforce(&mut self.channels).context("Windows 365 redirection policy")?;
 
         Ok(Config {
             connector,
@@ -3337,6 +3351,8 @@ impl ConfigBuilder {
             fake_events_interval: self.fake_events_interval,
             tcp_connect_attempt_timeout: self.tcp_connect_attempt_timeout,
             channels: self.channels,
+            #[cfg(feature = "w365")]
+            applied_cloud_pc_policy,
             administrative_session: self.administrative_session,
             load_balance_info: self.load_balance_info,
             use_redirection_server_name: self.use_redirection_server_name,

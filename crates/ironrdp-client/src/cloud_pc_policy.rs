@@ -14,6 +14,8 @@
 
 use std::io;
 
+use tracing::debug;
+
 use crate::config::ChannelConfig;
 
 /// How Windows App launched a Windows 365 Cloud PC, from its `LaunchPartnerMode` launch parameter.
@@ -199,36 +201,37 @@ fn is_switch_launch(channels: &ChannelConfig) -> bool {
         .is_some_and(CloudPcLaunchMode::applies_redirection_policy)
 }
 
-/// Applies the policy to a Windows 365 Switch launch, which `channels.cloud_pc_launch_mode` marks.
+/// Applies the policy to a Windows 365 Switch launch, which `channels.cloud_pc_launch_mode` marks, and returns the
+/// policy it applied.
 ///
-/// `channels.cloud_pc_policy` supplies the policy; without one, it is read from the registry on Windows, and kept in
-/// `channels.cloud_pc_policy` for [`allows_drives`], and every redirection is allowed elsewhere.
-/// Any other launch applies no policy, so `channels.cloud_pc_policy` is cleared.
-pub(crate) fn enforce(channels: &mut ChannelConfig) -> io::Result<()> {
+/// `channels.cloud_pc_policy` supplies the policy; without one, it is read from the registry on Windows, and every
+/// redirection is allowed elsewhere. Any other launch applies no policy.
+pub(crate) fn enforce(channels: &mut ChannelConfig) -> io::Result<Option<CloudPcRedirectionPolicy>> {
     if !is_switch_launch(channels) {
-        channels.cloud_pc_policy = None;
-        return Ok(());
+        if channels.cloud_pc_policy.is_some() {
+            debug!("The Windows 365 redirection policy applies only to a Switch launch; ignoring it");
+        }
+        return Ok(None);
     }
     let policy = match channels.cloud_pc_policy {
         Some(policy) => policy,
         #[cfg(windows)]
         None => CloudPcRedirectionPolicy::read_current_user()?,
         #[cfg(not(windows))]
-        None => return Ok(()),
+        None => return Ok(None),
     };
     policy.apply(channels);
-    channels.cloud_pc_policy = Some(policy);
-    Ok(())
+    Ok(Some(policy))
 }
 
 /// Whether the policy of a Windows 365 Switch launch allows drive redirection, including drives an RDPDR backend
 /// factory supplies or connects later, which [`CloudPcRedirectionPolicy::apply`] cannot remove from the
 /// configuration.
 ///
-/// Reads the policy [`enforce`] resolved; before that, a launch without a policy allows drives.
+/// `applied` is the policy [`enforce`] returned, `None` when it applied none.
 #[cfg(feature = "rdpdr")]
-pub(crate) fn allows_drives(channels: &ChannelConfig) -> bool {
-    !is_switch_launch(channels) || channels.cloud_pc_policy.is_none_or(|policy| policy.drives)
+pub(crate) fn allows_drives(applied: Option<CloudPcRedirectionPolicy>) -> bool {
+    applied.is_none_or(|policy| policy.drives)
 }
 
 // UNTESTED: the `RegGetValueW` call; the tests supply the values, since writing the current user's CloudPCSettings
@@ -254,15 +257,15 @@ fn read_dword(name: &str) -> io::Result<Option<u32>> {
             Some(&mut size),
         )
     };
-    dword_from_status(status, data, name)
+    dword_from_status(name, status, data)
 }
 
 /// Maps the result of reading the `REG_DWORD` value `name`: a missing value or key allows, and any other error fails.
 #[cfg(windows)]
 fn dword_from_status(
+    name: &str,
     status: windows::Win32::Foundation::WIN32_ERROR,
     data: u32,
-    name: &str,
 ) -> io::Result<Option<u32>> {
     use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 
@@ -281,8 +284,8 @@ fn dword_from_status(
 #[doc(hidden)]
 pub fn __test_dword_from_status(status: u32, data: u32) -> io::Result<Option<u32>> {
     dword_from_status(
+        "AllowClipboardRedirection",
         windows::Win32::Foundation::WIN32_ERROR(status),
         data,
-        "AllowClipboardRedirection",
     )
 }
