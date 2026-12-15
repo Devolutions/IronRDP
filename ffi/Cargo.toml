@@ -12,8 +12,8 @@ test = false
 doctest = false
 
 [dependencies]
-diplomat = { git = "https://github.com/Devolutions/diplomat", rev = "944f988e2d070121b86bc5030e54e369fe22bea0" }
-diplomat-runtime = { git = "https://github.com/Devolutions/diplomat", rev = "944f988e2d070121b86bc5030e54e369fe22bea0" }
+diplomat = { git = "https://github.com/Devolutions/diplomat", tag = "0.17.0-devo.2" }
+diplomat-runtime = { git = "https://github.com/Devolutions/diplomat", tag = "0.17.0-devo.2" }
 ironrdp = { path = "../crates/ironrdp", features = ["session", "connector", "dvc", "svc", "rdpdr", "rdpsnd", "graphics", "input", "cliprdr", "displaycontrol", "rdpei"] }
 ironrdp-client = { path = "../crates/ironrdp-client", features = ["rustls", "clipboard"] }
 ironrdp-propertyset = { path = "../crates/ironrdp-propertyset" }

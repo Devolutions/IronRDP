@@ -7,12 +7,12 @@ namespace Devolutions.IronRdp;
 
 public interface RdpClipboardHandler
 {
-    void OnReady();
-    void OnRequestFormatList();
-    void OnFormatListResponse(bool accepted);
-    void OnRemoteCopyStart(uint formatCount);
-    void OnRemoteFormat(uint formatId, DiplomatUtf8Span name);
-    void OnRemoteCopyEnd();
-    void OnFormatDataRequest(uint formatId);
-    void OnFormatDataResponse(bool isError, ReadOnlySpan<byte> data);
+    DiplomatVoid OnReady();
+    DiplomatVoid OnRequestFormatList();
+    DiplomatVoid OnFormatListResponse(bool accepted);
+    DiplomatVoid OnRemoteCopyStart(uint formatCount);
+    DiplomatVoid OnRemoteFormat(uint formatId, DiplomatUtf8Span name);
+    DiplomatVoid OnRemoteCopyEnd();
+    DiplomatVoid OnFormatDataRequest(uint formatId);
+    DiplomatVoid OnFormatDataResponse(bool isError, ReadOnlySpan<byte> data);
 }

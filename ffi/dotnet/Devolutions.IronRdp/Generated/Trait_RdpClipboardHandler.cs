@@ -12,32 +12,32 @@ namespace Devolutions.IronRdp.Diplomat;
 internal static unsafe class Trait_RdpClipboardHandler
 {
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate Raw.DiplomatResultVoidCallbackError Run_on_ready(IntPtr _diplomatData);
+    private delegate Raw.DiplomatResultVoidCallbackError _DiplomatRun_on_ready(IntPtr _diplomatData);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate Raw.DiplomatResultVoidCallbackError Run_on_request_format_list(IntPtr _diplomatData);
+    private delegate Raw.DiplomatResultVoidCallbackError _DiplomatRun_on_request_format_list(IntPtr _diplomatData);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate Raw.DiplomatResultVoidCallbackError Run_on_format_list_response(IntPtr _diplomatData, [MarshalAs(UnmanagedType.U1)] bool _diplomatArg0);
+    private delegate Raw.DiplomatResultVoidCallbackError _DiplomatRun_on_format_list_response(IntPtr _diplomatData, [MarshalAs(UnmanagedType.U1)] bool _diplomatArg0);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate Raw.DiplomatResultVoidCallbackError Run_on_remote_copy_start(IntPtr _diplomatData, uint _diplomatArg0);
+    private delegate Raw.DiplomatResultVoidCallbackError _DiplomatRun_on_remote_copy_start(IntPtr _diplomatData, uint _diplomatArg0);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate Raw.DiplomatResultVoidCallbackError Run_on_remote_format(IntPtr _diplomatData, uint _diplomatArg0, DiplomatSliceU8 _diplomatArg1);
+    private delegate Raw.DiplomatResultVoidCallbackError _DiplomatRun_on_remote_format(IntPtr _diplomatData, uint _diplomatArg0, DiplomatSliceU8 _diplomatArg1);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate Raw.DiplomatResultVoidCallbackError Run_on_remote_copy_end(IntPtr _diplomatData);
+    private delegate Raw.DiplomatResultVoidCallbackError _DiplomatRun_on_remote_copy_end(IntPtr _diplomatData);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate Raw.DiplomatResultVoidCallbackError Run_on_format_data_request(IntPtr _diplomatData, uint _diplomatArg0);
+    private delegate Raw.DiplomatResultVoidCallbackError _DiplomatRun_on_format_data_request(IntPtr _diplomatData, uint _diplomatArg0);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate Raw.DiplomatResultVoidCallbackError Run_on_format_data_response(IntPtr _diplomatData, [MarshalAs(UnmanagedType.U1)] bool _diplomatArg0, DiplomatSliceU8 _diplomatArg1);
+    private delegate Raw.DiplomatResultVoidCallbackError _DiplomatRun_on_format_data_response(IntPtr _diplomatData, [MarshalAs(UnmanagedType.U1)] bool _diplomatArg0, DiplomatSliceU8 _diplomatArg1);
 
     // Rust calls through these function pointers for as long as it holds a
     // trait object, so the delegates behind them stay rooted for the process.
-    private static readonly Run_on_ready s_run_on_ready = Invoke_on_ready;
-    private static readonly Run_on_request_format_list s_run_on_request_format_list = Invoke_on_request_format_list;
-    private static readonly Run_on_format_list_response s_run_on_format_list_response = Invoke_on_format_list_response;
-    private static readonly Run_on_remote_copy_start s_run_on_remote_copy_start = Invoke_on_remote_copy_start;
-    private static readonly Run_on_remote_format s_run_on_remote_format = Invoke_on_remote_format;
-    private static readonly Run_on_remote_copy_end s_run_on_remote_copy_end = Invoke_on_remote_copy_end;
-    private static readonly Run_on_format_data_request s_run_on_format_data_request = Invoke_on_format_data_request;
-    private static readonly Run_on_format_data_response s_run_on_format_data_response = Invoke_on_format_data_response;
+    private static readonly _DiplomatRun_on_ready s_run_on_ready = Invoke_on_ready;
+    private static readonly _DiplomatRun_on_request_format_list s_run_on_request_format_list = Invoke_on_request_format_list;
+    private static readonly _DiplomatRun_on_format_list_response s_run_on_format_list_response = Invoke_on_format_list_response;
+    private static readonly _DiplomatRun_on_remote_copy_start s_run_on_remote_copy_start = Invoke_on_remote_copy_start;
+    private static readonly _DiplomatRun_on_remote_format s_run_on_remote_format = Invoke_on_remote_format;
+    private static readonly _DiplomatRun_on_remote_copy_end s_run_on_remote_copy_end = Invoke_on_remote_copy_end;
+    private static readonly _DiplomatRun_on_format_data_request s_run_on_format_data_request = Invoke_on_format_data_request;
+    private static readonly _DiplomatRun_on_format_data_response s_run_on_format_data_response = Invoke_on_format_data_response;
 
     private static readonly Raw.DiplomatTraitStruct_RdpClipboardHandler.VTable s_vtable = new Raw.DiplomatTraitStruct_RdpClipboardHandler.VTable
     {
@@ -57,7 +57,7 @@ internal static unsafe class Trait_RdpClipboardHandler
     internal static Raw.DiplomatTraitStruct_RdpClipboardHandler Create(RdpClipboardHandler instance)
     {
         Raw.DiplomatTraitStruct_RdpClipboardHandler.VTable vtable = s_vtable;
-        IntPtr data = DiplomatTraitRuntime.AllocHandle(instance, typeof(RdpClipboardHandler), validateVoidMethods: true);
+        IntPtr data = DiplomatTraitRuntime.AllocHandle(instance);
         return new Raw.DiplomatTraitStruct_RdpClipboardHandler
         {
             data = data,
@@ -75,7 +75,7 @@ internal static unsafe class Trait_RdpClipboardHandler
     }
 
 #if __IOS__
-    [MonoPInvokeCallback(typeof(Run_on_ready))]
+    [MonoPInvokeCallback(typeof(_DiplomatRun_on_ready))]
 #endif
     private static Raw.DiplomatResultVoidCallbackError Invoke_on_ready(IntPtr _diplomatData)
     {
@@ -116,7 +116,7 @@ internal static unsafe class Trait_RdpClipboardHandler
     }
 
 #if __IOS__
-    [MonoPInvokeCallback(typeof(Run_on_request_format_list))]
+    [MonoPInvokeCallback(typeof(_DiplomatRun_on_request_format_list))]
 #endif
     private static Raw.DiplomatResultVoidCallbackError Invoke_on_request_format_list(IntPtr _diplomatData)
     {
@@ -157,7 +157,7 @@ internal static unsafe class Trait_RdpClipboardHandler
     }
 
 #if __IOS__
-    [MonoPInvokeCallback(typeof(Run_on_format_list_response))]
+    [MonoPInvokeCallback(typeof(_DiplomatRun_on_format_list_response))]
 #endif
     private static Raw.DiplomatResultVoidCallbackError Invoke_on_format_list_response(IntPtr _diplomatData, [MarshalAs(UnmanagedType.U1)] bool _diplomatArg0)
     {
@@ -198,7 +198,7 @@ internal static unsafe class Trait_RdpClipboardHandler
     }
 
 #if __IOS__
-    [MonoPInvokeCallback(typeof(Run_on_remote_copy_start))]
+    [MonoPInvokeCallback(typeof(_DiplomatRun_on_remote_copy_start))]
 #endif
     private static Raw.DiplomatResultVoidCallbackError Invoke_on_remote_copy_start(IntPtr _diplomatData, uint _diplomatArg0)
     {
@@ -239,7 +239,7 @@ internal static unsafe class Trait_RdpClipboardHandler
     }
 
 #if __IOS__
-    [MonoPInvokeCallback(typeof(Run_on_remote_format))]
+    [MonoPInvokeCallback(typeof(_DiplomatRun_on_remote_format))]
 #endif
     private static Raw.DiplomatResultVoidCallbackError Invoke_on_remote_format(IntPtr _diplomatData, uint _diplomatArg0, DiplomatSliceU8 _diplomatArg1)
     {
@@ -280,7 +280,7 @@ internal static unsafe class Trait_RdpClipboardHandler
     }
 
 #if __IOS__
-    [MonoPInvokeCallback(typeof(Run_on_remote_copy_end))]
+    [MonoPInvokeCallback(typeof(_DiplomatRun_on_remote_copy_end))]
 #endif
     private static Raw.DiplomatResultVoidCallbackError Invoke_on_remote_copy_end(IntPtr _diplomatData)
     {
@@ -321,7 +321,7 @@ internal static unsafe class Trait_RdpClipboardHandler
     }
 
 #if __IOS__
-    [MonoPInvokeCallback(typeof(Run_on_format_data_request))]
+    [MonoPInvokeCallback(typeof(_DiplomatRun_on_format_data_request))]
 #endif
     private static Raw.DiplomatResultVoidCallbackError Invoke_on_format_data_request(IntPtr _diplomatData, uint _diplomatArg0)
     {
@@ -362,7 +362,7 @@ internal static unsafe class Trait_RdpClipboardHandler
     }
 
 #if __IOS__
-    [MonoPInvokeCallback(typeof(Run_on_format_data_response))]
+    [MonoPInvokeCallback(typeof(_DiplomatRun_on_format_data_response))]
 #endif
     private static Raw.DiplomatResultVoidCallbackError Invoke_on_format_data_response(IntPtr _diplomatData, [MarshalAs(UnmanagedType.U1)] bool _diplomatArg0, DiplomatSliceU8 _diplomatArg1)
     {

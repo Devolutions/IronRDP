@@ -12,41 +12,41 @@ namespace Devolutions.IronRdp.Diplomat;
 internal static unsafe class Trait_RdpClientEventHandler
 {
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate Raw.DiplomatResultVoidCallbackError Run_on_connected(IntPtr _diplomatData);
+    private delegate Raw.DiplomatResultVoidCallbackError _DiplomatRun_on_connected(IntPtr _diplomatData);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate Raw.DiplomatResultVoidCallbackError Run_on_desktop_size(IntPtr _diplomatData, ushort _diplomatArg0, ushort _diplomatArg1);
+    private delegate Raw.DiplomatResultVoidCallbackError _DiplomatRun_on_desktop_size(IntPtr _diplomatData, ushort _diplomatArg0, ushort _diplomatArg1);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate Raw.DiplomatResultVoidCallbackError Run_on_desktop_update(IntPtr _diplomatData, Raw.DesktopFrameUpdate _diplomatArg0, DiplomatSliceU32 _diplomatArg1);
+    private delegate Raw.DiplomatResultVoidCallbackError _DiplomatRun_on_desktop_update(IntPtr _diplomatData, Raw.DesktopFrameUpdate _diplomatArg0, DiplomatSliceU32 _diplomatArg1);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate Raw.DiplomatResultVoidCallbackError Run_on_pointer_default(IntPtr _diplomatData);
+    private delegate Raw.DiplomatResultVoidCallbackError _DiplomatRun_on_pointer_default(IntPtr _diplomatData);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate Raw.DiplomatResultVoidCallbackError Run_on_pointer_hidden(IntPtr _diplomatData);
+    private delegate Raw.DiplomatResultVoidCallbackError _DiplomatRun_on_pointer_hidden(IntPtr _diplomatData);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate Raw.DiplomatResultVoidCallbackError Run_on_pointer_position(IntPtr _diplomatData, ushort _diplomatArg0, ushort _diplomatArg1);
+    private delegate Raw.DiplomatResultVoidCallbackError _DiplomatRun_on_pointer_position(IntPtr _diplomatData, ushort _diplomatArg0, ushort _diplomatArg1);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate Raw.DiplomatResultVoidCallbackError Run_on_pointer_bitmap(IntPtr _diplomatData, Raw.PointerBitmapInfo _diplomatArg0, DiplomatSliceU8 _diplomatArg1);
+    private delegate Raw.DiplomatResultVoidCallbackError _DiplomatRun_on_pointer_bitmap(IntPtr _diplomatData, Raw.PointerBitmapInfo _diplomatArg0, DiplomatSliceU8 _diplomatArg1);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate Raw.DiplomatResultVoidCallbackError Run_on_server_redirected(IntPtr _diplomatData, DiplomatSliceU8 _diplomatArg0);
+    private delegate Raw.DiplomatResultVoidCallbackError _DiplomatRun_on_server_redirected(IntPtr _diplomatData, DiplomatSliceU8 _diplomatArg0);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate Raw.DiplomatResultVoidCallbackError Run_on_keyboard_indicators(IntPtr _diplomatData, ushort _diplomatArg0);
+    private delegate Raw.DiplomatResultVoidCallbackError _DiplomatRun_on_keyboard_indicators(IntPtr _diplomatData, ushort _diplomatArg0);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate Raw.DiplomatResultVoidCallbackError Run_on_connection_failure(IntPtr _diplomatData, DiplomatSliceU8 _diplomatArg0);
+    private delegate Raw.DiplomatResultVoidCallbackError _DiplomatRun_on_connection_failure(IntPtr _diplomatData, DiplomatSliceU8 _diplomatArg0);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate Raw.DiplomatResultVoidCallbackError Run_on_terminated(IntPtr _diplomatData, DisconnectReasonKind _diplomatArg0, DiplomatSliceU8 _diplomatArg1);
+    private delegate Raw.DiplomatResultVoidCallbackError _DiplomatRun_on_terminated(IntPtr _diplomatData, DisconnectReasonKind _diplomatArg0, DiplomatSliceU8 _diplomatArg1);
 
     // Rust calls through these function pointers for as long as it holds a
     // trait object, so the delegates behind them stay rooted for the process.
-    private static readonly Run_on_connected s_run_on_connected = Invoke_on_connected;
-    private static readonly Run_on_desktop_size s_run_on_desktop_size = Invoke_on_desktop_size;
-    private static readonly Run_on_desktop_update s_run_on_desktop_update = Invoke_on_desktop_update;
-    private static readonly Run_on_pointer_default s_run_on_pointer_default = Invoke_on_pointer_default;
-    private static readonly Run_on_pointer_hidden s_run_on_pointer_hidden = Invoke_on_pointer_hidden;
-    private static readonly Run_on_pointer_position s_run_on_pointer_position = Invoke_on_pointer_position;
-    private static readonly Run_on_pointer_bitmap s_run_on_pointer_bitmap = Invoke_on_pointer_bitmap;
-    private static readonly Run_on_server_redirected s_run_on_server_redirected = Invoke_on_server_redirected;
-    private static readonly Run_on_keyboard_indicators s_run_on_keyboard_indicators = Invoke_on_keyboard_indicators;
-    private static readonly Run_on_connection_failure s_run_on_connection_failure = Invoke_on_connection_failure;
-    private static readonly Run_on_terminated s_run_on_terminated = Invoke_on_terminated;
+    private static readonly _DiplomatRun_on_connected s_run_on_connected = Invoke_on_connected;
+    private static readonly _DiplomatRun_on_desktop_size s_run_on_desktop_size = Invoke_on_desktop_size;
+    private static readonly _DiplomatRun_on_desktop_update s_run_on_desktop_update = Invoke_on_desktop_update;
+    private static readonly _DiplomatRun_on_pointer_default s_run_on_pointer_default = Invoke_on_pointer_default;
+    private static readonly _DiplomatRun_on_pointer_hidden s_run_on_pointer_hidden = Invoke_on_pointer_hidden;
+    private static readonly _DiplomatRun_on_pointer_position s_run_on_pointer_position = Invoke_on_pointer_position;
+    private static readonly _DiplomatRun_on_pointer_bitmap s_run_on_pointer_bitmap = Invoke_on_pointer_bitmap;
+    private static readonly _DiplomatRun_on_server_redirected s_run_on_server_redirected = Invoke_on_server_redirected;
+    private static readonly _DiplomatRun_on_keyboard_indicators s_run_on_keyboard_indicators = Invoke_on_keyboard_indicators;
+    private static readonly _DiplomatRun_on_connection_failure s_run_on_connection_failure = Invoke_on_connection_failure;
+    private static readonly _DiplomatRun_on_terminated s_run_on_terminated = Invoke_on_terminated;
 
     private static readonly Raw.DiplomatTraitStruct_RdpClientEventHandler.VTable s_vtable = new Raw.DiplomatTraitStruct_RdpClientEventHandler.VTable
     {
@@ -69,7 +69,7 @@ internal static unsafe class Trait_RdpClientEventHandler
     internal static Raw.DiplomatTraitStruct_RdpClientEventHandler Create(RdpClientEventHandler instance)
     {
         Raw.DiplomatTraitStruct_RdpClientEventHandler.VTable vtable = s_vtable;
-        IntPtr data = DiplomatTraitRuntime.AllocHandle(instance, typeof(RdpClientEventHandler), validateVoidMethods: true);
+        IntPtr data = DiplomatTraitRuntime.AllocHandle(instance);
         return new Raw.DiplomatTraitStruct_RdpClientEventHandler
         {
             data = data,
@@ -87,7 +87,7 @@ internal static unsafe class Trait_RdpClientEventHandler
     }
 
 #if __IOS__
-    [MonoPInvokeCallback(typeof(Run_on_connected))]
+    [MonoPInvokeCallback(typeof(_DiplomatRun_on_connected))]
 #endif
     private static Raw.DiplomatResultVoidCallbackError Invoke_on_connected(IntPtr _diplomatData)
     {
@@ -128,7 +128,7 @@ internal static unsafe class Trait_RdpClientEventHandler
     }
 
 #if __IOS__
-    [MonoPInvokeCallback(typeof(Run_on_desktop_size))]
+    [MonoPInvokeCallback(typeof(_DiplomatRun_on_desktop_size))]
 #endif
     private static Raw.DiplomatResultVoidCallbackError Invoke_on_desktop_size(IntPtr _diplomatData, ushort _diplomatArg0, ushort _diplomatArg1)
     {
@@ -169,7 +169,7 @@ internal static unsafe class Trait_RdpClientEventHandler
     }
 
 #if __IOS__
-    [MonoPInvokeCallback(typeof(Run_on_desktop_update))]
+    [MonoPInvokeCallback(typeof(_DiplomatRun_on_desktop_update))]
 #endif
     private static Raw.DiplomatResultVoidCallbackError Invoke_on_desktop_update(IntPtr _diplomatData, Raw.DesktopFrameUpdate _diplomatArg0, DiplomatSliceU32 _diplomatArg1)
     {
@@ -210,7 +210,7 @@ internal static unsafe class Trait_RdpClientEventHandler
     }
 
 #if __IOS__
-    [MonoPInvokeCallback(typeof(Run_on_pointer_default))]
+    [MonoPInvokeCallback(typeof(_DiplomatRun_on_pointer_default))]
 #endif
     private static Raw.DiplomatResultVoidCallbackError Invoke_on_pointer_default(IntPtr _diplomatData)
     {
@@ -251,7 +251,7 @@ internal static unsafe class Trait_RdpClientEventHandler
     }
 
 #if __IOS__
-    [MonoPInvokeCallback(typeof(Run_on_pointer_hidden))]
+    [MonoPInvokeCallback(typeof(_DiplomatRun_on_pointer_hidden))]
 #endif
     private static Raw.DiplomatResultVoidCallbackError Invoke_on_pointer_hidden(IntPtr _diplomatData)
     {
@@ -292,7 +292,7 @@ internal static unsafe class Trait_RdpClientEventHandler
     }
 
 #if __IOS__
-    [MonoPInvokeCallback(typeof(Run_on_pointer_position))]
+    [MonoPInvokeCallback(typeof(_DiplomatRun_on_pointer_position))]
 #endif
     private static Raw.DiplomatResultVoidCallbackError Invoke_on_pointer_position(IntPtr _diplomatData, ushort _diplomatArg0, ushort _diplomatArg1)
     {
@@ -333,7 +333,7 @@ internal static unsafe class Trait_RdpClientEventHandler
     }
 
 #if __IOS__
-    [MonoPInvokeCallback(typeof(Run_on_pointer_bitmap))]
+    [MonoPInvokeCallback(typeof(_DiplomatRun_on_pointer_bitmap))]
 #endif
     private static Raw.DiplomatResultVoidCallbackError Invoke_on_pointer_bitmap(IntPtr _diplomatData, Raw.PointerBitmapInfo _diplomatArg0, DiplomatSliceU8 _diplomatArg1)
     {
@@ -374,7 +374,7 @@ internal static unsafe class Trait_RdpClientEventHandler
     }
 
 #if __IOS__
-    [MonoPInvokeCallback(typeof(Run_on_server_redirected))]
+    [MonoPInvokeCallback(typeof(_DiplomatRun_on_server_redirected))]
 #endif
     private static Raw.DiplomatResultVoidCallbackError Invoke_on_server_redirected(IntPtr _diplomatData, DiplomatSliceU8 _diplomatArg0)
     {
@@ -415,7 +415,7 @@ internal static unsafe class Trait_RdpClientEventHandler
     }
 
 #if __IOS__
-    [MonoPInvokeCallback(typeof(Run_on_keyboard_indicators))]
+    [MonoPInvokeCallback(typeof(_DiplomatRun_on_keyboard_indicators))]
 #endif
     private static Raw.DiplomatResultVoidCallbackError Invoke_on_keyboard_indicators(IntPtr _diplomatData, ushort _diplomatArg0)
     {
@@ -456,7 +456,7 @@ internal static unsafe class Trait_RdpClientEventHandler
     }
 
 #if __IOS__
-    [MonoPInvokeCallback(typeof(Run_on_connection_failure))]
+    [MonoPInvokeCallback(typeof(_DiplomatRun_on_connection_failure))]
 #endif
     private static Raw.DiplomatResultVoidCallbackError Invoke_on_connection_failure(IntPtr _diplomatData, DiplomatSliceU8 _diplomatArg0)
     {
@@ -497,7 +497,7 @@ internal static unsafe class Trait_RdpClientEventHandler
     }
 
 #if __IOS__
-    [MonoPInvokeCallback(typeof(Run_on_terminated))]
+    [MonoPInvokeCallback(typeof(_DiplomatRun_on_terminated))]
 #endif
     private static Raw.DiplomatResultVoidCallbackError Invoke_on_terminated(IntPtr _diplomatData, DisconnectReasonKind _diplomatArg0, DiplomatSliceU8 _diplomatArg1)
     {

@@ -7,15 +7,15 @@ namespace Devolutions.IronRdp;
 
 public interface RdpClientEventHandler
 {
-    void OnConnected();
-    void OnDesktopSize(ushort width, ushort height);
-    void OnDesktopUpdate(DesktopFrameUpdate update, ReadOnlySpan<uint> pixels);
-    void OnPointerDefault();
-    void OnPointerHidden();
-    void OnPointerPosition(ushort x, ushort y);
-    void OnPointerBitmap(PointerBitmapInfo info, ReadOnlySpan<byte> rgba);
-    void OnServerRedirected(DiplomatUtf8Span target);
-    void OnKeyboardIndicators(ushort ledFlags);
-    void OnConnectionFailure(DiplomatUtf8Span message);
-    void OnTerminated(DisconnectReasonKind kind, DiplomatUtf8Span message);
+    DiplomatVoid OnConnected();
+    DiplomatVoid OnDesktopSize(ushort width, ushort height);
+    DiplomatVoid OnDesktopUpdate(DesktopFrameUpdate update, ReadOnlySpan<uint> pixels);
+    DiplomatVoid OnPointerDefault();
+    DiplomatVoid OnPointerHidden();
+    DiplomatVoid OnPointerPosition(ushort x, ushort y);
+    DiplomatVoid OnPointerBitmap(PointerBitmapInfo info, ReadOnlySpan<byte> rgba);
+    DiplomatVoid OnServerRedirected(DiplomatUtf8Span target);
+    DiplomatVoid OnKeyboardIndicators(ushort ledFlags);
+    DiplomatVoid OnConnectionFailure(DiplomatUtf8Span message);
+    DiplomatVoid OnTerminated(DisconnectReasonKind kind, DiplomatUtf8Span message);
 }

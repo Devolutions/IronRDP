@@ -334,30 +334,71 @@ public sealed class RdpClient : IDisposable
             _listener = listener;
         }
 
-        public void OnConnected() => _listener.OnConnected();
+        public DiplomatVoid OnConnected()
+        {
+            _listener.OnConnected();
+            return default;
+        }
 
-        public void OnDesktopSize(ushort width, ushort height) => _listener.OnDesktopSize(width, height);
+        public DiplomatVoid OnDesktopSize(ushort width, ushort height)
+        {
+            _listener.OnDesktopSize(width, height);
+            return default;
+        }
 
-        public void OnDesktopUpdate(DesktopFrameUpdate update, ReadOnlySpan<uint> pixels) =>
+        public DiplomatVoid OnDesktopUpdate(DesktopFrameUpdate update, ReadOnlySpan<uint> pixels)
+        {
             _listener.OnDesktopUpdate(update, pixels);
+            return default;
+        }
 
-        public void OnPointerDefault() => _listener.OnPointerDefault();
+        public DiplomatVoid OnPointerDefault()
+        {
+            _listener.OnPointerDefault();
+            return default;
+        }
 
-        public void OnPointerHidden() => _listener.OnPointerHidden();
+        public DiplomatVoid OnPointerHidden()
+        {
+            _listener.OnPointerHidden();
+            return default;
+        }
 
-        public void OnPointerPosition(ushort x, ushort y) => _listener.OnPointerPosition(x, y);
+        public DiplomatVoid OnPointerPosition(ushort x, ushort y)
+        {
+            _listener.OnPointerPosition(x, y);
+            return default;
+        }
 
-        public void OnPointerBitmap(PointerBitmapInfo info, ReadOnlySpan<byte> rgba) =>
+        public DiplomatVoid OnPointerBitmap(PointerBitmapInfo info, ReadOnlySpan<byte> rgba)
+        {
             _listener.OnPointerBitmap(info, rgba);
+            return default;
+        }
 
-        public void OnServerRedirected(DiplomatUtf8Span target) => _listener.OnServerRedirected(target.ToString());
+        public DiplomatVoid OnServerRedirected(DiplomatUtf8Span target)
+        {
+            _listener.OnServerRedirected(target.ToString());
+            return default;
+        }
 
-        public void OnKeyboardIndicators(ushort ledFlags) => _listener.OnKeyboardIndicators(ledFlags);
+        public DiplomatVoid OnKeyboardIndicators(ushort ledFlags)
+        {
+            _listener.OnKeyboardIndicators(ledFlags);
+            return default;
+        }
 
-        public void OnConnectionFailure(DiplomatUtf8Span message) => _listener.OnConnectionFailure(message.ToString());
+        public DiplomatVoid OnConnectionFailure(DiplomatUtf8Span message)
+        {
+            _listener.OnConnectionFailure(message.ToString());
+            return default;
+        }
 
-        public void OnTerminated(DisconnectReasonKind kind, DiplomatUtf8Span message) =>
+        public DiplomatVoid OnTerminated(DisconnectReasonKind kind, DiplomatUtf8Span message)
+        {
             _listener.OnTerminated(kind, message.ToString());
+            return default;
+        }
     }
 
     private sealed class ClipboardHandlerAdapter : RdpClipboardHandler
@@ -370,34 +411,56 @@ public sealed class RdpClient : IDisposable
             _listener = listener;
         }
 
-        public void OnReady() => _listener.OnReady();
-
-        public void OnRequestFormatList() => _listener.OnRequestFormatList();
-
-        public void OnFormatListResponse(bool accepted) => _listener.OnFormatListResponse(accepted);
-
-        public void OnRemoteCopyStart(uint formatCount)
+        public DiplomatVoid OnReady()
         {
-            _pendingRemoteFormats = new List<RdpClipboardFormat>(checked((int)Math.Min(formatCount, 1024u)));
+            _listener.OnReady();
+            return default;
         }
 
-        public void OnRemoteFormat(uint formatId, DiplomatUtf8Span name)
+        public DiplomatVoid OnRequestFormatList()
+        {
+            _listener.OnRequestFormatList();
+            return default;
+        }
+
+        public DiplomatVoid OnFormatListResponse(bool accepted)
+        {
+            _listener.OnFormatListResponse(accepted);
+            return default;
+        }
+
+        public DiplomatVoid OnRemoteCopyStart(uint formatCount)
+        {
+            _pendingRemoteFormats = new List<RdpClipboardFormat>(checked((int)Math.Min(formatCount, 1024u)));
+            return default;
+        }
+
+        public DiplomatVoid OnRemoteFormat(uint formatId, DiplomatUtf8Span name)
         {
             _pendingRemoteFormats ??= new List<RdpClipboardFormat>();
             string? formatName = name.IsEmpty ? null : name.ToString();
             _pendingRemoteFormats.Add(new RdpClipboardFormat(formatId, formatName));
+            return default;
         }
 
-        public void OnRemoteCopyEnd()
+        public DiplomatVoid OnRemoteCopyEnd()
         {
             var formats = _pendingRemoteFormats ?? new List<RdpClipboardFormat>();
             _pendingRemoteFormats = null;
             _listener.OnRemoteCopy(formats);
+            return default;
         }
 
-        public void OnFormatDataRequest(uint formatId) => _listener.OnFormatDataRequest(formatId);
+        public DiplomatVoid OnFormatDataRequest(uint formatId)
+        {
+            _listener.OnFormatDataRequest(formatId);
+            return default;
+        }
 
-        public void OnFormatDataResponse(bool isError, ReadOnlySpan<byte> data) =>
+        public DiplomatVoid OnFormatDataResponse(bool isError, ReadOnlySpan<byte> data)
+        {
             _listener.OnFormatDataResponse(isError, data);
+            return default;
+        }
     }
 }
