@@ -585,6 +585,10 @@ pub struct ChannelConfig {
     #[cfg(feature = "video")]
     pub video: crate::video::VideoConfig,
 
+    /// Audio endpoint redirection, which lets the server play and capture on several local devices. Off by default.
+    #[cfg(feature = "audio-endpoints")]
+    pub audio_endpoints: crate::audio_endpoints::AudioEndpointsConfig,
+
     /// Local USB devices to redirect over MS-RDPEUSB (URBDRC), or `None` to disable the channel.
     #[cfg(feature = "usb")]
     pub usb: Option<ironrdp_rdpeusb_native::UsbRedirectionConfig>,
@@ -674,6 +678,8 @@ impl Default for ChannelConfig {
             cameras: crate::camera::CameraConfig::default(),
             #[cfg(feature = "video")]
             video: crate::video::VideoConfig::default(),
+            #[cfg(feature = "audio-endpoints")]
+            audio_endpoints: crate::audio_endpoints::AudioEndpointsConfig::default(),
             #[cfg(feature = "usb")]
             usb: None,
             #[cfg(feature = "pnp")]
@@ -2315,6 +2321,30 @@ impl ConfigBuilder {
         self
     }
 
+    /// Enable or disable audio endpoint redirection: the server then enumerates the local playback devices (when
+    /// audio plays on this computer) and capture devices (when microphone redirection is on) and uses several at once.
+    #[cfg(feature = "audio-endpoints")]
+    #[must_use]
+    pub fn with_audio_endpoint_redirection(mut self, enabled: bool) -> Self {
+        self.properties.insert(
+            crate::audio_endpoints::REDIRECT_MULTIPLE_DEVICES_PROPERTY,
+            i64::from(enabled),
+        );
+        self.channels.audio_endpoints.enabled = enabled;
+        self
+    }
+
+    /// Remember the default audio device the server chooses during audio endpoint redirection and offer it as the
+    /// default in later sessions.
+    #[cfg(feature = "audio-endpoints")]
+    #[must_use]
+    pub fn with_sync_server_default_audio_device(mut self, enabled: bool) -> Self {
+        self.properties
+            .insert(crate::audio_endpoints::SYNC_SERVER_DEFAULT_PROPERTY, i64::from(enabled));
+        self.channels.audio_endpoints.sync_server_default_device = enabled;
+        self
+    }
+
     /// Enable the Windows MultiPoint audio level and drive letter persistence channels with the given settings, or
     /// disable them with `None`.
     #[cfg(feature = "multipoint")]
@@ -3512,6 +3542,15 @@ impl ConfigBuilder {
         #[cfg(feature = "video")]
         if ps.get::<i64>("videoplaybackmode") == Some(0) {
             self.channels.video.enabled = false;
+        }
+        #[cfg(feature = "audio-endpoints")]
+        {
+            if let Some(enabled) = ps.get::<i64>(crate::audio_endpoints::REDIRECT_MULTIPLE_DEVICES_PROPERTY) {
+                self.channels.audio_endpoints.enabled = enabled != 0;
+            }
+            if let Some(enabled) = ps.get::<i64>(crate::audio_endpoints::SYNC_SERVER_DEFAULT_PROPERTY) {
+                self.channels.audio_endpoints.sync_server_default_device = enabled != 0;
+            }
         }
         #[cfg(feature = "camera")]
         if let Some(cameras) = ps.get::<&str>("camerastoredirect") {

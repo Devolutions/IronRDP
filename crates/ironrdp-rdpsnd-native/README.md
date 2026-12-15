@@ -14,6 +14,8 @@ Native audio backends used by IronRDP clients, built on [CPAL].
 - **`capture`**: `RdpeaiCaptureBackend` implements the MS-RDPEAI `RdpeaiCaptureHandler` for the
   `AUDIO_INPUT` dynamic channel. It records 16-bit PCM and encodes it to the negotiated format
   (PCM, G.711 or ADPCM), offering compressed formats first.
+- **`endpoints`**: the local endpoints of audio endpoint redirection ([`ironrdp-rdpaudio`](../ironrdp-rdpaudio)):
+  the playback and capture device lists the server sees, and backends that switch to the device the server selects.
 
 `list_devices` enumerates the output and input devices; `DeviceSelector` picks one by ID or name.
 

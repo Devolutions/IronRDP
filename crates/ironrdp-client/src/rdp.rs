@@ -3110,6 +3110,19 @@ fn build_connector(
         drdynvc = crate::audio::attach_playback(drdynvc, playback, config.audio_quality_mode.into_rdpsnd());
     }
 
+    // Audio endpoint redirection: the RDPAUDIO channels, which play and capture on several local devices.
+    #[cfg(feature = "audio-endpoints")]
+    {
+        drdynvc = crate::audio_endpoints::attach(
+            drdynvc,
+            config.channels.audio_endpoints,
+            &config.channels.audio,
+            (audio_playback, config.channels.audio_capture),
+            config.audio_quality_mode.into_rdpsnd(),
+            input_sender,
+        );
+    }
+
     // Clone the connector config so we can apply runtime overrides before handing it to the connector.
     let mut connector_config = config.connector.clone();
     connector_config.audio_playback_mode = Some(audio_playback_mode);

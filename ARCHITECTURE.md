@@ -110,6 +110,11 @@ EGFX dynamic channel implemented as described in MS-RDPEGFX.
 
 AUDIO_INPUT dynamic channel for client microphone capture implemented as described in MS-RDPEAI.
 
+#### [`crates/ironrdp-rdpaudio`](./crates/ironrdp-rdpaudio)
+
+Audio endpoint redirection dynamic channel clients and PDU codecs (`RDPAUDIO_DEVICE_ENUMERATOR`, `RDPAUDIO_OUTPUT_DATA`, `RDPAUDIO_INPUT_DATA`), following the Windows App client because no Microsoft Open Specification documents the channels.
+The data channels reuse the `ironrdp-rdpsnd` and `ironrdp-rdpeai` clients; the crate takes the endpoint list from its caller, reports endpoint selections through handlers, and performs no I/O.
+
 #### [`crates/ironrdp-rdpeusb`](./crates/ironrdp-rdpeusb)
 
 URBDRC dynamic channel state machines, PDU codecs, and USB device backend interfaces implemented as described in MS-RDPEUSB.

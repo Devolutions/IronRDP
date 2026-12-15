@@ -1688,6 +1688,30 @@ fn video_playback_mode_zero_declines_video() {
 }
 
 #[test]
+fn audio_endpoint_redirection_follows_its_properties() {
+    // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdpaudio/PROTOCOL.md §Overview (the channels only when the setting is on)
+    let config = complete_builder().build().expect("default config");
+    assert!(!config.channels().audio_endpoints.enabled);
+    assert!(!config.channels().audio_endpoints.sync_server_default_device);
+    // oracle: mutant the audio endpoint redirection properties ignored
+
+    let mut properties = ironrdp_propertyset::PropertySet::new();
+    for name in [
+        "ironrdp_redirectmultipleaudiodevices",
+        "ironrdp_syncserverdefaultaudiodevice",
+    ] {
+        properties.insert(name, 1i64);
+    }
+    let config = complete_builder()
+        .with_property_set(&properties)
+        .expect("valid audio endpoint properties")
+        .build()
+        .expect("audio endpoint property config");
+    assert!(config.channels().audio_endpoints.enabled);
+    assert!(config.channels().audio_endpoints.sync_server_default_device);
+}
+
+#[test]
 fn udp_and_graphics_pipeline_cli_flags_reach_the_config() {
     let rdp = "full address:s:rdp.example.com\nusername:s:test-user\nClearTextPassword:s:test-pass\n";
 
