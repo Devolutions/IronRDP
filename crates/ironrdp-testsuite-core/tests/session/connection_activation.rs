@@ -94,6 +94,16 @@ fn encode_server_share_control(pdu: ShareControlPdu) -> Vec<u8> {
     encode_server_share_control_from(pdu, USER_CHANNEL_ID)
 }
 
+/// A Share Data PDU carrying `share_data_pdu`, uncompressed.
+fn share_data(share_data_pdu: ShareDataPdu) -> ShareControlPdu {
+    ShareControlPdu::Data(ShareDataHeader {
+        share_data_pdu,
+        stream_priority: StreamPriority::Medium,
+        compression_flags: CompressionFlags::empty(),
+        compression_type: CompressionType::K8,
+    })
+}
+
 /// Encode a ShareControlPdu as a server-to-client SendDataIndication frame with the given pduSource.
 fn encode_server_share_control_from(pdu: ShareControlPdu, pdu_source: u16) -> Vec<u8> {
     let share_control_header = ShareControlHeader {
@@ -265,14 +275,9 @@ fn set_error_info_during_capabilities_exchange_surfaces_the_disconnect_reason() 
     let config = test_config();
     let mut seq = ConnectionActivationSequence::new(config, IO_CHANNEL_ID, USER_CHANNEL_ID);
 
-    let error_info = ShareControlPdu::Data(ShareDataHeader {
-        share_data_pdu: ShareDataPdu::ServerSetErrorInfo(ServerSetErrorInfoPdu(ErrorInfo::ProtocolIndependentCode(
-            ProtocolIndependentCode::RpcInitiatedDisconnect,
-        ))),
-        stream_priority: StreamPriority::Medium,
-        compression_flags: CompressionFlags::empty(),
-        compression_type: CompressionType::K8,
-    });
+    let error_info = share_data(ShareDataPdu::ServerSetErrorInfo(ServerSetErrorInfoPdu(
+        ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::RpcInitiatedDisconnect),
+    )));
     let frame = encode_server_share_control(error_info);
     let mut output = WriteBuf::new();
 
@@ -293,13 +298,7 @@ fn set_error_info_during_capabilities_exchange_surfaces_the_disconnect_reason() 
 
 /// A Server Status Info PDU frame, whose pduSource the server sets to zero ([MS-RDPBCGR] 2.2.5.2).
 fn status_info_frame(data: Vec<u8>) -> Vec<u8> {
-    let pdu = ShareControlPdu::Data(ShareDataHeader {
-        share_data_pdu: ShareDataPdu::StatusInfoPdu(data),
-        stream_priority: StreamPriority::Medium,
-        compression_flags: CompressionFlags::empty(),
-        compression_type: CompressionType::K8,
-    });
-    encode_server_share_control_from(pdu, 0)
+    encode_server_share_control_from(share_data(ShareDataPdu::StatusInfoPdu(data)), 0)
 }
 
 // oracle: spec MS-RDPBCGR §2.2.5.2 (Server Status Info PDU, sent to clients that set RNS_UD_CS_SUPPORT_STATUSINFO_PDU)
@@ -308,6 +307,8 @@ fn status_info_frame(data: Vec<u8>) -> Vec<u8> {
 #[rstest]
 #[case::vm_starting(0x0503u32.to_le_bytes().to_vec())]
 #[case::unknown_code(0xDEAD_BEEFu32.to_le_bytes().to_vec())]
+// oracle: mutant guard against ending the connection over a malformed Status Info PDU, which only informs the client;
+// skipping it is this client's choice, as no source decides how to treat one
 #[case::truncated(vec![0x03, 0x05])]
 fn status_info_during_capabilities_exchange_is_skipped(#[case] data: Vec<u8>) {
     let config = test_config();
@@ -361,15 +362,7 @@ fn none_error_info_during_capabilities_exchange_is_skipped() {
     let config = test_config();
     let mut seq = ConnectionActivationSequence::new(config, IO_CHANNEL_ID, USER_CHANNEL_ID);
 
-    let none_error_info = ShareControlPdu::Data(ShareDataHeader {
-        share_data_pdu: ShareDataPdu::ServerSetErrorInfo(ServerSetErrorInfoPdu(ErrorInfo::ProtocolIndependentCode(
-            ProtocolIndependentCode::None,
-        ))),
-        stream_priority: StreamPriority::Medium,
-        compression_flags: CompressionFlags::empty(),
-        compression_type: CompressionType::K8,
-    });
-    let frame = encode_server_share_control(none_error_info);
+    let frame = none_error_info_frame();
     let mut output = WriteBuf::new();
 
     let written = seq.step(&frame, None, &mut output).unwrap();
@@ -794,22 +787,17 @@ fn demand_active_on_the_io_channel_ends_bootstrapping() {
 
 /// An ERRINFO_NONE Set Error Info PDU, which clears an error rather than reporting one ([MS-RDPBCGR] 2.2.5.1.1).
 fn none_error_info_frame() -> Vec<u8> {
-    encode_server_share_control(ShareControlPdu::Data(ShareDataHeader {
-        share_data_pdu: ShareDataPdu::ServerSetErrorInfo(ServerSetErrorInfoPdu(ErrorInfo::ProtocolIndependentCode(
-            ProtocolIndependentCode::None,
-        ))),
-        stream_priority: StreamPriority::Medium,
-        compression_flags: CompressionFlags::empty(),
-        compression_type: CompressionType::K8,
-    }))
+    encode_server_share_control(share_data(ShareDataPdu::ServerSetErrorInfo(ServerSetErrorInfoPdu(
+        ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::None),
+    ))))
 }
 
 // oracle: spec MS-RDPBCGR §1.3.1.1 (multitransport requests precede the Demand Active PDU)
-// oracle: spec MS-RDPBCGR §2.2.5.2 (a Server Status Info PDU can come before the session is active)
-// oracle: spec MS-RDPBCGR §1.3.1.3 (a Deactivate All PDU can precede the Demand Active PDU)
-// oracle: spec MS-RDPBCGR §2.2.5.1.1 (ERRINFO_NONE reports no error)
 #[rstest]
+// oracle: spec MS-RDPBCGR §2.2.5.2 (a Server Status Info PDU can come before the session is active)
 #[case::status_info(status_info_frame(0x0503u32.to_le_bytes().to_vec()))]
+// oracle: mutant guard against leaving bootstrapping over the PDUs the capabilities exchange already skips before the
+// Demand Active PDU; no source says a server sends them this early
 #[case::deactivate_all(encode_server_share_control(ShareControlPdu::ServerDeactivateAll(ServerDeactivateAll)))]
 #[case::none_error_info(none_error_info_frame())]
 fn pdu_skipped_during_bootstrapping_keeps_multitransport_requests_answered(#[case] skipped: Vec<u8>) {
