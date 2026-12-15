@@ -1460,7 +1460,7 @@ dependencies = [
 [[package]]
 name = "diplomat"
 version = "0.17.0"
-source = "git+https://github.com/Devolutions/diplomat?tag=0.17.0-devo.1#b1d544ff8c035dea6db0d5f2a98f395b0fd3b293"
+source = "git+https://github.com/Devolutions/diplomat?tag=0.17.0-devo.2#83c7f03993172a17b3aeaf563593174324cbfd2e"
 dependencies = [
  "diplomat_core",
  "proc-macro2",
@@ -1471,12 +1471,12 @@ dependencies = [
 [[package]]
 name = "diplomat-runtime"
 version = "0.16.1"
-source = "git+https://github.com/Devolutions/diplomat?tag=0.17.0-devo.1#b1d544ff8c035dea6db0d5f2a98f395b0fd3b293"
+source = "git+https://github.com/Devolutions/diplomat?tag=0.17.0-devo.2#83c7f03993172a17b3aeaf563593174324cbfd2e"
 
 [[package]]
 name = "diplomat_core"
 version = "0.17.0"
-source = "git+https://github.com/Devolutions/diplomat?tag=0.17.0-devo.1#b1d544ff8c035dea6db0d5f2a98f395b0fd3b293"
+source = "git+https://github.com/Devolutions/diplomat?tag=0.17.0-devo.2#83c7f03993172a17b3aeaf563593174324cbfd2e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2916,6 +2916,8 @@ dependencies = [
  "ironrdp-rdpexps",
  "ironrdp-rdpsnd",
  "ironrdp-rdpsnd-native",
+ "ironrdp-rdptwain",
+ "ironrdp-rdptwain-native",
  "ironrdp-session",
  "ironrdp-svc",
  "ironrdp-tls",
@@ -3189,6 +3191,7 @@ dependencies = [
  "ironrdp-rdpeusb",
  "ironrdp-rdpexps",
  "ironrdp-rdpsnd",
+ "ironrdp-rdptwain",
  "ironrdp-svc",
  "ironrdp-w365",
 ]
@@ -3301,6 +3304,7 @@ dependencies = [
  "sha1 0.11.0",
  "tap",
  "x509-cert",
+ "zeroize",
 ]
 
 [[package]]
@@ -3680,6 +3684,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironrdp-rdptwain"
+version = "0.1.0"
+dependencies = [
+ "ironrdp-core 0.3.1",
+ "ironrdp-dvc",
+ "ironrdp-pdu",
+ "ironrdp-svc",
+ "tracing",
+]
+
+[[package]]
+name = "ironrdp-rdptwain-native"
+version = "0.1.0"
+dependencies = [
+ "ironrdp-core 0.3.1",
+ "ironrdp-rdptwain",
+ "tracing",
+ "windows",
+]
+
+[[package]]
 name = "ironrdp-rpc"
 version = "0.3.0"
 dependencies = [
@@ -3880,6 +3905,7 @@ dependencies = [
  "ironrdp-rdpexps",
  "ironrdp-rdpfile",
  "ironrdp-rdpsnd",
+ "ironrdp-rdptwain",
  "ironrdp-server",
  "ironrdp-server-session",
  "ironrdp-session",
@@ -3945,6 +3971,8 @@ dependencies = [
  "ironrdp-rdpeusb",
  "ironrdp-rdpsnd",
  "ironrdp-rdpsnd-native",
+ "ironrdp-rdptwain",
+ "ironrdp-rdptwain-native",
  "ironrdp-rpc",
  "ironrdp-server",
  "ironrdp-server-session",

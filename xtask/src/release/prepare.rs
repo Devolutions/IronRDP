@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use super::{
-    Change, Package, Release, Status, Version, changelog, inherited, plan, public_dependencies, requirement_accepts,
+    Change, Package, Precision, Release, Status, Version, changelog, inherited, plan, public_dependencies,
+    requirement_accepts,
 };
 use crate::prelude::*;
 
@@ -369,13 +370,15 @@ fn apply(
 
     for (name, plan) in planned {
         let package = by_name[name.as_str()];
+        let mut manifest = sh.read_file(&package.manifest_path)?;
 
         if package.version != plan.next {
-            let manifest = sh.read_file(&package.manifest_path)?;
-            let manifest = super::set_package_version(&manifest, package.version, plan.next)
+            manifest = super::set_package_version(&manifest, package.version, plan.next)
                 .with_context(|| format!("find the package version of `{name}`"))?;
-            sh.write_file(&package.manifest_path, manifest)?;
         }
+
+        let manifest = require_unreleased_versions(&manifest, package, by_name, planned);
+        sh.write_file(&package.manifest_path, manifest)?;
 
         let public = public_deps
             .get(name.as_str())
@@ -429,6 +432,33 @@ fn apply(
     let released: BTreeSet<&str> = planned.keys().map(String::as_str).collect();
     // A release also takes the latest compatible third-party dependencies.
     super::set_requirements(sh, packages, &versions, &released, &[])
+}
+
+/// Rewrites a released crate's requirements on the workspace crates left out of the release to their full current versions.
+///
+/// A crate left out of the release is at its latest release, the code the released crate was built against.
+/// A shorter requirement, such as `"0.10"` while `0.10.1` is the latest release, would also accept earlier releases,
+/// which may lack what the released crate uses.
+/// Requirements on crates released with it are left to [`super::set_requirements`],
+/// and dev-only dependencies keep theirs, since dependants never build them.
+fn require_unreleased_versions(
+    manifest: &str,
+    package: &Package,
+    by_name: &BTreeMap<&str, &Package>,
+    planned: &BTreeMap<String, Planned>,
+) -> String {
+    // UNTESTED: a crate left out of the release has the version of its latest release,
+    // because `prepare` plans every crate whose version differs from its latest tag or that changed since.
+    // Otherwise the requirement would name a version crates.io does not hold, and the released crate would not publish.
+    // When changing which crates `prepare` leaves out, check that the current version of each one is still on crates.io.
+    package
+        .deps
+        .iter()
+        .filter(|dep| !planned.contains_key(&dep.name))
+        .fold(manifest.to_owned(), |manifest, dep| {
+            let version = by_name[dep.name.as_str()].version;
+            super::set_requirement(&manifest, &dep.name, version, Precision::Full)
+        })
 }
 
 /// Writes a version as a changelog names a dependency requirement: the components a caret requirement needs.
@@ -811,6 +841,43 @@ mod tests {
         repo.commit("Cargo.toml", MANIFEST, "build: restore the manifest");
 
         assert_eq!(repo.changes(), 2);
+    }
+
+    // oracle: regression where `ironrdp-rdpei` uses `DvcProcessor::max_message_size`, new in `ironrdp-dvc` 0.10.1,
+    // and is released after `ironrdp-dvc` 0.10.1 shipped, so "0.10" would still accept 0.10.0, which lacks it
+    #[test]
+    fn released_crate_requires_the_current_version_of_dependencies_left_out() {
+        let mut dvc = package("ironrdp-dvc", &[]);
+        dvc.version = v("0.10.1");
+        let pdu = package("ironrdp-pdu", &[]);
+        let rdpei = package("ironrdp-rdpei", &[("ironrdp-dvc", "^0.10"), ("ironrdp-pdu", "^0.1")]);
+        let by_name = BTreeMap::from([("ironrdp-dvc", &dvc), ("ironrdp-pdu", &pdu), ("ironrdp-rdpei", &rdpei)]);
+        let planned_at = |next: &str| Planned {
+            last: v("0.1.0"),
+            next: v(next),
+            reasons: Vec::new(),
+            dependency_updates: BTreeSet::new(),
+            inherited_updates: Vec::new(),
+        };
+        let planned = BTreeMap::from([
+            ("ironrdp-pdu".to_owned(), planned_at("0.1.1")),
+            ("ironrdp-rdpei".to_owned(), planned_at("0.1.1")),
+        ]);
+        let manifest = concat!(
+            "[dependencies]\n",
+            "ironrdp-dvc = { path = \"../ironrdp-dvc\", version = \"0.10\" } # public\n",
+            "ironrdp-pdu = { path = \"../ironrdp-pdu\", version = \"0.1\" }\n",
+        );
+
+        // `ironrdp-pdu` is released alongside, so its requirement takes its new version later, not its current one.
+        assert_eq!(
+            require_unreleased_versions(manifest, &rdpei, &by_name, &planned),
+            concat!(
+                "[dependencies]\n",
+                "ironrdp-dvc = { path = \"../ironrdp-dvc\", version = \"0.10.1\" } # public\n",
+                "ironrdp-pdu = { path = \"../ironrdp-pdu\", version = \"0.1\" }\n",
+            )
+        );
     }
 
     // oracle: reference crates/ironrdp-svc/CHANGELOG.md, "Update `ironrdp-pdu` public dependency to 0.11"

@@ -699,6 +699,45 @@ impl LocationRequest {
     }
 }
 
+/// Messages for one instance of a dynamic channel, produced off the session loop.
+///
+/// The session drops them once that instance has closed, so a server that reuses the channel ID for a new instance
+/// does not receive them.
+#[cfg(feature = "twain")]
+#[derive(Debug)]
+pub struct DvcInstanceMessages {
+    channel_id: u32,
+    messages: Vec<SvcMessage>,
+    /// Cleared when the instance closes, on the session loop.
+    open: Arc<AtomicBool>,
+}
+
+#[cfg(feature = "twain")]
+impl DvcInstanceMessages {
+    pub(crate) fn new(channel_id: u32, messages: Vec<SvcMessage>, open: Arc<AtomicBool>) -> Self {
+        Self {
+            channel_id,
+            messages,
+            open,
+        }
+    }
+
+    /// Returns the channel ID and the messages, or `None` once the instance has closed.
+    pub(crate) fn into_open(self) -> Option<(u32, Vec<SvcMessage>)> {
+        self.open
+            .load(Ordering::Acquire)
+            .then_some((self.channel_id, self.messages))
+    }
+
+    /// Returns what the session sends for these messages: the channel ID and the messages, or `None` once the
+    /// instance has closed.
+    #[cfg(feature = "__test")]
+    #[doc(hidden)]
+    pub fn __test_into_open(self) -> Option<(u32, Vec<SvcMessage>)> {
+        self.into_open()
+    }
+}
+
 #[derive(Debug)]
 pub enum RdpInputEvent {
     Resize {
@@ -731,6 +770,10 @@ pub enum RdpInputEvent {
         channel_id: u32,
         messages: Vec<SvcMessage>,
     },
+    /// Sends messages produced off the session loop on the dynamic channel instance they belong to, unless that
+    /// instance has closed, even if the server has since reused its channel ID.
+    #[cfg(feature = "twain")]
+    SendDvcInstanceMessages(DvcInstanceMessages),
     /// Sends PnP I/O replies completed off the session loop, or closes a PnP I/O channel that violated the protocol.
     #[cfg(feature = "pnp")]
     Pnp(ironrdp_rdpepnp::client::UplinkRequest),
@@ -945,7 +988,7 @@ impl RdpInputSender {
     /// # Panics
     ///
     /// Panics when called from an asynchronous execution context.
-    #[cfg(all(windows, feature = "easy-print"))]
+    #[cfg(any(feature = "twain", all(windows, feature = "easy-print")))]
     pub(crate) fn blocking_send(&self, event: RdpInputEvent) -> bool {
         self.input_sender.blocking_send(event).is_ok()
     }
@@ -1301,6 +1344,7 @@ pub struct RdpClient {
     graceful_close_receiver: watch::Receiver<bool>,
     auto_reconnect_maximum_attempts: Option<u32>,
     desktop_update_enabled: bool,
+    server_error_info_handler: Option<Box<dyn FnMut(ironrdp_pdu::rdp::server_error_info::ErrorInfo) + Send>>,
     #[cfg(feature = "clipboard")]
     cliprdr_backend_factory: Option<Box<dyn CliprdrBackendFactory + Send>>,
     #[cfg(feature = "rdpdr")]
@@ -1326,6 +1370,7 @@ impl RdpClient {
             graceful_close_receiver,
             auto_reconnect_maximum_attempts: None,
             desktop_update_enabled: false,
+            server_error_info_handler: None,
             #[cfg(feature = "clipboard")]
             cliprdr_backend_factory: None,
             #[cfg(feature = "rdpdr")]
@@ -1378,6 +1423,20 @@ impl RdpClient {
     #[must_use]
     pub fn with_desktop_updates(mut self) -> Self {
         self.desktop_update_enabled = true;
+        self
+    }
+
+    /// Reports typed server error information before attempting to queue its legacy [`RdpOutputEvent::Terminated`].
+    ///
+    /// The handler runs synchronously on the client task and must not block.
+    /// Local closes, connection failures and disconnects without error information do not invoke it.
+    /// Existing termination events and their descriptions are unchanged.
+    #[must_use]
+    pub fn with_server_error_info_handler(
+        mut self,
+        handler: Box<dyn FnMut(ironrdp_pdu::rdp::server_error_info::ErrorInfo) + Send>,
+    ) -> Self {
+        self.server_error_info_handler = Some(handler);
         self
     }
 
@@ -1941,6 +2000,15 @@ impl RdpClient {
                     self.config.connector.monitor_extended_layout = None;
                 }
                 Ok(RdpControlFlow::TerminatedGracefully(reason)) => {
+                    if !self.send_output_event(RdpOutputEvent::Terminated(Ok(reason))).await {
+                        self.emit_user_initiated_termination();
+                    }
+                    break;
+                }
+                Ok(RdpControlFlow::ServerErrorInfo { reason, error_info }) => {
+                    if let Some(handler) = self.server_error_info_handler.as_mut() {
+                        handler(error_info);
+                    }
                     if !self.send_output_event(RdpOutputEvent::Terminated(Ok(reason))).await {
                         self.emit_user_initiated_termination();
                     }
@@ -2716,7 +2784,8 @@ fn build_connector(
         feature = "usb",
         feature = "entra-auth",
         all(windows, feature = "easy-print"),
-        feature = "remote-assistance"
+        feature = "remote-assistance",
+        feature = "twain"
     )))]
     let _ = input_sender;
     #[cfg(not(feature = "clipboard"))]
@@ -3072,6 +3141,12 @@ fn build_connector(
     #[cfg(feature = "pnp")]
     if let Some(pnp) = config.channels.pnp.as_ref().filter(|_| pnp_allowed) {
         drdynvc = crate::pnp::attach(drdynvc, pnp, input_sender);
+    }
+
+    // TWAIN scanner redirection.
+    #[cfg(feature = "twain")]
+    if let Some(twain) = &config.channels.twain {
+        drdynvc = crate::twain::attach(drdynvc, twain, input_sender);
     }
 
     // MS-RDPEXPS Easy Print, whose channels open once per printer redirected in XPS mode.
@@ -4829,6 +4904,10 @@ enum RdpControlFlow {
     },
     TransportFailure(SessionError),
     TerminatedGracefully(GracefulDisconnectReason),
+    ServerErrorInfo {
+        reason: GracefulDisconnectReason,
+        error_info: ironrdp_pdu::rdp::server_error_info::ErrorInfo,
+    },
     /// The server sent a Server Redirection PDU during the session.
     ServerRedirection(Box<ServerRedirectionPdu>),
 }
@@ -5630,6 +5709,19 @@ async fn active_session(
                             DvcMessageBatch::try_new(channel_id, messages).map_err(SessionError::pdu)?,
                         )
                     }
+                    #[cfg(feature = "twain")]
+                    RdpInputEvent::SendDvcInstanceMessages(messages) => match messages.into_open() {
+                        Some((channel_id, messages)) => {
+                            trace!(channel_id, ?messages, "Send DVC messages");
+                            ActiveSessionIteration::dvc(
+                                DvcMessageBatch::try_new(channel_id, messages).map_err(SessionError::pdu)?,
+                            )
+                        }
+                        None => {
+                            trace!("Dropping messages of a closed dynamic channel instance");
+                            ActiveSessionIteration::outputs(Vec::new())
+                        }
+                    },
                     #[cfg(feature = "pnp")]
                     RdpInputEvent::Pnp(request) => pnp_iteration(&mut active_stage, request)?,
                     #[cfg(feature = "remote-assistance")]
@@ -6943,7 +7035,13 @@ async fn active_session(
         }
     };
 
-    Ok(RdpControlFlow::TerminatedGracefully(disconnect_reason))
+    Ok(match active_stage.take_server_error_info() {
+        Some(error_info) => RdpControlFlow::ServerErrorInfo {
+            reason: disconnect_reason,
+            error_info,
+        },
+        None => RdpControlFlow::TerminatedGracefully(disconnect_reason),
+    })
 }
 
 #[cfg(feature = "clipboard")]
@@ -7054,6 +7152,17 @@ fn test_build_connector(
 pub(crate) fn __test_ordered_input_channel() -> (RdpInputSender, mpsc::UnboundedReceiver<RdpInputEvent>) {
     let (sender, _, ordered, _, _) = RdpInputSender::channel_with_close_signal(1);
     (sender, ordered)
+}
+
+#[cfg(all(feature = "__test", feature = "twain"))]
+pub(crate) fn __test_twain_channel(
+    make_handler: impl FnOnce(ironrdp_rdptwain_native::TwainResponder) -> Box<dyn ironrdp_rdptwain::TwainHandler>,
+) -> (Box<dyn ironrdp_dvc::DvcProcessor>, mpsc::Receiver<RdpInputEvent>) {
+    let (sender, input, _, _, _) = RdpInputSender::channel_with_close_signal(8);
+    (
+        Box::new(crate::twain::TwainChannel::with_handler(sender, make_handler)),
+        input,
+    )
 }
 
 #[cfg(all(feature = "__test", feature = "remote-assistance"))]

@@ -25,6 +25,7 @@ export class PublicAPI {
 
     private connect(config: Config): Promise<NewSessionInfo> {
         loggingService.info('Initializing connection.');
+        this.clipboardService.configureSession();
         return this.remoteDesktopService.connect(config);
     }
 

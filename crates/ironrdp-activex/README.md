@@ -650,9 +650,11 @@ scaling and an optional complete physical size. Rotation and separate device sca
 than the standard `100` remain explicitly unsupported (`E_NOTIMPL`). `CipherStrength`,
 `FullScreen`, `RequestClose`, and status text provide compatible defaults. The control records only
 disconnect facts it owns: an explicit client disconnect uses the published
-`exDiscReasonAPIInitiatedDisconnect` extended reason, while safe connector-failure categories and
-server/session termination retain `exDiscReasonNoInfo` with a bounded, non-secret description from
-`GetErrorDescription`. It never forwards untrusted remote error text. BSTR outputs are allocated for
+`exDiscReasonAPIInitiatedDisconnect` extended reason.
+A server termination carrying an MS-RDPBCGR errorInfo code reports the remote-disconnect reason (`3`) and preserves the wire code as the extended reason, even when `ExtendedDisconnectReasonCode` does not name it.
+Safe connector-failure categories and unclassified server or session terminations retain `exDiscReasonNoInfo`.
+`GetErrorDescription` returns a bounded, non-secret description only for the last recorded reason pair, and the generic no-information text for any other pair.
+It never forwards untrusted remote error text. BSTR outputs are allocated for
 the caller and unsupported output members are cleared before returning `E_NOTIMPL`.
 
 `IOleInPlaceObject::SetObjectRects` applies both the local child window position and its OLE clip

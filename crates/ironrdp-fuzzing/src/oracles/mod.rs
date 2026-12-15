@@ -276,6 +276,9 @@ pub fn pdu_decode(data: &[u8]) {
     let _ = decode::<ironrdp_rdpaudio::enumerator::ClientDeviceEnumeratorPdu>(data);
     let _ = decode::<ironrdp_rdpaudio::input::SetCaptureDevicePdu>(data);
     let _ = decode::<ironrdp_rdpaudio::output::SetPlaybackDevicePdu>(data);
+    let _ = decode::<ironrdp_rdptwain::pdu::TwainChannelPdu>(data);
+    let _ = decode::<ironrdp_rdptwain::twain::TwainRequest>(data);
+    let _ = decode::<ironrdp_rdptwain::twain::TwainResponse>(data);
     let _ = decode::<ironrdp_rail::dvc::CapsAdvertisePdu>(data);
     let _ = decode::<ironrdp_rail::dvc::CapsConfirmPdu>(data);
     let _ = decode::<ironrdp_rail::dvc::V2CapsAdvertisePdu>(data);
@@ -530,6 +533,10 @@ pub fn pdu_round_trip(data: &[u8]) {
     pdu_round_trip_one!(data, ironrdp_rdpaudio::enumerator::ClientDeviceEnumeratorPdu);
     pdu_round_trip_one!(data, ironrdp_rdpaudio::input::SetCaptureDevicePdu);
     pdu_round_trip_one!(data, ironrdp_rdpaudio::output::SetPlaybackDevicePdu);
+    // TWAIN scanner redirection
+    pdu_round_trip_one!(data, ironrdp_rdptwain::pdu::TwainChannelPdu);
+    pdu_round_trip_one!(data, ironrdp_rdptwain::twain::TwainRequest);
+    pdu_round_trip_one!(data, ironrdp_rdptwain::twain::TwainResponse);
 
     // RAIL over dynamic channels
     pdu_round_trip_one!(data, ironrdp_rail::dvc::CapsAdvertisePdu);
@@ -1832,7 +1839,7 @@ pub fn egfx_rfx_decode(data: &[u8]) {
 ///
 /// - Client retains a surface after `DeleteSurface` (model removed it, client did not).
 /// - Client clobbers `is_mapped` on a surface that did not receive `MapSurfaceToOutput`.
-/// - Client fails to clear all surfaces on `ResetGraphics`.
+/// - Client drops a surface on `ResetGraphics`.
 /// - Client increments `total_frames_decoded` on a PDU other than `EndFrame`.
 ///
 /// The model encodes the implementation's current documented behavior (e.g.,
@@ -1930,9 +1937,9 @@ pub fn egfx_surface_state(data: &[u8]) {
         fn apply(&mut self, pdu: &GfxPdu) {
             match pdu {
                 GfxPdu::ResetGraphics(_) => {
-                    // Per `handle_reset_graphics`: implicitly destroys all surfaces.
-                    // `total_frames_decoded` is NOT reset (running counter survives).
-                    self.surfaces.clear();
+                    // MS-RDPEGFX 3.3.5.14: a reset resizes only the Graphics Output Buffer, so
+                    // surfaces outlive it with their mappings. `total_frames_decoded` is NOT reset
+                    // (running counter survives).
                 }
                 GfxPdu::CreateSurface(p) => {
                     // Per `handle_create_surface`: zero-dimension surfaces are silently
