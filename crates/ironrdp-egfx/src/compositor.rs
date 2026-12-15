@@ -3160,6 +3160,38 @@ mod tests {
         assert_eq!(c.allocated_bytes, 32);
     }
 
+    // oracle: mutant counting the descriptor and snapshot reservations twice.
+    #[test]
+    fn descriptor_and_snapshot_bytes_share_one_reservation() {
+        let mut c = Compositor::default();
+        c.reset(7, 1);
+        c.create_surface(1, 7, 1, PixelFormat::XRgb);
+        c.map_surface(1, 0, 0);
+        c.end_frame();
+        drop(c.drain_output_views());
+
+        // Two disjoint three-pixel strips reserve 24 bytes in total. The
+        // descriptors live in that same space until the next mutation.
+        c.frame.reserve_exact(4);
+        c.apply_bitmap(1, &rect(0, 0, 3, 1), &[1; 12]);
+        c.apply_bitmap(1, &rect(4, 0, 7, 1), &[2; 12]);
+        assert!(c.frame.capacity() * size_of::<DirtyRegion>() > 24);
+        c.end_frame();
+        assert_eq!(c.allocated_bytes, 28 + 24);
+        assert_eq!(c.committed.len(), 2);
+        assert!(c.committed.capacity() * size_of::<DirtyRegion>() <= 24);
+        {
+            let mut updates = c.drain_output_views();
+            for color in [1, 2] {
+                let update = updates.next().unwrap();
+                assert!(matches!(update.data, Cow::Borrowed(_)));
+                assert_eq!(update.data.as_ref(), [color; 12]);
+            }
+            assert!(updates.next().is_none());
+        }
+        assert_eq!(c.allocated_bytes, 28);
+    }
+
     // oracle: mutant keep committed desktop rows or throw away the dirty regions in an unfinished frame.
     #[test]
     fn reset_keeps_pending_surface_drawing_and_releases_committed_desktop_storage() {
