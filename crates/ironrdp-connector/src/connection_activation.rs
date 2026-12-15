@@ -2,7 +2,7 @@ use core::mem;
 
 use ironrdp_pdu::rdp;
 use ironrdp_pdu::rdp::capability_sets::{
-    CapabilitySet, InputFlags, Rail, RailSupportLevel, WindowList, WindowSupportLevel,
+    BitmapCodecs, CapabilitySet, InputFlags, Rail, RailSupportLevel, WindowList, WindowSupportLevel,
 };
 use ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu;
 use tracing::{debug, info, warn};
@@ -661,10 +661,12 @@ fn create_client_confirm_active(
         BitmapDrawingFlags::ALLOW_SKIP_ALPHA
     };
 
-    let drawing_orders =
-        DrawingOrderCapabilities::new(config.bitmap.as_ref().is_some_and(|bitmap| bitmap.drawing_orders));
-
     let bitmap_codecs = config.bitmap.as_ref().map(|bitmap| bitmap.codecs.clone());
+
+    let drawing_orders = DrawingOrderCapabilities::new(
+        config.bitmap.as_ref().is_some_and(|bitmap| bitmap.drawing_orders),
+        bitmap_codecs.as_ref(),
+    );
     let enable_surface_commands = bitmap_codecs.as_ref().is_some_and(|codecs| !codecs.0.is_empty());
 
     server_capability_sets.extend_from_slice(&[
@@ -773,12 +775,13 @@ struct DrawingOrderCapabilities {
 }
 
 impl DrawingOrderCapabilities {
-    fn new(enabled: bool) -> Self {
+    /// `codecs` is the Bitmap Codecs Capability Set the client sends, if any.
+    fn new(enabled: bool, codecs: Option<&BitmapCodecs>) -> Self {
         use ironrdp_pdu::orders::ClientCacheLimits;
         use ironrdp_pdu::rdp::capability_sets::{
-            BITMAP_CACHE_ENTRIES_NUM, BitmapCache, BitmapCacheRev2, Brush, CacheDefinition, CacheEntry, CacheFlags,
-            CellInfo, GLYPH_CACHE_NUM, GlyphCache, GlyphSupportLevel, OffscreenBitmapCache, Order, OrderFlags,
-            OrderSupportExFlags, OrderSupportIndex, SupportLevel,
+            BITMAP_CACHE_ENTRIES_NUM, BitmapCache, BitmapCacheRev2, Brush, CODEC_ID_NSCODEC, CacheDefinition,
+            CacheEntry, CacheFlags, CellInfo, CodecId, CodecProperty, GLYPH_CACHE_NUM, GlyphCache, GlyphSupportLevel,
+            OffscreenBitmapCache, Order, OrderFlags, OrderSupportExFlags, OrderSupportIndex, SupportLevel,
         };
 
         if !enabled {
@@ -819,17 +822,37 @@ impl DrawingOrderCapabilities {
 
         let limits = ClientCacheLimits::DEFAULT;
 
+        // A Cache Bitmap (Revision 3) order may carry its bitmap uncompressed or encoded with any codec of the Bitmap
+        // Codecs Capability Set ([MS-RDPEGDI] 2.2.2.2.1.2.8).
+        // The session decodes uncompressed bitmaps and NSCodec bitmaps under the codec ID 1 only, so the order is
+        // advertised only when no other codec is.
+        let cache_bitmap_rev3 = codecs.is_none_or(|codecs| {
+            codecs.0.iter().all(|codec| {
+                matches!(codec.property, CodecProperty::NsCodec(_))
+                    && CodecId::from_u8(codec.id) == Some(CODEC_ID_NSCODEC)
+            })
+        });
+        let mut support_ex = OrderSupportExFlags::ALTSEC_FRAME_MARKER_SUPPORT;
+        if cache_bitmap_rev3 {
+            support_ex |= OrderSupportExFlags::CACHE_BITMAP_REV3_SUPPORT;
+        }
+
         let mut order = Order::new(
             OrderFlags::NEGOTIATE_ORDER_SUPPORT
                 | OrderFlags::ZERO_BOUNDS_DELTAS_SUPPORT
                 | OrderFlags::COLOR_INDEX_SUPPORT
                 | OrderFlags::ORDER_FLAGS_EXTRA_FLAGS,
-            OrderSupportExFlags::ALTSEC_FRAME_MARKER_SUPPORT,
-            0,
+            support_ex,
+            ClientCacheLimits::DESKTOP_SAVE_SIZE,
             0,
         );
-        // The orders the session renders.
+        // The client advertises exactly the primary orders that the session's GDI (`draw_primary`) renders: the server
+        // may send any order whose orderSupport entry is set ([MS-RDPBCGR] 2.2.7.1.3), and an order it cannot render
+        // would leave the screen wrong.
+        // An index joins this list together with its renderer and drawing tests.
         // OpaqueRect has no index of its own: TS_NEG_PATBLT_INDEX covers it ([MS-RDPBCGR] 2.2.7.1.3).
+        // The nine-grid orders draw from the NineGrid Bitmap Cache, which needs the Create NineGrid Bitmap order and
+        // the DrawNineGrid Cache Capability Set ([MS-RDPEGDI] 2.2.2.2.1.1.2.21), neither of which the session has.
         for index in [
             OrderSupportIndex::DstBlt,
             OrderSupportIndex::PatBlt,
@@ -845,6 +868,11 @@ impl DrawingOrderCapabilities {
             OrderSupportIndex::Polyline,
             OrderSupportIndex::FastGlyph,
             OrderSupportIndex::Index,
+            OrderSupportIndex::SaveBitmap,
+            OrderSupportIndex::PolygonSC,
+            OrderSupportIndex::PolygonCB,
+            OrderSupportIndex::EllipseSC,
+            OrderSupportIndex::EllipseCB,
         ] {
             order.set_support_flag(index, true);
         }

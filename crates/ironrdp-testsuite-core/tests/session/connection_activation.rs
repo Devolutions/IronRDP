@@ -8,7 +8,7 @@ use ironrdp_connector::{
 use ironrdp_core::{WriteBuf, decode, encode_vec};
 use ironrdp_pdu::gcc;
 use ironrdp_pdu::mcs::{McsMessage, SendDataIndication};
-use ironrdp_pdu::rdp::capability_sets::{CapabilitySet, MajorPlatformType};
+use ironrdp_pdu::rdp::capability_sets::{CapabilitySet, Codec, MajorPlatformType};
 use ironrdp_pdu::rdp::client_info::CompressionType;
 use ironrdp_pdu::rdp::headers::{
     BasicSecurityHeader, BasicSecurityHeaderFlags, CompressionFlags, ServerDeactivateAll, ShareControlHeader,
@@ -319,15 +319,21 @@ fn none_error_info_during_capabilities_exchange_is_skipped() {
 
 /// The capability sets of the Confirm Active PDU the client answers the Demand Active PDU with.
 fn confirm_active_capabilities(drawing_orders: bool) -> Vec<CapabilitySet> {
+    confirm_active_capabilities_with_codecs(drawing_orders, Vec::new())
+}
+
+/// The capability sets of the Confirm Active PDU of a client configured with the bitmap codecs `codecs`.
+fn confirm_active_capabilities_with_codecs(drawing_orders: bool, codecs: Vec<Codec>) -> Vec<CapabilitySet> {
     use ironrdp_connector::BitmapConfig;
     use ironrdp_pdu::mcs::SendDataRequest;
     use ironrdp_pdu::rdp::capability_sets::BitmapCodecs;
 
+    let codecs = BitmapCodecs(codecs);
     let mut config = test_config();
     config.bitmap = Some(BitmapConfig {
         color_depth: 16,
         lossy_compression: false,
-        codecs: BitmapCodecs(Vec::new()),
+        codecs,
         drawing_orders,
     });
     let mut sequence = ConnectionActivationSequence::new(config, IO_CHANNEL_ID, USER_CHANNEL_ID);
@@ -361,7 +367,10 @@ fn confirm_active_advertises_drawing_orders_only_when_enabled() {
             })
             .unwrap()
     };
-    // Every order index, and whether the session renders it.
+    // oracle: spec MS-RDPBCGR §2.2.7.1.3 (orderSupport flags the primary orders the client supports), with the rule
+    // stated where the connector builds the list: it advertises exactly the orders the session renders.
+    // tests/session/drawing_orders.rs shows the session drawing SaveBitmap, PolygonSC, PolygonCB, EllipseSC and
+    // EllipseCB.
     let indices = [
         (OrderSupportIndex::DstBlt, "DstBlt", true),
         (OrderSupportIndex::PatBlt, "PatBlt", true),
@@ -371,18 +380,18 @@ fn confirm_active_advertises_drawing_orders_only_when_enabled() {
         (OrderSupportIndex::DrawnInEGrid, "DrawnInEGrid", false),
         (OrderSupportIndex::LineTo, "LineTo", true),
         (OrderSupportIndex::MultiDrawnInEGrid, "MultiDrawnInEGrid", false),
-        (OrderSupportIndex::SaveBitmap, "SaveBitmap", false),
+        (OrderSupportIndex::SaveBitmap, "SaveBitmap", true),
         (OrderSupportIndex::MultiDstBlt, "MultiDstBlt", true),
         (OrderSupportIndex::MultiPatBlt, "MultiPatBlt", true),
         (OrderSupportIndex::MultiScrBlt, "MultiScrBlt", true),
         (OrderSupportIndex::MultiOpaqueRect, "MultiOpaqueRect", true),
         (OrderSupportIndex::Fast, "Fast", true),
-        (OrderSupportIndex::PolygonSC, "PolygonSC", false),
-        (OrderSupportIndex::PolygonCB, "PolygonCB", false),
+        (OrderSupportIndex::PolygonSC, "PolygonSC", true),
+        (OrderSupportIndex::PolygonCB, "PolygonCB", true),
         (OrderSupportIndex::Polyline, "Polyline", true),
         (OrderSupportIndex::FastGlyph, "FastGlyph", true),
-        (OrderSupportIndex::EllipseSC, "EllipseSC", false),
-        (OrderSupportIndex::EllipseCB, "EllipseCB", false),
+        (OrderSupportIndex::EllipseSC, "EllipseSC", true),
+        (OrderSupportIndex::EllipseCB, "EllipseCB", true),
         (OrderSupportIndex::Index, "Index", true),
     ];
     let mut disabled_order = find_order(&disabled);
@@ -391,6 +400,9 @@ fn confirm_active_advertises_drawing_orders_only_when_enabled() {
         assert!(!disabled_order.get_support_flag(index), "{name}");
         assert_eq!(order.get_support_flag(index), rendered, "{name}");
     }
+    // oracle: spec MS-RDPBCGR §2.2.7.1.3 (desktopSaveSize is assumed to be 480 * 480 whatever the client sends) and
+    // MS-RDPEGDI §3.2.1.2 (the Save Bitmap is 480 by 480 pixels)
+    assert_eq!(order_field(&order, DESKTOP_SAVE_SIZE), (480 * 480u32).to_le_bytes());
 
     // The session draws 8x8 color brushes only.
     let brush_level = |sets: &[CapabilitySet]| {
@@ -1044,4 +1056,85 @@ fn active_processor_processes_the_pdu_after_an_informational_server_redirection(
     let outputs = processor.process(&frame, &mut None, None).unwrap();
 
     assert!(matches!(outputs.as_slice(), [ProcessorOutput::DeactivateAll]));
+}
+
+/// Where `orderSupportExFlags` lies in the body of an Order Capability Set ([MS-RDPBCGR] 2.2.7.1.3).
+const ORDER_SUPPORT_EX_FLAGS: core::ops::Range<usize> = 66..68;
+/// Where `desktopSaveSize` lies in the body of an Order Capability Set ([MS-RDPBCGR] 2.2.7.1.3).
+const DESKTOP_SAVE_SIZE: core::ops::Range<usize> = 72..76;
+
+/// The bytes of a field of an encoded Order Capability Set body.
+fn order_field(order: &ironrdp_pdu::rdp::capability_sets::Order, range: core::ops::Range<usize>) -> Vec<u8> {
+    encode_vec(order).unwrap()[range].to_vec()
+}
+
+/// Whether the Order Capability Set of the Confirm Active PDU sets ORDERFLAGS_EX_CACHE_BITMAP_REV3_SUPPORT (0x0002).
+fn advertises_cache_bitmap_rev3(drawing_orders: bool, codecs: Vec<Codec>) -> bool {
+    let flags = confirm_active_capabilities_with_codecs(drawing_orders, codecs)
+        .iter()
+        .find_map(|set| match set {
+            CapabilitySet::Order(order) => Some(order_field(order, ORDER_SUPPORT_EX_FLAGS)),
+            _ => None,
+        })
+        .unwrap();
+    u16::from_le_bytes([flags[0], flags[1]]) & 0x0002 != 0
+}
+
+// oracle: spec MS-RDPEGDI §3.2.5.1.2.1.7 (ORDERFLAGS_EX_CACHE_BITMAP_REV3_SUPPORT advertises Cache Bitmap Revision 3)
+// and MS-RDPBCGR §2.2.9.2.1.1 (codecID 0 needs no codec); the session decodes uncompressed and NSCodec bitmaps
+#[test]
+fn cache_bitmap_rev3_is_advertised_with_the_codecs_the_session_decodes() {
+    assert!(advertises_cache_bitmap_rev3(true, Vec::new()));
+    assert!(advertises_cache_bitmap_rev3(true, vec![nscodec()]));
+}
+
+fn nscodec() -> Codec {
+    use ironrdp_pdu::rdp::capability_sets::{CodecProperty, NsCodec};
+
+    Codec {
+        id: 1,
+        property: CodecProperty::NsCodec(NsCodec {
+            is_dynamic_fidelity_allowed: true,
+            is_subsampling_allowed: true,
+            color_loss_level: 3,
+        }),
+    }
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.2.8 (Cache Bitmap Revision 3 carries bitmaps encoded with the codecs of the Bitmap
+// Codecs Capability Set); mutant guard against advertising it while RemoteFX, which the session cannot decode into the
+// bitmap cache, is a codec the server may use
+#[test]
+fn cache_bitmap_rev3_is_not_advertised_with_remotefx() {
+    use ironrdp_pdu::rdp::capability_sets::{
+        CaptureFlags, CodecProperty, EntropyBits, RemoteFxContainer, RfxCaps, RfxCapset, RfxClientCapsContainer,
+        RfxICap, RfxICapFlags,
+    };
+
+    let remotefx = Codec {
+        id: 3,
+        property: CodecProperty::RemoteFx(RemoteFxContainer::ClientContainer(RfxClientCapsContainer {
+            capture_flags: CaptureFlags::empty(),
+            caps_data: RfxCaps(RfxCapset(vec![RfxICap {
+                flags: RfxICapFlags::empty(),
+                entropy_bits: EntropyBits::Rlgr3,
+            }])),
+        })),
+    };
+    assert!(!advertises_cache_bitmap_rev3(true, vec![nscodec(), remotefx]));
+}
+
+// oracle: spec MS-RDPBCGR §2.2.7.2.10.1.1 (the client assigns each codec its codecID, and Cache Bitmap Revision 3
+// carries that ID); mutant guard against advertising Revision 3 for NSCodec under an ID the session does not decode
+#[test]
+fn cache_bitmap_rev3_is_not_advertised_with_nscodec_under_another_id() {
+    let mut codec = nscodec();
+    codec.id = 2;
+    assert!(!advertises_cache_bitmap_rev3(true, vec![codec]));
+}
+
+// oracle: mutant guard against advertising Cache Bitmap Revision 3 when drawing orders are disabled
+#[test]
+fn cache_bitmap_rev3_is_not_advertised_without_drawing_orders() {
+    assert!(!advertises_cache_bitmap_rev3(false, Vec::new()));
 }

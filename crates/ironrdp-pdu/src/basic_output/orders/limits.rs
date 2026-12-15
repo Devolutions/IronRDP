@@ -57,6 +57,30 @@ impl ClientCacheLimits {
         offscreen_cache: (7680, 2000),
     };
 
+    /// The width and height, in pixels, of the Save Bitmap ([MS-RDPEGDI] 3.2.1.2 Save Bitmap: "a 480-by-480-pixel
+    /// bitmap").
+    ///
+    /// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
+    pub const SAVE_BITMAP_SIZE: u16 = 480;
+
+    /// The `desktopSaveXGranularity` of the Order Capability Set ([MS-RDPBCGR] 2.2.7.1.3).
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr
+    pub const SAVE_BITMAP_X_GRANULARITY: u16 = 1;
+
+    /// The `desktopSaveYGranularity` of the Order Capability Set ([MS-RDPBCGR] 2.2.7.1.3): the height of the strips a
+    /// SaveBitmap order stores its rectangle in ([MS-RDPEGDI] 2.2.2.2.1.1.2.12 SaveBitmap).
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr
+    /// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
+    pub const SAVE_BITMAP_Y_GRANULARITY: u16 = 20;
+
+    /// The `desktopSaveSize` of the Order Capability Set ([MS-RDPBCGR] 2.2.7.1.3): the pixels of the Save Bitmap, which
+    /// "is ignored by the client and assumed to be 230400 bytes (480 * 480)".
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr
+    pub const DESKTOP_SAVE_SIZE: u32 = 480 * 480;
+
     /// The largest bitmap, in pixels, bitmap cache `cache_id` holds: its tile size ([MS-RDPEGDI] 3.1.1.1.1 Bitmap
     /// Caches).
     ///

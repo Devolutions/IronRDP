@@ -1,7 +1,7 @@
 #![no_main]
 
-//! Renders fuzzed MS-RDPEGDI Orders updates with an `ActiveStage`, so bitmap decoding, glyph layout and raster
-//! operations see hostile input, and not only the order decoder.
+//! Renders fuzzed MS-RDPEGDI Orders updates with an `ActiveStage`, so bitmap decoding, glyph layout, shape filling, the
+//! Save Bitmap and raster operations see hostile input, and not only the order decoder.
 //!
 //! The first byte selects the session color depth.
 //! The rest is a sequence of updates, each a little-endian 16-bit length followed by the update data, so cached
