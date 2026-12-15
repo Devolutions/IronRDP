@@ -3060,9 +3060,8 @@ mod tests {
         assert_eq!(c.allocated_bytes, resident + 4);
     }
 
-    // oracle: mutant refusing a cache store to keep an optional unscaled descriptor.
-    #[test]
-    fn extra_row_views_yield_to_a_cache_store_that_previously_fit() {
+    // Both views fit in 28 bytes, but only the last pixel can be copied.
+    fn frame_with_only_the_last_pixel_admitted_for_copy() -> Compositor {
         let mut c = Compositor::default();
         c.reset(16, 1);
         c.create_surface(1, 16, 1, PixelFormat::XRgb);
@@ -3074,6 +3073,13 @@ mod tests {
         c.apply_bitmap(1, &rect(0, 0, 12, 1), &[5; 48]);
         c.apply_bitmap(1, &rect(15, 0, 16, 1), &[6; 4]);
         c.end_frame();
+        c
+    }
+
+    // oracle: mutant refusing a cache store to keep an optional unscaled descriptor.
+    #[test]
+    fn extra_row_views_yield_to_a_cache_store_that_previously_fit() {
+        let mut c = frame_with_only_the_last_pixel_admitted_for_copy();
         // The 16-byte tile fits beside the admitted four-byte snapshot,
         // but cannot coexist with two ten-byte descriptors.
         c.surface_to_cache(1, 7, 123, &rect(0, 0, 4, 1));
@@ -3081,7 +3087,35 @@ mod tests {
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].data, [6; 4]);
         assert_eq!(c.cache_entries().first().unwrap().data, [5, 5, 5, 255].repeat(4));
-        assert_eq!(c.allocated_bytes, resident + 16);
+        assert_eq!(c.allocated_bytes, MAX_COMPOSITOR_BYTES - 28 + 16);
+    }
+
+    // oracle: mutant reclaiming descriptors only if the copy leaves spare bytes.
+    #[test]
+    fn a_cache_tile_can_use_the_last_byte_recovered_by_copying() {
+        let mut c = frame_with_only_the_last_pixel_admitted_for_copy();
+        // The four-byte copy and this 24-byte tile fit exactly.
+        c.surface_to_cache(1, 7, 123, &rect(0, 0, 6, 1));
+        assert_eq!(c.cache_entries().first().unwrap().data, [5, 5, 5, 255].repeat(6));
+        assert_eq!(c.allocated_bytes, MAX_COMPOSITOR_BYTES);
+        let updates = c.drain_output();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].region, rect(15, 0, 16, 1));
+        assert_eq!(updates[0].data, [6; 4]);
+        assert_eq!(c.allocated_bytes, MAX_COMPOSITOR_BYTES - 4);
+    }
+
+    // oracle: mutant discarding a view even when doing so cannot save the cache store.
+    #[test]
+    fn an_unaffordable_cache_tile_keeps_both_completed_repaints() {
+        let mut c = frame_with_only_the_last_pixel_admitted_for_copy();
+        c.surface_to_cache(1, 7, 123, &rect(0, 0, 7, 1));
+        assert!(c.cache_entries().is_empty());
+        let updates: Vec<_> = c.drain_output_views().collect();
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0].data.as_ref(), [5; 48]);
+        assert_eq!(updates[1].data.as_ref(), [6; 4]);
+        assert_eq!(c.allocated_bytes, MAX_COMPOSITOR_BYTES - 28);
     }
 
     // The second surface starts after another surface's first descriptor.
