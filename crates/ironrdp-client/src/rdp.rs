@@ -3320,6 +3320,21 @@ pub(crate) type UpgradedFramed = ironrdp_tokio::TokioFramed<Box<dyn AsyncReadWri
 // mstsc's input handler reads this threshold from the `EventsAtOnce` property, whose default is 10.
 const INPUT_BATCH_EVENT_LIMIT: usize = 10;
 
+/// Decoding another ready graphics PDU can take longer than a display refresh.
+/// Give input queued during the last decode a chance to go out first.
+/// Re-enable reads on the next turn so continuous pointer movement cannot block transport progress.
+#[derive(Default)]
+struct InputPriority {
+    deferred_read: bool,
+}
+
+impl InputPriority {
+    fn defer_read(&mut self, input: &mpsc::Receiver<RdpInputEvent>) -> bool {
+        self.deferred_read = !self.deferred_read && !input.is_empty();
+        self.deferred_read
+    }
+}
+
 struct FastPathInputBatcher {
     interval: Duration,
     last_send: tokio::time::Instant,
@@ -5147,6 +5162,7 @@ async fn active_session(
     let mut last_input = now;
     let mut last_mouse_pos = (desktop_size.width / 2, desktop_size.height / 2);
     let mut input_batcher = FastPathInputBatcher::new(input_send_interval, now);
+    let mut input_priority = InputPriority::default();
     let mut fake_events_interval =
         fake_events_interval.map(|interval| tokio::time::interval(core::cmp::max(interval, Duration::from_secs(1))));
     let mut resize_queue = ResizeQueue::default();
@@ -5235,6 +5251,11 @@ async fn active_session(
                     "reliable UDP tunnel closed"
                 )));
             }
+            // UNTESTED: the queue test covers the policy in isolation. Both TCP and UDP
+            // reads must honor it so a stream of frames cannot repeatedly overtake
+            // queued input. Check both transports under load, including graceful close.
+            // Close signals, timers, audio and channel responses stay eligible.
+            let defer_read = !graceful_shutdown_sent && input_priority.defer_read(input_event_receiver);
             tokio::select! {
                 _ = close_receiver.changed() => {
                     break 'outer GracefulDisconnectReason::UserInitiated;
@@ -5249,7 +5270,7 @@ async fn active_session(
                     };
                     ActiveSessionIteration::outputs(outputs)
                 }
-                frame = reader.read_pdu() => {
+                frame = reader.read_pdu(), if !defer_read => {
                     let (action, payload) = match frame {
                         Ok(frame) => frame,
                         Err(error)
@@ -5345,7 +5366,7 @@ async fn active_session(
                     {
                         core::future::pending::<Option<Vec<u8>>>().await
                     }
-                } => {
+                }, if !defer_read => {
                     match udp_payload {
                     None => {
                         if active_stage.reliable_udp_dvc_tunnel_in_use() {
@@ -6900,6 +6921,13 @@ fn process_clipboard_message(
         Some(svc_messages) => route.encode(active_stage, svc_messages),
         None => Ok(None),
     }
+}
+
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub fn __test_input_priority() -> impl FnMut(&mpsc::Receiver<RdpInputEvent>) -> bool {
+    let mut priority = InputPriority::default();
+    move |input| priority.defer_read(input)
 }
 
 #[cfg(feature = "__test")]
