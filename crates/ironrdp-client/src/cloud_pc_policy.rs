@@ -1,12 +1,16 @@
 //! The Windows 365 Boot and Switch launch modes, and the local redirection policy of Switch.
 //!
 //! Windows App launches a Cloud PC in Boot or Switch mode when its launch parameters name the partner mode
-//! `boottocloud` or `fastswitch`; see [`CloudPcLaunchMode`]. These are launch parameters, not `.rdp` properties.
+//! `boottocloud` or `fastswitch`; see [`CloudPcLaunchMode`] and "[Boot and Switch launch modes]". These are launch
+//! parameters, not `.rdp` properties.
 //!
 //! When it launches a Cloud PC in Switch mode, Windows App reads one `REG_DWORD` per device class from
 //! `HKEY_CURRENT_USER\Software\Microsoft\Windows NT\CurrentVersion\CloudPCSettings` and turns off the redirection of
 //! every class whose value is 0, whatever the connection file asks for. A missing value allows the redirection; any
-//! other error reading a value fails the launch.
+//! other error reading a value fails the launch. See "[Boot and Switch redirection policy]".
+//!
+//! [Boot and Switch launch modes]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-w365/PROTOCOL.md#boot-and-switch-launch-modes
+//! [Boot and Switch redirection policy]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-w365/PROTOCOL.md#boot-and-switch-redirection-policy
 
 use std::io;
 
@@ -27,10 +31,12 @@ impl CloudPcLaunchMode {
     /// The partner mode that selects [`Self::FastSwitch`].
     pub const FAST_SWITCH: &'static str = "fastswitch";
 
-    /// Reads a `LaunchPartnerMode` launch parameter, ignoring ASCII case as Windows App does.
+    /// Reads a `LaunchPartnerMode` launch parameter, ignoring ASCII case as Windows App does ("[Selecting the mode]").
     ///
     /// Windows App also requires a nonempty launch URI before it treats a launch as Boot or Switch; this function
     /// checks only the mode.
+    ///
+    /// [Selecting the mode]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-w365/PROTOCOL.md#selecting-the-mode
     pub fn from_partner_mode(mode: &str) -> Option<Self> {
         if mode.eq_ignore_ascii_case(Self::BOOT_TO_CLOUD) {
             Some(Self::BootToCloud)
@@ -41,15 +47,10 @@ impl CloudPcLaunchMode {
         }
     }
 
-    /// The partner mode string of this launch mode.
-    pub fn as_partner_mode(self) -> &'static str {
-        match self {
-            Self::BootToCloud => Self::BOOT_TO_CLOUD,
-            Self::FastSwitch => Self::FAST_SWITCH,
-        }
-    }
-
-    /// Whether this launch applies the [`CloudPcRedirectionPolicy`], which Windows App applies in Switch mode only.
+    /// Whether this launch applies the [`CloudPcRedirectionPolicy`], which Windows App applies in Switch mode only
+    /// ("[Switch mode only]").
+    ///
+    /// [Switch mode only]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-w365/PROTOCOL.md#switch-mode-only
     pub fn applies_redirection_policy(self) -> bool {
         matches!(self, Self::FastSwitch)
     }
@@ -58,7 +59,10 @@ impl CloudPcLaunchMode {
 /// The registry key, under `HKEY_CURRENT_USER`, that holds the policy values.
 pub const REGISTRY_KEY: &str = r"Software\Microsoft\Windows NT\CurrentVersion\CloudPCSettings";
 
-/// The device classes a Windows 365 Switch launch may redirect, each allowed unless its value is 0.
+/// The device classes a Windows 365 Switch launch may redirect, each allowed unless its value is 0
+/// ("[Boot and Switch redirection policy]").
+///
+/// [Boot and Switch redirection policy]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-w365/PROTOCOL.md#boot-and-switch-redirection-policy
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CloudPcRedirectionPolicy {
     /// `AllowClipboardRedirection`: the clipboard.
@@ -117,8 +121,11 @@ impl CloudPcRedirectionPolicy {
     /// Builds the policy from the `REG_DWORD` value `lookup` returns for each value name: `None` when the value is
     /// missing, which allows the redirection, and `Some(0)` to forbid it.
     ///
-    /// The first error `lookup` returns fails the whole policy, as it fails the launch in Windows App.
-    pub fn from_values(mut lookup: impl FnMut(&str) -> io::Result<Option<u32>>) -> io::Result<Self> {
+    /// The first error `lookup` returns fails the whole policy, as it fails the launch in Windows App
+    /// ("[Boot and Switch redirection policy]").
+    ///
+    /// [Boot and Switch redirection policy]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-w365/PROTOCOL.md#boot-and-switch-redirection-policy
+    pub fn from_values(lookup: &mut dyn FnMut(&str) -> io::Result<Option<u32>>) -> io::Result<Self> {
         let mut policy = Self::default();
         for (name, field) in VALUES {
             if lookup(name)? == Some(0) {
@@ -131,7 +138,7 @@ impl CloudPcRedirectionPolicy {
     /// Reads the policy of the current user from [`REGISTRY_KEY`].
     #[cfg(windows)]
     pub fn read_current_user() -> io::Result<Self> {
-        Self::from_values(read_dword)
+        Self::from_values(&mut read_dword)
     }
 
     /// Turns off in `channels` every redirection the policy forbids.
@@ -232,7 +239,7 @@ fn read_dword(name: &str) -> io::Result<Option<u32>> {
     let subkey = HSTRING::from(REGISTRY_KEY);
     let value = HSTRING::from(name);
     let mut data = 0u32;
-    let mut size = u32::try_from(size_of::<u32>()).expect("a u32 is 4 bytes");
+    let mut size: u32 = 4 /* REG_DWORD */;
     // SAFETY: the key and value names are null-terminated, and `data` holds the `size` bytes the call may write.
     let status = unsafe {
         RegGetValueW(

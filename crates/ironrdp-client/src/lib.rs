@@ -98,6 +98,16 @@ pub fn __test_build_connector(
     rdp::__test_build_connector(config, auto_reconnect_cookie)
 }
 
+/// Builds the connector as [`__test_build_connector`] does, with `rdpdr_factory` building the RDPDR backends.
+#[cfg(all(feature = "__test", feature = "rdpdr"))]
+#[doc(hidden)]
+pub fn __test_build_connector_with_rdpdr(
+    config: &config::Config,
+    rdpdr_factory: Box<dyn ironrdp_rdpdr::RdpdrBackendFactory + Send>,
+) -> ironrdp_connector::ConnectorResult<ironrdp_connector::ClientConnector> {
+    rdp::__test_build_connector_with_rdpdr(config, rdpdr_factory)
+}
+
 /// Builds the connector as [`__test_build_connector`] does, with `cliprdr_factory` building the clipboard backends.
 #[cfg(all(feature = "__test", feature = "clipboard"))]
 #[doc(hidden)]

@@ -330,6 +330,12 @@ Any other error reading a value, such as a value of another type, fails the laun
 | `AllowUSBPortsRedirection` | USB devices, and the `usbdevicestoredirect` list |
 | `AllowCOMPortsRedirection` | Serial ports |
 
+### IronRDP in Switch mode
+
+`ironrdp-client` applies the policy to the configuration it builds, with two additions for devices a connection file does not list.
+`AllowLocalHardDriveRedirection` set to 0 also drops the drives an embedder's RDPDR backend factory supplies, and the drives it would connect later.
+`AllowPrinterRedirection` set to 0 also turns off Easy Print.
+
 ## Not verified
 
 - No layout has been checked against a live Cloud PC session, and no interactive Entra exchange has been run against a live session host.
