@@ -564,10 +564,11 @@ fn a_malformed_flag_combination_fails_its_stream_on_the_backend() {
 /// xrdp 0.10's chansrv sends it: a `dataLen` of 28 with `clipDataId` set to 0,
 /// followed by four zero bytes outside the declared body.
 ///
-/// Built by `clipboard_request_file_data` in
-/// neutrinolabs/xrdp@2e444715dca4b909a16690f0d810601c8ce91c62:sesman/chansrv/clipboard_file.c,
+/// Built by `clipboard_request_file_data` in xrdp's [`clipboard_file.c`] (neutrinolabs/xrdp@2e444715dca4),
 /// which writes `dataLen` 28, the seven body fields with `clipDataId` 0, then one more
 /// zero `uint32`.
+///
+/// [`clipboard_file.c`]: https://github.com/neutrinolabs/xrdp/blob/2e444715dca4b909a16690f0d810601c8ce91c62/sesman/chansrv/clipboard_file.c
 fn xrdp_range_request(stream_id: u32, index: u32, position: u32, len: u32) -> Vec<u8> {
     range_request_with_clip_data_id(stream_id, index, position, len, 0)
 }
@@ -607,9 +608,10 @@ fn client_sharing_one_file(flags: ClipboardGeneralCapabilityFlags) -> CliprdrCli
 
 /// The general flags xrdp 0.10's chansrv advertises: no `CB_CAN_LOCK_CLIPDATA`.
 ///
-/// These are the `g_cliprdr_flags` defaults in
-/// neutrinolabs/xrdp@2e444715dca4b909a16690f0d810601c8ce91c62:sesman/chansrv/clipboard.c,
+/// These are the `g_cliprdr_flags` defaults in xrdp's [`clipboard.c`] (neutrinolabs/xrdp@2e444715dca4),
 /// which `clipboard_init` sends as `generalFlags` of its Clipboard Capabilities PDU.
+///
+/// [`clipboard.c`]: https://github.com/neutrinolabs/xrdp/blob/2e444715dca4b909a16690f0d810601c8ce91c62/sesman/chansrv/clipboard.c
 const XRDP_SERVER_FLAGS: ClipboardGeneralCapabilityFlags = ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES
     .union(ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED)
     .union(ClipboardGeneralCapabilityFlags::FILECLIP_NO_FILE_PATHS);

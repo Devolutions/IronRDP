@@ -2011,10 +2011,10 @@ impl<R: Role> SvcProcessor for Cliprdr<R> {
                 // Per MS-RDPECLIP 3.1.5.4.6: "If the clipDataId field is present, then the locked
                 // File Stream data associated with the ID MUST be used to service the request."
 
-                // [MS-RDPECLIP] 2.2.5.3 - clipDataId identifies File Stream data tagged by a prior
-                // Lock Clipboard Data PDU.
-                // Without CB_CAN_LOCK_CLIPDATA (2.2.2.1.1.1) no lock exists, so the field names nothing.
-                // xrdp sends clipDataId 0 without locking and expects the current file list to be served.
+                // [MS-RDPECLIP] 2.2.2.1.1.1 and 2.2.5.3 - without negotiated CB_CAN_LOCK_CLIPDATA, a
+                // clipDataId cannot refer to a lock both peers agreed on, so it is ignored and the
+                // current file list is served (xrdp sends clipDataId 0 without locking).
+                // Gating incoming Lock Clipboard Data PDUs themselves is left to a separate change.
                 if !self.is_locking_negotiated() {
                     if let Some(clip_data_id) = request.data_id.take() {
                         trace!(
