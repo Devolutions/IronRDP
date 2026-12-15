@@ -65,5 +65,6 @@ mod session;
 mod str_types;
 mod svc;
 mod svc_over_dvc;
+mod teamsredir;
 mod usb;
 mod w365;

@@ -211,6 +211,31 @@ impl RailDesktop {
         })
     }
 
+    /// The shown windows, topmost first, with their rectangle in frame pixels, when the desktop is presented from
+    /// windows; Teams call video is drawn in the window holding it.
+    #[cfg(feature = "teams")]
+    pub(crate) fn teams_video_windows(&self) -> Option<Vec<(u32, ironrdp_client::teams::overlay::Rect)>> {
+        if !self.presented {
+            return None;
+        }
+        let unlisted = self.windows.keys().filter(|id| !self.z_order.contains(id));
+        let bottom_to_top = unlisted.chain(self.z_order.iter().rev());
+        let mut windows: Vec<_> = bottom_to_top
+            .filter_map(|&id| {
+                let window = self.windows.get(&id).filter(|window| window.visible)?;
+                let rect = ironrdp_client::teams::overlay::Rect {
+                    x: i64::from(window.x),
+                    y: i64::from(window.y),
+                    width: u32::from(window.width),
+                    height: u32::from(window.height),
+                };
+                Some((id, rect))
+            })
+            .collect();
+        windows.reverse();
+        Some(windows)
+    }
+
     /// Windows the z-order does not list first (by ID), then the listed ones from the bottom up.
     fn bottom_to_top(&self) -> impl Iterator<Item = &RailWindow> {
         let unlisted = self

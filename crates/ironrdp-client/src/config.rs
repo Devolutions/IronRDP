@@ -529,6 +529,9 @@ pub struct ChannelConfig {
     /// edit control and inserts text committed with [`crate::rdp::RdpInputEvent::CommitText`].
     #[cfg(feature = "text-input")]
     pub text_input: bool,
+    /// Microsoft Teams media optimization channels; all off by default.
+    #[cfg(any(feature = "teams-webrtc", feature = "teams-webview", feature = "teams-slimcore"))]
+    pub teams: crate::teams::TeamsConfig,
     /// Values restored to Windows MultiPoint sessions over the MS-RDPADRV `WMSAud` and `WMSDL` channels, or `None`
     /// to leave both channels unregistered.
     ///
@@ -732,6 +735,8 @@ impl Default for ChannelConfig {
             telemetry: false,
             #[cfg(feature = "text-input")]
             text_input: false,
+            #[cfg(any(feature = "teams-webrtc", feature = "teams-webview", feature = "teams-slimcore"))]
+            teams: crate::teams::TeamsConfig::default(),
             #[cfg(feature = "multipoint")]
             multipoint: None,
             #[cfg(feature = "w365")]
@@ -2452,6 +2457,14 @@ impl ConfigBuilder {
         self.properties
             .insert(crate::media_redirection::TSMF_PROPERTY, i64::from(enabled));
         self.channels.tsmf = enabled;
+        self
+    }
+
+    /// Select the Microsoft Teams media optimization channels the client offers.
+    #[cfg(any(feature = "teams-webrtc", feature = "teams-webview", feature = "teams-slimcore"))]
+    #[must_use]
+    pub fn with_teams(mut self, teams: crate::teams::TeamsConfig) -> Self {
+        self.channels.teams = teams;
         self
     }
 

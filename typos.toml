@@ -44,6 +44,8 @@ cose = "cose"
 Peristence = "Peristence"
 # Microsoft's spelling of the `dwOverridenPlatformCookie` TSMF registry value.
 Overriden = "Overriden"
+# Windows App's spelling of the SlimCore `ClientHello` member `rdClientProcuctName`.
+Procuct = "Procuct"
 # Windows notification icon callback messages (`NIN_SELECT`, `NIN_BALLOONUSERCLICK`).
 NIN = "NIN"
 # TWAIN container type constants (`TWON_ONEVALUE`, `TWON_ARRAY`, ...).

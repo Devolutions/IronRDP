@@ -1,0 +1,128 @@
+//! The SlimCore endpoint of `ironrdp-teamsredir-native`, which declines to load the media engine.
+
+#![expect(clippy::panic, reason = "the helpers fail the test on messages it does not expect")]
+
+use std::sync::{Arc, Mutex};
+
+use ironrdp_core::encode_vec;
+use ironrdp_dvc::DvcChannelListener as _;
+use ironrdp_dvc::pdu::{DrdynvcClientPdu, DrdynvcDataPdu};
+use ironrdp_svc::SvcMessage;
+use ironrdp_teamsredir::serde_json::{Value, json};
+use ironrdp_teamsredir_native::ClientIdentity;
+use ironrdp_teamsredir_native::slimcore::{DECLINED_LOAD_ERROR, DecliningSlimCoreListener};
+
+const CHANNEL_ID: u32 = 5;
+
+/// Encodes the messages a dynamic channel processor returned.
+fn encoded(messages: &[ironrdp_dvc::DvcMessage]) -> Vec<Vec<u8>> {
+    messages
+        .iter()
+        .map(|message| encode_vec(message.as_ref()).expect("encode DVC message"))
+        .collect()
+}
+
+/// Returns the channel payloads of DRDYNVC messages, checking that each targets the test channel.
+fn dvc_payloads(messages: &[SvcMessage]) -> Vec<Vec<u8>> {
+    messages
+        .iter()
+        .map(|message| {
+            let unframed = message.encode_unframed_pdu().expect("encode DRDYNVC PDU");
+            let dvc: DrdynvcClientPdu = ironrdp_core::decode(&unframed).expect("decode DRDYNVC PDU");
+            let DrdynvcClientPdu::Data(data_pdu) = dvc else {
+                panic!("expected DRDYNVC data");
+            };
+            assert_eq!(data_pdu.channel_id(), CHANNEL_ID);
+            let DrdynvcDataPdu::Data(data) = data_pdu else {
+                panic!("expected unsplit DRDYNVC data");
+            };
+            data.data().to_vec()
+        })
+        .collect()
+}
+
+fn identity() -> ClientIdentity {
+    ClientIdentity {
+        app_name: "IronRDP".to_owned(),
+        app_version: "1.2.3".to_owned(),
+        process_name: "ironrdp-viewer.exe".to_owned(),
+        os_version: "10.0.26200".to_owned(),
+    }
+}
+
+fn started() -> (Box<dyn ironrdp_dvc::DvcClientProcessor>, Arc<Mutex<Vec<SvcMessage>>>) {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&sent);
+    let mut listener = DecliningSlimCoreListener::new(
+        Arc::new(move |channel_id, messages| {
+            assert_eq!(channel_id, CHANNEL_ID);
+            sink.lock().unwrap().extend(messages);
+            Ok(())
+        }),
+        identity(),
+    );
+    assert_eq!(listener.channel_name(), "com.microsoft.rdc.dvc.cpc.1");
+    let mut processor = listener.create(CHANNEL_ID).expect("listener accepts the channel");
+    assert!(processor.start(CHANNEL_ID).expect("start channel").is_empty());
+    (processor, sent)
+}
+
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-teamsredir/PROTOCOL.md §Client messages (ClientHello members and load_errc packing)
+#[test]
+fn vm_hello_is_answered_with_a_failed_load() {
+    let (mut processor, sent) = started();
+
+    let replies = processor
+        .process(
+            CHANNEL_ID,
+            br#"{"contentType":"scpie","messageName":"VMHello","requestId":42,"version":"2024.1.1","loadTimeoutMs":30000}"#,
+        )
+        .expect("process VMHello");
+    assert!(replies.is_empty(), "the hello goes through the channel sender");
+
+    let payloads = dvc_payloads(&sent.lock().unwrap());
+    let [hello] = payloads.as_slice() else {
+        panic!("expected one ClientHello, got {payloads:?}");
+    };
+    let hello: Value = serde_json::from_slice(hello).expect("JSON message");
+    assert_eq!(hello["messageName"], "ClientHello");
+    assert_eq!(hello["requestId"], 42);
+    assert_eq!(hello["load_errc"], json!(DECLINED_LOAD_ERROR));
+    // Code 1 in category 7, the category for errors outside the named ones.
+    assert_eq!(DECLINED_LOAD_ERROR & 7, 7);
+    assert_eq!(DECLINED_LOAD_ERROR >> 3, 1);
+    assert_eq!(hello["rdClientVersion"], "1.2.3");
+    assert_eq!(hello["rdClientProcuctName"], "IronRDP");
+    assert_eq!(hello["rdClientProcessName"], "ironrdp-viewer.exe");
+    assert_eq!(hello["clientOsVersion"], "10.0.26200");
+    assert_eq!(hello["caps"]["screenShareFallback"], false);
+    // Nothing claims a SlimCore install or version.
+    assert!(hello.get("version").is_none());
+    assert!(hello.get("install_errc").is_none());
+}
+
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-teamsredir/PROTOCOL.md §Client messages (Pong states)
+#[test]
+fn every_pong_reports_slimcore_not_loaded() {
+    let (mut processor, sent) = started();
+
+    for message in [
+        &br#"{"contentType":"scpie","messageName":"Ping","timestamp":1}"#[..],
+        br#"{"contentType":"scpie","messageName":"VMHello","requestId":1,"version":"1"}"#,
+        br#"{"contentType":"scpie","messageName":"Ping","timestamp":2}"#,
+    ] {
+        let replies = processor.process(CHANNEL_ID, message).expect("process message");
+        for reply in encoded(&replies) {
+            let reply: Value = serde_json::from_slice(&reply).expect("JSON reply");
+            assert_eq!(reply["messageName"], "Pong");
+            assert_eq!(reply["state"], 0);
+        }
+    }
+
+    // SlimCore traffic and the goodbye are accepted and produce nothing.
+    let replies = processor
+        .process(CHANNEL_ID, br#"{"contentType":"scpie","messageName":"VMGoodbye"}"#)
+        .expect("process VMGoodbye");
+    assert!(replies.is_empty());
+    assert_eq!(sent.lock().unwrap().len(), 1, "only the ClientHello was sent");
+}

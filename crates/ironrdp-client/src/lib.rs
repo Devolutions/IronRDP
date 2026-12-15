@@ -37,6 +37,8 @@ mod easy_print;
 pub mod egfx_cache;
 #[cfg(feature = "entra-auth")]
 pub mod entra;
+#[cfg(any(feature = "video", feature = "teams-webrtc"))]
+mod geometry;
 pub mod h264;
 #[cfg(windows)]
 mod hvsocket;
@@ -63,6 +65,8 @@ pub mod rdp;
 pub mod rdsext;
 #[cfg(feature = "rdsredir")]
 pub mod rdsredir;
+#[cfg(any(feature = "teams-webrtc", feature = "teams-webview", feature = "teams-slimcore"))]
+pub mod teams;
 #[cfg(feature = "telemetry")]
 pub mod telemetry;
 #[cfg(feature = "text-input")]
@@ -113,6 +117,35 @@ pub fn __test_wslg_presenter(
 #[doc(hidden)]
 pub fn __test_broker_allow_list(settings: &serde_json::Value) -> Vec<String> {
     rdsredir::broker_allow_list(settings)
+}
+
+/// Registers the geometry tracking channel on `drdynvc` as a session with Teams WebRTC redirection does: `tracked`
+/// receives the mappings as they place Teams video elements, and each of `observers` sees every mapping change.
+#[cfg(all(feature = "__test", feature = "teams-webrtc"))]
+#[doc(hidden)]
+pub fn __test_attach_geometry(
+    drdynvc: ironrdp_dvc::DrdynvcClient,
+    tracked: Option<teams::VideoGeometry>,
+    observers: Vec<ironrdp_rdpegt::GeometryObserver>,
+) -> ironrdp_dvc::DrdynvcClient {
+    let hub = geometry::GeometryHub::default();
+    if let Some(tracked) = tracked {
+        hub.subscribe(teams::geometry_subscriber(tracked));
+    }
+    for observer in observers {
+        hub.subscribe(observer);
+    }
+    hub.attach(drdynvc)
+}
+
+/// The renderer a session with Teams WebRTC redirection hands the video of its elements to, which forwards it to
+/// `output` as [`rdp::RdpOutputEvent::TeamsVideo`] events.
+#[cfg(all(feature = "__test", feature = "teams-webrtc"))]
+#[doc(hidden)]
+pub fn __test_teams_video_renderer(
+    output: output_channel::OutputEventSender,
+) -> std::sync::Arc<dyn teams::VideoRenderer> {
+    teams::video_renderer(output)
 }
 
 #[cfg(feature = "__test")]

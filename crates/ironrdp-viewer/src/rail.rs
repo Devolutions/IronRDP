@@ -14,6 +14,7 @@ use std::sync::Arc;
 #[cfg(windows)]
 use ironrdp::client::rail::RailInputEvent;
 use ironrdp::client::rdp::TextInputArea;
+use ironrdp::client::teams::overlay::{Rect as TeamsVideoRect, TeamsVideoOverlay};
 use ironrdp::input::MousePosition;
 use ironrdp::pdu::geometry::ExclusiveRectangle;
 use ironrdp::pdu::window::{
@@ -1426,8 +1427,46 @@ impl RailWindows {
         self.cursor_hidden = !visible;
     }
 
-    /// Paints a RAIL window from its graphics pipeline content, or from the session frame.
-    pub(crate) fn draw(&mut self, window_id: u32, frame: &[u32], frame_size: (u16, u16)) {
+    /// The shown windows, by ID, with their rectangle in session image pixels, as the Teams call video overlay places
+    /// elements in them.
+    ///
+    /// UNTESTED: each rectangle is the local window's size at the window's server screen position less the desktop
+    /// origin, the same translation the overlay applies to the elements' geometry, so an element lands at the place in
+    /// the window where the server laid it out; another origin or size would put the video beside its window content.
+    fn teams_video_windows(&self) -> Vec<(u32, TeamsVideoRect)> {
+        self.windows
+            .iter()
+            .filter(|(_, window)| window.model.is_visible())
+            .filter_map(|(&window_id, window)| {
+                let size = window.local.as_ref()?.window.inner_size();
+                let (x, y) = (window.model.x, window.model.y);
+                Some((
+                    window_id,
+                    TeamsVideoRect {
+                        x: i64::from(x) - i64::from(self.desktop_origin.0),
+                        y: i64::from(y) - i64::from(self.desktop_origin.1),
+                        width: size.width,
+                        height: size.height,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    /// Paints a RAIL window from its graphics pipeline content, or from the session frame, with the Teams call video
+    /// it holds over it.
+    pub(crate) fn draw(
+        &mut self,
+        window_id: u32,
+        frame: &[u32],
+        frame_size: (u16, u16),
+        teams_video: &TeamsVideoOverlay,
+    ) {
+        let teams_windows = if teams_video.is_empty() {
+            Vec::new()
+        } else {
+            self.teams_video_windows()
+        };
         let Some(window) = self.windows.get_mut(&window_id) else {
             return;
         };
@@ -1451,7 +1490,7 @@ impl RailWindows {
             );
             return;
         }
-        let pixels = match &window.pixels {
+        let mut pixels = match &window.pixels {
             Some(pixels) => pixels.crop(size.width, size.height),
             None if frame.is_empty() => return,
             // UNTESTED: painting passes the desktop origin `set_desktop_origin` was given; reaching this needs a viewer
@@ -1460,6 +1499,9 @@ impl RailWindows {
                 .model
                 .session_pixels(self.desktop_origin, frame, frame_size, (size.width, size.height)),
         };
+        // Graphics pipeline content carries alpha, which the video covers opaquely.
+        let alpha = if window.pixels.is_some() { 0xFF } else { 0 };
+        teams_video.composite_window(&mut pixels, &teams_windows, window_id, alpha);
         // Content with transparency, such as client-side shadows, shows through to the windows
         // below instead of as black; the session frame has no alpha.
         #[cfg(windows)]

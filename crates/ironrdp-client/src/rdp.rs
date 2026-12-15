@@ -344,6 +344,12 @@ pub enum RdpOutputEvent {
     ///
     /// [MS-RDPEI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpei/deb1ca39-344a-467a-b9d4-dfe196b46c9d
     RdpeiInputState(RdpeiInputState),
+    /// Video of a Teams call running on the endpoint through WebRTC redirection.
+    ///
+    /// The Teams client in the session places its video elements over its own window; the front end draws each
+    /// element's pictures there, or in a window of its own.
+    #[cfg(feature = "teams-webrtc")]
+    TeamsVideo(crate::teams::TeamsVideoEvent),
     /// The Cloud PC asked the client to switch the user to the local desktop.
     ///
     /// The client sends the Cloud PC no response; performing the switch is up to the embedder.
@@ -2822,7 +2828,10 @@ fn build_connector(
         all(windows, feature = "easy-print"),
         feature = "remote-assistance",
         feature = "twain",
-        feature = "rdsext"
+        feature = "rdsext",
+        feature = "teams-webrtc",
+        feature = "teams-webview",
+        feature = "teams-slimcore"
     )))]
     let _ = input_sender;
     #[cfg(not(feature = "clipboard"))]
@@ -2834,7 +2843,8 @@ fn build_connector(
         feature = "entra-auth",
         feature = "multipoint",
         feature = "remote-assistance",
-        feature = "rdsredir"
+        feature = "rdsredir",
+        feature = "teams-webrtc"
     )))]
     let _ = output_event_sender;
     #[cfg(not(any(feature = "usb", feature = "pnp")))]
@@ -2901,6 +2911,18 @@ fn build_connector(
     #[cfg(feature = "text-input")]
     if config.channels.text_input {
         drdynvc = crate::text_input::attach(drdynvc);
+    }
+
+    #[cfg(any(feature = "teams-webview", feature = "teams-slimcore"))]
+    {
+        drdynvc = crate::teams::attach(input_sender, drdynvc, config);
+    }
+    // MS-RDPEGT geometry tracking places Teams video and video optimized remoting; it is registered once, after both.
+    #[cfg(any(feature = "video", feature = "teams-webrtc"))]
+    let geometry = crate::geometry::GeometryHub::default();
+    #[cfg(feature = "teams-webrtc")]
+    {
+        drdynvc = crate::teams::attach_webrtc(input_sender, output_event_sender, &geometry, drdynvc, config);
     }
 
     #[cfg(feature = "multipoint")]
@@ -3155,10 +3177,19 @@ fn build_connector(
         attach_dvc(&mut drdynvc, &config.properties);
     }
 
-    // MS-RDPEVOR video optimized remoting and MS-RDPEGT geometry tracking.
+    // MS-RDPEVOR video optimized remoting.
     #[cfg(feature = "video")]
     {
-        drdynvc = crate::video::attach(drdynvc, &config.channels.video, config.channels.h264_decoder.as_ref());
+        drdynvc = crate::video::attach(
+            &geometry,
+            drdynvc,
+            &config.channels.video,
+            config.channels.h264_decoder.as_ref(),
+        );
+    }
+    #[cfg(any(feature = "video", feature = "teams-webrtc"))]
+    {
+        drdynvc = geometry.attach(drdynvc);
     }
 
     // MS-RDPEV TSMF video redirection.

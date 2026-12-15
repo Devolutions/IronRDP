@@ -12,6 +12,7 @@ use ironrdp::client::rail::{RailControlEvent, RailInputEvent};
 use ironrdp::client::rdp::{
     AutoReconnectDecision, RDPEI_MAX_TOUCH_CONTACTS, RdpInputEvent, RdpInputSender, RdpOutputEvent, TextInputArea,
 };
+use ironrdp::client::teams::overlay::TeamsVideoOverlay;
 use ironrdp::rdpei::RdpeiInputState;
 use ironrdp::rdpei::contact::{TouchFrameBuilder, TouchPhase};
 use ironrdp_daemon::daemon::{Daemon, ResizeError};
@@ -109,6 +110,12 @@ pub struct RpcApp {
     /// RemoteApp auxiliary redirection; the thread presents the session frames.
     #[cfg(windows)]
     presentation_mmcss: Option<ironrdp::client::rdsredir::MmcssThread>,
+    /// Teams call video drawn over the session image.
+    ///
+    /// UNTESTED: `draw` and the RemoteApp windows' `draw` composite the overlay after copying the session image, and
+    /// `TeamsVideo` events and the events ending a connection request a redraw of the desktop and RemoteApp windows.
+    /// Keep them wired together, or video freezes or stays on screen after its element is gone.
+    teams_video: TeamsVideoOverlay,
 }
 
 impl App {
@@ -155,10 +162,12 @@ impl App {
     }
 
     /// Sets the top-left corner of the client desktop from the primary monitor's: pointer
-    /// positions are relative to it, and RemoteApp window positions to the primary monitor.
+    /// positions are relative to it, and RemoteApp window positions and Teams video placements
+    /// to the primary monitor.
     #[must_use]
     pub fn with_desktop_origin(mut self, origin: (i32, i32)) -> Self {
         self.inner.rail_windows.set_desktop_origin(origin);
+        self.inner.teams_video.set_desktop_origin(origin);
         self
     }
 
@@ -235,6 +244,7 @@ impl RpcApp {
             keyboard_layout: crate::desktop::keyboard_layout(),
             #[cfg(windows)]
             presentation_mmcss: None,
+            teams_video: TeamsVideoOverlay::default(),
         })
     }
 
@@ -481,6 +491,7 @@ impl RpcApp {
         };
         let mut sb_buffer = surface.buffer_mut().expect("surface buffer");
         sb_buffer.copy_from_slice(self.buffer.as_slice());
+        self.teams_video.composite(&mut sb_buffer, self.buffer_size);
         sb_buffer.present().expect("buffer present");
     }
     fn on_about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -674,7 +685,8 @@ impl RpcApp {
     fn on_rail_window_event(&mut self, rail_window_id: u32, event: WindowEvent) {
         match event {
             WindowEvent::RedrawRequested | WindowEvent::Resized(_) => {
-                self.rail_windows.draw(rail_window_id, &self.buffer, self.buffer_size);
+                self.rail_windows
+                    .draw(rail_window_id, &self.buffer, self.buffer_size, &self.teams_video);
             }
             WindowEvent::ScaleFactorChanged {
                 mut inner_size_writer, ..
@@ -871,6 +883,14 @@ impl RpcApp {
         }
     }
 
+    /// Redraws the Teams call video: the desktop window, or the RemoteApp windows, which show the session image.
+    fn request_teams_video_redraw(&self) {
+        if let Some((window, _)) = &self.window {
+            window.request_redraw();
+        }
+        self.rail_windows.request_redraw_all();
+    }
+
     /// Applies a server pointer shape to every local window and shows the pointer.
     fn set_cursor(&mut self, cursor: Cursor) {
         if let Some((window, _)) = &self.window {
@@ -881,6 +901,9 @@ impl RpcApp {
     }
 
     fn handle_output_event(&mut self, event_loop: &ActiveEventLoop, event: RdpOutputEvent) {
+        if ironrdp::client::teams::overlay::ends_elements(&event) && self.teams_video.clear() {
+            self.request_teams_video_redraw();
+        }
         match event {
             RdpOutputEvent::Authentication { .. } => {}
             RdpOutputEvent::Connected => {
@@ -1113,6 +1136,12 @@ impl RpcApp {
             // Only produced when the client is built with `.with_desktop_updates()`, which the
             // viewer does not opt into: it always presents full-frame `Image` snapshots instead.
             RdpOutputEvent::DesktopUpdate(_) => {}
+            RdpOutputEvent::TeamsVideo(event) => {
+                trace!(?event, "Teams call video");
+                if self.teams_video.apply(event) {
+                    self.request_teams_video_redraw();
+                }
+            }
             // Only produced when the virtual desktop control channel is configured, which the viewer does not do.
             RdpOutputEvent::SwitchToLocalRequested => debug!("Cloud PC requested a switch to the local desktop"),
             RdpOutputEvent::LocalActionRequested(action) => debug!(?action, "Cloud PC requested a local action"),

@@ -33,7 +33,7 @@ qoiz-zstd = ["ironrdp/qoiz-zstd"]
 openh264 = ["ironrdp/client-openh264"]
 
 [dependencies]
-ironrdp-daemon = { path = "../ironrdp-daemon", version = "0.1" } # public
+ironrdp-daemon = { path = "../ironrdp-daemon", version = "0.1", features = ["teams"] } # public
 ironrdp-rpc = { path = "../ironrdp-rpc", version = "0.3" }
 ironrdp = { path = "../ironrdp", version = "0.18", features = ["connector", "cliprdr", "input", "pdu", "rdpei", "client", "client-all", "client-vmconnect", "session"] } # public
 ironrdp-cfg = { path = "../ironrdp-cfg", version = "0.4" }

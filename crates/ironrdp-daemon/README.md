@@ -5,6 +5,16 @@ retained framebuffer, input and screenshot handling, session log buffer, NOW end
 NOW operation manager. The local RPC schema and transport are provided directly by
 [`ironrdp-rpc`](https://docs.rs/ironrdp-rpc).
 
+## Teams media optimization
+
+With the `teams` feature, the connect property `ironrdp_teams` (comma-separated `webrtc`, `webview`, `slimcore`)
+offers the Microsoft Teams media optimization channels for that session; Windows App has no `.rdp` property for
+them.
+With `webrtc`, the call video is drawn into the frames the daemon serves.
+On a desktop frame, each video element is drawn where the session's geometry tracking places it, or in a corner tile
+until then.
+On a frame composed from RemoteApp windows, an element is drawn only once placed, clipped to the window holding it.
+
 ## Windows RDPDR options
 
 `DaemonOptions` can configure fixed redirected volumes (`with_rdpdr_drives`) and WinSCard smartcard
