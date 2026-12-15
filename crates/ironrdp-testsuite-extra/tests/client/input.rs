@@ -1,6 +1,7 @@
 use core::task::Poll;
 
 use ironrdp_client::rdp::{RdpInputEvent, RdpInputSender};
+use ironrdp_pdu::input::fast_path::FastPathInputEvent;
 use tokio::sync::{mpsc, watch};
 
 #[test]
@@ -19,29 +20,60 @@ fn input_sender_reservation_prevents_state_changes_without_queue_capacity() {
     assert!(matches!(receiver.try_recv(), Ok(RdpInputEvent::Resize { .. })));
 }
 
-// oracle: mutant deferring every read under continuous input or counting an unused permit as an event.
+// oracle: mutant suppressing both readers when only a permit is outstanding.
 #[test]
-fn continuous_input_cannot_block_transport_reads() {
-    let (sender, mut receiver) = RdpInputSender::channel(2);
+fn an_input_reservation_cannot_block_idle_transports() {
+    let (sender, receiver) = RdpInputSender::channel(1);
     let mut defer_read = ironrdp_client::rdp::__test_input_priority();
+    let _permit = sender.try_reserve().unwrap();
     assert!(!defer_read(&receiver));
-    let permit = sender.try_reserve().unwrap();
-    assert!(!defer_read(&receiver));
-    permit.send(RdpInputEvent::Resize {
-        width: 1280,
-        height: 720,
-        scale_factor: 100,
-        physical_size: None,
-    });
-    sender.try_send(RdpInputEvent::Close).unwrap();
-    assert!(defer_read(&receiver));
-    assert!(matches!(receiver.try_recv(), Ok(RdpInputEvent::Resize { .. })));
-    // More input is already waiting. The transport still needs a turn.
-    assert!(!defer_read(&receiver));
-    assert!(defer_read(&receiver));
-    assert!(matches!(receiver.try_recv(), Ok(RdpInputEvent::Close)));
-    assert!(!defer_read(&receiver));
-    assert!(!defer_read(&receiver));
+}
+
+// oracle: mutant re-enabling reads after each individual input or never re-enabling them.
+// The eight-turn limit is a scheduling choice. It is independent of the RDP wire format.
+#[test]
+fn queued_input_can_catch_up_without_starving_transport_reads() {
+    let (sender, mut receiver) = RdpInputSender::channel(1);
+    let mut defer_read = ironrdp_client::rdp::__test_input_priority();
+    for _ in 0..2 {
+        for _ in 0..8 {
+            sender.try_send(motion()).unwrap();
+            assert!(defer_read(&receiver));
+            receiver.try_recv().unwrap();
+        }
+        sender.try_send(motion()).unwrap();
+        assert!(!defer_read(&receiver));
+        receiver.try_recv().unwrap();
+    }
+}
+
+// oracle: mutant carrying old deferrals across idle periods and delaying a later isolated key.
+#[test]
+fn idle_periods_restore_input_priority() {
+    let (sender, mut receiver) = RdpInputSender::channel(1);
+    let mut defer_read = ironrdp_client::rdp::__test_input_priority();
+    for _ in 0..12 {
+        sender.try_send(motion()).unwrap();
+        assert!(defer_read(&receiver));
+        receiver.try_recv().unwrap();
+        assert!(!defer_read(&receiver));
+    }
+}
+
+fn mouse_move() -> FastPathInputEvent {
+    use ironrdp_pdu::input::MousePdu;
+    use ironrdp_pdu::input::mouse::PointerFlags;
+
+    FastPathInputEvent::MouseEvent(MousePdu {
+        flags: PointerFlags::MOVE,
+        number_of_wheel_rotation_units: 0,
+        x_position: 15,
+        y_position: 32,
+    })
+}
+
+fn motion() -> RdpInputEvent {
+    RdpInputEvent::FastPath([mouse_move()].into_iter().collect())
 }
 
 fn connection() -> ironrdp_connector::ConnectionResult {
@@ -120,18 +152,11 @@ async fn after_queued_input(
     use core::pin::Pin;
     use core::task::{Context, Waker};
 
-    use ironrdp_pdu::input::MousePdu;
-    use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent, KeyboardFlags};
-    use ironrdp_pdu::input::mouse::PointerFlags;
+    use ironrdp_pdu::input::fast_path::{FastPathInput, KeyboardFlags};
     use ironrdp_rdpeudp_tokio::UdpTransport;
     use tokio::io::{AsyncReadExt as _, AsyncWrite as _, AsyncWriteExt as _};
 
-    let motion = FastPathInputEvent::MouseEvent(MousePdu {
-        flags: PointerFlags::MOVE,
-        number_of_wheel_rotation_units: 0,
-        x_position: 15,
-        y_position: 32,
-    });
+    let motion = mouse_move();
     let keys = vec![
         FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x1e),
         FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x1e),

@@ -3320,19 +3320,27 @@ pub(crate) type UpgradedFramed = ironrdp_tokio::TokioFramed<Box<dyn AsyncReadWri
 // mstsc's input handler reads this threshold from the `EventsAtOnce` property, whose default is 10.
 const INPUT_BATCH_EVENT_LIMIT: usize = 10;
 
-/// Decoding another ready graphics PDU can take longer than a display refresh.
-/// Give input queued during the last decode a chance to go out first.
-/// Re-enable reads on the next turn so continuous pointer movement cannot block transport progress.
+/// Decoding another ready graphics PDU can take longer than a display
+/// refresh. Give queued input a few chances to catch up after a slow decode.
+/// Periodically re-enable both readers even under continuous input.
 #[derive(Default)]
 struct InputPriority {
-    /// INVARIANT: a deferred turn must be followed by a turn with reads enabled.
-    deferred_read: bool,
+    /// INVARIANT: at most eight consecutive turns may gate both reads.
+    deferred_turns: u8,
 }
 
 impl InputPriority {
+    // Catch up after a stall without waiting for more input or a reserved slot.
+    // Control work can also win a turn, so count decisions instead of events.
+    const LIMIT: u8 = 8;
+
     fn defer_read(&mut self, input: &mpsc::Receiver<RdpInputEvent>) -> bool {
-        self.deferred_read = !self.deferred_read && !input.is_empty();
-        self.deferred_read
+        if self.deferred_turns == Self::LIMIT || input.is_empty() {
+            self.deferred_turns = 0;
+            return false;
+        }
+        self.deferred_turns += 1;
+        true
     }
 }
 
