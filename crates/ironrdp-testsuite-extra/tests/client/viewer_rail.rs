@@ -330,27 +330,27 @@ fn windows_show_and_take_clicks_at_their_place_with_a_monitor_left_of_and_above_
 }
 
 // oracle: spec MS-RDPERP §2.2.1.3.1.2.1 and MS-RDPBCGR §2.2.1.3.6.1 (with no monitor left of or above the primary,
-// the desktop starts at the primary monitor's top-left corner, so window positions are session positions), and the
-// session_pixels contract (pixels outside the session image are black)
+// the desktop starts at the primary monitor's top-left corner, so window positions are session positions)
 #[test]
 fn windows_show_and_take_clicks_at_their_place_with_the_primary_monitor_top_left() {
     let origin = (0, 0);
     let image = session_image(origin, (4, 3));
     // A 3x2 window reaching one pixel past the desktop's right edge.
     let model = window_at(2, 1, 3, 2);
+    let shown = shown_pixels(&model, origin, &image, (4, 3));
 
     assert_eq!(model.session_position(origin), (2, 1));
     assert_eq!(
-        shown_pixels(&model, origin, &image, (4, 3)),
+        [shown[0], shown[1], shown[3], shown[4]],
         [
             desktop_pixel(2, 1),
             desktop_pixel(3, 1),
-            0,
             desktop_pixel(2, 2),
             desktop_pixel(3, 2),
-            0,
         ]
     );
+    // oracle: mutant a crop that wraps to the next row or reads past the session image instead of painting black
+    assert_eq!([shown[2], shown[5]], [0, 0]);
     assert_eq!(
         window_point_to_desktop(model.session_position(origin), 1.0, 0.0),
         Some(MousePosition { x: 3, y: 1 })
