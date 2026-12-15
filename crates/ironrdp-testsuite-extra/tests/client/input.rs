@@ -1,4 +1,7 @@
+use core::task::Poll;
+
 use ironrdp_client::rdp::{RdpInputEvent, RdpInputSender};
+use tokio::sync::{mpsc, watch};
 
 #[test]
 fn input_sender_reservation_prevents_state_changes_without_queue_capacity() {
@@ -18,7 +21,7 @@ fn input_sender_reservation_prevents_state_changes_without_queue_capacity() {
 
 // oracle: mutant deferring every read under continuous input or counting an unused permit as an event.
 #[test]
-fn queued_input_only_defers_one_network_read_at_a_time() {
+fn continuous_input_cannot_block_transport_reads() {
     let (sender, mut receiver) = RdpInputSender::channel(2);
     let mut defer_read = ironrdp_client::rdp::__test_input_priority();
     assert!(!defer_read(&receiver));
@@ -33,7 +36,7 @@ fn queued_input_only_defers_one_network_read_at_a_time() {
     sender.try_send(RdpInputEvent::Close).unwrap();
     assert!(defer_read(&receiver));
     assert!(matches!(receiver.try_recv(), Ok(RdpInputEvent::Resize { .. })));
-    // Even a full queue only gets one turn before the transport is eligible.
+    // More input is already waiting. The transport still needs a turn.
     assert!(!defer_read(&receiver));
     assert!(defer_read(&receiver));
     assert!(matches!(receiver.try_recv(), Ok(RdpInputEvent::Close)));
@@ -82,25 +85,46 @@ fn connection() -> ironrdp_connector::ConnectionResult {
     }
 }
 
-// oracle: mutant omitting either read guard lets that transport take bytes before the input write.
+// oracle: mutant suppressing user shutdown after an input burst.
 #[tokio::test(start_paused = true)]
-async fn queued_input_precedes_both_ready_transports_in_the_session_loop() {
-    // Tokio varies the polling order. Exercise both close paths under several orders.
-    for i in 0..32 {
-        check_session(i % 2 == 0).await;
+async fn user_close_after_queued_input_ends_the_session_cleanly() {
+    for _ in 0..16 {
+        let (_channels, channel) = mpsc::unbounded_channel();
+        let (stop, close) = watch::channel(false);
+        let result = after_queued_input(channel, close, || stop.send(true).unwrap()).await;
+        assert!(matches!(result, Poll::Ready(Ok(true))));
     }
 }
 
-async fn check_session(close_channel: bool) {
+// oracle: mutant treating loss of the clipboard channel as a user close.
+#[tokio::test(start_paused = true)]
+async fn clipboard_channel_loss_after_queued_input_reports_an_error() {
+    for _ in 0..16 {
+        let (channels, channel) = mpsc::unbounded_channel();
+        let (_stop, close) = watch::channel(false);
+        let result = after_queued_input(channel, close, || drop(channels)).await;
+        assert!(matches!(
+            result,
+            Poll::Ready(Err(err)) if err.to_string().contains("clipboard event channel closed")
+        ));
+    }
+}
+
+// oracle: mutant omitting either read guard lets that transport take bytes before the input write.
+// Each test repeats the race because Tokio varies the polling order of ready branches.
+async fn after_queued_input(
+    channel: mpsc::UnboundedReceiver<RdpInputEvent>,
+    close: watch::Receiver<bool>,
+    finish: impl FnOnce(),
+) -> Poll<ironrdp_session::SessionResult<bool>> {
     use core::pin::Pin;
-    use core::task::{Context, Poll, Waker};
+    use core::task::{Context, Waker};
 
     use ironrdp_pdu::input::MousePdu;
     use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent, KeyboardFlags};
     use ironrdp_pdu::input::mouse::PointerFlags;
     use ironrdp_rdpeudp_tokio::UdpTransport;
     use tokio::io::{AsyncReadExt as _, AsyncWrite as _, AsyncWriteExt as _};
-    use tokio::sync::{mpsc, watch};
 
     let motion = FastPathInputEvent::MouseEvent(MousePdu {
         flags: PointerFlags::MOVE,
@@ -123,8 +147,6 @@ async fn check_session(close_channel: bool) {
     let (tx, _out) = mpsc::channel(1);
     let udp = UdpTransport::from_channels(rx, tx);
     let (sender, input) = RdpInputSender::channel(1);
-    let (channels, channel) = mpsc::unbounded_channel();
-    let (stop, close) = watch::channel(false);
     let mut session = Box::pin(ironrdp_client::rdp::__test_active_session(
         connection(),
         tcp,
@@ -178,14 +200,6 @@ async fn check_session(close_channel: bool) {
         Pin::new(&mut peer).poll_write(&mut cx, &pointer),
         Poll::Ready(Ok(5))
     ));
-    if close_channel {
-        drop(channels);
-        assert!(matches!(
-            session.as_mut().poll(&mut cx),
-            Poll::Ready(Err(err)) if err.to_string().contains("clipboard event channel closed")
-        ));
-    } else {
-        stop.send(true).unwrap();
-        assert!(matches!(session.as_mut().poll(&mut cx), Poll::Ready(Ok(true))));
-    }
+    finish();
+    session.as_mut().poll(&mut cx)
 }

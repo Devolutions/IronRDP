@@ -3325,6 +3325,7 @@ const INPUT_BATCH_EVENT_LIMIT: usize = 10;
 /// Re-enable reads on the next turn so continuous pointer movement cannot block transport progress.
 #[derive(Default)]
 struct InputPriority {
+    /// INVARIANT: a deferred turn must be followed by a turn with reads enabled.
     deferred_read: bool,
 }
 
@@ -5251,7 +5252,9 @@ async fn active_session(
                     "reliable UDP tunnel closed"
                 )));
             }
-            // Only gate fresh reads. Close signals, timers, audio and channel responses stay eligible.
+            // UNTESTED: keep close signals, timers, audio and channel responses eligible while reads
+            // are deferred. Blocking them delays shutdown and protocol work. When changing the select,
+            // check that each can still win against pending input on the very turn that gates reads.
             // An idle select has already checked its guards when new input arrives.
             let defer_read = !graceful_shutdown_sent && input_priority.defer_read(input_event_receiver);
             tokio::select! {
