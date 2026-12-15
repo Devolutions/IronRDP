@@ -14,6 +14,11 @@ fn short_body_is_rejected_before_allocating(#[case] stream: &[u8]) {
 
     assert!(matches!(result, Err(BitmapDecodeError::InvalidUncompressedDataSize)));
     assert_eq!(output.capacity(), 0);
+
+    // oracle: RGB and opaque RGBA require the same complete set of color planes.
+    let result = BitmapStreamDecoder::default().decode_bitmap_stream_to_rgba32(stream, &mut output, 4096, 4096);
+    assert!(matches!(result, Err(BitmapDecodeError::InvalidUncompressedDataSize)));
+    assert_eq!(output.capacity(), 0);
 }
 
 #[rstest]

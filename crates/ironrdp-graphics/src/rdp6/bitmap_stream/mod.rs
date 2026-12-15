@@ -33,6 +33,18 @@ mod tests {
             .unwrap();
 
         assert_eq!(actual.as_slice(), expected_buffer.as_slice());
+
+        // oracle: the independent BMP fixtures also cover alpha, chroma subsampling
+        // and odd dimensions. Keep an existing prefix to check append semantics.
+        let mut rgba = vec![0xAB];
+        BitmapStreamDecoder::default()
+            .decode_bitmap_stream_to_rgba32(pdu, &mut rgba, width, height)
+            .unwrap();
+        assert_eq!(rgba[0], 0xAB);
+        assert_eq!(rgba.len(), 1 + width * height * 4);
+        for (pixel, rgb) in rgba[1..].chunks_exact(4).zip(expected_buffer.chunks_exact(3)) {
+            assert_eq!(pixel, [rgb[0], rgb[1], rgb[2], 255]);
+        }
     }
 
     #[test]
