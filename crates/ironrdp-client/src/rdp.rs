@@ -2371,7 +2371,7 @@ fn build_rdpdr_channel_with_printers<F: RdpdrBackendFactory + Send + ?Sized>(
     factory: Option<&F>,
     config: &crate::config::RdpdrConfig,
     policy: RdpdrDevicePolicy,
-    prepare_printers: impl Fn(&mut [RdpdrPrinter]),
+    prepare_printers: &dyn Fn(&mut [RdpdrPrinter]),
 ) -> ConnectorResult<Option<ironrdp_rdpdr::Rdpdr>> {
     if !config.enabled {
         return Ok(None);
@@ -2494,7 +2494,7 @@ fn rebuild_rdpdr_channel(
     factory: Option<&crate::svc_transport::SharedRdpdrFactory>,
     config: &crate::config::RdpdrConfig,
     policy: RdpdrDevicePolicy,
-    prepare_printers: impl Fn(&mut [RdpdrPrinter]),
+    prepare_printers: &dyn Fn(&mut [RdpdrPrinter]),
 ) -> ironrdp_rdpdr::Rdpdr {
     build_rdpdr_channel_with_printers(factory, config, policy, prepare_printers)
         .unwrap_or_else(|error| {
@@ -6970,7 +6970,7 @@ mod tests {
         config: &crate::config::RdpdrConfig,
         policy: RdpdrDevicePolicy,
     ) -> ConnectorResult<Option<ironrdp_rdpdr::Rdpdr>> {
-        build_rdpdr_channel_with_printers(factory, config, policy, |_| {})
+        build_rdpdr_channel_with_printers(factory, config, policy, &|_| {})
     }
 
     fn mouse_move(x: u16, y: u16) -> FastPathInputEvent {
