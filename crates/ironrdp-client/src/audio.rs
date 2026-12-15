@@ -168,16 +168,21 @@ impl DvcChannelListener for AudioInputListener {
         let sender = self.sender.clone();
         Some(Box::new(ironrdp_rdpeai::client::RdpeaiClient::new(
             Box::new(RdpeaiCaptureBackend::with_config(self.config.capture())),
-            Box::new(move |channel_id, messages| {
-                sender
-                    .try_send(RdpInputEvent::SendDvcMessages { channel_id, messages })
-                    .map_err(|_| pdu_other_err!("send AUDIO_INPUT messages to the event loop"))?;
-                Ok(())
-            }),
+            input_uplink(sender),
         )))
     }
 
     fn is_available(&self) -> bool {
         true
     }
+}
+
+/// Sends the capture data of an audio input channel through the session's input queue.
+pub(crate) fn input_uplink(sender: RdpInputSender) -> ironrdp_rdpeai::client::DvcUplink {
+    Box::new(move |channel_id, messages| {
+        sender
+            .try_send(RdpInputEvent::SendDvcMessages { channel_id, messages })
+            .map_err(|_| pdu_other_err!("send audio input messages to the event loop"))?;
+        Ok(())
+    })
 }

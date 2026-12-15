@@ -13,6 +13,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::time::Duration;
 use std::borrow::Cow;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -46,6 +47,9 @@ const MAX_SAMPLE_RATE: u32 = 192_000;
 /// Ring buffer capacity in multiples of the latency target, with a floor of [`MIN_RING_DURATION`].
 const RING_LATENCY_MULTIPLE: u32 = 4;
 const MIN_RING_DURATION: Duration = Duration::from_secs(2);
+
+/// Longest wait, after a device switch, for the first attempt to open the selected playback device.
+const SWITCH_OPEN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Playback settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -377,6 +381,14 @@ impl RdpsndBackend {
 
     fn open(&mut self, format: &AudioFormat) -> RdpsndNativeResult<()> {
         let decoder = Decoder::new(format)?;
+        // After a switch, wait for the stream thread's first attempt on the new device, so that a device that cannot
+        // open is reported here and playback can go back to the previous one; otherwise the thread retries it.
+        let (first_open, first_open_result) = if self.previous_device.is_some() {
+            let (sender, receiver) = mpsc::sync_channel(1);
+            (Some(sender), Some(receiver))
+        } else {
+            (None, None)
+        };
         let channels = usize::from(format.n_channels);
         let sample_rate = format.n_samples_per_sec;
 
@@ -415,7 +427,7 @@ impl RdpsndBackend {
             };
             thread::Builder::new()
                 .name("rdpsnd-playback".to_owned())
-                .spawn(move || run_stream(&selector, &config, playout, &shared, &volume))
+                .spawn(move || run_stream(&selector, &config, playout, &shared, &volume, first_open))
                 .map_err(|e| {
                     RdpsndNativeError::new("spawning the playback thread", RdpsndNativeErrorKind::StreamBuild)
                         .with_source(e)
@@ -433,6 +445,21 @@ impl RdpsndBackend {
             thread,
             decoded: Vec::new(),
         });
+        if let Some(first_open_result) = first_open_result {
+            let opened = match first_open_result.recv_timeout(SWITCH_OPEN_TIMEOUT) {
+                Ok(opened) => opened,
+                // A device still opening is not known to fail, so the switch keeps it.
+                Err(RecvTimeoutError::Timeout) => true,
+                Err(RecvTimeoutError::Disconnected) => false,
+            };
+            if !opened {
+                self.close();
+                return Err(RdpsndNativeError::new(
+                    "opening the selected playback device",
+                    RdpsndNativeErrorKind::StreamBuild,
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -626,9 +653,16 @@ fn run_stream(
     playout: Playout,
     shared: &Arc<StreamShared>,
     volume: &Arc<AtomicU32>,
+    mut first_open: Option<mpsc::SyncSender<bool>>,
 ) {
     let playout = Arc::new(Mutex::new(playout));
     let mut reported_failure = false;
+    // Reports the outcome of the first attempt to open the device, when the backend waits for it.
+    let mut report_first_open = |opened: bool| {
+        if let Some(first_open) = first_open.take() {
+            let _ = first_open.send(opened);
+        }
+    };
 
     while !shared.ended.load(Ordering::Relaxed) {
         // UNTESTED: the flag is cleared only while no stream exists.
@@ -636,6 +670,7 @@ fn run_stream(
         // stream at once.
         shared.device_lost.store(false, Ordering::Relaxed);
         let Some(device) = device::open_device(selector, Direction::Output) else {
+            report_first_open(false);
             if !reported_failure {
                 warn!(device = %selector, "Audio output device not found; retrying");
                 reported_failure = true;
@@ -648,6 +683,7 @@ fn run_stream(
         let stream = match build_stream(&device, config, &playout, shared, volume) {
             Ok(stream) => stream,
             Err(e) => {
+                report_first_open(false);
                 if !reported_failure {
                     warn!(error = %e.report().with_locations(), "Failed to open the audio output device; retrying");
                     reported_failure = true;
@@ -657,6 +693,7 @@ fn run_stream(
             }
         };
         reported_failure = false;
+        report_first_open(true);
         info!(device = ?device_id, "Playing audio");
 
         #[cfg(windows)]

@@ -55,18 +55,22 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
-    fn encode_body(&self, dst: &mut WriteCursor<'_>) {
+    /// Writes the message type and the fields; the caller checked that `dst` holds [`CAPABILITIES_SIZE`] bytes.
+    fn encode_message(&self, dst: &mut WriteCursor<'_>) {
+        dst.write_u8(MSG_CAPABILITIES);
         dst.write_u32(self.version);
         dst.write_u32(self.flags);
         dst.write_u32(self.reserved);
     }
 
-    fn decode_body(src: &mut ReadCursor<'_>) -> Self {
-        Self {
+    /// Reads the fields that follow the message type of a capabilities PDU of `pdu_name`.
+    fn decode_message_body(pdu_name: &'static str, src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
+        ensure_size!(ctx: pdu_name, in: src, size: CAPABILITIES_SIZE - 1);
+        Ok(Self {
             version: src.read_u32(),
             flags: src.read_u32(),
             reserved: src.read_u32(),
-        }
+        })
     }
 }
 
@@ -163,10 +167,7 @@ impl Encode for ServerDeviceEnumeratorPdu {
     fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         ensure_size!(in: dst, size: self.size());
         match self {
-            Self::Capabilities(caps) => {
-                dst.write_u8(MSG_CAPABILITIES);
-                caps.encode_body(dst);
-            }
+            Self::Capabilities(caps) => caps.encode_message(dst),
             Self::SetDefaultDevice { device_type, device_id } => {
                 dst.write_u8(MSG_SET_DEFAULT_DEVICE);
                 dst.write_u32(device_type.as_u32());
@@ -196,10 +197,7 @@ impl<'de> Decode<'de> for ServerDeviceEnumeratorPdu {
     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
         ensure_size!(ctx: Self::NAME, in: src, size: 1);
         match src.read_u8() {
-            MSG_CAPABILITIES => {
-                ensure_size!(ctx: Self::NAME, in: src, size: CAPABILITIES_SIZE - 1);
-                Ok(Self::Capabilities(Capabilities::decode_body(src)))
-            }
+            MSG_CAPABILITIES => Capabilities::decode_message_body(Self::NAME, src).map(Self::Capabilities),
             MSG_SET_DEFAULT_DEVICE => {
                 ensure_size!(ctx: Self::NAME, in: src, size: SET_DEFAULT_DEVICE_SIZE - 1);
                 let device_type = AudioDeviceType::from_u32(src.read_u32()).ok_or_else(
@@ -237,10 +235,7 @@ impl Encode for ClientDeviceEnumeratorPdu {
         }
         ensure_size!(in: dst, size: self.size());
         match self {
-            Self::Capabilities(caps) => {
-                dst.write_u8(MSG_CAPABILITIES);
-                caps.encode_body(dst);
-            }
+            Self::Capabilities(caps) => caps.encode_message(dst),
             Self::DeviceList(devices) => {
                 dst.write_u8(MSG_DEVICE_LIST);
                 dst.write_u32(cast_length!("deviceCount", devices.len())?);
@@ -268,10 +263,7 @@ impl<'de> Decode<'de> for ClientDeviceEnumeratorPdu {
     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
         ensure_size!(ctx: Self::NAME, in: src, size: 1);
         match src.read_u8() {
-            MSG_CAPABILITIES => {
-                ensure_size!(ctx: Self::NAME, in: src, size: CAPABILITIES_SIZE - 1);
-                Ok(Self::Capabilities(Capabilities::decode_body(src)))
-            }
+            MSG_CAPABILITIES => Capabilities::decode_message_body(Self::NAME, src).map(Self::Capabilities),
             MSG_DEVICE_LIST => {
                 ensure_size!(ctx: Self::NAME, in: src, size: DEVICE_LIST_HEADER_SIZE - 1);
                 let count = usize::try_from(src.read_u32()).unwrap_or(usize::MAX);

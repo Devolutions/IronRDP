@@ -89,17 +89,24 @@ proptest! {
         prop_assert_eq!(sent(&sent_name, &sent_id), (sent_name, sent_id));
     }
 
-    // oracle: mutant the name cut further than the limit, or a fitting persistent ID replaced
+    // oracle: mutant the name cut further than the limit
     #[test]
-    fn a_name_keeps_its_longest_fitting_prefix_and_a_fitting_id_is_kept(name in any_text(), persistent_id in any_text()) {
-        let (sent_name, sent_id) = sent(&name, &persistent_id);
+    fn a_name_keeps_its_longest_fitting_prefix(name in any_text(), persistent_id in any_text()) {
+        let (sent_name, _) = sent(&name, &persistent_id);
 
         prop_assert!(name.starts_with(&sent_name));
         if let Some(next) = name.chars().nth(sent_name.chars().count()) {
-            prop_assert!(sent_name.encode_utf16().count() + next.len_utf16() > MAX_NAME_CHARS);
+            prop_assert!(MAX_NAME_CHARS < sent_name.encode_utf16().count() + next.len_utf16());
         }
-        if persistent_id.encode_utf16().count() <= MAX_PERSISTENT_ID_CHARS {
-            prop_assert_eq!(sent_id, persistent_id);
-        }
+    }
+
+    // oracle: mutant a fitting persistent ID replaced
+    #[test]
+    fn a_fitting_persistent_id_is_kept(name in any_text(), persistent_id in any_text()) {
+        prop_assume!(persistent_id.encode_utf16().count() <= MAX_PERSISTENT_ID_CHARS);
+
+        let (_, sent_id) = sent(&name, &persistent_id);
+
+        prop_assert_eq!(sent_id, persistent_id);
     }
 }

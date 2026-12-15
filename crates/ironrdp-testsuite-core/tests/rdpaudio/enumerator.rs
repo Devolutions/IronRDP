@@ -289,6 +289,23 @@ fn a_device_name_longer_than_windows_sends_is_not_encoded() {
     assert!(encode_vec(&pdu).is_err());
 }
 
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdpaudio/PROTOCOL.md §Device list (a persistent ID of at most 255 code units)
+#[test]
+fn a_persistent_id_longer_than_windows_sends_is_not_encoded() {
+    let entry = |persistent_id_chars: usize| {
+        ClientDeviceEnumeratorPdu::DeviceList(vec![AudioDeviceEntry {
+            device_id: 1,
+            device_type: AudioDeviceType::Playback,
+            is_default: false,
+            name: "Speakers".to_owned(),
+            persistent_id: "p".repeat(persistent_id_chars),
+        }])
+    };
+
+    assert!(encode_vec(&entry(MAX_PERSISTENT_ID_CHARS)).is_ok());
+    assert!(encode_vec(&entry(MAX_PERSISTENT_ID_CHARS + 1)).is_err());
+}
+
 fn any_string(max_chars: usize) -> impl Strategy<Value = String> {
     proptest::collection::vec(any::<char>().prop_filter("no NUL", |c| *c != '\0'), 0..8)
         .prop_map(|chars| chars.into_iter().collect::<String>())

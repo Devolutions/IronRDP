@@ -4,21 +4,16 @@
 //! [`NativePlaybackEndpoint`] and [`NativeCaptureEndpoint`] play and capture one data channel's stream on the device
 //! the server selects.
 
-use core::time::Duration;
-use std::borrow::Cow;
 use std::collections::HashMap;
 
 use ironrdp_rdpaudio::enumerator::{MAX_NAME_CHARS, MAX_PERSISTENT_ID_CHARS};
 use ironrdp_rdpaudio::input::CaptureEndpoint;
 use ironrdp_rdpaudio::output::PlaybackEndpoint;
 use ironrdp_rdpaudio::{AudioDeviceType, AudioEndpoint, AudioEndpointProvider};
-use ironrdp_rdpeai::client::{AudioPacketSink, PduResult, RdpeaiCaptureHandler};
-use ironrdp_rdpsnd::client::RdpsndClientHandler;
-use ironrdp_rdpsnd::pdu::{AudioFormat, AudioFormatFlags, PitchPdu, VolumePdu};
 use tracing::debug;
 
-use crate::capture::{CaptureConfig, RdpeaiCaptureBackend};
-use crate::cpal::{PlaybackConfig, RdpsndBackend};
+use crate::capture::RdpeaiCaptureBackend;
+use crate::cpal::RdpsndBackend;
 use crate::device::{AudioDeviceInfo, DeviceSelector, Direction, list_devices};
 
 /// Lists the host's audio devices as redirectable endpoints.
@@ -166,123 +161,17 @@ fn direction(device_type: AudioDeviceType) -> Direction {
     }
 }
 
-/// Playback for one `RDPAUDIO_OUTPUT_DATA` channel, switching devices when the server selects one.
-#[derive(Debug)]
-pub struct NativePlaybackEndpoint {
-    backend: RdpsndBackend,
-}
-
-impl NativePlaybackEndpoint {
-    /// Creates a playback endpoint that starts on `config.device` until the server selects another one.
-    pub fn new(config: PlaybackConfig) -> Self {
-        Self {
-            backend: RdpsndBackend::with_config(config),
-        }
-    }
-}
-
-impl PlaybackEndpoint for NativePlaybackEndpoint {
+/// Playback for one `RDPAUDIO_OUTPUT_DATA` channel switches devices when the server selects one.
+impl PlaybackEndpoint for RdpsndBackend {
     fn select_endpoint(&mut self, endpoint: &AudioEndpoint) {
-        self.backend
-            .select_device(DeviceSelector::Id(endpoint.endpoint_id.clone()));
+        self.select_device(DeviceSelector::Id(endpoint.endpoint_id.clone()));
     }
 }
 
-impl RdpsndClientHandler for NativePlaybackEndpoint {
-    fn get_flags(&self) -> AudioFormatFlags {
-        self.backend.get_flags()
-    }
-
-    fn get_formats(&self) -> &[AudioFormat] {
-        self.backend.get_formats()
-    }
-
-    fn choose_formats(&self, server_formats: &[AudioFormat]) -> Vec<AudioFormat> {
-        self.backend.choose_formats(server_formats)
-    }
-
-    fn wave(&mut self, format: &AudioFormat, ts: u32, data: Cow<'_, [u8]>) {
-        self.backend.wave(format, ts, data);
-    }
-
-    fn playback_latency(&self) -> Duration {
-        self.backend.playback_latency()
-    }
-
-    fn set_volume(&mut self, volume: VolumePdu) {
-        self.backend.set_volume(volume);
-    }
-
-    fn set_pitch(&mut self, pitch: PitchPdu) {
-        self.backend.set_pitch(pitch);
-    }
-
-    fn close(&mut self) {
-        self.backend.close();
-    }
-}
-
-/// Capture for one `RDPAUDIO_INPUT_DATA` channel, switching devices when the server selects one.
-pub struct NativeCaptureEndpoint {
-    backend: RdpeaiCaptureBackend,
-}
-
-impl core::fmt::Debug for NativeCaptureEndpoint {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("NativeCaptureEndpoint").finish_non_exhaustive()
-    }
-}
-
-impl NativeCaptureEndpoint {
-    /// Creates a capture endpoint that starts on `config.device` until the server selects another one.
-    pub fn new(config: CaptureConfig) -> Self {
-        Self {
-            backend: RdpeaiCaptureBackend::with_config(config),
-        }
-    }
-}
-
-impl CaptureEndpoint for NativeCaptureEndpoint {
+/// Capture for one `RDPAUDIO_INPUT_DATA` channel switches devices when the server selects one.
+impl CaptureEndpoint for RdpeaiCaptureBackend {
     fn select_endpoint(&mut self, endpoint: &AudioEndpoint) {
-        self.backend
-            .select_device(DeviceSelector::Id(endpoint.endpoint_id.clone()));
-    }
-}
-
-impl RdpeaiCaptureHandler for NativeCaptureEndpoint {
-    fn supported_formats(&self) -> &[AudioFormat] {
-        self.backend.supported_formats()
-    }
-
-    fn choose_formats(&self, server_formats: &[AudioFormat]) -> Vec<AudioFormat> {
-        self.backend.choose_formats(server_formats)
-    }
-
-    fn open(
-        &mut self,
-        capture_format: &AudioFormat,
-        encode_format: &AudioFormat,
-        packet_size: usize,
-        sink: AudioPacketSink,
-    ) -> i32 {
-        self.backend.open(capture_format, encode_format, packet_size, sink)
-    }
-
-    fn set_format(&mut self, encode_format: &AudioFormat, packet_size: usize) -> bool {
-        self.backend.set_format(encode_format, packet_size)
-    }
-
-    fn set_format_ordered(
-        &mut self,
-        encode_format: &AudioFormat,
-        packet_size: usize,
-        confirm: &mut dyn FnMut() -> PduResult<()>,
-    ) -> PduResult<bool> {
-        self.backend.set_format_ordered(encode_format, packet_size, confirm)
-    }
-
-    fn close(&mut self) {
-        self.backend.close();
+        self.select_device(DeviceSelector::Id(endpoint.endpoint_id.clone()));
     }
 }
 
