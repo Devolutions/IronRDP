@@ -1,7 +1,8 @@
 //! The bound on the requests of one channel that wait for its worker thread.
 //!
 //! The worker thread runs one request at a time, and `MSG_ENABLEDS` holds it for as long as the data source shows
-//! its user interface, while the server can keep sending requests.
+//! its user interface. A server normally waits for each response, but nothing in the channel stops one that does not,
+//! so the bound keeps such a server from queuing requests without limit.
 
 use std::sync::{Mutex, PoisonError};
 

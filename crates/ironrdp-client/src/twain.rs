@@ -9,7 +9,7 @@ use std::sync::Arc;
 use ironrdp_core::impl_as_any;
 use ironrdp_dvc::{DrdynvcClient, DvcClientProcessor, DvcMessage, DvcProcessor};
 use ironrdp_pdu::PduResult;
-use ironrdp_rdptwain::TwainClient;
+use ironrdp_rdptwain::{TwainClient, TwainHandler};
 use ironrdp_rdptwain_native::{TwainRedirectionConfig, TwainResponder, create_handler};
 use tracing::{debug, warn};
 
@@ -31,13 +31,21 @@ pub(crate) fn attach(
 }
 
 /// The TWAIN client of one channel instance, which marks the instance closed for the responses still on their way.
-struct TwainChannel {
+pub(crate) struct TwainChannel {
     client: TwainClient,
     open: Arc<AtomicBool>,
 }
 
 impl TwainChannel {
     fn new(config: &TwainRedirectionConfig, input_sender: RdpInputSender) -> Self {
+        Self::with_handler(input_sender, |responder| create_handler(config, responder))
+    }
+
+    /// Creates the channel with the handler `make_handler` builds around the responder of this instance.
+    pub(crate) fn with_handler(
+        input_sender: RdpInputSender,
+        make_handler: impl FnOnce(TwainResponder) -> Box<dyn TwainHandler>,
+    ) -> Self {
         let open = Arc::new(AtomicBool::new(true));
         let instance = Arc::clone(&open);
         let responder: TwainResponder = Arc::new(move |channel_id, response| {
@@ -65,7 +73,7 @@ impl TwainChannel {
             }
         });
         Self {
-            client: TwainClient::new(create_handler(config, responder)),
+            client: TwainClient::new(make_handler(responder)),
             open,
         }
     }
@@ -105,37 +113,5 @@ impl DvcClientProcessor for TwainChannel {}
 impl Drop for TwainChannel {
     fn drop(&mut self) {
         self.mark_closed();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // oracle: regression a deferred response queued before its channel closed must not reach a later instance that
-    // reuses the channel ID (#2766 review)
-    #[test]
-    fn responses_of_a_closed_instance_are_dropped() {
-        let (input_sender, _input, _ordered, _, _) = RdpInputSender::channel_with_close_signal(1);
-        let mut channel = TwainChannel::new(&TwainRedirectionConfig::default(), input_sender);
-        let sent = DvcInstanceMessages::new(7, Vec::new(), Arc::clone(&channel.open));
-        let queued = DvcInstanceMessages::new(7, Vec::new(), Arc::clone(&channel.open));
-        assert!(sent.into_open().is_some());
-
-        channel.close(7);
-
-        assert!(queued.into_open().is_none());
-    }
-
-    // oracle: regression a processor dropped without a close marks its instance closed too (#2766 review)
-    #[test]
-    fn dropping_an_instance_without_close_marks_it_closed() {
-        let (input_sender, _input, _ordered, _, _) = RdpInputSender::channel_with_close_signal(1);
-        let channel = TwainChannel::new(&TwainRedirectionConfig::default(), input_sender);
-        let queued = DvcInstanceMessages::new(7, Vec::new(), Arc::clone(&channel.open));
-
-        drop(channel);
-
-        assert!(queued.into_open().is_none());
     }
 }

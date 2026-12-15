@@ -728,6 +728,14 @@ impl DvcInstanceMessages {
             .load(Ordering::Acquire)
             .then_some((self.channel_id, self.messages))
     }
+
+    /// Returns what the session sends for these messages: the channel ID and the messages, or `None` once the
+    /// instance has closed.
+    #[cfg(feature = "__test")]
+    #[doc(hidden)]
+    pub fn __test_into_open(self) -> Option<(u32, Vec<SvcMessage>)> {
+        self.into_open()
+    }
 }
 
 #[derive(Debug)]
@@ -7096,6 +7104,17 @@ fn test_build_connector(
 pub(crate) fn __test_ordered_input_channel() -> (RdpInputSender, mpsc::UnboundedReceiver<RdpInputEvent>) {
     let (sender, _, ordered, _, _) = RdpInputSender::channel_with_close_signal(1);
     (sender, ordered)
+}
+
+#[cfg(all(feature = "__test", feature = "twain"))]
+pub(crate) fn __test_twain_channel(
+    make_handler: impl FnOnce(ironrdp_rdptwain_native::TwainResponder) -> Box<dyn ironrdp_rdptwain::TwainHandler>,
+) -> (Box<dyn ironrdp_dvc::DvcProcessor>, mpsc::Receiver<RdpInputEvent>) {
+    let (sender, input, _, _, _) = RdpInputSender::channel_with_close_signal(8);
+    (
+        Box::new(crate::twain::TwainChannel::with_handler(sender, make_handler)),
+        input,
+    )
 }
 
 #[cfg(all(feature = "__test", feature = "remote-assistance"))]

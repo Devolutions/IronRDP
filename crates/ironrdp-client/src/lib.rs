@@ -166,6 +166,19 @@ pub fn __test_ordered_input_channel() -> (
     rdp::__test_ordered_input_channel()
 }
 
+/// Creates the processor of one TWAIN channel instance with the handler `make_handler` builds around its responder,
+/// and returns it with the receiver of the input events the responder queues for the session.
+#[cfg(all(feature = "__test", feature = "twain"))]
+#[doc(hidden)]
+pub fn __test_twain_channel(
+    make_handler: impl FnOnce(ironrdp_rdptwain_native::TwainResponder) -> Box<dyn ironrdp_rdptwain::TwainHandler>,
+) -> (
+    Box<dyn ironrdp_dvc::DvcProcessor>,
+    tokio::sync::mpsc::Receiver<rdp::RdpInputEvent>,
+) {
+    rdp::__test_twain_channel(make_handler)
+}
+
 /// Opens the TCP connection to a Remote Assistance novice as the client does, racing `addresses`.
 #[cfg(all(feature = "__test", feature = "remote-assistance"))]
 #[doc(hidden)]

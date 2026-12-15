@@ -142,6 +142,17 @@ impl GlobalMemory {
         (handle != 0).then(|| Self(HGLOBAL(core::ptr::with_exposed_provenance_mut(handle))))
     }
 
+    /// Reads up to `limit` bytes of the container a data source returned as `handle`.
+    ///
+    /// A source either fills the container the client `supplied` or returns one of its own: the client keeps owning
+    /// the first, and takes and frees the second.
+    fn read_returned(handle: usize, supplied: Option<&Self>, limit: usize) -> Option<Vec<u8>> {
+        match supplied {
+            Some(supplied) if supplied.handle() == handle => Some(supplied.read(limit)),
+            _ => Self::adopt(handle).map(|returned| returned.read(limit)),
+        }
+    }
+
     fn handle(&self) -> usize {
         self.0.0.expose_provenance()
     }
@@ -340,7 +351,7 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         if let Some(mut source) = self.source.take() {
-            let mut interface = DataBuffer::zeroed(2 + 2 + POINTER_SIZE);
+            let mut interface = DataBuffer::zeroed(2 /* ShowUI */ + 2 /* ModalUI */ + POINTER_SIZE /* hParent */);
             let source_ptr = source.as_ptr();
             self.entry(
                 source_ptr,
@@ -459,6 +470,13 @@ impl Dsm {
                         "Remote TWAIN application opens the scanner"
                     );
                 }
+                // UNTESTED: a second MSG_OPENDS fails without reaching DSM_Entry; no test loads a data source manager.
+                if session.source.is_some() {
+                    // The client tracks one open source; opening another would leave the first open until the
+                    // session ends.
+                    warn!("Refusing to open a TWAIN source while one is open");
+                    return Some(zeroed(TWRC_FAILURE));
+                }
                 let mut source = session.selected.clone()?;
                 let return_code = session.entry(
                     core::ptr::null_mut(),
@@ -500,8 +518,7 @@ impl Dsm {
             Some(bytes) => Some(GlobalMemory::from_bytes(&bytes)?),
             None => None,
         };
-        // TW_CAPABILITY: Cap, ConType, hContainer.
-        let mut data = DataBuffer::zeroed(2 + 2 + POINTER_SIZE);
+        let mut data = DataBuffer::zeroed(2 /* Cap */ + 2 /* ConType */ + POINTER_SIZE /* hContainer */);
         data.bytes_mut()[..2].copy_from_slice(&capability.cap.to_le_bytes());
         data.bytes_mut()[2..4].copy_from_slice(&capability.container.con_type().to_le_bytes());
         data.write_pointer(4, container.as_ref().map_or(0, GlobalMemory::handle));
@@ -519,12 +536,7 @@ impl Dsm {
         let cap = u16::from_le_bytes([bytes[0], bytes[1]]);
         let con_type = u16::from_le_bytes([bytes[2], bytes[3]]);
         let handle = data.read_pointer(4);
-        // The source either fills the container the client passed or returns one of its own, which the client frees.
-        let returned = if container.as_ref().is_some_and(|container| container.handle() == handle) {
-            container.as_ref().map(|container| container.read(usize::MAX))
-        } else {
-            GlobalMemory::adopt(handle).map(|returned| returned.read(usize::MAX))
-        };
+        let returned = GlobalMemory::read_returned(handle, container.as_ref(), usize::MAX);
         Some(TwainResponse {
             return_code,
             body: ResponseBody::Capability(capability_from_native(cap, con_type, returned.as_deref())),
@@ -538,7 +550,7 @@ impl Dsm {
         let stop = Arc::clone(&self.stop);
         let session = self.session()?;
         // TW_USERINTERFACE: ShowUI, ModalUI, hParent; the client's own window parents the source's dialogs.
-        let mut data = DataBuffer::zeroed(2 + 2 + POINTER_SIZE);
+        let mut data = DataBuffer::zeroed(2 /* ShowUI */ + 2 /* ModalUI */ + POINTER_SIZE /* hParent */);
         data.bytes_mut()[..2].copy_from_slice(&show_ui.to_le_bytes());
         data.bytes_mut()[2..4].copy_from_slice(&modal_ui.to_le_bytes());
         data.write_pointer(4, session.window.handle().0.expose_provenance());
@@ -580,8 +592,7 @@ impl Dsm {
         } else {
             None
         };
-        // TW_CUSTOMDSDATA: InfoLength, hData.
-        let mut data = DataBuffer::zeroed(4 + POINTER_SIZE);
+        let mut data = DataBuffer::zeroed(4 /* InfoLength */ + POINTER_SIZE /* hData */);
         data.bytes_mut()[..4].copy_from_slice(&u32::try_from(bytes.len()).ok()?.to_le_bytes());
         data.write_pointer(4, supplied.as_ref().map_or(0, GlobalMemory::handle));
         let session = self.session()?;
@@ -595,11 +606,7 @@ impl Dsm {
         );
         let info_length = usize::try_from(u32::from_le_bytes(data.bytes()[..4].try_into().ok()?)).ok()?;
         let handle = data.read_pointer(4);
-        let returned = if supplied.as_ref().is_some_and(|supplied| supplied.handle() == handle) {
-            supplied.as_ref().map(|supplied| supplied.read(info_length))
-        } else {
-            GlobalMemory::adopt(handle).map(|returned| returned.read(info_length))
-        };
+        let returned = GlobalMemory::read_returned(handle, supplied.as_ref(), info_length);
         Some(TwainResponse {
             return_code,
             body: ResponseBody::CustomDsData(returned.unwrap_or_default()),
@@ -661,7 +668,7 @@ impl Dsm {
         // TW_IMAGEMEMXFER: the fields of the wire structure up to Memory.Length, then Memory.TheMem.
         let wire = request_body(request);
         let fields = wire.len();
-        let mut data = DataBuffer::zeroed(fields + POINTER_SIZE);
+        let mut data = DataBuffer::zeroed(fields + POINTER_SIZE /* Memory.TheMem */);
         data.bytes_mut()[..fields].copy_from_slice(&wire);
         let flags_offset = fields - 8 /* Memory.Flags, Memory.Length */;
         data.bytes_mut()[flags_offset..flags_offset + 4].copy_from_slice(&TWMF_APPOWNS_POINTER.to_le_bytes());
@@ -750,10 +757,13 @@ impl Backend for Dsm {
             Operation::Identity => self.identity(&request),
             Operation::Capability => self.capability(&request),
             Operation::UserInterface => self.user_interface(&request),
-            Operation::SetupMemXfer => self.plain(&request, 4 + 4 + 4),
-            Operation::Status => self.plain(&request, 2 + 2),
-            Operation::PendingXfers => self.plain(&request, 2 + 4),
-            Operation::XferGroup => self.plain(&request, 4),
+            Operation::SetupMemXfer => self.plain(
+                &request,
+                4 /* MinBufSize */ + 4 /* MaxBufSize */ + 4, /* Preferred */
+            ),
+            Operation::Status => self.plain(&request, 2 /* ConditionCode */ + 2 /* Data */),
+            Operation::PendingXfers => self.plain(&request, 2 /* Count */ + 4 /* EOJ */),
+            Operation::XferGroup => self.plain(&request, 4 /* DG */),
             Operation::CustomDsData => self.custom_data(&request),
             Operation::ImageInfo => self.image_info(&request),
             Operation::ImageNativeXfer => self.native_transfer(&request),

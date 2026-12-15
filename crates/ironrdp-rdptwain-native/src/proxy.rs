@@ -35,7 +35,6 @@ const MAX_RESPONSE_SIZE: usize = 256 * 1024 * 1024;
 pub(crate) struct Proxy {
     path: PathBuf,
     attachment: Option<Attachment>,
-    child: Option<std::process::Child>,
     /// Interrupts the wait for the pipe and pending pipe I/O when the channel closes.
     stop: Arc<StopSignal>,
 }
@@ -45,7 +44,6 @@ impl Proxy {
         Self {
             path,
             attachment: None,
-            child: None,
             stop,
         }
     }
@@ -61,15 +59,14 @@ impl Proxy {
             // UNTESTED: the command line and the attach exchange follow the reverse-engineered proxy; check against a
             // new Windows App release when changing them.
             info!(path = %self.path.display(), "Starting the TWAIN proxy");
-            match std::process::Command::new(&self.path)
+            // The proxy outlives the channel, as Windows App leaves it: it serves the other clients of this session,
+            // and detaches this process when it exits.
+            if let Err(error) = std::process::Command::new(&self.path)
                 .arg(std::process::id().to_string())
                 .spawn()
             {
-                Ok(child) => self.child = Some(child),
-                Err(error) => {
-                    warn!(%error, "Failed to start the TWAIN proxy");
-                    return None;
-                }
+                warn!(%error, "Failed to start the TWAIN proxy");
+                return None;
             }
             if !wait_for_pipe(&pipe, START_TIMEOUT, &self.stop) {
                 warn!("The TWAIN proxy did not create its pipe");
@@ -112,14 +109,6 @@ impl Backend for Proxy {
                 failure
             }
         }
-    }
-}
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        // The proxy watches the attached process and detaches it when it exits; a proxy started here stays up for
-        // other sessions, as Windows App leaves it.
-        self.child.take();
     }
 }
 
@@ -183,7 +172,7 @@ fn exchange(pipe: &str, request: &[u8], stop: &StopSignal) -> Option<Vec<u8>> {
     let mode = PIPE_READMODE_MESSAGE;
     // SAFETY: The handle is an open pipe client and `mode` outlives the call.
     unsafe { SetNamedPipeHandleState(handle.0, Some(&mode), None, None) }.ok()?;
-    // SAFETY: an unnamed manual-reset event with default security, initially not set.
+    // SAFETY: An unnamed manual-reset event with default security, initially not set.
     let io_event = PipeHandle(unsafe { CreateEventW(None, true, false, None) }.ok()?);
 
     // SAFETY: `request` outlives `overlapped_io`, which returns only once the write completed or was cancelled.
@@ -239,21 +228,21 @@ fn overlapped_io(
         }
     };
     if pending {
-        // SAFETY: both handles stay open for the call.
+        // SAFETY: Both handles stay open for the call.
         let signaled = unsafe { WaitForMultipleObjects(&[io_event.0, stop.event()], false, INFINITE) };
         if signaled != WAIT_OBJECT_0 {
             debug!("Cancelling a pending TWAIN proxy exchange");
             let mut transferred = 0u32;
             // SAFETY: `overlapped` describes the operation started on `pipe`.
             let _ = unsafe { CancelIoEx(pipe.0, Some(&raw const overlapped)) };
-            // SAFETY: waiting for the cancelled operation keeps its buffer and `overlapped` alive until the system is
+            // SAFETY: Waiting for the cancelled operation keeps its buffer and `overlapped` alive until the system is
             // done with them.
             let _ = unsafe { GetOverlappedResult(pipe.0, &raw const overlapped, &raw mut transferred, true) };
             return None;
         }
     }
     let mut transferred = 0u32;
-    // SAFETY: the operation on `pipe` has completed, and `overlapped` and `transferred` outlive the call.
+    // SAFETY: The operation on `pipe` has completed, and `overlapped` and `transferred` outlive the call.
     match unsafe { GetOverlappedResult(pipe.0, &raw const overlapped, &raw mut transferred, false) } {
         Ok(()) => Some((transferred, false)),
         Err(error) if error.code() == ERROR_MORE_DATA.to_hresult() => Some((transferred, true)),

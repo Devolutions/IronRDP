@@ -104,11 +104,9 @@ impl Operation {
         Self::ALL.into_iter().find(|operation| operation.request_code() == code)
     }
 
-    /// Returns the operation of a response code.
-    pub fn from_response_code(code: u16) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|operation| operation.response_code() == code)
+    /// Returns the operation of a response code, which is the request code plus one.
+    pub(crate) fn from_response_code(code: u16) -> Option<Self> {
+        Self::from_request_code(code.wrapping_sub(1))
     }
 
     /// Code of the request frame.
@@ -621,7 +619,8 @@ pub struct ImageInfo {
 }
 
 impl ImageInfo {
-    const SIZE: usize = Fix32::SIZE /* XResolution */
+    /// Size of `TW_IMAGEINFO`.
+    pub const SIZE: usize = Fix32::SIZE /* XResolution */
         + Fix32::SIZE /* YResolution */
         + 4 /* ImageWidth */
         + 4 /* ImageLength */

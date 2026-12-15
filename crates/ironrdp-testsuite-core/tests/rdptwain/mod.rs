@@ -293,6 +293,47 @@ fn malformed_or_unknown_request_is_dropped(#[case] pdu: Vec<u8>) {
     assert!(requests.lock().unwrap().is_empty());
 }
 
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdptwain/PROTOCOL.md §Header (the response operation is the request operation plus one) and §Bodies (a failure carries zeroed data)
+#[test]
+fn a_handler_response_for_another_operation_becomes_a_failure_for_the_request() {
+    let (mut client, _) = started_client(Box::new(|_| Some(TwainResponse::failure(Operation::Capability))));
+    let status_request = [
+        0x09, 0x00, // operation: status request
+        0x00, 0x00, // msg
+        0x08, 0x00, 0x00, 0x00, // frameLength
+    ];
+
+    let replies = process(&mut client, &twain_message(&status_request));
+
+    assert_eq!(
+        replies,
+        [twain_message(&[
+            0x0A, 0x00, // operation: status response
+            0x01, 0x00, // TWRC_FAILURE
+            0x0C, 0x00, 0x00, 0x00, // frameLength
+            0x00, 0x00, // ConditionCode
+            0x00, 0x00, // Data
+        ])]
+    );
+}
+
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdptwain/PROTOCOL.md §Channel PDUs (the client traces and ignores any PDU type other than server ready and TWAIN message)
+#[test]
+fn a_client_ready_pdu_from_the_server_is_ignored() {
+    let (mut client, requests) = started_client(Box::new(|_| panic!("the handler must not run")));
+    let client_ready = [
+        0x02, 0x00, // CLIENT_READY
+        0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // pduLength
+        0x00, 0x00, 0x01, 0x00, // protocolVersion
+        0x00, 0x00, 0x00, 0x00, // protocolFlags
+    ];
+
+    let replies = process(&mut client, &client_ready);
+
+    assert!(replies.is_empty());
+    assert!(requests.lock().unwrap().is_empty());
+}
+
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdptwain/PROTOCOL.md §Image info, which sends BitsPerPixel before BitsPerSample
 #[test]
 fn image_info_response_sends_bits_per_pixel_before_bits_per_sample() {

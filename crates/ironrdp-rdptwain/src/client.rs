@@ -26,7 +26,8 @@ pub trait TwainHandler: Send {
     /// Return the response to send it right away, or `None` to send nothing now.
     /// Requests such as `MSG_ENABLEDS` wait for the user, so an implementation that must not block the session loop
     /// returns `None` and later sends the response it builds with [`encode_response`].
-    /// The server forwards one request at a time and waits for its response.
+    /// A server normally forwards one request at a time and waits for its response, but the channel does not enforce
+    /// it; an implementation that queues requests bounds the queue.
     fn handle_request(&mut self, channel_id: u32, request: TwainRequest) -> Option<TwainResponse>;
 }
 
@@ -92,7 +93,6 @@ impl TwainClient {
 
         debug!(?operation, msg, "TWAIN request");
         let response = self.handler.handle_request(channel_id, request)?;
-        // UNTESTED: a handler response for another operation is replaced with a failure for the requested one.
         if response.operation() != operation {
             warn!(
                 ?operation,
@@ -139,7 +139,6 @@ impl DvcProcessor for TwainClient {
                 }
                 None => Ok(Vec::new()),
             },
-            // UNTESTED: a ClientReady PDU sent by the server is ignored without a reply.
             TwainChannelPdu::ClientReady { .. } => {
                 warn!("Ignoring a client-originated TWAIN channel PDU received from the server");
                 Ok(Vec::new())

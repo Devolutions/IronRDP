@@ -35,14 +35,14 @@ pub(crate) struct StopSignal {
     event: HANDLE,
 }
 
-// SAFETY: an event handle may be used and closed from any thread; `event` is only waited on and set.
+// SAFETY: An event handle may be used and closed from any thread; `event` is only waited on and set.
 unsafe impl Send for StopSignal {}
-// SAFETY: as above; `requested` is atomic.
+// SAFETY: As above; `requested` is atomic.
 unsafe impl Sync for StopSignal {}
 
 impl StopSignal {
     fn new() -> windows::core::Result<Self> {
-        // SAFETY: an unnamed manual-reset event with default security, initially not set.
+        // SAFETY: An unnamed manual-reset event with default security, initially not set.
         let event = unsafe { CreateEventW(None, true, false, None) }?;
         Ok(Self {
             requested: AtomicBool::new(false),
@@ -71,7 +71,7 @@ impl StopSignal {
 
 impl Drop for StopSignal {
     fn drop(&mut self) {
-        // SAFETY: the handle is owned and closed once.
+        // SAFETY: The handle is owned and closed once.
         let _ = unsafe { CloseHandle(self.event) };
     }
 }

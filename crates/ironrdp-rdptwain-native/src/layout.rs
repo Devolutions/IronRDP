@@ -8,24 +8,15 @@
 
 use ironrdp_core::{decode, encode_vec};
 use ironrdp_rdptwain::twain::{
-    Capability, Container, FRAME_HEADER_SIZE, Operation, RequestBody, TWON_ARRAY, TWON_ENUMERATION, TWON_ONEVALUE,
-    TWON_RANGE, TwainRequest, TwainResponse, item_size,
+    Capability, Container, FRAME_HEADER_SIZE, ImageInfo, Operation, RequestBody, TWON_ARRAY, TWON_ENUMERATION,
+    TWON_ONEVALUE, TWON_RANGE, TwainRequest, TwainResponse, item_size,
 };
 
-/// Size of `TW_IMAGEINFO`.
-pub const IMAGE_INFO_SIZE: usize = 4 /* XResolution */
-    + 4 /* YResolution */
-    + 4 /* ImageWidth */
-    + 4 /* ImageLength */
-    + 2 /* SamplesPerPixel */
-    + 8 * 2 /* BitsPerSample */
-    + 2 /* BitsPerPixel */
-    + 2 /* Planar */
-    + 2 /* PixelType */
-    + 2 /* Compression */;
+/// Size of `TW_IMAGEINFO`, the same in memory and on the wire.
+pub const IMAGE_INFO_SIZE: usize = ImageInfo::SIZE;
 
 /// Offset of `SamplesPerPixel` in `TW_IMAGEINFO`, after the resolutions and the image size.
-const SAMPLES_PER_PIXEL_OFFSET: usize = 4 + 4 + 4 + 4;
+const SAMPLES_PER_PIXEL_OFFSET: usize = 4 /* XResolution */ + 4 /* YResolution */ + 4 /* ImageWidth */ + 4 /* ImageLength */;
 /// Size of the fixed part of `TW_ONEVALUE`: `ItemType` and a 32-bit `Item` slot.
 const ONE_VALUE_SLOT: usize = 4 /* Item */;
 
@@ -124,8 +115,14 @@ pub fn capability_from_native(cap: u16, con_type: u16, native: Option<&[u8]>) ->
                 None => return failure,
             }
         }
-        // ItemType, then MinValue, MaxValue, StepSize, DefaultValue, and CurrentValue.
-        TWON_RANGE => 2 + 5 * 4,
+        TWON_RANGE => {
+            2 /* ItemType */
+                + 4 /* MinValue */
+                + 4 /* MaxValue */
+                + 4 /* StepSize */
+                + 4 /* DefaultValue */
+                + 4 /* CurrentValue */
+        }
         _ => 0,
     };
     let Some(container) = native.get(..container_size) else {

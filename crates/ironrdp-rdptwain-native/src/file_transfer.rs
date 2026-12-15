@@ -67,6 +67,7 @@ impl FileTransfer {
     }
 
     /// Returns the file set up by the last `MSG_SET`, if any.
+    #[cfg(feature = "__test")]
     pub fn file(&self) -> Option<&Path> {
         self.file.as_deref()
     }
@@ -76,6 +77,13 @@ impl FileTransfer {
     /// `transfer` runs the transfer on the data source and returns its return code; it runs only for a request without
     /// an offset, or with offset 0 before the file is served.
     pub fn request(&mut self, offset: Option<u32>, transfer: impl FnOnce() -> u16) -> TwainResponse {
+        let mut transfer = Some(transfer);
+        self.request_impl(offset, &mut || {
+            transfer.take().map_or(TWRC_FAILURE, |transfer| transfer())
+        })
+    }
+
+    fn request_impl(&mut self, offset: Option<u32>, transfer: &mut dyn FnMut() -> u16) -> TwainResponse {
         let Some(file) = self.file.clone() else {
             return TwainResponse::failure(Operation::ImageFileXfer);
         };

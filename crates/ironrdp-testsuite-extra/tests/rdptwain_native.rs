@@ -426,3 +426,65 @@ fn pending_requests_stop_at_the_byte_bound() {
     pending.release(MAX_PENDING_BYTES - 1);
     assert!(pending.try_admit(MAX_PENDING_BYTES - 1));
 }
+
+// oracle: mutant the worker admits a request past MAX_PENDING_REQUESTS while its backend is busy, or never gives back the requests it ran
+#[cfg(windows)]
+#[test]
+fn the_worker_refuses_requests_past_the_bound_until_its_backend_catches_up() {
+    use core::time::Duration;
+    use std::sync::{Arc, mpsc};
+
+    use ironrdp_rdptwain::twain::{RequestBody, TWRC_SUCCESS, TwainRequest};
+
+    const CHANNEL_ID: u32 = 7;
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    let status = || TwainRequest {
+        msg: 1, // MSG_GET
+        body: RequestBody::Status,
+    };
+    let success = TwainResponse {
+        return_code: TWRC_SUCCESS,
+        body: ResponseBody::empty(Operation::Status),
+    };
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (responses_tx, responses_rx) = mpsc::channel();
+    let backend_response = success.clone();
+    let mut handler = ironrdp_rdptwain_native::__test_worker_handler(
+        Arc::new(move |channel_id, response| {
+            let _ = responses_tx.send((channel_id, response));
+        }),
+        move |_| {
+            let _ = started_tx.send(());
+            // Blocks until the test drops the sender, as a data source showing its user interface does.
+            let _ = release_rx.recv();
+            Some(backend_response.clone())
+        },
+    );
+
+    assert_eq!(handler.handle_request(CHANNEL_ID, status()), None);
+    started_rx
+        .recv_timeout(TIMEOUT)
+        .expect("the backend runs the first request");
+    for _ in 0..MAX_PENDING_REQUESTS {
+        assert_eq!(handler.handle_request(CHANNEL_ID, status()), None);
+    }
+    assert_eq!(
+        handler.handle_request(CHANNEL_ID, status()),
+        Some(TwainResponse::failure(Operation::Status))
+    );
+
+    drop(release_tx);
+    for _ in 0..=MAX_PENDING_REQUESTS {
+        let response = responses_rx
+            .recv_timeout(TIMEOUT)
+            .expect("a queued request is answered");
+        assert_eq!(response, (CHANNEL_ID, success.clone()));
+    }
+    assert_eq!(handler.handle_request(CHANNEL_ID, status()), None);
+    let response = responses_rx
+        .recv_timeout(TIMEOUT)
+        .expect("a request after the queue drained is answered");
+    assert_eq!(response, (CHANNEL_ID, success));
+}

@@ -55,7 +55,7 @@ pub(crate) fn encode(value: &OsStr) -> Option<Vec<u8>> {
             Some(&raw mut used_default),
         )
     };
-    let len = usize::try_from(len).ok().filter(|&len| len > 0)?;
+    let len = usize::try_from(len).ok().filter(|&len| 0 < len)?;
     if used_default.as_bool() {
         return None;
     }
@@ -71,7 +71,7 @@ pub(crate) fn encode(value: &OsStr) -> Option<Vec<u8>> {
             Some(&raw mut used_default),
         )
     };
-    let written = usize::try_from(written).ok().filter(|&written| written > 0)?;
+    let written = usize::try_from(written).ok().filter(|&written| 0 < written)?;
     if used_default.as_bool() {
         return None;
     }

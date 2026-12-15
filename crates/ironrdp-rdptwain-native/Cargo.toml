@@ -16,6 +16,10 @@ categories.workspace = true
 doctest = false
 test = false
 
+[features]
+# Exposes the platform-independent internals to the test suite; not a public API.
+__test = []
+
 [dependencies]
 ironrdp-core = { version = "0.3.1", path = "../ironrdp-core", features = ["alloc"] }
 ironrdp-rdptwain = { version = "0.1.0", path = "../ironrdp-rdptwain" } # public
@@ -25,7 +29,6 @@ tracing = { version = "0.1", features = ["log"] }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Globalization",
-    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
