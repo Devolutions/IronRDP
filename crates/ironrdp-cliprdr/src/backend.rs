@@ -127,7 +127,15 @@ pub trait CliprdrBackend: AsAny + core::fmt::Debug + Send {
     ///
     /// The channel delivers at most the first 1024 entries of a remote offer.
     /// It stops before the first name longer than 1024 UTF-16 code units or ANSI bytes, excluding the terminator.
+    /// An empty slice can mean that no entry of a nonempty offer could be decoded within the receive limits.
     fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]);
+
+    /// Processes a remote format list with no entries on the wire.
+    ///
+    /// By default, this is delivered as an empty slice to [`Self::on_remote_copy`].
+    fn on_remote_empty_copy(&mut self) {
+        self.on_remote_copy(&[]);
+    }
 
     /// Processes remote's request to send format data.
     ///

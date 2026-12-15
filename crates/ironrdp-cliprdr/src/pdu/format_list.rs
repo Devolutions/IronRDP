@@ -329,6 +329,10 @@ impl FormatList<'_> {
         self.decode_formats(use_long_format, usize::MAX, usize::MAX)
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.encoded_formats.is_empty()
+    }
+
     /// Takes a prefix of a remote offer, stopping before the first entry that exceeds either receive limit.
     pub(crate) fn received_formats(&self, use_long_format: bool) -> PduResult<Vec<ClipboardFormat>> {
         const MAX_FORMAT_COUNT: usize = 1024;
