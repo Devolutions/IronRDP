@@ -1,0 +1,285 @@
+//! Windows Remote Assistance with the client as the expert.
+
+use ironrdp::session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
+use ironrdp_assistance::encomsp::client::EncomspClient;
+use ironrdp_assistance::encomsp::pdu::{
+    ChangeParticipantControlLevelPdu, ChangeParticipantControlLevelResponsePdu, ControlLevelFlags, EncomspOrder,
+    OrderBatch, ParticipantCreatedPdu, ParticipantFlags, UnicodeString,
+};
+use ironrdp_assistance::remdesk::RemdeskClient;
+use ironrdp_client::assistance::{RemoteAssistance, RemoteAssistanceEvent};
+use ironrdp_client::config::{Config, ConfigBuilder, Destination};
+use ironrdp_client::output_channel::{OutputEventReceiver, OutputEventSender, output_channel};
+use ironrdp_client::rdp::{RdpInputEvent, RdpOutputEvent};
+use ironrdp_client::{__test_build_connector, __test_ordered_input_channel, __test_remote_assistance_control};
+use ironrdp_connector::Credentials;
+use ironrdp_core::encode_vec;
+use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
+use ironrdp_svc::{StaticChannelSet, SvcProcessor as _};
+use rstest::rstest;
+use tokio::sync::watch;
+
+/// A first-type invitation from FreeRDP's `TestCommonAssistance.c`.
+const INVITATION: &str = concat!(
+    "<?xml version=\"1.0\" encoding=\"Unicode\" ?><UPLOADINFO TYPE=\"Escalated\"><UPLOADDATA USERNAME=\"A",
+    "dministrator\" RCTICKET=\"65538,1,10.0.3.105:3389;winxpsp3.contoso3.com:3389,*,rb+v0oPmEISmi8N2zK/vu",
+    "hgul/ABqlDt6wW0VxMyxK8=,*,*,IuaRySSbPDNna4+2mKcsKxsbJFI=\"RCTICKETENCRYPTED=\"1\" DtStart=\"13149057",
+    "41\" DtLength=\"180\" PassStub=\"RT=0PvIndan52*\" L=\"0\" /></UPLOADINFO>",
+);
+
+/// The help session ID (`RASessionID`) of [`INVITATION`].
+const SESSION_ID: &str = "rb+v0oPmEISmi8N2zK/vuhgul/ABqlDt6wW0VxMyxK8=";
+
+fn assistance() -> RemoteAssistance {
+    RemoteAssistance::from_invitation_file(INVITATION.as_bytes(), "password").expect("usable invitation")
+}
+
+fn builder() -> ConfigBuilder {
+    ConfigBuilder::new()
+        .with_client_build(1)
+        .with_client_dir(r"C:\")
+        .with_platform(MajorPlatformType::WINDOWS)
+        .with_client_name("client")
+        .with_certificate_validation(ironrdp_tls::CertificateValidation::Strict)
+}
+
+fn config(assistance: Option<RemoteAssistance>) -> Config {
+    let builder = builder()
+        .with_destination(Destination::from_parts("novice.invalid", 3389))
+        .with_username("expert")
+        .with_password("secret");
+    match assistance {
+        Some(assistance) => builder.with_remote_assistance(assistance),
+        None => builder,
+    }
+    .build()
+    .expect("supported Remote Assistance test configuration")
+}
+
+async fn next_deferred_event(sender: &OutputEventSender, receiver: &mut OutputEventReceiver) -> Option<RdpOutputEvent> {
+    let (_close_sender, mut close_receiver) = watch::channel(false);
+    assert!(
+        sender
+            .__test_send_deferred(&mut close_receiver)
+            .await
+            .expect("output channel is open")
+    );
+    receiver.recv().await
+}
+
+fn participant_orders(flags: ParticipantFlags) -> Vec<u8> {
+    let order = EncomspOrder::ParticipantCreated(ParticipantCreatedPdu {
+        participant_id: 7,
+        group_id: 0,
+        flags: flags | ParticipantFlags::IS_PARTICIPANT,
+        friendly_name: UnicodeString::new("expert".to_owned()).expect("short name"),
+    });
+    encode_vec(&OrderBatch { orders: vec![order] }).expect("encode orders")
+}
+
+// oracle: reference FreeRDP/FreeRDP@16a7c2ec2fd0 libfreerdp/common/assistance.c
+// freerdp_assistance_populate_settings_from_assistance_file (the first address and port, the novice's user name),
+// client/common/cmdline.c (NLA off in Remote Assistance mode) and libfreerdp/core/info.c rdp_write_info_packet
+// (password "*", alternate shell "*" when the invitation has a PassStub, the help session ID as working directory).
+#[test]
+fn the_connection_answers_the_invitation() {
+    let config = config(Some(assistance()));
+
+    assert_eq!(config.destination().name(), "10.0.3.105");
+    assert_eq!(config.destination().port(), 3389);
+    let connector = config.connector();
+    assert!(!connector.enable_credssp);
+    let Credentials::UsernamePassword { username, password } = &connector.credentials else {
+        panic!("Remote Assistance logs on with a user name and password");
+    };
+    assert_eq!(username, "Administrator");
+    assert_eq!(password, "*");
+    assert_eq!(connector.alternate_shell, "*");
+    assert_eq!(connector.work_dir, SESSION_ID);
+}
+
+// oracle: spec MS-RAI 2.2.1 "Connection String 1" (every address the novice lists) and reference
+// FreeRDP/FreeRDP@16a7c2ec2fd0 libfreerdp/core/tcp.c, which connects to all of them in Remote Assistance mode.
+#[test]
+fn every_address_of_the_invitation_is_kept() {
+    let assistance = assistance();
+    let addresses: Vec<_> = assistance
+        .addresses()
+        .iter()
+        .map(|address| (address.host.as_str(), address.port))
+        .collect();
+
+    assert_eq!(addresses, [("10.0.3.105", 3389), ("winxpsp3.contoso3.com", 3389)]);
+}
+
+// oracle: spec MS-RA 2.1 "Transport" (the remdesk static virtual channel) and MS-RDPEMC 2.1 "Transport" (the encomsp
+// static virtual channel), registered only for a Remote Assistance connection.
+#[rstest]
+#[case::remote_assistance(Some(assistance()), true)]
+#[case::other_connection(None, false)]
+fn connector_registers_the_assistance_channels_only_for_remote_assistance(
+    #[case] assistance: Option<RemoteAssistance>,
+    #[case] registered: bool,
+) {
+    let mut connector = __test_build_connector(&config(assistance), None).expect("build connector");
+
+    assert_eq!(
+        connector.get_static_channel_processor::<RemdeskClient>().is_some(),
+        registered
+    );
+    assert_eq!(
+        connector.get_static_channel_processor::<EncomspClient>().is_some(),
+        registered
+    );
+}
+
+// oracle: spec MS-RDPEMC 3.1.5.2.1 "OD_PARTICIPANT_CREATED" (the order describing this participant carries its
+// permissions) and reference FreeRDP/FreeRDP@16a7c2ec2fd0 client/common/client.c
+// client_encomsp_participant_created, which requests control once when the expert may view but not interact.
+#[tokio::test]
+async fn control_is_requested_once_when_the_novice_lets_the_expert_view() {
+    let (output_sender, mut output_receiver) = output_channel(4);
+    let (input_sender, mut ordered_events) = __test_ordered_input_channel();
+    let (_, mut encomsp) = assistance()
+        .with_request_control(true)
+        .__test_processors(&output_sender, &input_sender);
+
+    encomsp
+        .process(&participant_orders(ParticipantFlags::MAY_VIEW))
+        .expect("process orders");
+
+    assert_eq!(
+        next_event(&output_sender, &mut output_receiver).await,
+        Some(RemoteAssistanceEvent::Permissions {
+            may_view: true,
+            may_interact: false
+        })
+    );
+    assert!(matches!(
+        ordered_events.try_recv(),
+        Ok(RdpInputEvent::RemoteAssistanceControl { interact: true })
+    ));
+
+    // The novice took control back: asking again would override its choice.
+    encomsp
+        .process(&participant_orders(ParticipantFlags::MAY_VIEW))
+        .expect("process orders");
+    assert!(ordered_events.try_recv().is_err());
+}
+
+// oracle: mutant guard against requesting control the expert did not ask for, or already holds.
+#[rstest]
+#[case::not_requested(false, ParticipantFlags::MAY_VIEW)]
+#[case::already_interacting(true, ParticipantFlags::MAY_VIEW.union(ParticipantFlags::MAY_INTERACT))]
+#[tokio::test]
+async fn control_is_not_requested_unless_needed(#[case] request_control: bool, #[case] flags: ParticipantFlags) {
+    let (output_sender, _output_receiver) = output_channel(4);
+    let (input_sender, mut ordered_events) = __test_ordered_input_channel();
+    let (_, mut encomsp) = assistance()
+        .with_request_control(request_control)
+        .__test_processors(&output_sender, &input_sender);
+
+    encomsp.process(&participant_orders(flags)).expect("process orders");
+
+    assert!(ordered_events.try_recv().is_err());
+}
+
+// oracle: spec MS-RDPEMC 3.1.5.2.3 "OD_PARTICIPANT_CTRL_CHANGE_RESPONSE" (the sharing manager answers a control
+// level change request).
+#[tokio::test]
+async fn the_answer_to_a_control_request_is_reported() {
+    let (output_sender, mut output_receiver) = output_channel(4);
+    let (input_sender, _ordered_events) = __test_ordered_input_channel();
+    let (_, mut encomsp) = assistance().__test_processors(&output_sender, &input_sender);
+    let answer = EncomspOrder::ChangeParticipantControlLevelResponse(ChangeParticipantControlLevelResponsePdu {
+        flags: ControlLevelFlags::REQUEST_VIEW | ControlLevelFlags::REQUEST_INTERACT,
+        participant_id: 7,
+        reason_code: 0,
+    });
+
+    encomsp
+        .process(&encode_vec(&OrderBatch { orders: vec![answer] }).expect("encode orders"))
+        .expect("process orders");
+
+    assert_eq!(
+        next_event(&output_sender, &mut output_receiver).await,
+        Some(RemoteAssistanceEvent::ControlRequestAnswered {
+            view: true,
+            interact: true,
+            reason_code: 0
+        })
+    );
+}
+
+/// The next deferred output event, when it is a Remote Assistance event.
+async fn next_event(sender: &OutputEventSender, receiver: &mut OutputEventReceiver) -> Option<RemoteAssistanceEvent> {
+    match next_deferred_event(sender, receiver).await {
+        Some(RdpOutputEvent::RemoteAssistance(event)) => Some(event),
+        _ => None,
+    }
+}
+
+fn stage_with_encomsp() -> ActiveStage {
+    let (output_sender, _) = output_channel(1);
+    let (input_sender, _) = __test_ordered_input_channel();
+    let (_, encomsp) = assistance().__test_processors(&output_sender, &input_sender);
+    let mut channels = StaticChannelSet::new();
+    channels.insert(encomsp);
+    channels.attach_channel_id(core::any::TypeId::of::<EncomspClient>(), 1005);
+    ActiveStageBuilder {
+        static_channels: channels,
+        user_channel_id: 1002,
+        io_channel_id: 1003,
+        message_channel_id: None,
+        share_id: 1,
+        compression_type: None,
+        enable_server_pointer: false,
+        pointer_software_rendering: false,
+    }
+    .build()
+}
+
+// oracle: spec MS-RDPEMC 2.2.4.1 "OD_PARTICIPANT_CTRL_CHANGE" (REQUEST_VIEW and REQUEST_INTERACT to take control,
+// REQUEST_VIEW alone to give it back).
+// The participant ID is 0 because the sharing manager has not assigned one yet.
+#[rstest]
+#[case::take_control(true, ControlLevelFlags::REQUEST_VIEW.union(ControlLevelFlags::REQUEST_INTERACT))]
+#[case::give_control_back(false, ControlLevelFlags::REQUEST_VIEW)]
+fn a_control_request_is_sent_on_the_encomsp_channel(#[case] interact: bool, #[case] flags: ControlLevelFlags) {
+    let mut stage = stage_with_encomsp();
+    let expected = encode_vec(&ChangeParticipantControlLevelPdu {
+        flags,
+        participant_id: 0,
+    })
+    .expect("encode request");
+
+    let outputs = __test_remote_assistance_control(&mut stage, interact).expect("control request");
+
+    let [ActiveStageOutput::ResponseFrame(frame)] = outputs.as_slice() else {
+        panic!("expected one response frame, got {outputs:?}");
+    };
+    assert!(
+        frame.ends_with(&expected),
+        "the frame ends with the encoded control level change request"
+    );
+}
+
+// oracle: mutant guard against failing a session that has no encomsp channel when the embedder asks for control.
+#[test]
+fn a_control_request_without_the_encomsp_channel_is_ignored() {
+    let mut stage = ActiveStageBuilder {
+        static_channels: StaticChannelSet::new(),
+        user_channel_id: 1002,
+        io_channel_id: 1003,
+        message_channel_id: None,
+        share_id: 1,
+        compression_type: None,
+        enable_server_pointer: false,
+        pointer_software_rendering: false,
+    }
+    .build();
+
+    let outputs = __test_remote_assistance_control(&mut stage, true).expect("control request");
+
+    assert!(outputs.is_empty());
+}

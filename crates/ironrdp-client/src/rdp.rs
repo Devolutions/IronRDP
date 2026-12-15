@@ -412,6 +412,9 @@ pub enum RdpOutputEvent {
     /// A local input method places its composition and candidate windows over this area.
     #[cfg(feature = "text-input")]
     TextInputArea(Option<TextInputArea>),
+    /// A Windows Remote Assistance session made progress or changed what this expert may do.
+    #[cfg(feature = "remote-assistance")]
+    RemoteAssistance(crate::assistance::RemoteAssistanceEvent),
     Terminated(SessionResult<GracefulDisconnectReason>),
 }
 
@@ -731,6 +734,11 @@ pub enum RdpInputEvent {
     /// Sends PnP I/O replies completed off the session loop, or closes a PnP I/O channel that violated the protocol.
     #[cfg(feature = "pnp")]
     Pnp(ironrdp_rdpepnp::client::UplinkRequest),
+    /// Asks the Remote Assistance novice for control of the shared desktop (`interact`), or gives control back.
+    #[cfg(feature = "remote-assistance")]
+    RemoteAssistanceControl {
+        interact: bool,
+    },
     SendStaticChannelData {
         channel_name: ChannelName,
         data: Vec<u8>,
@@ -833,12 +841,17 @@ impl SessionStatus {
 #[derive(Clone, Debug)]
 pub struct RdpInputSender {
     input_sender: mpsc::Sender<RdpInputEvent>,
-    /// Unbounded queue for ordered protocol events that must not be dropped (clipboard, USB, PnP).
+    /// Unbounded queue for ordered protocol events that must not be dropped (clipboard, USB, PnP, Remote Assistance).
     #[cfg_attr(
-        not(any(feature = "clipboard", feature = "usb", feature = "pnp")),
+        not(any(
+            feature = "clipboard",
+            feature = "usb",
+            feature = "pnp",
+            feature = "remote-assistance"
+        )),
         expect(
             dead_code,
-            reason = "ordered events are unavailable without the clipboard, usb or pnp feature"
+            reason = "ordered events are unavailable without the clipboard, usb, pnp or remote-assistance feature"
         )
     )]
     clipboard_sender: mpsc::UnboundedSender<RdpInputEvent>,
@@ -992,6 +1005,21 @@ impl RdpInputSender {
         request: ironrdp_rdpepnp::client::UplinkRequest,
     ) -> Result<(), mpsc::error::SendError<RdpInputEvent>> {
         self.clipboard_sender.send(RdpInputEvent::Pnp(request))
+    }
+
+    /// Asks the Remote Assistance novice for control of the shared desktop (`interact`), or gives control back and
+    /// keeps viewing it.
+    ///
+    /// The novice answers with [`RemoteAssistanceEvent::ControlRequestAnswered`], and reports what this expert may
+    /// now do with [`RemoteAssistanceEvent::Permissions`].
+    /// The request is queued with the session's ordered protocol events, so it is never dropped.
+    ///
+    /// [`RemoteAssistanceEvent::ControlRequestAnswered`]: crate::assistance::RemoteAssistanceEvent::ControlRequestAnswered
+    /// [`RemoteAssistanceEvent::Permissions`]: crate::assistance::RemoteAssistanceEvent::Permissions
+    #[cfg(feature = "remote-assistance")]
+    pub fn remote_assistance_control(&self, interact: bool) -> Result<(), mpsc::error::SendError<RdpInputEvent>> {
+        self.clipboard_sender
+            .send(RdpInputEvent::RemoteAssistanceControl { interact })
     }
 
     /// Requests immediate session cancellation, bypassing the bounded input queue.
@@ -2656,14 +2684,20 @@ fn build_connector(
         all(windows, feature = "webauthn"),
         all(windows, feature = "camera"),
         feature = "usb",
-        feature = "entra-auth"
+        feature = "entra-auth",
+        feature = "remote-assistance"
     )))]
     let _ = input_sender;
     #[cfg(not(feature = "clipboard"))]
     let _ = cliprdr_factory;
     #[cfg(not(feature = "rdpdr"))]
     let _ = (rdpdr_factory, rdpdr_policy);
-    #[cfg(not(any(all(windows, feature = "vmconnect"), feature = "entra-auth", feature = "multipoint")))]
+    #[cfg(not(any(
+        all(windows, feature = "vmconnect"),
+        feature = "entra-auth",
+        feature = "multipoint",
+        feature = "remote-assistance"
+    )))]
     let _ = output_event_sender;
     #[cfg(not(any(feature = "usb", feature = "pnp")))]
     let _ = pnp_allowed;
@@ -3152,6 +3186,14 @@ fn build_connector(
         connector = connector.with_static_channel(rail_client);
     }
 
+    // Remote Assistance as the expert: the remdesk channel answers the novice, and the encomsp channel carries
+    // control requests.
+    #[cfg(feature = "remote-assistance")]
+    if let Some(assistance) = &config.remote_assistance {
+        let (remdesk, encomsp) = assistance.processors(output_event_sender, input_sender);
+        connector = connector.with_static_channel(remdesk).with_static_channel(encomsp);
+    }
+
     #[cfg(feature = "rdpdr")]
     let rdpdr_channel = build_rdpdr_channel(rdpdr_factory, &config.channels.rdpdr, rdpdr_policy)?.or_else(|| {
         config
@@ -3511,6 +3553,11 @@ async fn connect_direct(
 ///
 /// After a server redirection, the target's hosts are tried in order of preference.
 async fn tcp_connect_destination(config: &Config) -> ConnectorResult<TcpStream> {
+    #[cfg(feature = "remote-assistance")]
+    if let (None, Some(assistance)) = (&config.redirection, &config.remote_assistance) {
+        return connect_remote_assistance(assistance.addresses(), config.tcp_connect_attempt_timeout).await;
+    }
+
     let port = config.destination.port();
     let hosts = config
         .redirection
@@ -3543,6 +3590,49 @@ async fn tcp_connect_destination(config: &Config) -> ConnectorResult<TcpStream> 
         }
     }
     let error = last_error.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no redirection target host"));
+    Err(ironrdp_connector::custom_err!("TCP connect", error))
+}
+
+/// Opens the TCP connection to a Remote Assistance novice.
+///
+/// An invitation lists every address of the novice's machine, many of which the expert cannot reach, such as
+/// link-local or private addresses of another network.
+/// Like FreeRDP, the client tries them all at once and keeps the first connection that succeeds.
+#[cfg(feature = "remote-assistance")]
+async fn connect_remote_assistance(
+    addresses: &[crate::assistance::MachineAddress],
+    attempt_timeout: Option<Duration>,
+) -> ConnectorResult<TcpStream> {
+    let mut attempts = tokio::task::JoinSet::new();
+    for address in addresses {
+        // Bracket IPv6 literals so the host and port stay separable.
+        let target = if address.host.contains(':') && !address.host.starts_with('[') {
+            format!("[{}]:{}", address.host, address.port)
+        } else {
+            format!("{}:{}", address.host, address.port)
+        };
+        attempts.spawn(async move {
+            let result = connect_tcp(&target, attempt_timeout).await;
+            (target, result)
+        });
+    }
+
+    let mut last_error = None;
+    while let Some(attempt) = attempts.join_next().await {
+        match attempt {
+            Ok((target, Ok(stream))) => {
+                debug!(%target, "Connected to the Remote Assistance novice");
+                // Dropping `attempts` aborts the connections still in progress.
+                return Ok(stream);
+            }
+            Ok((target, Err(error))) => {
+                debug!(%target, %error, "Remote Assistance novice address is unreachable");
+                last_error = Some(error);
+            }
+            Err(error) => last_error = Some(io::Error::other(error)),
+        }
+    }
+    let error = last_error.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no Remote Assistance address"));
     Err(ironrdp_connector::custom_err!("TCP connect", error))
 }
 
@@ -4836,6 +4926,29 @@ fn pnp_iteration(
     })
 }
 
+/// Sends the Remote Assistance novice a control level request over the `encomsp` channel.
+///
+/// A session without the channel, such as one that is not a Remote Assistance session, ignores the request.
+#[cfg(feature = "remote-assistance")]
+fn remote_assistance_control_iteration(
+    active_stage: &mut ActiveStage,
+    interact: bool,
+) -> SessionResult<ActiveSessionIteration> {
+    let Some(encomsp) = active_stage.get_svc_processor::<ironrdp_assistance::encomsp::client::EncomspClient>() else {
+        warn!("Ignoring a Remote Assistance control request: the session has no encomsp channel");
+        return Ok(ActiveSessionIteration::outputs(Vec::new()));
+    };
+    let messages = if interact {
+        encomsp.request_control()
+    } else {
+        encomsp.release_control()
+    };
+    let frame = active_stage.process_svc_processor_messages(messages)?;
+    Ok(ActiveSessionIteration::outputs(vec![ActiveStageOutput::ResponseFrame(
+        frame,
+    )]))
+}
+
 /// Applies a drive change to the session's RDPDR processor, or keeps it in `pending` while there is none,
 /// such as before the server opens the `RDPDR` dynamic channel.
 #[cfg(feature = "rdpdr")]
@@ -5054,7 +5167,12 @@ async fn active_session(
             GracefulDisconnectReason::UserInitiated,
         ));
     }
-    #[cfg(not(any(feature = "clipboard", feature = "usb", feature = "pnp")))]
+    #[cfg(not(any(
+        feature = "clipboard",
+        feature = "usb",
+        feature = "pnp",
+        feature = "remote-assistance"
+    )))]
     let _ = clipboard_event_receiver;
 
     let mut rdpei_input_state = None;
@@ -5071,11 +5189,21 @@ async fn active_session(
         let video_deadline: Option<tokio::time::Instant> = None;
         let mut malformed_bitmap_redraw_queued = false;
         let clipboard_event = async {
-            #[cfg(any(feature = "clipboard", feature = "usb", feature = "pnp"))]
+            #[cfg(any(
+                feature = "clipboard",
+                feature = "usb",
+                feature = "pnp",
+                feature = "remote-assistance"
+            ))]
             {
                 clipboard_event_receiver.recv().await
             }
-            #[cfg(not(any(feature = "clipboard", feature = "usb", feature = "pnp")))]
+            #[cfg(not(any(
+                feature = "clipboard",
+                feature = "usb",
+                feature = "pnp",
+                feature = "remote-assistance"
+            )))]
             {
                 core::future::pending::<Option<RdpInputEvent>>().await
             }
@@ -5259,7 +5387,7 @@ async fn active_session(
                     }
                 }
                 clipboard_event = clipboard_event => {
-                    #[cfg(any(feature = "clipboard", feature = "usb", feature = "pnp"))]
+                    #[cfg(any(feature = "clipboard", feature = "usb", feature = "pnp", feature = "remote-assistance"))]
                     {
                         match clipboard_event {
                             #[cfg(feature = "clipboard")]
@@ -5270,12 +5398,16 @@ async fn active_session(
                             Some(RdpInputEvent::Urbdrc(event)) => urbdrc_iteration(&mut active_stage, event)?,
                             #[cfg(feature = "pnp")]
                             Some(RdpInputEvent::Pnp(request)) => pnp_iteration(&mut active_stage, request)?,
-                            // Only clipboard, USB and PnP events are queued on this channel.
+                            #[cfg(feature = "remote-assistance")]
+                            Some(RdpInputEvent::RemoteAssistanceControl { interact }) => {
+                                remote_assistance_control_iteration(&mut active_stage, interact)?
+                            }
+                            // Only clipboard, USB, PnP and Remote Assistance events are queued on this channel.
                             Some(_) => ActiveSessionIteration::outputs(Vec::new()),
                             None => return Err(ironrdp_session::general_err!("clipboard event channel closed")),
                         }
                     }
-                    #[cfg(not(any(feature = "clipboard", feature = "usb", feature = "pnp")))]
+                    #[cfg(not(any(feature = "clipboard", feature = "usb", feature = "pnp", feature = "remote-assistance")))]
                     {
                         let _ = clipboard_event;
                         unreachable!("clipboard receive is pending without the clipboard feature")
@@ -5430,6 +5562,10 @@ async fn active_session(
                     }
                     #[cfg(feature = "pnp")]
                     RdpInputEvent::Pnp(request) => pnp_iteration(&mut active_stage, request)?,
+                    #[cfg(feature = "remote-assistance")]
+                    RdpInputEvent::RemoteAssistanceControl { interact } => {
+                        remote_assistance_control_iteration(&mut active_stage, interact)?
+                    }
                     RdpInputEvent::SendStaticChannelData { channel_name, data } => {
                         let outputs = match active_stage.process_svc_messages_by_name(&channel_name, vec![SvcMessage::from(data)]) {
                             Ok(frame) => vec![ActiveStageOutput::ResponseFrame(frame)],
@@ -6819,6 +6955,20 @@ fn test_build_connector(
         false,
         auto_reconnect_cookie,
     )
+}
+
+#[cfg(feature = "__test")]
+pub(crate) fn __test_ordered_input_channel() -> (RdpInputSender, mpsc::UnboundedReceiver<RdpInputEvent>) {
+    let (sender, _, ordered, _, _) = RdpInputSender::channel_with_close_signal(1);
+    (sender, ordered)
+}
+
+#[cfg(all(feature = "__test", feature = "remote-assistance"))]
+pub(crate) fn __test_remote_assistance_control(
+    active_stage: &mut ActiveStage,
+    interact: bool,
+) -> SessionResult<Vec<ActiveStageOutput>> {
+    Ok(remote_assistance_control_iteration(active_stage, interact)?.outputs)
 }
 
 #[cfg(feature = "__test")]

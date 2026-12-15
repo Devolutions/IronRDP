@@ -124,6 +124,9 @@ pub struct Config {
     pub(crate) vmconnect_framebuffer_redirection: bool,
     pub(crate) kerberos_config: Option<ironrdp_connector::credssp::KerberosConfig>,
     pub(crate) remote_guard_mode: RemoteGuardMode,
+    /// The Remote Assistance invitation this connection answers as the expert.
+    #[cfg(feature = "remote-assistance")]
+    pub(crate) remote_assistance: Option<crate::assistance::RemoteAssistance>,
     pub(crate) restricted_admin: bool,
     pub(crate) input_send_interval: Option<Duration>,
     pub(crate) input_keepalive_interval: Option<Duration>,
@@ -207,6 +210,12 @@ impl Config {
     /// Optional exception handler for an otherwise-invalid server certificate.
     pub fn certificate_validation_callback(&self) -> Option<&ironrdp_tls::CertificateValidationCallback> {
         self.certificate_validation_callback.as_ref()
+    }
+
+    /// The Remote Assistance invitation this connection answers as the expert, if any.
+    #[cfg(feature = "remote-assistance")]
+    pub fn remote_assistance(&self) -> Option<&crate::assistance::RemoteAssistance> {
+        self.remote_assistance.as_ref()
     }
 
     #[cfg(feature = "vmconnect")]
@@ -369,6 +378,8 @@ impl fmt::Debug for Config {
         }
         s.field("kerberos_config", &self.kerberos_config);
         s.field("remote_guard_mode", &self.remote_guard_mode);
+        #[cfg(feature = "remote-assistance")]
+        s.field("remote_assistance", &self.remote_assistance);
         s.field("restricted_admin", &self.restricted_admin);
         s.field("input_send_interval", &self.input_send_interval);
         s.field("input_keepalive_interval", &self.input_keepalive_interval);
@@ -1119,6 +1130,8 @@ pub struct ConfigBuilder {
     #[cfg(all(windows, feature = "vmconnect"))]
     vmconnect_framebuffer_redirection: Option<bool>,
     rdcleanpath_token: Option<String>,
+    #[cfg(feature = "remote-assistance")]
+    remote_assistance: Option<crate::assistance::RemoteAssistance>,
     #[cfg(feature = "entra-auth")]
     entra_auth: Option<Arc<crate::entra::EntraAuthSession>>,
     #[cfg(all(feature = "gateway", feature = "entra-auth"))]
@@ -1431,6 +1444,32 @@ impl ConfigBuilder {
         self.enable_credssp = Some(enabled);
         self.properties.set_enable_credssp_support(enabled);
         self
+    }
+
+    /// Answers a Windows Remote Assistance invitation as the expert.
+    ///
+    /// This sets the destination to the first address of the novice's machine (the client tries all of them), turns
+    /// CredSSP off, and sets the user name, password, alternate shell and working directory the novice expects in
+    /// the Client Info PDU, as [`crate::assistance`] describes.
+    /// Call it after any of those settings, which it overrides.
+    #[cfg(feature = "remote-assistance")]
+    #[must_use]
+    pub fn with_remote_assistance(self, assistance: crate::assistance::RemoteAssistance) -> Self {
+        let mut builder = self;
+        // INVARIANT: `RemoteAssistance::new` rejects an invitation without addresses.
+        if let Some(first) = assistance.addresses().first() {
+            builder = builder.with_destination(Destination::from_parts(first.host.clone(), first.port));
+        }
+        let mut builder = builder
+            .with_credssp(false)
+            .with_password("*")
+            .with_alternate_shell(assistance.alternate_shell())
+            .with_work_dir(assistance.session_id().to_owned());
+        if let Some(username) = assistance.username() {
+            builder = builder.with_username(username);
+        }
+        builder.remote_assistance = Some(assistance);
+        builder
     }
 
     /// Set the bitmap codecs (e.g. `["remotefx:on"]`). Not reflected in the PropertySet.
@@ -3140,6 +3179,8 @@ impl ConfigBuilder {
             avd_sso_logon_token: self.avd_sso_logon_token,
             #[cfg(feature = "vmconnect")]
             vm_id: self.vm_id,
+            #[cfg(feature = "remote-assistance")]
+            remote_assistance: self.remote_assistance,
             #[cfg(feature = "vmconnect")]
             vmconnect_mode: self.vmconnect_mode,
             #[cfg(all(windows, feature = "vmconnect"))]
