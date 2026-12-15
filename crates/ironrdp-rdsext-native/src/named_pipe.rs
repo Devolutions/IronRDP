@@ -1,5 +1,6 @@
 //! Bridges the pipes shared over named pipe redirection to local pipe servers.
 
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -13,6 +14,16 @@ use tracing::{debug, warn};
 
 /// How long Windows App waits for the server to answer an open pipe request before it forgets the pipe.
 pub const OPEN_PIPE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How many bytes from the session a pipe may hold while its local end is not reading; a pipe past it is closed.
+pub const MAX_QUEUED_BYTES: usize = 1024 * 1024;
+
+/// Tells apart successive pipes that reuse a [`PipeId`].
+///
+/// An event about a pipe that is gone, still queued when the processor reuses its identifier, carries the old
+/// generation, and [`PipeBridgeHandle::is_current`] turns it away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PipeGeneration(u64);
 
 /// A local pipe to share with the session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,13 +41,23 @@ pub enum PipeEvent {
     /// [`PipeBridgeHandle::pipe_shared`].
     Share { name: PipeName, target_process_id: u32 },
     /// Send a message read from the local end of a pipe with `NamedPipeClient::send_message`.
-    Message { pipe_id: PipeId, data: Vec<u8> },
-    /// The local end of a pipe broke or could not be opened: close it with `NamedPipeClient::close_pipe`, then report
-    /// it with [`PipeBridgeHandle::pipe_removed`].
-    Close { pipe_id: PipeId },
+    Message {
+        pipe_id: PipeId,
+        generation: PipeGeneration,
+        data: Vec<u8>,
+    },
+    /// The local end of a pipe broke, could not be opened, or fell [`MAX_QUEUED_BYTES`] behind: close it with
+    /// `NamedPipeClient::close_pipe`, then report it with [`PipeBridgeHandle::pipe_removed`].
+    Close {
+        pipe_id: PipeId,
+        generation: PipeGeneration,
+    },
     /// The server did not answer the open pipe request in time: forget the pipe with `NamedPipeClient::abandon_pipe`,
     /// then report it with [`PipeBridgeHandle::pipe_removed`].
-    OpenTimedOut { pipe_id: PipeId },
+    OpenTimedOut {
+        pipe_id: PipeId,
+        generation: PipeGeneration,
+    },
 }
 
 /// The [`NamedPipeHandler`] that connects shared pipes to local pipe servers.
@@ -47,6 +68,7 @@ pub enum PipeEvent {
 /// Outside Windows there are no such pipes, so the bridge asks to close each pipe the session connects to.
 ///
 /// The bridge runs its I/O on `runtime` and reports what the session loop must send as [`PipeEvent`]s.
+/// The session loop applies only the events [`PipeBridgeHandle::is_current`] accepts.
 pub struct PipeBridge {
     pipes: Vec<SharedPipe>,
     handle: PipeBridgeHandle,
@@ -91,6 +113,8 @@ struct Entry {
 
 struct Connection {
     writes: mpsc::UnboundedSender<Vec<u8>>,
+    /// Bytes in `writes` that the local end has not taken yet.
+    queued: Arc<AtomicUsize>,
     task: JoinHandle<()>,
 }
 
@@ -152,7 +176,12 @@ impl PipeBridgeHandle {
                     pipe_id = pipe_id.0,
                     "The server did not answer an open pipe request in time"
                 );
-                let _ = events.send(PipeEvent::OpenTimedOut { pipe_id }).await;
+                let _ = events
+                    .send(PipeEvent::OpenTimedOut {
+                        pipe_id,
+                        generation: PipeGeneration(serial),
+                    })
+                    .await;
             }
         });
     }
@@ -160,6 +189,24 @@ impl PipeBridgeHandle {
     /// The processor no longer shares `pipe_id`; its local connection, if any, closes.
     pub fn pipe_removed(&self, pipe_id: PipeId) {
         self.lock().pipes.remove(&pipe_id);
+    }
+
+    /// Whether `event` is about a pipe the bridge still shares, rather than an earlier pipe that had its identifier.
+    ///
+    /// A share request is always current.
+    pub fn is_current(&self, event: &PipeEvent) -> bool {
+        let (pipe_id, generation) = match event {
+            PipeEvent::Share { .. } => return true,
+            PipeEvent::Message {
+                pipe_id, generation, ..
+            }
+            | PipeEvent::Close { pipe_id, generation }
+            | PipeEvent::OpenTimedOut { pipe_id, generation } => (*pipe_id, *generation),
+        };
+        self.lock()
+            .pipes
+            .get(&pipe_id)
+            .is_some_and(|entry| PipeGeneration(entry.serial) == generation)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -227,13 +274,18 @@ impl NamedPipeHandler for PipeBridge {
         }
 
         let (writes, pending_writes) = mpsc::unbounded_channel();
+        let queued = Arc::new(AtomicUsize::new(0));
         let task = self.handle.runtime.spawn(connect_local_pipe(
             pipe_id,
+            PipeGeneration(entry.serial),
             entry.name.clone(),
-            pending_writes,
+            Outgoing {
+                writes: pending_writes,
+                queued: Arc::clone(&queued),
+            },
             self.handle.events.clone(),
         ));
-        entry.connection = Some(Connection { writes, task });
+        entry.connection = Some(Connection { writes, queued, task });
     }
 
     fn pipe_disconnected(&mut self, pipe_id: PipeId) {
@@ -241,20 +293,65 @@ impl NamedPipeHandler for PipeBridge {
     }
 
     fn message_received(&mut self, pipe_id: PipeId, data: &[u8]) {
-        let state = self.handle.lock();
-        let Some(connection) = state.pipes.get(&pipe_id).and_then(|entry| entry.connection.as_ref()) else {
+        let mut state = self.handle.lock();
+        let Some(entry) = state.pipes.get_mut(&pipe_id) else {
+            warn!(
+                pipe_id = pipe_id.0,
+                "Dropping a message for a pipe the bridge does not know"
+            );
+            return;
+        };
+        let Some(connection) = entry.connection.as_ref() else {
             warn!(
                 pipe_id = pipe_id.0,
                 "Dropping a message for a pipe with no local connection"
             );
             return;
         };
+
+        let queued = connection.queued.load(Ordering::Acquire);
+        if queued.saturating_add(data.len()) > MAX_QUEUED_BYTES {
+            warn!(
+                pipe_id = pipe_id.0,
+                queued, "The local end of a shared pipe fell too far behind; closing the pipe"
+            );
+            // Dropping the connection stops its task, so the close below is the pipe's last event.
+            entry.connection = None;
+            let generation = PipeGeneration(entry.serial);
+            drop(state);
+            self.handle.post(PipeEvent::Close { pipe_id, generation });
+            return;
+        }
+
+        connection.queued.fetch_add(data.len(), Ordering::AcqRel);
         // The connection task ended if the receiver is gone, and it asks the session loop to close the pipe then.
-        let _ = connection.writes.send(data.to_vec());
+        if connection.writes.send(data.to_vec()).is_err() {
+            connection.queued.fetch_sub(data.len(), Ordering::AcqRel);
+        }
     }
 
     fn channel_closed(&mut self) {
         self.handle.lock().pipes.clear();
+    }
+}
+
+/// The messages from the session waiting for the local end of a pipe.
+#[cfg_attr(
+    not(windows),
+    expect(dead_code, reason = "outside Windows there is no local end to take the messages")
+)]
+struct Outgoing {
+    writes: mpsc::UnboundedReceiver<Vec<u8>>,
+    queued: Arc<AtomicUsize>,
+}
+
+impl Outgoing {
+    /// Takes the next message off the queue.
+    #[cfg(windows)]
+    async fn next(&mut self) -> Option<Vec<u8>> {
+        let data = self.writes.recv().await?;
+        self.queued.fetch_sub(data.len(), Ordering::AcqRel);
+        Some(data)
     }
 }
 
@@ -263,8 +360,9 @@ impl NamedPipeHandler for PipeBridge {
 #[cfg(windows)]
 async fn connect_local_pipe(
     pipe_id: PipeId,
+    generation: PipeGeneration,
     name: String,
-    mut outgoing: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut outgoing: Outgoing,
     events: mpsc::Sender<PipeEvent>,
 ) {
     use ironrdp_rdsext::named_pipe::pdu::MAX_MESSAGE_SIZE;
@@ -275,7 +373,7 @@ async fn connect_local_pipe(
         Ok(pipe) => pipe,
         Err(error) => {
             warn!(%error, pipe_id = pipe_id.0, "Unable to open the local end of a shared pipe");
-            let _ = events.send(PipeEvent::Close { pipe_id }).await;
+            let _ = events.send(PipeEvent::Close { pipe_id, generation }).await;
             return;
         }
     };
@@ -291,7 +389,12 @@ async fn connect_local_pipe(
                 Ok(0) => break,
                 Ok(read) => {
                     let data = buffer.get(..read).unwrap_or_default().to_vec();
-                    if events.send(PipeEvent::Message { pipe_id, data }).await.is_err() {
+                    let event = PipeEvent::Message {
+                        pipe_id,
+                        generation,
+                        data,
+                    };
+                    if events.send(event).await.is_err() {
                         break;
                     }
                 }
@@ -303,7 +406,7 @@ async fn connect_local_pipe(
         }
     };
     let outbound = async {
-        while let Some(data) = outgoing.recv().await {
+        while let Some(data) = outgoing.next().await {
             if let Err(error) = pipe_writer.write_all(&data).await {
                 debug!(%error, pipe_id = pipe_id.0, "Local end of a shared pipe stopped writing");
                 break;
@@ -316,22 +419,23 @@ async fn connect_local_pipe(
     }
 
     // Windows App closes a pipe whose local end breaks.
-    let _ = events.send(PipeEvent::Close { pipe_id }).await;
+    let _ = events.send(PipeEvent::Close { pipe_id, generation }).await;
 }
 
 #[cfg(not(windows))]
 async fn connect_local_pipe(
     pipe_id: PipeId,
+    generation: PipeGeneration,
     name: String,
-    writes: mpsc::UnboundedReceiver<Vec<u8>>,
+    outgoing: Outgoing,
     events: mpsc::Sender<PipeEvent>,
 ) {
-    drop(writes);
+    drop(outgoing);
     warn!(
         pipe_id = pipe_id.0,
         name, "Named pipe redirection is only supported on Windows; closing the pipe"
     );
-    let _ = events.send(PipeEvent::Close { pipe_id }).await;
+    let _ = events.send(PipeEvent::Close { pipe_id, generation }).await;
 }
 
 /// Opens `path` as a pipe client, in message read mode when the server's pipe allows it, waiting while every

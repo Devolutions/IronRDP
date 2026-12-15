@@ -173,11 +173,14 @@ pub fn full_update(monitors: &[MonitorDescription]) -> Vec<MonitorRecord> {
         .collect()
 }
 
-/// Records for an incremental update from `previous` to `current`.
+/// Records for an incremental update from `previous` to `current`, or `None` when only a full update can describe
+/// `current`.
 ///
 /// New monitors are added with all their properties, monitors that went away are removed, and the others carry the
 /// properties whose kind changed: every property of that kind, so a changed list of supported modes is sent whole.
-pub fn changes(previous: &[MonitorDescription], current: &[MonitorDescription]) -> Vec<MonitorRecord> {
+/// A changed record cannot say that a monitor lost every property of a kind, such as its EDID, so that change takes a
+/// full update.
+pub fn changes(previous: &[MonitorDescription], current: &[MonitorDescription]) -> Option<Vec<MonitorRecord>> {
     let mut records = Vec::new();
     for monitor in current {
         let Some(before) = previous.iter().find(|before| before.key == monitor.key) else {
@@ -188,6 +191,13 @@ pub fn changes(previous: &[MonitorDescription], current: &[MonitorDescription]) 
             });
             continue;
         };
+        if before
+            .properties
+            .iter()
+            .any(|property| of_kind(&monitor.properties, property.kind).next().is_none())
+        {
+            return None;
+        }
         let mut kinds: Vec<MonitorPropertyKind> = monitor.properties.iter().map(|property| property.kind).collect();
         kinds.sort_unstable();
         kinds.dedup();
@@ -210,7 +220,7 @@ pub fn changes(previous: &[MonitorDescription], current: &[MonitorDescription]) 
             .filter(|before| !current.iter().any(|monitor| monitor.key == before.key))
             .map(|before| MonitorRecord::removed(before.key)),
     );
-    records
+    Some(records)
 }
 
 fn of_kind(properties: &[MonitorProperty], kind: MonitorPropertyKind) -> impl Iterator<Item = &MonitorProperty> {

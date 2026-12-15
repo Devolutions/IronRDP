@@ -5308,6 +5308,9 @@ async fn active_session(
     // Drive changes made while no RDPDR channel was available, the last one per device, applied once one is.
     #[cfg(feature = "rdpdr")]
     let mut pending_drive_changes: std::collections::BTreeMap<u32, Option<String>> = std::collections::BTreeMap::new();
+    // The monitor layout last asked for while the monitor configuration channel was closed.
+    #[cfg(feature = "rdsext")]
+    let mut pending_layout = crate::rdsext::PendingLayout::default();
 
     // We retain the factory to drive the Deactivation-Reactivation Sequence locally.
     let activation_factory = connection_result.activation_factory;
@@ -5627,7 +5630,7 @@ async fn active_session(
                     }
 
                     #[cfg(feature = "rdsext")]
-                    crate::rdsext::observe_input(&mut active_stage, &input_event);
+                    crate::rdsext::observe_input(&mut active_stage, &input_event, &mut pending_layout);
 
                     match input_event {
                     RdpInputEvent::Resize { .. } | RdpInputEvent::MonitorLayout(_) if graceful_shutdown_sent => {
@@ -6182,7 +6185,12 @@ async fn active_session(
         // UNTESTED: no client test drives an ActiveStage through this path; the monitor configuration of a changed
         // layout must leave with the iteration that recorded it, or with the next one when a tunnel holds it back.
         #[cfg(feature = "rdsext")]
-        if crate::rdsext::flush(&mut active_stage, &mut iteration.outputs, &mut iteration.dvc_batch)? {
+        if crate::rdsext::flush(
+            &mut active_stage,
+            &mut iteration.outputs,
+            &mut iteration.dvc_batch,
+            &mut pending_layout,
+        )? {
             // The monitor configuration travels on its own channel, whatever produced the iteration.
             iteration.reply_tunnel = None;
         }

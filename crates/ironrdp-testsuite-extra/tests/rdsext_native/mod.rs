@@ -13,7 +13,7 @@ use ironrdp_rdsext_native::monitors::{
     DescriptionOptions, DisplayMode, LayoutMonitor, MonitorDescription, NativeMonitor, changes, describe_monitors,
     edid, edid_physical_size, full_update, physical_size, scale, sdr_white_level, supported_mode,
 };
-use ironrdp_rdsext_native::named_pipe::{OPEN_PIPE_TIMEOUT, PipeBridge, PipeEvent, SharedPipe};
+use ironrdp_rdsext_native::named_pipe::{MAX_QUEUED_BYTES, OPEN_PIPE_TIMEOUT, PipeBridge, PipeEvent, SharedPipe};
 use rstest::rstest;
 use tokio::sync::mpsc;
 
@@ -248,7 +248,7 @@ fn incremental_update_adds_changes_and_removes() {
     let previous = [description(KEY_A, 100), description(KEY_B, 100)];
     let current = [description(KEY_A, 150), description(KEY_C, 100)];
 
-    let records = changes(&previous, &current);
+    let records = changes(&previous, &current).expect("incremental update");
 
     assert_eq!(
         records,
@@ -273,7 +273,22 @@ fn incremental_update_adds_changes_and_removes() {
 fn unchanged_layout_has_no_records() {
     let monitors = [description(KEY_A, 100)];
 
-    assert!(changes(&monitors, &monitors).is_empty());
+    assert_eq!(changes(&monitors, &monitors), Some(Vec::new()));
+}
+
+// oracle: mutant a property kind a kept monitor lost left out of the update, which would leave the session host with the stale property
+#[test]
+fn lost_property_kind_needs_a_full_update() {
+    let previous = [MonitorDescription {
+        key: KEY_A,
+        properties: vec![scale(100, 100), physical_size(600, 340)],
+    }];
+    let current = [MonitorDescription {
+        key: KEY_A,
+        properties: vec![scale(100, 100)],
+    }];
+
+    assert_eq!(changes(&previous, &current), None);
 }
 
 // oracle: mutant a changed list of supported modes sent without its unchanged modes, which would leave the session host with a partial list
@@ -296,7 +311,7 @@ fn changed_modes_are_sent_whole() {
         properties: vec![mode(1920), mode(1600), scale(100, 100)],
     }];
 
-    let records = changes(&previous, &current);
+    let records = changes(&previous, &current).expect("incremental update");
 
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].properties, [mode(1920), mode(1600)]);
@@ -355,11 +370,56 @@ async fn unanswered_open_times_out_after_twenty_seconds() {
 
     handle.pipe_shared(PipeId(3), "pipe");
 
-    assert_eq!(
-        events.recv().await,
-        Some(PipeEvent::OpenTimedOut { pipe_id: PipeId(3) })
+    let event = events.recv().await;
+    assert!(
+        matches!(event, Some(PipeEvent::OpenTimedOut { pipe_id: PipeId(3), .. })),
+        "unexpected event: {event:?}"
     );
     assert_eq!(start.elapsed(), OPEN_PIPE_TIMEOUT);
+}
+
+// oracle: mutant an event about an earlier pipe accepted once the processor reuses its identifier, or an event about the current pipe turned away
+#[tokio::test(start_paused = true)]
+async fn event_about_an_earlier_pipe_with_the_same_identifier_is_not_current() {
+    let (_bridge, handle, mut events) = bridge(Vec::new());
+    handle.pipe_shared(PipeId(3), "pipe");
+    let event = events.recv().await.expect("open timeout");
+    assert!(handle.is_current(&event));
+
+    handle.pipe_removed(PipeId(3));
+    handle.pipe_shared(PipeId(3), "pipe");
+
+    assert!(!handle.is_current(&event));
+    assert!(handle.is_current(&PipeEvent::Share {
+        name: PipeName::new("pipe".to_owned()).unwrap(),
+        target_process_id: 0,
+    }));
+}
+
+// oracle: mutant a pipe closed while what waits for its local end is at the limit, or kept open past it
+#[tokio::test]
+async fn pipe_whose_local_end_falls_too_far_behind_is_closed() {
+    const CHUNK: usize = 64 * 1024;
+    let (mut bridge, handle, mut events) = bridge(Vec::new());
+    let pipe_id = PipeId(4);
+    handle.pipe_shared(pipe_id, "ironrdp-rdsext-native-never-read");
+    bridge.open_pipe_result(pipe_id, 0);
+    bridge.pipe_connected(pipe_id);
+
+    // The test never yields, so the connection task takes nothing off the queue.
+    for _ in 0..MAX_QUEUED_BYTES / CHUNK {
+        bridge.message_received(pipe_id, &[0; CHUNK]);
+    }
+    assert!(events.try_recv().is_err(), "closed at the limit");
+
+    bridge.message_received(pipe_id, &[0]);
+
+    let event = events.try_recv().expect("close");
+    assert!(
+        matches!(event, PipeEvent::Close { pipe_id: id, .. } if id == pipe_id),
+        "unexpected event: {event:?}"
+    );
+    assert!(handle.is_current(&event));
 }
 
 // oracle: mutant an answered open, or a pipe shared again under the same identifier, timed out by the first timer
@@ -411,12 +471,10 @@ mod windows {
         tokio::time::timeout(WAIT, server.connect()).await.unwrap().unwrap();
 
         server.write_all(b"from the server").await.unwrap();
-        assert_eq!(
-            tokio::time::timeout(WAIT, events.recv()).await.unwrap(),
-            Some(PipeEvent::Message {
-                pipe_id,
-                data: b"from the server".to_vec(),
-            })
+        let event = tokio::time::timeout(WAIT, events.recv()).await.unwrap();
+        assert!(
+            matches!(&event, Some(PipeEvent::Message { pipe_id: id, data, .. }) if *id == pipe_id && data == b"from the server"),
+            "unexpected event: {event:?}"
         );
 
         bridge.message_received(pipe_id, b"from the session");
@@ -428,9 +486,10 @@ mod windows {
         assert_eq!(buffer.get(..read), Some(&b"from the session"[..]));
 
         server.disconnect().unwrap();
-        assert_eq!(
-            tokio::time::timeout(WAIT, events.recv()).await.unwrap(),
-            Some(PipeEvent::Close { pipe_id })
+        let event = tokio::time::timeout(WAIT, events.recv()).await.unwrap();
+        assert!(
+            matches!(event, Some(PipeEvent::Close { pipe_id: id, .. }) if id == pipe_id),
+            "unexpected event: {event:?}"
         );
     }
 
@@ -444,9 +503,10 @@ mod windows {
 
         bridge.pipe_connected(pipe_id);
 
-        assert_eq!(
-            tokio::time::timeout(WAIT, events.recv()).await.unwrap(),
-            Some(PipeEvent::Close { pipe_id })
+        let event = tokio::time::timeout(WAIT, events.recv()).await.unwrap();
+        assert!(
+            matches!(event, Some(PipeEvent::Close { pipe_id: id, .. }) if id == pipe_id),
+            "unexpected event: {event:?}"
         );
     }
 }
@@ -461,10 +521,11 @@ async fn connected_pipe_closes_outside_windows() {
 
     bridge.pipe_connected(PipeId(5));
 
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(10), events.recv())
-            .await
-            .unwrap(),
-        Some(PipeEvent::Close { pipe_id: PipeId(5) })
+    let event = tokio::time::timeout(Duration::from_secs(10), events.recv())
+        .await
+        .unwrap();
+    assert!(
+        matches!(event, Some(PipeEvent::Close { pipe_id: PipeId(5), .. })),
+        "unexpected event: {event:?}"
     );
 }

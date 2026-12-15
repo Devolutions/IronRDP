@@ -77,6 +77,18 @@ fn allow_list_rules_read_as_documented(#[case] rule: &str, #[case] uri: &str, #[
     assert_eq!(UriAllowList::from_pipe_separated(rule).covers(uri), covered);
 }
 
+// oracle: spec WHATWG URL Standard §4.4 URL parsing, where a special URL reads `\` as `/`, percent-decodes its host, and removes `.` and `..` path segments, `%2e` forms included, so the URI a browser opens can differ from its text
+#[rstest]
+#[case::backslash_moves_the_host("https://contoso.com", "https://evil.example\\@contoso.com/", false)]
+#[case::parent_segment_leaves_the_prefix("https://contoso.com/docs/*", "https://contoso.com/docs/../admin", false)]
+#[case::encoded_parent_segment("https://contoso.com/docs/*", "https://contoso.com/docs/%2E%2e/admin", false)]
+#[case::current_segment("https://contoso.com/a", "https://contoso.com/./a", false)]
+#[case::encoded_host("https://contoso.com", "https://contoso%2Ecom/", false)]
+#[case::dots_inside_a_segment("https://contoso.com/docs/*", "https://contoso.com/docs/a..b/.c", true)]
+fn allow_list_covers_no_uri_a_browser_reads_otherwise(#[case] rule: &str, #[case] uri: &str, #[case] covered: bool) {
+    assert_eq!(UriAllowList::from_pipe_separated(rule).covers(uri), covered);
+}
+
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdsext/PROTOCOL.md §ShellExecute redirection, Allow-list, where `UriAllowList` separates rules with `|`
 #[test]
 fn pipe_separated_rules_each_apply() {

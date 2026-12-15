@@ -238,6 +238,7 @@ The client's settings select the source of the rules:
 A rule longer than `0x7FFF` characters is skipped.
 The matcher compares the scheme, the host, which a rule can widen with `*` labels, the port, and the path, which a rule can end with `*` to match as a prefix; a rule of `*` alone covers every URI.
 IronRDP does not reproduce the matcher: the embedder's handler decides which URIs it opens.
+The allow-list in `ironrdp-rdsext-native` follows the rules above and covers no URI that a browser could read as another one: a URI with a backslash, a percent-encoded host, or a `.` or `..` path segment, written as is or percent-encoded.
 
 ## RemoteApp auxiliary redirection
 

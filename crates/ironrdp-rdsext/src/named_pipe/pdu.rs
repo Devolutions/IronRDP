@@ -185,6 +185,10 @@ impl Encode for NamedPipePdu {
                 dst.write_u16(pipe_id.0);
             }
             Self::Message { pipe_id, data } => {
+                // A message PDU is at least 11 bytes long, so it carries at least one byte.
+                if data.is_empty() {
+                    return Err(invalid_field_err!("messageSize", "named pipe message carries no data"));
+                }
                 dst.write_u16(pipe_id.0);
                 dst.write_u16(cast_length!("messageSize", data.len())?);
                 dst.write_slice(data);

@@ -119,6 +119,10 @@ impl UriAllowList {
     /// Returns whether a rule covers `uri`.
     ///
     /// A URI that is not an absolute URI, or that contains whitespace or control characters, is never covered.
+    /// Nor is one that the opener could read as another URI than the rules see: a URI with a backslash, which a
+    /// browser reads as `/`, a percent-encoded host, or a `.` or `..` path segment, written as is or percent-encoded,
+    /// which a browser removes along with what it follows.
+    /// The URI the client opens is then the URI the rules saw.
     pub fn covers(&self, uri: &str) -> bool {
         let Some(uri) = parse_uri(uri) else {
             return false;
@@ -251,7 +255,7 @@ fn parse_rule(rule: &str) -> Option<Pattern> {
 }
 
 fn parse_uri(uri: &str) -> Option<UriParts<'_>> {
-    if uri.chars().any(|c| c <= ' ' || c == '\u{7F}') {
+    if uri.chars().any(|c| c <= ' ' || c == '\u{7F}' || c == '\\') {
         return None;
     }
     let (scheme, rest) = split_scheme(uri)?;
@@ -260,7 +264,7 @@ fn parse_uri(uri: &str) -> Option<UriParts<'_>> {
             let (authority, rest) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
             let (host, port) = split_host_port(strip_user_info(authority))?;
             let host = host.trim_end_matches('.').to_lowercase();
-            if host.is_empty() || host.contains('*') {
+            if host.is_empty() || host.contains(['*', '%']) {
                 return None;
             }
             (Some(UriAuthority { host, port }), rest)
@@ -268,10 +272,21 @@ fn parse_uri(uri: &str) -> Option<UriParts<'_>> {
         None => (None, rest),
     };
     let path = rest.split(['?', '#']).next().unwrap_or_default();
+    if has_dot_segment(path) {
+        return None;
+    }
     Some(UriParts {
         scheme,
         authority,
         path,
+    })
+}
+
+/// Returns whether `path` has a `.` or `..` segment, written as is or with `%2E` for a dot.
+fn has_dot_segment(path: &str) -> bool {
+    path.split('/').any(|segment| {
+        let segment = segment.to_ascii_lowercase().replace("%2e", ".");
+        segment == "." || segment == ".."
     })
 }
 

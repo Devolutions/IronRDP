@@ -408,6 +408,33 @@ fn message_larger_than_65535_bytes_is_refused() {
     assert!(client.send_message(pipe_id, vec![0; 0x1_0000]).is_err());
 }
 
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdsext/PROTOCOL.md §Named pipe redirection, PDUs, Message (type 9), whose PDU is at least 11 bytes long
+#[test]
+fn empty_message_is_refused() {
+    let (mut client, _) = ready_client();
+    let pipe_id = share(&mut client, "pipe");
+
+    assert!(client.send_message(pipe_id, Vec::new()).is_err());
+    assert!(
+        encode_vec(&NamedPipePdu::Message {
+            pipe_id,
+            data: Vec::new(),
+        })
+        .is_err()
+    );
+}
+
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdsext/PROTOCOL.md §Named pipe redirection, PDUs, Message (type 9), whose PDU is at least 11 bytes long
+#[test]
+fn one_byte_message_is_sent() {
+    let (mut client, _) = ready_client();
+    let pipe_id = share(&mut client, "pipe");
+
+    let messages = client.send_message(pipe_id, vec![0xAB]).expect("send message");
+
+    assert_eq!(dvc_payloads(&messages)[0].len(), 11);
+}
+
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdsext/PROTOCOL.md §Named pipe redirection, PDUs, Initialize (type 3)
 #[test]
 fn uia_initialize_carries_the_fixed_value_and_the_machine_id() {

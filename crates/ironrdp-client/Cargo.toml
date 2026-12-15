@@ -237,6 +237,10 @@ serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1.0.50", optional = true } # public
 zeroize = { version = "1", optional = true }
 
+# RDS extension channels
+ironrdp-rdsext = { path = "../ironrdp-rdsext", version = "0.1.0", optional = true } # public
+ironrdp-rdsext-native = { path = "../ironrdp-rdsext-native", version = "0.1.0", optional = true } # public
+
 [target.'cfg(windows)'.dependencies]
 # WSLg maps its shared memory sections with Win32 APIs.
 ironrdp-gfxredir = { path = "../ironrdp-gfxredir", version = "0.1.0", optional = true }
@@ -248,8 +252,6 @@ ironrdp-rdpecam-native = { path = "../ironrdp-rdpecam-native", version = "0.2", 
 ironrdp-egfx-native = { path = "../ironrdp-egfx-native", version = "0.2" }
 ironrdp-rdpdr-native = { path = "../ironrdp-rdpdr-native", version = "0.9", optional = true }
 ironrdp-rdpexps = { path = "../ironrdp-rdpexps", version = "0.1.0", optional = true }
-ironrdp-rdsext = { path = "../ironrdp-rdsext", version = "0.1.0", optional = true } # public
-ironrdp-rdsext-native = { path = "../ironrdp-rdsext-native", version = "0.1.0", optional = true } # public
 socket2 = "0.6"
 uuid = "1"
 # The local time zone comes from Win32; the features that need more of the API add it.

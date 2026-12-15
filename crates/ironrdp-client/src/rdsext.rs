@@ -145,11 +145,33 @@ pub(crate) fn named_pipe_event(active_stage: &mut ActiveStage, event: PipeEvent)
         .filter(|batch| !batch.messages().is_empty())
 }
 
+/// The last monitor layout the session asked for that the monitor configuration channel has not taken yet.
+///
+/// The channel's processor is out of reach until the server opens the channel, and again while it is closed, so the
+/// session loop keeps the layout until then.
+#[derive(Debug, Default)]
+pub(crate) struct PendingLayout(Option<Vec<LayoutMonitor>>);
+
+impl PendingLayout {
+    /// Hands the layout to the channel, if it is open.
+    fn apply(&mut self, active_stage: &mut ActiveStage) {
+        if self.0.is_none() {
+            return;
+        }
+        if let Some(mut dvc) = active_stage.get_dvc_mut::<MonitorConfigChannel>() {
+            if let Some(layout) = self.0.take() {
+                dvc.processor_mut().set_layout(layout);
+            }
+        }
+    }
+}
+
 /// Records the monitor layout an input event asks for, so the monitor configuration channel describes it.
 ///
-/// UNTESTED: a layout requested while the channel is closed is not recorded, so the next full update describes the
-/// layout the connection started with. Check this when changing where the layout is kept.
-pub(crate) fn observe_input(active_stage: &mut ActiveStage, event: &RdpInputEvent) {
+/// UNTESTED: a layout requested while the channel is closed waits in `pending` and is what the channel describes once
+/// it opens. No client test drives an `ActiveStage` through this path; check it when changing where the layout is
+/// kept.
+pub(crate) fn observe_input(active_stage: &mut ActiveStage, event: &RdpInputEvent, pending: &mut PendingLayout) {
     let layout = match event {
         RdpInputEvent::Resize {
             width,
@@ -184,12 +206,12 @@ pub(crate) fn observe_input(active_stage: &mut ActiveStage, event: &RdpInputEven
             .collect(),
         _ => return,
     };
-    if let Some(mut dvc) = active_stage.get_dvc_mut::<MonitorConfigChannel>() {
-        dvc.processor_mut().set_layout(layout);
-    }
+    pending.0 = Some(layout);
+    pending.apply(active_stage);
 }
 
-/// Sends the monitor configuration for a changed layout with the iteration.
+/// Sends the monitor configuration for a changed layout with the iteration, first handing the channel a layout that
+/// waited for it to open.
 ///
 /// The update becomes `dvc_batch` when the iteration has no other dynamic channel batch, and leaves in a frame of its
 /// own appended to `outputs` otherwise.
@@ -199,7 +221,9 @@ pub(crate) fn flush(
     active_stage: &mut ActiveStage,
     outputs: &mut Vec<ActiveStageOutput>,
     dvc_batch: &mut Option<DvcMessageBatch>,
+    pending: &mut PendingLayout,
 ) -> SessionResult<bool> {
+    pending.apply(active_stage);
     let Some(channel_id) = active_stage
         .get_dvc::<MonitorConfigChannel>()
         .filter(|dvc| dvc.processor().layout_changed)
@@ -286,6 +310,13 @@ struct NamedPipeChannel {
 
 impl NamedPipeChannel {
     fn apply(&mut self, event: PipeEvent) -> PduResult<Vec<SvcMessage>> {
+        // UNTESTED: an event about an earlier pipe never reaches the processor; the bridge's own tests cover
+        // `is_current`, but no client test drives a queued event through this channel. Check this when moving the
+        // filter.
+        if !self.bridge.is_current(&event) {
+            debug!(?event, "Dropping an event about a pipe that is gone");
+            return Ok(Vec::new());
+        }
         match event {
             PipeEvent::Share {
                 name,
@@ -301,7 +332,7 @@ impl NamedPipeChannel {
                 self.bridge.pipe_shared(pipe_id, &name_text);
                 Ok(messages)
             }
-            PipeEvent::Message { pipe_id, data } => {
+            PipeEvent::Message { pipe_id, data, .. } => {
                 if self.client.negotiated_version().is_none() {
                     return Ok(Vec::new());
                 }
@@ -311,11 +342,11 @@ impl NamedPipeChannel {
                     Ok(Vec::new())
                 })
             }
-            PipeEvent::Close { pipe_id } => {
+            PipeEvent::Close { pipe_id, .. } => {
                 self.bridge.pipe_removed(pipe_id);
                 self.client.close_pipe(pipe_id)
             }
-            PipeEvent::OpenTimedOut { pipe_id } => {
+            PipeEvent::OpenTimedOut { pipe_id, .. } => {
                 if self.client.abandon_pipe(pipe_id) {
                     self.bridge.pipe_removed(pipe_id);
                 }
@@ -397,13 +428,18 @@ impl MonitorConfigChannel {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let current = state.describe(version);
             let records = ironrdp_rdsext_native::monitors::changes(&state.sent, &current);
-            state.sent = current;
+            if records.is_some() {
+                state.sent = current;
+            }
             records
         } else {
-            // A full update asks the handler for every monitor.
-            Vec::new()
+            None
         };
-        self.client.send_changes(records)
+        match records {
+            Some(records) => self.client.send_changes(records),
+            // A full update asks the handler for every monitor, which records what it sent.
+            None => self.client.send_full_update(),
+        }
     }
 }
 

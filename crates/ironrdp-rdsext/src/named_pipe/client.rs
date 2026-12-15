@@ -183,6 +183,9 @@ impl NamedPipeClient {
         if data.len() > MAX_MESSAGE_SIZE {
             return Err(pdu_other_err!("NamedPipeClient::send_message", "message too large"));
         }
+        if data.is_empty() {
+            return Err(pdu_other_err!("NamedPipeClient::send_message", "empty message"));
+        }
 
         encode_dvc_messages(
             channel_id,
