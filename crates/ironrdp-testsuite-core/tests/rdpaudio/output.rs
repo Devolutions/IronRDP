@@ -1,10 +1,12 @@
+use core::time::Duration;
 use std::borrow::Cow;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
 
 use ironrdp_core::encode_vec;
 use ironrdp_dvc::DvcProcessor as _;
-use ironrdp_rdpaudio::AudioEndpoint;
 use ironrdp_rdpaudio::output::{AudioOutputDataClient, PlaybackEndpoint, SetPlaybackDevicePdu};
+use ironrdp_rdpaudio::{AudioDeviceType, AudioEndpoint, AudioEndpointProvider, AudioEndpointRedirection};
 use ironrdp_rdpsnd::client::RdpsndClientHandler;
 use ironrdp_rdpsnd::pdu::{
     AudioFormat, ClientAudioOutputPdu, PitchPdu, QualityMode, QualityModePdu, ServerAudioFormatPdu,
@@ -13,7 +15,7 @@ use ironrdp_rdpsnd::pdu::{
 use proptest::prelude::*;
 use rstest::rstest;
 
-use super::{CHANNEL_ID, headphones, listed_redirection};
+use super::{CHANNEL_ID, SERVER_CAPS_BOTH, config, headphones, listed_redirection, microphone, speakers};
 
 fn pcm() -> AudioFormat {
     AudioFormat {
@@ -163,4 +165,78 @@ proptest! {
 
         prop_assert_eq!(ironrdp_core::decode::<SetPlaybackDevicePdu>(&bytes).expect("decode PDU"), pdu);
     }
+}
+
+/// How long the lock-order test waits on the other thread.
+const THREAD_WAIT: Duration = Duration::from_secs(10);
+
+/// A provider that holds the thread telling it of a new server default until the test releases it.
+struct BlockingProvider {
+    entered: mpsc::Sender<()>,
+    release: mpsc::Receiver<()>,
+}
+
+impl AudioEndpointProvider for BlockingProvider {
+    fn endpoints(&mut self, device_type: AudioDeviceType) -> Vec<AudioEndpoint> {
+        match device_type {
+            AudioDeviceType::Playback => vec![speakers(), headphones()],
+            AudioDeviceType::Capture => vec![microphone()],
+        }
+    }
+
+    fn server_default_changed(&mut self, _device_type: AudioDeviceType, _endpoint: &AudioEndpoint) {
+        let _ = self.entered.send(());
+        let _ = self.release.recv_timeout(THREAD_WAIT);
+    }
+}
+
+// oracle: mutant the provider called while the shared state is locked, which holds every data channel's device lookup up behind a slow provider
+#[test]
+fn a_slow_provider_does_not_hold_up_device_selection() {
+    let (entered, provider_entered) = mpsc::channel();
+    let (release_provider, release) = mpsc::channel();
+    let redirection = AudioEndpointRedirection::new(
+        config(true, true, true),
+        Box::new(BlockingProvider { entered, release }),
+    );
+    let mut enumerator = redirection.device_enumerator_channel();
+    enumerator.start(CHANNEL_ID).expect("start channel");
+    enumerator
+        .process(CHANNEL_ID, &SERVER_CAPS_BOTH)
+        .expect("process capabilities");
+    let selected = Arc::new(Mutex::new(Vec::new()));
+    let playback = FakePlayback {
+        formats: vec![pcm()],
+        selected: Arc::clone(&selected),
+    };
+    let mut output = redirection.output_data_channel(Box::new(playback));
+    output.start(CHANNEL_ID).expect("start channel");
+
+    // The server makes the headphones (device 2) its default playback device, and the provider is slow to take it.
+    let set_default = [0x06, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00];
+    let notifier = thread::spawn(move || {
+        enumerator
+            .process(CHANNEL_ID, &set_default)
+            .map(|replies| replies.len())
+    });
+    provider_entered
+        .recv_timeout(THREAD_WAIT)
+        .expect("the provider is told of the default");
+
+    let (done, finished) = mpsc::channel();
+    let selector = thread::spawn(move || {
+        let set_playback_device = [0x0E, 0x00, 0x04, 0x00, 0x02, 0x00, 0x00, 0x00];
+        let replies = output
+            .process(CHANNEL_ID, &set_playback_device)
+            .map(|replies| replies.len());
+        let _ = done.send(());
+        replies
+    });
+    let selected_meanwhile = finished.recv_timeout(THREAD_WAIT).is_ok();
+    release_provider.send(()).unwrap();
+
+    assert!(selected_meanwhile, "device selection waited for the provider");
+    assert_eq!(selector.join().unwrap().expect("process PDU"), 0);
+    assert_eq!(notifier.join().unwrap().expect("process PDU"), 0);
+    assert_eq!(*selected.lock().unwrap(), [headphones().endpoint_id]);
 }

@@ -16,6 +16,11 @@ use crate::{AudioDeviceType, AudioEndpoint, AudioEndpointConfig, AudioEndpointPr
 #[derive(Clone)]
 pub struct AudioEndpointRedirection {
     shared: Arc<Mutex<Shared>>,
+    /// Locked apart from `shared`, so that listing endpoints does not hold up the data channels' device lookups when an
+    /// embedder processes channels on several threads.
+    ///
+    /// INVARIANT: never locked while `shared` is held.
+    provider: Arc<Mutex<Box<dyn AudioEndpointProvider>>>,
 }
 
 impl core::fmt::Debug for AudioEndpointRedirection {
@@ -29,10 +34,10 @@ impl AudioEndpointRedirection {
         Self {
             shared: Arc::new(Mutex::new(Shared {
                 config,
-                provider,
                 endpoints: None,
                 negotiated: Directions::default(),
             })),
+            provider: Arc::new(Mutex::new(provider)),
         }
     }
 
@@ -64,6 +69,11 @@ impl AudioEndpointRedirection {
         self.shared.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Locks the endpoint provider; never take it while holding [`Self::lock`].
+    pub(crate) fn lock_provider(&self) -> MutexGuard<'_, Box<dyn AudioEndpointProvider>> {
+        self.provider.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Returns the endpoint the client listed under `device_id` for `device_type`.
     pub(crate) fn endpoint(&self, device_type: AudioDeviceType, device_id: u32) -> Option<AudioEndpoint> {
         let shared = self.lock();
@@ -89,7 +99,6 @@ impl AudioEndpointRedirection {
 
 pub(crate) struct Shared {
     pub(crate) config: AudioEndpointConfig,
-    pub(crate) provider: Box<dyn AudioEndpointProvider>,
     /// Endpoints with the device IDs they were listed under, or `None` until the server first asks for them.
     pub(crate) endpoints: Option<EndpointLists>,
     /// Directions negotiated by any capabilities exchange so far.

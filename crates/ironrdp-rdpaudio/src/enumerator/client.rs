@@ -30,6 +30,17 @@ impl DeviceEnumeratorClient {
     }
 
     fn on_capabilities(&mut self, server: Capabilities) -> Vec<DvcMessage> {
+        // The provider may take a while to list the endpoints, so it runs before the shared state is locked.
+        let unlisted_directions = {
+            let shared = self.redirection.lock();
+            shared
+                .endpoints
+                .is_none()
+                .then_some((shared.config.playback, shared.config.capture))
+        };
+        let enumerated = unlisted_directions
+            .map(|(playback, capture)| enumerate(playback, capture, self.redirection.lock_provider().as_mut()));
+
         let mut shared = self.redirection.lock();
         let shared = &mut *shared;
 
@@ -45,9 +56,11 @@ impl DeviceEnumeratorClient {
         shared.negotiated.playback |= playback;
         shared.negotiated.capture |= capture;
 
+        // INVARIANT: `endpoints` is never cleared, so it is still unset only if it was unset above, where `enumerated`
+        // was listed.
         let lists = shared
             .endpoints
-            .get_or_insert_with(|| enumerate(shared.config.playback, shared.config.capture, shared.provider.as_mut()));
+            .get_or_insert_with(|| enumerated.expect("endpoints listed while none were recorded"));
 
         let Directions {
             playback: list_playback,
@@ -88,8 +101,8 @@ impl DeviceEnumeratorClient {
     }
 
     fn on_set_default_device(&mut self, device_type: AudioDeviceType, device_id: u32) {
-        let mut shared = self.redirection.lock();
-        let shared = &mut *shared;
+        let mut guard = self.redirection.lock();
+        let shared = &mut *guard;
 
         if !shared.config.sync_server_default_device {
             debug!(?device_type, device_id, "Ignoring the server default audio device");
@@ -103,21 +116,25 @@ impl DeviceEnumeratorClient {
             return;
         };
         let list = lists.list_mut(device_type);
-        if !list.iter().any(|listed| listed.device_id == device_id) {
+        let Some(matched) = list.iter().find(|listed| listed.device_id == device_id) else {
             warn!(
                 ?device_type,
                 device_id, "Ignoring an unknown server default audio device"
             );
             return;
-        }
+        };
 
+        let mut new_default = matched.endpoint.clone();
+        new_default.is_default = true;
         for listed in list.iter_mut() {
             listed.endpoint.is_default = listed.device_id == device_id;
-            if listed.endpoint.is_default {
-                debug!(?device_type, device_id, "Server default audio device changed");
-                shared.provider.server_default_changed(device_type, &listed.endpoint);
-            }
         }
+        drop(guard);
+        debug!(?device_type, device_id, "Server default audio device changed");
+        // The provider is told outside the shared lock, as it is in `on_capabilities`.
+        self.redirection
+            .lock_provider()
+            .server_default_changed(device_type, &new_default);
     }
 }
 

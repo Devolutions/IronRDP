@@ -17,6 +17,10 @@ Windows App registers the channels only when the `RedirectMultipleAudioDevices` 
 - `RDPAUDIO_OUTPUT_DATA` when audio plays on the local computer (`audiomode:i:0`),
 - `RDPAUDIO_INPUT_DATA` when microphone redirection is on (`audiocapturemode:i:1`).
 
+The setting does not remove the legacy channels: Windows App creates its `AUDIO_PLAYBACK_DVC` and `AUDIO_PLAYBACK_LOSSY_DVC` listeners whatever its value.
+With the setting on, it also sets bit `0x04000000` in the `flags` of the Client Info PDU, a bit [MS-RDPBCGR] 2.2.1.11.1.1 does not define, which tells the server the client handles these channels.
+Which channels carry a stream is the server's choice.
+
 It enumerates the endpoints once, when the session starts, with `IMMDeviceEnumerator::EnumAudioEndpoints` for active endpoints, and does not report endpoints that appear or disappear later.
 
 ## Device enumerator channel
@@ -125,5 +129,6 @@ It sends no reply.
 
 How Windows App maps the recorded capture endpoint to the device it opens, through a `waveIn` device lookup, was not followed further; this crate hands the endpoint to the embedder.
 
+[MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/5073f4ed-1e93-45e1-b039-6e30c385867c
 [MS-RDPEA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/bea2d5cf-e3b9-4419-92e5-0e074ff9bc5b
 [MS-RDPEAI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeai/2eb8be0c-4f17-418b-9911-edb8d2ffcde5

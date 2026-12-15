@@ -5,13 +5,14 @@
 //! server selects for it.
 
 use ironrdp_dvc::DrdynvcClient;
-use ironrdp_pdu::pdu_other_err;
 use ironrdp_rdpaudio::{AudioEndpointConfig, AudioEndpointRedirection};
 use ironrdp_rdpsnd::pdu::QualityMode;
-use ironrdp_rdpsnd_native::endpoints::{NativeCaptureEndpoint, NativeEndpointProvider, NativePlaybackEndpoint};
+use ironrdp_rdpsnd_native::RdpeaiCaptureBackend;
+use ironrdp_rdpsnd_native::cpal::RdpsndBackend;
+use ironrdp_rdpsnd_native::endpoints::NativeEndpointProvider;
 
-use crate::audio::AudioConfig;
-use crate::rdp::{RdpInputEvent, RdpInputSender};
+use crate::audio::{AudioConfig, input_uplink};
+use crate::rdp::RdpInputSender;
 
 /// `.rdp` property enabling audio endpoint redirection (IronRDP extension).
 ///
@@ -66,7 +67,7 @@ pub(crate) fn attach(
         let playback_config = audio.playback();
         drdynvc = drdynvc.with_dynamic_channel_factory(ironrdp_rdpaudio::output::CHANNEL_NAME, move || {
             output
-                .output_data_channel(Box::new(NativePlaybackEndpoint::new(playback_config.clone())))
+                .output_data_channel(Box::new(RdpsndBackend::with_config(playback_config.clone())))
                 .with_quality_mode(quality_mode)
                 .with_clock(crate::audio::clock())
         });
@@ -75,18 +76,12 @@ pub(crate) fn attach(
         let sender = input_sender.clone();
         let capture_config = audio.capture();
         drdynvc = drdynvc.with_dynamic_channel_factory(ironrdp_rdpaudio::input::CHANNEL_NAME, move || {
-            let sender = sender.clone();
             // Ordered replies send each format change confirmation before the first packet in the new format
             // (MS-RDPEAI 3.2.5.3.2); the native capture backend implements `set_format_ordered`.
             redirection
                 .input_data_channel(
-                    Box::new(NativeCaptureEndpoint::new(capture_config.clone())),
-                    Box::new(move |channel_id, messages| {
-                        sender
-                            .try_send(RdpInputEvent::SendDvcMessages { channel_id, messages })
-                            .map_err(|_| pdu_other_err!("send RDPAUDIO_INPUT_DATA messages to the event loop"))?;
-                        Ok(())
-                    }),
+                    Box::new(RdpeaiCaptureBackend::with_config(capture_config.clone())),
+                    input_uplink(sender.clone()),
                 )
                 .with_ordered_replies()
         });
