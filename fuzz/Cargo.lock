@@ -584,6 +584,7 @@ dependencies = [
  "ironrdp-rdpetxt",
  "ironrdp-rdpeudp",
  "ironrdp-rdpeusb",
+ "ironrdp-rdpexps",
  "ironrdp-rdpsnd",
  "ironrdp-rdptwain",
  "ironrdp-svc",
@@ -786,6 +787,17 @@ dependencies = [
  "ironrdp-pdu",
  "ironrdp-str",
  "ironrdp-usb",
+]
+
+[[package]]
+name = "ironrdp-rdpexps"
+version = "0.1.0"
+dependencies = [
+ "ironrdp-core",
+ "ironrdp-dvc",
+ "ironrdp-pdu",
+ "ironrdp-svc",
+ "tracing",
 ]
 
 [[package]]

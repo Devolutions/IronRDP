@@ -451,6 +451,13 @@ struct Args {
     #[clap(long, value_name = "PATH", requires = "twain")]
     twain_proxy: Option<PathBuf>,
 
+    /// Print on the redirected printers with Easy Print (MS-RDPEXPS) instead of `RAW` jobs.
+    ///
+    /// The server needs no driver matching the local one: it prints XPS, and the local driver
+    /// supplies print tickets, capabilities and properties dialogs. Windows only.
+    #[clap(long)]
+    easy_print: bool,
+
     /// Redirect a local directory as a drive named NAME (repeatable).
     ///
     /// PATH may be a volume root (`E:\`) or a directory on one. Windows only.
@@ -1195,6 +1202,11 @@ fn apply_cli_to_builder(
             proxy_path: args.twain_proxy,
         }));
     }
+
+    if args.easy_print {
+        builder = builder.with_easy_print(true);
+    }
+
     if args.microphone {
         builder = builder.with_audio_capture(true);
     }

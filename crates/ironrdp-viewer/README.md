@@ -44,7 +44,7 @@ With `--printer` or `--printer-all`, `--printer-queue` entries only override dri
 `--printer-default <queue>` picks the remote default printer; otherwise it is the local default queue.
 Jobs are sent to the local queue as `RAW` data, so the remote host needs a printer driver with the announced name, which is the local queue's driver unless `--printer-queue` overrides it.
 Printing preferences changed on the server are saved per server under `%APPDATA%\ironrdp-agent\printer-cache` (or `IRONRDP_AGENT_PRINTER_CACHE`) and restored on the next connection.
-Easy Print/XPS is not supported.
+Add `--easy-print` to print with Easy Print instead: the server prints XPS through its Easy Print driver, which needs no matching driver on the server and takes print tickets, capabilities and properties dialogs from the local driver, and the jobs reach the local queue as XPS documents.
 
 On Windows, pass `--twain` to redirect a TWAIN scanner through the 64-bit TWAIN data source manager (`TWAINDSM.dll`), `--twain-scanner <product>` to pick one other than the default source, and `--twain-proxy <path>` to fall back to Windows App's `RdpTwainProxy.exe` for scanners that only have 32-bit drivers.
 
