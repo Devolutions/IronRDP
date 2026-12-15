@@ -538,6 +538,34 @@ fn build_input_stream(
         move |error| device::stream_error(Direction::Input, error, &device_lost, &capture_thread)
     };
 
+    open_input_stream(
+        config,
+        sink_state,
+        || device.default_input_config().ok(),
+        |source, format, read| {
+            let sink_state = Arc::clone(sink_state);
+            let stop_requested = stop_requested.clone();
+            device
+                .build_input_stream_raw(
+                    source,
+                    format,
+                    move |data, _| read(data, &sink_state, &stop_requested),
+                    err_fn.clone(),
+                    None,
+                )
+                .map_err(|error| error.to_string())
+        },
+    )
+}
+
+/// Try the requested recording layout before querying the device default.
+/// Every attempt uses the same negotiated output layout and packet size.
+fn open_input_stream<T>(
+    config: &StreamConfig,
+    sink_state: &Mutex<Option<SinkState>>,
+    native: impl FnOnce() -> Option<cpal::SupportedStreamConfig>,
+    open: impl Fn(&StreamConfig, cpal::SampleFormat, ReadPcm) -> Result<T, String>,
+) -> Result<T, String> {
     let build = |source: &StreamConfig, format: cpal::SampleFormat| {
         let read: ReadPcm = match format {
             cpal::SampleFormat::I8 => read_pcm::<i8>,
@@ -559,24 +587,14 @@ fn build_input_stream(
             let state = guard.as_mut().ok_or("capture was stopped")?;
             state.set_layout(source.clone(), state.target.clone())?;
         }
-        let sink_state = Arc::clone(sink_state);
-        let stop_requested = stop_requested.clone();
-        device
-            .build_input_stream_raw(
-                source,
-                format,
-                move |data, _| read(data, &sink_state, &stop_requested),
-                err_fn.clone(),
-                None,
-            )
-            .map_err(|error| error.to_string())
+        open(source, format, read)
     };
 
     let requested = build(config, cpal::SampleFormat::I16).or_else(|_| build(config, cpal::SampleFormat::F32));
     requested.or_else(|error| {
         // A USB microphone may be mono-only or have a fixed clock. Convert
         // its native format without changing what was negotiated with Windows.
-        let native = device.default_input_config().map_err(|_| error.clone())?;
+        let Some(native) = native() else { return Err(error) };
         let format = native.sample_format();
         let source = native.config();
         debug!(?source, ?format, %error, "Trying the microphone's native layout");
@@ -656,10 +674,7 @@ mod tests {
         assert!(backend.wait_for_stream_start(ready_rx).is_err());
     }
 
-    // oracle: spec MS-RDPEAI §2.2.2.3 (Open) fixes the quantity of PCM data in each packet.
-    // A partial packet survives across callbacks and stops being delivered once capture closes.
-    #[test]
-    fn partial_callbacks_form_whole_packets_without_replaying_after_stop() {
+    fn mono_packet_sink() -> (Mutex<Option<SinkState>>, mpsc::Receiver<Vec<u8>>) {
         let (tx, rx) = mpsc::channel();
         let state = Mutex::new(Some(SinkState {
             sink: Box::new(move |bytes| tx.send(bytes).unwrap()),
@@ -670,6 +685,56 @@ mod tests {
             converter: None,
             pcm: Vec::with_capacity(2),
         }));
+        (state, rx)
+    }
+
+    // oracle: mutant probing a device default even when the requested layout opens.
+    #[test]
+    fn successful_capture_does_not_query_the_device_default() {
+        let (state, _rx) = mono_packet_sink();
+        let requested = stream_config(&pcm_format(1, 16_000, 16));
+        let format = open_input_stream(
+            &requested,
+            &state,
+            || panic!("unexpected native device query"),
+            |_, format, _| Ok(format),
+        )
+        .unwrap();
+        assert_eq!(format, cpal::SampleFormat::I16);
+    }
+
+    // oracle: mutant refusing a mono-only microphone or replacing the negotiated rate with its native clock.
+    // The wire packet contains two 16 kHz mono samples, the means of successive pairs at 32 kHz.
+    #[test]
+    fn native_fallback_preserves_the_wire_format_when_stereo_is_unavailable() {
+        let (state, rx) = mono_packet_sink();
+        let requested = stream_config(&pcm_format(2, 48_000, 16));
+        let native =
+            cpal::SupportedStreamConfig::new(1, 32_000, cpal::SupportedBufferSize::Unknown, cpal::SampleFormat::U16);
+        let format = open_input_stream(
+            &requested,
+            &state,
+            || Some(native),
+            |source, format, _| {
+                if (source.channels, source.sample_rate) == (1, 32_000) {
+                    Ok(format)
+                } else {
+                    Err("unsupported recording layout".to_owned())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(format, cpal::SampleFormat::U16);
+        push_samples(&state, [0, 2, 10, 14].into_iter(), &CaptureStopSignal::new());
+        assert_eq!(rx.try_recv().unwrap(), [1, 0, 12, 0]);
+        assert!(rx.try_recv().is_err());
+    }
+
+    // oracle: spec MS-RDPEAI §2.2.2.3 (Open) fixes the quantity of PCM data in each packet.
+    // A partial packet survives across callbacks and stops being delivered once capture closes.
+    #[test]
+    fn partial_callbacks_form_whole_packets_without_replaying_after_stop() {
+        let (state, rx) = mono_packet_sink();
         let stop = CaptureStopSignal::new();
         push_samples(&state, [0x1234].into_iter(), &stop);
         assert!(rx.try_recv().is_err());
