@@ -2911,9 +2911,8 @@ fn hand_driven_credssp(wrapping: Wrapping, username: &str, password: &str, alter
     .unwrap();
     let (mut client, mut message) = HandClient::start(wrapping, username, password, &public_key);
 
-    let mut step = 0;
     loop {
-        alteration.apply(step, &mut message);
+        alteration.apply(&mut message);
         let request = match server.decode_client_message(&message) {
             Ok(request) => request.expect("the server reads every client message"),
             Err(error) => {
@@ -2938,7 +2937,6 @@ fn hand_driven_credssp(wrapping: Wrapping, username: &str, password: &str, alter
             Ok(None) => return Exchange::Accepted,
             Ok(Some(_)) => message = client.answer(&reply),
         }
-        step += 1;
     }
 }
 
@@ -2969,6 +2967,9 @@ fn edit_ts_request(message: &mut Vec<u8>, edit: impl FnOnce(&mut TsRequest)) {
     request.encode_ts_request(message).unwrap();
 }
 
+/// Start of a bare NTLM NEGOTIATE: its Signature and a MessageType of 1 (MS-NLMP 2.2.1.1).
+const NTLM_NEGOTIATE_HEADER: &[u8] = b"NTLMSSP\0\x01\0\0\0";
+
 /// A change to the client's messages, made before the server reads them.
 #[derive(Clone, Copy, Debug)]
 enum Alteration {
@@ -2981,14 +2982,18 @@ enum Alteration {
 }
 
 impl Alteration {
-    /// Rewrites client message `step`, numbered from 0, before the server reads it.
-    /// The client sends pubKeyAuth and authInfo once each, at a step that depends on the framing.
-    fn apply(self, step: usize, message: &mut Vec<u8>) {
+    /// Rewrites a client message before the server reads it.
+    /// Each alteration applies to the message that carries its field, which depends on the framing.
+    fn apply(self, message: &mut Vec<u8>) {
         edit_ts_request(message, |request| match self {
             Self::None => {}
             Self::NegotiateCutTo12Bytes => {
-                if step == 0 {
-                    request.nego_tokens.as_mut().unwrap().truncate(12);
+                if let Some(token) = request
+                    .nego_tokens
+                    .as_mut()
+                    .filter(|token| token.starts_with(NTLM_NEGOTIATE_HEADER))
+                {
+                    token.truncate(12);
                 }
             }
             Self::PublicKeyProofEmpty => request.pub_key_auth.iter_mut().for_each(Vec::clear),
