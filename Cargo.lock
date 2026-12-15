@@ -2684,6 +2684,8 @@ dependencies = [
  "ironrdp-core 0.3.1",
  "ironrdp-pdu",
  "ironrdp-svc",
+ "picky-asn1-der",
+ "picky-krb",
  "rand 0.9.5",
  "secrecy",
  "sha2 0.10.9",

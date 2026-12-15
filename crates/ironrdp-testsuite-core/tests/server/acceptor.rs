@@ -16,7 +16,7 @@ use ironrdp_connector::credssp::{CredsspAuth, CredsspSequence};
 use ironrdp_connector::sspi::credssp::{ClientMode, ClientState, CredSspClient, CredSspMode, NStatusCode, TsRequest};
 use ironrdp_connector::sspi::generator::{GeneratorState, NetworkRequest};
 use ironrdp_connector::sspi::ntlm::NtlmConfig;
-use ironrdp_connector::sspi::{AuthIdentity, NegotiateConfig, Username};
+use ironrdp_connector::sspi::{self, AuthIdentity, NegotiateConfig, Username};
 use ironrdp_connector::{
     ConnectorError, ConnectorErrorExt as _, ConnectorErrorKind, ConnectorResult, DesktopSize, Sequence, Written,
     encode_x224_packet,
@@ -2789,6 +2789,235 @@ fn client_info_check_drops_the_credential_list(#[case] username: &str, #[case] p
     assert!(!acceptor.__test_holds_credential_list());
 }
 
+/// Which framing a hand-driven CredSSP client puts its NTLM messages in.
+#[derive(Clone, Copy, Debug)]
+enum Wrapping {
+    /// Bare NTLM, as the connector's client sends it.
+    Bare,
+    /// NTLM wrapped in SPNEGO, as mstsc sends it.
+    Spnego,
+}
+
+enum HandClient {
+    Bare(Box<CredsspSequence>),
+    Spnego(Box<CredSspClient>),
+}
+
+impl HandClient {
+    /// Returns the client and its first message.
+    fn start(wrapping: Wrapping, username: &str, password: &str, public_key: &[u8]) -> (Self, Vec<u8>) {
+        match wrapping {
+            Wrapping::Bare => {
+                let (mut client, request) = CredsspSequence::init(
+                    ironrdp_connector::Credentials::UsernamePassword {
+                        username: username.to_owned(),
+                        password: password.to_owned(),
+                    },
+                    None,
+                    SecurityProtocol::HYBRID,
+                    "server.example.com".to_owned().into(),
+                    public_key.to_vec(),
+                    CredsspAuth::Ntlm,
+                )
+                .unwrap();
+                let message = client_credssp_message(&mut client, request);
+                (Self::Bare(Box::new(client)), message)
+            }
+            Wrapping::Spnego => {
+                let mut client = spnego_credssp_client(username, password, public_key);
+                let message = spnego_credssp_message(&mut client, TsRequest::default());
+                (Self::Spnego(Box::new(client)), message)
+            }
+        }
+    }
+
+    fn answer(&mut self, reply: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Bare(client) => {
+                let request = client.decode_server_message(reply).unwrap().unwrap();
+                client_credssp_message(client, request)
+            }
+            Self::Spnego(client) => spnego_credssp_message(client, TsRequest::from_buffer(reply).unwrap()),
+        }
+    }
+}
+
+enum Exchange {
+    Accepted,
+    /// The server's last answer and the error its sequence ended on.
+    Refused {
+        reply: Vec<u8>,
+        error: ConnectorError,
+    },
+}
+
+/// Runs CredSSP between a client logging on as `username`/`password` and the acceptor's sequence for alice/secret,
+/// outside the panic guard of `accept_credssp_with`.
+fn hand_driven_credssp(wrapping: Wrapping, username: &str, password: &str, alteration: Alteration) -> Exchange {
+    let public_key = vec![0x42; 32];
+    let identity = AuthIdentity {
+        username: Username::new("alice", None).unwrap(),
+        password: "secret".to_owned().into(),
+    };
+    let mut server = ironrdp_acceptor::credssp::CredsspSequence::init(
+        &identity,
+        "client.example.com".to_owned().into(),
+        public_key.clone(),
+        None,
+    )
+    .unwrap();
+    let (mut client, mut message) = HandClient::start(wrapping, username, password, &public_key);
+
+    let mut step = 0;
+    loop {
+        alteration.apply(step, &mut message);
+        let request = match server.decode_client_message(&message) {
+            Ok(request) => request.expect("the server reads every client message"),
+            Err(error) => {
+                return Exchange::Refused {
+                    reply: Vec::new(),
+                    error,
+                };
+            }
+        };
+        let result = {
+            let mut generator = server.process_ts_request(request);
+            let GeneratorState::Completed(result) = generator.start() else {
+                panic!("NTLM should not make network requests");
+            };
+            result
+        };
+        let mut buf = WriteBuf::new();
+        server.handle_process_result(result, &mut buf).unwrap();
+        let reply = buf.filled().to_vec();
+        match server.next_pdu_hint() {
+            Err(error) => return Exchange::Refused { reply, error },
+            Ok(None) => return Exchange::Accepted,
+            Ok(Some(_)) => message = client.answer(&reply),
+        }
+        step += 1;
+    }
+}
+
+/// The sspi error kind somewhere in `error`'s source chain.
+fn sspi_error_kind(error: &ConnectorError) -> Option<sspi::ErrorKind> {
+    let error: &dyn core::error::Error = error;
+    core::iter::successors(Some(error), |error| error.source())
+        .find_map(|error| error.downcast_ref::<sspi::Error>())
+        .map(|error| error.error_type)
+}
+
+/// The answer to a failed logon: a TsRequest that carries STATUS_LOGON_FAILURE and nothing else.
+fn logon_failure_answer() -> Vec<u8> {
+    let mut answer = Vec::new();
+    TsRequest {
+        error_code: Some(NStatusCode::LOGON_FAILURE),
+        ..TsRequest::default()
+    }
+    .encode_ts_request(&mut answer)
+    .unwrap();
+    answer
+}
+
+fn edit_ts_request(message: &mut Vec<u8>, edit: impl FnOnce(&mut TsRequest)) {
+    let mut request = TsRequest::from_buffer(message).unwrap();
+    edit(&mut request);
+    message.clear();
+    request.encode_ts_request(message).unwrap();
+}
+
+/// A change to the client's messages, made before the server reads them.
+#[derive(Clone, Copy, Debug)]
+enum Alteration {
+    None,
+    PublicKeyProofEmpty,
+    PublicKeyProofCutTo15Bytes,
+    PublicKeyProofAltered,
+    CredentialsAltered,
+}
+
+impl Alteration {
+    /// Rewrites client message `step`, numbered from 0, before the server reads it.
+    fn apply(self, step: usize, message: &mut Vec<u8>) {
+        match (self, step) {
+            (Self::PublicKeyProofEmpty, 1) => {
+                edit_ts_request(message, |request| request.pub_key_auth.as_mut().unwrap().clear());
+            }
+            (Self::PublicKeyProofCutTo15Bytes, 1) => {
+                edit_ts_request(message, |request| request.pub_key_auth.as_mut().unwrap().truncate(15));
+            }
+            (Self::PublicKeyProofAltered, 1) => edit_ts_request(message, |request| {
+                *request.pub_key_auth.as_mut().unwrap().last_mut().unwrap() ^= 1;
+            }),
+            (Self::CredentialsAltered, 2) => edit_ts_request(message, |request| {
+                *request.auth_info.as_mut().unwrap().last_mut().unwrap() ^= 1;
+            }),
+            _ => {}
+        }
+    }
+}
+
+/// Once the client has sent its NTLM AUTHENTICATE, every failure gets the same answer, so that it tells neither
+/// whether the account exists nor which check refused the logon. The server's own error keeps the reason.
+#[rstest::rstest]
+#[case::wrong_password(Wrapping::Bare, "alice", "wrong", Alteration::None, sspi::ErrorKind::LogonDenied)]
+#[case::unknown_user(Wrapping::Bare, "bob", "secret", Alteration::None, sspi::ErrorKind::LogonDenied)]
+#[case::spnego_wrong_password(Wrapping::Spnego, "alice", "wrong", Alteration::None, sspi::ErrorKind::LogonDenied)]
+#[case::spnego_unknown_user(Wrapping::Spnego, "bob", "secret", Alteration::None, sspi::ErrorKind::NoCredentials)]
+#[case::public_key_proof_empty(
+    Wrapping::Bare,
+    "alice",
+    "secret",
+    Alteration::PublicKeyProofEmpty,
+    sspi::ErrorKind::InvalidToken
+)]
+#[case::public_key_proof_shorter_than_a_signature(
+    Wrapping::Bare,
+    "alice",
+    "secret",
+    Alteration::PublicKeyProofCutTo15Bytes,
+    sspi::ErrorKind::InvalidToken
+)]
+#[case::public_key_proof_altered(
+    Wrapping::Bare,
+    "alice",
+    "secret",
+    Alteration::PublicKeyProofAltered,
+    sspi::ErrorKind::MessageAltered
+)]
+#[case::credentials_altered(
+    Wrapping::Bare,
+    "alice",
+    "secret",
+    Alteration::CredentialsAltered,
+    sspi::ErrorKind::MessageAltered
+)]
+fn credssp_answers_every_failure_after_the_authenticate_alike(
+    #[case] wrapping: Wrapping,
+    #[case] username: &str,
+    #[case] password: &str,
+    #[case] alteration: Alteration,
+    #[case] reason: sspi::ErrorKind,
+) {
+    let Exchange::Refused { reply, error } = hand_driven_credssp(wrapping, username, password, alteration) else {
+        panic!("the logon should fail");
+    };
+
+    // oracle: spec MS-CSSP §2.2.1 and MS-ERREF §2.3.1: errorCode carries STATUS_LOGON_FAILURE for bad authentication information.
+    assert_eq!(reply, logon_failure_answer());
+    // oracle: mutant answering every failure alike and losing the server's reason with it.
+    assert_eq!(sspi_error_kind(&error), Some(reason));
+}
+
+/// The right password over either framing still logs on.
+#[rstest::rstest]
+fn credssp_accepts_the_right_password_by_hand(#[values(Wrapping::Bare, Wrapping::Spnego)] wrapping: Wrapping) {
+    assert!(matches!(
+        hand_driven_credssp(wrapping, "alice", "secret", Alteration::None),
+        Exchange::Accepted
+    ));
+}
+
 /// The server Demand Active carries `RDP` as its source descriptor, as the FreeRDP
 /// server does; some clients (Jump Desktop) refuse an empty one.
 #[test]
@@ -3294,7 +3523,7 @@ async fn native_credssp_delegates_authenticated_local_credentials() {
         ironrdp_acceptor::CredentialOrigin::CredSspDelegated
     );
     let expected = Username::parse(&username).unwrap();
-    let ironrdp_connector::sspi::UsernameParts::DownLevelLogonName(parts) = expected.parts() else {
+    let sspi::UsernameParts::DownLevelLogonName(parts) = expected.parts() else {
         panic!("the fixture must use a local account");
     };
     assert_eq!(handler.received[0].credentials.username, parts.account_name());
