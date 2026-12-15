@@ -6,8 +6,11 @@
 
 pub mod file_transfer;
 pub mod layout;
+pub mod pending;
 pub mod proxy_frame;
 
+#[cfg(windows)]
+mod ansi;
 #[cfg(windows)]
 mod dsm;
 #[cfg(windows)]
@@ -77,8 +80,8 @@ pub fn create_handler(config: &TwainRedirectionConfig, responder: TwainResponder
         }
         if matches!(config.backend, TwainBackend::Auto | TwainBackend::Proxy) {
             if let Some(path) = config.proxy_path.clone() {
-                return Box::new(WorkerHandler::spawn(responder, move |_| {
-                    let backend: Box<dyn Backend> = Box::new(proxy::Proxy::new(path));
+                return Box::new(WorkerHandler::spawn(responder, move |stop| {
+                    let backend: Box<dyn Backend> = Box::new(proxy::Proxy::new(path, stop));
                     backend
                 }));
             }

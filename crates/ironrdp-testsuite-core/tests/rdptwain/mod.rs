@@ -2,7 +2,6 @@
 //! implementation of this channel, as `crates/ironrdp-rdptwain/PROTOCOL.md` records it.
 
 mod codec;
-mod native;
 
 use std::sync::{Arc, Mutex};
 

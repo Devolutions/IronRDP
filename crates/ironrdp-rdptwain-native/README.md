@@ -2,6 +2,8 @@
 
 `ironrdp-rdptwain-native` runs the TWAIN requests of the `ironrdp-rdptwain` channel on a local scanner.
 `create_handler` returns the `TwainHandler` of one channel, which runs requests in order on a worker thread and sends each response through a callback, so a request that waits for the user does not hold the session loop.
+Requests waiting for the worker thread are bounded in number and size; past the bound, a request fails at once with `TWRC_FAILURE`.
+Dropping the handler stops the worker thread, interrupting a wait for a data source or the proxy.
 
 On Windows, two backends are available:
 
@@ -13,4 +15,4 @@ On Windows, two backends are available:
 `TwainBackend::Auto` prefers the data source manager and falls back to the proxy when a path is configured.
 Without a backend, and on other platforms, where TWAIN data source managers are rare, every request fails with `TWRC_FAILURE` and zeroed data, as the Windows client answers when it cannot load one.
 
-The `layout`, `file_transfer` and `proxy_frame` modules hold the platform-independent parts: the conversions between wire and in-memory TWAIN structures, the file transfer rules, and the proxy pipe framing.
+The `layout`, `file_transfer`, `proxy_frame` and `pending` modules hold the platform-independent parts: the conversions between wire and in-memory TWAIN structures, the file transfer rules, the proxy pipe framing, and the bound on waiting requests.

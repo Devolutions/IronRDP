@@ -699,6 +699,37 @@ impl LocationRequest {
     }
 }
 
+/// Messages for one instance of a dynamic channel, produced off the session loop.
+///
+/// The session drops them once that instance has closed, so a server that reuses the channel ID for a new instance
+/// does not receive them.
+#[cfg(feature = "twain")]
+#[derive(Debug)]
+pub struct DvcInstanceMessages {
+    channel_id: u32,
+    messages: Vec<SvcMessage>,
+    /// Cleared when the instance closes, on the session loop.
+    open: Arc<AtomicBool>,
+}
+
+#[cfg(feature = "twain")]
+impl DvcInstanceMessages {
+    pub(crate) fn new(channel_id: u32, messages: Vec<SvcMessage>, open: Arc<AtomicBool>) -> Self {
+        Self {
+            channel_id,
+            messages,
+            open,
+        }
+    }
+
+    /// Returns the channel ID and the messages, or `None` once the instance has closed.
+    pub(crate) fn into_open(self) -> Option<(u32, Vec<SvcMessage>)> {
+        self.open
+            .load(Ordering::Acquire)
+            .then_some((self.channel_id, self.messages))
+    }
+}
+
 #[derive(Debug)]
 pub enum RdpInputEvent {
     Resize {
@@ -731,6 +762,10 @@ pub enum RdpInputEvent {
         channel_id: u32,
         messages: Vec<SvcMessage>,
     },
+    /// Sends messages produced off the session loop on the dynamic channel instance they belong to, unless that
+    /// instance has closed, even if the server has since reused its channel ID.
+    #[cfg(feature = "twain")]
+    SendDvcInstanceMessages(DvcInstanceMessages),
     /// Sends PnP I/O replies completed off the session loop, or closes a PnP I/O channel that violated the protocol.
     #[cfg(feature = "pnp")]
     Pnp(ironrdp_rdpepnp::client::UplinkRequest),
@@ -5624,6 +5659,19 @@ async fn active_session(
                             DvcMessageBatch::try_new(channel_id, messages).map_err(SessionError::pdu)?,
                         )
                     }
+                    #[cfg(feature = "twain")]
+                    RdpInputEvent::SendDvcInstanceMessages(messages) => match messages.into_open() {
+                        Some((channel_id, messages)) => {
+                            trace!(channel_id, ?messages, "Send DVC messages");
+                            ActiveSessionIteration::dvc(
+                                DvcMessageBatch::try_new(channel_id, messages).map_err(SessionError::pdu)?,
+                            )
+                        }
+                        None => {
+                            trace!("Dropping messages of a closed dynamic channel instance");
+                            ActiveSessionIteration::outputs(Vec::new())
+                        }
+                    },
                     #[cfg(feature = "pnp")]
                     RdpInputEvent::Pnp(request) => pnp_iteration(&mut active_stage, request)?,
                     #[cfg(feature = "remote-assistance")]

@@ -8,7 +8,6 @@
 //! [`PROTOCOL.md`]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-rdptwain/PROTOCOL.md
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use ironrdp_rdptwain::twain::{
@@ -28,7 +27,7 @@ use crate::layout::{
     response_from_body,
 };
 use crate::window::{HiddenWindow, dispatch, next_message, wait_for_message};
-use crate::worker::Backend;
+use crate::worker::{Backend, StopSignal};
 
 type DsmEntry = unsafe extern "system" fn(
     origin: *mut c_void,
@@ -246,8 +245,8 @@ impl Session {
             Some(selected) => {
                 let identity = selected.identity();
                 info!(
-                    manufacturer = %String::from_utf8_lossy(identity.manufacturer.text()),
-                    product = %String::from_utf8_lossy(identity.product_name.text()),
+                    manufacturer = %crate::ansi::decode(identity.manufacturer.text()),
+                    product = %crate::ansi::decode(identity.product_name.text()),
                     "Redirecting a TWAIN scanner"
                 );
             }
@@ -283,7 +282,7 @@ impl Session {
             ) == TWRC_SUCCESS
             {
                 let name = candidate.identity().product_name;
-                if String::from_utf8_lossy(name.text()).eq_ignore_ascii_case(scanner) {
+                if crate::ansi::decode(name.text()).eq_ignore_ascii_case(scanner) {
                     return Some(candidate);
                 }
                 message = MSG_GETNEXT;
@@ -390,7 +389,7 @@ pub(crate) struct Dsm {
     session: Option<Session>,
     opened: bool,
     files: FileTransfer,
-    stop: Arc<AtomicBool>,
+    stop: Arc<StopSignal>,
 }
 
 impl Dsm {
@@ -399,7 +398,7 @@ impl Dsm {
         Library::load().is_some()
     }
 
-    pub(crate) fn new(scanner: Option<String>, stop: Arc<AtomicBool>) -> Self {
+    pub(crate) fn new(scanner: Option<String>, stop: Arc<StopSignal>) -> Self {
         Self {
             scanner,
             session: None,
@@ -455,8 +454,8 @@ impl Dsm {
             MSG_OPENDS => {
                 if let RequestBody::Identity(Some(application)) = &request.body {
                     info!(
-                        manufacturer = %String::from_utf8_lossy(application.manufacturer.text()),
-                        product = %String::from_utf8_lossy(application.product_name.text()),
+                        manufacturer = %crate::ansi::decode(application.manufacturer.text()),
+                        product = %crate::ansi::decode(application.product_name.text()),
                         "Remote TWAIN application opens the scanner"
                     );
                 }
@@ -556,7 +555,7 @@ impl Dsm {
             // changing the event loop.
             debug!("Waiting for the TWAIN source to post a message");
             return_code = loop {
-                if stop.load(Ordering::Acquire) {
+                if stop.is_requested() {
                     break TWRC_SUCCESS;
                 }
                 match session.pump() {
@@ -698,14 +697,14 @@ impl Dsm {
                 return Some(TwainResponse::failure(Operation::SetupFileXfer));
             }
         };
-        // TW_STR255 is in the ANSI code page; a path that is not plain ASCII might not survive the conversion.
-        let Some(local_name) = local.to_str().filter(|name| name.is_ascii() && name.len() < 255) else {
+        // TW_STR255 holds the path in the ANSI code page, with its NUL.
+        let Some(local_name) = crate::ansi::encode(local.as_os_str()).filter(|name| name.len() < 255) else {
             warn!("The TWAIN transfer file path is not representable");
             self.files.discard();
             return Some(TwainResponse::failure(Operation::SetupFileXfer));
         };
         let mut local_setup = setup;
-        local_setup.file_name = TwStr::new(local_name.as_bytes());
+        local_setup.file_name = TwStr::new(&local_name);
         let local_request = TwainRequest {
             msg: request.msg,
             body: RequestBody::SetupFileXfer(local_setup),

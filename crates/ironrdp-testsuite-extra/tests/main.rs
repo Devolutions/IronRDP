@@ -20,6 +20,7 @@ mod rdpdr_completion;
 #[cfg(windows)]
 mod rdpei_native;
 mod rdpeudp_tokio;
+mod rdptwain_native;
 mod static_channel;
 mod vmconnect;
 mod volume;

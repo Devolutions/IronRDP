@@ -1,5 +1,6 @@
 //! The platform-independent parts of `ironrdp-rdptwain-native`: the conversions between the wire structures and the
-//! ones `DSM_Entry` takes, the file transfer state, and the framing of Windows App's proxy pipe.
+//! ones `DSM_Entry` takes, the file transfer state, the framing of Windows App's proxy pipe, and the bound on the
+//! requests that wait for the worker thread.
 //!
 //! Expected layouts come from the TWAIN 2.4 specification (`twain.h`, 2-byte packing) and from
 //! `crates/ironrdp-rdptwain/PROTOCOL.md`.
@@ -14,6 +15,7 @@ use ironrdp_rdptwain_native::file_transfer::{FileTransfer, MAX_CHUNK_SIZE};
 use ironrdp_rdptwain_native::layout::{
     IMAGE_INFO_SIZE, capability_from_native, container_to_native, image_info_to_wire, packed_dib_len,
 };
+use ironrdp_rdptwain_native::pending::{MAX_PENDING_BYTES, MAX_PENDING_REQUESTS, PendingRequests};
 use ironrdp_rdptwain_native::proxy_frame::{Attachment, attach_request, parse_attach_response, with_trailer};
 use rstest::rstest;
 
@@ -308,14 +310,15 @@ impl Drop for TestDirectory {
     }
 }
 
-fn chunk_of(response: &TwainResponse) -> (u32, u32, &[u8]) {
+/// The total size, offset and bytes of a file transfer chunk, or `None` for another response.
+fn chunk_of(response: &TwainResponse) -> Option<(u32, u32, &[u8])> {
     match &response.body {
         ResponseBody::ImageFileXfer {
             total_size,
             offset,
             chunk,
-        } => (*total_size, *offset, chunk),
-        body => panic!("expected a file transfer chunk, got {body:?}"),
+        } => Some((*total_size, *offset, chunk)),
+        _ => None,
     }
 }
 
@@ -345,15 +348,15 @@ fn file_transfer_runs_once_then_serves_chunks_and_deletes_the_file() {
     assert_eq!(runs, 1);
     assert_eq!(first.return_code, TWRC_XFERDONE);
     let total_size = u32::try_from(content.len()).unwrap();
-    assert_eq!(chunk_of(&first), (total_size, 0, &content[..MAX_CHUNK_SIZE]));
+    assert_eq!(chunk_of(&first), Some((total_size, 0, &content[..MAX_CHUNK_SIZE])));
     assert_eq!(second.return_code, TWRC_XFERDONE);
     assert_eq!(
         chunk_of(&second),
-        (
+        Some((
             total_size,
             u32::try_from(MAX_CHUNK_SIZE).unwrap(),
             &content[MAX_CHUNK_SIZE..]
-        )
+        ))
     );
     // The chunk that reaches the end of the file deletes it.
     assert!(!file.exists());
@@ -396,4 +399,30 @@ fn file_transfer_without_a_set_up_file_fails() {
         transfer.request(Some(0), || panic!("the transfer must not run")),
         TwainResponse::failure(Operation::ImageFileXfer)
     );
+}
+
+// oracle: mutant the bound admits a request past MAX_PENDING_REQUESTS, or never gives back a released one
+#[test]
+fn pending_requests_stop_at_the_request_bound_until_one_is_released() {
+    let pending = PendingRequests::default();
+    for _ in 0..MAX_PENDING_REQUESTS {
+        assert!(pending.try_admit(16));
+    }
+
+    assert!(!pending.try_admit(16));
+    pending.release(16);
+    assert!(pending.try_admit(16));
+}
+
+// oracle: mutant the bound admits bytes past MAX_PENDING_BYTES, or overflows on a huge request
+#[test]
+fn pending_requests_stop_at_the_byte_bound() {
+    let pending = PendingRequests::default();
+    assert!(!pending.try_admit(usize::MAX));
+    assert!(pending.try_admit(MAX_PENDING_BYTES - 1));
+
+    assert!(!pending.try_admit(2));
+    assert!(pending.try_admit(1));
+    pending.release(MAX_PENDING_BYTES - 1);
+    assert!(pending.try_admit(MAX_PENDING_BYTES - 1));
 }
