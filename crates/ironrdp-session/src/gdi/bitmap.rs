@@ -132,7 +132,6 @@ pub(super) fn decode_cache_bitmap(
         encoding,
     } = bitmap;
     let bpp = session_bpp(color_depth, bpp);
-    let compressed = encoding == Encoding::Compressed;
     let width = usize::from(width);
     let height = usize::from(height);
     if width == 0 || height == 0 {
@@ -145,12 +144,12 @@ pub(super) fn decode_cache_bitmap(
         // gdi_Bitmap_Decompress reads them (FREERDP_FLIP_VERTICAL).
         buffer = ironrdp_graphics::nscodec::decode(data, bitmap.width, bitmap.height).ok()?;
         (&buffer, Layout::Bgrx32, width * Layout::Bgrx32.bytes_per_pixel())
-    } else if compressed && bpp == 32 {
+    } else if encoding == Encoding::Compressed && bpp == 32 {
         planar
             .decode_bitmap_stream_to_rgb24(data, &mut buffer, width, height)
             .ok()?;
         (&buffer, Layout::Rgb24, width * 3)
-    } else if compressed {
+    } else if encoding == Encoding::Compressed {
         let layout = match rle::decompress(data, &mut buffer, width, height, usize::from(bpp)).ok()? {
             RlePixelFormat::Rgb24 => Layout::Bgr24,
             RlePixelFormat::Rgb16 => Layout::Rgb16,

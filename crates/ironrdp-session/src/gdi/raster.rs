@@ -182,16 +182,12 @@ impl Pattern {
     /// leaves unchanged.
     fn is_background(&self, x: i32, y: i32) -> bool {
         match self {
-            Self::Mono { rows, origin, .. } => {
-                let index = |value: i32, origin: i32| usize::try_from((value - origin).rem_euclid(8)).unwrap_or(0);
-                rows[index(y, origin.1)] & (0x80 >> index(x, origin.0)) != 0
-            }
+            Self::Mono { rows, origin, .. } => mono_bit(rows, *origin, x, y),
             Self::Solid(_) | Self::Color { .. } => false,
         }
     }
 
     fn at(&self, x: i32, y: i32) -> u32 {
-        let index = |value: i32, origin: i32| usize::try_from((value - origin).rem_euclid(8)).unwrap_or(0);
         match self {
             Self::Solid(pixel) => *pixel,
             Self::Mono {
@@ -200,16 +196,25 @@ impl Pattern {
                 back,
                 origin,
             } => {
-                let row = rows[index(y, origin.1)];
-                if row & (0x80 >> index(x, origin.0)) != 0 {
+                if mono_bit(rows, *origin, x, y) {
                     *back
                 } else {
                     *fore
                 }
             }
-            Self::Color { pixels, origin } => pixels[index(y, origin.1) * 8 + index(x, origin.0)],
+            Self::Color { pixels, origin } => pixels[pattern_index(y, origin.1) * 8 + pattern_index(x, origin.0)],
         }
     }
+}
+
+/// The column or row of an 8x8 pattern that `value` falls on, the pattern starting at `origin`.
+fn pattern_index(value: i32, origin: i32) -> usize {
+    usize::try_from((value - origin).rem_euclid(8)).unwrap_or(0)
+}
+
+/// Whether pixel (`x`, `y`) is set in a monochrome pattern, which then takes the background color.
+fn mono_bit(rows: &[u8; 8], origin: (i32, i32), x: i32, y: i32) -> bool {
+    rows[pattern_index(y, origin.1)] & (0x80 >> pattern_index(x, origin.0)) != 0
 }
 
 pub(super) fn alpha_offset(format: PixelFormat) -> usize {
@@ -506,7 +511,7 @@ pub(super) fn fill_polygon(
     // Where each edge crossing the row starts the pixels to its right, and whether it goes down (1) or up (-1).
     let mut crossings: Vec<(i64, i32)> = Vec::with_capacity(points.len());
 
-    // A row is crossed at its center, y + 0.5, so rows from max_y on are below every edge.
+    // INVARIANT: a row is crossed at its center, y + 0.5, so rows from max_y on are below every edge.
     for y in clip.top.max(min_y)..clip.bottom.min(max_y) {
         crossings.clear();
         for (&(x0, y0), &(x1, y1)) in edges.clone() {

@@ -1580,14 +1580,21 @@ fn polygon_cb_background_mode_follows_the_high_bit_of_its_rop2() {
 const NO_FILL: u8 = 0x00;
 
 /// An EllipseSC order with every field present and a type change, R2_COPYPEN.
-fn ellipse_sc([left, top, right, bottom]: [u16; 4], fill_mode: u8, [r, g, b]: [u8; 3]) -> Vec<u8> {
+fn ellipse_sc(bounds: [u16; 4], fill_mode: u8, color: [u8; 3]) -> Vec<u8> {
+    ellipse_sc_with_rop2(bounds, R2_COPYPEN, fill_mode, color)
+}
+
+/// An EllipseSC order with every field present and a type change.
+fn ellipse_sc_with_rop2([left, top, right, bottom]: [u16; 4], rop2: u8, fill_mode: u8, [r, g, b]: [u8; 3]) -> Vec<u8> {
     let mut order = vec![0x09, 0x19, 0x7f];
     for value in [left, top, right, bottom] {
         order.extend_from_slice(&i16_bytes(value));
     }
-    order.extend_from_slice(&[R2_COPYPEN, fill_mode, r, g, b]);
+    order.extend_from_slice(&[rop2, fill_mode, r, g, b]);
     order
 }
+
+const R2_XORPEN: u8 = 0x07;
 
 /// The inclusive rectangle of an ellipse 11 pixels wide and 7 high, centered on (15, 13).
 const ELLIPSE_BOUNDS: [u16; 4] = [10, 10, 20, 16];
@@ -1618,6 +1625,25 @@ fn ellipse_outline_touches_its_rectangle_and_leaves_the_inside() {
     for (x, y) in [(15, 13), (11, 13), (15, 11), (10, 10), (20, 16)] {
         assert_eq!(pixel(&image, x, y), BLACK, "({x}, {y})");
     }
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.19 (EllipseSC: NOFILL draws the outline through bRop2) and MS-RDPEGDI
+// §2.2.2.2.1.1.1.6 (R2_XORPEN); on black, XOR leaves the same pixels as a copy only if no pixel is painted twice
+#[test]
+fn ellipse_outline_paints_each_pixel_once() {
+    let mut images = [R2_COPYPEN, R2_XORPEN].map(|rop2| {
+        let (mut stage, mut image) = stage(Some(32));
+        draw(
+            &mut stage,
+            &mut image,
+            1,
+            &ellipse_sc_with_rop2(ELLIPSE_BOUNDS, rop2, NO_FILL, [0xFF, 0, 0]),
+        );
+        image
+    });
+    let [copy, xor] = &mut images;
+    assert_eq!(pixel(copy, 10, 13), RED);
+    assert!(copy.data() == xor.data(), "XOR painted some outline pixel twice");
 }
 
 // oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.19 (EllipseSC: ALTERNATE fills the ellipse inscribed in the inclusive
@@ -1789,6 +1815,20 @@ fn save_bitmap_restores_within_the_order_bounds() {
     assert_eq!(pixel(&image, 2, 0), BLUE);
 }
 
+// oracle: mutant guard against clipping a save to the order bounds, which MS-RDPEGDI §2.2.2.2.1.1.2 applies to what an
+// order renders: a save renders nothing, so the whole rectangle is saved
+#[test]
+fn save_bitmap_saves_the_whole_rectangle_whatever_the_bounds() {
+    let (mut stage, mut image) = stage(Some(32));
+    let mut orders = opaque_rect(0, 0, 3, 3, [0xFF, 0, 0]);
+    orders.extend_from_slice(&with_bounds(save_bitmap(0, [0, 0, 2, 2], SV_SAVEBITS), 1, [0, 0, 0, 0]));
+    orders.extend_from_slice(&opaque_rect(0, 0, 16, 16, [0, 0, 0xFF]));
+    orders.extend_from_slice(&save_bitmap(0, [0, 0, 2, 2], SV_RESTOREBITS));
+    draw(&mut stage, &mut image, 4, &orders);
+    assert_eq!(pixel(&image, 0, 0), RED);
+    assert_eq!(pixel(&image, 2, 2), RED);
+}
+
 // oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.12 (SaveBitmap saves and restores "a rectangle of the screen image")
 #[test]
 fn save_bitmap_works_on_the_screen_while_an_offscreen_bitmap_is_the_target() {
@@ -1812,9 +1852,10 @@ fn save_bitmap_works_on_the_screen_while_an_offscreen_bitmap_is_the_target() {
     assert_eq!(pixel(&image, 8, 8), GREEN, "the offscreen bitmap was left alone");
 }
 
+// The marker sits outside `proptest!`, where clippy rejects non-ASCII text.
+// oracle: property round-trip (MS-RDPEGDI §2.2.2.2.1.1.2.12: SV_RESTOREBITS draws back what SV_SAVEBITS stored at the
+// same SavedBitmapPosition), for rectangles of one to three strips anywhere in the first 20 bands
 proptest! {
-    // oracle: property round-trip (MS-RDPEGDI section 2.2.2.2.1.1.2.12: SV_RESTOREBITS draws back what SV_SAVEBITS stored at
-    // the same SavedBitmapPosition), for rectangles of one to three strips anywhere in the first 20 bands
     #[test]
     fn save_bitmap_round_trips_any_rectangle(
         (left, width) in (0u16..SIZE).prop_flat_map(|left| (Just(left), 1..=(SIZE - left).min(24))),

@@ -367,7 +367,9 @@ fn confirm_active_advertises_drawing_orders_only_when_enabled() {
             })
             .unwrap()
     };
-    // Every order index, and whether the session renders it.
+    // oracle: spec MS-RDPBCGR §2.2.7.1.3 (orderSupport flags the primary orders the client supports): an order is
+    // advertised when tests/session/drawing_orders.rs shows the session drawing it, as for SaveBitmap, PolygonSC,
+    // PolygonCB, EllipseSC and EllipseCB
     let indices = [
         (OrderSupportIndex::DstBlt, "DstBlt", true),
         (OrderSupportIndex::PatBlt, "PatBlt", true),
@@ -399,7 +401,7 @@ fn confirm_active_advertises_drawing_orders_only_when_enabled() {
     }
     // oracle: spec MS-RDPBCGR §2.2.7.1.3 (desktopSaveSize is assumed to be 480 * 480 whatever the client sends) and
     // MS-RDPEGDI §3.2.1.2 (the Save Bitmap is 480 by 480 pixels)
-    assert_eq!(order.desktop_save_size(), 480 * 480);
+    assert_eq!(order_field(&order, DESKTOP_SAVE_SIZE), (480 * 480u32).to_le_bytes());
 
     // The session draws 8x8 color brushes only.
     let brush_level = |sets: &[CapabilitySet]| {
@@ -1055,18 +1057,26 @@ fn active_processor_processes_the_pdu_after_an_informational_server_redirection(
     assert!(matches!(outputs.as_slice(), [ProcessorOutput::DeactivateAll]));
 }
 
-/// Whether the Order Capability Set of the Confirm Active PDU sets ORDERFLAGS_EX_CACHE_BITMAP_REV3_SUPPORT.
-fn advertises_cache_bitmap_rev3(drawing_orders: bool, codecs: Vec<Codec>) -> bool {
-    use ironrdp_pdu::rdp::capability_sets::OrderSupportExFlags;
+/// Where `orderSupportExFlags` lies in the body of an Order Capability Set ([MS-RDPBCGR] 2.2.7.1.3).
+const ORDER_SUPPORT_EX_FLAGS: core::ops::Range<usize> = 66..68;
+/// Where `desktopSaveSize` lies in the body of an Order Capability Set ([MS-RDPBCGR] 2.2.7.1.3).
+const DESKTOP_SAVE_SIZE: core::ops::Range<usize> = 72..76;
 
-    confirm_active_capabilities_with_codecs(drawing_orders, codecs)
+/// The bytes of a field of an encoded Order Capability Set body.
+fn order_field(order: &ironrdp_pdu::rdp::capability_sets::Order, range: core::ops::Range<usize>) -> Vec<u8> {
+    encode_vec(order).unwrap()[range].to_vec()
+}
+
+/// Whether the Order Capability Set of the Confirm Active PDU sets ORDERFLAGS_EX_CACHE_BITMAP_REV3_SUPPORT (0x0002).
+fn advertises_cache_bitmap_rev3(drawing_orders: bool, codecs: Vec<Codec>) -> bool {
+    let flags = confirm_active_capabilities_with_codecs(drawing_orders, codecs)
         .iter()
         .find_map(|set| match set {
-            CapabilitySet::Order(order) => Some(order.order_support_ex_flags()),
+            CapabilitySet::Order(order) => Some(order_field(order, ORDER_SUPPORT_EX_FLAGS)),
             _ => None,
         })
-        .unwrap()
-        .contains(OrderSupportExFlags::CACHE_BITMAP_REV3_SUPPORT)
+        .unwrap();
+    u16::from_le_bytes([flags[0], flags[1]]) & 0x0002 != 0
 }
 
 // oracle: spec MS-RDPEGDI §3.2.5.1.2.1.7 (ORDERFLAGS_EX_CACHE_BITMAP_REV3_SUPPORT advertises Cache Bitmap Revision 3)

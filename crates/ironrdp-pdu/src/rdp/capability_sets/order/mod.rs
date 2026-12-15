@@ -109,16 +109,6 @@ impl Order {
     pub fn get_support_flag(&mut self, flag: OrderSupportIndex) -> bool {
         self.order_support[usize::from(flag.as_u8())] == 1
     }
-
-    /// The `orderSupportExFlags` field.
-    pub fn order_support_ex_flags(&self) -> OrderSupportExFlags {
-        self.order_support_ex_flags
-    }
-
-    /// The `desktopSaveSize` field.
-    pub fn desktop_save_size(&self) -> u32 {
-        self.desktop_save_size
-    }
 }
 
 impl Encode for Order {
