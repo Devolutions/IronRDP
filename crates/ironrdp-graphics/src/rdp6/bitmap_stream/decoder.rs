@@ -206,10 +206,7 @@ impl<'a> BitmapStreamDecoderImpl<'a> {
         let b_plane = &planes[b_offset..b_offset + self.full_plane_size];
 
         for (((pixel, &r), &g), &b) in dst.chunks_exact_mut(CHANNELS).zip(r_plane).zip(g_plane).zip(b_plane) {
-            pixel[..3].copy_from_slice(&[r, g, b]);
-            if CHANNELS == 4 {
-                pixel[3] = 0xFF;
-            }
+            write_rgb_pixel::<CHANNELS>(pixel, [r, g, b]);
         }
     }
 
@@ -241,10 +238,7 @@ impl<'a> BitmapStreamDecoderImpl<'a> {
             // MS-RDPEGDI §3.1.9.1.2 describes a swap in the 24 bpp source.
             // The wire format decides the correction for both RGB and RGBA destinations.
             let rgb = if params.alpha { [r, g, b] } else { [b, g, r] };
-            pixel[..3].copy_from_slice(&rgb);
-            if CHANNELS == 4 {
-                pixel[3] = 0xFF;
-            }
+            write_rgb_pixel::<CHANNELS>(pixel, rgb);
         }
     }
 
@@ -282,6 +276,14 @@ impl<'a> BitmapStreamDecoderImpl<'a> {
         }
 
         Ok(())
+    }
+}
+
+#[inline]
+fn write_rgb_pixel<const CHANNELS: usize>(pixel: &mut [u8], rgb: [u8; 3]) {
+    pixel[..3].copy_from_slice(&rgb);
+    if CHANNELS == 4 {
+        pixel[3] = 0xFF;
     }
 }
 
@@ -333,13 +335,13 @@ impl BitmapStreamDecoder {
 
     /// Append top-down RGBA pixels in one pass over the color planes.
     ///
-    /// The [RDP 6.0 bitmap stream] can contain an alpha plane. As in
-    /// [`Self::decode_bitmap_stream_to_rgb24`], the decoder reads that plane
-    /// and discards it. The output is opaque. EGFX can supply opacity in a
-    /// separate [Alpha command].
+    /// The [RDP6_BITMAP_STREAM] can contain an alpha plane.
+    /// As in [`Self::decode_bitmap_stream_to_rgb24`], the decoder reads that plane and discards it.
+    /// The output is opaque.
+    /// EGFX can supply opacity in a separate [ALPHACODEC_BITMAP_STREAM].
     ///
-    /// [RDP 6.0 bitmap stream]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi/9b422f69-8e05-4c6d-b6fb-fa02ef75a8f2
-    /// [Alpha command]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/4c14f2a6-a025-476f-aa33-30f1718bd015
+    /// [RDP6_BITMAP_STREAM]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi/9b422f69-8e05-4c6d-b6fb-fa02ef75a8f2
+    /// [ALPHACODEC_BITMAP_STREAM]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/4c14f2a6-a025-476f-aa33-30f1718bd015
     pub fn decode_bitmap_stream_to_rgba32(
         &mut self,
         bitmap_data: &[u8],

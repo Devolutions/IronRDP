@@ -28,7 +28,7 @@ fn short_rgba_body_is_rejected_before_allocating(#[case] stream: &[u8]) {
     assert_eq!(output.capacity(), 0);
 }
 
-// oracle: reference the original RGB samples of a lossless ARGB stream.
+// oracle: property round-trip of the RGB samples in a lossless ARGB stream.
 // The fourth output byte is always opaque, regardless of input opacity.
 proptest! {
     #[test]
