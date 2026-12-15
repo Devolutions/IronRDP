@@ -142,15 +142,15 @@ impl<'de> Decode<'de> for RemoteAppAuxPdu {
         ensure_size!(ctx: Self::NAME, in: src, size: HEADER_SIZE);
         let pdu_type = src.read_u32();
         let pdu_length = usize::try_from(src.read_u32()).unwrap_or(usize::MAX);
-        if !(HEADER_SIZE <= pdu_length && pdu_length - HEADER_SIZE <= src.len()) {
+        let Some(body) = crate::rest_of(src, pdu_length, HEADER_SIZE) else {
             return Err(invalid_field_err!(
                 Self::NAME,
                 "pduLength",
                 "PDU length does not fit its payload",
                 in: src
             ));
-        }
-        let mut body = ReadCursor::new(src.read_slice(pdu_length - HEADER_SIZE));
+        };
+        let mut body = ReadCursor::new(body);
 
         match pdu_type {
             PDU_TYPE_CAPS => {

@@ -667,7 +667,7 @@ impl RpcApp {
             }
         }
         #[cfg(not(windows))]
-        debug!(raised, "Presentation thread priority is only adjusted on Windows");
+        debug!(raised, "Not adjusting the presentation thread's priority off Windows");
     }
 
     /// Handles input and painting for a local RemoteApp window.
@@ -1324,8 +1324,15 @@ fn forward_input_event(
     to_session: &dyn Fn(f64, f64) -> Option<ironrdp::input::MousePosition>,
 ) {
     match event {
-        WindowEvent::KeyboardInput { event, .. } if is_connection_bar_shortcut(input_database, event) => {
-            notify_connection_bar_shortcut(input_target);
+        WindowEvent::KeyboardInput { event, .. }
+            if matches!(input_target, InputTarget::Direct(_)) && is_connection_bar_shortcut(input_database, event) =>
+        {
+            // Without the notify channel, the session drops the notification.
+            if let InputTarget::Direct(input_event_sender) = input_target
+                && let Err(error) = input_event_sender.try_send(RdpInputEvent::UiAutomationNotify)
+            {
+                debug!(%error, "Dropping the UI Automation notification");
+            }
         }
         WindowEvent::KeyboardInput { event, .. } => {
             if let Some(operations) = keyboard_operations(event) {
@@ -1407,7 +1414,9 @@ fn forward_input_event(
 /// Whether `event` presses Home while Ctrl and Alt are held: the shortcut with which Windows App activates its
 /// connection bar and notifies the session over the UI Automation notify channel.
 ///
-/// The key stays local, as in Windows App, so the session never sees Home pressed and ignores its release.
+/// For a session the viewer drives itself, the key stays local, as Ctrl+Alt+Home does in the Remote Desktop clients,
+/// so the session never sees Home pressed and ignores its release. The RPC daemon cannot forward the notification, so
+/// its sessions get the key.
 ///
 /// UNTESTED: winit key events cannot be built outside winit, so no test presses the shortcut.
 fn is_connection_bar_shortcut(input_database: &ironrdp::input::Database, event: &event::KeyEvent) -> bool {
@@ -1419,19 +1428,6 @@ fn is_connection_bar_shortcut(input_database: &ironrdp::input::Database, event: 
         // `ModifiersChanged` reports both modifiers as their left keys.
         && input_database.is_key_pressed(CONTROL_LEFT)
         && input_database.is_key_pressed(ALT_LEFT)
-}
-
-/// Sends the UI Automation notification for the connection bar shortcut.
-fn notify_connection_bar_shortcut(input_target: &InputTarget) {
-    match input_target {
-        InputTarget::Direct(input_event_sender) => {
-            // Without the notify channel, the session drops the notification.
-            if let Err(error) = input_event_sender.try_send(RdpInputEvent::UiAutomationNotify) {
-                debug!(%error, "Dropping the UI Automation notification");
-            }
-        }
-        InputTarget::Rpc(_) => debug!("The RPC daemon does not forward the UI Automation notification"),
-    }
 }
 
 /// Releases every key and mouse button the session still holds pressed.

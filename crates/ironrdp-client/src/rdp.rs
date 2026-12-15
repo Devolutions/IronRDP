@@ -2945,17 +2945,17 @@ fn build_connector(
     #[cfg(feature = "rdsredir")]
     {
         drdynvc = crate::rdsredir::attach(
+            output_event_sender,
             drdynvc,
             &config.channels.uri_redirection,
             config.channels.remoteapp_aux_redirection,
             config.connector.remote_application_mode,
-            output_event_sender,
         );
     }
 
     #[cfg(feature = "rdsext")]
     {
-        drdynvc = crate::rdsext::attach(drdynvc, &config.channels, &config.connector, input_sender)?;
+        drdynvc = crate::rdsext::attach(input_sender, drdynvc, &config.channels, &config.connector)?;
     }
 
     #[cfg(feature = "entra-auth")]

@@ -68,6 +68,7 @@ impl UriLauncher {
 
     /// Reserves room to open `uri`, or returns `None` when the launch limits are reached.
     pub fn reserve(&self, uri: &str) -> Option<LaunchSlot> {
+        // The limits count the URI's UTF-16 bytes, two per code unit.
         let size = uri.encode_utf16().count() * 2;
         let mut usage = self.shared.usage.lock().unwrap_or_else(PoisonError::into_inner);
         if !(usage.launches < MAX_OUTSTANDING_LAUNCHES && usage.bytes + size <= MAX_QUEUED_URI_BYTES) {

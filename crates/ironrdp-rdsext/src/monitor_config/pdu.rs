@@ -89,17 +89,17 @@ impl CapabilitySet {
         }
         let version = CapsVersion(src.read_u32());
         let length = usize::try_from(src.read_u32()).unwrap_or(usize::MAX);
-        if !(CAPABILITY_SET_HEADER_SIZE <= length && length - CAPABILITY_SET_HEADER_SIZE <= src.len()) {
+        let Some(data) = crate::rest_of(src, length, CAPABILITY_SET_HEADER_SIZE) else {
             return Err(invalid_field_err!(
                 "capabilitySetLength",
                 "capability set length does not fit its payload",
                 in: src
             ));
-        }
+        };
 
         Ok(Self {
             version,
-            data: src.read_slice(length - CAPABILITY_SET_HEADER_SIZE).to_vec(),
+            data: data.to_vec(),
         })
     }
 }
@@ -226,14 +226,19 @@ impl MonitorRecord {
     fn decode(src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
         ensure_size!(in: src, size: MONITOR_RECORD_HEADER_SIZE);
         let size = usize::try_from(src.read_u32()).unwrap_or(usize::MAX);
-        if !(MONITOR_RECORD_HEADER_SIZE <= size && size - 4 /* Size */ <= src.len()) {
+        let record = if MONITOR_RECORD_HEADER_SIZE <= size {
+            crate::rest_of(src, size, 4 /* Size */)
+        } else {
+            None
+        };
+        let Some(record) = record else {
             return Err(invalid_field_err!(
                 "monitorRecordSize",
                 "monitor record size does not fit its payload",
                 in: src
             ));
-        }
-        let mut record = ReadCursor::new(src.read_slice(size - 4 /* Size */));
+        };
+        let mut record = ReadCursor::new(record);
         let kind = MonitorRecordKind(record.read_u32());
         let key = MonitorKey::decode(&mut record);
 
@@ -366,14 +371,14 @@ impl<'de> Decode<'de> for MonitorConfigPdu {
         ensure_size!(in: src, size: HEADER_SIZE);
         let pdu_length = usize::try_from(src.read_u32()).unwrap_or(usize::MAX);
         let command_id = src.read_u32();
-        if !(HEADER_SIZE <= pdu_length && pdu_length - HEADER_SIZE <= src.len()) {
+        let Some(body) = crate::rest_of(src, pdu_length, HEADER_SIZE) else {
             return Err(invalid_field_err!(
                 "pduLength",
                 "monitor configuration PDU length does not fit its payload",
                 in: src
             ));
-        }
-        let mut body = ReadCursor::new(src.read_slice(pdu_length - HEADER_SIZE));
+        };
+        let mut body = ReadCursor::new(body);
 
         let pdu = match command_id {
             CMDID_CAPS_ADVERTISE => {

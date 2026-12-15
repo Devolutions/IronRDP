@@ -422,22 +422,27 @@ async fn pipe_whose_local_end_falls_too_far_behind_is_closed() {
     assert!(handle.is_current(&event));
 }
 
-// oracle: mutant an answered open, or a pipe shared again under the same identifier, timed out by the first timer
-#[rstest]
-#[case::answered(true)]
-#[case::shared_again(false)]
+// oracle: mutant an answered open timed out by its timer
 #[tokio::test(start_paused = true)]
-async fn answered_open_does_not_time_out(#[case] answer: bool) {
+async fn answered_open_does_not_time_out() {
     let (mut bridge, handle, mut events) = bridge(Vec::new());
     handle.pipe_shared(PipeId(3), "pipe");
-    if answer {
-        bridge.open_pipe_result(PipeId(3), 0);
-    } else {
-        tokio::time::advance(OPEN_PIPE_TIMEOUT / 2).await;
-        handle.pipe_removed(PipeId(3));
-        handle.pipe_shared(PipeId(3), "pipe");
-        bridge.open_pipe_result(PipeId(3), 0);
-    }
+    bridge.open_pipe_result(PipeId(3), 0);
+
+    let event = tokio::time::timeout(OPEN_PIPE_TIMEOUT * 2, events.recv()).await;
+
+    assert!(event.is_err(), "unexpected event: {event:?}");
+}
+
+// oracle: mutant a pipe shared again under the same identifier timed out by the timer of the earlier share
+#[tokio::test(start_paused = true)]
+async fn a_pipe_shared_again_is_not_timed_out_by_the_earlier_share() {
+    let (mut bridge, handle, mut events) = bridge(Vec::new());
+    handle.pipe_shared(PipeId(3), "pipe");
+    tokio::time::advance(OPEN_PIPE_TIMEOUT / 2).await;
+    handle.pipe_removed(PipeId(3));
+    handle.pipe_shared(PipeId(3), "pipe");
+    bridge.open_pipe_result(PipeId(3), 0);
 
     let event = tokio::time::timeout(OPEN_PIPE_TIMEOUT * 2, events.recv()).await;
 

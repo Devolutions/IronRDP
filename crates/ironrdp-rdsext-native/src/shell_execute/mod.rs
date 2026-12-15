@@ -52,31 +52,27 @@ impl ShellExecuteBackend {
         }
     }
 
-    fn decide(&self, uri: &str) -> (UriDecision, UriLaunchState, Option<LaunchSlot>) {
+    fn decide(&self, uri: &str) -> (UriLaunchState, Option<LaunchSlot>) {
         if !(uri.encode_utf16().count() <= MAX_URI_LENGTH && self.allow_list.covers(uri)) {
-            return (
-                UriDecision::NotAllowed,
-                UriLaunchState::Refused(UriDecision::NotAllowed),
-                None,
-            );
+            return (UriLaunchState::Refused(UriDecision::NotAllowed), None);
         }
         let Some(slot) = self.launcher.reserve(uri) else {
-            return (UriDecision::Busy, UriLaunchState::Refused(UriDecision::Busy), None);
+            return (UriLaunchState::Refused(UriDecision::Busy), None);
         };
         if self.confirm {
-            return (UriDecision::Launch, UriLaunchState::AwaitingConfirmation, Some(slot));
+            return (UriLaunchState::AwaitingConfirmation, Some(slot));
         }
         if slot.launch() {
-            (UriDecision::Launch, UriLaunchState::Launched, None)
+            (UriLaunchState::Launched, None)
         } else {
-            (UriDecision::Failed, UriLaunchState::Refused(UriDecision::Failed), None)
+            (UriLaunchState::Refused(UriDecision::Failed), None)
         }
     }
 }
 
 impl ShellExecuteHandler for ShellExecuteBackend {
     fn uri_requested(&mut self, request_id: u32, uri: &str) -> UriDecision {
-        let (decision, state, slot) = self.decide(uri);
+        let (state, slot) = self.decide(uri);
         debug!(request_id, ?state, "Handled a redirected URI");
         (self.report)(UriLaunchRequest {
             request_id,
@@ -84,7 +80,7 @@ impl ShellExecuteHandler for ShellExecuteBackend {
             state,
             slot,
         });
-        decision
+        state.decision()
     }
 }
 
@@ -97,6 +93,16 @@ pub enum UriLaunchState {
     AwaitingConfirmation,
     /// The client refused the URI for this reason.
     Refused(UriDecision),
+}
+
+impl UriLaunchState {
+    /// The answer the server gets: an allowed URI is accepted whether it opens now or waits for confirmation.
+    fn decision(self) -> UriDecision {
+        match self {
+            Self::Launched | Self::AwaitingConfirmation => UriDecision::Launch,
+            Self::Refused(decision) => decision,
+        }
+    }
 }
 
 /// A session host's request to open a URI on the client, as the client handled it.

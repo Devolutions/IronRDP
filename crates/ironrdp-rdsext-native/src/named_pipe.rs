@@ -69,17 +69,10 @@ pub enum PipeEvent {
 ///
 /// The bridge runs its I/O on `runtime` and reports what the session loop must send as [`PipeEvent`]s.
 /// The session loop applies only the events [`PipeBridgeHandle::is_current`] accepts.
+#[derive(Debug)]
 pub struct PipeBridge {
     pipes: Vec<SharedPipe>,
     handle: PipeBridgeHandle,
-}
-
-impl core::fmt::Debug for PipeBridge {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("PipeBridge")
-            .field("pipes", &self.pipes)
-            .finish_non_exhaustive()
-    }
 }
 
 /// The session loop's side of a [`PipeBridge`], which tracks the identifiers the processor assigns.
@@ -456,6 +449,8 @@ async fn open_local_pipe(path: &str) -> std::io::Result<tokio::net::windows::nam
         match ClientOptions::new().pipe_mode(mode).open(path) {
             Ok(pipe) => return Ok(pipe),
             Err(error) if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER) && mode == PipeMode::Message => {
+                // A byte-type pipe carries a stream without message boundaries, so the reads the bridge forwards
+                // split or join its bytes freely without losing anything the pipe kept.
                 mode = PipeMode::Byte;
             }
             Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) && tokio::time::Instant::now() < deadline => {

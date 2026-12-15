@@ -232,15 +232,15 @@ fn decode_header<'de>(src: &mut ReadCursor<'de>) -> DecodeResult<(u16, ReadCurso
     let pdu_type = src.read_u16();
     let _reserved = src.read_u16();
     let pdu_length = usize::try_from(src.read_u32()).unwrap_or(usize::MAX);
-    if !(HEADER_SIZE <= pdu_length && pdu_length - HEADER_SIZE <= src.len()) {
+    let Some(body) = crate::rest_of(src, pdu_length, HEADER_SIZE) else {
         return Err(invalid_field_err!(
             ShellExecutePdu::NAME,
             "pduLength",
             "PDU length does not fit its payload",
             in: src
         ));
-    }
-    Ok((pdu_type, ReadCursor::new(src.read_slice(pdu_length - HEADER_SIZE))))
+    };
+    Ok((pdu_type, ReadCursor::new(body)))
 }
 
 /// Decodes a URI request body, rejecting what Windows App answers as malformed.
@@ -264,15 +264,22 @@ fn decode_uri_request(body: &mut ReadCursor<'_>) -> DecodeResult<UriRequest> {
             in: body
         ));
     }
-    let units: Vec<u16> = core::iter::repeat_with(|| body.read_u16()).take(uri_size / 2).collect();
-    if units.contains(&0) {
-        return Err(invalid_field_err!(CTX, "uri", "URI contains a NUL character", in: body));
+    let units = body
+        .read_slice(uri_size)
+        .chunks_exact(2)
+        .map(|unit| u16::from_le_bytes([unit[0], unit[1]]));
+    let mut uri = String::with_capacity(uri_size / 2);
+    for character in char::decode_utf16(units) {
+        match character {
+            Ok('\0') => return Err(invalid_field_err!(CTX, "uri", "URI contains a NUL character", in: body)),
+            Ok(character) => uri.push(character),
+            Err(_) => return Err(invalid_field_err!(CTX, "uri", "URI is not valid UTF-16", in: body)),
+        }
     }
-    let uri =
-        String::from_utf16(&units).map_err(|_| invalid_field_err!(CTX, "uri", "URI is not valid UTF-16", in: body))?;
     Ok(UriRequest { request_id, uri })
 }
 
+/// Size of `value` in UTF-16, in bytes: two per code unit.
 fn utf16_size(value: &str) -> usize {
     value.encode_utf16().count() * 2
 }

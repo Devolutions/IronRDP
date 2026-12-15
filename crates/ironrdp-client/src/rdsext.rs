@@ -60,10 +60,10 @@ pub(crate) fn apply_properties(config: &mut MonitorConfigurationConfig, properti
 /// Named pipe redirection moves the bytes on the tokio runtime the call runs in, so configuring shared pipes without
 /// one fails.
 pub(crate) fn attach(
+    input_sender: &RdpInputSender,
     mut drdynvc: DrdynvcClient,
     channels: &crate::config::ChannelConfig,
     connector: &ironrdp_connector::Config,
-    input_sender: &RdpInputSender,
 ) -> ironrdp_connector::ConnectorResult<DrdynvcClient> {
     if channels.uia_notify {
         drdynvc = drdynvc.with_dynamic_channel(NotifyClient::new());
@@ -111,6 +111,7 @@ pub(crate) fn attach(
             ),
             state,
             layout_changed: false,
+            retry_in_full: false,
         });
     }
 
@@ -179,15 +180,7 @@ pub(crate) fn observe_input(active_stage: &mut ActiveStage, event: &RdpInputEven
             height,
             scale_factor,
             physical_size,
-        } => vec![LayoutMonitor {
-            left: 0,
-            top: 0,
-            width: u32::from(*width),
-            height: u32::from(*height),
-            physical_size: *physical_size,
-            desktop_scale_factor: (*scale_factor != 0).then_some(*scale_factor),
-            device_scale_factor: None,
-        }],
+        } => vec![desktop_monitor(*width, *height, *physical_size, *scale_factor, None)],
         RdpInputEvent::MonitorLayout(layout) => layout
             .monitors()
             .iter()
@@ -263,18 +256,35 @@ pub(crate) fn flush(
     Ok(false)
 }
 
+/// The single desktop of `width` by `height` pixels at the origin; a desktop scale factor of 0 means none was given.
+fn desktop_monitor(
+    width: u16,
+    height: u16,
+    physical_size: Option<(u32, u32)>,
+    desktop_scale_factor: u32,
+    device_scale_factor: Option<u32>,
+) -> LayoutMonitor {
+    LayoutMonitor {
+        left: 0,
+        top: 0,
+        width: u32::from(width),
+        height: u32::from(height),
+        physical_size,
+        desktop_scale_factor: (desktop_scale_factor != 0).then_some(desktop_scale_factor),
+        device_scale_factor,
+    }
+}
+
 /// The layout the connection starts with: the GCC monitor layout, or the single desktop.
 fn initial_layout(connector: &ironrdp_connector::Config) -> Vec<LayoutMonitor> {
     let Some(monitors) = &connector.monitor_layout else {
-        return vec![LayoutMonitor {
-            left: 0,
-            top: 0,
-            width: u32::from(connector.desktop_size.width),
-            height: u32::from(connector.desktop_size.height),
-            physical_size: connector.desktop_physical_size,
-            desktop_scale_factor: (connector.desktop_scale_factor != 0).then_some(connector.desktop_scale_factor),
-            device_scale_factor: connector.device_scale_factor,
-        }];
+        return vec![desktop_monitor(
+            connector.desktop_size.width,
+            connector.desktop_size.height,
+            connector.desktop_physical_size,
+            connector.desktop_scale_factor,
+            connector.device_scale_factor,
+        )];
     };
     // The extended data applies only when it has one entry per monitor, as in the GCC block.
     let extended = connector
@@ -387,6 +397,8 @@ struct MonitorConfigChannel {
     state: Arc<Mutex<LayoutState>>,
     /// Whether the layout changed since the last update.
     layout_changed: bool,
+    /// Whether the last update failed to encode, so the next one describes every monitor.
+    retry_in_full: bool,
 }
 
 struct LayoutState {
@@ -422,27 +434,34 @@ impl MonitorConfigChannel {
         }
     }
 
+    /// Encodes the update for a changed layout.
+    ///
+    /// An update that fails to encode leaves the layout changed, and the next one describes every monitor, as what
+    /// the server last received is then not known.
+    ///
+    /// UNTESTED: encoding a monitor update does not fail in practice, so no test reaches the retry.
     fn layout_update(&mut self) -> PduResult<Vec<SvcMessage>> {
-        self.layout_changed = false;
         let Some(version) = self.client.negotiated_version() else {
+            self.layout_changed = false;
             return Ok(Vec::new());
         };
-        let records = if self.client.incremental_updates_enabled() {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let incremental = if self.client.incremental_updates_enabled() && !self.retry_in_full {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let current = state.describe(version);
-            let records = ironrdp_rdsext_native::monitors::changes(&state.sent, &current);
-            if records.is_some() {
-                state.sent = current;
-            }
-            records
+            ironrdp_rdsext_native::monitors::changes(&state.sent, &current).map(|records| (records, current))
         } else {
             None
         };
-        match records {
-            Some(records) => self.client.send_changes(records),
+        let result = match incremental {
+            Some((records, current)) => self.client.send_changes(records).inspect(|_| {
+                self.state.lock().unwrap_or_else(PoisonError::into_inner).sent = current;
+            }),
             // A full update asks the handler for every monitor, which records what it sent.
             None => self.client.send_full_update(),
-        }
+        };
+        self.layout_changed = result.is_err();
+        self.retry_in_full = result.is_err();
+        result
     }
 }
 
@@ -455,6 +474,7 @@ impl DvcProcessor for MonitorConfigChannel {
 
     fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
         self.layout_changed = false;
+        self.retry_in_full = false;
         self.client.start(channel_id)
     }
 

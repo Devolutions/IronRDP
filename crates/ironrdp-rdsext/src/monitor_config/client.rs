@@ -177,10 +177,8 @@ impl MonitorConfigClient {
         };
 
         // Windows App accepts the confirm when it names an advertised version at least as long as the advertised set.
-        let advertised = Self::advertised_capability_sets().into_iter().any(|advertised| {
-            advertised.version == capability_set.version && advertised.data.len() <= capability_set.data.len()
-        });
-        if !advertised {
+        // The advertised sets carry no data, so every confirmed set is long enough.
+        if !matches!(capability_set.version, CapsVersion::V1 | CapsVersion::V1_1) {
             // Windows App fails the PDU and keeps waiting for a confirm it can accept.
             warn!(
                 version = capability_set.version.0,

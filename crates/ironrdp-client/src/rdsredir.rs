@@ -112,11 +112,11 @@ pub(crate) fn broker_allow_list(settings: &serde_json::Value) -> Vec<String> {
 /// Registers the ShellExecute redirection channel, and in RemoteApp sessions the RemoteApp auxiliary redirection
 /// channel, as configured.
 pub(crate) fn attach(
+    output_event_sender: &OutputEventSender,
     mut drdynvc: DrdynvcClient,
     uri_redirection: &UriRedirectionConfig,
     remoteapp_aux_redirection: bool,
     remote_application_mode: bool,
-    output_event_sender: &OutputEventSender,
 ) -> DrdynvcClient {
     if let Some(allow_list) = uri_redirection.effective_allow_list() {
         debug!(rules = allow_list.len(), "Registering ShellExecute redirection");
