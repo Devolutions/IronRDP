@@ -287,6 +287,11 @@ pub fn install(sh: &Shell) -> anyhow::Result<()> {
     Ok(())
 }
 
+// The Remote Guard filters run only a few tests but compile each entire suite.
+// Skip optimization for those test binaries without changing their dependencies' profiles.
+const REMOTE_GUARD_CORE_PROFILE: &str = "profile.test.package.ironrdp-testsuite-core.opt-level=0";
+const REMOTE_GUARD_EXTRA_PROFILE: &str = "profile.test.package.ironrdp-testsuite-extra.opt-level=0";
+
 pub fn tests_compile(sh: &Shell) -> anyhow::Result<()> {
     let _s = Section::new("TESTS-COMPILE");
     cmd!(
@@ -363,12 +368,12 @@ pub fn tests_compile(sh: &Shell) -> anyhow::Result<()> {
     .run()?;
     cmd!(
         sh,
-        "{CARGO} test -p ironrdp-testsuite-core --features remote-guard --locked --no-run"
+        "{CARGO} test -p ironrdp-testsuite-core --features remote-guard --locked --config {REMOTE_GUARD_CORE_PROFILE} --no-run"
     )
     .run()?;
     cmd!(
         sh,
-        "{CARGO} test -p ironrdp-testsuite-extra --features remote-guard --locked --no-run"
+        "{CARGO} test -p ironrdp-testsuite-extra --features remote-guard --locked --config {REMOTE_GUARD_EXTRA_PROFILE} --no-run"
     )
     .run()?;
     cmd!(
@@ -395,7 +400,12 @@ pub fn tests_run_base(sh: &Shell) -> anyhow::Result<()> {
 }
 
 pub fn tests_run_feature_variants(sh: &Shell) -> anyhow::Result<()> {
-    let _s = Section::new("TESTS-RUN-FEATURE-VARIANTS");
+    tests_run_package_variants(sh)?;
+    tests_run_testsuite_variants(sh)
+}
+
+pub fn tests_run_package_variants(sh: &Shell) -> anyhow::Result<()> {
+    let _s = Section::new("TESTS-RUN-PACKAGE-VARIANTS");
     cmd!(sh, "{CARGO} test --locked -p ffi --lib").run()?;
     cmd!(
         sh,
@@ -458,14 +468,20 @@ pub fn tests_run_feature_variants(sh: &Shell) -> anyhow::Result<()> {
         "{CARGO} test -p ironrdp-rdpeudp-tokio --features ice,rustls-ring --locked"
     )
     .run()?;
+    println!("All good!");
+    Ok(())
+}
+
+pub fn tests_run_testsuite_variants(sh: &Shell) -> anyhow::Result<()> {
+    let _s = Section::new("TESTS-RUN-TESTSUITE-VARIANTS");
     cmd!(
         sh,
-        "{CARGO} test -p ironrdp-testsuite-core --features remote-guard --locked -- connector::remote_guard"
+        "{CARGO} test -p ironrdp-testsuite-core --features remote-guard --locked --config {REMOTE_GUARD_CORE_PROFILE} -- connector::remote_guard"
     )
     .run()?;
     cmd!(
         sh,
-        "{CARGO} test -p ironrdp-testsuite-extra --features remote-guard --locked -- client::remote_guard"
+        "{CARGO} test -p ironrdp-testsuite-extra --features remote-guard --locked --config {REMOTE_GUARD_EXTRA_PROFILE} -- client::remote_guard"
     )
     .run()?;
     // The workspace run leaves `openh264-bundled` off. These run whole targets, so a test

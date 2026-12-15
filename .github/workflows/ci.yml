@@ -148,6 +148,9 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2.9.1
         with:
+          # UNTESTED: Master must warm one cache per OS with both base and variant dependencies.
+          # Check that PR jobs restore the same key and do not rebuild those dependencies.
+          shared-key: ${{ matrix.os == 'windows' && 'checks-with-variants' || 'checks' }}
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Binary cache
@@ -156,12 +159,12 @@ jobs:
           path: ./.cargo/local_root/bin
           key: ${{ runner.os }}-bin-${{ github.job }}-${{ hashFiles('xtask/src/bin_version.rs') }}
 
-      - name: Tests (run)
-        if: matrix.os != 'windows'
+      - name: All tests
+        if: matrix.os == 'linux' || github.ref == 'refs/heads/master'
         run: cargo xtask check tests -v
 
-      - name: Windows base tests
-        if: matrix.os == 'windows'
+      - name: Base tests
+        if: matrix.os != 'linux' && github.ref != 'refs/heads/master'
         run: cargo xtask check tests --group base -v
 
       - name: Build ActiveX host harness
@@ -190,9 +193,23 @@ jobs:
       - name: Lock files
         run: cargo xtask check locks -v
 
-  windows-test-variants:
-    name: Windows feature-variant tests
-    runs-on: windows-latest
+  test-variants:
+    name: Tests [${{ matrix.os }}, ${{ matrix.group }}]
+    if: github.ref != 'refs/heads/master'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows
+            runner: windows-latest
+            group: package-variants
+          - os: windows
+            runner: windows-latest
+            group: testsuite-variants
+          - os: macos
+            runner: macos-latest
+            group: feature-variants
 
     steps:
       - name: Checkout
@@ -207,11 +224,14 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2.9.1
         with:
-          shared-key: checks
+          shared-key: ${{ matrix.os == 'windows' && 'checks-with-variants' || 'checks' }}
           save-if: false
 
       - name: Run feature-variant tests
-        run: cargo xtask check tests --group feature-variants -v
+        run: cargo xtask check tests --group ${{ matrix.group }} -v
+
+      - name: Lock files
+        run: cargo xtask check locks -v
 
   # Checking published crates against the lowest versions their requirements accept shows that each declared floor is real.
   # The Linux and Windows runs cover the `cfg(windows)` and `cfg(unix)` dependencies.
@@ -493,13 +513,19 @@ jobs:
   success:
     name: Success
     if: ${{ always() }}
-    needs: [formatting, test-settings, typos, openai-agent, checks, windows-test-variants, minimal-versions, fuzz, web, ffi, ffi-bindings-check, ffi-windows-production, feature-matrix-setup, feature-matrix]
+    needs: [formatting, test-settings, typos, openai-agent, checks, test-variants, minimal-versions, fuzz, web, ffi, ffi-bindings-check, ffi-windows-production, feature-matrix-setup, feature-matrix]
     runs-on: ubuntu-latest
 
     steps:
       - name: Check success
+        env:
+          JOBS: ${{ toJSON(needs) }}
         run: |
-          $results = '${{ toJSON(needs.*.result) }}' | ConvertFrom-Json
-          $succeeded = $($results | Where { $_ -Ne "success" }).Count -Eq 0
-          exit $(if ($succeeded) { 0 } else { 1 })
+          $jobs = $env:JOBS | ConvertFrom-Json -AsHashtable
+          foreach ($job in $jobs.Keys) {
+            $expected = if ($env:GITHUB_REF -eq 'refs/heads/master' -and $job -eq 'test-variants') { 'skipped' } else { 'success' }
+            if ($jobs[$job].result -ne $expected) {
+              throw "$job ended with $($jobs[$job].result), expected $expected"
+            }
+          }
         shell: pwsh
