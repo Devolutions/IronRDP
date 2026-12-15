@@ -26,6 +26,8 @@ fn early_capability_flags(config: Config) -> ClientEarlyCapabilityFlags {
         .expect("the connector emits early capability flags")
 }
 
+// oracle: spec MS-RDPBCGR §2.2.1.3.2 (RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL tells the server the client supports the
+// Graphics Pipeline Extension Protocol, which the configuration decides)
 #[test]
 fn dyn_vc_gfx_protocol_flag_matches_config() {
     let flags = |enabled| {

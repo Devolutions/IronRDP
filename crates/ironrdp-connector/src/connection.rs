@@ -2256,6 +2256,9 @@ impl Sequence for ClientConnector {
                                     requests_seen,
                                 }
                             }
+                            // The first step of a fresh sequence ends in one of the states above or fails.
+                            // This arm only keeps the sequence going if that ever changes; the public
+                            // CapabilitiesExchange state stays for embedders that match on it.
                             _ => ClientConnectorState::CapabilitiesExchange { connection_activation },
                         },
                     )

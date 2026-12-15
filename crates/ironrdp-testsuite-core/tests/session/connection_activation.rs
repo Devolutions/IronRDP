@@ -266,6 +266,7 @@ fn client_connector_stays_in_capabilities_exchange_on_deactivate_all() {
     );
 }
 
+// oracle: spec MS-RDPBCGR §1.3.1.3 (instead of reactivating, a server can end the session with a Set Error Info PDU)
 #[test]
 fn set_error_info_during_capabilities_exchange_surfaces_the_disconnect_reason() {
     // Instead of reactivating after a Deactivate-All, a server may end the session
@@ -297,6 +298,8 @@ fn set_error_info_during_capabilities_exchange_surfaces_the_disconnect_reason() 
 }
 
 /// A Server Status Info PDU frame, whose pduSource the server sets to zero ([MS-RDPBCGR] 2.2.5.2).
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/21cda270-0923-4302-898a-1b89f4c4904d
 fn status_info_frame(data: Vec<u8>) -> Vec<u8> {
     encode_server_share_control_from(share_data(ShareDataPdu::StatusInfoPdu(data)), 0)
 }
@@ -354,6 +357,7 @@ fn status_info_during_connection_finalization_is_skipped() {
     ));
 }
 
+// oracle: spec MS-RDPBCGR §2.2.5.1.1 (ERRINFO_NONE reports no error)
 #[test]
 fn none_error_info_during_capabilities_exchange_is_skipped() {
     // An ERRINFO_NONE Set Error Info PDU is informational, not a disconnect. It must
@@ -786,6 +790,8 @@ fn demand_active_on_the_io_channel_ends_bootstrapping() {
 }
 
 /// An ERRINFO_NONE Set Error Info PDU, which clears an error rather than reporting one ([MS-RDPBCGR] 2.2.5.1.1).
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a21a1bd9-2303-49c1-90ec-3932435c248c
 fn none_error_info_frame() -> Vec<u8> {
     encode_server_share_control(share_data(ShareDataPdu::ServerSetErrorInfo(ServerSetErrorInfoPdu(
         ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::None),
