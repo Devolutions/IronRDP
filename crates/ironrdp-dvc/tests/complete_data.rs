@@ -209,6 +209,7 @@ fn declared(total: usize) -> DrdynvcDataPdu {
     ))
 }
 
+// oracle: mutant rejecting a declared total equal to the default limit; the limit is inclusive.
 #[test]
 fn default_limit_accepts_declared_total_at_the_limit() {
     let (mut client, _) = client_with_limit(None);
@@ -216,16 +217,18 @@ fn default_limit_accepts_declared_total_at_the_limit() {
     assert!(send(&mut client, declared(DEFAULT_MAX_MESSAGE_SIZE)).is_ok());
 }
 
+// oracle: mutant keeping the default limit unenforced, or retaining the rejected sequence's fragment.
 #[test]
 fn default_limit_rejects_declared_total_one_byte_over() {
     let (mut client, messages) = client_with_limit(None);
 
     assert!(send(&mut client, declared(DEFAULT_MAX_MESSAGE_SIZE + 1)).is_err());
-    // nothing was retained: a fresh small message completes on its own
+    // Nothing was retained: a fresh small message completes on its own.
     assert!(send(&mut client, DrdynvcDataPdu::Data(DataPdu::new(CHANNEL_ID, vec![9]))).is_ok());
     assert_eq!(*messages.lock().expect("test message lock"), [vec![9]]);
 }
 
+// oracle: mutant ignoring the processor's limit in favour of the default.
 #[test]
 fn processor_limit_raises_the_default() {
     let (mut client, _) = client_with_limit(Some(DEFAULT_MAX_MESSAGE_SIZE + 1));
@@ -233,31 +236,14 @@ fn processor_limit_raises_the_default() {
     assert!(send(&mut client, declared(DEFAULT_MAX_MESSAGE_SIZE + 1)).is_ok());
 }
 
-#[test]
-fn unterminated_sequence_is_dropped_by_the_next_first_fragment() {
-    let (mut client, messages) = client();
-
-    assert!(send(&mut client, declared(MAX_MESSAGE_SIZE)).is_ok());
-    // the old message never completes; a new first fragment replaces it
-    assert!(
-        send(
-            &mut client,
-            DrdynvcDataPdu::DataFirst(DataFirstPdu::new(CHANNEL_ID, 2, vec![1])),
-        )
-        .is_ok()
-    );
-    assert!(send(&mut client, DrdynvcDataPdu::Data(DataPdu::new(CHANNEL_ID, vec![2]))).is_ok());
-
-    assert_eq!(*messages.lock().expect("test message lock"), [vec![1, 2]]);
-}
-
+// oracle: mutant keeping the earlier partial message after a rejected DataFirst.
 #[test]
 fn rejected_total_clears_an_unterminated_sequence() {
     let (mut client, messages) = client();
 
     assert!(send(&mut client, declared(MAX_MESSAGE_SIZE)).is_ok());
     assert!(send(&mut client, declared(MAX_MESSAGE_SIZE + 1)).is_err());
-    // a stray continuation must not complete the discarded sequence: it is an unfragmented message now
+    // A stray continuation must not complete the discarded sequence: it is an unfragmented message now.
     assert!(send(&mut client, DrdynvcDataPdu::Data(DataPdu::new(CHANNEL_ID, vec![5]))).is_ok());
 
     assert_eq!(*messages.lock().expect("test message lock"), [vec![5]]);

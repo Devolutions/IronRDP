@@ -510,18 +510,17 @@ impl DrdynvcServer {
             debug!(?channel_id, ?c.state, "Invalid channel state");
             return Err(pdu_other_err!("invalid channel state"));
         }
-        let max_message_size = Some(
-            c.processor
-                .max_message_size()
-                .or(server_max_message_size)
-                .unwrap_or(DEFAULT_MAX_MESSAGE_SIZE),
-        );
+        let max_message_size = c
+            .processor
+            .max_message_size()
+            .or(server_max_message_size)
+            .unwrap_or(DEFAULT_MAX_MESSAGE_SIZE);
         let declared_length = match &data {
             crate::pdu::DrdynvcDataPdu::DataFirst(first) => Some(first.length()),
             crate::pdu::DrdynvcDataPdu::DataFirstCompressed(first) => Some(first.length()),
             crate::pdu::DrdynvcDataPdu::Data(_) | crate::pdu::DrdynvcDataPdu::DataCompressed(_) => None,
         };
-        if let (Some(max_message_size), Some(length)) = (max_message_size, declared_length) {
+        if let Some(length) = declared_length {
             let size = usize::try_from(length).unwrap_or(usize::MAX);
             if max_message_size < size {
                 return Ok(self.close_for_message_limit(channel_id, size));
@@ -529,7 +528,7 @@ impl DrdynvcServer {
         }
         let mut resp = Vec::new();
         if let Some(complete) = c.complete_data.process_data(data).map_err(|e| decode_err!(e))? {
-            if max_message_size.is_some_and(|max_message_size| max_message_size < complete.len()) {
+            if max_message_size < complete.len() {
                 return Ok(self.close_for_message_limit(channel_id, complete.len()));
             }
             let msg = c.processor.process(channel_id, &complete)?;

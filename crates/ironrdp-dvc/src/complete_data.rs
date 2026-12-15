@@ -92,7 +92,7 @@ impl CompleteData {
             self.clear();
         }
 
-        if total_data_size > self.max_message_size {
+        if self.max_message_size < total_data_size {
             return Err(invalid_field_err!(
                 "DataFirstPdu::length",
                 "DVC message exceeds configured maximum size"
@@ -118,7 +118,7 @@ impl CompleteData {
     fn process_data_block(&mut self, mut data: Vec<u8>) -> DecodeResult<Option<Vec<u8>>> {
         let Some(total_size) = self.total_size else {
             // message is not fragmented
-            if data.len() > self.max_message_size {
+            if self.max_message_size < data.len() {
                 return Err(invalid_field_err!(
                     "DataPdu::data",
                     "DVC message exceeds configured maximum size"
