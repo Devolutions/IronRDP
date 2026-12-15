@@ -19,6 +19,8 @@ pub mod avd;
 pub mod camera;
 #[cfg(feature = "cloud")]
 pub mod cloud;
+#[cfg(feature = "w365")]
+pub mod cloud_pc_policy;
 pub mod config;
 pub mod egfx_cache;
 #[cfg(feature = "entra-auth")]

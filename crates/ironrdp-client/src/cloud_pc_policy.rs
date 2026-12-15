@@ -1,0 +1,235 @@
+//! The Windows 365 Boot and Switch launch modes, and the local redirection policy of Switch.
+//!
+//! Windows App launches a Cloud PC in Boot or Switch mode when its launch parameters name the partner mode
+//! `boottocloud` or `fastswitch`; see [`CloudPcLaunchMode`]. These are launch parameters, not `.rdp` properties.
+//!
+//! When it launches a Cloud PC in Switch mode, Windows App reads one `REG_DWORD` per device class from
+//! `HKEY_CURRENT_USER\Software\Microsoft\Windows NT\CurrentVersion\CloudPCSettings` and turns off the redirection of
+//! every class whose value is 0, whatever the connection file asks for. A missing value allows the redirection; any
+//! other error reading a value fails the launch.
+
+use std::io;
+
+use crate::config::ChannelConfig;
+
+/// How Windows App launched a Windows 365 Cloud PC, from its `LaunchPartnerMode` launch parameter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CloudPcLaunchMode {
+    /// Windows 365 Boot: the partner mode `boottocloud`.
+    BootToCloud,
+    /// Windows 365 Switch: the partner mode `fastswitch`.
+    FastSwitch,
+}
+
+impl CloudPcLaunchMode {
+    /// The partner mode that selects [`Self::BootToCloud`].
+    pub const BOOT_TO_CLOUD: &'static str = "boottocloud";
+    /// The partner mode that selects [`Self::FastSwitch`].
+    pub const FAST_SWITCH: &'static str = "fastswitch";
+
+    /// Reads a `LaunchPartnerMode` launch parameter, ignoring ASCII case as Windows App does.
+    ///
+    /// Windows App also requires a nonempty launch URI before it treats a launch as Boot or Switch; this function
+    /// checks only the mode.
+    pub fn from_partner_mode(mode: &str) -> Option<Self> {
+        if mode.eq_ignore_ascii_case(Self::BOOT_TO_CLOUD) {
+            Some(Self::BootToCloud)
+        } else if mode.eq_ignore_ascii_case(Self::FAST_SWITCH) {
+            Some(Self::FastSwitch)
+        } else {
+            None
+        }
+    }
+
+    /// The partner mode string of this launch mode.
+    pub fn as_partner_mode(self) -> &'static str {
+        match self {
+            Self::BootToCloud => Self::BOOT_TO_CLOUD,
+            Self::FastSwitch => Self::FAST_SWITCH,
+        }
+    }
+
+    /// Whether this launch applies the [`CloudPcRedirectionPolicy`], which Windows App applies in Switch mode only.
+    pub fn applies_redirection_policy(self) -> bool {
+        matches!(self, Self::FastSwitch)
+    }
+}
+
+/// The registry key, under `HKEY_CURRENT_USER`, that holds the policy values.
+pub const REGISTRY_KEY: &str = r"Software\Microsoft\Windows NT\CurrentVersion\CloudPCSettings";
+
+/// The device classes a Windows 365 Switch launch may redirect, each allowed unless its value is 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CloudPcRedirectionPolicy {
+    /// `AllowClipboardRedirection`: the clipboard.
+    pub clipboard: bool,
+    /// `AllowPrinterRedirection`: printers.
+    pub printers: bool,
+    /// `AllowLocalHardDriveRedirection`: local drives.
+    pub drives: bool,
+    /// `AllowMicrophoneRedirection`: audio capture.
+    pub microphone: bool,
+    /// `AllowLocationRedirection`: the location channel.
+    pub location: bool,
+    /// `AllowCameraRedirection`: cameras.
+    pub camera: bool,
+    /// `AllowSmartCardRedirection`: smart cards.
+    pub smart_card: bool,
+    /// `AllowUSBPortsRedirection`: USB devices.
+    pub usb: bool,
+    /// `AllowCOMPortsRedirection`: serial and parallel ports.
+    pub com_ports: bool,
+}
+
+type Field = fn(&mut CloudPcRedirectionPolicy) -> &mut bool;
+
+/// The values Windows App reads, in its order.
+const VALUES: [(&str, Field); 9] = [
+    ("AllowClipboardRedirection", |p| &mut p.clipboard),
+    ("AllowPrinterRedirection", |p| &mut p.printers),
+    ("AllowLocalHardDriveRedirection", |p| &mut p.drives),
+    ("AllowMicrophoneRedirection", |p| &mut p.microphone),
+    ("AllowLocationRedirection", |p| &mut p.location),
+    ("AllowCameraRedirection", |p| &mut p.camera),
+    ("AllowSmartCardRedirection", |p| &mut p.smart_card),
+    ("AllowUSBPortsRedirection", |p| &mut p.usb),
+    ("AllowCOMPortsRedirection", |p| &mut p.com_ports),
+];
+
+impl Default for CloudPcRedirectionPolicy {
+    /// Allows every redirection, as when the registry key is missing.
+    fn default() -> Self {
+        Self {
+            clipboard: true,
+            printers: true,
+            drives: true,
+            microphone: true,
+            location: true,
+            camera: true,
+            smart_card: true,
+            usb: true,
+            com_ports: true,
+        }
+    }
+}
+
+impl CloudPcRedirectionPolicy {
+    /// Builds the policy from the `REG_DWORD` value `lookup` returns for each value name: `None` when the value is
+    /// missing, which allows the redirection, and `Some(0)` to forbid it.
+    ///
+    /// The first error `lookup` returns fails the whole policy, as it fails the launch in Windows App.
+    pub fn from_values(mut lookup: impl FnMut(&str) -> io::Result<Option<u32>>) -> io::Result<Self> {
+        let mut policy = Self::default();
+        for (name, field) in VALUES {
+            if lookup(name)? == Some(0) {
+                *field(&mut policy) = false;
+            }
+        }
+        Ok(policy)
+    }
+
+    /// Reads the policy of the current user from [`REGISTRY_KEY`].
+    #[cfg(windows)]
+    pub fn read_current_user() -> io::Result<Self> {
+        Self::from_values(read_dword)
+    }
+
+    /// Turns off in `channels` every redirection the policy forbids.
+    pub fn apply(&self, channels: &mut ChannelConfig) {
+        #[cfg(feature = "clipboard")]
+        if !self.clipboard {
+            channels.clipboard = crate::config::ClipboardType::Disable;
+        }
+        #[cfg(feature = "rdpdr")]
+        {
+            if !self.printers {
+                channels.rdpdr.printers = false;
+            }
+            if !self.drives {
+                channels.rdpdr.drives = crate::config::DriveRedirection::default();
+            }
+            #[cfg(feature = "smartcard")]
+            if !self.smart_card {
+                channels.rdpdr.smartcard = false;
+            }
+            if !self.com_ports {
+                channels.rdpdr.ports = false;
+            }
+        }
+        #[cfg(feature = "sound")]
+        if !self.microphone {
+            channels.audio_capture = false;
+        }
+        #[cfg(feature = "location")]
+        if !self.location {
+            channels.location = false;
+        }
+        #[cfg(feature = "camera")]
+        if !self.camera {
+            channels.cameras = crate::camera::CameraConfig::default();
+        }
+        #[cfg(feature = "usb")]
+        if !self.usb {
+            channels.usb = None;
+        }
+
+        // A class whose redirection is compiled out has nothing to turn off.
+        let _ = channels;
+    }
+}
+
+/// Applies the policy to a Windows 365 Switch launch, which `channels.cloud_pc_launch_mode` marks.
+///
+/// `channels.cloud_pc_policy` supplies the policy; without one, it is read from the registry on Windows and every
+/// redirection is allowed elsewhere.
+pub(crate) fn enforce(channels: &mut ChannelConfig) -> io::Result<()> {
+    if !channels
+        .cloud_pc_launch_mode
+        .is_some_and(CloudPcLaunchMode::applies_redirection_policy)
+    {
+        return Ok(());
+    }
+    let policy = match channels.cloud_pc_policy {
+        Some(policy) => policy,
+        #[cfg(windows)]
+        None => CloudPcRedirectionPolicy::read_current_user()?,
+        #[cfg(not(windows))]
+        None => return Ok(()),
+    };
+    policy.apply(channels);
+    Ok(())
+}
+
+// UNTESTED: reading the values from the registry; the tests supply the values, since writing the current user's
+// CloudPCSettings key would change the machine that runs them.
+#[cfg(windows)]
+fn read_dword(name: &str) -> io::Result<Option<u32>> {
+    use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows::core::HSTRING;
+
+    let subkey = HSTRING::from(REGISTRY_KEY);
+    let value = HSTRING::from(name);
+    let mut data = 0u32;
+    let mut size = u32::try_from(size_of::<u32>()).expect("a u32 is 4 bytes");
+    // SAFETY: the key and value names are null-terminated, and `data` holds the `size` bytes the call may write.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            &subkey,
+            &value,
+            RRF_RT_REG_DWORD,
+            None,
+            Some(core::ptr::from_mut(&mut data).cast()),
+            Some(&mut size),
+        )
+    };
+    // A missing key reports ERROR_FILE_NOT_FOUND as well.
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    status
+        .ok()
+        .map_err(|e| io::Error::other(format!("failed to read {REGISTRY_KEY}\\{name}: {e}")))?;
+    Ok(Some(data))
+}

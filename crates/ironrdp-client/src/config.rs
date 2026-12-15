@@ -530,6 +530,19 @@ pub struct ChannelConfig {
     #[cfg(feature = "w365")]
     pub virtual_desktop_switch: Option<String>,
 
+    /// Whether Windows App would launch this Cloud PC in Windows 365 Boot (`boottocloud`) or Switch (`fastswitch`)
+    /// mode; `None` is an ordinary launch. Windows App takes the mode from its launch parameters, not from `.rdp`.
+    #[cfg(feature = "w365")]
+    pub cloud_pc_launch_mode: Option<crate::cloud_pc_policy::CloudPcLaunchMode>,
+
+    /// The local redirection policy applied to a Windows 365 Switch launch, which
+    /// [`cloud_pc_launch_mode`](Self::cloud_pc_launch_mode) marks.
+    ///
+    /// `None` reads it from the registry when the configuration is built, as Windows App does, on Windows only;
+    /// elsewhere it allows every redirection.
+    #[cfg(feature = "w365")]
+    pub cloud_pc_policy: Option<crate::cloud_pc_policy::CloudPcRedirectionPolicy>,
+
     /// Enable the Windows 365 battery status redirection channel.
     ///
     /// Supply readings with [`RdpInputEvent::BatteryStatus`](crate::rdp::RdpInputEvent::BatteryStatus).
@@ -645,6 +658,10 @@ impl Default for ChannelConfig {
             multipoint: None,
             #[cfg(feature = "w365")]
             virtual_desktop_switch: None,
+            #[cfg(feature = "w365")]
+            cloud_pc_launch_mode: None,
+            #[cfg(feature = "w365")]
+            cloud_pc_policy: None,
             #[cfg(feature = "w365")]
             battery_status: false,
             #[cfg(feature = "w365")]
@@ -2309,6 +2326,25 @@ impl ConfigBuilder {
         self
     }
 
+    /// Mark the connection as a Windows 365 Boot or Switch launch, or as an ordinary launch with `None`.
+    ///
+    /// A Switch launch applies the local redirection policy (see [`with_cloud_pc_policy`](Self::with_cloud_pc_policy)).
+    /// The virtual desktop control channel still needs [`with_virtual_desktop_switch`](Self::with_virtual_desktop_switch).
+    #[cfg(feature = "w365")]
+    #[must_use]
+    pub fn with_cloud_pc_launch_mode(mut self, mode: Option<crate::cloud_pc_policy::CloudPcLaunchMode>) -> Self {
+        self.channels.cloud_pc_launch_mode = mode;
+        self
+    }
+
+    /// Set the local redirection policy of a Windows 365 Switch launch instead of reading it from the registry.
+    #[cfg(feature = "w365")]
+    #[must_use]
+    pub fn with_cloud_pc_policy(mut self, policy: crate::cloud_pc_policy::CloudPcRedirectionPolicy) -> Self {
+        self.channels.cloud_pc_policy = Some(policy);
+        self
+    }
+
     /// Enable or disable the Windows 365 battery status redirection channel.
     #[cfg(feature = "w365")]
     #[must_use]
@@ -3185,6 +3221,9 @@ impl ConfigBuilder {
         detected_secrets.into_iter().for_each(|key| {
             properties.remove(&key);
         });
+
+        #[cfg(feature = "w365")]
+        crate::cloud_pc_policy::enforce(&mut self.channels).context("Windows 365 redirection policy")?;
 
         Ok(Config {
             connector,
