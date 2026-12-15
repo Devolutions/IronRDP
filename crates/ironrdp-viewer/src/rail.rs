@@ -167,6 +167,25 @@ impl RailWindowModel {
             self.y.saturating_sub(desktop_origin.1),
         )
     }
+
+    /// The `width` by `height` pixels the window shows from the session image `frame`, which starts at the client
+    /// desktop's top-left corner, `desktop_origin` from the primary monitor's (see [`Self::session_position`]).
+    ///
+    /// Pixels outside `frame` are black.
+    pub fn session_pixels(
+        &self,
+        frame: &[u32],
+        frame_size: (u16, u16),
+        desktop_origin: (i32, i32),
+        (width, height): (u32, u32),
+    ) -> Vec<u32> {
+        crop_frame(
+            frame,
+            frame_size,
+            self.session_position(desktop_origin),
+            (width, height),
+        )
+    }
 }
 
 /// Translates a window-relative position by the window's screen origin, clamped to the
@@ -1432,13 +1451,9 @@ impl RailWindows {
         let pixels = match &window.pixels {
             Some(pixels) => pixels.crop(size.width, size.height),
             None if frame.is_empty() => return,
-            // The session frame starts at the desktop's top-left corner, not at the primary monitor's.
-            None => crop_frame(
-                frame,
-                frame_size,
-                window.model.session_position(self.desktop_origin),
-                (size.width, size.height),
-            ),
+            None => window
+                .model
+                .session_pixels(frame, frame_size, self.desktop_origin, (size.width, size.height)),
         };
         // Content with transparency, such as client-side shadows, shows through to the windows
         // below instead of as black; the session frame has no alpha.

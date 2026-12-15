@@ -294,12 +294,7 @@ fn window_at(x: i32, y: i32, width: u32, height: u32) -> RailWindowModel {
 
 /// The pixels a window shows from the session image, as the viewer paints a window without graphics pipeline content.
 fn shown_pixels(model: &RailWindowModel, origin: (i32, i32), image: &[u32], image_size: (u16, u16)) -> Vec<u32> {
-    crop_frame(
-        image,
-        image_size,
-        model.session_position(origin),
-        (model.width, model.height),
-    )
+    model.session_pixels(image, image_size, origin, (model.width, model.height))
 }
 
 // oracle: spec MS-RDPERP §2.2.1.3.1.2.1 (WindowOffset is from the primary monitor's top-left corner) and
