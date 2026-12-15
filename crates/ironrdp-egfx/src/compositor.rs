@@ -3031,6 +3031,35 @@ mod tests {
         assert_eq!(c.allocated_bytes, resident);
     }
 
+    // oracle: snapshotting when len == free discards both completed repaints.
+    #[test]
+    fn a_cache_tile_that_exactly_fits_keeps_completed_rows() {
+        let mut c = Compositor::default();
+        c.reset(16, 1);
+        c.create_surface(1, 16, 1, PixelFormat::XRgb);
+        c.map_surface(1, 0, 0);
+        c.end_frame();
+        drop(c.drain_output_views());
+        // Leave room for two descriptors and a one-pixel tile, but neither 28-byte copy.
+        let resident = MAX_COMPOSITOR_BYTES - 2 * size_of::<DirtyRegion>() - 4;
+        assert!(c.reserve_for_surface(1, resident - c.allocated_bytes));
+        let left = rect(0, 0, 7, 1);
+        let right = rect(9, 0, 16, 1);
+        c.apply_bitmap(1, &left, &[5; 28]);
+        c.apply_bitmap(1, &right, &[6; 28]);
+        c.end_frame();
+        c.surface_to_cache(1, 7, 123, &rect(0, 0, 1, 1));
+
+        assert_eq!(c.cache_entries().first().unwrap().data, [5, 5, 5, 255]);
+        let updates: Vec<_> = c.drain_output_views().collect();
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0].region, left);
+        assert_eq!(updates[0].data.as_ref(), [5; 28]);
+        assert_eq!(updates[1].region, right);
+        assert_eq!(updates[1].data.as_ref(), [6; 28]);
+        assert_eq!(c.allocated_bytes, resident + 4);
+    }
+
     // oracle: mutant refusing a cache store to keep an optional unscaled descriptor.
     #[test]
     fn extra_row_views_yield_to_a_cache_store_that_previously_fit() {
