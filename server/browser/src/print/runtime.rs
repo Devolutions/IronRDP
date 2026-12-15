@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
@@ -20,8 +20,6 @@ use super::{MAX_PAGES, Page, Printer, offer_order, xps_document};
 
 /// Bytes of a job sent per write request.
 const CHUNK: usize = 64 * 1024;
-/// How long the client may take to answer a request before its printers are given up on.
-const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 /// The resolution pages are rasterized at, in pixels per inch.
 pub const DPI: f32 = 300.0;
 /// The longest side of a rasterized page in pixels, which lowers the resolution of very large pages.
@@ -125,7 +123,6 @@ enum Kind {
 struct Pending {
     device: u32,
     kind: Kind,
-    since: Instant,
     /// The job the request is for, or `None` for closing a handle a stopped job left open.
     job: Option<u64>,
     /// Bytes a write request sends.
@@ -332,24 +329,13 @@ impl Printers {
         advance(&mut state);
     }
 
-    /// Takes what finished jobs came to. A request the client left unanswered too long ends its job, and the
-    /// printers with it, as the channel's state is then unknown.
-    // UNTESTED: an unanswered request ends its job after RESPONSE_TIMEOUT and forgets the printers.
-    // Check with a client that holds a completion back when changing the timeout or the request bookkeeping.
+    /// Takes what finished jobs came to.
+    ///
+    /// A request waits as long as the client takes to answer it, because the client's print path can wait for its
+    /// user: Microsoft Print to PDF holds a job's first write until the user picks the file to save. A client that
+    /// never answers holds up later jobs until it disconnects.
     pub fn poll(&self) -> Vec<Outcome> {
-        let mut state = self.lock();
-        if state
-            .pending
-            .as_ref()
-            .is_some_and(|pending| RESPONSE_TIMEOUT <= pending.since.elapsed())
-        {
-            let device = state.pending.take().map(|pending| pending.device);
-            tracing::warn!(?device, "Client printer stopped answering print requests");
-            state.printers.clear();
-            state.stale.clear();
-            fail_jobs(&mut state, "The client stopped answering.");
-        }
-        state.outcomes.drain(..).collect()
+        self.lock().outcomes.drain(..).collect()
     }
 
     /// Forgets the client that disconnected: its printers and the jobs waiting for them.
@@ -481,7 +467,6 @@ fn send(state: &mut State, device: u32, kind: Kind, job: Option<u64>, length: us
         state.pending = Some(Pending {
             device,
             kind,
-            since: Instant::now(),
             job,
             length,
         });

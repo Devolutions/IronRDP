@@ -333,7 +333,8 @@ The bottom bar shows the job's progress and what it came to; the PDF is deleted 
 Only printers announced as taking XPS, as mstsc's Easy Print printers are, are offered; the server refuses other printers, such as FreeRDP's, whose drivers expect their own printer language.
 Pages print in the size the page's CSS `@page` rule sets, else US Letter; the client's paper and orientation settings do not change the layout.
 Text and vector graphics print as images, so they print at 300 pixels per inch rather than at the printer's resolution, and very large pages print at less.
-Jobs go to the client one after another, each in 64 KiB writes; a client that leaves a request unanswered for 60 seconds fails the job and its printers are forgotten until it reconnects or announces them again.
+Jobs go to the client one after another, each in 64 KiB writes, and each request waits as long as the client takes to answer it.
+A printer that saves to a file, such as Microsoft Print to PDF, asks for the file name on the client once the job starts, and later jobs wait until it is answered; a client that never answers holds them until it disconnects.
 Scripted printing (`window.print()`) stays disabled; `--printers=false` refuses printers, and Ctrl/Cmd+P then saves a PDF.
 
 ## End-to-end test
