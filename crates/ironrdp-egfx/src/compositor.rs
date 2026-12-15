@@ -2716,38 +2716,73 @@ mod tests {
         assert_eq!(c.allocated_bytes, reserve + 8 * 8 * 4);
     }
 
-    // oracle: mutant admitting every window before considering scaled desktop repaints.
-    #[test]
-    fn mixed_snapshot_admission_follows_paint_order_for_both_drains() {
-        for desktop_first in [true, false] {
-            for views in [true, false] {
-                let mut c = Compositor::default();
-                c.reset(2, 2);
-                c.create_surface(1, 1, 1, PixelFormat::XRgb);
-                c.create_surface(2, 2, 2, PixelFormat::XRgb);
-                // Either sixteen-byte snapshot fits after retiring both descriptors.
-                let resident = MAX_COMPOSITOR_BYTES - 28;
-                assert!(c.reserve_for_surface(1, resident - c.allocated_bytes));
-                if desktop_first {
-                    c.map_surface_scaled(1, 0, 0, 2, 2);
-                    c.map_surface_to_window(2, 7, (2, 2), (2, 2));
-                } else {
-                    c.map_surface_to_window(2, 7, (2, 2), (2, 2));
-                    c.map_surface_scaled(1, 0, 0, 2, 2);
-                }
-                c.end_frame();
+    const MIXED_RESIDENT: usize = MAX_COMPOSITOR_BYTES - 28;
 
-                let desktop = if views {
-                    c.drain_output_views().map(|view| view.data.len()).sum::<usize>()
-                } else {
-                    c.drain_output().iter().map(|update| update.data.len()).sum::<usize>()
-                };
-                let windows = c.drain_window_updates();
-                assert_eq!(desktop, if desktop_first { 16 } else { 0 });
-                assert_eq!(windows.len(), usize::from(!desktop_first));
-                assert_eq!(c.allocated_bytes, resident);
-            }
-        }
+    fn mixed_snapshot(map: impl FnOnce(&mut Compositor)) -> Compositor {
+        let mut c = Compositor::default();
+        c.reset(2, 2);
+        c.create_surface(1, 1, 1, PixelFormat::XRgb);
+        c.create_surface(2, 2, 2, PixelFormat::XRgb);
+        // Either sixteen-byte snapshot fits after retiring both descriptors.
+        assert!(c.reserve_for_surface(1, MIXED_RESIDENT - c.allocated_bytes));
+        map(&mut c);
+        c.end_frame();
+        c
+    }
+
+    fn desktop_first() -> Compositor {
+        mixed_snapshot(|c| {
+            c.map_surface_scaled(1, 0, 0, 2, 2);
+            c.map_surface_to_window(2, 7, (2, 2), (2, 2));
+        })
+    }
+
+    fn window_first() -> Compositor {
+        mixed_snapshot(|c| {
+            c.map_surface_to_window(2, 7, (2, 2), (2, 2));
+            c.map_surface_scaled(1, 0, 0, 2, 2);
+        })
+    }
+
+    // oracle: mutant admitting every window before considering scaled desktop views.
+    #[test]
+    fn desktop_view_reserves_space_before_a_later_window() {
+        let mut c = desktop_first();
+        assert_eq!(
+            c.drain_output_views().map(|view| view.data.len()).collect::<Vec<_>>(),
+            [16]
+        );
+        assert!(c.drain_window_updates().is_empty());
+        assert_eq!(c.allocated_bytes, MIXED_RESIDENT);
+    }
+
+    // oracle: mutant admitting every window before considering owned desktop updates.
+    #[test]
+    fn owned_desktop_reserves_space_before_a_later_window() {
+        let mut c = desktop_first();
+        let updates = c.drain_output();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].data.len(), 16);
+        assert!(c.drain_window_updates().is_empty());
+        assert_eq!(c.allocated_bytes, MIXED_RESIDENT);
+    }
+
+    // oracle: mutant preferring scaled desktop views to an earlier window.
+    #[test]
+    fn earlier_window_leaves_no_room_for_a_desktop_view() {
+        let mut c = window_first();
+        assert!(c.drain_output_views().next().is_none());
+        assert_eq!(c.drain_window_updates().len(), 1);
+        assert_eq!(c.allocated_bytes, MIXED_RESIDENT);
+    }
+
+    // oracle: mutant preferring owned desktop updates to an earlier window.
+    #[test]
+    fn earlier_window_leaves_no_room_for_an_owned_desktop_update() {
+        let mut c = window_first();
+        assert!(c.drain_output().is_empty());
+        assert_eq!(c.drain_window_updates().len(), 1);
+        assert_eq!(c.allocated_bytes, MIXED_RESIDENT);
     }
 
     // oracle: mutant reserving only the descriptors when the full repaint does not fit.
