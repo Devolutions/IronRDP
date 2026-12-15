@@ -84,6 +84,8 @@ fn main() -> anyhow::Result<()> {
                 match group {
                     Some(cli::TestGroup::Base) => check::tests_run_base(&sh)?,
                     Some(cli::TestGroup::FeatureVariants) => check::tests_run_feature_variants(&sh)?,
+                    Some(cli::TestGroup::PackageVariants) => check::tests_run_package_variants(&sh)?,
+                    Some(cli::TestGroup::TestsuiteVariants) => check::tests_run_testsuite_variants(&sh)?,
                     None => check::tests_run(&sh)?,
                 }
             }

@@ -192,7 +192,6 @@ pub mod ffi {
         if let Some(value) = value {
             writeable.write_str(value).map_err(|_| "failed to write string")?;
         }
-        writeable.flush();
         Ok(())
     }
 }

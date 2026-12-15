@@ -39,6 +39,8 @@ cose = "cose"
 Peristence = "Peristence"
 # Windows notification icon callback messages (`NIN_SELECT`, `NIN_BALLOONUSERCLICK`).
 NIN = "NIN"
+# TWAIN container type constants (`TWON_ONEVALUE`, `TWON_ARRAY`, ...).
+TWON = "TWON"
 # Windows time zone key name "FLE Standard Time" (Helsinki, Kyiv, Riga, Sofia, Tallinn, Vilnius).
 FLE = "FLE"
 # India and Israel Standard Time abbreviation in POSIX TZ strings.

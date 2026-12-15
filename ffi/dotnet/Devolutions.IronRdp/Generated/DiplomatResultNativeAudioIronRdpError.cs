@@ -21,4 +21,16 @@ internal partial struct DiplomatResultNativeAudioIronRdpError
     public DiplomatBool IsOk;
     public unsafe NativeAudio* Ok => IsOk ? _inner.ok : throw new InvalidOperationException("Result does not contain Ok value");
     public unsafe IronRdpError* Err => !IsOk ? _inner.err : throw new InvalidOperationException("Result does not contain Err value");
+
+    internal static unsafe DiplomatResultNativeAudioIronRdpError FromOk(NativeAudio* ok) => new DiplomatResultNativeAudioIronRdpError
+    {
+        _inner = new InnerUnion { ok = ok },
+        IsOk = true,
+    };
+
+    internal static unsafe DiplomatResultNativeAudioIronRdpError FromErr(IronRdpError* err) => new DiplomatResultNativeAudioIronRdpError
+    {
+        _inner = new InnerUnion { err = err },
+        IsOk = false,
+    };
 }

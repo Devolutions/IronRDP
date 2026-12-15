@@ -20,6 +20,7 @@ mod telemetry;
 mod text_input;
 mod timezone;
 mod timezone_rules;
+mod twain;
 mod viewer_rail;
 mod windows_zones_oracle;
 #[cfg(windows)]

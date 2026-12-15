@@ -19,6 +19,9 @@ pub use ironrdp_cfg::DriveRedirection;
 /// RDP-UDP protocol version, as offered with [`ConfigBuilder::with_udp_offer_version`].
 #[cfg(feature = "udp")]
 pub use ironrdp_rdpeudp::pdu::UdpVersion;
+/// TWAIN redirection settings, as configured with [`ConfigBuilder::with_twain_redirection`].
+#[cfg(feature = "twain")]
+pub use ironrdp_rdptwain_native::TwainRedirectionConfig;
 #[cfg(feature = "vmconnect")]
 pub use ironrdp_vmconnect::Mode as VmConnectMode;
 // ── Extension registry ────────────────────────────────────────────────────────
@@ -611,6 +614,15 @@ pub struct ChannelConfig {
     #[cfg(feature = "pnp")]
     pub pnp: Option<crate::pnp::PnpConfig>,
 
+    /// TWAIN scanner redirection over the `Microsoft::Windows::RDS::TWAINRedirection` channel, or `None` to leave it
+    /// unregistered.
+    ///
+    /// Off by default. Windows App has no `.rdp` property for it: its group policy `fTWAINRedirectionEnableMode` turns
+    /// it on. Without the 64-bit TWAIN data source manager, as on platforms other than Windows, every scanner request
+    /// fails.
+    #[cfg(feature = "twain")]
+    pub twain: Option<TwainRedirectionConfig>,
+
     /// Redirect printers with Easy Print ([MS-RDPEXPS]): the server prints XPS through its Easy Print driver, which
     /// asks the local driver for print tickets, capabilities and properties dialogs over the `TSVCTKT` and `XPSRD`
     /// channels, and the local driver prints the XPS jobs.
@@ -702,6 +714,8 @@ impl Default for ChannelConfig {
             usb: None,
             #[cfg(feature = "pnp")]
             pnp: None,
+            #[cfg(feature = "twain")]
+            twain: None,
             #[cfg(feature = "easy-print")]
             easy_print: false,
             h264_decoder: crate::h264::H264DecoderFactory::platform_default(),
@@ -2261,6 +2275,14 @@ impl ConfigBuilder {
     pub fn with_printers(mut self, enabled: bool) -> Self {
         self.channels.rdpdr.printers = enabled;
         self.properties.set_redirect_printers(enabled);
+        self
+    }
+
+    /// Enable TWAIN scanner redirection with the given settings, or disable it with `None`.
+    #[cfg(feature = "twain")]
+    #[must_use]
+    pub fn with_twain_redirection(mut self, twain: Option<TwainRedirectionConfig>) -> Self {
+        self.channels.twain = twain;
         self
     }
 

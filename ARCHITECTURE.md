@@ -190,6 +190,12 @@ XPS print (Easy Print) printer ticket and printer driver dynamic channel clients
 The crate answers each request through a handler that stands for the client printer driver, reports closed asynchronous properties dialogs through its processor, and performs no I/O.
 The Windows handlers live in the `easy_print` module of [`crates/ironrdp-rdpdr-native`](./crates/ironrdp-rdpdr-native), next to the printer backend that prints the XPS jobs.
 
+#### [`crates/ironrdp-rdptwain`](./crates/ironrdp-rdptwain)
+
+TWAIN scanner redirection dynamic channel client and PDU codecs, following the Windows App client because no Microsoft Open Specification documents the channel.
+The crate forwards each TWAIN request to a local data source manager through a handler and performs no I/O.
+The local backends live in [`crates/ironrdp-rdptwain-native`](./crates/ironrdp-rdptwain-native).
+
 #### [`crates/ironrdp-rdpewa`](./crates/ironrdp-rdpewa)
 
 RDPEWA dynamic virtual channel for WebAuthn redirection as described in MS-RDPEWA.
@@ -364,6 +370,12 @@ Native CLIPRDR backend implementations.
 
 Windows touch and pen injection for RDPEI server consumers.
 Owns native input devices and contact timing without coupling injection to a server runtime or companion process.
+
+#### [`crates/ironrdp-rdptwain-native`](./crates/ironrdp-rdptwain-native)
+
+The local TWAIN backend for the `ironrdp-rdptwain` client: the 64-bit TWAIN 2 data source manager, loaded in process.
+Requests run on a worker thread, so a request that waits for the user does not hold the session loop.
+[`crates/ironrdp-client`](./crates/ironrdp-client) integrates it through its optional `twain` feature.
 
 #### [`crates/ironrdp-rdpeusb-native`](./crates/ironrdp-rdpeusb-native)
 
