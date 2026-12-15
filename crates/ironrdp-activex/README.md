@@ -467,7 +467,7 @@ Continuing accepts only that exact certificate fingerprint for the connection.
 For an untrusted issuer or a name mismatch, **Don't ask me again for connections to this computer** saves the leaf certificate's SHA-256 fingerprint as `CertHash` under `HKCU\Software\Microsoft\Terminal Server Client\Servers\<host>`.
 The exception is shared with Windows Remote Desktop Connection and applies to the host regardless of port.
 The control also honors matching exceptions from its older IronRDP-specific store for those same validation errors.
-The control leaves `UsernameHint` under the same per-host key unchanged, because the session does not report which account signed in.
+The control leaves `UsernameHint` under the same per-host key unchanged, because `ironrdp-session` reports login completion without the account that signed in.
 `PublicMode` neither looks up nor saves certificate exceptions.
 
 The warning is implemented with the operating system's `TaskDialogIndirect` UI when the host

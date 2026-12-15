@@ -2,7 +2,7 @@
 //!
 //! Each remote computer has a `Servers\<host>` key, named by the host without its port.
 //! It holds `UsernameHint`, the account that last signed in, and `CertHash`, the SHA-256 of a leaf certificate the user chose to trust.
-//! This control shares only `CertHash` and leaves `UsernameHint` unchanged, because the session does not report which account signed in.
+//! This control shares only `CertHash` and leaves `UsernameHint` unchanged, because `ironrdp-session` reports login completion without the account that signed in.
 //! Public mode neither reads nor writes `CertHash`, as in mstscax.dll.
 
 use sha2::{Digest as _, Sha256};
@@ -14,7 +14,7 @@ use windows::Win32::System::Registry::{
 use windows_core::{Error, HRESULT, HSTRING, PCWSTR, Result};
 
 /// The key mstsc.exe and mstscax.dll keep their per-user state under.
-pub(crate) const TERMINAL_SERVER_CLIENT_KEY: &str = "Software\\Microsoft\\Terminal Server Client";
+const TERMINAL_SERVER_CLIENT_KEY: &str = "Software\\Microsoft\\Terminal Server Client";
 
 /// The key earlier releases of this control kept their own certificate exceptions under.
 const LEGACY_EXCEPTION_KEY: &str = "Software\\Devolutions\\IronRDP\\ActiveX\\TrustedCertificates";
@@ -72,7 +72,11 @@ pub(crate) fn endpoint_host(endpoint: &str) -> &str {
 ///
 /// mstscax.dll honours a stored `CertHash` only when validation reports nothing but an untrusted issuer or a name mismatch.
 /// An expired, revoked or malformed certificate is shown to the user again.
-pub(crate) fn exception_covers(reason: &str) -> bool {
+///
+/// `reason` is the `Display` text of the `rustls::Error` that `ironrdp-tls` reports, which rustls does not keep stable.
+/// The tests build that text with this crate's `rustls` dev-dependency, so it must stay the rustls `ironrdp-tls` links.
+/// A reworded reason fails closed: the warning is shown again.
+fn exception_covers(reason: &str) -> bool {
     let Some(detail) = reason.strip_prefix("invalid peer certificate: ") else {
         return false;
     };
@@ -85,7 +89,7 @@ pub(crate) fn can_remember(public_mode: bool, reason: &str) -> bool {
 }
 
 /// Whether `fingerprint` is the certificate the user chose to trust for `host`.
-pub(crate) fn cert_hash_matches(root: &str, host: &str, fingerprint: &[u8; 32]) -> bool {
+fn cert_hash_matches(root: &str, host: &str, fingerprint: &[u8; 32]) -> bool {
     server_key(root, host).is_some_and(|key| fingerprint_matches(&key, CERT_HASH, fingerprint))
 }
 
@@ -108,9 +112,14 @@ fn fingerprint_matches(key: &str, name: &str, fingerprint: &[u8; 32]) -> bool {
     }
 }
 
-/// Records that the user trusts the certificate with `fingerprint` for `host`.
-pub(crate) fn persist_cert_hash(root: &str, host: &str, fingerprint: &[u8; 32]) -> Result<()> {
-    let key = server_key(root, host).ok_or_else(invalid_host)?;
+/// Records that the user trusts the certificate with `fingerprint` for the computer `endpoint` names, on every port.
+pub(crate) fn persist_cert_hash(root: &str, endpoint: &str, fingerprint: &[u8; 32]) -> Result<()> {
+    let key = server_key(root, endpoint_host(endpoint)).ok_or_else(|| {
+        Error::new(
+            HRESULT::from_win32(87),
+            "the remote computer name cannot name a registry key",
+        )
+    })?;
     write_value(&key, CERT_HASH, REG_BINARY, fingerprint)
 }
 
@@ -119,13 +128,6 @@ fn server_key(root: &str, host: &str) -> Option<String> {
     // A backslash changes the registry path and Win32 truncates names at NUL.
     let valid = !host.is_empty() && host.encode_utf16().count() <= 255 && !host.contains(['\\', '\0']);
     valid.then(|| format!("{root}\\Servers\\{host}"))
-}
-
-fn invalid_host() -> Error {
-    Error::new(
-        HRESULT::from_win32(87),
-        "the remote computer name cannot name a registry key",
-    )
 }
 
 /// Reads a binary value into `buffer`, returning its size, or `None` when the key or the value does not exist.
@@ -282,13 +284,18 @@ pub(crate) mod tests {
     }
 
     #[rstest]
-    // oracle: spec RFC 3986 §3.2.2, an IPv6 literal host is bracketed and a port follows the last colon.
+    // oracle: mutant keeps the port in the server key name.
     #[case::name_and_port("server.example:3389", "server.example")]
-    #[case::upper_case_name("SERVER:3390", "SERVER")]
-    #[case::bracketed_ipv6("[fe80::1]:3389", "fe80::1")]
     #[case::ipv4_and_port("192.0.2.4:3389", "192.0.2.4")]
+    // oracle: mutant folds the case, which registry key names already ignore.
+    #[case::upper_case_name("SERVER:3390", "SERVER")]
+    // oracle: spec RFC 3986 §3.2.2, an IPv6 literal host is enclosed in brackets.
+    #[case::bracketed_ipv6("[fe80::1]:3389", "fe80::1")]
+    // oracle: mutant strips a trailing component from a name with no port.
     #[case::bare_name("server.example", "server.example")]
+    // oracle: mutant takes the last group of an unbracketed IPv6 address for a port.
     #[case::bare_ipv6("fe80::1", "fe80::1")]
+    // oracle: mutant drops a colon that no port follows.
     #[case::empty_port("server.example:", "server.example:")]
     fn endpoint_host_drops_the_port_and_the_brackets(#[case] endpoint: &str, #[case] host: &str) {
         assert_eq!(endpoint_host(endpoint), host);
@@ -339,6 +346,7 @@ pub(crate) mod tests {
     #[case::public_mode(true, UNKNOWN_ISSUER, false)]
     // oracle: reference mstscax.dll 10.0.26100.9711 disassembly, CTscCertErrorDialog::MustDisplayDialog never remembers an expired certificate.
     #[case::uncovered_failure(false, EXPIRED, false)]
+    // oracle: reference mstscax.dll 10.0.26100.9711 disassembly, CTscCertErrorDialog::MustDisplayDialog consults CertHash outside PublicMode when the only errors are an untrusted root or a name mismatch.
     #[case::covered_failure(false, UNKNOWN_ISSUER, true)]
     fn the_warning_offers_to_remember_only_a_covered_failure_outside_public_mode(
         #[case] public_mode: bool,
@@ -414,6 +422,42 @@ pub(crate) mod tests {
         };
 
         assert!(!store.trusts("rdp.example:3389", &fingerprint, UNKNOWN_ISSUER));
+    }
+
+    #[rstest]
+    #[case::same_case("server.example.test:3389")]
+    #[case::upper_case("SERVER.EXAMPLE.TEST:3389")]
+    #[case::surrounding_blanks(" server.example.test:3389 ")]
+    fn the_legacy_key_is_the_digest_of_the_trimmed_lowercase_endpoint(#[case] endpoint: &str) {
+        // oracle: reference IronRDP 1b70ae726 crates/ironrdp-activex/src/control.rs `certificate_exception_key` keys an exception by the SHA-256 of the trimmed lowercase endpoint, port included; the digest of "server.example.test:3389" was computed independently with .NET SHA256.
+        assert_eq!(
+            legacy_exception_key("Legacy", endpoint),
+            "Legacy\\4242C11930F7310778CCA240F75920890E8B233FAAC3DD6796A79193BD6DDC19"
+        );
+    }
+
+    #[test]
+    fn a_legacy_key_differs_by_port() {
+        // oracle: reference IronRDP 1b70ae726 crates/ironrdp-activex/src/control.rs `certificate_exception_key` hashes the port with the host.
+        assert_ne!(
+            legacy_exception_key("Legacy", "server.example.test:3389"),
+            legacy_exception_key("Legacy", "server.example.test:3390")
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn a_server_key_never_leaves_the_servers_subtree(host in "\\PC{0,300}|[\\[\\]:\\\\\\x00a-z]{0,8}") {
+            // oracle: spec Microsoft Learn "Structure of the Registry", a key name has one or more characters, at most 255, and cannot include a backslash.
+            if let Some(key) = server_key("Root", &host) {
+                let name = key.strip_prefix("Root\\Servers\\").expect("the key is under Servers");
+                proptest::prop_assert_eq!(name, host.as_str());
+                proptest::prop_assert!(!name.is_empty() && name.encode_utf16().count() <= 255);
+                proptest::prop_assert!(!name.contains(['\\', '\0']));
+            } else {
+                proptest::prop_assert!(host.is_empty() || host.encode_utf16().count() > 255 || host.contains(['\\', '\0']));
+            }
+        }
     }
 
     #[rstest]

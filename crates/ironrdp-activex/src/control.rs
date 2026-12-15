@@ -12183,13 +12183,11 @@ impl Control {
                         &validation_reason,
                         can_remember,
                     );
+                    // The prompt already clears `remember` when `can_remember` is false; checking it again keeps the persist path safe if the prompt changes.
                     if let CertificateDecision::Accept { remember: true } = decision
                         && can_remember
-                        && let Err(error) = crate::stock_state::persist_cert_hash(
-                            self.stock_state.get().root,
-                            crate::stock_state::endpoint_host(&endpoint),
-                            &fingerprint,
-                        )
+                        && let Err(error) =
+                            crate::stock_state::persist_cert_hash(self.stock_state.get().root, &endpoint, &fingerprint)
                     {
                         tracing::warn!(%error, "Unable to persist ActiveX certificate exception");
                     }
@@ -12251,8 +12249,8 @@ impl Control {
                 }
                 WorkerEvent::RemoteSessionId { session_id, .. } => self.remote_session_id.set(session_id),
                 WorkerEvent::LoginComplete { .. } => {
-                    // The stored `UsernameHint` stays as it is: the session does not report which account signed in,
-                    // and the requested credential can differ from it after an interactive or smart-card logon.
+                    // The stored `UsernameHint` stays as it is: `ironrdp-session` reports login completion without the account,
+                    // and the requested credential may not name it, as with a smart card or an account typed at the remote logon screen.
                     if self.state.get() == ConnectionState::Connected && !self.login_complete_fired.replace(true) {
                         self.fire_event(DISPID_ON_LOGIN_COMPLETE, &[]);
                     }
@@ -23373,18 +23371,11 @@ try {
     }
 
     #[test]
-    fn certificate_fingerprint_and_trust_key_are_endpoint_bound() {
+    fn certificate_fingerprints_differ_by_certificate() {
+        // oracle: mutant fingerprints a constant instead of the certificate.
         let first = certificate_fingerprint(b"first certificate");
         let second = certificate_fingerprint(b"second certificate");
         assert_ne!(first, second);
-        assert_eq!(
-            crate::stock_state::legacy_exception_key("Legacy", "SERVER.EXAMPLE.TEST:3389"),
-            crate::stock_state::legacy_exception_key("Legacy", "server.example.test:3389")
-        );
-        assert_ne!(
-            crate::stock_state::legacy_exception_key("Legacy", "server.example.test:3389"),
-            crate::stock_state::legacy_exception_key("Legacy", "server.example.test:3390")
-        );
     }
 
     #[test]
@@ -29548,7 +29539,7 @@ try {
     }
 
     #[rstest::rstest]
-    // oracle: spec MS-RDPBCGR 2.2.10.1.1, the server names the signed-in account in its Save Session Info PDU, so the requested credential is not that account.
+    // oracle: mutant overwrites the stored hint with the requested credential, which the login-complete event cannot confirm signed in.
     #[case::existing_hint(Some("OTHER\\bob"))]
     // oracle: mutant creates a hint from the requested credential when none was stored.
     #[case::no_hint(None)]
