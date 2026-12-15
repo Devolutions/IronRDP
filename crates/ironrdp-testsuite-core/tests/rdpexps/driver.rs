@@ -933,6 +933,13 @@ fn driver_reply() -> impl Strategy<Value = (u32, DriverReply)> {
     ]
 }
 
+// oracle: mutant a processor without a message size limit, which reassembles a message of any announced size
+#[test]
+fn driver_channel_bounds_reassembled_messages() {
+    let (client, _) = client_with(S_OK);
+    assert_eq!(client.max_message_size(), Some(16 * 1024 * 1024));
+}
+
 proptest! {
     // oracle: property round-trip
     #[test]

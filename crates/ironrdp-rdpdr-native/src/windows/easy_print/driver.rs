@@ -1,6 +1,7 @@
 //! [`PrinterDriverHandler`] backed by the local printer driver.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::cell::RefCell;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use ironrdp_rdpexps::driver::PrinterDriverHandler;
@@ -10,13 +11,14 @@ use ironrdp_rdpexps::pdu::driver::{
 };
 use ironrdp_rdpexps::{E_FAIL, E_INVALIDARG, S_OK};
 use tracing::{debug, warn};
-use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::DEVMODEW;
 use windows::Win32::Graphics::Printing::PrinterProperties;
 use windows::Win32::Storage::Xps::{DeviceCapabilitiesW, PRINTER_DEVICE_CAPABILITIES};
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumThreadWindows, GetForegroundWindow, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
+    CallNextHookEx, EnumThreadWindows, GetForegroundWindow, GetWindowThreadProcessId, HCBT_ACTIVATE, HHOOK,
+    PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_CBT, WM_CLOSE,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
@@ -37,6 +39,10 @@ const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 /// `ERROR_ACCESS_DENIED`.
 const ERROR_ACCESS_DENIED: u32 = 5;
+/// `ERROR_CANCELLED`.
+const ERROR_CANCELLED: u32 = 1223;
+/// `IDCANCEL`, which `DocumentProperties` returns when the user cancels the dialog.
+const IDCANCEL: u32 = 2;
 
 /// Outcome of a properties dialog that an asynchronous request opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,16 +66,21 @@ pub type PropertiesDialogCompletion = Arc<dyn Fn(u32, PropertiesDialogOutcome) +
 /// A dialog thread, identified while it runs so that it can be asked to close.
 #[derive(Clone, Default)]
 struct DialogThread {
-    /// The thread ID, or 0 once the dialog closed.
+    /// The thread ID, or 0 before the dialog starts and once it closed.
     ///
     /// INVARIANT: never names a thread that has finished, so that a reused thread ID is never closed.
     thread_id: Arc<AtomicU32>,
+    /// Whether the dialog was asked to close, which holds for windows it opens later.
+    cancelled: Arc<AtomicBool>,
 }
 
 impl DialogThread {
-    /// Asks every window of the dialog thread to close.
+    /// Asks every window of the dialog thread to close, including windows it has not opened yet.
     fn close(&self) {
-        let thread_id = self.thread_id.load(Ordering::Acquire);
+        // Sequentially consistent with the dialog thread, which publishes its ID and then reads `cancelled`: either
+        // the thread sees the request, or this sees the thread and closes its windows.
+        self.cancelled.store(true, Ordering::SeqCst);
+        let thread_id = self.thread_id.load(Ordering::SeqCst);
         if thread_id == 0 {
             return;
         }
@@ -83,6 +94,60 @@ impl DialogThread {
             BOOL::from(true)
         }
     }
+}
+
+thread_local! {
+    /// The cancellation flag of the dialog running on this thread, which [`close_cancelled_dialog`] reads.
+    static DIALOG_CANCELLED: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// A hook that closes every window the current thread activates once its dialog is cancelled, so that a cancellation
+/// that arrives before the dialog opens its window still closes it.
+// UNTESTED: a cancellation that arrives while the driver is still loading closes the dialog once it shows; check with a
+// server that cancels Printing Preferences right after opening it when changing this.
+struct CancellationHook(HHOOK);
+
+impl CancellationHook {
+    fn install(cancelled: Arc<AtomicBool>) -> Option<Self> {
+        DIALOG_CANCELLED.with(|slot| *slot.borrow_mut() = Some(cancelled));
+        // SAFETY: Reads the ID of the current thread.
+        let thread_id = unsafe { GetCurrentThreadId() };
+        // SAFETY: The hook is local to the current thread and removed when the guard drops, on this thread.
+        match unsafe { SetWindowsHookExW(WH_CBT, Some(close_cancelled_dialog), None, thread_id) } {
+            Ok(hook) => Some(Self(hook)),
+            Err(error) => {
+                warn!(%error, "Failed to watch an Easy Print dialog for cancellation");
+                DIALOG_CANCELLED.with(|slot| slot.borrow_mut().take());
+                None
+            }
+        }
+    }
+}
+
+impl Drop for CancellationHook {
+    fn drop(&mut self) {
+        // SAFETY: The hook was installed by `install` on this thread and is removed once.
+        if let Err(error) = unsafe { UnhookWindowsHookEx(self.0) } {
+            warn!(%error, "Failed to remove an Easy Print dialog hook");
+        }
+        DIALOG_CANCELLED.with(|slot| slot.borrow_mut().take());
+    }
+}
+
+unsafe extern "system" fn close_cancelled_dialog(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let cancelled = DIALOG_CANCELLED.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|cancelled| cancelled.load(Ordering::SeqCst))
+    });
+    if cancelled && u32::try_from(code).is_ok_and(|code| code == HCBT_ACTIVATE) {
+        #[expect(clippy::as_conversions, reason = "HCBT_ACTIVATE passes the window handle in WPARAM")]
+        let window = HWND(wparam.0 as *mut core::ffi::c_void);
+        // SAFETY: Posting a message to the window the system is activating.
+        let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+    }
+    // SAFETY: Passes the hook notification on unchanged.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
 /// Answers `XPSRD` requests with the driver of the local queue behind the initialized printer.
@@ -123,11 +188,13 @@ impl WindowsPrinterDriverHandler {
         self.printer.as_ref().map(|(name, _)| name.as_str())
     }
 
-    /// Runs `dialog` on a new thread, recorded in `slot`, and reports its outcome on `channel_id`.
+    /// Runs `dialog` on a new thread and reports its outcome on `channel_id`, or reports `cancelled` when the dialog is
+    /// cancelled before it starts.
     fn spawn_dialog(
         &mut self,
         channel_id: u32,
         printer_dialog: bool,
+        cancelled: PropertiesDialogOutcome,
         dialog: impl FnOnce(Option<HWND>) -> PropertiesDialogOutcome + Send + 'static,
     ) -> u32 {
         let slot = DialogThread::default();
@@ -140,9 +207,14 @@ impl WindowsPrinterDriverHandler {
                 // SAFETY: Reads the ID of the current thread.
                 thread_slot
                     .thread_id
-                    .store(unsafe { GetCurrentThreadId() }, Ordering::Release);
-                let outcome = dialog(owner.map(|window| HWND(window as *mut core::ffi::c_void)));
-                thread_slot.thread_id.store(0, Ordering::Release);
+                    .store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
+                let outcome = if thread_slot.cancelled.load(Ordering::SeqCst) {
+                    cancelled
+                } else {
+                    let _hook = CancellationHook::install(Arc::clone(&thread_slot.cancelled));
+                    dialog(owner.map(|window| HWND(window as *mut core::ffi::c_void)))
+                };
+                thread_slot.thread_id.store(0, Ordering::SeqCst);
                 debug!(channel_id, ?outcome, "Easy Print properties dialog closed");
                 completion(channel_id, outcome);
             });
@@ -306,7 +378,12 @@ impl PrinterDriverHandler for WindowsPrinterDriverHandler {
         }
         // UNTESTED: the dialog result is reported through the completion callback once the user closes it; check
         // with a server that opens Printing Preferences when changing this.
-        self.spawn_dialog(channel_id, false, move |owner| {
+        let cancelled = PropertiesDialogOutcome::Document {
+            return_value: IDCANCEL,
+            error_code: 0,
+            devmode: Vec::new(),
+        };
+        self.spawn_dialog(channel_id, false, cancelled, move |owner| {
             let failure = |error_code| PropertiesDialogOutcome::Document {
                 return_value: u32::MAX,
                 error_code,
@@ -319,11 +396,10 @@ impl PrinterDriverHandler for WindowsPrinterDriverHandler {
             let input = (request.mode & DM_IN_BUFFER != 0).then_some(request.devmode.as_slice());
             let (result, devmode) = printer.document_properties(owner, input, request.mode);
             let error_code = if result < 0 { last_error() } else { 0 };
-            let devmode = if usize::try_from(request.output_size).unwrap_or(usize::MAX) < devmode.len() {
-                Vec::new()
-            } else {
-                devmode
-            };
+            if result >= 0 && usize::try_from(request.output_size).unwrap_or(usize::MAX) < devmode.len() {
+                // As the synchronous request does, rather than reporting success without the settings.
+                return failure(ERROR_INSUFFICIENT_BUFFER);
+            }
             PropertiesDialogOutcome::Document {
                 return_value: u32::from_ne_bytes(result.to_ne_bytes()),
                 error_code,
@@ -336,7 +412,11 @@ impl PrinterDriverHandler for WindowsPrinterDriverHandler {
         let Some(name) = self.queue_name().map(str::to_owned) else {
             return E_FAIL;
         };
-        self.spawn_dialog(channel_id, true, move |owner| {
+        let cancelled = PropertiesDialogOutcome::Printer {
+            return_value: 0,
+            error_code: ERROR_CANCELLED,
+        };
+        self.spawn_dialog(channel_id, true, cancelled, move |owner| {
             let administer = flags & XPSREDIR_PRINTER_PROPERTIES_FLAGS_NO_PERMISSION == 0;
             // A user without administrative rights still sees the properties, read-only.
             let printer = match OpenedPrinter::open(&name, administer) {

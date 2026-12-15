@@ -18,7 +18,7 @@ use crate::pdu::ticket::{
     TicketRequest, TicketResponse, XmlReply,
 };
 use crate::pdu::{DEFAULT_INTERFACE_ID, QueryInterfaceReply};
-use crate::{E_NOTIMPL, TICKET_CHANNEL_NAME};
+use crate::{E_NOTIMPL, MAX_MESSAGE_SIZE, TICKET_CHANNEL_NAME};
 
 /// Client printer driver operations behind the Printer Ticket Interface.
 ///
@@ -144,6 +144,10 @@ impl_as_any!(PrintTicketClient);
 impl DvcProcessor for PrintTicketClient {
     fn channel_name(&self) -> &str {
         TICKET_CHANNEL_NAME
+    }
+
+    fn max_message_size(&self) -> Option<usize> {
+        Some(MAX_MESSAGE_SIZE)
     }
 
     fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {

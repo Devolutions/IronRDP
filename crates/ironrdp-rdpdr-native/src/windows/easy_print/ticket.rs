@@ -1,6 +1,7 @@
 //! [`PrintTicketHandler`] backed by the print ticket provider of `prntvpt.dll`.
 
-use std::sync::mpsc::{Sender, sync_channel};
+use std::sync::mpsc::{RecvTimeoutError, Sender, sync_channel};
+use std::time::Duration;
 
 use ironrdp_rdpexps::pdu::ticket::{
     BindPrinterReply, DeviceNamespaceReply, DevmodeReply, SupportedVersionsReply, XmlReply,
@@ -24,6 +25,14 @@ use super::{
 
 /// HRESULT for a call that needs a bound printer: `HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE)`.
 const E_NOT_BOUND: u32 = 0x8007_0006;
+
+/// How long a call waits for the driver before it fails.
+// UNTESTED: a driver call that hangs fails after this long and leaves the session running; no test has such a driver.
+///
+/// The server gives up on a reply after 60 seconds ([MS-RDPEXPS 3.1.2]), and the session waits for the call.
+///
+/// [MS-RDPEXPS 3.1.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
+const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 type Job = Box<dyn FnOnce(&mut TicketState) + Send>;
 
@@ -54,7 +63,8 @@ impl Drop for TicketState {
 /// Answers `TSVCTKT` requests with the print ticket provider of the local queue behind the bound printer.
 ///
 /// A print ticket provider belongs to the thread that opened it, so every call runs on a worker thread owned by the
-/// handler. Each call blocks the caller until the driver answers.
+/// handler. Each call blocks the caller until the driver answers, for at most 30 seconds; a call the driver has not
+/// answered by then fails with `E_FAIL`, and the calls after it wait their turn behind it.
 pub struct WindowsPrintTicketHandler {
     jobs: Sender<Job>,
 }
@@ -99,7 +109,14 @@ impl WindowsPrintTicketHandler {
             let _ = reply.send(job(state));
         }));
         match sent {
-            Ok(()) => reply_rx.recv().unwrap_or(failure),
+            Ok(()) => match reply_rx.recv_timeout(CALL_TIMEOUT) {
+                Ok(reply) => reply,
+                Err(RecvTimeoutError::Timeout) => {
+                    warn!(timeout = ?CALL_TIMEOUT, "The printer driver did not answer a print ticket call in time");
+                    failure
+                }
+                Err(RecvTimeoutError::Disconnected) => failure,
+            },
             Err(_) => {
                 warn!("Print ticket worker stopped");
                 failure

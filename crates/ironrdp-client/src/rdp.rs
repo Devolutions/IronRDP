@@ -776,7 +776,14 @@ pub enum RdpInputEvent {
     #[cfg(all(windows, feature = "easy-print"))]
     EasyPrintDialogClosed {
         channel_id: u32,
+        /// Tells the processor that opened the dialog from a later one on a channel with the same ID.
+        token: u64,
         outcome: ironrdp_rdpdr_native::easy_print::PropertiesDialogOutcome,
+    },
+    /// An Easy Print channel's processor met a protocol violation, so the channel is to be closed.
+    #[cfg(all(windows, feature = "easy-print"))]
+    EasyPrintChannelFailed {
+        channel_id: u32,
     },
     /// Requests a RemoteApp launch over the RAIL static channel.
     RailExecute(ExecutePdu),
@@ -2357,7 +2364,7 @@ impl core::error::Error for RdpdrBackendBuildError {
     }
 }
 
-#[cfg(feature = "rdpdr")]
+#[cfg(all(test, feature = "rdpdr"))]
 fn build_rdpdr_channel<F: RdpdrBackendFactory + Send + ?Sized>(
     factory: Option<&F>,
     config: &crate::config::RdpdrConfig,
@@ -2495,8 +2502,9 @@ fn rebuild_rdpdr_channel(
     factory: Option<&crate::svc_transport::SharedRdpdrFactory>,
     config: &crate::config::RdpdrConfig,
     policy: RdpdrDevicePolicy,
+    prepare_printers: impl FnOnce(&mut [RdpdrPrinter]),
 ) -> ironrdp_rdpdr::Rdpdr {
-    build_rdpdr_channel(factory, config, policy)
+    build_rdpdr_channel_with_printers(factory, config, policy, prepare_printers)
         .unwrap_or_else(|error| {
             warn!(%error, "Unable to rebuild the RDPDR channel; redirecting no devices");
             None
@@ -3197,23 +3205,33 @@ fn build_connector(
         connector = connector.with_static_channel(rail_client);
     }
 
+    // Every RDPDR processor announces the printers as Easy Print expects, including one rebuilt for a reopened
+    // `RDPDR` dynamic channel.
     #[cfg(feature = "rdpdr")]
-    let rdpdr_channel =
-        build_rdpdr_channel_with_printers(rdpdr_factory, &config.channels.rdpdr, rdpdr_policy, |printers| {
-            #[cfg(all(windows, feature = "easy-print"))]
-            if let Some(easy_print) = &easy_print {
-                easy_print.prepare_printers(printers);
-            }
-            #[cfg(not(all(windows, feature = "easy-print")))]
-            let _ = printers;
-        })?
-        .or_else(|| {
-            config
-                .channels
-                .rdpdr
-                .enabled
-                .then(|| ironrdp_rdpdr::Rdpdr::new(Box::new(ironrdp_rdpdr::NoopRdpdrBackend), "IronRDP".to_owned()))
-        });
+    let prepare_printers = move |printers: &mut [RdpdrPrinter]| {
+        #[cfg(all(windows, feature = "easy-print"))]
+        if let Some(easy_print) = &easy_print {
+            easy_print.prepare_printers(printers);
+        }
+        #[cfg(not(all(windows, feature = "easy-print")))]
+        let _ = printers;
+    };
+    #[cfg(feature = "rdpdr")]
+    let rdpdr_channel = build_rdpdr_channel_with_printers(
+        rdpdr_factory,
+        &config.channels.rdpdr,
+        rdpdr_policy,
+        |printers: &mut [RdpdrPrinter]| {
+            prepare_printers(printers);
+        },
+    )?
+    .or_else(|| {
+        config
+            .channels
+            .rdpdr
+            .enabled
+            .then(|| ironrdp_rdpdr::Rdpdr::new(Box::new(ironrdp_rdpdr::NoopRdpdrBackend), "IronRDP".to_owned()))
+    });
     #[cfg(feature = "rdpdr")]
     input_sender.set_rdpdr_drive_hotplug_available(
         rdpdr_channel
@@ -3251,7 +3269,11 @@ fn build_connector(
                 &mut connector,
                 ironrdp_rdpdr::Rdpdr::DVC_CHANNEL_NAME,
                 rdpdr_channel,
-                move || rebuild_rdpdr_channel(factory.as_ref(), &rdpdr_config, rdpdr_policy),
+                move || {
+                    rebuild_rdpdr_channel(factory.as_ref(), &rdpdr_config, rdpdr_policy, |printers| {
+                        prepare_printers(printers);
+                    })
+                },
             )
             .err()
         } else {
@@ -5645,9 +5667,19 @@ async fn active_session(
                         None => ActiveSessionIteration::outputs(Vec::new()),
                     },
                     #[cfg(all(windows, feature = "easy-print"))]
-                    RdpInputEvent::EasyPrintDialogClosed { channel_id, outcome } => {
-                        match crate::easy_print::process_dialog_closed(&mut active_stage, channel_id, outcome) {
-                            Some(batch) => ActiveSessionIteration::dvc(batch),
+                    RdpInputEvent::EasyPrintDialogClosed {
+                        channel_id,
+                        token,
+                        outcome,
+                    } => match crate::easy_print::process_dialog_closed(&mut active_stage, channel_id, token, outcome) {
+                        Some(batch) => ActiveSessionIteration::dvc(batch),
+                        None => ActiveSessionIteration::outputs(Vec::new()),
+                    },
+                    #[cfg(all(windows, feature = "easy-print"))]
+                    RdpInputEvent::EasyPrintChannelFailed { channel_id } => {
+                        match crate::easy_print::close_failed_channel(&mut active_stage, channel_id) {
+                            Some((batch, None)) => ActiveSessionIteration::dvc(batch),
+                            Some((batch, Some(tunnel))) => ActiveSessionIteration::tunnel(tunnel, (batch, Vec::new())),
                             None => ActiveSessionIteration::outputs(Vec::new()),
                         }
                     }

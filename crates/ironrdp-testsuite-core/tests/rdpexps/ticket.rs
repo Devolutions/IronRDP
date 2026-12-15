@@ -421,6 +421,13 @@ fn ticket_reply() -> impl Strategy<Value = (u32, TicketReply)> {
     ]
 }
 
+// oracle: mutant a processor without a message size limit, which reassembles a message of any announced size
+#[test]
+fn ticket_channel_bounds_reassembled_messages() {
+    let (client, _) = started_client();
+    assert_eq!(client.max_message_size(), Some(16 * 1024 * 1024));
+}
+
 proptest! {
     // oracle: property round-trip
     #[test]

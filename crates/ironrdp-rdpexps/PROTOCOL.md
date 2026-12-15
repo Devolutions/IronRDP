@@ -63,6 +63,7 @@ These rules are not Windows App behavior; they fill gaps the specification and t
 - A capability or dialog request before a successful INIT_PRINTER_REQ violates [MS-RDPEXPS 3.2.5.3.1]; the processor answers nothing more on the channel. The undocumented FunctionIds count as such requests.
 - A callback with InterfaceId 0 cannot be told apart from the driver interface, so it is refused with `E_INVALIDARG` like a missing one.
 - A second asynchronous dialog of a kind already open is refused with `HRESULT_FROM_WIN32(ERROR_BUSY)` (`0x800700AA`), since the cancel and move requests name no dialog.
+- Both processors accept messages of at most 16 MiB (`MAX_MESSAGE_SIZE`); the dynamic channel drops a larger one before reassembling it.
 - When an asynchronous dialog does not start, the processor sends the failure response and then releases the callback interface, which the client will never call ([MS-RDPEXPS 3.1.5.2.2.1]).
 
 [MS-RDPEXPS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/

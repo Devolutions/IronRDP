@@ -13,6 +13,12 @@ pub const TICKET_CHANNEL_NAME: &str = "TSVCTKT";
 /// Name of the dynamic channel that carries the Printer Driver Interface.
 pub const DRIVER_CHANNEL_NAME: &str = "XPSRD";
 
+/// Largest reassembled message the processors accept, 16 MiB.
+///
+/// The specification sets no limit. Print tickets, DEVMODEs and capability requests are far smaller, and the dynamic
+/// channel drops a larger message before reassembling it.
+pub const MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
+
 /// HRESULT of a successful call.
 pub const S_OK: u32 = 0x0000_0000;
 /// HRESULT of a call the client does not implement.

@@ -1,6 +1,6 @@
 [package]
 name = "ironrdp-rdpexps"
-version = "0.0.0"
+version = "0.1.0"
 readme = "README.md"
 description = "XPS print virtual channel extension (MS-RDPEXPS) dynamic channel clients and PDU codecs"
 edition.workspace = true
@@ -11,7 +11,6 @@ repository.workspace = true
 authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
-publish = false
 
 [lib]
 doctest = false

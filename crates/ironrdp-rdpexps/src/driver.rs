@@ -25,7 +25,7 @@ use crate::pdu::driver::{
     PdevAdjustmentRequest, PrinterPropertiesReply, Undocumented0x103Reply,
 };
 use crate::pdu::{DEFAULT_INTERFACE_ID, InterfaceRelease, MessageHeader, QueryInterfaceReply};
-use crate::{DRIVER_CHANNEL_NAME, E_BUSY, E_INVALIDARG, E_NOTIMPL, S_OK};
+use crate::{DRIVER_CHANNEL_NAME, E_BUSY, E_INVALIDARG, E_NOTIMPL, MAX_MESSAGE_SIZE, S_OK};
 
 /// MessageId of the callback requests and interface releases the client sends, as Windows App sends them.
 const CALLBACK_MESSAGE_ID: u32 = 0;
@@ -457,6 +457,10 @@ impl_as_any!(PrinterDriverClient);
 impl DvcProcessor for PrinterDriverClient {
     fn channel_name(&self) -> &str {
         DRIVER_CHANNEL_NAME
+    }
+
+    fn max_message_size(&self) -> Option<usize> {
+        Some(MAX_MESSAGE_SIZE)
     }
 
     fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
