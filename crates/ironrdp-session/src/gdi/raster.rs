@@ -590,11 +590,13 @@ pub(super) fn ellipse(
     let mut changed = Rect::from_size(0, 0, 0, 0);
 
     if filled {
-        // The leftmost and rightmost outline pixels of each row of the clip rectangle.
-        let rows = usize::try_from(clip.bottom - clip.top).unwrap_or(0);
+        // The leftmost and rightmost outline pixels of each row that both the clip rectangle and the ellipse cover.
+        let first_row = clip.top.max(top.min(bottom));
+        let end_row = clip.bottom.min(top.max(bottom).saturating_add(1));
+        let rows = usize::try_from(i64::from(end_row) - i64::from(first_row)).unwrap_or(0);
         let mut extents: Vec<Option<(i64, i64)>> = vec![None; rows];
         ellipse_outline(left, top, right, bottom, |x, y| {
-            let Some(extent) = usize::try_from(y - i64::from(clip.top))
+            let Some(extent) = usize::try_from(y - i64::from(first_row))
                 .ok()
                 .and_then(|row| extents.get_mut(row))
             else {
@@ -604,7 +606,7 @@ pub(super) fn ellipse(
             *min = (*min).min(x);
             *max = (*max).max(x);
         });
-        for (y, extent) in (clip.top..).zip(extents) {
+        for (y, extent) in (first_row..).zip(extents) {
             let Some((min, max)) = extent else {
                 continue;
             };

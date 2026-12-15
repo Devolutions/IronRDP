@@ -67,7 +67,7 @@ pub(super) enum Encoding {
     Raw,
     /// Interleaved RLE, or RDP 6.0 planar at 32 bpp, bottom row first.
     Compressed,
-    /// NSCodec ([MS-RDPNSC]), top row first.
+    /// NSCodec ([MS-RDPNSC]), bottom row first like the other bitmaps of a Cache Bitmap order.
     ///
     /// [MS-RDPNSC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpnsc
     NsCodec,
@@ -126,13 +126,17 @@ pub(super) fn decode_cache_bitmap(
     } = bitmap;
     let bpp = session_bpp(color_depth, bpp);
     if encoding == Encoding::NsCodec {
-        // The decoder returns top-down BGRA pixels.
+        // The decoder returns BGRA rows in the order they are encoded, which is bottom row first here, as FreeRDP's
+        // gdi_Bitmap_Decompress reads them (FREERDP_FLIP_VERTICAL), so the rows are reversed.
         let pixels = ironrdp_graphics::nscodec::decode(data, width, height).ok()?;
-        if pixels.len() != usize::from(width) * usize::from(height) * 4 || pixels.is_empty() {
+        let row = usize::from(width) * 4;
+        if pixels.len() != row * usize::from(height) || pixels.is_empty() {
             return None;
         }
         let data = pixels
-            .chunks_exact(4)
+            .chunks_exact(row)
+            .rev()
+            .flat_map(|row| row.chunks_exact(4))
             .flat_map(|bgra| pixel(format, [bgra[2], bgra[1], bgra[0]]).to_ne_bytes())
             .collect();
         let surface = Surface {

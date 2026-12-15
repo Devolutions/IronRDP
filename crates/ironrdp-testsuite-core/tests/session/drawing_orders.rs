@@ -1648,6 +1648,21 @@ fn filled_ellipse_covers_its_inside() {
     }
 }
 
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.19 (EllipseSC) and §2.2.2.2.1.1.2 (TS_BOUNDS clips the order): the rows of a
+// filled ellipse above the bounds are left as they were
+#[test]
+fn filled_ellipse_is_clipped_by_the_top_of_its_bounds() {
+    let (mut stage, mut image) = stage(Some(32));
+    let order = with_bounds(ellipse_sc(ELLIPSE_BOUNDS, ALTERNATE, [0xFF, 0, 0]), 1, [0, 13, 63, 63]);
+    draw(&mut stage, &mut image, 1, &order);
+    for (x, y) in [(10, 13), (15, 13), (20, 13), (15, 16)] {
+        assert_eq!(pixel(&image, x, y), RED, "({x}, {y})");
+    }
+    for (x, y) in [(15, 10), (15, 11), (15, 12)] {
+        assert_eq!(pixel(&image, x, y), BLACK, "({x}, {y})");
+    }
+}
+
 // oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.20 (EllipseCB: a BS_SOLID brush fills with ForeColor, as for PatBlt) and
 // §2.2.2.2.1.1.2 (TS_BOUNDS clips the order)
 #[test]
@@ -1842,13 +1857,14 @@ fn revision_3_bitmap_after_an_extended_header_is_drawn() {
 
 // oracle: spec MS-RDPNSC §2.2.2 (raw planes, color loss level 1) and MS-RDPEGDI §3.1.9.1.2 (Y 100, Co 10, Cg 0 is red
 // 110, green 100, blue 90; Y 50, Co 0, Cg 0 is gray 50); reference FreeRDP/FreeRDP@16a7c2ec2fd0
-// libfreerdp/gdi/graphics.c and libfreerdp/gdi/gdi.c (an NSCodec cache bitmap is decoded with the same orientation as
-// NSCodec surface bits, top row first)
+// libfreerdp/gdi/graphics.c gdi_Bitmap_Decompress (an NSCodec cache bitmap is decoded with FREERDP_FLIP_VERTICAL, so
+// its planes hold the bottom row first)
 #[test]
 fn nscodec_revision_3_bitmap_is_drawn_by_mem_blt() {
     let (mut stage, mut image) = stage(Some(32));
     let mut stream = Vec::new();
-    let planes: [&[u8]; 3] = [&[100, 50], &[10, 0], &[0, 0]];
+    // Bottom row first: gray, then red.
+    let planes: [&[u8]; 3] = [&[50, 100], &[0, 10], &[0, 0]];
     for plane in [planes[0], planes[1], planes[2], &[]] {
         stream.extend_from_slice(&u32::try_from(plane.len()).unwrap().to_le_bytes());
     }
