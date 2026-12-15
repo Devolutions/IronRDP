@@ -1860,6 +1860,29 @@ fn client_credssp_message(client: &mut CredsspSequence, request: TsRequest) -> V
     buf.filled().to_vec()
 }
 
+/// Builds the connector's CredSSP client, which sends bare NTLM, and returns it with its first message.
+fn bare_credssp_client(
+    username: &str,
+    password: &str,
+    protocol: SecurityProtocol,
+    public_key: &[u8],
+) -> (CredsspSequence, Vec<u8>) {
+    let (mut client, request) = CredsspSequence::init(
+        ironrdp_connector::Credentials::UsernamePassword {
+            username: username.to_owned(),
+            password: password.to_owned(),
+        },
+        None,
+        protocol,
+        "server.example.com".to_owned().into(),
+        public_key.to_vec(),
+        CredsspAuth::Ntlm,
+    )
+    .unwrap();
+    let message = client_credssp_message(&mut client, request);
+    (client, message)
+}
+
 /// Builds a CredSSP client that wraps NTLM in SPNEGO, as mstsc does.
 /// The connector's client sends bare NTLM instead.
 fn spnego_credssp_client(username: &str, password: &str, public_key: &[u8]) -> CredSspClient {
@@ -2333,19 +2356,7 @@ async fn credssp_authorization_uses_selected_protocol(
 ) {
     let mut acceptor = negotiated_acceptor(protocol);
     let public_key = vec![0x42; 32];
-    let (mut client, request) = CredsspSequence::init(
-        ironrdp_connector::Credentials::UsernamePassword {
-            username: username.to_owned(),
-            password: "secret".to_owned(),
-        },
-        None,
-        protocol,
-        "server.example.com".to_owned().into(),
-        public_key.clone(),
-        CredsspAuth::Ntlm,
-    )
-    .unwrap();
-    let first_message = client_credssp_message(&mut client, request);
+    let (client, first_message) = bare_credssp_client(username, "secret", protocol, &public_key);
     let mut framed = Framed::<HandshakeStream>::new(HandshakeStream {
         incoming: [first_message].into(),
         credssp_client: Some(client),
@@ -2440,19 +2451,7 @@ async fn credssp_failed_logon_is_reported_as_logon_failure(
 ) {
     let mut acceptor = negotiated_acceptor(protocol);
     let public_key = vec![0x42; 32];
-    let (mut client, request) = CredsspSequence::init(
-        ironrdp_connector::Credentials::UsernamePassword {
-            username: username.to_owned(),
-            password: password.to_owned(),
-        },
-        None,
-        protocol,
-        "server.example.com".to_owned().into(),
-        public_key.clone(),
-        CredsspAuth::Ntlm,
-    )
-    .unwrap();
-    let first_message = client_credssp_message(&mut client, request);
+    let (client, first_message) = bare_credssp_client(username, password, protocol, &public_key);
     let mut framed = Framed::<HandshakeStream>::new(HandshakeStream {
         incoming: [first_message].into(),
         credssp_client: Some(client),
@@ -2495,19 +2494,7 @@ async fn credssp_refused_logon_reports_the_refusal_status(
     let mut acceptor = negotiated_acceptor(protocol);
     acceptor.refuse_logon(NStatusCode::ACCOUNT_LOCKED_OUT);
     let public_key = vec![0x42; 32];
-    let (mut client, request) = CredsspSequence::init(
-        ironrdp_connector::Credentials::UsernamePassword {
-            username: "alice".to_owned(),
-            password: "secret".to_owned(),
-        },
-        None,
-        protocol,
-        "server.example.com".to_owned().into(),
-        public_key.clone(),
-        CredsspAuth::Ntlm,
-    )
-    .unwrap();
-    let first_message = client_credssp_message(&mut client, request);
+    let (client, first_message) = bare_credssp_client("alice", "secret", protocol, &public_key);
     let mut framed = Framed::<HandshakeStream>::new(HandshakeStream {
         incoming: [first_message].into(),
         credssp_client: Some(client),
@@ -2576,19 +2563,7 @@ async fn credssp_logon_on(
     password: &str,
 ) -> (ConnectorResult<()>, SetupHandler) {
     let public_key = vec![0x42; 32];
-    let (mut client, request) = CredsspSequence::init(
-        ironrdp_connector::Credentials::UsernamePassword {
-            username: username.to_owned(),
-            password: password.to_owned(),
-        },
-        None,
-        protocol,
-        "server.example.com".to_owned().into(),
-        public_key.clone(),
-        CredsspAuth::Ntlm,
-    )
-    .unwrap();
-    let first_message = client_credssp_message(&mut client, request);
+    let (client, first_message) = bare_credssp_client(username, password, protocol, &public_key);
     let mut framed = Framed::<HandshakeStream>::new(HandshakeStream {
         incoming: [first_message].into(),
         credssp_client: Some(client),
@@ -2888,19 +2863,7 @@ impl HandClient {
     fn start(wrapping: Wrapping, username: &str, password: &str, public_key: &[u8]) -> (Self, Vec<u8>) {
         match wrapping {
             Wrapping::Bare => {
-                let (mut client, request) = CredsspSequence::init(
-                    ironrdp_connector::Credentials::UsernamePassword {
-                        username: username.to_owned(),
-                        password: password.to_owned(),
-                    },
-                    None,
-                    SecurityProtocol::HYBRID,
-                    "server.example.com".to_owned().into(),
-                    public_key.to_vec(),
-                    CredsspAuth::Ntlm,
-                )
-                .unwrap();
-                let message = client_credssp_message(&mut client, request);
+                let (client, message) = bare_credssp_client(username, password, SecurityProtocol::HYBRID, public_key);
                 (Self::Bare(Box::new(client)), message)
             }
             Wrapping::Spnego => {
@@ -3010,6 +2973,7 @@ fn edit_ts_request(message: &mut Vec<u8>, edit: impl FnOnce(&mut TsRequest)) {
 #[derive(Clone, Copy, Debug)]
 enum Alteration {
     None,
+    NegotiateCutTo12Bytes,
     PublicKeyProofEmpty,
     PublicKeyProofCutTo15Bytes,
     PublicKeyProofAltered,
@@ -3018,22 +2982,32 @@ enum Alteration {
 
 impl Alteration {
     /// Rewrites client message `step`, numbered from 0, before the server reads it.
+    /// The client sends pubKeyAuth and authInfo once each, at a step that depends on the framing.
     fn apply(self, step: usize, message: &mut Vec<u8>) {
-        match (self, step) {
-            (Self::PublicKeyProofEmpty, 1) => {
-                edit_ts_request(message, |request| request.pub_key_auth.as_mut().unwrap().clear());
+        edit_ts_request(message, |request| match self {
+            Self::None => {}
+            Self::NegotiateCutTo12Bytes => {
+                if step == 0 {
+                    request.nego_tokens.as_mut().unwrap().truncate(12);
+                }
             }
-            (Self::PublicKeyProofCutTo15Bytes, 1) => {
-                edit_ts_request(message, |request| request.pub_key_auth.as_mut().unwrap().truncate(15));
+            Self::PublicKeyProofEmpty => request.pub_key_auth.iter_mut().for_each(Vec::clear),
+            Self::PublicKeyProofCutTo15Bytes => request.pub_key_auth.iter_mut().for_each(|proof| proof.truncate(15)),
+            Self::PublicKeyProofAltered => {
+                if let Some(byte) = request.pub_key_auth.as_mut().and_then(|proof| proof.last_mut()) {
+                    *byte ^= 1;
+                }
             }
-            (Self::PublicKeyProofAltered, 1) => edit_ts_request(message, |request| {
-                *request.pub_key_auth.as_mut().unwrap().last_mut().unwrap() ^= 1;
-            }),
-            (Self::CredentialsAltered, 2) => edit_ts_request(message, |request| {
-                *request.auth_info.as_mut().unwrap().last_mut().unwrap() ^= 1;
-            }),
-            _ => {}
-        }
+            Self::CredentialsAltered => {
+                if let Some(byte) = request
+                    .auth_info
+                    .as_mut()
+                    .and_then(|credentials| credentials.last_mut())
+                {
+                    *byte ^= 1;
+                }
+            }
+        });
     }
 }
 
@@ -3051,6 +3025,7 @@ impl Alteration {
     Alteration::PublicKeyProofEmpty,
     sspi::ErrorKind::InvalidToken
 )]
+// oracle: regression Devolutions/sspi-rs#834 (sspi panicked on a pubKeyAuth shorter than a message signature)
 #[case::public_key_proof_shorter_than_a_signature(
     Wrapping::Bare,
     "alice",
@@ -3072,6 +3047,35 @@ impl Alteration {
     Alteration::CredentialsAltered,
     sspi::ErrorKind::MessageAltered
 )]
+#[case::spnego_public_key_proof_empty(
+    Wrapping::Spnego,
+    "alice",
+    "secret",
+    Alteration::PublicKeyProofEmpty,
+    sspi::ErrorKind::InvalidToken
+)]
+// oracle: regression Devolutions/sspi-rs#834 (sspi panicked on a pubKeyAuth shorter than a message signature)
+#[case::spnego_public_key_proof_shorter_than_a_signature(
+    Wrapping::Spnego,
+    "alice",
+    "secret",
+    Alteration::PublicKeyProofCutTo15Bytes,
+    sspi::ErrorKind::InvalidToken
+)]
+#[case::spnego_public_key_proof_altered(
+    Wrapping::Spnego,
+    "alice",
+    "secret",
+    Alteration::PublicKeyProofAltered,
+    sspi::ErrorKind::MessageAltered
+)]
+#[case::spnego_credentials_altered(
+    Wrapping::Spnego,
+    "alice",
+    "secret",
+    Alteration::CredentialsAltered,
+    sspi::ErrorKind::MessageAltered
+)]
 fn credssp_answers_every_failure_after_the_authenticate_alike(
     #[case] wrapping: Wrapping,
     #[case] username: &str,
@@ -3084,14 +3088,35 @@ fn credssp_answers_every_failure_after_the_authenticate_alike(
     };
 
     // oracle: spec MS-CSSP §2.2.1 and MS-ERREF §2.3.1: errorCode carries STATUS_LOGON_FAILURE for bad authentication information.
+    assert_eq!(
+        TsRequest::from_buffer(&reply).unwrap().error_code,
+        Some(NStatusCode::LOGON_FAILURE)
+    );
+    // oracle: mutant an answer that echoes the client's tokens or says which check refused the logon.
     assert_eq!(reply, logon_failure_answer());
     // oracle: mutant answering every failure alike and losing the server's reason with it.
     assert_eq!(sspi_error_kind(&error), Some(reason));
 }
 
+/// A failure before the client's NTLM AUTHENTICATE keeps the answer it had before.
+#[test]
+fn credssp_answers_a_failure_before_the_authenticate_as_before() {
+    let Exchange::Refused { reply, error } =
+        hand_driven_credssp(Wrapping::Bare, "alice", "secret", Alteration::NegotiateCutTo12Bytes)
+    else {
+        panic!("the logon should fail");
+    };
+
+    // oracle: mutant a first message taken for the AUTHENTICATE.
+    assert_ne!(reply, logon_failure_answer());
+    // oracle: mutant a failure that loses the server's reason.
+    assert_eq!(sspi_error_kind(&error), Some(sspi::ErrorKind::InternalError));
+}
+
 /// The right password over either framing still logs on.
 #[rstest::rstest]
 fn credssp_accepts_the_right_password_by_hand(#[values(Wrapping::Bare, Wrapping::Spnego)] wrapping: Wrapping) {
+    // oracle: mutant a hand-driven harness that refuses every logon, which the refusal cases above would not notice.
     assert!(matches!(
         hand_driven_credssp(wrapping, "alice", "secret", Alteration::None),
         Exchange::Accepted
