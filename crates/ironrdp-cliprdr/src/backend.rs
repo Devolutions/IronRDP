@@ -70,7 +70,7 @@ pub trait CliprdrBackend: AsAny + core::fmt::Debug + Send {
     /// A limit here replaces the one the static channel set applies to every channel, such as ironrdp-server's
     /// `with_max_static_channel_message_size`, whether it is higher or lower.
     ///
-    /// The default leaves the size unlimited.
+    /// The default applies the static channel set's limit, if it has one.
     ///
     /// [3.1.5.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a542bf19-1c86-4c80-ab3e-61449653abf6
     fn max_message_size(&self) -> Option<usize> {
