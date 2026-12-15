@@ -678,6 +678,12 @@ impl<R: Role> Cliprdr<R> {
             .contains(ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES)
     }
 
+    fn is_locking_negotiated(&self) -> bool {
+        self.capabilities
+            .flags()
+            .contains(ClipboardGeneralCapabilityFlags::CAN_LOCK_CLIPDATA)
+    }
+
     fn build_format_list(&self, formats: &[ClipboardFormat]) -> EncodeResult<FormatList<'static>> {
         FormatList::new_unicode(formats, self.are_long_format_names_enabled())
     }
@@ -2017,18 +2023,11 @@ impl<R: Role> SvcProcessor for Cliprdr<R> {
                 // Lock Clipboard Data PDU.
                 // Without CB_CAN_LOCK_CLIPDATA (2.2.2.1.1.1) no lock exists, so the field names nothing.
                 // xrdp sends clipDataId 0 without locking and expects the current file list to be served.
-                if request.data_id.is_some()
-                    && !self
-                        .capabilities
-                        .flags()
-                        .contains(ClipboardGeneralCapabilityFlags::CAN_LOCK_CLIPDATA)
-                {
+                if let Some(clip_data_id) = request.data_id.take_if(|_| !self.is_locking_negotiated()) {
                     debug!(
                         stream_id = request.stream_id,
-                        clip_data_id = ?request.data_id,
-                        "Ignoring clipDataId because CB_CAN_LOCK_CLIPDATA is not negotiated"
+                        clip_data_id, "Ignoring clipDataId because CB_CAN_LOCK_CLIPDATA is not negotiated"
                     );
-                    request.data_id = None;
                 }
 
                 // Determine which file list to use based on clipDataId presence
