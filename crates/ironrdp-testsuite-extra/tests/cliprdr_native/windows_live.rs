@@ -12,8 +12,7 @@
 //!
 //! They need `powershell.exe` (Windows PowerShell), which they use to set the clipboard and paste.
 //!
-//! The monitor-lifetime tests below only create and destroy hidden windows, without reading or writing clipboard contents.
-//! They use the same isolation gate but fail explicitly when selected without the opt-in.
+//! The monitor-lifetime tests run by default on Windows, without reading or writing clipboard contents.
 
 use core::ffi::c_void;
 use core::time::Duration;
@@ -342,15 +341,11 @@ struct Harness {
 
 impl Harness {
     fn start() -> Self {
-        Self::launch(None, true)
-    }
-
-    fn start_suppressing_while_active() -> Self {
         Self::launch(None, false)
     }
 
     fn with_last_error(last_error: Option<WIN32_ERROR>) -> Self {
-        Self::launch(last_error, true)
+        Self::launch(last_error, false)
     }
 
     fn launch(last_error: Option<WIN32_ERROR>, announce_while_active: bool) -> Self {
@@ -369,7 +364,9 @@ impl Harness {
             unsafe { OleInitialize(None) }.unwrap();
 
             let clipboard = WinClipboard::with_file_transfer(Proxy(client_tx), true).unwrap();
-            clipboard.set_announce_while_active(announce_while_active);
+            if announce_while_active {
+                clipboard.set_announce_while_active(true);
+            }
             // SAFETY: Always safe to call.
             let thread_id = unsafe { GetCurrentThreadId() };
             gui_tx.send((thread_id, clipboard.backend_factory())).unwrap();
@@ -455,6 +452,17 @@ impl Harness {
         })
     }
 
+    #[track_caller]
+    fn expect_text_remote_copy(&self) {
+        self.expect_event(|event| match event {
+            ServerEvent::RemoteCopy(formats) => formats
+                .iter()
+                .any(|format| format.id() == ClipboardFormatId::CF_UNICODETEXT)
+                .then_some(()),
+            _ => None,
+        });
+    }
+
     fn assert_no_errors(&self) {
         let errors = self.errors.lock().unwrap();
         assert!(errors.is_empty(), "loopback errors: {errors:?}");
@@ -483,25 +491,8 @@ impl Harness {
     }
 
     fn post_activation(&self, active: bool) {
-        extern "system" fn find(window: HWND, found: LPARAM) -> BOOL {
-            let mut class = [0u8; 64];
-            // SAFETY: `class` is valid for writes.
-            let len = unsafe { GetClassNameA(window, &mut class) };
-            if &class[..usize::try_from(len).unwrap()] == b"IronRDPClipboardMonitor" {
-                let found = core::ptr::with_exposed_provenance_mut::<Option<HWND>>(usize::try_from(found.0).unwrap());
-                // SAFETY: `found` is the address of the `Option<HWND>` below.
-                unsafe { *found = Some(window) };
-            }
-            BOOL(1)
-        }
-
-        let mut window: Option<HWND> = None;
-        let found = LPARAM(isize::try_from((&raw mut window).expose_provenance()).unwrap());
-        // SAFETY: The callback writes into `window`, which outlives the call.
-        let _ = unsafe { EnumThreadWindows(self.gui_thread_id, Some(find), found) };
-        let window = window.expect("clipboard window");
-
-        // SAFETY: Plain message post.
+        let window = clipboard_monitor(self.gui_thread_id);
+        // SAFETY: Only the harness monitor receives this message.
         unsafe { PostMessageW(Some(window), WM_ACTIVATEAPP, WPARAM(usize::from(active)), LPARAM(0)) }.unwrap();
     }
 }
@@ -1335,29 +1326,26 @@ fn set_clipboard_text_win32() -> std::io::Result<()> {
 // oracle: spec MS-RDPECLIP §3.1.4.1
 #[test]
 #[ignore = "replaces the Windows clipboard contents, set IRONRDP_WIN_CLIPBOARD_LIVE=1 to run"]
-fn local_text_replaces_remote_copy_while_application_is_active() {
+fn opting_in_announces_local_text_while_application_is_active() {
     if !enabled() {
         return;
     }
 
     powershell("Add-Type -AssemblyName System.Windows.Forms; [Windows.Forms.Clipboard]::Clear()");
-    let harness = Harness::start();
+    let harness = Harness::launch(None, true);
     harness.command(LoopbackCommand::CopyFormats(
         vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)],
         "IRONRDP-ASCII-CLIPBOARD".to_owned(),
     ));
+    let monitor = clipboard_monitor(harness.gui_thread_id);
     wait_until("the remote owns the local clipboard", || {
-        harness.owns_clipboard() && clipboard_has(ClipboardFormatId::CF_UNICODETEXT.value())
+        // SAFETY: This queries the owner without changing clipboard contents.
+        let owner = unsafe { GetClipboardOwner() }.ok();
+        owner == Some(monitor) && clipboard_has(ClipboardFormatId::CF_UNICODETEXT.value())
     });
     assert_eq!(read_clipboard_text().as_deref(), Some("IRONRDP-ASCII-CLIPBOARD"));
 
-    // SAFETY: The clipboard owner is queried without changing its contents.
-    let monitor = unsafe { GetClipboardOwner() }.expect("remote clipboard owner");
-    // SAFETY: The owner was returned by Windows; no process ID output is requested.
-    let owner_thread_id = unsafe { GetWindowThreadProcessId(monitor, None) };
-    assert_eq!(owner_thread_id, harness.gui_thread_id);
-    // SAFETY: Only the harness-owned monitor receives this activation message; global focus is unchanged.
-    unsafe { PostMessageW(Some(monitor), WM_ACTIVATEAPP, WPARAM(1), LPARAM(0)) }.unwrap();
+    harness.activate();
     harness.synchronize();
     for _ in harness.events.try_iter() {}
 
@@ -1368,16 +1356,7 @@ fn local_text_replaces_remote_copy_while_application_is_active() {
         "clipboard setter did not publish the replacement text"
     );
 
-    harness.expect_event(|event| match event {
-        ServerEvent::RemoteCopy(formats)
-            if formats
-                .iter()
-                .any(|format| format.id() == ClipboardFormatId::CF_UNICODETEXT) =>
-        {
-            Some(())
-        }
-        _ => None,
-    });
+    harness.expect_text_remote_copy();
     harness.command(LoopbackCommand::Paste(ClipboardFormatId::CF_UNICODETEXT));
     let response = harness.expect_format_data_response();
     assert_eq!(
@@ -1387,48 +1366,67 @@ fn local_text_replaces_remote_copy_while_application_is_active() {
     harness.assert_no_errors();
 }
 
-// oracle: mutant keeping the previous local text after a remote offer whose formats are all empty or unrenderable.
-// MS-RDPECLIP 3.1.5.2.2 places received formats on the local clipboard but does not say what happens to the previous
-// contents when none can be placed, so no spec section decides this.
-#[rstest::rstest]
-#[case::empty(Vec::new())]
-#[case::unrenderable(vec![
-    ClipboardFormat::new(ClipboardFormatId::CF_BITMAP),
-    ClipboardFormat::new(ClipboardFormatId::CF_ENHMETAFILE),
-])]
+// oracle: mutant keeping the previous local text after an explicitly empty remote offer.
+#[test]
 #[ignore = "replaces the Windows clipboard contents, set IRONRDP_WIN_CLIPBOARD_LIVE=1 to run"]
-fn remote_offer_without_usable_formats_removes_local_text(#[case] formats: Vec<ClipboardFormat>) {
+fn empty_remote_offer_removes_local_text() {
     if !enabled() {
         return;
     }
 
-    set_clipboard_text_win32().expect("set clipboard text using Win32");
     let harness = Harness::start();
+    set_clipboard_text_win32().expect("set clipboard text using Win32");
     assert_eq!(
         read_clipboard_text().as_deref(),
         Some("IRONRDP-\u{e9}\u{3a9}\u{6f22}\u{1f600}\r\nline two"),
         "clipboard setter did not publish the owned local text"
     );
 
-    harness.command(LoopbackCommand::CopyFormats(formats, String::new()));
+    harness.command(LoopbackCommand::CopyFormats(Vec::new(), String::new()));
     harness.synchronize();
     harness.assert_no_errors();
 
-    assert_eq!(
-        read_clipboard_text(),
-        None,
-        "remote offer without usable formats retained local clipboard text"
-    );
+    assert_eq!(read_clipboard_text(), None, "empty remote offer retained local text");
     assert!(
         !clipboard_has(ClipboardFormatId::CF_UNICODETEXT.value()),
-        "remote offer without usable formats still advertises clipboard text"
+        "empty remote offer still advertises clipboard text"
     );
 }
 
-// oracle: mutant announcing local changes while active after the host opted out.
+// oracle: mutant treating a nonempty offer of only unrenderable formats as an explicit clear.
 #[test]
 #[ignore = "replaces the Windows clipboard contents, set IRONRDP_WIN_CLIPBOARD_LIVE=1 to run"]
-fn opting_out_suppresses_local_changes_while_active() {
+fn unrenderable_remote_offer_preserves_local_text() {
+    if !enabled() {
+        return;
+    }
+
+    let harness = Harness::start();
+    set_clipboard_text_win32().expect("set clipboard text using Win32");
+    let text = Some("IRONRDP-\u{e9}\u{3a9}\u{6f22}\u{1f600}\r\nline two");
+    assert_eq!(read_clipboard_text().as_deref(), text);
+
+    harness.command(LoopbackCommand::CopyFormats(
+        vec![
+            ClipboardFormat::new(ClipboardFormatId::CF_BITMAP),
+            ClipboardFormat::new(ClipboardFormatId::CF_ENHMETAFILE),
+        ],
+        String::new(),
+    ));
+    harness.synchronize();
+    harness.assert_no_errors();
+    assert_eq!(
+        read_clipboard_text().as_deref(),
+        text,
+        "unrenderable offer cleared local data"
+    );
+    assert!(!harness.owns_clipboard(), "unrenderable offer took clipboard ownership");
+}
+
+// oracle: mutant announcing local changes while active without opting in.
+#[test]
+#[ignore = "replaces the Windows clipboard contents, set IRONRDP_WIN_CLIPBOARD_LIVE=1 to run"]
+fn default_suppresses_local_changes_while_active() {
     const SETTLE: Duration = Duration::from_secs(2);
 
     if !enabled() {
@@ -1436,25 +1434,29 @@ fn opting_out_suppresses_local_changes_while_active() {
     }
 
     powershell("Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Clipboard]::Clear()");
-    let harness = Harness::start_suppressing_while_active();
+    let harness = Harness::start();
+    for _ in harness.events.try_iter() {}
     harness.activate();
     harness.synchronize();
-    for _ in harness.events.try_iter() {}
 
     powershell(
         "Add-Type -AssemblyName System.Windows.Forms; \
-         [System.Windows.Forms.Clipboard]::SetText('ironrdp-suppressed-copy')",
+         [System.Windows.Forms.Clipboard]::SetData('IronRDPSuppressedCopy', 'ironrdp-suppressed-copy')",
     );
-    // Nothing else announces a copy here, so any format list within the settle window is the suppressed change.
+    assert!(clipboard_has(registered_format(w!("IronRDPSuppressedCopy"))));
+    // Match the test's format so unrelated clipboard updates cannot fail the assertion.
     let deadline = Instant::now() + SETTLE;
     while let Ok(event) = harness
         .events
         .recv_timeout(deadline.saturating_duration_since(Instant::now()))
     {
         assert!(
-            !matches!(event, ServerEvent::RemoteCopy(_)),
-            "a change made while active was announced after opting out: {event:?}"
+            !matches!(&event, ServerEvent::RemoteCopy(formats) if formats.iter().any(|format| {
+                format.name().is_some_and(|name| name.value() == "IronRDPSuppressedCopy")
+            })),
+            "a change made while active was announced without opting in: {event:?}"
         );
+        tracing::trace!(?event, "Ignoring unrelated clipboard test event");
     }
 
     harness.deactivate();
@@ -1464,17 +1466,7 @@ fn opting_out_suppresses_local_changes_while_active() {
          [System.Windows.Forms.Clipboard]::SetText('ironrdp-announced-copy')",
     );
     // oracle: spec MS-RDPECLIP §3.1.4.1
-    // Announcing the next change once inactive shows the monitor observed the suppressed one.
-    harness.expect_event(|event| match event {
-        ServerEvent::RemoteCopy(formats)
-            if formats
-                .iter()
-                .any(|format| format.id() == ClipboardFormatId::CF_UNICODETEXT) =>
-        {
-            Some(())
-        }
-        _ => None,
-    });
+    harness.expect_text_remote_copy();
     harness.command(LoopbackCommand::Paste(ClipboardFormatId::CF_UNICODETEXT));
     let response = harness.expect_format_data_response();
     assert_eq!(response.to_unicode_string().unwrap(), "ironrdp-announced-copy");
@@ -1496,16 +1488,7 @@ fn background_clipboard_reports_changes_without_activation() {
         "Add-Type -AssemblyName System.Windows.Forms; \
          [System.Windows.Forms.Clipboard]::SetText('ironrdp-background-copy')",
     );
-    harness.expect_event(|event| match event {
-        ServerEvent::RemoteCopy(formats)
-            if formats
-                .iter()
-                .any(|format| format.id() == ClipboardFormatId::CF_UNICODETEXT) =>
-        {
-            Some(())
-        }
-        _ => None,
-    });
+    harness.expect_text_remote_copy();
     harness.command(LoopbackCommand::Paste(ClipboardFormatId::CF_UNICODETEXT));
     let response = harness.expect_format_data_response();
     assert_eq!(response.to_unicode_string().unwrap(), "ironrdp-background-copy");
@@ -1650,12 +1633,10 @@ impl Drop for MonitorCleanup {
     }
 }
 
-fn current_thread_clipboard_monitor() -> HWND {
+fn clipboard_monitor(thread_id: u32) -> HWND {
     let mut monitors = Vec::<HWND>::new();
     let context = LPARAM((&raw mut monitors).expose_provenance().cast_signed());
-    // SAFETY: GetCurrentThreadId has no preconditions.
-    let thread_id = unsafe { GetCurrentThreadId() };
-    // SAFETY: Enumeration is synchronous, and the callback only queries this thread's windows.
+    // SAFETY: Enumeration is synchronous, and the callback only queries the supplied thread's windows.
     unsafe { EnumThreadWindows(thread_id, Some(collect), context) }
         .expect("failed to enumerate clipboard monitor windows");
     assert_eq!(monitors.len(), 1, "expected one clipboard monitor on the test thread");
@@ -1677,17 +1658,21 @@ fn current_thread_clipboard_monitor() -> HWND {
     }
 }
 
+fn new_monitor(proxy: impl ClipboardMessageProxy + 'static) -> (WinClipboard, MonitorCleanup) {
+    // Concurrent first callers would race to register the monitor window class.
+    static CONSTRUCTION: Mutex<()> = Mutex::new(());
+    let _guard = CONSTRUCTION.lock().unwrap();
+    let clipboard = WinClipboard::new(proxy).expect("failed to create clipboard monitor");
+    // SAFETY: GetCurrentThreadId has no preconditions.
+    let thread_id = unsafe { GetCurrentThreadId() };
+    (clipboard, MonitorCleanup(clipboard_monitor(thread_id)))
+}
+
 // oracle: mutant dropping the clipboard owner without destroying its hidden monitor window.
 #[test]
-#[ignore = "creates a hidden clipboard monitor, set IRONRDP_WIN_CLIPBOARD_LIVE=1 in an isolated process"]
 fn dropping_clipboard_destroys_its_monitor_window() {
-    assert!(
-        enabled(),
-        "set IRONRDP_WIN_CLIPBOARD_LIVE=1 in an isolated test process"
-    );
     let (sender, receiver) = mpsc::channel();
-    let clipboard = WinClipboard::new(Proxy(sender)).expect("failed to create clipboard monitor");
-    let monitor = MonitorCleanup(current_thread_clipboard_monitor());
+    let (clipboard, monitor) = new_monitor(Proxy(sender));
 
     // SAFETY: The monitor handle belongs to this test's creating thread.
     let monitor_exists = unsafe { IsWindow(Some(monitor.0)) }.as_bool();
@@ -1710,15 +1695,9 @@ fn dropping_clipboard_destroys_its_monitor_window() {
 
 // oracle: mutant leaking or double-releasing callback state after external window destruction.
 #[test]
-#[ignore = "creates a hidden clipboard monitor, set IRONRDP_WIN_CLIPBOARD_LIVE=1 in an isolated process"]
 fn dropping_clipboard_after_external_window_destruction_releases_state() {
-    assert!(
-        enabled(),
-        "set IRONRDP_WIN_CLIPBOARD_LIVE=1 in an isolated test process"
-    );
     let (sender, receiver) = mpsc::channel();
-    let clipboard = WinClipboard::new(Proxy(sender)).expect("failed to create clipboard monitor");
-    let monitor = MonitorCleanup(current_thread_clipboard_monitor());
+    let (clipboard, monitor) = new_monitor(Proxy(sender));
 
     // SAFETY: This test owns the monitor and destroys it on the creating thread.
     unsafe { DestroyWindow(monitor.0) }.expect("failed to destroy clipboard monitor externally");
@@ -1741,15 +1720,10 @@ unsafe impl Send for DropElsewhere {}
 
 // oracle: mutant leaving the monitor window alive, or destroying it off its creating thread, after a cross-thread drop.
 #[test]
-#[ignore = "creates a hidden clipboard monitor, set IRONRDP_WIN_CLIPBOARD_LIVE=1 in an isolated process"]
 fn dropping_clipboard_on_another_thread_destroys_its_monitor_window() {
-    assert!(
-        enabled(),
-        "set IRONRDP_WIN_CLIPBOARD_LIVE=1 in an isolated test process"
-    );
     let (sender, receiver) = mpsc::channel();
-    let clipboard = DropElsewhere(WinClipboard::new(Proxy(sender)).expect("failed to create clipboard monitor"));
-    let monitor = MonitorCleanup(current_thread_clipboard_monitor());
+    let (clipboard, monitor) = new_monitor(Proxy(sender));
+    let clipboard = DropElsewhere(clipboard);
 
     thread::spawn(move || {
         // Binding the whole wrapper first keeps the closure from capturing the non-`Send` field alone.
@@ -1773,23 +1747,20 @@ fn dropping_clipboard_on_another_thread_destroys_its_monitor_window() {
     assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
 }
 
-/// Dispatches this thread's messages until `window` is destroyed, failing after [`TIMEOUT`].
+/// Dispatches queued private messages for `window`, without handling clipboard updates.
 #[track_caller]
 fn pump_until_destroyed(window: HWND, failure: &str) {
-    use windows::Win32::UI::WindowsAndMessaging::{PM_REMOVE, PeekMessageW};
+    use windows::Win32::UI::WindowsAndMessaging::{PM_REMOVE, PeekMessageW, WM_USER};
 
-    let deadline = Instant::now() + TIMEOUT;
     let mut message = MSG::default();
     // SAFETY: The window belongs to this thread; IsWindow accepts a destroyed handle.
     while unsafe { IsWindow(Some(window)) }.as_bool() {
-        assert!(Instant::now() < deadline, "{failure}");
-        // SAFETY: The message buffer is writable and only this thread's messages are removed.
-        if unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
-            // SAFETY: The message came from this thread's queue.
-            unsafe { DispatchMessageW(&message) };
-        } else {
-            thread::sleep(Duration::from_millis(10));
-        }
+        // The release and backend messages are already queued when the caller reaches this loop.
+        // SAFETY: The message buffer is writable and the window belongs to this thread.
+        let pending = unsafe { PeekMessageW(&mut message, Some(window), WM_USER, WM_APP - 1, PM_REMOVE) }.as_bool();
+        assert!(pending, "{failure}");
+        // SAFETY: The message came from this thread's queue.
+        unsafe { DispatchMessageW(&message) };
     }
 }
 
@@ -1817,15 +1788,9 @@ impl ClipboardMessageProxy for DropFromCallback {
 
 // oracle: mutant tearing down inside a busy handler, or never destroying the monitor window after a deferred release.
 #[test]
-#[ignore = "creates a hidden clipboard monitor, set IRONRDP_WIN_CLIPBOARD_LIVE=1 in an isolated process"]
 fn dropping_clipboard_from_its_own_callback_destroys_its_monitor_window_afterwards() {
-    assert!(
-        enabled(),
-        "set IRONRDP_WIN_CLIPBOARD_LIVE=1 in an isolated test process"
-    );
     let (sender, receiver) = mpsc::channel();
-    let clipboard = WinClipboard::new(DropFromCallback(sender)).expect("failed to create clipboard monitor");
-    let monitor = MonitorCleanup(current_thread_clipboard_monitor());
+    let (clipboard, monitor) = new_monitor(DropFromCallback(sender));
     let mut backend = clipboard.backend_factory().build_cliprdr_backend();
     PARKED_FOR_CALLBACK_DROP.with(|parked| *parked.borrow_mut() = Some((clipboard, monitor.0)));
 

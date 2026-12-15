@@ -378,6 +378,7 @@ impl WinClipboardImpl {
         &mut self,
         formats: &[ClipboardFormat],
         generation: u64,
+        explicitly_empty: bool,
     ) -> WinCliprdrResult<Option<ClipboardMessage>> {
         self.available_formats_on_remote.clear();
 
@@ -404,13 +405,13 @@ impl WinClipboardImpl {
             }
         }
 
-        // An offer with no usable formats, empty or unmappable, still replaces the local clipboard. A Format List
-        // announces what the remote clipboard now holds, which the protocol keeps in sync ([MS-RDPECLIP] 3.1.4.1), so
-        // keeping the previous local contents would paste data the remote copy has replaced. A busy clipboard is
-        // retried like any other offer.
-        // We need to be clipboard owner to be able to set clipboard data
+        // The channel may deliver an empty prefix of a nonempty offer.
+        if !explicitly_empty && local_format_ids.is_empty() {
+            return Ok(None);
+        }
+
+        // An explicitly empty offer clears stale local data without registering new formats.
         let mut clipboard = OwnedOsClipboard::new(self.window)?;
-        // Before sending delayed-rendered data, we need to clear clipboard first.
         clipboard.clear()?;
         self.remote_data_object = None;
 
@@ -540,7 +541,11 @@ impl WinClipboardImpl {
                 self.transport.drop_late_answer();
                 Ok(None)
             }
-            BackendEvent::RemoteFormatList(formats, generation) => self.on_remote_format_list(formats, *generation),
+            BackendEvent::RemoteFormatList {
+                formats,
+                generation,
+                explicitly_empty,
+            } => self.on_remote_format_list(formats, *generation, *explicitly_empty),
 
             BackendEvent::ClipboardUpdated | BackendEvent::RemoteRequestsFormatList => self.on_clipboard_update(),
             BackendEvent::RenderFormat(format) => self.on_render_format(*format),
@@ -725,7 +730,7 @@ impl ClipboardWindowState {
             inner: UnsafeCell::new(inner),
             busy: Cell::new(false),
             window_is_active: Cell::new(foreground_process == std::process::id()),
-            announce_while_active: Cell::new(true),
+            announce_while_active: Cell::new(false),
             missed_backend_events: Cell::new(0),
             missed_clipboard_update: Cell::new(false),
             missed_retry_timer: Cell::new(false),
@@ -776,9 +781,6 @@ impl ClipboardWindowState {
     }
 
     fn on_clipboard_update(&self, ctx: &mut WinClipboardImpl) {
-        // Every change this backend did not make itself is announced, as [MS-RDPECLIP] 3.1.4.1 requires for every
-        // local clipboard update, so a local copy replaces an earlier remote copy even while this process is active.
-        // A host can opt into suppressing changes made while one of its windows is active.
         let suppressed_by_focus = self.window_is_active.get() && !self.announce_while_active.get();
         if !(suppressed_by_focus || ctx.owns_clipboard()) {
             ctx.handle_event(BackendEvent::ClipboardUpdated);
