@@ -404,12 +404,25 @@ fn active_stage_widens_after_a_reset_and_records_damage() {
         )
         .expect("open the EGFX channel");
 
+    // oracle: MS-RDPEDISP 1.3 completes graphics-pipeline resizing by a surface reset, not Deactivate All.
+    // The reset must be visible to the caller even when the server has not painted a frame yet.
+    let reset = GfxPdu::ResetGraphics(ResetGraphicsPdu {
+        width: 64,
+        height: 32,
+        monitors: Vec::new(),
+    });
+    let outputs = active_stage
+        .process(&mut image, Action::X224, &gfx(&[reset]), None)
+        .expect("reset without a frame");
+    assert!(
+        outputs
+            .iter()
+            .all(|output| !matches!(output, ActiveStageOutput::DeactivateAll))
+    );
+    assert_eq!(active_stage.take_graphics_output_reset(), Some((64, 32)));
+    assert_eq!(active_stage.take_graphics_output_reset(), None);
+
     let mut first = vec![
-        GfxPdu::ResetGraphics(ResetGraphicsPdu {
-            width: 64,
-            height: 32,
-            monitors: Vec::new(),
-        }),
         GfxPdu::CreateSurface(CreateSurfacePdu {
             surface_id: 1,
             width: 64,
@@ -461,6 +474,7 @@ fn active_stage_widens_after_a_reset_and_records_damage() {
             .expect("second frame"),
     );
     assert_eq!(updates.len(), 1, "one graphics update, got {updates:?}");
+    assert_eq!(active_stage.take_graphics_output_reset(), None);
     let damage = active_stage.take_damage_regions();
     assert!(
         damage

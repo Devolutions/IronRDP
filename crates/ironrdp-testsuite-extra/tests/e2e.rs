@@ -5897,6 +5897,246 @@ impl GfxServerFactory for WindowGfxFactory {
     }
 }
 
+/// Display that forwards each Display Control layout it receives, without applying it.
+struct LayoutDisplay {
+    display: TestDisplay,
+    layouts: UnboundedSender<(u16, u16)>,
+}
+
+#[async_trait::async_trait]
+impl RdpServerDisplay for LayoutDisplay {
+    async fn size(&mut self) -> DesktopSize {
+        self.display.size().await
+    }
+
+    async fn updates(&mut self, ctx: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
+        self.display.updates(ctx).await
+    }
+
+    fn request_layout(&mut self, layout: ironrdp::displaycontrol::pdu::DisplayControlMonitorLayout) {
+        let (width, height) = layout.desktop_size();
+        self.layouts
+            .send((u16::try_from(width).unwrap(), u16::try_from(height).unwrap()))
+            .unwrap();
+    }
+}
+
+/// An `ironrdp-client` session with RDPGFX and Display Control against a server whose
+/// graphics pipeline the test drives.
+struct GfxResizeSession {
+    pipelines: Arc<StdMutex<Vec<ironrdp_server::GfxServerHandle>>>,
+    events: UnboundedSender<ServerEvent>,
+    layouts: UnboundedReceiver<(u16, u16)>,
+    input: ironrdp_client::rdp::RdpInputSender,
+    output: ironrdp_client::output_channel::OutputEventReceiver,
+}
+
+impl GfxResizeSession {
+    async fn wait_for_graphics(&self) {
+        while !self
+            .pipelines
+            .lock()
+            .unwrap()
+            .first()
+            .is_some_and(|p| p.lock().unwrap().is_ready())
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn resize(&self, width: u16, height: u16) {
+        self.input
+            .try_send(ironrdp_client::rdp::RdpInputEvent::Resize {
+                width,
+                height,
+                scale_factor: 100,
+                physical_size: None,
+            })
+            .unwrap();
+    }
+}
+
+async fn with_gfx_resize_session<F, Fut>(timeout: Duration, body: F)
+where
+    F: FnOnce(GfxResizeSession) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    use ironrdp_client::config::{ClipboardType, ConfigBuilder, Destination};
+    use ironrdp_client::rdp::RdpClient;
+
+    let (layout_tx, layout_rx) = mpsc::unbounded_channel();
+    let (_display_tx, display_rx) = mpsc::unbounded_channel();
+    let pipelines = Arc::new(StdMutex::new(Vec::new()));
+    let identity = test_tls_identity();
+    let mut server = RdpServer::builder()
+        .with_addr(([127, 0, 0, 1], 0))
+        .with_tls(identity.make_acceptor().unwrap())
+        .with_input_handler(TestInputHandler)
+        .with_display_handler(LayoutDisplay {
+            display: TestDisplay {
+                rx: Arc::new(Mutex::new(display_rx)),
+                offers_display_control: true,
+            },
+            layouts: layout_tx,
+        })
+        .with_gfx_factory(Some(Box::new(WindowGfxFactory {
+            handles: Arc::clone(&pipelines),
+        })))
+        .build();
+    server.set_credentials(Some(server::Credentials {
+        username: USERNAME.into(),
+        password: PASSWORD.into(),
+        domain: None,
+    }));
+    let handle = server.handle().clone();
+    let events = server.event_sender().clone();
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async move {
+            let server_task = tokio::task::spawn_local(async move { server.run().await });
+            let address = handle.local_addr().await.unwrap().unwrap();
+            let config = ConfigBuilder::new()
+                .with_destination(Destination::from_parts("127.0.0.1", address.port()))
+                .with_username(USERNAME)
+                .with_password(PASSWORD)
+                .with_credssp(false)
+                .with_client_build(1)
+                .with_client_dir("C:\\")
+                .with_client_name("resize-test")
+                .with_platform(MajorPlatformType::WINDOWS)
+                .with_clipboard(ClipboardType::Disable)
+                .with_graphics_pipeline(true)
+                .with_certificate_validation(ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate)
+                .build()
+                .unwrap();
+            let (output_tx, output_rx) = ironrdp_client::output_channel::output_channel(64);
+            let client = RdpClient::new(config, output_tx);
+            let input = client.input_sender();
+            let client_task = tokio::task::spawn_local(client.run());
+            let result = tokio::time::timeout(
+                timeout,
+                body(GfxResizeSession {
+                    pipelines,
+                    events,
+                    layouts: layout_rx,
+                    input: input.clone(),
+                    output: output_rx,
+                }),
+            )
+            .await;
+            input.request_close();
+            let _ = tokio::time::timeout(Duration::from_secs(5), client_task).await;
+            server_task.abort();
+            result.expect("the resize scenario finishes in time");
+        })
+        .await;
+}
+
+// oracle: spec MS-RDPEDISP §1.3: RDPGFX sessions restart surfaces instead of deactivating/reactivating.
+#[tokio::test]
+async fn graphics_reset_completes_resize_and_releases_the_next_layout_without_reconnecting() {
+    use ironrdp_client::rdp::RdpOutputEvent;
+
+    with_gfx_resize_session(Duration::from_secs(15), |mut session| async move {
+        session.wait_for_graphics().await;
+        session.resize(1200, 800);
+        assert_eq!(session.layouts.recv().await, Some((1200, 800)));
+        session.resize(1600, 900);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The final reset is server-initiated, with no request outstanding.
+        for expected in [(1200, 800), (1600, 900), (1280, 720)] {
+            let messages = {
+                let handle = Arc::clone(&session.pipelines.lock().unwrap()[0]);
+                let mut gfx = handle.lock().unwrap();
+                gfx.resize(expected.0, expected.1);
+                ironrdp_dvc::encode_dvc_messages(
+                    gfx.channel_id().unwrap(),
+                    gfx.drain_output(),
+                    ironrdp_svc::ChannelFlags::empty(),
+                )
+                .unwrap()
+            };
+            session
+                .events
+                .send(ServerEvent::Egfx(ironrdp_server::EgfxServerMessage::SendMessages {
+                    messages,
+                }))
+                .unwrap();
+            loop {
+                match session.output.recv().await.expect("client remains connected") {
+                    RdpOutputEvent::DesktopSize(size) if (size.width, size.height) == expected => break,
+                    RdpOutputEvent::DisplayResizeFallback(reason) => panic!("unexpected reconnect: {reason:?}"),
+                    RdpOutputEvent::Terminated(result) => panic!("unexpected termination: {result:?}"),
+                    _ => {}
+                }
+            }
+            if expected == (1200, 800) {
+                loop {
+                    tokio::select! {
+                        layout = session.layouts.recv() => {
+                            assert_eq!(layout, Some((1600, 900)));
+                            break;
+                        }
+                        output = session.output.recv() => match output.expect("client remains connected") {
+                            RdpOutputEvent::DisplayResizeFallback(reason) => panic!("unexpected reconnect: {reason:?}"),
+                            RdpOutputEvent::Terminated(result) => panic!("unexpected termination: {result:?}"),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        assert!(matches!(
+            session.layouts.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        // Stay beyond the old fallback deadline, without sending even one frame.
+        let settle = tokio::time::sleep(Duration::from_secs(4));
+        tokio::pin!(settle);
+        loop {
+            tokio::select! {
+                () = &mut settle => break,
+                output = session.output.recv() => match output.expect("client remains connected") {
+                    RdpOutputEvent::DisplayResizeFallback(reason) => panic!("unexpected reconnect: {reason:?}"),
+                    RdpOutputEvent::Connected => panic!("unexpected second connection"),
+                    RdpOutputEvent::Terminated(result) => panic!("unexpected termination: {result:?}"),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(session.pipelines.lock().unwrap().len(), 1);
+    })
+    .await;
+}
+
+/// Negative control: a server that accepts the layout but never resets its graphics still gets the
+/// reconnect fallback, so a reset is what completes the resize, not the layout being received.
+// oracle: spec MS-RDPEDISP §1.3
+#[tokio::test]
+async fn graphics_resize_without_a_reset_falls_back_to_reconnecting() {
+    use ironrdp_client::rdp::{DisplayResizeFallbackReason, RdpOutputEvent};
+
+    with_gfx_resize_session(Duration::from_secs(15), |mut session| async move {
+        session.wait_for_graphics().await;
+        session.resize(1200, 800);
+        assert_eq!(session.layouts.recv().await, Some((1200, 800)));
+        loop {
+            match session.output.recv().await.expect("client reports the fallback") {
+                RdpOutputEvent::DisplayResizeFallback(reason) => {
+                    assert_eq!(reason, DisplayResizeFallbackReason::ReactivationTimedOut);
+                    break;
+                }
+                RdpOutputEvent::DesktopSize(size) if (size.width, size.height) == (1200, 800) => {
+                    panic!("the resize completed without a graphics reset")
+                }
+                RdpOutputEvent::Terminated(result) => panic!("unexpected termination: {result:?}"),
+                _ => {}
+            }
+        }
+    })
+    .await;
+}
+
 /// Server EGFX handler that reports the client's advertised capabilities.
 struct TestGfxFactory {
     caps_tx: UnboundedSender<()>,

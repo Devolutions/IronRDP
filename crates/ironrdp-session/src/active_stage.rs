@@ -53,6 +53,7 @@ pub struct ActiveStage {
     enable_server_pointer: bool,
     window_support_level: Option<WindowSupportLevel>,
     graphics_output_needs_full_refresh: bool,
+    graphics_output_reset: Option<(u16, u16)>,
     damage_regions: Vec<InclusiveRectangle>,
 }
 
@@ -111,6 +112,7 @@ impl ActiveStageBuilder {
             enable_server_pointer,
             window_support_level: None,
             graphics_output_needs_full_refresh: false,
+            graphics_output_reset: None,
             damage_regions: Vec::new(),
         }
     }
@@ -400,9 +402,20 @@ impl ActiveStage {
         };
         if composited.reset {
             self.graphics_output_needs_full_refresh = true;
+            self.graphics_output_reset = Some((image.width(), image.height()));
         }
         self.damage_regions.extend(composited.regions);
         Ok((composited.region, composited.window_updates))
+    }
+
+    /// Takes the latest accepted graphics-output reset, even before its first frame arrives.
+    ///
+    /// A Display Control resize completes through this reset instead of reactivation when
+    /// graphics use the pipeline, per [MS-RDPEDISP] section 1.3, "Protocol Overview (Synopsis)".
+    ///
+    /// [MS-RDPEDISP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedisp/
+    pub fn take_graphics_output_reset(&mut self) -> Option<(u16, u16)> {
+        self.graphics_output_reset.take()
     }
 
     /// Composites RGBA pixels rendered outside the session, such as client-side video, into

@@ -5904,6 +5904,31 @@ async fn active_session(
             }
         }
 
+        if let Some((width, height)) = active_stage.take_graphics_output_reset() {
+            // MS-RDPEDISP 1.3: graphics-pipeline sessions reset surfaces instead of reactivating.
+            debug!(width, height, "Graphics pipeline output reset completed");
+            resize_queue.completed();
+            desktop_update_extent = None;
+            if !send_active_output_event(
+                output_event_sender,
+                RdpOutputEvent::DesktopSize(ironrdp_connector::DesktopSize { width, height }),
+                close_receiver,
+            )
+            .await?
+            {
+                return Ok(RdpControlFlow::TerminatedGracefully(
+                    GracefulDisconnectReason::UserInitiated,
+                ));
+            }
+            if let Some(messages) = active_stage
+                .get_svc_processor_mut::<RailClient>()
+                .map(|rail_client| rail_client.update_desktop_size(width, height))
+            {
+                let frame = active_stage.process_svc_processor_messages(messages)?;
+                iteration.outputs.push(ActiveStageOutput::ResponseFrame(frame));
+            }
+        }
+
         let mut desktop_damage_regions = active_stage.take_damage_regions();
         let mut desktop_damage_delivered = false;
         for out in iteration.outputs {
