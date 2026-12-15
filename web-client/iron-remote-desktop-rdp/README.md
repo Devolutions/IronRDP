@@ -240,7 +240,9 @@ Each filesystem request of the host arrives at the callback as a `DriveRequest`;
 The requests are `create` (path relative to the drive root, with the raw MS-SMB2 access, disposition and options; reply with `fileId` and `information`), `close`, `flush` (save what the handle wrote and reply with whether it was saved), `read`, `write`, `stat`, `list` (a `\dir\pattern` query; reply with every matching entry at once, which WASM then enumerates), `volume` (`total` and `free` bytes), `setBasic`, `setSize`, `setDelete` and `rename`.
 `announced` reports the host's answer to each drive's announcement, an added drive's included, and `reset` means every handle is gone; neither takes a reply.
 A drive that could not be announced, such as one whose device ID is taken, is reported as `announced` with STATUS_UNSUCCESSFUL.
-A removed drive's pending requests are cancelled, and replies to them are ignored.
+A removed or rejected drive's pending requests are cancelled, and replies to them are ignored.
+A removed drive's device ID is free again once the host is told of the removal, which follows the cancellations; a rejected drive's at once.
+Removing a device ID that is not a drive the page added does nothing.
 Times are Unix milliseconds.
 The `close` of a handle that changed nothing has `id` 0 and takes no reply, and its flushes are answered in WASM; a `create` that superseded or overwrote its file counts as a change.
 Byte-range locks and device controls are answered in WASM.

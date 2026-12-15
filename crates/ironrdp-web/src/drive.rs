@@ -548,6 +548,8 @@ pub(crate) struct WasmDriveBackend {
     listings: HashMap<(u32, u32), VecDeque<DriveStat>>,
     /// Open handles, by (device, file).
     files: HashMap<(u32, u32), OpenFile>,
+    /// Drives JavaScript withdrew whose removal waits for the completions queued before it; see [`Self::withdraw`].
+    departing: Vec<u32>,
 }
 
 /// What the backend knows about an open handle.
@@ -628,6 +630,7 @@ impl WasmDriveBackend {
             deferred: false,
             listings: HashMap::new(),
             files: HashMap::new(),
+            departing: Vec::new(),
         }
     }
 
@@ -640,37 +643,39 @@ impl WasmDriveBackend {
     }
 
     /// Serves `spec`, a drive added during the session, from now on.
+    /// A device ID is free again once the removal of the drive that had it has gone out.
     pub(crate) fn add(&mut self, spec: DriveSpec) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.has_drive(spec.device_id),
             "drive deviceId {} is already redirected",
             spec.device_id
         );
+        anyhow::ensure!(
+            !self.departing.contains(&spec.device_id),
+            "drive deviceId {} is still being removed",
+            spec.device_id
+        );
         self.drives.push(spec);
         Ok(())
     }
 
-    /// Forgets a drive the session removed.
-    /// The server may still answer its announcement, and the answer still reaches JavaScript.
+    /// Stops serving a drive: its later IRPs are cancelled without reaching JavaScript.
     pub(crate) fn forget(&mut self, device_id: u32) {
         self.drives.retain(|drive| drive.device_id != device_id);
     }
 
     /// Releases a drive the channel removed or the server rejected.
-    /// Its pending IRPs and change notifications complete with STATUS_CANCELLED, each in its place in the completion order (see [`Self::handle`]).
+    /// The drive is no longer served: its pending IRPs and change notifications complete with STATUS_CANCELLED, each in its place in the completion order (see [`Self::handle`]), and its later IRPs are cancelled at once.
     /// Its handles and listings are dropped, and JavaScript's late replies to its requests are ignored.
     /// Returns the completions that may go out now.
     pub(crate) fn release(&mut self, device_id: u32) -> PduResult<Vec<SvcMessage>> {
-        let cancelled: Vec<u32> = self
-            .pending
-            .iter()
-            .filter(|(_, (_, pending))| pending.device_id() == device_id)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in cancelled {
-            if let Some((seq, pending)) = self.pending.remove(&id) {
-                self.ready.insert(seq, fail(pending, NtStatus::CANCELLED)?);
-            }
+        self.forget(device_id);
+        let (cancelled, kept): (HashMap<_, _>, _) = core::mem::take(&mut self.pending)
+            .into_iter()
+            .partition(|(_, (_, pending))| pending.device_id() == device_id);
+        self.pending = kept;
+        for (_, (seq, pending)) in cancelled {
+            self.ready.insert(seq, fail(pending, NtStatus::CANCELLED)?);
         }
         let watches: Vec<SvcMessage> = self
             .files
@@ -680,11 +685,33 @@ impl WasmDriveBackend {
             .flat_map(|watch| watch.waiting)
             .map(|io| notify_response(io, NtStatus::CANCELLED))
             .collect();
-        let place = self.take_place();
-        self.ready.insert(place, watches);
+        if !watches.is_empty() {
+            let place = self.take_place();
+            self.ready.insert(place, watches);
+        }
         self.listings.retain(|(device, _), _| *device != device_id);
         self.files.retain(|(device, _), _| *device != device_id);
         Ok(self.flush())
+    }
+
+    /// Releases a drive JavaScript removed, as [`Self::release`] does, and holds back the drive's removal from the channel until [`Self::departed`] gives it.
+    /// The removal must follow every completion of the drive: a completion for a device the server was told is removed ends the channel ([3.1.5.2] Processing Packet Errors).
+    /// The drive's cancellations keep their places in the completion order, so they, and the removal, wait for any earlier IRP still pending.
+    ///
+    /// [3.1.5.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/9925f2e4-8d5a-4777-a41a-7ba6ef6e8bff
+    pub(crate) fn withdraw(&mut self, device_id: u32) -> PduResult<Vec<SvcMessage>> {
+        let out = self.release(device_id)?;
+        self.departing.push(device_id);
+        Ok(out)
+    }
+
+    /// Takes the withdrawn drives whose removal may go out now: every completion queued so far has gone out.
+    pub(crate) fn departed(&mut self) -> Vec<u32> {
+        if self.ready.is_empty() {
+            core::mem::take(&mut self.departing)
+        } else {
+            Vec::new()
+        }
     }
 
     fn drive_name(&self, device_id: u32) -> &str {
@@ -828,6 +855,11 @@ impl WasmDriveBackend {
 
     /// Queues `op` for JavaScript, or fails the IRP when that is impossible.
     fn defer(&mut self, io: &DeviceIoRequest, op: DriveOp, pending: Pending) -> PduResult<Vec<SvcMessage>> {
+        // The server sends IRPs for a released drive until its removal or rejection reaches it, and waits for each answer.
+        if !self.has_drive(io.device_id) {
+            debug!(device_id = io.device_id, "IRP for a drive no longer served");
+            return fail(pending, NtStatus::CANCELLED);
+        }
         if self.pending.len() >= MAX_PENDING {
             warn!(completion_id = io.completion_id, "Too many pending drive requests");
             return fail(pending, NtStatus::INSUFFICIENT_RESOURCES);
@@ -931,12 +963,14 @@ impl WasmDriveBackend {
                 if !file.dirty {
                     // Nothing waits on this close: JavaScript handles requests in
                     // order, so the handle is gone before the next one runs.
-                    let _ = self.proxy.send(DriveRequest {
-                        id: 0,
-                        device_id: io.device_id,
-                        file_id: io.file_id,
-                        op: DriveOp::Close,
-                    });
+                    if self.has_drive(io.device_id) {
+                        let _ = self.proxy.send(DriveRequest {
+                            id: 0,
+                            device_id: io.device_id,
+                            file_id: io.file_id,
+                            op: DriveOp::Close,
+                        });
+                    }
                     return Ok(closed(io, NtStatus::SUCCESS, watches));
                 }
                 self.defer(
@@ -2617,7 +2651,7 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn releasing_a_drive_cancels_its_pending_requests() {
-        // oracle: doc crates/ironrdp-rdpdr/src/backend/mod.rs RdpdrBackend::remove_drive (the returned completions cancel any deferred IRPs).
+        // oracle: spec MS-RDPEFS §3.1.5.2 (a request stays incomplete until answered, and an answer for a removed device ends the channel, so the drive's requests are answered as it is released).
         let (mut backend, mut rx) = backend();
         backend.add(thesis()).unwrap();
         assert!(backend.handle(read_on(200, 1)).unwrap().is_empty());
@@ -2630,8 +2664,7 @@ mod tests {
             out.iter().map(completed).collect::<Vec<_>>(),
             [(1, u32::from(NtStatus::CANCELLED))]
         );
-        // JavaScript's late answer for the released drive is ignored.
-        // The other drive's answer still completes its read.
+        // oracle: mutant a late answer for a released drive completed again, or the other drive's answer dropped.
         assert!(
             backend
                 .complete(DriveReply {
@@ -2654,8 +2687,8 @@ mod tests {
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
-    fn a_cancellation_waits_for_an_earlier_request_of_another_drive() {
-        // oracle: doc WasmDriveBackend::handle (completions go out in the order the IRPs arrived).
+    fn a_withdrawn_drive_departs_after_its_cancellations() {
+        // oracle: spec MS-RDPEFS §3.1.5.2 (an answer for a removed device ends the channel, so the removal follows the drive's last answer).
         let (mut backend, mut rx) = backend();
         backend.add(thesis()).unwrap();
         backend.handle(read_on(100, 1)).unwrap();
@@ -2663,10 +2696,12 @@ mod tests {
         backend.handle(read_on(200, 2)).unwrap();
         next_request(&mut rx);
 
-        assert!(
-            backend.release(200).unwrap().is_empty(),
-            "the cancellation follows the first read"
-        );
+        // oracle: mutant a cancellation sent ahead of an earlier request's completion.
+        assert!(backend.withdraw(200).unwrap().is_empty());
+        assert!(backend.departed().is_empty(), "the removal waits for the cancellation");
+        // oracle: mutant a drive added under a device ID whose removal has not gone out.
+        assert!(backend.add(thesis()).is_err());
+
         let out = backend
             .complete(DriveReply {
                 id: first.id,
@@ -2678,6 +2713,35 @@ mod tests {
             out.iter().map(completed).collect::<Vec<_>>(),
             [(1, 0), (2, u32::from(NtStatus::CANCELLED))]
         );
+        assert_eq!(backend.departed(), [200]);
+        assert!(backend.add(thesis()).is_ok(), "the device ID is free again");
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_request_for_a_released_drive_is_cancelled_without_reaching_javascript() {
+        // oracle: spec MS-RDPEFS §3.1.5.2 (a request stays incomplete until answered).
+        let (mut backend, mut rx) = backend();
+        backend.add(thesis()).unwrap();
+        backend.release(200).unwrap();
+        assert!(!backend.has_drive(200));
+
+        let out = backend.handle(read_on(200, 1)).unwrap();
+        assert_eq!(
+            out.iter().map(completed).collect::<Vec<_>>(),
+            [(1, u32::from(NtStatus::CANCELLED))]
+        );
+        // oracle: mutant a released drive's request or close sent to JavaScript, or its close failed.
+        let out = backend
+            .handle(ServerDriveIoRequest::DeviceCloseRequest(DeviceCloseRequest {
+                device_io_request: DeviceIoRequest {
+                    device_id: 200,
+                    ..io(5, 2, MajorFunction::Close)
+                },
+            }))
+            .unwrap();
+        assert_eq!(out.iter().map(completed).collect::<Vec<_>>(), [(2, 0)]);
+        assert!(rx.try_recv().is_err());
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -2696,7 +2760,7 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn releasing_a_drive_cancels_its_watches() {
-        // oracle: doc crates/ironrdp-rdpdr/src/backend/mod.rs RdpdrBackend::remove_drive (the returned completions cancel any deferred IRPs).
+        // oracle: spec MS-RDPEFS §3.1.5.2 (a request stays incomplete until answered, and an answer for a removed device ends the channel, so the drive's change notifications are answered as it is released).
         let (mut backend, mut rx) = backend();
         create_at(&mut backend, &mut rx, (1, 5), "\\docs", FILE_OPENED);
         watch(&mut backend, 2, 5, false);
@@ -2711,7 +2775,7 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn a_drive_that_was_not_added_is_reported_to_javascript() {
-        // oracle: mutant a drive JavaScript asked to add, never announced and never reported.
+        // oracle: mutant a drive JavaScript asked to add, never announced and never reported, or reported as accepted or with another status than STATUS_UNSUCCESSFUL.
         let (mut backend, mut rx) = backend();
         backend.not_added(300);
         let request = next_request(&mut rx);

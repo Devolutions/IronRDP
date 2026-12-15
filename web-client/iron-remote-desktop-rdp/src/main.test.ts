@@ -146,8 +146,8 @@ describe('drive extensions', () => {
     });
 
     it('send the names and shapes the session parses', () => {
-        // oracle: reference crates/ironrdp-web/src/session.rs matches `add_drive` with `{ deviceId, name }`
-        // and `remove_drive` with `{ deviceId }`.
+        // oracle: mutant the extension names or payloads drifting from what crates/ironrdp-web/src/session.rs parses
+        // (`add_drive` with `{ deviceId, name }`, `remove_drive` with `{ deviceId }`).
         addDrive({ deviceId: 1000, name: 'Thesis' });
         removeDrive(1000);
 
