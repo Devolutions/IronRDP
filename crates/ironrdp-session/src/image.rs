@@ -999,6 +999,31 @@ impl DecodedImage {
         Ok(update_rectangle)
     }
 
+    /// Copy a rectangle borrowed from a larger top-down surface.
+    /// The last row ends at the last pixel, without trailing padding.
+    pub(crate) fn apply_rgba32_strided(
+        &mut self,
+        data: &[u8],
+        region: &InclusiveRectangle,
+        stride: usize,
+    ) -> SessionResult<InclusiveRectangle> {
+        let row_bytes = usize::from(region.width()) * 4;
+        if stride == row_bytes {
+            return self.apply_rgba32(data, region, false);
+        }
+        let expected = usize::from(region.height())
+            .checked_sub(1)
+            .and_then(|rows| rows.checked_mul(stride))
+            .and_then(|offset| offset.checked_add(row_bytes));
+        if stride < row_bytes || row_bytes == 0 || expected != Some(data.len()) {
+            return Err(SessionError::new(
+                "ApplyBitmap",
+                SessionErrorKind::InvalidBitmapSourceLength,
+            ));
+        }
+        self.apply_rgba32_iter(data.chunks(stride).map(|row| &row[..row_bytes]), region)
+    }
+
     #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn apply_rgba32(
         &mut self,
