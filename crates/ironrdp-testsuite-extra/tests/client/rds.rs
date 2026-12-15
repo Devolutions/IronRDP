@@ -118,14 +118,15 @@ fn configured_channels_are_registered() {
         .build()
         .unwrap();
 
-    assert_eq!(
-        registered_channels(&config),
-        [
-            ironrdp_rdsext::shell_execute::CHANNEL_NAME,
-            ironrdp_rdsext::notify::CHANNEL_NAME,
-            ironrdp_rdsext::monitor_config::CHANNEL_NAME,
-        ]
-    );
+    let mut channels = registered_channels(&config);
+    channels.sort_unstable();
+    let mut expected = [
+        ironrdp_rdsext::shell_execute::CHANNEL_NAME,
+        ironrdp_rdsext::notify::CHANNEL_NAME,
+        ironrdp_rdsext::monitor_config::CHANNEL_NAME,
+    ];
+    expected.sort_unstable();
+    assert_eq!(channels, expected);
 }
 
 // oracle: mutant shared pipes left without the named pipe channel

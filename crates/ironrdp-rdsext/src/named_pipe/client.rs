@@ -184,7 +184,7 @@ impl NamedPipeClient {
         if !self.pipes.contains_key(&pipe_id) {
             return Err(pdu_other_err!("NamedPipeClient::send_message", "invalid pipe ID"));
         }
-        if data.len() > MAX_MESSAGE_SIZE {
+        if MAX_MESSAGE_SIZE < data.len() {
             return Err(pdu_other_err!("NamedPipeClient::send_message", "message too large"));
         }
         if data.is_empty() {

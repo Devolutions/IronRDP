@@ -46,7 +46,7 @@ fn backend(
     (backend, receiver)
 }
 
-// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdsext/PROTOCOL.md §ShellExecute redirection, Allow-list, which compares the scheme, the host widened with `*` labels, the port, and a path ending with `*` as a prefix
+// oracle: mutant the scheme, host or port left uncompared, a `*` label not widening the host, a prefix path compared exactly, or an exact path matched as a prefix
 #[rstest]
 #[case::star_alone_covers_everything("*", "ms-settings:display", true)]
 #[case::scheme_must_match("https://contoso.com", "http://contoso.com/", false)]
@@ -59,6 +59,19 @@ fn backend(
 #[case::exact_path("https://contoso.com/a", "https://contoso.com/a", true)]
 #[case::exact_path_does_not_cover_a_longer_one("https://contoso.com/a", "https://contoso.com/ab", false)]
 fn allow_list_matches_scheme_host_port_and_path(#[case] rule: &str, #[case] uri: &str, #[case] covered: bool) {
+    assert_eq!(UriAllowList::from_pipe_separated(rule).covers(uri), covered);
+}
+
+// oracle: mutant an exact rule covering another query or fragment, or a prefix or path-less rule constraining them
+#[rstest]
+#[case::exact_path_without_query("https://contoso.com/a", "https://contoso.com/a?x=1", false)]
+#[case::exact_path_without_fragment("https://contoso.com/a", "https://contoso.com/a#top", false)]
+#[case::same_query("https://contoso.com/a?x=1", "https://contoso.com/a?x=1", true)]
+#[case::other_query("https://contoso.com/a?x=1", "https://contoso.com/a?x=2", false)]
+#[case::root_with_query("https://contoso.com?x=1", "https://contoso.com/?x=1", true)]
+#[case::prefix_leaves_the_query("https://contoso.com/docs/*", "https://contoso.com/docs/a?x=1", true)]
+#[case::no_path_leaves_the_query("https://contoso.com", "https://contoso.com/a?x=1#top", true)]
+fn exact_rules_fix_the_query_and_fragment(#[case] rule: &str, #[case] uri: &str, #[case] covered: bool) {
     assert_eq!(UriAllowList::from_pipe_separated(rule).covers(uri), covered);
 }
 

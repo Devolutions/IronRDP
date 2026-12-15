@@ -303,7 +303,7 @@ impl NamedPipeHandler for PipeBridge {
         };
 
         let queued = connection.queued.load(Ordering::Acquire);
-        if queued.saturating_add(data.len()) > MAX_QUEUED_BYTES {
+        if MAX_QUEUED_BYTES < queued.saturating_add(data.len()) {
             warn!(
                 pipe_id = pipe_id.0,
                 queued, "The local end of a shared pipe fell too far behind; closing the pipe"

@@ -106,8 +106,8 @@ impl MonitorConfigClient {
     /// Encodes a full update, as Windows App sends when the local display configuration changes.
     pub fn send_full_update(&mut self) -> PduResult<Vec<SvcMessage>> {
         let channel_id = self.initialized_channel_id("MonitorConfigClient::send_full_update")?;
-        let messages = self.full_update().into_iter().collect();
-        encode_dvc_messages(channel_id, messages, ChannelFlags::empty()).map_err(|error| encode_err!(error))
+        let message = self.full_update();
+        self.encode(channel_id, message)
     }
 
     /// Encodes the changes since the previous update, as Windows App sends when its window size changes.
@@ -121,9 +121,23 @@ impl MonitorConfigClient {
         } else {
             self.full_update()
         };
+        self.encode(channel_id, message)
+    }
 
-        encode_dvc_messages(channel_id, message.into_iter().collect(), ChannelFlags::empty())
-            .map_err(|error| encode_err!(error))
+    /// Encodes an update for the channel.
+    ///
+    /// An update that fails to encode leaves what the server last received unknown, so the next one describes every
+    /// monitor.
+    ///
+    /// UNTESTED: encoding a monitor update does not fail in practice, so no test reaches the full retry.
+    fn encode(&mut self, channel_id: u32, message: Option<DvcMessage>) -> PduResult<Vec<SvcMessage>> {
+        let sends = message.is_some();
+        let encoded = encode_dvc_messages(channel_id, message.into_iter().collect(), ChannelFlags::empty())
+            .map_err(|error| encode_err!(error));
+        if sends {
+            self.needs_full_update = encoded.is_err();
+        }
+        encoded
     }
 
     fn initialized_channel_id(&self, context: &'static str) -> PduResult<u32> {
@@ -153,7 +167,6 @@ impl MonitorConfigClient {
 
         // UNTESTED: the sequence number wrapping past u32::MAX.
         self.sequence_number = self.sequence_number.wrapping_add(1);
-        self.needs_full_update = false;
         debug!(
             sequence_number = self.sequence_number,
             incremental,
@@ -190,9 +203,10 @@ impl MonitorConfigClient {
         let version = capability_set.version;
         debug!(version = version.0, "Monitor configuration caps negotiation complete");
         self.state = State::Initialized { channel_id, version };
-        self.needs_full_update = true;
-
-        self.full_update().into_iter().collect()
+        // The DRDYNVC layer encodes the reply, so a full update that it fails to send is not retried.
+        let message = self.full_update();
+        self.needs_full_update = message.is_none();
+        message.into_iter().collect()
     }
 }
 

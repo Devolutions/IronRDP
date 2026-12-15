@@ -148,12 +148,15 @@ struct CompositionPriority {
 
 impl RemoteAppAuxHandler for CompositionPriority {
     fn set_mmcss(&mut self, enabled: bool) {
+        // The front end follows the composition priority, so it hears only of a change that took effect.
         match set_desktop_composition_mmcss(enabled) {
-            Ok(()) => debug!(enabled, "Changed the desktop composition priority"),
+            Ok(()) => {
+                debug!(enabled, "Changed the desktop composition priority");
+                self.output_event_sender
+                    .defer(RdpOutputEvent::PresentationPriorityChanged { raised: enabled });
+            }
             Err(error) => debug!(%error, enabled, "Unable to change the desktop composition priority"),
         }
-        self.output_event_sender
-            .defer(RdpOutputEvent::PresentationPriorityChanged { raised: enabled });
     }
 
     fn super_wet_ink_created(&mut self, window: u64, _parameters: &[u8; SUPER_WET_INK_PARAMETERS_SIZE]) {

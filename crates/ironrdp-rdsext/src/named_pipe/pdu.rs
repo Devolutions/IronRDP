@@ -84,7 +84,7 @@ impl PipeName {
         if name.contains('\0') {
             return Err(invalid_field_err!("pipeName", "pipe name contains a NUL character"));
         }
-        if name.encode_utf16().count() > MAX_PIPE_NAME_LENGTH {
+        if MAX_PIPE_NAME_LENGTH < name.encode_utf16().count() {
             return Err(invalid_field_err!(
                 "pipeName",
                 "pipe name is longer than 256 UTF-16 code units"
@@ -262,7 +262,7 @@ impl<'de> Decode<'de> for NamedPipePdu {
                 let pipe_id = PipeId(body.read_u16());
                 let target_process_id = body.read_u32();
                 let name_length = usize::from(body.read_u16());
-                if name_length > MAX_PIPE_NAME_LENGTH {
+                if MAX_PIPE_NAME_LENGTH < name_length {
                     return Err(invalid_field_err!(
                         "pipeNameLength",
                         "pipe name is longer than 256 UTF-16 code units",

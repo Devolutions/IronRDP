@@ -20,6 +20,9 @@ pub const MAX_URI_LENGTH: usize = 0x7FFF;
 /// - A rule without a port covers only the scheme's default port; a port `*` covers any port.
 /// - A rule without a path covers every path; a path ending with `*` matches as a prefix; any other path must
 ///   match exactly, with case.
+///   An exact path also fixes the query and fragment: `https://host/a` covers `https://host/a` but not
+///   `https://host/a?x=1`, and `https://host/a?x=1` covers that query alone. A rule without a path or with a prefix
+///   leaves them to the server.
 ///   A URI without an authority, such as `mailto:`, has only a path, so `mailto:*` covers every `mailto` URI.
 ///
 /// Windows App's exact matching and URI preparation were not reproduced (see `PROTOCOL.md` in `ironrdp-rdsext`),
@@ -61,7 +64,11 @@ enum PortPattern {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PathPattern {
     Any,
-    Exact(String),
+    /// The path, and the query and fragment that must follow it.
+    Exact {
+        path: String,
+        suffix: String,
+    },
     Prefix(String),
 }
 
@@ -140,6 +147,8 @@ struct UriParts<'a> {
     scheme: String,
     authority: Option<UriAuthority<'a>>,
     path: &'a str,
+    /// The query and fragment: everything from the `?` or `#` that ends the path, or nothing.
+    suffix: &'a str,
 }
 
 struct UriAuthority<'a> {
@@ -169,7 +178,7 @@ impl Pattern {
         };
         match &self.path {
             PathPattern::Any => true,
-            PathPattern::Exact(expected) => path == expected,
+            PathPattern::Exact { path: expected, suffix } => path == expected && uri.suffix == suffix,
             PathPattern::Prefix(prefix) => path.starts_with(prefix.as_str()),
         }
     }
@@ -219,8 +228,8 @@ fn default_port(scheme: &str) -> Option<u16> {
     }
 }
 
-/// Splits a rule or a URI into its scheme, authority and path, which both are read alike: the scheme and host
-/// lowercased, the host without a trailing dot, and the path without the query and fragment.
+/// Splits a rule or a URI into its scheme, authority, path, and query and fragment, which both are read alike: the
+/// scheme and host lowercased, and the host without a trailing dot.
 fn split(value: &str) -> Option<UriParts<'_>> {
     let (scheme, rest) = split_scheme(value)?;
     let (authority, rest) = match rest.strip_prefix("//") {
@@ -232,11 +241,12 @@ fn split(value: &str) -> Option<UriParts<'_>> {
         }
         None => (None, rest),
     };
-    let path = rest.split(['?', '#']).next().unwrap_or_default();
+    let (path, suffix) = rest.split_at(rest.find(['?', '#']).unwrap_or(rest.len()));
     Some(UriParts {
         scheme,
         authority,
         path,
+        suffix,
     })
 }
 
@@ -245,7 +255,21 @@ fn parse_rule(rule: &str) -> Option<Pattern> {
         scheme,
         authority,
         path,
+        suffix,
     } = split(rule)?;
+    let path = match path.strip_suffix('*') {
+        _ if path.is_empty() && suffix.is_empty() => PathPattern::Any,
+        Some(prefix) if suffix.is_empty() => PathPattern::Prefix(prefix.to_owned()),
+        // A rule with an authority and no path names the root, as a URI does.
+        _ if path.is_empty() && authority.is_some() => PathPattern::Exact {
+            path: "/".to_owned(),
+            suffix: suffix.to_owned(),
+        },
+        _ => PathPattern::Exact {
+            path: path.to_owned(),
+            suffix: suffix.to_owned(),
+        },
+    };
     let authority = match authority {
         Some(UriAuthority { host, port }) => {
             let host_labels: Vec<String> = host.split('.').map(str::to_owned).collect();
@@ -260,13 +284,6 @@ fn parse_rule(rule: &str) -> Option<Pattern> {
             Some(AuthorityPattern { host_labels, port })
         }
         None => None,
-    };
-    let path = if path.is_empty() {
-        PathPattern::Any
-    } else if let Some(prefix) = path.strip_suffix('*') {
-        PathPattern::Prefix(prefix.to_owned())
-    } else {
-        PathPattern::Exact(path.to_owned())
     };
     Some(Pattern {
         scheme,

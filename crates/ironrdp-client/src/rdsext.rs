@@ -110,8 +110,8 @@ pub(crate) fn attach(
                 }),
             ),
             state,
+            device_scale_factor: connector.device_scale_factor,
             layout_changed: false,
-            retry_in_full: false,
         });
     }
 
@@ -152,7 +152,20 @@ pub(crate) fn named_pipe_event(active_stage: &mut ActiveStage, event: PipeEvent)
 /// The channel's processor is out of reach until the server opens the channel, and again while it is closed, so the
 /// session loop keeps the layout until then.
 #[derive(Debug, Default)]
-pub(crate) struct PendingLayout(Option<Vec<LayoutMonitor>>);
+pub(crate) struct PendingLayout(Option<RequestedLayout>);
+
+/// A monitor layout the session asked for.
+#[derive(Debug)]
+enum RequestedLayout {
+    /// The single desktop, resized.
+    Desktop {
+        width: u16,
+        height: u16,
+        physical_size: Option<(u32, u32)>,
+        scale_factor: u32,
+    },
+    Monitors(Vec<LayoutMonitor>),
+}
 
 impl PendingLayout {
     /// Hands the layout to the channel, if it is open.
@@ -161,8 +174,25 @@ impl PendingLayout {
             return;
         }
         if let Some(mut dvc) = active_stage.get_dvc_mut::<MonitorConfigChannel>() {
-            if let Some(layout) = self.0.take() {
-                dvc.processor_mut().set_layout(layout);
+            if let Some(requested) = self.0.take() {
+                let processor = dvc.processor_mut();
+                let layout = match requested {
+                    // The resize gives no device scale factor, so the configured one stays.
+                    RequestedLayout::Desktop {
+                        width,
+                        height,
+                        physical_size,
+                        scale_factor,
+                    } => vec![desktop_monitor(
+                        width,
+                        height,
+                        physical_size,
+                        scale_factor,
+                        processor.device_scale_factor,
+                    )],
+                    RequestedLayout::Monitors(monitors) => monitors,
+                };
+                processor.set_layout(layout);
             }
         }
     }
@@ -180,24 +210,31 @@ pub(crate) fn observe_input(active_stage: &mut ActiveStage, event: &RdpInputEven
             height,
             scale_factor,
             physical_size,
-        } => vec![desktop_monitor(*width, *height, *physical_size, *scale_factor, None)],
-        RdpInputEvent::MonitorLayout(layout) => layout
-            .monitors()
-            .iter()
-            .map(|monitor| {
-                let (left, top) = monitor.position().unwrap_or_default();
-                let (width, height) = monitor.dimensions();
-                LayoutMonitor {
-                    left,
-                    top,
-                    width,
-                    height,
-                    physical_size: monitor.physical_dimensions(),
-                    desktop_scale_factor: monitor.desktop_scale_factor(),
-                    device_scale_factor: monitor.device_scale_factor().map(|factor| factor.value()),
-                }
-            })
-            .collect(),
+        } => RequestedLayout::Desktop {
+            width: *width,
+            height: *height,
+            physical_size: *physical_size,
+            scale_factor: *scale_factor,
+        },
+        RdpInputEvent::MonitorLayout(layout) => RequestedLayout::Monitors(
+            layout
+                .monitors()
+                .iter()
+                .map(|monitor| {
+                    let (left, top) = monitor.position().unwrap_or_default();
+                    let (width, height) = monitor.dimensions();
+                    LayoutMonitor {
+                        left,
+                        top,
+                        width,
+                        height,
+                        physical_size: monitor.physical_dimensions(),
+                        desktop_scale_factor: monitor.desktop_scale_factor(),
+                        device_scale_factor: monitor.device_scale_factor().map(|factor| factor.value()),
+                    }
+                })
+                .collect(),
+        ),
         _ => return,
     };
     pending.0 = Some(layout);
@@ -395,10 +432,10 @@ impl DvcClientProcessor for NamedPipeChannel {}
 struct MonitorConfigChannel {
     client: MonitorConfigClient,
     state: Arc<Mutex<LayoutState>>,
+    /// The configured device scale factor of the single desktop.
+    device_scale_factor: Option<u32>,
     /// Whether the layout changed since the last update.
     layout_changed: bool,
-    /// Whether the last update failed to encode, so the next one describes every monitor.
-    retry_in_full: bool,
 }
 
 struct LayoutState {
@@ -436,16 +473,13 @@ impl MonitorConfigChannel {
 
     /// Encodes the update for a changed layout.
     ///
-    /// An update that fails to encode leaves the layout changed, and the next one describes every monitor, as what
-    /// the server last received is then not known.
-    ///
-    /// UNTESTED: encoding a monitor update does not fail in practice, so no test reaches the retry.
+    /// An update that fails to encode leaves the layout changed, and the client then sends the next one in full.
     fn layout_update(&mut self) -> PduResult<Vec<SvcMessage>> {
         let Some(version) = self.client.negotiated_version() else {
             self.layout_changed = false;
             return Ok(Vec::new());
         };
-        let incremental = if self.client.incremental_updates_enabled() && !self.retry_in_full {
+        let incremental = if self.client.incremental_updates_enabled() {
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let current = state.describe(version);
             ironrdp_rdsext_native::monitors::changes(&state.sent, &current).map(|records| (records, current))
@@ -460,7 +494,6 @@ impl MonitorConfigChannel {
             None => self.client.send_full_update(),
         };
         self.layout_changed = result.is_err();
-        self.retry_in_full = result.is_err();
         result
     }
 }
@@ -474,7 +507,6 @@ impl DvcProcessor for MonitorConfigChannel {
 
     fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
         self.layout_changed = false;
-        self.retry_in_full = false;
         self.client.start(channel_id)
     }
 

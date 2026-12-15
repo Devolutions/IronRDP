@@ -7,6 +7,10 @@ This note describes the layouts and rules IronRDP implements for them, so the `o
 - RemoteApp auxiliary redirection follows the Windows 11 Remote Desktop client (`mstscax.dll`, Windows 10.0.26200) and the server side in `rdsdwmdr.dll`.
   Windows App 2.0.1747.0 configures the channel but registers no listener for it, so it declines the channel.
 
+The record was read from those binaries: the parsers and builders of each channel were disassembled and decompiled.
+No packet capture or session host source was available, so the binaries, at the versions named above, are the only way to re-check it.
+The [Not verified](#not-verified) section lists what the binaries did not settle.
+
 Fields marked "not known" are ones the client copies or ignores without revealing their meaning; IronRDP keeps them as raw values.
 
 All binary fields are little-endian.
@@ -239,6 +243,7 @@ A rule longer than `0x7FFF` characters is skipped.
 The matcher compares the scheme, the host, which a rule can widen with `*` labels, the port, and the path, which a rule can end with `*` to match as a prefix; a rule of `*` alone covers every URI.
 IronRDP does not reproduce the matcher: the embedder's handler decides which URIs it opens.
 The allow-list in `ironrdp-rdsext-native` follows the rules above and covers no URI that a browser could read as another one: a URI with a backslash, a percent-encoded host, or a `.` or `..` path segment, written as is or percent-encoded.
+A rule with an exact path also fixes the query and fragment, so that it covers only the URI it spells out.
 
 ## RemoteApp auxiliary redirection
 
@@ -282,7 +287,7 @@ On any other PDU type, and on a malformed PDU, the Windows client drops the conn
 
 ## Not verified
 
-- No ShellExecute redirection or RemoteApp auxiliary redirection layout has been checked against a live session.
+- No channel has been exercised against a live session host: the layouts and acceptance rules come from the client binaries alone.
 - What the ShellExecute redirection server does with a refusal `reason` was not determined.
 - The exact URI preparation and allow-list matching rules of Windows App were not reproduced.
 - The meanings of the create super wet ink parameters were not determined.
