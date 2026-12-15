@@ -1048,6 +1048,7 @@ The setting is off by default and takes effect at any time.
 
 A connection that does not reach the server reports the stock Windows Sockets reason in `OnDisconnected`: 516 for a refused or unreachable server, 264 for a timeout, 520 for a name that does not resolve, and 2308 for a connection closed by the server.
 A session cut off by the network reports the same reasons.
+These reasons have extended reason 0 and use fixed descriptions that omit the underlying error text.
 `OnFatalError` reports 0 for these failures, since its codes differ from disconnect reasons.
 Other failures report reason 0 with extended reason 0.
 

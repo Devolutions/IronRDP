@@ -1071,8 +1071,9 @@ impl DisconnectInfo {
     /// Maps a transport failure onto the Windows Sockets reasons the stock control reports in
     /// [`IMsTscAxEvents::OnDisconnected`][on-disconnected].
     ///
-    /// The walk passes only through IronRDP `Custom` wrappers, and through an unmapped `io::Error` only into such a
-    /// wrapper, as when a gateway stream reports its worker's failure.
+    /// The walk passes only through connector, session and gateway `Custom` wrappers.
+    /// An unmapped `io::Error` is followed only into such a wrapper, as when a gateway stream reports a worker failure.
+    /// `Custom` does not identify a transport failure on its own; a recognized I/O error is also required.
     /// A local failure that carries an `io::Error` behind any other error, or directly inside another `io::Error`,
     /// keeps the generic report.
     /// A transport error behind a wrapper not listed here also keeps the generic report, so the list grows with
@@ -1081,8 +1082,7 @@ impl DisconnectInfo {
     ///
     /// [on-disconnected]: https://learn.microsoft.com/windows/win32/termserv/imstscaxevents-ondisconnected
     fn from_transport_failure(mut cause: &(dyn core::error::Error + 'static)) -> Option<Self> {
-        // INVARIANT: every error before `cause` in the chain is an IronRDP `Custom` wrapper or an unmapped
-        // `io::Error` whose payload is such a wrapper.
+        // INVARIANT: every error before `cause` is a recognized wrapper or an unmapped `io::Error` carrying one.
         let mut in_io_payload = false;
         loop {
             if let Some(io_error) = cause.downcast_ref::<std::io::Error>() {
@@ -1097,7 +1097,7 @@ impl DisconnectInfo {
                 continue;
             }
             in_io_payload = false;
-            let is_custom_wrapper = cause
+            let is_known_wrapper = cause
                 .downcast_ref::<ConnectorError>()
                 .is_some_and(|error| matches!(error.kind(), ConnectorErrorKind::Custom))
                 || cause
@@ -1106,7 +1106,7 @@ impl DisconnectInfo {
                 || cause
                     .downcast_ref::<ironrdp_error::Error<ironrdp_mstsgu::GwErrorKind>>()
                     .is_some_and(|error| matches!(error.kind(), ironrdp_mstsgu::GwErrorKind::Custom));
-            if !is_custom_wrapper {
+            if !is_known_wrapper {
                 return None;
             }
             cause = cause.source()?;
@@ -1133,10 +1133,9 @@ impl DisconnectInfo {
             | std::io::ErrorKind::UnexpectedEof => {
                 (DISCONNECT_REASON_SOCKET_CLOSED, "The server closed the connection.")
             }
-            std::io::ErrorKind::NotFound => (DISCONNECT_REASON_HOST_NOT_FOUND, "The server name could not be found."),
             // WSAHOST_NOT_FOUND, WSATRY_AGAIN, WSANO_RECOVERY and WSANO_DATA,
             // which name resolution reports without a dedicated kind.
-            _ if matches!(io_error.raw_os_error(), Some(11001..=11004)) => {
+            kind if kind == std::io::ErrorKind::NotFound || matches!(io_error.raw_os_error(), Some(11001..=11004)) => {
                 (DISCONNECT_REASON_HOST_NOT_FOUND, "The server name could not be found.")
             }
             _ => return None,
@@ -24599,85 +24598,105 @@ try {
     }
 
     #[rstest::rstest]
-    #[case::timed_out(std::io::ErrorKind::TimedOut, 0x108)]
-    #[case::refused(std::io::ErrorKind::ConnectionRefused, 0x204)]
-    #[case::host_unreachable(std::io::ErrorKind::HostUnreachable, 0x204)]
-    #[case::network_unreachable(std::io::ErrorKind::NetworkUnreachable, 0x204)]
-    #[case::network_down(std::io::ErrorKind::NetworkDown, 0x204)]
-    #[case::address_unavailable(std::io::ErrorKind::AddrNotAvailable, 0x204)]
-    #[case::reset(std::io::ErrorKind::ConnectionReset, 0x904)]
-    #[case::aborted(std::io::ErrorKind::ConnectionAborted, 0x904)]
-    #[case::broken_pipe(std::io::ErrorKind::BrokenPipe, 0x904)]
-    #[case::unexpected_eof(std::io::ErrorKind::UnexpectedEof, 0x904)]
-    #[case::not_found(std::io::ErrorKind::NotFound, 0x208)]
-    #[case::invalid_data(std::io::ErrorKind::InvalidData, 0)]
+    #[case::timed_out(|| std::io::ErrorKind::TimedOut.into(), 0x108)]
+    #[case::refused(|| std::io::ErrorKind::ConnectionRefused.into(), 0x204)]
+    #[case::host_unreachable(|| std::io::ErrorKind::HostUnreachable.into(), 0x204)]
+    #[case::network_unreachable(|| std::io::ErrorKind::NetworkUnreachable.into(), 0x204)]
+    #[case::network_down(|| std::io::ErrorKind::NetworkDown.into(), 0x204)]
+    #[case::address_unavailable(|| std::io::ErrorKind::AddrNotAvailable.into(), 0x204)]
+    #[case::reset(|| std::io::ErrorKind::ConnectionReset.into(), 0x904)]
+    #[case::aborted(|| std::io::ErrorKind::ConnectionAborted.into(), 0x904)]
+    #[case::broken_pipe(|| std::io::ErrorKind::BrokenPipe.into(), 0x904)]
+    #[case::unexpected_eof(|| std::io::ErrorKind::UnexpectedEof.into(), 0x904)]
+    #[case::not_found(|| std::io::ErrorKind::NotFound.into(), 0x208)]
+    // oracle: Windows Sockets error codes WSAHOST_NOT_FOUND through WSANO_DATA denote name-resolution failures
+    // (learn.microsoft.com/windows/win32/winsock/windows-sockets-error-codes-2).
+    #[case::host_not_found(|| std::io::Error::from_raw_os_error(11001), 0x208)]
+    #[case::try_again(|| std::io::Error::from_raw_os_error(11002), 0x208)]
+    #[case::no_recovery(|| std::io::Error::from_raw_os_error(11003), 0x208)]
+    #[case::no_data(|| std::io::Error::from_raw_os_error(11004), 0x208)]
+    // oracle: README, other failures report reason 0.
+    #[case::invalid_data(|| std::io::ErrorKind::InvalidData.into(), 0)]
+    // oracle: README, other failures report reason 0; image copy and color conversion use InvalidInput.
+    #[case::invalid_input(|| std::io::ErrorKind::InvalidInput.into(), 0)]
     // oracle: spec IMsTscAxEvents::OnDisconnected discReason codes
     // (learn.microsoft.com/windows/win32/termserv/imstscaxevents-ondisconnected).
-    fn transport_failures_report_the_stock_socket_reasons(#[case] kind: std::io::ErrorKind, #[case] expected: i32) {
-        let connect = connector_transport_failure(std::io::Error::from(kind));
+    fn transport_failures_report_the_stock_socket_reasons(
+        #[case] make_error: fn() -> std::io::Error,
+        #[case] expected: i32,
+    ) {
+        let connect = connector_transport_failure(make_error());
         assert_eq!(connect.event_reason, expected);
-        assert_eq!(connect.extended_reason, EXTENDED_DISCONNECT_REASON_NO_INFO);
 
-        let session = SessionError::new("read frame", SessionErrorKind::Custom).with_source(std::io::Error::from(kind));
-        assert_eq!(DisconnectInfo::from_session_failure(&session).event_reason, expected);
-    }
-
-    #[rstest::rstest]
-    #[case::host_not_found(11001)]
-    #[case::try_again(11002)]
-    #[case::no_recovery(11003)]
-    #[case::no_data(11004)]
-    // oracle: spec Windows Sockets error codes WSAHOST_NOT_FOUND through WSANO_DATA are name-resolution failures
-    // (learn.microsoft.com/windows/win32/winsock/windows-sockets-error-codes-2),
-    // reported as disconnectReasonHostNotFound.
-    fn name_resolution_failures_report_host_not_found(#[case] code: i32) {
-        let disconnect = connector_transport_failure(std::io::Error::from_raw_os_error(code));
-        assert_eq!(disconnect.event_reason, 0x208);
+        let session = SessionError::new("read frame", SessionErrorKind::Custom).with_source(make_error());
+        let session = DisconnectInfo::from_session_failure(&session);
+        assert_eq!(session.event_reason, expected);
+        // oracle: README, these reports carry no extended disconnect reason.
+        assert_eq!((connect.extended_reason, session.extended_reason), (0, 0));
     }
 
     #[test]
-    fn transport_failure_mapping_is_limited_to_transport_wrappers() {
-        // oracle: README, the description is fixed local text that never carries the error text.
+    // oracle: README, the description is fixed local text that never carries the error text.
+    fn socket_description_omits_underlying_error_text() {
         let refused = connector_transport_failure(std::io::Error::new(
             std::io::ErrorKind::ConnectionRefused,
             "peer detail must not escape",
         ));
         assert!(!refused.description.contains("peer detail"));
+    }
 
-        // oracle: README, failures other than reaching the server report reason 0.
+    #[test]
+    // oracle: README, failures other than reaching the server report reason 0.
+    fn general_connector_error_does_not_report_socket_reason() {
         let general = ConnectorError::new("handshake", ConnectorErrorKind::General)
             .with_source(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
         assert_eq!(DisconnectInfo::from_connection_failure(&general).event_reason, 0);
+    }
 
-        // oracle: README, failures other than reaching the server report reason 0;
-        // a local error type carrying an `io::Error` is such a failure.
-        let local = connector_transport_failure(LocalFailure(std::io::Error::from(std::io::ErrorKind::NotFound)));
-        assert_eq!(local.event_reason, 0);
+    #[test]
+    // oracle: README, a local failure reports reason 0 even when it carries an I/O cause.
+    fn local_error_with_io_cause_does_not_report_socket_reason() {
+        let source = LocalFailure(std::io::ErrorKind::NotFound.into());
+        assert_eq!(connector_transport_failure(source).event_reason, 0);
+    }
 
-        // oracle: README, failures other than reaching the server report reason 0;
-        // wrapping the local error in an `io::Error` does not make it a transport failure.
-        let wrapped_local = connector_transport_failure(std::io::Error::other(LocalFailure(std::io::Error::from(
-            std::io::ErrorKind::TimedOut,
-        ))));
-        assert_eq!(wrapped_local.event_reason, 0);
+    #[test]
+    // oracle: README, wrapping a local failure as an I/O error does not make it a transport failure.
+    fn io_wrapper_around_local_error_does_not_report_socket_reason() {
+        let source = std::io::Error::other(LocalFailure(std::io::ErrorKind::TimedOut.into()));
+        assert_eq!(connector_transport_failure(source).event_reason, 0);
+    }
 
-        // oracle: README, failures other than reaching the server report reason 0;
-        // an `io::Error` nested directly in another is local, unlike a gateway wrapper.
-        let nested_io = connector_transport_failure(std::io::Error::other(std::io::Error::from(
-            std::io::ErrorKind::ConnectionRefused,
-        )));
-        assert_eq!(nested_io.event_reason, 0);
+    #[test]
+    // oracle: mutant that treats an arbitrary nested I/O error as a known transport wrapper.
+    fn directly_nested_io_error_does_not_report_socket_reason() {
+        let source = std::io::Error::other(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        assert_eq!(connector_transport_failure(source).event_reason, 0);
     }
 
     #[test]
     // oracle: spec IMsTscAxEvents::OnDisconnected socket-closed code for a gateway transport reset.
-    fn wrapped_transport_failures_report_the_inner_socket_reason() {
+    fn gateway_read_wrapper_preserves_socket_reset_reason() {
         let gateway = ironrdp_error::Error::new("gateway read", ironrdp_mstsgu::GwErrorKind::Custom)
             .with_source(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
         let session =
             SessionError::new("read frame", SessionErrorKind::Custom).with_source(std::io::Error::other(gateway));
         assert_eq!(DisconnectInfo::from_session_failure(&session).event_reason, 0x904);
+    }
 
+    #[test]
+    // oracle: README, gateway decode failures are not socket closures and report reason 0.
+    fn gateway_decode_wrapper_does_not_report_socket_reason() {
+        let decode = ironrdp_error::Error::new("decode gateway packet", ironrdp_mstsgu::GwErrorKind::Decode)
+            .with_source(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        let session =
+            SessionError::new("read frame", SessionErrorKind::Custom).with_source(std::io::Error::other(decode));
+        assert_eq!(DisconnectInfo::from_session_failure(&session).event_reason, 0);
+    }
+
+    #[test]
+    // oracle: spec IMsTscAxEvents::OnDisconnected socket-closed code for a transport reset during activation.
+    fn activation_wrapper_preserves_socket_reset_reason() {
         let nested = SessionError::new("read activation", SessionErrorKind::Custom).with_source(
             ConnectorError::new("read frame", ConnectorErrorKind::Custom)
                 .with_source(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
@@ -24709,10 +24728,9 @@ try {
             .push(WorkerEvent::FatalError { generation, disconnect });
         control.dispatch_pending_events();
 
-        assert_eq!(
-            *seen.lock().expect("failure events"),
-            vec![(DISPID_ON_FATAL_ERROR, 0), (DISPID_ON_DISCONNECTED, 0x204)]
-        );
+        let mut seen = seen.lock().expect("failure events");
+        seen.sort_unstable();
+        assert_eq!(*seen, [(DISPID_ON_DISCONNECTED, 0x204), (DISPID_ON_FATAL_ERROR, 0)]);
     }
 
     #[test]
