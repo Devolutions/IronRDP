@@ -360,11 +360,12 @@ impl Compositor {
         self.output_width = u16::try_from(width).unwrap_or(u16::MAX);
         self.output_height = u16::try_from(height).unwrap_or(u16::MAX);
         self.surfaces.clear();
-        self.frame.clear();
-        self.ready.clear();
-        self.committed.clear();
+        // A resize retires the old output queues and their backing allocations.
+        self.frame = Vec::new();
+        self.ready = Vec::new();
+        self.committed = Vec::new();
         self.snapshot_bytes = 0;
-        self.ready_windows.clear();
+        self.ready_windows = Vec::new();
         // Only the cache keeps its allocations, so only its charge remains. Within the
         // 3.3.1.4 cap the cache leaves room in the budget for the surfaces the server creates
         // after the reset. A server that filled the cache past the cap could otherwise hold
@@ -903,6 +904,15 @@ impl Compositor {
         if descriptors > snapshot && (!borrow_only || !self.charge(descriptors - snapshot)) {
             self.materialize_desktop(frame, snapshot);
             return;
+        }
+        // Clipping can remove most or all of a frame without reducing the allocation.
+        // Keep spare slots only when the snapshot reservation already covers them.
+        if frame.is_empty() {
+            return;
+        }
+        let paid_slots = descriptors.max(snapshot) / size_of::<DirtyRegion>();
+        if paid_slots < frame.capacity() {
+            frame.shrink_to_fit();
         }
         self.snapshot_bytes = snapshot;
         self.committed = frame;
@@ -2737,6 +2747,84 @@ mod tests {
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].window_id, 7);
         assert_eq!(updates[0].data, [4, 5, 6, 255]);
+    }
+
+    fn partially_visible_desktop(visible: bool) -> Compositor {
+        let mut c = Compositor::default();
+        c.reset(8, 4);
+        c.create_surface(1, 2, 1);
+        c.create_surface(2, 3, 2);
+        c.map_surface(1, 8, 0);
+        c.end_frame();
+        drop(c.drain_output_views());
+        for _ in 0..16 {
+            c.record_dirty(1, 0, 0, 1, 1);
+            c.record_dirty(1, 1, 0, 1, 1);
+        }
+        if visible {
+            c.map_surface(2, 2, 1);
+        }
+        c
+    }
+
+    // oracle: mutant keeping the descriptor allocation after every region was clipped.
+    #[test]
+    fn end_frame_releases_storage_for_a_fully_clipped_frame() {
+        let mut c = partially_visible_desktop(false);
+        assert_eq!(c.frame.len(), 32);
+        c.end_frame();
+        assert_eq!(c.committed.capacity(), 0);
+        assert_eq!(c.allocated_bytes, 32);
+        assert!(c.drain_output_views().next().is_none());
+    }
+
+    // oracle: mutant freeing only a completely empty descriptor list.
+    #[test]
+    fn end_frame_keeps_only_paid_storage_for_a_partly_clipped_frame() {
+        let mut c = partially_visible_desktop(true);
+        assert_eq!(c.frame.len(), 33);
+        c.end_frame();
+        assert_eq!(c.allocated_bytes, 32 + 24);
+        assert!(c.committed.capacity() * size_of::<DirtyRegion>() <= 24);
+        {
+            let mut views = c.drain_output_views();
+            let visible = views.next().unwrap();
+            assert_eq!(visible.region, rect(2, 1, 5, 3));
+            assert!(matches!(visible.data, Cow::Borrowed(_)));
+            assert!(views.next().is_none());
+        }
+        assert_eq!(c.allocated_bytes, 32);
+    }
+
+    // oracle: mutant clearing the length of a discarded frame without releasing its allocation.
+    #[test]
+    fn reset_releases_pending_and_completed_descriptor_storage() {
+        let mut c = partially_visible_desktop(true);
+        c.reset(5, 4);
+        assert_eq!(c.frame.capacity(), 0);
+        assert_eq!(c.allocated_bytes, 0);
+
+        let mut c = partially_visible_desktop(true);
+        c.end_frame();
+        assert_eq!(c.committed.len(), 1);
+        c.reset(5, 4);
+        assert_eq!(c.committed.capacity(), 0);
+        assert_eq!(c.allocated_bytes, 0);
+    }
+
+    // oracle: mutant retaining the allocations for desktop or window snapshots after a resize.
+    #[test]
+    fn reset_releases_both_owned_output_queues() {
+        let mut c = partially_visible_desktop(true);
+        c.end_frame();
+        c.map_surface_to_window(2, 7, (3, 2), (3, 2));
+        c.end_frame();
+        assert_eq!(c.ready.len(), 1);
+        assert_eq!(c.ready_windows.len(), 1);
+        c.reset(5, 4);
+        assert_eq!(c.ready.capacity(), 0);
+        assert_eq!(c.ready_windows.capacity(), 0);
+        assert_eq!(c.allocated_bytes, 0);
     }
 
     // oracle: mutant releasing a discarded frame's descriptors or snapshots from surviving cache bytes.
