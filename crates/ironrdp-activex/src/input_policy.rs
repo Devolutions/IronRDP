@@ -1479,7 +1479,8 @@ mod tests {
 
     #[test]
     fn server_mouse_moves_obey_the_extended_property_and_relative_capture() {
-        // oracle: user requirement to preserve server pointer positioning; MS-RDPBCGR relative pointer input.
+        // oracle: spec Microsoft IMsRdpExtendedSettings::Property IgnoreServerGeneratedMouseMoves, default false.
+        // oracle: mutant relative mouse capture follows server pointer-position updates.
         let control = Control::new();
         assert!(server_mouse_moves_enabled(&control));
         let mut value = variant_bool_value(true);

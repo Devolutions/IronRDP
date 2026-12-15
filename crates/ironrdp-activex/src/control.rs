@@ -166,9 +166,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENABLE,
     WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCREATE,
-    WM_NCDESTROY, WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERLEAVE, WM_POINTERUP,
-    WM_POINTERUPDATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE,
-    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_CHILD,
+    WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERLEAVE,
+    WM_POINTERUP, WM_POINTERUPDATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SHOWWINDOW,
+    WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_CHILD,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_TABSTOP, WS_VISIBLE, WindowFromPoint,
 };
 use windows::core::{s, w};
@@ -5963,6 +5963,17 @@ fn release_rail_window_class() {
         Err(error) if error.code() == HRESULT::from_win32(ERROR_CLASS_DOES_NOT_EXIST.0) => state.registered = false,
         Err(error) => tracing::debug!(?error, "Unable to unregister the RAIL window class"),
     }
+}
+
+/// Builds the `WM_SETCURSOR` lParam Windows would send for a mouse move at screen `position`.
+///
+/// A refresh over a title bar or resize border must keep that area's cursor, so the hit-test code
+/// comes from the window rather than assuming the client area.
+fn refresh_set_cursor_lparam(window: HWND, position: POINT) -> LPARAM {
+    // Same packing as MAKELPARAM: each coordinate occupies 16 signed bits.
+    let packed = ((position.y as u16 as u32) << 16) | u32::from(position.x as u16);
+    let hit_test = unsafe { SendMessageW(window, WM_NCHITTEST, None, Some(LPARAM(packed as i32 as isize))) };
+    LPARAM(((WM_MOUSEMOVE as isize) << 16) | (hit_test.0 & 0xffff))
 }
 
 fn apply_projected_rail_input(context: &ProjectedRailWindowContext, operations: impl IntoIterator<Item = Operation>) {
@@ -15537,14 +15548,8 @@ impl Control {
             .values()
             .any(|projected| projected.hwnd == window)
         {
-            unsafe {
-                SendMessageW(
-                    window,
-                    WM_SETCURSOR,
-                    Some(WPARAM(window.0 as usize)),
-                    Some(LPARAM(HTCLIENT as isize)),
-                )
-            };
+            let lparam = refresh_set_cursor_lparam(window, position);
+            unsafe { SendMessageW(window, WM_SETCURSOR, Some(WPARAM(window.0 as usize)), Some(lparam)) };
         }
     }
 
@@ -15589,6 +15594,11 @@ impl Control {
         if unsafe { WindowFromPoint(position) } != window {
             return false;
         }
+        // Windows sends no WM_MOUSEMOVE when the position is unchanged, so arming suppression would go stale.
+        if current.x == client_position.x && current.y == client_position.y {
+            self.record_server_pointer_position(x, y);
+            return true;
+        }
         self.pointer_warp.set(Some((window, client_position)));
         // UNTESTED: an active input desktop must accept this warp without drawing into the frame.
         // The inactive-desktop fixture checks mapping and rejection, not physical pointer movement.
@@ -15597,7 +15607,19 @@ impl Control {
             tracing::warn!(?error, "Unable to apply the server pointer position");
             return false;
         }
+        self.record_server_pointer_position(x, y);
         true
+    }
+
+    /// Records the server-applied pointer position without sending input.
+    ///
+    /// The suppressed warp echo would otherwise leave the database at the last user position,
+    /// and a user move back to that position would be dropped as unchanged.
+    fn record_server_pointer_position(&self, x: u16, y: u16) {
+        let _ = self
+            .input_database
+            .borrow_mut()
+            .apply([Operation::MouseMove(MousePosition { x, y })]);
     }
 
     fn native_pointer_position(&self, window: HWND, x: u16, y: u16) -> Option<POINT> {
@@ -28832,24 +28854,30 @@ try {
 
     #[test]
     fn native_pointer_scaled_positions_round_trip_through_input_mapping() {
-        // oracle: user requirement to preserve smart-sizing and zoom coordinate mapping.
+        // oracle: property round-trip from a remote pointer position through client coordinates.
+        // Visible rows are hand-derived from the 320x160 client: smart sizing fits 100 rows into 160 pixels,
+        // zoom scales that by 1.75 or 2 and centers it, and rows mapped above or below the client are cropped.
         let window = OffscreenPaintWindow::new(320, 160);
         let control = Control::new();
         control.compatibility.borrow_mut().smart_sizing = true;
         control.present_frame(full_frame_update(100, 100, 0));
-        for zoom in [100, 175, 200] {
+        for (zoom, visible) in [(100, 0..100), (175, 22..79), (200, 25..75)] {
             control.compatibility.borrow_mut().zoom_level = zoom;
             for coordinate in 0..100 {
-                if let Some(point) = control.native_pointer_position(window.0, coordinate, coordinate) {
-                    assert_eq!(
-                        control.mouse_position(window.0, point.x, point.y),
-                        Some(MousePosition {
-                            x: coordinate,
-                            y: coordinate
-                        }),
-                        "zoom {zoom}, remote coordinate {coordinate}"
-                    );
+                let point = control.native_pointer_position(window.0, coordinate, coordinate);
+                if !visible.contains(&coordinate) {
+                    assert_eq!(point, None, "zoom {zoom}, cropped remote coordinate {coordinate}");
+                    continue;
                 }
+                let point = point.unwrap_or_else(|| panic!("zoom {zoom}, visible remote coordinate {coordinate}"));
+                assert_eq!(
+                    control.mouse_position(window.0, point.x, point.y),
+                    Some(MousePosition {
+                        x: coordinate,
+                        y: coordinate
+                    }),
+                    "zoom {zoom}, remote coordinate {coordinate}"
+                );
             }
             let context = cropped_rail_paint_context(&control);
             context.content.set(ProjectedRailContent {
@@ -28874,7 +28902,7 @@ try {
 
     #[test]
     fn native_pointer_warp_echo_is_not_sent_back_to_the_server() {
-        // oracle: user requirement to preserve server moves rather than feed quantized moves back as user input.
+        // oracle: mutant echoes the synthetic warp move back as user input, or suppresses more than that one move.
         let window = OffscreenPaintWindow::new(50, 50);
         let control = Control::new();
         control.compatibility.borrow_mut().allow_background_input = 1;
@@ -28902,9 +28930,105 @@ try {
     }
 
     #[test]
+    fn user_move_back_to_the_pre_warp_position_reaches_the_server() {
+        // oracle: spec MS-RDPBCGR §2.2.9.1.1.4.2 moves the remote pointer, so returning to (20, 20) is a change.
+        let window = OffscreenPaintWindow::new(100, 100);
+        let control = Control::new();
+        control.compatibility.borrow_mut().allow_background_input = 1;
+        control.compatibility.borrow_mut().smart_sizing = true;
+        control.present_frame(full_frame_update(100, 100, 0));
+        let (sender, mut receiver) = RdpInputSender::channel(4);
+        control.input_sender.replace(Some(sender));
+        control.state.set(ConnectionState::Connected);
+        let user_move = LPARAM((20 << 16) | 20);
+        assert!(control.handle_activex_window_message(window.0, WM_MOUSEMOVE, WPARAM(0), user_move));
+        receiver.try_recv().unwrap();
+
+        control.record_server_pointer_position(21, 20);
+        assert!(
+            receiver.try_recv().is_err(),
+            "the server's own position is not sent back"
+        );
+        assert!(control.handle_activex_window_message(window.0, WM_MOUSEMOVE, WPARAM(0), user_move));
+        let RdpInputEvent::FastPath(events) = receiver.try_recv().unwrap() else {
+            panic!("the move back to the pre-warp position must reach the server");
+        };
+        assert!(matches!(events.as_slice(), [FastPathInputEvent::MouseEvent(event)]
+                if event.x_position == 20 && event.y_position == 20));
+    }
+
+    #[test]
+    fn pointer_refresh_reports_the_nonclient_hit_test() {
+        // oracle: spec Win32 WM_SETCURSOR §Parameters, low word hit-test code and high word mouse message.
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DefWindowProcW, HTCAPTION, RegisterClassW, WNDCLASSW, WS_CAPTION, WS_THICKFRAME,
+        };
+
+        unsafe extern "system" fn default_procedure(
+            window: HWND,
+            message: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            unsafe { DefWindowProcW(window, message, wparam, lparam) }
+        }
+
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(default_procedure),
+            lpszClassName: w!("IronRDP.ActiveX.HitTestFixture"),
+            ..Default::default()
+        };
+        // A second registration fails harmlessly when another test thread registered the class first.
+        unsafe { RegisterClassW(&class) };
+        // SAFETY: the window stays hidden and is never activated.
+        let window = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                class.lpszClassName,
+                w!("Hit-test fixture"),
+                WS_POPUP | WS_CAPTION | WS_THICKFRAME,
+                100,
+                100,
+                200,
+                150,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let mut origin = POINT::default();
+        assert!(unsafe { ClientToScreen(window, &mut origin) }.as_bool());
+        let mut frame = RECT::default();
+        unsafe { GetWindowRect(window, &mut frame) }.unwrap();
+        let center = (frame.left + frame.right) / 2;
+        let client = POINT {
+            x: center,
+            y: origin.y + 10,
+        };
+        // The midpoint between the top resize border and the client area lies in the caption.
+        let caption = POINT {
+            x: center,
+            y: (frame.top + origin.y) / 2,
+        };
+        let codes = [
+            refresh_set_cursor_lparam(window, client),
+            refresh_set_cursor_lparam(window, caption),
+        ];
+        unsafe { DestroyWindow(window) }.unwrap();
+        for lparam in codes {
+            assert_eq!(lparam.0 >> 16, WM_MOUSEMOVE as isize);
+        }
+        assert_eq!(codes[0].0 & 0xffff, HTCLIENT as isize);
+        assert_eq!(codes[1].0 & 0xffff, HTCAPTION as isize);
+    }
+
+    #[test]
     #[ignore = "requires an owned private desktop"]
     fn native_pointer_remoteapp_and_local_chrome_select_their_own_cursors() {
-        // oracle: user requirement to preserve window boundaries; WM_SETCURSOR and WNDCLASSW cursor behavior.
+        // oracle: spec Win32 WM_SETCURSOR and WNDCLASSW hCursor for the local popup's class arrow.
+        // oracle: mutant RemoteApp windows ignore the remote cursor shape, visibility, or disconnect reset.
         use windows::Win32::UI::WindowsAndMessaging::GetCursor;
 
         let window = OffscreenPaintWindow::new(100, 100);
@@ -29006,7 +29130,7 @@ try {
     #[test]
     #[ignore = "requires an owned private desktop"]
     fn native_pointer_position_respects_resize_letterboxing_and_cropping() {
-        // oracle: user requirement to preserve viewport and smart-sizing coordinate mapping.
+        // oracle: reference centered aspect-fit geometry, hand-derived for each client size and zoom level.
         let window = OffscreenPaintWindow::new(320, 160);
         require_private_cursor_desktop(window.0);
         let control = Control::new();
@@ -29032,7 +29156,7 @@ try {
         control.state.set(ConnectionState::Connected);
         assert!(
             !control.move_native_pointer(0, 0),
-            "inactive renderer must reject server warps"
+            "a hidden ActiveX window is never under the pointer, so it must reject server warps"
         );
         control
             .events
