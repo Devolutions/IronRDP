@@ -649,6 +649,10 @@ impl RpcApp {
 
     /// Registers the event loop thread, which presents the session frames, with MMCSS while the session host raises
     /// the composition priority.
+    #[cfg_attr(
+        not(windows),
+        expect(clippy::unused_self, reason = "the priority is only adjusted on Windows")
+    )]
     fn set_presentation_priority(&mut self, raised: bool) {
         #[cfg(windows)]
         {
