@@ -42,6 +42,7 @@ ironrdp-rdptwain.path = "../ironrdp-rdptwain"
 ironrdp-rail.path = "../ironrdp-rail"
 ironrdp-rdpexps.path = "../ironrdp-rdpexps"
 ironrdp-rdsext.path = "../ironrdp-rdsext"
+ironrdp-rdpev.path = "../ironrdp-rdpev"
 
 [lints]
 workspace = true

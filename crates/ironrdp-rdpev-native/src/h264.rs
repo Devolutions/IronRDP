@@ -1,0 +1,128 @@
+//! Conversion of length-prefixed H.264 (`avc1`) to the Annex B byte stream Media Foundation decodes.
+
+const START_CODE: [u8; 4] = [0, 0, 0, 1];
+
+/// Out-of-band configuration of a length-prefixed H.264 stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvcConfig {
+    /// Size of the length prefix of each NAL unit in the samples: 1, 2 or 4 bytes.
+    pub nal_length_size: usize,
+    /// The sequence and picture parameter sets as Annex B NAL units.
+    pub parameter_sets: Vec<u8>,
+}
+
+/// Parses an `AVCDecoderConfigurationRecord` (ISO/IEC 14496-15 5.3.3.1, the `avcC` box), as browsers send it.
+pub fn parse_avcc(record: &[u8]) -> Option<AvcConfig> {
+    let [
+        version,
+        _profile,
+        _compatibility,
+        _level,
+        length_size,
+        sps_count,
+        rest @ ..,
+    ] = record
+    else {
+        return None;
+    };
+    if *version != 1 {
+        return None;
+    }
+    let nal_length_size = usize::from(length_size & 0b11) + 1;
+    if nal_length_size == 3 {
+        return None;
+    }
+    let mut parameter_sets = Vec::new();
+    let rest = copy_parameter_sets(rest, usize::from(sps_count & 0b1_1111), &mut parameter_sets)?;
+    let (pps_count, rest) = rest.split_first()?;
+    copy_parameter_sets(rest, usize::from(*pps_count), &mut parameter_sets)?;
+    Some(AvcConfig {
+        nal_length_size,
+        parameter_sets,
+    })
+}
+
+/// Parses the `MPEG2VIDEOINFO` format block of a DirectShow `avc1` media type.
+///
+/// `dwFlags` holds the length prefix size and `dwSequenceHeader` the parameter sets, each preceded by its 16-bit
+/// big-endian length.
+pub fn parse_mpeg2_video_info(format: &[u8]) -> Option<AvcConfig> {
+    const VIDEOINFOHEADER2_SIZE: usize = 16 /* rcSource */
+        + 16 /* rcTarget */
+        + 4 /* dwBitRate */
+        + 4 /* dwBitErrorRate */
+        + 8 /* AvgTimePerFrame */
+        + 4 /* dwInterlaceFlags */
+        + 4 /* dwCopyProtectFlags */
+        + 4 /* dwPictAspectRatioX */
+        + 4 /* dwPictAspectRatioY */
+        + 4 /* dwControlFlags */
+        + 4 /* dwReserved2 */
+        + 40 /* bmiHeader */;
+    const SEQUENCE_HEADER_SIZE_OFFSET: usize = VIDEOINFOHEADER2_SIZE + 4 /* dwStartTimeCode */;
+    const FLAGS_OFFSET: usize = SEQUENCE_HEADER_SIZE_OFFSET + 4 /* cbSequenceHeader */ + 4 /* dwProfile */ + 4 /* dwLevel */;
+    const SEQUENCE_HEADER_OFFSET: usize = FLAGS_OFFSET + 4 /* dwFlags */;
+
+    let read_u32 = |offset: usize| -> Option<usize> {
+        let bytes = format.get(offset..offset + 4)?;
+        usize::try_from(u32::from_le_bytes(bytes.try_into().ok()?)).ok()
+    };
+    let header_size = read_u32(SEQUENCE_HEADER_SIZE_OFFSET)?;
+    let nal_length_size = read_u32(FLAGS_OFFSET)?;
+    if !matches!(nal_length_size, 1 | 2 | 4) {
+        return None;
+    }
+    let mut header = format.get(SEQUENCE_HEADER_OFFSET..SEQUENCE_HEADER_OFFSET.checked_add(header_size)?)?;
+    let mut parameter_sets = Vec::new();
+    while let [high, low, rest @ ..] = header {
+        let length = usize::from(u16::from_be_bytes([*high, *low]));
+        if length == 0 {
+            // The block is padded to a multiple of four bytes.
+            break;
+        }
+        let unit = rest.get(..length)?;
+        parameter_sets.extend_from_slice(&START_CODE);
+        parameter_sets.extend_from_slice(unit);
+        header = &rest[length..];
+    }
+    Some(AvcConfig {
+        nal_length_size,
+        parameter_sets,
+    })
+}
+
+/// Appends the NAL units of a length-prefixed sample to `out` as Annex B units.
+///
+/// Returns `false`, leaving `out` partly written, when a length runs past the sample.
+pub fn to_annex_b(sample: &[u8], nal_length_size: usize, out: &mut Vec<u8>) -> bool {
+    let mut rest = sample;
+    while !rest.is_empty() {
+        let Some(prefix) = rest.get(..nal_length_size) else {
+            return false;
+        };
+        let length = prefix
+            .iter()
+            .fold(0usize, |length, byte| (length << 8) | usize::from(*byte));
+        let Some(unit) = rest.get(nal_length_size..nal_length_size.saturating_add(length)) else {
+            return false;
+        };
+        out.extend_from_slice(&START_CODE);
+        out.extend_from_slice(unit);
+        rest = &rest[nal_length_size + length..];
+    }
+    true
+}
+
+/// Copies `count` parameter sets, each preceded by its 16-bit big-endian length, as Annex B units.
+fn copy_parameter_sets<'a>(mut data: &'a [u8], count: usize, out: &mut Vec<u8>) -> Option<&'a [u8]> {
+    for _ in 0..count {
+        let [high, low, rest @ ..] = data else {
+            return None;
+        };
+        let length = usize::from(u16::from_be_bytes([*high, *low]));
+        out.extend_from_slice(&START_CODE);
+        out.extend_from_slice(rest.get(..length)?);
+        data = &rest[length..];
+    }
+    Some(data)
+}

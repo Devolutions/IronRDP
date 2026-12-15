@@ -139,10 +139,19 @@ Native H.264 decoders for the `ironrdp-egfx` decoder trait; on Windows, the Medi
 
 Geometry tracking dynamic channel client and PDU codecs implemented as described in MS-RDPEGT.
 
+#### [`crates/ironrdp-rdpev`](./crates/ironrdp-rdpev)
+
+Video redirection (TSMF) dynamic channel client and PDU codecs implemented as described in MS-RDPEV.
+It tracks presentations, streams, and channels, and hands formats, samples, playback state, geometry, and volume to an embedder-supplied media handler; it decodes no media.
+
 #### [`crates/ironrdp-rdpevor`](./crates/ironrdp-rdpevor)
 
 Video optimized remoting dynamic channel clients implemented as described in MS-RDPEVOR.
 Its presenter decodes H.264 through the `ironrdp-egfx` decoder trait and places pictures with MS-RDPEGT geometry; it performs no I/O and takes time from a caller-supplied clock.
+
+#### [`crates/ironrdp-rdpev-native`](./crates/ironrdp-rdpev-native)
+
+Media handler for `ironrdp-rdpev` (TSMF) on a playback engine: it decodes with the platform's decoders (Media Foundation on Windows, none elsewhere), plays audio through `ironrdp-rdpsnd-native`, and returns due pictures, scaled and clipped to the server's placement, for the caller to composite.
 
 #### [`crates/ironrdp-rdpel`](./crates/ironrdp-rdpel)
 

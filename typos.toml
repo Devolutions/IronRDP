@@ -37,6 +37,8 @@ COSE = "COSE"
 cose = "cose"
 # Microsoft's spelling of the IMsTscAdvancedSettings::BitmapPeristence ActiveX property.
 Peristence = "Peristence"
+# Microsoft's spelling of the `dwOverridenPlatformCookie` TSMF registry value.
+Overriden = "Overriden"
 # Windows notification icon callback messages (`NIN_SELECT`, `NIN_BALLOONUSERCLICK`).
 NIN = "NIN"
 # TWAIN container type constants (`TWON_ONEVALUE`, `TWON_ARRAY`, ...).

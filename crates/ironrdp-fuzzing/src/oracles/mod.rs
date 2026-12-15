@@ -276,6 +276,7 @@ pub fn pdu_decode(data: &[u8]) {
     let _ = decode::<ironrdp_rdpaudio::enumerator::ClientDeviceEnumeratorPdu>(data);
     let _ = decode::<ironrdp_rdpaudio::input::SetCaptureDevicePdu>(data);
     let _ = decode::<ironrdp_rdpaudio::output::SetPlaybackDevicePdu>(data);
+    let _ = decode::<ironrdp_rdpev::pdu::ServerPdu>(data);
     let _ = decode::<ironrdp_rdptwain::pdu::TwainChannelPdu>(data);
     let _ = decode::<ironrdp_rdptwain::twain::TwainRequest>(data);
     let _ = decode::<ironrdp_rdptwain::twain::TwainResponse>(data);
@@ -549,6 +550,8 @@ pub fn pdu_round_trip(data: &[u8]) {
     pdu_round_trip_one!(data, ironrdp_rdsext::notify::NotifyPdu);
     pdu_round_trip_one!(data, ironrdp_rdsext::remoteapp_aux::RemoteAppAuxPdu);
     pdu_round_trip_one!(data, ironrdp_rdsext::shell_execute::ShellExecutePdu);
+    // TSMF video redirection
+    pdu_round_trip_one!(data, ironrdp_rdpev::pdu::ServerPdu);
 
     // RAIL over dynamic channels
     pdu_round_trip_one!(data, ironrdp_rail::dvc::CapsAdvertisePdu);

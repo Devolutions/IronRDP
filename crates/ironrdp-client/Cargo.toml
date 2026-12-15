@@ -96,6 +96,9 @@ rdsredir = ["dep:ironrdp-rdsext", "dep:ironrdp-rdsext-native"]
 # Windows App's UI Automation notify, named pipe redirection and monitor configuration channels, each registered only
 # when enabled in the configuration.
 rdsext = ["dep:ironrdp-rdsext", "dep:ironrdp-rdsext-native"]
+# MS-RDPEV TSMF video redirection, registered only when enabled in the configuration. Media Foundation decodes on
+# Windows; elsewhere every format is reported as unsupported and the server keeps rendering the media.
+tsmf = ["dep:ironrdp-rdpev", "dep:ironrdp-rdpev-native"]
 cloud = [
     "dep:base64",
     "dep:picky",
@@ -160,6 +163,7 @@ all = [
     "easy-print",
     "rdsredir",
     "rdsext",
+    "tsmf",
     "cloud",
     "entra-auth",
 ]
@@ -240,6 +244,9 @@ zeroize = { version = "1", optional = true }
 # RDS extension channels
 ironrdp-rdsext = { path = "../ironrdp-rdsext", version = "0.1.0", optional = true } # public
 ironrdp-rdsext-native = { path = "../ironrdp-rdsext-native", version = "0.1.0", optional = true } # public
+# TSMF video redirection
+ironrdp-rdpev = { path = "../ironrdp-rdpev", version = "0.1.0", optional = true }
+ironrdp-rdpev-native = { path = "../ironrdp-rdpev-native", version = "0.1.0", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 # WSLg maps its shared memory sections with Win32 APIs.

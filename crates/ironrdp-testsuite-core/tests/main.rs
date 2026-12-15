@@ -50,6 +50,7 @@ mod rdpet;
 mod rdpetxt;
 mod rdpeudp;
 mod rdpeusb;
+mod rdpev;
 mod rdpevor;
 mod rdpewa;
 mod rdpexps;
