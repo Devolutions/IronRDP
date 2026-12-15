@@ -2765,7 +2765,7 @@ fn without_scaled_maps(capability: CapabilitySet) -> CapabilitySet {
 }
 
 /// `capability` with AVC turned off, or none for version 10.1, which has no flags to turn it off
-/// with ([MS-RDPEGFX] 2.2.3.4).
+/// with ([MS-RDPEGFX] 2.2.3.4), and for versions 12.1 and 12.2, which carry encoder contexts instead of flags.
 ///
 /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/
 fn without_avc(capability: CapabilitySet) -> Option<CapabilitySet> {
@@ -2781,7 +2781,7 @@ fn without_avc(capability: CapabilitySet) -> Option<CapabilitySet> {
         CapabilitySet::V10 { flags } => CapabilitySet::V10 {
             flags: flags | CapabilitiesV10Flags::AVC_DISABLED,
         },
-        CapabilitySet::V10_1 => return None,
+        CapabilitySet::V10_1 | CapabilitySet::V12_1 { .. } | CapabilitySet::V12_2 { .. } => return None,
         CapabilitySet::V10_2 { flags } => CapabilitySet::V10_2 {
             flags: flags | CapabilitiesV10Flags::AVC_DISABLED,
         },
@@ -3367,9 +3367,35 @@ mod tests {
                 | CapabilitySet::V10_6 { flags }
                 | CapabilitySet::V10_6Err { flags } => flags.contains(CapabilitiesV104Flags::AVC_DISABLED),
                 CapabilitySet::V10_7 { flags } => flags.contains(CapabilitiesV107Flags::AVC_DISABLED),
-                CapabilitySet::V10_1 => false,
+                CapabilitySet::V10_1 | CapabilitySet::V12_1 { .. } | CapabilitySet::V12_2 { .. } => false,
             };
             assert!(avc_off, "{capability:?} leaves AVC on");
+        }
+    }
+
+    // oracle: mutant version 12 sets advertised, whose confirmation turns on AVC the client cannot decode
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn without_h264_version_12_sets_are_left_out() {
+        use ironrdp_egfx::pdu::Guid;
+
+        let context = Guid::from_fields(
+            0x6975_4bc2,
+            0x6052,
+            0x4a43,
+            [0x92, 0x61, 0xbc, 0x80, 0x31, 0x0f, 0xa8, 0x29],
+        );
+        for capability in [
+            CapabilitySet::V12_1 {
+                global_context: context,
+                local_context: context,
+            },
+            CapabilitySet::V12_2 {
+                global_context: context,
+                local_context: context,
+            },
+        ] {
+            assert_eq!(without_avc(capability), None);
         }
     }
 

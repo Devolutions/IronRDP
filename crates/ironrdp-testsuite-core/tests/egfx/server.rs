@@ -18,6 +18,8 @@ use ironrdp_pdu::geometry::ExclusiveRectangle;
 use proptest::prelude::*;
 use rstest::rstest;
 
+use super::capabilities::{GLOBAL_CONTEXT, LOCAL_CONTEXT};
+
 // ============================================================================
 // Test Handler
 // ============================================================================
@@ -526,6 +528,59 @@ fn a_client_without_thinclient_gets_neither_thinclient_nor_a_dropped_small_cache
 fn a_confirmed_thinclient_or_small_cache_is_reported_as_a_small_cache(#[case] advertised: CapabilitySet) {
     let (server, _sent) = server_after_advertising(Box::new(TestHandler::new()), advertised);
     assert!(server.codec_capabilities().small_cache);
+}
+
+fn v12_1() -> CapabilitySet {
+    CapabilitySet::V12_1 {
+        global_context: GLOBAL_CONTEXT,
+        local_context: LOCAL_CONTEXT,
+    }
+}
+
+// oracle: mutant a version 12 set preferred over a documented version both sides share
+#[test]
+fn a_version_12_set_is_confirmed_only_when_nothing_else_matches() {
+    let handler = PreferredCapsHandler(vec![
+        v12_1(),
+        CapabilitySet::V10_7 {
+            flags: CapabilitiesV107Flags::empty(),
+        },
+    ]);
+    let mut server = GraphicsPipelineServer::new(Box::new(handler));
+    let advertise = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[
+        v12_1(),
+        CapabilitySet::V10_7 {
+            flags: CapabilitiesV107Flags::empty(),
+        },
+    ]));
+
+    server
+        .process(0, &encode_pdu(&advertise))
+        .expect("process capabilities");
+
+    assert!(matches!(
+        server.negotiated_capabilities(),
+        Some(CapabilitySet::V10_7 { .. })
+    ));
+}
+
+// oracle: spec MS-RDPEGFX §2.2.2.19 (the confirm carries the set the server selected from the client's advertisement)
+#[test]
+fn a_version_12_set_is_confirmed_as_the_client_sent_it() {
+    let handler = PreferredCapsHandler(vec![v12_1()]);
+
+    assert_eq!(confirm_on_the_wire(Box::new(handler), v12_1()), v12_1());
+}
+
+// oracle: mutant a confirmed version 12 set assumed to allow AVC, progressive RemoteFX, or the full cache
+#[test]
+fn a_confirmed_version_12_set_assumes_no_avc_no_progressive_and_the_small_cache() {
+    let (server, _sent) = server_after_advertising(Box::new(PreferredCapsHandler(vec![v12_1()])), v12_1());
+    let caps = server.codec_capabilities();
+    assert!(!caps.avc420);
+    assert!(!caps.avc444);
+    assert!(!caps.remotefx_progressive);
+    assert!(caps.small_cache);
 }
 
 #[test]

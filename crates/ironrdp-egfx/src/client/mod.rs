@@ -90,10 +90,10 @@ use crate::decode::{
 use crate::pdu::{
     Avc420BitmapStream, Avc444BitmapStream, CacheImportOfferPdu, CacheImportReplyPdu, CacheToSurfacePdu,
     CapabilitiesAdvertisePdu, CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags,
-    CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet, Codec1Type, DeleteEncodingContextPdu, Encoding,
-    EvictCacheEntryPdu, FrameAcknowledgePdu, GfxPdu, MapSurfaceToScaledOutputPdu, MapSurfaceToScaledWindowPdu,
-    MapSurfaceToWindowPdu, PixelFormat, QueueDepth, RawCapabilitySet, SolidFillPdu, SurfaceToCachePdu,
-    SurfaceToSurfacePdu, WireToSurface2Pdu,
+    CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet, CapabilityVersion, Codec1Type,
+    DeleteEncodingContextPdu, Encoding, EvictCacheEntryPdu, FrameAcknowledgePdu, GfxPdu, MapSurfaceToScaledOutputPdu,
+    MapSurfaceToScaledWindowPdu, MapSurfaceToWindowPdu, PixelFormat, QueueDepth, RawCapabilitySet, SolidFillPdu,
+    SurfaceToCachePdu, SurfaceToSurfacePdu, WireToSurface2Pdu,
 };
 
 /// Upper bound on the region-clipping work of one RemoteFX command: rectangles scanned while
@@ -102,6 +102,9 @@ use crate::pdu::{
 /// and repeated rectangles first, so only a region of very many disjoint rectangles reaches it,
 /// the same bound the RemoteFX Progressive path applies.
 const MAX_RFX_CLIPPING_WORK: usize = 1 << 20;
+
+/// The version 12 family of extended capability sets, whose confirmation Windows App handles on a separate path.
+const VERSION_12_FAMILY: core::ops::RangeInclusive<u32> = 0x000C_0000..=0x000C_FFFF;
 
 /// Max capacity to keep for decompressed buffer when cleared.
 const MAX_DECOMPRESSED_BUFFER_CAPACITY: usize = 16384; // 16 KiB
@@ -216,6 +219,17 @@ impl CodecCapabilities {
                 avc444: !flags.contains(CapabilitiesV107Flags::AVC_DISABLED),
                 small_cache: flags.contains(CapabilitiesV107Flags::SMALL_CACHE),
                 thin_client: flags.contains(CapabilitiesV107Flags::AVC_THIN_CLIENT),
+            },
+            // Windows App enables AVC when the server confirms one of these versions, and they carry no cache flag;
+            // see "Confirmation" in crates/ironrdp-egfx/PROTOCOL.md.
+            // UNTESTED: that AVC444 and the full cache are what a server expects after confirming one. Windows App has
+            // a single AVC switch, which this maps to both AVC modes, and reads no cache flag from the set; check
+            // these against a server that confirms a version 12 set before relying on them.
+            CapabilitySet::V12_1 { .. } | CapabilitySet::V12_2 { .. } => Self {
+                avc420: true,
+                avc444: true,
+                small_cache: false,
+                thin_client: false,
             },
         }
     }
@@ -495,6 +509,11 @@ pub struct GraphicsPipelineClient {
     decompressed_buffer: Vec<u8>,
 
     state: ClientState,
+    /// Sent after the counted capability sets; see [`Self::with_extended_capabilities`].
+    extended_caps: Vec<CapabilitySet>,
+    /// INVARIANT: holds the versions of the extended sets the most recent advertise carried (empty before the first
+    /// one); a confirmation of any other version 12 version is ignored.
+    advertised_extended: Vec<CapabilityVersion>,
     negotiated_caps: Option<CapabilitySet>,
     codec_caps: CodecCapabilities,
 
@@ -544,6 +563,8 @@ impl GraphicsPipelineClient {
             decompressor: zgfx::Decompressor::new(),
             decompressed_buffer: Vec::new(),
             state: ClientState::WaitingForConfirm,
+            extended_caps: Vec::new(),
+            advertised_extended: Vec::new(),
             negotiated_caps: None,
             codec_caps: CodecCapabilities::default(),
             surfaces: BTreeMap::new(),
@@ -595,6 +616,22 @@ impl GraphicsPipelineClient {
     #[must_use]
     pub fn with_h264_decoder_factory(mut self, factory: DecoderFactory) -> Self {
         self.h264_decoder_factory = Some(factory);
+        self
+    }
+
+    /// Advertise `caps` as extended capability sets, after the ones [`GraphicsPipelineHandler::capabilities`] returns.
+    ///
+    /// Windows App sends its version 12.x sets this way ([`CapabilitySet::V12_1`], [`CapabilitySet::V12_2`]), outside
+    /// the count a server reads; see [Extended capability sets].
+    /// The same codec filter applies as to the counted sets, so a set implying AVC is dropped without an H.264
+    /// decoder returning YUV planes.
+    /// A confirmation of a version 12 set that was not advertised is ignored, as MS-RDPEGFX 3.3.5.19 has a client
+    /// ignore a set it does not know; Windows App fails it instead.
+    ///
+    /// [Extended capability sets]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-egfx/PROTOCOL.md#extended-capability-sets
+    #[must_use]
+    pub fn with_extended_capabilities(mut self, caps: Vec<CapabilitySet>) -> Self {
+        self.extended_caps = caps;
         self
     }
 
@@ -650,6 +687,8 @@ impl GraphicsPipelineClient {
             return None;
         }
         let pdu = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(core::slice::from_ref(caps)));
+        // The reset advertises no extended set.
+        self.advertised_extended.clear();
         self.state = ClientState::Resetting;
         // The reset discards the bitmap cache; save it first, and let the confirmation offer it
         // again, so the server can paste from it without uploading the tiles anew.
@@ -1144,17 +1183,24 @@ impl GraphicsPipelineClient {
                 "server confirmed an unadvertised graphics reset version"
             ));
         }
+        // A version 12 set the client did not advertise is ignored like an unknown version, as MS-RDPEGFX 3.3.5.19 has
+        // a client ignore a set it does not know. Since the advertise drops sets the decoder cannot honor, this also
+        // keeps a confirmed set from turning on a codec there is no decoder for. Windows App fails such a confirmation
+        // instead; see "Confirmation" in crates/ironrdp-egfx/PROTOCOL.md.
+        let unadvertised =
+            VERSION_12_FAMILY.contains(&cap.version.0) && !self.advertised_extended.contains(&cap.version);
+        let parsed = if unadvertised { Ok(None) } else { cap.parsed() };
         // Server confirms a single capability set. If we cannot interpret it
-        // (unknown version, or malformed body), we still transition to Active
+        // (unknown or unadvertised version, or malformed body), we still transition to Active
         // to avoid hanging the session, but we keep `negotiated_caps` empty
         // and skip the typed callback so consumers don't observe a confirm
         // they can't reason about.
-        let cap = match cap.parsed() {
+        let cap = match parsed {
             Ok(Some(typed)) => typed,
             Ok(None) => {
                 warn!(
                     version = cap.version.0,
-                    "Server confirmed an unknown EGFX capability version; proceeding with defaults"
+                    "Server confirmed an unknown or unadvertised EGFX capability version; proceeding with defaults"
                 );
                 self.negotiated_caps = None;
                 self.codec_caps = CodecCapabilities::default();
@@ -2558,15 +2604,13 @@ impl DvcProcessor for GraphicsPipelineClient {
         // needs one returning the YUV planes the two views are combined from.
         let avc420 = self.h264_decoder.is_some();
         let avc444 = self.decodes_avc444();
-        let mut caps: Vec<CapabilitySet> = self
-            .handler
-            .capabilities()
-            .into_iter()
-            .filter(|cap| {
-                let codecs = CodecCapabilities::from_capability_set(cap);
-                (avc420 || !codecs.avc420) && (avc444 || !codecs.avc444)
-            })
-            .collect();
+        let honored = |cap: &CapabilitySet| {
+            let codecs = CodecCapabilities::from_capability_set(cap);
+            (avc420 || !codecs.avc420) && (avc444 || !codecs.avc444)
+        };
+        let mut caps: Vec<CapabilitySet> = self.handler.capabilities().into_iter().filter(honored).collect();
+        let extended: Vec<CapabilitySet> = self.extended_caps.iter().filter(|cap| honored(cap)).cloned().collect();
+        self.advertised_extended = extended.iter().map(CapabilitySet::version).collect();
         debug!(avc420, avc444, "Advertising EGFX capabilities");
         if caps.is_empty() {
             debug!(
@@ -2578,7 +2622,7 @@ impl DvcProcessor for GraphicsPipelineClient {
             });
         }
 
-        let pdu = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&caps));
+        let pdu = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&caps).with_extended(&extended));
 
         #[expect(clippy::as_conversions, reason = "Box<GfxPdu> to Box<dyn DvcEncode> coercion")]
         Ok(vec![Box::new(pdu) as DvcMessage])

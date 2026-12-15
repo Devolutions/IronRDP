@@ -18,6 +18,8 @@ use ironrdp_pdu::geometry::ExclusiveRectangle;
 use proptest::prelude::*;
 use rstest::rstest;
 
+use super::capabilities::{GLOBAL_CONTEXT, LOCAL_CONTEXT};
+
 // ============================================================================
 // Test Handler
 // ============================================================================
@@ -585,18 +587,7 @@ fn protocol_reset_discards_clearcodec_glyphs() {
 // oracle: mutant version 10 sets missing or reordered with a YUV decoder
 #[test]
 fn client_advertises_avc444_with_a_yuv_decoder() {
-    struct YuvDecoder;
-    impl H264Decoder for YuvDecoder {
-        fn decode(&mut self, _data: &[u8]) -> DecoderResult<DecodedFrame> {
-            Ok(DecodedFrame::new(vec![0; 16 * 16 * 4], 16, 16))
-        }
-
-        fn supports_yuv420(&self) -> bool {
-            true
-        }
-    }
-
-    let mut client = GraphicsPipelineClient::new(Box::new(TestHandler::new()), Some(Box::new(YuvDecoder)));
+    let mut client = GraphicsPipelineClient::new(Box::new(TestHandler::new()), Some(Box::new(YuvH264Decoder)));
     let messages = client.start(0).expect("start should succeed");
     let caps_pdu = decode_caps_from_message(&messages[0]);
     let versions: Vec<_> = caps_pdu.0.iter().map(|cap| cap.version).collect();
@@ -615,6 +606,147 @@ fn client_advertises_avc444_with_a_yuv_decoder() {
             CapabilityVersion::V8,
         ]
     );
+}
+
+struct YuvH264Decoder;
+
+impl H264Decoder for YuvH264Decoder {
+    fn decode(&mut self, _data: &[u8]) -> DecoderResult<DecodedFrame> {
+        Ok(DecodedFrame::new(vec![0; 16 * 16 * 4], 16, 16))
+    }
+
+    fn supports_yuv420(&self) -> bool {
+        true
+    }
+}
+
+fn v12_sets() -> Vec<CapabilitySet> {
+    vec![
+        CapabilitySet::V12_1 {
+            global_context: GLOBAL_CONTEXT,
+            local_context: LOCAL_CONTEXT,
+        },
+        CapabilitySet::V12_2 {
+            global_context: GLOBAL_CONTEXT,
+            local_context: LOCAL_CONTEXT,
+        },
+    ]
+}
+
+// oracle: reference rdclientax.dll 2.0.1747.0 StartIO at 0x18071E390 (12.x sets appended after the counted ones)
+#[test]
+fn client_advertises_extended_sets_after_the_counted_ones() {
+    let mut client = GraphicsPipelineClient::new(Box::new(TestHandler::new()), Some(Box::new(YuvH264Decoder)))
+        .with_extended_capabilities(v12_sets());
+
+    let messages = client.start(0).expect("start should succeed");
+
+    let caps_pdu = decode_caps_from_message(&messages[0]);
+    assert_eq!(caps_pdu.0[0].version, CapabilityVersion::V10_7);
+    let extended: Vec<_> = caps_pdu.1.iter().map(|cap| cap.version).collect();
+    assert_eq!(extended, [CapabilityVersion::V12_1, CapabilityVersion::V12_2]);
+}
+
+// oracle: mutant extended sets advertised without being asked for
+#[test]
+fn client_advertises_no_extended_set_by_default() {
+    let mut client = GraphicsPipelineClient::new(Box::new(TestHandler::new()), Some(Box::new(YuvH264Decoder)));
+
+    let messages = client.start(0).expect("start should succeed");
+
+    assert!(decode_caps_from_message(&messages[0]).1.is_empty());
+}
+
+// oracle: mutant version 12 sets advertised without a YUV decoder for the AVC their confirmation turns on
+#[test]
+fn client_drops_extended_sets_without_a_yuv_decoder() {
+    let mut client = GraphicsPipelineClient::new(Box::new(TestHandler::new()), Some(Box::new(MockH264Decoder)))
+        .with_extended_capabilities(v12_sets());
+
+    let messages = client.start(0).expect("start should succeed");
+
+    assert!(decode_caps_from_message(&messages[0]).1.is_empty());
+}
+
+// oracle: reference rdclientax.dll 2.0.1747.0 DecodeCapsConfirm at 0x180720230 (a 12.x confirmation turns AVC on)
+#[test]
+fn v12_confirmation_turns_avc_on() {
+    let mut client = GraphicsPipelineClient::new(Box::new(TestHandler::new()), Some(Box::new(YuvH264Decoder)))
+        .with_extended_capabilities(v12_sets());
+    client.start(0).expect("start should succeed");
+    let confirm = GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(&v12_sets()[0]));
+
+    client
+        .process(0, &encode_for_process(&confirm))
+        .expect("confirm should succeed");
+
+    assert!(client.codec_capabilities().avc420);
+    // oracle: mutant AVC444 left off after a version 12 confirmation with a YUV decoder
+    assert!(client.codec_capabilities().avc444);
+}
+
+// oracle: spec MS-RDPEGFX §3.3.5.19 (a confirmed capability set the client does not know is ignored)
+#[test]
+fn client_ignores_a_confirmed_extended_version_it_did_not_advertise() {
+    let mut client = GraphicsPipelineClient::new(Box::new(TestHandler::new()), Some(Box::new(YuvH264Decoder)));
+    client.start(0).expect("start should succeed");
+    let confirm = GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(&v12_sets()[0]));
+
+    client
+        .process(0, &encode_for_process(&confirm))
+        .expect("an unadvertised version is ignored");
+
+    assert!(client.is_active());
+    assert_eq!(client.negotiated_capabilities(), None);
+}
+
+// oracle: mutant the advertised versions surviving a protocol reset, whose advertise carries no extended set
+#[test]
+fn a_protocol_reset_forgets_the_advertised_extended_versions() {
+    let mut client = GraphicsPipelineClient::new(Box::new(TestHandler::new()), Some(Box::new(YuvH264Decoder)))
+        .with_extended_capabilities(v12_sets());
+    client.start(0).expect("start should succeed");
+    client.process(0, &encode_for_process(&v107_confirm())).unwrap();
+    assert!(client.request_protocol_reset().is_some());
+    client.process(0, &encode_for_process(&v107_confirm())).unwrap();
+    let confirm = GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(&v12_sets()[0]));
+
+    client.process(0, &encode_for_process(&confirm)).unwrap();
+
+    assert_eq!(client.negotiated_capabilities(), None);
+}
+
+// oracle: spec MS-RDPEGFX §3.3.5.19 (a confirmed capability set the client does not know is ignored)
+#[test]
+fn client_ignores_a_confirmed_version_past_the_version_12_family() {
+    let mut client = GraphicsPipelineClient::new(Box::new(TestHandler::new()), Some(Box::new(YuvH264Decoder)))
+        .with_extended_capabilities(v12_sets());
+    client.start(0).expect("start should succeed");
+    let confirm = GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu(RawCapabilitySet {
+        version: CapabilityVersion(0x000D_0100),
+        data: vec![0; 4],
+    }));
+
+    client
+        .process(0, &encode_for_process(&confirm))
+        .expect("an unknown version is ignored");
+
+    assert!(client.is_active());
+    assert_eq!(client.negotiated_capabilities(), None);
+}
+
+// oracle: mutant a confirmed set the decoder filter dropped turning on AVC there is no YUV decoder for
+#[test]
+fn client_ignores_a_confirmed_extended_version_the_decoder_filter_dropped() {
+    let mut client = GraphicsPipelineClient::new(Box::new(TestHandler::new()), Some(Box::new(MockH264Decoder)))
+        .with_extended_capabilities(v12_sets());
+    client.start(0).expect("start should succeed");
+    let confirm = GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(&v12_sets()[0]));
+
+    client.process(0, &encode_for_process(&confirm)).unwrap();
+
+    assert_eq!(client.negotiated_capabilities(), None);
+    assert!(!client.codec_capabilities().avc420);
 }
 
 // oracle: spec MS-RDPEGFX §2.2.3.3

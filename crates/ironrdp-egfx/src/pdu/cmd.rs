@@ -204,7 +204,7 @@ impl<'de> Decode<'de> for GfxPdu {
         let pdu_length = src.read_u32();
 
         #[expect(clippy::unwrap_used, reason = "FIXED_PART_SIZE is a small constant")]
-        let _payload_length = pdu_length
+        let payload_length = pdu_length
             .checked_sub(Self::FIXED_PART_SIZE.try_into().unwrap())
             .ok_or_else(|| invalid_field_err!("Length", "GFX PDU length is too small", in: src))?;
 
@@ -278,7 +278,10 @@ impl<'de> Decode<'de> for GfxPdu {
                 Ok(GfxPdu::CacheImportReply(pdu))
             }
             RDPGFX_CMDID_CAPSADVERTISE => {
-                let pdu = CapabilitiesAdvertisePdu::decode(src)?;
+                // Extended capability sets run to the end of the PDU, so the body ends where `pduLength` says.
+                let payload_length = cast_length!("Length", payload_length, in: src)?;
+                ensure_size!(in: src, size: payload_length);
+                let pdu = CapabilitiesAdvertisePdu::decode(&mut ReadCursor::new(src.read_slice(payload_length)))?;
                 Ok(GfxPdu::CapabilitiesAdvertise(pdu))
             }
             RDPGFX_CMDID_CAPSCONFIRM => {
@@ -1450,19 +1453,36 @@ impl<'a> Decode<'a> for CacheEntryMetadata {
 
 /// 2.2.2.18 RDPGFX_CAPS_ADVERTISE_PDU
 ///
+/// The first field holds the capability sets that `capsSetCount` counts.
+/// The second holds the extended capability sets that Windows App sends after them, up to the end of the PDU, which
+/// `capsSetCount` does not count and [MS-RDPEGFX] does not describe; see [Extended capability sets].
+/// A server that reads only the counted sets ignores them.
+///
+/// Decoded on its own, the PDU takes every byte after the counted sets as extended sets.
+/// [`GfxPdu`] bounds it by the header's `pduLength` first.
+///
 /// [2.2.2.18]: <https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/9cc3cf56-148d-44bf-9dea-5f5e6970c00f>
+/// [MS-RDPEGFX]: <https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0>
+/// [Extended capability sets]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-egfx/PROTOCOL.md#extended-capability-sets
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CapabilitiesAdvertisePdu(pub Vec<RawCapabilitySet>);
+pub struct CapabilitiesAdvertisePdu(pub Vec<RawCapabilitySet>, pub Vec<RawCapabilitySet>);
 
 impl CapabilitiesAdvertisePdu {
     const NAME: &'static str = "CapabilitiesAdvertisePdu";
 
     const FIXED_PART_SIZE: usize  = 2 /* Count */;
 
-    /// Build the PDU from a list of typed capability sets.
+    /// Build the PDU from a list of typed capability sets, with no extended capability set.
     pub fn from_typed(caps: &[CapabilitySet]) -> Self {
-        Self(caps.iter().map(RawCapabilitySet::from).collect())
+        Self(caps.iter().map(RawCapabilitySet::from).collect(), Vec::new())
+    }
+
+    /// Append `caps` as extended capability sets, after the counted ones.
+    #[must_use]
+    pub fn with_extended(mut self, caps: &[CapabilitySet]) -> Self {
+        self.1.extend(caps.iter().map(RawCapabilitySet::from));
+        self
     }
 }
 
@@ -1472,7 +1492,7 @@ impl Encode for CapabilitiesAdvertisePdu {
 
         dst.write_u16(cast_length!("Count", self.0.len(), in: dst)?);
 
-        for capability_set in self.0.iter() {
+        for capability_set in self.0.iter().chain(&self.1) {
             capability_set.encode(dst)?;
         }
 
@@ -1484,7 +1504,7 @@ impl Encode for CapabilitiesAdvertisePdu {
     }
 
     fn size(&self) -> usize {
-        Self::FIXED_PART_SIZE + self.0.iter().map(|c| c.size()).sum::<usize>()
+        Self::FIXED_PART_SIZE + self.0.iter().chain(&self.1).map(|c| c.size()).sum::<usize>()
     }
 }
 
@@ -1500,7 +1520,12 @@ impl<'a> Decode<'a> for CapabilitiesAdvertisePdu {
             .take(capabilities_count)
             .collect::<Result<_, _>>()?;
 
-        Ok(Self(capabilities))
+        let mut extended = Vec::new();
+        while !src.is_empty() {
+            extended.push(RawCapabilitySet::decode(src)?);
+        }
+
+        Ok(Self(capabilities, extended))
     }
 }
 
@@ -1648,11 +1673,33 @@ impl RawCapabilitySet {
                     flags: CapabilitiesV107Flags::from_bits_retain(cur.read_u32()),
                 }
             }
+            CapabilityVersion::V12_1 => {
+                let (global_context, local_context) = read_encoder_contexts(&mut cur)?;
+                CapabilitySet::V12_1 {
+                    global_context,
+                    local_context,
+                }
+            }
+            CapabilityVersion::V12_2 => {
+                let (global_context, local_context) = read_encoder_contexts(&mut cur)?;
+                CapabilitySet::V12_2 {
+                    global_context,
+                    local_context,
+                }
+            }
             _ => return Ok(None),
         };
 
         Ok(Some(cap))
     }
+}
+
+/// Reads the encoder global and local contexts that open the data of versions 12.1 and 12.2.
+fn read_encoder_contexts(src: &mut ReadCursor<'_>) -> DecodeResult<(Guid, Guid)> {
+    ensure_size!(in: src, size: CapabilitySet::ENCODER_CONTEXTS_SIZE);
+    let global_context = Guid(src.read_array());
+    let local_context = Guid(src.read_array());
+    Ok((global_context, local_context))
 }
 
 impl Encode for RawCapabilitySet {
@@ -1705,20 +1752,64 @@ impl<'de> Decode<'de> for RawCapabilitySet {
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CapabilitySet {
-    V8 { flags: CapabilitiesV8Flags },
-    V8_1 { flags: CapabilitiesV81Flags },
-    V10 { flags: CapabilitiesV10Flags },
+    V8 {
+        flags: CapabilitiesV8Flags,
+    },
+    V8_1 {
+        flags: CapabilitiesV81Flags,
+    },
+    V10 {
+        flags: CapabilitiesV10Flags,
+    },
     V10_1,
-    V10_2 { flags: CapabilitiesV10Flags },
-    V10_3 { flags: CapabilitiesV103Flags },
-    V10_4 { flags: CapabilitiesV104Flags },
-    V10_5 { flags: CapabilitiesV104Flags },
-    V10_6 { flags: CapabilitiesV104Flags },
-    V10_6Err { flags: CapabilitiesV104Flags },
-    V10_7 { flags: CapabilitiesV107Flags },
+    V10_2 {
+        flags: CapabilitiesV10Flags,
+    },
+    V10_3 {
+        flags: CapabilitiesV103Flags,
+    },
+    V10_4 {
+        flags: CapabilitiesV104Flags,
+    },
+    V10_5 {
+        flags: CapabilitiesV104Flags,
+    },
+    V10_6 {
+        flags: CapabilitiesV104Flags,
+    },
+    V10_6Err {
+        flags: CapabilitiesV104Flags,
+    },
+    V10_7 {
+        flags: CapabilitiesV107Flags,
+    },
+    /// Version 12.1, which [MS-RDPEGFX] does not describe.
+    ///
+    /// Windows App sends it as an extended capability set; see [Extended capability sets].
+    /// The data is the two encoder contexts and nothing else.
+    ///
+    /// [MS-RDPEGFX]: <https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0>
+    /// [Extended capability sets]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-egfx/PROTOCOL.md#extended-capability-sets
+    V12_1 {
+        /// The encoder global context (`EncoderGlobalContext`).
+        global_context: Guid,
+        /// The encoder local context (`EncoderLocalContext`).
+        local_context: Guid,
+    },
+    /// Version 12.2, laid out like [`Self::V12_1`].
+    ///
+    /// What the server does differently for it is not known; Windows App handles both confirmations the same way.
+    V12_2 {
+        /// The encoder global context (`EncoderGlobalContext`).
+        global_context: Guid,
+        /// The encoder local context (`EncoderLocalContext`).
+        local_context: Guid,
+    },
 }
 
 impl CapabilitySet {
+    const ENCODER_CONTEXTS_SIZE: usize = 16 /* EncoderGlobalContext */ + 16 /* EncoderLocalContext */;
+
     /// Wire `version` field corresponding to this typed variant.
     pub fn version(&self) -> CapabilityVersion {
         match self {
@@ -1733,12 +1824,15 @@ impl CapabilitySet {
             CapabilitySet::V10_6 { .. } => CapabilityVersion::V10_6,
             CapabilitySet::V10_6Err { .. } => CapabilityVersion::V10_6_ERR,
             CapabilitySet::V10_7 { .. } => CapabilityVersion::V10_7,
+            CapabilitySet::V12_1 { .. } => CapabilityVersion::V12_1,
+            CapabilitySet::V12_2 { .. } => CapabilityVersion::V12_2,
         }
     }
 
     /// Size of the body bytes (no version/length header).
     fn body_size(&self) -> usize {
         match self {
+            CapabilitySet::V12_1 { .. } | CapabilitySet::V12_2 { .. } => Self::ENCODER_CONTEXTS_SIZE,
             CapabilitySet::V10_1 => 16,
             CapabilitySet::V8 { .. }
             | CapabilitySet::V8_1 { .. }
@@ -1768,8 +1862,36 @@ impl CapabilitySet {
             CapabilitySet::V10_6 { flags } => dst.write_u32(flags.bits()),
             CapabilitySet::V10_6Err { flags } => dst.write_u32(flags.bits()),
             CapabilitySet::V10_7 { flags } => dst.write_u32(flags.bits()),
+            CapabilitySet::V12_1 {
+                global_context,
+                local_context,
+            }
+            | CapabilitySet::V12_2 {
+                global_context,
+                local_context,
+            } => {
+                dst.write_array(global_context.0);
+                dst.write_array(local_context.0);
+            }
         }
         Ok(())
+    }
+}
+
+/// A GUID in the layout of the Windows `GUID` structure: `Data1`, `Data2`, and `Data3` little-endian, then the eight
+/// bytes of `Data4`.
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Guid(pub [u8; 16]);
+
+impl Guid {
+    /// Lays out the GUID written `{data1-data2-data3-data4[0..2]-data4[2..8]}`.
+    pub const fn from_fields(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> Self {
+        let [a0, a1, a2, a3] = data1.to_le_bytes();
+        let [b0, b1] = data2.to_le_bytes();
+        let [c0, c1] = data3.to_le_bytes();
+        let [d0, d1, d2, d3, d4, d5, d6, d7] = data4;
+        Self([a0, a1, a2, a3, b0, b1, c0, c1, d0, d1, d2, d3, d4, d5, d6, d7])
     }
 }
 
@@ -1803,10 +1925,18 @@ impl CapabilityVersion {
     pub const V10_6: Self = Self(0xa_0600); // [MS-RDPEGFX-errata]
     pub const V10_6_ERR: Self = Self(0xa_0601); // defined similar to FreeRDP to maintain best compatibility
     pub const V10_7: Self = Self(0xa_0701);
+    /// Version 12.1, sent by Windows App as an extended capability set.
+    pub const V12_1: Self = Self(0xc_0100);
+    /// Version 12.2, sent by Windows App as an extended capability set.
+    pub const V12_2: Self = Self(0xc_0200);
+    /// Version 12.3, the display protection set Windows App adds after 12.1 and 12.2.
+    ///
+    /// No [`CapabilitySet`] variant decodes it; see [Extended capability sets].
+    ///
+    /// [Extended capability sets]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-egfx/PROTOCOL.md#extended-capability-sets
+    pub const V12_3: Self = Self(0xc_0301);
 
-    /// Returns `true` if this version matches one of the constants defined on
-    /// `CapabilityVersion`, i.e. one this build knows how to decode into a
-    /// dedicated `CapabilitySet` variant.
+    /// Returns `true` if this build decodes this version into a dedicated `CapabilitySet` variant.
     #[must_use]
     pub fn is_known(self) -> bool {
         matches!(
@@ -1822,6 +1952,8 @@ impl CapabilityVersion {
                 | Self::V10_6
                 | Self::V10_6_ERR
                 | Self::V10_7
+                | Self::V12_1
+                | Self::V12_2
         )
     }
 }

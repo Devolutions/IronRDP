@@ -354,6 +354,8 @@ fn bitmap_cache_capacity(caps: &CapabilitySet) -> (u16, u64) {
         | CapabilitySet::V10_6 { flags }
         | CapabilitySet::V10_6Err { flags } => flags.contains(CapabilitiesV104Flags::SMALL_CACHE),
         CapabilitySet::V10_7 { flags } => flags.contains(CapabilitiesV107Flags::SMALL_CACHE),
+        // No document describes the cache of these versions, so the server assumes the small one.
+        CapabilitySet::V12_1 { .. } | CapabilitySet::V12_2 { .. } => true,
     };
 
     let (slots, bytes) = if small {
@@ -1086,6 +1088,18 @@ impl CodecCapabilities {
                 thin_client: flags.contains(CapabilitiesV107Flags::AVC_THIN_CLIENT),
                 remotefx_progressive: true,
             },
+            // Windows App turns AVC on once a server confirms one of these versions (see "Confirmation" in
+            // crates/ironrdp-egfx/PROTOCOL.md), which lets the server send AVC but does not require it, and reads no
+            // other codec or cache flag from the set. The server therefore takes the choices that ask nothing of the
+            // client: no AVC, no progressive RemoteFX, and the small cache.
+            CapabilitySet::V12_1 { .. } | CapabilitySet::V12_2 { .. } => Self {
+                avc420: false,
+                avc444: false,
+                avc420_in_mixed_frames: false,
+                small_cache: true,
+                thin_client: false,
+                remotefx_progressive: false,
+            },
         }
     }
 }
@@ -1093,6 +1107,8 @@ impl CodecCapabilities {
 /// Priority order for capability negotiation (highest to lowest)
 fn capability_priority(cap: &CapabilitySet) -> u32 {
     match cap {
+        // This server does not implement them, so it picks them only when nothing else matches.
+        CapabilitySet::V12_1 { .. } | CapabilitySet::V12_2 { .. } => 0,
         CapabilitySet::V10_7 { .. } => 12,
         CapabilitySet::V10_6Err { .. } => 11,
         CapabilitySet::V10_6 { .. } => 10,
@@ -1270,6 +1286,8 @@ fn retain_client_constraints(mut capabilities: CapabilitySet) -> CapabilitySet {
                 | CapabilitiesV107Flags::AVC_THIN_CLIENT
                 | CapabilitiesV107Flags::SCALEDMAP_DISABLE;
         }
+        // These versions carry encoder contexts rather than flags.
+        CapabilitySet::V12_1 { .. } | CapabilitySet::V12_2 { .. } => {}
     }
 
     capabilities
