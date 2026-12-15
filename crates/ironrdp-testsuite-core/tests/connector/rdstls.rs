@@ -244,7 +244,7 @@ fn client_info_carries_the_encrypted_password_as_the_cookie() {
     let data = decode::<X224<SendDataRequest<'_>>>(output.filled()).unwrap().0;
     let client_info = decode::<ClientInfoPdu>(data.user_data.as_ref()).unwrap().client_info;
     assert_eq!(
-        client_info.password_cookie.map(|cookie| cookie.0),
+        client_info.password_cookie.map(|cookie| cookie.0.clone()),
         Some(ENCRYPTED_PASSWORD.to_vec())
     );
 }

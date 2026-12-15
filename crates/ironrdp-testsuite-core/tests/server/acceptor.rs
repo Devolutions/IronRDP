@@ -1544,7 +1544,7 @@ fn a_cookie_attempt_keeps_its_credentials_until_the_server_takes_them() {
     assert_eq!(
         acceptor
             .take_received_credentials()
-            .map(|received| received.credentials.username),
+            .map(|received| received.credentials.username.clone()),
         Some(username)
     );
     // oracle: mutant take_received_credentials leaving the credentials in the acceptor
