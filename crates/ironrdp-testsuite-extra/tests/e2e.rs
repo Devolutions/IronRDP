@@ -2742,7 +2742,7 @@ async fn locally_closed_client_does_not_invoke_server_error_info_handler() {
         metadata_tx.send(info).expect("record server error info");
     }));
     client.input_sender().request_close();
-    client.run().await;
+    Box::pin(client.run()).await;
     assert!(matches!(
         output_rx.recv().await,
         Some(RdpOutputEvent::Terminated(Ok(
