@@ -154,7 +154,7 @@ unsafe extern "system" fn close_cancelled_dialog(code: i32, wparam: WPARAM, lpar
 ///
 /// Synchronous calls run on the caller's thread. Dialogs run on their own threads, owned by the foreground window when
 /// it belongs to this process, because the server's window handle means nothing on the client.
-/// A synchronous DOC_PROPERTIES_REQ never prompts and FunctionId 0x108 is not implemented: both would hold the session
+/// A synchronous DOC_PROPERTIES_REQ never prompts and FunctionId 0x108 is not implemented: both would hold the channel
 /// until the user closes a dialog, and the server opens its dialogs with the asynchronous requests.
 pub struct WindowsPrinterDriverHandler {
     printers: EasyPrintPrinters,

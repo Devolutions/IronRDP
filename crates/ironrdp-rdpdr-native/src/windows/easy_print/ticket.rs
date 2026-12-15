@@ -27,11 +27,11 @@ use super::{
 const E_NOT_BOUND: u32 = 0x8007_0006;
 
 /// How long a call waits for the driver before it fails.
-// UNTESTED: a driver call that hangs fails after this long and leaves the session running; no test has such a driver.
 ///
-/// The server gives up on a reply after 60 seconds ([MS-RDPEXPS 3.1.2]), and the session waits for the call.
+/// The server gives up on a reply after 60 seconds ([MS-RDPEXPS 3.1.2]), and the caller waits for the call.
 ///
 /// [MS-RDPEXPS 3.1.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
+// UNTESTED: a driver call that hangs fails after this long; no test has such a driver.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 type Job = Box<dyn FnOnce(&mut TicketState) + Send>;

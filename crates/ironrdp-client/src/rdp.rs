@@ -772,18 +772,19 @@ pub enum RdpInputEvent {
     /// A redirected camera was attached or removed.
     #[cfg(all(windows, feature = "camera"))]
     Camera(Box<crate::camera::CameraHotplug>),
-    /// The user closed a printer driver properties dialog that an Easy Print `XPSRD` channel opened.
+    /// An Easy Print channel's processor, which runs on its own thread, has messages to send on its channel.
     #[cfg(all(windows, feature = "easy-print"))]
-    EasyPrintDialogClosed {
+    EasyPrintMessages {
         channel_id: u32,
-        /// Tells the processor that opened the dialog from a later one on a channel with the same ID.
+        /// Tells the processor that produced the messages from a later one on a channel with the same ID.
         token: u64,
-        outcome: ironrdp_rdpdr_native::easy_print::PropertiesDialogOutcome,
+        batch: DvcMessageBatch,
     },
-    /// An Easy Print channel's processor met a protocol violation, so the channel is to be closed.
+    /// An Easy Print channel failed, so it is to be closed.
     #[cfg(all(windows, feature = "easy-print"))]
     EasyPrintChannelFailed {
         channel_id: u32,
+        token: u64,
     },
     /// Requests a RemoteApp launch over the RAIL static channel.
     RailExecute(ExecutePdu),
@@ -5667,17 +5668,17 @@ async fn active_session(
                         None => ActiveSessionIteration::outputs(Vec::new()),
                     },
                     #[cfg(all(windows, feature = "easy-print"))]
-                    RdpInputEvent::EasyPrintDialogClosed {
+                    RdpInputEvent::EasyPrintMessages {
                         channel_id,
                         token,
-                        outcome,
-                    } => match crate::easy_print::process_dialog_closed(&mut active_stage, channel_id, token, outcome) {
+                        batch,
+                    } => match crate::easy_print::accept_messages(&mut active_stage, channel_id, token, batch) {
                         Some(batch) => ActiveSessionIteration::dvc(batch),
                         None => ActiveSessionIteration::outputs(Vec::new()),
                     },
                     #[cfg(all(windows, feature = "easy-print"))]
-                    RdpInputEvent::EasyPrintChannelFailed { channel_id } => {
-                        match crate::easy_print::close_failed_channel(&mut active_stage, channel_id) {
+                    RdpInputEvent::EasyPrintChannelFailed { channel_id, token } => {
+                        match crate::easy_print::close_failed_channel(&mut active_stage, channel_id, token) {
                             Some((batch, None)) => ActiveSessionIteration::dvc(batch),
                             Some((batch, Some(tunnel))) => ActiveSessionIteration::tunnel(tunnel, (batch, Vec::new())),
                             None => ActiveSessionIteration::outputs(Vec::new()),
