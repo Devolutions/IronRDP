@@ -83,7 +83,7 @@ use crate::cache::{
     CACHE_BYTES, CACHE_SLOTS, MAX_CACHE_IMPORT_ENTRIES, MAX_CACHE_IMPORT_ENTRY_BYTES, PersistentCacheStore,
     SMALL_CACHE_BYTES, SMALL_CACHE_SLOTS,
 };
-use crate::compositor::{Compositor, OutputUpdate};
+use crate::compositor::{Compositor, OutputUpdate, OutputView};
 use crate::decode::{
     DecodeStatus, DecodedFrame, DecodedPicture, DecoderError, DecoderFactory, DecoderResult, H264Decoder, Yuv420Frame,
 };
@@ -764,6 +764,13 @@ impl GraphicsPipelineClient {
     #[must_use]
     pub fn drain_output(&mut self) -> Vec<OutputUpdate> {
         self.compositor.drain_output()
+    }
+
+    /// Drain completed desktop updates in paint order, borrowing unscaled
+    /// surface pixels when possible. Each view describes its own row stride.
+    /// Dropping the iterator discards all remaining updates.
+    pub fn drain_output_views(&mut self) -> impl Iterator<Item = OutputView<'_>> {
+        self.compositor.drain_output_views()
     }
 
     /// Take the RemoteApp window regions that changed in completed frames.

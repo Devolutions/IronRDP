@@ -361,6 +361,49 @@ fn composite_graphics_pipeline_follows_a_reset_then_paints_the_frame() {
 
     let again = composite_graphics_pipeline(&mut gfx, &mut image).expect("composite again");
     assert!(!again.reset && again.region.is_none(), "drained output came back");
+
+    // oracle: reference redraw a three-by-three square by hand in the previous image.
+    // Mapping the surface dirtied the whole first frame. This frame has
+    // padding between rows and no padding after the final pixel.
+    let mut expected = image.data().to_vec();
+    for y in 29..32 {
+        let start = (y * 64 + 61) * 4;
+        expected[start..start + 12].copy_from_slice(&[0xa1, 0xb2, 0xc3, 0xff].repeat(3));
+    }
+    for pdu in [
+        GfxPdu::StartFrame(StartFramePdu {
+            timestamp: Timestamp {
+                milliseconds: 25,
+                seconds: 0,
+                minutes: 0,
+                hours: 0,
+            },
+            frame_id: 2,
+        }),
+        GfxPdu::SolidFill(SolidFillPdu {
+            surface_id: 1,
+            fill_pixel: Color {
+                b: 0xc3,
+                g: 0xb2,
+                r: 0xa1,
+                xa: 0xff,
+            },
+            rectangles: vec![ExclusiveRectangle {
+                left: 61,
+                top: 29,
+                right: 64,
+                bottom: 32,
+            }],
+        }),
+        GfxPdu::EndFrame(EndFramePdu { frame_id: 2 }),
+    ] {
+        gfx.process(0, &wrap_uncompressed(&encode_vec(&pdu).expect("encode PDU")))
+            .expect("process second frame");
+    }
+    let painted = composite_graphics_pipeline(&mut gfx, &mut image).expect("composite partial frame");
+    let region = painted.region.expect("second frame has damage");
+    assert_eq!((region.left, region.top, region.right, region.bottom), (61, 29, 63, 31));
+    assert_eq!(image.data(), expected);
 }
 
 /// `ActiveStage` composites a registered pipeline through
