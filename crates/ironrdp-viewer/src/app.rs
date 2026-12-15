@@ -381,6 +381,19 @@ impl RpcApp {
         let Some(size) = self.last_size else {
             return;
         };
+        // A minimized window has no client area.
+        // The session keeps its size rather than shrinking to the smallest monitor the layout allows,
+        // and the restored window's Resized event sends its size.
+        //
+        // UNTESTED: no automated test checks that minimizing sends no layout, so the server keeps its
+        // desktop size instead of shrinking it to 200x200 and squeezing the windows on it.
+        // It was checked by hand against a running server, since only a live winit window reports the
+        // empty client area.
+        // When changing this, check that minimizing logs no server resize, restoring resends the
+        // window's size, and dragging the window to a new size still resizes the session.
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
         let Some((window, _)) = self.window.as_mut() else {
             return;
         };
