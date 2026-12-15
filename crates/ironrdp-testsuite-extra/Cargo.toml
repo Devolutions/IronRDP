@@ -56,7 +56,7 @@ ironrdp-rdpeai.path = "../ironrdp-rdpeai"
 ironrdp-rdpeci.path = "../ironrdp-rdpeci"
 ironrdp-rdpemt = { path = "../ironrdp-rdpemt", features = ["std"] }
 ironrdp-rdpeudp = { path = "../ironrdp-rdpeudp", features = ["std"] }
-ironrdp-rdpeudp-tokio.path = "../ironrdp-rdpeudp-tokio"
+ironrdp-rdpeudp-tokio = { path = "../ironrdp-rdpeudp-tokio", features = ["__test"] }
 ironrdp-rdpeusb.path = "../ironrdp-rdpeusb"
 ironrdp-rdpet.path = "../ironrdp-rdpet"
 ironrdp-rdpsnd.path = "../ironrdp-rdpsnd"

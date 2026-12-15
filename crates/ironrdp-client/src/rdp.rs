@@ -5251,10 +5251,8 @@ async fn active_session(
                     "reliable UDP tunnel closed"
                 )));
             }
-            // UNTESTED: the queue test covers the policy in isolation. Both TCP and UDP
-            // reads must honor it so a stream of frames cannot repeatedly overtake
-            // queued input. Check both transports under load, including graceful close.
-            // Close signals, timers, audio and channel responses stay eligible.
+            // Only gate fresh reads. Close signals, timers, audio and channel responses stay eligible.
+            // An idle select has already checked its guards when new input arrives.
             let defer_read = !graceful_shutdown_sent && input_priority.defer_read(input_event_receiver);
             tokio::select! {
                 _ = close_receiver.changed() => {
@@ -6921,6 +6919,51 @@ fn process_clipboard_message(
         Some(svc_messages) => route.encode(active_stage, svc_messages),
         None => Ok(None),
     }
+}
+
+/// Run the active loop on already-connected in-memory transports.
+#[cfg(all(feature = "__test", feature = "udp"))]
+#[doc(hidden)]
+pub async fn __test_active_session(
+    connection: ConnectionResult,
+    tcp: tokio::io::DuplexStream,
+    udp: ironrdp_rdpeudp_tokio::UdpTransport,
+    mut input: mpsc::Receiver<RdpInputEvent>,
+    mut channel: mpsc::UnboundedReceiver<RdpInputEvent>,
+    mut close: watch::Receiver<bool>,
+) -> SessionResult<bool> {
+    let (output, _events) = crate::output_channel::output_channel(8);
+    let (_graceful, mut graceful) = watch::channel(false);
+    let tunnel = UdpTunnel {
+        transport: Some(udp),
+        ..Default::default()
+    };
+    Box::pin(active_session(
+        UpgradedFramed::new(Box::new(tcp)),
+        connection,
+        tunnel,
+        None,
+        &output,
+        false,
+        &mut input,
+        &mut channel,
+        &mut close,
+        &mut graceful,
+        Some(Duration::from_millis(5)),
+        None,
+        &mut None,
+        &mut 0,
+        &SessionStatus::default(),
+        #[cfg(feature = "telemetry")]
+        Instant::now(),
+    ))
+    .await
+    .map(|exit| {
+        matches!(
+            exit,
+            RdpControlFlow::TerminatedGracefully(GracefulDisconnectReason::UserInitiated)
+        )
+    })
 }
 
 #[cfg(feature = "__test")]
