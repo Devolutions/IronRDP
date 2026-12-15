@@ -6298,11 +6298,14 @@ impl RdpServer {
         // which per MS-RDPBCGR 2.2.7.2.7 leaves the pointer size ceiling at 32x32 (the
         // base Color/New Pointer Update limit with no large-pointer flags set).
         let mut large_pointer_flags = LargePointerSupportFlags::empty();
+        let mut omit_bitmap_compression_header = false;
         let max_request_size = client_max_request_size(self.opts.max_request_size, &result.capabilities);
         let reactivation = result.reactivation;
         for c in result.capabilities {
             match c {
                 CapabilitySet::General(c) => {
+                    omit_bitmap_compression_header =
+                        c.extra_flags.contains(GeneralExtraFlags::NO_BITMAP_COMPRESSION_HDR);
                     let fastpath = c.extra_flags.contains(GeneralExtraFlags::FASTPATH_OUTPUT_SUPPORTED);
                     if !fastpath {
                         return Err(ServerError::unsupported("Fastpath output"));
@@ -6418,7 +6421,7 @@ impl RdpServer {
         }
 
         let desktop_size = self.display.lock().await.size().await;
-        let encoder = UpdateEncoder::new(
+        let mut encoder = UpdateEncoder::new(
             desktop_size,
             surface_flags,
             update_codecs,
@@ -6427,6 +6430,9 @@ impl RdpServer {
             color_pointer_cache_size,
             large_pointer_flags,
         )?;
+        if omit_bitmap_compression_header {
+            encoder.omit_bitmap_compression_header();
+        }
         conn.display.pointer_cache_size = pointer_cache_size;
         conn.display.color_pointer_cache_size = color_pointer_cache_size;
 

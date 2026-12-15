@@ -1010,6 +1010,60 @@ fn rewrite_heartbeat_capability(buf: &[u8]) -> Option<Vec<u8>> {
     Some(replacement)
 }
 
+// The IronRDP client sets NO_BITMAP_COMPRESSION_HDR in its General Capability Set.
+// oracle: spec MS-RDPBCGR §2.2.7.1.1 and §2.2.9.1.1.3.1.2.2 (bitmapComprHdr is absent when the flag is set)
+// oracle: mutant RdpServer not telling its encoder what the client's General Capability Set says
+#[tokio::test]
+async fn a_client_that_takes_bitmaps_without_the_compression_header_gets_them_without_it() {
+    client_server(
+        default_client_config(),
+        |mut stage, _, mut framed, display_tx| async move {
+            // Small enough to arrive as one fast-path update.
+            display_tx
+                .send(DisplayUpdate::Bitmap(incompressible_frame(32, 32)))
+                .unwrap();
+
+            let mut image = DecodedImage::new(PixelFormat::RgbA32, DESKTOP_WIDTH, DESKTOP_HEIGHT);
+            loop {
+                let (action, payload) = tokio::time::timeout(Duration::from_secs(10), framed.read_pdu())
+                    .await
+                    .expect("the bitmap update arrives")
+                    .expect("valid PDU");
+                for output in stage
+                    .process(&mut image, action, &payload, None)
+                    .expect("stage process")
+                {
+                    if let ActiveStageOutput::ResponseFrame(frame) = output {
+                        framed.write_all(&frame).await.expect("write frame");
+                    }
+                }
+                if action != pdu::Action::FastPath {
+                    continue;
+                }
+                let mut cursor = ReadCursor::new(&payload);
+                let _: FastPathHeader = decode_cursor(&mut cursor).expect("fast-path header");
+                let update: FastPathUpdatePdu<'_> = decode_cursor(&mut cursor).expect("fast-path update");
+                if update.update_code != UpdateCode::Bitmap {
+                    continue;
+                }
+                assert_eq!(update.fragmentation, Fragmentation::Single);
+                assert!(update.compression_flags.is_none());
+                let bitmaps: BitmapUpdateData<'_> = decode(update.data).expect("bitmap update data");
+                for bitmap in &bitmaps.rectangles {
+                    assert_eq!(
+                        bitmap.compression_flags,
+                        Compression::BITMAP_COMPRESSION | Compression::NO_BITMAP_COMPRESSION_HDR
+                    );
+                }
+                break;
+            }
+
+            (stage, framed)
+        },
+    )
+    .await;
+}
+
 /// A frame of pixels with no runs or repeats for an encoder to exploit.
 fn incompressible_frame(width: u16, height: u16) -> server::BitmapUpdate {
     let len = usize::from(width) * usize::from(height) * 4;

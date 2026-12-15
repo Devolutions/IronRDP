@@ -321,6 +321,15 @@ impl UpdateEncoder {
         self.framebuffer = None;
     }
 
+    /// Sends bitmap updates without their Compressed Data Header, for a client whose General Capability Set has
+    /// `NO_BITMAP_COMPRESSION_HDR` (MS-RDPBCGR 2.2.7.1.1).
+    #[cfg_attr(any(feature = "__test", feature = "__bench"), visibility::make(pub))]
+    pub(crate) fn omit_bitmap_compression_header(&mut self) {
+        if let Some(BitmapUpdater::Bitmap(handler)) = self.bitmap_updater.as_mut() {
+            handler.bitmap.omit_compression_header();
+        }
+    }
+
     pub(crate) fn set_desktop_size(&mut self, size: DesktopSize) {
         self.desktop_size = size;
         self.bitmap_updater
