@@ -629,14 +629,16 @@ fn large_but_reasonable_dimensions_accepted() {
     assert_eq!(&result[..4], &[0x42, 0x42, 0x42, 0xFF]);
 }
 
-// oracle: spec MS-RDPEGFX §2.2.4.1.1.2.1.1.3. The miss inserts a short
-// and a full V-bar. Clipping its destination does not remove the miss.
+// oracle: mutant skipping cache insertion when the destination is clipped.
+// Both subsequent hits reference the first miss, at index zero.
 #[test]
 fn clipped_column_can_be_reused_from_both_caches() {
     let mut decoder = ClearCodecDecoder::new();
-    let miss = make_one_band_stream(&[], [1, 2, 3], &[1, 2, 4, 5, 6]);
-    // Column 1 falls outside a one-pixel wide destination.
-    assert_eq!(decoder.decode(&miss, 1, 4).unwrap(), [0; 16]);
+    let residual = make_solid_residual(10, 11, 12, 4);
+    let miss = make_one_band_stream(&residual, [1, 2, 3], &[1, 2, 4, 5, 6]);
+    // Column 1 falls outside a one-pixel wide destination, so all four
+    // residual pixels in column zero must survive the miss.
+    assert_eq!(decoder.decode(&miss, 1, 4).unwrap(), [10, 11, 12, 255].repeat(4));
 
     let full = make_one_band_stream(&[], [7, 8, 9], &[0, 0x80]);
     let pixels = decoder.decode(&full, 2, 4).unwrap();
@@ -650,8 +652,8 @@ fn clipped_column_can_be_reused_from_both_caches() {
     assert_eq!(bgr_at(&pixels, 2, 1, 2), [4, 5, 6]);
 }
 
-// oracle: spec MS-RDPEGFX §2.2.4.1.1.2.1. The band ends at yEnd, inclusive.
-// Pixels below it must retain the residual color.
+// oracle: mutant copying the entire cached column beyond this band's last row.
+// Rows two and three below the two-row band must retain the residual color.
 #[test]
 fn full_column_hit_stops_at_the_current_band_bottom() {
     let mut decoder = ClearCodecDecoder::new();
@@ -662,8 +664,18 @@ fn full_column_hit_stops_at_the_current_band_bottom() {
     let pixels = decoder.decode(&hit, 2, 4).unwrap();
     assert_eq!(bgr_at(&pixels, 2, 1, 1), [1, 2, 3]);
     assert_eq!(bgr_at(&pixels, 2, 1, 2), [7, 8, 9]);
+    assert_eq!(bgr_at(&pixels, 2, 1, 3), [7, 8, 9]);
+}
 
-    // oracle: mutant truncating the cache entry when a shorter band hits it.
+// oracle: mutant truncating the cache entry when a shorter band hits it.
+#[test]
+fn a_shorter_hit_preserves_the_cached_tail_for_a_later_full_height_hit() {
+    let mut decoder = ClearCodecDecoder::new();
+    let miss = make_one_band_stream(&[], [1, 2, 3], &[0, 0]);
+    decoder.decode(&miss, 2, 4).unwrap();
+    let residual = make_solid_residual(7, 8, 9, 8);
+    let shorter = make_band_ending_at(1, &residual, [0; 3], &[0, 0x80]);
+    decoder.decode(&shorter, 2, 4).unwrap();
     let full_height = make_one_band_stream(&residual, [0; 3], &[0, 0x80]);
     let pixels = decoder.decode(&full_height, 2, 4).unwrap();
     assert_eq!(bgr_at(&pixels, 2, 1, 2), [1, 2, 3]);

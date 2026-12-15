@@ -6,8 +6,13 @@
 //!
 //! Cache cursors advance linearly and wrap around, implementing LRU eviction
 //! as specified in MS-RDPEGFX 3.3.8.1.
+//!
+//! The decoder reuses each slot's allocation on wrap when the next column fits.
+//! This keeps ordinary short hits from allocating once per column in a warm cache.
 
 use ironrdp_pdu::codecs::clearcodec::{SHORT_VBAR_CACHE_SIZE, VBAR_CACHE_SIZE};
+
+use super::BGR_BYTES;
 
 // VBAR_CACHE_SIZE (32,768) and SHORT_VBAR_CACHE_SIZE (16,384) as u16 for cursor wrapping.
 const VBAR_WRAP: u16 = 32_768;
@@ -99,7 +104,7 @@ impl VBarCache {
     /// across shorter hits and zero-fill any rows beyond the stored column.
     pub(super) fn full_column(&mut self, index: u16, height: u16) -> Option<&[u8]> {
         let pixels = &mut self.vbar_storage.get_mut(usize::from(index))?.as_mut()?.pixels;
-        let bytes = usize::from(height) * 3;
+        let bytes = usize::from(height) * BGR_BYTES;
         if pixels.len() < bytes {
             pixels.resize(bytes, 0);
         }
@@ -122,22 +127,24 @@ impl VBarCache {
         index
     }
 
-    /// Store a validated short reference directly into the next full slot
-    /// and lend it to the compositor until the next cache operation.
+    /// Store a validated short reference directly into the next full slot.
+    ///
+    /// INVARIANT: the returned slice borrows that slot. The compositor
+    /// finishes reading it before the next mutation can reuse the storage.
     pub(super) fn expand_short_column(&mut self, index: u16, y_on: u8, height: u16, background: [u8; 3]) -> &[u8] {
         let short = self.short_vbar_storage.get(usize::from(index)).and_then(Option::as_ref);
         let slot =
             self.vbar_storage[usize::from(self.vbar_cursor)].get_or_insert_with(|| FullVBar { pixels: Vec::new() });
         let pixels = &mut slot.pixels;
-        pixels.resize(usize::from(height) * 3, 0);
-        let start = usize::from(y_on) * 3;
+        pixels.resize(usize::from(height) * BGR_BYTES, 0);
+        let start = usize::from(y_on) * BGR_BYTES;
         let data = short.map_or(&[][..], |bar| bar.pixels.as_slice());
         let end = start + data.len();
-        for pixel in pixels[..start].chunks_exact_mut(3) {
+        for pixel in pixels[..start].chunks_exact_mut(BGR_BYTES) {
             pixel.copy_from_slice(&background);
         }
         pixels[start..end].copy_from_slice(data);
-        for pixel in pixels[end..].chunks_exact_mut(3) {
+        for pixel in pixels[end..].chunks_exact_mut(BGR_BYTES) {
             pixel.copy_from_slice(&background);
         }
         self.vbar_cursor = (self.vbar_cursor + 1) % VBAR_WRAP;
