@@ -333,9 +333,13 @@ impl BitmapStreamDecoder {
 
     /// Append top-down RGBA pixels in one pass over the color planes.
     ///
-    /// Like the RGB24 path, this consumes but discards any encoded alpha plane.
-    /// Each output pixel is opaque.
-    /// EGFX can supply opacity in separate Alpha commands.
+    /// The [RDP 6.0 bitmap stream] can contain an alpha plane. As in
+    /// [`Self::decode_bitmap_stream_to_rgb24`], the decoder reads that plane
+    /// and discards it. The output is opaque. EGFX can supply opacity in a
+    /// separate [Alpha command].
+    ///
+    /// [RDP 6.0 bitmap stream]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi/9b422f69-8e05-4c6d-b6fb-fa02ef75a8f2
+    /// [Alpha command]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/4c14f2a6-a025-476f-aa33-30f1718bd015
     pub fn decode_bitmap_stream_to_rgba32(
         &mut self,
         bitmap_data: &[u8],
@@ -343,9 +347,6 @@ impl BitmapStreamDecoder {
         image_width: usize,
         image_height: usize,
     ) -> Result<(), BitmapDecodeError> {
-        // UNTESTED: Write directly into dst without allocating a full RGB24 copy.
-        // When changing this path, profile a raw 1920 × 1080 decode with dst
-        // preallocated and check for an extra 6,220,800-byte allocation.
         let bitmap = decode::<BitmapStreamPdu<'_>>(bitmap_data)?;
         let decoder = BitmapStreamDecoderImpl::init(bitmap, image_width, image_height)?;
         decoder.decode::<4>(dst, &mut self.planes_buffer)
