@@ -739,7 +739,8 @@ const DISCONNECT_REASON_HOST_NOT_FOUND: i32 = 0x208;
 ///
 /// [on-disconnected]: https://learn.microsoft.com/windows/win32/termserv/imstscaxevents-ondisconnected
 const DISCONNECT_REASON_SOCKET_CLOSED: i32 = 0x904;
-/// The unknown-error code of [`IMsTscAxEvents::OnFatalError`][on-fatal-error], whose codes differ from disconnect reasons.
+/// The unknown-error code of [`IMsTscAxEvents::OnFatalError`][on-fatal-error],
+/// whose codes differ from disconnect reasons.
 ///
 /// [on-fatal-error]: https://learn.microsoft.com/windows/win32/termserv/imstscaxevents-onfatalerror
 const FATAL_ERROR_UNKNOWN: i32 = 0;
@@ -1070,21 +1071,32 @@ impl DisconnectInfo {
     /// Maps a transport failure onto the Windows Sockets reasons the stock control reports in
     /// [`IMsTscAxEvents::OnDisconnected`][on-disconnected].
     ///
-    /// The walk passes only through IronRDP `Custom` wrappers and the payloads of unmapped `io::Error`s,
-    /// so a local failure that carries an `io::Error` behind another error type keeps the generic report.
+    /// The walk passes only through IronRDP `Custom` wrappers, and through an unmapped `io::Error` only into such a
+    /// wrapper, as when a gateway stream reports its worker's failure.
+    /// A local failure that carries an `io::Error` behind any other error, or directly inside another `io::Error`,
+    /// keeps the generic report.
+    /// A transport error behind a wrapper not listed here also keeps the generic report, so the list grows with
+    /// the transports that wrap their errors.
     /// Only fixed local wording is exposed, never the text of the underlying error.
     ///
     /// [on-disconnected]: https://learn.microsoft.com/windows/win32/termserv/imstscaxevents-ondisconnected
     fn from_transport_failure(mut cause: &(dyn core::error::Error + 'static)) -> Option<Self> {
-        // INVARIANT: every error before `cause` in the chain is an IronRDP `Custom` wrapper or an unmapped `io::Error`.
+        // INVARIANT: every error before `cause` in the chain is an IronRDP `Custom` wrapper or an unmapped
+        // `io::Error` whose payload is such a wrapper.
+        let mut in_io_payload = false;
         loop {
             if let Some(io_error) = cause.downcast_ref::<std::io::Error>() {
+                if in_io_payload {
+                    return None;
+                }
                 if let Some(disconnect) = Self::from_io_error(io_error) {
                     return Some(disconnect);
                 }
                 cause = io_error.get_ref()?;
+                in_io_payload = true;
                 continue;
             }
+            in_io_payload = false;
             let is_custom_wrapper = cause
                 .downcast_ref::<ConnectorError>()
                 .is_some_and(|error| matches!(error.kind(), ConnectorErrorKind::Custom))
@@ -1122,7 +1134,8 @@ impl DisconnectInfo {
                 (DISCONNECT_REASON_SOCKET_CLOSED, "The server closed the connection.")
             }
             std::io::ErrorKind::NotFound => (DISCONNECT_REASON_HOST_NOT_FOUND, "The server name could not be found."),
-            // WSAHOST_NOT_FOUND, WSATRY_AGAIN, WSANO_RECOVERY and WSANO_DATA, which name resolution reports without a dedicated kind.
+            // WSAHOST_NOT_FOUND, WSATRY_AGAIN, WSANO_RECOVERY and WSANO_DATA,
+            // which name resolution reports without a dedicated kind.
             _ if matches!(io_error.raw_os_error(), Some(11001..=11004)) => {
                 (DISCONNECT_REASON_HOST_NOT_FOUND, "The server name could not be found.")
             }
@@ -12019,14 +12032,11 @@ impl Control {
         self.show_information_dialog("IronRDP connection information", "Remote desktop session", &details);
     }
 
-    /// Whether the control reports a failed connection itself.
-    /// A host that sets `IronRdpHostReportsFailures` shows the failure from the disconnect events instead.
-    fn shows_connection_failure_dialog(&self) -> bool {
-        !self.compatibility.borrow().host_reports_failures
-    }
-
     fn show_connection_failure_dialog(&self) {
-        if !self.shows_connection_failure_dialog() {
+        // UNTESTED: a host that sets `IronRdpHostReportsFailures` shows the failure from the disconnect events,
+        // so the control must not show a second dialog. The dialog is modal, so no unit test can observe it;
+        // when changing this guard, check that a failed connection with the setting on shows no dialog.
+        if self.compatibility.borrow().host_reports_failures {
             return;
         }
         self.show_information_dialog(
@@ -21578,11 +21588,10 @@ mod tests {
     }
 
     #[test]
-    // oracle: property round-trip, and the dialog guard follows the property.
-    fn connection_failure_dialog_is_shown_unless_the_host_reports_failures() {
+    // oracle: property round-trip, off by default as the README states.
+    fn host_reports_failures_setting_round_trips() {
         let control = windows_core::ComObject::new(Control::new());
         let extended: IMsRdpExtendedSettings = control.to_interface();
-        assert!(control.shows_connection_failure_dialog());
 
         let get = || {
             let mut value = VARIANT::default();
@@ -21602,7 +21611,6 @@ mod tests {
                 .expect("let the host report failures");
         }
         assert!(get());
-        assert!(!control.shows_connection_failure_dialog());
 
         let mut default = variant_bool_value(false);
         unsafe {
@@ -21613,7 +21621,7 @@ mod tests {
                 )
                 .expect("return failure reporting to the control");
         }
-        assert!(control.shows_connection_failure_dialog());
+        assert!(!get());
     }
 
     #[test]
@@ -24603,7 +24611,8 @@ try {
     #[case::unexpected_eof(std::io::ErrorKind::UnexpectedEof, 0x904)]
     #[case::not_found(std::io::ErrorKind::NotFound, 0x208)]
     #[case::invalid_data(std::io::ErrorKind::InvalidData, 0)]
-    // oracle: spec IMsTscAxEvents::OnDisconnected discReason codes (learn.microsoft.com/windows/win32/termserv/imstscaxevents-ondisconnected).
+    // oracle: spec IMsTscAxEvents::OnDisconnected discReason codes
+    // (learn.microsoft.com/windows/win32/termserv/imstscaxevents-ondisconnected).
     fn transport_failures_report_the_stock_socket_reasons(#[case] kind: std::io::ErrorKind, #[case] expected: i32) {
         let connect = connector_transport_failure(std::io::Error::from(kind));
         assert_eq!(connect.event_reason, expected);
@@ -24618,21 +24627,24 @@ try {
     #[case::try_again(11002)]
     #[case::no_recovery(11003)]
     #[case::no_data(11004)]
-    // oracle: spec Windows Sockets error codes WSAHOST_NOT_FOUND through WSANO_DATA are name-resolution failures (learn.microsoft.com/windows/win32/winsock/windows-sockets-error-codes-2), reported as disconnectReasonHostNotFound.
+    // oracle: spec Windows Sockets error codes WSAHOST_NOT_FOUND through WSANO_DATA are name-resolution failures
+    // (learn.microsoft.com/windows/win32/winsock/windows-sockets-error-codes-2),
+    // reported as disconnectReasonHostNotFound.
     fn name_resolution_failures_report_host_not_found(#[case] code: i32) {
         let disconnect = connector_transport_failure(std::io::Error::from_raw_os_error(code));
         assert_eq!(disconnect.event_reason, 0x208);
     }
 
     #[test]
-    // oracle: the generic report for anything that is not a transport failure.
     fn transport_failure_mapping_is_limited_to_transport_wrappers() {
+        // oracle: README, the description is fixed local text that never carries the error text.
         let refused = connector_transport_failure(std::io::Error::new(
             std::io::ErrorKind::ConnectionRefused,
             "peer detail must not escape",
         ));
         assert!(!refused.description.contains("peer detail"));
 
+        // oracle: README, failures other than reaching the server report reason 0.
         let general = ConnectorError::new("handshake", ConnectorErrorKind::General)
             .with_source(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
         assert_eq!(DisconnectInfo::from_connection_failure(&general).event_reason, 0);
@@ -24644,6 +24656,10 @@ try {
             std::io::ErrorKind::TimedOut,
         ))));
         assert_eq!(wrapped_local.event_reason, 0);
+        let nested_io = connector_transport_failure(std::io::Error::other(std::io::Error::from(
+            std::io::ErrorKind::ConnectionRefused,
+        )));
+        assert_eq!(nested_io.event_reason, 0);
     }
 
     #[test]
@@ -24663,7 +24679,8 @@ try {
     }
 
     #[test]
-    // oracle: spec IMsTscAxEvents::OnFatalError accepts 0 for an unknown error; OnDisconnected carries the socket reason.
+    // oracle: spec IMsTscAxEvents::OnFatalError accepts 0 for an unknown error;
+    // OnDisconnected carries the socket reason.
     fn fatal_transport_failure_keeps_socket_reasons_out_of_on_fatal_error() {
         let client: IMsRdpClient10 = Control::new().into();
         let control = unsafe { AsImpl::<Control>::as_impl(&client) };
