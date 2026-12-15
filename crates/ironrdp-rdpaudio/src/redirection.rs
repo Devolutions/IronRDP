@@ -19,7 +19,7 @@ pub struct AudioEndpointRedirection {
     /// Locked apart from `shared`, so that listing endpoints does not hold up the data channels' device lookups when an
     /// embedder processes channels on several threads.
     ///
-    /// Never locked while `shared` is held.
+    /// INVARIANT: never locked while `shared` is held.
     provider: Arc<Mutex<Box<dyn AudioEndpointProvider>>>,
 }
 

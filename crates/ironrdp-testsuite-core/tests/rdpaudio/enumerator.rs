@@ -278,13 +278,7 @@ fn malformed_pdus_are_ignored(#[case] pdu: &[u8]) {
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdpaudio/PROTOCOL.md §Device list (a name of at most 259 code units)
 #[test]
 fn a_device_name_longer_than_windows_sends_is_not_encoded() {
-    let pdu = ClientDeviceEnumeratorPdu::DeviceList(vec![AudioDeviceEntry {
-        device_id: 1,
-        device_type: AudioDeviceType::Playback,
-        is_default: false,
-        name: "n".repeat(MAX_NAME_CHARS + 1),
-        persistent_id: "{1}".to_owned(),
-    }]);
+    let pdu = device_list_pdu("n".repeat(MAX_NAME_CHARS + 1), "{1}".to_owned());
 
     assert!(encode_vec(&pdu).is_err());
 }
@@ -292,18 +286,21 @@ fn a_device_name_longer_than_windows_sends_is_not_encoded() {
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdpaudio/PROTOCOL.md §Device list (a persistent ID of at most 255 code units)
 #[test]
 fn a_persistent_id_longer_than_windows_sends_is_not_encoded() {
-    let entry = |persistent_id_chars: usize| {
-        ClientDeviceEnumeratorPdu::DeviceList(vec![AudioDeviceEntry {
-            device_id: 1,
-            device_type: AudioDeviceType::Playback,
-            is_default: false,
-            name: "Speakers".to_owned(),
-            persistent_id: "p".repeat(persistent_id_chars),
-        }])
-    };
+    let entry = |persistent_id_chars: usize| device_list_pdu("Speakers".to_owned(), "p".repeat(persistent_id_chars));
 
     assert!(encode_vec(&entry(255)).is_ok());
     assert!(encode_vec(&entry(256)).is_err());
+}
+
+/// A device list of one playback device.
+fn device_list_pdu(name: String, persistent_id: String) -> ClientDeviceEnumeratorPdu {
+    ClientDeviceEnumeratorPdu::DeviceList(vec![AudioDeviceEntry {
+        device_id: 1,
+        device_type: AudioDeviceType::Playback,
+        is_default: false,
+        name,
+        persistent_id,
+    }])
 }
 
 fn any_string(max_chars: usize) -> impl Strategy<Value = String> {

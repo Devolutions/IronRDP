@@ -56,7 +56,8 @@ impl DeviceEnumeratorClient {
         shared.negotiated.playback |= playback;
         shared.negotiated.capture |= capture;
 
-        // `endpoints` is never cleared, so it is still unset only if it was unset above, where `enumerated` was listed.
+        // INVARIANT: `endpoints` is never cleared, so it is still unset only if it was unset above, where `enumerated`
+        // was listed.
         let lists = shared
             .endpoints
             .get_or_insert_with(|| enumerated.expect("endpoints listed while none were recorded"));

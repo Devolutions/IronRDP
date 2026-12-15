@@ -64,10 +64,34 @@ fn sent(name: &str, persistent_id: &str) -> (String, String) {
     (endpoint.name, endpoint.persistent_id)
 }
 
+fn any_char() -> impl Strategy<Value = char> {
+    // Mixes ASCII and characters that take two UTF-16 code units.
+    prop_oneof![Just('a'), Just('\u{e9}'), Just('\u{1f50a}')]
+}
+
 fn any_text() -> impl Strategy<Value = String> {
-    // Mixes ASCII and characters that take two UTF-16 code units, around both limits.
-    prop::collection::vec(prop_oneof![Just('a'), Just('\u{e9}'), Just('\u{1f50a}')], 0..=300)
-        .prop_map(String::from_iter)
+    // Around both limits.
+    prop::collection::vec(any_char(), 0..=300).prop_map(String::from_iter)
+}
+
+/// Text of at most `max_units` UTF-16 code units.
+fn fitting_text(max_units: usize) -> impl Strategy<Value = String> {
+    prop::collection::vec(any_char(), 0..=max_units).prop_map(move |chars| {
+        let mut units = 0;
+        chars
+            .into_iter()
+            .take_while(|c| {
+                units += c.len_utf16();
+                units <= max_units
+            })
+            .collect()
+    })
+}
+
+/// Text of more than `min_units` UTF-16 code units.
+fn overlong_text(min_units: usize) -> impl Strategy<Value = String> {
+    // Every character takes at least one code unit.
+    prop::collection::vec(any_char(), min_units + 1..=min_units + 40).prop_map(String::from_iter)
 }
 
 proptest! {
@@ -89,22 +113,27 @@ proptest! {
         prop_assert_eq!(sent(&sent_name, &sent_id), (sent_name, sent_id));
     }
 
+    // oracle: mutant a name that fits cut anyway
+    #[test]
+    fn a_fitting_name_is_kept_whole(name in fitting_text(MAX_NAME_CHARS), persistent_id in any_text()) {
+        let (sent_name, _) = sent(&name, &persistent_id);
+
+        prop_assert_eq!(sent_name, name);
+    }
+
     // oracle: mutant the name cut further than the limit
     #[test]
-    fn a_name_keeps_its_longest_fitting_prefix(name in any_text(), persistent_id in any_text()) {
+    fn a_long_name_keeps_its_longest_fitting_prefix(name in overlong_text(MAX_NAME_CHARS), persistent_id in any_text()) {
         let (sent_name, _) = sent(&name, &persistent_id);
 
         prop_assert!(name.starts_with(&sent_name));
-        if let Some(next) = name.chars().nth(sent_name.chars().count()) {
-            prop_assert!(MAX_NAME_CHARS < sent_name.encode_utf16().count() + next.len_utf16());
-        }
+        let next = name.chars().nth(sent_name.chars().count()).expect("a long name is cut");
+        prop_assert!(MAX_NAME_CHARS < sent_name.encode_utf16().count() + next.len_utf16());
     }
 
     // oracle: reference crates/ironrdp-rdpaudio/PROTOCOL.md section Device list (the persistentId sent is the endpoint's own persistent ID); mutant a fitting persistent ID replaced
     #[test]
-    fn a_fitting_persistent_id_is_kept(name in any_text(), persistent_id in any_text()) {
-        prop_assume!(persistent_id.encode_utf16().count() <= MAX_PERSISTENT_ID_CHARS);
-
+    fn a_fitting_persistent_id_is_kept(name in any_text(), persistent_id in fitting_text(MAX_PERSISTENT_ID_CHARS)) {
         let (_, sent_id) = sent(&name, &persistent_id);
 
         prop_assert_eq!(sent_id, persistent_id);
