@@ -302,8 +302,8 @@ fn a_persistent_id_longer_than_windows_sends_is_not_encoded() {
         }])
     };
 
-    assert!(encode_vec(&entry(MAX_PERSISTENT_ID_CHARS)).is_ok());
-    assert!(encode_vec(&entry(MAX_PERSISTENT_ID_CHARS + 1)).is_err());
+    assert!(encode_vec(&entry(255)).is_ok());
+    assert!(encode_vec(&entry(256)).is_err());
 }
 
 fn any_string(max_chars: usize) -> impl Strategy<Value = String> {

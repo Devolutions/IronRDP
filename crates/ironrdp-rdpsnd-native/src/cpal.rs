@@ -48,7 +48,8 @@ const MAX_SAMPLE_RATE: u32 = 192_000;
 const RING_LATENCY_MULTIPLE: u32 = 4;
 const MIN_RING_DURATION: Duration = Duration::from_secs(2);
 
-/// Longest wait, after a device switch, for the first attempt to open the selected playback device.
+/// Longest wait, after a device switch, for the first attempt to open the selected playback device; a device that has
+/// not opened by then counts as failing.
 const SWITCH_OPEN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Playback settings.
@@ -344,8 +345,8 @@ impl RdpsndBackend {
     ///
     /// An open stream is closed and the next wave block reopens it on the new device, dropping the audio buffered for
     /// the old one; the volume the server set carries over.
-    /// When the new device cannot open, for instance because it cannot play the negotiated format, playback goes
-    /// back to the previous device, and selecting the new device again retries it.
+    /// When the new device cannot open, for instance because it cannot play the negotiated format, or does not open
+    /// within two seconds, playback goes back to the previous device, and selecting the new device again retries it.
     pub fn select_device(&mut self, device: DeviceSelector) {
         if self.config.device == device {
             return;
@@ -446,21 +447,35 @@ impl RdpsndBackend {
             decoded: Vec::new(),
         });
         if let Some(first_open_result) = first_open_result {
-            let opened = match first_open_result.recv_timeout(SWITCH_OPEN_TIMEOUT) {
-                Ok(opened) => opened,
-                // A device still opening is not known to fail, so the switch keeps it.
-                Err(RecvTimeoutError::Timeout) => true,
-                Err(RecvTimeoutError::Disconnected) => false,
-            };
-            if !opened {
-                self.close();
-                return Err(RdpsndNativeError::new(
-                    "opening the selected playback device",
-                    RdpsndNativeErrorKind::StreamBuild,
-                ));
+            match first_open_result.recv_timeout(SWITCH_OPEN_TIMEOUT) {
+                Ok(true) => {}
+                Ok(false) | Err(RecvTimeoutError::Disconnected) => {
+                    self.close();
+                    return Err(RdpsndNativeError::new(
+                        "opening the selected playback device",
+                        RdpsndNativeErrorKind::StreamBuild,
+                    ));
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    // The thread may still be inside the device's open call, so it is left to end on its own rather
+                    // than joined.
+                    self.abandon();
+                    return Err(RdpsndNativeError::new(
+                        "opening the selected playback device in time",
+                        RdpsndNativeErrorKind::StreamBuild,
+                    ));
+                }
             }
         }
         Ok(())
+    }
+
+    /// Ends the stream without waiting for its thread, which stops once it next checks `ended`.
+    fn abandon(&mut self) {
+        if let Some(stream) = self.stream.take() {
+            stream.shared.ended.store(true, Ordering::Relaxed);
+            stream.thread.thread().unpark();
+        }
     }
 }
 
@@ -644,6 +659,7 @@ impl RdpsndClientHandler for RdpsndBackend {
             }
         }
     }
+
 }
 
 /// Body of the stream thread: keeps a CPAL stream open on the selected device until `ended`.
