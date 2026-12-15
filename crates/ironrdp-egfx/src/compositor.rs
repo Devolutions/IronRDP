@@ -3019,6 +3019,64 @@ mod tests {
         assert_eq!(c.allocated_bytes, resident + 16);
     }
 
+    // The second surface starts after another surface's first descriptor.
+    fn two_surfaces_with_the_first_mapped() -> Compositor {
+        let mut c = Compositor::default();
+        c.reset(2, 1);
+        c.create_surface(1, 1, 1, PixelFormat::XRgb);
+        c.create_surface(2, 1, 1, PixelFormat::XRgb);
+        c.map_surface(1, 0, 0);
+        c
+    }
+
+    // oracle: mutant keeping an unmapped paint's old index when it becomes visible in a new frame.
+    #[test]
+    fn a_previously_unmapped_surface_can_lead_the_next_desktop_frame() {
+        let mut c = two_surfaces_with_the_first_mapped();
+        c.apply_bitmap(2, &rect(0, 0, 1, 1), &[1, 2, 3, 255]);
+        c.end_frame();
+        drop(c.drain_output_views());
+
+        c.map_surface(2, 1, 0);
+        c.end_frame();
+        let updates: Vec<_> = c.drain_output_views().collect();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].region, rect(1, 0, 2, 1));
+        assert_eq!(updates[0].data.as_ref(), [1, 2, 3, 255]);
+    }
+
+    // oracle: mutant retaining a clipped surface's index until its first successful projection.
+    #[test]
+    fn a_previously_clipped_surface_can_lead_the_next_desktop_frame() {
+        let mut c = two_surfaces_with_the_first_mapped();
+        c.map_surface(2, 2, 0);
+        c.end_frame();
+        drop(c.drain_output_views());
+
+        c.map_surface(2, 1, 0);
+        c.end_frame();
+        let updates = c.drain_output();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].region, rect(1, 0, 2, 1));
+    }
+
+    // oracle: mutant updating the first descriptor index only for desktop mappings.
+    #[test]
+    fn a_remoteapp_window_can_lead_the_next_frame_after_a_desktop_paint() {
+        let mut c = two_surfaces_with_the_first_mapped();
+        c.map_surface_to_window(2, 7, (1, 1), (1, 1));
+        c.end_frame();
+        drop(c.drain_output_views());
+        assert_eq!(c.drain_window_updates().len(), 1);
+
+        c.apply_bitmap(2, &rect(0, 0, 1, 1), &[4, 5, 6, 255]);
+        c.end_frame();
+        let updates = c.drain_window_updates();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].window_id, 7);
+        assert_eq!(updates[0].data, [4, 5, 6, 255]);
+    }
+
     // oracle: mutant releasing a discarded frame's descriptors or snapshots from surviving cache bytes.
     #[test]
     fn draining_after_a_reset_preserves_the_retained_cache_charge() {
