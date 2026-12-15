@@ -911,6 +911,7 @@ impl Compositor {
         // Only visible desktop descriptors must remain charged until drain.
         let original = frame.len();
         let mut windows = 0;
+        let mut pixels = 0usize;
         frame.retain(|dirty| {
             let Some(surface) = self.surfaces.get(&dirty.surface_id) else {
                 return false;
@@ -919,15 +920,26 @@ impl Compositor {
                 windows += 1;
                 return true;
             }
-            surface
-                .project(&dirty.rect, self.output_width, self.output_height)
-                .is_some()
+            let Some((_, _, len)) = surface.project(&dirty.rect, self.output_width, self.output_height) else {
+                return false;
+            };
+            pixels = pixels.saturating_add(len);
+            true
         });
-        self.release((original - frame.len() + windows) * size_of::<DirtyRegion>());
-        if windows != 0 {
+
+        // Two isolated pixels take eight bytes as snapshots but twenty as
+        // descriptors. Prefer the cheaper form before a later cache store.
+        let descriptors = (frame.len() - windows) * size_of::<DirtyRegion>();
+        let copy_desktop = pixels < descriptors;
+        let retained = if copy_desktop { 0 } else { descriptors };
+        self.release(original * size_of::<DirtyRegion>() - retained);
+        if windows != 0 || copy_desktop {
             frame.retain(|dirty| {
                 if let Some(window) = self.surfaces.get(&dirty.surface_id).and_then(|s| s.window) {
                     self.materialize_window(dirty, window);
+                    false
+                } else if copy_desktop {
+                    self.materialize(dirty);
                     false
                 } else {
                     true
@@ -938,20 +950,22 @@ impl Compositor {
             return;
         }
 
-        // A subsequent cache insert or codec reservation cannot spend space
-        // the owned drain would have had at EndFrame. Larger regions that
-        // only fit as borrowed views still cost just their descriptors.
-        let descriptors = frame.len() * size_of::<DirtyRegion>();
+        // Reserve exactly what the owned drain could have copied at EndFrame.
+        // When the complete set fits, the first pass already computed this.
+        // Otherwise reproduce the drain's admission order without allocating.
         let available = MAX_COMPOSITOR_BYTES - self.allocated_bytes + descriptors;
-        let mut snapshot = 0;
-        for dirty in &frame {
-            if let Some((_, _, len)) = self
-                .surfaces
-                .get(&dirty.surface_id)
-                .and_then(|s| s.project(&dirty.rect, self.output_width, self.output_height))
-            {
-                if len <= available - snapshot {
-                    snapshot += len;
+        let mut snapshot = pixels;
+        if pixels > available {
+            snapshot = 0;
+            for dirty in &frame {
+                if let Some((_, _, len)) = self
+                    .surfaces
+                    .get(&dirty.surface_id)
+                    .and_then(|s| s.project(&dirty.rect, self.output_width, self.output_height))
+                {
+                    if len <= available - snapshot {
+                        snapshot += len;
+                    }
                 }
             }
         }
@@ -2558,35 +2572,93 @@ mod tests {
         assert_eq!(c.allocated_bytes, 0);
     }
 
-    // oracle: mutant retaining unprojectable regions until the next drain.
-    // The cache operation must fit after EndFrame even if no consumer drains
-    // the invisible desktop. A later visible copy proves the tile survived.
+    fn one_pixel_output_with_a_hidden_surface() -> Compositor {
+        let mut c = Compositor::default();
+        c.reset(1, 1);
+        c.create_surface(1, 1, 1, PixelFormat::XRgb);
+        c.create_surface(2, 1, 1, PixelFormat::XRgb);
+        c.map_surface(2, 0, 0);
+        c
+    }
+
+    fn check_cached_paint(mut c: Compositor) {
+        c.end_frame();
+        drop(c.drain_output_views());
+        let reserve = MAX_COMPOSITOR_BYTES - c.allocated_bytes - size_of::<DirtyRegion>();
+        assert!(c.reserve_for_surface(1, reserve));
+        c.apply_bitmap(1, &rect(0, 0, 1, 1), &[1, 2, 3, 255]);
+        c.end_frame();
+        c.surface_to_cache(1, 7, 0, &rect(0, 0, 1, 1));
+        c.release(reserve);
+        c.cache_to_surface(7, 2, &[Point { x: 0, y: 0 }]);
+        c.end_frame();
+        let updates = c.drain_output();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].data, [1, 2, 3, 255]);
+        assert_eq!(c.allocated_bytes, 12);
+    }
+
+    // oracle: mutant retaining unmapped regions until the next drain.
     #[test]
-    fn invisible_regions_do_not_displace_a_later_cached_paint() {
-        for offscreen in [false, true] {
-            let mut c = Compositor::default();
-            c.reset(1, 1);
-            c.create_surface(1, 1, 1, PixelFormat::XRgb);
-            c.create_surface(2, 1, 1, PixelFormat::XRgb);
-            c.map_surface(2, 0, 0);
-            if offscreen {
-                c.map_surface(1, 1, 0);
-            }
-            c.end_frame();
-            drop(c.drain_output_views());
-            let reserve = MAX_COMPOSITOR_BYTES - c.allocated_bytes - size_of::<DirtyRegion>();
-            assert!(c.reserve_for_surface(1, reserve));
-            c.apply_bitmap(1, &rect(0, 0, 1, 1), &[1, 2, 3, 255]);
-            c.end_frame();
-            c.surface_to_cache(1, 7, 0, &rect(0, 0, 1, 1));
-            c.release(reserve);
-            c.cache_to_surface(7, 2, &[Point { x: 0, y: 0 }]);
-            c.end_frame();
-            let updates = c.drain_output();
-            assert_eq!(updates.len(), 1);
-            assert_eq!(updates[0].data, [1, 2, 3, 255]);
-            assert_eq!(c.allocated_bytes, 12);
-        }
+    fn unmapped_regions_do_not_displace_a_later_cached_paint() {
+        check_cached_paint(one_pixel_output_with_a_hidden_surface());
+    }
+
+    // oracle: mutant charging a mapped but entirely clipped region after EndFrame.
+    #[test]
+    fn offscreen_regions_do_not_displace_a_later_cached_paint() {
+        let mut c = one_pixel_output_with_a_hidden_surface();
+        c.map_surface(1, 1, 0);
+        check_cached_paint(c);
+    }
+
+    // oracle: mutant keeping two ten-byte descriptors when the previous drain needed only eight pixel bytes.
+    #[test]
+    fn tiny_visible_changes_leave_room_for_a_later_cached_paint() {
+        let mut c = Compositor::default();
+        c.reset(2, 1);
+        c.create_surface(1, 2, 1, PixelFormat::XRgb);
+        c.map_surface(1, 0, 0);
+        c.end_frame();
+        drop(c.drain_output_views());
+
+        let reserve = MAX_COMPOSITOR_BYTES - c.allocated_bytes - 2 * size_of::<DirtyRegion>();
+        assert!(c.reserve_for_surface(1, reserve));
+        c.apply_bitmap(1, &rect(0, 0, 1, 1), &[1, 2, 3, 255]);
+        c.apply_bitmap(1, &rect(1, 0, 2, 1), &[4, 5, 6, 255]);
+        c.end_frame();
+        c.surface_to_cache(1, 7, 0, &rect(0, 0, 1, 1));
+        c.release(reserve);
+        c.cache_to_surface(7, 1, &[Point { x: 1, y: 0 }]);
+        c.end_frame();
+
+        let updates = c.drain_output();
+        assert_eq!(updates.len(), 3);
+        assert_eq!(updates[0].data, [1, 2, 3, 255]);
+        assert_eq!(updates[1].data, [4, 5, 6, 255]);
+        assert_eq!(updates[2].region, rect(1, 0, 2, 1));
+        assert_eq!(updates[2].data, [1, 2, 3, 255]);
+        assert_eq!(c.allocated_bytes, 12);
+    }
+
+    // oracle: reference a 2x nearest-neighbor expansion clipped to its top-left 3x3 pixels.
+    #[test]
+    fn scaled_views_sample_the_translated_surface_before_clipping() {
+        let mut c = Compositor::default();
+        c.reset(5, 4);
+        c.create_surface(1, 2, 2, PixelFormat::XRgb);
+        let [a, b, c1, d] = [[1, 2, 3, 255], [4, 5, 6, 255], [7, 8, 9, 255], [10, 11, 12, 255]];
+        c.apply_bitmap(1, &rect(0, 0, 2, 2), [a, b, c1, d].as_flattened());
+        c.end_frame();
+        c.map_surface_scaled(1, 2, 1, 4, 4);
+        c.end_frame();
+
+        let mut views = c.drain_output_views();
+        let view = views.next().unwrap();
+        assert_eq!(view.region, rect(2, 1, 5, 4));
+        assert_eq!(view.stride, 12);
+        assert_eq!(view.data.as_ref(), [a, a, b, a, a, b, c1, c1, d].as_flattened());
+        assert!(views.next().is_none());
     }
 
     // oracle: mutant omitting any one snapshot before a subsequent write,
@@ -2596,18 +2668,19 @@ mod tests {
     fn an_unfinished_fill_copy_or_remap_cannot_replace_a_completed_frame() {
         let check = |mutate: fn(&mut Compositor)| {
             let mut c = Compositor::default();
-            c.reset(1, 1);
-            c.create_surface(1, 1, 1, PixelFormat::XRgb);
+            c.reset(3, 1);
+            c.create_surface(1, 3, 1, PixelFormat::XRgb);
             c.create_surface(2, 1, 1, PixelFormat::XRgb);
             c.surface_to_cache(2, 7, 0, &rect(0, 0, 1, 1));
             c.map_surface(1, 0, 0);
-            c.apply_bitmap(1, &rect(0, 0, 1, 1), &[1, 2, 3, 255]);
+            c.apply_bitmap(1, &rect(0, 0, 3, 1), &[1, 2, 3, 255].repeat(3));
             c.end_frame();
+            assert!(!c.committed.is_empty());
             mutate(&mut c);
             let mut views = c.drain_output_views();
             let view = views.next().unwrap();
-            assert_eq!(view.region, rect(0, 0, 1, 1));
-            assert_eq!(view.data.as_ref(), [1, 2, 3, 255]);
+            assert_eq!(view.region, rect(0, 0, 3, 1));
+            assert_eq!(view.data.as_ref(), [1, 2, 3, 255].repeat(3));
             assert!(views.next().is_none());
         };
 
