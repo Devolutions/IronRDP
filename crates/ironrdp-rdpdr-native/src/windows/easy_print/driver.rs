@@ -27,12 +27,6 @@ use super::{
     aligned_copy, devmode_len, hresult,
 };
 
-/// `CDM_CONVERT` mode of `DrvConvertDevMode`.
-const CDM_CONVERT: u32 = 1;
-/// `CDM_CONVERT351` mode of `DrvConvertDevMode`.
-const CDM_CONVERT351: u32 = 2;
-/// `CDM_DRIVER_DEFAULT` mode of `DrvConvertDevMode`.
-const CDM_DRIVER_DEFAULT: u32 = 4;
 /// `ERROR_INSUFFICIENT_BUFFER`.
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 /// `ERROR_INVALID_PARAMETER`.
@@ -265,17 +259,10 @@ impl PrinterDriverHandler for WindowsPrinterDriverHandler {
         let Some((_, printer)) = &self.printer else {
             return reply(Vec::new(), 0, 0, ERROR_INVALID_PARAMETER);
         };
-        // The driver's DrvConvertDevMode is not reachable from an application, so DocumentProperties stands in for it:
-        // it returns the driver default, and converts a DEVMODE of another driver version into the current one.
-        // UNTESTED: CONVERT_DEVMODE_REQ answered through DocumentProperties; compare with Windows App on a driver whose
-        // DEVMODE changed between versions when changing this.
-        let (result, output) = match request.mode {
-            CDM_DRIVER_DEFAULT => printer.document_properties(None, None, DM_OUT_BUFFER),
-            CDM_CONVERT | CDM_CONVERT351 if devmode_len(&request.devmode_in).is_some() => {
-                printer.document_properties(None, Some(&request.devmode_in), DM_IN_BUFFER | DM_OUT_BUFFER)
-            }
-            _ => return reply(Vec::new(), 0, 0, ERROR_INVALID_PARAMETER),
-        };
+        // The client answers with the driver's current DEVMODE and ignores DevmodeIn ([MS-RDPEXPS 3.2.5.3.2.3]).
+        // DocumentProperties returns it, as the driver's DrvConvertDevMode is not reachable from an application.
+        // UNTESTED: CONVERT_DEVMODE_REQ answered with the current DEVMODE; no test has a printer driver.
+        let (result, output) = printer.document_properties(None, None, DM_OUT_BUFFER);
         if result < 0 {
             return reply(Vec::new(), 0, 0, last_error());
         }
@@ -369,6 +356,12 @@ impl PrinterDriverHandler for WindowsPrinterDriverHandler {
         let (result, devmode) = printer.document_properties(None, input, request.mode & !DM_IN_PROMPT);
         if result < 0 {
             return reply(result, last_error(), Vec::new());
+        }
+        if request.mode == 0 {
+            // The driver returned the size of its DEVMODE, which the reply carries even when it does not fit
+            // ([MS-RDPEXPS 3.2.5.3.2.8]).
+            let fits = u32::try_from(result).is_ok_and(|needed| needed <= request.output_size);
+            return reply(result, if fits { 0 } else { ERROR_INSUFFICIENT_BUFFER }, Vec::new());
         }
         if usize::try_from(request.output_size).unwrap_or(usize::MAX) < devmode.len() {
             return reply(-1, ERROR_INSUFFICIENT_BUFFER, Vec::new());
@@ -469,18 +462,21 @@ impl PrinterDriverHandler for WindowsPrinterDriverHandler {
 
 /// Returns the size of one element that `DeviceCapabilities` writes for `capability`, or `None` when it writes none.
 pub(super) fn capability_element_size(capability: u16) -> Option<usize> {
+    use windows::Win32::Storage::Xps::{
+        DC_BINNAMES, DC_BINS, DC_ENUMRESOLUTIONS, DC_FILEDEPENDENCIES, DC_MEDIAREADY, DC_MEDIATYPENAMES, DC_MEDIATYPES,
+        DC_NUP, DC_PAPERNAMES, DC_PAPERS, DC_PAPERSIZE, DC_PERSONALITY, PRINTER_DEVICE_CAPABILITIES,
+    };
+
     const NAME_24: usize = 24 * 2;
     const NAME_32: usize = 32 * 2;
     const NAME_64: usize = 64 * 2;
-    match capability {
-        2 /* DC_PAPERS */ | 6 /* DC_BINS */ => Some(2 /* WORD */),
-        3 /* DC_PAPERSIZE */ | 13 /* DC_ENUMRESOLUTIONS */ => Some(8 /* POINT or two LONGs */),
-        12 /* DC_BINNAMES */ => Some(NAME_24),
-        14 /* DC_FILEDEPENDENCIES */ | 16 /* DC_PAPERNAMES */ | 29 /* DC_MEDIAREADY */ | 34 /* DC_MEDIATYPENAMES */ => {
-            Some(NAME_64)
-        }
-        25 /* DC_PERSONALITY */ => Some(NAME_32),
-        33 /* DC_NUP */ | 35 /* DC_MEDIATYPES */ => Some(4 /* DWORD */),
+    match PRINTER_DEVICE_CAPABILITIES(capability) {
+        DC_PAPERS | DC_BINS => Some(2 /* WORD */),
+        DC_PAPERSIZE | DC_ENUMRESOLUTIONS => Some(8 /* POINT or two LONGs */),
+        DC_BINNAMES => Some(NAME_24),
+        DC_FILEDEPENDENCIES | DC_PAPERNAMES | DC_MEDIAREADY | DC_MEDIATYPENAMES => Some(NAME_64),
+        DC_PERSONALITY => Some(NAME_32),
+        DC_NUP | DC_MEDIATYPES => Some(4 /* DWORD */),
         _ => None,
     }
 }
@@ -511,5 +507,33 @@ fn win32_error(error: &windows::core::Error) -> u32 {
         code & 0xFFFF
     } else {
         ERROR_INVALID_PARAMETER
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::capability_element_size;
+
+    // oracle: reference the DeviceCapabilitiesW documentation (the output element of each capability), with the indexes of wingdi.h
+    #[test]
+    fn each_capability_reply_element_has_the_documented_size() {
+        let documented: &[(u16, Option<usize>)] = &[
+            (1 /* DC_FIELDS */, None),
+            (2 /* DC_PAPERS: WORD */, Some(2)),
+            (3 /* DC_PAPERSIZE: POINT */, Some(8)),
+            (6 /* DC_BINS: WORD */, Some(2)),
+            (12 /* DC_BINNAMES: 24 characters */, Some(48)),
+            (13 /* DC_ENUMRESOLUTIONS: two LONGs */, Some(8)),
+            (14 /* DC_FILEDEPENDENCIES: 64 characters */, Some(128)),
+            (16 /* DC_PAPERNAMES: 64 characters */, Some(128)),
+            (25 /* DC_PERSONALITY: 32 characters */, Some(64)),
+            (29 /* DC_MEDIAREADY: 64 characters */, Some(128)),
+            (33 /* DC_NUP: DWORD */, Some(4)),
+            (34 /* DC_MEDIATYPENAMES: 64 characters */, Some(128)),
+            (35 /* DC_MEDIATYPES: DWORD */, Some(4)),
+        ];
+        for &(capability, size) in documented {
+            assert_eq!(capability_element_size(capability), size, "capability {capability}");
+        }
     }
 }

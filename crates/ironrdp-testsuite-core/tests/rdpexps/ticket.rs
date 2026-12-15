@@ -244,14 +244,15 @@ fn protocol_violations_fail_the_channel(#[case] request: Vec<u8>) {
     assert!(calls.lock().unwrap().is_empty());
 }
 
-// oracle: spec MS-RDPEXPS §3.1.5.2.2.2 (a released interface is disabled, and the release has no reply)
+// oracle: spec MS-RDPEXPS §3.1.5.2.2.2 (a released interface is disabled, the release has no reply, and a later packet on it fails the connection)
 #[test]
-fn released_default_interface_answers_nothing_more() {
+fn released_default_interface_fails_the_channel_on_its_next_message() {
     let (mut client, calls) = started_client();
 
     assert!(replies(&mut client, &bytes(&[HEADER, &[0x01, 0x00, 0x00, 0x00]])).is_empty());
-    assert!(replies(&mut client, &bytes(&[HEADER, &[0x02, 0x01, 0x00, 0x00]])).is_empty());
     assert!(!client.failed());
+    assert!(replies(&mut client, &bytes(&[HEADER, &[0x02, 0x01, 0x00, 0x00]])).is_empty());
+    assert!(client.failed());
     assert!(calls.lock().unwrap().is_empty());
 }
 

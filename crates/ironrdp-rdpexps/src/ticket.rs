@@ -110,7 +110,7 @@ pub struct PrintTicketClient {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     Open,
-    /// The server released the default interface, so nothing more can arrive on it.
+    /// The server released the default interface, so a message on it fails the channel.
     Released,
     Failed,
 }
@@ -161,9 +161,14 @@ impl DvcProcessor for PrintTicketClient {
     }
 
     fn process(&mut self, _channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
-        if self.state != State::Open {
-            debug!(state = ?self.state, "Ignoring a printer ticket message");
-            return Ok(Vec::new());
+        match self.state {
+            State::Open => {}
+            // A message on a released interface fails the channel ([MS-RDPEXPS 3.1.5.2.2.2]).
+            State::Released => return Ok(self.fail("message on the released interface")),
+            State::Failed => {
+                debug!("Ignoring a printer ticket message on a failed channel");
+                return Ok(Vec::new());
+            }
         }
         let request: TicketRequest = match decode(payload) {
             Ok(request) => request,

@@ -73,5 +73,5 @@ Gaps against Windows App:
 
 - A synchronous DOC_PROPERTIES_REQ never prompts, and the synchronous printer properties call (FunctionId 0x108) answers `E_NOTIMPL`, because a modal dialog would hold the session loop; the server uses the asynchronous requests for its dialogs.
 - GET_ALL_DEV_CAPS_REQ and MXDC_GETPDEV_ADJUSTMENT_REQ answer `E_NOTIMPL`: which capabilities the former lists, and in which order, is not documented.
-- CONVERT_DEVMODE_REQ is answered through `DocumentPropertiesW`, since an application cannot call the driver's `DrvConvertDevMode`.
+- CONVERT_DEVMODE_REQ is answered with the driver's current DEVMODE from `DocumentPropertiesW`, since an application cannot call the driver's `DrvConvertDevMode`; as the specification requires, DevmodeIn is ignored.
 - BIND_PRINTER_RSP reports the fields of the driver's default DEVMODE as its DEVMODE flags, because `PTOpenProviderEx` does not expose the provider's own.

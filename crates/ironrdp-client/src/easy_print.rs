@@ -13,7 +13,6 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::Instant;
@@ -31,7 +30,6 @@ use ironrdp_rdpdr_native::easy_print::{
 use ironrdp_rdpexps::driver::PrinterDriverClient;
 use ironrdp_rdpexps::ticket::{PrintTicketClient, PrintTicketHandler};
 use ironrdp_rdpexps::{DRIVER_CHANNEL_NAME, MAX_MESSAGE_SIZE, TICKET_CHANNEL_NAME};
-use ironrdp_session::ActiveStage;
 use ironrdp_svc::{ChannelFlags, SvcMessage};
 use tracing::{debug, warn};
 
@@ -142,9 +140,9 @@ pub(crate) trait EasyPrintProcessor: DvcProcessor {
         Ok(Vec::new())
     }
 
-    /// Returns how many requests the processor sent that the server has not answered yet.
-    fn callbacks_awaited(&self) -> usize {
-        0
+    /// Returns the callback interfaces whose request the processor sent and the server has not answered yet.
+    fn callbacks_awaited(&self) -> Vec<u32> {
+        Vec::new()
     }
 }
 
@@ -173,8 +171,8 @@ impl EasyPrintProcessor for PrinterDriverClient {
         }
     }
 
-    fn callbacks_awaited(&self) -> usize {
-        PrinterDriverClient::callbacks_awaited(self)
+    fn callbacks_awaited(&self) -> Vec<u32> {
+        PrinterDriverClient::callbacks_awaited(self).collect()
     }
 }
 
@@ -279,7 +277,8 @@ impl EasyPrintChannel {
             shared: Arc::clone(&shared),
             input_sender: input_sender.clone(),
             reply_deadline,
-            callback_deadlines: VecDeque::new(),
+            callback_deadlines: Vec::new(),
+            open_channel: None,
         };
         let worker_commands = commands.clone();
         let spawned = std::thread::Builder::new()
@@ -365,15 +364,23 @@ struct Worker {
     input_sender: RdpInputSender,
     /// [`REPLY_DEADLINE`], shorter in tests.
     reply_deadline: Duration,
-    /// When each callback request the server has not answered expires, oldest first, with its channel.
-    callback_deadlines: VecDeque<(Instant, u32)>,
+    /// The callback requests the server has not answered: the callback interface, when its timer expires, and the
+    /// channel.
+    callback_deadlines: Vec<(u32, Instant, u32)>,
+    /// The channel the processor serves, between its start and its close.
+    open_channel: Option<u32>,
 }
 
 impl Worker {
     fn run(mut self, processor: &mut dyn EasyPrintProcessor, commands: &Receiver<Command>) {
         loop {
-            let command = match self.callback_deadlines.front() {
-                Some(&(deadline, channel_id)) => {
+            let next_deadline = self
+                .callback_deadlines
+                .iter()
+                .map(|&(_, deadline, channel_id)| (deadline, channel_id))
+                .min();
+            let command = match next_deadline {
+                Some((deadline, channel_id)) => {
                     match commands.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                         Ok(command) => command,
                         Err(RecvTimeoutError::Timeout) => {
@@ -391,6 +398,7 @@ impl Worker {
             };
             match command {
                 Command::Start(channel_id) => {
+                    self.open_channel = Some(channel_id);
                     let messages = processor.start(channel_id);
                     self.send(channel_id, messages, None);
                 }
@@ -418,25 +426,30 @@ impl Worker {
                     self.time_callbacks(channel_id, processor.callbacks_awaited());
                 }
                 Command::Close(channel_id) => {
+                    self.open_channel = None;
                     processor.close(channel_id);
                     self.callback_deadlines.clear();
                 }
                 Command::Shutdown => break,
             }
         }
+        // The channel went away with the session or the dynamic channel client rather than through a Close, so the
+        // processor still has to let go of what it holds, such as an open properties dialog.
+        if let Some(channel_id) = self.open_channel {
+            processor.close(channel_id);
+        }
     }
 
     /// Starts the timer of each callback request sent on `channel_id` since the last command, and stops those of the
-    /// requests answered since, so `awaited` timers run.
-    fn time_callbacks(&mut self, channel_id: u32, awaited: usize) {
-        // A response stops the oldest timer, which is the one it answers unless both dialogs' requests are out at once;
-        // the other request then keeps the later deadline.
-        while awaited < self.callback_deadlines.len() {
-            self.callback_deadlines.pop_front();
-        }
-        while self.callback_deadlines.len() < awaited {
-            self.callback_deadlines
-                .push_back((Instant::now() + self.reply_deadline, channel_id));
+    /// requests answered since, so one timer runs for each interface in `awaited`.
+    fn time_callbacks(&mut self, channel_id: u32, awaited: Vec<u32>) {
+        self.callback_deadlines
+            .retain(|(callback, ..)| awaited.contains(callback));
+        for callback in awaited {
+            if !self.callback_deadlines.iter().any(|&(timed, ..)| timed == callback) {
+                self.callback_deadlines
+                    .push((callback, Instant::now() + self.reply_deadline, channel_id));
+            }
         }
     }
 
@@ -495,20 +508,6 @@ fn serves(drdynvc: &DrdynvcClient, channel_id: u32, token: u64) -> bool {
 
 /// Returns the replies of the processor of `token` to send, unless another processor now serves the channel.
 pub(crate) fn accept_messages(
-    active_stage: &mut ActiveStage,
-    channel_id: u32,
-    token: u64,
-    batch: DvcMessageBatch,
-) -> Option<DvcMessageBatch> {
-    accept_channel_messages(
-        active_stage.get_svc_processor::<DrdynvcClient>()?,
-        channel_id,
-        token,
-        batch,
-    )
-}
-
-fn accept_channel_messages(
     drdynvc: &DrdynvcClient,
     channel_id: u32,
     token: u64,
@@ -524,18 +523,6 @@ fn accept_channel_messages(
 
 /// Closes the channel of a failed processor, returning the Close PDU with the tunnel the channel was on.
 pub(crate) fn close_failed_channel(
-    active_stage: &mut ActiveStage,
-    channel_id: u32,
-    token: u64,
-) -> Option<(DvcMessageBatch, Option<SoftSyncTunnelType>)> {
-    close_failed_processor_channel(
-        active_stage.get_svc_processor_mut::<DrdynvcClient>()?,
-        channel_id,
-        token,
-    )
-}
-
-fn close_failed_processor_channel(
     drdynvc: &mut DrdynvcClient,
     channel_id: u32,
     token: u64,
@@ -596,7 +583,11 @@ mod tests {
     struct EchoProcessor {
         gate: Arc<Mutex<()>>,
         failed: bool,
-        callbacks_awaited: usize,
+        /// The callback interfaces awaited, each request taking the next one.
+        callbacks_awaited: Vec<u32>,
+        next_callback: u32,
+        /// Set when the processor closes.
+        closed: Arc<AtomicBool>,
     }
 
     impl_as_any!(EchoProcessor);
@@ -610,11 +601,16 @@ mod tests {
             Ok(Vec::new())
         }
 
+        fn close(&mut self, _channel_id: u32) {
+            self.closed.store(true, Ordering::Release);
+        }
+
         fn process(&mut self, _channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
             let _gate = self.gate.lock().expect("gate");
             match payload.first() {
                 Some(&CALLBACK_RESPONSE) => {
-                    self.callbacks_awaited -= 1;
+                    let callback = payload.get(1).copied().map(u32::from);
+                    self.callbacks_awaited.retain(|&awaited| Some(awaited) != callback);
                     Ok(Vec::new())
                 }
                 Some(&byte) => Ok(vec![Box::new(Reply(byte))]),
@@ -632,13 +628,14 @@ mod tests {
         }
 
         fn dialog_closed(&mut self, _outcome: PropertiesDialogOutcome) -> PduResult<Vec<SvcMessage>> {
-            self.callbacks_awaited += 1;
+            self.next_callback += 1;
+            self.callbacks_awaited.push(self.next_callback);
             encode_dvc_messages(CHANNEL_ID, vec![Box::new(Reply(0xD1))], ChannelFlags::empty())
                 .map_err(|error| ironrdp_pdu::encode_err!(error))
         }
 
-        fn callbacks_awaited(&self) -> usize {
-            self.callbacks_awaited
+        fn callbacks_awaited(&self) -> Vec<u32> {
+            self.callbacks_awaited.clone()
         }
     }
 
@@ -809,7 +806,7 @@ mod tests {
     fn an_answered_callback_request_keeps_the_channel_open() {
         let (mut channel, mut events, _, commands) = echo_channel_with_deadline(SHORT_DEADLINE);
         commands.send(dialog_closed()).expect("send the dialog result");
-        channel.process(CHANNEL_ID, &[CALLBACK_RESPONSE]).expect("process");
+        channel.process(CHANNEL_ID, &[CALLBACK_RESPONSE, 1]).expect("process");
         assert_eq!(
             reply_payload(events.blocking_recv().expect("reply"), token(&channel)),
             [0xD1]
@@ -818,6 +815,45 @@ mod tests {
         std::thread::sleep(3 * SHORT_DEADLINE);
         drop(channel);
         assert!(events.blocking_recv().is_none());
+    }
+
+    // oracle: spec MS-RDPEXPS §3.1.2 (each request has its own timer, which only its reply stops)
+    #[test]
+    fn each_callback_request_keeps_its_own_deadline() {
+        let (input_sender, _events) = RdpInputSender::channel(1);
+        let mut worker = Worker {
+            shared: Arc::new(Shared::new()),
+            input_sender,
+            reply_deadline: REPLY_DEADLINE,
+            callback_deadlines: Vec::new(),
+            open_channel: None,
+        };
+        worker.time_callbacks(CHANNEL_ID, vec![1]);
+        let first = worker.callback_deadlines[0];
+        std::thread::sleep(Duration::from_millis(5));
+        worker.time_callbacks(CHANNEL_ID, vec![1, 2]);
+        // The later request is answered first.
+        worker.time_callbacks(CHANNEL_ID, vec![1]);
+
+        assert_eq!(worker.callback_deadlines, [first]);
+    }
+
+    // oracle: mutant a worker that leaves the processor open, with its properties dialogs, when the channel goes away without a Close
+    #[test]
+    fn a_channel_dropped_without_a_close_closes_its_processor() {
+        let (input_sender, mut events) = RdpInputSender::channel(16);
+        let closed = Arc::new(AtomicBool::new(false));
+        let processor_closed = Arc::clone(&closed);
+        let mut channel = EasyPrintChannel::spawn("ECHO", input_sender, move |_| EchoProcessor {
+            closed: processor_closed,
+            ..EchoProcessor::default()
+        });
+        assert!(channel.start(CHANNEL_ID).expect("start").is_empty());
+
+        drop(channel);
+        // The worker holds an input sender until it returns.
+        assert!(events.blocking_recv().is_none());
+        assert!(closed.load(Ordering::Acquire));
     }
 
     // oracle: mutant two processors sharing a token, so a reused channel ID takes the replies of the closed one
@@ -860,10 +896,10 @@ mod tests {
             .expect("close the channel");
         let reopened = open_echo_channel(&mut drdynvc);
 
-        assert!(accept_channel_messages(&drdynvc, CHANNEL_ID, closed, reply_batch()).is_none());
-        assert!(close_failed_processor_channel(&mut drdynvc, CHANNEL_ID, closed).is_none());
-        assert!(accept_channel_messages(&drdynvc, CHANNEL_ID, reopened, reply_batch()).is_some());
-        assert!(close_failed_processor_channel(&mut drdynvc, CHANNEL_ID, reopened).is_some());
+        assert!(accept_messages(&drdynvc, CHANNEL_ID, closed, reply_batch()).is_none());
+        assert!(close_failed_channel(&mut drdynvc, CHANNEL_ID, closed).is_none());
+        assert!(accept_messages(&drdynvc, CHANNEL_ID, reopened, reply_batch()).is_some());
+        assert!(close_failed_channel(&mut drdynvc, CHANNEL_ID, reopened).is_some());
     }
 
     /// A device redirection backend that prints XPS jobs.

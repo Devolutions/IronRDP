@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Printing::PrintTicket::{
     PTMergeAndValidatePrintTicket, PTOpenProviderEx, PTQuerySchemaVersionSupport, PTReleaseMemory, kPTJobScope,
     kUserDefaultDevmode,
 };
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize, IStream};
+use windows::Win32::System::Com::IStream;
 use windows::core::HSTRING;
 
 use super::{
@@ -39,7 +39,6 @@ type Job = Box<dyn FnOnce(&mut TicketState) + Send>;
 /// Print ticket provider of one printer, owned by the worker thread that opened it.
 struct TicketState {
     printers: EasyPrintPrinters,
-    printer: Option<String>,
     provider: Option<HPTPROVIDER>,
 }
 
@@ -86,21 +85,15 @@ impl WindowsPrintTicketHandler {
         std::thread::Builder::new()
             .name("ironrdp-print-ticket".to_owned())
             .spawn(move || {
-                // SAFETY: Balanced by `CoUninitialize` below on this thread.
-                let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-                {
-                    let mut state = TicketState {
-                        printers,
-                        printer: None,
-                        provider: None,
-                    };
-                    while let Ok(job) = job_rx.recv() {
-                        job(&mut state);
-                    }
-                }
-                if com {
-                    // SAFETY: Paired with the successful `CoInitializeEx` above.
-                    unsafe { CoUninitialize() };
+                // Declared first, so the provider closes before COM is uninitialized.
+                let _com = super::super::xps_print::ComGuard::new()
+                    .inspect_err(|error| warn!(%error, "Failed to initialize COM for the print ticket worker"));
+                let mut state = TicketState {
+                    printers,
+                    provider: None,
+                };
+                while let Ok(job) = job_rx.recv() {
+                    job(&mut state);
                 }
             })?;
         Ok(Self { jobs })
@@ -184,7 +177,6 @@ impl PrintTicketHandler for WindowsPrintTicketHandler {
                 .as_deref()
                 .and_then(devmode_fields)
                 .unwrap_or(0);
-            state.printer = Some(printer);
             BindPrinterReply {
                 options: 0,
                 devmode_flags,

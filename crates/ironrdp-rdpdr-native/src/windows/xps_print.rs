@@ -36,12 +36,12 @@ pub(super) fn write_all(stream: &ISequentialStream, mut data: &[u8]) -> windows:
     Ok(())
 }
 
-/// Initializes COM on the current thread for the lifetime of the guard.
-struct ComGuard;
+/// Initializes COM on the current thread for the lifetime of the guard, which its owner drops on the same thread.
+pub(super) struct ComGuard;
 
 impl ComGuard {
-    fn new() -> windows::core::Result<Self> {
-        // SAFETY: Balanced by `CoUninitialize` in `Drop` on the same thread; the printer worker owns the thread.
+    pub(super) fn new() -> windows::core::Result<Self> {
+        // SAFETY: Balanced by `CoUninitialize` in `Drop`; each owner drops the guard on the thread that made it.
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
         Ok(Self)
     }

@@ -147,7 +147,7 @@ pub trait PrinterDriverHandler: Send {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     Open,
-    /// The server released the default interface, so nothing more can arrive on it.
+    /// The server released the default interface, so a message on it fails the channel.
     Released,
     Failed,
 }
@@ -225,18 +225,18 @@ impl PrinterDriverClient {
         self.document_dialog.is_some_and(|dialog| !dialog.reported)
     }
 
-    /// Returns how many callback requests the server has not answered yet.
+    /// Returns the callback interfaces whose request the server has not answered yet.
     ///
     /// The specification has the client fail a request unanswered after 60 seconds and close the channel
-    /// ([MS-RDPEXPS 3.1.2]); this crate has no clock, so the embedder runs that timer.
+    /// ([MS-RDPEXPS 3.1.2]); this crate has no clock, so the embedder runs a timer for each interface.
     ///
     /// [MS-RDPEXPS 3.1.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
-    pub fn callbacks_awaited(&self) -> usize {
+    pub fn callbacks_awaited(&self) -> impl Iterator<Item = u32> + '_ {
         [self.printer_dialog, self.document_dialog]
             .into_iter()
             .flatten()
             .filter(|dialog| dialog.reported)
-            .count()
+            .map(|dialog| dialog.callback)
     }
 
     /// Reports the closed printer properties dialog to the server (PRINTER_PROPS_CALLBACK_REQ).
@@ -275,7 +275,7 @@ impl PrinterDriverClient {
         const CONTEXT: &str = "PrinterDriverClient::complete";
 
         let channel_id = match self.channel_id {
-            Some(channel_id) if self.state == State::Open => channel_id,
+            Some(channel_id) if self.state != State::Failed => channel_id,
             _ => return Err(pdu_other_err!(CONTEXT, "printer driver channel is not open")),
         };
         let dialog = match kind {
@@ -491,8 +491,8 @@ impl DvcProcessor for PrinterDriverClient {
     }
 
     fn process(&mut self, channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
-        if self.state != State::Open {
-            debug!(state = ?self.state, "Ignoring a printer driver message");
+        if self.state == State::Failed {
+            debug!("Ignoring a printer driver message on a failed channel");
             return Ok(Vec::new());
         }
         let interface_id = match MessageHeader::peek_interface_id(payload) {
@@ -504,6 +504,10 @@ impl DvcProcessor for PrinterDriverClient {
         };
         if interface_id != DEFAULT_INTERFACE_ID {
             return Ok(self.process_callback_response(interface_id, payload));
+        }
+        if self.state == State::Released {
+            // Only the default interface was released; the callbacks stay valid ([MS-RDPEXPS 3.1.5.2.2.2]).
+            return Ok(self.fail("message on the released default interface"));
         }
         match decode::<DriverRequest>(payload) {
             Ok(request) => Ok(self.process_request(channel_id, request)),

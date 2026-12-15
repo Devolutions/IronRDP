@@ -534,7 +534,7 @@ fn callback_requests_are_awaited_until_answered() {
     let (mut client, _) = initialized_client();
     replies(&mut client, ASYNC_PRINTER_PROPS);
     replies(&mut client, ASYNC_DOC_PROPS);
-    assert_eq!(client.callbacks_awaited(), 0);
+    assert_eq!(client.callbacks_awaited().count(), 0);
 
     client
         .complete_printer_properties(1, 0)
@@ -542,10 +542,10 @@ fn callback_requests_are_awaited_until_answered() {
     client
         .complete_document_properties(1, 0, Vec::new())
         .expect("complete document dialog");
-    assert_eq!(client.callbacks_awaited(), 2);
+    assert_eq!(client.callbacks_awaited().collect::<Vec<_>>(), [1, 2]);
 
-    replies(&mut client, &callback_response(1));
-    assert_eq!(client.callbacks_awaited(), 1);
+    replies(&mut client, &callback_response(2));
+    assert_eq!(client.callbacks_awaited().collect::<Vec<_>>(), [1]);
 }
 
 // oracle: mutant a processor that tracks one dialog for both kinds
@@ -638,15 +638,33 @@ fn callback_response_with_another_message_id_fails_the_channel() {
     assert!(client.failed());
 }
 
-// oracle: spec MS-RDPEXPS §3.1.5.2.2.2 (a released interface is disabled, and the release has no reply)
+// oracle: spec MS-RDPEXPS §3.1.5.2.2.2 (a released interface is disabled, the release has no reply, and a later packet on it fails the connection)
 #[test]
-fn released_default_interface_answers_nothing_more() {
+fn released_default_interface_fails_the_channel_on_its_next_message() {
     let (mut client, calls) = initialized_client();
 
     assert!(replies(&mut client, &bytes(&[HEADER, &[0x01, 0x00, 0x00, 0x00]])).is_empty());
-    assert!(replies(&mut client, &bytes(&[HEADER, &GET_ALL_DEV_CAPS_REQ.to_le_bytes()])).is_empty());
     assert!(!client.failed());
+    assert!(replies(&mut client, &bytes(&[HEADER, &GET_ALL_DEV_CAPS_REQ.to_le_bytes()])).is_empty());
+    assert!(client.failed());
     assert!(calls.lock().unwrap().is_empty());
+}
+
+// oracle: spec MS-RDPEXPS §3.1.5.2.2.2 (only the released InterfaceId is disabled), with the callback release of crates/ironrdp-rdpexps/PROTOCOL.md §Asynchronous properties dialogs
+#[test]
+fn callback_response_after_the_default_interface_release_is_still_taken() {
+    let (mut client, _) = initialized_client();
+    replies(&mut client, ASYNC_PRINTER_PROPS);
+    replies(&mut client, &bytes(&[HEADER, &[0x01, 0x00, 0x00, 0x00]]));
+    client
+        .complete_printer_properties(1, 0)
+        .expect("complete printer dialog");
+
+    assert_eq!(
+        replies(&mut client, &callback_response(1)),
+        [RELEASE_CALLBACK_1.to_vec()]
+    );
+    assert!(!client.failed());
 }
 
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdpexps/PROTOCOL.md §FunctionIds the specification does not list

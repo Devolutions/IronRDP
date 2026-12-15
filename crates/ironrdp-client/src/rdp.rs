@@ -5653,13 +5653,19 @@ async fn active_session(
                         channel_id,
                         token,
                         batch,
-                    } => match crate::easy_print::accept_messages(&mut active_stage, channel_id, token, batch) {
+                    } => match active_stage
+                        .get_svc_processor::<ironrdp_dvc::DrdynvcClient>()
+                        .and_then(|drdynvc| crate::easy_print::accept_messages(drdynvc, channel_id, token, batch))
+                    {
                         Some(batch) => ActiveSessionIteration::dvc(batch),
                         None => ActiveSessionIteration::outputs(Vec::new()),
                     },
                     #[cfg(all(windows, feature = "easy-print"))]
                     RdpInputEvent::EasyPrintChannelFailed { channel_id, token } => {
-                        match crate::easy_print::close_failed_channel(&mut active_stage, channel_id, token) {
+                        match active_stage
+                            .get_svc_processor_mut::<ironrdp_dvc::DrdynvcClient>()
+                            .and_then(|drdynvc| crate::easy_print::close_failed_channel(drdynvc, channel_id, token))
+                        {
                             Some((batch, None)) => ActiveSessionIteration::dvc(batch),
                             Some((batch, Some(tunnel))) => ActiveSessionIteration::tunnel(tunnel, (batch, Vec::new())),
                             None => ActiveSessionIteration::outputs(Vec::new()),

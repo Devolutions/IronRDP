@@ -1319,37 +1319,72 @@ mod tests {
         assert!(worker.poll().is_err());
     }
 
-    #[test]
-    fn worker_routes_jobs_to_the_printer_of_the_create_request() {
-        #[derive(Default)]
-        struct QueueRecorder(Arc<Mutex<Vec<String>>>);
+    /// The queue each job started on, and whether it carries an XPS document.
+    type StartedJobs = Arc<Mutex<Vec<(String, bool)>>>;
 
-        impl PrintSpooler for QueueRecorder {
-            fn create(&mut self, _file_id: u32, printer: &RdpdrPrinter, _xps: bool) -> SpoolerResult {
-                self.0.lock().unwrap().push(printer.name().to_owned());
-                Ok(())
-            }
+    /// A spooler that records the jobs it starts.
+    struct QueueRecorder(StartedJobs);
 
-            fn write(&mut self, _file_id: u32, _data: &[u8]) -> SpoolerResult {
-                Ok(())
-            }
-
-            fn close(&mut self, _file_id: u32) -> SpoolerResult {
-                Ok(())
-            }
-
-            fn abort(&mut self, _file_id: u32) {}
-
-            fn reset(&mut self) {}
+    impl PrintSpooler for QueueRecorder {
+        fn create(&mut self, _file_id: u32, printer: &RdpdrPrinter, xps: bool) -> SpoolerResult {
+            self.0.lock().unwrap().push((printer.name().to_owned(), xps));
+            Ok(())
         }
 
+        fn write(&mut self, _file_id: u32, _data: &[u8]) -> SpoolerResult {
+            Ok(())
+        }
+
+        fn close(&mut self, _file_id: u32) -> SpoolerResult {
+            Ok(())
+        }
+
+        fn abort(&mut self, _file_id: u32) {}
+
+        fn reset(&mut self) {}
+    }
+
+    fn two_printer_worker() -> (PrinterWorker, StartedJobs) {
         let queues = Arc::new(Mutex::new(Vec::new()));
         let printers = vec![
             RdpdrPrinter::new(7, "First".to_owned(), "Driver".to_owned()),
             RdpdrPrinter::new(8, "Second".to_owned(), "Driver".to_owned()),
         ];
-        let mut worker =
-            PrinterWorker::with_spooler(printers, Box::new(QueueRecorder(Arc::clone(&queues))), None).unwrap();
+        let worker = PrinterWorker::with_spooler(printers, Box::new(QueueRecorder(Arc::clone(&queues))), None).unwrap();
+        (worker, queues)
+    }
+
+    fn create_job(worker: &mut PrinterWorker, device_id: u32) {
+        let mut create = create_request("");
+        create.device_io_request.device_id = device_id;
+        worker.handle(PrinterIoRequest::Create(create)).unwrap();
+        assert_eq!(status(&wait_for_completion(worker)), NtStatus::SUCCESS);
+    }
+
+    // oracle: spec MS-RDPEPC §3.2.5.1.2 (the printer named by the Set XPS Mode message prints XPS files, and the others PRN files)
+    #[test]
+    fn only_the_printer_switched_to_xps_mode_starts_xps_jobs() {
+        let (mut worker, queues) = two_printer_worker();
+
+        create_job(&mut worker, 8);
+        worker.use_xps(8).unwrap();
+        worker.use_xps(9).unwrap();
+        create_job(&mut worker, 8);
+        create_job(&mut worker, 7);
+
+        assert_eq!(
+            *queues.lock().unwrap(),
+            [
+                ("Second".to_owned(), false),
+                ("Second".to_owned(), true),
+                ("First".to_owned(), false)
+            ]
+        );
+    }
+
+    #[test]
+    fn worker_routes_jobs_to_the_printer_of_the_create_request() {
+        let (mut worker, queues) = two_printer_worker();
 
         let mut create = create_request("");
         create.device_io_request.device_id = 8;
@@ -1378,7 +1413,7 @@ mod tests {
         close.device_io_request.device_id = 8;
         worker.handle(PrinterIoRequest::Close(close)).unwrap();
         assert_eq!(status(&wait_for_completion(&mut worker)), NtStatus::SUCCESS);
-        assert_eq!(*queues.lock().unwrap(), ["Second"]);
+        assert_eq!(*queues.lock().unwrap(), [("Second".to_owned(), false)]);
     }
 
     #[test]
