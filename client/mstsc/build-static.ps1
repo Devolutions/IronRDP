@@ -3,7 +3,7 @@
 Builds the single statically linked ironrdp-mstsc.exe and checks what it links.
 
 .DESCRIPTION
-Downloads the static Rustolonia host that matches the version pinned in app/Cargo.toml and verifies it against the release checksums.
+Downloads the static Rustolonia host that matches the version pinned in crates/ironrdp-mstsc/Cargo.toml and verifies it against the release checksums.
 Then builds the release executable and fails if it imports anything but Windows system libraries, delay-loads a library, or lacks the common controls manifest.
 #>
 [CmdletBinding()]
@@ -14,8 +14,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-if ((Get-Content (Join-Path $PSScriptRoot 'app\Cargo.toml') -Raw) -notmatch '(?m)^rustolonia = \{ version = "=(?<version>[0-9.]+)"') {
-    throw 'app/Cargo.toml does not pin an exact Rustolonia version.'
+if ((Get-Content (Join-Path $PSScriptRoot 'crates\ironrdp-mstsc\Cargo.toml') -Raw) -notmatch '(?m)^rustolonia = \{ version = "=(?<version>[0-9.]+)"') {
+    throw 'crates/ironrdp-mstsc/Cargo.toml does not pin an exact Rustolonia version.'
 }
 $version = $Matches.version
 $name = "rustolonia-host-$version-win-x64-static.tar.gz"

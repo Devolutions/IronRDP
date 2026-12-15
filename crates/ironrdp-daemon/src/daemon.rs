@@ -2832,7 +2832,7 @@ async fn consume_output(
                 // `ironrdp-agent session logoff` recognizes a logoff by finding the Set Error Info
                 // description from `ironrdp-pdu` in this message, so it must keep embedding the
                 // reason's description (`terminated_status_embeds_the_host_disconnect_description`).
-                guard.error = Some(reason.to_string());
+                guard.error = Some(format!("{reason:?}"));
                 let rail_changed = guard.rail.fail_pending_launches();
                 info!(?reason, "Session terminated");
                 rail_changed
@@ -4324,11 +4324,10 @@ mod tests {
             Arc::default(),
             Arc::new(AtomicU64::new(2)),
         ));
-        let reason = ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::LogoffByUser);
-        let description = reason.description();
+        let description = ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::LogoffByUser).description();
         output_tx
             .send(ironrdp_client::rdp::RdpOutputEvent::Terminated(Ok(
-                ironrdp_session::GracefulDisconnectReason::ErrorInfo(reason),
+                ironrdp_session::GracefulDisconnectReason::Other(description.clone()),
             )))
             .await
             .expect("send graceful termination");

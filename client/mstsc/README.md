@@ -15,7 +15,7 @@ Install Rust 1.94 or later, the MSVC build tools and Git, then run from this dir
 .\build-static.ps1
 ```
 
-The script downloads the static Rustolonia host that matches the version pinned in `app/Cargo.toml`, checks it against the checksums published with the release, and runs `cargo build --release --locked`.
+The script downloads the static Rustolonia host that matches the version pinned in `crates/ironrdp-mstsc/Cargo.toml`, checks it against the checksums published with the release, and runs `cargo build --release --locked`.
 It then fails unless the executable meets all of these conditions:
 
 - It imports only Windows system libraries and no C runtime library.
@@ -28,7 +28,7 @@ The Windows control is not: `mstscax.dll` stays a Windows-provided library that 
 
 The embedded control uses native Windows cursors rather than drawing pointers into desktop frames.
 Windows controls cursor presentation; hardware-plane use is not guaranteed.
-Legacy background-inverting pointer pixels remain limited by the [control's pointer decoder](../crates/ironrdp-activex/README.md).
+Legacy background-inverting pointer pixels remain limited by the [control's pointer decoder](../../crates/ironrdp-activex/README.md).
 
 ## Run
 
@@ -191,8 +191,8 @@ A `.rdp` file that asks for an unsupported feature, such as RemoteApp or USB red
 ## Artwork
 
 All artwork is original to this project and is not derived from any Microsoft resource.
-`assets\make-icon.py` draws the application icon procedurally, and `python assets\make-icon.py` regenerates `assets\app.ico`, which `app\build.rs` embeds.
-The glyphs in the dialog are vector paths drawn in `app\src\art.rs`.
+`assets\make-icon.py` draws the application icon procedurally, and `python assets\make-icon.py` regenerates `assets\app.ico`, which `crates\ironrdp-mstsc\build.rs` embeds.
+The glyphs in the dialog are vector paths drawn in `crates\ironrdp-mstsc\src\art.rs`.
 The layout follows the arrangement of the stock dialog, and the labels are short functional names such as **Computer** and **Connect**.
 The help and explanatory text is written for this project.
 
@@ -261,7 +261,7 @@ Check embedded native cursors from the repository root:
 
 ```powershell
 cargo test --locked -p ironrdp-activex --lib --no-run
-.\mstsc\tests\native-cursor.ps1 -TestExecutable <ironrdpax-test-executable>
+.\client\mstsc\tests\native-cursor.ps1 -TestExecutable <ironrdpax-test-executable>
 ```
 
 Use the executable path printed by Cargo.

@@ -1,5 +1,5 @@
 [workspace]
-members = ["app"]
+members = ["crates/ironrdp-mstsc"]
 resolver = "2"
 
 [workspace.package]

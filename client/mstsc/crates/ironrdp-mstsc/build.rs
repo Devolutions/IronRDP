@@ -14,14 +14,14 @@ const ICO_ENTRY_SIZE: usize = 16;
 
 fn main() {
     println!("cargo:rerun-if-changed=app.manifest");
-    println!("cargo:rerun-if-changed=../assets/app.ico");
+    println!("cargo:rerun-if-changed=../../assets/app.ico");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         let dir = std::env::var("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR for build scripts");
         let out = std::env::var("OUT_DIR").expect("Cargo sets OUT_DIR for build scripts");
         println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{dir}\\app.manifest");
 
-        let icon = std::fs::read(Path::new(&dir).join("../assets/app.ico")).expect("the icon must be readable");
+        let icon = std::fs::read(Path::new(&dir).join("../../assets/app.ico")).expect("the icon must be readable");
         let resource = Path::new(&out).join("icon.res");
         std::fs::write(&resource, icon_resource(&icon)).expect("the icon resource must be writable");
         println!("cargo:rustc-link-arg-bins={}", resource.display());

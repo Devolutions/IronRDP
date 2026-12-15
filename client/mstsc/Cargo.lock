@@ -1626,6 +1626,7 @@ dependencies = [
  "ironrdp-daemon",
  "ironrdp-displaycontrol",
  "ironrdp-egfx",
+ "ironrdp-error 0.2.1",
  "ironrdp-graphics",
  "ironrdp-input",
  "ironrdp-mstsgu",
@@ -2032,6 +2033,7 @@ dependencies = [
  "sha1 0.11.0",
  "tap",
  "x509-cert",
+ "zeroize",
 ]
 
 [[package]]

@@ -885,10 +885,10 @@ mod tests {
 
     /// The status message the daemon records when the host ends the session with `code`.
     fn host_ended_session_reason(code: ProtocolIndependentCode) -> String {
-        let reason = ironrdp_session::GracefulDisconnectReason::ErrorInfo(
-            ironrdp_pdu::rdp::server_error_info::ErrorInfo::ProtocolIndependentCode(code),
+        let reason = ironrdp_session::GracefulDisconnectReason::Other(
+            ironrdp_pdu::rdp::server_error_info::ErrorInfo::ProtocolIndependentCode(code).description(),
         );
-        reason.to_string()
+        format!("{reason:?}")
     }
 
     async fn assert_logoff_succeeds_when_the_host_ends_the_session_with(code: ProtocolIndependentCode) {
