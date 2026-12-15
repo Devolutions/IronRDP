@@ -167,8 +167,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCREATE,
     WM_NCDESTROY, WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERLEAVE, WM_POINTERUP,
-    WM_POINTERUPDATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE,
-    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_CHILD,
+    WM_POINTERUPDATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SHOWWINDOW,
+    WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_CHILD,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_TABSTOP, WS_VISIBLE, WindowFromPoint,
 };
 use windows::core::{s, w};
@@ -3548,8 +3548,48 @@ fn should_forward_windows_key(
     }
 
     // Preserve a release for a key forwarded before the host policy changed.
-    compatibility.enable_windows_key && keyboard_hooks_apply_remotely(compatibility.keyboard_hook_mode, fullscreen)
+    windows_keys_route_remotely(compatibility, fullscreen)
         || matches!(message, WM_KEYUP | WM_SYSKEYUP) && input_database.is_key_pressed(scancode)
+}
+
+fn windows_keys_route_remotely(compatibility: &CompatibilitySettings, fullscreen: bool) -> bool {
+    compatibility.enable_windows_key && keyboard_hooks_apply_remotely(compatibility.keyboard_hook_mode, fullscreen)
+}
+
+fn key_operation(message: u32, scancode: Scancode) -> Operation {
+    if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+        Operation::KeyPressed(scancode)
+    } else {
+        Operation::KeyReleased(scancode)
+    }
+}
+
+fn send_input_event(sender: &RdpInputSender, event: RdpInputEvent) {
+    if sender.try_send(event).is_err() {
+        tracing::warn!("Unable to enqueue ActiveX input for the RDP session");
+    }
+}
+
+/// Repeats a held key's make without releasing it, as typematic input does.
+fn send_key_repeats(sender: &RdpInputSender, scancode: Scancode, mut count: usize) {
+    use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent, KeyboardFlags};
+
+    let (extended, code) = scancode.as_u8();
+    let flags = if extended {
+        KeyboardFlags::EXTENDED
+    } else {
+        KeyboardFlags::empty()
+    };
+    while count != 0 {
+        let batch = count.min(FastPathInput::MAX_EVENTS);
+        count -= batch;
+        send_input_event(
+            sender,
+            RdpInputEvent::FastPath(
+                core::iter::repeat_n(FastPathInputEvent::KeyboardEvent(flags, code), batch).collect(),
+            ),
+        );
+    }
 }
 
 #[derive(Clone)]
@@ -6340,12 +6380,7 @@ fn handle_projected_rail_window_message(
             }
             drop(input_database);
             drop(compatibility);
-            let operation = if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
-                Operation::KeyPressed(scancode)
-            } else {
-                Operation::KeyReleased(scancode)
-            };
-            apply_projected_rail_input(context, [operation]);
+            apply_projected_rail_input(context, [key_operation(message, scancode)]);
             true
         }
         WM_MOUSEMOVE => {
@@ -9055,6 +9090,9 @@ pub(crate) struct Control {
     location_altitude: Cell<i32>,
     static_channels: RefCell<BTreeMap<String, ActiveXStaticChannelSpec>>,
     input_database: Rc<RefCell<InputDatabase>>,
+    /// INVARIANT: set by a reserved Ctrl+Alt+Home press and cleared only by Home's release or next fresh press,
+    /// so Home belongs to the connection-bar shortcut even if Ctrl or Alt is released first.
+    connection_bar_hotkey_down: Cell<bool>,
     touch_tracker: RefCell<TouchContactTracker>,
     pen_tracker: RefCell<PenContactTracker>,
     /// What the server's RDPEI channel accepts; touch and pen fall back to mouse emulation otherwise.
@@ -9515,6 +9553,7 @@ impl Control {
             location_altitude: Cell::new(0),
             static_channels: RefCell::new(BTreeMap::new()),
             input_database,
+            connection_bar_hotkey_down: Cell::new(false),
             touch_tracker: RefCell::new(TouchContactTracker::new()),
             pen_tracker: RefCell::new(PenContactTracker::new()),
             rdpei_input_state: Cell::new(RdpeiInputState::default()),
@@ -10471,6 +10510,40 @@ impl Control {
         self.show_connection_bar(window, true);
     }
 
+    fn focus_connection_bar(&self) {
+        if self.state.get() != ConnectionState::Connected || !self.settings.borrow().fullscreen {
+            return;
+        }
+        let native_shell_presentation = self.native_connection_bar_actions_enabled();
+        let (built_in_bar, host_owned_bar) = {
+            let settings = self.settings.borrow();
+            let compatibility = self.compatibility.borrow();
+            (
+                connection_bar_is_eligible(
+                    ConnectionState::Connected,
+                    &settings,
+                    &compatibility,
+                    native_shell_presentation,
+                ),
+                compatibility.display_connection_bar == VARIANT_FALSE.0,
+            )
+        };
+        if !built_in_bar {
+            if host_owned_bar {
+                self.fire_event(DISPID_ON_CONNECTION_BAR_PULL_DOWN, &[]);
+            }
+            return;
+        }
+
+        let window = self.connection_bar.get();
+        if window.0.is_null() || !unsafe { IsWindow(Some(window)) }.as_bool() {
+            return;
+        }
+        // UNTESTED: Keyboard access must reveal and focus the built-in bar; check hidden and visible bars on Windows.
+        self.show_connection_bar(window, false);
+        self.focus_connection_bar_button(window, HWND::default(), false);
+    }
+
     fn reset_connection_bar_auto_hide(&self, window: HWND) {
         if self.compatibility.borrow().pin_connection_bar != VARIANT_FALSE.0 {
             unsafe {
@@ -10526,6 +10599,11 @@ impl Control {
 
     fn hide_connection_bar(&self, window: HWND) {
         if self.connection_bar.get() != window || self.compatibility.borrow().pin_connection_bar != VARIANT_FALSE.0 {
+            return;
+        }
+        // The auto-hide timer keeps running, so the bar hides once keyboard focus leaves it.
+        let focus = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
+        if focus == window || unsafe { windows::Win32::UI::WindowsAndMessaging::IsChild(window, focus) }.as_bool() {
             return;
         }
         unsafe {
@@ -14947,10 +15025,8 @@ impl Control {
             return;
         }
 
-        if let Some(sender) = self.input_sender.borrow().as_ref()
-            && sender.try_send(RdpInputEvent::FastPath(fast_path)).is_err()
-        {
-            tracing::warn!("Unable to enqueue ActiveX input for the RDP session");
+        if let Some(sender) = self.input_sender.borrow().as_ref() {
+            send_input_event(sender, RdpInputEvent::FastPath(fast_path));
         }
     }
 
@@ -15817,10 +15893,6 @@ impl Control {
                 input_policy::update_super_pan(self, window);
                 true
             }
-            windows::Win32::UI::WindowsAndMessaging::WM_SETFOCUS => {
-                input_policy::update_super_pan(self, window);
-                false
-            }
             WM_UPDATE_CONNECTION_BAR => {
                 self.update_connection_bar();
                 true
@@ -15884,10 +15956,7 @@ impl Control {
                 if message == WM_KEYDOWN {
                     input_policy::handle_keyboard_hook_toggle(self, wparam);
                 }
-                // A hotkey's key-up needs no handling: its key-down never reached the session.
-                if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN)
-                    && input_policy::handle_hotkey_message(self, window, wparam, lparam)
-                {
+                if input_policy::handle_hotkey_message(self, window, message, wparam, lparam) {
                     return true;
                 }
                 let lparam = lparam.0 as u32;
@@ -15903,13 +15972,25 @@ impl Control {
                 ) {
                     return true;
                 }
+                let key_down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
+                let held = key_down && lparam & 0x4000_0000 != 0 && input_database.is_key_pressed(scancode);
                 drop(input_database);
                 drop(compatibility);
-                let operation = match message {
-                    WM_KEYDOWN | WM_SYSKEYDOWN => Operation::KeyPressed(scancode),
-                    _ => Operation::KeyReleased(scancode),
+                // A key-down message coalesces its typematic repeats into the low word's count.
+                let mut repeats = if key_down {
+                    usize::from((lparam & 0xffff) as u16).max(1)
+                } else {
+                    0
                 };
-                self.apply_input([operation]);
+                if !held {
+                    self.apply_input([key_operation(message, scancode)]);
+                    repeats = repeats.saturating_sub(1);
+                }
+                if repeats != 0
+                    && let Some(sender) = self.input_sender.borrow().as_ref()
+                {
+                    send_key_repeats(sender, scancode, repeats);
+                }
                 true
             }
             WM_POINTERENTER
@@ -15999,11 +16080,19 @@ impl Control {
                 self.release_input();
                 false
             }
+            WM_SETFOCUS => {
+                if let Err(error) = input_policy::capture_windows_keys(window) {
+                    tracing::error!(?error, "Unable to capture ActiveX Windows-key shortcuts");
+                }
+                input_policy::update_super_pan(self, window);
+                false
+            }
             WM_ENABLE => {
                 input_policy::update_super_pan(self, window);
                 false
             }
             WM_KILLFOCUS => {
+                input_policy::release_windows_key_hook(window);
                 self.release_input();
                 self.release_mouse_capture_if_idle(window);
                 true
@@ -20020,6 +20109,7 @@ unsafe extern "system" fn renderer_window_proc(hwnd: HWND, message: u32, wparam:
             LRESULT(0)
         }
         WM_NCDESTROY => {
+            input_policy::release_windows_key_hook(hwnd);
             let context = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ControlWindowContext;
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -24352,6 +24442,86 @@ try {
         assert_eq!(releases.len(), 2);
         assert!(!database.is_key_pressed(extended_control));
         assert!(!database.is_mouse_button_pressed(MouseButton::Left));
+    }
+
+    #[rstest::rstest]
+    #[case::letter(0x42, false, 0x30, 1)]
+    #[case::extended_right_control(0x11, true, 0x1d, 1)]
+    #[case::extended_arrow(0x25, true, 0x4b, 1)]
+    #[case::coalesced_repeats(0x42, false, 0x30, 3)]
+    fn renderer_key_repeat_preserves_remote_held_state(
+        #[case] virtual_key: usize,
+        #[case] extended: bool,
+        #[case] code: u8,
+        #[case] repeat_count: u32,
+    ) {
+        let control = Control::new();
+        control.compatibility.borrow_mut().allow_background_input = 1;
+        let (sender, mut receiver) = RdpInputSender::channel(4);
+        *control.input_sender.borrow_mut() = Some(sender);
+        control.state.set(ConnectionState::Connected);
+
+        // oracle: spec Microsoft Learn "WM_KEYDOWN message" §parameters (lParam bits 30, 24, and 0-15).
+        // oracle: reference Windows mstscax forwards a held key as make, a make per repeat, then break.
+        let extended_bit = if extended { 0x0100_0000 } else { 0 };
+        let key_data = extended_bit | (u32::from(code) << 16);
+        for (message, key_data) in [
+            (WM_KEYDOWN, key_data | 1),
+            (WM_KEYDOWN, 0x4000_0000 | key_data | repeat_count),
+            (WM_KEYUP, 0xc000_0000 | key_data | 1),
+        ] {
+            assert!(control.handle_activex_window_message(
+                HWND::default(),
+                message,
+                WPARAM(virtual_key),
+                LPARAM(key_data as isize),
+            ));
+        }
+
+        let mut events = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            let RdpInputEvent::FastPath(batch) = event else {
+                panic!("expected keyboard input");
+            };
+            events.extend(batch);
+        }
+        let flags = if extended {
+            KeyboardFlags::EXTENDED
+        } else {
+            KeyboardFlags::empty()
+        };
+        let mut expected = vec![FastPathInputEvent::KeyboardEvent(flags, code); 1 + repeat_count as usize];
+        expected.push(FastPathInputEvent::KeyboardEvent(flags | KeyboardFlags::RELEASE, code));
+        assert_eq!(events, expected);
+    }
+
+    #[test]
+    fn renderer_key_repeat_splits_an_oversized_fast_path_batch() {
+        // oracle: spec MS-RDPBCGR §2.2.8.1.2 (client fast-path numEvents is limited to 255).
+        // oracle: spec Microsoft Learn "WM_KEYDOWN message" §parameters (lParam bits 0-15).
+        let control = Control::new();
+        control.compatibility.borrow_mut().allow_background_input = 1;
+        let (sender, mut receiver) = RdpInputSender::channel(4);
+        *control.input_sender.borrow_mut() = Some(sender);
+
+        assert!(control.handle_activex_window_message(HWND::default(), WM_KEYDOWN, WPARAM(0x42), LPARAM(0x0030_0001)));
+        let _initial_make = receiver.try_recv().expect("initial make");
+        assert!(control.handle_activex_window_message(HWND::default(), WM_KEYDOWN, WPARAM(0x42), LPARAM(0x4030_0100)));
+
+        let mut count = 0;
+        while let Ok(event) = receiver.try_recv() {
+            let RdpInputEvent::FastPath(batch) = event else {
+                panic!("expected fast-path input");
+            };
+            assert!((1..=255).contains(&batch.len()));
+            assert!(
+                batch
+                    .iter()
+                    .all(|event| *event == FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x30))
+            );
+            count += batch.len();
+        }
+        assert_eq!(count, 256);
     }
 
     #[test]
