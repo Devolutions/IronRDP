@@ -796,7 +796,9 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             &drive_ids,
         )
         .map_err(IronError::from)?;
-        let drive_backend = (!drive_specs.is_empty())
+        // The callback turns drive redirection on, so drives can be added during the session (`add_drive`) when `drives` announces none at connect.
+        let drive_backend = drive_request_callback
+            .is_some()
             .then(|| WasmDriveBackend::new(drive_specs, WasmDriveProxy::new(input_events_tx.clone())));
 
         let ws = if let Some(protocols) = websocket_protocols {
@@ -1031,6 +1033,8 @@ pub(crate) enum RdpInputEvent {
     DriveRequest(crate::drive::DriveRequest),
     /// JS → drive backend: the answer to a [`Self::DriveRequest`].
     DriveReply(DriveReply),
+    /// JS → RDPDR channel: a drive to add, or the device ID of one to remove.
+    DriveChange(DriveChange),
     FastPath(FastPathInputEvents),
     Resize {
         width: u32,
@@ -1093,6 +1097,18 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    /// Drives can be added and removed only when a `drive_request_callback` turned drive redirection on at connect.
+    /// The capability is negotiated before the session starts.
+    fn drive_redirection(&self) -> Result<(), IronError> {
+        if self.drive_request_callback.is_some() {
+            Ok(())
+        } else {
+            Err(IronError::from(anyhow::Error::msg(
+                "drive redirection requires a drive_request_callback",
+            )))
+        }
+    }
+
     /// The camera's frame sink, when the `camera` extension turned the camera on.
     fn camera(&self) -> Result<&crate::camera::CameraSink, IronError> {
         self.camera
@@ -1671,6 +1687,20 @@ impl iron_remote_desktop::Session for Session {
                                 _ => Vec::new(),
                             }
                         }
+                        RdpInputEvent::DriveChange(change) => {
+                            let messages = active_stage
+                                .get_svc_processor_mut::<Rdpdr>()
+                                .map(|rdpdr| change_drive(rdpdr, change))
+                                .unwrap_or_default();
+                            if messages.is_empty() {
+                                Vec::new()
+                            } else {
+                                let frame = active_stage.process_svc_processor_messages(
+                                    ironrdp_svc::SvcProcessorMessages::<Rdpdr>::new(messages),
+                                )?;
+                                vec![ActiveStageOutput::ResponseFrame(frame)]
+                            }
+                        }
                         RdpInputEvent::TerminateSession => {
                             active_stage.graceful_shutdown()
                                 .context("graceful shutdown")?
@@ -2140,6 +2170,24 @@ impl iron_remote_desktop::Session for Session {
                     .map_err(IronError::from)?;
                 return Ok(JsValue::NULL);
             };
+            |add_drive: JsValue| {
+                self.drive_redirection()?;
+                let spec = parse_drive(add_drive).map_err(IronError::from)?;
+                self.input_events_tx
+                    .unbounded_send(RdpInputEvent::DriveChange(DriveChange::Add(spec)))
+                    .context("send drive addition")
+                    .map_err(IronError::from)?;
+                return Ok(JsValue::NULL);
+            };
+            |remove_drive: JsValue| {
+                self.drive_redirection()?;
+                let device_id = parse_drive_device_id(&into_object(remove_drive)?).map_err(IronError::from)?;
+                self.input_events_tx
+                    .unbounded_send(RdpInputEvent::DriveChange(DriveChange::Remove(device_id)))
+                    .context("send drive removal")
+                    .map_err(IronError::from)?;
+                return Ok(JsValue::NULL);
+            };
         }
 
         Err(
@@ -2303,36 +2351,111 @@ fn parse_drives(drives: JsValue) -> anyhow::Result<Vec<DriveSpec>> {
     let drives = drives
         .dyn_into::<js_sys::Array>()
         .map_err(|_| anyhow::anyhow!("expected an array"))?;
-    let mut specs = Vec::new();
-    for entry in drives.iter() {
-        let entry = entry
-            .dyn_into::<js_sys::Object>()
-            .map_err(|_| anyhow::anyhow!("expected drive objects"))?;
-        let get = |key: &str| {
-            js_sys::Reflect::get(&entry, &JsValue::from_str(key)).map_err(|e| anyhow::anyhow!("get `{key}`: {e:?}"))
-        };
-        let name = get("name")?.as_string().context("drive `name` must be a string")?;
-        let device_id = match get("deviceId")?.as_f64() {
-            Some(id) if id >= 1.0 && id <= f64::from(u32::MAX) && id.fract() == 0.0 => f64_to_u32_saturating_cast(id),
-            other => anyhow::bail!("invalid drive deviceId {other:?}"),
-        };
-        specs.push(DriveSpec { device_id, name });
-    }
+    let specs = drives.iter().map(parse_drive).collect::<anyhow::Result<Vec<_>>>()?;
     validate_drives(&specs)?;
     Ok(specs)
+}
+
+/// Parses one drive, `{ deviceId, name }`: an entry of `drives`, or the drive `add_drive` adds.
+fn parse_drive(drive: JsValue) -> anyhow::Result<DriveSpec> {
+    let entry = drive
+        .dyn_into::<js_sys::Object>()
+        .map_err(|_| anyhow::anyhow!("expected drive objects"))?;
+    let name = js_sys::Reflect::get(&entry, &JsValue::from_str("name"))
+        .map_err(|e| anyhow::anyhow!("get `name`: {e:?}"))?
+        .as_string()
+        .context("drive `name` must be a string")?;
+    let spec = DriveSpec {
+        device_id: parse_drive_device_id(&entry)?,
+        name,
+    };
+    validate_drive(&spec)?;
+    Ok(spec)
+}
+
+/// The `deviceId` of a drive object: a whole number from 1 up.
+fn parse_drive_device_id(entry: &js_sys::Object) -> anyhow::Result<u32> {
+    let device_id = js_sys::Reflect::get(entry, &JsValue::from_str("deviceId"))
+        .map_err(|e| anyhow::anyhow!("get `deviceId`: {e:?}"))?;
+    match device_id.as_f64() {
+        Some(id) if id >= 1.0 && id <= f64::from(u32::MAX) && id.fract() == 0.0 => Ok(f64_to_u32_saturating_cast(id)),
+        other => anyhow::bail!("invalid drive deviceId {other:?}"),
+    }
+}
+
+fn validate_drive(spec: &DriveSpec) -> anyhow::Result<()> {
+    anyhow::ensure!(!spec.name.is_empty(), "drive names must not be empty");
+    anyhow::ensure!(spec.name.len() <= 255, "drive names must be at most 255 bytes");
+    Ok(())
 }
 
 fn validate_drives(specs: &[DriveSpec]) -> anyhow::Result<()> {
     anyhow::ensure!(specs.len() <= MAX_DRIVES, "at most {MAX_DRIVES} drives");
     for (i, spec) in specs.iter().enumerate() {
-        anyhow::ensure!(!spec.name.is_empty(), "drive names must not be empty");
-        anyhow::ensure!(spec.name.len() <= 255, "drive names must be at most 255 bytes");
+        validate_drive(spec)?;
         anyhow::ensure!(
             specs[..i].iter().all(|other| other.device_id != spec.device_id),
             "duplicate drive deviceId"
         );
     }
     Ok(())
+}
+
+/// A drive JavaScript adds (`add_drive`) or removes (`remove_drive`) during the session.
+#[derive(Debug)]
+pub(crate) enum DriveChange {
+    Add(DriveSpec),
+    Remove(u32),
+}
+
+/// Applies `change` to the RDPDR channel and returns the PDUs to send.
+/// The server's answer to an added drive reaches JavaScript as an `announced` request, as for a drive announced at connect.
+/// A drive that could not be announced at all gets one too, rejected with STATUS_UNSUCCESSFUL.
+fn change_drive(rdpdr: &mut Rdpdr, change: DriveChange) -> Vec<ironrdp_svc::SvcMessage> {
+    match change {
+        DriveChange::Add(spec) => {
+            let device_id = spec.device_id;
+            add_drive(rdpdr, spec).unwrap_or_else(|error| {
+                warn!(device_id, %error, "Drive could not be added");
+                if let Some(drive) = drive_backend(rdpdr) {
+                    drive.not_added(device_id);
+                }
+                Vec::new()
+            })
+        }
+        DriveChange::Remove(device_id) => {
+            let removed = rdpdr.remove_drive(device_id);
+            if let Some(drive) = drive_backend(rdpdr) {
+                drive.forget(device_id);
+            }
+            removed.unwrap_or_else(|error| {
+                warn!(device_id, %error, "Drive could not be removed");
+                Vec::new()
+            })
+        }
+    }
+}
+
+/// Serves `spec` from the drive backend, then announces it on the channel.
+/// The backend serves the drive first because the channel asks it to activate the drive before announcing it.
+fn add_drive(rdpdr: &mut Rdpdr, spec: DriveSpec) -> anyhow::Result<Vec<ironrdp_svc::SvcMessage>> {
+    anyhow::ensure!(rdpdr.drive_hotplug_available(), "drive redirection is off");
+    let drive = drive_backend(rdpdr).context("no drive backend")?;
+    anyhow::ensure!(drive.drives().len() < MAX_DRIVES, "at most {MAX_DRIVES} drives");
+    let (device_id, name) = (spec.device_id, spec.name.clone());
+    drive.add(spec)?;
+    rdpdr.add_dynamic_drive(device_id, name).map_err(|error| {
+        if let Some(drive) = drive_backend(rdpdr) {
+            drive.forget(device_id);
+        }
+        anyhow::anyhow!("{error}")
+    })
+}
+
+fn drive_backend(rdpdr: &mut Rdpdr) -> Option<&mut WasmDriveBackend> {
+    rdpdr
+        .downcast_backend_mut::<WasmRdpdrBackend>()
+        .and_then(WasmRdpdrBackend::drive_mut)
 }
 
 /// The printers to announce: the `printers` extension when it was set,
@@ -2845,26 +2968,26 @@ fn attach_audio_and_printer_channels(
         if !audio {
             connector.attach_static_channel(Rdpsnd::new(Box::new(NoopRdpsndBackend)));
         }
-        let drives: Vec<(u32, String)> = drive_backend
-            .as_ref()
-            .map(|drive| {
-                drive
-                    .drives()
-                    .iter()
-                    .map(|spec| (spec.device_id, spec.name.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        // Drive redirection is configured whenever there is a drive backend, even with no drive yet.
+        // The capability must be negotiated for drives added later (`add_drive`).
+        let drives: Option<Vec<(u32, String)>> = drive_backend.as_ref().map(|drive| {
+            drive
+                .drives()
+                .iter()
+                .map(|spec| (spec.device_id, spec.name.clone()))
+                .collect()
+        });
         let printers = if printer_backend.is_some() {
             printers
         } else {
             Vec::new()
         };
+        let printer_ids = printers.iter().map(RdpdrPrinter::device_id).collect();
         let mut rdpdr = Rdpdr::new(
-            Box::new(WasmRdpdrBackend::new(printer_backend, drive_backend)),
+            Box::new(WasmRdpdrBackend::new(printer_backend, printer_ids, drive_backend)),
             computer_name,
         );
-        if !drives.is_empty() {
+        if let Some(drives) = drives {
             rdpdr = rdpdr.with_drives(Some(drives));
         }
         let rdpdr = printers.into_iter().fold(rdpdr, Rdpdr::with_redirected_printer);
@@ -3291,6 +3414,7 @@ fn sync_canvas(gui: &mut Canvas, image: &DecodedImage, framebuffer_size: &mut (u
 mod tests {
     use futures_util::io::Cursor;
     use iron_remote_desktop::IronError as _;
+    use ironrdp_svc::SvcMessage;
 
     use super::*;
 
@@ -3715,6 +3839,295 @@ mod tests {
             .expect("combined backend");
         assert!(backend.printer().is_none());
         assert!(backend.drive_mut().is_some_and(|drive| drive.has_drive(100)));
+    }
+
+    /// A connector with the session's RDPDR channel for printer 7, whose backends report to the receiver.
+    /// `drives` gives the drive backend and the drives it announces at connect; `None` leaves drive redirection off.
+    fn device_connector(drives: Option<Vec<DriveSpec>>) -> (ClientConnector, mpsc::UnboundedReceiver<RdpInputEvent>) {
+        let (tx, rx) = mpsc::unbounded();
+        let mut connector = ClientConnector::new(
+            connector_config(
+                false,
+                SecurityConfig {
+                    enable_credssp: true,
+                    enable_standard_rdp_security: false,
+                },
+            ),
+            core::net::SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 33899)),
+        );
+        let drive_backend = drives.map(|drives| WasmDriveBackend::new(drives, WasmDriveProxy::new(tx.clone())));
+        attach_audio_and_printer_channels(
+            &mut connector,
+            None,
+            Some(WasmPrinterBackend::new(crate::printer::WasmPrinterMessageProxy::new(
+                tx,
+            ))),
+            vec![
+                RdpdrPrinter::new(7, "Test printer".to_owned(), DEFAULT_PRINTER_DRIVER_NAME.to_owned())
+                    .with_default(true),
+            ],
+            drive_backend,
+            "test".to_owned(),
+        );
+        (connector, rx)
+    }
+
+    fn server_pdu(rdpdr: &mut Rdpdr, pdu: &ironrdp::rdpdr::pdu::RdpdrPdu) -> Vec<SvcMessage> {
+        use ironrdp_svc::SvcProcessor as _;
+
+        rdpdr
+            .process(&ironrdp_core::encode_vec(pdu).expect("encode server PDU"))
+            .expect("process server PDU")
+    }
+
+    /// Runs the channel's initialization as Windows does, to the user's logon; returns what the client sent.
+    fn log_on(rdpdr: &mut Rdpdr) -> Vec<SvcMessage> {
+        use ironrdp::rdpdr::pdu::RdpdrPdu;
+        use ironrdp::rdpdr::pdu::efs::{
+            CapabilityMessage, CoreCapability, CoreCapabilityKind, VERSION_MINOR_12, VersionAndIdPdu,
+            VersionAndIdPduKind,
+        };
+
+        let version = |kind| {
+            RdpdrPdu::VersionAndIdPdu(VersionAndIdPdu {
+                version_major: 1,
+                version_minor: VERSION_MINOR_12,
+                client_id: 3,
+                kind,
+            })
+        };
+        let mut sent = server_pdu(rdpdr, &version(VersionAndIdPduKind::ServerAnnounceRequest));
+        sent.extend(server_pdu(
+            rdpdr,
+            &RdpdrPdu::CoreCapability(CoreCapability {
+                capabilities: vec![
+                    CapabilityMessage::new_general(0),
+                    CapabilityMessage::new_printer(),
+                    CapabilityMessage::new_drive(),
+                ],
+                kind: CoreCapabilityKind::ServerCoreCapabilityRequest,
+            }),
+        ));
+        sent.extend(server_pdu(rdpdr, &version(VersionAndIdPduKind::ServerClientIdConfirm)));
+        sent.extend(server_pdu(rdpdr, &RdpdrPdu::UserLoggedon));
+        sent
+    }
+
+    fn answer_announce(
+        rdpdr: &mut Rdpdr,
+        device_id: u32,
+        result_code: ironrdp::rdpdr::pdu::efs::NtStatus,
+    ) -> Vec<SvcMessage> {
+        server_pdu(
+            rdpdr,
+            &ironrdp::rdpdr::pdu::RdpdrPdu::ServerDeviceAnnounceResponse(
+                ironrdp::rdpdr::pdu::efs::ServerDeviceAnnounceResponse { device_id, result_code },
+            ),
+        )
+    }
+
+    /// A device list the client sent, with its devices' IDs.
+    #[derive(Debug, PartialEq)]
+    enum DeviceList {
+        Announce(Vec<u32>),
+        Remove(Vec<u32>),
+    }
+
+    /// The device lists among `messages`, in order.
+    fn device_lists(messages: &[SvcMessage]) -> Vec<DeviceList> {
+        use ironrdp::rdpdr::pdu::efs::{ClientDeviceListAnnounce, ClientDeviceListRemove, DeviceAnnounceHeader};
+        use ironrdp::rdpdr::pdu::{PacketId, SharedHeader};
+
+        messages
+            .iter()
+            .filter_map(|message| {
+                let pdu = message.encode_unframed_pdu().expect("encode PDU");
+                let mut src = ironrdp_core::ReadCursor::new(&pdu);
+                match SharedHeader::decode(&mut src).expect("decode header").packet_id {
+                    PacketId::CoreDevicelistAnnounce => {
+                        let list = ClientDeviceListAnnounce::decode(&mut src).expect("decode announcement");
+                        Some(DeviceList::Announce(
+                            list.device_list.iter().map(DeviceAnnounceHeader::device_id).collect(),
+                        ))
+                    }
+                    PacketId::CoreDevicelistRemove => Some(DeviceList::Remove(
+                        ClientDeviceListRemove::decode(&mut src)
+                            .expect("decode removal")
+                            .device_list,
+                    )),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    /// The `announced` notifications JavaScript was sent, as (device ID, accepted, NTSTATUS).
+    fn announcements(rx: &mut mpsc::UnboundedReceiver<RdpInputEvent>) -> Vec<(u32, bool, u32)> {
+        let mut seen = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let RdpInputEvent::DriveRequest(crate::drive::DriveRequest {
+                device_id,
+                op: crate::drive::DriveOp::Announced { accepted, result_code },
+                ..
+            }) = event
+            {
+                seen.push((device_id, accepted, result_code));
+            }
+        }
+        seen
+    }
+
+    fn thesis(device_id: u32) -> DriveSpec {
+        DriveSpec {
+            device_id,
+            name: "Thesis".to_owned(),
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_drive_added_during_the_session_is_announced_answered_and_removed() {
+        // oracle: spec MS-RDPEFS §3.2.5.1.9 (a later announcement holds only devices not announced before) and §3.2.5.2.2 (a removal withdraws an announced drive).
+        use ironrdp::rdpdr::pdu::efs::NtStatus;
+
+        let (mut connector, mut rx) = device_connector(Some(Vec::new()));
+        let rdpdr = connector
+            .get_static_channel_processor_mut::<Rdpdr>()
+            .expect("RDPDR attached");
+        assert!(
+            rdpdr.drive_hotplug_available(),
+            "drive redirection is on with no drive yet"
+        );
+        assert_eq!(
+            device_lists(&log_on(rdpdr)).last(),
+            Some(&DeviceList::Announce(vec![7])),
+            "the printer alone"
+        );
+        answer_announce(rdpdr, 7, NtStatus::SUCCESS);
+
+        let added = change_drive(rdpdr, DriveChange::Add(thesis(1000)));
+        assert_eq!(device_lists(&added), [DeviceList::Announce(vec![1000])]);
+        let announcement = added[0].encode_unframed_pdu().expect("encode announcement");
+        assert!(
+            announcement.ends_with(b"Thesis\0"),
+            "the drive is announced by its name"
+        );
+
+        answer_announce(rdpdr, 1000, NtStatus::SUCCESS);
+        assert_eq!(
+            announcements(&mut rx),
+            [(1000, true, 0)],
+            "the answer reaches JavaScript"
+        );
+
+        let removed = change_drive(rdpdr, DriveChange::Remove(1000));
+        assert_eq!(device_lists(&removed), [DeviceList::Remove(vec![1000])]);
+        assert!(!drive_backend(rdpdr).expect("drive backend").has_drive(1000));
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_drive_added_before_logon_is_announced_with_the_other_devices() {
+        // oracle: mutant a drive added before logon announced on its own, or never announced.
+        let (mut connector, _rx) = device_connector(Some(Vec::new()));
+        let rdpdr = connector
+            .get_static_channel_processor_mut::<Rdpdr>()
+            .expect("RDPDR attached");
+        assert!(change_drive(rdpdr, DriveChange::Add(thesis(1000))).is_empty());
+        assert_eq!(
+            device_lists(&log_on(rdpdr)).last(),
+            Some(&DeviceList::Announce(vec![7, 1000]))
+        );
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_rejected_drive_is_reported_to_javascript_and_withdrawn() {
+        // oracle: spec MS-RDPEFS §2.2.2.1 (a nonzero ResultCode rejects the device).
+        use ironrdp::rdpdr::pdu::efs::NtStatus;
+
+        let (mut connector, mut rx) = device_connector(Some(Vec::new()));
+        let rdpdr = connector
+            .get_static_channel_processor_mut::<Rdpdr>()
+            .expect("RDPDR attached");
+        log_on(rdpdr);
+        change_drive(rdpdr, DriveChange::Add(thesis(1000)));
+
+        let withdrawn = answer_announce(rdpdr, 1000, NtStatus::ACCESS_DENIED);
+        assert_eq!(device_lists(&withdrawn), [DeviceList::Remove(vec![1000])]);
+        assert_eq!(
+            announcements(&mut rx),
+            [(1000, false, u32::from(NtStatus::ACCESS_DENIED))]
+        );
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn the_printers_answer_goes_to_the_printer_and_a_removed_drives_to_javascript() {
+        // oracle: mutant an announce response routed by the drives the backend still serves.
+        use ironrdp::rdpdr::pdu::efs::NtStatus;
+
+        let (mut connector, mut rx) = device_connector(Some(Vec::new()));
+        let rdpdr = connector
+            .get_static_channel_processor_mut::<Rdpdr>()
+            .expect("RDPDR attached");
+        log_on(rdpdr);
+        announcements(&mut rx);
+        answer_announce(rdpdr, 7, NtStatus::SUCCESS);
+        assert!(
+            matches!(rx.try_recv(), Ok(RdpInputEvent::Printer(_))),
+            "the printer's answer goes to the printer"
+        );
+
+        // A drive removed before the server answered is withdrawn once it answers, and the answer still reaches JavaScript.
+        change_drive(rdpdr, DriveChange::Add(thesis(1000)));
+        assert!(change_drive(rdpdr, DriveChange::Remove(1000)).is_empty());
+        let removed = answer_announce(rdpdr, 1000, NtStatus::SUCCESS);
+        assert_eq!(device_lists(&removed), [DeviceList::Remove(vec![1000])]);
+        assert_eq!(announcements(&mut rx), [(1000, true, 0)]);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_drive_that_cannot_be_added_is_reported_as_never_announced() {
+        // oracle: spec MS-RDPEFS §2.2.1.3 (device IDs are unique on the channel, printers included).
+        use ironrdp::rdpdr::pdu::efs::NtStatus;
+
+        let (mut connector, mut rx) = device_connector(Some(vec![thesis(1000)]));
+        let rdpdr = connector
+            .get_static_channel_processor_mut::<Rdpdr>()
+            .expect("RDPDR attached");
+        log_on(rdpdr);
+        announcements(&mut rx);
+
+        assert!(
+            change_drive(rdpdr, DriveChange::Add(thesis(7))).is_empty(),
+            "the printer's device ID"
+        );
+        assert!(
+            change_drive(rdpdr, DriveChange::Add(thesis(1000))).is_empty(),
+            "a drive already added"
+        );
+        let unsuccessful = u32::from(NtStatus::UNSUCCESSFUL);
+        assert_eq!(
+            announcements(&mut rx),
+            [(7, false, unsuccessful), (1000, false, unsuccessful)]
+        );
+        let drive = drive_backend(rdpdr).expect("drive backend");
+        assert!(!drive.has_drive(7));
+        assert!(drive.has_drive(1000), "the drive already added stays");
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_session_without_a_drive_callback_takes_no_drives() {
+        // oracle: mutant drive redirection negotiated, or a drive announced, without a drive_request_callback.
+        let (mut connector, _rx) = device_connector(None);
+        let rdpdr = connector
+            .get_static_channel_processor_mut::<Rdpdr>()
+            .expect("RDPDR attached");
+        assert!(!rdpdr.drive_hotplug_available());
+        assert!(change_drive(rdpdr, DriveChange::Add(thesis(1000))).is_empty());
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
