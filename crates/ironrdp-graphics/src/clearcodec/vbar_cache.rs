@@ -95,6 +95,44 @@ impl VBarCache {
         index
     }
 
+    /// Reuse the evicted short column's allocation when the ring wraps.
+    pub(super) fn store_short_column(&mut self, y_on: u8, pixel_count: u8, data: &[u8]) -> u16 {
+        let index = self.short_vbar_cursor;
+        let slot = self.short_vbar_storage[usize::from(index)].get_or_insert_with(|| ShortVBar {
+            y_on,
+            pixel_count,
+            pixels: Vec::new(),
+        });
+        slot.y_on = y_on;
+        slot.pixel_count = pixel_count;
+        slot.pixels.clear();
+        slot.pixels.extend_from_slice(data);
+        self.short_vbar_cursor = (index + 1) % SHORT_VBAR_WRAP;
+        index
+    }
+
+    /// Store a validated short reference directly into the next full slot
+    /// and lend it to the compositor until the next cache operation.
+    pub(super) fn expand_short_column(&mut self, index: u16, y_on: u8, height: u16, background: [u8; 3]) -> &[u8] {
+        let short = self.short_vbar_storage.get(usize::from(index)).and_then(Option::as_ref);
+        let slot =
+            self.vbar_storage[usize::from(self.vbar_cursor)].get_or_insert_with(|| FullVBar { pixels: Vec::new() });
+        let pixels = &mut slot.pixels;
+        pixels.resize(usize::from(height) * 3, 0);
+        let start = usize::from(y_on) * 3;
+        let data = short.map_or(&[][..], |bar| bar.pixels.as_slice());
+        let end = start + data.len();
+        for pixel in pixels[..start].chunks_exact_mut(3) {
+            pixel.copy_from_slice(&background);
+        }
+        pixels[start..end].copy_from_slice(data);
+        for pixel in pixels[end..].chunks_exact_mut(3) {
+            pixel.copy_from_slice(&background);
+        }
+        self.vbar_cursor = (self.vbar_cursor + 1) % VBAR_WRAP;
+        pixels
+    }
+
     /// Reconstruct a full V-bar from a short V-bar and background color.
     ///
     /// The full V-bar has:

@@ -495,11 +495,15 @@ fn session_encoder_decoder_stay_synchronized_across_50_frames() {
 
 /// Build a 4x4 stream: an optional residual, then one band over column 1, rows 0-3, with the given background and V-bar.
 fn make_one_band_stream(residual: &[u8], bkg_bgr: [u8; 3], vbar: &[u8]) -> Vec<u8> {
+    make_band_ending_at(3, residual, bkg_bgr, vbar)
+}
+
+fn make_band_ending_at(y_end: u16, residual: &[u8], bkg_bgr: [u8; 3], vbar: &[u8]) -> Vec<u8> {
     let mut bands_data = Vec::new();
     bands_data.extend_from_slice(&1u16.to_le_bytes()); // x_start
     bands_data.extend_from_slice(&1u16.to_le_bytes()); // x_end
     bands_data.extend_from_slice(&0u16.to_le_bytes()); // y_start
-    bands_data.extend_from_slice(&3u16.to_le_bytes()); // y_end
+    bands_data.extend_from_slice(&y_end.to_le_bytes());
     bands_data.extend_from_slice(&bkg_bgr);
     bands_data.extend_from_slice(vbar);
 
@@ -623,4 +627,39 @@ fn large_but_reasonable_dimensions_accepted() {
     assert_eq!(result.len(), 1920 * 1080 * 4);
     // Spot-check first pixel
     assert_eq!(&result[..4], &[0x42, 0x42, 0x42, 0xFF]);
+}
+
+// oracle: MS-RDPEGFX 2.2.4.1.1.2.1.1.3. The miss inserts a short
+// and a full V-bar. Clipping its destination does not remove the miss.
+#[test]
+fn clipped_column_can_be_reused_from_both_caches() {
+    let mut decoder = ClearCodecDecoder::new();
+    let miss = make_one_band_stream(&[], [1, 2, 3], &[1, 2, 4, 5, 6]);
+    // Column 1 falls outside a one-pixel wide destination.
+    assert_eq!(decoder.decode(&miss, 1, 4).unwrap(), [0; 16]);
+
+    let full = make_one_band_stream(&[], [7, 8, 9], &[0, 0x80]);
+    let pixels = decoder.decode(&full, 2, 4).unwrap();
+    assert_eq!(bgr_at(&pixels, 2, 1, 0), [1, 2, 3]);
+    assert_eq!(bgr_at(&pixels, 2, 1, 1), [4, 5, 6]);
+
+    // A short hit reuses only the foreground at a new yOn.
+    let short = make_one_band_stream(&[], [7, 8, 9], &[0, 0x40, 2]);
+    let pixels = decoder.decode(&short, 2, 4).unwrap();
+    assert_eq!(bgr_at(&pixels, 2, 1, 1), [7, 8, 9]);
+    assert_eq!(bgr_at(&pixels, 2, 1, 2), [4, 5, 6]);
+}
+
+// oracle: MS-RDPEGFX 2.2.4.1.1.2.1. The band ends at yEnd, inclusive.
+// Pixels below it must retain the residual color.
+#[test]
+fn full_column_hit_stops_at_the_current_band_bottom() {
+    let mut decoder = ClearCodecDecoder::new();
+    let miss = make_one_band_stream(&[], [1, 2, 3], &[0, 0]);
+    decoder.decode(&miss, 2, 4).unwrap();
+    let residual = make_solid_residual(7, 8, 9, 8);
+    let hit = make_band_ending_at(1, &residual, [0; 3], &[0, 0x80]);
+    let pixels = decoder.decode(&hit, 2, 4).unwrap();
+    assert_eq!(bgr_at(&pixels, 2, 1, 1), [1, 2, 3]);
+    assert_eq!(bgr_at(&pixels, 2, 1, 2), [7, 8, 9]);
 }
