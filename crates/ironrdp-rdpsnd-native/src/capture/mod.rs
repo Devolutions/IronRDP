@@ -961,14 +961,47 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), [7, 0].repeat(6));
     }
 
+    // oracle: mutant replacing the Open packet size with the callback argument during a format change.
+    #[test]
+    fn both_format_change_callbacks_keep_the_open_packet_size() {
+        let (state, rx) = mono_packet_sink();
+        let mut backend = RdpeaiCaptureBackend::new();
+        backend.sink_state = Arc::new(state);
+        let stop = backend.stop_signal();
+
+        // Open established four bytes per packet.
+        // Pass contradictory sizes directly to the backend to expose which value controls packetization.
+        assert!(backend.set_format(&pcm_format(2, 16_000, 16), 8));
+        push_samples(&backend.sink_state, [1].into_iter(), &stop);
+        assert_eq!(rx.try_recv().unwrap(), [1, 0, 1, 0]);
+
+        let mut confirmations = 0;
+        let changed = backend
+            .set_format_ordered(&pcm_format(1, 16_000, 16), 2, &mut || {
+                confirmations += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert!(changed);
+        assert_eq!(confirmations, 1);
+        push_samples(&backend.sink_state, [2, 3].into_iter(), &stop);
+        assert_eq!(rx.try_recv().unwrap(), [2, 0, 3, 0]);
+        assert!(rx.try_recv().is_err());
+    }
+
+    // oracle: spec MS-RDPEAI §3.2.5.3.1
+    // The first stereo packet must follow confirmation even if the mono input callback is already running.
     #[test]
     fn format_confirmation_precedes_concurrent_capture() {
-        let format = pcm_format(1, 16000, 16);
+        let format = pcm_format(2, 16_000, 16);
         let events = Arc::new(Mutex::new(Vec::new()));
         let packet_events = Arc::clone(&events);
         let mut backend = RdpeaiCaptureBackend::new();
         *backend.sink_state.lock().unwrap() = Some(SinkState {
-            sink: Box::new(move |_| packet_events.lock().unwrap().push("data")),
+            sink: Box::new(move |packet| {
+                assert_eq!(packet, [0x34, 0x12, 0x34, 0x12]);
+                packet_events.lock().unwrap().push("data");
+            }),
             packet_size: 4,
             encoder: None,
             source: stream_config(&pcm_format(1, 16_000, 16)),
@@ -993,7 +1026,7 @@ mod tests {
             let finished_tx = finished_tx.clone();
             worker = Some(thread::spawn(move || {
                 started_tx.send(()).unwrap();
-                push_samples(&sink_state, [1i16, 2].into_iter(), &stop_signal);
+                push_samples(&sink_state, [0x1234].into_iter(), &stop_signal);
                 finished_tx.send(()).unwrap();
             }));
             started_rx.recv().unwrap();
