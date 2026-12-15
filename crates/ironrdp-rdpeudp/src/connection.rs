@@ -213,12 +213,15 @@ const HANDSHAKE_RETRANSMIT_LIMIT: u8 = 5;
 const SEND_BUFFER_WINDOW_MULTIPLE: usize = 8;
 
 /// Bytes reserved in a version 1/2 Source Packet for the FEC header (8), an ACK
-/// vector of up to [`V1_ACK_VECTOR_MAX_ELEMENTS`] elements with its size field and
+/// vector of [`V1_DATA_ACK_ELEMENTS`] elements with its size field and
 /// DWORD padding (36), an optional ACK-of-ACKs header (4) and the source payload
 /// header (8).
 const V1_DATA_OVERHEAD: usize = 8 + 36 + 4 + 8;
-/// Elements kept in an outgoing version 1/2 ACK vector; the oldest runs are dropped.
-const V1_ACK_VECTOR_MAX_ELEMENTS: usize = 32;
+/// Space guaranteed for ACK runs even on a maximum-size Source Packet.
+const V1_DATA_ACK_ELEMENTS: usize = 32;
+/// A standalone ACK can carry a much more fragmented receive window. Even
+/// with padding and AckOfAcks this fits the 1132-byte minimum negotiated MTU.
+const V1_ACK_VECTOR_MAX_ELEMENTS: usize = 1024;
 /// MS-RDPEUDP 2.2.2.6: an ACK-of-ACKs SHOULD follow every 20 datagrams.
 const V1_ACK_OF_ACKS_INTERVAL: u32 = 20;
 
@@ -861,9 +864,9 @@ impl RdpeudpConnection {
             return None;
         }
 
-        // First, drain any pre-built transmits (handshake packets)
+        // First, drain pre-built handshake packets and extended ACKs.
         if let Some(t) = self.pending_transmits.pop_front() {
-            trace!(len = t.contents.len(), "Sent handshake datagram");
+            trace!(len = t.contents.len(), "Sent queued datagram");
             self.timers.set(Timer::KeepAlive, now + self.config.keep_alive_interval);
             return Some(t);
         }
@@ -2646,12 +2649,18 @@ impl RdpeudpConnection {
 
     /// MS-RDPEUDP 3.1.5.1.4: an ACK datagram carrying one Source Packet.
     fn build_v1_data_packet(&mut self, channel_seq: u64, data: Vec<u8>, now: MonotonicInstant) -> Option<Transmit> {
-        let _ = now;
         let mut flags = V1Flags::DATA;
         if self.v1_cwr_pending {
             flags |= V1Flags::CWR;
         }
-        let (header, ack_vector) = self.build_v1_ack_parts(flags)?;
+        let (header, mut ack_vector) = self.build_v1_ack_parts(flags)?;
+        // The vector counts down from snSourceAck. Omitting a gap to fit
+        // an older run would acknowledge the wrong packets. Use any spare
+        // DWORDs in this datagram and queue a full standalone ACK if needed.
+        let spare = self.max_payload().saturating_sub(data.len());
+        let capacity = V1_DATA_ACK_ELEMENTS + spare / 4 * 4;
+        let follow_up = self.ack_pending && ack_vector.elements.len() > capacity;
+        ack_vector.elements.truncate(capacity);
         let ack_of_acks = self.take_v1_ack_of_acks();
 
         let sn_coded = self.v1_next_coded;
@@ -2689,7 +2698,14 @@ impl RdpeudpConnection {
         );
         self.v1_cwr_pending = false;
         self.v1_stats.data_out += 1;
-        self.finish_v1_acknowledgement();
+        if follow_up {
+            self.v1_stats.acks_sent += 1;
+            if let Some(ack) = self.build_v1_standalone_ack(now) {
+                self.pending_transmits.push_back(ack);
+            }
+        } else {
+            self.finish_v1_acknowledgement();
+        }
         Some(Transmit { contents })
     }
 
@@ -2952,6 +2968,48 @@ mod v1_tests {
         assert!(conn.reliability.has_pending());
         conn.v1_since_ack_of_acks = V1_ACK_OF_ACKS_INTERVAL - 1;
         assert_eq!(conn.take_v1_ack_of_acks().unwrap().reset_seq_num, LOCAL_ISN);
+    }
+
+    // oracle: MS-RDPEUDP 3.1.5.1.2. snSourceAck stays at the highest
+    // packet and every intervening gap counts toward the vector position.
+    #[test]
+    fn fragmented_window_still_acknowledges_a_repeated_prefix() {
+        for (spare, expected_packets) in [(None, 1), (Some(64), 1), (Some(0), 2)] {
+            let mut conn = established(2);
+            let packet = |n| server_datagram(LOCAL_ISN, &[(true, 1)], Some((REMOTE_ISN + n, b"x")));
+            conn.handle_datagram(&mut packet(1), at(30)).unwrap();
+            assert_eq!(conn.poll_event(), Some(Event::DataReceived(b"x".to_vec())));
+            let _lost = conn.poll_transmit(at(30)).unwrap();
+
+            // The next 40 positions alternate missing and received.
+            for n in (3..=41).step_by(2) {
+                conn.handle_datagram(&mut packet(n), at(40)).unwrap();
+            }
+            conn.handle_datagram(&mut packet(1), at(50)).unwrap();
+            assert!(conn.poll_event().is_none());
+            if let Some(bytes) = spare {
+                conn.send(vec![42; conn.max_payload() - bytes]).unwrap();
+            }
+            let mut sent = 0;
+            let mut covered = false;
+            let mut saw_data = false;
+            while let Some(tx) = conn.poll_transmit(at(50)) {
+                sent += 1;
+                assert!(tx.contents.len() <= usize::from(conn.mtu().unwrap()));
+                let ack = decode::<V1Datagram>(&tx.contents).unwrap();
+                assert_eq!(ack.header.sn_source_ack, REMOTE_ISN + 41);
+                saw_data |= ack.data.is_some();
+                let elements = ack.ack_vector.unwrap().elements;
+                for (i, element) in elements.iter().enumerate() {
+                    assert_eq!(element.length, 0);
+                    assert_eq!(element.state.is_received(), i % 2 == 0);
+                }
+                covered |= elements.len() == 41;
+            }
+            assert_eq!(saw_data, spare.is_some());
+            assert_eq!(sent, expected_packets);
+            assert!(covered, "no ACK reached the first packet (spare={spare:?})");
+        }
     }
 
     fn config() -> ConnectionConfig {
