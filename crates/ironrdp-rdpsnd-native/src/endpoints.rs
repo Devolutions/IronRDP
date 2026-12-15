@@ -15,7 +15,7 @@ use ironrdp_rdpaudio::{AudioDeviceType, AudioEndpoint, AudioEndpointProvider};
 use ironrdp_rdpeai::client::{AudioPacketSink, PduResult, RdpeaiCaptureHandler};
 use ironrdp_rdpsnd::client::RdpsndClientHandler;
 use ironrdp_rdpsnd::pdu::{AudioFormat, AudioFormatFlags, PitchPdu, VolumePdu};
-use tracing::{debug, info};
+use tracing::debug;
 
 use crate::capture::{CaptureConfig, RdpeaiCaptureBackend};
 use crate::cpal::{PlaybackConfig, RdpsndBackend};
@@ -62,7 +62,7 @@ impl AudioEndpointProvider for NativeEndpointProvider {
             .server_defaults
             .get(&direction)
             .map(|endpoint_id| endpoint_id.as_str());
-        let endpoints = to_endpoints(&devices, preferred, persistent_id);
+        let endpoints = to_endpoints(&devices, preferred, &persistent_id);
         debug!(?device_type, count = endpoints.len(), "Listed audio endpoints");
         endpoints
     }
@@ -72,7 +72,7 @@ impl AudioEndpointProvider for NativeEndpointProvider {
             return;
         }
         let direction = direction(device_type);
-        info!(
+        debug!(
             ?device_type,
             endpoint = endpoint.name,
             "Server chose a default audio device"
@@ -91,7 +91,7 @@ impl AudioEndpointProvider for NativeEndpointProvider {
 pub fn to_endpoints(
     devices: &[AudioDeviceInfo],
     preferred: Option<&str>,
-    persistent_id: impl Fn(&AudioDeviceInfo) -> Option<String>,
+    persistent_id: &dyn Fn(&AudioDeviceInfo) -> Option<String>,
 ) -> Vec<AudioEndpoint> {
     let preferred = preferred.filter(|preferred| devices.iter().any(|device| device.id == *preferred));
     devices

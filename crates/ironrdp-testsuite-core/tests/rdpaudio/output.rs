@@ -7,8 +7,8 @@ use ironrdp_rdpaudio::AudioEndpoint;
 use ironrdp_rdpaudio::output::{AudioOutputDataClient, PlaybackEndpoint, SetPlaybackDevicePdu};
 use ironrdp_rdpsnd::client::RdpsndClientHandler;
 use ironrdp_rdpsnd::pdu::{
-    AudioFormat, ClientAudioOutputPdu, PitchPdu, ServerAudioFormatPdu, ServerAudioOutputPdu, Version, VolumePdu,
-    WaveFormat,
+    AudioFormat, ClientAudioOutputPdu, PitchPdu, QualityMode, QualityModePdu, ServerAudioFormatPdu,
+    ServerAudioOutputPdu, Version, VolumePdu, WaveFormat,
 };
 use proptest::prelude::*;
 use rstest::rstest;
@@ -114,6 +114,34 @@ fn audio_output_messages_reach_the_rdpsnd_client() {
     };
     assert_eq!(formats.formats, [pcm()]);
     assert!(selected.lock().unwrap().is_empty());
+}
+
+// oracle: spec MS-RDPEA §2.2.2.3, a version 6 or later client sends a Quality Mode PDU after its formats; the mode is
+// the one the test requested
+#[test]
+fn the_requested_quality_mode_reaches_the_server() {
+    let playback = FakePlayback {
+        formats: vec![pcm()],
+        selected: Arc::new(Mutex::new(Vec::new())),
+    };
+    let mut client = listed_redirection()
+        .output_data_channel(Box::new(playback))
+        .with_quality_mode(QualityMode::Medium);
+    client.start(CHANNEL_ID).expect("start channel");
+    let server_formats = encode_vec(&ServerAudioOutputPdu::AudioFormat(ServerAudioFormatPdu {
+        version: Version::V8,
+        formats: vec![pcm()],
+    }))
+    .expect("encode server formats");
+
+    let replies = encoded_client_pdus(&client.process(CHANNEL_ID, &server_formats).expect("process PDU"));
+
+    assert_eq!(
+        replies.get(1),
+        Some(&ClientAudioOutputPdu::QualityMode(QualityModePdu {
+            quality_mode: QualityMode::Medium
+        }))
+    );
 }
 
 fn encoded_client_pdus(messages: &[ironrdp_dvc::DvcMessage]) -> Vec<ClientAudioOutputPdu> {

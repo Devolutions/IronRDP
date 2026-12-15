@@ -4,7 +4,6 @@ use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::time::Duration;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use ironrdp_core::{decode, impl_as_any};
 use ironrdp_dvc::{DvcClientProcessor, DvcMessage, DvcProcessor};
@@ -14,6 +13,7 @@ use ironrdp_rdpsnd::pdu::{AudioFormat, AudioFormatFlags, PitchPdu, QualityMode, 
 use tracing::{debug, warn};
 
 use super::{CHANNEL_NAME, MIN_PAYLOAD_SIZE, MSG_SET_PLAYBACK_DEVICE, SetPlaybackDevicePdu};
+use crate::shared::Shared;
 use crate::{AudioDeviceType, AudioEndpoint, AudioEndpointRedirection};
 
 /// Audio output handler for one `RDPAUDIO_OUTPUT_DATA` channel.
@@ -33,7 +33,7 @@ pub trait PlaybackEndpoint: RdpsndClientHandler {
 #[derive(Debug)]
 pub struct AudioOutputDataClient {
     redirection: AudioEndpointRedirection,
-    endpoint: SharedPlayback,
+    endpoint: Shared<dyn PlaybackEndpoint>,
     state: RdpsndDvcState,
     audio: RdpsndDvc,
 }
@@ -42,10 +42,7 @@ impl AudioOutputDataClient {
     pub(crate) fn new(redirection: AudioEndpointRedirection, endpoint: Box<dyn PlaybackEndpoint>) -> Self {
         // UNTESTED: formats the handler reports after creation are not seen.
         let formats = endpoint.get_formats().to_vec();
-        let endpoint = SharedPlayback {
-            inner: Arc::new(Mutex::new(endpoint)),
-            formats,
-        };
+        let endpoint = Shared::new(endpoint, formats);
         let state = RdpsndDvcState::new(Box::new(endpoint.clone()));
         let audio = state.channel();
         Self {
@@ -57,7 +54,6 @@ impl AudioOutputDataClient {
     }
 
     /// Requests the audio quality mode, as [`RdpsndDvcState::with_quality_mode`] does.
-    // UNTESTED: the quality mode reaches the MS-RDPEA state.
     #[must_use]
     pub fn with_quality_mode(mut self, quality_mode: QualityMode) -> Self {
         self.state = self.state.with_quality_mode(quality_mode);
@@ -123,23 +119,7 @@ impl DvcProcessor for AudioOutputDataClient {
 
 impl DvcClientProcessor for AudioOutputDataClient {}
 
-/// Gives the [MS-RDPEA] state and the device selection access to the same handler.
-///
-/// [MS-RDPEA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/bea2d5cf-e3b9-4419-92e5-0e074ff9bc5b
-#[derive(Debug, Clone)]
-struct SharedPlayback {
-    inner: Arc<Mutex<Box<dyn PlaybackEndpoint>>>,
-    /// Snapshot of the handler's formats, because `get_formats` lends them.
-    formats: Vec<AudioFormat>,
-}
-
-impl SharedPlayback {
-    fn lock(&self) -> MutexGuard<'_, Box<dyn PlaybackEndpoint>> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-impl RdpsndClientHandler for SharedPlayback {
+impl RdpsndClientHandler for Shared<dyn PlaybackEndpoint> {
     fn get_flags(&self) -> AudioFormatFlags {
         self.lock().get_flags()
     }

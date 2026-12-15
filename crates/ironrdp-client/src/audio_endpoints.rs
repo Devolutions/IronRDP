@@ -4,7 +4,7 @@
 //! Each data channel the server opens gets its own playback or capture backend, which switches to the device the
 //! server selects for it.
 
-use ironrdp_dvc::{DrdynvcClient, DvcChannelListener, DvcClientProcessor};
+use ironrdp_dvc::DrdynvcClient;
 use ironrdp_pdu::pdu_other_err;
 use ironrdp_rdpaudio::{AudioEndpointConfig, AudioEndpointRedirection};
 use ironrdp_rdpsnd::pdu::QualityMode;
@@ -72,35 +72,15 @@ pub(crate) fn attach(
         });
     }
     if capture {
-        drdynvc = drdynvc.with_listener(InputDataListener {
-            redirection,
-            sender: input_sender.clone(),
-            audio: audio.clone(),
-        });
-    }
-    drdynvc
-}
-
-/// Creates an `RDPAUDIO_INPUT_DATA` processor, with its capture backend, for every opening of the channel.
-struct InputDataListener {
-    redirection: AudioEndpointRedirection,
-    sender: RdpInputSender,
-    audio: AudioConfig,
-}
-
-impl DvcChannelListener for InputDataListener {
-    fn channel_name(&self) -> &str {
-        ironrdp_rdpaudio::input::CHANNEL_NAME
-    }
-
-    fn create(&mut self, _channel_id: ironrdp_dvc::DynamicChannelId) -> Option<Box<dyn DvcClientProcessor>> {
-        let sender = self.sender.clone();
-        // Ordered replies send each format change confirmation before the first packet in the new format
-        // (MS-RDPEAI 3.2.5.3.2); the native capture backend implements `set_format_ordered`.
-        Some(Box::new(
-            self.redirection
+        let sender = input_sender.clone();
+        let capture_config = audio.capture();
+        drdynvc = drdynvc.with_dynamic_channel_factory(ironrdp_rdpaudio::input::CHANNEL_NAME, move || {
+            let sender = sender.clone();
+            // Ordered replies send each format change confirmation before the first packet in the new format
+            // (MS-RDPEAI 3.2.5.3.2); the native capture backend implements `set_format_ordered`.
+            redirection
                 .input_data_channel(
-                    Box::new(NativeCaptureEndpoint::new(self.audio.capture())),
+                    Box::new(NativeCaptureEndpoint::new(capture_config.clone())),
                     Box::new(move |channel_id, messages| {
                         sender
                             .try_send(RdpInputEvent::SendDvcMessages { channel_id, messages })
@@ -108,11 +88,8 @@ impl DvcChannelListener for InputDataListener {
                         Ok(())
                     }),
                 )
-                .with_ordered_replies(),
-        ))
+                .with_ordered_replies()
+        });
     }
-
-    fn is_available(&self) -> bool {
-        true
-    }
+    drdynvc
 }

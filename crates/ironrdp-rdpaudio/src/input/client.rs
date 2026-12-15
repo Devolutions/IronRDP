@@ -2,7 +2,6 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use ironrdp_core::{decode, impl_as_any};
 use ironrdp_dvc::{DvcClientProcessor, DvcMessage, DvcProcessor};
@@ -12,6 +11,7 @@ use ironrdp_rdpsnd::pdu::AudioFormat;
 use tracing::{debug, warn};
 
 use super::{CHANNEL_NAME, MSG_SET_CAPTURE_DEVICE, SetCaptureDevicePdu};
+use crate::shared::Shared;
 use crate::{AudioDeviceType, AudioEndpoint, AudioEndpointRedirection};
 
 /// Audio capture handler for one `RDPAUDIO_INPUT_DATA` channel.
@@ -30,7 +30,7 @@ pub trait CaptureEndpoint: RdpeaiCaptureHandler {
 /// [MS-RDPEAI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeai/2eb8be0c-4f17-418b-9911-edb8d2ffcde5
 pub struct AudioInputDataClient {
     redirection: AudioEndpointRedirection,
-    endpoint: SharedCapture,
+    endpoint: Shared<dyn CaptureEndpoint>,
     audio: RdpeaiClient,
 }
 
@@ -48,10 +48,7 @@ impl AudioInputDataClient {
     ) -> Self {
         // UNTESTED: formats the handler reports after creation are not seen.
         let formats = endpoint.supported_formats().to_vec();
-        let endpoint = SharedCapture {
-            inner: Arc::new(Mutex::new(endpoint)),
-            formats,
-        };
+        let endpoint = Shared::new(endpoint, formats);
         let audio = RdpeaiClient::new(Box::new(endpoint.clone()), uplink);
         Self {
             redirection,
@@ -118,23 +115,7 @@ impl DvcProcessor for AudioInputDataClient {
 
 impl DvcClientProcessor for AudioInputDataClient {}
 
-/// Gives the [MS-RDPEAI] client and the device selection access to the same handler.
-///
-/// [MS-RDPEAI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeai/2eb8be0c-4f17-418b-9911-edb8d2ffcde5
-#[derive(Clone)]
-struct SharedCapture {
-    inner: Arc<Mutex<Box<dyn CaptureEndpoint>>>,
-    /// Snapshot of the handler's formats, because `supported_formats` lends them.
-    formats: Vec<AudioFormat>,
-}
-
-impl SharedCapture {
-    fn lock(&self) -> MutexGuard<'_, Box<dyn CaptureEndpoint>> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-impl RdpeaiCaptureHandler for SharedCapture {
+impl RdpeaiCaptureHandler for Shared<dyn CaptureEndpoint> {
     fn supported_formats(&self) -> &[AudioFormat] {
         &self.formats
     }

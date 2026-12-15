@@ -1687,12 +1687,13 @@ fn video_playback_mode_zero_declines_video() {
     assert!(config.connector().support_dyn_vc_gfx_protocol);
 }
 
-// oracle: mutant the audio endpoint redirection properties ignored, or the channels on by default
 #[test]
 fn audio_endpoint_redirection_follows_its_properties() {
+    // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdpaudio/PROTOCOL.md §Overview (the channels only when the setting is on)
     let config = complete_builder().build().expect("default config");
     assert!(!config.channels().audio_endpoints.enabled);
     assert!(!config.channels().audio_endpoints.sync_server_default_device);
+    // oracle: mutant the audio endpoint redirection properties ignored
 
     let mut properties = ironrdp_propertyset::PropertySet::new();
     for name in [

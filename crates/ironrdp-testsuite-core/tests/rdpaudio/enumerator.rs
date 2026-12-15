@@ -275,7 +275,7 @@ fn malformed_pdus_are_ignored(#[case] pdu: &[u8]) {
     assert!(log.lock().unwrap().enumerated.is_empty());
 }
 
-// oracle: mutant encoder writes a device name longer than Windows App ever sends
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdpaudio/PROTOCOL.md §Device list (a name of at most 259 code units)
 #[test]
 fn a_device_name_longer_than_windows_sends_is_not_encoded() {
     let pdu = ClientDeviceEnumeratorPdu::DeviceList(vec![AudioDeviceEntry {

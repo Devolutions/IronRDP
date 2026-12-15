@@ -98,7 +98,8 @@ fn audio_input_messages_reach_the_rdpeai_client() {
     assert!(selected.lock().unwrap().is_empty());
 }
 
-// oracle: contract ironrdp_rdpeai::client::RdpeaiClient::with_ordered_replies, replies go to the uplink that carries the capture data
+// oracle: spec MS-RDPEAI §3.2.5.3.2, each format change confirmation precedes the first packet in the new format, so
+// replies go to the uplink that carries the capture data
 #[test]
 fn ordered_replies_go_through_the_capture_uplink() {
     let uplink = Arc::new(Mutex::new(Vec::new()));

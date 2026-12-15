@@ -308,6 +308,8 @@ pub struct RdpsndBackend {
     volume_received: bool,
     /// Formats the [`RdpsndClientHandler::get_formats`] fallback advertises.
     formats: Vec<AudioFormat>,
+    /// The device played on before [`Self::select_device`], until a stream opens on the selected one.
+    previous_device: Option<DeviceSelector>,
 }
 
 impl Default for RdpsndBackend {
@@ -330,6 +332,7 @@ impl RdpsndBackend {
             volume: Arc::new(AtomicU32::new(pack_volume(0xFFFF, 0xFFFF))),
             volume_received: false,
             formats: fallback_formats(),
+            previous_device: None,
         }
     }
 
@@ -337,13 +340,39 @@ impl RdpsndBackend {
     ///
     /// An open stream is closed and the next wave block reopens it on the new device, dropping the audio buffered for
     /// the old one; the volume the server set carries over.
+    /// When the new device cannot open, for instance because it cannot play the negotiated format, playback goes
+    /// back to the previous device, and selecting the new device again retries it.
     pub fn select_device(&mut self, device: DeviceSelector) {
         if self.config.device == device {
             return;
         }
         debug!(%device, "Switching the audio output device");
-        self.config.device = device;
+        let previous = core::mem::replace(&mut self.config.device, device);
+        // A device that never opened since the last switch is not one to go back to.
+        if self.previous_device.is_none() {
+            self.previous_device = Some(previous);
+        }
         self.close();
+    }
+
+    /// Opens the stream on the selected device, or on the previous one when a switch made the selected one fail.
+    // UNTESTED: the fallback; it needs a playback device that opens and one that fails to.
+    fn open_or_fall_back(&mut self, format: &AudioFormat) -> RdpsndNativeResult<()> {
+        let result = self.open(format);
+        let Err(error) = result else {
+            self.previous_device = None;
+            return Ok(());
+        };
+        let Some(previous) = self.previous_device.take() else {
+            return Err(error);
+        };
+        warn!(
+            error = %error.report(),
+            device = %previous,
+            "Failed to open the selected playback device; going back to the previous one"
+        );
+        self.config.device = previous;
+        self.open(format)
     }
 
     fn open(&mut self, format: &AudioFormat) -> RdpsndNativeResult<()> {
@@ -531,7 +560,7 @@ impl RdpsndClientHandler for RdpsndBackend {
         }
 
         if self.stream.is_none() {
-            if let Err(e) = self.open(format) {
+            if let Err(e) = self.open_or_fall_back(format) {
                 // Soft-fail: the next wave block retries.
                 error!(error = %e.report().with_locations(), "Failed to open the playback stream");
                 return;

@@ -16,6 +16,8 @@ pub mod input;
 pub mod output;
 #[cfg(feature = "std")]
 mod redirection;
+#[cfg(feature = "std")]
+mod shared;
 
 #[cfg(feature = "std")]
 pub use redirection::AudioEndpointRedirection;
@@ -115,7 +117,7 @@ pub trait AudioEndpointProvider: Send {
 
 /// Size of a NUL-terminated UTF-16 string with `chars` code units.
 fn utf16z_size(chars: usize) -> usize {
-    (chars + 1/* NUL */) * 2
+    (chars + 1/* NUL */) * 2 /* bytes per code unit */
 }
 
 /// Writes `value` as a NUL-terminated UTF-16LE string.

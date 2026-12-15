@@ -67,6 +67,8 @@ impl DeviceEnumeratorClient {
             )
             .collect();
 
+        // Windows App answers with the directions of this exchange, while the device list keeps every direction
+        // negotiated so far (PROTOCOL.md, Capabilities).
         let mut flags = 0;
         if playback {
             flags |= CAPS_PLAYBACK;

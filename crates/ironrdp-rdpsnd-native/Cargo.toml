@@ -23,7 +23,12 @@ aac = []
 # MS-RDPEAI microphone capture backend (CPAL input + ironrdp-rdpeai handler).
 capture = ["dep:ironrdp-rdpeai"]
 # Local endpoints for audio endpoint redirection (RDPAUDIO_* channels).
-endpoints = ["capture", "dep:ironrdp-rdpaudio"]
+endpoints = [
+    "capture",
+    "dep:ironrdp-rdpaudio",
+    "windows/Win32_System_Registry",
+    "windows/Win32_UI_Shell_PropertiesSystem",
+]
 
 [dependencies]
 cpal = "0.17"
@@ -43,9 +48,7 @@ windows = { version = "0.62", features = [
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
-    "Win32_System_Registry",
     "Win32_System_Variant",
-    "Win32_UI_Shell_PropertiesSystem",
 ] }
 
 # Not used directly: `libopus_sys` 0.3, built by `opus2`, requires `cmake = "0.1"`, but releases before 0.1.55

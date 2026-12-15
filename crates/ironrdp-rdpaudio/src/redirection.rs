@@ -36,11 +36,6 @@ impl AudioEndpointRedirection {
         }
     }
 
-    /// Returns the configuration this redirection was created with.
-    pub fn config(&self) -> AudioEndpointConfig {
-        self.lock().config
-    }
-
     /// Returns a processor for `RDPAUDIO_DEVICE_ENUMERATOR`.
     pub fn device_enumerator_channel(&self) -> enumerator::DeviceEnumeratorClient {
         enumerator::DeviceEnumeratorClient::new(self.clone())
