@@ -1102,12 +1102,10 @@ impl ServerDataMessage {
             Ok(message)
         };
 
-        known_server_data_function(function_id).then(decode)
+        (EXCHANGE_CAPABILITIES_REQ..=SET_SOURCE_VIDEO_RECT)
+            .contains(&function_id)
+            .then(decode)
     }
-}
-
-fn known_server_data_function(function_id: u32) -> bool {
-    (EXCHANGE_CAPABILITIES_REQ..=SET_SOURCE_VIDEO_RECT).contains(&function_id)
 }
 
 /// A request the server sends on a `TSMF` channel.

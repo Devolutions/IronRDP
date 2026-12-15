@@ -15,8 +15,8 @@ use ironrdp_rdpev::pdu::{
 use tracing::debug;
 
 use crate::clock::MediaTime;
-use crate::engine::{EngineEvent, MediaEngine, Packet, SampleAck, TrackFormat};
-use crate::picture::{Placement, Rect, SourceRect};
+use crate::engine::{EngineEvent, MediaEngine, Packet, SampleAck};
+use crate::picture::{Placement, Rect};
 
 /// Stream volume that stands for full volume.
 ///
@@ -30,7 +30,7 @@ pub const FULL_VOLUME: u32 = 10_000;
 /// Create it with [`tsmf_handler`], which also returns the [`TsmfPlayer`] the session loop polls.
 #[derive(Debug)]
 pub struct TsmfMediaHandler {
-    engine: Arc<Mutex<MediaEngine<Guid>>>,
+    engine: Arc<Mutex<MediaEngine>>,
     /// The playback start offset of each presentation's latest start, which relative timestamps count from.
     segment_starts: BTreeMap<Guid, MediaTime>,
 }
@@ -38,7 +38,7 @@ pub struct TsmfMediaHandler {
 /// The session loop's side of a [`TsmfMediaHandler`].
 #[derive(Debug, Clone)]
 pub struct TsmfPlayer {
-    engine: Arc<Mutex<MediaEngine<Guid>>>,
+    engine: Arc<Mutex<MediaEngine>>,
 }
 
 /// Something the client sends to the server, from [`TsmfPlayer::poll`].
@@ -64,7 +64,7 @@ pub struct TsmfPoll {
 }
 
 /// Creates a handler on `engine` and the player that polls it.
-pub fn tsmf_handler(engine: MediaEngine<Guid>) -> (TsmfMediaHandler, TsmfPlayer) {
+pub fn tsmf_handler(engine: MediaEngine) -> (TsmfMediaHandler, TsmfPlayer) {
     let engine = Arc::new(Mutex::new(engine));
     (
         TsmfMediaHandler {
@@ -75,7 +75,7 @@ pub fn tsmf_handler(engine: MediaEngine<Guid>) -> (TsmfMediaHandler, TsmfPlayer)
     )
 }
 
-fn lock(engine: &Mutex<MediaEngine<Guid>>) -> MutexGuard<'_, MediaEngine<Guid>> {
+fn lock(engine: &Mutex<MediaEngine>) -> MutexGuard<'_, MediaEngine> {
     engine.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -172,8 +172,7 @@ pub fn packet(sample: TsMmDataSample, segment_start: MediaTime) -> Packet {
 
 impl MediaHandler for TsmfMediaHandler {
     fn is_format_supported(&mut self, platform: PlatformCookie, media_type: &TsAmMediaType) -> bool {
-        let supported =
-            platform == PlatformCookie::MF && lock(&self.engine).supports(&TrackFormat::DirectShow(media_type.clone()));
+        let supported = platform == PlatformCookie::MF && lock(&self.engine).supports(media_type);
         debug!(?platform, sub_type = %media_type.sub_type, supported, "TSMF format check");
         supported
     }
@@ -184,7 +183,7 @@ impl MediaHandler for TsmfMediaHandler {
     }
 
     fn add_stream(&mut self, presentation_id: Guid, stream_id: u32, media_type: &TsAmMediaType) -> bool {
-        lock(&self.engine).add_stream(presentation_id, stream_id, TrackFormat::DirectShow(media_type.clone()))
+        lock(&self.engine).add_stream(presentation_id, stream_id, media_type.clone())
     }
 
     fn remove_stream(&mut self, presentation_id: Guid, stream_id: u32) {
@@ -244,13 +243,7 @@ impl MediaHandler for TsmfMediaHandler {
     }
 
     fn set_source_video_rect(&mut self, presentation_id: Guid, rect: NormalizedRect) {
-        let source = SourceRect {
-            left: rect.left,
-            top: rect.top,
-            right: rect.right,
-            bottom: rect.bottom,
-        };
-        lock(&self.engine).set_source_rect(presentation_id, source);
+        lock(&self.engine).set_source_rect(presentation_id, rect);
     }
 
     fn stream_volume(&mut self, presentation_id: Guid, volume: u32, muted: bool) {

@@ -14,11 +14,11 @@ use std::thread;
 use std::time::Instant;
 
 use ironrdp_pdu::geometry::ExclusiveRectangle;
-use ironrdp_rdpev::pdu::{Guid, TsAmMediaType};
+use ironrdp_rdpev::pdu::{Guid, NormalizedRect, TsAmMediaType};
 use tracing::{debug, trace, warn};
 
 use crate::clock::{MediaClock, MediaTime, TICKS_PER_SECOND};
-use crate::picture::{Picture, Placement, SourceRect, compose};
+use crate::picture::{Picture, Placement, compose};
 
 /// Identifies a stream within its renderer.
 pub type StreamId = u32;
@@ -69,21 +69,12 @@ pub enum TrackKind {
     Video,
 }
 
-/// The format of a track.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TrackFormat {
-    /// A DirectShow media type, as TSMF carries it.
-    DirectShow(TsAmMediaType),
-}
-
-impl TrackFormat {
-    /// Returns whether the track carries audio or video, or `None` for another DirectShow major type.
-    pub fn kind(&self) -> Option<TrackKind> {
-        match self {
-            Self::DirectShow(media_type) if media_type.major_type == MEDIATYPE_VIDEO => Some(TrackKind::Video),
-            Self::DirectShow(media_type) if media_type.major_type == MEDIATYPE_AUDIO => Some(TrackKind::Audio),
-            Self::DirectShow(_) => None,
-        }
+/// Returns whether a track of `media_type` carries audio or video, or `None` for another DirectShow major type.
+pub fn track_kind(media_type: &TsAmMediaType) -> Option<TrackKind> {
+    match media_type.major_type {
+        MEDIATYPE_VIDEO => Some(TrackKind::Video),
+        MEDIATYPE_AUDIO => Some(TrackKind::Audio),
+        _ => None,
     }
 }
 
@@ -134,10 +125,10 @@ pub trait Decoder: Send {
 /// Creates decoders.
 pub trait DecoderBackend: Send + Sync {
     /// Returns whether a decoder for `format` can be created.
-    fn supports(&self, format: &TrackFormat) -> bool;
+    fn supports(&self, format: &TsAmMediaType) -> bool;
 
     /// Creates a decoder for `format`, on the thread that will use it.
-    fn create(&self, format: &TrackFormat) -> Option<Box<dyn Decoder>>;
+    fn create(&self, format: &TsAmMediaType) -> Option<Box<dyn Decoder>>;
 }
 
 /// A backend that decodes nothing, for platforms without a media pipeline.
@@ -145,11 +136,11 @@ pub trait DecoderBackend: Send + Sync {
 pub struct NoDecoders;
 
 impl DecoderBackend for NoDecoders {
-    fn supports(&self, _format: &TrackFormat) -> bool {
+    fn supports(&self, _format: &TsAmMediaType) -> bool {
         false
     }
 
-    fn create(&self, _format: &TrackFormat) -> Option<Box<dyn Decoder>> {
+    fn create(&self, _format: &TsAmMediaType) -> Option<Box<dyn Decoder>> {
         None
     }
 }
@@ -180,34 +171,37 @@ pub struct SampleAck {
 
 /// Something the engine reports from [`MediaEngine::poll`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EngineEvent<K> {
+pub enum EngineEvent {
     /// A sample is due or was flushed, and can be acknowledged.
-    Ack { key: K, stream: StreamId, ack: SampleAck },
+    Ack {
+        key: Guid,
+        stream: StreamId,
+        ack: SampleAck,
+    },
     /// Every sample of a stream that ended was played.
-    StreamEnded { key: K, stream: StreamId },
+    StreamEnded { key: Guid, stream: StreamId },
 }
 
 /// What [`MediaEngine::poll`] returns.
 #[derive(Debug)]
-pub struct EnginePoll<K> {
+pub struct EnginePoll {
     /// Desktop regions to repaint, with their tightly packed RGBA rows.
     pub updates: Vec<(ExclusiveRectangle, Vec<u8>)>,
-    pub events: Vec<EngineEvent<K>>,
+    pub events: Vec<EngineEvent>,
 }
 
 /// The media engine.
 ///
-/// `K` identifies renderers, such as a TSMF presentation ID.
-pub struct MediaEngine<K> {
+/// Renderers are identified by their TSMF presentation ID.
+pub struct MediaEngine {
     backend: Arc<dyn DecoderBackend>,
-    audio_output: AudioOutputFactory,
+    /// Creates the output of each audio stream, or `None` when audio streams are refused.
+    audio_output: Option<AudioOutputFactory>,
     threaded: bool,
-    /// Whether audio streams are played at all.
-    audio: bool,
-    renderers: BTreeMap<K, Renderer>,
+    renderers: BTreeMap<Guid, Renderer>,
 }
 
-impl<K> core::fmt::Debug for MediaEngine<K> {
+impl core::fmt::Debug for MediaEngine {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("MediaEngine")
             .field("renderers", &self.renderers.len())
@@ -215,16 +209,22 @@ impl<K> core::fmt::Debug for MediaEngine<K> {
     }
 }
 
-impl<K: Ord + Copy + core::fmt::Debug> MediaEngine<K> {
-    /// Creates an engine that decodes on a worker thread per stream.
-    pub fn new(backend: Arc<dyn DecoderBackend>, audio_output: AudioOutputFactory) -> Self {
+impl MediaEngine {
+    /// Creates an engine that decodes on a worker thread per stream and refuses audio streams.
+    pub fn new(backend: Arc<dyn DecoderBackend>) -> Self {
         Self {
             backend,
-            audio_output,
+            audio_output: None,
             threaded: true,
-            audio: true,
             renderers: BTreeMap::new(),
         }
+    }
+
+    /// Plays audio streams on the outputs `audio_output` creates, one per stream.
+    #[must_use]
+    pub fn with_audio(mut self, audio_output: AudioOutputFactory) -> Self {
+        self.audio_output = Some(audio_output);
+        self
     }
 
     /// Decodes on the calling thread instead, as each call delivers a sample; audio is released by [`Self::poll`].
@@ -234,29 +234,22 @@ impl<K: Ord + Copy + core::fmt::Debug> MediaEngine<K> {
         self
     }
 
-    /// Refuses audio streams, for a session that does not play the remote computer's sound here.
-    #[must_use]
-    pub fn without_audio(mut self) -> Self {
-        self.audio = false;
-        self
-    }
-
     /// Returns whether a stream of `format` can be played.
-    pub fn supports(&self, format: &TrackFormat) -> bool {
-        match format.kind() {
+    pub fn supports(&self, format: &TsAmMediaType) -> bool {
+        match track_kind(format) {
             None => false,
-            Some(TrackKind::Audio) if !self.audio => false,
+            Some(TrackKind::Audio) if self.audio_output.is_none() => false,
             Some(_) => self.backend.supports(format),
         }
     }
 
     /// Opens a renderer; an open one is left as it is.
-    pub fn open(&mut self, key: K) {
+    pub fn open(&mut self, key: Guid) {
         self.renderers.entry(key).or_insert_with(Renderer::new);
     }
 
     /// Closes a renderer and stops its streams.
-    pub fn close(&mut self, key: K) {
+    pub fn close(&mut self, key: Guid) {
         if self.renderers.remove(&key).is_some() {
             debug!(?key, "Closed a media renderer");
         }
@@ -265,8 +258,8 @@ impl<K: Ord + Copy + core::fmt::Debug> MediaEngine<K> {
     /// Adds a stream and starts its decoder, returning whether its format can be played.
     ///
     /// A stream with the same ID is replaced.
-    pub fn add_stream(&mut self, key: K, stream: StreamId, format: TrackFormat) -> bool {
-        let Some(kind) = format.kind() else {
+    pub fn add_stream(&mut self, key: Guid, stream: StreamId, format: TsAmMediaType) -> bool {
+        let Some(kind) = track_kind(&format) else {
             return false;
         };
         if !self.supports(&format) {
@@ -282,7 +275,7 @@ impl<K: Ord + Copy + core::fmt::Debug> MediaEngine<K> {
             format,
             backend: Arc::clone(&self.backend),
             decoder: None,
-            audio_factory: Arc::clone(&self.audio_output),
+            audio_factory: self.audio_output.clone(),
             audio: None,
             pending_audio: VecDeque::new(),
             pictures: Arc::clone(&renderer.pictures),
@@ -320,12 +313,12 @@ impl<K: Ord + Copy + core::fmt::Debug> MediaEngine<K> {
     }
 
     /// Replaces a stream's format, keeping its place in the renderer.
-    pub fn reconfigure_stream(&mut self, key: K, stream: StreamId, format: TrackFormat) -> bool {
+    pub fn reconfigure_stream(&mut self, key: Guid, stream: StreamId, format: TsAmMediaType) -> bool {
         self.remove_stream(key, stream);
         self.add_stream(key, stream, format)
     }
 
-    pub fn remove_stream(&mut self, key: K, stream: StreamId) {
+    pub fn remove_stream(&mut self, key: Guid, stream: StreamId) {
         if let Some(renderer) = self.renderers.get_mut(&key) {
             renderer.streams.remove(&stream);
         }
@@ -335,7 +328,7 @@ impl<K: Ord + Copy + core::fmt::Debug> MediaEngine<K> {
     ///
     /// A sample that would take the stream past [`MAX_QUEUED_PACKET_BYTES`] is dropped and acknowledged by the next
     /// poll, and a video stream then drops samples until its next key frame.
-    pub fn push(&mut self, key: K, stream: StreamId, packet: Packet, ack: Option<SampleAck>) {
+    pub fn push(&mut self, key: Guid, stream: StreamId, packet: Packet, ack: Option<SampleAck>) {
         let Some(renderer) = self.renderers.get_mut(&key) else {
             return;
         };
@@ -384,7 +377,7 @@ impl<K: Ord + Copy + core::fmt::Debug> MediaEngine<K> {
     }
 
     /// Marks the end of a stream's samples until it is flushed or receives more.
-    pub fn end_of_stream(&mut self, key: K, stream: StreamId) {
+    pub fn end_of_stream(&mut self, key: Guid, stream: StreamId) {
         if let Some(stream) = self
             .renderers
             .get_mut(&key)
@@ -399,7 +392,7 @@ impl<K: Ord + Copy + core::fmt::Debug> MediaEngine<K> {
     /// Drops the queued samples of one stream, or of every stream of the renderer.
     ///
     /// Pending acknowledgments are reported by the next poll, so that the server does not wait for them.
-    pub fn flush(&mut self, key: K, stream: Option<StreamId>) {
+    pub fn flush(&mut self, key: Guid, stream: Option<StreamId>) {
         let Some(renderer) = self.renderers.get_mut(&key) else {
             return;
         };
@@ -431,7 +424,7 @@ impl<K: Ord + Copy + core::fmt::Debug> MediaEngine<K> {
     }
 
     /// Starts or resumes playback, from `position` when given.
-    pub fn start(&mut self, key: K, position: Option<MediaTime>, now: Instant) {
+    pub fn start(&mut self, key: Guid, position: Option<MediaTime>, now: Instant) {
         if let Some(renderer) = self.renderers.get_mut(&key) {
             lock(&renderer.clock).start(position, now);
             if position.is_some() {
@@ -440,7 +433,7 @@ impl<K: Ord + Copy + core::fmt::Debug> MediaEngine<K> {
         }
     }
 
-    pub fn pause(&mut self, key: K, now: Instant) {
+    pub fn pause(&mut self, key: Guid, now: Instant) {
         if let Some(renderer) = self.renderers.get(&key) {
             lock(&renderer.clock).pause(now);
         }
@@ -449,14 +442,14 @@ impl<K: Ord + Copy + core::fmt::Debug> MediaEngine<K> {
     /// Changes the playback rate; a rate that is not positive pauses.
     ///
     /// Audio is not played at a rate other than 1, as the engine does not stretch it.
-    pub fn set_rate(&mut self, key: K, rate: f64, now: Instant) {
+    pub fn set_rate(&mut self, key: Guid, rate: f64, now: Instant) {
         if let Some(renderer) = self.renderers.get(&key) {
             lock(&renderer.clock).set_rate(rate, now);
         }
     }
 
     /// Sets the volume, from 0 to 1, and whether the audio is muted.
-    pub fn set_volume(&mut self, key: K, volume: f32, muted: bool) {
+    pub fn set_volume(&mut self, key: Guid, volume: f32, muted: bool) {
         if let Some(renderer) = self.renderers.get_mut(&key) {
             renderer.volume = if volume.is_finite() {
                 volume.clamp(0.0, 1.0)
@@ -476,7 +469,7 @@ impl<K: Ord + Copy + core::fmt::Debug> MediaEngine<K> {
     }
 
     /// Places the video, or hides it with `None`.
-    pub fn set_placement(&mut self, key: K, placement: Option<Placement>) {
+    pub fn set_placement(&mut self, key: Guid, placement: Option<Placement>) {
         if let Some(renderer) = self.renderers.get_mut(&key) {
             if renderer.placement != placement {
                 renderer.placement = placement;
@@ -486,7 +479,7 @@ impl<K: Ord + Copy + core::fmt::Debug> MediaEngine<K> {
     }
 
     /// Shows only part of the picture.
-    pub fn set_source_rect(&mut self, key: K, source: SourceRect) {
+    pub fn set_source_rect(&mut self, key: Guid, source: NormalizedRect) {
         if let Some(renderer) = self.renderers.get_mut(&key) {
             renderer.source = source;
             renderer.recompose = true;
@@ -494,7 +487,7 @@ impl<K: Ord + Copy + core::fmt::Debug> MediaEngine<K> {
     }
 
     /// Shows the pictures that are due, releases due audio and acknowledgments, and reports what changed.
-    pub fn poll(&mut self, now: Instant, desktop_width: u16, desktop_height: u16) -> EnginePoll<K> {
+    pub fn poll(&mut self, now: Instant, desktop_width: u16, desktop_height: u16) -> EnginePoll {
         let mut poll = EnginePoll {
             updates: Vec::new(),
             events: Vec::new(),
@@ -534,7 +527,7 @@ struct Renderer {
     current: Option<Picture>,
     recompose: bool,
     placement: Option<Placement>,
-    source: SourceRect,
+    source: NormalizedRect,
     volume: f32,
     muted: bool,
     /// Acknowledgments of flushed or dropped samples, by stream.
@@ -551,7 +544,7 @@ impl Renderer {
             current: None,
             recompose: false,
             placement: None,
-            source: SourceRect::FULL,
+            source: NormalizedRect::FULL,
             volume: 1.0,
             muted: false,
             released_acks: Vec::new(),
@@ -562,14 +555,7 @@ impl Renderer {
         if self.muted { 0.0 } else { self.volume }
     }
 
-    fn poll<K: Copy>(
-        &mut self,
-        key: K,
-        now: Instant,
-        desktop_width: u16,
-        desktop_height: u16,
-        poll: &mut EnginePoll<K>,
-    ) {
+    fn poll(&mut self, key: Guid, now: Instant, desktop_width: u16, desktop_height: u16, poll: &mut EnginePoll) {
         let (media_now, running) = {
             let clock = lock(&self.clock);
             (clock.time(now), clock.is_running())
@@ -731,11 +717,12 @@ impl Worker {
 /// Decoding and audio output of one stream.
 struct WorkerCore {
     kind: TrackKind,
-    format: TrackFormat,
+    format: TsAmMediaType,
     backend: Arc<dyn DecoderBackend>,
     /// Created on the first sample, on the thread that uses it.
     decoder: Option<Box<dyn Decoder>>,
-    audio_factory: AudioOutputFactory,
+    /// INVARIANT: `Some` for an audio stream, as the engine refuses audio streams without it.
+    audio_factory: Option<AudioOutputFactory>,
     audio: Option<Box<dyn AudioOutput>>,
     pending_audio: VecDeque<PcmBlock>,
     pictures: Arc<Mutex<VecDeque<Picture>>>,
@@ -779,18 +766,15 @@ impl WorkerCore {
             }
         }
         while let Some(command) = backlog.front() {
-            if matches!(command, Command::Packet { .. } | Command::EndOfStream) && !self.has_room() {
+            // A video stream waits while the pictures waiting to be shown fill the queue.
+            let full = self.kind == TrackKind::Video && lock(&self.pictures).len() >= MAX_QUEUED_PICTURES;
+            if matches!(command, Command::Packet { .. } | Command::EndOfStream) && full {
                 break;
             }
             if let Some(command) = backlog.pop_front() {
                 self.handle(command);
             }
         }
-    }
-
-    /// Whether the pictures waiting to be shown leave room for more.
-    fn has_room(&self) -> bool {
-        self.kind != TrackKind::Video || lock(&self.pictures).len() < MAX_QUEUED_PICTURES
     }
 
     /// Records that the worker took a sample.
@@ -897,12 +881,16 @@ impl WorkerCore {
                 trace!(rate, "Dropping audio at a playback rate other than 1");
                 continue;
             }
-            let audio = self.audio.get_or_insert_with(|| {
-                let mut audio = (self.audio_factory)();
+            if self.audio.is_none()
+                && let Some(factory) = &self.audio_factory
+            {
+                let mut audio = factory();
                 audio.set_volume(self.volume);
-                audio
-            });
-            audio.play(&block);
+                self.audio = Some(audio);
+            }
+            if let Some(audio) = self.audio.as_mut() {
+                audio.play(&block);
+            }
         }
         self.settle_ends();
     }

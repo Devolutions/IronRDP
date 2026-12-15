@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+#[cfg(feature = "audio")]
 mod audio_output;
 pub mod clock;
 pub mod engine;
@@ -11,6 +12,7 @@ mod media_foundation;
 pub mod picture;
 pub mod tsmf;
 
+#[cfg(feature = "audio")]
 pub use audio_output::NativeAudioOutput;
 #[cfg(windows)]
 pub use media_foundation::MediaFoundationBackend;

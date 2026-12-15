@@ -43,6 +43,7 @@ sound = [
     "dep:ironrdp-rdpsnd-native",
     "ironrdp-rdpsnd-native/capture",
     "dep:ironrdp-rdpeai",
+    "ironrdp-rdpev-native?/audio",
 ]
 clipboard = ["dep:ironrdp-cliprdr", "dep:ironrdp-cliprdr-native"]
 rdpdr = ["dep:ironrdp-rdpdr", "dep:ironrdp-rdpsnd"]

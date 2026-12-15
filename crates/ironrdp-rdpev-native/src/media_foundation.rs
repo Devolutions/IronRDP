@@ -1,6 +1,7 @@
 //! Decoders backed by the Media Foundation decoder transforms installed on Windows.
 
 use core::cell::RefCell;
+use std::collections::VecDeque;
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 
@@ -22,7 +23,7 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
 use windows::core::GUID;
 
-use crate::engine::{Decoded, Decoder, DecoderBackend, Packet, PcmBlock, TrackFormat, TrackKind};
+use crate::engine::{Decoded, Decoder, DecoderBackend, Packet, PcmBlock, TrackKind, track_kind};
 use crate::picture::{Picture, PixelLayout, RawPicture};
 use ironrdp_rdpev::h264::{AvcConfig, parse_mpeg2_video_info, to_annex_b};
 
@@ -47,11 +48,19 @@ const VIDEOINFOHEADER2_BMI_OFFSET: usize = 16 /* rcSource */
 /// Output buffer size used when a decoder does not state one.
 const DEFAULT_OUTPUT_SIZE: u32 = 1 << 20;
 
+/// The most format checks remembered; the oldest is forgotten first.
+const MAX_CHECKED_FORMATS: usize = 16;
+
+/// The largest format block remembered, in bytes; a format with a larger one is checked again each time.
+const MAX_CHECKED_FORMAT_SIZE: usize = 4096;
+
 /// Decodes with the Media Foundation decoder transforms.
 #[derive(Debug, Default)]
 pub struct MediaFoundationBackend {
-    /// Results of earlier format checks.
-    checked: Mutex<Vec<(TrackFormat, bool)>>,
+    /// Results of earlier format checks, oldest first.
+    ///
+    /// The server picks the formats, so the cache is bounded both in entries and in the size of each.
+    checked: Mutex<VecDeque<(TsAmMediaType, bool)>>,
 }
 
 impl MediaFoundationBackend {
@@ -64,7 +73,7 @@ impl MediaFoundationBackend {
 }
 
 impl DecoderBackend for MediaFoundationBackend {
-    fn supports(&self, format: &TrackFormat) -> bool {
+    fn supports(&self, format: &TsAmMediaType) -> bool {
         let mut checked = self.checked.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((_, supported)) = checked.iter().find(|(known, _)| known == format) {
             return *supported;
@@ -72,11 +81,17 @@ impl DecoderBackend for MediaFoundationBackend {
         let probe = format.clone();
         let supported = on_media_foundation_thread(move || MfDecoder::open(&probe).is_some()).unwrap_or(false);
         debug!(?format, supported, "Checked a Media Foundation decoder");
-        checked.push((format.clone(), supported));
+        // UNTESTED: the cache bounds; no test observes how often a format is checked.
+        if format.format.len() <= MAX_CHECKED_FORMAT_SIZE {
+            if checked.len() == MAX_CHECKED_FORMATS {
+                checked.pop_front();
+            }
+            checked.push_back((format.clone(), supported));
+        }
         supported
     }
 
-    fn create(&self, format: &TrackFormat) -> Option<Box<dyn Decoder>> {
+    fn create(&self, format: &TsAmMediaType) -> Option<Box<dyn Decoder>> {
         if !MediaFoundationThread::ensure() {
             return None;
         }
@@ -161,7 +176,9 @@ enum Output {
     },
 }
 
-/// A Media Foundation decoder transform for one track. Lives on its worker thread only.
+/// A Media Foundation decoder transform for one track.
+///
+/// Lives on its worker thread only.
 struct MfDecoder {
     transform: IMFTransform,
     kind: TrackKind,
@@ -187,7 +204,7 @@ struct InputType {
 unsafe impl Send for MfDecoder {}
 
 impl MfDecoder {
-    fn open(format: &TrackFormat) -> Option<Self> {
+    fn open(format: &TsAmMediaType) -> Option<Self> {
         let input = match input_type(format) {
             Ok(Some(input)) => input,
             Ok(None) => return None,
@@ -283,7 +300,8 @@ impl MfDecoder {
             let Ok(info) = (unsafe { self.transform.GetOutputStreamInfo(0) }) else {
                 return;
             };
-            let provides_samples = info.dwFlags & flag_bits(MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0) != 0;
+            let provides_samples =
+                info.dwFlags & u32::from_ne_bytes(MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0.to_ne_bytes()) != 0;
             let output_sample = if provides_samples {
                 None
             } else {
@@ -472,39 +490,34 @@ impl Decoder for MfDecoder {
 }
 
 /// Describes a track to Media Foundation, or returns `None` for a format it has no subtype for.
-fn input_type(format: &TrackFormat) -> windows::core::Result<Option<InputType>> {
-    let Some(kind) = format.kind() else {
+fn input_type(format: &TsAmMediaType) -> windows::core::Result<Option<InputType>> {
+    let Some(kind) = track_kind(format) else {
         return Ok(None);
     };
     // SAFETY: creates an empty media type.
     let media_type = unsafe { MFCreateMediaType() }?;
     let mut avc = None;
-    match format {
-        TrackFormat::DirectShow(am) => {
-            let subtype = guid(am.sub_type);
-            let format_type = guid(am.format_type);
-            if (subtype == SUBTYPE_AVC1 || subtype == SUBTYPE_AVC1_LOWER) && format_type == FORMAT_MPEG2_VIDEO {
-                // The H.264 decoder takes Annex B only.
-                let Some(config) = parse_mpeg2_video_info(&am.format) else {
-                    return Ok(None);
-                };
-                set_video(&media_type, MFVideoFormat_H264, bitmap_size(&am.format))?;
-                avc = Some(config);
-            } else if format_type == FORMAT_MFVideoFormat {
-                if am.format.len() < size_of::<MFVIDEOFORMAT>() {
-                    return Ok(None);
-                }
-                let mut aligned = aligned_copy(&am.format);
-                let size = u32::try_from(am.format.len()).map_err(|_| windows::core::Error::empty())?;
-                // SAFETY: `aligned` holds `size` bytes of an MFVIDEOFORMAT, at least the structure's size, aligned
-                // for it.
-                unsafe {
-                    MFInitMediaTypeFromMFVideoFormat(&media_type, aligned.as_mut_ptr().cast::<MFVIDEOFORMAT>(), size)
-                }?;
-            } else {
-                init_from_am_media_type(&media_type, am)?;
-            }
+    let am = format;
+    let subtype = guid(am.sub_type);
+    let format_type = guid(am.format_type);
+    if (subtype == SUBTYPE_AVC1 || subtype == SUBTYPE_AVC1_LOWER) && format_type == FORMAT_MPEG2_VIDEO {
+        // The H.264 decoder takes Annex B only.
+        let Some(config) = parse_mpeg2_video_info(&am.format) else {
+            return Ok(None);
+        };
+        set_video(&media_type, MFVideoFormat_H264, bitmap_size(&am.format))?;
+        avc = Some(config);
+    } else if format_type == FORMAT_MFVideoFormat {
+        if am.format.len() < size_of::<MFVIDEOFORMAT>() {
+            return Ok(None);
         }
+        let mut aligned = aligned_copy(&am.format);
+        let size = u32::try_from(am.format.len()).map_err(|_| windows::core::Error::empty())?;
+        // SAFETY: `aligned` holds `size` bytes of an MFVIDEOFORMAT, at least the structure's size, aligned
+        // for it.
+        unsafe { MFInitMediaTypeFromMFVideoFormat(&media_type, aligned.as_mut_ptr().cast::<MFVIDEOFORMAT>(), size) }?;
+    } else {
+        init_from_am_media_type(&media_type, am)?;
     }
     // SAFETY: valid media type and static keys.
     let major = unsafe { media_type.GetGUID(&MF_MT_MAJOR_TYPE) }?;
@@ -759,8 +772,4 @@ fn sample_bytes(sample: &IMFSample) -> windows::core::Result<Vec<u8>> {
     // SAFETY: balances the successful `Lock`.
     unsafe { buffer.Unlock() }?;
     data.ok_or_else(windows::core::Error::empty)
-}
-
-fn flag_bits(flag: i32) -> u32 {
-    u32::from_ne_bytes(flag.to_ne_bytes())
 }

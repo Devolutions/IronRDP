@@ -8,62 +8,18 @@
 //! [MS-RDPEV]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpev/
 
 use core::time::Duration;
-use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use ironrdp_dvc::{DrdynvcClient, DvcMessageBatch};
-use ironrdp_rdpev::ChannelMessages;
 use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStage, ActiveStageOutput, SessionResult};
-use tracing::warn;
 
 /// `.rdp` property enabling TSMF video redirection (IronRDP extension).
 pub const TSMF_PROPERTY: &str = "ironrdp_tsmf";
 
 /// How often the loop comes back while messages wait for a free dynamic channel batch.
 const RETRY_INTERVAL: Duration = Duration::from_millis(1);
-
-/// Messages waiting for a dynamic channel batch of their own, in runs of messages for the same channel.
-///
-/// UNTESTED: messages leave in the order they were queued, a batch never mixes channels, and [`Self::install`] never
-/// replaces a batch the iteration already holds. No client test drives the session loop; check these when changing
-/// the queue.
-#[derive(Debug, Default)]
-struct Outgoing {
-    runs: VecDeque<ChannelMessages>,
-}
-
-impl Outgoing {
-    /// Queues `messages`, appending them to the last run when it is for the same channel.
-    fn push(&mut self, messages: ChannelMessages) {
-        match self.runs.back_mut() {
-            Some(run) if run.channel_id == messages.channel_id => run.messages.extend(messages.messages),
-            _ => self.runs.push_back(messages),
-        }
-    }
-
-    /// Moves the next run into `dvc_batch` when the iteration has no other batch; returns whether it did.
-    fn install(&mut self, dvc_batch: &mut Option<DvcMessageBatch>) -> bool {
-        if dvc_batch.as_ref().is_some_and(|batch| !batch.messages().is_empty()) {
-            return false;
-        }
-        while let Some(run) = self.runs.pop_front() {
-            match DvcMessageBatch::try_new(run.channel_id, run.messages) {
-                Ok(batch) => {
-                    *dvc_batch = Some(batch);
-                    return true;
-                }
-                Err(error) => warn!(%error, "Unable to queue media messages"),
-            }
-        }
-        false
-    }
-
-    fn is_empty(&self) -> bool {
-        self.runs.is_empty()
-    }
-}
 
 mod tsmf {
     use std::sync::{Arc, Mutex};
@@ -72,20 +28,19 @@ mod tsmf {
     use ironrdp_dvc::{DrdynvcClient, DvcClientProcessor, DvcMessage, DvcProcessor};
     use ironrdp_pdu::PduResult;
     use ironrdp_rdpev::pdu::{AudioSupport, ClientEventId, PlatformCapability};
-    use ironrdp_rdpev::{ClientCapabilities, TsmfClient, TsmfSession};
+    use ironrdp_rdpev::{ClientCapabilities, PendingMessages, TsmfClient, TsmfSession};
+    #[cfg(feature = "sound")]
     use ironrdp_rdpev_native::NativeAudioOutput;
     use ironrdp_rdpev_native::engine::{MediaEngine, NoDecoders};
     use ironrdp_rdpev_native::tsmf::{TsmfEvent, TsmfPlayer, tsmf_handler};
     use tracing::debug;
-
-    use super::Outgoing;
 
     /// State shared by the processors of every `TSMF` channel.
     #[derive(Debug)]
     pub(super) struct Shared {
         pub(super) player: TsmfPlayer,
         pub(super) session: TsmfSession,
-        pub(super) outgoing: Outgoing,
+        pub(super) outgoing: PendingMessages,
     }
 
     /// A `TSMF` channel processor that also gives the session loop the presentations' player.
@@ -125,14 +80,15 @@ mod tsmf {
             debug!("No media decoder backend on this platform");
             Arc::new(NoDecoders)
         });
-        let engine = MediaEngine::new(backend, NativeAudioOutput::factory());
+        let engine = MediaEngine::new(backend);
         // Without sound redirection the remote computer's sound is left on it, or off, so redirected media is silent
-        // too: the server is told there is no audio device, and audio streams are refused.
+        // too: the server is told there is no audio device, and the engine, given no audio output, refuses audio
+        // streams.
         // UNTESTED: the capabilities sent without sound; only the engine's refusal of audio streams is tested.
-        let (engine, audio_support) = if sound {
-            (engine, AudioSupport::SUPPORTED)
-        } else {
-            (engine.without_audio(), AudioSupport::NO_DEVICE)
+        let (engine, audio_support) = match sound {
+            #[cfg(feature = "sound")]
+            true => (engine.with_audio(NativeAudioOutput::factory()), AudioSupport::SUPPORTED),
+            _ => (engine, AudioSupport::NO_DEVICE),
         };
         let (handler, player) = tsmf_handler(engine);
         let session = TsmfSession::new(
@@ -142,7 +98,7 @@ mod tsmf {
         let shared = Arc::new(Mutex::new(Shared {
             player,
             session: session.clone(),
-            outgoing: Outgoing::default(),
+            outgoing: PendingMessages::default(),
         }));
         // The server opens one channel for the presentation's control messages and one per stream.
         drdynvc.with_dynamic_channel_factory(ironrdp_rdpev::CHANNEL_NAME, move || TsmfChannel {

@@ -619,7 +619,9 @@ pub struct ChannelConfig {
     #[cfg(feature = "audio-endpoints")]
     pub audio_endpoints: crate::audio_endpoints::AudioEndpointsConfig,
 
-    /// MS-RDPEV TSMF video redirection, which decodes media the server streams on this computer. Off by default.
+    /// MS-RDPEV TSMF video redirection, which decodes media the server streams on this computer.
+    ///
+    /// Off by default.
     #[cfg(feature = "tsmf")]
     pub tsmf: bool,
 

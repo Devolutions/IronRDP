@@ -1,6 +1,7 @@
 //! Decoded pictures: conversion to RGBA and placement on the desktop.
 
 use ironrdp_pdu::geometry::ExclusiveRectangle;
+use ironrdp_rdpev::pdu::NormalizedRect;
 
 use crate::clock::MediaTime;
 
@@ -186,32 +187,17 @@ pub struct Placement {
     pub visible: Option<Vec<Rect>>,
 }
 
-/// The part of a picture to show, as fractions of its width and height.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SourceRect {
-    pub left: f32,
-    pub top: f32,
-    pub right: f32,
-    pub bottom: f32,
-}
-
-impl SourceRect {
-    /// The whole picture.
-    pub const FULL: Self = Self {
-        left: 0.0,
-        top: 0.0,
-        right: 1.0,
-        bottom: 1.0,
-    };
-}
-
 /// Scales the `source` part of `picture` to the placement's window, clipped to its visible parts and to a desktop of
 /// `desktop_width` by `desktop_height` pixels.
 ///
 /// Returns one tightly packed RGBA update per visible part, with nearest-neighbor scaling.
+///
+/// The MS-RDPEVOR presenter composes its pictures the same way, but its inputs differ: egfx's decoded frames, padded
+/// to whole macroblocks and never cropped, placed by MS-RDPEGT geometry. Sharing one routine needs picture and
+/// placement types that both crates accept, which do not exist yet, so the two copies stay separate until they do.
 pub fn compose(
     picture: &Picture,
-    source: SourceRect,
+    source: NormalizedRect,
     placement: &Placement,
     desktop_width: u16,
     desktop_height: u16,

@@ -10,9 +10,9 @@ All binary fields are little-endian.
 The server opens each `TSMF` channel with an Interface Manipulation Exchange Capabilities Request (interface 2, mask `STREAM_ID_NONE`, function `0x100`).
 The client answers with `RIM_CAPABILITY_VERSION_01` and `S_OK` whatever version the server announced.
 
-The client exposes no interface beyond the three the specification fixes, so it answers a Query Interface Request ([MS-RDPEXPS] 2.2.2.1.1) with the failure form of the response: the header alone, without `NewInterfaceId`.
+The client exposes no interface beyond the three the specification fixes, so it answers a Query Interface Request (MS-RDPEV 2.2.2, which uses [MS-RDPEXPS] 2.2.2.1.1) with the failure form of the response: the header alone, without `NewInterfaceId`.
 An Interface Release is one-way and gets no answer.
-A request with a function ID the interface does not define gets a response made of the `InterfaceId` (with mask `STREAM_ID_STUB`) and `MessageId` alone, as [MS-RDPEXPS] 3.1.5.1 requires.
+A request with a function ID the interface does not define gets a response made of the `InterfaceId` (with mask `STREAM_ID_STUB`) and `MessageId` alone, as MS-RDPEV 3.1.5.1 requires by applying the shared header rules of [MS-RDPEXPS] 3.1.5.1.
 
 ## Capabilities
 

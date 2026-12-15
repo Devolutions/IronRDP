@@ -1,10 +1,10 @@
 //! Client processor for the `TSMF` dynamic channels and the state they share.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use ironrdp_core::{decode, impl_as_any};
-use ironrdp_dvc::{DvcClientProcessor, DvcMessage, DvcProcessor, encode_dvc_messages};
+use ironrdp_dvc::{DvcClientProcessor, DvcMessage, DvcMessageBatch, DvcProcessor, encode_dvc_messages};
 use ironrdp_pdu::{PduResult, encode_err, pdu_other_err};
 use ironrdp_svc::{ChannelFlags, SvcMessage};
 use tracing::{debug, trace, warn};
@@ -295,6 +295,48 @@ pub struct ChannelMessages {
     /// The dynamic channel the messages are addressed to.
     pub channel_id: u32,
     pub messages: Vec<SvcMessage>,
+}
+
+/// Messages waiting for a dynamic channel batch of their own, in runs of messages for the same channel.
+///
+/// The session loop sends at most one batch per iteration, so the messages leave one run at a time, in the order
+/// they were queued.
+#[derive(Debug, Default)]
+pub struct PendingMessages {
+    runs: VecDeque<ChannelMessages>,
+}
+
+impl PendingMessages {
+    /// Queues `messages`, appending them to the last run when it is for the same channel.
+    pub fn push(&mut self, messages: ChannelMessages) {
+        match self.runs.back_mut() {
+            Some(run) if run.channel_id == messages.channel_id => run.messages.extend(messages.messages),
+            _ => self.runs.push_back(messages),
+        }
+    }
+
+    /// Moves the next run into `dvc_batch` unless it already holds messages; returns whether it did.
+    ///
+    /// A run that is not a valid batch is dropped, and the next one is tried.
+    pub fn install(&mut self, dvc_batch: &mut Option<DvcMessageBatch>) -> bool {
+        if dvc_batch.as_ref().is_some_and(|batch| !batch.messages().is_empty()) {
+            return false;
+        }
+        while let Some(run) = self.runs.pop_front() {
+            match DvcMessageBatch::try_new(run.channel_id, run.messages) {
+                Ok(batch) => {
+                    *dvc_batch = Some(batch);
+                    return true;
+                }
+                Err(error) => warn!(%error, "Unable to queue media messages"),
+            }
+        }
+        false
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.runs.is_empty()
+    }
 }
 
 struct Presentation {
@@ -664,29 +706,14 @@ impl SessionState {
 }
 
 /// Client processor for one `TSMF` channel.
+#[derive(Debug)]
 pub struct TsmfClient {
     session: TsmfSession,
-    channel_id: Option<u32>,
-}
-
-impl core::fmt::Debug for TsmfClient {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("TsmfClient")
-            .field("channel_id", &self.channel_id)
-            .finish_non_exhaustive()
-    }
 }
 
 impl TsmfClient {
     pub fn new(session: TsmfSession) -> Self {
-        Self {
-            session,
-            channel_id: None,
-        }
-    }
-
-    pub fn session(&self) -> &TsmfSession {
-        &self.session
+        Self { session }
     }
 }
 
@@ -702,7 +729,6 @@ impl DvcProcessor for TsmfClient {
     }
 
     fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
-        self.channel_id = Some(channel_id);
         self.session.lock().channels.insert(channel_id, None);
         debug!(channel_id, "TSMF channel started");
         Ok(Vec::new())
@@ -721,7 +747,6 @@ impl DvcProcessor for TsmfClient {
     }
 
     fn close(&mut self, channel_id: u32) {
-        self.channel_id = None;
         self.session.lock().close_channel(channel_id);
         debug!(channel_id, "TSMF channel closed");
     }

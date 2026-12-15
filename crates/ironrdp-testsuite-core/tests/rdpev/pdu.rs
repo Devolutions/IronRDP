@@ -319,7 +319,7 @@ fn malformed_geometry_is_rejected(#[case] body: &str) {
     assert!(decode::<ServerPdu>(&wire).is_err());
 }
 
-// oracle: spec MS-RDPEXPS §2.2.2.1.1 QI_REQ and §2.2.2.2 IFACE_RELEASE
+// oracle: spec MS-RDPEV §2.2.2, which uses the QI_REQ and IFACE_RELEASE of MS-RDPEXPS §2.2.2.1.1 and §2.2.2.2
 #[rstest]
 #[case::query_interface(
     "00000040 07000000 02000000 4a2afd28 c7efa044 bbcaf317 89969fd2",
@@ -337,7 +337,7 @@ fn interface_manipulation_requests(#[case] dump: &str, #[case] expected: ServerP
     assert_eq!(encode_vec(&expected).expect("encode"), wire);
 }
 
-// oracle: spec MS-RDPEXPS §3.1.5.1, which answers unknown function IDs instead of dropping the channel
+// oracle: spec MS-RDPEV §3.1.5.1, whose shared header rules are MS-RDPEXPS §3.1.5.1: unknown function IDs are answered, not fatal
 #[rstest]
 #[case::unknown_server_data_function("00000040 03000000 17010000 deadbeef", 0, 0x117)]
 #[case::other_interface("05000040 03000000 00010000", 5, 0x100)]
@@ -432,7 +432,7 @@ fn client_messages_match_specification_examples() {
     );
 }
 
-// oracle: spec MS-RDPEXPS §2.2.2.1.2 QI_RSP and §3.1.5.1, whose failure responses omit everything after the header
+// oracle: spec MS-RDPEV §2.2.2 and §3.1.5.1, which use MS-RDPEXPS §2.2.2.1.2 QI_RSP and §3.1.5.1: failure responses omit everything after the header
 #[test]
 fn interface_manipulation_responses() {
     assert_round_trip(

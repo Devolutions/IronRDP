@@ -6,13 +6,15 @@ use std::thread;
 use std::time::Instant;
 
 use ironrdp_pdu::geometry::ExclusiveRectangle;
-use ironrdp_rdpev::pdu::{GeometryInfo, Guid, SampleExtensions, TsAmMediaType, TsMmDataSample, TsRect, WindowFlags};
+use ironrdp_rdpev::pdu::{
+    GeometryInfo, Guid, NormalizedRect, SampleExtensions, TsAmMediaType, TsMmDataSample, TsRect, WindowFlags,
+};
 use ironrdp_rdpev_native::clock::{MediaClock, TICKS_PER_SECOND};
 use ironrdp_rdpev_native::engine::{
     AudioOutput, AudioOutputFactory, Decoded, Decoder, DecoderBackend, EngineEvent, MAX_QUEUED_PACKET_BYTES,
-    MEDIATYPE_AUDIO, MEDIATYPE_VIDEO, MediaEngine, Packet, PcmBlock, SampleAck, TrackFormat, TrackKind,
+    MEDIATYPE_AUDIO, MEDIATYPE_VIDEO, MediaEngine, Packet, PcmBlock, SampleAck, TrackKind, track_kind,
 };
-use ironrdp_rdpev_native::picture::{Picture, PixelLayout, Placement, RawPicture, Rect, SourceRect, compose};
+use ironrdp_rdpev_native::picture::{Picture, PixelLayout, Placement, RawPicture, Rect, compose};
 
 // oracle: spec ITU-R BT.601 (limited range: Y 16 is black and Y 235 white, with neutral chroma at 128)
 #[test]
@@ -84,7 +86,7 @@ fn a_picture_is_scaled_to_fill_its_window() {
         },
         visible: None,
     };
-    let updates = compose(&quadrants(0), SourceRect::FULL, &placement, 100, 100);
+    let updates = compose(&quadrants(0), NormalizedRect::FULL, &placement, 100, 100);
     let rows = [
         [RED, RED, GREEN, GREEN].concat(),
         [RED, RED, GREEN, GREEN].concat(),
@@ -109,7 +111,7 @@ fn a_picture_shorter_than_its_size_shows_nothing() {
         visible: None,
     };
 
-    assert!(compose(&picture, SourceRect::FULL, &placement, 100, 100).is_empty());
+    assert!(compose(&picture, NormalizedRect::FULL, &placement, 100, 100).is_empty());
 }
 
 // oracle: spec MS-RDPEV §2.2.5.5.2 (only the visible rectangles of the video window are drawn)
@@ -130,7 +132,7 @@ fn a_picture_is_clipped_to_the_visible_rectangles_and_the_desktop() {
         }]),
     };
     // The visible rectangle runs past the window; the desktop is one pixel high.
-    let updates = compose(&quadrants(0), SourceRect::FULL, &placement, 10, 1);
+    let updates = compose(&quadrants(0), NormalizedRect::FULL, &placement, 10, 1);
     assert_eq!(updates, [(rect(1, 0, 2, 1), GREEN.to_vec())]);
 }
 
@@ -291,12 +293,12 @@ impl Decoder for PcmDecoder {
 struct SolidBackend;
 
 impl DecoderBackend for SolidBackend {
-    fn supports(&self, format: &TrackFormat) -> bool {
-        format.kind().is_some()
+    fn supports(&self, format: &TsAmMediaType) -> bool {
+        track_kind(format).is_some()
     }
 
-    fn create(&self, format: &TrackFormat) -> Option<Box<dyn Decoder>> {
-        match format.kind()? {
+    fn create(&self, format: &TsAmMediaType) -> Option<Box<dyn Decoder>> {
+        match track_kind(format)? {
             TrackKind::Video => Some(Box::new(SolidDecoder)),
             TrackKind::Audio => Some(Box::new(PcmDecoder)),
         }
@@ -304,8 +306,8 @@ impl DecoderBackend for SolidBackend {
 }
 
 /// A DirectShow media type of the major type `major`, with no format block.
-fn media_type(major: Guid) -> TrackFormat {
-    TrackFormat::DirectShow(TsAmMediaType {
+fn media_type(major: Guid) -> TsAmMediaType {
+    TsAmMediaType {
         major_type: major,
         sub_type: Guid([0; 16]),
         fixed_size_samples: 0,
@@ -313,14 +315,14 @@ fn media_type(major: Guid) -> TrackFormat {
         sample_size: 0,
         format_type: Guid([0; 16]),
         format: Vec::new(),
-    })
+    }
 }
 
-fn video_format() -> TrackFormat {
+fn video_format() -> TsAmMediaType {
     media_type(MEDIATYPE_VIDEO)
 }
 
-fn audio_format() -> TrackFormat {
+fn audio_format() -> TsAmMediaType {
     media_type(MEDIATYPE_AUDIO)
 }
 
@@ -334,12 +336,14 @@ impl AudioOutput for SilentOutput {
     fn flush(&mut self) {}
 }
 
-const PRESENTATION: u32 = 1;
+const PRESENTATION: Guid = Guid([1; 16]);
 const VIDEO: u32 = 7;
 
-fn video_engine() -> MediaEngine<u32> {
+fn video_engine() -> MediaEngine {
     let audio: AudioOutputFactory = Arc::new(|| -> Box<dyn AudioOutput> { Box::new(SilentOutput) });
-    let mut engine = MediaEngine::new(Arc::new(SolidBackend), audio).with_inline_decoding();
+    let mut engine = MediaEngine::new(Arc::new(SolidBackend))
+        .with_audio(audio)
+        .with_inline_decoding();
     engine.open(PRESENTATION);
     assert!(engine.add_stream(PRESENTATION, VIDEO, video_format()));
     engine.set_placement(
@@ -431,7 +435,7 @@ fn the_end_of_a_stream_is_reported_once_its_last_sample_played() {
     engine.end_of_stream(PRESENTATION, VIDEO);
     engine.start(PRESENTATION, Some(0), start);
 
-    let ended = |events: Vec<EngineEvent<u32>>| {
+    let ended = |events: Vec<EngineEvent>| {
         events
             .iter()
             .filter(|event| matches!(event, EngineEvent::StreamEnded { .. }))
@@ -457,9 +461,9 @@ fn full_window() -> Option<Placement> {
     })
 }
 
-fn threaded_video_engine(backend: Arc<dyn DecoderBackend>) -> MediaEngine<u32> {
+fn threaded_video_engine(backend: Arc<dyn DecoderBackend>) -> MediaEngine {
     let audio: AudioOutputFactory = Arc::new(|| -> Box<dyn AudioOutput> { Box::new(SilentOutput) });
-    let mut engine = MediaEngine::new(backend, audio);
+    let mut engine = MediaEngine::new(backend).with_audio(audio);
     engine.open(PRESENTATION);
     assert!(engine.add_stream(PRESENTATION, VIDEO, video_format()));
     engine.set_placement(PRESENTATION, full_window());
@@ -468,9 +472,9 @@ fn threaded_video_engine(backend: Arc<dyn DecoderBackend>) -> MediaEngine<u32> {
 
 /// Polls until `found` returns something, or panics after [`WORKER_WAIT`].
 fn poll_until<T>(
-    engine: &mut MediaEngine<u32>,
+    engine: &mut MediaEngine,
     now: Instant,
-    mut found: impl FnMut(&ironrdp_rdpev_native::engine::EnginePoll<u32>) -> Option<T>,
+    mut found: impl FnMut(&ironrdp_rdpev_native::engine::EnginePoll) -> Option<T>,
 ) -> T {
     let deadline = Instant::now() + WORKER_WAIT;
     loop {
@@ -504,11 +508,11 @@ struct GatedBackend {
 }
 
 impl DecoderBackend for GatedBackend {
-    fn supports(&self, format: &TrackFormat) -> bool {
-        format.kind() == Some(TrackKind::Video)
+    fn supports(&self, format: &TsAmMediaType) -> bool {
+        track_kind(format) == Some(TrackKind::Video)
     }
 
-    fn create(&self, _format: &TrackFormat) -> Option<Box<dyn Decoder>> {
+    fn create(&self, _format: &TsAmMediaType) -> Option<Box<dyn Decoder>> {
         Some(Box::new(GatedDecoder {
             entered: self.entered.clone(),
             release: Arc::clone(&self.release),
@@ -517,7 +521,7 @@ impl DecoderBackend for GatedBackend {
 }
 
 /// A threaded engine whose decoder the test holds, with the receiver of its starts and the sender that releases it.
-fn gated_engine() -> (MediaEngine<u32>, mpsc::Receiver<()>, mpsc::Sender<()>) {
+fn gated_engine() -> (MediaEngine, mpsc::Receiver<()>, mpsc::Sender<()>) {
     let (entered, started) = mpsc::channel();
     let (release, released) = mpsc::channel();
     let backend = GatedBackend {
@@ -559,7 +563,7 @@ fn the_end_of_a_stream_waits_for_its_decoder() {
     engine.end_of_stream(PRESENTATION, VIDEO);
     engine.start(PRESENTATION, Some(0), start);
     started.recv_timeout(WORKER_WAIT).expect("decoding the sample");
-    let ended = |poll: &ironrdp_rdpev_native::engine::EnginePoll<u32>| {
+    let ended = |poll: &ironrdp_rdpev_native::engine::EnginePoll| {
         poll.events
             .iter()
             .any(|event| matches!(event, EngineEvent::StreamEnded { .. }))
@@ -597,7 +601,7 @@ fn a_preroll_keeps_its_first_pictures_and_holds_back_the_rest() {
     let now = Instant::now();
     let mut acknowledged = 0;
     let mut first_shown = None;
-    let mut count = |poll: &ironrdp_rdpev_native::engine::EnginePoll<u32>| {
+    let mut count = |poll: &ironrdp_rdpev_native::engine::EnginePoll| {
         acknowledged += poll
             .events
             .iter()
@@ -634,7 +638,7 @@ fn a_sample_past_the_queue_limit_is_dropped_until_the_next_key_frame() {
         key_frame,
         data,
     };
-    let acked = |engine: &mut MediaEngine<u32>| {
+    let acked = |engine: &mut MediaEngine| {
         engine
             .poll(start, 10, 10)
             .events
@@ -683,7 +687,9 @@ fn audio_plays_only_at_the_normal_rate(#[case] rate: f64, #[case] blocks: usize)
     let recorded = Arc::clone(&played);
     let audio: AudioOutputFactory =
         Arc::new(move || -> Box<dyn AudioOutput> { Box::new(RecordingOutput(Arc::clone(&recorded))) });
-    let mut engine = MediaEngine::new(Arc::new(SolidBackend), audio).with_inline_decoding();
+    let mut engine = MediaEngine::new(Arc::new(SolidBackend))
+        .with_audio(audio)
+        .with_inline_decoding();
     engine.open(PRESENTATION);
     assert!(engine.add_stream(PRESENTATION, AUDIO, audio_format()));
     engine.start(PRESENTATION, Some(0), start);
@@ -704,8 +710,7 @@ fn audio_plays_only_at_the_normal_rate(#[case] rate: f64, #[case] blocks: usize)
 // oracle: spec MS-RDPEV §2.2.15 (MMREDIR_CAPABILITY_AUDIO_NO_DEVICE: audio playback is not supported)
 #[test]
 fn an_engine_without_audio_refuses_audio_streams() {
-    let audio: AudioOutputFactory = Arc::new(|| -> Box<dyn AudioOutput> { Box::new(SilentOutput) });
-    let mut engine: MediaEngine<u32> = MediaEngine::new(Arc::new(SolidBackend), audio).without_audio();
+    let mut engine = MediaEngine::new(Arc::new(SolidBackend));
     engine.open(PRESENTATION);
 
     assert!(!engine.supports(&audio_format()));

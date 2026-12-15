@@ -6,7 +6,10 @@ use ironrdp_rdpev::pdu::{
     AudioSupport, ClientEventId, GeometryInfo, Guid, NormalizedRect, PlatformCapability, PlatformCookie,
     SampleExtensions, ServerDataMessage, ServerPdu, TsAmMediaType, TsMmDataSample, TsRect, WindowFlags,
 };
-use ironrdp_rdpev::{AllocatorProperties, CHANNEL_NAME, ClientCapabilities, MediaHandler, TsmfClient, TsmfSession};
+use ironrdp_rdpev::{
+    AllocatorProperties, CHANNEL_NAME, ChannelMessages, ClientCapabilities, MediaHandler, PendingMessages, TsmfClient,
+    TsmfSession,
+};
 use rstest::rstest;
 
 use super::{bytes, dvc_payloads, guid};
@@ -317,7 +320,7 @@ fn interface_queries_are_declined_and_releases_are_silent() {
     assert!(release.is_empty());
 }
 
-// oracle: spec MS-RDPEXPS §3.1.5.1, which answers an unknown function with the header alone
+// oracle: spec MS-RDPEV §3.1.5.1, whose shared header rules are MS-RDPEXPS §3.1.5.1: an unknown function is answered with the header alone
 #[test]
 fn unknown_functions_get_a_failure_response() {
     let mut harness = Harness::new();
@@ -502,7 +505,7 @@ fn setup_failures_make_the_topology_not_ready(#[case] setup: bool, #[case] add_s
     assert_eq!(replies, [bytes("00000080 09000000 00000000 00000000")]);
 }
 
-// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdpev/PROTOCOL.md §Presentation lifecycle
+// oracle: mutant a set topology request for a presentation never opened answered with success
 #[test]
 fn topology_of_an_unknown_presentation_fails() {
     let mut harness = Harness::new();
@@ -539,7 +542,7 @@ fn shutdown_answers_and_ignores_later_messages() {
     assert_eq!(harness.take_events(), [Event::Shutdown(presentation())]);
 }
 
-// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdpev/PROTOCOL.md §Presentation lifecycle
+// oracle: mutant a second new presentation with an open ID, or a sample for a stream never added, reaching the handler
 #[test]
 fn duplicate_presentations_and_unknown_streams_are_ignored() {
     let mut harness = Harness::new().set_up();
@@ -567,129 +570,141 @@ fn duplicate_presentations_and_unknown_streams_are_ignored() {
     assert!(harness.take_events().is_empty());
 }
 
+const GEOMETRY: GeometryInfo = GeometryInfo {
+    video_window_id: 0x3_00fe,
+    video_window_state: WindowFlags::VISRGN,
+    width: 0x140,
+    height: 0xf0,
+    left: 0x15f,
+    top: 0x120,
+    reserved: 0,
+    client_left: 0x15f,
+    client_top: 0x120,
+    padding: Some(0),
+};
+
+const VISIBLE_RECT: TsRect = TsRect {
+    top: 0,
+    left: 0,
+    bottom: 0x84,
+    right: 0x140,
+};
+
+/// The channel a server message arrives on.
+#[derive(Debug, Clone, Copy)]
+enum Via {
+    Control,
+    Stream,
+}
+
 // oracle: spec MS-RDPEV §3.3.5.3.2.7, §3.3.5.3.3, §3.3.5.3.4, §3.3.5.3.5 and §3.3.5.3.6
-#[test]
-fn presentation_messages_reach_the_handler() {
+#[rstest]
+#[case::set_video_window(
+    Via::Control,
+    ServerDataMessage::SetVideoWindow { presentation_id: presentation(), video_window_id: 0x2_0100, hwnd_parent: 0x1_03ae },
+    false,
+    Event::VideoWindow(presentation(), 0x2_0100, 0x1_03ae)
+)]
+#[case::update_geometry_info(
+    Via::Control,
+    ServerDataMessage::UpdateGeometryInfo { presentation_id: presentation(), geometry: GEOMETRY, visible_rects: vec![VISIBLE_RECT] },
+    false,
+    Event::Geometry(presentation(), GEOMETRY, vec![VISIBLE_RECT])
+)]
+#[case::set_allocator(
+    Via::Control,
+    ServerDataMessage::SetAllocator { presentation_id: presentation(), stream_id: STREAM, buffers: 0x64, buffer_size: 0x1_0005, align: 1, prefix: 0 },
+    false,
+    Event::Allocator(presentation(), STREAM, AllocatorProperties { buffers: 0x64, buffer_size: 0x1_0005, align: 1, prefix: 0 })
+)]
+#[case::notify_preroll(
+    Via::Control,
+    ServerDataMessage::NotifyPreroll { presentation_id: presentation(), stream_id: STREAM },
+    false,
+    Event::Preroll(presentation(), STREAM)
+)]
+#[case::playback_started(
+    Via::Control,
+    ServerDataMessage::OnPlaybackStarted { presentation_id: presentation(), playback_start_offset: 0x21_e25d_8320, is_seek: 1 },
+    true,
+    Event::Started(presentation(), 0x21_e25d_8320, true)
+)]
+#[case::playback_paused(
+    Via::Control,
+    ServerDataMessage::OnPlaybackPaused { presentation_id: presentation() },
+    false,
+    Event::Paused(presentation())
+)]
+#[case::playback_restarted(
+    Via::Control,
+    ServerDataMessage::OnPlaybackRestarted { presentation_id: presentation() },
+    false,
+    Event::Restarted(presentation())
+)]
+#[case::playback_rate_changed(
+    Via::Control,
+    ServerDataMessage::OnPlaybackRateChanged { presentation_id: presentation(), new_rate: 2.0 },
+    false,
+    Event::RateChanged(presentation(), 2.0)
+)]
+#[case::stream_volume(
+    Via::Control,
+    ServerDataMessage::OnStreamVolume { presentation_id: presentation(), new_volume: 0x834, muted: 1 },
+    false,
+    Event::StreamVolume(presentation(), 0x834, true)
+)]
+#[case::channel_volume(
+    Via::Control,
+    ServerDataMessage::OnChannelVolume { presentation_id: presentation(), channel_volume: 0x2710, changed_channel: 1 },
+    false,
+    Event::ChannelVolume(presentation(), 0x2710, 1)
+)]
+#[case::sample(
+    Via::Stream,
+    ServerDataMessage::OnSample { presentation_id: presentation(), stream_id: STREAM, sample: sample() },
+    false,
+    Event::Sample(presentation(), STREAM, sample())
+)]
+#[case::flush(
+    Via::Stream,
+    ServerDataMessage::OnFlush { presentation_id: presentation(), stream_id: STREAM },
+    false,
+    Event::Flush(presentation(), STREAM)
+)]
+#[case::end_of_stream(
+    Via::Stream,
+    ServerDataMessage::OnEndOfStream { presentation_id: presentation(), stream_id: STREAM },
+    false,
+    Event::EndOfStream(presentation(), STREAM)
+)]
+#[case::playback_stopped(
+    Via::Stream,
+    ServerDataMessage::OnPlaybackStopped { presentation_id: presentation() },
+    true,
+    Event::Stopped(presentation())
+)]
+#[case::remove_stream(
+    Via::Stream,
+    ServerDataMessage::RemoveStream { presentation_id: presentation(), stream_id: STREAM },
+    false,
+    Event::RemoveStream(presentation(), STREAM)
+)]
+fn presentation_messages_reach_the_handler(
+    #[case] via: Via,
+    #[case] message: ServerDataMessage,
+    #[case] completes: bool,
+    #[case] expected: Event,
+) {
     let mut harness = Harness::new().set_up();
     harness.take_events();
-    let p = presentation();
-    let geometry = GeometryInfo {
-        video_window_id: 0x3_00fe,
-        video_window_state: WindowFlags::VISRGN,
-        width: 0x140,
-        height: 0xf0,
-        left: 0x15f,
-        top: 0x120,
-        reserved: 0,
-        client_left: 0x15f,
-        client_top: 0x120,
-        padding: Some(0),
-    };
-    let rects = vec![TsRect {
-        top: 0,
-        left: 0,
-        bottom: 0x84,
-        right: 0x140,
-    }];
-    let allocator = AllocatorProperties {
-        buffers: 0x64,
-        buffer_size: 0x1_0005,
-        align: 1,
-        prefix: 0,
+
+    let replies = match via {
+        Via::Control => harness.send_control(0, message),
+        Via::Stream => harness.send_stream(message),
     };
 
-    for message in [
-        ServerDataMessage::SetVideoWindow {
-            presentation_id: p,
-            video_window_id: 0x2_0100,
-            hwnd_parent: 0x1_03ae,
-        },
-        ServerDataMessage::UpdateGeometryInfo {
-            presentation_id: p,
-            geometry,
-            visible_rects: rects.clone(),
-        },
-        ServerDataMessage::SetAllocator {
-            presentation_id: p,
-            stream_id: STREAM,
-            buffers: 0x64,
-            buffer_size: 0x1_0005,
-            align: 1,
-            prefix: 0,
-        },
-        ServerDataMessage::NotifyPreroll {
-            presentation_id: p,
-            stream_id: STREAM,
-        },
-        ServerDataMessage::OnPlaybackStarted {
-            presentation_id: p,
-            playback_start_offset: 0x21_e25d_8320,
-            is_seek: 1,
-        },
-        ServerDataMessage::OnPlaybackPaused { presentation_id: p },
-        ServerDataMessage::OnPlaybackRestarted { presentation_id: p },
-        ServerDataMessage::OnPlaybackRateChanged {
-            presentation_id: p,
-            new_rate: 2.0,
-        },
-        ServerDataMessage::OnStreamVolume {
-            presentation_id: p,
-            new_volume: 0x834,
-            muted: 1,
-        },
-        ServerDataMessage::OnChannelVolume {
-            presentation_id: p,
-            channel_volume: 0x2710,
-            changed_channel: 1,
-        },
-    ] {
-        let completes = matches!(message, ServerDataMessage::OnPlaybackStarted { .. });
-        assert_eq!(harness.send_control(0, message).len(), usize::from(completes));
-    }
-    for message in [
-        ServerDataMessage::OnSample {
-            presentation_id: p,
-            stream_id: STREAM,
-            sample: sample(),
-        },
-        ServerDataMessage::OnFlush {
-            presentation_id: p,
-            stream_id: STREAM,
-        },
-        ServerDataMessage::OnEndOfStream {
-            presentation_id: p,
-            stream_id: STREAM,
-        },
-        ServerDataMessage::OnPlaybackStopped { presentation_id: p },
-        ServerDataMessage::RemoveStream {
-            presentation_id: p,
-            stream_id: STREAM,
-        },
-    ] {
-        let completes = matches!(message, ServerDataMessage::OnPlaybackStopped { .. });
-        assert_eq!(harness.send_stream(message).len(), usize::from(completes));
-    }
-
-    assert_eq!(
-        harness.take_events(),
-        [
-            Event::VideoWindow(p, 0x2_0100, 0x1_03ae),
-            Event::Geometry(p, geometry, rects),
-            Event::Allocator(p, STREAM, allocator),
-            Event::Preroll(p, STREAM),
-            Event::Started(p, 0x21_e25d_8320, true),
-            Event::Paused(p),
-            Event::Restarted(p),
-            Event::RateChanged(p, 2.0),
-            Event::StreamVolume(p, 0x834, true),
-            Event::ChannelVolume(p, 0x2710, 1),
-            Event::Sample(p, STREAM, sample()),
-            Event::Flush(p, STREAM),
-            Event::EndOfStream(p, STREAM),
-            Event::Stopped(p),
-            Event::RemoveStream(p, STREAM),
-        ]
-    );
+    assert_eq!(replies.len(), usize::from(completes));
+    assert_eq!(harness.take_events(), [expected]);
 }
 
 const SOURCE_RECT: NormalizedRect = NormalizedRect {
@@ -822,7 +837,7 @@ fn client_events_go_on_the_stream_or_control_channel(#[case] stream_id: u32, #[c
     assert_eq!(dvc_payloads(&messages.messages), [(channel_id, expected)]);
 }
 
-// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdpev/PROTOCOL.md §Presentation lifecycle
+// oracle: mutant a presentation shut down when one of its stream channels closes, or kept when its control channel closes
 #[test]
 fn closing_the_control_channel_shuts_the_presentation_down() {
     let mut harness = Harness::new().set_up();
@@ -833,4 +848,71 @@ fn closing_the_control_channel_shuts_the_presentation_down() {
     harness.control.close(CONTROL_CHANNEL);
 
     assert_eq!(harness.take_events(), [Event::Shutdown(presentation())]);
+}
+
+/// An acknowledgment of `data_len` bytes, for the stream channel.
+fn ack(harness: &Harness, data_len: u64) -> ChannelMessages {
+    harness
+        .session
+        .playback_ack(presentation(), STREAM, 0, data_len)
+        .expect("encode acknowledgment")
+}
+
+/// A start completed notification, for the control channel.
+fn start_completed(harness: &Harness) -> ChannelMessages {
+    harness
+        .session
+        .client_event(presentation(), 0, ClientEventId::START_COMPLETED, Vec::new())
+        .expect("encode event")
+}
+
+// oracle: mutant runs for the same channel left unmerged, merged across another channel, or installed out of order
+#[test]
+fn pending_messages_leave_in_order_one_channel_per_batch() {
+    let harness = Harness::new().set_up();
+    let mut pending = PendingMessages::default();
+    pending.push(ack(&harness, 1));
+    pending.push(ack(&harness, 2));
+    pending.push(start_completed(&harness));
+    pending.push(ack(&harness, 3));
+
+    let mut batches = Vec::new();
+    loop {
+        let mut batch = None;
+        if !pending.install(&mut batch) {
+            break;
+        }
+        let batch = batch.expect("installed batch");
+        batches.push((batch.channel_id(), dvc_payloads(batch.messages())));
+    }
+
+    let expected = |messages: Vec<ChannelMessages>| -> Vec<(u32, Vec<u8>)> {
+        messages.iter().flat_map(|run| dvc_payloads(&run.messages)).collect()
+    };
+    assert_eq!(
+        batches,
+        [
+            (STREAM_CHANNEL, expected(vec![ack(&harness, 1), ack(&harness, 2)])),
+            (CONTROL_CHANNEL, expected(vec![start_completed(&harness)])),
+            (STREAM_CHANNEL, expected(vec![ack(&harness, 3)])),
+        ]
+    );
+    assert!(pending.is_empty());
+}
+
+// oracle: mutant a batch the iteration already holds replaced by queued messages
+#[test]
+fn pending_messages_wait_while_the_iteration_holds_a_batch() {
+    let harness = Harness::new().set_up();
+    let mut pending = PendingMessages::default();
+    pending.push(ack(&harness, 1));
+    pending.push(start_completed(&harness));
+    let mut batch = None;
+    assert!(pending.install(&mut batch));
+
+    let installed = pending.install(&mut batch);
+
+    assert!(!installed);
+    assert_eq!(batch.expect("held batch").channel_id(), STREAM_CHANNEL);
+    assert!(!pending.is_empty());
 }
