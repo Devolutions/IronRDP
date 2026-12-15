@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use ironrdp_async::FramedWrite as _;
 use ironrdp_core::{WriteBuf, decode, encode_vec};
-use ironrdp_pdu::gcc::{ClientEarlyCapabilityFlags, ClientNetworkData};
+use ironrdp_pdu::gcc::{ClientEarlyCapabilityFlags, ClientMessageChannelData, ClientNetworkData};
 use ironrdp_pdu::input::MousePdu;
 use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent};
 use ironrdp_pdu::input::mouse::PointerFlags;
@@ -177,6 +177,7 @@ pub(super) struct ClientActivation {
     pub(super) capabilities: Vec<CapabilitySet>,
     pub(super) user_channel_id: u16,
     pub(super) static_channel_ids: Vec<u16>,
+    pub(super) message_channel_id: Option<u16>,
 }
 
 pub(super) async fn play_client_with_network<S>(
@@ -197,6 +198,29 @@ where
         remote_capabilities,
         client_network_data,
         ClientEarlyCapabilityFlags::empty(),
+        false,
+    )
+    .await
+}
+
+/// Like [`play_client_with_network`], for a client that joins the message channel and sets
+/// RNS_UD_CS_SUPPORT_HEARTBEAT_PDU in its Client Core Data ([MS-RDPBCGR] 2.2.1.3.2), so the server may send it
+/// Heartbeat PDUs.
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+pub(super) async fn play_client_with_heartbeat_support<S>(framed: &mut TokioFramed<S>) -> ClientActivation
+where
+    S: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static,
+{
+    start_client_connection_request(framed).await;
+    play_client_after_connection_request_with_network(
+        framed,
+        true,
+        &[],
+        None,
+        None,
+        ClientEarlyCapabilityFlags::SUPPORT_HEART_BEAT_PDU,
+        true,
     )
     .await
 }
@@ -220,6 +244,7 @@ where
         None,
         Some(client_network_data),
         ClientEarlyCapabilityFlags::SUPPORT_DYN_VC_GFX_PROTOCOL,
+        false,
     )
     .await
 }
@@ -254,6 +279,7 @@ where
         remote_capabilities,
         None,
         ClientEarlyCapabilityFlags::empty(),
+        false,
     )
     .await
     .capabilities
@@ -266,9 +292,11 @@ async fn play_client_after_connection_request_with_network(
     remote_capabilities: Option<Vec<CapabilitySet>>,
     client_network_data: Option<ClientNetworkData>,
     early_capability_flags: ClientEarlyCapabilityFlags,
+    message_channel: bool,
 ) -> ClientActivation {
     let mut blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
     blocks.network = client_network_data;
+    blocks.message_channel = message_channel.then_some(ClientMessageChannelData);
     if !early_capability_flags.is_empty() {
         let flags = &mut blocks.core.optional_data.early_capability_flags;
         *flags = Some(flags.unwrap_or_else(ClientEarlyCapabilityFlags::empty) | early_capability_flags);
@@ -284,6 +312,12 @@ async fn play_client_after_connection_request_with_network(
     let network = &response.conference_create_response.gcc_blocks().network;
     let io_channel_id = network.io_channel;
     let static_channel_ids = network.channel_ids.clone();
+    let message_channel_id = response
+        .conference_create_response
+        .gcc_blocks()
+        .message_channel
+        .as_ref()
+        .map(|data| data.mcs_message_channel_id);
 
     framed
         .write_frame(
@@ -304,6 +338,7 @@ async fn play_client_after_connection_request_with_network(
     for channel_id in [user_channel_id, io_channel_id]
         .into_iter()
         .chain(static_channel_ids.iter().copied())
+        .chain(message_channel_id)
     {
         framed
             .write_frame(
@@ -383,6 +418,7 @@ async fn play_client_after_connection_request_with_network(
         capabilities: demand.pdu.capability_sets,
         user_channel_id,
         static_channel_ids,
+        message_channel_id,
     }
 }
 
