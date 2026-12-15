@@ -2139,25 +2139,17 @@ impl GraphicsPipelineClient {
         let dest_width = dest_rect.right - dest_rect.left;
         let dest_height = dest_rect.bottom - dest_rect.top;
 
-        let mut rgb24 = Vec::new();
+        // Planar colors are top-down and opaque. EGFX transmits opacity separately
+        // in RDPGFX_CODECID_ALPHA commands ([MS-RDPEGFX] 2.2.4.3).
+        let mut rgba = Vec::new();
         self.planar_decoder
-            .decode_bitmap_stream_to_rgb24(
+            .decode_bitmap_stream_to_rgba32(
                 bitmap_data,
-                &mut rgb24,
+                &mut rgba,
                 usize::from(dest_width),
                 usize::from(dest_height),
             )
             .map_err(|e| pdu_other_err!("Planar decode", source: e))?;
-
-        // The decoder emits RGB24 top-down row-major, which is the order surfaces
-        // are stored in, so no vertical flip is needed.
-        //
-        // Opacity is not carried here. An `RDP6_BITMAP_STREAM` can include an alpha
-        // plane (FormatHeader NA bit clear), but EGFX conveys per-pixel opacity in a
-        // separate `RDPGFX_CODECID_ALPHA` (0x000C) command carrying an
-        // `ALPHACODEC_BITMAP_STREAM` ([MS-RDPEGFX] 2.2.4.3), so a Planar command
-        // contributes color only and the pixels are opaque.
-        let rgba = convert_rgb24_to_rgba(&rgb24);
 
         let update = BitmapUpdate {
             surface_id,
@@ -2666,20 +2658,6 @@ fn bitmap_cache_limits(caps: &CodecCapabilities) -> (u16, usize) {
 ///
 /// ClearCodec produces BGRA output per [MS-RDPEGFX 2.2.4.1]. Reorder to
 /// [R, G, B, A] for the uniform `BitmapUpdate` pixel format.
-/// Widen tightly-packed RGB24 to RGBA, marking every pixel opaque.
-///
-/// The RDP 6.0 Planar decoder emits three bytes per pixel; `BitmapUpdate` carries
-/// four. See `decode_planar` for why the alpha byte is synthesized rather than
-/// taken from the stream.
-fn convert_rgb24_to_rgba(src: &[u8]) -> Vec<u8> {
-    debug_assert!(src.len().is_multiple_of(3), "RGB24 input length not aligned to 3 bytes");
-    let mut dst = Vec::with_capacity(src.len() / 3 * 4);
-    for pixel in src.chunks_exact(3) {
-        dst.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 0xFF]);
-    }
-    dst
-}
-
 fn convert_bgra_to_rgba(src: &[u8]) -> Vec<u8> {
     debug_assert!(src.len().is_multiple_of(4), "BGRA input length not aligned to 4 bytes");
     let mut dst = Vec::with_capacity(src.len());
@@ -3167,19 +3145,6 @@ mod tests {
                 "{codec_id:?}"
             );
         }
-    }
-
-    #[test]
-    fn convert_rgb24_to_rgba_widens_and_marks_opaque() {
-        let rgb = vec![
-            0x10, 0x20, 0x30, // R=16, G=32, B=48
-            0x40, 0x50, 0x60, // R=64, G=80, B=96
-        ];
-
-        assert_eq!(
-            convert_rgb24_to_rgba(&rgb),
-            vec![0x10, 0x20, 0x30, 0xFF, 0x40, 0x50, 0x60, 0xFF]
-        );
     }
 
     #[test]

@@ -193,7 +193,7 @@ impl<'a> BitmapStreamDecoderImpl<'a> {
         Ok(planes)
     }
 
-    fn write_argb_planes_to_rgb24(&self, planes: &[u8], dst: &mut Vec<u8>) {
+    fn write_argb_planes<const CHANNELS: usize>(&self, planes: &[u8], dst: &mut [u8]) {
         // For ARGB conversion is simple - just copy data in correct order
         let (r_offset, g_offset, b_offset) = (
             self.color_plane_offsets[0],
@@ -205,14 +205,12 @@ impl<'a> BitmapStreamDecoderImpl<'a> {
         let g_plane = &planes[g_offset..g_offset + self.full_plane_size];
         let b_plane = &planes[b_offset..b_offset + self.full_plane_size];
 
-        for i in 0..self.full_plane_size {
-            let (r, g, b) = (r_plane[i], g_plane[i], b_plane[i]);
-
-            dst.extend_from_slice(&[r, g, b]);
+        for (((pixel, &r), &g), &b) in dst.chunks_exact_mut(CHANNELS).zip(r_plane).zip(g_plane).zip(b_plane) {
+            write_rgb_pixel::<CHANNELS>(pixel, [r, g, b]);
         }
     }
 
-    fn write_aycocg_planes_to_rgb24(&self, params: AYCoCgParams, planes: &[u8], dst: &mut Vec<u8>) {
+    fn write_aycocg_planes<const CHANNELS: usize>(&self, params: AYCoCgParams, planes: &[u8], dst: &mut [u8]) {
         #![allow(clippy::similar_names, reason = "it’s hard to find better names for co, cg, etc")]
 
         let sample_shift = usize::from(params.chroma_subsampling);
@@ -227,7 +225,7 @@ impl<'a> BitmapStreamDecoderImpl<'a> {
         let co_plane = &planes[co_offset..co_offset + self.chroma_plane_size];
         let cg_plane = &planes[cg_offset..cg_offset + self.chroma_plane_size];
 
-        for (idx, y) in y_plane.iter().copied().enumerate() {
+        for (idx, (pixel, &y)) in dst.chunks_exact_mut(CHANNELS).zip(y_plane).enumerate() {
             let chroma_row = (idx / self.image_width) >> sample_shift;
             let chroma_col = (idx % self.image_width) >> sample_shift;
             let chroma_idx = chroma_row * self.chroma_width + chroma_col;
@@ -237,25 +235,31 @@ impl<'a> BitmapStreamDecoderImpl<'a> {
 
             let Rgb { r, g, b } = ycocg_with_cll_to_rgb(params.color_loss_level, y, co, cg);
 
-            // As described in 3.1.9.1.2 [MS-RDPEGDI], R and B channels are swapped for
-            // AYCoCg when 24-bit image is used (no alpha). We swap them back here
-            if params.alpha {
-                dst.extend_from_slice(&[r, g, b]);
-            } else {
-                dst.extend_from_slice(&[b, g, r]);
-            }
+            // MS-RDPEGDI §3.1.9.1.2 describes a swap in the 24 bpp source.
+            // The wire format decides the correction for both RGB and RGBA destinations.
+            let rgb = if params.alpha { [r, g, b] } else { [b, g, r] };
+            write_rgb_pixel::<CHANNELS>(pixel, rgb);
         }
     }
 
-    fn decode(self, dst: &mut Vec<u8>, aux_buffer: &'a mut Vec<u8>) -> Result<(), BitmapDecodeError> {
+    fn decode<const CHANNELS: usize>(
+        self,
+        dst: &mut Vec<u8>,
+        aux_buffer: &'a mut Vec<u8>,
+    ) -> Result<(), BitmapDecodeError> {
+        const { assert!(CHANNELS == 3 || CHANNELS == 4) }
+        // Validate the compressed or raw body before allocating the final pixel buffer.
         let color_planes = self.decompress_planes(aux_buffer)?;
-
-        // Reserve enough space for decoded RGB channels data
-        dst.reserve(self.full_plane_size * 3);
+        let start = dst.len();
+        let end = start
+            .checked_add(self.full_plane_size * CHANNELS)
+            .ok_or(BitmapDecodeError::InvalidUncompressedDataSize)?;
+        dst.resize(end, 0);
+        let dst = &mut dst[start..];
 
         match self.bitmap.header.color_plane_definition {
             ColorPlaneDefinition::Argb => {
-                self.write_argb_planes_to_rgb24(color_planes, dst);
+                self.write_argb_planes::<CHANNELS>(color_planes, dst);
             }
             ColorPlaneDefinition::AYCoCg {
                 color_loss_level,
@@ -267,11 +271,19 @@ impl<'a> BitmapStreamDecoderImpl<'a> {
                     chroma_subsampling: use_chroma_subsampling,
                     alpha: self.bitmap.header.use_alpha,
                 };
-                self.write_aycocg_planes_to_rgb24(params, color_planes, dst);
+                self.write_aycocg_planes::<CHANNELS>(params, color_planes, dst);
             }
         }
 
         Ok(())
+    }
+}
+
+#[inline]
+fn write_rgb_pixel<const CHANNELS: usize>(pixel: &mut [u8], rgb: [u8; 3]) {
+    pixel[..3].copy_from_slice(&rgb);
+    if CHANNELS == 4 {
+        pixel[3] = 0xFF;
     }
 }
 
@@ -318,6 +330,27 @@ impl BitmapStreamDecoder {
 
         let decoder = BitmapStreamDecoderImpl::init(bitmap, image_width, image_height)?;
 
-        decoder.decode(dst, &mut self.planes_buffer)
+        decoder.decode::<3>(dst, &mut self.planes_buffer)
+    }
+
+    /// Append top-down RGBA pixels in one pass over the color planes.
+    ///
+    /// The [RDP6_BITMAP_STREAM] can contain an alpha plane.
+    /// As in [`Self::decode_bitmap_stream_to_rgb24`], the decoder reads that plane and discards it.
+    /// The output is opaque.
+    /// EGFX can supply opacity in a separate [ALPHACODEC_BITMAP_STREAM].
+    ///
+    /// [RDP6_BITMAP_STREAM]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi/9b422f69-8e05-4c6d-b6fb-fa02ef75a8f2
+    /// [ALPHACODEC_BITMAP_STREAM]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/4c14f2a6-a025-476f-aa33-30f1718bd015
+    pub fn decode_bitmap_stream_to_rgba32(
+        &mut self,
+        bitmap_data: &[u8],
+        dst: &mut Vec<u8>,
+        image_width: usize,
+        image_height: usize,
+    ) -> Result<(), BitmapDecodeError> {
+        let bitmap = decode::<BitmapStreamPdu<'_>>(bitmap_data)?;
+        let decoder = BitmapStreamDecoderImpl::init(bitmap, image_width, image_height)?;
+        decoder.decode::<4>(dst, &mut self.planes_buffer)
     }
 }

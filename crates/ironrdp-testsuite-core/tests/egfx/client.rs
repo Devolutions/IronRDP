@@ -1680,10 +1680,8 @@ fn client_dispatches_clearcodec_via_process() {
         .expect("ClearCodec decode should succeed");
 }
 
-#[test]
-fn client_clearcodec_produces_rgba_output() {
-    use std::sync::{Arc, Mutex};
-
+/// Capture a two-pixel XRGB update through the public DVC input and bitmap callback.
+fn capture_xrgb_pair(codec_id: Codec1Type, bitmap_data: Vec<u8>) -> Vec<u8> {
     #[derive(Default)]
     struct CapturedBitmap {
         data: Option<Vec<u8>>,
@@ -1714,22 +1712,13 @@ fn client_clearcodec_produces_rgba_output() {
     }));
     client.process(0, &encode_for_process(&confirm)).expect("confirm");
 
-    let create = GfxPdu::CreateSurface(CreateSurfacePdu {
-        surface_id: 1,
-        width: 2,
-        height: 1,
-        pixel_format: PixelFormat::XRgb,
-    });
-    client.process(0, &encode_for_process(&create)).expect("create surface");
-
-    // Encode a 2x1 frame: pixel 0 = blue (BGRA: FF,00,00,FF), pixel 1 = green (BGRA: 00,FF,00,FF)
-    let mut cc_enc = ClearCodecEncoder::new();
-    let bgra = vec![0xFF, 0x00, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF];
-    let cc_data = cc_enc.encode(&bgra, 2, 1);
+    client
+        .process(0, &encode_for_process(&create_surface(1, 2, 1)))
+        .expect("create surface");
 
     let pdu = GfxPdu::WireToSurface1(WireToSurface1Pdu {
         surface_id: 1,
-        codec_id: Codec1Type::ClearCodec,
+        codec_id,
         pixel_format: PixelFormat::XRgb,
         destination_rectangle: ExclusiveRectangle {
             left: 0,
@@ -1737,16 +1726,35 @@ fn client_clearcodec_produces_rgba_output() {
             right: 2,
             bottom: 1,
         },
-        bitmap_data: cc_data,
+        bitmap_data,
     });
     client
         .process(0, &encode_for_process(&pdu))
-        .expect("ClearCodec should succeed");
+        .expect("WireToSurface1 should succeed");
+
+    let mut cap = captured.lock().unwrap();
+    assert_eq!(cap.codec, Some(codec_id));
+    cap.data.take().expect("handler should have received bitmap")
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.5.1 for the raw A, R, G, B planes and padding.
+// oracle: spec MS-RDPEGFX §2.2.1.4 for XRGB, where X carries no transparency.
+#[test]
+fn planar_xrgb_ignores_an_encoded_alpha_plane() {
+    let planar = vec![0, 0, 1, 0x10, 0x40, 0x20, 0x50, 0x30, 0x60, 0];
+    let bitmap = capture_xrgb_pair(Codec1Type::Planar, planar);
+    assert_eq!(bitmap, [0x10, 0x20, 0x30, 0xFF, 0x40, 0x50, 0x60, 0xFF]);
+}
+
+#[test]
+fn client_clearcodec_produces_rgba_output() {
+    // Encode a 2x1 frame: pixel 0 = blue (BGRA: FF,00,00,FF), pixel 1 = green (BGRA: 00,FF,00,FF)
+    let mut cc_enc = ClearCodecEncoder::new();
+    let bgra = vec![0xFF, 0x00, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF];
+    let cc_data = cc_enc.encode(&bgra, 2, 1);
 
     // Verify BGRA-to-RGBA conversion: blue (BGRA FF,00,00,FF) -> RGBA (00,00,FF,FF)
-    let cap = captured.lock().unwrap();
-    assert_eq!(cap.codec, Some(Codec1Type::ClearCodec));
-    let bitmap = cap.data.as_ref().expect("handler should have received bitmap");
+    let bitmap = capture_xrgb_pair(Codec1Type::ClearCodec, cc_data);
     assert_eq!(bitmap.len(), 8, "2 pixels * 4 bytes");
     assert_eq!(&bitmap[0..4], &[0x00, 0x00, 0xFF, 0xFF], "pixel 0: blue in RGBA");
     assert_eq!(&bitmap[4..8], &[0x00, 0xFF, 0x00, 0xFF], "pixel 1: green in RGBA");
