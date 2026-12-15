@@ -1017,6 +1017,8 @@ fn run_browser(
                 }
             };
             if let Some(action) = action {
+                // An action can show or hide a bottom-bar offer, which resizes the content area.
+                let content = model.content_dimensions();
                 perform(
                     model,
                     engine,
@@ -1029,6 +1031,10 @@ fn run_browser(
                     },
                     action,
                 )?;
+                if content != model.content_dimensions() {
+                    resize_content(model, engine)?;
+                    popup_positions.clear();
+                }
             }
             dirty = true;
         }
@@ -1124,7 +1130,11 @@ fn run_browser(
                         choosers.answered = true;
                     }
                     if model.print_offer().is_some_and(|(offered, _)| *offered == tab) {
-                        model.set_print_offer(None)?;
+                        printing.offered.clear();
+                        if model.set_print_offer(None)? {
+                            resize_content(model, engine)?;
+                            popup_positions.clear();
+                        }
                         dirty = true;
                     }
                 }
