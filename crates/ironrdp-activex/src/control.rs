@@ -3548,8 +3548,12 @@ fn should_forward_windows_key(
     }
 
     // Preserve a release for a key forwarded before the host policy changed.
-    compatibility.enable_windows_key && keyboard_hooks_apply_remotely(compatibility.keyboard_hook_mode, fullscreen)
+    windows_keys_route_remotely(compatibility, fullscreen)
         || matches!(message, WM_KEYUP | WM_SYSKEYUP) && input_database.is_key_pressed(scancode)
+}
+
+fn windows_keys_route_remotely(compatibility: &CompatibilitySettings, fullscreen: bool) -> bool {
+    compatibility.enable_windows_key && keyboard_hooks_apply_remotely(compatibility.keyboard_hook_mode, fullscreen)
 }
 
 fn key_operation(message: u32, scancode: Scancode) -> Operation {
@@ -3557,6 +3561,34 @@ fn key_operation(message: u32, scancode: Scancode) -> Operation {
         Operation::KeyPressed(scancode)
     } else {
         Operation::KeyReleased(scancode)
+    }
+}
+
+fn send_input_event(sender: &RdpInputSender, event: RdpInputEvent) {
+    if sender.try_send(event).is_err() {
+        tracing::warn!("Unable to enqueue ActiveX input for the RDP session");
+    }
+}
+
+/// Repeats a held key's make without releasing it, as typematic input does.
+fn send_key_repeats(sender: &RdpInputSender, scancode: Scancode, mut count: usize) {
+    use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent, KeyboardFlags};
+
+    let (extended, code) = scancode.as_u8();
+    let flags = if extended {
+        KeyboardFlags::EXTENDED
+    } else {
+        KeyboardFlags::empty()
+    };
+    while count != 0 {
+        let batch = count.min(FastPathInput::MAX_EVENTS);
+        count -= batch;
+        send_input_event(
+            sender,
+            RdpInputEvent::FastPath(
+                core::iter::repeat_n(FastPathInputEvent::KeyboardEvent(flags, code), batch).collect(),
+            ),
+        );
     }
 }
 
@@ -10479,17 +10511,28 @@ impl Control {
     }
 
     fn focus_connection_bar(&self) {
-        if self.state.get() != ConnectionState::Connected || !self.settings.borrow().fullscreen {
+        if self.state.get() != ConnectionState::Connected {
             return;
         }
-        let built_in_bar = connection_bar_is_eligible(
-            self.state.get(),
-            &self.settings.borrow(),
-            &self.compatibility.borrow(),
-            self.native_connection_bar_actions_enabled(),
-        );
+        let native_shell_presentation = self.native_connection_bar_actions_enabled();
+        let (built_in_bar, host_owned_bar) = {
+            let settings = self.settings.borrow();
+            if !settings.fullscreen {
+                return;
+            }
+            let compatibility = self.compatibility.borrow();
+            (
+                connection_bar_is_eligible(
+                    ConnectionState::Connected,
+                    &settings,
+                    &compatibility,
+                    native_shell_presentation,
+                ),
+                compatibility.display_connection_bar == VARIANT_FALSE.0,
+            )
+        };
         if !built_in_bar {
-            if self.compatibility.borrow().display_connection_bar == VARIANT_FALSE.0 {
+            if host_owned_bar {
                 self.fire_event(DISPID_ON_CONNECTION_BAR_PULL_DOWN, &[]);
             }
             return;
@@ -14985,34 +15028,8 @@ impl Control {
             return;
         }
 
-        self.send_input_event(RdpInputEvent::FastPath(fast_path));
-    }
-
-    /// Repeats a held key's make without releasing it, as typematic input does.
-    fn send_key_repeats(&self, scancode: Scancode, count: usize) {
-        use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent, KeyboardFlags};
-
-        let (extended, code) = scancode.as_u8();
-        let flags = if extended {
-            KeyboardFlags::EXTENDED
-        } else {
-            KeyboardFlags::empty()
-        };
-        let mut remaining = count;
-        while remaining != 0 {
-            let batch = remaining.min(FastPathInput::MAX_EVENTS);
-            remaining -= batch;
-            self.send_input_event(RdpInputEvent::FastPath(
-                core::iter::repeat_n(FastPathInputEvent::KeyboardEvent(flags, code), batch).collect(),
-            ));
-        }
-    }
-
-    fn send_input_event(&self, event: RdpInputEvent) {
-        if let Some(sender) = self.input_sender.borrow().as_ref()
-            && sender.try_send(event).is_err()
-        {
-            tracing::warn!("Unable to enqueue ActiveX input for the RDP session");
+        if let Some(sender) = self.input_sender.borrow().as_ref() {
+            send_input_event(sender, RdpInputEvent::FastPath(fast_path));
         }
     }
 
@@ -15972,7 +15989,11 @@ impl Control {
                     self.apply_input([key_operation(message, scancode)]);
                     repeats = repeats.saturating_sub(1);
                 }
-                self.send_key_repeats(scancode, repeats);
+                if repeats != 0
+                    && let Some(sender) = self.input_sender.borrow().as_ref()
+                {
+                    send_key_repeats(sender, scancode, repeats);
+                }
                 true
             }
             WM_POINTERENTER
@@ -24443,8 +24464,7 @@ try {
         *control.input_sender.borrow_mut() = Some(sender);
         control.state.set(ConnectionState::Connected);
 
-        // oracle: Microsoft WM_KEYDOWN documents bit 30 as the previous key state, bit 24 as the extended-key flag and
-        // the low word as the coalesced repeat count.
+        // oracle: spec Microsoft Learn "WM_KEYDOWN message", lParam (previous key state, extended flag, repeat count).
         // oracle: reference Windows mstscax forwards a held key as make, a make per repeat, then break.
         let extended_bit = if extended { 0x0100_0000 } else { 0 };
         let key_data = extended_bit | (u32::from(code) << 16);
@@ -24476,6 +24496,35 @@ try {
         let mut expected = vec![FastPathInputEvent::KeyboardEvent(flags, code); 1 + repeat_count as usize];
         expected.push(FastPathInputEvent::KeyboardEvent(flags | KeyboardFlags::RELEASE, code));
         assert_eq!(events, expected);
+    }
+
+    #[test]
+    fn renderer_key_repeat_splits_an_oversized_fast_path_batch() {
+        // oracle: spec MS-RDPBCGR §2.2.8.1.2 (client fast-path numEvents is limited to 255).
+        // oracle: spec Microsoft Learn "WM_KEYDOWN message", lParam (repeat count).
+        let control = Control::new();
+        control.compatibility.borrow_mut().allow_background_input = 1;
+        let (sender, mut receiver) = RdpInputSender::channel(4);
+        *control.input_sender.borrow_mut() = Some(sender);
+
+        assert!(control.handle_activex_window_message(HWND::default(), WM_KEYDOWN, WPARAM(0x42), LPARAM(0x0030_0001)));
+        let _initial_make = receiver.try_recv().expect("initial make");
+        assert!(control.handle_activex_window_message(HWND::default(), WM_KEYDOWN, WPARAM(0x42), LPARAM(0x4030_0100)));
+
+        let mut count = 0;
+        while let Ok(event) = receiver.try_recv() {
+            let RdpInputEvent::FastPath(batch) = event else {
+                panic!("expected fast-path input");
+            };
+            assert!((1..=255).contains(&batch.len()));
+            assert!(
+                batch
+                    .iter()
+                    .all(|event| *event == FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x30))
+            );
+            count += batch.len();
+        }
+        assert_eq!(count, 256);
     }
 
     #[test]

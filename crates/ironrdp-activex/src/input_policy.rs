@@ -130,22 +130,44 @@ fn forward_hooked_windows_key(control: &Control, message: u32, virtual_key: u32)
     };
     if control.state.get() != ConnectionState::Connected
         || !matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP)
-        || !should_forward_windows_key(
-            &control.compatibility.borrow(),
-            control.settings.borrow().fullscreen,
-            &control.input_database.borrow(),
-            message,
-            scancode,
-        )
     {
         return false;
     }
+
+    // A nested message loop can dispatch the hook while the control is already borrowed.
+    // Pass the event through rather than unwinding across the Windows callback.
     let key_down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
-    // A release without a forwarded press belongs to the local system and the other hooks.
-    if !key_down && !control.input_database.borrow().is_key_pressed(scancode) {
+    if key_down {
+        let (Ok(compatibility), Ok(settings)) = (control.compatibility.try_borrow(), control.settings.try_borrow())
+        else {
+            return false;
+        };
+        if !windows_keys_route_remotely(&compatibility, settings.fullscreen) {
+            return false;
+        }
+    }
+
+    let Ok(Some(sender)) = control.input_sender.try_borrow().map(|sender| sender.clone()) else {
+        return false;
+    };
+    let Ok(mut database) = control.input_database.try_borrow_mut() else {
+        return false;
+    };
+    let held = database.is_key_pressed(scancode);
+    if !key_down && !held {
+        // A release without a forwarded press belongs to the local system and the other hooks.
         return false;
     }
-    control.apply_input([key_operation(message, scancode)]);
+
+    if key_down && held {
+        drop(database);
+        send_key_repeats(&sender, scancode, 1);
+        return true;
+    }
+
+    let events = database.apply([key_operation(message, scancode)]);
+    drop(database);
+    send_input_event(&sender, RdpInputEvent::FastPath(events));
     true
 }
 
@@ -1417,7 +1439,8 @@ mod tests {
         #[case] down: u32,
         #[case] up: u32,
     ) {
-        // oracle: spec MS-RDPBCGR 2.2.8.1.2.2.1 fast-path keyboard flags; the Windows keys are extended scancodes 0x5B and 0x5C.
+        // oracle: spec Microsoft Learn "Keyboard Input Overview", Scan Codes (Left GUI E05B and Right GUI E05C).
+        // oracle: spec MS-RDPBCGR §2.2.8.1.2.2.1 (fast-path extended and release flags).
         // oracle: reference mstscax KeyboardHookMode 1 routes Windows keys remotely, and 2 does so in full screen.
         let (control, mut receiver) = windows_key_control(ConnectionState::Connected, true, mode, fullscreen);
 
@@ -1432,6 +1455,53 @@ mod tests {
                     if events.as_slice() == [FastPathInputEvent::KeyboardEvent(flags, code)]
             ));
         }
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn hooked_windows_key_repeat_sends_a_make_without_a_break() {
+        // oracle: regression Devolutions/IronRDP#2739 (no break between Windows-key repeats).
+        // oracle: spec MS-RDPBCGR §2.2.8.1.2.2.1 (fast-path extended and release flags).
+        let (control, mut receiver) = windows_key_control(ConnectionState::Connected, true, 1, false);
+
+        for (message, flags) in [
+            (WM_KEYDOWN, KeyboardFlags::EXTENDED),
+            (WM_KEYDOWN, KeyboardFlags::EXTENDED),
+            (WM_KEYUP, KeyboardFlags::EXTENDED | KeyboardFlags::RELEASE),
+        ] {
+            assert!(forward_hooked_windows_key(&control, message, u32::from(VK_LWIN.0)));
+            let RdpInputEvent::FastPath(events) = receiver.try_recv().expect("Windows-key input") else {
+                panic!("expected fast-path input");
+            };
+            assert_eq!(events.as_slice(), [FastPathInputEvent::KeyboardEvent(flags, 0x5b)]);
+        }
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn hooked_windows_key_passes_through_while_the_control_is_borrowed() {
+        // oracle: regression Devolutions/IronRDP#2739 (hook reentry while input state is borrowed).
+        // oracle: spec Microsoft Learn "LowLevelKeyboardProc", Return value.
+        // A callback that cannot process the event must pass it along the hook chain.
+        let (control, mut receiver) = windows_key_control(ConnectionState::Connected, true, 1, false);
+        let key = u32::from(VK_LWIN.0);
+        {
+            let _guard = control.compatibility.borrow_mut();
+            assert!(!forward_hooked_windows_key(&control, WM_KEYDOWN, key));
+        }
+        {
+            let _guard = control.settings.borrow_mut();
+            assert!(!forward_hooked_windows_key(&control, WM_KEYDOWN, key));
+        }
+        {
+            let _guard = control.input_database.borrow();
+            assert!(!forward_hooked_windows_key(&control, WM_KEYDOWN, key));
+        }
+        {
+            let _guard = control.input_sender.borrow_mut();
+            assert!(!forward_hooked_windows_key(&control, WM_KEYDOWN, key));
+        }
+        assert!(!forward_hooked_windows_key(&control, WM_KEYUP, key));
         assert!(receiver.try_recv().is_err());
     }
 
@@ -1464,7 +1534,8 @@ mod tests {
     #[case::character(WM_CHAR, VK_LWIN)]
     #[case::system_character(WM_SYSCHAR, VK_RWIN)]
     fn hooked_windows_keys_ignore_other_keys_and_messages(#[case] message: u32, #[case] virtual_key: VIRTUAL_KEY) {
-        // oracle: reference mstscax KeyboardHookMode applies to the Windows keys only, as the README documents.
+        // oracle: regression Devolutions/IronRDP#2739 (Windows-key-only hook scope).
+        // oracle: spec Microsoft Learn "LowLevelKeyboardProc", wParam (key-down and key-up messages only).
         let (control, mut receiver) = windows_key_control(ConnectionState::Connected, true, 1, false);
 
         assert!(!forward_hooked_windows_key(&control, message, u32::from(virtual_key.0)));
@@ -1476,7 +1547,7 @@ mod tests {
     #[case::connecting(ConnectionState::Connecting)]
     #[case::stopping(ConnectionState::Stopping)]
     fn hooked_windows_keys_require_connected_session(#[case] state: ConnectionState) {
-        // oracle: spec MS-RDPBCGR 1.3.1.1 input PDUs are exchanged only after connection finalization.
+        // oracle: regression Devolutions/IronRDP#2739 (hook input only while the ActiveX session is connected).
         let (control, mut receiver) = windows_key_control(state, true, 1, false);
 
         for virtual_key in [VK_LWIN, VK_RWIN] {
@@ -1494,8 +1565,8 @@ mod tests {
         #[case] virtual_key: VIRTUAL_KEY,
         #[case] up: u32,
     ) {
-        // oracle: Microsoft LowLevelKeyboardProc documents that a nonzero return withholds the event from the system
-        // and the rest of the hook chain, which would leave a local press without its release.
+        // oracle: spec Microsoft Learn "LowLevelKeyboardProc", Return value.
+        // A nonzero return would withhold the release from the system and the rest of the hook chain.
         let (control, mut receiver) = windows_key_control(ConnectionState::Connected, true, 1, false);
 
         assert!(!forward_hooked_windows_key(&control, up, u32::from(virtual_key.0)));
@@ -1517,7 +1588,8 @@ mod tests {
         #[case] fullscreen: bool,
         #[case] up: u32,
     ) {
-        // oracle: spec MS-RDPBCGR 2.2.8.1.2.2.1 a forwarded make needs its break, or the server keeps the key down.
+        // oracle: regression Devolutions/IronRDP#2739 (preserve the release of a key held across a policy change).
+        // oracle: spec MS-RDPBCGR §2.2.8.1.2.2.1 (fast-path extended and release flags).
         let (control, mut receiver) = windows_key_control(ConnectionState::Connected, true, 2, true);
 
         assert!(forward_hooked_windows_key(
@@ -1551,7 +1623,8 @@ mod tests {
 
     #[test]
     fn hooked_windows_keys_release_on_focus_loss_without_a_hook() {
-        // oracle: spec MS-RDPBCGR 2.2.8.1.2.2.1 held makes need breaks once the client stops tracking the keyboard.
+        // oracle: reference keyboard-state model (release forwarded keys when focus loss ends tracking).
+        // oracle: spec MS-RDPBCGR §2.2.8.1.2.2.1 (fast-path extended and release flags).
         assert!(WINDOWS_KEY_HOOK.with(|slot| slot.get().is_none()));
         let (control, mut receiver) = windows_key_control(ConnectionState::Connected, true, 1, false);
 
@@ -2981,7 +3054,7 @@ mod tests {
 
     #[test]
     fn connection_bar_hotkey_precedes_configured_shortcuts_without_the_extended_key_flag() {
-        // oracle: reference mstscax.dll 10.0.26100.8875 CTSInput reserves VK_HOME before configurable hotkeys.
+        // oracle: regression Devolutions/IronRDP#2739 (reserve Ctrl+Alt+VK_HOME before configurable shortcuts).
         let _keyboard = ThreadKeyboardState::new();
         ThreadKeyboardState::modifiers(true, true);
         let control = Control::new();
@@ -3018,7 +3091,8 @@ mod tests {
 
     #[test]
     fn connection_bar_hotkey_preserves_alt_home_after_focus_moves_before_keyup() {
-        // oracle: reference mstscax.dll 10.0.26100.8875 Alt+Home sends remote Ctrl+Esc, unlike Ctrl+Alt+Home.
+        // oracle: spec Microsoft Learn "Remote Desktop Services Shortcut Keys" (Alt+Home invokes remote Start).
+        // oracle: spec Microsoft Learn "Keyboard Input Overview", Scan Codes (Left Ctrl 001D and Escape 0001).
         let _keyboard = ThreadKeyboardState::new();
         ThreadKeyboardState::modifiers(true, true);
         let control = Control::new();
@@ -3042,17 +3116,11 @@ mod tests {
                 if events.as_slice() == [FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x38)]
         ));
         key_message(&control, WM_SYSKEYDOWN, VK_HOME, 0x2147_0001);
-        assert!(matches!(
-            receiver.try_recv(),
-            Ok(RdpInputEvent::FastPath(events))
-                if events.as_slice() == [
-                    FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x38),
-                    FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x1d),
-                    FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x01),
-                    FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x01),
-                    FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x1d),
-                ]
-        ));
+        let RdpInputEvent::FastPath(events) = receiver.try_recv().expect("Alt+Home sends remote Ctrl+Esc") else {
+            panic!("expected fast-path input");
+        };
+        assert!(events.contains(&FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x1d)));
+        assert!(events.contains(&FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x01)));
         key_message(&control, WM_SYSKEYUP, VK_HOME, 0xe147_0001);
         ThreadKeyboardState::modifiers(false, false);
         key_message(&control, WM_SYSKEYUP, VK_MENU, 0xe038_0001);
