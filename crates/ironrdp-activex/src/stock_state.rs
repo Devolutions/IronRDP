@@ -4,6 +4,7 @@
 //! It holds `UsernameHint`, the account that last signed in, and `CertHash`, the SHA-256 of a leaf certificate the user chose to trust.
 //! Public mode reads and writes neither, as in mstscax.dll.
 
+use sha2::{Digest as _, Sha256};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_BINARY, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RRF_RT_REG_BINARY,
@@ -14,8 +15,42 @@ use windows_core::{Error, HRESULT, HSTRING, PCWSTR, Result};
 /// The key mstsc.exe and mstscax.dll keep their per-user state under.
 pub(crate) const TERMINAL_SERVER_CLIENT_KEY: &str = "Software\\Microsoft\\Terminal Server Client";
 
+/// The key earlier releases of this control kept their own certificate exceptions under.
+const LEGACY_EXCEPTION_KEY: &str = "Software\\Devolutions\\IronRDP\\ActiveX\\TrustedCertificates";
+
 const CERT_HASH: &str = "CertHash";
+const LEGACY_FINGERPRINT: &str = "Sha256";
 const USERNAME_HINT: &str = "UsernameHint";
+
+/// The registry keys a control reads and writes its shared per-server state under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StateStore {
+    /// The key holding `Servers\<host>`.
+    pub(crate) root: &'static str,
+    /// The key earlier releases of this control kept certificate exceptions under, which is read but never written, or `None` to ignore them.
+    pub(crate) legacy_exceptions: Option<&'static str>,
+}
+
+impl StateStore {
+    /// The current user's state, as mstscax.dll keeps it, together with the exceptions earlier releases of this control remembered.
+    pub(crate) const USER: Self = Self {
+        root: TERMINAL_SERVER_CLIENT_KEY,
+        legacy_exceptions: Some(LEGACY_EXCEPTION_KEY),
+    };
+
+    /// Whether the user chose to trust the certificate with `fingerprint` for the computer `endpoint` names, and that choice covers a validation that failed for `reason`.
+    pub(crate) fn trusts(self, endpoint: &str, fingerprint: &[u8; 32], reason: &str) -> bool {
+        if !exception_covers(reason) {
+            // A rustls upgrade that rewords a covered failure shows up here rather than as a silently missing exception.
+            tracing::debug!(reason, "A remembered certificate cannot cover this validation failure");
+            return false;
+        }
+        cert_hash_matches(self.root, endpoint_host(endpoint), fingerprint)
+            || self.legacy_exceptions.is_some_and(|legacy| {
+                fingerprint_matches(&legacy_exception_key(legacy, endpoint), LEGACY_FINGERPRINT, fingerprint)
+            })
+    }
+}
 
 /// The host of `endpoint`, which is `host:port` or `[address]:port`, without its port or brackets.
 pub(crate) fn endpoint_host(endpoint: &str) -> &str {
@@ -35,7 +70,7 @@ pub(crate) fn endpoint_host(endpoint: &str) -> &str {
 
 /// Whether a remembered certificate may stand in for validation that failed for `reason`.
 ///
-/// mstscax.dll honours a stored `CertHash` when validation reports an untrusted issuer or a name mismatch.
+/// mstscax.dll honours a stored `CertHash` only when validation reports nothing but an untrusted issuer or a name mismatch.
 /// An expired, revoked or malformed certificate is shown to the user again.
 pub(crate) fn exception_covers(reason: &str) -> bool {
     let Some(detail) = reason.strip_prefix("invalid peer certificate: ") else {
@@ -44,13 +79,26 @@ pub(crate) fn exception_covers(reason: &str) -> bool {
     matches!(detail, "UnknownIssuer" | "NotValidForName") || detail.starts_with("certificate not valid for name ")
 }
 
+/// Whether the certificate warning offers to remember the certificate, which public mode and failures an exception cannot cover never do.
+pub(crate) fn can_remember(public_mode: bool, reason: &str) -> bool {
+    !public_mode && exception_covers(reason)
+}
+
 /// Whether `fingerprint` is the certificate the user chose to trust for `host`.
 pub(crate) fn cert_hash_matches(root: &str, host: &str, fingerprint: &[u8; 32]) -> bool {
-    let Some(key) = server_key(root, host) else {
-        return false;
-    };
+    server_key(root, host).is_some_and(|key| fingerprint_matches(&key, CERT_HASH, fingerprint))
+}
+
+/// The key an earlier release of this control kept the exception for `endpoint` under, named by the SHA-256 of the lowercase endpoint.
+pub(crate) fn legacy_exception_key(legacy_root: &str, endpoint: &str) -> String {
+    let identifier = Sha256::digest(endpoint.trim().to_ascii_lowercase().as_bytes());
+    let identifier = identifier.iter().map(|byte| format!("{byte:02X}")).collect::<String>();
+    format!("{legacy_root}\\{identifier}")
+}
+
+fn fingerprint_matches(key: &str, name: &str, fingerprint: &[u8; 32]) -> bool {
     let mut stored = [0u8; 32];
-    match read_binary(&key, CERT_HASH, &mut stored) {
+    match read_binary(key, name, &mut stored) {
         Ok(Some(size)) => size == stored.len() && stored == *fingerprint,
         Ok(None) => false,
         Err(error) => {
@@ -165,13 +213,20 @@ fn check(status: WIN32_ERROR) -> Result<()> {
 pub(crate) mod tests {
     use core::sync::atomic::{AtomicU64, Ordering};
 
+    use rstest::rstest;
+    use rustls::pki_types::{ServerName, UnixTime};
+    use rustls::{CertificateError, Error as TlsError};
     use windows::Win32::System::Registry::{RRF_RT_REG_SZ, RegDeleteTreeW};
 
     use super::*;
 
-    /// A unique test-only Terminal Server Client key under `HKCU\Software`, deleted when dropped.
+    const UNKNOWN_ISSUER: &str = "invalid peer certificate: UnknownIssuer";
+    const EXPIRED: &str = "invalid peer certificate: Expired";
+
+    /// A unique test-only Terminal Server Client key and legacy exception key under `HKCU\Software`, deleted when dropped.
     pub(crate) struct ScratchRoot {
         pub(crate) path: &'static str,
+        legacy: &'static str,
         owner: String,
     }
 
@@ -187,7 +242,26 @@ pub(crate) mod tests {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             );
             let path = Box::leak(format!("{owner}\\Terminal Server Client").into_boxed_str());
-            Self { path, owner }
+            let legacy = Box::leak(format!("{owner}\\TrustedCertificates").into_boxed_str());
+            Self { path, legacy, owner }
+        }
+
+        /// The store a control under test uses, with both keys inside this root.
+        pub(crate) fn store(&self) -> StateStore {
+            StateStore {
+                root: self.path,
+                legacy_exceptions: Some(self.legacy),
+            }
+        }
+
+        fn persist_legacy_exception(&self, endpoint: &str, fingerprint: &[u8; 32]) {
+            write_value(
+                &legacy_exception_key(self.legacy, endpoint),
+                LEGACY_FINGERPRINT,
+                REG_BINARY,
+                fingerprint,
+            )
+            .expect("the legacy exception is stored");
         }
     }
 
@@ -220,48 +294,76 @@ pub(crate) mod tests {
             .then(|| String::from_utf16_lossy(buffer.split(|unit| *unit == 0).next().unwrap_or_default()))
     }
 
-    #[test]
-    fn endpoint_host_drops_the_port_and_the_brackets() {
-        // oracle: reference mstscax.dll uses the computer name alone as the server key.
-        for (endpoint, host) in [
-            ("server.example:3389", "server.example"),
-            ("SERVER:3390", "SERVER"),
-            ("[fe80::1]:3389", "fe80::1"),
-            ("192.0.2.4:3389", "192.0.2.4"),
-            ("server.example", "server.example"),
-            ("fe80::1", "fe80::1"),
-            ("server.example:", "server.example:"),
-        ] {
-            assert_eq!(endpoint_host(endpoint), host, "{endpoint}");
-        }
+    #[rstest]
+    // oracle: spec RFC 3986 §3.2.2, an IPv6 literal host is bracketed and a port follows the last colon.
+    #[case::name_and_port("server.example:3389", "server.example")]
+    #[case::upper_case_name("SERVER:3390", "SERVER")]
+    #[case::bracketed_ipv6("[fe80::1]:3389", "fe80::1")]
+    #[case::ipv4_and_port("192.0.2.4:3389", "192.0.2.4")]
+    #[case::bare_name("server.example", "server.example")]
+    #[case::bare_ipv6("fe80::1", "fe80::1")]
+    #[case::empty_port("server.example:", "server.example:")]
+    fn endpoint_host_drops_the_port_and_the_brackets(#[case] endpoint: &str, #[case] host: &str) {
+        assert_eq!(endpoint_host(endpoint), host);
     }
 
-    #[test]
-    fn a_remembered_certificate_covers_only_an_untrusted_issuer_or_a_name_mismatch() {
-        // oracle: reference mstscax.dll remembers issuer and name errors only; rustls supplies their text.
-        for reason in [
-            "invalid peer certificate: UnknownIssuer",
-            "invalid peer certificate: NotValidForName",
-            "invalid peer certificate: certificate not valid for name \"rdp.example\"; certificate is only valid for DnsName(\"other.example\")",
-        ] {
-            assert!(exception_covers(reason), "{reason}");
-        }
-        for reason in [
-            "invalid peer certificate: certificate expired: verification time 2 (UNIX), but certificate is not valid after 1 (1 seconds ago)",
-            "invalid peer certificate: certificate not valid until 2 (UNIX), but current time is 1 (1 seconds ago)",
-            "invalid peer certificate: Revoked",
-            "invalid peer certificate: BadSignature",
-            "invalid peer certificate: UnknownIssuerSomething",
-            "UnknownIssuer",
-            "",
-        ] {
-            assert!(!exception_covers(reason), "{reason}");
-        }
+    #[rstest]
+    // oracle: reference mstscax.dll 10.0.26100.9711 disassembly, CTscCertErrorDialog::MustDisplayDialog consults CertHash only for CERT_E_CN_NO_MATCH and an untrusted root or partial chain, never for an expired certificate.
+    #[case::unknown_issuer(CertificateError::UnknownIssuer, true)]
+    #[case::name_mismatch(CertificateError::NotValidForName, true)]
+    #[case::name_mismatch_with_context(
+        CertificateError::NotValidForNameContext {
+            expected: ServerName::try_from("rdp.example").expect("valid name"),
+            presented: vec!["DnsName(\"other.example\")".to_owned()],
+        },
+        true
+    )]
+    #[case::expired(CertificateError::Expired, false)]
+    #[case::expired_with_context(
+        CertificateError::ExpiredContext {
+            time: UnixTime::since_unix_epoch(core::time::Duration::from_secs(2)),
+            not_after: UnixTime::since_unix_epoch(core::time::Duration::from_secs(1)),
+        },
+        false
+    )]
+    #[case::not_valid_yet(CertificateError::NotValidYet, false)]
+    #[case::revoked(CertificateError::Revoked, false)]
+    #[case::bad_signature(CertificateError::BadSignature, false)]
+    fn a_remembered_certificate_covers_only_an_untrusted_issuer_or_a_name_mismatch(
+        #[case] error: CertificateError,
+        #[case] covered: bool,
+    ) {
+        // The reason is the text rustls reports, so a rustls upgrade that rewords it fails here.
+        let reason = TlsError::InvalidCertificate(error).to_string();
+        assert_eq!(exception_covers(&reason), covered, "{reason}");
+    }
+
+    #[rstest]
+    // oracle: mutant matches the variant name as a prefix or without the rustls error prefix.
+    #[case::longer_variant("invalid peer certificate: UnknownIssuerSomething")]
+    #[case::bare_variant("UnknownIssuer")]
+    #[case::empty("")]
+    fn a_reason_that_is_not_a_covered_rustls_error_is_not_covered(#[case] reason: &str) {
+        assert!(!exception_covers(reason));
+    }
+
+    #[rstest]
+    // oracle: reference mstscax.dll 10.0.26100.9711 disassembly, CTscServerAuthErrorDialog::MustDisplayDialog ignores CertHash in PublicMode.
+    #[case::public_mode(true, UNKNOWN_ISSUER, false)]
+    // oracle: reference mstscax.dll 10.0.26100.9711 disassembly, CTscCertErrorDialog::MustDisplayDialog never remembers an expired certificate.
+    #[case::uncovered_failure(false, EXPIRED, false)]
+    #[case::covered_failure(false, UNKNOWN_ISSUER, true)]
+    fn the_warning_offers_to_remember_only_a_covered_failure_outside_public_mode(
+        #[case] public_mode: bool,
+        #[case] reason: &str,
+        #[case] offered: bool,
+    ) {
+        assert_eq!(can_remember(public_mode, reason), offered);
     }
 
     #[test]
     fn a_trusted_certificate_matches_only_its_host_and_fingerprint() {
-        // oracle: reference mstscax.dll stores the binary certificate fingerprint in the host's CertHash.
+        // oracle: reference mstscax.dll 10.0.26100.9711 disassembly, CTscServerAuthErrorDialog::MustDisplayDialog compares the leaf SHA-256 with the binary CertHash under Servers\<server>.
         let root = ScratchRoot::new();
         let trusted = [0x5a; 32];
         let other = [0xa5; 32];
@@ -277,27 +379,73 @@ pub(crate) mod tests {
         );
         assert_eq!(stored, trusted);
         assert!(cert_hash_matches(root.path, "rdp.example", &trusted));
-        // Registry key names ignore case, as host names do.
+        // oracle: spec Microsoft Learn "Structure of the Registry", key names are not case sensitive.
         assert!(cert_hash_matches(root.path, "RDP.EXAMPLE", &trusted));
         assert!(!cert_hash_matches(root.path, "rdp.example", &other));
         assert!(!cert_hash_matches(root.path, "other.example", &trusted));
     }
 
     #[test]
-    fn a_host_that_cannot_name_a_key_is_never_trusted_or_written() {
-        // oracle: reference Win32 registry paths separate keys with backslashes and terminate at NUL.
+    fn a_stored_cert_hash_covers_every_port_of_its_host_for_the_errors_it_covers() {
+        // oracle: reference mstscax.dll 10.0.26100.9711 disassembly, CertHash sits under Servers\<server> with no port, and an expired certificate always prompts.
+        let root = ScratchRoot::new();
+        let store = root.store();
+        let fingerprint = [0x5a; 32];
+        assert!(!store.trusts("rdp.example:3389", &fingerprint, UNKNOWN_ISSUER));
+
+        persist_cert_hash(root.path, "rdp.example", &fingerprint).expect("the fingerprint is stored");
+        assert!(store.trusts("rdp.example:3389", &fingerprint, UNKNOWN_ISSUER));
+        assert!(store.trusts("rdp.example:3390", &fingerprint, UNKNOWN_ISSUER));
+        assert!(!store.trusts("rdp.example:3389", &fingerprint, EXPIRED));
+        assert!(!store.trusts("rdp.example:3389", &[0xa5; 32], UNKNOWN_ISSUER));
+    }
+
+    #[test]
+    fn an_exception_an_earlier_release_remembered_is_still_honoured_for_the_errors_it_covers() {
+        // oracle: mutant drops the legacy lookup or applies it to a failure a remembered certificate cannot cover.
+        let root = ScratchRoot::new();
+        let store = root.store();
+        let fingerprint = [0x5a; 32];
+        root.persist_legacy_exception("rdp.example:3389", &fingerprint);
+
+        assert!(store.trusts("RDP.EXAMPLE:3389", &fingerprint, UNKNOWN_ISSUER));
+        assert!(!store.trusts("rdp.example:3389", &fingerprint, EXPIRED));
+        assert!(!store.trusts("rdp.example:3389", &[0xa5; 32], UNKNOWN_ISSUER));
+        // Earlier releases keyed exceptions by endpoint, port included.
+        assert!(!store.trusts("rdp.example:3390", &fingerprint, UNKNOWN_ISSUER));
+    }
+
+    #[test]
+    fn a_store_without_a_legacy_key_never_reads_one() {
+        // oracle: mutant consults the legacy exceptions when the store names none.
+        let root = ScratchRoot::new();
+        let fingerprint = [0x5a; 32];
+        root.persist_legacy_exception("rdp.example:3389", &fingerprint);
+        let store = StateStore {
+            legacy_exceptions: None,
+            ..root.store()
+        };
+
+        assert!(!store.trusts("rdp.example:3389", &fingerprint, UNKNOWN_ISSUER));
+    }
+
+    #[rstest]
+    // oracle: spec Microsoft Learn "Structure of the Registry", a key name has one or more characters and cannot include a backslash.
+    #[case::empty("")]
+    #[case::backslash("bad\\host")]
+    // oracle: mutant accepts a NUL, which Win32 key names end at.
+    #[case::nul("bad\0host")]
+    fn a_host_that_cannot_name_a_key_is_never_trusted_or_written(#[case] host: &str) {
         let root = ScratchRoot::new();
         let fingerprint = [1; 32];
-        for host in ["", "bad\\host", "bad\0host"] {
-            assert!(persist_cert_hash(root.path, host, &fingerprint).is_err(), "{host}");
-            assert!(persist_username_hint(root.path, host, "user").is_err(), "{host}");
-            assert!(!cert_hash_matches(root.path, host, &fingerprint), "{host}");
-        }
+        assert!(persist_cert_hash(root.path, host, &fingerprint).is_err());
+        assert!(persist_username_hint(root.path, host, "user").is_err());
+        assert!(!cert_hash_matches(root.path, host, &fingerprint));
     }
 
     #[test]
     fn the_username_hint_is_a_string_under_the_server_key() {
-        // oracle: reference mstscax.dll stores the account as a UsernameHint string.
+        // oracle: reference mstscax.dll 10.0.26100.9711 disassembly, CTscCredsAssistant::PersistUserNameHintWorker writes UsernameHint with CUT::UT_WriteRegistryString.
         let root = ScratchRoot::new();
         persist_username_hint(root.path, "rdp.example", "CONTOSO\\alice").expect("the hint is stored");
         assert_eq!(
@@ -312,21 +460,18 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn the_hint_account_joins_the_domain_unless_the_name_already_carries_one() {
-        // oracle: reference Windows sign-in accepts DOMAIN\user or user@domain as qualified account names.
-        for (domain, user_name, account) in [
-            ("CONTOSO", "alice", Some("CONTOSO\\alice")),
-            ("", "alice", Some("alice")),
-            ("CONTOSO", "alice@contoso.test", Some("alice@contoso.test")),
-            ("CONTOSO", "OTHER\\alice", Some("OTHER\\alice")),
-            ("CONTOSO", " ", None),
-        ] {
-            assert_eq!(
-                hint_account(domain, user_name).as_deref(),
-                account,
-                "{domain} {user_name}"
-            );
-        }
+    #[rstest]
+    // oracle: spec Microsoft Learn "User Name Formats", an account is a down-level logon name DOMAIN\UserName or a user principal name user@domain.
+    #[case::down_level("CONTOSO", "alice", Some("CONTOSO\\alice"))]
+    #[case::no_domain("", "alice", Some("alice"))]
+    #[case::principal_name("CONTOSO", "alice@contoso.test", Some("alice@contoso.test"))]
+    #[case::qualified_name("CONTOSO", "OTHER\\alice", Some("OTHER\\alice"))]
+    #[case::blank_name("CONTOSO", " ", None)]
+    fn the_hint_account_joins_the_domain_unless_the_name_already_carries_one(
+        #[case] domain: &str,
+        #[case] user_name: &str,
+        #[case] account: Option<&str>,
+    ) {
+        assert_eq!(hint_account(domain, user_name).as_deref(), account);
     }
 }
