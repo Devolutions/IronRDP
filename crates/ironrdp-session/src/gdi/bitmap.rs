@@ -73,6 +73,13 @@ pub(super) enum Encoding {
     NsCodec,
 }
 
+impl Encoding {
+    /// The encoding of a Cache Bitmap Revision 1 or 2 order, whose bitmap is uncompressed or compressed.
+    pub(super) fn from_compressed(compressed: bool) -> Self {
+        if compressed { Self::Compressed } else { Self::Raw }
+    }
+}
+
 /// The bitmap fields of a Cache Bitmap order.
 pub(super) struct BitmapData<'a> {
     pub(super) data: &'a [u8],
@@ -125,27 +132,6 @@ pub(super) fn decode_cache_bitmap(
         encoding,
     } = bitmap;
     let bpp = session_bpp(color_depth, bpp);
-    if encoding == Encoding::NsCodec {
-        // The decoder returns BGRA rows in the order they are encoded, which is bottom row first here, as FreeRDP's
-        // gdi_Bitmap_Decompress reads them (FREERDP_FLIP_VERTICAL), so the rows are reversed.
-        let pixels = ironrdp_graphics::nscodec::decode(data, width, height).ok()?;
-        let row = usize::from(width) * 4;
-        if pixels.len() != row * usize::from(height) || pixels.is_empty() {
-            return None;
-        }
-        let data = pixels
-            .chunks_exact(row)
-            .rev()
-            .flat_map(|row| row.chunks_exact(4))
-            .flat_map(|bgra| pixel(format, [bgra[2], bgra[1], bgra[0]]).to_ne_bytes())
-            .collect();
-        let surface = Surface {
-            width: usize::from(width),
-            height: usize::from(height),
-            data,
-        };
-        return Some(CachedBitmap { surface, indices: None });
-    }
     let compressed = encoding == Encoding::Compressed;
     let width = usize::from(width);
     let height = usize::from(height);
@@ -154,7 +140,12 @@ pub(super) fn decode_cache_bitmap(
     }
 
     let mut buffer = Vec::new();
-    let (pixels, layout, stride): (&[u8], Layout, usize) = if compressed && bpp == 32 {
+    let (pixels, layout, stride): (&[u8], Layout, usize) = if encoding == Encoding::NsCodec {
+        // The decoder returns BGRA rows in the order they are encoded, which is bottom row first here, as FreeRDP's
+        // gdi_Bitmap_Decompress reads them (FREERDP_FLIP_VERTICAL).
+        buffer = ironrdp_graphics::nscodec::decode(data, bitmap.width, bitmap.height).ok()?;
+        (&buffer, Layout::Bgrx32, width * Layout::Bgrx32.bytes_per_pixel())
+    } else if compressed && bpp == 32 {
         planar
             .decode_bitmap_stream_to_rgb24(data, &mut buffer, width, height)
             .ok()?;

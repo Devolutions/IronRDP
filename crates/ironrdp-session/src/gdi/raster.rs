@@ -693,7 +693,7 @@ fn ellipse_outline(left: i32, top: i32, right: i32, bottom: i32, mut plot: impl 
             dx += b1;
             error += dx;
         }
-        if x0 > x1 {
+        if x1 < x0 {
             break;
         }
     }

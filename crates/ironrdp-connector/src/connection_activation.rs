@@ -779,9 +779,9 @@ impl DrawingOrderCapabilities {
     fn new(enabled: bool, codecs: Option<&BitmapCodecs>) -> Self {
         use ironrdp_pdu::orders::ClientCacheLimits;
         use ironrdp_pdu::rdp::capability_sets::{
-            BITMAP_CACHE_ENTRIES_NUM, BitmapCache, BitmapCacheRev2, Brush, CacheDefinition, CacheEntry, CacheFlags,
-            CellInfo, CodecProperty, GLYPH_CACHE_NUM, GlyphCache, GlyphSupportLevel, OffscreenBitmapCache, Order,
-            OrderFlags, OrderSupportExFlags, OrderSupportIndex, SupportLevel,
+            BITMAP_CACHE_ENTRIES_NUM, BitmapCache, BitmapCacheRev2, Brush, CODEC_ID_NSCODEC, CacheDefinition,
+            CacheEntry, CacheFlags, CellInfo, CodecId, CodecProperty, GLYPH_CACHE_NUM, GlyphCache, GlyphSupportLevel,
+            OffscreenBitmapCache, Order, OrderFlags, OrderSupportExFlags, OrderSupportIndex, SupportLevel,
         };
 
         if !enabled {
@@ -824,13 +824,13 @@ impl DrawingOrderCapabilities {
 
         // A Cache Bitmap (Revision 3) order may carry its bitmap uncompressed or encoded with any codec of the Bitmap
         // Codecs Capability Set ([MS-RDPEGDI] 2.2.2.2.1.2.8).
-        // The session decodes uncompressed and NSCodec bitmaps only, so the order is advertised only when no other
-        // codec is.
+        // The session decodes uncompressed bitmaps and NSCodec bitmaps under the codec ID 1 only, so the order is
+        // advertised only when no other codec is.
         let cache_bitmap_rev3 = codecs.is_none_or(|codecs| {
-            codecs
-                .0
-                .iter()
-                .all(|codec| matches!(codec.property, CodecProperty::NsCodec(_)))
+            codecs.0.iter().all(|codec| {
+                matches!(codec.property, CodecProperty::NsCodec(_))
+                    && CodecId::from_u8(codec.id) == Some(CODEC_ID_NSCODEC)
+            })
         });
         let mut support_ex = OrderSupportExFlags::ALTSEC_FRAME_MARKER_SUPPORT;
         if cache_bitmap_rev3 {

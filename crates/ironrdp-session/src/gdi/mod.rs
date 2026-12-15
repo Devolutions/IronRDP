@@ -275,11 +275,7 @@ impl OrderRenderer {
                     width: u16::from(bitmap.width),
                     height: u16::from(bitmap.height),
                     bpp: bitmap.bpp,
-                    encoding: if bitmap.compressed {
-                        Encoding::Compressed
-                    } else {
-                        Encoding::Raw
-                    },
+                    encoding: Encoding::from_compressed(bitmap.compressed),
                 };
                 self.cache_bitmap(format, palette, (bitmap.cache_id, bitmap.cache_index), &data);
             }
@@ -289,11 +285,7 @@ impl OrderRenderer {
                     width: bitmap.width,
                     height: bitmap.height,
                     bpp: bitmap.bpp,
-                    encoding: if bitmap.compressed {
-                        Encoding::Compressed
-                    } else {
-                        Encoding::Raw
-                    },
+                    encoding: Encoding::from_compressed(bitmap.compressed),
                 };
                 self.cache_bitmap(format, palette, (bitmap.cache_id, bitmap.cache_index), &data);
             }
@@ -315,6 +307,8 @@ impl OrderRenderer {
                     bpp: bitmap.bitmap.bpp,
                     encoding,
                 };
+                // The order fills the same Revision 2 bitmap caches, whose tile size bounds each bitmap, since a server
+                // tiles a larger bitmap to fit ([MS-RDPEGDI] 3.1.1.1.1).
                 let cache_index = if bitmap.do_not_cache {
                     BITMAP_CACHE_WAITING_LIST_INDEX
                 } else {
@@ -491,8 +485,15 @@ impl OrderRenderer {
             |bounds| Rect::from_inclusive(bounds.left, bounds.top, bounds.right, bounds.bottom),
         );
 
+        // SaveBitmap saves and restores a rectangle of the screen image ([MS-RDPEGDI] 2.2.2.2.1.1.2.12), whatever the
+        // drawing surface.
+        let target = if matches!(order, PrimaryOrder::SaveBitmap(_)) {
+            None
+        } else {
+            self.target
+        };
         // Take the offscreen target out of the cache so the caches stay readable while drawing.
-        let mut offscreen = match self.target {
+        let mut offscreen = match target {
             None => None,
             Some(id) => match self.offscreen.get_mut(usize::from(id)).and_then(Option::take) {
                 Some(surface) => Some((id, surface)),
@@ -634,11 +635,7 @@ impl OrderRenderer {
             PrimaryOrder::SaveBitmap(o) => self.save_bitmap(target, format, clip, o),
             PrimaryOrder::PolygonSc(o) => {
                 let pattern = Pattern::Solid(self.color(format, palette, o.brush_color));
-                let paint = Paint {
-                    pattern: &pattern,
-                    rop: raster::rop2_to_rop3(o.rop2),
-                    transparent: false,
-                };
+                let paint = solid_paint(&pattern, o.rop2);
                 let points = (o.start_x, o.start_y, o.num_points, o.points.as_slice());
                 fill_polygon(target, format, clip, points, o.fill_mode, &paint)
             }
@@ -646,21 +643,13 @@ impl OrderRenderer {
                 let Some(pattern) = self.pattern(format, palette, &o.brush, o.fore_color, o.back_color) else {
                     return Ok(empty());
                 };
-                let paint = Paint {
-                    pattern: &pattern,
-                    rop: raster::rop2_to_rop3(o.rop2 & ROP2_MASK),
-                    transparent: o.rop2 & TRANSPARENT_BACKGROUND != 0,
-                };
+                let paint = brush_paint(&pattern, o.rop2);
                 let points = (o.start_x, o.start_y, o.num_points, o.points.as_slice());
                 fill_polygon(target, format, clip, points, o.fill_mode, &paint)
             }
             PrimaryOrder::EllipseSc(o) => {
                 let pattern = Pattern::Solid(self.color(format, palette, o.color));
-                let paint = Paint {
-                    pattern: &pattern,
-                    rop: raster::rop2_to_rop3(o.rop2),
-                    transparent: false,
-                };
+                let paint = solid_paint(&pattern, o.rop2);
                 let bounds = [o.left, o.top, o.right, o.bottom];
                 draw_ellipse(target, format, clip, bounds, o.fill_mode, &paint)
             }
@@ -668,11 +657,7 @@ impl OrderRenderer {
                 let Some(pattern) = self.pattern(format, palette, &o.brush, o.fore_color, o.back_color) else {
                     return Ok(empty());
                 };
-                let paint = Paint {
-                    pattern: &pattern,
-                    rop: raster::rop2_to_rop3(o.rop2 & ROP2_MASK),
-                    transparent: o.rop2 & TRANSPARENT_BACKGROUND != 0,
-                };
+                let paint = brush_paint(&pattern, o.rop2);
                 let bounds = [o.left, o.top, o.right, o.bottom];
                 draw_ellipse(target, format, clip, bounds, o.fill_mode, &paint)
             }
@@ -684,15 +669,10 @@ impl OrderRenderer {
         }
     }
 
-    /// Saves a rectangle of the target to the Save Bitmap, or draws it back ([MS-RDPEGDI] 2.2.2.2.1.1.2.12
-    /// SaveBitmap).
+    /// Saves a rectangle of the screen to the Save Bitmap, or draws it back ([MS-RDPEGDI] 2.2.2.2.1.1.2.12
+    /// SaveBitmap: "a rectangle of the screen image").
     ///
-    /// The order works on the current drawing surface, like the other primary orders.
     /// Saving reads the whole rectangle, while restoring draws within the order bounds.
-    ///
-    /// UNTESTED: a SaveBitmap order sent while an offscreen bitmap is the target works on that bitmap.
-    /// The specification speaks only of the screen, and a server sends the order for screen saves, so a test would
-    /// pin a choice no source makes; check the Switch Surface handling if this changes.
     ///
     /// [MS-RDPEGDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi
     fn save_bitmap(
@@ -1066,6 +1046,25 @@ fn draw_lines(
             changed.union(&raster::line(canvas, format, start, end, clip, color, rop2))
         })
     })
+}
+
+/// How a PolygonSC or EllipseSC order paints its solid color: through its ROP2, with an opaque background.
+fn solid_paint(pattern: &Pattern, rop2: u8) -> Paint<'_> {
+    Paint {
+        pattern,
+        rop: raster::rop2_to_rop3(rop2),
+        transparent: false,
+    }
+}
+
+/// How a PolygonCB or EllipseCB order paints its brush: through the ROP2 in the low bits of `rop2`, with the
+/// background mode its high bit selects.
+fn brush_paint(pattern: &Pattern, rop2: u8) -> Paint<'_> {
+    Paint {
+        pattern,
+        rop: raster::rop2_to_rop3(rop2 & ROP2_MASK),
+        transparent: rop2 & TRANSPARENT_BACKGROUND != 0,
+    }
 }
 
 /// Fills a PolygonSC or PolygonCB polygon: the start point and `count` of the `deltas` that follow it, each relative to

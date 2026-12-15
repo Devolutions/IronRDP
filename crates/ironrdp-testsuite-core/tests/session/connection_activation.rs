@@ -397,7 +397,8 @@ fn confirm_active_advertises_drawing_orders_only_when_enabled() {
         assert!(!disabled_order.get_support_flag(index), "{name}");
         assert_eq!(order.get_support_flag(index), rendered, "{name}");
     }
-    // The client assumes a 480 x 480 Save Bitmap whatever it sends.
+    // oracle: spec MS-RDPBCGR §2.2.7.1.3 (desktopSaveSize is assumed to be 480 * 480 whatever the client sends) and
+    // MS-RDPEGDI §3.2.1.2 (the Save Bitmap is 480 by 480 pixels)
     assert_eq!(order.desktop_save_size(), 480 * 480);
 
     // The session draws 8x8 color brushes only.
@@ -1110,6 +1111,15 @@ fn cache_bitmap_rev3_is_not_advertised_with_remotefx() {
         })),
     };
     assert!(!advertises_cache_bitmap_rev3(true, vec![nscodec(), remotefx]));
+}
+
+// oracle: spec MS-RDPBCGR §2.2.7.2.10.1.1 (the client assigns each codec its codecID, and Cache Bitmap Revision 3
+// carries that ID); mutant guard against advertising Revision 3 for NSCodec under an ID the session does not decode
+#[test]
+fn cache_bitmap_rev3_is_not_advertised_with_nscodec_under_another_id() {
+    let mut codec = nscodec();
+    codec.id = 2;
+    assert!(!advertises_cache_bitmap_rev3(true, vec![codec]));
 }
 
 // oracle: mutant guard against advertising Cache Bitmap Revision 3 when drawing orders are disabled

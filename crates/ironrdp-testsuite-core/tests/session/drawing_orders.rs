@@ -1789,6 +1789,60 @@ fn save_bitmap_restores_within_the_order_bounds() {
     assert_eq!(pixel(&image, 2, 0), BLUE);
 }
 
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.1.2.12 (SaveBitmap saves and restores "a rectangle of the screen image")
+#[test]
+fn save_bitmap_works_on_the_screen_while_an_offscreen_bitmap_is_the_target() {
+    let (mut stage, mut image) = stage(Some(32));
+    let mut orders = opaque_rect(0, 0, 1, 1, [0xFF, 0, 0]);
+    orders.extend_from_slice(&[
+        0x06, 0x03, 0x00, 0x04, 0x00, 0x04, 0x00, // CreateOffscreenBitmap 3, 4x4
+        0x02, 0x03, 0x00, // SwitchSurface 3
+    ]);
+    orders.extend_from_slice(&save_bitmap(0, [0, 0, 0, 0], SV_SAVEBITS));
+    orders.extend_from_slice(&opaque_rect(0, 0, 4, 4, [0, 0xFF, 0]));
+    orders.extend_from_slice(&[0x02, 0xff, 0xff]); // SwitchSurface screen
+    orders.extend_from_slice(&opaque_rect(0, 0, 1, 1, [0, 0, 0xFF]));
+    orders.extend_from_slice(&[0x02, 0x03, 0x00]); // SwitchSurface 3
+    orders.extend_from_slice(&save_bitmap(0, [0, 0, 0, 0], SV_RESTOREBITS));
+    orders.extend_from_slice(&[0x02, 0xff, 0xff]); // SwitchSurface screen
+    draw(&mut stage, &mut image, 10, &orders);
+    assert_eq!(pixel(&image, 0, 0), RED, "the screen pixel was saved and restored");
+
+    mem_blt_offscreen_to_screen(&mut stage, &mut image);
+    assert_eq!(pixel(&image, 8, 8), GREEN, "the offscreen bitmap was left alone");
+}
+
+proptest! {
+    // oracle: property round-trip (MS-RDPEGDI section 2.2.2.2.1.1.2.12: SV_RESTOREBITS draws back what SV_SAVEBITS stored at
+    // the same SavedBitmapPosition), for rectangles of one to three strips anywhere in the first 20 bands
+    #[test]
+    fn save_bitmap_round_trips_any_rectangle(
+        (left, width) in (0u16..SIZE).prop_flat_map(|left| (Just(left), 1..=(SIZE - left).min(24))),
+        (top, height) in (0u16..SIZE).prop_flat_map(|top| (Just(top), 1..=(SIZE - top).min(60))),
+        band in 0u32..20,
+        column in 0u32..480,
+        inner in (0u16..SIZE, 0u16..SIZE),
+    ) {
+        let (mut stage, mut image) = stage(Some(32));
+        // A green square in a red rectangle, so a shifted or flipped restore does not match.
+        let mut orders = opaque_rect(left, top, width, height, [0xFF, 0, 0]);
+        orders.extend_from_slice(&opaque_rect(inner.0, inner.1, 4, 4, [0, 0xFF, 0]));
+        let position = band * 20 * 480 + column * 20;
+        let rect = [left, top, left + width - 1, top + height - 1];
+        orders.extend_from_slice(&save_bitmap(position, rect, SV_SAVEBITS));
+        orders.extend_from_slice(&opaque_rect(0, 0, SIZE, SIZE, [0, 0, 0xFF]));
+        orders.extend_from_slice(&save_bitmap(position, rect, SV_RESTOREBITS));
+        draw(&mut stage, &mut image, 5, &orders);
+        for y in top..top + height {
+            for x in left..left + width {
+                let green = (inner.0..inner.0 + 4).contains(&x) && (inner.1..inner.1 + 4).contains(&y);
+                let expected = if green { GREEN } else { RED };
+                prop_assert_eq!(pixel(&image, usize::from(x), usize::from(y)), expected, "({}, {})", x, y);
+            }
+        }
+    }
+}
+
 // oracle: mutant guard against ending the session, or drawing, when a SaveBitmap restores before anything was saved
 #[test]
 fn save_bitmap_restore_without_a_save_draws_nothing() {
@@ -1800,7 +1854,19 @@ fn save_bitmap_restore_without_a_save_draws_nothing() {
 
 /// A Cache Bitmap Revision 3 order storing a `width` x `height` bitmap in entry 1 of cache 0, with `header` as its
 /// exBitmapDataHeader unless it is empty.
-fn cache_bitmap_v3(codec_id: u8, bpp: u8, (width, height): (u16, u16), header: &[u8], data: &[u8]) -> Vec<u8> {
+fn cache_bitmap_v3(codec_id: u8, bpp: u8, size: (u16, u16), header: &[u8], data: &[u8]) -> Vec<u8> {
+    cache_bitmap_v3_with_flags(0, codec_id, bpp, size, header, data)
+}
+
+/// [`cache_bitmap_v3`] with `flags` in the high bits of extraFlags, such as CBR3_DO_NOT_CACHE.
+fn cache_bitmap_v3_with_flags(
+    flags: u16,
+    codec_id: u8,
+    bpp: u8,
+    (width, height): (u16, u16),
+    header: &[u8],
+    data: &[u8],
+) -> Vec<u8> {
     let mut body = vec![0x01, 0x00]; // cacheIndex
     body.extend_from_slice(&[0; 8]); // key1, key2
     body.extend_from_slice(&[bpp, u8::from(!header.is_empty()), 0x00, codec_id]);
@@ -1810,7 +1876,25 @@ fn cache_bitmap_v3(codec_id: u8, bpp: u8, (width, height): (u16, u16), header: &
     body.extend_from_slice(header);
     body.extend_from_slice(data);
     // extraFlags: cache 0, CBR23_32BPP.
-    secondary_order(0x08, 6 << 3, &body)
+    secondary_order(0x08, (6 << 3) | (flags << 7), &body)
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.2.8 (CBR3_DO_NOT_CACHE: the bitmap goes to the last cache entry) and
+// §2.2.2.2.1.1.2.9 (MemBlt cacheIndex BITMAPCACHE_WAITING_LIST_INDEX)
+#[test]
+fn waiting_list_revision_3_bitmap_is_drawn_by_mem_blt() {
+    let (mut stage, mut image) = stage(Some(32));
+    let mut orders = cache_bitmap_v3_with_flags(0x10, 0, 32, (1, 1), &[], &[0x00, 0x00, 0xff, 0x00]);
+    #[rustfmt::skip]
+    orders.extend_from_slice(&[
+        0x09, 0x0d, 0xff, 0x01, // MemBlt, fields 1 to 9
+        0x00, 0x00, // cacheId
+        10, 0, 10, 0, 1, 0, 1, 0, // left, top, width, height
+        0xcc, 0, 0, 0, 0, // SRCCOPY, nXSrc, nYSrc
+        0xff, 0x7f, // BITMAPCACHE_WAITING_LIST_INDEX
+    ]);
+    draw(&mut stage, &mut image, 2, &orders);
+    assert_eq!(pixel(&image, 10, 10), RED);
 }
 
 /// A MemBlt order copying entry 1 of bitmap cache 0, 1x2, to (10, 10).
