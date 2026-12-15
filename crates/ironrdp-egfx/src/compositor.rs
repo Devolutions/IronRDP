@@ -3031,7 +3031,7 @@ mod tests {
         assert_eq!(c.allocated_bytes, resident);
     }
 
-    // oracle: snapshotting when len == free discards both completed repaints.
+    // oracle: mutant snapshotting when len == free discards both completed repaints.
     #[test]
     fn a_cache_tile_that_exactly_fits_keeps_completed_rows() {
         let mut c = Compositor::default();
