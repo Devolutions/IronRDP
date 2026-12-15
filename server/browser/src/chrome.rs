@@ -180,6 +180,9 @@ struct FileNodes {
     status: NodeId,
     up: NodeId,
     upload: NodeId,
+    action: NodeId,
+    name_box: NodeId,
+    name: NodeId,
     page_up: NodeId,
     page_down: NodeId,
     rows: Vec<FileRowNodes>,
@@ -312,6 +315,9 @@ impl Chrome {
             status: find(&files, "FileStatus")?,
             up: find(&files, "FileUp")?,
             upload: find(&files, "FileUpload")?,
+            action: find(&files, "FileAction")?,
+            name_box: find(&files, "SaveNameBox")?,
+            name: find(&files, "SaveName")?,
             page_up: find(&files, "FilePageUp")?,
             page_down: find(&files, "FilePageDown")?,
             rows: (0..files::ROW_SLOTS)
@@ -487,7 +493,15 @@ impl Chrome {
             set(ui, nodes.location, p::TEXT, Value::from(view.location.as_str()));
             set(ui, nodes.status, p::TEXT, Value::from(view.status.as_str()));
             set(ui, nodes.up, p::IS_ENABLED, Value::Bool(view.can_up));
-            set(ui, nodes.upload, p::IS_ENABLED, Value::Bool(view.can_upload));
+            set(ui, nodes.upload, p::IS_ENABLED, Value::Bool(view.can_act));
+            set(ui, nodes.action, p::TEXT, Value::from(view.action.as_str()));
+            set(ui, nodes.name_box, p::IS_VISIBLE, Value::Bool(view.name.is_some()));
+            set(
+                ui,
+                nodes.name,
+                p::TEXT,
+                Value::from(view.name.as_deref().unwrap_or_default()),
+            );
             set(ui, nodes.page_up, p::IS_ENABLED, Value::Bool(view.can_page_up));
             set(ui, nodes.page_down, p::IS_ENABLED, Value::Bool(view.can_page_down));
             for (index, row_nodes) in nodes.rows.iter().enumerate() {
@@ -1274,8 +1288,17 @@ fn files_xaml() -> String {
     <DockPanel Margin="12,6,8,6">
       <DockPanel DockPanel.Dock="Top" Height="34">
         <Button Name="FileCancel" Classes="chrome outline" DockPanel.Dock="Right" Content="Cancel"/>
-        <Button Name="FileUpload" Classes="chrome outline primary" DockPanel.Dock="Right" Margin="0,0,6,0"
-                Content="Upload"/>
+        <Button Name="FileUpload" Classes="chrome outline primary" DockPanel.Dock="Right" Margin="0,0,6,0">
+          <TextBlock Name="FileAction" Text="Upload" VerticalAlignment="Center"/>
+        </Button>
+        <Border Name="SaveNameBox" DockPanel.Dock="Right" Width="280" Height="28" Margin="12,0,10,0"
+                Background="#FFFFFF" BorderBrush="#8A8A8A" BorderThickness="1" CornerRadius="4" IsVisible="False">
+          <DockPanel Margin="8,0" VerticalAlignment="Center">
+            <Rectangle DockPanel.Dock="Right" Width="1" Height="16" Fill="#242424" VerticalAlignment="Center"/>
+            <TextBlock Name="SaveName" FontSize="12" Foreground="#242424" VerticalAlignment="Center"
+                       HorizontalAlignment="Right" TextTrimming="LeadingCharacterEllipsis" TextWrapping="NoWrap"/>
+          </DockPanel>
+        </Border>
         <Path DockPanel.Dock="Left" Classes="icon faint" Data="{UPLOAD}" Margin="0,0,10,0"/>
         <TextBlock Name="FileTitle" VerticalAlignment="Center" FontSize="13" Foreground="#242424"
                    TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>

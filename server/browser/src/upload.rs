@@ -1,7 +1,8 @@
 //! Uploads to web pages of files from the drives an RDP client redirects.
 //!
-//! The server only opens client files to read them, sharing read and write access with the client's programs, and
-//! stages a copy in the browser profile that the page's file chooser then gets.
+//! The server opens client files to read them, sharing read and write access with the client's programs, and stages a
+//! copy in the browser profile that the page's file chooser then gets. It only writes a client file the user saves
+//! through the file panel, at the place and under the name chosen there.
 
 #[cfg(feature = "runtime")]
 pub mod runtime;
@@ -77,21 +78,25 @@ pub fn staging_name(name: &str) -> String {
     if cleaned.is_empty() {
         return "upload".to_owned();
     }
-    let stem = cleaned
+    if reserved_name(cleaned) {
+        format!("_{cleaned}")
+    } else {
+        cleaned.to_owned()
+    }
+}
+
+/// Whether Windows keeps `name` for a device, such as `CON` or `com1.txt`.
+pub fn reserved_name(name: &str) -> bool {
+    let stem = name
         .split('.')
         .next()
         .unwrap_or_default()
         .trim_end()
         .to_ascii_uppercase();
-    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
         || ((stem.starts_with("COM") || stem.starts_with("LPT"))
             && stem.len() == 4
-            && stem.as_bytes()[3].is_ascii_digit());
-    if reserved {
-        format!("_{cleaned}")
-    } else {
-        cleaned.to_owned()
-    }
+            && stem.as_bytes()[3].is_ascii_digit())
 }
 
 #[cfg(test)]

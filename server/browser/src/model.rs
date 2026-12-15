@@ -5,7 +5,7 @@ use anyhow::{bail, ensure};
 use crate::chrome::{self, BarState, Chrome, Command, Hit, TabState};
 pub use crate::chrome::{PasskeyChoice, PrinterChoice};
 use crate::damage::{Damage, Rect};
-use crate::files::{self, Chooser, ChooserKey, Pick, Step};
+use crate::files::{self, Chooser, ChooserKey, Pick, Step, Target};
 
 pub const INITIAL_WIDTH: u32 = 1280;
 pub const INITIAL_HEIGHT: u32 = 800;
@@ -94,6 +94,16 @@ pub enum Action {
     /// Upload these client files to the page whose chooser is open.
     Upload {
         picks: Vec<Pick>,
+    },
+    /// Upload this client folder to the page whose chooser is open, which sees it as `name`.
+    UploadFolder {
+        drive: u32,
+        path: Vec<String>,
+        name: String,
+    },
+    /// Save the file the open save chooser is for there.
+    Save {
+        target: Target,
     },
     /// Close the file chooser without giving the page a file.
     CancelChooser,
@@ -832,7 +842,7 @@ impl Model {
             Command::DismissPrint => self.printers.is_some().then_some(Action::DismissPrint),
             Command::FileRow(slot) => self.chooser_step(|chooser| chooser.click(slot, rows)),
             Command::FileUp => self.chooser_step(Chooser::up),
-            Command::FileUpload => self.chooser_step(Chooser::upload),
+            Command::FileUpload => self.chooser_step(Chooser::act),
             Command::FileCancel => self.chooser.is_some().then_some(Action::CancelChooser),
             Command::FilePageUp | Command::FilePageDown => {
                 let pages = if command == Command::FilePageUp { -1 } else { 1 };
@@ -901,32 +911,46 @@ impl Model {
         (self.anchor, self.cursor) = (byte(anchor), byte(caret));
     }
 
+    /// Whether typed text goes to the chrome: to the address field, or to the file name of a save chooser.
+    pub fn takes_text(&self) -> bool {
+        self.focused || self.chooser.as_ref().is_some_and(Chooser::takes_text)
+    }
+
+    /// Types `text` where [`Self::takes_text`] says.
+    fn insert_text(&mut self, text: &str) {
+        if self.focused {
+            self.replace_selection(text);
+        } else if let Some(chooser) = self.chooser.as_mut() {
+            chooser.type_text(text);
+        }
+    }
+
     pub fn text(&mut self, text: &str) -> bool {
-        if !self.focused {
+        if !self.takes_text() {
             return false;
         }
         self.pending_surrogate = None;
         let clean: String = text.chars().filter(|ch| !ch.is_control()).collect();
-        self.replace_selection(&clean);
+        self.insert_text(&clean);
         true
     }
 
     pub fn text_utf16(&mut self, unit: u16) -> bool {
-        if !self.focused {
+        if !self.takes_text() {
             return false;
         }
         if let Some(high) = self.pending_surrogate.take() {
             if (0xdc00..=0xdfff).contains(&unit) {
                 let scalar = 0x10000 + ((u32::from(high) - 0xd800) << 10) + u32::from(unit) - 0xdc00;
                 let mut bytes = [0; 4];
-                self.replace_selection(
+                self.insert_text(
                     char::from_u32(scalar)
                         .unwrap_or(char::REPLACEMENT_CHARACTER)
                         .encode_utf8(&mut bytes),
                 );
                 return true;
             }
-            self.replace_selection("\u{fffd}");
+            self.insert_text("\u{fffd}");
         }
         if (0xd800..=0xdbff).contains(&unit) {
             self.pending_surrogate = Some(unit);
@@ -934,7 +958,7 @@ impl Model {
             let ch = char::from_u32(u32::from(unit)).unwrap_or(char::REPLACEMENT_CHARACTER);
             if !ch.is_control() {
                 let mut bytes = [0; 4];
-                self.replace_selection(ch.encode_utf8(&mut bytes));
+                self.insert_text(ch.encode_utf8(&mut bytes));
             }
         }
         true
@@ -1094,6 +1118,10 @@ impl Model {
         let Some(chooser) = self.chooser.as_mut() else {
             return KeyResult::Unhandled;
         };
+        if chooser.takes_text() && matches!(key, Key::Character(_)) {
+            // Typed text names the file, through the keyboard's text.
+            return KeyResult::Unhandled;
+        }
         let key = match key {
             Key::Up => ChooserKey::Up,
             Key::Down => ChooserKey::Down,
@@ -1306,6 +1334,8 @@ fn chooser_action(step: Step) -> Action {
     match step {
         Step::Browse { drive, path } => Action::Browse { drive, path },
         Step::Upload(picks) => Action::Upload { picks },
+        Step::UploadFolder { drive, path, name } => Action::UploadFolder { drive, path, name },
+        Step::Save(target) => Action::Save { target },
         Step::Cancel => Action::CancelChooser,
     }
 }

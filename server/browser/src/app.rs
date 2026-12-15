@@ -1,6 +1,8 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -27,6 +29,7 @@ use crate::print::runtime::Printers;
 use crate::private_clipboard::PrivateClipboard;
 use crate::pump::Pump;
 use crate::remote_devices::{RemoteAuthenticator, RemoteMedia};
+use crate::save::Saves;
 use crate::sound::AudioOutput;
 use crate::upload::runtime::{Outcome, Uploads};
 use crate::webauthn::{PasskeyOffer, WebAuthnInput};
@@ -361,6 +364,10 @@ pub(crate) fn run(main_args: &cef::MainArgs, sandbox_info: *mut u8) -> anyhow::R
     let cef_log = profile.path().join("cef.log");
     let (downloads, download_worker) = Downloads::new(profile.path(), args.downloads, download_limits)?;
     let uploads = Uploads::new(profile.path(), args.uploads, upload_limits)?;
+    let saves = native::SaveDownloads::new(
+        Rc::new(RefCell::new(Saves::new(profile.path().join("saves"))?)),
+        downloads.file_limit(),
+    );
     let printers = Printers::new(args.printers, crate::print::runtime::DPI);
     let print_root = profile.path().join("prints");
     std::fs::create_dir_all(&print_root)?;
@@ -381,6 +388,7 @@ pub(crate) fn run(main_args: &cef::MainArgs, sandbox_info: *mut u8) -> anyhow::R
         profile.path(),
         &cef_log,
         downloads.clone(),
+        saves.clone(),
         native::Permissions {
             media,
             location: location_policy.clone(),
@@ -553,6 +561,7 @@ pub(crate) fn run(main_args: &cef::MainArgs, sandbox_info: *mut u8) -> anyhow::R
         clipboard,
         webauthn: devices.webauthn.clone(),
         uploads: uploads.clone(),
+        saves,
         printing: Printing {
             printers,
             offered: Vec::new(),
@@ -680,6 +689,7 @@ struct Channels<'a> {
     clipboard: BrowserClipboard,
     webauthn: WebAuthnInput,
     uploads: Uploads,
+    saves: native::SaveDownloads,
     printing: Printing,
 }
 
@@ -720,9 +730,14 @@ impl Printing {
     }
 }
 
-/// Page file choosers and the uploads that answer them.
+/// Page file choosers and the uploads that answer them, and saves to the client's drives.
 struct FileChoosers {
     uploads: Uploads,
+    saves: native::SaveDownloads,
+    /// Whether files may go to the client: downloads, and files saved on its drives.
+    downloads: bool,
+    /// The client connection the saves are for, as their drives belong to it.
+    connection: Option<u64>,
     /// Choosers pages opened since the panel was last updated.
     opened: Vec<files::Request>,
     /// The shown chooser was answered, so the panel closes.
@@ -928,10 +943,14 @@ fn run_browser(
         mut clipboard,
         webauthn,
         uploads,
+        saves,
         mut printing,
     } = channels;
     let mut choosers = FileChoosers {
         uploads,
+        saves,
+        downloads: args.downloads,
+        connection: None,
         opened: Vec::new(),
         answered: false,
         job: None,
@@ -1124,7 +1143,11 @@ fn run_browser(
                 native::Event::Closed(tab) => {
                     popup_positions.remove(&tab);
                     tab_cursors.remove(&tab);
-                    if let Some(chooser) = model.chooser().filter(|chooser| chooser.request().tab == tab) {
+                    // A download or PDF outlives its tab, so the panel asking where it goes stays.
+                    let saves = &choosers.saves.saves;
+                    if let Some(chooser) = model.chooser().filter(|chooser| {
+                        chooser.request().tab == tab && saves.borrow().for_request(chooser.request().id).is_none()
+                    }) {
                         engine.finish_file_chooser(chooser.request().id, None);
                         choosers.uploads.cancel();
                         choosers.answered = true;
@@ -1145,6 +1168,20 @@ fn run_browser(
                     path,
                     ok,
                 } => {
+                    let Some(device) = device else {
+                        let saves = &choosers.saves.saves;
+                        let save = saves.borrow().for_pdf(&path);
+                        if let Some(save) = save {
+                            let result = if ok {
+                                Ok(())
+                            } else {
+                                Err("the page did not print to PDF".to_owned())
+                            };
+                            saves.borrow_mut().finished(save, result);
+                        }
+                        dirty = true;
+                        continue;
+                    };
                     if ok {
                         printing.printers.print(device, title, path);
                     } else {
@@ -1179,7 +1216,14 @@ fn run_browser(
             };
             printing.latest = Some((text, Instant::now()));
         }
-        dirty |= model.set_print_status(&printing.status().unwrap_or_default())?;
+        let saving = choosers.saves.saves.borrow().status(choosers.uploads.save_progress());
+        let status: Vec<String> = printing
+            .status()
+            .into_iter()
+            .chain([saving])
+            .filter(|status| !status.is_empty())
+            .collect();
+        dirty |= model.set_print_status(&status.join(" | "))?;
         dirty |= model.set_download_status(&engine.download_status())?;
         let offer = engine
             .browser_id(model.active_id())
@@ -1362,36 +1406,88 @@ fn passkey_choice(offer: &PasskeyOffer) -> PasskeyChoice {
 /// The panel opens and closes only here, as that resizes the content.
 fn update_choosers(model: &mut Model, engine: &native::Engine, choosers: &mut FileChoosers) -> anyhow::Result<bool> {
     let mut changed = false;
+    let saves = Rc::clone(&choosers.saves.saves);
+    let connection = choosers.uploads.connection();
+    if choosers
+        .connection
+        .replace(connection)
+        .is_some_and(|known| known != connection)
+    {
+        // Drive identifiers belong to a connection, so saves for an earlier one cannot be written.
+        for download in saves.borrow_mut().clear() {
+            engine.cancel_save_download(download);
+        }
+    }
+    let drives = choosers.uploads.drives();
+    choosers
+        .saves
+        .enabled
+        .set(choosers.downloads && choosers.uploads.enabled() && !drives.is_empty() && !engine.downloads_available());
+    saves.borrow_mut().set_client(&choosers.uploads.client_name());
     if std::mem::take(&mut choosers.answered) {
         model.close_chooser()?;
         choosers.job = None;
         choosers.progress = None;
         changed = true;
     }
+    let mut waiting = Vec::new();
     for request in std::mem::take(&mut choosers.opened) {
-        if !choosers.uploads.enabled() || model.chooser().is_some() {
-            if !choosers.uploads.enabled() && model.tabs().iter().any(|tab| tab.id == request.tab) {
-                model.set_error(request.tab, Some("uploads are disabled"))?;
+        let save = saves.borrow().for_request(request.id);
+        if model.chooser().is_some() {
+            // A download or PDF asks where it goes once the panel is free; a page asks again itself.
+            if save.is_some() {
+                waiting.push(request);
+            } else {
+                engine.finish_file_chooser(request.id, None);
+            }
+            continue;
+        }
+        let refusal = if !choosers.uploads.enabled() {
+            Some("uploads are disabled")
+        } else if request.mode == files::Mode::Save && save.is_none() && !choosers.downloads {
+            Some("saving files is disabled")
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            if model.tabs().iter().any(|tab| tab.id == request.tab) {
+                model.set_error(request.tab, Some(refusal))?;
             }
             engine.finish_file_chooser(request.id, None);
             continue;
         }
         let client = choosers.uploads.client_name();
-        let drives = choosers.uploads.drives();
-        tracing::info!(
-            drives = drives.len(),
-            multiple = request.multiple,
-            "Page opened a file chooser"
-        );
-        model.open_chooser(Chooser::new(request, &client, drives))?;
+        tracing::info!(drives = drives.len(), mode = ?request.mode, "File panel opened");
+        model.open_chooser(Chooser::new(request, &client, drives.clone()))?;
         changed = true;
     }
+    choosers.opened = waiting;
     let outcomes = choosers.uploads.poll();
+    let due = saves.borrow_mut().due(Instant::now());
+    for due in due {
+        tracing::info!(replace = due.replace, "Saving a file on a client drive");
+        let job = choosers.uploads.save(due.drive, due.path, due.replace, &due.source);
+        saves.borrow_mut().writing(due.save, job);
+    }
     let progress = choosers.uploads.progress();
+    let mut chooser_outcomes = Vec::new();
+    for outcome in outcomes {
+        match outcome {
+            Outcome::Saved { job, result } => {
+                match &result {
+                    Ok(()) => tracing::info!("Saved a file on a client drive"),
+                    Err(error) => tracing::info!(%error, "Could not save a file on a client drive"),
+                }
+                saves.borrow_mut().written(job, result);
+                changed = true;
+            }
+            outcome => chooser_outcomes.push(outcome),
+        }
+    }
     let Some(chooser) = model.chooser_mut() else {
         return Ok(changed);
     };
-    changed |= chooser.set_drives(choosers.uploads.drives());
+    changed |= chooser.set_drives(drives);
     if chooser.uploading()
         && progress != choosers.progress
         && let Some((received, total)) = progress
@@ -1401,7 +1497,7 @@ fn update_choosers(model: &mut Model, engine: &native::Engine, choosers: &mut Fi
     }
     choosers.progress = progress;
     let mut uploaded = None;
-    for outcome in outcomes {
+    for outcome in chooser_outcomes {
         match outcome {
             Outcome::Listed { job, result } if Some(job) == choosers.job => {
                 match &result {
@@ -1422,7 +1518,7 @@ fn update_choosers(model: &mut Model, engine: &native::Engine, choosers: &mut Fi
         }
     }
     if let Some((id, paths)) = uploaded {
-        tracing::info!(files = paths.len(), "Uploaded client files to a page");
+        tracing::info!(paths = paths.len(), "Uploaded what a page's chooser picked");
         engine.finish_file_chooser(id, Some(&paths));
         model.close_chooser()?;
         choosers.job = None;
@@ -1430,6 +1526,43 @@ fn update_choosers(model: &mut Model, engine: &native::Engine, choosers: &mut Fi
         changed = true;
     }
     Ok(changed)
+}
+
+/// Saves tab `tab` as a PDF: to the client's download drive when it offers one, else on the drive and under the name
+/// the user chooses in the file panel.
+fn save_pdf(model: &mut Model, engine: &native::Engine, choosers: &mut FileChoosers, tab: i32) -> anyhow::Result<()> {
+    let title = tab_title(model, tab);
+    if engine.downloads_available() || !choosers.saves.enabled.get() {
+        return match engine.print_to_pdf(tab, &title) {
+            Ok(()) => model.set_error(tab, None),
+            Err(error) => model.set_error(tab, Some(&error.to_string())),
+        };
+    }
+    let saves = &choosers.saves.saves;
+    let name = crate::download::pdf_file_name(&title);
+    let staged = saves.borrow_mut().pdf(&name);
+    let (save, path) = match staged {
+        Ok(staged) => staged,
+        Err(error) => {
+            tracing::warn!(%error, "Could not stage a PDF to save on a client drive");
+            return model.set_error(tab, Some("the PDF could not be stored"));
+        }
+    };
+    if let Err(error) = engine.print_for_printer(tab, path, None, title) {
+        saves.borrow_mut().cancel(save);
+        return model.set_error(tab, Some(&error.to_string()));
+    }
+    let request = engine.chooser_id();
+    saves.borrow_mut().set_request(save, request);
+    choosers.opened.push(files::Request {
+        id: request,
+        tab,
+        mode: files::Mode::Save,
+        title: String::new(),
+        accept: vec![".pdf".to_owned()],
+        name,
+    });
+    model.set_error(tab, None)
 }
 
 fn perform(
@@ -1458,7 +1591,7 @@ fn perform(
             let path = printing.root.join(format!("{}.pdf", printing.next));
             printing.next += 1;
             tracing::info!(device = printer.id, "Printing a page on a client printer");
-            match engine.print_for_printer(tab, path, printer.id, title) {
+            match engine.print_for_printer(tab, path, Some(printer.id), title) {
                 Ok(()) => model.set_error(tab, None)?,
                 Err(error) => model.set_error(tab, Some(&error.to_string()))?,
             }
@@ -1466,10 +1599,7 @@ fn perform(
         Action::SavePdf { tab } => {
             printing.offered.clear();
             model.set_print_offer(None)?;
-            match engine.print_to_pdf(tab, &tab_title(model, tab)) {
-                Ok(()) => model.set_error(tab, None)?,
-                Err(error) => model.set_error(tab, Some(&error.to_string()))?,
-            }
+            save_pdf(model, engine, choosers, tab)?;
         }
         Action::DismissPrint => {
             printing.offered.clear();
@@ -1477,11 +1607,41 @@ fn perform(
         }
         Action::Browse { drive, path } => choosers.job = Some(choosers.uploads.list(drive, path)),
         Action::Upload { picks } => choosers.job = Some(choosers.uploads.upload(picks)),
+        Action::UploadFolder { drive, path, name } => {
+            choosers.job = Some(choosers.uploads.upload_folder(drive, path, &name));
+        }
+        Action::Save { target } => {
+            let Some(request) = model.chooser().map(|chooser| chooser.request().clone()) else {
+                return Ok(());
+            };
+            let saves = &choosers.saves.saves;
+            let save = saves.borrow().for_request(request.id);
+            if let Some(save) = save {
+                saves.borrow_mut().set_target(save, target);
+            } else {
+                let staged = saves.borrow_mut().page(target);
+                match staged {
+                    Ok(path) => engine.finish_file_chooser(request.id, Some(&[path])),
+                    Err(error) => {
+                        tracing::warn!(%error, "Could not stage a file a page saves");
+                        engine.finish_file_chooser(request.id, None);
+                        model.set_error(request.tab, Some("the file could not be stored"))?;
+                    }
+                }
+            }
+            choosers.answered = true;
+        }
         Action::CancelChooser => {
             tracing::info!("File chooser cancelled");
             choosers.uploads.cancel();
             if let Some(chooser) = model.chooser() {
-                engine.finish_file_chooser(chooser.request().id, None);
+                let id = chooser.request().id;
+                let save = choosers.saves.saves.borrow().for_request(id);
+                let download = save.and_then(|save| choosers.saves.saves.borrow_mut().cancel(save));
+                if let Some(download) = download {
+                    engine.cancel_save_download(download);
+                }
+                engine.finish_file_chooser(id, None);
             }
             choosers.answered = true;
         }
@@ -1553,10 +1713,7 @@ fn perform(
             let mut printers = printing.printers.printers();
             printers.truncate(crate::chrome::PRINTER_SLOTS);
             if printers.is_empty() {
-                match engine.print_to_pdf(id, &title) {
-                    Ok(()) => model.set_error(id, None)?,
-                    Err(error) => model.set_error(id, Some(&error.to_string()))?,
-                }
+                save_pdf(model, engine, choosers, id)?;
             } else {
                 let choice = PrinterChoice {
                     title,

@@ -274,7 +274,7 @@ On Windows, use an absolute drive-letter path without reparse points, not a UNC 
 The folder must already exist, and untrusted local processes must not be able to modify the folder or hard-link its files.
 It is announced as the download-only RDPDR filesystem device `DL`; the browser server never receives its physical path.
 Existing files cannot be read, listed, changed, or overwritten through this device.
-Native file dialogs and native print dialogs remain disabled; page file choosers use the client's other drives (see [Uploads from client drives](#uploads-from-client-drives)).
+Native file dialogs and native print dialogs remain disabled; page file choosers and save choosers use the client's other drives (see [Uploads from client drives](#uploads-from-client-drives) and [Saving on client drives](#saving-on-client-drives)).
 Pressing Ctrl/Cmd+P without a client printer renders the active tab to PDF inside the private staging directory and delivers `<title>.pdf` through the same bounded `DL` sink; with one, **Save as PDF** next to the printers does the same (see [Printing on client printers](#printing-on-client-printers)).
 On Windows, connections exposing this device reject other device redirection; ordinary drive redirection is not an equivalent restricted sink.
 
@@ -312,16 +312,31 @@ The panel lists the drives the client redirects, such as mstsc's **Local Resourc
 Picking files and choosing **Upload** (or Enter) copies them over RDPDR into the private browser profile and gives the page those copies, under the client's file names.
 The panel takes mouse clicks and the keys Up, Down, Page Up, Page Down, Home, End, Space (pick), Enter, Backspace (up a folder), and Escape (cancel).
 Files that do not match the page's `accept` types show dimmed but can still be picked, as with a native chooser's "All files".
-Folder choosers (`webkitdirectory`) and save dialogs are refused.
+A folder chooser (`webkitdirectory`, or `showDirectoryPicker()`) asks for a folder instead: **Upload folder** copies the folder shown, with every folder in it, and gives the page the copy under the client's folder name.
+A folder upload counts every file it holds against the limits below, and takes at most 1,000 folders nested at most 32 deep.
 
-The server only opens client files and folders to read them, never creating, writing, renaming, or deleting anything on a client drive.
-Hidden and system entries are not listed, and a folder lists at most 2,000 entries.
+Uploads only open client files and folders to read them; only saves (see [Saving on client drives](#saving-on-client-drives)) create or write client files, and nothing renames or deletes them.
+Hidden and system entries are not listed or uploaded, and a folder lists at most 2,000 entries.
 Copies are deleted when the client disconnects, so a page that keeps a picked file past a reconnect can no longer read it.
 Defaults are 1 GiB per file, 4 GiB per connection, and 100 files per upload.
 Configure them with `--upload-max-file-bytes`, `--upload-max-session-bytes`, and `--upload-max-files`; `--uploads=false` refuses every chooser.
 The download drive `DL` is never offered for uploads.
 Redirecting a drive lets the server read all of it; the browser only reads what the panel lists and the files picked in it, and pages see only the files picked.
 On Windows, the agent refuses other drives on a connection that exposes `DL`, so it offers either downloads or uploads; mstsc offers drives but not `DL`.
+
+## Saving on client drives
+
+A page's save chooser (`showSaveFilePicker()`) opens the file panel in its save mode, with a file name box that starts with the page's suggested name.
+Browsing to a folder of a client drive and choosing **Save** (or Enter) writes the file there over RDPDR; a file of that name is only replaced once the panel has said it exists and **Save** is chosen again.
+The page writes into a copy in the private browser profile, and each version is written to the client once it has stopped changing for half a second, so a page that keeps its file handle and writes again updates the client's file.
+The bottom bar shows each write's progress and what it came to.
+File names cannot hold `\ / : * ? " < > |`, end with a dot or a space, or take a name Windows keeps for devices.
+
+When the client offers drives but no `DL` device, as mstsc does, downloads and **Save as PDF** use the same panel: the file is staged in the browser profile and written to the folder picked once both are ready.
+The download limits above apply to those files, and `--downloads=false` refuses them and page save choosers alike.
+Saves are written one after another, after any upload the panel is running; disconnecting drops the saves not yet written.
+
+Page folder choosers and save choosers need a CEF runtime that carries cef-distro's embedder file chooser changes: Chromium otherwise confirms a folder upload, and refuses files staged in the browser profile, through tab dialogs a windowless browser never shows, so the page waits.
 
 ## Printing on client printers
 
@@ -521,7 +536,7 @@ Downloads require the dedicated client device, and `--downloads=false` turns the
 CEF's process-private clipboard is always active; `--clipboard=false` turns off CLIPRDR redirection.
 Browser audio output never plays on the host; active-tab PCM streams over `RDPSND` unless `--audio=false`, and microphone input can arrive through `RDPEAI`.
 This isolates page clipboard operations from the host pasteboard but does not virtualize the host filesystem, network, keychain, or permission prompts.
-Page file choosers never open a host file picker; they browse the client's redirected drives, and `--uploads=false` refuses them.
+Page file, folder and save choosers never open a host file picker; they browse the client's redirected drives, and `--uploads=false` refuses them.
 Printing never reaches a host printer; pages print on the client's redirected printers, and `--printers=false` refuses them.
 On macOS, Chromium can read a [host Chrome brand][chromium-brand] and send an [RLZ request][chromium-rlz] that may include a machine identifier.
 Only HTTP, HTTPS, and `about:blank` navigations are supported; allowed new-window requests become tabs.

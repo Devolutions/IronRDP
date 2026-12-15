@@ -123,6 +123,11 @@ impl Downloads {
         Ok(())
     }
 
+    /// The largest file a download may be.
+    pub fn file_limit(&self) -> u64 {
+        self.0.lock().unwrap().budget.limits.file_bytes
+    }
+
     pub fn notice(&self, error: &str) {
         tracing::warn!(download_state = "rejected", error, "Download rejected");
         self.0.lock().unwrap().latest_failure = format!("Failed: {error}");

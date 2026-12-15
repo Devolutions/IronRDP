@@ -1,5 +1,5 @@
-//! The file panel a page's file chooser opens: it browses the drives the RDP client redirects, and picks files there
-//! to upload.
+//! The file panel a page's file chooser opens: it browses the drives the RDP client redirects, and picks files or a
+//! folder there to upload, or the place to save a file.
 
 use std::collections::BTreeSet;
 
@@ -22,6 +22,19 @@ pub struct Entry {
     pub size: u64,
 }
 
+/// What a chooser picks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// One file to upload.
+    Open,
+    /// Files to upload.
+    OpenMultiple,
+    /// A folder to upload, with everything in it.
+    Folder,
+    /// Where to save a file.
+    Save,
+}
+
 /// What a page's file chooser asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
@@ -29,12 +42,25 @@ pub struct Request {
     pub id: u64,
     /// The tab whose page opened it.
     pub tab: i32,
-    /// Whether the page takes several files.
-    pub multiple: bool,
+    pub mode: Mode,
     /// The page's title for the chooser, often empty.
     pub title: String,
     /// The lowercase file name extensions the page asks for, such as `.png`; `*` or none takes any file.
     pub accept: Vec<String>,
+    /// The file name a save chooser starts with.
+    pub name: String,
+}
+
+/// Where a save chooser saves its file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    pub drive: u32,
+    /// The file's path from the drive's root, a component each.
+    pub path: Vec<String>,
+    /// The user chose to replace the client's file of that name.
+    pub replace: bool,
+    /// The folder, as the panel showed it.
+    pub location: String,
 }
 
 /// A client file to upload.
@@ -53,6 +79,14 @@ pub enum Step {
     Browse { drive: u32, path: Vec<String> },
     /// Upload these files to the page.
     Upload(Vec<Pick>),
+    /// Upload this folder of a drive to the page, which sees it as `name`.
+    UploadFolder {
+        drive: u32,
+        path: Vec<String>,
+        name: String,
+    },
+    /// Save the file there.
+    Save(Target),
     /// Give the page no file.
     Cancel,
 }
@@ -88,8 +122,13 @@ pub struct View {
     /// Progress, errors and hints.
     pub status: String,
     pub rows: Vec<Row>,
+    /// What the main button does: upload or save.
+    pub action: String,
+    /// The file name a save chooser saves under, as typed; `None` for other choosers.
+    pub name: Option<String>,
     pub can_up: bool,
-    pub can_upload: bool,
+    /// Whether the main button can be chosen.
+    pub can_act: bool,
     pub can_page_up: bool,
     pub can_page_down: bool,
 }
@@ -112,13 +151,19 @@ pub struct Chooser {
     first: usize,
     focus: usize,
     selected: BTreeSet<usize>,
+    /// The file name a save chooser saves under.
+    name: String,
+    /// The user was told the file of that name exists, so saving again replaces it.
+    replacing: bool,
+    /// The status is about the file name.
+    name_status: bool,
 }
 
 impl Chooser {
     /// A chooser for `request`, opening on the drives `client` redirects.
     pub fn new(request: Request, client: &str, drives: Vec<Drive>) -> Self {
         let mut chooser = Self {
-            request,
+            request: request.clone(),
             client: client.to_owned(),
             drives: Vec::new(),
             place: None,
@@ -129,7 +174,11 @@ impl Chooser {
             first: 0,
             focus: 0,
             selected: BTreeSet::new(),
+            name: String::new(),
+            replacing: false,
+            name_status: false,
         };
+        request.name.clone_into(&mut chooser.name);
         chooser.apply_drives(drives);
         chooser
     }
@@ -217,6 +266,8 @@ impl Chooser {
     }
 
     /// Shows upload progress: `received` bytes of `total`.
+    ///
+    /// A folder upload reads the folder first, which shows until the copying starts.
     pub fn progress(&mut self, received: u64, total: u64) {
         self.uploading = Some((received, total));
         self.status = format!("Uploading {} of {}…", size_text(received), size_text(total));
@@ -232,15 +283,19 @@ impl Chooser {
     pub fn view(&self, rows: usize) -> View {
         let rows = rows.clamp(1, ROW_SLOTS);
         let first = self.first.min(self.len().saturating_sub(1));
+        let mode = self.request.mode;
         let title = if self.request.title.is_empty() {
-            if self.request.multiple {
-                "Choose files to upload".to_owned()
-            } else {
-                "Choose a file to upload".to_owned()
+            match mode {
+                Mode::Open => "Choose a file to upload",
+                Mode::OpenMultiple => "Choose files to upload",
+                Mode::Folder => "Choose a folder to upload",
+                Mode::Save => "Choose where to save",
             }
+            .to_owned()
         } else {
             self.request.title.clone()
         };
+        let preposition = if mode == Mode::Save { "on" } else { "from" };
         let location = match &self.place {
             None => format!("Drives on {}", self.client_name()),
             Some((drive, path)) => {
@@ -257,15 +312,28 @@ impl Chooser {
         } else {
             self.status.clone()
         };
+        let idle = self.uploading.is_none();
         View {
-            title: format!("{title} from {}", self.client_name()),
+            title: format!("{title} {preposition} {}", self.client_name()),
             location,
             status,
             rows: (first..self.len().min(first + rows))
                 .map(|index| self.row(index))
                 .collect(),
-            can_up: self.place.is_some() && self.uploading.is_none(),
-            can_upload: !self.selected.is_empty() && self.uploading.is_none(),
+            action: match mode {
+                Mode::Open | Mode::OpenMultiple => "Upload",
+                Mode::Folder => "Upload folder",
+                Mode::Save => "Save",
+            }
+            .to_owned(),
+            name: (mode == Mode::Save).then(|| self.name.clone()),
+            can_up: self.place.is_some() && idle,
+            can_act: idle
+                && match mode {
+                    Mode::Open | Mode::OpenMultiple => !self.selected.is_empty(),
+                    Mode::Folder => self.place.is_some(),
+                    Mode::Save => self.place.is_some() && !self.name.trim().is_empty(),
+                },
             can_page_up: 0 < first,
             can_page_down: first + rows < self.len(),
         }
@@ -304,8 +372,99 @@ impl Chooser {
         Some(self.open(drive, path))
     }
 
+    /// Chooses the main button: uploads the picked files, uploads the folder shown, or saves.
+    pub fn act(&mut self) -> Option<Step> {
+        match self.request.mode {
+            Mode::Open | Mode::OpenMultiple => self.upload(),
+            Mode::Folder => self.upload_folder(),
+            Mode::Save => self.save(),
+        }
+    }
+
+    /// Uploads the folder shown.
+    fn upload_folder(&mut self) -> Option<Step> {
+        if self.uploading.is_some() {
+            return None;
+        }
+        let (drive, path) = self.place.clone()?;
+        let name = path
+            .last()
+            .cloned()
+            .unwrap_or_else(|| self.drive_name(drive).to_owned());
+        self.uploading = Some((0, 0));
+        self.status = "Reading the folder…".to_owned();
+        Some(Step::UploadFolder { drive, path, name })
+    }
+
+    /// Saves under the typed name in the folder shown. A file of that name is only replaced when the user saves
+    /// again after being told it exists.
+    fn save(&mut self) -> Option<Step> {
+        let (drive, path) = self.place.clone()?;
+        if let Some(error) = save_name_error(&self.name) {
+            self.name_status(error);
+            return None;
+        }
+        let existing = self
+            .entries
+            .iter()
+            .find(|entry| entry.name.to_lowercase() == self.name.to_lowercase());
+        let replace = match existing {
+            Some(entry) if entry.directory => {
+                let status = format!("{} is a folder.", entry.name);
+                self.name_status(status);
+                return None;
+            }
+            Some(entry) if !self.replacing => {
+                let status = format!("{} already exists. Choose Save again to replace it.", entry.name);
+                self.name_status(status);
+                self.replacing = true;
+                return None;
+            }
+            Some(_) => true,
+            None => false,
+        };
+        let location = self.view(1).location;
+        Some(Step::Save(Target {
+            drive,
+            path: path.into_iter().chain([self.name.clone()]).collect(),
+            replace,
+            location,
+        }))
+    }
+
+    /// Types `text` into the file name of a save chooser, and returns whether it took it.
+    pub fn type_text(&mut self, text: &str) -> bool {
+        if self.request.mode != Mode::Save {
+            return false;
+        }
+        let text: String = text.chars().filter(|ch| !ch.is_control()).collect();
+        if !text.is_empty() && self.name.encode_utf16().count() + text.encode_utf16().count() <= 255 {
+            self.name.push_str(&text);
+            self.name_changed();
+        }
+        true
+    }
+
+    /// Whether the chooser takes typed text, as a save chooser's file name does.
+    pub fn takes_text(&self) -> bool {
+        self.request.mode == Mode::Save && self.uploading.is_none()
+    }
+
+    fn name_changed(&mut self) {
+        self.replacing = false;
+        if std::mem::take(&mut self.name_status) {
+            self.status.clear();
+        }
+    }
+
+    /// Shows `status` about the file name, which goes once the name changes.
+    fn name_status(&mut self, status: String) {
+        self.status = status;
+        self.name_status = true;
+    }
+
     /// Uploads the picked files.
-    pub fn upload(&mut self) -> Option<Step> {
+    fn upload(&mut self) -> Option<Step> {
         if self.uploading.is_some() || self.selected.is_empty() {
             return None;
         }
@@ -369,21 +528,38 @@ impl Chooser {
                 self.move_focus(len.saturating_sub(1), rows);
                 None
             }
+            ChooserKey::Space if self.request.mode == Mode::Save => {
+                self.type_text(" ");
+                None
+            }
             ChooserKey::Space => {
                 if self.focus < len && self.place.is_some() && !self.entries[self.focus].directory {
                     self.toggle(self.focus);
                 }
                 None
             }
-            ChooserKey::Enter => {
-                if !self.selected.is_empty() {
-                    self.upload()
-                } else if self.focus < len {
+            ChooserKey::Enter => match self.request.mode {
+                Mode::Open | Mode::OpenMultiple if !self.selected.is_empty() => self.upload(),
+                Mode::Open | Mode::OpenMultiple if self.focus < len => {
                     let step = self.activate(self.focus);
                     step.or_else(|| self.upload())
-                } else {
-                    None
                 }
+                Mode::Open | Mode::OpenMultiple => None,
+                Mode::Folder => {
+                    let folder =
+                        self.place.is_none() || self.entries.get(self.focus).is_some_and(|entry| entry.directory);
+                    if self.focus < len && folder {
+                        self.activate(self.focus)
+                    } else {
+                        self.upload_folder()
+                    }
+                }
+                Mode::Save => self.save(),
+            },
+            ChooserKey::Backspace if self.request.mode == Mode::Save && !self.name.is_empty() => {
+                self.name.pop();
+                self.name_changed();
+                None
             }
             ChooserKey::Backspace => self.up(),
             ChooserKey::Escape => unreachable!("handled above"),
@@ -440,12 +616,19 @@ impl Chooser {
             let path = path.iter().cloned().chain([entry.name.clone()]).collect();
             return Some(self.open(drive, path));
         }
-        self.toggle(index);
+        match self.request.mode {
+            Mode::Open | Mode::OpenMultiple => self.toggle(index),
+            Mode::Folder => {}
+            Mode::Save => {
+                self.name = entry.name.clone();
+                self.name_changed();
+            }
+        }
         None
     }
 
     fn toggle(&mut self, index: usize) {
-        if self.request.multiple {
+        if self.request.mode == Mode::OpenMultiple {
             if !self.selected.remove(&index) {
                 self.selected.insert(index);
             }
@@ -488,7 +671,8 @@ impl Chooser {
             },
             selected: self.selected.contains(&index),
             focused,
-            dimmed: !entry.directory && !accepts(&self.request.accept, &entry.name),
+            dimmed: !entry.directory
+                && (self.request.mode == Mode::Folder || !accepts(&self.request.accept, &entry.name)),
         }
     }
 }
@@ -506,6 +690,30 @@ pub enum ChooserKey {
     Enter,
     Backspace,
     Escape,
+}
+
+/// Why the client cannot take a file named `name`, or `None` when it can. Names follow Windows rules, which the other
+/// clients' file systems also take.
+pub fn save_name_error(name: &str) -> Option<String> {
+    if name.trim().is_empty() {
+        return Some("Type a file name.".to_owned());
+    }
+    if name
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    {
+        return Some("A file name cannot hold \\ / : * ? \" < > or |.".to_owned());
+    }
+    if name.ends_with(['.', ' ']) {
+        return Some("A file name cannot end with a dot or a space.".to_owned());
+    }
+    if 255 < name.encode_utf16().count() {
+        return Some("The file name is too long.".to_owned());
+    }
+    if crate::upload::reserved_name(name) {
+        return Some(format!("Windows keeps the name {name} for devices."));
+    }
+    None
 }
 
 /// Whether a file named `name` is one the page asks for, by `accept`'s extensions.
@@ -574,12 +782,18 @@ mod tests {
     use super::*;
 
     fn request(multiple: bool, accept: &[&str]) -> Request {
+        let mode = if multiple { Mode::OpenMultiple } else { Mode::Open };
+        with_mode(mode, accept)
+    }
+
+    fn with_mode(mode: Mode, accept: &[&str]) -> Request {
         Request {
             id: 7,
             tab: 1,
-            multiple,
+            mode,
             title: String::new(),
             accept: accept.iter().map(|&pattern| pattern.to_owned()).collect(),
+            name: String::new(),
         }
     }
 
@@ -636,13 +850,13 @@ mod tests {
         assert_eq!(view.rows[2].detail, "2.0 KB");
         // oracle: the page asked for PNG files, so the text file shows dimmed but can still be picked.
         assert!(view.rows[1].dimmed && !view.rows[2].dimmed);
-        assert!(!view.can_upload);
+        assert!(!view.can_act);
 
         assert_eq!(chooser.click(2, 10), None);
         assert_eq!(chooser.click(1, 10), None);
         // mutant: keeping the earlier pick in a single-file chooser would upload both files.
         assert_eq!(
-            chooser.upload(),
+            chooser.act(),
             Some(Step::Upload(vec![Pick {
                 drive: 5,
                 path: vec!["Alpha.txt".to_owned()],
@@ -658,7 +872,7 @@ mod tests {
         let mut chooser = browsing(true, vec![entry("a.png", false, 1), entry("b.png", false, 2)]);
         chooser.click(0, 10);
         chooser.click(1, 10);
-        let Some(Step::Upload(picks)) = chooser.upload() else {
+        let Some(Step::Upload(picks)) = chooser.act() else {
             panic!("an upload");
         };
         assert_eq!(picks.len(), 2);
@@ -706,7 +920,7 @@ mod tests {
         let view = chooser.view(10);
         assert_eq!(view.location, "Drives on DESK");
         assert_eq!(view.status, "The drive was disconnected.");
-        assert!(!view.can_upload);
+        assert!(!view.can_act);
 
         let empty = Chooser::new(request(false, &[]), "", Vec::new());
         assert!(empty.view(10).status.starts_with("The RDP client redirects no drives"));
@@ -740,6 +954,138 @@ mod tests {
         // mutant: paging past the end would leave rows blank.
         assert_eq!(chooser.view(10).rows.len(), 10);
         assert!(!chooser.view(10).can_page_down);
+    }
+
+    /// A chooser of `mode` showing the root of drive 5, listed with `entries`.
+    fn browsing_as(mode: Mode, name: &str, entries: Vec<Entry>) -> Chooser {
+        let mut request = with_mode(mode, &[]);
+        request.name = name.to_owned();
+        let mut chooser = Chooser::new(request, "DESK", drives());
+        chooser.click(1, 10);
+        chooser.listed(Ok((entries, false)));
+        chooser
+    }
+
+    #[test]
+    fn folder_choosers_upload_the_folder_shown() {
+        let mut chooser = Chooser::new(with_mode(Mode::Folder, &[]), "DESK", drives());
+        let view = chooser.view(10);
+        assert_eq!(view.title, "Choose a folder to upload from DESK");
+        assert_eq!(view.action, "Upload folder");
+        // oracle: the drive list is no folder to upload.
+        assert!(!view.can_act);
+        assert_eq!(chooser.act(), None);
+
+        let mut chooser = browsing_as(
+            Mode::Folder,
+            "",
+            vec![entry("photos", true, 0), entry("a.png", false, 1)],
+        );
+        let view = chooser.view(10);
+        assert!(view.can_act);
+        assert!(view.rows[1].dimmed, "files only show what the folder holds");
+        assert_eq!(chooser.click(1, 10), None, "a file is not picked");
+        // oracle: Enter on a folder opens it rather than uploading the one shown.
+        chooser.key(ChooserKey::Home, 10);
+        assert_eq!(
+            chooser.key(ChooserKey::Enter, 10),
+            Some(Some(Step::Browse {
+                drive: 5,
+                path: vec!["photos".to_owned()]
+            }))
+        );
+        chooser.listed(Ok((vec![entry("cat.png", false, 5)], false)));
+        assert_eq!(
+            chooser.key(ChooserKey::Enter, 10),
+            Some(Some(Step::UploadFolder {
+                drive: 5,
+                path: vec!["photos".to_owned()],
+                name: "photos".to_owned()
+            }))
+        );
+        assert_eq!(chooser.view(10).status, "Reading the folder\u{2026}");
+        assert!(chooser.uploading());
+
+        // mutant: a drive's root has no folder name, so it goes by the drive's.
+        let mut chooser = browsing_as(Mode::Folder, "", Vec::new());
+        assert!(matches!(chooser.act(), Some(Step::UploadFolder { name, .. }) if name == "Data"));
+    }
+
+    #[test]
+    fn save_choosers_take_a_typed_name_in_the_folder_shown() {
+        let chooser = Chooser::new(with_mode(Mode::Save, &[]), "DESK", drives());
+        let view = chooser.view(10);
+        assert_eq!(view.title, "Choose where to save on DESK");
+        assert_eq!(view.action, "Save");
+        assert_eq!(view.name.as_deref(), Some(""));
+        assert!(!view.can_act, "no folder is shown");
+
+        let mut chooser = browsing_as(
+            Mode::Save,
+            "report.pdf",
+            vec![entry("old", true, 0), entry("notes.txt", false, 3)],
+        );
+        assert!(chooser.takes_text());
+        assert!(chooser.view(10).can_act);
+        // oracle: Backspace edits the name instead of going up.
+        assert_eq!(chooser.key(ChooserKey::Backspace, 10), Some(None));
+        assert!(chooser.type_text("f2"));
+        assert_eq!(chooser.view(10).name.as_deref(), Some("report.pdf2"));
+        assert_eq!(chooser.view(10).location, "Data");
+        assert_eq!(
+            chooser.key(ChooserKey::Enter, 10),
+            Some(Some(Step::Save(Target {
+                drive: 5,
+                path: vec!["report.pdf2".to_owned()],
+                replace: false,
+                location: "Data".to_owned(),
+            })))
+        );
+
+        // A file's row takes its name, which saves only once the user is told it is replaced.
+        chooser.click(1, 10);
+        assert_eq!(chooser.view(10).name.as_deref(), Some("notes.txt"));
+        assert_eq!(chooser.act(), None);
+        assert_eq!(
+            chooser.view(10).status,
+            "notes.txt already exists. Choose Save again to replace it."
+        );
+        // mutant: replacing without that second choice would overwrite the client's file unasked.
+        assert!(matches!(chooser.act(), Some(Step::Save(Target { replace: true, .. }))));
+
+        // oracle: typing after the warning asks again, and clears it.
+        chooser.click(1, 10);
+        chooser.act();
+        chooser.type_text("x");
+        assert_eq!(chooser.view(10).status, "");
+        assert!(matches!(chooser.act(), Some(Step::Save(Target { replace: false, .. }))));
+
+        chooser.click(0, 10);
+        assert_eq!(chooser.view(10).location, "Data", "a folder opens on its own listing");
+        let mut chooser = browsing_as(Mode::Save, "OLD", vec![entry("old", true, 0)]);
+        assert_eq!(chooser.act(), None);
+        assert_eq!(chooser.view(10).status, "old is a folder.");
+    }
+
+    #[test]
+    fn save_names_follow_windows_rules() {
+        assert_eq!(save_name_error("report.pdf"), None);
+        assert_eq!(save_name_error(" leading space.txt"), None);
+        for name in [
+            "", "   ", "a/b", "a\\b", "what?", "tab\t", "dot.", "space ", "CON", "com1.txt",
+        ] {
+            assert!(save_name_error(name).is_some(), "{name:?}");
+        }
+        assert!(save_name_error(&"x".repeat(256)).is_some());
+        let mut chooser = browsing_as(Mode::Save, "a:b", Vec::new());
+        assert_eq!(chooser.act(), None);
+        assert!(chooser.view(10).status.starts_with("A file name cannot hold"));
+        // oracle: Backspace on an empty name goes up, as the name has nothing left to edit.
+        chooser.key(ChooserKey::Backspace, 10);
+        chooser.key(ChooserKey::Backspace, 10);
+        chooser.key(ChooserKey::Backspace, 10);
+        assert_eq!(chooser.key(ChooserKey::Backspace, 10), Some(None));
+        assert_eq!(chooser.view(10).location, "Drives on DESK");
     }
 
     #[test]

@@ -58,9 +58,10 @@ pub enum Event {
     Closed(i32),
     /// A page opened a file chooser, which [`Engine::finish_file_chooser`] answers.
     FileChooser(crate::files::Request),
-    /// [`Engine::print_for_printer`] wrote the PDF of a print job for the client printer `device`, or failed to.
+    /// [`Engine::print_for_printer`] wrote the PDF of a print job for the client printer `device`, or of a PDF to save
+    /// on the client's drives when `None`, or failed to.
     PrinterPdf {
-        device: u32,
+        device: Option<u32>,
         title: String,
         path: std::path::PathBuf,
         ok: bool,
@@ -87,6 +88,30 @@ struct Bridge {
     permissions: Rc<Permissions>,
     sound: AudioOutput,
     file_choosers: FileChoosers,
+    save_downloads: SaveDownloads,
+}
+
+/// Downloads saved on the client's drives through the file panel, while the client offers no download drive.
+#[derive(Clone)]
+pub struct SaveDownloads {
+    pub saves: Rc<RefCell<crate::save::Saves>>,
+    /// Whether downloads go there, which the app decides each turn.
+    pub enabled: Rc<Cell<bool>>,
+    /// The downloads that went there, which stop once their save is gone.
+    ids: Rc<RefCell<BTreeSet<u32>>>,
+    /// The largest download the browser takes.
+    limit: u64,
+}
+
+impl SaveDownloads {
+    pub fn new(saves: Rc<RefCell<crate::save::Saves>>, limit: u64) -> Self {
+        Self {
+            saves,
+            enabled: Rc::new(Cell::new(false)),
+            ids: Rc::new(RefCell::new(BTreeSet::new())),
+            limit,
+        }
+    }
 }
 
 /// The file choosers pages opened and await an answer for, by identifier.
@@ -97,6 +122,76 @@ struct FileChoosers {
 }
 
 impl Bridge {
+    /// Stages download `id` of a file named `name` for the client's drives, and asks the user where it goes there.
+    fn save_download(&self, id: u32, name: &str, callback: &mut BeforeDownloadCallback) {
+        let saves = &self.save_downloads;
+        let staged = saves.saves.borrow_mut().download(id, name);
+        match staged {
+            Ok((save, path)) => {
+                let request = self.file_choosers.next.get().wrapping_add(1);
+                self.file_choosers.next.set(request);
+                saves.saves.borrow_mut().set_request(save, request);
+                saves.ids.borrow_mut().insert(id);
+                callback.cont(Some(&path.to_string_lossy().as_ref().into()), 0);
+                tracing::info!(id, "Download staged to save on a client drive");
+                self.emit(Event::FileChooser(crate::files::Request {
+                    id: request,
+                    tab: self.tab,
+                    mode: crate::files::Mode::Save,
+                    title: String::new(),
+                    accept: Vec::new(),
+                    name: name.to_owned(),
+                }));
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Could not stage a download to save on a client drive");
+                self.emit(Event::Error(self.tab, "the download could not be stored".to_owned()));
+            }
+        }
+    }
+
+    /// Follows download `id` that goes to the client's drives: it stops once its save is gone or it grows past the
+    /// limit, and its save learns when it is complete.
+    fn save_download_updated(
+        &self,
+        id: u32,
+        received: u64,
+        complete: bool,
+        cancelled: bool,
+        callback: Option<&mut DownloadItemCallback>,
+    ) {
+        let saves = &self.save_downloads;
+        let save = saves.saves.borrow().for_download(id);
+        if complete || cancelled {
+            saves.ids.borrow_mut().remove(&id);
+            self.download_callbacks.borrow_mut().remove(&id);
+            if let Some(save) = save {
+                let result = if complete {
+                    Ok(())
+                } else {
+                    Err("the download stopped".to_owned())
+                };
+                saves.saves.borrow_mut().finished(save, result);
+            }
+            return;
+        }
+        let Some(callback) = callback else { return };
+        let Some(save) = save else {
+            callback.cancel();
+            return;
+        };
+        if saves.limit < received {
+            callback.cancel();
+            let limit = crate::files::size_text(saves.limit);
+            saves
+                .saves
+                .borrow_mut()
+                .finished(save, Err(format!("it is larger than the {limit} download limit")));
+            return;
+        }
+        self.download_callbacks.borrow_mut().insert(id, callback.clone());
+    }
+
     fn emit(&self, mut event: Event) {
         if self.closing.get() && !matches!(&event, Event::Closed(_)) {
             return;
@@ -308,6 +403,7 @@ wrap_download_handler! {
             }
             match self.bridge.downloads.available() {
                 Ok(()) => 1,
+                Err(_) if self.bridge.save_downloads.enabled.get() => 1,
                 Err(error) => {
                     self.bridge.downloads.notice(&error.to_string());
                     self.bridge.emit(Event::Error(self.bridge.tab, error.to_string()));
@@ -321,6 +417,10 @@ wrap_download_handler! {
                 return 1;
             }
             if let (Some(item), Some(name), Some(callback)) = (item, name, callback) {
+                if self.bridge.downloads.available().is_err() && self.bridge.save_downloads.enabled.get() {
+                    self.bridge.save_download(item.id(), &name.to_string(), callback);
+                    return 1;
+                }
                 match self.bridge.downloads.begin(item.id(), &name.to_string()) {
                     Ok(path) => {
                         self.bridge.browser_downloads.borrow_mut().insert(item.id());
@@ -340,6 +440,11 @@ wrap_download_handler! {
                 let id = item.id();
                 let complete = item.is_complete() != 0;
                 let cancelled = item.is_canceled() != 0 || item.is_interrupted() != 0;
+                if self.bridge.save_downloads.ids.borrow().contains(&id) {
+                    let received = item.received_bytes().max(0) as u64;
+                    self.bridge.save_download_updated(id, received, complete, cancelled, callback);
+                    return;
+                }
                 self.bridge.downloads.progress(id, item.received_bytes().max(0) as u64, complete, cancelled);
                 if complete || cancelled {
                     self.bridge.download_callbacks.borrow_mut().remove(&id);
@@ -360,16 +465,27 @@ wrap_dialog_handler! {
     struct DialogPolicy { bridge: Bridge }
     impl DialogHandler {
         fn on_file_dialog(&self, _browser: Option<&mut Browser>, mode: FileDialogMode,
-                          title: Option<&CefString>, _path: Option<&CefString>,
+                          title: Option<&CefString>, path: Option<&CefString>,
                           filters: Option<&mut CefStringList>, extensions: Option<&mut CefStringList>,
                           _descriptions: Option<&mut CefStringList>, callback: Option<&mut FileDialogCallback>) -> i32 {
             let Some(callback) = callback else { return 1 };
-            if mode != FileDialogMode::OPEN && mode != FileDialogMode::OPEN_MULTIPLE {
-                callback.cancel();
-                let error = "folder uploads and native save dialogs are disabled";
-                self.bridge.emit(Event::Error(self.bridge.tab, error.to_owned()));
-                return 1;
-            }
+            let mode = match mode {
+                FileDialogMode::OPEN => crate::files::Mode::Open,
+                FileDialogMode::OPEN_MULTIPLE => crate::files::Mode::OpenMultiple,
+                FileDialogMode::OPEN_FOLDER => crate::files::Mode::Folder,
+                FileDialogMode::SAVE => crate::files::Mode::Save,
+                _ => {
+                    callback.cancel();
+                    return 1;
+                }
+            };
+            // A save chooser suggests a name, or a path ending in one.
+            let name = path
+                .map(|path| {
+                    let path = path.to_string();
+                    path.rsplit(['/', '\\']).next().unwrap_or_default().to_owned()
+                })
+                .unwrap_or_default();
             let list = |list: Option<&mut CefStringList>| -> Vec<String> {
                 list.map(|list| list.clone().into_iter().collect()).unwrap_or_default()
             };
@@ -380,9 +496,10 @@ wrap_dialog_handler! {
             self.bridge.emit(Event::FileChooser(crate::files::Request {
                 id,
                 tab: self.bridge.tab,
-                multiple: mode == FileDialogMode::OPEN_MULTIPLE,
+                mode,
                 title: title.map(ToString::to_string).unwrap_or_default(),
                 accept: crate::files::accept_list(&list(filters), &list(extensions)),
+                name,
             }));
             1
         }
@@ -447,7 +564,7 @@ wrap_pdf_print_callback! {
     struct PrinterPdfCallback {
         bridge: Bridge,
         pdf_printing: Rc<Cell<bool>>,
-        device: u32,
+        device: Option<u32>,
         title: String,
         path: std::path::PathBuf,
     }
@@ -1033,6 +1150,7 @@ pub struct Engine {
     downloads: Downloads,
     download_callbacks: Rc<RefCell<BTreeMap<u32, DownloadItemCallback>>>,
     file_choosers: FileChoosers,
+    save_downloads: SaveDownloads,
     devtools_mail: Rc<RefCell<DevToolsMail>>,
     permissions: Rc<Permissions>,
     sound: AudioOutput,
@@ -1071,6 +1189,7 @@ impl Engine {
         profile: &std::path::Path,
         log_file: &std::path::Path,
         downloads: Downloads,
+        save_downloads: SaveDownloads,
         permissions: Permissions,
         sound: AudioOutput,
         proxy: Option<Proxy>,
@@ -1135,6 +1254,7 @@ impl Engine {
             downloads,
             download_callbacks: Rc::new(RefCell::new(BTreeMap::new())),
             file_choosers: FileChoosers::default(),
+            save_downloads,
             devtools_mail: Rc::new(RefCell::new(DevToolsMail::default())),
             permissions: Rc::new(permissions),
             sound,
@@ -1179,6 +1299,7 @@ impl Engine {
             permissions: Rc::clone(&self.permissions),
             sound: self.sound.clone(),
             file_choosers: self.file_choosers.clone(),
+            save_downloads: self.save_downloads.clone(),
         };
         let window = WindowInfo {
             windowless_rendering_enabled: 1,
@@ -1321,6 +1442,25 @@ impl Engine {
         self.downloads.cancel_all();
     }
 
+    /// Whether downloads reach the client's download drive.
+    pub fn downloads_available(&self) -> bool {
+        self.downloads.available().is_ok()
+    }
+
+    /// Stops download `id`, which was going to the client's drives.
+    pub fn cancel_save_download(&self, id: u32) {
+        if let Some(callback) = self.download_callbacks.borrow_mut().remove(&id) {
+            callback.cancel();
+        }
+    }
+
+    /// Takes an identifier for a file panel request no page opened.
+    pub fn chooser_id(&self) -> u64 {
+        let id = self.file_choosers.next.get().wrapping_add(1);
+        self.file_choosers.next.set(id);
+        id
+    }
+
     pub fn print_to_pdf(&self, tab: i32, title: &str) -> anyhow::Result<()> {
         let entry = self.tabs.get(&tab).context("unknown browser tab")?;
         anyhow::ensure!(!entry.closing.get(), "browser tab is closing");
@@ -1342,13 +1482,13 @@ impl Engine {
         Ok(())
     }
 
-    /// Prints tab `tab` to a PDF at `path` for a job on the client printer `device`; [`Event::PrinterPdf`] reports
-    /// when the PDF is written.
+    /// Prints tab `tab` to a PDF at `path` for a job on the client printer `device`, or to save on the client's drives
+    /// when `None`; [`Event::PrinterPdf`] reports when the PDF is written.
     pub fn print_for_printer(
         &self,
         tab: i32,
         path: std::path::PathBuf,
-        device: u32,
+        device: Option<u32>,
         title: String,
     ) -> anyhow::Result<()> {
         let entry = self.tabs.get(&tab).context("unknown browser tab")?;
@@ -1381,6 +1521,7 @@ impl Engine {
             permissions: Rc::clone(&self.permissions),
             sound: self.sound.clone(),
             file_choosers: self.file_choosers.clone(),
+            save_downloads: self.save_downloads.clone(),
         }
     }
 

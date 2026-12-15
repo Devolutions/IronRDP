@@ -280,7 +280,7 @@ impl Input {
                 KeyResult::Unhandled => {}
             }
         }
-        if model.address_focused() {
+        if model.takes_text() {
             if self.typing() {
                 for &unit in down.text.as_slice().iter().filter(|&&unit| unit >= 0x20) {
                     model.text_utf16(unit);

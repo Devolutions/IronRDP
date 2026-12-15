@@ -1,17 +1,22 @@
-use ironrdp_browser::files::{Chooser, Drive, Entry, Pick, Request};
+use ironrdp_browser::files::{Chooser, Drive, Entry, Mode, Pick, Request};
 use ironrdp_browser::model::{Action, Key, KeyResult, Model, Modifiers};
 
 const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 800;
 
 fn chooser(tab: i32, multiple: bool) -> Chooser {
+    with_mode(tab, if multiple { Mode::OpenMultiple } else { Mode::Open })
+}
+
+fn with_mode(tab: i32, mode: Mode) -> Chooser {
     Chooser::new(
         Request {
             id: 1,
             tab,
-            multiple,
+            mode,
             title: String::new(),
             accept: Vec::new(),
+            name: "report.pdf".to_owned(),
         },
         "DESK",
         vec![
@@ -113,4 +118,40 @@ fn rows_and_keys_browse_pick_and_cancel() {
     // oracle: without the panel, arrows and space reach the page.
     assert_eq!(model.key(Key::Down, none), KeyResult::Unhandled);
     assert_eq!(model.key(Key::Character(' '), none), KeyResult::Unhandled);
+}
+
+#[test]
+fn a_save_panel_takes_typed_text_for_its_file_name() {
+    let mut model = Model::new(WIDTH, HEIGHT).unwrap();
+    model.open_chooser(with_mode(model.active_id(), Mode::Save)).unwrap();
+    let top = HEIGHT - (82 + 9 * 28);
+    let (x, y) = row_point(top, 0);
+    assert_eq!(
+        model.click(x, y),
+        Some(Action::Browse {
+            drive: 3,
+            path: Vec::new()
+        })
+    );
+    model.chooser_mut().unwrap().listed(Ok((Vec::new(), false)));
+    let none = Modifiers::default();
+    assert!(model.takes_text());
+    // oracle: letters go to the keyboard's text, which the panel then takes, rather than to the page.
+    assert_eq!(model.key(Key::Character('x'), none), KeyResult::Unhandled);
+    for unit in "-2".encode_utf16() {
+        assert!(model.text_utf16(unit));
+    }
+    assert_eq!(model.key(Key::Backspace, none), KeyResult::Consumed);
+    let name = |model: &Model| model.chooser().unwrap().view(10).name.unwrap();
+    assert_eq!(name(&model), "report.pdf-");
+    let KeyResult::Action(Action::Save { target }) = model.key(Key::Enter, none) else {
+        panic!("Enter saves");
+    };
+    assert_eq!(target.path, ["report.pdf-"]);
+    assert_eq!(target.location, "C");
+    // mutant: a panel that took text in other modes would swallow the address field's shortcuts too.
+    model.close_chooser().unwrap();
+    model.open_chooser(chooser(model.active_id(), false)).unwrap();
+    assert!(!model.takes_text());
+    assert!(!model.text_utf16(u16::from(b'a')));
 }
