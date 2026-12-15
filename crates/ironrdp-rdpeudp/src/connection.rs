@@ -418,6 +418,10 @@ pub struct RdpeudpConnection {
 
     /// Next `snCoded` for a version 1/2 Source Packet (MS-RDPEUDP 3.1.5.1.4).
     v1_next_coded: u32,
+    /// First Source Packet the peer has not confirmed via an AckOfAcks.
+    /// Retired, contiguous slots above this floor still belong in subsequent
+    /// ACK vectors, but their payloads and slot metadata can be freed.
+    v1_ack_floor: u64,
     /// Datagrams sent since the last `RDPUDP_ACK_OF_ACKVECTOR_HEADER` (MS-RDPEUDP 2.2.2.6).
     v1_since_ack_of_acks: u32,
     /// A Congestion Notification was seen; the next Source Packet must carry CWR (MS-RDPEUDP 3.1.1.8).
@@ -644,6 +648,7 @@ impl RdpeudpConnection {
             remote_timestamp_ref: 0,
             wire_buf: Vec::with_capacity(1400),
             v1_next_coded: 0,
+            v1_ack_floor: 0,
             v1_since_ack_of_acks: 0,
             v1_cwr_pending: false,
             v1_last_cn_reaction: None,
@@ -1434,6 +1439,7 @@ impl RdpeudpConnection {
         };
         if let WireFormat::V1 { .. } = params.wire {
             self.v1_next_coded = params.local_isn.wrapping_add(1);
+            self.v1_ack_floor = remote_initial_data_seq;
         }
 
         debug!(
@@ -2504,11 +2510,10 @@ impl RdpeudpConnection {
         };
         let reference = recv_window.highest_seq();
         let reset = seq::reconstruct_seq32(ack_of_acks.reset_seq_num, reference);
-        // `snResetSeqNum` is a Source sequence number the peer has seen us
-        // acknowledge, so it cannot run ahead of what we have received. One
-        // that does would push the window base into the future and leave every
-        // later Source Packet below it; drop it instead.
-        if reset > reference {
+        // A reset must not skip an unresolved gap, even when we already
+        // buffered later packets. Doing so would reject the missing packet
+        // on arrival and strand the entire reliable stream.
+        if reset >= recv_window.next_channel_seq() {
             debug!(
                 reset_seq = reset,
                 highest_seq = reference,
@@ -2517,7 +2522,8 @@ impl RdpeudpConnection {
             return;
         }
         trace!(reset_seq = reset, "Received v1 AckOfAcks");
-        recv_window.advance_base(reset.saturating_add(1));
+        self.v1_ack_floor = self.v1_ack_floor.max(reset.saturating_add(1));
+        recv_window.advance_base(self.v1_ack_floor);
     }
 
     /// MS-RDPEUDP 3.1.5.3.3: accept in-window Source Packets, deliver in order,
@@ -2531,15 +2537,18 @@ impl RdpeudpConnection {
         let source_seq = seq::reconstruct_seq32(data.header.sn_source_start, reference);
         trace!(source_seq, len = data.payload.len(), "Received v1 data packet");
 
-        if !recv_window.receive(source_seq, source_seq, data.payload) {
+        if recv_window.receive(source_seq, source_seq, data.payload) {
+            self.v1_stats.data_in += 1;
+            for chunk in recv_window.drain_ordered() {
+                self.pending_events.push_back(Event::DataReceived(chunk));
+            }
+        } else if source_seq > reference || source_seq < self.v1_ack_floor {
+            // Outside the receive window or already confirmed by the peer.
             return;
         }
-        self.v1_stats.data_in += 1;
 
-        for chunk in recv_window.drain_ordered() {
-            self.pending_events.push_back(Event::DataReceived(chunk));
-        }
-
+        // Our last ACK may have been lost. Answer a retransmission even
+        // when we already delivered the payload.
         self.ack_pending = true;
         self.arm_ack_delay(now);
     }
@@ -2551,8 +2560,19 @@ impl RdpeudpConnection {
         let params = self.params.as_ref()?;
         let recv_window = self.recv_window.as_ref()?;
 
+        // MS-RDPEUDP 3.1.1.4: ACKs are cumulative. The active window only
+        // retains slots back to the first unresolved gap. Include the prefix
+        // below it until the sender confirms it, without pinning those slots.
+        // The element limit below bounds the work even without an AckOfAcks.
+        let mut prefix = recv_window.base_seq().saturating_sub(self.v1_ack_floor);
+        let mut runs = recv_window.ack_vector();
+        if let Some((true, count)) = runs.first_mut() {
+            *count += prefix;
+            prefix = 0;
+        }
+
         let mut elements: Vec<V1AckVectorElement> = Vec::new();
-        'runs: for (received, count) in recv_window.ack_vector().into_iter().rev() {
+        'runs: for (received, count) in runs.into_iter().rev().chain([(true, prefix)]) {
             let mut remaining = count;
             while remaining > 0 {
                 if elements.len() >= V1_ACK_VECTOR_MAX_ELEMENTS {
@@ -2606,6 +2626,7 @@ impl RdpeudpConnection {
         let cumulative = send_window
             .pending_entries()
             .map(|entry| entry.channel_seq)
+            .chain(self.reliability.lowest_pending())
             .min()
             .unwrap_or_else(|| send_window.next_channel_seq())
             .saturating_sub(1);
@@ -2919,6 +2940,19 @@ mod v1_tests {
 
     const LOCAL_ISN: u32 = 5000;
     const REMOTE_ISN: u32 = 1000;
+
+    // oracle: MS-RDPEUDP 2.2.2.6. A packet scheduled for retransmission
+    // has left the send window, but has not been acknowledged.
+    #[test]
+    fn ack_of_acks_does_not_retire_a_queued_retransmission() {
+        let mut conn = established(2);
+        conn.send(b"hello".to_vec()).unwrap();
+        let _ = conn.poll_transmit(at(30)).unwrap();
+        conn.handle_timeout(at(1_030));
+        assert!(conn.reliability.has_pending());
+        conn.v1_since_ack_of_acks = V1_ACK_OF_ACKS_INTERVAL - 1;
+        assert_eq!(conn.take_v1_ack_of_acks().unwrap().reset_seq_num, LOCAL_ISN);
+    }
 
     fn config() -> ConnectionConfig {
         ConnectionConfig {

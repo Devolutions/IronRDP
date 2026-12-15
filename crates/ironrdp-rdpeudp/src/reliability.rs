@@ -79,6 +79,11 @@ impl ReliabilityController {
         !self.queue.is_empty()
     }
 
+    /// First Source number still waiting for retransmission.
+    pub(crate) fn lowest_pending(&self) -> Option<u64> {
+        self.queue.iter().map(|entry| entry.channel_seq).min()
+    }
+
     /// Number of entries in the queue.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
