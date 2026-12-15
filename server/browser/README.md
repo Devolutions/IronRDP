@@ -47,7 +47,7 @@ A candidate has not been through the release's native checks, so pin `cef-distro
 `v156.0.31` predates this format and publishes a ready `CEF_PATH` (`cef-156.0.31-<target>.tar.gz`), which the script extracts as is.
 The packager copies only regular files, so the distribution framework must not use symlinked `Versions` directories.
 
-The **CEF browser** workflow (`.github/workflows/cef-browser.yml`) builds the Windows x64 bundle against the pinned release and runs the browser suites with `server/browser/testing/run-suites.ps1`; dispatch it with another `release` to check a new cef-distro release before moving `cef-distro.json` to it.
+The **CEF browser** workflow (`.github/workflows/cef-browser.yml`) builds the Windows x64 bundle against the pinned release and runs the browser suites with `server/browser/testing/run-suites.ps1`; dispatch it with another `release` to check a new cef-distro release before moving `cef-distro.json` to it, or with a cef-distro build `run` to check that run's unpublished windows-x64 candidate.
 cef-distro does not run these suites itself.
 Every suite passes on Windows x64 and on Linux x64 (Ubuntu 24.04 under WSL); macOS ARM64 was validated by hand.
 
