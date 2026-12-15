@@ -906,18 +906,24 @@ impl Compositor {
         }
         self.snapshot_committed();
         let mut frame = core::mem::take(&mut self.frame);
-        // RemoteApp has an independent drain. Desktop regions, including
-        // scaled ones, remain in paint order until a consumer needs them.
-        frame.retain(|dirty| {
-            let window = self.surfaces.get(&dirty.surface_id).and_then(|s| s.window);
-            if let Some(window) = window {
-                self.release(size_of::<DirtyRegion>());
-                self.materialize_window(dirty, window);
-                false
-            } else {
-                true
-            }
-        });
+        // RemoteApp has a separate drain. All window descriptors retire
+        // together, so even the first snapshot can use their combined space.
+        // Keep desktop descriptors charged and in their original paint order.
+        let windows = frame
+            .iter()
+            .filter(|dirty| self.surfaces.get(&dirty.surface_id).is_some_and(|s| s.window.is_some()))
+            .count();
+        if windows != 0 {
+            self.release(windows * size_of::<DirtyRegion>());
+            frame.retain(|dirty| {
+                if let Some(window) = self.surfaces.get(&dirty.surface_id).and_then(|s| s.window) {
+                    self.materialize_window(dirty, window);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
 
         // A subsequent cache insert or codec reservation cannot spend space
         // the owned drain would have had at EndFrame. Larger regions that
@@ -2596,6 +2602,57 @@ mod tests {
         let windows = c.drain_window_updates();
         assert_eq!(windows.len(), 1);
         assert_eq!(windows[0].window_id, 42);
+    }
+
+    // oracle: mutant releasing only one descriptor before each window snapshot.
+    #[test]
+    fn retiring_window_descriptors_can_pay_for_the_first_snapshot() {
+        let mut c = Compositor::default();
+        c.create_surface(1, 8, 9, PixelFormat::XRgb);
+        c.map_surface_to_window(1, 7, (8, 9), (8, 9));
+        c.end_frame();
+        drop(c.drain_window_updates());
+
+        c.record_dirty(1, 0, 0, 8, 8);
+        for index in 0..63 {
+            c.record_dirty(1, (index % 2) * 7, 8, 1, 1);
+        }
+        assert_eq!(c.frame.len(), 64);
+        // Together the retiring descriptors cover 256 + 63 * 4 bytes.
+        assert!(c.reserve_for_surface(1, MAX_COMPOSITOR_BYTES - c.allocated_bytes));
+        let resident = MAX_COMPOSITOR_BYTES - 64 * size_of::<DirtyRegion>();
+        c.end_frame();
+        let windows = c.drain_window_updates();
+        assert_eq!(windows.len(), 64);
+        assert_eq!(windows[0].data.len(), 256);
+        assert_eq!(c.allocated_bytes, resident);
+    }
+
+    // oracle: mutant using the whole memory budget for each scaled view or
+    // returning an earlier snapshot's charge before computing available space.
+    #[test]
+    fn scaled_views_share_the_allocation_budget_with_live_snapshots() {
+        let mut c = Compositor::default();
+        c.reset(6, 4);
+        c.create_surface(1, 3, 2, PixelFormat::XRgb);
+        c.map_surface_scaled(1, 0, 0, 6, 4);
+        c.end_frame();
+        c.snapshot_committed();
+        // Leave exactly one scaled column (2 x 4 pixels) alongside the
+        // full 6 x 4 snapshot. Both dirty descriptors fit in that space.
+        assert!(c.reserve_for_surface(1, MAX_COMPOSITOR_BYTES - c.allocated_bytes - 32));
+        c.record_dirty(1, 0, 0, 1, 2);
+        c.record_dirty(1, 2, 0, 1, 2);
+        assert_eq!(c.frame.len(), 2);
+        c.end_frame();
+        {
+            let views: Vec<_> = c.drain_output_views().collect();
+            assert_eq!(views.len(), 2);
+            assert_eq!(views[0].region, rect(0, 0, 6, 4));
+            assert_eq!(views[1].region, rect(0, 0, 2, 4));
+            assert_eq!(views[0].data.len() + views[1].data.len(), 96 + 32);
+        }
+        assert_eq!(c.allocated_bytes, MAX_COMPOSITOR_BYTES - 96 - 32);
     }
 
     // oracle: mutant failing to debit the earlier snapshot or each overlapping view.
