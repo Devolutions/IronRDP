@@ -42,6 +42,8 @@ export CEF_PATH="$(pwsh server/browser/fetch-cef.ps1)"
 
 A stock CEF distribution has the same file name as a patched one, so the script caches by release and checksum; never reuse a `CEF_PATH` across releases by name.
 A cef-rs revision older than the release's CEF version rejects the directory and silently falls back to stock CEF, so move the cef-rs pin and `cef-distro.json` together.
+To try patches before they are released, build them in cef-distro without publishing and pass the build's run ID instead: `fetch-cef.ps1 -RunId <run>` downloads that run's `candidate-<target>` with the GitHub CLI, checks it against its own manifest and `SHA256SUMS`, and imports it under `dependencies/cef/run-<run>`.
+A candidate has not been through the release's native checks, so pin `cef-distro.json` only to a published release.
 `v156.0.31` predates this format and publishes a ready `CEF_PATH` (`cef-156.0.31-<target>.tar.gz`), which the script extracts as is.
 The packager copies only regular files, so the distribution framework must not use symlinked `Versions` directories.
 

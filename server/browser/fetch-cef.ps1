@@ -14,8 +14,14 @@
 # CEF_PATH (cef-156.0.31-<target>.tar.gz, the manifest's package), which is
 # extracted as is.
 #
+# With -RunId, it imports instead the candidate a cef-distro build run uploaded
+# for the target (candidate-<target>), such as a build of a branch whose
+# patches are not released yet, which needs the GitHub CLI. A candidate carries
+# CEF's distribution under CEF's name with its own manifest.json and
+# SHA256SUMS, and has not been through the release's native checks.
+#
 # A stock CEF distribution has the same name as a patched one, so the result is
-# cached by release, target and checksum, never by file name.
+# cached by release (or run), target and checksum, never by file name.
 #
 # Prints the CEF_PATH directory; on GitHub Actions it also sets CEF_PATH for
 # later steps.
@@ -29,13 +35,19 @@ param(
     [string]$Directory,
     # A directory holding the release's files instead of downloading them,
     # such as a release dry run's assets.
-    [string]$Source
+    [string]$Source,
+    # A cef-distro build run whose candidate to import instead of a release.
+    [string]$RunId
 )
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $crate = $PSScriptRoot
 $config = Get-Content -Raw -LiteralPath (Join-Path $crate 'cef-distro.json') | ConvertFrom-Json
+if ($RunId) {
+    if ($Release -or $Source) { throw '-RunId cannot be combined with -Release or -Source' }
+    if ($RunId -cnotmatch '^[0-9]{1,20}$') { throw "Not a build run ID: $RunId" }
+}
 if (-not $Release) { $Release = $config.release }
 if (-not $Directory) { $Directory = Join-Path $crate 'dependencies' 'cef' }
 if (-not $Target) {
@@ -51,16 +63,44 @@ $rustTargets = @{
     'macos-x64' = 'x86_64-apple-darwin'; 'macos-arm64' = 'aarch64-apple-darwin'
 }
 if (-not $rustTargets.ContainsKey($Target)) { throw "Unsupported target: $Target" }
-if ($Release -cnotmatch '^v[0-9][0-9A-Za-z.+-]*$') { throw "Not a cef-distro release tag: $Release" }
+if ($RunId) {
+    # The cache directory names the run in place of a release.
+    $Release = "run-$RunId"
+} elseif ($Release -cnotmatch '^v[0-9][0-9A-Za-z.+-]*$') {
+    throw "Not a cef-distro release tag: $Release"
+}
 
 New-Item -ItemType Directory -Force -Path $Directory | Out-Null
 $Directory = (Resolve-Path -LiteralPath $Directory).ProviderPath
+
+# A run's candidate never changes, so one imported before is used without
+# downloading it again.
+if ($RunId) {
+    $imported = @(Get-ChildItem -LiteralPath (Join-Path $Directory $Release) -Directory -Filter "$Target-*" -ErrorAction SilentlyContinue |
+        Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'complete') })
+    if ($imported.Count -eq 1) {
+        Write-Host "Using the candidate imported from run $RunId"
+        $cefPath = Join-Path $imported[0].FullName 'cef'
+        if ($env:GITHUB_ENV) { Add-Content -LiteralPath $env:GITHUB_ENV -Value "CEF_PATH=$cefPath" }
+        return $cefPath
+    }
+}
 $work = Join-Path $Directory "download-$([guid]::NewGuid())"
 New-Item -ItemType Directory -Path $work | Out-Null
 
 function Get-ReleaseFile([string]$Name) {
     $path = Join-Path $work $Name
-    if ($Source) {
+    if ($RunId) {
+        $candidate = Join-Path $work 'candidate'
+        if (-not (Test-Path -LiteralPath $candidate)) {
+            Write-Host "Downloading candidate-$Target from run $RunId"
+            & gh run download $RunId -R $config.repository -n "candidate-$Target" -D $candidate | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "Cannot download candidate-$Target from run $RunId" }
+        }
+        # A candidate's manifest is the one for its own target.
+        $file = if ($Name -ceq "manifest-$Target.json") { 'manifest.json' } else { $Name }
+        Move-Item -LiteralPath (Join-Path $candidate $file) -Destination $path
+    } elseif ($Source) {
         Copy-Item -LiteralPath (Join-Path $Source $Name) -Destination $path
     } else {
         $url = "https://github.com/$($config.repository)/releases/download/$Release/$([uri]::EscapeDataString($Name))"
@@ -78,6 +118,9 @@ try {
     }
     $manifestPath = Get-ReleaseFile "manifest-$Target.json"
     $manifest = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json
+    if ($RunId -and "$($manifest.platform)-$($manifest.architecture)" -cne $Target) {
+        throw "The candidate of run $RunId is for $($manifest.platform)-$($manifest.architecture), not $Target"
+    }
     if ($sums.ContainsKey("manifest-$Target.json") -and $sums["manifest-$Target.json"] -cne (Get-Sha256 $manifestPath)) {
         throw "manifest-$Target.json does not match SHA256SUMS"
     }
@@ -92,7 +135,7 @@ try {
     if (Test-Path -LiteralPath (Join-Path $destination 'complete')) {
         Write-Host "Using cached $file from $Release"
     } else {
-        Write-Host "Downloading $file from $Release"
+        Write-Host ($RunId ? "Importing $file from run $RunId" : "Downloading $file from $Release")
         $archive = Get-ReleaseFile $file
         if ((Get-Sha256 $archive) -cne $sha256) { throw "$file does not match its manifest" }
         if (Test-Path -LiteralPath $destination) { Remove-Item -LiteralPath $destination -Recurse -Force }
@@ -104,11 +147,12 @@ try {
             $root = $file.Substring(0, $file.Length - '.tar.gz'.Length)
             Move-Item -LiteralPath (Join-Path $staging $root) -Destination (Join-Path $staging 'cef')
         } else {
-            if ($manifest.distrib_archive) {
+            # A candidate's archive already has CEF's name, but gzip.
+            $distrib = if ($manifest.distrib_archive) { $manifest.distrib_archive } elseif ($RunId) { $file }
+            if ($distrib) {
                 # export-cef-dir reads only bzip2 and takes the extracted
                 # directory's name, and the CEF version cef-rs checks, from the
                 # archive's name: recompress the archive under CEF's name.
-                $distrib = $manifest.distrib_archive
                 if ($distrib -cnotmatch '^cef_binary_[A-Za-z0-9._+-]+_minimal\.tar\.gz$') { throw "Invalid distrib_archive in manifest-$Target.json" }
                 $root = $distrib.Substring(0, $distrib.Length - '.tar.gz'.Length)
                 # tar detects gzip or xz itself.
