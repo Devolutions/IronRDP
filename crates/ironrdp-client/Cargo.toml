@@ -48,7 +48,9 @@ sound = [
 clipboard = ["dep:ironrdp-cliprdr", "dep:ironrdp-cliprdr-native"]
 rdpdr = ["dep:ironrdp-rdpdr", "dep:ironrdp-rdpsnd"]
 smartcard = ["rdpdr", "ironrdp-mstsgu?/smartcard"]
-gateway = ["dep:ironrdp-mstsgu"]
+gateway = ["dep:ironrdp-mstsgu", "dep:ironrdp-rdpnano"]
+# RDP over the UDP side of a Nano TCP/UDP channel bridge, opted into with `.rdp` properties.
+nano = ["dep:ironrdp-rdpnano-tokio"]
 remote-guard = ["ironrdp-connector/remote-guard", "ironrdp-tokio/remote-guard"]
 qoi = ["ironrdp-connector/qoi", "ironrdp-session/qoi"]
 qoiz = ["qoiz-zstd"]
@@ -113,6 +115,9 @@ udp = [
     "dep:ironrdp-rdpeudp-tokio",
     "ironrdp-rdpeudp-tokio/rustls-aws-lc-rs",
 ]
+# MS-RDPEMT tunnel over the AVD Nano side transport (ICE) beside a gateway connection, opted into with the
+# `ironrdp_nano_side_transport:i:1` property.
+nano-side = ["nano", "udp", "gateway", "dep:rand", "ironrdp-rdpeudp-tokio/ice"]
 entra-auth = [
     "dep:base64",
     "dep:picky",
@@ -157,6 +162,8 @@ all = [
     "camera",
     "video",
     "udp",
+    "nano",
+    "nano-side",
     "usb",
     "pnp",
     "audio-endpoints",
@@ -216,6 +223,8 @@ ironrdp-rdptwain = { path = "../ironrdp-rdptwain", version = "0.1.0", optional =
 ironrdp-rdpsnd-native = { path = "../ironrdp-rdpsnd-native", version = "0.9", optional = true } # public
 ironrdp-cliprdr-native = { path = "../ironrdp-cliprdr-native", version = "0.9", optional = true }
 ironrdp-mstsgu = { path = "../ironrdp-mstsgu", version = "0.1.1", optional = true } # public
+ironrdp-rdpnano = { path = "../ironrdp-rdpnano", version = "0.1.0", optional = true }
+ironrdp-rdpnano-tokio = { path = "../ironrdp-rdpnano-tokio", version = "0.1.0", optional = true }
 ironrdp-dvc-pipe-proxy = { path = "../ironrdp-dvc-pipe-proxy", version = "0.7", optional = true }
 ironrdp-rdpeusb-native = { path = "../ironrdp-rdpeusb-native", version = "0.1", optional = true } # public
 ironrdp-rdptwain-native = { path = "../ironrdp-rdptwain-native", version = "0.1.0", optional = true } # public

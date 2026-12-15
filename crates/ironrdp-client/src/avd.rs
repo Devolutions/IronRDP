@@ -956,12 +956,16 @@ async fn orchestrate_and_prepare(config: &Config, gw: &GatewayConfig) -> anyhow:
         .build()
         .context("create AVD orchestration HTTPS client")?;
 
-    let req_body = serde_json::to_vec(&AvdOrchestrationRequest {
-        application: remote_app,
-        load_balance_info,
-        sso_logon_token,
-        protocol_config: PROTOCOL_CONFIG_JSON,
-    })?;
+    let nano = crate::avd_nano::NanoNegotiation::from_properties(ps);
+    let orchestration_body = |protocol_config: &str| {
+        serde_json::to_vec(&AvdOrchestrationRequest {
+            application: remote_app,
+            load_balance_info,
+            sso_logon_token,
+            protocol_config,
+        })
+    };
+    let req_body = orchestration_body(&nano.protocol_config(PROTOCOL_CONFIG_JSON))?;
 
     let build_post = |token: Option<&str>| {
         let mut req = http
@@ -1086,10 +1090,24 @@ async fn orchestrate_and_prepare(config: &Config, gw: &GatewayConfig) -> anyhow:
         .await
         .context("send authenticated AVD orchestration request")?;
     let status = auth_resp.status();
-    let body_bytes = auth_resp
+    let mut body_bytes = auth_resp
         .bytes()
         .await
         .context("read AVD orchestration response body")?;
+    // UNTESTED: no test serves an orchestration endpoint, so the repeated request is not exercised.
+    if status.is_success() && nano.requires_fallback(&body_bytes) {
+        warn!("AVD orchestration selected the Nano transport stack; repeating it without the Nano capability");
+        body_bytes = build_post(Some(&gw_token))
+            .body(orchestration_body(PROTOCOL_CONFIG_JSON)?)
+            .send()
+            .await
+            .context("send fallback AVD orchestration request")?
+            .error_for_status()
+            .context("fallback AVD orchestration request")?
+            .bytes()
+            .await
+            .context("read fallback AVD orchestration response body")?;
+    }
     ensure!(
         status.is_success(),
         "AVD orchestration returned HTTP {status}: {}",

@@ -28,6 +28,11 @@ rto = "rto"
 RTO = "RTO"
 # Windows PostScript printer driver name.
 Imagesetter = "Imagesetter"
+# Windows App trace strings quoted verbatim in the Nano protocol notes.
+INITITATE = "INITITATE"
+Transfering = "Transfering"
+# Microsoft's spelling in the session host symbol `WDSendDisconectProviderRequest`.
+Disconect = "Disconect"
 # Windows Plug and Play field names use this abbreviation.
 Pn = "Pn"
 # "writeable" is an accepted alternate spelling of "writable".

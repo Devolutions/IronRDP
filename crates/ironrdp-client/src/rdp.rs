@@ -3266,6 +3266,8 @@ fn build_connector(
     // Clone the connector config so we can apply runtime overrides before handing it to the connector.
     let mut connector_config = config.connector.clone();
     connector_config.audio_playback_mode = Some(audio_playback_mode);
+    #[cfg(feature = "nano-side")]
+    let enable_udp = enable_udp || crate::avd_nano_side::enabled(&config.properties);
     #[cfg(feature = "udp")]
     {
         connector_config.multitransport_flags = reliable_udp_multitransport_flags(enable_udp);
@@ -3338,6 +3340,11 @@ fn build_connector(
             ));
         }
     };
+
+    #[cfg(feature = "nano-side")]
+    if crate::avd_nano_side::enabled(&config.properties) {
+        connector = connector.with_static_channel(crate::avd_nano_side::ConnectionControlChannel);
+    }
 
     if config.restricted_admin {
         connector = connector.with_restricted_admin()?;
@@ -3611,6 +3618,11 @@ pub(crate) struct UdpTunnel {
     bootstrap: Option<UdpBootstrapConfig>,
     #[cfg(feature = "udp")]
     attempted_protocols: Vec<ironrdp_pdu::rdp::multitransport::RequestedProtocol>,
+    #[cfg(feature = "nano-side")]
+    side_tunnel: Option<(
+        crate::avd_nano_side::SideTunnelRequest,
+        crate::avd_nano_side::SideTunnelSettings,
+    )>,
 }
 
 #[cfg(feature = "udp")]
@@ -3627,6 +3639,11 @@ struct UdpBootstrapConfig {
 struct UdpBootstrapState {
     transport: Option<ironrdp_rdpeudp_tokio::UdpTransport>,
     attempted_protocols: Vec<ironrdp_pdu::rdp::multitransport::RequestedProtocol>,
+    #[cfg(feature = "nano-side")]
+    side_tunnel: Option<(
+        crate::avd_nano_side::SideTunnelRequest,
+        crate::avd_nano_side::SideTunnelSettings,
+    )>,
 }
 
 #[cfg(feature = "udp")]
@@ -3703,6 +3720,26 @@ async fn connect_direct(
     rdpdr_factory: RdpdrFactoryRef<'_>,
     auto_reconnect_cookie: Option<&ServerAutoReconnect>,
 ) -> ConnectorResult<ConnectOutput> {
+    #[cfg(feature = "nano")]
+    if let Some((stream, client_addr)) = crate::nano_bridge::open(config).await {
+        let connector = build_connector(
+            config,
+            client_addr,
+            (input_sender, output_event_sender),
+            cliprdr_factory,
+            rdpdr_factory,
+            RdpdrDevicePolicy::ALLOW_ALL,
+            true,
+            false,
+            auto_reconnect_cookie,
+        )?;
+        let framed = ironrdp_tokio::TokioFramed::new(stream);
+        match Box::pin(security_upgrade_and_finalize(framed, connector, config, None)).await {
+            Ok(output) => return Ok(output),
+            Err(error) => warn!(%error, "RDP connection over the Nano bridge failed; continuing over TCP"),
+        }
+    }
+
     let stream = tcp_connect_destination(config).await?;
     #[cfg(feature = "vmconnect")]
     let pcb_deadline = tokio::time::Instant::now() + ironrdp_vmconnect::PCB_TRANSMIT_DEADLINE;
@@ -4433,19 +4470,39 @@ where
         .to_owned();
 
     #[cfg(feature = "udp")]
-    if let Some(udp_peer) = udp_peer {
+    let udp_tls = ironrdp_rdpeudp_tokio::UdpTlsConfig {
+        certificate_validation: config.certificate_validation,
+        certificate_validation_callback: callback,
+        certificate_validation_endpoint: config.destination.to_string(),
+    };
+    #[cfg(feature = "nano-side")]
+    let side_tunnel_settings = if crate::avd_nano_side::enabled(&config.properties) {
+        use x509_cert::der::Encode as _;
+
+        Some(crate::avd_nano_side::SideTunnelSettings {
+            server_name: config.destination.name().to_owned(),
+            tls: udp_tls.clone(),
+            main_server_certificate: tls_cert
+                .to_der()
+                .map_err(|e| ironrdp_connector::custom_err!("server certificate encoding", e))?,
+        })
+    } else {
+        None
+    };
+    #[cfg(feature = "nano-side")]
+    let multitransport = udp_peer.is_some() || side_tunnel_settings.is_some();
+    #[cfg(all(feature = "udp", not(feature = "nano-side")))]
+    let multitransport = udp_peer.is_some();
+    #[cfg(feature = "udp")]
+    if multitransport {
         let mut udp_state = UdpBootstrapState::default();
-        let udp_config = UdpBootstrapConfig {
+        let udp_config = udp_peer.map(|udp_peer| UdpBootstrapConfig {
             peer: udp_peer,
             server_name: config.destination.name().to_owned(),
             offer_version: config.udp_offer_version,
-            tls: ironrdp_rdpeudp_tokio::UdpTlsConfig {
-                certificate_validation: config.certificate_validation,
-                certificate_validation_callback: callback,
-                certificate_validation_endpoint: config.destination.to_string(),
-            },
-        };
-        let connection_result = ironrdp_tokio::connect_finalize_with_multitransport(
+            tls: udp_tls,
+        });
+        let connection_result = ironrdp_tokio::connect_finalize_with_multitransport_data(
             upgraded,
             connector,
             &mut upgraded_framed,
@@ -4453,13 +4510,39 @@ where
             (&config.destination).into(),
             server_public_key,
             config.kerberos_config.clone(),
-            async |request: ironrdp_pdu::rdp::multitransport::MultitransportRequestPdu, soft_sync: bool| {
+            async |request: ironrdp_pdu::rdp::multitransport::MultitransportRequestPdu,
+                   request_data: Vec<u8>,
+                   soft_sync: bool| {
+                // Only the side tunnel reads the request's raw body.
+                #[cfg(not(feature = "nano-side"))]
+                drop(request_data);
                 if udp_state.attempted_protocols.contains(&request.requested_protocol) {
                     return Ok(ironrdp_connector::MultitransportResult::Failure(
                         MultitransportResponsePdu::E_ABORT,
                     ));
                 }
                 udp_state.attempted_protocols.push(request.requested_protocol);
+
+                #[cfg(feature = "nano-side")]
+                if let Some(settings) = &side_tunnel_settings
+                    && soft_sync
+                    && let Some(side_request) =
+                        crate::avd_nano_side::SideTunnelRequest::from_request_data(&request_data)
+                {
+                    // The host only marks the tunnel ready for Soft-Sync on S_OK; the tunnel is set up during the
+                    // session, once the client's ICE description can go over CONCTRL.
+                    info!(
+                        request_id = request.request_id,
+                        "Multitransport request carries an ICE description"
+                    );
+                    udp_state.side_tunnel = Some((side_request, settings.clone()));
+                    return Ok(ironrdp_connector::MultitransportResult::Success);
+                }
+                let Some(udp_config) = udp_config.clone() else {
+                    return Ok(ironrdp_connector::MultitransportResult::Failure(
+                        MultitransportResponsePdu::E_ABORT,
+                    ));
+                };
 
                 if !soft_sync {
                     warn!(
@@ -4489,8 +4572,10 @@ where
         .await?;
         let udp_tunnel = UdpTunnel {
             transport: udp_state.transport,
-            bootstrap: Some(udp_config),
+            bootstrap: udp_config,
             attempted_protocols: udp_state.attempted_protocols,
+            #[cfg(feature = "nano-side")]
+            side_tunnel: udp_state.side_tunnel,
         };
         return Ok((connection_result, upgraded_framed, udp_tunnel));
     }
@@ -5342,6 +5427,8 @@ async fn active_session(
         active_stage.enable_reliable_udp_dvc_tunnel()?;
         trace!("Reliable UDP tunnel established; awaiting DVC Soft-Sync");
     }
+    #[cfg(feature = "nano-side")]
+    let mut side_tunnel = crate::avd_nano_side::SideTunnelTask::start(udp_tunnel.side_tunnel.take());
     active_stage.set_window_support_level(window_support_level);
     active_stage.set_drawing_orders(drawing_orders_config(drawing_orders_color_depth));
     set_rail_support_level(&mut active_stage, rail_support_level);
@@ -5439,6 +5526,16 @@ async fn active_session(
             rdpdr_deferred_interval.tick().await;
             #[cfg(not(feature = "rdpdr"))]
             core::future::pending::<()>().await;
+        };
+        let side_tunnel_event = async {
+            #[cfg(feature = "nano-side")]
+            {
+                side_tunnel.next_event().await
+            }
+            #[cfg(not(feature = "nano-side"))]
+            {
+                core::future::pending::<core::convert::Infallible>().await
+            }
         };
         let buffered_udp_iteration = if initial_outputs.is_none() && active_stage.reliable_udp_dvc_tunnel_in_use() {
             match pending_udp_payload.take() {
@@ -6093,6 +6190,18 @@ async fn active_session(
                 #[cfg(not(feature = "clipboard"))]
                 let outgoing = None;
                 ActiveSessionIteration::channel(outgoing)
+                }
+                event = side_tunnel_event => {
+                    #[cfg(feature = "nano-side")]
+                    {
+                        ActiveSessionIteration::outputs(crate::avd_nano_side::apply_event(
+                            event,
+                            &mut active_stage,
+                            &mut udp_tunnel.transport,
+                        )?)
+                    }
+                    #[cfg(not(feature = "nano-side"))]
+                    match event {}
                 }
                 _ = rdpdr_deferred => {
                     #[cfg(feature = "rdpdr")]

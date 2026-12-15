@@ -479,6 +479,15 @@ The driver passes in what the protocol needs to know about them, such as when a 
 
 Terminal Services Gateway Server Protocol implementation.
 
+#### [`crates/ironrdp-rdpnano`](./crates/ironrdp-rdpnano)
+
+Codecs and connection state machine for the Nano transport stack that Azure Virtual Desktop can select during orchestration, following the Windows App client because no Microsoft Open Specification documents it.
+The crate performs no I/O.
+
+#### [`crates/ironrdp-rdpnano-tokio`](./crates/ironrdp-rdpnano-tokio)
+
+Tokio UDP driver for the `ironrdp-rdpnano` connection state machine.
+
 #### [`crates/ironrdp-glutin-renderer`](./crates/ironrdp-glutin-renderer) (no maintainer)
 
 `glutin` primitives for OpenGL rendering.

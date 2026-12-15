@@ -2270,3 +2270,122 @@ pub fn remdesk_decode(data: &[u8]) {
         }
     }
 }
+
+/// Decodes hostile bytes as each Nano transport wire structure, and re-decodes what the encoder writes back.
+///
+/// A structure the decoder accepts must encode again into bytes it accepts and that read back the same.
+pub fn rdpnano_pdu_round_trip(data: &[u8]) {
+    use ironrdp_rdpnano::{
+        bridge, conctrl, fec, fin, handshake, keepalive, mux, prober, rate_init, rtp, sequencer, signaling, smiles,
+        stream_header, urcp,
+    };
+
+    macro_rules! round_trip {
+        ($payload:expr, $ty:ty) => {{
+            if let Ok(pdu) = ironrdp_core::decode::<$ty>($payload) {
+                let encoded = ironrdp_core::encode_vec(&pdu)
+                    .unwrap_or_else(|e| panic!("{}: decoded value failed to encode: {e}", stringify!($ty)));
+                let again = ironrdp_core::decode::<$ty>(&encoded)
+                    .unwrap_or_else(|e| panic!("{}: encoded bytes failed to decode: {e}", stringify!($ty)));
+                assert_eq!(pdu, again, "{}: round trip changed the value", stringify!($ty));
+            }
+        }};
+    }
+
+    let Some((selector, payload)) = data.split_first() else {
+        return;
+    };
+
+    match selector % 28 {
+        0 => round_trip!(payload, bridge::SharedPortClose),
+        1 => round_trip!(payload, conctrl::CapsAdvertisePdu),
+        2 => round_trip!(payload, conctrl::CapsConfirmPdu),
+        3 => round_trip!(payload, conctrl::ChannelTransferRequestPdu),
+        4 => round_trip!(payload, conctrl::ChannelTransferResponsePdu),
+        5 => round_trip!(payload, conctrl::ConnectionControlCaps),
+        6 => round_trip!(payload, conctrl::MultitransportInitiate),
+        7 => round_trip!(payload, conctrl::MultitransportInitiatePdu),
+        8 => round_trip!(payload, conctrl::MultitransportResponsePdu),
+        9 => round_trip!(payload, fec::FecSymbolHeader),
+        10 => round_trip!(payload, fin::FinPdu),
+        11 => round_trip!(payload, handshake::ConnectionHandshakePdu),
+        12 => round_trip!(payload, keepalive::KeepAlivePdu),
+        13 => round_trip!(payload, mux::MuxControlPdu),
+        14 => round_trip!(payload, prober::ProberPdu),
+        15 => round_trip!(payload, rate_init::RateControlInitPdu),
+        16 => round_trip!(payload, rtp::RtpPacket<'_>),
+        17 => round_trip!(payload, sequencer::SequencerHeader),
+        18 => round_trip!(payload, signaling::IceInfoPdu),
+        19 => round_trip!(payload, signaling::ListenerOpenRequest),
+        20 => round_trip!(payload, signaling::RendezvousOpen),
+        21 => round_trip!(payload, signaling::SideTransportConfigPdu),
+        22 => round_trip!(payload, smiles::SmilesHeader),
+        23 => round_trip!(payload, stream_header::StreamIntegrityHeader),
+        24 => round_trip!(payload, urcp::FecAck),
+        25 => round_trip!(payload, urcp::UrcpAck),
+        26 => round_trip!(payload, urcp::UrcpPacket),
+        _ => {
+            let mut packet = payload.to_vec();
+            let _ = ironrdp_rdpnano::raw_udp::decode_packet(&mut packet);
+        }
+    }
+}
+
+/// Feeds hostile datagrams to the Nano connection, the side transport connection and the side stream reader, which
+/// must neither panic nor stop answering.
+pub fn rdpnano_connection(data: &[u8]) {
+    use arbitrary::{Arbitrary as _, Unstructured};
+    use ironrdp_rdpnano::connection::{ConnectionConfig, NanoConnection, Role};
+    use ironrdp_rdpnano::side_connection::{SideTransportConfig, SideTransportConnection};
+    use ironrdp_rdpnano::side_stream::SideStreamReader;
+
+    #[derive(Debug, arbitrary::Arbitrary)]
+    enum Step {
+        /// A datagram for the Nano connection.
+        Nano(Vec<u8>),
+        /// A link packet for the side transport.
+        Side(Vec<u8>),
+        /// A payload for the side stream reader.
+        Stream(Vec<u8>),
+        /// Move the clock forward and let timers fire.
+        Advance(u16),
+    }
+
+    let mut unstructured = Unstructured::new(data);
+    let Ok(role) = bool::arbitrary(&mut unstructured) else {
+        return;
+    };
+    let role = if role { Role::Client } else { Role::Server };
+    let mut now_ms = 0u64;
+    let mut nano = NanoConnection::new(ConnectionConfig::new(role, 1));
+    if role == Role::Client {
+        let _ = nano.connect(now_ms);
+    }
+    let mut side = SideTransportConnection::new(SideTransportConfig::client([0; 32], [0; 16], 1), now_ms);
+    let _ = side.start(now_ms);
+    let mut stream = SideStreamReader::new(true);
+
+    let Ok(steps) = Vec::<Step>::arbitrary(&mut unstructured) else {
+        return;
+    };
+    for step in steps {
+        match step {
+            Step::Nano(datagram) => drop(nano.handle_datagram(now_ms, &datagram)),
+            Step::Side(packet) => drop(side.handle_link_packet(now_ms, &packet)),
+            Step::Stream(payload) => {
+                let _ = stream.push(&payload);
+                while stream.read().is_some() {}
+            }
+            Step::Advance(ms) => {
+                now_ms += u64::from(ms);
+                let _ = nano.handle_timeout(now_ms);
+                let _ = side.handle_timeout(now_ms);
+            }
+        }
+        while nano.poll_transmit().is_some() {}
+        while nano.poll_event().is_some() {}
+        while let Ok(Some(_)) = side.poll_transmit(now_ms) {}
+        while side.poll_event().is_some() {}
+        while side.read().is_some() {}
+    }
+}

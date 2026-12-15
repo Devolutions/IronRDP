@@ -9,6 +9,11 @@ consumed by `ironrdp-viewer` (the portable GUI client binary) and by any other e
 
 The optional `udp` feature enables reliable RDP-UDP2 multitransport for direct enhanced-security connections.
 Opt in with `ConfigBuilder::with_udp_transport(true)`.
+
+The optional `nano` feature runs a direct connection over the UDP side of a Nano TCP/UDP channel bridge named by the `ironrdp_nano_bridge:s:<host>:<port>` property, falling back to TCP when the bridge does not open.
+With `gateway` and `entra-auth`, `ironrdp_nano_transport:i:1` advertises the Nano transport capability during Azure Virtual Desktop orchestration and repeats the orchestration without it if the service selects it.
+The `nano-side` feature, opted into with `ironrdp_nano_side_transport:i:1`, opens an MS-RDPEMT tunnel over the AVD Nano side transport beside a gateway connection when the session host's multitransport request carries an ICE description.
+None of these paths are tested against a Microsoft session host or bridge.
 The client negotiates Soft-Sync and routes only selected dynamic channels over reliable UDP.
 Bootstrap failures and sideband loss before channel migration disable UDP and continue over TCP.
 After Soft-Sync migrates a channel, sideband loss ends the connection so automatic reconnect can create fresh security, cookie, correlation, and socket state.
