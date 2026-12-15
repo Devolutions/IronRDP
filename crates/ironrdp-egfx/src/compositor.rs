@@ -3019,6 +3019,53 @@ mod tests {
         assert_eq!(c.allocated_bytes, resident + 16);
     }
 
+    // oracle: mutant releasing a discarded frame's descriptors or snapshots from surviving cache bytes.
+    #[test]
+    fn draining_after_a_reset_preserves_the_retained_cache_charge() {
+        let mut c = Compositor::default();
+        c.reset(4, 4);
+        c.create_surface(1, 4, 4, PixelFormat::XRgb);
+        c.map_surface(1, 0, 0);
+        c.surface_to_cache(1, 7, 123, &rect(0, 0, 4, 4));
+        c.end_frame();
+
+        c.reset(2, 2);
+        assert_eq!(c.drain_output_views().count(), 0);
+        assert_eq!(c.cache[&7].data.len(), 64);
+        assert_eq!(c.allocated_bytes, 128);
+        c.evict_cache_entry(7);
+        assert_eq!(c.allocated_bytes, 64);
+        c.delete_surface(1);
+        assert_eq!(c.allocated_bytes, 0);
+    }
+
+    // oracle: mutant snapshotting a borrow-only repaint on an empty EndFrame.
+    #[test]
+    fn an_empty_frame_preserves_a_repaint_that_only_fits_as_borrowed_rows() {
+        let mut c = Compositor::default();
+        c.reset(4, 4);
+        c.create_surface(1, 4, 4, PixelFormat::XRgb);
+        c.map_surface(1, 0, 0);
+        c.end_frame();
+        drop(c.drain_output_views());
+        // Leave room for a descriptor but no copy of the 64-byte surface.
+        let resident = MAX_COMPOSITOR_BYTES - size_of::<DirtyRegion>();
+        assert!(c.reserve_for_surface(1, resident - c.allocated_bytes));
+        c.apply_bitmap(1, &rect(0, 0, 4, 4), &[7; 64]);
+        c.end_frame();
+        c.end_frame();
+
+        {
+            let mut views = c.drain_output_views();
+            let view = views.next().unwrap();
+            assert_eq!(view.region, rect(0, 0, 4, 4));
+            assert!(matches!(view.data, Cow::Borrowed(_)));
+            assert_eq!(view.data.as_ref(), [7; 64]);
+            assert!(views.next().is_none());
+        }
+        assert_eq!(c.allocated_bytes, resident);
+    }
+
     // oracle: mutant forcing a desktop copy because a sibling needs scaling or a window drain.
     #[test]
     fn a_mixed_frame_borrows_only_the_unscaled_output_in_paint_order() {
