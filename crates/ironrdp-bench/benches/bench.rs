@@ -3,7 +3,7 @@
 
 use core::num::{NonZeroU16, NonZeroUsize};
 
-use criterion::{Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use ironrdp_graphics::color_conversion::to_64x64_ycbcr_tile;
 use ironrdp_graphics::zgfx::{Decompressor, WINDOWS_GRAPHICS_PDUS};
 use ironrdp_pdu::codecs::rfx;
@@ -92,15 +92,21 @@ pub fn zgfx_decode_bench(c: &mut Criterion) {
     }
     group.throughput(Throughput::Bytes(bytes));
     group.bench_function("windows_egfx", |b| {
-        b.iter(|| {
-            for (encoded, _) in WINDOWS_GRAPHICS_PDUS {
-                out.clear();
-                decoder
-                    .decompress(core::hint::black_box(encoded), &mut out)
-                    .expect("valid Windows capture");
-                core::hint::black_box(&out);
-            }
-        });
+        // Each capture sequence starts with an empty history.
+        // Exclude the 2.5 MB history allocation and drop from the timed region.
+        b.iter_batched_ref(
+            Decompressor::new,
+            |decoder| {
+                for (encoded, _) in WINDOWS_GRAPHICS_PDUS {
+                    out.clear();
+                    decoder
+                        .decompress(core::hint::black_box(encoded), &mut out)
+                        .expect("valid Windows capture");
+                    core::hint::black_box(&out);
+                }
+            },
+            BatchSize::PerIteration,
+        );
     });
     group.finish();
 }

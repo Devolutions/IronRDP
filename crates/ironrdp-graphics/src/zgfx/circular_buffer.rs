@@ -15,10 +15,8 @@ impl FixedCircularBuffer {
     }
 
     pub(crate) fn read_with_offset(&self, offset: usize, length: usize, output: &mut Vec<u8>) -> io::Result<()> {
-        // Defence-in-depth: callers should already have bounded the offset against the
-        // buffer size, but reject out-of-range values here so a stray attacker-controlled
-        // offset surfaces as a typed I/O error rather than an unsigned-underflow panic
-        // in the position calculation below.
+        // A zero offset would seed an empty period, so the doubling loop could never advance.
+        // An offset larger than the ring would underflow the wrapped position.
         if offset == 0 || self.buffer.len() < offset {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -50,6 +48,7 @@ impl FixedCircularBuffer {
         Ok(())
     }
 
+    /// A single literal needs one store and a wrap check, without the slice writer's split-copy logic.
     pub(crate) fn write_literal(&mut self, byte: u8) {
         self.buffer[self.position] = byte;
         self.position += 1;
@@ -129,7 +128,35 @@ mod tests {
                 }
             }
         }
-        assert!(history.read_with_offset(0, 1, &mut stream).is_err());
+    }
+
+    // oracle: mutant treating zero as a valid history distance instead of reserving it for raw runs.
+    #[test]
+    fn zero_is_not_a_history_distance() {
+        let history = FixedCircularBuffer::new(7);
+        assert!(history.read_with_offset(0, 1, &mut Vec::new()).is_err());
+    }
+
+    proptest::proptest! {
+        // oracle: reference an unbounded stream growing one byte at a time, including overlapping copies.
+        #[test]
+        fn match_copies_agree_with_a_linear_history(
+            seed in proptest::collection::vec(proptest::num::u8::ANY, 1..=512),
+            capacity in 1usize..=256,
+            offset in 0usize..256,
+            length in 0usize..=4096,
+        ) {
+            let distance = 1 + offset % capacity.min(seed.len());
+            let mut history = FixedCircularBuffer::new(capacity);
+            history.write_all(&seed).unwrap();
+            let mut actual = seed.clone();
+            history.read_with_offset(distance, length, &mut actual).unwrap();
+            let mut expected = seed;
+            for _ in 0..length {
+                expected.push(expected[expected.len() - distance]);
+            }
+            proptest::prop_assert_eq!(actual, expected);
+        }
     }
 
     #[test]

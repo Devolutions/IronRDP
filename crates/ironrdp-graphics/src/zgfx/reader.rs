@@ -1,9 +1,9 @@
-//! MSB-first reader for a compressed segment in [MS-RDPEGFX §3.1.9.1.2].
+//! MSB-first reader for a compressed segment in [MS-RDPEGFX §3.1.9.1.2 Detailed Description].
 //! A token prefix is at most nine bits, so two adjacent bytes suffice at any bit offset.
 //! Unlike the RLGR bit reader, ZGFX needs a bit-precise end inside the last byte,
 //! a non-consuming prefix lookup, wide match fields and borrowed byte-aligned runs.
 //!
-//! [MS-RDPEGFX §3.1.9.1.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/2681e919-443d-4689-a1c6-9af4bfcc1d5a
+//! [MS-RDPEGFX §3.1.9.1.2 Detailed Description]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/2681e919-443d-4689-a1c6-9af4bfcc1d5a
 
 use super::ZgfxError;
 
@@ -37,24 +37,24 @@ impl<'a> Reader<'a> {
         usize::from((word << (self.position % 8)) >> 7)
     }
 
-    pub(super) fn skip(&mut self, count: usize) -> Result<(), ZgfxError> {
+    fn require(&self, count: usize) -> Result<(), ZgfxError> {
         if self.remaining() < count {
             return Err(ZgfxError::IncompleteBitStream {
                 needed: count,
                 remaining: self.remaining(),
             });
         }
+        Ok(())
+    }
+
+    pub(super) fn skip(&mut self, count: usize) -> Result<(), ZgfxError> {
+        self.require(count)?;
         self.position += count;
         Ok(())
     }
 
     pub(super) fn read(&mut self, mut count: usize) -> Result<usize, ZgfxError> {
-        if self.remaining() < count {
-            return Err(ZgfxError::IncompleteBitStream {
-                needed: count,
-                remaining: self.remaining(),
-            });
-        }
+        self.require(count)?;
         let mut value = 0;
         while 0 < count {
             let take = count.min(9);

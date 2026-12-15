@@ -170,6 +170,7 @@ impl Decompressor {
                 if bits.remaining() < 9 {
                     return Err(ZgfxError::IncompleteBitStream {
                         needed: 8,
+                        // The loop guard guarantees the prefix bit and peek has not consumed it.
                         remaining: bits.remaining() - 1,
                     });
                 }
