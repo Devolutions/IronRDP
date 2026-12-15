@@ -906,15 +906,25 @@ impl Compositor {
         }
         self.snapshot_committed();
         let mut frame = core::mem::take(&mut self.frame);
-        // RemoteApp has a separate drain. All window descriptors retire
-        // together, so even the first snapshot can use their combined space.
-        // Keep desktop descriptors charged and in their original paint order.
-        let windows = frame
-            .iter()
-            .filter(|dirty| self.surfaces.get(&dirty.surface_id).is_some_and(|s| s.window.is_some()))
-            .count();
+        // RemoteApp has a separate drain. Return the combined space for
+        // window updates and invisible regions before copying any pixels.
+        // Only visible desktop descriptors must remain charged until drain.
+        let original = frame.len();
+        let mut windows = 0;
+        frame.retain(|dirty| {
+            let Some(surface) = self.surfaces.get(&dirty.surface_id) else {
+                return false;
+            };
+            if surface.window.is_some() {
+                windows += 1;
+                return true;
+            }
+            surface
+                .project(&dirty.rect, self.output_width, self.output_height)
+                .is_some()
+        });
+        self.release((original - frame.len() + windows) * size_of::<DirtyRegion>());
         if windows != 0 {
-            self.release(windows * size_of::<DirtyRegion>());
             frame.retain(|dirty| {
                 if let Some(window) = self.surfaces.get(&dirty.surface_id).and_then(|s| s.window) {
                     self.materialize_window(dirty, window);
@@ -923,6 +933,9 @@ impl Compositor {
                     true
                 }
             });
+        }
+        if frame.is_empty() {
+            return;
         }
 
         // A subsequent cache insert or codec reservation cannot spend space
@@ -2543,6 +2556,80 @@ mod tests {
         assert_eq!(third.region, rect(4, 0, 8, 4));
         assert_eq!(third.data, [3; 64]);
         assert_eq!(c.allocated_bytes, 0);
+    }
+
+    // oracle: mutant retaining unprojectable regions until the next drain.
+    // The cache operation must fit after EndFrame even if no consumer drains
+    // the invisible desktop. A later visible copy proves the tile survived.
+    #[test]
+    fn invisible_regions_do_not_displace_a_later_cached_paint() {
+        for offscreen in [false, true] {
+            let mut c = Compositor::default();
+            c.reset(1, 1);
+            c.create_surface(1, 1, 1, PixelFormat::XRgb);
+            c.create_surface(2, 1, 1, PixelFormat::XRgb);
+            c.map_surface(2, 0, 0);
+            if offscreen {
+                c.map_surface(1, 1, 0);
+            }
+            c.end_frame();
+            drop(c.drain_output_views());
+            let reserve = MAX_COMPOSITOR_BYTES - c.allocated_bytes - size_of::<DirtyRegion>();
+            assert!(c.reserve_for_surface(1, reserve));
+            c.apply_bitmap(1, &rect(0, 0, 1, 1), &[1, 2, 3, 255]);
+            c.end_frame();
+            c.surface_to_cache(1, 7, 0, &rect(0, 0, 1, 1));
+            c.release(reserve);
+            c.cache_to_surface(7, 2, &[Point { x: 0, y: 0 }]);
+            c.end_frame();
+            let updates = c.drain_output();
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0].data, [1, 2, 3, 255]);
+            assert_eq!(c.allocated_bytes, 12);
+        }
+    }
+
+    // oracle: mutant omitting any one snapshot before a subsequent write,
+    // remap or replacement. Each operation must preserve the earlier pixel
+    // even when the consumer drains before the next EndFrame.
+    #[test]
+    fn an_unfinished_fill_copy_or_remap_cannot_replace_a_completed_frame() {
+        let check = |mutate: fn(&mut Compositor)| {
+            let mut c = Compositor::default();
+            c.reset(1, 1);
+            c.create_surface(1, 1, 1, PixelFormat::XRgb);
+            c.create_surface(2, 1, 1, PixelFormat::XRgb);
+            c.surface_to_cache(2, 7, 0, &rect(0, 0, 1, 1));
+            c.map_surface(1, 0, 0);
+            c.apply_bitmap(1, &rect(0, 0, 1, 1), &[1, 2, 3, 255]);
+            c.end_frame();
+            mutate(&mut c);
+            let mut views = c.drain_output_views();
+            let view = views.next().unwrap();
+            assert_eq!(view.region, rect(0, 0, 1, 1));
+            assert_eq!(view.data.as_ref(), [1, 2, 3, 255]);
+            assert!(views.next().is_none());
+        };
+
+        check(|c| {
+            c.solid_fill(
+                1,
+                &Color {
+                    b: 9,
+                    g: 8,
+                    r: 7,
+                    xa: 0,
+                },
+                &[rect(0, 0, 1, 1)],
+            )
+        });
+        check(|c| c.surface_to_surface(2, 1, &rect(0, 0, 1, 1), &[Point { x: 0, y: 0 }]));
+        check(|c| c.cache_to_surface(7, 1, &[Point { x: 0, y: 0 }]));
+        check(|c| {
+            c.apply_alpha(1, &rect(0, 0, 1, 1), &[0x4C, 0x41, 0, 0, 128]).unwrap();
+        });
+        check(|c| c.map_surface_to_window(1, 7, (1, 1), (1, 1)));
+        check(|c| c.create_surface(1, 1, 1, PixelFormat::XRgb));
     }
 
     // oracle: mutant allowing a post-commit cache allocation to displace an owned repaint.
