@@ -38,6 +38,7 @@ ironrdp-rdpepnp.path = "../ironrdp-rdpepnp"
 ironrdp-rdpear = { version = "0.1.0", path = "../ironrdp-rdpear" }
 ironrdp-w365.path = "../ironrdp-w365"
 ironrdp-rail.path = "../ironrdp-rail"
+ironrdp-rdpexps.path = "../ironrdp-rdpexps"
 
 [lints]
 workspace = true

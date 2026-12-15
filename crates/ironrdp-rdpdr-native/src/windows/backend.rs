@@ -268,6 +268,14 @@ impl RdpdrBackend for WindowsRdpdrBackend {
         self.printer_worker()?.handle(req)
     }
 
+    fn handle_printer_using_xps(&mut self, device_id: u32) -> PduResult<()> {
+        self.printer_worker()?.use_xps(device_id)
+    }
+
+    fn prints_xps(&self) -> bool {
+        true
+    }
+
     fn reject_printer_write(&mut self, req: ironrdp_rdpdr::pdu::efs::DeviceIoRequest) -> PduResult<Vec<SvcMessage>> {
         Ok(self.printer_worker()?.reject_write(req))
     }

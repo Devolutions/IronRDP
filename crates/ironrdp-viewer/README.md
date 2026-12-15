@@ -44,7 +44,7 @@ With `--printer` or `--printer-all`, `--printer-queue` entries only override dri
 `--printer-default <queue>` picks the remote default printer; otherwise it is the local default queue.
 Jobs are sent to the local queue as `RAW` data, so the remote host needs a printer driver with the announced name, which is the local queue's driver unless `--printer-queue` overrides it.
 Printing preferences changed on the server are saved per server under `%APPDATA%\ironrdp-agent\printer-cache` (or `IRONRDP_AGENT_PRINTER_CACHE`) and restored on the next connection.
-Easy Print/XPS is not supported.
+Add `--easy-print` to print with Easy Print instead: the server prints XPS through its Easy Print driver, which needs no matching driver on the server and takes print tickets, capabilities and properties dialogs from the local driver, and the jobs reach the local queue as XPS documents.
 
 On Windows, pass `--serial COM3` or `--parallel LPT1` (repeatable, or `all`) to redirect local serial and parallel ports; `redirectcomports:i:1` in a `.rdp` file redirects all of them.
 The ports present when the session connects are announced under their local names, such as `COM3`, which Windows servers use for the port inside the session.
