@@ -1050,7 +1050,7 @@ A connection that does not reach the server reports the stock Windows Sockets re
 A session cut off by the network reports the same reasons.
 These reasons have extended reason 0 and use fixed descriptions that omit the underlying error text.
 `OnFatalError` reports 0 for these failures, since its codes differ from disconnect reasons.
-Other failures report reason 0 with extended reason 0.
+Other connection and session errors report reason 0 with extended reason 0.
 
 Set `IronRdpRemoteProgramMode=true` and a nonempty `IronRdpRemoteApplicationProgram` while disconnected to launch one RemoteApp program.
 `IronRdpRemoteApplicationArgs` supplies optional arguments.
