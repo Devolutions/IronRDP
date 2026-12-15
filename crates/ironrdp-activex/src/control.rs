@@ -5182,18 +5182,6 @@ fn certificate_fingerprint_text(fingerprint: &[u8; 32]) -> String {
         .join(":")
 }
 
-/// The host and account a connection records as its `UsernameHint` once the sign-in completes, never in public mode.
-///
-/// The account is the credential the connection signs in with, as mstscax.dll records it, or `None` without one so the stored hint is kept.
-fn username_hint_for(destination: &Destination, settings: &Settings, public_mode: bool) -> Option<(String, String)> {
-    if public_mode {
-        return None;
-    }
-    let host = destination.name().trim();
-    let account = crate::stock_state::hint_account(&settings.domain, &settings.username)?;
-    (!host.is_empty()).then(|| (host.to_owned(), account))
-}
-
 type TaskDialogIndirectProcedure =
     unsafe extern "system" fn(*const TASKDIALOGCONFIG, *mut i32, *mut i32, *mut WinBool) -> HRESULT;
 
@@ -8969,8 +8957,6 @@ pub(crate) struct Control {
     login_complete_fired: Cell<bool>,
     /// The registry keys holding the per-server state mstscax.dll shares, which tests point at private keys.
     stock_state: Cell<crate::stock_state::StateStore>,
-    /// The host and account of the connection being made, recorded as its `UsernameHint` once the sign-in completes.
-    pending_username_hint: RefCell<Option<(String, String)>>,
     /// The session ID the server reported with the last completed logon, or zero before one.
     remote_session_id: Cell<u32>,
     remote_size: Cell<Option<(i32, i32)>>,
@@ -9434,7 +9420,6 @@ impl Control {
             connection_generation: Cell::new(0),
             login_complete_fired: Cell::new(false),
             stock_state: Cell::new(crate::stock_state::StateStore::USER),
-            pending_username_hint: RefCell::new(None),
             remote_session_id: Cell::new(0),
             remote_size: Cell::new(None),
             configured_monitor_topology: RefCell::new(None),
@@ -12266,14 +12251,9 @@ impl Control {
                 }
                 WorkerEvent::RemoteSessionId { session_id, .. } => self.remote_session_id.set(session_id),
                 WorkerEvent::LoginComplete { .. } => {
+                    // The stored `UsernameHint` stays as it is: the session does not report which account signed in,
+                    // and the requested credential can differ from it after an interactive or smart-card logon.
                     if self.state.get() == ConnectionState::Connected && !self.login_complete_fired.replace(true) {
-                        let hint = self.pending_username_hint.borrow_mut().take();
-                        if let Some((host, account)) = hint
-                            && let Err(error) =
-                                crate::stock_state::persist_username_hint(self.stock_state.get().root, &host, &account)
-                        {
-                            tracing::warn!(%error, "Unable to record the account that signed in");
-                        }
                         self.fire_event(DISPID_ON_LOGIN_COMPLETE, &[]);
                     }
                 }
@@ -13058,7 +13038,6 @@ impl Control {
         let authentication_level = compatibility.authentication_level;
         let authentication_level_set = compatibility.authentication_level_set;
         let public_mode = compatibility.public_mode;
-        *self.pending_username_hint.borrow_mut() = username_hint_for(&destination, &settings, public_mode);
         let use_multimon = compatibility.use_multimon;
         let auto_reconnect_maximum_attempts = (compatibility.enable_auto_reconnect
             && !compatibility.extended.disable_auto_reconnect
@@ -29568,24 +29547,26 @@ try {
         assert!(!producer.join().expect("static channel producer"));
     }
 
-    /// A control in `state` whose connection to `rdp.example:3390` signs in as `CONTOSO\alice`, recording its state under `root`.
-    fn signing_in_control(root: &crate::stock_state::tests::ScratchRoot, state: ConnectionState) -> Control {
+    #[rstest::rstest]
+    // oracle: spec MS-RDPBCGR 2.2.10.1.1, the server names the signed-in account in its Save Session Info PDU, so the requested credential is not that account.
+    #[case::existing_hint(Some("OTHER\\bob"))]
+    // oracle: mutant creates a hint from the requested credential when none was stored.
+    #[case::no_hint(None)]
+    fn a_completed_sign_in_keeps_the_stored_username_hint(#[case] stored: Option<&str>) {
+        let root = crate::stock_state::tests::ScratchRoot::new();
+        if let Some(account) = stored {
+            root.persist_text("rdp.example", "UsernameHint", account);
+        }
         let control = Control::new();
-        let settings = Settings {
+        *control.settings.borrow_mut() = Settings {
             server: "rdp.example:3390".to_owned(),
             domain: "CONTOSO".to_owned(),
             username: "alice".to_owned(),
             ..Settings::default()
         };
-        let destination = Destination::new(&settings.server).expect("valid destination");
         control.stock_state.set(root.store());
         control.connection_generation.set(7);
-        control.state.set(state);
-        *control.pending_username_hint.borrow_mut() = username_hint_for(&destination, &settings, false);
-        control
-    }
-
-    fn report_login_complete(control: &Control) {
+        control.state.set(ConnectionState::Connected);
         control
             .events
             .events
@@ -29593,72 +29574,11 @@ try {
             .expect("event queue is available")
             .push(WorkerEvent::LoginComplete { generation: 7 });
         control.dispatch_pending_events();
-    }
 
-    #[test]
-    fn a_completed_sign_in_records_the_username_hint_under_the_host() {
-        // oracle: reference mstscax.dll 10.0.26100.9711 disassembly, CTscCredsAssistant::OnLoginComplete persists the signed-in credential's user name as Servers\<server>\UsernameHint.
-        let root = crate::stock_state::tests::ScratchRoot::new();
-        let control = signing_in_control(&root, ConnectionState::Connected);
-        report_login_complete(&control);
+        assert!(control.login_complete_fired.get());
         assert_eq!(
             crate::stock_state::tests::read_text(root.path, "rdp.example", "UsernameHint").as_deref(),
-            Some("CONTOSO\\alice")
-        );
-    }
-
-    #[test]
-    fn a_sign_in_reported_before_the_connection_is_up_records_no_username_hint() {
-        // oracle: mutant drops the connected-state check before recording the hint.
-        let root = crate::stock_state::tests::ScratchRoot::new();
-        let control = signing_in_control(&root, ConnectionState::Connecting);
-        report_login_complete(&control);
-        assert_eq!(
-            crate::stock_state::tests::read_text(root.path, "rdp.example", "UsernameHint"),
-            None
-        );
-    }
-
-    #[test]
-    fn only_the_first_completed_sign_in_records_the_username_hint() {
-        // oracle: mutant records the hint on every login-complete notification, overwriting a later change.
-        let root = crate::stock_state::tests::ScratchRoot::new();
-        let control = signing_in_control(&root, ConnectionState::Connected);
-        report_login_complete(&control);
-        crate::stock_state::persist_username_hint(root.path, "rdp.example", "other")
-            .expect("the updated hint is stored");
-        report_login_complete(&control);
-        assert_eq!(
-            crate::stock_state::tests::read_text(root.path, "rdp.example", "UsernameHint").as_deref(),
-            Some("other")
-        );
-    }
-
-    #[rstest::rstest]
-    // oracle: reference mstscax.dll 10.0.26100.9711 disassembly, CTscCredsAssistant::PersistUserNameHintWorker returns before writing when PublicMode is set.
-    #[case::public_mode(" rdp.example ", "alice", true, None)]
-    // oracle: reference mstscax.dll 10.0.26100.9711 disassembly, PersistUserNameHintWorker writes UsernameHint only when the credential yields a user name.
-    #[case::no_account(" rdp.example ", "", false, None)]
-    // oracle: spec Microsoft Learn "Structure of the Registry", a key name has one or more characters.
-    #[case::no_host("", "alice", false, None)]
-    // oracle: mutant keeps the surrounding blanks in the server key name.
-    #[case::trimmed_host(" rdp.example ", "alice", false, Some(("rdp.example", "CONTOSO\\alice")))]
-    fn the_username_hint_names_the_host_and_the_credential_account(
-        #[case] server: &str,
-        #[case] username: &str,
-        #[case] public_mode: bool,
-        #[case] expected: Option<(&str, &str)>,
-    ) {
-        let settings = Settings {
-            server: server.to_owned(),
-            domain: "CONTOSO".to_owned(),
-            username: username.to_owned(),
-            ..Settings::default()
-        };
-        let destination = Destination::new(&settings.server).expect("valid destination");
-        assert_eq!(
-            username_hint_for(&destination, &settings, public_mode),
-            expected.map(|(host, account)| (host.to_owned(), account.to_owned()))
+            stored
         );
     }
 

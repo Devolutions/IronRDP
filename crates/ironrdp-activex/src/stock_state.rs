@@ -2,12 +2,13 @@
 //!
 //! Each remote computer has a `Servers\<host>` key, named by the host without its port.
 //! It holds `UsernameHint`, the account that last signed in, and `CertHash`, the SHA-256 of a leaf certificate the user chose to trust.
-//! Public mode reads and writes neither, as in mstscax.dll.
+//! This control shares only `CertHash` and leaves `UsernameHint` unchanged, because the session does not report which account signed in.
+//! Public mode neither reads nor writes `CertHash`, as in mstscax.dll.
 
 use sha2::{Digest as _, Sha256};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_BINARY, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RRF_RT_REG_BINARY,
+    HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_BINARY, REG_OPTION_NON_VOLATILE, REG_VALUE_TYPE, RRF_RT_REG_BINARY,
     RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW,
 };
 use windows_core::{Error, HRESULT, HSTRING, PCWSTR, Result};
@@ -20,7 +21,6 @@ const LEGACY_EXCEPTION_KEY: &str = "Software\\Devolutions\\IronRDP\\ActiveX\\Tru
 
 const CERT_HASH: &str = "CertHash";
 const LEGACY_FINGERPRINT: &str = "Sha256";
-const USERNAME_HINT: &str = "UsernameHint";
 
 /// The registry keys a control reads and writes its shared per-server state under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,30 +114,6 @@ pub(crate) fn persist_cert_hash(root: &str, host: &str, fingerprint: &[u8; 32]) 
     write_value(&key, CERT_HASH, REG_BINARY, fingerprint)
 }
 
-/// The account a sign-in used, as `DOMAIN\user` or the user name alone, or `None` without a user name.
-pub(crate) fn hint_account(domain: &str, user_name: &str) -> Option<String> {
-    let user_name = user_name.trim();
-    let domain = domain.trim();
-    if user_name.is_empty() {
-        None
-    } else if domain.is_empty() || user_name.contains(['\\', '@']) {
-        Some(user_name.to_owned())
-    } else {
-        Some(format!("{domain}\\{user_name}"))
-    }
-}
-
-/// Records `account` as the one that last signed in to `host`, which mstsc.exe offers the next time.
-pub(crate) fn persist_username_hint(root: &str, host: &str, account: &str) -> Result<()> {
-    let key = server_key(root, host).ok_or_else(invalid_host)?;
-    let data = account
-        .encode_utf16()
-        .chain(core::iter::once(0))
-        .flat_map(u16::to_le_bytes)
-        .collect::<Vec<u8>>();
-    write_value(&key, USERNAME_HINT, REG_SZ, &data)
-}
-
 /// The `Servers\<host>` key under `root`, or `None` for a host that cannot name a registry key.
 fn server_key(root: &str, host: &str) -> Option<String> {
     // A backslash changes the registry path and Win32 truncates names at NUL.
@@ -216,7 +192,7 @@ pub(crate) mod tests {
     use rstest::rstest;
     use rustls::pki_types::{ServerName, UnixTime};
     use rustls::{CertificateError, Error as TlsError};
-    use windows::Win32::System::Registry::{RRF_RT_REG_SZ, RegDeleteTreeW};
+    use windows::Win32::System::Registry::{REG_SZ, RRF_RT_REG_SZ, RegDeleteTreeW};
 
     use super::*;
 
@@ -262,6 +238,17 @@ pub(crate) mod tests {
                 fingerprint,
             )
             .expect("the legacy exception is stored");
+        }
+
+        /// Stores `value` as the string `name` of the server key for `host`.
+        pub(crate) fn persist_text(&self, host: &str, name: &str, value: &str) {
+            let data = value
+                .encode_utf16()
+                .chain(core::iter::once(0))
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<u8>>();
+            let key = server_key(self.path, host).expect("a valid host");
+            write_value(&key, name, REG_SZ, &data).expect("the value is stored");
         }
     }
 
@@ -439,39 +426,6 @@ pub(crate) mod tests {
         let root = ScratchRoot::new();
         let fingerprint = [1; 32];
         assert!(persist_cert_hash(root.path, host, &fingerprint).is_err());
-        assert!(persist_username_hint(root.path, host, "user").is_err());
         assert!(!cert_hash_matches(root.path, host, &fingerprint));
-    }
-
-    #[test]
-    fn the_username_hint_is_a_string_under_the_server_key() {
-        // oracle: reference mstscax.dll 10.0.26100.9711 disassembly, CTscCredsAssistant::PersistUserNameHintWorker writes UsernameHint with CUT::UT_WriteRegistryString.
-        let root = ScratchRoot::new();
-        persist_username_hint(root.path, "rdp.example", "CONTOSO\\alice").expect("the hint is stored");
-        assert_eq!(
-            read_text(root.path, "rdp.example", "UsernameHint").as_deref(),
-            Some("CONTOSO\\alice")
-        );
-
-        persist_username_hint(root.path, "rdp.example", "bob@contoso.test").expect("the hint is replaced");
-        assert_eq!(
-            read_text(root.path, "rdp.example", "UsernameHint").as_deref(),
-            Some("bob@contoso.test")
-        );
-    }
-
-    #[rstest]
-    // oracle: spec Microsoft Learn "User Name Formats", an account is a down-level logon name DOMAIN\UserName or a user principal name user@domain.
-    #[case::down_level("CONTOSO", "alice", Some("CONTOSO\\alice"))]
-    #[case::no_domain("", "alice", Some("alice"))]
-    #[case::principal_name("CONTOSO", "alice@contoso.test", Some("alice@contoso.test"))]
-    #[case::qualified_name("CONTOSO", "OTHER\\alice", Some("OTHER\\alice"))]
-    #[case::blank_name("CONTOSO", " ", None)]
-    fn the_hint_account_joins_the_domain_unless_the_name_already_carries_one(
-        #[case] domain: &str,
-        #[case] user_name: &str,
-        #[case] account: Option<&str>,
-    ) {
-        assert_eq!(hint_account(domain, user_name).as_deref(), account);
     }
 }
