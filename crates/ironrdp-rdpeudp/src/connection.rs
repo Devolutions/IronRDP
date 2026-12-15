@@ -1823,7 +1823,7 @@ impl RdpeudpConnection {
         let wire = self.params.as_ref().map(|p| p.wire);
         let rto = Self::apply_rto_floor(wire, self.rtt.rto());
         let lost_seqs = if matches!(wire, Some(WireFormat::V1 { .. })) {
-            self.loss_detector.detect_source_loss(send_window, rto, now)
+            LossDetector::detect_source_loss(send_window, rto, now)
         } else {
             self.loss_detector
                 .detect(send_window, send_window.highest_acked_data_seq(), rto, now)
@@ -3014,6 +3014,39 @@ mod v1_tests {
         let mut third = server_datagram(LOCAL_ISN + 3, &[(true, 1)], None);
         conn.handle_datagram(&mut third, at(41)).unwrap();
         assert_eq!(conn.reliability.len(), 2);
+    }
+
+    // oracle: spec MS-RDPEUDP §3.1.1.4.1. The first retry is also lost.
+    // Acknowledging three higher Source numbers in that same retry burst
+    // permits another retransmission without a retransmit timeout.
+    #[test]
+    fn higher_source_retries_can_reveal_a_lost_retry() {
+        let mut conn = established(2);
+        for _ in 0..7 {
+            conn.send(vec![1]).unwrap();
+            let _ = conn.poll_transmit(at(30)).unwrap();
+        }
+        let mut gap = server_datagram(LOCAL_ISN + 7, &[(true, 3), (false, 4)], None);
+        conn.handle_datagram(&mut gap, at(40)).unwrap();
+        for source in 1..=4 {
+            let retry = conn.poll_transmit(at(40)).unwrap();
+            let packet = decode::<V1Datagram>(&retry.contents).unwrap();
+            assert_eq!(packet.data.unwrap().header.sn_source_start, LOCAL_ISN + source);
+        }
+        // Duplicate ACKs for 5..=7 predate the retry burst. Neither these
+        // nor just two acknowledged retries may trigger another loss.
+        for received in [3, 5, 5] {
+            let mut ack = server_datagram(LOCAL_ISN + 7, &[(true, received)], None);
+            conn.handle_datagram(&mut ack, at(41)).unwrap();
+            assert!(!conn.reliability.has_pending());
+        }
+        let mut ack = server_datagram(LOCAL_ISN + 7, &[(true, 6), (false, 1)], None);
+        conn.handle_datagram(&mut ack, at(42)).unwrap();
+        let retry = conn
+            .poll_transmit(at(42))
+            .expect("retry source 1 without waiting for RTO");
+        let packet = decode::<V1Datagram>(&retry.contents).unwrap();
+        assert_eq!(packet.data.unwrap().header.sn_source_start, LOCAL_ISN + 1);
     }
 
     // oracle: mutant counting a retry of source 1 as a new packet numbered 8.

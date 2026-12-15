@@ -348,15 +348,10 @@ impl SendWindow {
         self.entries.front().map_or(self.next_data_seq, |entry| entry.data_seq)
     }
 
-    /// Acknowledged first transmissions, newest first. Their DataSeqNums
-    /// and Source numbers have the same order. Retries have new DataSeqNums
-    /// for old Source numbers and cannot establish that ordering.
-    pub(crate) fn acknowledged_originals(&self) -> impl Iterator<Item = u64> + '_ {
-        self.entries
-            .iter()
-            .rev()
-            .filter(|entry| entry.payload.is_none() && entry.transmit_count == 1)
-            .map(|entry| entry.data_seq)
+    /// Walk the current transmission of each Source, including acknowledged
+    /// entries, so loss detection only sees evidence sent after a given retry.
+    pub(crate) fn newest_first(&self) -> impl Iterator<Item = &SendEntry> {
+        self.entries.iter().rev()
     }
 
     /// The highest DataSeqNum that has been acknowledged.
