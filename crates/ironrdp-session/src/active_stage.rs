@@ -19,6 +19,7 @@ use ironrdp_pdu::rdp::client_info::CompressionType;
 use ironrdp_pdu::rdp::headers::ShareDataPdu;
 use ironrdp_pdu::rdp::multitransport::{MultitransportRequestPdu, MultitransportResponsePdu};
 use ironrdp_pdu::rdp::refresh_rectangle::RefreshRectanglePdu;
+use ironrdp_pdu::rdp::server_error_info::ErrorInfo;
 use ironrdp_pdu::rdp::server_notifications::{KeyboardIndicators, PlaySoundPdu, SetKeyboardImeStatusPdu, StatusCode};
 use ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu;
 use ironrdp_pdu::rdp::session_info::{LogonErrorsInfo, ServerAutoReconnect};
@@ -54,6 +55,7 @@ pub struct ActiveStage {
     window_support_level: Option<WindowSupportLevel>,
     graphics_output_needs_full_refresh: bool,
     graphics_output_reset: Option<(u16, u16)>,
+    server_error_info: Option<ErrorInfo>,
     damage_regions: Vec<InclusiveRectangle>,
 }
 
@@ -113,6 +115,7 @@ impl ActiveStageBuilder {
             window_support_level: None,
             graphics_output_needs_full_refresh: false,
             graphics_output_reset: None,
+            server_error_info: None,
             damage_regions: Vec::new(),
         }
     }
@@ -156,6 +159,16 @@ impl ActiveStage {
     /// Takes the exact framebuffer regions changed by the most recent processing call.
     pub fn take_damage_regions(&mut self) -> Vec<InclusiveRectangle> {
         core::mem::take(&mut self.damage_regions)
+    }
+
+    /// Takes the latest server `errorInfo` received by this stage, leaving subsequent calls empty until another arrives.
+    ///
+    /// The corresponding output remains [`ActiveStageOutput::Terminate`] with [`GracefulDisconnectReason::Other`].
+    /// The code comes from [MS-RDPBCGR] section 2.2.5.1.1, "Set Error Info PDU Data (TS_SET_ERROR_INFO_PDU)".
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/openspecs/windows_protocols/ms-rdpbcgr/a21a1bd9-2303-49c1-90ec-3932435c248c
+    pub fn take_server_error_info(&mut self) -> Option<ErrorInfo> {
+        self.server_error_info.take()
     }
 
     /// Encodes outgoing input events and modifies image if necessary (e.g for client-side pointer
@@ -285,6 +298,11 @@ impl ActiveStage {
                             processor_updates.extend(updates);
                         }
                         other => {
+                            if let x224::ProcessorOutput::Disconnect(x224::DisconnectDescription::ErrorInfo(info)) =
+                                &other
+                            {
+                                self.server_error_info = Some(*info);
+                            }
                             stage_outputs.push(ActiveStageOutput::try_from(other)?);
                         }
                     }

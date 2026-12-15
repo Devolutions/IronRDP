@@ -721,6 +721,7 @@ const INFORMATION_DIALOG_CLOSE_BUTTON: i32 = 102;
 const CONNECTION_BAR_DISCONNECT_BUTTON: i32 = 103;
 const CERTIFICATE_WARNING_TIMEOUT: Duration = Duration::from_secs(120);
 const LOCATION_DELIVERY_TIMEOUT: Duration = Duration::from_secs(2);
+const DISCONNECT_REASON_BY_SERVER: i32 = 3;
 const EXTENDED_DISCONNECT_REASON_NO_INFO: i32 = 0;
 const EXTENDED_DISCONNECT_REASON_API_INITIATED_DISCONNECT: i32 = 1;
 const ACTIVEX_CODEC_CONFIGURATION: &[&str] = &["remotefx:off"];
@@ -1081,7 +1082,19 @@ impl DisconnectInfo {
         }
     }
 
-    fn from_graceful_disconnect(reason: &GracefulDisconnectReason) -> Self {
+    fn from_graceful_disconnect(
+        reason: &GracefulDisconnectReason,
+        server_error_info: Option<ironrdp_pdu::rdp::server_error_info::ErrorInfo>,
+    ) -> Self {
+        if let (GracefulDisconnectReason::Other(_), Some(info)) = (reason, server_error_info) {
+            // Report the wire code unchanged, including broker codes that ExtendedDisconnectReasonCode does not name.
+            // INVARIANT: All supported ErrorInfo codes are below 0x8000, so cast_signed preserves the value.
+            return Self {
+                event_reason: DISCONNECT_REASON_BY_SERVER,
+                extended_reason: info.as_u32().cast_signed(),
+                description: "The RDP server ended the session.",
+            };
+        }
         match reason {
             GracefulDisconnectReason::UserInitiated => Self::api_initiated(),
             GracefulDisconnectReason::ServerInitiated => Self {
@@ -13492,7 +13505,13 @@ impl Control {
         let rpc_destination = config.destination().to_string();
         drop(settings);
         let (output_sender, mut output_receiver) = output_channel(32);
-        let client = RdpClient::new(config, output_sender).with_desktop_updates();
+        let server_error_info = Arc::new(Mutex::new(None));
+        let pending_error_info = Arc::clone(&server_error_info);
+        let client = RdpClient::new(config, output_sender)
+            .with_desktop_updates()
+            .with_server_error_info_handler(Box::new(move |info| {
+                *pending_error_info.lock().expect("server error info lock") = Some(info);
+            }));
         let client = if let Some(maximum_attempts) = auto_reconnect_maximum_attempts {
             client.with_auto_reconnect(maximum_attempts)
         } else {
@@ -13899,13 +13918,15 @@ impl Control {
                                             }
                                             RdpOutputEvent::Terminated(result) => {
                                                 terminal_received = true;
+                                                let server_error_info =
+                                                    server_error_info.lock().expect("server error info lock").take();
                                                 match &result {
                                                     Ok(_) => trace_host_call("RdpWorker::Terminated:Graceful"),
                                                     Err(error) => trace_session_failure(error),
                                                 }
                                                 if !connection_failed {
                                                     let disconnect = match result {
-                                                        Ok(reason) => DisconnectInfo::from_graceful_disconnect(&reason),
+                                                        Ok(reason) => DisconnectInfo::from_graceful_disconnect(&reason, server_error_info),
                                                         Err(error) => DisconnectInfo::from_session_failure(&error),
                                                     };
                                                     queue_worker_event(
@@ -20661,6 +20682,10 @@ mod tests {
     use super::*;
     use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
     use ironrdp_pdu::rdp::capability_sets::{CodecProperty, client_codecs_capabilities};
+    use ironrdp_pdu::rdp::server_error_info::{
+        ErrorInfo, ProtocolIndependentCode, ProtocolIndependentConnectionBrokerCode, ProtocolIndependentLicensingCode,
+        RdpSpecificCode,
+    };
     use windows::Win32::System::Com::{
         IAdviseSink_Impl, IMoniker, IPersist, STREAM_SEEK_SET, StructuredStorage::CreateStreamOnHGlobal,
     };
@@ -24210,11 +24235,11 @@ try {
     #[test]
     fn disconnect_reporting_exposes_only_owned_reason_categories() {
         assert_eq!(
-            DisconnectInfo::from_graceful_disconnect(&GracefulDisconnectReason::UserInitiated),
+            DisconnectInfo::from_graceful_disconnect(&GracefulDisconnectReason::UserInitiated, None),
             DisconnectInfo::api_initiated()
         );
         assert_eq!(
-            DisconnectInfo::from_graceful_disconnect(&GracefulDisconnectReason::ServerInitiated).extended_reason,
+            DisconnectInfo::from_graceful_disconnect(&GracefulDisconnectReason::ServerInitiated, None).extended_reason,
             EXTENDED_DISCONNECT_REASON_NO_INFO
         );
         let server_reason = SessionError::new(
@@ -24251,6 +24276,86 @@ try {
             variant_i32_value(&extended_reason, ptr::null_mut()).expect("integer disconnect reason"),
             EXTENDED_DISCONNECT_REASON_API_INITIATED_DISCONNECT
         );
+    }
+
+    // oracle: spec MS-RDPBCGR §2.2.5.1.1
+    // oracle: spec ExtendedDisconnectReasonCode enumeration §Constants
+    #[rstest::rstest]
+    #[case::idle_timeout(ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::IdleTimeout), 3)]
+    #[case::logon_timeout(ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::LogonTimeout), 4)]
+    #[case::logoff_by_user(ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::LogoffByUser), 12)]
+    #[case::no_license_server(
+        ErrorInfo::ProtocolIndependentLicensingCode(ProtocolIndependentLicensingCode::NoLicenseServer),
+        257
+    )]
+    // oracle: spec MS-RDPBCGR §2.2.5.1.1 (ERRINFO_CB_DESTINATION_NOT_FOUND)
+    #[case::broker_destination_not_found(
+        ErrorInfo::ProtocolIndependentConnectionBrokerCode(
+            ProtocolIndependentConnectionBrokerCode::DestinationNotFound
+        ),
+        0x0400
+    )]
+    #[case::invalid_channel_id(ErrorInfo::RdpSpecificCode(RdpSpecificCode::InvalidChannelId), 0x10EF)]
+    fn server_error_info_survives_session_conversion_and_com_reporting(
+        #[case] info: ErrorInfo,
+        #[case] expected_extended_reason: i32,
+    ) {
+        use ironrdp_session::ActiveStageOutput;
+        use ironrdp_session::x224::{DisconnectDescription, ProcessorOutput};
+
+        let output = ActiveStageOutput::try_from(ProcessorOutput::Disconnect(DisconnectDescription::ErrorInfo(info)))
+            .expect("convert server disconnect notification");
+        let ActiveStageOutput::Terminate(reason) = output else {
+            panic!("server error info must terminate the session");
+        };
+        let disconnect = DisconnectInfo::from_graceful_disconnect(&reason, Some(info));
+        assert_eq!(
+            DisconnectInfo::from_graceful_disconnect(&GracefulDisconnectReason::UserInitiated, Some(info)),
+            DisconnectInfo::api_initiated(),
+            "metadata must not override a local close"
+        );
+        // oracle: spec IMsTscAxEvents::OnDisconnected method §Parameters
+        assert_eq!(disconnect.event_reason, DISCONNECT_REASON_BY_SERVER);
+
+        let control = Control::new();
+        control.last_disconnect.set(disconnect);
+        let mut extended = VARIANT::default();
+        control
+            .get_property(DISPID_EXTENDED_DISCONNECT_REASON, &mut extended)
+            .expect("read extended disconnect reason");
+        assert_eq!(
+            variant_i32_value(&extended, ptr::null_mut()).expect("integer reason"),
+            expected_extended_reason
+        );
+
+        let client: IMsRdpClient5 = control.into();
+        let error_description = |disconnect_reason: i32, extended_reason: i32| {
+            let mut message = ptr::null();
+            unsafe {
+                client.GetErrorDescription(
+                    disconnect_reason.cast_unsigned(),
+                    extended_reason.cast_unsigned(),
+                    &mut message,
+                )
+            }
+            .expect("get error description");
+            String::try_from(&unsafe { BSTR::from_raw(message) }).expect("error description BSTR")
+        };
+        // oracle: mutant GetErrorDescription ignoring either reason when matching the recorded pair
+        let server_description = error_description(DISCONNECT_REASON_BY_SERVER, expected_extended_reason);
+        assert_eq!(server_description, disconnect.description);
+        // oracle: mutant returning the selected errorInfo code's description instead of a generic server message
+        assert_ne!(server_description, info.description());
+        // oracle: mutant GetErrorDescription returning the recorded description for a mismatched pair
+        assert_eq!(
+            error_description(DISCONNECT_REASON_BY_SERVER, EXTENDED_DISCONNECT_REASON_NO_INFO),
+            DisconnectInfo::no_info().description
+        );
+        assert_eq!(
+            error_description(0, expected_extended_reason),
+            DisconnectInfo::no_info().description
+        );
+        assert_ne!(disconnect.description, DisconnectInfo::no_info().description);
     }
 
     #[test]

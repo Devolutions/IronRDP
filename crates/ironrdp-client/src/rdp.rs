@@ -1301,6 +1301,7 @@ pub struct RdpClient {
     graceful_close_receiver: watch::Receiver<bool>,
     auto_reconnect_maximum_attempts: Option<u32>,
     desktop_update_enabled: bool,
+    server_error_info_handler: Option<Box<dyn FnMut(ironrdp_pdu::rdp::server_error_info::ErrorInfo) + Send>>,
     #[cfg(feature = "clipboard")]
     cliprdr_backend_factory: Option<Box<dyn CliprdrBackendFactory + Send>>,
     #[cfg(feature = "rdpdr")]
@@ -1326,6 +1327,7 @@ impl RdpClient {
             graceful_close_receiver,
             auto_reconnect_maximum_attempts: None,
             desktop_update_enabled: false,
+            server_error_info_handler: None,
             #[cfg(feature = "clipboard")]
             cliprdr_backend_factory: None,
             #[cfg(feature = "rdpdr")]
@@ -1378,6 +1380,20 @@ impl RdpClient {
     #[must_use]
     pub fn with_desktop_updates(mut self) -> Self {
         self.desktop_update_enabled = true;
+        self
+    }
+
+    /// Reports typed server error information before attempting to queue its legacy [`RdpOutputEvent::Terminated`].
+    ///
+    /// The handler runs synchronously on the client task and must not block.
+    /// Local closes, connection failures and disconnects without error information do not invoke it.
+    /// Existing termination events and their descriptions are unchanged.
+    #[must_use]
+    pub fn with_server_error_info_handler(
+        mut self,
+        handler: Box<dyn FnMut(ironrdp_pdu::rdp::server_error_info::ErrorInfo) + Send>,
+    ) -> Self {
+        self.server_error_info_handler = Some(handler);
         self
     }
 
@@ -1941,6 +1957,15 @@ impl RdpClient {
                     self.config.connector.monitor_extended_layout = None;
                 }
                 Ok(RdpControlFlow::TerminatedGracefully(reason)) => {
+                    if !self.send_output_event(RdpOutputEvent::Terminated(Ok(reason))).await {
+                        self.emit_user_initiated_termination();
+                    }
+                    break;
+                }
+                Ok(RdpControlFlow::ServerErrorInfo { reason, error_info }) => {
+                    if let Some(handler) = self.server_error_info_handler.as_mut() {
+                        handler(error_info);
+                    }
                     if !self.send_output_event(RdpOutputEvent::Terminated(Ok(reason))).await {
                         self.emit_user_initiated_termination();
                     }
@@ -4829,6 +4854,10 @@ enum RdpControlFlow {
     },
     TransportFailure(SessionError),
     TerminatedGracefully(GracefulDisconnectReason),
+    ServerErrorInfo {
+        reason: GracefulDisconnectReason,
+        error_info: ironrdp_pdu::rdp::server_error_info::ErrorInfo,
+    },
     /// The server sent a Server Redirection PDU during the session.
     ServerRedirection(Box<ServerRedirectionPdu>),
 }
@@ -6943,7 +6972,13 @@ async fn active_session(
         }
     };
 
-    Ok(RdpControlFlow::TerminatedGracefully(disconnect_reason))
+    Ok(match active_stage.take_server_error_info() {
+        Some(error_info) => RdpControlFlow::ServerErrorInfo {
+            reason: disconnect_reason,
+            error_info,
+        },
+        None => RdpControlFlow::TerminatedGracefully(disconnect_reason),
+    })
 }
 
 #[cfg(feature = "clipboard")]

@@ -24,7 +24,10 @@ use ironrdp::pdu::rdp::headers::{
     CompressionFlags, ShareControlHeader, ShareControlPdu, ShareDataHeader, ShareDataPdu,
 };
 use ironrdp::pdu::rdp::refresh_rectangle::RefreshRectanglePdu;
-use ironrdp::pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
+use ironrdp::pdu::rdp::server_error_info::{
+    ErrorInfo, ProtocolIndependentCode, ProtocolIndependentConnectionBrokerCode, ProtocolIndependentLicensingCode,
+    RdpSpecificCode,
+};
 use ironrdp::pdu::rdp::session_info::{
     InfoData, InfoType, LogonInfoVersion1, LogonInfoVersion2, SaveSessionInfoPdu, ServerAutoReconnect,
 };
@@ -2434,7 +2437,8 @@ const UNHURRIED_CLOSE: Duration = Duration::from_secs(60);
 fn assert_reason(reason: Option<session::GracefulDisconnectReason>, expected: ErrorInfo) {
     let got = match &reason {
         Some(session::GracefulDisconnectReason::Other(description)) => Some(description.as_str()),
-        _ => None,
+        Some(session::GracefulDisconnectReason::UserInitiated | session::GracefulDisconnectReason::ServerInitiated)
+        | None => None,
     };
     // oracle: property round-trip
     assert_eq!(
@@ -2690,6 +2694,108 @@ async fn a_disconnect_tells_a_client_without_error_info_that_the_server_ended_th
 async fn a_disconnect_tells_an_error_info_client_the_reason_before_the_ultimatum() {
     let reasons = Box::pin(run_disconnect_probe(true, SessionEnd::Disconnect, false)).await;
     assert_reason_then_ultimatum(&reasons, DISCONNECT_REASON);
+}
+
+// oracle: property round-trip
+#[rstest::rstest]
+#[case::user_logoff(ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::LogoffByUser))]
+#[case::api_logoff(ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::RpcInitiatedLogoff))]
+#[case::idle_timeout(ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::IdleTimeout))]
+#[case::insufficient_privileges(ErrorInfo::ProtocolIndependentCode(
+    ProtocolIndependentCode::ServerInsufficientPrivileges
+))]
+#[case::no_license_server(ErrorInfo::ProtocolIndependentLicensingCode(
+    ProtocolIndependentLicensingCode::NoLicenseServer
+))]
+#[case::broker_destination_not_found(ErrorInfo::ProtocolIndependentConnectionBrokerCode(
+    ProtocolIndependentConnectionBrokerCode::DestinationNotFound
+))]
+#[case::invalid_channel_id(ErrorInfo::RdpSpecificCode(RdpSpecificCode::InvalidChannelId))]
+#[tokio::test]
+async fn server_disconnect_reason_remains_typed_through_tls(#[case] reason: ErrorInfo) {
+    let (legacy_reason, metadata) = run_client_server_disconnect(reason).await;
+    assert_reason(Some(legacy_reason), reason);
+    assert_eq!(metadata, vec![reason], "typed metadata precedes legacy termination");
+}
+
+// oracle: regression Devolutions/IronRDP#2744 (do not reuse metadata for an unclassified disconnect)
+#[tokio::test]
+async fn server_disconnect_without_error_info_does_not_invoke_handler() {
+    let (legacy_reason, metadata) =
+        run_client_server_disconnect(ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::None)).await;
+    assert!(matches!(
+        legacy_reason,
+        session::GracefulDisconnectReason::ServerInitiated
+    ));
+    assert!(metadata.is_empty());
+}
+
+// oracle: regression Devolutions/IronRDP#2744 (local termination has no server metadata)
+#[tokio::test]
+async fn locally_closed_client_does_not_invoke_server_error_info_handler() {
+    use ironrdp_client::rdp::{RdpClient, RdpOutputEvent};
+
+    let config = shutdown_test_client_config(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), USERNAME, PASSWORD, false);
+    let (output_tx, mut output_rx) = ironrdp_client::output_channel::output_channel(1);
+    let (metadata_tx, metadata_rx) = std::sync::mpsc::channel();
+    let client = RdpClient::new(config, output_tx).with_server_error_info_handler(Box::new(move |info| {
+        metadata_tx.send(info).expect("record server error info");
+    }));
+    client.input_sender().request_close();
+    client.run().await;
+    assert!(matches!(
+        output_rx.recv().await,
+        Some(RdpOutputEvent::Terminated(Ok(
+            session::GracefulDisconnectReason::UserInitiated
+        )))
+    ));
+    assert_eq!(metadata_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
+}
+
+async fn run_client_server_disconnect(reason: ErrorInfo) -> (session::GracefulDisconnectReason, Vec<ErrorInfo>) {
+    use ironrdp_client::rdp::{RdpClient, RdpOutputEvent};
+
+    let (display_tx, display_rx) = mpsc::unbounded_channel();
+    let server = tls_server(TestDisplay {
+        rx: Arc::new(Mutex::new(display_rx)),
+        offers_display_control: false,
+    });
+    let events = server.event_sender().clone();
+    with_server(server, display_tx, move |address, _, _, display_tx| async move {
+        let _display_tx = display_tx;
+        let config = shutdown_test_client_config(address, USERNAME, PASSWORD, false);
+        let (output_tx, mut output_rx) = ironrdp_client::output_channel::output_channel(64);
+        let (metadata_tx, metadata_rx) = std::sync::mpsc::channel();
+        let client = RdpClient::new(config, output_tx).with_server_error_info_handler(Box::new(move |info| {
+            metadata_tx.send(info).expect("record server error info");
+        }));
+        let client_task = tokio::task::spawn_local(client.run());
+        let result = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match output_rx.recv().await.expect("client output") {
+                    RdpOutputEvent::Connected => {
+                        events.send(ServerEvent::Disconnect(reason)).expect("disconnect client");
+                    }
+                    RdpOutputEvent::Terminated(result) => {
+                        break Ok((result, metadata_rx.try_iter().collect()));
+                    }
+                    RdpOutputEvent::ConnectionFailure(error) => return Err(error),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("client terminates")
+        .expect("client connects");
+        client_task.await.expect("client task");
+        assert_eq!(
+            metadata_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected),
+            "metadata must be delivered exactly once"
+        );
+        (result.0.expect("legacy graceful termination"), result.1)
+    })
+    .await
 }
 
 /// A client that is behind on reading when the server disconnects it, and still sending input, gets the reason and
