@@ -1070,11 +1070,7 @@ impl<R: Role> Cliprdr<R> {
         }
 
         // Check if locking capability is supported
-        if !self
-            .capabilities
-            .flags()
-            .contains(ClipboardGeneralCapabilityFlags::CAN_LOCK_CLIPDATA)
-        {
+        if !self.is_locking_negotiated() {
             return None;
         }
 
@@ -1479,11 +1475,7 @@ impl<R: Role> Cliprdr<R> {
         if request.data_id.is_none() {
             if let Some(clip_data_id) = self.current_lock_id {
                 request.data_id = Some(clip_data_id);
-            } else if self
-                .capabilities
-                .flags()
-                .contains(ClipboardGeneralCapabilityFlags::CAN_LOCK_CLIPDATA)
-            {
+            } else if self.is_locking_negotiated() {
                 // Locking was negotiated but no lock is active (e.g. all locks
                 // expired). The request will proceed without a clipDataId, which
                 // means the server may serve it from the current (possibly changed)
@@ -2023,11 +2015,13 @@ impl<R: Role> SvcProcessor for Cliprdr<R> {
                 // Lock Clipboard Data PDU.
                 // Without CB_CAN_LOCK_CLIPDATA (2.2.2.1.1.1) no lock exists, so the field names nothing.
                 // xrdp sends clipDataId 0 without locking and expects the current file list to be served.
-                if let Some(clip_data_id) = request.data_id.take_if(|_| !self.is_locking_negotiated()) {
-                    debug!(
-                        stream_id = request.stream_id,
-                        clip_data_id, "Ignoring clipDataId because CB_CAN_LOCK_CLIPDATA is not negotiated"
-                    );
+                if !self.is_locking_negotiated() {
+                    if let Some(clip_data_id) = request.data_id.take() {
+                        trace!(
+                            stream_id = request.stream_id,
+                            clip_data_id, "Ignoring clipDataId because CB_CAN_LOCK_CLIPDATA is not negotiated"
+                        );
+                    }
                 }
 
                 // Determine which file list to use based on clipDataId presence

@@ -563,7 +563,17 @@ fn a_malformed_flag_combination_fails_its_stream_on_the_backend() {
 /// A File Contents Request for the RANGE of file `index`, byte for byte as
 /// xrdp 0.10's chansrv sends it: a `dataLen` of 28 with `clipDataId` set to 0,
 /// followed by four zero bytes outside the declared body.
+///
+/// Built by `clipboard_request_file_data` in
+/// neutrinolabs/xrdp@2e444715dca4b909a16690f0d810601c8ce91c62:sesman/chansrv/clipboard_file.c,
+/// which writes `dataLen` 28, the seven body fields with `clipDataId` 0, then one more
+/// zero `uint32`.
 fn xrdp_range_request(stream_id: u32, index: u32, position: u32, len: u32) -> Vec<u8> {
+    range_request_with_clip_data_id(stream_id, index, position, len, 0)
+}
+
+/// [`xrdp_range_request`] with `clip_data_id` in place of xrdp's 0.
+fn range_request_with_clip_data_id(stream_id: u32, index: u32, position: u32, len: u32, clip_data_id: u32) -> Vec<u8> {
     const CB_FILECONTENTS_REQUEST: u16 = 0x0008;
     const FILECONTENTS_RANGE: u32 = 0x0000_0002;
 
@@ -577,7 +587,7 @@ fn xrdp_range_request(stream_id: u32, index: u32, position: u32, len: u32) -> Ve
     bytes.extend_from_slice(&position.to_le_bytes()); // nPositionLow
     bytes.extend_from_slice(&0u32.to_le_bytes()); // nPositionHigh
     bytes.extend_from_slice(&len.to_le_bytes()); // cbRequested
-    bytes.extend_from_slice(&0u32.to_le_bytes()); // clipDataId
+    bytes.extend_from_slice(&clip_data_id.to_le_bytes()); // clipDataId
     bytes.extend_from_slice(&0u32.to_le_bytes()); // trailing padding
     bytes
 }
@@ -596,6 +606,10 @@ fn client_sharing_one_file(flags: ClipboardGeneralCapabilityFlags) -> CliprdrCli
 }
 
 /// The general flags xrdp 0.10's chansrv advertises: no `CB_CAN_LOCK_CLIPDATA`.
+///
+/// These are the `g_cliprdr_flags` defaults in
+/// neutrinolabs/xrdp@2e444715dca4b909a16690f0d810601c8ce91c62:sesman/chansrv/clipboard.c,
+/// which `clipboard_init` sends as `generalFlags` of its Clipboard Capabilities PDU.
 const XRDP_SERVER_FLAGS: ClipboardGeneralCapabilityFlags = ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES
     .union(ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED)
     .union(ClipboardGeneralCapabilityFlags::FILECLIP_NO_FILE_PATHS);
@@ -610,11 +624,7 @@ fn a_clip_data_id_without_negotiated_locking_is_served_from_the_current_list() {
 
     let messages = cliprdr.process(&xrdp_range_request(7, 0, 0, 10)).unwrap();
 
-    assert!(
-        messages.is_empty(),
-        "without CB_CAN_LOCK_CLIPDATA no lock can exist, so clipDataId names nothing \
-         and the request must reach the backend instead of failing"
-    );
+    assert_no_error_response(&messages);
     let backend = cliprdr.downcast_backend::<TimedRecordingBackend>().unwrap();
     assert_eq!(
         backend.file_requests,
@@ -628,6 +638,46 @@ fn a_clip_data_id_without_negotiated_locking_is_served_from_the_current_list() {
         }],
         "the backend must serve the current file list, not a lock the peer never took"
     );
+}
+
+// oracle: spec MS-RDPECLIP §2.2.5.3 (clipDataId identifies data tagged by a prior Lock Clipboard Data PDU)
+// oracle: spec MS-RDPECLIP §2.2.2.1.1.1 (locking is supported only through CB_CAN_LOCK_CLIPDATA)
+#[test]
+fn a_nonzero_clip_data_id_without_negotiated_locking_is_served_from_the_current_list() {
+    let mut cliprdr = client_sharing_one_file(XRDP_SERVER_FLAGS);
+
+    let messages = cliprdr
+        .process(&range_request_with_clip_data_id(7, 0, 0, 10, 7))
+        .unwrap();
+
+    assert_no_error_response(&messages);
+    let backend = cliprdr.downcast_backend::<TimedRecordingBackend>().unwrap();
+    assert_eq!(
+        backend.file_requests,
+        vec![FileContentsRequest {
+            stream_id: 7,
+            index: 0,
+            flags: FileContentsFlags::RANGE,
+            position: 0,
+            requested_size: 10,
+            data_id: None,
+        }],
+        "without CB_CAN_LOCK_CLIPDATA any clipDataId names nothing, zero or not"
+    );
+}
+
+/// Without `CB_CAN_LOCK_CLIPDATA` no lock can exist, so a clipDataId names nothing
+/// and the request must not be answered with a failure.
+fn assert_no_error_response(messages: &[SvcMessage]) {
+    for message in messages {
+        decode_pdu!(message => bytes, pdu);
+        if let ClipboardPdu::FileContentsResponse(response) = pdu {
+            assert!(
+                !response.is_error(),
+                "the request must reach the backend instead of failing"
+            );
+        }
+    }
 }
 
 // oracle: spec MS-RDPECLIP §3.1.5.4.6 (a present clipDataId MUST select the locked File Stream data)
