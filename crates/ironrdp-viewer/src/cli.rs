@@ -8,7 +8,7 @@ use clap::Parser;
 use clap::clap_derive::ValueEnum;
 use ironrdp::client::config::{
     ClipboardType as ResolvedClipboardType, Config, ConfigBuilder, Destination, DriveRedirection, DvcProxyInfo,
-    MissingField, TransportKind, VmConnectMode,
+    MissingField, TransportKind, TwainBackend, TwainRedirectionConfig, VmConnectMode,
 };
 use ironrdp::client::usb::UsbRedirectionConfig;
 use ironrdp::pdu::rdp::capability_sets::{MajorPlatformType, client_codecs_capabilities};
@@ -437,6 +437,20 @@ struct Args {
     #[clap(long, value_name = "QUEUE")]
     printer_default: Option<String>,
 
+    /// Redirect a local TWAIN scanner through the 64-bit TWAIN data source manager (`TWAINDSM.dll`).
+    ///
+    /// Windows only; elsewhere, every scanner request fails.
+    #[clap(long)]
+    twain: bool,
+
+    /// Product name of the TWAIN scanner to redirect; defaults to the data source manager's default.
+    #[clap(long, value_name = "PRODUCT", requires = "twain")]
+    twain_scanner: Option<String>,
+
+    /// Path of Windows App's `RdpTwainProxy.exe`, used when `TWAINDSM.dll` is not installed.
+    #[clap(long, value_name = "PATH", requires = "twain")]
+    twain_proxy: Option<PathBuf>,
+
     /// Redirect a local directory as a drive named NAME (repeatable).
     ///
     /// PATH may be a volume root (`E:\`) or a directory on one. Windows only.
@@ -743,6 +757,9 @@ impl ViewerConfig {
                 anyhow::bail!(
                     "--rpc cannot be combined with printer options; pass redirectprinters in the connect properties"
                 );
+            }
+            if args.twain {
+                anyhow::bail!("--rpc cannot be combined with --twain");
             }
             if !args.serial.is_empty() || !args.parallel.is_empty() {
                 anyhow::bail!(
@@ -1171,6 +1188,13 @@ fn apply_cli_to_builder(
         builder = builder.with_drawing_orders(true);
     }
 
+    if args.twain {
+        builder = builder.with_twain_redirection(Some(TwainRedirectionConfig {
+            backend: TwainBackend::Auto,
+            scanner: args.twain_scanner,
+            proxy_path: args.twain_proxy,
+        }));
+    }
     if args.microphone {
         builder = builder.with_audio_capture(true);
     }

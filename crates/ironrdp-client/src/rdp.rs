@@ -924,6 +924,18 @@ impl RdpInputSender {
         self.input_sender.send(event).await.is_ok()
     }
 
+    /// Queues `event` from a thread outside the async runtime, waiting for room in the bounded input queue.
+    ///
+    /// Returns `false` once the session has stopped reading input.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called from an asynchronous execution context.
+    #[cfg(feature = "twain")]
+    pub(crate) fn blocking_send(&self, event: RdpInputEvent) -> bool {
+        self.input_sender.blocking_send(event).is_ok()
+    }
+
     /// Queues a RemoteApp launch without allowing the ordinary input queue to grow unbounded.
     pub fn try_send_rail_execute(&self, execute: ExecutePdu) -> Result<(), mpsc::error::TrySendError<RdpInputEvent>> {
         self.input_sender.try_send(RdpInputEvent::RailExecute(execute))
@@ -2685,7 +2697,8 @@ fn build_connector(
         all(windows, feature = "camera"),
         feature = "usb",
         feature = "entra-auth",
-        feature = "remote-assistance"
+        feature = "remote-assistance",
+        feature = "twain"
     )))]
     let _ = input_sender;
     #[cfg(not(feature = "clipboard"))]
@@ -3041,6 +3054,12 @@ fn build_connector(
     #[cfg(feature = "pnp")]
     if let Some(pnp) = config.channels.pnp.as_ref().filter(|_| pnp_allowed) {
         drdynvc = crate::pnp::attach(drdynvc, pnp, input_sender);
+    }
+
+    // TWAIN scanner redirection.
+    #[cfg(feature = "twain")]
+    if let Some(twain) = &config.channels.twain {
+        drdynvc = crate::twain::attach(drdynvc, twain, input_sender);
     }
 
     // Sound turned off at runtime, or compiled out, leaves no local playback backend.

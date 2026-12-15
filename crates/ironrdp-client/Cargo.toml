@@ -83,6 +83,8 @@ camera = ["dep:ironrdp-rdpecam", "dep:ironrdp-rdpecam-native"]
 usb = ["dep:ironrdp-rdpeusb", "dep:ironrdp-rdpeusb-native"]
 # MS-RDPEPNP Plug and Play device redirection through an embedder-supplied backend.
 pnp = ["dep:ironrdp-rdpepnp"]
+# TWAIN scanner redirection through the TWAIN data source manager or Windows App's proxy. Windows only.
+twain = ["dep:ironrdp-rdptwain", "dep:ironrdp-rdptwain-native"]
 cloud = [
     "dep:base64",
     "dep:picky",
@@ -142,6 +144,7 @@ all = [
     "udp",
     "usb",
     "pnp",
+    "twain",
     "cloud",
     "entra-auth",
 ]
@@ -186,6 +189,7 @@ ironrdp-rdpegt = { path = "../ironrdp-rdpegt", version = "0.2", optional = true 
 ironrdp-rdpevor = { path = "../ironrdp-rdpevor", version = "0.2", optional = true }
 ironrdp-rdpeusb = { path = "../ironrdp-rdpeusb", version = "0.2", optional = true }
 ironrdp-rdpepnp = { path = "../ironrdp-rdpepnp", version = "0.1", optional = true } # public
+ironrdp-rdptwain = { path = "../ironrdp-rdptwain", version = "0.1.0", optional = true }
 
 # Optional backend crates (activated by features above)
 ironrdp-rdpsnd-native = { path = "../ironrdp-rdpsnd-native", version = "0.9", optional = true } # public
@@ -193,6 +197,7 @@ ironrdp-cliprdr-native = { path = "../ironrdp-cliprdr-native", version = "0.9", 
 ironrdp-mstsgu = { path = "../ironrdp-mstsgu", version = "0.1.1", optional = true } # public
 ironrdp-dvc-pipe-proxy = { path = "../ironrdp-dvc-pipe-proxy", version = "0.7", optional = true }
 ironrdp-rdpeusb-native = { path = "../ironrdp-rdpeusb-native", version = "0.1", optional = true } # public
+ironrdp-rdptwain-native = { path = "../ironrdp-rdptwain-native", version = "0.1.0", optional = true } # public
 
 # Logging
 tracing = { version = "0.1", features = ["log"] }

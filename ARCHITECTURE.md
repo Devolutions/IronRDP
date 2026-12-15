@@ -179,6 +179,12 @@ Input events reuse the fast-path input event type from `ironrdp-pdu`, whose wire
 Windows 365 battery status, power request, screen capture redirection, and virtual desktop control dynamic channel clients and PDU codecs, following the Windows App client because no Microsoft Open Specification documents the channels.
 The crate takes battery readings and screenshots from its caller, reports power-request changes, save results, and switch-to-local and local-action requests through handlers, and performs no I/O.
 
+#### [`crates/ironrdp-rdptwain`](./crates/ironrdp-rdptwain)
+
+TWAIN scanner redirection dynamic channel client and PDU codecs, following the Windows App client because no Microsoft Open Specification documents the channel.
+The crate forwards each TWAIN request to a local data source manager through a handler and performs no I/O.
+The local backends live in [`crates/ironrdp-rdptwain-native`](./crates/ironrdp-rdptwain-native).
+
 #### [`crates/ironrdp-rdpewa`](./crates/ironrdp-rdpewa)
 
 RDPEWA dynamic virtual channel for WebAuthn redirection as described in MS-RDPEWA.
@@ -353,6 +359,12 @@ Native CLIPRDR backend implementations.
 
 Windows touch and pen injection for RDPEI server consumers.
 Owns native input devices and contact timing without coupling injection to a server runtime or companion process.
+
+#### [`crates/ironrdp-rdptwain-native`](./crates/ironrdp-rdptwain-native)
+
+Local TWAIN backends for the `ironrdp-rdptwain` client: the 64-bit TWAIN 2 data source manager in process, or Windows App's 32-bit `RdpTwainProxy.exe` over its named pipe.
+Requests run on a worker thread, so a request that waits for the user does not hold the session loop.
+[`crates/ironrdp-client`](./crates/ironrdp-client) integrates it through its optional `twain` feature.
 
 #### [`crates/ironrdp-rdpeusb-native`](./crates/ironrdp-rdpeusb-native)
 

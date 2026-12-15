@@ -52,6 +52,7 @@ mod rdpeusb;
 mod rdpevor;
 mod rdpewa;
 mod rdpsnd;
+mod rdptwain;
 mod server;
 mod server_name;
 mod server_session;

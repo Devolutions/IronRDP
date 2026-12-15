@@ -45,6 +45,8 @@ pub mod rdp;
 pub mod telemetry;
 #[cfg(feature = "text-input")]
 mod text_input;
+#[cfg(feature = "twain")]
+mod twain;
 #[cfg(feature = "video")]
 pub mod video;
 #[cfg(all(windows, feature = "wslg"))]

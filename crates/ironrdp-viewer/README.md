@@ -46,6 +46,8 @@ Jobs are sent to the local queue as `RAW` data, so the remote host needs a print
 Printing preferences changed on the server are saved per server under `%APPDATA%\ironrdp-agent\printer-cache` (or `IRONRDP_AGENT_PRINTER_CACHE`) and restored on the next connection.
 Easy Print/XPS is not supported.
 
+On Windows, pass `--twain` to redirect a TWAIN scanner through the 64-bit TWAIN data source manager (`TWAINDSM.dll`), `--twain-scanner <product>` to pick one other than the default source, and `--twain-proxy <path>` to fall back to Windows App's `RdpTwainProxy.exe` for scanners that only have 32-bit drivers.
+
 On Windows, pass `--serial COM3` or `--parallel LPT1` (repeatable, or `all`) to redirect local serial and parallel ports; `redirectcomports:i:1` in a `.rdp` file redirects all of them.
 The ports present when the session connects are announced under their local names, such as `COM3`, which Windows servers use for the port inside the session.
 A redirected port is held open locally only while a remote application has it open.

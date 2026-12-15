@@ -92,6 +92,9 @@ Through an RD Gateway, USB redirection follows the gateway's Plug and Play devic
 The optional `pnp` feature redirects Plug and Play devices over MS-RDPEPNP with [`ironrdp-rdpepnp`](../ironrdp-rdpepnp).
 No native backend exists: the embedder passes the device descriptions and a `PnpBackend` factory to `ConfigBuilder::with_pnp_redirection`.
 
+The optional `twain` feature redirects a TWAIN scanner over `Microsoft::Windows::RDS::TWAINRedirection` with [`ironrdp-rdptwain-native`](../ironrdp-rdptwain-native), turned on with `ConfigBuilder::with_twain_redirection`.
+Windows App has no `.rdp` property for it, only a group policy, so neither does this client.
+
 For the end-user RDP client binary, see [`ironrdp-viewer`](../ironrdp-viewer).
 
 ## Cloud discovery and browser handoff

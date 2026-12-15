@@ -84,6 +84,8 @@ ironrdp-rdpewa.path = "../ironrdp-rdpewa"
 ironrdp-usb.path = "../ironrdp-usb"
 ironrdp-w365.path = "../ironrdp-w365"
 ironrdp-rdpsnd = { path = "../ironrdp-rdpsnd", features = ["__test"] }
+ironrdp-rdptwain.path = "../ironrdp-rdptwain"
+ironrdp-rdptwain-native.path = "../ironrdp-rdptwain-native"
 ironrdp-server = { path = "../ironrdp-server", features = ["qoiz", "__test", "egfx", "text-input"] }
 ironrdp-server-session.path = "../ironrdp-server-session"
 ironrdp-session = { path = "../ironrdp-session", features = ["qoi", "qoiz-zrip", "qoiz-zstd", "__test"] }
