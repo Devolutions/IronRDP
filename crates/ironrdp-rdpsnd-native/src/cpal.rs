@@ -659,7 +659,6 @@ impl RdpsndClientHandler for RdpsndBackend {
             }
         }
     }
-
 }
 
 /// Body of the stream thread: keeps a CPAL stream open on the selected device until `ended`.
