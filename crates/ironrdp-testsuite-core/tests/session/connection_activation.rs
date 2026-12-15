@@ -791,6 +791,55 @@ fn demand_active_on_the_io_channel_ends_bootstrapping() {
     assert!(!connector.should_perform_multitransport());
 }
 
+// oracle: spec MS-RDPBCGR 2.2.5.2 "Server Status Info PDU" (sent before the session is active) and
+// MS-RDPBCGR 1.3.1.1 "Connection Sequence" (multitransport requests precede the Demand Active PDU).
+#[test]
+fn status_info_during_bootstrapping_keeps_multitransport_requests_answered() {
+    let mut connector = multitransport_bootstrapping_connector();
+    let mut output = WriteBuf::new();
+
+    let request = |request_id| {
+        encode_server_multitransport_request(
+            &multitransport_request(request_id, RequestedProtocol::UdpFecR),
+            MESSAGE_CHANNEL_ID,
+        )
+    };
+
+    connector.step(&request(1), None, &mut output).unwrap();
+    connector
+        .complete_multitransport(MultitransportResult::Success, &mut output)
+        .unwrap();
+
+    let written = connector
+        .step(&status_info_frame(0x0503u32.to_le_bytes().to_vec()), None, &mut output)
+        .unwrap();
+    assert_eq!(written, Written::Nothing);
+    assert!(
+        matches!(
+            connector.state,
+            ClientConnectorState::MultitransportBootstrapping { requests_seen: 1, .. }
+        ),
+        "a Status Info PDU must leave the connector bootstrapping, with the requests seen so far kept"
+    );
+
+    connector.step(&request(2), None, &mut output).unwrap();
+    assert!(
+        connector.should_perform_multitransport(),
+        "a multitransport request after the Status Info PDU must still be surfaced"
+    );
+    assert_eq!(connector.multitransport_request().unwrap().request_id, 2);
+    connector
+        .complete_multitransport(MultitransportResult::Success, &mut output)
+        .unwrap();
+
+    let demand_active = encode_server_share_control(ShareControlPdu::ServerDemandActive(SERVER_DEMAND_ACTIVE.clone()));
+    connector.step(&demand_active, None, &mut output).unwrap();
+    assert!(matches!(
+        connector.state,
+        ClientConnectorState::ConnectionFinalization { .. }
+    ));
+}
+
 #[test]
 fn should_perform_multitransport_reflects_pending_state() {
     let connector = multitransport_pending_connector(true, multitransport_request(1, RequestedProtocol::UdpFecR));
