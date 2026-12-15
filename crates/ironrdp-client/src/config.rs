@@ -539,7 +539,7 @@ pub struct ChannelConfig {
     /// [`cloud_pc_launch_mode`](Self::cloud_pc_launch_mode) marks.
     ///
     /// `None` reads it from the registry when the configuration is built, as Windows App does, on Windows only;
-    /// elsewhere it allows every redirection.
+    /// elsewhere it allows every redirection. A built configuration holds the policy it applied.
     #[cfg(feature = "w365")]
     pub cloud_pc_policy: Option<crate::cloud_pc_policy::CloudPcRedirectionPolicy>,
 

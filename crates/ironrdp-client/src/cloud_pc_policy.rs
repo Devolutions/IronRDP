@@ -145,6 +145,8 @@ impl CloudPcRedirectionPolicy {
             if !self.printers {
                 channels.rdpdr.printers = false;
             }
+            // An embedder's RDPDR backend factory can supply drives without this selection; `allows_drives` covers
+            // those when the connection is built.
             if !self.drives {
                 channels.rdpdr.drives = crate::config::DriveRedirection::default();
             }
@@ -180,8 +182,8 @@ impl CloudPcRedirectionPolicy {
 
 /// Applies the policy to a Windows 365 Switch launch, which `channels.cloud_pc_launch_mode` marks.
 ///
-/// `channels.cloud_pc_policy` supplies the policy; without one, it is read from the registry on Windows and every
-/// redirection is allowed elsewhere.
+/// `channels.cloud_pc_policy` supplies the policy; without one, it is read from the registry on Windows, and kept in
+/// `channels.cloud_pc_policy` for [`allows_drives`], and every redirection is allowed elsewhere.
 pub(crate) fn enforce(channels: &mut ChannelConfig) -> io::Result<()> {
     if !channels
         .cloud_pc_launch_mode
@@ -197,7 +199,21 @@ pub(crate) fn enforce(channels: &mut ChannelConfig) -> io::Result<()> {
         None => return Ok(()),
     };
     policy.apply(channels);
+    channels.cloud_pc_policy = Some(policy);
     Ok(())
+}
+
+/// Whether the policy of a Windows 365 Switch launch allows drive redirection, including drives an RDPDR backend
+/// factory supplies or connects later, which [`CloudPcRedirectionPolicy::apply`] cannot remove from the
+/// configuration.
+///
+/// Reads the policy [`enforce`] resolved; before that, a launch without a policy allows drives.
+#[cfg(feature = "rdpdr")]
+pub(crate) fn allows_drives(channels: &ChannelConfig) -> bool {
+    !channels
+        .cloud_pc_launch_mode
+        .is_some_and(CloudPcLaunchMode::applies_redirection_policy)
+        || channels.cloud_pc_policy.is_none_or(|policy| policy.drives)
 }
 
 // UNTESTED: reading the values from the registry; the tests supply the values, since writing the current user's

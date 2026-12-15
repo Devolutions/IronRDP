@@ -2240,6 +2240,17 @@ impl RdpdrDevicePolicy {
     };
     #[cfg(not(feature = "rdpdr"))]
     const ALLOW_ALL: Self = Self;
+
+    /// Narrows the policy by the configuration's own denials that the RDPDR configuration cannot express: the drive
+    /// denial of a Windows 365 Switch launch covers the drives the backend factory supplies or connects later.
+    #[cfg(feature = "rdpdr")]
+    fn restricted_by(self, channels: &crate::config::ChannelConfig) -> Self {
+        #[cfg(feature = "w365")]
+        let drives = self.drives && crate::cloud_pc_policy::allows_drives(channels);
+        #[cfg(not(feature = "w365"))]
+        let (drives, _) = (self.drives, channels);
+        Self { drives, ..self }
+    }
 }
 
 #[cfg(all(
@@ -3194,6 +3205,8 @@ fn build_connector(
         connector = connector.with_static_channel(remdesk).with_static_channel(encomsp);
     }
 
+    #[cfg(feature = "rdpdr")]
+    let rdpdr_policy = rdpdr_policy.restricted_by(&config.channels);
     #[cfg(feature = "rdpdr")]
     let rdpdr_channel = build_rdpdr_channel(rdpdr_factory, &config.channels.rdpdr, rdpdr_policy)?.or_else(|| {
         config
@@ -8195,6 +8208,54 @@ mod tests {
                 .is_none()
         );
         assert_eq!(factory.builds.load(Ordering::SeqCst), 1);
+    }
+
+    // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-w365/PROTOCOL.md §Boot and Switch redirection policy (AllowLocalHardDriveRedirection 0 turns drive redirection off whatever the connection asks)
+    #[cfg(all(feature = "rdpdr", feature = "w365"))]
+    #[test]
+    fn switch_drive_denial_drops_factory_drives_and_hotplug() {
+        use crate::cloud_pc_policy::{CloudPcLaunchMode, CloudPcRedirectionPolicy};
+
+        let factory =
+            || CountingRdpdrFactory::new(vec![RdpdrDrive::new(42, "fixtures".to_owned())]).with_drive_hotplug();
+        let channels = |mode| crate::config::ChannelConfig {
+            rdpdr: crate::config::RdpdrConfig {
+                #[cfg(feature = "smartcard")]
+                smartcard: false,
+                ..Default::default()
+            },
+            cloud_pc_launch_mode: mode,
+            cloud_pc_policy: Some(CloudPcRedirectionPolicy {
+                drives: false,
+                ..CloudPcRedirectionPolicy::default()
+            }),
+            ..Default::default()
+        };
+
+        let switch = channels(Some(CloudPcLaunchMode::FastSwitch));
+        let policy = RdpdrDevicePolicy::ALLOW_ALL.restricted_by(&switch);
+        assert!(!policy.drives);
+        assert!(policy.printers && policy.ports);
+        let switch_factory = factory();
+        assert!(
+            build_rdpdr_channel(Some(&switch_factory), &switch.rdpdr, policy)
+                .expect("drive-denied RDPDR should not fail")
+                .is_none(),
+            "a factory's initial and hotplugged drives are dropped"
+        );
+
+        // Boot launches apply no policy.
+        let boot = channels(Some(CloudPcLaunchMode::BootToCloud));
+        let boot_factory = factory();
+        assert!(
+            build_rdpdr_channel(
+                Some(&boot_factory),
+                &boot.rdpdr,
+                RdpdrDevicePolicy::ALLOW_ALL.restricted_by(&boot)
+            )
+            .expect("Boot RDPDR should build")
+            .is_some()
+        );
     }
 
     #[cfg(all(feature = "rdpdr", feature = "smartcard"))]
