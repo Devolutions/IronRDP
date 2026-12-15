@@ -1,8 +1,8 @@
 //! Local endpoints for audio endpoint redirection (`RDPAUDIO_*` channels).
 //!
-//! [`NativeEndpointProvider`] lists the host's playback and capture devices for the device enumerator channel, and
-//! [`NativePlaybackEndpoint`] and [`NativeCaptureEndpoint`] play and capture one data channel's stream on the device
-//! the server selects.
+//! [`NativeEndpointProvider`] lists the host's playback and capture devices for the device enumerator channel.
+//! [`RdpsndBackend`] implements [`PlaybackEndpoint`] and [`RdpeaiCaptureBackend`] implements [`CaptureEndpoint`], so
+//! each plays or captures one data channel's stream on the device the server selects.
 
 use std::collections::HashMap;
 

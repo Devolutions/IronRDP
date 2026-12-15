@@ -16,7 +16,10 @@ use crate::{AudioDeviceType, AudioEndpoint, AudioEndpointConfig, AudioEndpointPr
 #[derive(Clone)]
 pub struct AudioEndpointRedirection {
     shared: Arc<Mutex<Shared>>,
-    /// Locked apart from `shared`, so that listing endpoints does not hold up the data channels' device lookups.
+    /// Locked apart from `shared`, so that listing endpoints does not hold up the data channels' device lookups when an
+    /// embedder processes channels on several threads.
+    ///
+    /// Never locked while `shared` is held.
     provider: Arc<Mutex<Box<dyn AudioEndpointProvider>>>,
 }
 

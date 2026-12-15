@@ -100,7 +100,7 @@ proptest! {
         }
     }
 
-    // oracle: mutant a fitting persistent ID replaced
+    // oracle: reference crates/ironrdp-rdpaudio/PROTOCOL.md section Device list (the persistentId sent is the endpoint's own persistent ID); mutant a fitting persistent ID replaced
     #[test]
     fn a_fitting_persistent_id_is_kept(name in any_text(), persistent_id in any_text()) {
         prop_assume!(persistent_id.encode_utf16().count() <= MAX_PERSISTENT_ID_CHARS);

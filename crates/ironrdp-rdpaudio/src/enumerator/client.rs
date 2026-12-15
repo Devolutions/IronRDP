@@ -56,7 +56,10 @@ impl DeviceEnumeratorClient {
         shared.negotiated.playback |= playback;
         shared.negotiated.capture |= capture;
 
-        let lists = shared.endpoints.get_or_insert_with(|| enumerated.unwrap_or_default());
+        // `endpoints` is never cleared, so it is still unset only if it was unset above, where `enumerated` was listed.
+        let lists = shared
+            .endpoints
+            .get_or_insert_with(|| enumerated.expect("endpoints listed while none were recorded"));
 
         let Directions {
             playback: list_playback,
@@ -112,29 +115,25 @@ impl DeviceEnumeratorClient {
             return;
         };
         let list = lists.list_mut(device_type);
-        if !list.iter().any(|listed| listed.device_id == device_id) {
+        let Some(matched) = list.iter().find(|listed| listed.device_id == device_id) else {
             warn!(
                 ?device_type,
                 device_id, "Ignoring an unknown server default audio device"
             );
             return;
-        }
+        };
 
-        let mut new_default = None;
+        let mut new_default = matched.endpoint.clone();
+        new_default.is_default = true;
         for listed in list.iter_mut() {
             listed.endpoint.is_default = listed.device_id == device_id;
-            if listed.endpoint.is_default {
-                debug!(?device_type, device_id, "Server default audio device changed");
-                new_default = Some(listed.endpoint.clone());
-            }
         }
         drop(guard);
+        debug!(?device_type, device_id, "Server default audio device changed");
         // The provider is told outside the shared lock, as it is in `on_capabilities`.
-        if let Some(endpoint) = new_default {
-            self.redirection
-                .lock_provider()
-                .server_default_changed(device_type, &endpoint);
-        }
+        self.redirection
+            .lock_provider()
+            .server_default_changed(device_type, &new_default);
     }
 }
 
