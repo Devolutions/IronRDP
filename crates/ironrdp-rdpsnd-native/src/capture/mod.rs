@@ -688,6 +688,75 @@ mod tests {
         (state, rx)
     }
 
+    // oracle: mutant selecting the wrong raw reader, treating unsigned silence as zero
+    // or failing to scale floating-point samples to the signed 16-bit wire range.
+    #[test]
+    fn selected_readers_deliver_native_silence_and_extrema_as_little_endian_pcm() {
+        macro_rules! check {
+            ($ty:ty, $low:expr, $silence:expr, $high:expr, $peak_low_byte:expr) => {{
+                let (state, rx) = mono_packet_sink();
+                let requested = stream_config(&pcm_format(1, 16_000, 16));
+                let format = <$ty as cpal::SizedSample>::FORMAT;
+                let read = open_input_stream(
+                    &requested,
+                    &state,
+                    || {
+                        Some(cpal::SupportedStreamConfig::new(
+                            1,
+                            16_000,
+                            cpal::SupportedBufferSize::Unknown,
+                            format,
+                        ))
+                    },
+                    |_, candidate, reader| {
+                        if candidate == format {
+                            Ok(reader)
+                        } else {
+                            Err("unsupported sample type".to_owned())
+                        }
+                    },
+                )
+                .unwrap();
+
+                let mut samples: [$ty; 4] = [$low, $silence, $high, $silence];
+                // SAFETY: this initialized array has exactly four samples of the
+                // selected CPAL type. The synchronous callback only borrows it,
+                // and both the data view and the callback end before it is dropped.
+                let data = unsafe { cpal::Data::from_parts(samples.as_mut_ptr().cast(), samples.len(), format) };
+                read(&data, &state, &CaptureStopSignal::new());
+                assert_eq!(rx.try_recv().unwrap(), [0, 128, 0, 0], "{format}");
+                assert_eq!(rx.try_recv().unwrap(), [$peak_low_byte, 127, 0, 0], "{format}");
+                assert!(rx.try_recv().is_err());
+            }};
+        }
+
+        // Eight-bit PCM shifts left by eight, so its positive peak is 0x7f00.
+        check!(i8, i8::MIN, 0, i8::MAX, 0);
+        check!(u8, 0, 128, u8::MAX, 0);
+        check!(i16, i16::MIN, 0, i16::MAX, 255);
+        check!(u16, 0, 1 << 15, u16::MAX, 255);
+        check!(
+            cpal::I24,
+            cpal::I24::new(-8_388_608).unwrap(),
+            cpal::I24::new(0).unwrap(),
+            cpal::I24::new(8_388_607).unwrap(),
+            255
+        );
+        check!(
+            cpal::U24,
+            cpal::U24::new(0).unwrap(),
+            cpal::U24::new(8_388_608).unwrap(),
+            cpal::U24::new(16_777_215).unwrap(),
+            255
+        );
+        check!(i32, i32::MIN, 0, i32::MAX, 255);
+        check!(u32, 0, 1 << 31, u32::MAX, 255);
+        check!(i64, i64::MIN, 0, i64::MAX, 255);
+        check!(u64, 0, 1 << 63, u64::MAX, 255);
+        check!(f32, -1.0, 0.0, 1.0, 255);
+        check!(f64, -1.0, 0.0, 1.0, 255);
+    }
+
     // oracle: mutant probing a device default even when the requested layout opens.
     #[test]
     fn successful_capture_does_not_query_the_device_default() {
