@@ -1277,6 +1277,61 @@ fn drive_directory_control_with_unknown_minor_function_is_completed_as_unsuccess
     assert_eq!(encoded.len(), 16); // Header-only DR_DEVICE_IOCOMPLETION
 }
 
+/// Encodes a Device I/O Request header for the acknowledged drive with any MajorFunction value,
+/// including ones `MajorFunction` cannot represent.
+fn encoded_raw_drive_device_io_request(device_id: u32, major_function: u32) -> Vec<u8> {
+    let mut encoded = vec![0x72, 0x44, 0x52, 0x49]; // RDPDR + DEVICE_IOREQUEST
+    encoded.extend_from_slice(&device_id.to_le_bytes()); // DeviceId
+    encoded.extend_from_slice(&1u32.to_le_bytes()); // FileId
+    encoded.extend_from_slice(&0x100u32.to_le_bytes()); // CompletionId
+    encoded.extend_from_slice(&major_function.to_le_bytes()); // MajorFunction
+    encoded.extend_from_slice(&0u32.to_le_bytes()); // MinorFunction
+    encoded
+}
+
+// oracle: regression #2781
+// oracle: spec MS-RDPEFS §3.1.5.2 - a MajorFunction not described by the protocol SHOULD be completed with
+// STATUS_UNSUCCESSFUL.
+#[rstest]
+#[case::shutdown(0x10)]
+#[case::cleanup(0x12)]
+#[case::outside_the_irp_range(0xdead_beef)]
+fn drive_irp_with_unknown_major_function_is_completed_as_unsuccessful(#[case] major_function: u32) {
+    let mut rdpdr = acknowledged_drive();
+    let mut request = encoded_raw_drive_device_io_request(42, major_function);
+    request.extend_from_slice(&[0xAA; 7]); // A body the protocol does not describe
+
+    let encoded = single_drive_completion(&mut rdpdr, &request, NtStatus::UNSUCCESSFUL);
+    assert_eq!(encoded.len(), 16); // Header-only DR_DEVICE_IOCOMPLETION
+
+    // The channel keeps serving the drive.
+    let mut request = encoded_drive_device_io_request(MajorFunction::Close, MinorFunction::from(0));
+    request.extend_from_slice(&[0; 32]); // Padding
+    let error = rdpdr.process(&request).unwrap_err();
+    assert!(
+        error.to_string().contains("noop RDPDR backend"),
+        "expected the backend to receive the close, got: {error}"
+    );
+}
+
+// oracle: spec MS-RDPEFS §3.1.5.2 - a request for a DeviceId that was not announced SHOULD be ignored.
+#[test]
+fn irp_with_unknown_major_function_for_an_unannounced_device_is_ignored() {
+    let mut rdpdr = acknowledged_drive();
+    let request = encoded_raw_drive_device_io_request(7, 0x10);
+
+    assert!(rdpdr.process(&request).unwrap().is_empty());
+}
+
+#[test]
+fn device_io_request_with_unknown_major_function_cut_short_is_still_a_decode_error() {
+    let mut rdpdr = acknowledged_drive();
+    let mut request = encoded_raw_drive_device_io_request(42, 0x10);
+    request.pop();
+
+    assert!(rdpdr.process(&request).is_err());
+}
+
 #[test]
 fn malformed_unsupported_drive_irps_are_still_decode_errors() {
     let mut rdpdr = acknowledged_drive();
