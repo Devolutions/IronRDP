@@ -1,0 +1,129 @@
+# Audio endpoint redirection wire formats
+
+No Microsoft Open Specification documents the `RDPAUDIO_DEVICE_ENUMERATOR`, `RDPAUDIO_OUTPUT_DATA`, and `RDPAUDIO_INPUT_DATA` dynamic virtual channels.
+This note describes the layouts and rules IronRDP implements for them, following the Windows App 2.0.1747.0 client, so the `oracle: reference` markers in their tests have one place to point to.
+
+All binary fields are little-endian.
+Strings are UTF-16LE and end with a NUL code unit.
+
+## Overview
+
+The channels let a server use several local audio endpoints at once instead of the single playback and capture devices of `AUDIO_PLAYBACK_DVC` and `AUDIO_INPUT`.
+The client lists its endpoints on the device enumerator channel, and the server opens one data channel per stream and binds it to a listed endpoint by its device ID.
+
+Windows App registers the channels only when the `RedirectMultipleAudioDevices` setting is on:
+
+- the device enumerator channel always,
+- `RDPAUDIO_OUTPUT_DATA` when audio plays on the local computer (`audiomode:i:0`),
+- `RDPAUDIO_INPUT_DATA` when microphone redirection is on (`audiocapturemode:i:1`).
+
+It enumerates the endpoints once, when the session starts, with `IMMDeviceEnumerator::EnumAudioEndpoints` for active endpoints, and does not report endpoints that appear or disappear later.
+
+## Device enumerator channel
+
+`RDPAUDIO_DEVICE_ENUMERATOR`.
+
+Every PDU starts with an 8-bit `msgType` and has no length field.
+The client ignores an empty PDU, a PDU shorter than its type requires, and a type it does not know; it ignores bytes past the fields it reads.
+
+| Type | Name | Direction | Length | Body after `msgType` |
+| --- | --- | --- | --- | --- |
+| 1 | Capabilities | both | at least 13 | `version` u32, `flags` u32, `reserved` u32 |
+| 2 | Device list | client to server | variable | `deviceCount` u32, then `deviceCount` device entries |
+| 6 | Set default device | server to client | at least 9 | `deviceType` u32, `deviceId` u32 |
+
+### Capabilities
+
+`flags` bit `0x1` stands for playback endpoints and bit `0x2` for capture endpoints.
+The client logs the server's `version` and `reserved` values and does not check them.
+
+The client answers the server's capabilities with:
+
+1. its own capabilities PDU, with `version` 1, `reserved` 0, and the `flags` bits the server set for directions the client enables;
+2. a device list.
+
+A direction negotiated by one capabilities exchange stays negotiated: a later exchange can add a direction to the device list but never removes one.
+
+### Device list
+
+The list holds the playback endpoints first, then the capture endpoints, each only when its direction is negotiated.
+Each entry is:
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 4 | `deviceId` |
+| 4 | 4 | `deviceType`: 1 for playback, 2 for capture |
+| 8 | 4 | `isDefault`: 1 or 0 |
+| 12 | variable | `name`, NUL-terminated, at most 259 code units before the NUL |
+| variable | variable | `persistentId`, NUL-terminated, at most 255 code units before the NUL |
+
+`deviceId` numbers the enumerated endpoints from 1 in enumeration order, playback endpoints first, with one counter for both directions.
+The client keeps the same numbers for the whole session.
+
+`name` is the endpoint's `PKEY_Device_FriendlyName`, or its `PKEY_Device_DeviceDesc` when the friendly name is missing; endpoints with neither are skipped.
+
+`persistentId` is the endpoint property `{9637b4b9-11ee-4c35-b43c-7b2452c993cc},1`, or else the `{GUID}` part of the MMDevice endpoint ID; endpoints with neither are skipped.
+The MMDevice endpoint ID itself is never sent.
+
+`isDefault` marks the console-role default endpoint of each direction.
+When the `SyncServerDefaultAudioDevice` setting is on and the registry value described below names an enumerated endpoint, that endpoint is marked instead.
+
+### Set default device
+
+`deviceType` 1 means playback and 2 capture; the client ignores any other value.
+
+When `SyncServerDefaultAudioDevice` is off, the client ignores the PDU.
+Otherwise, when `deviceId` names a listed endpoint of that type, the client marks it as the default of its type, clears the mark on the others, and writes its endpoint ID to `HKCU\Software\Microsoft\Terminal Server Client\Default\AddIns\AudioDevice`, value `DefaultRemotePlaybackDevice` or `DefaultRemoteCaptureDevice`; it ignores an unknown `deviceId`.
+It sends no reply.
+
+## Output data channel
+
+`RDPAUDIO_OUTPUT_DATA`.
+
+The server may open the channel more than once; each instance carries one playback stream.
+Apart from the message below, each instance carries the audio output protocol of [MS-RDPEA], which the client passes to its MS-RDPEA controller (`CRdpAudioController`).
+
+The client ignores a PDU shorter than 4 bytes.
+
+### Set playback device
+
+The PDU starts with the MS-RDPEA `SNDPROLOG` header:
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 1 | `msgType`: `0x0E` |
+| 1 | 1 | `bPad`, ignored |
+| 2 | 2 | `BodySize`: at least 4, and at most the bytes after the header |
+| 4 | 4 | `deviceId`: a playback device from the device list |
+
+The client checks for this type before anything else, including while it waits for the data that follows an MS-RDPEA WaveInfo PDU; that data starts with a zero padding byte.
+It ignores the PDU when `BodySize` is too small or too large.
+Otherwise it looks `deviceId` up among the listed playback endpoints and switches the instance's playback to that endpoint, or ignores the PDU when the ID is unknown.
+It sends no reply.
+
+## Input data channel
+
+`RDPAUDIO_INPUT_DATA`.
+
+The server may open the channel more than once; each instance carries one capture stream.
+Apart from the message below, each instance carries the audio input protocol of [MS-RDPEAI]: the channel class derives from the `AUDIO_INPUT` channel class and passes every other message to it.
+
+The client ignores an empty PDU.
+
+### Set capture device
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 1 | `MessageId`: `0x08` |
+| 1 | 4 | `deviceId`: a capture device from the device list |
+
+The client ignores the PDU when it is shorter than 5 bytes.
+Otherwise it looks `deviceId` up among the listed capture endpoints and records the endpoint as the instance's capture device, or ignores the PDU when the ID is unknown.
+It sends no reply.
+
+## Not implemented
+
+How Windows App maps the recorded capture endpoint to the device it opens, through a `waveIn` device lookup, was not followed further; this crate hands the endpoint to the embedder.
+
+[MS-RDPEA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/bea2d5cf-e3b9-4419-92e5-0e074ff9bc5b
+[MS-RDPEAI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeai/2eb8be0c-4f17-418b-9911-edb8d2ffcde5

@@ -573,6 +573,7 @@ dependencies = [
  "ironrdp-pdu",
  "ironrdp-rail",
  "ironrdp-rdpadrv",
+ "ironrdp-rdpaudio",
  "ironrdp-rdpdr",
  "ironrdp-rdpear",
  "ironrdp-rdpeci",
@@ -659,6 +660,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironrdp-rdpaudio"
+version = "0.1.0"
+dependencies = [
+ "ironrdp-core",
+ "ironrdp-dvc",
+ "ironrdp-pdu",
+ "ironrdp-rdpeai",
+ "ironrdp-rdpsnd",
+ "tracing",
+]
+
+[[package]]
 name = "ironrdp-rdpdr"
 version = "0.9.1"
 dependencies = [
@@ -667,6 +680,18 @@ dependencies = [
  "ironrdp-core",
  "ironrdp-error",
  "ironrdp-pdu",
+ "ironrdp-svc",
+ "tracing",
+]
+
+[[package]]
+name = "ironrdp-rdpeai"
+version = "0.3.0"
+dependencies = [
+ "ironrdp-core",
+ "ironrdp-dvc",
+ "ironrdp-pdu",
+ "ironrdp-rdpsnd",
  "ironrdp-svc",
  "tracing",
 ]

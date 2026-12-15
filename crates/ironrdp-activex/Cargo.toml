@@ -81,6 +81,8 @@ windows-core = "0.62"
 [target.'cfg(windows)'.dev-dependencies]
 proptest.workspace = true
 rstest.workspace = true
+# Must stay the rustls that ironrdp-tls links, whose error text `stock_state` matches.
+rustls = { version = "0.23", default-features = false, features = ["std"] }
 windows = { version = "0.62", features = ["Win32_System_StationsAndDesktops"] }
 
 [target.'cfg(windows)'.build-dependencies]

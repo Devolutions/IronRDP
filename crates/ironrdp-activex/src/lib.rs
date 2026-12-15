@@ -50,6 +50,8 @@ mod registration;
 #[cfg(windows)]
 mod rpc;
 #[cfg(windows)]
+mod stock_state;
+#[cfg(windows)]
 mod touch;
 #[cfg(windows)]
 mod trust;

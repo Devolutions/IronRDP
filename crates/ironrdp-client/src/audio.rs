@@ -44,7 +44,7 @@ pub struct AudioConfig {
 }
 
 impl AudioConfig {
-    fn playback(&self) -> PlaybackConfig {
+    pub(crate) fn playback(&self) -> PlaybackConfig {
         let mut config = PlaybackConfig::default();
         if let Some(device) = &self.output_device {
             config.device = DeviceSelector::parse(device);
@@ -55,7 +55,7 @@ impl AudioConfig {
         config
     }
 
-    fn capture(&self) -> CaptureConfig {
+    pub(crate) fn capture(&self) -> CaptureConfig {
         CaptureConfig {
             device: self
                 .input_device

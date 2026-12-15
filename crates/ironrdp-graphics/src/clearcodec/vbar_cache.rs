@@ -6,8 +6,13 @@
 //!
 //! Cache cursors advance linearly and wrap around, implementing LRU eviction
 //! as specified in MS-RDPEGFX 3.3.8.1.
+//!
+//! The decoder reuses each slot's allocation on wrap when the next column fits.
+//! This keeps ordinary short hits from allocating once per column in a warm cache.
 
 use ironrdp_pdu::codecs::clearcodec::{SHORT_VBAR_CACHE_SIZE, VBAR_CACHE_SIZE};
+
+use super::BGR_BYTES;
 
 // VBAR_CACHE_SIZE (32,768) and SHORT_VBAR_CACHE_SIZE (16,384) as u16 for cursor wrapping.
 const VBAR_WRAP: u16 = 32_768;
@@ -23,7 +28,8 @@ pub struct FullVBar {
 /// A short V-bar: only the non-background pixels within a column.
 #[derive(Debug, Clone)]
 pub struct ShortVBar {
-    /// First row index where pixel data starts.
+    /// First row at insertion, used by [`VBarCache::reconstruct_full_vbar`].
+    /// A later wire reference supplies its own starting row.
     pub y_on: u8,
     /// Number of pixel rows with color data.
     pub pixel_count: u8,
@@ -95,6 +101,58 @@ impl VBarCache {
         index
     }
 
+    /// A full hit uses the height of its current band.
+    /// Preserve the tail across shorter hits and zero-fill any rows beyond the stored column.
+    ///
+    /// INVARIANT: finish reading the borrowed rows before growing or reusing the cache slot.
+    pub(super) fn full_column(&mut self, index: u16, height: u16) -> Option<&[u8]> {
+        let pixels = &mut self.vbar_storage.get_mut(usize::from(index))?.as_mut()?.pixels;
+        let bytes = usize::from(height) * BGR_BYTES;
+        if pixels.len() < bytes {
+            pixels.resize(bytes, 0);
+        }
+        Some(&pixels[..bytes])
+    }
+
+    /// Reuse the evicted short column's allocation when the ring wraps.
+    pub(super) fn store_short_column(&mut self, y_on: u8, pixel_count: u8, data: &[u8]) -> u16 {
+        let index = self.short_vbar_cursor;
+        let slot = self.short_vbar_storage[usize::from(index)].get_or_insert_with(|| ShortVBar {
+            y_on: 0,
+            pixel_count: 0,
+            pixels: Vec::new(),
+        });
+        slot.y_on = y_on;
+        slot.pixel_count = pixel_count;
+        slot.pixels.clear();
+        slot.pixels.extend_from_slice(data);
+        self.short_vbar_cursor = (index + 1) % SHORT_VBAR_WRAP;
+        index
+    }
+
+    /// Store a validated short reference directly into the next full slot.
+    ///
+    /// INVARIANT: finish reading the borrowed rows before growing or reusing the cache slot.
+    pub(super) fn expand_short_column(&mut self, index: u16, y_on: u8, height: u16, background: [u8; 3]) -> &[u8] {
+        let short = self.short_vbar_storage.get(usize::from(index)).and_then(Option::as_ref);
+        let slot =
+            self.vbar_storage[usize::from(self.vbar_cursor)].get_or_insert_with(|| FullVBar { pixels: Vec::new() });
+        let pixels = &mut slot.pixels;
+        pixels.resize(usize::from(height) * BGR_BYTES, 0);
+        let start = usize::from(y_on) * BGR_BYTES;
+        let data = short.map_or(&[][..], |bar| bar.pixels.as_slice());
+        let end = start + data.len();
+        for pixel in pixels[..start].chunks_exact_mut(BGR_BYTES) {
+            pixel.copy_from_slice(&background);
+        }
+        pixels[start..end].copy_from_slice(data);
+        for pixel in pixels[end..].chunks_exact_mut(BGR_BYTES) {
+            pixel.copy_from_slice(&background);
+        }
+        self.vbar_cursor = (self.vbar_cursor + 1) % VBAR_WRAP;
+        pixels
+    }
+
     /// Reconstruct a full V-bar from a short V-bar and background color.
     ///
     /// The full V-bar has:
@@ -153,6 +211,27 @@ mod tests {
         assert_eq!(idx, 0);
         let retrieved = cache.get_vbar(0).unwrap();
         assert_eq!(retrieved.pixels, vec![0xFF, 0x00, 0x00]);
+    }
+
+    // oracle: mutant discarding a ring slot's allocation before storing a shorter column.
+    #[test]
+    fn wrapped_slots_reuse_the_space_reserved_for_taller_columns() {
+        let mut cache = VBarCache::new();
+        let slot = cache.store_short_column(0, 32, &[1; 96]);
+        cache.expand_short_column(slot, 0, 32, [0; 3]);
+        let short_capacity = cache.get_short_vbar(slot).unwrap().pixels.capacity();
+        let full_capacity = cache.get_vbar(0).unwrap().pixels.capacity();
+
+        for _ in 1..SHORT_VBAR_WRAP {
+            cache.store_short_column(0, 0, &[]);
+        }
+        for _ in 1..VBAR_WRAP {
+            cache.expand_short_column(1, 0, 1, [0; 3]);
+        }
+        assert_eq!(cache.store_short_column(0, 1, &[2, 3, 4]), slot);
+        assert_eq!(cache.expand_short_column(slot, 0, 1, [0; 3]), [2, 3, 4]);
+        assert!(cache.get_short_vbar(slot).unwrap().pixels.capacity() >= short_capacity);
+        assert!(cache.get_vbar(0).unwrap().pixels.capacity() >= full_capacity);
     }
 
     #[test]

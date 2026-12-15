@@ -1,0 +1,153 @@
+//! The channel processor, which needs the standard library.
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
+use ironrdp_core::{decode, impl_as_any};
+use ironrdp_dvc::{DvcClientProcessor, DvcMessage, DvcProcessor};
+use ironrdp_pdu::PduResult;
+use ironrdp_rdpeai::client::{AudioPacketSink, DvcUplink, RdpeaiCaptureHandler, RdpeaiClient};
+use ironrdp_rdpsnd::pdu::AudioFormat;
+use tracing::{debug, warn};
+
+use super::{CHANNEL_NAME, MSG_SET_CAPTURE_DEVICE, SetCaptureDevicePdu};
+use crate::shared::Shared;
+use crate::{AudioDeviceType, AudioEndpoint, AudioEndpointRedirection};
+
+/// Audio capture handler for one `RDPAUDIO_INPUT_DATA` channel.
+pub trait CaptureEndpoint: RdpeaiCaptureHandler {
+    /// Captures this channel's audio from `endpoint` from now on.
+    fn select_endpoint(&mut self, endpoint: &AudioEndpoint);
+}
+
+/// Client processor for one `RDPAUDIO_INPUT_DATA` channel.
+///
+/// Created by [`AudioEndpointRedirection::input_data_channel`].
+/// [MS-RDPEAI] messages go to an [`RdpeaiClient`] of the channel's own.
+///
+/// The client reads [`RdpeaiCaptureHandler::supported_formats`] once, when the processor is created.
+///
+/// [MS-RDPEAI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeai/2eb8be0c-4f17-418b-9911-edb8d2ffcde5
+pub struct AudioInputDataClient {
+    redirection: AudioEndpointRedirection,
+    endpoint: Shared<dyn CaptureEndpoint>,
+    audio: RdpeaiClient,
+}
+
+impl core::fmt::Debug for AudioInputDataClient {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AudioInputDataClient").finish_non_exhaustive()
+    }
+}
+
+impl AudioInputDataClient {
+    pub(crate) fn new(
+        redirection: AudioEndpointRedirection,
+        endpoint: Box<dyn CaptureEndpoint>,
+        uplink: DvcUplink,
+    ) -> Self {
+        // UNTESTED: formats the handler reports after creation are not seen.
+        let formats = endpoint.supported_formats().to_vec();
+        let endpoint = Shared::new(endpoint, formats);
+        let audio = RdpeaiClient::new(Box::new(endpoint.clone()), uplink);
+        Self {
+            redirection,
+            endpoint,
+            audio,
+        }
+    }
+
+    /// Queues control replies with the capture data, as [`RdpeaiClient::with_ordered_replies`] does.
+    #[must_use]
+    pub fn with_ordered_replies(mut self) -> Self {
+        self.audio = self.audio.with_ordered_replies();
+        self
+    }
+
+    fn on_set_capture_device(&mut self, payload: &[u8]) {
+        let pdu: SetCaptureDevicePdu = match decode(payload) {
+            Ok(pdu) => pdu,
+            Err(error) => {
+                warn!(%error, "Ignoring malformed set capture device PDU");
+                return;
+            }
+        };
+        if let Some(endpoint) = self.redirection.endpoint(AudioDeviceType::Capture, pdu.device_id) {
+            debug!(
+                device_id = pdu.device_id,
+                endpoint_id = endpoint.endpoint_id,
+                "Server selected a capture device"
+            );
+            self.endpoint.lock().select_endpoint(&endpoint);
+        }
+    }
+}
+
+impl_as_any!(AudioInputDataClient);
+
+impl DvcProcessor for AudioInputDataClient {
+    fn channel_name(&self) -> &str {
+        CHANNEL_NAME
+    }
+
+    fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
+        self.audio.start(channel_id)
+    }
+
+    fn process(&mut self, channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
+        match payload.first() {
+            None => {
+                warn!("Ignoring an empty audio input PDU");
+                Ok(Vec::new())
+            }
+            Some(&MSG_SET_CAPTURE_DEVICE) => {
+                self.on_set_capture_device(payload);
+                Ok(Vec::new())
+            }
+            Some(_) => self.audio.process(channel_id, payload),
+        }
+    }
+
+    fn close(&mut self, channel_id: u32) {
+        self.audio.close(channel_id);
+    }
+}
+
+impl DvcClientProcessor for AudioInputDataClient {}
+
+impl RdpeaiCaptureHandler for Shared<dyn CaptureEndpoint> {
+    fn supported_formats(&self) -> &[AudioFormat] {
+        &self.formats
+    }
+
+    fn choose_formats(&self, server_formats: &[AudioFormat]) -> Vec<AudioFormat> {
+        self.lock().choose_formats(server_formats)
+    }
+
+    fn open(
+        &mut self,
+        capture_format: &AudioFormat,
+        encode_format: &AudioFormat,
+        packet_size: usize,
+        sink: AudioPacketSink,
+    ) -> i32 {
+        self.lock().open(capture_format, encode_format, packet_size, sink)
+    }
+
+    fn set_format(&mut self, encode_format: &AudioFormat, packet_size: usize) -> bool {
+        self.lock().set_format(encode_format, packet_size)
+    }
+
+    fn set_format_ordered(
+        &mut self,
+        encode_format: &AudioFormat,
+        packet_size: usize,
+        confirm: &mut dyn FnMut() -> PduResult<()>,
+    ) -> PduResult<bool> {
+        self.lock().set_format_ordered(encode_format, packet_size, confirm)
+    }
+
+    fn close(&mut self) {
+        self.lock().close();
+    }
+}
