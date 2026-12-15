@@ -1736,6 +1736,7 @@ impl Drop for WindowingOrders {
     }
 }
 
+#[non_exhaustive]
 pub enum ServerEvent {
     /// Disconnect the active client, or stop serving when no client is connected.
     ///
