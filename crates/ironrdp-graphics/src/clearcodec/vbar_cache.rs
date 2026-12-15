@@ -28,7 +28,8 @@ pub struct FullVBar {
 /// A short V-bar: only the non-background pixels within a column.
 #[derive(Debug, Clone)]
 pub struct ShortVBar {
-    /// First row index where pixel data starts.
+    /// First row at insertion, used by [`VBarCache::reconstruct_full_vbar`].
+    /// A later wire reference supplies its own starting row.
     pub y_on: u8,
     /// Number of pixel rows with color data.
     pub pixel_count: u8,
