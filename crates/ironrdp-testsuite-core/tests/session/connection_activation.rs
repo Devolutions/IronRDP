@@ -2,13 +2,13 @@ use std::borrow::Cow;
 
 use ironrdp_connector::connection_activation::{ConnectionActivationSequence, ConnectionActivationState};
 use ironrdp_connector::{
-    ClientConnector, ClientConnectorState, ConnectionOutcome, Credentials, DesktopSize, MultitransportResult,
-    Sequence as _, Written,
+    ClientConnector, ClientConnectorState, ConnectionFinalizationSequence, ConnectionFinalizationState,
+    ConnectionOutcome, Credentials, DesktopSize, MultitransportResult, Sequence as _, Written,
 };
 use ironrdp_core::{WriteBuf, decode, encode_vec};
 use ironrdp_pdu::gcc;
 use ironrdp_pdu::mcs::{McsMessage, SendDataIndication};
-use ironrdp_pdu::rdp::capability_sets::{CapabilitySet, MajorPlatformType};
+use ironrdp_pdu::rdp::capability_sets::{CapabilitySet, Codec, MajorPlatformType};
 use ironrdp_pdu::rdp::client_info::CompressionType;
 use ironrdp_pdu::rdp::headers::{
     BasicSecurityHeader, BasicSecurityHeaderFlags, CompressionFlags, ServerDeactivateAll, ShareControlHeader,
@@ -91,9 +91,24 @@ fn test_config() -> ironrdp_connector::Config {
 
 /// Encode a ShareControlPdu as a server-to-client SendDataIndication frame.
 fn encode_server_share_control(pdu: ShareControlPdu) -> Vec<u8> {
+    encode_server_share_control_from(pdu, USER_CHANNEL_ID)
+}
+
+/// A Share Data PDU carrying `share_data_pdu`, uncompressed.
+fn share_data(share_data_pdu: ShareDataPdu) -> ShareControlPdu {
+    ShareControlPdu::Data(ShareDataHeader {
+        share_data_pdu,
+        stream_priority: StreamPriority::Medium,
+        compression_flags: CompressionFlags::empty(),
+        compression_type: CompressionType::K8,
+    })
+}
+
+/// Encode a ShareControlPdu as a server-to-client SendDataIndication frame with the given pduSource.
+fn encode_server_share_control_from(pdu: ShareControlPdu, pdu_source: u16) -> Vec<u8> {
     let share_control_header = ShareControlHeader {
         share_control_pdu: pdu,
-        pdu_source: USER_CHANNEL_ID,
+        pdu_source,
         share_id: SHARE_ID,
     };
 
@@ -251,6 +266,7 @@ fn client_connector_stays_in_capabilities_exchange_on_deactivate_all() {
     );
 }
 
+// oracle: spec MS-RDPBCGR §1.3.1.3 (instead of reactivating, a server can end the session with a Set Error Info PDU)
 #[test]
 fn set_error_info_during_capabilities_exchange_surfaces_the_disconnect_reason() {
     // Instead of reactivating after a Deactivate-All, a server may end the session
@@ -260,14 +276,9 @@ fn set_error_info_during_capabilities_exchange_surfaces_the_disconnect_reason() 
     let config = test_config();
     let mut seq = ConnectionActivationSequence::new(config, IO_CHANNEL_ID, USER_CHANNEL_ID);
 
-    let error_info = ShareControlPdu::Data(ShareDataHeader {
-        share_data_pdu: ShareDataPdu::ServerSetErrorInfo(ServerSetErrorInfoPdu(ErrorInfo::ProtocolIndependentCode(
-            ProtocolIndependentCode::RpcInitiatedDisconnect,
-        ))),
-        stream_priority: StreamPriority::Medium,
-        compression_flags: CompressionFlags::empty(),
-        compression_type: CompressionType::K8,
-    });
+    let error_info = share_data(ShareDataPdu::ServerSetErrorInfo(ServerSetErrorInfoPdu(
+        ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::RpcInitiatedDisconnect),
+    )));
     let frame = encode_server_share_control(error_info);
     let mut output = WriteBuf::new();
 
@@ -286,6 +297,67 @@ fn set_error_info_during_capabilities_exchange_surfaces_the_disconnect_reason() 
     );
 }
 
+/// A Server Status Info PDU frame, whose pduSource the server sets to zero ([MS-RDPBCGR] 2.2.5.2).
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/21cda270-0923-4302-898a-1b89f4c4904d
+fn status_info_frame(data: Vec<u8>) -> Vec<u8> {
+    encode_server_share_control_from(share_data(ShareDataPdu::StatusInfoPdu(data)), 0)
+}
+
+// oracle: spec MS-RDPBCGR §2.2.5.2 (Server Status Info PDU, sent to clients that set RNS_UD_CS_SUPPORT_STATUSINFO_PDU)
+// oracle: reference FreeRDP/FreeRDP@16a7c2ec2fd0:libfreerdp/core/connection.c (rdp_client_connect_demand_active
+// handles a data PDU received before the Demand Active PDU and keeps waiting for it)
+#[rstest]
+#[case::vm_starting(0x0503u32.to_le_bytes().to_vec())]
+#[case::unknown_code(0xDEAD_BEEFu32.to_le_bytes().to_vec())]
+// oracle: mutant guard against ending the connection over a malformed Status Info PDU, which only informs the client;
+// skipping it is this client's choice, as no source decides how to treat one
+#[case::truncated(vec![0x03, 0x05])]
+fn status_info_during_capabilities_exchange_is_skipped(#[case] data: Vec<u8>) {
+    let config = test_config();
+    let mut seq = ConnectionActivationSequence::new(config, IO_CHANNEL_ID, USER_CHANNEL_ID);
+    let mut output = WriteBuf::new();
+
+    let written = seq.step(&status_info_frame(data), None, &mut output).unwrap();
+    assert_eq!(written, Written::Nothing);
+    assert!(matches!(
+        seq.connection_activation_state(),
+        ConnectionActivationState::CapabilitiesExchange
+    ));
+
+    let demand_active_frame =
+        encode_server_share_control(ShareControlPdu::ServerDemandActive(SERVER_DEMAND_ACTIVE.clone()));
+    let written = seq.step(&demand_active_frame, None, &mut output).unwrap();
+    assert!(
+        written != Written::Nothing,
+        "the client answers the Demand Active PDU that follows"
+    );
+    assert!(matches!(
+        seq.connection_activation_state(),
+        ConnectionActivationState::ConnectionFinalization { .. }
+    ));
+}
+
+// oracle: spec MS-RDPBCGR §2.2.5.2 (Server Status Info PDU)
+// oracle: reference FreeRDP/FreeRDP@16a7c2ec2fd0:libfreerdp/core/rdp.c (rdp_recv_data_pdu accepts the PDU while the
+// client waits for the Font Map PDU)
+#[test]
+fn status_info_during_connection_finalization_is_skipped() {
+    let mut finalization = ConnectionFinalizationSequence::new(IO_CHANNEL_ID, USER_CHANNEL_ID, SHARE_ID);
+    finalization.state = ConnectionFinalizationState::WaitForResponse;
+    let mut output = WriteBuf::new();
+
+    let frame = status_info_frame(0x0403u32.to_le_bytes().to_vec());
+    let written = finalization.step(&frame, None, &mut output).unwrap();
+
+    assert_eq!(written, Written::Nothing);
+    assert!(matches!(
+        finalization.state,
+        ConnectionFinalizationState::WaitForResponse
+    ));
+}
+
+// oracle: spec MS-RDPBCGR §2.2.5.1.1 (ERRINFO_NONE reports no error)
 #[test]
 fn none_error_info_during_capabilities_exchange_is_skipped() {
     // An ERRINFO_NONE Set Error Info PDU is informational, not a disconnect. It must
@@ -294,15 +366,7 @@ fn none_error_info_during_capabilities_exchange_is_skipped() {
     let config = test_config();
     let mut seq = ConnectionActivationSequence::new(config, IO_CHANNEL_ID, USER_CHANNEL_ID);
 
-    let none_error_info = ShareControlPdu::Data(ShareDataHeader {
-        share_data_pdu: ShareDataPdu::ServerSetErrorInfo(ServerSetErrorInfoPdu(ErrorInfo::ProtocolIndependentCode(
-            ProtocolIndependentCode::None,
-        ))),
-        stream_priority: StreamPriority::Medium,
-        compression_flags: CompressionFlags::empty(),
-        compression_type: CompressionType::K8,
-    });
-    let frame = encode_server_share_control(none_error_info);
+    let frame = none_error_info_frame();
     let mut output = WriteBuf::new();
 
     let written = seq.step(&frame, None, &mut output).unwrap();
@@ -319,15 +383,21 @@ fn none_error_info_during_capabilities_exchange_is_skipped() {
 
 /// The capability sets of the Confirm Active PDU the client answers the Demand Active PDU with.
 fn confirm_active_capabilities(drawing_orders: bool) -> Vec<CapabilitySet> {
+    confirm_active_capabilities_with_codecs(drawing_orders, Vec::new())
+}
+
+/// The capability sets of the Confirm Active PDU of a client configured with the bitmap codecs `codecs`.
+fn confirm_active_capabilities_with_codecs(drawing_orders: bool, codecs: Vec<Codec>) -> Vec<CapabilitySet> {
     use ironrdp_connector::BitmapConfig;
     use ironrdp_pdu::mcs::SendDataRequest;
     use ironrdp_pdu::rdp::capability_sets::BitmapCodecs;
 
+    let codecs = BitmapCodecs(codecs);
     let mut config = test_config();
     config.bitmap = Some(BitmapConfig {
         color_depth: 16,
         lossy_compression: false,
-        codecs: BitmapCodecs(Vec::new()),
+        codecs,
         drawing_orders,
     });
     let mut sequence = ConnectionActivationSequence::new(config, IO_CHANNEL_ID, USER_CHANNEL_ID);
@@ -361,7 +431,10 @@ fn confirm_active_advertises_drawing_orders_only_when_enabled() {
             })
             .unwrap()
     };
-    // Every order index, and whether the session renders it.
+    // oracle: spec MS-RDPBCGR §2.2.7.1.3 (orderSupport flags the primary orders the client supports), with the rule
+    // stated where the connector builds the list: it advertises exactly the orders the session renders.
+    // tests/session/drawing_orders.rs shows the session drawing SaveBitmap, PolygonSC, PolygonCB, EllipseSC and
+    // EllipseCB.
     let indices = [
         (OrderSupportIndex::DstBlt, "DstBlt", true),
         (OrderSupportIndex::PatBlt, "PatBlt", true),
@@ -371,18 +444,18 @@ fn confirm_active_advertises_drawing_orders_only_when_enabled() {
         (OrderSupportIndex::DrawnInEGrid, "DrawnInEGrid", false),
         (OrderSupportIndex::LineTo, "LineTo", true),
         (OrderSupportIndex::MultiDrawnInEGrid, "MultiDrawnInEGrid", false),
-        (OrderSupportIndex::SaveBitmap, "SaveBitmap", false),
+        (OrderSupportIndex::SaveBitmap, "SaveBitmap", true),
         (OrderSupportIndex::MultiDstBlt, "MultiDstBlt", true),
         (OrderSupportIndex::MultiPatBlt, "MultiPatBlt", true),
         (OrderSupportIndex::MultiScrBlt, "MultiScrBlt", true),
         (OrderSupportIndex::MultiOpaqueRect, "MultiOpaqueRect", true),
         (OrderSupportIndex::Fast, "Fast", true),
-        (OrderSupportIndex::PolygonSC, "PolygonSC", false),
-        (OrderSupportIndex::PolygonCB, "PolygonCB", false),
+        (OrderSupportIndex::PolygonSC, "PolygonSC", true),
+        (OrderSupportIndex::PolygonCB, "PolygonCB", true),
         (OrderSupportIndex::Polyline, "Polyline", true),
         (OrderSupportIndex::FastGlyph, "FastGlyph", true),
-        (OrderSupportIndex::EllipseSC, "EllipseSC", false),
-        (OrderSupportIndex::EllipseCB, "EllipseCB", false),
+        (OrderSupportIndex::EllipseSC, "EllipseSC", true),
+        (OrderSupportIndex::EllipseCB, "EllipseCB", true),
         (OrderSupportIndex::Index, "Index", true),
     ];
     let mut disabled_order = find_order(&disabled);
@@ -391,6 +464,9 @@ fn confirm_active_advertises_drawing_orders_only_when_enabled() {
         assert!(!disabled_order.get_support_flag(index), "{name}");
         assert_eq!(order.get_support_flag(index), rendered, "{name}");
     }
+    // oracle: spec MS-RDPBCGR §2.2.7.1.3 (desktopSaveSize is assumed to be 480 * 480 whatever the client sends) and
+    // MS-RDPEGDI §3.2.1.2 (the Save Bitmap is 480 by 480 pixels)
+    assert_eq!(order_field(&order, DESKTOP_SAVE_SIZE), (480 * 480u32).to_le_bytes());
 
     // The session draws 8x8 color brushes only.
     let brush_level = |sets: &[CapabilitySet]| {
@@ -725,6 +801,67 @@ fn demand_active_on_the_io_channel_ends_bootstrapping() {
     assert!(!connector.should_perform_multitransport());
 }
 
+/// An ERRINFO_NONE Set Error Info PDU, which clears an error rather than reporting one ([MS-RDPBCGR] 2.2.5.1.1).
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a21a1bd9-2303-49c1-90ec-3932435c248c
+fn none_error_info_frame() -> Vec<u8> {
+    encode_server_share_control(share_data(ShareDataPdu::ServerSetErrorInfo(ServerSetErrorInfoPdu(
+        ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::None),
+    ))))
+}
+
+// oracle: spec MS-RDPBCGR §1.3.1.1 (multitransport requests precede the Demand Active PDU)
+#[rstest]
+// oracle: spec MS-RDPBCGR §2.2.5.2 (a Server Status Info PDU can come before the session is active)
+#[case::status_info(status_info_frame(0x0503u32.to_le_bytes().to_vec()))]
+// oracle: mutant guard against leaving bootstrapping over the PDUs the capabilities exchange already skips before the
+// Demand Active PDU; no source says a server sends them this early
+#[case::deactivate_all(encode_server_share_control(ShareControlPdu::ServerDeactivateAll(ServerDeactivateAll)))]
+#[case::none_error_info(none_error_info_frame())]
+fn pdu_skipped_during_bootstrapping_keeps_multitransport_requests_answered(#[case] skipped: Vec<u8>) {
+    let mut connector = multitransport_bootstrapping_connector();
+    let mut output = WriteBuf::new();
+
+    let request = |request_id| {
+        encode_server_multitransport_request(
+            &multitransport_request(request_id, RequestedProtocol::UdpFecR),
+            MESSAGE_CHANNEL_ID,
+        )
+    };
+
+    connector.step(&request(1), None, &mut output).unwrap();
+    connector
+        .complete_multitransport(MultitransportResult::Success, &mut output)
+        .unwrap();
+
+    let written = connector.step(&skipped, None, &mut output).unwrap();
+    assert_eq!(written, Written::Nothing);
+    assert!(
+        matches!(
+            connector.state,
+            ClientConnectorState::MultitransportBootstrapping { requests_seen: 1, .. }
+        ),
+        "a skipped PDU must leave the connector bootstrapping, with the requests seen so far kept"
+    );
+
+    connector.step(&request(2), None, &mut output).unwrap();
+    assert!(
+        connector.should_perform_multitransport(),
+        "a multitransport request after the skipped PDU must still be surfaced"
+    );
+    assert_eq!(connector.multitransport_request().unwrap().request_id, 2);
+    connector
+        .complete_multitransport(MultitransportResult::Success, &mut output)
+        .unwrap();
+
+    let demand_active = encode_server_share_control(ShareControlPdu::ServerDemandActive(SERVER_DEMAND_ACTIVE.clone()));
+    connector.step(&demand_active, None, &mut output).unwrap();
+    assert!(matches!(
+        connector.state,
+        ClientConnectorState::ConnectionFinalization { .. }
+    ));
+}
+
 #[test]
 fn should_perform_multitransport_reflects_pending_state() {
     let connector = multitransport_pending_connector(true, multitransport_request(1, RequestedProtocol::UdpFecR));
@@ -1044,4 +1181,85 @@ fn active_processor_processes_the_pdu_after_an_informational_server_redirection(
     let outputs = processor.process(&frame, &mut None, None).unwrap();
 
     assert!(matches!(outputs.as_slice(), [ProcessorOutput::DeactivateAll]));
+}
+
+/// Where `orderSupportExFlags` lies in the body of an Order Capability Set ([MS-RDPBCGR] 2.2.7.1.3).
+const ORDER_SUPPORT_EX_FLAGS: core::ops::Range<usize> = 66..68;
+/// Where `desktopSaveSize` lies in the body of an Order Capability Set ([MS-RDPBCGR] 2.2.7.1.3).
+const DESKTOP_SAVE_SIZE: core::ops::Range<usize> = 72..76;
+
+/// The bytes of a field of an encoded Order Capability Set body.
+fn order_field(order: &ironrdp_pdu::rdp::capability_sets::Order, range: core::ops::Range<usize>) -> Vec<u8> {
+    encode_vec(order).unwrap()[range].to_vec()
+}
+
+/// Whether the Order Capability Set of the Confirm Active PDU sets ORDERFLAGS_EX_CACHE_BITMAP_REV3_SUPPORT (0x0002).
+fn advertises_cache_bitmap_rev3(drawing_orders: bool, codecs: Vec<Codec>) -> bool {
+    let flags = confirm_active_capabilities_with_codecs(drawing_orders, codecs)
+        .iter()
+        .find_map(|set| match set {
+            CapabilitySet::Order(order) => Some(order_field(order, ORDER_SUPPORT_EX_FLAGS)),
+            _ => None,
+        })
+        .unwrap();
+    u16::from_le_bytes([flags[0], flags[1]]) & 0x0002 != 0
+}
+
+// oracle: spec MS-RDPEGDI §3.2.5.1.2.1.7 (ORDERFLAGS_EX_CACHE_BITMAP_REV3_SUPPORT advertises Cache Bitmap Revision 3)
+// and MS-RDPBCGR §2.2.9.2.1.1 (codecID 0 needs no codec); the session decodes uncompressed and NSCodec bitmaps
+#[test]
+fn cache_bitmap_rev3_is_advertised_with_the_codecs_the_session_decodes() {
+    assert!(advertises_cache_bitmap_rev3(true, Vec::new()));
+    assert!(advertises_cache_bitmap_rev3(true, vec![nscodec()]));
+}
+
+fn nscodec() -> Codec {
+    use ironrdp_pdu::rdp::capability_sets::{CodecProperty, NsCodec};
+
+    Codec {
+        id: 1,
+        property: CodecProperty::NsCodec(NsCodec {
+            is_dynamic_fidelity_allowed: true,
+            is_subsampling_allowed: true,
+            color_loss_level: 3,
+        }),
+    }
+}
+
+// oracle: spec MS-RDPEGDI §2.2.2.2.1.2.8 (Cache Bitmap Revision 3 carries bitmaps encoded with the codecs of the Bitmap
+// Codecs Capability Set); mutant guard against advertising it while RemoteFX, which the session cannot decode into the
+// bitmap cache, is a codec the server may use
+#[test]
+fn cache_bitmap_rev3_is_not_advertised_with_remotefx() {
+    use ironrdp_pdu::rdp::capability_sets::{
+        CaptureFlags, CodecProperty, EntropyBits, RemoteFxContainer, RfxCaps, RfxCapset, RfxClientCapsContainer,
+        RfxICap, RfxICapFlags,
+    };
+
+    let remotefx = Codec {
+        id: 3,
+        property: CodecProperty::RemoteFx(RemoteFxContainer::ClientContainer(RfxClientCapsContainer {
+            capture_flags: CaptureFlags::empty(),
+            caps_data: RfxCaps(RfxCapset(vec![RfxICap {
+                flags: RfxICapFlags::empty(),
+                entropy_bits: EntropyBits::Rlgr3,
+            }])),
+        })),
+    };
+    assert!(!advertises_cache_bitmap_rev3(true, vec![nscodec(), remotefx]));
+}
+
+// oracle: spec MS-RDPBCGR §2.2.7.2.10.1.1 (the client assigns each codec its codecID, and Cache Bitmap Revision 3
+// carries that ID); mutant guard against advertising Revision 3 for NSCodec under an ID the session does not decode
+#[test]
+fn cache_bitmap_rev3_is_not_advertised_with_nscodec_under_another_id() {
+    let mut codec = nscodec();
+    codec.id = 2;
+    assert!(!advertises_cache_bitmap_rev3(true, vec![codec]));
+}
+
+// oracle: mutant guard against advertising Cache Bitmap Revision 3 when drawing orders are disabled
+#[test]
+fn cache_bitmap_rev3_is_not_advertised_without_drawing_orders() {
+    assert!(!advertises_cache_bitmap_rev3(false, Vec::new()));
 }

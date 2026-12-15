@@ -60,13 +60,33 @@ fn session_bpp(color_depth: u32, bpp: u8) -> u8 {
     if color_depth == 15 && bpp == 16 { 15 } else { bpp }
 }
 
-/// The bitmap fields of a Cache Bitmap (Revision 1 or 2) order.
+/// How the data of a cached bitmap is encoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Encoding {
+    /// Uncompressed rows, bottom row first.
+    Raw,
+    /// Interleaved RLE, or RDP 6.0 planar at 32 bpp, bottom row first.
+    Compressed,
+    /// NSCodec ([MS-RDPNSC]), bottom row first like the other bitmaps of a Cache Bitmap order.
+    ///
+    /// [MS-RDPNSC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpnsc
+    NsCodec,
+}
+
+impl Encoding {
+    /// The encoding of a Cache Bitmap Revision 1 or 2 order, whose bitmap is uncompressed or compressed.
+    pub(super) fn from_compressed(compressed: bool) -> Self {
+        if compressed { Self::Compressed } else { Self::Raw }
+    }
+}
+
+/// The bitmap fields of a Cache Bitmap order.
 pub(super) struct BitmapData<'a> {
     pub(super) data: &'a [u8],
     pub(super) width: u16,
     pub(super) height: u16,
     pub(super) bpp: u8,
-    pub(super) compressed: bool,
+    pub(super) encoding: Encoding,
 }
 
 /// A bitmap from a Cache Bitmap order.
@@ -94,7 +114,7 @@ impl CachedBitmap {
     }
 }
 
-/// Decodes the bitmap of a Cache Bitmap (Revision 1 or 2) order into a top-down surface.
+/// Decodes the bitmap of a Cache Bitmap order into a top-down surface.
 ///
 /// Returns `None` when the data does not decode to a `width` x `height` bitmap.
 pub(super) fn decode_cache_bitmap(
@@ -109,7 +129,7 @@ pub(super) fn decode_cache_bitmap(
         width,
         height,
         bpp,
-        compressed,
+        encoding,
     } = bitmap;
     let bpp = session_bpp(color_depth, bpp);
     let width = usize::from(width);
@@ -119,12 +139,17 @@ pub(super) fn decode_cache_bitmap(
     }
 
     let mut buffer = Vec::new();
-    let (pixels, layout, stride): (&[u8], Layout, usize) = if compressed && bpp == 32 {
+    let (pixels, layout, stride): (&[u8], Layout, usize) = if encoding == Encoding::NsCodec {
+        // The decoder returns BGRA rows in the order they are encoded, which is bottom row first here, as FreeRDP's
+        // gdi_Bitmap_Decompress reads them (FREERDP_FLIP_VERTICAL).
+        buffer = ironrdp_graphics::nscodec::decode(data, bitmap.width, bitmap.height).ok()?;
+        (&buffer, Layout::Bgrx32, width * Layout::Bgrx32.bytes_per_pixel())
+    } else if encoding == Encoding::Compressed && bpp == 32 {
         planar
             .decode_bitmap_stream_to_rgb24(data, &mut buffer, width, height)
             .ok()?;
         (&buffer, Layout::Rgb24, width * 3)
-    } else if compressed {
+    } else if encoding == Encoding::Compressed {
         let layout = match rle::decompress(data, &mut buffer, width, height, usize::from(bpp)).ok()? {
             RlePixelFormat::Rgb24 => Layout::Bgr24,
             RlePixelFormat::Rgb16 => Layout::Rgb16,

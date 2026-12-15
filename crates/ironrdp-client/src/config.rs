@@ -124,6 +124,9 @@ pub struct Config {
     pub(crate) vmconnect_framebuffer_redirection: bool,
     pub(crate) kerberos_config: Option<ironrdp_connector::credssp::KerberosConfig>,
     pub(crate) remote_guard_mode: RemoteGuardMode,
+    /// The Remote Assistance invitation this connection answers as the expert.
+    #[cfg(feature = "remote-assistance")]
+    pub(crate) remote_assistance: Option<crate::assistance::RemoteAssistance>,
     pub(crate) restricted_admin: bool,
     pub(crate) input_send_interval: Option<Duration>,
     pub(crate) input_keepalive_interval: Option<Duration>,
@@ -343,7 +346,17 @@ impl Config {
 impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("Config");
-        s.field("connector", &self.connector);
+        #[cfg_attr(
+            not(feature = "remote-assistance"),
+            expect(unused_mut, reason = "redacted for Remote Assistance only")
+        )]
+        let mut connector = self.connector.clone();
+        // The working directory carries the help session ID of a Remote Assistance invitation ([MS-RA] 2.2.7.2).
+        #[cfg(feature = "remote-assistance")]
+        if self.remote_assistance.is_some() {
+            connector.work_dir = "<redacted>".to_owned();
+        }
+        s.field("connector", &connector);
         s.field("destination", &self.destination);
         s.field("transport", &self.transport);
         #[cfg(feature = "udp")]
@@ -369,6 +382,8 @@ impl fmt::Debug for Config {
         }
         s.field("kerberos_config", &self.kerberos_config);
         s.field("remote_guard_mode", &self.remote_guard_mode);
+        #[cfg(feature = "remote-assistance")]
+        s.field("remote_assistance", &self.remote_assistance);
         s.field("restricted_admin", &self.restricted_admin);
         s.field("input_send_interval", &self.input_send_interval);
         s.field("input_keepalive_interval", &self.input_keepalive_interval);
@@ -570,6 +585,10 @@ pub struct ChannelConfig {
     #[cfg(feature = "video")]
     pub video: crate::video::VideoConfig,
 
+    /// Audio endpoint redirection, which lets the server play and capture on several local devices. Off by default.
+    #[cfg(feature = "audio-endpoints")]
+    pub audio_endpoints: crate::audio_endpoints::AudioEndpointsConfig,
+
     /// Local USB devices to redirect over MS-RDPEUSB (URBDRC), or `None` to disable the channel.
     #[cfg(feature = "usb")]
     pub usb: Option<ironrdp_rdpeusb_native::UsbRedirectionConfig>,
@@ -577,6 +596,19 @@ pub struct ChannelConfig {
     /// Plug and Play devices to redirect over MS-RDPEPNP, or `None` to leave the channels unregistered.
     #[cfg(feature = "pnp")]
     pub pnp: Option<crate::pnp::PnpConfig>,
+
+    /// Redirect printers with Easy Print ([MS-RDPEXPS]): the server prints XPS through its Easy Print driver, which
+    /// asks the local driver for print tickets, capabilities and properties dialogs over the `TSVCTKT` and `XPSRD`
+    /// channels, and the local driver prints the XPS jobs.
+    ///
+    /// Off by default. Windows App ties Easy Print to `redirectprinters` and has no property of its own. Only on
+    /// Windows, and only for an RDPDR backend that prints XPS jobs (`RdpdrBackend::prints_xps`), such as the one of
+    /// `ironrdp_rdpdr_native::WindowsRdpdrBackendFactory`; with another backend the printers are redirected without
+    /// Easy Print.
+    ///
+    /// [MS-RDPEXPS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpexps/
+    #[cfg(feature = "easy-print")]
+    pub easy_print: bool,
 
     /// H.264 decoder for the graphics pipeline and video optimized remoting.
     ///
@@ -646,10 +678,14 @@ impl Default for ChannelConfig {
             cameras: crate::camera::CameraConfig::default(),
             #[cfg(feature = "video")]
             video: crate::video::VideoConfig::default(),
+            #[cfg(feature = "audio-endpoints")]
+            audio_endpoints: crate::audio_endpoints::AudioEndpointsConfig::default(),
             #[cfg(feature = "usb")]
             usb: None,
             #[cfg(feature = "pnp")]
             pnp: None,
+            #[cfg(feature = "easy-print")]
+            easy_print: false,
             h264_decoder: crate::h264::H264DecoderFactory::platform_default(),
             egfx_persistent_cache: None,
         }
@@ -1119,6 +1155,8 @@ pub struct ConfigBuilder {
     #[cfg(all(windows, feature = "vmconnect"))]
     vmconnect_framebuffer_redirection: Option<bool>,
     rdcleanpath_token: Option<String>,
+    #[cfg(feature = "remote-assistance")]
+    remote_assistance: Option<crate::assistance::RemoteAssistance>,
     #[cfg(feature = "entra-auth")]
     entra_auth: Option<Arc<crate::entra::EntraAuthSession>>,
     #[cfg(all(feature = "gateway", feature = "entra-auth"))]
@@ -1431,6 +1469,55 @@ impl ConfigBuilder {
         self.enable_credssp = Some(enabled);
         self.properties.set_enable_credssp_support(enabled);
         self
+    }
+
+    /// Answers a Windows Remote Assistance invitation as the expert.
+    ///
+    /// This sets the destination to the first address of the novice's machine (the client tries all of them), turns
+    /// CredSSP and RemoteApp mode off, and sets the user name, password, alternate shell and working directory the
+    /// novice expects in the Client Info PDU, as [`crate::assistance`] describes.
+    /// Call it after any of those settings, which it overrides; a destination set before is logged and ignored.
+    /// Explicit credentials are dropped, with a warning for smart card credentials, and the user name of a user name and
+    /// password is kept only when the invitation names none.
+    ///
+    /// The working directory carries the help session ID ([MS-RA] 2.2.7.2), so it is left out of the
+    /// [`PropertySet`], which `.rdp` exports are written from.
+    ///
+    /// [MS-RA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-ra/
+    #[cfg(feature = "remote-assistance")]
+    #[must_use]
+    pub fn with_remote_assistance(self, assistance: crate::assistance::RemoteAssistance) -> Self {
+        let mut builder = self;
+        if builder.destination.is_some() {
+            tracing::warn!("Remote Assistance connects to the novice's addresses; ignoring the destination");
+        }
+        // The invitation has at least one address, which `RemoteAssistance::new` enforces.
+        if let Some(first) = assistance.addresses().first() {
+            builder = builder.with_destination(Destination::from_parts(first.host.clone(), first.port));
+        }
+        // Explicit credentials take precedence over the user name and password, so the novice would receive them
+        // instead of "*".
+        let credentials_username = match builder.credentials.take() {
+            Some(ironrdp_connector::Credentials::UsernamePassword { username, .. }) => Some(username),
+            Some(ironrdp_connector::Credentials::SmartCard { .. }) => {
+                tracing::warn!("Remote Assistance logs on without a smart card; ignoring the smart card credentials");
+                None
+            }
+            None => None,
+        };
+        // RemoteApp mode would send an empty alternate shell and working directory.
+        let mut builder = builder
+            .with_credssp(false)
+            .with_remote_application_mode(false)
+            .with_password("*");
+        if let Some(username) = assistance.username().or(credentials_username) {
+            builder = builder.with_username(username);
+        }
+        let mut builder = builder.with_alternate_shell(crate::assistance::RemoteAssistance::ALTERNATE_SHELL);
+        builder.properties.clear_shell_working_directory();
+        builder.work_dir = Some(assistance.session_id().to_owned());
+        builder.remote_assistance = Some(assistance);
+        builder
     }
 
     /// Set the bitmap codecs (e.g. `["remotefx:on"]`). Not reflected in the PropertySet.
@@ -2159,6 +2246,14 @@ impl ConfigBuilder {
         self
     }
 
+    /// Enable or disable Easy Print (MS-RDPEXPS) for the redirected printers.
+    #[cfg(feature = "easy-print")]
+    #[must_use]
+    pub fn with_easy_print(mut self, enabled: bool) -> Self {
+        self.channels.easy_print = enabled;
+        self
+    }
+
     /// Enable or disable smart-card redirection within RDPDR.
     #[cfg(feature = "smartcard")]
     #[must_use]
@@ -2223,6 +2318,30 @@ impl ConfigBuilder {
     #[must_use]
     pub fn with_text_input(mut self, enabled: bool) -> Self {
         self.channels.text_input = enabled;
+        self
+    }
+
+    /// Enable or disable audio endpoint redirection: the server then enumerates the local playback devices (when
+    /// audio plays on this computer) and capture devices (when microphone redirection is on) and uses several at once.
+    #[cfg(feature = "audio-endpoints")]
+    #[must_use]
+    pub fn with_audio_endpoint_redirection(mut self, enabled: bool) -> Self {
+        self.properties.insert(
+            crate::audio_endpoints::REDIRECT_MULTIPLE_DEVICES_PROPERTY,
+            i64::from(enabled),
+        );
+        self.channels.audio_endpoints.enabled = enabled;
+        self
+    }
+
+    /// Remember the default audio device the server chooses during audio endpoint redirection and offer it as the
+    /// default in later sessions.
+    #[cfg(feature = "audio-endpoints")]
+    #[must_use]
+    pub fn with_sync_server_default_audio_device(mut self, enabled: bool) -> Self {
+        self.properties
+            .insert(crate::audio_endpoints::SYNC_SERVER_DEFAULT_PROPERTY, i64::from(enabled));
+        self.channels.audio_endpoints.sync_server_default_device = enabled;
         self
     }
 
@@ -3140,6 +3259,8 @@ impl ConfigBuilder {
             avd_sso_logon_token: self.avd_sso_logon_token,
             #[cfg(feature = "vmconnect")]
             vm_id: self.vm_id,
+            #[cfg(feature = "remote-assistance")]
+            remote_assistance: self.remote_assistance,
             #[cfg(feature = "vmconnect")]
             vmconnect_mode: self.vmconnect_mode,
             #[cfg(all(windows, feature = "vmconnect"))]
@@ -3421,6 +3542,15 @@ impl ConfigBuilder {
         #[cfg(feature = "video")]
         if ps.get::<i64>("videoplaybackmode") == Some(0) {
             self.channels.video.enabled = false;
+        }
+        #[cfg(feature = "audio-endpoints")]
+        {
+            if let Some(enabled) = ps.get::<i64>(crate::audio_endpoints::REDIRECT_MULTIPLE_DEVICES_PROPERTY) {
+                self.channels.audio_endpoints.enabled = enabled != 0;
+            }
+            if let Some(enabled) = ps.get::<i64>(crate::audio_endpoints::SYNC_SERVER_DEFAULT_PROPERTY) {
+                self.channels.audio_endpoints.sync_server_default_device = enabled != 0;
+            }
         }
         #[cfg(feature = "camera")]
         if let Some(cameras) = ps.get::<&str>("camerastoredirect") {

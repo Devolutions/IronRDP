@@ -32,11 +32,12 @@ base64 = "0.22"
 secrecy = "0.10"
 ironrdp = { path = "../ironrdp", features = ["server", "pdu", "connector", "session", "svc", "dvc", "echo", "displaycontrol", "rdpsnd", "acceptor", "cliprdr"] }
 ironrdp-cfg.path = "../ironrdp-cfg"
+ironrdp-assistance.path = "../ironrdp-assistance"
 ironrdp-async.path = "../ironrdp-async"
 ironrdp-agent.path = "../ironrdp-agent"
 ironrdp-daemon.path = "../ironrdp-daemon"
 ironrdp-bulk.path = "../ironrdp-bulk"
-ironrdp-client = { path = "../ironrdp-client", features = ["__test", "camera", "clipboard", "cloud", "core-input", "entra-auth", "gateway", "multipoint", "rail-dvc", "rdpdr", "rustls", "sound", "telemetry", "text-input", "udp", "usb", "video", "wslg"] }
+ironrdp-client = { path = "../ironrdp-client", features = ["__test", "audio-endpoints", "camera", "clipboard", "cloud", "core-input", "entra-auth", "gateway", "multipoint", "rail-dvc", "rdpdr", "remote-assistance", "rustls", "sound", "telemetry", "text-input", "udp", "usb", "video", "wslg"] }
 ironrdp-connector = { path = "../ironrdp-connector", features = ["__test"] }
 ironrdp-core.path = "../ironrdp-core"
 ironrdp-dvc.path = "../ironrdp-dvc"
@@ -50,6 +51,7 @@ ironrdp-pdu.path = "../ironrdp-pdu"
 ironrdp-propertyset.path = "../ironrdp-propertyset"
 ironrdp-rail.path = "../ironrdp-rail"
 ironrdp-rdpadrv.path = "../ironrdp-rdpadrv"
+ironrdp-rdpaudio.path = "../ironrdp-rdpaudio"
 ironrdp-rdpdr.path = "../ironrdp-rdpdr"
 ironrdp-rdpeai.path = "../ironrdp-rdpeai"
 ironrdp-rdpeci.path = "../ironrdp-rdpeci"
@@ -59,7 +61,7 @@ ironrdp-rdpeudp-tokio.path = "../ironrdp-rdpeudp-tokio"
 ironrdp-rdpeusb.path = "../ironrdp-rdpeusb"
 ironrdp-rdpet.path = "../ironrdp-rdpet"
 ironrdp-rdpsnd.path = "../ironrdp-rdpsnd"
-ironrdp-rdpsnd-native = { path = "../ironrdp-rdpsnd-native", features = ["capture"] }
+ironrdp-rdpsnd-native = { path = "../ironrdp-rdpsnd-native", features = ["capture", "endpoints"] }
 ironrdp-rpc = { path = "../ironrdp-rpc", features = ["__test"] }
 # The EGFX-over-UDP migration in ironrdp-server is behind its `egfx` feature,
 # which nothing else in the workspace enables.

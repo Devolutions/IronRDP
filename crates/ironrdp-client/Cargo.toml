@@ -66,6 +66,8 @@ telemetry = ["dep:ironrdp-rdpet"]
 text-input = ["dep:ironrdp-rdpetxt"]
 # Windows MultiPoint audio level and drive letter persistence channels (MS-RDPADRV).
 multipoint = ["dep:ironrdp-rdpadrv"]
+# Windows Remote Assistance as the expert: invitations, the remdesk channel and the encomsp channel.
+remote-assistance = ["dep:ironrdp-assistance"]
 core-input = ["dep:ironrdp-rdpeci"]
 # Windows 365 battery status, power request, screen capture redirection, and virtual desktop control channels.
 w365 = ["dep:ironrdp-w365"]
@@ -81,6 +83,11 @@ camera = ["dep:ironrdp-rdpecam", "dep:ironrdp-rdpecam-native"]
 usb = ["dep:ironrdp-rdpeusb", "dep:ironrdp-rdpeusb-native"]
 # MS-RDPEPNP Plug and Play device redirection through an embedder-supplied backend.
 pnp = ["dep:ironrdp-rdpepnp"]
+# Audio endpoint redirection (RDPAUDIO_DEVICE_ENUMERATOR, RDPAUDIO_OUTPUT_DATA, RDPAUDIO_INPUT_DATA): playback and
+# capture on several local devices, registered only when enabled in the configuration.
+audio-endpoints = ["sound", "dep:ironrdp-rdpaudio", "ironrdp-rdpsnd-native/endpoints"]
+# MS-RDPEXPS Easy Print: redirected printers print XPS through the local drivers. Windows only.
+easy-print = ["rdpdr", "dep:ironrdp-rdpexps", "dep:ironrdp-rdpdr-native"]
 cloud = [
     "dep:base64",
     "dep:picky",
@@ -132,6 +139,7 @@ all = [
     "telemetry",
     "text-input",
     "multipoint",
+    "remote-assistance",
     "core-input",
     "w365",
     "camera",
@@ -139,6 +147,8 @@ all = [
     "udp",
     "usb",
     "pnp",
+    "audio-endpoints",
+    "easy-print",
     "cloud",
     "entra-auth",
 ]
@@ -177,11 +187,13 @@ ironrdp-rdpel = { path = "../ironrdp-rdpel", version = "0.0.3", optional = true 
 ironrdp-rdpet = { path = "../ironrdp-rdpet", version = "0.1", optional = true } # public
 ironrdp-rdpetxt = { path = "../ironrdp-rdpetxt", version = "0.1.0", optional = true }
 ironrdp-rdpadrv = { path = "../ironrdp-rdpadrv", version = "0.1.0", optional = true } # public
+ironrdp-assistance = { path = "../ironrdp-assistance", version = "0.1.0", optional = true } # public
 ironrdp-w365 = { path = "../ironrdp-w365", version = "0.1", optional = true } # public
 ironrdp-rdpegt = { path = "../ironrdp-rdpegt", version = "0.2", optional = true }
 ironrdp-rdpevor = { path = "../ironrdp-rdpevor", version = "0.2", optional = true }
 ironrdp-rdpeusb = { path = "../ironrdp-rdpeusb", version = "0.2", optional = true }
 ironrdp-rdpepnp = { path = "../ironrdp-rdpepnp", version = "0.1", optional = true } # public
+ironrdp-rdpaudio = { path = "../ironrdp-rdpaudio", version = "0.1.0", optional = true }
 
 # Optional backend crates (activated by features above)
 ironrdp-rdpsnd-native = { path = "../ironrdp-rdpsnd-native", version = "0.9", optional = true } # public
@@ -221,6 +233,8 @@ ironrdp-rdpewa-native = { path = "../ironrdp-rdpewa-native", version = "0.3", op
 ironrdp-rdpecam = { path = "../ironrdp-rdpecam", version = "0.2", optional = true }
 ironrdp-rdpecam-native = { path = "../ironrdp-rdpecam-native", version = "0.2", optional = true }
 ironrdp-egfx-native = { path = "../ironrdp-egfx-native", version = "0.2" }
+ironrdp-rdpdr-native = { path = "../ironrdp-rdpdr-native", version = "0.9", optional = true }
+ironrdp-rdpexps = { path = "../ironrdp-rdpexps", version = "0.1.0", optional = true }
 socket2 = "0.6"
 uuid = "1"
 # The local time zone comes from Win32; the features that need more of the API add it.

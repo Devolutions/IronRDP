@@ -852,10 +852,14 @@ impl<R: Role> Cliprdr<R> {
         // because the remote rejected our clipboard and no further responses for
         // those requests will arrive.
 
-        let formats = format_list.received_formats(self.are_long_format_names_enabled())?;
-
-        // Notify backend of available formats
-        self.backend.on_remote_copy(&formats);
+        let formats = if format_list.is_empty() {
+            self.backend.on_remote_empty_copy();
+            Vec::new()
+        } else {
+            let formats = format_list.received_formats(self.are_long_format_names_enabled())?;
+            self.backend.on_remote_copy(&formats);
+            formats
+        };
 
         // [MS-RDPECLIP] 1.3.1.2 - Detect if FormatList contains FileGroupDescriptorW by name.
         // [MS-RDPECLIP] 1.3.2.2.3 - "The Local Clipboard Owner first requests the list of files

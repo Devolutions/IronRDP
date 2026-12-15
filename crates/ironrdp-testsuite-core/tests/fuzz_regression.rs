@@ -62,6 +62,13 @@ fn check_channel_process() {
     check!(channel_process);
 }
 
+// `seed-printer-properties-dialog.bin` walks the dialog path: INIT_PRINTER_REQ, an asynchronous printer properties
+// request with callback interface 1, then the server's response on that interface, which the client releases.
+#[test]
+fn check_rdpexps_channel_process() {
+    check!(rdpexps_channel_process);
+}
+
 #[test]
 fn check_egfx_round_trip() {
     check!(egfx_round_trip);

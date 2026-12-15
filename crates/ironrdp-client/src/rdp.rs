@@ -412,6 +412,9 @@ pub enum RdpOutputEvent {
     /// A local input method places its composition and candidate windows over this area.
     #[cfg(feature = "text-input")]
     TextInputArea(Option<TextInputArea>),
+    /// A Windows Remote Assistance session made progress or changed what this expert may do.
+    #[cfg(feature = "remote-assistance")]
+    RemoteAssistance(crate::assistance::RemoteAssistanceEvent),
     Terminated(SessionResult<GracefulDisconnectReason>),
 }
 
@@ -731,6 +734,11 @@ pub enum RdpInputEvent {
     /// Sends PnP I/O replies completed off the session loop, or closes a PnP I/O channel that violated the protocol.
     #[cfg(feature = "pnp")]
     Pnp(ironrdp_rdpepnp::client::UplinkRequest),
+    /// Asks the Remote Assistance novice for control of the shared desktop (`interact`), or gives control back.
+    #[cfg(feature = "remote-assistance")]
+    RemoteAssistanceControl {
+        interact: bool,
+    },
     SendStaticChannelData {
         channel_name: ChannelName,
         data: Vec<u8>,
@@ -772,6 +780,20 @@ pub enum RdpInputEvent {
     /// A redirected camera was attached or removed.
     #[cfg(all(windows, feature = "camera"))]
     Camera(Box<crate::camera::CameraHotplug>),
+    /// An Easy Print channel's processor, which runs on its own thread, has messages to send on its channel.
+    #[cfg(all(windows, feature = "easy-print"))]
+    EasyPrintMessages {
+        channel_id: u32,
+        /// Tells the processor that produced the messages from a later one on a channel with the same ID.
+        token: u64,
+        batch: DvcMessageBatch,
+    },
+    /// An Easy Print channel failed, so it is to be closed.
+    #[cfg(all(windows, feature = "easy-print"))]
+    EasyPrintChannelFailed {
+        channel_id: u32,
+        token: u64,
+    },
     /// Requests a RemoteApp launch over the RAIL static channel.
     RailExecute(ExecutePdu),
     /// Queues a client-originated RAIL input event.
@@ -833,12 +855,17 @@ impl SessionStatus {
 #[derive(Clone, Debug)]
 pub struct RdpInputSender {
     input_sender: mpsc::Sender<RdpInputEvent>,
-    /// Unbounded queue for ordered protocol events that must not be dropped (clipboard, USB, PnP).
+    /// Unbounded queue for ordered protocol events that must not be dropped (clipboard, USB, PnP, Remote Assistance).
     #[cfg_attr(
-        not(any(feature = "clipboard", feature = "usb", feature = "pnp")),
+        not(any(
+            feature = "clipboard",
+            feature = "usb",
+            feature = "pnp",
+            feature = "remote-assistance"
+        )),
         expect(
             dead_code,
-            reason = "ordered events are unavailable without the clipboard, usb or pnp feature"
+            reason = "ordered events are unavailable without the clipboard, usb, pnp or remote-assistance feature"
         )
     )]
     clipboard_sender: mpsc::UnboundedSender<RdpInputEvent>,
@@ -909,6 +936,18 @@ impl RdpInputSender {
     #[cfg(feature = "entra-auth")]
     pub(crate) async fn send(&self, event: RdpInputEvent) -> bool {
         self.input_sender.send(event).await.is_ok()
+    }
+
+    /// Queues `event` from a thread outside the async runtime, waiting for room in the bounded input queue.
+    ///
+    /// Returns `false` once the session has stopped reading input.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called from an asynchronous execution context.
+    #[cfg(all(windows, feature = "easy-print"))]
+    pub(crate) fn blocking_send(&self, event: RdpInputEvent) -> bool {
+        self.input_sender.blocking_send(event).is_ok()
     }
 
     /// Queues a RemoteApp launch without allowing the ordinary input queue to grow unbounded.
@@ -992,6 +1031,21 @@ impl RdpInputSender {
         request: ironrdp_rdpepnp::client::UplinkRequest,
     ) -> Result<(), mpsc::error::SendError<RdpInputEvent>> {
         self.clipboard_sender.send(RdpInputEvent::Pnp(request))
+    }
+
+    /// Asks the Remote Assistance novice for control of the shared desktop (`interact`), or gives control back and
+    /// keeps viewing it.
+    ///
+    /// The novice answers with [`RemoteAssistanceEvent::ControlRequestAnswered`], and reports what this expert may
+    /// now do with [`RemoteAssistanceEvent::Permissions`].
+    /// The request is queued with the session's ordered protocol events, so it is never dropped.
+    ///
+    /// [`RemoteAssistanceEvent::ControlRequestAnswered`]: crate::assistance::RemoteAssistanceEvent::ControlRequestAnswered
+    /// [`RemoteAssistanceEvent::Permissions`]: crate::assistance::RemoteAssistanceEvent::Permissions
+    #[cfg(feature = "remote-assistance")]
+    pub fn remote_assistance_control(&self, interact: bool) -> Result<(), mpsc::error::SendError<RdpInputEvent>> {
+        self.clipboard_sender
+            .send(RdpInputEvent::RemoteAssistanceControl { interact })
     }
 
     /// Requests immediate session cancellation, bypassing the bounded input queue.
@@ -2339,11 +2393,13 @@ impl core::error::Error for RdpdrBackendBuildError {
     }
 }
 
+/// Builds the RDPDR channel, letting `prepare_printers` adjust the printers it announces for the backend that serves them.
 #[cfg(feature = "rdpdr")]
-fn build_rdpdr_channel<F: RdpdrBackendFactory + Send + ?Sized>(
+fn build_rdpdr_channel_with_printers<F: RdpdrBackendFactory + Send + ?Sized>(
     factory: Option<&F>,
     config: &crate::config::RdpdrConfig,
     policy: RdpdrDevicePolicy,
+    prepare_printers: &dyn Fn(&dyn ironrdp_rdpdr::RdpdrBackend, &mut [RdpdrPrinter]),
 ) -> ConnectorResult<Option<ironrdp_rdpdr::Rdpdr>> {
     if !config.enabled {
         return Ok(None);
@@ -2375,6 +2431,7 @@ fn build_rdpdr_channel<F: RdpdrBackendFactory + Send + ?Sized>(
         Vec::new()
     };
     let (backend, initial_drives) = product.into_parts();
+    prepare_printers(backend.as_ref(), &mut printers);
     // Gateway drive and printer restrictions do not apply to smartcard redirection, which shares RDPDR.
     let initial_drives = if policy.drives { initial_drives } else { Vec::new() };
 
@@ -2465,8 +2522,9 @@ fn rebuild_rdpdr_channel(
     factory: Option<&crate::svc_transport::SharedRdpdrFactory>,
     config: &crate::config::RdpdrConfig,
     policy: RdpdrDevicePolicy,
+    prepare_printers: &dyn Fn(&dyn ironrdp_rdpdr::RdpdrBackend, &mut [RdpdrPrinter]),
 ) -> ironrdp_rdpdr::Rdpdr {
-    build_rdpdr_channel(factory, config, policy)
+    build_rdpdr_channel_with_printers(factory, config, policy, prepare_printers)
         .unwrap_or_else(|error| {
             warn!(%error, "Unable to rebuild the RDPDR channel; redirecting no devices");
             None
@@ -2656,14 +2714,21 @@ fn build_connector(
         all(windows, feature = "webauthn"),
         all(windows, feature = "camera"),
         feature = "usb",
-        feature = "entra-auth"
+        feature = "entra-auth",
+        all(windows, feature = "easy-print"),
+        feature = "remote-assistance"
     )))]
     let _ = input_sender;
     #[cfg(not(feature = "clipboard"))]
     let _ = cliprdr_factory;
     #[cfg(not(feature = "rdpdr"))]
     let _ = (rdpdr_factory, rdpdr_policy);
-    #[cfg(not(any(all(windows, feature = "vmconnect"), feature = "entra-auth", feature = "multipoint")))]
+    #[cfg(not(any(
+        all(windows, feature = "vmconnect"),
+        feature = "entra-auth",
+        feature = "multipoint",
+        feature = "remote-assistance"
+    )))]
     let _ = output_event_sender;
     #[cfg(not(any(feature = "usb", feature = "pnp")))]
     let _ = pnp_allowed;
@@ -3009,6 +3074,20 @@ fn build_connector(
         drdynvc = crate::pnp::attach(drdynvc, pnp, input_sender);
     }
 
+    // MS-RDPEXPS Easy Print, whose channels open once per printer redirected in XPS mode.
+    #[cfg(all(windows, feature = "easy-print"))]
+    let easy_print = if config.channels.easy_print {
+        let (attached, easy_print) = crate::easy_print::EasyPrint::attach(drdynvc, input_sender);
+        drdynvc = attached;
+        Some(easy_print)
+    } else {
+        None
+    };
+    #[cfg(all(not(windows), feature = "easy-print"))]
+    if config.channels.easy_print {
+        warn!("Easy Print is not supported on this platform");
+    }
+
     // Sound turned off at runtime, or compiled out, leaves no local playback backend.
     // Redirection to the client is then disabled, while playing on the server needs no local channel and is kept.
     #[cfg(feature = "sound")]
@@ -3029,6 +3108,19 @@ fn build_connector(
     #[cfg(feature = "sound")]
     if let Some(playback) = &playback {
         drdynvc = crate::audio::attach_playback(drdynvc, playback, config.audio_quality_mode.into_rdpsnd());
+    }
+
+    // Audio endpoint redirection: the RDPAUDIO channels, which play and capture on several local devices.
+    #[cfg(feature = "audio-endpoints")]
+    {
+        drdynvc = crate::audio_endpoints::attach(
+            drdynvc,
+            config.channels.audio_endpoints,
+            &config.channels.audio,
+            (audio_playback, config.channels.audio_capture),
+            config.audio_quality_mode.into_rdpsnd(),
+            input_sender,
+        );
     }
 
     // Clone the connector config so we can apply runtime overrides before handing it to the connector.
@@ -3152,14 +3244,35 @@ fn build_connector(
         connector = connector.with_static_channel(rail_client);
     }
 
+    // Remote Assistance as the expert: the remdesk channel answers the novice, and the encomsp channel carries
+    // control requests.
+    #[cfg(feature = "remote-assistance")]
+    if let Some(assistance) = &config.remote_assistance {
+        let (remdesk, encomsp) = assistance.processors(output_event_sender, input_sender);
+        connector = connector.with_static_channel(remdesk).with_static_channel(encomsp);
+    }
+
+    // Every RDPDR processor announces the printers as Easy Print expects, including one rebuilt for a reopened
+    // `RDPDR` dynamic channel.
     #[cfg(feature = "rdpdr")]
-    let rdpdr_channel = build_rdpdr_channel(rdpdr_factory, &config.channels.rdpdr, rdpdr_policy)?.or_else(|| {
-        config
-            .channels
-            .rdpdr
-            .enabled
-            .then(|| ironrdp_rdpdr::Rdpdr::new(Box::new(ironrdp_rdpdr::NoopRdpdrBackend), "IronRDP".to_owned()))
-    });
+    let prepare_printers = move |backend: &dyn ironrdp_rdpdr::RdpdrBackend, printers: &mut [RdpdrPrinter]| {
+        #[cfg(all(windows, feature = "easy-print"))]
+        if let Some(easy_print) = &easy_print {
+            easy_print.prepare_printers(backend, printers);
+        }
+        #[cfg(not(all(windows, feature = "easy-print")))]
+        let _ = (backend, printers);
+    };
+    #[cfg(feature = "rdpdr")]
+    let rdpdr_channel =
+        build_rdpdr_channel_with_printers(rdpdr_factory, &config.channels.rdpdr, rdpdr_policy, &prepare_printers)?
+            .or_else(|| {
+                config
+                    .channels
+                    .rdpdr
+                    .enabled
+                    .then(|| ironrdp_rdpdr::Rdpdr::new(Box::new(ironrdp_rdpdr::NoopRdpdrBackend), "IronRDP".to_owned()))
+            });
     #[cfg(feature = "rdpdr")]
     input_sender.set_rdpdr_drive_hotplug_available(
         rdpdr_channel
@@ -3197,7 +3310,7 @@ fn build_connector(
                 &mut connector,
                 ironrdp_rdpdr::Rdpdr::DVC_CHANNEL_NAME,
                 rdpdr_channel,
-                move || rebuild_rdpdr_channel(factory.as_ref(), &rdpdr_config, rdpdr_policy),
+                move || rebuild_rdpdr_channel(factory.as_ref(), &rdpdr_config, rdpdr_policy, &prepare_printers),
             )
             .err()
         } else {
@@ -3511,6 +3624,11 @@ async fn connect_direct(
 ///
 /// After a server redirection, the target's hosts are tried in order of preference.
 async fn tcp_connect_destination(config: &Config) -> ConnectorResult<TcpStream> {
+    #[cfg(feature = "remote-assistance")]
+    if let (None, Some(assistance)) = (&config.redirection, &config.remote_assistance) {
+        return connect_remote_assistance(assistance.addresses(), config.tcp_connect_attempt_timeout).await;
+    }
+
     let port = config.destination.port();
     let hosts = config
         .redirection
@@ -3525,12 +3643,7 @@ async fn tcp_connect_destination(config: &Config) -> ConnectorResult<TcpStream> 
 
     let mut last_error = None;
     for host in hosts {
-        // Bracket IPv6 literals so the host and port stay separable.
-        let address = if host.contains(':') && !host.starts_with('[') {
-            format!("[{host}]:{port}")
-        } else {
-            format!("{host}:{port}")
-        };
+        let address = socket_address(host, port);
         match connect_tcp(&address, config.tcp_connect_attempt_timeout).await {
             Ok(stream) => {
                 debug!(%host, port, "Connected to the redirection target");
@@ -3543,6 +3656,53 @@ async fn tcp_connect_destination(config: &Config) -> ConnectorResult<TcpStream> 
         }
     }
     let error = last_error.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no redirection target host"));
+    Err(ironrdp_connector::custom_err!("TCP connect", error))
+}
+
+/// Joins `host` and `port`, bracketing an IPv6 literal so the host and port stay separable.
+fn socket_address(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Opens the TCP connection to a Remote Assistance novice.
+///
+/// An invitation lists every address of the novice's machine, many of which the expert cannot reach, such as
+/// link-local or private addresses of another network.
+/// Like FreeRDP, the client tries them all at once and keeps the first connection that succeeds.
+#[cfg(feature = "remote-assistance")]
+async fn connect_remote_assistance(
+    addresses: &[crate::assistance::MachineAddress],
+    attempt_timeout: Option<Duration>,
+) -> ConnectorResult<TcpStream> {
+    let mut attempts = tokio::task::JoinSet::new();
+    for address in addresses {
+        let target = socket_address(&address.host, address.port);
+        attempts.spawn(async move {
+            let result = connect_tcp(&target, attempt_timeout).await;
+            (target, result)
+        });
+    }
+
+    let mut last_error = None;
+    while let Some(attempt) = attempts.join_next().await {
+        match attempt {
+            Ok((target, Ok(stream))) => {
+                debug!(%target, "Connected to the Remote Assistance novice");
+                // Dropping `attempts` aborts the connections still in progress.
+                return Ok(stream);
+            }
+            Ok((target, Err(error))) => {
+                debug!(%target, %error, "Remote Assistance novice address is unreachable");
+                last_error = Some(error);
+            }
+            Err(error) => last_error = Some(io::Error::other(error)),
+        }
+    }
+    let error = last_error.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no Remote Assistance address"));
     Err(ironrdp_connector::custom_err!("TCP connect", error))
 }
 
@@ -4836,6 +4996,29 @@ fn pnp_iteration(
     })
 }
 
+/// Sends the Remote Assistance novice a control level request over the `encomsp` channel.
+///
+/// A session without the channel, such as one that is not a Remote Assistance session, ignores the request.
+#[cfg(feature = "remote-assistance")]
+fn remote_assistance_control_iteration(
+    active_stage: &mut ActiveStage,
+    interact: bool,
+) -> SessionResult<ActiveSessionIteration> {
+    let Some(encomsp) = active_stage.get_svc_processor::<ironrdp_assistance::encomsp::client::EncomspClient>() else {
+        warn!("Ignoring a Remote Assistance control request: the session has no encomsp channel");
+        return Ok(ActiveSessionIteration::outputs(Vec::new()));
+    };
+    let messages = if interact {
+        encomsp.request_control()
+    } else {
+        encomsp.release_control()
+    };
+    let frame = active_stage.process_svc_processor_messages(messages)?;
+    Ok(ActiveSessionIteration::outputs(vec![ActiveStageOutput::ResponseFrame(
+        frame,
+    )]))
+}
+
 /// Applies a drive change to the session's RDPDR processor, or keeps it in `pending` while there is none,
 /// such as before the server opens the `RDPDR` dynamic channel.
 #[cfg(feature = "rdpdr")]
@@ -5054,7 +5237,12 @@ async fn active_session(
             GracefulDisconnectReason::UserInitiated,
         ));
     }
-    #[cfg(not(any(feature = "clipboard", feature = "usb", feature = "pnp")))]
+    #[cfg(not(any(
+        feature = "clipboard",
+        feature = "usb",
+        feature = "pnp",
+        feature = "remote-assistance"
+    )))]
     let _ = clipboard_event_receiver;
 
     let mut rdpei_input_state = None;
@@ -5071,11 +5259,21 @@ async fn active_session(
         let video_deadline: Option<tokio::time::Instant> = None;
         let mut malformed_bitmap_redraw_queued = false;
         let clipboard_event = async {
-            #[cfg(any(feature = "clipboard", feature = "usb", feature = "pnp"))]
+            #[cfg(any(
+                feature = "clipboard",
+                feature = "usb",
+                feature = "pnp",
+                feature = "remote-assistance"
+            ))]
             {
                 clipboard_event_receiver.recv().await
             }
-            #[cfg(not(any(feature = "clipboard", feature = "usb", feature = "pnp")))]
+            #[cfg(not(any(
+                feature = "clipboard",
+                feature = "usb",
+                feature = "pnp",
+                feature = "remote-assistance"
+            )))]
             {
                 core::future::pending::<Option<RdpInputEvent>>().await
             }
@@ -5259,7 +5457,7 @@ async fn active_session(
                     }
                 }
                 clipboard_event = clipboard_event => {
-                    #[cfg(any(feature = "clipboard", feature = "usb", feature = "pnp"))]
+                    #[cfg(any(feature = "clipboard", feature = "usb", feature = "pnp", feature = "remote-assistance"))]
                     {
                         match clipboard_event {
                             #[cfg(feature = "clipboard")]
@@ -5270,12 +5468,16 @@ async fn active_session(
                             Some(RdpInputEvent::Urbdrc(event)) => urbdrc_iteration(&mut active_stage, event)?,
                             #[cfg(feature = "pnp")]
                             Some(RdpInputEvent::Pnp(request)) => pnp_iteration(&mut active_stage, request)?,
-                            // Only clipboard, USB and PnP events are queued on this channel.
+                            #[cfg(feature = "remote-assistance")]
+                            Some(RdpInputEvent::RemoteAssistanceControl { interact }) => {
+                                remote_assistance_control_iteration(&mut active_stage, interact)?
+                            }
+                            // Only clipboard, USB, PnP and Remote Assistance events are queued on this channel.
                             Some(_) => ActiveSessionIteration::outputs(Vec::new()),
                             None => return Err(ironrdp_session::general_err!("clipboard event channel closed")),
                         }
                     }
-                    #[cfg(not(any(feature = "clipboard", feature = "usb", feature = "pnp")))]
+                    #[cfg(not(any(feature = "clipboard", feature = "usb", feature = "pnp", feature = "remote-assistance")))]
                     {
                         let _ = clipboard_event;
                         unreachable!("clipboard receive is pending without the clipboard feature")
@@ -5430,6 +5632,10 @@ async fn active_session(
                     }
                     #[cfg(feature = "pnp")]
                     RdpInputEvent::Pnp(request) => pnp_iteration(&mut active_stage, request)?,
+                    #[cfg(feature = "remote-assistance")]
+                    RdpInputEvent::RemoteAssistanceControl { interact } => {
+                        remote_assistance_control_iteration(&mut active_stage, interact)?
+                    }
                     RdpInputEvent::SendStaticChannelData { channel_name, data } => {
                         let outputs = match active_stage.process_svc_messages_by_name(&channel_name, vec![SvcMessage::from(data)]) {
                             Ok(frame) => vec![ActiveStageOutput::ResponseFrame(frame)],
@@ -5590,6 +5796,29 @@ async fn active_session(
                         Some(batch) => ActiveSessionIteration::dvc(batch),
                         None => ActiveSessionIteration::outputs(Vec::new()),
                     },
+                    #[cfg(all(windows, feature = "easy-print"))]
+                    RdpInputEvent::EasyPrintMessages {
+                        channel_id,
+                        token,
+                        batch,
+                    } => match active_stage
+                        .get_svc_processor::<ironrdp_dvc::DrdynvcClient>()
+                        .and_then(|drdynvc| crate::easy_print::accept_messages(drdynvc, channel_id, token, batch))
+                    {
+                        Some(batch) => ActiveSessionIteration::dvc(batch),
+                        None => ActiveSessionIteration::outputs(Vec::new()),
+                    },
+                    #[cfg(all(windows, feature = "easy-print"))]
+                    RdpInputEvent::EasyPrintChannelFailed { channel_id, token } => {
+                        match active_stage
+                            .get_svc_processor_mut::<ironrdp_dvc::DrdynvcClient>()
+                            .and_then(|drdynvc| crate::easy_print::close_failed_channel(drdynvc, channel_id, token))
+                        {
+                            Some((batch, None)) => ActiveSessionIteration::dvc(batch),
+                            Some((batch, Some(tunnel))) => ActiveSessionIteration::tunnel(tunnel, (batch, Vec::new())),
+                            None => ActiveSessionIteration::outputs(Vec::new()),
+                        }
+                    }
                     RdpInputEvent::RailExecute(execute) => {
                         let executable = execute.executable.clone();
                         let flags = execute.flags;
@@ -6822,6 +7051,28 @@ fn test_build_connector(
 }
 
 #[cfg(feature = "__test")]
+pub(crate) fn __test_ordered_input_channel() -> (RdpInputSender, mpsc::UnboundedReceiver<RdpInputEvent>) {
+    let (sender, _, ordered, _, _) = RdpInputSender::channel_with_close_signal(1);
+    (sender, ordered)
+}
+
+#[cfg(all(feature = "__test", feature = "remote-assistance"))]
+pub(crate) async fn __test_connect_remote_assistance(
+    addresses: &[crate::assistance::MachineAddress],
+    attempt_timeout: Option<Duration>,
+) -> ConnectorResult<TcpStream> {
+    connect_remote_assistance(addresses, attempt_timeout).await
+}
+
+#[cfg(all(feature = "__test", feature = "remote-assistance"))]
+pub(crate) fn __test_remote_assistance_control(
+    active_stage: &mut ActiveStage,
+    interact: bool,
+) -> SessionResult<Vec<ActiveStageOutput>> {
+    Ok(remote_assistance_control_iteration(active_stage, interact)?.outputs)
+}
+
+#[cfg(feature = "__test")]
 pub(crate) fn __test_process_input(
     active_stage: &mut ActiveStage,
     image: &mut DecodedImage,
@@ -6887,6 +7138,16 @@ mod tests {
     use ironrdp_svc::{StaticChannelSet, SvcProcessor as _};
 
     use super::*;
+
+    /// Builds the RDPDR channel with the printers the factory lists, as announced without Easy Print.
+    #[cfg(feature = "rdpdr")]
+    fn build_rdpdr_channel<F: RdpdrBackendFactory + Send + ?Sized>(
+        factory: Option<&F>,
+        config: &crate::config::RdpdrConfig,
+        policy: RdpdrDevicePolicy,
+    ) -> ConnectorResult<Option<ironrdp_rdpdr::Rdpdr>> {
+        build_rdpdr_channel_with_printers(factory, config, policy, &|_, _| {})
+    }
 
     fn mouse_move(x: u16, y: u16) -> FastPathInputEvent {
         FastPathInputEvent::MouseEvent(MousePdu {

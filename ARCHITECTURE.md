@@ -110,6 +110,11 @@ EGFX dynamic channel implemented as described in MS-RDPEGFX.
 
 AUDIO_INPUT dynamic channel for client microphone capture implemented as described in MS-RDPEAI.
 
+#### [`crates/ironrdp-rdpaudio`](./crates/ironrdp-rdpaudio)
+
+Audio endpoint redirection dynamic channel clients and PDU codecs (`RDPAUDIO_DEVICE_ENUMERATOR`, `RDPAUDIO_OUTPUT_DATA`, `RDPAUDIO_INPUT_DATA`), following the Windows App client because no Microsoft Open Specification documents the channels.
+The data channels reuse the `ironrdp-rdpsnd` and `ironrdp-rdpeai` clients; the crate takes the endpoint list from its caller, reports endpoint selections through handlers, and performs no I/O.
+
 #### [`crates/ironrdp-rdpeusb`](./crates/ironrdp-rdpeusb)
 
 URBDRC dynamic channel state machines, PDU codecs, and USB device backend interfaces implemented as described in MS-RDPEUSB.
@@ -178,6 +183,12 @@ Input events reuse the fast-path input event type from `ironrdp-pdu`, whose wire
 
 Windows 365 battery status, power request, screen capture redirection, and virtual desktop control dynamic channel clients and PDU codecs, following the Windows App client because no Microsoft Open Specification documents the channels.
 The crate takes battery readings and screenshots from its caller, reports power-request changes, save results, and switch-to-local and local-action requests through handlers, and performs no I/O.
+
+#### [`crates/ironrdp-rdpexps`](./crates/ironrdp-rdpexps)
+
+XPS print (Easy Print) printer ticket and printer driver dynamic channel clients and PDU codecs, as described in MS-RDPEXPS.
+The crate answers each request through a handler that stands for the client printer driver, reports closed asynchronous properties dialogs through its processor, and performs no I/O.
+The Windows handlers live in the `easy_print` module of [`crates/ironrdp-rdpdr-native`](./crates/ironrdp-rdpdr-native), next to the printer backend that prints the XPS jobs.
 
 #### [`crates/ironrdp-rdpewa`](./crates/ironrdp-rdpewa)
 

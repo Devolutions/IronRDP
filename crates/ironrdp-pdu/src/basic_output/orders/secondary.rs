@@ -30,6 +30,10 @@ const CBR2_PERSISTENT_KEY_PRESENT: u16 = 0x02;
 const CBR2_NO_BITMAP_COMPRESSION_HDR: u16 = 0x08;
 const CBR2_DO_NOT_CACHE: u16 = 0x10;
 const CBR3_DO_NOT_CACHE: u16 = 0x10;
+/// `flags` bit of TS_BITMAP_DATA_EX telling that `exBitmapDataHeader` is present ([MS-RDPBCGR] 2.2.9.2.1.1).
+///
+/// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr
+const EX_COMPRESSED_BITMAP_HEADER_PRESENT: u8 = 0x01;
 
 /// Cache index meaning "store in the waiting list" ([MS-RDPEGDI] 2.2.2.2.1.2.3).
 pub const BITMAP_CACHE_WAITING_LIST_INDEX: u16 = 0x7FFF;
@@ -259,13 +263,17 @@ fn decode_cache_bitmap_v3(src: &mut ReadCursor<'_>, extra_flags: u16) -> DecodeR
     }
     // Some servers leave bitsPerPixelId at zero; the bitmap data then carries the depth.
     let bpp = bpp_from_cbr2((extra_flags & 0x0078) >> 3).unwrap_or(data_bpp);
-    let _reserved1 = read_u8(src)?;
-    let _reserved2 = read_u8(src)?;
+    let data_flags = read_u8(src)?;
+    let _reserved = read_u8(src)?;
     let codec_id = read_u8(src)?;
     let width = read_u16(src)?;
     let height = read_u16(src)?;
     let length = usize::try_from(read_u32(src)?)
         .map_err(|_| invalid_field_err!("length", "bitmap length out of range", in: src))?;
+    if data_flags & EX_COMPRESSED_BITMAP_HEADER_PRESENT != 0 {
+        // TS_COMPRESSED_BITMAP_HEADER_EX carries nothing the bitmap needs.
+        let _header = read_bytes(src, 24 /* exBitmapDataHeader */)?;
+    }
     let data = read_bytes(src, length)?.to_vec();
 
     Ok(CacheBitmapV3 {
