@@ -431,8 +431,28 @@ impl SessionState {
                 })]
             }
             message => {
+                // The client reports that it processed a start or stop command (3.3.5.2.2), on the channel the
+                // command came on and for the presentation as a whole, as the 4.2 Client Event Notification dump shows.
+                let completion = match &message {
+                    ServerDataMessage::OnPlaybackStarted { presentation_id, .. } => {
+                        Some((*presentation_id, ClientEventId::START_COMPLETED))
+                    }
+                    ServerDataMessage::OnPlaybackStopped { presentation_id } => {
+                        Some((*presentation_id, ClientEventId::STOP_COMPLETED))
+                    }
+                    _ => None,
+                }
+                .filter(|(presentation_id, _)| self.presentations.contains_key(presentation_id));
                 self.forward(message);
-                Vec::new()
+                match completion {
+                    Some((_, event_id)) => vec![Box::new(ClientEventNotification {
+                        message_id: 0,
+                        stream_id: CONTROL_STREAM_ID,
+                        event_id,
+                        data: Vec::new(),
+                    })],
+                    None => Vec::new(),
+                }
             }
         }
     }

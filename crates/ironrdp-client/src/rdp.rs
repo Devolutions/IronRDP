@@ -3164,7 +3164,12 @@ fn build_connector(
     // MS-RDPEV TSMF video redirection.
     #[cfg(feature = "tsmf")]
     {
-        drdynvc = crate::media_redirection::attach_tsmf(drdynvc, config.channels.tsmf);
+        // Without the sound channel built in, the remote computer's sound never plays here.
+        #[cfg(feature = "sound")]
+        let sound = config.channels.sound;
+        #[cfg(not(feature = "sound"))]
+        let sound = false;
+        drdynvc = crate::media_redirection::attach_tsmf(drdynvc, config.channels.tsmf, sound);
     }
 
     // MS-RDPECAM camera redirection.
@@ -5393,6 +5398,9 @@ async fn active_session(
     #[cfg(feature = "telemetry")]
     let mut connection_telemetry = crate::telemetry::ConnectionTelemetry::new(connection_started);
 
+    #[cfg(feature = "tsmf")]
+    let mut media_redirection = crate::media_redirection::MediaRedirection::default();
+
     let disconnect_reason = 'outer: loop {
         let shutting_down = graceful_shutdown_sent && initial_outputs.is_none();
         let resize_deadline = resize_queue.deadline();
@@ -5402,7 +5410,7 @@ async fn active_session(
         #[cfg(not(feature = "video"))]
         let video_deadline: Option<tokio::time::Instant> = None;
         #[cfg(feature = "tsmf")]
-        let media_deadline = crate::media_redirection::deadline(&active_stage);
+        let media_deadline = crate::media_redirection::deadline(&mut media_redirection, &active_stage);
         #[cfg(not(feature = "tsmf"))]
         let media_deadline: Option<tokio::time::Instant> = None;
         let mut malformed_bitmap_redraw_queued = false;
@@ -6185,6 +6193,7 @@ async fn active_session(
 
         #[cfg(feature = "tsmf")]
         if crate::media_redirection::present(
+            &mut media_redirection,
             &mut active_stage,
             &mut image,
             &mut iteration.outputs,

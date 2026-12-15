@@ -643,7 +643,8 @@ fn presentation_messages_reach_the_handler() {
             changed_channel: 1,
         },
     ] {
-        assert!(harness.send_control(0, message).is_empty());
+        let completes = matches!(message, ServerDataMessage::OnPlaybackStarted { .. });
+        assert_eq!(harness.send_control(0, message).len(), usize::from(completes));
     }
     for message in [
         ServerDataMessage::OnSample {
@@ -665,7 +666,8 @@ fn presentation_messages_reach_the_handler() {
             stream_id: STREAM,
         },
     ] {
-        assert!(harness.send_stream(message).is_empty());
+        let completes = matches!(message, ServerDataMessage::OnPlaybackStopped { .. });
+        assert_eq!(harness.send_stream(message).len(), usize::from(completes));
     }
 
     assert_eq!(
@@ -720,6 +722,39 @@ fn source_rectangle_depends_on_the_advertised_version(#[case] version: u32, #[ca
         Vec::new()
     };
     assert_eq!(harness.take_events(), expected);
+}
+
+// oracle: spec MS-RDPEV §3.3.5.2.2 (a notification once a start or stop command is processed) and the §4.2 Client Event Notification dump (stream ID 0)
+#[rstest]
+#[case::start(
+    ServerDataMessage::OnPlaybackStarted { presentation_id: presentation(), playback_start_offset: 0, is_seek: 0 },
+    "01 00 00 40 00 00 00 00 01 01 00 00 00 00 00 00 c9 00 00 00 00 00 00 00"
+)]
+#[case::stop(
+    ServerDataMessage::OnPlaybackStopped { presentation_id: presentation() },
+    "01 00 00 40 00 00 00 00 01 01 00 00 00 00 00 00 c8 00 00 00 00 00 00 00"
+)]
+fn start_and_stop_report_their_completion(#[case] message: ServerDataMessage, #[case] expected: &str) {
+    let mut harness = Harness::new().set_up();
+
+    assert_eq!(harness.send_control(0, message), [bytes(expected)]);
+}
+
+// oracle: mutant a completion reported for a presentation that is not open
+#[test]
+fn start_of_an_unknown_presentation_reports_nothing() {
+    let mut harness = Harness::new().set_up();
+
+    let replies = harness.send_control(
+        0,
+        ServerDataMessage::OnPlaybackStarted {
+            presentation_id: guid("00000000 00000000 00000000 00000001"),
+            playback_start_offset: 0,
+            is_seek: 0,
+        },
+    );
+
+    assert!(replies.is_empty());
 }
 
 // oracle: spec MS-RDPEV §3.3.5.2.1 (same channel as the sample) and the §4.2 Playback Acknowledgment dump

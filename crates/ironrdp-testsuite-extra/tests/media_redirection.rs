@@ -1,15 +1,16 @@
 //! Native media playback for TSMF video redirection.
 
 use core::time::Duration;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
 use std::time::Instant;
 
 use ironrdp_pdu::geometry::ExclusiveRectangle;
-use ironrdp_rdpev::pdu::{GeometryInfo, TsRect, WindowFlags};
+use ironrdp_rdpev::pdu::{GeometryInfo, SampleExtensions, TsMmDataSample, TsRect, WindowFlags};
 use ironrdp_rdpev_native::clock::{MediaClock, TICKS_PER_SECOND};
 use ironrdp_rdpev_native::engine::{
-    AudioOutput, AudioOutputFactory, Decoded, Decoder, DecoderBackend, EngineEvent, MediaEngine, Packet, PcmBlock,
-    SampleAck, TrackFormat, VideoCodec, VideoFormat,
+    AudioCodec, AudioFormat, AudioOutput, AudioOutputFactory, Decoded, Decoder, DecoderBackend, EngineEvent,
+    MAX_QUEUED_PACKET_BYTES, MediaEngine, Packet, PcmBlock, SampleAck, TrackFormat, VideoCodec, VideoFormat,
 };
 use ironrdp_rdpev_native::h264::{parse_avcc, to_annex_b};
 use ironrdp_rdpev_native::picture::{Picture, PixelLayout, Placement, RawPicture, Rect, SourceRect, compose};
@@ -206,6 +207,48 @@ fn visible_rectangles_are_offset_by_the_window_origin() {
     );
 }
 
+// oracle: spec MS-RDPEV §2.2.5.5.2 (the union of the pVisibleRect rectangles is the visible region)
+#[test]
+fn a_window_without_visible_rectangles_shows_nothing() {
+    let geometry = GeometryInfo {
+        video_window_id: 1,
+        video_window_state: WindowFlags::VISRGN,
+        width: 320,
+        height: 240,
+        left: 0,
+        top: 0,
+        reserved: 0,
+        client_left: 0,
+        client_top: 0,
+        padding: None,
+    };
+
+    let placement = ironrdp_rdpev_native::tsmf::placement(&geometry, &[]).expect("window exists");
+
+    assert_eq!(placement.visible, Some(Vec::new()));
+}
+
+// oracle: spec MS-RDPEV §2.2.8 (relative time stamps count from the presentation's start and restart at 0 after a seek; absolute ones come from the reference clock)
+#[rstest::rstest]
+#[case::relative(SampleExtensions::RELATIVE_TIMESTAMPS, 1_100)]
+#[case::absolute(SampleExtensions::ABSOLUTE_TIMESTAMPS, 100)]
+#[case::untagged(SampleExtensions(0), 100)]
+fn relative_time_stamps_count_from_the_latest_start(#[case] extensions: SampleExtensions, #[case] time: i64) {
+    let sample = TsMmDataSample {
+        start_time: 100,
+        end_time: 150,
+        throttle_duration: 0,
+        sample_flags: 0,
+        sample_extensions: extensions,
+        data: Vec::new(),
+    };
+
+    let packet = ironrdp_rdpev_native::tsmf::packet(sample, 1_000);
+
+    assert_eq!(packet.time, Some(time));
+    assert_eq!(packet.duration, Some(50));
+}
+
 // oracle: spec MS-RDPEV §2.2.12 (TS_WNDFLAG_DELETED: the window was destroyed)
 #[test]
 fn a_deleted_window_hides_the_video() {
@@ -389,4 +432,296 @@ fn the_end_of_a_stream_is_reported_once_its_last_sample_played() {
     assert_eq!(ended(engine.poll(start, 10, 10).events), 0);
     assert_eq!(ended(engine.poll(start + Duration::from_secs(1), 10, 10).events), 1);
     assert_eq!(ended(engine.poll(start + Duration::from_secs(2), 10, 10).events), 0);
+}
+
+/// How long a test waits for a media worker thread.
+const WORKER_WAIT: Duration = Duration::from_secs(10);
+
+fn video_format() -> TrackFormat {
+    TrackFormat::Video(VideoFormat {
+        codec: VideoCodec::H264,
+        width: 2,
+        height: 2,
+        extra_data: Vec::new(),
+    })
+}
+
+fn full_window() -> Option<Placement> {
+    Some(Placement {
+        window: Rect {
+            left: 0,
+            top: 0,
+            right: 1,
+            bottom: 1,
+        },
+        visible: None,
+    })
+}
+
+fn threaded_video_engine(backend: Arc<dyn DecoderBackend>) -> MediaEngine<u32> {
+    let audio: AudioOutputFactory = Arc::new(|| -> Box<dyn AudioOutput> { Box::new(SilentOutput) });
+    let mut engine = MediaEngine::new(backend, audio);
+    engine.open(PRESENTATION);
+    assert!(engine.add_stream(PRESENTATION, VIDEO, video_format()));
+    engine.set_placement(PRESENTATION, full_window());
+    engine
+}
+
+/// Polls until `found` returns something, or panics after [`WORKER_WAIT`].
+fn poll_until<T>(
+    engine: &mut MediaEngine<u32>,
+    now: Instant,
+    mut found: impl FnMut(&ironrdp_rdpev_native::engine::EnginePoll<u32>) -> Option<T>,
+) -> T {
+    let deadline = Instant::now() + WORKER_WAIT;
+    loop {
+        if let Some(value) = found(&engine.poll(now, 10, 10)) {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "the worker did not get there in time");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A [`SolidDecoder`] that reports each sample it starts on, then waits to be released before decoding it.
+struct GatedDecoder {
+    entered: mpsc::Sender<()>,
+    release: Arc<Mutex<mpsc::Receiver<()>>>,
+}
+
+impl Decoder for GatedDecoder {
+    fn decode(&mut self, packet: &Packet, out: &mut Vec<Decoded>) {
+        let _ = self.entered.send(());
+        let _ = self.release.lock().unwrap().recv_timeout(WORKER_WAIT);
+        SolidDecoder.decode(packet, out);
+    }
+
+    fn flush(&mut self) {}
+}
+
+struct GatedBackend {
+    entered: mpsc::Sender<()>,
+    release: Arc<Mutex<mpsc::Receiver<()>>>,
+}
+
+impl DecoderBackend for GatedBackend {
+    fn supports(&self, format: &TrackFormat) -> bool {
+        matches!(format, TrackFormat::Video(_))
+    }
+
+    fn create(&self, _format: &TrackFormat) -> Option<Box<dyn Decoder>> {
+        Some(Box::new(GatedDecoder {
+            entered: self.entered.clone(),
+            release: Arc::clone(&self.release),
+        }))
+    }
+}
+
+/// A threaded engine whose decoder the test holds, with the receiver of its starts and the sender that releases it.
+fn gated_engine() -> (MediaEngine<u32>, mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (entered, started) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let backend = GatedBackend {
+        entered,
+        release: Arc::new(Mutex::new(released)),
+    };
+    (threaded_video_engine(Arc::new(backend)), started, release)
+}
+
+// oracle: mutant a picture decoded from a sample pushed before a flush published once the flush cleared the queue, which shows a frame from before a seek
+#[test]
+fn a_picture_decoded_across_a_flush_is_not_shown() {
+    let (mut engine, started, release) = gated_engine();
+    let (packet, _) = frame(0, RED, None);
+    engine.push(PRESENTATION, VIDEO, packet, None);
+    started.recv_timeout(WORKER_WAIT).expect("decoding the first sample");
+
+    engine.flush(PRESENTATION, Some(VIDEO));
+    release.send(()).unwrap();
+    let (packet, _) = frame(0, GREEN, None);
+    engine.push(PRESENTATION, VIDEO, packet, None);
+    started.recv_timeout(WORKER_WAIT).expect("decoding the second sample");
+    release.send(()).unwrap();
+
+    // The clock is paused, so the first queued picture is the one shown.
+    let shown_first = poll_until(&mut engine, Instant::now(), |poll| {
+        shown(&poll.updates).map(<[u8]>::to_vec)
+    });
+    assert_eq!(shown_first, GREEN);
+}
+
+// oracle: spec MS-RDPEV §3.3.5.2.2 (TSMM_CLIENT_EVENT_ENDOFSTREAM once the stream processes the end of stream marker in its sample queue)
+#[test]
+fn the_end_of_a_stream_waits_for_its_decoder() {
+    let start = Instant::now();
+    let (mut engine, started, release) = gated_engine();
+    let (packet, _) = frame(0, RED, None);
+    engine.push(PRESENTATION, VIDEO, packet, None);
+    engine.end_of_stream(PRESENTATION, VIDEO);
+    engine.start(PRESENTATION, Some(0), start);
+    started.recv_timeout(WORKER_WAIT).expect("decoding the sample");
+    let ended = |poll: &ironrdp_rdpev_native::engine::EnginePoll<u32>| {
+        poll.events
+            .iter()
+            .any(|event| matches!(event, EngineEvent::StreamEnded { .. }))
+            .then_some(())
+    };
+
+    // The sample's time passed, but the decoder still holds it.
+    assert_eq!(ended(&engine.poll(start + Duration::from_secs(2), 10, 10)), None);
+
+    release.send(()).unwrap();
+    poll_until(&mut engine, start + Duration::from_secs(2), ended);
+}
+
+// oracle: mutant the opening pictures of a preroll dropped to make room for later ones, or samples acknowledged before the worker took them
+#[test]
+fn a_preroll_keeps_its_first_pictures_and_holds_back_the_rest() {
+    const FRAMES: u8 = 60;
+    let mut engine = threaded_video_engine(Arc::new(SolidBackend));
+    let ack = SampleAck {
+        throttle_duration: 1,
+        data_len: 4,
+    };
+    for index in 0..FRAMES {
+        let packet = Packet {
+            time: Some(i64::from(index) * TICKS_PER_SECOND / i64::from(FRAMES)),
+            duration: Some(TICKS_PER_SECOND / i64::from(FRAMES)),
+            key_frame: true,
+            data: vec![index, 0, 0, 0xFF],
+        };
+        engine.push(PRESENTATION, VIDEO, packet, Some(ack));
+    }
+
+    // Every sample is due within the acknowledgment lead, so the acknowledgments count the samples the worker took:
+    // the paused clock shows the first picture, and 32 more wait in the queue.
+    let now = Instant::now();
+    let mut acknowledged = 0;
+    let mut first_shown = None;
+    let mut count = |poll: &ironrdp_rdpev_native::engine::EnginePoll<u32>| {
+        acknowledged += poll
+            .events
+            .iter()
+            .filter(|event| matches!(event, EngineEvent::Ack { .. }))
+            .count();
+        if first_shown.is_none() {
+            first_shown = shown(&poll.updates).map(<[u8]>::to_vec);
+        }
+        (33 <= acknowledged).then_some(())
+    };
+    poll_until(&mut engine, now, &mut count);
+    thread::sleep(Duration::from_millis(100));
+    let _ = count(&engine.poll(now, 10, 10));
+
+    assert_eq!(acknowledged, 33, "the worker decoded past the queue");
+    assert_eq!(first_shown, Some(vec![0, 0, 0, 0xFF]));
+}
+
+// oracle: mutant compressed samples queued past the limit, or a video stream decoding a sample that depends on a dropped one
+#[test]
+fn a_sample_past_the_queue_limit_is_dropped_until_the_next_key_frame() {
+    let start = Instant::now();
+    let mut engine = video_engine();
+    engine.start(PRESENTATION, Some(0), start);
+    let ack = |data_len| {
+        Some(SampleAck {
+            throttle_duration: 1,
+            data_len,
+        })
+    };
+    let later = |key_frame, data: Vec<u8>| Packet {
+        time: Some(100 * TICKS_PER_SECOND),
+        duration: Some(TICKS_PER_SECOND),
+        key_frame,
+        data,
+    };
+    let acked = |engine: &mut MediaEngine<u32>| {
+        engine
+            .poll(start, 10, 10)
+            .events
+            .into_iter()
+            .filter_map(|event| match event {
+                EngineEvent::Ack { ack, .. } => Some(ack.data_len),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    engine.push(
+        PRESENTATION,
+        VIDEO,
+        later(true, vec![0; MAX_QUEUED_PACKET_BYTES + 1]),
+        ack(1),
+    );
+    engine.push(PRESENTATION, VIDEO, later(false, RED.to_vec()), ack(2));
+    engine.push(PRESENTATION, VIDEO, later(true, GREEN.to_vec()), ack(3));
+
+    // The dropped samples are acknowledged now; the key frame waits for its time.
+    assert_eq!(acked(&mut engine), [1, 2]);
+}
+
+/// Records the audio it is given.
+struct RecordingOutput(Arc<Mutex<Vec<PcmBlock>>>);
+
+impl AudioOutput for RecordingOutput {
+    fn play(&mut self, block: &PcmBlock) {
+        self.0.lock().unwrap().push(block.clone());
+    }
+
+    fn set_volume(&mut self, _volume: f32) {}
+
+    fn flush(&mut self) {}
+}
+
+// oracle: mutant audio played at its own speed while the clock runs at another rate, which drifts from the video
+#[rstest::rstest]
+#[case::normal(1.0, 1)]
+#[case::double(2.0, 0)]
+fn audio_plays_only_at_the_normal_rate(#[case] rate: f64, #[case] blocks: usize) {
+    const AUDIO: u32 = 3;
+    let start = Instant::now();
+    let played = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&played);
+    let audio: AudioOutputFactory =
+        Arc::new(move || -> Box<dyn AudioOutput> { Box::new(RecordingOutput(Arc::clone(&recorded))) });
+    let mut engine = MediaEngine::new(Arc::new(SolidBackend), audio).with_inline_decoding();
+    engine.open(PRESENTATION);
+    let format = TrackFormat::Audio(AudioFormat {
+        codec: AudioCodec::PcmS16,
+        sample_rate: 48_000,
+        channels: 1,
+        extra_data: Vec::new(),
+    });
+    assert!(engine.add_stream(PRESENTATION, AUDIO, format));
+    engine.start(PRESENTATION, Some(0), start);
+    engine.set_rate(PRESENTATION, rate, start);
+
+    let packet = Packet {
+        time: Some(0),
+        duration: Some(TICKS_PER_SECOND / 100),
+        key_frame: true,
+        data: vec![0; 960],
+    };
+    engine.push(PRESENTATION, AUDIO, packet, None);
+    engine.poll(start, 10, 10);
+
+    assert_eq!(played.lock().unwrap().len(), blocks);
+}
+
+// oracle: spec MS-RDPEV §2.2.15 (MMREDIR_CAPABILITY_AUDIO_NO_DEVICE: audio playback is not supported)
+#[test]
+fn an_engine_without_audio_refuses_audio_streams() {
+    let audio: AudioOutputFactory = Arc::new(|| -> Box<dyn AudioOutput> { Box::new(SilentOutput) });
+    let mut engine: MediaEngine<u32> = MediaEngine::new(Arc::new(SolidBackend), audio).without_audio();
+    engine.open(PRESENTATION);
+    let pcm = TrackFormat::Audio(AudioFormat {
+        codec: AudioCodec::PcmS16,
+        sample_rate: 48_000,
+        channels: 1,
+        extra_data: Vec::new(),
+    });
+
+    assert!(!engine.supports(&pcm));
+    assert!(!engine.add_stream(PRESENTATION, 3, pcm));
+    assert!(engine.add_stream(PRESENTATION, VIDEO, video_format()));
 }

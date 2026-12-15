@@ -2,6 +2,7 @@
 //!
 //! [MS-RDPEV]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpev/
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -13,6 +14,7 @@ use ironrdp_rdpev::pdu::{
 };
 use tracing::debug;
 
+use crate::clock::MediaTime;
 use crate::engine::{EngineEvent, MediaEngine, Packet, SampleAck, TrackFormat};
 use crate::picture::{Placement, Rect, SourceRect};
 
@@ -29,6 +31,8 @@ pub const FULL_VOLUME: u32 = 10_000;
 #[derive(Debug)]
 pub struct TsmfMediaHandler {
     engine: Arc<Mutex<MediaEngine<Guid>>>,
+    /// The playback start offset of each presentation's latest start, which relative timestamps count from.
+    segment_starts: BTreeMap<Guid, MediaTime>,
 }
 
 /// The session loop's side of a [`TsmfMediaHandler`].
@@ -65,6 +69,7 @@ pub fn tsmf_handler(engine: MediaEngine<Guid>) -> (TsmfMediaHandler, TsmfPlayer)
     (
         TsmfMediaHandler {
             engine: Arc::clone(&engine),
+            segment_starts: BTreeMap::new(),
         },
         TsmfPlayer { engine },
     )
@@ -109,7 +114,10 @@ impl TsmfPlayer {
 
 /// Converts a geometry update to a placement, or `None` when the window was deleted.
 ///
-/// The visible rectangles are relative to the video window.
+/// The visible rectangles are relative to the video window, and their union is the visible region ([MS-RDPEV]
+/// 2.2.5.5.2), so a window without visible rectangles shows nothing.
+///
+/// [MS-RDPEV]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpev/
 // UNTESTED: whether the visible rectangles are relative to the window or to its client area was not checked against
 // a server; FreeRDP treats them as relative to the window, as this does.
 pub fn placement(geometry: &GeometryInfo, visible_rects: &[TsRect]) -> Option<Placement> {
@@ -124,25 +132,39 @@ pub fn placement(geometry: &GeometryInfo, visible_rects: &[TsRect]) -> Option<Pl
         right: left.saturating_add(to_i32(geometry.width)),
         bottom: top.saturating_add(to_i32(geometry.height)),
     };
-    let visible = (!visible_rects.is_empty()).then(|| {
-        visible_rects
-            .iter()
-            .map(|rect| Rect {
-                left: left.saturating_add(to_i32(rect.left)),
-                top: top.saturating_add(to_i32(rect.top)),
-                right: left.saturating_add(to_i32(rect.right)),
-                bottom: top.saturating_add(to_i32(rect.bottom)),
-            })
-            .collect()
-    });
-    Some(Placement { window, visible })
+    let visible = visible_rects
+        .iter()
+        .map(|rect| Rect {
+            left: left.saturating_add(to_i32(rect.left)),
+            top: top.saturating_add(to_i32(rect.top)),
+            right: left.saturating_add(to_i32(rect.right)),
+            bottom: top.saturating_add(to_i32(rect.bottom)),
+        })
+        .collect();
+    Some(Placement {
+        window,
+        visible: Some(visible),
+    })
 }
 
-/// Converts a TSMF sample to an engine packet.
-pub fn packet(sample: TsMmDataSample) -> Packet {
-    let has_time = !sample.sample_extensions.contains(SampleExtensions::HAS_NO_TIMESTAMPS);
+/// Converts a TSMF sample to an engine packet, on the timeline of the presentation's clock.
+///
+/// `segment_start` is the playback start offset of the presentation's latest start: a sample with relative timestamps
+/// counts from it, while absolute timestamps are already on the clock's timeline ([MS-RDPEV] 2.2.8).
+///
+/// [MS-RDPEV]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpev/
+pub fn packet(sample: TsMmDataSample, segment_start: MediaTime) -> Packet {
+    let extensions = sample.sample_extensions;
+    let has_time = !extensions.contains(SampleExtensions::HAS_NO_TIMESTAMPS);
+    let base = if extensions.contains(SampleExtensions::RELATIVE_TIMESTAMPS)
+        && !extensions.contains(SampleExtensions::ABSOLUTE_TIMESTAMPS)
+    {
+        segment_start
+    } else {
+        0
+    };
     Packet {
-        time: has_time.then_some(sample.start_time),
+        time: has_time.then(|| base.saturating_add(sample.start_time)),
         duration: has_time.then(|| sample.end_time.saturating_sub(sample.start_time)),
         key_frame: sample.sample_extensions.contains(SampleExtensions::CLEANPOINT),
         data: sample.data,
@@ -171,12 +193,15 @@ impl MediaHandler for TsmfMediaHandler {
     }
 
     fn shutdown_presentation(&mut self, presentation_id: Guid) {
+        self.segment_starts.remove(&presentation_id);
         lock(&self.engine).close(presentation_id);
     }
 
     fn playback_started(&mut self, presentation_id: Guid, playback_start_offset: u64, is_seek: bool) {
         debug!(%presentation_id, playback_start_offset, is_seek, "TSMF playback started");
         let offset = i64::try_from(playback_start_offset).unwrap_or(i64::MAX);
+        // Relative timestamps restart from zero at each start, a seek included.
+        self.segment_starts.insert(presentation_id, offset);
         lock(&self.engine).start(presentation_id, Some(offset), Instant::now());
     }
 
@@ -203,7 +228,8 @@ impl MediaHandler for TsmfMediaHandler {
             throttle_duration: sample.throttle_duration,
             data_len: u64::try_from(sample.data.len()).unwrap_or(u64::MAX),
         };
-        lock(&self.engine).push(presentation_id, stream_id, packet(sample), Some(ack));
+        let segment_start = self.segment_starts.get(&presentation_id).copied().unwrap_or(0);
+        lock(&self.engine).push(presentation_id, stream_id, packet(sample, segment_start), Some(ack));
     }
 
     fn flush(&mut self, presentation_id: Guid, stream_id: u32) {

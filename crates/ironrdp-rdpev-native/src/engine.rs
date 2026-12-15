@@ -6,7 +6,7 @@
 //! [`AudioOutput`] shortly before its presentation time.
 //! The renderer's [`MediaClock`] drives both.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
@@ -23,14 +23,28 @@ use crate::picture::{Picture, Placement, SourceRect, compose};
 /// Identifies a stream within its renderer.
 pub type StreamId = u32;
 
-/// How far ahead of the clock a sample is acknowledged, which bounds how much the server sends ahead.
+/// How far ahead of the clock a decoded sample is acknowledged, which bounds how much the server sends ahead.
+///
+/// A sample is acknowledged only once its stream's worker took it, so a decoder slower than real time slows the
+/// server down too.
 pub const ACK_LEAD: MediaTime = TICKS_PER_SECOND;
+
+/// Compressed bytes a stream holds before its worker takes them; a sample past it is dropped and acknowledged, and a
+/// video stream then waits for its next key frame.
+pub const MAX_QUEUED_PACKET_BYTES: usize = 16 * 1024 * 1024;
 
 /// How far ahead of the clock decoded audio goes to the output, to cover its buffering.
 pub const AUDIO_LEAD: MediaTime = TICKS_PER_SECOND / 10;
 
-/// Decoded pictures kept waiting for their time; older ones are dropped first.
+/// Decoded pictures kept waiting for their time; a video worker decodes no further until one is shown.
 const MAX_QUEUED_PICTURES: usize = 32;
+
+/// Decoded pictures past which the oldest are dropped, for decoders that return several pictures at once and for
+/// inline decoding, which cannot wait.
+const MAX_HELD_PICTURES: usize = 2 * MAX_QUEUED_PICTURES;
+
+/// How long a worker waits for a command before it hands out due audio again.
+const WORKER_TICK: Duration = Duration::from_millis(10);
 
 /// How often a running renderer is polled.
 const RUNNING_POLL_INTERVAL: Duration = Duration::from_millis(15);
@@ -244,6 +258,8 @@ pub struct MediaEngine<K> {
     backend: Arc<dyn DecoderBackend>,
     audio_output: AudioOutputFactory,
     threaded: bool,
+    /// Whether audio streams are played at all.
+    audio: bool,
     renderers: BTreeMap<K, Renderer>,
 }
 
@@ -262,6 +278,7 @@ impl<K: Ord + Copy + core::fmt::Debug> MediaEngine<K> {
             backend,
             audio_output,
             threaded: true,
+            audio: true,
             renderers: BTreeMap::new(),
         }
     }
@@ -273,9 +290,20 @@ impl<K: Ord + Copy + core::fmt::Debug> MediaEngine<K> {
         self
     }
 
+    /// Refuses audio streams, for a session that does not play the remote computer's sound here.
+    #[must_use]
+    pub fn without_audio(mut self) -> Self {
+        self.audio = false;
+        self
+    }
+
     /// Returns whether a stream of `format` can be played.
     pub fn supports(&self, format: &TrackFormat) -> bool {
-        format.kind().is_some() && (is_builtin(format) || self.backend.supports(format))
+        match format.kind() {
+            None => false,
+            Some(TrackKind::Audio) if !self.audio => false,
+            Some(_) => is_builtin(format) || self.backend.supports(format),
+        }
     }
 
     /// Opens a renderer; an open one is left as it is.
@@ -313,6 +341,7 @@ impl<K: Ord + Copy + core::fmt::Debug> MediaEngine<K> {
         let Some(renderer) = self.renderers.get_mut(&key) else {
             return false;
         };
+        let progress = Arc::new(StreamProgress::default());
         let core = WorkerCore {
             kind,
             format,
@@ -322,8 +351,11 @@ impl<K: Ord + Copy + core::fmt::Debug> MediaEngine<K> {
             audio: None,
             pending_audio: VecDeque::new(),
             pictures: Arc::clone(&renderer.pictures),
+            flush_generation: Arc::clone(&renderer.flush_generation),
             clock: Arc::clone(&renderer.clock),
             failed: Arc::new(AtomicBool::new(false)),
+            progress: Arc::clone(&progress),
+            ends_pending: 0,
             volume: renderer.effective_volume(),
         };
         let failed = Arc::clone(&core.failed);
@@ -340,6 +372,10 @@ impl<K: Ord + Copy + core::fmt::Debug> MediaEngine<K> {
             Stream {
                 kind,
                 worker,
+                progress,
+                pushed: 0,
+                ends_sent: 0,
+                awaiting_key_frame: false,
                 acks: VecDeque::new(),
                 end_time: None,
                 end_of_stream: false,
@@ -368,13 +404,17 @@ impl<K: Ord + Copy + core::fmt::Debug> MediaEngine<K> {
         Some(self.renderers.get(&key)?.streams.get(&stream)?.kind)
     }
 
-    /// Queues a sample for decoding; `ack` is reported once the sample is due.
+    /// Queues a sample for decoding; `ack` is reported once the sample is decoded and due.
+    ///
+    /// A sample that would take the stream past [`MAX_QUEUED_PACKET_BYTES`] is dropped and acknowledged by the next
+    /// poll, and a video stream then drops samples until its next key frame.
     pub fn push(&mut self, key: K, stream: StreamId, packet: Packet, ack: Option<SampleAck>) {
-        let Some(stream) = self
-            .renderers
-            .get_mut(&key)
-            .and_then(|renderer| renderer.streams.get_mut(&stream))
-        else {
+        let Some(renderer) = self.renderers.get_mut(&key) else {
+            return;
+        };
+        let generation = renderer.flush_generation.load(Ordering::Acquire);
+        let id = stream;
+        let Some(stream) = renderer.streams.get_mut(&id) else {
             return;
         };
         if let Some(time) = packet.time {
@@ -383,10 +423,37 @@ impl<K: Ord + Copy + core::fmt::Debug> MediaEngine<K> {
         }
         stream.end_of_stream = false;
         stream.ended_reported = false;
-        if let Some(ack) = ack {
-            stream.acks.push_back((packet.time, ack));
+
+        let size = packet.data.len();
+        let queued = stream.progress.queued_bytes.load(Ordering::Acquire);
+        let overflow = MAX_QUEUED_PACKET_BYTES < queued.saturating_add(size);
+        let is_video = stream.kind == TrackKind::Video;
+        if overflow || (is_video && stream.awaiting_key_frame && !packet.key_frame) {
+            if overflow {
+                warn!(
+                    ?key,
+                    stream = id,
+                    queued,
+                    "Media decoding fell behind; dropping a sample"
+                );
+                stream.awaiting_key_frame = is_video;
+            }
+            if let Some(ack) = ack {
+                renderer.released_acks.push((id, ack));
+            }
+            return;
         }
-        stream.worker.send(Command::Packet(packet));
+        if packet.key_frame {
+            stream.awaiting_key_frame = false;
+        }
+
+        stream.progress.queued_bytes.fetch_add(size, Ordering::AcqRel);
+        let sequence = stream.pushed;
+        stream.pushed += 1;
+        if let Some(ack) = ack {
+            stream.acks.push_back((sequence, packet.time, ack));
+        }
+        stream.worker.send(Command::Packet { packet, generation });
     }
 
     /// Marks the end of a stream's samples until it is flushed or receives more.
@@ -397,6 +464,7 @@ impl<K: Ord + Copy + core::fmt::Debug> MediaEngine<K> {
             .and_then(|renderer| renderer.streams.get_mut(&stream))
         {
             stream.end_of_stream = true;
+            stream.ends_sent += 1;
             stream.worker.send(Command::EndOfStream);
         }
     }
@@ -417,16 +485,21 @@ impl<K: Ord + Copy + core::fmt::Debug> MediaEngine<K> {
             // UNTESTED: whether the server expects acknowledgments for flushed samples was not observed; they are
             // reported so that its throttling never waits for samples that will not play.
             renderer
-                .flushed_acks
-                .extend(flushed.acks.drain(..).map(|(_, ack)| (*id, ack)));
+                .released_acks
+                .extend(flushed.acks.drain(..).map(|(_, _, ack)| (*id, ack)));
             flushed.end_time = None;
+            flushed.awaiting_key_frame = false;
             flushed.end_of_stream = false;
             flushed.ended_reported = false;
             flushed.worker.send(Command::Flush);
             video_flushed |= flushed.kind == TrackKind::Video;
         }
         if video_flushed {
-            lock(&renderer.pictures).clear();
+            // Under the pictures lock, so that a worker still decoding a sample from before the flush cannot publish
+            // its picture once the queue is cleared.
+            let mut pictures = lock(&renderer.pictures);
+            renderer.flush_generation.fetch_add(1, Ordering::AcqRel);
+            pictures.clear();
         }
     }
 
@@ -455,6 +528,8 @@ impl<K: Ord + Copy + core::fmt::Debug> MediaEngine<K> {
     }
 
     /// Changes the playback rate; a rate that is not positive pauses.
+    ///
+    /// Audio is not played at a rate other than 1, as the engine does not stretch it.
     pub fn set_rate(&mut self, key: K, rate: f64, now: Instant) {
         if let Some(renderer) = self.renderers.get(&key) {
             lock(&renderer.clock).set_rate(rate, now);
@@ -562,6 +637,9 @@ struct Renderer {
     streams: BTreeMap<StreamId, Stream>,
     /// Decoded pictures in presentation order, filled by the video workers.
     pictures: Arc<Mutex<VecDeque<Picture>>>,
+    /// Raised under the pictures lock by each flush of a video stream; a picture decoded from a sample pushed before
+    /// it is not published.
+    flush_generation: Arc<AtomicU64>,
     current: Option<Picture>,
     recompose: bool,
     placement: Option<Placement>,
@@ -569,8 +647,8 @@ struct Renderer {
     natural_size: Option<(u32, u32)>,
     volume: f32,
     muted: bool,
-    /// Acknowledgments of flushed samples, by stream.
-    flushed_acks: Vec<(StreamId, SampleAck)>,
+    /// Acknowledgments of flushed or dropped samples, by stream.
+    released_acks: Vec<(StreamId, SampleAck)>,
 }
 
 impl Renderer {
@@ -579,6 +657,7 @@ impl Renderer {
             clock: Arc::new(Mutex::new(MediaClock::new())),
             streams: BTreeMap::new(),
             pictures: Arc::new(Mutex::new(VecDeque::new())),
+            flush_generation: Arc::new(AtomicU64::new(0)),
             current: None,
             recompose: false,
             placement: None,
@@ -586,7 +665,7 @@ impl Renderer {
             natural_size: None,
             volume: 1.0,
             muted: false,
-            flushed_acks: Vec::new(),
+            released_acks: Vec::new(),
         }
     }
 
@@ -647,20 +726,24 @@ impl Renderer {
             }
         }
 
-        for (stream, ack) in self.flushed_acks.drain(..) {
+        for (stream, ack) in self.released_acks.drain(..) {
             poll.events.push(EngineEvent::Ack { key, stream, ack });
         }
+        let pictures_shown = lock(&self.pictures).is_empty();
         for (id, stream) in self.streams.iter_mut() {
-            while stream
-                .acks
-                .front()
-                .is_some_and(|(time, _)| time.is_none_or(|time| time <= media_now.saturating_add(ACK_LEAD)))
-            {
-                let (_, ack) = stream.acks.pop_front().expect("checked above");
+            let processed = stream.progress.processed.load(Ordering::Acquire);
+            while stream.acks.front().is_some_and(|(sequence, time, _)| {
+                *sequence < processed && time.is_none_or(|time| time <= media_now.saturating_add(ACK_LEAD))
+            }) {
+                let (_, _, ack) = stream.acks.pop_front().expect("checked above");
                 poll.events.push(EngineEvent::Ack { key, stream: *id, ack });
             }
+            // The worker drained the decoder and handed out the audio, and the pictures were shown.
+            let drained = stream.ends_sent <= stream.progress.ends_done.load(Ordering::Acquire)
+                && (stream.kind != TrackKind::Video || pictures_shown);
             if stream.end_of_stream
                 && !stream.ended_reported
+                && drained
                 && stream.acks.is_empty()
                 && stream.end_time.is_none_or(|end| end <= media_now)
             {
@@ -678,8 +761,15 @@ impl Renderer {
 struct Stream {
     kind: TrackKind,
     worker: Worker,
-    /// Acknowledgments of queued samples, by presentation time.
-    acks: VecDeque<(Option<MediaTime>, SampleAck)>,
+    progress: Arc<StreamProgress>,
+    /// Samples sent to the worker.
+    pushed: u64,
+    /// End-of-stream markers sent to the worker.
+    ends_sent: u64,
+    /// Whether samples are dropped until the next key frame, after decoding fell behind.
+    awaiting_key_frame: bool,
+    /// Acknowledgments of queued samples, by sequence number and presentation time.
+    acks: VecDeque<(u64, Option<MediaTime>, SampleAck)>,
     end_time: Option<MediaTime>,
     end_of_stream: bool,
     ended_reported: bool,
@@ -687,8 +777,23 @@ struct Stream {
     failure_reported: bool,
 }
 
+/// How far a stream's worker got, as the engine reads it.
+#[derive(Default)]
+struct StreamProgress {
+    /// Compressed bytes sent to the worker and not taken yet.
+    queued_bytes: AtomicUsize,
+    /// Samples the worker took, decoded or not.
+    processed: AtomicU64,
+    /// End-of-stream markers whose output the worker drained and handed out.
+    ends_done: AtomicU64,
+}
+
 enum Command {
-    Packet(Packet),
+    /// A sample, with the renderer's flush generation when it was pushed.
+    Packet {
+        packet: Packet,
+        generation: u64,
+    },
     EndOfStream,
     Flush,
     Volume(f32),
@@ -708,12 +813,16 @@ impl Worker {
         };
         let spawned = thread::Builder::new().name(name.to_owned()).spawn(move || {
             let mut core = core;
+            // Commands received and not handled yet, while the decoded pictures wait to be shown.
+            let mut backlog = VecDeque::new();
             loop {
-                match receiver.recv_timeout(Duration::from_millis(10)) {
-                    Ok(command) => core.handle(command),
+                match receiver.recv_timeout(WORKER_TICK) {
+                    Ok(command) => backlog.push_back(command),
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 }
+                backlog.extend(receiver.try_iter());
+                core.run(&mut backlog);
                 core.tick(Instant::now());
             }
         });
@@ -755,8 +864,12 @@ struct WorkerCore {
     audio: Option<Box<dyn AudioOutput>>,
     pending_audio: VecDeque<PcmBlock>,
     pictures: Arc<Mutex<VecDeque<Picture>>>,
+    flush_generation: Arc<AtomicU64>,
     clock: Arc<Mutex<MediaClock>>,
     failed: Arc<AtomicBool>,
+    progress: Arc<StreamProgress>,
+    /// End-of-stream markers drained whose audio is still pending.
+    ends_pending: u64,
     volume: f32,
 }
 
@@ -779,18 +892,71 @@ impl WorkerCore {
         self.decoder.as_mut()
     }
 
+    /// Handles the backlog in order, as far as the decoded pictures leave room.
+    fn run(&mut self, backlog: &mut VecDeque<Command>) {
+        // A flush makes the samples queued before it moot.
+        if let Some(last_flush) = backlog.iter().rposition(|command| matches!(command, Command::Flush)) {
+            for command in backlog.drain(..last_flush) {
+                match command {
+                    Command::Packet { packet, .. } => self.taken(&packet),
+                    Command::EndOfStream => {
+                        self.progress.ends_done.fetch_add(1, Ordering::AcqRel);
+                    }
+                    Command::Volume(volume) => self.handle(Command::Volume(volume)),
+                    Command::Flush => {}
+                }
+            }
+        }
+        while let Some(command) = backlog.front() {
+            if matches!(command, Command::Packet { .. } | Command::EndOfStream) && !self.has_room() {
+                break;
+            }
+            if let Some(command) = backlog.pop_front() {
+                self.handle(command);
+            }
+        }
+    }
+
+    /// Whether the pictures waiting to be shown leave room for more.
+    fn has_room(&self) -> bool {
+        self.kind != TrackKind::Video || lock(&self.pictures).len() < MAX_QUEUED_PICTURES
+    }
+
+    /// Records that the worker took a sample.
+    fn taken(&self, packet: &Packet) {
+        self.progress
+            .queued_bytes
+            .fetch_sub(packet.data.len(), Ordering::AcqRel);
+        self.progress.processed.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Reports the drained end-of-stream markers once their audio was handed out.
+    fn settle_ends(&mut self) {
+        if 0 < self.ends_pending && self.pending_audio.is_empty() {
+            self.progress.ends_done.fetch_add(self.ends_pending, Ordering::AcqRel);
+            self.ends_pending = 0;
+        }
+    }
+
     fn handle(&mut self, command: Command) {
         let mut decoded = Vec::new();
+        let mut generation = self.flush_generation.load(Ordering::Acquire);
         match command {
-            Command::Packet(packet) => {
+            Command::Packet {
+                packet,
+                generation: pushed_in,
+            } => {
+                generation = pushed_in;
                 if let Some(decoder) = self.decoder() {
                     decoder.decode(&packet, &mut decoded);
                 }
+                self.taken(&packet);
             }
             Command::EndOfStream => {
                 if let Some(decoder) = self.decoder.as_mut() {
                     decoder.drain(&mut decoded);
                 }
+                self.ends_pending += 1;
             }
             Command::Flush => {
                 if let Some(decoder) = self.decoder.as_mut() {
@@ -812,9 +978,13 @@ impl WorkerCore {
             match output {
                 Decoded::Picture(picture) if self.kind == TrackKind::Video => {
                     let mut pictures = lock(&self.pictures);
+                    if self.flush_generation.load(Ordering::Acquire) != generation {
+                        trace!("Dropping a picture decoded from before a flush");
+                        continue;
+                    }
                     // Decoders return pictures in presentation order.
                     pictures.push_back(picture);
-                    while MAX_QUEUED_PICTURES < pictures.len() {
+                    while MAX_HELD_PICTURES < pictures.len() {
                         pictures.pop_front();
                     }
                 }
@@ -822,6 +992,7 @@ impl WorkerCore {
                 _ => {}
             }
         }
+        self.settle_ends();
     }
 
     /// Hands the audio that is almost due to the output.
@@ -829,13 +1000,14 @@ impl WorkerCore {
         if self.pending_audio.is_empty() {
             return;
         }
-        let (media_now, running) = {
+        let (media_now, running, rate) = {
             let clock = lock(&self.clock);
-            (clock.time(now), clock.is_running())
+            (clock.time(now), clock.is_running(), clock.rate())
         };
         if !running {
             return;
         }
+        let normal_rate = (rate - 1.0).abs() < f64::EPSILON;
         while self.pending_audio.front().is_some_and(|block| {
             block
                 .time
@@ -849,6 +1021,11 @@ impl WorkerCore {
                 trace!("Dropping late audio");
                 continue;
             }
+            // Played as is at another rate, the audio would drift from the clock.
+            if !normal_rate {
+                trace!(rate, "Dropping audio at a playback rate other than 1");
+                continue;
+            }
             let audio = self.audio.get_or_insert_with(|| {
                 let mut audio = (self.audio_factory)();
                 audio.set_volume(self.volume);
@@ -856,6 +1033,7 @@ impl WorkerCore {
             });
             audio.play(&block);
         }
+        self.settle_ends();
     }
 }
 

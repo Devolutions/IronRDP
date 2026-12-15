@@ -9,7 +9,7 @@
 
 use core::time::Duration;
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use ironrdp_dvc::pdu::DrdynvcClientPdu;
@@ -165,12 +165,20 @@ mod tsmf {
 
     impl DvcClientProcessor for TsmfChannel {}
 
-    pub(super) fn attach(drdynvc: DrdynvcClient) -> DrdynvcClient {
+    pub(super) fn attach(drdynvc: DrdynvcClient, sound: bool) -> DrdynvcClient {
         let backend = decoder_backend().unwrap_or_else(|| Arc::new(NoDecoders));
-        let (handler, player) = tsmf_handler(MediaEngine::new(backend, audio_output()));
+        let engine = MediaEngine::new(backend, audio_output());
+        // Without sound redirection the remote computer's sound is left on it, or off, so redirected media is silent
+        // too: the server is told there is no audio device, and audio streams are refused.
+        let (engine, audio_support) = if sound {
+            (engine, AudioSupport::SUPPORTED)
+        } else {
+            (engine.without_audio(), AudioSupport::NO_DEVICE)
+        };
+        let (handler, player) = tsmf_handler(engine);
         let session = TsmfSession::new(
             Box::new(handler),
-            ClientCapabilities::new(PlatformCapability::MF, AudioSupport::SUPPORTED),
+            ClientCapabilities::new(PlatformCapability::MF, audio_support),
         );
         let shared = Arc::new(Mutex::new(Shared {
             player,
@@ -210,23 +218,38 @@ mod tsmf {
     }
 }
 
-/// Registers the TSMF video redirection channel.
-pub(crate) fn attach_tsmf(drdynvc: DrdynvcClient, enabled: bool) -> DrdynvcClient {
+/// Registers the TSMF video redirection channel; `sound` tells whether the session plays the remote computer's sound.
+pub(crate) fn attach_tsmf(drdynvc: DrdynvcClient, enabled: bool, sound: bool) -> DrdynvcClient {
     if !enabled {
         return drdynvc;
     }
-    tsmf::attach(drdynvc)
+    tsmf::attach(drdynvc, sound)
+}
+
+/// The media redirection state the session loop keeps.
+///
+/// Every TSMF channel shares one state, which outlives the channels: once a channel was seen, the loop keeps
+/// presenting and acknowledging even while the server has no channel open, or after the latest one closed.
+#[derive(Default)]
+pub(crate) struct MediaRedirection {
+    shared: Option<Arc<Mutex<tsmf::Shared>>>,
+}
+
+impl MediaRedirection {
+    fn shared(&mut self, active_stage: &ActiveStage) -> Option<Arc<Mutex<tsmf::Shared>>> {
+        if self.shared.is_none() {
+            let channel = active_stage.get_dvc::<tsmf::TsmfChannel>()?;
+            self.shared = Some(Arc::clone(&channel.processor().shared));
+        }
+        self.shared.clone()
+    }
 }
 
 /// When [`present`] is due next.
-pub(crate) fn deadline(active_stage: &ActiveStage) -> Option<tokio::time::Instant> {
+pub(crate) fn deadline(media: &mut MediaRedirection, active_stage: &ActiveStage) -> Option<tokio::time::Instant> {
     let now = Instant::now();
-    let channel = active_stage.get_dvc::<tsmf::TsmfChannel>()?;
-    let shared = channel
-        .processor()
-        .shared
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let shared = media.shared(active_stage)?;
+    let shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
     let retry = (!shared.outgoing.is_empty()).then(|| now + RETRY_INTERVAL);
     let wait = earliest(retry, shared.player.next_deadline(now))?.saturating_duration_since(now);
     Some(tokio::time::Instant::now() + wait)
@@ -238,20 +261,17 @@ pub(crate) fn deadline(active_stage: &ActiveStage) -> Option<tokio::time::Instan
 /// for a later iteration. Returns whether `dvc_batch` now holds them, in which case they must be routed for their own
 /// channel rather than for the request that produced the iteration.
 pub(crate) fn present(
+    media: &mut MediaRedirection,
     active_stage: &mut ActiveStage,
     image: &mut DecodedImage,
     outputs: &mut Vec<ActiveStageOutput>,
     dvc_batch: &mut Option<DvcMessageBatch>,
 ) -> SessionResult<bool> {
-    let Some(channel) = active_stage.get_dvc::<tsmf::TsmfChannel>() else {
+    let Some(shared) = media.shared(active_stage) else {
         return Ok(false);
     };
     let (updates, installed) = {
-        let mut shared = channel
-            .processor()
-            .shared
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
         let poll = shared.player.poll(Instant::now(), image.width(), image.height());
         let messages = tsmf::encode(&shared.session, poll.events);
         shared.outgoing.push(messages);
