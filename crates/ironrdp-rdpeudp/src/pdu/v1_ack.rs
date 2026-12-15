@@ -3,6 +3,8 @@
 //! `RDPUDP_ACK_VECTOR_HEADER` (MS-RDPEUDP Section 2.2.2.7) and
 //! `RDPUDP_ACK_OF_ACKVECTOR_HEADER` (MS-RDPEUDP Section 2.2.2.6).
 
+#[cfg(all(test, not(feature = "std")))]
+use alloc::vec;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 use ironrdp_core::{Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor};
