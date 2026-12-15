@@ -14,4 +14,5 @@ An `AudioEndpointRedirection` holds the state the three channels share.
 Create one per connection and register its enumerator processor once and a fresh data channel processor for every channel the server opens.
 
 The crate performs no I/O: it lists no endpoint, plays nothing, and captures nothing.
+The PDU codecs need only `alloc`; the channel processors and `AudioEndpointRedirection` need the default `std` feature.
 The integrating client lists its endpoints through `AudioEndpointProvider`, plays and captures through `PlaybackEndpoint` and `CaptureEndpoint`, which extend the `ironrdp-rdpsnd` and `ironrdp-rdpeai` handler traits, and delivers the returned channel messages through its session transport.

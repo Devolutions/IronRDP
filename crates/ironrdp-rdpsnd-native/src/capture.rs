@@ -103,18 +103,21 @@ impl RdpeaiCaptureBackend {
     /// Captures from `device` from now on.
     ///
     /// Running capture restarts on the new device with the same format and keeps sending to the same sink.
+    ///
+    /// Capture that is open but not running, because an earlier switch failed to start, starts on the new device;
+    /// selecting the device that failed again retries it.
+    // UNTESTED: a restart after a failed switch; it needs a capture device that fails to start and one that starts.
     pub fn select_device(&mut self, device: DeviceSelector) {
-        if self.config.device == device {
+        let running = self.stream_handle.is_some();
+        if self.config.device == device && running {
             return;
         }
-        debug!(%device, "Switching the audio input device");
+        debug!(%device, running, "Switching the audio input device");
         self.config.device = device;
+        // An open capture keeps its format until Close, whether or not its stream is running.
         let Some(format) = self.open_capture_format.clone() else {
             return;
         };
-        if self.stream_handle.is_none() {
-            return;
-        }
         if let Err(error) = self.start_stream(&format) {
             warn!(%error, "Failed to restart capture on the selected device");
         }

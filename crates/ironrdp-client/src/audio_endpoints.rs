@@ -95,15 +95,21 @@ impl DvcChannelListener for InputDataListener {
 
     fn create(&mut self, _channel_id: ironrdp_dvc::DynamicChannelId) -> Option<Box<dyn DvcClientProcessor>> {
         let sender = self.sender.clone();
-        Some(Box::new(self.redirection.input_data_channel(
-            Box::new(NativeCaptureEndpoint::new(self.audio.capture())),
-            Box::new(move |channel_id, messages| {
-                sender
-                    .try_send(RdpInputEvent::SendDvcMessages { channel_id, messages })
-                    .map_err(|_| pdu_other_err!("send RDPAUDIO_INPUT_DATA messages to the event loop"))?;
-                Ok(())
-            }),
-        )))
+        // Ordered replies send each format change confirmation before the first packet in the new format
+        // (MS-RDPEAI 3.2.5.3.2); the native capture backend implements `set_format_ordered`.
+        Some(Box::new(
+            self.redirection
+                .input_data_channel(
+                    Box::new(NativeCaptureEndpoint::new(self.audio.capture())),
+                    Box::new(move |channel_id, messages| {
+                        sender
+                            .try_send(RdpInputEvent::SendDvcMessages { channel_id, messages })
+                            .map_err(|_| pdu_other_err!("send RDPAUDIO_INPUT_DATA messages to the event loop"))?;
+                        Ok(())
+                    }),
+                )
+                .with_ordered_replies(),
+        ))
     }
 
     fn is_available(&self) -> bool {

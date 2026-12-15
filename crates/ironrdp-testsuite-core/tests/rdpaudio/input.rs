@@ -98,6 +98,42 @@ fn audio_input_messages_reach_the_rdpeai_client() {
     assert!(selected.lock().unwrap().is_empty());
 }
 
+// oracle: contract ironrdp_rdpeai::client::RdpeaiClient::with_ordered_replies, replies go to the uplink that carries the capture data
+#[test]
+fn ordered_replies_go_through_the_capture_uplink() {
+    let uplink = Arc::new(Mutex::new(Vec::new()));
+    let queued = Arc::clone(&uplink);
+    let capture = FakeCapture {
+        selected: Arc::new(Mutex::new(Vec::new())),
+    };
+    let mut client = listed_redirection()
+        .input_data_channel(
+            Box::new(capture),
+            Box::new(move |channel_id, messages| {
+                let messages = messages
+                    .iter()
+                    .map(|message| message.encode_unframed_pdu().expect("encode uplink message"))
+                    .collect::<Vec<_>>();
+                queued.lock().unwrap().push((channel_id, messages));
+                Ok(())
+            }),
+        )
+        .with_ordered_replies();
+    assert!(client.start(CHANNEL_ID).expect("start channel").is_empty());
+    let version = [
+        0x01, // MessageId: MSG_SNDIN_VERSION
+        0x01, 0x00, 0x00, 0x00, // Version 1
+    ];
+
+    let replies = client.process(CHANNEL_ID, &version).expect("process PDU");
+
+    assert!(replies.is_empty());
+    // The uplink carries DRDYNVC Data PDUs: Cmd 3 with a one-byte channel ID, the channel ID, then the reply.
+    let mut data_pdu = vec![0x30, u8::try_from(CHANNEL_ID).expect("one-byte channel ID")];
+    data_pdu.extend_from_slice(&version);
+    assert_eq!(*uplink.lock().unwrap(), [(CHANNEL_ID, vec![data_pdu])]);
+}
+
 proptest! {
     // oracle: property round-trip
     #[test]

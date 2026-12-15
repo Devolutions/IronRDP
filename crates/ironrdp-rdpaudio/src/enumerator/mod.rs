@@ -7,18 +7,15 @@
 //!
 //! [`PROTOCOL.md`]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-rdpaudio/PROTOCOL.md#device-enumerator-channel
 
-use ironrdp_core::{
-    Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, cast_length, decode, ensure_size, impl_as_any,
-    invalid_field_err,
-};
-use ironrdp_dvc::{DvcClientProcessor, DvcEncode, DvcMessage, DvcProcessor};
-use ironrdp_pdu::PduResult;
-use tracing::{debug, warn};
+use alloc::string::String;
+use alloc::vec::Vec;
 
-use crate::{
-    AudioDeviceType, AudioEndpointRedirection, Directions, EndpointLists, ListedEndpoint, read_utf16z, utf16z_size,
-    write_utf16z,
+use ironrdp_core::{
+    Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, cast_length, ensure_size, invalid_field_err,
 };
+use ironrdp_dvc::DvcEncode;
+
+use crate::{AudioDeviceType, read_utf16z, utf16z_size, write_utf16z};
 
 /// Dynamic virtual channel name.
 pub const CHANNEL_NAME: &str = "RDPAUDIO_DEVICE_ENUMERATOR";
@@ -293,186 +290,8 @@ impl<'de> Decode<'de> for ClientDeviceEnumeratorPdu {
 
 impl DvcEncode for ClientDeviceEnumeratorPdu {}
 
-/// Client processor for `RDPAUDIO_DEVICE_ENUMERATOR`.
-///
-/// Created by [`AudioEndpointRedirection::device_enumerator_channel`].
-#[derive(Debug)]
-pub struct DeviceEnumeratorClient {
-    redirection: AudioEndpointRedirection,
-}
+#[cfg(feature = "std")]
+mod client;
 
-impl DeviceEnumeratorClient {
-    pub(crate) fn new(redirection: AudioEndpointRedirection) -> Self {
-        Self { redirection }
-    }
-
-    fn on_capabilities(&mut self, server: Capabilities) -> Vec<DvcMessage> {
-        let mut shared = self.redirection.lock();
-        let shared = &mut *shared;
-
-        let playback = server.flags & CAPS_PLAYBACK != 0 && shared.config.playback;
-        let capture = server.flags & CAPS_CAPTURE != 0 && shared.config.capture;
-        debug!(
-            version = server.version,
-            flags = server.flags,
-            playback,
-            capture,
-            "Audio device enumerator server capabilities"
-        );
-        shared.negotiated.playback |= playback;
-        shared.negotiated.capture |= capture;
-
-        let lists = shared
-            .endpoints
-            .get_or_insert_with(|| enumerate(shared.config.playback, shared.config.capture, shared.provider.as_mut()));
-
-        let Directions {
-            playback: list_playback,
-            capture: list_capture,
-        } = shared.negotiated;
-        let devices = lists
-            .playback
-            .iter()
-            .filter(|_| list_playback)
-            .map(|listed| entry(AudioDeviceType::Playback, listed))
-            .chain(
-                lists
-                    .capture
-                    .iter()
-                    .filter(|_| list_capture)
-                    .map(|listed| entry(AudioDeviceType::Capture, listed)),
-            )
-            .collect();
-
-        let mut flags = 0;
-        if playback {
-            flags |= CAPS_PLAYBACK;
-        }
-        if capture {
-            flags |= CAPS_CAPTURE;
-        }
-
-        vec![
-            Box::new(ClientDeviceEnumeratorPdu::Capabilities(Capabilities {
-                version: CLIENT_VERSION,
-                flags,
-                reserved: 0,
-            })),
-            Box::new(ClientDeviceEnumeratorPdu::DeviceList(devices)),
-        ]
-    }
-
-    fn on_set_default_device(&mut self, device_type: AudioDeviceType, device_id: u32) {
-        let mut shared = self.redirection.lock();
-        let shared = &mut *shared;
-
-        if !shared.config.sync_server_default_device {
-            debug!(?device_type, device_id, "Ignoring the server default audio device");
-            return;
-        }
-        let Some(lists) = &mut shared.endpoints else {
-            warn!(
-                device_id,
-                "Ignoring a server default audio device before the device list was sent"
-            );
-            return;
-        };
-        let list = lists.list_mut(device_type);
-        if !list.iter().any(|listed| listed.device_id == device_id) {
-            warn!(
-                ?device_type,
-                device_id, "Ignoring an unknown server default audio device"
-            );
-            return;
-        }
-
-        for listed in list.iter_mut() {
-            listed.endpoint.is_default = listed.device_id == device_id;
-            if listed.endpoint.is_default {
-                debug!(?device_type, device_id, "Server default audio device changed");
-                shared.provider.server_default_changed(device_type, &listed.endpoint);
-            }
-        }
-    }
-}
-
-/// Lists the endpoints of the enabled directions and numbers them from 1, playback first, as Windows App does.
-fn enumerate(playback: bool, capture: bool, provider: &mut dyn crate::AudioEndpointProvider) -> EndpointLists {
-    let mut next_id = 1u32;
-    let mut list = |device_type: AudioDeviceType, enabled: bool| -> Vec<ListedEndpoint> {
-        if !enabled {
-            return Vec::new();
-        }
-        provider
-            .endpoints(device_type)
-            .into_iter()
-            .filter(|endpoint| {
-                let valid = !endpoint.persistent_id.is_empty()
-                    && fits(&endpoint.name, MAX_NAME_CHARS)
-                    && fits(&endpoint.persistent_id, MAX_PERSISTENT_ID_CHARS);
-                if !valid {
-                    warn!(
-                        endpoint_id = endpoint.endpoint_id,
-                        "Skipping an audio endpoint whose name or persistent ID cannot be sent"
-                    );
-                }
-                valid
-            })
-            .map(|endpoint| {
-                let device_id = next_id;
-                next_id = next_id.wrapping_add(1);
-                ListedEndpoint { device_id, endpoint }
-            })
-            .collect()
-    };
-    let playback = list(AudioDeviceType::Playback, playback);
-    let capture = list(AudioDeviceType::Capture, capture);
-    EndpointLists { playback, capture }
-}
-
-fn entry(device_type: AudioDeviceType, listed: &ListedEndpoint) -> AudioDeviceEntry {
-    AudioDeviceEntry {
-        device_id: listed.device_id,
-        device_type,
-        is_default: listed.endpoint.is_default,
-        name: listed.endpoint.name.clone(),
-        persistent_id: listed.endpoint.persistent_id.clone(),
-    }
-}
-
-impl_as_any!(DeviceEnumeratorClient);
-
-impl DvcProcessor for DeviceEnumeratorClient {
-    fn channel_name(&self) -> &str {
-        CHANNEL_NAME
-    }
-
-    fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
-        debug!(channel_id, "Audio device enumerator channel started");
-        Ok(Vec::new())
-    }
-
-    fn process(&mut self, _channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
-        let pdu: ServerDeviceEnumeratorPdu = match decode(payload) {
-            Ok(pdu) => pdu,
-            Err(error) => {
-                warn!(%error, "Ignoring malformed audio device enumerator PDU");
-                return Ok(Vec::new());
-            }
-        };
-
-        match pdu {
-            ServerDeviceEnumeratorPdu::Capabilities(caps) => Ok(self.on_capabilities(caps)),
-            ServerDeviceEnumeratorPdu::SetDefaultDevice { device_type, device_id } => {
-                self.on_set_default_device(device_type, device_id);
-                Ok(Vec::new())
-            }
-        }
-    }
-
-    fn close(&mut self, channel_id: u32) {
-        debug!(channel_id, "Audio device enumerator channel closed");
-    }
-}
-
-impl DvcClientProcessor for DeviceEnumeratorClient {}
+#[cfg(feature = "std")]
+pub use client::DeviceEnumeratorClient;

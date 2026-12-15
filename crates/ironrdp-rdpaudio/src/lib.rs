@@ -1,14 +1,24 @@
 #![cfg_attr(doc, doc = include_str!("../README.md"))]
 #![doc(html_logo_url = "https://cdnweb.devolutions.net/images/projects/devolutions/logos/devolutions-icon-shadow.svg")]
+#![no_std]
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
+
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use ironrdp_core::{ReadCursor, WriteCursor, ensure_size};
-use tracing::warn;
 
 pub mod enumerator;
 pub mod input;
 pub mod output;
+#[cfg(feature = "std")]
+mod redirection;
+
+#[cfg(feature = "std")]
+pub use redirection::AudioEndpointRedirection;
 
 /// Direction of an audio endpoint, as the `deviceType` fields carry it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -101,135 +111,6 @@ pub trait AudioEndpointProvider: Send {
     /// `HKCU\Software\Microsoft\Terminal Server Client\Default\AddIns\AudioDevice`, in `DefaultRemotePlaybackDevice`
     /// or `DefaultRemoteCaptureDevice`, and marks it as default in the next session's device list.
     fn server_default_changed(&mut self, device_type: AudioDeviceType, endpoint: &AudioEndpoint);
-}
-
-/// Audio endpoint redirection state shared by the three channels of one connection.
-///
-/// The device enumerator channel assigns device IDs to the endpoints the [`AudioEndpointProvider`] lists, and the
-/// data channels resolve the IDs the server selects against that list.
-/// Create one per connection and register the processors it hands out.
-#[derive(Clone)]
-pub struct AudioEndpointRedirection {
-    shared: Arc<Mutex<Shared>>,
-}
-
-impl core::fmt::Debug for AudioEndpointRedirection {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("AudioEndpointRedirection").finish_non_exhaustive()
-    }
-}
-
-impl AudioEndpointRedirection {
-    pub fn new(config: AudioEndpointConfig, provider: Box<dyn AudioEndpointProvider>) -> Self {
-        Self {
-            shared: Arc::new(Mutex::new(Shared {
-                config,
-                provider,
-                endpoints: None,
-                negotiated: Directions::default(),
-            })),
-        }
-    }
-
-    /// Returns the configuration this redirection was created with.
-    pub fn config(&self) -> AudioEndpointConfig {
-        self.lock().config
-    }
-
-    /// Returns a processor for `RDPAUDIO_DEVICE_ENUMERATOR`.
-    pub fn device_enumerator_channel(&self) -> enumerator::DeviceEnumeratorClient {
-        enumerator::DeviceEnumeratorClient::new(self.clone())
-    }
-
-    /// Returns a processor for one `RDPAUDIO_OUTPUT_DATA` channel.
-    ///
-    /// The server may open several of these channels; each needs a processor and an endpoint handler of its own.
-    pub fn output_data_channel(&self, endpoint: Box<dyn output::PlaybackEndpoint>) -> output::AudioOutputDataClient {
-        output::AudioOutputDataClient::new(self.clone(), endpoint)
-    }
-
-    /// Returns a processor for one `RDPAUDIO_INPUT_DATA` channel.
-    ///
-    /// `uplink` carries the capture data, as for [`ironrdp_rdpeai::client::RdpeaiClient::new`].
-    /// The server may open several of these channels; each needs a processor and an endpoint handler of its own.
-    pub fn input_data_channel(
-        &self,
-        endpoint: Box<dyn input::CaptureEndpoint>,
-        uplink: ironrdp_rdpeai::client::DvcUplink,
-    ) -> input::AudioInputDataClient {
-        input::AudioInputDataClient::new(self.clone(), endpoint, uplink)
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Shared> {
-        self.shared.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Returns the endpoint the client listed under `device_id` for `device_type`.
-    fn endpoint(&self, device_type: AudioDeviceType, device_id: u32) -> Option<AudioEndpoint> {
-        let shared = self.lock();
-        let Some(lists) = &shared.endpoints else {
-            warn!(device_id, "Ignoring a device selection before the device list was sent");
-            return None;
-        };
-        let endpoint = lists
-            .list(device_type)
-            .iter()
-            .find(|listed| listed.device_id == device_id)
-            .map(|listed| listed.endpoint.clone());
-        if endpoint.is_none() {
-            warn!(
-                device_id,
-                ?device_type,
-                "Ignoring a selection of an unknown audio device"
-            );
-        }
-        endpoint
-    }
-}
-
-struct Shared {
-    config: AudioEndpointConfig,
-    provider: Box<dyn AudioEndpointProvider>,
-    /// Endpoints with the device IDs they were listed under, or `None` until the server first asks for them.
-    endpoints: Option<EndpointLists>,
-    /// Directions negotiated by any capabilities exchange so far.
-    ///
-    /// Like Windows App, a later exchange adds directions and never removes one.
-    negotiated: Directions,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct Directions {
-    playback: bool,
-    capture: bool,
-}
-
-#[derive(Debug, Default)]
-struct EndpointLists {
-    playback: Vec<ListedEndpoint>,
-    capture: Vec<ListedEndpoint>,
-}
-
-impl EndpointLists {
-    fn list(&self, device_type: AudioDeviceType) -> &[ListedEndpoint] {
-        match device_type {
-            AudioDeviceType::Playback => &self.playback,
-            AudioDeviceType::Capture => &self.capture,
-        }
-    }
-
-    fn list_mut(&mut self, device_type: AudioDeviceType) -> &mut [ListedEndpoint] {
-        match device_type {
-            AudioDeviceType::Playback => &mut self.playback,
-            AudioDeviceType::Capture => &mut self.capture,
-        }
-    }
-}
-
-#[derive(Debug)]
-struct ListedEndpoint {
-    device_id: u32,
-    endpoint: AudioEndpoint,
 }
 
 /// Size of a NUL-terminated UTF-16 string with `chars` code units.
