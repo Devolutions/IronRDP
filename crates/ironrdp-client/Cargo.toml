@@ -83,7 +83,10 @@ camera = ["dep:ironrdp-rdpecam", "dep:ironrdp-rdpecam-native"]
 usb = ["dep:ironrdp-rdpeusb", "dep:ironrdp-rdpeusb-native"]
 # MS-RDPEPNP Plug and Play device redirection through an embedder-supplied backend.
 pnp = ["dep:ironrdp-rdpepnp"]
-# TWAIN scanner redirection through the TWAIN data source manager or Windows App's proxy. Windows only.
+# Audio endpoint redirection (RDPAUDIO_DEVICE_ENUMERATOR, RDPAUDIO_OUTPUT_DATA, RDPAUDIO_INPUT_DATA): playback and
+# capture on several local devices, registered only when enabled in the configuration.
+audio-endpoints = ["sound", "dep:ironrdp-rdpaudio", "ironrdp-rdpsnd-native/endpoints"]
+# TWAIN scanner redirection through the 64-bit TWAIN data source manager. Windows only.
 twain = ["dep:ironrdp-rdptwain", "dep:ironrdp-rdptwain-native"]
 # MS-RDPEXPS Easy Print: redirected printers print XPS through the local drivers. Windows only.
 easy-print = ["rdpdr", "dep:ironrdp-rdpexps", "dep:ironrdp-rdpdr-native"]
@@ -146,6 +149,7 @@ all = [
     "udp",
     "usb",
     "pnp",
+    "audio-endpoints",
     "twain",
     "easy-print",
     "cloud",
@@ -192,6 +196,7 @@ ironrdp-rdpegt = { path = "../ironrdp-rdpegt", version = "0.2", optional = true 
 ironrdp-rdpevor = { path = "../ironrdp-rdpevor", version = "0.2", optional = true }
 ironrdp-rdpeusb = { path = "../ironrdp-rdpeusb", version = "0.2", optional = true }
 ironrdp-rdpepnp = { path = "../ironrdp-rdpepnp", version = "0.1", optional = true } # public
+ironrdp-rdpaudio = { path = "../ironrdp-rdpaudio", version = "0.1.0", optional = true }
 ironrdp-rdptwain = { path = "../ironrdp-rdptwain", version = "0.1.0", optional = true }
 
 # Optional backend crates (activated by features above)

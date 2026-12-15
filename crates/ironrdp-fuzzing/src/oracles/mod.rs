@@ -272,6 +272,10 @@ pub fn pdu_decode(data: &[u8]) {
     let _ = decode::<ironrdp_w365::battery::BatteryPdu>(data);
     let _ = decode::<ironrdp_w365::power_request::PowerRequestPdu>(data);
     let _ = decode::<ironrdp_w365::screen_capture::ScreenCapturePdu>(data);
+    let _ = decode::<ironrdp_rdpaudio::enumerator::ServerDeviceEnumeratorPdu>(data);
+    let _ = decode::<ironrdp_rdpaudio::enumerator::ClientDeviceEnumeratorPdu>(data);
+    let _ = decode::<ironrdp_rdpaudio::input::SetCaptureDevicePdu>(data);
+    let _ = decode::<ironrdp_rdpaudio::output::SetPlaybackDevicePdu>(data);
     let _ = decode::<ironrdp_rdptwain::pdu::TwainChannelPdu>(data);
     let _ = decode::<ironrdp_rdptwain::twain::TwainRequest>(data);
     let _ = decode::<ironrdp_rdptwain::twain::TwainResponse>(data);
@@ -524,6 +528,11 @@ pub fn pdu_round_trip(data: &[u8]) {
     pdu_round_trip_one!(data, ironrdp_rdpexps::pdu::ticket::TicketRequest);
     pdu_round_trip_one!(data, ironrdp_rdpexps::pdu::driver::DriverRequest);
 
+    // Audio endpoint redirection
+    pdu_round_trip_one!(data, ironrdp_rdpaudio::enumerator::ServerDeviceEnumeratorPdu);
+    pdu_round_trip_one!(data, ironrdp_rdpaudio::enumerator::ClientDeviceEnumeratorPdu);
+    pdu_round_trip_one!(data, ironrdp_rdpaudio::input::SetCaptureDevicePdu);
+    pdu_round_trip_one!(data, ironrdp_rdpaudio::output::SetPlaybackDevicePdu);
     // TWAIN scanner redirection
     pdu_round_trip_one!(data, ironrdp_rdptwain::pdu::TwainChannelPdu);
     pdu_round_trip_one!(data, ironrdp_rdptwain::twain::TwainRequest);

@@ -65,6 +65,7 @@ ironrdp-input.path = "../ironrdp-input"
 ironrdp-rail = { path = "../ironrdp-rail", features = ["dvc"] }
 ironrdp-rdcleanpath.path = "../ironrdp-rdcleanpath"
 ironrdp-rdpadrv.path = "../ironrdp-rdpadrv"
+ironrdp-rdpaudio.path = "../ironrdp-rdpaudio"
 ironrdp-rdpdr.path = "../ironrdp-rdpdr"
 ironrdp-rdpeai.path = "../ironrdp-rdpeai"
 ironrdp-rdpecam = { path = "../ironrdp-rdpecam" }

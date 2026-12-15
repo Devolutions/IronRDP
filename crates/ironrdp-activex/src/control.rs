@@ -130,10 +130,6 @@ use windows::Win32::System::Ole::{
     VIEWSTATUS_OPAQUE, VIEWSTATUS_SOLIDBKGND,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_BINARY, REG_OPTION_NON_VOLATILE, RegCloseKey, RegCreateKeyExW,
-    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-};
 use windows::Win32::System::Variant::{
     VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_BSTR, VT_BYREF, VT_DISPATCH, VT_EMPTY, VT_I4, VT_UI4,
 };
@@ -167,8 +163,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCREATE,
     WM_NCDESTROY, WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERLEAVE, WM_POINTERUP,
-    WM_POINTERUPDATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE,
-    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_CHILD,
+    WM_POINTERUPDATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SHOWWINDOW,
+    WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_CHILD,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_TABSTOP, WS_VISIBLE, WindowFromPoint,
 };
 use windows::core::{s, w};
@@ -725,7 +721,6 @@ const INFORMATION_DIALOG_CLOSE_BUTTON: i32 = 102;
 const CONNECTION_BAR_DISCONNECT_BUTTON: i32 = 103;
 const CERTIFICATE_WARNING_TIMEOUT: Duration = Duration::from_secs(120);
 const LOCATION_DELIVERY_TIMEOUT: Duration = Duration::from_secs(2);
-const CERTIFICATE_EXCEPTION_REGISTRY_ROOT: &str = "Software\\Devolutions\\IronRDP\\ActiveX\\TrustedCertificates";
 const EXTENDED_DISCONNECT_REASON_NO_INFO: i32 = 0;
 const EXTENDED_DISCONNECT_REASON_API_INITIATED_DISCONNECT: i32 = 1;
 const ACTIVEX_CODEC_CONFIGURATION: &[&str] = &["remotefx:off"];
@@ -3548,8 +3543,48 @@ fn should_forward_windows_key(
     }
 
     // Preserve a release for a key forwarded before the host policy changed.
-    compatibility.enable_windows_key && keyboard_hooks_apply_remotely(compatibility.keyboard_hook_mode, fullscreen)
+    windows_keys_route_remotely(compatibility, fullscreen)
         || matches!(message, WM_KEYUP | WM_SYSKEYUP) && input_database.is_key_pressed(scancode)
+}
+
+fn windows_keys_route_remotely(compatibility: &CompatibilitySettings, fullscreen: bool) -> bool {
+    compatibility.enable_windows_key && keyboard_hooks_apply_remotely(compatibility.keyboard_hook_mode, fullscreen)
+}
+
+fn key_operation(message: u32, scancode: Scancode) -> Operation {
+    if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+        Operation::KeyPressed(scancode)
+    } else {
+        Operation::KeyReleased(scancode)
+    }
+}
+
+fn send_input_event(sender: &RdpInputSender, event: RdpInputEvent) {
+    if sender.try_send(event).is_err() {
+        tracing::warn!("Unable to enqueue ActiveX input for the RDP session");
+    }
+}
+
+/// Repeats a held key's make without releasing it, as typematic input does.
+fn send_key_repeats(sender: &RdpInputSender, scancode: Scancode, mut count: usize) {
+    use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent, KeyboardFlags};
+
+    let (extended, code) = scancode.as_u8();
+    let flags = if extended {
+        KeyboardFlags::EXTENDED
+    } else {
+        KeyboardFlags::empty()
+    };
+    while count != 0 {
+        let batch = count.min(FastPathInput::MAX_EVENTS);
+        count -= batch;
+        send_input_event(
+            sender,
+            RdpInputEvent::FastPath(
+                core::iter::repeat_n(FastPathInputEvent::KeyboardEvent(flags, code), batch).collect(),
+            ),
+        );
+    }
 }
 
 #[derive(Clone)]
@@ -5187,89 +5222,6 @@ fn certificate_fingerprint_text(fingerprint: &[u8; 32]) -> String {
         .join(":")
 }
 
-fn certificate_exception_key(endpoint: &str) -> String {
-    let endpoint = endpoint.trim().to_ascii_lowercase();
-    let identifier = Sha256::digest(endpoint.as_bytes());
-    format!(
-        "{CERTIFICATE_EXCEPTION_REGISTRY_ROOT}\\{}",
-        identifier.iter().map(|byte| format!("{byte:02X}")).collect::<String>()
-    )
-}
-
-fn wide_registry_value(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain(core::iter::once(0)).collect()
-}
-
-fn certificate_exception_is_trusted(endpoint: &str, fingerprint: &[u8; 32]) -> bool {
-    let key_path = wide_registry_value(&certificate_exception_key(endpoint));
-    let value_name = wide_registry_value("Sha256");
-    let mut key = HKEY::default();
-    let opened = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(key_path.as_ptr()),
-            Some(0),
-            KEY_READ,
-            &mut key,
-        )
-    };
-    if !opened.is_ok() {
-        return false;
-    }
-
-    let mut stored = [0u8; 32];
-    let mut size = stored.len() as u32;
-    let read = unsafe {
-        RegQueryValueExW(
-            key,
-            PCWSTR(value_name.as_ptr()),
-            None,
-            None,
-            Some(stored.as_mut_ptr()),
-            Some(&mut size),
-        )
-    };
-    let _ = unsafe { RegCloseKey(key) };
-    read.is_ok() && size == stored.len() as u32 && stored == *fingerprint
-}
-
-fn persist_certificate_exception(endpoint: &str, fingerprint: &[u8; 32]) -> Result<()> {
-    let key_path = wide_registry_value(&certificate_exception_key(endpoint));
-    let value_name = wide_registry_value("Sha256");
-    let mut key = HKEY::default();
-    let created = unsafe {
-        RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(key_path.as_ptr()),
-            None,
-            PCWSTR::null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_READ | KEY_WRITE,
-            None,
-            &mut key,
-            None,
-        )
-    };
-    if !created.is_ok() {
-        return Err(Error::from_hresult(HRESULT::from_win32(created.0)));
-    }
-    let written = unsafe {
-        RegSetValueExW(
-            key,
-            PCWSTR(value_name.as_ptr()),
-            None,
-            REG_BINARY,
-            Some(fingerprint.as_slice()),
-        )
-    };
-    let _ = unsafe { RegCloseKey(key) };
-    if written.is_ok() {
-        Ok(())
-    } else {
-        Err(Error::from_hresult(HRESULT::from_win32(written.0)))
-    }
-}
-
 type TaskDialogIndirectProcedure =
     unsafe extern "system" fn(*const TASKDIALOGCONFIG, *mut i32, *mut i32, *mut WinBool) -> HRESULT;
 
@@ -6340,12 +6292,7 @@ fn handle_projected_rail_window_message(
             }
             drop(input_database);
             drop(compatibility);
-            let operation = if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
-                Operation::KeyPressed(scancode)
-            } else {
-                Operation::KeyReleased(scancode)
-            };
-            apply_projected_rail_input(context, [operation]);
+            apply_projected_rail_input(context, [key_operation(message, scancode)]);
             true
         }
         WM_MOUSEMOVE => {
@@ -9043,6 +8990,8 @@ pub(crate) struct Control {
     clipboard_backend: RefCell<Option<WinClipboard>>,
     connection_generation: Cell<u64>,
     login_complete_fired: Cell<bool>,
+    /// The registry keys holding the per-server state mstscax.dll shares, which tests point at private keys.
+    stock_state: Cell<crate::stock_state::StateStore>,
     /// The session ID the server reported with the last completed logon, or zero before one.
     remote_session_id: Cell<u32>,
     remote_size: Cell<Option<(i32, i32)>>,
@@ -9055,6 +9004,9 @@ pub(crate) struct Control {
     location_altitude: Cell<i32>,
     static_channels: RefCell<BTreeMap<String, ActiveXStaticChannelSpec>>,
     input_database: Rc<RefCell<InputDatabase>>,
+    /// INVARIANT: set by a reserved Ctrl+Alt+Home press and cleared only by Home's release or next fresh press,
+    /// so Home belongs to the connection-bar shortcut even if Ctrl or Alt is released first.
+    connection_bar_hotkey_down: Cell<bool>,
     touch_tracker: RefCell<TouchContactTracker>,
     pen_tracker: RefCell<PenContactTracker>,
     /// What the server's RDPEI channel accepts; touch and pen fall back to mouse emulation otherwise.
@@ -9505,6 +9457,7 @@ impl Control {
             clipboard_backend: RefCell::new(None),
             connection_generation: Cell::new(0),
             login_complete_fired: Cell::new(false),
+            stock_state: Cell::new(crate::stock_state::StateStore::USER),
             remote_session_id: Cell::new(0),
             remote_size: Cell::new(None),
             configured_monitor_topology: RefCell::new(None),
@@ -9515,6 +9468,7 @@ impl Control {
             location_altitude: Cell::new(0),
             static_channels: RefCell::new(BTreeMap::new()),
             input_database,
+            connection_bar_hotkey_down: Cell::new(false),
             touch_tracker: RefCell::new(TouchContactTracker::new()),
             pen_tracker: RefCell::new(PenContactTracker::new()),
             rdpei_input_state: Cell::new(RdpeiInputState::default()),
@@ -10471,6 +10425,40 @@ impl Control {
         self.show_connection_bar(window, true);
     }
 
+    fn focus_connection_bar(&self) {
+        if self.state.get() != ConnectionState::Connected || !self.settings.borrow().fullscreen {
+            return;
+        }
+        let native_shell_presentation = self.native_connection_bar_actions_enabled();
+        let (built_in_bar, host_owned_bar) = {
+            let settings = self.settings.borrow();
+            let compatibility = self.compatibility.borrow();
+            (
+                connection_bar_is_eligible(
+                    ConnectionState::Connected,
+                    &settings,
+                    &compatibility,
+                    native_shell_presentation,
+                ),
+                compatibility.display_connection_bar == VARIANT_FALSE.0,
+            )
+        };
+        if !built_in_bar {
+            if host_owned_bar {
+                self.fire_event(DISPID_ON_CONNECTION_BAR_PULL_DOWN, &[]);
+            }
+            return;
+        }
+
+        let window = self.connection_bar.get();
+        if window.0.is_null() || !unsafe { IsWindow(Some(window)) }.as_bool() {
+            return;
+        }
+        // UNTESTED: Keyboard access must reveal and focus the built-in bar; check hidden and visible bars on Windows.
+        self.show_connection_bar(window, false);
+        self.focus_connection_bar_button(window, HWND::default(), false);
+    }
+
     fn reset_connection_bar_auto_hide(&self, window: HWND) {
         if self.compatibility.borrow().pin_connection_bar != VARIANT_FALSE.0 {
             unsafe {
@@ -10526,6 +10514,11 @@ impl Control {
 
     fn hide_connection_bar(&self, window: HWND) {
         if self.connection_bar.get() != window || self.compatibility.borrow().pin_connection_bar != VARIANT_FALSE.0 {
+            return;
+        }
+        // The auto-hide timer keeps running, so the bar hides once keyboard focus leaves it.
+        let focus = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
+        if focus == window || unsafe { windows::Win32::UI::WindowsAndMessaging::IsChild(window, focus) }.as_bool() {
             return;
         }
         unsafe {
@@ -11758,6 +11751,7 @@ impl Control {
         endpoint: &str,
         fingerprint: &[u8; 32],
         validation_reason: &str,
+        can_remember: bool,
     ) -> CertificateDecision {
         self.fire_event(DISPID_ON_AUTHENTICATION_WARNING_DISPLAYED, &[]);
 
@@ -11772,7 +11766,14 @@ impl Control {
         ));
         let expanded_information = HSTRING::from(format!("Validation detail: {validation_reason}"));
         let continue_text = HSTRING::from("Continue");
-        let remember_text = HSTRING::from("Remember this certificate for this server");
+        // UNTESTED: The native dialog must omit the checkbox when `can_remember` is false, and its wording is the en-US mstscax.dll.mui string.
+        // It shares the Windows exception store; check both cases in an isolated Windows profile when changing the dialog.
+        let remember_text = HSTRING::from("Don't ask me again for connections to this computer");
+        let remember_prompt = if can_remember {
+            PCWSTR(remember_text.as_ptr())
+        } else {
+            PCWSTR::null()
+        };
         let buttons = [TASKDIALOG_BUTTON {
             nButtonID: CERTIFICATE_WARNING_CONTINUE_BUTTON,
             pszButtonText: PCWSTR(continue_text.as_ptr()),
@@ -11795,7 +11796,7 @@ impl Control {
             cRadioButtons: 0,
             pRadioButtons: ptr::null(),
             nDefaultRadioButton: 0,
-            pszVerificationText: PCWSTR(remember_text.as_ptr()),
+            pszVerificationText: remember_prompt,
             pszExpandedInformation: PCWSTR(expanded_information.as_ptr()),
             pszExpandedControlText: PCWSTR::null(),
             pszCollapsedControlText: PCWSTR::null(),
@@ -11807,7 +11808,7 @@ impl Control {
         };
         let decision = match task_dialog_indirect(&dialog, &mut button, &mut remember) {
             Some(Ok(())) if button == CERTIFICATE_WARNING_CONTINUE_BUTTON => CertificateDecision::Accept {
-                remember: remember.as_bool(),
+                remember: can_remember && remember.as_bool(),
             },
             Some(Ok(())) => CertificateDecision::Reject,
             Some(Err(error)) => {
@@ -12253,12 +12254,20 @@ impl Control {
                     response,
                     ..
                 } => {
-                    let decision = self.prompt_for_certificate_exception(&endpoint, &fingerprint, &validation_reason);
+                    let can_remember = crate::stock_state::can_remember(public_mode, &validation_reason);
+                    let decision = self.prompt_for_certificate_exception(
+                        &endpoint,
+                        &fingerprint,
+                        &validation_reason,
+                        can_remember,
+                    );
+                    // The prompt already clears `remember` when `can_remember` is false; checking it again keeps the persist path safe if the prompt changes.
                     if let CertificateDecision::Accept { remember: true } = decision
-                        && !public_mode
-                        && let Err(error) = persist_certificate_exception(&endpoint, &fingerprint)
+                        && can_remember
+                        && let Err(error) =
+                            crate::stock_state::persist_cert_hash(self.stock_state.get().root, &endpoint, &fingerprint)
                     {
-                        tracing::warn!(?error, "Unable to persist ActiveX certificate exception");
+                        tracing::warn!(%error, "Unable to persist ActiveX certificate exception");
                     }
                     let _ = response.send(decision);
                 }
@@ -12318,6 +12327,8 @@ impl Control {
                 }
                 WorkerEvent::RemoteSessionId { session_id, .. } => self.remote_session_id.set(session_id),
                 WorkerEvent::LoginComplete { .. } => {
+                    // The stored `UsernameHint` stays as it is: `ironrdp-session` reports login completion without the account,
+                    // and the requested credential may not name it, as with a smart card or an account typed at the remote logon screen.
                     if self.state.get() == ConnectionState::Connected && !self.login_complete_fired.replace(true) {
                         self.fire_event(DISPID_ON_LOGIN_COMPLETE, &[]);
                     }
@@ -13193,6 +13204,7 @@ impl Control {
             _ => "RdpWorker::GraphicsProfile:InvalidColorDepth",
         });
         let generation = self.connection_generation.get().wrapping_add(1);
+        let stock_state = self.stock_state.get();
         let certificate_validation_callback = if certificate_prompt_enabled {
             let certificate_events = Arc::clone(&self.events);
             let certificate_event_posted = Arc::clone(&self.event_posted);
@@ -13200,7 +13212,7 @@ impl Control {
             let callback: ironrdp_tls::CertificateValidationCallback =
                 Arc::new(move |certificate_der, endpoint, validation_reason| {
                     let fingerprint = certificate_fingerprint(certificate_der);
-                    if !public_mode && certificate_exception_is_trusted(endpoint, &fingerprint) {
+                    if !public_mode && stock_state.trusts(endpoint, &fingerprint, validation_reason) {
                         trace_host_call("RdpWorker::TlsCertificateValidation:TrustedException");
                         return true;
                     }
@@ -14947,10 +14959,8 @@ impl Control {
             return;
         }
 
-        if let Some(sender) = self.input_sender.borrow().as_ref()
-            && sender.try_send(RdpInputEvent::FastPath(fast_path)).is_err()
-        {
-            tracing::warn!("Unable to enqueue ActiveX input for the RDP session");
+        if let Some(sender) = self.input_sender.borrow().as_ref() {
+            send_input_event(sender, RdpInputEvent::FastPath(fast_path));
         }
     }
 
@@ -15817,10 +15827,6 @@ impl Control {
                 input_policy::update_super_pan(self, window);
                 true
             }
-            windows::Win32::UI::WindowsAndMessaging::WM_SETFOCUS => {
-                input_policy::update_super_pan(self, window);
-                false
-            }
             WM_UPDATE_CONNECTION_BAR => {
                 self.update_connection_bar();
                 true
@@ -15884,10 +15890,7 @@ impl Control {
                 if message == WM_KEYDOWN {
                     input_policy::handle_keyboard_hook_toggle(self, wparam);
                 }
-                // A hotkey's key-up needs no handling: its key-down never reached the session.
-                if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN)
-                    && input_policy::handle_hotkey_message(self, window, wparam, lparam)
-                {
+                if input_policy::handle_hotkey_message(self, window, message, wparam, lparam) {
                     return true;
                 }
                 let lparam = lparam.0 as u32;
@@ -15903,13 +15906,25 @@ impl Control {
                 ) {
                     return true;
                 }
+                let key_down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
+                let held = key_down && lparam & 0x4000_0000 != 0 && input_database.is_key_pressed(scancode);
                 drop(input_database);
                 drop(compatibility);
-                let operation = match message {
-                    WM_KEYDOWN | WM_SYSKEYDOWN => Operation::KeyPressed(scancode),
-                    _ => Operation::KeyReleased(scancode),
+                // A key-down message coalesces its typematic repeats into the low word's count.
+                let mut repeats = if key_down {
+                    usize::from((lparam & 0xffff) as u16).max(1)
+                } else {
+                    0
                 };
-                self.apply_input([operation]);
+                if !held {
+                    self.apply_input([key_operation(message, scancode)]);
+                    repeats = repeats.saturating_sub(1);
+                }
+                if repeats != 0
+                    && let Some(sender) = self.input_sender.borrow().as_ref()
+                {
+                    send_key_repeats(sender, scancode, repeats);
+                }
                 true
             }
             WM_POINTERENTER
@@ -15999,11 +16014,19 @@ impl Control {
                 self.release_input();
                 false
             }
+            WM_SETFOCUS => {
+                if let Err(error) = input_policy::capture_windows_keys(window) {
+                    tracing::error!(?error, "Unable to capture ActiveX Windows-key shortcuts");
+                }
+                input_policy::update_super_pan(self, window);
+                false
+            }
             WM_ENABLE => {
                 input_policy::update_super_pan(self, window);
                 false
             }
             WM_KILLFOCUS => {
+                input_policy::release_windows_key_hook(window);
                 self.release_input();
                 self.release_mouse_capture_if_idle(window);
                 true
@@ -20020,6 +20043,7 @@ unsafe extern "system" fn renderer_window_proc(hwnd: HWND, message: u32, wparam:
             LRESULT(0)
         }
         WM_NCDESTROY => {
+            input_policy::release_windows_key_hook(hwnd);
             let context = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ControlWindowContext;
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -23437,18 +23461,11 @@ try {
     }
 
     #[test]
-    fn certificate_fingerprint_and_trust_key_are_endpoint_bound() {
+    fn certificate_fingerprints_differ_by_certificate() {
+        // oracle: mutant fingerprints a constant instead of the certificate.
         let first = certificate_fingerprint(b"first certificate");
         let second = certificate_fingerprint(b"second certificate");
         assert_ne!(first, second);
-        assert_eq!(
-            certificate_exception_key("SERVER.EXAMPLE.TEST:3389"),
-            certificate_exception_key("server.example.test:3389")
-        );
-        assert_ne!(
-            certificate_exception_key("server.example.test:3389"),
-            certificate_exception_key("server.example.test:3390")
-        );
     }
 
     #[test]
@@ -24352,6 +24369,86 @@ try {
         assert_eq!(releases.len(), 2);
         assert!(!database.is_key_pressed(extended_control));
         assert!(!database.is_mouse_button_pressed(MouseButton::Left));
+    }
+
+    #[rstest::rstest]
+    #[case::letter(0x42, false, 0x30, 1)]
+    #[case::extended_right_control(0x11, true, 0x1d, 1)]
+    #[case::extended_arrow(0x25, true, 0x4b, 1)]
+    #[case::coalesced_repeats(0x42, false, 0x30, 3)]
+    fn renderer_key_repeat_preserves_remote_held_state(
+        #[case] virtual_key: usize,
+        #[case] extended: bool,
+        #[case] code: u8,
+        #[case] repeat_count: u32,
+    ) {
+        let control = Control::new();
+        control.compatibility.borrow_mut().allow_background_input = 1;
+        let (sender, mut receiver) = RdpInputSender::channel(4);
+        *control.input_sender.borrow_mut() = Some(sender);
+        control.state.set(ConnectionState::Connected);
+
+        // oracle: spec Microsoft Learn "WM_KEYDOWN message" §parameters (lParam bits 30, 24, and 0-15).
+        // oracle: reference Windows mstscax forwards a held key as make, a make per repeat, then break.
+        let extended_bit = if extended { 0x0100_0000 } else { 0 };
+        let key_data = extended_bit | (u32::from(code) << 16);
+        for (message, key_data) in [
+            (WM_KEYDOWN, key_data | 1),
+            (WM_KEYDOWN, 0x4000_0000 | key_data | repeat_count),
+            (WM_KEYUP, 0xc000_0000 | key_data | 1),
+        ] {
+            assert!(control.handle_activex_window_message(
+                HWND::default(),
+                message,
+                WPARAM(virtual_key),
+                LPARAM(key_data as isize),
+            ));
+        }
+
+        let mut events = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            let RdpInputEvent::FastPath(batch) = event else {
+                panic!("expected keyboard input");
+            };
+            events.extend(batch);
+        }
+        let flags = if extended {
+            KeyboardFlags::EXTENDED
+        } else {
+            KeyboardFlags::empty()
+        };
+        let mut expected = vec![FastPathInputEvent::KeyboardEvent(flags, code); 1 + repeat_count as usize];
+        expected.push(FastPathInputEvent::KeyboardEvent(flags | KeyboardFlags::RELEASE, code));
+        assert_eq!(events, expected);
+    }
+
+    #[test]
+    fn renderer_key_repeat_splits_an_oversized_fast_path_batch() {
+        // oracle: spec MS-RDPBCGR §2.2.8.1.2 (client fast-path numEvents is limited to 255).
+        // oracle: spec Microsoft Learn "WM_KEYDOWN message" §parameters (lParam bits 0-15).
+        let control = Control::new();
+        control.compatibility.borrow_mut().allow_background_input = 1;
+        let (sender, mut receiver) = RdpInputSender::channel(4);
+        *control.input_sender.borrow_mut() = Some(sender);
+
+        assert!(control.handle_activex_window_message(HWND::default(), WM_KEYDOWN, WPARAM(0x42), LPARAM(0x0030_0001)));
+        let _initial_make = receiver.try_recv().expect("initial make");
+        assert!(control.handle_activex_window_message(HWND::default(), WM_KEYDOWN, WPARAM(0x42), LPARAM(0x4030_0100)));
+
+        let mut count = 0;
+        while let Ok(event) = receiver.try_recv() {
+            let RdpInputEvent::FastPath(batch) = event else {
+                panic!("expected fast-path input");
+            };
+            assert!((1..=255).contains(&batch.len()));
+            assert!(
+                batch
+                    .iter()
+                    .all(|event| *event == FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x30))
+            );
+            count += batch.len();
+        }
+        assert_eq!(count, 256);
     }
 
     #[test]
@@ -29609,6 +29706,51 @@ try {
 
         events.close();
         assert!(!producer.join().expect("static channel producer"));
+    }
+
+    fn report_login_complete_with_requested_credential(root: &crate::stock_state::tests::ScratchRoot) {
+        let control = Control::new();
+        *control.settings.borrow_mut() = Settings {
+            server: "rdp.example:3390".to_owned(),
+            domain: "CONTOSO".to_owned(),
+            username: "alice".to_owned(),
+            ..Settings::default()
+        };
+        control.stock_state.set(root.store());
+        control.connection_generation.set(7);
+        control.state.set(ConnectionState::Connected);
+        control
+            .events
+            .events
+            .lock()
+            .expect("event queue is available")
+            .push(WorkerEvent::LoginComplete { generation: 7 });
+        control.dispatch_pending_events();
+
+        assert!(control.login_complete_fired.get());
+    }
+
+    #[test]
+    fn a_completed_sign_in_preserves_an_existing_username_hint() {
+        // oracle: mutant overwrites the stored hint with the requested credential, which login completion cannot confirm.
+        let root = crate::stock_state::tests::ScratchRoot::new();
+        root.persist_text("rdp.example", "UsernameHint", "OTHER\\bob");
+        report_login_complete_with_requested_credential(&root);
+        assert_eq!(
+            crate::stock_state::tests::read_text(root.path, "rdp.example", "UsernameHint").as_deref(),
+            Some("OTHER\\bob")
+        );
+    }
+
+    #[test]
+    fn a_completed_sign_in_does_not_create_a_username_hint() {
+        // oracle: mutant creates a hint from the requested credential when none was stored.
+        let root = crate::stock_state::tests::ScratchRoot::new();
+        report_login_complete_with_requested_credential(&root);
+        assert_eq!(
+            crate::stock_state::tests::read_text(root.path, "rdp.example", "UsernameHint"),
+            None
+        );
     }
 
     #[test]

@@ -92,6 +92,9 @@ Through an RD Gateway, USB redirection follows the gateway's Plug and Play devic
 The optional `pnp` feature redirects Plug and Play devices over MS-RDPEPNP with [`ironrdp-rdpepnp`](../ironrdp-rdpepnp).
 No native backend exists: the embedder passes the device descriptions and a `PnpBackend` factory to `ConfigBuilder::with_pnp_redirection`.
 
+The optional `audio-endpoints` feature registers the audio endpoint redirection channels (`RDPAUDIO_DEVICE_ENUMERATOR`, `RDPAUDIO_OUTPUT_DATA` and `RDPAUDIO_INPUT_DATA`) from [`ironrdp-rdpaudio`](../ironrdp-rdpaudio), through which the server plays and records on several local devices at once.
+It is off by default; `ConfigBuilder::with_audio_endpoint_redirection` or the `ironrdp_redirectmultipleaudiodevices:i:1` `.rdp` property enables it, and `with_sync_server_default_audio_device` or `ironrdp_syncserverdefaultaudiodevice:i:1` remembers the default device the server picks.
+Each data channel gets its own playback or capture backend from [`ironrdp-rdpsnd-native`](../ironrdp-rdpsnd-native), which switches to the device the server selects.
 The optional `twain` feature redirects a TWAIN scanner over `Microsoft::Windows::RDS::TWAINRedirection` with [`ironrdp-rdptwain-native`](../ironrdp-rdptwain-native), turned on with `ConfigBuilder::with_twain_redirection`.
 Windows App has no `.rdp` property for it, only a group policy, so neither does this client.
 

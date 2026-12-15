@@ -463,11 +463,13 @@ unconfigured; an explicit non-2 value remains authoritative. `AuthenticationLeve
 to on-path attacks and is only appropriate for an isolated development or test endpoint. On an
 otherwise-invalid certificate, the control fires `OnAuthenticationWarningDisplayed` (DISPID 18),
 shows a synchronous host-owned warning, then fires `OnAuthenticationWarningDismissed` (DISPID 19).
-Continuing accepts only that exact certificate fingerprint for the connection; the optional
-**Remember** choice stores its SHA-256 fingerprint under the IronRDP-owned per-user key
-`HKCU\Software\Devolutions\IronRDP\ActiveX\TrustedCertificates`. `PublicMode` suppresses lookup of
-remembered exceptions. The control intentionally does not read or write Microsoft's `Terminal
-Server Client\Servers` registry values.
+Continuing accepts only that exact certificate fingerprint for the connection.
+For an untrusted issuer or a name mismatch, **Don't ask me again for connections to this computer** saves the leaf certificate's SHA-256 fingerprint as `CertHash` under `HKCU\Software\Microsoft\Terminal Server Client\Servers\<host>`.
+The exception applies to the host regardless of port.
+Static analysis suggests it is shared with Windows Remote Desktop Connection, but live interoperability has not been verified.
+The control also honors matching exceptions from its older IronRDP-specific store for those same validation errors.
+The control leaves `UsernameHint` under the same per-host key unchanged, because `ironrdp-session` reports login completion without the account that signed in.
+`PublicMode` neither looks up nor saves certificate exceptions.
 
 The warning is implemented with the operating system's `TaskDialogIndirect` UI when the host
 provides the Common Controls v6 entry point. Hosts without it reject the certificate rather than
@@ -806,12 +808,13 @@ Missing product names return `E_NOTIMPL` rather than invented device description
 Driver claims and remote USB access require hardware validation.
 `RedirectPorts` enables serial and parallel-port redirection; smartcard redirection remains independent of drive selection.
 `IMsRdpPreferredRedirectionInfo::UseRedirectionServerName` selects the server-provided name rather than its IP address when following load-balancing redirection.
-`EnableWindowsKey` likewise controls left/right Windows-key fast-path forwarding. A key-up that
-matches a key forwarded before the setting changed is preserved so the remote modifier state cannot
-become stuck.
-`KeyboardHookMode` accepts only the public values `0` (local), `1` (remote), and `2` (remote only
-while full screen). It applies that policy to Windows-key forwarding in the renderer; invalid values
-return `E_INVALIDARG`.
+`EnableWindowsKey` controls left/right Windows-key fast-path forwarding.
+A key-up matching a key forwarded before the setting changed is preserved so the remote modifier state cannot become stuck.
+`KeyboardHookMode` accepts only the public values `0` (local), `1` (remote), and `2` (remote only while full screen); invalid values return `E_INVALIDARG`.
+The low-level hook stays installed while the renderer has focus so routing changes take effect without waiting for a focus change.
+It forwards new Windows-key presses only from a focused renderer in the foreground window when the policy routes them remotely.
+Losing focus removes the hook and releases held remote keys, so local dialogs retain local Windows-key shortcuts.
+In the desktop renderer, typematic repeats, including repeats Windows coalesces into one message, reach the server as key presses without intermediate releases.
 
 #### Keyboard hotkeys and input policy
 
@@ -833,8 +836,12 @@ press and release never reach the server:
 Ctrl+Alt+End and the Alt replacements respond only to the navigation-cluster key, not its numeric
 keypad twin. Ctrl+Alt+keypad Minus sends Alt+Print Screen and Ctrl+Alt+keypad Plus sends Print
 Screen. `Pause` also toggles full screen while `HotKeyFullScreen` keeps its `VK_CANCEL` default.
-mstscax turns the Alt replacements off while its low-level keyboard hook sends the real Alt
-combinations; IronRDP installs no such hook, so the replacements work in every `KeyboardHookMode`.
+mstscax turns the Alt replacements off while its low-level keyboard hook sends the real Alt combinations.
+IronRDP's hook captures only Windows keys, so the Alt replacements work in every `KeyboardHookMode`.
+Ctrl+Alt+Home is reserved for the connection bar and precedes the configurable hotkeys, as in mstscax.
+The shortcut matches the Home virtual key regardless of the extended-key flag.
+In a connected full-screen session it focuses the built-in bar, which stays visible while it has keyboard focus, or, when `DisplayConnectionBar` is false, raises `OnConnectionBarPullDown` for a host-owned bar.
+Home's repeats and release do not reach the server, even after Ctrl or Alt is released; the next fresh Home press is forwarded normally.
 The hotkey properties and `AcceleratorPassthrough` accept any value while disconnected and return
 `E_FAIL` once a connection starts, as in mstscax.
 

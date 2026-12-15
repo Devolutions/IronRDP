@@ -1,0 +1,33 @@
+[package]
+name = "ironrdp-rdpaudio"
+version = "0.1.0"
+readme = "README.md"
+description = "Audio endpoint redirection dynamic channel clients (RDPAUDIO_DEVICE_ENUMERATOR, RDPAUDIO_OUTPUT_DATA, RDPAUDIO_INPUT_DATA)"
+edition.workspace = true
+rust-version = "1.94"
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+doctest = false
+test = false
+
+[features]
+default = ["std"]
+# The channel processors, which build on the MS-RDPEA and MS-RDPEAI clients. Without it, only the PDU codecs remain.
+std = ["ironrdp-core/std", "dep:ironrdp-pdu", "dep:ironrdp-rdpeai", "dep:ironrdp-rdpsnd", "dep:tracing"]
+
+[dependencies]
+ironrdp-core = { path = "../ironrdp-core", version = "0.3", features = ["alloc"] } # public
+ironrdp-dvc = { path = "../ironrdp-dvc", version = "0.10" } # public
+ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.11", features = ["alloc"], optional = true } # public
+ironrdp-rdpeai = { path = "../ironrdp-rdpeai", version = "0.3", optional = true } # public
+ironrdp-rdpsnd = { path = "../ironrdp-rdpsnd", version = "0.11", optional = true } # public
+tracing = { version = "0.1", features = ["log"], optional = true }
+
+[lints]
+workspace = true
