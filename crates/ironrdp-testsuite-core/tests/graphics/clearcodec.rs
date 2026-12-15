@@ -663,3 +663,18 @@ fn full_column_hit_stops_at_the_current_band_bottom() {
     assert_eq!(bgr_at(&pixels, 2, 1, 1), [1, 2, 3]);
     assert_eq!(bgr_at(&pixels, 2, 1, 2), [7, 8, 9]);
 }
+
+// oracle: FreeRDP/FreeRDP@65bcca1913a2 libfreerdp/codec/clear.c,
+// resize_vbar_entry zero-fills rows when a full V-bar grows.
+#[test]
+fn full_column_in_a_taller_band_paints_the_extra_rows_black() {
+    let mut decoder = ClearCodecDecoder::new();
+    let miss = make_band_ending_at(1, &[], [1, 2, 3], &[0, 0]);
+    decoder.decode(&miss, 2, 4).unwrap();
+    let residual = make_solid_residual(7, 8, 9, 8);
+    let hit = make_one_band_stream(&residual, [4, 5, 6], &[0, 0x80]);
+    let pixels = decoder.decode(&hit, 2, 4).unwrap();
+    assert_eq!(bgr_at(&pixels, 2, 1, 1), [1, 2, 3]);
+    assert_eq!(bgr_at(&pixels, 2, 1, 2), [0, 0, 0]);
+    assert_eq!(&pixels[28..], [0, 0, 0, 255]);
+}

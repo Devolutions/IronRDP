@@ -224,10 +224,7 @@ impl ClearCodecDecoder {
                 // Match FreeRDP's zero-filled column for an empty full cache slot.
                 const { assert!(MAX_BAND_HEIGHT == 52) }
                 const BLACK: &[u8] = &[0; 52 * 3];
-                return Ok(self
-                    .vbar_cache
-                    .get_vbar(*index)
-                    .map_or(BLACK, |bar| bar.pixels.as_slice()));
+                return Ok(self.vbar_cache.full_column(*index, band_height).unwrap_or(BLACK));
             }
             VBar::ShortCacheHit { index, y_on } => (*index, *y_on),
             VBar::ShortCacheMiss(miss) => {

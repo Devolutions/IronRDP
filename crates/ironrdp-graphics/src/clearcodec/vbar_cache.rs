@@ -95,6 +95,17 @@ impl VBarCache {
         index
     }
 
+    /// A full hit uses the height of its current band. Preserve the tail
+    /// across shorter hits and zero-fill any rows beyond the stored column.
+    pub(super) fn full_column(&mut self, index: u16, height: u16) -> Option<&[u8]> {
+        let pixels = &mut self.vbar_storage.get_mut(usize::from(index))?.as_mut()?.pixels;
+        let bytes = usize::from(height) * 3;
+        if pixels.len() < bytes {
+            pixels.resize(bytes, 0);
+        }
+        Some(&pixels[..bytes])
+    }
+
     /// Reuse the evicted short column's allocation when the ring wraps.
     pub(super) fn store_short_column(&mut self, y_on: u8, pixel_count: u8, data: &[u8]) -> u16 {
         let index = self.short_vbar_cursor;
