@@ -4,7 +4,7 @@
 #![warn(clippy::undocumented_unsafe_blocks)]
 #![warn(clippy::multiple_unsafe_ops_per_block)]
 
-// The platform-independent parts of the Windows backends; the `__test` feature exposes them to the test suite.
+// The platform-independent parts of the Windows backend; the `__test` feature exposes them to the test suite.
 #[cfg(feature = "__test")]
 #[doc(hidden)]
 pub mod file_transfer;
@@ -23,25 +23,16 @@ pub mod pending;
 #[cfg(all(windows, not(feature = "__test")))]
 #[expect(unreachable_pub, reason = "public only with the __test feature")]
 mod pending;
-#[cfg(feature = "__test")]
-#[doc(hidden)]
-pub mod proxy_frame;
-#[cfg(all(windows, not(feature = "__test")))]
-#[expect(unreachable_pub, reason = "public only with the __test feature")]
-mod proxy_frame;
 
 #[cfg(windows)]
 mod ansi;
 #[cfg(windows)]
 mod dsm;
 #[cfg(windows)]
-mod proxy;
-#[cfg(windows)]
 mod window;
 #[cfg(windows)]
 mod worker;
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use ironrdp_rdptwain::TwainHandler;
@@ -58,32 +49,13 @@ use crate::worker::{Backend, WorkerHandler};
 /// Encode it with `ironrdp_rdptwain::encode_response` and send the messages on the channel.
 pub type TwainResponder = Arc<dyn Fn(u32, TwainResponse) + Send + Sync>;
 
-/// Where TWAIN requests run.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum TwainBackend {
-    /// The 64-bit TWAIN 2 data source manager (`TWAINDSM.dll`) when it loads, otherwise the proxy when a path is configured.
-    #[default]
-    Auto,
-    /// The 64-bit TWAIN 2 data source manager (`TWAINDSM.dll`), loaded into this process.
-    DataSourceManager,
-    /// Windows App's 32-bit `RdpTwainProxy.exe`, which drives `twain_32.dll` and reaches the sources only it can load.
-    Proxy,
-}
-
 /// TWAIN redirection settings.
+///
+/// Requests run through the 64-bit TWAIN 2 data source manager (`TWAINDSM.dll`), loaded into this process.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TwainRedirectionConfig {
-    pub backend: TwainBackend,
-    /// Product name of the scanner to redirect with the data source manager; `None` picks the default source.
-    ///
-    /// The proxy picks its scanner itself, from policy or the user's last choice.
+    /// Product name of the scanner to redirect; `None` picks the data source manager's default source.
     pub scanner: Option<String>,
-    /// Path of `RdpTwainProxy.exe`, which Windows App installs next to `rdclientax.dll`.
-    ///
-    /// When its pipe is missing, the handler starts the proxy and leaves it running after the channel closes, as
-    /// Windows App does: the proxy serves every client of the Windows session and detaches a client process when it
-    /// exits. An embedder that must not leave a process behind starts and stops the proxy itself.
-    pub proxy_path: Option<PathBuf>,
 }
 
 /// Creates the TWAIN handler of one channel.
@@ -93,25 +65,14 @@ pub struct TwainRedirectionConfig {
 pub fn create_handler(config: &TwainRedirectionConfig, responder: TwainResponder) -> Box<dyn TwainHandler> {
     #[cfg(windows)]
     {
-        if matches!(config.backend, TwainBackend::Auto | TwainBackend::DataSourceManager) {
-            if dsm::Dsm::available() {
-                let scanner = config.scanner.clone();
-                return Box::new(WorkerHandler::spawn(responder, move |stop| {
-                    let backend: Box<dyn Backend> = Box::new(dsm::Dsm::new(scanner, stop));
-                    backend
-                }));
-            }
-            info!("The TWAIN data source manager TWAINDSM.dll is not available");
+        if dsm::Dsm::available() {
+            let scanner = config.scanner.clone();
+            return Box::new(WorkerHandler::spawn(responder, move |stop| {
+                let backend: Box<dyn Backend> = Box::new(dsm::Dsm::new(scanner, stop));
+                backend
+            }));
         }
-        if matches!(config.backend, TwainBackend::Auto | TwainBackend::Proxy) {
-            if let Some(path) = config.proxy_path.clone() {
-                return Box::new(WorkerHandler::spawn(responder, move |stop| {
-                    let backend: Box<dyn Backend> = Box::new(proxy::Proxy::new(path, stop));
-                    backend
-                }));
-            }
-            info!("No TWAIN proxy path is configured");
-        }
+        info!("The TWAIN data source manager TWAINDSM.dll is not available");
     }
     #[cfg(not(windows))]
     let _ = (config, responder);

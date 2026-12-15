@@ -368,7 +368,7 @@ Owns native input devices and contact timing without coupling injection to a ser
 
 #### [`crates/ironrdp-rdptwain-native`](./crates/ironrdp-rdptwain-native)
 
-Local TWAIN backends for the `ironrdp-rdptwain` client: the 64-bit TWAIN 2 data source manager in process, or Windows App's 32-bit `RdpTwainProxy.exe` over its named pipe.
+The local TWAIN backend for the `ironrdp-rdptwain` client: the 64-bit TWAIN 2 data source manager, loaded in process.
 Requests run on a worker thread, so a request that waits for the user does not hold the session loop.
 [`crates/ironrdp-client`](./crates/ironrdp-client) integrates it through its optional `twain` feature.
 

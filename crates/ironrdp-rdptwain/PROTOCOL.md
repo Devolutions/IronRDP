@@ -190,11 +190,8 @@ An offset past the end, or a non-zero offset without a started transfer, gets `T
 
 ## Proxy pipe
 
-The pipe between `rdclientax.dll` and `RdpTwainProxy.exe` is local to the client and never crosses the channel.
+The named pipe between `rdclientax.dll` and `RdpTwainProxy.exe` is local to the Windows client and never crosses the channel; IronRDP runs requests in process and has no such pipe.
 It is recorded here because the client's request checks come from it.
 
-The pipe is `\\.\pipe\TWAIN_REDIRECTOR_<session ID>` in message mode, one connection per exchange.
-The client starts the proxy with its own process ID on the command line, then attaches with operation `0x1C` carrying its process ID and gets operation `0x1D` carrying a proxy instance cookie and an attachment ID.
-Before forwarding a request, the client appends a 12-byte trailer of `"TWN1"`, the cookie, and the attachment ID, and adds 12 to `frameLength`; the proxy strips it and rejects requests from unknown attachments.
-Operation `0x1E` pings the proxy and `0x1F` answers it, `0x1B` detaches, `0x19` lists scanner names, `0x1A` selects one by name, and `0x24` clears the selection.
-These operations are not in the channel's request list, so the server cannot reach them.
+Operations `0x19` (list scanner names), `0x1A` (select one by name), `0x1B` (detach), `0x1C` and `0x1D` (attach), `0x1E` and `0x1F` (ping), and `0x24` (clear the selection) exist only on the pipe.
+They are not in the channel's request list, so the server cannot reach them.

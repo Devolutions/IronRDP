@@ -21,7 +21,7 @@ pub use ironrdp_cfg::DriveRedirection;
 pub use ironrdp_rdpeudp::pdu::UdpVersion;
 /// TWAIN redirection settings, as configured with [`ConfigBuilder::with_twain_redirection`].
 #[cfg(feature = "twain")]
-pub use ironrdp_rdptwain_native::{TwainBackend, TwainRedirectionConfig};
+pub use ironrdp_rdptwain_native::TwainRedirectionConfig;
 #[cfg(feature = "vmconnect")]
 pub use ironrdp_vmconnect::Mode as VmConnectMode;
 // ── Extension registry ────────────────────────────────────────────────────────
@@ -600,7 +600,7 @@ pub struct ChannelConfig {
     /// unregistered.
     ///
     /// Off by default. Windows App has no `.rdp` property for it: its group policy `fTWAINRedirectionEnableMode` turns
-    /// it on. Without a TWAIN data source manager or proxy, as on platforms other than Windows, every scanner request
+    /// it on. Without the 64-bit TWAIN data source manager, as on platforms other than Windows, every scanner request
     /// fails.
     #[cfg(feature = "twain")]
     pub twain: Option<TwainRedirectionConfig>,

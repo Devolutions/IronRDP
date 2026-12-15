@@ -5,9 +5,6 @@ use core::time::Duration;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::System::Threading::{CreateEventW, SetEvent};
-
 use ironrdp_core::Encode as _;
 use ironrdp_rdptwain::TwainHandler;
 use ironrdp_rdptwain::twain::{TwainRequest, TwainResponse};
@@ -28,51 +25,20 @@ pub(crate) trait Backend {
     fn idle(&mut self) {}
 }
 
-/// The request to stop a worker thread: backends check it between steps, and wait on its event while they block.
+/// The request to stop a worker thread, which backends check between steps.
+#[derive(Default)]
 pub(crate) struct StopSignal {
     requested: AtomicBool,
-    /// A manual-reset event, set once stopping is requested.
-    event: HANDLE,
 }
 
-// SAFETY: An event handle may be used and closed from any thread; `event` is only waited on and set.
-unsafe impl Send for StopSignal {}
-// SAFETY: As above; `requested` is atomic.
-unsafe impl Sync for StopSignal {}
-
 impl StopSignal {
-    fn new() -> windows::core::Result<Self> {
-        // SAFETY: An unnamed manual-reset event with default security, initially not set.
-        let event = unsafe { CreateEventW(None, true, false, None) }?;
-        Ok(Self {
-            requested: AtomicBool::new(false),
-            event,
-        })
-    }
-
     fn request(&self) {
         self.requested.store(true, Ordering::Release);
-        // SAFETY: `event` is an open event handle until `self` drops.
-        if let Err(error) = unsafe { SetEvent(self.event) } {
-            warn!(%error, "Failed to signal the TWAIN worker to stop");
-        }
     }
 
     /// Whether stopping was requested.
     pub(crate) fn is_requested(&self) -> bool {
         self.requested.load(Ordering::Acquire)
-    }
-
-    /// The event that is set once stopping is requested, to wait on with other handles.
-    pub(crate) fn event(&self) -> HANDLE {
-        self.event
-    }
-}
-
-impl Drop for StopSignal {
-    fn drop(&mut self) {
-        // SAFETY: The handle is owned and closed once.
-        let _ = unsafe { CloseHandle(self.event) };
     }
 }
 
@@ -94,17 +60,7 @@ impl WorkerHandler {
     ) -> Self {
         let (requests, request_rx) = std::sync::mpsc::channel();
         let pending = Arc::new(PendingRequests::default());
-        let stop = match StopSignal::new() {
-            Ok(stop) => Arc::new(stop),
-            Err(error) => {
-                warn!(%error, "Failed to create the TWAIN worker stop event");
-                return Self {
-                    requests: None,
-                    pending,
-                    stop: None,
-                };
-            }
-        };
+        let stop = Arc::new(StopSignal::default());
         let worker_stop = Arc::clone(&stop);
         let worker_pending = Arc::clone(&pending);
         let spawned = std::thread::Builder::new()
@@ -156,7 +112,6 @@ impl TwainHandler for WorkerHandler {
 
 impl Drop for WorkerHandler {
     fn drop(&mut self) {
-        // Setting the event also interrupts a backend that waits on it, such as a pending proxy pipe read.
         if let Some(stop) = &self.stop {
             stop.request();
         }

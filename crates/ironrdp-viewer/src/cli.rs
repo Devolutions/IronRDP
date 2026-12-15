@@ -8,7 +8,7 @@ use clap::Parser;
 use clap::clap_derive::ValueEnum;
 use ironrdp::client::config::{
     ClipboardType as ResolvedClipboardType, Config, ConfigBuilder, Destination, DriveRedirection, DvcProxyInfo,
-    MissingField, TransportKind, TwainBackend, TwainRedirectionConfig, VmConnectMode,
+    MissingField, TransportKind, TwainRedirectionConfig, VmConnectMode,
 };
 use ironrdp::client::usb::UsbRedirectionConfig;
 use ironrdp::pdu::rdp::capability_sets::{MajorPlatformType, client_codecs_capabilities};
@@ -446,10 +446,6 @@ struct Args {
     /// Product name of the TWAIN scanner to redirect; defaults to the data source manager's default.
     #[clap(long, value_name = "PRODUCT", requires = "twain")]
     twain_scanner: Option<String>,
-
-    /// Path of Windows App's `RdpTwainProxy.exe`, used when `TWAINDSM.dll` is not installed.
-    #[clap(long, value_name = "PATH", requires = "twain")]
-    twain_proxy: Option<PathBuf>,
 
     /// Print on the redirected printers with Easy Print (MS-RDPEXPS) instead of `RAW` jobs.
     ///
@@ -1197,9 +1193,7 @@ fn apply_cli_to_builder(
 
     if args.twain {
         builder = builder.with_twain_redirection(Some(TwainRedirectionConfig {
-            backend: TwainBackend::Auto,
             scanner: args.twain_scanner,
-            proxy_path: args.twain_proxy,
         }));
     }
 

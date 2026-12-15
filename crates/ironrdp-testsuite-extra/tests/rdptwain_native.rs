@@ -1,6 +1,5 @@
 //! The platform-independent parts of `ironrdp-rdptwain-native`: the conversions between the wire structures and the
-//! ones `DSM_Entry` takes, the file transfer state, the framing of Windows App's proxy pipe, and the bound on the
-//! requests that wait for the worker thread.
+//! ones `DSM_Entry` takes, the file transfer state, and the bound on the requests that wait for the worker thread.
 //!
 //! Expected layouts come from the TWAIN 2.4 specification (`twain.h`, 2-byte packing) and from
 //! `crates/ironrdp-rdptwain/PROTOCOL.md`.
@@ -16,7 +15,6 @@ use ironrdp_rdptwain_native::layout::{
     IMAGE_INFO_SIZE, capability_from_native, container_to_native, image_info_to_wire, packed_dib_len,
 };
 use ironrdp_rdptwain_native::pending::{MAX_PENDING_BYTES, MAX_PENDING_REQUESTS, PendingRequests};
-use ironrdp_rdptwain_native::proxy_frame::{Attachment, attach_request, parse_attach_response, with_trailer};
 use rstest::rstest;
 
 const TWTY_UINT16: u16 = 4;
@@ -230,66 +228,6 @@ fn packed_dib_without_a_bitmap_info_header_has_no_length() {
 
     assert_eq!(packed_dib_len(&short_header), None);
     assert_eq!(packed_dib_len(&[0x28, 0x00]), None);
-}
-
-// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdptwain/PROTOCOL.md §Proxy pipe
-#[test]
-fn attach_request_carries_the_process_id() {
-    assert_eq!(
-        attach_request(0x1234_5678),
-        [
-            0x1C, 0x00, // operation: attach request
-            0x00, 0x00, // msg
-            0x0C, 0x00, 0x00, 0x00, // frameLength
-            0x78, 0x56, 0x34, 0x12, // ProcessId
-        ]
-    );
-}
-
-// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdptwain/PROTOCOL.md §Proxy pipe
-#[rstest]
-#[case::attach_response(
-    vec![0x1D, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x00, 0x00, 0x00],
-    Some(Attachment { cookie: 0x0403_0201, attachment_id: 5 }),
-)]
-#[case::other_operation(
-    vec![0x1C, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x00, 0x00, 0x00],
-    None,
-)]
-#[case::frame_length_mismatch(
-    vec![0x1D, 0x00, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x00, 0x00, 0x00],
-    None,
-)]
-#[case::without_the_attachment_id(vec![0x1D, 0x00, 0x00, 0x00, 0x0C, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04], None)]
-fn attach_response_yields_the_cookie_and_attachment_id(#[case] frame: Vec<u8>, #[case] expected: Option<Attachment>) {
-    assert_eq!(parse_attach_response(&frame), expected);
-}
-
-// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-rdptwain/PROTOCOL.md §Proxy pipe, whose forwarded requests count the trailer in frameLength
-#[test]
-fn forwarded_request_ends_with_the_attachment_trailer() {
-    let request = [
-        0x09, 0x00, // operation: status request
-        0x01, 0x00, // MSG_GET
-        0x08, 0x00, 0x00, 0x00, // frameLength
-    ];
-    let attachment = Attachment {
-        cookie: 0xAABB_CCDD,
-        attachment_id: 7,
-    };
-
-    assert_eq!(
-        with_trailer(&request, attachment),
-        Some(vec![
-            0x09, 0x00, // operation
-            0x01, 0x00, // msg
-            0x14, 0x00, 0x00, 0x00, // frameLength: 8 + 12
-            b'T', b'W', b'N', b'1', // magic
-            0xDD, 0xCC, 0xBB, 0xAA, // cookie
-            0x07, 0x00, 0x00, 0x00, // attachment ID
-        ])
-    );
-    assert_eq!(with_trailer(&request[..7], attachment), None);
 }
 
 /// A fresh directory for the transfer files of one test, removed when dropped.
