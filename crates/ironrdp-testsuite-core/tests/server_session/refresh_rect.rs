@@ -1,7 +1,5 @@
 //! Refresh Rect and Suppress Output PDUs, which ask the server to send or withhold display updates.
 
-use core::time::Duration;
-
 use ironrdp_core::{MonotonicInstant, encode_vec};
 use ironrdp_pdu::Action;
 use ironrdp_pdu::geometry::InclusiveRectangle;
@@ -13,7 +11,7 @@ use ironrdp_pdu::rdp::suppress_output::SuppressOutputPdu;
 use ironrdp_server_session::{LinkState, ServerActiveStage, ServerActiveStageOutput, TimerConfig};
 use rstest::rstest;
 
-use super::{IO_CHANNEL_ID, USER_CHANNEL_ID, builder, client_frame, now};
+use super::{IO_CHANNEL_ID, REDRAW_INTERVAL, USER_CHANNEL_ID, at, builder, client_frame, now};
 
 /// Hands the stage one client Share Data PDU on the I/O channel.
 fn send_share_data(stage: &mut ServerActiveStage, share_data_pdu: ShareDataPdu) -> Vec<ServerActiveStageOutput> {
@@ -251,12 +249,6 @@ fn a_resume_after_a_refresh_rect_ended_the_suppression_asks_for_nothing() {
     let outputs = send_share_data(&mut stage, suppress_output(Some(area(0, 0, 1023, 767))));
 
     assert!(outputs.is_empty(), "{outputs:?}");
-}
-
-const REDRAW_INTERVAL: Duration = Duration::from_millis(300);
-
-fn at(milliseconds: u64) -> MonotonicInstant {
-    MonotonicInstant::from_millis(milliseconds)
 }
 
 /// A stage that spaces redraws by [`REDRAW_INTERVAL`], started at time 0.

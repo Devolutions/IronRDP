@@ -2,7 +2,6 @@
 
 use core::time::Duration;
 
-use ironrdp_core::MonotonicInstant;
 use ironrdp_pdu::gcc::ClientEarlyCapabilityFlags;
 use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_server_session::heartbeat::HeartbeatConfig;
@@ -10,12 +9,8 @@ use ironrdp_server_session::{LinkState, ServerActiveStage, ServerActiveStageOutp
 use ironrdp_svc::StaticChannelSet;
 use proptest::prelude::*;
 
-use super::builder;
 use super::refresh_rect::{refresh_rect, send_share_data_at};
-
-fn at(milliseconds: u64) -> MonotonicInstant {
-    MonotonicInstant::from_millis(milliseconds)
-}
+use super::{REDRAW_INTERVAL, at, builder};
 
 fn idle(writes: u64) -> LinkState {
     LinkState::new(writes, true)
@@ -315,7 +310,7 @@ proptest! {
             TimerConfig::default()
                 .with_heartbeat(heartbeat_every(1))
                 .with_cookie_rotation(Duration::from_secs(1))
-                .with_redraw_interval(Duration::from_millis(300)),
+                .with_redraw_interval(REDRAW_INTERVAL),
         );
 
         let (mut now, mut writes) = (0u64, 0u64);

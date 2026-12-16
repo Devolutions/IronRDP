@@ -279,7 +279,7 @@ impl Schedule {
             return Some(area);
         };
         let (area, due) = match pacer.pending.take() {
-            Some((waiting, due)) => (InclusiveRectangle::union_all(&[waiting, area]), Some(due)),
+            Some((waiting, due)) => (waiting.union(&area), Some(due)),
             None => (area, None),
         };
         match pacer.last.map(|last| last.saturating_add(pacer.interval)) {

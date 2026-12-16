@@ -140,13 +140,8 @@ fn client_max_request_size(server_max_request_size: u32, capabilities: &[Capabil
 
 const AUTO_RECONNECT_COOKIE_UPDATE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
-/// The least time from one redraw a client asks for, with a Refresh Rect PDU or by resuming display updates, to the
-/// next.
-///
-/// A bitmap connection answers each request by encoding its area again from the desktop the encoder keeps, so a client
-/// sending them as fast as it reads the answers would keep the encoder redrawing the desktop.
-/// Requests inside the interval are joined into one area, drawn when it ends.
-const REDRAW_INTERVAL: Duration = Duration::from_millis(300);
+/// The redraw interval a server starts with; see [`RdpServer::set_redraw_interval`].
+const DEFAULT_REDRAW_INTERVAL: Duration = Duration::from_millis(300);
 
 /// How often the server drives [`CliprdrServer::drive_timeouts`].
 ///
@@ -1566,6 +1561,8 @@ pub struct RdpServer {
     /// Whether each connection runs auto-detect; see [`Self::enable_autodetect`].
     autodetect_enabled: bool,
     heartbeat: Option<HeartbeatConfig>,
+    /// See [`Self::set_redraw_interval`].
+    redraw_interval: Option<Duration>,
     /// Shared, not owned outright: under [`ConnectionPolicy::Preempt`] the live
     /// connection (which borrows `self` for the whole race) and a candidate's
     /// `on_accept` must both reach the handler. Reach it only through
@@ -3152,6 +3149,7 @@ impl RdpServer {
             connection_peer_addr: None,
             autodetect_enabled: false,
             heartbeat: None,
+            redraw_interval: Some(DEFAULT_REDRAW_INTERVAL),
             connection_handler: connection_handler.map(|h| Rc::new(RefCell::new(h))),
             recently_evicted: None,
             auto_reconnect_cookie: None,
@@ -3687,6 +3685,24 @@ impl RdpServer {
     /// during the previous heartbeat interval.
     pub fn enable_heartbeat(&mut self, config: HeartbeatConfig) {
         self.heartbeat = Some(config);
+    }
+
+    /// Sets the least time from one redraw a client asks for to the next, or turns the pacing off with `None`.
+    ///
+    /// A client asks for a redraw with a Refresh Rect PDU ([MS-RDPBCGR] 2.2.11.2.1 Refresh Rect PDU Data) or a Suppress
+    /// Output PDU ([MS-RDPBCGR] 2.2.11.3.1 Suppress Output PDU Data) that resumes display updates.
+    /// Each one has its area encoded and sent again: by the server from the desktop it keeps on a bitmap connection, or
+    /// by the display through [`RdpServerDisplay::request_redraw`] otherwise, such as while the graphics pipeline has a
+    /// surface.
+    /// A client sending requests as fast as it reads the answers would keep either one encoding the desktop.
+    /// A request within the interval of the last redraw waits for its end, joined with the others into the rectangle
+    /// that bounds them; see [`TimerConfig::redraw_interval`].
+    /// The default is 300 ms.
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
+    /// [`TimerConfig::redraw_interval`]: ironrdp_server_session::TimerConfig::redraw_interval
+    pub fn set_redraw_interval(&mut self, interval: Option<Duration>) {
+        self.redraw_interval = interval;
     }
 
     /// Builds this connection's channel backends into `acceptor` and returns the
@@ -5778,11 +5794,12 @@ impl RdpServer {
         // Each timer skips the ticks it misses rather than bursting after a stalled write.
         // The heartbeat starts one period from now, and a cookie rotation that is already running keeps its deadline
         // across a Deactivation-Reactivation Sequence.
-        let mut timers = TimerConfig::default()
-            .with_cookie_rotation(AUTO_RECONNECT_COOKIE_UPDATE_INTERVAL)
-            .with_redraw_interval(REDRAW_INTERVAL);
+        let mut timers = TimerConfig::default().with_cookie_rotation(AUTO_RECONNECT_COOKIE_UPDATE_INTERVAL);
         if let Some(heartbeat) = self.heartbeat {
             timers = timers.with_heartbeat(heartbeat);
+        }
+        if let Some(interval) = self.redraw_interval {
+            timers = timers.with_redraw_interval(interval);
         }
         let clock = conn.clock;
         conn.stage
