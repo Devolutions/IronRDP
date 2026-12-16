@@ -2,7 +2,10 @@ use std::time::Duration;
 
 use anyhow::{bail, ensure};
 
-use crate::chrome::{self, BarState, Chrome, Command, Hit, TabState};
+use devolutions_browser_chrome::{AddressKey, Page, TabState, Toolbar, ToolbarCommand};
+pub use devolutions_browser_chrome::{Key, Modifiers};
+
+use crate::chrome::{self, Chrome, Command, Hit};
 pub use crate::chrome::{PasskeyChoice, PrinterChoice};
 use crate::damage::{Damage, Rect};
 use crate::files::{self, Chooser, ChooserKey, Pick, Step, Target};
@@ -123,33 +126,6 @@ pub enum KeyResult {
     Action(Action),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Key {
-    Character(char),
-    Enter,
-    Escape,
-    Backspace,
-    Delete,
-    Left,
-    Right,
-    Up,
-    Down,
-    PageUp,
-    PageDown,
-    Home,
-    End,
-    Tab,
-    F5,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Modifiers {
-    pub ctrl: bool,
-    pub shift: bool,
-    pub alt: bool,
-    pub meta: bool,
-}
-
 #[derive(Debug)]
 pub struct Tab {
     pub id: i32,
@@ -177,10 +153,6 @@ pub struct Model {
     tabs: Vec<Tab>,
     active: i32,
     next_id: i32,
-    address: String,
-    focused: bool,
-    cursor: usize,
-    anchor: usize,
     pending_surrogate: Option<u16>,
     /// Wheel rotation over the file panel not yet worth a row, in wheel units.
     file_wheel: i32,
@@ -197,7 +169,9 @@ pub struct Model {
     prompt: Option<(u64, crate::prompt::PromptChoice)>,
     /// The file chooser a page opened, which the file panel shows in place of the bottom bar.
     chooser: Option<Chooser>,
-    /// The tab strip, toolbar and bottom bar, drawn in memory.
+    /// The tab strip and toolbar with the address field, drawn in memory.
+    toolbar: Toolbar,
+    /// The bottom bar and file panel, drawn in memory.
     chrome: Chrome,
     /// The scale the client asked for; the chrome is drawn at it as far as the desktop has room.
     scale: f64,
@@ -205,6 +179,8 @@ pub struct Model {
     spinner: u32,
     /// Where the primary button's last press went, which decides where its release goes.
     press: Press,
+    /// The chrome surface under the pointer.
+    hovered: Option<Surface>,
     /// Content areas painted since the last [`Model::compose_into`], in desktop coordinates.
     damage: Damage,
     /// What the frame given to [`Model::compose_into`] was last composed for: desktop size, generation and active
@@ -230,10 +206,17 @@ pub struct ChromeStats {
 enum Press {
     /// Nowhere the model tracks: content, or no press.
     Released,
-    /// The chrome, which also gets the release.
-    Chrome,
-    /// The address field, which the press focused; the release has nothing to do.
-    Focused,
+    /// The toolbar, which also gets the release.
+    Toolbar,
+    /// The bottom bar, which also gets the release.
+    Bottom,
+}
+
+/// A chrome surface of the desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Surface {
+    Toolbar,
+    Bottom,
 }
 
 impl Model {
@@ -246,10 +229,6 @@ impl Model {
             tabs: Vec::new(),
             active: 0,
             next_id: 1,
-            address: String::new(),
-            focused: false,
-            cursor: 0,
-            anchor: 0,
             pending_surrogate: None,
             file_wheel: 0,
             download_status: String::new(),
@@ -259,10 +238,12 @@ impl Model {
             printers: None,
             prompt: None,
             chooser: None,
+            toolbar: Toolbar::new(width, 1.0)?,
             chrome: Chrome::new(width, 1.0)?,
             scale: 1.0,
             spinner: 0,
             press: Press::Released,
+            hovered: None,
             damage: Damage::default(),
             chrome_stats: ChromeStats::default(),
             composed: None,
@@ -282,7 +263,7 @@ impl Model {
 
     /// The tab strip and toolbar's height in desktop pixels.
     pub fn chrome_height(&self) -> u32 {
-        self.chrome.bar_height()
+        self.toolbar.height()
     }
 
     /// Whether the bottom bar shows, for downloads, passkeys or printers, or the file panel in its place.
@@ -313,7 +294,7 @@ impl Model {
 
     /// The scale the chrome is drawn at.
     pub fn chrome_scale(&self) -> f64 {
-        self.chrome.scale()
+        self.toolbar.scale()
     }
 
     /// The scale the client asked for, limited so the bars take at most half the desktop's height.
@@ -335,11 +316,11 @@ impl Model {
     }
 
     pub fn address(&self) -> &str {
-        &self.address
+        self.toolbar.address().text()
     }
 
     pub fn address_focused(&self) -> bool {
-        self.focused
+        self.toolbar.address().focused()
     }
 
     pub fn set_download_status(&mut self, status: &str) -> anyhow::Result<bool> {
@@ -480,6 +461,7 @@ impl Model {
     /// Draws the chrome's text in the font `bytes` hold instead of the system's UI font.
     pub fn set_font(&mut self, bytes: Vec<u8>) -> anyhow::Result<()> {
         let family = chrome::load_font(bytes)?;
+        self.toolbar.set_font_family(&family);
         self.chrome.set_font_family(&family);
         Ok(())
     }
@@ -490,13 +472,14 @@ impl Model {
     pub fn set_scale(&mut self, scale: f64) -> anyhow::Result<bool> {
         self.scale = if scale.is_finite() { scale } else { 1.0 };
         let fitted = self.fitted_scale();
-        if fitted == self.chrome.scale() {
+        if fitted == self.toolbar.scale() {
             return Ok(false);
         }
         let generation = self
             .generation
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("resize generation exhausted"))?;
+        self.toolbar.resize(self.width, fitted);
         self.chrome.resize(self.width, fitted);
         self.fit_file_rows();
         self.generation = generation;
@@ -516,6 +499,7 @@ impl Model {
         self.width = width;
         self.height = height;
         self.generation = generation;
+        self.toolbar.resize(width, self.fitted_scale());
         self.chrome.resize(width, self.fitted_scale());
         self.fit_file_rows();
         self.clear_surfaces();
@@ -554,12 +538,8 @@ impl Model {
     /// Readies the address field for an address the user is about to type, as Chrome does for a tab the user opens
     /// blank: the field takes typing at once, and starts empty while the active tab shows a blank page.
     pub fn await_address(&mut self) {
-        self.focus_address();
-        if self.address == BLANK_PAGE {
-            self.address.clear();
-            self.cursor = 0;
-            self.anchor = 0;
-        }
+        self.pending_surrogate = None;
+        self.toolbar.address_mut().await_address(BLANK_PAGE);
     }
 
     pub fn activate(&mut self, id: i32) -> anyhow::Result<()> {
@@ -604,7 +584,7 @@ impl Model {
         if let Some(error) = error {
             tab.error = Some(error.to_owned());
         }
-        if id == self.active && !self.focused {
+        if id == self.active && !self.address_focused() {
             self.sync_address();
         }
         Ok(())
@@ -768,17 +748,42 @@ impl Model {
         true
     }
 
-    /// What of the chrome is at (`x`, `y`), or `None` outside it.
-    fn hit(&self, x: i32, y: i32) -> Option<Hit> {
+    /// The chrome surface at (`x`, `y`), or `None` outside it.
+    fn surface_at(&self, x: i32, y: i32) -> Option<Surface> {
         if !self.inside(x, y) || self.content_point(x, y).is_some() {
             return None;
         }
         Some(match self.download_top() {
-            Some(top) if i64::from(top) <= i64::from(y) => {
-                self.chrome.hit_download(f64::from(x), f64::from(y) - f64::from(top))
-            }
-            _ => self.chrome.hit_bar(f64::from(x), f64::from(y)),
+            Some(top) if i64::from(top) <= i64::from(y) => Surface::Bottom,
+            _ => Surface::Toolbar,
         })
+    }
+
+    /// The bottom bar's top row, or 0 while it is hidden.
+    fn bottom_offset(&self) -> f64 {
+        self.download_top().map_or(0.0, f64::from)
+    }
+
+    /// What of the chrome is at (`x`, `y`), or `None` outside it.
+    fn hit(&self, x: i32, y: i32) -> Option<Hit> {
+        let (px, py) = (f64::from(x), f64::from(y));
+        Some(match self.surface_at(x, y)? {
+            Surface::Toolbar => self.toolbar.hit(px, py),
+            Surface::Bottom => self.chrome.hit_download(px, py - self.bottom_offset()),
+        })
+    }
+
+    /// Moves the pointer onto `surface`, leaving the one it was on.
+    fn hover(&mut self, surface: Option<Surface>) {
+        if self.hovered == surface {
+            return;
+        }
+        match self.hovered {
+            Some(Surface::Toolbar) => self.toolbar.pointer_leave(),
+            Some(Surface::Bottom) => self.chrome.pointer_leave(),
+            None => {}
+        }
+        self.hovered = surface;
     }
 
     pub fn chrome_hover(&self, x: i32, y: i32) -> ChromeHover {
@@ -797,18 +802,26 @@ impl Model {
     /// on it.
     pub fn pointer_move(&mut self, x: i32, y: i32) {
         self.sync_chrome();
-        if self.chrome.has_capture() || self.hit(x, y).is_some() {
-            self.chrome
-                .pointer_move(f64::from(x), f64::from(y), self.download_top());
-            self.sync_selection();
-        } else {
-            self.chrome.pointer_leave();
+        let surface = match self.press {
+            Press::Toolbar if self.toolbar.has_capture() => Some(Surface::Toolbar),
+            Press::Bottom if self.chrome.has_capture() => Some(Surface::Bottom),
+            _ => self.surface_at(x, y),
+        };
+        self.hover(surface);
+        let (px, py) = (f64::from(x), f64::from(y));
+        match surface {
+            Some(Surface::Toolbar) => self.toolbar.pointer_move(px, py),
+            Some(Surface::Bottom) => self.chrome.pointer_move(px, py - self.bottom_offset()),
+            None => {}
         }
     }
 
     /// The pointer left the desktop, or a touch or pen contact ended.
     pub fn pointer_leave(&mut self) {
-        self.chrome.pointer_leave();
+        if self.toolbar.has_capture() || self.chrome.has_capture() {
+            return;
+        }
+        self.hover(None);
     }
 
     /// Whether the primary button went down on the chrome, which then also takes its release.
@@ -827,37 +840,42 @@ impl Model {
         if !pressed {
             return match std::mem::replace(&mut self.press, Press::Released) {
                 Press::Released => None,
-                Press::Focused => {
-                    self.pointer_move(x, y);
-                    None
+                Press::Toolbar => {
+                    let commands = self.toolbar.pointer_button(px, py, false);
+                    self.toolbar_action(&commands)
                 }
-                Press::Chrome => {
-                    let commands = self.chrome.pointer_button(px, py, false, self.download_top());
-                    self.sync_selection();
+                Press::Bottom => {
+                    let commands = self.chrome.pointer_button(px, py - self.bottom_offset(), false);
                     self.command_action(&commands)
                 }
             };
         }
-        let Some(hit) = self.hit(x, y) else {
-            self.blur_address();
-            self.sync_chrome();
-            self.chrome.pointer_leave();
-            return None;
-        };
-        if hit == Hit::Address && !self.focused {
-            self.focus_address();
-            self.press = Press::Focused;
-            self.pointer_move(x, y);
-            return None;
+        match self.surface_at(x, y) {
+            None => {
+                self.blur_address();
+                self.sync_chrome();
+                self.hover(None);
+                None
+            }
+            Some(Surface::Toolbar) => {
+                let focused = self.address_focused();
+                self.hover(Some(Surface::Toolbar));
+                self.press = Press::Toolbar;
+                let commands = self.toolbar.pointer_button(px, py, true);
+                if focused != self.address_focused() {
+                    self.pending_surrogate = None;
+                }
+                self.toolbar_action(&commands)
+            }
+            Some(Surface::Bottom) => {
+                self.blur_address();
+                self.sync_chrome();
+                self.hover(Some(Surface::Bottom));
+                self.press = Press::Bottom;
+                let commands = self.chrome.pointer_button(px, py - self.bottom_offset(), true);
+                self.command_action(&commands)
+            }
         }
-        if hit != Hit::Address {
-            self.blur_address();
-            self.sync_chrome();
-        }
-        self.press = Press::Chrome;
-        let commands = self.chrome.pointer_button(px, py, true, self.download_top());
-        self.sync_selection();
-        self.command_action(&commands)
     }
 
     /// A press and release of the primary button at (`x`, `y`), as a tap gives.
@@ -881,21 +899,27 @@ impl Model {
         changed
     }
 
+    /// The action the first of `commands`, clicked in the toolbar, that applies asks for.
+    fn toolbar_action(&self, commands: &[ToolbarCommand]) -> Option<Action> {
+        let id = self.active;
+        commands.iter().find_map(|&command| match command {
+            ToolbarCommand::Activate(index) => self.tabs.get(index).map(|tab| Action::Activate { id: tab.id }),
+            ToolbarCommand::Close(index) => self.tabs.get(index).map(|tab| Action::CloseTab { id: tab.id }),
+            ToolbarCommand::NewTab => (self.tabs.len() < MAX_TABS).then_some(Action::NewTab),
+            ToolbarCommand::Back => (id != 0).then_some(Action::Back { id }),
+            ToolbarCommand::Forward => (id != 0).then_some(Action::Forward { id }),
+            ToolbarCommand::Reload => (id != 0).then_some(Action::Reload { id }),
+            ToolbarCommand::Stop => (id != 0).then_some(Action::Stop { id }),
+        })
+    }
+
     fn command_action(&mut self, commands: &[Command]) -> Option<Action> {
         commands.iter().find_map(|&command| self.command(command))
     }
 
     fn command(&mut self, command: Command) -> Option<Action> {
-        let id = self.active;
         let rows = self.chrome.file_rows();
         match command {
-            Command::Activate(index) => self.tabs.get(index).map(|tab| Action::Activate { id: tab.id }),
-            Command::Close(index) => self.tabs.get(index).map(|tab| Action::CloseTab { id: tab.id }),
-            Command::NewTab => (self.tabs.len() < MAX_TABS).then_some(Action::NewTab),
-            Command::Back => (id != 0).then_some(Action::Back { id }),
-            Command::Forward => (id != 0).then_some(Action::Forward { id }),
-            Command::Reload => (id != 0).then_some(Action::Reload { id }),
-            Command::Stop => (id != 0).then_some(Action::Stop { id }),
             Command::CancelDownloads => (!self.download_status.is_empty()).then_some(Action::CancelDownloads),
             Command::SignIn(index) => self
                 .passkeys
@@ -950,9 +974,9 @@ impl Model {
     }
 
     /// What the tab strip and toolbar show for the model.
-    fn bar_state(&self) -> BarState {
+    fn page(&self) -> Page {
         let active = self.tabs.iter().find(|tab| tab.id == self.active);
-        BarState {
+        Page {
             tabs: self
                 .tabs
                 .iter()
@@ -965,51 +989,30 @@ impl Model {
             can_add_tab: self.tabs.len() < MAX_TABS,
             navigable: active.is_some(),
             loading: active.is_some_and(|tab| tab.loading),
-            address: self.address.clone(),
-            focused: self.focused,
-            selection: (
-                self.address[..self.anchor].chars().count(),
-                self.address[..self.cursor].chars().count(),
-            ),
+            url: self.active_url(),
             error: active.is_some_and(|tab| tab.error.is_some()),
-            secure: self.address.starts_with("https://"),
             spinner: self.spinner,
         }
     }
 
     fn sync_chrome(&mut self) {
-        let state = self.bar_state();
-        self.chrome.show(&state);
+        let page = self.page();
+        self.toolbar.show(&page);
         if let Some(chooser) = &self.chooser {
             let view = chooser.view(self.chrome.file_rows());
             self.chrome.show_files(Some(&view));
         }
     }
 
-    /// Takes the selection pointer input made in the address field.
-    fn sync_selection(&mut self) {
-        if !self.focused {
-            return;
-        }
-        let (anchor, caret) = self.chrome.address_selection();
-        let byte = |chars: usize| {
-            self.address
-                .char_indices()
-                .nth(chars)
-                .map_or(self.address.len(), |(index, _)| index)
-        };
-        (self.anchor, self.cursor) = (byte(anchor), byte(caret));
-    }
-
     /// Whether typed text goes to the chrome: to the address field, or to the file name of a save chooser.
     pub fn takes_text(&self) -> bool {
-        self.focused || self.chooser.as_ref().is_some_and(Chooser::takes_text)
+        self.address_focused() || self.chooser.as_ref().is_some_and(Chooser::takes_text)
     }
 
     /// Types `text` where [`Self::takes_text`] says.
     fn insert_text(&mut self, text: &str) {
-        if self.focused {
-            self.replace_selection(text);
+        if self.address_focused() {
+            self.toolbar.address_mut().insert(text);
         } else if let Some(chooser) = self.chooser.as_mut() {
             chooser.type_text(text);
         }
@@ -1105,27 +1108,6 @@ impl Model {
                     };
                     return KeyResult::Action(Action::Activate { id: self.tabs[next].id });
                 }
-                Key::Character('a' | 'A') if self.focused => {
-                    self.anchor = 0;
-                    self.cursor = self.address.len();
-                    return KeyResult::Consumed;
-                }
-                Key::Character(key @ ('c' | 'C' | 'x' | 'X')) if self.focused => {
-                    self.pending_surrogate = None;
-                    let (start, end) = (self.cursor.min(self.anchor), self.cursor.max(self.anchor));
-                    if start == end {
-                        return KeyResult::Consumed;
-                    }
-                    let text = self.address[start..end].to_owned();
-                    if key.eq_ignore_ascii_case(&'x') {
-                        self.replace_selection("");
-                    }
-                    return KeyResult::Action(Action::Copy { text });
-                }
-                Key::Character('v' | 'V') if self.focused => {
-                    self.pending_surrogate = None;
-                    return KeyResult::Action(Action::Paste);
-                }
                 _ => {}
             }
         }
@@ -1137,69 +1119,22 @@ impl Model {
                 _ => {}
             }
         }
-        if !self.focused {
+        if !self.address_focused() {
             return self.chooser_key(key);
         }
         self.pending_surrogate = None;
-        match key {
-            Key::Enter => {
-                let url = self.address.trim().to_owned();
-                self.focused = false;
-                return if url.is_empty() || self.active == 0 {
-                    KeyResult::Consumed
-                } else {
-                    KeyResult::Action(Action::Navigate { tab: self.active, url })
-                };
+        match self.toolbar.address_mut().key(key, modifiers) {
+            AddressKey::Unhandled => KeyResult::Unhandled,
+            AddressKey::Consumed => KeyResult::Consumed,
+            AddressKey::Submit(url) if url.is_empty() || self.active == 0 => KeyResult::Consumed,
+            AddressKey::Submit(url) => KeyResult::Action(Action::Navigate { tab: self.active, url }),
+            AddressKey::Copy(text) => KeyResult::Action(Action::Copy { text }),
+            AddressKey::Paste => KeyResult::Action(Action::Paste),
+            AddressKey::Cancel => {
+                self.blur_address();
+                KeyResult::Consumed
             }
-            Key::Escape | Key::Tab => self.blur_address(),
-            Key::Backspace => {
-                if self.cursor == self.anchor {
-                    self.anchor = self.previous_boundary();
-                }
-                self.replace_selection("");
-            }
-            Key::Delete => {
-                if self.cursor == self.anchor {
-                    self.anchor = self.next_boundary();
-                }
-                self.replace_selection("");
-            }
-            Key::Left => {
-                self.cursor = if !modifiers.shift && self.cursor != self.anchor {
-                    self.cursor.min(self.anchor)
-                } else {
-                    self.previous_boundary()
-                };
-                if !modifiers.shift {
-                    self.anchor = self.cursor;
-                }
-            }
-            Key::Right => {
-                self.cursor = if !modifiers.shift && self.cursor != self.anchor {
-                    self.cursor.max(self.anchor)
-                } else {
-                    self.next_boundary()
-                };
-                if !modifiers.shift {
-                    self.anchor = self.cursor;
-                }
-            }
-            Key::Home => {
-                self.cursor = 0;
-                if !modifiers.shift {
-                    self.anchor = self.cursor;
-                }
-            }
-            Key::End => {
-                self.cursor = self.address.len();
-                if !modifiers.shift {
-                    self.anchor = self.cursor;
-                }
-            }
-            Key::Character(_) => return KeyResult::Unhandled,
-            Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::F5 => {}
         }
-        KeyResult::Consumed
     }
 
     /// Follows `key` in the file panel while it shows; it keeps every key from the page meanwhile.
@@ -1237,8 +1172,8 @@ impl Model {
         let (width, height) = self.content_dimensions();
         self.compose_content(&mut frame, Rect::new(0, self.chrome_height(), width, height));
         let stride = self.width as usize * 4;
-        self.chrome
-            .snapshot_bar(&mut frame[..byte_len(self.width, self.chrome_height())], stride);
+        self.toolbar
+            .snapshot(&mut frame[..byte_len(self.width, self.chrome_height())], stride);
         if let Some(top) = self.download_top() {
             self.chrome
                 .snapshot_download(&mut frame[byte_len(self.width, top)..], stride);
@@ -1259,6 +1194,7 @@ impl Model {
             frame.resize(byte_len(self.width, self.height), 255);
             let (width, height) = self.content_dimensions();
             self.compose_content(frame, Rect::new(0, self.chrome_height(), width, height));
+            self.toolbar.invalidate();
             self.chrome.invalidate();
             self.render_chrome(frame);
             self.composed = Some(key);
@@ -1285,8 +1221,8 @@ impl Model {
         let rect = |area: chrome::PixelRect, top: u32| Rect::new(area.x, area.y + top, area.width, area.height);
         let bar = byte_len(self.width, self.chrome_height());
         let mut changed: Vec<Rect> = self
-            .chrome
-            .render_bar(&mut frame[..bar], stride)
+            .toolbar
+            .render(&mut frame[..bar], stride)
             .into_iter()
             .map(|area| rect(area, 0))
             .collect();
@@ -1315,7 +1251,7 @@ impl Model {
     /// How long until the chrome changes on its own, such as a blinking caret or a running transition: compose again
     /// once it is due. `None` when nothing is scheduled, as on an idle desktop.
     pub fn chrome_wakeup(&self) -> Option<Duration> {
-        self.chrome.next_wakeup()
+        devolutions_browser_chrome::next_wakeup()
     }
 
     /// How often the chrome was drawn, and what that changed.
@@ -1362,49 +1298,28 @@ impl Model {
         bail!("unknown tab")
     }
 
-    fn sync_address(&mut self) {
-        self.address = self
-            .tabs
+    /// The active tab's address.
+    fn active_url(&self) -> String {
+        self.tabs
             .iter()
             .find(|tab| tab.id == self.active)
-            .map_or_else(String::new, |tab| tab.url.clone());
-        self.cursor = self.address.len();
-        self.anchor = self.cursor;
+            .map_or_else(String::new, |tab| tab.url.clone())
+    }
+
+    fn sync_address(&mut self) {
+        let url = self.active_url();
+        self.toolbar.address_mut().show(&url);
     }
 
     fn blur_address(&mut self) {
-        self.focused = false;
         self.pending_surrogate = None;
-        self.sync_address();
+        let url = self.active_url();
+        self.toolbar.address_mut().blur(&url);
     }
 
     fn focus_address(&mut self) {
-        self.focused = true;
-        self.cursor = self.address.len();
-        self.anchor = 0;
+        self.toolbar.address_mut().focus();
         self.pending_surrogate = None;
-    }
-
-    fn replace_selection(&mut self, text: &str) {
-        let start = self.cursor.min(self.anchor);
-        let end = self.cursor.max(self.anchor);
-        self.address.replace_range(start..end, text);
-        self.cursor = start + text.len();
-        self.anchor = self.cursor;
-    }
-
-    fn previous_boundary(&self) -> usize {
-        self.address[..self.cursor]
-            .char_indices()
-            .next_back()
-            .map_or(0, |(index, _)| index)
-    }
-
-    fn next_boundary(&self) -> usize {
-        self.address[self.cursor..]
-            .chars()
-            .next()
-            .map_or(self.cursor, |ch| self.cursor + ch.len_utf8())
     }
 }
 

@@ -1,0 +1,18 @@
+[package]
+name = "devolutions-browser-chrome"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+description = "The browser chrome that Devolutions Browser and the browser server draw: tab strip, toolbar and address field"
+license = "MIT OR Apache-2.0"
+
+# Built on its own, like the server and the client that use it.
+[workspace]
+resolver = "2"
+
+[dependencies]
+anyhow = "1"
+# Drawn in memory by rustolonia's Rust core, without its windowing platform.
+rustolonia-core = { version = "12.2.4", default-features = false }
+rustolonia-theme-fluent = "12.2.4"

@@ -988,6 +988,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "devolutions-browser-chrome"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "rustolonia-core",
+ "rustolonia-theme-fluent",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2047,6 +2056,7 @@ dependencies = [
  "bytes",
  "cef",
  "clap",
+ "devolutions-browser-chrome",
  "hayro",
  "ironrdp-client",
  "ironrdp-cliprdr",

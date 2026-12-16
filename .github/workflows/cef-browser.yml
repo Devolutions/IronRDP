@@ -26,6 +26,7 @@ on:
   pull_request:
     paths:
       - 'browser/server/**'
+      - 'browser/chrome/**'
       - '.github/workflows/cef-browser.yml'
   push:
     branches:
@@ -33,6 +34,7 @@ on:
       - ironrdp-browser
     paths:
       - 'browser/server/**'
+      - 'browser/chrome/**'
       - '.github/workflows/cef-browser.yml'
 
 permissions:

@@ -38,6 +38,8 @@ anyhow = "1" # public
 # The browser chrome is drawn in memory by rustolonia's Rust core, without its windowing platform.
 rustolonia-core = { version = "12.2.4", default-features = false }
 rustolonia-theme-fluent = "12.2.4"
+# The tab strip and toolbar, which Devolutions Browser draws itself when it negotiates that.
+devolutions-browser-chrome = { path = "../chrome" }
 cef = { git = "https://github.com/tauri-apps/cef-rs", rev = "da1a10e485f12e3dd8af978bdfdfe1af0f850057", default-features = false, features = ["sandbox"], optional = true }
 async-trait = { version = "0.1", optional = true }
 bytes = { version = "1", optional = true }

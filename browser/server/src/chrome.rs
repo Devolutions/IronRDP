@@ -1,33 +1,31 @@
-//! The browser chrome: the tab strip, the toolbar and the bottom bar, which shows downloads, passkeys to sign in
-//! with or the client's printers to print on, or the file panel while a page's file chooser is open.
+//! The browser chrome's bottom bar, which shows downloads, passkeys to sign in with or the client's printers to print
+//! on, or the file panel while a page's file chooser is open. The tab strip and toolbar are the shared
+//! [`devolutions_browser_chrome::Toolbar`].
 //!
-//! They are a small Avalonia UI tree drawn in memory by rustolonia's Rust core (`rustolonia_core::offscreen`),
-//! into the frame rows the chrome owns; web content never passes through here. The model pushes what the chrome
-//! shows ([`BarState`], [`Chrome::set_download_status`], [`Chrome::set_passkeys`], [`Chrome::set_printers`]) and forwards pointer input; the
-//! chrome reports what was clicked as [`Command`]s and draws only what changed, reporting those rectangles as damage.
+//! They are small Avalonia UI trees drawn in memory by rustolonia's Rust core (`rustolonia_core::offscreen`), into
+//! the frame rows the bottom bar owns; web content never passes through here. The model pushes what the bar shows
+//! ([`Chrome::set_download_status`], [`Chrome::set_passkeys`], [`Chrome::set_printers`]) and forwards pointer input;
+//! the bar reports what was clicked as [`Command`]s and draws only what changed, reporting those rectangles as damage.
 //!
 //! The UI tree lives in the thread's rustolonia arena, so a `Chrome` must stay on the thread that created it.
 
-use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::cell::RefCell;
 use std::rc::Rc;
 
+pub use devolutions_browser_chrome::style::Hit;
+use devolutions_browser_chrome::style::{
+    CHEVRON_DOWN, CHEVRON_UP, CLOSE, DOCUMENT, DOWNLOAD, DRIVE, FOLDER, INFO, KEY, PRINTER, STYLES, UP, UPLOAD,
+    classify, install_theme, set, set_class,
+};
+pub use devolutions_browser_chrome::{BAR_HEIGHT, PixelRect, SPINNER_STEPS, TAB_SLOTS, device_length, load_font};
 use rustolonia_core::Value;
-pub use rustolonia_core::offscreen::PixelRect;
 use rustolonia_core::offscreen::{OffscreenView, PointerButton};
 use rustolonia_core::props::p;
-use rustolonia_core::text;
 use rustolonia_core::tree::{NodeId, with_ui};
-use rustolonia_core::types::Kind;
 
 use crate::files::{self, RowKind, View as FileView};
 use crate::prompt::PromptChoice;
-use rustolonia_core::value::Transform;
 
-/// The tab strip and toolbar's height, in device-independent pixels.
-pub const BAR_HEIGHT: f64 = 80.0;
-/// The tab strip's height, in device-independent pixels.
-pub const TAB_STRIP_HEIGHT: f64 = 40.0;
 /// The bottom bar's height, in device-independent pixels.
 pub const DOWNLOAD_BAR_HEIGHT: f64 = 36.0;
 /// The file panel's height above its rows, in device-independent pixels.
@@ -38,28 +36,9 @@ pub const FILE_ROW_HEIGHT: f64 = 28.0;
 pub const PASSKEY_SLOTS: usize = 3;
 /// The most printers the bottom bar offers at once.
 pub const PRINTER_SLOTS: usize = 3;
-/// The most tabs the strip shows.
-pub const TAB_SLOTS: usize = 8;
-/// Steps of the loading indicator's turn.
-pub const SPINNER_STEPS: u32 = 24;
-
-const LEFT_MARGIN: f64 = 8.0;
-const NEW_TAB_WIDTH: f64 = 36.0;
-const MAX_TAB_WIDTH: f64 = 240.0;
-const MIN_TAB_WIDTH: f64 = 40.0;
-/// Below this width an inactive tab hides its close button, as the title needs the room.
-const CLOSE_BUTTON_MIN_TAB_WIDTH: f64 = 76.0;
-
-/// What a click on the chrome asks for.
+/// What a click on the bottom bar asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
-    Activate(usize),
-    Close(usize),
-    NewTab,
-    Back,
-    Forward,
-    Reload,
-    Stop,
     CancelDownloads,
     /// Sign in with the offered passkey at this index.
     SignIn(usize),
@@ -104,74 +83,6 @@ pub struct PrinterChoice {
     pub printers: Vec<String>,
     /// Whether the page can also be saved as a PDF download.
     pub save_pdf: bool,
-}
-
-/// What is under a point of the chrome.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Hit {
-    /// A button: a tab, its close button, new tab, back, forward, reload or cancel.
-    Button,
-    /// The address field.
-    Address,
-    /// Chrome with nothing to click.
-    Background,
-}
-
-/// A tab as the strip shows it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TabState {
-    pub title: String,
-    pub loading: bool,
-    pub active: bool,
-}
-
-/// What the tab strip and toolbar show.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BarState {
-    pub tabs: Vec<TabState>,
-    pub can_add_tab: bool,
-    /// Back, forward and reload apply to an active tab.
-    pub navigable: bool,
-    /// The active tab is loading: reload becomes stop.
-    pub loading: bool,
-    pub address: String,
-    pub focused: bool,
-    /// The address selection as (anchor, caret), in characters.
-    pub selection: (usize, usize),
-    pub error: bool,
-    pub secure: bool,
-    /// The loading indicators' step, `0..SPINNER_STEPS`.
-    pub spinner: u32,
-}
-
-struct TabNodes {
-    button: NodeId,
-    title: NodeId,
-    icon: NodeId,
-    spinner: NodeId,
-    close: NodeId,
-    separator: NodeId,
-}
-
-struct BarNodes {
-    tabs: Vec<TabNodes>,
-    new_tab: NodeId,
-    back: NodeId,
-    forward: NodeId,
-    reload: NodeId,
-    reload_icon: NodeId,
-    stop_icon: NodeId,
-    address_box: NodeId,
-    address: NodeId,
-    lock: NodeId,
-    info: NodeId,
-}
-
-/// Where a pointer event goes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Surface {
-    Bar,
-    Download,
 }
 
 struct FileRowNodes {
@@ -222,8 +133,6 @@ struct PrinterNodes {
 pub struct Chrome {
     scale: f64,
     width: u32,
-    bar: OffscreenView,
-    nodes: BarNodes,
     download: OffscreenView,
     download_status: NodeId,
     /// The download icon and **Cancel all**, which show only with a download status.
@@ -246,20 +155,16 @@ pub struct Chrome {
     /// What the file panel shows, while it shows.
     shown_files: Option<FileView>,
     commands: Rc<RefCell<Vec<Command>>>,
-    /// What was last pushed to the bar, to skip unchanged updates.
-    shown: Option<BarState>,
-    /// The surface a pressed button went down on, which keeps the pointer until it is released.
-    captured: Option<Surface>,
-    /// The surface under the pointer.
-    hovered: Option<Surface>,
+    /// Whether a pressed button went down on the bar, which keeps the pointer until it is released.
+    captured: bool,
+    /// Whether the bar has the pointer.
+    hovered: bool,
 }
 
 impl Chrome {
-    /// A chrome `width` device pixels wide at `scale`, drawing text in the system's UI font.
+    /// A bottom bar `width` device pixels wide at `scale`, drawing text in the system's UI font.
     pub fn new(width: u32, scale: f64) -> anyhow::Result<Self> {
         install_theme();
-        let bar = OffscreenView::from_xaml(&bar_xaml(), width, device_length(BAR_HEIGHT, scale), scale)
-            .map_err(|error| anyhow::anyhow!("invalid chrome markup: {error}"))?;
         let download = OffscreenView::from_xaml(
             &download_xaml(),
             width,
@@ -272,31 +177,6 @@ impl Chrome {
         let find = |view: &OffscreenView, name: &str| {
             view.find(name)
                 .ok_or_else(|| anyhow::anyhow!("chrome markup lacks {name}"))
-        };
-        let tabs = (0..TAB_SLOTS)
-            .map(|index| {
-                Ok(TabNodes {
-                    button: find(&bar, &format!("Tab{index}"))?,
-                    title: find(&bar, &format!("TabTitle{index}"))?,
-                    icon: find(&bar, &format!("TabIcon{index}"))?,
-                    spinner: find(&bar, &format!("TabSpinner{index}"))?,
-                    close: find(&bar, &format!("TabClose{index}"))?,
-                    separator: find(&bar, &format!("TabSeparator{index}"))?,
-                })
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let nodes = BarNodes {
-            tabs,
-            new_tab: find(&bar, "NewTab")?,
-            back: find(&bar, "Back")?,
-            forward: find(&bar, "Forward")?,
-            reload: find(&bar, "Reload")?,
-            reload_icon: find(&bar, "ReloadIcon")?,
-            stop_icon: find(&bar, "StopIcon")?,
-            address_box: find(&bar, "AddressBox")?,
-            address: find(&bar, "Address")?,
-            lock: find(&bar, "Lock")?,
-            info: find(&bar, "Info")?,
         };
         let download_status = find(&download, "Status")?;
         let download_cancel = find(&download, "Cancel")?;
@@ -375,13 +255,6 @@ impl Chrome {
             let commands = Rc::clone(&commands);
             view.on_click(node, move || commands.borrow_mut().push(command));
         };
-        for (index, tab) in nodes.tabs.iter().enumerate() {
-            on(&bar, tab.button, Command::Activate(index));
-            on(&bar, tab.close, Command::Close(index));
-        }
-        on(&bar, nodes.new_tab, Command::NewTab);
-        on(&bar, nodes.back, Command::Back);
-        on(&bar, nodes.forward, Command::Forward);
         on(&download, download_cancel, Command::CancelDownloads);
         for (index, &(button, _)) in passkeys.buttons.iter().enumerate() {
             on(&download, button, Command::SignIn(index));
@@ -404,22 +277,9 @@ impl Chrome {
         on(&files, file_cancel, Command::FileCancel);
         on(&files, file_nodes.page_up, Command::FilePageUp);
         on(&files, file_nodes.page_down, Command::FilePageDown);
-        // Reload and stop share a button.
-        {
-            let commands = Rc::clone(&commands);
-            let stop_icon = nodes.stop_icon;
-            bar.on_click(nodes.reload, move || {
-                let stopping = with_ui(|ui| ui.get_bool(stop_icon, p::IS_VISIBLE));
-                commands
-                    .borrow_mut()
-                    .push(if stopping { Command::Stop } else { Command::Reload });
-            });
-        }
         let mut chrome = Self {
             scale,
             width,
-            bar,
-            nodes,
             download,
             download_status,
             download_extras,
@@ -436,11 +296,9 @@ impl Chrome {
             file_rows: files::ROW_SLOTS,
             shown_files: None,
             commands,
-            shown: None,
-            captured: None,
-            hovered: None,
+            captured: false,
+            hovered: false,
         };
-        chrome.bar.update();
         chrome.download.update();
         chrome.files.update();
         Ok(chrome)
@@ -452,20 +310,14 @@ impl Chrome {
 
     /// Draws text in `family`, a font family the font database holds (see [`load_font`]).
     pub fn set_font_family(&mut self, family: &str) {
-        let windows = [self.bar.window(), self.download.window(), self.files.window()];
+        let windows = [self.download.window(), self.files.window()];
         with_ui(|ui| {
             for window in windows {
                 set(ui, window, p::FONT_FAMILY, Value::from(family));
             }
         });
-        self.bar.update();
         self.download.update();
         self.files.update();
-    }
-
-    /// The tab strip and toolbar's height in device pixels.
-    pub fn bar_height(&self) -> u32 {
-        self.bar.pixel_size().1
     }
 
     /// The bottom bar's height in device pixels, or the file panel's while it shows.
@@ -517,13 +369,10 @@ impl Chrome {
         }
         if self.shown_files.is_some() != view.is_some() {
             // The bottom surface changes under the pointer.
-            if self.hovered == Some(Surface::Download) {
+            if std::mem::take(&mut self.hovered) {
                 self.bottom_mut().pointer_leave();
-                self.hovered = None;
             }
-            if self.captured == Some(Surface::Download) {
-                self.captured = None;
-            }
+            self.captured = false;
         }
         self.shown_files = view.cloned();
         let Some(view) = view else {
@@ -586,93 +435,10 @@ impl Chrome {
         }
         self.width = width;
         self.scale = scale;
-        self.bar.resize(width, device_length(BAR_HEIGHT, scale), scale);
         self.download
             .resize(width, device_length(DOWNLOAD_BAR_HEIGHT, scale), scale);
         self.files
             .resize(width, file_panel_height(self.file_rows, scale), scale);
-        // Tab widths follow the width.
-        self.shown = None;
-    }
-
-    /// Shows `state` in the tab strip and toolbar.
-    pub fn show(&mut self, state: &BarState) {
-        if self.shown.as_ref() == Some(state) {
-            return;
-        }
-        let logical_width = f64::from(self.width) / self.scale;
-        let count = state.tabs.len().min(TAB_SLOTS);
-        let room = logical_width - LEFT_MARGIN - NEW_TAB_WIDTH - 8.0;
-        let tab_width = (room / count.max(1) as f64).clamp(MIN_TAB_WIDTH, MAX_TAB_WIDTH).floor();
-        let previous = self.shown.take();
-        let address = self.nodes.address;
-        let focused_before = previous.as_ref().is_some_and(|shown| shown.focused);
-        with_ui(|ui| {
-            for (index, nodes) in self.nodes.tabs.iter().enumerate() {
-                let tab = state.tabs.get(index);
-                set(ui, nodes.button, p::IS_VISIBLE, Value::Bool(tab.is_some()));
-                let Some(tab) = tab else { continue };
-                set(ui, nodes.button, p::WIDTH, Value::Double(tab_width));
-                set_class(ui, nodes.button, "active", tab.active);
-                let title = if tab.title.is_empty() {
-                    "New Tab"
-                } else {
-                    tab.title.as_str()
-                };
-                set(ui, nodes.title, p::TEXT, Value::from(title));
-                set(ui, nodes.icon, p::IS_VISIBLE, Value::Bool(!tab.loading));
-                set(ui, nodes.spinner, p::IS_VISIBLE, Value::Bool(tab.loading));
-                if tab.loading {
-                    let angle = f64::from(state.spinner % SPINNER_STEPS) * 360.0 / f64::from(SPINNER_STEPS);
-                    set(
-                        ui,
-                        nodes.spinner,
-                        p::RENDER_TRANSFORM,
-                        Value::Transform(Rc::new(Transform::Rotate { angle })),
-                    );
-                }
-                let close = tab.active || CLOSE_BUTTON_MIN_TAB_WIDTH <= tab_width;
-                set(ui, nodes.close, p::IS_VISIBLE, Value::Bool(close));
-                // Separators part inactive tabs from their right neighbour, the new tab button included, as the
-                // active tab stands out on its own.
-                let next_active = state.tabs.get(index + 1).is_some_and(|next| next.active);
-                let separator = !tab.active && !next_active;
-                set(ui, nodes.separator, p::IS_VISIBLE, Value::Bool(separator));
-            }
-            set(ui, self.nodes.new_tab, p::IS_VISIBLE, Value::Bool(state.can_add_tab));
-            for button in [self.nodes.back, self.nodes.forward, self.nodes.reload] {
-                set(ui, button, p::IS_ENABLED, Value::Bool(state.navigable));
-            }
-            set(ui, self.nodes.reload_icon, p::IS_VISIBLE, Value::Bool(!state.loading));
-            set(ui, self.nodes.stop_icon, p::IS_VISIBLE, Value::Bool(state.loading));
-            set(
-                ui,
-                self.nodes.lock,
-                p::IS_VISIBLE,
-                Value::Bool(state.secure && !state.focused),
-            );
-            set(
-                ui,
-                self.nodes.info,
-                p::IS_VISIBLE,
-                Value::Bool(!state.secure && !state.focused),
-            );
-            set_class(ui, self.nodes.address_box, "error", state.error);
-            set(ui, address, p::TEXT, Value::from(state.address.as_str()));
-        });
-        if state.focused != focused_before || previous.is_none() {
-            self.bar.focus(state.focused.then_some(address), false);
-        }
-        // Focus can move the caret, so the selection goes in after it.
-        let (anchor, caret) = state.selection;
-        with_ui(|ui| {
-            // A caret index clears the selection, which the selection end then extends from the anchor.
-            ui.set(address, p::CARET_INDEX, Value::Int(char_count(anchor)));
-            ui.set(address, p::SELECTION_END, Value::Int(char_count(caret)));
-        });
-        self.shown = Some(state.clone());
-        // Hit testing reads the layout, so it must reflect what was just shown.
-        self.bar.update();
     }
 
     /// Shows `status` in the bottom bar while it offers no passkeys.
@@ -792,29 +558,10 @@ impl Chrome {
         self.download.update();
     }
 
-    /// The address selection as (anchor, caret) in characters, as pointer input left it.
-    pub fn address_selection(&self) -> (usize, usize) {
-        let address = self.nodes.address;
-        with_ui(|ui| {
-            let index = |prop| usize::try_from(ui.get_i64(address, prop)).unwrap_or(0);
-            (index(p::SELECTION_START), index(p::SELECTION_END))
-        })
-    }
-
-    /// Renders the tab strip and toolbar into `target`, BGRA rows of `stride` bytes, and returns what changed.
-    pub fn render_bar(&mut self, target: &mut [u8], stride: usize) -> Vec<PixelRect> {
-        self.bar.render(target, stride)
-    }
-
     /// Renders the download bar into `target`, BGRA rows of `stride` bytes from the bar's top, and returns what
     /// changed.
     pub fn render_download(&mut self, target: &mut [u8], stride: usize) -> Vec<PixelRect> {
         self.bottom_mut().render(target, stride)
-    }
-
-    /// Draws the whole tab strip and toolbar into `target`, leaving what [`Self::render_bar`] tracks alone.
-    pub fn snapshot_bar(&mut self, target: &mut [u8], stride: usize) {
-        self.bar.snapshot(target, stride);
     }
 
     /// Draws the whole download bar into `target`, leaving what [`Self::render_download`] tracks alone.
@@ -824,442 +571,50 @@ impl Chrome {
 
     /// Makes the next renders draw everything, for a frame that was recomposed.
     pub fn invalidate(&mut self) {
-        self.bar.invalidate();
         self.download.invalidate();
         self.files.invalidate();
     }
 
-    /// What is at (`x`, `y`) of the tab strip and toolbar, in device pixels.
-    pub fn hit_bar(&self, x: f64, y: f64) -> Hit {
-        self.classify(&self.bar, x, y)
-    }
-
     /// What is at (`x`, `y`) of the download bar, in device pixels from its top.
     pub fn hit_download(&self, x: f64, y: f64) -> Hit {
-        self.classify(self.bottom(), x, y)
+        classify(self.bottom(), x, y, None)
     }
 
-    fn classify(&self, view: &OffscreenView, x: f64, y: f64) -> Hit {
-        let Some(hit) = view.hit_test(x, y) else {
-            return Hit::Background;
-        };
-        let address_box = self.nodes.address_box;
-        with_ui(|ui| {
-            let mut node = Some(hit);
-            while let Some(current) = node {
-                if current == address_box {
-                    return Hit::Address;
-                }
-                if ui.kind(current) == Kind::Button {
-                    return if ui.get_bool(current, p::IS_ENABLED) {
-                        Hit::Button
-                    } else {
-                        Hit::Background
-                    };
-                }
-                node = ui.parent(current).or_else(|| ui.node(current).inheritance_parent);
-            }
-            Hit::Background
-        })
+    /// Moves the pointer to (`x`, `y`) device pixels from the bar's top.
+    pub fn pointer_move(&mut self, x: f64, y: f64) {
+        self.hovered = true;
+        self.bottom_mut().pointer_move(x, y);
     }
 
-    /// Moves the pointer to (`x`, `y`) device pixels of the surface given by `download_top`: the download bar when
-    /// it shows and `y` is below its top, else the bar. A surface that holds a pressed button keeps the pointer.
-    pub fn pointer_move(&mut self, x: f64, y: f64, download_top: Option<u32>) {
-        let surface = self.captured.or_else(|| self.surface_at(y, download_top));
-        if self.hovered != surface {
-            match self.hovered {
-                Some(Surface::Bar) => self.bar.pointer_leave(),
-                Some(Surface::Download) => self.bottom_mut().pointer_leave(),
-                None => {}
-            }
-            self.hovered = surface;
-        }
-        match surface {
-            Some(Surface::Bar) => self.bar.pointer_move(x, y),
-            Some(Surface::Download) => self.bottom_mut().pointer_move(x, y - top(download_top)),
-            None => {}
-        }
-    }
-
-    /// Presses or releases the primary button at (`x`, `y`) device pixels, as for [`Self::pointer_move`], and returns
-    /// what that clicked.
-    pub fn pointer_button(&mut self, x: f64, y: f64, pressed: bool, download_top: Option<u32>) -> Vec<Command> {
-        self.pointer_move(x, y, download_top);
-        let surface = self.captured.or_else(|| self.surface_at(y, download_top));
-        match surface {
-            Some(Surface::Bar) => self.bar.pointer_button(x, y, PointerButton::Left, pressed),
-            Some(Surface::Download) => {
-                self.bottom_mut()
-                    .pointer_button(x, y - top(download_top), PointerButton::Left, pressed);
-            }
-            None => {}
-        }
-        self.captured = if pressed { surface } else { None };
+    /// Presses or releases the primary button at (`x`, `y`) device pixels from the bar's top, and returns what that
+    /// clicked.
+    pub fn pointer_button(&mut self, x: f64, y: f64, pressed: bool) -> Vec<Command> {
+        self.pointer_move(x, y);
+        self.bottom_mut().pointer_button(x, y, PointerButton::Left, pressed);
+        self.captured = pressed;
         std::mem::take(&mut *self.commands.borrow_mut())
     }
 
-    /// The pointer left the chrome.
+    /// The pointer left the bar.
     pub fn pointer_leave(&mut self) {
-        if self.captured.is_some() {
+        if self.captured {
             return;
         }
-        match self.hovered.take() {
-            Some(Surface::Bar) => self.bar.pointer_leave(),
-            Some(Surface::Download) => self.bottom_mut().pointer_leave(),
-            None => {}
+        if std::mem::take(&mut self.hovered) {
+            self.bottom_mut().pointer_leave();
         }
     }
 
-    /// Whether a button pressed on the chrome is still down.
+    /// Whether a button pressed on the bar is still down.
     pub fn has_capture(&self) -> bool {
-        self.captured.is_some()
+        self.captured
     }
-
-    /// How long until the chrome changes on its own (a timer or an animation), so the next render picks it up; `None`
-    /// when nothing is scheduled.
-    pub fn next_wakeup(&self) -> Option<std::time::Duration> {
-        rustolonia_core::offscreen::next_wakeup()
-    }
-
-    fn surface_at(&self, y: f64, download_top: Option<u32>) -> Option<Surface> {
-        if let Some(top) = download_top
-            && f64::from(top) <= y
-        {
-            return Some(Surface::Download);
-        }
-        (0.0 <= y && y < f64::from(self.bar_height())).then_some(Surface::Bar)
-    }
-}
-
-/// Loads the font `bytes` hold into the font database and returns its family name.
-pub fn load_font(bytes: Vec<u8>) -> anyhow::Result<String> {
-    let known: HashSet<_> = text::with_fonts(|fonts| fonts.db().faces().map(|face| face.id).collect());
-    text::load_font_data(bytes);
-    text::with_fonts(|fonts| {
-        fonts
-            .db()
-            .faces()
-            .filter(|face| !known.contains(&face.id))
-            .find_map(|face| face.families.first().map(|(name, _)| name.clone()))
-    })
-    .ok_or_else(|| anyhow::anyhow!("invalid shell font"))
-}
-
-/// Installs the Fluent theme into this thread's UI tree, once.
-fn install_theme() {
-    thread_local! {
-        static INSTALLED: Cell<bool> = const { Cell::new(false) };
-    }
-    if !INSTALLED.with(|installed| installed.replace(true)) {
-        with_ui(rustolonia_theme_fluent::install);
-    }
-}
-
-/// A character index as the text box stores it.
-fn char_count(index: usize) -> i64 {
-    i64::try_from(index).unwrap_or(i64::MAX)
 }
 
 /// The file panel's height in device pixels with `rows` rows at `scale`.
 pub fn file_panel_height(rows: usize, scale: f64) -> u32 {
     let rows = rows.clamp(1, files::ROW_SLOTS) as f64;
     device_length(FILE_HEADER_HEIGHT + rows * FILE_ROW_HEIGHT, scale)
-}
-
-fn top(download_top: Option<u32>) -> f64 {
-    download_top.map_or(0.0, f64::from)
-}
-
-/// `length` device-independent pixels in device pixels at `scale`.
-pub fn device_length(length: f64, scale: f64) -> u32 {
-    // Clamped to a few thousand pixels, so the cast is exact.
-    (length * scale).round().clamp(1.0, 4096.0) as u32
-}
-
-fn set(ui: &mut rustolonia_core::Ui, node: NodeId, prop: rustolonia_core::props::Prop, value: Value) {
-    if !ui.get(node, prop).same(&value) {
-        ui.set(node, prop, value);
-    }
-}
-
-fn set_class(ui: &mut rustolonia_core::Ui, node: NodeId, class: &str, on: bool) {
-    if ui.node(node).has_class(class) != on {
-        if on {
-            ui.add_class(node, class);
-        } else {
-            ui.remove_class(node, class);
-        }
-    }
-}
-
-// Icons are strokes in a 16-unit box, after the Fluent System Icons that Microsoft Edge draws.
-const BACK: &str = "M14.5,8 H1.75 M6.75,3 L1.75,8 L6.75,13";
-const FORWARD: &str = "M1.5,8 H14.25 M9.25,3 L14.25,8 L9.25,13";
-const RELOAD: &str = "M13.5,8 A5.5,5.5 0 1 1 11.9,4.1 M12.5,1.25 V4.6 H9.15";
-const STOP: &str = "M3,3 L13,13 M13,3 L3,13";
-const PLUS: &str = "M8,1.5 V14.5 M1.5,8 H14.5";
-const CLOSE: &str = "M3.25,3.25 L10.75,10.75 M10.75,3.25 L3.25,10.75";
-const GLOBE: &str = "M8,1.5 A6.5,6.5 0 1 0 8,14.5 A6.5,6.5 0 1 0 8,1.5 M1.5,8 H14.5 M2.4,4.9 H13.6 M2.4,11.1 H13.6 \
-                     M8,1.5 C5.6,3.8 5.6,12.2 8,14.5 M8,1.5 C10.4,3.8 10.4,12.2 8,14.5";
-const SPINNER: &str = "M8,2 A6,6 0 1 1 2,8";
-const LOCK: &str = "M5.25,6.5 V4.75 A2.75,2.75 0 0 1 10.75,4.75 V6.5 M4.75,6.5 H11.25 A1.5,1.5 0 0 1 12.75,8 V12.5 \
-                    A1.5,1.5 0 0 1 11.25,14 H4.75 A1.5,1.5 0 0 1 3.25,12.5 V8 A1.5,1.5 0 0 1 4.75,6.5 Z M8,10 V10.5";
-const INFO: &str = "M8,1.5 A6.5,6.5 0 1 0 8,14.5 A6.5,6.5 0 1 0 8,1.5 M8,7.25 V11.25 M8,4.75 V4.85";
-const PRINTER: &str = "M4,6 V1.5 H12 V6 M4,12 H2.5 A1,1 0 0 1 1.5,11 V7 A1,1 0 0 1 2.5,6 H13.5 A1,1 0 0 1 14.5,7 \
-                       V11 A1,1 0 0 1 13.5,12 H12 M4,9.5 H12 V14.5 H4 Z";
-const DOWNLOAD: &str = "M8,1.5 V10.5 M4.25,6.75 L8,10.5 L11.75,6.75 M2.5,14 H13.5";
-const UP: &str = "M8,14.25 V1.75 M3,6.75 L8,1.75 L13,6.75";
-const CHEVRON_UP: &str = "M3.5,10 L8,5.5 L12.5,10";
-const CHEVRON_DOWN: &str = "M3.5,6 L8,10.5 L12.5,6";
-const UPLOAD: &str = "M8,10.5 V1.5 M4.25,5.25 L8,1.5 L11.75,5.25 M2.5,14 H13.5";
-const FOLDER: &str = "M1.75,4.25 A1,1 0 0 1 2.75,3.25 H6.25 L7.75,4.75 H13.25 A1,1 0 0 1 14.25,5.75 V12 A1,1 0 0 1 \
-                      13.25,13 H2.75 A1,1 0 0 1 1.75,12 Z";
-const DOCUMENT: &str = "M3.75,1.75 H9.5 L12.25,4.5 V14.25 H3.75 Z M9.25,1.75 V4.75 H12.25";
-const DRIVE: &str = "M1.75,6.25 H14.25 V12.25 H1.75 Z M1.75,6.25 L3.5,2.75 H12.5 L14.25,6.25 M11.25,9.25 V9.35";
-const KEY: &str = "M10.75,1.75 A3.5,3.5 0 1 1 10.75,8.75 A3.5,3.5 0 1 1 10.75,1.75 M8.3,7.7 L2,14 M3.75,12.25 L5.5,14 \
-                   M5.5,10.5 L7,12 M11.5,4.25 V4.35";
-
-// Microsoft Edge's light theme, measured from Edge 158 on Windows 11: a grey strip, a white active tab outlined
-// like the toolbar it opens into, a white toolbar with square-rounded buttons and a pill address field with a thin
-// outline.
-const STYLES: &str = r##"
-  <Window.Styles>
-    <Style Selector="Button.chrome">
-      <Setter Property="Background" Value="Transparent"/>
-      <Setter Property="Foreground" Value="#242424"/>
-      <Setter Property="BorderBrush" Value="Transparent"/>
-      <Setter Property="BorderThickness" Value="0"/>
-      <Setter Property="CornerRadius" Value="4"/>
-      <Setter Property="Padding" Value="0"/>
-      <Setter Property="Focusable" Value="False"/>
-      <Setter Property="RenderTransform" Value="none"/>
-      <Setter Property="HorizontalContentAlignment" Value="Center"/>
-      <Setter Property="VerticalContentAlignment" Value="Center"/>
-      <Setter Property="Template">
-        <ControlTemplate>
-          <Border Name="Bg" Background="{TemplateBinding Background}" CornerRadius="{TemplateBinding CornerRadius}"
-                  BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}">
-            <ContentPresenter Name="Presenter" Content="{TemplateBinding Content}"
-                              Padding="{TemplateBinding Padding}"
-                              HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
-                              VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}"/>
-          </Border>
-        </ControlTemplate>
-      </Setter>
-    </Style>
-    <Style Selector="Button.chrome:pointerover /template/ Border#Bg">
-      <Setter Property="Background" Value="#0F000000"/>
-    </Style>
-    <Style Selector="Button.chrome:pressed /template/ Border#Bg">
-      <Setter Property="Background" Value="#1F000000"/>
-    </Style>
-    <Style Selector="Button.chrome:disabled">
-      <Setter Property="Opacity" Value="0.36"/>
-    </Style>
-    <Style Selector="Button.tool">
-      <Setter Property="Width" Value="36"/>
-      <Setter Property="Height" Value="32"/>
-      <Setter Property="VerticalAlignment" Value="Center"/>
-    </Style>
-    <Style Selector="Button.small">
-      <Setter Property="Width" Value="20"/>
-      <Setter Property="Height" Value="20"/>
-      <Setter Property="VerticalAlignment" Value="Center"/>
-    </Style>
-    <Style Selector="Button.strip:pointerover /template/ Border#Bg">
-      <Setter Property="Background" Value="#99FFFFFF"/>
-    </Style>
-    <Style Selector="Button.strip:pressed /template/ Border#Bg">
-      <Setter Property="Background" Value="#E6FFFFFF"/>
-    </Style>
-    <Style Selector="Button.tab">
-      <Setter Property="ClickMode" Value="Press"/>
-      <Setter Property="Height" Value="36"/>
-      <Setter Property="CornerRadius" Value="8,8,0,0"/>
-      <Setter Property="BorderThickness" Value="1,1,1,0"/>
-      <Setter Property="VerticalAlignment" Value="Bottom"/>
-      <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
-    </Style>
-    <Style Selector="Button.tab:pointerover /template/ Border#Bg">
-      <Setter Property="Background" Value="#99FFFFFF"/>
-    </Style>
-    <Style Selector="Button.tab:pressed /template/ Border#Bg">
-      <Setter Property="Background" Value="#CCFFFFFF"/>
-    </Style>
-    <Style Selector="Button.tab.active /template/ Border#Bg">
-      <Setter Property="Background" Value="#FFFFFF"/>
-      <Setter Property="BorderBrush" Value="#D1D1D1"/>
-    </Style>
-    <Style Selector="Path.icon">
-      <Setter Property="Width" Value="16"/>
-      <Setter Property="Height" Value="16"/>
-      <Setter Property="Stretch" Value="None"/>
-      <Setter Property="Stroke" Value="#242424"/>
-      <Setter Property="StrokeThickness" Value="1.25"/>
-      <Setter Property="StrokeLineCap" Value="Round"/>
-      <Setter Property="StrokeJoin" Value="Round"/>
-      <Setter Property="VerticalAlignment" Value="Center"/>
-      <Setter Property="HorizontalAlignment" Value="Center"/>
-    </Style>
-    <Style Selector="Path.tiny">
-      <Setter Property="Width" Value="14"/>
-      <Setter Property="Height" Value="14"/>
-      <Setter Property="StrokeThickness" Value="1.1"/>
-    </Style>
-    <Style Selector="Path.faint">
-      <Setter Property="Stroke" Value="#616161"/>
-    </Style>
-    <Style Selector="Path.spinner">
-      <Setter Property="Stroke" Value="#0F6CBD"/>
-      <Setter Property="StrokeThickness" Value="2"/>
-      <Setter Property="RenderTransformOrigin" Value="50%,50%"/>
-    </Style>
-    <Style Selector="Button.row">
-      <Setter Property="Height" Value="28"/>
-      <Setter Property="HorizontalAlignment" Value="Stretch"/>
-      <Setter Property="Padding" Value="8,0"/>
-      <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
-      <Setter Property="BorderThickness" Value="1"/>
-    </Style>
-    <Style Selector="Button.row.selected /template/ Border#Bg">
-      <Setter Property="Background" Value="#CFE4FA"/>
-    </Style>
-    <Style Selector="Button.row.focused">
-      <Setter Property="BorderBrush" Value="#0F6CBD"/>
-    </Style>
-    <Style Selector="Button.row.dimmed">
-      <Setter Property="Opacity" Value="0.55"/>
-    </Style>
-    <Style Selector="Button.outline">
-      <Setter Property="Height" Value="28"/>
-      <Setter Property="Padding" Value="12,0"/>
-      <Setter Property="Background" Value="#FFFFFF"/>
-      <Setter Property="BorderBrush" Value="#D1D1D1"/>
-      <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="FontSize" Value="12"/>
-      <Setter Property="VerticalAlignment" Value="Center"/>
-    </Style>
-    <Style Selector="Button.primary">
-      <Setter Property="Background" Value="#0F6CBD"/>
-      <Setter Property="BorderBrush" Value="#0F6CBD"/>
-      <Setter Property="Foreground" Value="#FFFFFF"/>
-    </Style>
-    <Style Selector="Button.primary:pointerover /template/ Border#Bg">
-      <Setter Property="Background" Value="#115EA3"/>
-    </Style>
-    <Style Selector="Border.address">
-      <Setter Property="Background" Value="#FFFFFF"/>
-      <Setter Property="BorderBrush" Value="#D1D1D1"/>
-      <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="Padding" Value="1"/>
-    </Style>
-    <Style Selector="Border.address:pointerover">
-      <Setter Property="Background" Value="#F5F5F5"/>
-      <Setter Property="BorderBrush" Value="#C7C7C7"/>
-    </Style>
-    <Style Selector="Border.address:focus-within">
-      <Setter Property="Background" Value="#FFFFFF"/>
-      <Setter Property="BorderBrush" Value="#0F6CBD"/>
-      <Setter Property="BorderThickness" Value="2"/>
-      <Setter Property="Padding" Value="0"/>
-    </Style>
-    <Style Selector="Border.address.error:not(:focus-within)">
-      <Setter Property="BorderBrush" Value="#C50F1F"/>
-    </Style>
-    <Style Selector="TextBox.address">
-      <Setter Property="Background" Value="Transparent"/>
-      <Setter Property="BorderThickness" Value="0"/>
-      <Setter Property="MinHeight" Value="0"/>
-      <Setter Property="MinWidth" Value="0"/>
-      <Setter Property="Padding" Value="0"/>
-      <Setter Property="FontSize" Value="14"/>
-      <Setter Property="Foreground" Value="#242424"/>
-      <Setter Property="CaretBrush" Value="#242424"/>
-      <Setter Property="SelectionBrush" Value="#2169EB"/>
-      <Setter Property="SelectionForegroundBrush" Value="#FFFFFF"/>
-      <Setter Property="CaretBlinkInterval" Value="0"/>
-      <Setter Property="VerticalContentAlignment" Value="Center"/>
-      <Setter Property="VerticalAlignment" Value="Center"/>
-      <Setter Property="ContextFlyout" Value="{x:Null}"/>
-    </Style>
-    <Style Selector="TextBox.address /template/ Border#PART_BorderElement, TextBox.address:pointerover /template/ Border#PART_BorderElement, TextBox.address:focus /template/ Border#PART_BorderElement">
-      <Setter Property="Background" Value="Transparent"/>
-      <Setter Property="BorderThickness" Value="0"/>
-    </Style>
-    <Style Selector="TextBox.address:pointerover, TextBox.address:focus">
-      <Setter Property="Foreground" Value="#242424"/>
-    </Style>
-    <Style Selector="Border.address.error TextBox.address">
-      <Setter Property="Foreground" Value="#B10E1C"/>
-    </Style>
-  </Window.Styles>"##;
-
-fn tab_xaml(index: usize) -> String {
-    format!(
-        r##"
-      <Button Name="Tab{index}" Classes="chrome tab" IsVisible="False">
-        <Grid ColumnDefinitions="Auto,*,Auto" Margin="9,0,7,3">
-          <Grid Width="16" Height="16" VerticalAlignment="Center">
-            <Path Name="TabIcon{index}" Classes="icon tiny" Data="{GLOBE}"/>
-            <Path Name="TabSpinner{index}" Classes="icon spinner" Data="{SPINNER}" IsVisible="False"/>
-          </Grid>
-          <TextBlock Name="TabTitle{index}" Grid.Column="1" Margin="8,0,4,0" VerticalAlignment="Center"
-                     FontSize="12" Foreground="#242424" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
-          <Button Name="TabClose{index}" Grid.Column="2" Classes="chrome small">
-            <Path Classes="icon tiny" Data="{CLOSE}" StrokeThickness="1"/>
-          </Button>
-          <Border Name="TabSeparator{index}" Grid.Column="2" Width="1" Height="20" Margin="0,0,-8,0"
-                  HorizontalAlignment="Right" VerticalAlignment="Center" Background="#9A9A9A" IsVisible="False"/>
-        </Grid>
-      </Button>"##
-    )
-}
-
-fn bar_xaml() -> String {
-    let tabs: String = (0..TAB_SLOTS).map(tab_xaml).collect();
-    format!(
-        r##"<Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Background="#E3E3E3" FontFamily="$Default">
-  {STYLES}
-  <Grid RowDefinitions="{TAB_STRIP_HEIGHT},*">
-    <Border Height="1" VerticalAlignment="Bottom" Background="#D1D1D1"/>
-    <StackPanel Orientation="Horizontal" Margin="{LEFT_MARGIN},0,0,0">
-      {tabs}
-      <Button Name="NewTab" Classes="chrome strip" Width="28" Height="28" Margin="7,0,0,2"
-              VerticalAlignment="Center">
-        <Path Classes="icon" Data="{PLUS}" StrokeThickness="1.1"/>
-      </Button>
-    </StackPanel>
-    <Border Grid.Row="1" Background="#FFFFFF" BorderBrush="#E0E0E0" BorderThickness="0,0,0,1">
-      <DockPanel Margin="5,0,8,0">
-        <Button Name="Back" Classes="chrome tool" DockPanel.Dock="Left">
-          <Path Classes="icon" Data="{BACK}"/>
-        </Button>
-        <Button Name="Forward" Classes="chrome tool" DockPanel.Dock="Left">
-          <Path Classes="icon" Data="{FORWARD}"/>
-        </Button>
-        <Button Name="Reload" Classes="chrome tool" DockPanel.Dock="Left">
-          <Grid>
-            <Path Name="ReloadIcon" Classes="icon" Data="{RELOAD}"/>
-            <Path Name="StopIcon" Classes="icon" Data="{STOP}" IsVisible="False"/>
-          </Grid>
-        </Button>
-        <Border Name="AddressBox" Classes="address" Height="32" CornerRadius="16"
-                Margin="6,0,0,0" VerticalAlignment="Center" Cursor="Ibeam">
-          <DockPanel Margin="10,0,14,0">
-            <Grid DockPanel.Dock="Left" Width="16" Margin="0,0,8,0" VerticalAlignment="Center">
-              <Path Name="Lock" Classes="icon faint" Data="{LOCK}" StrokeThickness="1.1"/>
-              <Path Name="Info" Classes="icon faint" Data="{INFO}" StrokeThickness="1.1" IsVisible="False"/>
-            </Grid>
-            <TextBox Name="Address" Classes="address"/>
-          </DockPanel>
-        </Border>
-      </DockPanel>
-    </Border>
-  </Grid>
-</Window>"##
-    )
 }
 
 fn passkey_xaml(index: usize) -> String {
@@ -1433,17 +788,4 @@ fn files_xaml() -> String {
   </Border>
 </Window>"##
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn device_lengths_round_and_stay_positive() {
-        assert_eq!(device_length(88.0, 1.0), 88);
-        assert_eq!(device_length(88.0, 1.5), 132);
-        assert_eq!(device_length(88.0, 1.25), 110);
-        assert_eq!(device_length(36.0, 0.0), 1);
-    }
 }
