@@ -42,8 +42,18 @@ jobs:
         run: cargo xtask check fmt -v
 
   test-settings:
-    name: Check test settings
-    runs-on: ubuntu-latest
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: Check test settings
+          - os: windows-latest
+            name: Test xtask [windows]
+          - os: macos-latest
+            name: Test xtask [macos]
 
     steps:
       - uses: actions/checkout@v6
@@ -52,8 +62,13 @@ jobs:
           fetch-depth: 2
 
       - name: Check protected settings
-        if: github.event_name == 'pull_request'
+        if: matrix.os == 'ubuntu-latest' && github.event_name == 'pull_request'
         run: cargo xtask check test-settings --base 'HEAD^1' --head 'HEAD' -v
+
+      # UNTESTED: The workspace skips the xtask harness.
+      # When changing test groups, verify one explicit run per OS on both PRs and master.
+      - name: Test xtask
+        run: cargo test --locked -p xtask --bin xtask
 
   typos:
     name: Check typos
@@ -159,13 +174,13 @@ jobs:
           path: ./.cargo/local_root/bin
           key: ${{ runner.os }}-bin-${{ github.job }}-${{ hashFiles('xtask/src/bin_version.rs') }}
 
-      - name: All tests
-        if: github.ref == 'refs/heads/master'
-        run: cargo xtask check tests -v
-
       - name: Base tests
-        if: matrix.os != 'windows' && github.ref != 'refs/heads/master'
+        if: matrix.os != 'windows' || github.ref == 'refs/heads/master'
         run: cargo xtask check tests --group base -v
+
+      - name: Feature variants
+        if: github.ref == 'refs/heads/master'
+        run: cargo xtask check tests --group feature-variants -v
 
       - name: Build ActiveX host harness
         if: matrix.os == 'windows' && github.ref == 'refs/heads/master'

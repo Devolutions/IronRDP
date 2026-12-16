@@ -301,6 +301,7 @@ fn workspace_tests(sh: &Shell) -> xshell::Cmd<'_> {
 
 pub fn tests_compile(sh: &Shell) -> anyhow::Result<()> {
     let _s = Section::new("TESTS-COMPILE");
+    cmd!(sh, "{CARGO} test --locked -p xtask --bin xtask --no-run").run()?;
     workspace_tests(sh).arg("--no-run").run()?;
     cmd!(sh, "{CARGO} test -p ironrdp-activex --locked --no-run").run()?;
     cmd!(sh, "{CARGO} test --locked -p ffi --lib --no-run").run()?;
@@ -389,6 +390,7 @@ pub fn tests_compile(sh: &Shell) -> anyhow::Result<()> {
 }
 
 pub fn tests_run(sh: &Shell) -> anyhow::Result<()> {
+    cmd!(sh, "{CARGO} test --locked -p xtask --bin xtask").run()?;
     tests_run_base(sh)?;
     tests_run_feature_variants(sh)
 }
