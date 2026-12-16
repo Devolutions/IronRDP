@@ -532,8 +532,9 @@ pub(crate) struct WasmDriveBackend {
     /// Open handles, by (device, file).
     files: HashMap<(u32, u32), OpenFile>,
     /// Drives JavaScript withdrew that the channel has not released yet; see [`Self::withdraw`].
-    // INVARIANT: a drive in `departing` is not in `drives`, so the backend no longer serves it, and its device ID
-    // cannot be added again until the channel releases it.
+    ///
+    /// INVARIANT: a drive in `departing` is not in `drives`, so the backend no longer serves it, and its device ID
+    /// cannot be added again until the channel releases it.
     departing: Vec<u32>,
 }
 

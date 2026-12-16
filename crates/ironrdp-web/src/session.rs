@@ -2362,10 +2362,10 @@ fn validate_drive(spec: &DriveSpec) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Checks a list of drives that [`parse_drive`] parsed and checked one by one.
 fn validate_drives(specs: &[DriveSpec]) -> anyhow::Result<()> {
     anyhow::ensure!(specs.len() <= MAX_DRIVES, "at most {MAX_DRIVES} drives");
     for (i, spec) in specs.iter().enumerate() {
-        validate_drive(spec)?;
         anyhow::ensure!(
             specs[..i].iter().all(|other| other.device_id != spec.device_id),
             "duplicate drive deviceId"
@@ -3827,14 +3827,14 @@ mod tests {
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
-    fn validate_drives_rejects_duplicates_and_empty_names() {
+    fn drives_with_a_shared_device_id_or_an_empty_name_are_rejected() {
         // oracle: spec MS-RDPEFS 2.2.1.3 device IDs are unique per RDPDR channel.
         let drive = |device_id, name: &str| DriveSpec {
             device_id,
             name: name.to_owned(),
         };
         assert!(validate_drives(&[drive(1, "A"), drive(1, "B")]).is_err());
-        assert!(validate_drives(&[drive(1, "")]).is_err());
+        assert!(validate_drive(&drive(1, "")).is_err());
         assert!(validate_drives(&[drive(1, "A"), drive(2, "A")]).is_ok());
     }
 
@@ -4117,15 +4117,31 @@ mod tests {
         assert!(announcement.ends_with(b"Notes\0"));
     }
 
+    /// A three-byte read on file 5 of the drive `device_id`.
+    fn read_on(device_id: u32, completion_id: u32) -> ironrdp::rdpdr::pdu::efs::ServerDriveIoRequest {
+        use ironrdp::rdpdr::pdu::efs::{
+            DeviceIoRequest, DeviceReadRequest, MajorFunction, MinorFunction, ServerDriveIoRequest,
+        };
+
+        ServerDriveIoRequest::DeviceReadRequest(DeviceReadRequest {
+            device_io_request: DeviceIoRequest {
+                device_id,
+                file_id: 5,
+                completion_id,
+                major_function: MajorFunction::Read,
+                minor_function: MinorFunction::from(0),
+            },
+            length: 3,
+            offset: 0,
+        })
+    }
+
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn a_drive_withdrawn_before_a_channel_reset_is_not_announced_again() {
         // oracle: mutant a drive JavaScript removed announced again after the server restarts the channel.
         use ironrdp::rdpdr::pdu::RdpdrPdu;
-        use ironrdp::rdpdr::pdu::efs::{
-            DeviceIoRequest, DeviceReadRequest, MajorFunction, MinorFunction, NtStatus, ServerDriveIoRequest,
-            VERSION_MINOR_12, VersionAndIdPdu, VersionAndIdPduKind,
-        };
+        use ironrdp::rdpdr::pdu::efs::{NtStatus, VERSION_MINOR_12, VersionAndIdPdu, VersionAndIdPduKind};
 
         let (mut connector, _rx) = device_connector(Some(vec![thesis(1000), thesis(1001)]));
         let rdpdr = connector
@@ -4138,19 +4154,7 @@ mod tests {
         // A read on the other drive waits for JavaScript, so the removed drive's cancellation, and its removal, wait too.
         let drive = drive_backend(rdpdr).expect("drive backend");
         for (device_id, completion_id) in [(1001, 1), (1000, 2)] {
-            drive
-                .handle(ServerDriveIoRequest::DeviceReadRequest(DeviceReadRequest {
-                    device_io_request: DeviceIoRequest {
-                        device_id,
-                        file_id: 5,
-                        completion_id,
-                        major_function: MajorFunction::Read,
-                        minor_function: MinorFunction::from(0),
-                    },
-                    length: 3,
-                    offset: 0,
-                }))
-                .expect("read");
+            drive.handle(read_on(device_id, completion_id)).expect("read");
         }
         assert!(change_drive(rdpdr, DriveChange::Remove(1000)).is_empty());
 
@@ -4219,9 +4223,7 @@ mod tests {
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn a_removed_drives_removal_follows_its_cancellations() {
         // oracle: spec MS-RDPEFS §3.1.5.2 (an answer for a removed device ends the channel, so the removal follows the drive's last answer).
-        use ironrdp::rdpdr::pdu::efs::{
-            DeviceIoRequest, DeviceReadRequest, MajorFunction, MinorFunction, NtStatus, ServerDriveIoRequest,
-        };
+        use ironrdp::rdpdr::pdu::efs::NtStatus;
 
         let (mut connector, mut rx) = device_connector(Some(vec![thesis(1000), thesis(1001)]));
         let rdpdr = connector
@@ -4231,22 +4233,9 @@ mod tests {
         for device_id in [7, 1000, 1001] {
             answer_announce(rdpdr, device_id, NtStatus::SUCCESS);
         }
-        let read = |device_id, completion_id| {
-            ServerDriveIoRequest::DeviceReadRequest(DeviceReadRequest {
-                device_io_request: DeviceIoRequest {
-                    device_id,
-                    file_id: 5,
-                    completion_id,
-                    major_function: MajorFunction::Read,
-                    minor_function: MinorFunction::from(0),
-                },
-                length: 3,
-                offset: 0,
-            })
-        };
         let drive = drive_backend(rdpdr).expect("drive backend");
-        drive.handle(read(1001, 1)).expect("first read");
-        drive.handle(read(1000, 2)).expect("second read");
+        drive.handle(read_on(1001, 1)).expect("first read");
+        drive.handle(read_on(1000, 2)).expect("second read");
         let first = core::iter::from_fn(|| rx.try_recv().ok())
             .find_map(|event| match event {
                 RdpInputEvent::DriveRequest(request) if request.device_id == 1001 && request.id != 0 => {
