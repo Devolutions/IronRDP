@@ -191,6 +191,14 @@ fn standard_security_protects_redraw_and_shutdown() {
     }
 }
 
+// oracle: spec MS-RDPBCGR §2.2.2.3 and §4.2.3
+#[test]
+fn disconnect_ultimatum_has_no_security_envelope() {
+    let ultimatum = [0x03, 0, 0, 9, 0x02, 0xf0, 0x80, 0x21, 0x80];
+    let stage = stage(Some(security()));
+    assert_eq!(stage.secure_outgoing_frame(ultimatum.to_vec()).unwrap(), ultimatum);
+}
+
 // oracle: spec MS-RDPBCGR §2.2.14.4 and §5.3.8
 #[test]
 fn each_channel_chunk_gets_one_header_and_the_message_channel_keeps_its_type() {

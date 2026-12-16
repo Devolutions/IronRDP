@@ -49,6 +49,7 @@ impl SharedSecurity {
     }
 
     /// Protects one fast-path input frame or a batch of complete X.224 Send Data Requests in wire order.
+    /// A standalone MCS Disconnect Provider Ultimatum carries no security header.
     pub fn encrypt_frame(&self, frame: &[u8], message_channel_id: Option<u16>) -> Result<Vec<u8>, SecurityError> {
         let mut state = self.lock()?;
         let Some(&first) = frame.first() else {
@@ -77,8 +78,12 @@ impl SharedSecurity {
         let mut out = Vec::with_capacity(frame.len());
         while !src.is_empty() {
             let pdu = decode_cursor::<X224<mcs::McsMessage<'_>>>(&mut src).map_err(|_| SecurityError::InvalidFrame)?;
-            let mcs::McsMessage::SendDataRequest(req) = pdu.0 else {
-                return Err(SecurityError::InvalidFrame);
+            let req = match pdu.0 {
+                mcs::McsMessage::SendDataRequest(req) => req,
+                mcs::McsMessage::DisconnectProviderUltimatum(ultimatum) if out.is_empty() && src.is_empty() => {
+                    return encode_vec(&X224(ultimatum)).map_err(|_| SecurityError::InvalidFrame);
+                }
+                _ => return Err(SecurityError::InvalidFrame),
             };
             let mut body = ReadCursor::new(&req.user_data);
             let flags = if Some(req.channel_id) == message_channel_id {
