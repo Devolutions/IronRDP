@@ -5,8 +5,12 @@ client built on the cross-platform client crates (`ironrdp-client`), with a [Rus
 (Avalonia) window. The remote desktop fills the window and is updated by dirty rectangles; keyboard and pointer input
 goes back as RDP input, keys as scancodes typed with the client's keyboard layout on the server.
 
-The server draws the browser's interface (tabs, toolbar, prompts) inside the remote desktop. Client-drawn interface
-over the NOW-BROWSER virtual channel is the next step.
+The window draws the tab strip, toolbar and address field itself when the server agrees over the NOW-BROWSER virtual
+channel, with the server's own chrome (`browser/chrome`), and the remote desktop below it is the page alone. Ctrl+L,
+Alt+D, Ctrl+T, Ctrl+W, Ctrl+Tab, Ctrl+R, F5 and Alt+Left/Right stay with the window's chrome. A server that does not
+agree within five seconds of connecting, or `--client-chrome=false`, leaves the chrome to the server, which draws it
+inside the remote desktop as for any RDP client. The server's bottom bar (downloads, saves, printing, prompts) stays in
+the remote desktop.
 
 ## Profiles
 

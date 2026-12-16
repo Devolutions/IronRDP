@@ -219,6 +219,16 @@ The pinned macOS CEF build does not preserve the auto-repeat flag in synthetic k
 On Linux ARM64, a test client that sends consecutive RDP key-downs produced DOM repeat events.
 Windows repeat-flag delivery remains unverified with native CEF.
 
+## Client-drawn chrome
+
+Clients that open the NOW-BROWSER dynamic channel (`Devolutions::Now::Browser`) can draw the tab strip, toolbar and address field themselves, as Devolutions Browser does.
+A client asks with the tab class's `NOW_BROWSER_CAP_TAB_CLIENT_CHROME` capability, and the server grants it unless started with `--client-chrome=false`.
+The server then draws only the page into the whole remote desktop, sends every tab's state as it changes (`NOW_BROWSER_TAB_STATE_MSG` with the fields that changed, `NOW_BROWSER_TAB_CLOSED_MSG`), and acts on the client's tab commands: navigate, new tab, activate, close, back, forward, reload, stop and print.
+Ctrl+L then reaches the page, as the client keeps the browser's shortcuts for its own chrome.
+A client that does not open the channel, that does not ask for the capability, or whose channel closes keeps the chrome the server draws, so mstsc and other RDP clients work as before.
+The bottom bar (downloads, saves, printing, passkey offers, the file panel, and prompts for clients that do not take them) stays in the remote desktop either way.
+The tab strip and toolbar come from the `devolutions-browser-chrome` crate in `browser/chrome`, which the server and Devolutions Browser share, so both draw the same chrome.
+
 ## Public websites
 
 Use `--url https://devolutions.net/` to browse the public site through the RDP client.
