@@ -556,6 +556,40 @@ fn idle_timeout_closes_connection() {
     assert_eq!(event, Event::ConnectionClosed);
 }
 
+/// A peer that goes away without a word, as one whose socket closed does, is noticed by its silence alone.
+///
+/// The configured 65 seconds does not apply: both sides settled on MS-RDPEUDP2, where the peer has to be heard from
+/// every 16 seconds. The client last heard from the server when the SYN+ACK arrived, at 50 ms.
+// oracle: spec MS-RDPEUDP2 §3.1.1.3 (an endpoint that receives no keepalive for 16 seconds terminates the connection)
+#[test]
+fn an_rdpeudp2_connection_closes_after_16_seconds_without_a_datagram() {
+    let (mut client, _server, t) = establish_pair();
+
+    client.handle_timeout(later(t, 16_049));
+    assert!(!client.is_closed(), "closed before 16 seconds of silence");
+
+    client.handle_timeout(later(t, 16_050));
+    assert!(client.is_closed(), "still open after 16 seconds of silence");
+    assert_eq!(client.poll_event(), Some(Event::ConnectionClosed));
+}
+
+/// The 16 seconds of MS-RDPEUDP2 do not reach a connection that settled on the MS-RDPEUDP framing, which allows 65.
+// oracle: spec MS-RDPEUDP §3.1.1.9 (the sender terminates the connection after 65 seconds without a datagram)
+#[test]
+fn an_rdpeudp_version_2_connection_waits_65_seconds_without_a_datagram() {
+    let mut client_config = default_config(100);
+    client_config.offer_version = UdpVersion::V2;
+    client_config.cookie_hash = None;
+    let (mut client, _server, t) = handshake(client_config, 200);
+    assert!(client.is_established());
+
+    client.handle_timeout(later(t, 16_050));
+    assert!(!client.is_closed(), "closed after the MS-RDPEUDP2 interval");
+
+    client.handle_timeout(later(t, 65_050));
+    assert!(client.is_closed(), "still open after 65 seconds of silence");
+}
+
 #[test]
 fn keep_alive_fires() {
     let (mut client, _server, t) = establish_pair();

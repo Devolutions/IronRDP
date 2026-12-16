@@ -857,19 +857,26 @@ proptest! {
         prop_assert_eq!(verified, baseline);
     }
 
-    // oracle: scaffold (untrusted multi-line XML, .rdp, and CMS signedAttrs inputs return structured errors without panicking; these parsers are not wired into cargo-fuzz)
+    // oracle: mutant `read_der_tlv` slicing a declared length past the end of its input; the `.rdp` signature
+    // check panicking on a line without `:`; the XML tag scanner panicking on an unclosed tag (these parsers have no
+    // fuzz target)
     #[test]
     fn parsers_never_panic_on_arbitrary_malformed_inputs(
         raw in "[\\s\\S]{0,512}",
+        // Arbitrary characters almost never include `<`, so the XML parsers would find no tag to scan; this alphabet
+        // reaches their tag scanner.
+        markup in "[<>/=\"' \\t\\r\\na-zA-Z0-9!?&#;:\\[\\]-]{0,512}",
         raw_bytes in prop::collection::vec(any::<u8>(), 0..256),
     ) {
         let root_der = digicert_root_g2_der();
         let anchors = [root_der.as_slice()];
         let valid_time = Duration::from_secs(1_793_047_200);
 
-        let _ = parse_avd_feed_discovery_xml(&raw);
-        let _ = parse_avd_workspace_feed_xml(&raw);
-        let _ = verify_rdp_signature_at(valid_time, &raw, &anchors);
+        for text in [&raw, &markup] {
+            let _ = parse_avd_feed_discovery_xml(text);
+            let _ = parse_avd_workspace_feed_xml(text);
+            let _ = verify_rdp_signature_at(valid_time, text, &anchors);
+        }
         let _ = verify_signed_attrs_for_test(&raw_bytes, &[0u8; 32]);
     }
 }
