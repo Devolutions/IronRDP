@@ -1124,10 +1124,14 @@ test("reusable review keeps inherited secrets inside the trusted workflow", () =
 
   assert.match(caller, /uses: \.\/\.github\/workflows\/review-pipeline\.yml/);
   assert.match(caller, /secrets: inherit/);
-  for (const name of ["specialists", "general"]) {
-    const job = workflowJob(reviewWorkflow, name);
+  for (const job of [
+    workflowJob(readWorkflow(), "classifier"),
+    workflowJob(reviewWorkflow, "specialists"),
+    workflowJob(reviewWorkflow, "general"),
+  ]) {
+    assert.match(job, /^\s*base-url: https:\/\/openrouter\.ai\/api\/v1\s*$/m);
     assert.match(job, /environment: llm-providers/);
-    assert.match(job, /api-key: \$\{\{ secrets\.HELMCODE_GLM_API_KEY \}\}/);
+    assert.match(job, /api-key: \$\{\{ secrets\.OPENROUTER_API_KEY \}\}/);
   }
   assert.match(reviewWorkflow, /WORKFLOW_SHA: \$\{\{ github\.workflow_sha \}\}/);
   assert.match(reviewWorkflow,
@@ -1170,13 +1174,8 @@ test("automatic review requires exact-head CI and only reruns after a later push
     /ok: classificationCheck && ciGreen && nextReviewEligible && policyEligible/);
   assert.match(reviewPipeline, /review-gate\.outputs\.eligible == 'true'/);
   assert.match(reviewPipeline, /needs\.resolve-pr\.outputs\.force == 'true'/);
-  const resolvePrJob = workflowJob(workflow, "resolve-pr");
-  assert.match(resolvePrJob, /"classifier-lane", result\.prNumber \? \(Number\(result\.prNumber\) % 4\) \+ 1 : ""/);
-  assert.match(resolvePrJob, /"reviewer-pipeline-lane", result\.prNumber \? \(Number\(result\.prNumber\) % 7\) \+ 1 : ""/);
-  assert.match(resolvePrJob, /reviewer-pipeline-lane: \$\{\{ steps\.resolve\.outputs\.reviewer-pipeline-lane \}\}/);
-  assert.match(reviewPipeline, /group: llm-reviewer-pipeline-\$\{\{ needs\.resolve-pr\.outputs\.reviewer-pipeline-lane \}\}/);
-  assert.doesNotMatch(reviewPipeline, /fromJSON\(needs\.resolve-pr\.outputs\.pr-number\) %/);
-  assert.doesNotMatch(reviewPipeline, /group: llm-reviewer-pipeline\n/);
+  assert.doesNotMatch(classifier, /concurrency:/);
+  assert.doesNotMatch(reviewPipeline, /concurrency:/);
   assert.match(reviewGate, /required-reviewers: \$\{\{ steps\.gate\.outputs\.required-reviewers \}\}/);
   assert.match(reviewPipeline, /required-reviewers: \$\{\{ needs\.review-gate\.outputs\.required-reviewers \}\}/);
   assert.match(reviewPipeline, /actions: read/);
@@ -1737,7 +1736,9 @@ test("review skills own methodology while stage prompts own pipeline contracts",
 
   for (const agent of ["classifier", ...REVIEWER_ORDER, "general-reviewer"]) {
     const config = JSON.parse(fs.readFileSync(path.join(__dirname, "agents", `${agent}.json`), "utf8"));
-    assert.equal(config.model, "glm5.3");
+    const flash = ["classifier", "rust-style", "code-compressor"].includes(agent);
+    const flagship = agent === "skeptical" ? "deepseek/deepseek-v4-pro-0813" : "z-ai/glm-5.4";
+    assert.equal(config.model, flash ? "z-ai/glm-5.3-flash" : flagship, agent);
     assert.equal(config.max_tool_calls > 0, true);
     if (REVIEWER_ORDER.includes(agent)) {
       assert.equal(config.id, agent);
@@ -7416,11 +7417,10 @@ test("maximum review payloads traverse workflow-controlled files and artifacts",
   assert.equal((action.match(/^  structured-output-file:/gm) || []).length, 1);
 });
 
-test("specialist concurrency is a provider allocation, not a reviewer cap", () => {
+test("all selected specialists can run in parallel", () => {
   const specialists = workflowJob(readReviewWorkflow(), "specialists");
   assert.match(specialists, /matrix:\n\s+reviewer: \$\{\{ fromJSON\(inputs\.specialist-reviewers\) \}\}/);
-  // Three at a time is what the provider allocation affords, not the number of reviewers allowed.
-  assert.match(specialists, /max-parallel: 3/);
+  assert.doesNotMatch(specialists, /max-parallel:/);
   assert.doesNotMatch(specialists, /reviewer: \[/);
 });
 

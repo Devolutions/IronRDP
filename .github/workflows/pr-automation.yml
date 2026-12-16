@@ -73,8 +73,6 @@ jobs:
       review-requested: ${{ steps.resolve.outputs.review-requested }}
       classification-requested: ${{ steps.resolve.outputs.classification-requested }}
       review-route: ${{ steps.resolve.outputs.review-route }}
-      classifier-lane: ${{ steps.resolve.outputs.classifier-lane }}
-      reviewer-pipeline-lane: ${{ steps.resolve.outputs.reviewer-pipeline-lane }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -109,8 +107,6 @@ jobs:
             core.setOutput("review-requested", result.reviewRequested === true);
             core.setOutput("classification-requested", result.classificationRequested === true);
             core.setOutput("review-route", result.reviewRoute === true);
-            core.setOutput("classifier-lane", result.prNumber ? (Number(result.prNumber) % 4) + 1 : "");
-            core.setOutput("reviewer-pipeline-lane", result.prNumber ? (Number(result.prNumber) % 7) + 1 : "");
             core.info(JSON.stringify({ event: "pr-automation.resolve-pr", decision: result }));
             if (result.prNumber) {
               const prUrl = `${process.env.PULL_REQUEST_URL_BASE}/${result.prNumber}`;
@@ -456,10 +452,6 @@ jobs:
       needs.fork-rate-limit.outputs.allowed == 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    concurrency:
-      group: llm-classifier-${{ needs.resolve-pr.outputs.classifier-lane }}
-      cancel-in-progress: false
-      queue: max
     permissions:
       pull-requests: read
     environment: llm-providers
@@ -537,8 +529,8 @@ jobs:
         continue-on-error: true
         uses: ./.github/actions/openai-agent
         with:
-          api-key: ${{ secrets.HELMCODE_GLM_API_KEY }}
-          base-url: https://api.helmcode.com/v1
+          api-key: ${{ secrets.OPENROUTER_API_KEY }}
+          base-url: https://openrouter.ai/api/v1
           config-file: .github/pr-automation/agents/classifier.json
           normalizer: .github/pr-automation/output-normalizer.js#normalizeClassifier
 
@@ -845,10 +837,6 @@ jobs:
       (needs.resolve-pr.outputs.force == 'true' ||
       (needs.fork-rate-limit.result == 'success' &&
       needs.fork-rate-limit.outputs.allowed == 'true'))
-    concurrency:
-      group: llm-reviewer-pipeline-${{ needs.resolve-pr.outputs.reviewer-pipeline-lane }}
-      cancel-in-progress: false
-      queue: max
     permissions:
       actions: read
       checks: read

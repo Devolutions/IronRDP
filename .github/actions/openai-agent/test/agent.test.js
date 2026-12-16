@@ -479,6 +479,8 @@ test("runtime continues to assemble indexed interleaved tool fragments before ex
           index: 0,
           delta: {
             reasoning_content: "inspect",
+            reasoning: "check ",
+            reasoning_details: [{ type: "reasoning.text", text: "check " }],
             tool_calls: [{
               index: 1,
               id: "second",
@@ -494,6 +496,17 @@ test("runtime continues to assemble indexed interleaved tool fragments before ex
         choices: [{
           index: 0,
           delta: {
+            reasoning: "files",
+            reasoning_details: [
+              { type: "reasoning.text", text: "files" },
+              { type: "reasoning.text", signature: "signed" },
+              { type: "reasoning.text", text: "next" },
+              { type: "reasoning.summary", index: 0, summary: "a" },
+              { type: "reasoning.summary", index: 0, summary: "b" },
+              { type: "reasoning.summary", index: 1, summary: "c" },
+              { type: "reasoning.encrypted", data: "one" },
+              { type: "reasoning.encrypted", data: "two" },
+            ],
             tool_calls: [
               {
                 index: 0,
@@ -539,6 +552,15 @@ test("runtime continues to assemble indexed interleaved tool fragments before ex
   assert.equal(requests[1].messages.at(-2).tool_call_id, "first");
   assert.equal(requests[1].messages.at(-1).tool_call_id, "second");
   assert.equal(requests[1].messages.at(-3).reasoning_content, "inspect");
+  assert.equal(requests[1].messages.at(-3).reasoning, "check files");
+  assert.deepEqual(requests[1].messages.at(-3).reasoning_details, [
+    { type: "reasoning.text", text: "check files", signature: "signed" },
+    { type: "reasoning.text", text: "next" },
+    { type: "reasoning.summary", index: 0, summary: "ab" },
+    { type: "reasoning.summary", index: 1, summary: "c" },
+    { type: "reasoning.encrypted", data: "one" },
+    { type: "reasoning.encrypted", data: "two" },
+  ]);
 });
 
 test("runtime replaces repeated indexed tool identity snapshots and appends arguments", async () => {
@@ -767,8 +789,19 @@ test("runtime rejects final indexed tool calls with an absent or empty ID or non
   }
 });
 
-test("runtime rejects non-string indexed tool identity snapshots as malformed streams", async () => {
+test("runtime rejects invalid tool identities and reasoning deltas as malformed streams", async () => {
+  const validCall = {
+    index: 0, id: "call-1", type: "function",
+    function: { name: "read_file", arguments: '{"path":"a"}' },
+  };
   const cases = [
+    { name: "reasoning", delta: { reasoning: 1 } },
+    { name: "details", delta: { reasoning_details: "x" } },
+    { name: "null block", delta: { reasoning_details: [null] } },
+    { name: "string block", delta: { reasoning_details: ["x"] } },
+    { name: "array block", delta: { reasoning_details: [[]] } },
+    { name: "text", delta: { reasoning_details: [{ type: "reasoning.text", text: 1 }] } },
+    { name: "summary", delta: { reasoning_details: [{ type: "reasoning.summary", summary: 1 }] } },
     {
       name: "ID",
       toolCall: { index: 0, id: 1, type: "function", function: { name: "read_file", arguments: "{}" } },
@@ -792,7 +825,7 @@ test("runtime rejects non-string indexed tool identity snapshots as malformed st
           fragments: [{
             choices: [{
               index: 0,
-              delta: { tool_calls: [streamCase.toolCall] },
+              delta: { ...streamCase.delta, tool_calls: [streamCase.toolCall ?? validCall] },
               finish_reason: "tool_calls",
             }],
           }],
@@ -816,6 +849,25 @@ test("runtime rejects non-string indexed tool identity snapshots as malformed st
     assert.equal(executions, 0, streamCase.name);
     assert.equal(metrics.snapshot().streamStructuralViolation, "delta-value-invalid", streamCase.name);
   }
+});
+
+test("reasoning text and structured blocks share the streamed model data budget", async () => {
+  const text = "x".repeat(MAX_STREAMED_MODEL_DATA_BYTES / 2);
+  const delta = { reasoning: text, reasoning_details: [{ type: "reasoning.text", text }] };
+  await assert.rejects(
+    runAgent({
+      client: clientFrom([completionStream(null, {
+        fragments: [{ choices: [{ index: 0, delta, finish_reason: "stop" }] }],
+      })]),
+      config: baseConfig,
+      methodologies: [],
+      prompt: "p",
+      sandbox,
+      schema,
+    }),
+    (error) => error.reason === "streamed model data exceeded the byte limit" &&
+      error.category === "limit",
+  );
 });
 
 test("runtime counts repeated indexed tool identity snapshots against streamed model data", async () => {

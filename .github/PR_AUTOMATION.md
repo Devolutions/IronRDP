@@ -37,15 +37,18 @@ A fresh run still respects the [review policy](#classification-and-review-policy
 
 ## Review pipeline
 
-Classification and review use [Helmcode's OpenAI-compatible endpoint](https://api.helmcode.com/v1).
-The classifier and all reviewers use `glm5.3`.
+Classification and review use [OpenRouter's OpenAI-compatible endpoint](https://openrouter.ai/api/v1).
+OpenRouter enforces the provider allowlist assigned to the workflow key.
+The classifier, Rust style reviewer, and code compressor use `z-ai/glm-5.3-flash`.
+The skeptical reviewer uses `deepseek/deepseek-v4-pro-0813` to examine the diff independently of the GLM reviewers.
+The general reviewer and remaining specialists use `z-ai/glm-5.4`.
 
 The pipeline performs these stages:
 
 1. Prepare a SHA-bound changed-file manifest, diff, pull request context, and read-only head tree.
 2. Classify risk, scope, legitimacy, overlap with another pull request, and protocol relevance.
 3. Apply workflow-controlled routing rules and persist the canonical review plan in the `AI classification` check.
-4. Run selected specialists as parallel matrix jobs, at most three at once.
+4. Run selected specialists as parallel matrix jobs.
 5. Validate each specialist result, then aggregate the results in the canonical order `protocol`, `skeptical`, `intent-drift`, `intent-review`, `test`, `dependency`, `code-compressor`, `rust-style`.
 6. Run the general reviewer as an independent reviewer and verifier.
 7. Validate its candidate dispositions, findings, locations, and provenance.
@@ -53,7 +56,7 @@ The pipeline performs these stages:
 9. Resolve validated state and publish through the serialized writer.
 
 `.github/workflows/review-pipeline.yml` is reusable and `workflow_call` is its only trigger.
-The caller owns the concurrency lane, reviewer selection, and publication.
+The caller owns reviewer selection and publication.
 The pipeline owns evidence, specialists, aggregation, the general review, and validation.
 
 `required-reviewers` names the specialists that must succeed, and the caller is authoritative.
@@ -83,7 +86,6 @@ A renamed file matches the governed-path, intent-file, test-path, and manifest r
 `contract-review` joins with the first `CONTRACT*.md`, as one agent configuration, one prompt, and one path rule.
 Each specialist loads its skill and the skills it invokes as methodology from the trusted workflow checkout, so a test fails when a configured file is missing.
 Model output cannot select parallelism.
-Three simultaneous reviewer requests is a provider allocation, not a reviewer cap: a larger selection runs in further batches, in canonical order.
 
 Specialists use one bounded candidate schema.
 Each candidate binds to the expected head SHA, a configured reviewer ID, a changed path, an optional added-line range, a severity, a question flag, and a unique finding ID.
@@ -327,9 +329,6 @@ The final writer rechecks the current head, current review policy, authoritative
 Model-execution jobs have read-only or empty permissions.
 The run summary links the pull request the run resolved.
 
-Four static classifier lanes allow at most four classifier jobs to invoke Helmcode at once.
-Seven static caller-job lanes lock each reusable review pipeline from evidence through its result.
-Each pipeline allows at most three specialist requests at once, for at most 25 model requests across the classifier and reviewer lanes.
 The general reviewer starts only after all specialists finish.
 
 Inline comments target only validated added lines.
@@ -354,7 +353,7 @@ If GitHub rejects review creation on a closed unmerged pull request, the lease c
 
 ## Configuration and upgrades
 
-Every Helmcode job declares:
+Every OpenRouter job declares:
 
 ```yaml
 environment: llm-providers
@@ -363,19 +362,15 @@ environment: llm-providers
 Every model invocation receives its credential through:
 
 ```yaml
-api-key: ${{ secrets.HELMCODE_GLM_API_KEY }}
+api-key: ${{ secrets.OPENROUTER_API_KEY }}
 ```
 
-The environment must contain the secret named exactly `HELMCODE_GLM_API_KEY`.
+The environment must contain the secret named exactly `OPENROUTER_API_KEY`.
 Do not add a second provider secret or expose this key through prompts, files, outputs, logs, summaries, fixtures, diagnostics, or unrelated child processes.
 
 Agent configuration lives in `.github/pr-automation/agents` on the base branch.
 Configuration fixes model selection, prompts, schemas, methodologies, filesystem capabilities, and execution limits.
-Models cannot alter these values or the Helmcode endpoint.
-
-When Helmcode exposes GLM-5.3-Flash, consider trialing it for classification first.
-If GLM-5.3 reviewer costs become too high and the trial performs well, consider migrating the reviewers too.
-Keep classification in its own job so the static classifier lanes continue to bound Helmcode concurrency.
+Models cannot alter these values or the OpenRouter endpoint.
 
 ## Label setup
 
