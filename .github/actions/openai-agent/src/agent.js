@@ -675,12 +675,7 @@ async function runAgent({
       request.tool_choice = "auto";
       request.parallel_tool_calls = false;
     } else if (schema.type === "object") {
-      // Strict schema output is a per-model, per-schema provider capability, not a property of the
-      // OpenAI-compatible protocol: the endpoint this action is configured against documents it in
-      // `components.schemas.ResponseFormat` of https://helmcode.com/openapi.json, which as of this
-      // writing claims it only for `qwen3.6` and `gemma4`, and says nothing about the models the
-      // review pipeline configures. Selecting it is therefore left to configuration, and a schema
-      // must also be expressible in the provider's strict subset before a profile turns it on.
+      // Enable strict output only for models that support the configured schema.
       request.response_format = config.output_format === "json_schema"
         ? {
           type: "json_schema",
@@ -750,7 +745,9 @@ async function consumeCompletionStream(stream, stage, state, metrics) {
     });
   }
   const content = [];
+  const reasoningContent = [];
   const reasoning = [];
+  const reasoningDetails = [];
   const toolCalls = new Map();
   let contentBytes = 0;
   let modelDataBytes = 0;
@@ -821,7 +818,21 @@ async function consumeCompletionStream(stream, stage, state, metrics) {
           throw malformedStream(state, metrics, "role-invalid");
         }
         append(delta.content, content, true);
-        append(delta.reasoning_content, reasoning);
+        append(delta.reasoning_content, reasoningContent);
+        append(delta.reasoning, reasoning);
+        if (delta.reasoning_details != null) {
+          if (!Array.isArray(delta.reasoning_details)) {
+            throw malformedStream(state, metrics, "delta-value-invalid");
+          }
+          // Retain signed blocks verbatim and in order for the next tool turn.
+          for (const detail of delta.reasoning_details) {
+            if (!detail || typeof detail !== "object" || Array.isArray(detail)) {
+              throw malformedStream(state, metrics, "delta-value-invalid");
+            }
+            countModelBytes(JSON.stringify(detail));
+            reasoningDetails.push(detail);
+          }
+        }
         if (delta.tool_calls !== undefined) {
           if (!Array.isArray(delta.tool_calls)) {
             throw malformedStream(state, metrics, "tool-calls-invalid");
@@ -908,7 +919,9 @@ async function consumeCompletionStream(stream, stage, state, metrics) {
   const message = {
     role: "assistant",
     content: content.length === 0 ? null : content.join(""),
-    ...(reasoning.length === 0 ? {} : { reasoning_content: reasoning.join("") }),
+    ...(reasoningContent.length === 0 ? {} : { reasoning_content: reasoningContent.join("") }),
+    ...(reasoning.length === 0 ? {} : { reasoning: reasoning.join("") }),
+    ...(reasoningDetails.length === 0 ? {} : { reasoning_details: reasoningDetails }),
     ...(calls.length === 0 ? {} : { tool_calls: calls }),
   };
   return {
@@ -942,6 +955,11 @@ async function consumeCompletionStream(stream, stage, state, metrics) {
   function streamString(fragment, isContent = false) {
     if (fragment === undefined || fragment === null) return;
     if (typeof fragment !== "string") throw malformedStream(state, metrics, "delta-value-invalid");
+    countModelBytes(fragment, isContent);
+    return fragment;
+  }
+
+  function countModelBytes(fragment, isContent = false) {
     const bytes = Buffer.byteLength(fragment, "utf8");
     modelDataBytes += bytes;
     if (!Number.isSafeInteger(modelDataBytes) ||
@@ -958,7 +976,6 @@ async function consumeCompletionStream(stream, stage, state, metrics) {
         });
       }
     }
-    return fragment;
   }
 }
 
@@ -1038,6 +1055,8 @@ function firstMessage(response) {
     ...(message.reasoning_content === undefined
       ? {}
       : { reasoning_content: message.reasoning_content }),
+    ...(message.reasoning === undefined ? {} : { reasoning: message.reasoning }),
+    ...(message.reasoning_details === undefined ? {} : { reasoning_details: message.reasoning_details }),
     ...(message.tool_calls === undefined ? {} : { tool_calls: message.tool_calls }),
   };
 }

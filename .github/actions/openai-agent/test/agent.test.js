@@ -479,6 +479,8 @@ test("runtime continues to assemble indexed interleaved tool fragments before ex
           index: 0,
           delta: {
             reasoning_content: "inspect",
+            reasoning: "check ",
+            reasoning_details: [{ type: "reasoning.text", text: "check " }],
             tool_calls: [{
               index: 1,
               id: "second",
@@ -494,6 +496,8 @@ test("runtime continues to assemble indexed interleaved tool fragments before ex
         choices: [{
           index: 0,
           delta: {
+            reasoning: "files",
+            reasoning_details: [{ type: "reasoning.text", text: "files", signature: "signed" }],
             tool_calls: [
               {
                 index: 0,
@@ -539,6 +543,11 @@ test("runtime continues to assemble indexed interleaved tool fragments before ex
   assert.equal(requests[1].messages.at(-2).tool_call_id, "first");
   assert.equal(requests[1].messages.at(-1).tool_call_id, "second");
   assert.equal(requests[1].messages.at(-3).reasoning_content, "inspect");
+  assert.equal(requests[1].messages.at(-3).reasoning, "check files");
+  assert.deepEqual(requests[1].messages.at(-3).reasoning_details, [
+    { type: "reasoning.text", text: "check " },
+    { type: "reasoning.text", text: "files", signature: "signed" },
+  ]);
 });
 
 test("runtime replaces repeated indexed tool identity snapshots and appends arguments", async () => {
@@ -816,6 +825,25 @@ test("runtime rejects non-string indexed tool identity snapshots as malformed st
     assert.equal(executions, 0, streamCase.name);
     assert.equal(metrics.snapshot().streamStructuralViolation, "delta-value-invalid", streamCase.name);
   }
+});
+
+test("reasoning text and structured blocks share the streamed model data budget", async () => {
+  const text = "x".repeat(MAX_STREAMED_MODEL_DATA_BYTES / 2);
+  const delta = { reasoning: text, reasoning_details: [{ type: "reasoning.text", text }] };
+  await assert.rejects(
+    runAgent({
+      client: clientFrom([completionStream(null, {
+        fragments: [{ choices: [{ index: 0, delta, finish_reason: "stop" }] }],
+      })]),
+      config: baseConfig,
+      methodologies: [],
+      prompt: "p",
+      sandbox,
+      schema,
+    }),
+    (error) => error.reason === "streamed model data exceeded the byte limit" &&
+      error.category === "limit",
+  );
 });
 
 test("runtime counts repeated indexed tool identity snapshots against streamed model data", async () => {
