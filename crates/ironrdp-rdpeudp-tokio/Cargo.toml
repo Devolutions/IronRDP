@@ -32,7 +32,7 @@ rustls-ring = ["tokio-rustls/ring"]
 # `webrtc-mdns` 0.17, which transitively depend on `nix` 0.26 and `socket2` 0.5
 # alongside the workspace's newer major versions until upstream `webrtc-rs`
 # updates its dependencies.
-ice = ["dep:webrtc-ice", "dep:webrtc-util"]
+ice = ["dep:webrtc-ice", "dep:webrtc-util", "dep:rand"]
 
 [dependencies]
 ironrdp-async = { path = "../ironrdp-async", version = "0.13.0" } # public
@@ -52,6 +52,8 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["loggin
 tracing = { version = "0.1", features = ["log"] }
 webrtc-ice = { version = "0.17.2", optional = true }
 webrtc-util = { version = "0.17.1", default-features = false, features = ["conn"], optional = true }
+# Not used directly: `turn` 0.17, under `webrtc-ice`, needs `rand` 0.9.1 (`distr::Alphabetic`) but asks for 0.9.
+rand = { version = "0.9.1", default-features = false, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true

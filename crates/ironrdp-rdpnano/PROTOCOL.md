@@ -391,6 +391,7 @@ Once the RDP connection runs over its main transport, the side transport (ICE, t
 | 12 | `length` | UTF-8 JSON, not NUL-terminated |
 
 The receiver rejects a PDU shorter than 13 bytes, with another version, or shorter than `length + 12`.
+This crate also refuses a `length` of 0, on both sides: such a PDU carries no message, and a 12-byte one is refused by the receiver.
 ICE message types are 0, the [session description](#ice-session-description), 1 and 2 (relay cloning information and control, used with `TurnCloningMode`).
 An epoch equal to the current one or the next is accepted, and a repeated description is ignored.
 SMILES sideband operations (`0xF` source, when `UseSidebandSmilesOperations` is on) carry JSON with `id` and `mode`; the rest of their content was not recovered.

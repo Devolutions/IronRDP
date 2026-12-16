@@ -3629,6 +3629,7 @@ dependencies = [
  "ironrdp-rdpeudp",
  "ironrdp-tls",
  "proptest",
+ "rand 0.9.5",
  "rcgen",
  "rstest",
  "sha2 0.10.9",

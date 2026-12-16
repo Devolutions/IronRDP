@@ -23,9 +23,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
-#[cfg(windows)]
-use tracing::warn;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use url::Url;
 use zeroize::Zeroizing;
 

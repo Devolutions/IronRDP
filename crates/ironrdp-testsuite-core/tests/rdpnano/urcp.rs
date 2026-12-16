@@ -327,6 +327,25 @@ fn ice_info_pdu_round_trips() {
     assert_eq!(pdu.sideband_type.source(), SidebandSource::Ice);
 }
 
+// oracle: mutant an empty sideband message decoded from a 13-byte PDU, which encodes to 12 bytes that do not decode
+#[test]
+fn ice_info_pdu_without_a_message_is_refused() {
+    let bytes = [
+        0x15, 0x00, 0x00, 0x00, // type 21, reserved
+        0x00, 0x01, 0x00, 0x00, // sideband type
+        0x01, 0x00, // version
+        0x00, 0x00, // length
+        0x00, // trailing byte
+    ];
+    let pdu = IceInfoPdu {
+        sideband_type: SidebandType::new(SidebandSource::Ice, ICE_MESSAGE_SESSION_DESCRIPTION, 1),
+        data: Vec::new(),
+    };
+
+    assert!(decode::<IceInfoPdu>(&bytes).is_err());
+    assert!(encode_vec(&pdu).is_err());
+}
+
 // oracle: reference Windows App 2.0.1747.0 client as recorded in crates/ironrdp-rdpnano/PROTOCOL.md §Side transport signaling
 #[rstest]
 #[case::smiles(0x0000_00F3, SidebandSource::Smiles, 3)]

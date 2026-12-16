@@ -86,7 +86,7 @@ impl SidebandType {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IceInfoPdu {
     pub sideband_type: SidebandType,
-    /// UTF-8 JSON, without a terminating NUL; at most 65535 bytes.
+    /// UTF-8 JSON, without a terminating NUL; 1 to 65535 bytes.
     pub data: Vec<u8>,
 }
 
@@ -97,6 +97,9 @@ impl IceInfoPdu {
 impl Encode for IceInfoPdu {
     fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         ensure_size!(in: dst, size: self.size());
+        if self.data.is_empty() {
+            return Err(invalid_field_err!("length", "empty sideband message", in: dst));
+        }
         dst.write_u16(PDU_TYPE_ICE_INFO);
         dst.write_u16(0);
         dst.write_u32(self.sideband_type.0);
@@ -117,8 +120,7 @@ impl Encode for IceInfoPdu {
 
 impl<'de> Decode<'de> for IceInfoPdu {
     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
-        // The receiver rejects a PDU shorter than 13 bytes.
-        ensure_size!(in: src, size: Self::FIXED_SIZE + 1);
+        ensure_size!(in: src, size: Self::FIXED_SIZE);
         if src.read_u16() != PDU_TYPE_ICE_INFO {
             return Err(invalid_field_err!("type", "not an ICE info PDU", in: src));
         }
@@ -128,6 +130,11 @@ impl<'de> Decode<'de> for IceInfoPdu {
             return Err(invalid_field_err!("version", "unsupported version", in: src));
         }
         let length = usize::from(src.read_u16());
+        // The receiver rejects a PDU shorter than 13 bytes, so a message without JSON is never sent alone; this crate
+        // refuses it rather than accept trailing bytes it would drop.
+        if length == 0 {
+            return Err(invalid_field_err!("length", "empty sideband message", in: src));
+        }
         ensure_size!(in: src, size: length);
         Ok(Self {
             sideband_type,
