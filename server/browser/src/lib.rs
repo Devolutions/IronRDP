@@ -14,6 +14,7 @@ pub mod model;
 pub mod origin;
 pub mod platform;
 pub mod print;
+pub mod prompt;
 pub mod save;
 pub mod upload;
 
@@ -39,6 +40,8 @@ mod patched_runtime;
 mod pointer;
 #[cfg(feature = "runtime")]
 mod private_clipboard;
+#[cfg(feature = "runtime")]
+mod prompt_channel;
 #[cfg(feature = "runtime")]
 mod pump;
 #[cfg(feature = "runtime")]

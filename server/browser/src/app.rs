@@ -27,6 +27,8 @@ use crate::model::{Action, ChromeHover, Model, PasskeyChoice, PrinterChoice};
 use crate::origin::{AllowedOrigin, OriginPolicy};
 use crate::print::runtime::Printers;
 use crate::private_clipboard::PrivateClipboard;
+use crate::prompt::Request;
+use crate::prompt_channel::{Outcome as PromptOutcome, PromptChannel};
 use crate::pump::Pump;
 use crate::remote_devices::{RemoteAuthenticator, RemoteMedia};
 use crate::save::Saves;
@@ -196,6 +198,11 @@ struct Args {
     /// off.
     #[arg(long, env = "IRONRDP_BROWSER_WEBAUTHN", value_parser = BoolishValueParser::new(), default_value_t = true, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = ArgAction::Set)]
     webauthn: bool,
+    /// Hand the questions pages ask, such as JavaScript dialogs and permission requests, to clients that draw them
+    /// themselves over the NOW-BROWSER channel. On by default; `--client-prompts=false` keeps them in the remote
+    /// desktop's bottom bar for every client.
+    #[arg(long, env = "IRONRDP_BROWSER_CLIENT_PROMPTS", value_parser = BoolishValueParser::new(), default_value_t = true, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = ArgAction::Set)]
+    client_prompts: bool,
     /// Feed a synthetic camera, microphone and authenticator in place of the client's devices.
     #[cfg(feature = "device-simulator")]
     #[arg(long, env = "IRONRDP_BROWSER_SIMULATE_DEVICES", value_parser = BoolishValueParser::new())]
@@ -503,6 +510,7 @@ pub(crate) fn run(main_args: &cef::MainArgs, sandbox_info: *mut u8) -> anyhow::R
     });
     let (cursors, cursor_receiver) = watch::channel(CursorShape::Default);
     let (location, location_receiver) = LocationInput::new(location_policy.is_enabled());
+    let prompt_channel = PromptChannel::new(args.client_prompts, Arc::clone(&pump));
     let (session_view_tx, session_view_rx) = watch::channel(SessionViewConfig::default());
     let (sender, commands) = mpsc::sync_channel(256);
     let clipboard = BrowserClipboard {
@@ -547,6 +555,7 @@ pub(crate) fn run(main_args: &cef::MainArgs, sandbox_info: *mut u8) -> anyhow::R
             location,
             session_view: session_view_tx,
             webauthn: devices.webauthn.clone(),
+            prompts: prompt_channel.clone(),
         },
     );
     let mut input = input::Input::default();
@@ -560,6 +569,10 @@ pub(crate) fn run(main_args: &cef::MainArgs, sandbox_info: *mut u8) -> anyhow::R
         commands,
         clipboard,
         webauthn: devices.webauthn.clone(),
+        prompts: Prompts {
+            channel: prompt_channel,
+            pending: Vec::new(),
+        },
         uploads: uploads.clone(),
         saves,
         printing: Printing {
@@ -688,6 +701,7 @@ struct Channels<'a> {
     commands: mpsc::Receiver<rdp::Command>,
     clipboard: BrowserClipboard,
     webauthn: WebAuthnInput,
+    prompts: Prompts,
     uploads: Uploads,
     saves: native::SaveDownloads,
     printing: Printing,
@@ -698,6 +712,78 @@ struct Client<'a> {
     webauthn: &'a WebAuthnInput,
     choosers: &'a mut FileChoosers,
     printing: &'a mut Printing,
+    prompts: &'a mut Prompts,
+}
+
+/// The questions pages asked that await the user's answer.
+struct Prompts {
+    channel: PromptChannel,
+    /// Each open question, oldest first, and whether the client holds it.
+    pending: Vec<(Request, bool)>,
+}
+
+impl Prompts {
+    /// Puts `request` to the client, or else keeps it for the bottom bar.
+    fn ask(&mut self, request: Request) {
+        let client = self.channel.offer(&request);
+        if !client {
+            tracing::info!(id = request.id, "Prompt shown in the bottom bar");
+        }
+        self.pending.push((request, client));
+    }
+
+    /// Forgets question `id`, and takes it back from the client for `reason`.
+    fn forget(&mut self, id: u64, reason: now_browser_pdu::NowBrowserCancelReason) {
+        if let Some(index) = self.pending.iter().position(|(request, _)| request.id == id) {
+            let (_, client) = self.pending.remove(index);
+            if client {
+                self.channel.withdraw(id, reason);
+            }
+        }
+    }
+
+    /// Closes the questions of tab `tab` unanswered, as the user is leaving its page.
+    fn close_tab(&mut self, engine: &native::Engine, tab: i32) {
+        let ids: Vec<u64> = self
+            .pending
+            .iter()
+            .filter(|(request, _)| request.tab == tab)
+            .map(|(request, _)| request.id)
+            .collect();
+        for id in ids {
+            tracing::info!(id, "Prompt closed by leaving its page");
+            engine.finish_prompt(id, &crate::prompt::Answer::Dismiss);
+            self.forget(id, now_browser_pdu::NowBrowserCancelReason::NAVIGATION);
+        }
+    }
+
+    /// Applies what the client did with its questions.
+    fn exchange(&mut self, engine: &native::Engine) {
+        for (id, outcome) in self.channel.take_outcomes() {
+            match outcome {
+                PromptOutcome::Answered(answer) => {
+                    if let Some(index) = self.pending.iter().position(|(request, _)| request.id == id) {
+                        self.pending.remove(index);
+                        engine.finish_prompt(id, &answer);
+                    }
+                }
+                PromptOutcome::Returned => {
+                    if let Some((_, client)) = self.pending.iter_mut().find(|(request, _)| request.id == id) {
+                        tracing::info!(id, "Prompt came back from the client to the bottom bar");
+                        *client = false;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The question the bottom bar shows: the oldest the client does not hold, of the active tab.
+    fn shown(&self, active: i32) -> Option<(u64, crate::prompt::PromptChoice)> {
+        self.pending
+            .iter()
+            .find(|(request, client)| !client && request.tab == active)
+            .map(|(request, _)| (request.id, request.choice()))
+    }
 }
 
 /// Printing pages on the client's printers.
@@ -942,6 +1028,7 @@ fn run_browser(
         commands,
         mut clipboard,
         webauthn,
+        mut prompts,
         uploads,
         saves,
         mut printing,
@@ -1047,6 +1134,7 @@ fn run_browser(
                         webauthn: &webauthn,
                         choosers: &mut choosers,
                         printing: &mut printing,
+                        prompts: &mut prompts,
                     },
                     action,
                 )?;
@@ -1143,6 +1231,16 @@ fn run_browser(
                 native::Event::Closed(tab) => {
                     popup_positions.remove(&tab);
                     tab_cursors.remove(&tab);
+                    let closed: Vec<u64> = prompts
+                        .pending
+                        .iter()
+                        .filter(|(request, _)| request.tab == tab)
+                        .map(|(request, _)| request.id)
+                        .collect();
+                    for id in closed {
+                        engine.forget_prompt(id);
+                        prompts.forget(id, now_browser_pdu::NowBrowserCancelReason::TAB_CLOSED);
+                    }
                     // A download or PDF outlives its tab, so the panel asking where it goes stays.
                     let saves = &choosers.saves.saves;
                     if let Some(chooser) = model.chooser().filter(|chooser| {
@@ -1162,6 +1260,14 @@ fn run_browser(
                     }
                 }
                 native::Event::FileChooser(request) => choosers.opened.push(request),
+                native::Event::Prompt(request) => {
+                    prompts.ask(request);
+                    dirty = true;
+                }
+                native::Event::PromptGone(id) => {
+                    prompts.forget(id, now_browser_pdu::NowBrowserCancelReason::NAVIGATION);
+                    dirty = true;
+                }
                 native::Event::PrinterPdf {
                     device,
                     title,
@@ -1229,6 +1335,8 @@ fn run_browser(
             .browser_id(model.active_id())
             .and_then(|browser| webauthn.passkey_offer(browser));
         dirty |= model.set_passkey_offer(offer.map(|offer| (offer.id, passkey_choice(&offer))))?;
+        prompts.exchange(engine);
+        dirty |= model.set_prompt(prompts.shown(model.active_id()))?;
         dirty |= update_choosers(model, engine, &mut choosers)?;
         if previous_content != model.content_dimensions() {
             resize_content(model, engine)?;
@@ -1577,8 +1685,18 @@ fn perform(
         webauthn,
         choosers,
         printing,
+        prompts,
     } = client;
     input.release_content(engine);
+    // Leaving a page closes the questions it asked, as a page blocked on a dialog cannot take them back itself.
+    if let Action::Navigate { tab: id, .. }
+    | Action::Back { id }
+    | Action::Forward { id }
+    | Action::Reload { id }
+    | Action::Stop { id } = &action
+    {
+        prompts.close_tab(engine, *id);
+    }
     match action {
         Action::PrintOn { tab, index } => {
             let printer = printing.offered.get(index).cloned();
@@ -1652,6 +1770,14 @@ fn perform(
             }
         }
         Action::DismissPasskeys { offer } => webauthn.dismiss(offer),
+        Action::AnswerPrompt { id, answer } => {
+            tracing::info!(id, ?answer, "Prompt answered in the bottom bar");
+            if let Some(index) = prompts.pending.iter().position(|(request, _)| request.id == id) {
+                prompts.pending.remove(index);
+                engine.finish_prompt(id, &answer);
+            }
+            model.set_prompt(prompts.shown(model.active_id()))?;
+        }
         Action::Copy { text } => clipboard.copy_text(text)?,
         Action::Paste => {
             if let Some(text) = clipboard.private.text()? {

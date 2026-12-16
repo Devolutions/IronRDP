@@ -31,6 +31,7 @@ use crate::frames::{Consumer, FrameStore};
 use crate::location::{LocationInput, SessionViewConfig, base_zoom_for_scale};
 use crate::pointer::Pointer;
 use crate::print::runtime::Printers;
+use crate::prompt_channel::PromptChannel;
 use crate::pump::Pump;
 use crate::sound::AudioOutput;
 use crate::upload::runtime::{Uploads, router};
@@ -156,6 +157,7 @@ struct Bridge {
     camera: CameraInput,
     location: LocationInput,
     webauthn: WebAuthnInput,
+    prompts: PromptChannel,
     /// Whether the current connection logged on and reached the browser; only the connection handler's copy uses it.
     session_started: bool,
     /// When the last logged-on client disconnected, or the server started; `None` while a client is logged on.
@@ -261,6 +263,7 @@ impl ConnectionHandler for Bridge {
         self.camera.disconnected();
         self.location.disconnected();
         self.webauthn.disconnected();
+        self.prompts.disconnected();
         let clipboard_failed = self.clipboard.as_ref().is_some_and(|clipboard| {
             if let Err(error) = clipboard.disconnected() {
                 tracing::error!(%error, "Clipboard cleanup failed");
@@ -575,6 +578,8 @@ pub struct Redirection {
     pub location: LocationInput,
     pub session_view: watch::Sender<SessionViewConfig>,
     pub webauthn: WebAuthnInput,
+    /// Hands the questions pages ask to clients that draw them.
+    pub prompts: PromptChannel,
 }
 
 /// Where the server listens, the certificate it presents, whom it lets log on, and when it stops on its own.
@@ -723,6 +728,7 @@ fn run(
         location,
         session_view,
         mut webauthn,
+        mut prompts,
     } = redirection;
     let Runtime {
         reactor,
@@ -761,6 +767,7 @@ fn run(
             camera: camera.clone(),
             location: location.clone(),
             webauthn: webauthn.clone(),
+            prompts: prompts.clone(),
             session_started: false,
             idle_since: Arc::clone(&idle_since),
             exit_on_disconnect: lifetime.exit_on_disconnect,
@@ -779,6 +786,7 @@ fn run(
             }))
             .with_gfx_factory(Some(egfx.factory()))
             .with_dynamic_channel_factory(Box::new(location))
+            .with_dynamic_channel_factory(Box::new(prompts.clone()))
             .with_rdpdr_factory(Some(crate::print::runtime::router(
                 router(downloads.factory(), uploads.clone()),
                 printers.clone(),
@@ -797,6 +805,7 @@ fn run(
         audio.set_sender(server.event_sender().clone());
         camera.set_sender(server.event_sender().clone());
         webauthn.set_sender(server.event_sender().clone());
+        prompts.set_sender(server.event_sender().clone());
         let handle = server.handle().clone();
         let disconnect = server.error_info_disconnect_handle();
         let signal_failed = Arc::clone(&failed);

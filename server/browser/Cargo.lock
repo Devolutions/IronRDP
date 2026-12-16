@@ -2003,7 +2003,7 @@ dependencies = [
  "async-trait",
  "ironrdp-async",
  "ironrdp-connector",
- "ironrdp-core",
+ "ironrdp-core 0.3.1",
  "ironrdp-pdu",
  "ironrdp-svc",
  "picky-asn1-der",
@@ -2020,7 +2020,7 @@ name = "ironrdp-ainput"
 version = "0.10.0"
 dependencies = [
  "bitflags 2.13.2",
- "ironrdp-core",
+ "ironrdp-core 0.3.1",
  "ironrdp-dvc",
  "num-derive",
  "num-traits",
@@ -2032,7 +2032,7 @@ version = "0.13.0"
 dependencies = [
  "bytes",
  "ironrdp-connector",
- "ironrdp-core",
+ "ironrdp-core 0.3.1",
  "ironrdp-pdu",
  "tracing",
  "web-time",
@@ -2051,7 +2051,7 @@ dependencies = [
  "ironrdp-client",
  "ironrdp-cliprdr",
  "ironrdp-cliprdr-format",
- "ironrdp-core",
+ "ironrdp-core 0.3.1",
  "ironrdp-displaycontrol",
  "ironrdp-dvc",
  "ironrdp-egfx",
@@ -2070,6 +2070,7 @@ dependencies = [
  "ironrdp-tls",
  "libc",
  "nix",
+ "now-browser-pdu",
  "openh264",
  "openh264-sys2",
  "pem",
@@ -2108,7 +2109,7 @@ dependencies = [
  "futures-util",
  "ironrdp-cfg",
  "ironrdp-connector",
- "ironrdp-core",
+ "ironrdp-core 0.3.1",
  "ironrdp-displaycontrol",
  "ironrdp-dvc",
  "ironrdp-echo",
@@ -2143,7 +2144,7 @@ name = "ironrdp-cliprdr"
 version = "0.9.1"
 dependencies = [
  "bitflags 2.13.2",
- "ironrdp-core",
+ "ironrdp-core 0.3.1",
  "ironrdp-pdu",
  "ironrdp-svc",
  "tracing",
@@ -2153,7 +2154,7 @@ dependencies = [
 name = "ironrdp-cliprdr-format"
 version = "0.3.1"
 dependencies = [
- "ironrdp-core",
+ "ironrdp-core 0.3.1",
  "png 0.18.1",
 ]
 
@@ -2161,8 +2162,8 @@ dependencies = [
 name = "ironrdp-connector"
 version = "0.13.0"
 dependencies = [
- "ironrdp-core",
- "ironrdp-error",
+ "ironrdp-core 0.3.1",
+ "ironrdp-error 0.2.1",
  "ironrdp-pdu",
  "ironrdp-svc",
  "picky",
@@ -2180,16 +2181,25 @@ dependencies = [
 
 [[package]]
 name = "ironrdp-core"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef0875b98275068b88652e49ba2e0a1150a1390aad69d26c942c8c59e8ec918e"
+dependencies = [
+ "ironrdp-error 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
+]
+
+[[package]]
+name = "ironrdp-core"
 version = "0.3.1"
 dependencies = [
- "ironrdp-error",
+ "ironrdp-error 0.2.1",
 ]
 
 [[package]]
 name = "ironrdp-displaycontrol"
 version = "0.11.0"
 dependencies = [
- "ironrdp-core",
+ "ironrdp-core 0.3.1",
  "ironrdp-dvc",
  "ironrdp-pdu",
  "ironrdp-svc",
@@ -2201,7 +2211,7 @@ name = "ironrdp-dvc"
 version = "0.10.1"
 dependencies = [
  "ironrdp-bulk",
- "ironrdp-core",
+ "ironrdp-core 0.3.1",
  "ironrdp-pdu",
  "ironrdp-svc",
  "tracing",
@@ -2211,7 +2221,7 @@ dependencies = [
 name = "ironrdp-echo"
 version = "0.6.0"
 dependencies = [
- "ironrdp-core",
+ "ironrdp-core 0.3.1",
  "ironrdp-dvc",
  "ironrdp-pdu",
  "tracing",
@@ -2223,7 +2233,7 @@ version = "0.5.1"
 dependencies = [
  "bit_field",
  "bitflags 2.13.2",
- "ironrdp-core",
+ "ironrdp-core 0.3.1",
  "ironrdp-dvc",
  "ironrdp-graphics",
  "ironrdp-pdu",
@@ -2246,6 +2256,12 @@ name = "ironrdp-error"
 version = "0.2.1"
 
 [[package]]
+name = "ironrdp-error"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "97c5b444931aeea5d2967c94d493bcc809de63b491ec96389e643c224ba60849"
+
+[[package]]
 name = "ironrdp-graphics"
 version = "0.11.2"
 dependencies = [
@@ -2253,7 +2269,7 @@ dependencies = [
  "bitflags 2.13.2",
  "bitvec",
  "byteorder",
- "ironrdp-core",
+ "ironrdp-core 0.3.1",
  "ironrdp-pdu",
  "num-derive",
  "num-traits",
@@ -2275,8 +2291,8 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "ironrdp-core",
- "ironrdp-error",
+ "ironrdp-core 0.3.1",
+ "ironrdp-error 0.2.1",
  "ironrdp-tls",
  "log",
  "portpicker",
@@ -2298,8 +2314,8 @@ dependencies = [
  "byteorder",
  "der-parser",
  "hmac 0.12.1",
- "ironrdp-core",
- "ironrdp-error",
+ "ironrdp-core 0.3.1",
+ "ironrdp-error 0.2.1",
  "md-5 0.10.6",
  "num-bigint",
  "num-derive",
@@ -2320,7 +2336,7 @@ version = "0.1.1"
 name = "ironrdp-rail"
 version = "0.3.1"
 dependencies = [
- "ironrdp-core",
+ "ironrdp-core 0.3.1",
  "ironrdp-pdu",
  "ironrdp-svc",
 ]
@@ -2338,8 +2354,8 @@ version = "0.9.1"
 dependencies = [
  "bitflags 2.13.2",
  "getrandom 0.3.4",
- "ironrdp-core",
- "ironrdp-error",
+ "ironrdp-core 0.3.1",
+ "ironrdp-error 0.2.1",
  "ironrdp-pdu",
  "ironrdp-svc",
  "tracing",
@@ -2349,7 +2365,7 @@ dependencies = [
 name = "ironrdp-rdpeai"
 version = "0.3.0"
 dependencies = [
- "ironrdp-core",
+ "ironrdp-core 0.3.1",
  "ironrdp-dvc",
  "ironrdp-pdu",
  "ironrdp-rdpsnd",
@@ -2361,7 +2377,7 @@ dependencies = [
 name = "ironrdp-rdpecam"
 version = "0.2.1"
 dependencies = [
- "ironrdp-core",
+ "ironrdp-core 0.3.1",
  "ironrdp-dvc",
  "ironrdp-pdu",
  "ironrdp-svc",
@@ -2374,7 +2390,7 @@ name = "ironrdp-rdpei"
 version = "0.3.1"
 dependencies = [
  "bitflags 2.13.2",
- "ironrdp-core",
+ "ironrdp-core 0.3.1",
  "ironrdp-dvc",
  "ironrdp-pdu",
  "ironrdp-svc",
@@ -2385,7 +2401,7 @@ dependencies = [
 name = "ironrdp-rdpel"
 version = "0.0.3"
 dependencies = [
- "ironrdp-core",
+ "ironrdp-core 0.3.1",
  "ironrdp-dvc",
  "ironrdp-pdu",
  "ironrdp-svc",
@@ -2396,7 +2412,7 @@ dependencies = [
 name = "ironrdp-rdpemsc"
 version = "0.1.0"
 dependencies = [
- "ironrdp-core",
+ "ironrdp-core 0.3.1",
  "ironrdp-dvc",
  "ironrdp-pdu",
  "tracing",
@@ -2406,8 +2422,8 @@ dependencies = [
 name = "ironrdp-rdpemt"
 version = "0.1.0"
 dependencies = [
- "ironrdp-core",
- "ironrdp-error",
+ "ironrdp-core 0.3.1",
+ "ironrdp-error 0.2.1",
  "subtle",
  "tracing",
 ]
@@ -2417,8 +2433,8 @@ name = "ironrdp-rdpeudp"
 version = "0.1.1"
 dependencies = [
  "bitflags 2.13.2",
- "ironrdp-core",
- "ironrdp-error",
+ "ironrdp-core 0.3.1",
+ "ironrdp-error 0.2.1",
  "tracing",
 ]
 
@@ -2428,8 +2444,8 @@ version = "0.3.0"
 dependencies = [
  "bytes",
  "ironrdp-async",
- "ironrdp-core",
- "ironrdp-error",
+ "ironrdp-core 0.3.1",
+ "ironrdp-error 0.2.1",
  "ironrdp-pdu",
  "ironrdp-rdpemt",
  "ironrdp-rdpeudp",
@@ -2444,7 +2460,7 @@ dependencies = [
 name = "ironrdp-rdpewa"
 version = "0.3.0"
 dependencies = [
- "ironrdp-core",
+ "ironrdp-core 0.3.1",
  "ironrdp-dvc",
  "ironrdp-pdu",
  "ironrdp-svc",
@@ -2456,7 +2472,7 @@ name = "ironrdp-rdpsnd"
 version = "0.11.1"
 dependencies = [
  "bitflags 2.13.2",
- "ironrdp-core",
+ "ironrdp-core 0.3.1",
  "ironrdp-dvc",
  "ironrdp-pdu",
  "ironrdp-svc",
@@ -2474,12 +2490,12 @@ dependencies = [
  "ironrdp-async",
  "ironrdp-cliprdr",
  "ironrdp-connector",
- "ironrdp-core",
+ "ironrdp-core 0.3.1",
  "ironrdp-displaycontrol",
  "ironrdp-dvc",
  "ironrdp-echo",
  "ironrdp-egfx",
- "ironrdp-error",
+ "ironrdp-error 0.2.1",
  "ironrdp-graphics",
  "ironrdp-pdu",
  "ironrdp-rdpdr",
@@ -2506,10 +2522,10 @@ name = "ironrdp-server-session"
 version = "0.1.0"
 dependencies = [
  "ironrdp-ainput",
- "ironrdp-core",
+ "ironrdp-core 0.3.1",
  "ironrdp-displaycontrol",
  "ironrdp-dvc",
- "ironrdp-error",
+ "ironrdp-error 0.2.1",
  "ironrdp-pdu",
  "ironrdp-rdpemt",
  "ironrdp-svc",
@@ -2521,11 +2537,11 @@ name = "ironrdp-session"
 version = "0.14.1"
 dependencies = [
  "ironrdp-bulk",
- "ironrdp-core",
+ "ironrdp-core 0.3.1",
  "ironrdp-displaycontrol",
  "ironrdp-dvc",
  "ironrdp-egfx",
- "ironrdp-error",
+ "ironrdp-error 0.2.1",
  "ironrdp-graphics",
  "ironrdp-pdu",
  "ironrdp-rdpei",
@@ -2538,7 +2554,7 @@ name = "ironrdp-svc"
 version = "0.10.1"
 dependencies = [
  "bitflags 2.13.2",
- "ironrdp-core",
+ "ironrdp-core 0.3.1",
  "ironrdp-pdu",
 ]
 
@@ -2914,6 +2930,27 @@ checksum = "d273983c5a657a70a3e8f2a01329822f3b8c8172b73826411a55751e404a0a4a"
 dependencies = [
  "memchr",
  "minimal-lexical",
+]
+
+[[package]]
+name = "now-browser-pdu"
+version = "0.1.0"
+source = "git+https://github.com/Devolutions/now-libraries?rev=a105a6cc802ae5e0144690e7467d8d30cc8fc8ab#a105a6cc802ae5e0144690e7467d8d30cc8fc8ab"
+dependencies = [
+ "bitflags 2.13.2",
+ "ironrdp-core 0.2.1",
+ "now-proto-pdu",
+]
+
+[[package]]
+name = "now-proto-pdu"
+version = "0.5.0"
+source = "git+https://github.com/Devolutions/now-libraries?rev=a105a6cc802ae5e0144690e7467d8d30cc8fc8ab#a105a6cc802ae5e0144690e7467d8d30cc8fc8ab"
+dependencies = [
+ "bitflags 2.13.2",
+ "ironrdp-core 0.2.1",
+ "ironrdp-error 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "uuid",
 ]
 
 [[package]]

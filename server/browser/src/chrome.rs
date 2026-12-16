@@ -21,6 +21,7 @@ use rustolonia_core::tree::{NodeId, with_ui};
 use rustolonia_core::types::Kind;
 
 use crate::files::{self, RowKind, View as FileView};
+use crate::prompt::PromptChoice;
 use rustolonia_core::value::Transform;
 
 /// The tab strip and toolbar's height, in device-independent pixels.
@@ -68,6 +69,12 @@ pub enum Command {
     /// Save the page as a PDF download instead of printing it.
     SavePdf,
     DismissPrint,
+    /// Answer the question the bottom bar shows with OK, Leave or Allow.
+    PromptAllow,
+    /// Answer the question the bottom bar shows with Cancel, Stay or Block.
+    PromptDeny,
+    /// Close the question the bottom bar shows without choosing.
+    DismissPrompt,
     /// Open or pick the file panel row in this slot.
     FileRow(usize),
     FileUp,
@@ -195,6 +202,14 @@ struct PasskeyNodes {
     buttons: Vec<(NodeId, NodeId)>,
 }
 
+struct PromptNodes {
+    panel: NodeId,
+    text: NodeId,
+    allow_label: NodeId,
+    deny: NodeId,
+    deny_label: NodeId,
+}
+
 struct PrinterNodes {
     panel: NodeId,
     prompt: NodeId,
@@ -214,9 +229,11 @@ pub struct Chrome {
     print_status: (NodeId, NodeId),
     passkeys: PasskeyNodes,
     printers: PrinterNodes,
-    /// Which offers the bottom bar has, the printers showing over the passkeys.
+    prompt: PromptNodes,
+    /// Which offers the bottom bar has: a question shows over the printers, and the printers over the passkeys.
     offering_passkeys: bool,
     offering_printers: bool,
+    offering_prompt: bool,
     /// The file panel, which takes the bottom bar's place while it shows.
     files: OffscreenView,
     file_nodes: FileNodes,
@@ -309,6 +326,15 @@ impl Chrome {
                 .collect::<anyhow::Result<Vec<_>>>()?,
         };
         let print_dismiss = find(&download, "PrintDismiss")?;
+        let prompt = PromptNodes {
+            panel: find(&download, "PromptPanel")?,
+            text: find(&download, "PromptText")?,
+            allow_label: find(&download, "PromptAllowLabel")?,
+            deny: find(&download, "PromptDeny")?,
+            deny_label: find(&download, "PromptDenyLabel")?,
+        };
+        let prompt_allow = find(&download, "PromptAllow")?;
+        let prompt_dismiss = find(&download, "PromptDismiss")?;
         let file_nodes = FileNodes {
             title: find(&files, "FileTitle")?,
             location: find(&files, "FileLocation")?,
@@ -356,6 +382,9 @@ impl Chrome {
         }
         on(&download, printers.save_pdf, Command::SavePdf);
         on(&download, print_dismiss, Command::DismissPrint);
+        on(&download, prompt_allow, Command::PromptAllow);
+        on(&download, prompt.deny, Command::PromptDeny);
+        on(&download, prompt_dismiss, Command::DismissPrompt);
         for (index, row) in file_nodes.rows.iter().enumerate() {
             on(&files, row.button, Command::FileRow(index));
         }
@@ -386,8 +415,10 @@ impl Chrome {
             print_status,
             passkeys,
             printers,
+            prompt,
             offering_passkeys: false,
             offering_printers: false,
+            offering_prompt: false,
             files,
             file_nodes,
             file_rows: files::ROW_SLOTS,
@@ -654,19 +685,46 @@ impl Chrome {
         self.download.update();
     }
 
-    /// Shows the printer offer if there is one, else the passkey offer if there is one, else the download status.
+    /// Shows the question if there is one, else the printer offer if there is one, else the passkey offer if there
+    /// is one, else the download status.
     fn show_bottom_panel(&self) {
-        let (printers, passkeys) = (
-            self.offering_printers,
-            self.offering_passkeys && !self.offering_printers,
+        let prompt = self.offering_prompt;
+        let printers = self.offering_printers && !prompt;
+        let passkeys = self.offering_passkeys && !self.offering_printers && !prompt;
+        let (prompt_panel, printer_panel, passkey_panel, download_panel) = (
+            self.prompt.panel,
+            self.printers.panel,
+            self.passkeys.panel,
+            self.passkeys.download_panel,
         );
-        let (printer_panel, passkey_panel, download_panel) =
-            (self.printers.panel, self.passkeys.panel, self.passkeys.download_panel);
         with_ui(|ui| {
+            set(ui, prompt_panel, p::IS_VISIBLE, Value::Bool(prompt));
             set(ui, printer_panel, p::IS_VISIBLE, Value::Bool(printers));
             set(ui, passkey_panel, p::IS_VISIBLE, Value::Bool(passkeys));
-            set(ui, download_panel, p::IS_VISIBLE, Value::Bool(!printers && !passkeys));
+            set(
+                ui,
+                download_panel,
+                p::IS_VISIBLE,
+                Value::Bool(!prompt && !printers && !passkeys),
+            );
         });
+    }
+
+    /// Puts `choice`, a page's question, in the bottom bar in place of everything else, or goes back to it.
+    pub fn set_prompt(&mut self, choice: Option<&PromptChoice>) {
+        self.offering_prompt = choice.is_some();
+        self.show_bottom_panel();
+        let nodes = &self.prompt;
+        with_ui(|ui| {
+            let Some(choice) = choice else { return };
+            set(ui, nodes.text, p::TEXT, Value::from(choice.text.as_str()));
+            set(ui, nodes.allow_label, p::TEXT, Value::from(choice.allow));
+            set(ui, nodes.deny, p::IS_VISIBLE, Value::Bool(choice.deny.is_some()));
+            if let Some(deny) = choice.deny {
+                set(ui, nodes.deny_label, p::TEXT, Value::from(deny));
+            }
+        });
+        self.download.update();
     }
 
     /// Offers `choice` in the bottom bar in place of the download status, or goes back to it.
@@ -1238,6 +1296,23 @@ fn download_xaml() -> String {
                    TextWrapping="NoWrap"/>
         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">{passkeys}
         </StackPanel>
+      </DockPanel>
+      <DockPanel Name="PromptPanel" Margin="12,0,8,0" IsVisible="False">
+        <Button Name="PromptDismiss" Classes="chrome small" DockPanel.Dock="Right">
+          <Path Classes="icon tiny" Data="{CLOSE}" StrokeThickness="1"/>
+        </Button>
+        <Button Name="PromptDeny" Classes="chrome" DockPanel.Dock="Right" Width="80" Height="28" Margin="0,0,6,0"
+                VerticalAlignment="Center" Background="#FFFFFF" BorderBrush="#D1D1D1" BorderThickness="1">
+          <TextBlock Name="PromptDenyLabel" FontSize="12" Foreground="#242424" HorizontalAlignment="Center"/>
+        </Button>
+        <Button Name="PromptAllow" Classes="chrome" DockPanel.Dock="Right" Width="80" Height="28"
+                Margin="0,0,6,0" VerticalAlignment="Center" Background="#0F6CBD" BorderBrush="#0F6CBD"
+                BorderThickness="1">
+          <TextBlock Name="PromptAllowLabel" FontSize="12" Foreground="#FFFFFF" HorizontalAlignment="Center"/>
+        </Button>
+        <Path DockPanel.Dock="Left" Classes="icon faint" Data="{INFO}" Margin="0,0,10,0"/>
+        <TextBlock Name="PromptText" VerticalAlignment="Center" FontSize="12" Foreground="#242424" Margin="0,0,12,0"
+                   TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
       </DockPanel>
       <DockPanel Name="PrintPanel" Margin="12,0,8,0" IsVisible="False">
         <Button Name="PrintDismiss" Classes="chrome small" DockPanel.Dock="Right">

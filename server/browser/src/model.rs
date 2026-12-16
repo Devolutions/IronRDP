@@ -80,6 +80,11 @@ pub enum Action {
     },
     /// Hide the printer offer.
     DismissPrint,
+    /// Answer question `id`, which the bottom bar shows.
+    AnswerPrompt {
+        id: u64,
+        answer: crate::prompt::Answer,
+    },
     /// Put this text, which the address field copied or cut, on the clipboard.
     Copy {
         text: String,
@@ -182,6 +187,8 @@ pub struct Model {
     passkeys: Option<(u64, PasskeyChoice)>,
     /// The printer offer the bottom bar shows, by the tab it prints.
     printers: Option<(i32, PrinterChoice)>,
+    /// The question the bottom bar shows, by its identifier.
+    prompt: Option<(u64, crate::prompt::PromptChoice)>,
     /// The file chooser a page opened, which the file panel shows in place of the bottom bar.
     chooser: Option<Chooser>,
     /// The tab strip, toolbar and bottom bar, drawn in memory.
@@ -242,6 +249,7 @@ impl Model {
             print_status: String::new(),
             passkeys: None,
             printers: None,
+            prompt: None,
             chooser: None,
             chrome: Chrome::new(width, 1.0)?,
             scale: 1.0,
@@ -275,6 +283,7 @@ impl Model {
             || !self.print_status.is_empty()
             || self.passkeys.is_some()
             || self.printers.is_some()
+            || self.prompt.is_some()
             || self.chooser.is_some()
     }
 
@@ -369,6 +378,19 @@ impl Model {
         self.change_bottom_bar(|model| {
             model.chrome.set_printers(offer.as_ref().map(|(_, choice)| choice));
             model.printers = offer;
+        })?;
+        Ok(true)
+    }
+
+    /// Puts `prompt`, a question's identifier and how it shows, in the bottom bar in place of everything else, or
+    /// stops showing one.
+    pub fn set_prompt(&mut self, prompt: Option<(u64, crate::prompt::PromptChoice)>) -> anyhow::Result<bool> {
+        if self.prompt == prompt {
+            return Ok(false);
+        }
+        self.change_bottom_bar(|model| {
+            model.chrome.set_prompt(prompt.as_ref().map(|(_, choice)| choice));
+            model.prompt = prompt;
         })?;
         Ok(true)
     }
@@ -840,6 +862,18 @@ impl Model {
                 .filter(|(_, choice)| choice.save_pdf)
                 .map(|&(tab, _)| Action::SavePdf { tab }),
             Command::DismissPrint => self.printers.is_some().then_some(Action::DismissPrint),
+            Command::PromptAllow | Command::PromptDeny | Command::DismissPrompt => {
+                use crate::prompt::Answer;
+
+                self.prompt.as_ref().and_then(|(id, choice)| {
+                    let answer = match command {
+                        Command::PromptAllow => Answer::Allow(None),
+                        Command::PromptDeny => choice.deny.map(|_| Answer::Deny)?,
+                        _ => Answer::Dismiss,
+                    };
+                    Some(Action::AnswerPrompt { id: *id, answer })
+                })
+            }
             Command::FileRow(slot) => self.chooser_step(|chooser| chooser.click(slot, rows)),
             Command::FileUp => self.chooser_step(Chooser::up),
             Command::FileUpload => self.chooser_step(Chooser::act),

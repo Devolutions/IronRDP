@@ -66,6 +66,10 @@ pub enum Event {
         path: std::path::PathBuf,
         ok: bool,
     },
+    /// A page asked a question, which [`Engine::finish_prompt`] answers.
+    Prompt(crate::prompt::Request),
+    /// Question `id` is no longer asked, as its page navigated away or took it back.
+    PromptGone(u64),
 }
 
 #[derive(Clone)]
@@ -89,6 +93,43 @@ struct Bridge {
     sound: AudioOutput,
     file_choosers: FileChoosers,
     save_downloads: SaveDownloads,
+    prompts: Prompts,
+}
+
+/// The questions pages asked and await an answer for, by identifier.
+#[derive(Clone, Default)]
+struct Prompts {
+    open: Rc<RefCell<BTreeMap<u64, OpenPrompt>>>,
+    next: Rc<Cell<u64>>,
+}
+
+struct OpenPrompt {
+    tab: i32,
+    callback: PromptCallback,
+}
+
+enum PromptCallback {
+    /// A JavaScript dialog, and the text a prompt returns when the user enters none.
+    Dialog {
+        callback: JsdialogCallback,
+        default: String,
+    },
+    /// A permission prompt, and CEF's identifier for it.
+    Permission {
+        callback: PermissionPromptCallback,
+        prompt: u64,
+    },
+}
+
+/// The origin of `url`, its scheme, host and port.
+fn origin_of(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            format!("{scheme}://{host}")
+        }
+        None => url.to_owned(),
+    }
 }
 
 /// Downloads saved on the client's drives through the file panel, while the client offers no download drive.
@@ -122,6 +163,45 @@ struct FileChoosers {
 }
 
 impl Bridge {
+    /// Holds `callback` until the user answers, and asks the app to put the question to them.
+    fn ask(&self, origin: String, kind: crate::prompt::Kind, callback: PromptCallback) {
+        let id = self.prompts.next.get().wrapping_add(1);
+        self.prompts.next.set(id);
+        self.prompts.open.borrow_mut().insert(
+            id,
+            OpenPrompt {
+                tab: self.tab,
+                callback,
+            },
+        );
+        tracing::info!(id, tab = self.tab, %origin, ?kind, "Page asked a question");
+        self.emit(Event::Prompt(crate::prompt::Request {
+            id,
+            tab: self.tab,
+            origin,
+            kind,
+        }));
+    }
+
+    /// Forgets the questions of this tab that `gone` picks, which CEF no longer awaits.
+    fn forget_prompts(&self, gone: impl Fn(&PromptCallback) -> bool) {
+        let ids: Vec<u64> = {
+            let mut open = self.prompts.open.borrow_mut();
+            let ids = open
+                .iter()
+                .filter(|(_, prompt)| prompt.tab == self.tab && gone(&prompt.callback))
+                .map(|(&id, _)| id)
+                .collect::<Vec<_>>();
+            for id in &ids {
+                open.remove(id);
+            }
+            ids
+        };
+        for id in ids {
+            self.emit(Event::PromptGone(id));
+        }
+    }
+
     /// Stages download `id` of a file named `name` for the client's drives, and asks the user where it goes there.
     fn save_download(&self, id: u32, name: &str, callback: &mut BeforeDownloadCallback) {
         let saves = &self.save_downloads;
@@ -585,17 +665,53 @@ wrap_pdf_print_callback! {
 wrap_jsdialog_handler! {
     struct JsDialogPolicy { bridge: Bridge }
     impl JsdialogHandler {
-        fn on_before_unload_dialog(&self, _browser: Option<&mut Browser>, _message: Option<&CefString>,
-                                   _reload: i32, callback: Option<&mut JsdialogCallback>) -> i32 {
-            if !self.bridge.closing.get() {
+        fn on_jsdialog(&self, _browser: Option<&mut Browser>, origin: Option<&CefString>, dialog_type: JsdialogType,
+                       message: Option<&CefString>, default: Option<&CefString>,
+                       callback: Option<&mut JsdialogCallback>, _suppress: Option<&mut i32>) -> i32 {
+            use crate::prompt::Kind;
+
+            let Some(callback) = callback else {
                 return 0;
-            }
-            if let Some(callback) = callback {
-                callback.cont(1, None);
+            };
+            let message = message.map(CefString::to_string).unwrap_or_default();
+            let default = default.map(CefString::to_string).unwrap_or_default();
+            let kind = if dialog_type == JsdialogType::CONFIRM {
+                Kind::Confirm { message }
+            } else if dialog_type == JsdialogType::PROMPT {
+                Kind::Prompt { message, default: default.clone() }
             } else {
-                *self.bridge.fatal.borrow_mut() = Some("CEF before-unload callback is missing".to_owned());
-            }
+                Kind::Alert { message }
+            };
+            let origin = origin_of(&origin.map(CefString::to_string).unwrap_or_default());
+            self.bridge.ask(origin, kind, PromptCallback::Dialog { callback: callback.clone(), default });
             1
+        }
+        fn on_before_unload_dialog(&self, browser: Option<&mut Browser>, _message: Option<&CefString>,
+                                   reload: i32, callback: Option<&mut JsdialogCallback>) -> i32 {
+            let Some(callback) = callback else {
+                *self.bridge.fatal.borrow_mut() = Some("CEF before-unload callback is missing".to_owned());
+                return 1;
+            };
+            // Closing a tab or the browser does not wait on the page.
+            if self.bridge.closing.get() {
+                callback.cont(1, None);
+                return 1;
+            }
+            // UNTESTED: the leave-page question reaching the bottom bar or the client; the prompts suite covers the
+            // other JavaScript dialogs.
+            let url = browser
+                .and_then(|browser| browser.main_frame())
+                .map(|frame| CefString::from(&frame.url()).to_string())
+                .unwrap_or_default();
+            self.bridge.ask(
+                origin_of(&url),
+                crate::prompt::Kind::LeavePage { reload: reload != 0 },
+                PromptCallback::Dialog { callback: callback.clone(), default: String::new() },
+            );
+            1
+        }
+        fn on_reset_dialog_state(&self, _browser: Option<&mut Browser>) {
+            self.bridge.forget_prompts(|callback| matches!(callback, PromptCallback::Dialog { .. }));
         }
     }
 }
@@ -654,6 +770,7 @@ wrap_context_menu_handler! {
 // Check the remote-media switches, DevTools geolocation override, and device factory hooks when changing this policy.
 wrap_permission_handler! {
     struct MediaPolicy {
+        bridge: Bridge,
         permissions: Rc<Permissions>,
         geolocation_ready: Rc<Cell<bool>>,
     }
@@ -676,7 +793,7 @@ wrap_permission_handler! {
         fn on_show_permission_prompt(
             &self,
             _browser: Option<&mut Browser>,
-            _prompt_id: u64,
+            prompt_id: u64,
             origin: Option<&CefString>,
             requested: u32,
             callback: Option<&mut PermissionPromptCallback>,
@@ -685,18 +802,66 @@ wrap_permission_handler! {
             let geolocation = cef::sys::cef_permission_request_types_t::CEF_PERMISSION_TYPE_GEOLOCATION as u32;
             let origin = origin.map(CefString::to_string).unwrap_or_default();
             let ready = self.geolocation_ready.get();
-            let result = if self.permissions.location.allows(&origin) && ready && requested == geolocation {
-                PermissionRequestResult::ACCEPT
-            } else {
-                tracing::info!(%origin, requested, ready, "Denied permission request");
-                PermissionRequestResult::DENY
+            let Some(callback) = callback else {
+                return 1;
             };
-            if let Some(callback) = callback {
-                callback.cont(result);
+            if self.permissions.location.allows(&origin) && ready && requested == geolocation {
+                callback.cont(PermissionRequestResult::ACCEPT);
+                return 1;
+            }
+            // UNTESTED: asking for the client's location, which needs a client that redirects it over MS-RDPEL.
+            match askable_permissions(requested, ready) {
+                Some(permissions) => self.bridge.ask(
+                    origin_of(&origin),
+                    crate::prompt::Kind::Permission { permissions },
+                    PromptCallback::Permission { callback: callback.clone(), prompt: prompt_id },
+                ),
+                None => {
+                    tracing::info!(%origin, requested, ready, "Denied permission request");
+                    callback.cont(PermissionRequestResult::DENY);
+                }
             }
             1
         }
+        fn on_dismiss_permission_prompt(&self, _browser: Option<&mut Browser>, prompt_id: u64,
+                                        _result: PermissionRequestResult) {
+            self.bridge.forget_prompts(|callback| {
+                matches!(callback, PromptCallback::Permission { prompt, .. } if *prompt == prompt_id)
+            });
+        }
     }
+}
+
+/// The permissions of a request of the `requested` CEF permission types that the user may grant, or `None` when the
+/// request includes one that would expose the host, or the client's location while it is not redirected.
+fn askable_permissions(requested: u32, location_ready: bool) -> Option<Vec<crate::prompt::Permission>> {
+    use crate::prompt::Permission;
+    use cef::sys::cef_permission_request_types_t as Types;
+
+    let mut rest = requested;
+    let mut permissions = Vec::new();
+    for (types, permission) in [
+        (Types::CEF_PERMISSION_TYPE_GEOLOCATION as u32, Permission::Location),
+        (
+            Types::CEF_PERMISSION_TYPE_NOTIFICATIONS as u32,
+            Permission::Notifications,
+        ),
+        (
+            Types::CEF_PERMISSION_TYPE_MULTIPLE_DOWNLOADS as u32,
+            Permission::AutomaticDownloads,
+        ),
+        (
+            Types::CEF_PERMISSION_TYPE_STORAGE_ACCESS as u32,
+            Permission::StorageAccess,
+        ),
+    ] {
+        if requested & types != 0 {
+            rest &= !types;
+            permissions.push(permission);
+        }
+    }
+    let location_blocked = permissions.contains(&Permission::Location) && !location_ready;
+    (rest == 0 && !permissions.is_empty() && !location_blocked).then_some(permissions)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1040,7 +1205,11 @@ impl Handlers {
             jsdialog: JsDialogPolicy::new(bridge.clone()),
             request: RequestHandlerImpl::new(bridge.clone()),
             context_menu: ContextMenuPolicy::new(),
-            permission: MediaPolicy::new(Rc::clone(&bridge.permissions), Rc::clone(&bridge.geolocation_ready)),
+            permission: MediaPolicy::new(
+                bridge.clone(),
+                Rc::clone(&bridge.permissions),
+                Rc::clone(&bridge.geolocation_ready),
+            ),
         }
     }
 }
@@ -1151,6 +1320,7 @@ pub struct Engine {
     download_callbacks: Rc<RefCell<BTreeMap<u32, DownloadItemCallback>>>,
     file_choosers: FileChoosers,
     save_downloads: SaveDownloads,
+    prompts: Prompts,
     devtools_mail: Rc<RefCell<DevToolsMail>>,
     permissions: Rc<Permissions>,
     sound: AudioOutput,
@@ -1254,6 +1424,7 @@ impl Engine {
             downloads,
             download_callbacks: Rc::new(RefCell::new(BTreeMap::new())),
             file_choosers: FileChoosers::default(),
+            prompts: Prompts::default(),
             save_downloads,
             devtools_mail: Rc::new(RefCell::new(DevToolsMail::default())),
             permissions: Rc::new(permissions),
@@ -1300,6 +1471,7 @@ impl Engine {
             sound: self.sound.clone(),
             file_choosers: self.file_choosers.clone(),
             save_downloads: self.save_downloads.clone(),
+            prompts: self.prompts.clone(),
         };
         let window = WindowInfo {
             windowless_rendering_enabled: 1,
@@ -1438,6 +1610,34 @@ impl Engine {
         }
     }
 
+    /// Answers question `id`, which [`Event::Prompt`] asked.
+    pub fn finish_prompt(&self, id: u64, answer: &crate::prompt::Answer) {
+        use crate::prompt::Answer;
+
+        let Some(prompt) = self.prompts.open.borrow_mut().remove(&id) else {
+            return;
+        };
+        match prompt.callback {
+            PromptCallback::Dialog { callback, default } => match answer {
+                Answer::Allow(text) => {
+                    let text = text.as_deref().unwrap_or(&default);
+                    callback.cont(1, Some(&text.into()));
+                }
+                Answer::Deny | Answer::Dismiss => callback.cont(0, None),
+            },
+            PromptCallback::Permission { callback, .. } => callback.cont(match answer {
+                Answer::Allow(_) => PermissionRequestResult::ACCEPT,
+                Answer::Deny => PermissionRequestResult::DENY,
+                Answer::Dismiss => PermissionRequestResult::DISMISS,
+            }),
+        }
+    }
+
+    /// Forgets question `id` without answering it, as its tab is gone.
+    pub fn forget_prompt(&self, id: u64) {
+        self.prompts.open.borrow_mut().remove(&id);
+    }
+
     pub fn cancel_downloads(&self) {
         self.downloads.cancel_all();
     }
@@ -1522,6 +1722,7 @@ impl Engine {
             sound: self.sound.clone(),
             file_choosers: self.file_choosers.clone(),
             save_downloads: self.save_downloads.clone(),
+            prompts: self.prompts.clone(),
         }
     }
 
@@ -2302,6 +2503,41 @@ fn disable_scripted_printing() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // oracle: the browser's media policy, which never exposes host devices: a request asks the user only when every
+    // permission in it is one the browser can grant without the host
+    // mutant: asking for a request that includes a host-backed permission, or for location before it is redirected
+    #[test]
+    fn only_permissions_free_of_the_host_are_put_to_the_user() {
+        use crate::prompt::Permission;
+        use cef::sys::cef_permission_request_types_t as Types;
+
+        let notifications = Types::CEF_PERMISSION_TYPE_NOTIFICATIONS as u32;
+        let geolocation = Types::CEF_PERMISSION_TYPE_GEOLOCATION as u32;
+        let window_management = Types::CEF_PERMISSION_TYPE_WINDOW_MANAGEMENT as u32;
+        assert_eq!(
+            askable_permissions(notifications, false),
+            Some(vec![Permission::Notifications])
+        );
+        assert_eq!(
+            askable_permissions(notifications | geolocation, true),
+            Some(vec![Permission::Location, Permission::Notifications])
+        );
+        assert_eq!(askable_permissions(geolocation, false), None);
+        assert_eq!(askable_permissions(notifications | window_management, true), None);
+        assert_eq!(askable_permissions(0, true), None);
+    }
+
+    // oracle: HTML origin serialization, scheme "://" host [":" port]
+    // mutant: a path or query kept in the origin
+    #[test]
+    fn origins_drop_the_path() {
+        assert_eq!(
+            origin_of("http://localhost:8080/prompts.html?x#y"),
+            "http://localhost:8080"
+        );
+        assert_eq!(origin_of("https://example.com"), "https://example.com");
+    }
 
     // oracle: CDP Target.attachedToTarget/detachedFromTarget ordering; mutant sending commands to
     // `[Attached, Detached]` churn, leaking orphaned `results` entries, or failing when a detached

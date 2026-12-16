@@ -1,0 +1,35 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Prompt fixture</title>
+<style>
+  html, body { margin: 0; background: #ffffff; font: 20px sans-serif; }
+  button { position: absolute; left: 24px; width: 300px; height: 48px; }
+  #confirm { top: 24px; }
+  #prompt { top: 88px; }
+  #notify { top: 152px; }
+  #alert { top: 216px; }
+  #marker { position: absolute; left: 400px; top: 24px; width: 96px; height: 96px; background: #8a2be2; }
+</style>
+<body>
+<button id="confirm">Confirm</button>
+<button id="prompt">Prompt</button>
+<button id="notify">Notifications</button>
+<button id="alert">Alert</button>
+<div id="marker"></div>
+<script>
+  const report = (name, value) =>
+    fetch('/report', {method: 'POST', body: JSON.stringify({name, value})});
+  document.getElementById('confirm').onclick = () => report('confirm', confirm('Proceed with the test?'));
+  document.getElementById('prompt').onclick = () => report('prompt', prompt('Your name?', 'Ada'));
+  document.getElementById('notify').onclick = async () => {
+    try {
+      await report('notify', await Notification.requestPermission());
+    } catch (error) {
+      await report('notify', String(error));
+    }
+  };
+  document.getElementById('alert').onclick = () => {
+    alert('Hello from the page');
+    report('alert', 'closed');
+  };
+</script>
