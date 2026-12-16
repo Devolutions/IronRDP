@@ -386,7 +386,6 @@ impl MmrClient {
             },
             Some(ControlType::SET_RENDERER_MAPPING) => {
                 // Windows App keeps the low 32 bits of the renderer id.
-                // UNTESTED: SET_RENDERER_MAPPING and DESTROY_LAYER_GROUP dispatch.
                 let renderer_id = control
                     .target
                     .map(|v| u32::try_from(v & 0xFFFF_FFFF).unwrap_or_default());
@@ -444,7 +443,6 @@ impl MmrClient {
                 let reply = RpcMessage::new(remote, RpcProc::ACQUIRE_RENDERER_DONE, Some(RpcValue::Integer(remote)));
                 out.push(MmrMessage::cast_rpc(source_id, reply));
             }
-            // UNTESTED: RPC_ACQUIRE_CDM goes unanswered.
             RpcProc::ACQUIRE_CDM => debug!(source_id, "Ignoring RPC_ACQUIRE_CDM: encrypted media is not supported"),
             RpcProc::DS_INITIALIZE_CALLBACK | RpcProc::DS_READUNTIL_CALLBACK => {
                 self.handle_demuxer_rpc(source_id, handle, proc, rpc.value, out, outbox)
@@ -484,7 +482,6 @@ impl MmrClient {
                     let Some(handle) = handle.filter(|h| *h != INVALID_HANDLE) else {
                         continue;
                     };
-                    // UNTESTED: frame routing by demuxer handle when the server sets `stream_is_demuxer_handle`.
                     let stream_id = if stream_is_demuxer_handle {
                         u32::from_ne_bytes(handle.to_ne_bytes())
                     } else {
@@ -522,7 +519,6 @@ impl MmrClient {
                 let time = (time != -1).then_some(time);
                 self.handler.start_playing_from(renderer, time, outbox);
             }
-            // UNTESTED: RPC_R_SETPLAYBACKRATE and RPC_R_SETLOOP dispatch.
             RpcProc::R_SETPLAYBACKRATE => match value {
                 Some(RpcValue::Double(rate)) => self.handler.set_playback_rate(renderer, rate, outbox),
                 _ => warn!(?renderer, "Ignoring RPC_R_SETPLAYBACKRATE without a rate"),

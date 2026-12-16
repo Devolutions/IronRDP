@@ -156,6 +156,17 @@ pub fn __test_teams_video_renderer(
     teams::video_renderer(&output)
 }
 
+/// Queues the messages for the engine events of a TSMF poll as the session loop does, and returns the queue.
+#[cfg(all(feature = "__test", feature = "tsmf"))]
+#[doc(hidden)]
+pub fn __test_queue_tsmf_events(
+    session: ironrdp_rdpev::TsmfSession,
+    player: ironrdp_rdpev_native::tsmf::TsmfPlayer,
+    events: Vec<ironrdp_rdpev_native::engine::EngineEvent<ironrdp_rdpev::pdu::Guid>>,
+) -> ironrdp_rdpev::PendingMessages {
+    media_redirection::__test_queue_tsmf_events(session, player, events)
+}
+
 #[cfg(feature = "__test")]
 #[doc(hidden)]
 pub fn __test_reconnect_through_broker(config: &mut config::Config) -> bool {

@@ -454,8 +454,6 @@ impl<K: Ord + Copy + core::fmt::Debug> MediaEngine<K> {
         {
             // The worker keeps handling the commands it already received, so its pictures are invalidated as a flush
             // invalidates the pictures from before a seek.
-            // UNTESTED: no test removes a video stream while its worker is decoding; without this, a picture it
-            // publishes afterwards would show behind the pictures of a stream added in its place.
             let mut pictures = lock(&renderer.pictures);
             renderer.flush_generation.fetch_add(1, Ordering::AcqRel);
             pictures.clear();

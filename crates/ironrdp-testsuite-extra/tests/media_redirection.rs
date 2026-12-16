@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Instant;
 
+use ironrdp_core::encode_vec;
+use ironrdp_dvc::DvcProcessor as _;
 use ironrdp_mmr::client::{ClientRequest, MmrHandler as _, Outbox, RendererId, StreamKind};
 use ironrdp_mmr::msg::LayerGroupParameters;
 use ironrdp_mmr::remoting::{
@@ -14,8 +16,10 @@ use ironrdp_mmr::remoting::{
 use ironrdp_mmr::webrtc::{WebRtcControl, WebRtcMethod, WebRtcObjectType};
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 use ironrdp_rdpev::pdu::{
-    GeometryInfo, Guid, NormalizedRect, SampleExtensions, TsAmMediaType, TsMmDataSample, TsRect, WindowFlags,
+    AudioSupport, GeometryInfo, Guid, NormalizedRect, PlatformCapability, SampleExtensions, ServerDataMessage,
+    ServerPdu, TsAmMediaType, TsMmDataSample, TsRect, WindowFlags,
 };
+use ironrdp_rdpev::{ClientCapabilities, TsmfClient, TsmfSession};
 use ironrdp_rdpev_native::clock::{MediaClock, TICKS_PER_SECOND};
 use ironrdp_rdpev_native::engine::{
     AudioCodec, AudioFormat, AudioOutput, AudioOutputFactory, Decoded, Decoder, DecoderBackend, EngineEvent,
@@ -23,6 +27,7 @@ use ironrdp_rdpev_native::engine::{
     TrackKind, VideoCodec, VideoFormat,
 };
 use ironrdp_rdpev_native::picture::{Picture, PixelLayout, Placement, RawPicture, Rect, compose};
+use ironrdp_rdpev_native::tsmf::tsmf_handler;
 use proptest::prelude::*;
 
 // oracle: spec ITU-R BT.601 (limited range: Y 16 is black and Y 235 white, with neutral chroma at 128)
@@ -477,6 +482,69 @@ fn a_dropped_sample_does_not_delay_the_end_of_its_stream() {
     assert!(ended);
 }
 
+/// Decodes nothing.
+struct NoDecoders;
+
+impl DecoderBackend for NoDecoders {
+    fn supports(&self, _format: &TrackFormat) -> bool {
+        false
+    }
+
+    fn create(&self, _format: &TrackFormat) -> Option<Box<dyn Decoder>> {
+        None
+    }
+}
+
+// oracle: spec MS-RDPEV §2.2.14 (the client events are end of stream, stop completed, start completed and monitor changed, so a size change or a decoder failure has none)
+#[test]
+fn engine_events_without_a_tsmf_message_queue_nothing() {
+    const CONTROL_CHANNEL: u32 = 3;
+    let (handler, player) = tsmf_handler(MediaEngine::new(Arc::new(NoDecoders)));
+    let session = TsmfSession::new(
+        Box::new(handler),
+        ClientCapabilities::new(PlatformCapability::MF, AudioSupport::NO_DEVICE),
+    );
+    // The presentation's control channel, which carries the notifications of streams without a channel.
+    let mut control = TsmfClient::new(session.clone());
+    control.start(CONTROL_CHANNEL).unwrap();
+    let bind = ServerPdu::ServerData {
+        message_id: 0,
+        message: ServerDataMessage::SetChannelParams {
+            presentation_id: PRESENTATION,
+            stream_id: 0,
+        },
+    };
+    control.process(CONTROL_CHANNEL, &encode_vec(&bind).unwrap()).unwrap();
+
+    let queued = ironrdp_client::__test_queue_tsmf_events(
+        session.clone(),
+        player.clone(),
+        vec![
+            EngineEvent::NaturalSize {
+                key: PRESENTATION,
+                width: 640,
+                height: 480,
+            },
+            EngineEvent::DecoderFailed {
+                key: PRESENTATION,
+                stream: VIDEO,
+            },
+        ],
+    );
+    assert!(queued.is_empty());
+
+    // The presentation can be notified: the end of a stream is.
+    let queued = ironrdp_client::__test_queue_tsmf_events(
+        session,
+        player,
+        vec![EngineEvent::StreamEnded {
+            key: PRESENTATION,
+            stream: VIDEO,
+        }],
+    );
+    assert!(!queued.is_empty());
+}
+
 /// How long a test waits for a media worker thread.
 const WORKER_WAIT: Duration = Duration::from_secs(10);
 
@@ -576,6 +644,73 @@ fn a_picture_decoded_across_a_flush_is_not_shown() {
     engine.push(PRESENTATION, VIDEO, packet, None);
     started.recv_timeout(WORKER_WAIT).expect("decoding the second sample");
     release.send(()).unwrap();
+
+    // The clock is paused, so the first queued picture is the one shown.
+    let shown_first = poll_until(&mut engine, Instant::now(), |poll| {
+        shown(&poll.updates).map(<[u8]>::to_vec)
+    });
+    assert_eq!(shown_first, GREEN);
+}
+
+/// A [`GatedDecoder`] that reports when it is dropped, which its worker does once it handled every command it got.
+struct DropReportingDecoder {
+    gated: GatedDecoder,
+    dropped: mpsc::Sender<()>,
+}
+
+impl Decoder for DropReportingDecoder {
+    fn decode(&mut self, packet: &Packet, out: &mut Vec<Decoded>) {
+        self.gated.decode(packet, out);
+    }
+
+    fn flush(&mut self) {}
+}
+
+impl Drop for DropReportingDecoder {
+    fn drop(&mut self) {
+        let _ = self.dropped.send(());
+    }
+}
+
+/// Creates the decoder it was given for the first stream, and a [`SolidDecoder`] for the streams after it.
+struct FirstDecoderBackend(Mutex<Option<Box<dyn Decoder>>>);
+
+impl DecoderBackend for FirstDecoderBackend {
+    fn supports(&self, format: &TrackFormat) -> bool {
+        format.kind() == Some(TrackKind::Video)
+    }
+
+    fn create(&self, _format: &TrackFormat) -> Option<Box<dyn Decoder>> {
+        Some(self.0.lock().unwrap().take().unwrap_or_else(|| Box::new(SolidDecoder)))
+    }
+}
+
+// oracle: mutant a picture the worker of a removed video stream decodes afterwards published, which shows it before the pictures of the stream added in its place
+#[test]
+fn a_picture_decoded_after_its_stream_was_removed_is_not_shown() {
+    let (entered, started) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let (dropped, worker_ended) = mpsc::channel();
+    let first = DropReportingDecoder {
+        gated: GatedDecoder {
+            entered,
+            release: Arc::new(Mutex::new(released)),
+        },
+        dropped,
+    };
+    let mut engine = threaded_video_engine(Arc::new(FirstDecoderBackend(Mutex::new(Some(Box::new(first))))));
+    let (packet, _) = frame(0, RED, None);
+    engine.push(PRESENTATION, VIDEO, packet, None);
+    started.recv_timeout(WORKER_WAIT).expect("decoding the first sample");
+
+    engine.remove_stream(PRESENTATION, VIDEO);
+    release.send(()).unwrap();
+    worker_ended
+        .recv_timeout(WORKER_WAIT)
+        .expect("the removed stream's worker ended");
+    assert!(engine.add_stream(PRESENTATION, VIDEO, video_format()));
+    let (packet, _) = frame(0, GREEN, None);
+    engine.push(PRESENTATION, VIDEO, packet, None);
 
     // The clock is paused, so the first queued picture is the one shown.
     let shown_first = poll_until(&mut engine, Instant::now(), |poll| {

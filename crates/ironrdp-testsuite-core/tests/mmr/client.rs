@@ -24,8 +24,12 @@ enum Event {
     InitializeRenderer(RendererId, Option<AudioDecoderConfig>, Option<VideoDecoderConfig>),
     Flush(RendererId),
     StartPlayingFrom(RendererId, Option<i64>),
+    SetPlaybackRate(RendererId, f64),
     SetVolume(RendererId, f64),
+    SetLoop(RendererId, bool),
+    RendererMapping(Option<u32>, u32, Option<i64>),
     LayerGroup(Option<u32>, Option<i64>, LayerGroupParameters),
+    DestroyLayerGroup(Option<i64>),
     MediaFrame(RendererId, StreamKind, MediaFrame),
     ReadUntilCallback(RendererId, StreamKind),
     WebRtc(Option<u32>, WebRtcControl),
@@ -57,6 +61,10 @@ impl MmrHandler for Recorder {
         self.push(Event::SourceCreated(source_id));
     }
 
+    fn renderer_mapping(&mut self, source_id: Option<u32>, renderer_id: u32, mapping_id: Option<i64>) {
+        self.push(Event::RendererMapping(source_id, renderer_id, mapping_id));
+    }
+
     fn configure_layer_group(
         &mut self,
         source_id: Option<u32>,
@@ -64,6 +72,10 @@ impl MmrHandler for Recorder {
         params: &LayerGroupParameters,
     ) {
         self.push(Event::LayerGroup(source_id, mapping_id, *params));
+    }
+
+    fn destroy_layer_group(&mut self, mapping_id: Option<i64>) {
+        self.push(Event::DestroyLayerGroup(mapping_id));
     }
 
     fn renderer_created(&mut self, renderer: RendererId) {
@@ -94,8 +106,16 @@ impl MmrHandler for Recorder {
         self.push(Event::StartPlayingFrom(renderer, time_usec));
     }
 
+    fn set_playback_rate(&mut self, renderer: RendererId, rate: f64, _out: &mut Outbox) {
+        self.push(Event::SetPlaybackRate(renderer, rate));
+    }
+
     fn set_volume(&mut self, renderer: RendererId, volume: f64) {
         self.push(Event::SetVolume(renderer, volume));
+    }
+
+    fn set_loop(&mut self, renderer: RendererId, enabled: bool) {
+        self.push(Event::SetLoop(renderer, enabled));
     }
 
     fn media_frame(&mut self, renderer: RendererId, stream: StreamKind, frame: MediaFrame, _out: &mut Outbox) {
@@ -443,30 +463,65 @@ fn read_batch_is_one_second_of_frames_between_5_and_50() {
     assert_eq!(read_batch_size(Some(1_000)), 50);
 }
 
-// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §MsRdcMmrRpcMessage
-#[test]
-fn media_frame_is_routed_by_stream_index() {
-    let (mut client, events) = client_with_video_renderer();
+/// An `MSRDC_DATA` message for source 7 and `stream`, holding a frame at 1000 microseconds with the data `AA BB CC`.
+fn media_data(stream: u8) -> [u8; 23] {
+    [
+        0x08, 0x07, // id: source 7
+        0x10, 0x03, // type: MSRDC_DATA
+        0x28, stream, // stream
+        0x32, 0x0F, // data, 15 bytes
+        0x00, 0x00, 0x05, 0x08, 0xE8, 0x07, 0x18, 0x01, 0x00, 0x00, 0x00, 0x03, 0xAA, 0xBB, 0xCC,
+    ]
+}
 
-    let replies = process(
-        &mut client,
-        &[
-            0x08, 0x07, // id: source 7
-            0x10, 0x03, // type: MSRDC_DATA
-            0x28, 0x00, // stream: index 0, the only stream
-            0x32, 0x0F, // data, 15 bytes
-            0x00, 0x00, 0x05, 0x08, 0xE8, 0x07, 0x18, 0x01, 0x00, 0x00, 0x00, 0x03, 0xAA, 0xBB, 0xCC,
-        ],
-    );
-
-    assert!(replies.is_empty());
-    let events = take(&events);
-    let [Event::MediaFrame(renderer, StreamKind::Video, frame)] = events.as_slice() else {
+/// Asserts that `events` are the one video frame [`media_data`] holds, for [`RENDERER`].
+fn assert_one_video_frame(events: &[Event]) {
+    let [Event::MediaFrame(renderer, StreamKind::Video, frame)] = events else {
         panic!("expected one video frame, got {events:?}");
     };
     assert_eq!(*renderer, RENDERER);
     assert_eq!(frame.buffer.timestamp_usec, Some(1000));
     assert_eq!(frame.data, [0xAA, 0xBB, 0xCC]);
+}
+
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §MsRdcMmrRpcMessage
+#[test]
+fn media_frame_is_routed_by_stream_index() {
+    let (mut client, events) = client_with_video_renderer();
+
+    let replies = process(&mut client, &media_data(0));
+
+    assert!(replies.is_empty());
+    assert_one_video_frame(&take(&events));
+}
+
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §MsRdcMmrRpcMessage (the `stream` field holds the remote demuxer handle when SinkInitParams field 4 is set)
+#[test]
+fn media_frame_is_routed_by_demuxer_handle_when_the_server_says_so() {
+    let (mut client, events) = started_client();
+    process(
+        &mut client,
+        &[
+            0x10, 0x02, // type: MSRDC_RPC
+            0x22, 0x0A, // control, 10 bytes
+            0x08, 0x00, //   type: SINK_INIT
+            0x18, 0x01, //   value: host version 1
+            0x4A, 0x04, //   sink_init, 4 bytes
+            0x08, 0x02, //     occlusion_version: 2
+            0x20, 0x01, //     stream_is_demuxer_handle: true
+        ],
+    );
+    process(&mut client, &SOURCE_INIT);
+    process(&mut client, &ACQUIRE_RENDERER);
+    process(&mut client, &R_INITIALIZE_VIDEO_ONLY);
+    process(&mut client, &DS_INITIALIZE_CALLBACK_H264);
+    take(&events);
+
+    process(&mut client, &media_data(0));
+    assert!(take(&events).is_empty(), "no stream has handle 0");
+
+    process(&mut client, &media_data(9));
+    assert_one_video_frame(&take(&events));
 }
 
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Playback
@@ -514,6 +569,59 @@ fn flush_is_answered_and_playback_calls_reach_the_handler() {
             Event::SetVolume(RENDERER, 0.5),
         ]
     );
+}
+
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Playback (RPC_R_SETPLAYBACKRATE carries `double_value`, RPC_R_SETLOOP `boolean_value`)
+#[test]
+fn playback_rate_and_loop_reach_the_handler() {
+    let (mut client, events) = client_with_video_renderer();
+
+    let rate = process(
+        &mut client,
+        &[
+            0x08, 0x07, 0x10, 0x01, 0x1A, 0x0E, // source 7, CAST_RPC, rpc of 14 bytes
+            0x08, 0x05, 0x10, 0xEB, 0x07, //   handle 5, RPC_R_SETPLAYBACKRATE (1003)
+            0x29, 0, 0, 0, 0, 0, 0, 0xF0, 0x3F, //   double_value: 1.0
+        ],
+    );
+    let looping = process(
+        &mut client,
+        &[
+            0x08, 0x07, 0x10, 0x01, 0x1A, 0x07, // source 7, CAST_RPC, rpc of 7 bytes
+            0x08, 0x05, 0x10, 0xEE, 0x07, //   handle 5, RPC_R_SETLOOP (1006)
+            0x30, 0x01, //   boolean_value: true
+        ],
+    );
+
+    assert!(rate.is_empty());
+    assert!(looping.is_empty());
+    assert_eq!(
+        take(&events),
+        [Event::SetPlaybackRate(RENDERER, 1.0), Event::SetLoop(RENDERER, true)]
+    );
+}
+
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Renderers and streams (the client ignores RPC_ACQUIRE_CDM)
+#[test]
+fn acquire_cdm_is_not_answered() {
+    let (mut client, events) = started_client();
+    process(&mut client, &SOURCE_INIT);
+    take(&events);
+
+    let replies = process(
+        &mut client,
+        &[
+            0x08, 0x07, // id: source 7
+            0x10, 0x01, // type: CAST_RPC
+            0x1A, 0x06, // rpc, 6 bytes
+            0x08, 0x00, //   handle: 0
+            0x10, 0x03, //   proc: RPC_ACQUIRE_CDM
+            0x18, 0x01, //   integer_value: CDM handle 1
+        ],
+    );
+
+    assert!(replies.is_empty());
+    assert!(take(&events).is_empty());
 }
 
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Playback
@@ -741,6 +849,42 @@ fn configure_layer_group_reaches_the_handler() {
                 ..LayerGroupParameters::default()
             }
         )]
+    );
+}
+
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Overlay and §MsRdcMmrControl (SET_RENDERER_MAPPING: renderer id in field 6, of which the client keeps the low 32 bits, and mapping id in field 3; DESTROY_LAYER_GROUP: mapping id in field 6)
+#[test]
+fn renderer_mapping_and_layer_group_removal_reach_the_handler() {
+    let (mut client, events) = started_client();
+
+    process(
+        &mut client,
+        &[
+            0x08, 0x07, // id: source 7
+            0x10, 0x02, // type: MSRDC_RPC
+            0x22, 0x0A, // control, 10 bytes
+            0x08, 0x03, //   type: SET_RENDERER_MAPPING
+            0x18, 0x03, //   value: mapping id 3
+            0x30, 0x85, 0x80, 0x80, 0x80, 0x10, //   target: renderer id 0x1_0000_0005
+        ],
+    );
+    process(
+        &mut client,
+        &[
+            0x08, 0x07, // id: source 7
+            0x10, 0x02, // type: MSRDC_RPC
+            0x22, 0x04, // control, 4 bytes
+            0x08, 0x05, //   type: DESTROY_LAYER_GROUP
+            0x30, 0x03, //   target: mapping id 3
+        ],
+    );
+
+    assert_eq!(
+        take(&events),
+        [
+            Event::RendererMapping(Some(SOURCE), 5, Some(3)),
+            Event::DestroyLayerGroup(Some(3))
+        ]
     );
 }
 
