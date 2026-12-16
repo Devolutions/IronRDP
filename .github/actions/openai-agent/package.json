@@ -5,6 +5,7 @@
   "description": "Bounded read-only OpenAI-compatible filesystem agent for GitHub Actions",
   "main": "dist/index.js",
   "engines": {
+    "npm": ">=11.17.0",
     "node": ">=24"
   },
   "scripts": {
