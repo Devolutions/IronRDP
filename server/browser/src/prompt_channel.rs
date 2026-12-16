@@ -14,6 +14,7 @@ use ironrdp_dvc::{
 use ironrdp_pdu::PduResult;
 use ironrdp_server::{DynamicChannelFactory, ServerEvent, ServerEventSender};
 use ironrdp_svc::ChannelFlags;
+use now_browser_pdu::now_proto_pdu::NowChannelCloseMsg;
 use now_browser_pdu::now_proto_pdu::ironrdp_core as now_core;
 use now_browser_pdu::{
     CLIENT_ALLOCATED_ID, NowBrowserCancelReason, NowBrowserCapsetMsg, NowBrowserContext, NowBrowserDecision,
@@ -264,7 +265,22 @@ impl Processor {
                 };
                 let server = NowBrowserCapsetMsg::new(concat!("ironrdp-browser ", env!("CARGO_PKG_VERSION")))
                     .with_prompt_caps(caps);
-                let reply = client.negotiate(&server);
+                let reply = match client.negotiate(&server) {
+                    Ok(reply) => reply,
+                    Err(error) => {
+                        // The client speaks another major version: close instead of replying, so its
+                        // prompts stay in the bottom bar.
+                        tracing::warn!(
+                            client = %client.client_name,
+                            version = client.version_major,
+                            "Client speaks an incompatible browser channel version"
+                        );
+                        open.caps = NowBrowserPromptCaps::empty();
+                        return NowChannelCloseMsg::from_error(error)
+                            .map(|close| vec![NowBrowserMessage::Close(close)])
+                            .unwrap_or_default();
+                    }
+                };
                 open.caps = reply.prompt_caps();
                 tracing::info!(client = %client.client_name, prompts = ?open.caps, "Client joined the browser channel");
                 vec![NowBrowserMessage::Capset(reply)]
@@ -551,6 +567,30 @@ mod tests {
             NowBrowserMessage::Capset(capset) => capset.prompt_caps(),
             other => panic!("expected a capset, got {other:?}"),
         }
+    }
+
+    // oracle: NOW-BROWSER capset: differing major versions close the channel with NOW_CODE_PROTOCOL_VERSION instead of
+    // a reply
+    // mutant: an incompatible client negotiated anyway and handed prompts it cannot read
+    #[test]
+    fn a_client_of_another_major_version_is_closed() {
+        let (channel, mut processor, _events) = open_channel(true);
+        let mut capset = NowBrowserCapsetMsg::new("future client").with_prompt_caps(NowBrowserPromptCaps::JS_DIALOG);
+        capset.version_major = 2;
+        let bytes = now_core::encode_vec(&NowBrowserMessage::Capset(capset)).expect("encode");
+
+        let replies = processor.process(7, &bytes).expect("process");
+
+        let [reply] = replies.as_slice() else {
+            panic!("expected one reply")
+        };
+        let mut encoded = vec![0; reply.size()];
+        reply.encode(&mut WriteCursor::new(&mut encoded)).expect("encode");
+        let NowBrowserMessage::Close(close) = take_message(&mut encoded).expect("decode").expect("whole") else {
+            panic!("expected a close");
+        };
+        assert!(close.to_result().is_err());
+        assert!(!channel.offer(&notification_request()));
     }
 
     // oracle: NOW-BROWSER capability negotiation: the server's reply holds the classes both sides support, and only those
