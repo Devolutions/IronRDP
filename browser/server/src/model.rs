@@ -180,6 +180,8 @@ pub struct Model {
     cursor: usize,
     anchor: usize,
     pending_surrogate: Option<u16>,
+    /// Wheel rotation over the file panel not yet worth a row, in wheel units.
+    file_wheel: i32,
     download_status: String,
     /// How printing goes, which the bottom bar shows beside the download status.
     print_status: String,
@@ -245,6 +247,7 @@ impl Model {
             cursor: 0,
             anchor: 0,
             pending_surrogate: None,
+            file_wheel: 0,
             download_status: String::new(),
             print_status: String::new(),
             passkeys: None,
@@ -530,6 +533,17 @@ impl Model {
         Ok(id)
     }
 
+    /// Readies the address field for an address the user is about to type, as Chrome does for a tab the user opens
+    /// blank: the field takes typing at once, and starts empty while the active tab shows a blank page.
+    pub fn await_address(&mut self) {
+        self.focus_address();
+        if self.address == BLANK_PAGE {
+            self.address.clear();
+            self.cursor = 0;
+            self.anchor = 0;
+        }
+    }
+
     pub fn activate(&mut self, id: i32) -> anyhow::Result<()> {
         ensure!(self.tabs.iter().any(|tab| tab.id == id), "unknown tab");
         self.active = id;
@@ -711,6 +725,29 @@ impl Model {
 
     fn inside(&self, x: i32, y: i32) -> bool {
         u32::try_from(x).is_ok_and(|x| x < self.width) && u32::try_from(y).is_ok_and(|y| y < self.height)
+    }
+
+    /// Scrolls the file panel by `delta` wheel units, positive away from the user, when (`x`, `y`) is on it, and
+    /// returns whether it was. A notch scrolls [`FILE_WHEEL_ROWS`] rows; finer wheels add up to whole rows.
+    pub fn file_wheel(&mut self, x: i32, y: i32, delta: i32) -> bool {
+        let over = self.chooser.is_some()
+            && self.inside(x, y)
+            && self.download_top().is_some_and(|top| i64::from(top) <= i64::from(y));
+        if !over {
+            return false;
+        }
+        let units = self.file_wheel.saturating_add(delta);
+        let per_row = WHEEL_NOTCH / FILE_WHEEL_ROWS;
+        let lines = units / per_row;
+        self.file_wheel = units % per_row;
+        let rows = self.chrome.file_rows();
+        if let Some(chooser) = self.chooser.as_mut()
+            && lines != 0
+        {
+            // Turning the wheel away from the user moves up the list.
+            chooser.scroll(isize::try_from(-lines).unwrap_or(0), rows);
+        }
+        true
     }
 
     /// What of the chrome is at (`x`, `y`), or `None` outside it.
@@ -1352,11 +1389,20 @@ impl Model {
     }
 }
 
+/// The page a new tab opens on before the user types an address.
+const BLANK_PAGE: &str = "about:blank";
+
+/// Wheel units in one notch of a mouse wheel.
+const WHEEL_NOTCH: i32 = 120;
+
+/// Rows the file panel scrolls for each notch of the wheel, as Windows lists do by default.
+const FILE_WHEEL_ROWS: i32 = 3;
+
 /// What a tab's strip entry calls it: its title, else its address while that says more than a blank page.
 fn tab_title(tab: &Tab) -> &str {
     if !tab.title.is_empty() {
         &tab.title
-    } else if tab.url == "about:blank" {
+    } else if tab.url == BLANK_PAGE {
         ""
     } else {
         &tab.url

@@ -374,8 +374,11 @@ impl Input {
         None
     }
 
-    fn wheel(&self, model: &Model, engine: &Engine, x: i32, y: i32) {
+    fn wheel(&self, model: &mut Model, engine: &Engine, x: i32, y: i32) {
         let (px, py) = self.coords();
+        if y != 0 && model.file_wheel(px, py, y) {
+            return;
+        }
         if model.content_point(px, py).is_some()
             && let Some(host) = engine.browser(model.active_id()).and_then(|browser| browser.host())
         {

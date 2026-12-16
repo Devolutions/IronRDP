@@ -42,6 +42,8 @@ static STARTUP_INTERRUPT: AtomicBool = AtomicBool::new(false);
 
 /// Environment variable holding the logon password; startup removes it so CEF's child processes do not inherit it.
 const PASSWORD_ENV: &str = "IRONRDP_BROWSER_PASSWORD";
+/// The page a tab the user opens shows until they type an address.
+const BLANK_PAGE: &str = "about:blank";
 
 /// The logon password taken from [`PASSWORD_ENV`] at startup, if it was set.
 static ENV_PASSWORD: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
@@ -1479,6 +1481,21 @@ fn open_tab(model: &mut Model, engine: &mut native::Engine, input: &mut input::I
     Ok(())
 }
 
+/// Opens a blank tab for the user, as the new tab button does, ready for an address: typing goes to the address field
+/// rather than to the page, as in Chrome. Pages that open tabs go through [`open_tab`] and leave the focus alone.
+fn open_blank_tab(model: &mut Model, engine: &mut native::Engine, input: &mut input::Input) -> anyhow::Result<()> {
+    let before = model.active_id();
+    open_tab(model, engine, input, BLANK_PAGE)?;
+    let id = model.active_id();
+    if id != before {
+        model.await_address();
+        if let Some(host) = engine.browser(id).and_then(|browser| browser.host()) {
+            host.set_focus(0);
+        }
+    }
+    Ok(())
+}
+
 /// Whether a typed address names its scheme, as `https://example.com` and `about:blank` do; `example.com`,
 /// `localhost:3000` and `127.0.0.1:8080/page` name none, so the address bar completes them with [`default_scheme`].
 ///
@@ -1591,6 +1608,9 @@ fn update_choosers(model: &mut Model, engine: &native::Engine, choosers: &mut Fi
         let client = choosers.uploads.client_name();
         tracing::info!(drives = drives.len(), mode = ?request.mode, "File panel opened");
         model.open_chooser(Chooser::new(request, &client, drives.clone()))?;
+        if let Some(files::Step::Browse { drive, path }) = model.chooser_mut().and_then(Chooser::start) {
+            choosers.job = Some(choosers.uploads.list(drive, path));
+        }
         changed = true;
     }
     choosers.opened = waiting;
@@ -1808,7 +1828,7 @@ fn perform(
                 model.text(&text);
             }
         }
-        Action::NewTab => open_tab(model, engine, input, "about:blank")?,
+        Action::NewTab => open_blank_tab(model, engine, input)?,
         Action::Activate { id } => {
             model.activate(id)?;
             engine.activate(id);
@@ -1817,7 +1837,7 @@ fn perform(
             engine.close(id)?;
             model.close_tab(id)?;
             if model.tabs().is_empty() {
-                open_tab(model, engine, input, "about:blank")?;
+                open_blank_tab(model, engine, input)?;
             } else {
                 engine.activate(model.active_id());
             }

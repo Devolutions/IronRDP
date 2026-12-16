@@ -133,6 +133,9 @@ pub struct View {
     pub can_page_down: bool,
 }
 
+/// The drive name a client gives its user's Downloads folder, where save choosers start.
+pub const DOWNLOADS_DRIVE: &str = "Downloads";
+
 /// A chooser a page opened, as the panel browses for it.
 #[derive(Debug, Clone)]
 pub struct Chooser {
@@ -185,6 +188,20 @@ impl Chooser {
 
     pub fn request(&self) -> &Request {
         &self.request
+    }
+
+    /// Opens the folder a chooser starts in, if it has one: a save chooser opens the client's Downloads folder
+    /// when the client redirects it as a [`DOWNLOADS_DRIVE`] drive. Other choosers start on the drive list.
+    pub fn start(&mut self) -> Option<Step> {
+        if self.request.mode != Mode::Save || self.place.is_some() || self.opening.is_some() {
+            return None;
+        }
+        let drive = self
+            .drives
+            .iter()
+            .find(|drive| drive.name.eq_ignore_ascii_case(DOWNLOADS_DRIVE))?
+            .id;
+        Some(self.open(drive, Vec::new()))
     }
 
     /// Whether files are uploading, which leaves only cancelling.
@@ -487,9 +504,15 @@ impl Chooser {
     /// Scrolls by `pages` of `rows` rows.
     pub fn page(&mut self, pages: isize, rows: usize) {
         let rows = rows.clamp(1, ROW_SLOTS);
+        self.scroll(pages.saturating_mul(rows.cast_signed()), rows);
+    }
+
+    /// Scrolls by `lines` rows, down when positive, with `rows` rows shown; the focus stays on a shown row.
+    pub fn scroll(&mut self, lines: isize, rows: usize) {
+        let rows = rows.clamp(1, ROW_SLOTS);
         let last = self.len().saturating_sub(rows);
         let first = self.first.min(last);
-        self.first = first.saturating_add_signed(pages * rows as isize).min(last);
+        self.first = first.saturating_add_signed(lines).min(last);
         self.focus = self.focus.clamp(self.first, self.first + rows - 1);
     }
 
@@ -954,6 +977,50 @@ mod tests {
         // mutant: paging past the end would leave rows blank.
         assert_eq!(chooser.view(10).rows.len(), 10);
         assert!(!chooser.view(10).can_page_down);
+    }
+
+    #[test]
+    fn the_wheel_scrolls_by_rows_within_the_listing() {
+        let entries = (0..25).map(|index| entry(&format!("{index:02}"), false, 1)).collect();
+        let mut chooser = browsing(false, entries);
+        chooser.scroll(3, 10);
+        // oracle: three rows down shows rows 3 to 12, and the focus follows onto a shown row.
+        let view = chooser.view(10);
+        assert_eq!(view.rows.first().map(|row| row.name.as_str()), Some("03"));
+        assert!(view.rows[0].focused);
+        chooser.scroll(-1, 10);
+        assert_eq!(chooser.view(10).rows.first().map(|row| row.name.as_str()), Some("02"));
+        chooser.scroll(100, 10);
+        // mutant: scrolling past the end would leave rows blank.
+        assert_eq!(chooser.view(10).rows.first().map(|row| row.name.as_str()), Some("15"));
+        chooser.scroll(-100, 10);
+        assert_eq!(chooser.view(10).rows.first().map(|row| row.name.as_str()), Some("00"));
+    }
+
+    #[test]
+    fn saves_start_in_the_clients_downloads_folder() {
+        let mut with_downloads = drives();
+        with_downloads.push(Drive {
+            id: 27,
+            name: "Downloads".to_owned(),
+        });
+        let mut chooser = Chooser::new(with_mode(Mode::Save, &[]), "DESK", with_downloads.clone());
+        // oracle: the Downloads drive's root is listed first, as if the user had opened it.
+        assert_eq!(
+            chooser.start(),
+            Some(Step::Browse {
+                drive: 27,
+                path: Vec::new()
+            })
+        );
+        // mutant: starting again while the listing is on its way would list it twice.
+        assert_eq!(chooser.start(), None);
+
+        // Uploads start on the drive list, as does a save from a client that redirects no Downloads folder.
+        let mut upload = Chooser::new(with_mode(Mode::Open, &[]), "DESK", with_downloads);
+        assert_eq!(upload.start(), None);
+        let mut save = Chooser::new(with_mode(Mode::Save, &[]), "DESK", drives());
+        assert_eq!(save.start(), None);
     }
 
     /// A chooser of `mode` showing the root of drive 5, listed with `entries`.

@@ -155,3 +155,36 @@ fn a_save_panel_takes_typed_text_for_its_file_name() {
     assert!(!model.takes_text());
     assert!(!model.text_utf16(u16::from(b'a')));
 }
+
+#[test]
+fn the_wheel_scrolls_the_panel_and_leaves_the_page_alone() {
+    let mut model = Model::new(WIDTH, HEIGHT).unwrap();
+    model.open_chooser(chooser(model.active_id(), false)).unwrap();
+    let top = HEIGHT - (82 + 9 * 28);
+    model.click(row_point(top, 1).0, row_point(top, 1).1);
+    let entries = (0..30)
+        .map(|index| Entry {
+            name: format!("{index:02}.png"),
+            directory: false,
+            size: 1,
+        })
+        .collect();
+    model.chooser_mut().unwrap().listed(Ok((entries, false)));
+    let first = |model: &Model| model.chooser().unwrap().view(9).rows[0].name.clone();
+    let (x, y) = row_point(top, 4);
+    // oracle: a notch toward the user scrolls three rows down the list, as Windows lists do.
+    assert!(model.file_wheel(x, y, -120));
+    assert_eq!(first(&model), "03.png");
+    // A fine wheel adds up to whole rows.
+    assert!(model.file_wheel(x, y, 40));
+    assert_eq!(first(&model), "02.png");
+    assert!(model.file_wheel(x, y, 20));
+    assert!(model.file_wheel(x, y, 20));
+    assert_eq!(first(&model), "01.png");
+    // mutant: a wheel over the page above the panel would scroll the panel instead of the page.
+    assert!(!model.file_wheel(x, i32::try_from(top).unwrap() - 1, -120));
+    assert_eq!(first(&model), "01.png");
+
+    model.close_chooser().unwrap();
+    assert!(!model.file_wheel(x, y, -120));
+}

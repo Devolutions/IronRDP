@@ -549,3 +549,32 @@ fn incremental_composition_matches_a_full_composition_and_reports_only_what_chan
     model.close_tab(second).unwrap();
     compose_checked(&mut model, &mut frame);
 }
+
+#[test]
+fn a_tab_opened_blank_waits_for_a_typed_address() {
+    let mut model = model();
+    let first = model.active_id();
+    model
+        .update_tab(first, None, Some("https://a.test"), Some(false), None)
+        .unwrap();
+    model.new_tab("about:blank").unwrap();
+    // Pages that open tabs leave the address field alone.
+    assert!(!model.address_focused());
+    model.await_address();
+    // oracle: Chrome's new tab takes typing in an empty address field.
+    assert!(model.address_focused());
+    assert_eq!(model.address(), "");
+    assert!(model.takes_text());
+    model.text("example.test");
+    assert_eq!(model.address(), "example.test");
+    model
+        .update_tab(model.active_id(), None, Some("about:blank"), Some(false), None)
+        .unwrap();
+    // mutant: the blank page finishing loading would put about:blank back over what was typed.
+    assert_eq!(model.address(), "example.test");
+
+    model.activate(first).unwrap();
+    model.await_address();
+    // Focusing a tab with a page selects its address rather than clearing it.
+    assert_eq!(model.address(), "https://a.test");
+}
