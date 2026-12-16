@@ -96,7 +96,7 @@ impl Engine {
         match self {
             Self::IronRdp => {
                 let client = instantiate(ironrdpax::DllGetClassObject, &CLSID_IRONRDP_ACTIVEX)
-                    .map_err(|error| explain("The IronRDP control could not be created", &error))?;
+                    .map_err(|error| explain("the IronRDP control could not be created", &error))?;
                 Ok(Hosted {
                     client,
                     class: "IronRDP.ActiveX",
@@ -228,6 +228,7 @@ mod tests {
 
     #[test]
     fn the_linked_control_answers_the_interface_the_shell_drives_it_through() {
+        // oracle: the control's registration, whose version-independent ProgID is IronRDP.ActiveX (crates/ironrdp-activex/src/registration.rs).
         let hosted = Engine::IronRdp.activate().expect("the linked control is created");
         assert!(hosted.module.is_none());
         assert_eq!(hosted.class, "IronRDP.ActiveX");

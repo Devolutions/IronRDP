@@ -86,8 +86,8 @@ struct AfterLogin {
 enum Outcome {
     Nothing,
     Status(String),
-    /// The server accepted the sign-in: the window shows the session if it is not shown yet, and what the sign-in records is written.
-    SignedIn {
+    /// The connection or sign-in progressed: the window shows the session if it is not shown yet, and what a completed sign-in records is written.
+    Progressed {
         enter: bool,
         after: Option<AfterLogin>,
     },
@@ -352,9 +352,9 @@ fn initial_profile(command: &cli::Command, default_path: Option<&Path>) -> Initi
     };
     match store::load_default(default_path) {
         Ok(loaded) => Initial {
+            messages: files::notes(&loaded),
             profile: loaded.profile,
             path: None,
-            messages: Vec::new(),
             readable: true,
             from_default: true,
         },
@@ -995,7 +995,7 @@ impl Shell {
         match self.apply_event(generation, event) {
             Outcome::Nothing => {}
             Outcome::Status(text) => self.status.set(text),
-            Outcome::SignedIn { enter, after } => {
+            Outcome::Progressed { enter, after } => {
                 if enter {
                     self.enter_session();
                 }
@@ -1036,13 +1036,18 @@ impl Shell {
         };
         match event {
             Event::Connecting => Outcome::Status("Connecting".to_owned()),
-            Event::Connected => Outcome::Status("Logging on".to_owned()),
+            // The logon screen can wait for input, such as a notice or a password change, so it is shown before logon completes.
+            Event::Connected if self.mode.get_untracked() == Mode::Connecting => Outcome::Progressed {
+                enter: true,
+                after: None,
+            },
+            Event::Connected => Outcome::Nothing,
             Event::LoginComplete => {
                 session.signed_in = true;
                 let enter = self.mode.get_untracked() == Mode::Connecting;
                 let after = session.after_login.take();
                 if enter || after.is_some() {
-                    Outcome::SignedIn { enter, after }
+                    Outcome::Progressed { enter, after }
                 } else {
                     Outcome::Nothing
                 }
@@ -1147,6 +1152,14 @@ impl Shell {
             WindowState::Normal
         };
         self.check("The window could not change its state", window.set_window_state(state));
+        let multimon = self.session.borrow().as_ref().is_some_and(|session| session.multimon);
+        if let (true, true, Some(handle)) = (on, multimon, self.window_handle()) {
+            // UNTESTED: a multi-monitor session must cover every monitor, not only the window's; check with two or more monitors after changing full screen handling.
+            self.check(
+                "The window could not cover all monitors",
+                win::span_monitors(handle).map_err(|error| rustolonia::Error::InvalidValue(error.message())),
+            );
+        }
         let desktop = self.session.borrow().as_ref().map(|session| session.desktop);
         if let (false, Some(desktop)) = (on, desktop) {
             // The size set before entering full screen is not kept as the size to return to.

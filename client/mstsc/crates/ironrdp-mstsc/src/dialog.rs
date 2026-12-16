@@ -70,27 +70,13 @@ pub(crate) fn view(shell: &Rc<Shell>) -> El<Canvas> {
     });
 
     let tab = form.tab;
-    let pages: [El<Border>; 5] = [
-        Show::when(shell.scope.memo(move || expanded.get() && tab.get() == 0), {
-            let shell = Rc::clone(shell);
-            move || general_page(&shell)
-        }),
-        Show::when(shell.scope.memo(move || expanded.get() && tab.get() == 1), {
-            let shell = Rc::clone(shell);
-            move || display_page(&shell)
-        }),
-        Show::when(shell.scope.memo(move || expanded.get() && tab.get() == 2), {
-            let shell = Rc::clone(shell);
-            move || resources_page(&shell)
-        }),
-        Show::when(shell.scope.memo(move || expanded.get() && tab.get() == 3), {
-            let shell = Rc::clone(shell);
-            move || experience_page(&shell)
-        }),
-        Show::when(shell.scope.memo(move || expanded.get() && tab.get() == 4), {
-            let shell = Rc::clone(shell);
-            move || advanced_page(&shell)
-        }),
+    type Page = fn(&Rc<Shell>) -> El<Canvas>;
+    let pages: [Page; 5] = [
+        general_page,
+        display_page,
+        resources_page,
+        experience_page,
+        advanced_page,
     ];
 
     let mut root = Canvas::el()
@@ -122,9 +108,12 @@ pub(crate) fn view(shell: &Rc<Shell>) -> El<Canvas> {
             .width(WIDTH)
             .height(EXPANDED_HEIGHT),
         );
-    for page in pages {
+    for (index, page) in (0..).zip(pages) {
+        let shown = shell.scope.memo(move || expanded.get() && tab.get() == index);
+        let page_shell = Rc::clone(shell);
         root = root.child(
-            page.canvas_left(0.0)
+            Show::when(shown, move || page(&page_shell))
+                .canvas_left(0.0)
                 .canvas_top(0.0)
                 .width(WIDTH)
                 .height(EXPANDED_HEIGHT),

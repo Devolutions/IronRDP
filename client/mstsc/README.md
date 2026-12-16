@@ -187,6 +187,7 @@ The client does not check signatures on `.rdp` files.
 The control returns `E_NOTIMPL` for many stock `mstsc` settings, so the dialog sets only the ones it accepts.
 A control the client cannot wire is dimmed and explained in its tooltip.
 A `.rdp` file that asks for an unsupported feature, such as RemoteApp or USB redirection, is opened, and the client names what it will ignore.
+A `drivestoredirect` value other than `*` shares no drive and is saved back unchanged.
 
 ## Artwork
 

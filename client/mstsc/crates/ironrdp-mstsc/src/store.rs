@@ -33,27 +33,37 @@ pub(crate) fn read_rdp(path: &Path) -> io::Result<Loaded> {
 }
 
 /// Writes UTF-16 with a byte order mark and CRLF line ends, which is the encoding `mstsc` writes.
+///
+/// A hidden or system file, such as an opened `Default.rdp`, keeps those attributes.
 pub(crate) fn write_rdp(path: &Path, profile: &Profile) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, encode(&profile.to_properties()))
+    use std::os::windows::fs::MetadataExt as _;
+    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM};
+
+    let kept = std::fs::metadata(path).map_or(0, |metadata| {
+        metadata.file_attributes() & (FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0)
+    });
+    write_with_attributes(path, profile, kept)
 }
 
 /// Writes the default profile as stock `mstsc` keeps it: a hidden file, which stays hidden when it is replaced.
 pub(crate) fn write_default(path: &Path, profile: &Profile) -> io::Result<()> {
-    use std::os::windows::fs::OpenOptionsExt as _;
     use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+
+    write_with_attributes(path, profile, FILE_ATTRIBUTE_HIDDEN.0)
+}
+
+fn write_with_attributes(path: &Path, profile: &Profile, attributes: u32) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt as _;
 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    // Replacing a hidden file fails unless the new attributes keep it hidden.
+    // Replacing a hidden or system file fails unless the new attributes keep them.
     std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
-        .attributes(FILE_ATTRIBUTE_HIDDEN.0)
+        .attributes(attributes)
         .open(path)?
         .write_all(&encode(&profile.to_properties()))
 }
@@ -222,7 +232,7 @@ mod tests {
 
     #[test]
     fn the_default_profile_is_created_hidden_and_stays_hidden_when_replaced() {
-        // oracle: the article's evidence and stock `mstsc` behaviour: Documents\Default.rdp is a hidden file.
+        // oracle: stock `mstsc` behaviour as probed: Documents\Default.rdp is a hidden file.
         use std::os::windows::fs::MetadataExt as _;
         use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
 
@@ -243,6 +253,11 @@ mod tests {
         write_default(&path, &second).expect("replaced");
         assert!(hidden(&path));
         assert_eq!(load_default(&path).expect("read").profile, second);
+
+        // An explicitly opened Default.rdp is saved through the ordinary path, which must also keep it hidden.
+        write_rdp(&path, &first).expect("saved as an opened file");
+        assert!(hidden(&path));
+        assert_eq!(read_rdp(&path).expect("read").profile, first);
         drop(std::fs::remove_dir_all(path.parent().expect("parent")));
     }
 

@@ -190,7 +190,7 @@ mod tests {
 
     #[test]
     fn sizes_keep_the_connection_alignment_and_limit() {
-        // oracle: the desktop size rule of the connection, `Profile::desktop_size_for`: width a multiple of 4, height even, at most 8192.
+        // oracle: [MS-RDPEDISP] 2.2.2.2.1 caps each dimension at 8192 and requires it even; the multiple-of-4 width is this client's own rounding, pinned as a mutant guard.
         let layout = Layout::for_window((1366, 767), 96).expect("a nonempty window");
         assert_eq!((layout.width, layout.height), (1364, 766));
         let layout = Layout::for_window((9000, 9000), 96).expect("a nonempty window");

@@ -77,9 +77,12 @@ function Assert-Connect {
             [Windows.Automation.AutomationElement]::AutomationIdProperty, 'PART_EditableTextBox'
         )
     )
-    if (-not $computer -or
-        $computer.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value -ne '') {
-        throw 'The test Computer field was changed; refusing to connect'
+    if (-not $computer) { throw 'The Computer field was not found' }
+    $value = $computer.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
+    # Public mode still opens Documents\Default.rdp, which may name a computer; public mode never writes it back.
+    if ($value.Current.Value -ne '') { $value.SetValue('') }
+    if ($value.Current.Value -ne '') {
+        throw 'The test Computer field could not be cleared; refusing to connect'
     }
     if ([DialogKeyboard]::Dialog($client.Id) -ne [IntPtr]::Zero) { throw 'An unexpected dialog is already open' }
     Send-Key 13

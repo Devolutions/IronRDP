@@ -245,14 +245,8 @@ pub(crate) fn size_bar(window: HWND, size: (i32, i32)) -> Result<()> {
                 & !isize::try_from(WS_EX_APPWINDOW.0).expect("window style fits isize"),
         ),
     ] {
-        // SAFETY: setting this thread's error value has no preconditions.
-        unsafe { SetLastError(WIN32_ERROR(0)) };
         // SAFETY: the window and style index are valid.
-        let previous = unsafe { SetWindowLongPtrW(window, index, value) };
-        // SAFETY: reads only this thread's error value.
-        if previous == 0 && unsafe { GetLastError() } != WIN32_ERROR(0) {
-            return Err(windows_core::Error::from_thread());
-        }
+        checked_long_write(|| unsafe { SetWindowLongPtrW(window, index, value) })?;
     }
     // SAFETY: the caller owns this live bar window.
     unsafe {
@@ -573,27 +567,31 @@ pub(crate) fn shadow_bar(window: HWND, owner: HWND, high_contrast: bool) -> Resu
         // SAFETY: only this bar is hidden.
         _ = unsafe { ShowWindow(window, SW_HIDE) };
     }
-    // SAFETY: setting this thread's error value has no preconditions.
-    unsafe { SetLastError(WIN32_ERROR(0)) };
     // SAFETY: the class belongs only to this bar, and the style preserves all unrelated bits.
-    let previous = unsafe {
+    let result = checked_long_write(|| unsafe {
         SetClassLongPtrW(
             window,
             GCL_STYLE,
             isize::try_from(next).expect("class style fits isize"),
         )
-    };
-    // SAFETY: reads only this thread's error value.
-    let result = if previous == 0 && unsafe { GetLastError() } != WIN32_ERROR(0) {
-        Err(windows_core::Error::from_thread())
-    } else {
-        Ok(())
-    };
+    });
     if visible {
         // SAFETY: restoring this bar's visibility does not activate it.
         _ = unsafe { ShowWindow(window, SW_SHOWNOACTIVATE) };
     }
     result
+}
+
+/// Runs a `SetWindowLongPtrW`-style write, which reports failure only through a zero result and the thread's error value.
+fn checked_long_write<T: Default + PartialEq>(write: impl FnOnce() -> T) -> Result<()> {
+    // SAFETY: setting this thread's error value has no preconditions.
+    unsafe { SetLastError(WIN32_ERROR(0)) };
+    let previous = write();
+    // SAFETY: reads only this thread's error value.
+    if previous == T::default() && unsafe { GetLastError() } != WIN32_ERROR(0) {
+        return Err(windows_core::Error::from_thread());
+    }
+    Ok(())
 }
 
 pub(crate) fn round_bar(window: HWND) -> Result<()> {
@@ -650,6 +648,26 @@ pub(crate) fn monitor_bounds(window: HWND) -> Result<RECT> {
     // SAFETY: `info` has the required size and is valid for writes.
     unsafe { GetMonitorInfoW(monitor, &mut info).ok()? };
     Ok(info.rcMonitor)
+}
+
+/// Covers the bounding rectangle of every monitor with `window`, which is how a multi-monitor session fills the screens.
+pub(crate) fn span_monitors(window: HWND) -> Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    };
+
+    let [left, top, width, height] = [
+        SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+        SM_CXVIRTUALSCREEN,
+        SM_CYVIRTUALSCREEN,
+    ]
+    .map(|metric| {
+        // SAFETY: querying a system metric has no preconditions.
+        unsafe { GetSystemMetrics(metric) }
+    });
+    // SAFETY: the window is live and belongs to this thread.
+    unsafe { SetWindowPos(window, None, left, top, width, height, SWP_NOACTIVATE | SWP_NOZORDER) }
 }
 
 /// The pointer position in physical screen pixels.

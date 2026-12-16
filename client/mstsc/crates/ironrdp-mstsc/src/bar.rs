@@ -227,10 +227,10 @@ impl Autohide {
                 self.linger.set(LINGER);
                 return Step::Stay;
             }
-            return if now.saturating_duration_since(self.last_active.get()) >= self.linger.get() {
-                Step::Conceal
-            } else {
+            return if now.saturating_duration_since(self.last_active.get()) < self.linger.get() {
                 Step::Stay
+            } else {
+                Step::Conceal
             };
         }
         if pinned {
@@ -244,10 +244,10 @@ impl Autohide {
         }
         match self.resting.get() {
             Some((at, since)) if squared_distance(pointer, at) <= i64::from(self.slop.0) * i64::from(self.slop.1) => {
-                if now.saturating_duration_since(since) >= DWELL {
-                    Step::Reveal
-                } else {
+                if now.saturating_duration_since(since) < DWELL {
                     Step::Stay
+                } else {
+                    Step::Reveal
                 }
             }
             _ => {

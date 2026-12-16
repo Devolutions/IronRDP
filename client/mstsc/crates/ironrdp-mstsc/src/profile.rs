@@ -352,6 +352,12 @@ impl Profile {
         for key in MODELED_KEYS {
             unmodeled.remove(key);
         }
+        // Only "all drives" is modelled; any other selection is kept as written and shares no drive.
+        let drives = text("drivestoredirect").unwrap_or_default();
+        let redirect_drives = drives.trim() == "*";
+        if !redirect_drives && !drives.trim().is_empty() {
+            unmodeled.insert("drivestoredirect", drives);
+        }
 
         Self {
             address: text("full address").unwrap_or_default(),
@@ -377,7 +383,7 @@ impl Profile {
             audio_capture: flag("audiocapturemode", default.audio_capture),
             redirect_printers: flag("redirectprinters", default.redirect_printers),
             redirect_clipboard: flag("redirectclipboard", default.redirect_clipboard),
-            redirect_drives: text("drivestoredirect").is_some_and(|drives| !drives.is_empty()),
+            redirect_drives,
             redirect_smart_cards: flag("redirectsmartcards", default.redirect_smart_cards),
             redirect_ports: flag("redirectcomports", default.redirect_ports),
             connection_type,
@@ -412,8 +418,12 @@ impl Profile {
         properties.insert("redirectclipboard", self.redirect_clipboard);
         properties.insert("redirectsmartcards", self.redirect_smart_cards);
         properties.insert("redirectcomports", self.redirect_ports);
-        // Only whether drives are shared is modelled, so the selection is "all drives" or none.
-        properties.insert("drivestoredirect", if self.redirect_drives { "*" } else { "" });
+        // Turning drive sharing on selects all drives; otherwise a selection kept from the file is written back unchanged.
+        if self.redirect_drives {
+            properties.insert("drivestoredirect", "*");
+        } else if self.unmodeled.get::<&str>("drivestoredirect").is_none() {
+            properties.insert("drivestoredirect", "");
+        }
         properties.insert("connection type", self.connection_type.value());
         properties.insert("networkautodetect", self.connection_type == ConnectionType::Detect);
         properties.insert("disable wallpaper", !self.experience.wallpaper);
@@ -433,12 +443,21 @@ impl Profile {
 
     /// The `.rdp` keys the control cannot honour, with what the file asks for, so the shell can say what it ignores.
     pub(crate) fn unsupported_requests(&self) -> Vec<&'static str> {
-        let wants = |key: &str| self.unmodeled.get::<i32>(key).is_some_and(|value| value != 0);
+        let wants = |key: &str| {
+            self.unmodeled.get::<i32>(key).is_some_and(|value| value != 0)
+                || self
+                    .unmodeled
+                    .get::<&str>(key)
+                    .is_some_and(|value| !value.trim().is_empty())
+        };
         let mut found = Vec::new();
         for (key, label) in UNSUPPORTED_FLAGS {
             if wants(key) {
                 found.push(*label);
             }
+        }
+        if !self.redirect_drives && wants("drivestoredirect") {
+            found.push("sharing only some local drives");
         }
         if self.audio_playback == AudioPlayback::Remote {
             found.push("playing audio on the remote computer");
@@ -742,6 +761,36 @@ mod tests {
         assert_eq!(
             profile.unsupported_requests(),
             ["restricted administration mode", "playing audio on the remote computer"]
+        );
+    }
+
+    #[test]
+    fn a_drive_selection_other_than_all_drives_shares_none_and_is_saved_unchanged() {
+        // oracle: Microsoft's RDP file reference: `drivestoredirect` "*" shares all drives, while "C:\;" names only C:.
+        let mut properties = PropertySet::new();
+        properties.insert("drivestoredirect", "C:\\;");
+        let profile = Profile::from_properties(&properties);
+        assert!(!profile.redirect_drives);
+        assert!(
+            profile
+                .unsupported_requests()
+                .contains(&"sharing only some local drives")
+        );
+        assert_eq!(profile.to_properties().get::<&str>("drivestoredirect"), Some("C:\\;"));
+
+        properties.insert("drivestoredirect", "*");
+        assert!(Profile::from_properties(&properties).redirect_drives);
+    }
+
+    #[test]
+    fn string_valued_device_requests_are_reported_as_unsupported() {
+        // oracle: Microsoft's RDP file reference: `devicestoredirect` and `usbdevicestoredirect` take "*" or device IDs.
+        let mut properties = PropertySet::new();
+        properties.insert("devicestoredirect", "*");
+        properties.insert("usbdevicestoredirect", "");
+        assert_eq!(
+            Profile::from_properties(&properties).unsupported_requests(),
+            ["plug-and-play device redirection"]
         );
     }
 
