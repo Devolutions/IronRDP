@@ -1844,6 +1844,87 @@ pub fn egfx_rfx_decode(data: &[u8]) {
     }
 }
 
+/// Panic, sanitizer, and differential executor oracle for the RemoteFX Progressive decoder
+/// ([MS-RDPEGFX 2.2.4.2]).
+///
+/// The first four bytes choose the surface width and height, and the rest is fed as a progressive
+/// bitmap stream to the sequential decoder and two distinct [`TileExecutor`] implementations.
+///
+/// # Panics
+///
+/// Panics (reporting the bug to libFuzzer) when an executor decoder disagrees with the sequential
+/// decoder on success, decoded tiles, or error message.
+///
+/// [MS-RDPEGFX 2.2.4.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/fc5e73c6-5321-41f7-ac00-027f7517a7a5
+#[expect(clippy::panic, reason = "panic is the libFuzzer bug-reporting mechanism")]
+pub fn egfx_progressive_decode(data: &[u8]) {
+    use ironrdp_graphics::progressive::{ProgressiveDecoder, TileExecutor, TileJob};
+
+    struct ReverseExecutor;
+    impl TileExecutor for ReverseExecutor {
+        fn run(&self, jobs: &mut [TileJob<'_>]) {
+            for job in jobs.iter_mut().rev() {
+                job.run();
+            }
+        }
+    }
+
+    struct PartialDoubleExecutor;
+    impl TileExecutor for PartialDoubleExecutor {
+        fn run(&self, jobs: &mut [TileJob<'_>]) {
+            for job in jobs.iter_mut().step_by(2) {
+                job.run();
+                job.run();
+            }
+        }
+    }
+
+    let [w0, w1, h0, h1, stream @ ..] = data else {
+        return;
+    };
+    let width = u16::from_le_bytes([*w0, *w1]);
+    let height = u16::from_le_bytes([*h0, *h1]);
+
+    let mut serial = ProgressiveDecoder::new();
+    let mut reverse = ProgressiveDecoder::with_executor(Box::new(ReverseExecutor));
+    let mut partial = ProgressiveDecoder::with_executor(Box::new(PartialDoubleExecutor));
+
+    let expected = serial.decode_bitmap(1, 0, width, height, stream);
+    let results = [
+        ("reverse", reverse.decode_bitmap(1, 0, width, height, stream)),
+        ("partial_double", partial.decode_bitmap(1, 0, width, height, stream)),
+    ];
+
+    // oracle: mutant executor/serial decode divergence or wire-order error mismatch on untrusted input
+    for (name, res) in results {
+        match (&expected, res) {
+            (Ok(expected_tiles), Ok(actual_tiles)) => {
+                assert_eq!(actual_tiles.len(), expected_tiles.len(), "{name}: tile count mismatch");
+                for (a, b) in actual_tiles.iter().zip(expected_tiles.iter()) {
+                    assert_eq!(
+                        (a.x_idx, a.y_idx, &a.update_rectangles, &a.pixels),
+                        (b.x_idx, b.y_idx, &b.update_rectangles, &b.pixels),
+                        "{name}: decoded tile mismatch"
+                    );
+                }
+            }
+            (Err(expected_err), Err(actual_err)) => {
+                assert_eq!(
+                    actual_err.to_string(),
+                    expected_err.to_string(),
+                    "{name}: error mismatch"
+                );
+            }
+            (Ok(_), Err(actual_err)) => {
+                panic!("{name}: executor failed where serial succeeded: {actual_err}");
+            }
+            (Err(expected_err), Ok(_)) => {
+                panic!("{name}: executor succeeded where serial failed: {expected_err}");
+            }
+        }
+    }
+}
+
 /// Surface-lifecycle state-machine oracle for the EGFX graphics pipeline client.
 ///
 /// Sibling of [`egfx_multi_frame`] with two distinct properties:
