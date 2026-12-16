@@ -1780,6 +1780,10 @@ impl<R: Role> SvcProcessor for Cliprdr<R> {
         Self::CHANNEL_NAME
     }
 
+    fn max_message_size(&self) -> Option<usize> {
+        self.backend.max_message_size()
+    }
+
     fn start(&mut self) -> PduResult<Vec<SvcMessage>> {
         if self.state != CliprdrState::Initialization {
             error!("Attempted to start clipboard static virtual channel in invalid state");

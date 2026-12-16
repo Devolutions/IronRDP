@@ -64,6 +64,19 @@ pub trait ClipboardMessageProxy: core::fmt::Debug + Send {
 
 /// OS-specific clipboard backend interface.
 pub trait CliprdrBackend: AsAny + core::fmt::Debug + Send {
+    /// The largest clipboard message reassembled from the peer, or no limit; a longer one fails the channel.
+    /// Without it a peer can declare a message of up to 4 GiB and have it buffered as it arrives
+    /// ([3.1.5.2.2.1] Reassembly of Chunked Virtual Channel Data).
+    /// A limit here replaces the one the static channel set applies to every channel, such as ironrdp-server's
+    /// `with_max_static_channel_message_size`, whether it is higher or lower.
+    ///
+    /// The default applies the static channel set's limit, if it has one.
+    ///
+    /// [3.1.5.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a542bf19-1c86-4c80-ab3e-61449653abf6
+    fn max_message_size(&self) -> Option<usize> {
+        None
+    }
+
     /// Returns path to local temporary directory where clipboard-transferred files should be
     /// stored.
     fn temporary_directory(&self) -> &str;

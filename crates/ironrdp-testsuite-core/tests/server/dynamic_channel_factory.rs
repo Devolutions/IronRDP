@@ -40,7 +40,7 @@ impl ironrdp_dvc::DvcProcessor for ResourceChannel {
     }
 }
 
-struct TestDisplay;
+pub(super) struct TestDisplay;
 
 #[async_trait]
 impl RdpServerDisplay for TestDisplay {
