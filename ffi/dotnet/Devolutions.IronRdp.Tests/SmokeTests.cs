@@ -755,8 +755,8 @@ internal static class SmokeTests
             var error = Throws<IronRdpLibException>(() =>
                 Connection.SendKdcProxyRequest(client, new Uri(prefix), [0x30, 0x00], timeout.Token).GetAwaiter().GetResult());
             Equal(IronRdpLibExceptionType.KdcRequestFailed, error.ErrorType, "error type");
-            listener.Stop();
-            proxy.GetAwaiter().GetResult();
+            // Closing the chunked response still needs the listener's request queue on Windows.
+            proxy.WaitAsync(timeout.Token).GetAwaiter().GetResult();
         });
 
         // oracle: spec MS-KKDCP 3.1.5.3, a 403 from the proxy is distinguishable from other failures
