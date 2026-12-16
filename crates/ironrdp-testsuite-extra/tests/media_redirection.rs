@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Instant;
 
+use ironrdp_core::encode_vec;
+use ironrdp_dvc::DvcProcessor as _;
 use ironrdp_mmr::client::{ClientRequest, MmrHandler as _, Outbox, RendererId, StreamKind};
 use ironrdp_mmr::msg::LayerGroupParameters;
 use ironrdp_mmr::remoting::{
@@ -14,15 +16,19 @@ use ironrdp_mmr::remoting::{
 use ironrdp_mmr::webrtc::{WebRtcControl, WebRtcMethod, WebRtcObjectType};
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 use ironrdp_rdpev::pdu::{
-    GeometryInfo, Guid, NormalizedRect, SampleExtensions, TsAmMediaType, TsMmDataSample, TsRect, WindowFlags,
+    AudioSupport, GeometryInfo, Guid, NormalizedRect, PlatformCapability, SampleExtensions, ServerDataMessage,
+    ServerPdu, TsAmMediaType, TsMmDataSample, TsRect, WindowFlags,
 };
+use ironrdp_rdpev::{ClientCapabilities, TsmfClient, TsmfSession};
 use ironrdp_rdpev_native::clock::{MediaClock, TICKS_PER_SECOND};
 use ironrdp_rdpev_native::engine::{
     AudioCodec, AudioFormat, AudioOutput, AudioOutputFactory, Decoded, Decoder, DecoderBackend, EngineEvent,
     MAX_QUEUED_PACKET_BYTES, MEDIATYPE_AUDIO, MEDIATYPE_VIDEO, MediaEngine, Packet, PcmBlock, SampleAck, TrackFormat,
     TrackKind, VideoCodec, VideoFormat,
 };
+use ironrdp_rdpev_native::mmr::MAX_PLACEMENTS;
 use ironrdp_rdpev_native::picture::{Picture, PixelLayout, Placement, RawPicture, Rect, compose};
+use ironrdp_rdpev_native::tsmf::tsmf_handler;
 use proptest::prelude::*;
 
 // oracle: spec ITU-R BT.601 (limited range: Y 16 is black and Y 235 white, with neutral chroma at 128)
@@ -477,6 +483,69 @@ fn a_dropped_sample_does_not_delay_the_end_of_its_stream() {
     assert!(ended);
 }
 
+/// Decodes nothing.
+struct NoDecoders;
+
+impl DecoderBackend for NoDecoders {
+    fn supports(&self, _format: &TrackFormat) -> bool {
+        false
+    }
+
+    fn create(&self, _format: &TrackFormat) -> Option<Box<dyn Decoder>> {
+        None
+    }
+}
+
+// oracle: spec MS-RDPEV §2.2.14 (the client events are end of stream, stop completed, start completed and monitor changed, so a size change or a decoder failure has none)
+#[test]
+fn engine_events_without_a_tsmf_message_queue_nothing() {
+    const CONTROL_CHANNEL: u32 = 3;
+    let (handler, player) = tsmf_handler(MediaEngine::new(Arc::new(NoDecoders)));
+    let session = TsmfSession::new(
+        Box::new(handler),
+        ClientCapabilities::new(PlatformCapability::MF, AudioSupport::NO_DEVICE),
+    );
+    // The presentation's control channel, which carries the notifications of streams without a channel.
+    let mut control = TsmfClient::new(session.clone());
+    control.start(CONTROL_CHANNEL).unwrap();
+    let bind = ServerPdu::ServerData {
+        message_id: 0,
+        message: ServerDataMessage::SetChannelParams {
+            presentation_id: PRESENTATION,
+            stream_id: 0,
+        },
+    };
+    control.process(CONTROL_CHANNEL, &encode_vec(&bind).unwrap()).unwrap();
+
+    let queued = ironrdp_client::__test_queue_tsmf_events(
+        session.clone(),
+        player.clone(),
+        vec![
+            EngineEvent::NaturalSize {
+                key: PRESENTATION,
+                width: 640,
+                height: 480,
+            },
+            EngineEvent::DecoderFailed {
+                key: PRESENTATION,
+                stream: VIDEO,
+            },
+        ],
+    );
+    assert!(queued.is_empty());
+
+    // The presentation can be notified: the end of a stream is.
+    let queued = ironrdp_client::__test_queue_tsmf_events(
+        session,
+        player,
+        vec![EngineEvent::StreamEnded {
+            key: PRESENTATION,
+            stream: VIDEO,
+        }],
+    );
+    assert!(!queued.is_empty());
+}
+
 /// How long a test waits for a media worker thread.
 const WORKER_WAIT: Duration = Duration::from_secs(10);
 
@@ -576,6 +645,73 @@ fn a_picture_decoded_across_a_flush_is_not_shown() {
     engine.push(PRESENTATION, VIDEO, packet, None);
     started.recv_timeout(WORKER_WAIT).expect("decoding the second sample");
     release.send(()).unwrap();
+
+    // The clock is paused, so the first queued picture is the one shown.
+    let shown_first = poll_until(&mut engine, Instant::now(), |poll| {
+        shown(&poll.updates).map(<[u8]>::to_vec)
+    });
+    assert_eq!(shown_first, GREEN);
+}
+
+/// A [`GatedDecoder`] that reports when it is dropped, which its worker does once it handled every command it got.
+struct DropReportingDecoder {
+    gated: GatedDecoder,
+    dropped: mpsc::Sender<()>,
+}
+
+impl Decoder for DropReportingDecoder {
+    fn decode(&mut self, packet: &Packet, out: &mut Vec<Decoded>) {
+        self.gated.decode(packet, out);
+    }
+
+    fn flush(&mut self) {}
+}
+
+impl Drop for DropReportingDecoder {
+    fn drop(&mut self) {
+        let _ = self.dropped.send(());
+    }
+}
+
+/// Creates the decoder it was given for the first stream, and a [`SolidDecoder`] for the streams after it.
+struct FirstDecoderBackend(Mutex<Option<Box<dyn Decoder>>>);
+
+impl DecoderBackend for FirstDecoderBackend {
+    fn supports(&self, format: &TrackFormat) -> bool {
+        format.kind() == Some(TrackKind::Video)
+    }
+
+    fn create(&self, _format: &TrackFormat) -> Option<Box<dyn Decoder>> {
+        Some(self.0.lock().unwrap().take().unwrap_or_else(|| Box::new(SolidDecoder)))
+    }
+}
+
+// oracle: mutant a picture the worker of a removed video stream decodes afterwards published, which shows it before the pictures of the stream added in its place
+#[test]
+fn a_picture_decoded_after_its_stream_was_removed_is_not_shown() {
+    let (entered, started) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let (dropped, worker_ended) = mpsc::channel();
+    let first = DropReportingDecoder {
+        gated: GatedDecoder {
+            entered,
+            release: Arc::new(Mutex::new(released)),
+        },
+        dropped,
+    };
+    let mut engine = threaded_video_engine(Arc::new(FirstDecoderBackend(Mutex::new(Some(Box::new(first))))));
+    let (packet, _) = frame(0, RED, None);
+    engine.push(PRESENTATION, VIDEO, packet, None);
+    started.recv_timeout(WORKER_WAIT).expect("decoding the first sample");
+
+    engine.remove_stream(PRESENTATION, VIDEO);
+    release.send(()).unwrap();
+    worker_ended
+        .recv_timeout(WORKER_WAIT)
+        .expect("the removed stream's worker ended");
+    assert!(engine.add_stream(PRESENTATION, VIDEO, video_format()));
+    let (packet, _) = frame(0, GREEN, None);
+    engine.push(PRESENTATION, VIDEO, packet, None);
 
     // The clock is paused, so the first queued picture is the one shown.
     let shown_first = poll_until(&mut engine, Instant::now(), |poll| {
@@ -1215,6 +1351,143 @@ fn a_mapping_without_a_source_places_the_renderer_with_that_handle() {
     let poll = player.poll(Instant::now(), 10, 10);
 
     assert_eq!(placed(&poll.updates), [(4, RED.to_vec())]);
+}
+
+// oracle: mutant a layer group past MAX_PLACEMENTS kept, or an existing layer group no longer moved once the limit is reached
+#[test]
+fn a_new_layer_group_past_the_limit_is_ignored() {
+    let ignored = RendererId {
+        source_id: 7,
+        handle: 5,
+    };
+    let moved = RendererId {
+        source_id: 8,
+        handle: 5,
+    };
+    let (mut handler, player) = mmr_video_renderers(&[(ignored, RED), (moved, GREEN)]);
+    handler.renderer_mapping(Some(7), 5, Some(-1));
+    handler.renderer_mapping(Some(8), 5, Some(0));
+    for mapping in 0..MAX_PLACEMENTS {
+        handler.configure_layer_group(None, Some(i64::try_from(mapping).unwrap()), &layer_group(8, 8, 2, 2));
+    }
+
+    handler.configure_layer_group(None, Some(-1), &layer_group(0, 0, 2, 2));
+    handler.configure_layer_group(None, Some(0), &layer_group(4, 0, 2, 2));
+    let poll = player.poll(Instant::now(), 10, 10);
+
+    assert_eq!(placed(&poll.updates), [(4, GREEN.to_vec())]);
+}
+
+// oracle: mutant a renderer mapping, with or without a source, past MAX_PLACEMENTS kept, or an existing mapping no longer changed once the limit is reached
+#[test]
+fn a_new_renderer_mapping_past_the_limit_is_ignored() {
+    let ignored = RendererId {
+        source_id: 7,
+        handle: 5,
+    };
+    let remapped = RendererId {
+        source_id: 8,
+        handle: 5,
+    };
+    let (mut handler, player) = mmr_video_renderers(&[(ignored, RED), (remapped, GREEN)]);
+    handler.renderer_mapping(Some(8), 5, Some(1));
+    for handle in 1..MAX_PLACEMENTS {
+        handler.renderer_mapping(Some(9), u32::try_from(handle).unwrap(), Some(1));
+    }
+
+    handler.renderer_mapping(Some(7), 5, Some(2));
+    handler.renderer_mapping(None, 5, Some(2));
+    handler.renderer_mapping(Some(8), 5, Some(2));
+    handler.configure_layer_group(None, Some(2), &layer_group(4, 0, 2, 2));
+    let poll = player.poll(Instant::now(), 10, 10);
+
+    assert_eq!(placed(&poll.updates), [(4, GREEN.to_vec())]);
+}
+
+// oracle: mutant a released renderer kept playing, polled for, or placed by its mapping once the server reuses its handle
+#[test]
+fn a_released_renderer_plays_nothing_and_loses_its_mapping() {
+    let renderer = RendererId {
+        source_id: 7,
+        handle: 5,
+    };
+    let (mut handler, player) = mmr_video_renderers(&[(renderer, RED)]);
+    handler.renderer_mapping(Some(7), 5, Some(100));
+    handler.configure_layer_group(Some(7), Some(100), &layer_group(0, 0, 2, 2));
+    // The read completed, so a renderer still polled would ask for the next frames.
+    let mut out = Outbox::default();
+    handler.read_until_callback(
+        renderer,
+        StreamKind::Video,
+        &DemuxerStreamReadUntilCallback {
+            status: Some(ReadUntilStatus::OK),
+            ..DemuxerStreamReadUntilCallback::default()
+        },
+        &mut out,
+    );
+
+    handler.renderer_released(renderer);
+    let poll = player.poll(Instant::now(), 10, 10);
+
+    assert_eq!(placed(&poll.updates), []);
+    assert_eq!(poll.requests, []);
+
+    handler.renderer_created(renderer);
+    assert!(handler.initialize_renderer(renderer, None, Some(&h264_config()), &mut out));
+    let frame = MediaFrame {
+        version: 0,
+        buffer: DecoderBuffer {
+            timestamp_usec: Some(0),
+            is_key_frame: Some(true),
+            ..DecoderBuffer::default()
+        },
+        data: GREEN.to_vec(),
+    };
+    handler.media_frame(renderer, StreamKind::Video, frame, &mut out);
+    let poll = player.poll(Instant::now(), 10, 10);
+
+    assert_eq!(placed(&poll.updates), []);
+}
+
+// oracle: mutant the mapping without a source kept after the last renderer with its handle is released, or dropped while another source's renderer still has the handle
+#[test]
+fn a_mapping_without_a_source_ends_with_the_last_renderer_of_its_handle() {
+    let first = RendererId {
+        source_id: 7,
+        handle: 5,
+    };
+    let second = RendererId {
+        source_id: 8,
+        handle: 5,
+    };
+    let (mut handler, player) = mmr_video_renderers(&[(first, RED), (second, GREEN)]);
+    handler.renderer_mapping(None, 5, Some(100));
+    handler.configure_layer_group(None, Some(100), &layer_group(4, 0, 2, 2));
+
+    handler.renderer_released(first);
+    // Moving the layer group places the remaining renderer again through the mapping.
+    handler.configure_layer_group(None, Some(100), &layer_group(6, 0, 2, 2));
+    let poll = player.poll(Instant::now(), 10, 10);
+
+    assert_eq!(placed(&poll.updates), [(6, GREEN.to_vec())]);
+
+    handler.renderer_released(second);
+    handler.renderer_created(second);
+    let mut out = Outbox::default();
+    assert!(handler.initialize_renderer(second, None, Some(&h264_config()), &mut out));
+    let frame = MediaFrame {
+        version: 0,
+        buffer: DecoderBuffer {
+            timestamp_usec: Some(0),
+            is_key_frame: Some(true),
+            ..DecoderBuffer::default()
+        },
+        data: GREEN.to_vec(),
+    };
+    handler.media_frame(second, StreamKind::Video, frame, &mut out);
+    let poll = player.poll(Instant::now(), 10, 10);
+
+    assert_eq!(placed(&poll.updates), []);
 }
 
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Playback (on a failure, the client reports an error)

@@ -222,6 +222,21 @@ pub(crate) fn attach_tsmf(drdynvc: DrdynvcClient, enabled: bool, sound: bool) ->
     tsmf::attach(drdynvc, sound)
 }
 
+#[cfg(all(feature = "__test", feature = "tsmf"))]
+pub(crate) fn __test_queue_tsmf_events(
+    session: ironrdp_rdpev::TsmfSession,
+    player: ironrdp_rdpev_native::tsmf::TsmfPlayer,
+    events: Vec<ironrdp_rdpev_native::engine::EngineEvent<ironrdp_rdpev::pdu::Guid>>,
+) -> ironrdp_rdpev::PendingMessages {
+    let mut shared = tsmf::Shared {
+        player,
+        session,
+        outgoing: ironrdp_rdpev::PendingMessages::default(),
+    };
+    tsmf::queue(&mut shared, events);
+    shared.outgoing
+}
+
 /// Registers the multimedia redirection channel when the platform has media decoders; `sound` tells whether the
 /// session plays the remote computer's sound.
 #[cfg(feature = "mmr")]

@@ -12,7 +12,9 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
-use ironrdp_mmr::client::{ClientRequest, MmrHandler, Outbox, RendererId, StreamKind, read_batch_size};
+use ironrdp_mmr::client::{
+    ClientRequest, MAX_RENDERERS_PER_SOURCE, MAX_SOURCES, MmrHandler, Outbox, RendererId, StreamKind, read_batch_size,
+};
 use ironrdp_mmr::msg::{Capabilities, LayerGroupParameters, SinkInitParams};
 use ironrdp_mmr::remoting::{
     AudioCodec as MmrAudioCodec, AudioDecoderConfig, BufferingState, DemuxerStreamReadUntilCallback, MediaFrame,
@@ -30,6 +32,11 @@ use crate::picture::{Placement, Rect};
 
 /// Plugin version Windows App reports; the server may require a minimum version.
 pub const CLIENT_VERSION: &str = "1.0.2610.26004";
+
+/// Most layer groups, and most renderer mappings, the handler keeps: one for each renderer the processor keeps.
+///
+/// The server picks their ids, so past this a new one is ignored until the server removes one.
+pub const MAX_PLACEMENTS: usize = MAX_SOURCES * MAX_RENDERERS_PER_SOURCE;
 
 /// How often the playback position is reported while playing.
 const TIME_UPDATE_INTERVAL: Duration = Duration::from_millis(250);
@@ -304,7 +311,24 @@ pub fn audio_format(config: &AudioDecoderConfig) -> Option<TrackFormat> {
             .samples_per_second
             .and_then(|rate| u32::try_from(rate).ok())
             .unwrap_or(48_000),
-        channels: config.channel_layout.map_or(2, channel_count),
+        // The number of channels of a Chromium `ChannelLayout`, defaulting to stereo for layouts this does not list.
+        channels: match config.channel_layout {
+            // CHANNEL_LAYOUT_MONO
+            Some(2) => 1,
+            // CHANNEL_LAYOUT_2_1, CHANNEL_LAYOUT_SURROUND
+            Some(4 | 5) => 3,
+            // CHANNEL_LAYOUT_4_0, CHANNEL_LAYOUT_2_2, CHANNEL_LAYOUT_QUAD
+            Some(6..=8) => 4,
+            // CHANNEL_LAYOUT_5_0, CHANNEL_LAYOUT_5_0_BACK
+            Some(9 | 11) => 5,
+            // CHANNEL_LAYOUT_5_1, CHANNEL_LAYOUT_5_1_BACK
+            Some(10 | 12) => 6,
+            // CHANNEL_LAYOUT_7_0
+            Some(13) => 7,
+            // CHANNEL_LAYOUT_7_1
+            Some(14) => 8,
+            _ => 2,
+        },
         extra_data: config.extra_data.clone().unwrap_or_default(),
     }))
 }
@@ -330,27 +354,6 @@ pub fn video_format(config: &VideoDecoderConfig) -> Option<TrackFormat> {
         height: dimension(size.height),
         extra_data: config.extra_data.clone().unwrap_or_default(),
     }))
-}
-
-/// Number of channels of a Chromium `ChannelLayout`, defaulting to stereo for layouts this does not list.
-fn channel_count(layout: i32) -> u16 {
-    match layout {
-        // CHANNEL_LAYOUT_MONO
-        2 => 1,
-        // CHANNEL_LAYOUT_2_1, CHANNEL_LAYOUT_SURROUND
-        4 | 5 => 3,
-        // CHANNEL_LAYOUT_4_0, CHANNEL_LAYOUT_2_2, CHANNEL_LAYOUT_QUAD
-        6..=8 => 4,
-        // CHANNEL_LAYOUT_5_0, CHANNEL_LAYOUT_5_0_BACK
-        9 | 11 => 5,
-        // CHANNEL_LAYOUT_5_1, CHANNEL_LAYOUT_5_1_BACK
-        10 | 12 => 6,
-        // CHANNEL_LAYOUT_7_0
-        13 => 7,
-        // CHANNEL_LAYOUT_7_1
-        14 => 8,
-        _ => 2,
-    }
 }
 
 /// Returns the error answer to a WebRTC request that has an answer, or `None` for a notification.
@@ -453,15 +456,25 @@ impl MmrHandler for MmrMediaHandler {
     fn renderer_mapping(&mut self, source_id: Option<u32>, renderer_id: u32, mapping_id: Option<i64>) {
         let mut state = lock(&self.state);
         let handle = i32::from_ne_bytes(renderer_id.to_ne_bytes());
+        let full = MAX_PLACEMENTS <= state.mappings.len() + state.unscoped_mappings.len();
         // Renderer handles are scoped by source, so two sources can map the same handle to different layer groups.
         match (source_id, mapping_id) {
             (Some(source_id), Some(mapping)) => {
-                state.mappings.insert(RendererId { source_id, handle }, mapping);
+                let renderer = RendererId { source_id, handle };
+                if full && !state.mappings.contains_key(&renderer) {
+                    warn!(?renderer, mapping, "Ignoring a renderer mapping past the limit");
+                    return;
+                }
+                state.mappings.insert(renderer, mapping);
             }
             (Some(source_id), None) => {
                 state.mappings.remove(&RendererId { source_id, handle });
             }
             (None, Some(mapping)) => {
+                if full && !state.unscoped_mappings.contains_key(&handle) {
+                    warn!(handle, mapping, "Ignoring a renderer mapping past the limit");
+                    return;
+                }
                 state.unscoped_mappings.insert(handle, mapping);
             }
             (None, None) => {
@@ -488,6 +501,10 @@ impl MmrHandler for MmrMediaHandler {
             bottom: top.saturating_add(rect.height.unwrap_or(0)),
         };
         let mut state = lock(&self.state);
+        if MAX_PLACEMENTS <= state.layer_groups.len() && !state.layer_groups.contains_key(&mapping) {
+            warn!(mapping, "Ignoring a layer group past the limit");
+            return;
+        }
         state.layer_groups.insert(mapping, window);
         state.apply_placements();
     }
@@ -505,6 +522,18 @@ impl MmrHandler for MmrMediaHandler {
         let mut state = lock(&self.state);
         state.engine.open(renderer);
         state.renderers.insert(renderer, RendererState::default());
+    }
+
+    fn renderer_released(&mut self, renderer: RendererId) {
+        let mut state = lock(&self.state);
+        state.engine.close(renderer);
+        state.renderers.remove(&renderer);
+        state.mappings.remove(&renderer);
+        // A mapping without a source places every renderer with the handle, so it stays while another source's renderer
+        // still has that handle.
+        if !state.renderers.keys().any(|id| id.handle == renderer.handle) {
+            state.unscoped_mappings.remove(&renderer.handle);
+        }
     }
 
     fn initialize_renderer(

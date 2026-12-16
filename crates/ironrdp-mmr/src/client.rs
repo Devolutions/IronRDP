@@ -32,6 +32,15 @@ use crate::remoting::{
 };
 use crate::webrtc::WebRtcControl;
 
+/// Most media sources the processor keeps.
+///
+/// No message removes a source or a renderer, so past this a new source replaces the one created longest ago, with
+/// its renderers.
+pub const MAX_SOURCES: usize = 64;
+
+/// Most renderers each source keeps; past it a new renderer replaces the source's one created longest ago.
+pub const MAX_RENDERERS_PER_SOURCE: usize = 8;
+
 /// Default number of frames requested per read: Windows App's batch before it knows the frame duration.
 pub const DEFAULT_READ_BATCH: u32 = 5;
 
@@ -143,6 +152,11 @@ pub trait MmrHandler: Send {
     /// The server created a renderer for a source (`RPC_ACQUIRE_RENDERER`).
     fn renderer_created(&mut self, _renderer: RendererId) {}
 
+    /// The processor forgot a renderer to stay within [`MAX_SOURCES`] and [`MAX_RENDERERS_PER_SOURCE`].
+    ///
+    /// Messages for it are ignored from now on, so whatever plays it can go.
+    fn renderer_released(&mut self, _renderer: RendererId) {}
+
     /// Every stream of the renderer reported its configuration; returns whether the local renderer is ready.
     ///
     /// The processor sends the result in `RPC_R_INITIALIZE_CALLBACK`.
@@ -203,16 +217,20 @@ struct Demuxer {
     requested: u32,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Renderer {
     demuxers: Vec<Demuxer>,
     /// Waiting for the streams' `RPC_DS_INITIALIZE_CALLBACK`.
     initializing: bool,
+    /// When the renderer was created, in [`MmrClient::creations`].
+    created: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Source {
     renderers: BTreeMap<i32, Renderer>,
+    /// When the source was created, in [`MmrClient::creations`].
+    created: u64,
 }
 
 /// Client processor for `com.microsoft.rdc.dvc.mmr.1`.
@@ -224,6 +242,8 @@ pub struct MmrClient {
     broken: bool,
     stream_is_demuxer_handle: bool,
     sources: BTreeMap<u32, Source>,
+    /// Sources and renderers created so far, which orders them by age.
+    creations: u64,
 }
 
 impl core::fmt::Debug for MmrClient {
@@ -246,6 +266,7 @@ impl MmrClient {
             broken: false,
             stream_is_demuxer_handle: false,
             sources: BTreeMap::new(),
+            creations: 0,
         }
     }
 
@@ -333,13 +354,38 @@ impl MmrClient {
     }
 
     fn demuxer_mut(&mut self, renderer: RendererId, stream: StreamKind) -> Option<&mut Demuxer> {
-        self.sources
-            .get_mut(&renderer.source_id)?
-            .renderers
-            .get_mut(&renderer.handle)?
+        renderer_mut(&mut self.sources, renderer)?
             .demuxers
             .iter_mut()
             .find(|d| d.kind == stream)
+    }
+
+    /// Returns a source, creating it, and releasing the source created longest ago when there are too many.
+    fn source_entry(&mut self, source_id: u32) -> &mut Source {
+        if !self.sources.contains_key(&source_id) {
+            if MAX_SOURCES <= self.sources.len() {
+                let oldest = self
+                    .sources
+                    .iter()
+                    .min_by_key(|(_, source)| source.created)
+                    .map(|(id, _)| *id);
+                if let Some((oldest_id, oldest)) = oldest.and_then(|id| self.sources.remove_entry(&id)) {
+                    debug!(source_id = oldest_id, "Releasing the oldest MMR source");
+                    for handle in oldest.renderers.into_keys() {
+                        self.handler.renderer_released(RendererId {
+                            source_id: oldest_id,
+                            handle,
+                        });
+                    }
+                }
+            }
+            self.creations += 1;
+        }
+        let created = self.creations;
+        self.sources.entry(source_id).or_insert_with(|| Source {
+            renderers: BTreeMap::new(),
+            created,
+        })
     }
 
     fn handle_message(&mut self, message: MmrMessage, out: &mut Vec<MmrMessage>, outbox: &mut Outbox) {
@@ -382,14 +428,13 @@ impl MmrClient {
             Some(ControlType::SOURCE_INIT) => match source_id {
                 Some(source_id) => {
                     debug!(source_id, "MMR source created");
-                    self.sources.entry(source_id).or_default();
+                    self.source_entry(source_id);
                     self.handler.source_created(source_id);
                 }
                 None => warn!("Ignoring SOURCE_INIT without a source id"),
             },
             Some(ControlType::SET_RENDERER_MAPPING) => {
                 // Windows App keeps the low 32 bits of the renderer id.
-                // UNTESTED: SET_RENDERER_MAPPING and DESTROY_LAYER_GROUP dispatch.
                 let renderer_id = control
                     .target
                     .map(|v| u32::try_from(v & 0xFFFF_FFFF).unwrap_or_default());
@@ -438,16 +483,39 @@ impl MmrClient {
                     source_id,
                     handle: remote,
                 };
-                self.sources
-                    .entry(source_id)
-                    .or_default()
-                    .renderers
-                    .insert(remote, Renderer::default());
+                self.creations += 1;
+                let created = self.creations;
+                let source = self.source_entry(source_id);
+                let oldest =
+                    if !source.renderers.contains_key(&remote) && MAX_RENDERERS_PER_SOURCE <= source.renderers.len() {
+                        source
+                            .renderers
+                            .iter()
+                            .min_by_key(|(_, renderer)| renderer.created)
+                            .map(|(handle, _)| *handle)
+                    } else {
+                        None
+                    };
+                if let Some(handle) = oldest {
+                    source.renderers.remove(&handle);
+                }
+                // A handle the source already has gets a new renderer in place of the old one.
+                source.renderers.insert(
+                    remote,
+                    Renderer {
+                        demuxers: Vec::new(),
+                        initializing: false,
+                        created,
+                    },
+                );
+                if let Some(handle) = oldest {
+                    debug!(source_id, handle, "Releasing the source's oldest MMR renderer");
+                    self.handler.renderer_released(RendererId { source_id, handle });
+                }
                 self.handler.renderer_created(renderer);
                 let reply = RpcMessage::new(remote, RpcProc::ACQUIRE_RENDERER_DONE, Some(RpcValue::Integer(remote)));
                 out.push(MmrMessage::cast_rpc(source_id, reply));
             }
-            // UNTESTED: RPC_ACQUIRE_CDM goes unanswered.
             RpcProc::ACQUIRE_CDM => debug!(source_id, "Ignoring RPC_ACQUIRE_CDM: encrypted media is not supported"),
             RpcProc::DS_INITIALIZE_CALLBACK | RpcProc::DS_READUNTIL_CALLBACK => {
                 self.handle_demuxer_rpc(source_id, handle, proc, rpc.value, out, outbox)
@@ -468,11 +536,7 @@ impl MmrClient {
         outbox: &mut Outbox,
     ) {
         let stream_is_demuxer_handle = self.stream_is_demuxer_handle;
-        let Some(state) = self
-            .sources
-            .get_mut(&renderer.source_id)
-            .and_then(|s| s.renderers.get_mut(&renderer.handle))
-        else {
+        let Some(state) = renderer_mut(&mut self.sources, renderer) else {
             debug!(?renderer, ?proc, "Ignoring an RPC for an unknown renderer");
             return;
         };
@@ -491,7 +555,6 @@ impl MmrClient {
                     let Some(handle) = handle.filter(|h| *h != INVALID_HANDLE) else {
                         continue;
                     };
-                    // UNTESTED: frame routing by demuxer handle when the server sets `stream_is_demuxer_handle`.
                     let stream_id = if stream_is_demuxer_handle {
                         u32::from_ne_bytes(handle.to_ne_bytes())
                     } else {
@@ -529,7 +592,6 @@ impl MmrClient {
                 let time = (time != -1).then_some(time);
                 self.handler.start_playing_from(renderer, time, outbox);
             }
-            // UNTESTED: RPC_R_SETPLAYBACKRATE and RPC_R_SETLOOP dispatch.
             RpcProc::R_SETPLAYBACKRATE => match value {
                 Some(RpcValue::Double(rate)) => self.handler.set_playback_rate(renderer, rate, outbox),
                 _ => warn!(?renderer, "Ignoring RPC_R_SETPLAYBACKRATE without a rate"),
@@ -596,11 +658,7 @@ impl MmrClient {
 
     /// Calls the handler and answers `RPC_R_INITIALIZE` once every stream reported its configuration.
     fn check_init_completion(&mut self, renderer: RendererId, out: &mut Vec<MmrMessage>, outbox: &mut Outbox) {
-        let Some(state) = self
-            .sources
-            .get_mut(&renderer.source_id)
-            .and_then(|s| s.renderers.get_mut(&renderer.handle))
-        else {
+        let Some(state) = renderer_mut(&mut self.sources, renderer) else {
             return;
         };
         if !(state.initializing && state.demuxers.iter().all(|d| d.initialized)) {
@@ -647,6 +705,13 @@ impl MmrClient {
             Err(error) => warn!(%error, source_id, stream, "Ignoring a malformed media frame"),
         }
     }
+}
+
+fn renderer_mut(sources: &mut BTreeMap<u32, Source>, renderer: RendererId) -> Option<&mut Renderer> {
+    sources
+        .get_mut(&renderer.source_id)?
+        .renderers
+        .get_mut(&renderer.handle)
 }
 
 fn renderer_rpc(renderer: RendererId, proc: RpcProc, value: Option<RpcValue>) -> MmrMessage {

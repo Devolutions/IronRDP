@@ -265,6 +265,133 @@ fn size() -> impl Strategy<Value = Size> {
     (opt(any::<i32>()), opt(any::<i32>())).prop_map(|(width, height)| Size { width, height })
 }
 
+fn rect() -> impl Strategy<Value = Rect> {
+    (
+        opt(any::<i32>()),
+        opt(any::<i32>()),
+        opt(any::<i32>()),
+        opt(any::<i32>()),
+    )
+        .prop_map(|(x, y, width, height)| Rect { x, y, width, height })
+}
+
+fn text() -> BoxedStrategy<Option<String>> {
+    opt("[ -~]{0,8}")
+}
+
+fn bytes() -> BoxedStrategy<Option<Vec<u8>>> {
+    opt(proptest::collection::vec(any::<u8>(), 0..8))
+}
+
+fn capabilities() -> impl Strategy<Value = Capabilities> {
+    (
+        (
+            proptest::collection::vec(any::<i32>().prop_map(AudioCodec), 0..3),
+            proptest::collection::vec(any::<i32>().prop_map(VideoCodec), 0..3),
+            opt(any::<bool>()),
+            text(),
+            text(),
+            opt(any::<u32>()),
+            opt(any::<u32>()),
+            opt(any::<u32>()),
+            opt(any::<bool>()),
+        ),
+        (
+            text(),
+            text(),
+            text(),
+            text(),
+            opt(any::<u32>()),
+            opt(any::<u32>()),
+            text(),
+            opt(any::<bool>()),
+            opt(any::<bool>()),
+        ),
+    )
+        .prop_map(
+            |(
+                (
+                    audio_codecs,
+                    video_codecs,
+                    field_5,
+                    client_version,
+                    activity_id,
+                    occlusion_version,
+                    field_9,
+                    field_10,
+                    webrtc_all_sites,
+                ),
+                (
+                    os_name,
+                    os_version,
+                    app_name,
+                    app_version,
+                    screen_width,
+                    screen_height,
+                    webrtc_version,
+                    double_hop,
+                    field_20,
+                ),
+            )| Capabilities {
+                audio_codecs,
+                video_codecs,
+                field_5,
+                client_version,
+                activity_id,
+                occlusion_version,
+                field_9,
+                field_10,
+                webrtc_all_sites,
+                os_name,
+                os_version,
+                app_name,
+                app_version,
+                screen_width,
+                screen_height,
+                webrtc_version,
+                double_hop,
+                field_20,
+            },
+        )
+}
+
+fn decoder_buffer() -> impl Strategy<Value = DecoderBuffer> {
+    (
+        opt(any::<i64>()),
+        opt(any::<i64>()),
+        opt(any::<bool>()),
+        bytes(),
+        opt(any::<i64>()),
+        opt(any::<i64>()),
+        opt(any::<i64>()),
+        bytes(),
+        opt(any::<bool>()),
+    )
+        .prop_map(
+            |(
+                timestamp_usec,
+                duration_usec,
+                is_key_frame,
+                decrypt_config,
+                front_discard_usec,
+                back_discard_usec,
+                splice_timestamp_usec,
+                side_data,
+                is_eos,
+            )| DecoderBuffer {
+                timestamp_usec,
+                duration_usec,
+                is_key_frame,
+                decrypt_config,
+                front_discard_usec,
+                back_discard_usec,
+                splice_timestamp_usec,
+                side_data,
+                is_eos,
+            },
+        )
+}
+
 fn video_config() -> impl Strategy<Value = VideoDecoderConfig> {
     (
         opt(any::<i32>().prop_map(VideoCodec)),
@@ -323,28 +450,10 @@ fn rpc() -> impl Strategy<Value = RpcMessage> {
 fn control_payload() -> impl Strategy<Value = ControlPayload> {
     prop_oneof![
         any::<i64>().prop_map(ControlPayload::Value),
-        (
-            proptest::collection::vec(any::<i32>().prop_map(AudioCodec), 0..3),
-            opt("[a-z0-9.]{0,8}"),
-            opt(any::<u32>()),
-            opt(any::<bool>()),
-        )
-            .prop_map(|(audio_codecs, client_version, screen_width, double_hop)| {
-                ControlPayload::Capabilities(Capabilities {
-                    audio_codecs,
-                    client_version,
-                    screen_width,
-                    double_hop,
-                    ..Capabilities::default()
-                })
-            }),
-        (opt(any::<i32>()), opt(any::<bool>())).prop_map(|(field_2, field_3)| ControlPayload::LayerGroup(
-            LayerGroupParameters {
-                rect: None,
-                field_2,
-                field_3,
-            }
-        )),
+        capabilities().prop_map(ControlPayload::Capabilities),
+        (opt(rect()), opt(any::<i32>()), opt(any::<bool>())).prop_map(|(rect, field_2, field_3)| {
+            ControlPayload::LayerGroup(LayerGroupParameters { rect, field_2, field_3 })
+        }),
         (opt(any::<u32>()), opt(-1.0e6f32..1.0e6), opt(finite_f64())).prop_map(|(a, b, c)| {
             ControlPayload::ExtendedStatistics(ExtendedPipelineStatistics {
                 frames_rendered: a,
@@ -381,20 +490,36 @@ fn control() -> impl Strategy<Value = Control> {
 }
 
 fn webrtc() -> impl Strategy<Value = WebRtcControl> {
+    const METHOD_FIELDS: [u32; 6] = [4, 5, 6, 27, 30, 44];
+    const DOUBLE_FIELDS: [u32; 2] = [32, 50];
+    const UINT32_FIELDS: [u32; 3] = [39, 46, 52];
     let method = prop_oneof![
         any::<i32>().prop_map(WebRtcMethod::MediaDevices),
+        any::<i32>().prop_map(WebRtcMethod::MediaElement),
         any::<i32>().prop_map(WebRtcMethod::PeerConnection),
         any::<i32>().prop_map(WebRtcMethod::MediaStreamTrack),
+        any::<i32>().prop_map(WebRtcMethod::DataChannel),
         any::<i32>().prop_map(WebRtcMethod::AudioNode),
     ];
+    // Every payload field from 7 to 55 that is not field 26, a method or a scalar holds a message or a string.
+    let bytes_fields: Vec<u32> = (7..=55)
+        .filter(|field| {
+            *field != 26
+                && !METHOD_FIELDS.contains(field)
+                && !DOUBLE_FIELDS.contains(field)
+                && !UINT32_FIELDS.contains(field)
+        })
+        .collect();
     let payload = prop_oneof![
         (
-            prop::sample::select(vec![7u32, 15, 25, 28, 29, 31, 33, 45, 55]),
+            prop::sample::select(bytes_fields),
             proptest::collection::vec(any::<u8>(), 0..8)
         )
             .prop_map(|(field, value)| WebRtcPayload::Bytes { field, value }),
-        finite_f64().prop_map(|value| WebRtcPayload::Double { field: 50, value }),
-        any::<u32>().prop_map(|value| WebRtcPayload::Uint32 { field: 39, value }),
+        (prop::sample::select(DOUBLE_FIELDS.to_vec()), finite_f64())
+            .prop_map(|(field, value)| WebRtcPayload::Double { field, value }),
+        (prop::sample::select(UINT32_FIELDS.to_vec()), any::<u32>())
+            .prop_map(|(field, value)| WebRtcPayload::Uint32 { field, value }),
     ];
     (
         opt(any::<i32>().prop_map(WebRtcObjectType)),
@@ -448,11 +573,10 @@ proptest! {
     // oracle: property round-trip
     #[test]
     fn media_frame_round_trips(
-        timestamp_usec in opt(any::<i64>()),
-        is_eos in opt(any::<bool>()),
+        buffer in decoder_buffer(),
         data in proptest::collection::vec(any::<u8>(), 0..64),
     ) {
-        let frame = MediaFrame::new(DecoderBuffer { timestamp_usec, is_eos, ..DecoderBuffer::default() }, data);
+        let frame = MediaFrame::new(buffer, data);
         let bytes = encode_vec(&frame).unwrap();
         prop_assert_eq!(decode::<MediaFrame>(&bytes).unwrap(), frame);
     }

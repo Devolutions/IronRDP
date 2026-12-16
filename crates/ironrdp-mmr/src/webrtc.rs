@@ -90,6 +90,12 @@ impl WebRtcPayload {
     fn is_payload_field(number: u32) -> bool {
         (7..=55).contains(&number) && number != 26 && !Self::METHOD_FIELDS.contains(&number)
     }
+
+    fn field(&self) -> u32 {
+        match self {
+            Self::Bytes { field, .. } | Self::Double { field, .. } | Self::Uint32 { field, .. } => *field,
+        }
+    }
 }
 
 /// WebRTC redirection message (`MsRdcMmrWebRtcControl`).
@@ -108,33 +114,35 @@ pub struct WebRtcControl {
 
 impl Message for WebRtcControl {
     fn write(&self, w: &mut Writer<'_, '_>) {
-        // Protobuf writes fields in number order; the method and payload `oneof`s interleave with field 26.
         w.int32(1, self.object_type.map(|v| v.0));
         w.int64(2, self.field_2);
         w.int32(3, self.status);
-        let method = self.method.map(|m| (m.field(), m.value()));
-        let payload_field = match &self.payload {
-            Some(WebRtcPayload::Bytes { field, .. } | WebRtcPayload::Double { field, .. }) => Some(*field),
-            Some(WebRtcPayload::Uint32 { field, .. }) => Some(*field),
-            None => None,
-        };
-        for number in 4..=55 {
-            if let Some((field, value)) = method
-                && field == number
-            {
-                w.int32(field, Some(value));
+        // Protobuf writes fields in number order; the method and payload `oneof`s interleave with field 26.
+        // The sort is stable, so a payload numbered as the method or as field 26 comes after it.
+        // A payload numbered outside the envelope's fields 4 to 55 is not written.
+        let mut slots = [
+            self.method.map(|m| (m.field(), Slot::Method(m.value()))),
+            self.field_26.as_deref().map(|value| (26, Slot::Field26(value))),
+            self.payload
+                .as_ref()
+                .filter(|payload| (4..=55).contains(&payload.field()))
+                .map(|payload| (payload.field(), Slot::Payload(payload))),
+        ];
+        slots.sort_by_key(|slot| slot.as_ref().map(|(number, _)| *number));
+        for (number, slot) in slots.into_iter().flatten() {
+            match slot {
+                Slot::Method(value) => w.int32(number, Some(value)),
+                Slot::Field26(value) => w.bytes(number, Some(value)),
+                Slot::Payload(WebRtcPayload::Bytes { value, .. }) => w.bytes(number, Some(value)),
+                Slot::Payload(WebRtcPayload::Double { value, .. }) => w.double(number, Some(*value)),
+                Slot::Payload(WebRtcPayload::Uint32 { value, .. }) => w.uint32(number, Some(*value)),
             }
-            if number == 26 {
-                w.bytes(26, self.field_26.as_deref());
-            }
-            if payload_field == Some(number) {
-                match &self.payload {
-                    Some(WebRtcPayload::Bytes { field, value }) => w.bytes(*field, Some(value)),
-                    Some(WebRtcPayload::Double { field, value }) => w.double(*field, Some(*value)),
-                    Some(WebRtcPayload::Uint32 { field, value }) => w.uint32(*field, Some(*value)),
-                    None => {}
-                }
-            }
+        }
+
+        enum Slot<'a> {
+            Method(i32),
+            Field26(&'a [u8]),
+            Payload(&'a WebRtcPayload),
         }
     }
 
