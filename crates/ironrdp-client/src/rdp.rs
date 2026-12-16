@@ -37,13 +37,6 @@ use ironrdp_pdu::input::MousePdu;
 use ironrdp_pdu::input::fast_path::FastPathInputEvent;
 use ironrdp_pdu::input::mouse::PointerFlags;
 use ironrdp_pdu::input::mouse_rel::{MouseRelPdu, PointerRelFlags};
-#[cfg(any(
-    feature = "dvc-pipe-proxy",
-    all(windows, feature = "dvc-com-plugin"),
-    feature = "sound",
-    all(windows, feature = "webauthn")
-))]
-use ironrdp_pdu::pdu_other_err;
 use ironrdp_pdu::rdp::autodetect::AutoDetectRequest;
 use ironrdp_pdu::rdp::capability_sets::InputFlags;
 use ironrdp_pdu::rdp::multitransport::MultitransportResponsePdu;
@@ -2819,7 +2812,7 @@ impl ironrdp_dvc::DvcChannelListener for DvcPipeProxyListener {
                 sender
                     .send(RdpInputEvent::SendDvcMessages { channel_id, messages })
                     .await
-                    .map_err(|_| pdu_other_err!("send DVC messages to the event loop"))?;
+                    .map_err(|_| ironrdp_pdu::pdu_other_err!("send DVC messages to the event loop"))?;
                 Ok(())
             }
         });
@@ -3101,7 +3094,9 @@ fn build_connector(
                         Box::new(move |channel_id, messages| {
                             sender
                                 .try_send(RdpInputEvent::SendDvcMessages { channel_id, messages })
-                                .map_err(|_| pdu_other_err!("send webauthn.dll DVC messages to the event loop"))?;
+                                .map_err(|_| {
+                                    ironrdp_pdu::pdu_other_err!("send webauthn.dll DVC messages to the event loop")
+                                })?;
                             Ok(())
                         })
                     }) {
@@ -3144,7 +3139,7 @@ fn build_connector(
             let write_callback = Arc::new(move |channel_id, messages| {
                 sender
                     .try_send(RdpInputEvent::SendDvcMessages { channel_id, messages })
-                    .map_err(|_| pdu_other_err!("send RDPEWA DVC messages to the event loop"))?;
+                    .map_err(|_| ironrdp_pdu::pdu_other_err!("send RDPEWA DVC messages to the event loop"))?;
                 Ok(())
             });
             let session_state = Arc::new(WindowsRdpewaSessionState::default());
@@ -3190,7 +3185,7 @@ fn build_connector(
                 Box::new(move |channel_id, messages| {
                     sender
                         .try_send(RdpInputEvent::SendDvcMessages { channel_id, messages })
-                        .map_err(|_| pdu_other_err!("send COM DVC messages to the event loop"))?;
+                        .map_err(|_| ironrdp_pdu::pdu_other_err!("send COM DVC messages to the event loop"))?;
                     Ok(())
                 })
             }) {
