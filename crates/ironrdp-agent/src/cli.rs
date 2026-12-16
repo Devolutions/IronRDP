@@ -255,6 +255,8 @@ enum Command {
     Now(NowArgs),
     /// Inspect and exercise the validated, headless RemoteApp/RAIL audit plane.
     Rail(RailArgs),
+    /// List and answer the questions a remote browser asks through its NOW-BROWSER channel.
+    Browser(BrowserArgs),
     /// Windows Sandbox lifecycle helpers via WindowsSandboxServer gRPC.
     #[cfg(windows)]
     Sandbox(SandboxArgs),
@@ -409,6 +411,50 @@ enum NowCommand {
     Stdin(NowStdinArgs),
     /// Display the local NOW endpoint state without making a new connection.
     Diagnostics,
+}
+
+#[derive(Args, Debug)]
+struct BrowserArgs {
+    /// Output format for browser prompts.
+    #[arg(long, value_enum, default_value_t = OutputFormat::Human)]
+    format: OutputFormat,
+    #[command(subcommand)]
+    command: BrowserCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum BrowserCommand {
+    /// List the open prompts: permission requests and JavaScript dialogs.
+    Prompts,
+    /// Answer an open prompt.
+    Answer {
+        /// The prompt, as `browser prompts` lists it.
+        #[arg(long)]
+        id: u32,
+        #[arg(long, value_enum)]
+        decision: CliBrowserDecision,
+        /// How long a permission answer lasts; defaults to the shortest the prompt offers.
+        #[arg(long, value_enum)]
+        scope: Option<CliBrowserScope>,
+        /// The text to return from a JavaScript prompt answered with `allow`; defaults to its
+        /// default text.
+        #[arg(long)]
+        text: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CliBrowserDecision {
+    Allow,
+    Deny,
+    Dismiss,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CliBrowserScope {
+    Once,
+    Session,
+    Persistent,
 }
 
 #[derive(Args, Debug)]
@@ -646,6 +692,10 @@ struct DaemonArgs {
     #[cfg(windows)]
     #[arg(long)]
     smartcard: bool,
+    /// Decline a remote browser's NOW-BROWSER channel, so the browser draws its prompts in the
+    /// remote desktop instead of handing them to `ironrdp-agent browser`.
+    #[arg(long)]
+    no_browser_channel: bool,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -1260,6 +1310,12 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                 .await
                 .map_err(|error| exit_on_daemon_error(error, format));
         }
+        Command::Browser(args) => {
+            let format = args.format;
+            return run_browser(&endpoint, args)
+                .await
+                .map_err(|error| exit_on_daemon_error(error, format));
+        }
         Command::Connect(args) => {
             use std::io::IsTerminal as _;
 
@@ -1573,6 +1629,7 @@ fn daemon_settings(args: DaemonArgs) -> anyhow::Result<crate::daemon_lifecycle::
         rdpdr_drives: drives,
         rdpdr_download_dir: download_dir,
         smartcard,
+        no_browser_channel: args.no_browser_channel,
     })
 }
 
@@ -2132,6 +2189,114 @@ fn parse_host_port(target: &str) -> anyhow::Result<(String, u16)> {
         anyhow::bail!("target host is empty");
     }
     Ok((host, port))
+}
+
+async fn run_browser(endpoint: &Endpoint, args: BrowserArgs) -> anyhow::Result<()> {
+    use ironrdp_rpc::ipc::{BrowserDecision, BrowserPrompt, BrowserPrompts, BrowserScope};
+
+    let BrowserArgs { format, command } = args;
+    let request = match command {
+        BrowserCommand::Prompts => Request::BrowserPrompts,
+        BrowserCommand::Answer {
+            id,
+            decision,
+            scope,
+            text,
+        } => Request::BrowserAnswer {
+            id,
+            decision: match decision {
+                CliBrowserDecision::Allow => BrowserDecision::Allow,
+                CliBrowserDecision::Deny => BrowserDecision::Deny,
+                CliBrowserDecision::Dismiss => BrowserDecision::Dismiss,
+            },
+            scope: scope.map(|scope| match scope {
+                CliBrowserScope::Once => BrowserScope::Once,
+                CliBrowserScope::Session => BrowserScope::Session,
+                CliBrowserScope::Persistent => BrowserScope::Persistent,
+            }),
+            text,
+        },
+    };
+    let prompts = match transport::send_request(endpoint, &request).await? {
+        Response::Ok(Payload::BrowserPrompts(prompts)) => prompts,
+        Response::Ok(Payload::Empty) => return Ok(()),
+        Response::Ok(_) => anyhow::bail!("unexpected response to browser request"),
+        Response::Err(error) => return Err(DaemonRequestError(error).into()),
+    };
+    let BrowserPrompts {
+        connected,
+        client_ui,
+        prompts,
+    } = prompts;
+    match format {
+        OutputFormat::Human => {
+            let channel = match (connected, client_ui) {
+                (false, _) => "not open",
+                (true, false) => "open; the browser draws its prompts",
+                (true, true) => "open; prompts come here",
+            };
+            println!("browser channel: {channel}");
+            for prompt in &prompts {
+                let mut line = format!("#{} {} tab {} {}", prompt.id, prompt.kind, prompt.tab, prompt.origin);
+                if !prompt.permissions.is_empty() {
+                    line.push_str(&format!(": {}", prompt.permissions.join(", ")));
+                }
+                if !prompt.message.is_empty() {
+                    line.push_str(&format!(": {:?}", prompt.message));
+                }
+                if !prompt.default_value.is_empty() {
+                    line.push_str(&format!(" (default {:?})", prompt.default_value));
+                }
+                if !prompt.scopes.is_empty() {
+                    let scopes: Vec<_> = prompt.scopes.iter().map(|scope| scope.name()).collect();
+                    line.push_str(&format!(" [scopes: {}]", scopes.join(", ")));
+                }
+                println!("{line}");
+            }
+        }
+        OutputFormat::Json | OutputFormat::Ndjson => {
+            use serde_json::json;
+
+            let prompts: Vec<_> = prompts
+                .into_iter()
+                .map(
+                    |BrowserPrompt {
+                         id,
+                         tab,
+                         kind,
+                         origin,
+                         title,
+                         message,
+                         default_value,
+                         permissions,
+                         scopes,
+                     }| {
+                        let scopes: Vec<_> = scopes.iter().map(|scope| scope.name()).collect();
+                        json!({
+                            "id": id,
+                            "tab": tab,
+                            "kind": kind,
+                            "origin": origin,
+                            "title": title,
+                            "message": message,
+                            "default_value": default_value,
+                            "permissions": permissions,
+                            "scopes": scopes,
+                        })
+                    },
+                )
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string(&json!({
+                    "connected": connected,
+                    "client_ui": client_ui,
+                    "prompts": prompts,
+                }))?
+            );
+        }
+    }
+    Ok(())
 }
 
 async fn run_rail(endpoint: &Endpoint, args: RailArgs) -> anyhow::Result<()> {
@@ -3163,6 +3328,7 @@ fn print_payload(payload: Payload) {
         },
         // Handled out-of-band by the `ClipboardGetFile` command, never printed here.
         Payload::ClipboardFile(data) => println!("clipboard file ({} bytes)", data.len()),
+        Payload::BrowserPrompts(prompts) => println!("browser prompts: {}", prompts.prompts.len()),
     }
 }
 

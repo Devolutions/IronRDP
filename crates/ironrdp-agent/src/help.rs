@@ -34,7 +34,7 @@ Override with `--endpoint <PATH-OR-PIPE>` on any subcommand.
 
 ## Lifecycle
 
-- `daemon start [--foreground] [--overlay FILE] [--prop KEY:TYPE:VALUE]... [--skip-certificate-check] [--rdpdr-download-dir DIRECTORY] [--rdpdr-drive NAME=VOLUME_ROOT]... [--smartcard]`
+- `daemon start [--foreground] [--overlay FILE] [--prop KEY:TYPE:VALUE]... [--skip-certificate-check] [--rdpdr-download-dir DIRECTORY] [--rdpdr-drive NAME=VOLUME_ROOT]... [--smartcard] [--no-browser-channel]`
                                  Start the default daemon in the background and wait for readiness.
                                  `--foreground` runs it in this terminal instead; `daemon-start`
                                  remains a legacy foreground alias.
@@ -91,6 +91,9 @@ Override with `--endpoint <PATH-OR-PIPE>` on any subcommand.
                                  `--skip-certificate-check` disables both for this daemon only.
                                  Use it only for an explicitly authorized test endpoint because it accepts any certificate and is vulnerable to on-path attacks.
                                  Prefer pinning one server's certificate with `cert trust`.
+                                 `--no-browser-channel` declines a remote browser's NOW-BROWSER
+                                 channel, so the browser draws its prompts in the remote desktop
+                                 instead of handing them to `browser prompts`.
 - `cert trust ENDPOINT SHA256` / `cert list` / `cert remove ENDPOINT`
                                  Manage the known-certificates store (no daemon required).
                                  An interactive `connect` prompts to accept an untrusted
@@ -361,6 +364,28 @@ event lines. JSON output represents raw bytes as byte arrays and is bounded to 8
 
 Shell execution is intentionally not exposed: there is no `now shell` command, IPC request,
 capability, or mapping, even if a peer advertises it.
+
+## Remote browser prompts
+
+A browser remoted over RDP, such as ironrdp-browser, can hand the questions its pages ask --
+JavaScript dialogs and permission requests -- to the client over the "Devolutions::Now::Browser"
+dynamic channel instead of drawing them in the remote desktop. The daemon accepts that channel
+unless started with `--no-browser-channel`, and holds each question until it is answered here or
+the page takes it back. A page waits for its answer, so answer or dismiss every question.
+
+- `browser prompts`              List the open questions, oldest first: `#ID KIND tab TAB SITE`, then
+                                 the permissions, the page's message, a JavaScript prompt's default
+                                 text, and the answer scopes a permission request offers. KIND is
+                                 `permission`, `alert`, `confirm`, `prompt`, `leave-page`,
+                                 `http-auth`, `confirmation` or `other`. The first line tells whether
+                                 the channel is open and whether the browser sends its questions.
+- `browser answer --id ID --decision allow|deny|dismiss [--scope once|session|persistent] [--text TEXT]`
+                                 Answer question ID: `allow` is OK, Leave or Allow; `deny` is Cancel,
+                                 Stay or Block; `dismiss` closes it without choosing. A permission
+                                 answer covers every permission of the question, for `--scope` or
+                                 else the shortest scope offered. `--text` is what a JavaScript
+                                 prompt answered with `allow` returns, its default text otherwise.
+  Both accept `--format human|json|ndjson` before the subcommand.
 
 ## Windows Sandbox (Windows only)
 
