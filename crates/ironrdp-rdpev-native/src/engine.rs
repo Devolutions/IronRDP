@@ -6,7 +6,7 @@
 //! [`AudioOutput`] shortly before its presentation time.
 //! The renderer's [`MediaClock`] drives both.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
@@ -352,6 +352,7 @@ impl<K: Ord + Copy + core::fmt::Debug> MediaEngine<K> {
             format,
             backend: Arc::clone(&self.backend),
             decoder: None,
+            decoder_failed: false,
             audio_factory: self.audio_output.clone(),
             audio: None,
             pending_audio: VecDeque::new(),
@@ -383,24 +384,52 @@ impl<K: Ord + Copy + core::fmt::Debug> MediaEngine<K> {
                 end_time: None,
                 end_of_stream: false,
                 ended_reported: false,
-                failure_reported: false,
+                failures_reported: 0,
             },
         );
         true
     }
 
-    /// Replaces a stream with one of another format under the same ID, and returns whether the new format can be
-    /// played.
+    /// Switches a stream to another format under the same ID, and returns whether the new format can be played.
     ///
-    /// The stream's queued samples are dropped, and a stream whose new format cannot be played is removed.
+    /// The samples queued before the switch are still decoded in the old format, and play before the ones after it.
+    /// A stream whose new format cannot be played is removed, and one whose new format is of another kind is replaced.
     pub fn reconfigure_stream(&mut self, key: K, stream: StreamId, format: TrackFormat) -> bool {
+        let supported = self.supports(&format);
+        let Some(renderer) = self.renderers.get_mut(&key) else {
+            return false;
+        };
+        if let Some(existing) = renderer.streams.get_mut(&stream)
+            && supported
+            && format.kind() == Some(existing.kind)
+        {
+            // The worker switches decoders in order, so the pictures of the old format all come before the new ones.
+            existing.worker.send(Command::Reconfigure(format));
+            return true;
+        }
         self.remove_stream(key, stream);
-        self.add_stream(key, stream, format)
+        supported && self.add_stream(key, stream, format)
     }
 
+    /// Removes a stream and stops its worker.
+    ///
+    /// The pictures of a removed video stream are dropped, including any its worker is still decoding.
     pub fn remove_stream(&mut self, key: K, stream: StreamId) {
-        if let Some(renderer) = self.renderers.get_mut(&key) {
-            renderer.streams.remove(&stream);
+        let Some(renderer) = self.renderers.get_mut(&key) else {
+            return;
+        };
+        if renderer
+            .streams
+            .remove(&stream)
+            .is_some_and(|removed| removed.kind == TrackKind::Video)
+        {
+            // The worker keeps handling the commands it already received, so its pictures are invalidated as a flush
+            // invalidates the pictures from before a seek.
+            // UNTESTED: no test removes a video stream while its worker is decoding; without this, a picture it
+            // publishes afterwards would show behind the pictures of a stream added in its place.
+            let mut pictures = lock(&renderer.pictures);
+            renderer.flush_generation.fetch_add(1, Ordering::AcqRel);
+            pictures.clear();
         }
     }
 
@@ -627,10 +656,10 @@ struct Renderer {
     streams: BTreeMap<StreamId, Stream>,
     /// Decoded pictures in presentation order, filled by the video workers.
     pictures: Arc<Mutex<VecDeque<Picture>>>,
-    /// Raised by each flush of a video stream.
+    /// Raised by each flush or removal of a video stream.
     ///
-    /// INVARIANT: raised only under the `pictures` lock, so a picture decoded from a sample pushed before a flush is
-    /// never published after it.
+    /// INVARIANT: raised only under the `pictures` lock, so a picture decoded from a sample pushed before a flush or
+    /// removal is never published after it.
     flush_generation: Arc<AtomicU64>,
     current: Option<Picture>,
     /// Size of the latest picture shown, as last reported.
@@ -743,8 +772,9 @@ impl Renderer {
                 stream.ended_reported = true;
                 poll.events.push(EngineEvent::StreamEnded { key, stream: *id });
             }
-            if !stream.failure_reported && stream.progress.failed.load(Ordering::Acquire) {
-                stream.failure_reported = true;
+            let failures = stream.progress.failures.load(Ordering::Acquire);
+            if stream.failures_reported < failures {
+                stream.failures_reported = failures;
                 poll.events.push(EngineEvent::DecoderFailed { key, stream: *id });
             }
         }
@@ -766,7 +796,8 @@ struct Stream {
     end_time: Option<MediaTime>,
     end_of_stream: bool,
     ended_reported: bool,
-    failure_reported: bool,
+    /// Decoder creation failures already reported.
+    failures_reported: u64,
 }
 
 /// How far a stream's worker got, as the engine reads it.
@@ -778,8 +809,8 @@ struct StreamProgress {
     processed: AtomicU64,
     /// End-of-stream markers whose output the worker drained and handed out.
     ends_done: AtomicU64,
-    /// Whether creating the decoder failed, after which the stream's samples are dropped.
-    failed: AtomicBool,
+    /// Times creating a decoder failed; each failure drops the stream's samples until its format changes.
+    failures: AtomicU64,
 }
 
 enum Command {
@@ -791,6 +822,8 @@ enum Command {
     EndOfStream,
     Flush,
     Volume(f32),
+    /// Decodes the samples that follow in another format of the same kind.
+    Reconfigure(TrackFormat),
 }
 
 enum Worker {
@@ -854,6 +887,8 @@ struct WorkerCore {
     backend: Arc<dyn DecoderBackend>,
     /// Created on the first sample, on the thread that uses it.
     decoder: Option<Box<dyn Decoder>>,
+    /// Creating a decoder for `format` failed, so its samples are dropped.
+    decoder_failed: bool,
     /// INVARIANT: `Some` for an audio stream, as the engine refuses audio streams without it.
     audio_factory: Option<AudioOutputFactory>,
     audio: Option<Box<dyn AudioOutput>>,
@@ -869,7 +904,7 @@ struct WorkerCore {
 
 impl WorkerCore {
     fn decoder(&mut self) -> Option<&mut Box<dyn Decoder>> {
-        if self.decoder.is_none() && !self.progress.failed.load(Ordering::Acquire) {
+        if self.decoder.is_none() && !self.decoder_failed {
             let decoder: Option<Box<dyn Decoder>> = match self.format.builtin_pcm() {
                 Some(format) => Some(Box::new(PcmDecoder {
                     sample_rate: format.sample_rate,
@@ -881,7 +916,8 @@ impl WorkerCore {
                 Some(decoder) => self.decoder = Some(decoder),
                 None => {
                     warn!(format = ?self.format, "Failed to create a media decoder");
-                    self.progress.failed.store(true, Ordering::Release);
+                    self.decoder_failed = true;
+                    self.progress.failures.fetch_add(1, Ordering::AcqRel);
                 }
             }
         }
@@ -899,6 +935,12 @@ impl WorkerCore {
                         self.progress.ends_done.fetch_add(1, Ordering::AcqRel);
                     }
                     Command::Volume(volume) => self.handle(Command::Volume(volume)),
+                    Command::Reconfigure(format) => {
+                        // The flush drops what the old decoder holds, so it is not drained.
+                        self.decoder = None;
+                        self.decoder_failed = false;
+                        self.format = format;
+                    }
                     Command::Flush => {}
                 }
             }
@@ -906,7 +948,11 @@ impl WorkerCore {
         while let Some(command) = backlog.front() {
             // A video stream waits while the pictures waiting to be shown fill the queue.
             let full = self.kind == TrackKind::Video && MAX_QUEUED_PICTURES <= lock(&self.pictures).len();
-            if matches!(command, Command::Packet { .. } | Command::EndOfStream) && full {
+            if matches!(
+                command,
+                Command::Packet { .. } | Command::EndOfStream | Command::Reconfigure(_)
+            ) && full
+            {
                 break;
             }
             if let Some(command) = backlog.pop_front() {
@@ -965,6 +1011,15 @@ impl WorkerCore {
                 if let Some(audio) = self.audio.as_mut() {
                     audio.set_volume(volume);
                 }
+            }
+            Command::Reconfigure(format) => {
+                // The output the old decoder still holds plays before that of the new format.
+                if let Some(decoder) = self.decoder.as_mut() {
+                    decoder.drain(&mut decoded);
+                }
+                self.decoder = None;
+                self.decoder_failed = false;
+                self.format = format;
             }
         }
         for output in decoded {

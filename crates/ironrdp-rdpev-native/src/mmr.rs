@@ -81,6 +81,7 @@ pub fn mmr_handler(engine: MediaEngine<RendererId>, client: (&str, &str)) -> (Mm
         renderers: BTreeMap::new(),
         layer_groups: BTreeMap::new(),
         mappings: BTreeMap::new(),
+        unscoped_mappings: BTreeMap::new(),
     }));
     (
         MmrMediaHandler {
@@ -146,8 +147,12 @@ struct State {
     renderers: BTreeMap<RendererId, RendererState>,
     /// Overlay rectangles by mapping ID.
     layer_groups: BTreeMap<i64, Rect>,
-    /// Mapping ID of each renderer handle.
-    mappings: BTreeMap<i32, i64>,
+    /// Mapping ID of each renderer, from a `SET_RENDERER_MAPPING` that names its source.
+    mappings: BTreeMap<RendererId, i64>,
+    /// Mapping ID by renderer handle, from a `SET_RENDERER_MAPPING` without a source ID.
+    ///
+    /// It places the renderers of every source with that handle that have no mapping of their own.
+    unscoped_mappings: BTreeMap<i32, i64>,
 }
 
 impl State {
@@ -155,7 +160,8 @@ impl State {
         for id in self.renderers.keys() {
             let placement = self
                 .mappings
-                .get(&id.handle)
+                .get(id)
+                .or_else(|| self.unscoped_mappings.get(&id.handle))
                 .and_then(|mapping| self.layer_groups.get(mapping))
                 .map(|window| Placement {
                     window: *window,
@@ -424,15 +430,22 @@ impl MmrHandler for MmrMediaHandler {
         }
     }
 
-    fn renderer_mapping(&mut self, _source_id: Option<u32>, renderer_id: u32, mapping_id: Option<i64>) {
+    fn renderer_mapping(&mut self, source_id: Option<u32>, renderer_id: u32, mapping_id: Option<i64>) {
         let mut state = lock(&self.state);
         let handle = i32::from_ne_bytes(renderer_id.to_ne_bytes());
-        match mapping_id {
-            Some(mapping) => {
-                state.mappings.insert(handle, mapping);
+        // Renderer handles are scoped by source, so two sources can map the same handle to different layer groups.
+        match (source_id, mapping_id) {
+            (Some(source_id), Some(mapping)) => {
+                state.mappings.insert(RendererId { source_id, handle }, mapping);
             }
-            None => {
-                state.mappings.remove(&handle);
+            (Some(source_id), None) => {
+                state.mappings.remove(&RendererId { source_id, handle });
+            }
+            (None, Some(mapping)) => {
+                state.unscoped_mappings.insert(handle, mapping);
+            }
+            (None, None) => {
+                state.unscoped_mappings.remove(&handle);
             }
         }
         state.apply_placements();
@@ -645,8 +658,13 @@ impl MmrHandler for MmrMediaHandler {
                 }
             }
             Some(ReadUntilStatus::ERROR) => {
+                // No more frames will come, so the browser has to learn that playback failed.
                 warn!(?renderer, ?stream, "The server failed to read media frames");
                 stream_state.end_of_stream = true;
+                out.push(ClientRequest::Error {
+                    renderer,
+                    status: E_FAIL,
+                });
             }
             _ => {}
         }
@@ -668,5 +686,6 @@ impl MmrHandler for MmrMediaHandler {
         state.renderers.clear();
         state.layer_groups.clear();
         state.mappings.clear();
+        state.unscoped_mappings.clear();
     }
 }

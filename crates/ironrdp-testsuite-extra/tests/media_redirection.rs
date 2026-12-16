@@ -5,9 +5,11 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Instant;
 
-use ironrdp_mmr::client::{ClientRequest, MmrHandler as _, Outbox, RendererId};
+use ironrdp_mmr::client::{ClientRequest, MmrHandler as _, Outbox, RendererId, StreamKind};
+use ironrdp_mmr::msg::LayerGroupParameters;
 use ironrdp_mmr::remoting::{
-    AudioCodec as MmrAudioCodec, AudioDecoderConfig, Size, VideoCodec as MmrVideoCodec, VideoDecoderConfig,
+    AudioCodec as MmrAudioCodec, AudioDecoderConfig, DecoderBuffer, DemuxerStreamReadUntilCallback, MediaFrame,
+    ReadUntilStatus, Rect as MmrRect, Size, VideoCodec as MmrVideoCodec, VideoDecoderConfig,
 };
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 use ironrdp_rdpev::pdu::{
@@ -581,6 +583,88 @@ fn a_picture_decoded_across_a_flush_is_not_shown() {
     assert_eq!(shown_first, GREEN);
 }
 
+/// Decodes H.264 with a [`GatedDecoder`], and any other video codec at once, reporting each sample it decodes.
+struct SwitchingBackend {
+    gated: GatedBackend,
+    decoded: mpsc::Sender<()>,
+}
+
+/// A [`SolidDecoder`] that reports each sample it decoded.
+struct ReportingDecoder {
+    decoded: mpsc::Sender<()>,
+}
+
+impl Decoder for ReportingDecoder {
+    fn decode(&mut self, packet: &Packet, out: &mut Vec<Decoded>) {
+        SolidDecoder.decode(packet, out);
+        let _ = self.decoded.send(());
+    }
+
+    fn flush(&mut self) {}
+}
+
+impl DecoderBackend for SwitchingBackend {
+    fn supports(&self, format: &TrackFormat) -> bool {
+        format.kind() == Some(TrackKind::Video)
+    }
+
+    fn create(&self, format: &TrackFormat) -> Option<Box<dyn Decoder>> {
+        match format {
+            TrackFormat::Video(VideoFormat {
+                codec: VideoCodec::H264,
+                ..
+            }) => self.gated.create(format),
+            _ => Some(Box::new(ReportingDecoder {
+                decoded: self.decoded.clone(),
+            })),
+        }
+    }
+}
+
+fn browser_video(codec: VideoCodec) -> TrackFormat {
+    TrackFormat::Video(VideoFormat {
+        codec,
+        width: 2,
+        height: 2,
+        extra_data: Vec::new(),
+    })
+}
+
+// oracle: reference Chromium media/filters/decoder_stream.cc (on kConfigChanged the old decoder is drained with an end of stream buffer, and its frames are output, before the decoder is reinitialized)
+#[test]
+fn pictures_from_before_a_format_change_show_before_the_ones_after_it() {
+    let (entered, started) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let (decoded, decoded_new) = mpsc::channel();
+    let backend = SwitchingBackend {
+        gated: GatedBackend {
+            entered,
+            release: Arc::new(Mutex::new(released)),
+        },
+        decoded,
+    };
+    let mut engine = MediaEngine::new(Arc::new(backend));
+    engine.open(PRESENTATION);
+    assert!(engine.add_stream(PRESENTATION, VIDEO, browser_video(VideoCodec::H264)));
+    engine.set_placement(PRESENTATION, full_window());
+    let (packet, _) = frame(0, RED, None);
+    engine.push(PRESENTATION, VIDEO, packet, None);
+    started.recv_timeout(WORKER_WAIT).expect("decoding the first sample");
+
+    assert!(engine.reconfigure_stream(PRESENTATION, VIDEO, browser_video(VideoCodec::Vp9)));
+    let (packet, _) = frame(1, GREEN, None);
+    engine.push(PRESENTATION, VIDEO, packet, None);
+    // Gives a decoder of the new format the time to overtake the old one, which it must not.
+    let _ = decoded_new.recv_timeout(Duration::from_millis(200));
+    release.send(()).unwrap();
+
+    // The clock is paused, so the first queued picture is the one shown.
+    let shown_first = poll_until(&mut engine, Instant::now(), |poll| {
+        shown(&poll.updates).map(<[u8]>::to_vec)
+    });
+    assert_eq!(shown_first, RED);
+}
+
 // oracle: spec MS-RDPEV §3.3.5.2.2 (TSMM_CLIENT_EVENT_ENDOFSTREAM once the stream processes the end of stream marker in its sample queue)
 #[test]
 fn the_end_of_a_stream_waits_for_its_decoder() {
@@ -981,6 +1065,135 @@ fn playback_started_from_a_time_reports_positions_from_that_time() {
     assert!(
         position.is_some_and(|time_usec| (2_000_000..2_500_000).contains(&time_usec)),
         "{position:?}"
+    );
+}
+
+/// A 2x2 browser H.264 configuration, which [`H264Backend`] decodes.
+fn h264_config() -> VideoDecoderConfig {
+    VideoDecoderConfig {
+        codec: Some(MmrVideoCodec::H264),
+        coded_size: Some(Size {
+            width: Some(2),
+            height: Some(2),
+        }),
+        ..VideoDecoderConfig::default()
+    }
+}
+
+/// A multimedia redirection handler on an inline [`H264Backend`] engine, with a video renderer for each of
+/// `renderers` that holds one key frame of its color at time 0.
+fn mmr_video_renderers(
+    renderers: &[(RendererId, [u8; 4])],
+) -> (
+    ironrdp_rdpev_native::mmr::MmrMediaHandler,
+    ironrdp_rdpev_native::mmr::MmrPlayer,
+) {
+    let engine = MediaEngine::new(Arc::new(H264Backend)).with_inline_decoding();
+    let (mut handler, player) = ironrdp_rdpev_native::mmr::mmr_handler(engine, ("IronRDP", "1.0"));
+    let mut out = Outbox::default();
+    for (renderer, color) in renderers {
+        handler.renderer_created(*renderer);
+        assert!(handler.initialize_renderer(*renderer, None, Some(&h264_config()), &mut out));
+        let frame = MediaFrame {
+            version: 0,
+            buffer: DecoderBuffer {
+                timestamp_usec: Some(0),
+                duration_usec: Some(40_000),
+                is_key_frame: Some(true),
+                ..DecoderBuffer::default()
+            },
+            data: color.to_vec(),
+        };
+        handler.media_frame(*renderer, StreamKind::Video, frame, &mut out);
+    }
+    (handler, player)
+}
+
+/// Layer group parameters placing an overlay of `width` by `height` pixels at `x`, `y`.
+fn layer_group(x: i32, y: i32, width: i32, height: i32) -> LayerGroupParameters {
+    LayerGroupParameters {
+        rect: Some(MmrRect {
+            x: Some(x),
+            y: Some(y),
+            width: Some(width),
+            height: Some(height),
+        }),
+        ..LayerGroupParameters::default()
+    }
+}
+
+/// The left edge and first pixel of each update, ordered by left edge.
+fn placed(updates: &[(ExclusiveRectangle, Vec<u8>)]) -> Vec<(u16, Vec<u8>)> {
+    let mut placed: Vec<_> = updates
+        .iter()
+        .map(|(rect, data)| (rect.left, data[..4].to_vec()))
+        .collect();
+    placed.sort();
+    placed
+}
+
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §MsRdcMmrRpcMessage (media messages are routed to the source their id names, so each source has its own renderer handles)
+#[test]
+fn renderers_of_two_sources_with_the_same_handle_keep_their_own_overlays() {
+    let first = RendererId {
+        source_id: 7,
+        handle: 5,
+    };
+    let second = RendererId {
+        source_id: 8,
+        handle: 5,
+    };
+    let (mut handler, player) = mmr_video_renderers(&[(first, RED), (second, GREEN)]);
+
+    handler.renderer_mapping(Some(7), 5, Some(100));
+    handler.renderer_mapping(Some(8), 5, Some(200));
+    handler.configure_layer_group(Some(7), Some(100), &layer_group(0, 0, 2, 2));
+    handler.configure_layer_group(Some(8), Some(200), &layer_group(4, 0, 2, 2));
+    let poll = player.poll(Instant::now(), 10, 10);
+
+    assert_eq!(placed(&poll.updates), [(0, RED.to_vec()), (4, GREEN.to_vec())]);
+}
+
+// oracle: mutant a SET_RENDERER_MAPPING without a source ID placing no renderer
+#[test]
+fn a_mapping_without_a_source_places_the_renderer_with_that_handle() {
+    let renderer = RendererId {
+        source_id: 7,
+        handle: 5,
+    };
+    let (mut handler, player) = mmr_video_renderers(&[(renderer, RED)]);
+
+    handler.renderer_mapping(None, 5, Some(100));
+    handler.configure_layer_group(None, Some(100), &layer_group(4, 0, 2, 2));
+    let poll = player.poll(Instant::now(), 10, 10);
+
+    assert_eq!(placed(&poll.updates), [(4, RED.to_vec())]);
+}
+
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Playback (on a failure, the client reports an error)
+#[test]
+fn a_failed_read_is_reported_as_a_playback_error() {
+    let renderer = RendererId {
+        source_id: 7,
+        handle: 5,
+    };
+    let (mut handler, _player) = mmr_video_renderers(&[(renderer, RED)]);
+    let mut out = Outbox::default();
+
+    handler.read_until_callback(
+        renderer,
+        StreamKind::Video,
+        &DemuxerStreamReadUntilCallback {
+            status: Some(ReadUntilStatus::ERROR),
+            ..DemuxerStreamReadUntilCallback::default()
+        },
+        &mut out,
+    );
+
+    assert!(
+        matches!(out.requests(), [ClientRequest::Error { renderer: reported, .. }] if *reported == renderer),
+        "{:?}",
+        out.requests()
     );
 }
 
