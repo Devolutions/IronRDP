@@ -2967,16 +2967,21 @@ fn edit_ts_request(message: &mut Vec<u8>, edit: impl FnOnce(&mut TsRequest)) {
     request.encode_ts_request(message).unwrap();
 }
 
-/// Start of a bare NTLM NEGOTIATE: its Signature and a MessageType of 1 (MS-NLMP 2.2.1.1).
+/// Start of a bare NTLM NEGOTIATE: its Signature and a MessageType of 1 ([\[MS-NLMP\] 2.2.1.1] NEGOTIATE_MESSAGE).
+///
+/// [\[MS-NLMP\] 2.2.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-nlmp/b34032e5-3aae-4bc6-84c3-c6d80eadf7f2
 const NTLM_NEGOTIATE_HEADER: &[u8] = b"NTLMSSP\0\x01\0\0\0";
 
-/// Start of an NTLM AUTHENTICATE: its Signature and a MessageType of 3 (MS-NLMP 2.2.1.3).
+/// Start of an NTLM AUTHENTICATE: its Signature and a MessageType of 3 ([\[MS-NLMP\] 2.2.1.3] AUTHENTICATE_MESSAGE).
+///
+/// [\[MS-NLMP\] 2.2.1.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-nlmp/033d32cc-88f9-4483-9bf2-b273055038ce
 const NTLM_AUTHENTICATE_HEADER: &[u8] = b"NTLMSSP\0\x03\0\0\0";
 
 /// A change to the client's messages, made before the server reads them.
 #[derive(Clone, Copy, Debug)]
 enum Alteration {
     None,
+    /// Cuts a bare NTLM NEGOTIATE to 12 bytes. An SPNEGO NegTokenInit stays whole.
     NegotiateCutTo12Bytes,
     /// Sets the MessageType of the NTLM AUTHENTICATE, bare or inside SPNEGO, to that of a NEGOTIATE.
     AuthenticateRetypedAsNegotiate,
@@ -2990,6 +2995,9 @@ impl Alteration {
     /// Rewrites a client message before the server reads it.
     /// Each alteration applies to the message that carries its field, which depends on the framing.
     fn apply(self, message: &mut Vec<u8>) {
+        if matches!(self, Self::None) {
+            return;
+        }
         edit_ts_request(message, |request| match self {
             Self::None => {}
             Self::NegotiateCutTo12Bytes => {
@@ -3037,6 +3045,7 @@ impl Alteration {
 #[case::unknown_user(Wrapping::Bare, "bob", "secret", Alteration::None, sspi::ErrorKind::LogonDenied)]
 #[case::spnego_wrong_password(Wrapping::Spnego, "alice", "wrong", Alteration::None, sspi::ErrorKind::LogonDenied)]
 #[case::spnego_unknown_user(Wrapping::Spnego, "bob", "secret", Alteration::None, sspi::ErrorKind::NoCredentials)]
+// oracle: mutant the acceptor's refusal of a pubKeyAuth shorter than a message signature dropped, or giving another kind than InvalidToken
 #[case::public_key_proof_empty(
     Wrapping::Bare,
     "alice",
@@ -3045,6 +3054,7 @@ impl Alteration {
     sspi::ErrorKind::InvalidToken
 )]
 // oracle: regression Devolutions/sspi-rs#834 (sspi panicked on a pubKeyAuth shorter than a message signature)
+// oracle: mutant the acceptor's refusal of a pubKeyAuth shorter than a message signature dropped, or giving another kind than InvalidToken
 #[case::public_key_proof_shorter_than_a_signature(
     Wrapping::Bare,
     "alice",
@@ -3068,6 +3078,7 @@ impl Alteration {
     Alteration::CredentialsAltered,
     sspi::ErrorKind::MessageAltered
 )]
+// oracle: mutant the acceptor's refusal of a pubKeyAuth shorter than a message signature dropped, or giving another kind than InvalidToken
 #[case::spnego_public_key_proof_empty(
     Wrapping::Spnego,
     "alice",
@@ -3076,6 +3087,7 @@ impl Alteration {
     sspi::ErrorKind::InvalidToken
 )]
 // oracle: regression Devolutions/sspi-rs#834 (sspi panicked on a pubKeyAuth shorter than a message signature)
+// oracle: mutant the acceptor's refusal of a pubKeyAuth shorter than a message signature dropped, or giving another kind than InvalidToken
 #[case::spnego_public_key_proof_shorter_than_a_signature(
     Wrapping::Spnego,
     "alice",
@@ -3154,6 +3166,7 @@ fn credssp_answers_a_failure_before_the_authenticate_as_before(
 }
 
 /// A negoToken that panics the parser counts as the AUTHENTICATE, so the failure it leads to gets the uniform answer.
+/// A request without a negoToken never reaches the parser.
 // The parser has no known panicking input, so the test hands the guard one that panics.
 #[test]
 fn credssp_takes_a_token_that_panics_the_parser_for_the_authenticate() {
@@ -3162,14 +3175,24 @@ fn credssp_takes_a_token_that_panics_the_parser_for_the_authenticate() {
         Some(b"NTLMSSP\0"),
         |_| panic!("the parser panics")
     ));
+    // oracle: mutant a request without a negoToken, such as the one carrying authInfo, handed to the parser or taken for the AUTHENTICATE.
+    assert!(!ironrdp_acceptor::credssp::__test_counts_as_authenticate(
+        None,
+        |_| panic!("the parser panics")
+    ));
 }
 
 /// The right password over either framing still logs on.
+/// An SPNEGO exchange carries no bare NEGOTIATE, so the NEGOTIATE cut leaves it whole.
 #[rstest::rstest]
-fn credssp_accepts_the_right_password_by_hand(#[values(Wrapping::Bare, Wrapping::Spnego)] wrapping: Wrapping) {
+#[case::bare(Wrapping::Bare, Alteration::None)]
+#[case::spnego(Wrapping::Spnego, Alteration::None)]
+// oracle: mutant the NEGOTIATE cut applied to an SPNEGO NegTokenInit, which the bare case before the AUTHENTICATE would not notice.
+#[case::spnego_with_the_bare_negotiate_cut(Wrapping::Spnego, Alteration::NegotiateCutTo12Bytes)]
+fn credssp_accepts_the_right_password_by_hand(#[case] wrapping: Wrapping, #[case] alteration: Alteration) {
     // oracle: mutant a hand-driven harness that refuses every logon, which the refusal cases above would not notice.
     assert!(matches!(
-        hand_driven_credssp(wrapping, "alice", "secret", Alteration::None),
+        hand_driven_credssp(wrapping, "alice", "secret", alteration),
         Exchange::Accepted
     ));
 }
