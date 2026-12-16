@@ -2524,6 +2524,7 @@ fn server_redirection_is_rejected_over_hvsocket() {
 }
 
 // oracle: reference Windows App 2.0.1747.0 msrdc.exe as recorded in crates/ironrdp-w365/PROTOCOL.md §Interactive Entra authentication, Acceptance, where the `.rdp` property `redirectwebsignin` enables web sign-in redirection
+// oracle: mutant a `redirectwebsignin` value that can only turn the channel on
 #[rstest::rstest]
 #[case::enabled(true)]
 #[case::disabled(false)]
@@ -2531,7 +2532,9 @@ fn redirectwebsignin_sets_web_sign_in_redirection(#[case] enabled: bool) {
     let mut properties = ironrdp_propertyset::PropertySet::new();
     properties.set_redirect_web_sign_in(enabled);
 
+    // The property set is applied after the explicit setter, so it overrides the opposite choice.
     let config = complete_builder()
+        .with_interactive_entra_auth(!enabled)
         .with_property_set(&properties)
         .expect("valid web sign-in property")
         .build()

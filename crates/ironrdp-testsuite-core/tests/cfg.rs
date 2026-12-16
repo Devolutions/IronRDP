@@ -192,6 +192,7 @@ fn optional_addins_are_comma_separated_names() {
 #[rstest]
 #[case::enabled("redirectwebsignin:i:1\r\n", Some(true))]
 #[case::disabled("redirectwebsignin:i:0\r\n", Some(false))]
+#[case::nonzero("redirectwebsignin:i:2\r\n", Some(true))]
 #[case::absent("", None)]
 fn web_sign_in_redirection_is_read_from_rdp_file(#[case] content: &str, #[case] expected: Option<bool>) {
     use ironrdp_cfg::PropertySetExt as _;
