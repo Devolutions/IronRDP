@@ -8,6 +8,7 @@ use ironrdp_rdpnano::urcp::{
     AckVectorEntry, AckVectorPayload, DelayAckInfoPayload, FecAck, FecAckInfo, FecGap, UrcpAck, UrcpPacket,
     unwrap_sequence_number,
 };
+use proptest::prelude::*;
 use rstest::rstest;
 
 // oracle: reference Windows App 2.0.1747.0 client as recorded in crates/ironrdp-rdpnano/PROTOCOL.md §URCP header
@@ -181,7 +182,36 @@ fn data_sequence(packet: &[u8]) -> Option<u16> {
     decode::<UrcpPacket>(packet).unwrap().data_sequence_number
 }
 
-// oracle: property round-trip (every payload arrives once, in a lossless exchange)
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    // oracle: property round-trip (every payload arrives once, in a lossless exchange)
+    #[test]
+    fn rate_controllers_deliver_every_payload_once(
+        payloads in prop::collection::vec(prop::collection::vec(any::<u8>(), 1..1000), 1..16),
+    ) {
+        let mut client = RateController::new(RateControllerConfig::client());
+        let mut server = RateController::new(RateControllerConfig::server());
+
+        for payload in &payloads {
+            client.send(payload.clone(), true);
+        }
+        let mut delivered = Vec::new();
+        for now in 0..50 {
+            while let Some(packet) = client.poll_transmit(now) {
+                if let Some(payload) = server.handle_packet(now, &packet).unwrap() {
+                    delivered.push(payload);
+                }
+            }
+            while let Some(packet) = server.poll_transmit(now) {
+                prop_assert!(client.handle_packet(now, &packet).unwrap().is_none());
+            }
+        }
+        prop_assert_eq!(delivered, payloads);
+    }
+}
+
+// oracle: reference Windows App 2.0.1747.0 client as recorded in crates/ironrdp-rdpnano/PROTOCOL.md §URCP reliability (first sequence number 2; an in-order ACK once more than maxDelayedAcks + 1 packets wait)
 #[test]
 fn rate_controllers_deliver_and_acknowledge() {
     let mut client = RateController::new(RateControllerConfig::client());

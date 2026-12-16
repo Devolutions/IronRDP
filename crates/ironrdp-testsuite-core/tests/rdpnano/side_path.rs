@@ -4,6 +4,7 @@ use ironrdp_rdpnano::side_stream::{
     SideStreamError, SideStreamReader, SideStreamWriter, max_chunk_size, next_sequence_number,
 };
 use ironrdp_rdpnano::smiles::{PrimaryAnnouncement, SmilesDelivery, SmilesHeader, SmilesReceiver, SmilesSender};
+use proptest::prelude::*;
 
 /// Security cookie of the MS-RDPEMT §4.1 example.
 const COOKIE: [u8; 16] = [
@@ -133,20 +134,34 @@ fn side_stream_integrity_header_precedes_the_sequence_number() {
     assert_eq!(payload, expected);
 }
 
-// oracle: property round-trip (chunks framed by the writer come out of the reader in order, whatever the arrival order)
-#[test]
-fn side_stream_reader_restores_the_order() {
-    let mut writer = SideStreamWriter::new(true);
-    let first = writer.frame(b"one").unwrap();
-    let second = writer.frame(b"two").unwrap();
-    let mut reader = SideStreamReader::new(true);
-    reader.push(&second).unwrap();
-    assert_eq!(reader.read(), None);
-    reader.push(&first).unwrap();
-    reader.push(&first).unwrap();
-    assert_eq!(reader.read().as_deref(), Some(b"one".as_slice()));
-    assert_eq!(reader.read().as_deref(), Some(b"two".as_slice()));
-    assert_eq!(reader.read(), None);
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    // oracle: property round-trip (chunks framed by the writer come out of the reader in order, whatever the arrival order)
+    #[test]
+    fn side_stream_reader_restores_the_order(
+        (chunks, order) in prop::collection::vec(prop::collection::vec(any::<u8>(), 1..64), 1..16)
+            .prop_flat_map(|chunks| {
+                let order = Just((0..chunks.len()).collect::<Vec<_>>()).prop_shuffle();
+                (Just(chunks), order)
+            }),
+        duplicate in any::<prop::sample::Index>(),
+    ) {
+        let mut writer = SideStreamWriter::new(true);
+        let framed: Vec<Vec<u8>> = chunks.iter().map(|chunk| writer.frame(chunk).unwrap()).collect();
+        let mut reader = SideStreamReader::new(true);
+
+        let mut read = Vec::new();
+        for &index in &order {
+            reader.push(&framed[index]).unwrap();
+            read.extend(core::iter::from_fn(|| reader.read()));
+        }
+        // A chunk delivered twice is read once.
+        reader.push(&framed[duplicate.index(framed.len())]).unwrap();
+        read.extend(core::iter::from_fn(|| reader.read()));
+
+        prop_assert_eq!(read, chunks);
+    }
 }
 
 // oracle: property round-trip (the reader follows the writer across the sequence number wrap)

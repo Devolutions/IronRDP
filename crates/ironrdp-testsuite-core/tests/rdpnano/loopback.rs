@@ -17,6 +17,8 @@ fn config(role: Role) -> ConnectionConfig {
 }
 
 // oracle: property round-trip (bytes sent on a channel arrive unchanged on the peer's channel)
+// One fixed message: the stack runs over real UDP sockets, tasks and timers, so generated input would make the test
+// slow without reaching code the message does not.
 #[tokio::test]
 async fn udp_loopback_carries_channel_data_both_ways() {
     let server_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();

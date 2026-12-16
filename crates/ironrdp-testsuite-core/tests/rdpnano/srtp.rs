@@ -2,6 +2,8 @@ use ironrdp_rdpnano::srtp::{
     KeystreamMode, SrtpContext, SrtpError, SrtpMasterKeys, counter_mode_iv, derive_session_key, gcm_iv,
 };
 
+use proptest::prelude::*;
+
 fn hex(text: &str) -> Vec<u8> {
     hex::decode(text).unwrap()
 }
@@ -64,20 +66,129 @@ fn gcm_iv_is_salt_xor_ssrc_roc_seq() {
     );
 }
 
-// oracle: property round-trip (a protected packet unprotects to the original)
+// oracle: spec RFC 3711 §B.2
 #[test]
-fn counter_mode_round_trip_hides_the_payload_and_authenticates() {
-    let master = rfc3711_master();
-    let mut sender = SrtpContext::new(&master, KeystreamMode::CounterMode, 10).unwrap();
-    let mut receiver = SrtpContext::new(&master, KeystreamMode::CounterMode, 10).unwrap();
-    let packet = rtp_packet(7, b"remote desktop");
+fn counter_mode_keystream_matches_rfc3711_test_vectors() {
+    // SSRC 0, sequence 0 and rollover counter 0 put the counter at the session salt, as in the test vector.
+    let mut packet = vec![0x80, 35, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00];
+    packet.extend_from_slice(&[0; 48]);
+    let mut sender = SrtpContext::from_session_keys(
+        hex("2B7E151628AED2A6ABF7158809CF4F3C").try_into().unwrap(),
+        &hex("F0F1F2F3F4F5F6F7F8F9FAFBFCFD"),
+        [0; 20],
+        KeystreamMode::CounterMode,
+        10,
+    )
+    .unwrap();
 
     let protected = sender.protect(&packet).unwrap();
 
-    assert_eq!(protected.len(), packet.len() + 10);
-    assert_eq!(protected[..12], packet[..12]);
-    assert_ne!(protected[12..packet.len()], packet[12..]);
-    assert_eq!(receiver.unprotect(&protected).unwrap(), packet);
+    // An all-zero payload encrypts to the keystream itself.
+    assert_eq!(
+        protected[12..60],
+        hex(concat!(
+            "E03EAD0935C95E80E166B16DD92B4EB4",
+            "D23513162B02D0F72A43A2FE4A5F97AB",
+            "41E95B3BB0A2E8DD477901E4FCA894C0",
+        ))
+    );
+}
+
+fn rfc7714_context() -> SrtpContext {
+    SrtpContext::from_session_keys(
+        hex("000102030405060708090a0b0c0d0e0f").try_into().unwrap(),
+        &hex("517569642070726f2071756f"),
+        [0; 20],
+        KeystreamMode::GaloisCounterMode,
+        0,
+    )
+    .unwrap()
+}
+
+const RFC7714_PACKET: &str = concat!(
+    "8040f17b8041f8d35501a0b247616c6c",
+    "696120657374206f6d6e697320646976",
+    "69736120696e20706172746573207472",
+    "6573",
+);
+
+const RFC7714_PROTECTED: &str = concat!(
+    "8040f17b8041f8d35501a0b2f24de3a3",
+    "fb34de6cacba861c9d7e4bcabe633bd5",
+    "0d294e6f42a5f47a51c7d19b36de3adf",
+    "8833899d7f27beb16a9152cf765ee439",
+    "0cce",
+);
+
+// oracle: spec RFC 7714 §16.1.1
+#[test]
+fn gcm_protect_matches_rfc7714_test_vectors() {
+    let protected = rfc7714_context().protect(&hex(RFC7714_PACKET)).unwrap();
+
+    assert_eq!(protected, hex(RFC7714_PROTECTED));
+}
+
+// oracle: spec RFC 7714 §16.1.2
+#[test]
+fn gcm_unprotect_matches_rfc7714_test_vectors() {
+    let packet = rfc7714_context().unprotect(&hex(RFC7714_PROTECTED)).unwrap();
+
+    assert_eq!(packet, hex(RFC7714_PACKET));
+}
+
+fn gcm_master() -> SrtpMasterKeys {
+    SrtpMasterKeys {
+        key: [0x42; 16],
+        salt: vec![0x24; 12],
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    // oracle: property round-trip (a protected packet unprotects to the original)
+    #[test]
+    fn counter_mode_round_trip(
+        sequence in any::<u16>(),
+        payload in prop::collection::vec(any::<u8>(), 0..1200),
+    ) {
+        let master = rfc3711_master();
+        let mut sender = SrtpContext::new(&master, KeystreamMode::CounterMode, 10).unwrap();
+        let mut receiver = SrtpContext::new(&master, KeystreamMode::CounterMode, 10).unwrap();
+        let packet = rtp_packet(sequence, &payload);
+
+        let protected = sender.protect(&packet).unwrap();
+
+        prop_assert_eq!(protected.len(), packet.len() + 10);
+        prop_assert_eq!(receiver.unprotect(&protected).unwrap(), packet);
+    }
+
+    // oracle: property round-trip (a protected packet unprotects to the original)
+    #[test]
+    fn gcm_round_trip(
+        sequence in any::<u16>(),
+        payload in prop::collection::vec(any::<u8>(), 0..1200),
+    ) {
+        let mut sender = SrtpContext::new(&gcm_master(), KeystreamMode::GaloisCounterMode, 0).unwrap();
+        let mut receiver = SrtpContext::new(&gcm_master(), KeystreamMode::GaloisCounterMode, 0).unwrap();
+        let packet = rtp_packet(sequence, &payload);
+
+        let protected = sender.protect(&packet).unwrap();
+
+        prop_assert_eq!(protected.len(), packet.len() + 16);
+        prop_assert_eq!(receiver.unprotect(&protected).unwrap(), packet);
+    }
+}
+
+// oracle: spec RFC 3711 §3.3 (authentication check) and §3.3.2 (replay protection)
+#[test]
+fn counter_mode_rejects_a_replayed_or_tampered_packet() {
+    let master = rfc3711_master();
+    let mut sender = SrtpContext::new(&master, KeystreamMode::CounterMode, 10).unwrap();
+    let mut receiver = SrtpContext::new(&master, KeystreamMode::CounterMode, 10).unwrap();
+
+    let protected = sender.protect(&rtp_packet(7, b"remote desktop")).unwrap();
+    receiver.unprotect(&protected).unwrap();
     assert_eq!(receiver.unprotect(&protected), Err(SrtpError::Replayed));
 
     let mut tampered = sender.protect(&rtp_packet(8, b"remote desktop")).unwrap();
@@ -85,21 +196,11 @@ fn counter_mode_round_trip_hides_the_payload_and_authenticates() {
     assert_eq!(receiver.unprotect(&tampered), Err(SrtpError::AuthenticationFailed));
 }
 
-// oracle: property round-trip (a protected packet unprotects to the original)
+// oracle: spec RFC 7714 §8.2 (the RTP header is additional authenticated data) and §5.3
 #[test]
-fn gcm_round_trip_and_tag_check() {
-    let master = SrtpMasterKeys {
-        key: [0x42; 16],
-        salt: vec![0x24; 12],
-    };
-    let mut sender = SrtpContext::new(&master, KeystreamMode::GaloisCounterMode, 0).unwrap();
-    let mut receiver = SrtpContext::new(&master, KeystreamMode::GaloisCounterMode, 0).unwrap();
-    let packet = rtp_packet(1, b"nano");
-
-    let protected = sender.protect(&packet).unwrap();
-
-    assert_eq!(protected.len(), packet.len() + 16);
-    assert_eq!(receiver.unprotect(&protected).unwrap(), packet);
+fn gcm_rejects_a_tampered_header() {
+    let mut sender = SrtpContext::new(&gcm_master(), KeystreamMode::GaloisCounterMode, 0).unwrap();
+    let mut receiver = SrtpContext::new(&gcm_master(), KeystreamMode::GaloisCounterMode, 0).unwrap();
 
     let mut tampered = sender.protect(&rtp_packet(2, b"nano")).unwrap();
     tampered[1] ^= 0x01; // the RTP header is authenticated as additional data

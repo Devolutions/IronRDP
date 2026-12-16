@@ -23,11 +23,11 @@
 use ironrdp_propertyset::PropertySet;
 use ironrdp_rdpnano::orchestration::{
     CLIENT_RENDEZVOUS_LOCATION_KEY, ICE_SERVERS_CONFIG_KEY, NANO_CAPABILITY_KEY, NanoServerCapability,
-    NanoTransportCapability, PROTOCOL_CONFIG_RESPONSE_KEY, TRANSPORT_CAPABILITIES_KEY, TransportType,
+    PROTOCOL_CONFIG_RESPONSE_KEY, TRANSPORT_CAPABILITIES_KEY, TransportType,
 };
-use serde::Deserialize;
 use serde::de::{Deserializer, MapAccess, Visitor};
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 /// `.rdp` property enabling the Nano capability; experimental, like the side transport.
 pub const NANO_TRANSPORT_PROPERTY: &str = "ironrdp_nano_transport";
@@ -52,12 +52,7 @@ impl NanoNegotiation {
     /// Protocol configuration to send: `default` unchanged unless the option is on.
     pub(crate) fn protocol_config(self, default: &str) -> String {
         if self.enabled {
-            advertise_nano_capability(default).unwrap_or_else(|| {
-                tracing::warn!(
-                    "The protocol configuration has no transport capabilities; the Nano capability is not advertised"
-                );
-                default.to_owned()
-            })
+            or_unchanged(advertise_nano_capability(default), default, "advertised")
         } else {
             default.to_owned()
         }
@@ -72,9 +67,15 @@ impl NanoNegotiation {
 /// Protocol configuration of the repeated orchestration: `default` without the Nano capability, which the default
 /// configuration announces too.
 pub(crate) fn fallback_config(default: &str) -> String {
-    withdraw_nano_capability(default).unwrap_or_else(|| {
+    or_unchanged(withdraw_nano_capability(default), default, "withdrawn")
+}
+
+/// `config`, or `default` with a warning when the configuration could not be changed.
+fn or_unchanged(config: Option<String>, default: &str, change: &str) -> String {
+    config.unwrap_or_else(|| {
         tracing::warn!(
-            "The protocol configuration has no transport capabilities; the Nano capability is not withdrawn"
+            change,
+            "The protocol configuration has no transport capabilities; the Nano capability is left as it was"
         );
         default.to_owned()
     })
@@ -84,29 +85,43 @@ pub(crate) fn fallback_config(default: &str) -> String {
 ///
 /// Returns `None` when the configuration has no `TransportCapabilities` object.
 pub fn withdraw_nano_capability(protocol_config: &str) -> Option<String> {
-    let mut config: Value = serde_json::from_str(protocol_config).ok()?;
-    config
-        .get_mut(TRANSPORT_CAPABILITIES_KEY)?
-        .as_object_mut()?
-        .remove(NANO_CAPABILITY_KEY);
-    serde_json::to_string(&config).ok()
+    with_transport_capabilities(protocol_config, |capabilities| {
+        capabilities.remove(NANO_CAPABILITY_KEY);
+    })
 }
 
 /// Replaces the Nano capability of a protocol configuration with the object the Windows App client sends.
 ///
 /// Returns `None` when the configuration has no `TransportCapabilities` object.
 pub fn advertise_nano_capability(protocol_config: &str) -> Option<String> {
-    let mut config: Value = serde_json::from_str(protocol_config).ok()?;
-    let capability = NanoTransportCapability {
+    let capability = serde_json::to_value(AdvertisedNanoCapability {
         protocol_version: NANO_PROTOCOL_VERSION,
         protocol_version_min: None,
-    };
-    let capability: Value = serde_json::from_str(&capability.to_json()).ok()?;
-    config
-        .get_mut(TRANSPORT_CAPABILITIES_KEY)?
-        .as_object_mut()?
-        .insert(NANO_CAPABILITY_KEY.to_owned(), capability);
+    })
+    .ok()?;
+    with_transport_capabilities(protocol_config, |capabilities| {
+        capabilities.insert(NANO_CAPABILITY_KEY.to_owned(), capability);
+    })
+}
+
+/// Parses a protocol configuration, lets `change` edit its `TransportCapabilities` object, and writes it back.
+///
+/// Returns `None` when the configuration is not JSON or has no `TransportCapabilities` object.
+fn with_transport_capabilities(protocol_config: &str, change: impl FnOnce(&mut Map<String, Value>)) -> Option<String> {
+    let mut config: Value = serde_json::from_str(protocol_config).ok()?;
+    change(config.get_mut(TRANSPORT_CAPABILITIES_KEY)?.as_object_mut()?);
     serde_json::to_string(&config).ok()
+}
+
+/// `NanoTransportStackPrototype` object of the client's protocol configuration, in the shape of
+/// `ironrdp_rdpnano::orchestration::NanoTransportCapability::to_json`.
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct AdvertisedNanoCapability {
+    protocol_version: u32,
+    /// Omitted when `None`, as the client omits a zero minimum.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    protocol_version_min: Option<u32>,
 }
 
 /// Transport fields of an orchestration response.

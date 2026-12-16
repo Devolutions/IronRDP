@@ -210,12 +210,45 @@ impl SrtpContext {
         if master.salt.len() != mode.salt_size() {
             return Err(SrtpError::InvalidSaltSize);
         }
+        Self::with_keys(SessionKeys::derive(master, mode), mode, auth_tag_len)
+    }
+
+    /// Creates a context from session keys that were already derived, as the RFC 3711 and RFC 7714 test vectors give
+    /// them.
+    ///
+    /// `salt` is the session salt: 14 bytes in counter mode, 12 in GCM mode.
+    /// `authentication` is the HMAC-SHA1 key, unused in GCM mode.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the salt does not fit the mode, or when counter mode gets a zero `auth_tag_len`.
+    pub fn from_session_keys(
+        encryption: [u8; KEY_SIZE],
+        salt: &[u8],
+        authentication: [u8; AUTH_KEY_SIZE],
+        mode: KeystreamMode,
+        auth_tag_len: usize,
+    ) -> Result<Self, SrtpError> {
+        if salt.len() != mode.salt_size() {
+            return Err(SrtpError::InvalidSaltSize);
+        }
+        let mut padded_salt = [0; COUNTER_MODE_SALT_SIZE];
+        padded_salt[..salt.len()].copy_from_slice(salt);
+        let keys = SessionKeys {
+            encryption,
+            salt: padded_salt,
+            authentication,
+        };
+        Self::with_keys(keys, mode, auth_tag_len)
+    }
+
+    fn with_keys(keys: SessionKeys, mode: KeystreamMode, auth_tag_len: usize) -> Result<Self, SrtpError> {
         if mode == KeystreamMode::CounterMode && auth_tag_len == 0 {
             return Err(SrtpError::MissingAuthTag);
         }
         Ok(Self {
             mode,
-            keys: SessionKeys::derive(master, mode),
+            keys,
             auth_tag_len: auth_tag_len.min(AUTH_KEY_SIZE),
             rollover_counter: 0,
             highest_sequence: None,

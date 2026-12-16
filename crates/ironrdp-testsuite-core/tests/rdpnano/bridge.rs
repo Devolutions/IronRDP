@@ -5,6 +5,7 @@ use ironrdp_rdpnano::bridge::{
 };
 use ironrdp_rdpnano::keepalive::{FLAG_ACK, FLAG_TIMING, KeepAlivePdu, KeepAliveTiming};
 use ironrdp_rdpnano::prober::ProberPdu;
+use proptest::prelude::*;
 
 const CONNECTION_ID: u16 = 0x1357;
 
@@ -26,6 +27,15 @@ fn deliver(packets: Vec<BridgePacket>, to: &mut BridgeConnection, now: u64) {
 
 fn events(bridge: &mut BridgeConnection) -> Vec<BridgeEvent> {
     core::iter::from_fn(|| bridge.poll_event()).collect()
+}
+
+/// Appends the stream data `bridge` delivered to `received`.
+fn collect_data(bridge: &mut BridgeConnection, received: &mut Vec<u8>) {
+    for event in events(bridge) {
+        if let BridgeEvent::Data(data) = event {
+            received.extend(data);
+        }
+    }
 }
 
 fn probe(packet: &BridgePacket) -> ProberPdu {
@@ -133,70 +143,68 @@ fn prober_gives_up_after_ten_retries() {
     assert!(now >= 8800);
 }
 
-// oracle: property round-trip (stream bytes written on one side arrive in order on the other)
-#[test]
-fn bridge_carries_a_stream_both_ways() {
-    let (mut client, mut server) = open_pair();
-    let message: Vec<u8> = (0..5000u32)
-        .map(|index| u8::try_from(index % 251).expect("below 251"))
-        .collect();
-    client.write(&message).unwrap();
-    server.write(b"pong").unwrap();
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
 
-    let mut received_by_server = Vec::new();
-    let mut received_by_client = Vec::new();
-    for now in 1..20 {
-        let to_server = drain(&mut client, now);
-        assert!(to_server.iter().all(|packet| packet.secure));
-        deliver(to_server, &mut server, now);
-        deliver(drain(&mut server, now), &mut client, now);
-        for event in events(&mut server) {
-            if let BridgeEvent::Data(data) = event {
-                received_by_server.extend(data);
-            }
+    // oracle: property round-trip (stream bytes written on one side arrive in order on the other)
+    #[test]
+    fn bridge_carries_a_stream_both_ways(
+        to_server in prop::collection::vec(any::<u8>(), 1..6000),
+        to_client in prop::collection::vec(any::<u8>(), 1..1500),
+    ) {
+        let (mut client, mut server) = open_pair();
+        client.write(&to_server).unwrap();
+        server.write(&to_client).unwrap();
+
+        let mut received_by_server = Vec::new();
+        let mut received_by_client = Vec::new();
+        for now in 1..20 {
+            let packets = drain(&mut client, now);
+            prop_assert!(packets.iter().all(|packet| packet.secure));
+            deliver(packets, &mut server, now);
+            deliver(drain(&mut server, now), &mut client, now);
+            collect_data(&mut server, &mut received_by_server);
+            collect_data(&mut client, &mut received_by_client);
+            client.handle_timeout(now * 25).unwrap();
+            server.handle_timeout(now * 25).unwrap();
         }
-        for event in events(&mut client) {
-            if let BridgeEvent::Data(data) = event {
-                received_by_client.extend(data);
-            }
-        }
-        client.handle_timeout(now * 25).unwrap();
-        server.handle_timeout(now * 25).unwrap();
+        prop_assert_eq!(received_by_server, to_server);
+        prop_assert_eq!(received_by_client, to_client);
+        prop_assert!(client.is_flushed());
     }
-    assert_eq!(received_by_server, message);
-    assert_eq!(received_by_client, b"pong");
-    assert!(client.is_flushed());
-}
 
-// oracle: property round-trip (a lost data packet is recovered and the stream stays in order)
-#[test]
-fn bridge_recovers_a_lost_packet_in_order() {
-    let (mut client, mut server) = open_pair();
-    client.write(&[1; 400]).unwrap();
-    client.write(&[2; 400]).unwrap();
+    // oracle: property round-trip (a lost data packet is recovered and the stream stays in order)
+    #[test]
+    fn bridge_recovers_a_lost_packet_in_order(
+        first in prop::collection::vec(any::<u8>(), 1..1200),
+        second in prop::collection::vec(any::<u8>(), 1..1200),
+        lost in any::<prop::sample::Index>(),
+    ) {
+        let (mut client, mut server) = open_pair();
+        client.write(&first).unwrap();
+        client.write(&second).unwrap();
+        let mut expected = first;
+        expected.extend(second);
 
-    let mut first = drain(&mut client, 1);
-    assert!(first.len() >= 2);
-    first.remove(0);
-    deliver(first, &mut server, 1);
-    assert!(events(&mut server).is_empty(), "the second chunk waits for the first");
+        let mut sent = drain(&mut client, 1);
+        sent.remove(lost.index(sent.len()));
+        deliver(sent, &mut server, 1);
+        let mut received = Vec::new();
+        collect_data(&mut server, &mut received);
+        prop_assert!(received.len() < expected.len(), "a packet was lost");
+        prop_assert_eq!(received.as_slice(), &expected[..received.len()]);
 
-    deliver(drain(&mut server, 30), &mut client, 30);
-    // The keepalive timer runs first, then the retransmission timeout.
-    let mut received = Vec::new();
-    for _ in 0..3 {
-        let now = client.poll_timeout().unwrap().max(30);
-        client.handle_timeout(now).unwrap();
-        deliver(drain(&mut client, now), &mut server, now);
-        for event in events(&mut server) {
-            if let BridgeEvent::Data(data) = event {
-                received.extend(data);
-            }
+        deliver(drain(&mut server, 30), &mut client, 30);
+        // The keepalive timer runs first, then the retransmission timeout.
+        let mut now = 30;
+        for _ in 0..4 {
+            now = client.poll_timeout().unwrap().max(now);
+            client.handle_timeout(now).unwrap();
+            deliver(drain(&mut client, now), &mut server, now);
+            collect_data(&mut server, &mut received);
         }
+        prop_assert_eq!(received, expected);
     }
-    let mut expected = vec![1; 400];
-    expected.extend([2; 400]);
-    assert_eq!(received, expected);
 }
 
 // oracle: reference Windows App 2.0.1747.0 client as recorded in crates/ironrdp-rdpnano/PROTOCOL.md §TCP/UDP bridge (keepalive)

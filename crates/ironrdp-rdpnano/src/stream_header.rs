@@ -28,7 +28,7 @@ pub fn checksum(data: &[u8]) -> u16 {
     if let [last] = chunks.remainder() {
         sum += u32::from(*last) << 8;
     }
-    while sum > 0xFFFF {
+    while 0xFFFF < sum {
         sum = (sum & 0xFFFF) + (sum >> 16);
     }
     let folded = u16::try_from(sum).unwrap_or(u16::MAX);

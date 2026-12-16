@@ -1086,11 +1086,19 @@ async fn orchestrate_and_prepare(config: &Config, gw: &GatewayConfig) -> anyhow:
         }
     };
 
+    // Sends an orchestration request with the gateway token; `what` names it in errors.
+    let send_orchestration = |body: Vec<u8>, what: &'static str| {
+        let request = build_post(Some(&gw_token)).body(body);
+        async move {
+            request
+                .send()
+                .await
+                .with_context(|| format!("send {what} AVD orchestration request"))
+        }
+    };
+
     debug!(url = %orchestration_url, user = %wam_username, "Sending authenticated AVD orchestration request");
-    let auth_resp = build_post(Some(&gw_token))
-        .send()
-        .await
-        .context("send authenticated AVD orchestration request")?;
+    let auth_resp = send_orchestration(req_body.clone(), "authenticated").await?;
     let status = auth_resp.status();
     let body_bytes = auth_resp
         .bytes()
@@ -1101,13 +1109,9 @@ async fn orchestrate_and_prepare(config: &Config, gw: &GatewayConfig) -> anyhow:
     #[cfg(feature = "avd-nano")]
     let body_bytes = if status.is_success() && nano.requires_fallback(&body_bytes) {
         tracing::warn!("AVD orchestration selected the Nano transport stack; repeating it without the Nano capability");
-        let body_bytes = build_post(Some(&gw_token))
-            .body(orchestration_body(&crate::avd_nano::fallback_config(
-                PROTOCOL_CONFIG_JSON,
-            ))?)
-            .send()
-            .await
-            .context("send fallback AVD orchestration request")?
+        let fallback_body = orchestration_body(&crate::avd_nano::fallback_config(PROTOCOL_CONFIG_JSON))?;
+        let body_bytes = send_orchestration(fallback_body, "fallback")
+            .await?
             .error_for_status()
             .context("fallback AVD orchestration request")?
             .bytes()

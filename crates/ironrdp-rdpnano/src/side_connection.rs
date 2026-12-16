@@ -541,7 +541,7 @@ impl SideTransportConnection {
     }
 
     fn keepalive_interval(&self) -> Option<u64> {
-        self.config.keepalive_interval_ms.filter(|&interval| interval > 0)
+        self.config.keepalive_interval_ms.filter(|&interval| 0 < interval)
     }
 
     /// Sends the SYN; while the framing is unknown, attempts alternate between none and the header.

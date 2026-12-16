@@ -794,19 +794,52 @@ fn soft_sync_held_for_a_tunnel_that_failed_is_left_unanswered() {
     assert_eq!(client.tunnel_for_channel(7), None);
 }
 
-// oracle: mutant a second Soft-Sync request replaces the held one instead of being refused like a duplicate
+// oracle: mutant a second Soft-Sync request, received while one is held, that ends the session or replaces the held one
 #[test]
-fn soft_sync_request_while_one_is_held_is_refused() {
+fn soft_sync_request_while_one_is_held_is_ignored() {
     let mut client = DrdynvcClient::new();
-    client
-        .attach_established_dynamic_channel(7, RecordedDvc::default())
-        .expect("recorded channel should attach");
+    for channel_id in [7, 8] {
+        client
+            .attach_established_dynamic_channel(channel_id, RecordedDvc::default())
+            .expect("recorded channel should attach");
+    }
     client.expect_soft_sync_tunnel(SoftSyncTunnelType::RELIABLE_UDP);
     client
         .process(&reliable_udp_soft_sync_request(7))
         .expect("a request for a pending tunnel should be held");
 
-    assert!(client.process(&reliable_udp_soft_sync_request(7)).is_err());
+    let responses = client
+        .process(&reliable_udp_soft_sync_request(8))
+        .expect("a second request should not end the session");
+    assert!(responses.is_empty());
+
+    client
+        .settle_soft_sync_tunnel(SoftSyncTunnelType::RELIABLE_UDP, true)
+        .expect("the held request should be answered")
+        .expect("the held request should get a response");
+    assert_eq!(client.tunnel_for_channel(7), Some(SoftSyncTunnelType::RELIABLE_UDP));
+    assert_eq!(client.tunnel_for_channel(8), None);
+}
+
+// oracle: reference Devolutions/IronRDP@0d0edb08c171:crates/ironrdp-dvc/src/client.rs (a Soft-Sync request is answered at once, and a second one is refused as a duplicate)
+#[test]
+fn soft_sync_without_a_pending_tunnel_behaves_as_before_the_hold() {
+    let mut client = DrdynvcClient::new();
+    client
+        .attach_established_dynamic_channel(7, RecordedDvc::default())
+        .expect("recorded channel should attach");
+    client.enable_soft_sync_tunnel(SoftSyncTunnelType::RELIABLE_UDP);
+
+    let responses = client
+        .process(&reliable_udp_soft_sync_request(7))
+        .expect("the request should be answered");
+    assert_eq!(responses.len(), 1);
+    assert!(client.soft_sync_complete());
+
+    let error = client
+        .process(&reliable_udp_soft_sync_request(7))
+        .expect_err("a duplicate request should be refused");
+    assert!(error.to_string().contains("duplicate Soft-Sync request"), "{error}");
 }
 
 #[test]

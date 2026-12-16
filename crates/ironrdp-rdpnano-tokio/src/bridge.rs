@@ -393,7 +393,13 @@ impl<D: BridgeDatagrams> Driver<D> {
                 BridgeEvent::Closed(reason) => {
                     debug!(?reason, "Bridge closed");
                     if let Some(opened) = self.opened.take() {
-                        let _ = opened.send(Err(close_error(&reason)));
+                        let kind = match reason {
+                            BridgeCloseReason::ProbeTimeout | BridgeCloseReason::KeepAliveTimeout => {
+                                io::ErrorKind::TimedOut
+                            }
+                            _ => io::ErrorKind::ConnectionAborted,
+                        };
+                        let _ = opened.send(Err(io::Error::new(kind, format!("bridge closed: {reason:?}"))));
                     }
                     self.flush().await?;
                     received.write_all_to(local).await?;
@@ -579,14 +585,6 @@ impl<D: BridgeDatagrams> Driver<D> {
         let datagram = encode_vec(&RtpPacket::new(header, payload)).map_err(io::Error::other)?;
         self.datagrams.send(&datagram).await
     }
-}
-
-fn close_error(reason: &BridgeCloseReason) -> io::Error {
-    let kind = match reason {
-        BridgeCloseReason::ProbeTimeout | BridgeCloseReason::KeepAliveTimeout => io::ErrorKind::TimedOut,
-        _ => io::ErrorKind::ConnectionAborted,
-    };
-    io::Error::new(kind, format!("bridge closed: {reason:?}"))
 }
 
 #[cfg(feature = "dtls")]

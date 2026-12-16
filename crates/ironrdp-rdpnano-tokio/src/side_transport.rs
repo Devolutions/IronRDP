@@ -266,7 +266,14 @@ impl<L: BridgeDatagrams> Driver<L> {
                 SideTransportEvent::Closed(reason) => {
                     debug!(?reason, "Side transport closed");
                     if let Some(opened) = self.opened.take() {
-                        let _ = opened.send(Err(close_error(reason)));
+                        let kind = match reason {
+                            SideCloseReason::InactivityTimeout => io::ErrorKind::TimedOut,
+                            SideCloseReason::Local | SideCloseReason::RetryLimitExceeded => {
+                                io::ErrorKind::ConnectionAborted
+                            }
+                            SideCloseReason::Peer => io::ErrorKind::ConnectionReset,
+                        };
+                        let _ = opened.send(Err(io::Error::new(kind, format!("side transport closed: {reason:?}"))));
                     }
                     received.write_all_to(local).await?;
                     local.shutdown().await?;
@@ -284,13 +291,4 @@ impl<L: BridgeDatagrams> Driver<L> {
         }
         Ok(())
     }
-}
-
-fn close_error(reason: SideCloseReason) -> io::Error {
-    let kind = match reason {
-        SideCloseReason::InactivityTimeout => io::ErrorKind::TimedOut,
-        SideCloseReason::Local | SideCloseReason::RetryLimitExceeded => io::ErrorKind::ConnectionAborted,
-        SideCloseReason::Peer => io::ErrorKind::ConnectionReset,
-    };
-    io::Error::new(kind, format!("side transport closed: {reason:?}"))
 }

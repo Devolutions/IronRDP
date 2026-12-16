@@ -72,6 +72,8 @@ async fn exchange(mut client: BridgeStream, mut server: BridgeStream) {
 }
 
 // oracle: property round-trip (bytes written on one end of the bridge arrive unchanged on the other)
+// One fixed stream: the driver runs real sockets, tasks and timers, so generated streams are left to
+// `bridge_carries_a_stream_both_ways` in testsuite-core, which drives the same bridge connection without them.
 #[tokio::test]
 async fn bridge_without_dtls_carries_a_stream_both_ways() {
     tokio::time::timeout(TEST_TIMEOUT, async {
@@ -173,6 +175,7 @@ async fn bridge_keeps_sending_while_its_reader_is_idle() {
 }
 
 // oracle: property round-trip (the same, through DTLS pinned to the server certificate)
+// One fixed stream, for the same reason, with a DTLS handshake on top.
 #[tokio::test]
 async fn bridge_with_dtls_pinned_to_the_server_certificate_carries_a_stream() {
     tokio::time::timeout(TEST_TIMEOUT, async {

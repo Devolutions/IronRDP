@@ -8,6 +8,7 @@ use ironrdp_rdpnano::side_connection::{
 use ironrdp_rdpnano::smiles::{FLAG_DATA, SmilesHeader};
 use ironrdp_rdpnano_tokio::bridge::BridgeDatagrams;
 use ironrdp_rdpnano_tokio::side_transport::{accept_side_transport, connect_side_transport};
+use proptest::prelude::*;
 use rstest::rstest;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{Mutex, mpsc};
@@ -58,29 +59,35 @@ fn client_opens_with_a_smiles_packet_carrying_the_padded_syn() {
     );
 }
 
-// oracle: property round-trip (bytes written on one side are read unchanged on the other once the handshake completed)
-#[test]
-fn handshake_then_stream_bytes_cross_both_ways() {
-    let mut client = SideTransportConnection::new(client_config(), 0);
-    let mut server = SideTransportConnection::new(server_config(), 0);
-    client.start(0).unwrap();
-    assert_eq!(deliver(0, &mut client, &mut server), 1);
-    assert_eq!(server.poll_event(), Some(SideTransportEvent::Opened { mtu: MTU }));
-    assert_eq!(deliver(0, &mut server, &mut client), 1);
-    assert_eq!(client.poll_event(), Some(SideTransportEvent::Opened { mtu: MTU }));
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
 
-    let request: Vec<u8> = (0..4000u32).map(|i| u8::try_from(i % 251).unwrap()).collect();
-    client.write(&request).unwrap();
-    server.write(b"reply").unwrap();
-    for now in 1..10 {
-        deliver(now, &mut client, &mut server);
-        deliver(now, &mut server, &mut client);
+    // oracle: property round-trip (bytes written on one side are read unchanged on the other once the handshake completed)
+    #[test]
+    fn handshake_then_stream_bytes_cross_both_ways(
+        request in prop::collection::vec(any::<u8>(), 1..6000),
+        reply in prop::collection::vec(any::<u8>(), 1..1500),
+    ) {
+        let mut client = SideTransportConnection::new(client_config(), 0);
+        let mut server = SideTransportConnection::new(server_config(), 0);
+        client.start(0).unwrap();
+        prop_assert_eq!(deliver(0, &mut client, &mut server), 1);
+        prop_assert_eq!(server.poll_event(), Some(SideTransportEvent::Opened { mtu: MTU }));
+        prop_assert_eq!(deliver(0, &mut server, &mut client), 1);
+        prop_assert_eq!(client.poll_event(), Some(SideTransportEvent::Opened { mtu: MTU }));
+
+        client.write(&request).unwrap();
+        server.write(&reply).unwrap();
+        for now in 1..10 {
+            deliver(now, &mut client, &mut server);
+            deliver(now, &mut server, &mut client);
+        }
+
+        let received: Vec<u8> = core::iter::from_fn(|| server.read()).flatten().collect();
+        prop_assert_eq!(received, request);
+        let received: Vec<u8> = core::iter::from_fn(|| client.read()).flatten().collect();
+        prop_assert_eq!(received, reply);
     }
-
-    let received: Vec<u8> = core::iter::from_fn(|| server.read()).flatten().collect();
-    assert_eq!(received, request);
-    let reply: Vec<u8> = core::iter::from_fn(|| client.read()).flatten().collect();
-    assert_eq!(reply, b"reply");
 }
 
 fn with_framing(config: SideTransportConfig, smiles_framing: SmilesFraming) -> SideTransportConfig {
@@ -202,29 +209,49 @@ fn host_fin_ack_is_confirmed_and_keepalive_is_not_a_close_step() {
     );
 }
 
-// oracle: mutant a server that fails, or answers, on a SYN in the other framing instead of waiting for the next attempt
-#[rstest]
-#[case::bare_server_gets_a_framed_syn(SmilesFraming::None)]
-#[case::header_server_gets_a_bare_syn(SmilesFraming::Header)]
-fn server_drops_a_syn_in_the_other_framing_and_opens_on_the_next(#[case] server_framing: SmilesFraming) {
-    // The client's first SYN is bare and its retransmission framed.
+/// A detecting client, whose first SYN is bare and whose retransmissions alternate the framing, and a server of
+/// the given framing; the client has started.
+fn detecting_client_and_server(server_framing: SmilesFraming) -> (SideTransportConnection, SideTransportConnection) {
     let mut client = SideTransportConnection::new(with_framing(client_config(), SmilesFraming::Detect), 0);
-    let mut server = SideTransportConnection::new(with_framing(server_config(), server_framing), 0);
+    let server = SideTransportConnection::new(with_framing(server_config(), server_framing), 0);
     client.start(0).unwrap();
-    if server_framing == SmilesFraming::None {
-        // The bare SYN is lost; the server first sees the framed retransmission.
-        client.poll_transmit(0).unwrap().unwrap();
-        client.handle_timeout(500).unwrap();
-    }
-    deliver(500, &mut client, &mut server);
+    (client, server)
+}
+
+/// Delivers the client's pending SYN at 500 ms, which the server must drop without an answer, then the next
+/// retransmission at 1000 ms, on which both sides must open.
+fn server_drops_the_pending_syn_and_opens_on_the_next(
+    client: &mut SideTransportConnection,
+    server: &mut SideTransportConnection,
+) {
+    deliver(500, client, server);
     assert_eq!(server.poll_event(), None);
     assert_eq!(server.poll_transmit(500).unwrap(), None);
 
     client.handle_timeout(1000).unwrap();
-    deliver(1000, &mut client, &mut server);
+    deliver(1000, client, server);
     assert_eq!(server.poll_event(), Some(SideTransportEvent::Opened { mtu: MTU }));
-    deliver(1000, &mut server, &mut client);
+    deliver(1000, server, client);
     assert_eq!(client.poll_event(), Some(SideTransportEvent::Opened { mtu: MTU }));
+}
+
+// oracle: mutant a header-framed server that fails, or answers, on a bare SYN instead of waiting for the next attempt
+#[test]
+fn header_server_drops_a_bare_syn_and_opens_on_the_framed_retransmission() {
+    let (mut client, mut server) = detecting_client_and_server(SmilesFraming::Header);
+
+    server_drops_the_pending_syn_and_opens_on_the_next(&mut client, &mut server);
+}
+
+// oracle: mutant a bare server that fails, or answers, on a framed SYN instead of waiting for the next attempt
+#[test]
+fn bare_server_drops_a_framed_syn_and_opens_on_the_bare_retransmission() {
+    let (mut client, mut server) = detecting_client_and_server(SmilesFraming::None);
+    // The bare SYN is lost; the server first sees the framed retransmission.
+    client.poll_transmit(0).unwrap().unwrap();
+    client.handle_timeout(500).unwrap();
+
+    server_drops_the_pending_syn_and_opens_on_the_next(&mut client, &mut server);
 }
 
 // oracle: mutant an open transport that fails on a packet in the other framing instead of dropping it
@@ -337,6 +364,8 @@ impl BridgeDatagrams for MemoryLink {
 }
 
 // oracle: property round-trip (bytes written to one stream are read unchanged from the other)
+// One fixed stream: the driver runs real tasks and timers, so generated streams are left to
+// `handshake_then_stream_bytes_cross_both_ways`, which drives the same connection without them.
 #[tokio::test]
 async fn tokio_side_transport_carries_a_byte_stream() {
     let (client_link, server_link) = memory_link_pair();

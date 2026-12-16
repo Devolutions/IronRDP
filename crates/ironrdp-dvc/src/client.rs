@@ -845,9 +845,10 @@ impl SvcProcessor for DrdynvcClient {
             DrdynvcServerPdu::SoftSyncRequest(request) => {
                 debug!("Got DVC Soft-Sync Request PDU: {request:?}");
                 if self.deferred_soft_sync.is_some() {
-                    return Err(pdu_other_err!("received duplicate Soft-Sync request"));
-                }
-                if self.waits_on_pending_tunnel(&request) {
+                    // A retransmission of the held request must not end the session; the held one is answered once
+                    // its tunnel is settled. Without a held request, `process_soft_sync_request` refuses a duplicate.
+                    debug!("Ignoring a Soft-Sync request received while another is held");
+                } else if self.waits_on_pending_tunnel(&request) {
                     debug!(
                         "Soft-Sync request selects a tunnel still being set up; answering it once the tunnel is settled"
                     );

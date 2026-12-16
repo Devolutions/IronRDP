@@ -81,7 +81,7 @@ impl FecSymbolHeader {
     }
 
     fn check(&self) -> Result<(), &'static str> {
-        if self.last_symbol_size == 0 || usize::from(self.last_symbol_size) > SYMBOL_SIZE {
+        if self.last_symbol_size == 0 || SYMBOL_SIZE < usize::from(self.last_symbol_size) {
             return Err("lastSymbolSize is outside 1..=1232");
         }
         if self.source_symbol_count == 0 {
