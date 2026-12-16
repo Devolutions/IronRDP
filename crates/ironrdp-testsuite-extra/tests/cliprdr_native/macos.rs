@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
 use ironrdp_cliprdr::backend::{ClipboardMessage, ClipboardMessageProxy};
-use ironrdp_cliprdr::pdu::{FileContentsFlags, FileContentsRequest};
+use ironrdp_cliprdr::pdu::{FileContentsFlags, FileContentsRequest, FileDescriptor, LockDataId};
 use ironrdp_cliprdr_native::macos_test_support::ClipboardHarness;
 use ironrdp_viewer::app::test_clipboard_deadline;
 
@@ -170,4 +170,108 @@ fn exhausted_stream_ids_fail_instead_of_being_reused() {
     let result = clipboard.request_read(&new_path);
     assert!(result.try_recv().expect("download result").is_err());
     assert!(matches!(messages.try_recv(), Err(mpsc::TryRecvError::Empty)));
+}
+
+#[test]
+fn clear_file_offer_retires_active_offers_while_keeping_locked_snapshots() {
+    // oracle: MS-RDPECLIP 3.1.5.3.2; retiring a file offer clears unlocked local and lazy offers while retaining locked snapshots.
+    let root = TestDir::new("clear-file-offer");
+    let local_path = root.0.join("local.txt");
+    fs::write(&local_path, b"payload").expect("create local file");
+    let staging_dir = root.0.join("staging");
+    fs::create_dir_all(&staging_dir).expect("create staging directory");
+    let placeholder_path = staging_dir.join("remote.txt");
+    fs::write(&placeholder_path, [0; 4]).expect("create placeholder");
+
+    let (mut clipboard, messages) = clipboard();
+    assert!(clipboard.advertise_files(core::slice::from_ref(&local_path)));
+    let _ = messages.try_recv().expect("file offer");
+    clipboard.lock_local_files(LockDataId(7));
+
+    clipboard.replace_offer(&placeholder_path, 4);
+    let read_result = clipboard.request_read(&placeholder_path);
+    let _ = messages.try_recv().expect("lazy file request");
+    assert!(clipboard.needs_poll());
+
+    clipboard.clear_file_offer();
+    assert!(!clipboard.needs_poll());
+    assert!(read_result.try_recv().expect("retired waiter").is_err());
+
+    clipboard.request_local_file(FileContentsRequest {
+        stream_id: 1,
+        index: 0,
+        flags: FileContentsFlags::RANGE,
+        position: 0,
+        requested_size: 7,
+        data_id: None,
+    });
+    assert!(matches!(
+        messages.try_recv().expect("unlocked response"),
+        ClipboardMessage::SendFileContentsResponse(response) if response.is_error()
+    ));
+
+    clipboard.request_local_file(FileContentsRequest {
+        stream_id: 2,
+        index: 0,
+        flags: FileContentsFlags::RANGE,
+        position: 0,
+        requested_size: 7,
+        data_id: Some(7),
+    });
+    assert!(matches!(
+        messages.try_recv().expect("locked response"),
+        ClipboardMessage::SendFileContentsResponse(response) if !response.is_error() && response.data() == b"payload"
+    ));
+}
+
+#[test]
+fn file_offers_require_negotiated_stream_fileclip_capability() {
+    // oracle: MS-RDPECLIP 2.2.2.1.1.1; file clipboard offers are gated on CB_STREAM_FILECLIP_ENABLED.
+    let (mut clipboard, messages) = clipboard();
+    assert!(!clipboard.offer_files());
+    assert_eq!(
+        clipboard.publish_files(vec![FileDescriptor::new("a.txt").with_file_size(1)], None, 0),
+        None
+    );
+    assert!(matches!(messages.try_recv(), Err(mpsc::TryRecvError::Empty)));
+}
+
+#[test]
+fn oversized_folder_clears_previous_local_file_offer() {
+    // oracle: mutant leaving stale unlocked files servable after advertising an empty format list on an oversized folder.
+    let root = TestDir::new("oversized-clears-previous");
+    let valid_path = root.0.join("previous.txt");
+    fs::write(&valid_path, b"stale").expect("create previous file");
+    let oversized_dir = root.0.join("many");
+    fs::create_dir_all(&oversized_dir).expect("create oversized directory");
+    for index in 0..FILE_LIMIT {
+        fs::write(oversized_dir.join(index.to_string()), []).expect("create test file");
+    }
+
+    let (mut clipboard, messages) = clipboard();
+    assert!(clipboard.advertise_files(&[valid_path]));
+    let _ = messages.try_recv().expect("initial file offer");
+
+    assert!(clipboard.advertise_files(&[oversized_dir]));
+    assert!(matches!(
+        messages.try_recv().expect("error message"),
+        ClipboardMessage::Error(_)
+    ));
+    assert!(matches!(
+        messages.try_recv().expect("empty format list"),
+        ClipboardMessage::SendInitiateCopy(formats) if formats.is_empty()
+    ));
+
+    clipboard.request_local_file(FileContentsRequest {
+        stream_id: 1,
+        index: 0,
+        flags: FileContentsFlags::RANGE,
+        position: 0,
+        requested_size: 5,
+        data_id: None,
+    });
+    assert!(matches!(
+        messages.try_recv().expect("stale file response"),
+        ClipboardMessage::SendFileContentsResponse(response) if response.is_error()
+    ));
 }
