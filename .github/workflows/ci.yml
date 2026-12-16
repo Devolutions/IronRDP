@@ -57,6 +57,7 @@ jobs:
 
     steps:
       - uses: actions/checkout@v6
+        id: checkout
         with:
           # PR checkout uses a merge commit; depth 2 includes its base parent as HEAD^1.
           fetch-depth: 2
@@ -68,6 +69,7 @@ jobs:
       # UNTESTED: The workspace skips the xtask harness.
       # When changing test groups, verify one explicit run per OS on both PRs and master.
       - name: Test xtask
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: cargo test --locked -p xtask --bin xtask
 
   typos:
