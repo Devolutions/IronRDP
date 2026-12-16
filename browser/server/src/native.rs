@@ -1357,6 +1357,7 @@ impl Engine {
         main_args: &cef::MainArgs,
         sandbox_info: *mut u8,
         profile: &std::path::Path,
+        persistent: bool,
         log_file: &std::path::Path,
         downloads: Downloads,
         save_downloads: SaveDownloads,
@@ -1384,6 +1385,9 @@ impl Engine {
             disable_signal_handlers: 1,
             root_cache_path: profile.to_string_lossy().as_ref().into(),
             cache_path: profile.join("cache").to_string_lossy().as_ref().into(),
+            // A persistent profile keeps session cookies too, so a site stays signed in across server restarts as
+            // it would across browser restarts with session restore.
+            persist_session_cookies: i32::from(persistent),
             log_file: log_file.to_string_lossy().as_ref().into(),
             // UNTESTED: The Linux helper must preserve Chromium's renderer sandbox for untrusted pages.
             // Check an unprivileged X11 launch and child sandbox status when changing packaging.

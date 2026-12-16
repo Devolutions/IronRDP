@@ -88,7 +88,7 @@ nix = { version = "0.31.3", default-features = false, features = ["signal"], opt
 libc = { version = "0.2", optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_LibraryLoader"], optional = true }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_Threading"], optional = true }
 
 [[bin]]
 name = "ironrdp-browser"

@@ -585,6 +585,8 @@ pub struct Redirection {
 /// Where the server listens, the certificate it presents, whom it lets log on, and when it stops on its own.
 pub struct Listener {
     pub addr: SocketAddr,
+    /// A named pipe or Unix socket to accept on instead of `addr`.
+    pub local: Option<String>,
     pub identity: TlsIdentity,
     pub credentials: ironrdp_server::Credentials,
     pub lifetime: Lifetime,
@@ -701,6 +703,7 @@ fn run(
     runtime: Runtime,
     Listener {
         addr,
+        local,
         identity,
         credentials,
         lifetime,
@@ -850,15 +853,29 @@ fn run(
                 webauthn.tick();
             }
         });
-        let handle = server.handle().clone();
-        let ready = async {
-            let addr = handle.local_addr().await?.context("RDP listener has no address")?;
-            std::fs::write(artifacts.join("server.addr"), addr.to_string())?;
-            tracing::info!(%addr, "Browser RDP server ready");
-            Ok::<(), anyhow::Error>(())
+        let result = match local {
+            Some(endpoint) => {
+                let serving = async {
+                    let mut source = crate::local::LocalSource::bind(&endpoint)
+                        .with_context(|| format!("failed to listen on {endpoint}"))?;
+                    std::fs::write(artifacts.join("server.pipe"), &endpoint)?;
+                    tracing::info!(%endpoint, "Browser RDP server ready");
+                    server.serve(&mut source).await.map_err(anyhow::Error::from)
+                };
+                serving.await
+            }
+            None => {
+                let handle = server.handle().clone();
+                let ready = async {
+                    let addr = handle.local_addr().await?.context("RDP listener has no address")?;
+                    std::fs::write(artifacts.join("server.addr"), addr.to_string())?;
+                    tracing::info!(%addr, "Browser RDP server ready");
+                    Ok::<(), anyhow::Error>(())
+                };
+                let serving = async { server.run().await.map_err(anyhow::Error::from) };
+                tokio::try_join!(serving, ready).map(|_| ())
+            }
         };
-        let serving = async { server.run().await.map_err(anyhow::Error::from) };
-        let result = tokio::try_join!(serving, ready);
         control.abort();
         anyhow::ensure!(!failed.load(Ordering::Acquire), "RDP bridge failed; see the server log");
         result.map(|_| ())

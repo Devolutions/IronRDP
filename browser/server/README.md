@@ -129,6 +129,12 @@ Without `--artifacts`, it creates a new directory in the temporary directory and
 The server writes `server.addr`, `server.pem`, `server.password`, and `profile.path` there.
 `--bind-addr 127.0.0.1:0` picks a free port, which `server.addr` records.
 It creates a fresh browser profile shared by that run's tabs; disconnecting preserves the running browser, while restarting creates a different profile.
+`--profile-dir DIR` (`IRONRDP_BROWSER_PROFILE_DIR`) keeps the browser profile in `DIR` instead: cookies, including session cookies, site storage, history, site permissions and cache survive restarts.
+One server uses a profile at a time; it holds `ironrdp-browser.lock` in the profile while it runs and names its artifact directory in `ironrdp-browser.host.json`, so a second server on the same profile fails at once and a client can find the first.
+Downloads, uploads, prints and clipboard files are still staged in the run's temporary profile.
+`--local-pipe NAME` (`IRONRDP_BROWSER_LOCAL_PIPE`) accepts connections on the named pipe `\\.\pipe\NAME` on Windows, or the Unix socket at path `NAME` elsewhere, instead of `--bind-addr`, and records it in `server.pipe`.
+Only the user running the server can open it, and the Windows pipe refuses remote clients; TLS and NLA still run inside it.
+The [browser client](../client/README.md) starts the server this way for its local profiles.
 Use **Ctrl-C** for orderly shutdown and profile removal, or `--exit-after-seconds N` for a bounded run.
 Unix also accepts SIGINT; the Windows console bootstrap also accepts Ctrl-Break.
 Clients that support RDP error reporting receive a server-shutdown reason before disconnecting; others may report an unexpected disconnect.

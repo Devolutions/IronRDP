@@ -73,6 +73,11 @@ struct Args {
         env = "IRONRDP_BROWSER_BIND_ADDR"
     )]
     bind_addr: SocketAddr,
+    /// Accept RDP connections on this named pipe (Windows, `\\.\pipe\<NAME>`) or Unix socket path instead of
+    /// --bind-addr, for a client on the same machine. Only the user running the server can open it; TLS and NLA
+    /// still apply. `server.pipe` in the artifact directory records the endpoint once the server is ready.
+    #[arg(long, value_name = "NAME", env = "IRONRDP_BROWSER_LOCAL_PIPE")]
+    local_pipe: Option<String>,
     /// User name clients log on with over NLA.
     #[arg(
         long,
@@ -105,6 +110,12 @@ struct Args {
     /// Must be absolute on Windows.
     #[arg(long, value_name = "DIR", env = "IRONRDP_BROWSER_ARTIFACTS")]
     artifacts: Option<PathBuf>,
+    /// Keep the browser profile (cookies, site storage, history, permissions, cache) in this directory across runs,
+    /// creating it if needed. One server uses a profile at a time; a second one fails, and the profile's
+    /// `ironrdp-browser.host.json` names the running server's artifact directory. Without it, each run uses a fresh
+    /// profile that is removed on exit. Must be absolute on Windows.
+    #[arg(long, value_name = "DIR", env = "IRONRDP_BROWSER_PROFILE_DIR")]
+    profile_dir: Option<PathBuf>,
     /// Directory in which each run creates a new `run-<unix seconds>-<random>` artifact directory, such as a
     /// container volume that outlives restarts. Must be absolute on Windows.
     #[arg(
@@ -347,6 +358,17 @@ pub(crate) fn run(main_args: &cef::MainArgs, sandbox_info: *mut u8) -> anyhow::R
     );
     tracing::info!(path = %artifacts.display(), "Writing this run's files to the artifact directory");
     let credentials = logon_credentials(&args, &artifacts)?;
+    // A persistent profile keeps CEF's data; this run's staging files (downloads, uploads, prints, clipboard) stay in
+    // the temporary profile below either way.
+    let _profile_lock = match &args.profile_dir {
+        Some(directory) => {
+            anyhow::ensure!(directory.is_absolute(), "--profile-dir must be an absolute path");
+            let lock = crate::local::ProfileLock::acquire(directory, &artifacts)?;
+            tracing::info!(path = %directory.display(), "Using persistent browser profile");
+            Some(lock)
+        }
+        None => None,
+    };
     let profile = tempfile::Builder::new().prefix("profile-").tempdir_in(&artifacts)?;
     std::fs::write(
         artifacts.join("profile.path"),
@@ -392,7 +414,8 @@ pub(crate) fn run(main_args: &cef::MainArgs, sandbox_info: *mut u8) -> anyhow::R
     let engine = native::Engine::new(
         main_args,
         sandbox_info,
-        profile.path(),
+        args.profile_dir.as_deref().unwrap_or(profile.path()),
+        args.profile_dir.is_some(),
         &cef_log,
         downloads.clone(),
         saves.clone(),
@@ -528,6 +551,7 @@ pub(crate) fn run(main_args: &cef::MainArgs, sandbox_info: *mut u8) -> anyhow::R
         runtime,
         rdp::Listener {
             addr: args.bind_addr,
+            local: args.local_pipe.as_deref().map(crate::local::endpoint),
             identity,
             credentials,
             lifetime: rdp::Lifetime {

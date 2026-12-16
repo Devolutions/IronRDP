@@ -29,6 +29,8 @@ mod frames;
 #[cfg(feature = "runtime")]
 mod input;
 #[cfg(feature = "runtime")]
+mod local;
+#[cfg(feature = "runtime")]
 mod location;
 #[cfg(feature = "runtime")]
 mod lottie;
