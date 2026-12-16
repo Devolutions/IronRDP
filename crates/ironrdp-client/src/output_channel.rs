@@ -351,12 +351,7 @@ impl OutputEventSender {
         }
         // The front end forgets every Teams video element when the session ends, so nothing queued before may follow.
         #[cfg(feature = "teams-webrtc")]
-        if matches!(
-            event,
-            RdpOutputEvent::ServerRedirected { .. }
-                | RdpOutputEvent::Terminated(_)
-                | RdpOutputEvent::ConnectionFailure(_)
-        ) {
+        if crate::teams::overlay::ends_session(event) {
             self.teams_video.state().retire();
         }
     }

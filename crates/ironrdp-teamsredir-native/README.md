@@ -6,7 +6,7 @@ Each backend implements one of that crate's handler traits and comes with a dyna
 - `webrtc` (feature `webrtc`): `WebRtcBackend` runs the WebRTC calls of `com.microsoft.rdc.dvc.webrtc.1` on the pure Rust [webrtc-rs](https://webrtc.rs) stack.
   It maps the session's peer connections, descriptions, ICE candidates, data channels, transceivers, senders, receivers, tracks, streams, video elements, and device enumeration onto that stack, and reports its capabilities in the `sessioninfo` event.
   Media and ICE traffic leave the endpoint directly.
-  A `MediaPlatform` supplies the devices: with the `audio` feature, `NativeMedia` captures the microphone and plays remote audio through `ironrdp-rdpsnd-native`, with Opus.
+  A `MediaPlatform` supplies the devices: `NativeMedia` decodes remote video with a decoder the client supplies, and with the `audio` feature it also captures the microphone and plays remote audio through `ironrdp-rdpsnd-native`, with Opus; without that feature it lists no devices.
   Remote H.264 video is decoded by a decoder the client supplies and handed to a `VideoRenderer` per video element.
   The session places each video element through MS-RDPEGT geometry tracking; the client feeds that channel's mapping updates to a `VideoGeometry`, and each element's state then carries its rectangle and visible region in session desktop pixels.
   No camera source is connected yet, so calls send no video.

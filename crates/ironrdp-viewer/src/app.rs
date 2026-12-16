@@ -12,6 +12,7 @@ use ironrdp::client::rail::{RailControlEvent, RailInputEvent};
 use ironrdp::client::rdp::{
     AutoReconnectDecision, RDPEI_MAX_TOUCH_CONTACTS, RdpInputEvent, RdpInputSender, RdpOutputEvent, TextInputArea,
 };
+#[cfg(feature = "teams")]
 use ironrdp::client::teams::overlay::TeamsVideoOverlay;
 use ironrdp::rdpei::RdpeiInputState;
 use ironrdp::rdpei::contact::{TouchFrameBuilder, TouchPhase};
@@ -115,6 +116,7 @@ pub struct RpcApp {
     /// UNTESTED: `draw` and the RemoteApp windows' `draw` composite the overlay after copying the session image, and
     /// `TeamsVideo` events and the events ending a connection request a redraw of the desktop and RemoteApp windows.
     /// Keep them wired together, or video freezes or stays on screen after its element is gone.
+    #[cfg(feature = "teams")]
     teams_video: TeamsVideoOverlay,
 }
 
@@ -167,6 +169,7 @@ impl App {
     #[must_use]
     pub fn with_desktop_origin(mut self, origin: (i32, i32)) -> Self {
         self.inner.rail_windows.set_desktop_origin(origin);
+        #[cfg(feature = "teams")]
         self.inner.teams_video.set_desktop_origin(origin);
         self
     }
@@ -244,6 +247,7 @@ impl RpcApp {
             keyboard_layout: crate::desktop::keyboard_layout(),
             #[cfg(windows)]
             presentation_mmcss: None,
+            #[cfg(feature = "teams")]
             teams_video: TeamsVideoOverlay::default(),
         })
     }
@@ -491,6 +495,7 @@ impl RpcApp {
         };
         let mut sb_buffer = surface.buffer_mut().expect("surface buffer");
         sb_buffer.copy_from_slice(self.buffer.as_slice());
+        #[cfg(feature = "teams")]
         self.teams_video.composite(&mut sb_buffer, self.buffer_size, None);
         sb_buffer.present().expect("buffer present");
     }
@@ -685,8 +690,11 @@ impl RpcApp {
     fn on_rail_window_event(&mut self, rail_window_id: u32, event: WindowEvent) {
         match event {
             WindowEvent::RedrawRequested | WindowEvent::Resized(_) => {
+                #[cfg(feature = "teams")]
                 self.rail_windows
-                    .draw(rail_window_id, &self.buffer, self.buffer_size, &self.teams_video);
+                    .draw(&self.teams_video, rail_window_id, &self.buffer, self.buffer_size);
+                #[cfg(not(feature = "teams"))]
+                self.rail_windows.draw(rail_window_id, &self.buffer, self.buffer_size);
             }
             WindowEvent::ScaleFactorChanged {
                 mut inner_size_writer, ..
@@ -884,6 +892,7 @@ impl RpcApp {
     }
 
     /// Redraws the Teams call video: the desktop window, or the RemoteApp windows, which show the session image.
+    #[cfg(feature = "teams")]
     fn request_teams_video_redraw(&self) {
         if let Some((window, _)) = &self.window {
             window.request_redraw();
@@ -901,6 +910,7 @@ impl RpcApp {
     }
 
     fn handle_output_event(&mut self, event_loop: &ActiveEventLoop, event: RdpOutputEvent) {
+        #[cfg(feature = "teams")]
         if ironrdp::client::teams::overlay::ends_elements(&event) && self.teams_video.clear() {
             self.request_teams_video_redraw();
         }
@@ -1136,12 +1146,16 @@ impl RpcApp {
             // Only produced when the client is built with `.with_desktop_updates()`, which the
             // viewer does not opt into: it always presents full-frame `Image` snapshots instead.
             RdpOutputEvent::DesktopUpdate(_) => {}
+            #[cfg(feature = "teams")]
             RdpOutputEvent::TeamsVideo(event) => {
                 trace!(?event, "Teams call video");
                 if self.teams_video.apply(event) {
                     self.request_teams_video_redraw();
                 }
             }
+            // Only produced when Teams WebRTC redirection is offered, which needs the `teams` feature.
+            #[cfg(not(feature = "teams"))]
+            RdpOutputEvent::TeamsVideo(_) => {}
             // Only produced when the virtual desktop control channel is configured, which the viewer does not do.
             RdpOutputEvent::SwitchToLocalRequested => debug!("Cloud PC requested a switch to the local desktop"),
             RdpOutputEvent::LocalActionRequested(action) => debug!(?action, "Cloud PC requested a local action"),

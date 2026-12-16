@@ -411,16 +411,6 @@ fn create_view(output: &ChannelOutput, options: &WebViewOptions) -> Result<View,
 }
 
 fn create_window() -> windows::core::Result<HWND> {
-    extern "system" fn window_proc(
-        window: HWND,
-        message: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> windows::Win32::Foundation::LRESULT {
-        // SAFETY: forwards the arguments the system passed.
-        unsafe { DefWindowProcW(window, message, wparam, lparam) }
-    }
-
     // SAFETY: no preconditions; `None` names the executable.
     let instance = unsafe { GetModuleHandleW(None) }?;
     let class = WNDCLASSW {
@@ -433,7 +423,7 @@ fn create_window() -> windows::core::Result<HWND> {
     // SAFETY: the class names a static string and a window procedure that lives for the whole program.
     unsafe { RegisterClassW(&class) };
     // SAFETY: the class and window names are static strings, and the window is never shown.
-    unsafe {
+    return unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             w!("IronRdpTeamsWebView"),
@@ -448,6 +438,16 @@ fn create_window() -> windows::core::Result<HWND> {
             Some(instance.into()),
             None,
         )
+    };
+
+    extern "system" fn window_proc(
+        window: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> windows::Win32::Foundation::LRESULT {
+        // SAFETY: forwards the arguments the system passed.
+        unsafe { DefWindowProcW(window, message, wparam, lparam) }
     }
 }
 

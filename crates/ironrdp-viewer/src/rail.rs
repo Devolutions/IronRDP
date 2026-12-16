@@ -14,6 +14,7 @@ use std::sync::Arc;
 #[cfg(windows)]
 use ironrdp::client::rail::RailInputEvent;
 use ironrdp::client::rdp::TextInputArea;
+#[cfg(feature = "teams")]
 use ironrdp::client::teams::overlay::{Rect as TeamsVideoRect, TeamsVideoOverlay};
 use ironrdp::input::MousePosition;
 use ironrdp::pdu::geometry::ExclusiveRectangle;
@@ -899,6 +900,7 @@ pub(crate) struct RailWindows {
     /// Icons that arrived before their window's first state order.
     pending_icons: BTreeMap<u32, Icon>,
     /// The window stacking order the server last reported, topmost first.
+    #[cfg(feature = "teams")]
     z_order: Vec<u32>,
     /// Icons for Cached Icon orders, with their decoded size in bytes.
     icon_cache: BTreeMap<(u8, u16), (Icon, usize)>,
@@ -988,6 +990,7 @@ impl RailWindows {
                         debug!("RAIL desktop reset; closing every RemoteApp window");
                         self.windows.clear();
                         self.pending_icons.clear();
+                        #[cfg(feature = "teams")]
                         self.z_order.clear();
                     }
                     if let DesktopOrder::ActivelyMonitored(desktop) = desktop {
@@ -998,7 +1001,10 @@ impl RailWindows {
                             // winit has no way to restack windows relative to each other; the order only places the
                             // Teams call video.
                             debug!("RAIL z-order is not applied to the local windows");
+                            #[cfg(feature = "teams")]
                             self.z_order.clone_from(z_order);
+                            #[cfg(not(feature = "teams"))]
+                            let _ = z_order;
                         }
                     }
                 }
@@ -1440,6 +1446,7 @@ impl RailWindows {
     /// UNTESTED: the order, and each rectangle is the local window's size at the window's server screen position less the desktop
     /// origin, the same translation the overlay applies to the elements' geometry, so an element lands at the place in
     /// the window where the server laid it out; another origin or size would put the video beside its window content.
+    #[cfg(feature = "teams")]
     fn teams_video_windows(&self) -> Vec<(u32, TeamsVideoRect)> {
         let unlisted = self.windows.keys().filter(|id| !self.z_order.contains(id));
         self.z_order
@@ -1467,11 +1474,12 @@ impl RailWindows {
     /// it holds over it.
     pub(crate) fn draw(
         &mut self,
+        #[cfg(feature = "teams")] teams_video: &TeamsVideoOverlay,
         window_id: u32,
         frame: &[u32],
         frame_size: (u16, u16),
-        teams_video: &TeamsVideoOverlay,
     ) {
+        #[cfg(feature = "teams")]
         let teams_windows = if teams_video.is_empty() {
             Vec::new()
         } else {
@@ -1500,7 +1508,7 @@ impl RailWindows {
             );
             return;
         }
-        let mut pixels = match &window.pixels {
+        let pixels = match &window.pixels {
             Some(pixels) => pixels.crop(size.width, size.height),
             None if frame.is_empty() => return,
             // UNTESTED: painting passes the desktop origin `set_desktop_origin` was given; reaching this needs a viewer
@@ -1509,9 +1517,14 @@ impl RailWindows {
                 .model
                 .session_pixels(self.desktop_origin, frame, frame_size, (size.width, size.height)),
         };
-        // Graphics pipeline content carries alpha, which the video covers opaquely.
-        let alpha = if window.pixels.is_some() { 0xFF } else { 0 };
-        teams_video.composite_window(&mut pixels, &teams_windows, window_id, alpha);
+        #[cfg(feature = "teams")]
+        let pixels = {
+            let mut pixels = pixels;
+            // Graphics pipeline content carries alpha, which the video covers opaquely.
+            let alpha = if window.pixels.is_some() { 0xFF } else { 0 };
+            teams_video.composite_window(&mut pixels, &teams_windows, window_id, alpha);
+            pixels
+        };
         // Content with transparency, such as client-side shadows, shows through to the windows
         // below instead of as black; the session frame has no alpha.
         #[cfg(windows)]

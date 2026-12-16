@@ -11,7 +11,7 @@ use ironrdp_dvc::pdu::{DrdynvcClientPdu, DrdynvcDataPdu};
 use ironrdp_svc::SvcMessage;
 use ironrdp_teamsredir::serde_json::{Value, json};
 use ironrdp_teamsredir_native::ClientIdentity;
-use ironrdp_teamsredir_native::slimcore::{DECLINED_LOAD_ERROR, DecliningSlimCoreListener};
+use ironrdp_teamsredir_native::slimcore::DecliningSlimCoreListener;
 
 const CHANNEL_ID: u32 = 5;
 
@@ -68,9 +68,8 @@ fn started() -> (Box<dyn ironrdp_dvc::DvcClientProcessor>, Arc<Mutex<Vec<SvcMess
     (processor, sent)
 }
 
-// oracle: spec crates/ironrdp-teamsredir/PROTOCOL.md §Client messages (ClientHello members and load_errc packing as recorded from Windows App 2.0.1747.0, and IronRDP's code for the declined load)
-#[test]
-fn vm_hello_is_answered_with_a_failed_load() {
+/// Sends a `VMHello` with request ID 42 and returns the `ClientHello` that answers it.
+fn client_hello() -> Value {
     let (mut processor, sent) = started();
 
     let replies = processor
@@ -85,17 +84,30 @@ fn vm_hello_is_answered_with_a_failed_load() {
     let [hello] = payloads.as_slice() else {
         panic!("expected one ClientHello, got {payloads:?}");
     };
-    let hello: Value = serde_json::from_slice(hello).expect("JSON message");
+    serde_json::from_slice(hello).expect("JSON message")
+}
+
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-teamsredir/PROTOCOL.md §Client messages (ClientHello members, and a failed load reported as a nonzero load_errc)
+#[test]
+fn vm_hello_is_answered_with_a_failed_load() {
+    let hello = client_hello();
+
     assert_eq!(hello["messageName"], "ClientHello");
     assert_eq!(hello["requestId"], 42);
-    assert_eq!(hello["load_errc"], json!(DECLINED_LOAD_ERROR));
-    // Code 1 in category 7, the category for errors outside the named ones.
-    assert_eq!(DECLINED_LOAD_ERROR & 7, 7);
-    assert_eq!(DECLINED_LOAD_ERROR >> 3, 1);
+    assert!(hello["load_errc"].as_i64().is_some_and(|errc| errc != 0), "{hello}");
     assert_eq!(hello["rdClientVersion"], "1.2.3");
     assert_eq!(hello["rdClientProcuctName"], "IronRDP");
     assert_eq!(hello["rdClientProcessName"], "ironrdp-viewer.exe");
     assert_eq!(hello["clientOsVersion"], "10.0.26200");
+}
+
+// oracle: mutant the declined load reported with another load_errc than 15, screen share fallback reported as available, a SlimCore version claimed
+#[test]
+fn declined_load_reports_no_slimcore() {
+    let hello = client_hello();
+
+    // Code 1 in category 7, the category for errors outside the named ones.
+    assert_eq!(hello["load_errc"], json!(15));
     assert_eq!(hello["caps"]["screenShareFallback"], false);
     // Nothing claims a SlimCore install or version.
     assert!(hello.get("version").is_none());

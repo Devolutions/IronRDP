@@ -59,6 +59,7 @@ ironrdp-rdpev-native.path = "../ironrdp-rdpev-native"
 ironrdp-rdpdr.path = "../ironrdp-rdpdr"
 ironrdp-rdpeai.path = "../ironrdp-rdpeai"
 ironrdp-rdpeci.path = "../ironrdp-rdpeci"
+ironrdp-rdpegt.path = "../ironrdp-rdpegt"
 ironrdp-rdpemt = { path = "../ironrdp-rdpemt", features = ["std"] }
 ironrdp-rdpeudp = { path = "../ironrdp-rdpeudp", features = ["std"] }
 ironrdp-rdpeudp-tokio.path = "../ironrdp-rdpeudp-tokio"
@@ -78,7 +79,7 @@ ironrdp-rpc = { path = "../ironrdp-rpc", features = ["__test"] }
 ironrdp-server = { path = "../ironrdp-server", features = ["egfx", "usb", "__test"] }
 ironrdp-server-session.path = "../ironrdp-server-session"
 ironrdp-session.path = "../ironrdp-session"
-ironrdp-viewer = { path = "../ironrdp-viewer", features = ["__test"] }
+ironrdp-viewer = { path = "../ironrdp-viewer", features = ["__test", "teams"] }
 ironrdp-web-replay.path = "../ironrdp-web-replay"
 ironrdp-tokio.path = "../ironrdp-tokio"
 ironrdp-tls = { path = "../ironrdp-tls", features = ["rustls"] }

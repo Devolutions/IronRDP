@@ -16,7 +16,6 @@
 use std::sync::Arc;
 
 use ironrdp_dvc::DrdynvcClient;
-use tracing::debug;
 
 #[cfg(feature = "teams-webrtc")]
 pub use ironrdp_teamsredir_native::webrtc::{
@@ -49,7 +48,7 @@ pub struct TeamsConfig {
 /// and only the latest picture of each element, after the changes queued with it; no picture of an element follows
 /// its removal, or a change to the stream it shows.
 #[cfg(feature = "teams-webrtc")]
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum TeamsVideoEvent {
     /// A decoded picture for the element.
     Frame { element_id: u64, frame: VideoFrame },
@@ -217,7 +216,7 @@ impl ironrdp_teamsredir_native::webrtc::VideoDecoder for H264VideoDecoder {
                 rgba: frame.into_data(),
             }),
             Err(error) => {
-                debug!(%error, "Unable to decode Teams video");
+                tracing::trace!(%error, "Unable to decode Teams video");
                 None
             }
         }

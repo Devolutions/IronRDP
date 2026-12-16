@@ -83,16 +83,6 @@ pub fn is_allowed_url(url: &str) -> bool {
     })
 }
 
-/// Decodes channel text the way Windows App converts it for the page: invalid UTF-8 becomes U+FFFD, and trailing NUL
-/// terminators are dropped.
-///
-/// UNTESTED: the replacement of invalid UTF-8.
-fn lossy_text(src: &mut ReadCursor<'_>) -> String {
-    let bytes = src.read_slice(src.len());
-    let end = bytes.iter().rposition(|&byte| byte != 0).map_or(0, |last| last + 1);
-    String::from_utf8_lossy(&bytes[..end]).into_owned()
-}
-
 /// Server to client message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerMessage {
@@ -135,7 +125,14 @@ impl Encode for ServerMessage {
 impl<'de> Decode<'de> for ServerMessage {
     /// Classifies a message; anything that is not a JSON object with a [`CONTROL_MEMBER`] is for the page.
     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
-        let text = lossy_text(src);
+        // The text as Windows App converts it for the page: invalid UTF-8 becomes U+FFFD, and trailing NUL terminators
+        // are dropped.
+        // UNTESTED: the replacement of invalid UTF-8.
+        let text = {
+            let bytes = src.read_slice(src.len());
+            let end = bytes.iter().rposition(|&byte| byte != 0).map_or(0, |last| last + 1);
+            String::from_utf8_lossy(&bytes[..end]).into_owned()
+        };
         let control = match serde_json::from_str::<Value>(&text) {
             Ok(Value::Object(mut object)) => object.remove(CONTROL_MEMBER),
             _ => None,

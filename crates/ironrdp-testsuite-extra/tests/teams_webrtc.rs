@@ -17,8 +17,8 @@ use ironrdp_dvc::pdu::{DrdynvcClientPdu, DrdynvcDataPdu};
 use ironrdp_dvc::{DvcChannelListener as _, DvcClientProcessor};
 use ironrdp_teamsredir::serde_json::{Map, Value, json};
 use ironrdp_teamsredir::webrtc::{
-    ObjectRef, RpcEvent, RpcOutcome, RpcRequest, RpcResponse, WebRtcHandler as _, event, method, object_type,
-    session_info,
+    ObjectRef, RpcEvent, RpcOutcome, RpcRequest, RpcResponse, SessionInfo, WebRtcHandler as _, event, method,
+    object_type, session_info,
 };
 use ironrdp_teamsredir_native::webrtc::{
     ElementGeometry, ElementState, SessionRect, VideoFrame, VideoGeometry, VideoRenderer, WebRtcBackend,
@@ -354,10 +354,7 @@ fn data_channel_message_crosses_two_loopback_peers() {
     answerer.call(object_type::RTC_PEER_CONNECTION, answer_peer, method::CLOSE, vec![]);
 }
 
-// oracle: spec crates/ironrdp-teamsredir/PROTOCOL.md §Handshake (what IronRDP reports, where it differs from Windows App)
-#[test]
-fn session_info_reports_what_the_backend_supports() {
-    let mut endpoint = Endpoint::new();
+fn session_info(endpoint: &mut Endpoint) -> SessionInfo {
     let request = RpcRequest {
         call_id: 1,
         target: ObjectRef::new(object_type::RD_WEBRTC_REDIRECTOR, 0),
@@ -365,7 +362,52 @@ fn session_info_reports_what_the_backend_supports() {
         args: Vec::new(),
         other: Map::new(),
     };
-    let info = endpoint.backend.session_info(&request);
+    endpoint.backend.session_info(&request)
+}
+
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-teamsredir/PROTOCOL.md §Handshake (the member names of features and version, and the type of each value)
+#[test]
+fn session_info_carries_the_members_windows_app_reports() {
+    let info = session_info(&mut Endpoint::new());
+
+    for feature in [
+        "screenshare",
+        "multimonitorscreenshare",
+        "appshare",
+        "appshareClientSupport",
+        "givecontrol",
+        "givecontrolv2",
+        "microphone",
+        "hid",
+        "datachannel",
+        "unifiedplan",
+        "e911info",
+        "sharesystemaudio",
+        "secondaryringer",
+        "mirrormyselfvideo",
+        "backgroundeffects",
+    ] {
+        let value = info.features.get(feature).and_then(Value::as_str);
+        assert!(matches!(value, Some("enabled" | "disabled")), "{feature}: {value:?}");
+    }
+    let clip_rect_mode = info.features.get("clipRectMode").and_then(Value::as_str);
+    assert!(
+        matches!(clip_rect_mode, Some("clipRegion" | "disabled")),
+        "{clip_rect_mode:?}"
+    );
+    for number in ["maxSimulcastLayers", "maxOutgoingResolution"] {
+        assert!(info.features.get(number).is_some_and(Value::is_number), "{number}");
+    }
+    for member in ["clientAppName", "webRTC"] {
+        assert!(info.version.get(member).is_some_and(Value::is_string), "{member}");
+    }
+}
+
+// oracle: mutant HID reported as enabled, maxOutgoingResolution defaulting to 1080 instead of 720, the client app name not IronRDP
+#[test]
+fn session_info_reports_what_the_backend_supports() {
+    let mut endpoint = Endpoint::new();
+    let info = session_info(&mut endpoint);
     let feature = |name: &str| info.features.get(name).cloned();
     assert_eq!(feature(session_info::DATA_CHANNEL), Some(json!(session_info::ENABLED)));
     assert_eq!(feature(session_info::UNIFIED_PLAN), Some(json!(session_info::ENABLED)));
@@ -387,7 +429,6 @@ fn session_info_reports_what_the_backend_supports() {
     }
     assert_eq!(feature(session_info::MAX_OUTGOING_RESOLUTION), Some(json!(720)));
     assert_eq!(info.version.get(session_info::CLIENT_APP_NAME), Some(&json!("IronRDP")));
-    assert!(info.version.contains_key(session_info::WEBRTC));
     assert!(endpoint.drain_events().is_empty());
 }
 

@@ -56,7 +56,7 @@ A redirected port is held open locally only while a remote application has it op
 On Windows, pass `--camera <NAME>` (repeatable; `*` for every camera) to redirect local cameras, or set `camerastoredirect` in a `.rdp` file.
 Raw camera frames are encoded to H.264 unless `--camera-raw` is passed.
 
-Pass `--teams <CHANNELS>` (comma-separated `webrtc`, `webview`, `slimcore`) to offer the Microsoft Teams media optimization channels, which are off by default; Windows App has no `.rdp` property for them.
+Build with `--features teams` and pass `--teams <CHANNELS>` (comma-separated `webrtc`, `webview`, `slimcore`) to offer the Microsoft Teams media optimization channels, which are off by default; Windows App has no `.rdp` property for them.
 With `--rpc`, the connect properties select them instead, as `ironrdp_teams:s:<CHANNELS>`, and the call video is drawn into the frames the RPC daemon serves.
 With `webrtc`, calls run on this endpoint and remote video is decoded with the H.264 decoder.
 Each video element is drawn where the session's geometry tracking channel places it, clipped to the parts the session shows, with the element's object fit and mirroring.

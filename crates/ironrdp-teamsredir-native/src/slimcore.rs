@@ -38,7 +38,16 @@ impl DecliningSlimCore {
     fn client_hello(identity: &ClientIdentity, hello: &VmHello) -> ClientHello {
         ClientHello {
             request_id: hello.request_id,
-            platform: platform().to_owned(),
+            // UNTESTED: the values Windows App writes were not recovered; these are the Node.js platform names the
+            // Teams client itself uses.
+            platform: if cfg!(windows) {
+                "win32"
+            } else if cfg!(target_os = "macos") {
+                "darwin"
+            } else {
+                "linux"
+            }
+            .to_owned(),
             // UNTESTED: the vendor value Windows App reports was not recovered; 0 names no vendor, and a session that
             // rejects it still sees a failed load.
             vdi_vendor: 0,
@@ -113,19 +122,5 @@ impl DvcChannelListener for DecliningSlimCoreListener {
         let output = ChannelOutput::new(channel_id, Arc::clone(&self.sender));
         let handler = DecliningSlimCore::new(output.clone(), self.identity.clone());
         Some(output.bind(Box::new(SlimCoreClient::new(Box::new(handler)))))
-    }
-}
-
-/// `platform` member of `ClientHello`.
-///
-/// UNTESTED: the values Windows App writes were not recovered; these are the Node.js platform names the Teams client
-/// itself uses.
-fn platform() -> &'static str {
-    if cfg!(windows) {
-        "win32"
-    } else if cfg!(target_os = "macos") {
-        "darwin"
-    } else {
-        "linux"
     }
 }

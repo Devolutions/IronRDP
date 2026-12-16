@@ -18,6 +18,7 @@ mod rds;
 mod rdstls_redirection;
 mod remote_guard;
 mod svc_over_dvc;
+mod teams_geometry;
 mod teams_video_events;
 mod telemetry;
 mod text_input;

@@ -42,22 +42,6 @@ fn showing(stream: Option<u64>, visible: bool, object_fit: ObjectFit) -> Element
     }
 }
 
-fn copy(event: &TeamsVideoEvent) -> TeamsVideoEvent {
-    match event {
-        TeamsVideoEvent::Frame { element_id, frame } => TeamsVideoEvent::Frame {
-            element_id: *element_id,
-            frame: frame.clone(),
-        },
-        TeamsVideoEvent::ElementChanged { element_id, state } => TeamsVideoEvent::ElementChanged {
-            element_id: *element_id,
-            state: state.clone(),
-        },
-        TeamsVideoEvent::ElementRemoved { element_id } => TeamsVideoEvent::ElementRemoved {
-            element_id: *element_id,
-        },
-    }
-}
-
 fn render(renderer: &dyn VideoRenderer, event: TeamsVideoEvent) {
     match event {
         TeamsVideoEvent::Frame { element_id, frame } => renderer.frame(element_id, frame),
@@ -99,7 +83,7 @@ fn deliver_to_a_late_front_end(events: &[TeamsVideoEvent]) -> Vec<TeamsVideoEven
         let (sender, mut output) = output_channel(1);
         let renderer = __test_teams_video_renderer(sender);
         for event in events {
-            render(renderer.as_ref(), copy(event));
+            render(renderer.as_ref(), event.clone());
         }
         renderer.element_removed(LAST);
         received(&mut output).await

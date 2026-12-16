@@ -26,7 +26,8 @@ The client copies a received message and appends a NUL before parsing, so a serv
 Every client message ends with a NUL terminator, which the length of the dynamic channel message includes.
 
 The client's JSON writer emits compact JSON (no whitespace) and formats numbers with `%.15f` before trimming trailing zeros and the decimal point, so integers appear as plain integers.
-It reads numbers as doubles and converts IDs with `GetNumberValueAsInteger`, defaulting missing members to zero.
+It reads numbers as doubles and converts IDs with `GetNumberValueAsInteger`, so `7.0` reads as 7.
+A member that is missing, or present with another JSON type, reads as its default: zero for a number, an empty string, or no arguments.
 Receivers parse the JSON, so member order carries no meaning; IronRDP writes members in the order listed below.
 
 ### Request (server to client)

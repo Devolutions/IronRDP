@@ -247,17 +247,6 @@ pub struct ClientHello {
 
 impl ClientHello {
     fn write(&self, writer: &mut ObjectWriter) {
-        fn non_empty(writer: &mut ObjectWriter, key: &str, value: &str) {
-            if !value.is_empty() {
-                writer.string(key, value);
-            }
-        }
-        fn error_code(writer: &mut ObjectWriter, key: &str, value: Option<i32>) {
-            if let Some(value) = value {
-                writer.signed(key, i64::from(value));
-            }
-        }
-
         writer
             .unsigned("requestId", u64::from(self.request_id))
             .string("platform", &self.platform)
@@ -305,6 +294,19 @@ impl ClientHello {
         non_empty(writer, "browserVersion", &self.browser_version);
         if self.ds_engaged {
             writer.boolean("dsEngaged", true);
+        }
+        return;
+
+        fn non_empty(writer: &mut ObjectWriter, key: &str, value: &str) {
+            if !value.is_empty() {
+                writer.string(key, value);
+            }
+        }
+
+        fn error_code(writer: &mut ObjectWriter, key: &str, value: Option<i32>) {
+            if let Some(value) = value {
+                writer.signed(key, i64::from(value));
+            }
         }
     }
 }

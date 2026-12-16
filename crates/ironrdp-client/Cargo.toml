@@ -144,14 +144,14 @@ rail-dvc = ["ironrdp-rail/dvc"]
 wslg = ["dep:ironrdp-gfxredir", "windows/Win32_System_Memory"]
 
 # Microsoft Teams media optimization channels, each registered only when enabled in the configuration:
-# WebRTC redirection on the webrtc-rs stack, with audio through the sound devices and video placed through MS-RDPEGT
-# geometry tracking,
+# WebRTC redirection on the webrtc-rs stack, with video placed through MS-RDPEGT geometry tracking and no audio devices,
 teams-webrtc = [
     "dep:ironrdp-teamsredir-native",
     "ironrdp-teamsredir-native/webrtc",
-    "ironrdp-teamsredir-native/audio",
     "dep:ironrdp-rdpegt",
 ]
+# WebRTC redirection with the microphones and speakers offered to calls, through the sound devices,
+teams-webrtc-audio = ["teams-webrtc", "ironrdp-teamsredir-native/audio"]
 # the call remoting page in WebView2 (Windows only),
 teams-webview = ["dep:ironrdp-teamsredir-native", "ironrdp-teamsredir-native/webview"]
 # and the SlimCore handshake, which declines to load SlimCore.
@@ -190,7 +190,7 @@ all = [
     "rdsredir",
     "rdsext",
     "tsmf",
-    "teams-webrtc",
+    "teams-webrtc-audio",
     "teams-webview",
     "teams-slimcore",
     "cloud",

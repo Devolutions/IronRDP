@@ -31,9 +31,12 @@ qoiz-zrip = ["ironrdp/qoiz-zrip"]
 qoiz-zstd = ["ironrdp/qoiz-zstd"]
 # Decode H.264 graphics and MS-RDPEVOR video with the bundled OpenH264 sources.
 openh264 = ["ironrdp/client-openh264"]
+# Microsoft Teams media optimization: the `--teams` option, the call video drawn over the session, and the
+# `ironrdp_teams` connect property of RPC sessions.
+teams = ["ironrdp-daemon/teams"]
 
 [dependencies]
-ironrdp-daemon = { path = "../ironrdp-daemon", version = "0.1", features = ["teams"] } # public
+ironrdp-daemon = { path = "../ironrdp-daemon", version = "0.1" } # public
 ironrdp-rpc = { path = "../ironrdp-rpc", version = "0.3" }
 ironrdp = { path = "../ironrdp", version = "0.18", features = ["connector", "cliprdr", "input", "pdu", "rdpei", "client", "client-all", "client-vmconnect", "session"] } # public
 ironrdp-cfg = { path = "../ironrdp-cfg", version = "0.4" }

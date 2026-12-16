@@ -31,6 +31,7 @@ pub enum ClipboardType {
 }
 
 /// A Microsoft Teams media optimization channel the viewer can offer (`--teams`).
+#[cfg(feature = "teams")]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
 pub enum TeamsChannel {
     /// WebRTC redirection: calls run on this endpoint and remote video is drawn over the session.
@@ -361,6 +362,7 @@ struct Args {
     ///
     /// Off by default; Windows App has no `.rdp` property for these channels. With `webrtc`, call
     /// video is decoded locally and drawn where the session places each video element.
+    #[cfg(feature = "teams")]
     #[clap(long, value_name = "CHANNELS", value_delimiter = ',')]
     teams: Vec<TeamsChannel>,
 
@@ -782,6 +784,7 @@ impl ViewerConfig {
             if args.twain {
                 anyhow::bail!("--rpc cannot be combined with --twain");
             }
+            #[cfg(feature = "teams")]
             if !args.teams.is_empty() {
                 anyhow::bail!("--rpc cannot be combined with --teams; pass ironrdp_teams in the connect properties");
             }
@@ -1237,8 +1240,9 @@ fn apply_cli_to_builder(
         builder = builder.with_audio_latency(Duration::from_millis(latency));
     }
 
+    #[cfg(feature = "teams")]
     if !args.teams.is_empty() {
-        // The viewer enables every Teams channel feature of the client through `client-all`.
+        // The `teams` feature enables every Teams channel feature of the client through the daemon's.
         builder = builder.with_teams(ironrdp::client::teams::TeamsConfig {
             webrtc: args.teams.contains(&TeamsChannel::Webrtc),
             webview: args.teams.contains(&TeamsChannel::Webview),

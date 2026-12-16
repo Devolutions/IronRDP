@@ -226,6 +226,30 @@ fn requests_decode_with_or_without_a_nul_terminator(#[case] message: &[u8]) {
     assert!(request.args.is_empty());
 }
 
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-teamsredir/PROTOCOL.md §Framing (a member of another JSON type reads as its default)
+#[test]
+fn envelope_members_of_the_wrong_type_read_as_their_defaults() {
+    let request: RpcRequest =
+        decode(&br#"{"rpcCallId":"7","rpcObjectType":3,"rpcObjectId":true,"rpcName":["stop"],"rpcArgs":{"a":1}}"#[..])
+            .expect("decode request");
+
+    assert_eq!(request.call_id, 0);
+    assert_eq!(request.target, ObjectRef::new("", 0));
+    assert_eq!(request.name, "");
+    assert!(request.args.is_empty());
+}
+
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-teamsredir/PROTOCOL.md §Framing (numbers are read as doubles)
+#[test]
+fn whole_numbers_written_with_a_fraction_read_as_integers() {
+    let request: RpcRequest =
+        decode(&br#"{"rpcCallId":7.0,"rpcObjectType":"MediaStreamTrack","rpcObjectId":2.0,"rpcName":"stop"}"#[..])
+            .expect("decode request");
+
+    assert_eq!(request.call_id, 7);
+    assert_eq!(request.target, ObjectRef::new("MediaStreamTrack", 2));
+}
+
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-teamsredir/PROTOCOL.md §Request (server to client) (asynchronous methods respond when the operation completes)
 #[test]
 fn pending_call_is_answered_later_through_the_client() {

@@ -56,10 +56,6 @@ impl Rect {
     fn area(self) -> u64 {
         u64::from(self.width) * u64::from(self.height)
     }
-
-    fn contains(self, x: i64, y: i64) -> bool {
-        self.x <= x && x < self.x + i64::from(self.width) && self.y <= y && y < self.y + i64::from(self.height)
-    }
 }
 
 /// Where one element is drawn.
@@ -190,7 +186,13 @@ impl TeamsVideoOverlay {
     /// session image pixels, and only the placed elements are drawn, each clipped to the window holding it (see
     /// [`holding_window`]).
     pub fn composite(&self, target: &mut [u32], session_size: (u16, u16), windows: Option<&[(u32, Rect)]>) {
-        let Some(mut canvas) = Canvas::new(target, session_rect(session_size), 0) else {
+        let session = Rect {
+            x: 0,
+            y: 0,
+            width: u32::from(session_size.0),
+            height: u32::from(session_size.1),
+        };
+        let Some(mut canvas) = Canvas::new(target, session, 0) else {
             return;
         };
         let corner_tiles = windows.is_none().then_some(session_size);
@@ -293,6 +295,24 @@ impl<'a> Canvas<'a> {
         else {
             return;
         };
+        let picture = placement.picture;
+        // The byte offset in a frame row of the pixel each tile column shows, or `None` where the picture leaves the
+        // tile black.
+        let columns: Vec<Option<usize>> = (tile.x..tile.x + i64::from(tile.width))
+            .map(|x| {
+                let column = source_offset(x - picture.x, picture.width, frame.width)?;
+                let column = if placement.mirrored {
+                    frame.width - 1 - column
+                } else {
+                    column
+                };
+                usize::try_from(column).ok().map(|column| column * 4 /* RGBA */)
+            })
+            .collect();
+        let stride = usize::try_from(frame.width)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(4 /* RGBA */);
+        let canvas_width = u64::from(self.area.width);
         // The whole tile without a visible region, else its visible parts.
         let whole = placement.visible.is_none().then_some(tile);
         let parts = placement
@@ -300,36 +320,64 @@ impl<'a> Canvas<'a> {
             .iter()
             .flatten()
             .filter_map(|area| area.intersection(tile));
-        let width = i64::from(self.area.width);
         for area in whole.into_iter().chain(parts) {
+            // The area lies inside the tile, which lies inside the canvas area, so these offsets are not negative.
+            let (Ok(first_column), Ok(left), Ok(width)) = (
+                usize::try_from(area.x - tile.x),
+                u64::try_from(area.x - self.area.x),
+                usize::try_from(area.width),
+            ) else {
+                continue;
+            };
+            let Some(columns) = columns.get(first_column..).and_then(|columns| columns.get(..width)) else {
+                continue;
+            };
             for y in area.y..area.y + i64::from(area.height) {
-                for x in area.x..area.x + i64::from(area.width) {
-                    let pixel = if placement.picture.contains(x, y) {
-                        sample(frame, placement, x, y)
-                    } else {
-                        BACKGROUND
+                let row = source_offset(y - picture.y, picture.height, frame.height)
+                    .and_then(|row| usize::try_from(row).ok())
+                    .map(|row| row.saturating_mul(stride));
+                let Some(start) = u64::try_from(y - self.area.y)
+                    .ok()
+                    .and_then(|top| usize::try_from(top * canvas_width + left).ok())
+                else {
+                    continue;
+                };
+                let Some(slots) = self.pixels.get_mut(start..).and_then(|slots| slots.get_mut(..width)) else {
+                    continue;
+                };
+                for (slot, column) in slots.iter_mut().zip(columns) {
+                    let pixel = match (row, column) {
+                        (Some(row), Some(column)) => {
+                            let start = row.saturating_add(*column);
+                            match frame.rgba.get(start..start.saturating_add(3)) {
+                                Some(&[red, green, blue]) => {
+                                    (u32::from(red) << 16) | (u32::from(green) << 8) | u32::from(blue)
+                                }
+                                _ => BACKGROUND,
+                            }
+                        }
+                        _ => BACKGROUND,
                     };
-                    // Both coordinates are inside the canvas area, so the index is within the pixels.
-                    let index = (y - self.area.y) * width + (x - self.area.x);
-                    if let Some(slot) = usize::try_from(index).ok().and_then(|index| self.pixels.get_mut(index)) {
-                        *slot = self.alpha | pixel;
-                    }
+                    *slot = self.alpha | pixel;
                 }
             }
         }
     }
 }
 
-/// Whether the event ends the session whose video elements the front end shows.
-pub fn ends_elements(event: &RdpOutputEvent) -> bool {
+/// Whether the event ends the connection whose video elements the front end shows, so that nothing the connection
+/// queued before it may follow it.
+pub fn ends_session(event: &RdpOutputEvent) -> bool {
     matches!(
         event,
-        RdpOutputEvent::Connected
-            | RdpOutputEvent::AutoReconnected
-            | RdpOutputEvent::ServerRedirected { .. }
-            | RdpOutputEvent::Terminated(_)
-            | RdpOutputEvent::ConnectionFailure(_)
+        RdpOutputEvent::ServerRedirected { .. } | RdpOutputEvent::Terminated(_) | RdpOutputEvent::ConnectionFailure(_)
     )
+}
+
+/// Whether the front end forgets every video element at the event: the session ended, or a new connection starts
+/// without the elements of the previous one.
+pub fn ends_elements(event: &RdpOutputEvent) -> bool {
+    ends_session(event) || matches!(event, RdpOutputEvent::Connected | RdpOutputEvent::AutoReconnected)
 }
 
 /// The RemoteApp window holding an element whose box is `tile`: the one of `windows` it overlaps most, the first
@@ -394,39 +442,17 @@ pub fn fit(frame_size: (u32, u32), tile: Rect, object_fit: ObjectFit) -> Rect {
     }
 }
 
-fn session_rect(session_size: (u16, u16)) -> Rect {
-    Rect {
-        x: 0,
-        y: 0,
-        width: u32::from(session_size.0),
-        height: u32::from(session_size.1),
-    }
-}
-
 fn is_well_formed(frame: &VideoFrame) -> bool {
     let expected = u64::from(frame.width) * u64::from(frame.height) * 4 /* RGBA */;
     0 < frame.width && 0 < frame.height && u64::try_from(frame.rgba.len()).is_ok_and(|len| len == expected)
 }
 
-/// The frame pixel shown at session pixel `(x, y)` of the placement's picture, as `0RGB`, by nearest neighbor.
-fn sample(frame: &VideoFrame, placement: &Placement, x: i64, y: i64) -> u32 {
-    let picture = placement.picture;
-    let scale = |offset: i64, picture_size: u32, frame_size: u32| {
-        let offset = u64::try_from(offset).unwrap_or(0);
-        let source = offset * u64::from(frame_size) / u64::from(picture_size.max(1));
-        u32::try_from(source).unwrap_or(u32::MAX).min(frame_size - 1)
-    };
-    let mut source_x = scale(x - picture.x, picture.width, frame.width);
-    let source_y = scale(y - picture.y, picture.height, frame.height);
-    if placement.mirrored {
-        source_x = frame.width - 1 - source_x;
-    }
-    let index = (u64::from(source_y) * u64::from(frame.width) + u64::from(source_x)) * 4 /* RGBA */;
-    let Ok(index) = usize::try_from(index) else {
-        return BACKGROUND;
-    };
-    match frame.rgba.get(index..index + 3) {
-        Some(&[red, green, blue]) => (u32::from(red) << 16) | (u32::from(green) << 8) | u32::from(blue),
-        _ => BACKGROUND,
-    }
+/// The frame row or column shown at `offset` from the start of a picture of `picture_size` along the same axis, by
+/// nearest neighbor, or `None` when `offset` is outside the picture.
+fn source_offset(offset: i64, picture_size: u32, frame_size: u32) -> Option<u32> {
+    let offset = u64::try_from(offset)
+        .ok()
+        .filter(|offset| *offset < u64::from(picture_size))?;
+    let source = offset * u64::from(frame_size) / u64::from(picture_size.max(1));
+    Some(u32::try_from(source).unwrap_or(u32::MAX).min(frame_size - 1))
 }

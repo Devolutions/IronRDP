@@ -37,7 +37,6 @@ use crate::{ChannelOutput, ChannelSender, ClientIdentity};
 mod geometry;
 mod json;
 mod media;
-#[cfg(feature = "audio")]
 mod native;
 mod track;
 
@@ -47,7 +46,6 @@ pub use media::{
     AudioPlayout, CaptureGuard, DeviceKind, ElementGeometry, ElementState, EncodedFrame, FrameSink, MediaDeviceInfo,
     MediaPlatform, NoMedia, ObjectFit, SessionRect, VideoConstraints, VideoDecoder, VideoFrame, VideoRenderer,
 };
-#[cfg(feature = "audio")]
 pub use native::{NativeMedia, VideoDecoderFactory};
 
 /// HRESULT for a method the backend does not implement.
@@ -421,10 +419,8 @@ impl WebRtcBackend {
                     failure(error.hr, truncate(error.details))
                 }
             };
-            if request.call_id != 0 {
-                if let Some(response) = outcome.into_response(&request) {
-                    output.send(response.into_dvc_message());
-                }
+            if let Some(response) = outcome.into_response(&request) {
+                output.send(response.into_dvc_message());
             }
         });
         if self.jobs.send(job).is_err() {
@@ -1278,7 +1274,7 @@ fn track_data_channel(shared: &Arc<Shared>, channel_id: u64, channel: Arc<dyn Da
                 Outgoing::Binary(data) => sender.send(bytes::BytesMut::from(data.as_slice())).await,
             };
             if let Err(error) = result {
-                debug!(%error, "Unable to send on a data channel");
+                trace!(%error, "Unable to send on a data channel");
             }
         }
     });

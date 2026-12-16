@@ -22,7 +22,7 @@ use ironrdp_dvc::{DvcClientProcessor, DvcMessage, DvcProcessor, encode_dvc_messa
 use ironrdp_pdu::{PduResult, encode_err, pdu_other_err};
 use ironrdp_svc::{ChannelFlags, SvcMessage};
 use serde_json::{Map, Value};
-use tracing::{debug, warn};
+use tracing::{debug, trace, warn};
 
 use crate::json::{ObjectWriter, dvc_text_message, encode_text, parse_object, read_text, wrong_type};
 
@@ -190,7 +190,8 @@ impl ObjectRef {
 
 /// Server to client: a method call on a remote object.
 ///
-/// Missing envelope members take the defaults Windows App reads for them: zero IDs, empty names, no arguments.
+/// Envelope members that are missing or of another JSON type take the defaults Windows App reads for them: zero IDs,
+/// empty names, no arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RpcRequest {
     /// Zero means the caller expects no response.
@@ -237,19 +238,25 @@ impl Encode for RpcRequest {
 
 impl<'de> Decode<'de> for RpcRequest {
     /// Decodes one request, with or without a trailing NUL terminator.
-    ///
-    /// UNTESTED: an envelope member of the wrong JSON type fails the decode, where Windows App reads its default.
     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
         let text = read_text(src, Self::NAME)?;
         let mut object = parse_object(src, text, Self::NAME)?;
-        let call_id = take_u64(src, &mut object, Self::NAME, "rpcCallId")?;
-        let object_type = take_string(src, &mut object, Self::NAME, "rpcObjectType")?;
-        let object_id = take_u64(src, &mut object, Self::NAME, "rpcObjectId")?;
-        let name = take_string(src, &mut object, Self::NAME, "rpcName")?;
+        let call_id = take_u64(&mut object, Self::NAME, "rpcCallId");
+        let object_type = take_string(&mut object, Self::NAME, "rpcObjectType");
+        let object_id = take_u64(&mut object, Self::NAME, "rpcObjectId");
+        let name = take_string(&mut object, Self::NAME, "rpcName");
         let args = match object.remove("rpcArgs") {
             None => Vec::new(),
             Some(Value::Array(args)) => args,
-            Some(_) => return Err(wrong_type(src, Self::NAME, "rpcArgs")),
+            Some(value) => {
+                trace!(
+                    context = Self::NAME,
+                    member = "rpcArgs",
+                    %value,
+                    "Reading a member of the wrong JSON type as its default"
+                );
+                Vec::new()
+            }
         };
         Ok(Self {
             call_id,
@@ -349,10 +356,10 @@ impl<'de> Decode<'de> for RpcResponse {
     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
         let text = read_text(src, Self::NAME)?;
         let mut object = parse_object(src, text, Self::NAME)?;
-        let call_id = take_u64(src, &mut object, Self::NAME, "rpcCallId")?;
-        let object_type = take_string(src, &mut object, Self::NAME, "rpcObjectType")?;
-        let object_id = take_u64(src, &mut object, Self::NAME, "rpcObjectId")?;
-        let name = take_string(src, &mut object, Self::NAME, "rpcName")?;
+        let call_id = take_u64(&mut object, Self::NAME, "rpcCallId");
+        let object_type = take_string(&mut object, Self::NAME, "rpcObjectType");
+        let object_id = take_u64(&mut object, Self::NAME, "rpcObjectId");
+        let name = take_string(&mut object, Self::NAME, "rpcName");
         let hr = take_hresult(src, &mut object, Self::NAME)?;
         let result = match object.remove("result") {
             None => None,
@@ -444,9 +451,9 @@ impl<'de> Decode<'de> for RpcEvent {
             Some(Value::Object(target)) => target,
             _ => return Err(wrong_type(src, Self::NAME, "rpcEventTarget")),
         };
-        let object_type = take_string(src, &mut target, Self::NAME, "rpcObjectType")?;
-        let object_id = take_u64(src, &mut target, Self::NAME, "rpcObjectId")?;
-        let name = take_string(src, &mut object, Self::NAME, "rpcEventName")?;
+        let object_type = take_string(&mut target, Self::NAME, "rpcObjectType");
+        let object_id = take_u64(&mut target, Self::NAME, "rpcObjectId");
+        let name = take_string(&mut object, Self::NAME, "rpcEventName");
         let hr = take_hresult(src, &mut object, Self::NAME)?;
         let args = match object.remove("rpcEventArgs") {
             None => Map::new(),
@@ -567,8 +574,16 @@ pub enum RpcOutcome {
 }
 
 impl RpcOutcome {
-    /// The response that answers `request` with this outcome, or `None` while the call is still pending.
+    /// The response that answers `request` with this outcome, or `None` while the call is still pending or when
+    /// `request` has call ID 0, which takes no response.
     pub fn into_response(self, request: &RpcRequest) -> Option<RpcResponse> {
+        if request.call_id == 0 {
+            // A request without a call ID is a notification, which the session sends routinely.
+            if !matches!(self, Self::Pending) {
+                trace!(name = %request.name, "Dropping the response to a request without a call ID");
+            }
+            return None;
+        }
         match self {
             Self::Success(result) => Some(RpcResponse::success(request, result)),
             Self::Failure { hr, error_details } => Some(RpcResponse::failure(request, hr, error_details)),
@@ -689,11 +704,7 @@ impl DvcProcessor for WebRtcClient {
             // Windows App answers the handshake with the sessioninfo event and no response.
             replies.push(self.handler.session_info(&request).into_event().into_dvc_message());
         } else if let Some(response) = self.dispatch(&request) {
-            if response.call_id == 0 {
-                warn!(name = %request.name, "Dropping the response to a request without a call ID");
-            } else {
-                replies.push(response.into_dvc_message());
-            }
+            replies.push(response.into_dvc_message());
         }
         for event in self.handler.take_events() {
             replies.push(event.into_dvc_message());
@@ -711,28 +722,51 @@ impl DvcProcessor for WebRtcClient {
 
 impl DvcClientProcessor for WebRtcClient {}
 
-fn take_u64(
-    src: &ReadCursor<'_>,
-    object: &mut Map<String, Value>,
-    context: &'static str,
-    member: &'static str,
-) -> DecodeResult<u64> {
-    match object.remove(member) {
-        None => Ok(0),
-        Some(value) => value.as_u64().ok_or_else(|| wrong_type(src, context, member)),
+/// Removes `member` from `object` and reads it as an unsigned integer, or 0 when it is missing or of another JSON type.
+///
+/// Windows App reads numbers as doubles, so a whole number written with a fraction, such as `7.0`, reads as that
+/// integer.
+/// UNTESTED: a number with a nonzero fraction or a negative number reads as 0, where Windows App's conversion of it
+/// was not recovered.
+fn take_u64(object: &mut Map<String, Value>, context: &'static str, member: &'static str) -> u64 {
+    let Some(value) = object.remove(member) else {
+        return 0;
+    };
+    if let Some(integer) = value.as_u64() {
+        return integer;
     }
+    if let Some(number) = value.as_f64() {
+        #[expect(
+            clippy::as_conversions,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "the cast saturates, and the comparison below keeps only the exact conversions"
+        )]
+        let integer = number as u64;
+        #[expect(
+            clippy::as_conversions,
+            clippy::float_cmp,
+            reason = "an exact comparison tells whether the number is a whole number in range"
+        )]
+        let exact = integer as f64 == number;
+        if exact {
+            return integer;
+        }
+    }
+    trace!(context, member, %value, "Reading a member of the wrong JSON type as its default");
+    0
 }
 
-fn take_string(
-    src: &ReadCursor<'_>,
-    object: &mut Map<String, Value>,
-    context: &'static str,
-    member: &'static str,
-) -> DecodeResult<String> {
+/// Removes `member` from `object` and reads it as a string, or an empty string when it is missing or of another JSON
+/// type.
+fn take_string(object: &mut Map<String, Value>, context: &'static str, member: &'static str) -> String {
     match object.remove(member) {
-        None => Ok(String::new()),
-        Some(Value::String(text)) => Ok(text),
-        Some(_) => Err(wrong_type(src, context, member)),
+        None => String::new(),
+        Some(Value::String(text)) => text,
+        Some(value) => {
+            trace!(context, member, %value, "Reading a member of the wrong JSON type as its default");
+            String::new()
+        }
     }
 }
 
