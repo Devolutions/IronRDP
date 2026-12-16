@@ -676,6 +676,27 @@ async fn connect_session_gives_up_when_the_budget_runs_out() {
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
 }
 
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-directstream/PROTOCOL.md §Connection sequence
+#[tokio::test]
+async fn connect_session_gives_up_when_the_connection_timeout_runs_out_before_the_budget() {
+    let mut signaling = LoopbackSignaling::new(identity());
+    signaling.silent = true;
+    let mut config = session_config(None);
+    config.connect_timeout = Duration::from_secs(600);
+    let options = ConnectOptions {
+        connection_timeout: Duration::from_millis(300),
+        ..ConnectOptions::default()
+    };
+    let started = Instant::now();
+
+    let error = connect_session(&mut signaling, config, &identity(), options)
+        .await
+        .expect_err("no answer");
+
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+}
+
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-directstream/PROTOCOL.md §RTP data mode
 #[tokio::test]
 async fn connect_session_takes_the_rtp_mode_the_answer_selects() {
@@ -729,24 +750,22 @@ async fn connect_session_gives_up_on_a_login_that_never_completes() {
     assert_login_times_out(&mut signaling).await;
 }
 
-/// Connects with a 20-second login timeout and checks that the connection fails then, without starting a session.
+/// Connects with the default connection timeout and checks that the connection fails then, without starting a
+/// session.
 async fn assert_login_times_out(signaling: &mut LoopbackSignaling) {
-    let options = ConnectOptions {
-        login_timeout: Duration::from_secs(20),
-        ..ConnectOptions::default()
-    };
     let started = tokio::time::Instant::now();
 
     // An outer limit turns a connect that never gives up into a failure rather than a hang.
     let error = tokio::time::timeout(
         Duration::from_secs(3600),
-        connect_session(signaling, session_config(None), &identity(), options),
+        connect_session(signaling, session_config(None), &identity(), ConnectOptions::default()),
     )
     .await
     .expect("the connect gives up")
     .expect_err("no login");
 
+    // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-directstream/PROTOCOL.md §Connection sequence
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-    assert_eq!(started.elapsed(), Duration::from_secs(20));
+    assert_eq!(started.elapsed(), Duration::from_secs(180));
     assert!(signaling.start.is_none(), "no session starts without a login");
 }

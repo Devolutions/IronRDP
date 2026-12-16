@@ -86,6 +86,15 @@ IronRDP additionally rejects a selection without a `TargetId`, which it cannot s
 5. Token refresh: when the stack reports that its token is about to expire, the client acquires a new one and passes it to the stack.
 6. Data channel: when the stack reports the data channel open, RDP starts on it.
 
+The login has no timer of its own: `DirectStreamStack::Login` (`rdclientax.dll` `0x180520330`) starts it and returns.
+What bounds it is the transport connection timer.
+The DirectStream transport's connect method (`0x1803F5FE0`) acquires the token, starts the login (`0x1803F6DE0`), and returns a connection timeout of 180, the same value its gateway path returns.
+`TransportStack::DoStartConnect` (`0x1808763E0`) arms the transport's connection timer with it in seconds (`0x180876E40`), and `TSTransportStack::OnConnected` or `OnDisconnected` cancels it, so 180 seconds cover the login, the session start, and the data channel opening.
+The connect budget runs inside it, from the login ("Logged in", `0x1803FBF60`, starts the session in `0x1803F8460`).
+The token is acquired before the timer is armed, so only the overall connection timeout bounds it (CoreFSM, `0x180378E90`: the `ConnectionTimeout` property, 900 seconds by default).
+
+IronRDP applies the 180 seconds from the token request on, so a token that never comes fails the connection as well.
+
 `ClientSession` reproduces steps 1 to 6 without I/O.
 It also refuses a data channel that opens before the peer certificate was checked against the pin, so a transport that skips the check cannot carry RDP.
 
