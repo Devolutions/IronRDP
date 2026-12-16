@@ -4529,8 +4529,12 @@ where
                     && let Some(side_request) =
                         crate::avd_nano_side::SideTunnelRequest::from_request_data(&request_data)
                 {
-                    // The host only marks the tunnel ready for Soft-Sync on S_OK; the tunnel is set up during the
-                    // session, once the client's ICE description can go over CONCTRL.
+                    // The tunnel is set up during the session, once the client's ICE description can go over CONCTRL,
+                    // so the response goes out before the tunnel exists. MS-RDPBCGR 2.2.15.2 reads S_OK as a completed
+                    // request, but E_ABORT forbids creating the tunnel afterwards (3.2.5.15.2). The host reads S_OK only
+                    // as ready for Soft-Sync, and moves no channel before the tunnel is bound: see "Moving channels" in
+                    // `crates/ironrdp-rdpnano/PROTOCOL.md`. A Soft-Sync request for a tunnel that then fails is left
+                    // unanswered, which keeps the channels on the main connection.
                     info!(
                         request_id = request.request_id,
                         "Multitransport request carries an ICE description"

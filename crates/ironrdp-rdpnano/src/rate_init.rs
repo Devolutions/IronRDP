@@ -75,7 +75,7 @@ impl Encode for RateControlInitPdu {
             }
             Self::Other { kind, body } => {
                 if !(TYPE_SYN_ACK < *kind && *kind <= TYPE_MAX) {
-                    return Err(invalid_field_err!("type", "invalid flags field"));
+                    return Err(invalid_field_err!("type", "invalid flags field", in: dst));
                 }
                 dst.write_u16(*kind);
                 dst.write_slice(body);

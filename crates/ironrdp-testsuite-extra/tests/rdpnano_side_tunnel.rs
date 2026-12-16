@@ -109,3 +109,33 @@ async fn tunnel_over_a_stream_is_alive_until_the_stream_ends() {
     .await
     .expect("the tunnel should end with its stream");
 }
+
+// oracle: mutant a shutdown over a stream that waits for the read pump, which only the peer can end
+#[tokio::test]
+async fn tunnel_over_a_stream_shuts_down_after_sending_what_was_queued() {
+    let (server_tls, cert_der) = server_identity();
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+
+    let server = tokio::spawn(accept_tunnel_over_stream(server_io, server_tls, tunnel_config()));
+    let mut config = StreamTunnelConfig::new("localhost".to_owned(), tunnel_config());
+    config.main_server_certificate = Some(cert_der);
+    let client = UdpTransport::from(
+        connect_tunnel_over_stream(client_io, config)
+            .await
+            .expect("client tunnel"),
+    );
+    let mut server = server.await.expect("server join").expect("server tunnel");
+
+    for index in 0..8u8 {
+        client.send(vec![index; 1000]).await.expect("client send");
+    }
+    tokio::time::timeout(Duration::from_secs(5), client.shutdown())
+        .await
+        .expect("shutdown should not wait for the peer")
+        .expect("client shutdown");
+
+    for index in 0..8u8 {
+        assert_eq!(server.recv().await, Some(vec![index; 1000]));
+    }
+    assert_eq!(server.recv().await, None);
+}

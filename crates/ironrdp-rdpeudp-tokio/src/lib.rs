@@ -1,7 +1,7 @@
 #![cfg_attr(doc, doc = include_str!("../README.md"))]
 #![forbid(unsafe_code)]
 
-// Only a version floor for `turn`; see Cargo.toml.
+// Only a version floor for `turn`; see the TODO in Cargo.toml for when it can go.
 #[cfg(feature = "ice")]
 use rand as _;
 

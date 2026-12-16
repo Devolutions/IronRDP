@@ -12,16 +12,16 @@ const SERVER_ISN: u32 = 0xAABB_CCDD;
 
 // oracle: reference Windows App 2.0.1747.0 client as recorded in crates/ironrdp-rdpnano/PROTOCOL.md §Raw UDP filter
 #[rstest]
-#[case(35, 0)]
-#[case(96, 1)]
-#[case(97, 2)]
-#[case(98, 3)]
-#[case(99, 4)]
-#[case(100, 5)]
-#[case(101, 6)]
-#[case(102, 7)]
-#[case(104, 8)]
-#[case(106, 9)]
+#[case::type_35_channel_data(35, 0)]
+#[case::type_96_handshake(96, 1)]
+#[case::type_97_multiplexer_control(97, 2)]
+#[case::type_98(98, 3)]
+#[case::type_99(99, 4)]
+#[case::type_100_rate_controller_initializer(100, 5)]
+#[case::type_101_keepalive(101, 6)]
+#[case::type_102_prober(102, 7)]
+#[case::type_104_dummy(104, 8)]
+#[case::type_106_fin(106, 9)]
 fn payload_type_table(#[case] payload_type: u8, #[case] index: u8) {
     assert_eq!(payload_type_index(payload_type), Some(index));
     assert_eq!(payload_type_at(index), Some(payload_type));

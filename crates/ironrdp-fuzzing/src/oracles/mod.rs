@@ -2403,3 +2403,53 @@ pub fn rdpnano_connection(data: &[u8]) {
         while side.read().is_some() {}
     }
 }
+
+/// Feeds the ICE parsers of `ironrdp-rdpnano-tokio` text a session host or the orchestration service supplies.
+///
+/// The first byte picks the parser: the JSON session description of an ICE info PDU, an SDP candidate attribute, or
+/// the orchestration's `iceServersConfig`.
+/// What the session description and candidate parsers accept must write out again into text they accept, and whose
+/// second reading writes out the same text: the writers normalize, so the first reading may differ from the second.
+pub fn rdpnano_ice_parse(data: &[u8]) {
+    use ironrdp_rdpnano_tokio::ice::{IceCandidate, IceSessionDescription, parse_ice_servers};
+
+    let Some((&selector, rest)) = data.split_first() else {
+        return;
+    };
+    match selector % 3 {
+        0 => {
+            let Ok(description) = IceSessionDescription::from_json(rest) else {
+                return;
+            };
+            let written = description.to_json();
+            let reread =
+                IceSessionDescription::from_json(&written).expect("the written session description reads back");
+            assert_eq!(reread.to_json(), written, "the written session description is stable");
+            let _ = description.to_sdp_candidates();
+        }
+        1 => {
+            let Ok(attribute) = core::str::from_utf8(rest) else {
+                return;
+            };
+            let Some(candidate) = IceCandidate::from_sdp(attribute) else {
+                return;
+            };
+            let written = candidate.to_sdp().expect("a candidate read from SDP writes SDP");
+            let reread = IceCandidate::from_sdp(&written).expect("the written candidate reads back");
+            assert_eq!(
+                reread.to_sdp().as_deref(),
+                Some(written.as_str()),
+                "the written candidate is stable"
+            );
+        }
+        _ => {
+            let Ok(config) = serde_json::from_slice::<serde_json::Value>(rest) else {
+                return;
+            };
+            for server in parse_ice_servers(&config) {
+                assert!(!server.address.is_empty(), "a kept ICE server has an address");
+                let _ = server.url();
+            }
+        }
+    }
+}

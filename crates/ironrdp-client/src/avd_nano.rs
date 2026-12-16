@@ -13,6 +13,12 @@
 //! `crates/ironrdp-rdpnano/PROTOCOL.md`).
 //! When the orchestration selects it anyway, the client repeats the orchestration without the Nano capability and
 //! continues over the gateway, or fails when the server selects Nano again.
+//!
+//! The module is public only with the internal `__test` feature, for the shared integration tests.
+#![cfg_attr(
+    not(feature = "__test"),
+    expect(unreachable_pub, reason = "the items are public for the shared integration tests")
+)]
 
 use ironrdp_propertyset::PropertySet;
 use ironrdp_rdpnano::orchestration::{
@@ -23,7 +29,7 @@ use serde::Deserialize;
 use serde::de::{Deserializer, MapAccess, Visitor};
 use serde_json::Value;
 
-/// `.rdp` property enabling the Nano capability.
+/// `.rdp` property enabling the Nano capability; experimental, like the side transport.
 pub const NANO_TRANSPORT_PROPERTY: &str = "ironrdp_nano_transport";
 
 /// Nano protocol version IronRDP advertises, the version its default capabilities already announce.
@@ -77,7 +83,6 @@ pub(crate) fn fallback_config(default: &str) -> String {
 /// Removes the Nano capability from a protocol configuration, so that the server cannot select the Nano stack.
 ///
 /// Returns `None` when the configuration has no `TransportCapabilities` object.
-#[doc(hidden)]
 pub fn withdraw_nano_capability(protocol_config: &str) -> Option<String> {
     let mut config: Value = serde_json::from_str(protocol_config).ok()?;
     config
@@ -90,7 +95,6 @@ pub fn withdraw_nano_capability(protocol_config: &str) -> Option<String> {
 /// Replaces the Nano capability of a protocol configuration with the object the Windows App client sends.
 ///
 /// Returns `None` when the configuration has no `TransportCapabilities` object.
-#[doc(hidden)]
 pub fn advertise_nano_capability(protocol_config: &str) -> Option<String> {
     let mut config: Value = serde_json::from_str(protocol_config).ok()?;
     let capability = NanoTransportCapability {
@@ -106,7 +110,6 @@ pub fn advertise_nano_capability(protocol_config: &str) -> Option<String> {
 }
 
 /// Transport fields of an orchestration response.
-#[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct OrchestrationTransport {
     /// Transport the server's `TransportCapabilities` names; with several, the last one in document order.
@@ -124,7 +127,6 @@ pub struct OrchestrationTransport {
 /// The response is a JSON object whose `protocolConfigResponseAsJson` string holds the server's protocol
 /// configuration; its `TransportCapabilities` object names the selected transport by key.
 /// Returns `None` when the response is not a JSON object.
-#[doc(hidden)]
 pub fn parse_orchestration_transport(response: &[u8]) -> Option<OrchestrationTransport> {
     let response: Value = serde_json::from_slice(response).ok()?;
     let response = response.as_object()?;
@@ -153,7 +155,6 @@ pub fn parse_orchestration_transport(response: &[u8]) -> Option<OrchestrationTra
 }
 
 /// Finds the transport an orchestration response selected; see [`parse_orchestration_transport`].
-#[doc(hidden)]
 pub fn selected_transport(response: &[u8]) -> Option<TransportType> {
     parse_orchestration_transport(response)?.selected
 }

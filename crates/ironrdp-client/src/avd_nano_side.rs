@@ -2,6 +2,10 @@
 //!
 //! Off by default: it needs the `nano-side` feature and the `ironrdp_nano_side_transport:i:1` property.
 //!
+//! Experimental: the steps below follow a reading of the Windows App and session host binaries, and no session host
+//! was reached this way.
+//! Each step may run up to 30 seconds in the background before the session stays on the gateway.
+//!
 //! A session host with ICE appends its ICE session description to the MS-RDPBCGR Initiate Multitransport Request
 //! when the `CONCTRL` capabilities were not confirmed by the end of licensing, which is always the case here: the
 //! client never advertises them, so the host sends only that request and moves channels with the MS-RDPEDYC
@@ -47,7 +51,7 @@ use ironrdp_svc::{SvcClientProcessor, SvcMessage, SvcProcessor};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-/// `.rdp` property enabling the side transport tunnel.
+/// `.rdp` property enabling the side transport tunnel; experimental (see the module documentation).
 pub const NANO_SIDE_TRANSPORT_PROPERTY: &str = "ironrdp_nano_side_transport";
 
 /// `requestedProtocol` of the request the host attaches its description to: UDP-FEC-R.

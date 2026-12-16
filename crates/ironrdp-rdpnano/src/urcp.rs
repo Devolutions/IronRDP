@@ -62,14 +62,15 @@ impl UrcpAck {
 
 impl Encode for UrcpAck {
     fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
-        if self.delay_deltas.len() > MAX_DELAYED_ACKS {
+        if MAX_DELAYED_ACKS < self.delay_deltas.len() {
             return Err(invalid_field_err!(
                 "delayDeltas",
-                "more than 15 delayed acknowledgements"
+                "more than 15 delayed acknowledgements",
+                in: dst
             ));
         }
-        if self.delay_time_scale > 0x0F {
-            return Err(invalid_field_err!("delayTimeScale", "exceeds 4 bits"));
+        if 0x0F < self.delay_time_scale {
+            return Err(invalid_field_err!("delayTimeScale", "exceeds 4 bits", in: dst));
         }
         ensure_size!(in: dst, size: self.size());
         dst.write_u16(self.sequence_number);
@@ -157,13 +158,14 @@ impl FecAck {
 impl Encode for FecAck {
     fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         let gaps = self.ack.as_ref().map_or(&[][..], |ack| ack.gaps.as_slice());
-        if gaps.len() > MAX_FEC_GAPS {
-            return Err(invalid_field_err!("gaps", "more than 15 gaps"));
+        if MAX_FEC_GAPS < gaps.len() {
+            return Err(invalid_field_err!("gaps", "more than 15 gaps", in: dst));
         }
-        if gaps.iter().any(|gap| gap.missing > 63 || gap.round > 3) {
+        if gaps.iter().any(|gap| 63 < gap.missing || 3 < gap.round) {
             return Err(invalid_field_err!(
                 "gaps",
-                "missing exceeds 6 bits or round exceeds 2 bits"
+                "missing exceeds 6 bits or round exceeds 2 bits",
+                in: dst
             ));
         }
         ensure_size!(in: dst, size: self.size());
@@ -314,13 +316,13 @@ impl UrcpPacket {
 impl Encode for UrcpPacket {
     fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         if self.ack.is_some() && self.ack_vector.is_some() {
-            return Err(invalid_field_err!("flags", "ACK and ACK vector are mutually exclusive"));
+            return Err(invalid_field_err!("flags", "ACK and ACK vector are mutually exclusive", in: dst));
         }
         if self.data_sequence_number.is_none() && !self.payload.is_empty() {
-            return Err(invalid_field_err!("payload", "payload without a data sequence number"));
+            return Err(invalid_field_err!("payload", "payload without a data sequence number", in: dst));
         }
-        if self.log_window_size > 0x0F {
-            return Err(invalid_field_err!("logWindowSize", "exceeds 4 bits"));
+        if 0x0F < self.log_window_size {
+            return Err(invalid_field_err!("logWindowSize", "exceeds 4 bits", in: dst));
         }
         ensure_size!(in: dst, size: self.size());
 
@@ -430,9 +432,9 @@ pub fn unwrap_sequence_number(low: u16, reference: u64) -> u64 {
     let candidate = (reference & !0xFFFF) | u64::from(low);
     let reference_low = reference & 0xFFFF;
     let low = u64::from(low);
-    if low > reference_low + 0x8000 {
+    if reference_low + 0x8000 < low {
         candidate.saturating_sub(0x1_0000)
-    } else if reference_low > low + 0x8000 {
+    } else if low + 0x8000 < reference_low {
         candidate + 0x1_0000
     } else {
         candidate

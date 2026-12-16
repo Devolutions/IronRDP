@@ -307,6 +307,16 @@ impl UdpTransportSender {
 /// background tasks; this handle communicates via channels.
 ///
 /// Drop this handle to initiate shutdown of the background tasks.
+///
+/// # Lifecycle
+///
+/// The TLS bytes run over RDP-UDP, driven by a task of this transport, or over a byte stream that has a driver of its
+/// own, for a transport made from a [`StreamTunnel`](crate::stream_tunnel::StreamTunnel).
+/// Both end the same way for the caller:
+///
+/// - [`is_alive`](Self::is_alive) is true while the tunnel can still deliver data;
+/// - [`shutdown`](Self::shutdown) sends the data already passed to `send`, discards data received but not yet read,
+///   and returns once every task of the transport ended.
 pub struct UdpTransport {
     /// Receives higher-layer data (DVC frames) from the tunnel.
     data_rx: mpsc::Receiver<TunnelMessage>,
@@ -319,11 +329,8 @@ pub struct UdpTransport {
     /// driver (via `write_waker`) and the read pump (via `read_waker`).
     shared: Arc<Mutex<SharedIo>>,
 
-    /// Handle to the UDP driver task (RDPEUDP2 I/O loop).
-    ///
-    /// `None` for a tunnel over a byte stream of its own (see [`crate::stream_tunnel::StreamTunnel`]): the stream has its
-    /// own driver, and the read pump, which sees no end when the shared I/O bridge closes, is stopped on shutdown.
-    driver_handle: Option<AbortOnDrop<Result<(), DriverError>>>,
+    /// What carries the TLS bytes.
+    carrier: Carrier,
 
     /// Handle to the data pump task (TLS read → RDPEMT decode → channel).
     pump_handle: AbortOnDrop<Result<(), UdpTransportError>>,
@@ -333,6 +340,18 @@ pub struct UdpTransport {
 
     #[cfg(feature = "ice")]
     pub(crate) ice_agent: Option<crate::ice::IceAgentGuard>,
+}
+
+/// What carries the TLS bytes of a [`UdpTransport`].
+enum Carrier {
+    /// RDP-UDP, run by the transport's driver task (RDPEUDP2 I/O loop).
+    ///
+    /// Closing the shared I/O bridge ends the driver and gives the read pump its end of stream.
+    Udp(AbortOnDrop<Result<(), DriverError>>),
+    /// A byte stream with a driver of its own.
+    ///
+    /// Closing the shared I/O bridge does not reach the stream, so the read pump has no end of stream to wait for.
+    Stream,
 }
 
 impl UdpTransport {
@@ -417,7 +436,9 @@ impl UdpTransport {
 
         // Wait for the pump task (should now get EOF and exit)
         if let Some(pump) = self.pump_handle.take() {
-            if self.driver_handle.is_none() {
+            // Over a stream, the read pump would wait for the peer forever. What it would still read has nowhere to go:
+            // the receiving channel was dropped above, as over RDP-UDP.
+            if matches!(self.carrier, Carrier::Stream) {
                 pump.abort();
             }
             match pump.await {
@@ -439,7 +460,10 @@ impl UdpTransport {
         }
 
         // Abort the driver (it may still be running the select! loop)
-        let Some(driver) = self.driver_handle.as_mut().and_then(AbortOnDrop::take) else {
+        let Carrier::Udp(driver) = &mut self.carrier else {
+            return Ok(());
+        };
+        let Some(driver) = driver.take() else {
             return Ok(());
         };
 
@@ -460,11 +484,12 @@ impl UdpTransport {
         result
     }
 
-    /// Whether the driver task is still running; for a tunnel over a byte stream, whether its read pump is.
+    /// Whether the tunnel can still deliver data: over RDP-UDP, whether the driver task runs; over a byte stream, whose
+    /// driver this transport does not hold, whether the read pump runs.
     pub fn is_alive(&self) -> bool {
-        match &self.driver_handle {
-            Some(driver) => !driver.is_finished(),
-            None => !self.pump_handle.is_finished(),
+        match &self.carrier {
+            Carrier::Udp(driver) => !driver.is_finished(),
+            Carrier::Stream => !self.pump_handle.is_finished(),
         }
     }
 
@@ -478,7 +503,7 @@ impl UdpTransport {
             data_rx,
             data_tx,
             shared: Arc::new(Mutex::new(SharedIo::new())),
-            driver_handle: Some(AbortOnDrop::new(tokio::spawn(async { Ok(()) }))),
+            carrier: Carrier::Udp(AbortOnDrop::new(tokio::spawn(async { Ok(()) }))),
             pump_handle: AbortOnDrop::new(tokio::spawn(async { Ok(()) })),
             write_pump_handle: AbortOnDrop::new(tokio::spawn(async { Ok(()) })),
             #[cfg(feature = "ice")]
@@ -491,14 +516,15 @@ impl From<crate::stream_tunnel::StreamTunnel> for UdpTransport {
     /// Drives a tunnel over a byte stream through the same interface as one over RDP-UDP.
     ///
     /// The stream under the tunnel has its own driver, so the transport has no RDP-UDP driver: it is alive while its
-    /// read pump runs, and [`shutdown`](Self::shutdown) stops the read pump instead of waiting for the stream to end.
+    /// read pump runs, and [`shutdown`](Self::shutdown) stops the read pump instead of waiting for the stream to end
+    /// (see [Lifecycle](Self#lifecycle)).
     fn from(tunnel: crate::stream_tunnel::StreamTunnel) -> Self {
         let (data_rx, data_tx, pump_handle, write_pump_handle) = tunnel.into_parts();
         Self {
             data_rx,
             data_tx,
             shared: Arc::new(Mutex::new(SharedIo::new())),
-            driver_handle: None,
+            carrier: Carrier::Stream,
             pump_handle,
             write_pump_handle,
             #[cfg(feature = "ice")]
@@ -509,11 +535,14 @@ impl From<crate::stream_tunnel::StreamTunnel> for UdpTransport {
 
 impl core::fmt::Debug for UdpTransport {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("UdpTransport")
-            .field(
-                "driver_alive",
-                &self.driver_handle.as_ref().map(|driver| !driver.is_finished()),
-            )
+        let mut debug = f.debug_struct("UdpTransport");
+        match &self.carrier {
+            Carrier::Udp(driver) => debug
+                .field("carrier", &"udp")
+                .field("driver_alive", &!driver.is_finished()),
+            Carrier::Stream => debug.field("carrier", &"stream"),
+        };
+        debug
             .field("pump_alive", &!self.pump_handle.is_finished())
             .field("write_pump_alive", &!self.write_pump_handle.is_finished())
             .finish()
@@ -720,7 +749,7 @@ pub(crate) async fn connect_udp_with_datagram_io<S: DatagramIo>(
         data_rx: incoming_rx,
         data_tx: outgoing_tx,
         shared,
-        driver_handle: Some(driver_handle),
+        carrier: Carrier::Udp(driver_handle),
         pump_handle,
         write_pump_handle,
         #[cfg(feature = "ice")]
@@ -951,7 +980,7 @@ async fn accept_udp_after_initial_datagram<S: DatagramIo>(
         data_rx: incoming_rx,
         data_tx: outgoing_tx,
         shared,
-        driver_handle: Some(driver_handle),
+        carrier: Carrier::Udp(driver_handle),
         pump_handle,
         write_pump_handle,
         #[cfg(feature = "ice")]
@@ -1145,7 +1174,7 @@ mod tests {
             data_rx: incoming_rx,
             data_tx: outgoing_tx,
             shared: Arc::new(Mutex::new(SharedIo::new())),
-            driver_handle: Some(AbortOnDrop::new(tokio::spawn(async {
+            carrier: Carrier::Udp(AbortOnDrop::new(tokio::spawn(async {
                 loop {
                     DRIVER_RUNNING.store(true, Ordering::SeqCst);
                     tokio::time::sleep(Duration::from_millis(1)).await;

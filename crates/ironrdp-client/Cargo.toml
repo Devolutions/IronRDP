@@ -194,7 +194,7 @@ ironrdp-echo = { path = "../ironrdp-echo", version = "0.6" }
 ironrdp-egfx = { path = "../ironrdp-egfx", version = "0.5" } # public
 ironrdp-rdpei = { path = "../ironrdp-rdpei", version = "0.3" } # public
 ironrdp-rdpeudp = { path = "../ironrdp-rdpeudp", version = "0.1", optional = true }
-ironrdp-rdpeudp-tokio = { path = "../ironrdp-rdpeudp-tokio", version = "0.3.0", optional = true }
+ironrdp-rdpeudp-tokio = { path = "../ironrdp-rdpeudp-tokio", version = "0.3.0", optional = true } # public
 ironrdp-tls = { path = "../ironrdp-tls", version = "0.3" } # public
 ironrdp-tokio = { path = "../ironrdp-tokio", version = "0.13.0", features = ["reqwest"] }
 ironrdp-rdcleanpath = { path = "../ironrdp-rdcleanpath", version = "0.3" }
@@ -227,7 +227,7 @@ ironrdp-rdptwain = { path = "../ironrdp-rdptwain", version = "0.1.0", optional =
 ironrdp-rdpsnd-native = { path = "../ironrdp-rdpsnd-native", version = "0.9", optional = true } # public
 ironrdp-cliprdr-native = { path = "../ironrdp-cliprdr-native", version = "0.9", optional = true }
 ironrdp-mstsgu = { path = "../ironrdp-mstsgu", version = "0.1.1", optional = true } # public
-ironrdp-rdpnano = { path = "../ironrdp-rdpnano", version = "0.1.0", optional = true }
+ironrdp-rdpnano = { path = "../ironrdp-rdpnano", version = "0.1.0", optional = true } # public
 ironrdp-rdpnano-tokio = { path = "../ironrdp-rdpnano-tokio", version = "0.1.0", optional = true }
 ironrdp-dvc-pipe-proxy = { path = "../ironrdp-dvc-pipe-proxy", version = "0.7", optional = true }
 ironrdp-rdpeusb-native = { path = "../ironrdp-rdpeusb-native", version = "0.1", optional = true } # public

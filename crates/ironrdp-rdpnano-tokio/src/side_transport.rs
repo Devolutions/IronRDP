@@ -20,20 +20,10 @@ use tokio::time::{Duration, Instant};
 use tracing::debug;
 
 use crate::bridge::BridgeDatagrams;
-use crate::driver::{AbortOnDrop, PendingOutput};
+use crate::driver::{AbortOnDrop, LOCAL_READ, MAX_HELD, PendingOutput, STREAM_BUFFER, sleep_until_opt};
 
 /// Largest link packet read at once.
 const MAX_LINK_PACKET: usize = 65_536;
-
-/// Bytes buffered between the stream and its reader or writer.
-const STREAM_BUFFER: usize = 256 * 1024;
-
-/// Largest amount of stream bytes read from the local side at once.
-const LOCAL_READ: usize = 16 * 1024;
-
-/// Bytes the driver holds in either direction before it stops taking more: written bytes waiting for room in the send
-/// window, and received bytes waiting for the local reader; IronRDP's choice.
-const MAX_HELD: usize = 256 * 1024;
 
 /// How long the driver of a dropped stream may keep sending what is left and the FIN; IronRDP's choice.
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
@@ -303,11 +293,4 @@ fn close_error(reason: SideCloseReason) -> io::Error {
         SideCloseReason::Peer => io::ErrorKind::ConnectionReset,
     };
     io::Error::new(kind, format!("side transport closed: {reason:?}"))
-}
-
-async fn sleep_until_opt(at: Option<Instant>) {
-    match at {
-        Some(at) => tokio::time::sleep_until(at).await,
-        None => core::future::pending().await,
-    }
 }

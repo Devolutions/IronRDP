@@ -222,13 +222,23 @@ fn bridge_acknowledges_a_keepalive_carrying_timing() {
 
 // oracle: reference Windows App 2.0.1747.0 client as recorded in crates/ironrdp-rdpnano/PROTOCOL.md §TCP/UDP bridge (keepalive)
 #[test]
-fn bridge_closes_after_the_keepalive_timeout() {
+fn bridge_keepalive_carries_no_configuration() {
     let (mut client, _) = open_pair();
     client.handle_timeout(0).unwrap();
     let keepalive: KeepAlivePdu = decode(&drain(&mut client, 0)[0].payload).unwrap();
     assert_eq!(keepalive.flags, 0);
+}
 
-    client.handle_timeout(17_000).unwrap();
+// oracle: mutant a bridge that closes before, or not at, the end of its keepalive timeout (the 17-second default is
+// IronRDP's choice, see PROTOCOL.md §TCP/UDP bridge)
+#[test]
+fn bridge_closes_at_the_end_of_its_keepalive_timeout() {
+    let timeout = BridgeConfig::new(BridgeRole::Client, CONNECTION_ID).keepalive_timeout_ms;
+    let (mut client, _) = open_pair();
+
+    client.handle_timeout(timeout - 1).unwrap();
+    assert!(!events(&mut client).contains(&BridgeEvent::Closed(BridgeCloseReason::KeepAliveTimeout)));
+    client.handle_timeout(timeout).unwrap();
     assert!(events(&mut client).contains(&BridgeEvent::Closed(BridgeCloseReason::KeepAliveTimeout)));
 }
 

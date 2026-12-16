@@ -17,8 +17,12 @@ pub mod audio;
 pub mod audio_endpoints;
 #[cfg(all(feature = "gateway", feature = "entra-auth"))]
 pub mod avd;
-#[cfg(feature = "avd-nano")]
+// Its helpers are public only for the shared integration tests.
+#[cfg(all(feature = "avd-nano", feature = "__test"))]
+#[doc(hidden)]
 pub mod avd_nano;
+#[cfg(all(feature = "avd-nano", not(feature = "__test")))]
+mod avd_nano;
 #[cfg(feature = "nano-side")]
 pub mod avd_nano_side;
 #[cfg(feature = "camera")]

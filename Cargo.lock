@@ -3256,11 +3256,13 @@ dependencies = [
  "ironrdp-rdpev",
  "ironrdp-rdpexps",
  "ironrdp-rdpnano",
+ "ironrdp-rdpnano-tokio",
  "ironrdp-rdpsnd",
  "ironrdp-rdptwain",
  "ironrdp-rdsext",
  "ironrdp-svc",
  "ironrdp-w365",
+ "serde_json",
 ]
 
 [[package]]

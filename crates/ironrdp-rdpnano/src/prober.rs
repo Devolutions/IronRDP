@@ -40,7 +40,7 @@ impl Encode for ProberPdu {
         if let Self::Syn { size, .. } = self
             && *size < SYN_MIN_SIZE
         {
-            return Err(invalid_field_err!("size", "SYN is shorter than 3 bytes"));
+            return Err(invalid_field_err!("size", "SYN is shorter than 3 bytes", in: dst));
         }
 
         ensure_size!(in: dst, size: self.size());

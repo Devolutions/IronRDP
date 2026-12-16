@@ -5,6 +5,25 @@ use std::io;
 
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+/// Bytes buffered between the stream and its reader or writer.
+pub(crate) const STREAM_BUFFER: usize = 256 * 1024;
+
+/// Largest amount of stream bytes read from the local side at once.
+pub(crate) const LOCAL_READ: usize = 16 * 1024;
+
+/// Bytes the driver holds in either direction before it stops taking more: written bytes waiting for room in the send
+/// window, and received bytes waiting for the local reader; IronRDP's choice.
+pub(crate) const MAX_HELD: usize = 256 * 1024;
+
+/// Sleeps until `at`, or forever without a deadline.
+pub(crate) async fn sleep_until_opt(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => core::future::pending().await,
+    }
+}
 
 /// Stream bytes received from the peer and not yet taken by the local reader.
 ///

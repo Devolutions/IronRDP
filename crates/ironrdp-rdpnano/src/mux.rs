@@ -76,7 +76,7 @@ impl Encode for MuxControlPdu {
         match self {
             Self::ChannelCreate(create) => {
                 if MAX_CHANNEL_NAME_LENGTH < create.name.len() {
-                    return Err(invalid_field_err!("name", "channel name is longer than 256 bytes"));
+                    return Err(invalid_field_err!("name", "channel name is longer than 256 bytes", in: dst));
                 }
                 dst.write_u32(TYPE_CHANNEL_CREATE);
                 dst.write_u16(cast_length!("name length", create.name.len())?);
@@ -131,7 +131,7 @@ impl<'de> Decode<'de> for MuxControlPdu {
                 }
                 ensure_size!(in: src, size: name_length + 4);
                 let name = String::from_utf8(src.read_slice(name_length).to_vec())
-                    .map_err(|_| invalid_field_err!("name", "channel name is not UTF-8"))?;
+                    .map_err(|_| invalid_field_err!("name", "channel name is not UTF-8", in: src))?;
                 let value = src.read_u32();
                 let data = decode_blob(src)?;
                 ensure_size!(in: src, size: COUNTER_SIZE);

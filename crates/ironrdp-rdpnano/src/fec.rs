@@ -94,11 +94,11 @@ impl FecSymbolHeader {
 impl Encode for FecSymbolHeader {
     fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         self.check()
-            .map_err(|reason| invalid_field_err!("FecSymbolHeader", reason))?;
+            .map_err(|reason| invalid_field_err!("FecSymbolHeader", reason, in: dst))?;
         let symbol = self
             .symbol
             .to_wire()
-            .ok_or_else(|| invalid_field_err!("symbolId", "round or index out of range"))?;
+            .ok_or_else(|| invalid_field_err!("symbolId", "round or index out of range", in: dst))?;
         ensure_size!(in: dst, size: HEADER_SIZE);
         dst.write_u16(self.last_symbol_size);
         dst.write_u16(self.frame_id);

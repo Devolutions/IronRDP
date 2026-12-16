@@ -119,7 +119,7 @@ impl Encode for RtpPacket<'_> {
         if let Some(extension) = &self.extension
             && extension.data.len() % 4 != 0
         {
-            return Err(invalid_field_err!("extension", "length is not a multiple of 4"));
+            return Err(invalid_field_err!("extension", "length is not a multiple of 4", in: dst));
         }
 
         let mut first = RTP_VERSION << 6;
@@ -211,10 +211,10 @@ impl<'de> Decode<'de> for RtpPacket<'de> {
         let rest = src.read_slice(src.len());
         let (payload, padding) = if has_padding {
             let Some(&count) = rest.last() else {
-                return Err(invalid_field_err!("padding", "padding flag set on an empty payload"));
+                return Err(invalid_field_err!("padding", "padding flag set on an empty payload", in: src));
             };
             if count == 0 || rest.len() < usize::from(count) {
-                return Err(invalid_field_err!("padding", "padding count exceeds the payload"));
+                return Err(invalid_field_err!("padding", "padding count exceeds the payload", in: src));
             }
             (&rest[..rest.len() - usize::from(count)], count)
         } else {

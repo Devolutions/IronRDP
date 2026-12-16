@@ -59,10 +59,10 @@ impl SequencerHeader {
 impl Encode for SequencerHeader {
     fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         if FLAGS_LIMIT <= self.flags {
-            return Err(invalid_field_err!("flags", "invalid sequencer flags"));
+            return Err(invalid_field_err!("flags", "invalid sequencer flags", in: dst));
         }
         if SEQUENCE_MASK < self.dependency {
-            return Err(invalid_field_err!("dependency", "dependency exceeds 48 bits"));
+            return Err(invalid_field_err!("dependency", "dependency exceeds 48 bits", in: dst));
         }
         ensure_size!(in: dst, size: HEADER_SIZE);
         let [b0, b1, b2, b3, b4, b5, _, _] = self.dependency.to_le_bytes();

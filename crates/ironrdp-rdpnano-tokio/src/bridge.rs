@@ -28,20 +28,10 @@ use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant};
 use tracing::{debug, trace};
 
-use crate::driver::{AbortOnDrop, PendingOutput};
+use crate::driver::{AbortOnDrop, LOCAL_READ, MAX_HELD, PendingOutput, STREAM_BUFFER, sleep_until_opt};
 
 /// Largest datagram read from the socket.
 const MAX_DATAGRAM: usize = 2048;
-
-/// Bytes buffered between the stream and its reader or writer.
-const STREAM_BUFFER: usize = 256 * 1024;
-
-/// Largest amount of stream bytes read from the local side at once.
-const LOCAL_READ: usize = 16 * 1024;
-
-/// Bytes the driver holds in either direction before it stops taking more: written bytes waiting for room in the send
-/// window, and received bytes waiting for the local reader; IronRDP's choice.
-const MAX_HELD: usize = 256 * 1024;
 
 /// DTLS overhead budgeted per secure payload: record header, explicit nonce and authentication tag.
 #[cfg(feature = "dtls")]
@@ -597,13 +587,6 @@ fn close_error(reason: &BridgeCloseReason) -> io::Error {
         _ => io::ErrorKind::ConnectionAborted,
     };
     io::Error::new(kind, format!("bridge closed: {reason:?}"))
-}
-
-async fn sleep_until_opt(at: Option<Instant>) {
-    match at {
-        Some(at) => tokio::time::sleep_until(at).await,
-        None => core::future::pending().await,
-    }
 }
 
 #[cfg(feature = "dtls")]

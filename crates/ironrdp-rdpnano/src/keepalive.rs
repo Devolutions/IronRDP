@@ -94,10 +94,10 @@ impl Encode for KeepAlivePdu {
         let has_timing = self.flags & FLAG_TIMING != 0;
         let has_mtu = has_timing && self.flags & FLAG_MTU != 0;
         if has_timing != self.timing.is_some() {
-            return Err(invalid_field_err!("timing", "does not match the flags"));
+            return Err(invalid_field_err!("timing", "does not match the flags", in: dst));
         }
         if has_mtu != self.mtu.is_some() {
-            return Err(invalid_field_err!("mtu", "does not match the flags"));
+            return Err(invalid_field_err!("mtu", "does not match the flags", in: dst));
         }
 
         ensure_size!(in: dst, size: self.size());

@@ -232,3 +232,33 @@ fn rdpnano_oracle_accepts_structures_the_wire_frames() {
     ice_info.extend_from_slice(&[0, 0, 0xFF]);
     rdpnano_pdu_round_trip(&ice_info);
 }
+
+// oracle: mutant an ICE oracle that requires the first reading of a session description or candidate to equal the
+// second, which the writers' normalization breaks
+#[test]
+fn rdpnano_ice_oracle_accepts_what_the_writers_normalize() {
+    use ironrdp_fuzzing::oracles::rdpnano_ice_parse;
+
+    // Selector 0: a host candidate whose tunnel transport repeats its transport and that names a relay standard, both of
+    // which the writer leaves out.
+    let mut description = vec![0];
+    description.extend_from_slice(
+        br#"{"Version": 1, "Username": "u", "Password": "p", "Candidates": {"count": 1, "0": {
+            "transportAddress": "192.0.2.1:3390", "baseAddress": "192.0.2.1:3390", "type": 0, "priority": 7,
+            "foundation": 1, "transport": "udp", "tunnelTransport": "udp", "relayStandard": 2}}}"#,
+    );
+    rdpnano_ice_parse(&description);
+
+    // Selector 1: a host candidate with a related address, which the writer leaves out.
+    let mut candidate = vec![1];
+    candidate.extend_from_slice(b"candidate:1 1 udp 7 192.0.2.1 3390 typ host raddr 192.0.2.2 rport 3391");
+    rdpnano_ice_parse(&candidate);
+
+    // Selector 2: a TURN server without credentials, which the parser drops, and a STUN server.
+    let mut servers = vec![2];
+    servers.extend_from_slice(
+        br#"{"turnServers": [{"url": {"host": "turn.example", "port": 3478}}],
+            "stunServers": [{"url": {"host": "2001:db8::1", "port": 3478}}]}"#,
+    );
+    rdpnano_ice_parse(&servers);
+}

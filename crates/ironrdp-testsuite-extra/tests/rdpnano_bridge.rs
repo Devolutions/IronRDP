@@ -250,7 +250,7 @@ impl RdpServerDisplay for StillDisplay {
     }
 }
 
-// oracle: property round-trip (an RDP connection sequence completes over the bridge)
+// oracle: mutant a bridge driver that loses bytes of the stream, which an RDP connection sequence over it detects
 #[tokio::test]
 async fn rdp_connection_runs_over_the_bridge() {
     let _ = tracing_subscriber::fmt()
@@ -386,7 +386,7 @@ async fn client_connects(config: ironrdp_client::config::Config) {
     client_task.abort();
 }
 
-// oracle: property round-trip (the client runs its whole connection over the bridge when the property names one)
+// oracle: mutant a client that ignores the bridge its configuration names and connects over TCP
 #[tokio::test]
 async fn client_carries_the_rdp_connection_over_the_bridge() {
     let local = tokio::task::LocalSet::new();
@@ -417,7 +417,7 @@ async fn client_carries_the_rdp_connection_over_the_bridge() {
         .expect("test timed out");
 }
 
-// oracle: property round-trip (a bridge that does not answer leaves the client on its TCP connection)
+// oracle: mutant a client that fails, instead of going on over TCP, when the bridge does not answer
 #[tokio::test]
 async fn client_falls_back_to_tcp_when_the_bridge_does_not_answer() {
     let local = tokio::task::LocalSet::new();

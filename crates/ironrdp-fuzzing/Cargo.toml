@@ -44,6 +44,8 @@ ironrdp-rdpexps.path = "../ironrdp-rdpexps"
 ironrdp-rdsext.path = "../ironrdp-rdsext"
 ironrdp-rdpev.path = "../ironrdp-rdpev"
 ironrdp-rdpnano.path = "../ironrdp-rdpnano"
+ironrdp-rdpnano-tokio.path = "../ironrdp-rdpnano-tokio"
+serde_json = "1"
 
 [lints]
 workspace = true
