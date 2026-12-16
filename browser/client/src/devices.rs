@@ -10,8 +10,8 @@ use ironrdp_client::rdp::{LocationQueueError, RdpInputEvent, RdpInputSender};
 use ironrdp_cliprdr::backend::{ClipboardMessage, ClipboardMessageProxy, CliprdrBackendFactory};
 use ironrdp_cliprdr_native::WinClipboard;
 use ironrdp_rdpdr_native::{
-    LogicalDriveChange, LogicalDriveSelection, LogicalDriveWatcher, WindowsPrinterRedirection,
-    WindowsPrinterSelection, WindowsRdpdrBackendFactory,
+    FIRST_NAMED_DRIVE_DEVICE_ID, LogicalDriveChange, LogicalDriveSelection, LogicalDriveWatcher, RedirectedDrive,
+    WindowsPrinterRedirection, WindowsPrinterSelection, WindowsRdpdrBackendFactory,
 };
 use tokio::sync::mpsc::error::TrySendError;
 
@@ -61,15 +61,19 @@ pub fn clipboard() -> anyhow::Result<Clipboard> {
     Ok(Clipboard { factory, session })
 }
 
-/// Every local drive, including drives connected during the session, and every printer.
+/// The drive name the browser server opens save choosers on.
+const DOWNLOADS_DRIVE: &str = "Downloads";
+
+/// Every local drive, including drives connected during the session, the user's Downloads folder, and every printer.
 ///
 /// The browser server lists the drives in its file panel for page uploads, saves and downloads, and prints on the
-/// printers through Easy Print. The returned watcher announces drives connected later until it is dropped.
+/// printers through Easy Print. The Downloads folder is its own drive, which the server's save choosers start in.
+/// The returned watcher announces drives connected later until it is dropped.
 pub fn drives_and_printers(
     input: &RdpInputSender,
 ) -> anyhow::Result<(WindowsRdpdrBackendFactory, Option<LogicalDriveWatcher>)> {
     let selection = LogicalDriveSelection::from_letters(true, []);
-    let factory = WindowsRdpdrBackendFactory::from_drives(Vec::new())
+    let factory = WindowsRdpdrBackendFactory::from_drives(downloads_drive().into_iter().collect())
         .context("empty drive configuration")?
         .with_logical_drives(selection.clone())
         .context("drive letters conflict")?
@@ -94,6 +98,16 @@ pub fn drives_and_printers(
     Ok((factory, watcher))
 }
 
+/// The user's Downloads folder as a drive, if it has one.
+fn downloads_drive() -> Option<RedirectedDrive> {
+    let folder = dirs::download_dir()?;
+    RedirectedDrive::new(FIRST_NAMED_DRIVE_DEVICE_ID, DOWNLOADS_DRIVE, &folder, false)
+        .inspect_err(|error| {
+            tracing::warn!(%error, folder = %folder.display(), "Saves will not start in the Downloads folder");
+        })
+        .ok()
+}
+
 /// The keyboard layout ID (KLID) of the calling thread's active layout, such as `0x00000409` for US English, which
 /// the server types keys with.
 pub fn keyboard_layout() -> Option<u32> {
@@ -112,13 +126,11 @@ const LOCATION_PERIOD: Duration = Duration::from_secs(60);
 /// Windows decides whether desktop apps may read the location (Settings > Privacy & security > Location); when it
 /// refuses, the session gets none.
 pub fn share_location(input: RdpInputSender, ended: Arc<AtomicBool>) {
-    let spawned = std::thread::Builder::new()
-        .name("location".to_owned())
-        .spawn(move || {
-            if let Err(error) = run_location(&input, &ended) {
-                tracing::warn!(%error, "Location is not shared with the browser");
-            }
-        });
+    let spawned = std::thread::Builder::new().name("location".to_owned()).spawn(move || {
+        if let Err(error) = run_location(&input, &ended) {
+            tracing::warn!(%error, "Location is not shared with the browser");
+        }
+    });
     if let Err(error) = spawned {
         tracing::warn!(%error, "Failed to start sharing the location");
     }
@@ -153,7 +165,12 @@ fn run_location(input: &RdpInputSender, ended: &AtomicBool) -> anyhow::Result<()
 }
 
 fn position(locator: &windows::Devices::Geolocation::Geolocator) -> windows::core::Result<(f64, f64, i32)> {
-    let position = locator.GetGeopositionAsync()?.join()?.Coordinate()?.Point()?.Position()?;
+    let position = locator
+        .GetGeopositionAsync()?
+        .join()?
+        .Coordinate()?
+        .Point()?
+        .Position()?;
     #[expect(clippy::cast_possible_truncation, reason = "altitudes in metres fit an i32")]
     let altitude = position.Altitude.round() as i32;
     Ok((position.Latitude, position.Longitude, altitude))

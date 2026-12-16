@@ -44,7 +44,7 @@ The client offers the server everything the browser uses, as mstsc does with its
 | Clipboard | Copy and paste of text, HTML, images and files in both directions |
 | Speakers and microphone | Page sound plays locally; the microphone feeds pages allowed to use it |
 | Cameras | Every camera, for pages allowed to use it |
-| Drives | Every drive, including drives connected later, in the file panel for page uploads, saves and downloads |
+| Drives | Every drive, including drives connected later, and the Downloads folder as its own drive, in the file panel for page uploads, saves and downloads; saves start in the Downloads folder |
 | Printers | Every printer, through Easy Print, for Ctrl+P |
 | Passkeys and security keys | Web Authentication goes to Windows Hello and the local authenticators |
 | Location | The location from Windows location services, for pages allowed to read it |
