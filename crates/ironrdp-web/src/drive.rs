@@ -55,7 +55,7 @@ use ironrdp::rdpdr::pdu::efs::{
 };
 use ironrdp_pdu::{PduResult, encode_err};
 use ironrdp_svc::SvcMessage;
-use tracing::{debug, warn};
+use tracing::{debug, trace, warn};
 use wasm_bindgen::prelude::*;
 
 use crate::session::RdpInputEvent;
@@ -873,7 +873,7 @@ impl WasmDriveBackend {
     fn defer(&mut self, io: &DeviceIoRequest, op: DriveOp, pending: Pending) -> PduResult<Vec<SvcMessage>> {
         // The server sends IRPs for a released drive until its removal or rejection reaches it, and waits for each answer.
         if !self.has_drive(io.device_id) {
-            debug!(device_id = io.device_id, "IRP for a drive no longer served");
+            trace!(device_id = io.device_id, "IRP for a drive no longer served");
             return fail(pending, NtStatus::CANCELLED);
         }
         if self.pending.len() >= MAX_PENDING {

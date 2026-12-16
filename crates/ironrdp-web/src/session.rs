@@ -783,6 +783,9 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             }
             None => Vec::new(),
         };
+        // UNTESTED: no test runs `connect`. A `drives` list without a callback must fail the connection, since
+        // nothing would answer the server's requests for its drives (INTENT.md §drive-callback).
+        // When changing this, connect with `drives` and no callback.
         if !drive_specs.is_empty() && drive_request_callback.is_none() {
             return Err(IronError::from(anyhow::anyhow!(
                 "drive redirection requires a drive_request_callback"
@@ -1100,6 +1103,9 @@ pub(crate) struct Session {
 impl Session {
     /// Drives can be added and removed only when a `drive_request_callback` turned drive redirection on at connect.
     /// The capability is negotiated before the session starts.
+    // UNTESTED: no test builds a `Session`. Without a callback `addDrive` and `removeDrive` must fail, since
+    // nothing would answer the server's requests for a drive (INTENT.md §drive-callback).
+    // When changing this, invoke both on a session connected without the callback.
     fn drive_redirection(&self) -> Result<(), IronError> {
         if self.drive_request_callback.is_some() {
             Ok(())
@@ -1461,7 +1467,13 @@ impl iron_remote_desktop::Session for Session {
                     let (action, payload) = frame.context("read frame")?;
                     trace!(?action, frame_length = payload.len(), "Frame received");
 
-                    active_stage.process(&mut image, action, &payload, framed.last_read_at())?
+                    let mut outputs = active_stage.process(&mut image, action, &payload, framed.last_read_at())?;
+                    // UNTESTED: a channel reset frees a withdrawn drive whose removal waited for its cancellations,
+                    // and the drive must leave the channel before the next frame, or the restarted channel announces
+                    // it again (INTENT.md §removal).
+                    // Tests run this step after the reset; when changing this loop, keep it after every frame.
+                    outputs.extend(on_rdpdr(&mut active_stage, remove_departed_drives)?);
+                    outputs
                 }
                 input_events = input_events.next() => {
                     let event = input_events.context("read next input events")?;
@@ -1675,8 +1687,7 @@ impl iron_remote_desktop::Session for Session {
                                     warn!(?error, "Drive request callback failed");
                                 }
                             }
-                            // A request follows the channel's own work, such as a reset that dropped every queued completion.
-                            on_rdpdr(&mut active_stage, remove_departed_drives)?
+                            Vec::new()
                         }
                         RdpInputEvent::DriveReply(reply) => {
                             on_rdpdr(&mut active_stage, |rdpdr| complete_drive_reply(rdpdr, reply))?
@@ -3828,7 +3839,7 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn drives_with_a_shared_device_id_or_an_empty_name_are_rejected() {
-        // oracle: spec MS-RDPEFS 2.2.1.3 device IDs are unique per RDPDR channel.
+        // oracle: spec MS-RDPEFS §2.2.1.3 device IDs are unique per RDPDR channel.
         let drive = |device_id, name: &str| DriveSpec {
             device_id,
             name: name.to_owned(),
@@ -4105,6 +4116,7 @@ mod tests {
         assert!(change_drive(rdpdr, DriveChange::Add(notes())).is_empty());
         let removed = answer_announce(rdpdr, 1000, NtStatus::SUCCESS);
         assert_eq!(device_lists(&removed), [DeviceList::Remove(vec![1000])]);
+        // oracle: intent crates/ironrdp-web/INTENT.md §announcement-answers
         assert_eq!(
             announcements(&mut rx),
             [(1000, false, u32::from(NtStatus::UNSUCCESSFUL)), (1000, true, 0)],
@@ -4167,7 +4179,7 @@ mod tests {
                 kind: VersionAndIdPduKind::ServerAnnounceRequest,
             }),
         );
-        // The reset reaches the session as a drive request, after which the removal no longer waits.
+        // The session runs this after every frame, so the reset's frame frees the removal before the handshake goes on.
         assert!(
             remove_departed_drives(rdpdr).is_empty(),
             "nothing to tell a restarted channel"
@@ -4501,7 +4513,7 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn rdpdr_device_id_accepts_only_non_zero_u32_integers() {
-        // oracle: spec MS-RDPEFS 2.2.1.3 DeviceId is a 32-bit unsigned integer; 0 is never assigned.
+        // oracle: spec MS-RDPEFS §2.2.1.3 DeviceId is a 32-bit unsigned integer; 0 is never assigned.
         assert_eq!(rdpdr_device_id(1.0, "printer").unwrap(), 1);
         assert_eq!(rdpdr_device_id(f64::from(u32::MAX), "drive").unwrap(), u32::MAX);
         for invalid in [0.0, -1.0, 2.5, f64::from(u32::MAX) + 1.0, f64::NAN, f64::INFINITY] {
