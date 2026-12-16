@@ -298,6 +298,8 @@ The audio element's `SET_ATTRIBUTE` names the attribute in an `AttributeNameValu
 4. Once every stream reported, the client initializes its local renderer and sends `RPC_R_INITIALIZE_CALLBACK` with the result in `boolean_value`.
 
 *IronRDP:* the local demuxer handle is the remote one.
+No message removes a source or a renderer, so the processor keeps at most 64 sources and 8 renderers per source.
+Past either limit, it forgets the source or the source's renderer created longest ago, and tells the handler which renderers it forgot.
 
 The client ignores `RPC_ACQUIRE_CDM` and `RPC_R_SETCDM`.
 

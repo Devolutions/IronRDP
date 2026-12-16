@@ -12,7 +12,9 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
-use ironrdp_mmr::client::{ClientRequest, MmrHandler, Outbox, RendererId, StreamKind, read_batch_size};
+use ironrdp_mmr::client::{
+    ClientRequest, MAX_RENDERERS_PER_SOURCE, MAX_SOURCES, MmrHandler, Outbox, RendererId, StreamKind, read_batch_size,
+};
 use ironrdp_mmr::msg::{Capabilities, LayerGroupParameters, SinkInitParams};
 use ironrdp_mmr::remoting::{
     AudioCodec as MmrAudioCodec, AudioDecoderConfig, BufferingState, DemuxerStreamReadUntilCallback, MediaFrame,
@@ -30,6 +32,11 @@ use crate::picture::{Placement, Rect};
 
 /// Plugin version Windows App reports; the server may require a minimum version.
 pub const CLIENT_VERSION: &str = "1.0.2610.26004";
+
+/// Most layer groups, and most renderer mappings, the handler keeps: one for each renderer the processor keeps.
+///
+/// The server picks their ids, so past this a new one is ignored until the server removes one.
+pub const MAX_PLACEMENTS: usize = MAX_SOURCES * MAX_RENDERERS_PER_SOURCE;
 
 /// How often the playback position is reported while playing.
 const TIME_UPDATE_INTERVAL: Duration = Duration::from_millis(250);
@@ -449,15 +456,25 @@ impl MmrHandler for MmrMediaHandler {
     fn renderer_mapping(&mut self, source_id: Option<u32>, renderer_id: u32, mapping_id: Option<i64>) {
         let mut state = lock(&self.state);
         let handle = i32::from_ne_bytes(renderer_id.to_ne_bytes());
+        let full = MAX_PLACEMENTS <= state.mappings.len() + state.unscoped_mappings.len();
         // Renderer handles are scoped by source, so two sources can map the same handle to different layer groups.
         match (source_id, mapping_id) {
             (Some(source_id), Some(mapping)) => {
-                state.mappings.insert(RendererId { source_id, handle }, mapping);
+                let renderer = RendererId { source_id, handle };
+                if full && !state.mappings.contains_key(&renderer) {
+                    warn!(?renderer, mapping, "Ignoring a renderer mapping past the limit");
+                    return;
+                }
+                state.mappings.insert(renderer, mapping);
             }
             (Some(source_id), None) => {
                 state.mappings.remove(&RendererId { source_id, handle });
             }
             (None, Some(mapping)) => {
+                if full && !state.unscoped_mappings.contains_key(&handle) {
+                    warn!(handle, mapping, "Ignoring a renderer mapping past the limit");
+                    return;
+                }
                 state.unscoped_mappings.insert(handle, mapping);
             }
             (None, None) => {
@@ -484,6 +501,10 @@ impl MmrHandler for MmrMediaHandler {
             bottom: top.saturating_add(rect.height.unwrap_or(0)),
         };
         let mut state = lock(&self.state);
+        if MAX_PLACEMENTS <= state.layer_groups.len() && !state.layer_groups.contains_key(&mapping) {
+            warn!(mapping, "Ignoring a layer group past the limit");
+            return;
+        }
         state.layer_groups.insert(mapping, window);
         state.apply_placements();
     }
@@ -501,6 +522,13 @@ impl MmrHandler for MmrMediaHandler {
         let mut state = lock(&self.state);
         state.engine.open(renderer);
         state.renderers.insert(renderer, RendererState::default());
+    }
+
+    fn renderer_released(&mut self, renderer: RendererId) {
+        let mut state = lock(&self.state);
+        state.engine.close(renderer);
+        state.renderers.remove(&renderer);
+        state.mappings.remove(&renderer);
     }
 
     fn initialize_renderer(

@@ -26,6 +26,7 @@ use ironrdp_rdpev_native::engine::{
     MAX_QUEUED_PACKET_BYTES, MEDIATYPE_AUDIO, MEDIATYPE_VIDEO, MediaEngine, Packet, PcmBlock, SampleAck, TrackFormat,
     TrackKind, VideoCodec, VideoFormat,
 };
+use ironrdp_rdpev_native::mmr::MAX_PLACEMENTS;
 use ironrdp_rdpev_native::picture::{Picture, PixelLayout, Placement, RawPicture, Rect, compose};
 use ironrdp_rdpev_native::tsmf::tsmf_handler;
 use proptest::prelude::*;
@@ -1350,6 +1351,102 @@ fn a_mapping_without_a_source_places_the_renderer_with_that_handle() {
     let poll = player.poll(Instant::now(), 10, 10);
 
     assert_eq!(placed(&poll.updates), [(4, RED.to_vec())]);
+}
+
+// oracle: mutant a layer group past MAX_PLACEMENTS kept, or an existing layer group no longer moved once the limit is reached
+#[test]
+fn a_new_layer_group_past_the_limit_is_ignored() {
+    let ignored = RendererId {
+        source_id: 7,
+        handle: 5,
+    };
+    let moved = RendererId {
+        source_id: 8,
+        handle: 5,
+    };
+    let (mut handler, player) = mmr_video_renderers(&[(ignored, RED), (moved, GREEN)]);
+    handler.renderer_mapping(Some(7), 5, Some(-1));
+    handler.renderer_mapping(Some(8), 5, Some(0));
+    for mapping in 0..MAX_PLACEMENTS {
+        handler.configure_layer_group(None, Some(i64::try_from(mapping).unwrap()), &layer_group(8, 8, 2, 2));
+    }
+
+    handler.configure_layer_group(None, Some(-1), &layer_group(0, 0, 2, 2));
+    handler.configure_layer_group(None, Some(0), &layer_group(4, 0, 2, 2));
+    let poll = player.poll(Instant::now(), 10, 10);
+
+    assert_eq!(placed(&poll.updates), [(4, GREEN.to_vec())]);
+}
+
+// oracle: mutant a renderer mapping, with or without a source, past MAX_PLACEMENTS kept, or an existing mapping no longer changed once the limit is reached
+#[test]
+fn a_new_renderer_mapping_past_the_limit_is_ignored() {
+    let ignored = RendererId {
+        source_id: 7,
+        handle: 5,
+    };
+    let remapped = RendererId {
+        source_id: 8,
+        handle: 5,
+    };
+    let (mut handler, player) = mmr_video_renderers(&[(ignored, RED), (remapped, GREEN)]);
+    handler.renderer_mapping(Some(8), 5, Some(1));
+    for handle in 1..MAX_PLACEMENTS {
+        handler.renderer_mapping(Some(9), u32::try_from(handle).unwrap(), Some(1));
+    }
+
+    handler.renderer_mapping(Some(7), 5, Some(2));
+    handler.renderer_mapping(None, 5, Some(2));
+    handler.renderer_mapping(Some(8), 5, Some(2));
+    handler.configure_layer_group(None, Some(2), &layer_group(4, 0, 2, 2));
+    let poll = player.poll(Instant::now(), 10, 10);
+
+    assert_eq!(placed(&poll.updates), [(4, GREEN.to_vec())]);
+}
+
+// oracle: mutant a released renderer kept playing, polled for, or placed by its mapping once the server reuses its handle
+#[test]
+fn a_released_renderer_plays_nothing_and_loses_its_mapping() {
+    let renderer = RendererId {
+        source_id: 7,
+        handle: 5,
+    };
+    let (mut handler, player) = mmr_video_renderers(&[(renderer, RED)]);
+    handler.renderer_mapping(Some(7), 5, Some(100));
+    handler.configure_layer_group(Some(7), Some(100), &layer_group(0, 0, 2, 2));
+    // The read completed, so a renderer still polled would ask for the next frames.
+    let mut out = Outbox::default();
+    handler.read_until_callback(
+        renderer,
+        StreamKind::Video,
+        &DemuxerStreamReadUntilCallback {
+            status: Some(ReadUntilStatus::OK),
+            ..DemuxerStreamReadUntilCallback::default()
+        },
+        &mut out,
+    );
+
+    handler.renderer_released(renderer);
+    let poll = player.poll(Instant::now(), 10, 10);
+
+    assert_eq!(placed(&poll.updates), []);
+    assert_eq!(poll.requests, []);
+
+    handler.renderer_created(renderer);
+    assert!(handler.initialize_renderer(renderer, None, Some(&h264_config()), &mut out));
+    let frame = MediaFrame {
+        version: 0,
+        buffer: DecoderBuffer {
+            timestamp_usec: Some(0),
+            is_key_frame: Some(true),
+            ..DecoderBuffer::default()
+        },
+        data: GREEN.to_vec(),
+    };
+    handler.media_frame(renderer, StreamKind::Video, frame, &mut out);
+    let poll = player.poll(Instant::now(), 10, 10);
+
+    assert_eq!(placed(&poll.updates), []);
 }
 
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Playback (on a failure, the client reports an error)

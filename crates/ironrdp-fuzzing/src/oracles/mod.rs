@@ -967,21 +967,39 @@ fn dvc_server_process(input: &[u8]) {
 /// The input is a sequence of writes, each a 16-bit little-endian length then that many bytes, so messages split
 /// across writes reach the framing decoder.
 /// The handler accepts every renderer and answers each frame with a request, so the replies are encoded too.
+/// It checks that the processor keeps no more renderers than its limits allow, and releases only renderers it kept.
 pub fn mmr_channel_process(input: &[u8]) {
+    use std::collections::BTreeSet;
+
     use ironrdp_dvc::DvcProcessor as _;
-    use ironrdp_mmr::client::{ClientRequest, MmrClient, MmrHandler, Outbox, RendererId, StreamKind};
+    use ironrdp_mmr::client::{
+        ClientRequest, MAX_RENDERERS_PER_SOURCE, MAX_SOURCES, MmrClient, MmrHandler, Outbox, RendererId, StreamKind,
+    };
     use ironrdp_mmr::msg::{Capabilities, SinkInitParams};
     use ironrdp_mmr::remoting::{AudioDecoderConfig, MediaFrame, VideoDecoderConfig};
     use ironrdp_mmr::webrtc::WebRtcControl;
 
     const CHANNEL_ID: u32 = 1;
 
-    /// Accepts every renderer and asks for more after each frame.
-    struct AcceptingHandler;
+    /// Accepts every renderer and asks for more after each frame, keeping the renderers the processor did not release.
+    struct AcceptingHandler(BTreeSet<RendererId>);
 
     impl MmrHandler for AcceptingHandler {
         fn sink_init(&mut self, _host_version: Option<i64>, _params: Option<&SinkInitParams>) -> Capabilities {
             Capabilities::default()
+        }
+
+        fn renderer_created(&mut self, renderer: RendererId) {
+            self.0.insert(renderer);
+            assert!(self.0.len() <= MAX_SOURCES * MAX_RENDERERS_PER_SOURCE);
+        }
+
+        fn renderer_released(&mut self, renderer: RendererId) {
+            assert!(self.0.remove(&renderer));
+        }
+
+        fn channel_closed(&mut self) {
+            self.0.clear();
         }
 
         fn initialize_renderer(
@@ -1009,7 +1027,7 @@ pub fn mmr_channel_process(input: &[u8]) {
         }
     }
 
-    let mut client = MmrClient::new(Box::new(AcceptingHandler));
+    let mut client = MmrClient::new(Box::new(AcceptingHandler(BTreeSet::new())));
     let _ = client.start(CHANNEL_ID);
     let mut rest = input;
     while let [low, high, tail @ ..] = rest {

@@ -1,7 +1,10 @@
 use std::sync::{Arc, Mutex};
 
 use ironrdp_dvc::DvcProcessor as _;
-use ironrdp_mmr::client::{ClientRequest, MmrClient, MmrHandler, Outbox, RendererId, StreamKind, read_batch_size};
+use ironrdp_mmr::client::{
+    ClientRequest, MAX_RENDERERS_PER_SOURCE, MAX_SOURCES, MmrClient, MmrHandler, Outbox, RendererId, StreamKind,
+    read_batch_size,
+};
 use ironrdp_mmr::msg::{Capabilities, LayerGroupParameters, SinkInitParams};
 use ironrdp_mmr::remoting::{
     AudioDecoderConfig, DemuxerStreamReadUntilCallback, MediaFrame, Rect, VideoCodec, VideoDecoderConfig,
@@ -21,6 +24,7 @@ enum Event {
     SinkInit(Option<i64>, Option<SinkInitParams>),
     SourceCreated(u32),
     RendererCreated(RendererId),
+    RendererReleased(RendererId),
     InitializeRenderer(RendererId, Option<AudioDecoderConfig>, Option<VideoDecoderConfig>),
     Flush(RendererId),
     StartPlayingFrom(RendererId, Option<i64>),
@@ -80,6 +84,10 @@ impl MmrHandler for Recorder {
 
     fn renderer_created(&mut self, renderer: RendererId) {
         self.push(Event::RendererCreated(renderer));
+    }
+
+    fn renderer_released(&mut self, renderer: RendererId) {
+        self.push(Event::RendererReleased(renderer));
     }
 
     fn initialize_renderer(
@@ -982,4 +990,102 @@ fn close_forgets_renderers() {
         }])
         .unwrap();
     assert!(replies.is_empty(), "the renderer is gone after the channel reopens");
+}
+
+/// A `SOURCE_INIT` for `source`.
+fn source_init(source: u8) -> [u8; 8] {
+    [
+        0x08, source, // id
+        0x10, 0x02, // type: MSRDC_RPC
+        0x22, 0x02, // control, 2 bytes
+        0x08, 0x02, //   type: SOURCE_INIT
+    ]
+}
+
+/// An `RPC_ACQUIRE_RENDERER` for renderer `handle` of `source`.
+fn acquire_renderer(source: u8, handle: u8) -> [u8; 12] {
+    [
+        0x08, source, // id
+        0x10, 0x01, // type: CAST_RPC
+        0x1A, 0x06, // rpc, 6 bytes
+        0x08, 0x00, //   handle: 0
+        0x10, 0x01, //   proc: RPC_ACQUIRE_RENDERER
+        0x18, handle, //   integer_value: renderer handle
+    ]
+}
+
+/// Whether the processor still knows renderer `handle` of `source`: it answers an `RPC_R_FLUSHUNTIL` only then.
+fn knows_renderer(client: &mut MmrClient, source: u8, handle: u8) -> bool {
+    let flush = [
+        0x08, source, 0x10, 0x01, 0x1A, 0x05, // source, CAST_RPC, rpc of 5 bytes
+        0x08, handle, 0x10, 0xE9, 0x07, //   handle, RPC_R_FLUSHUNTIL (1001)
+    ];
+    !process(client, &flush).is_empty()
+}
+
+fn released(events: &Arc<Mutex<Vec<Event>>>) -> Vec<RendererId> {
+    take(events)
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::RendererReleased(renderer) => Some(renderer),
+            _ => None,
+        })
+        .collect()
+}
+
+// oracle: mutant a source past MAX_SOURCES kept without releasing one, or releasing a source other than the one created longest ago, or releasing its renderers without telling the handler
+#[test]
+fn a_source_past_the_limit_releases_the_one_created_longest_ago() {
+    let (mut client, events) = started_client();
+    let sources = u8::try_from(MAX_SOURCES).unwrap();
+    // Ids in decreasing order, so that the oldest source is not the one with the lowest id.
+    for source in (2..=sources + 1).rev() {
+        process(&mut client, &source_init(source));
+        process(&mut client, &acquire_renderer(source, 5));
+    }
+    // A source the processor already has is not a new one.
+    process(&mut client, &source_init(2));
+    assert_eq!(released(&events), []);
+
+    process(&mut client, &source_init(1));
+    process(&mut client, &acquire_renderer(1, 5));
+
+    assert_eq!(
+        released(&events),
+        [RendererId {
+            source_id: u32::from(sources + 1),
+            handle: 5
+        }]
+    );
+    assert!(!knows_renderer(&mut client, sources + 1, 5));
+    assert!(knows_renderer(&mut client, sources, 5));
+    assert!(knows_renderer(&mut client, 1, 5));
+}
+
+// oracle: mutant a renderer past MAX_RENDERERS_PER_SOURCE kept without releasing one, or releasing a renderer other than the source's one created longest ago
+#[test]
+fn a_renderer_past_the_limit_releases_the_one_of_its_source_created_longest_ago() {
+    let (mut client, events) = started_client();
+    process(&mut client, &SOURCE_INIT);
+    let renderers = u8::try_from(MAX_RENDERERS_PER_SOURCE).unwrap();
+    // Handles in decreasing order, so that the oldest renderer is not the one with the lowest handle.
+    for handle in (2..=renderers + 1).rev() {
+        process(&mut client, &acquire_renderer(7, handle));
+    }
+    // Acquiring a renderer the source already has replaces it and releases nothing.
+    process(&mut client, &acquire_renderer(7, 2));
+    assert_eq!(released(&events), []);
+
+    process(&mut client, &acquire_renderer(7, 1));
+
+    assert_eq!(
+        released(&events),
+        [RendererId {
+            source_id: 7,
+            handle: i32::from(renderers + 1)
+        }]
+    );
+    assert!(!knows_renderer(&mut client, 7, renderers + 1));
+    assert!(knows_renderer(&mut client, 7, 1));
+    assert!(knows_renderer(&mut client, 7, 2));
 }
