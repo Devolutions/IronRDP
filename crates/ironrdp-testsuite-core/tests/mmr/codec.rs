@@ -457,3 +457,23 @@ proptest! {
         prop_assert_eq!(decode::<MediaFrame>(&bytes).unwrap(), frame);
     }
 }
+
+// oracle: mutant a field of the wrong wire type reported without an offset, or at an offset counted from the start of its nested message
+#[test]
+fn a_field_of_the_wrong_wire_type_is_reported_where_it_starts() {
+    let message = [
+        0x10, 0x02, // type: MSRDC_RPC
+        0x22, 0x05, // control, 5 bytes
+        0x0D, 0x00, 0x00, 0x00, 0x00, //   type, as a fixed32 instead of a varint
+    ];
+
+    let error = decode::<MmrMessage>(&message).expect_err("the control type is not a varint");
+
+    assert!(
+        matches!(
+            error.kind(),
+            ironrdp_core::DecodeErrorKind::InvalidField { offset: Some(4), .. }
+        ),
+        "{error:?}"
+    );
+}

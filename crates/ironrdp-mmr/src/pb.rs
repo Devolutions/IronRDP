@@ -23,9 +23,18 @@ const MAX_GROUP_DEPTH: usize = 32;
 
 const CTX: &str = "protobuf";
 
-/// Value of one field as found on the wire.
+/// Value of one field as found on the wire, with where it was found.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum WireValue<'a> {
+pub(crate) struct WireValue<'a> {
+    /// Offset of the field's tag in the outermost input.
+    field_offset: usize,
+    /// Offset of the field's value in the outermost input.
+    value_offset: usize,
+    value: Wire<'a>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Wire<'a> {
     Varint(u64),
     Fixed64(u64),
     Len(&'a [u8]),
@@ -36,9 +45,9 @@ pub(crate) enum WireValue<'a> {
 
 impl<'a> WireValue<'a> {
     pub(crate) fn as_u64(self, field: &'static str) -> DecodeResult<u64> {
-        match self {
-            Self::Varint(v) => Ok(v),
-            _ => Err(wire_type_err(field)),
+        match self.value {
+            Wire::Varint(v) => Ok(v),
+            _ => Err(self.wire_type_err(field)),
         }
     }
 
@@ -61,23 +70,23 @@ impl<'a> WireValue<'a> {
     }
 
     pub(crate) fn as_f64(self, field: &'static str) -> DecodeResult<f64> {
-        match self {
-            Self::Fixed64(v) => Ok(f64::from_bits(v)),
-            _ => Err(wire_type_err(field)),
+        match self.value {
+            Wire::Fixed64(v) => Ok(f64::from_bits(v)),
+            _ => Err(self.wire_type_err(field)),
         }
     }
 
     pub(crate) fn as_f32(self, field: &'static str) -> DecodeResult<f32> {
-        match self {
-            Self::Fixed32(v) => Ok(f32::from_bits(v)),
-            _ => Err(wire_type_err(field)),
+        match self.value {
+            Wire::Fixed32(v) => Ok(f32::from_bits(v)),
+            _ => Err(self.wire_type_err(field)),
         }
     }
 
     pub(crate) fn as_bytes(self, field: &'static str) -> DecodeResult<&'a [u8]> {
-        match self {
-            Self::Len(v) => Ok(v),
-            _ => Err(wire_type_err(field)),
+        match self.value {
+            Wire::Len(v) => Ok(v),
+            _ => Err(self.wire_type_err(field)),
         }
     }
 
@@ -85,28 +94,28 @@ impl<'a> WireValue<'a> {
         let bytes = self.as_bytes(field)?;
         core::str::from_utf8(bytes)
             .map(String::from)
-            .map_err(|_| invalid_field_err!(CTX, field, "string is not UTF-8"))
+            .map_err(|_| invalid_field_err!(CTX, field, "string is not UTF-8", at: self.value_offset))
     }
 
     pub(crate) fn as_message<M: Message>(self, field: &'static str) -> DecodeResult<M> {
-        M::decode_bytes(self.as_bytes(field)?)
+        M::decode_at(self.as_bytes(field)?, self.value_offset)
     }
 
     pub(crate) fn as_group<M: Message>(self, field: &'static str) -> DecodeResult<M> {
-        match self {
-            Self::Group(v) => M::decode_bytes(v),
-            _ => Err(wire_type_err(field)),
+        match self.value {
+            Wire::Group(v) => M::decode_at(v, self.value_offset),
+            _ => Err(self.wire_type_err(field)),
         }
+    }
+
+    fn wire_type_err(self, field: &'static str) -> ironrdp_core::DecodeError {
+        invalid_field_err!(CTX, field, "unexpected wire type", at: self.field_offset)
     }
 }
 
 /// Low 32 bits of a varint, as protobuf keeps for 32-bit fields.
 fn low_u32(value: u64) -> u32 {
     u32::try_from(value & 0xFFFF_FFFF).unwrap_or(u32::MAX)
-}
-
-fn wire_type_err(field: &'static str) -> ironrdp_core::DecodeError {
-    invalid_field_err!(CTX, field, "unexpected wire type")
 }
 
 /// Reads a varint from the start of `src`, returning it and the number of bytes it took.
@@ -150,16 +159,24 @@ pub(crate) fn varint_len(value: u64) -> usize {
 pub(crate) struct FieldReader<'a> {
     buf: &'a [u8],
     pos: usize,
+    /// Offset of `buf` in the outermost input, which error offsets count from.
+    base: usize,
 }
 
 impl<'a> FieldReader<'a> {
-    pub(crate) fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
+    /// Reads the fields of `buf`, which starts at `base` in the outermost input.
+    pub(crate) fn new(buf: &'a [u8], base: usize) -> Self {
+        Self { buf, pos: 0, base }
+    }
+
+    /// Offset of `pos` in the outermost input.
+    fn at(&self, pos: usize) -> usize {
+        self.base + pos
     }
 
     fn varint(&mut self) -> DecodeResult<u64> {
         let read = read_varint(&self.buf[self.pos..])
-            .map_err(|_| invalid_field_err!(CTX, "varint", "varint longer than 10 bytes", at: self.pos))?;
+            .map_err(|_| invalid_field_err!(CTX, "varint", "varint longer than 10 bytes", at: self.at(self.pos)))?;
         match read {
             Some((value, len)) => {
                 self.pos += len;
@@ -167,7 +184,7 @@ impl<'a> FieldReader<'a> {
             }
             None => {
                 let remaining = self.buf.len() - self.pos;
-                Err(not_enough_bytes_err!(CTX, remaining, remaining + 1, at: self.pos))
+                Err(not_enough_bytes_err!(CTX, remaining, remaining + 1, at: self.at(self.pos)))
             }
         }
     }
@@ -175,7 +192,7 @@ impl<'a> FieldReader<'a> {
     fn take(&mut self, len: usize) -> DecodeResult<&'a [u8]> {
         let remaining = self.buf.len() - self.pos;
         if remaining < len {
-            return Err(not_enough_bytes_err!(CTX, remaining, len, at: self.pos));
+            return Err(not_enough_bytes_err!(CTX, remaining, len, at: self.at(self.pos)));
         }
         let slice = &self.buf[self.pos..self.pos + len];
         self.pos += len;
@@ -187,39 +204,49 @@ impl<'a> FieldReader<'a> {
         if self.pos == self.buf.len() {
             return Ok(None);
         }
+        let field_offset = self.at(self.pos);
         let (number, wire_type) = self.tag()?;
+        let mut value_offset = self.at(self.pos);
         let value = match wire_type {
-            WIRE_VARINT => WireValue::Varint(self.varint()?),
+            WIRE_VARINT => Wire::Varint(self.varint()?),
             WIRE_FIXED64 => {
                 let bytes = self.take(8)?;
                 let mut raw = [0u8; 8];
                 raw.copy_from_slice(bytes);
-                WireValue::Fixed64(u64::from_le_bytes(raw))
+                Wire::Fixed64(u64::from_le_bytes(raw))
             }
             WIRE_LEN => {
                 let len = usize::try_from(self.varint()?).unwrap_or(usize::MAX);
-                WireValue::Len(self.take(len)?)
+                value_offset = self.at(self.pos);
+                Wire::Len(self.take(len)?)
             }
-            WIRE_START_GROUP => WireValue::Group(self.group_body(number, 0)?),
+            WIRE_START_GROUP => Wire::Group(self.group_body(number, 0)?),
             WIRE_FIXED32 => {
                 let bytes = self.take(4)?;
                 let mut raw = [0u8; 4];
                 raw.copy_from_slice(bytes);
-                WireValue::Fixed32(u32::from_le_bytes(raw))
+                Wire::Fixed32(u32::from_le_bytes(raw))
             }
-            _ => return Err(invalid_field_err!(CTX, "tag", "unexpected wire type", at: self.pos)),
+            _ => return Err(invalid_field_err!(CTX, "tag", "unexpected wire type", at: field_offset)),
         };
-        Ok(Some((number, value)))
+        Ok(Some((
+            number,
+            WireValue {
+                field_offset,
+                value_offset,
+                value,
+            },
+        )))
     }
 
     fn tag(&mut self) -> DecodeResult<(u32, u8)> {
         let start = self.pos;
         let tag = self.varint()?;
         let wire_type = u8::try_from(tag & 7).unwrap_or(0);
-        let number =
-            u32::try_from(tag >> 3).map_err(|_| invalid_field_err!(CTX, "tag", "field number too large", at: start))?;
+        let number = u32::try_from(tag >> 3)
+            .map_err(|_| invalid_field_err!(CTX, "tag", "field number too large", at: self.at(start)))?;
         if number == 0 {
-            return Err(invalid_field_err!(CTX, "tag", "field number 0", at: start));
+            return Err(invalid_field_err!(CTX, "tag", "field number 0", at: self.at(start)));
         }
         Ok((number, wire_type))
     }
@@ -227,19 +254,19 @@ impl<'a> FieldReader<'a> {
     /// Consumes a group's fields up to its end-group tag and returns them, without the end tag.
     fn group_body(&mut self, number: u32, depth: usize) -> DecodeResult<&'a [u8]> {
         if MAX_GROUP_DEPTH <= depth {
-            return Err(invalid_field_err!(CTX, "group", "groups nested too deep", at: self.pos));
+            return Err(invalid_field_err!(CTX, "group", "groups nested too deep", at: self.at(self.pos)));
         }
         let start = self.pos;
         loop {
             let field_start = self.pos;
             if field_start == self.buf.len() {
-                return Err(invalid_field_err!(CTX, "group", "group has no end tag", at: field_start));
+                return Err(invalid_field_err!(CTX, "group", "group has no end tag", at: self.at(field_start)));
             }
             let (inner, wire_type) = self.tag()?;
             match wire_type {
                 WIRE_END_GROUP if inner == number => return Ok(&self.buf[start..field_start]),
                 WIRE_END_GROUP => {
-                    return Err(invalid_field_err!(CTX, "group", "mismatched end-group tag", at: field_start));
+                    return Err(invalid_field_err!(CTX, "group", "mismatched end-group tag", at: self.at(field_start)));
                 }
                 WIRE_VARINT => {
                     self.varint()?;
@@ -257,7 +284,7 @@ impl<'a> FieldReader<'a> {
                 WIRE_FIXED32 => {
                     self.take(4)?;
                 }
-                _ => return Err(invalid_field_err!(CTX, "tag", "unexpected wire type", at: field_start)),
+                _ => return Err(invalid_field_err!(CTX, "tag", "unexpected wire type", at: self.at(field_start))),
             }
         }
     }
@@ -383,8 +410,13 @@ pub(crate) trait Message: Default {
     }
 
     fn decode_bytes(bytes: &[u8]) -> DecodeResult<Self> {
+        Self::decode_at(bytes, 0)
+    }
+
+    /// Decodes a message that starts at `base` in the outermost input, which error offsets count from.
+    fn decode_at(bytes: &[u8], base: usize) -> DecodeResult<Self> {
         let mut message = Self::default();
-        let mut reader = FieldReader::new(bytes);
+        let mut reader = FieldReader::new(bytes, base);
         while let Some((number, value)) = reader.next_field()? {
             message.read_field(number, value)?;
         }
@@ -415,7 +447,8 @@ macro_rules! impl_message_codec {
 
         impl<'de> ironrdp_core::Decode<'de> for $ty {
             fn decode(src: &mut ironrdp_core::ReadCursor<'de>) -> ironrdp_core::DecodeResult<Self> {
-                <Self as $crate::pb::Message>::decode_bytes(src.read_remaining())
+                let base = src.pos();
+                <Self as $crate::pb::Message>::decode_at(src.read_remaining(), base)
             }
         }
     };

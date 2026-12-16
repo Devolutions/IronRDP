@@ -781,7 +781,8 @@ impl<'de> ironrdp_core::Decode<'de> for MediaFrame {
         let version = src.read_u8();
         let message_size = usize::from(src.read_u16_be());
         ensure_size!(ctx: Self::NAME, in: src, size: message_size + 4 /* frame_data_size */);
-        let buffer = DecoderBuffer::decode_bytes(src.read_slice(message_size))?;
+        let base = src.pos();
+        let buffer = DecoderBuffer::decode_at(src.read_slice(message_size), base)?;
         let data_size = usize::try_from(src.read_u32_be())
             .map_err(|_| invalid_field_err!(Self::NAME, "frame_data_size", "too large", in: src))?;
         ensure_size!(ctx: Self::NAME, in: src, size: data_size);
