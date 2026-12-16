@@ -1490,6 +1490,68 @@ fn a_mapping_without_a_source_ends_with_the_last_renderer_of_its_handle() {
     assert_eq!(placed(&poll.updates), []);
 }
 
+// oracle: regression a renderer acquired again under the handle of a playing renderer kept the old renderer's running clock, so it reported playback positions before it started
+#[test]
+fn a_renderer_acquired_in_place_of_a_playing_one_reports_nothing_before_it_starts() {
+    let renderer = RendererId {
+        source_id: 7,
+        handle: 5,
+    };
+    let (mut handler, player) = mmr_video_renderers(&[(renderer, RED)]);
+    let mut out = Outbox::default();
+    handler.set_playback_rate(renderer, 1.0, &mut out);
+    handler.start_playing_from(renderer, None, &mut out);
+
+    handler.renderer_created(renderer);
+    let poll = player.poll(Instant::now(), 10, 10);
+
+    assert_eq!(poll.requests, []);
+}
+
+// oracle: regression an initialization without audio left the audio stream of the renderer's previous initialization playing
+#[test]
+fn an_initialization_without_audio_stops_the_previous_audio() {
+    let renderer = RendererId {
+        source_id: 7,
+        handle: 5,
+    };
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&heard);
+    let engine = MediaEngine::new(Arc::new(H264Backend))
+        .with_audio(Arc::new(move || -> Box<dyn AudioOutput> {
+            Box::new(RecordingOutput(Arc::clone(&recorded)))
+        }))
+        .with_inline_decoding();
+    let (mut handler, player) =
+        ironrdp_rdpev_native::mmr::mmr_handler(engine, ("IronRDP".to_owned(), "1.0".to_owned()));
+    let mut out = Outbox::default();
+    let pcm = AudioDecoderConfig {
+        codec: Some(MmrAudioCodec::PCM),
+        sample_format: Some(2),
+        channel_layout: Some(2),
+        samples_per_second: Some(48_000),
+        ..AudioDecoderConfig::default()
+    };
+    handler.renderer_created(renderer);
+    assert!(handler.initialize_renderer(renderer, Some(&pcm), Some(&h264_config()), &mut out));
+    let frame = MediaFrame {
+        version: 0,
+        buffer: DecoderBuffer {
+            timestamp_usec: Some(0),
+            ..DecoderBuffer::default()
+        },
+        data: vec![0x01, 0x00],
+    };
+    handler.media_frame(renderer, StreamKind::Audio, frame, &mut out);
+
+    assert!(handler.initialize_renderer(renderer, None, Some(&h264_config()), &mut out));
+    handler.set_playback_rate(renderer, 1.0, &mut out);
+    handler.start_playing_from(renderer, Some(0), &mut out);
+    player.poll(Instant::now(), 10, 10);
+
+    assert_eq!(*heard.lock().unwrap(), []);
+}
+
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Playback (on a failure, the client reports an error)
 #[test]
 fn a_failed_read_is_reported_as_a_playback_error() {

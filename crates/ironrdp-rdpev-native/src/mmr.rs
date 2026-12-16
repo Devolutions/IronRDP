@@ -115,7 +115,10 @@ impl MmrPlayer {
                     },
                 }),
                 EngineEvent::StreamEnded { key, stream } => {
-                    if let Some(renderer) = state.renderers.get_mut(&key) {
+                    // A stream that gets more frames after its end ends again, and is still counted once.
+                    if let Some(renderer) = state.renderers.get_mut(&key)
+                        && !renderer.ended_streams.contains(&stream)
+                    {
                         renderer.ended_streams.push(stream);
                     }
                 }
@@ -520,6 +523,8 @@ impl MmrHandler for MmrMediaHandler {
 
     fn renderer_created(&mut self, renderer: RendererId) {
         let mut state = lock(&self.state);
+        // A handle the source already has gets a new renderer, so nothing of the one it replaces keeps playing.
+        state.engine.close(renderer);
         state.engine.open(renderer);
         state.renderers.insert(renderer, RendererState::default());
     }
@@ -554,6 +559,8 @@ impl MmrHandler for MmrMediaHandler {
         ];
         for (kind, format) in tracks {
             let Some(format) = format else {
+                // No more frames come for a stream an earlier initialization had.
+                engine.remove_stream(renderer, stream_id(kind));
                 continue;
             };
             let added = match format {
