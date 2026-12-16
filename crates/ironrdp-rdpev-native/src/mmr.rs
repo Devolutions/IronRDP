@@ -304,7 +304,24 @@ pub fn audio_format(config: &AudioDecoderConfig) -> Option<TrackFormat> {
             .samples_per_second
             .and_then(|rate| u32::try_from(rate).ok())
             .unwrap_or(48_000),
-        channels: config.channel_layout.map_or(2, channel_count),
+        // The number of channels of a Chromium `ChannelLayout`, defaulting to stereo for layouts this does not list.
+        channels: match config.channel_layout {
+            // CHANNEL_LAYOUT_MONO
+            Some(2) => 1,
+            // CHANNEL_LAYOUT_2_1, CHANNEL_LAYOUT_SURROUND
+            Some(4 | 5) => 3,
+            // CHANNEL_LAYOUT_4_0, CHANNEL_LAYOUT_2_2, CHANNEL_LAYOUT_QUAD
+            Some(6..=8) => 4,
+            // CHANNEL_LAYOUT_5_0, CHANNEL_LAYOUT_5_0_BACK
+            Some(9 | 11) => 5,
+            // CHANNEL_LAYOUT_5_1, CHANNEL_LAYOUT_5_1_BACK
+            Some(10 | 12) => 6,
+            // CHANNEL_LAYOUT_7_0
+            Some(13) => 7,
+            // CHANNEL_LAYOUT_7_1
+            Some(14) => 8,
+            _ => 2,
+        },
         extra_data: config.extra_data.clone().unwrap_or_default(),
     }))
 }
@@ -330,27 +347,6 @@ pub fn video_format(config: &VideoDecoderConfig) -> Option<TrackFormat> {
         height: dimension(size.height),
         extra_data: config.extra_data.clone().unwrap_or_default(),
     }))
-}
-
-/// Number of channels of a Chromium `ChannelLayout`, defaulting to stereo for layouts this does not list.
-fn channel_count(layout: i32) -> u16 {
-    match layout {
-        // CHANNEL_LAYOUT_MONO
-        2 => 1,
-        // CHANNEL_LAYOUT_2_1, CHANNEL_LAYOUT_SURROUND
-        4 | 5 => 3,
-        // CHANNEL_LAYOUT_4_0, CHANNEL_LAYOUT_2_2, CHANNEL_LAYOUT_QUAD
-        6..=8 => 4,
-        // CHANNEL_LAYOUT_5_0, CHANNEL_LAYOUT_5_0_BACK
-        9 | 11 => 5,
-        // CHANNEL_LAYOUT_5_1, CHANNEL_LAYOUT_5_1_BACK
-        10 | 12 => 6,
-        // CHANNEL_LAYOUT_7_0
-        13 => 7,
-        // CHANNEL_LAYOUT_7_1
-        14 => 8,
-        _ => 2,
-    }
 }
 
 /// Returns the error answer to a WebRTC request that has an answer, or `None` for a notification.

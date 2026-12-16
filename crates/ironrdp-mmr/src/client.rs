@@ -333,10 +333,7 @@ impl MmrClient {
     }
 
     fn demuxer_mut(&mut self, renderer: RendererId, stream: StreamKind) -> Option<&mut Demuxer> {
-        self.sources
-            .get_mut(&renderer.source_id)?
-            .renderers
-            .get_mut(&renderer.handle)?
+        renderer_mut(&mut self.sources, renderer)?
             .demuxers
             .iter_mut()
             .find(|d| d.kind == stream)
@@ -468,11 +465,7 @@ impl MmrClient {
         outbox: &mut Outbox,
     ) {
         let stream_is_demuxer_handle = self.stream_is_demuxer_handle;
-        let Some(state) = self
-            .sources
-            .get_mut(&renderer.source_id)
-            .and_then(|s| s.renderers.get_mut(&renderer.handle))
-        else {
+        let Some(state) = renderer_mut(&mut self.sources, renderer) else {
             debug!(?renderer, ?proc, "Ignoring an RPC for an unknown renderer");
             return;
         };
@@ -596,11 +589,7 @@ impl MmrClient {
 
     /// Calls the handler and answers `RPC_R_INITIALIZE` once every stream reported its configuration.
     fn check_init_completion(&mut self, renderer: RendererId, out: &mut Vec<MmrMessage>, outbox: &mut Outbox) {
-        let Some(state) = self
-            .sources
-            .get_mut(&renderer.source_id)
-            .and_then(|s| s.renderers.get_mut(&renderer.handle))
-        else {
+        let Some(state) = renderer_mut(&mut self.sources, renderer) else {
             return;
         };
         if !(state.initializing && state.demuxers.iter().all(|d| d.initialized)) {
@@ -647,6 +636,13 @@ impl MmrClient {
             Err(error) => warn!(%error, source_id, stream, "Ignoring a malformed media frame"),
         }
     }
+}
+
+fn renderer_mut(sources: &mut BTreeMap<u32, Source>, renderer: RendererId) -> Option<&mut Renderer> {
+    sources
+        .get_mut(&renderer.source_id)?
+        .renderers
+        .get_mut(&renderer.handle)
 }
 
 fn renderer_rpc(renderer: RendererId, proc: RpcProc, value: Option<RpcValue>) -> MmrMessage {
