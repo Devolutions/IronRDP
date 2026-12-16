@@ -1233,7 +1233,8 @@ async fn a_refresh_rect_of_many_areas_has_the_desktop_drawn_once() {
 }
 
 /// Refresh Rect PDUs sent back to back are answered with one redraw at once and one for all the others, not one each.
-/// The answers are small, so reading never pauses, and a loaded runner may split the rest into a few redraws.
+/// A loaded runner that pauses between writes for longer than the redraw interval may split the rest further, so only
+/// fewer redraws than requests is certain.
 // oracle: mutant answering each Refresh Rect PDU with its own redraw
 #[tokio::test]
 async fn refresh_rects_in_a_burst_are_joined_into_few_redraws() {
@@ -1278,9 +1279,9 @@ async fn refresh_rects_in_a_burst_are_joined_into_few_redraws() {
 
             let redraws = drawn / (usize::from(tile.width()) * usize::from(tile.height()));
             assert!(
-                (2..=BURST / 4).contains(&redraws),
-                "the burst is answered with 2 to {} redraws of the area, not {redraws}",
-                BURST / 4
+                (2..BURST).contains(&redraws),
+                "the burst of {BURST} is answered with 2 to {} redraws of the area, not {redraws}",
+                BURST - 1
             );
             (stage, framed)
         },

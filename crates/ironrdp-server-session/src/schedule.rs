@@ -36,10 +36,18 @@ pub struct TimerConfig {
     /// The least time from one redraw the client asks for to the next, as
     /// [`ServerActiveStageOutput::Redraw`](crate::ServerActiveStageOutput::Redraw) reports them.
     ///
-    /// A request inside it waits for its end, joined with any others into the rectangle that bounds them, and comes
-    /// from [`ServerActiveStage::handle_timeout`](crate::ServerActiveStage::handle_timeout) once the queue is idle.
+    /// Requests are Refresh Rect PDUs ([MS-RDPBCGR] 2.2.11.2.1 Refresh Rect PDU Data) and Suppress Output PDUs
+    /// ([MS-RDPBCGR] 2.2.11.3.1 Suppress Output PDU Data) that resume display updates for an area, so a resume can
+    /// wait up to one interval too.
+    /// A request inside the interval waits for its end, joined with any others into the rectangle that bounds them,
+    /// and comes from [`ServerActiveStage::handle_timeout`](crate::ServerActiveStage::handle_timeout) once the queue
+    /// is idle.
+    /// A request after it is reported at once, even while a write is queued: The interval bounds how often the stage
+    /// redraws, and only a request it holds back waits for the queue.
     /// A Suppress Output PDU that stops display updates drops a waiting request.
     /// Without it, the stage reports each request at once.
+    ///
+    /// [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
     pub redraw_interval: Option<Duration>,
 }
 
@@ -134,17 +142,6 @@ struct RedrawPacer {
     stalled: bool,
 }
 
-impl RedrawPacer {
-    fn new(interval: Duration) -> Self {
-        Self {
-            interval,
-            last: None,
-            pending: None,
-            stalled: false,
-        }
-    }
-}
-
 /// The deadlines of one connection's timed work.
 #[derive(Debug, Default)]
 pub(crate) struct Schedule {
@@ -195,9 +192,14 @@ impl Schedule {
             }
         });
         let running = self.redraw.take();
-        self.redraw = config.redraw_interval.map(|interval| RedrawPacer {
-            interval,
-            ..running.unwrap_or_else(|| RedrawPacer::new(interval))
+        self.redraw = config.redraw_interval.map(|interval| match running {
+            Some(pacer) => RedrawPacer { interval, ..pacer },
+            None => RedrawPacer {
+                interval,
+                last: None,
+                pending: None,
+                stalled: false,
+            },
         });
     }
 
@@ -216,6 +218,7 @@ impl Schedule {
     /// Runs every timer that is due at `now` and moves each one past `now`.
     ///
     /// INVARIANT: The next [`poll_timeout`](Self::poll_timeout) is `None` or later than `now`.
+    /// Only [`note_queue_idle`](Self::note_queue_idle) sets a deadline at its own `now`.
     pub(crate) fn expire(&mut self, now: MonotonicInstant, link: LinkState) -> Due {
         let mut due = Due::default();
 
@@ -269,8 +272,8 @@ impl Schedule {
     /// for its end, joined with any area already waiting, and a returned area takes a waiting one along.
     pub(crate) fn admit_redraw(
         &mut self,
-        area: InclusiveRectangle,
         now: MonotonicInstant,
+        area: InclusiveRectangle,
     ) -> Option<InclusiveRectangle> {
         let Some(pacer) = self.redraw.as_mut() else {
             return Some(area);
@@ -301,7 +304,7 @@ impl Schedule {
     }
 
     /// The driver's queue has drained: A heartbeat that was waiting for it starts a full idle period from `now`, and a
-    /// redraw that was waiting for it is due at `now`.
+    /// redraw that was waiting for it is due at `now`, for the driver's next [`expire`](Self::expire) to deliver.
     pub(crate) fn note_queue_idle(&mut self, now: MonotonicInstant, writes: u64) {
         if let Some(timer) = self.heartbeat.as_mut()
             && timer.stalled

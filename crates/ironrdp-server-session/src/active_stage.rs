@@ -149,7 +149,7 @@ impl ServerActiveStage {
             .filter_map(|output| match output {
                 ServerActiveStageOutput::Redraw(area) => self
                     .schedule
-                    .admit_redraw(area, now)
+                    .admit_redraw(now, area)
                     .map(ServerActiveStageOutput::Redraw),
                 ServerActiveStageOutput::DisplaySuppressed(true) => {
                     self.schedule.drop_waiting_redraw();
@@ -267,7 +267,8 @@ impl ServerActiveStage {
     }
 
     /// Tells the stage the driver's write queue has drained, which starts a full idle period for a heartbeat that
-    /// skipped its tick for a queued write, and makes a redraw that waited for the queue due at once.
+    /// skipped its tick for a queued write, and makes a redraw that waited for the queue due at once: `poll_timeout`
+    /// is then `now` itself, and the next `handle_timeout` delivers the redraw.
     ///
     /// A driver that doesn't call it still gets the heartbeat, from the first tick that finds the queue idle, and the
     /// redraw, from the first try one redraw interval later that finds it idle.

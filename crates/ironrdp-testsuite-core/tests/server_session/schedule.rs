@@ -4,12 +4,14 @@ use core::time::Duration;
 
 use ironrdp_core::MonotonicInstant;
 use ironrdp_pdu::gcc::ClientEarlyCapabilityFlags;
+use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_server_session::heartbeat::HeartbeatConfig;
 use ironrdp_server_session::{LinkState, ServerActiveStage, ServerActiveStageOutput, TimerConfig};
 use ironrdp_svc::StaticChannelSet;
 use proptest::prelude::*;
 
 use super::builder;
+use super::refresh_rect::{refresh_rect, send_share_data_at};
 
 fn at(milliseconds: u64) -> MonotonicInstant {
     MonotonicInstant::from_millis(milliseconds)
@@ -303,21 +305,28 @@ proptest! {
     // turns into a busy loop (the check `ironrdp-fuzzing` makes of the RDPEUDP connection)
     // oracle: mutant dropping the deadline of a heartbeat whose tick a write spanned, which a driver that follows only
     // `poll_timeout` turns into no heartbeat at all
+    // oracle: mutant a redraw that the drained queue made due at `now` and that the next `handle_timeout` does not
+    // deliver, which a driver that sleeps until the deadline turns into a busy loop
     #[test]
     fn a_handled_timeout_leaves_every_deadline_after_now(
-        steps in prop::collection::vec((0u64..3_000, any::<bool>(), any::<bool>()), 1..200),
+        steps in prop::collection::vec((0u64..3_000, any::<bool>(), any::<bool>(), any::<bool>()), 1..200),
     ) {
         let mut stage = started_stage(
             TimerConfig::default()
                 .with_heartbeat(heartbeat_every(1))
-                .with_cookie_rotation(Duration::from_secs(1)),
+                .with_cookie_rotation(Duration::from_secs(1))
+                .with_redraw_interval(Duration::from_millis(300)),
         );
 
         let (mut now, mut writes) = (0u64, 0u64);
-        for (advance, wrote, queue_idle) in steps {
+        for (advance, wrote, queue_idle, asked) in steps {
             now += advance;
             if wrote {
                 writes += 1;
+            }
+            if asked {
+                let area = InclusiveRectangle { left: 0, top: 0, right: 9, bottom: 9 };
+                send_share_data_at(&mut stage, refresh_rect(vec![area]), at(now));
             }
 
             // A driver that follows only `poll_timeout` is never left without a wakeup, whatever its queue did.
@@ -333,6 +342,14 @@ proptest! {
             }
             if queue_idle {
                 stage.note_queue_idle(at(now), writes);
+                // A redraw that waited for the queue is due at `now` itself, and the driver's next call delivers it.
+                if stage.poll_timeout() == Some(at(now)) {
+                    let outputs = stage.handle_timeout(at(now), idle(writes)).expect("handle");
+                    prop_assert!(
+                        outputs.iter().any(|output| matches!(output, ServerActiveStageOutput::Redraw(_))),
+                        "nothing delivered at {now} ms: {outputs:?}"
+                    );
+                }
                 prop_assert!(stage.poll_timeout().is_none_or(|deadline| at(now) < deadline));
             }
         }
