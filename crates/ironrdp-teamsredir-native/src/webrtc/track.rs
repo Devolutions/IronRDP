@@ -483,8 +483,8 @@ pub(super) async fn add_transceiver(
 
 /// Makes `sender` send `new_track`, or nothing.
 ///
-/// The current track keeps feeding the sender until the new one replaces it, so a failed replacement leaves the
-/// sender as it was.
+/// UNTESTED: the current track keeps feeding the sender until the new one replaces it, so a failed replacement leaves
+/// the sender as it was.
 pub(super) async fn replace_track(
     shared: &Arc<Shared>,
     peer: &Arc<dyn PeerConnection>,
@@ -739,6 +739,8 @@ pub(super) async fn remote_track_added(
 
 /// The playing elements showing the stream of a track: the object IDs of the video elements, which draw its pictures,
 /// whether one of the elements is not muted, and the audio output device of the first such element.
+///
+/// UNTESTED: only video elements receive pictures, as only they draw them in a browser.
 fn consumers(shared: &Shared, track_id: u64) -> (Vec<u64>, bool, Option<String>) {
     let objects = shared.objects();
     let mut elements = Vec::new();
@@ -768,6 +770,9 @@ fn consumers(shared: &Shared, track_id: u64) -> (Vec<u64>, bool, Option<String>)
 ///
 /// UNTESTED: remote audio plays only through a playing, unmuted media element showing its stream, as in a browser;
 /// the Teams client in the session attaches remote audio to such an element.
+/// UNTESTED: the playout reopens on the element's new audio output device when its `sinkId` changes.
+/// UNTESTED: video is decoded even while no element plays it, so the decoder keeps its reference pictures and a
+/// paused element resumes without waiting for the next key frame.
 async fn deliver_remote_media(
     shared: Weak<Shared>,
     track_id: u64,
