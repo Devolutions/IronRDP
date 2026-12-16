@@ -187,3 +187,29 @@ fn optional_addins_are_comma_separated_names() {
     properties.insert("ironrdp_optionaladdin", ",First,,Second,");
     assert_eq!(properties.optional_addins().collect::<Vec<_>>(), ["First", "Second"]);
 }
+
+// oracle: reference Windows App 2.0.1747.0, whose client reads `redirectwebsignin` as a boolean .rdp property
+#[rstest]
+#[case::enabled("redirectwebsignin:i:1\r\n", Some(true))]
+#[case::disabled("redirectwebsignin:i:0\r\n", Some(false))]
+#[case::absent("", None)]
+fn web_sign_in_redirection_is_read_from_rdp_file(#[case] content: &str, #[case] expected: Option<bool>) {
+    use ironrdp_cfg::PropertySetExt as _;
+
+    let mut properties = ironrdp_propertyset::PropertySet::new();
+    ironrdp_rdpfile::load(&mut properties, content).expect("valid .rdp file");
+
+    assert_eq!(properties.redirect_web_sign_in(), expected);
+}
+
+// oracle: reference Windows App 2.0.1747.0, whose client reads `redirectwebsignin` as a boolean .rdp property
+#[test]
+fn web_sign_in_redirection_is_written_as_an_integer_property() {
+    use ironrdp_cfg::PropertySetExt as _;
+
+    let mut properties = ironrdp_propertyset::PropertySet::new();
+    properties.set_redirect_web_sign_in(true);
+
+    let content = ironrdp_rdpfile::write(&properties);
+    assert!(content.contains("redirectwebsignin:i:1"), "{content}");
+}

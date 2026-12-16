@@ -2522,3 +2522,31 @@ fn server_redirection_is_rejected_over_hvsocket() {
         .expect_err("redirection must fail over a Hyper-V socket");
     assert!(error.to_string().contains("Hyper-V socket"), "{error}");
 }
+
+// oracle: reference Windows App 2.0.1747.0, where the `.rdp` property `redirectwebsignin` enables web sign-in redirection
+#[rstest::rstest]
+#[case::enabled(true)]
+#[case::disabled(false)]
+fn redirectwebsignin_sets_web_sign_in_redirection(#[case] enabled: bool) {
+    let mut properties = ironrdp_propertyset::PropertySet::new();
+    properties.set_redirect_web_sign_in(enabled);
+
+    let config = complete_builder()
+        .with_property_set(&properties)
+        .expect("valid web sign-in property")
+        .build()
+        .expect("complete config");
+
+    assert_eq!(config.channels().interactive_entra_auth, enabled);
+}
+
+// oracle: reference Windows App 2.0.1747.0, where the `.rdp` property `redirectwebsignin` enables web sign-in redirection
+#[test]
+fn enabling_web_sign_in_redirection_writes_redirectwebsignin() {
+    let config = complete_builder()
+        .with_interactive_entra_auth(true)
+        .build()
+        .expect("complete config");
+
+    assert_eq!(config.properties().redirect_web_sign_in(), Some(true));
+}

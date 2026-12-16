@@ -1,7 +1,9 @@
-//! Client side of the `Microsoft::Windows::RDS::InteractiveEntraAuth` dynamic virtual channel.
+//! Client side of the `Microsoft::Windows::RDS::WebSignInRedirection` dynamic virtual channel, which Windows App
+//! 2.0.1485.0 named `Microsoft::Windows::RDS::InteractiveEntraAuth`.
 //!
 //! A session host uses this channel to ask the client for a fresh Microsoft Entra sign-in during the session.
-//! No Microsoft Open Specification documents it; the exchange follows the Windows App 2.0.1485.0 client:
+//! No Microsoft Open Specification documents it; the exchange follows the Windows App 2.0.1485.0 and 2.0.1747.0
+//! clients, which run the same exchange under the two names:
 //!
 //! 1. The server sends a JSON request with `version` 1, a `scenario_id` GUID, and an optional `username_hint`.
 //! 2. The client runs a TLS handshake inside the channel, as the TLS client.
@@ -39,8 +41,11 @@ use crate::entra::{EntraAuthSession, RdpResource};
 use crate::output_channel::OutputEventSender;
 use crate::rdp::{RdpInputEvent, RdpInputSender, RdpOutputEvent};
 
-/// Dynamic virtual channel name.
+/// Dynamic virtual channel name Windows App 2.0.1485.0 listens on.
 pub const CHANNEL_NAME: &str = "Microsoft::Windows::RDS::InteractiveEntraAuth";
+
+/// Dynamic virtual channel name Windows App 2.0.1747.0 listens on for the same exchange.
+pub const WEB_SIGN_IN_REDIRECTION_CHANNEL_NAME: &str = "Microsoft::Windows::RDS::WebSignInRedirection";
 
 /// The scenario IDs Windows App accepts, without braces.
 ///
@@ -147,10 +152,33 @@ impl InteractiveEntraAuthGrant {
     }
 }
 
-/// Client processor for `Microsoft::Windows::RDS::InteractiveEntraAuth`.
+/// Registers the interactive Entra authentication processor under both channel names Windows App has used, so the
+/// exchange runs whichever name the session host opens.
+pub(crate) fn register(
+    input_sender: &RdpInputSender,
+    output_event_sender: &OutputEventSender,
+    drdynvc: ironrdp_dvc::DrdynvcClient,
+    server_name: &str,
+) -> ironrdp_dvc::DrdynvcClient {
+    // UNTESTED: both names must stay registered, because a session host opens only the name its version knows and
+    // the other request would be declined; check that `channel_name` reports the name each processor was built with.
+    [CHANNEL_NAME, WEB_SIGN_IN_REDIRECTION_CHANNEL_NAME]
+        .into_iter()
+        .fold(drdynvc, |drdynvc, channel_name| {
+            drdynvc.with_dynamic_channel(InteractiveEntraAuthChannel::new(
+                channel_name,
+                server_name.to_owned(),
+                input_sender.clone(),
+                output_event_sender.clone(),
+            ))
+        })
+}
+
+/// Client processor for [`CHANNEL_NAME`] or [`WEB_SIGN_IN_REDIRECTION_CHANNEL_NAME`].
 ///
 /// Each time the channel opens, it starts a task that runs one exchange; channel data is forwarded to that task.
 pub(crate) struct InteractiveEntraAuthChannel {
+    channel_name: &'static str,
     server_name: String,
     input_sender: RdpInputSender,
     output_event_sender: OutputEventSender,
@@ -169,13 +197,15 @@ impl Drop for Exchange {
 }
 
 impl InteractiveEntraAuthChannel {
-    /// Creates the processor; `server_name` is the TLS server name sent in the channel's handshake.
+    /// Creates the processor for `channel_name`; `server_name` is the TLS server name sent in the channel's handshake.
     pub(crate) fn new(
+        channel_name: &'static str,
         server_name: String,
         input_sender: RdpInputSender,
         output_event_sender: OutputEventSender,
     ) -> Self {
         Self {
+            channel_name,
             server_name,
             input_sender,
             output_event_sender,
@@ -188,7 +218,7 @@ impl_as_any!(InteractiveEntraAuthChannel);
 
 impl DvcProcessor for InteractiveEntraAuthChannel {
     fn channel_name(&self) -> &str {
-        CHANNEL_NAME
+        self.channel_name
     }
 
     fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {

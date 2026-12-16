@@ -3011,11 +3011,8 @@ fn build_connector(
 
     #[cfg(feature = "entra-auth")]
     if config.channels.interactive_entra_auth {
-        drdynvc = drdynvc.with_dynamic_channel(crate::interactive_entra::InteractiveEntraAuthChannel::new(
-            config.destination.name().to_owned(),
-            input_sender.clone(),
-            output_event_sender.clone(),
-        ));
+        drdynvc =
+            crate::interactive_entra::register(input_sender, output_event_sender, drdynvc, config.destination.name());
     }
 
     #[cfg(all(windows, feature = "vmconnect"))]
