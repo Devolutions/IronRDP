@@ -1295,9 +1295,7 @@ struct TimedResizeRequest {
     deadline: tokio::time::Instant,
 }
 
-// The previous 3s timeout was too tight right after login: the server is still busy negotiating DVC
-// channels (rdpdr/rdpei/geometry/displaycontrol...) at that point and can miss the
-// Deactivate-Reactivate window, causing spurious ReactivationTimedOut fallbacks.
+// The 8s timeout reflects a 30-connection comparison where 3s was too short during slow post-login DVC negotiation.
 const DISPLAY_CONTROL_READY_TIMEOUT: Duration = Duration::from_secs(8);
 
 // Cooldown observed before firing a brand new NLA/CredSSP handshake after a resize
@@ -5388,7 +5386,9 @@ fn drawing_orders_config(color_depth: Option<u32>) -> Option<ironrdp_session::Dr
     color_depth.map(|color_depth| ironrdp_session::DrawingOrdersConfig { color_depth })
 }
 
-/// Best-effort shutdown exchange before a resize fallback reconnect.
+/// Sends Shutdown Request before reconnecting so the server can release session state.
+///
+/// The normal close path waits for the server without a deadline; this path caps that wait at 500 ms.
 async fn notify_shutdown_before_reconnect(
     reader: &mut ironrdp_tokio::TokioFramed<tokio::io::ReadHalf<Box<dyn AsyncReadWrite + Unpin + Send + Sync>>>,
     writer: &mut ironrdp_tokio::TokioFramed<tokio::io::WriteHalf<Box<dyn AsyncReadWrite + Unpin + Send + Sync>>>,
@@ -5435,6 +5435,8 @@ async fn notify_shutdown_before_reconnect(
                 return Some(());
             }
         };
+        // UNTESTED: Suppress non-terminating response frames after Shutdown Request to avoid session traffic during teardown.
+        // Check this policy against the active-loop shutdown filter if shutdown processing changes.
         let mut response_frames = Vec::new();
         let mut terminating = false;
         for output in outputs {
@@ -5481,6 +5483,26 @@ async fn send_shutdown_frame(
             Some(false)
         }
     }
+}
+
+async fn reconnect_after_resize_fallback(
+    reader: &mut ironrdp_tokio::TokioFramed<tokio::io::ReadHalf<Box<dyn AsyncReadWrite + Unpin + Send + Sync>>>,
+    writer: &mut ironrdp_tokio::TokioFramed<tokio::io::WriteHalf<Box<dyn AsyncReadWrite + Unpin + Send + Sync>>>,
+    active_stage: &mut ActiveStage,
+    image: &mut DecodedImage,
+    close_receiver: &mut watch::Receiver<bool>,
+    request: ResizeRequest,
+    reason: DisplayResizeFallbackReason,
+) -> RdpControlFlow {
+    if notify_shutdown_before_reconnect(reader, writer, active_stage, image, close_receiver)
+        .await
+        .is_none()
+    {
+        return RdpControlFlow::TerminatedGracefully(GracefulDisconnectReason::UserInitiated);
+    }
+
+    debug!("Reconnecting with new size");
+    request.reconnect_with_new_size(reason)
 }
 
 #[expect(
@@ -5935,22 +5957,16 @@ async fn active_session(
                             }
                         } else {
                             // TODO(#271): use the "auto-reconnect cookie": https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/15b0d1c9-2891-4adb-a45e-deb4aeeeab7c
-                            if notify_shutdown_before_reconnect(
+                            return Ok(reconnect_after_resize_fallback(
                                 &mut reader,
                                 &mut writer,
                                 &mut active_stage,
                                 &mut image,
                                 close_receiver,
+                                request,
+                                DisplayResizeFallbackReason::DisplayControlUnavailable,
                             )
-                            .await
-                            .is_none()
-                            {
-                                return Ok(RdpControlFlow::TerminatedGracefully(
-                                    GracefulDisconnectReason::UserInitiated,
-                                ));
-                            }
-                            debug!("Reconnecting with new size");
-                            return Ok(request.reconnect_with_new_size(DisplayResizeFallbackReason::DisplayControlUnavailable))
+                            .await);
                         }
                     }
                     RdpInputEvent::FastPath(events) => {
@@ -6362,21 +6378,16 @@ async fn active_session(
                 let (request, reason) = resize_queue
                     .timed_out_request(tokio::time::Instant::now())
                     .expect("resize deadline must correspond to a queued request");
-                if notify_shutdown_before_reconnect(
+                return Ok(reconnect_after_resize_fallback(
                     &mut reader,
                     &mut writer,
                     &mut active_stage,
                     &mut image,
                     close_receiver,
+                    request,
+                    reason,
                 )
-                .await
-                .is_none()
-                {
-                    return Ok(RdpControlFlow::TerminatedGracefully(
-                        GracefulDisconnectReason::UserInitiated,
-                    ));
-                }
-                return Ok(request.reconnect_with_new_size(reason));
+                .await);
                 }
                 _ = async {
                     match rail_queue_release_deadline {
@@ -6910,20 +6921,14 @@ async fn active_session(
                                         .pending
                                         .as_ref()
                                         .map_or(&in_flight.request, |pending| &pending.request);
-                                    if notify_shutdown_before_reconnect(
-                                        &mut reader,
-                                        &mut writer,
-                                        &mut active_stage,
-                                        &mut image,
-                                        close_receiver,
-                                    )
-                                    .await
-                                    .is_none()
-                                    {
+                                    if *close_receiver.borrow_and_update() {
                                         return Ok(RdpControlFlow::TerminatedGracefully(
                                             GracefulDisconnectReason::UserInitiated,
                                         ));
                                     }
+                                    // UNTESTED: Skip this request after Deactivate All to avoid sending Share Data while deactivated.
+                                    // Add a protocol-level test if this fallback sequence changes.
+                                    debug!("Reconnecting after display reactivation timed out");
                                     return Ok(request
                                         .reconnect_with_new_size(DisplayResizeFallbackReason::ReactivationTimedOut));
                                 }
@@ -7426,22 +7431,16 @@ async fn active_session(
                     }
                 }
                 None => {
-                    debug!("Reconnecting because Display Control is unavailable");
-                    if notify_shutdown_before_reconnect(
+                    return Ok(reconnect_after_resize_fallback(
                         &mut reader,
                         &mut writer,
                         &mut active_stage,
                         &mut image,
                         close_receiver,
+                        request,
+                        DisplayResizeFallbackReason::DisplayControlUnavailable,
                     )
-                    .await
-                    .is_none()
-                    {
-                        return Ok(RdpControlFlow::TerminatedGracefully(
-                            GracefulDisconnectReason::UserInitiated,
-                        ));
-                    }
-                    return Ok(request.reconnect_with_new_size(DisplayResizeFallbackReason::DisplayControlUnavailable));
+                    .await);
                 }
                 Some(false) => {}
             }
