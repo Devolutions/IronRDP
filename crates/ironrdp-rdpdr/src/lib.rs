@@ -12,8 +12,8 @@ use pdu::efs::{
     ClientDriveSetVolumeInformationResponse, ClientNameRequest, ClientNameRequestUnicodeFlag, CoreCapability,
     CoreCapabilityKind, DEFAULT_PRINTER_DRIVER_NAME, DeviceAnnounceHeader, DeviceCloseResponse, DeviceControlRequest,
     DeviceControlResponse, DeviceCreateResponse, DeviceIoRequest, DeviceIoResponse, DeviceType, Devices, Information,
-    MajorFunction, NtStatus, PrinterIoRequest, ServerDeviceAnnounceResponse, UnsupportedDriveIoRequest,
-    VERSION_MINOR_12, VERSION_MINOR_RDP51, VersionAndIdPdu, VersionAndIdPduKind,
+    MajorFunction, NtStatus, PrinterIoRequest, ServerDeviceAnnounceResponse, UnknownMajorFunctionRequest,
+    UnsupportedDriveIoRequest, VERSION_MINOR_12, VERSION_MINOR_RDP51, VersionAndIdPdu, VersionAndIdPduKind,
 };
 use pdu::epc::{PrinterCacheData, PrinterUsingXps};
 use pdu::esc::{ScardCall, ScardIoCtlCode};
@@ -1149,6 +1149,39 @@ impl Rdpdr {
         message
     }
 
+    /// Completes a Device I/O Request whose MajorFunction this crate does not know, for a device
+    /// that is announced and not rejected; for any other device it is ignored like other requests.
+    fn handle_unknown_major_function(&self, req: UnknownMajorFunctionRequest) -> Vec<SvcMessage> {
+        if self.device_list.for_device_type(req.device_id).is_err()
+            || self.rejected_device_ids.contains(&req.device_id)
+            || !self.device_is_announced(req.device_id)
+        {
+            warn!(
+                device_id = req.device_id,
+                completion_id = req.completion_id,
+                major_function = format_args!("{:#010x}", req.major_function),
+                "Ignoring IRP with an unknown MajorFunction for a device that is not served"
+            );
+            return Vec::new();
+        }
+        debug!(
+            device_id = req.device_id,
+            completion_id = req.completion_id,
+            major_function = format_args!("{:#010x}", req.major_function),
+            "Completing IRP with an unknown MajorFunction"
+        );
+
+        // > If the request contains MajorFunction or MinorFunction fields that are not described by this
+        // > protocol, the request SHOULD be completed with a Device I/O Response message that has the
+        // > IoStatus field set to STATUS_UNSUCCESSFUL.
+        // source: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/9925f2e4-8d5a-4777-a41a-7ba6ef6e8bff
+        vec![SvcMessage::from(DeviceIoCompletion::Bare(DeviceIoResponse {
+            device_id: req.device_id,
+            completion_id: req.completion_id,
+            io_status: NtStatus::UNSUCCESSFUL,
+        }))]
+    }
+
     /// Persists a `PAKID_PRN_CACHE_DATA` message ([MS-RDPEPC 3.2.5.1.3] to 3.2.5.1.6).
     ///
     /// Entries are keyed by the local queue name and record the name the server gave the
@@ -1325,6 +1358,18 @@ impl SvcProcessor for Rdpdr {
                     backend.handle_printer_using_xps(pdu.printer_id)?;
                 }
                 return Ok(vec![]);
+            }
+            // [MS-RDPEFS] 3.1.5.2: a MajorFunction this crate does not know is completed, not a decode
+            // error that would end the session.
+            PacketId::CoreDeviceIoRequest => {
+                let req = DeviceIoRequest::decode_or_unknown(&mut src).map_err(|e| decode_err!(e))?;
+                return match req {
+                    Ok(req) => {
+                        debug!(?req, "Received DeviceIoRequest");
+                        self.handle_device_io_request(req, &mut src)
+                    }
+                    Err(unknown) => Ok(self.handle_unknown_major_function(unknown)),
+                };
             }
             _ => {}
         }

@@ -1925,25 +1925,50 @@ impl DeviceIoRequest {
     }
 
     pub fn decode(src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
+        Self::decode_or_unknown(src)?.map_err(|_| invalid_field_err!("try_from", "MajorFunction", "unsupported value"))
+    }
+
+    /// Decodes a header like [`Self::decode`], but returns a well-formed header whose MajorFunction
+    /// this crate does not know as an [`UnknownMajorFunctionRequest`] instead of an error, so that
+    /// it can be completed with a failure status.
+    pub(crate) fn decode_or_unknown(
+        src: &mut ReadCursor<'_>,
+    ) -> DecodeResult<Result<Self, UnknownMajorFunctionRequest>> {
         ensure_size!(ctx: Self::NAME, in: src, size: Self::FIXED_PART_SIZE);
         let device_id = src.read_u32();
         let file_id = src.read_u32();
         let completion_id = src.read_u32();
-        let major_function = MajorFunction::try_from(src.read_u32())?;
+        let major_function = src.read_u32();
         let minor_function = MinorFunction::from(src.read_u32());
 
-        Ok(Self {
+        let Ok(major_function) = MajorFunction::try_from(major_function) else {
+            return Ok(Err(UnknownMajorFunctionRequest {
+                device_id,
+                completion_id,
+                major_function,
+            }));
+        };
+
+        Ok(Ok(Self {
             device_id,
             file_id,
             completion_id,
             major_function,
             minor_function,
-        })
+        }))
     }
 
     pub fn size(&self) -> usize {
         Self::FIXED_PART_SIZE
     }
+}
+
+/// A [`DeviceIoRequest`] header whose MajorFunction is not a [`MajorFunction`] this crate knows.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) struct UnknownMajorFunctionRequest {
+    pub(crate) device_id: u32,
+    pub(crate) completion_id: u32,
+    pub(crate) major_function: u32,
 }
 
 /// See [`DeviceIoRequest`].
