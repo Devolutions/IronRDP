@@ -38,7 +38,8 @@ A fresh run still respects the [review policy](#classification-and-review-policy
 ## Review pipeline
 
 Classification and review use [OpenRouter's OpenAI-compatible endpoint](https://openrouter.ai/api/v1).
-The classifier and all reviewers use `z-ai/glm-5.3`.
+The classifier, Rust style reviewer, and code compressor use `z-ai/glm-5.3-flash`.
+The general reviewer and remaining specialists use `z-ai/glm-5.4`.
 
 The pipeline performs these stages:
 
