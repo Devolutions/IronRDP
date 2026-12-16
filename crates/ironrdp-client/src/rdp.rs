@@ -2334,6 +2334,16 @@ impl RdpdrDevicePolicy {
     };
     #[cfg(not(feature = "rdpdr"))]
     const ALLOW_ALL: Self = Self;
+
+    /// Narrows the policy by the drive denial of a Windows 365 Switch launch, which the RDPDR configuration cannot
+    /// express for the drives the backend factory supplies or connects later.
+    #[cfg(all(feature = "rdpdr", feature = "w365"))]
+    fn restricted_by(self, config: &Config) -> Self {
+        Self {
+            drives: self.drives && crate::cloud_pc_policy::allows_drives(config.applied_cloud_pc_policy),
+            ..self
+        }
+    }
 }
 
 #[cfg(all(
@@ -3327,6 +3337,8 @@ fn build_connector(
         connector = connector.with_static_channel(remdesk).with_static_channel(encomsp);
     }
 
+    #[cfg(all(feature = "rdpdr", feature = "w365"))]
+    let rdpdr_policy = rdpdr_policy.restricted_by(config);
     // Every RDPDR processor announces the printers as Easy Print expects, including one rebuilt for a reopened
     // `RDPDR` dynamic channel.
     #[cfg(feature = "rdpdr")]
@@ -7104,11 +7116,35 @@ pub(crate) fn __test_build_connector(
     config: &Config,
     auto_reconnect_cookie: Option<&ServerAutoReconnect>,
 ) -> ConnectorResult<ironrdp_connector::ClientConnector> {
+    test_build_connector(config, auto_reconnect_cookie, no_cliprdr_factory(), no_rdpdr_factory())
+}
+
+#[cfg(feature = "__test")]
+fn no_cliprdr_factory() -> CliprdrFactoryRef<'static> {
     #[cfg(feature = "clipboard")]
-    let cliprdr_factory: CliprdrFactoryRef<'static> = None;
+    let factory = None;
     #[cfg(not(feature = "clipboard"))]
-    let cliprdr_factory: CliprdrFactoryRef<'static> = core::marker::PhantomData;
-    test_build_connector(config, auto_reconnect_cookie, cliprdr_factory)
+    let factory = core::marker::PhantomData;
+    factory
+}
+
+#[cfg(feature = "__test")]
+fn no_rdpdr_factory() -> RdpdrFactoryRef<'static> {
+    #[cfg(feature = "rdpdr")]
+    let factory = None;
+    #[cfg(not(feature = "rdpdr"))]
+    let factory = core::marker::PhantomData;
+    factory
+}
+
+/// Builds the connector as [`__test_build_connector`] does, with `rdpdr_factory` building the RDPDR backends.
+#[cfg(all(feature = "__test", feature = "rdpdr"))]
+pub(crate) fn __test_build_connector_with_rdpdr(
+    config: &Config,
+    rdpdr_factory: Box<dyn RdpdrBackendFactory + Send>,
+) -> ConnectorResult<ironrdp_connector::ClientConnector> {
+    let rdpdr_factory = crate::svc_transport::SharedRdpdrFactory::new(rdpdr_factory);
+    test_build_connector(config, None, no_cliprdr_factory(), Some(&rdpdr_factory))
 }
 
 /// Builds the connector as [`__test_build_connector`] does, with `cliprdr_factory` building the clipboard backends.
@@ -7119,7 +7155,12 @@ pub(crate) fn __test_build_connector_with_clipboard(
     cliprdr_factory: Box<dyn CliprdrBackendFactory + Send>,
 ) -> ConnectorResult<ironrdp_connector::ClientConnector> {
     let cliprdr_factory = crate::svc_transport::SharedCliprdrFactory::new(cliprdr_factory);
-    test_build_connector(config, auto_reconnect_cookie, Some(&cliprdr_factory))
+    test_build_connector(
+        config,
+        auto_reconnect_cookie,
+        Some(&cliprdr_factory),
+        no_rdpdr_factory(),
+    )
 }
 
 #[cfg(feature = "__test")]
@@ -7127,12 +7168,8 @@ fn test_build_connector(
     config: &Config,
     auto_reconnect_cookie: Option<&ServerAutoReconnect>,
     cliprdr_factory: CliprdrFactoryRef<'_>,
+    rdpdr_factory: RdpdrFactoryRef<'_>,
 ) -> ConnectorResult<ironrdp_connector::ClientConnector> {
-    #[cfg(feature = "rdpdr")]
-    let rdpdr_factory: RdpdrFactoryRef<'static> = None;
-    #[cfg(not(feature = "rdpdr"))]
-    let rdpdr_factory: RdpdrFactoryRef<'static> = core::marker::PhantomData;
-
     let (input_sender, _input_receiver) = RdpInputSender::channel(1);
     let (output_sender, _output_receiver) = crate::output_channel::output_channel(1);
     build_connector(

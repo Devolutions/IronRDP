@@ -70,7 +70,7 @@ multipoint = ["dep:ironrdp-rdpadrv"]
 remote-assistance = ["dep:ironrdp-assistance"]
 core-input = ["dep:ironrdp-rdpeci"]
 # Windows 365 battery status, power request, screen capture redirection, and virtual desktop control channels.
-w365 = ["dep:ironrdp-w365"]
+w365 = ["dep:ironrdp-w365", "windows/Win32_System_Registry"]
 # MS-RDPEVOR video optimized remoting with MS-RDPEGT geometry tracking. The channels are only
 # registered when an H.264 decoder is available: Media Foundation's on Windows by default.
 video = ["dep:ironrdp-rdpevor", "dep:ironrdp-rdpegt"]

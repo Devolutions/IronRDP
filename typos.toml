@@ -45,6 +45,8 @@ TWON = "TWON"
 FLE = "FLE"
 # India and Israel Standard Time abbreviation in POSIX TZ strings.
 IST = "IST"
+# A Windows App trace string quoted verbatim in the Windows 365 protocol notes.
+Compatility = "Compatility"
 
 [default.extend-identifiers]
 # RA_ERROR_CODE value from MS-RA 2.2.2.

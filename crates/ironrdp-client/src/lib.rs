@@ -21,6 +21,8 @@ pub mod avd;
 pub mod camera;
 #[cfg(feature = "cloud")]
 pub mod cloud;
+#[cfg(feature = "w365")]
+pub mod cloud_pc_policy;
 pub mod config;
 #[cfg(all(windows, feature = "easy-print"))]
 mod easy_print;
@@ -98,6 +100,16 @@ pub fn __test_build_connector(
     auto_reconnect_cookie: Option<&ironrdp_pdu::rdp::session_info::ServerAutoReconnect>,
 ) -> ironrdp_connector::ConnectorResult<ironrdp_connector::ClientConnector> {
     rdp::__test_build_connector(config, auto_reconnect_cookie)
+}
+
+/// Builds the connector as [`__test_build_connector`] does, with `rdpdr_factory` building the RDPDR backends.
+#[cfg(all(feature = "__test", feature = "rdpdr"))]
+#[doc(hidden)]
+pub fn __test_build_connector_with_rdpdr(
+    config: &config::Config,
+    rdpdr_factory: Box<dyn ironrdp_rdpdr::RdpdrBackendFactory + Send>,
+) -> ironrdp_connector::ConnectorResult<ironrdp_connector::ClientConnector> {
+    rdp::__test_build_connector_with_rdpdr(config, rdpdr_factory)
 }
 
 /// Builds the connector as [`__test_build_connector`] does, with `cliprdr_factory` building the clipboard backends.

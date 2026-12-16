@@ -4,6 +4,7 @@ mod assistance;
 mod audio_playback;
 mod avd;
 mod cloud;
+mod cloud_pc_policy;
 mod config;
 mod core_input;
 mod egfx_cache;
