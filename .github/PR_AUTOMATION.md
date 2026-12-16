@@ -2,7 +2,7 @@
 
 `.github/workflows/pr-automation.yml` classifies ready, open pull requests and calls `.github/workflows/review-pipeline.yml` for at most three automated reviews.
 Automatic review stops at `ai-reviewed/3` unless a maintainer uses force mode; classification keeps running.
-Manual `workflow_dispatch` requests and forced reviews require a successful GitHub Actions-owned `AI classification` check for the current head with valid machine state.
+Manual review requests, including forced reviews, require a successful GitHub Actions-owned `AI classification` check for the current head with valid machine state.
 They fail visibly before any reviewer starts when that prerequisite is missing, stale, or invalid; automatic CI and classification-complete races instead skip normally.
 The review gate and final writer both read every page of current exact-head `CI` runs and authorize only the latest run ID and attempt.
 The triggering `workflow_run` event is authoritative for its own generation, so a run listing that still lags behind it cannot hide a green run.
@@ -12,6 +12,28 @@ Workflow and per-pull-request mutation groups use non-canceling `queue: max` con
 Model analysis fails closed when the reviewable pull request diff exceeds the applicable evidence limit.
 The trusted `evidence-diff-attributes` policy represents reproducibly verified generated artifacts with binary-change markers.
 The automation posts guidance on the pull request instead of invoking a model with partial evidence.
+
+## Recovering from an automation failure
+
+If a PR has the `automation-failed` label, check the latest commit and the **Pull request automation** run summary.
+If the failure belongs to an older commit, follow the checks on the current head.
+If you lack write access, ask a maintainer for help on the PR and include the commit SHA and a link to the failed check or run.
+`@github-actions review-ready` requests human review after findings and cannot retry automation.
+
+With write access, check for an active run and let it finish before intervening.
+If publication failed or its outcome is unclear, compare the run logs with the reviews, checks and count labels on the current commit.
+If any part of the result was published, stop and repair the inconsistent state manually.
+A retry could duplicate a review or leave the count incorrect.
+
+- Use **Re-run failed jobs** on the original run only after confirming that the job failed before publishing any part of the result, for example while claiming ownership.
+  The same workflow run can continue its lease.
+- If automation recorded a failure and needs a fresh attempt, address the cause in the run summary first.
+  Open **Actions → Pull request automation → Run workflow**, select `master`, enter the PR number and leave `force` off.
+  - For a failed classification, leave `review` off.
+  - For a failed review, confirm that `AI classification` is valid and the latest `CI` run passed on the current commit, then enable `review`.
+
+Check the resulting classification or review on the current commit.
+A fresh run still respects the [review policy](#classification-and-review-policy) and [fork limits](#size-and-fork-limits).
 
 ## Review pipeline
 
@@ -262,7 +284,7 @@ Forced reviews consume the next count when one is available and retain `ai-revie
 Automatic classification and review claim their existing canonical check run before provider work.
 The in-progress check contains only a versioned ownership marker with the kind, exact head SHA, workflow run ID, and run attempt.
 Admission reads all matching check history, accepts only the GitHub Actions app, and blocks while the marked owner is active.
-The owner is the workflow run rather than one attempt, so **Re-run failed jobs** publishes the result the earlier attempt computed, while other runs stay blocked until the rerun completes.
+The workflow run owns the lease across attempts, so a rerun can continue the same lease while other runs stay blocked.
 Canonical success is absorbing for an exact head, so later automatic or forced neutral and failure states do not change its check, labels, comments, or review count.
 Classification admission, review admission, result publication, and lifecycle reconciliation serialize through one per-pull-request mutation boundary.
 Automatic review validates the live PR, exact head, CI generation, policy, authoritative classification, and review count before claiming, then validates those facts with active lease ownership after the claim and before provider work or publication.
