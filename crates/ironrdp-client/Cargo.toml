@@ -48,9 +48,9 @@ sound = [
 clipboard = ["dep:ironrdp-cliprdr", "dep:ironrdp-cliprdr-native"]
 rdpdr = ["dep:ironrdp-rdpdr", "dep:ironrdp-rdpsnd"]
 smartcard = ["rdpdr", "ironrdp-mstsgu?/smartcard"]
-gateway = ["dep:ironrdp-mstsgu", "dep:ironrdp-rdpnano"]
+gateway = ["dep:ironrdp-mstsgu"]
 # RDP over the UDP side of a Nano TCP/UDP channel bridge, opted into with `.rdp` properties.
-nano = ["dep:ironrdp-rdpnano-tokio"]
+nano = ["dep:ironrdp-rdpnano-tokio", "dep:rand"]
 remote-guard = ["ironrdp-connector/remote-guard", "ironrdp-tokio/remote-guard"]
 qoi = ["ironrdp-connector/qoi", "ironrdp-session/qoi"]
 qoiz = ["qoiz-zstd"]
@@ -117,7 +117,10 @@ udp = [
 ]
 # MS-RDPEMT tunnel over the AVD Nano side transport (ICE) beside a gateway connection, opted into with the
 # `ironrdp_nano_side_transport:i:1` property.
-nano-side = ["nano", "udp", "gateway", "dep:rand", "ironrdp-rdpeudp-tokio/ice"]
+nano-side = ["nano", "udp", "gateway", "dep:ironrdp-rdpnano", "dep:rand", "ironrdp-rdpeudp-tokio/ice"]
+# Nano transport capability during Azure Virtual Desktop orchestration, opted into with the `ironrdp_nano_transport:i:1`
+# property.
+avd-nano = ["gateway", "entra-auth", "dep:ironrdp-rdpnano"]
 entra-auth = [
     "dep:base64",
     "dep:picky",
@@ -164,6 +167,7 @@ all = [
     "udp",
     "nano",
     "nano-side",
+    "avd-nano",
     "usb",
     "pnp",
     "audio-endpoints",

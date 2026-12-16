@@ -116,7 +116,7 @@ impl SideStreamReader {
             return Ok(());
         }
         let position = self.position_of(sequence);
-        if position >= self.next_position {
+        if self.next_position <= position {
             self.pending.entry(position).or_insert_with(|| data.to_vec());
         }
         Ok(())
@@ -137,7 +137,7 @@ impl SideStreamReader {
         let half = SEQUENCE_SPACE / 2;
         if candidate + half < self.next_position {
             candidate + SEQUENCE_SPACE
-        } else if candidate > self.next_position + half && candidate >= SEQUENCE_SPACE {
+        } else if self.next_position + half < candidate && SEQUENCE_SPACE <= candidate {
             candidate - SEQUENCE_SPACE
         } else {
             candidate

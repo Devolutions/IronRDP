@@ -1,9 +1,10 @@
 //! TLS and the MS-RDPEMT tunnel over an in-memory byte stream, standing in for the AVD side transport's stream.
 
+use core::time::Duration;
 use std::sync::Arc;
 
 use ironrdp_rdpemt::TunnelConfig;
-use ironrdp_rdpeudp_tokio::{StreamTunnelConfig, accept_tunnel_over_stream, connect_tunnel_over_stream};
+use ironrdp_rdpeudp_tokio::{StreamTunnelConfig, UdpTransport, accept_tunnel_over_stream, connect_tunnel_over_stream};
 
 fn server_identity() -> (Arc<tokio_rustls::rustls::ServerConfig>, Vec<u8>) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("generate cert");
@@ -80,4 +81,31 @@ async fn tunnel_with_another_cookie_is_rejected() {
     let client = connect_tunnel_over_stream(client_io, StreamTunnelConfig::new("localhost".to_owned(), wrong)).await;
     assert!(client.is_err(), "the client must not see an established tunnel");
     assert!(server.await.expect("server join").is_err());
+}
+
+// oracle: mutant a tunnel over a stream that reports itself alive after the stream ended
+#[tokio::test]
+async fn tunnel_over_a_stream_is_alive_until_the_stream_ends() {
+    let (server_tls, cert_der) = server_identity();
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+
+    let server = tokio::spawn(accept_tunnel_over_stream(server_io, server_tls, tunnel_config()));
+    let mut config = StreamTunnelConfig::new("localhost".to_owned(), tunnel_config());
+    config.main_server_certificate = Some(cert_der);
+    let client = UdpTransport::from(
+        connect_tunnel_over_stream(client_io, config)
+            .await
+            .expect("client tunnel"),
+    );
+    let server = server.await.expect("server join").expect("server tunnel");
+    assert!(client.is_alive());
+
+    server.shutdown().await.expect("server shutdown");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while client.is_alive() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the tunnel should end with its stream");
 }

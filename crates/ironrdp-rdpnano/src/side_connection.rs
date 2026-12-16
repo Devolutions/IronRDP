@@ -82,7 +82,7 @@ pub struct SideTransportConfig {
     /// Silence after which the transport closes: the raw UDP filter's network inactivity timeout.
     pub inactivity_timeout_ms: u64,
     pub smiles_framing: SmilesFraming,
-    /// Interval of the payload type 104 keepalive; `None` or zero sends none.
+    /// Interval of the payload type 104 keepalive; `None` or zero sends none, which is IronRDP's choice.
     ///
     /// The session host closes a link silent for 16.5 seconds and sends this keepalive every 4 seconds.
     pub keepalive_interval_ms: Option<u64>,

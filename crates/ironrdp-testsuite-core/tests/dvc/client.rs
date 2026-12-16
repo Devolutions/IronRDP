@@ -774,9 +774,9 @@ fn soft_sync_selecting_a_pending_tunnel_is_answered_once_the_tunnel_is_up() {
     assert_eq!(client.tunnel_for_channel(7), Some(SoftSyncTunnelType::RELIABLE_UDP));
 }
 
-// oracle: spec MS-RDPEDYC 3.2.5.3.1 (the server sends the channels' data on the tunnel once it sends the request)
+// oracle: mutant a Soft-Sync request held for a tunnel that failed ends the session instead of being left unanswered
 #[test]
-fn soft_sync_held_for_a_tunnel_that_failed_is_refused() {
+fn soft_sync_held_for_a_tunnel_that_failed_is_left_unanswered() {
     let mut client = DrdynvcClient::new();
     client
         .attach_established_dynamic_channel(7, RecordedDvc::default())
@@ -786,11 +786,10 @@ fn soft_sync_held_for_a_tunnel_that_failed_is_refused() {
         .process(&reliable_udp_soft_sync_request(7))
         .expect("a request for a pending tunnel should be held");
 
-    assert!(
-        client
-            .settle_soft_sync_tunnel(SoftSyncTunnelType::RELIABLE_UDP, false)
-            .is_err()
-    );
+    let response = client
+        .settle_soft_sync_tunnel(SoftSyncTunnelType::RELIABLE_UDP, false)
+        .expect("a failed tunnel should not end the session");
+    assert!(response.is_none());
     assert!(!client.soft_sync_complete());
     assert_eq!(client.tunnel_for_channel(7), None);
 }

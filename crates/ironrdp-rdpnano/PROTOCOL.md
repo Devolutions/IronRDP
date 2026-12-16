@@ -4,6 +4,19 @@ No Microsoft Open Specification documents the Nano transport stack (`rdpnanoTran
 This note describes what IronRDP implements, following the Windows App 2.0.1747.0 client, so the `oracle: reference` markers in its tests have one place to point to.
 Fields whose meaning was not recovered are named after their offset and kept raw.
 
+## Sources
+
+Every section was written from a disassembly and decompilation of these files, read in IDA; addresses quoted in a section belong to the file it names:
+
+| File | Version | Sections |
+| --- | --- | --- |
+| `rdclientax.dll`, `msrdc.exe` | Windows App 2.0.1747.0 | Orchestration, side transport signaling, connection control, rendezvous link and service, ICE session description, containment switches |
+| `rdpnanoTransport.dll` | 3.2503.11002.47a90a1 | The stack's own layers: RTP framing through the FEC symbol header, the TCP/UDP bridge, the SMILES V3 header and the side transport stack |
+| Host files | See [Host side](#host-side) | Host side |
+
+No traffic between a Microsoft client and a Microsoft host was captured, and no IronRDP peer was run against either.
+An `oracle: reference` marker citing a section therefore pins this reading of the binaries, not observed bytes.
+
 ## Where the stack is used
 
 The client (`rdclientax.dll`) loads `rdpnanoTransport.dll` for three things:

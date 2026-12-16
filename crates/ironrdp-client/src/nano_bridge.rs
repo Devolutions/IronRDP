@@ -48,14 +48,8 @@ fn connection_id(config: &Config) -> u16 {
         .get::<i64>(CONNECTION_ID_PROPERTY)
         .and_then(|id| u16::try_from(id).ok())
         .filter(|id| *id != 0)
-        .unwrap_or_else(|| {
-            // The Windows App client draws its IDs uniformly from 1..=65535.
-            let random = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|elapsed| elapsed.subsec_nanos())
-                .unwrap_or(1);
-            u16::try_from(random % 65_535 + 1).unwrap_or(1)
-        })
+        // The Windows App client draws its IDs uniformly from 1..=65535.
+        .unwrap_or_else(|| rand::random_range(1..=u16::MAX))
 }
 
 async fn open_endpoint(endpoint: &str, connection_id: u16) -> std::io::Result<(BridgeStream, SocketAddr)> {

@@ -16,10 +16,15 @@ categories.workspace = true
 doctest = false
 test = false
 
+[features]
+default = []
+# DTLS on the bridge (`BridgeDtls::Client` and `BridgeDtls::Server`).
+dtls = ["dep:dimpl"]
+
 [dependencies]
 ironrdp-core = { path = "../ironrdp-core", version = "0.3", features = ["std"] }
 ironrdp-rdpnano = { path = "../ironrdp-rdpnano", version = "0.1.0", features = ["std"] } # public
-dimpl = { version = "0.9", default-features = false, features = ["rust-crypto"] }
+dimpl = { version = "0.9", default-features = false, features = ["rust-crypto"], optional = true }
 serde_json = "1" # public
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] } # public
 tracing = { version = "0.1", features = ["log"] }

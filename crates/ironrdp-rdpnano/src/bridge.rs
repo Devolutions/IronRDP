@@ -461,7 +461,7 @@ impl BridgeConnection {
             State::Probing(state) => {
                 if self.probe_deadline_ms.is_some_and(|deadline| deadline <= now_ms) {
                     self.probe_retries += 1;
-                    if self.probe_retries > MAX_PROBE_RETRIES {
+                    if MAX_PROBE_RETRIES < self.probe_retries {
                         self.close_with(BridgeCloseReason::ProbeTimeout);
                         return Ok(());
                     }
@@ -473,12 +473,12 @@ impl BridgeConnection {
                 }
             }
             State::Open => {
-                if now_ms >= self.last_receive_ms + self.config.keepalive_timeout_ms {
+                if self.last_receive_ms + self.config.keepalive_timeout_ms <= now_ms {
                     debug!("Bridge keepalive timeout");
                     self.close_with(BridgeCloseReason::KeepAliveTimeout);
                     return Ok(());
                 }
-                if now_ms >= self.next_keepalive_ms {
+                if self.next_keepalive_ms <= now_ms {
                     self.send_keepalive(0);
                     self.next_keepalive_ms = now_ms + self.config.keepalive_interval_ms;
                 }
@@ -566,7 +566,7 @@ impl BridgeConnection {
     fn send_probes(&mut self, now_ms: u64, first: bool) {
         let sizes: Vec<u16> = if first {
             alloc::vec![self.probe_size]
-        } else if self.probe_size >= DEFAULT_MTU {
+        } else if DEFAULT_MTU <= self.probe_size {
             let series = (0..PROBE_SERIES)
                 .map(|k| self.probe_size.saturating_sub(k * PROBE_SERIES_STEP))
                 .collect();

@@ -238,7 +238,7 @@ impl SrtpContext {
         let (sequence, ssrc) = sequence_and_ssrc(packet);
         if let Some(highest) = self.highest_sequence
             && sequence < highest
-            && highest - sequence > 0x8000
+            && 0x8000 < highest - sequence
         {
             self.rollover_counter = self.rollover_counter.wrapping_add(1);
         }
@@ -315,12 +315,12 @@ impl SrtpContext {
             return self.rollover_counter;
         };
         if highest < 0x8000 {
-            if sequence > highest && sequence - highest > 0x8000 {
+            if highest < sequence && 0x8000 < sequence - highest {
                 self.rollover_counter.wrapping_sub(1)
             } else {
                 self.rollover_counter
             }
-        } else if highest - 0x8000 > sequence {
+        } else if sequence < highest - 0x8000 {
             self.rollover_counter.wrapping_add(1)
         } else {
             self.rollover_counter
@@ -336,11 +336,11 @@ impl SrtpContext {
         let Some(highest) = self.highest_index() else {
             return Ok(());
         };
-        if index > highest {
+        if highest < index {
             return Ok(());
         }
         let age = highest - index;
-        if age >= REPLAY_WINDOW_SIZE || self.replay_window & (1 << age) != 0 {
+        if REPLAY_WINDOW_SIZE <= age || self.replay_window & (1 << age) != 0 {
             return Err(SrtpError::Replayed);
         }
         Ok(())
@@ -351,7 +351,7 @@ impl SrtpContext {
             Some(highest) if index <= highest => self.replay_window |= 1 << (highest - index),
             Some(highest) => {
                 let shift = index - highest;
-                self.replay_window = if shift >= REPLAY_WINDOW_SIZE {
+                self.replay_window = if REPLAY_WINDOW_SIZE <= shift {
                     1
                 } else {
                     (self.replay_window << shift) | 1

@@ -11,12 +11,14 @@ use core::task::{Context, Poll};
 use std::io;
 use std::sync::{Arc, OnceLock};
 
+#[cfg(feature = "dtls")]
 use dimpl::{Config, Dtls, DtlsCertificate, Output};
 use ironrdp_core::{decode, encode_vec};
 use ironrdp_rdpnano::PayloadType;
+#[cfg(feature = "dtls")]
+use ironrdp_rdpnano::bridge::DTLS_HANDSHAKE_PAYLOAD_TYPE;
 use ironrdp_rdpnano::bridge::{
     BridgeCloseReason, BridgeConfig, BridgeConnection, BridgeEvent, BridgePacket, BridgeRole,
-    DTLS_HANDSHAKE_PAYLOAD_TYPE,
 };
 use ironrdp_rdpnano::rtp::{self, RtpHeader, RtpPacket};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf, WriteHalf};
@@ -42,6 +44,7 @@ const LOCAL_READ: usize = 16 * 1024;
 const MAX_HELD: usize = 256 * 1024;
 
 /// DTLS overhead budgeted per secure payload: record header, explicit nonce and authentication tag.
+#[cfg(feature = "dtls")]
 const DTLS_OVERHEAD: usize = 13 + 8 + 16;
 
 /// Datagram socket the bridge runs on.
@@ -108,30 +111,34 @@ impl BridgeDatagrams for UdpPeer {
 }
 
 /// DTLS identity: a DER certificate and its DER private key (PKCS#8 or SEC1) on curve P-256 or P-384.
+#[cfg(feature = "dtls")]
 #[derive(Clone)]
 pub struct BridgeIdentity {
     pub certificate_der: Vec<u8>,
     pub private_key_der: Vec<u8>,
 }
 
+#[cfg(feature = "dtls")]
 impl fmt::Debug for BridgeIdentity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BridgeIdentity").finish_non_exhaustive()
     }
 }
 
-/// DTLS settings of a bridge (`Bridge.EnableDTLSOverUDP`).
+/// DTLS settings of a bridge (`Bridge.EnableDTLSOverUDP`); the `dtls` feature adds the DTLS roles.
 #[derive(Debug, Clone)]
 pub enum BridgeDtls {
     /// No DTLS.
     Disabled,
     /// DTLS client; the server's certificate must equal `pinned_server_certificate` byte for byte, as the Windows App
     /// client compares it with the certificate of the bridge's TCP/TLS connection.
+    #[cfg(feature = "dtls")]
     Client {
         identity: BridgeIdentity,
         pinned_server_certificate: Vec<u8>,
     },
     /// DTLS server presenting `identity`.
+    #[cfg(feature = "dtls")]
     Server { identity: BridgeIdentity },
 }
 
@@ -209,6 +216,7 @@ impl AsyncWrite for BridgeStream {
 
 /// Opens the client side of a bridge.
 pub async fn connect_bridge<D: BridgeDatagrams>(datagrams: D, options: BridgeOptions) -> io::Result<BridgeStream> {
+    #[cfg(feature = "dtls")]
     if matches!(options.dtls, BridgeDtls::Server { .. }) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -220,6 +228,7 @@ pub async fn connect_bridge<D: BridgeDatagrams>(datagrams: D, options: BridgeOpt
 
 /// Opens the server side of a bridge once a client probes it.
 pub async fn accept_bridge<D: BridgeDatagrams>(datagrams: D, options: BridgeOptions) -> io::Result<BridgeStream> {
+    #[cfg(feature = "dtls")]
     if matches!(options.dtls, BridgeDtls::Client { .. }) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -233,6 +242,7 @@ async fn open<D: BridgeDatagrams>(datagrams: D, options: BridgeOptions, role: Br
     let epoch = Instant::now();
     let mut config = BridgeConfig::new(role, options.connection_id);
     config.first_probe_size = options.first_probe_size;
+    #[cfg(feature = "dtls")]
     if !matches!(options.dtls, BridgeDtls::Disabled) {
         config.secure_overhead = DTLS_OVERHEAD;
     }
@@ -246,11 +256,15 @@ async fn open<D: BridgeDatagrams>(datagrams: D, options: BridgeOptions, role: Br
         bridge,
         learn_connection_id: role == BridgeRole::Server,
         dtls_settings: options.dtls,
+        #[cfg(feature = "dtls")]
         dtls: None,
         epoch,
         opened: Some(opened_tx),
+        #[cfg(feature = "dtls")]
         dtls_timeout: None,
+        #[cfg(feature = "dtls")]
         pending_records: Vec::new(),
+        #[cfg(feature = "dtls")]
         out: vec![0; MAX_DATAGRAM],
     };
     // Aborted on every way out but success, including this future being dropped.
@@ -288,11 +302,15 @@ struct Driver<D> {
     bridge: BridgeConnection,
     learn_connection_id: bool,
     dtls_settings: BridgeDtls,
+    #[cfg(feature = "dtls")]
     dtls: Option<Dtls>,
     epoch: Instant,
     opened: Option<oneshot::Sender<io::Result<u16>>>,
+    #[cfg(feature = "dtls")]
     dtls_timeout: Option<std::time::Instant>,
+    #[cfg(feature = "dtls")]
     pending_records: Vec<(PayloadType, Vec<u8>)>,
+    #[cfg(feature = "dtls")]
     out: Vec<u8>,
 }
 
@@ -338,6 +356,7 @@ impl<D: BridgeDatagrams> Driver<D> {
                 Wake::Delivered(written) => received.delivered(written)?,
                 Wake::Timer => {
                     self.bridge.handle_timeout(now).map_err(io::Error::other)?;
+                    #[cfg(feature = "dtls")]
                     if let Some(dtls) = &mut self.dtls
                         && self.dtls_timeout.is_some_and(|at| at <= std::time::Instant::now())
                     {
@@ -354,11 +373,12 @@ impl<D: BridgeDatagrams> Driver<D> {
             .bridge
             .poll_timeout()
             .map(|at| self.epoch + Duration::from_millis(at));
-        let dtls = self.dtls_timeout.map(Instant::from_std);
-        match (bridge, dtls) {
+        #[cfg(feature = "dtls")]
+        let bridge = match (bridge, self.dtls_timeout.map(Instant::from_std)) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
-        }
+        };
+        bridge
     }
 
     /// Returns whether the bridge closed.
@@ -396,15 +416,21 @@ impl<D: BridgeDatagrams> Driver<D> {
     }
 
     fn start_security(&mut self) -> io::Result<()> {
-        let (identity, active) = match &self.dtls_settings {
+        match self.dtls_settings.clone() {
             BridgeDtls::Disabled => {
                 let now = self.now_ms();
                 self.bridge.security_established(now);
-                return Ok(());
+                Ok(())
             }
-            BridgeDtls::Client { identity, .. } => (identity, true),
-            BridgeDtls::Server { identity } => (identity, false),
-        };
+            #[cfg(feature = "dtls")]
+            BridgeDtls::Client { identity, .. } => self.start_dtls(&identity, true),
+            #[cfg(feature = "dtls")]
+            BridgeDtls::Server { identity } => self.start_dtls(&identity, false),
+        }
+    }
+
+    #[cfg(feature = "dtls")]
+    fn start_dtls(&mut self, identity: &BridgeIdentity, active: bool) -> io::Result<()> {
         let certificate = DtlsCertificate {
             certificate: identity.certificate_der.clone(),
             private_key: identity.private_key_der.clone(),
@@ -438,24 +464,22 @@ impl<D: BridgeDatagrams> Driver<D> {
         }
         let payload_type = packet.header.payload_type;
 
-        let Some(dtls) = &mut self.dtls else {
-            return self
-                .bridge
-                .handle_packet(now, payload_type, packet.payload)
-                .map_err(io::Error::other);
-        };
-        if payload_type == PayloadType::CONNECTION_PROBER {
-            return self
-                .bridge
-                .handle_packet(now, payload_type, packet.payload)
-                .map_err(io::Error::other);
+        // Prober packets bypass DTLS.
+        #[cfg(feature = "dtls")]
+        if payload_type != PayloadType::CONNECTION_PROBER
+            && let Some(dtls) = &mut self.dtls
+        {
+            dtls.handle_packet(packet.payload).map_err(dtls_error)?;
+            return self.drain_dtls(now, payload_type);
         }
-        dtls.handle_packet(packet.payload).map_err(dtls_error)?;
-        self.drain_dtls(now, payload_type)
+        self.bridge
+            .handle_packet(now, payload_type, packet.payload)
+            .map_err(io::Error::other)
     }
 
     /// Collects DTLS output: records go out with the handshake payload type, decrypted data goes to the bridge with
     /// the payload type of the datagram that carried it.
+    #[cfg(feature = "dtls")]
     fn drain_dtls(&mut self, now: u64, payload_type: PayloadType) -> io::Result<()> {
         let mut packets = Vec::new();
         let mut received = Vec::new();
@@ -513,11 +537,14 @@ impl<D: BridgeDatagrams> Driver<D> {
 
     async fn flush(&mut self) -> io::Result<()> {
         let now = self.now_ms();
-        if self.dtls.is_some() {
-            self.drain_dtls(now, DTLS_HANDSHAKE_PAYLOAD_TYPE)?;
-        }
-        for (payload_type, record) in core::mem::take(&mut self.pending_records) {
-            self.send(payload_type, &record).await?;
+        #[cfg(feature = "dtls")]
+        {
+            if self.dtls.is_some() {
+                self.drain_dtls(now, DTLS_HANDSHAKE_PAYLOAD_TYPE)?;
+            }
+            for (payload_type, record) in core::mem::take(&mut self.pending_records) {
+                self.send(payload_type, &record).await?;
+            }
         }
         while let Some(packet) = self.bridge.poll_transmit(now) {
             self.send_packet(packet).await?;
@@ -526,26 +553,29 @@ impl<D: BridgeDatagrams> Driver<D> {
     }
 
     async fn send_packet(&mut self, packet: BridgePacket) -> io::Result<()> {
-        let Some(dtls) = self.dtls.as_mut().filter(|_| packet.secure) else {
-            return self.send(packet.payload_type, &packet.payload).await;
-        };
-        dtls.send_application_data(&packet.payload).map_err(dtls_error)?;
-        let mut records = Vec::new();
-        loop {
-            match dtls.poll_output(&mut self.out) {
-                Output::Packet(record) => records.push(record.to_vec()),
-                Output::BufferTooSmall { needed } => self.out.resize(needed, 0),
-                Output::Timeout(at) => {
-                    self.dtls_timeout = Some(at);
-                    break;
+        #[cfg(feature = "dtls")]
+        if packet.secure
+            && let Some(dtls) = self.dtls.as_mut()
+        {
+            dtls.send_application_data(&packet.payload).map_err(dtls_error)?;
+            let mut records = Vec::new();
+            loop {
+                match dtls.poll_output(&mut self.out) {
+                    Output::Packet(record) => records.push(record.to_vec()),
+                    Output::BufferTooSmall { needed } => self.out.resize(needed, 0),
+                    Output::Timeout(at) => {
+                        self.dtls_timeout = Some(at);
+                        break;
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
+            for record in records {
+                self.send(packet.payload_type, &record).await?;
+            }
+            return Ok(());
         }
-        for record in records {
-            self.send(packet.payload_type, &record).await?;
-        }
-        Ok(())
+        self.send(packet.payload_type, &packet.payload).await
     }
 
     async fn send(&self, payload_type: PayloadType, payload: &[u8]) -> io::Result<()> {
@@ -576,6 +606,7 @@ async fn sleep_until_opt(at: Option<Instant>) {
     }
 }
 
+#[cfg(feature = "dtls")]
 fn dtls_error(error: dimpl::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("DTLS: {error}"))
 }

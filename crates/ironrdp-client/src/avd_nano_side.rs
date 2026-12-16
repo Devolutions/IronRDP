@@ -29,6 +29,7 @@
 use core::fmt;
 use core::time::Duration;
 
+use anyhow::Context as _;
 use ironrdp_core::{AsAny, encode_vec};
 use ironrdp_pdu::PduResult;
 use ironrdp_pdu::gcc::ChannelName;
@@ -178,13 +179,13 @@ pub async fn run_side_tunnel(
     request: SideTunnelRequest,
     settings: SideTunnelSettings,
     events: &mpsc::Sender<SideTunnelEvent>,
-) -> Result<UdpTransport, String> {
+) -> anyhow::Result<UdpTransport> {
     let gathered = ironrdp_rdpeudp_tokio::gather_ice_candidates(IceGatherConfig {
         servers: Vec::new(),
         timeout: STEP_TIMEOUT,
     })
     .await
-    .map_err(|error| format!("gather ICE candidates: {error}"))?;
+    .context("gather ICE candidates")?;
     let description = IceSessionDescription {
         username: gathered.credentials().username_fragment.clone(),
         password: gathered.credentials().password.clone(),
@@ -198,17 +199,17 @@ pub async fn run_side_tunnel(
             .collect(),
     };
     if description.candidates.is_empty() {
-        return Err("no local ICE candidate translates to the session description".to_owned());
+        anyhow::bail!("no local ICE candidate translates to the session description");
     }
     let pdu = encode_vec(&IceInfoPdu {
         sideband_type: SidebandType::new(SidebandSource::Ice, ICE_MESSAGE_SESSION_DESCRIPTION, 0),
         data: description.to_json(),
     })
-    .map_err(|error| format!("encode ICE description: {error}"))?;
+    .context("encode ICE description")?;
     events
         .send(SideTunnelEvent::ConnectionControl(pdu))
         .await
-        .map_err(|_| "session ended".to_owned())?;
+        .map_err(|_| anyhow::anyhow!("session ended"))?;
 
     let host = request.host_description;
     let connection = ironrdp_rdpeudp_tokio::connect_ice(
@@ -224,7 +225,7 @@ pub async fn run_side_tunnel(
         STEP_TIMEOUT,
     )
     .await
-    .map_err(|error| format!("ICE: {error}"))?;
+    .context("ICE")?;
     debug!(peer = ?connection.peer_addr(), "ICE selected a path to the session host");
 
     let side_config = SideTransportConfig {
@@ -234,7 +235,7 @@ pub async fn run_side_tunnel(
     let stream =
         ironrdp_rdpnano_tokio::side_transport::connect_side_transport(IceLink(connection), side_config, STEP_TIMEOUT)
             .await
-            .map_err(|error| format!("side transport: {error}"))?;
+            .context("side transport")?;
 
     let tunnel = ironrdp_rdpeudp_tokio::connect_tunnel_over_stream(
         stream,
@@ -251,7 +252,7 @@ pub async fn run_side_tunnel(
         },
     )
     .await
-    .map_err(|error| format!("tunnel: {error}"))?;
+    .context("tunnel")?;
     info!("MS-RDPEMT tunnel is up over the side transport");
     Ok(UdpTransport::from(tunnel))
 }
@@ -275,7 +276,7 @@ impl SideTunnelTask {
                     let _ = sender.send(SideTunnelEvent::Established(transport)).await;
                 }
                 Err(error) => {
-                    warn!(%error, "Side transport tunnel failed; staying on the main connection");
+                    warn!(error = %format_args!("{error:#}"), "Side transport tunnel failed; staying on the main connection");
                     let _ = sender.send(SideTunnelEvent::Failed).await;
                 }
             }
@@ -306,27 +307,20 @@ pub(crate) fn apply_event(
             let frame = active_stage.process_svc_processor_messages(ironrdp_svc::SvcProcessorMessages::<
                 ConnectionControlChannel,
             >::new(vec![SvcMessage::from(pdu)]))?;
-            Ok(vec![ironrdp_session::ActiveStageOutput::ResponseFrame(frame)])
+            return Ok(vec![ironrdp_session::ActiveStageOutput::ResponseFrame(frame)]);
         }
         SideTunnelEvent::Established(established) => {
             if transport.is_some() {
                 warn!("A reliable UDP tunnel is already up; dropping the side transport tunnel");
-                return settled(active_stage, true);
+            } else {
+                *transport = Some(established);
             }
-            *transport = Some(established);
-            settled(active_stage, true)
         }
-        // A reliable UDP tunnel already up stays ready.
-        SideTunnelEvent::Failed => settled(active_stage, transport.is_some()),
+        SideTunnelEvent::Failed => {}
     }
-}
-
-/// Answers a Soft-Sync request the host sent while the tunnel was being set up.
-fn settled(
-    active_stage: &mut ironrdp_session::ActiveStage,
-    ready: bool,
-) -> ironrdp_session::SessionResult<Vec<ironrdp_session::ActiveStageOutput>> {
-    match active_stage.settle_reliable_udp_dvc_tunnel(ready)? {
+    // Answers a Soft-Sync request the host sent while the tunnel was being set up; a reliable UDP tunnel already up
+    // stays ready when this one failed.
+    match active_stage.settle_reliable_udp_dvc_tunnel(transport.is_some())? {
         Some(frame) => Ok(vec![ironrdp_session::ActiveStageOutput::ResponseFrame(frame)]),
         None => Ok(Vec::new()),
     }

@@ -8,6 +8,7 @@ use ironrdp_rdpnano::side_connection::{
 use ironrdp_rdpnano::smiles::{FLAG_DATA, SmilesHeader};
 use ironrdp_rdpnano_tokio::bridge::BridgeDatagrams;
 use ironrdp_rdpnano_tokio::side_transport::{accept_side_transport, connect_side_transport};
+use rstest::rstest;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{Mutex, mpsc};
 use tokio::time::{Duration, timeout};
@@ -101,7 +102,7 @@ fn open_bare_pair() -> (SideTransportConnection, SideTransportConnection) {
     (client, server)
 }
 
-// oracle: property (a detecting client alternates its SYN framing, starting without a header)
+// oracle: mutant a detecting client that sends every SYN in the same framing
 #[test]
 fn detecting_client_alternates_the_syn_framing() {
     let mut client = SideTransportConnection::new(with_framing(client_config(), SmilesFraming::Detect), 0);
@@ -120,28 +121,28 @@ fn detecting_client_alternates_the_syn_framing() {
     assert_eq!(client.poll_transmit(1000).unwrap().unwrap(), bare);
 }
 
-// oracle: property (a detecting client opens with a server of either framing and then speaks that framing)
-#[test]
-fn detecting_client_follows_the_server_framing() {
-    for (server_framing, header_length) in [(SmilesFraming::None, 0), (SmilesFraming::Header, 5)] {
-        let mut client = SideTransportConnection::new(with_framing(client_config(), SmilesFraming::Detect), 0);
-        let mut server = SideTransportConnection::new(with_framing(server_config(), server_framing), 0);
-        client.start(0).unwrap();
-        deliver(0, &mut client, &mut server);
-        client.handle_timeout(500).unwrap();
-        deliver(500, &mut client, &mut server);
-        assert_eq!(server.poll_event(), Some(SideTransportEvent::Opened { mtu: MTU }));
-        deliver(500, &mut server, &mut client);
-        assert_eq!(client.poll_event(), Some(SideTransportEvent::Opened { mtu: MTU }));
+// oracle: mutant a detecting client that does not keep the framing of the server's SYN+ACK
+#[rstest]
+#[case::bare_server(SmilesFraming::None, 0)]
+#[case::header_server(SmilesFraming::Header, 5)]
+fn detecting_client_follows_the_server_framing(#[case] server_framing: SmilesFraming, #[case] header_length: usize) {
+    let mut client = SideTransportConnection::new(with_framing(client_config(), SmilesFraming::Detect), 0);
+    let mut server = SideTransportConnection::new(with_framing(server_config(), server_framing), 0);
+    client.start(0).unwrap();
+    deliver(0, &mut client, &mut server);
+    client.handle_timeout(500).unwrap();
+    deliver(500, &mut client, &mut server);
+    assert_eq!(server.poll_event(), Some(SideTransportEvent::Opened { mtu: MTU }));
+    deliver(500, &mut server, &mut client);
+    assert_eq!(client.poll_event(), Some(SideTransportEvent::Opened { mtu: MTU }));
 
-        client.write(b"after the handshake").unwrap();
-        let packet = client.poll_transmit(501).unwrap().unwrap();
-        // The raw UDP flag byte of a payload type 35 packet, after the SMILES framing.
-        assert_eq!(packet[header_length + 7] & 0x1F, 0, "{server_framing:?}");
-        server.handle_link_packet(501, &packet).unwrap();
-        let received: Vec<u8> = core::iter::from_fn(|| server.read()).flatten().collect();
-        assert_eq!(received, b"after the handshake");
-    }
+    client.write(b"after the handshake").unwrap();
+    let packet = client.poll_transmit(501).unwrap().unwrap();
+    // The raw UDP flag byte of a payload type 35 packet, after the SMILES framing.
+    assert_eq!(packet[header_length + 7] & 0x1F, 0);
+    server.handle_link_packet(501, &packet).unwrap();
+    let received: Vec<u8> = core::iter::from_fn(|| server.read()).flatten().collect();
+    assert_eq!(received, b"after the handshake");
 }
 
 // oracle: reference rdpnanoTransport.dll 3.2503.11002.47a90a1 as recorded in crates/ironrdp-rdpnano/PROTOCOL.md §Host stack over ICE
@@ -201,31 +202,32 @@ fn host_fin_ack_is_confirmed_and_keepalive_is_not_a_close_step() {
     );
 }
 
-// oracle: property (a lost first SYN leaves a server of either framing waiting for the next attempt)
-#[test]
-fn server_drops_a_syn_in_the_other_framing_and_opens_on_the_next() {
-    for server_framing in [SmilesFraming::None, SmilesFraming::Header] {
-        let mut client = SideTransportConnection::new(with_framing(client_config(), SmilesFraming::Detect), 0);
-        let mut server = SideTransportConnection::new(with_framing(server_config(), server_framing), 0);
-        client.start(0).unwrap();
-        if server_framing == SmilesFraming::None {
-            // The bare SYN is lost; the server first sees the framed retransmission.
-            client.poll_transmit(0).unwrap().unwrap();
-            client.handle_timeout(500).unwrap();
-        }
-        deliver(500, &mut client, &mut server);
-        assert_eq!(server.poll_event(), None, "{server_framing:?}");
-        assert_eq!(server.poll_transmit(500).unwrap(), None, "{server_framing:?}");
-
-        client.handle_timeout(1000).unwrap();
-        deliver(1000, &mut client, &mut server);
-        assert_eq!(server.poll_event(), Some(SideTransportEvent::Opened { mtu: MTU }));
-        deliver(1000, &mut server, &mut client);
-        assert_eq!(client.poll_event(), Some(SideTransportEvent::Opened { mtu: MTU }));
+// oracle: mutant a server that fails, or answers, on a SYN in the other framing instead of waiting for the next attempt
+#[rstest]
+#[case::bare_server_gets_a_framed_syn(SmilesFraming::None)]
+#[case::header_server_gets_a_bare_syn(SmilesFraming::Header)]
+fn server_drops_a_syn_in_the_other_framing_and_opens_on_the_next(#[case] server_framing: SmilesFraming) {
+    // The client's first SYN is bare and its retransmission framed.
+    let mut client = SideTransportConnection::new(with_framing(client_config(), SmilesFraming::Detect), 0);
+    let mut server = SideTransportConnection::new(with_framing(server_config(), server_framing), 0);
+    client.start(0).unwrap();
+    if server_framing == SmilesFraming::None {
+        // The bare SYN is lost; the server first sees the framed retransmission.
+        client.poll_transmit(0).unwrap().unwrap();
+        client.handle_timeout(500).unwrap();
     }
+    deliver(500, &mut client, &mut server);
+    assert_eq!(server.poll_event(), None);
+    assert_eq!(server.poll_transmit(500).unwrap(), None);
+
+    client.handle_timeout(1000).unwrap();
+    deliver(1000, &mut client, &mut server);
+    assert_eq!(server.poll_event(), Some(SideTransportEvent::Opened { mtu: MTU }));
+    deliver(1000, &mut server, &mut client);
+    assert_eq!(client.poll_event(), Some(SideTransportEvent::Opened { mtu: MTU }));
 }
 
-// oracle: property (a packet in the other framing is dropped, not fatal, once the transport is open)
+// oracle: mutant an open transport that fails on a packet in the other framing instead of dropping it
 #[test]
 fn header_framed_transport_drops_a_bare_keepalive() {
     let mut client = SideTransportConnection::new(client_config(), 0);
@@ -260,7 +262,7 @@ fn server_drops_a_syn_carrying_another_cookie_hash() {
     assert_eq!(server.poll_event(), Some(SideTransportEvent::Opened { mtu: MTU }));
 }
 
-// oracle: property (a close step before the handshake neither closes nor answers)
+// oracle: mutant a close step before the handshake that closes or is answered
 #[test]
 fn close_step_before_the_handshake_is_dropped() {
     let mut server = SideTransportConnection::new(with_framing(server_config(), SmilesFraming::None), 0);
@@ -272,7 +274,7 @@ fn close_step_before_the_handshake_is_dropped() {
     assert!(!server.is_closed());
 }
 
-// oracle: property (a zero keepalive interval sends no keepalive)
+// oracle: mutant a zero keepalive interval that sends a keepalive on every timeout
 #[test]
 fn zero_keepalive_interval_sends_none() {
     let config = SideTransportConfig {
@@ -366,7 +368,7 @@ async fn tokio_side_transport_carries_a_byte_stream() {
     let _server_stream = server.await.unwrap().unwrap();
 }
 
-// oracle: property (dropping one stream closes the other well before the inactivity timeout)
+// oracle: mutant a dropped stream whose driver is stopped before it sends its FIN
 #[tokio::test]
 async fn dropped_side_transport_stream_sends_its_fin() {
     let (client_link, server_link) = memory_link_pair();
@@ -455,4 +457,15 @@ async fn side_transport_keeps_sending_while_its_reader_is_idle() {
         .unwrap()
         .unwrap();
     assert!(received == bulk);
+}
+
+// oracle: mutant a side transport opened in the role its configuration does not hold
+#[tokio::test]
+async fn side_transport_open_refuses_a_configuration_of_the_other_role() {
+    let (client_link, server_link) = memory_link_pair();
+
+    let connected = connect_side_transport(client_link, server_config(), TEST_TIMEOUT).await;
+    assert_eq!(connected.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    let accepted = accept_side_transport(server_link, client_config(), TEST_TIMEOUT).await;
+    assert_eq!(accepted.unwrap_err().kind(), io::ErrorKind::InvalidInput);
 }

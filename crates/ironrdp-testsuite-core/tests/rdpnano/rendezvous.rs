@@ -68,7 +68,7 @@ fn websocket_upgrade_headers() {
     assert!(header(&headers, "Authorization").is_empty());
 }
 
-// oracle: property redaction (tokens never appear in debug output)
+// oracle: mutant a Debug implementation that prints the rendezvous or gateway tokens
 #[test]
 fn debug_output_redacts_tokens() {
     let request = RendezvousRequest {

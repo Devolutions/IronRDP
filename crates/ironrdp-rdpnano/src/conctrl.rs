@@ -86,7 +86,7 @@ impl ChannelMove {
     /// Soft-Sync Request otherwise, including when the capabilities were never exchanged (`None`).
     pub fn for_negotiated_version(negotiated_version: Option<u16>) -> Self {
         match negotiated_version {
-            Some(version) if version >= CHANNEL_TRANSFER_MIN_VERSION => Self::ConnectionControl,
+            Some(version) if CHANNEL_TRANSFER_MIN_VERSION <= version => Self::ConnectionControl,
             _ => Self::SoftSync,
         }
     }

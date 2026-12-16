@@ -11,7 +11,7 @@ use std::io;
 use std::sync::Arc;
 
 use ironrdp_rdpnano::side_connection::{
-    SideCloseReason, SideTransportConfig, SideTransportConnection, SideTransportEvent,
+    SideCloseReason, SideRole, SideTransportConfig, SideTransportConnection, SideTransportEvent,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf, WriteHalf};
 use tokio::sync::oneshot;
@@ -42,6 +42,8 @@ const CLOSE_GRACE: Duration = Duration::from_secs(5);
 ///
 /// Dropping it closes the transport: the driver sends the bytes not yet acknowledged, then the FIN, and is stopped
 /// after [`CLOSE_GRACE`] or at once outside a Tokio runtime.
+/// The host's FIN and its answers are traced in `PROTOCOL.md`; sending the FIN when the stream is dropped is
+/// IronRDP's choice.
 pub struct SideTransportStream {
     stream: DuplexStream,
     mtu: u16,
@@ -107,6 +109,12 @@ pub async fn connect_side_transport<L: BridgeDatagrams>(
     config: SideTransportConfig,
     open_timeout: Duration,
 ) -> io::Result<SideTransportStream> {
+    if config.role != SideRole::Client {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "connecting needs a client configuration",
+        ));
+    }
     open(link, config, open_timeout).await
 }
 
@@ -116,6 +124,12 @@ pub async fn accept_side_transport<L: BridgeDatagrams>(
     config: SideTransportConfig,
     open_timeout: Duration,
 ) -> io::Result<SideTransportStream> {
+    if config.role != SideRole::Server {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "accepting needs a server configuration",
+        ));
+    }
     open(link, config, open_timeout).await
 }
 

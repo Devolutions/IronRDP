@@ -10,7 +10,7 @@ use ironrdp_pdu::{self as pdu, decode_err, encode_err, pdu_other_err};
 use ironrdp_svc::{ChannelFlags, CompressionCondition, SvcClientProcessor, SvcMessage, SvcProcessor};
 use pdu::PduResult;
 use pdu::gcc::ChannelName;
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 
 use crate::alloc::borrow::ToOwned as _;
 use crate::complete_data::CompleteData;
@@ -495,9 +495,12 @@ impl DrdynvcClient {
     ///
     /// Returns the Soft-Sync response of a held request once no tunnel it selects is still being set up.
     ///
+    /// A held request that selects `tunnel_type` when it is not ready is dropped without a response, which leaves every
+    /// dynamic channel on DRDYNVC (MS-RDPEDYC 3.2.5.3.1); data the server already sent on that tunnel is lost.
+    ///
     /// # Errors
     ///
-    /// Fails when the held request selects a tunnel that is not ready, as [`Self::process`] does.
+    /// Fails when the held request selects another tunnel that is not ready, as [`Self::process`] does.
     pub fn settle_soft_sync_tunnel(
         &mut self,
         tunnel_type: SoftSyncTunnelType,
@@ -512,6 +515,19 @@ impl DrdynvcClient {
         match self.deferred_soft_sync.take() {
             Some(request) if self.waits_on_pending_tunnel(&request) => {
                 self.deferred_soft_sync = Some(request);
+                Ok(None)
+            }
+            Some(request)
+                if !ready
+                    && request
+                        .channel_lists()
+                        .iter()
+                        .any(|list| list.tunnel_type() == tunnel_type) =>
+            {
+                warn!(
+                    ?tunnel_type,
+                    "A Soft-Sync request selects a tunnel that failed; leaving every dynamic channel on DRDYNVC"
+                );
                 Ok(None)
             }
             Some(request) => self.process_soft_sync_request(request).map(Some),

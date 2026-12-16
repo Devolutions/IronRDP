@@ -17,7 +17,7 @@ pub mod audio;
 pub mod audio_endpoints;
 #[cfg(all(feature = "gateway", feature = "entra-auth"))]
 pub mod avd;
-#[cfg(all(feature = "gateway", feature = "entra-auth"))]
+#[cfg(feature = "avd-nano")]
 pub mod avd_nano;
 #[cfg(feature = "nano-side")]
 pub mod avd_nano_side;
@@ -48,9 +48,6 @@ pub mod nano_bridge;
 // Only the interactive Entra tests use rstest.
 #[cfg(all(test, not(feature = "entra-auth")))]
 use rstest as _;
-// Only the AVD orchestration, which also needs `entra-auth`, uses the Nano codecs.
-#[cfg(all(feature = "gateway", not(feature = "entra-auth")))]
-use ironrdp_rdpnano as _;
 pub mod output_channel;
 #[cfg(feature = "pnp")]
 pub mod pnp;

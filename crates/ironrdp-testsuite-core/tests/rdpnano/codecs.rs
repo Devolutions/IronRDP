@@ -181,8 +181,21 @@ fn keepalive_padding_reaches_the_probe_size() {
 
     assert_eq!(encoded.len(), 1200);
     assert_eq!(encoded[..8], [0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
-    assert!(encoded[8..].iter().all(|byte| *byte == 0));
     assert_eq!(decode::<KeepAlivePdu>(&encoded).unwrap(), pdu);
+}
+
+// oracle: mutant keepalive padding that carries leftover bytes instead of zeros (the Windows App client does not zero
+// its padding; zeroing it is this crate's choice)
+#[test]
+fn keepalive_padding_is_zero() {
+    let pdu = KeepAlivePdu {
+        padded_size: 1200,
+        ..KeepAlivePdu::new(1)
+    };
+
+    let encoded = encode_vec(&pdu).unwrap();
+
+    assert!(encoded[8..].iter().all(|byte| *byte == 0));
 }
 
 // oracle: reference Windows App 2.0.1747.0 client as recorded in crates/ironrdp-rdpnano/PROTOCOL.md §Keepalive

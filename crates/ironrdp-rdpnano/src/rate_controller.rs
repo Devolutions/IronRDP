@@ -313,7 +313,7 @@ impl RateController {
             self.fill_ack(now_ms, &mut packet);
         }
         let lowest = self.lowest_tracked();
-        if lowest > self.peer_cumulative {
+        if self.peer_cumulative < lowest {
             packet.ack_of_acks = Some(low16(lowest));
         }
         if self.packets_sent.is_multiple_of(DELAY_ACK_INFO_PERIOD) {
@@ -380,7 +380,7 @@ impl RateController {
             .pacing_credit
             .saturating_add(rate.saturating_mul(elapsed) / 1000)
             .min(burst.max(1));
-        if self.pacing_credit > 0 {
+        if 0 < self.pacing_credit {
             return true;
         }
         let deficit = u64::try_from(1 - self.pacing_credit).unwrap_or(0);
@@ -427,7 +427,7 @@ impl RateController {
             return Ok(());
         };
         let retransmissions = packet.retransmissions + 1;
-        if retransmissions > self.config.max_retransmissions {
+        if self.config.max_retransmissions < retransmissions {
             return Err(RateControlError::RetryLimitExceeded);
         }
         trace!(sequence, retransmissions, "Retransmitting");
@@ -472,7 +472,7 @@ impl RateController {
     fn handle_ack(&mut self, now_ms: u64, ack: &UrcpAck) -> Result<(), RateControlError> {
         let highest_sent = self.next_sequence.saturating_sub(1);
         let acked = unwrap_sequence_number(ack.sequence_number, highest_sent);
-        if acked >= self.next_sequence {
+        if self.next_sequence <= acked {
             return Err(RateControlError::AckOfUnsentPacket(acked));
         }
         let covered: Vec<u64> = self.in_flight.range(..=acked).map(|(sequence, _)| *sequence).collect();
@@ -500,7 +500,7 @@ impl RateController {
                     for bit in 0..7 {
                         if bitmap & (1 << bit) != 0 {
                             let received = sequence + bit;
-                            if received >= self.next_sequence {
+                            if self.next_sequence <= received {
                                 return Err(RateControlError::AckOfUnsentPacket(received));
                             }
                             self.acknowledge(now_ms, received);
@@ -511,9 +511,9 @@ impl RateController {
                 }
                 AckVectorEntry::RunLength { received, length } => {
                     let length = u64::from(length);
-                    if received && length > 0 {
+                    if received && 0 < length {
                         let last = sequence + length - 1;
-                        if last >= self.next_sequence {
+                        if self.next_sequence <= last {
                             return Err(RateControlError::AckOfUnsentPacket(last));
                         }
                         for acked in sequence..=last {
@@ -549,7 +549,7 @@ impl RateController {
 
     fn handle_ack_of_acks(&mut self, low: u16) {
         let lowest = unwrap_sequence_number(low, self.highest_received);
-        if lowest > self.cumulative {
+        if self.cumulative < lowest {
             self.cumulative = lowest;
             self.received_above = self.received_above.split_off(&lowest);
             self.advance_cumulative();
@@ -585,7 +585,7 @@ impl RateController {
                     info.max_delayed_acks
                 }),
         );
-        if !self.received_above.is_empty() || self.unacked_count > max_delayed + 1 {
+        if !self.received_above.is_empty() || max_delayed + 1 < self.unacked_count {
             self.ack_immediately = true;
         }
         Some(payload)
@@ -602,7 +602,7 @@ impl RateController {
 
     fn ack_due(&self, now_ms: u64) -> bool {
         match self.ack_pending_since {
-            Some(since) => self.ack_immediately || now_ms >= since + self.delayed_ack_timeout_ms(),
+            Some(since) => self.ack_immediately || since + self.delayed_ack_timeout_ms() <= now_ms,
             None => false,
         }
     }
@@ -647,7 +647,7 @@ impl RateController {
             while run < 63 && sequence + run <= self.highest_received && received(sequence + run) == state {
                 run += 1;
             }
-            if run > 7 {
+            if 7 < run {
                 entries.push(AckVectorEntry::RunLength {
                     received: state,
                     length: u8::try_from(run).unwrap_or(63),

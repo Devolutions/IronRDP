@@ -46,7 +46,12 @@ impl NanoNegotiation {
     /// Protocol configuration to send: `default` unchanged unless the option is on.
     pub(crate) fn protocol_config(self, default: &str) -> String {
         if self.enabled {
-            advertise_nano_capability(default).unwrap_or_else(|| default.to_owned())
+            advertise_nano_capability(default).unwrap_or_else(|| {
+                tracing::warn!(
+                    "The protocol configuration has no transport capabilities; the Nano capability is not advertised"
+                );
+                default.to_owned()
+            })
         } else {
             default.to_owned()
         }
@@ -61,7 +66,12 @@ impl NanoNegotiation {
 /// Protocol configuration of the repeated orchestration: `default` without the Nano capability, which the default
 /// configuration announces too.
 pub(crate) fn fallback_config(default: &str) -> String {
-    withdraw_nano_capability(default).unwrap_or_else(|| default.to_owned())
+    withdraw_nano_capability(default).unwrap_or_else(|| {
+        tracing::warn!(
+            "The protocol configuration has no transport capabilities; the Nano capability is not withdrawn"
+        );
+        default.to_owned()
+    })
 }
 
 /// Removes the Nano capability from a protocol configuration, so that the server cannot select the Nano stack.
