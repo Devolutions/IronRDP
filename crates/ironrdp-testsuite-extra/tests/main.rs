@@ -16,6 +16,7 @@ mod dvc_pipe_proxy;
 mod dynamic_channel;
 mod e2e;
 mod gateway_detect;
+mod media_redirection;
 mod outbound_queue;
 mod playback_device;
 mod rdpdr_completion;

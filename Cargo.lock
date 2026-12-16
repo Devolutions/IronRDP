@@ -2911,6 +2911,8 @@ dependencies = [
  "ironrdp-rdpeudp-tokio",
  "ironrdp-rdpeusb",
  "ironrdp-rdpeusb-native",
+ "ironrdp-rdpev",
+ "ironrdp-rdpev-native",
  "ironrdp-rdpevor",
  "ironrdp-rdpewa",
  "ironrdp-rdpewa-native",
@@ -3192,6 +3194,7 @@ dependencies = [
  "ironrdp-rdpetxt",
  "ironrdp-rdpeudp",
  "ironrdp-rdpeusb",
+ "ironrdp-rdpev",
  "ironrdp-rdpexps",
  "ironrdp-rdpsnd",
  "ironrdp-rdptwain",
@@ -3604,6 +3607,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironrdp-rdpev"
+version = "0.1.0"
+dependencies = [
+ "ironrdp-core 0.3.1",
+ "ironrdp-dvc",
+ "ironrdp-pdu",
+ "ironrdp-svc",
+ "tracing",
+]
+
+[[package]]
+name = "ironrdp-rdpev-native"
+version = "0.1.0"
+dependencies = [
+ "ironrdp-pdu",
+ "ironrdp-rdpev",
+ "ironrdp-rdpsnd",
+ "ironrdp-rdpsnd-native",
+ "tracing",
+ "windows",
+]
+
+[[package]]
 name = "ironrdp-rdpevor"
 version = "0.2.0"
 dependencies = [
@@ -3925,6 +3951,7 @@ dependencies = [
  "ironrdp-rdpetxt",
  "ironrdp-rdpeudp",
  "ironrdp-rdpeusb",
+ "ironrdp-rdpev",
  "ironrdp-rdpevor",
  "ironrdp-rdpewa",
  "ironrdp-rdpexps",
@@ -3995,6 +4022,8 @@ dependencies = [
  "ironrdp-rdpeudp",
  "ironrdp-rdpeudp-tokio",
  "ironrdp-rdpeusb",
+ "ironrdp-rdpev",
+ "ironrdp-rdpev-native",
  "ironrdp-rdpsnd",
  "ironrdp-rdpsnd-native",
  "ironrdp-rdptwain",

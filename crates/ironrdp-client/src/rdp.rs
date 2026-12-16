@@ -3161,6 +3161,17 @@ fn build_connector(
         drdynvc = crate::video::attach(drdynvc, &config.channels.video, config.channels.h264_decoder.as_ref());
     }
 
+    // MS-RDPEV TSMF video redirection.
+    #[cfg(feature = "tsmf")]
+    {
+        // Without the sound channel built in, the remote computer's sound never plays here.
+        #[cfg(feature = "sound")]
+        let sound = config.channels.sound;
+        #[cfg(not(feature = "sound"))]
+        let sound = false;
+        drdynvc = crate::media_redirection::attach_tsmf(drdynvc, config.channels.tsmf, sound);
+    }
+
     // MS-RDPECAM camera redirection.
     #[cfg(all(windows, feature = "camera"))]
     {
@@ -5387,6 +5398,9 @@ async fn active_session(
     #[cfg(feature = "telemetry")]
     let mut connection_telemetry = crate::telemetry::ConnectionTelemetry::new(connection_started);
 
+    #[cfg(feature = "tsmf")]
+    let mut media_redirection = crate::media_redirection::MediaRedirection::default();
+
     let disconnect_reason = 'outer: loop {
         let shutting_down = graceful_shutdown_sent && initial_outputs.is_none();
         let resize_deadline = resize_queue.deadline();
@@ -5395,6 +5409,10 @@ async fn active_session(
         let video_deadline = crate::video::deadline(&active_stage);
         #[cfg(not(feature = "video"))]
         let video_deadline: Option<tokio::time::Instant> = None;
+        #[cfg(feature = "tsmf")]
+        let media_deadline = crate::media_redirection::deadline(&mut media_redirection, &active_stage);
+        #[cfg(not(feature = "tsmf"))]
+        let media_deadline: Option<tokio::time::Instant> = None;
         let mut malformed_bitmap_redraw_queued = false;
         let clipboard_event = async {
             #[cfg(any(
@@ -6113,6 +6131,10 @@ async fn active_session(
                     // Due video pictures are composited below.
                     ActiveSessionIteration::outputs(Vec::new())
                 }
+                _ = sleep_until_deadline(media_deadline) => {
+                    // Due media pictures and notifications are handled below.
+                    ActiveSessionIteration::outputs(Vec::new())
+                }
                 _ = sleep_until_deadline(input_batch_deadline) => {
                     match input_batcher.flush(tokio::time::Instant::now()) {
                         Some(events) => process_input(&mut active_stage, &mut image, &events)?,
@@ -6166,6 +6188,18 @@ async fn active_session(
             &mut iteration.dvc_batch,
         )? {
             // A tunneled request's reply route does not apply to the video notifications.
+            iteration.reply_tunnel = None;
+        }
+
+        #[cfg(feature = "tsmf")]
+        if crate::media_redirection::present(
+            &mut media_redirection,
+            &mut active_stage,
+            &mut image,
+            &mut iteration.outputs,
+            &mut iteration.dvc_batch,
+        )? {
+            // A tunneled request's reply route does not apply to the media notifications.
             iteration.reply_tunnel = None;
         }
 

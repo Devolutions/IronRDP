@@ -1,0 +1,74 @@
+use ironrdp_rdpev::h264::{parse_mpeg2_video_info, to_annex_b};
+
+// oracle: spec ITU-T H.264 §B.1.1 (start code prefix 0x000001 before each NAL unit)
+#[test]
+fn length_prefixed_nal_units_become_annex_b() {
+    let sample = [
+        0, 0, 0, 2, 0x65, 0xAA, // 2-byte IDR slice
+        0, 0, 0, 1, 0x06, // 1-byte SEI
+    ];
+    let mut out = Vec::new();
+    assert!(to_annex_b(&sample, 4, &mut out));
+    assert_eq!(out, [0, 0, 0, 1, 0x65, 0xAA, 0, 0, 0, 1, 0x06]);
+}
+
+// oracle: spec ITU-T H.264 §B.1.1 (start code prefix 0x000001 before each NAL unit)
+#[test]
+fn two_byte_lengths_become_annex_b() {
+    let sample = [0, 2, 0x65, 0xAA, 0, 1, 0x06];
+    let mut out = Vec::new();
+    assert!(to_annex_b(&sample, 2, &mut out));
+    assert_eq!(out, [0, 0, 0, 1, 0x65, 0xAA, 0, 0, 0, 1, 0x06]);
+}
+
+// oracle: spec ITU-T H.264 §B.1.1 (start code prefix 0x000001 before each NAL unit)
+#[test]
+fn a_nal_length_past_the_sample_is_rejected() {
+    let mut out = Vec::new();
+    assert!(!to_annex_b(&[0, 0, 0, 5, 0x65], 4, &mut out));
+}
+
+/// An `MPEG2VIDEOINFO` block: a zeroed `VIDEOINFOHEADER2`, then `dwStartTimeCode`, `cbSequenceHeader`, `dwProfile`,
+/// `dwLevel`, `dwFlags` and `dwSequenceHeader`.
+fn mpeg2_video_info(flags: u32, sequence_header: &[u8]) -> Vec<u8> {
+    let mut format = vec![0; 112];
+    format.extend_from_slice(&0u32.to_le_bytes()); // dwStartTimeCode
+    format.extend_from_slice(&u32::try_from(sequence_header.len()).unwrap().to_le_bytes()); // cbSequenceHeader
+    format.extend_from_slice(&100u32.to_le_bytes()); // dwProfile
+    format.extend_from_slice(&31u32.to_le_bytes()); // dwLevel
+    format.extend_from_slice(&flags.to_le_bytes()); // dwFlags
+    format.extend_from_slice(sequence_header);
+    format
+}
+
+// oracle: reference Microsoft Learn "MPEG2VIDEOINFO structure" and "H.264 Video Types" (for `avc1`, dwFlags is the NAL length size and dwSequenceHeader holds the parameter sets, each after a 2-byte big-endian length)
+#[test]
+fn an_avc1_format_block_gives_the_length_size_and_parameter_sets() {
+    let sequence_header = [
+        0, 3, 0x67, 0x64, 0x1F, // SPS
+        0, 2, 0x68, 0xEE, // PPS
+    ];
+
+    let config = parse_mpeg2_video_info(&mpeg2_video_info(4, &sequence_header)).expect("valid format block");
+
+    assert_eq!(config.nal_length_size, 4);
+    assert_eq!(
+        config.parameter_sets,
+        [0, 0, 0, 1, 0x67, 0x64, 0x1F, 0, 0, 0, 1, 0x68, 0xEE]
+    );
+}
+
+// oracle: reference Microsoft Learn "H.264 Video Types" (the NAL length size of `avc1` is 1, 2 or 4 bytes)
+#[test]
+fn an_avc1_format_block_with_three_byte_lengths_is_rejected() {
+    assert_eq!(parse_mpeg2_video_info(&mpeg2_video_info(3, &[0, 1, 0x67])), None);
+}
+
+// oracle: mutant a sequence header length taken past the end of the format block
+#[test]
+fn a_sequence_header_past_the_format_block_is_rejected() {
+    let mut format = mpeg2_video_info(4, &[0, 1, 0x67, 0, 1, 0x68]);
+    format.truncate(format.len() - 3);
+
+    assert_eq!(parse_mpeg2_video_info(&format), None);
+}

@@ -34,6 +34,8 @@ pub mod h264;
 mod hvsocket;
 #[cfg(feature = "entra-auth")]
 pub mod interactive_entra;
+#[cfg(feature = "tsmf")]
+pub mod media_redirection;
 #[cfg(feature = "multipoint")]
 pub mod multipoint;
 

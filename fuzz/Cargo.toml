@@ -130,6 +130,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "rdpev_h264"
+path = "fuzz_targets/rdpev_h264.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "egfx_multi_frame"
 path = "fuzz_targets/egfx_multi_frame.rs"
 test = false

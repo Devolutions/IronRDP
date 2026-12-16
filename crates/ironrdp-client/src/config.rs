@@ -619,6 +619,12 @@ pub struct ChannelConfig {
     #[cfg(feature = "audio-endpoints")]
     pub audio_endpoints: crate::audio_endpoints::AudioEndpointsConfig,
 
+    /// MS-RDPEV TSMF video redirection, which decodes media the server streams on this computer.
+    ///
+    /// Off by default.
+    #[cfg(feature = "tsmf")]
+    pub tsmf: bool,
+
     /// Local USB devices to redirect over MS-RDPEUSB (URBDRC), or `None` to disable the channel.
     #[cfg(feature = "usb")]
     pub usb: Option<ironrdp_rdpeusb_native::UsbRedirectionConfig>,
@@ -752,6 +758,8 @@ impl Default for ChannelConfig {
             video: crate::video::VideoConfig::default(),
             #[cfg(feature = "audio-endpoints")]
             audio_endpoints: crate::audio_endpoints::AudioEndpointsConfig::default(),
+            #[cfg(feature = "tsmf")]
+            tsmf: false,
             #[cfg(feature = "usb")]
             usb: None,
             #[cfg(feature = "pnp")]
@@ -2437,6 +2445,16 @@ impl ConfigBuilder {
         self
     }
 
+    /// Enable or disable MS-RDPEV TSMF video redirection.
+    #[cfg(feature = "tsmf")]
+    #[must_use]
+    pub fn with_tsmf(mut self, enabled: bool) -> Self {
+        self.properties
+            .insert(crate::media_redirection::TSMF_PROPERTY, i64::from(enabled));
+        self.channels.tsmf = enabled;
+        self
+    }
+
     /// Enable the Windows MultiPoint audio level and drive letter persistence channels with the given settings, or
     /// disable them with `None`.
     #[cfg(feature = "multipoint")]
@@ -3708,6 +3726,10 @@ impl ConfigBuilder {
             if let Some(enabled) = ps.get::<i64>(crate::audio_endpoints::SYNC_SERVER_DEFAULT_PROPERTY) {
                 self.channels.audio_endpoints.sync_server_default_device = enabled != 0;
             }
+        }
+        #[cfg(feature = "tsmf")]
+        if let Some(enabled) = ps.get::<i64>(crate::media_redirection::TSMF_PROPERTY) {
+            self.channels.tsmf = enabled != 0;
         }
         #[cfg(feature = "camera")]
         if let Some(cameras) = ps.get::<&str>("camerastoredirect") {

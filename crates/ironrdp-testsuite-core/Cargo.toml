@@ -70,6 +70,7 @@ ironrdp-rdpdr.path = "../ironrdp-rdpdr"
 ironrdp-rdpeai.path = "../ironrdp-rdpeai"
 ironrdp-rdpecam = { path = "../ironrdp-rdpecam" }
 ironrdp-rdpegt.path = "../ironrdp-rdpegt"
+ironrdp-rdpev.path = "../ironrdp-rdpev"
 ironrdp-rdpevor.path = "../ironrdp-rdpevor"
 ironrdp-rdpel.path = "../ironrdp-rdpel"
 ironrdp-rdpet.path = "../ironrdp-rdpet"

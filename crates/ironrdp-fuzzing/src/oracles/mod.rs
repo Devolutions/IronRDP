@@ -276,6 +276,7 @@ pub fn pdu_decode(data: &[u8]) {
     let _ = decode::<ironrdp_rdpaudio::enumerator::ClientDeviceEnumeratorPdu>(data);
     let _ = decode::<ironrdp_rdpaudio::input::SetCaptureDevicePdu>(data);
     let _ = decode::<ironrdp_rdpaudio::output::SetPlaybackDevicePdu>(data);
+    let _ = decode::<ironrdp_rdpev::pdu::ServerPdu>(data);
     let _ = decode::<ironrdp_rdptwain::pdu::TwainChannelPdu>(data);
     let _ = decode::<ironrdp_rdptwain::twain::TwainRequest>(data);
     let _ = decode::<ironrdp_rdptwain::twain::TwainResponse>(data);
@@ -549,6 +550,8 @@ pub fn pdu_round_trip(data: &[u8]) {
     pdu_round_trip_one!(data, ironrdp_rdsext::notify::NotifyPdu);
     pdu_round_trip_one!(data, ironrdp_rdsext::remoteapp_aux::RemoteAppAuxPdu);
     pdu_round_trip_one!(data, ironrdp_rdsext::shell_execute::ShellExecutePdu);
+    // TSMF video redirection
+    pdu_round_trip_one!(data, ironrdp_rdpev::pdu::ServerPdu);
 
     // RAIL over dynamic channels
     pdu_round_trip_one!(data, ironrdp_rail::dvc::CapsAdvertisePdu);
@@ -677,6 +680,23 @@ pub fn egfx_avc420_decode(data: &[u8]) {
     if let Ok(stream) = ironrdp_core::decode_cursor::<Avc420BitmapStream<'_>>(&mut cursor) {
         if is_avc_format(stream.data) {
             let _ = avc_to_annex_b(stream.data);
+        }
+    }
+}
+
+/// Reads arbitrary bytes as the `avc1` format block of a TSMF media type and as a length-prefixed sample, as the
+/// TSMF player does with server data before decoding it.
+pub fn rdpev_h264(data: &[u8]) {
+    use ironrdp_rdpev::h264::{parse_mpeg2_video_info, to_annex_b};
+
+    if let Some(config) = parse_mpeg2_video_info(data) {
+        assert!(matches!(config.nal_length_size, 1 | 2 | 4));
+    }
+    for nal_length_size in [1, 2, 4] {
+        let mut out = Vec::new();
+        if to_annex_b(data, nal_length_size, &mut out) && nal_length_size == 4 {
+            // A 4-byte length becomes a 4-byte start code.
+            assert_eq!(out.len(), data.len());
         }
     }
 }
