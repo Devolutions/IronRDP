@@ -38,8 +38,7 @@ A fresh run still respects the [review policy](#classification-and-review-policy
 ## Review pipeline
 
 Classification and review use [OpenRouter's OpenAI-compatible endpoint](https://openrouter.ai/api/v1).
-The action restricts OpenRouter to Baseten and disables provider fallback.
-If Baseten cannot serve the selected model, the request fails.
+OpenRouter enforces the provider allowlist assigned to the workflow key.
 The classifier, Rust style reviewer, and code compressor use `z-ai/glm-5.3-flash`.
 The skeptical reviewer uses `deepseek/deepseek-v4-pro-0813` to examine the diff independently of the GLM reviewers.
 The general reviewer and remaining specialists use `z-ai/glm-5.4`.

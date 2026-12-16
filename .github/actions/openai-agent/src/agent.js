@@ -464,7 +464,7 @@ class StageDeadline {
 
 async function runAgent({
   client, config, methodologies, normalizer = null, prompt, sandbox, schema, validator = null, metrics = null,
-  provider, retrySleep = delay,
+  retrySleep = delay,
 }) {
   config = {
     ...config,
@@ -665,7 +665,6 @@ async function runAgent({
     state.providerCalls++;
     const request = {
       model: config.model,
-      ...(provider && { provider }),
       messages,
       reasoning_effort: "high",
       stream: true,

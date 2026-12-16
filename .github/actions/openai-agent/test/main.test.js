@@ -174,7 +174,7 @@ test("main masks the key immediately, rejects redirects, and emits only bounded 
   }
 });
 
-test("OpenRouter sends every completion exclusively to Baseten", async () => {
+test("OpenRouter requests defer provider routing to account policy", async () => {
   const workspace = actionFixture();
   const core = mockCore({
     "api-key": "key",
@@ -195,7 +195,7 @@ test("OpenRouter sends every completion exclusively to Baseten", async () => {
     assert.equal(core.outputs.get("failure-reason"), "");
     assert.ok(requests.length > 0);
     for (const request of requests) {
-      assert.deepEqual(request.provider, { only: ["baseten"], allow_fallbacks: false });
+      assert.equal(request.provider, undefined);
     }
   } finally {
     workspace.cleanup();
