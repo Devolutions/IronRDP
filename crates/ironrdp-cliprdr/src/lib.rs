@@ -689,6 +689,12 @@ impl<R: Role> Cliprdr<R> {
             .contains(ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES)
     }
 
+    fn is_locking_negotiated(&self) -> bool {
+        self.capabilities
+            .flags()
+            .contains(ClipboardGeneralCapabilityFlags::CAN_LOCK_CLIPDATA)
+    }
+
     fn build_format_list(&self, formats: &[ClipboardFormat]) -> EncodeResult<FormatList<'static>> {
         FormatList::new_unicode(formats, self.are_long_format_names_enabled())
     }
@@ -1079,11 +1085,7 @@ impl<R: Role> Cliprdr<R> {
         }
 
         // Check if locking capability is supported
-        if !self
-            .capabilities
-            .flags()
-            .contains(ClipboardGeneralCapabilityFlags::CAN_LOCK_CLIPDATA)
-        {
+        if !self.is_locking_negotiated() {
             return None;
         }
 
@@ -1488,11 +1490,7 @@ impl<R: Role> Cliprdr<R> {
         if request.data_id.is_none() {
             if let Some(clip_data_id) = self.current_lock_id {
                 request.data_id = Some(clip_data_id);
-            } else if self
-                .capabilities
-                .flags()
-                .contains(ClipboardGeneralCapabilityFlags::CAN_LOCK_CLIPDATA)
-            {
+            } else if self.is_locking_negotiated() {
                 // Locking was negotiated but no lock is active (e.g. all locks
                 // expired). The request will proceed without a clipDataId, which
                 // means the server may serve it from the current (possibly changed)
@@ -2009,7 +2007,7 @@ impl<R: Role> SvcProcessor for Cliprdr<R> {
                     Ok(Vec::new())
                 }
             }
-            ClipboardPdu::FileContentsRequest(request) => {
+            ClipboardPdu::FileContentsRequest(mut request) => {
                 // [MS-RDPECLIP] 2.2.2.1.1.1 - CB_STREAM_FILECLIP_ENABLED must be negotiated
                 if !self
                     .capabilities
@@ -2028,6 +2026,19 @@ impl<R: Role> SvcProcessor for Cliprdr<R> {
                 // [MS-RDPECLIP] 3.1.5.4.6 - Processing a File Contents Request PDU
                 // Per MS-RDPECLIP 3.1.5.4.6: "If the clipDataId field is present, then the locked
                 // File Stream data associated with the ID MUST be used to service the request."
+
+                // [MS-RDPECLIP] 2.2.2.1.1.1 and 2.2.5.3 - without negotiated CB_CAN_LOCK_CLIPDATA, a
+                // clipDataId cannot refer to a lock both peers agreed on, so it is ignored and the
+                // current file list is served (xrdp sends clipDataId 0 without locking).
+                // Gating incoming Lock Clipboard Data PDUs themselves is left to a separate change.
+                if !self.is_locking_negotiated() {
+                    if let Some(clip_data_id) = request.data_id.take() {
+                        trace!(
+                            stream_id = request.stream_id,
+                            clip_data_id, "Ignoring clipDataId because CB_CAN_LOCK_CLIPDATA is not negotiated"
+                        );
+                    }
+                }
 
                 // Determine which file list to use based on clipDataId presence
                 let file_list_to_use = if let Some(clip_data_id) = request.data_id {
