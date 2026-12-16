@@ -144,6 +144,7 @@ fn license_information_unicode(
 }
 
 proptest! {
+    // An embedded NUL would terminate the wire string before the end of the generated value.
     // oracle: property round-trip
     #[test]
     fn license_information_round_trips(
