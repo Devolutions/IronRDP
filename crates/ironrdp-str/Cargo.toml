@@ -15,7 +15,7 @@ categories.workspace = true
 arbitrary = ["std", "dep:arbitrary"]
 default = ["std"]
 std = ["alloc", "ironrdp-core/std"]
-alloc = ["ironrdp-core/alloc", "bytemuck/extern_crate_alloc"]
+alloc = ["ironrdp-core/alloc"]
 
 [dependencies]
 arbitrary = { version = "1", optional = true } # public

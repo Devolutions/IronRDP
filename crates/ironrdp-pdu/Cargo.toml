@@ -22,6 +22,7 @@ std = ["alloc", "ironrdp-error/std", "ironrdp-core/std"]
 alloc = ["ironrdp-core/alloc", "ironrdp-error/alloc"]
 qoi = []
 qoiz = ["qoi"]
+# Fuzzing requires a std host through arbitrary and ironrdp-str/arbitrary.
 arbitrary = ["alloc", "dep:arbitrary", "bitflags/arbitrary", "ironrdp-str/arbitrary"]
 
 [dependencies]
