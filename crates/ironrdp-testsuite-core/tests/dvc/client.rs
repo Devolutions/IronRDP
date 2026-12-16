@@ -821,7 +821,7 @@ fn soft_sync_request_while_one_is_held_is_ignored() {
     assert_eq!(client.tunnel_for_channel(8), None);
 }
 
-// oracle: reference Devolutions/IronRDP@0d0edb08c171:crates/ironrdp-dvc/src/client.rs (a Soft-Sync request is answered at once, and a second one is refused as a duplicate)
+// oracle: mutant a client that accepts a second Soft-Sync request after answering the first
 #[test]
 fn soft_sync_without_a_pending_tunnel_behaves_as_before_the_hold() {
     let mut client = DrdynvcClient::new();
