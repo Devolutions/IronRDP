@@ -204,9 +204,61 @@ fn licensing_encryption_requires_the_server_capability() {
     for (advertised, expected) in [(0, 0x80), (0x0200, 0x88)] {
         let mut connector = standard_connector(EncryptionMethod::BIT_128).unwrap();
         connector.step_no_input(&mut WriteBuf::new()).unwrap();
-        let (response, _) = answer_license_request(connector, advertised);
+        let (response, _) = answer_license_request(connector, advertised, Some(certificate()));
         assert_eq!(&response[..4], &[expected, 0, 0, 0]);
     }
+}
+
+// oracle: spec MS-RDPELE §2.2.2.1 and §5.1.1.1
+#[test]
+fn licensing_uses_the_gcc_certificate_when_windows_omits_the_license_certificate() {
+    let mut secret = vec![0; PREMASTER_SECRET_SIZE];
+    secret[0] = 2;
+    let mut connector = standard_connector(EncryptionMethod::BIT_128)
+        .unwrap()
+        .with_license_rng(Arc::new(FixedRng {
+            client_random: [0x11; RANDOM_NUMBER_SIZE],
+            premaster_secret: secret,
+        }));
+    connector.step_no_input(&mut WriteBuf::new()).unwrap();
+    let (response, _) = answer_license_request(connector, 0, None);
+    let LicensePdu::ClientNewLicenseRequest(request) = decode(&response).unwrap() else {
+        panic!("expected a Client New License Request");
+    };
+    // For the GCC fixture, 2^65537 mod (2^512 - 1) = 2, padded to 64 key bytes plus eight zero bytes.
+    let mut expected = [0; 72];
+    expected[0] = 2;
+    assert_eq!(request.encrypted_premaster_secret, expected);
+}
+
+// oracle: spec MS-RDPELE §2.2.2.1, §2.2.2.3 and §5.1.1.1
+#[test]
+fn cached_license_uses_the_explicit_license_key_in_preference_to_the_gcc_key() {
+    let mut secret = vec![0; PREMASTER_SECRET_SIZE];
+    secret[24] = 1;
+    let mut connector = standard_connector(EncryptionMethod::BIT_128)
+        .unwrap()
+        .with_license_rng(Arc::new(FixedRng {
+            client_random: [0x11; RANDOM_NUMBER_SIZE],
+            premaster_secret: secret,
+        }));
+    connector.config.license_cache = Some(Arc::new(StoredLicense(vec![1])));
+    connector.step_no_input(&mut WriteBuf::new()).unwrap();
+
+    let mut cert = certificate();
+    let CertificateType::Proprietary(ref mut proprietary) = cert.certificate else {
+        unreachable!();
+    };
+    proprietary.public_key.public_exponent = 3;
+    proprietary.public_key.modulus[..2].copy_from_slice(&[0xc7, 0xfd]);
+    let (response, _) = answer_license_request(connector, 0, Some(cert));
+    let mut src = ReadCursor::new(&response);
+    let header = LicenseHeader::decode(&mut src).unwrap();
+    let info = ironrdp_pdu::rdp::server_license::ClientLicenseInfo::decode(header, &mut src).unwrap();
+    // (2^192)^3 mod (2^512 - 569) = 569 * 2^64.
+    let mut expected = [0; 72];
+    expected[8..10].copy_from_slice(&569u16.to_le_bytes());
+    assert_eq!(info.encrypted_premaster_secret, expected);
 }
 
 fn low_security_frame(pdu: ShareControlPdu) -> Vec<u8> {
@@ -271,21 +323,25 @@ fn reactivation_retains_the_negotiated_checksum_and_security_context() {
 }
 
 /// Enters the licensing exchange and answers a Server License Request.
-fn answer_license_request(connector: ClientConnector, advertised: u16) -> (Vec<u8>, LicenseEncryptionData) {
+fn answer_license_request(
+    connector: ClientConnector,
+    advertised: u16,
+    server_certificate: Option<ServerCertificate>,
+) -> (Vec<u8>, LicenseEncryptionData) {
     let product_info = ProductInfo {
         version: 0x60000,
         company_name: "Microsoft Corporation".into(),
         product_id: "A02".into(),
     };
-    answer_license_request_for_product(connector, advertised, product_info)
+    answer_license_request_for_product(connector, advertised, server_certificate, product_info)
 }
 
 fn answer_license_request_for_product(
     mut connector: ClientConnector,
     advertised: u16,
+    server_certificate: Option<ServerCertificate>,
     product_info: ProductInfo,
 ) -> (Vec<u8>, LicenseEncryptionData) {
-    // A Server License Request on the I/O channel, carrying a proprietary certificate with a 512-bit key.
     let server_license_request = {
         let license = LicensePdu::ServerLicenseRequest(ServerLicenseRequest {
             license_header: LicenseHeader {
@@ -300,7 +356,7 @@ fn answer_license_request_for_product(
             },
             server_random: vec![0x44; RANDOM_NUMBER_SIZE],
             product_info,
-            server_certificate: Some(certificate()),
+            server_certificate,
             // The connector looks a license up once per scope, so a stored license needs one to be found.
             scope_list: vec![Scope("microsoft.com".to_owned())],
         });
@@ -336,7 +392,7 @@ fn answer_license_request_for_product(
 }
 
 fn answer_with_new_license_request(connector: ClientConnector) -> (ClientNewLicenseRequest, LicenseEncryptionData) {
-    let (response, encryption_data) = answer_license_request(connector, 0);
+    let (response, encryption_data) = answer_license_request(connector, 0, Some(certificate()));
     let LicensePdu::ClientNewLicenseRequest(request) = decode(&response).unwrap() else {
         panic!("expected a Client New License Request");
     };
@@ -395,7 +451,7 @@ proptest! {
         let connector = ClientConnector::new(config, "127.0.0.1:12345".parse().unwrap())
             .with_license_rng(Arc::new(rng));
 
-        let (response, encryption_data) = answer_license_request(connector, 0);
+        let (response, encryption_data) = answer_license_request(connector, 0, Some(certificate()));
 
         // The message is read by hand against MS-RDPELE 2.2.2.3, because `LicensePdu` doesn't decode it.
         let mut cursor = ReadCursor::new(&response);
@@ -460,7 +516,7 @@ fn license_cache_lookup_preserves_product_code_units() {
         product_id: CbU32StringNullIncluded::from_wire_units(product.to_vec()),
     };
 
-    answer_license_request_for_product(connector, 0, product_info);
+    answer_license_request_for_product(connector, 0, Some(certificate()), product_info);
 
     let lookup = cache.0.get().expect("expected a license cache lookup");
     assert_eq!(lookup.company_name.to_wire_units().as_ref(), company);

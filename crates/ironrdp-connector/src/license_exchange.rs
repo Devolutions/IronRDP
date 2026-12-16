@@ -68,6 +68,8 @@ pub struct LicenseExchangeSequence {
     pub rng: Arc<dyn LicenseRng>,
     /// Shared RC4 state for servers that accept encrypted licensing responses.
     pub rdp_security: Option<SharedSecurity>,
+    /// Certificate from Server Security Data, used only when the license request omits its own.
+    pub server_certificate: Option<server_license::ServerCertificate>,
 }
 
 // Use RefUnwindSafe so that types that embed LicenseCache remain UnwindSafe
@@ -143,6 +145,7 @@ impl LicenseExchangeSequence {
             license_cache,
             rng: Arc::new(DefaultLicenseRng),
             rdp_security: None,
+            server_certificate: None,
         }
     }
 
@@ -194,8 +197,12 @@ impl Sequence for LicenseExchangeSequence {
                     .with_context("decode during LicenseExchangeState::NewLicenseRequest")?;
 
                 match license_pdu {
-                    LicensePdu::ServerLicenseRequest(license_request) => {
+                    LicensePdu::ServerLicenseRequest(mut license_request) => {
                         debug!(message = ?license_request, "Received");
+                        // MS-RDPELE section 2.2.2.1 permits an empty certificate blob on an encrypted connection.
+                        if license_request.server_certificate.is_none() {
+                            license_request.server_certificate = self.server_certificate.take();
+                        }
                         let mut client_random = [0u8; server_license::RANDOM_NUMBER_SIZE];
                         let mut premaster_secret = [0u8; server_license::PREMASTER_SECRET_SIZE];
                         self.rng.fill_secrets(&mut client_random, &mut premaster_secret);

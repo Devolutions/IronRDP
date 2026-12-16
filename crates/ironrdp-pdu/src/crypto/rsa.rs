@@ -50,6 +50,9 @@ pub(crate) fn encrypt_with_public_key(message: &[u8], public_key_der: &[u8]) -> 
         )
     })?;
 
+    // A positive DER integer can have a leading sign byte that is not part of the RSA key width.
+    let n = n.strip_prefix(&[0]).unwrap_or(n);
+    let modulus_len = n.len();
     let n = BigUint::from_bytes_be(n);
     if n.bits() < MIN_MODULUS_BITS {
         return Err(io::Error::new(
@@ -62,7 +65,7 @@ pub(crate) fn encrypt_with_public_key(message: &[u8], public_key_der: &[u8]) -> 
     let c = m.modpow(&e, &n);
 
     let mut result = c.to_bytes_le();
-    result.resize(result.len() + 8, 0u8);
+    result.resize(modulus_len + 8 /* padding */, 0u8);
 
     Ok(result)
 }

@@ -2230,6 +2230,12 @@ impl Sequence for ClientConnector {
                 let license_exchange = LicenseExchangeSequence {
                     rng: Arc::clone(&self.license_rng),
                     rdp_security: self.rdp_security.clone(),
+                    server_certificate: self
+                        .server_security
+                        .take()
+                        .filter(|security| !security.encryption_method.is_empty())
+                        .map(|security| decode(&security.server_cert).map_err(ConnectorError::decode))
+                        .transpose()?,
                     ..LicenseExchangeSequence::new(
                         io_channel_id,
                         self.config.credentials.username().unwrap_or("").to_owned(),
