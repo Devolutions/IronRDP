@@ -102,12 +102,6 @@ fn counts_as_authenticate(nego_token: Option<&[u8]>, is_authenticate: fn(&[u8]) 
     std::panic::catch_unwind(|| nego_token.is_some_and(is_authenticate)).unwrap_or(true)
 }
 
-#[cfg(feature = "__test")]
-#[doc(hidden)]
-pub fn __test_counts_as_authenticate(nego_token: Option<&[u8]>, is_authenticate: fn(&[u8]) -> bool) -> bool {
-    counts_as_authenticate(nego_token, is_authenticate)
-}
-
 pub type CredsspProcessGenerator<'a> =
     Generator<'a, NetworkRequest, sspi::Result<Vec<u8>>, Result<ServerState, ServerError>>;
 
@@ -431,4 +425,10 @@ impl<'a> CredsspSequence<'a> {
         };
         Ok((written, credentials))
     }
+}
+
+#[cfg(feature = "__test")]
+#[doc(hidden)]
+pub fn __test_counts_as_authenticate(nego_token: Option<&[u8]>, is_authenticate: fn(&[u8]) -> bool) -> bool {
+    counts_as_authenticate(nego_token, is_authenticate)
 }
