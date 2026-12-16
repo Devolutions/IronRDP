@@ -2543,7 +2543,8 @@ fn redirectwebsignin_sets_web_sign_in_redirection(#[case] enabled: bool) {
     assert_eq!(config.channels().interactive_entra_auth, enabled);
 }
 
-// oracle: reference Windows App 2.0.1747.0 msrdc.exe as recorded in crates/ironrdp-w365/PROTOCOL.md §Interactive Entra authentication, Acceptance, where the `.rdp` property `redirectwebsignin` enables web sign-in redirection
+// oracle: contract crates/ironrdp-client/README.md, where `with_interactive_entra_auth` writes `redirectwebsignin` like the other channel setters
+// oracle: mutant `with_interactive_entra_auth` no longer writing the property
 #[rstest::rstest]
 #[case::enabled(true)]
 #[case::disabled(false)]

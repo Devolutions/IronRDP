@@ -37,6 +37,7 @@ Certificate validation uses platform trust and the server's DNS name; Entra P2P 
 The embedder owns browser UI and must choose the target host name or device ID that matches the RDP server.
 
 With `entra-auth`, `ConfigBuilder::with_interactive_entra_auth` or the `.rdp` property `redirectwebsignin` also enables web sign-in redirection, the undocumented `Microsoft::Windows::RDS::WebSignInRedirection` dynamic channel that Windows App 2.0.1485.0 named `Microsoft::Windows::RDS::InteractiveEntraAuth`, which Windows App leaves off by default.
+Like the other channel setters, `with_interactive_entra_auth` writes the property it stands for, so `Config::properties` reports `redirectwebsignin` as set.
 Through it, the session host asks for a fresh Entra sign-in during the session: the client runs TLS inside the channel, reads the host's Entra device ID from its certificate's common name, and raises `RdpOutputEvent::InteractiveEntraAuthRequested`.
 The embedder answers with an `EntraAuthSession` for that device and the tenant's DER-encoded Entra P2P root certificates; the host certificate must be issued by one of those roots before the RDS AAD exchange runs inside the channel.
 The interactive Entra authentication section of `crates/ironrdp-w365/PROTOCOL.md` describes the exchange.
