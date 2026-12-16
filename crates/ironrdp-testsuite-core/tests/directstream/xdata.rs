@@ -296,6 +296,57 @@ fn receiver_asks_for_packets_sent_before_the_first_it_sees() {
     drop(first);
 }
 
+// oracle: spec RFC 4588 §4, where a retransmission keeps the original CSRC list, and reference Windows App 2.0.1747.0 as
+// recorded in crates/ironrdp-directstream/PROTOCOL.md §RTP data mode, whose data packets carry the sender's SSRC as
+// their CSRC
+#[test]
+fn receiver_without_the_peer_ssrc_asks_for_packets_before_a_first_retransmission() {
+    let mut sender = sender(300);
+    let mut receiver = receiver();
+    let now = Instant::now();
+    let first = sender.send(b"one", 0).expect("send");
+    let second = sender.send(b"two", 0).expect("send");
+    let (nack, _) = GenericNack {
+        sender_ssrc: RECEIVER_SSRC,
+        media_ssrc: DATA_SSRC,
+        lost: vec![301],
+    }
+    .encode();
+    let tail = sender.handle_rtcp(&nack).expect("NACK");
+
+    assert_eq!(receiver.receive(&tail[0], now), Ok(Vec::new()));
+    let nack = receiver.handle_timeout(now).expect("timeout").expect("NACK");
+    let decoded = GenericNack::decode(&nack).expect("decode").expect("NACK");
+    assert_eq!((decoded.media_ssrc, decoded.lost), (DATA_SSRC, vec![300]));
+    assert_eq!(
+        receiver.receive(&first[0], now),
+        Ok(vec![b"one".to_vec(), b"two".to_vec()])
+    );
+    drop(second);
+}
+
+// oracle: mutant receiver whose timeout handler leaves its timers due while the peer's data SSRC is unknown
+#[test]
+fn receiver_without_any_peer_ssrc_still_gives_up_on_missing_packets() {
+    let mut receiver = receiver();
+    let now = Instant::now();
+    // A retransmission without a CSRC, of a first chunk with data packet sequence number 3, so three packets came
+    // before it.
+    let retransmission = hex("80 7e 0001 00000000 22222222  0005  80 0003 00 01 00 61");
+
+    assert_eq!(receiver.receive(&retransmission, now), Ok(Vec::new()));
+    assert_eq!(receiver.poll_timeout(), Some(now));
+    assert_eq!(receiver.handle_timeout(now), Ok(None));
+    assert!(
+        receiver.poll_timeout().is_some_and(|next| now < next),
+        "the handled timer is not due any more"
+    );
+    assert_eq!(
+        receiver.handle_timeout(now + Duration::from_secs(1)),
+        Err(XDataError::Unrecoverable(2))
+    );
+}
+
 // oracle: mutant sender without a tail probe
 #[test]
 fn tail_probe_reveals_lost_last_packets() {

@@ -576,7 +576,8 @@ impl RtpDataSender {
 pub struct ReceiverConfig {
     /// SSRC written as the sender of NACKs.
     pub local_ssrc: u32,
-    /// SSRC of the peer's data packets; learned from the first data packet when `None`.
+    /// SSRC of the peer's data packets; when `None`, learned from the first data packet, or from the CSRC of a
+    /// retransmission that arrives first.
     pub remote_ssrc: Option<u32>,
     /// SSRC of the peer's retransmissions; any SSRC is accepted when `None`.
     pub remote_rtx_ssrc: Option<u32>,
@@ -659,6 +660,13 @@ impl RtpDataReceiver {
                 let Some((osn, payload)) = rtp.payload.split_first_chunk::<2>() else {
                     return Ok(Vec::new());
                 };
+                // A retransmission keeps the CSRC list of the original packet (RFC 4588 section 4), where the data
+                // packetizer writes the data SSRC, so a retransmission arriving first still names the source to ask.
+                if self.remote_ssrc.is_none() && packet[0] & 0x0F != 0 {
+                    self.remote_ssrc = packet
+                        .get(RTP_HEADER_LEN..RTP_HEADER_LEN + 4)
+                        .map(|csrc| u32::from_be_bytes([csrc[0], csrc[1], csrc[2], csrc[3]]));
+                }
                 (u16::from_be_bytes(*osn), payload)
             }
             _ => return Ok(Vec::new()),
@@ -729,13 +737,13 @@ impl RtpDataReceiver {
     }
 
     /// Returns the generic NACK due at `now`, unprotected, or fails when a packet stayed missing too long.
+    ///
+    /// While the peer's data SSRC is unknown, no NACK can name the source, so none is sent; the timers still move on,
+    /// and a packet that stays missing still fails the receiver.
     pub fn handle_timeout(&mut self, now: Instant) -> Result<Option<Vec<u8>>, XDataError> {
-        let Some(media_ssrc) = self.remote_ssrc else {
-            return Ok(None);
-        };
         let mut lost = Vec::new();
         for (index, missing) in &mut self.missing {
-            if missing.next_nack > now {
+            if now < missing.next_nack {
                 continue;
             }
             if now.duration_since(missing.since) >= self.config.give_up_after {
@@ -744,6 +752,9 @@ impl RtpDataReceiver {
             missing.next_nack = now + self.config.nack_interval;
             lost.push(low16(*index));
         }
+        let Some(media_ssrc) = self.remote_ssrc else {
+            return Ok(None);
+        };
         if lost.is_empty() {
             return Ok(None);
         }

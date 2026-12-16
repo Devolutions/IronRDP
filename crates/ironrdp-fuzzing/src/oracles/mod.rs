@@ -2762,11 +2762,12 @@ pub fn directstream_signaling_parse(data: &[u8]) {
 /// Feeds the DirectStream media parsers datagrams a peer supplies: SRTP and SRTCP, the video's RTP and H.264
 /// payloads, and the RTP data mode's data packets, NACKs and retransmissions.
 ///
-/// They must not panic, and what an SRTP sender protects its receiver must unprotect into the same packet.
+/// They must not panic, what an SRTP sender protects its receiver must unprotect into the same packet, and the H.264
+/// depacketizer must hold at most one access unit's budget.
 pub fn directstream_media(data: &[u8]) {
     use arbitrary::{Arbitrary as _, Unstructured};
     use core::time::Duration;
-    use ironrdp_directstream::rtp::{H264Depacketizer, RtpPacket};
+    use ironrdp_directstream::rtp::{H264Depacketizer, MAX_ACCESS_UNIT, RtpPacket};
     use ironrdp_directstream::srtp::{DtlsSide, SrtcpReceiver, SrtpProfile, SrtpReceiver, SrtpSender};
     use ironrdp_directstream::xdata::{
         DataDepacketizer, DataPacketHeader, GenericNack, ReceiverConfig, RtpDataReceiver, RtpDataSender, SenderConfig,
@@ -2801,6 +2802,15 @@ pub fn directstream_media(data: &[u8]) {
         }
     };
     let mut now = Instant::now();
+    // Receivers that keep their sources across steps, up to their bound.
+    let mut srtp_receivers = [false, true].map(|gcm| {
+        SrtpReceiver::with_profile(
+            profile(gcm),
+            &material[..profile(gcm).keying_material_len()],
+            DtlsSide::Client,
+        )
+        .expect("SRTP keys")
+    });
     let mut depacketizer = H264Depacketizer::new();
     let mut data_depacketizer = DataDepacketizer::new();
     let mut receiver = RtpDataReceiver::new(ReceiverConfig::new(1));
@@ -2825,9 +2835,12 @@ pub fn directstream_media(data: &[u8]) {
                 let profile = profile(gcm);
                 let material = &material[..profile.keying_material_len()];
                 let receiver = || SrtpReceiver::with_profile(profile, material, DtlsSide::Client).expect("SRTP keys");
+                let persistent = &mut srtp_receivers[usize::from(gcm)];
                 let _ = receiver().unprotect(&packet);
+                let _ = persistent.unprotect(&packet);
                 let mut sender = SrtpSender::with_profile(profile, material, DtlsSide::Server).expect("SRTP keys");
                 if let Ok(protected) = sender.protect(&packet) {
+                    let _ = persistent.unprotect(&protected);
                     let unprotected = receiver()
                         .unprotect(&protected)
                         .expect("an SRTP packet the peer protected unprotects");
@@ -2844,6 +2857,10 @@ pub fn directstream_media(data: &[u8]) {
             Step::Video(packet) => {
                 if let Some(packet) = RtpPacket::parse(&packet) {
                     let _ = depacketizer.push(&packet);
+                    assert!(
+                        depacketizer.buffered_len() <= MAX_ACCESS_UNIT,
+                        "the H.264 depacketizer exceeded its budget"
+                    );
                 }
             }
             Step::Data(packet) => {

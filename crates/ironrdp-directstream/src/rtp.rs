@@ -7,6 +7,8 @@
 //!
 //! [RFC 6184]: https://www.rfc-editor.org/rfc/rfc6184#section-5.7
 
+use tracing::debug;
+
 /// Annex B start code put before each NAL unit of an access unit.
 const START_CODE: [u8; 4] = [0, 0, 0, 1];
 
@@ -20,6 +22,12 @@ const SLICE_EXTENSION: u8 = 20;
 const IDR_SLICE: u8 = 5;
 
 const FIXED_HEADER_LEN: usize = 12;
+
+/// Most bytes an [`H264Depacketizer`] holds for one access unit, its pending FU-A fragment included.
+///
+/// A larger access unit is discarded up to its end, so a peer that never marks the end of one cannot grow the buffers
+/// without limit.
+pub const MAX_ACCESS_UNIT: usize = 8 * 1024 * 1024;
 
 /// RTP fixed header fields ([RFC 3550] section 5.1).
 ///
@@ -90,8 +98,12 @@ pub struct AccessUnit {
 ///
 /// Packets must arrive in sequence order. A lost packet drops the access unit it belonged to; later access units are
 /// still delivered, and the decoder recovers at the next IDR picture.
+/// An access unit of more than [`MAX_ACCESS_UNIT`] bytes is dropped the same way.
 #[derive(Debug, Default)]
 pub struct H264Depacketizer {
+    /// Annex B NAL units of the access unit in progress.
+    ///
+    /// INVARIANT: `self.buffered_len() <= MAX_ACCESS_UNIT`, counting `current` and `fragment`
     current: Vec<u8>,
     timestamp: Option<u32>,
     keyframe: bool,
@@ -104,6 +116,11 @@ pub struct H264Depacketizer {
 impl H264Depacketizer {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Bytes held for the access unit in progress, its pending FU-A fragment included; at most [`MAX_ACCESS_UNIT`].
+    pub fn buffered_len(&self) -> usize {
+        self.current.len() + self.fragment.as_ref().map_or(0, Vec::len)
     }
 
     /// Feeds one RTP packet; returns the access units it completes.
@@ -138,6 +155,10 @@ impl H264Depacketizer {
     }
 
     fn payload(&mut self, payload: &[u8]) {
+        // A corrupt access unit is dropped at its end, so nothing more of it is kept.
+        if self.corrupt {
+            return;
+        }
         let Some(&indicator) = payload.first() else {
             return;
         };
@@ -164,12 +185,22 @@ impl H264Depacketizer {
                 let start = fu_header & 0x80 != 0;
                 let end = fu_header & 0x40 != 0;
                 if start {
+                    // A start fragment replaces a pending one, whose bytes then no longer count.
+                    self.fragment = None;
+                    if !self.reserve(1 + data.len()) {
+                        return;
+                    }
                     let mut nal = Vec::with_capacity(1 + data.len());
                     nal.push((indicator & 0xE0) | (fu_header & NAL_TYPE_MASK));
                     nal.extend_from_slice(data);
                     self.fragment = Some(nal);
-                } else if let Some(fragment) = &mut self.fragment {
-                    fragment.extend_from_slice(data);
+                } else if self.fragment.is_some() {
+                    if !self.reserve(data.len()) {
+                        return;
+                    }
+                    if let Some(fragment) = &mut self.fragment {
+                        fragment.extend_from_slice(data);
+                    }
                 } else {
                     // A middle or end fragment without its start belongs to a lost packet's NAL unit.
                     self.corrupt = true;
@@ -192,11 +223,29 @@ impl H264Depacketizer {
         if nal_type == PREFIX_NAL || nal_type == SLICE_EXTENSION {
             return;
         }
+        if self.corrupt || !self.reserve(START_CODE.len() + nal.len()) {
+            return;
+        }
         if nal_type == IDR_SLICE {
             self.keyframe = true;
         }
         self.current.extend_from_slice(&START_CODE);
         self.current.extend_from_slice(nal);
+    }
+
+    /// Whether `additional` more bytes fit the access unit's budget; when they do not, the access unit is dropped.
+    fn reserve(&mut self, additional: usize) -> bool {
+        if self.buffered_len().saturating_add(additional) <= MAX_ACCESS_UNIT {
+            return true;
+        }
+        debug!(
+            buffered = self.buffered_len(),
+            additional, "Dropping an H.264 access unit larger than the budget"
+        );
+        self.current = Vec::new();
+        self.fragment = None;
+        self.corrupt = true;
+        false
     }
 
     fn finish(&mut self) -> Option<AccessUnit> {

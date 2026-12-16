@@ -1,6 +1,6 @@
-use ironrdp_directstream::rtp::{H264Depacketizer, RtpPacket};
+use ironrdp_directstream::rtp::{H264Depacketizer, MAX_ACCESS_UNIT, RtpPacket};
 use ironrdp_directstream::srtp::{
-    DtlsSide, KEYING_MATERIAL_LEN, SrtpError, SrtpProfile, SrtpReceiver, SrtpSender, derive_session_keys,
+    DtlsSide, KEYING_MATERIAL_LEN, MAX_STREAMS, SrtpError, SrtpProfile, SrtpReceiver, SrtpSender, derive_session_keys,
 };
 
 fn hex(text: &str) -> Vec<u8> {
@@ -116,6 +116,80 @@ fn srtp_round_trips_and_rejects_tampering_and_replays() {
     );
 }
 
+/// An RTP packet of `ssrc` with sequence number `seq`.
+fn rtp_from(ssrc: u32, seq: u16) -> Vec<u8> {
+    let mut packet = rtp(seq, 3000, true, b"\x41slice");
+    packet[8..12].copy_from_slice(&ssrc.to_be_bytes());
+    packet
+}
+
+// oracle: spec RFC 3711 §3.3.1
+#[test]
+fn srtp_stream_starting_at_sequence_number_zero_round_trips() {
+    for profile in [SrtpProfile::Aes128CmHmacSha1_80, SrtpProfile::AeadAes256Gcm] {
+        let material: Vec<u8> = (0..profile.keying_material_len())
+            .map(|index| u8::try_from(index).expect("small"))
+            .collect();
+        let mut sender = SrtpSender::with_profile(profile, &material, DtlsSide::Server).expect("sender");
+        let mut receiver = SrtpReceiver::with_profile(profile, &material, DtlsSide::Client).expect("receiver");
+
+        // The first packet received sets the highest sequence number, with a rollover counter of 0.
+        let first = rtp(0, 3000, true, b"\x41first");
+        let protected_first = sender.protect(&first).expect("protect");
+        assert_eq!(receiver.unprotect(&protected_first), Ok(first), "{profile:?}");
+        let second = rtp(1, 6000, true, b"\x41second");
+        let protected = sender.protect(&second).expect("protect");
+        assert_eq!(receiver.unprotect(&protected), Ok(second), "{profile:?}");
+        assert_eq!(
+            receiver.unprotect(&protected_first),
+            Err(SrtpError::Replay),
+            "{profile:?}"
+        );
+    }
+}
+
+// oracle: spec RFC 3711 §3.3, which updates the rollover counter, the highest sequence number and the replay list only
+// after the packet authenticated
+#[test]
+fn forged_srtp_packets_leave_the_receiver_state_unchanged() {
+    let mut sender = SrtpSender::from_keying_material(&material(), DtlsSide::Server).expect("sender");
+    let mut receiver = SrtpReceiver::from_keying_material(&material(), DtlsSide::Client).expect("receiver");
+
+    // Forged packets of more sources than the receiver tracks, one of them the source the peer then sends from, far
+    // ahead of its first sequence number.
+    for ssrc in 0..u32::try_from(2 * MAX_STREAMS).expect("small") {
+        let mut forged = rtp_from(ssrc, 40_000);
+        forged.extend_from_slice(&[0; 10]);
+        assert_eq!(receiver.unprotect(&forged), Err(SrtpError::Authentication));
+    }
+
+    let genuine = rtp_from(1, 5);
+    let protected = sender.protect(&genuine).expect("protect");
+    assert_eq!(receiver.unprotect(&protected), Ok(genuine));
+}
+
+// oracle: mutant SRTP receiver admitting every new source
+#[test]
+fn srtp_receiver_tracks_a_bounded_number_of_sources() {
+    let mut sender = SrtpSender::from_keying_material(&material(), DtlsSide::Server).expect("sender");
+    let mut receiver = SrtpReceiver::from_keying_material(&material(), DtlsSide::Client).expect("receiver");
+    let sources = u32::try_from(MAX_STREAMS).expect("small");
+    for ssrc in 0..sources {
+        let protected = sender.protect(&rtp_from(ssrc, 10)).expect("protect");
+        assert!(receiver.unprotect(&protected).is_ok(), "source {ssrc}");
+    }
+
+    let protected = sender.protect(&rtp_from(sources, 10)).expect("protect");
+    assert_eq!(receiver.unprotect(&protected), Err(SrtpError::TooManyStreams));
+    let known = rtp_from(0, 11);
+    let protected = sender.protect(&known).expect("protect");
+    assert_eq!(
+        receiver.unprotect(&protected),
+        Ok(known),
+        "a known source still unprotects"
+    );
+}
+
 // oracle: spec RFC 3550 §5.1
 #[test]
 fn srtp_sender_refuses_what_is_not_rtp_version_2() {
@@ -191,4 +265,39 @@ fn h264_loss_drops_the_affected_access_unit_only() {
     let units = push(&mut depacketizer, &rtp(4, 6000, true, &[0x41, 4]));
     assert_eq!(units.len(), 1);
     assert_eq!(units[0].data, [0, 0, 0, 1, 0x41, 4]);
+}
+
+// oracle: mutant H.264 depacketizer buffering an access unit without a byte budget
+#[test]
+fn h264_access_unit_over_the_budget_is_dropped_up_to_its_end() {
+    let slice: Vec<u8> = core::iter::once(0x41)
+        .chain(core::iter::repeat_n(0xAB, 60_000))
+        .collect();
+    let packets_over_budget = u16::try_from(MAX_ACCESS_UNIT / slice.len() + 2).expect("small");
+
+    // Single NAL unit packets of one timestamp that never set the marker bit.
+    let mut depacketizer = H264Depacketizer::new();
+    for seq in 0..packets_over_budget {
+        assert!(push(&mut depacketizer, &rtp(seq, 3000, false, &slice)).is_empty());
+        assert!(depacketizer.buffered_len() <= MAX_ACCESS_UNIT, "packet {seq}");
+    }
+    assert!(push(&mut depacketizer, &rtp(packets_over_budget, 3000, true, &slice)).is_empty());
+    let units = push(&mut depacketizer, &rtp(packets_over_budget + 1, 6000, true, &[0x41, 1]));
+    assert_eq!(units.len(), 1, "the next access unit is delivered");
+    assert_eq!(units[0].data, [0, 0, 0, 1, 0x41, 1]);
+
+    // FU-A fragments of one NAL unit that never set the end bit.
+    let mut depacketizer = H264Depacketizer::new();
+    let mut start = vec![0x7C, 0x81];
+    start.extend_from_slice(&slice[1..]);
+    let mut middle = vec![0x7C, 0x01];
+    middle.extend_from_slice(&slice[1..]);
+    assert!(push(&mut depacketizer, &rtp(0, 3000, false, &start)).is_empty());
+    for seq in 1..packets_over_budget {
+        assert!(push(&mut depacketizer, &rtp(seq, 3000, false, &middle)).is_empty());
+        assert!(depacketizer.buffered_len() <= MAX_ACCESS_UNIT, "packet {seq}");
+    }
+    let units = push(&mut depacketizer, &rtp(packets_over_budget, 6000, true, &[0x41, 2]));
+    assert_eq!(units.len(), 1, "the next access unit is delivered");
+    assert_eq!(units[0].data, [0, 0, 0, 1, 0x41, 2]);
 }

@@ -31,6 +31,10 @@ const FIXED_HEADER_LEN: usize = 12;
 /// Length of the keying material exported for `SRTP_AES128_CM_HMAC_SHA1_80`: two master keys and two master salts.
 pub const KEYING_MATERIAL_LEN: usize = SrtpProfile::Aes128CmHmacSha1_80.keying_material_len();
 
+/// Most synchronization sources an [`SrtpReceiver`] or [`SrtcpReceiver`] tracks; packets of further sources are
+/// refused with [`SrtpError::TooManyStreams`].
+pub const MAX_STREAMS: usize = 16;
+
 /// Exporter label of DTLS-SRTP ([RFC 5764] section 4.2).
 ///
 /// [RFC 5764]: https://www.rfc-editor.org/rfc/rfc5764#section-4.2
@@ -90,6 +94,8 @@ pub enum SrtpError {
     Authentication,
     /// The packet was already received.
     Replay,
+    /// The packet comes from a new source while [`MAX_STREAMS`] sources are tracked.
+    TooManyStreams,
 }
 
 impl fmt::Display for SrtpError {
@@ -100,6 +106,7 @@ impl fmt::Display for SrtpError {
             Self::NotRtp => "SRTP packet is not RTP version 2",
             Self::Authentication => "SRTP authentication tag mismatch",
             Self::Replay => "SRTP packet replayed",
+            Self::TooManyStreams => "SRTP packet from one source too many",
         })
     }
 }
@@ -475,7 +482,8 @@ fn gcm_iv(salt: &[u8; GCM_SALT_LEN], ssrc: u32, roc: u32, seq: u16) -> [u8; GCM_
 
 /// Receive-side SRTP context for one DTLS association.
 ///
-/// It tracks the rollover counter and a 64-packet replay window per SSRC.
+/// It tracks the rollover counter and a 64-packet replay window per SSRC, for at most [`MAX_STREAMS`] SSRCs.
+/// Only an authenticated packet admits a new SSRC or moves the state of a known one.
 pub struct SrtpReceiver {
     keys: SessionKeys,
     streams: Vec<StreamState>,
@@ -541,8 +549,23 @@ impl SrtpReceiver {
 
         let seq = u16::from_be_bytes([packet[2], packet[3]]);
         let ssrc = u32::from_be_bytes([packet[8], packet[9], packet[10], packet[11]]);
-        let state = self.stream(ssrc, seq);
-        let (roc, delta) = estimate_index(state, seq);
+        let known = self.streams.iter().position(|state| state.ssrc == ssrc);
+        if known.is_none() && MAX_STREAMS <= self.streams.len() {
+            return Err(SrtpError::TooManyStreams);
+        }
+        // The first packet of a stream is its reference (RFC 3711 section 3.3.1): rollover counter 0 and highest
+        // sequence number its own, with nothing received yet.
+        // The state stays provisional until the packet authenticates (RFC 3711 section 3.3, steps 5 and 7).
+        let mut state = known.map_or(
+            StreamState {
+                ssrc,
+                roc: 0,
+                highest_seq: seq,
+                window: 0,
+            },
+            |position| self.streams[position],
+        );
+        let (roc, delta) = estimate_index(&state, seq);
         if delta <= 0 {
             let behind = delta.unsigned_abs();
             if behind >= 64 || state.window & (1 << behind) != 0 {
@@ -552,7 +575,6 @@ impl SrtpReceiver {
 
         let out = self.keys.unprotect(packet, header_len, ssrc, roc, seq)?;
 
-        let state = self.stream(ssrc, seq);
         if delta > 0 {
             let shift = delta.unsigned_abs();
             state.window = if shift >= 64 { 1 } else { (state.window << shift) | 1 };
@@ -561,24 +583,11 @@ impl SrtpReceiver {
         } else {
             state.window |= 1 << delta.unsigned_abs();
         }
+        match known {
+            Some(position) => self.streams[position] = state,
+            None => self.streams.push(state),
+        }
         Ok(out)
-    }
-
-    fn stream(&mut self, ssrc: u32, seq: u16) -> &mut StreamState {
-        let position = match self.streams.iter().position(|state| state.ssrc == ssrc) {
-            Some(position) => position,
-            None => {
-                // The first packet of a stream sets the reference; it is not a replay of itself.
-                self.streams.push(StreamState {
-                    ssrc,
-                    roc: 0,
-                    highest_seq: seq.wrapping_sub(1),
-                    window: 0,
-                });
-                self.streams.len() - 1
-            }
-        };
-        &mut self.streams[position]
     }
 }
 
@@ -720,7 +729,7 @@ impl SrtcpSender {
 }
 
 /// Receive-side SRTCP context: checks and decrypts the peer's RTCP compound packets, with a 64-packet replay window
-/// per sender SSRC.
+/// per sender SSRC, for at most [`MAX_STREAMS`] sender SSRCs.
 pub struct SrtcpReceiver {
     keys: SessionKeys,
     /// Sender SSRC, highest SRTCP index, and the window behind it.
@@ -776,7 +785,12 @@ impl SrtcpReceiver {
                     *window |= 1 << behind;
                 }
             }
-            None => self.streams.push((ssrc, index, 1)),
+            None => {
+                if MAX_STREAMS <= self.streams.len() {
+                    return Err(SrtpError::TooManyStreams);
+                }
+                self.streams.push((ssrc, index, 1));
+            }
         }
         Ok(out)
     }

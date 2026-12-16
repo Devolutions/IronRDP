@@ -121,6 +121,12 @@ fn check_egfx_surface_state() {
     check!(egfx_surface_state);
 }
 
+// oracle: regression crates/ironrdp-testsuite-core/test_data/fuzz_regression/directstream_media/srtp-first-sequence-zero, an SRTP packet with sequence number 0 that a fresh receiver failed to authenticate
+#[test]
+fn check_directstream_media() {
+    check!(directstream_media);
+}
+
 // oracle: spec crates/ironrdp-fuzzing/src/oracles/mod.rs §nscodec_decode (no panic, four bytes per pixel on success; hand-built coverage seeds for a raw 2x2 stream and a subsampled 3x3 stream, not crash reproductions)
 #[test]
 fn check_nscodec_decode() {
