@@ -5282,6 +5282,11 @@ async fn connect_to_finalize(
 /// Soft-Sync has no tunnel type that moves a channel back to TCP (2.2.5.1),
 /// and the tunnel lasts as long as the connection (MS-RDPEMT 1.3.3), so when
 /// the tunnel closes under EGFX the server has to end the connection.
+/// The client closes its end without a word, so the server learns of it from
+/// the peer's silence, within the 16 seconds MS-RDPEUDP2 3.1.1.3 allows; the
+/// ICMP error a datagram to the closed port may draw is not guaranteed, and
+/// Windows drops some when many are due.
+// oracle: spec MS-RDPEUDP2 §3.1.1.3 (an endpoint that receives no keepalive for 16 seconds terminates the connection)
 #[tokio::test]
 async fn egfx_moves_onto_the_udp_tunnel_with_soft_sync() {
     let _ = tracing_subscriber::fmt()
@@ -5476,7 +5481,9 @@ async fn egfx_moves_onto_the_udp_tunnel_with_soft_sync() {
 
                 // With EGFX on the tunnel there is no way back to TCP, so the
                 // server ends the connection when the tunnel closes. Graphics
-                // still being sent is what shows the server the tunnel is gone.
+                // still being sent may show the server the tunnel is gone at
+                // once, through an ICMP error; otherwise the silence does,
+                // after 16 seconds.
                 drop(tunnel);
                 let messages = ironrdp_dvc::encode_dvc_messages(
                     egfx_channel_id,
@@ -5488,6 +5495,7 @@ async fn egfx_moves_onto_the_udp_tunnel_with_soft_sync() {
                     messages,
                 }))
                 .unwrap();
+                // The 16 seconds of silence, with room for a loaded machine.
                 tokio::time::timeout(Duration::from_secs(20), async {
                     while let Ok(pdu) = framed.read_pdu().await {
                         debug!(?pdu);

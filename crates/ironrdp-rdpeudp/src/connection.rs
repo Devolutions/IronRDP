@@ -111,6 +111,10 @@ pub struct ConnectionConfig {
     /// Default: 65 seconds, the interval [MS-RDPEUDP] 3.1.1.9 gives for
     /// deciding the peer has gone. Shortening it below that closes
     /// connections a conforming peer still considers live.
+    ///
+    /// A connection that settles on the MS-RDPEUDP2 framing closes after at
+    /// most 16 seconds without a datagram from its peer, the keepalive
+    /// interval [MS-RDPEUDP2] 3.1.1.3 sets, whatever this is set to.
     pub idle_timeout: Duration,
 
     /// Keep-alive interval: send a probe if no data has been sent for this long.
@@ -202,6 +206,14 @@ const PIGGYBACK_RESERVE: usize = 134 + 2;
 /// have given up by five. Five is the friendliest conforming choice on a
 /// link that is losing packets.
 const HANDSHAKE_RETRANSMIT_LIMIT: u8 = 5;
+
+/// How long a connection on the MS-RDPEUDP2 framing waits to hear from its peer before closing.
+///
+/// [MS-RDPEUDP2] 3.1.1.3 has the receiver send a keepalive at least every 16 seconds, and an endpoint that goes 16
+/// seconds without one terminates the connection.
+/// A peer that went away without a word is noticed this way only: UDP need not report anything, and an ICMP error the
+/// operating system may surface for a closed port is not guaranteed.
+const RDPEUDP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(16);
 
 /// How many multiples of the send window's own capacity `send()` lets the
 /// send buffer hold ahead of it before returning `SendBufferFull`.
@@ -638,7 +650,7 @@ impl RdpeudpConnection {
         );
 
         conn.enqueue_syn_ack(remote_isn, negotiated_version, now);
-        conn.timers.set(Timer::Idle, now + conn.config.idle_timeout);
+        conn.timers.set(Timer::Idle, now + conn.idle_timeout());
 
         Ok(conn)
     }
@@ -799,7 +811,7 @@ impl RdpeudpConnection {
         }
 
         // Reset idle timer on any received packet
-        self.timers.set(Timer::Idle, now + self.config.idle_timeout);
+        self.timers.set(Timer::Idle, now + self.idle_timeout());
 
         let state = self.state;
         let result = match self.state {
@@ -1002,6 +1014,21 @@ impl RdpeudpConnection {
         self.effective_rto()
     }
 
+    /// How long the peer may stay silent before the connection closes.
+    ///
+    /// The configured timeout, capped at the 16 seconds [MS-RDPEUDP2] 3.1.1.3 allows once the connection exchanges
+    /// data in that framing.
+    /// The handshake keeps the configured timeout, so that its own retransmit limit (MS-RDPEUDP 3.1.5.2) decides when
+    /// an unanswered SYN or SYN+ACK gives up.
+    fn idle_timeout(&self) -> Duration {
+        let rdpeudp2 = matches!(self.params.as_ref().map(|p| p.wire), Some(WireFormat::V2));
+        if self.state == State::Established && rdpeudp2 {
+            self.config.idle_timeout.min(RDPEUDP2_KEEPALIVE_TIMEOUT)
+        } else {
+            self.config.idle_timeout
+        }
+    }
+
     /// The retransmit timeout with the negotiated version's floor applied
     /// (MS-RDPEUDP 3.1.6.1): 500 ms for version 1, 300 ms for version 2.
     fn effective_rto(&self) -> Duration {
@@ -1153,7 +1180,7 @@ impl RdpeudpConnection {
         );
 
         self.timers.set(Timer::Retransmit, now + self.effective_rto());
-        self.timers.set(Timer::Idle, now + self.config.idle_timeout);
+        self.timers.set(Timer::Idle, now + self.idle_timeout());
     }
 
     /// Build and enqueue the server SYN+ACK datagram.
@@ -1492,7 +1519,7 @@ impl RdpeudpConnection {
             params.log_window_size,
         ));
 
-        self.timers.set(Timer::Idle, now + self.config.idle_timeout);
+        self.timers.set(Timer::Idle, now + self.idle_timeout());
         self.timers.set(Timer::KeepAlive, now + self.config.keep_alive_interval);
 
         self.pending_events.push_back(Event::Connected);
@@ -2366,7 +2393,7 @@ impl RdpeudpConnection {
     /// Handle idle timeout: close the connection.
     fn handle_idle_timeout(&mut self) {
         debug!(
-            idle_timeout_ms = self.config.idle_timeout.as_millis(),
+            idle_timeout_ms = self.idle_timeout().as_millis(),
             "Idle timeout expired, closing"
         );
         self.close();
