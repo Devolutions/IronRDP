@@ -1398,7 +1398,7 @@ impl Engine {
             // Check an unprivileged X11 launch and child sandbox status when changing packaging.
             #[cfg(target_os = "linux")]
             browser_subprocess_path: directory
-                .join("ironrdp-browser-helper")
+                .join("devolutions-browser-server-helper")
                 .to_string_lossy()
                 .as_ref()
                 .into(),

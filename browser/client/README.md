@@ -82,7 +82,7 @@ The first build downloads Rustolonia's prebuilt host for the target and verifies
 the server executable when it is not next to the client, such as the server's bundle:
 
 ```powershell
-cargo run --manifest-path browser/client/Cargo.toml -- --server-bin browser/server/artifacts/bundle/ironrdp-browser.exe
+cargo run --manifest-path browser/client/Cargo.toml -- --server-bin browser/server/artifacts/bundle/devolutions-browser-server.exe
 ```
 
 ## Logo

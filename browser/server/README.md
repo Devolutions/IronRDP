@@ -76,19 +76,20 @@ cargo build --locked -p ironrdp-agent
 ```
 
 The packager uses the matching upstream CEF packaging API.
+The packager writes to `browser/server/artifacts/bundle` unless given another folder, and packages a debug build; pass `--release` after `--` for an optimized one, as a release would ship.
 Run the packaged executable so CEF can find its libraries, resources, locales, and subprocess entry point:
 
 | Platform | Executable under `browser/server/artifacts/bundle/` | Native validation |
 | --- | --- | --- |
-| macOS | `ironrdp-browser.app/Contents/MacOS/ironrdp-browser` | Apple Silicon build, real-agent acceptance, and private clipboard E2E |
-| Linux | `ironrdp-browser` | x64 browser suites (Ubuntu 24.04 under WSL) and Debian ARM64 VM browsing |
-| Windows | `ironrdp-browser.exe` | x64 browser suites, and ARM64 cross-build and browsing/download acceptance |
+| macOS | `devolutions-browser-server.app/Contents/MacOS/devolutions-browser-server` | Apple Silicon build, real-agent acceptance, and private clipboard E2E |
+| Linux | `devolutions-browser-server` | x64 browser suites (Ubuntu 24.04 under WSL) and Debian ARM64 VM browsing |
+| Windows | `devolutions-browser-server.exe` | x64 browser suites, and ARM64 cross-build and browsing/download acceptance |
 
 The macOS server is a background agent and does not appear in the Dock.
 Its development bundle is not sealed: `codesign --verify` and Gatekeeper assessment fail, although the linker-signed executable runs locally.
 Signing, notarization, and sandbox behavior under a properly signed bundle are not verified.
 
-On Windows, the packager pairs CEF's console sandbox bootstrap with `ironrdp-browser.dll` (the `ironrdp_browser` library, renamed to match the executable), which exports `RunConsoleMain`.
+On Windows, the packager pairs CEF's console sandbox bootstrap with `devolutions-browser-server.dll` (the `ironrdp_browser` library, renamed to match the executable), which exports `RunConsoleMain`.
 The bootstrap handles both the browser and child processes and passes its sandbox context into CEF.
 Do not substitute the bare Cargo binary or remove the sandbox to bypass a launch failure.
 The Windows ARM64 test used a manually assembled bundle; native packaging and other Windows architectures remain unverified.
@@ -98,7 +99,7 @@ The bootstrap changes its process's working directory, so the server rejects rel
 
 ```powershell
 $artifacts = Join-Path $PWD.Path "browser/server/artifacts/windows-run"
-& .\browser\server\artifacts\bundle\ironrdp-browser.exe --bind-addr 127.0.0.1:3399 --url https://devolutions.net/ --artifacts $artifacts
+& .\browser\server\artifacts\bundle\devolutions-browser-server.exe --bind-addr 127.0.0.1:3399 --url https://devolutions.net/ --artifacts $artifacts
 ```
 
 On Linux, install a TrueType font such as DejaVu Sans and run as a non-root user with a working Chromium sandbox.
@@ -106,7 +107,7 @@ The server selects the headless Ozone backend and loads its sibling helper, reso
 Run it without an X11 server or desktop session:
 
 ```sh
-browser/server/artifacts/bundle/ironrdp-browser \
+browser/server/artifacts/bundle/devolutions-browser-server \
   --bind-addr 127.0.0.1:3399 --url https://devolutions.net \
   --artifacts browser/server/artifacts/linux-run
 ```
@@ -118,7 +119,7 @@ The browser chrome uses the system's UI font, or a TrueType file given with `--f
 ## Run
 
 ```sh
-browser/server/artifacts/bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
+browser/server/artifacts/bundle/devolutions-browser-server.app/Contents/MacOS/devolutions-browser-server \
   --bind-addr 127.0.0.1:3399 \
   --url https://example.com \
   --artifacts browser/server/artifacts/manual
@@ -364,7 +365,7 @@ Scripted printing (`window.print()`) stays disabled; `--printers=false` refuses 
 
 ```sh
 python3 browser/server/testing/e2e.py \
-  --server-bin browser/server/artifacts/bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
+  --server-bin browser/server/artifacts/bundle/devolutions-browser-server.app/Contents/MacOS/devolutions-browser-server \
   --agent target/debug/ironrdp-agent
 ```
 
@@ -384,8 +385,8 @@ Run the private clipboard test against the custom macOS bundle and verify that s
 
 ```sh
 python3 browser/server/testing/clipboard.py \
-  --server-bin browser/server/artifacts/clipboard-bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
-  --stock-server-bin browser/server/artifacts/bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
+  --server-bin browser/server/artifacts/clipboard-bundle/devolutions-browser-server.app/Contents/MacOS/devolutions-browser-server \
+  --stock-server-bin browser/server/artifacts/bundle/devolutions-browser-server.app/Contents/MacOS/devolutions-browser-server \
   --agent target/debug/ironrdp-agent
 ```
 
@@ -398,7 +399,7 @@ Check remote devices with a simulator bundle built against the patched CEF:
 cargo run --locked --manifest-path browser/server/Cargo.toml \
   --features bundle,device-simulator --bin package-cef -- artifacts/devices-bundle
 python3 browser/server/testing/devices.py \
-  --server-bin browser/server/artifacts/devices-bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
+  --server-bin browser/server/artifacts/devices-bundle/devolutions-browser-server.app/Contents/MacOS/devolutions-browser-server \
   --agent target/debug/ironrdp-agent
 ```
 
@@ -408,7 +409,7 @@ To run only those checks, use a patched CEF bundle built without `device-simulat
 
 ```sh
 python3 browser/server/testing/devices.py \
-  --server-bin browser/server/artifacts/bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
+  --server-bin browser/server/artifacts/bundle/devolutions-browser-server.app/Contents/MacOS/devolutions-browser-server \
   --agent target/debug/ironrdp-agent \
   --permission-only
 ```
@@ -421,10 +422,10 @@ Test media over RDP with a patched bundle built without `device-simulator`:
 ```sh
 cargo build --locked --manifest-path browser/server/Cargo.toml --features media-fixture --bin rdp-media-fixture
 python3 browser/server/testing/rdp_media.py \
-  --server-bin browser/server/artifacts/bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
+  --server-bin browser/server/artifacts/bundle/devolutions-browser-server.app/Contents/MacOS/devolutions-browser-server \
   --client-bin browser/server/target/debug/rdp-media-fixture --restart
 python3 browser/server/testing/rdp_media.py \
-  --server-bin browser/server/artifacts/bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
+  --server-bin browser/server/artifacts/bundle/devolutions-browser-server.app/Contents/MacOS/devolutions-browser-server \
   --client-bin browser/server/target/debug/rdp-media-fixture --without-devices
 ```
 
@@ -447,7 +448,7 @@ Run rendering and redirected-download acceptance together:
 
 ```sh
 python3 browser/server/testing/downloads.py \
-  --server-bin browser/server/artifacts/bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
+  --server-bin browser/server/artifacts/bundle/devolutions-browser-server.app/Contents/MacOS/devolutions-browser-server \
   --agent target/debug/ironrdp-agent
 ```
 
@@ -465,7 +466,7 @@ To verify a download through the visible RPC viewer, build `ironrdp-viewer` and 
 
 ```sh
 python3 browser/server/testing/viewer_download.py \
-  --server-bin browser/server/artifacts/bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
+  --server-bin browser/server/artifacts/bundle/devolutions-browser-server.app/Contents/MacOS/devolutions-browser-server \
   --agent target/debug/ironrdp-agent \
   --viewer target/debug/ironrdp-viewer
 ```
@@ -477,7 +478,7 @@ Check uploads from a folder the agent redirects as a drive (Windows only):
 
 ```sh
 python3 browser/server/testing/uploads.py \
-  --server-bin browser/server/artifacts/bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
+  --server-bin browser/server/artifacts/bundle/devolutions-browser-server.app/Contents/MacOS/devolutions-browser-server \
   --agent target/debug/ironrdp-agent
 ```
 
@@ -503,7 +504,7 @@ Run repeated single-interrupt shutdowns with `--phase startup`, `immediate`, or 
 
 ```sh
 python3 browser/server/testing/shutdown.py \
-  --server-bin browser/server/artifacts/bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
+  --server-bin browser/server/artifacts/bundle/devolutions-browser-server.app/Contents/MacOS/devolutions-browser-server \
   --phase ready --iterations 100
 ```
 

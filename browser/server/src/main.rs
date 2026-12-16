@@ -13,5 +13,5 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
-    anyhow::bail!("run the packaged ironrdp-browser.exe; Windows CEF requires the sandbox bootstrap")
+    anyhow::bail!("run the packaged devolutions-browser-server.exe; Windows CEF requires the sandbox bootstrap")
 }

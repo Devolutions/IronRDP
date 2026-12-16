@@ -22,7 +22,7 @@ def helper_pids(profile):
         env["IRONRDP_CEF_TEST_PROFILE"] = str(profile)
         command = (
             "Get-CimInstance Win32_Process | Where-Object { "
-            "$_.Name -eq 'ironrdp-browser.exe' -and $_.CommandLine -and "
+            "$_.Name -eq 'devolutions-browser-server.exe' -and $_.CommandLine -and "
             "$_.CommandLine.Contains('--user-data-dir=') -and "
             "$_.CommandLine.Contains($env:IRONRDP_CEF_TEST_PROFILE) "
             "} | Select-Object -ExpandProperty ProcessId"
@@ -40,7 +40,7 @@ def helper_pids(profile):
     return [
         int(line.split(maxsplit=1)[0])
         for line in output.splitlines()
-        if ("ironrdp-browser Helper" in line or "ironrdp-browser-helper" in line) and marker in line
+        if ("devolutions-browser-server Helper" in line or "devolutions-browser-server-helper" in line) and marker in line
     ]
 
 

@@ -91,13 +91,13 @@ libc = { version = "0.2", optional = true }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_Threading"], optional = true }
 
 [[bin]]
-name = "ironrdp-browser"
+name = "devolutions-browser-server"
 path = "src/main.rs"
 required-features = ["runtime"]
 test = false
 
 [[bin]]
-name = "ironrdp-browser-helper"
+name = "devolutions-browser-server-helper"
 path = "src/helper.rs"
 required-features = ["runtime"]
 test = false
@@ -127,7 +127,7 @@ required-features = ["media-fixture"]
 test = false
 
 [package.metadata.cef.bundle]
-helper_name = "ironrdp-browser-helper"
+helper_name = "devolutions-browser-server-helper"
 
 # Matches the workspace's dev profile, which this excluded crate does not inherit. Every frame goes through the
 # BGRA-to-I420 conversion and OpenH264's C encoder; unoptimized, they hold a dev bundle to a few frames per second.

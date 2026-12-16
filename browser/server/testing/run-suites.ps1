@@ -57,14 +57,14 @@ try {
     $exe = if ($IsWindows) { '.exe' } else { '' }
     $bundle = 'browser/server/artifacts/bundle'
     $server, $library, $patched = if ($IsWindows) {
-        "$bundle/ironrdp-browser.exe", "$bundle/libcef.dll", (Join-Path $env:CEF_PATH 'libcef.dll')
+        "$bundle/devolutions-browser-server.exe", "$bundle/libcef.dll", (Join-Path $env:CEF_PATH 'libcef.dll')
     } elseif ($IsMacOS) {
         $framework = 'Contents/Frameworks/Chromium Embedded Framework.framework/Chromium Embedded Framework'
-        "$bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser",
-        "$bundle/ironrdp-browser.app/$framework",
+        "$bundle/devolutions-browser-server.app/Contents/MacOS/devolutions-browser-server",
+        "$bundle/devolutions-browser-server.app/$framework",
         (Join-Path $env:CEF_PATH 'Chromium Embedded Framework.framework' 'Chromium Embedded Framework')
     } else {
-        "$bundle/ironrdp-browser", "$bundle/libcef.so", (Join-Path $env:CEF_PATH 'libcef.so')
+        "$bundle/devolutions-browser-server", "$bundle/libcef.so", (Join-Path $env:CEF_PATH 'libcef.so')
     }
     # cef-rs falls back to downloading stock CEF when it rejects CEF_PATH; the
     # server would then reject stock CEF at startup, but fail early and clearly.
