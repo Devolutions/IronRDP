@@ -568,16 +568,16 @@ impl SrtpReceiver {
         let (roc, delta) = estimate_index(&state, seq);
         if delta <= 0 {
             let behind = delta.unsigned_abs();
-            if behind >= 64 || state.window & (1 << behind) != 0 {
+            if 64 <= behind || state.window & (1 << behind) != 0 {
                 return Err(SrtpError::Replay);
             }
         }
 
         let out = self.keys.unprotect(packet, header_len, ssrc, roc, seq)?;
 
-        if delta > 0 {
+        if 0 < delta {
             let shift = delta.unsigned_abs();
-            state.window = if shift >= 64 { 1 } else { (state.window << shift) | 1 };
+            state.window = if 64 <= shift { 1 } else { (state.window << shift) | 1 };
             state.highest_seq = seq;
             state.roc = roc;
         } else {
@@ -599,8 +599,8 @@ fn estimate_index(state: &StreamState, seq: u16) -> (u32, i64) {
     let seq_i = i64::from(seq);
     let roc = i64::from(state.roc);
     let v = if s_l < 32_768 {
-        if seq_i - s_l > 32_768 { roc - 1 } else { roc }
-    } else if s_l - 32_768 > seq_i {
+        if 32_768 < seq_i - s_l { roc - 1 } else { roc }
+    } else if seq_i < s_l - 32_768 {
         roc + 1
     } else {
         roc
@@ -773,13 +773,13 @@ impl SrtcpReceiver {
         let (out, index) = self.keys.unprotect_rtcp(packet)?;
         match self.streams.iter_mut().find(|(stream, _, _)| *stream == ssrc) {
             Some((_, highest, window)) => {
-                if index > *highest {
+                if *highest < index {
                     let shift = index - *highest;
-                    *window = if shift >= 64 { 1 } else { (*window << shift) | 1 };
+                    *window = if 64 <= shift { 1 } else { (*window << shift) | 1 };
                     *highest = index;
                 } else {
                     let behind = *highest - index;
-                    if behind >= 64 || *window & (1 << behind) != 0 {
+                    if 64 <= behind || *window & (1 << behind) != 0 {
                         return Err(SrtpError::Replay);
                     }
                     *window |= 1 << behind;

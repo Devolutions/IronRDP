@@ -170,7 +170,7 @@ impl SsrRegistration {
             let _ = write!(out, "\"{key}\":{}", Value::String(value.clone()));
         }
         let _ = write!(out, ",\"Version\":{}}}", self.version);
-        if out.len() > MAX_REGISTRATION_LEN {
+        if MAX_REGISTRATION_LEN < out.len() {
             return Err(TrouterError::InvalidRegistration("payload exceeds 1500 bytes"));
         }
         Ok(out)

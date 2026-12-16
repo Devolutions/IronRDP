@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use dimpl::{Config, Dtls, DtlsCertificate, Output, SrtpProfile};
 use ironrdp_directstream::pin::Fingerprint;
+use ironrdp_directstream::srtp;
 use ironrdp_directstream::xdata;
 use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, mpsc};
@@ -175,6 +176,24 @@ impl DtlsAssociation {
     /// DTLS-SRTP keying material, when the handshake negotiated an SRTP profile.
     pub fn srtp_keys(&self) -> Option<&SrtpKeys> {
         self.srtp.as_ref()
+    }
+
+    /// The negotiated SRTP profile, this end's DTLS side, and the keying material, to key SRTP and SRTCP contexts.
+    pub(crate) fn srtp_context(&self) -> io::Result<(srtp::SrtpProfile, srtp::DtlsSide, &[u8])> {
+        let keys = self
+            .srtp_keys()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "DTLS handshake negotiated no SRTP profile"))?;
+        let profile = srtp::SrtpProfile::from_id(keys.profile).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("SRTP profile {:#06x} is not supported", keys.profile),
+            )
+        })?;
+        let side = match self.role {
+            Role::Active => srtp::DtlsSide::Client,
+            Role::Passive => srtp::DtlsSide::Server,
+        };
+        Ok((profile, side, &keys.material))
     }
 
     /// Address of the peer, when the transport knows it.
@@ -508,7 +527,8 @@ fn profile_id(profile: SrtpProfile) -> u16 {
     }
 }
 
-async fn sleep_until_opt(at: Option<Instant>) {
+/// Sleeps until `at`, or forever when there is no time.
+pub(crate) async fn sleep_until_opt(at: Option<Instant>) {
     match at {
         Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
         None => core::future::pending().await,

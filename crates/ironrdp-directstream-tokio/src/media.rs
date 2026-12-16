@@ -4,12 +4,12 @@ use std::sync::{Arc, Mutex};
 
 use ironrdp_directstream::media::{MediaChannels, VideoFrame};
 use ironrdp_directstream::rtp::{AccessUnit, H264Depacketizer, RtpPacket};
-use ironrdp_directstream::srtp::{DtlsSide, SrtpProfile, SrtpReceiver};
+use ironrdp_directstream::srtp::SrtpReceiver;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{debug, trace};
 
-use crate::dtls::{DtlsAssociation, Role};
+use crate::dtls::DtlsAssociation;
 
 /// Most RTP synchronization sources one receiver reassembles; packets of further sources are dropped.
 const MAX_SOURCES: usize = 16;
@@ -64,20 +64,8 @@ pub fn spawn_video_receiver(
     channels: Arc<Mutex<MediaChannels>>,
     mut decoder: VideoDecoder,
 ) -> io::Result<JoinHandle<()>> {
-    let keys = association
-        .srtp_keys()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "DTLS handshake negotiated no SRTP profile"))?;
-    let profile = SrtpProfile::from_id(keys.profile).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!("SRTP profile {:#06x} is not supported", keys.profile),
-        )
-    })?;
-    let side = match association.role() {
-        Role::Active => DtlsSide::Client,
-        Role::Passive => DtlsSide::Server,
-    };
-    let mut srtp = SrtpReceiver::with_profile(profile, &keys.material, side).map_err(io::Error::other)?;
+    let (profile, side, material) = association.srtp_context()?;
+    let mut srtp = SrtpReceiver::with_profile(profile, material, side).map_err(io::Error::other)?;
     let mut datagrams: mpsc::Receiver<Vec<u8>> = association
         .take_media()
         .ok_or_else(|| io::Error::other("media datagrams already taken"))?;
@@ -107,7 +95,7 @@ pub fn spawn_video_receiver(
                 continue;
             }
             let ssrc = rtp.header.ssrc;
-            if !depacketizers.contains_key(&ssrc) && depacketizers.len() >= MAX_SOURCES {
+            if !depacketizers.contains_key(&ssrc) && MAX_SOURCES <= depacketizers.len() {
                 trace!(ssrc, "Dropping a packet of one RTP source too many");
                 continue;
             }

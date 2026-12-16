@@ -636,3 +636,28 @@ proptest! {
         prop_assert_eq!(ironrdp_core::decode::<DsGfxPdu>(&bytes).expect("decode PDU"), pdu);
     }
 }
+
+// oracle: spec STYLE.md §Choosing an error kind, where a decode error carries the cursor position past the field that
+// failed, here inside the capability set that follows the eight-byte header
+#[rstest]
+#[case::signature(*b"CAPX", 12, "signature", 4)]
+#[case::length(*b"CAPS", 40, "length", 12)]
+fn malformed_capability_set_reports_the_failing_offset(
+    #[case] signature: [u8; 4],
+    #[case] set_length: u8,
+    #[case] expected_field: &str,
+    #[case] expected_offset: usize,
+) {
+    let mut pdu = caps_confirm(2, &[]);
+    pdu[8..12].copy_from_slice(&signature);
+    pdu[16] = set_length;
+
+    let error = ironrdp_core::decode::<DsGfxPdu>(&pdu).expect_err("malformed capability set");
+
+    match error.kind() {
+        ironrdp_core::DecodeErrorKind::InvalidField { field, offset, .. } => {
+            assert_eq!((*field, *offset), (expected_field, Some(expected_offset)));
+        }
+        other => panic!("unexpected error kind {other:?}"),
+    }
+}

@@ -140,7 +140,7 @@ impl DataPacketHeader {
 
     /// Appends the encoded header.
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), XDataError> {
-        if self.data_id > MAX_DATA_ID {
+        if MAX_DATA_ID < self.data_id {
             return Err(XDataError::InvalidDataId(self.data_id));
         }
         let chunks_minus_one = self
@@ -206,7 +206,7 @@ pub struct DataPacketizer {
 impl DataPacketizer {
     /// A packetizer for one data identifier, starting at sequence number 0 like the media stack's.
     pub fn new(data_id: u8) -> Result<Self, XDataError> {
-        if data_id > MAX_DATA_ID {
+        if MAX_DATA_ID < data_id {
             return Err(XDataError::InvalidDataId(data_id));
         }
         Ok(Self { data_id, sequence: 0 })
@@ -218,7 +218,7 @@ impl DataPacketizer {
             return Err(XDataError::EmptyMessage);
         }
         let chunk_count = message.len().div_ceil(MAX_CHUNK);
-        if chunk_count > MAX_CHUNKS {
+        if MAX_CHUNKS < chunk_count {
             return Err(XDataError::MessageTooLarge(message.len()));
         }
         let chunk_count = u16::try_from(chunk_count).map_err(|_| XDataError::MessageTooLarge(message.len()))?;
@@ -354,7 +354,7 @@ impl GenericNack {
                     continue;
                 }
             }
-            if 12 + 4 * (items.len() + 1) > MAX_NACK_PACKET {
+            if MAX_NACK_PACKET < 12 + 4 * (items.len() + 1) {
                 break;
             }
             items.push((sequence, 0));
@@ -383,7 +383,7 @@ impl GenericNack {
             return Ok(None);
         }
         let len = 4 * usize::from(u16::from_be_bytes([header[2], header[3]])) + 4;
-        if len < 12 || len > packet.len() {
+        if len < 12 || packet.len() < len {
             return Err(XDataError::InvalidNack);
         }
         let word = |at: usize| u32::from_be_bytes([packet[at], packet[at + 1], packet[at + 2], packet[at + 3]]);
@@ -700,7 +700,7 @@ impl RtpDataReceiver {
         }
         self.missing.remove(&index);
         let highest = self.highest.unwrap_or(index);
-        if index > highest {
+        if highest < index {
             for gap in highest + 1..index {
                 self.missing.insert(
                     gap,
@@ -712,7 +712,7 @@ impl RtpDataReceiver {
             }
         }
         self.highest = Some(highest.max(index));
-        if self.buffered.len() >= self.config.max_buffered {
+        if self.config.max_buffered <= self.buffered.len() {
             return Err(XDataError::ReorderOverflow);
         }
         self.buffered.insert(index, payload.to_vec());
@@ -746,7 +746,7 @@ impl RtpDataReceiver {
             if now < missing.next_nack {
                 continue;
             }
-            if now.duration_since(missing.since) >= self.config.give_up_after {
+            if self.config.give_up_after <= now.duration_since(missing.since) {
                 return Err(XDataError::Unrecoverable(low16(*index)));
             }
             missing.next_nack = now + self.config.nack_interval;
@@ -777,7 +777,7 @@ impl RtpDataReceiver {
         let window = 1u64 << 16;
         if candidate + window / 2 < highest {
             candidate + window
-        } else if candidate > highest + window / 2 && candidate >= window {
+        } else if highest + window / 2 < candidate && window <= candidate {
             candidate - window
         } else {
             candidate

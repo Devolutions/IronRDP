@@ -128,7 +128,7 @@ impl CapabilitySet {
         ensure_size!(ctx: Self::NAME, in: src, size: Self::HEADER_SIZE);
         let signature = src.read_u32();
         if signature != Self::SIGNATURE {
-            return Err(invalid_field_err!(Self::NAME, "signature", "not a capability set"));
+            return Err(invalid_field_err!(Self::NAME, "signature", "not a capability set", in: src));
         }
         let version = src.read_u32();
         let length = usize::try_from(src.read_u32()).unwrap_or(usize::MAX);
@@ -136,7 +136,8 @@ impl CapabilitySet {
             return Err(invalid_field_err!(
                 Self::NAME,
                 "length",
-                "capability set length does not fit its data"
+                "capability set length does not fit its data",
+                in: src
             ));
         }
         Ok(Self {
@@ -277,7 +278,8 @@ impl Encode for DsGfxPdu {
                     if name.is_empty() {
                         return Err(invalid_field_err!(
                             "mediaChannelName",
-                            "an empty name is encoded by omitting it"
+                            "an empty name is encoded by omitting it",
+                            in: dst
                         ));
                     }
                     dst.write_u8(cast_length!("mediaChannelNameLength", name.len())?);

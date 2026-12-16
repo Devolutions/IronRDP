@@ -423,33 +423,29 @@ fn keying_material(profile: SrtpProfile) -> Vec<u8> {
         .collect()
 }
 
-// oracle: spec RFC 3711 §3.4 for the trailer layout; property round-trip
-#[test]
-fn srtcp_protects_and_unprotects_with_both_profiles() {
+// oracle: spec RFC 3711 §3.4 for the trailer layout; spec RFC 7714 §9.1 for the AEAD trailer layout; property round-trip
+#[rstest::rstest]
+// RFC 3711: E and index precede the 10-byte authentication tag.
+#[case::aes_128_cm_hmac_sha1_80(SrtpProfile::Aes128CmHmacSha1_80, 10, 16)]
+// RFC 7714 section 9.1: E and index follow the 16-byte tag.
+#[case::aead_aes_256_gcm(SrtpProfile::AeadAes256Gcm, 16, 32)]
+fn srtcp_protects_and_unprotects(#[case] profile: SrtpProfile, #[case] tag_len: usize, #[case] e_index_at: usize) {
     let rtcp = hex("81cd0003 33333333 11111111 00648001");
-    for (profile, tag_len) in [(SrtpProfile::Aes128CmHmacSha1_80, 10), (SrtpProfile::AeadAes256Gcm, 16)] {
-        let material = keying_material(profile);
-        let mut sender = SrtcpSender::with_profile(profile, &material, DtlsSide::Client).expect("sender");
-        let mut receiver = SrtcpReceiver::with_profile(profile, &material, DtlsSide::Server).expect("receiver");
-        for index in 0..2u8 {
-            let protected = sender.protect(&rtcp).expect("protect");
-            assert_eq!(protected.len(), rtcp.len() + 4 + tag_len);
-            assert_eq!(protected[..8], rtcp[..8], "header stays in the clear");
-            assert_ne!(protected[8..rtcp.len()], rtcp[8..], "body is encrypted");
-            let e_index = match profile {
-                // RFC 3711: E and index precede the authentication tag.
-                SrtpProfile::Aes128CmHmacSha1_80 => &protected[rtcp.len()..rtcp.len() + 4],
-                // RFC 7714 section 9.1: E and index follow the tag.
-                SrtpProfile::AeadAes256Gcm => &protected[protected.len() - 4..],
-            };
-            assert_eq!(e_index, [0x80, 0, 0, index]);
-            assert_eq!(receiver.unprotect(&protected), Ok(rtcp.clone()));
-        }
-        // Keys of the other direction do not open the packet.
-        let mut srtp_keyed = SrtcpReceiver::with_profile(profile, &material, DtlsSide::Client).expect("receiver");
+    let material = keying_material(profile);
+    let mut sender = SrtcpSender::with_profile(profile, &material, DtlsSide::Client).expect("sender");
+    let mut receiver = SrtcpReceiver::with_profile(profile, &material, DtlsSide::Server).expect("receiver");
+    for index in 0..2u8 {
         let protected = sender.protect(&rtcp).expect("protect");
-        assert_eq!(srtp_keyed.unprotect(&protected), Err(SrtpError::Authentication));
+        assert_eq!(protected.len(), rtcp.len() + 4 + tag_len);
+        assert_eq!(protected[..8], rtcp[..8], "header stays in the clear");
+        assert_ne!(protected[8..rtcp.len()], rtcp[8..], "body is encrypted");
+        assert_eq!(protected[e_index_at..e_index_at + 4], [0x80, 0, 0, index]);
+        assert_eq!(receiver.unprotect(&protected), Ok(rtcp.clone()));
     }
+    // Keys of the other direction do not open the packet.
+    let mut srtp_keyed = SrtcpReceiver::with_profile(profile, &material, DtlsSide::Client).expect("receiver");
+    let protected = sender.protect(&rtcp).expect("protect");
+    assert_eq!(srtp_keyed.unprotect(&protected), Err(SrtpError::Authentication));
 }
 
 // oracle: mutant SRTP sender sharing one rollover counter across sources

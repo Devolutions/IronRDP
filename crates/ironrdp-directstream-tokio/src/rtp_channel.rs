@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ironrdp_directstream::sdp::{DataProtocol, DataSsrcs};
-use ironrdp_directstream::srtp::{DtlsSide, SrtcpReceiver, SrtcpSender, SrtpProfile, SrtpReceiver, SrtpSender};
+use ironrdp_directstream::srtp::{SrtcpReceiver, SrtcpSender, SrtpReceiver, SrtpSender};
 use ironrdp_directstream::xdata::{self, ReceiverConfig, RtpDataReceiver, RtpDataSender, SenderConfig};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{mpsc, oneshot};
@@ -13,7 +13,7 @@ use tokio::task::AbortHandle;
 use tracing::{debug, trace};
 
 use crate::data_channel::{DataChannel, STREAM_BUFFER};
-use crate::dtls::{DtlsAssociation, Role};
+use crate::dtls::{DtlsAssociation, sleep_until_opt};
 
 /// Largest message read from the byte stream and cut into data packets.
 const MAX_MESSAGE: usize = 16 * 1024;
@@ -78,24 +78,12 @@ impl RtpDataParams {
 /// the stream.
 // UNTESTED: interoperability with a session host's media stack; the RTP mode carries no congestion control.
 pub fn open_rtp_data_channel(association: DtlsAssociation, params: RtpDataParams) -> io::Result<DataChannel> {
-    let keys = association
-        .srtp_keys()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "DTLS handshake negotiated no SRTP profile"))?;
-    let profile = SrtpProfile::from_id(keys.profile).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!("SRTP profile {:#06x} is not supported", keys.profile),
-        )
-    })?;
-    let side = match association.role() {
-        Role::Active => DtlsSide::Client,
-        Role::Passive => DtlsSide::Server,
-    };
+    let (profile, side, material) = association.srtp_context()?;
     let crypto = Crypto {
-        srtp_out: SrtpSender::with_profile(profile, &keys.material, side).map_err(io::Error::other)?,
-        srtp_in: SrtpReceiver::with_profile(profile, &keys.material, side).map_err(io::Error::other)?,
-        srtcp_out: SrtcpSender::with_profile(profile, &keys.material, side).map_err(io::Error::other)?,
-        srtcp_in: SrtcpReceiver::with_profile(profile, &keys.material, side).map_err(io::Error::other)?,
+        srtp_out: SrtpSender::with_profile(profile, material, side).map_err(io::Error::other)?,
+        srtp_in: SrtpReceiver::with_profile(profile, material, side).map_err(io::Error::other)?,
+        srtcp_out: SrtcpSender::with_profile(profile, material, side).map_err(io::Error::other)?,
+        srtcp_in: SrtcpReceiver::with_profile(profile, material, side).map_err(io::Error::other)?,
     };
     let datagrams = association
         .take_data_media()
@@ -251,7 +239,7 @@ impl Driver {
                 Wake::Probe => {
                     probes_left -= 1;
                     next_probe =
-                        (probes_left > 0).then(|| Instant::now() + TAIL_PROBE * (TAIL_PROBES - probes_left + 1));
+                        (0 < probes_left).then(|| Instant::now() + TAIL_PROBE * (TAIL_PROBES - probes_left + 1));
                     if let Some(probe) = self.sender.probe_tail() {
                         self.send_rtp(&probe).await?;
                     }
@@ -320,12 +308,5 @@ impl Driver {
     fn timestamp(&self) -> u32 {
         let ticks = self.epoch.elapsed().as_micros() * u128::from(xdata::CLOCK_RATE) / 1_000_000;
         u32::try_from(ticks & u128::from(u32::MAX)).unwrap_or_default()
-    }
-}
-
-async fn sleep_until_opt(at: Option<Instant>) {
-    match at {
-        Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
-        None => core::future::pending().await,
     }
 }

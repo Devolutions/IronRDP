@@ -154,24 +154,18 @@ impl MediaChannels {
     ///
     /// Returns whether a sink received the frame.
     pub fn deliver(&mut self, name: &str, frame: VideoFrame) -> bool {
-        match self.open.get_mut(name) {
-            Some(sink) => {
-                sink.frame_received(name, frame);
-                true
-            }
-            None => false,
-        }
+        self.open
+            .get_mut(name)
+            .map(|sink| sink.frame_received(name, frame))
+            .is_some()
     }
 
     /// Hands a decoded frame of the RTP synchronization source `ssrc` to the channel's sink, like
     /// [`MediaChannels::deliver`].
     pub fn deliver_from(&mut self, name: &str, ssrc: u32, frame: VideoFrame) -> bool {
-        match self.open.get_mut(name) {
-            Some(sink) => {
-                sink.source_frame_received(name, ssrc, frame);
-                true
-            }
-            None => false,
-        }
+        self.open
+            .get_mut(name)
+            .map(|sink| sink.source_frame_received(name, ssrc, frame))
+            .is_some()
     }
 }

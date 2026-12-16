@@ -220,7 +220,7 @@ pub async fn open_data_channel(association: DtlsAssociation) -> io::Result<DataC
                 Ok(len) => len,
             };
             // Pause while the send queue is above the high-water mark; resume once it drains.
-            while channel.buffered_amount() > HIGH_WATER_MARK {
+            while HIGH_WATER_MARK < channel.buffered_amount() {
                 let notified = drained.notified();
                 if channel.buffered_amount() <= LOW_WATER_MARK {
                     break;
