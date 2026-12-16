@@ -1,11 +1,11 @@
 # Builds the CEF browser server bundle, the agent and the test fixtures
-# against $env:CEF_PATH (see server/browser/fetch-cef.ps1), and runs the browser
+# against $env:CEF_PATH (see browser/server/fetch-cef.ps1), and runs the browser
 # suites, which exercise what the patched CEF adds at runtime: e2e, clipboard,
 # downloads, uploads, devices, prompts, RDPDR policy, media variants and shutdown.
 #
 # Run from the repository root:
-#   $env:CEF_PATH = ./server/browser/fetch-cef.ps1
-#   ./server/browser/testing/run-suites.ps1 -Artifacts server/browser/artifacts/suites
+#   $env:CEF_PATH = ./browser/server/fetch-cef.ps1
+#   ./browser/server/testing/run-suites.ps1 -Artifacts browser/server/artifacts/suites
 param(
     [Parameter(Mandatory)][string]$Artifacts,
     # Run only these suites (names as listed below).
@@ -16,7 +16,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 if (-not $env:CEF_PATH -or -not (Test-Path -LiteralPath $env:CEF_PATH)) {
-    throw 'Set CEF_PATH to a patched CEF directory first (server/browser/fetch-cef.ps1)'
+    throw 'Set CEF_PATH to a patched CEF directory first (browser/server/fetch-cef.ps1)'
 }
 # pwsh -File passes "a,b" as one string.
 $Suites = @($Suites | ForEach-Object { $_ -split ',' } | ForEach-Object Trim | Where-Object { $_ })
@@ -46,16 +46,16 @@ function Invoke-Logged([string]$Name, [string]$Executable, [string[]]$Arguments)
 Push-Location $root
 try {
     $builds = [ordered]@{
-        'build-bundle' = @('run', '--locked', '--manifest-path', 'server/browser/Cargo.toml', '--features', 'bundle', '--bin', 'package-cef')
+        'build-bundle' = @('run', '--locked', '--manifest-path', 'browser/server/Cargo.toml', '--features', 'bundle', '--bin', 'package-cef')
         'build-agent' = @('build', '--locked', '-p', 'ironrdp-agent')
-        'build-media-fixture' = @('build', '--locked', '--manifest-path', 'server/browser/Cargo.toml', '--features', 'media-fixture', '--bin', 'rdp-media-fixture')
-        'build-rdpdr-fixture' = @('build', '--locked', '--manifest-path', 'server/browser/Cargo.toml', '--features', 'runtime', '--bin', 'rdpdr-policy-fixture')
+        'build-media-fixture' = @('build', '--locked', '--manifest-path', 'browser/server/Cargo.toml', '--features', 'media-fixture', '--bin', 'rdp-media-fixture')
+        'build-rdpdr-fixture' = @('build', '--locked', '--manifest-path', 'browser/server/Cargo.toml', '--features', 'runtime', '--bin', 'rdpdr-policy-fixture')
     }
     foreach ($name in $builds.Keys) {
         if ((Invoke-Logged $name 'cargo' $builds[$name]) -ne 0) { throw "$name failed" }
     }
     $exe = if ($IsWindows) { '.exe' } else { '' }
-    $bundle = 'server/browser/artifacts/bundle'
+    $bundle = 'browser/server/artifacts/bundle'
     $server, $library, $patched = if ($IsWindows) {
         "$bundle/ironrdp-browser.exe", "$bundle/libcef.dll", (Join-Path $env:CEF_PATH 'libcef.dll')
     } elseif ($IsMacOS) {
@@ -72,8 +72,8 @@ try {
         throw "The bundle's CEF library is not the one in CEF_PATH ($env:CEF_PATH)"
     }
     $agent = "target/debug/ironrdp-agent$exe"
-    $media = "server/browser/target/debug/rdp-media-fixture$exe"
-    $policy = "server/browser/target/debug/rdpdr-policy-fixture$exe"
+    $media = "browser/server/target/debug/rdp-media-fixture$exe"
+    $policy = "browser/server/target/debug/rdpdr-policy-fixture$exe"
     $all = [ordered]@{
         'e2e' = @('e2e.py', '--server-bin', $server, '--agent', $agent)
         'idle' = @('idle.py', '--server-bin', $server, '--agent', $agent)
@@ -105,7 +105,7 @@ try {
         $passed = $false
         for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
             $label = if ($attempt -eq 1) { $name } else { "$name-attempt$attempt" }
-            $arguments = @("server/browser/testing/$($all[$name][0])") + $all[$name][1..($all[$name].Count - 1)] +
+            $arguments = @("browser/server/testing/$($all[$name][0])") + $all[$name][1..($all[$name].Count - 1)] +
                 @('--artifacts', (Join-Path $Artifacts $label))
             if ((Invoke-Logged "suite-$label" $python $arguments) -eq 0) { $passed = $true; break }
         }

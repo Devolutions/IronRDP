@@ -551,7 +551,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server-bin", required=True)
     parser.add_argument("--agent", required=True)
-    parser.add_argument("--artifacts", "--output", default="server/browser/artifacts/e2e")
+    parser.add_argument("--artifacts", "--output", default="browser/server/artifacts/e2e")
     args = parser.parse_args()
     runner = Runner(args)
     print("Artifacts: " + str(runner.artifacts), flush=True)

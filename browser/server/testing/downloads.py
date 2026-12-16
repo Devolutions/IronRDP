@@ -647,7 +647,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server-bin", required=True)
     parser.add_argument("--agent", required=True)
-    parser.add_argument("--artifacts", default="server/browser/artifacts/download-e2e")
+    parser.add_argument("--artifacts", default="browser/server/artifacts/download-e2e")
     parser.add_argument("--server-arg", action="append", default=[])
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--skip-baseline", action="store_true")

@@ -32,7 +32,7 @@ def main():
     parser.add_argument("--server-bin", required=True)
     parser.add_argument("--agent", required=True)
     parser.add_argument("--viewer", required=True)
-    parser.add_argument("--artifacts", default="server/browser/artifacts/viewer-download-e2e")
+    parser.add_argument("--artifacts", default="browser/server/artifacts/viewer-download-e2e")
     parser.set_defaults(server_arg=[], skip_baseline=True, shutdown_only=False,
                         rejected_device_only=False, tab_close_only=False)
     args = parser.parse_args()

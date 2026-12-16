@@ -4,7 +4,7 @@
 # A cef-distro release publishes, per target, CEF's standard minimal binary
 # distribution, its manifest and SBOMs, and a SHA256SUMS. This script checks
 # the archive against both the manifest and SHA256SUMS, then imports it with
-# the export-cef-dir tool of the cef-rs revision server/browser/Cargo.toml pins, so
+# the export-cef-dir tool of the cef-rs revision browser/server/Cargo.toml pins, so
 # cef-rs accepts the directory instead of silently falling back to stock CEF.
 # export-cef-dir reads only a .tar.bz2 under CEF's name
 # (cef_binary_<version>_<platform>_minimal.tar.bz2), as releases up to
@@ -26,12 +26,12 @@
 # Prints the CEF_PATH directory; on GitHub Actions it also sets CEF_PATH for
 # later steps.
 param(
-    # The cef-distro release tag (default: server/browser/cef-distro.json).
+    # The cef-distro release tag (default: browser/server/cef-distro.json).
     [string]$Release,
     # linux-x64, linux-arm64, windows-x64, windows-arm64, macos-x64 or
     # macos-arm64 (default: this host).
     [string]$Target,
-    # Where releases are cached (default: server/browser/dependencies/cef).
+    # Where releases are cached (default: browser/server/dependencies/cef).
     [string]$Directory,
     # A directory holding the release's files instead of downloading them,
     # such as a release dry run's assets.
@@ -176,7 +176,7 @@ try {
             # export-cef-dir from the cef-rs revision the crate builds with.
             $cargoToml = Get-Content -Raw -LiteralPath (Join-Path $crate 'Cargo.toml')
             $pin = [regex]::Match($cargoToml, 'git = "(https://github\.com/tauri-apps/cef-rs)", rev = "([0-9a-f]{40})"')
-            if (-not $pin.Success) { throw 'server/browser/Cargo.toml does not pin cef-rs by revision' }
+            if (-not $pin.Success) { throw 'browser/server/Cargo.toml does not pin cef-rs by revision' }
             $tools = Join-Path $Directory 'tools' "export-cef-dir-$($pin.Groups[2].Value)"
             $exporter = Join-Path $tools 'bin' ($IsWindows ? 'export-cef-dir.exe' : 'export-cef-dir')
             if (-not (Test-Path -LiteralPath $exporter)) {

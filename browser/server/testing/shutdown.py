@@ -65,7 +65,7 @@ def main():
     parser.add_argument("--phase", choices=("startup", "immediate", "ready"), default="ready")
     parser.add_argument("--fail-log-copy", action="store_true")
     parser.add_argument("--hold-profile-lock", action="store_true")
-    parser.add_argument("--artifacts", default="server/browser/artifacts/shutdown-stress")
+    parser.add_argument("--artifacts", default="browser/server/artifacts/shutdown-stress")
     args = parser.parse_args()
     if sys.platform == "win32" and args.fail_log_copy:
         parser.error("--fail-log-copy applies only when CEF logs are copied from the profile")

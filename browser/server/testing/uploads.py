@@ -187,7 +187,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server-bin", required=True)
     parser.add_argument("--agent", required=True)
-    parser.add_argument("--artifacts", default="server/browser/artifacts/uploads-e2e")
+    parser.add_argument("--artifacts", default="browser/server/artifacts/uploads-e2e")
     args = parser.parse_args()
     runner = UploadRunner(args)
     print("Artifacts: " + str(runner.artifacts), flush=True)

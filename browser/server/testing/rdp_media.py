@@ -18,7 +18,7 @@ HERE = Path(__file__).resolve().parent
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--server-bin", required=True, help="Server bundle built against patched CEF")
 parser.add_argument("--client-bin", required=True, help="Path to the rdp-media-fixture binary")
-parser.add_argument("--artifacts", default="server/browser/artifacts/rdp-media-e2e")
+parser.add_argument("--artifacts", default="browser/server/artifacts/rdp-media-e2e")
 parser.add_argument("--without-devices", action="store_true", help="Check silence and missing camera frames")
 parser.add_argument("--camera-format", choices=("i420", "nv12", "yuy2", "mjpeg", "h264"), default="i420")
 parser.add_argument("--restart", action="store_true", help="Stop and restart both capture devices")

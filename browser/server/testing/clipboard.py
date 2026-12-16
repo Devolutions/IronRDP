@@ -248,7 +248,7 @@ def main():
     parser.add_argument("--server-bin", required=True, help="Server bundle built against the isolated-clipboard CEF")
     parser.add_argument("--stock-server-bin", help="Server bundle built against stock CEF, expected to reject startup")
     parser.add_argument("--agent", required=True)
-    parser.add_argument("--artifacts", default="server/browser/artifacts/clipboard-e2e")
+    parser.add_argument("--artifacts", default="browser/server/artifacts/clipboard-e2e")
     parser.add_argument("--with-downloads", action="store_true", help="Also verify RDPDR download delivery in the same session")
     args = parser.parse_args()
     runner = ClipboardRunner(args)

@@ -1,7 +1,7 @@
 name: CEF browser
 
 # Builds the CEF browser server against a patched CEF release from cef-distro
-# (server/browser/cef-distro.json) and runs its browser suites, which exercise what
+# (browser/server/cef-distro.json) and runs its browser suites, which exercise what
 # the patches add at runtime. cef-distro does not test its releases with
 # IronRDP, so this is where a patched CEF release is checked for IronRDP.
 # Dispatched with a cef-distro build run instead, it tests that run's
@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       release:
-        description: cef-distro release tag to test (default server/browser/cef-distro.json)
+        description: cef-distro release tag to test (default browser/server/cef-distro.json)
         type: string
         required: false
       run:
@@ -25,14 +25,14 @@ on:
         required: false
   pull_request:
     paths:
-      - 'server/browser/**'
+      - 'browser/server/**'
       - '.github/workflows/cef-browser.yml'
   push:
     branches:
       - master
       - ironrdp-browser
     paths:
-      - 'server/browser/**'
+      - 'browser/server/**'
       - '.github/workflows/cef-browser.yml'
 
 permissions:
@@ -66,7 +66,7 @@ jobs:
           $arguments = @{}
           if ($env:RELEASE) { $arguments.Release = $env:RELEASE }
           if ($env:RUN_ID) { $arguments.RunId = $env:RUN_ID }
-          ./server/browser/fetch-cef.ps1 @arguments
+          ./browser/server/fetch-cef.ps1 @arguments
 
       # Real-time scanning holds files in fresh browser profiles open, so the
       # server's profile removal at shutdown fails on hosted runners.
@@ -81,7 +81,7 @@ jobs:
         env:
           SUITES: ${{ inputs.suites }}
         run: |
-          ./server/browser/testing/run-suites.ps1 -Artifacts "$env:RUNNER_TEMP\suites" -Suites $env:SUITES
+          ./browser/server/testing/run-suites.ps1 -Artifacts "$env:RUNNER_TEMP\suites" -Suites $env:SUITES
 
       - name: Upload logs and reports
         if: always()

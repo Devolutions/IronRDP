@@ -24,7 +24,7 @@ HERE = Path(__file__).resolve().parent
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--server-bin", required=True, help="Server bundle built against patched CEF")
 parser.add_argument("--client-bin", required=True, help="Path to the rdp-perf-fixture binary")
-parser.add_argument("--artifacts", default="server/browser/artifacts/perf")
+parser.add_argument("--artifacts", default="browser/server/artifacts/perf")
 parser.add_argument("--label", default="", help="Name for this run in the summary")
 args = parser.parse_args()
 SERVER = Path(args.server_bin).resolve(strict=True)

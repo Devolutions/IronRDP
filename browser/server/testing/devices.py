@@ -118,7 +118,7 @@ def main():
     parser.add_argument("--server-bin", required=True,
                         help="Server bundle built against patched CEF; simulator required unless --permission-only")
     parser.add_argument("--agent", required=True)
-    parser.add_argument("--artifacts", default="server/browser/artifacts/devices-e2e")
+    parser.add_argument("--artifacts", default="browser/server/artifacts/devices-e2e")
     parser.add_argument("--permission-only", action="store_true",
                         help="Check media permission with a bundle built without the simulator")
     args = parser.parse_args()

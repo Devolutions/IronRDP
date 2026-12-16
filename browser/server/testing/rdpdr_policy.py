@@ -116,7 +116,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server-bin", required=True, help="rdpdr-policy-fixture executable")
     parser.add_argument("--agent", required=True)
-    parser.add_argument("--artifacts", default="server/browser/artifacts/rdpdr-policy-e2e")
+    parser.add_argument("--artifacts", default="browser/server/artifacts/rdpdr-policy-e2e")
     args = parser.parse_args()
     runner = PolicyRunner(args)
     print("Artifacts: " + str(runner.artifacts), flush=True)

@@ -17,7 +17,7 @@ The pinned `tauri-apps/cef-rs` revision is `da1a10e485f12e3dd8af978bdfdfe1af0f85
 Building the native feature downloads a large CEF distribution and compiles its wrapper.
 The default `package-cef` command uses stock CEF.
 The server requires patched CEF even when CLIPRDR redirection is disabled; it rejects stock CEF at browser startup.
-The patches are in `server/browser/patches`:
+The patches are in `browser/server/patches`:
 
 | Patch | Tree | Purpose |
 | --- | --- | --- |
@@ -29,15 +29,15 @@ The patches are in `server/browser/patches`:
 | `disable-chromium-shutdown-signals.patch` | Chromium, POSIX only | Lets Rust own shutdown cleanup |
 
 Patched CEF builds are published as [cef-distro releases](https://github.com/Devolutions/cef-distro/releases): CEF's standard minimal binary distribution per target, with its manifest, SBOM and `SHA256SUMS`.
-`server/browser/cef-distro.json` names the release this revision uses.
-`server/browser/fetch-cef.ps1` downloads it for the build host (or `-Target linux-x64`, `linux-arm64`, `windows-x64`, `windows-arm64`, `macos-x64` or `macos-arm64`), checks it against the manifest and `SHA256SUMS`, imports it with the `export-cef-dir` tool of the pinned cef-rs revision, and prints the `CEF_PATH` directory under `server/browser/dependencies/cef`:
+`browser/server/cef-distro.json` names the release this revision uses.
+`browser/server/fetch-cef.ps1` downloads it for the build host (or `-Target linux-x64`, `linux-arm64`, `windows-x64`, `windows-arm64`, `macos-x64` or `macos-arm64`), checks it against the manifest and `SHA256SUMS`, imports it with the `export-cef-dir` tool of the pinned cef-rs revision, and prints the `CEF_PATH` directory under `browser/server/dependencies/cef`:
 
 ```powershell
-$env:CEF_PATH = ./server/browser/fetch-cef.ps1
+$env:CEF_PATH = ./browser/server/fetch-cef.ps1
 ```
 
 ```sh
-export CEF_PATH="$(pwsh server/browser/fetch-cef.ps1)"
+export CEF_PATH="$(pwsh browser/server/fetch-cef.ps1)"
 ```
 
 A stock CEF distribution has the same file name as a patched one, so the script caches by release and checksum; never reuse a `CEF_PATH` across releases by name.
@@ -47,7 +47,7 @@ A candidate has not been through the release's native checks, so pin `cef-distro
 `v156.0.31` predates this format and publishes a ready `CEF_PATH` (`cef-156.0.31-<target>.tar.gz`), which the script extracts as is.
 The packager copies only regular files, so the distribution framework must not use symlinked `Versions` directories.
 
-The **CEF browser** workflow (`.github/workflows/cef-browser.yml`) builds the Windows x64 bundle against the pinned release and runs the browser suites with `server/browser/testing/run-suites.ps1`; dispatch it with another `release` to check a new cef-distro release before moving `cef-distro.json` to it, or with a cef-distro build `run` to check that run's unpublished windows-x64 candidate.
+The **CEF browser** workflow (`.github/workflows/cef-browser.yml`) builds the Windows x64 bundle against the pinned release and runs the browser suites with `browser/server/testing/run-suites.ps1`; dispatch it with another `release` to check a new cef-distro release before moving `cef-distro.json` to it, or with a cef-distro build `run` to check that run's unpublished windows-x64 candidate.
 cef-distro does not run these suites itself.
 Every suite passes on Windows x64 and on Linux x64 (Ubuntu 24.04 under WSL); macOS ARM64 was validated by hand.
 
@@ -55,30 +55,30 @@ Run commands from the repository root.
 If CMake or Ninja is missing, install them locally on macOS or Linux:
 
 ```sh
-python3 -m venv server/browser/dependencies/build-tools
-server/browser/dependencies/build-tools/bin/pip install cmake ninja
-export PATH="$PWD/server/browser/dependencies/build-tools/bin:$PATH"
+python3 -m venv browser/server/dependencies/build-tools
+browser/server/dependencies/build-tools/bin/pip install cmake ninja
+export PATH="$PWD/browser/server/dependencies/build-tools/bin:$PATH"
 ```
 
 On Windows, use the virtual environment's `Scripts` directory instead:
 
 ```powershell
-py -m venv server/browser/dependencies/build-tools
-.\server\browser\dependencies\build-tools\Scripts\python.exe -m pip install cmake ninja
-$env:PATH = "$PWD\server\browser\dependencies\build-tools\Scripts;$env:PATH"
+py -m venv browser/server/dependencies/build-tools
+.\browser\server\dependencies\build-tools\Scripts\python.exe -m pip install cmake ninja
+$env:PATH = "$PWD\browser\server\dependencies\build-tools\Scripts;$env:PATH"
 ```
 
 Build the application bundle and the test client:
 
 ```sh
-cargo run --locked --manifest-path server/browser/Cargo.toml --features bundle --bin package-cef
+cargo run --locked --manifest-path browser/server/Cargo.toml --features bundle --bin package-cef
 cargo build --locked -p ironrdp-agent
 ```
 
 The packager uses the matching upstream CEF packaging API.
 Run the packaged executable so CEF can find its libraries, resources, locales, and subprocess entry point:
 
-| Platform | Executable under `server/browser/artifacts/bundle/` | Native validation |
+| Platform | Executable under `browser/server/artifacts/bundle/` | Native validation |
 | --- | --- | --- |
 | macOS | `ironrdp-browser.app/Contents/MacOS/ironrdp-browser` | Apple Silicon build, real-agent acceptance, and private clipboard E2E |
 | Linux | `ironrdp-browser` | x64 browser suites (Ubuntu 24.04 under WSL) and Debian ARM64 VM browsing |
@@ -97,8 +97,8 @@ The tested bundle supplied `VCRUNTIME140.dll` alongside the CEF executable.
 The bootstrap changes its process's working directory, so the server rejects relative `--artifacts` and `--font` paths on Windows:
 
 ```powershell
-$artifacts = Join-Path $PWD.Path "server/browser/artifacts/windows-run"
-& .\server\browser\artifacts\bundle\ironrdp-browser.exe --bind-addr 127.0.0.1:3399 --url https://devolutions.net/ --artifacts $artifacts
+$artifacts = Join-Path $PWD.Path "browser/server/artifacts/windows-run"
+& .\browser\server\artifacts\bundle\ironrdp-browser.exe --bind-addr 127.0.0.1:3399 --url https://devolutions.net/ --artifacts $artifacts
 ```
 
 On Linux, install a TrueType font such as DejaVu Sans and run as a non-root user with a working Chromium sandbox.
@@ -106,9 +106,9 @@ The server selects the headless Ozone backend and loads its sibling helper, reso
 Run it without an X11 server or desktop session:
 
 ```sh
-server/browser/artifacts/bundle/ironrdp-browser \
+browser/server/artifacts/bundle/ironrdp-browser \
   --bind-addr 127.0.0.1:3399 --url https://devolutions.net \
-  --artifacts server/browser/artifacts/linux-run
+  --artifacts browser/server/artifacts/linux-run
 ```
 
 Do not add `--no-sandbox` when user namespaces or sandbox installation are unavailable; fix the native runtime configuration instead.
@@ -118,10 +118,10 @@ The browser chrome uses the system's UI font, or a TrueType file given with `--f
 ## Run
 
 ```sh
-server/browser/artifacts/bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
+browser/server/artifacts/bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
   --bind-addr 127.0.0.1:3399 \
   --url https://example.com \
-  --artifacts server/browser/artifacts/manual
+  --artifacts browser/server/artifacts/manual
 ```
 
 Each run needs a fresh artifact directory; the server refuses one that holds an earlier run's files.
@@ -357,8 +357,8 @@ Scripted printing (`window.print()`) stays disabled; `--printers=false` refuses 
 ## End-to-end test
 
 ```sh
-python3 server/browser/testing/e2e.py \
-  --server-bin server/browser/artifacts/bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
+python3 browser/server/testing/e2e.py \
+  --server-bin browser/server/artifacts/bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
   --agent target/debug/ironrdp-agent
 ```
 
@@ -377,9 +377,9 @@ Screenshot color comparisons allow eight levels per RGB channel because the nego
 Run the private clipboard test against the custom macOS bundle and verify that stock CEF fails closed:
 
 ```sh
-python3 server/browser/testing/clipboard.py \
-  --server-bin server/browser/artifacts/clipboard-bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
-  --stock-server-bin server/browser/artifacts/bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
+python3 browser/server/testing/clipboard.py \
+  --server-bin browser/server/artifacts/clipboard-bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
+  --stock-server-bin browser/server/artifacts/bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
   --agent target/debug/ironrdp-agent
 ```
 
@@ -389,10 +389,10 @@ It also reconnects with clipboard redirection disabled and verifies that the pri
 Check remote devices with a simulator bundle built against the patched CEF:
 
 ```sh
-cargo run --locked --manifest-path server/browser/Cargo.toml \
+cargo run --locked --manifest-path browser/server/Cargo.toml \
   --features bundle,device-simulator --bin package-cef -- artifacts/devices-bundle
-python3 server/browser/testing/devices.py \
-  --server-bin server/browser/artifacts/devices-bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
+python3 browser/server/testing/devices.py \
+  --server-bin browser/server/artifacts/devices-bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
   --agent target/debug/ironrdp-agent
 ```
 
@@ -401,25 +401,25 @@ It also checks that microphone permission is denied by default and to an origin 
 To run only those checks, use a patched CEF bundle built without `device-simulator`:
 
 ```sh
-python3 server/browser/testing/devices.py \
-  --server-bin server/browser/artifacts/bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
+python3 browser/server/testing/devices.py \
+  --server-bin browser/server/artifacts/bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
   --agent target/debug/ironrdp-agent \
   --permission-only
 ```
 
 The WebAuthn check serves the fixture from `localhost` because WebAuthn rejects IP-address origins.
-Reports and logs are under `server/browser/artifacts/devices-e2e/run-*/`.
+Reports and logs are under `browser/server/artifacts/devices-e2e/run-*/`.
 
 Test media over RDP with a patched bundle built without `device-simulator`:
 
 ```sh
-cargo build --locked --manifest-path server/browser/Cargo.toml --features media-fixture --bin rdp-media-fixture
-python3 server/browser/testing/rdp_media.py \
-  --server-bin server/browser/artifacts/bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
-  --client-bin server/browser/target/debug/rdp-media-fixture --restart
-python3 server/browser/testing/rdp_media.py \
-  --server-bin server/browser/artifacts/bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
-  --client-bin server/browser/target/debug/rdp-media-fixture --without-devices
+cargo build --locked --manifest-path browser/server/Cargo.toml --features media-fixture --bin rdp-media-fixture
+python3 browser/server/testing/rdp_media.py \
+  --server-bin browser/server/artifacts/bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
+  --client-bin browser/server/target/debug/rdp-media-fixture --restart
+python3 browser/server/testing/rdp_media.py \
+  --server-bin browser/server/artifacts/bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
+  --client-bin browser/server/target/debug/rdp-media-fixture --without-devices
 ```
 
 The client negotiates `MS-RDPEGFX` `AVC420`, sends a synthetic camera frame, microphone tone, `MS-RDPEL` location fix, mouse hover, and `RDPEI` touch and pen contacts, verifies `RDPSND` playback and pointer bitmaps, and answers `RDPEWA` WebAuthn ceremonies without accessing host devices, location services, or clipboards.
@@ -429,10 +429,10 @@ Use `--reconnect` instead of `--restart` to reconnect while capture remains acti
 Use `--hotplug` instead of `--restart` to remove and re-advertise a camera while capture remains active and check the replacement's frames.
 The `--reconnect` and `--hotplug` checks require I420.
 The second run checks for silence, missing camera frames, and WebAuthn rejection when the client redirects no devices.
-The runner pins the server certificate and records results under `server/browser/artifacts/rdp-media-e2e/run-*/`.
+The runner pins the server certificate and records results under `browser/server/artifacts/rdp-media-e2e/run-*/`.
 It does not check physical-device interoperability.
 
-Evidence is written under `server/browser/artifacts/e2e/run-*/`: `report.json`, screenshots, agent command/output logs, and per-server logs and certificates.
+Evidence is written under `browser/server/artifacts/e2e/run-*/`: `report.json`, screenshots, agent command/output logs, and per-server logs and certificates.
 On Unix, CEF logs are copied out of the profile on orderly shutdown; on Windows, CEF writes directly to `cef.log` in the artifact directory.
 Logs and profiles may contain visited URLs or site data; treat artifacts accordingly.
 The runner uses a short, private `.cef-*` IPC directory to stay below macOS Unix-socket path limits and removes it afterward.
@@ -440,8 +440,8 @@ The runner uses a short, private `.cef-*` IPC directory to stay below macOS Unix
 Run rendering and redirected-download acceptance together:
 
 ```sh
-python3 server/browser/testing/downloads.py \
-  --server-bin server/browser/artifacts/bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
+python3 browser/server/testing/downloads.py \
+  --server-bin browser/server/artifacts/bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
   --agent target/debug/ironrdp-agent
 ```
 
@@ -452,14 +452,14 @@ It checks terminal RDPDR acknowledgments, temporary-file cleanup, profile remova
 The Windows write-denial case temporarily changes the test directory's ACL and restores it afterward.
 Status-bar-visible checks cover new tabs, desktop resizing, popup composition, and the browser's bottom-most controls.
 The browser server's handling of refused rename or close responses and acknowledgement timeouts is checked with a controlled RDPDR adapter, not a real agent.
-Reports, screenshots, command logs, and per-server logs are under `server/browser/artifacts/download-e2e/run-*/`.
+Reports, screenshots, command logs, and per-server logs are under `browser/server/artifacts/download-e2e/run-*/`.
 Use `--skip-baseline` only when rerunning the download cases independently.
 
 To verify a download through the visible RPC viewer, build `ironrdp-viewer` and run:
 
 ```sh
-python3 server/browser/testing/viewer_download.py \
-  --server-bin server/browser/artifacts/bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
+python3 browser/server/testing/viewer_download.py \
+  --server-bin browser/server/artifacts/bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
   --agent target/debug/ironrdp-agent \
   --viewer target/debug/ironrdp-viewer
 ```
@@ -470,8 +470,8 @@ It has passed on macOS and Windows ARM64.
 Check uploads from a folder the agent redirects as a drive (Windows only):
 
 ```sh
-python3 server/browser/testing/uploads.py \
-  --server-bin server/browser/artifacts/bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
+python3 browser/server/testing/uploads.py \
+  --server-bin browser/server/artifacts/bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
   --agent target/debug/ironrdp-agent
 ```
 
@@ -482,28 +482,28 @@ The agent redirects whole volumes only, and its drive backend follows no reparse
 Check the client download boundary through real RDPDR requests from a separate test server:
 
 ```sh
-cargo build --locked --manifest-path server/browser/Cargo.toml --features runtime --bin rdpdr-policy-fixture
-python3 server/browser/testing/rdpdr_policy.py \
-  --server-bin server/browser/target/debug/rdpdr-policy-fixture \
+cargo build --locked --manifest-path browser/server/Cargo.toml --features runtime --bin rdpdr-policy-fixture
+python3 browser/server/testing/rdpdr_policy.py \
+  --server-bin browser/server/target/debug/rdpdr-policy-fixture \
   --agent target/debug/ironrdp-agent
 ```
 
 The fixture attempts reads, listing, device controls, mutation of existing files, traversal, links, replacement, unowned handles, and post-publication writes and deletion.
 It verifies the protocol replies, including the exclusive-create information field, and the client files left behind.
 It also replaces the selected directory path after daemon startup and verifies that writes remain in the pinned directory.
-Reports and logs are under `server/browser/artifacts/rdpdr-policy-e2e/run-*/`.
+Reports and logs are under `browser/server/artifacts/rdpdr-policy-e2e/run-*/`.
 
 Run repeated single-interrupt shutdowns with `--phase startup`, `immediate`, or `ready`:
 
 ```sh
-python3 server/browser/testing/shutdown.py \
-  --server-bin server/browser/artifacts/bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
+python3 browser/server/testing/shutdown.py \
+  --server-bin browser/server/artifacts/bundle/ironrdp-browser.app/Contents/MacOS/ironrdp-browser \
   --phase ready --iterations 100
 ```
 
 Each iteration checks the exit status, profile removal, and shutdown of CEF helpers using that profile.
 The `ready` phase waits for a helper before signaling the server.
-Reports and logs are under `server/browser/artifacts/shutdown-stress/run-*/`.
+Reports and logs are under `browser/server/artifacts/shutdown-stress/run-*/`.
 On macOS or Linux, replace `--iterations 100` with `--iterations 1 --fail-log-copy` to check profile retention when the CEF log cannot be copied.
 The probe saves the retained log and removes its test profile after the helpers stop.
 On Windows, use the packaged executable and add `--hold-profile-lock` in the `ready` phase to check retrying a temporary sharing violation.
@@ -511,13 +511,13 @@ On Windows, use the packaged executable and add `--hold-profile-lock` in the `re
 The pure shell/framebuffer tests do not require a native CEF build:
 
 ```sh
-cargo test --locked --manifest-path server/browser/Cargo.toml
+cargo test --locked --manifest-path browser/server/Cargo.toml
 ```
 
 Check native targets with Clippy after building the bundle:
 
 ```sh
-cargo clippy --locked --manifest-path server/browser/Cargo.toml \
+cargo clippy --locked --manifest-path browser/server/Cargo.toml \
   --features bundle --all-targets -- -D warnings
 ```
 

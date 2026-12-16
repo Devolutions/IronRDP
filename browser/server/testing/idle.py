@@ -161,7 +161,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server-bin", required=True)
     parser.add_argument("--agent", required=True)
-    parser.add_argument("--artifacts", "--output", default="server/browser/artifacts/idle")
+    parser.add_argument("--artifacts", "--output", default="browser/server/artifacts/idle")
     parser.add_argument("--idle-seconds", type=float, default=30)
     args = parser.parse_args()
     runner = IdleRunner(args)

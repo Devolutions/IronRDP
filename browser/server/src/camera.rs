@@ -15,7 +15,7 @@ use tokio::sync::{Semaphore, mpsc::UnboundedSender, oneshot};
 use crate::rdp::ChannelGuard;
 use crate::remote_devices::{PixelFormat, RemoteMedia};
 
-// UNTESTED: Match `kMaxDimension` in `server/browser/patches/remote-devices-chromium.patch`.
+// UNTESTED: Match `kMaxDimension` in `browser/server/patches/remote-devices-chromium.patch`.
 // A mismatch makes CEF reject selected frames, so verify both limits when changing either.
 const MAX_CEF_CAMERA_DIMENSION: u32 = 4096;
 const MAX_ENUMERATED_CAMERAS: usize = 32;
