@@ -352,6 +352,31 @@ fn sender_does_not_count_a_lower_sequence_number_as_a_wrap() {
     }
 }
 
+// oracle: spec RFC 3711 §3.2.1 (a packet keeps the rollover counter of its own cycle, so a retransmission from before the
+// wrap is protected as it was the first time) and spec RFC 3711 §3.3.1 (the receiver places it in the previous cycle)
+#[rstest::rstest]
+#[case::aes_128_cm_hmac_sha1_80(SrtpProfile::Aes128CmHmacSha1_80)]
+#[case::aead_aes_128_gcm(SrtpProfile::AeadAes128Gcm)]
+#[case::aead_aes_256_gcm(SrtpProfile::AeadAes256Gcm)]
+fn retransmission_from_before_the_wrap_keeps_its_rollover_counter(#[case] profile: SrtpProfile) {
+    let (mut sender, mut receiver) = pair(profile);
+    let lost = rtp(1, 0xFFFE, b"lost");
+    let protected_lost = sender.protect(&lost).unwrap();
+    for seq in [0xFFFF, 0x0000] {
+        let packet = rtp(1, seq, b"x");
+        let protected = sender.protect(&packet).unwrap();
+        assert_eq!(receiver.unprotect(&protected), Ok(packet), "sequence number {seq}");
+    }
+
+    let retransmitted = sender.protect(&lost).unwrap();
+    assert_eq!(retransmitted, protected_lost);
+    assert_eq!(receiver.unprotect(&retransmitted), Ok(lost));
+
+    let next = rtp(1, 0x0001, b"next");
+    let protected = sender.protect(&next).unwrap();
+    assert_eq!(receiver.unprotect(&protected), Ok(next));
+}
+
 // oracle: spec RFC 3711 §3.2.3 (each SSRC has its own cryptographic context, rollover counter and replay list)
 #[test]
 fn sources_have_their_own_replay_list() {
