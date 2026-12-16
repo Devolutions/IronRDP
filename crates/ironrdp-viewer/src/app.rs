@@ -105,6 +105,10 @@ pub struct RpcApp {
     /// when it changes.
     #[cfg(windows)]
     keyboard_layout: Option<u32>,
+    /// The event loop thread's MMCSS registration while the session host raises the composition priority over
+    /// RemoteApp auxiliary redirection; the thread presents the session frames.
+    #[cfg(windows)]
+    presentation_mmcss: Option<ironrdp::client::rdsredir::MmcssThread>,
 }
 
 impl App {
@@ -229,6 +233,8 @@ impl RpcApp {
             // The connection advertised the layout active at startup in Client Core Data.
             #[cfg(windows)]
             keyboard_layout: crate::desktop::keyboard_layout(),
+            #[cfg(windows)]
+            presentation_mmcss: None,
         })
     }
 
@@ -639,6 +645,29 @@ impl RpcApp {
             }
             ViewerEvent::Shutdown => event_loop.exit(),
         }
+    }
+
+    /// Registers the event loop thread, which presents the session frames, with MMCSS while the session host raises
+    /// the composition priority.
+    #[cfg_attr(
+        not(windows),
+        expect(clippy::unused_self, reason = "the priority is only adjusted on Windows")
+    )]
+    fn set_presentation_priority(&mut self, raised: bool) {
+        #[cfg(windows)]
+        {
+            if !raised {
+                self.presentation_mmcss = None;
+            } else if self.presentation_mmcss.is_none() {
+                use ironrdp::client::rdsredir::{MmcssThread, PRESENTATION_TASK};
+                match MmcssThread::join(PRESENTATION_TASK) {
+                    Ok(registration) => self.presentation_mmcss = Some(registration),
+                    Err(error) => debug!(%error, "Unable to raise the presentation thread's priority"),
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        debug!(raised, "Not adjusting the presentation thread's priority off Windows");
     }
 
     /// Handles input and painting for a local RemoteApp window.
@@ -1118,6 +1147,12 @@ impl RpcApp {
                 self.text_input_area = area;
                 self.place_ime_area();
             }
+            // The viewer leaves `UriRedirectionConfig::confirm` off: like Windows App, it opens a URI the `.rdp` file's
+            // allow-list covers without asking, so the request only reports the launch.
+            RdpOutputEvent::UriRedirectionRequested(request) => {
+                debug!(request_id = request.request_id(), state = ?request.state(), "Session host asked to open a URI");
+            }
+            RdpOutputEvent::PresentationPriorityChanged { raised } => self.set_presentation_priority(raised),
         }
     }
 }
@@ -1289,6 +1324,16 @@ fn forward_input_event(
     to_session: &dyn Fn(f64, f64) -> Option<ironrdp::input::MousePosition>,
 ) {
     match event {
+        WindowEvent::KeyboardInput { event, .. }
+            if matches!(input_target, InputTarget::Direct(_)) && is_connection_bar_shortcut(input_database, event) =>
+        {
+            // Without the notify channel, the session drops the notification.
+            if let InputTarget::Direct(input_event_sender) = input_target
+                && let Err(error) = input_event_sender.try_send(RdpInputEvent::UiAutomationNotify)
+            {
+                debug!(%error, "Dropping the UI Automation notification");
+            }
+        }
         WindowEvent::KeyboardInput { event, .. } => {
             if let Some(operations) = keyboard_operations(event) {
                 apply_and_send_fast_path_events(input_target, input_database, operations);
@@ -1364,6 +1409,25 @@ fn forward_input_event(
         }
         _ => {}
     }
+}
+
+/// Whether `event` presses Home while Ctrl and Alt are held: the shortcut with which Windows App activates its
+/// connection bar and notifies the session over the UI Automation notify channel.
+///
+/// For a session the viewer drives itself, the key stays local, as Ctrl+Alt+Home does in the Remote Desktop clients,
+/// so the session never sees Home pressed and ignores its release. The RPC daemon cannot forward the notification, so
+/// its sessions get the key.
+///
+/// UNTESTED: winit key events cannot be built outside winit, so no test presses the shortcut.
+fn is_connection_bar_shortcut(input_database: &ironrdp::input::Database, event: &event::KeyEvent) -> bool {
+    const CONTROL_LEFT: ironrdp::input::Scancode = ironrdp::input::Scancode::from_u8(false, 0x1D);
+    const ALT_LEFT: ironrdp::input::Scancode = ironrdp::input::Scancode::from_u8(false, 0x38);
+
+    event.physical_key == PhysicalKey::Code(winit::keyboard::KeyCode::Home)
+        && event.state == event::ElementState::Pressed
+        // `ModifiersChanged` reports both modifiers as their left keys.
+        && input_database.is_key_pressed(CONTROL_LEFT)
+        && input_database.is_key_pressed(ALT_LEFT)
 }
 
 /// Releases every key and mouse button the session still holds pressed.

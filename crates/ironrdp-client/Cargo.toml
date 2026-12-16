@@ -90,6 +90,12 @@ audio-endpoints = ["sound", "dep:ironrdp-rdpaudio", "ironrdp-rdpsnd-native/endpo
 twain = ["dep:ironrdp-rdptwain", "dep:ironrdp-rdptwain-native"]
 # MS-RDPEXPS Easy Print: redirected printers print XPS through the local drivers. Windows only.
 easy-print = ["rdpdr", "dep:ironrdp-rdpexps", "dep:ironrdp-rdpdr-native"]
+# Windows App's ShellExecute redirection (URI launch within an allow-list) and RemoteApp auxiliary redirection
+# channels, each registered only when enabled in the configuration.
+rdsredir = ["dep:ironrdp-rdsext", "dep:ironrdp-rdsext-native"]
+# Windows App's UI Automation notify, named pipe redirection and monitor configuration channels, each registered only
+# when enabled in the configuration.
+rdsext = ["dep:ironrdp-rdsext", "dep:ironrdp-rdsext-native"]
 cloud = [
     "dep:base64",
     "dep:picky",
@@ -152,6 +158,8 @@ all = [
     "audio-endpoints",
     "twain",
     "easy-print",
+    "rdsredir",
+    "rdsext",
     "cloud",
     "entra-auth",
 ]
@@ -228,6 +236,10 @@ rand = { version = "0.9", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1.0.50", optional = true } # public
 zeroize = { version = "1", optional = true }
+
+# RDS extension channels
+ironrdp-rdsext = { path = "../ironrdp-rdsext", version = "0.1.0", optional = true } # public
+ironrdp-rdsext-native = { path = "../ironrdp-rdsext-native", version = "0.1.0", optional = true } # public
 
 [target.'cfg(windows)'.dependencies]
 # WSLg maps its shared memory sections with Win32 APIs.

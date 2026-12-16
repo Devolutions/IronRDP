@@ -588,6 +588,7 @@ dependencies = [
  "ironrdp-rdpexps",
  "ironrdp-rdpsnd",
  "ironrdp-rdptwain",
+ "ironrdp-rdsext",
  "ironrdp-svc",
  "ironrdp-w365",
 ]
@@ -841,6 +842,17 @@ dependencies = [
 
 [[package]]
 name = "ironrdp-rdptwain"
+version = "0.1.0"
+dependencies = [
+ "ironrdp-core",
+ "ironrdp-dvc",
+ "ironrdp-pdu",
+ "ironrdp-svc",
+ "tracing",
+]
+
+[[package]]
+name = "ironrdp-rdsext"
 version = "0.1.0"
 dependencies = [
  "ironrdp-core",

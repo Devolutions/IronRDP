@@ -47,6 +47,10 @@ pub use ironrdp_rail::client as rail;
 #[cfg(feature = "rail-dvc")]
 mod rail_dvc;
 pub mod rdp;
+#[cfg(feature = "rdsext")]
+pub mod rdsext;
+#[cfg(feature = "rdsredir")]
+pub mod rdsredir;
 #[cfg(feature = "telemetry")]
 pub mod telemetry;
 #[cfg(feature = "text-input")]
@@ -85,6 +89,18 @@ pub fn __test_wslg_presenter(
     output: output_channel::OutputEventSender,
 ) -> Box<dyn ironrdp_gfxredir::GfxRedirBackend> {
     Box::new(wslg::SharedMemoryPresenter::new(directory.to_owned(), output))
+}
+
+/// Reads the ShellExecute redirection rules of a broker's `shellExecuteRedirectionClientSettings` object.
+#[cfg(all(
+    feature = "__test",
+    feature = "rdsredir",
+    feature = "gateway",
+    feature = "entra-auth"
+))]
+#[doc(hidden)]
+pub fn __test_broker_allow_list(settings: &serde_json::Value) -> Vec<String> {
+    rdsredir::broker_allow_list(settings)
 }
 
 #[cfg(feature = "__test")]

@@ -196,6 +196,11 @@ TWAIN scanner redirection dynamic channel client and PDU codecs, following the W
 The crate forwards each TWAIN request to a local data source manager through a handler and performs no I/O.
 The local backends live in [`crates/ironrdp-rdptwain-native`](./crates/ironrdp-rdptwain-native).
 
+#### [`crates/ironrdp-rdsext`](./crates/ironrdp-rdsext)
+
+Named pipe redirection, UI Automation notify, monitor configuration, ShellExecute redirection, and RemoteApp auxiliary redirection dynamic channel clients and PDU codecs, following the Windows clients because no Microsoft Open Specification documents the channels.
+The crate takes monitor descriptions and pipe data from its caller, reports pipe events and server notifications through handlers, asks handlers whether to open a URI and to change the desktop composition priority, and performs no I/O.
+
 #### [`crates/ironrdp-rdpewa`](./crates/ironrdp-rdpewa)
 
 RDPEWA dynamic virtual channel for WebAuthn redirection as described in MS-RDPEWA.
@@ -381,6 +386,11 @@ Requests run on a worker thread, so a request that waits for the user does not h
 
 nusb backend for the MS-RDPEUSB client, handling device selection, discovery, and USB I/O outside the session loop.
 [`crates/ironrdp-client`](./crates/ironrdp-client) integrates it through its optional `usb` feature.
+
+#### [`crates/ironrdp-rdsext-native`](./crates/ironrdp-rdsext-native)
+
+Backends for the clients of [`crates/ironrdp-rdsext`](./crates/ironrdp-rdsext): a bridge from shared pipes to local Windows pipe servers on a tokio runtime, monitor descriptions built from the Windows display configuration, the ShellExecute redirection URI allow-list and URI launches through the operating system, and MMCSS scheduling on Windows.
+[`crates/ironrdp-client`](./crates/ironrdp-client) integrates the named pipe, notify, and monitor configuration channels through its optional `rdsext` feature, and ShellExecute and RemoteApp auxiliary redirection through its optional `rdsredir` feature.
 
 #### [`crates/ironrdp-cfg`](./crates/ironrdp-cfg)
 

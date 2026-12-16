@@ -415,6 +415,23 @@ pub enum RdpOutputEvent {
     /// A Windows Remote Assistance session made progress or changed what this expert may do.
     #[cfg(feature = "remote-assistance")]
     RemoteAssistance(crate::assistance::RemoteAssistanceEvent),
+    /// The session host asked to open a URI on the client over ShellExecute redirection, and the client handled it
+    /// as [`UriLaunchRequest::state`](crate::rdsredir::UriLaunchRequest::state) says.
+    ///
+    /// With [`UriRedirectionConfig::confirm`](crate::rdsredir::UriRedirectionConfig::confirm) on, an allowed URI
+    /// opens only when the front end calls [`UriLaunchRequest::launch`](crate::rdsredir::UriLaunchRequest::launch).
+    #[cfg(feature = "rdsredir")]
+    UriRedirectionRequested(crate::rdsredir::UriLaunchRequest),
+    /// The session host raised (`true`) or restored (`false`) the priority of desktop composition over RemoteApp
+    /// auxiliary redirection.
+    ///
+    /// The client has already changed the Desktop Window Manager's MMCSS scheduling on Windows; while the priority is
+    /// raised, the front end registers the thread that presents session frames with
+    /// [`MmcssThread`](crate::rdsredir::MmcssThread).
+    #[cfg(feature = "rdsredir")]
+    PresentationPriorityChanged {
+        raised: bool,
+    },
     Terminated(SessionResult<GracefulDisconnectReason>),
 }
 
@@ -805,6 +822,15 @@ pub enum RdpInputEvent {
     /// Dropped when the channels are closed or no remote edit control has focus.
     #[cfg(feature = "text-input")]
     CommitText(String),
+    /// Tells the session over the UI Automation notify channel that the user moved to the client's own controls.
+    ///
+    /// Windows App sends it when the user presses Ctrl+Alt+Home, which activates its connection bar.
+    /// Dropped when the channel is closed.
+    #[cfg(feature = "rdsext")]
+    UiAutomationNotify,
+    /// Applies named pipe redirection work done off the session loop.
+    #[cfg(feature = "rdsext")]
+    NamedPipe(crate::rdsext::PipeEvent),
     /// Tells the Cloud PC that the user switched from the local desktop back to it.
     #[cfg(feature = "w365")]
     SwitchToCloud,
@@ -976,7 +1002,7 @@ impl RdpInputSender {
     /// Queues `event`, waiting for room in the bounded input queue.
     ///
     /// Returns `false` once the session has stopped reading input.
-    #[cfg(feature = "entra-auth")]
+    #[cfg(any(feature = "entra-auth", feature = "rdsext"))]
     pub(crate) async fn send(&self, event: RdpInputEvent) -> bool {
         self.input_sender.send(event).await.is_ok()
     }
@@ -2795,7 +2821,8 @@ fn build_connector(
         feature = "entra-auth",
         all(windows, feature = "easy-print"),
         feature = "remote-assistance",
-        feature = "twain"
+        feature = "twain",
+        feature = "rdsext"
     )))]
     let _ = input_sender;
     #[cfg(not(feature = "clipboard"))]
@@ -2806,7 +2833,8 @@ fn build_connector(
         all(windows, feature = "vmconnect"),
         feature = "entra-auth",
         feature = "multipoint",
-        feature = "remote-assistance"
+        feature = "remote-assistance",
+        feature = "rdsredir"
     )))]
     let _ = output_event_sender;
     #[cfg(not(any(feature = "usb", feature = "pnp")))]
@@ -2912,6 +2940,22 @@ fn build_connector(
         if config.channels.screen_capture {
             drdynvc = drdynvc.with_dynamic_channel(ScreenCaptureClient::new(channel_events()));
         }
+    }
+
+    #[cfg(feature = "rdsredir")]
+    {
+        drdynvc = crate::rdsredir::attach(
+            output_event_sender,
+            drdynvc,
+            &config.channels.uri_redirection,
+            config.channels.remoteapp_aux_redirection,
+            config.connector.remote_application_mode,
+        );
+    }
+
+    #[cfg(feature = "rdsext")]
+    {
+        drdynvc = crate::rdsext::attach(input_sender, drdynvc, &config.channels, &config.connector)?;
     }
 
     #[cfg(feature = "entra-auth")]
@@ -5264,6 +5308,9 @@ async fn active_session(
     // Drive changes made while no RDPDR channel was available, the last one per device, applied once one is.
     #[cfg(feature = "rdpdr")]
     let mut pending_drive_changes: std::collections::BTreeMap<u32, Option<String>> = std::collections::BTreeMap::new();
+    // The monitor layout last asked for while the monitor configuration channel was closed.
+    #[cfg(feature = "rdsext")]
+    let mut pending_layout = crate::rdsext::PendingLayout::default();
 
     // We retain the factory to drive the Deactivation-Reactivation Sequence locally.
     let activation_factory = connection_result.activation_factory;
@@ -5582,6 +5629,9 @@ async fn active_session(
                         session_status.record_user_input_sent();
                     }
 
+                    #[cfg(feature = "rdsext")]
+                    crate::rdsext::observe_input(&mut active_stage, &input_event, &mut pending_layout);
+
                     match input_event {
                     RdpInputEvent::Resize { .. } | RdpInputEvent::MonitorLayout(_) if graceful_shutdown_sent => {
                         ActiveSessionIteration::outputs(Vec::new())
@@ -5820,6 +5870,16 @@ async fn active_session(
                     }
                     #[cfg(feature = "text-input")]
                     RdpInputEvent::CommitText(text) => match crate::text_input::commit_text(&mut active_stage, &text) {
+                        Some(batch) => ActiveSessionIteration::dvc(batch),
+                        None => ActiveSessionIteration::outputs(Vec::new()),
+                    },
+                    #[cfg(feature = "rdsext")]
+                    RdpInputEvent::UiAutomationNotify => match crate::rdsext::notify(&mut active_stage) {
+                        Some(batch) => ActiveSessionIteration::dvc(batch),
+                        None => ActiveSessionIteration::outputs(Vec::new()),
+                    },
+                    #[cfg(feature = "rdsext")]
+                    RdpInputEvent::NamedPipe(event) => match crate::rdsext::named_pipe_event(&mut active_stage, event) {
                         Some(batch) => ActiveSessionIteration::dvc(batch),
                         None => ActiveSessionIteration::outputs(Vec::new()),
                     },
@@ -6119,6 +6179,19 @@ async fn active_session(
             &mut iteration.more_dvc_batches,
         ) {
             // RAIL answers travel on their own channel, whatever produced the iteration.
+            iteration.reply_tunnel = None;
+        }
+
+        // UNTESTED: no client test drives an ActiveStage through this path; the monitor configuration of a changed
+        // layout must leave with the iteration that recorded it, or with the next one when a tunnel holds it back.
+        #[cfg(feature = "rdsext")]
+        if crate::rdsext::flush(
+            &mut active_stage,
+            &mut iteration.outputs,
+            &mut iteration.dvc_batch,
+            &mut pending_layout,
+        )? {
+            // The monitor configuration travels on its own channel, whatever produced the iteration.
             iteration.reply_tunnel = None;
         }
 

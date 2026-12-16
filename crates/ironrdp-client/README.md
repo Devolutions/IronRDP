@@ -102,6 +102,10 @@ The optional `easy-print` feature prints on the redirected printers with Easy Pr
 The printers are announced in XPS mode, and each one gets a `TSVCTKT` and an `XPSRD` channel answered by the local driver through the handlers of [`ironrdp-rdpdr-native`](../ironrdp-rdpdr-native).
 It works only on Windows, with the printers and RDPDR backend of `WindowsRdpdrBackendFactory`, which prints the XPS jobs.
 
+The optional `rdsext` and `rdsredir` features register Windows App's own RDS channels from [`ironrdp-rdsext`](../ironrdp-rdsext), each off until the configuration turns it on.
+With `rdsext`, `ConfigBuilder::with_uia_notify` lets the client tell the session when the user moves to its own controls, `with_named_pipes` shares local pipes with the session, and `with_monitor_configuration` describes the local monitors next to display control; the `.rdp` properties `enablemonitorincrementalupdates`, `enablemonitoredid` and `enablemonitorhdr` set its options.
+With `rdsredir`, `with_uri_redirection` or the `.rdp` properties `uriredirection`, `uriallowliststate` and `uriallowlist` let the session host open URIs on this computer within an allow-list, raising `RdpOutputEvent::UriRedirectionRequested`, and `with_remoteapp_aux_redirection` lets a RemoteApp session raise the priority of desktop composition, raising `RdpOutputEvent::PresentationPriorityChanged`.
+
 For the end-user RDP client binary, see [`ironrdp-viewer`](../ironrdp-viewer).
 
 ## Cloud discovery and browser handoff

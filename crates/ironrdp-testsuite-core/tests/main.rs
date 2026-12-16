@@ -55,6 +55,7 @@ mod rdpewa;
 mod rdpexps;
 mod rdpsnd;
 mod rdptwain;
+mod rdsext;
 mod server;
 mod server_name;
 mod server_session;

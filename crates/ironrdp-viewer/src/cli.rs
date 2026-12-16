@@ -905,6 +905,8 @@ impl ViewerConfig {
         if properties.remote_application_mode() == Some(true) && properties.local_ime() == Some(true) {
             builder = builder.with_text_input(true);
         }
+        // The viewer sends the UI Automation notification on Ctrl+Alt+Home, as Windows App does.
+        builder = builder.with_uia_notify(true);
         #[cfg(windows)]
         if mirror_local_desktop {
             match crate::desktop::LocalDesktop::query() {

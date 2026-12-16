@@ -801,6 +801,11 @@ struct AvdOrchestrationResponse {
     client_rendezvous_location: Option<String>,
     ice_servers_config: Option<serde_json::Value>,
     azure_instance_network_metadata: Option<serde_json::Value>,
+    #[cfg_attr(
+        not(feature = "rdsredir"),
+        expect(dead_code, reason = "used by ShellExecute redirection")
+    )]
+    shell_execute_redirection_client_settings: Option<serde_json::Value>,
 }
 
 pub(crate) async fn connect_avd_gateway(
@@ -1166,6 +1171,11 @@ async fn orchestrate_and_prepare(config: &Config, gw: &GatewayConfig) -> anyhow:
         avd_config
             .properties
             .insert("uselogoncertificate", i64::from(logon_cert));
+    }
+    // Windows App takes the ShellExecute redirection allow-list from here when `UriAllowListState` is 2.
+    #[cfg(feature = "rdsredir")]
+    if let Some(settings) = &orch.shell_execute_redirection_client_settings {
+        avd_config.channels.uri_redirection.broker_allow_list = crate::rdsredir::broker_allow_list(settings);
     }
     avd_config.connector.credentials = match &config.connector.credentials {
         Credentials::UsernamePassword { password, .. } => Credentials::UsernamePassword {
