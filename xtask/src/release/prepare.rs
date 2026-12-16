@@ -553,7 +553,27 @@ const RELEASE_COMMIT_PATTERN: &str = "^chore(release): prepare for";
 ///
 /// A release tag points at the head of its release branch, which GitHub squash-merges,
 /// so the release commit on `master` is not the tagged one and comes after the tag without being a change.
+///
+/// Every tracked file under `dir` counts as packaged, so a crate that sets `include` or `exclude` is refused:
+/// it would be released for commits touching only files it leaves out of its package.
 fn commits_since(sh: &Shell, tag: &str, dir: &Path) -> anyhow::Result<usize> {
+    let manifest: toml::Table = sh
+        .read_file(dir.join("Cargo.toml"))?
+        .parse()
+        .with_context(|| format!("parse the manifest in {}", dir.display()))?;
+    let package = manifest.get("package").and_then(toml::Value::as_table);
+
+    if let Some(key) = ["include", "exclude"]
+        .into_iter()
+        .find(|key| package.is_some_and(|package| package.contains_key(*key)))
+    {
+        anyhow::bail!(
+            "the crate in {} sets `{key}`, but release counting takes every file in its directory as packaged; \
+             count only the files `cargo package --list` reports before releasing it",
+            dir.display()
+        );
+    }
+
     let range = format!("{tag}..HEAD");
     // Git takes forward slashes in pathspecs on every platform.
     let dir = dir.to_string_lossy().replace('\\', "/");
@@ -575,9 +595,7 @@ fn commits_since(sh: &Shell, tag: &str, dir: &Path) -> anyhow::Result<usize> {
 /// or changes the manifest beyond comments and formatting, such as the `# public` markers only this tool reads.
 /// A changelog records releases rather than making them: one written after its crate was published and tagged
 /// is not a change to release.
-// UNTESTED: every tracked file under `dir` counts as packaged, which holds while no crate sets `include` or `exclude`.
-// A crate that does would be released for commits touching only files it leaves out of its package;
-// honor those rules here, for instance through `cargo package --list`, before adding them to a manifest.
+/// Every tracked file under `dir` counts as packaged, which `commits_since` ensures.
 fn changes_package(sh: &Shell, commit: &str, dir: &str) -> anyhow::Result<bool> {
     let parent = format!("{commit}^");
     let manifest = format!("{dir}/Cargo.toml");
@@ -841,6 +859,24 @@ mod tests {
         repo.commit("Cargo.toml", MANIFEST, "build: restore the manifest");
 
         assert_eq!(repo.changes(), 2);
+    }
+
+    // oracle: spec Cargo Book, `include` and `exclude`, which leave files of the crate's directory out of its package
+    #[rstest]
+    #[case::include("include", "[\"src/**\"]")]
+    #[case::exclude("exclude", "[\"tests\"]")]
+    fn crate_listing_its_packaged_files_is_refused(#[case] key: &str, #[case] files: &str) {
+        let repo = CrateRepo::new(&format!("package-files-{key}"));
+        let manifest = MANIFEST.replace(
+            "version = \"0.1.0\"\n",
+            &format!("version = \"0.1.0\"\n{key} = {files}\n"),
+        );
+        repo.commit("Cargo.toml", &manifest, "build: list the packaged files");
+
+        let error = commits_since(&repo.sh, "ironrdp-pdu-v0.1.0", Path::new("crates/ironrdp-pdu"))
+            .expect_err("a crate listing its packaged files is refused");
+
+        assert!(error.to_string().contains(&format!("`{key}`")), "{error}");
     }
 
     // oracle: regression where `ironrdp-rdpei` uses `DvcProcessor::max_message_size`, new in `ironrdp-dvc` 0.10.1,
