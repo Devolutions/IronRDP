@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200" viewBox="0 0 200 200">
+  <defs>
+    <!-- The window stops one stroke short of the globe. -->
+    <clipPath id="window-clip">
+      <path clip-rule="evenodd" d="M0,0H200V200H0Z M125,71.875a47.917,47.917 0 1,0 0,95.833a47.917,47.917 0 1,0 0,-95.833Z"/>
+    </clipPath>
+  </defs>
+  <rect fill="#eeecfc" width="200" height="200" rx="50" ry="50"/>
+  <g transform="translate(0,-5.208)">
+    <g fill="#5a45e0" clip-path="url(#window-clip)">
+      <path fill-rule="evenodd" d="M37.5,47.917H141.667V131.25H37.5Z M47.917,58.333V120.833H131.25V58.333Z"/>
+      <!-- The active tab opens into the page; the strip beside it stops at its edge. -->
+      <rect x="89.583" y="58.333" width="10.417" height="20.833"/>
+      <rect x="89.583" y="68.75" width="52.083" height="10.417"/>
+    </g>
+    <g fill="none" stroke="#5a45e0" stroke-width="10.417">
+      <circle cx="125" cy="125" r="32.292"/>
+      <ellipse cx="125" cy="125" rx="12.5" ry="32.292"/>
+      <path d="M92.708,125H157.292"/>
+    </g>
+  </g>
+</svg>

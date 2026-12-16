@@ -1,0 +1,65 @@
+[package]
+name = "devolutions-browser"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+description = "Devolutions Browser, a desktop browser whose pages run in the IronRDP browser server"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "devolutions-browser"
+path = "src/main.rs"
+
+# Built on its own, like the server next to it: the root workspace does not pull in the UI toolkit.
+[workspace]
+resolver = "2"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+dirs = "6"
+getrandom = "0.3"
+ironrdp-client = { path = "../../crates/ironrdp-client", features = ["rustls", "sound", "clipboard"] }
+ironrdp-connector = { path = "../../crates/ironrdp-connector" }
+ironrdp-input = { path = "../../crates/ironrdp-input" }
+ironrdp-pdu = { path = "../../crates/ironrdp-pdu" }
+pem = "3"
+rustolonia = "12.2.4"
+serde_json = "1"
+smallvec = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[build-dependencies]
+winresource = "0.1"
+
+# Drives, printers, cameras, passkeys and location are redirected from Windows. The clipboard is opened on the UI
+# thread, and location comes from Windows location services.
+[target.'cfg(windows)'.dependencies]
+ironrdp-client = { path = "../../crates/ironrdp-client", features = ["rdpdr", "easy-print", "camera", "webauthn", "location"] }
+ironrdp-cliprdr = { path = "../../crates/ironrdp-cliprdr" }
+ironrdp-cliprdr-native = { path = "../../crates/ironrdp-cliprdr-native" }
+ironrdp-rdpdr-native = { path = "../../crates/ironrdp-rdpdr-native" }
+windows = { version = "0.62", features = [
+    "Devices_Geolocation",
+    "Foundation",
+    "Win32_System_Ole",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }
+
+# Windows decodes H.264 with its own Media Foundation transform; elsewhere the bundled OpenH264 does.
+[target.'cfg(not(windows))'.dependencies]
+ironrdp-client = { path = "../../crates/ironrdp-client", features = ["rustls", "openh264", "sound", "clipboard"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+# Every frame goes through EGFX parsing, colour conversion and pixel copies, which are several times slower unoptimized;
+# optimize the dependencies even in development builds so a debug client keeps up with the server.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
