@@ -150,6 +150,9 @@ fn teams_elements_show_only_the_visible_parts_of_the_mapping() {
     packet[0] = 0x88; // cbGeometryData: 16 more bytes
     packet[68] = 0x40; // cbGeometryBuffer: two rectangles
     packet[80] = 0x02; // nCount
+    // rcBound: 0, 0 to 600, 300, which bounds both rectangles.
+    let bound = [0i32, 0, 600, 300].iter().flat_map(|value| value.to_le_bytes());
+    packet.splice(88..104, bound);
     let rectangles: [[i32; 4]; 2] = [[0, 0, 100, 50], [400, 200, 600, 300]];
     let region = rectangles.iter().flatten().flat_map(|value| value.to_le_bytes());
     packet.splice(104..120, region);
