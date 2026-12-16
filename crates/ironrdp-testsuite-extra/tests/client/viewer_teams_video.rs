@@ -35,6 +35,7 @@ fn frame(width: u32, height: u32, pixels: &[[u8; 4]]) -> VideoFrame {
 fn state(visible: bool, mirrored: bool, object_fit: ObjectFit) -> ElementState {
     ElementState {
         video_id: None,
+        stream: None,
         playing: true,
         visible,
         mirrored,

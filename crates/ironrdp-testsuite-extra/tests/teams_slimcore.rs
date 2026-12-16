@@ -2,6 +2,7 @@
 
 #![expect(clippy::panic, reason = "the helpers fail the test on messages it does not expect")]
 
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ironrdp_core::encode_vec;
@@ -54,7 +55,7 @@ fn started() -> (Box<dyn ironrdp_dvc::DvcClientProcessor>, Arc<Mutex<Vec<SvcMess
     let sent = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&sent);
     let mut listener = DecliningSlimCoreListener::new(
-        Arc::new(move |channel_id, messages| {
+        Arc::new(move |channel_id, _open, messages| {
             assert_eq!(channel_id, CHANNEL_ID);
             sink.lock().unwrap().extend(messages);
             Ok(())
@@ -99,6 +100,41 @@ fn vm_hello_is_answered_with_a_failed_load() {
     // Nothing claims a SlimCore install or version.
     assert!(hello.get("version").is_none());
     assert!(hello.get("install_errc").is_none());
+}
+
+// oracle: mutant a message sent outside of `process` staying deliverable after its channel instance closed, so that a
+// server reusing the channel ID would receive it
+#[test]
+fn messages_are_bound_to_the_channel_instance_that_sent_them() {
+    let instances = Arc::new(Mutex::new(Vec::<Arc<AtomicBool>>::new()));
+    let seen = Arc::clone(&instances);
+    let mut listener = DecliningSlimCoreListener::new(
+        Arc::new(move |_channel_id, open: &Arc<AtomicBool>, _messages| {
+            seen.lock().unwrap().push(Arc::clone(open));
+            Ok(())
+        }),
+        identity(),
+    );
+    let mut processor = listener.create(CHANNEL_ID).expect("listener accepts the channel");
+    processor.start(CHANNEL_ID).expect("start channel");
+    processor
+        .process(
+            CHANNEL_ID,
+            br#"{"contentType":"scpie","messageName":"VMHello","requestId":1,"version":"1"}"#,
+        )
+        .expect("process VMHello");
+    let open = Arc::clone(
+        instances
+            .lock()
+            .unwrap()
+            .first()
+            .expect("the hello went through the channel sender"),
+    );
+    assert!(open.load(Ordering::Acquire));
+
+    processor.close(CHANNEL_ID);
+
+    assert!(!open.load(Ordering::Acquire));
 }
 
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-teamsredir/PROTOCOL.md §Client messages (Pong states)

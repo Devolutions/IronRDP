@@ -46,9 +46,16 @@ pub const CLOSING_MESSAGE: &str = r#"{"WebViewRemotingControlChannel":{"state":"
 ///
 /// The URL must use `https`, and its host must be one of [`ALLOWED_DOMAINS`] or a subdomain of one, compared without
 /// regard to ASCII case.
+///
+/// The URL must also be printable ASCII without a backslash, and its authority must have no percent sign. A browser
+/// reads a backslash as a path separator, drops tabs and line breaks, and decodes or maps the host, so such a URL can
+/// name a host other than the one this check reads.
 pub fn is_allowed_url(url: &str) -> bool {
     const SCHEME: &str = "https://";
 
+    if !url.bytes().all(|byte| byte.is_ascii_graphic() && byte != b'\\') {
+        return false;
+    }
     let Some(rest) = url
         .get(..SCHEME.len())
         .filter(|scheme| scheme.eq_ignore_ascii_case(SCHEME))
@@ -57,7 +64,10 @@ pub fn is_allowed_url(url: &str) -> bool {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    // UNTESTED: user information before `@` is skipped, as URL parsers do.
+    if authority.contains('%') {
+        return false;
+    }
+    // User information before the last `@` is skipped, as URL parsers do.
     let host_and_port = authority.rsplit('@').next().unwrap_or_default();
     let host = host_and_port.split(':').next().unwrap_or_default().as_bytes();
 
@@ -227,6 +237,14 @@ pub trait WebViewHandler: Send {
     /// Deliver a session message to the page as a string web message.
     fn post_to_page(&mut self, message: &str);
 
+    /// Whether the view, once it existed, loaded a URL that [`Self::navigate`] gave before it did, since the last call.
+    ///
+    /// For a handler that loads such a URL itself instead of ignoring the call; the client then sends later control
+    /// messages to the page, as after [`WebViewClient::view_created`].
+    fn take_loaded_on_creation(&mut self) -> bool {
+        false
+    }
+
     /// The channel closed; Windows App posts [`CLOSING_MESSAGE`] to the page, waits two seconds, and destroys the view.
     fn channel_closed(&mut self) {}
 }
@@ -313,6 +331,9 @@ impl DvcProcessor for WebViewClient {
             }
         };
 
+        if self.handler.take_loaded_on_creation() {
+            self.loaded_on_creation = true;
+        }
         match message {
             ServerMessage::Control { url, text } => {
                 if !is_allowed_url(&url) {

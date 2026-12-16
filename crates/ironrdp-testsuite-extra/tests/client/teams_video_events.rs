@@ -1,6 +1,7 @@
 //! Delivery of Teams call video events to a front end that falls behind: pictures may be dropped, element changes and
 //! removals never are.
 
+use core::num::NonZeroU16;
 use core::time::Duration;
 
 use ironrdp_client::__test_teams_video_renderer;
@@ -25,8 +26,13 @@ fn frame(color: u8) -> VideoFrame {
 }
 
 fn state(visible: bool, object_fit: ObjectFit) -> ElementState {
+    showing(None, visible, object_fit)
+}
+
+fn showing(stream: Option<u64>, visible: bool, object_fit: ObjectFit) -> ElementState {
     ElementState {
         video_id: None,
+        stream,
         playing: true,
         visible,
         mirrored: false,
@@ -60,17 +66,22 @@ fn render(renderer: &dyn VideoRenderer, event: TeamsVideoEvent) {
     }
 }
 
-/// The Teams video events the front end receives once it reads again, up to the removal of [`LAST`].
+/// The Teams video events the front end receives once it reads again: up to the removal of [`LAST`], then those
+/// still ready, since element changes and removals may go ahead of pictures of other elements.
 #[expect(clippy::panic, reason = "any other output event fails the test")]
 async fn received(output: &mut OutputEventReceiver) -> Vec<TeamsVideoEvent> {
     let mut events = Vec::new();
+    let mut ended = false;
     loop {
-        let event = tokio::time::timeout(Duration::from_secs(10), output.recv())
-            .await
-            .expect("the end marker arrives")
-            .expect("the output channel stays open");
+        // A zero timeout still polls the receive once, so it ends the drain only when nothing is ready; a channel
+        // whose senders are gone ends it too.
+        let wait = if ended { Duration::ZERO } else { Duration::from_secs(10) };
+        let Ok(Some(event)) = tokio::time::timeout(wait, output.recv()).await else {
+            assert!(ended, "the end marker arrives");
+            return events;
+        };
         match event {
-            RdpOutputEvent::TeamsVideo(TeamsVideoEvent::ElementRemoved { element_id: LAST }) => return events,
+            RdpOutputEvent::TeamsVideo(TeamsVideoEvent::ElementRemoved { element_id: LAST }) => ended = true,
             RdpOutputEvent::TeamsVideo(event) => events.push(event),
             other => panic!("unexpected output event {other:?}"),
         }
@@ -119,13 +130,16 @@ fn event_strategy() -> impl Strategy<Value = TeamsVideoEvent> {
         }),
         (
             element_id.clone(),
+            proptest::option::of(1u64..3),
             any::<bool>(),
             prop_oneof![Just(ObjectFit::Fill), Just(ObjectFit::Contain), Just(ObjectFit::Cover)]
         )
-            .prop_map(|(element_id, visible, object_fit)| TeamsVideoEvent::ElementChanged {
-                element_id,
-                state: state(visible, object_fit),
-            }),
+            .prop_map(
+                |(element_id, stream, visible, object_fit)| TeamsVideoEvent::ElementChanged {
+                    element_id,
+                    state: showing(stream, visible, object_fit),
+                }
+            ),
         element_id.prop_map(|element_id| TeamsVideoEvent::ElementRemoved { element_id }),
     ]
 }
@@ -162,4 +176,87 @@ fn removal_reaches_a_front_end_that_fell_behind_on_pictures() {
         Some(TeamsVideoEvent::ElementRemoved { element_id: 1 })
     ));
     assert!(overlay_after(delivered).element_ids().next().is_none());
+}
+
+fn announce(renderer: &dyn VideoRenderer, element_id: u64, stream: Option<u64>) {
+    renderer.element_changed(element_id, &showing(stream, true, ObjectFit::Fill));
+}
+
+// oracle: mutant Teams pictures delivered ahead of the desktop image, as must-deliver events are, so that a call that
+// keeps producing pictures holds the desktop image back for as long as it runs
+#[tokio::test]
+async fn a_busy_call_does_not_hold_back_the_desktop_image() {
+    let (sender, mut output) = output_channel(8);
+    let renderer = __test_teams_video_renderer(sender.clone());
+    announce(renderer.as_ref(), 1, None);
+    sender
+        .try_send(RdpOutputEvent::Image {
+            buffer: vec![0],
+            width: NonZeroU16::MIN,
+            height: NonZeroU16::MIN,
+        })
+        .expect("images are never refused");
+
+    let mut image_delivered = false;
+    for color in 0..64 {
+        renderer.frame(1, frame(color));
+        if matches!(output.recv().await, Some(RdpOutputEvent::Image { .. })) {
+            image_delivered = true;
+            break;
+        }
+    }
+
+    assert!(image_delivered);
+}
+
+// oracle: mutant a renderer of an earlier connection still delivering, which would show a stale element over the new
+// session or remove a new element that reuses its ID
+#[tokio::test]
+async fn an_earlier_connection_delivers_nothing_more() {
+    let (sender, mut output) = output_channel(8);
+    let earlier = __test_teams_video_renderer(sender.clone());
+    announce(earlier.as_ref(), 1, None);
+
+    let current = __test_teams_video_renderer(sender);
+    earlier.element_removed(2);
+    announce(current.as_ref(), 2, None);
+    current.element_removed(LAST);
+
+    let events = received(&mut output).await;
+    assert!(
+        matches!(
+            events.as_slice(),
+            [TeamsVideoEvent::ElementChanged { element_id: 2, .. }]
+        ),
+        "only the current connection's element change, got {events:?}"
+    );
+}
+
+// oracle: mutant a picture of the stream an element showed before staying on screen after the session gives it
+// another stream, or none
+#[test]
+fn a_new_stream_drops_the_picture_of_the_previous_one() {
+    let events = [
+        TeamsVideoEvent::ElementChanged {
+            element_id: 1,
+            state: showing(Some(1), true, ObjectFit::Fill),
+        },
+        TeamsVideoEvent::Frame {
+            element_id: 1,
+            frame: frame(0x80),
+        },
+        TeamsVideoEvent::ElementChanged {
+            element_id: 1,
+            state: showing(None, true, ObjectFit::Fill),
+        },
+    ];
+
+    let late = deliver_to_a_late_front_end(&events);
+    let blank = overlay_after([TeamsVideoEvent::ElementChanged {
+        element_id: 1,
+        state: showing(None, true, ObjectFit::Fill),
+    }]);
+
+    assert_eq!(shown(&overlay_after(late)), shown(&blank));
+    assert_eq!(shown(&overlay_after(events)), shown(&blank));
 }

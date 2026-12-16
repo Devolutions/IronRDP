@@ -6,7 +6,7 @@
 //! The page asks for the camera and microphone; the host grants them only to allow-listed pages, as Windows App does.
 
 use core::ptr;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -25,8 +25,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 };
 use webview2_com::{
     CoTaskMemPWSTR, CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler, NavigationCompletedEventHandler, NewWindowRequestedEventHandler,
-    PermissionRequestedEventHandler, WebMessageReceivedEventHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, PermissionRequestedEventHandler, WebMessageReceivedEventHandler,
 };
 use windows::Win32::Foundation::{E_FAIL, E_POINTER, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
@@ -63,7 +63,11 @@ pub struct WebViewOptions {
 }
 
 enum Command {
-    Navigate(String),
+    /// Load the URL; `before_view` when the view did not exist yet when the session named it.
+    Navigate {
+        url: String,
+        before_view: bool,
+    },
     Post(String),
     Close,
 }
@@ -73,12 +77,17 @@ pub struct WebView2Host {
     output: ChannelOutput,
     options: Arc<WebViewOptions>,
     view: Option<ViewThread>,
+    /// Set by the view thread when it loaded, once the view existed, a URL named before; see
+    /// [`WebViewHandler::take_loaded_on_creation`].
+    loaded_on_creation: Arc<AtomicBool>,
 }
 
 struct ViewThread {
     commands: mpsc::Sender<Command>,
     /// ID of the view thread, zero until its message queue exists.
     thread_id: Arc<AtomicU32>,
+    /// The view exists, or its creation failed.
+    created: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -112,6 +121,7 @@ impl WebView2Host {
             output,
             options,
             view: None,
+            loaded_on_creation: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -127,19 +137,27 @@ impl WebView2Host {
 impl WebViewHandler for WebView2Host {
     fn channel_opened(&mut self) {
         self.stop();
+        // A new view thread replaces the stopped one, which no longer reports anything.
+        self.loaded_on_creation = Arc::new(AtomicBool::new(false));
         let (commands, queue) = mpsc::channel();
         let thread_id = Arc::new(AtomicU32::new(0));
+        let created = Arc::new(AtomicBool::new(false));
+        let view = ViewState {
+            thread_id: Arc::clone(&thread_id),
+            created: Arc::clone(&created),
+            loaded_on_creation: Arc::clone(&self.loaded_on_creation),
+        };
         let output = self.output.clone();
         let options = Arc::clone(&self.options);
-        let started = Arc::clone(&thread_id);
         let thread = std::thread::Builder::new()
             .name("teams-webview".to_owned())
-            .spawn(move || run_view_thread(&output, &options, &queue, &started));
+            .spawn(move || run_view_thread(&output, &options, &queue, &view));
         match thread {
             Ok(thread) => {
                 self.view = Some(ViewThread {
                     commands,
                     thread_id,
+                    created,
                     thread: Some(thread),
                 });
             }
@@ -149,9 +167,18 @@ impl WebViewHandler for WebView2Host {
 
     fn navigate(&mut self, url: &str) {
         match &self.view {
-            Some(view) => view.send(Command::Navigate(url.to_owned())),
+            Some(view) => view.send(Command::Navigate {
+                url: url.to_owned(),
+                before_view: !view.created.load(Ordering::Acquire),
+            }),
             None => send_init(&self.output, &self.options, E_FAIL.0),
         }
+    }
+
+    /// UNTESTED: a URL named while the view is being created is loaded by the view thread once the view exists, which
+    /// reports it here; no test runs WebView2.
+    fn take_loaded_on_creation(&mut self) -> bool {
+        self.loaded_on_creation.swap(false, Ordering::AcqRel)
     }
 
     fn post_to_page(&mut self, message: &str) {
@@ -200,11 +227,9 @@ impl DvcChannelListener for WebViewListener {
     }
 
     fn create(&mut self, channel_id: u32) -> Option<Box<dyn DvcClientProcessor>> {
-        let host = WebView2Host::new(
-            ChannelOutput::new(channel_id, Arc::clone(&self.sender)),
-            Arc::clone(&self.options),
-        );
-        Some(Box::new(WebViewClient::new(Box::new(host))))
+        let output = ChannelOutput::new(channel_id, Arc::clone(&self.sender));
+        let host = WebView2Host::new(output.clone(), Arc::clone(&self.options));
+        Some(output.bind(Box::new(WebViewClient::new(Box::new(host)))))
     }
 }
 
@@ -235,11 +260,18 @@ impl Drop for View {
     }
 }
 
+/// What the view thread shares with its [`WebView2Host`].
+struct ViewState {
+    thread_id: Arc<AtomicU32>,
+    created: Arc<AtomicBool>,
+    loaded_on_creation: Arc<AtomicBool>,
+}
+
 fn run_view_thread(
     output: &ChannelOutput,
     options: &WebViewOptions,
     queue: &mpsc::Receiver<Command>,
-    thread_id: &AtomicU32,
+    state: &ViewState,
 ) {
     // SAFETY: called once at the start of a new thread, balanced by `CoUninitialize` below.
     let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
@@ -255,7 +287,9 @@ fn run_view_thread(
     // SAFETY: `message` is a valid out pointer.
     let _ = unsafe { PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE) };
     // SAFETY: no preconditions.
-    thread_id.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
+    state
+        .thread_id
+        .store(unsafe { GetCurrentThreadId() }, Ordering::Release);
 
     let (view, creation_status) = match create_view(output, options) {
         Ok(view) => {
@@ -271,18 +305,21 @@ fn run_view_thread(
             (None, status)
         }
     };
+    state.created.store(true, Ordering::Release);
 
     let mut closing_timer = None;
     'pump: loop {
         while let Ok(command) = queue.try_recv() {
             match (command, &view) {
-                (Command::Navigate(url), Some(view)) => {
-                    if let Err(error) = navigate(&view.webview, &url) {
+                (Command::Navigate { url, before_view }, Some(view)) => match navigate(&view.webview, &url) {
+                    Ok(()) if before_view => state.loaded_on_creation.store(true, Ordering::Release),
+                    Ok(()) => {}
+                    Err(error) => {
                         warn!(%error, "Unable to load the call remoting page");
                         send_init(output, options, error.code().0);
                     }
-                }
-                (Command::Navigate(_), None) => send_init(output, options, creation_status),
+                },
+                (Command::Navigate { .. }, None) => send_init(output, options, creation_status),
                 (Command::Post(text), Some(view)) => post(&view.webview, &text),
                 (Command::Post(_), None) => trace!("Dropping a page message: there is no WebView"),
                 (Command::Close, Some(view)) if closing_timer.is_none() => {
@@ -447,6 +484,10 @@ fn default_user_data_folder() -> Option<PathBuf> {
     Some(PathBuf::from(local).join("IronRDP").join("TeamsWebView"))
 }
 
+/// Relays page messages, reports load outcomes, and keeps the view on allowed pages.
+///
+/// UNTESTED: blocking navigations to pages that are not allowed and dropping their messages, in both directions; no
+/// test runs WebView2.
 fn add_handlers(
     webview: &ICoreWebView2,
     output: &ChannelOutput,
@@ -460,6 +501,14 @@ fn add_handlers(
         let Some(args) = args else {
             return Ok(());
         };
+        let mut source = PWSTR(ptr::null_mut());
+        // SAFETY: `source` is a valid out pointer, released by `CoTaskMemPWSTR`.
+        unsafe { args.Source(&mut source) }?;
+        let source = CoTaskMemPWSTR::from(source).to_string();
+        if !is_allowed_url(&source) {
+            warn!(%source, "Dropping a message from a page that is not allowed");
+            return Ok(());
+        }
         let mut text = PWSTR(ptr::null_mut());
         // SAFETY: `text` is a valid out pointer, released by `CoTaskMemPWSTR`.
         let text = if unsafe { args.TryGetWebMessageAsString(&mut text) }.is_ok() {
@@ -479,6 +528,26 @@ fn add_handlers(
     }));
     // SAFETY: registers a live handler on a view of this thread.
     unsafe { webview.add_WebMessageReceived(&handler, &mut token) }?;
+
+    // Only allowed pages load: the session's page could otherwise navigate to, or be redirected to, another one, which
+    // would then exchange the session's messages.
+    let handler = NavigationStartingEventHandler::create(Box::new(move |_sender, args| {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        let mut uri = PWSTR(ptr::null_mut());
+        // SAFETY: `uri` is a valid out pointer, released by `CoTaskMemPWSTR`.
+        unsafe { args.Uri(&mut uri) }?;
+        let uri = CoTaskMemPWSTR::from(uri).to_string();
+        if !is_allowed_url(&uri) {
+            warn!(%uri, "Blocking a navigation to a page that is not allowed");
+            // SAFETY: as above.
+            unsafe { args.SetCancel(true) }?;
+        }
+        Ok(())
+    }));
+    // SAFETY: as above.
+    unsafe { webview.add_NavigationStarting(&handler, &mut token) }?;
 
     // Load outcome.
     let init_output = output.clone();
@@ -550,7 +619,19 @@ fn navigate(webview: &ICoreWebView2, url: &str) -> windows::core::Result<()> {
     unsafe { webview.Navigate(*url.as_ref().as_pcwstr()) }
 }
 
+/// Posts `text` to the page, unless the view shows a page that is not allowed.
 fn post(webview: &ICoreWebView2, text: &str) {
+    let mut source = PWSTR(ptr::null_mut());
+    // SAFETY: `source` is a valid out pointer, released by `CoTaskMemPWSTR`.
+    if let Err(error) = unsafe { webview.Source(&mut source) } {
+        debug!(%error, "Unable to read the page address");
+        return;
+    }
+    let source = CoTaskMemPWSTR::from(source).to_string();
+    if !is_allowed_url(&source) {
+        debug!(%source, "Dropping a session message: the view does not show an allowed page");
+        return;
+    }
     let text = CoTaskMemPWSTR::from(text);
     // SAFETY: the message string outlives the call.
     if let Err(error) = unsafe { webview.PostWebMessageAsString(*text.as_ref().as_pcwstr()) } {

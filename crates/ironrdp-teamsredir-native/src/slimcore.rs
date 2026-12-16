@@ -109,11 +109,9 @@ impl DvcChannelListener for DecliningSlimCoreListener {
     }
 
     fn create(&mut self, channel_id: u32) -> Option<Box<dyn DvcClientProcessor>> {
-        let handler = DecliningSlimCore::new(
-            ChannelOutput::new(channel_id, Arc::clone(&self.sender)),
-            self.identity.clone(),
-        );
-        Some(Box::new(SlimCoreClient::new(Box::new(handler))))
+        let output = ChannelOutput::new(channel_id, Arc::clone(&self.sender));
+        let handler = DecliningSlimCore::new(output.clone(), self.identity.clone());
+        Some(output.bind(Box::new(SlimCoreClient::new(Box::new(handler)))))
     }
 }
 

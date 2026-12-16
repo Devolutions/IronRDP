@@ -28,6 +28,7 @@ fn placed_element() -> TeamsVideoEvent {
         element_id: 1,
         state: ElementState {
             video_id: None,
+            stream: None,
             playing: true,
             visible: true,
             mirrored: false,

@@ -137,7 +137,7 @@ impl Endpoint {
 /// A channel sender that decodes the DRDYNVC data PDUs the backend sends, reassembling split messages.
 fn channel_sender(messages: Sender<Message>) -> ironrdp_teamsredir_native::ChannelSender {
     let partial = std::sync::Mutex::new(None::<(usize, Vec<u8>)>);
-    Arc::new(move |channel_id, svc_messages| {
+    Arc::new(move |channel_id, _open, svc_messages| {
         assert_eq!(channel_id, CHANNEL_ID);
         let mut partial = partial.lock().expect("lock");
         for message in svc_messages {

@@ -78,6 +78,28 @@ fn rejected_urls(#[case] url: &str) {
     assert!(!is_allowed_url(url));
 }
 
+// oracle: spec WHATWG URL Standard §4.4 URL parsing: a backslash ends the authority of a special URL, so the browser
+// loads attacker.example where the text after the backslash reads as an allowed host
+#[rstest]
+#[case::before_user_information("https://attacker.example\\@teams.microsoft.com/")]
+#[case::before_an_allowed_suffix("https://attacker.example\\.microsoft.com/")]
+fn a_backslash_ends_the_authority(#[case] url: &str) {
+    assert!(!is_allowed_url(url));
+}
+
+// oracle: mutant the check reading a URL with whitespace, control characters, non-ASCII text or a percent-encoded
+// authority, which a browser rewrites before it parses the host
+#[rstest]
+#[case::tab("https://te\tams.microsoft.com/")]
+#[case::line_break("https://te\nams.microsoft.com/")]
+#[case::space("https://te ams.microsoft.com/")]
+#[case::delete("https://te\u{7F}ams.microsoft.com/")]
+#[case::percent_encoded_authority("https://te%41ms.microsoft.com/")]
+#[case::non_ascii("https://te\u{FF0E}ams.microsoft.com/")]
+fn urls_a_browser_rewrites_are_rejected(#[case] url: &str) {
+    assert!(!is_allowed_url(url));
+}
+
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-teamsredir/PROTOCOL.md §Server messages
 #[test]
 fn first_allowed_url_is_loaded_and_offered_to_a_view_created_later() {
@@ -106,6 +128,49 @@ fn control_messages_go_to_a_page_loaded_on_view_creation() {
     process(&mut client, CONTROL);
 
     assert_eq!(*events.lock().unwrap(), [Event::Page(CONTROL.to_owned())]);
+}
+
+/// A handler whose view does not exist yet: it loads the URL it is given once the view exists, and reports that once.
+struct LoadingOnCreationHandler {
+    events: Arc<Mutex<Vec<Event>>>,
+    loaded: bool,
+}
+
+impl WebViewHandler for LoadingOnCreationHandler {
+    fn navigate(&mut self, url: &str) {
+        self.events.lock().unwrap().push(Event::Navigate(url.to_owned()));
+        self.loaded = true;
+    }
+
+    fn post_to_page(&mut self, message: &str) {
+        self.events.lock().unwrap().push(Event::Page(message.to_owned()));
+    }
+
+    fn take_loaded_on_creation(&mut self) -> bool {
+        core::mem::take(&mut self.loaded)
+    }
+}
+
+// oracle: mutant a control message reloading the page a handler loaded when its view was created
+#[test]
+fn control_messages_go_to_a_page_the_handler_loaded_on_creation() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut client = WebViewClient::new(Box::new(LoadingOnCreationHandler {
+        events: Arc::clone(&events),
+        loaded: false,
+    }));
+    client.start(CHANNEL_ID).expect("start channel");
+
+    process(&mut client, CONTROL);
+    process(&mut client, CONTROL);
+
+    assert_eq!(
+        *events.lock().unwrap(),
+        [
+            Event::Navigate("https://teams.microsoft.com/acs/call".to_owned()),
+            Event::Page(CONTROL.to_owned())
+        ]
+    );
 }
 
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-teamsredir/PROTOCOL.md §Server messages

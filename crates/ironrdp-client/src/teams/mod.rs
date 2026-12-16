@@ -44,8 +44,10 @@ pub struct TeamsConfig {
 
 /// What the front end shows of one video element of a Teams call.
 ///
-/// Every element is announced by a [`TeamsVideoEvent::ElementChanged`] before its first picture, and the events of an
-/// element arrive in order; pictures alone may be dropped when the front end falls behind.
+/// Every element is announced by a [`TeamsVideoEvent::ElementChanged`] before its first picture, and element changes
+/// and removals arrive in order and are never dropped. While the front end is behind, it gets only the latest picture
+/// of each element, after the changes queued with it; no picture of an element follows its removal, or a change to
+/// the stream it shows.
 #[cfg(feature = "teams-webrtc")]
 #[derive(Debug)]
 pub enum TeamsVideoEvent {
@@ -130,7 +132,7 @@ pub(crate) fn attach_webrtc(
         display_width: u32::from(config.connector.desktop_size.width),
         display_height: u32::from(config.connector.desktop_size.height),
         media: Arc::new(media),
-        renderer: Some(video_renderer(output_event_sender.clone())),
+        renderer: Some(video_renderer(output_event_sender)),
         geometry: Some(video_geometry),
         ..WebRtcOptions::default()
     };
@@ -165,6 +167,9 @@ fn element_geometry(geometry: &ironrdp_rdpegt::MappedGeometry) -> ElementGeometr
 
 /// Forwards the messages the backends send outside of a `process` call to the session loop, in order and without
 /// dropping any: a lost signaling message would break the call.
+///
+/// The session loop drops the messages of a channel instance that closed while they waited, even when the server
+/// reused its channel ID.
 #[cfg(any(
     feature = "teams-webrtc",
     feature = "teams-slimcore",
@@ -193,22 +198,39 @@ fn channel_sender(input_sender: &RdpInputSender) -> ironrdp_teamsredir_native::C
                 }
                 debug!("Teams channel forwarding ended");
             });
-            Arc::new(move |channel_id, messages| {
+            Arc::new(move |channel_id, open, messages| {
                 queue
-                    .send(RdpInputEvent::SendDvcMessages { channel_id, messages })
+                    .send(instance_messages(channel_id, open, messages))
                     .map_err(|_| ironrdp_pdu::pdu_other_err!("send Teams DVC messages to the event loop"))
             })
         }
         Err(_) => {
             // Without a runtime to forward from, messages go straight to the bounded queue.
             let sender = input_sender.clone();
-            Arc::new(move |channel_id, messages| {
+            Arc::new(move |channel_id, open, messages| {
                 sender
-                    .try_send(RdpInputEvent::SendDvcMessages { channel_id, messages })
+                    .try_send(instance_messages(channel_id, open, messages))
                     .map_err(|_| ironrdp_pdu::pdu_other_err!("send Teams DVC messages to the event loop"))
             })
         }
     }
+}
+
+#[cfg(any(
+    feature = "teams-webrtc",
+    feature = "teams-slimcore",
+    all(windows, feature = "teams-webview")
+))]
+fn instance_messages(
+    channel_id: u32,
+    open: &Arc<core::sync::atomic::AtomicBool>,
+    messages: Vec<ironrdp_svc::SvcMessage>,
+) -> crate::rdp::RdpInputEvent {
+    crate::rdp::RdpInputEvent::SendDvcInstanceMessages(crate::rdp::DvcInstanceMessages::new(
+        channel_id,
+        messages,
+        Arc::clone(open),
+    ))
 }
 
 /// Decodes remote Teams video with one of the client's H.264 decoders.
@@ -233,168 +255,31 @@ impl ironrdp_teamsredir_native::webrtc::VideoDecoder for H264VideoDecoder {
 }
 
 /// The renderer handing the video of the session's video elements to the front end through `output_event_sender`.
-#[cfg(feature = "teams-webrtc")]
-pub(crate) fn video_renderer(output_event_sender: crate::output_channel::OutputEventSender) -> Arc<dyn VideoRenderer> {
-    Arc::new(VideoEvents::new(output_event_sender))
-}
-
-/// Hands the video of the session's video elements to the front end.
 ///
-/// Element changes and removals always reach the front end, in order: a lost removal would leave the element's last
-/// picture on screen, and a lost change would show it at a stale place or visibility.
-/// Only pictures are dropped: while the front end is behind, a newer picture of an element replaces the one still
-/// queued for it, and a newer state replaces the queued state in place, so the queue holds at most one picture and one
-/// state per element besides the removals.
+/// It belongs to one connection: creating it drops what an earlier connection's renderer left queued.
 #[cfg(feature = "teams-webrtc")]
-struct VideoEvents {
-    queue: Arc<VideoQueue>,
-    /// Without a runtime to forward from, events go straight to the output queue and are dropped when it is full.
-    direct: Option<crate::output_channel::OutputEventSender>,
+pub(crate) fn video_renderer(output_event_sender: &crate::output_channel::OutputEventSender) -> Arc<dyn VideoRenderer> {
+    Arc::new(VideoEvents(output_event_sender.teams_video_sink()))
 }
 
+/// Hands the video of the session's video elements to the front end; see `TeamsVideoQueue` for what is kept.
 #[cfg(feature = "teams-webrtc")]
-#[derive(Default)]
-struct VideoQueue {
-    events: std::sync::Mutex<std::collections::VecDeque<TeamsVideoEvent>>,
-    ready: tokio::sync::Notify,
-    /// The front end is gone, so nothing is queued anymore.
-    closed: core::sync::atomic::AtomicBool,
-    /// The renderer is gone, so the forwarding ends once the queue is empty, releasing the output sender.
-    finished: core::sync::atomic::AtomicBool,
-}
-
-#[cfg(feature = "teams-webrtc")]
-impl VideoEvents {
-    fn new(output_event_sender: crate::output_channel::OutputEventSender) -> Self {
-        let queue = Arc::new(VideoQueue::default());
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return Self {
-                queue,
-                direct: Some(output_event_sender),
-            };
-        };
-        let forwarded = Arc::clone(&queue);
-        runtime.spawn(async move {
-            loop {
-                let Some(event) = forwarded.pop() else {
-                    if forwarded.finished.load(core::sync::atomic::Ordering::Acquire) {
-                        return;
-                    }
-                    // `notify_one` keeps a permit when nothing waits, so a push between `pop` and here is not missed.
-                    forwarded.ready.notified().await;
-                    continue;
-                };
-                // Teams video events are delivered with backpressure, so this waits for the front end.
-                if output_event_sender
-                    .send(crate::rdp::RdpOutputEvent::TeamsVideo(event))
-                    .await
-                    .is_err()
-                {
-                    forwarded.close();
-                    debug!("Teams video forwarding ended");
-                    return;
-                }
-            }
-        });
-        Self { queue, direct: None }
-    }
-
-    fn send(&self, event: TeamsVideoEvent) {
-        match &self.direct {
-            Some(sender) => {
-                if sender.try_send(crate::rdp::RdpOutputEvent::TeamsVideo(event)).is_err() {
-                    debug!("Dropping a Teams video event: the front end is behind");
-                }
-            }
-            None => self.queue.push(event),
-        }
-    }
-}
-
-#[cfg(feature = "teams-webrtc")]
-impl Drop for VideoEvents {
-    fn drop(&mut self) {
-        self.queue.finished.store(true, core::sync::atomic::Ordering::Release);
-        self.queue.ready.notify_one();
-    }
-}
-
-#[cfg(feature = "teams-webrtc")]
-impl VideoQueue {
-    fn push(&self, event: TeamsVideoEvent) {
-        use core::sync::atomic::Ordering;
-
-        if self.closed.load(Ordering::Acquire) {
-            return;
-        }
-        let mut events = self.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let element_id = event_element(&event);
-        // The queued event of the same kind for the same element, unless the element was removed after it.
-        let queued = events
-            .iter()
-            .enumerate()
-            .rev()
-            .filter(|(_, queued)| event_element(queued) == element_id)
-            .take_while(|(_, queued)| !matches!(queued, TeamsVideoEvent::ElementRemoved { .. }))
-            .find(|(_, queued)| core::mem::discriminant(*queued) == core::mem::discriminant(&event))
-            .map(|(index, _)| index);
-        match (event, queued) {
-            // The newer state takes the place of the queued one, so the element keeps its stacking order.
-            (event @ TeamsVideoEvent::ElementChanged { .. }, Some(index)) => {
-                if let Some(slot) = events.get_mut(index) {
-                    *slot = event;
-                }
-            }
-            // The newer picture goes last, after every state queued before it.
-            (event @ TeamsVideoEvent::Frame { .. }, Some(index)) => {
-                events.remove(index);
-                events.push_back(event);
-            }
-            (event, _) => events.push_back(event),
-        }
-        drop(events);
-        self.ready.notify_one();
-    }
-
-    fn pop(&self) -> Option<TeamsVideoEvent> {
-        self.events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pop_front()
-    }
-
-    fn close(&self) {
-        self.closed.store(true, core::sync::atomic::Ordering::Release);
-        self.events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-    }
-}
-
-#[cfg(feature = "teams-webrtc")]
-fn event_element(event: &TeamsVideoEvent) -> u64 {
-    match event {
-        TeamsVideoEvent::Frame { element_id, .. }
-        | TeamsVideoEvent::ElementChanged { element_id, .. }
-        | TeamsVideoEvent::ElementRemoved { element_id } => *element_id,
-    }
-}
+struct VideoEvents(crate::output_channel::TeamsVideoSink);
 
 #[cfg(feature = "teams-webrtc")]
 impl VideoRenderer for VideoEvents {
     fn frame(&self, element_id: u64, frame: VideoFrame) {
-        self.send(TeamsVideoEvent::Frame { element_id, frame });
+        self.0.push(TeamsVideoEvent::Frame { element_id, frame });
     }
 
     fn element_changed(&self, element_id: u64, state: &ElementState) {
-        self.send(TeamsVideoEvent::ElementChanged {
+        self.0.push(TeamsVideoEvent::ElementChanged {
             element_id,
             state: state.clone(),
         });
     }
 
     fn element_removed(&self, element_id: u64) {
-        self.send(TeamsVideoEvent::ElementRemoved { element_id });
+        self.0.push(TeamsVideoEvent::ElementRemoved { element_id });
     }
 }

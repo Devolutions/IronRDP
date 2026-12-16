@@ -898,6 +898,8 @@ pub(crate) struct RailWindows {
     windows: BTreeMap<u32, RailWindow>,
     /// Icons that arrived before their window's first state order.
     pending_icons: BTreeMap<u32, Icon>,
+    /// The window stacking order the server last reported, topmost first.
+    z_order: Vec<u32>,
     /// Icons for Cached Icon orders, with their decoded size in bytes.
     icon_cache: BTreeMap<(u8, u16), (Icon, usize)>,
     icon_cache_bytes: usize,
@@ -986,14 +988,17 @@ impl RailWindows {
                         debug!("RAIL desktop reset; closing every RemoteApp window");
                         self.windows.clear();
                         self.pending_icons.clear();
+                        self.z_order.clear();
                     }
                     if let DesktopOrder::ActivelyMonitored(desktop) = desktop {
                         if let Some(active_window_id) = desktop.active_window_id {
                             self.activate(active_window_id);
                         }
-                        if desktop.z_order.is_some() {
-                            // winit has no way to restack windows relative to each other.
-                            debug!("RAIL z-order is not applied by the viewer");
+                        if let Some(z_order) = &desktop.z_order {
+                            // winit has no way to restack windows relative to each other; the order only places the
+                            // Teams call video.
+                            debug!("RAIL z-order is not applied to the local windows");
+                            self.z_order.clone_from(z_order);
                         }
                     }
                 }
@@ -1427,15 +1432,20 @@ impl RailWindows {
         self.cursor_hidden = !visible;
     }
 
-    /// The shown windows, by ID, with their rectangle in session image pixels, as the Teams call video overlay places
-    /// elements in them.
+    /// The shown windows, topmost first, with their rectangle in session image pixels, as the Teams call video overlay
+    /// places elements in them.
     ///
-    /// UNTESTED: each rectangle is the local window's size at the window's server screen position less the desktop
+    /// The windows the server's z-order lists come first, in its order, then the others by ID.
+    ///
+    /// UNTESTED: the order, and each rectangle is the local window's size at the window's server screen position less the desktop
     /// origin, the same translation the overlay applies to the elements' geometry, so an element lands at the place in
     /// the window where the server laid it out; another origin or size would put the video beside its window content.
     fn teams_video_windows(&self) -> Vec<(u32, TeamsVideoRect)> {
-        self.windows
+        let unlisted = self.windows.keys().filter(|id| !self.z_order.contains(id));
+        self.z_order
             .iter()
+            .chain(unlisted)
+            .filter_map(|window_id| self.windows.get_key_value(window_id))
             .filter(|(_, window)| window.model.is_visible())
             .filter_map(|(&window_id, window)| {
                 let size = window.local.as_ref()?.window.inner_size();

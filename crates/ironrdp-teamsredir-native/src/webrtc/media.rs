@@ -216,6 +216,9 @@ pub struct ElementGeometry {
 pub struct ElementState {
     /// The element's `data-vdi_videoid` attribute, which the session uses to name the video.
     pub video_id: Option<String>,
+    /// The object ID of the stream the element shows (its `srcObject`); a picture of another stream no longer
+    /// applies.
+    pub stream: Option<u64>,
     pub playing: bool,
     pub visible: bool,
     /// The element is mirrored horizontally (`scaleX(-1)`), as for a self view.

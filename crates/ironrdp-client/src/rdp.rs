@@ -726,7 +726,12 @@ impl LocationRequest {
 ///
 /// The session drops them once that instance has closed, so a server that reuses the channel ID for a new instance
 /// does not receive them.
-#[cfg(feature = "twain")]
+#[cfg(any(
+    feature = "twain",
+    feature = "teams-webrtc",
+    feature = "teams-slimcore",
+    all(windows, feature = "teams-webview")
+))]
 #[derive(Debug)]
 pub struct DvcInstanceMessages {
     channel_id: u32,
@@ -735,7 +740,12 @@ pub struct DvcInstanceMessages {
     open: Arc<AtomicBool>,
 }
 
-#[cfg(feature = "twain")]
+#[cfg(any(
+    feature = "twain",
+    feature = "teams-webrtc",
+    feature = "teams-slimcore",
+    all(windows, feature = "teams-webview")
+))]
 impl DvcInstanceMessages {
     pub(crate) fn new(channel_id: u32, messages: Vec<SvcMessage>, open: Arc<AtomicBool>) -> Self {
         Self {
@@ -795,7 +805,12 @@ pub enum RdpInputEvent {
     },
     /// Sends messages produced off the session loop on the dynamic channel instance they belong to, unless that
     /// instance has closed, even if the server has since reused its channel ID.
-    #[cfg(feature = "twain")]
+    #[cfg(any(
+        feature = "twain",
+        feature = "teams-webrtc",
+        feature = "teams-slimcore",
+        all(windows, feature = "teams-webview")
+    ))]
     SendDvcInstanceMessages(DvcInstanceMessages),
     /// Sends PnP I/O replies completed off the session loop, or closes a PnP I/O channel that violated the protocol.
     #[cfg(feature = "pnp")]
@@ -5929,7 +5944,12 @@ async fn active_session(
                             DvcMessageBatch::try_new(channel_id, messages).map_err(SessionError::pdu)?,
                         )
                     }
-                    #[cfg(feature = "twain")]
+                    #[cfg(any(
+                        feature = "twain",
+                        feature = "teams-webrtc",
+                        feature = "teams-slimcore",
+                        all(windows, feature = "teams-webview")
+                    ))]
                     RdpInputEvent::SendDvcInstanceMessages(messages) => match messages.into_open() {
                         Some((channel_id, messages)) => {
                             trace!(channel_id, ?messages, "Send DVC messages");

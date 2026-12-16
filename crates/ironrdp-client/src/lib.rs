@@ -145,7 +145,7 @@ pub fn __test_attach_geometry(
 pub fn __test_teams_video_renderer(
     output: output_channel::OutputEventSender,
 ) -> std::sync::Arc<dyn teams::VideoRenderer> {
-    teams::video_renderer(output)
+    teams::video_renderer(&output)
 }
 
 #[cfg(feature = "__test")]

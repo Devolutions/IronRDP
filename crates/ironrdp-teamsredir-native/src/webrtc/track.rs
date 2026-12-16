@@ -482,6 +482,9 @@ pub(super) async fn add_transceiver(
 }
 
 /// Makes `sender` send `new_track`, or nothing.
+///
+/// The current track keeps feeding the sender until the new one replaces it, so a failed replacement leaves the
+/// sender as it was.
 pub(super) async fn replace_track(
     shared: &Arc<Shared>,
     peer: &Arc<dyn PeerConnection>,
@@ -489,11 +492,11 @@ pub(super) async fn replace_track(
     current_track: Option<u64>,
     new_track: Option<u64>,
 ) -> Result<Option<Arc<dyn RtpSender>>, CallError> {
-    if let (Some(sender), Some(current_track)) = (&sender, current_track) {
-        detach_local_track(shared, current_track, sender);
-    }
     let Some(new_track) = new_track else {
         // The sender stays negotiated and sends nothing until a track replaces this one.
+        if let (Some(sender), Some(current_track)) = (&sender, current_track) {
+            detach_local_track(shared, current_track, sender);
+        }
         return Ok(sender);
     };
     let track = local_track(shared, new_track)?;
@@ -501,6 +504,9 @@ pub(super) async fn replace_track(
     let sender = match sender {
         Some(sender) => {
             sender.replace_track(as_track_local(&sample)).await?;
+            if let Some(current_track) = current_track {
+                detach_local_track(shared, current_track, &sender);
+            }
             sender
         }
         None => peer.add_track(as_track_local(&sample)).await?,
@@ -731,7 +737,8 @@ pub(super) async fn remote_track_added(
     )
 }
 
-/// The playing elements showing the stream of a track: their object IDs, and whether one of them is not muted.
+/// The playing elements showing the stream of a track: the object IDs of the video elements, which draw its pictures,
+/// whether one of the elements is not muted, and the audio output device of the first such element.
 fn consumers(shared: &Shared, track_id: u64) -> (Vec<u64>, bool, Option<String>) {
     let objects = shared.objects();
     let mut elements = Vec::new();
@@ -739,11 +746,15 @@ fn consumers(shared: &Shared, track_id: u64) -> (Vec<u64>, bool, Option<String>)
     let mut sink_id = None;
     for (element_id, element) in &objects.elements {
         let shows_track = element
+            .state
             .stream
             .and_then(|stream| objects.streams.get(&stream))
             .is_some_and(|stream| stream.tracks.contains(&track_id));
         if shows_track && element.state.playing {
-            elements.push(*element_id);
+            // An audio element has no place on the desktop, so it gets no pictures.
+            if element.video {
+                elements.push(*element_id);
+            }
             if !element.muted {
                 audible = true;
                 sink_id = sink_id.or_else(|| element.sink_id.clone());
@@ -763,7 +774,8 @@ async fn deliver_remote_media(
     track_kind: RtpCodecKind,
     remote: Arc<dyn TrackRemote>,
 ) {
-    let mut playout: Option<Box<dyn AudioPlayout>> = None;
+    // The playout, with the device it was opened for.
+    let mut playout: Option<(Option<String>, Box<dyn AudioPlayout>)> = None;
     let mut decoder: Option<Box<dyn VideoDecoder>> = None;
     let mut decoder_unavailable = false;
     let mut builder = SampleBuilder::new(256, H264Packet::default(), 90_000);
@@ -790,23 +802,30 @@ async fn deliver_remote_media(
             if !audible {
                 continue;
             }
-            if playout.is_none() {
-                playout = shared.options.media.open_speaker(sink_id.as_deref());
-                if playout.is_none() {
-                    continue;
-                }
+            // `setSinkId` moves the sound to another device, the default one included.
+            if playout.as_ref().is_some_and(|(device, _)| *device != sink_id) {
+                playout = None;
             }
-            if let Some(playout) = playout.as_mut() {
+            if playout.is_none() {
+                playout = shared
+                    .options
+                    .media
+                    .open_speaker(sink_id.as_deref())
+                    .map(|opened| (sink_id, opened));
+            }
+            if let Some((_, playout)) = playout.as_mut() {
                 playout.play_opus(&packet.payload);
             }
             continue;
         }
 
+        let Some(renderer) = shared.options.renderer.as_ref() else {
+            continue;
+        };
         builder.push(Instant::now(), packet);
         while let Some(sample) = builder.pop(Instant::now()) {
-            let Some(renderer) = shared.options.renderer.as_ref().filter(|_| !elements.is_empty()) else {
-                continue;
-            };
+            // Every sample is decoded, even while no element shows the track, so that the decoder keeps the parameter
+            // sets and reference pictures the pictures shown later depend on.
             if decoder.is_none() && !decoder_unavailable {
                 decoder = shared.options.media.video_decoder();
                 decoder_unavailable = decoder.is_none();

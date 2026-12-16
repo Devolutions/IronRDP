@@ -4116,6 +4116,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bytes",
+ "crc",
  "ironrdp-dvc",
  "ironrdp-pdu",
  "ironrdp-rdpeai",

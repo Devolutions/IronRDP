@@ -142,7 +142,10 @@ impl DvcChannelListener for WebRtcListener {
 
     fn create(&mut self, channel_id: u32) -> Option<Box<dyn DvcClientProcessor>> {
         match WebRtcBackend::new(channel_id, Arc::clone(&self.sender), Arc::clone(&self.options)) {
-            Ok(backend) => Some(Box::new(WebRtcClient::new(Box::new(backend)))),
+            Ok(backend) => {
+                let output = backend.shared.output.clone();
+                Some(output.bind(Box::new(WebRtcClient::new(Box::new(backend)))))
+            }
             Err(error) => {
                 warn!(%error, "Unable to start the WebRTC redirection runtime");
                 None
@@ -244,7 +247,6 @@ struct StreamEntry {
 struct ElementEntry {
     /// Created as a `video` element, the only kind whose `notifyVisibilityChanged` binds a geometry mapping.
     video: bool,
-    stream: Option<u64>,
     muted: bool,
     sink_id: Option<String>,
     state: ElementState,
@@ -648,7 +650,8 @@ impl WebRtcBackend {
     fn transceiver(&mut self, request: &RpcRequest, args: &Map<String, Value>) -> RpcOutcome {
         let transceiver_id = request.target.object_id;
         let shared = Arc::clone(&self.shared);
-        let transceiver = || {
+        // Looked up when the operation runs, after every operation queued before it.
+        let transceiver = move || {
             shared
                 .objects()
                 .transceivers
@@ -662,9 +665,8 @@ impl WebRtcBackend {
                     .or_else(|| request.args.first().and_then(Value::as_str))
                     .unwrap_or_default()
                     .to_owned();
-                let transceiver = transceiver();
                 self.defer(request, async move {
-                    let transceiver = transceiver?;
+                    let transceiver = transceiver()?;
                     if direction == "stopped" {
                         transceiver.stop().await?;
                     } else {
@@ -676,10 +678,9 @@ impl WebRtcBackend {
             }
             "setCodecPreferences" => {
                 let codecs = args.get("codecs").cloned().unwrap_or(Value::Array(Vec::new()));
-                let transceiver = transceiver();
                 self.defer(request, async move {
                     let codecs = track::codec_preferences(&codecs);
-                    transceiver?.set_codec_preferences(codecs).await?;
+                    transceiver()?.set_codec_preferences(codecs).await?;
                     Ok(Map::new())
                 })
             }
@@ -689,21 +690,25 @@ impl WebRtcBackend {
 
     fn sender(&mut self, request: &RpcRequest, args: &Map<String, Value>) -> RpcOutcome {
         let sender_id = request.target.object_id;
+        if !self.shared.objects().senders.contains_key(&sender_id) {
+            return failure(E_INVALIDARG, "unknown sender");
+        }
         let shared = Arc::clone(&self.shared);
-        let sender = {
-            let objects = self.shared.objects();
-            objects
+        // Looked up when the operation runs, after every operation queued before it, such as a `replaceTrack`.
+        let entry = move |shared: &Shared| {
+            shared
+                .objects()
                 .senders
                 .get(&sender_id)
                 .map(|entry| (entry.peer, entry.sender.clone(), entry.track))
+                .ok_or_else(|| CallError::invalid("unknown sender"))
         };
-        let Some((peer_id, sender, current_track)) = sender else {
-            return failure(E_INVALIDARG, "unknown sender");
-        };
+        let sender = move |shared: &Shared| entry(shared).map(|(_, sender, _)| sender);
         match request.name.as_str() {
             "replaceTrack" => {
                 let track_id = json::member_id(args, "trackRpcObjectId");
                 self.defer(request, async move {
+                    let (peer_id, sender, current_track) = entry(&shared)?;
                     let peer = shared.peer(peer_id)?;
                     let sender = track::replace_track(&shared, &peer, sender, current_track, track_id).await?;
                     if let Some(entry) = shared.objects().senders.get_mut(&sender_id) {
@@ -726,7 +731,7 @@ impl WebRtcBackend {
                     })
                     .unwrap_or_default();
                 self.defer(request, async move {
-                    if let Some(sender) = sender {
+                    if let Some(sender) = sender(&shared)? {
                         sender.set_streams(names).await?;
                     }
                     Ok(Map::new())
@@ -735,17 +740,17 @@ impl WebRtcBackend {
             "setParameters" => {
                 let parameters = args.clone();
                 self.defer(request, async move {
-                    let sender = sender.ok_or_else(|| CallError::invalid("the sender has no track"))?;
+                    let sender = sender(&shared)?.ok_or_else(|| CallError::invalid("the sender has no track"))?;
                     track::set_parameters(&sender, &parameters).await?;
                     Ok(Map::new())
                 })
             }
             "getParameters" => self.defer(request, async move {
-                let sender = sender.ok_or_else(|| CallError::invalid("the sender has no track"))?;
+                let sender = sender(&shared)?.ok_or_else(|| CallError::invalid("the sender has no track"))?;
                 track::get_parameters(&sender).await
             }),
             method::GET_STATS => self.defer(request, async move {
-                let sender = sender.ok_or_else(|| CallError::invalid("the sender has no track"))?;
+                let sender = sender(&shared)?.ok_or_else(|| CallError::invalid("the sender has no track"))?;
                 let report = sender.get_stats(std::time::Instant::now()).await?;
                 Ok(stats_result(&report))
             }),
@@ -754,9 +759,12 @@ impl WebRtcBackend {
     }
 
     fn receiver(&mut self, request: &RpcRequest) -> RpcOutcome {
-        let receiver = self.shared.objects().receivers.get(&request.target.object_id).cloned();
+        let receiver_id = request.target.object_id;
+        let shared = Arc::clone(&self.shared);
         match request.name.as_str() {
             method::GET_STATS => self.defer(request, async move {
+                // Looked up when the call runs, after every operation queued before it.
+                let receiver = shared.objects().receivers.get(&receiver_id).cloned();
                 let receiver = receiver.ok_or_else(|| CallError::invalid("unknown receiver"))?;
                 let report = receiver.get_stats(std::time::Instant::now()).await?;
                 Ok(stats_result(&report))
@@ -863,7 +871,7 @@ impl WebRtcBackend {
                         return failure(E_INVALIDARG, "unknown media element");
                     };
                     if let Some(stream) = stream {
-                        element.stream = stream;
+                        element.state.stream = stream;
                     }
                     if let Some(muted) = json::member_bool(&attributes, "muted") {
                         element.muted = muted;

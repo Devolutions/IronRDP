@@ -19,7 +19,7 @@ test = false
 [features]
 default = []
 # WebRTC redirection backed by the webrtc-rs stack.
-webrtc = ["dep:webrtc", "dep:rtc", "dep:tokio", "dep:bytes", "dep:base64", "dep:async-trait"]
+webrtc = ["dep:webrtc", "dep:rtc", "dep:crc", "dep:tokio", "dep:bytes", "dep:base64", "dep:async-trait"]
 # Microphone capture and remote audio playback through ironrdp-rdpsnd-native, with Opus encoding.
 audio = ["webrtc", "dep:ironrdp-rdpsnd-native", "dep:ironrdp-rdpsnd", "dep:ironrdp-rdpeai", "dep:opus2"]
 # The WebView call remoting page hosted in WebView2; Windows only.
@@ -35,6 +35,8 @@ tracing = { version = "0.1", features = ["log"] }
 async-trait = { version = "0.1", optional = true }
 base64 = { version = "0.22", optional = true }
 bytes = { version = "1", optional = true }
+# Not used directly: a floor for rtc-stun, which uses `crc::Table` but asks only for crc 3.0.1.
+crc = { version = "3.4", optional = true }
 rtc = { version = "=0.21.3", default-features = false, features = ["crypto-aws-lc-rs"], optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"], optional = true }
 webrtc = { version = "=0.21.3", default-features = false, features = ["runtime-tokio", "crypto-aws-lc-rs"], optional = true }

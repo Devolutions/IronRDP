@@ -116,7 +116,13 @@ impl TeamsVideoOverlay {
         match event {
             TeamsVideoEvent::ElementChanged { element_id, state } => {
                 match self.element_mut(element_id) {
-                    Some(element) => element.state = state,
+                    Some(element) => {
+                        // A picture of the stream the element showed before no longer applies.
+                        if element.state.stream != state.stream {
+                            element.frame = None;
+                        }
+                        element.state = state;
+                    }
                     None => self.elements.push(Element {
                         id: element_id,
                         state,
