@@ -6669,9 +6669,10 @@ async fn a_logon_signal_for_a_replaced_connection_does_not_reach_its_replacement
                 (stale, fresh)
             });
 
-            let (server, client) = tokio::join!(server, client);
-            server.expect("server task");
-            client.expect("client task")
+            // The server task waits for the client's connection, so a client that fails before it connects must end
+            // the test instead of leaving it waiting on the server.
+            let ((), client) = tokio::try_join!(server, client).expect("server and client tasks");
+            client
         })
         .await;
 
@@ -7980,9 +7981,10 @@ async fn a_vouch_for_a_replaced_connection_does_not_reach_its_replacement() {
                 (stale, fresh)
             });
 
-            let (server, client) = tokio::join!(server, client);
-            server.expect("server task");
-            client.expect("client task")
+            // The server task waits for the client's connection, so a client that fails before it connects must end
+            // the test instead of leaving it waiting on the server.
+            let ((), client) = tokio::try_join!(server, client).expect("server and client tasks");
+            client
         })
         .await;
 
