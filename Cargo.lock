@@ -4168,6 +4168,7 @@ name = "ironrdp-testsuite-core"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "arbitrary",
  "array-concat",
  "async-trait",
  "expect-test",

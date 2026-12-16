@@ -38,6 +38,7 @@ visibility = { version = "0.1", optional = true }
 
 [dev-dependencies]
 anyhow = "1"
+arbitrary = "1"
 async-trait = "0.1"
 expect-test.workspace = true
 hex = "0.4"
@@ -58,7 +59,7 @@ ironrdp-rdpei.path = "../ironrdp-rdpei"
 ironrdp-error = { path = "../ironrdp-error", features = ["std"] }
 ironrdp-fuzzing.path = "../ironrdp-fuzzing"
 ironrdp-graphics = { path = "../ironrdp-graphics", features = ["__test"] }
-ironrdp-str.path = "../ironrdp-str"
+ironrdp-str = { path = "../ironrdp-str", features = ["arbitrary"] }
 ironrdp-svc.path = "../ironrdp-svc"
 ironrdp-gfxredir.path = "../ironrdp-gfxredir"
 ironrdp-input.path = "../ironrdp-input"
