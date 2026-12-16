@@ -19,8 +19,7 @@ pub use media_foundation::MediaFoundationBackend;
 
 /// Returns the platform's decoder backend: Media Foundation on Windows, when it starts.
 ///
-/// Returns `None` where no backend exists; the handlers then report every format as unsupported, so that the server
-/// keeps rendering the media itself.
+/// Returns `None` where no backend exists.
 pub fn platform_backend() -> Option<Arc<dyn engine::DecoderBackend>> {
     #[cfg(windows)]
     {

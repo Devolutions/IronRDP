@@ -100,7 +100,7 @@ Windows App has no `.rdp` property for it, only a group policy, so neither does 
 
 The optional `tsmf` feature decodes media redirected over the MS-RDPEV TSMF video redirection channel on this computer with [`ironrdp-rdpev-native`](../ironrdp-rdpev-native).
 It is off by default; `ConfigBuilder::with_tsmf` or the `ironrdp_tsmf:i:1` `.rdp` property enables it.
-Media Foundation decodes on Windows, and the pictures are composited into the framebuffer like video optimized remoting's. Elsewhere every format is reported as unsupported, so the server keeps rendering the media.
+Media Foundation decodes on Windows, and the pictures are composited into the framebuffer like video optimized remoting's. Elsewhere the channel is not offered, so the server renders the media itself.
 
 The optional `easy-print` feature prints on the redirected printers with Easy Print (MS-RDPEXPS), turned on with `ConfigBuilder::with_easy_print`.
 The printers are announced in XPS mode, and each one gets a `TSVCTKT` and an `XPSRD` channel answered by the local driver through the handlers of [`ironrdp-rdpdr-native`](../ironrdp-rdpdr-native).

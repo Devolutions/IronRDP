@@ -15,6 +15,7 @@ use ironrdp_rdpev_native::engine::{
     MEDIATYPE_AUDIO, MEDIATYPE_VIDEO, MediaEngine, Packet, PcmBlock, SampleAck, TrackKind, track_kind,
 };
 use ironrdp_rdpev_native::picture::{Picture, PixelLayout, Placement, RawPicture, Rect, compose};
+use proptest::prelude::*;
 
 // oracle: spec ITU-R BT.601 (limited range: Y 16 is black and Y 235 white, with neutral chroma at 128)
 #[test]
@@ -446,6 +447,28 @@ fn the_end_of_a_stream_is_reported_once_its_last_sample_played() {
     assert_eq!(ended(engine.poll(start + Duration::from_secs(2), 10, 10).events), 0);
 }
 
+// oracle: mutant a sample dropped for overflowing the queue still pushing back the end of its stream
+#[test]
+fn a_dropped_sample_does_not_delay_the_end_of_its_stream() {
+    let start = Instant::now();
+    let mut engine = video_engine();
+    let (packet, ack) = frame(0, RED, None);
+    engine.push(PRESENTATION, VIDEO, packet, ack);
+    let (mut late, ack) = frame(30, RED, None);
+    late.data = vec![0; MAX_QUEUED_PACKET_BYTES + 1];
+    engine.push(PRESENTATION, VIDEO, late, ack);
+    engine.end_of_stream(PRESENTATION, VIDEO);
+    engine.start(PRESENTATION, Some(0), start);
+
+    let ended = engine
+        .poll(start + Duration::from_secs(1), 10, 10)
+        .events
+        .iter()
+        .any(|event| matches!(event, EngineEvent::StreamEnded { .. }));
+
+    assert!(ended);
+}
+
 /// How long a test waits for a media worker thread.
 const WORKER_WAIT: Duration = Duration::from_secs(10);
 
@@ -716,4 +739,78 @@ fn an_engine_without_audio_refuses_audio_streams() {
     assert!(!engine.supports(&audio_format()));
     assert!(!engine.add_stream(PRESENTATION, 3, audio_format()));
     assert!(engine.add_stream(PRESENTATION, VIDEO, video_format()));
+}
+
+fn arb_layout() -> impl Strategy<Value = PixelLayout> {
+    prop_oneof![
+        Just(PixelLayout::Nv12),
+        Just(PixelLayout::Yv12),
+        Just(PixelLayout::I420),
+        Just(PixelLayout::Yuy2),
+        Just(PixelLayout::Bgrx),
+    ]
+}
+
+fn arb_rect() -> impl Strategy<Value = Rect> {
+    (-8i32..24, -8i32..24, 0i32..16, 0i32..16).prop_map(|(left, top, width, height)| Rect {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    })
+}
+
+proptest! {
+    // oracle: property every composed update is a part of the window inside the desktop, with four bytes per pixel, and a fully visible window is covered exactly where it meets the desktop
+    #[test]
+    fn composed_updates_lie_in_the_window_and_the_desktop(
+        width in 1u32..6,
+        height in 1u32..6,
+        window in arb_rect(),
+        visible in proptest::option::of(proptest::collection::vec(arb_rect(), 0..4)),
+        desktop_width in 1u16..24,
+        desktop_height in 1u16..24,
+    ) {
+        let pixels = usize::try_from(width * height).unwrap();
+        let picture = Picture { time: 0, width, height, rgba: vec![0x80; pixels * 4] };
+        let fully_visible = visible.is_none();
+        let placement = Placement { window, visible };
+
+        let updates = compose(&picture, NormalizedRect::FULL, &placement, desktop_width, desktop_height);
+
+        let mut covered = 0;
+        for (update, data) in &updates {
+            let area = usize::from(update.right - update.left) * usize::from(update.bottom - update.top);
+            prop_assert_eq!(data.len(), area * 4);
+            prop_assert!(window.left <= i32::from(update.left) && i32::from(update.right) <= window.right);
+            prop_assert!(window.top <= i32::from(update.top) && i32::from(update.bottom) <= window.bottom);
+            prop_assert!(update.right <= desktop_width && update.bottom <= desktop_height);
+            covered += area;
+        }
+        if fully_visible {
+            let extent = |low: i32, high: i32, limit: u16| {
+                usize::try_from(high.min(i32::from(limit)) - low.max(0)).unwrap_or(0)
+            };
+            let expected = extent(window.left, window.right, desktop_width) * extent(window.top, window.bottom, desktop_height);
+            prop_assert_eq!(covered, expected);
+        }
+    }
+
+    // oracle: property a picture whose data holds its layout converts to four bytes per pixel
+    #[test]
+    fn converted_pictures_have_four_bytes_per_pixel(
+        layout in arb_layout(),
+        width in 1usize..9,
+        height in 1usize..9,
+        padding in 0usize..4,
+    ) {
+        // Four bytes per pixel is the widest row of any layout, and twice the luma plane holds every chroma plane.
+        let stride = width * 4 + padding;
+        let data = vec![0x80; stride * height * 2];
+        let picture = RawPicture { layout, width, height, stride, data: &data };
+
+        let rgba = picture.to_rgba();
+
+        prop_assert_eq!(rgba.map(|rgba| rgba.len()), Some(width * height * 4));
+    }
 }

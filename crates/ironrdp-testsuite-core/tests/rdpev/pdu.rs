@@ -365,99 +365,83 @@ fn invalid_requests_are_rejected(#[case] dump: &str) {
 }
 
 // oracle: spec MS-RDPEV §4.1.1, §4.1.2, §4.2 and §4.3 hex dumps
-#[test]
-fn client_messages_match_specification_examples() {
-    // The dump carries a version of 1 where the annotation says 2; the bytes are what the test checks.
-    let capabilities = ExchangeCapabilitiesResponse {
+#[rstest]
+// The dump carries a version of 1 where the annotation says 2; the bytes are what the test checks.
+#[case::exchange_capabilities_response(
+    round_trip(ExchangeCapabilitiesResponse {
         message_id: 0,
         capabilities: vec![
             TsmmCapability::new_u32(CapabilityType::VERSION, 1),
             TsmmCapability::new_u32(CapabilityType::PLATFORM, 3),
         ],
         result: S_OK,
-    };
-    assert_round_trip(
-        &capabilities,
-        "00000080 00000000 02000000 01000000 04000000 01000000 02000000 04000000 03000000 00000000",
-    );
-    assert_round_trip(
-        &CheckFormatSupportResponse {
-            message_id: 0,
-            format_supported: 1,
-            platform_cookie: PlatformCookie::MF,
-            result: S_OK,
-        },
-        "00000080 00000000 01000000 01000000 00000000",
-    );
-    assert_round_trip(
-        &SetTopologyResponse {
-            message_id: 0,
-            topology_ready: 1,
-            result: S_OK,
-        },
-        "00000080 00000000 01000000 00000000",
-    );
-    assert_round_trip(
-        &ShutdownPresentationResponse {
-            message_id: 0,
-            result: S_OK,
-        },
-        "00000080 00000000 00000000",
-    );
-    assert_round_trip(
-        &PlaybackAck {
-            message_id: 0,
-            stream_id: 1,
-            data_duration: 0x5_1615,
-            cb_data: 0x7e2,
-        },
-        "01000040 00000000 00010000 01000000 15160500 00000000 e2070000 00000000",
-    );
-    assert_round_trip(
-        &ClientEventNotification {
-            message_id: 0,
-            stream_id: 0,
-            event_id: ClientEventId::START_COMPLETED,
-            data: Vec::new(),
-        },
-        "01000040 00000000 01010000 00000000 c9000000 00000000",
-    );
-    assert_round_trip(
-        &RimExchangeCapabilityResponse {
-            message_id: 0,
-            capability_value: 1,
-            result: S_OK,
-        },
-        "02000000 00000000 01000000 00000000",
-    );
+    }),
+    "00000080 00000000 02000000 01000000 04000000 01000000 02000000 04000000 03000000 00000000"
+)]
+#[case::check_format_support_response(
+    round_trip(CheckFormatSupportResponse {
+        message_id: 0,
+        format_supported: 1,
+        platform_cookie: PlatformCookie::MF,
+        result: S_OK,
+    }),
+    "00000080 00000000 01000000 01000000 00000000"
+)]
+#[case::set_topology_response(
+    round_trip(SetTopologyResponse { message_id: 0, topology_ready: 1, result: S_OK }),
+    "00000080 00000000 01000000 00000000"
+)]
+#[case::shutdown_presentation_response(
+    round_trip(ShutdownPresentationResponse { message_id: 0, result: S_OK }),
+    "00000080 00000000 00000000"
+)]
+#[case::playback_ack(
+    round_trip(PlaybackAck { message_id: 0, stream_id: 1, data_duration: 0x5_1615, cb_data: 0x7e2 }),
+    "01000040 00000000 00010000 01000000 15160500 00000000 e2070000 00000000"
+)]
+#[case::client_event_notification(
+    round_trip(ClientEventNotification {
+        message_id: 0,
+        stream_id: 0,
+        event_id: ClientEventId::START_COMPLETED,
+        data: Vec::new(),
+    }),
+    "01000040 00000000 01010000 00000000 c9000000 00000000"
+)]
+#[case::rim_exchange_capability_response(
+    round_trip(RimExchangeCapabilityResponse { message_id: 0, capability_value: 1, result: S_OK }),
+    "02000000 00000000 01000000 00000000"
+)]
+fn client_messages_match_specification_examples(#[case] check: RoundTrip, #[case] dump: &str) {
+    check(dump);
 }
 
 // oracle: spec MS-RDPEV §2.2.2 and §3.1.5.1, which use MS-RDPEXPS §2.2.2.1.2 QI_RSP and §3.1.5.1: failure responses omit everything after the header
-#[test]
-fn interface_manipulation_responses() {
-    assert_round_trip(
-        &QueryInterfaceResponse {
-            interface_id: 0,
-            message_id: 7,
-            new_interface_id: None,
-        },
-        "00000080 07000000",
-    );
-    assert_round_trip(
-        &QueryInterfaceResponse {
-            interface_id: 0,
-            message_id: 7,
-            new_interface_id: Some(4),
-        },
-        "00000080 07000000 04000000",
-    );
-    assert_round_trip(
-        &FailureResponse {
-            interface_id: 5,
-            message_id: 3,
-        },
-        "05000080 03000000",
-    );
+#[rstest]
+#[case::query_interface_failure(
+    round_trip(QueryInterfaceResponse { interface_id: 0, message_id: 7, new_interface_id: None }),
+    "00000080 07000000"
+)]
+#[case::query_interface_success(
+    round_trip(QueryInterfaceResponse { interface_id: 0, message_id: 7, new_interface_id: Some(4) }),
+    "00000080 07000000 04000000"
+)]
+#[case::unknown_function_failure(
+    round_trip(FailureResponse { interface_id: 5, message_id: 3 }),
+    "05000080 03000000"
+)]
+fn interface_manipulation_responses(#[case] check: RoundTrip, #[case] dump: &str) {
+    check(dump);
+}
+
+/// Checks that a message encodes to a dump and decodes back from it.
+type RoundTrip = Box<dyn FnOnce(&str)>;
+
+fn round_trip<T>(message: T) -> RoundTrip
+where
+    T: ironrdp_core::Encode + for<'de> ironrdp_core::Decode<'de> + PartialEq + core::fmt::Debug + 'static,
+{
+    Box::new(move |dump| assert_round_trip(&message, dump))
 }
 
 fn assert_round_trip<T>(message: &T, dump: &str)

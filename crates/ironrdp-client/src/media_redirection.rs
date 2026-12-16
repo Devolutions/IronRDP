@@ -2,8 +2,8 @@
 //!
 //! The media is decoded on this computer with the platform's decoders (Media Foundation on Windows), and the video is
 //! painted into the desktop image at the place the server gives, as video optimized remoting does. Where no decoder
-//! backend exists, TSMF answers every format check as unsupported so that the server keeps rendering the media
-//! itself.
+//! backend exists, the client does not offer the TSMF channel, and the server renders the media itself as it does for
+//! any client without it.
 //!
 //! [MS-RDPEV]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpev/
 
@@ -31,8 +31,9 @@ mod tsmf {
     use ironrdp_rdpev::{ClientCapabilities, PendingMessages, TsmfClient, TsmfSession};
     #[cfg(feature = "sound")]
     use ironrdp_rdpev_native::NativeAudioOutput;
-    use ironrdp_rdpev_native::engine::{MediaEngine, NoDecoders};
-    use ironrdp_rdpev_native::tsmf::{TsmfEvent, TsmfPlayer, tsmf_handler};
+    use ironrdp_rdpev_native::engine::EngineEvent;
+    use ironrdp_rdpev_native::engine::MediaEngine;
+    use ironrdp_rdpev_native::tsmf::{TsmfPlayer, tsmf_handler};
     use tracing::debug;
 
     /// State shared by the processors of every `TSMF` channel.
@@ -76,10 +77,11 @@ mod tsmf {
     impl DvcClientProcessor for TsmfChannel {}
 
     pub(super) fn attach(drdynvc: DrdynvcClient, sound: bool) -> DrdynvcClient {
-        let backend = ironrdp_rdpev_native::platform_backend().unwrap_or_else(|| {
-            debug!("No media decoder backend on this platform");
-            Arc::new(NoDecoders)
-        });
+        // Without decoders the client could only refuse every format, so it does not offer the channel at all.
+        let Some(backend) = ironrdp_rdpev_native::platform_backend() else {
+            debug!("No media decoder backend on this platform; TSMF video redirection stays off");
+            return drdynvc;
+        };
         let engine = MediaEngine::new(backend);
         // Without sound redirection the remote computer's sound is left on it, or off, so redirected media is silent
         // too: the server is told there is no audio device, and the engine, given no audio output, refuses audio
@@ -108,20 +110,16 @@ mod tsmf {
     }
 
     /// Queues the acknowledgments and notifications of a poll.
-    pub(super) fn queue(shared: &mut Shared, events: Vec<TsmfEvent>) {
+    pub(super) fn queue(shared: &mut Shared, events: Vec<EngineEvent>) {
         for event in events {
             let session = &shared.session;
             let encoded = match event {
-                TsmfEvent::Ack {
-                    presentation_id,
-                    stream_id,
-                    throttle_duration,
-                    data_len,
-                } => session.playback_ack(presentation_id, stream_id, throttle_duration, data_len),
-                TsmfEvent::EndOfStream {
-                    presentation_id,
-                    stream_id,
-                } => session.client_event(presentation_id, stream_id, ClientEventId::END_OF_STREAM, Vec::new()),
+                EngineEvent::Ack { key, stream, ack } => {
+                    session.playback_ack(key, stream, ack.throttle_duration, ack.data_len)
+                }
+                EngineEvent::StreamEnded { key, stream } => {
+                    session.client_event(key, stream, ClientEventId::END_OF_STREAM, Vec::new())
+                }
             };
             match encoded {
                 Ok(encoded) => shared.outgoing.push(encoded),
@@ -159,18 +157,18 @@ impl MediaRedirection {
     }
 }
 
-/// When [`present`] is due next.
+/// When [`present`] is due next: when the player has a picture or acknowledgment due, or shortly when messages wait
+/// for a free dynamic channel batch.
+///
+/// UNTESTED: the retry while messages wait. No client test drives the session loop; check it when changing how the
+/// loop schedules media.
 pub(crate) fn deadline(media: &mut MediaRedirection, active_stage: &ActiveStage) -> Option<tokio::time::Instant> {
     let now = Instant::now();
     let shared = media.shared(active_stage)?;
     let shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
     let retry = (!shared.outgoing.is_empty()).then(|| now + RETRY_INTERVAL);
-    let next = match (retry, shared.player.next_deadline(now)) {
-        (Some(retry), Some(poll)) => retry.min(poll),
-        (retry, poll) => retry.or(poll)?,
-    };
-    let wait = next.saturating_duration_since(now);
-    Some(tokio::time::Instant::now() + wait)
+    let next = retry.into_iter().chain(shared.player.next_deadline(now)).min()?;
+    Some(tokio::time::Instant::from_std(next))
 }
 
 /// Composites the pictures due now into `image` and queues the messages for the server.
@@ -178,6 +176,10 @@ pub(crate) fn deadline(media: &mut MediaRedirection, active_stage: &ActiveStage)
 /// Messages are only sent when the iteration has no other non-empty dynamic channel batch; otherwise they stay queued
 /// for a later iteration. Returns whether `dvc_batch` now holds them, in which case they must be routed for their own
 /// channel rather than for the request that produced the iteration.
+///
+/// UNTESTED: that queued messages join only an iteration without another batch, and the caller's reset of the reply
+/// route. The queue's own rules are tested on [`ironrdp_rdpev::PendingMessages`]; no client test drives the session
+/// loop.
 pub(crate) fn present(
     media: &mut MediaRedirection,
     active_stage: &mut ActiveStage,

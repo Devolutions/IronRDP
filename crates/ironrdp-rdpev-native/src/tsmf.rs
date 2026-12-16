@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
-use ironrdp_pdu::geometry::ExclusiveRectangle;
 use ironrdp_rdpev::MediaHandler;
 use ironrdp_rdpev::pdu::{
     GeometryInfo, Guid, NormalizedRect, PlatformCookie, SampleExtensions, TsAmMediaType, TsMmDataSample, TsRect,
@@ -15,7 +14,7 @@ use ironrdp_rdpev::pdu::{
 use tracing::debug;
 
 use crate::clock::MediaTime;
-use crate::engine::{EngineEvent, MediaEngine, Packet, SampleAck};
+use crate::engine::{EnginePoll, MediaEngine, Packet, SampleAck};
 use crate::picture::{Placement, Rect};
 
 /// Stream volume that stands for full volume.
@@ -41,28 +40,6 @@ pub struct TsmfPlayer {
     engine: Arc<Mutex<MediaEngine>>,
 }
 
-/// Something the client sends to the server, from [`TsmfPlayer::poll`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TsmfEvent {
-    /// Acknowledge a played sample with [`ironrdp_rdpev::TsmfSession::playback_ack`].
-    Ack {
-        presentation_id: Guid,
-        stream_id: u32,
-        throttle_duration: u64,
-        data_len: u64,
-    },
-    /// Report that a stream played to its end, with [`ironrdp_rdpev::TsmfSession::client_event`].
-    EndOfStream { presentation_id: Guid, stream_id: u32 },
-}
-
-/// What [`TsmfPlayer::poll`] returns.
-#[derive(Debug, Default)]
-pub struct TsmfPoll {
-    /// Desktop regions to repaint, with their tightly packed RGBA rows.
-    pub updates: Vec<(ExclusiveRectangle, Vec<u8>)>,
-    pub events: Vec<TsmfEvent>,
-}
-
 /// Creates a handler on `engine` and the player that polls it.
 pub fn tsmf_handler(engine: MediaEngine) -> (TsmfMediaHandler, TsmfPlayer) {
     let engine = Arc::new(Mutex::new(engine));
@@ -80,29 +57,13 @@ fn lock(engine: &Mutex<MediaEngine>) -> MutexGuard<'_, MediaEngine> {
 }
 
 impl TsmfPlayer {
-    /// Shows the pictures that are due and returns the messages to send.
-    pub fn poll(&self, now: Instant, desktop_width: u16, desktop_height: u16) -> TsmfPoll {
-        let poll = lock(&self.engine).poll(now, desktop_width, desktop_height);
-        let events = poll
-            .events
-            .into_iter()
-            .map(|event| match event {
-                EngineEvent::Ack { key, stream, ack } => TsmfEvent::Ack {
-                    presentation_id: key,
-                    stream_id: stream,
-                    throttle_duration: ack.throttle_duration,
-                    data_len: ack.data_len,
-                },
-                EngineEvent::StreamEnded { key, stream } => TsmfEvent::EndOfStream {
-                    presentation_id: key,
-                    stream_id: stream,
-                },
-            })
-            .collect();
-        TsmfPoll {
-            updates: poll.updates,
-            events,
-        }
+    /// Shows the pictures that are due and returns what to send.
+    ///
+    /// The engine's renderers are the presentations, keyed by presentation ID: send each [`EngineEvent::Ack`](crate::engine::EngineEvent::Ack) with
+    /// [`ironrdp_rdpev::TsmfSession::playback_ack`] and each [`EngineEvent::StreamEnded`](crate::engine::EngineEvent::StreamEnded) with
+    /// [`ironrdp_rdpev::TsmfSession::client_event`].
+    pub fn poll(&self, now: Instant, desktop_width: u16, desktop_height: u16) -> EnginePoll {
+        lock(&self.engine).poll(now, desktop_width, desktop_height)
     }
 
     /// Returns when [`Self::poll`] is due next.

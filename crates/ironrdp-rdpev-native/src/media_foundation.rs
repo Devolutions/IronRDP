@@ -33,6 +33,38 @@ const FORMAT_MPEG2_VIDEO: GUID = GUID::from_u128(0xe06d80e3_db46_11cf_b4d1_00805
 const SUBTYPE_AVC1: GUID = GUID::from_u128(0x31435641_0000_0010_8000_00aa00389b71);
 /// `MEDIASUBTYPE_avc1`, the lowercase variant some sources use.
 const SUBTYPE_AVC1_LOWER: GUID = GUID::from_u128(0x31637661_0000_0010_8000_00aa00389b71);
+/// Size of `MFVIDEOFORMAT`, with the padding its 8-byte members need.
+const MFVIDEOFORMAT_SIZE: usize = 4 /* dwSize */
+    + 4 /* padding */
+    + MFVIDEOINFO_SIZE /* videoInfo */
+    + 16 /* guidFormat */
+    + 8 /* compressedInfo.AvgBitrate */
+    + 8 /* compressedInfo.AvgBitErrorRate */
+    + 4 /* compressedInfo.MaxKeyFrameSpacing */
+    + 4 /* padding */
+    + 4 /* surfaceInfo.Format */
+    + 4 /* surfaceInfo.PaletteEntries */
+    + 4 /* surfaceInfo.Palette[1] */
+    + 4 /* padding */;
+/// Size of `MFVideoInfo`.
+const MFVIDEOINFO_SIZE: usize = 4 /* dwWidth */
+    + 4 /* dwHeight */
+    + 8 /* PixelAspectRatio */
+    + 4 /* SourceChromaSubsampling */
+    + 4 /* InterlaceMode */
+    + 4 /* TransferFunction */
+    + 4 /* ColorPrimaries */
+    + 4 /* TransferMatrix */
+    + 4 /* SourceLighting */
+    + 8 /* FramesPerSecond */
+    + 4 /* NominalRange */
+    + 16 /* GeometricAperture */
+    + 16 /* MinimumDisplayAperture */
+    + 16 /* PanScanAperture */
+    + 4 /* padding */
+    + 8 /* VideoFlags */;
+// The format block is read in place as the structure, so the layout above must be the one the bindings use.
+const _: () = assert!(MFVIDEOFORMAT_SIZE == size_of::<MFVIDEOFORMAT>());
 /// Offset of `bmiHeader` in `VIDEOINFOHEADER2`.
 const VIDEOINFOHEADER2_BMI_OFFSET: usize = 16 /* rcSource */
     + 16 /* rcTarget */
@@ -45,6 +77,12 @@ const VIDEOINFOHEADER2_BMI_OFFSET: usize = 16 /* rcSource */
     + 4 /* dwPictAspectRatioY */
     + 4 /* dwControlFlags */
     + 4 /* dwReserved2 */;
+/// Most calls in a row for output that bring none, after which the decoder is asked again with the next sample.
+///
+/// A transform that keeps answering without output, or keeps changing its output format, would otherwise hold its
+/// worker thread in a busy loop.
+const MAX_CALLS_WITHOUT_OUTPUT: u32 = 16;
+
 /// Output buffer size used when a decoder does not state one.
 const DEFAULT_OUTPUT_SIZE: u32 = 1 << 20;
 
@@ -294,8 +332,16 @@ impl MfDecoder {
     }
 
     /// Collects the output the transform has ready.
+    ///
+    /// UNTESTED: the bound on calls without output; the decoders a test can reach always answer with output or with
+    /// `MF_E_TRANSFORM_NEED_MORE_INPUT`.
     fn drain_output(&mut self, out: &mut Vec<Decoded>) {
+        let mut calls_without_output = 0;
         loop {
+            if calls_without_output == MAX_CALLS_WITHOUT_OUTPUT {
+                warn!("The decoder keeps answering without output");
+                return;
+            }
             // SAFETY: valid transform.
             let Ok(info) = (unsafe { self.transform.GetOutputStreamInfo(0) }) else {
                 return;
@@ -338,6 +384,7 @@ impl MfDecoder {
                         Ok(output) => {
                             debug!(?output, "Decoder output format changed");
                             self.output = output;
+                            calls_without_output += 1;
                             continue;
                         }
                         Err(error) => {
@@ -352,8 +399,10 @@ impl MfDecoder {
                 }
             }
             let Some(sample) = sample else {
+                calls_without_output += 1;
                 continue;
             };
+            calls_without_output = 0;
             if let Some(decoded) = self.convert(&sample) {
                 out.push(decoded);
             }
@@ -508,7 +557,7 @@ fn input_type(format: &TsAmMediaType) -> windows::core::Result<Option<InputType>
         set_video(&media_type, MFVideoFormat_H264, bitmap_size(&am.format))?;
         avc = Some(config);
     } else if format_type == FORMAT_MFVideoFormat {
-        if am.format.len() < size_of::<MFVIDEOFORMAT>() {
+        if am.format.len() < MFVIDEOFORMAT_SIZE {
             return Ok(None);
         }
         let mut aligned = aligned_copy(&am.format);

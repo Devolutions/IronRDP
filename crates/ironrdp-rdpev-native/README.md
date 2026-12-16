@@ -15,8 +15,7 @@ Without an audio output, the engine refuses audio streams.
 Decoders come from a `DecoderBackend`.
 On Windows, `MediaFoundationBackend` uses the Media Foundation decoder transforms installed on the computer, so the
 formats offered to the server are the ones it can actually decode.
-`platform_backend` returns no backend on other platforms; the handler then reports every format as unsupported and
-the server keeps rendering the media itself.
+`platform_backend` returns no backend on other platforms.
 
 [MS-RDPEV]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpev/
 [MS-RDPEVOR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpevor/

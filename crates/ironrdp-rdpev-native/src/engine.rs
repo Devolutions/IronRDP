@@ -131,20 +131,6 @@ pub trait DecoderBackend: Send + Sync {
     fn create(&self, format: &TsAmMediaType) -> Option<Box<dyn Decoder>>;
 }
 
-/// A backend that decodes nothing, for platforms without a media pipeline.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NoDecoders;
-
-impl DecoderBackend for NoDecoders {
-    fn supports(&self, _format: &TsAmMediaType) -> bool {
-        false
-    }
-
-    fn create(&self, _format: &TsAmMediaType) -> Option<Box<dyn Decoder>> {
-        None
-    }
-}
-
 /// Plays decoded audio.
 ///
 /// It is created, used and dropped on the stream's worker thread, or on the engine's thread with inline decoding.
@@ -312,12 +298,6 @@ impl MediaEngine {
         true
     }
 
-    /// Replaces a stream's format, keeping its place in the renderer.
-    pub fn reconfigure_stream(&mut self, key: Guid, stream: StreamId, format: TsAmMediaType) -> bool {
-        self.remove_stream(key, stream);
-        self.add_stream(key, stream, format)
-    }
-
     pub fn remove_stream(&mut self, key: Guid, stream: StreamId) {
         if let Some(renderer) = self.renderers.get_mut(&key) {
             renderer.streams.remove(&stream);
@@ -337,10 +317,6 @@ impl MediaEngine {
         let Some(stream) = renderer.streams.get_mut(&id) else {
             return;
         };
-        if let Some(time) = packet.time {
-            let end = time.saturating_add(packet.duration.unwrap_or(0));
-            stream.end_time = Some(stream.end_time.map_or(end, |last| last.max(end)));
-        }
         stream.end_of_stream = false;
         stream.ended_reported = false;
 
@@ -365,6 +341,11 @@ impl MediaEngine {
         }
         if packet.key_frame {
             stream.awaiting_key_frame = false;
+        }
+        // Only a queued sample extends the stream; one dropped above never plays.
+        if let Some(time) = packet.time {
+            let end = time.saturating_add(packet.duration.unwrap_or(0));
+            stream.end_time = Some(stream.end_time.map_or(end, |last| last.max(end)));
         }
 
         stream.progress.queued_bytes.fetch_add(size, Ordering::AcqRel);
@@ -521,8 +502,10 @@ struct Renderer {
     streams: BTreeMap<StreamId, Stream>,
     /// Decoded pictures in presentation order, filled by the video workers.
     pictures: Arc<Mutex<VecDeque<Picture>>>,
-    /// Raised under the pictures lock by each flush of a video stream; a picture decoded from a sample pushed before
-    /// it is not published.
+    /// Raised by each flush of a video stream.
+    ///
+    /// INVARIANT: raised only under the `pictures` lock, so a picture decoded from a sample pushed before a flush is
+    /// never published after it.
     flush_generation: Arc<AtomicU64>,
     current: Option<Picture>,
     recompose: bool,
@@ -767,7 +750,7 @@ impl WorkerCore {
         }
         while let Some(command) = backlog.front() {
             // A video stream waits while the pictures waiting to be shown fill the queue.
-            let full = self.kind == TrackKind::Video && lock(&self.pictures).len() >= MAX_QUEUED_PICTURES;
+            let full = self.kind == TrackKind::Video && MAX_QUEUED_PICTURES <= lock(&self.pictures).len();
             if matches!(command, Command::Packet { .. } | Command::EndOfStream) && full {
                 break;
             }
