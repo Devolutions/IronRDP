@@ -376,6 +376,40 @@ async fn rtp_data_channel_recovers_lost_packets_both_ways() {
     assert_eq!(read, 0);
 }
 
+// oracle: contract crates/ironrdp-directstream-tokio/src/rtp_channel.rs open_rtp_data_channel, which fails the channel once its reader leaves more than 4 MiB of received messages unread
+#[tokio::test]
+async fn rtp_data_channel_fails_when_its_reader_leaves_too_much_unread() {
+    let (mut client, mut host, _, _) = lossy_rtp_pair().await;
+
+    // More than the bound and the byte stream's buffer, yet fewer data packets than the sender keeps for
+    // retransmission, so every loss stays recoverable.
+    let payload: Vec<u8> = (0..=250u8).cycle().take(4 * 1024 * 1024 + 512 * 1024).collect();
+    host.write_all(&payload).await.expect("host write");
+
+    // The client reads nothing until its channel has failed.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !client.is_finished() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("client channel fails in time");
+
+    let mut received = Vec::new();
+    tokio::time::timeout(DEADLINE, client.read_to_end(&mut received))
+        .await
+        .expect("end of stream in time")
+        .expect("client read");
+    assert!(
+        received.len() < payload.len(),
+        "the failed channel delivered the whole payload"
+    );
+    assert!(
+        received == payload[..received.len()],
+        "the failed channel delivered bytes out of order"
+    );
+}
+
 struct CollectFrames(Arc<Mutex<Vec<VideoFrame>>>);
 
 impl MediaFrameSink for CollectFrames {

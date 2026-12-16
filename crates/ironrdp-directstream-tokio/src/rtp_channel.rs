@@ -1,3 +1,4 @@
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::io;
 use std::sync::Arc;
@@ -8,6 +9,7 @@ use ironrdp_directstream::srtp::{DtlsSide, SrtcpReceiver, SrtcpSender, SrtpProfi
 use ironrdp_directstream::xdata::{self, ReceiverConfig, RtpDataReceiver, RtpDataSender, SenderConfig};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::AbortHandle;
 use tracing::{debug, trace};
 
 use crate::data_channel::{DataChannel, STREAM_BUFFER};
@@ -18,6 +20,13 @@ const MAX_MESSAGE: usize = 16 * 1024;
 
 /// Data packets kept for retransmission.
 const HISTORY: usize = 4096;
+
+/// Bytes of received messages waiting for the reader, beyond what the byte stream buffers, above which the channel
+/// fails.
+///
+/// The RTP mode has no flow control, so without this bound a reader that stops reading lets the peer grow the queue
+/// without limit.
+const MAX_UNREAD: usize = 4 * 1024 * 1024;
 
 /// Idle time after which the sender probes for a lost tail.
 const TAIL_PROBE: Duration = Duration::from_millis(200);
@@ -62,6 +71,8 @@ impl RtpDataParams {
 /// Each write becomes one data message of at most 16 KiB, cut into data packets ([`xdata`]) sent as SRTP.
 /// The receiving side reorders, asks for lost packets with SRTCP generic NACKs, and fails the channel when a packet is
 /// still missing after ten seconds.
+/// It also fails the channel when the reader leaves more than 4 MiB of received messages unread; the reader then gets
+/// what the byte stream already holds, followed by the end of the stream.
 /// The RTP mode has no end-of-stream signal: after the channel is dropped, it keeps answering retransmission requests
 /// until the peer has been silent for two seconds, then closes the DTLS association, which the peer reads as the end of
 /// the stream.
@@ -111,17 +122,24 @@ pub fn open_rtp_data_channel(association: DtlsAssociation, params: RtpDataParams
     let association = Arc::new(association);
     let (stream, local) = tokio::io::duplex(STREAM_BUFFER);
     let (local_read, mut local_write) = tokio::io::split(local);
+    // The queue is unbounded so that the driver never waits for the reader and keeps answering retransmission
+    // requests; `unread` bounds it instead.
     let (delivered_tx, mut delivered_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (dropped_tx, dropped_rx) = oneshot::channel::<()>();
+    let unread = Arc::new(AtomicUsize::new(0));
 
-    let writer = tokio::spawn(async move {
-        while let Some(message) = delivered_rx.recv().await {
-            if local_write.write_all(&message).await.is_err() {
-                break;
+    let writer = {
+        let unread = Arc::clone(&unread);
+        tokio::spawn(async move {
+            while let Some(message) = delivered_rx.recv().await {
+                if local_write.write_all(&message).await.is_err() {
+                    break;
+                }
+                unread.fetch_sub(message.len(), Ordering::Relaxed);
             }
-        }
-        let _ = local_write.shutdown().await;
-    });
+            let _ = local_write.shutdown().await;
+        })
+    };
 
     let driver = Driver {
         association: Arc::clone(&association),
@@ -129,6 +147,8 @@ pub fn open_rtp_data_channel(association: DtlsAssociation, params: RtpDataParams
         sender,
         receiver,
         delivered: delivered_tx,
+        unread,
+        writer: writer.abort_handle(),
         epoch: Instant::now(),
     };
     let task = tokio::spawn(async move {
@@ -159,6 +179,10 @@ struct Driver {
     sender: RtpDataSender,
     receiver: RtpDataReceiver,
     delivered: mpsc::UnboundedSender<Vec<u8>>,
+    /// Bytes sent to `delivered` that the writer has not yet written into the byte stream.
+    unread: Arc<AtomicUsize>,
+    /// The task writing `delivered` into the byte stream.
+    writer: AbortHandle,
     epoch: Instant,
 }
 
@@ -270,6 +294,18 @@ impl Driver {
             .map_err(io::Error::other)?
         {
             // The reader may be gone while the peer still needs answers to its retransmission requests.
+            if self.delivered.is_closed() {
+                continue;
+            }
+            let unread = self.unread.fetch_add(message.len(), Ordering::Relaxed) + message.len();
+            if MAX_UNREAD < unread {
+                // Delivering the rest later would hide the overflow, so the reader gets the end of the stream after
+                // what the byte stream already holds.
+                self.writer.abort();
+                return Err(io::Error::other(format!(
+                    "the reader left more than {MAX_UNREAD} bytes of the RTP data channel unread"
+                )));
+            }
             let _ = self.delivered.send(message);
         }
         Ok(())
