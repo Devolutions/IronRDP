@@ -235,13 +235,16 @@ impl Bridge {
     fn save_download_updated(
         &self,
         id: u32,
-        received: u64,
+        (received, total): (u64, Option<u64>),
         complete: bool,
         cancelled: bool,
         callback: Option<&mut DownloadItemCallback>,
     ) {
         let saves = &self.save_downloads;
         let save = saves.saves.borrow().for_download(id);
+        if let Some(save) = save {
+            saves.saves.borrow_mut().downloaded(save, received, total);
+        }
         if complete || cancelled {
             saves.ids.borrow_mut().remove(&id);
             self.download_callbacks.borrow_mut().remove(&id);
@@ -522,7 +525,9 @@ wrap_download_handler! {
                 let cancelled = item.is_canceled() != 0 || item.is_interrupted() != 0;
                 if self.bridge.save_downloads.ids.borrow().contains(&id) {
                     let received = item.received_bytes().max(0) as u64;
-                    self.bridge.save_download_updated(id, received, complete, cancelled, callback);
+                    // CEF gives -1 when the site sends no size.
+                    let total = u64::try_from(item.total_bytes()).ok();
+                    self.bridge.save_download_updated(id, (received, total), complete, cancelled, callback);
                     return;
                 }
                 self.bridge.downloads.progress(id, item.received_bytes().max(0) as u64, complete, cancelled);

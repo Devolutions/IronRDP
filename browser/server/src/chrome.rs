@@ -69,6 +69,8 @@ pub enum Command {
     /// Save the page as a PDF download instead of printing it.
     SavePdf,
     DismissPrint,
+    /// Close how the latest save to the client went.
+    DismissSave,
     /// Answer the question the bottom bar shows with OK, Leave or Allow.
     PromptAllow,
     /// Answer the question the bottom bar shows with Cancel, Stay or Block.
@@ -227,6 +229,8 @@ pub struct Chrome {
     /// The download icon and **Cancel all**, which show only with a download status.
     download_extras: [NodeId; 2],
     print_status: (NodeId, NodeId),
+    /// The save status's panel, its text and its close button.
+    save_status: (NodeId, NodeId, NodeId),
     passkeys: PasskeyNodes,
     printers: PrinterNodes,
     prompt: PromptNodes,
@@ -298,6 +302,12 @@ impl Chrome {
         let download_cancel = find(&download, "Cancel")?;
         let download_extras = [find(&download, "DownloadIcon")?, download_cancel];
         let print_status = (find(&download, "PrintStatusPanel")?, find(&download, "PrintStatus")?);
+        let save_dismiss = find(&download, "SaveDismiss")?;
+        let save_status = (
+            find(&download, "SaveStatusPanel")?,
+            find(&download, "SaveStatus")?,
+            save_dismiss,
+        );
         let passkeys = PasskeyNodes {
             panel: find(&download, "PasskeyPanel")?,
             download_panel: find(&download, "DownloadPanel")?,
@@ -382,6 +392,7 @@ impl Chrome {
         }
         on(&download, printers.save_pdf, Command::SavePdf);
         on(&download, print_dismiss, Command::DismissPrint);
+        on(&download, save_dismiss, Command::DismissSave);
         on(&download, prompt_allow, Command::PromptAllow);
         on(&download, prompt.deny, Command::PromptDeny);
         on(&download, prompt_dismiss, Command::DismissPrompt);
@@ -413,6 +424,7 @@ impl Chrome {
             download_status,
             download_extras,
             print_status,
+            save_status,
             passkeys,
             printers,
             prompt,
@@ -681,6 +693,18 @@ impl Chrome {
         with_ui(|ui| {
             set(ui, panel, p::IS_VISIBLE, Value::Bool(!status.is_empty()));
             set(ui, node, p::TEXT, Value::from(status));
+        });
+        self.download.update();
+    }
+
+    /// Shows how saves to the client go beside the download status, with a close button once `dismissable`; empty
+    /// hides it.
+    pub fn set_save_status(&mut self, status: &str, dismissable: bool) {
+        let (panel, node, dismiss) = self.save_status;
+        with_ui(|ui| {
+            set(ui, panel, p::IS_VISIBLE, Value::Bool(!status.is_empty()));
+            set(ui, node, p::TEXT, Value::from(status));
+            set(ui, dismiss, p::IS_VISIBLE, Value::Bool(dismissable));
         });
         self.download.update();
     }
@@ -1280,6 +1304,15 @@ fn download_xaml() -> String {
           <Path Classes="icon faint" Data="{PRINTER}" Margin="0,0,10,0" VerticalAlignment="Center"/>
           <TextBlock Name="PrintStatus" VerticalAlignment="Center" FontSize="12" Foreground="#424242" MaxWidth="360"
                      TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
+        </StackPanel>
+        <StackPanel Name="SaveStatusPanel" DockPanel.Dock="Left" Orientation="Horizontal" Margin="0,0,16,0"
+                    IsVisible="False">
+          <Path Classes="icon faint" Data="{DOWNLOAD}" Margin="0,0,10,0" VerticalAlignment="Center"/>
+          <TextBlock Name="SaveStatus" VerticalAlignment="Center" FontSize="12" Foreground="#424242" MaxWidth="720"
+                     TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
+          <Button Name="SaveDismiss" Classes="chrome small" Margin="6,0,0,0" IsVisible="False">
+            <Path Classes="icon tiny" Data="{CLOSE}" StrokeThickness="1"/>
+          </Button>
         </StackPanel>
         <Path Name="DownloadIcon" DockPanel.Dock="Left" Classes="icon faint" Data="{DOWNLOAD}" Margin="0,0,10,0"
               IsVisible="False"/>

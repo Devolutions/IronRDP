@@ -80,6 +80,8 @@ pub enum Action {
     },
     /// Hide the printer offer.
     DismissPrint,
+    /// Stop showing how the latest save to the client went.
+    DismissSave,
     /// Answer question `id`, which the bottom bar shows.
     AnswerPrompt {
         id: u64,
@@ -185,6 +187,8 @@ pub struct Model {
     download_status: String,
     /// How printing goes, which the bottom bar shows beside the download status.
     print_status: String,
+    /// How saves to the client go, and whether that can be closed.
+    save_status: (String, bool),
     /// The passkey offer the bottom bar shows, by its identifier.
     passkeys: Option<(u64, PasskeyChoice)>,
     /// The printer offer the bottom bar shows, by the tab it prints.
@@ -250,6 +254,7 @@ impl Model {
             file_wheel: 0,
             download_status: String::new(),
             print_status: String::new(),
+            save_status: (String::new(), false),
             passkeys: None,
             printers: None,
             prompt: None,
@@ -284,6 +289,7 @@ impl Model {
     fn bottom_bar_shown(&self) -> bool {
         !self.download_status.is_empty()
             || !self.print_status.is_empty()
+            || !self.save_status.0.is_empty()
             || self.passkeys.is_some()
             || self.printers.is_some()
             || self.prompt.is_some()
@@ -355,6 +361,18 @@ impl Model {
         self.change_bottom_bar(|model| {
             model.print_status = status.to_owned();
             model.chrome.set_print_status(status);
+        })?;
+        Ok(true)
+    }
+
+    /// Shows how saves to the client go in the bottom bar, closable once `dismissable`; empty hides it.
+    pub fn set_save_status(&mut self, status: &str, dismissable: bool) -> anyhow::Result<bool> {
+        if self.save_status.0 == status && self.save_status.1 == dismissable {
+            return Ok(false);
+        }
+        self.change_bottom_bar(|model| {
+            model.save_status = (status.to_owned(), dismissable);
+            model.chrome.set_save_status(status, dismissable);
         })?;
         Ok(true)
     }
@@ -899,6 +917,7 @@ impl Model {
                 .filter(|(_, choice)| choice.save_pdf)
                 .map(|&(tab, _)| Action::SavePdf { tab }),
             Command::DismissPrint => self.printers.is_some().then_some(Action::DismissPrint),
+            Command::DismissSave => self.save_status.1.then_some(Action::DismissSave),
             Command::PromptAllow | Command::PromptDeny | Command::DismissPrompt => {
                 use crate::prompt::Answer;
 

@@ -44,6 +44,8 @@ struct Save {
     job: Option<u64>,
     /// Saved once, so later versions replace the client's file.
     saved: bool,
+    /// Bytes a download received, and its size when the site gives one, while it runs.
+    received: Option<(u64, Option<u64>)>,
 }
 
 /// A staged file to write to the client.
@@ -134,6 +136,7 @@ impl Saves {
             target: None,
             job: None,
             saved: false,
+            received: None,
         });
         Ok((id, staged))
     }
@@ -167,6 +170,13 @@ impl Saves {
             .iter()
             .find(|save| matches!(save.source, Source::Pdf { .. }) && save.staged == path)
             .map(|save| save.id)
+    }
+
+    /// The download of the save `id` has received `received` bytes of `total`, if the site gave its size.
+    pub fn downloaded(&mut self, id: u64, received: u64, total: Option<u64>) {
+        if let Some(save) = self.get(id) {
+            save.received = Some((received, total.filter(|&total| 0 < total)));
+        }
     }
 
     /// The user chose where the save `id` goes.
@@ -290,21 +300,43 @@ impl Saves {
         }
     }
 
-    /// What the bottom bar says about saves: the one being written, else how the latest went.
+    /// What the bottom bar says about saves: the one being written, else the downloads still running for a place the
+    /// user chose, else how the latest went.
     pub fn status(&self, writing: Option<(u64, u64, u64)>) -> String {
-        let busy = self.saves.iter().find(|save| save.job.is_some());
-        match busy {
-            Some(save) => {
-                let progress = match writing {
-                    Some((job, done, total)) if Some(job) == save.job && 0 < total => {
-                        format!(" ({}%)", done * 100 / total)
-                    }
-                    _ => String::new(),
-                };
-                format!("Saving {}{progress}", save.name)
-            }
-            None => self.latest.clone(),
+        if let Some(save) = self.saves.iter().find(|save| save.job.is_some()) {
+            let progress = match writing {
+                Some((job, done, total)) if Some(job) == save.job && 0 < total => {
+                    format!(" ({}%)", done * 100 / total)
+                }
+                _ => String::new(),
+            };
+            return format!("Saving {}{progress}", save.name);
         }
+        let downloading: Vec<&Save> = self.saves.iter().filter(|save| save.downloading()).collect();
+        let Some(first) = downloading.first() else {
+            return self.latest.clone();
+        };
+        let progress = match first.received {
+            Some((received, Some(total))) => format!(" ({}%)", received.min(total) * 100 / total),
+            Some((received, None)) => format!(" ({})", crate::files::size_text(received)),
+            None => String::new(),
+        };
+        let more = match downloading.len() {
+            1 => String::new(),
+            2 => " and 1 more".to_owned(),
+            count => format!(" and {} more", count - 1),
+        };
+        format!("Downloading {}{progress}{more}", first.name)
+    }
+
+    /// Whether the status is a result the user may close: no save is being written or downloaded.
+    pub fn dismissable(&self) -> bool {
+        !self.latest.is_empty() && !self.saves.iter().any(|save| save.job.is_some() || save.downloading())
+    }
+
+    /// Stops showing how the latest save went.
+    pub fn dismiss(&mut self) {
+        self.latest.clear();
     }
 
     /// Forgets every save, as the client that would get them disconnected.
@@ -345,6 +377,13 @@ impl Saves {
 fn version(path: &Path) -> Option<(u64, SystemTime)> {
     let metadata = std::fs::metadata(path).ok()?;
     Some((metadata.len(), metadata.modified().ok()?))
+}
+
+impl Save {
+    /// Whether it is a download still running for a place the user chose; until then the file panel shows instead.
+    fn downloading(&self) -> bool {
+        matches!(self.source, Source::Download { ready: false, .. }) && self.target.is_some()
+    }
 }
 
 #[cfg(test)]
@@ -407,6 +446,37 @@ mod tests {
         // oracle: a written download leaves nothing staged.
         assert!(!path.exists());
         assert_eq!(saves.for_download(7), None);
+    }
+
+    #[test]
+    fn running_downloads_show_progress_and_results_can_be_closed() {
+        let mut saves = saves();
+        let (save, path) = saves.download(7, "setup.exe").unwrap();
+        saves.downloaded(save, 50, Some(200));
+        // While the user picks a place, the file panel shows instead of the status.
+        assert_eq!(saves.status(None), "");
+        saves.set_target(save, target("setup.exe", false));
+        // oracle: a quarter of the site's size received.
+        assert_eq!(saves.status(None), "Downloading setup.exe (25%)");
+        assert!(!saves.dismissable(), "a running download cannot be closed");
+        saves.downloaded(save, 3_000_000, None);
+        assert_eq!(saves.status(None), "Downloading setup.exe (2.9 MB)");
+        let (other, _) = saves.download(8, "notes.txt").unwrap();
+        saves.set_target(other, target("notes.txt", false));
+        assert_eq!(saves.status(None), "Downloading setup.exe (2.9 MB) and 1 more");
+        saves.cancel(other);
+
+        std::fs::write(&path, b"exe").unwrap();
+        saves.finished(save, Ok(()));
+        saves.due(Instant::now());
+        saves.writing(save, 4);
+        assert!(!saves.dismissable(), "a running write cannot be closed");
+        saves.written(4, Ok(()));
+        assert!(saves.dismissable());
+        saves.dismiss();
+        // mutant: a result that stays after closing would keep the bottom bar open for good.
+        assert_eq!(saves.status(None), "");
+        assert!(!saves.dismissable());
     }
 
     #[test]

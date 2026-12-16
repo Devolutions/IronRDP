@@ -1348,14 +1348,12 @@ fn run_browser(
             };
             printing.latest = Some((text, Instant::now()));
         }
-        let saving = choosers.saves.saves.borrow().status(choosers.uploads.save_progress());
-        let status: Vec<String> = printing
-            .status()
-            .into_iter()
-            .chain([saving])
-            .filter(|status| !status.is_empty())
-            .collect();
-        dirty |= model.set_print_status(&status.join(" | "))?;
+        let (saving, dismissable) = {
+            let saves = choosers.saves.saves.borrow();
+            (saves.status(choosers.uploads.save_progress()), saves.dismissable())
+        };
+        dirty |= model.set_save_status(&saving, dismissable)?;
+        dirty |= model.set_print_status(&printing.status().unwrap_or_default())?;
         dirty |= model.set_download_status(&engine.download_status())?;
         let offer = engine
             .browser_id(model.active_id())
@@ -1763,6 +1761,7 @@ fn perform(
             model.set_print_offer(None)?;
             save_pdf(model, engine, choosers, tab)?;
         }
+        Action::DismissSave => choosers.saves.saves.borrow_mut().dismiss(),
         Action::DismissPrint => {
             printing.offered.clear();
             model.set_print_offer(None)?;
