@@ -22,13 +22,14 @@ std = ["alloc", "ironrdp-error/std", "ironrdp-core/std"]
 alloc = ["ironrdp-core/alloc", "ironrdp-error/alloc"]
 qoi = []
 qoiz = ["qoi"]
-arbitrary = ["alloc", "dep:arbitrary", "bitflags/arbitrary"]
+arbitrary = ["alloc", "dep:arbitrary", "bitflags/arbitrary", "ironrdp-str/arbitrary"]
 
 [dependencies]
 bitflags = "2.11"
 ironrdp-core = { path = "../ironrdp-core", version = "0.3", features = ["std"] } # public
 ironrdp-error = { path = "../ironrdp-error", version = "0.2" } # public
 arbitrary = { version = "1", features = ["derive"], optional = true }
+ironrdp-str = { path = "../ironrdp-str", version = "0.2.1", default-features = false, features = ["alloc"] } # public
 tap = "1.0.1"
 zeroize = { version = "1.8", features = ["derive"] } # public
 

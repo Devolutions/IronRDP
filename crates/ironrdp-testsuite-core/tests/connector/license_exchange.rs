@@ -68,8 +68,8 @@ fn answer_license_request(mut connector: ClientConnector) -> (Vec<u8>, LicenseEn
             server_random: vec![0x44; RANDOM_NUMBER_SIZE],
             product_info: ProductInfo {
                 version: 0x60000,
-                company_name: "Microsoft Corporation".to_owned(),
-                product_id: "A02".to_owned(),
+                company_name: "Microsoft Corporation".into(),
+                product_id: "A02".into(),
             },
             server_certificate: Some(ServerCertificate {
                 issued_permanently: true,
