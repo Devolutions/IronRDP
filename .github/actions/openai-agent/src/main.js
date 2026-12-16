@@ -68,7 +68,11 @@ async function main(core, environment = process.env, OpenAIClient = OpenAI) {
       throw new ActionError("provider client initialization failed", "initialization");
     }
     phase = "runtime";
-    const result = await runAgent({ client, ...loaded, config, normalizer, validator, metrics });
+    // The model namespace identifies the publisher. Restrict inference to the approved host.
+    const provider = new URL(baseURL).hostname === "openrouter.ai"
+      ? { only: ["baseten"], allow_fallbacks: false }
+      : undefined;
+    const result = await runAgent({ client, ...loaded, config, normalizer, validator, metrics, provider });
     turnCount = result.turnCount;
     toolCallCount = result.toolCallCount;
     outputRepairCount = result.outputRepairCount;
