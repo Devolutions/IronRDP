@@ -2716,7 +2716,7 @@ mod tests {
         // oracle: mutant a cancellation sent ahead of an earlier request's completion.
         assert!(backend.withdraw(200).unwrap().is_empty());
         assert!(backend.departing().is_empty(), "the removal waits for the cancellation");
-        // oracle: mutant a drive added under a device ID the channel has not released.
+        // oracle: intent crates/ironrdp-web/INTENT.md §removal
         assert!(backend.add(thesis()).is_err());
 
         let out = backend
@@ -2850,7 +2850,7 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn a_drive_that_was_not_added_is_reported_to_javascript() {
-        // oracle: mutant a drive JavaScript asked to add, never announced and never reported, or reported as accepted or with another status than STATUS_UNSUCCESSFUL.
+        // oracle: intent crates/ironrdp-web/INTENT.md §announcement-answers
         let (mut backend, mut rx) = backend();
         backend.not_added(300);
         let request = next_request(&mut rx);

@@ -4075,7 +4075,7 @@ mod tests {
             "the answer reaches JavaScript"
         );
 
-        // oracle: mutant a removal of a device ID no drive has sent to the channel.
+        // oracle: intent crates/ironrdp-web/INTENT.md §removal
         assert!(change_drive(rdpdr, DriveChange::Remove(4242)).is_empty());
         let removed = change_drive(rdpdr, DriveChange::Remove(1000));
         assert_eq!(device_lists(&removed), [DeviceList::Remove(vec![1000])]);
@@ -4085,7 +4085,7 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn a_removed_drives_device_id_is_free_once_the_channel_removes_it() {
-        // oracle: mutant a drive added under a device ID whose removal the channel still holds, which the channel cancels and serves under the old name.
+        // oracle: intent crates/ironrdp-web/INTENT.md §removal
         use ironrdp::rdpdr::pdu::efs::NtStatus;
 
         let (mut connector, mut rx) = device_connector(Some(Vec::new()));
@@ -4139,7 +4139,7 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn a_drive_withdrawn_before_a_channel_reset_is_not_announced_again() {
-        // oracle: mutant a drive JavaScript removed announced again after the server restarts the channel.
+        // oracle: intent crates/ironrdp-web/INTENT.md §removal
         use ironrdp::rdpdr::pdu::RdpdrPdu;
         use ironrdp::rdpdr::pdu::efs::{NtStatus, VERSION_MINOR_12, VersionAndIdPdu, VersionAndIdPduKind};
 
@@ -4182,7 +4182,7 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn a_drive_added_before_logon_is_announced_with_the_other_devices() {
-        // oracle: mutant a drive added before logon announced on its own, or never announced.
+        // oracle: intent crates/ironrdp-web/INTENT.md §adding-before-logon
         let (mut connector, _rx) = device_connector(Some(Vec::new()));
         let rdpdr = connector
             .get_static_channel_processor_mut::<Rdpdr>()
@@ -4269,7 +4269,7 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn the_printers_answer_goes_to_the_printer_and_a_removed_drives_to_javascript() {
-        // oracle: mutant an announce response routed by the drives the backend still serves.
+        // oracle: intent crates/ironrdp-web/INTENT.md §announcement-answers
         use ironrdp::rdpdr::pdu::efs::NtStatus;
 
         let (mut connector, mut rx) = device_connector(Some(Vec::new()));
@@ -4314,7 +4314,7 @@ mod tests {
             "a drive already added"
         );
         let unsuccessful = u32::from(NtStatus::UNSUCCESSFUL);
-        // oracle: mutant a drive that could not be added reported as accepted, or with another status than STATUS_UNSUCCESSFUL.
+        // oracle: intent crates/ironrdp-web/INTENT.md §announcement-answers
         assert_eq!(
             announcements(&mut rx),
             [(7, false, unsuccessful), (1000, false, unsuccessful)]
@@ -4327,7 +4327,7 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn a_session_without_a_drive_callback_takes_no_drives() {
-        // oracle: mutant drive redirection negotiated, or a drive announced, without a drive_request_callback.
+        // oracle: intent crates/ironrdp-web/INTENT.md §drive-callback
         let (mut connector, _rx) = device_connector(None);
         let rdpdr = connector
             .get_static_channel_processor_mut::<Rdpdr>()
