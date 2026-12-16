@@ -602,6 +602,7 @@ Add modules under the appropriate suite’s `tests/main.rs`.
 
 These rules describe the target layout.
 The `integration_tests_core` target still builds `ironrdp-async` through the [development dependencies of `ironrdp-testsuite-core`](./crates/ironrdp-testsuite-core/Cargo.toml).
+It also runs [UDP loopback tests](./crates/ironrdp-testsuite-core/tests/rdpnano/loopback.rs) and, on Windows, [Media Foundation decoder tests](./crates/ironrdp-testsuite-core/tests/rdpevor/mod.rs) that belong in Extra.
 The [workspace checks](./xtask/src/check.rs) still run other test binaries.
 Before disabling a target, verify that its replacement covers the same behavior on each applicable platform and feature configuration.
 Track compilation and execution separately, including explicitly selected targets and ignored cases.
