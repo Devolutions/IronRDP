@@ -5185,7 +5185,10 @@ async fn client_server_with_display<D, DF, F, Fut, C>(
                 let _ = ev.send(ServerEvent::Quit("bye".into()));
             });
 
-            tokio::try_join!(server, client).expect("join");
+            tokio::time::timeout(SESSION_TIMEOUT, async { tokio::try_join!(server, client) })
+                .await
+                .expect("the client and server sessions ended")
+                .expect("join");
         })
         .await;
 }
@@ -5538,8 +5541,9 @@ async fn a_reactivation_during_the_udp_handshake_keeps_the_udp_accept() {
     let ev = server.event_sender().clone();
 
     let local = tokio::task::LocalSet::new();
-    local
-        .run_until(Box::pin(async move {
+    tokio::time::timeout(
+        SESSION_TIMEOUT,
+        local.run_until(Box::pin(async move {
             let server_task = tokio::task::spawn_local(async move {
                 let _ = server.run().await;
             });
@@ -5693,8 +5697,10 @@ async fn a_reactivation_during_the_udp_handshake_keeps_the_udp_accept() {
             drop(tunnel);
             drop(framed);
             server_task.abort();
-        }))
-        .await;
+        })),
+    )
+    .await
+    .expect("the client and server sessions ended");
 }
 
 /// A client that tried to bring UDP up and then failed reports it with an Initiate Multitransport Response, and
@@ -5714,8 +5720,9 @@ async fn a_failure_after_a_reactivation_stops_the_udp_accept() {
     let ev = server.event_sender().clone();
 
     let local = tokio::task::LocalSet::new();
-    local
-        .run_until(Box::pin(async move {
+    tokio::time::timeout(
+        SESSION_TIMEOUT,
+        local.run_until(Box::pin(async move {
             let server_task = tokio::task::spawn_local(async move {
                 let _ = server.run().await;
             });
@@ -5820,8 +5827,10 @@ async fn a_failure_after_a_reactivation_stops_the_udp_accept() {
 
             drop(framed);
             server_task.abort();
-        }))
-        .await;
+        })),
+    )
+    .await
+    .expect("the client and server sessions ended");
 }
 
 /// The client's core Frame Acknowledge capability (MS-RDPRFX 2.2.1.3) is defined
@@ -7380,20 +7389,24 @@ impl CookieProbe {
                 height: 2048,
             }))
             .expect("resize the server display");
-        loop {
-            let (action, frame) = self.framed.read_pdu().await.expect("read PDU");
-            let outputs = self
-                .stage
-                .process(&mut self.image, action, &frame, None)
-                .expect("stage process");
-            if outputs
-                .iter()
-                .any(|output| matches!(output, ActiveStageOutput::DeactivateAll))
-            {
-                run_reactivation(&mut self.stage, &self.activation_factory, &mut self.framed).await;
-                return;
+        tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, async {
+            loop {
+                let (action, frame) = self.framed.read_pdu().await.expect("read PDU");
+                let outputs = self
+                    .stage
+                    .process(&mut self.image, action, &frame, None)
+                    .expect("stage process");
+                if outputs
+                    .iter()
+                    .any(|output| matches!(output, ActiveStageOutput::DeactivateAll))
+                {
+                    run_reactivation(&mut self.stage, &self.activation_factory, &mut self.framed).await;
+                    return;
+                }
             }
-        }
+        })
+        .await
+        .expect("the server ran a Deactivation-Reactivation Sequence");
     }
 
     /// Whether the server accepts the cookie this client presented.
@@ -7410,9 +7423,15 @@ impl CookieProbe {
                 self.framed.write_all(&frame).await.expect("write frame");
             }
         }
-        while let Ok(pdu) = self.framed.read_pdu().await {
-            debug!(?pdu);
-        }
+        // Reads until the server closes the connection. The limit ends the reading and does not fail the test: it
+        // keeps a connection whose server end is gone from holding the test, and a test that paused time may see the
+        // clock jump to it.
+        let drain = async {
+            while let Ok(pdu) = self.framed.read_pdu().await {
+                debug!(?pdu);
+            }
+        };
+        let _ = tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, drain).await;
     }
 }
 
@@ -8100,6 +8119,22 @@ where
     Box::pin(client.finalize(wrap)).await
 }
 
+/// How long a test client waits for the server through each part of its handshake: the X.224 negotiation and the
+/// TLS upgrade, then the rest of the connection sequence.
+///
+/// A connection whose server side is gone without the client hearing of it would otherwise leave the client waiting
+/// forever. On Windows that happens on loopback under heavy connection churn: the server's end of a new connection is
+/// reset, or its packets are dropped, while the client's end stays open. Each part takes milliseconds when the server
+/// answers.
+const CLIENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a whole client and server session of a test may take, handshake included, before the test fails instead of
+/// waiting on.
+///
+/// It leaves room for both parts of the client's handshake to reach [`CLIENT_HANDSHAKE_TIMEOUT`], so a stalled
+/// handshake fails with its own message.
+const SESSION_TIMEOUT: Duration = Duration::from_secs(90);
+
 /// A client that has done X.224 and the TLS upgrade, and not yet the rest of
 /// the connection sequence.
 struct UpgradedClient {
@@ -8273,17 +8308,22 @@ impl UpgradedClient {
         let client_addr = tcp_stream.local_addr().expect("local_addr");
         let mut framed = ironrdp_tokio::TokioFramed::new(tcp_stream);
         let mut connector = make_connector(client_addr);
-        let should_upgrade = ironrdp_async::connect_begin(&mut framed, &mut connector)
+        let (should_upgrade, stream, tls_cert) = tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, async {
+            let should_upgrade = ironrdp_async::connect_begin(&mut framed, &mut connector)
+                .await
+                .expect("begin connection");
+            let initial_stream = framed.into_inner_no_leftover();
+            let (stream, tls_cert) = ironrdp_tls::upgrade_with_certificate_validation(
+                initial_stream,
+                "localhost",
+                ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate,
+            )
             .await
-            .expect("begin connection");
-        let initial_stream = framed.into_inner_no_leftover();
-        let (stream, tls_cert) = ironrdp_tls::upgrade_with_certificate_validation(
-            initial_stream,
-            "localhost",
-            ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate,
-        )
+            .expect("TLS upgrade");
+            (should_upgrade, stream, tls_cert)
+        })
         .await
-        .expect("TLS upgrade");
+        .expect("the server neither took the client through the TLS upgrade nor closed the connection");
         let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
         let server_public_key = ironrdp_tls::extract_tls_server_public_key(&tls_cert)
             .expect("extract server public key")
@@ -8316,17 +8356,20 @@ impl UpgradedClient {
         S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
     {
         let mut upgraded_framed = ironrdp_tokio::TokioFramed::new(wrap(self.stream));
-        let connection_result = ironrdp_async::connect_finalize(
+        let mut network_client = ironrdp_tokio::reqwest::ReqwestNetworkClient::new();
+        let finalize = Box::pin(ironrdp_async::connect_finalize(
             self.upgraded,
             self.connector,
             &mut upgraded_framed,
-            &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
+            &mut network_client,
             "localhost".into(),
             self.server_public_key,
             None,
-        )
-        .await
-        .and_then(connector::ConnectionOutcome::into_connected)?;
+        ));
+        let connection_result = tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, finalize)
+            .await
+            .expect("the server neither finished the connection sequence nor closed the connection")
+            .and_then(connector::ConnectionOutcome::into_connected)?;
         Ok((upgraded_framed, connection_result))
     }
 }
