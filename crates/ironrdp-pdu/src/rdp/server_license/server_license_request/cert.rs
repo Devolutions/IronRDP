@@ -166,6 +166,9 @@ impl<'de> Decode<'de> for ProprietaryCertificate {
             return Err(invalid_field_err!("blobType", "invalid blob type", in: src));
         }
         let public_key = RsaPublicKey::decode(src)?;
+        if key_blob_header.length != public_key.size() {
+            return Err(invalid_field_err!("wPublicKeyBlobLen", "inconsistent RSA public key blob length", in: src));
+        }
 
         let sig_blob_header = BlobHeader::decode(src)?;
         if sig_blob_header.blob_type != BlobType::RSA_SIGNATURE {
@@ -231,7 +234,7 @@ impl<'de> Decode<'de> for RsaPublicKey {
         let keylen = cast_length!("keyLen", src.read_u32(), in: src)?;
 
         let bitlen: usize = cast_length!("bitlen", src.read_u32(), in: src)?;
-        if keylen != (bitlen / 8) + 8 {
+        if !bitlen.is_multiple_of(8) || keylen != (bitlen / 8) + 8 {
             return Err(invalid_field_err!("bitlen", "invalid RSA public key length", in: src));
         }
 

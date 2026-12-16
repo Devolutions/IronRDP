@@ -1,12 +1,20 @@
-//! Tests for `encode_fastpath_input`, the stage-free encoder behind `ActiveStage::process_fastpath_input`.
+//! Fast-path input encoding and Standard RDP Security framing.
 
-use ironrdp_core::{Decode as _, ReadCursor};
+use std::borrow::Cow;
+
+use ironrdp_core::{Decode as _, ReadCursor, decode, decode_cursor, encode_vec};
 use ironrdp_graphics::image_processing::PixelFormat;
+use ironrdp_pdu::Action;
+use ironrdp_pdu::gcc::{EncryptionLevel, EncryptionMethod};
 use ironrdp_pdu::input::MousePdu;
 use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent, KeyboardFlags};
 use ironrdp_pdu::input::mouse::PointerFlags;
+use ironrdp_pdu::mcs::{SendDataIndication, SendDataRequest};
+use ironrdp_pdu::rdp::server_redirection::StandardSecurityServerRedirection;
+use ironrdp_pdu::x224::X224;
+use ironrdp_rdpsec::{SecurityError, SharedSecurity};
 use ironrdp_session::image::DecodedImage;
-use ironrdp_session::{ActiveStageBuilder, ActiveStageOutput, encode_fastpath_input};
+use ironrdp_session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput, encode_fastpath_input};
 use ironrdp_svc::StaticChannelSet;
 
 fn mouse_move(x: u16, y: u16) -> FastPathInputEvent {
@@ -65,11 +73,8 @@ fn a_large_batch_splits_at_the_event_limit() {
     );
 }
 
-/// `ActiveStage::process_fastpath_input` sends exactly these frames, so a client that moves
-/// input off the stage changes nothing on the wire.
-#[test]
-fn active_stage_sends_the_same_frames() {
-    let mut stage = ActiveStageBuilder {
+fn stage(rdp_security: Option<SharedSecurity>) -> ActiveStage {
+    ActiveStageBuilder {
         static_channels: StaticChannelSet::new(),
         user_channel_id: 1001,
         io_channel_id: 1003,
@@ -78,9 +83,144 @@ fn active_stage_sends_the_same_frames() {
         compression_type: None,
         enable_server_pointer: true,
         pointer_software_rendering: false,
-        security: None,
+        rdp_security,
     }
-    .build();
+    .build()
+}
+
+fn security() -> SharedSecurity {
+    SharedSecurity::new(
+        &[0x11; 32],
+        &[0x22; 32],
+        EncryptionMethod::BIT_128,
+        EncryptionLevel::High,
+    )
+    .unwrap()
+}
+
+fn redirect_frame(flags: u8) -> Vec<u8> {
+    encode_vec(&X224(SendDataIndication {
+        initiator_id: 1002,
+        channel_id: 1003,
+        user_data: Cow::Borrowed(&[
+            0, flags, 0, 0, 0x68, 0xf5, 0xba, 0x34, 0x08, 0xe1, 0xf6, 0x0a, 0x96, 0x4b, 0xb8, 0xb2, 0x87, 0xf1, 0x73,
+            0xaf, 0xd1, 0xe1, 0x2a, 0x88,
+        ]),
+    }))
+    .unwrap()
+}
+
+// oracle: spec MS-RDPBCGR §4.18 and §5.3.6.1.1
+// oracle: reference Python hashlib and independent RC4 with consecutive server packet counts 0 and 1.
+#[test]
+fn redirection_without_sec_encrypt_and_fast_path_share_the_receive_stream() {
+    let frame = redirect_frame(0x0c); // SEC_REDIRECTION_PKT | SEC_SECURE_CHECKSUM
+    let security = security();
+    let plain = security.decrypt_frame(Action::X224, &frame, None, None).unwrap();
+    let X224(data) = decode::<X224<SendDataIndication<'_>>>(&plain).unwrap();
+    assert_eq!(&data.user_data[..4], &[0, 4, 0, 0]);
+    let redirect = decode::<StandardSecurityServerRedirection>(&data.user_data).unwrap();
+    assert_eq!(redirect.redirection.session_id, 42);
+
+    let update = [
+        0xc0, 13, 0x7e, 0x31, 0x90, 0x73, 0xf4, 0x32, 0x38, 0x2d, 0xfd, 0xba, 0x31,
+    ];
+    let plain = security.decrypt_frame(Action::FastPath, &update, None, None).unwrap();
+    assert_eq!(plain.as_ref(), &[0, 5, 3, 0, 0]);
+}
+
+// oracle: spec MS-RDPBCGR §5.3.6.1 and §5.3.6.1.1
+#[test]
+fn changing_only_the_checksum_flag_invalidates_the_shared_stream() {
+    let frame = redirect_frame(0x04); // SEC_REDIRECTION_PKT without SEC_SECURE_CHECKSUM
+    let security = security();
+    let other = security.clone();
+    assert_eq!(
+        security.decrypt_frame(Action::X224, &frame, None, None),
+        Err(SecurityError::InvalidMac)
+    );
+    assert_eq!(other.encrypt_frame(&[4, 3, 0], None), Err(SecurityError::InvalidState));
+}
+
+// oracle: spec MS-RDPBCGR §2.2.8.1.2
+#[test]
+fn extended_input_count_can_push_the_frame_past_the_short_length_limit() {
+    let mut events = vec![mouse_move(10, 20); 17];
+    events.extend([FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::empty(), 65); 2]);
+    let frames = encode_fastpath_input(&events).unwrap();
+    // 125 event bytes, one count, one header byte and two length bytes.
+    assert_eq!(&frames[0][..4], &[0, 0x80, 129, 19]);
+    let protected = security().encrypt_frame(&frames[0], None).unwrap();
+    assert_eq!(&protected[..3], &[0x80, 0x80, 137]);
+}
+
+// oracle: spec MS-RDPBCGR §2.2.8.1.2 and §5.3.6.1
+// oracle: reference Python hashlib and independent RC4, signing the count only when extended.
+#[test]
+fn encrypted_fast_path_input_places_the_extended_count_after_the_signature() {
+    for (count, prefix) in [
+        (15, [0xbc, 115, 0xb4, 0x9b, 0xda, 0xde, 0x76, 0x9f, 0xbf, 0x4d, 0x07]),
+        (16, [0x80, 123, 0xd3, 0xe4, 0x35, 0x15, 0xd7, 0x2e, 0xaa, 0x83, 0x37]),
+    ] {
+        let mut image = DecodedImage::new(PixelFormat::RgbA32, 32, 32);
+        let outputs = stage(Some(security()))
+            .process_fastpath_input(&mut image, &vec![mouse_move(10, 20); count])
+            .unwrap();
+        let [ActiveStageOutput::ResponseFrame(frame)] = outputs.as_slice() else {
+            panic!("expected one fast-path input frame");
+        };
+        assert_eq!(frame.len(), usize::from(prefix[1]));
+        assert_eq!(&frame[..prefix.len()], &prefix);
+    }
+}
+
+// oracle: spec MS-RDPBCGR §5.3.8
+#[test]
+fn standard_security_protects_redraw_and_shutdown() {
+    let stage = stage(Some(security()));
+    let mut frames = stage.request_full_redraw(800, 600, true, false).unwrap();
+    frames.extend(stage.request_full_redraw(800, 600, false, true).unwrap());
+    let shutdown = stage.graceful_shutdown().unwrap();
+    let [ActiveStageOutput::ResponseFrame(frame)] = shutdown.as_slice() else {
+        panic!("expected the shutdown request");
+    };
+    assert_eq!(frames.len(), 3);
+    for frame in frames.iter().chain([frame]) {
+        let X224(request) = decode::<X224<SendDataRequest<'_>>>(frame).unwrap();
+        assert_eq!(&request.user_data[..4], &[0x08, 0, 0, 0]);
+    }
+}
+
+// oracle: spec MS-RDPBCGR §2.2.14.4 and §5.3.8
+#[test]
+fn each_channel_chunk_gets_one_header_and_the_message_channel_keeps_its_type() {
+    let mut batch = Vec::new();
+    for (channel_id, payload) in [(1004, &[1; 8][..]), (1004, &[2; 8]), (1005, &[0, 0x20, 0, 0, 3, 4])] {
+        batch.extend(
+            encode_vec(&X224(SendDataRequest {
+                initiator_id: 1002,
+                channel_id,
+                user_data: Cow::Borrowed(payload),
+            }))
+            .unwrap(),
+        );
+    }
+    let protected = security().encrypt_frame(&batch, Some(1005)).unwrap();
+    let mut src = ReadCursor::new(&protected);
+    for (channel, flags, length) in [(1004, 0, 20), (1004, 0, 20), (1005, 0x20, 14)] {
+        let X224(request) = decode_cursor::<X224<SendDataRequest<'_>>>(&mut src).unwrap();
+        assert_eq!(request.channel_id, channel);
+        assert_eq!(&request.user_data[..4], &[8, flags, 0, 0]);
+        assert_eq!(request.user_data.len(), length);
+    }
+    assert!(src.is_empty());
+}
+
+/// `ActiveStage::process_fastpath_input` sends exactly these frames, so a client that moves
+/// input off the stage changes nothing on the wire.
+#[test]
+fn active_stage_sends_the_same_frames() {
+    let mut stage = stage(None);
     let mut image = DecodedImage::new(PixelFormat::RgbA32, 8, 8);
     let events = [mouse_move(1, 1), mouse_move(5, 5)];
 

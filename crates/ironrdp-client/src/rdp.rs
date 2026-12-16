@@ -5928,7 +5928,7 @@ async fn active_session(
         compression_type: connection_result.compression_type,
         enable_server_pointer: connection_result.enable_server_pointer,
         pointer_software_rendering: connection_result.pointer_software_rendering,
-        security: connection_result.security,
+        rdp_security: connection_result.rdp_security,
     }
     .build();
     #[cfg(feature = "udp")]
@@ -9740,7 +9740,7 @@ mod tests {
             compression_type: None,
             enable_server_pointer: false,
             pointer_software_rendering: false,
-            security: None,
+            rdp_security: None,
         }
         .build();
 
@@ -9779,7 +9779,7 @@ mod tests {
             compression_type: None,
             enable_server_pointer: false,
             pointer_software_rendering: false,
-            security: None,
+            rdp_security: None,
         }
         .build();
 
@@ -9810,7 +9810,7 @@ mod tests {
             compression_type: None,
             enable_server_pointer: false,
             pointer_software_rendering: false,
-            security: None,
+            rdp_security: None,
         }
         .build();
         let mut pending = BTreeMap::new();
@@ -9846,7 +9846,7 @@ mod tests {
             compression_type: None,
             enable_server_pointer: false,
             pointer_software_rendering: false,
-            security: None,
+            rdp_security: None,
         }
         .build();
 

@@ -1023,10 +1023,13 @@ dependencies = [
 name = "ironrdp-rdpsec"
 version = "0.1.0"
 dependencies = [
- "digest 0.10.7",
+ "ironrdp-core",
+ "ironrdp-pdu",
  "md-5",
  "num-bigint",
- "sha1 0.10.7",
+ "rc4",
+ "sha1 0.11.0",
+ "subtle",
 ]
 
 [[package]]

@@ -38,6 +38,7 @@ use ironrdp_pdu::rdp::capability_sets::{self, BitmapCodecs};
 use ironrdp_pdu::rdp::client_info::{self, DynamicTimeZone, PerformanceFlags, TimezoneInfo};
 use ironrdp_pdu::x224::X224;
 use ironrdp_pdu::{PduHint, gcc, x224};
+pub use ironrdp_rdpsec::SharedSecurity;
 pub use sspi;
 use zeroize::Zeroize as _;
 

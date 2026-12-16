@@ -189,7 +189,7 @@ async fn callback_receives_initial_changed_and_reactivated_layouts() {
             input_flags: InputFlags::empty(),
             enable_server_pointer: false,
             pointer_software_rendering: false,
-            security: None,
+            rdp_security: None,
             refresh_rect_support: false,
             suppress_output_support: false,
             window_support_level: None,

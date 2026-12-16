@@ -1419,7 +1419,7 @@ impl iron_remote_desktop::Session for Session {
             compression_type: connection_result.compression_type,
             enable_server_pointer: connection_result.enable_server_pointer,
             pointer_software_rendering: connection_result.pointer_software_rendering,
-            security: connection_result.security,
+            rdp_security: connection_result.rdp_security,
         }
         .build();
         // As after a reactivation: without it the session drops the windowing orders of a RemoteApp session.

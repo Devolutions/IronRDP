@@ -3975,10 +3975,13 @@ dependencies = [
 name = "ironrdp-rdpsec"
 version = "0.1.0"
 dependencies = [
- "digest 0.10.7",
+ "ironrdp-core 0.3.1",
+ "ironrdp-pdu",
  "md-5 0.10.6",
  "num-bigint",
- "sha1 0.10.7",
+ "rc4",
+ "sha1 0.11.0",
+ "subtle",
 ]
 
 [[package]]
@@ -4313,6 +4316,7 @@ dependencies = [
  "ironrdp-rdpfile",
  "ironrdp-rdpnano",
  "ironrdp-rdpnano-tokio",
+ "ironrdp-rdpsec",
  "ironrdp-rdpsnd",
  "ironrdp-rdptwain",
  "ironrdp-rdsext",

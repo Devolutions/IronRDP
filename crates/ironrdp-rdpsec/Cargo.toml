@@ -1,12 +1,24 @@
 [package]
 name = "ironrdp-rdpsec"
 version = "0.1.0"
-edition = "2021"
-license = "MIT OR Apache-2.0"
+edition.workspace = true
+rust-version = "1.94"
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Standard RDP Security (PROTOCOL_RDP) crypto engine: key schedule, MAC, RC4 stream"
 
 [dependencies]
 num-bigint = "0.4"
 md-5 = "0.10"
-sha1 = "0.10"
-digest = "0.10"
+rc4 = "0.2"
+sha1 = "0.11"
+subtle = { version = "2", default-features = false }
+ironrdp-core = { version = "0.3.1", path = "../ironrdp-core" }
+ironrdp-pdu = { version = "0.11.1", path = "../ironrdp-pdu", features = ["std"] } # public
+
+[lints]
+workspace = true

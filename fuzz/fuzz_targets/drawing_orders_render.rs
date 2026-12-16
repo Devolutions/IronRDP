@@ -29,7 +29,7 @@ fuzz_target!(|data: &[u8]| {
         compression_type: None,
         enable_server_pointer: false,
         pointer_software_rendering: false,
-        security: None,
+        rdp_security: None,
     }
     .build();
     stage.set_drawing_orders(Some(DrawingOrdersConfig { color_depth }));

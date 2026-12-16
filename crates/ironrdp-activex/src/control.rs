@@ -29163,7 +29163,7 @@ try {
             compression_type: None,
             enable_server_pointer: true,
             pointer_software_rendering: config.connector().pointer_software_rendering,
-            security: None,
+            rdp_security: None,
         }
         .build();
         let local_movement = FastPathInputEvent::MouseEvent(MousePdu {

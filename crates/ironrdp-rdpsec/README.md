@@ -1,0 +1,11 @@
+# IronRDP Standard RDP Security
+
+`ironrdp-rdpsec` protects legacy RDP client traffic with 40-, 56- or 128-bit RC4 as specified in [MS-RDPBCGR] section 5.3.
+Prefer TLS or CredSSP: Standard RDP Security does not authenticate the server and can negotiate no encryption.
+The encrypted path accepts proprietary RSA certificates, not X.509 chains or FIPS encryption.
+
+Pass `ConnectionResult::rdp_security` to `ActiveStageBuilder::rdp_security` and use the connection's activation factory for reactivation.
+Cloning `SharedSecurity` shares the same packet counters and cipher streams.
+Send protected frames exactly once in the order they were encoded, and close the connection on authentication failure.
+
+[MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/

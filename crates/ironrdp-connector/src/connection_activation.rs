@@ -1,10 +1,12 @@
 use core::mem;
 
-use ironrdp_pdu::rdp;
+use ironrdp_core::WriteBuf;
 use ironrdp_pdu::rdp::capability_sets::{
-    BitmapCodecs, CapabilitySet, InputFlags, Rail, RailSupportLevel, WindowList, WindowSupportLevel,
+    BitmapCodecs, CapabilitySet, GeneralExtraFlags, InputFlags, Rail, RailSupportLevel, WindowList, WindowSupportLevel,
 };
 use ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu;
+use ironrdp_pdu::{Action, rdp};
+use ironrdp_rdpsec::SharedSecurity;
 use tracing::{debug, info, warn};
 
 use crate::{
@@ -36,6 +38,8 @@ const MAX_DESKTOP_DIM: u16 = 32766;
 #[derive(Debug, Clone)]
 pub struct ConnectionActivationSequence {
     state: ConnectionActivationState,
+    rdp_security: Option<SharedSecurity>,
+    salted_checksum: bool,
     monitor_layout: Option<rdp::finalization_messages::MonitorLayoutPdu>,
     config: Config,
     // The MCS channel IDs are invariant for the whole life of the sequence: they are negotiated
@@ -45,6 +49,109 @@ pub struct ConnectionActivationSequence {
     user_channel_id: u16,
 }
 
+/// Factory producing fresh [`ConnectionActivationSequence`] instances.
+///
+/// The [`Config`] and MCS channel IDs required to build a connection activation sequence are
+/// invariant for the whole lifetime of the connection: they are negotiated once and never change,
+/// even across a [Deactivation-Reactivation Sequence]. This factory captures them so that a fresh,
+/// correctly-initialized sequence can be produced each time one is needed, driven until it is
+/// finalized, then dropped.
+///
+/// [Deactivation-Reactivation Sequence]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/dfc234ce-481a-4674-9a5d-2a7bafb14432
+#[derive(Debug, Clone)]
+pub struct ConnectionActivationFactory {
+    config: Config,
+    rdp_security: Option<SharedSecurity>,
+    io_channel_id: u16,
+    user_channel_id: u16,
+    multitransport_soft_sync: bool,
+}
+
+impl ConnectionActivationFactory {
+    pub fn new(config: Config, io_channel_id: u16, user_channel_id: u16) -> Self {
+        Self {
+            config,
+            io_channel_id,
+            user_channel_id,
+            multitransport_soft_sync: false,
+            rdp_security: None,
+        }
+    }
+
+    pub(crate) fn with_rdp_security(mut self, security: Option<SharedSecurity>) -> Self {
+        self.rdp_security = security;
+        self
+    }
+
+    pub(crate) fn with_multitransport_soft_sync(mut self, multitransport_soft_sync: bool) -> Self {
+        self.multitransport_soft_sync = multitransport_soft_sync;
+        self
+    }
+
+    pub(crate) fn multitransport_soft_sync(&self) -> bool {
+        self.multitransport_soft_sync
+    }
+
+    pub fn io_channel_id(&self) -> u16 {
+        self.io_channel_id
+    }
+
+    pub fn user_channel_id(&self) -> u16 {
+        self.user_channel_id
+    }
+
+    /// Produces a fresh [`ConnectionActivationSequence`] in the initial `CapabilitiesExchange` state.
+    #[must_use]
+    pub fn create(&self) -> ConnectionActivationSequence {
+        ConnectionActivationSequence::new(self.config.clone(), self.io_channel_id, self.user_channel_id)
+            .with_rdp_security(self.rdp_security.clone())
+    }
+}
+
+impl Sequence for ConnectionActivationSequence {
+    fn next_pdu_hint(&self) -> Option<&dyn ironrdp_pdu::PduHint> {
+        let hint: Option<&dyn ironrdp_pdu::PduHint> = match &self.state {
+            ConnectionActivationState::Consumed => None,
+            ConnectionActivationState::Finalized { .. } | ConnectionActivationState::Redirected { .. } => None,
+            ConnectionActivationState::CapabilitiesExchange => Some(&ironrdp_pdu::X224_HINT),
+            ConnectionActivationState::ConnectionFinalization {
+                connection_finalization,
+                ..
+            } => connection_finalization.next_pdu_hint(),
+        };
+        // Skipping a fast-path packet without decrypting it would desynchronize the RC4 stream.
+        if self.rdp_security.is_some() && hint.is_some() {
+            Some(&ironrdp_pdu::RDP_HINT)
+        } else {
+            hint
+        }
+    }
+
+    fn state(&self) -> &dyn State {
+        &self.state
+    }
+
+    fn step(
+        &mut self,
+        input: &[u8],
+        received_at: Option<MonotonicInstant>,
+        output: &mut WriteBuf,
+    ) -> ConnectorResult<Written> {
+        // Reactivation runs without the connector's inbound frame dispatcher.
+        if let (Some(security), Some(&first)) = (&self.rdp_security, input.first()) {
+            let action = Action::from_fp_output_header(first).map_err(|_| general_err!("invalid RDP frame type"))?;
+            let plain = security
+                .decrypt_frame(action, input, None, None)
+                .map_err(|e| ConnectorError::custom("decrypt activation frame", e))?;
+            if action == Action::FastPath {
+                return Ok(Written::Nothing);
+            }
+            return self.step_decrypted(&plain, received_at, output);
+        }
+        self.step_decrypted(input, received_at, output)
+    }
+}
+
 impl ConnectionActivationSequence {
     pub fn new(config: Config, io_channel_id: u16, user_channel_id: u16) -> Self {
         // TODO/FIXME: Investigate whether we really need to carry around the whole `Config` struct.
@@ -52,6 +159,8 @@ impl ConnectionActivationSequence {
         //   I doubt this type really needs every field there.
         Self {
             state: ConnectionActivationState::CapabilitiesExchange,
+            rdp_security: None,
+            salted_checksum: false,
             monitor_layout: None,
             config,
             io_channel_id,
@@ -76,81 +185,45 @@ impl ConnectionActivationSequence {
     pub fn monitor_layout(&self) -> Option<rdp::finalization_messages::MonitorLayoutPdu> {
         self.monitor_layout.clone()
     }
-}
 
-/// Factory producing fresh [`ConnectionActivationSequence`] instances.
-///
-/// The [`Config`] and MCS channel IDs required to build a connection activation sequence are
-/// invariant for the whole lifetime of the connection: they are negotiated once and never change,
-/// even across a [Deactivation-Reactivation Sequence]. This factory captures them so that a fresh,
-/// correctly-initialized sequence can be produced each time one is needed, driven until it is
-/// finalized, then dropped.
-///
-/// [Deactivation-Reactivation Sequence]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/dfc234ce-481a-4674-9a5d-2a7bafb14432
-#[derive(Debug, Clone)]
-pub struct ConnectionActivationFactory {
-    config: Config,
-    io_channel_id: u16,
-    user_channel_id: u16,
-    multitransport_soft_sync: bool,
-}
-
-impl ConnectionActivationFactory {
-    pub fn new(config: Config, io_channel_id: u16, user_channel_id: u16) -> Self {
-        Self {
-            config,
-            io_channel_id,
-            user_channel_id,
-            multitransport_soft_sync: false,
-        }
-    }
-
-    pub(crate) fn with_multitransport_soft_sync(mut self, multitransport_soft_sync: bool) -> Self {
-        self.multitransport_soft_sync = multitransport_soft_sync;
+    pub(crate) fn with_rdp_security(mut self, security: Option<SharedSecurity>) -> Self {
+        self.rdp_security = security;
         self
     }
 
-    pub(crate) fn multitransport_soft_sync(&self) -> bool {
-        self.multitransport_soft_sync
-    }
-
-    pub fn io_channel_id(&self) -> u16 {
-        self.io_channel_id
-    }
-
-    pub fn user_channel_id(&self) -> u16 {
-        self.user_channel_id
-    }
-
-    /// Produces a fresh [`ConnectionActivationSequence`] in the initial `CapabilitiesExchange` state.
-    #[must_use]
-    pub fn create(&self) -> ConnectionActivationSequence {
-        ConnectionActivationSequence::new(self.config.clone(), self.io_channel_id, self.user_channel_id)
-    }
-}
-
-impl Sequence for ConnectionActivationSequence {
-    fn next_pdu_hint(&self) -> Option<&dyn ironrdp_pdu::PduHint> {
-        match &self.state {
-            ConnectionActivationState::Consumed => None,
-            ConnectionActivationState::Finalized { .. } | ConnectionActivationState::Redirected { .. } => None,
-            ConnectionActivationState::CapabilitiesExchange => Some(&ironrdp_pdu::X224_HINT),
-            ConnectionActivationState::ConnectionFinalization {
-                connection_finalization,
-                ..
-            } => connection_finalization.next_pdu_hint(),
-        }
-    }
-
-    fn state(&self) -> &dyn State {
-        &self.state
-    }
-
-    fn step(
+    pub(crate) fn step_decrypted(
         &mut self,
         input: &[u8],
         received_at: Option<MonotonicInstant>,
-        output: &mut ironrdp_core::WriteBuf,
+        output: &mut WriteBuf,
+    ) -> ConnectorResult<Written> {
+        let Some(security) = self.rdp_security.clone() else {
+            return self.step_plain(input, received_at, output);
+        };
+        let confirming = matches!(self.state, ConnectionActivationState::CapabilitiesExchange);
+        let mut scratch = WriteBuf::new();
+        let written = self.step_plain(input, received_at, &mut scratch)?;
+        if written.is_nothing() {
+            return Ok(written);
+        }
+        let frame = security
+            .encrypt_frame(scratch.filled(), None)
+            .map_err(|e| ConnectorError::custom("encrypt activation frame", e))?;
+        // Confirm Active completes the capability exchange; only subsequent packets use the new mode.
+        if confirming {
+            security
+                .set_salted_checksum(self.salted_checksum)
+                .map_err(|e| ConnectorError::custom("negotiate salted checksum", e))?;
+        }
+        output.write_slice(&frame);
+        Written::from_size(frame.len())
+    }
+
+    fn step_plain(
+        &mut self,
+        input: &[u8],
+        received_at: Option<MonotonicInstant>,
+        output: &mut WriteBuf,
     ) -> ConnectorResult<Written> {
         // The server may redirect the client instead of, or in the middle of, activating it
         // ([MS-RDPBCGR] 3.2.5.13.1).
@@ -278,7 +351,7 @@ impl Sequence for ConnectionActivationSequence {
                     &capability_sets,
                 );
 
-                let (refresh_rect_support, suppress_output_support) = capability_sets
+                let (refresh_rect_support, suppress_output_support, salted_checksum) = capability_sets
                     .iter()
                     .find_map(|capability_set| {
                         let CapabilitySet::General(general) = capability_set else {
@@ -287,9 +360,13 @@ impl Sequence for ConnectionActivationSequence {
                         if general.protocol_version != rdp::capability_sets::PROTOCOL_VER {
                             warn!(version = general.protocol_version, "Unexpected protocol version");
                         }
-                        Some((general.refresh_rect_support, general.suppress_output_support))
+                        Some((
+                            general.refresh_rect_support,
+                            general.suppress_output_support,
+                            general.extra_flags.contains(GeneralExtraFlags::ENC_SALTED_CHECKSUM),
+                        ))
                     })
-                    .unwrap_or((false, false));
+                    .unwrap_or_default();
 
                 // Keep the server's Input capability flags so the session layer can tell whether
                 // fast-path input was negotiated: per [MS-RDPBCGR] 2.2.8.1.2, the client MUST NOT
@@ -369,9 +446,15 @@ impl Sequence for ConnectionActivationSequence {
 
                 let share_id = share_control_ctx.share_id;
 
-                let client_confirm_active = rdp::headers::ShareControlPdu::ClientConfirmActive(
-                    create_client_confirm_active(&self.config, capability_sets, desktop_size, window_list)?,
-                );
+                self.salted_checksum = self.rdp_security.is_some() && salted_checksum;
+                let client_confirm_active =
+                    rdp::headers::ShareControlPdu::ClientConfirmActive(create_client_confirm_active(
+                        &self.config,
+                        capability_sets,
+                        desktop_size,
+                        window_list,
+                        self.salted_checksum,
+                    )?);
 
                 debug!(message = ?client_confirm_active, "Send");
 
@@ -642,11 +725,12 @@ fn create_client_confirm_active(
     mut server_capability_sets: Vec<CapabilitySet>,
     desktop_size: DesktopSize,
     window_list: Option<WindowList>,
+    salted_checksum: bool,
 ) -> ConnectorResult<rdp::capability_sets::ClientConfirmActive> {
     use ironrdp_pdu::rdp::capability_sets::{
-        Bitmap, BitmapDrawingFlags, ClientConfirmActive, CmdFlags, DemandActive, FrameAcknowledge, General,
-        GeneralExtraFlags, Input, LargePointer, LargePointerSupportFlags, MultifragmentUpdate, Pointer,
-        SERVER_CHANNEL_ID, Sound, SoundFlags, SurfaceCommands, VirtualChannel, VirtualChannelFlags,
+        Bitmap, BitmapDrawingFlags, ClientConfirmActive, CmdFlags, DemandActive, FrameAcknowledge, General, Input,
+        LargePointer, LargePointerSupportFlags, MultifragmentUpdate, Pointer, SERVER_CHANNEL_ID, Sound, SoundFlags,
+        SurfaceCommands, VirtualChannel, VirtualChannelFlags,
     };
 
     let remote_app_rail_capability = remote_app_rail_capability(
@@ -681,14 +765,15 @@ fn create_client_confirm_active(
     );
     let enable_surface_commands = bitmap_codecs.as_ref().is_some_and(|codecs| !codecs.0.is_empty());
 
+    // Windows Server 2012 completes logon but sends no graphics without LONG_CREDENTIALS_SUPPORTED.
+    let mut extra_flags = GeneralExtraFlags::FASTPATH_OUTPUT_SUPPORTED
+        | GeneralExtraFlags::NO_BITMAP_COMPRESSION_HDR
+        | GeneralExtraFlags::LONG_CREDENTIALS_SUPPORTED;
+    extra_flags.set(GeneralExtraFlags::ENC_SALTED_CHECKSUM, salted_checksum);
     server_capability_sets.extend_from_slice(&[
         CapabilitySet::General(General {
             major_platform_type: config.platform,
-            // Windows Server 2012 sends no graphics at all to a client that leaves LONG_CREDENTIALS_SUPPORTED
-            // unset, although the logon completes. The session decodes the long logon notification it selects.
-            extra_flags: GeneralExtraFlags::FASTPATH_OUTPUT_SUPPORTED
-                | GeneralExtraFlags::NO_BITMAP_COMPRESSION_HDR
-                | GeneralExtraFlags::LONG_CREDENTIALS_SUPPORTED,
+            extra_flags,
             ..Default::default()
         }),
         CapabilitySet::Bitmap(Bitmap {
@@ -1093,6 +1178,7 @@ mod tests {
                 height: 768,
             },
             None,
+            false,
         )
         .unwrap();
 
@@ -1126,6 +1212,7 @@ mod tests {
                     height: 768,
                 },
                 None,
+                false,
             )
             .unwrap();
 
@@ -1175,6 +1262,7 @@ mod tests {
                 height: 768,
             },
             None,
+            false,
         )
         .unwrap();
 

@@ -34,7 +34,7 @@ use ironrdp::session::{ActiveStageBuilder, ActiveStageOutput};
 use ironrdp_pdu::rdp::client_info::{CompressionType, PerformanceFlags, TimezoneInfo};
 use sspi::network_client::reqwest_network_client::ReqwestNetworkClient;
 use tokio_rustls::rustls;
-use tracing::{debug, info, trace, warn};
+use tracing::{debug, info, trace};
 
 const HELP: &str = "\
 USAGE:
@@ -405,37 +405,15 @@ impl io::Write for RdpStream {
 
 type AnyFramed = ironrdp_blocking::Framed<RdpStream>;
 
-/// Drives the connection sequence, retrying on failure: some servers
-/// intermittently reset new connections during the X.224 negotiation.
 fn connect(config: &RunConfig) -> anyhow::Result<(ConnectionResult, AnyFramed)> {
-    const MAX_ATTEMPTS: usize = 12;
-
     let compression_type = if config.compression_enabled {
         Some(compression_type_from_level(config.compression_level)?)
     } else {
         None
     };
 
-    let mut attempt = 1;
-    loop {
-        let connector_config = build_config(config, compression_type);
-        match connect_once(connector_config, &config.host, config.port) {
-            Err(error) if config.standard_rdp_security && attempt < MAX_ATTEMPTS => {
-                warn!(attempt, MAX_ATTEMPTS, error = %error.root_cause(), "Connection attempt failed");
-                attempt += 1;
-                std::thread::sleep(Duration::from_secs(1));
-            }
-            result => return result,
-        }
-    }
-}
-
-fn connect_once(
-    config: connector::Config,
-    server_name: &str,
-    port: u16,
-) -> anyhow::Result<(ConnectionResult, AnyFramed)> {
-    let server_addr = lookup_addr(server_name, port).context("lookup addr")?;
+    let server_name = config.host.as_str();
+    let server_addr = lookup_addr(server_name, config.port).context("lookup addr")?;
 
     info!(%server_addr, "Looked up server address");
 
@@ -450,17 +428,16 @@ fn connect_once(
 
     let mut framed = ironrdp_blocking::Framed::new(tcp_stream);
 
-    // Only the explicit standard-RDP-security opt-in skips the TLS upgrade;
-    // the connector refuses a server-selected protocol it did not offer.
-    let skip_tls = config.enable_standard_rdp_security && !config.enable_tls && !config.enable_credssp;
-
-    let mut connector = connector::ClientConnector::new(config, client_addr);
+    let mut connector = connector::ClientConnector::new(build_config(config, compression_type), client_addr);
 
     let should_upgrade = ironrdp_blocking::connect_begin(&mut framed, &mut connector).context("begin connection")?;
 
     let initial_stream = framed.into_inner_no_leftover();
 
-    let (stream, server_public_key) = if skip_tls {
+    let connector::ClientConnectorState::EnhancedSecurityUpgrade { selected_protocol } = &connector.state else {
+        anyhow::bail!("expected security upgrade after negotiation");
+    };
+    let (stream, server_public_key) = if selected_protocol.is_standard_rdp_security() {
         debug!("Standard RDP security: skipping TLS upgrade");
         (RdpStream::Plain(DeadlineTcpStream::new(initial_stream)), Vec::new())
     } else {
@@ -510,7 +487,7 @@ fn active_stage(
         compression_type: connection_result.compression_type,
         enable_server_pointer: connection_result.enable_server_pointer,
         pointer_software_rendering: connection_result.pointer_software_rendering,
-        security: connection_result.security,
+        rdp_security: connection_result.rdp_security,
     }
     .build();
     capture_frames(

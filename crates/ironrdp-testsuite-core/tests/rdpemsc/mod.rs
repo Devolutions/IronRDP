@@ -100,7 +100,7 @@ fn active_stage() -> ActiveStage {
         compression_type: None,
         enable_server_pointer: true,
         pointer_software_rendering: false,
-        security: None,
+        rdp_security: None,
     }
     .build()
 }

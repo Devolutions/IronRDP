@@ -1,24 +1,20 @@
 use core::fmt::Debug;
 use core::panic::RefUnwindSafe;
 use core::{fmt, mem};
-use std::borrow::Cow;
 use std::str;
 use std::sync::Arc;
 
-use ironrdp_core::{Encode, WriteBuf, encode_buf, encode_vec};
-use ironrdp_pdu::PduHint;
-use ironrdp_pdu::mcs;
-use ironrdp_pdu::rdp::headers::BASIC_SECURITY_HEADER_SIZE;
+use ironrdp_core::WriteBuf;
+use ironrdp_pdu::rdp::headers::BasicSecurityHeaderFlags;
 use ironrdp_pdu::rdp::server_license::{self, LicenseInformation, LicensePdu, ServerLicenseError};
-use ironrdp_pdu::x224::X224;
-use ironrdp_rdpsec::{SEC_LICENSE_ENCRYPT_CS, SEC_LICENSE_PKT, SharedSecurity};
+use ironrdp_pdu::{PduHint, mcs};
+use ironrdp_rdpsec::SharedSecurity;
 use rand::RngCore as _;
 use tracing::{debug, error, info, trace};
 
 use super::{ConnectorError, ConnectorErrorExt as _, custom_err, general_err};
-use crate::{
-    ConnectorResult, ConnectorResultExt as _, MonotonicInstant, Sequence, State, Written, encode_send_data_request,
-};
+use crate::connection::encode_with_security_header;
+use crate::{ConnectorResult, ConnectorResultExt as _, MonotonicInstant, Sequence, State, Written};
 
 #[derive(Default, Debug)]
 #[non_exhaustive]
@@ -70,9 +66,8 @@ pub struct LicenseExchangeSequence {
     pub hardware_id: [u32; 4],
     pub license_cache: Arc<dyn LicenseCache>,
     pub rng: Arc<dyn LicenseRng>,
-    /// Standard RDP Security cryptor, carried over from the connector when the
-    /// GCC exchange selected the standard path. `None` otherwise.
-    pub security: Option<SharedSecurity>,
+    /// Shared RC4 state for servers that accept encrypted licensing responses.
+    pub rdp_security: Option<SharedSecurity>,
 }
 
 // Use RefUnwindSafe so that types that embed LicenseCache remain UnwindSafe
@@ -147,42 +142,18 @@ impl LicenseExchangeSequence {
             hardware_id,
             license_cache,
             rng: Arc::new(DefaultLicenseRng),
-            security: None,
+            rdp_security: None,
         }
     }
 
-    /// Send a license PDU, applying the Standard RDP Security envelope when
-    /// the cryptor is armed. License PDUs embed their own 4-byte security
-    /// header; on the encrypted wire it dissolves into the envelope (type
-    /// bits in `SEC_LICENSE_PKT | SEC_LICENSE_ENCRYPT_CS`) while the
-    /// plaintext path keeps the full PDU shape. Licensing traffic rides the
-    /// I/O channel and always carries the plain MAC.
-    fn send_license_pdu<T: Encode>(
-        &mut self,
-        initiator_id: u16,
-        channel_id: u16,
-        msg: &T,
-        output: &mut WriteBuf,
-    ) -> ConnectorResult<usize> {
-        let Some(security) = &self.security else {
-            return encode_send_data_request(initiator_id, channel_id, msg, output);
-        };
-
-        let encoded = encode_vec(msg).map_err(ConnectorError::encode)?;
-        let body = encoded
-            .get(BASIC_SECURITY_HEADER_SIZE..)
-            .ok_or_else(|| general_err!("license PDU too short to carry a BASIC_SECURITY_HEADER"))?;
-        let envelope = security
-            .lock()
-            .unwrap()
-            .encrypt_envelope(SEC_LICENSE_PKT | SEC_LICENSE_ENCRYPT_CS, body, false);
-
-        let pdu = mcs::SendDataRequest {
-            initiator_id,
-            channel_id,
-            user_data: Cow::Owned(envelope),
-        };
-        encode_buf(&X224(pdu), output).map_err(ConnectorError::encode)
+    fn response_security(&self, header: &server_license::LicenseHeader) -> Option<&SharedSecurity> {
+        // Servers advertise their ability to decrypt licensing responses on each licensing PDU.
+        self.rdp_security.as_ref().filter(|_| {
+            header
+                .security_header
+                .flags
+                .contains(BasicSecurityHeaderFlags::LICENSE_ENCRYPT_CS)
+        })
     }
 }
 
@@ -259,7 +230,8 @@ impl Sequence for LicenseExchangeSequence {
                                     debug!(message = ?client_license_info, "Send");
 
                                     let pdu: LicensePdu = client_license_info.into();
-                                    let written = self.send_license_pdu(
+                                    let written = encode_with_security_header(
+                                        self.response_security(&license_request.license_header),
                                         send_data_indication_ctx.initiator_id,
                                         send_data_indication_ctx.channel_id,
                                         &pdu,
@@ -291,7 +263,8 @@ impl Sequence for LicenseExchangeSequence {
                                     debug!(message = ?new_license_request, "Send");
 
                                     let pdu: LicensePdu = new_license_request.into();
-                                    let written = self.send_license_pdu(
+                                    let written = encode_with_security_header(
+                                        self.response_security(&license_request.license_header),
                                         send_data_indication_ctx.initiator_id,
                                         send_data_indication_ctx.channel_id,
                                         &pdu,
@@ -373,7 +346,8 @@ impl Sequence for LicenseExchangeSequence {
                         debug!(message = ?challenge_response, "Send");
 
                         let pdu: LicensePdu = challenge_response.into();
-                        let written = self.send_license_pdu(
+                        let written = encode_with_security_header(
+                            self.response_security(&challenge.license_header),
                             send_data_indication_ctx.initiator_id,
                             send_data_indication_ctx.channel_id,
                             &pdu,
