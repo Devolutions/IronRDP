@@ -232,7 +232,7 @@ impl LicenseCache for RecordingCache {
     }
 }
 
-// oracle: input the cache lookup must preserve the server's exact UTF-16 code units
+// oracle: spec MS-RDPELE §2.2.2.1.1 and §2.2.2.6.1
 #[test]
 fn license_cache_lookup_preserves_product_code_units() {
     let cache = Arc::new(RecordingCache::default());

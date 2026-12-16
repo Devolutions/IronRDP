@@ -166,8 +166,8 @@ proptest! {
     }
 }
 
-// The company has an embedded NUL and a lone high surrogate and the product ID has a lone low surrogate.
-const UNPAIRED_FIELDS: &[u8] = b"\x0a\0\0\0A\0\0\0\0\xd8B\0\0\0\x04\0\0\0\0\xdc\0\0";
+// The company has an embedded NUL and a lone high surrogate and the product ID ends in a low surrogate and a content NUL.
+const UNPAIRED_FIELDS: &[u8] = b"\x0a\0\0\0A\0\0\0\0\xd8B\0\0\0\x06\0\0\0\0\xdc\0\0\0\0";
 
 // oracle: property round-trip
 #[test]
