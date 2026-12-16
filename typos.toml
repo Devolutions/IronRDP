@@ -33,6 +33,9 @@ INITITATE = "INITITATE"
 Transfering = "Transfering"
 # Microsoft's spelling in the session host symbol `WDSendDisconectProviderRequest`.
 Disconect = "Disconect"
+# Chromium media remoting `OnSeeked` notification, mirrored by AVD multimedia redirection.
+Seeked = "Seeked"
+seeked = "seeked"
 # Windows Plug and Play field names use this abbreviation.
 Pn = "Pn"
 # "writeable" is an accepted alternate spelling of "writable".

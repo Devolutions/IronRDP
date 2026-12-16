@@ -67,6 +67,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "mmr_channel_processing"
+path = "fuzz_targets/mmr_channel_processing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "rdpexps_channel_processing"
 path = "fuzz_targets/rdpexps_channel_processing.rs"
 test = false

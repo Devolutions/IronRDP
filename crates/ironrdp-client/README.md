@@ -105,9 +105,10 @@ Each data channel gets its own playback or capture backend from [`ironrdp-rdpsnd
 The optional `twain` feature redirects a TWAIN scanner over `Microsoft::Windows::RDS::TWAINRedirection` with [`ironrdp-rdptwain-native`](../ironrdp-rdptwain-native), turned on with `ConfigBuilder::with_twain_redirection`.
 Windows App has no `.rdp` property for it, only a group policy, so neither does this client.
 
-The optional `tsmf` feature decodes media redirected over the MS-RDPEV TSMF video redirection channel on this computer with [`ironrdp-rdpev-native`](../ironrdp-rdpev-native).
-It is off by default; `ConfigBuilder::with_tsmf` or the `ironrdp_tsmf:i:1` `.rdp` property enables it.
-Media Foundation decodes on Windows, and the pictures are composited into the framebuffer like video optimized remoting's. Elsewhere the channel is not offered, so the server renders the media itself.
+The optional `tsmf` and `mmr` features decode redirected media on this computer with [`ironrdp-rdpev-native`](../ironrdp-rdpev-native): `tsmf` the MS-RDPEV TSMF video redirection channel, and `mmr` Azure Virtual Desktop multimedia redirection (`com.microsoft.rdc.dvc.mmr.1`).
+Both are off by default; `ConfigBuilder::with_tsmf` and `with_multimedia_redirection`, or the `ironrdp_tsmf:i:1` and `ironrdp_multimediaredirection:i:1` `.rdp` properties, enable them.
+Media Foundation decodes on Windows, and the pictures are composited into the framebuffer like video optimized remoting's. Elsewhere the channels are not offered, so the server renders the media itself.
+WebRTC redirection, which shares the multimedia redirection channel, is answered as unsupported.
 
 The optional `easy-print` feature prints on the redirected printers with Easy Print (MS-RDPEXPS), turned on with `ConfigBuilder::with_easy_print`.
 The printers are announced in XPS mode, and each one gets a `TSVCTKT` and an `XPSRD` channel answered by the local driver through the handlers of [`ironrdp-rdpdr-native`](../ironrdp-rdpdr-native).

@@ -153,9 +153,14 @@ It tracks presentations, streams, and channels, and hands formats, samples, play
 Video optimized remoting dynamic channel clients implemented as described in MS-RDPEVOR.
 Its presenter decodes H.264 through the `ironrdp-egfx` decoder trait and places pictures with MS-RDPEGT geometry; it performs no I/O and takes time from a caller-supplied clock.
 
+#### [`crates/ironrdp-mmr`](./crates/ironrdp-mmr)
+
+Azure Virtual Desktop multimedia redirection dynamic channel client and protobuf message codecs, following the Windows App client because no Microsoft Open Specification documents the channel.
+The crate hands media frames, playback control, overlay placement and WebRTC messages to a handler and performs no I/O or media decoding.
+
 #### [`crates/ironrdp-rdpev-native`](./crates/ironrdp-rdpev-native)
 
-Media handler for `ironrdp-rdpev` (TSMF) on a playback engine: it decodes with the platform's decoders (Media Foundation on Windows, none elsewhere), plays audio through `ironrdp-rdpsnd-native`, and returns due pictures, scaled and clipped to the server's placement, for the caller to composite.
+Media handlers for `ironrdp-rdpev` (TSMF) and `ironrdp-mmr` (multimedia redirection) on a shared playback engine: it decodes with the platform's decoders (Media Foundation on Windows, none elsewhere), plays audio through `ironrdp-rdpsnd-native`, and returns due pictures, scaled and clipped to the server's placement, for the caller to composite.
 
 #### [`crates/ironrdp-rdpel`](./crates/ironrdp-rdpel)
 

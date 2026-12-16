@@ -5,14 +5,19 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Instant;
 
+use ironrdp_mmr::client::{ClientRequest, MmrHandler as _, Outbox, RendererId};
+use ironrdp_mmr::remoting::{
+    AudioCodec as MmrAudioCodec, AudioDecoderConfig, Size, VideoCodec as MmrVideoCodec, VideoDecoderConfig,
+};
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 use ironrdp_rdpev::pdu::{
     GeometryInfo, Guid, NormalizedRect, SampleExtensions, TsAmMediaType, TsMmDataSample, TsRect, WindowFlags,
 };
 use ironrdp_rdpev_native::clock::{MediaClock, TICKS_PER_SECOND};
 use ironrdp_rdpev_native::engine::{
-    AudioOutput, AudioOutputFactory, Decoded, Decoder, DecoderBackend, EngineEvent, MAX_QUEUED_PACKET_BYTES,
-    MEDIATYPE_AUDIO, MEDIATYPE_VIDEO, MediaEngine, Packet, PcmBlock, SampleAck, TrackKind, track_kind,
+    AudioCodec, AudioFormat, AudioOutput, AudioOutputFactory, Decoded, Decoder, DecoderBackend, EngineEvent,
+    MAX_QUEUED_PACKET_BYTES, MEDIATYPE_AUDIO, MEDIATYPE_VIDEO, MediaEngine, Packet, PcmBlock, SampleAck, TrackFormat,
+    TrackKind, VideoCodec, VideoFormat,
 };
 use ironrdp_rdpev_native::picture::{Picture, PixelLayout, Placement, RawPicture, Rect, compose};
 use proptest::prelude::*;
@@ -294,12 +299,12 @@ impl Decoder for PcmDecoder {
 struct SolidBackend;
 
 impl DecoderBackend for SolidBackend {
-    fn supports(&self, format: &TsAmMediaType) -> bool {
-        track_kind(format).is_some()
+    fn supports(&self, format: &TrackFormat) -> bool {
+        format.kind().is_some()
     }
 
-    fn create(&self, format: &TsAmMediaType) -> Option<Box<dyn Decoder>> {
-        match track_kind(format)? {
+    fn create(&self, format: &TrackFormat) -> Option<Box<dyn Decoder>> {
+        match format.kind()? {
             TrackKind::Video => Some(Box::new(SolidDecoder)),
             TrackKind::Audio => Some(Box::new(PcmDecoder)),
         }
@@ -319,12 +324,12 @@ fn media_type(major: Guid) -> TsAmMediaType {
     }
 }
 
-fn video_format() -> TsAmMediaType {
-    media_type(MEDIATYPE_VIDEO)
+fn video_format() -> TrackFormat {
+    TrackFormat::DirectShow(media_type(MEDIATYPE_VIDEO))
 }
 
-fn audio_format() -> TsAmMediaType {
-    media_type(MEDIATYPE_AUDIO)
+fn audio_format() -> TrackFormat {
+    TrackFormat::DirectShow(media_type(MEDIATYPE_AUDIO))
 }
 
 struct SilentOutput;
@@ -340,7 +345,7 @@ impl AudioOutput for SilentOutput {
 const PRESENTATION: Guid = Guid([1; 16]);
 const VIDEO: u32 = 7;
 
-fn video_engine() -> MediaEngine {
+fn video_engine() -> MediaEngine<Guid> {
     let audio: AudioOutputFactory = Arc::new(|| -> Box<dyn AudioOutput> { Box::new(SilentOutput) });
     let mut engine = MediaEngine::new(Arc::new(SolidBackend))
         .with_audio(audio)
@@ -436,7 +441,7 @@ fn the_end_of_a_stream_is_reported_once_its_last_sample_played() {
     engine.end_of_stream(PRESENTATION, VIDEO);
     engine.start(PRESENTATION, Some(0), start);
 
-    let ended = |events: Vec<EngineEvent>| {
+    let ended = |events: Vec<EngineEvent<Guid>>| {
         events
             .iter()
             .filter(|event| matches!(event, EngineEvent::StreamEnded { .. }))
@@ -484,7 +489,7 @@ fn full_window() -> Option<Placement> {
     })
 }
 
-fn threaded_video_engine(backend: Arc<dyn DecoderBackend>) -> MediaEngine {
+fn threaded_video_engine(backend: Arc<dyn DecoderBackend>) -> MediaEngine<Guid> {
     let audio: AudioOutputFactory = Arc::new(|| -> Box<dyn AudioOutput> { Box::new(SilentOutput) });
     let mut engine = MediaEngine::new(backend).with_audio(audio);
     engine.open(PRESENTATION);
@@ -495,9 +500,9 @@ fn threaded_video_engine(backend: Arc<dyn DecoderBackend>) -> MediaEngine {
 
 /// Polls until `found` returns something, or panics after [`WORKER_WAIT`].
 fn poll_until<T>(
-    engine: &mut MediaEngine,
+    engine: &mut MediaEngine<Guid>,
     now: Instant,
-    mut found: impl FnMut(&ironrdp_rdpev_native::engine::EnginePoll) -> Option<T>,
+    mut found: impl FnMut(&ironrdp_rdpev_native::engine::EnginePoll<Guid>) -> Option<T>,
 ) -> T {
     let deadline = Instant::now() + WORKER_WAIT;
     loop {
@@ -531,11 +536,11 @@ struct GatedBackend {
 }
 
 impl DecoderBackend for GatedBackend {
-    fn supports(&self, format: &TsAmMediaType) -> bool {
-        track_kind(format) == Some(TrackKind::Video)
+    fn supports(&self, format: &TrackFormat) -> bool {
+        format.kind() == Some(TrackKind::Video)
     }
 
-    fn create(&self, _format: &TsAmMediaType) -> Option<Box<dyn Decoder>> {
+    fn create(&self, _format: &TrackFormat) -> Option<Box<dyn Decoder>> {
         Some(Box::new(GatedDecoder {
             entered: self.entered.clone(),
             release: Arc::clone(&self.release),
@@ -544,7 +549,7 @@ impl DecoderBackend for GatedBackend {
 }
 
 /// A threaded engine whose decoder the test holds, with the receiver of its starts and the sender that releases it.
-fn gated_engine() -> (MediaEngine, mpsc::Receiver<()>, mpsc::Sender<()>) {
+fn gated_engine() -> (MediaEngine<Guid>, mpsc::Receiver<()>, mpsc::Sender<()>) {
     let (entered, started) = mpsc::channel();
     let (release, released) = mpsc::channel();
     let backend = GatedBackend {
@@ -586,7 +591,7 @@ fn the_end_of_a_stream_waits_for_its_decoder() {
     engine.end_of_stream(PRESENTATION, VIDEO);
     engine.start(PRESENTATION, Some(0), start);
     started.recv_timeout(WORKER_WAIT).expect("decoding the sample");
-    let ended = |poll: &ironrdp_rdpev_native::engine::EnginePoll| {
+    let ended = |poll: &ironrdp_rdpev_native::engine::EnginePoll<Guid>| {
         poll.events
             .iter()
             .any(|event| matches!(event, EngineEvent::StreamEnded { .. }))
@@ -624,7 +629,7 @@ fn a_preroll_keeps_its_first_pictures_and_holds_back_the_rest() {
     let now = Instant::now();
     let mut acknowledged = 0;
     let mut first_shown = None;
-    let mut count = |poll: &ironrdp_rdpev_native::engine::EnginePoll| {
+    let mut count = |poll: &ironrdp_rdpev_native::engine::EnginePoll<Guid>| {
         acknowledged += poll
             .events
             .iter()
@@ -661,7 +666,7 @@ fn a_sample_past_the_queue_limit_is_dropped_until_the_next_key_frame() {
         key_frame,
         data,
     };
-    let acked = |engine: &mut MediaEngine| {
+    let acked = |engine: &mut MediaEngine<Guid>| {
         engine
             .poll(start, 10, 10)
             .events
@@ -739,6 +744,244 @@ fn an_engine_without_audio_refuses_audio_streams() {
     assert!(!engine.supports(&audio_format()));
     assert!(!engine.add_stream(PRESENTATION, 3, audio_format()));
     assert!(engine.add_stream(PRESENTATION, VIDEO, video_format()));
+}
+
+// oracle: reference Chromium media/base/renderer_client.h (OnVideoNaturalSizeChange is called when the natural size changes)
+#[test]
+fn the_picture_size_is_reported_when_it_becomes_known() {
+    let start = Instant::now();
+    let mut engine = video_engine();
+    for (packet, ack) in [frame(0, RED, None), frame(1, GREEN, None)] {
+        engine.push(PRESENTATION, VIDEO, packet, ack);
+    }
+    engine.start(PRESENTATION, Some(0), start);
+
+    let mut sizes = Vec::new();
+    for second in 0..=2 {
+        for event in engine.poll(start + Duration::from_secs(second), 10, 10).events {
+            if let EngineEvent::NaturalSize { key, width, height } = event {
+                sizes.push((key, width, height));
+            }
+        }
+    }
+
+    // Both pictures are 2x2, so the second one changes nothing.
+    assert_eq!(sizes, [(PRESENTATION, 2, 2)]);
+}
+
+/// Claims to decode video, but cannot create a decoder.
+struct FailingBackend;
+
+impl DecoderBackend for FailingBackend {
+    fn supports(&self, format: &TrackFormat) -> bool {
+        format.kind() == Some(TrackKind::Video)
+    }
+
+    fn create(&self, _format: &TrackFormat) -> Option<Box<dyn Decoder>> {
+        None
+    }
+}
+
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Playback (on a failure, the client reports an error)
+#[test]
+fn a_decoder_that_cannot_be_created_is_reported_once() {
+    let start = Instant::now();
+    let mut engine = MediaEngine::new(Arc::new(FailingBackend)).with_inline_decoding();
+    engine.open(PRESENTATION);
+    assert!(engine.add_stream(PRESENTATION, VIDEO, video_format()));
+    for (packet, ack) in [frame(0, RED, None), frame(1, GREEN, None)] {
+        engine.push(PRESENTATION, VIDEO, packet, ack);
+    }
+    engine.start(PRESENTATION, Some(0), start);
+
+    let failures = (0..=2)
+        .flat_map(|second| engine.poll(start + Duration::from_secs(second), 10, 10).events)
+        .filter(|event| matches!(event, EngineEvent::DecoderFailed { .. }))
+        .count();
+
+    assert_eq!(failures, 1);
+}
+
+/// Decodes browser H.264 video into solid pictures, and nothing else.
+struct H264Backend;
+
+impl DecoderBackend for H264Backend {
+    fn supports(&self, format: &TrackFormat) -> bool {
+        matches!(
+            format,
+            TrackFormat::Video(VideoFormat {
+                codec: VideoCodec::H264,
+                ..
+            })
+        )
+    }
+
+    fn create(&self, format: &TrackFormat) -> Option<Box<dyn Decoder>> {
+        let decoder: Box<dyn Decoder> = Box::new(SolidDecoder);
+        self.supports(format).then_some(decoder)
+    }
+}
+
+// oracle: reference Chromium media/base/sample_format.h (kSampleFormatS16: interleaved signed 16-bit samples)
+#[test]
+fn signed_16_bit_pcm_plays_without_a_backend_decoder() {
+    let start = Instant::now();
+    let played = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&played);
+    let audio: AudioOutputFactory =
+        Arc::new(move || -> Box<dyn AudioOutput> { Box::new(RecordingOutput(Arc::clone(&recorded))) });
+    let mut engine = MediaEngine::new(Arc::new(H264Backend))
+        .with_audio(audio)
+        .with_inline_decoding();
+    engine.open(PRESENTATION);
+    let pcm = TrackFormat::Audio(AudioFormat {
+        codec: AudioCodec::PcmS16,
+        sample_rate: 44_100,
+        channels: 2,
+        extra_data: Vec::new(),
+    });
+    assert!(engine.add_stream(PRESENTATION, 3, pcm));
+    engine.start(PRESENTATION, Some(0), start);
+
+    let packet = Packet {
+        time: Some(0),
+        duration: Some(TICKS_PER_SECOND / 100),
+        key_frame: true,
+        data: vec![0x01, 0x00, 0xFF, 0xFF],
+    };
+    engine.push(PRESENTATION, 3, packet, None);
+    engine.poll(start, 10, 10);
+
+    assert_eq!(
+        *played.lock().unwrap(),
+        [PcmBlock {
+            time: Some(0),
+            sample_rate: 44_100,
+            channels: 2,
+            samples: vec![1, -1],
+        }]
+    );
+}
+
+// oracle: reference Chromium media/base/sample_format.h (kSampleFormatS16 = 2) and media/base/channel_layout.h
+// (CHANNEL_LAYOUT_MONO = 2, CHANNEL_LAYOUT_5_1 = 10)
+#[test]
+fn browser_audio_configurations_map_to_engine_formats() {
+    let pcm = AudioDecoderConfig {
+        codec: Some(MmrAudioCodec::PCM),
+        sample_format: Some(2),
+        channel_layout: Some(2),
+        samples_per_second: Some(44_100),
+        ..AudioDecoderConfig::default()
+    };
+    assert_eq!(
+        ironrdp_rdpev_native::mmr::audio_format(&pcm),
+        Some(TrackFormat::Audio(AudioFormat {
+            codec: AudioCodec::PcmS16,
+            sample_rate: 44_100,
+            channels: 1,
+            extra_data: Vec::new(),
+        }))
+    );
+
+    let aac = AudioDecoderConfig {
+        codec: Some(MmrAudioCodec::AAC),
+        channel_layout: Some(10),
+        samples_per_second: Some(48_000),
+        extra_data: Some(vec![0x11, 0x90]),
+        ..AudioDecoderConfig::default()
+    };
+    assert_eq!(
+        ironrdp_rdpev_native::mmr::audio_format(&aac),
+        Some(TrackFormat::Audio(AudioFormat {
+            codec: AudioCodec::Aac,
+            sample_rate: 48_000,
+            channels: 6,
+            extra_data: vec![0x11, 0x90],
+        }))
+    );
+}
+
+// oracle: reference Chromium media/base/video_decoder_config.h (the coded size is the size of the decoded frames)
+#[test]
+fn browser_video_configurations_map_to_engine_formats() {
+    let config = VideoDecoderConfig {
+        codec: Some(MmrVideoCodec::H264),
+        coded_size: Some(Size {
+            width: Some(1920),
+            height: Some(1088),
+        }),
+        natural_size: Some(Size {
+            width: Some(1920),
+            height: Some(1080),
+        }),
+        extra_data: Some(vec![1, 0x64]),
+        ..VideoDecoderConfig::default()
+    };
+    assert_eq!(
+        ironrdp_rdpev_native::mmr::video_format(&config),
+        Some(TrackFormat::Video(VideoFormat {
+            codec: VideoCodec::H264,
+            width: 1920,
+            height: 1088,
+            extra_data: vec![1, 0x64],
+        }))
+    );
+}
+
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §MsRdcCapabilities (the capabilities list the codecs the platform decodes)
+#[rstest::rstest]
+#[case::with_audio(true, &[MmrAudioCodec::PCM])]
+#[case::without_audio(false, &[])]
+fn capabilities_list_the_codecs_the_engine_plays(#[case] with_audio: bool, #[case] audio_codecs: &[MmrAudioCodec]) {
+    let engine = MediaEngine::new(Arc::new(H264Backend));
+    let engine = if with_audio {
+        engine.with_audio(Arc::new(|| -> Box<dyn AudioOutput> { Box::new(SilentOutput) }))
+    } else {
+        engine
+    };
+    let (mut handler, _player) = ironrdp_rdpev_native::mmr::mmr_handler(engine, ("IronRDP", "1.0"));
+
+    let capabilities = handler.sink_init(None, None);
+
+    assert_eq!(capabilities.audio_codecs, audio_codecs);
+    assert_eq!(capabilities.video_codecs, [MmrVideoCodec::H264]);
+}
+
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Playback (RPC_R_STARTPLAYINGFROM carries the start time and RPC_RC_ONTIMEUPDATE the position, both in microseconds)
+#[test]
+fn playback_started_from_a_time_reports_positions_from_that_time() {
+    const RENDERER: RendererId = RendererId {
+        source_id: 7,
+        handle: 5,
+    };
+    let engine = MediaEngine::new(Arc::new(H264Backend)).with_inline_decoding();
+    let (mut handler, player) = ironrdp_rdpev_native::mmr::mmr_handler(engine, ("IronRDP", "1.0"));
+    let mut out = Outbox::default();
+    let video = VideoDecoderConfig {
+        codec: Some(MmrVideoCodec::H264),
+        coded_size: Some(Size {
+            width: Some(2),
+            height: Some(2),
+        }),
+        ..VideoDecoderConfig::default()
+    };
+    handler.renderer_created(RENDERER);
+    assert!(handler.initialize_renderer(RENDERER, None, Some(&video), &mut out));
+
+    handler.set_playback_rate(RENDERER, 1.0, &mut out);
+    handler.start_playing_from(RENDERER, Some(2_000_000), &mut out);
+    let poll = player.poll(Instant::now(), 10, 10);
+
+    let position = poll.requests.iter().find_map(|request| match request {
+        ClientRequest::TimeUpdate { time_usec, .. } => Some(*time_usec),
+        _ => None,
+    });
+    // The clock runs from the start time, so it may have moved on a little by the poll.
+    assert!(
+        position.is_some_and(|time_usec| (2_000_000..2_500_000).contains(&time_usec)),
+        "{position:?}"
+    );
 }
 
 fn arb_layout() -> impl Strategy<Value = PixelLayout> {

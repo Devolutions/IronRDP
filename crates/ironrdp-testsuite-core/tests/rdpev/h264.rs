@@ -1,4 +1,4 @@
-use ironrdp_rdpev::h264::{parse_mpeg2_video_info, to_annex_b};
+use ironrdp_rdpev::h264::{parse_avcc, parse_mpeg2_video_info, to_annex_b};
 
 // oracle: spec ITU-T H.264 §B.1.1 (start code prefix 0x000001 before each NAL unit)
 #[test]
@@ -71,4 +71,33 @@ fn a_sequence_header_past_the_format_block_is_rejected() {
     format.truncate(format.len() - 3);
 
     assert_eq!(parse_mpeg2_video_info(&format), None);
+}
+
+// oracle: spec ISO/IEC 14496-15 §5.3.3.1 (AVCDecoderConfigurationRecord)
+#[test]
+fn an_avcc_record_gives_the_length_size_and_parameter_sets() {
+    let record = [
+        1,    // configurationVersion
+        0x64, // AVCProfileIndication (High)
+        0x00, // profile_compatibility
+        0x1F, // AVCLevelIndication
+        0xFD, // reserved (6 bits) | lengthSizeMinusOne = 1
+        0xE1, // reserved (3 bits) | numOfSequenceParameterSets = 1
+        0, 3, 0x67, 0x64, 0x1F, // sequenceParameterSetLength = 3, SPS
+        1,    // numOfPictureParameterSets
+        0, 2, 0x68, 0xEE, // pictureParameterSetLength = 2, PPS
+    ];
+    let config = parse_avcc(&record).expect("valid record");
+    assert_eq!(config.nal_length_size, 2);
+    assert_eq!(
+        config.parameter_sets,
+        [0, 0, 0, 1, 0x67, 0x64, 0x1F, 0, 0, 0, 1, 0x68, 0xEE]
+    );
+}
+
+// oracle: spec ISO/IEC 14496-15 §5.3.3.1 (lengthSizeMinusOne is 0, 1 or 3)
+#[test]
+fn an_avcc_record_with_three_byte_lengths_is_rejected() {
+    let record = [1, 0x64, 0x00, 0x1F, 0xFE, 0xE0, 0];
+    assert_eq!(parse_avcc(&record), None);
 }

@@ -37,7 +37,7 @@ ironrdp-async.path = "../ironrdp-async"
 ironrdp-agent.path = "../ironrdp-agent"
 ironrdp-daemon = { path = "../ironrdp-daemon", features = ["teams"] }
 ironrdp-bulk.path = "../ironrdp-bulk"
-ironrdp-client = { path = "../ironrdp-client", features = ["__test", "audio-endpoints", "avd-nano", "camera", "clipboard", "cloud", "core-input", "easy-print", "entra-auth", "gateway", "multipoint", "nano", "nano-side", "rail-dvc", "rdpdr", "rdsext", "rdsredir", "remote-assistance", "rustls", "smartcard", "sound", "teams-webrtc", "telemetry", "text-input", "tsmf", "twain", "udp", "usb", "video", "w365", "wslg"] }
+ironrdp-client = { path = "../ironrdp-client", features = ["__test", "audio-endpoints", "avd-nano", "camera", "clipboard", "cloud", "core-input", "easy-print", "entra-auth", "gateway", "mmr", "multipoint", "nano", "nano-side", "rail-dvc", "rdpdr", "rdsext", "rdsredir", "remote-assistance", "rustls", "smartcard", "sound", "teams-webrtc", "telemetry", "text-input", "tsmf", "twain", "udp", "usb", "video", "w365", "wslg"] }
 ironrdp-connector = { path = "../ironrdp-connector", features = ["__test"] }
 ironrdp-core.path = "../ironrdp-core"
 ironrdp-dvc.path = "../ironrdp-dvc"
@@ -46,6 +46,7 @@ ironrdp-egfx.path = "../ironrdp-egfx"
 ironrdp-graphics.path = "../ironrdp-graphics"
 ironrdp-svc.path = "../ironrdp-svc"
 ironrdp-input.path = "../ironrdp-input"
+ironrdp-mmr.path = "../ironrdp-mmr"
 ironrdp-mstsgu.path = "../ironrdp-mstsgu"
 ironrdp-pdu.path = "../ironrdp-pdu"
 ironrdp-propertyset.path = "../ironrdp-propertyset"
@@ -55,7 +56,7 @@ ironrdp-rdpaudio.path = "../ironrdp-rdpaudio"
 ironrdp-rdsext.path = "../ironrdp-rdsext"
 ironrdp-rdsext-native.path = "../ironrdp-rdsext-native"
 ironrdp-rdpev.path = "../ironrdp-rdpev"
-ironrdp-rdpev-native.path = "../ironrdp-rdpev-native"
+ironrdp-rdpev-native = { path = "../ironrdp-rdpev-native", features = ["mmr"] }
 ironrdp-rdpdr.path = "../ironrdp-rdpdr"
 ironrdp-rdpeai.path = "../ironrdp-rdpeai"
 ironrdp-rdpeci.path = "../ironrdp-rdpeci"

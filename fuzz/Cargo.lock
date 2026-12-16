@@ -591,6 +591,7 @@ dependencies = [
  "ironrdp-egfx",
  "ironrdp-gfxredir",
  "ironrdp-graphics",
+ "ironrdp-mmr",
  "ironrdp-pdu",
  "ironrdp-rail",
  "ironrdp-rdpadrv",
@@ -643,6 +644,17 @@ dependencies = [
  "num-traits",
  "wide",
  "yuv",
+]
+
+[[package]]
+name = "ironrdp-mmr"
+version = "0.1.0"
+dependencies = [
+ "ironrdp-core",
+ "ironrdp-dvc",
+ "ironrdp-pdu",
+ "ironrdp-svc",
+ "tracing",
 ]
 
 [[package]]
