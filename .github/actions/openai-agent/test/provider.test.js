@@ -243,24 +243,30 @@ test("runtime metrics mark individual missing usage fields incomplete", () => {
 });
 
 test("provider attempts include full response-body consumption time", async () => {
-  const metrics = new RuntimeMetrics();
+  // A manual clock keeps the measured durations exact: headers arrive at 5 ms and the body only
+  // when it is read, at 25 ms.
+  let now = 0;
+  const metrics = new RuntimeMetrics(() => now);
   const client = createProviderClient(
     BaseClient,
     {},
     metrics,
-    async () => new Response(new ReadableStream({
-      start(controller) {
-        setTimeout(() => {
+    async () => {
+      now = 5;
+      return new Response(new ReadableStream({
+        pull(controller) {
+          now = 25;
           controller.enqueue(new TextEncoder().encode("{}"));
           controller.close();
-        }, 20);
-      },
-    }), { status: 200 }),
+        },
+      }, { highWaterMark: 0 }), { status: 200 });
+    },
   );
   const request = metrics.beginRequest("investigating");
   const response = await client.options.fetch("https://provider.example/v1");
-  assert.equal(metrics.snapshot().providerAttempts[0].durationMs < 20, true);
+  assert.equal(metrics.snapshot().providerAttempts[0].durationMs, 5);
   await response.text();
   metrics.recordCompletion(request, { choices: [{ finish_reason: "stop" }] });
-  assert.equal(metrics.snapshot().providerAttempts[0].durationMs >= 20, true);
+  now = 40;
+  assert.equal(metrics.snapshot().providerAttempts[0].durationMs, 25);
 });
