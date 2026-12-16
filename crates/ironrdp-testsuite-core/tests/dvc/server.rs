@@ -68,6 +68,33 @@ fn open_recorded_server_on(server: DrdynvcServer, maximum: Option<usize>) -> (Dr
 }
 
 #[test]
+fn server_ignores_a_close_for_a_channel_it_has_not_created() {
+    let mut server = DrdynvcServer::new().with_dynamic_channel(RecordedServerDvc::default());
+    server.start().expect("server should start");
+    let channel_id = server
+        .get_channel_id_by_type::<RecordedServerDvc>()
+        .expect("channel should be registered");
+
+    // After an auto-reconnect a client can still hold channels from the earlier connection and
+    // close them before it answers the capabilities request.
+    process_client_pdu(&mut server, DrdynvcClientPdu::Close(ClosePdu::new(channel_id)));
+    assert_eq!(server.get_channel_id_by_type::<RecordedServerDvc>(), Some(channel_id));
+
+    let capabilities = encode_vec(&DrdynvcClientPdu::Capabilities(CapabilitiesResponsePdu::new(
+        CapsVersion::V3,
+    )))
+    .expect("client PDU should encode");
+    let requests = server.process(&capabilities).expect("capabilities should be processed");
+    assert_eq!(requests.len(), 1, "the channel should still be requested");
+
+    process_client_pdu(
+        &mut server,
+        DrdynvcClientPdu::Create(CreateResponsePdu::new(channel_id, CreationStatus::OK)),
+    );
+    assert!(server.is_channel_opened(channel_id));
+}
+
+#[test]
 fn server_decompresses_client_data() {
     let (mut server, channel_id) = open_recorded_server(None);
 

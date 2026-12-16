@@ -665,6 +665,18 @@ impl SvcProcessor for DrdynvcServer {
             DrdynvcClientPdu::Close(close) => {
                 debug!("Got DVC Close PDU: {close:?}");
                 let channel_id = close.channel_id();
+                // A channel that hasn't had its Create Request yet isn't open on this connection, so a Close for its id
+                // is left over from an earlier connection.
+                // FreeRDP sends such Close PDUs after an auto-reconnect, before its Capabilities Response.
+                // Removing the channel would leave it uncreated for the whole connection.
+                if self
+                    .dynamic_channels
+                    .get(channel_id)
+                    .is_some_and(|c| c.state == ChannelState::Pending)
+                {
+                    debug!(channel_id, "Ignoring a DVC Close for a channel that was never created");
+                    return Ok(resp);
+                }
                 self.remove_by_channel_id(channel_id);
             }
             DrdynvcClientPdu::Data(data) => {
