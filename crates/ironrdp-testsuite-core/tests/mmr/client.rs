@@ -265,7 +265,8 @@ fn acquire_renderer_is_answered_with_the_same_handle() {
     );
 }
 
-// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Renderers and streams
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Renderers and streams (RPC_DS_INITIALIZE to each stream's remote handle with a local handle, RPC_R_INITIALIZE_CALLBACK once every stream reported)
+// oracle: mutant a local demuxer handle other than the remote one, which IronRDP uses as its own, in RPC_DS_INITIALIZE and RPC_DS_READUNTIL
 #[test]
 fn renderer_initialization_waits_for_every_stream() {
     let (mut client, events) = started_client();
@@ -552,6 +553,106 @@ fn error_sends_sink_error_then_rpc_error() {
     );
 }
 
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Playback (each notification is a CAST_RPC message with the source id, addressed to the renderer handle, with the procedure and argument field of §Media remoting; statistics go in an ON_SINK_EXTENDED_STATS control message with the source id)
+#[rstest::rstest]
+#[case::buffering_state(
+    ClientRequest::BufferingState { renderer: RENDERER, state: ironrdp_mmr::remoting::BufferingState::HAVE_ENOUGH },
+    vec![
+        0x08, 0x07, 0x10, 0x01, 0x1A, 0x0A, // source 7, CAST_RPC, rpc of 10 bytes
+        0x08, 0x05, 0x10, 0xD1, 0x0F, //   handle 5, RPC_RC_ONBUFFERINGSTATECHANGE (2001)
+        0xDA, 0x0C, 0x02, //   rendererclient_onbufferingstatechange_rpc (203), 2 bytes
+        0x08, 0x01, //     state: BUFFERING_HAVE_ENOUGH
+    ],
+)]
+#[case::ended(
+    ClientRequest::Ended { renderer: RENDERER },
+    vec![
+        0x08, 0x07, 0x10, 0x01, 0x1A, 0x05, // source 7, CAST_RPC, rpc of 5 bytes
+        0x08, 0x05, 0x10, 0xD2, 0x0F, //   handle 5, RPC_RC_ONENDED (2002)
+    ],
+)]
+#[case::natural_size(
+    ClientRequest::NaturalSize {
+        renderer: RENDERER,
+        size: ironrdp_mmr::remoting::Size { width: Some(640), height: Some(480) },
+    },
+    vec![
+        0x08, 0x07, 0x10, 0x01, 0x1A, 0x0E, // source 7, CAST_RPC, rpc of 14 bytes
+        0x08, 0x05, 0x10, 0xD4, 0x0F, //   handle 5, RPC_RC_ONVIDEONATURALSIZECHANGE (2004)
+        0xCA, 0x0C, 0x06, //   rendererclient_onvideonatualsizechange_rpc (201), 6 bytes
+        0x08, 0x80, 0x05, 0x10, 0xE0, 0x03, //     width: 640, height: 480
+    ],
+)]
+#[case::seeked(
+    ClientRequest::Seeked { renderer: RENDERER },
+    vec![
+        0x08, 0x07, 0x10, 0x01, 0x1A, 0x05, // source 7, CAST_RPC, rpc of 5 bytes
+        0x08, 0x05, 0x10, 0xDB, 0x0F, //   handle 5, RPC_RC_ONSEEKED (2011)
+    ],
+)]
+#[case::statistics(
+    ClientRequest::Statistics {
+        renderer: RENDERER,
+        statistics: ironrdp_mmr::msg::ExtendedPipelineStatistics {
+            frames_rendered: Some(10),
+            frames_dropped: Some(1),
+            ..ironrdp_mmr::msg::ExtendedPipelineStatistics::default()
+        },
+    },
+    vec![
+        0x08, 0x07, 0x10, 0x02, 0x22, 0x08, // source 7, MSRDC_RPC, control of 8 bytes
+        0x08, 0x07, //   type: ON_SINK_EXTENDED_STATS
+        0x3A, 0x04, //   statistics (7), 4 bytes
+        0x08, 0x0A, 0x10, 0x01, //     frames_rendered: 10, frames_dropped: 1
+    ],
+)]
+fn renderer_notifications_are_encoded_as_windows_app_sends_them(
+    #[case] request: ClientRequest,
+    #[case] message: Vec<u8>,
+) {
+    let (mut client, _events) = client_with_video_renderer();
+
+    let replies = dvc_payloads(&client.send(vec![request]).unwrap());
+
+    assert_eq!(replies, [vec![u8::try_from(message.len()).unwrap()], message]);
+}
+
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §WebRTC redirection (an MsRdcMmrWebRtcControl in an MSRDC_WEBRTC_RPC message whose id names the object, the method in the field of its object kind)
+#[test]
+fn webrtc_answers_are_encoded_for_their_object() {
+    let (mut client, _events) = started_client();
+    let control = WebRtcControl {
+        object_type: Some(ironrdp_mmr::webrtc::WebRtcObjectType(2)),
+        field_2: Some(9),
+        status: Some(-1),
+        method: Some(ironrdp_mmr::webrtc::WebRtcMethod::PeerConnection(5)),
+        payload: None,
+        field_26: None,
+    };
+
+    let replies = dvc_payloads(
+        &client
+            .send(vec![ClientRequest::WebRtc { object_id: 4, control }])
+            .unwrap(),
+    );
+
+    assert_eq!(
+        replies,
+        [
+            vec![0x17],
+            vec![
+                0x08, 0x04, // id: object 4
+                0x10, 0x04, // type: MSRDC_WEBRTC_RPC
+                0x3A, 0x11, // webrtc, 17 bytes
+                0x08, 0x02, //   object_type: RTCPEERCONNECTION
+                0x10, 0x09, //   field_2: 9
+                0x18, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01, //   status: -1
+                0x30, 0x05, //   peer connection method: CREATE_OFFER_CB
+            ],
+        ]
+    );
+}
+
 // oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Playback
 #[test]
 fn time_update_sets_both_times() {
@@ -577,7 +678,8 @@ fn time_update_sets_both_times() {
     );
 }
 
-// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Tracing
+// oracle: reference Windows App 2.0.1747.0 as recorded in crates/ironrdp-mmr/PROTOCOL.md §Tracing (SINK_STOP_FULL_TRACING is answered with SINK_STOP_FULL_TRACING_RESULT messages, the last with `last` set)
+// oracle: mutant an answer that is not a single chunk with an empty log, which IronRDP sends because it keeps no trace log
 #[test]
 fn stop_tracing_is_answered_with_a_final_empty_chunk() {
     let (mut client, _events) = started_client();

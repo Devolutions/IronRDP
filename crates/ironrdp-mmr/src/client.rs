@@ -297,7 +297,6 @@ impl MmrClient {
                 });
                 out.push(renderer_rpc(renderer, RpcProc::RC_ONTIMEUPDATE, Some(value)));
             }
-            // UNTESTED: the buffering state, ended, natural size, seeked and statistics encodings.
             ClientRequest::BufferingState { renderer, state } => {
                 let value = RpcValue::BufferingStateChange(Some(state));
                 out.push(renderer_rpc(renderer, RpcProc::RC_ONBUFFERINGSTATECHANGE, Some(value)));
@@ -604,7 +603,7 @@ impl MmrClient {
         else {
             return;
         };
-        if !state.initializing || state.demuxers.iter().any(|d| !d.initialized) {
+        if !(state.initializing && state.demuxers.iter().all(|d| d.initialized)) {
             return;
         }
         state.initializing = false;
