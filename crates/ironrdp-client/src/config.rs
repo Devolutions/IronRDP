@@ -36,6 +36,9 @@ type DvcChannelFn = Arc<dyn Fn(&mut ironrdp_dvc::DrdynvcClient, &PropertySet) + 
 pub(crate) struct ExtensionRegistry {
     pub(crate) static_channels: Vec<StaticChannelFn>,
     pub(crate) dvc_channels: Vec<DvcChannelFn>,
+    /// Graphics pipeline capability sets advertised after the counted ones, set when DirectStream graphics attach.
+    #[cfg(feature = "dsgfx")]
+    pub(crate) egfx_extended_capabilities: Vec<ironrdp_egfx::pdu::CapabilitySet>,
 }
 
 impl Clone for ExtensionRegistry {
@@ -43,6 +46,8 @@ impl Clone for ExtensionRegistry {
         Self {
             static_channels: self.static_channels.clone(),
             dvc_channels: self.dvc_channels.clone(),
+            #[cfg(feature = "dsgfx")]
+            egfx_extended_capabilities: self.egfx_extended_capabilities.clone(),
         }
     }
 }
@@ -591,6 +596,14 @@ pub struct ChannelConfig {
     #[cfg(feature = "entra-auth")]
     pub interactive_entra_auth: bool,
 
+    /// Receive the video of an Azure Virtual Desktop session over DirectStream and register the
+    /// `Microsoft::Windows::RDS::DsGfx` channel that places it, painting decoded pictures into the session image.
+    ///
+    /// Off by default; the `.rdp` property `ironrdp_avd_directstream_media` overrides it.
+    /// It needs DirectStream (`ironrdp_avd_directstream:i:1`) and an H.264 decoder.
+    #[cfg(feature = "dsgfx")]
+    pub direct_stream_graphics: bool,
+
     /// Enable the MS-RDPEMSC mouse cursor dynamic virtual channel.
     ///
     /// Off by default until the channel has been run against a real Windows or AVD server.
@@ -761,6 +774,8 @@ impl Default for ChannelConfig {
             screen_capture: false,
             #[cfg(feature = "entra-auth")]
             interactive_entra_auth: false,
+            #[cfg(feature = "dsgfx")]
+            direct_stream_graphics: false,
             mouse_cursor: false,
             max_touch_contacts: crate::rdp::RDPEI_MAX_TOUCH_CONTACTS,
             #[cfg(feature = "core-input")]
@@ -2596,6 +2611,16 @@ impl ConfigBuilder {
     pub fn with_interactive_entra_auth(mut self, enabled: bool) -> Self {
         self.channels.interactive_entra_auth = enabled;
         self.properties.set_redirect_web_sign_in(enabled);
+        self
+    }
+
+    /// Enable or disable DirectStream graphics.
+    ///
+    /// See [`ChannelConfig::direct_stream_graphics`].
+    #[cfg(feature = "dsgfx")]
+    #[must_use]
+    pub fn with_direct_stream_graphics(mut self, enabled: bool) -> Self {
+        self.channels.direct_stream_graphics = enabled;
         self
     }
 

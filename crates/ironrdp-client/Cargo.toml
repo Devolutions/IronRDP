@@ -124,6 +124,12 @@ nano-side = ["nano", "udp", "gateway", "dep:ironrdp-rdpnano", "dep:rand", "ironr
 # Nano transport capability during Azure Virtual Desktop orchestration, opted into with the `ironrdp_nano_transport:i:1`
 # property.
 avd-nano = ["gateway", "entra-auth", "dep:ironrdp-rdpnano"]
+# DirectStream transport during Azure Virtual Desktop orchestration, opted into with the `ironrdp_avd_directstream:i:1`
+# property: the session runs over a data channel the calling service sets up, falling back to the gateway.
+avd-directstream = ["gateway", "entra-auth", "dep:ironrdp-directstream", "dep:ironrdp-directstream-tokio"]
+# DirectStream graphics (Microsoft::Windows::RDS::DsGfx): video of an Azure Virtual Desktop session over DirectStream,
+# decoded with the H.264 decoder, registered only when enabled in the configuration.
+dsgfx = ["avd-directstream"]
 entra-auth = [
     "dep:base64",
     "dep:picky",
@@ -185,6 +191,8 @@ all = [
     "nano",
     "nano-side",
     "avd-nano",
+    "avd-directstream",
+    "dsgfx",
     "usb",
     "pnp",
     "audio-endpoints",
@@ -250,6 +258,8 @@ ironrdp-cliprdr-native = { path = "../ironrdp-cliprdr-native", version = "0.9", 
 ironrdp-mstsgu = { path = "../ironrdp-mstsgu", version = "0.1.1", optional = true } # public
 ironrdp-rdpnano = { path = "../ironrdp-rdpnano", version = "0.1.0", optional = true }
 ironrdp-rdpnano-tokio = { path = "../ironrdp-rdpnano-tokio", version = "0.1.0", optional = true }
+ironrdp-directstream = { path = "../ironrdp-directstream", version = "0.1.0", optional = true } # public
+ironrdp-directstream-tokio = { path = "../ironrdp-directstream-tokio", version = "0.1.0", optional = true }
 ironrdp-dvc-pipe-proxy = { path = "../ironrdp-dvc-pipe-proxy", version = "0.7", optional = true }
 ironrdp-rdpeusb-native = { path = "../ironrdp-rdpeusb-native", version = "0.1", optional = true } # public
 ironrdp-rdptwain-native = { path = "../ironrdp-rdptwain-native", version = "0.1.0", optional = true } # public

@@ -513,6 +513,17 @@ The crate performs no I/O.
 
 Tokio UDP driver for the `ironrdp-rdpnano` connection state machine.
 
+#### [`crates/ironrdp-directstream`](./crates/ironrdp-directstream)
+
+Azure Virtual Desktop DirectStream transport: orchestration fields and selection rules, DTLS certificate pinning, the calling service login parameters, Trouter and conversation messages, the SDP offer and answer, SRTP and SRTCP, the RTP data mode of the data channel, H.264 depacketization, a connection state machine, media channel bookkeeping, and the DirectStream graphics (`Microsoft::Windows::RDS::DsGfx`) dynamic channel client and PDU codecs, following the Windows App client because no Microsoft Open Specification documents the transport or the channel.
+The DsGfx channel only signals streams whose video arrives over a DirectStream media channel; the client reports stream presentation requests through a handler.
+The crate performs no I/O.
+
+#### [`crates/ironrdp-directstream-tokio`](./crates/ironrdp-directstream-tokio)
+
+Drives the DirectStream state machine with tokio: calling service signalling, ICE, a pinned DTLS handshake, the SCTP or RTP data channel that carries RDP, and SRTP video reception.
+Neither the calling service paths nor the RTP data channel are tested against a Microsoft session host.
+
 #### [`crates/ironrdp-glutin-renderer`](./crates/ironrdp-glutin-renderer) (no maintainer)
 
 `glutin` primitives for OpenGL rendering.
