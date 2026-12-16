@@ -165,6 +165,8 @@ pub enum SideTunnelEvent {
     ConnectionControl(Vec<u8>),
     /// The tunnel is up.
     Established(UdpTransport),
+    /// The tunnel could not be set up; the session stays on the main connection.
+    Failed,
 }
 
 /// Sets up the tunnel, reporting each `CONCTRL` PDU to send on `events` before going on.
@@ -272,7 +274,10 @@ impl SideTunnelTask {
                 Ok(transport) => {
                     let _ = sender.send(SideTunnelEvent::Established(transport)).await;
                 }
-                Err(error) => warn!(%error, "Side transport tunnel failed; staying on the main connection"),
+                Err(error) => {
+                    warn!(%error, "Side transport tunnel failed; staying on the main connection");
+                    let _ = sender.send(SideTunnelEvent::Failed).await;
+                }
             }
         });
         Self { events: Some(receiver) }
@@ -306,12 +311,24 @@ pub(crate) fn apply_event(
         SideTunnelEvent::Established(established) => {
             if transport.is_some() {
                 warn!("A reliable UDP tunnel is already up; dropping the side transport tunnel");
-                return Ok(Vec::new());
+                return settled(active_stage, true);
             }
             *transport = Some(established);
-            active_stage.enable_reliable_udp_dvc_tunnel()?;
-            Ok(Vec::new())
+            settled(active_stage, true)
         }
+        // A reliable UDP tunnel already up stays ready.
+        SideTunnelEvent::Failed => settled(active_stage, transport.is_some()),
+    }
+}
+
+/// Answers a Soft-Sync request the host sent while the tunnel was being set up.
+fn settled(
+    active_stage: &mut ironrdp_session::ActiveStage,
+    ready: bool,
+) -> ironrdp_session::SessionResult<Vec<ironrdp_session::ActiveStageOutput>> {
+    match active_stage.settle_reliable_udp_dvc_tunnel(ready)? {
+        Some(frame) => Ok(vec![ironrdp_session::ActiveStageOutput::ResponseFrame(frame)]),
+        None => Ok(Vec::new()),
     }
 }
 

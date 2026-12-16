@@ -155,6 +155,10 @@ pub struct DrdynvcClient {
     /// Indicates whether the capability request/response handshake has been completed.
     cap_handshake_done: bool,
     available_tunnels: BTreeSet<SoftSyncTunnelType>,
+    /// Tunnels the server was told are ready but that the client is still setting up.
+    pending_tunnels: BTreeSet<SoftSyncTunnelType>,
+    /// A Soft-Sync request that selected a pending tunnel, answered once that tunnel is settled.
+    deferred_soft_sync: Option<crate::pdu::SoftSyncRequestPdu>,
     tunnel_channels: BTreeMap<DynamicChannelId, SoftSyncTunnelType>,
     switched_tunnels: BTreeSet<SoftSyncTunnelType>,
     soft_sync_complete: bool,
@@ -186,6 +190,8 @@ impl DrdynvcClient {
             max_transport_message_size: None,
             cap_handshake_done: false,
             available_tunnels: BTreeSet::new(),
+            pending_tunnels: BTreeSet::new(),
+            deferred_soft_sync: None,
             tunnel_channels: BTreeMap::new(),
             switched_tunnels: BTreeSet::new(),
             soft_sync_complete: false,
@@ -474,6 +480,50 @@ impl DrdynvcClient {
     /// to it by a prior Soft-Sync exchange are unaffected.
     pub fn disable_soft_sync_tunnel(&mut self, tunnel_type: SoftSyncTunnelType) {
         self.available_tunnels.remove(&tunnel_type);
+    }
+
+    /// Marks a multitransport tunnel as being set up after its Initiate Multitransport Response was sent.
+    ///
+    /// The server may send a Soft-Sync request that selects the tunnel before the client has it.
+    /// Such a request is held, and answered by [`Self::settle_soft_sync_tunnel`].
+    pub fn expect_soft_sync_tunnel(&mut self, tunnel_type: SoftSyncTunnelType) {
+        self.pending_tunnels.insert(tunnel_type);
+    }
+
+    /// Ends the setup of a tunnel passed to [`Self::expect_soft_sync_tunnel`]: it is ready when `ready` is true, and
+    /// unavailable otherwise.
+    ///
+    /// Returns the Soft-Sync response of a held request once no tunnel it selects is still being set up.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the held request selects a tunnel that is not ready, as [`Self::process`] does.
+    pub fn settle_soft_sync_tunnel(
+        &mut self,
+        tunnel_type: SoftSyncTunnelType,
+        ready: bool,
+    ) -> PduResult<Option<SvcMessage>> {
+        self.pending_tunnels.remove(&tunnel_type);
+        if ready {
+            self.available_tunnels.insert(tunnel_type);
+        } else {
+            self.available_tunnels.remove(&tunnel_type);
+        }
+        match self.deferred_soft_sync.take() {
+            Some(request) if self.waits_on_pending_tunnel(&request) => {
+                self.deferred_soft_sync = Some(request);
+                Ok(None)
+            }
+            Some(request) => self.process_soft_sync_request(request).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether `request` selects a tunnel still being set up and not otherwise ready.
+    fn waits_on_pending_tunnel(&self, request: &crate::pdu::SoftSyncRequestPdu) -> bool {
+        request.channel_lists().iter().any(|list| {
+            self.pending_tunnels.contains(&list.tunnel_type()) && !self.available_tunnels.contains(&list.tunnel_type())
+        })
     }
 
     /// Returns whether the client has produced its Soft-Sync response and activated
@@ -778,7 +828,17 @@ impl SvcProcessor for DrdynvcClient {
             }
             DrdynvcServerPdu::SoftSyncRequest(request) => {
                 debug!("Got DVC Soft-Sync Request PDU: {request:?}");
-                responses.push(self.process_soft_sync_request(request)?);
+                if self.deferred_soft_sync.is_some() {
+                    return Err(pdu_other_err!("received duplicate Soft-Sync request"));
+                }
+                if self.waits_on_pending_tunnel(&request) {
+                    debug!(
+                        "Soft-Sync request selects a tunnel still being set up; answering it once the tunnel is settled"
+                    );
+                    self.deferred_soft_sync = Some(request);
+                } else {
+                    responses.push(self.process_soft_sync_request(request)?);
+                }
             }
         }
 

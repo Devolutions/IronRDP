@@ -5428,7 +5428,15 @@ async fn active_session(
         trace!("Reliable UDP tunnel established; awaiting DVC Soft-Sync");
     }
     #[cfg(feature = "nano-side")]
-    let mut side_tunnel = crate::avd_nano_side::SideTunnelTask::start(udp_tunnel.side_tunnel.take());
+    let mut side_tunnel = {
+        let plan = udp_tunnel.side_tunnel.take();
+        if plan.is_some() {
+            // The host may send its Soft-Sync request as soon as the tunnel is up on its side.
+            // UNTESTED: no test runs a session with a side tunnel; holding the request is tested on `DrdynvcClient`.
+            active_stage.expect_reliable_udp_dvc_tunnel()?;
+        }
+        crate::avd_nano_side::SideTunnelTask::start(plan)
+    };
     active_stage.set_window_support_level(window_support_level);
     active_stage.set_drawing_orders(drawing_orders_config(drawing_orders_color_depth));
     set_rail_support_level(&mut active_stage, rail_support_level);

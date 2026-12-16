@@ -734,6 +734,82 @@ fn soft_sync_rejects_a_tunnel_that_became_unavailable_before_migration() {
     assert!(!client.has_channels_on_tunnel(SoftSyncTunnelType::RELIABLE_UDP));
 }
 
+fn reliable_udp_soft_sync_request(channel_id: u32) -> Vec<u8> {
+    encode_vec(&DrdynvcServerPdu::SoftSyncRequest(SoftSyncRequestPdu::new(vec![
+        SoftSyncChannelList::new(SoftSyncTunnelType::RELIABLE_UDP, vec![channel_id]),
+    ])))
+    .expect("Soft-Sync request should encode")
+}
+
+// oracle: mutant a Soft-Sync request that selects a tunnel still being set up is processed at once and fails
+#[test]
+fn soft_sync_selecting_a_pending_tunnel_is_answered_once_the_tunnel_is_up() {
+    let mut client = DrdynvcClient::new();
+    client
+        .attach_established_dynamic_channel(7, RecordedDvc::default())
+        .expect("recorded channel should attach");
+    client.expect_soft_sync_tunnel(SoftSyncTunnelType::RELIABLE_UDP);
+
+    let responses = client
+        .process(&reliable_udp_soft_sync_request(7))
+        .expect("a request for a pending tunnel should be held");
+    assert!(responses.is_empty());
+    assert!(!client.soft_sync_complete());
+    assert_eq!(client.tunnel_for_channel(7), None);
+
+    let response = client
+        .settle_soft_sync_tunnel(SoftSyncTunnelType::RELIABLE_UDP, true)
+        .expect("the held request should be answered")
+        .expect("the held request should get a response");
+    let encoded = response
+        .encode_unframed_pdu()
+        .expect("Soft-Sync response should encode");
+    let DrdynvcClientPdu::SoftSyncResponse(response) =
+        DrdynvcClientPdu::decode(&mut ReadCursor::new(&encoded)).expect("Soft-Sync response should decode")
+    else {
+        panic!("expected a Soft-Sync response");
+    };
+    assert_eq!(response.tunnels_to_switch(), &[SoftSyncTunnelType::RELIABLE_UDP]);
+    assert!(client.soft_sync_complete());
+    assert_eq!(client.tunnel_for_channel(7), Some(SoftSyncTunnelType::RELIABLE_UDP));
+}
+
+// oracle: spec MS-RDPEDYC 3.2.5.3.1 (the server sends the channels' data on the tunnel once it sends the request)
+#[test]
+fn soft_sync_held_for_a_tunnel_that_failed_is_refused() {
+    let mut client = DrdynvcClient::new();
+    client
+        .attach_established_dynamic_channel(7, RecordedDvc::default())
+        .expect("recorded channel should attach");
+    client.expect_soft_sync_tunnel(SoftSyncTunnelType::RELIABLE_UDP);
+    client
+        .process(&reliable_udp_soft_sync_request(7))
+        .expect("a request for a pending tunnel should be held");
+
+    assert!(
+        client
+            .settle_soft_sync_tunnel(SoftSyncTunnelType::RELIABLE_UDP, false)
+            .is_err()
+    );
+    assert!(!client.soft_sync_complete());
+    assert_eq!(client.tunnel_for_channel(7), None);
+}
+
+// oracle: mutant a second Soft-Sync request replaces the held one instead of being refused like a duplicate
+#[test]
+fn soft_sync_request_while_one_is_held_is_refused() {
+    let mut client = DrdynvcClient::new();
+    client
+        .attach_established_dynamic_channel(7, RecordedDvc::default())
+        .expect("recorded channel should attach");
+    client.expect_soft_sync_tunnel(SoftSyncTunnelType::RELIABLE_UDP);
+    client
+        .process(&reliable_udp_soft_sync_request(7))
+        .expect("a request for a pending tunnel should be held");
+
+    assert!(client.process(&reliable_udp_soft_sync_request(7)).is_err());
+}
+
 #[test]
 fn soft_sync_skips_channels_the_client_did_not_open() {
     let mut client = DrdynvcClient::new();
