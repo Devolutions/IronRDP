@@ -497,7 +497,16 @@ test("runtime continues to assemble indexed interleaved tool fragments before ex
           index: 0,
           delta: {
             reasoning: "files",
-            reasoning_details: [{ type: "reasoning.text", text: "files", signature: "signed" }],
+            reasoning_details: [
+              { type: "reasoning.text", text: "files" },
+              { type: "reasoning.text", signature: "signed" },
+              { type: "reasoning.text", text: "next" },
+              { type: "reasoning.summary", index: 0, summary: "a" },
+              { type: "reasoning.summary", index: 0, summary: "b" },
+              { type: "reasoning.summary", index: 1, summary: "c" },
+              { type: "reasoning.encrypted", data: "one" },
+              { type: "reasoning.encrypted", data: "two" },
+            ],
             tool_calls: [
               {
                 index: 0,
@@ -545,8 +554,12 @@ test("runtime continues to assemble indexed interleaved tool fragments before ex
   assert.equal(requests[1].messages.at(-3).reasoning_content, "inspect");
   assert.equal(requests[1].messages.at(-3).reasoning, "check files");
   assert.deepEqual(requests[1].messages.at(-3).reasoning_details, [
-    { type: "reasoning.text", text: "check " },
-    { type: "reasoning.text", text: "files", signature: "signed" },
+    { type: "reasoning.text", text: "check files", signature: "signed" },
+    { type: "reasoning.text", text: "next" },
+    { type: "reasoning.summary", index: 0, summary: "ab" },
+    { type: "reasoning.summary", index: 1, summary: "c" },
+    { type: "reasoning.encrypted", data: "one" },
+    { type: "reasoning.encrypted", data: "two" },
   ]);
 });
 

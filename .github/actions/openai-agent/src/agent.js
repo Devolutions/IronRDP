@@ -825,13 +825,12 @@ async function consumeCompletionStream(stream, stage, state, metrics) {
           if (!Array.isArray(delta.reasoning_details)) {
             throw malformedStream(state, metrics, "delta-value-invalid");
           }
-          // Retain signed blocks verbatim and in order for the next tool turn.
           for (const detail of delta.reasoning_details) {
             if (!detail || typeof detail !== "object" || Array.isArray(detail)) {
               throw malformedStream(state, metrics, "delta-value-invalid");
             }
             countModelBytes(JSON.stringify(detail));
-            reasoningDetails.push(detail);
+            appendReasoningDetail(detail);
           }
         }
         if (delta.tool_calls !== undefined) {
@@ -933,6 +932,27 @@ async function consumeCompletionStream(stream, stage, state, metrics) {
   function append(fragment, target, isContent = false) {
     const value = streamString(fragment, isContent);
     if (value !== undefined) target.push(value);
+  }
+
+  function appendReasoningDetail(detail) {
+    const last = reasoningDetails.at(-1);
+    const field = detail.type === "reasoning.text" ? "text"
+      : detail.type === "reasoning.summary" ? "summary" : undefined;
+    if (field && detail[field] != null && typeof detail[field] !== "string") {
+      throw malformedStream(state, metrics, "delta-value-invalid");
+    }
+    // A signature can arrive alone in the last delta. Never join across a
+    // signed boundary, different block identities, or opaque encrypted data.
+    if (field && last?.type === detail.type && !last.signature &&
+        ["id", "index", "format"].every((key) =>
+          last[key] == null || detail[key] == null || last[key] === detail[key])) {
+      if (detail[field] != null) last[field] = (last[field] ?? "") + detail[field];
+      for (const key of ["id", "index", "format", "signature"]) {
+        if (detail[key] != null) last[key] = detail[key];
+      }
+    } else {
+      reasoningDetails.push({ ...detail });
+    }
   }
 
   function appendToolCallFragment(call, fragment) {
