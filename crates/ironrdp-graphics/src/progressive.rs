@@ -1362,7 +1362,7 @@ pub struct ProgressiveDecoder {
     references: BTreeMap<SubBandDiffingTileKey, Box<DecDwtQ>>,
     frame_tiles: BTreeMap<u16, BTreeSet<(u16, u16)>>,
     frame_active: bool,
-    /// Keeps the decoder `UnwindSafe` and `RefUnwindSafe`, matching the no-executor decoder.
+    /// Preserves `ProgressiveDecoder`'s public `UnwindSafe` and `RefUnwindSafe` auto-traits for semver compatibility.
     /// Checked-out tile state and references are restored on unwind, so a panicking executor cannot discard retained contexts.
     executor: Option<AssertUnwindSafe<Box<dyn TileExecutor>>>,
 }
@@ -1551,20 +1551,12 @@ impl ProgressiveDecoder {
                     job.run();
                 }
 
-                // Put every tile's state and reference back, whether or not its job succeeded, and collect the pixels.
-                for job in checked_out.jobs.drain(..) {
-                    if let Some(tile_state) = job.tile_state {
-                        checked_out.surface.tiles[job.tile_index] = Some(tile_state);
-                    }
-                    if let Some(reference) = job.reference {
-                        checked_out
-                            .references
-                            .insert((surface_id, job.x_idx, job.y_idx), reference);
-                    }
-                    if let Some((wire_order, err)) = job.first_error {
+                // Collect errors and decoded pixels; `RestoreTileJobs::drop` restores every tile's state and reference.
+                for job in &mut checked_out.jobs {
+                    if let Some((wire_order, err)) = job.first_error.take() {
                         record_first_error(&mut first_error, wire_order, err);
                     }
-                    if let Some(pixels) = job.decoded_pixels {
+                    if let Some(pixels) = job.decoded_pixels.take() {
                         record_decoded_tile(frame_tiles, &mut region_tiles, job.x_idx, job.y_idx, pixels);
                     }
                 }
@@ -1768,9 +1760,11 @@ fn record_first_error(
     wire_order: usize,
     err: ProgressiveDecodeError,
 ) {
-    match first_error {
-        Some((existing_order, _)) if *existing_order <= wire_order => {}
-        _ => *first_error = Some((wire_order, err)),
+    if first_error
+        .as_ref()
+        .is_none_or(|(existing_order, _)| wire_order < *existing_order)
+    {
+        *first_error = Some((wire_order, err));
     }
 }
 
@@ -4795,7 +4789,6 @@ mod tests {
         assert_eq!(jobs_given.load(Ordering::Relaxed), 3);
     }
 
-    // oracle: spec MS-RDPEGFX §3.3.1.3 (retained sub-band diffing tile contexts persist across frames)
     #[test]
     fn panicking_executor_restores_checked_out_tile_state_and_references() {
         use alloc::sync::Arc;
@@ -4827,10 +4820,12 @@ mod tests {
 
         should_panic.store(true, Ordering::Release);
         let unwind = std::panic::catch_unwind(AssertUnwindSafe(|| decoder.decode_bitmap(1, 0, 256, 64, &frame3)));
+        // oracle: mutant checked-out tile state or sub-band references dropped when TileExecutor::run unwinds
         assert!(unwind.is_err());
 
         assert!(decoder.references.contains_key(&(1, 0, 0)));
         assert!(decoder.references.contains_key(&(1, 2, 0)));
+        // oracle: spec MS-RDPEGFX §3.3.1.3 (retained sub-band diffing tile contexts persist across frames)
         assert!(
             decoder.decode_bitmap(1, 0, 256, 64, &frame3).is_ok(),
             "difference tiles must decode with the restored sub-band references"

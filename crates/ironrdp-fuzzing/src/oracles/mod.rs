@@ -1719,7 +1719,13 @@ pub fn egfx_rfx_decode(data: &[u8]) {
 /// The first four bytes choose the surface width and height, and the rest is fed as a progressive
 /// bitmap stream to the sequential decoder and two distinct [`TileExecutor`] implementations.
 ///
+/// # Panics
+///
+/// Panics (reporting the bug to libFuzzer) when an executor decoder disagrees with the sequential
+/// decoder on success, decoded tiles, or error message.
+///
 /// [MS-RDPEGFX 2.2.4.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/fc5e73c6-5321-41f7-ac00-027f7517a7a5
+#[expect(clippy::panic, reason = "panic is the libFuzzer bug-reporting mechanism")]
 pub fn egfx_progressive_decode(data: &[u8]) {
     use ironrdp_graphics::progressive::{ProgressiveDecoder, TileExecutor, TileJob};
 
@@ -1779,18 +1785,10 @@ pub fn egfx_progressive_decode(data: &[u8]) {
                 );
             }
             (Ok(_), Err(actual_err)) => {
-                assert_eq!(
-                    actual_err.to_string(),
-                    "",
-                    "{name}: executor failed where serial succeeded"
-                );
+                panic!("{name}: executor failed where serial succeeded: {actual_err}");
             }
             (Err(expected_err), Ok(_)) => {
-                assert_eq!(
-                    "",
-                    expected_err.to_string(),
-                    "{name}: executor succeeded where serial failed"
-                );
+                panic!("{name}: executor succeeded where serial failed: {expected_err}");
             }
         }
     }
